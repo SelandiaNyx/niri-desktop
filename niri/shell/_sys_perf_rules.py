@@ -99,6 +99,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "auto_dnd_restorable": False,
     "auto_audio_quantum_override": "",
     "auto_wallpaper_paused": False,
+    "auto_wallpaper_pause_reason": "",
     "subsystems_applied": [],
 }
 

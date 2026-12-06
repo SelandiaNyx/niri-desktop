@@ -94,6 +94,7 @@ class StoragePage(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.panel = panel
         self.busy = False
+        self._sticky_notice = ""
         self._gate = AsyncGate()
         self.connect("destroy", lambda *_: self.suspend())
         wide = getattr(panel, "panel_width", 1200) >= 1020
@@ -126,8 +127,8 @@ class StoragePage(Gtk.Box):
             extra_btn = style(Gtk.Button(label=tr("GNOME Disks…", "打开磁盘工具…")), "small-button")
             extra_btn.connect("clicked", lambda _: self.panel.launch_external(["gnome-disks"]))
         disks_card = bento_card(tr("DISKS & PARTITIONS", "磁盘与分区挂载"),
-                                tr("Mount, unmount, or safely eject local and removable partitions via udisks2",
-                                   "通过 udisks2 挂载、卸载或安全弹出本地与移动存储分区"),
+                                tr("Mount, unmount, wake on-demand automounts, or toggle fstab boot persistence",
+                                   "挂载、卸载、唤醒按需自动挂载卷，或切换 fstab 开机常驻策略"),
                                 icon_name="drive-harddisk-symbolic", live=True, header_extra=extra_btn)
         self.disks_box = pack(disks_card, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8))
         pack(page, disks_card)
@@ -215,11 +216,13 @@ class StoragePage(Gtk.Box):
 
     def _done(self, state: dict):
         self.busy = False
-        self.notice.set_text("")
+        self.notice.set_text(self._sticky_notice)
+        self._sticky_notice = ""
         safe = state if isinstance(state, dict) else {}
         udisks_ok = bool(safe.get("udisks_available", False))
+        polkit_ok = bool(safe.get("polkit_available", False))
         self._render_trim(safe.get("trim") or {})
-        self._render_disks(safe.get("disks") or [], udisks_ok)
+        self._render_disks(safe.get("disks") or [], udisks_ok, polkit_ok)
         self._render_usb(safe.get("usb") or [])
         self._render_pci(safe.get("pci") or [])
         self._render_printers(safe.get("printers") or {})
@@ -259,13 +262,25 @@ class StoragePage(Gtk.Box):
             ))
         self.trim_status_box.show_all()
 
-    def _render_disks(self, disks: list[dict], udisks_ok: bool):
+    @staticmethod
+    def _format_automount_label(idle_sec: int | None, *, mounted: bool, active: bool) -> str:
+        if mounted:
+            return tr("On-demand automount (mounted)", "按需自动挂载（已挂载）")
+        if not active:
+            return tr("Automount inactive", "自动挂载未激活")
+        if isinstance(idle_sec, int) and not isinstance(idle_sec, bool) and idle_sec > 0:
+            return tr("On-demand automount ({sec}s idle)", "按需自动挂载（空闲 {sec}s 卸载）").format(sec=idle_sec)
+        return tr("On-demand automount (waiting)", "按需自动挂载（待命）")
+
+    def _render_disks(self, disks: list[dict], udisks_ok: bool, polkit_ok: bool = False):
         safe_disks = [d for d in disks if isinstance(d, dict)]
         snap = (
             udisks_ok,
+            polkit_ok,
             tuple(
                 (
                     bool(d.get("removable")),
+                    bool(d.get("rotational")),
                     str(d.get("model") or ""),
                     str(d.get("path") or ""),
                     d.get("size", 0),
@@ -274,6 +289,7 @@ class StoragePage(Gtk.Box):
                         (
                             str(p.get("path") or ""),
                             str(p.get("label") or ""),
+                            str(p.get("uuid") or ""),
                             str(p.get("fstype") or ""),
                             p.get("size", 0),
                             tuple(str(m) for m in (p.get("mountpoints") or ([p["mountpoint"]] if p.get("mountpoint") else []))),
@@ -281,6 +297,13 @@ class StoragePage(Gtk.Box):
                             p.get("used"),
                             p.get("total"),
                             bool(p.get("removable")),
+                            bool(p.get("rotational")),
+                            str(p.get("mount_mode") or "manual"),
+                            str(p.get("fstab_mountpoint") or ""),
+                            tuple(str(o) for o in (p.get("fstab_options") or ())),
+                            bool(p.get("automount_active")),
+                            str(p.get("automount_substate") or ""),
+                            p.get("idle_timeout_sec"),
                         )
                         for p in (d.get("partitions") or [])
                         if isinstance(p, dict)
@@ -296,12 +319,17 @@ class StoragePage(Gtk.Box):
             pack(self.disks_box, wrap_label(tr("No block storage detected.", "未检测到块存储设备。"), "hint"))
         for disk in safe_disks:
             removable = bool(disk.get("removable"))
+            disk_rota = bool(disk.get("rotational"))
             tran = str(disk.get("tran") or "")
             header = Gtk.Box(spacing=8)
             pack(header, icon("drive-removable-media-symbolic" if removable else "drive-harddisk-symbolic", 18))
             pack(header, wrap_label(f"{disk.get('model') or ''}  ({disk.get('path') or ''})", "control-label"), True)
-            tag = f"{format_bytes(disk.get('size') or 0)}" + (f" · {tran}" if tran else "")
-            pack(header, status_badge(tag, "warn" if removable else "info"))
+            tag_parts = [format_bytes(disk.get("size") or 0)]
+            if tran:
+                tag_parts.append(tran)
+            if disk_rota and not removable:
+                tag_parts.append("HDD")
+            pack(header, status_badge(" · ".join(tag_parts), "warn" if removable else "info"))
             pack(self.disks_box, header)
 
             for part in (disk.get("partitions") or []):
@@ -311,21 +339,54 @@ class StoragePage(Gtk.Box):
                 p_label = str(part.get("label") or "")
                 p_fstype = str(part.get("fstype") or "")
                 p_removable = bool(part.get("removable"))
+                p_rota = bool(part.get("rotational", disk_rota))
+                mount_mode = str(part.get("mount_mode") or "manual")
+                fstab_mp = str(part.get("fstab_mountpoint") or "")
+                fstab_opts = [str(o) for o in (part.get("fstab_options") or []) if o]
+                am_active = bool(part.get("automount_active", False))
+                idle_sec = part.get("idle_timeout_sec")
                 col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
                 col._row_expand = True
                 mps = [str(m) for m in (part.get("mountpoints") or ([part["mountpoint"]] if part.get("mountpoint") else [])) if m]
                 real_mps = [m for m in mps if m.startswith("/")]
+                protected = is_protected_mountpoint(real_mps) or (bool(fstab_mp) and is_protected_mountpoint(fstab_mp))
+
                 title = p_path + (f" · {p_label}" if p_label else "")
+                title_row = Gtk.Box(spacing=6)
+                pack(title_row, wrap_label(title, "control-label"))
+                if mount_mode == "automount" and fstab_mp and not protected:
+                    am_text = self._format_automount_label(idle_sec, mounted=bool(real_mps), active=am_active)
+                    am_kind = "ok" if real_mps else ("info" if am_active else "warn")
+                    badge = status_badge(am_text, am_kind)
+                    badge.set_valign(Gtk.Align.CENTER)
+                    pack(title_row, badge)
+                elif mount_mode == "boot" and fstab_mp and not protected:
+                    badge = status_badge(tr("Mount at boot", "开机常驻挂载"), "ok")
+                    badge.set_valign(Gtk.Align.CENTER)
+                    pack(title_row, badge)
+                pack(col, title_row)
+
                 subtitle = f"{p_fstype or 'raw'} · {format_bytes(part.get('size') or 0)}"
                 if real_mps:
                     shown_mps = ", ".join(real_mps[:3]) + (f" (+{len(real_mps) - 3})" if len(real_mps) > 3 else "")
                     subtitle += f" · {shown_mps}"
+                    if mount_mode == "automount" and isinstance(idle_sec, int) and not isinstance(idle_sec, bool) and idle_sec > 0:
+                        subtitle += " · " + tr("unmounts after {sec}s idle", "空闲 {sec}s 自动卸载").format(sec=idle_sec)
                 elif mps:
                     subtitle += f" · {', '.join(mps)}"
-                pack(col, wrap_label(title, "control-label"))
+                elif mount_mode == "automount" and fstab_mp:
+                    am_sub = self._format_automount_label(idle_sec, mounted=False, active=am_active)
+                    subtitle += f" · {fstab_mp} · {am_sub}"
+                elif mount_mode == "boot" and fstab_mp:
+                    subtitle += f" · {fstab_mp} · " + tr("Configured for boot mount (unmounted)", "已配置开机常驻挂载（当前未挂载）")
                 sub_lbl = pack(col, wrap_label(subtitle, "hint"))
+                tips: list[str] = []
                 if len(real_mps) > 3:
-                    sub_lbl.set_tooltip_text("\n".join(real_mps))
+                    tips.append("\n".join(real_mps))
+                if fstab_opts:
+                    tips.append(f"fstab ({fstab_mp}): {','.join(fstab_opts)}")
+                if tips:
+                    sub_lbl.set_tooltip_text("\n".join(tips))
                 pct = part.get("percent")
                 if pct is not None:
                     bar = style(Gtk.ProgressBar(), "metric-progress")
@@ -338,8 +399,10 @@ class StoragePage(Gtk.Box):
                         bar.set_tooltip_text(f"{pct}%")
                     pack(col, bar)
                 actions = Gtk.Box(spacing=6)
+                actions.set_valign(Gtk.Align.CENTER)
+                part_meta = {**part, "rotational": p_rota}
                 if real_mps:
-                    if not is_protected_mountpoint(real_mps):
+                    if not protected:
                         um = style(Gtk.Button(label=tr("Eject", "安全弹出") if p_removable else tr("Unmount", "卸载")), "small-button")
                         um.set_sensitive(udisks_ok)
                         um.connect("clicked", lambda b, p=p_path, rem=p_removable: self._unmount(p, rem, b))
@@ -347,10 +410,42 @@ class StoragePage(Gtk.Box):
                     else:
                         pack(actions, status_badge(tr("System", "系统卷"), "ok"))
                 elif p_fstype and p_fstype not in _NON_MOUNTABLE_FSTYPES and not mps:
-                    mt = style(Gtk.Button(label=tr("Mount", "挂载")), "small-button")
-                    mt.set_sensitive(udisks_ok)
-                    mt.connect("clicked", lambda b, p=p_path: self._mount(p, b))
-                    pack(actions, mt)
+                    if mount_mode == "automount" and fstab_mp:
+                        mt = style(Gtk.Button(label=tr("Mount now", "立即唤醒挂载")), "small-button")
+                        mt.set_sensitive(am_active or udisks_ok or polkit_ok)
+                        mt.connect("clicked", lambda b, pm=part_meta: self._wake_or_mount(pm, b))
+                        pack(actions, mt)
+                    elif mount_mode == "boot" and fstab_mp:
+                        mt = style(Gtk.Button(label=tr("Mount now", "立即挂载")), "small-button")
+                        mt.set_sensitive(udisks_ok or polkit_ok)
+                        mt.connect("clicked", lambda b, pm=part_meta: self._wake_or_mount(pm, b))
+                        pack(actions, mt)
+                    else:
+                        mt = style(Gtk.Button(label=tr("Mount", "挂载")), "small-button")
+                        mt.set_sensitive(udisks_ok)
+                        mt.connect("clicked", lambda b, p=p_path: self._mount(p, b))
+                        pack(actions, mt)
+                if mount_mode in ("automount", "boot") and fstab_mp and not protected:
+                    if mount_mode == "automount":
+                        next_mode = "boot"
+                        mode_btn = style(Gtk.Button(label=tr("Switch to boot mount", "改为开机常驻")), "small-button")
+                        mode_tip = tr(
+                            "Remove x-systemd.automount in /etc/fstab (backs up to .bak, verifies syntax, reloads systemd)",
+                            "修改 fstab 移除按需自动挂载并改为开机常驻（自动创建 .bak 备份、校验语法并重载 systemd）",
+                        )
+                    else:
+                        next_mode = "automount"
+                        mode_btn = style(Gtk.Button(label=tr("Switch to on-demand", "改为按需挂载")), "small-button")
+                        mode_tip = tr(
+                            "Enable x-systemd.automount with 300s idle unmount in /etc/fstab (backs up to .bak, verifies syntax, reloads systemd)",
+                            "修改 fstab 启用按需自动挂载与 300s 空闲卸载（自动创建 .bak 备份、校验语法并重载 systemd）",
+                        )
+                    if not polkit_ok:
+                        mode_tip += "\n" + tr("Requires Polkit (pkexec) administrator authentication", "需要 Polkit 管理员授权工具")
+                    mode_btn.set_tooltip_text(mode_tip)
+                    mode_btn.set_sensitive(polkit_ok)
+                    mode_btn.connect("clicked", lambda b, pm=part_meta, tm=next_mode: self._toggle_fstab_mode(pm, tm, b))
+                    pack(actions, mode_btn)
                 pack(self.disks_box, data_row(col, actions))
         self.disks_box.show_all()
 
@@ -428,6 +523,131 @@ class StoragePage(Gtk.Box):
             lambda: backend.mount_partition(path),
             lambda _: (set_widgets_sensitive((btn,), True), self.refresh()),
             lambda err: (set_widgets_sensitive((btn,), True), self.notice.set_text(str(err))),
+            commit=True,
+        )
+
+    def _wake_or_mount(self, part: dict, btn: Gtk.Widget | None = None):
+        path = str(part.get("path") or "")
+        fstab_mp = str(part.get("fstab_mountpoint") or "")
+        mount_mode = str(part.get("mount_mode") or "manual")
+        am_active = bool(part.get("automount_active", False))
+        if not path:
+            return
+        self._gate.invalidate()
+        set_widgets_sensitive((btn,), False)
+        if mount_mode == "automount" and am_active and fstab_mp:
+            self.notice.set_text(tr("Waking automount {mp}…", "正在唤醒自动挂载 {mp}…").format(mp=fstab_mp))
+        else:
+            self.notice.set_text(tr("Mounting {target}…", "正在挂载 {target}…").format(target=fstab_mp or path))
+        self.panel.work(
+            lambda: backend.wake_or_mount_partition(
+                path,
+                fstab_mountpoint=fstab_mp,
+                mount_mode=mount_mode,
+                automount_active=am_active,
+            ),
+            lambda _: (set_widgets_sensitive((btn,), True), self.refresh()),
+            lambda err: (set_widgets_sensitive((btn,), True), self.notice.set_text(str(err))),
+            commit=True,
+        )
+
+    def _confirm_fstab_change(self, meta: dict, target_mode: str) -> bool:
+        parent_win = self.get_toplevel()
+        if not isinstance(parent_win, Gtk.Window):
+            parent_win = None
+        mp = str(meta.get("mountpoint") or "")
+        heading = (
+            tr("Switch {mp} to boot mount?", "将 {mp} 改为开机常驻挂载？").format(mp=mp)
+            if target_mode == "boot"
+            else tr("Switch {mp} to on-demand automount?", "将 {mp} 改为按需自动挂载？").format(mp=mp)
+        )
+        detail = (
+            tr(
+                "A .bak backup will be saved, verified with findmnt, and systemd will reload after Polkit approval.\n\n- {old}\n+ {new}",
+                "将通过 Polkit 授权写入，自动创建 .bak 备份、校验语法并重载 systemd：\n\n- {old}\n+ {new}",
+            ).format(old=meta.get("old_line", ""), new=meta.get("new_line", ""))
+        )
+        dlg = Gtk.MessageDialog(
+            transient_for=parent_win,
+            flags=Gtk.DialogFlags.MODAL | Gtk.DialogFlags.DESTROY_WITH_PARENT,
+            message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.NONE,
+            text=heading,
+        )
+        dlg.format_secondary_text(detail)
+        dlg.add_button(tr("Cancel", "取消"), Gtk.ResponseType.CANCEL)
+        dlg.add_button(tr("Apply via Polkit", "授权并应用"), Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.CANCEL)
+        try:
+            return dlg.run() == Gtk.ResponseType.OK
+        finally:
+            dlg.destroy()
+
+    def _toggle_fstab_mode(
+        self,
+        part: dict,
+        target_mode: str,
+        btn: Gtk.Widget | None = None,
+        *,
+        confirmed: bool = False,
+    ):
+        fstab_mp = str(part.get("fstab_mountpoint") or "")
+        if not fstab_mp or target_mode not in ("boot", "automount"):
+            return
+        if is_protected_mountpoint(fstab_mp):
+            self.notice.set_text(tr("Refusing to modify protected system mountpoint", "拒绝修改受保护的系统挂载点"))
+            return
+        kwargs = {
+            "mountpoint": fstab_mp,
+            "uuid": str(part.get("uuid") or ""),
+            "partuuid": str(part.get("partuuid") or ""),
+            "label": str(part.get("label") or ""),
+            "dev_path": str(part.get("path") or ""),
+            "rotational": bool(part.get("rotational", False)),
+        }
+        if not confirmed:
+            try:
+                from pathlib import Path
+                import polkit_helper
+                orig = Path(polkit_helper._FSTAB_PATH).read_text(encoding="utf-8", errors="replace")
+                _preview, meta = backend.render_fstab_mount_mode(orig, target_mode=target_mode, **kwargs)
+            except (OSError, ValueError) as err:
+                self.notice.set_text(str(err))
+                return
+            if not meta.get("changed"):
+                self.notice.set_text(tr("No fstab change needed for {mp}", "{mp} 的挂载策略无需变更").format(mp=fstab_mp))
+                return
+            if not self._confirm_fstab_change(meta, target_mode):
+                return
+
+        self._gate.invalidate()
+        set_widgets_sensitive((btn,), False)
+        self.notice.set_text(tr("Updating /etc/fstab for {mp}…", "正在更新 {mp} 的 fstab 挂载策略…").format(mp=fstab_mp))
+
+        def _on_ok(res):
+            set_widgets_sensitive((btn,), True)
+            if isinstance(res, dict) and not res.get("changed", True):
+                self.notice.set_text(tr("No fstab change needed for {mp}", "{mp} 的挂载策略无需变更").format(mp=fstab_mp))
+                return
+            msg = (
+                tr("Switched {mp} to boot mount (.bak backup saved, systemd reloaded)",
+                   "已将 {mp} 切换为开机常驻挂载（已保存 .bak 备份并重载 systemd）").format(mp=fstab_mp)
+                if target_mode == "boot"
+                else tr("Switched {mp} to on-demand automount (.bak backup saved, systemd reloaded)",
+                        "已将 {mp} 切换为按需自动挂载（已保存 .bak 备份并重载 systemd）").format(mp=fstab_mp)
+            )
+            self._sticky_notice = msg
+            self.refresh()
+            self.notice.set_text(msg)
+
+        def _on_err(err):
+            set_widgets_sensitive((btn,), True)
+            self.notice.set_text(str(err))
+
+        self.panel.work(
+            lambda: backend.set_fstab_mount_mode(target_mode, **kwargs),
+            _on_ok,
+            _on_err,
             commit=True,
         )
 

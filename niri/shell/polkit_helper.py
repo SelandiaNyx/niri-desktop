@@ -11,6 +11,7 @@ import re
 import shutil
 import stat
 import subprocess
+import time
 
 import _sys_common
 from i18n import tr
@@ -50,6 +51,16 @@ _ALLOWED_SYSTEM_CONFIGS = frozenset({
     "/etc/sysctl.d/99-selandia-zram.conf",
     "/etc/bluetooth/main.conf",
 })
+_FSTAB_PATH = "/etc/fstab"
+_FSTAB_MAX_BYTES = 256_000
+_FSTAB_SPEC_RE = re.compile(
+    r"^(?:(?:UUID|LABEL|PARTUUID|PARTLABEL)=[^\s\x00]+|/[^\s\x00]*|//[^\s\x00]+|"
+    r"[^\s\x00/:]+:/[^\s\x00]*|tmpfs|proc|sysfs|devpts|devtmpfs|cgroup2?|"
+    r"overlay|none|efivarfs|debugfs|tracefs|securityfs|pstore|hugetlbfs|"
+    r"mqueue|ramfs|binfmt_misc)$"
+)
+_FSTAB_FSTYPE_RE = re.compile(r"^[A-Za-z0-9._+,-]{1,64}$")
+_FSTAB_OPT_RE = re.compile(r"^[A-Za-z0-9._:/@=+~%\"'\\-]{1,160}$")
 
 
 def _resolve_trusted_binary(name: str) -> str | None:
@@ -317,4 +328,212 @@ def write_system_config(target_path: str, content: str) -> str:
             os.unlink(tmp_name)
         except OSError:
             pass
+
+
+def validate_fstab_content(content: str, *, require_root: bool = False) -> list[tuple[int, list[str]]]:
+    """Strictly validate ``/etc/fstab`` text syntax before verification or privileged install."""
+    if not isinstance(content, str) or "\x00" in content or "\r" in content:
+        raise ValueError(tr(
+            "Invalid fstab content: must be UTF-8 LF text without NUL bytes",
+            "fstab 内容无效：必须为不含空字节与回车符的文本",
+        ))
+    encoded = content.encode("utf-8")
+    if not encoded.strip() or len(encoded) > _FSTAB_MAX_BYTES:
+        raise ValueError(tr("fstab content is empty or exceeds size limit", "fstab 内容为空或超出大小限制"))
+
+    entries: list[tuple[int, list[str]]] = []
+    seen_targets: set[str] = set()
+    has_root = False
+    for lineno, raw_line in enumerate(content.splitlines(), start=1):
+        if any(ord(ch) < 32 and ch != "\t" for ch in raw_line):
+            raise ValueError(tr(
+                f"Invalid control character on fstab line {lineno}",
+                f"fstab 第 {lineno} 行包含非法控制字符",
+            ))
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split()
+        if not (4 <= len(parts) <= 6):
+            raise ValueError(tr(
+                f"fstab line {lineno} must have 4 to 6 fields",
+                f"fstab 第 {lineno} 行必须包含 4 至 6 个字段",
+            ))
+        fs_spec, fs_file, fs_vfstype, fs_mntops = parts[:4]
+        if not _FSTAB_SPEC_RE.fullmatch(fs_spec):
+            raise ValueError(tr(
+                f"Invalid device spec on fstab line {lineno}",
+                f"fstab 第 {lineno} 行设备标识无效",
+            ))
+        if fs_file not in ("none", "swap"):
+            if not fs_file.startswith("/") or ".." in fs_file.split("/"):
+                raise ValueError(tr(
+                    f"Invalid mountpoint on fstab line {lineno}",
+                    f"fstab 第 {lineno} 行挂载点路径无效",
+                ))
+        if not _FSTAB_FSTYPE_RE.fullmatch(fs_vfstype):
+            raise ValueError(tr(
+                f"Invalid filesystem type on fstab line {lineno}",
+                f"fstab 第 {lineno} 行文件系统类型无效",
+            ))
+        opts = fs_mntops.split(",")
+        if not opts or any(not tok or not _FSTAB_OPT_RE.fullmatch(tok) for tok in opts):
+            raise ValueError(tr(
+                f"Invalid mount options on fstab line {lineno}",
+                f"fstab 第 {lineno} 行挂载选项格式无效",
+            ))
+        if len(parts) >= 5 and parts[4] not in ("0", "1", "2"):
+            raise ValueError(tr(
+                f"Invalid dump field on fstab line {lineno}",
+                f"fstab 第 {lineno} 行 dump 字段无效",
+            ))
+        if len(parts) == 6 and parts[5] not in ("0", "1", "2"):
+            raise ValueError(tr(
+                f"Invalid fsck pass field on fstab line {lineno}",
+                f"fstab 第 {lineno} 行 fsck 字段无效",
+            ))
+        if fs_file.startswith("/"):
+            norm_target = fs_file.rstrip("/") or "/"
+            if norm_target == "/":
+                has_root = True
+            opt_set = set(opts)
+            if fs_vfstype != "none" and "bind" not in opt_set and "rbind" not in opt_set:
+                if norm_target in seen_targets:
+                    raise ValueError(tr(
+                        f"Duplicate mountpoint {norm_target} on fstab line {lineno}",
+                        f"fstab 第 {lineno} 行存在重复挂载点：{norm_target}",
+                    ))
+                seen_targets.add(norm_target)
+        entries.append((lineno, parts))
+
+    if not entries:
+        raise ValueError(tr("fstab must contain at least one mount entry", "fstab 至少需包含一条有效挂载项"))
+    if require_root and not has_root:
+        raise ValueError(tr(
+            "Refusing to write fstab without the root (/) entry",
+            "拒绝写入缺少根目录（/）挂载项的 fstab",
+        ))
+    return entries
+
+
+def verify_fstab_file(path: str | os.PathLike[str]) -> bool:
+    """Run ``findmnt --verify --tab-file`` unprivileged; returns False if findmnt is absent."""
+    findmnt = _resolve_trusted_binary("findmnt")
+    if not findmnt:
+        return False
+    try:
+        res = subprocess.run(
+            [findmnt, "--verify", "--tab-file", str(path)],
+            capture_output=True, text=True, env=io_utils.c_utf8_env(), timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as err:
+        raise RuntimeError(tr("Failed to run findmnt verification: ", "执行 findmnt 校验失败：") + str(err)) from err
+    if res.returncode != 0:
+        combined = "\n".join(p.strip() for p in (res.stderr, res.stdout) if p and p.strip())[-320:]
+        raise ValueError(tr("fstab verification failed: ", "fstab 校验失败：") + (combined or f"exit {res.returncode}"))
+    return True
+
+
+def write_fstab(
+    content: str,
+    *,
+    verify_findmnt: bool = True,
+    reload_systemd: bool = True,
+    create_user_backup: bool = True,
+) -> dict[str, str]:
+    """Validate, back up (``.bak``), install ``/etc/fstab``, and run ``systemctl daemon-reload``."""
+    import tempfile
+
+    resolved = os.path.normpath(_FSTAB_PATH)
+    if os.path.islink(resolved):
+        raise ValueError(tr("Refusing to write to a symlinked fstab path", "拒绝写入符号链接形式的 fstab"))
+    target_obj = Path(resolved)
+    if resolved.startswith("/etc/"):
+        cur = Path("/etc")
+        for part in target_obj.relative_to("/etc").parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(tr("Refusing symlinked parent directory under /etc", "拒绝 /etc 下的符号链接父目录"))
+        parent_real = os.path.realpath(str(target_obj.parent))
+        if parent_real != "/etc" and not parent_real.startswith("/etc/"):
+            raise ValueError(tr("fstab parent directory escapes /etc", "fstab 父目录越出 /etc"))
+
+    bak_path = f"{resolved}.bak"
+    if os.path.islink(bak_path):
+        raise ValueError(tr("Refusing to overwrite symlinked fstab .bak backup", "自动备份 .bak 为符号链接，拒绝写入"))
+
+    original_text: str | None = None
+    orig_has_root = False
+    try:
+        linfo = os.lstat(resolved)
+        if not stat.S_ISREG(linfo.st_mode):
+            raise ValueError(tr("Target fstab is not a regular file", "目标 fstab 不是普通文件"))
+        raw_mode = stat.S_IMODE(linfo.st_mode)
+        target_mode = (raw_mode & 0o644) | 0o600 if raw_mode else 0o644
+        try:
+            original_text = target_obj.read_text(encoding="utf-8", errors="replace")
+            for line in original_text.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                cols = stripped.split()
+                if len(cols) >= 4 and (cols[1].rstrip("/") or "/") == "/" and cols[1].startswith("/"):
+                    orig_has_root = True
+                    break
+        except OSError:
+            original_text = None
+    except FileNotFoundError:
+        target_mode = 0o644
+
+    if not isinstance(content, str) or "\x00" in content or "\r" in content:
+        raise ValueError(tr(
+            "Invalid fstab content: must be UTF-8 LF text without NUL bytes",
+            "fstab 内容无效：必须为不含空字节与回车符的文本",
+        ))
+    normalized = content if content.endswith("\n") else (content + "\n")
+    validate_fstab_content(normalized, require_root=orig_has_root)
+
+    mode_arg = f"{target_mode:04o}"
+    fd, tmp_name = tempfile.mkstemp(prefix="selandia-fstab-", suffix=".tmp")
+    verified = False
+    user_backup = ""
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            os.fchmod(fh.fileno(), 0o600)
+            fh.write(normalized)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if verify_findmnt:
+            verified = verify_fstab_file(tmp_name)
+        if create_user_backup and original_text is not None:
+            backup_dir = io_utils.xdg_state_home() / "selandia-niri" / "backups"
+            backup_file = backup_dir / f"fstab-{int(time.time())}-{os.getpid()}.bak"
+            io_utils.atomic_write_text(
+                backup_file, original_text, mode=0o600, fsync_dir=True, reject_symlink=True,
+            )
+            user_backup = str(backup_file)
+        run_privileged(
+            ["install", "-b", "-S", ".bak", "-m", mode_arg, "-T", "-o", "0", "-g", "0", "--", tmp_name, resolved],
+            timeout=25,
+        )
+        if reload_systemd:
+            daemon_reload()
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+    return {
+        "path": resolved,
+        "backup": bak_path,
+        "user_backup": user_backup,
+        "verified": "true" if verified else "false",
+        "reloaded": "true" if reload_systemd else "false",
+    }
 
