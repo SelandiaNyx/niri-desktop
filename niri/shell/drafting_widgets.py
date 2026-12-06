@@ -21,7 +21,7 @@ gi.require_version("Pango", "1.0")
 gi.require_version("PangoCairo", "1.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango, PangoCairo
 
-from _ui_runtime import widget_alive
+from _ui_runtime import safe_source_remove, widget_alive
 import domain_art
 from i18n import tr
 from navigation_catalog import PAGE_BY_KEY, PAGE_SUBTITLES, PAGES, resolve_route
@@ -201,6 +201,12 @@ class DraftingHero(Gtk.Overlay):
     live binding status chips. Right 61.8%: HiDPI cover-scaled category artwork.
     """
 
+    _COMPACT_BASE_HEIGHT = 128
+    _COMPACT_SUMMARY_HEIGHT = 152
+    _FULL_BASE_HEIGHT = 176
+    _COPY_PAD_TOP = 14
+    _COPY_PAD_BOTTOM = 12
+
     def __init__(self, page_key: str = "quick", *, compact: bool = False):
         super().__init__()
         self.get_style_context().add_class("drafting-hero")
@@ -211,10 +217,12 @@ class DraftingHero(Gtk.Overlay):
         self._summary: dict = {}
         self._summary_sig: tuple | None = None
         self._live_unsub = None
+        self._canvas_height: int = 0
+        self._last_alloc_w: int = 0
+        self._height_idle: int | None = None
 
         self._canvas = Gtk.DrawingArea()
         self._canvas.set_hexpand(True)
-        self._canvas.set_size_request(-1, 128 if compact else 176)
         self._canvas.connect("draw", self._on_draw)
         self.add(self._canvas)
 
@@ -251,10 +259,14 @@ class DraftingHero(Gtk.Overlay):
 
         self.add_overlay(self._copy_box)
         self.connect("get-child-position", self._on_child_position)
+        self.connect("map", self._on_layout_metrics_changed)
+        self.connect("style-updated", self._on_layout_metrics_changed)
+        self.connect("size-allocate", self._on_size_allocate)
         self.connect("destroy", self._on_destroy)
 
         self._bind_live_summary()
         self.set_page(page_key)
+        self._sync_canvas_height()
 
     def _bind_live_summary(self) -> None:
         try:
@@ -274,6 +286,9 @@ class DraftingHero(Gtk.Overlay):
             _LOG.debug("Unable to subscribe DraftingHero to live summary: %s", exc)
 
     def _on_destroy(self, *_args) -> None:
+        if self._height_idle is not None:
+            safe_source_remove(self._height_idle)
+            self._height_idle = None
         if callable(self._live_unsub):
             try:
                 self._live_unsub()
@@ -281,9 +296,58 @@ class DraftingHero(Gtk.Overlay):
                 _LOG.debug("Unable to unsubscribe DraftingHero live summary: %s", exc)
             self._live_unsub = None
 
+    def _copy_column_width(self, total_width: int) -> int:
+        w = max(320, int(total_width))
+        split_x = int(round(w * PHI_COMP))
+        # Reserve clear right column for the thin display numeral + 21px gutter so no glyph crosses any label
+        numeral_reserve = 76 if self._compact else 96
+        return max(170, min(w - 24, split_x - numeral_reserve - 21))
+
+    def _desired_canvas_height(self, total_width: int | None = None) -> int:
+        base_h = self._COMPACT_BASE_HEIGHT if self._compact else self._FULL_BASE_HEIGHT
+        if total_width is None or total_width <= 1:
+            alloc_w = self.get_allocated_width()
+            total_width = alloc_w if alloc_w > 1 else 640
+        left_w = self._copy_column_width(total_width)
+        vpad = self._COPY_PAD_TOP + self._COPY_PAD_BOTTOM
+        if self._copy_box.get_visible():
+            min_h, nat_h = self._copy_box.get_preferred_height_for_width(left_w)
+            copy_h = max(min_h, nat_h)
+            if copy_h > 0:
+                return max(base_h, copy_h + vpad)
+        if self._compact and self.summary_box.get_visible():
+            return max(base_h, self._COMPACT_SUMMARY_HEIGHT)
+        return base_h
+
+    def _sync_canvas_height(self, total_width: int | None = None) -> int:
+        if not widget_alive(self) or not widget_alive(self._canvas):
+            return self._canvas_height
+        target_h = self._desired_canvas_height(total_width)
+        if target_h != self._canvas_height:
+            self._canvas_height = target_h
+            self._canvas.set_size_request(-1, target_h)
+        return self._canvas_height
+
+    def _on_layout_metrics_changed(self, *_args) -> None:
+        self._sync_canvas_height()
+
+    def _on_size_allocate(self, _widget, allocation) -> None:
+        width = int(getattr(allocation, "width", 0) or 0)
+        if width <= 1 or width == self._last_alloc_w:
+            return
+        self._last_alloc_w = width
+        if self._desired_canvas_height(width) == self._canvas_height:
+            return
+        if self._height_idle is None:
+            def _apply_height() -> bool:
+                self._height_idle = None
+                self._sync_canvas_height()
+                return False
+            self._height_idle = GLib.idle_add(_apply_height)
+
     def set_compact(self, compact: bool) -> None:
         self._compact = bool(compact)
-        self._canvas.set_size_request(-1, 128 if self._compact else 176)
+        self._sync_canvas_height()
         self._canvas.queue_draw()
 
     def set_page(self, page_key: str) -> None:
@@ -309,6 +373,7 @@ class DraftingHero(Gtk.Overlay):
         except Exception:
             summary = None
         self.set_summary(summary)
+        self._sync_canvas_height()
         self._canvas.queue_draw()
 
     def set_summary(self, summary: dict | None) -> None:
@@ -335,6 +400,7 @@ class DraftingHero(Gtk.Overlay):
             child.destroy()
         if bound <= 0:
             self.summary_box.hide()
+            self._sync_canvas_height()
             return
         chips = [(tr("Bound", "已绑定"), sig[0], "bound"), (tr("Live", "实时"), sig[1], "live")]
         for idx, (label_txt, kind) in enumerate((
@@ -358,6 +424,7 @@ class DraftingHero(Gtk.Overlay):
         self.summary_box.set_no_show_all(False)
         self.summary_box.show_all()
         self.summary_box.set_no_show_all(True)
+        self._sync_canvas_height()
 
     def _on_child_position(self, _overlay, widget, allocation) -> bool:
         if widget is not self._copy_box:
@@ -365,14 +432,10 @@ class DraftingHero(Gtk.Overlay):
         alloc = self.get_allocation()
         w = max(320, alloc.width)
         h = max(120, alloc.height)
-        split_x = int(round(w * PHI_COMP))
-        # Reserve clear right column for the 55px thin display numeral + 21px gutter so no glyph crosses any label
-        numeral_reserve = 76 if self._compact else 96
-        left_w = max(170, min(w - 24, split_x - numeral_reserve - 21))
         allocation.x = 18
-        allocation.y = 14
-        allocation.width = left_w
-        allocation.height = max(84, h - 22)
+        allocation.y = self._COPY_PAD_TOP
+        allocation.width = self._copy_column_width(w)
+        allocation.height = max(84, h - self._COPY_PAD_TOP - self._COPY_PAD_BOTTOM)
         return True
 
     def _draw_art_region(
