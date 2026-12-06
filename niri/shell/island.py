@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Event bridge for Eww; existing audio/brightness/MPRIS backends own controls."""
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import errno
 from functools import lru_cache
-import html
 import hashlib
+import html
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -27,9 +30,12 @@ from i18n import get_language, tr
 from eww_input import clean_environment
 _environment=clean_environment();os.environ.clear();os.environ.update(_environment)
 
+_LOG = logging.getLogger(__name__)
 _HTML_TAG = re.compile(r'<[^>]*>')
 _ICON_NAME = re.compile(r'[\w.-]{1,100}')
 _VOLUME_PERCENT = re.compile(r'(\d+)%')
+_MAX_EVENT_QUEUE = 256
+_MAX_DATAGRAMS_PER_TICK = 128
 
 
 def endpoint():
@@ -273,8 +279,8 @@ def _read_bar_prefs():
         defaults['island_show_date'] = bool(data.get('desktop.island_show_date', True))
         defaults['island_timeout_sec'] = max(2, min(12, int(data.get('desktop.island_timeout_sec', 6) or 6)))
         defaults['notif_island_preview'] = bool(data.get('notif.island_preview', True))
-    except Exception:
-        pass
+    except (ImportError, OSError, ValueError, TypeError) as exc:
+        _LOG.debug("Unable to read bar prefs from frontend_state: %s", exc)
     return defaults
 
 
@@ -431,21 +437,297 @@ def _perf_bar_payload(perf_mod, state=None):
     return perf_mod.bar_payload()
 
 
+def _drain_wake_pipe(wake_r: int) -> None:
+    while True:
+        try:
+            if not os.read(wake_r, 4096):
+                break
+        except (BlockingIOError, OSError):
+            break
+
+
+def _drain_socket_events(stream: socket.socket, events: queue.Queue, *, limit: int = _MAX_DATAGRAMS_PER_TICK) -> None:
+    """Drain up to ``limit`` pending datagrams into ``events`` without unbounded growth."""
+    for _ in range(limit):
+        try:
+            raw = stream.recv(8192)
+        except BlockingIOError:
+            break
+        except OSError:
+            break
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(value, dict):
+            continue
+        try:
+            events.put_nowait(value)
+        except queue.Full:
+            try:
+                events.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                events.put_nowait(value)
+            except queue.Full:
+                break
+
+
+def _apply_island_events(
+    events: queue.Queue,
+    now: float,
+    policy: Events,
+    state: dict,
+    *,
+    audio_changes,
+    media_changes,
+    brightness_gate,
+    perf_gate,
+) -> tuple[bool, bool]:
+    reset_settings = False
+    reset_dyn = False
+    while True:
+        try:
+            value = events.get_nowait()
+        except queue.Empty:
+            break
+        policy.receive(value, now)
+        action = value.get('action')
+        if action in ('show', 'tray', 'dismiss', 'perf', 'reload-prefs'):
+            reset_settings = True
+        if action == 'reload-prefs':
+            perf_gate.changed.set()
+            reset_dyn = True
+        elif action == 'perf':
+            state.update({k: v for k, v in value.items() if k.startswith('perf_')})
+            perf_gate.changed.set()
+        elif action == 'show':
+            kind = value.get('kind')
+            if kind == 'volume':
+                audio_changes.changed.set()
+            elif kind == 'media':
+                media_changes.changed.set()
+            elif kind == 'brightness':
+                brightness_gate.changed.set()
+        elif action in ('light-state', 'notification-policy'):
+            incoming = value.get('values')
+            if isinstance(incoming, dict):
+                state.update({
+                    k: v for k, v in incoming.items()
+                    if isinstance(k, str) and k not in ('bridge_pid', 'heartbeat')
+                })
+    return reset_settings, reset_dyn
+
+
+def _poll_refresh_gates(
+    now: float,
+    pool: ThreadPoolExecutor,
+    gates: tuple,
+    state: dict,
+    playback,
+    policy: Events,
+    previous_audio,
+) -> tuple[object, bool]:
+    reset_progress = False
+    for name, gate, function in gates:
+        try:
+            values = gate.take()
+            if values is not None:
+                if name == 'media':
+                    values, player = values
+                    playback.set(player)
+                    reset_progress = True
+                    state['media_title'] = values.get('title', '')
+                elif name == 'audio':
+                    current_audio = (values['volume'], values['muted']) if values.get('has_audio') else None
+                    if current_audio is not None and previous_audio is not None and current_audio != previous_audio:
+                        policy.receive({'action': 'show', 'kind': 'volume'}, now)
+                    previous_audio = current_audio
+                state.update(values)
+        except Exception as error:
+            print(str(error), file=sys.stderr)
+        gate.start(now, pool, function)
+    return previous_audio, reset_progress
+
+
+def _update_island_presentation(
+    state: dict,
+    policy: Events,
+    now: float,
+    last_frame: float,
+    width_tau: float,
+) -> int:
+    kind = policy.current(now, state['playing'])
+    state.update(kind=kind, open=kind != 'idle', tray=policy.tray)
+    if kind == 'notification':
+        state.update(policy.details)
+    elif kind == 'perf':
+        state['title'] = state.get('perf_title', tr('Performance', '性能模式'))
+        state['summary'] = state.get('perf_desc', '')
+    elif kind == 'media':
+        state['title'] = state.get('media_title', '')
+    elif kind in ('volume', 'brightness'):
+        state['title'] = tr('Volume', '音量') if kind == 'volume' else tr('Brightness', '亮度')
+        if not state['has_audio' if kind == 'volume' else 'has_brightness']:
+            state['title'] += ' · ' + tr('Unavailable', '不可用')
+        elif kind == 'volume' and state['muted']:
+            state['title'] += ' · ' + tr('Muted', '已静音')
+        else:
+            state['title'] += ' · ' + str(round(state[kind])) + '%'
+    target = 460 if state['open'] else 96
+    if state['reduced']:
+        state['width'] = target
+    else:
+        # Time-based smoothing keeps the same perceived duration across 60/120/144 Hz displays.
+        elapsed = max(0.0, min(0.05, now - last_frame))
+        alpha = 1 - math.exp(-elapsed / width_tau)
+        state['width'] = round(state['width'] + (target - state['width']) * alpha)
+        if abs(state['width'] - target) <= 3:
+            state['width'] = target
+    return target
+
+
+def _update_clock_state(state: dict, bar_prefs: dict, clock_key):
+    clock = datetime.now()
+    lang = get_language()
+    use_24h = bool(bar_prefs.get('island_clock_24h', True))
+    show_date = bool(bar_prefs.get('island_show_date', True))
+    minute_key = (clock.year, clock.month, clock.day, clock.hour, clock.minute, lang, use_24h, show_date)
+    if minute_key != clock_key:
+        t_fmt = '%H:%M' if use_24h else '%I:%M %p'
+        t_str = clock.strftime(t_fmt)
+        d_str = (
+            tr(clock.strftime('%a %m.%d'), f"{clock.month}月{clock.day}日 · 周{'一二三四五六日'[clock.weekday()]}")
+            if show_date else ''
+        )
+        state.update(
+            clock=clock.strftime('%a %m.%d ' + t_fmt),
+            clock_short=t_str,
+            clock_time=t_str,
+            clock_date=d_str,
+        )
+    return minute_key
+
+
+def _write_snapshot_atomic(snapshot_path: Path, my_pid: int, state: dict) -> None:
+    encoded = json.dumps(state, ensure_ascii=False)
+    temporary = snapshot_path.with_suffix(f'.{my_pid}.partial')
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(encoded)
+        os.replace(temporary, snapshot_path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _cleanup_bridge(
+    *,
+    stream,
+    path: Path,
+    bound_ino: int | None,
+    snapshot_path: Path,
+    my_pid: int,
+    pool,
+    wake_fds: tuple[int, int],
+    workers: tuple[tuple[object, float], ...],
+) -> None:
+    """Close and join every bridge resource independently so one error never leaks the rest."""
+    if stream is not None:
+        try:
+            stream.close()
+        except OSError:
+            pass
+    _unlink_owned_socket(path, bound_ino)
+    _unlink_owned_snapshot(snapshot_path, my_pid)
+    if pool is not None:
+        try:
+            pool.shutdown(wait=False, cancel_futures=True)
+        except Exception as exc:
+            _LOG.debug("Island worker pool shutdown failed: %s", exc)
+    for fd_item in wake_fds:
+        try:
+            os.close(fd_item)
+        except OSError:
+            pass
+    for worker, join_timeout in workers:
+        if worker is None:
+            continue
+        close_fn = getattr(worker, 'close', None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception as exc:
+                _LOG.debug("Island feed close failed: %s", exc)
+        thread = getattr(worker, 'thread', None)
+        if thread is not None and thread.ident is not None:
+            try:
+                thread.join(timeout=join_timeout)
+            except RuntimeError:
+                pass
+
+
+def _initial_bridge_state(bar_prefs: dict) -> dict:
+    return {
+        'kind': 'idle', 'width': 96, 'open': False, 'title': '', 'summary': '', 'cover': '',
+        'can_next': False, 'can_previous': False, 'can_toggle': False, 'media': False, 'playing': False,
+        'player': '', 'progress': 0, 'has_progress': False, 'volume': 0, 'has_audio': False, 'muted': False,
+        'brightness': 0, 'has_brightness': False, 'notification_icon': 'dialog-information-symbolic',
+        'notification_app': 'NOTIFICATION', 'clock': '', 'clock_short': '', 'clock_time': '', 'clock_date': '',
+        **focused_application(None),
+        'workspaces': {}, 'network': '', 'battery': '', 'bt_on': False, 'bt_icon': '󰂲',
+        'bt_tooltip': tr('Bluetooth', '蓝牙'), 'reduced': False, 'tray': False,
+        **sample_performance(),
+        'bar_show_perf': bar_prefs['bar_show_perf'],
+        'bar_show_telemetry': bar_prefs['bar_show_telemetry'],
+        'bar_show_network': bar_prefs['bar_show_network'],
+        'bar_show_bt': bar_prefs['bar_show_bt'],
+        'bar_show_tray': bar_prefs['bar_show_tray'],
+        'island_show_date': bar_prefs['island_show_date'],
+        'volume_max': bar_prefs['volume_max'],
+        'cpu_text': '—', 'memory_text': '—', 'network_text': '—', 'temperature_text': '—', 'gpu_text': '—',
+        'metrics_detail': '', 'metrics_available': False,
+    }
+
+
+def _apply_bar_prefs(state: dict, policy: Events, bar_prefs: dict) -> None:
+    policy.timeout = float(bar_prefs['island_timeout_sec'])
+    policy.allow_notification_preview = bool(bar_prefs['notif_island_preview'])
+    state.update({
+        'bar_show_perf': bar_prefs['bar_show_perf'],
+        'bar_show_telemetry': bar_prefs['bar_show_telemetry'],
+        'bar_show_network': bar_prefs['bar_show_network'],
+        'bar_show_bt': bar_prefs['bar_show_bt'],
+        'bar_show_tray': bar_prefs['bar_show_tray'],
+        'island_show_date': bar_prefs['island_show_date'],
+        'volume_max': bar_prefs['volume_max'],
+    })
+
+
 def listen():
-    path=endpoint();stopping=threading.Event();events=queue.Queue();policy=Events()
+    path = endpoint()
+    stopping = threading.Event()
+    events: queue.Queue = queue.Queue(maxsize=_MAX_EVENT_QUEUE)
+    policy = Events()
     wake_r, wake_w = os.pipe()
     os.set_blocking(wake_r, False)
     os.set_blocking(wake_w, False)
-    def wake():
-        try:os.write(wake_w, b'x')
-        except OSError:pass
-    def stop(*_):
+
+    def wake() -> None:
+        try:
+            os.write(wake_w, b'x')
+        except OSError:
+            pass
+
+    def stop(*_args) -> None:
         stopping.set()
         wake()
-    for sig in (signal.SIGTERM,signal.SIGINT):signal.signal(sig,stop)
-    stream = None
-    bound_ino = None
-    monitor = audio_changes = media_changes = feed = pool = None
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, stop)
+    stream = bound_ino = monitor = audio_changes = media_changes = feed = pool = None
     snapshot_path = path.with_suffix('.json')
     my_pid = os.getpid()
     try:
@@ -453,126 +735,111 @@ def listen():
         if stopping.is_set():
             return
         from notification_events import NotificationFeed
-        monitor=NotificationFeed(events,stopping,base=BASE);monitor.thread.start()
-        bar_prefs=_read_bar_prefs()
-        policy.timeout=float(bar_prefs['island_timeout_sec'])
-        policy.allow_notification_preview=bool(bar_prefs['notif_island_preview'])
-        state={'kind':'idle','width':96,'open':False,'title':'','summary':'','cover':'','can_next':False,'can_previous':False,'can_toggle':False,'media':False,'playing':False,
-               'player':'','progress':0,'has_progress':False,'volume':0,'has_audio':False,'muted':False,'brightness':0,
-               'has_brightness':False,'notification_icon':'dialog-information-symbolic','notification_app':'NOTIFICATION','clock':'','clock_short':'','clock_time':'','clock_date':'',**focused_application(None),'workspaces':{},'network':'','battery':'','bt_on':False,'bt_icon':'󰂲','bt_tooltip':tr('Bluetooth','蓝牙'),'reduced':False,'tray':False,
-               **sample_performance(),
-               'bar_show_perf':bar_prefs['bar_show_perf'],'bar_show_telemetry':bar_prefs['bar_show_telemetry'],
-               'bar_show_network':bar_prefs['bar_show_network'],'bar_show_bt':bar_prefs['bar_show_bt'],
-               'bar_show_tray':bar_prefs['bar_show_tray'],'island_show_date':bar_prefs['island_show_date'],
-               'volume_max':bar_prefs['volume_max'],
-               'cpu_text':'—','memory_text':'—','network_text':'—','temperature_text':'—','gpu_text':'—',
-               'metrics_detail':'', 'metrics_available':False}
-        from metrics import MetricsSampler
-        sampler=MetricsSampler(detailed=False, enable_nvidia=False)
-        sampler.prime()
-        # A short deliberate warmup makes the first bar values real rates instead of
-        # a dash; this runs once before the event loop, not every frame.
-        if stopping.wait(.18):
-            return
+        monitor = NotificationFeed(events, stopping, base=BASE)
+        monitor.thread.start()
+        bar_prefs = _read_bar_prefs()
+        state = _initial_bridge_state(bar_prefs)
+        _apply_bar_prefs(state, policy, bar_prefs)
 
-        def sample_metrics():
-            return metrics_values(sampler.sample())
+        from metrics import MetricsSampler
+        sampler = MetricsSampler(detailed=False, enable_nvidia=False)
+        sampler.prime()
+        if stopping.wait(0.18):
+            return
+        sample_metrics = lambda: metrics_values(sampler.sample())
         state.update(sample_metrics())
+
         from audio_events import AudioChanges
-        from media_events import MediaChanges,RefreshGate,PlaybackClock
+        from media_events import MediaChanges, PlaybackClock, RefreshGate
         import performance_backend as perf_mod
-        dyn_controller=perf_mod.DynamicModeController()
-        fg_mute_controller=perf_mod.ForegroundGameMuteController()
-        def _send_game_mute(flag: bool):
+        dyn_controller = perf_mod.DynamicModeController()
+        fg_mute_controller = perf_mod.ForegroundGameMuteController()
+
+        def _send_game_mute(flag: bool) -> None:
             import wallpaper_remote
             wallpaper_remote.request('set_game_mute', timeout=3.0, muted=bool(flag))
-        mute_worker=_CoalescedLatestWorker(_send_game_mute)
-        dyn_future=None
+
+        mute_worker = _CoalescedLatestWorker(_send_game_mute)
+        dyn_future = None
+
         def _run_dyn_observe(focused_win, win_list, eval_now):
-            switched=dyn_controller.observe(focused_win, windows=win_list, now=eval_now)
+            switched = dyn_controller.observe(focused_win, windows=win_list, now=eval_now)
             return _perf_bar_payload(perf_mod, switched) if switched is not None else None
-        focused_raw_window=None;running_windows=[];desktop_available=False;dyn_eval_at=0;fg_mute_at=0
-        audio_changes=AudioChanges(stopping, on_change=wake);media_changes=MediaChanges(stopping, on_change=wake)
-        audio_gate=RefreshGate(audio_changes.changed,interval=120);media_gate=RefreshGate(media_changes.changed,interval=120)
-        battery_gate=RefreshGate(interval=30);bt_gate=RefreshGate(interval=10);perf_gate=RefreshGate(interval=15);metrics_gate=RefreshGate(interval=3);playback=PlaybackClock()
-        # Only an explicit brightness preview requests this potentially slow DDC read.
-        brightness_gate=RefreshGate(interval=float('inf'));brightness_gate.changed.clear()
-        brightness_gate.fallback=float('inf')
-        audio_changes.thread.start();media_changes.thread.start()
-        last='';last_control=None;last_visible_state=None
-        previous_audio=None;settings_at=0;snapshot_at=0;title_at=0;progress_at=0;monitors_refresh_at=0
-        desktop_version=-1;outputs_version=0;clock_key=None
-        last_frame=time.monotonic();frame_interval=1/60;width_tau=.055
-        try:monitors=niri_request('Outputs')
-        except (OSError,ValueError,RuntimeError):monitors={}
-        feed=DesktopFeed(stopping, on_change=wake);feed.thread.start()
-        pool=ThreadPoolExecutor(max_workers=3)
+
+        audio_changes = AudioChanges(stopping, on_change=wake)
+        media_changes = MediaChanges(stopping, on_change=wake)
+        audio_gate = RefreshGate(audio_changes.changed, interval=120)
+        media_gate = RefreshGate(media_changes.changed, interval=120)
+        battery_gate = RefreshGate(interval=30)
+        bt_gate = RefreshGate(interval=10)
+        perf_gate = RefreshGate(interval=15)
+        metrics_gate = RefreshGate(interval=3)
+        brightness_gate = RefreshGate(interval=float('inf'))
+        brightness_gate.changed.clear()
+        brightness_gate.fallback = float('inf')
+        gates = (
+            ('audio', audio_gate, sample_audio), ('media', media_gate, sample_media),
+            ('battery', battery_gate, sample_battery), ('bluetooth', bt_gate, sample_bluetooth),
+            ('perf', perf_gate, sample_performance), ('metrics', metrics_gate, sample_metrics),
+            ('brightness', brightness_gate, sample_brightness),
+        )
+        playback = PlaybackClock()
+        audio_changes.thread.start()
+        media_changes.thread.start()
+        try:
+            monitors = niri_request('Outputs')
+        except (OSError, ValueError, RuntimeError):
+            monitors = {}
+        feed = DesktopFeed(stopping, on_change=wake)
+        feed.thread.start()
+        pool = ThreadPoolExecutor(max_workers=3)
+
+        focused_raw_window = None
+        running_windows: list = []
+        desktop_available = False
+        last = ''
+        last_control = last_visible_state = previous_audio = clock_key = None
+        settings_at = snapshot_at = title_at = progress_at = monitors_refresh_at = dyn_eval_at = fg_mute_at = 0.0
+        desktop_version, outputs_version = -1, 0
+        last_frame = time.monotonic()
+
         while not stopping.is_set():
-            now=time.monotonic()
-            while True:
-                try:
-                    if not os.read(wake_r, 4096):
-                        break
-                except BlockingIOError:
-                    break
-                except OSError:
-                    break
-            while True:
-                try:
-                    value=json.loads(stream.recv(8192))
-                    if isinstance(value,dict):events.put(value)
-                except BlockingIOError:break
-                except ValueError:continue
-            while not events.empty():
-                value=events.get_nowait();policy.receive(value,now)
-                if value.get('action') in ('show','tray','dismiss','perf','reload-prefs'):settings_at=0
-                if value.get('action')=='reload-prefs':
-                    perf_gate.changed.set()
-                    dyn_eval_at=0
-                if value.get('action')=='perf':
-                    state.update({k:v for k,v in value.items() if k.startswith('perf_')})
-                    perf_gate.changed.set()
-                if value.get('action')=='show' and value.get('kind')=='volume':audio_changes.changed.set()
-                if value.get('action')=='show' and value.get('kind')=='media':media_changes.changed.set()
-                if value.get('action')=='show' and value.get('kind')=='brightness':
-                    brightness_gate.changed.set()
-                if value.get('action') in ('light-state','notification-policy'):
-                    incoming=value.get('values')
-                    if isinstance(incoming,dict):
-                        state.update({k:v for k,v in incoming.items() if isinstance(k,str) and k not in ('bridge_pid','heartbeat')})
-            for name,gate,function in (('audio',audio_gate,sample_audio),('media',media_gate,sample_media),('battery',battery_gate,sample_battery),('bluetooth',bt_gate,sample_bluetooth),('perf',perf_gate,sample_performance),('metrics',metrics_gate,sample_metrics),('brightness',brightness_gate,sample_brightness)):
-                try:
-                    values=gate.take()
-                    if values is not None:
-                        if name=='media':
-                            values,player=values;playback.set(player);progress_at=0
-                            state['media_title']=values.get('title','')
-                        if name=='audio':
-                            current_audio=(values['volume'],values['muted']) if values.get('has_audio') else None
-                            if current_audio is not None and previous_audio is not None and current_audio!=previous_audio:
-                                policy.receive({'action':'show','kind':'volume'},now)
-                            previous_audio=current_audio
-                        state.update(values)
-                except Exception as error:
-                    print(str(error), file=sys.stderr)
-                gate.start(now,pool,function)
+            now = time.monotonic()
+            _drain_wake_pipe(wake_r)
+            _drain_socket_events(stream, events)
+            reset_settings, reset_dyn = _apply_island_events(
+                events, now, policy, state,
+                audio_changes=audio_changes, media_changes=media_changes,
+                brightness_gate=brightness_gate, perf_gate=perf_gate,
+            )
+            if reset_settings:
+                settings_at = 0.0
+            if reset_dyn:
+                dyn_eval_at = 0.0
+
+            previous_audio, reset_progress = _poll_refresh_gates(
+                now, pool, gates, state, playback, policy, previous_audio,
+            )
+            if reset_progress:
+                progress_at = 0.0
             if dyn_future is not None and dyn_future.done():
                 try:
-                    payload=dyn_future.result()
-                    if isinstance(payload,dict):
+                    payload = dyn_future.result()
+                    if isinstance(payload, dict):
                         state.update(payload)
-                        policy.receive({'action':'perf',**payload},now)
+                        policy.receive({'action': 'perf', **payload}, now)
                 except Exception as error:
                     print(str(error), file=sys.stderr)
-                dyn_future=None
-            if now>=progress_at:
-                state.update(playback.values(now));progress_at=now+1
+                dyn_future = None
+            if now >= progress_at:
+                state.update(playback.values(now))
+                progress_at = now + 1.0
+
             next_version, cur_outputs_version, snap = feed.snapshot_if_changed_with_outputs(desktop_version)
             if snap is not None:
                 desktop_version = next_version
                 ws_outputs = {w.get('output') for w in snap.get('workspaces', []) if w.get('output')}
-                outputs_changed = cur_outputs_version != outputs_version
-                if (outputs_changed or (ws_outputs and ws_outputs != set(monitors.keys()))) and now >= monitors_refresh_at:
+                if (cur_outputs_version != outputs_version or (ws_outputs and ws_outputs != set(monitors.keys()))) and now >= monitors_refresh_at:
                     monitors_refresh_at = now + 2.0
                     try:
                         refreshed = niri_request('Outputs')
@@ -584,127 +851,70 @@ def listen():
                 desktop_available = bool(snap.get('available'))
                 focused_raw_window = snap.get('window') if desktop_available else None
                 running_windows = feed.windows_snapshot() if desktop_available else []
-                desktop=desktop_values(snap,monitors)
-                # Terminal progress often rewrites titles many times per second.
-                # Preserve immediate focus changes; coalesce a window's tooltip.
-                same_window=(desktop['window_id'],desktop['app_id'],desktop['desktop_available'])==(state['window_id'],state['app_id'],state.get('desktop_available',False))
-                if same_window and now<title_at:
-                    desktop['window_title']=state['window_title'];desktop['app_name']=state['app_name']
-                elif desktop['window_title']!=state['window_title'] or not same_window:
-                    title_at=now+1
+                desktop = desktop_values(snap, monitors)
+                same_window = (desktop['window_id'], desktop['app_id'], desktop['desktop_available']) == (
+                    state['window_id'], state['app_id'], state.get('desktop_available', False),
+                )
+                if same_window and now < title_at:
+                    desktop['window_title'] = state['window_title']
+                    desktop['app_name'] = state['app_name']
+                elif desktop['window_title'] != state['window_title'] or not same_window:
+                    title_at = now + 1.0
                 state.update(desktop)
-            if desktop_available and dyn_future is None and now>=dyn_eval_at:
-                dyn_eval_at=now+1.0
-                dyn_future=pool.submit(_run_dyn_observe, focused_raw_window, list(running_windows), now)
-            if desktop_version>=0 and (snap is not None or now>=fg_mute_at):
-                fg_mute_at=now+0.5
+
+            if desktop_available and dyn_future is None and now >= dyn_eval_at:
+                dyn_eval_at = now + 1.0
+                dyn_future = pool.submit(_run_dyn_observe, focused_raw_window, list(running_windows), now)
+            if desktop_version >= 0 and (snap is not None or now >= fg_mute_at):
+                fg_mute_at = now + 0.5
                 try:
-                    mute_action=fg_mute_controller.observe(focused_raw_window,now=now)
+                    mute_action = fg_mute_controller.observe(focused_raw_window, now=now)
                     if mute_action is not None:
                         mute_worker.submit(mute_action)
                 except Exception as error:
                     print(str(error), file=sys.stderr)
-            if now>=settings_at:
-                state['reduced']=load_settings()['reduced_motion']
-                bar_prefs=_read_bar_prefs()
-                policy.timeout=float(bar_prefs['island_timeout_sec'])
-                policy.allow_notification_preview=bool(bar_prefs['notif_island_preview'])
-                state.update({
-                    'bar_show_perf':bar_prefs['bar_show_perf'],
-                    'bar_show_telemetry':bar_prefs['bar_show_telemetry'],
-                    'bar_show_network':bar_prefs['bar_show_network'],
-                    'bar_show_bt':bar_prefs['bar_show_bt'],
-                    'bar_show_tray':bar_prefs['bar_show_tray'],
-                    'island_show_date':bar_prefs['island_show_date'],
-                    'volume_max':bar_prefs['volume_max'],
-                })
-                settings_at=now+5
-            kind=policy.current(now,state['playing']);state.update(kind=kind,open=kind!='idle',tray=policy.tray)
-            if kind=='notification':state.update(policy.details)
-            elif kind=='perf':
-                state['title']=state.get('perf_title', tr('Performance', '性能模式'))
-                state['summary']=state.get('perf_desc', '')
-            elif kind=='media':state['title']=state.get('media_title','')
-            elif kind in ('volume','brightness'):
-                state['title']=tr('Volume','音量') if kind=='volume' else tr('Brightness','亮度')
-                if not state['has_audio' if kind=='volume' else 'has_brightness']:state['title']+=' · '+tr('Unavailable','不可用')
-                elif kind=='volume' and state['muted']:state['title']+=' · '+tr('Muted','已静音')
-                else:state['title']+=' · '+str(round(state[kind]))+'%'
-            target=460 if state['open'] else 96
-            if state['reduced']:
-                state['width']=target
-            else:
-                # Time-based smoothing keeps the same perceived duration on
-                # 60/120/144 Hz panels instead of stepping once per 40 ms.
-                elapsed=max(0.0,min(.05,now-last_frame))
-                alpha=1-math.exp(-elapsed/width_tau)
-                state['width']=round(state['width']+(target-state['width'])*alpha)
-                if abs(state['width']-target)<=3:state['width']=target
-            last_frame=now
-            clock=datetime.now()
-            lang=get_language()
-            use_24h=bool(bar_prefs.get('island_clock_24h',True))
-            minute_key=(clock.year,clock.month,clock.day,clock.hour,clock.minute,lang,use_24h,bar_prefs.get('island_show_date',True))
-            if minute_key!=clock_key:
-                clock_key=minute_key
-                t_fmt='%H:%M' if use_24h else '%I:%M %p'
-                t_str=clock.strftime(t_fmt)
-                d_str=(tr(clock.strftime('%a %m.%d'), f"{clock.month}月{clock.day}日 · 周{'一二三四五六日'[clock.weekday()]}")
-                       if bar_prefs.get('island_show_date',True) else '')
-                state.update(clock=clock.strftime('%a %m.%d ' + t_fmt),clock_short=t_str,
-                    clock_time=t_str,clock_date=d_str)
-            # Heartbeats belong to the supervisor snapshot, not the UI stream; skip json.dumps when unchanged.
+            if now >= settings_at:
+                state['reduced'] = load_settings()['reduced_motion']
+                bar_prefs = _read_bar_prefs()
+                _apply_bar_prefs(state, policy, bar_prefs)
+                settings_at = now + 5.0
+
+            target = _update_island_presentation(state, policy, now, last_frame, 0.055)
+            last_frame = now
+            clock_key = _update_clock_state(state, bar_prefs, clock_key)
+
             state.pop('bridge_pid', None)
             state.pop('heartbeat', None)
             if state != last_visible_state:
-                visible=json.dumps(state,ensure_ascii=False)
-                last_visible_state=dict(state)
-                if visible!=last:
-                    print(visible,flush=True);last=visible
-            control_sig=tuple(state.get(k) for k in _SNAPSHOT_CONTROL_KEYS)
-            state['bridge_pid']=my_pid
-            state['heartbeat']=int(now)
-            # Write snapshot only on control-key changes or 2s heartbeat (never 60x/s during width animations).
-            if control_sig != last_control or now>=snapshot_at:
-                encoded=json.dumps(state,ensure_ascii=False)
-                temporary=snapshot_path.with_suffix(f'.{my_pid}.partial')
-                try:
-                    fd=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
-                    with os.fdopen(fd,'w',encoding='utf-8') as handle:
-                        handle.write(encoded)
-                    os.replace(temporary,snapshot_path)
-                    last_control=control_sig
-                    snapshot_at=now+2
-                except BaseException:
-                    temporary.unlink(missing_ok=True)
-                    raise
-            # A bounded local snapshot lets controls pin the displayed player/device.
-            timeout=frame_interval if state['width']!=target else .5
+                visible = json.dumps(state, ensure_ascii=False)
+                last_visible_state = dict(state)
+                if visible != last:
+                    try:
+                        print(visible, flush=True)
+                    except BrokenPipeError:
+                        break
+                    last = visible
+            control_sig = tuple(state.get(k) for k in _SNAPSHOT_CONTROL_KEYS)
+            state['bridge_pid'] = my_pid
+            state['heartbeat'] = int(now)
+            if control_sig != last_control or now >= snapshot_at:
+                _write_snapshot_atomic(snapshot_path, my_pid, state)
+                last_control = control_sig
+                snapshot_at = now + 2.0
+
+            timeout = (1 / 60) if state['width'] != target else 0.5
             try:
-                select.select([stream, wake_r],[],[],timeout)
+                select.select([stream, wake_r], [], [], timeout)
             except (InterruptedError, OSError):
                 if stopping.is_set():
                     break
     finally:
         stopping.set()
-        if stream is not None:
-            try:stream.close()
-            except OSError:pass
-        _unlink_owned_socket(path, bound_ino)
-        _unlink_owned_snapshot(snapshot_path, my_pid)
-        if pool is not None:
-            pool.shutdown(wait=False, cancel_futures=True)
-        for fd_item in (wake_r, wake_w):
-            try:os.close(fd_item)
-            except OSError:pass
-        if monitor is not None:
-            monitor.close();monitor.thread.join(timeout=3)
-        if feed is not None:
-            feed.thread.join(timeout=2)
-        if audio_changes is not None:
-            audio_changes.close();audio_changes.thread.join(timeout=3)
-        if media_changes is not None:
-            media_changes.close();media_changes.thread.join(timeout=3)
+        _cleanup_bridge(
+            stream=stream, path=path, bound_ino=bound_ino, snapshot_path=snapshot_path,
+            my_pid=my_pid, pool=pool, wake_fds=(wake_r, wake_w),
+            workers=((monitor, 3), (feed, 2), (audio_changes, 3), (media_changes, 3)),
+        )
 
 
 def main():

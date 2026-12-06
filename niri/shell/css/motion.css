@@ -7,6 +7,7 @@ window.glass-window.control-center-window scale slider {
 window.glass-window.control-center-window button:focus,
 window.glass-window.control-center-window combobox:focus button,
 window.glass-window.control-center-window checkbutton:focus check,
+window.glass-window.control-center-window switch:focus,
 window.glass-window.control-center-window entry:focus,
 window.glass-window.control-center-window spinbutton:focus {
     outline: none;

@@ -10,8 +10,8 @@ Core invariants:
 from __future__ import annotations
 
 from dataclasses import dataclass
-import datetime
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -22,10 +22,37 @@ import threading
 import time
 from typing import Iterable
 
+from _ui_probe_parsers import (  # noqa: F401 - backward-compatible re-exports
+    _ALI_DNS,
+    _CF_DNS,
+    _DNS_SPLIT_RE,
+    _NMCLI_UNESCAPE_RE,
+    _PW_CLOCK_RE,
+    _Q9_DNS,
+    _SYSCTL_DEFAULT_DIRS,
+    _dns_tokens,
+    _parse_env_file,
+    _parse_gtk_ini_key,
+    _parse_swaylock_conf,
+    _parse_systemd_wall_timestamp,
+    _strip_url_scheme,
+    _unescape_nmcli_field,
+    parse_nmcli_connection,
+    parse_pipewire_conf,
+    parse_pw_metadata,
+    parse_scx_ops,
+    parse_systemctl_show,
+    sysctl_config_id_for_path,
+    sysctl_effective,
+)
 import config_structured
 from i18n import tr
 import io_utils
 import kdl_resolver
+
+_LOG = logging.getLogger(__name__)
+_DDC_VCP12_RE = re.compile(r"VCP\s+12\s+C\s+(\d+)(?:\s+(\d+))?")
+_WAYDROID_RUN_RE = re.compile(r"^\s*Session:\s*RUNNING\b", re.M)
 
 SYNC_LIVE, SYNC_DRIFT, SYNC_REBOOT, SYNC_RUNTIME, SYNC_ABSENT, SYNC_PREF, SYNC_RO, SYNC_UNKNOWN = (
     "live", "drift", "reboot", "runtime", "absent", "pref", "ro", "unknown"
@@ -36,13 +63,6 @@ BASE = Path(__file__).resolve().parent.parent
 
 def _c_env() -> dict[str, str]:
     return io_utils.c_utf8_env()
-
-_SYSCTL_DEFAULT_DIRS = (
-    "/etc/sysctl.d",
-    "/run/sysctl.d",
-    "/usr/local/lib/sysctl.d",
-    "/usr/lib/sysctl.d",
-)
 
 _SCX_DESCRIPTIONS: dict[str, tuple[str, str]] = {
     "scx_cosmos": ("scx_cosmos (Balanced Desktop / Gaming)", "scx_cosmos（均衡桌面与游戏）"),
@@ -57,12 +77,6 @@ _DDC_CACHE_LOCK = threading.Lock()
 _DDC_CACHE: tuple[float, LiveValue | None] = (0.0, None)
 _DDC_MAX_BY_BUS: dict[int | None, int] = {}
 _DDC_CACHE_TTL = 30.0
-_NMCLI_UNESCAPE_RE = re.compile(r"\\(.)")
-_DNS_SPLIT_RE = re.compile(r"[\s,|;]+")
-_PW_CLOCK_RE = re.compile(r"\b(default\.clock\.(?:rate|quantum))\s*=\s*(\d+)\b")
-_CF_DNS = frozenset({"1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"})
-_ALI_DNS = frozenset({"223.5.5.5", "223.6.6.6", "2400:3200::1", "2400:3200:baba::1"})
-_Q9_DNS = frozenset({"9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9"})
 
 
 @dataclass(frozen=True)
@@ -86,90 +100,6 @@ def _xdg_config() -> Path:
     return io_utils.xdg_config_home()
 
 
-def sysctl_effective(
-    key: str,
-    *,
-    dirs: Iterable[str | Path] | None = None,
-    etc_sysctl_conf: str | Path | None = None,
-) -> tuple[str | None, str | None, int | None]:
-    """Emulate ``systemd-sysctl(8)`` lexical precedence.
-
-    Collects ``*.conf`` across ``/etc/sysctl.d``, ``/run/sysctl.d``,
-    ``/usr/local/lib/sysctl.d``, ``/usr/lib/sysctl.d`` (earlier directory wins
-    for identical basenames), sorts by basename, and applies in order (last
-    assignment wins). Deprecated ``/etc/sysctl.conf`` is NOT read by default
-    (ignored by systemd-sysctl since systemd 207) unless explicitly passed via
-    ``etc_sysctl_conf``. Returns ``(value, path, 1-based line)``.
-    """
-    norm_target = key.strip().replace("/", ".")
-    search_dirs = [Path(d) for d in (_SYSCTL_DEFAULT_DIRS if dirs is None else dirs)]
-    chosen_by_name: dict[str, Path] = {}
-    for directory in search_dirs:
-        if not directory.is_dir():
-            continue
-        try:
-            entries = sorted(directory.iterdir(), key=lambda p: p.name)
-        except OSError:
-            continue
-        for entry in entries:
-            if not entry.name.endswith(".conf"):
-                continue
-            if entry.name in chosen_by_name:
-                continue
-            # A symlink to /dev/null masks lower-priority files of the same basename.
-            try:
-                if entry.is_symlink() and os.path.realpath(entry) == "/dev/null":
-                    chosen_by_name[entry.name] = Path("/dev/null")
-                    continue
-            except OSError:
-                pass
-            if entry.is_file():
-                chosen_by_name[entry.name] = entry
-
-    ordered: list[Path] = [
-        chosen_by_name[name]
-        for name in sorted(chosen_by_name)
-        if str(chosen_by_name[name]) != "/dev/null"
-    ]
-    if etc_sysctl_conf is not None:
-        legacy = Path(etc_sysctl_conf)
-        if legacy.is_file():
-            ordered.append(legacy)
-
-    winner_val: str | None = None
-    winner_path: str | None = None
-    winner_line: int | None = None
-    for path in ordered:
-        try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            continue
-        for lineno, raw in enumerate(lines, start=1):
-            s = raw.strip()
-            if not s or s.startswith(("#", ";")):
-                continue
-            if "=" not in s:
-                continue
-            lhs, rhs = s.split("=", 1)
-            lhs_clean = lhs.strip().lstrip("-").strip().replace("/", ".")
-            if lhs_clean == norm_target:
-                winner_val = rhs.strip()
-                winner_path = str(path)
-                winner_line = lineno
-    return winner_val, winner_path, winner_line
-
-
-def sysctl_config_id_for_path(path: str | None) -> str | None:
-    if not path:
-        return "sys.sysctl_zram"
-    norm = os.path.normpath(path)
-    if norm == "/etc/sysctl.d/99-selandia-zram.conf":
-        return "sys.sysctl_zram"
-    if norm == "/etc/sysctl.d/99-selandia-tuning.conf":
-        return "sys.sysctl"
-    return None
-
-
 def _scx_layered_configured(scx_default_path: str | Path = "/etc/default/scx") -> bool:
     """Return True only when a required JSON config or explicit SCX_FLAGS exists for ``scx_layered``."""
     for candidate in (Path("/etc/scx_layered.json"), Path("/etc/scx/layered.json")):
@@ -184,8 +114,8 @@ def _scx_layered_configured(scx_default_path: str | Path = "/etc/default/scx") -
                 return True
             if ".json" in flags or "f:" in flags:
                 return True
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            _LOG.debug("Unable to inspect %s for scx_layered config: %s", p, exc)
     return False
 
 
@@ -229,219 +159,6 @@ def installed_scx_schedulers(bin_dir: str | Path = "/usr/bin") -> tuple[tuple[st
         else:
             choices.append((name, name))
     return tuple(choices)
-
-
-def parse_scx_ops(ops_text: str, known_scheds: Iterable[str] | None = None) -> str:
-    """Normalize ``/sys/kernel/sched_ext/root/ops`` (e.g. ``cosmos_1.1.8_x86_64...``) -> ``scx_cosmos``."""
-    raw = (ops_text or "").strip()
-    if not raw:
-        return "disabled"
-    low = raw.lower()
-    known = sorted(
-        {str(s).strip().lower() for s in (known_scheds or ()) if str(s).startswith("scx_")},
-        key=len,
-        reverse=True,
-    )
-    for sched in known:
-        stem = sched.removeprefix("scx_")
-        if low == sched or low.startswith(sched + "_") or low == stem or low.startswith(stem + "_"):
-            return sched
-    if low.startswith("scx_"):
-        m = re.match(r"^(scx_[a-z0-9]+)", low)
-        return m.group(1) if m else low
-    m = re.match(r"^([a-z0-9]+)", low)
-    if m:
-        return f"scx_{m.group(1)}"
-    return "disabled"
-
-
-def parse_systemctl_show(text: str) -> dict[str, dict[str, str]]:
-    """Parse batched ``systemctl show -p Id,ActiveState,UnitFileState,...`` output."""
-    result: dict[str, dict[str, str]] = {}
-    current: dict[str, str] = {}
-    for line in (text or "").splitlines():
-        if not line.strip():
-            if current.get("Id"):
-                result[current["Id"]] = current
-            current = {}
-            continue
-        if "=" in line:
-            k, v = line.split("=", 1)
-            current[k.strip()] = v.strip()
-    if current.get("Id"):
-        result[current["Id"]] = current
-    return result
-
-
-def parse_pw_metadata(text: str) -> dict[str, str]:
-    """Parse ``pw-metadata -n settings 0`` output into ``{key: value}``."""
-    out: dict[str, str] = {}
-    for m in re.finditer(r"key:'([^']+)'\s+value:'([^']*)'", text or ""):
-        out[m.group(1)] = m.group(2)
-    return out
-
-
-def parse_pipewire_conf(text: str) -> dict[str, tuple[str, int]]:
-    """Parse ``default.clock.rate`` and ``default.clock.quantum`` from PipeWire drop-in."""
-    out: dict[str, tuple[str, int]] = {}
-    for lineno, line in enumerate((text or "").splitlines(), start=1):
-        s = line.split("#", 1)[0].strip()
-        if not s:
-            continue
-        for m in _PW_CLOCK_RE.finditer(s):
-            out[m.group(1)] = (m.group(2), lineno)
-    return out
-
-
-def _unescape_nmcli_field(raw: str) -> str:
-    """Unescape ``nmcli -g`` terse backslash escapes (e.g. IPv6 ``\\:`` -> ``:``)."""
-    return _NMCLI_UNESCAPE_RE.sub(r"\1", raw or "").strip()
-
-
-def _dns_tokens(*raw_parts: str) -> set[str]:
-    tokens: set[str] = set()
-    for part in raw_parts:
-        for tok in _DNS_SPLIT_RE.split(part.strip()):
-            clean = tok.strip().lower()
-            if clean:
-                tokens.add(clean)
-    return tokens
-
-
-def parse_nmcli_connection(text: str) -> dict[str, object]:
-    """Parse 4- or 6-line ``nmcli -g connection.metered,ipv4.dns,ipv4.ignore-auto-dns,ipv6.method[,ipv6.dns,ipv6.ignore-auto-dns]``."""
-    lines = (text or "").splitlines()
-    while len(lines) < 6:
-        lines.append("")
-    metered_raw = _unescape_nmcli_field(lines[0]).lower()
-    dns_raw = _unescape_nmcli_field(lines[1])
-    ignore_auto = _unescape_nmcli_field(lines[2]).lower()
-    ipv6_raw = _unescape_nmcli_field(lines[3]).lower()
-    dns6_raw = _unescape_nmcli_field(lines[4])
-    ignore6_auto = _unescape_nmcli_field(lines[5]).lower()
-
-    metered = metered_raw in ("yes", "guess-yes")
-    combined_dns = " ".join(part for part in (dns_raw, dns6_raw) if part)
-    tokens = _dns_tokens(dns_raw, dns6_raw)
-    if not tokens:
-        dns_preset = "custom" if (ignore_auto == "yes" or ignore6_auto == "yes") else "auto"
-    elif tokens <= _CF_DNS:
-        dns_preset = "cloudflare"
-    elif tokens <= _ALI_DNS:
-        dns_preset = "alidns"
-    elif tokens <= _Q9_DNS:
-        dns_preset = "quad9"
-    else:
-        dns_preset = "custom"
-    ipv6_mode = "disabled" if ipv6_raw in ("disabled", "ignore") else "auto"
-    return {
-        "metered": metered,
-        "dns_preset": dns_preset,
-        "dns_raw": combined_dns,
-        "dns4_raw": dns_raw,
-        "dns6_raw": dns6_raw,
-        "ipv6_mode": ipv6_mode,
-        "ipv6_raw": ipv6_raw,
-    }
-
-
-def _parse_gtk_ini_key(path: Path, key: str) -> tuple[str | None, int | None]:
-    if not path.is_file():
-        return None, None
-    try:
-        for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
-            s = line.strip()
-            if not s or s.startswith(("#", ";")):
-                continue
-            if "=" in s:
-                k, v = s.split("=", 1)
-                if k.strip() == key:
-                    return v.strip(), lineno
-    except OSError:
-        pass
-    return None, None
-
-
-def _parse_env_file(path: Path) -> tuple[dict[str, str], dict[str, int]]:
-    vals: dict[str, str] = {}
-    lines_map: dict[str, int] = {}
-    if not path.is_file():
-        return vals, lines_map
-    try:
-        for lineno, raw in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
-            s = raw.strip()
-            if not s or s.startswith("#") or "=" not in s:
-                continue
-            k, v = s.split("=", 1)
-            k = k.strip()
-            vals[k] = v.strip().strip('"').strip("'")
-            lines_map[k] = lineno
-    except OSError:
-        pass
-    return vals, lines_map
-
-
-def _parse_swaylock_conf(path: Path) -> tuple[bool | None, bool | None, dict[str, int]]:
-    if not path.is_file():
-        return None, None, {}
-    scaling = None
-    show_failed = False
-    line_map: dict[str, int] = {}
-    try:
-        for lineno, raw in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
-            s = raw.strip()
-            if not s or s.startswith("#"):
-                continue
-            if s.startswith("scaling="):
-                scaling = s.split("=", 1)[1].strip()
-                line_map["scaling"] = lineno
-            elif s == "show-failed-attempts":
-                show_failed = True
-                line_map["show-failed-attempts"] = lineno
-    except OSError:
-        return None, None, {}
-    lock_blur = None if scaling is None else (scaling != "solid_color")
-    return lock_blur, show_failed, line_map
-
-
-def _parse_systemd_wall_timestamp(info: dict[str, str]) -> float | None:
-    """Parse wall-clock start timestamp from ``systemctl show`` without monotonic/suspend drift.
-
-    Supports ``ExecMainStartTimestampUSec`` (microseconds since epoch),
-    ``ExecMainStartTimestamp`` with ``--timestamp=unix`` (``@<epoch>``), and
-    human-readable systemd timestamps (e.g. ``Thu 2026-12-03 04:33:48 UTC``).
-    """
-    usec = (info.get("ExecMainStartTimestampUSec") or "").strip()
-    if usec.isdigit() and int(usec) > 0:
-        return int(usec) / 1_000_000.0
-
-    raw = (info.get("ExecMainStartTimestamp") or "").strip()
-    if not raw or raw in ("0", "n/a"):
-        return None
-    if raw.startswith("@"):
-        try:
-            val = float(raw[1:])
-            return val if val > 0 else None
-        except ValueError:
-            return None
-    if raw.isdigit():
-        val = int(raw)
-        if val <= 0:
-            return None
-        return (val / 1_000_000.0) if val > 10_000_000_000 else float(val)
-
-    # Fallback: parse systemd human format like "Thu 2026-12-03 04:33:48 UTC" or "... CST"
-    m = re.search(r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})(?:\s+([A-Za-z0-9_+:-]+))?$", raw)
-    if m:
-        dt_part, tz_part = m.group(1), (m.group(2) or "").upper()
-        try:
-            dt = datetime.datetime.strptime(dt_part, "%Y-%m-%d %H:%M:%S")
-            if tz_part in ("UTC", "GMT", "Z"):
-                return dt.replace(tzinfo=datetime.timezone.utc).timestamp()
-            return dt.timestamp()
-        except ValueError:
-            return None
-    return None
 
 
 SUNSHINE_UNITS: tuple[str, ...] = ("app-dev.lizardbyte.app.Sunshine.service", "sunshine.service")
@@ -852,7 +569,7 @@ def _probe_ddc_contrast(key: str) -> LiveValue:
         else:
             res = subprocess.run(cmd, capture_output=True, text=True, env=_c_env(), timeout=6.0)
         if res.returncode == 0:
-            m = re.search(r"VCP\s+12\s+C\s+(\d+)(?:\s+(\d+))?", res.stdout)
+            m = _DDC_VCP12_RE.search(res.stdout)
             if m:
                 raw_cur = int(m.group(1))
                 raw_max = int(m.group(2)) if m.group(2) else 100
@@ -874,6 +591,51 @@ def _probe_ddc_contrast(key: str) -> LiveValue:
     with _DDC_CACHE_LOCK:
         _DDC_CACHE = (time.monotonic(), lv)
     return lv
+
+
+def _probe_scx_scheduler(ctx: _ProbeContext, key: str) -> LiveValue:
+    choices = installed_scx_schedulers()
+    known = [c[0] for c in choices if c[0] != "disabled"]
+    scx_state = ""
+    scx_ops = ""
+    try:
+        scx_state = Path("/sys/kernel/sched_ext/state").read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    try:
+        scx_ops = Path("/sys/kernel/sched_ext/root/ops").read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    live_sched = parse_scx_ops(scx_ops, known) if scx_state == "enabled" else "disabled"
+
+    scx_path = Path("/etc/default/scx")
+    disk_sched: str | None = None
+    disk_line: int | None = None
+    if scx_path.is_file():
+        try:
+            parsed = config_structured.scx_parse(scx_path.read_text(encoding="utf-8", errors="replace"))
+            disk_sched = parsed["scheduler"] or None
+            disk_line = parsed["scheduler_line"]
+        except OSError:
+            pass
+
+    unit_info = ctx.system_units().get("scx.service") or {}
+    uf = unit_info.get("UnitFileState", "")
+    unit_enabled = uf in ("enabled", "enabled-runtime")
+    effective_disk = disk_sched if unit_enabled else "disabled"
+    if not scx_path.is_file() and not known:
+        sync = SYNC_ABSENT
+    elif live_sched == effective_disk:
+        sync = SYNC_LIVE
+    else:
+        sync = SYNC_DRIFT
+    detail = f"state={scx_state or 'disabled'}, ops={scx_ops or 'none'}, unit={uf or '?'}"
+    return LiveValue(
+        key=key, value=live_sched, disk=effective_disk, sync=sync,
+        source="/sys/kernel/sched_ext/root/ops", config_id="sys.scx",
+        path=str(scx_path) if scx_path.is_file() else None,
+        line=disk_line, detail=detail, choices=choices,
+    )
 
 
 def _probe_perf_key(ctx: _ProbeContext, key: str) -> LiveValue:
@@ -898,48 +660,7 @@ def _probe_perf_key(ctx: _ProbeContext, key: str) -> LiveValue:
         )
 
     if key == "perf.scx_scheduler":
-        choices = installed_scx_schedulers()
-        known = [c[0] for c in choices if c[0] != "disabled"]
-        scx_state = ""
-        scx_ops = ""
-        try:
-            scx_state = Path("/sys/kernel/sched_ext/state").read_text(encoding="utf-8").strip()
-        except OSError:
-            pass
-        try:
-            scx_ops = Path("/sys/kernel/sched_ext/root/ops").read_text(encoding="utf-8").strip()
-        except OSError:
-            pass
-        live_sched = parse_scx_ops(scx_ops, known) if scx_state == "enabled" else "disabled"
-
-        scx_path = Path("/etc/default/scx")
-        disk_sched: str | None = None
-        disk_line: int | None = None
-        if scx_path.is_file():
-            try:
-                parsed = config_structured.scx_parse(scx_path.read_text(encoding="utf-8", errors="replace"))
-                disk_sched = parsed["scheduler"] or None
-                disk_line = parsed["scheduler_line"]
-            except OSError:
-                pass
-
-        unit_info = ctx.system_units().get("scx.service") or {}
-        uf = unit_info.get("UnitFileState", "")
-        unit_enabled = uf in ("enabled", "enabled-runtime")
-        effective_disk = disk_sched if unit_enabled else "disabled"
-        if not scx_path.is_file() and not known:
-            sync = SYNC_ABSENT
-        elif live_sched == effective_disk:
-            sync = SYNC_LIVE
-        else:
-            sync = SYNC_DRIFT
-        detail = f"state={scx_state or 'disabled'}, ops={scx_ops or 'none'}, unit={uf or '?'}"
-        return LiveValue(
-            key=key, value=live_sched, disk=effective_disk, sync=sync,
-            source="/sys/kernel/sched_ext/root/ops", config_id="sys.scx",
-            path=str(scx_path) if scx_path.is_file() else None,
-            line=disk_line, detail=detail, choices=choices,
-        )
+        return _probe_scx_scheduler(ctx, key)
 
     if key == "perf.earlyoom_enabled":
         return _probe_unit(
@@ -1019,7 +740,7 @@ def _probe_gaming_key(ctx: _ProbeContext, key: str) -> LiveValue:
     st = ctx._run(["waydroid", "status"], cap=1.0)
     session_running = bool(
         st and st.returncode == 0
-        and re.search(r"^\s*Session:\s*RUNNING\b", st.stdout, re.M)
+        and _WAYDROID_RUN_RE.search(st.stdout)
     )
     if not session_running:
         return _cached_fallback(key, source=f"waydroid prop get {prop}", detail="waydroid session not running")
@@ -1029,10 +750,6 @@ def _probe_gaming_key(ctx: _ProbeContext, key: str) -> LiveValue:
         return LiveValue(key=key, value=val, disk=val, sync=SYNC_LIVE,
                          source=f"waydroid prop get {prop}", config_id=None, path=None, line=None)
     return _cached_fallback(key, source=f"waydroid prop get {prop}", detail="prop query failed")
-
-
-def _strip_url_scheme(u: str) -> str:
-    return re.sub(r"^[a-zA-Z0-9+.-]+://", "", u)
 
 
 def _probe_proxy_key(ctx: _ProbeContext, key: str) -> LiveValue:
@@ -1541,8 +1258,8 @@ def probe_live_values(keys: Iterable[str], *, base: Path | None = None,
                     continue
                 if lv.sync not in (SYNC_UNKNOWN, SYNC_ABSENT) and lv.value is not None:
                     frontend_state.mirror(key, lv.value)
-        except Exception:
-            pass
+        except (ImportError, OSError, ValueError, TypeError) as exc:
+            _LOG.debug("Unable to mirror live probe results: %s", exc)
     return results
 
 

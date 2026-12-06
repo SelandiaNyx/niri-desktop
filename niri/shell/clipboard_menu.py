@@ -16,7 +16,6 @@ Performance & UX invariants:
 """
 from __future__ import annotations
 
-import array
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -24,8 +23,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import socket
-import struct
 import subprocess
 import sys
 import tempfile
@@ -39,14 +36,26 @@ gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, GtkLayerShell, Pango
 
+_HERE = str(Path(__file__).resolve().parent)
 BASE = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 
+from _ui_runtime import rgba_visual_or_none, safe_source_remove, sanitize_untrusted_text, widget_alive
+from _ui_wl_paste import (  # noqa: F401 - backward-compatible re-exports
+    _MAX_WL_READ_BYTES,
+    _send_paste_virtual_keyboard,
+    _wl_pack_msg,
+    _wl_pack_str,
+    _wl_read_until_sync,
+)
 from appearance import load_settings
 from control_widgets import icon, pack, prepare_icon_theme, style
 import domain_art
 from i18n import tr
 import io_utils
+
+_THEME_PROVIDERS: list[Gtk.CssProvider] = []
 
 _BINARY_IMAGE_RE = re.compile(r"^\[\[ binary data .+ (png|jpe?g|webp|bmp|gif|tiff|avif) .+ \]\]$", re.IGNORECASE)
 _URL_RE = re.compile(r"^https?://\S+", re.IGNORECASE)
@@ -253,8 +262,10 @@ def clear_all_history() -> None:
     try:
         subprocess.Popen(
             ["notify-send", "-a", "Selandia Niri", "--", tr("Clipboard history cleared", "剪贴板历史已清空")],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
     except OSError:
         pass
@@ -281,150 +292,6 @@ def detect_target_is_terminal() -> bool:
         return app_id in _TERMINAL_APP_IDS or any(tok in app_id for tok in ("terminal", "alacritty", "kitty", "wezterm", "ghostty"))
     except Exception:
         return False
-
-
-def _wl_pack_msg(obj_id: int, opcode: int, payload: bytes = b"") -> bytes:
-    size = 8 + len(payload)
-    return struct.pack("<II", obj_id, (size << 16) | opcode) + payload
-
-
-def _wl_pack_str(text: str) -> bytes:
-    raw = text.encode("utf-8") + b"\x00"
-    pad = (4 - (len(raw) % 4)) % 4
-    return struct.pack("<I", len(raw)) + raw + (b"\x00" * pad)
-
-
-def _send_paste_virtual_keyboard(*, shift: bool = False) -> bool:
-    """Send Ctrl+V (or Ctrl+Shift+V) natively over Wayland ``zwp_virtual_keyboard_v1``."""
-    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
-    display = os.environ.get("WAYLAND_DISPLAY", "")
-    if not runtime_dir or not display:
-        return False
-    sock_path = os.path.join(runtime_dir, display)
-    if not os.path.exists(sock_path):
-        return False
-
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(1.2)
-    try:
-        sock.connect(sock_path)
-        # wl_display(1).get_registry(2) + sync(3)
-        sock.sendall(_wl_pack_msg(1, 1, struct.pack("<I", 2)) + _wl_pack_msg(1, 0, struct.pack("<I", 3)))
-
-        globals_found: dict[str, tuple[int, int]] = {}
-        buf = b""
-        done = False
-        while not done:
-            chunk = sock.recv(65536)
-            if not chunk:
-                break
-            buf += chunk
-            off = 0
-            while off + 8 <= len(buf):
-                oid, word = struct.unpack_from("<II", buf, off)
-                size = word >> 16
-                op = word & 0xFFFF
-                if size < 8:
-                    return False
-                if off + size > len(buf):
-                    break
-                payload = buf[off + 8:off + size]
-                off += size
-                if oid == 2 and op == 0:
-                    if len(payload) < 8:
-                        return False
-                    name, slen = struct.unpack_from("<II", payload, 0)
-                    pad = (4 - (slen % 4)) % 4
-                    if slen == 0 or 8 + slen + pad + 4 > len(payload):
-                        return False
-                    iface = payload[8:8 + slen - 1].decode("utf-8", "replace")
-                    ver = struct.unpack_from("<I", payload, 8 + slen + pad)[0]
-                    globals_found[iface] = (name, ver)
-                elif oid == 3 and op == 0:
-                    done = True
-            buf = buf[off:]
-
-        if "wl_seat" not in globals_found or "zwp_virtual_keyboard_manager_v1" not in globals_found:
-            return False
-
-        seat_name, seat_ver = globals_found["wl_seat"]
-        vk_name, _vk_ver = globals_found["zwp_virtual_keyboard_manager_v1"]
-        sock.sendall(
-            _wl_pack_msg(2, 0, struct.pack("<I", seat_name) + _wl_pack_str("wl_seat") + struct.pack("<II", min(seat_ver, 5), 4))
-            + _wl_pack_msg(2, 0, struct.pack("<I", vk_name) + _wl_pack_str("zwp_virtual_keyboard_manager_v1") + struct.pack("<II", 1, 5))
-            + _wl_pack_msg(5, 0, struct.pack("<II", 4, 6))
-        )
-
-        # Minimal valid evdev XKB keymap covering LCTL(29+8=37), LFSH(42+8=50), V(47+8=55)
-        keymap = (
-            'xkb_keymap {\n'
-            'xkb_keycodes "evdev" { minimum = 8; maximum = 255; <LCTL> = 37; <LFSH> = 50; <AB04> = 55; };\n'
-            'xkb_types "basic" { virtual_modifiers LevelThree; '
-            'type "ONE_LEVEL" { modifiers=none; level_name[Level1]="Any"; }; '
-            'type "TWO_LEVEL" { modifiers=Shift; map[Shift]=Level2; level_name[Level1]="Base"; level_name[Level2]="Shift"; }; };\n'
-            'xkb_compatibility "basic" { interpret Any+AnyOf(all) { action=SetMods(modifiers=modMapMods); }; };\n'
-            'xkb_symbols "pc" { key <LCTL> { [ Control_L ] }; key <LFSH> { [ Shift_L ] }; key <AB04> { [ v, V ] }; '
-            'modifier_map Control { <LCTL> }; modifier_map Shift { <LFSH> }; };\n'
-            '};\n'
-        ).encode("utf-8") + b"\x00"
-
-        fd = os.memfd_create("selandia-vk-paste")
-        try:
-            os.write(fd, keymap)
-            os.lseek(fd, 0, os.SEEK_SET)
-            msg = _wl_pack_msg(6, 0, struct.pack("<II", 1, len(keymap)))
-            sock.sendmsg([msg], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
-        finally:
-            os.close(fd)
-
-        # Linux evdev keycodes: KEY_LEFTCTRL=29, KEY_LEFTSHIFT=42, KEY_V=47
-        # XKB modifier masks: Shift=1, Control=4
-        ts = int(time.monotonic() * 1000) & 0xFFFFFFFF
-        mods_mask = 5 if shift else 4
-        press_seq = _wl_pack_msg(6, 1, struct.pack("<III", ts, 29, 1))
-        if shift:
-            press_seq += _wl_pack_msg(6, 1, struct.pack("<III", (ts + 2) & 0xFFFFFFFF, 42, 1))
-        press_seq += _wl_pack_msg(6, 2, struct.pack("<IIII", mods_mask, 0, 0, 0))
-        press_seq += _wl_pack_msg(6, 1, struct.pack("<III", (ts + 5) & 0xFFFFFFFF, 47, 1))
-        sock.sendall(press_seq)
-        time.sleep(0.025)
-
-        ts2 = (ts + 30) & 0xFFFFFFFF
-        rel_seq = _wl_pack_msg(6, 1, struct.pack("<III", ts2, 47, 0))
-        if shift:
-            rel_seq += _wl_pack_msg(6, 1, struct.pack("<III", (ts2 + 2) & 0xFFFFFFFF, 42, 0))
-        rel_seq += _wl_pack_msg(6, 1, struct.pack("<III", (ts2 + 4) & 0xFFFFFFFF, 29, 0))
-        rel_seq += _wl_pack_msg(6, 2, struct.pack("<IIII", 0, 0, 0, 0))
-        rel_seq += _wl_pack_msg(6, 3)  # destroy virtual keyboard
-        rel_seq += _wl_pack_msg(1, 0, struct.pack("<I", 7))  # wl_display.sync(7)
-        sock.sendall(rel_seq)
-
-        # Wait for sync roundtrip so compositor processes release before socket closes
-        buf = b""
-        done = False
-        while not done:
-            chunk = sock.recv(65536)
-            if not chunk:
-                break
-            buf += chunk
-            off = 0
-            while off + 8 <= len(buf):
-                oid, word = struct.unpack_from("<II", buf, off)
-                size = word >> 16
-                op = word & 0xFFFF
-                if size < 8:
-                    return False
-                if off + size > len(buf):
-                    break
-                off += size
-                if oid == 7 and op == 0:
-                    done = True
-            buf = buf[off:]
-        return True
-    except (OSError, struct.error, ValueError):
-        return False
-    finally:
-        sock.close()
 
 
 def trigger_paste_now(*, shift: bool = False, delay_ms: int = 85) -> bool:
@@ -552,6 +419,9 @@ def load_theme() -> dict:
         settings.set_property("gtk-application-prefer-dark-theme", prefs.get("color_mode", "dark") == "dark")
     screen = Gdk.Screen.get_default()
     if screen is not None:
+        for old in _THEME_PROVIDERS:
+            Gtk.StyleContext.remove_provider_for_screen(screen, old)
+        _THEME_PROVIDERS.clear()
         for path in (BASE / "shell/style.css", BASE / "theme/panel.css"):
             if not path.is_file():
                 continue
@@ -559,25 +429,33 @@ def load_theme() -> dict:
                 provider = Gtk.CssProvider()
                 provider.load_from_path(str(path))
                 Gtk.StyleContext.add_provider_for_screen(screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+                _THEME_PROVIDERS.append(provider)
             except (GLib.Error, OSError):
                 continue
         try:
             local = Gtk.CssProvider()
             local.load_from_data(_CLIPBOARD_CSS)
             Gtk.StyleContext.add_provider_for_screen(screen, local, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+            _THEME_PROVIDERS.append(local)
         except GLib.Error:
             pass
     return prefs
 
 
-def _configure_layer(window: Gtk.Window, width: int, height: int = -1):
+def _quit_app(window: Gtk.ApplicationWindow) -> None:
+    app = window.get_application()
+    if app is not None:
+        app.quit()
+
+
+def _configure_layer(window: Gtk.Window, width: int, height: int = -1) -> None:
     window.set_decorated(False)
     window.set_resizable(False)
     window.set_app_paintable(True)
     window.set_default_size(width, height)
     window.set_size_request(width, height)
-    visual = window.get_screen().get_rgba_visual()
-    if visual:
+    visual = rgba_visual_or_none(window)
+    if visual is not None:
         window.set_visual(visual)
     ctx = window.get_style_context()
     ctx.add_class("glass-window")
@@ -609,7 +487,7 @@ class ConfirmClearWindow(Gtk.ApplicationWindow):
         pack(header, icon("edit-clear-all-symbolic", 18))
         pack(header, style(Gtk.Label(label=tr("Clear Clipboard", "清空剪贴板"), xalign=0), "control-heading"), True)
         close_btn = style(Gtk.Button(label="×"), "close-button")
-        close_btn.connect("clicked", lambda _: self.get_application().quit())
+        close_btn.connect("clicked", lambda _: _quit_app(self))
         pack(header, close_btn)
 
         body = pack(surface, style(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12), "panel-content"))
@@ -623,7 +501,7 @@ class ConfirmClearWindow(Gtk.ApplicationWindow):
 
         btns = pack(body, Gtk.Box(spacing=10))
         self.cancel_btn = pack(btns, style(Gtk.Button(label=tr("Cancel", "取消")), "text-button"), True)
-        self.cancel_btn.connect("clicked", lambda _: self.get_application().quit())
+        self.cancel_btn.connect("clicked", lambda _: _quit_app(self))
         self.confirm_btn = pack(btns, style(Gtk.Button(label=tr("Clear All", "确认清空")), "power-button"), True)
         self.confirm_btn.connect("clicked", self._confirm)
 
@@ -632,7 +510,7 @@ class ConfirmClearWindow(Gtk.ApplicationWindow):
 
     def _on_key(self, _w, event):
         if event.keyval == Gdk.KEY_Escape:
-            self.get_application().quit()
+            _quit_app(self)
             return True
         if event.keyval in (Gdk.KEY_Left, Gdk.KEY_Right, Gdk.KEY_KP_Left, Gdk.KEY_KP_Right):
             target = self.confirm_btn if self.get_focus() is self.cancel_btn else self.cancel_btn
@@ -671,6 +549,11 @@ class ClipboardWindow(Gtk.ApplicationWindow):
         self._target_is_terminal = False
         self._shift_click_copy_only = False
         self._pending_items: list[dict] = []
+        self._batch_idle_id: int | None = None
+        self._idle_lock = threading.Lock()
+        self._pending_idles: set[int] = set()
+        self._cached_query: str | None = None
+        self._cached_terms: tuple[str, ...] = ()
         self._thumbs_queued = 0
         self.entries: list[dict] = []
         self.rows: list[Gtk.ListBoxRow] = []
@@ -705,7 +588,7 @@ class ClipboardWindow(Gtk.ApplicationWindow):
 
         close_btn = style(Gtk.Button(label="×"), "close-button")
         close_btn.set_valign(Gtk.Align.CENTER)
-        close_btn.connect("clicked", lambda _: self.get_application().quit())
+        close_btn.connect("clicked", lambda _: _quit_app(self))
         pack(header, close_btn)
 
         body = pack(surface, style(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10), "panel-content"), True)
@@ -754,8 +637,40 @@ class ClipboardWindow(Gtk.ApplicationWindow):
         self.connect("map", lambda *_: self.search.grab_focus())
         self._load_async()
 
+    def _schedule_idle(self, fn) -> None:
+        if not self._alive:
+            return
+        sid_box: list[int | None] = [None]
+
+        def _wrapped() -> bool:
+            with self._idle_lock:
+                sid = sid_box[0]
+                if sid is not None:
+                    self._pending_idles.discard(sid)
+            if self._alive:
+                fn()
+            return GLib.SOURCE_REMOVE
+
+        with self._idle_lock:
+            if not self._alive:
+                return
+            sid = GLib.idle_add(_wrapped)
+            sid_box[0] = sid
+            self._pending_idles.add(sid)
+
+    def _cancel_batch_idle(self) -> None:
+        if self._batch_idle_id is not None:
+            safe_source_remove(self._batch_idle_id)
+            self._batch_idle_id = None
+
     def _on_destroy(self, *_):
         self._alive = False
+        self._cancel_batch_idle()
+        with self._idle_lock:
+            pending = tuple(self._pending_idles)
+            self._pending_idles.clear()
+        for sid in pending:
+            safe_source_remove(sid)
         self.pool.shutdown(wait=False, cancel_futures=True)
         self.delete_pool.shutdown(wait=False, cancel_futures=False)
 
@@ -794,8 +709,11 @@ class ClipboardWindow(Gtk.ApplicationWindow):
                 items = read_history()
             except Exception:
                 load_failed = True
-            GLib.idle_add(self._populate, items, is_term, load_failed)
-        self.pool.submit(worker)
+            self._schedule_idle(lambda: self._populate(items, is_term, load_failed))
+        try:
+            self.pool.submit(worker)
+        except RuntimeError:
+            pass
 
     def _make_row(self, item: dict, display_idx: int) -> Gtk.ListBoxRow:
         row = Gtk.ListBoxRow()
@@ -826,7 +744,7 @@ class ClipboardWindow(Gtk.ApplicationWindow):
             col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
             col.set_valign(Gtk.Align.CENTER)
             pack(col, style(Gtk.Label(label=tr("Image", "图片"), xalign=0), "control-label"))
-            meta = style(Gtk.Label(label=item["preview"].strip("[] "), xalign=0), "hint")
+            meta = style(Gtk.Label(label=sanitize_untrusted_text(item["preview"].strip("[] ")), xalign=0), "hint")
             meta.set_ellipsize(Pango.EllipsizeMode.END)
             meta.set_max_width_chars(36)
             pack(col, meta)
@@ -835,7 +753,7 @@ class ClipboardWindow(Gtk.ApplicationWindow):
                 self._thumbs_queued += 1
                 self._queue_thumb(item["raw"], item.get("id", ""), img)
         else:
-            lbl = Gtk.Label(label=item["preview"], xalign=0)
+            lbl = Gtk.Label(label=sanitize_untrusted_text(item["preview"], max_len=400), xalign=0)
             lbl.set_ellipsize(Pango.EllipsizeMode.END)
             lbl.set_lines(2)
             lbl.set_line_wrap(True)
@@ -854,8 +772,9 @@ class ClipboardWindow(Gtk.ApplicationWindow):
         return row
 
     def _populate(self, items: list[dict], target_is_terminal: bool = False, load_failed: bool = False):
-        if not self._alive:
+        if not self._alive or not widget_alive(self.listbox):
             return GLib.SOURCE_REMOVE
+        self._cancel_batch_idle()
         self._target_is_terminal = target_is_terminal
         self.entries = items
         for child in self.listbox.get_children():
@@ -880,11 +799,12 @@ class ClipboardWindow(Gtk.ApplicationWindow):
         if self.rows:
             self.listbox.select_row(self.rows[0])
         if self._pending_items:
-            GLib.idle_add(self._append_next_batch)
+            self._batch_idle_id = GLib.idle_add(self._append_next_batch)
         return GLib.SOURCE_REMOVE
 
     def _append_next_batch(self):
-        if not self._alive or not self._pending_items:
+        if not self._alive or not self._pending_items or not widget_alive(self.listbox):
+            self._batch_idle_id = None
             return GLib.SOURCE_REMOVE
         chunk = self._pending_items[:IDLE_BATCH_ROWS]
         del self._pending_items[:IDLE_BATCH_ROWS]
@@ -895,23 +815,39 @@ class ClipboardWindow(Gtk.ApplicationWindow):
             row.show_all()
             self.rows.append(row)
         self._update_summary()
-        return GLib.SOURCE_CONTINUE if self._pending_items else GLib.SOURCE_REMOVE
+        if self._pending_items:
+            return GLib.SOURCE_CONTINUE
+        self._batch_idle_id = None
+        return GLib.SOURCE_REMOVE
 
     def _queue_thumb(self, raw_line: str, item_id: str, image_widget: Gtk.Image):
+        if not self._alive:
+            return
+
         def worker():
             if not self._alive:
                 return
             pix = decode_thumbnail(raw_line, item_id=item_id)
             if pix is not None and self._alive:
                 def apply():
-                    if self._alive and image_widget.get_parent() is not None:
+                    if self._alive and widget_alive(image_widget) and image_widget.get_parent() is not None:
                         image_widget.set_from_pixbuf(pix)
-                    return GLib.SOURCE_REMOVE
-                GLib.idle_add(apply)
-        self.pool.submit(worker)
+                self._schedule_idle(apply)
+
+        try:
+            self.pool.submit(worker)
+        except RuntimeError:
+            pass
+
+    def _query_terms(self) -> tuple[str, ...]:
+        raw = self.search.get_text()
+        if raw != self._cached_query:
+            self._cached_query = raw
+            self._cached_terms = tuple(raw.strip().casefold().split())
+        return self._cached_terms
 
     def _matches(self, row: Gtk.ListBoxRow) -> bool:
-        terms = self.search.get_text().strip().casefold().split()
+        terms = self._query_terms()
         if not terms:
             return True
         hay = row._item["search"]
@@ -978,7 +914,11 @@ class ClipboardWindow(Gtk.ApplicationWindow):
                 delete_entry(raw)
             except (OSError, subprocess.SubprocessError):
                 pass
-        self.delete_pool.submit(_do_delete)
+        if self._alive:
+            try:
+                self.delete_pool.submit(_do_delete)
+            except RuntimeError:
+                pass
 
     def _activate_selected(self, *_args, auto_paste: bool = True):
         row = self.listbox.get_selected_row()
@@ -1052,7 +992,7 @@ class ClipboardWindow(Gtk.ApplicationWindow):
             elif self.search.get_text():
                 self.search.set_text("")
             else:
-                self.get_application().quit()
+                _quit_app(self)
             return True
         if self.confirm_bar.get_visible() and event.keyval in (Gdk.KEY_Left, Gdk.KEY_Right, Gdk.KEY_KP_Left, Gdk.KEY_KP_Right):
             target = self.confirm_ok if self.get_focus() is self.confirm_cancel else self.confirm_cancel

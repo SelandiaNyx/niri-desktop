@@ -63,6 +63,8 @@ PAGES = (
      "default applications browser mime language locale region date time timezone clock lunar startup autostart 默认应用 浏览器 语言 地区 时区 时钟 农历 开机自启"),
 )
 PAGE_KEYS = tuple(item[0] for item in PAGES)
+_PAGE_KEY_SET: frozenset[str] = frozenset(PAGE_KEYS)
+PAGE_BY_KEY: dict[str, tuple[str, str, str, str, str, str]] = {item[0]: item for item in PAGES}
 
 PAGE_SUBTITLES: dict[str, tuple[str, str]] = {
     "quick": ("Performance mode, quick toggles, media playback, live metrics, and common actions", "性能模式、常用开关、媒体播放、实时状态与快捷操作"),
@@ -204,6 +206,6 @@ def resolve_route(key: str) -> tuple[str, str | None]:
     """Resolve a canonical page key or legacy alias into ``(page_key, subtab)``."""
     if key in PAGE_ALIASES:
         return PAGE_ALIASES[key]
-    if key in PAGE_KEYS:
+    if key in _PAGE_KEY_SET:
         return key, None
     return "quick", None

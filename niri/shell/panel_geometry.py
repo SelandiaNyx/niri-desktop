@@ -20,21 +20,21 @@ def dimensions(mode, width, height):
     return min(target_width, available_width), min(target_height, available_height)
 
 
-def reserved_bar_height(font_size=16):
+def reserved_bar_height(font_size: float = 16) -> int:
     """Read the bar's existing reservation formula without changing the bar."""
     try:
         from bar_backend import reserved_height
         return max(1, int(reserved_height(font_size)))
-    except Exception:
+    except (ImportError, OSError, TypeError, ValueError):
         # Keep drawer placement usable if an optional bar dependency is absent.
         return max(44, round(float(font_size) * 2.8 + 22))
 
 
-def drawer_top_margin(font_size=16, gap=DRAWER_TOP_GAP):
+def drawer_top_margin(font_size: float = 16, gap: int = DRAWER_TOP_GAP) -> int:
     return max(1, reserved_bar_height(font_size) + max(0, int(gap)))
 
 
-def drawer_geometry(side, width, height, font_size=16, gap=DRAWER_TOP_GAP):
+def drawer_geometry(side: str, width: int, height: int, font_size: float = 16, gap: int = DRAWER_TOP_GAP) -> tuple[int, int, int]:
     """Fixed width plus the vertical span left by the bar reservation."""
     monitor_width = max(1, int(width))
     target_width = DRAWER_WIDTHS.get(side, 440)
