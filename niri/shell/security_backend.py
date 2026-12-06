@@ -11,11 +11,14 @@ import shutil
 import subprocess
 
 from i18n import tr
+import io_utils
 import polkit_helper
 
-ENV = dict(os.environ, LC_ALL="C")
+ENV = dict(os.environ, LC_ALL="C")  # Backward-compatible export; calls use io_utils.c_utf8_env().
 _RULE_LINE_RE = re.compile(r"^\[\s*(\d+)\]\s+(.+?)\s{2,}(ALLOW|DENY|REJECT|LIMIT)(?:\s+(IN|OUT|FWD))?(?:\s+(.*))?$")
 _UFW_ENABLED_RE = re.compile(r"^\s*ENABLED\s*=\s*['\"]?(yes|no)['\"]?\s*$", re.IGNORECASE)
+_UFW_DEFAULT_IN_RE = re.compile(r"(\w+)\s*\(incoming\)")
+_UFW_DEFAULT_OUT_RE = re.compile(r"(\w+)\s*\(outgoing\)")
 _UFW_DEFAULT_POLICY_MAP = {
     "DROP": "deny",
     "ACCEPT": "allow",
@@ -71,7 +74,7 @@ def _probe_docker_state() -> tuple[bool, bool]:
         try:
             r = subprocess.run(
                 ["systemctl", "is-active", "docker.service"],
-                capture_output=True, text=True, env=ENV, timeout=3,
+                capture_output=True, text=True, env=io_utils.c_utf8_env(), timeout=3,
             )
             active = r.stdout.strip() == "active"
             if active:
@@ -105,8 +108,8 @@ def _parse_ufw_status(text: str) -> dict:
         if line.startswith("Status:"):
             active = "active" in line.lower() and "inactive" not in line.lower()
         elif line.startswith("Default:"):
-            m_in = re.search(r"(\w+)\s*\(incoming\)", line)
-            m_out = re.search(r"(\w+)\s*\(outgoing\)", line)
+            m_in = _UFW_DEFAULT_IN_RE.search(line)
+            m_out = _UFW_DEFAULT_OUT_RE.search(line)
             if m_in:
                 default_in = m_in.group(1)
             if m_out:
@@ -139,13 +142,17 @@ def read_ufw(*, privileged: bool = False) -> dict:
             "docker_installed": docker_installed, "docker_active": docker_active,
             "docker_warning": "",
         }
+    env = io_utils.c_utf8_env()
     svc_active = False
     svc_enabled = False
     if shutil.which("systemctl"):
-        r1 = subprocess.run(["systemctl", "is-active", "ufw.service"], capture_output=True, text=True, env=ENV, timeout=4)
-        svc_active = r1.stdout.strip() == "active"
-        r2 = subprocess.run(["systemctl", "is-enabled", "ufw.service"], capture_output=True, text=True, env=ENV, timeout=4)
-        svc_enabled = r2.stdout.strip() == "enabled"
+        try:
+            r1 = subprocess.run(["systemctl", "is-active", "ufw.service"], capture_output=True, text=True, env=env, timeout=4)
+            svc_active = r1.stdout.strip() == "active"
+            r2 = subprocess.run(["systemctl", "is-enabled", "ufw.service"], capture_output=True, text=True, env=env, timeout=4)
+            svc_enabled = r2.stdout.strip() in ("enabled", "enabled-runtime")
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     conf_enabled = read_ufw_conf_enabled()
     file_default_in, file_default_out = _read_ufw_default_policies()
@@ -175,7 +182,7 @@ def read_ufw(*, privileged: bool = False) -> dict:
 
     # Unprivileged check (works if user has permission or ufw allows reading)
     try:
-        res = subprocess.run(["ufw", "status", "numbered"], capture_output=True, text=True, env=ENV, timeout=4)
+        res = subprocess.run(["ufw", "status", "numbered"], capture_output=True, text=True, env=env, timeout=4)
         if res.returncode == 0:
             parsed = _parse_ufw_status(res.stdout)
             if not parsed["default_in"] and file_default_in:
@@ -238,9 +245,20 @@ def delete_ufw_rule(rule_num: str) -> str:
 def read_account_state() -> dict:
     """Read current user account, privilege groups, hostname, and security daemons."""
     uid = os.getuid()
-    pw = pwd.getpwuid(uid)
-    user = pw.pw_name
-    groups = sorted({g.gr_name for g in grp.getgrall() if user in g.gr_mem or g.gr_gid == pw.pw_gid})
+    try:
+        pw = pwd.getpwuid(uid)
+        user = pw.pw_name
+        full_name = (pw.pw_gecos.split(",", 1)[0] or user).strip()
+        shell = pw.pw_shell
+        home_dir = pw.pw_dir
+        primary_gid = pw.pw_gid
+    except KeyError:
+        user = str(uid)
+        full_name = user
+        shell = os.environ.get("SHELL", "")
+        home_dir = str(Path.home())
+        primary_gid = os.getgid()
+    groups = sorted({g.gr_name for g in grp.getgrall() if user in g.gr_mem or g.gr_gid == primary_gid})
     polkit_running = False
     keyring_running = False
     if shutil.which("systemctl"):
@@ -263,22 +281,28 @@ def read_account_state() -> dict:
                 r"polkit-(kde|gnome)-authentication-agent-1|"
                 r"(lxqt-policykit|mate-polkit|xfce-polkit)"
             )
-            polkit_running = subprocess.run(
-                ["pgrep", "-u", str(uid), "-f", agent_pattern],
-                capture_output=True, timeout=3,
-            ).returncode == 0
+            try:
+                polkit_running = subprocess.run(
+                    ["pgrep", "-u", str(uid), "-f", agent_pattern],
+                    capture_output=True, timeout=3,
+                ).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                pass
         if not keyring_running:
             # Linux truncates /proc/<pid>/comm at 15 chars ("gnome-keyring-d"), so match argv with -f.
-            keyring_running = subprocess.run(
-                ["pgrep", "-u", str(uid), "-f", r"(^|/)gnome-keyring-daemon($|[[:space:]])"],
-                capture_output=True, timeout=3,
-            ).returncode == 0
+            try:
+                keyring_running = subprocess.run(
+                    ["pgrep", "-u", str(uid), "-f", r"(^|/)gnome-keyring-daemon($|[[:space:]])"],
+                    capture_output=True, timeout=3,
+                ).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                pass
     return {
         "user": user,
-        "full_name": (pw.pw_gecos.split(",", 1)[0] or user).strip(),
+        "full_name": full_name,
         "uid": uid,
-        "shell": pw.pw_shell,
-        "home": pw.pw_dir,
+        "shell": shell,
+        "home": home_dir,
         "hostname": platform.node(),
         "groups": groups,
         "is_admin": "wheel" in groups or "sudo" in groups or uid == 0,

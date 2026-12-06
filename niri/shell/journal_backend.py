@@ -8,10 +8,12 @@ import re
 import shutil
 import subprocess
 
+import _sys_common
 from i18n import tr
+import io_utils
 
-ENV = dict(os.environ, LC_ALL="C")
-_UNIT_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9@._:-]{0,127}$")
+ENV = dict(os.environ, LC_ALL="C")  # Backward-compatible export; calls use io_utils.c_utf8_env().
+_UNIT_RE = _sys_common.UNIT_NAME_RE
 PRIORITIES = {
     "err": "3",
     "warning": "4",
@@ -33,11 +35,13 @@ def read_logs(*, scope: str = "user", severity: str = "warning", unit: str = "",
     if severity in PRIORITIES:
         argv.extend(["-p", PRIORITIES[severity]])
     cleaned_unit = unit.strip() if isinstance(unit, str) else ""
-    if cleaned_unit and _UNIT_RE.fullmatch(cleaned_unit):
+    if cleaned_unit:
+        if not _UNIT_RE.fullmatch(cleaned_unit):
+            return []
         argv.extend(["-u", cleaned_unit])
 
     try:
-        res = subprocess.run(argv, capture_output=True, text=True, env=ENV, timeout=10)
+        res = subprocess.run(argv, capture_output=True, text=True, env=io_utils.c_utf8_env(), timeout=10)
     except (OSError, subprocess.SubprocessError):
         return []
     if res.returncode != 0 and not res.stdout:
@@ -52,11 +56,13 @@ def read_logs(*, scope: str = "user", severity: str = "warning", unit: str = "",
             obj = json.loads(line)
         except ValueError:
             continue
+        if not isinstance(obj, dict):
+            continue
         msg = obj.get("MESSAGE", "")
         if isinstance(msg, list):
             try:
                 msg = bytes(msg).decode("utf-8", errors="replace")
-            except Exception:
+            except (TypeError, ValueError):
                 msg = str(msg)
         msg = str(msg).strip()
         if not msg:

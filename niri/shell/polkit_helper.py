@@ -12,15 +12,22 @@ import shutil
 import stat
 import subprocess
 
+import _sys_common
 from i18n import tr
 import io_utils
 
 _ORIG_WHICH = shutil.which
 _TRUSTED_BIN_ROOT = "/usr/bin"
-_UNIT_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9@._:-]{0,127}$")
+UNIT_RE = _sys_common.UNIT_NAME_RE
+_UNIT_RE = UNIT_RE
 _HOSTNAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$")
 _PORT_RE = re.compile(r"^(?:[1-9][0-9]{0,4}(?::[1-9][0-9]{0,4})?)$")
-_RULE_NUM_RE = re.compile(r"^[1-9][0-9]*$")
+_RULE_NUM_RE = re.compile(r"^[1-9][0-9]{0,5}$")
+
+
+def is_valid_unit_name(unit: object) -> bool:
+    """Return True if *unit* is a valid, safe systemd unit name."""
+    return _sys_common.is_valid_unit_name(unit)
 _ALLOWED_BINARIES = frozenset({
     "systemctl", "hostnamectl", "ufw", "paccache", "sysctl", "tailscale",
     "install", "udevadm",
@@ -235,7 +242,7 @@ def ufw_command(args: list[str]) -> str:
 
 
 def clean_pacman_cache() -> str:
-    if shutil.which("paccache"):
+    if _resolve_trusted_binary("paccache"):
         out_keep = run_privileged(["paccache", "-rk2"], timeout=60)
         out_uninstalled = run_privileged(["paccache", "-ruk0"], timeout=60)
         return "\n".join(part for part in (out_keep, out_uninstalled) if part)
@@ -291,6 +298,7 @@ def write_system_config(target_path: str, content: str) -> str:
     fd, tmp_name = tempfile.mkstemp(prefix="selandia-syscfg-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
             os.fchmod(fh.fileno(), 0o600)
             fh.write(content)
             fh.flush()
@@ -300,6 +308,11 @@ def write_system_config(target_path: str, content: str) -> str:
             timeout=25,
         )
     finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_name)
         except OSError:

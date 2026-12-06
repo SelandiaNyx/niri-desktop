@@ -13,202 +13,40 @@ Orchestrates multiple live Arch Linux & Niri subsystems together:
 from __future__ import annotations
 
 from contextlib import contextmanager
-import copy
 import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import subprocess
 import sys
 import threading
 import time
 
+import _sys_common
+import _sys_perf_rules as _rules
 from i18n import tr
 import io_utils
 
-MODES = (
-    {
-        "id": "eco",
-        "en": "Power Saver",
-        "zh": "节能模式",
-        "short_en": "Eco",
-        "short_zh": "节能",
-        "glyph": "󰌪",
-        "icon": "power-profile-power-saver-symbolic",
-        "ppd": "power-saver",
-        "desc_en": "power-saver profile with reduced CPU frequency and lower fan speed",
-        "desc_zh": "启用 power-saver 电源档位，降低处理器频率、功耗与风扇转速",
-    },
-    {
-        "id": "balanced",
-        "en": "Balanced",
-        "zh": "平衡模式",
-        "short_en": "Bal",
-        "short_zh": "平衡",
-        "glyph": "󰾅",
-        "icon": "power-profile-balanced-symbolic",
-        "ppd": "balanced",
-        "desc_en": "balanced profile for general desktop, development, and media workloads",
-        "desc_zh": "启用 balanced 电源档位，兼顾日常办公、开发与影音负载",
-    },
-    {
-        "id": "performance",
-        "en": "Performance",
-        "zh": "高性能",
-        "short_en": "Perf",
-        "short_zh": "性能",
-        "glyph": "󱐋",
-        "icon": "power-profile-performance-symbolic",
-        "ppd": "performance",
-        "desc_en": "performance profile with unrestricted CPU boost clocks and 512-frame PipeWire buffer",
-        "desc_zh": "启用 performance 电源档位，解除睿频限制并将 PipeWire 设为 512 帧缓冲",
-    },
-    {
-        "id": "gaming",
-        "en": "Gaming",
-        "zh": "游戏模式",
-        "short_en": "Game",
-        "short_zh": "游戏",
-        "glyph": "󰊗",
-        "icon": "input-gaming-symbolic",
-        "ppd": "performance",
-        "desc_en": "Maximum-performance EPP + dynamic VRR + 256-frame low-latency audio + gaming DND",
-        "desc_zh": "最高性能 EPP + 动态 VRR + 256 帧低延迟音频 + 游戏免打扰",
-    },
-)
-MODE_IDS = tuple(m["id"] for m in MODES)
-MODE_MAP = {m["id"]: m for m in MODES}
-_MODE_PRIORITY = {"eco": 0, "balanced": 1, "performance": 2, "gaming": 3}
-_PPD_TO_MODE = {"power-saver": "eco", "balanced": "balanced", "performance": "performance"}
-_WRAPPER_APP_IDS = frozenset({
-    "gamescope",
-    "steam_app_0",
-    "steam_app_default",
-    "wine",
-    "explorer.exe",
-})
-_EXEC_WRAPPERS = frozenset({
-    "env", "sh", "bash", "zsh", "fish", "python", "python3",
-    "flatpak", "gamemoderun", "gamescope", "mangohud", "gpu-run",
-    "prime-run", "dbus-launch", "xdg-open", "setsid", "nohup",
-})
-
-DEFAULT_POLICY = {
-    "mode": "balanced",
-    "work_mode": "balanced",
-    "auto_dynamic": True,
-    "app_rules": [],
-    "auto_rule_active": False,
-    "gaming_vrr": True,
-    "gaming_low_latency_audio": True,
-    "gaming_auto_dnd": True,
-    "gaming_mute_wallpaper": True,
-    "gaming_pause_wallpaper": False,
-    "source": "manual",
-    "reason": "",
-    "manual_lock": False,
-    "hw_applied": False,
-    "auto_vrr_outputs": [],
-    "auto_dnd_restorable": False,
-    "auto_audio_quantum_override": "",
-    "auto_wallpaper_paused": False,
-    "subsystems_applied": [],
-}
+MODES = _rules.MODES
+MODE_IDS = _rules.MODE_IDS
+MODE_MAP = _rules.MODE_MAP
+_MODE_PRIORITY = _rules.MODE_PRIORITY
+_PPD_TO_MODE = _rules.PPD_TO_MODE
+_WRAPPER_APP_IDS = _rules.WRAPPER_APP_IDS
+_EXEC_WRAPPERS = _rules.EXEC_WRAPPERS
+DEFAULT_POLICY = _rules.DEFAULT_POLICY
+_GAME_APP_TOKENS = _rules.GAME_APP_TOKENS
+_NON_GAME_APP_TOKENS = _rules.NON_GAME_APP_TOKENS
 
 _PERF_LOCK = threading.RLock()
 _SAVED_CACHE_LOCK = threading.Lock()
 _SAVED_CACHE: tuple[str, int, int, dict] | None = None
-_AMD_APU_MAX_VRAM_BYTES = 2 * 1024 ** 3
-
-# Known game clients, Proton/Wine/Gamescope wrappers & popular native/Wine titles.
-_GAME_APP_TOKENS = (
-    "steam_app_",
-    "gamescope",
-    "lutris",
-    "wine",
-    "proton",
-    "retroarch",
-    "rpcs3",
-    "ryujinx",
-    "yuzu",
-    "suyu",
-    "dolphin-emu",
-    "pcsx2",
-    "ppsspp",
-    "cemu",
-    "minecraft",
-    "hmcl",
-    "prismlauncher",
-    "azurpromilia",
-    "wuthering",
-    "client-win64-shipping",
-    "starrail",
-    "genshin",
-    "zenless",
-    "eldenring",
-    "cyberpunk",
-    "cs2",
-    "dota2",
-    "factorio",
-    "terraria",
-    "stardew",
-    "hollow_knight",
-    "waydroid",
-)
-
-# Media players, browsers & productivity apps that should NEVER trigger Gaming mode
-# even when fullscreen.
-_NON_GAME_APP_TOKENS = (
-    "firefox",
-    "firefox-developer-edition",
-    "chromium",
-    "google-chrome",
-    "brave",
-    "zen",
-    "zen-browser",
-    "vivaldi",
-    "mpv",
-    "vlc",
-    "celluloid",
-    "totem",
-    "alacritty",
-    "kitty",
-    "foot",
-    "wezterm",
-    "ghostty",
-    "code",
-    "code-oss",
-    "codium",
-    "antigravity",
-    "jetbrains",
-    "neovide",
-    "obsidian",
-    "libreoffice",
-    "gimp",
-    "blender",
-    "kdenlive",
-    "obs",
-    "dolphin",
-    "nautilus",
-    "thunar",
-    "discord",
-    "vesktop",
-    "telegram",
-    "telegram-desktop",
-    "spotify",
-    "protonvpn",
-    "proton-vpn",
-    "protonvpn-app",
-    "protonmail",
-    "proton-mail",
-    "protonpass",
-    "proton-pass",
-    "winecfg",
-    "selandia",
-    "steam",  # Steam launcher UI itself (actual games have steam_app_<id>)
-)
+_AMD_APU_MAX_VRAM_BYTES = _sys_common._AMD_APU_MAX_VRAM_BYTES
+_PW_QUANTUM_RE = re.compile(r"\bdefault\.clock\.quantum\s*=\s*(\d+)\b")
+_PPD_ACTIVE_RE = re.compile(r"^\s*\*\s*(power-saver|balanced|performance):", re.MULTILINE)
+_PPD_AVAIL_RE = re.compile(r"^\s*\*?\s*(power-saver|balanced|performance):", re.MULTILINE)
+_OUTPUT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 def state_path() -> Path:
@@ -287,7 +125,7 @@ def _pipewire_baseline_quantum() -> str:
             line = raw.split("#", 1)[0].strip()
             if not line:
                 continue
-            m = re.search(r"\bdefault\.clock\.quantum\s*=\s*(\d+)\b", line)
+            m = _PW_QUANTUM_RE.search(line)
             if m:
                 val = int(m.group(1))
                 if 16 <= val <= 8192:
@@ -312,70 +150,10 @@ def active_pipewire_quantum_override() -> dict | None:
     return None
 
 
-def _clean_rule_text(value: object, *, limit: int = 128) -> str:
-    if not isinstance(value, str):
-        return ""
-    cleaned = value.replace("\r", "").replace("\n", "").replace("\0", "").strip()
-    return cleaned[:limit]
-
-
-def normalize_app_rule(rule: dict) -> dict:
-    """Validate and normalize a single running-app scheduling filter rule."""
-    if not isinstance(rule, dict):
-        raise ValueError(tr("Invalid application rule", "无效的应用调度规则"))
-    match = _clean_rule_text(rule.get("match"), limit=128)
-    title = _clean_rule_text(rule.get("title"), limit=128)
-    if not match and not title:
-        raise ValueError(tr("Specify an app_id/process name or window title keyword", "请填写应用标识（app_id/进程名）或窗口标题关键词"))
-    mode = str(rule.get("mode") or "performance").strip().lower()
-    if mode not in MODE_MAP:
-        raise ValueError(tr("Unsupported performance mode", "不支持的性能模式"))
-    raw_aliases = rule.get("aliases")
-    aliases: list[str] = []
-    seen_alias: set[str] = set()
-    if isinstance(raw_aliases, (list, tuple)):
-        for item in raw_aliases:
-            tok = _clean_rule_text(item, limit=128).lower()
-            if tok and tok != match.lower() and tok not in seen_alias:
-                seen_alias.add(tok)
-                aliases.append(tok)
-                if len(aliases) >= 8:
-                    break
-    rule_id = _clean_rule_text(rule.get("id"), limit=160)
-    if not rule_id:
-        rule_id = f"{match.lower()}|{title.lower()}" if title else match.lower()
-    label = _clean_rule_text(rule.get("label"), limit=128)
-    if not label:
-        label = f"{title} ({match})" if (match and title) else (match or title)
-    icon = _clean_rule_text(rule.get("icon"), limit=256)
-    return {
-        "id": rule_id,
-        "label": label,
-        "match": match,
-        "title": title,
-        "aliases": aliases,
-        "mode": mode,
-        "enabled": bool(rule.get("enabled", True)),
-        "match_process": bool(rule.get("match_process", False)),
-        "icon": icon,
-    }
-
-
-def _normalize_app_rules(raw: object) -> list[dict]:
-    if not isinstance(raw, list):
-        return []
-    out: list[dict] = []
-    seen: set[str] = set()
-    for item in raw:
-        try:
-            norm = normalize_app_rule(item)
-        except ValueError:
-            continue
-        if norm["id"] in seen:
-            continue
-        seen.add(norm["id"])
-        out.append(norm)
-    return out
+_clean_rule_text = _rules.clean_rule_text
+normalize_app_rule = _rules.normalize_app_rule
+_normalize_app_rules = _rules.normalize_app_rules
+_normalize_app_rules_strict = _rules.normalize_app_rules_strict
 
 
 def _load_saved() -> dict:
@@ -386,16 +164,14 @@ def _load_saved() -> dict:
         st = path.stat()
         mtime_ns, size = st.st_mtime_ns, st.st_size
     except OSError:
-        merged = copy.deepcopy(DEFAULT_POLICY)
-        merged["app_rules"] = []
-        return merged
+        return _rules.clone_policy(DEFAULT_POLICY)
 
     with _SAVED_CACHE_LOCK:
         cached = _SAVED_CACHE
         if cached is not None and cached[0] == path_key and cached[1] == mtime_ns and cached[2] == size:
-            return copy.deepcopy(cached[3])
+            return _rules.clone_policy(cached[3])
 
-    merged = copy.deepcopy(DEFAULT_POLICY)
+    merged = _rules.clone_policy(DEFAULT_POLICY)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
@@ -417,7 +193,7 @@ def _load_saved() -> dict:
                 if not isinstance(merged.get(str_key), str):
                     merged[str_key] = DEFAULT_POLICY[str_key]
         with _SAVED_CACHE_LOCK:
-            _SAVED_CACHE = (path_key, mtime_ns, size, copy.deepcopy(merged))
+            _SAVED_CACHE = (path_key, mtime_ns, size, _rules.clone_policy(merged))
     except (OSError, ValueError, TypeError):
         merged["app_rules"] = []
     return merged
@@ -437,10 +213,7 @@ def _save_state(data: dict) -> None:
 
 
 def _read_sysfs(path: str | Path) -> str:
-    try:
-        return Path(path).read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
+    return _sys_common.read_text_quiet(path, encoding="utf-8", errors="replace")
 
 
 def _probe_ppd() -> tuple[str | None, list[str]]:
@@ -450,8 +223,8 @@ def _probe_ppd() -> tuple[str | None, list[str]]:
         res = subprocess.run(["powerprofilesctl", "list"], capture_output=True, text=True, timeout=3)
         if res.returncode != 0:
             return None, []
-        active_m = re.search(r"^\s*\*\s*(power-saver|balanced|performance):", res.stdout, re.MULTILINE)
-        available = re.findall(r"^\s*\*?\s*(power-saver|balanced|performance):", res.stdout, re.MULTILINE)
+        active_m = _PPD_ACTIVE_RE.search(res.stdout)
+        available = _PPD_AVAIL_RE.findall(res.stdout)
         return (active_m.group(1) if active_m else None), available
     except (OSError, subprocess.SubprocessError):
         return None, []
@@ -487,7 +260,8 @@ def _probe_gamemode_dbus() -> bool | None:
             None,
         )
         return int(res.unpack()[0]) > 0
-    except Exception:
+    except Exception as err:
+        _sys_common.debug_log(__name__, "probe gamemode D-Bus", err)
         return None
 
 
@@ -509,10 +283,11 @@ def _probe_gamemode() -> tuple[bool, bool]:
 def _probe_cpu_telemetry() -> dict:
     model = ""
     try:
-        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
-            if line.startswith("model name"):
-                model = line.split(":", 1)[1].strip()
-                break
+        with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as handle:
+            for line in handle:
+                if line.startswith("model name"):
+                    model = line.split(":", 1)[1].strip()
+                    break
     except OSError:
         pass
     freqs: list[int] = []
@@ -540,20 +315,190 @@ def _probe_cpu_telemetry() -> dict:
 
 
 def _is_discrete_card(dev: Path, drv: str) -> bool:
-    if drv == "nvidia":
-        return True
     try:
         addr = dev.resolve().name.lower()
     except OSError:
         addr = ""
-    if addr.startswith("0000:00:02."):
-        return False
     vendor = _read_sysfs(dev / "vendor").lower()
+    vram = None
     if vendor == "0x1002":
         raw_vram = _read_sysfs(dev / "mem_info_vram_total")
-        if raw_vram.isdigit() and 0 < int(raw_vram) <= _AMD_APU_MAX_VRAM_BYTES:
-            return False
-    return not addr.startswith("0000:00:")
+        if raw_vram.isdigit():
+            vram = int(raw_vram)
+    return _sys_common.classify_gpu_role(vendor, drv, addr, vram_bytes=vram) == "dgpu"
+
+
+def _parse_bracketed_token(raw: str) -> str:
+    return _sys_common.parse_bracketed_token(raw)
+
+
+def _select_active_freq(act_raw: str, cur_raw: str) -> int | None:
+    act_v = int(act_raw) if act_raw.isdigit() else None
+    cur_v = int(cur_raw) if cur_raw.isdigit() else None
+    if act_v is not None and act_v > 0:
+        return act_v
+    if cur_v is not None and cur_v > 0:
+        return cur_v
+    return act_v
+
+
+def _read_gpu_hwmon(
+    dev: Path,
+    *,
+    preferred_labels: frozenset[str],
+    skip_labels: frozenset[str] = frozenset(),
+    capture_vram: bool = False,
+) -> tuple[float | None, float | None, float | None, int | None]:
+    temp: float | None = None
+    temp_preferred = False
+    vram_temp: float | None = None
+    pcap: float | None = None
+    fan_rpm: int | None = None
+    hw_root = dev / "hwmon"
+    if not hw_root.is_dir():
+        return temp, vram_temp, pcap, fan_rpm
+    for hw in sorted(hw_root.glob("hwmon*")):
+        for t_input in sorted(hw.glob("temp*_input")):
+            raw_t = _read_sysfs(t_input)
+            if not raw_t.isdigit():
+                continue
+            lbl = _read_sysfs(t_input.with_name(t_input.name.replace("_input", "_label"))).lower()
+            val_c = round(int(raw_t) / 1000.0, 1)
+            if capture_vram and lbl == "vram":
+                vram_temp = val_c
+            elif lbl in skip_labels:
+                continue
+            elif lbl in preferred_labels:
+                temp = val_c
+                temp_preferred = True
+            elif not temp_preferred and temp is None:
+                temp = val_c
+        if pcap is None:
+            pw = _read_sysfs(hw / "power1_cap")
+            if pw.isdigit():
+                pcap = round(int(pw) / 1_000_000.0, 1)
+        for f_in in sorted(hw.glob("fan*_input")):
+            raw_f = _read_sysfs(f_in)
+            if raw_f.isdigit():
+                fan_rpm = max(fan_rpm or 0, int(raw_f))
+    return temp, vram_temp, pcap, fan_rpm
+
+
+def _probe_xe_gpu(card: Path, dev: Path) -> dict:
+    freq_dir = dev / "tile0/gt0/freq0"
+    freq_v = _select_active_freq(_read_sysfs(freq_dir / "act_freq"), _read_sysfs(freq_dir / "cur_freq"))
+    rp0 = _read_sysfs(freq_dir / "rp0_freq")
+    mx = _read_sysfs(freq_dir / "max_freq")
+    max_v = int(rp0) if rp0.isdigit() else (int(mx) if mx.isdigit() else None)
+    prof_raw = _read_sysfs(dev / "power_profile")
+    prof = _parse_bracketed_token(prof_raw) or prof_raw
+    temp, vram_temp, pcap, fan_rpm = _read_gpu_hwmon(
+        dev, preferred_labels=frozenset({"pkg"}), capture_vram=True,
+    )
+    return {
+        "gpu_card": card.name,
+        "gpu_driver": "xe",
+        "gpu_freq_mhz": freq_v,
+        "gpu_max_freq_mhz": max_v,
+        "gpu_power_profile": prof or "auto",
+        "gpu_temp_c": temp,
+        "gpu_vram_temp_c": vram_temp,
+        "gpu_power_cap_w": pcap,
+        "gpu_fan_rpm": fan_rpm,
+    }
+
+
+def _probe_amdgpu_gpu(card: Path, dev: Path) -> dict:
+    temp, _vram, pcap, fan_rpm = _read_gpu_hwmon(
+        dev, preferred_labels=frozenset({"edge", "junction"}), skip_labels=frozenset({"mem", "vram"}),
+    )
+    return {
+        "gpu_card": card.name,
+        "gpu_driver": "amdgpu",
+        "gpu_freq_mhz": None,
+        "gpu_max_freq_mhz": None,
+        "gpu_power_profile": _read_sysfs(dev / "power_dpm_force_performance_level"),
+        "gpu_temp_c": temp,
+        "gpu_power_cap_w": pcap,
+        "gpu_fan_rpm": fan_rpm,
+    }
+
+
+def _parse_float_opt(raw: str) -> float | None:
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def _probe_nvidia_gpu(card: Path, dev: Path) -> dict:
+    temp = pcap = None
+    freq_v = max_v = None
+    if shutil.which("nvidia-smi"):
+        try:
+            addr = dev.resolve().name
+            res = subprocess.run(
+                [
+                    "nvidia-smi",
+                    f"--id={addr}",
+                    "--query-gpu=temperature.gpu,power.limit,clocks.current.graphics,clocks.max.graphics",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True, text=True, timeout=1.5, env=io_utils.c_utf8_env(),
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                parts = [p.strip() for p in res.stdout.splitlines()[0].split(",")]
+                if len(parts) >= 4:
+                    if (v := _parse_float_opt(parts[0])) is not None:
+                        temp = round(v, 1)
+                    if (v := _parse_float_opt(parts[1])) is not None:
+                        pcap = round(v, 1)
+                    if (v := _parse_float_opt(parts[2])) is not None:
+                        freq_v = int(round(v))
+                    if (v := _parse_float_opt(parts[3])) is not None:
+                        max_v = int(round(v))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return {
+        "gpu_card": card.name,
+        "gpu_driver": "nvidia",
+        "gpu_freq_mhz": freq_v,
+        "gpu_max_freq_mhz": max_v,
+        "gpu_power_profile": "auto",
+        "gpu_temp_c": temp,
+        "gpu_power_cap_w": pcap,
+    }
+
+
+def _probe_i915_gpu(card: Path, dev: Path) -> dict:
+    gt0 = card / "gt/gt0"
+    if gt0.is_dir():
+        act, cur, rp0 = (
+            _read_sysfs(gt0 / "rps_act_freq_mhz"),
+            _read_sysfs(gt0 / "rps_cur_freq_mhz"),
+            _read_sysfs(gt0 / "rps_RP0_freq_mhz"),
+        )
+    else:
+        act, cur, rp0 = (
+            _read_sysfs(card / "gt_act_freq_mhz"),
+            _read_sysfs(card / "gt_cur_freq_mhz"),
+            _read_sysfs(card / "gt_RP0_freq_mhz"),
+        )
+    temp = None
+    for hw in sorted((dev / "hwmon").glob("hwmon*")):
+        t = _read_sysfs(hw / "temp1_input")
+        if t.isdigit():
+            temp = round(int(t) / 1000.0, 1)
+            break
+    return {
+        "gpu_card": card.name,
+        "gpu_driver": "i915",
+        "gpu_freq_mhz": _select_active_freq(act, cur),
+        "gpu_max_freq_mhz": int(rp0) if rp0.isdigit() else None,
+        "gpu_power_profile": "auto",
+        "gpu_temp_c": temp,
+        "gpu_power_cap_w": None,
+    }
 
 
 def _probe_gpu_telemetry() -> dict:
@@ -571,200 +516,30 @@ def _probe_gpu_telemetry() -> dict:
     if not drm.is_dir():
         return best
     candidates = sorted(p for p in drm.glob("card[0-9]*") if "-" not in p.name)
-    # Prefer discrete GPUs over integrated GPUs (even on dual-xe or dual-amdgpu systems).
     scored: list[tuple[int, Path, str]] = []
     for card in candidates:
         dev = card / "device"
         drv_link = dev / "driver"
         drv = drv_link.resolve().name if drv_link.exists() else ""
         discrete = _is_discrete_card(dev, drv)
-        if drv in ("xe", "amdgpu", "nvidia"):
-            priority = 4 if discrete else 2
-        elif drv == "i915":
-            priority = 3 if discrete else 1
-        else:
-            priority = 0
+        priority = (4 if discrete else 2) if drv in ("xe", "amdgpu", "nvidia") else ((3 if discrete else 1) if drv == "i915" else 0)
         scored.append((priority, card, drv))
     scored.sort(key=lambda item: item[0], reverse=True)
+    probers = {
+        "xe": _probe_xe_gpu,
+        "amdgpu": _probe_amdgpu_gpu,
+        "nvidia": _probe_nvidia_gpu,
+        "i915": _probe_i915_gpu,
+    }
     for _prio, card, drv in scored:
+        prober = probers.get(drv)
+        if prober is None:
+            continue
         dev = card / "device"
-        suspended = _read_sysfs(dev / "power/runtime_status") in ("suspended", "suspending", "resuming")
-        if drv in ("xe", "amdgpu", "nvidia", "i915") and suspended:
-            return {
-                **best,
-                "gpu_card": card.name,
-                "gpu_driver": drv,
-                "gpu_power_profile": "suspended",
-            }
-        if drv == "xe":
-            freq_dir = dev / "tile0/gt0/freq0"
-            act = _read_sysfs(freq_dir / "act_freq")
-            cur = _read_sysfs(freq_dir / "cur_freq")
-            rp0 = _read_sysfs(freq_dir / "rp0_freq")
-            mx = _read_sysfs(freq_dir / "max_freq")
-            act_v = int(act) if act.isdigit() else None
-            cur_v = int(cur) if cur.isdigit() else None
-            freq_v = act_v if (act_v is not None and act_v > 0) else (cur_v if (cur_v is not None and cur_v > 0) else act_v)
-            max_v = int(rp0) if rp0.isdigit() else (int(mx) if mx.isdigit() else None)
-            prof_raw = _read_sysfs(dev / "power_profile")
-            m = re.search(r"\[([^\]]+)\]", prof_raw)
-            prof = m.group(1) if m else prof_raw
-            temp = None
-            temp_is_pkg = False
-            vram_temp = None
-            pcap = None
-            fan_rpm = None
-            for hw in sorted((dev / "hwmon").glob("hwmon*")):
-                for t_input in sorted(hw.glob("temp*_input")):
-                    raw_t = _read_sysfs(t_input)
-                    if not raw_t.isdigit():
-                        continue
-                    lbl = _read_sysfs(t_input.with_name(t_input.name.replace("_input", "_label"))).lower()
-                    val_c = round(int(raw_t) / 1000.0, 1)
-                    if lbl == "vram":
-                        vram_temp = val_c
-                    elif lbl == "pkg":
-                        temp = val_c
-                        temp_is_pkg = True
-                    elif not temp_is_pkg and temp is None:
-                        temp = val_c
-                if pcap is None:
-                    pw = _read_sysfs(hw / "power1_cap")
-                    if pw.isdigit():
-                        pcap = round(int(pw) / 1_000_000.0, 1)
-                for f_in in sorted(hw.glob("fan*_input")):
-                    raw_f = _read_sysfs(f_in)
-                    if raw_f.isdigit():
-                        fan_rpm = max(fan_rpm or 0, int(raw_f))
-            return {
-                "gpu_card": card.name,
-                "gpu_driver": drv,
-                "gpu_freq_mhz": freq_v,
-                "gpu_max_freq_mhz": max_v,
-                "gpu_power_profile": prof or "auto",
-                "gpu_temp_c": temp,
-                "gpu_vram_temp_c": vram_temp,
-                "gpu_power_cap_w": pcap,
-                "gpu_fan_rpm": fan_rpm,
-            }
-        if drv == "amdgpu":
-            temp = None
-            temp_is_core = False
-            pcap = None
-            fan_rpm = None
-            for hw in sorted((dev / "hwmon").glob("hwmon*")):
-                for t_input in sorted(hw.glob("temp*_input")):
-                    raw_t = _read_sysfs(t_input)
-                    if not raw_t.isdigit():
-                        continue
-                    lbl = _read_sysfs(t_input.with_name(t_input.name.replace("_input", "_label"))).lower()
-                    val_c = round(int(raw_t) / 1000.0, 1)
-                    if lbl in ("mem", "vram"):
-                        continue
-                    if lbl in ("edge", "junction"):
-                        temp = val_c
-                        temp_is_core = True
-                    elif not temp_is_core and temp is None:
-                        temp = val_c
-                if pcap is None:
-                    pw = _read_sysfs(hw / "power1_cap")
-                    if pw.isdigit():
-                        pcap = round(int(pw) / 1_000_000.0, 1)
-                for f_in in sorted(hw.glob("fan*_input")):
-                    raw_f = _read_sysfs(f_in)
-                    if raw_f.isdigit():
-                        fan_rpm = max(fan_rpm or 0, int(raw_f))
-            return {
-                "gpu_card": card.name,
-                "gpu_driver": drv,
-                "gpu_freq_mhz": None,
-                "gpu_max_freq_mhz": None,
-                "gpu_power_profile": _read_sysfs(dev / "power_dpm_force_performance_level"),
-                "gpu_temp_c": temp,
-                "gpu_power_cap_w": pcap,
-                "gpu_fan_rpm": fan_rpm,
-            }
-        if drv == "nvidia":
-            temp = None
-            pcap = None
-            freq_v = None
-            max_v = None
-            if shutil.which("nvidia-smi"):
-                try:
-                    addr = dev.resolve().name
-                    res = subprocess.run(
-                        [
-                            "nvidia-smi",
-                            f"--id={addr}",
-                            "--query-gpu=temperature.gpu,power.limit,clocks.current.graphics,clocks.max.graphics",
-                            "--format=csv,noheader,nounits",
-                        ],
-                        capture_output=True, text=True, timeout=1.5, env=io_utils.c_utf8_env(),
-                    )
-                    if res.returncode == 0 and res.stdout.strip():
-                        parts = [p.strip() for p in res.stdout.splitlines()[0].split(",")]
-                        if len(parts) >= 4:
-                            try:
-                                temp = round(float(parts[0]), 1)
-                            except ValueError:
-                                pass
-                            try:
-                                pcap = round(float(parts[1]), 1)
-                            except ValueError:
-                                pass
-                            try:
-                                freq_v = int(round(float(parts[2])))
-                            except ValueError:
-                                pass
-                            try:
-                                max_v = int(round(float(parts[3])))
-                            except ValueError:
-                                pass
-                except (OSError, subprocess.SubprocessError):
-                    pass
-            return {
-                "gpu_card": card.name,
-                "gpu_driver": drv,
-                "gpu_freq_mhz": freq_v,
-                "gpu_max_freq_mhz": max_v,
-                "gpu_power_profile": "auto",
-                "gpu_temp_c": temp,
-                "gpu_power_cap_w": pcap,
-            }
-        if drv == "i915":
-            gt0 = card / "gt/gt0"
-            if gt0.is_dir():
-                act = _read_sysfs(gt0 / "rps_act_freq_mhz")
-                cur = _read_sysfs(gt0 / "rps_cur_freq_mhz")
-                rp0 = _read_sysfs(gt0 / "rps_RP0_freq_mhz")
-            else:
-                act = _read_sysfs(card / "gt_act_freq_mhz")
-                cur = _read_sysfs(card / "gt_cur_freq_mhz")
-                rp0 = _read_sysfs(card / "gt_RP0_freq_mhz")
-            act_v = int(act) if act.isdigit() else None
-            cur_v = int(cur) if cur.isdigit() else None
-            freq_v = act_v if (act_v is not None and act_v > 0) else (cur_v if (cur_v is not None and cur_v > 0) else act_v)
-            temp = None
-            for hw in sorted((dev / "hwmon").glob("hwmon*")):
-                t = _read_sysfs(hw / "temp1_input")
-                if t.isdigit():
-                    temp = round(int(t) / 1000.0, 1)
-                    break
-            return {
-                "gpu_card": card.name,
-                "gpu_driver": drv,
-                "gpu_freq_mhz": freq_v,
-                "gpu_max_freq_mhz": int(rp0) if rp0.isdigit() else None,
-                "gpu_power_profile": "auto",
-                "gpu_temp_c": temp,
-                "gpu_power_cap_w": None,
-            }
+        if _read_sysfs(dev / "power/runtime_status") in ("suspended", "suspending", "resuming"):
+            return {**best, "gpu_card": card.name, "gpu_driver": drv, "gpu_power_profile": "suspended"}
+        return prober(card, dev)
     return best
-
-
-def _parse_bracketed_token(raw: str) -> str:
-    m = re.search(r"\[([^\]]+)\]", raw or "")
-    return m.group(1).strip() if m else ""
 
 
 def _probe_zram(
@@ -793,8 +568,7 @@ def _probe_kernel_tuning() -> dict:
     nvme_sched = ""
     for blk in sorted(Path("/sys/block").glob("nvme*n1/queue/scheduler")):
         raw = _read_sysfs(blk)
-        m = re.search(r"\[([^\]]+)\]", raw)
-        nvme_sched = m.group(1) if m else raw
+        nvme_sched = _parse_bracketed_token(raw) or raw
         break
     zram_active, zram_algorithm = _probe_zram()
     earlyoom_active = False
@@ -810,7 +584,8 @@ def _probe_kernel_tuning() -> dict:
         try:
             import live_probe
             scx_sched = live_probe.parse_scx_ops(scx_ops, live_probe.installed_scx_names())
-        except Exception:
+        except (ImportError, OSError, ValueError, RuntimeError) as err:
+            _sys_common.debug_log(__name__, "parse scx ops via live_probe", err)
             scx_sched = scx_ops.split("_", 1)[0]
     return {
         "swappiness": int(swappiness) if swappiness.isdigit() else None,
@@ -839,6 +614,8 @@ def _apply_niri_vrr(enable_gaming_vrr: bool, saved: dict) -> tuple[bool, list[st
         toggled: list[str] = list(prev_outputs)
         changed = False
         for name, info in (outputs or {}).items():
+            if not isinstance(name, str) or not _OUTPUT_NAME_RE.fullmatch(name):
+                continue
             if info.get("vrr_supported") and not info.get("vrr_enabled"):
                 try:
                     res = subprocess.run(
@@ -857,6 +634,8 @@ def _apply_niri_vrr(enable_gaming_vrr: bool, saved: dict) -> tuple[bool, list[st
     restored_any = False
     remaining: list[str] = []
     for name in prev_outputs:
+        if not isinstance(name, str) or not _OUTPUT_NAME_RE.fullmatch(name):
+            continue
         try:
             res = subprocess.run(
                 ["niri", "msg", "output", name, "vrr", "off"],
@@ -936,7 +715,8 @@ def _apply_wallpaper_pause(pause: bool) -> bool:
         import wallpaper_remote
         res = wallpaper_remote.request("set_paused", paused=bool(pause))
         return res is not wallpaper_remote.NO_SERVICE
-    except Exception:
+    except (ImportError, OSError, RuntimeError, ValueError) as err:
+        _sys_common.debug_log(__name__, "wallpaper set_paused", err)
         return False
 
 
@@ -945,20 +725,12 @@ def _apply_wallpaper_game_mute(muted: bool) -> bool:
         import wallpaper_remote
         res = wallpaper_remote.request("set_game_mute", muted=bool(muted))
         return res is not wallpaper_remote.NO_SERVICE
-    except Exception:
+    except (ImportError, OSError, RuntimeError, ValueError) as err:
+        _sys_common.debug_log(__name__, "wallpaper set_game_mute", err)
         return False
 
 
-def mode_meta(mode_id: str) -> dict:
-    spec = MODE_MAP.get(mode_id, MODE_MAP["balanced"])
-    return {
-        "id": spec["id"],
-        "label": tr(spec["en"], spec["zh"]),
-        "short": tr(spec["short_en"], spec["short_zh"]),
-        "glyph": spec["glyph"],
-        "icon": spec["icon"],
-        "description": tr(spec["desc_en"], spec["desc_zh"]),
-    }
+mode_meta = _rules.mode_meta
 
 
 def read_state(*, detailed: bool = False) -> dict:
@@ -1038,17 +810,7 @@ def set_auto_policy(*, apply_subsystems: bool = True, **kwargs) -> dict:
         if "work_mode" in kwargs and kwargs["work_mode"] in ("eco", "balanced", "performance"):
             saved["work_mode"] = str(kwargs["work_mode"])
         if "app_rules" in kwargs and kwargs["app_rules"] is not None:
-            if not isinstance(kwargs["app_rules"], list):
-                raise ValueError(tr("app_rules must be a list", "应用规则必须为列表"))
-            deduped: list[dict] = []
-            seen_ids: set[str] = set()
-            for item in kwargs["app_rules"]:
-                norm = normalize_app_rule(item)
-                if norm["id"] in seen_ids:
-                    continue
-                seen_ids.add(norm["id"])
-                deduped.append(norm)
-            saved["app_rules"] = deduped
+            saved["app_rules"] = _normalize_app_rules_strict(kwargs["app_rules"])
 
         new_low_lat = bool(saved.get("gaming_low_latency_audio", True))
         cur_mode = saved.get("mode", "balanced")
@@ -1088,6 +850,14 @@ def toggle_auto() -> dict:
             saved["manual_lock"] = False
         _save_state(saved)
     return read_state()
+
+
+def _restore_pipewire_baseline(mode_id: str, applied: list[str], current_override: str) -> str:
+    if _apply_pipewire_quantum(mode_id, enabled=False):
+        baseline = _pipewire_baseline_quantum()
+        applied.append(f"pipewire:{baseline}" if baseline != "0" else "pipewire:auto")
+        return ""
+    return current_override
 
 
 def set_mode(
@@ -1144,10 +914,7 @@ def set_mode(
                         applied.append("pipewire:256")
                         audio_override = "256"
                 elif had_audio_override:
-                    if _apply_pipewire_quantum("balanced", enabled=False):
-                        baseline = _pipewire_baseline_quantum()
-                        applied.append(f"pipewire:{baseline}" if baseline != "0" else "pipewire:auto")
-                        audio_override = ""
+                    audio_override = _restore_pipewire_baseline("balanced", applied, audio_override)
                 if saved.get("gaming_auto_dnd", True):
                     dnd_ok, auto_dnd_restorable = _apply_gaming_dnd(True, saved)
                     if dnd_ok:
@@ -1167,15 +934,9 @@ def set_mode(
                             applied.append("pipewire:512")
                             audio_override = "512"
                     elif had_audio_override:
-                        if _apply_pipewire_quantum("balanced", enabled=False):
-                            baseline = _pipewire_baseline_quantum()
-                            applied.append(f"pipewire:{baseline}" if baseline != "0" else "pipewire:auto")
-                            audio_override = ""
+                        audio_override = _restore_pipewire_baseline("balanced", applied, audio_override)
                 elif had_audio_override:
-                    if _apply_pipewire_quantum(mode_id, enabled=False):
-                        baseline = _pipewire_baseline_quantum()
-                        applied.append(f"pipewire:{baseline}" if baseline != "0" else "pipewire:auto")
-                        audio_override = ""
+                    audio_override = _restore_pipewire_baseline(mode_id, applied, audio_override)
                 if auto_dnd_restorable:
                     dnd_ok, auto_dnd_restorable = _apply_gaming_dnd(False, saved)
                     if dnd_ok:
@@ -1231,16 +992,7 @@ def list_app_rules() -> list[dict]:
 
 def set_app_rules(rules: list[dict]) -> dict:
     """Replace the entire running-app scheduling filter list atomically."""
-    if not isinstance(rules, list):
-        raise ValueError(tr("app_rules must be a list", "应用规则必须为列表"))
-    normalized: list[dict] = []
-    seen: set[str] = set()
-    for item in rules:
-        norm = normalize_app_rule(item)
-        if norm["id"] in seen:
-            continue
-        seen.add(norm["id"])
-        normalized.append(norm)
+    normalized = _normalize_app_rules_strict(rules)
     with _state_lock():
         saved = _load_saved()
         saved["app_rules"] = normalized
@@ -1296,7 +1048,8 @@ def _full_cmdline_basename(proc_dir: str | Path, comm: str) -> str:
     if len(comm) < 15:
         return comm
     try:
-        raw = (Path(proc_dir) / "cmdline").read_bytes()
+        with open(f"{proc_dir}/cmdline", "rb") as handle:
+            raw = handle.read(4096)
     except OSError:
         return comm
     if not raw:
@@ -1313,9 +1066,10 @@ def _full_cmdline_basename(proc_dir: str | Path, comm: str) -> str:
 def _read_pid_comm(pid: object) -> str:
     if type(pid) is not int or pid <= 0:
         return ""
-    proc_dir = Path(f"/proc/{pid}")
+    proc_dir = f"/proc/{pid}"
     try:
-        comm = (proc_dir / "comm").read_text(encoding="utf-8", errors="ignore").strip().lower()
+        with open(f"{proc_dir}/comm", "rb") as handle:
+            comm = handle.read(64).decode("utf-8", errors="ignore").strip().lower()
     except OSError:
         return ""
     return _full_cmdline_basename(proc_dir, comm) if comm else ""
@@ -1333,12 +1087,14 @@ def _read_user_process_names() -> set[str]:
                 try:
                     if entry.stat().st_uid != uid:
                         continue
-                    comm = Path(entry.path, "comm").read_text(encoding="utf-8", errors="ignore").strip().lower()
+                    with open(f"{entry.path}/comm", "rb") as handle:
+                        comm = handle.read(64).decode("utf-8", errors="ignore").strip().lower()
                     if comm:
                         names.add(comm)
-                        full = _full_cmdline_basename(entry.path, comm)
-                        if full != comm:
-                            names.add(full)
+                        if len(comm) >= 15:
+                            full = _full_cmdline_basename(entry.path, comm)
+                            if full != comm:
+                                names.add(full)
                 except OSError:
                     continue
     except OSError:
@@ -1346,24 +1102,7 @@ def _read_user_process_names() -> set[str]:
     return names
 
 
-def _token_matches_window(token: str, app_id: str, proc_name: str = "") -> bool:
-    tok = (token or "").strip().lower()
-    if not tok:
-        return False
-    if app_id:
-        if app_id == tok:
-            return True
-        if app_id.endswith("." + tok):
-            return True
-        if len(app_id) >= 3 and tok.endswith("." + app_id):
-            return True
-        if tok.endswith("_") and app_id.startswith(tok):
-            return True
-        if len(tok) >= 4 and (app_id.startswith(tok + ".") or app_id.startswith(tok + "-")):
-            return True
-    if proc_name and proc_name == tok:
-        return True
-    return False
+_token_matches_window = _rules.token_matches_window
 
 
 def rule_matches_window(rule: dict, window: dict | None, *, proc_name: str | None = None) -> bool:
@@ -1394,6 +1133,7 @@ def evaluate_app_rules(
     windows: list[dict] | None,
     *,
     running_processes: set[str] | None = None,
+    _win_procs: list[str] | None = None,
 ) -> tuple[str | None, str, list[dict]]:
     """Evaluate enabled rules against all running windows (and optional processes).
 
@@ -1404,7 +1144,7 @@ def evaluate_app_rules(
     if not enabled:
         return None, "", []
     win_list = [w for w in (windows or []) if isinstance(w, dict)]
-    win_procs = [_read_pid_comm(w.get("pid")) for w in win_list]
+    win_procs = _win_procs if (_win_procs is not None and len(_win_procs) == len(win_list)) else [_read_pid_comm(w.get("pid")) for w in win_list]
 
     proc_names: set[str] | None = None
     matched: list[dict] = []
@@ -1444,122 +1184,9 @@ def evaluate_app_rules(
     return best["mode"], reason, matched
 
 
-def _extract_exec_binary(orig_exec: str) -> str:
-    """Extract the primary executable basename from a desktop ``Exec=`` command."""
-    if not isinstance(orig_exec, str) or not orig_exec.strip():
-        return ""
-    try:
-        tokens = shlex.split(orig_exec)
-    except ValueError:
-        tokens = orig_exec.split()
-    idx = 0
-    while idx < len(tokens):
-        token = tokens[idx]
-        idx += 1
-        if not token or token == "--" or token.startswith("%") or token.startswith("-"):
-            continue
-        if "=" in token and not token.startswith("/"):
-            left = token.split("=", 1)[0]
-            if left and all(ch.isalnum() or ch == "_" for ch in left):
-                continue
-        base = os.path.basename(token).strip().lower()
-        if not base:
-            continue
-        if base == "env":
-            while idx < len(tokens):
-                arg = tokens[idx]
-                if arg == "--":
-                    idx += 1
-                    break
-                if arg in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
-                    idx += 2
-                    continue
-                if arg.startswith("-"):
-                    idx += 1
-                    continue
-                if "=" in arg and not arg.startswith("/"):
-                    left = arg.split("=", 1)[0]
-                    if left and all(ch.isalnum() or ch == "_" for ch in left):
-                        idx += 1
-                        continue
-                break
-            continue
-        if base == "flatpak":
-            if idx < len(tokens) and tokens[idx] == "run":
-                idx += 1
-            while idx < len(tokens) and tokens[idx].startswith("-"):
-                if tokens[idx] in ("--branch", "--arch", "--command", "--cwd", "--env", "--filesystem", "--socket", "--device"):
-                    idx += 2
-                else:
-                    idx += 1
-            continue
-        if base == "gpu-run":
-            if idx < len(tokens) and not tokens[idx].startswith("-"):
-                idx += 1  # skip mode (igpu/dgpu/pci-...)
-            if idx < len(tokens) and tokens[idx] == "--":
-                idx += 1
-            continue
-        if base == "gamescope":
-            try:
-                sep = tokens.index("--", idx)
-                idx = sep + 1
-                continue
-            except ValueError:
-                pass
-            continue
-        if base in _EXEC_WRAPPERS:
-            continue
-        return base
-    return ""
-
-
-def desktop_app_rule_spec(app: dict) -> dict:
-    """Build a canonical rule template from an installed ``.desktop`` application entry."""
-    desktop_id = str(app.get("desktop_id") or "").strip()
-    stem = desktop_id[:-8] if desktop_id.lower().endswith(".desktop") else desktop_id
-    wm_class = str(app.get("wm_class") or "").strip()
-    exec_bin = _extract_exec_binary(str(app.get("orig_exec") or app.get("exec") or ""))
-    primary = wm_class or stem or exec_bin
-    aliases: list[str] = []
-    for candidate in (stem, exec_bin, wm_class):
-        tok = candidate.strip().lower()
-        if tok and tok != primary.lower() and tok not in aliases:
-            aliases.append(tok)
-    name = str(app.get("name") or primary or desktop_id).strip()
-    return {
-        "id": f"app:{desktop_id.lower()}" if desktop_id else f"app:{primary.lower()}",
-        "label": name,
-        "match": primary,
-        "title": "",
-        "aliases": aliases,
-        "icon": str(app.get("icon") or "application-x-executable"),
-        "desktop_id": desktop_id,
-        "match_process": False,
-    }
-
-
-def window_rule_spec(win: dict) -> dict:
-    """Build a canonical rule template from a live Niri window dict."""
-    app_id = str(win.get("app_id") or "").strip()
-    title = str(win.get("title") or "").strip()
-    low_id = app_id.lower()
-    use_title = title if (not app_id or low_id in _WRAPPER_APP_IDS) else ""
-    if use_title:
-        rule_id = f"win:{low_id}|{use_title.lower()}"
-        label = f"{use_title} ({app_id})" if app_id else use_title
-    else:
-        rule_id = f"win:{low_id}"
-        label = app_id
-    return {
-        "id": rule_id,
-        "label": label,
-        "match": app_id,
-        "title": use_title,
-        "aliases": [],
-        "icon": "application-x-executable",
-        "window_title": title,
-        "match_process": False,
-    }
+_extract_exec_binary = _rules.extract_exec_binary
+desktop_app_rule_spec = _rules.desktop_app_rule_spec
+window_rule_spec = _rules.window_rule_spec
 
 
 def _live_niri_windows() -> list[dict]:
@@ -1569,7 +1196,8 @@ def _live_niri_windows() -> list[dict]:
         from niri_events import request as niri_request
         raw = niri_request("Windows", timeout=2)
         return [w for w in raw if isinstance(w, dict)] if isinstance(raw, list) else []
-    except Exception:
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError) as err:
+        _sys_common.debug_log(__name__, "query live niri windows", err)
         return []
 
 
@@ -1581,14 +1209,18 @@ def list_selectable_apps(
     """Return configured rules, deduplicated live windows, and installed desktop apps for the filter UI."""
     rules = list_app_rules()
     windows = list(running_windows) if running_windows is not None else _live_niri_windows()
-    _best_mode, _reason, matched_rules = evaluate_app_rules(rules, windows)
+    # Precompute /proc/<pid>/comm once per open window and share across rule evaluation & views.
+    win_list = [w for w in windows if isinstance(w, dict)]
+    win_procs = [_read_pid_comm(w.get("pid")) for w in win_list]
+    _best_mode, _reason, matched_rules = evaluate_app_rules(rules, win_list, _win_procs=win_procs)
     active_ids = {r["id"] for r in matched_rules}
 
     if installed_apps is None:
         try:
             import gpu_routing_backend as gpu_routing
             installed_apps = gpu_routing.list_installed_apps()
-        except Exception:
+        except (ImportError, OSError, RuntimeError, ValueError) as err:
+            _sys_common.debug_log(__name__, "list installed apps via gpu_routing", err)
             installed_apps = []
 
     rules_by_id = {r["id"]: r for r in rules}
@@ -1596,10 +1228,6 @@ def list_selectable_apps(
         {**r, "is_running": r["id"] in active_ids}
         for r in rules
     ]
-
-    # Precompute /proc/<pid>/comm once per open window instead of per (app x window) pair.
-    win_list = [w for w in windows if isinstance(w, dict)]
-    win_procs = [_read_pid_comm(w.get("pid")) for w in win_list]
 
     # Deduplicated live running windows (preserving distinct titles for generic wrappers like gamescope)
     running_items: list[dict] = []
@@ -1699,31 +1327,14 @@ def restore_auto_mode(*, reason: str = "", running_windows: list[dict] | None = 
 
 def cycle_mode(step: int = 1) -> dict:
     """Cycle forward (+1) or backward (-1) across the 4 performance modes."""
-    cur = read_state()["mode"]
-    idx = MODE_IDS.index(cur) if cur in MODE_IDS else 1
-    nxt = MODE_IDS[(idx + step) % len(MODE_IDS)]
-    return set_mode(nxt, source="manual")
+    with _state_lock():
+        cur = read_state()["mode"]
+        idx = MODE_IDS.index(cur) if cur in MODE_IDS else 1
+        nxt = MODE_IDS[(idx + step) % len(MODE_IDS)]
+        return set_mode(nxt, source="manual")
 
 
-def detect_workload(window: dict | None, *, gamemode_active: bool = False) -> tuple[str, str]:
-    """Classify a single window as ``('gaming', reason)`` or ``('work', reason)``."""
-    if gamemode_active:
-        return "gaming", tr("GameMode active", "检测到 GameMode 活跃")
-    if not isinstance(window, dict):
-        return "work", tr("Desktop / Work", "常规桌面")
-    app_id = str(window.get("app_id") or "").strip().lower()
-    title = str(window.get("title") or "").strip().lower()
-    hay = f"{app_id} {title}"
-    # Exact non-game filter first (unless steam_app_* explicitly matches).
-    if app_id and not app_id.startswith("steam_app_"):
-        for ng in _NON_GAME_APP_TOKENS:
-            if app_id == ng or app_id.startswith(ng + ".") or app_id.endswith("." + ng):
-                return "work", tr("Desktop / Work", "常规桌面")
-    for token in _GAME_APP_TOKENS:
-        if token in app_id or (len(token) >= 5 and token in hay):
-            label = str(window.get("app_id") or window.get("title") or token)[:36]
-            return "gaming", tr(f"Game window detected: {label}", f"检测到游戏窗口：{label}")
-    return "work", tr("Desktop / Work", "常规桌面")
+detect_workload = _rules.detect_workload
 
 
 class DynamicModeController:

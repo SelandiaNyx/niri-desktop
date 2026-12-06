@@ -17,11 +17,13 @@ import shutil
 import subprocess
 import sys
 
+import _sys_common
 from i18n import tr
 import io_utils
 
 BASE = Path(__file__).resolve().parent.parent
 _XE_PSR_LINE_RE = re.compile(r"^options\s+xe\b.*\benable_psr=0\b")
+_CMDLINE_XE_PSR_RE = re.compile(r"(?:^|\s)xe\.enable_psr=0(?:\s|$)")
 _ENABLED_STATES = frozenset({"enabled", "static", "enabled-runtime"})
 _SYSTEM_AUDIT_UNITS = (
     "fstrim.timer",
@@ -73,7 +75,7 @@ def _has_active_xe_psr_guard(
                 if line and _XE_PSR_LINE_RE.match(line):
                     return True
     cmdline = _read_text(cmdline_path)
-    if cmdline and re.search(r"(?:^|\s)xe\.enable_psr=0(?:\s|$)", cmdline):
+    if cmdline and _CMDLINE_XE_PSR_RE.search(cmdline):
         return True
     return False
 
@@ -149,8 +151,7 @@ def _batch_systemctl_show(units: tuple[str, ...], *, user: bool = False) -> dict
             return {}
     except (OSError, subprocess.SubprocessError):
         return {}
-    import live_probe
-    return live_probe.parse_systemctl_show(res.stdout)
+    return _sys_common.parse_systemctl_show(res.stdout)
 
 
 class _UnitQueries:
@@ -250,7 +251,7 @@ def _audit_layer_gpu(perf_st: dict) -> list[dict]:
     checks: list[dict] = []
     layer = tr("2. GPU & Display", "2. 显卡与显示管线")
     if perf_st.get("gpu_driver"):
-        g_detail = f"{perf_st['gpu_card']} ({perf_st['gpu_driver']})"
+        g_detail = f"{perf_st.get('gpu_card', '')} ({perf_st['gpu_driver']})"
         if perf_st.get("gpu_temp_c") is not None:
             g_detail += f" · Pkg {perf_st['gpu_temp_c']:.0f}°C"
         if perf_st.get("gpu_power_cap_w"):
@@ -472,9 +473,19 @@ def _audit_layer_security(units: _UnitQueries) -> list[dict]:
     checks.append(_check(layer, tr("UFW Firewall protection", "UFW 系统防火墙"), ufw_status, ufw_detail, ufw_hint))
 
     boot = Path("/boot")
-    kernels = sorted(p.name for p in boot.glob("vmlinuz-*")) if boot.is_dir() else []
-    if not kernels and Path("/usr/lib/modules").is_dir():
-        kernels = sorted(p.name for p in Path("/usr/lib/modules").iterdir() if p.is_dir())
+    kernels: list[str] = []
+    try:
+        if boot.is_dir():
+            kernels = sorted(p.name for p in boot.glob("vmlinuz-*"))
+    except OSError:
+        kernels = []
+    if not kernels:
+        try:
+            modules_dir = Path("/usr/lib/modules")
+            if modules_dir.is_dir():
+                kernels = sorted(p.name for p in modules_dir.iterdir() if p.is_dir())
+        except OSError:
+            kernels = []
     has_fallback = any("lts" in k.lower() for k in kernels)
     checks.append(_check(
         layer, tr("Fallback LTS kernel", "双内核容灾（LTS 备用内核）"),

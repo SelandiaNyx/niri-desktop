@@ -21,6 +21,7 @@ import stat
 import subprocess
 import sys
 
+import _sys_common
 from i18n import tr
 from lock_session import (ENVIRONMENT_KEYS, MAX_LOCK_LOG_BYTES, confirmed, display_identity, paths,
                           process_identity, read_record, write_record)
@@ -45,7 +46,8 @@ def validate_request(data):
     if not isinstance(locker, list) or not locker or not all(
             isinstance(argument, str) and argument and "\0" not in argument for argument in locker):
         raise ValueError("lock request has no usable locker command")
-    if not isinstance(data.get("config"), str) or not Path(data["config"]).is_file():
+    config = data.get("config")
+    if not isinstance(config, str) or not config or "\0" in config or not Path(config).is_file():
         raise ValueError("lock request has no lock configuration")
     timeout = data.get("timeout")
     if type(timeout) not in (int, float) or not 0 < float(timeout) <= 120:
@@ -97,17 +99,10 @@ def notify_ready():
 
 def note(log_path, message):
     try:
-        try:
-            info = Path(log_path).lstat()
-            if stat.S_ISREG(info.st_mode) and info.st_size > MAX_LOCK_LOG_BYTES:
-                tail = Path(log_path).read_bytes()[-(MAX_LOCK_LOG_BYTES // 2):]
-                fd_t = os.open(log_path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-                with os.fdopen(fd_t, "wb") as stream:
-                    stream.write(tail)
-        except OSError:
-            pass
-        descriptor = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(descriptor, "a") as stream:
+        _sys_common.trim_log_tail(Path(log_path), MAX_LOCK_LOG_BYTES, atomic=False)
+        with _sys_common.open_fd_text(
+            log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600, "a",
+        ) as stream:
             stream.write(message.rstrip("\n") + "\n")
     except OSError:
         pass
@@ -123,8 +118,9 @@ def start_locker(request, display, log_path):
     process = None
     confirmed_ok = False
     try:
-        descriptor = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(descriptor, "a") as log:
+        with _sys_common.open_fd_text(
+            log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600, "a",
+        ) as log:
             process = subprocess.Popen(locker_arguments(request, write_fd),
                                        pass_fds=(write_fd,), stdin=subprocess.DEVNULL,
                                        stdout=subprocess.DEVNULL, stderr=log, start_new_session=True)
@@ -227,8 +223,8 @@ def main(argv=None):
             note(prefix.with_suffix(".log"), str(error))
             rec = prefix.with_suffix(".recovering")
             recovering = rec.exists() and not rec.is_symlink()
-        except Exception:
-            pass
+        except (OSError, RuntimeError, ValueError) as rec_err:
+            _sys_common.debug_log(__name__, "record lock failure", rec_err)
         return 3 if recovering else 1
 
 

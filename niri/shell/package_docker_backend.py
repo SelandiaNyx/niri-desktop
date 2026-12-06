@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 
+import _sys_common
 from i18n import tr
 import io_utils
 import polkit_helper
@@ -28,22 +29,13 @@ def _capture(argv: list[str], *, timeout: int = 15) -> tuple[int, str, str]:
 
 def read_package_state(*, check_updates: bool = False) -> dict:
     """Read local Arch package stats, orphan list, cache size, and optional pending updates."""
-    local_db = Path("/var/lib/pacman/local")
-    installed_count = 0
-    if local_db.is_dir():
-        try:
-            with os.scandir(local_db) as entries:
-                for entry in entries:
-                    try:
-                        if entry.is_dir(follow_symlinks=False) and os.path.isfile(os.path.join(entry.path, "desc")):
-                            installed_count += 1
-                    except OSError:
-                        continue
-        except OSError:
-            pass
+    installed_count = _sys_common.count_pacman_packages("/var/lib/pacman/local")
+    has_pacman = bool(shutil.which("pacman"))
+    paru_bin = shutil.which("paru")
+    yay_bin = None if paru_bin else shutil.which("yay")
 
     orphans = []
-    if shutil.which("pacman"):
+    if has_pacman:
         code, out, _ = _capture(["pacman", "-Qtdq"], timeout=8)
         if code == 0 and out.strip():
             orphans = [line.strip() for line in out.splitlines() if line.strip()]
@@ -68,11 +60,11 @@ def read_package_state(*, check_updates: bool = False) -> dict:
     aur_updates: list[str] = []
     update_errors: list[str] = []
     if check_updates:
-        helper = shutil.which("paru") or shutil.which("yay")
+        helper = paru_bin or yay_bin
         repo_cmd = (
             (["checkupdates"], 25, "checkupdates")
             if shutil.which("checkupdates")
-            else ((["pacman", "-Qu"], 12, "pacman") if shutil.which("pacman") else None)
+            else ((["pacman", "-Qu"], 12, "pacman") if has_pacman else None)
         )
         with ThreadPoolExecutor(max_workers=2) as pool:
             repo_fut = pool.submit(_capture, repo_cmd[0], timeout=repo_cmd[1]) if repo_cmd else None
@@ -99,8 +91,8 @@ def read_package_state(*, check_updates: bool = False) -> dict:
                     update_errors.append(msg)
 
     return {
-        "pacman_available": bool(shutil.which("pacman")),
-        "aur_helper": "paru" if shutil.which("paru") else ("yay" if shutil.which("yay") else ""),
+        "pacman_available": has_pacman,
+        "aur_helper": "paru" if paru_bin else ("yay" if yay_bin else ""),
         "installed_count": installed_count,
         "orphans": orphans,
         "cache_bytes": cache_bytes,
@@ -130,6 +122,8 @@ def read_docker_state() -> dict:
         try:
             obj = json.loads(line)
         except ValueError:
+            continue
+        if not isinstance(obj, dict):
             continue
         state = str(obj.get("State") or "").lower()
         containers.append({

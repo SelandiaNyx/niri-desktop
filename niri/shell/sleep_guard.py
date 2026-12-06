@@ -4,6 +4,8 @@
 No sleep or monitor power command is ever issued by this module. The guard is
 bound to the desktop's systemd target and expires when the Niri session ends.
 """
+from __future__ import annotations
+
 import json
 import os
 from pathlib import Path
@@ -12,8 +14,11 @@ import subprocess
 import sys
 import time
 
+import _sys_common
 from i18n import tr
 import io_utils
+
+_TIMEOUT_LINE_RE = re.compile(r"\s*timeout\s+([0-9]+)\s+")
 
 
 def preferences_path() -> Path:
@@ -57,11 +62,7 @@ def _units(*components):
     output = _run(["systemctl", "--user", "show",
                    *(f"selandia-niri@{component}.service" for component in components),
                    "--property=Id,ActiveState,LoadState,MainPID"])
-    by_id = {}
-    for block in output.split("\n\n"):
-        values = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
-        if "Id" in values:
-            by_id[values["Id"]] = values
+    by_id = _sys_common.parse_systemctl_show(output)
     return tuple(by_id.get(f"selandia-niri@{component}.service", {}) for component in components)
 
 
@@ -77,7 +78,7 @@ def timers_enabled(*, base=BASE):
     except OSError:
         return False
     return any(int(match[1]) > 0 for line in text.splitlines()
-               if (match := re.match(r"\s*timeout\s+([0-9]+)\s+", line)))
+               if (match := _TIMEOUT_LINE_RE.match(line)))
 
 
 def _has_inhibitor(pid):
@@ -92,7 +93,8 @@ def _has_inhibitor(pid):
         return any(who == WHO and mode == "block" and uid == os.getuid() and owner == pid
                    and {"idle", "sleep"} <= set(what.split(":"))
                    for what, who, _reason, mode, uid, owner in result.unpack()[0])
-    except Exception:
+    except Exception as err:
+        _sys_common.debug_log(__name__, "query logind inhibitors", err)
         return False
 
 

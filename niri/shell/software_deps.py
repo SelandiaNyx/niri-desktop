@@ -18,18 +18,24 @@ Architectural rules:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import threading
 
 from i18n import tr
 
 BASE = Path(__file__).resolve().parent.parent
 REPO_ROOT = BASE.parent
 PACMAN_LOCAL_DB = Path("/var/lib/pacman/local")
+_DEFAULT_PACMAN_CONF = Path("/etc/pacman.conf")
 _PKG_NAME_RE = re.compile(r"^[a-zA-Z0-9_+][a-zA-Z0-9@._+-]*$")
+_REQUIRED_AUR_RE = re.compile(r"^#\s*required\s+aur\s+([a-zA-Z0-9@._+-]+)\b")
+_PACMAN_DB_CACHE_LOCK = threading.Lock()
+_PACMAN_DB_CACHE: tuple[str, int, int, frozenset[str]] | None = None
 
 
 @dataclass(frozen=True)
@@ -94,20 +100,32 @@ def has_backlight_hardware(*, sys_root: Path = Path("/sys")) -> bool:
 
 
 def installed_pacman_packages(*, db_path: Path | None = None) -> set[str]:
-    """Fast O(N) filesystem scan of Arch's local pacman database (no subprocess)."""
+    """Fast O(N) ``os.scandir`` scan of Arch's local pacman DB, memoized by dir mtime/ctime."""
+    global _PACMAN_DB_CACHE
     root = Path(db_path or PACMAN_LOCAL_DB)
-    installed: set[str] = set()
-    if not root.is_dir():
-        return installed
+    root_key = os.fspath(root)
     try:
-        for entry in root.iterdir():
-            if not entry.is_dir():
-                continue
-            parts = entry.name.rsplit("-", 2)
-            if len(parts) == 3 and parts[0]:
-                installed.add(parts[0])
+        st = os.stat(root_key)
+        mtime_ns, ctime_ns = st.st_mtime_ns, st.st_ctime_ns
+    except OSError:
+        return set()
+    with _PACMAN_DB_CACHE_LOCK:
+        cached = _PACMAN_DB_CACHE
+        if cached is not None and cached[0] == root_key and cached[1] == mtime_ns and cached[2] == ctime_ns:
+            return set(cached[3])
+    installed: set[str] = set()
+    try:
+        with os.scandir(root_key) as entries:
+            for entry in entries:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                parts = entry.name.rsplit("-", 2)
+                if len(parts) == 3 and parts[0]:
+                    installed.add(parts[0])
     except OSError:
         return installed
+    with _PACMAN_DB_CACHE_LOCK:
+        _PACMAN_DB_CACHE = (root_key, mtime_ns, ctime_ns, frozenset(installed))
     return installed
 
 
@@ -141,9 +159,10 @@ def aur_helper_name() -> str:
     return ""
 
 
-def multilib_enabled(*, pacman_conf: Path = Path("/etc/pacman.conf")) -> bool:
+def multilib_enabled(*, pacman_conf: Path = _DEFAULT_PACMAN_CONF) -> bool:
     """Return True if the Arch ``[multilib]`` repository is enabled."""
-    if shutil.which("pacman-conf"):
+    conf = Path(pacman_conf)
+    if conf == _DEFAULT_PACMAN_CONF and shutil.which("pacman-conf"):
         try:
             res = subprocess.run(["pacman-conf", "--repo-list"], capture_output=True, text=True, timeout=3)
             if res.returncode == 0:
@@ -152,7 +171,7 @@ def multilib_enabled(*, pacman_conf: Path = Path("/etc/pacman.conf")) -> bool:
         except (OSError, subprocess.SubprocessError):
             pass
     try:
-        for raw in Path(pacman_conf).read_text(encoding="utf-8", errors="replace").splitlines():
+        for raw in conf.read_text(encoding="utf-8", errors="replace").splitlines():
             line = raw.split("#", 1)[0].strip()
             if line == "[multilib]":
                 return True
@@ -409,7 +428,7 @@ def parse_base_packages_txt(path: Path | None = None) -> tuple[list[str], list[s
         line = raw.strip()
         if not line:
             continue
-        m_aur = re.match(r"^#\s*required\s+aur\s+([a-zA-Z0-9@._+-]+)\b", line)
+        m_aur = _REQUIRED_AUR_RE.match(line)
         if m_aur:
             pkg = m_aur.group(1)
             if pkg not in aur:
@@ -733,41 +752,45 @@ def run_terminal_cleanup(pkgs: list[str], *, title: str = "") -> list[str]:
     ]
 
 
+def _spawn_detached(cmd: list[str]) -> int:
+    try:
+        subprocess.Popen(
+            cmd, start_new_session=True, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        return 0
+    except OSError as err:
+        print(str(err), file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if len(args) >= 2 and args[0] == "suite":
-        st = suite_status(args[1])
-        if st["all_installed"]:
-            print(tr("All packages in this suite are already installed.", "该套件中的所有软件包均已安装。"))
-            return 0
-        cmd = run_terminal_install(st["missing_repo"], st["missing_aur"], title=st["title"])
-        subprocess.Popen(
-            cmd, start_new_session=True, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        return 0
-    if len(args) >= 2 and args[0] == "submenu":
-        st = submenu_status(args[1])
-        if st["all_installed"]:
-            print(tr("All packages for this submenu are already installed.", "此子菜单所需软件均已安装。"))
-            return 0
-        cmd = run_terminal_install(st["missing_repo"], st["missing_aur"])
-        subprocess.Popen(
-            cmd, start_new_session=True, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        return 0
-    if args == ["cleanup"]:
-        items = detect_redundant_packages()
-        if not items:
-            print(tr("No redundant packages detected.", "未检测到可清理的冗余软件包。"))
-            return 0
-        cmd = run_terminal_cleanup([it["package"] for it in items])
-        subprocess.Popen(
-            cmd, start_new_session=True, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        return 0
+    try:
+        if len(args) >= 2 and args[0] == "suite":
+            st = suite_status(args[1])
+            if st["all_installed"]:
+                print(tr("All packages in this suite are already installed.", "该套件中的所有软件包均已安装。"))
+                return 0
+            cmd = run_terminal_install(st["missing_repo"], st["missing_aur"], title=st["title"])
+            return _spawn_detached(cmd)
+        if len(args) >= 2 and args[0] == "submenu":
+            st = submenu_status(args[1])
+            if st["all_installed"]:
+                print(tr("All packages for this submenu are already installed.", "此子菜单所需软件均已安装。"))
+                return 0
+            cmd = run_terminal_install(st["missing_repo"], st["missing_aur"])
+            return _spawn_detached(cmd)
+        if args == ["cleanup"]:
+            items = detect_redundant_packages()
+            if not items:
+                print(tr("No redundant packages detected.", "未检测到可清理的冗余软件包。"))
+                return 0
+            cmd = run_terminal_cleanup([it["package"] for it in items])
+            return _spawn_detached(cmd)
+    except (ValueError, RuntimeError) as err:
+        print(str(err), file=sys.stderr)
+        return 1
     print("Usage: software_deps.py {suite <id>|submenu <page_key>|cleanup}", file=sys.stderr)
     return 2
 

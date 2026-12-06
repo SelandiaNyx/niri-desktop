@@ -15,17 +15,21 @@ from __future__ import annotations
 
 import argparse
 import csv
+import heapq
 import html
 import json
-from i18n import tr
 import math
 import os
 from pathlib import Path
 import re
-import shutil
 import shlex
+import shutil
 import subprocess
+import threading
 import time
+
+import _sys_common
+from i18n import tr
 
 
 UNAVAILABLE = "—"
@@ -48,9 +52,13 @@ _AMD_APU_MAX_VRAM_BYTES = 2 * 1024 ** 3
 
 def read_text(path: Path) -> str:
     try:
-        return path.read_text(errors="replace").strip()
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            return handle.read().strip()
     except OSError:
         return ""
+
+
+_DEFAULT_READ_TEXT = read_text
 
 
 def number(value, minimum=None, maximum=None):
@@ -227,6 +235,7 @@ class MetricsSampler:
         self._hwmon_topology = None  # (ts, dir_mtime_ns, entries)
         self._thermal_topology = None  # (ts, dir_mtime_ns, entries)
         self._slow_temp_cache = {}  # resolved_path -> (ts, celsius_or_none)
+        self._lock = threading.RLock()
 
     def _cached_inventory(self, key, seconds, load):
         now = self.clock()
@@ -316,8 +325,7 @@ class MetricsSampler:
             fields, tail = left.split(), right.split()
             if not separator or len(fields) < 6 or len(tail) < 2 or tail[0] in pseudo:
                 continue
-            decode = lambda value: _OCTAL_RE.sub(lambda match: chr(int(match[1], 8)), value)
-            mount, source = decode(fields[4]), decode(tail[1])
+            mount, source = _sys_common.decode_octal_escapes(fields[4]), _sys_common.decode_octal_escapes(tail[1])
             if not mount.startswith("/"):
                 continue
             mounts[mount] = dict(mount=mount, device=source, filesystem=tail[0], total=None, used=None, free=None, percent=None)
@@ -341,37 +349,60 @@ class MetricsSampler:
             return []
         elapsed = now - self.previous_process_time if self.previous_process_time is not None else 0
         previous, current, rows = self.previous_processes, {}, []
+        fast_read = read_text is _DEFAULT_READ_TEXT
+        inv_ticks_elapsed = (100.0 / ticks / elapsed) if elapsed > 0 else 0.0
         try:
             with os.scandir(self.proc) as proc_iter:
-                proc_entries = list(proc_iter)
+                for entry in proc_iter:
+                    name_str = entry.name
+                    if not (name_str.isascii() and name_str.isdigit()):
+                        continue
+                    try:
+                        if fast_read:
+                            with open(f"{entry.path}/stat", "rb") as handle:
+                                raw_b = handle.read(4096)
+                            rparen = raw_b.rfind(b")")
+                            if rparen < 0:
+                                continue
+                            fields_b = raw_b[rparen + 1:].split()
+                            if len(fields_b) < 22 or fields_b[0] == b"Z":
+                                continue
+                            pid, start = int(name_str), int(fields_b[19])
+                            cpu = int(fields_b[11]) + int(fields_b[12])
+                            resident = int(fields_b[21])
+                            if cpu < 0 or resident < 0:
+                                continue
+                            lparen = raw_b.find(b"(")
+                            if lparen < 0:
+                                continue
+                            name = " ".join(raw_b[lparen + 1:rparen].decode("utf-8", errors="replace").split())[:60]
+                        else:
+                            raw = read_text(Path(entry.path) / "stat")
+                            header, tail = raw.rsplit(")", 1)
+                            fields = tail.split()
+                            if fields[0] == "Z":
+                                continue
+                            pid, start = int(name_str), int(fields[19])
+                            cpu = int(fields[11]) + int(fields[12])
+                            resident = int(fields[21])
+                            if cpu < 0 or resident < 0:
+                                continue
+                            name = " ".join(header.split("(", 1)[1].split())[:60]
+                        key = (pid, start)
+                        prev_cpu = previous.get(key)
+                        percent = (cpu - prev_cpu) * inv_ticks_elapsed if (prev_cpu is not None and elapsed > 0 and cpu >= prev_cpu) else None
+                        current[key] = cpu
+                        rows.append(dict(pid=pid, name=name, cpu_percent=percent, memory=resident * page))
+                    except (OSError, ValueError, IndexError):
+                        continue
         except OSError:
-            proc_entries = []
-        for entry in proc_entries:
-            if not entry.name.isdigit():
-                continue
-            try:
-                raw = read_text(Path(entry.path) / "stat")
-                header, tail = raw.rsplit(")", 1)
-                fields = tail.split()
-                if fields[0] == "Z":
-                    continue
-                pid, start = int(entry.name), int(fields[19])
-                cpu = int(fields[11]) + int(fields[12])
-                resident = int(fields[21])
-                if cpu < 0 or resident < 0:
-                    continue
-                key = (pid, start)
-                percent = None
-                if key in previous and elapsed > 0 and cpu >= previous[key]:
-                    percent = 100 * (cpu - previous[key]) / ticks / elapsed
-                current[key] = cpu
-                name = " ".join(header.split("(", 1)[1].split())[:60]
-                rows.append(dict(pid=pid, name=name, cpu_percent=percent, memory=resident * page))
-            except (ValueError, IndexError):
-                continue
+            pass
         self.previous_processes, self.previous_process_time = current, now
-        return sorted(rows, key=lambda row: (row["cpu_percent"] if row["cpu_percent"] is not None else -1,
-                                            row["memory"]), reverse=True)[:8]
+        return heapq.nlargest(
+            8,
+            rows,
+            key=lambda row: (row["cpu_percent"] if row["cpu_percent"] is not None else -1, row["memory"]),
+        )
 
     def _pci_name(self, vendor, device):
         """Stream pci.ids on demand and retain only looked-up GPU IDs (not all ~22k rows)."""
@@ -500,6 +531,8 @@ class MetricsSampler:
                     sensors.append((path, resolved, f"{chip} · {label or path.stem}"))
                 entries.append((chip, chip_low, rt_status, sensors))
         self._hwmon_topology = (now, mtime_ns, entries)
+        if self._slow_temp_cache:
+            self._slow_temp_cache = {k: v for k, v in self._slow_temp_cache.items() if k in seen}
         return entries
 
     def _get_thermal_topology(self, now: float) -> list[tuple[Path, str]]:
@@ -575,21 +608,7 @@ class MetricsSampler:
         *,
         vram_bytes: float | int | None = None,
     ) -> str:
-        low_v = (vendor_id or "").lower()
-        low_a = (address or "").lower()
-        if low_v == "0x10de" or driver in ("nvidia", "nouveau"):
-            return "dgpu"
-        if low_v == "0x8086":
-            if low_a.startswith("0000:00:02."):
-                return "igpu"
-            if driver == "xe" or (low_a and not low_a.startswith("0000:00:")):
-                return "dgpu"
-            return "igpu"
-        if low_v == "0x1002" and vram_bytes is not None and 0 < vram_bytes <= _AMD_APU_MAX_VRAM_BYTES:
-            return "igpu"
-        if low_a.startswith("0000:00:"):
-            return "igpu"
-        return "dgpu"
+        return _sys_common.classify_gpu_role(vendor_id, driver, address, vram_bytes=vram_bytes)
 
     @staticmethod
     def _read_gpu_clocks(card: Path, device: Path, driver: str | None) -> tuple[int | None, int | None]:
@@ -897,62 +916,65 @@ class MetricsSampler:
         samples a fraction of a second later. It is a cheap one-shot read, not a
         polling loop, and leaves the public sample() warmup contract unchanged.
         """
-        if self.gpu_sampler is not None:
-            self.gpu_sampler.reset()
-        self._previous_i915_rc6.clear()
-        self._previous_gpu_energy.clear()
-        self.previous_cpu = parse_cpu(read_text(self.proc / "stat"))
-        self.previous_time = self.clock()
-        self._network(self.previous_time)
-        if self.detailed:
-            self._prime_gpu_hw(self.previous_time)
+        with self._lock:
+            if self.gpu_sampler is not None:
+                self.gpu_sampler.reset()
+            self._previous_i915_rc6.clear()
+            self._previous_gpu_energy.clear()
+            self.previous_cpu = parse_cpu(read_text(self.proc / "stat"))
+            self.previous_time = self.clock()
+            self._network(self.previous_time)
+            if self.detailed:
+                self._prime_gpu_hw(self.previous_time)
 
     def inventory_sample(self) -> dict:
         """Static + coarse inventory for system_info without scanning /proc processes or DRM clients."""
-        memory, swap = parse_memory(read_text(self.proc / "meminfo"))
-        try:
-            usage = self.disk_usage(self.disk_path)
-            disk = {"total": usage.total, "used": usage.used, "free": usage.free,
-                    "percent": 100 * usage.used / usage.total if usage.total else None}
-        except OSError:
-            disk = None
-        uptime = read_text(self.proc / "uptime").split()
-        return {
-            "system": dict(self._cached_inventory("system", 300, self._system)),
-            "cpu": self._cpu_info(),
-            "gpus": self._gpus(probe_clients=False),
-            "memory": memory,
-            "swap": swap,
-            "disk": disk,
-            "uptime_seconds": number(uptime[0], 0) if uptime else None,
-        }
+        with self._lock:
+            memory, swap = parse_memory(read_text(self.proc / "meminfo"))
+            try:
+                usage = self.disk_usage(self.disk_path)
+                disk = {"total": usage.total, "used": usage.used, "free": usage.free,
+                        "percent": 100 * usage.used / usage.total if usage.total else None}
+            except OSError:
+                disk = None
+            uptime = read_text(self.proc / "uptime").split()
+            return {
+                "system": dict(self._cached_inventory("system", 300, self._system)),
+                "cpu": self._cpu_info(),
+                "gpus": self._gpus(probe_clients=False),
+                "memory": memory,
+                "swap": swap,
+                "disk": disk,
+                "uptime_seconds": number(uptime[0], 0) if uptime else None,
+            }
 
     def sample(self) -> dict:
-        now = self.clock()
-        memory, swap = parse_memory(read_text(self.proc / "meminfo"))
-        network = self._network(now)
-        self.previous_time = now
-        try:
-            usage = self.disk_usage(self.disk_path)
-            disk = {"total": usage.total, "used": usage.used, "free": usage.free,
-                    "percent": 100 * usage.used / usage.total if usage.total else None}
-        except OSError:
-            disk = None
-        uptime = read_text(self.proc / "uptime").split()
-        load = [number(field, 0) for field in read_text(self.proc / "loadavg").split()[:3]]
-        temp_cache: dict[Path, float | None] = {}
-        result = {"cpu_percent": self._cpu(), "memory": memory, "swap": swap,
-                "network": network,
-                "gpus": self._gpus(temp_cache=temp_cache),
-                "temperatures": self._temperatures(now=now, temp_cache=temp_cache),
-                "disk": disk, "uptime_seconds": number(uptime[0], 0) if uptime else None,
-                "load_average": load if len(load) == 3 and None not in load else None}
-        if self.detailed:
-            result.update(system=dict(self._cached_inventory("system", 300, self._system)),
-                          cpu=self._cpu_info(),
-                          mounts=[dict(row) for row in self._cached_inventory("mounts", 10, self._mounts)],
-                          processes=self._processes(now))
-        return result
+        with self._lock:
+            now = self.clock()
+            memory, swap = parse_memory(read_text(self.proc / "meminfo"))
+            network = self._network(now)
+            self.previous_time = now
+            try:
+                usage = self.disk_usage(self.disk_path)
+                disk = {"total": usage.total, "used": usage.used, "free": usage.free,
+                        "percent": 100 * usage.used / usage.total if usage.total else None}
+            except OSError:
+                disk = None
+            uptime = read_text(self.proc / "uptime").split()
+            load = [number(field, 0) for field in read_text(self.proc / "loadavg").split()[:3]]
+            temp_cache: dict[Path, float | None] = {}
+            result = {"cpu_percent": self._cpu(), "memory": memory, "swap": swap,
+                    "network": network,
+                    "gpus": self._gpus(temp_cache=temp_cache),
+                    "temperatures": self._temperatures(now=now, temp_cache=temp_cache),
+                    "disk": disk, "uptime_seconds": number(uptime[0], 0) if uptime else None,
+                    "load_average": load if len(load) == 3 and None not in load else None}
+            if self.detailed:
+                result.update(system=dict(self._cached_inventory("system", 300, self._system)),
+                              cpu=self._cpu_info(),
+                              mounts=[dict(row) for row in self._cached_inventory("mounts", 10, self._mounts)],
+                              processes=self._processes(now))
+            return result
 
 
 def detailed_sections(values):
