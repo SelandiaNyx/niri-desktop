@@ -14,12 +14,38 @@ gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import GLib
 
 from _panel_runtime import guarded, set_combo_choices
+import bluetooth_backend
 from i18n import tr, tr_legacy
-from panel_support import DESKTOP, bluetooth_state, power_runtime_state, probe, set_bluetooth
+from panel_support import DESKTOP, power_runtime_state, probe
 
 _ACTIVE_PROFILE_RE = re.compile(r"^\s*\*\s*(power-saver|balanced|performance):", re.MULTILINE)
 _AVAIL_PROFILE_RE = re.compile(r"^\s*\*?\s*(power-saver|balanced|performance):", re.MULTILINE)
 _WPCTL_VOL_RE = re.compile(r"Volume:\s*([\d.]+)")
+
+
+def _read_bluetooth_quick_state() -> dict | None:
+    st = bluetooth_backend.read_state()
+    if not isinstance(st, dict):
+        return None
+    adapter = st.get("adapter")
+    rfkill = st.get("rfkill") if isinstance(st.get("rfkill"), dict) else {}
+    if isinstance(adapter, dict):
+        return {
+            **adapter,
+            "soft_blocked": bool(adapter.get("soft_blocked") or adapter.get("power_state") == "off-blocked" or rfkill.get("soft_blocked")),
+            "hard_blocked": bool(adapter.get("hard_blocked") or rfkill.get("hard_blocked")),
+        }
+    if rfkill.get("present"):
+        return {
+            "path": None,
+            "powered": False,
+            "name": tr("Bluetooth", "蓝牙"),
+            "soft_blocked": bool(rfkill.get("soft_blocked")),
+            "hard_blocked": bool(rfkill.get("hard_blocked")),
+            "error": str(st.get("error") or ""),
+        }
+    err = str(st.get("error") or "")
+    return {"path": None, "powered": False, "error": err} if err else None
 
 
 class QuickControlsPage:
@@ -48,7 +74,7 @@ class QuickControlsPage:
             }
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
                 tasks = {key: executor.submit(probe, value) for key, value in queries.items()}
-                tasks["bluetooth"] = executor.submit(bluetooth_state)
+                tasks["bluetooth"] = executor.submit(_read_bluetooth_quick_state)
                 tasks["power_runtime"] = executor.submit(power_runtime_state)
                 tasks["brightness"] = executor.submit(brightness.read_state)
                 if getattr(self, "quick_sampler", None) is not None:
@@ -170,11 +196,34 @@ class QuickControlsPage:
                 self._sync_quick_aux_tile(aux_tiles["micmute"], mic_muted,
                                           tr("Muted", "已静音") if mic_muted else tr("Active", "收音中"))
         bluetooth = state.get("bluetooth") or {}
-        bt_available = bool(bluetooth.get("path"))
+        bt_path = bluetooth.get("path")
         bt_on = bool(bluetooth.get("powered", False))
-        self.set_tile("bluetooth", bt_available, bt_on,
-                      (tr_legacy("Enabled · 已开启") if bt_on else tr_legacy("Off · 已关闭")) if bt_available else tr_legacy("No adapter · 无适配器"))
-        self.tiles["bluetooth"][0].set_tooltip_text(str(bluetooth.get("name", tr_legacy("No Bluetooth controller · 未检测到蓝牙控制器"))))
+        bt_hard = bool(bluetooth.get("hard_blocked", False))
+        bt_soft = bool(bluetooth.get("soft_blocked", False)) or bluetooth.get("power_state") == "off-blocked"
+        bt_available = bool((bt_path and (bt_on or not bt_hard)) or (bt_soft and not bt_hard))
+        if bt_on:
+            bt_label = tr("Enabled", "已开启")
+            bt_tip = str(bluetooth.get("name") or tr("Bluetooth enabled", "蓝牙已开启"))
+        elif bt_hard:
+            bt_label = tr("HW blocked", "硬件已锁定")
+            bt_tip = tr(
+                "Bluetooth is locked by a hardware kill switch (rfkill hard block).",
+                "蓝牙已被硬件开关锁定（rfkill 硬禁用），请先关闭物理开关或 BIOS 锁定。",
+            )
+        elif bt_soft:
+            bt_label = tr("Soft blocked", "已软禁用")
+            bt_tip = tr(
+                "Bluetooth is soft-blocked (rfkill). Click to unblock and enable (Wi-Fi untouched).",
+                "蓝牙已软禁用（rfkill）。点击将自动解除蓝牙禁用并开启（不影响 Wi-Fi）。",
+            )
+        elif bt_path:
+            bt_label = tr("Off", "已关闭")
+            bt_tip = str(bluetooth.get("name") or tr("Bluetooth off", "蓝牙已关闭"))
+        else:
+            bt_label = tr("No adapter", "无适配器")
+            bt_tip = str(bluetooth.get("error") or bluetooth.get("name") or tr("No Bluetooth controller", "未检测到蓝牙控制器"))
+        self.set_tile("bluetooth", bt_available, bt_on, bt_label)
+        self.tiles["bluetooth"][0].set_tooltip_text(bt_tip)
         dnd = (state.get("dnd") or "").lower()
         self.set_tile("dnd", dnd in ("true", "false"), dnd == "true",
                       {"true": tr("Silenced", "已勿扰"), "false": tr("All notifications", "接收通知")}.get(dnd, tr("Unavailable", "不可用")))
@@ -316,7 +365,11 @@ class QuickControlsPage:
     def toggle_bluetooth(self):
         adapter = self.state.get("bluetooth") or {}
         if adapter.get("path"):
-            self.action(lambda: set_bluetooth(adapter["path"], not adapter["powered"]))
+            self.action(lambda: bluetooth_backend.set_power(adapter["path"], not bool(adapter.get("powered"))))
+        elif adapter.get("soft_blocked") and not adapter.get("hard_blocked"):
+            self.action(bluetooth_backend.enable_bluetooth)
+        else:
+            self.refresh_control()
 
     def toggle_dnd(self):
         self.action(["swaync-client", "--skip-wait", "-d"])

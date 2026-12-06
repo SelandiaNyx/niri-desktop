@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import time
 
 from i18n import tr
 import io_utils
@@ -82,10 +84,38 @@ def save_settings(data: dict, *, path: Path | None = None) -> dict:
     return values
 
 
-def _stop_gamma() -> None:
+def is_gamma_running() -> str | None:
+    """Return the first running Wayland gamma backend for the current user, or None."""
+    if not shutil.which("pgrep"):
+        return None
+    uid = str(os.getuid())
     for name in GAMMA_BACKENDS:
-        if shutil.which("pkill"):
-            subprocess.run(["pkill", "-x", name], capture_output=True, timeout=3)
+        try:
+            res = subprocess.run(["pgrep", "-u", uid, "-x", name], capture_output=True, timeout=2)
+            if res.returncode == 0:
+                return name
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return None
+
+
+def _stop_gamma() -> None:
+    if not shutil.which("pkill"):
+        return
+    uid = str(os.getuid())
+    signalled = False
+    for name in GAMMA_BACKENDS:
+        try:
+            res = subprocess.run(["pkill", "-u", uid, "-x", name], capture_output=True, timeout=3)
+            if res.returncode == 0:
+                signalled = True
+        except (OSError, subprocess.SubprocessError):
+            continue
+    if signalled:
+        # Give the outgoing gamma daemon a brief window to release zwlr_gamma_control_manager_v1.
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline and is_gamma_running() is not None:
+            time.sleep(0.05)
 
 
 def apply_gamma(settings: dict) -> tuple[bool, str]:
@@ -125,10 +155,18 @@ def apply_gamma(settings: dict) -> tuple[bool, str]:
     else:
         argv = ["hyprsunset", "-t", kelvin]
     try:
-        subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(
+            argv,
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
     except OSError as exc:
         return False, tr(f"Failed to start {backend}: {exc}", f"启动 {backend} 失败：{exc}")
+    rc = proc.poll()
+    if isinstance(rc, int) and rc != 0:
+        return False, tr(f"{backend} exited immediately (code {rc})", f"{backend} 立即退出（退出码 {rc}）")
     if values["schedule"] and backend == "wlsunset":
         return True, tr(
             f"Scheduled via {backend} ({kelvin}K, {values['start_hour']:02d}:00–{values['end_hour']:02d}:00)",

@@ -9,7 +9,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GtkLayerShell", "0.1")
-from gi.repository import GLib, Gio, Gtk, Pango
+from gi.repository import Gtk, Pango
 
 from i18n import tr, tr_legacy
 
@@ -44,29 +44,43 @@ def power_runtime_state():
 
 
 def bluetooth_state():
-    """Use BlueZ directly; bluez-utils/bluetoothctl is not required."""
+    """Return primary BlueZ adapter plus rfkill block metadata (zero bluetoothctl dependency)."""
     try:
-        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
-        result = bus.call_sync("org.bluez", "/", "org.freedesktop.DBus.ObjectManager",
-                               "GetManagedObjects", None, GLib.VariantType.new("(a{oa{sa{sv}}})"),
-                               Gio.DBusCallFlags.NONE, 2500, None)
-        objects = result.unpack()[0]
-        adapters = []
-        for path, interfaces in objects.items():
-            properties = interfaces.get("org.bluez.Adapter1")
-            if properties is not None:
-                adapters.append({"path": path, "powered": bool(properties.get("Powered", False)),
-                                 "name": properties.get("Alias", properties.get("Name", path))})
-        return sorted(adapters, key=lambda adapter: (not adapter["powered"], adapter["path"]))[0] if adapters else None
-    except GLib.Error:
+        import bluetooth_backend
+        st = bluetooth_backend.read_state()
+    except Exception:
         return None
+    if not isinstance(st, dict):
+        return None
+    adapter = st.get("adapter")
+    rfkill = st.get("rfkill") if isinstance(st.get("rfkill"), dict) else {}
+    if isinstance(adapter, dict):
+        return {
+            **adapter,
+            "soft_blocked": bool(
+                adapter.get("soft_blocked")
+                or adapter.get("power_state") == "off-blocked"
+                or rfkill.get("soft_blocked")
+            ),
+            "hard_blocked": bool(adapter.get("hard_blocked") or rfkill.get("hard_blocked")),
+        }
+    if rfkill.get("present"):
+        return {
+            "path": None,
+            "powered": False,
+            "name": tr("Bluetooth", "蓝牙"),
+            "soft_blocked": bool(rfkill.get("soft_blocked")),
+            "hard_blocked": bool(rfkill.get("hard_blocked")),
+            "error": str(st.get("error") or ""),
+        }
+    err = str(st.get("error") or "")
+    return {"path": None, "powered": False, "error": err} if err else None
 
 
 def set_bluetooth(path, powered):
-    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
-    bus.call_sync("org.bluez", path, "org.freedesktop.DBus.Properties", "Set",
-                  GLib.Variant("(ssv)", ("org.bluez.Adapter1", "Powered", GLib.Variant("b", powered))),
-                  None, Gio.DBusCallFlags.NONE, 10000, None)
+    """Toggle BlueZ adapter power via ``bluetooth_backend.set_power`` (with rfkill unblock/retry)."""
+    import bluetooth_backend
+    bluetooth_backend.set_power(path, bool(powered))
 
 
 def panel_monitor(display):
