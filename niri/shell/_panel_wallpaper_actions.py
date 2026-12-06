@@ -1,4 +1,4 @@
-"""Wallpaper apply, Steam Workshop subscribe/unsubscribe, download watcher, audio, and file chooser mixin."""
+"""Wallpaper apply, per-monitor target routing, Steam Workshop subscriptions, audio, and file chooser mixin."""
 from __future__ import annotations
 
 import logging
@@ -45,24 +45,80 @@ class _WallpaperActionsMixin:
             return
         self.apply("live")
 
-    def _apply_local_path(self, path: str) -> None:
+    def on_ok_clicked(self) -> None:
+        """Wallpaper Engine OK button: apply pending selection if changed, then return cleanly."""
+        if self.busy:
+            return
+        target_path = ""
+        mode = "live"
+        if self.selected is not None and self.live_button.get_sensitive():
+            target_path = self.selected["path"]
+        elif self.selected is not None and self.preview_button.get_sensitive():
+            target_path = self.selected["path"]
+            mode = "preview"
+        elif (self.selected_remote is not None
+              and self.selected_remote.get("installed")
+              and self.selected_remote.get("local_path")):
+            target_path = self.selected_remote["local_path"]
+
+        if target_path and not self._is_path_active_on_target(target_path):
+            if self.selected is not None:
+                self.apply(mode, on_done=self._exit_to_control)
+            else:
+                self._apply_local_path(target_path, on_done=self._exit_to_control)
+            return
+        self._exit_to_control()
+
+    def _is_path_active_on_target(self, path: str) -> bool:
+        target_mon = getattr(self, "target_monitor", "")
+        mon_cfg = getattr(self, "mon_cfg", None) or {}
+        if target_mon and mon_cfg.get("layout") == "per-monitor":
+            assigned = (mon_cfg.get("assignments") or {}).get(target_mon)
+            return bool(assigned and assigned.get("path") == path)
+        return bool(self.active_path and path == self.active_path)
+
+    def _apply_local_path(self, path: str, mode: str = "live", *, on_done=None) -> None:
         if self.busy:
             return
         backend = _backend()
         assets = self.assets.get_text().strip()
+        target_mon = getattr(self, "target_monitor", "")
+        mon_cfg = getattr(self, "mon_cfg", None) or {}
+        per_mon = bool(target_mon and mon_cfg.get("layout") == "per-monitor")
         self.busy = True
         self.availability()
-        self.notice.set_text(tr("Applying wallpaper…", "正在应用壁纸…"))
+        self.notice.set_text(
+            tr(f"Assigning wallpaper to {target_mon}…", f"正在为 {target_mon} 应用壁纸…")
+            if per_mon else tr("Applying wallpaper…", "正在应用壁纸…")
+        )
+
+        def work():
+            if per_mon:
+                assigns = dict(mon_cfg.get("assignments") or {})
+                assigns[target_mon] = {"path": path, "mode": mode}
+                return {"monitors": backend.configure_monitors({"layout": "per-monitor", "assignments": assigns})}
+            return backend.activate(path, mode, assets=assets)
 
         def done(result):
             self.busy = False
+            if isinstance(result, dict) and "monitors" in result:
+                self.mon_cfg = result["monitors"]
+                dv = getattr(self, "displays_view", None)
+                if dv is not None:
+                    dv.mon_cfg = result["monitors"]
+                    dv._render_topology()
+                self._sync_monitor_ui()
+                self.notice.set_text(tr(f"Applied wallpaper on {target_mon}!", f"已为 {target_mon} 应用壁纸！"))
+            else:
+                warnings = result.get("warnings") or [] if isinstance(result, dict) else []
+                self.notice.set_text("\n".join(warnings) or tr("Wallpaper applied!", "壁纸已切换生效！"))
             self.availability()
-            warnings = result.get("warnings") or [] if isinstance(result, dict) else []
-            self.notice.set_text("\n".join(warnings) or tr("Wallpaper applied!", "壁纸已切换生效！"))
             reload_app_theme(self.panel, logger=_LOG)
             self.refresh_current()
+            if callable(on_done):
+                on_done()
 
-        self.panel.work(lambda: backend.activate(path, "live", assets=assets), done, self.failed, commit=True)
+        self.panel.work(work, done, self.failed, commit=True)
 
     def _subscribe_remote(self, remote: dict) -> None:
         sw = _sw()
@@ -231,6 +287,11 @@ class _WallpaperActionsMixin:
             self.save_audio()
         return GLib.SOURCE_REMOVE
 
+    def toggle_mute(self) -> None:
+        if self.busy:
+            return
+        self.audio_mute.set_active(not self.audio_mute.get_active())
+
     def save_audio(self) -> None:
         if self.busy:
             return
@@ -242,6 +303,7 @@ class _WallpaperActionsMixin:
         def done(result):
             self.busy = False
             self.availability()
+            self._sync_footer_mute_btn()
             ok = bool(result.get("available")) if isinstance(result, dict) else False
             msg = tr("Volume synced live.", "音量已实时同步。") if ok else tr("Audio unavailable.", "音频不可用。")
             self.audio_notice.set_text(msg)
@@ -284,6 +346,7 @@ class _WallpaperActionsMixin:
                 self.list.show_all()
                 self.grid.show_all()
                 self.list.select_row(row)
+                self.filter_changed()
 
             self.panel.work(lambda: backend.describe(path), done, self.failed)
 
@@ -292,21 +355,7 @@ class _WallpaperActionsMixin:
         self.settings_view.refresh_folders()
         self.refresh()
 
-    def apply(self, mode: str = "live") -> None:
+    def apply(self, mode: str = "live", *, on_done=None) -> None:
         if not self.selected or self.busy:
             return
-        backend = _backend()
-        path, assets = self.selected["path"], self.assets.get_text().strip()
-        self.busy = True
-        self.availability()
-        self.notice.set_text(tr("Applying wallpaper…", "正在应用壁纸…"))
-
-        def done(result):
-            self.busy = False
-            self.availability()
-            warnings = result.get("warnings") or [] if isinstance(result, dict) else []
-            self.notice.set_text("\n".join(warnings) or tr("Wallpaper applied!", "壁纸已切换生效！"))
-            reload_app_theme(self.panel, logger=_LOG)
-            self.refresh_current()
-
-        self.panel.work(lambda: backend.activate(path, mode, assets=assets), done, self.failed, commit=True)
+        self._apply_local_path(self.selected["path"], mode, on_done=on_done)

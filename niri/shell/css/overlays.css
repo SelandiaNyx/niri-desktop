@@ -274,3 +274,59 @@ window.glass-window.clipboard-window .inline-confirm {
     border-radius: 4px;
     background-color: @md3_surface_container_high;
 }
+
+/* Wallpaper Engine 1:1 Redesign Controls */
+window.glass-window.control-center-window .wp-hidden-banner {
+    padding: 4px 10px; border: 1px solid @warning; border-left: 3px solid @warning;
+    border-radius: 5px; background-color: alpha(@warning, .11);
+}
+window.glass-window.control-center-window .wp-hidden-banner-text { font-size: 0.8em; font-weight: 600; color: @md3_on_surface; }
+window.glass-window.control-center-window .wp-chips-bar { padding: 1px 0; }
+window.glass-window.control-center-window button.wp-filter-chip {
+    min-height: 22px; padding: 1px 7px; border-radius: 10px; font-size: 0.74em; font-weight: 600;
+    border: 1px solid @miku_teal; background-color: alpha(@miku_teal, .14); color: @md3_on_surface;
+}
+window.glass-window.control-center-window button.wp-filter-chip:hover { border-color: @miku_crimson; background-color: alpha(@miku_crimson, .16); }
+window.glass-window.control-center-window button.wp-filter-chip.rating { border-color: @warning; background-color: alpha(@warning, .14); }
+window.glass-window.control-center-window .wp-cover-tile { border: 2px solid transparent; background-color: @md3_surface_container; }
+window.glass-window.control-center-window .wp-cover-tile:hover { border-color: @draft_line_strong; }
+window.glass-window.control-center-window .wp-cover-tile:selected { border-color: @miku_teal; background-color: alpha(@miku_teal, .16); }
+window.glass-window.control-center-window .wp-playing-pill {
+    padding: 1px 6px; border-radius: 3px; font-family: "JetBrainsMono Nerd Font", monospace;
+    font-size: 0.68em; font-weight: 800; background-color: alpha(@miku_teal, .92); color: @md3_on_primary;
+}
+window.glass-window.control-center-window .wp-playing-pill.paused { background-color: alpha(@warning, .92); color: #111518; }
+window.glass-window.control-center-window .wp-rating-pill {
+    padding: 1px 5px; border-radius: 3px; font-family: "JetBrainsMono Nerd Font", monospace;
+    font-size: 0.66em; font-weight: 800; background-color: alpha(@md3_surface_sunken, .86);
+    border: 1px solid @warning; color: @warning;
+}
+window.glass-window.control-center-window .wp-rating-pill.mature { border-color: @miku_crimson; color: @miku_crimson; }
+window.glass-window.control-center-window .wp-footer-bar {
+    padding: 5px 10px; border: 1px solid @draft_line; border-radius: 6px; background-color: @md3_surface_container;
+}
+window.glass-window.control-center-window .wp-status-pill {
+    padding: 1px 7px; border-radius: 10px; font-size: 0.72em; font-weight: 700;
+    border: 1px solid @miku_teal; color: @miku_teal; background-color: alpha(@miku_teal, .10);
+}
+window.glass-window.control-center-window .wp-status-pill.paused {
+    border-color: @warning; color: @warning; background-color: alpha(@warning, .12);
+}
+window.glass-window.control-center-window .wp-target-bar {
+    padding: 3px 8px; border-radius: 4px; border: 1px solid @draft_line; background-color: @md3_surface_sunken;
+}
+window.glass-window.control-center-window button.wp-film-tile.active {
+    border: 2px solid @miku_teal; background-color: alpha(@miku_teal, .12);
+}
+window.glass-window.control-center-window button.wp-film-move {
+    min-width: 15px; min-height: 14px; padding: 0 2px; border-radius: 2px;
+    background-color: alpha(black, .72); border: none; color: #f5f9fa; font-size: 0.68em;
+}
+window.glass-window.control-center-window button.wp-film-move:hover { background-color: @miku_teal; color: @md3_on_primary; }
+window.glass-window.control-center-window .wp-empty-state {
+    padding: 24px 18px; border: 1px dashed @draft_line_strong; border-radius: 8px;
+    background-color: alpha(@md3_surface_container, .55);
+}
+window.glass-window.control-center-window .wp-ws-account-bar {
+    padding: 4px 8px; border: 1px solid @draft_line; border-radius: 5px; background-color: @md3_surface_container;
+}

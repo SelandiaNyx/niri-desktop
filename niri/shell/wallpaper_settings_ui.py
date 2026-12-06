@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""1:1 Wallpaper Engine Settings (Linux-only, Windows items stripped) & Multi-Monitor Displays UI."""
+"""1:1 Wallpaper Engine Settings (Performance / General / Plugins & Compat / About) & Multi-Monitor UI."""
 from __future__ import annotations
 
 import json
@@ -21,6 +21,7 @@ from _panel_runtime import (
     widget_alive,
 )
 from control_widgets import pack, style
+import engine_compatibility
 from i18n import tr
 import steam_workshop as sw
 from system_controls import button, text
@@ -31,10 +32,10 @@ _LOG = logging.getLogger(__name__)
 
 
 class WallpaperSettingsView(Gtk.Box):
-    """Wallpaper Engine Settings page (Performance / General / About — strictly Linux-native)."""
+    """Wallpaper Engine Settings page (Performance / General / Plugins & Compat / About — Linux-native)."""
 
     def __init__(self, owner):
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.owner = owner
         self._guard = False
 
@@ -42,13 +43,16 @@ class WallpaperSettingsView(Gtk.Box):
         style(tabs, "omni-segmented")
         self.tab_btns: dict[str, Gtk.ToggleButton] = {}
         self.stack = Gtk.Stack()
+        self.stack.set_vhomogeneous(False)
+        self.stack.set_hhomogeneous(False)
         self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self.stack.set_transition_duration(90)
 
         for key, label_txt in (
             ("performance", tr("Performance", "性能")),
             ("general", tr("General", "常规")),
-            ("about", tr("About & Backends", "关于与后端")),
+            ("compat", tr("Plugins & Compat", "插件与兼容")),
+            ("about", tr("About", "关于")),
         ):
             tb = pack(tabs, Gtk.ToggleButton(label=label_txt))
             tb.connect("clicked", lambda _b, k=key: self.set_tab(k))
@@ -57,6 +61,7 @@ class WallpaperSettingsView(Gtk.Box):
         settings = backend.load_settings()
         self.stack.add_named(self._wrap_scroll(self._build_performance(settings)), "performance")
         self.stack.add_named(self._wrap_scroll(self._build_general(settings)), "general")
+        self.stack.add_named(self._wrap_scroll(self._build_compat(settings)), "compat")
         self.stack.add_named(self._wrap_scroll(self._build_about()), "about")
         pack(self, self.stack, True)
         self.set_tab("performance")
@@ -66,21 +71,22 @@ class WallpaperSettingsView(Gtk.Box):
         sc = Gtk.ScrolledWindow()
         sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         sc.set_shadow_type(Gtk.ShadowType.NONE)
+        sc.set_propagate_natural_width(False)
+        sc.set_propagate_natural_height(False)
+        sc.set_min_content_height(80)
+        sc.set_vexpand(True)
         sc.add(child)
         return sc
 
     def set_tab(self, key: str) -> None:
         if self._guard:
             return
-        self._guard = True
-        try:
+        with guarded(self, "_guard"):
             for k, btn in self.tab_btns.items():
                 btn.set_active(k == key)
                 ctx = btn.get_style_context()
                 (ctx.add_class if k == key else ctx.remove_class)("active")
             self.stack.set_visible_child_name(key)
-        finally:
-            self._guard = False
 
     def _row(self, parent, title: str, widget: Gtk.Widget, hint: str = "") -> None:
         r = pack(parent, Gtk.Box(spacing=12))
@@ -97,24 +103,24 @@ class WallpaperSettingsView(Gtk.Box):
 
     def _build_performance(self, settings: dict) -> Gtk.Box:
         eng = settings.get("engine") or wallpaper_options.ENGINE
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         card = pack(page, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8))
         style(card, "card")
         pack(card, text(tr("PLAYBACK & RENDERING PERFORMANCE", "播放与渲染性能"), "section-title"))
 
         self.layer_combo = Gtk.ComboBoxText()
         for val, label_txt in (
-            ("bottom", tr("Interactive / X-Ray mode (--layer bottom)", "交互与透视模式（推荐 · 支持 X-Ray 透视与鼠标视差）")),
-            ("background", tr("Overview backdrop mode (--layer background)", "概览背景模式（嵌入工作区概览大背景，禁用鼠标透视）")),
+            ("bottom", tr("Interactive / X-Ray mode (bottom layer)", "交互与透视模式（推荐 · 支持鼠标视差）")),
+            ("background", tr("Overview backdrop mode (background layer)", "概览背景模式（嵌入工作区概览背景）")),
         ):
             self.layer_combo.append(val, label_txt)
         self.layer_combo.set_active_id(str(eng.get("layer", "bottom")))
         self._row(
             card,
-            tr("Niri Wayland render layer", "Niri 场景壁纸渲染层（透视 / 视差开关）"),
+            tr("Niri Wayland render layer", "Niri 场景壁纸渲染层（透视与视差）"),
             self.layer_combo,
             tr("Niri blocks pointer input on 'background' backdrop layers; 'bottom' restores X-Ray & mouse parallax on empty desktop areas.",
-               "Niri 规范会拦截概览背景层的鼠标事件；选择「交互与透视模式」即可在桌面空白处正常触发 X-Ray 透视与深度视差。"),
+               "Niri 规范会拦截概览背景层的鼠标事件；选择「交互与透视模式」即可在桌面空白处触发透视与深度视差。"),
         )
 
         self.fps_combo = Gtk.ComboBoxText()
@@ -165,6 +171,31 @@ class WallpaperSettingsView(Gtk.Box):
         style(save_btn, "accent-button")
         return page
 
+    def sync_engine_widgets(self, cfg: dict) -> None:
+        with guarded(self, "_guard"):
+            if cfg.get("layer"):
+                self.layer_combo.set_active_id(str(cfg["layer"]))
+            if cfg.get("fps") is not None:
+                self.fps_combo.set_active_id(str(cfg["fps"]))
+            if cfg.get("speed") is not None:
+                self.speed_scale.set_value(float(cfg["speed"]))
+            if cfg.get("hwdec"):
+                self.hwdec_combo.set_active_id(str(cfg["hwdec"]))
+            for key, sw_w in (
+                ("pause_fullscreen", self.pause_fs),
+                ("mouse", self.mouse_sw),
+                ("parallax", self.parallax_sw),
+                ("particles", self.particles_sw),
+                ("auto_mute", self.auto_mute_sw),
+            ):
+                if key in cfg:
+                    sw_w.set_active(bool(cfg[key]))
+
+    def sync_theme_switch(self, enabled: bool) -> None:
+        with guarded(self, "_guard"):
+            self.theme_sync_sw.set_active(bool(enabled))
+            self.theme_sync_sw.set_state(bool(enabled))
+
     def _save_performance(self) -> None:
         cfg = {
             "layer": self.layer_combo.get_active_id() or "bottom",
@@ -180,12 +211,12 @@ class WallpaperSettingsView(Gtk.Box):
         self.owner.apply_engine_config(cfg)
 
     def _build_general(self, settings: dict) -> Gtk.Box:
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         card = pack(page, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8))
         style(card, "card")
         pack(card, text(tr("GENERAL & DESKTOP INTEGRATION", "常规与 Niri 桌面联动"), "section-title"))
 
-        # Autostart systemd unit (probed asynchronously to keep UI startup non-blocking)
+        # Autostart systemd unit (probed asynchronously)
         self.autostart_sw = Gtk.Switch()
         self.autostart_sw.set_active(True)
         self.autostart_sw.set_state(True)
@@ -215,7 +246,7 @@ class WallpaperSettingsView(Gtk.Box):
 
         self.owner.panel.work(_probe_autostart, _apply_autostart, lambda _e: set_widgets_sensitive((self.autostart_sw,), True))
 
-        # Theme color sync (Linux equivalent of Windows accent color sync!)
+        # Theme color sync
         self.theme_sync_sw = Gtk.Switch()
         try:
             import appearance
@@ -225,19 +256,38 @@ class WallpaperSettingsView(Gtk.Box):
         except (ImportError, OSError, ValueError) as exc:
             _LOG.debug("Could not read appearance wallpaper_colors flag: %s", exc)
         self.theme_sync_sw.connect("state-set", self._toggle_theme_sync)
-        self._row(card, tr("Sync wallpaper dominant color to Niri theme", "自动提取壁纸主色同步到 Niri 桌面主题"),
-                  self.theme_sync_sw,
-                  tr("Linux replacement for Wallpaper Engine's Windows accent color sync.", "对应原版调整系统主题色功能，自动驱动顶栏/控制中心/聚焦环配色。"))
+        self._row(
+            card,
+            tr("Sync wallpaper dominant color to Niri theme", "自动提取壁纸主色同步到 Niri 桌面主题"),
+            self.theme_sync_sw,
+            tr("Linux replacement for Wallpaper Engine's Windows accent color sync.",
+               "对应原版调整系统主题色功能，自动驱动顶栏与控制中心配色。"),
+        )
 
-        # Assets path
-        assets_row = Gtk.Box(spacing=6)
-        self.assets_entry = pack(assets_row, Gtk.Entry(), True)
-        self.assets_entry.set_width_chars(32)
-        self.assets_entry.set_text(settings.get("assets") or backend.find_assets(settings))
-        pack(assets_row, button(tr("Browse…", "浏览…"), self._pick_assets))
-        self._row(card, tr("Wallpaper Engine assets directory", "正版 Wallpaper Engine 资源目录 (assets)"), assets_row)
+        # Steam Community Account row (keeps Steam auth in Settings & Workshop instead of Installed header)
+        steam_row = Gtk.Box(spacing=6)
+        self.steam_status_lbl = pack(steam_row, Gtk.Label(label=tr("Not signed in", "未登录")))
+        style(self.steam_status_lbl, "hint")
+        self.steam_login_mirror_btn = pack(
+            steam_row,
+            button(tr("Sign in Steam", "登录 Steam"), lambda: self.owner.on_steam_auth_clicked()),
+        )
+        style(self.steam_login_mirror_btn, "wp-steam-btn")
+        self.steam_logout_mirror_btn = pack(
+            steam_row,
+            button(tr("Sign out", "退出登录"), lambda: self.owner.on_steam_signout()),
+        )
+        style(self.steam_logout_mirror_btn, "small-button")
+        self.steam_logout_mirror_btn.set_no_show_all(True)
+        self.steam_logout_mirror_btn.hide()
+        self._row(
+            card,
+            tr("Steam Workshop account", "Steam 创意工坊账号"),
+            steam_row,
+            tr("Used to subscribe/unsubscribe, view mature items, and post Workshop comments.",
+               "用于订阅与退订壁纸、浏览完整年龄分级内容及发表创意工坊评论。"),
+        )
 
-        # Static transition controls slot (attached from Preferences so it lives only in Settings, not duplicated in Inspector)
         self._general_card = card
 
         # Custom folders
@@ -245,10 +295,89 @@ class WallpaperSettingsView(Gtk.Box):
         style(folders_card, "card")
         f_head = pack(folders_card, Gtk.Box(spacing=8))
         pack(f_head, text(tr("LOCAL WALLPAPER FOLDERS", "本地自定义扫描目录"), "section-title"), True)
-        pack(f_head, button(tr("+ Add folder", "+ 添加目录"), lambda: self.owner.choose(True)))
+        add_btn = pack(f_head, button(tr("+ Add folder", "+ 添加目录"), lambda: self.owner.choose(True)))
+        style(add_btn, "small-button")
         self.folders_box = pack(folders_card, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4))
         self._render_folders(settings.get("roots") or [])
         return page
+
+    def update_steam_status(self, *, authenticated: bool, label: str) -> None:
+        self.steam_status_lbl.set_text(label)
+        self.steam_login_mirror_btn.set_label(tr("Switch account", "切换账号") if authenticated else tr("Sign in Steam", "登录 Steam"))
+        ctx = self.steam_login_mirror_btn.get_style_context()
+        (ctx.add_class if authenticated else ctx.remove_class)("connected")
+        self.steam_logout_mirror_btn.set_no_show_all(not authenticated)
+        self.steam_logout_mirror_btn.set_visible(authenticated)
+
+    def _build_compat(self, settings: dict) -> Gtk.Box:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card = pack(page, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8))
+        style(card, "card")
+        pack(card, text(tr("PLUGINS & RENDERER BACKENDS", "插件与渲染后端"), "section-title"))
+
+        assets_row = Gtk.Box(spacing=6)
+        self.assets_entry = pack(assets_row, Gtk.Entry(), True)
+        self.assets_entry.set_width_chars(28)
+        self.assets_entry.set_text(settings.get("assets") or backend.find_assets(settings))
+        browse_btn = pack(assets_row, button(tr("Browse…", "浏览…"), self._pick_assets))
+        style(browse_btn, "small-button")
+        self._row(card, tr("Wallpaper Engine assets directory", "Wallpaper Engine assets 资源目录"), assets_row)
+
+        for cmd, desc in (
+            ("mpvpaper", tr("Hardware-accelerated video wallpapers (mpv + Wayland layer-shell)", "视频壁纸硬件加速渲染引擎")),
+            ("linux-wallpaperengine", tr("Interactive Scene & Web wallpapers (OpenGL + shaders + particles)", "互动场景与网页壁纸渲染引擎")),
+            ("swaybg", tr("Static image wallpaper renderer with crossfade", "静态图片壁纸与渐变过渡后端")),
+            ("ffmpeg", tr("Automatic thumbnail extraction for raw videos", "本地视频封面自动提取")),
+        ):
+            ok = bool(shutil.which(cmd))
+            badge = Gtk.Label(label=tr("READY", "已就绪") if ok else tr("MISSING", "未安装"))
+            style(badge, "status-badge")
+            style(badge, "ok" if ok else "warn")
+            self._row(card, cmd, badge, desc)
+
+        cef_ok = backend.CEF_LIBRARY.is_file()
+        cef_badge = Gtk.Label(label=tr("READY", "已就绪") if cef_ok else tr("OPTIONAL", "可选未装"))
+        style(cef_badge, "status-badge")
+        style(cef_badge, "ok" if cef_ok else "warn")
+        self._row(
+            card,
+            "CEF (libcef.so)",
+            cef_badge,
+            tr("Chromium Embedded Framework plugin for interactive HTML/Web wallpapers.",
+               "网页壁纸所需的 Chromium 内嵌渲染插件。"),
+        )
+
+        compat_dir = engine_compatibility.compatible_directory()
+        compat_lbl = Gtk.Label(label=str(compat_dir) if compat_dir else tr("Standard runtime", "标准运行环境"))
+        compat_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        compat_lbl.set_max_width_chars(28)
+        style(compat_lbl, "hint")
+        self._row(
+            card,
+            tr("Compatibility runtime layer", "Linux 兼容运行层"),
+            compat_lbl,
+            tr("Automatic shader/library compatibility shim for linux-wallpaperengine.",
+               "为 linux-wallpaperengine 提供自动运行库兼容适配。"),
+        )
+
+        win_card = pack(page, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8))
+        style(win_card, "card")
+        pack(win_card, text(tr("WINDOWS MIGRATION", "Windows 配置迁移"), "section-title"))
+        imp_btn = button(tr("Import Windows config.json presets", "导入 Windows 预设配置"), self._import_win_presets)
+        style(imp_btn, "small-button")
+        self._row(
+            win_card,
+            tr("Import saved wallpaper presets", "从 Windows 版导入已保存预设"),
+            imp_btn,
+            tr("Reads Steam library Wallpaper Engine config.json without modifying Windows files.",
+               "只读扫描 Steam 库中的 config.json，自动导入单张壁纸的对齐、颜色与场景属性预设。"),
+        )
+        return page
+
+    def _import_win_presets(self) -> None:
+        insp = getattr(self.owner, "inspector_panel", None)
+        if insp is not None:
+            insp.on_import_windows()
 
     def attach_transition_controls(self, prefs) -> None:
         """Host global default alignment & static-wallpaper fade transition inside Settings -> General."""
@@ -275,8 +404,11 @@ class WallpaperSettingsView(Gtk.Box):
     def _render_folders(self, roots: list[str]) -> None:
         clear_container(self.folders_box)
         if not roots:
-            pack(self.folders_box, text(tr("Steam Workshop libraries are detected automatically. Add extra local folders if needed.",
-                                           "已自动扫描所有 Steam 库创意工坊；如需额外本地图片/视频目录可在此添加。"), "hint"))
+            pack(
+                self.folders_box,
+                text(tr("Steam Workshop libraries are detected automatically. Add extra local folders if needed.",
+                        "已自动扫描所有 Steam 库创意工坊；如需额外本地图片或视频目录可在此添加。"), "hint"),
+            )
         else:
             for r in roots:
                 row = pack(self.folders_box, Gtk.Box(spacing=6))
@@ -331,7 +463,7 @@ class WallpaperSettingsView(Gtk.Box):
 
             self.owner.panel.work(
                 save,
-                lambda _: self.owner.notice.set_text(tr("Assets path saved.", "assets 目录已保存。")),
+                lambda _: self.owner.notice.set_text(tr("Assets path saved.", "资源目录已保存。")),
                 self.owner.failed,
                 commit=True,
             )
@@ -391,6 +523,9 @@ class WallpaperSettingsView(Gtk.Box):
                 sw_widget.set_active(desired)
                 sw_widget.set_state(desired)
             sw_widget.set_sensitive(True)
+            insp = getattr(self.owner, "inspector_panel", None)
+            if insp is not None and hasattr(insp, "sync_theme_check"):
+                insp.sync_theme_check(desired)
             reload_app_theme(self.owner.panel, logger=_LOG)
             self.owner.notice.set_text(tr("Wallpaper theme color sync updated.", "壁纸取色联动已更新。"))
 
@@ -406,29 +541,18 @@ class WallpaperSettingsView(Gtk.Box):
         return True
 
     def _build_about(self) -> Gtk.Box:
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         card = pack(page, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8))
         style(card, "card")
         pack(card, text(tr("WALLPAPER ENGINE (LINUX NATIVE)", "壁纸引擎（Linux 原生）"), "section-title"))
-        for cmd, desc in (
-            ("mpvpaper", tr("Hardware-accelerated video wallpapers (mpv + Wayland layer-shell)", "视频壁纸硬件加速渲染引擎")),
-            ("linux-wallpaperengine", tr("Interactive Scene & Web wallpapers (OpenGL + shaders + particles)", "互动场景与网页壁纸渲染引擎")),
-            ("swaybg", tr("Static image wallpaper renderer with crossfade", "静态图片壁纸与渐变过渡后端")),
-            ("ffmpeg", tr("Automatic thumbnail extraction for raw videos", "本地视频封面自动提取")),
-        ):
-            ok = bool(shutil.which(cmd))
-            badge = Gtk.Label(label=tr("READY", "已就绪") if ok else tr("MISSING", "未安装"))
-            style(badge, "status-badge")
-            style(badge, "ok" if ok else "warn")
-            self._row(card, cmd, badge, desc)
 
         self._workshop_lib_lbl = Gtk.Label(label=tr("Scanning…", "扫描中…"))
         self._row(
             card,
             tr("Local Steam Workshop library", "本地 Steam 创意工坊壁纸库"),
             self._workshop_lib_lbl,
-            tr("Windows-only options (DirectX, Aero, Windows taskbar/lockscreen, .exe apps, mobile transfer) are excluded.",
-               "不包含仅适用于 Windows 的功能（DirectX、任务栏着色、锁屏覆盖、.exe 应用壁纸、手机传输与 3D 编辑器）。"),
+            tr("Windows-only options (DirectX, Aero, taskbar coloring, .exe apps, mobile transfer) are excluded.",
+               "不包含仅适用于 Windows 的功能（DirectX、任务栏着色、锁屏覆盖、.exe 应用壁纸与手机传输）。"),
         )
 
         def _done_local(local: dict) -> None:
@@ -443,6 +567,20 @@ class WallpaperSettingsView(Gtk.Box):
             _done_local,
             lambda _e: self._workshop_lib_lbl.set_text("—") if widget_alive(self._workshop_lib_lbl) else None,
         )
+
+        keys_card = pack(page, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
+        style(keys_card, "card")
+        pack(keys_card, text(tr("KEYBOARD SHORTCUTS", "键盘快捷键"), "section-title"))
+        for shortcut, desc in (
+            ("← ↑ ↓ →", tr("Move selection in grid or list", "在网格或列表中移动选中项")),
+            ("Enter", tr("Apply selected wallpaper", "应用当前选中的壁纸")),
+            ("F", tr("Toggle favorite on selected wallpaper", "收藏或取消收藏当前壁纸")),
+            ("Space", tr("Pause or resume wallpaper playback", "暂停或恢复壁纸播放")),
+            ("/  ·  Ctrl+F", tr("Focus installed library search box", "聚焦已安装壁纸搜索框")),
+        ):
+            kbd = Gtk.Label(label=shortcut)
+            style(kbd, "wp-badge")
+            self._row(keys_card, desc, kbd)
         return page
 
 
@@ -450,7 +588,7 @@ class WallpaperDisplaysView(Gtk.Box):
     """1:1 Wallpaper Engine Multi-Monitor topology selector (Clone / Per-Monitor / Span)."""
 
     def __init__(self, owner):
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.owner = owner
         self._guard = False
         self._gate = AsyncGate()
@@ -460,38 +598,57 @@ class WallpaperDisplaysView(Gtk.Box):
 
         head = pack(self, Gtk.Box(spacing=8))
         pack(head, text(tr("CHOOSE DISPLAY · MULTI-MONITOR LAYOUT", "选择显示器 · 多屏壁纸分配"), "section-title"), True)
-        pack(head, button(tr("Refresh displays", "刷新显示器"), self.refresh_outputs))
+        back_installed = pack(head, button(tr("Back to Installed", "返回已安装"), lambda: self.owner.set_stage("installed")))
+        style(back_installed, "small-button")
+        ref_btn = pack(head, button(tr("Refresh displays", "刷新显示器"), self.refresh_outputs))
+        style(ref_btn, "small-button")
 
-        # Layout mode selector
-        mode_card = pack(self, Gtk.Box(spacing=10))
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        sc = pack(self, Gtk.ScrolledWindow(), True)
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.set_shadow_type(Gtk.ShadowType.NONE)
+        sc.set_propagate_natural_width(False)
+        sc.set_propagate_natural_height(False)
+        sc.set_min_content_height(80)
+        sc.set_vexpand(True)
+        sc.add(inner)
+
+        mode_card = pack(inner, Gtk.Box(spacing=10))
         style(mode_card, "card")
         pack(mode_card, text(tr("Multi-monitor layout mode", "多屏显示布局模式")), True)
         self.layout_combo = pack(mode_card, Gtk.ComboBoxText())
         for key, label_txt in (
             ("clone", tr("Clone single wallpaper across all monitors", "所有显示器克隆相同壁纸")),
             ("per-monitor", tr("Wallpaper per monitor (independent)", "每台显示器独立壁纸")),
-            ("span", tr("Stretch single wallpaper across monitors (--screen-span)", "跨多台显示器拼接拉伸一张壁纸")),
+            ("span", tr("Stretch single wallpaper across monitors", "跨多台显示器拼接拉伸一张壁纸")),
         ):
             self.layout_combo.append(key, label_txt)
         self.layout_combo.set_active_id(self.mon_cfg.get("layout", "clone"))
         self.layout_combo.connect("changed", self._on_layout_changed)
 
-        # Visual monitor topology row
-        self.topology_box = pack(self, Gtk.Box(spacing=14))
+        self.topology_box = pack(inner, Gtk.Box(spacing=12))
         self.topology_box.set_halign(Gtk.Align.CENTER)
-        self.topology_box.set_margin_top(10)
-        self.topology_box.set_margin_bottom(10)
+        self.topology_box.set_margin_top(6)
+        self.topology_box.set_margin_bottom(6)
 
-        # Per-monitor action panel
-        act_card = pack(self, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8))
+        act_card = pack(inner, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8))
         style(act_card, "card")
-        self.selected_lbl = pack(act_card, text(tr("Click a monitor above to assign or clear its dedicated wallpaper.",
-                                                   "点击上方任意显示器卡片，即可将当前选中的壁纸独立分配给该屏幕。"), "hint"))
+        self.selected_lbl = pack(
+            act_card,
+            text(tr("Click a monitor above to assign or clear its dedicated wallpaper.",
+                    "点击上方任意显示器卡片，即可将其设为目标屏幕或分配独立壁纸。"), "hint"),
+        )
         row = pack(act_card, Gtk.Box(spacing=8))
-        self.assign_btn = pack(row, button(tr("Assign currently selected wallpaper to this monitor", "将当前选中的壁纸分配到此屏幕"), self._assign_selected), True)
+        self.assign_btn = pack(row, button(tr("Assign currently selected wallpaper", "将当前选中壁纸分配到此屏"), self._assign_selected), True)
         style(self.assign_btn, "accent-button")
         self.clear_btn = pack(row, button(tr("Clear monitor override", "清除此屏独立设置"), self._clear_override))
+        style(self.clear_btn, "small-button")
         self.refresh_outputs()
+
+    def _notify_owner(self) -> None:
+        cb = getattr(self.owner, "_on_monitors_updated", None)
+        if callable(cb):
+            cb(self.outputs, self.mon_cfg, self.selected_output)
 
     def refresh_outputs(self) -> None:
         token = self._gate.next()
@@ -538,22 +695,50 @@ class WallpaperDisplaysView(Gtk.Box):
             if outputs and self.selected_output not in {o["name"] for o in outputs}:
                 self.selected_output = outputs[0]["name"]
             self._render_topology()
+            self._notify_owner()
 
         self.owner.panel.work(work, done, lambda _e: None)
+
+    def assign_path_to_output(self, output_name: str, path: str, mode: str = "live") -> None:
+        if not output_name or not path:
+            return
+        self.selected_output = output_name
+        assigns = dict(self.mon_cfg.get("assignments") or {})
+        assigns[output_name] = {"path": path, "mode": mode}
+        with guarded(self, "_guard"):
+            self.layout_combo.set_active_id("per-monitor")
+        self._commit({"layout": "per-monitor", "assignments": assigns})
+
+    def set_layout_mode(self, layout: str) -> None:
+        if layout not in wallpaper_options.MONITOR_LAYOUTS:
+            return
+        with guarded(self, "_guard"):
+            self.layout_combo.set_active_id(layout)
+        if layout != self.mon_cfg.get("layout"):
+            self._commit({**self.mon_cfg, "layout": layout})
+
+    def _title_for_path(self, path: str) -> str:
+        items = getattr(self.owner, "items", None) or {}
+        if path in items:
+            return items[path]["item"].get("title") or backend.Path(path).name
+        return backend.Path(path).name
 
     def _render_topology(self) -> None:
         clear_container(self.topology_box)
         assigns = self.mon_cfg.get("assignments") or {}
+        if not self.outputs:
+            empty = pack(self.topology_box, text(tr("No active Niri displays detected.", "未检测到活动的 Niri 显示器。"), "hint"))
+            empty.show()
         for o in self.outputs:
             name = o["name"]
             assigned = assigns.get(name)
-            assigned_title = backend.Path(assigned["path"]).name if assigned else tr("Follows global wallpaper", "跟随全局主壁纸")
+            assigned_title = self._title_for_path(assigned["path"]) if assigned else tr("Follows global wallpaper", "跟随全局主壁纸")
             card = Gtk.Button()
             style(card, "wp-monitor-card")
             if name == self.selected_output:
                 style(card, "active")
-            card.set_size_request(240, 140)
-            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            card.set_size_request(210, 116)
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
             inner.set_valign(Gtk.Align.CENTER)
             t1 = pack(inner, Gtk.Label(label=f"🖥  {name}", xalign=0.5))
             style(t1, "wp-card-title")
@@ -572,6 +757,7 @@ class WallpaperDisplaysView(Gtk.Box):
     def _select_output(self, name: str) -> None:
         self.selected_output = name
         self._render_topology()
+        self._notify_owner()
 
     def _update_selected_info(self) -> None:
         if not self.selected_output:
@@ -581,17 +767,23 @@ class WallpaperDisplaysView(Gtk.Box):
             return
         assigns = self.mon_cfg.get("assignments") or {}
         cur = assigns.get(self.selected_output)
-        cur_txt = cur["path"] if cur else tr("Global wallpaper", "跟随全局壁纸")
-        self.selected_lbl.set_text(tr(f"Selected display: {self.selected_output} · Assigned: {cur_txt}",
-                                      f"当前选中屏幕：{self.selected_output} · 已分配：{cur_txt}"))
+        cur_txt = self._title_for_path(cur["path"]) if cur else tr("Global wallpaper", "跟随全局壁纸")
+        self.selected_lbl.set_text(
+            tr(f"Target display: {self.selected_output} · Assigned: {cur_txt}",
+               f"当前目标屏幕：{self.selected_output} · 已分配：{cur_txt}")
+        )
         self.assign_btn.set_sensitive(bool(self.owner.selected))
         self.clear_btn.set_sensitive(bool(cur))
 
     def _commit(self, new_cfg: dict) -> None:
         def done(saved):
+            if not widget_alive(self, self.owner.panel):
+                return
             self.mon_cfg = saved
             self._render_topology()
+            self._notify_owner()
             self.owner.notice.set_text(tr("Display wallpaper layout updated!", "多屏壁纸分配已实时生效！"))
+
         self.owner.panel.work(lambda: backend.configure_monitors(new_cfg), done, self.owner.failed, commit=True)
 
     def _on_layout_changed(self, combo) -> None:
@@ -605,14 +797,7 @@ class WallpaperDisplaysView(Gtk.Box):
     def _assign_selected(self) -> None:
         if not self.selected_output or not self.owner.selected:
             return
-        assigns = dict(self.mon_cfg.get("assignments") or {})
-        assigns[self.selected_output] = {"path": self.owner.selected["path"], "mode": "live"}
-        self._guard = True
-        try:
-            self.layout_combo.set_active_id("per-monitor")
-        finally:
-            self._guard = False
-        self._commit({"layout": "per-monitor", "assignments": assigns})
+        self.assign_path_to_output(self.selected_output, self.owner.selected["path"], "live")
 
     def _clear_override(self) -> None:
         if not self.selected_output:
