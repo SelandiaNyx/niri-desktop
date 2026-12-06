@@ -113,6 +113,10 @@ def choose_render_device(gpus: list[dict[str, object]]) -> str | None:
 
 def build_block(selected: str | None) -> str:
     if selected:
+        if not isinstance(selected, str) or any(
+            ord(ch) < 0x20 or ord(ch) == 0x7F or ch in ('"', "\\") for ch in selected
+        ):
+            raise ValueError(f"Invalid render-drm-device path: {selected!r}")
         return (
             f"{BEGIN_MARKER}\n"
             "// 自动守护主渲染节点（由 niri-render-guard 在会话启动前校验）；\n"
@@ -172,6 +176,11 @@ def update_local_kdl(config_path: Path, new_block: str, dry_run: bool) -> bool:
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
         os.replace(tmp_name, real_path)
+        dir_fd = os.open(real_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
     except BaseException:
         Path(tmp_name).unlink(missing_ok=True)
         raise
@@ -184,7 +193,7 @@ def main() -> int:
     parser.add_argument(
         "--config",
         type=Path,
-        default=Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+        default=Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
         / "niri"
         / "conf"
         / "local.kdl",

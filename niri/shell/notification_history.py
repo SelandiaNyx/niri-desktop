@@ -86,7 +86,7 @@ def validate_settings(data: dict) -> dict:
 def load_settings() -> dict:
     path = settings_path()
     try:
-        if path.is_file():
+        if not path.is_symlink() and path.is_file():
             return validate_settings(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError, TypeError):
         pass
@@ -112,6 +112,9 @@ def prune_entries(entries: list[dict], settings: dict | None = None, now: float 
     cfg = validate_settings(settings) if settings is not None else load_settings()
     current_time = time.time() if now is None else float(now)
 
+    expire_days = cfg.get("expire_days", 0)
+    cutoff = (current_time - expire_days * 86400.0) if expire_days > 0 else None
+
     valid_entries = []
     for item in entries:
         if not isinstance(item, dict):
@@ -121,12 +124,8 @@ def prune_entries(entries: list[dict], settings: dict | None = None, now: float 
             ts = current_time
             item = {**item, "timestamp": ts}
 
-        # Check expiry
-        expire_days = cfg.get("expire_days", 0)
-        if expire_days > 0:
-            ttl_seconds = expire_days * 86400
-            if current_time - ts > ttl_seconds:
-                continue
+        if cutoff is not None and ts < cutoff:
+            continue
         valid_entries.append(item)
 
     # Sort descending by timestamp
@@ -143,9 +142,11 @@ def prune_entries(entries: list[dict], settings: dict | None = None, now: float 
 
 def _quarantine_corrupt_history(path: Path) -> None:
     try:
-        backup = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
-        if not backup.exists():
-            os.replace(path, backup)
+        stamp = int(time.time())
+        backup = path.with_name(f"{path.name}.corrupt-{stamp}")
+        if backup.exists() or backup.is_symlink():
+            backup = path.with_name(f"{path.name}.corrupt-{stamp}-{uuid.uuid4().hex[:8]}")
+        os.replace(path, backup)
     except OSError:
         pass
 
@@ -231,15 +232,7 @@ def load_history() -> list[dict]:
         return pruned
 
 
-def record_notification(item: dict) -> bool:
-    """Record a single incoming notification if history is enabled.
-
-    Returns True if recorded, False if rejected or history is disabled.
-    """
-    if not isinstance(item, dict):
-        return False
-
-    now = time.time()
+def _normalize_record(item: dict, now: float) -> dict:
     raw_ts = item.get("timestamp")
     if isinstance(raw_ts, bool) or raw_ts is None:
         timestamp = now
@@ -251,7 +244,7 @@ def record_notification(item: dict) -> bool:
             timestamp = now
     raw_urgency = item.get("urgency", 1)
     urgency = raw_urgency if type(raw_urgency) is int and raw_urgency in (0, 1, 2) else 1
-    record = {
+    return {
         "history_id": uuid.uuid4().hex,
         "id": item.get("id") or item.get("notification_id") or int(now * 1000),
         "app_name": str(item.get("app_name") or item.get("app") or "").strip()[:80],
@@ -263,30 +256,66 @@ def record_notification(item: dict) -> bool:
         "category": str(item.get("category") or "").strip()[:40],
     }
 
+
+def _is_recent_duplicate(entries: list[dict], record: dict) -> bool:
+    """Detect exact duplicate spam within 1 second among the 5 newest rows."""
+    for existing in entries[:5]:
+        existing_ts = existing.get("timestamp", 0)
+        if (existing.get("app_name") == record["app_name"]
+                and existing.get("summary") == record["summary"]
+                and existing.get("body") == record["body"]
+                and not isinstance(existing_ts, bool)
+                and isinstance(existing_ts, (int, float))
+                and abs(existing_ts - record["timestamp"]) < 1.0):
+            return True
+    return False
+
+
+def record_notifications(items: list[dict]) -> int:
+    """Record a batch of notifications in a single locked atomic write.
+
+    Returns the number of non-duplicate notifications stored.
+    """
+    if not isinstance(items, (list, tuple)) or not items:
+        return 0
+    now = time.time()
+    records = [_normalize_record(item, now) for item in items if isinstance(item, dict)]
+    if not records:
+        return 0
     with _lock():
         cfg = load_settings()
         if not cfg.get("enabled", True):
-            return False
+            return 0
         try:
             loaded = _load_history_unlocked(strict_io=True)
         except OSError:
-            return False
+            return 0
         entries = [entry for entry in loaded if isinstance(entry, dict)]
-        # Avoid exact duplicate spam within 1 second for same app + title + body
-        for existing in entries[:5]:
-            existing_ts = existing.get("timestamp", 0)
-            if (existing.get("app_name") == record["app_name"] and
-                existing.get("summary") == record["summary"] and
-                existing.get("body") == record["body"] and
-                not isinstance(existing_ts, bool) and isinstance(existing_ts, (int, float)) and
-                abs(existing_ts - record["timestamp"]) < 1.0):
-                return False
-
-        entries.insert(0, record)
+        added = 0
+        for record in records:
+            if _is_recent_duplicate(entries, record):
+                continue
+            entries.insert(0, record)
+            added += 1
+        if not added:
+            return 0
         pruned = prune_entries(entries, settings=cfg, now=now)
         _ensure_history_ids(pruned)
         _save_history_unlocked(pruned)
-    return True
+    return added
+
+
+def record_notification(item: dict) -> bool:
+    """Record a single incoming notification if history is enabled.
+
+    Returns True if recorded, False if rejected or history is disabled.
+    """
+    if not isinstance(item, dict):
+        return False
+    return record_notifications([item]) == 1
+
+
+_DEFAULT_RECORD_NOTIFICATION = record_notification
 
 
 def delete_notification(identifier) -> bool:

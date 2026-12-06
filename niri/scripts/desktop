@@ -38,8 +38,13 @@ resolve_ui_language() {
     [[ -z "$ui_language" ]] || return 0
     ui_language=${LC_ALL:-${LC_MESSAGES:-${LANG:-en_US}}}
     if [[ -f "$base/shell/i18n.py" ]]; then
-        local selected
-        if selected=$(python3 -B "$base/shell/i18n.py" language 2>/dev/null) && [[ -n "$selected" ]]; then
+        local selected=""
+        if command -v timeout >/dev/null 2>&1; then
+            selected=$(timeout --kill-after=2s 3s python3 -B "$base/shell/i18n.py" language 2>/dev/null) || selected=""
+        else
+            selected=$(python3 -B "$base/shell/i18n.py" language 2>/dev/null) || selected=""
+        fi
+        if [[ -n "$selected" ]]; then
             ui_language=$selected
         fi
     fi
@@ -282,7 +287,7 @@ case "${1:-}" in
         if [[ -z "$path" ]]; then
             exec python3 -B "$base/shell/panel.py" wallpapers
         fi
-        [[ -f "$path" && "$path" != *$'\n'* ]] || { notify "$(tr 'Image is missing or its path contains a newline' '图片不存在或路径含换行')"; exit 1; }
+        [[ -f "$path" && "$path" != *$'\n'* && "$path" != *$'\r'* ]] || { notify "$(tr 'Image is missing or its path contains a newline' '图片不存在或路径含换行')"; exit 1; }
         exec python3 -B "$base/shell/wallpaper.py" set -- "$path"
         ;;
     reload)

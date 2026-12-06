@@ -13,6 +13,7 @@ import datetime
 import difflib
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -20,7 +21,22 @@ import shutil
 import subprocess
 import tempfile
 
+import _desktop_event_loop as _event_loop
 from i18n import tr
+import io_utils
+
+_LOG = logging.getLogger(__name__)
+_SYSCTL_KEY_RE = re.compile(r"[A-Za-z0-9_./-]+")
+_DISALLOWED_SYSCTL_KEYS = frozenset({
+    "kernel.core_pattern",
+    "kernel.modprobe",
+    "kernel.hotplug",
+    "kernel.poweroff_cmd",
+})
+_UDEV_EXEC_RE = re.compile(r"\b(?:RUN(?:\{[^}]*\})?|PROGRAM|IMPORT\{\s*program\s*\})\s*[+:]?=")
+_PW_RATE_RE = re.compile(r"\bdefault\.clock\.rate\s*=\s*(\d+)")
+_PW_QUANT_RE = re.compile(r"\bdefault\.clock\.quantum\s*=\s*(\d+)")
+_MAX_LIST_READ_BYTES = 4 * 1024 * 1024
 
 BASE = Path(__file__).resolve().parent.parent
 MAX_BACKUPS_PER_FILE = 10
@@ -211,11 +227,11 @@ SPEC_MAP: dict[str, ConfigSpec] = {s.id: s for s in CONFIG_SPECS}
 
 
 def _xdg_config() -> Path:
-    return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    return io_utils.xdg_config_home()
 
 
 def _backup_root() -> Path:
-    return Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "selandia-niri/config-backups"
+    return io_utils.xdg_state_home() / "selandia-niri/config-backups"
 
 
 def resolve_path(spec_id: str, *, base: Path | None = None) -> Path:
@@ -232,10 +248,16 @@ def resolve_path(spec_id: str, *, base: Path | None = None) -> Path:
 def list_backups(spec_id: str) -> list[Path]:
     if not isinstance(spec_id, str) or spec_id not in SPEC_MAP:
         raise ValueError(f"Unknown configuration spec: {spec_id!r}")
-    folder = _backup_root() / spec_id
-    if not folder.is_dir():
+    root = _backup_root()
+    if root.is_symlink():
         return []
-    return sorted(folder.glob("*.bak"), reverse=True)
+    folder = root / spec_id
+    if folder.is_symlink() or not folder.is_dir():
+        return []
+    return sorted(
+        (p for p in folder.glob("*.bak") if not p.is_symlink() and p.is_file()),
+        reverse=True,
+    )
 
 
 def list_configs(scope: str | None = None, *, base: Path | None = None) -> list[dict]:
@@ -249,8 +271,9 @@ def list_configs(scope: str | None = None, *, base: Path | None = None) -> list[
         readable = False
         if exists:
             try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-                lines = len(text.splitlines())
+                with path.open("rb") as fh:
+                    raw = fh.read(_MAX_LIST_READ_BYTES)
+                lines = len(raw.splitlines())
                 readable = True
             except OSError:
                 readable = False
@@ -419,6 +442,90 @@ def _validate_spa_json(content: str) -> tuple[bool, str]:
     return True, tr("PipeWire configuration syntax passed", "PipeWire 配置语法校验通过")
 
 
+def _validate_sysctl(content: str) -> tuple[bool, str]:
+    for lineno, raw in enumerate(content.splitlines(), 1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if "=" not in stripped:
+            return False, tr(f"Invalid sysctl line {lineno}: missing '='", f"第 {lineno} 行 sysctl 语法无效：缺少 '='")
+        key = stripped.split("=", 1)[0].strip().lstrip("-")
+        if not _SYSCTL_KEY_RE.fullmatch(key):
+            return False, tr(f"Invalid sysctl key on line {lineno}: {key}", f"第 {lineno} 行 sysctl 键名无效：{key}")
+        # sysctl treats '/' and '.' equivalently (e.g. kernel/core_pattern == kernel.core_pattern).
+        norm_key = key.replace("/", ".")
+        if norm_key in _DISALLOWED_SYSCTL_KEYS or norm_key.startswith("kernel.usermodehelper."):
+            return False, tr(f"Disallowed privileged sysctl key: {key}", f"禁止在此修改高危内核执行键：{key}")
+    return True, tr("Valid sysctl configuration", "sysctl 配置校验通过")
+
+
+def _validate_modprobe(content: str) -> tuple[bool, str]:
+    for lineno, raw in enumerate(content.splitlines(), 1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        head = stripped.split(None, 1)[0]
+        if head in ("install", "remove"):
+            return False, tr(f"modprobe '{head}' command hooks are forbidden on line {lineno}",
+                             f"第 {lineno} 行禁止使用 modprobe '{head}' 命令钩子")
+        if head not in ("options", "blacklist", "alias", "softdep", "weakdep"):
+            return False, tr(f"Unknown modprobe directive '{head}' on line {lineno}",
+                             f"第 {lineno} 行未知 modprobe 指令：{head}")
+    return True, tr("Valid modprobe configuration", "modprobe 配置校验通过")
+
+
+def _validate_udev(content: str) -> tuple[bool, str]:
+    for lineno, raw in enumerate(content.splitlines(), 1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if _UDEV_EXEC_RE.search(stripped):
+            return False, tr(f"udev command execution directive forbidden on line {lineno}",
+                             f"第 {lineno} 行禁止 udev 执行外部命令指令")
+    return True, tr("Valid udev rule syntax", "udev 规则校验通过")
+
+
+def _validate_env_file(spec_id: str, content: str) -> tuple[bool, str]:
+    allowed_env = {"SCX_SCHEDULER", "SCX_FLAGS"} if spec_id == "sys.scx" else {"EARLYOOM_ARGS"}
+    for lineno, raw in enumerate(content.splitlines(), 1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" not in stripped:
+            return False, tr(f"Invalid EnvironmentFile line {lineno}", f"第 {lineno} 行环境变量格式无效")
+        key = stripped.split("=", 1)[0].strip()
+        if key not in allowed_env:
+            return False, tr(f"Disallowed environment variable '{key}' on line {lineno}",
+                             f"第 {lineno} 行不允许的环境变量：{key}")
+    return True, tr("Valid systemd EnvironmentFile", "systemd 环境文件校验通过")
+
+
+def _validate_kdl(spec: ConfigSpec, content: str, *, base: Path | None = None) -> tuple[bool, str]:
+    if not shutil.which("niri"):
+        return True, tr("Niri binary unavailable; basic text check passed", "未找到 Niri 可执行文件，已通过基础检查")
+    root = Path(base or BASE)
+    rel = spec.rel_or_abs[5:] if spec.rel_or_abs.startswith("niri:") else None
+    with tempfile.TemporaryDirectory(prefix="selandia-kdl-val-") as tmp:
+        stage = Path(tmp) / "niri"
+        stage.mkdir(parents=True, exist_ok=True)
+        _event_loop.copy_kdl_tree(root, stage)
+        target = (stage / rel) if rel else (stage / "candidate.kdl")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_symlink():
+            target.unlink()
+        target.write_text(content, encoding="utf-8")
+        cfg = stage / "config.kdl"
+        try:
+            res = subprocess.run(["niri", "validate", "-c", str(cfg)], capture_output=True, text=True, timeout=6)
+        except (OSError, subprocess.SubprocessError) as err:
+            return False, tr("Niri validation failed: ", "Niri 校验执行失败：") + str(err)
+        if res.returncode == 0:
+            return True, tr("Niri KDL validation passed", "Niri 配置语法校验通过")
+        err_msg = (res.stderr or res.stdout).strip().splitlines()
+        short = " | ".join(err_msg[-3:]) if err_msg else tr("Invalid KDL syntax", "KDL 语法无效")
+        return False, short
+
+
 def validate_content(spec_id: str, content: str, *, base: Path | None = None) -> tuple[bool, str]:
     """Validate edited configuration text BEFORE writing to disk."""
     spec = SPEC_MAP[spec_id]
@@ -429,59 +536,14 @@ def validate_content(spec_id: str, content: str, *, base: Path | None = None) ->
 
     if spec_id == "desk.pipewire":
         return _validate_spa_json(content)
-
-    # Validate security-sensitive /etc configs executed by root services/kernel.
     if spec_id in ("sys.sysctl", "sys.sysctl_zram"):
-        for lineno, raw in enumerate(content.splitlines(), 1):
-            stripped = raw.strip()
-            if not stripped or stripped.startswith(("#", ";")):
-                continue
-            if "=" not in stripped:
-                return False, tr(f"Invalid sysctl line {lineno}: missing '='", f"第 {lineno} 行 sysctl 语法无效：缺少 '='")
-            key = stripped.split("=", 1)[0].strip().lstrip("-")
-            if not re.fullmatch(r"[A-Za-z0-9_./-]+", key):
-                return False, tr(f"Invalid sysctl key on line {lineno}: {key}", f"第 {lineno} 行 sysctl 键名无效：{key}")
-            if key in ("kernel.core_pattern", "kernel.modprobe", "kernel.hotplug", "kernel.poweroff_cmd"):
-                return False, tr(f"Disallowed privileged sysctl key: {key}", f"禁止在此修改高危内核执行键：{key}")
-        return True, tr("Valid sysctl configuration", "sysctl 配置校验通过")
-
+        return _validate_sysctl(content)
     if spec_id == "sys.xe":
-        for lineno, raw in enumerate(content.splitlines(), 1):
-            stripped = raw.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            head = stripped.split(None, 1)[0]
-            if head in ("install", "remove"):
-                return False, tr(f"modprobe '{head}' command hooks are forbidden on line {lineno}",
-                                 f"第 {lineno} 行禁止使用 modprobe '{head}' 命令钩子")
-            if head not in ("options", "blacklist", "alias", "softdep", "weakdep"):
-                return False, tr(f"Unknown modprobe directive '{head}' on line {lineno}",
-                                 f"第 {lineno} 行未知 modprobe 指令：{head}")
-        return True, tr("Valid modprobe configuration", "modprobe 配置校验通过")
-
+        return _validate_modprobe(content)
     if spec_id == "sys.udev_arc":
-        for lineno, raw in enumerate(content.splitlines(), 1):
-            stripped = raw.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            if re.search(r"\b(?:RUN|PROGRAM|IMPORT\{program\})\s*[+:]?=", stripped):
-                return False, tr(f"udev command execution directive forbidden on line {lineno}",
-                                 f"第 {lineno} 行禁止 udev 执行外部命令指令")
-        return True, tr("Valid udev rule syntax", "udev 规则校验通过")
-
+        return _validate_udev(content)
     if spec_id in ("sys.scx", "sys.earlyoom"):
-        allowed_env = {"SCX_SCHEDULER", "SCX_FLAGS"} if spec_id == "sys.scx" else {"EARLYOOM_ARGS"}
-        for lineno, raw in enumerate(content.splitlines(), 1):
-            stripped = raw.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            if "=" not in stripped:
-                return False, tr(f"Invalid EnvironmentFile line {lineno}", f"第 {lineno} 行环境变量格式无效")
-            key = stripped.split("=", 1)[0].strip()
-            if key not in allowed_env:
-                return False, tr(f"Disallowed environment variable '{key}' on line {lineno}",
-                                 f"第 {lineno} 行不允许的环境变量：{key}")
-        return True, tr("Valid systemd EnvironmentFile", "systemd 环境文件校验通过")
+        return _validate_env_file(spec_id, content)
 
     if spec.kind == "json":
         try:
@@ -499,30 +561,8 @@ def validate_content(spec_id: str, content: str, *, base: Path | None = None) ->
             return False, tr("INI syntax error: ", "INI 语法错误：") + str(err)
 
     if spec.kind == "kdl":
-        if not shutil.which("niri"):
-            return True, tr("Niri binary unavailable; basic text check passed", "未找到 Niri 可执行文件，已通过基础检查")
-        root = Path(base or BASE)
-        rel = spec.rel_or_abs[5:] if spec.rel_or_abs.startswith("niri:") else None
-        with tempfile.TemporaryDirectory(prefix="selandia-kdl-val-") as tmp:
-            stage = Path(tmp) / "niri"
-            shutil.copytree(root, stage, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "assets"))
-            target = (stage / rel) if rel else (stage / "candidate.kdl")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if target.is_symlink():
-                target.unlink()
-            target.write_text(content, encoding="utf-8")
-            cfg = stage / "config.kdl"
-            try:
-                res = subprocess.run(["niri", "validate", "-c", str(cfg)], capture_output=True, text=True, timeout=6)
-            except (OSError, subprocess.SubprocessError) as err:
-                return False, tr("Niri validation failed: ", "Niri 校验执行失败：") + str(err)
-            if res.returncode == 0:
-                return True, tr("Niri KDL validation passed", "Niri 配置语法校验通过")
-            err_msg = (res.stderr or res.stdout).strip().splitlines()
-            short = " | ".join(err_msg[-3:]) if err_msg else tr("Invalid KDL syntax", "KDL 语法无效")
-            return False, short
+        return _validate_kdl(spec, content, base=base)
 
-    # General text / conf / ron check: balanced braces if ron
     if spec.kind == "ron":
         if content.count("(") != content.count(")") or content.count("[") != content.count("]"):
             return False, tr("Unbalanced parentheses or brackets in RON", "RON 配置括号未成对闭合")
@@ -584,7 +624,6 @@ def _resolve_writable_user_target(spec_id: str, path: Path, *, base: Path | None
 
 
 def _atomic_write_text(path: Path, text: str, *, mode: int | None = None):
-    import io_utils
     io_utils.atomic_write_text(path, text, mode=mode, default_mode=0o644, fsync_dir=True, reject_symlink=True)
 
 
@@ -593,8 +632,8 @@ def _hot_reload_pipewire_conf(path: Path) -> tuple[bool, str]:
         return True, tr("Saved on disk (pw-metadata unavailable)", "已保存到磁盘（未安装 pw-metadata）")
     raw_text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
     text = _strip_spa_comments(raw_text)
-    rate_m = re.search(r"\bdefault\.clock\.rate\s*=\s*(\d+)", text)
-    quant_m = re.search(r"\bdefault\.clock\.quantum\s*=\s*(\d+)", text)
+    rate_m = _PW_RATE_RE.search(text)
+    quant_m = _PW_QUANT_RE.search(text)
     applied: list[str] = []
     errors: list[str] = []
 
@@ -676,8 +715,8 @@ def reload_config(spec_id: str, *, base: Path | None = None) -> tuple[bool, str]
         try:
             import ui_assets
             ui_assets.write(base=base or BASE)
-        except Exception:
-            pass
+        except (ImportError, OSError, ValueError, RuntimeError) as err:
+            _LOG.debug("swaync ui_assets sync skipped: %s", err)
         if shutil.which("swaync-client"):
             try:
                 res = subprocess.run(["swaync-client", "--skip-wait", "-R"], capture_output=True, text=True, timeout=4)
@@ -739,9 +778,6 @@ def save_config(
     expected_sha256: str | None = None,
 ) -> dict:
     """Validate, back up, atomically write (user or Polkit), and optionally reload."""
-    import hashlib
-    import io_utils
-
     spec = SPEC_MAP[spec_id]
     if spec.access == "readonly":
         raise PermissionError(tr("This critical system file is read-only inside Control Center",
@@ -801,8 +837,6 @@ def save_config(
 
 def restore_latest_backup(spec_id: str, *, base: Path | None = None, auto_reload: bool = True) -> dict:
     """Restore the most recent pre-save backup for ``spec_id``."""
-    import io_utils
-
     spec = SPEC_MAP[spec_id]
     if spec.access == "readonly":
         raise PermissionError(tr("Read-only file cannot be restored here", "只读文件不支持在此覆盖恢复"))
@@ -812,6 +846,7 @@ def restore_latest_backup(spec_id: str, *, base: Path | None = None, auto_reload
         if not backups:
             raise FileNotFoundError(tr("No backup found for this config file", "该配置文件暂无历史备份可恢复"))
         latest = backups[0]
+        io_utils.ensure_regular_or_absent(latest, label="backup file")
         raw = latest.read_bytes()
         content = raw.decode("utf-8", errors="replace")
         ok, vmsg = validate_content(spec_id, content, base=base)
@@ -956,16 +991,9 @@ def diff_against_disk(
     }
 
 
-def locate_key(spec_id: str, key: str, *, base: Path | None = None) -> int | None:
-    """Locate the 1-based line number for a capability key or config token inside ``spec_id``."""
-    if not key or spec_id not in SPEC_MAP:
-        return None
-    data = read_config(spec_id, base=base)
-    text = data.get("content", "")
-    if not text:
-        return None
-
-    key_patterns: dict[str, tuple[str, ...]] = {
+_LOCATE_KEY_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
+    key: tuple(re.compile(pat) for pat in pats)
+    for key, pats in {
         "perf.swappiness": (r"^\s*vm\.swappiness\b",),
         "perf.scx_scheduler": (r"^\s*SCX_SCHEDULER=",),
         "perf.earlyoom_enabled": (r"^\s*EARLYOOM_ARGS=",),
@@ -985,11 +1013,21 @@ def locate_key(spec_id: str, key: str, *, base: Path | None = None) -> int | Non
         "power.lock_blur": (r"^\s*scaling=",),
         "power.lock_show_failed": (r"^\s*show-failed-attempts\b",),
         "notif.toast_timeout": (r'"timeout"\s*:',),
-    }
-    pats = key_patterns.get(key) or (rf"\b{re.escape(key)}\b",)
+    }.items()
+}
+
+
+def locate_key(spec_id: str, key: str, *, base: Path | None = None) -> int | None:
+    """Locate the 1-based line number for a capability key or config token inside ``spec_id``."""
+    if not key or spec_id not in SPEC_MAP:
+        return None
+    data = read_config(spec_id, base=base)
+    text = data.get("content", "")
+    if not text:
+        return None
+    compiled = _LOCATE_KEY_PATTERNS.get(key) or (re.compile(rf"\b{re.escape(key)}\b"),)
     lines = text.splitlines()
-    for pat in pats:
-        rx = re.compile(pat)
+    for rx in compiled:
         for lineno, line in enumerate(lines, start=1):
             if rx.search(line):
                 return lineno
@@ -1022,8 +1060,8 @@ def bindings_for(spec_id: str) -> list[dict]:
                 })
                 if key not in bucket["keys"]:
                     bucket["keys"].append(key)
-    except Exception:
-        pass
+    except (ImportError, AttributeError, TypeError) as err:
+        _LOG.debug("capability_registry binding scan skipped: %s", err)
     return list(seen.values())
 
 
@@ -1054,8 +1092,8 @@ def sync_status(spec_id: str, *, base: Path | None = None) -> dict:
         if spec_id == "niri.local":
             st = config_structured.intel_arc_guard_state(base=base)
             return {"sync": st["render_sync"], "detail": st.get("render_drm_device", "")}
-    except Exception:
-        pass
+    except (ImportError, OSError, ValueError, KeyError, RuntimeError) as err:
+        _LOG.debug("structured sync_status failed for %s: %s", spec_id, err)
 
     # Aggregate bound capability keys
     try:
@@ -1070,8 +1108,8 @@ def sync_status(spec_id: str, *, base: Path | None = None) -> dict:
                     worst = lv
             if worst is not None:
                 return {"sync": worst.sync, "detail": worst.detail or worst.source}
-    except Exception:
-        pass
+    except (ImportError, OSError, ValueError, RuntimeError, AttributeError) as err:
+        _LOG.debug("capability sync_status failed for %s: %s", spec_id, err)
 
     if not path.is_file():
         return {"sync": "absent", "detail": str(path)}

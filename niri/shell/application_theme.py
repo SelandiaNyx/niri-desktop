@@ -39,6 +39,15 @@ CSS_KINDS = ("matugen-css", "theme-css", "miku-css")
 GSETTINGS_KEYS = ("color-scheme", "gtk-theme", "font-name", "monospace-font-name", "icon-theme")
 # Optional sibling synchronizers run only for the live (default-path) desktop.
 COMPANION_MODULES = ("fcitx5_theme", "terminal_theme", "mpv_theme")
+_INI_HEADER_RE = re.compile(r"\s*\[(.+)\]\s*")
+_GSETTINGS_ERR_RE = re.compile(r"CRITICAL|failed to commit", re.I)
+_RGB_CSV_RE = re.compile(r"\d{1,3},\d{1,3},\d{1,3}")
+_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
+_NON_NEWLINE_RE = re.compile(r"[^\n]")
+_BREEZE_DECL_RE = re.compile(r"@define-color\s+([a-z_]+_breeze)\s+#[0-9a-fA-F]{6}\s*;")
+_COLORS_CSS_IMPORT_RE = re.compile(
+    r"(?m)^[ \t]*@import\s+(?:['\"]colors\.css['\"]|url\(\s*['\"]colors\.css['\"]\s*\))\s*;[ \t]*(?:\n|$)"
+)
 
 
 def config_directory() -> Path:
@@ -58,7 +67,7 @@ def _read(path: Path) -> str | None:
 def _lines(source: str):
     section = ""
     for line in source.splitlines(keepends=True):
-        header = re.fullmatch(r"\s*\[(.+)\]\s*", line)
+        header = _INI_HEADER_RE.fullmatch(line)
         if header:
             section = header[1]
         key = None
@@ -195,7 +204,7 @@ class DesktopSettings:
     @staticmethod
     def _run(argv: list[str]) -> str:
         result = subprocess.run(argv, text=True, capture_output=True, timeout=8)
-        if result.returncode or re.search(r"CRITICAL|failed to commit", result.stderr, re.I):
+        if result.returncode or _GSETTINGS_ERR_RE.search(result.stderr):
             raise RuntimeError(result.stderr.strip() or "GSettings command failed / 桌面设置命令失败")
         return result.stdout
 
@@ -232,7 +241,7 @@ def _hex_to_argb(color: str) -> str:
 
 
 def _csv_hex(value: str | None, fallback: str) -> str:
-    if value and re.fullmatch(r"\d{1,3},\d{1,3},\d{1,3}", value):
+    if value and _RGB_CSV_RE.fullmatch(value):
         channels = [int(part) for part in value.split(",")]
         if all(channel <= 255 for channel in channels):
             return "#" + "".join(f"{channel:02x}" for channel in channels)
@@ -471,7 +480,7 @@ def _qt6ct_palette(kde: dict, dark: bool, roles: dict | None = None) -> dict:
 
     def color(section, key, fallback):
         value = kde.get("Colors:" + section, {}).get(key, "")
-        if re.fullmatch(r"\d{1,3},\d{1,3},\d{1,3}", value):
+        if _RGB_CSV_RE.fullmatch(value):
             channels = [int(part) for part in value.split(",")]
             if all(channel <= 255 for channel in channels):
                 return "#ff" + "".join(f"{channel:02x}" for channel in channels)
@@ -643,17 +652,15 @@ def _without_plasma_palette(source: str, path: Path) -> str:
         return source
     if not palette:
         return source
-    palette = re.sub(r"/\*.*?\*/", "", palette, flags=re.S)
-    declaration = r"@define-color\s+([a-z_]+_breeze)\s+#[0-9a-fA-F]{6}\s*;"
-    names = set(re.findall(declaration, palette))
+    palette = _CSS_COMMENT_RE.sub("", palette)
+    names = set(_BREEZE_DECL_RE.findall(palette))
     if (len(names) < 20 or not {"theme_bg_color_breeze", "theme_fg_color_breeze",
                               "theme_base_color_breeze"} <= names or
-            re.sub(declaration, "", palette).strip()):
+            _BREEZE_DECL_RE.sub("", palette).strip()):
         return source
     # Mask comments without shifting offsets; even commented-out imports remain exact.
-    masked = re.sub(r"/\*.*?\*/", lambda match: re.sub(r"[^\n]", "x", match[0]), source, flags=re.S)
-    pattern = r"(?m)^[ \t]*@import\s+(?:['\"]colors\.css['\"]|url\(\s*['\"]colors\.css['\"]\s*\))\s*;[ \t]*(?:\n|$)"
-    for match in reversed(list(re.finditer(pattern, masked))):
+    masked = _CSS_COMMENT_RE.sub(lambda match: _NON_NEWLINE_RE.sub("x", match[0]), source)
+    for match in reversed(list(_COLORS_CSS_IMPORT_RE.finditer(masked))):
         source = source[:match.start()] + source[match.end():]
     return source
 

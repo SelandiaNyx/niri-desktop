@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 import json
-import os
+import math
 from pathlib import Path
 import shutil
 import subprocess
-import tempfile
 
 from i18n import tr
+import io_utils
 
 DEFAULTS = {
     "enabled": False,
@@ -21,7 +21,7 @@ GAMMA_BACKENDS = ("wlsunset", "gammastep", "hyprsunset")
 
 
 def state_path() -> Path:
-    return Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "selandia-niri/night-light.json"
+    return io_utils.xdg_state_home() / "selandia-niri/night-light.json"
 
 
 def detect_backend() -> str | None:
@@ -36,16 +36,25 @@ def validate(data: dict) -> dict:
     if isinstance(data, dict):
         if isinstance(data.get("enabled"), bool):
             out["enabled"] = data["enabled"]
-        try:
-            out["kelvin"] = max(2700, min(6500, int(round(float(data.get("kelvin", out["kelvin"]))))))
-        except (TypeError, ValueError):
-            pass
+        raw_kelvin = data.get("kelvin", out["kelvin"])
+        if not isinstance(raw_kelvin, bool):
+            try:
+                kelvin = float(raw_kelvin)
+                if math.isfinite(kelvin):
+                    out["kelvin"] = max(2700, min(6500, int(round(kelvin))))
+            except (TypeError, ValueError, OverflowError):
+                pass
         if isinstance(data.get("schedule"), bool):
             out["schedule"] = data["schedule"]
         for key in ("start_hour", "end_hour"):
+            raw_hour = data.get(key, out[key])
+            if isinstance(raw_hour, bool):
+                continue
             try:
-                out[key] = max(0, min(23, int(data.get(key, out[key]))))
-            except (TypeError, ValueError):
+                hour = float(raw_hour) if isinstance(raw_hour, float) else int(raw_hour)
+                if math.isfinite(hour):
+                    out[key] = max(0, min(23, int(hour)))
+            except (TypeError, ValueError, OverflowError):
                 pass
     return out
 
@@ -53,7 +62,9 @@ def validate(data: dict) -> dict:
 def load_settings(*, path: Path | None = None) -> dict:
     target = Path(path or state_path())
     try:
-        return validate(json.loads(target.read_text()))
+        if target.is_symlink() or not target.is_file():
+            return dict(DEFAULTS)
+        return validate(json.loads(target.read_text(encoding="utf-8")))
     except (OSError, ValueError, TypeError):
         return dict(DEFAULTS)
 
@@ -61,19 +72,13 @@ def load_settings(*, path: Path | None = None) -> dict:
 def save_settings(data: dict, *, path: Path | None = None) -> dict:
     values = validate(data)
     target = Path(path or state_path())
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            stream.write(json.dumps(values, indent=2) + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(tmp, target)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    io_utils.atomic_write_text(
+        target,
+        json.dumps(values, indent=2) + "\n",
+        mode=0o600,
+        fsync_dir=True,
+        reject_symlink=True,
+    )
     return values
 
 
@@ -119,8 +124,11 @@ def apply_gamma(settings: dict) -> tuple[bool, str]:
         argv = ["gammastep", "-O", kelvin]
     else:
         argv = ["hyprsunset", "-t", kelvin]
-    subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        return False, tr(f"Failed to start {backend}: {exc}", f"启动 {backend} 失败：{exc}")
     if values["schedule"] and backend == "wlsunset":
         return True, tr(
             f"Scheduled via {backend} ({kelvin}K, {values['start_hour']:02d}:00–{values['end_hour']:02d}:00)",

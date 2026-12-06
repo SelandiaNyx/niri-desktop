@@ -5,6 +5,8 @@ Call from a worker thread. Merely reading state never starts a player. Each
 snapshot obtains metadata/status/capabilities together through GetAll; controls
 use the same unique D-Bus owner instead of playerctl's changing default player.
 """
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math

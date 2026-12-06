@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Deploy or restore this desktop's files; preserve originals and foreign edits."""
+from __future__ import annotations
+
 from contextlib import contextmanager
 import fcntl
 import json
@@ -149,6 +151,7 @@ REQUIRED_SOURCES = (
     "niri/shell/terminal_theme.py", "niri/shell/mpv_theme.py",
     "niri/shell/panel_motion.py",
     "niri/shell/settings_navigation.py", "niri/shell/scroll_guard.py", "niri/shell/i18n.py", "niri/shell/io_utils.py",
+    "niri/shell/_desktop_event_loop.py", "niri/shell/_desktop_kdl_edit.py", "niri/shell/_desktop_wallpaper_props.py",
     "niri/shell/system_settings.py", "niri/shell/system_controls.py", "niri/shell/ui_assets.py",
     "niri/shell/session_settings.py",
     "niri/shell/session_cleanup.py",
@@ -347,7 +350,9 @@ def check_owned(entries, *, allow_missing=False):
 
 
 def read_manifest(*, allow_missing=False):
-    data = json.loads(MANIFEST.read_text())
+    if MANIFEST.is_symlink() or (MANIFEST.exists() and not MANIFEST.is_file()):
+        raise RuntimeError(tr("Installation manifest must not be a symlink.", "安装记录不能是符号链接。"))
+    data = json.loads(MANIFEST.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or "entries" not in data:
         raise RuntimeError(tr("Invalid installation manifest.", "安装记录无效。"))
     check_owned(data["entries"], allow_missing=allow_missing)
@@ -358,13 +363,15 @@ def preflight(*, coordinated=False):
     """Check sources and protected edits without creating state or touching services."""
     if transaction_path().exists() or (not coordinated and (STATE / "lifecycle-transaction.json").exists()):
         print(tr("Interrupted setup will be recovered before changes.", "将先恢复中断的部署事务，再执行改动。"))
-        return json.loads(MANIFEST.read_text()) if MANIFEST.exists() else {"entries": {}}
+        if MANIFEST.is_symlink():
+            raise RuntimeError(tr("Installation manifest must not be a symlink.", "安装记录不能是符号链接。"))
+        return json.loads(MANIFEST.read_text(encoding="utf-8")) if MANIFEST.exists() else {"entries": {}}
     missing = [str(ROOT / relative) for relative in REQUIRED_SOURCES
                if not (ROOT / relative).is_file()]
     if missing:
         raise RuntimeError(tr("Missing project source files; restore this checkout first:\n",
                               "项目源文件缺失，请先恢复项目目录：\n") + "\n".join(missing))
-    return read_manifest(allow_missing=True) if MANIFEST.exists() else {"entries": {}}
+    return read_manifest(allow_missing=True) if exists(MANIFEST) else {"entries": {}}
 
 
 def preview_install():

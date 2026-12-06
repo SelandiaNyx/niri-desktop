@@ -1,4 +1,6 @@
 """Bounded same-user IPC for atomic renderer handoff in the resident service."""
+from __future__ import annotations
+
 import hashlib
 import json
 import os
@@ -38,7 +40,10 @@ def receive(client, *, timeout: float | None = None):
             break
         data.extend(part)
         if b'\n' in part:
-            return json.loads(data.split(b'\n', 1)[0])
+            line = data.split(b'\n', 1)[0]
+            if len(line) > LIMIT:
+                break
+            return json.loads(line)
     raise ValueError(tr('Invalid wallpaper service message', '壁纸服务消息无效'))
 
 
@@ -58,7 +63,7 @@ def request(command, *, timeout: float = 50.0, **values):
             client.connect(str(target))
         except (FileNotFoundError, ConnectionRefusedError):
             return NO_SERVICE
-        _, uid, _ = struct.unpack('3i', client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        _, uid, _ = struct.unpack('iII', client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         if uid != os.getuid():
             raise RuntimeError(tr('Wallpaper service owner mismatch', '壁纸服务所有者不匹配'))
         client.sendall((json.dumps({'command': command, 'values': values}, ensure_ascii=False) + '\n').encode())
@@ -91,7 +96,7 @@ class Server:
                         self.socket.bind(str(self.path))
                     else:
                         raise RuntimeError(tr('Wallpaper service already running', '壁纸服务已在运行'))
-            self.inode = self.path.stat().st_ino
+            self.inode = self.path.lstat().st_ino
             os.chmod(self.path, 0o600)
             self.socket.listen(8)
             self.socket.setblocking(False)
@@ -107,7 +112,7 @@ class Server:
         with client:
             client.settimeout(2)
             try:
-                _, uid, _ = struct.unpack('3i', client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                _, uid, _ = struct.unpack('iII', client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
                 if uid != os.getuid():
                     raise ValueError('peer')
                 request = receive(client, timeout=2.0)

@@ -4,6 +4,8 @@
 Niri uses the FIRST matching output block. The generated include must precede
 the user's output files; those files are never rewritten by this module.
 """
+from __future__ import annotations
+
 from contextlib import contextmanager
 import hashlib
 import json
@@ -21,6 +23,7 @@ import uuid
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _desktop_event_loop as _event_loop
 from i18n import tr
 import io_utils
 
@@ -30,6 +33,9 @@ GENERATED = Path("conf/display-settings.kdl")
 HEADER = "// Managed by the native display panel. Edit monitor.kdl for manual defaults.\n// 原生屏幕面板管理；手动默认配置保留在 monitor.kdl。\n\n"
 TRANSFORMS = ("normal", "90", "180", "270", "flipped", "flipped-90", "flipped-180", "flipped-270")
 DEPTHS = (6, 8, 10, 12, 14, 16)
+_OUTPUT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}")
+_MODE_RE = re.compile(r"([0-9]{2,5})[xX*×]([0-9]{2,5})(?:@([0-9]{1,4}(?:\.[0-9]{1,3})?)(?:Hz)?)?", re.I)
+_INCLUDE_RE = re.compile(r'^\s*include\s+(?:optional=(?:true|false)\s+)?"([^"]+)"', re.M)
 
 
 def _state_dir():
@@ -47,7 +53,7 @@ def _run(*arguments):
 
 
 def _name(name):
-    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}", name):
+    if not isinstance(name, str) or not _OUTPUT_NAME_RE.fullmatch(name):
         raise ValueError(tr("Invalid output connector", "屏幕接口名称无效"))
     return name
 
@@ -127,7 +133,7 @@ def validate_settings(values):
         raise ValueError(tr("Incomplete display settings", "屏幕设置不完整"))
     result = dict(values)
     mode = values["mode"]
-    match = re.fullmatch(r"([0-9]{2,5})[xX*×]([0-9]{2,5})(?:@([0-9]{1,4}(?:\.[0-9]{1,3})?)(?:Hz)?)?", mode.strip(), re.I) if isinstance(mode, str) else None
+    match = _MODE_RE.fullmatch(mode.strip()) if isinstance(mode, str) else None
     if not match:
         raise ValueError(tr("Use WIDTHxHEIGHT@Hz, e.g. 1920x1080@60", "格式为 1920x1080@60"))
     width, height = int(match[1]), int(match[2])
@@ -167,12 +173,15 @@ def render_settings(outputs):
 
 
 def _read_json(path, default=None):
+    target = Path(path)
+    if target.is_symlink():
+        raise RuntimeError(tr("Refusing a replaced settings path: ", "设置路径已被替换: ") + str(target))
     try:
-        return json.loads(path.read_text())
+        return json.loads(target.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return default
     except (ValueError, OSError) as error:
-        raise RuntimeError(tr("Cannot read display state: ", "无法读取屏幕设置: ") + str(path)) from error
+        raise RuntimeError(tr("Cannot read display state: ", "无法读取屏幕设置: ") + str(target)) from error
 
 
 def _saved():
@@ -190,11 +199,7 @@ _BPC_CACHE: dict[tuple[str, int, int], bool] = {}
 
 
 def _copy_kdl_tree(source: Path, destination: Path):
-    for path in source.rglob("*.kdl"):
-        if path.is_file():
-            target = destination / path.relative_to(source)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, target)
+    _event_loop.copy_kdl_tree(source, destination)
 
 
 def max_bpc_supported():
@@ -248,18 +253,16 @@ def read_state():
 
 
 def _atomic(path, contents):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_symlink():
-        raise RuntimeError(tr("Refusing a replaced settings path: ", "设置路径已被替换: ") + str(path))
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "w") as stream:
-            stream.write(contents)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+    target = Path(path)
+    if target.is_symlink():
+        raise RuntimeError(tr("Refusing a replaced settings path: ", "设置路径已被替换: ") + str(target))
+    io_utils.atomic_write_text(
+        target,
+        contents,
+        mode=0o600,
+        fsync_dir=True,
+        reject_symlink=True,
+    )
 
 
 def _write_json(path, value):
@@ -289,7 +292,7 @@ def _contents(path):
 
 def _validate_config(contents):
     main = (BASE / "config.kdl").read_text()
-    includes = re.findall(r'^\s*include\s+(?:optional=(?:true|false)\s+)?"([^"]+)"', main, re.M)
+    includes = _INCLUDE_RE.findall(main)
     if not includes or includes[0] != str(GENERATED):
         raise RuntimeError(tr("Display include must be first in config.kdl", "屏幕设置必须置于配置首个 include"))
     with tempfile.TemporaryDirectory(prefix="selandia-display-validate-") as temporary:
@@ -311,15 +314,7 @@ def _spawn_watchdog(token):
         writer = -1
         ready, _, _ = select.select([reader], [], [], 3)
         if not ready or os.read(reader, 1) != b"1":
-            process.terminate()
-            try:
-                process.wait(timeout=1.5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                try:
-                    process.wait(timeout=1.0)
-                except subprocess.TimeoutExpired:
-                    pass
+            _event_loop.reap_process(process, terminate_timeout=1.5, kill_timeout=1.0, close_streams=False)
             raise RuntimeError(tr("Rollback timer did not start", "自动恢复计时器未能启动"))
     finally:
         os.close(reader)
@@ -341,6 +336,10 @@ def _restore_runtime(transaction):
     for name, previous in previous_map.items():
         if not isinstance(previous, dict):
             continue
+        try:
+            safe_name = _name(name)
+        except ValueError:
+            continue
         commands = [("mode", previous["mode"]), ("scale", str(previous["scale"])),
                     ("transform", previous["transform"]),
                     ("position", "set", "--", str(previous["x"]), str(previous["y"])),
@@ -349,7 +348,7 @@ def _restore_runtime(transaction):
             commands.append(("max-bpc", str(previous["max_bpc"])))
         for arguments in commands:
             try:
-                _run("msg", "output", name, *arguments)
+                _run("msg", "output", safe_name, *arguments)
             except RuntimeError:
                 pass  # Restoring the original file still lets Niri reload its saved configuration.
 

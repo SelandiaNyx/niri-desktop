@@ -1,4 +1,6 @@
 """Write-ahead undo records for the desktop's setup operations only."""
+from __future__ import annotations
+
 import base64
 import hashlib
 import json
@@ -25,7 +27,7 @@ def sync_directory(path):
 def ensure_directory(path):
     missing = []
     ancestor = path
-    while not ancestor.exists():
+    while not ancestor.exists() and ancestor != ancestor.parent:
         missing.append(ancestor)
         ancestor = ancestor.parent
     path.mkdir(parents=True, exist_ok=True)

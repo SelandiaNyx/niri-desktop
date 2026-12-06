@@ -14,7 +14,9 @@ import inspect
 import json
 import os
 from pathlib import Path
+import re
 import stat
+import threading
 
 from theme_palettes import (  # noqa: F401 — re-exported public API
     ANIME_PRESETS,
@@ -74,6 +76,8 @@ from theme_renderers import (  # noqa: F401 — re-exported public API
 import io_utils
 
 _SETTINGS_CACHE: dict[str, tuple[tuple[int, int, int, int] | None, dict]] = {}
+_SETTINGS_CACHE_LOCK = threading.Lock()
+_MASCOT_VARIANT_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 
 
 def preferences_path() -> Path:
@@ -89,7 +93,8 @@ def load_settings(*, state_path: Path | None = None) -> dict:
         sig = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
     except OSError:
         sig = None
-    cached = _SETTINGS_CACHE.get(cache_key)
+    with _SETTINGS_CACHE_LOCK:
+        cached = _SETTINGS_CACHE.get(cache_key)
     if cached is not None and cached[0] == sig:
         return dict(cached[1])
     if sig is None:
@@ -103,15 +108,18 @@ def load_settings(*, state_path: Path | None = None) -> dict:
             result = validate_settings(json.loads(raw))
         except (ValueError, TypeError):
             result = dict(DEFAULTS)
-    if len(_SETTINGS_CACHE) > 32:
-        _SETTINGS_CACHE.clear()
-    _SETTINGS_CACHE[cache_key] = (sig, result)
+    with _SETTINGS_CACHE_LOCK:
+        if len(_SETTINGS_CACHE) > 32:
+            _SETTINGS_CACHE.clear()
+        _SETTINGS_CACHE[cache_key] = (sig, result)
     return dict(result)
 
 
 def mascot_asset(skin: str | None = None, variant: str = "full", *, base: Path | None = None) -> Path:
     """Resolve the artwork file for a chosen sidebar skin and variant."""
     root = Path(base or BASE) / "assets/miku"
+    if not isinstance(variant, str) or not _MASCOT_VARIANT_RE.fullmatch(variant):
+        return root / "miku-blueprint-avatar.png"
     chosen = skin if skin in MASCOT_SKINS else load_settings().get("mascot", "miku_blueprint")
     prefix = chosen.replace("_", "-")  # e.g. miku-blueprint, miku-cyber, miku-snow, miku-sakura
     if variant == "full":
@@ -132,7 +140,7 @@ def mascot_asset(skin: str | None = None, variant: str = "full", *, base: Path |
         if candidate.is_file():
             return candidate
     candidate = root / f"{prefix}-{variant}.png"
-    return candidate if candidate.is_file() else root / "miku-blueprint-avatar.png"
+    return candidate if not candidate.is_symlink() and candidate.is_file() else root / "miku-blueprint-avatar.png"
 
 
 def notification_config(settings: dict, *, base: Path | None = None) -> dict:
@@ -197,7 +205,8 @@ def _commit(files: dict[Path, bytes], *, private: Path | None = None):
             os.replace(staging, path)
             committed.append(path)
             synced_dirs.add(path.parent)
-            _SETTINGS_CACHE.pop(str(path), None)
+            with _SETTINGS_CACHE_LOCK:
+                _SETTINGS_CACHE.pop(str(path), None)
         for directory in synced_dirs:
             io_utils.fsync_directory(directory)
     except BaseException:
@@ -214,7 +223,8 @@ def _commit(files: dict[Path, bytes], *, private: Path | None = None):
                         rollback.unlink(missing_ok=True)
             except OSError:
                 pass
-            _SETTINGS_CACHE.pop(str(path), None)
+            with _SETTINGS_CACHE_LOCK:
+                _SETTINGS_CACHE.pop(str(path), None)
         raise
     finally:
         for staging in staged.values():

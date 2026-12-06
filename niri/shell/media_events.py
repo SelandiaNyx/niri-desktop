@@ -1,4 +1,7 @@
 """Coalesced MPRIS invalidation and a local playback clock for the top bar."""
+from __future__ import annotations
+
+import logging
 import math
 import os
 import threading
@@ -7,7 +10,10 @@ import time
 import gi
 gi.require_version('Gio', '2.0')
 from gi.repository import Gio, GLib
+import _desktop_event_loop as _event_loop
 import media_backend as backend
+
+_LOG = logging.getLogger(__name__)
 
 MIN_BACKOFF = 1.0
 MAX_BACKOFF = 10.0
@@ -39,8 +45,9 @@ class RefreshGate:
 
 
 class PlaybackClock:
-    def __init__(self):
+    def __init__(self) -> None:
         self.player = None
+        self.at = 0.0
 
     def set(self, player, now=None):
         self.player = dict(player) if player else None
@@ -76,26 +83,26 @@ class MediaChanges:
         self.cancellable = Gio.Cancellable()
         self.lock = threading.Lock()
         self.loop = None
+        self._context = None
         self.thread = threading.Thread(target=self.run, name='mpris-events', daemon=True)
 
-    def notify(self):
+    def notify(self) -> None:
         self.changed.set()
-        if self.on_change is not None:
-            try:
-                self.on_change()
-            except Exception:
-                pass
+        _event_loop.safe_callback(self.on_change, _LOG, 'mpris-events')
 
-    def done(self):
+    def done(self) -> bool:
         return self.stopping.is_set() or self.closed.is_set()
 
-    def close(self):
+    def close(self) -> None:
         self.closed.set()
         self.cancellable.cancel()
         with self.lock:
             loop = self.loop
+            context = self._context
         if loop is not None:
             loop.quit()
+        if context is not None:
+            context.wakeup()
 
     def run(self):
         delay = MIN_BACKOFF
@@ -118,17 +125,26 @@ class MediaChanges:
                 loop = GLib.MainLoop.new(context, False)
                 with self.lock:
                     self.loop = loop
+                    self._context = context
                 closed_handler = connection.connect('closed', lambda *_: loop.quit())
 
                 def names(_con, _sender, _path, _interface, _signal, parameters, _data):
-                    name, _, _ = parameters.unpack()
+                    try:
+                        name, _, _ = parameters.unpack()
+                    except (TypeError, ValueError):
+                        return
                     if isinstance(name, str) and name.startswith(backend.PREFIX):
                         self.notify()
 
                 def properties(_con, _sender, _path, _interface, _signal, parameters, _data):
-                    interface, changed, invalidated = parameters.unpack()
+                    try:
+                        interface, changed, invalidated = parameters.unpack()
+                    except (TypeError, ValueError):
+                        return
+                    if not isinstance(changed, dict) or not isinstance(invalidated, (list, tuple)):
+                        return
                     if (interface == backend.PLAYER_INTERFACE and self.player_properties is not None
-                            and not self.player_properties.intersection(set(changed) | set(invalidated))):
+                            and not self.player_properties.intersection(changed.keys() | set(invalidated))):
                         return
                     if interface in (backend.ROOT_INTERFACE, backend.PLAYER_INTERFACE):
                         self.notify()
@@ -162,16 +178,20 @@ class MediaChanges:
                 timer = GLib.timeout_source_new(1000)
                 timer.set_callback(check)
                 timer.attach(context)
+                idle = GLib.idle_source_new()
+                idle.set_callback(lambda *_: (loop.quit(), GLib.SOURCE_REMOVE)[1] if self.done() or connection.is_closed() else GLib.SOURCE_REMOVE)
+                idle.attach(context)
                 if not self.done():
                     loop.run()
                 if time.monotonic() - connected_at > 5:
                     delay = MIN_BACKOFF
-            except (GLib.Error, OSError, ValueError):
-                pass
+            except (GLib.Error, OSError, ValueError) as exc:
+                _LOG.debug('mpris-events loop reconnecting: %s', exc)
             finally:
                 self.connected = False
                 with self.lock:
                     self.loop = None
+                    self._context = None
                 if timer:
                     timer.destroy()
                 if connection:
@@ -186,7 +206,8 @@ class MediaChanges:
                             pass
                 context.pop_thread_default()
                 self.notify()
-            deadline = time.monotonic() + delay
-            while not self.done() and time.monotonic() < deadline:
-                self.closed.wait(min(POLL, max(0, deadline - time.monotonic())))
-            delay = min(delay * 2, MAX_BACKOFF)
+            if _event_loop.sleep_backoff(
+                delay, self.done, self.closed, poll=POLL, minimum=0.0, maximum=MAX_BACKOFF
+            ):
+                break
+            delay = _event_loop.backoff_delay(delay, minimum=MIN_BACKOFF, maximum=MAX_BACKOFF)

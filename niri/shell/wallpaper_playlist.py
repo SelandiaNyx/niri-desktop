@@ -1,5 +1,8 @@
 """Validated playlist data and service scheduling, independent of GTK."""
+from __future__ import annotations
+
 from copy import deepcopy
+import math
 import random
 import re
 import uuid
@@ -8,6 +11,8 @@ from i18n import tr
 DEFAULTS = {'enabled': False, 'items': [], 'order': 'sequential', 'trigger': 'timer',
             'minutes': 10, 'seconds': 600, 'cycle': []}
 MAX_LISTS = 16
+_PLAYLIST_ID_RE = re.compile(r'[a-zA-Z0-9_-]{1,64}')
+_DEFAULT_RANDOM_CHOICES = random.choices
 
 
 def name(value):
@@ -73,7 +78,7 @@ def registry(value, legacy, clean):
         return fallback
     result, seen, names = [], set(), set()
     for entry in lists:
-        if not isinstance(entry, dict) or not isinstance(entry.get('id'), str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', entry['id']):
+        if not isinstance(entry, dict) or not isinstance(entry.get('id'), str) or not _PLAYLIST_ID_RE.fullmatch(entry['id']):
             continue
         identifier = entry['id']
         if identifier in seen or not isinstance(entry.get('settings'), dict):
@@ -197,20 +202,45 @@ def candidates(playlist, selection, direction=1, *, choose=None, allowed=lambda 
         return remaining
     if playlist['order'] == 'random' and direction > 0:
         remaining = [item for item in items if identity(item) != current_id]
-        ordered = []
-        while remaining:
-            if choose:
-                item = choose(remaining)
+        if not remaining:
+            return list(items)
+        if choose or random.choices is not _DEFAULT_RANDOM_CHOICES:
+            ordered = []
+            while remaining:
+                if choose:
+                    item = choose(remaining)
+                else:
+                    weights = [
+                        w if isinstance(w, (int, float)) and not isinstance(w, bool) and math.isfinite(w) and w > 0 else 0
+                        for w in (entry.get('weight', 1) for entry in remaining)
+                    ]
+                    if sum(weights) <= 0:
+                        weights = [1] * len(remaining)
+                    item = random.choices(remaining, weights=weights, k=1)[0]
+                ordered.append(item)
+                remaining.remove(item)
+            return ordered
+        # Efraimidis-Spirakis weighted random permutation without replacement: O(n log n)
+        # matching exact sequential proportional sampling distribution.
+        weights = [
+            float(w) if isinstance(w, (int, float)) and not isinstance(w, bool) and math.isfinite(w) and w > 0 else 0.0
+            for w in (entry.get('weight', 1) for entry in remaining)
+        ]
+        if sum(weights) <= 0:
+            random.shuffle(remaining)
+            return remaining
+        positive: list[tuple[float, dict]] = []
+        zeros: list[dict] = []
+        for entry, w in zip(remaining, weights):
+            if w > 0:
+                u = random.random()
+                key = math.log(u if u > 0.0 else 1e-300) / w
+                positive.append((key, entry))
             else:
-                weights = [
-                    w if isinstance(w, (int, float)) and not isinstance(w, bool) and w > 0 else 0
-                    for w in (entry.get('weight', 1) for entry in remaining)
-                ]
-                if sum(weights) <= 0:
-                    weights = [1] * len(remaining)
-                item = random.choices(remaining, weights=weights, k=1)[0]
-            ordered.append(item); remaining.remove(item)
-        return ordered or list(items)
+                zeros.append(entry)
+        positive.sort(key=lambda pair: pair[0], reverse=True)
+        random.shuffle(zeros)
+        return [entry for _, entry in positive] + zeros
     index = next((index for index, item in enumerate(items) if identity(item) == current_id), -1 if direction > 0 else 0)
     return [items[(index + direction * offset) % len(items)] for offset in range(1, len(items) + 1)]
 

@@ -31,6 +31,10 @@ import io_utils
 _LOG = logging.getLogger(__name__)
 _SNAP_ID_RE = re.compile(r"^[0-9]{8}-[0-9]{6}(?:-[0-9]+)?$")
 _STORED_NAME_RE = re.compile(r"^[A-Za-z0-9_]+\.bak$")
+_SLOWDOWN_RE = re.compile(r"^\s*slowdown\s+[0-9.]+", re.MULTILINE)
+_ZOOM_RE = re.compile(r"^\s*zoom\s+[0-9.]+", re.MULTILINE)
+_CORNER_RADIUS_RE = re.compile(r"(\bgeometry-corner-radius\s+)\d+")
+_SCREENSHOT_PATH_RE = re.compile(r"^\s*screenshot-path\b.*$", re.MULTILINE)
 
 BASE = Path(__file__).resolve().parent.parent
 MAX_SNAPSHOTS = 15
@@ -87,7 +91,7 @@ def _tracked_files(base: Path, *, include_displays: bool = False) -> list[tuple[
     ]
     if include_displays:
         items.append(("niri_display_settings", base / "conf/display-settings.kdl"))
-        items.append(("state_displays", st / "displays.json"))
+        items.append(("state_display_settings", st / "display/settings.json"))
     return items
 
 
@@ -256,6 +260,8 @@ def restore_snapshot(snapshot_id: str | None = None, *, base: Path | None = None
     if snapshot_id is not None and not _SNAP_ID_RE.fullmatch(str(snapshot_id)):
         raise ValueError(tr(f"Invalid snapshot id: {snapshot_id}", f"无效的恢复快照编号：{snapshot_id}"))
     allowed_targets = dict(_tracked_files(root, include_displays=True))
+    # Retain legacy snapshot key for pre-fix backups that recorded displays.json.
+    allowed_targets["state_displays"] = _state_dir() / "displays.json"
     warnings: list[str] = []
     with _defaults_lock():
         snaps = list_snapshots()
@@ -322,17 +328,17 @@ def _reset_kdl_defaults(base: Path) -> None:
     anim = base / "conf/animations.kdl"
     if anim.is_file():
         text = anim.read_text(encoding="utf-8")
-        if re.search(r"^\s*slowdown\s+[0-9.]+", text, re.MULTILINE):
-            text = re.sub(r"^\s*slowdown\s+[0-9.]+", f"    slowdown {DEFAULT_ANIMATIONS_SLOWDOWN}", text, count=1, flags=re.MULTILINE)
-        if re.search(r"^\s*zoom\s+[0-9.]+", text, re.MULTILINE):
-            text = re.sub(r"^\s*zoom\s+[0-9.]+", f"    zoom {DEFAULT_OVERVIEW_ZOOM}", text, count=1, flags=re.MULTILINE)
+        if _SLOWDOWN_RE.search(text):
+            text = _SLOWDOWN_RE.sub(f"    slowdown {DEFAULT_ANIMATIONS_SLOWDOWN}", text, count=1)
+        if _ZOOM_RE.search(text):
+            text = _ZOOM_RE.sub(f"    zoom {DEFAULT_OVERVIEW_ZOOM}", text, count=1)
         _atomic_write(anim, text)
 
     # 2. windows.kdl -> geometry-corner-radius 12
     win = base / "conf/windows.kdl"
     if win.is_file():
         text = win.read_text(encoding="utf-8")
-        text = re.sub(r"(\bgeometry-corner-radius\s+)\d+", rf"\g<1>{DEFAULT_CORNER_RADIUS}", text, count=1)
+        text = _CORNER_RADIUS_RE.sub(rf"\g<1>{DEFAULT_CORNER_RADIUS}", text, count=1)
         _atomic_write(win, text)
 
     # 3. 01-startup.kdl -> default screenshot-path
@@ -340,9 +346,87 @@ def _reset_kdl_defaults(base: Path) -> None:
     if st_kdl.is_file():
         text = st_kdl.read_text(encoding="utf-8")
         line = f'screenshot-path "{DEFAULT_SCREENSHOT_PATH}"'
-        if re.search(r"^\s*screenshot-path\b.*$", text, re.MULTILINE):
-            text = re.sub(r"^\s*screenshot-path\b.*$", line, text, count=1, flags=re.MULTILINE)
+        if _SCREENSHOT_PATH_RE.search(text):
+            text = _SCREENSHOT_PATH_RE.sub(line, text, count=1)
         _atomic_write(st_kdl, text)
+
+
+def _reset_frontend_defaults(root: Path, warnings: list[str]) -> None:
+    import capability_registry
+    import frontend_state
+    frontend_state.clear_cache()
+    for key, default_val in capability_registry.DEFAULTS.items():
+        frontend_state.set_value(key, default_val)
+    # Clear user session proxy/PipeWire/over-amplification overrides & reset SwayNC toast timeout
+    (_xdg_config() / "environment.d/95-selandia-proxy.conf").unlink(missing_ok=True)
+    (_xdg_config() / "pipewire/pipewire.conf.d/90-selandia-audio.conf").unlink(missing_ok=True)
+    (_xdg_config() / "pipewire/pipewire-pulse.conf.d/90-selandia-pulse.conf").unlink(missing_ok=True)
+    (_state_dir() / "audio_overamp.json").unlink(missing_ok=True)
+    swaync_cfg = root / "swaync/config.json"
+    if swaync_cfg.is_file():
+        try:
+            data = json.loads(swaync_cfg.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data["timeout"] = DEFAULT_SWAYNC_TIMEOUT
+                data["timeout-low"] = max(2, DEFAULT_SWAYNC_TIMEOUT - 2)
+                _atomic_write(swaync_cfg, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            else:
+                warnings.append("swaync/config.json: expected JSON object")
+        except (OSError, ValueError) as err:
+            warnings.append(f"swaync/config.json: {err}")
+
+
+def _reset_performance_defaults() -> None:
+    import performance_backend
+    performance_backend.set_auto_policy(
+        auto_dynamic=True,
+        work_mode="balanced",
+        app_rules=[],
+        gaming_vrr=True,
+        gaming_low_latency_audio=True,
+        gaming_auto_dnd=True,
+        gaming_mute_wallpaper=True,
+        gaming_pause_wallpaper=False,
+        apply_subsystems=False,
+    )
+    performance_backend.set_mode(
+        "balanced",
+        source="manual",
+        reason=tr("Default config restored", "已恢复默认配置"),
+        apply_subsystems=False,
+    )
+
+
+def _reset_desktop_module_defaults(root: Path) -> None:
+    _reset_kdl_defaults(root)
+    desk_kdl = root / "conf/desktop-settings.kdl"
+    import desktop_settings
+    accepts_base = "base" in inspect.signature(desktop_settings.restore_defaults).parameters
+    try:
+        if accepts_base:
+            desktop_settings.restore_defaults("desktop", base=root)
+            desktop_settings.restore_defaults("input", base=root)
+        elif root.resolve() == BASE.resolve():
+            desktop_settings.restore_defaults("desktop")
+            desktop_settings.restore_defaults("input")
+        else:
+            raise RuntimeError("desktop_settings.restore_defaults lacks base parameter for isolated reset")
+    except RuntimeError:
+        # One-Click Defaults already backed up the user's file in the snapshot above,
+        # so hand-edited or broken desktop-settings.kdl is safely reset to clean defaults.
+        _atomic_write(desk_kdl, "// Managed by Selandia Control Center — default layout & input settings.\n")
+
+
+def _reset_display_defaults(root: Path) -> None:
+    import display_backend
+    disp_kdl = root / "conf/display-settings.kdl"
+    if disp_kdl.is_file():
+        _atomic_write(disp_kdl, display_backend.render_settings({}))
+    disp_dir = _state_dir() / "display"
+    for name in ("settings.json", "pending.json"):
+        target = disp_dir / name
+        if not target.is_symlink():
+            target.unlink(missing_ok=True)
 
 
 def load_defaults(*, modules: tuple[str, ...] | list[str] | None = None,
@@ -362,66 +446,15 @@ def load_defaults(*, modules: tuple[str, ...] | list[str] | None = None,
         rolled_back = False
         try:
             if "frontend" in selected:
-                import capability_registry
-                import frontend_state
-                frontend_state.clear_cache()
-                for key, default_val in capability_registry.DEFAULTS.items():
-                    frontend_state.set_value(key, default_val)
-                # Clear user session proxy/PipeWire/over-amplification overrides & reset SwayNC toast timeout
-                (_xdg_config() / "environment.d/95-selandia-proxy.conf").unlink(missing_ok=True)
-                (_xdg_config() / "pipewire/pipewire.conf.d/90-selandia-audio.conf").unlink(missing_ok=True)
-                (_xdg_config() / "pipewire/pipewire-pulse.conf.d/90-selandia-pulse.conf").unlink(missing_ok=True)
-                (_state_dir() / "audio_overamp.json").unlink(missing_ok=True)
-                swaync_cfg = root / "swaync/config.json"
-                if swaync_cfg.is_file():
-                    try:
-                        data = json.loads(swaync_cfg.read_text(encoding="utf-8"))
-                        if isinstance(data, dict):
-                            data["timeout"] = DEFAULT_SWAYNC_TIMEOUT
-                            data["timeout-low"] = max(2, DEFAULT_SWAYNC_TIMEOUT - 2)
-                            _atomic_write(swaync_cfg, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-                        else:
-                            warnings.append("swaync/config.json: expected JSON object")
-                    except (OSError, ValueError) as err:
-                        warnings.append(f"swaync/config.json: {err}")
+                _reset_frontend_defaults(root, warnings)
                 applied.append("frontend")
 
             if "performance" in selected:
-                import performance_backend
-                performance_backend.set_auto_policy(
-                    auto_dynamic=True,
-                    work_mode="balanced",
-                    app_rules=[],
-                    gaming_vrr=True,
-                    gaming_low_latency_audio=True,
-                    gaming_auto_dnd=True,
-                    gaming_mute_wallpaper=True,
-                    gaming_pause_wallpaper=False,
-                    apply_subsystems=False,
-                )
-                performance_backend.set_mode("balanced", source="manual",
-                                             reason=tr("Default config restored", "已恢复默认配置"),
-                                             apply_subsystems=False)
+                _reset_performance_defaults()
                 applied.append("performance")
 
             if "desktop" in selected:
-                _reset_kdl_defaults(root)
-                desk_kdl = root / "conf/desktop-settings.kdl"
-                import desktop_settings
-                accepts_base = "base" in inspect.signature(desktop_settings.restore_defaults).parameters
-                try:
-                    if accepts_base:
-                        desktop_settings.restore_defaults("desktop", base=root)
-                        desktop_settings.restore_defaults("input", base=root)
-                    elif root.resolve() == BASE.resolve():
-                        desktop_settings.restore_defaults("desktop")
-                        desktop_settings.restore_defaults("input")
-                    else:
-                        raise RuntimeError("desktop_settings.restore_defaults lacks base parameter for isolated reset")
-                except RuntimeError:
-                    # One-Click Defaults already backed up the user's file in the snapshot above,
-                    # so hand-edited or broken desktop-settings.kdl is safely reset to clean defaults.
-                    _atomic_write(desk_kdl, "// Managed by Selandia Control Center — default layout & input settings.\n")
+                _reset_desktop_module_defaults(root)
                 applied.append("desktop")
 
             appearance_res = None
@@ -444,9 +477,7 @@ def load_defaults(*, modules: tuple[str, ...] | list[str] | None = None,
                     warnings.append(f"power: {err}")
 
             if include_displays:
-                disp_kdl = root / "conf/display-settings.kdl"
-                if disp_kdl.is_file():
-                    _atomic_write(disp_kdl, "// Managed by Selandia Control Center — default automatic monitor layout.\n")
+                _reset_display_defaults(root)
                 applied.append("displays")
 
             ok_kdl, kdl_err = _validate_kdl(root)

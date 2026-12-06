@@ -1,4 +1,6 @@
 """Private, atomic AI profiles and conversations; credentials stay in the environment."""
+from __future__ import annotations
+
 from contextlib import contextmanager
 from copy import deepcopy
 import json
@@ -62,7 +64,8 @@ def validate(value):
     profiles, conversations = value["profiles"], value["conversations"]
     if not isinstance(profiles, list) or not 1 <= len(profiles) <= 24 or not isinstance(conversations, list) or len(conversations) > 200:
         raise ValueError("AI workspace limit: 24 profiles, 200 conversations / 最多 24 套配置、200 个对话")
-    ids, chats = set(), set()
+    ids: set[str] = set()
+    chat_owners: dict[str, str] = {}
     result = deepcopy(value)
     for profile in result["profiles"]:
         if not isinstance(profile, dict) or set(profile) != {"id", "name", "settings"}:
@@ -77,9 +80,10 @@ def validate(value):
         if not isinstance(conversation, dict) or set(conversation) != {"id", "profile_id", "settings", "title", "messages"}:
             raise ValueError("Invalid conversation / 对话无效")
         identifier = _string(conversation["id"])
-        if identifier in chats or conversation["profile_id"] not in ids:
+        owner_id = conversation["profile_id"]
+        if identifier in chat_owners or owner_id not in ids:
             raise ValueError("Invalid conversation owner / 对话所属配置无效")
-        chats.add(identifier)
+        chat_owners[identifier] = owner_id
         _string(conversation["title"], 120)
         conversation["settings"] = _settings(conversation["settings"])
         messages = conversation["messages"]
@@ -90,8 +94,8 @@ def validate(value):
                 raise ValueError("Invalid conversation message / 对话消息无效")
     if result["active_profile"] not in ids or not isinstance(result["active_chats"], dict):
         raise ValueError("Invalid active AI profile / 当前 AI 配置无效")
-    for profile, chat in result["active_chats"].items():
-        if profile not in ids or not any(c["id"] == chat and c["profile_id"] == profile for c in result["conversations"]):
+    for profile_key, chat in result["active_chats"].items():
+        if profile_key not in ids or chat_owners.get(chat) != profile_key:
             raise ValueError("Invalid active conversation / 当前对话无效")
     return result
 
@@ -99,11 +103,15 @@ def validate(value):
 def load():
     target = path()
     try:
+        # Check symlink BEFORE exists(): a dangling symlink returns exists() == False
+        # and would otherwise recurse back into ai_backend.load_settings().
+        if target.is_symlink():
+            raise ValueError("Invalid workspace file")
         if not target.exists():
             return defaults(ai_backend.load_settings())
-        if target.is_symlink() or target.stat().st_size > MAX_BYTES:
+        if target.stat().st_size > MAX_BYTES:
             raise ValueError("Invalid workspace file")
-        return validate(json.loads(target.read_text()))
+        return validate(json.loads(target.read_text(encoding="utf-8")))
     except (OSError, ValueError, TypeError, KeyError) as error:
         raise ValueError("Cannot read AI workspace; the original file was preserved / AI 工作区读取失败，原文件已保留") from error
 
@@ -123,12 +131,7 @@ def _write(value):
     target = path()
     if target.is_symlink():
         raise ValueError("AI workspace must not be a symlink / AI 工作区不能是软链接")
-    staged = io_utils.stage_bytes(target, data, mode=0o600)
-    try:
-        os.replace(staged, target)
-        io_utils.fsync_directory(target.parent)
-    finally:
-        Path(staged).unlink(missing_ok=True)
+    io_utils.atomic_write_bytes(target, data, mode=0o600, fsync_dir=True, reject_symlink=True)
     return value
 
 

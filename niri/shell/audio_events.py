@@ -3,12 +3,19 @@
 One bounded ``pactl subscribe`` child is owned entirely by :meth:`AudioChanges.run`;
 callers only start the thread and later ``close()`` it while joining.
 """
-import os
+from __future__ import annotations
+
+import logging
 import re
 import select
 import subprocess
 import threading
 import time
+
+import _desktop_event_loop as _event_loop
+import io_utils
+
+_LOG = logging.getLogger(__name__)
 
 COMMAND = ['pactl', 'subscribe']
 MAX_LINE = 4096
@@ -33,13 +40,9 @@ class AudioChanges:
         self.lock = threading.Lock()
         self.thread = threading.Thread(target=self.run, name='audio-events', daemon=True)
 
-    def _mark_changed(self):
+    def _mark_changed(self) -> None:
         self.changed.set()
-        if self.on_change is not None:
-            try:
-                self.on_change()
-            except Exception:
-                pass
+        _event_loop.safe_callback(self.on_change, _LOG, "audio-events")
 
     def done(self):
         return self.stopping.is_set() or self.closed.is_set()
@@ -55,15 +58,19 @@ class AudioChanges:
                 except OSError:
                     pass
 
-    def read(self, child):
+    def read(self, child) -> bool:
         """Drain stdout until stop/EOF, coalescing matching lines into ``changed``."""
         stream, data, discard, received = child.stdout, b'', False, False
-        while not self.done() and child.poll() is None:
+        if stream is None:
+            return False
+        while not self.done():
             try:
                 ready, _, _ = select.select([stream], [], [], POLL)
             except (OSError, ValueError):
                 break
             if not ready:
+                if child.poll() is not None:
+                    break
                 continue
             try:
                 block = stream.read1(READ_SIZE)
@@ -91,51 +98,37 @@ class AudioChanges:
                 data, discard = b'', True
         return received
 
-    def reap(self):
+    def reap(self) -> None:
         """Worker-only teardown: terminate, bounded wait, kill, bounded wait."""
         with self.lock:
             child, self.child = self.child, None
         self.connected = False
-        if child is None:
-            return
-        try:
-            if child.poll() is None:
-                child.terminate()
-                try:
-                    child.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    try:
-                        child.wait(timeout=1)
-                    except subprocess.TimeoutExpired:
-                        pass
-            else:
-                child.wait()
-        except OSError:
-            pass
-        if child.stdout is not None:
-            try:
-                child.stdout.close()
-            except OSError:
-                pass
+        _event_loop.reap_process(child, terminate_timeout=1.0, kill_timeout=1.0, close_streams=True)
 
-    def run(self):
+    def run(self) -> None:
         delay = MIN_BACKOFF
         while not self.done():
             connected_at = None
             received = False
             try:
-                child = subprocess.Popen(self.command, stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, shell=False,
-                    env=dict(os.environ, LC_ALL='C.UTF-8'))
+                child = subprocess.Popen(
+                    self.command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    shell=False,
+                    env=io_utils.c_utf8_env(),
+                )
                 with self.lock:
                     self.child = child
+                if self.done():
+                    break
                 self.connected = True
                 connected_at = time.monotonic()
                 self._mark_changed()
                 received = self.read(child)
-            except OSError:
-                pass
+            except OSError as exc:
+                _LOG.debug("audio-events spawn failed: %s", exc)
             finally:
                 self.reap()
                 self._mark_changed()
@@ -143,7 +136,8 @@ class AudioChanges:
                 break
             if received and connected_at is not None and (time.monotonic() - connected_at) > 5.0:
                 delay = MIN_BACKOFF
-            deadline = time.monotonic() + delay
-            while not self.done() and time.monotonic() < deadline:
-                self.closed.wait(min(POLL, max(0.0, deadline - time.monotonic())))
-            delay = min(delay * 2, MAX_BACKOFF)
+            if _event_loop.sleep_backoff(
+                delay, self.done, self.closed, poll=POLL, minimum=0.0, maximum=MAX_BACKOFF
+            ):
+                break
+            delay = _event_loop.backoff_delay(delay, minimum=MIN_BACKOFF, maximum=MAX_BACKOFF)

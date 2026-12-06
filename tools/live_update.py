@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Publish a verified desktop update with a durable, explicit rollback journal."""
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
@@ -91,7 +93,17 @@ class Update:
         self.record(value)  # Durable before the first production file changes.
         return value
 
+    def _staged_blob(self, prefix: str, index: int) -> bytes:
+        if type(index) is not int or index < 0:
+            raise ValueError("Invalid update journal entry index")
+        blob = self.directory / f"{prefix}-{index}"
+        if blob.is_symlink() or not blob.is_file():
+            raise ValueError(f"Missing or non-regular staged update file: {blob.name}")
+        return blob.read_bytes()
+
     def read(self):
+        if self.journal.is_symlink() or (self.journal.exists() and not self.journal.is_file()):
+            raise ValueError("Update journal must be a regular file")
         try:
             value = json.loads(self.journal.read_text(encoding="utf-8"))
         except ValueError as error:
@@ -102,9 +114,14 @@ class Update:
                 or value.get("state_path") != (str(self.state_path) if self.state_path else None)
                 or not isinstance(value.get("files"), list)):
             raise ValueError("Journal does not belong to this project/state")
+        seen_indices: set[int] = set()
         for entry in value["files"]:
             if not isinstance(entry, dict) or not isinstance(entry.get("relative"), str):
                 raise ValueError("Invalid update journal entry")
+            idx = entry.get("index")
+            if type(idx) is not int or idx < 0 or idx in seen_indices:
+                raise ValueError("Invalid update journal entry index")
+            seen_indices.add(idx)
             self.location(entry["relative"])
         return value
 
@@ -120,7 +137,7 @@ class Update:
             current = digest(destination.read_bytes()) if destination.exists() else None
             if current != entry["old_sha256"]:
                 raise ValueError("Project changed after preparation: " + entry["relative"])
-            data = (self.directory / f"new-{entry['index']}").read_bytes() if entry["new_sha256"] is not None else None
+            data = self._staged_blob("new", entry["index"]) if entry["new_sha256"] is not None else None
             if data is not None and digest(data) != entry["new_sha256"]:
                 raise ValueError("Staged update checksum mismatch")
             payloads[entry["index"]] = data
@@ -158,7 +175,7 @@ class Update:
             if current not in (entry["old_sha256"], entry["new_sha256"]):
                 raise ValueError("Rollback conflicts with later edits: " + entry["relative"])
             if entry["old_sha256"] is not None:
-                data = (self.directory / f"old-{entry['index']}").read_bytes()
+                data = self._staged_blob("old", entry["index"])
                 if digest(data) != entry["old_sha256"]:
                     raise ValueError("Rollback backup checksum mismatch")
                 backups[entry["index"]] = data
@@ -228,9 +245,12 @@ def main():
     parser.add_argument("--appearance", type=Path, help="Verified new appearance preference JSON")
     parser.add_argument("--reload", action="store_true")
     args = parser.parse_args()
-    state = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "selandia-niri/appearance.json"
+    state = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state")) / "selandia-niri/appearance.json"
     if args.action == "rollback":
-        saved = json.loads((args.journal / "journal.json").read_text())
+        journal_file = args.journal / "journal.json"
+        if journal_file.is_symlink() or not journal_file.is_file():
+            raise ValueError("Update journal must be a regular file")
+        saved = json.loads(journal_file.read_text(encoding="utf-8"))
         state = state if saved.get("state_path") else None
     update = Update(args.target, args.journal, state_path=state if args.appearance or args.action == "rollback" else None)
     activate = (lambda: reload_desktop(args.target)) if args.reload else (lambda: None)
