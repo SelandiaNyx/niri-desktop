@@ -39,6 +39,7 @@ GLOBAL_CONFLICT_VARS: tuple[str, ...] = (
 )
 
 MANGOHUD_MANAGED_PREFIX = "# Managed by Selandia Control Center"
+_WAYDROID_RUNNING_RE = re.compile(r"^\s*Session:\s*RUNNING\b", re.MULTILINE)
 
 OFFICIAL_LAUNCH_TEMPLATES: tuple[dict[str, str], ...] = (
     {
@@ -252,7 +253,7 @@ def clean_legacy_global_overrides(*, touch_systemd: bool = True) -> dict:
 
     stripped_mangohud = False
     mh_path = mangohud_conf_path()
-    if mh_path.is_file() and _mangohud_has_timing_overrides(mh_path):
+    if not mh_path.is_symlink() and mh_path.is_file() and _mangohud_has_timing_overrides(mh_path):
         try:
             text = mh_path.read_text(encoding="utf-8", errors="replace")
             if MANGOHUD_MANAGED_PREFIX in text:
@@ -262,8 +263,8 @@ def clean_legacy_global_overrides(*, touch_systemd: bool = True) -> dict:
                 ]
                 _atomic_write(mh_path, "\n".join(kept).rstrip() + "\n")
                 stripped_mangohud = True
-        except OSError:
-            pass
+        except OSError as err:
+            errors.append(f"{mh_path}: {err}")
 
     return {
         "removed_files": removed_files,
@@ -319,7 +320,7 @@ def set_waydroid_multiwindow(enabled: bool) -> tuple[bool, str]:
     try:
         res = subprocess.run(
             ["waydroid", "prop", "set", "persist.waydroid.multi_windows", val],
-            capture_output=True, text=True, timeout=6,
+            capture_output=True, text=True, env=io_utils.c_utf8_env(), timeout=6,
         )
         if res.returncode == 0:
             return True, f"persist.waydroid.multi_windows={val}"
@@ -357,13 +358,13 @@ def read_waydroid_multiwindow() -> bool:
     try:
         st = subprocess.run(
             ["waydroid", "status"],
-            capture_output=True, text=True, timeout=3,
+            capture_output=True, text=True, env=io_utils.c_utf8_env(), timeout=3,
         )
-        if st.returncode != 0 or not re.search(r"^\s*Session:\s*RUNNING\b", st.stdout, re.M):
+        if st.returncode != 0 or not _WAYDROID_RUNNING_RE.search(st.stdout):
             return False
         res = subprocess.run(
             ["waydroid", "prop", "get", "persist.waydroid.multi_windows"],
-            capture_output=True, text=True, timeout=4,
+            capture_output=True, text=True, env=io_utils.c_utf8_env(), timeout=4,
         )
         return res.returncode == 0 and res.stdout.strip().lower() == "true"
     except (OSError, subprocess.SubprocessError):

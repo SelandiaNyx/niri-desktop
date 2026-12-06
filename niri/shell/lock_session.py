@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 
+import _sys_common
 import io_utils
 from i18n import tr
 
@@ -37,21 +38,27 @@ ENVIRONMENT_KEYS = ("XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE",
 
 def display_identity(environment=None):
     environment = os.environ if environment is None else environment
-    runtime = Path(environment["XDG_RUNTIME_DIR"])
+    raw_runtime = environment.get("XDG_RUNTIME_DIR")
     display = environment.get("WAYLAND_DISPLAY")
-    if not runtime.is_absolute() or not display:
+    if (
+        not raw_runtime or not display
+        or "\x00" in str(raw_runtime) or "\x00" in str(display)
+        or not Path(raw_runtime).is_absolute()
+    ):
         raise RuntimeError(tr("A Wayland session is required for locking.", "锁屏需要有效的 Wayland 会话。"))
-    return str((runtime / display).resolve())
+    return str((Path(raw_runtime) / display).resolve())
 
 
 def process_identity(pid):
     """PID alone is not identity: include process start time and display socket."""
+    if type(pid) is not int or pid <= 0:
+        return None
     try:
         proc = Path("/proc") / str(pid)
         if proc.stat().st_uid != os.getuid() or proc.joinpath("comm").read_text().strip() != "swaylock":
             return None
         fields = proc.joinpath("stat").read_text().rsplit(")", 1)[1].split()
-        if fields[0] == "Z":
+        if fields[0] in ("Z", "X", "x"):
             return None
         environment = dict(
             item.split("=", 1)
@@ -59,7 +66,7 @@ def process_identity(pid):
             if "=" in item
         )
         return {"pid": pid, "start": fields[19], "display": display_identity(environment)}
-    except (OSError, ValueError, KeyError, IndexError, UnicodeError):
+    except (OSError, ValueError, KeyError, IndexError, UnicodeError, RuntimeError):
         return None
 
 
@@ -197,16 +204,7 @@ def systemd_launcher(unit_template):
 
 
 def _trim_lock_log(log_path: Path) -> None:
-    try:
-        info = log_path.lstat()
-        if not info.st_size > MAX_LOCK_LOG_BYTES:
-            return
-        if log_path.is_symlink() or not log_path.is_file():
-            return
-        data = log_path.read_bytes()[-(MAX_LOCK_LOG_BYTES // 2):]
-        _atomic_write(log_path, data.decode("utf-8", errors="replace"))
-    except OSError:
-        pass
+    _sys_common.trim_log_tail(log_path, MAX_LOCK_LOG_BYTES, atomic=True)
 
 
 def direct_launcher(runtime, note=None):
@@ -217,8 +215,9 @@ def direct_launcher(runtime, note=None):
         prefix = Path(runtime) / ("selandia-lock-" + key)
         log_path = prefix.with_suffix(".log")
         _trim_lock_log(log_path)
-        descriptor = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(descriptor, "a") as log:
+        with _sys_common.open_fd_text(
+            log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600, "a",
+        ) as log:
             log.write((note or tr(
                 "No user systemd manager was reachable; the locker runs in this process's session instead of an isolated unit.\n",
                 "无法连接用户 systemd 管理器；锁屏进程运行在当前进程会话中，未使用独立单元。\n")))
@@ -242,7 +241,8 @@ def direct_launcher(runtime, note=None):
                 except subprocess.TimeoutExpired:
                     try:
                         os.killpg(process.pid, signal.SIGKILL)
-                    except OSError:
+                        process.wait(timeout=1.5)
+                    except (OSError, subprocess.TimeoutExpired):
                         pass
         probe.cancel = cancel
         return probe
@@ -267,7 +267,8 @@ def _wipe_clipboard_on_lock(source_env) -> None:
         import frontend_state
         if not frontend_state.get("capture.clip_wipe_on_lock", False):
             return
-    except Exception:
+    except (ImportError, OSError, ValueError, RuntimeError) as err:
+        _sys_common.debug_log(__name__, "read clip_wipe_on_lock", err)
         return
     env = dict(source_env)
     try:

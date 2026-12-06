@@ -1,6 +1,7 @@
 """Pure BlueZ D-Bus backend (zero bluetoothctl dependency): scan, pair, connect, battery."""
 from __future__ import annotations
 
+import math
 import re
 
 import gi
@@ -20,6 +21,26 @@ def _validate_bluez_path(path: str) -> str:
 
 def _bus():
     return Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+
+def _safe_rssi_sort(value: object) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        num = float(value)
+        if math.isfinite(num):
+            return -num
+    return 999.0
+
+
+def _safe_battery_pct(batt: dict) -> int | None:
+    if "Percentage" not in batt:
+        return None
+    raw = batt["Percentage"]
+    if isinstance(raw, bool):
+        return None
+    try:
+        return max(0, min(100, int(raw)))
+    except (TypeError, ValueError):
+        return None
 
 
 def _call(path: str, interface: str, method: str, params=None, *, timeout_ms: int = 12000):
@@ -80,7 +101,7 @@ def read_state() -> dict:
                 "connected": bool(dev.get("Connected", False)),
                 "trusted": bool(dev.get("Trusted", False)),
                 "rssi": dev.get("RSSI"),
-                "battery": int(batt["Percentage"]) if "Percentage" in batt else None,
+                "battery": _safe_battery_pct(batt),
             })
 
     adapters.sort(key=lambda a: (not a["powered"], a["path"]))
@@ -90,7 +111,7 @@ def read_state() -> dict:
     devices.sort(key=lambda d: (
         not d["connected"],
         not d["paired"],
-        -(float(d["rssi"]) if isinstance(d["rssi"], (int, float)) and not isinstance(d["rssi"], bool) else -999.0),
+        _safe_rssi_sort(d["rssi"]),
         d["name"].casefold(),
     ))
     return {"available": primary is not None, "error": "", "adapter": primary, "devices": devices}

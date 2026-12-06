@@ -1,4 +1,6 @@
 """Undo records for autostart entries and persistent component masks we change."""
+from __future__ import annotations
+
 import base64
 from contextlib import contextmanager
 import json
@@ -49,32 +51,33 @@ def read_value(path):
             "mode": stat.S_IMODE(path.stat().st_mode)}
 
 
-def write_value(path, value):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, name = tempfile.mkstemp(prefix=".selandia-session-", dir=path.parent)
-    try:
-        if value is not None and "bytes" in value:
-            with os.fdopen(descriptor, "wb") as stream:
-                os.fchmod(stream.fileno(), value["mode"])
-                stream.write(base64.b64decode(value["bytes"], validate=True))
-                stream.flush()
-                os.fsync(stream.fileno())
-        else:
-            os.close(descriptor)
-            Path(name).unlink()
-            if value is not None:
-                Path(name).symlink_to(value["link"])
-        if value is None:
-            path.unlink(missing_ok=True)
-        else:
-            os.replace(name, path)
-        descriptor = os.open(path.parent, os.O_DIRECTORY)
+def write_value(path: Path, value: dict | None) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if value is None:
+        target.unlink(missing_ok=True)
+        io_utils.fsync_directory(target.parent)
+        return
+    if "bytes" in value:
+        raw = base64.b64decode(value["bytes"], validate=True)
+        staging = io_utils.stage_bytes(target, raw, value["mode"])
         try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+            os.replace(staging, target)
+        except BaseException:
+            staging.unlink(missing_ok=True)
+            raise
+        io_utils.fsync_directory(target.parent)
+        return
+    descriptor, name = tempfile.mkstemp(prefix=".selandia-session-", dir=target.parent)
+    tmp_path = Path(name)
+    try:
+        os.close(descriptor)
+        tmp_path.unlink(missing_ok=True)
+        tmp_path.symlink_to(value["link"])
+        os.replace(tmp_path, target)
+        io_utils.fsync_directory(target.parent)
     finally:
-        Path(name).unlink(missing_ok=True)
+        tmp_path.unlink(missing_ok=True)
 
 
 def load(home, state_path=None):
@@ -105,7 +108,7 @@ def load(home, state_path=None):
                 if not isinstance(value, dict):
                     raise RuntimeError("Invalid saved session file")
                 if set(value) == {"link"}:
-                    if not isinstance(value["link"], str):
+                    if not isinstance(value["link"], str) or not value["link"] or "\x00" in value["link"]:
                         raise RuntimeError("Invalid saved symbolic link")
                 elif set(value) == {"bytes", "mode"}:
                     if not isinstance(value["bytes"], str):

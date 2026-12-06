@@ -10,11 +10,14 @@ and ``./control.sh uninstall`` restores everything cleanly.
 """
 from __future__ import annotations
 
-import os
+import base64
 from pathlib import Path
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_SHELL_DIR = str(Path(__file__).resolve().parent)
+if _SHELL_DIR not in sys.path:
+    sys.path.insert(0, _SHELL_DIR)
+import io_utils
 import session_settings
 
 REDUNDANT_AUTOSTART = {
@@ -38,33 +41,33 @@ REDUNDANT_AUTOSTART = {
 
 
 def config_home() -> Path:
-    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")).absolute()
+    return io_utils.xdg_config_home()
 
 
 def ensure(*, home: Path | None = None, state_path: Path | None = None) -> list[str]:
     """Install Niri-only autostart shadows for redundant tray applets."""
     root = Path(home or config_home()).absolute()
-    desired = {}
-    to_write: dict[Path, bytes] = {}
+    desired: dict[str, dict[str, object]] = {}
+    to_write: dict[Path, dict[str, object]] = {}
     for filename, content in REDUNDANT_AUTOSTART.items():
         rel = f"autostart/{filename}"
         target = root / rel
         payload = content.encode("utf-8")
         # Never overwrite an unrelated pre-existing custom user override.
-        if target.exists() and not target.is_symlink():
+        if target.is_symlink():
+            continue
+        if target.exists():
             try:
-                existing = target.read_text(errors="ignore")
+                existing = target.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
             if "X-Selandia-Niri-Managed=true" not in existing:
                 continue
             if existing == content:
                 continue
-        elif target.is_symlink():
-            continue
-        import base64
-        desired[rel] = {"bytes": base64.b64encode(payload).decode(), "mode": 0o644}
-        to_write[target] = payload
+        record = {"bytes": base64.b64encode(payload).decode(), "mode": 0o644}
+        desired[rel] = record
+        to_write[target] = record
 
     if not desired:
         return []
@@ -72,11 +75,8 @@ def ensure(*, home: Path | None = None, state_path: Path | None = None) -> list[
     written: list[str] = []
     try:
         with session_settings.record_changes(root, desired, state_path=state_path):
-            for target, payload in to_write.items():
-                session_settings.write_value(
-                    target,
-                    {"bytes": __import__("base64").b64encode(payload).decode(), "mode": 0o644},
-                )
+            for target, record in to_write.items():
+                session_settings.write_value(target, record)
                 written.append(target.name)
     except RuntimeError:
         # Respect user edits if session_settings detects manual modification.

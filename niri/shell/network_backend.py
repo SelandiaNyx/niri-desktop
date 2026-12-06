@@ -9,10 +9,13 @@ import shutil
 import subprocess
 import tempfile
 
+import _sys_common
 from i18n import tr
 import io_utils
 
 _PROFILE_UUID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
+_IFNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+_SECRET_KEY_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def _env() -> dict[str, str]:
@@ -79,7 +82,8 @@ def _read_bluetooth_adapter() -> dict | None:
         import bluetooth_backend
         st = bluetooth_backend.read_state()
         return st.get("adapter") if isinstance(st, dict) else None
-    except Exception:
+    except Exception as err:
+        _sys_common.debug_log(__name__, "read bluetooth adapter", err)
         return None
 
 
@@ -95,8 +99,8 @@ def _set_bluetooth_power(powered: bool) -> bool:
             import bluetooth_backend
             bluetooth_backend.set_power(adapter["path"], powered)
             return True
-        except Exception:
-            pass
+        except Exception as err:
+            _sys_common.debug_log(__name__, "set bluetooth adapter power via D-Bus", err)
     if shutil.which("rfkill"):
         try:
             res = subprocess.run(
@@ -129,6 +133,11 @@ def read_airplane_mode(*, wifi_state: str | None = None) -> bool:
 def set_airplane_mode(enabled: bool) -> dict:
     """Enable or disable independent Airplane Mode with pre-state radio restore."""
     enabled = bool(enabled)
+    with io_utils.reentrant_file_lock(airplane_state_path().with_suffix(".lock"), mode=0o600, timeout=10.0):
+        return _set_airplane_mode_locked(enabled)
+
+
+def _set_airplane_mode_locked(enabled: bool) -> dict:
     current = load_airplane_state()
     if enabled:
         if current["enabled"]:
@@ -207,24 +216,7 @@ def _run(argv: list[str], *, timeout: int = 12, check: bool = True) -> str:
 
 def _split_terse(line: str, expected: int) -> list[str]:
     """Split nmcli --terse escaped colon-separated fields."""
-    fields: list[str] = []
-    buf: list[str] = []
-    escaped = False
-    for ch in line:
-        if escaped:
-            buf.append(ch)
-            escaped = False
-        elif ch == "\\":
-            escaped = True
-        elif ch == ":":
-            fields.append("".join(buf))
-            buf = []
-        else:
-            buf.append(ch)
-    fields.append("".join(buf))
-    while len(fields) < expected:
-        fields.append("")
-    return fields[:expected]
+    return _sys_common.split_nmcli_terse(line, expected)
 
 
 def read_state(*, rescan: bool = False) -> dict:
@@ -293,7 +285,7 @@ def read_state(*, rescan: bool = False) -> dict:
             elif k.startswith("IP4.DNS"):
                 bucket["dns"].append(v)
             elif k == "GENERAL.HWADDR":
-                bucket["mac"] = v
+                bucket["mac"] = v.replace("\\:", ":")
 
     active_devs = []
     for dev, dtype, conn in connected_meta:
@@ -350,17 +342,31 @@ def _secret_temp_dir() -> str | None:
 
 def _run_with_passwd_file(argv: list[str], secret_key: str, secret_value: str, *, timeout: int = 25) -> str:
     """Pass Wi-Fi/hotspot secrets to nmcli via a 0600 file instead of /proc/cmdline."""
+    if not isinstance(secret_key, str) or not _SECRET_KEY_RE.fullmatch(secret_key):
+        raise ValueError(tr("Invalid network secret key", "无效的网络密钥字段名"))
     if any(ch in secret_value for ch in ("\n", "\r", "\0")):
         raise ValueError(tr("Password cannot contain newline or null characters", "密码不能包含换行符或空字符"))
     fd, path = tempfile.mkstemp(prefix=".nmcli-secret-", dir=_secret_temp_dir())
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
             fh.write(f"{secret_key}:{secret_value}\n")
             fh.flush()
             os.fsync(fh.fileno())
-        return _run([*argv, "passwd-file", path], timeout=timeout)
+        try:
+            return _run([*argv, "passwd-file", path], timeout=timeout)
+        except RuntimeError as err:
+            redacted = _sys_common.redact_secret(str(err), secret_value)
+            if redacted != str(err):
+                raise RuntimeError(redacted) from None
+            raise
     finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             with open(path, "r+b") as fh:
                 size = fh.seek(0, os.SEEK_END)
@@ -515,7 +521,7 @@ def toggle_hotspot(enabled: bool, ssid: str = "Selandia-Hotspot", password: str 
         wifi_dev = _first_wifi_device()
         _run(["connection", "delete", "id", "Hotspot"], timeout=8, check=False)
         add_argv = ["connection", "add", "type", "wifi"]
-        if wifi_dev:
+        if wifi_dev and _IFNAME_RE.fullmatch(wifi_dev):
             add_argv.extend(["ifname", wifi_dev])
         add_argv.extend([
             "con-name", "Hotspot", "autoconnect", "no", "ssid", clean_ssid,

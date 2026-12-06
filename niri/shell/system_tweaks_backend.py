@@ -7,6 +7,7 @@ or strictly allow-listed Polkit helper) — zero unwired no-op stubs.
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -14,34 +15,23 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
+import _sys_common
+import _sys_tweaks_formats as _fmt
 from i18n import tr
+import io_utils
 
 BASE = Path(__file__).resolve().parent.parent
+_SCX_NAME_RE = re.compile(r"scx_[a-z0-9_]+")
 
 
 def _xdg_config() -> Path:
-    return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    return io_utils.xdg_config_home()
 
 
 def _atomic_write(path: Path, text: str, *, mode: int | None = None) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if mode is None:
-        try:
-            mode = path.stat().st_mode & 0o777
-        except OSError:
-            mode = 0o644
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            os.fchmod(fh.fileno(), mode)
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+    io_utils.atomic_write_text(path, text, mode=mode, fsync_dir=True, reject_symlink=True)
 
 
 def _validate_and_reload_niri(target_path: Path, new_text: str, *, base: Path | None = None) -> tuple[bool, str]:
@@ -106,7 +96,8 @@ def color_pick(fmt: str | None = None) -> tuple[bool, str]:
         try:
             import frontend_state
             fmt = str(frontend_state.get("capture.picker_format", "hex"))
-        except Exception:
+        except (ImportError, OSError, ValueError, RuntimeError) as err:
+            _sys_common.debug_log(__name__, "read picker_format preference", err)
             fmt = "hex"
     try:
         res = subprocess.run(["niri", "msg", "--json", "pick-color"],
@@ -117,27 +108,7 @@ def color_pick(fmt: str | None = None) -> tuple[bool, str]:
         rgb = data.get("rgb") or data.get("PickedColor", {}).get("rgb")
         if not isinstance(rgb, list) or len(rgb) < 3:
             return False, tr("No color picked", "未读取到颜色值")
-        r, g, b = (max(0, min(255, round(float(c) * 255))) for c in rgb[:3])
-        if fmt == "rgb":
-            out = f"rgb({r}, {g}, {b})"
-        elif fmt == "hsl":
-            rf, gf, bf = r / 255.0, g / 255.0, b / 255.0
-            mx, mn = max(rf, gf, bf), min(rf, gf, bf)
-            l = (mx + mn) / 2.0
-            if mx == mn:
-                h = s = 0.0
-            else:
-                d = mx - mn
-                s = d / (2.0 - mx - mn) if l > 0.5 else d / (mx + mn)
-                if mx == rf:
-                    h = ((gf - bf) / d + (6 if gf < bf else 0)) / 6.0
-                elif mx == gf:
-                    h = ((bf - rf) / d + 2) / 6.0
-                else:
-                    h = ((rf - gf) / d + 4) / 6.0
-            out = f"hsl({round(h * 360)}, {round(s * 100)}%, {round(l * 100)}%)"
-        else:
-            out = f"#{r:02X}{g:02X}{b:02X}"
+        out = _fmt.format_rgb_color(rgb, fmt)
         if shutil.which("wl-copy"):
             subprocess.run(["wl-copy"], input=out, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
         if shutil.which("notify-send"):
@@ -158,7 +129,8 @@ def ocr_clipboard(lang: str | None = None) -> tuple[bool, str]:
         try:
             import frontend_state
             lang = str(frontend_state.get("capture.ocr_lang", "chi_sim+eng"))
-        except Exception:
+        except (ImportError, OSError, ValueError, RuntimeError) as err:
+            _sys_common.debug_log(__name__, "read ocr_lang preference", err)
             lang = "chi_sim+eng"
     # Verify installed tesseract language packs and gracefully fall back to eng if chi_sim missing.
     try:
@@ -219,11 +191,14 @@ def set_clip_store_images(enabled: bool) -> tuple[bool, str]:
     if not shutil.which("systemctl"):
         return False, tr("systemctl unavailable", "systemctl 不可用")
     unit = "selandia-niri@clipboard-image.service"
-    if enabled:
-        subprocess.run(["systemctl", "--user", "unmask", unit], capture_output=True, text=True, timeout=6, check=False)
-        res = subprocess.run(["systemctl", "--user", "start", unit], capture_output=True, text=True, timeout=6)
-    else:
-        res = subprocess.run(["systemctl", "--user", "mask", "--now", unit], capture_output=True, text=True, timeout=6)
+    try:
+        if enabled:
+            subprocess.run(["systemctl", "--user", "unmask", unit], capture_output=True, text=True, timeout=6, check=False)
+            res = subprocess.run(["systemctl", "--user", "start", unit], capture_output=True, text=True, timeout=6)
+        else:
+            res = subprocess.run(["systemctl", "--user", "mask", "--now", unit], capture_output=True, text=True, timeout=6)
+    except (OSError, subprocess.SubprocessError) as err:
+        return False, str(err)
     if res.returncode != 0:
         return False, (res.stderr or res.stdout).strip()[:180] or tr("Service update failed", "服务切换失败")
     return True, tr("Image clipboard watcher active" if enabled else "Image clipboard watcher paused",
@@ -233,16 +208,9 @@ def set_clip_store_images(enabled: bool) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 # 2. PipeWire Audio & EasyEffects DSP
 # ---------------------------------------------------------------------------
-_PIPEWIRE_ALLOWED_RATES = ("44100", "48000", "88200", "96000", "176400", "192000")
-_PIPEWIRE_ALLOWED_QUANTUMS = ("64", "128", "256", "512", "1024")
-
-
-def _pipewire_quantum_bounds(rate_int: int, quant_int: int) -> tuple[int, int]:
-    """Scale min/max quantum safely with sample rate per ``pipewire.conf(5)``."""
-    scale = max(1, round(rate_int / 48000))
-    min_q = min(quant_int, 64 * scale)
-    max_q = max(quant_int, 2048 * scale)
-    return min_q, max_q
+_PIPEWIRE_ALLOWED_RATES = _fmt.PIPEWIRE_ALLOWED_RATES
+_PIPEWIRE_ALLOWED_QUANTUMS = _fmt.PIPEWIRE_ALLOWED_QUANTUMS
+_pipewire_quantum_bounds = _fmt.pipewire_quantum_bounds
 
 
 def easyeffects_unit_path() -> Path:
@@ -287,30 +255,11 @@ def apply_pipewire_settings(samplerate: str | None = None, quantum: str | None =
     rate_int = int(rate)
     quant_int = int(quant)
     min_quant, max_quant = _pipewire_quantum_bounds(rate_int, quant_int)
-    allowed_rates_str = " ".join(_PIPEWIRE_ALLOWED_RATES)
-
-    conf_text = (
-        "# Managed by Selandia Control Center\n"
-        "context.properties = {\n"
-        f"    default.clock.rate          = {rate}\n"
-        f"    default.clock.allowed-rates = [ {allowed_rates_str} ]\n"
-        f"    default.clock.quantum       = {quant}\n"
-        f"    default.clock.min-quantum   = {min_quant}\n"
-        f"    default.clock.max-quantum   = {max_quant}\n"
-        "}\n"
-    )
-    _atomic_write(conf_path, conf_text)
+    _atomic_write(conf_path, _fmt.render_pipewire_conf(rate, quant, min_quant, max_quant))
 
     pulse_conf_path = _xdg_config() / "pipewire/pipewire-pulse.conf.d/90-selandia-pulse.conf"
     if quant_int < 256:
-        pulse_text = (
-            "# Managed by Selandia Control Center\n"
-            "pulse.properties = {\n"
-            f"    pulse.min.req     = {quant}/{rate}\n"
-            f"    pulse.min.quantum = {quant}/{rate}\n"
-            "}\n"
-        )
-        _atomic_write(pulse_conf_path, pulse_text)
+        _atomic_write(pulse_conf_path, _fmt.render_pulse_conf(rate, quant))
     else:
         pulse_conf_path.unlink(missing_ok=True)
 
@@ -357,8 +306,8 @@ def persist_pipewire_runtime(*, force: bool = False) -> tuple[bool, str]:
                     "Temporary gaming/performance low-latency quantum override is active; switch back to Balanced mode before persisting PipeWire defaults.",
                     "当前处于游戏或高性能临时低延迟量子覆盖状态，请切回平衡模式后再持久化 PipeWire 默认参数。",
                 )
-        except Exception:
-            pass
+        except (ImportError, OSError, ValueError, RuntimeError) as err:
+            _sys_common.debug_log(__name__, "check performance quantum override", err)
 
     import live_probe
     probed = live_probe.probe_live_values(("sound.pw_samplerate", "sound.pw_quantum"), mirror=True)
@@ -380,79 +329,68 @@ def set_easyeffects_enabled(enabled: bool) -> tuple[bool, str]:
     if enabled:
         if not ee_bin or any(ch in ee_bin for ch in ("\n", "\r", "\x00")):
             return False, tr("easyeffects is not installed", "未安装 easyeffects")
-        quoted_ee = '"' + ee_bin.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
         unit_path = easyeffects_unit_path()
-        unit_text = (
-            "# Managed by Selandia Control Center\n"
-            "[Unit]\n"
-            "Description=EasyEffects Audio DSP Service\n"
-            "PartOf=graphical-session.target\n"
-            "After=pipewire.service pipewire-pulse.service wireplumber.service graphical-session.target\n"
-            "Wants=pipewire.service pipewire-pulse.service\n"
-            "\n"
-            "[Service]\n"
-            "Type=simple\n"
-            f"ExecStart={quoted_ee} --service-mode\n"
-            f"ExecStop={quoted_ee} -q\n"
-            "Restart=on-failure\n"
-            "RestartSec=2\n"
-            "\n"
-            "[Install]\n"
-            "WantedBy=graphical-session.target\n"
-        )
+        unit_text = _fmt.render_easyeffects_unit(ee_bin)
         if not unit_path.is_file() or unit_path.read_text(encoding="utf-8", errors="replace") != unit_text:
             _atomic_write(unit_path, unit_text)
-        if shutil.which("systemctl"):
-            subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, text=True, timeout=6, check=False)
-            res = subprocess.run(
-                ["systemctl", "--user", "enable", "--now", "easyeffects.service"],
-                capture_output=True, text=True, timeout=8, check=False,
-            )
-            if res.returncode != 0:
-                detail = (res.stderr or res.stdout).strip()[:180]
-                return False, detail or tr("Failed to enable easyeffects.service", "启用 easyeffects.service 失败")
-        else:
-            subprocess.Popen(
-                [ee_bin, "--service-mode"],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL, start_new_session=True,
-            )
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline:
-                if shutil.which("pgrep") and subprocess.run(
-                    ["pgrep", "-u", uid_str, "-x", "easyeffects"], capture_output=True, timeout=1
-                ).returncode == 0:
-                    break
-                time.sleep(0.1)
+        try:
+            if shutil.which("systemctl"):
+                subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, text=True, timeout=6, check=False)
+                res = subprocess.run(
+                    ["systemctl", "--user", "enable", "--now", "easyeffects.service"],
+                    capture_output=True, text=True, timeout=8, check=False,
+                )
+                if res.returncode != 0:
+                    detail = (res.stderr or res.stdout).strip()[:180]
+                    return False, detail or tr("Failed to enable easyeffects.service", "启用 easyeffects.service 失败")
+            else:
+                proc = subprocess.Popen(
+                    [ee_bin, "--service-mode"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, start_new_session=True,
+                )
+                threading.Thread(target=proc.wait, name="easyeffects-reaper", daemon=True).start()
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if shutil.which("pgrep") and subprocess.run(
+                        ["pgrep", "-u", uid_str, "-x", "easyeffects"], capture_output=True, timeout=1
+                    ).returncode == 0:
+                        break
+                    time.sleep(0.1)
+        except (OSError, subprocess.SubprocessError) as err:
+            return False, str(err)
         return True, tr("EasyEffects DSP service enabled and started", "EasyEffects 后台音频服务已启用并启动")
 
-    if shutil.which("systemctl"):
-        subprocess.run(
-            ["systemctl", "--user", "disable", "--now", "easyeffects.service"],
-            capture_output=True, text=True, timeout=8, check=False,
-        )
-    if ee_bin:
-        subprocess.run([ee_bin, "-q"], capture_output=True, text=True, timeout=4, check=False)
-    # Wait gracefully for EasyEffects to flush presets & exit before falling back to user-scoped pkill.
-    still_running = False
-    if shutil.which("pgrep"):
-        deadline = time.monotonic() + 2.0
-        while True:
-            still_running = subprocess.run(
-                ["pgrep", "-u", uid_str, "-x", "easyeffects"], capture_output=True, timeout=1
-            ).returncode == 0
-            if not still_running or time.monotonic() >= deadline:
-                break
-            time.sleep(0.1)
-    if still_running and shutil.which("pkill"):
-        subprocess.run(["pkill", "-u", uid_str, "-x", "easyeffects"], capture_output=True, text=True, timeout=3, check=False)
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline:
-            if not shutil.which("pgrep") or subprocess.run(
-                ["pgrep", "-u", uid_str, "-x", "easyeffects"], capture_output=True, timeout=1
-            ).returncode != 0:
-                break
-            time.sleep(0.1)
+    try:
+        if shutil.which("systemctl"):
+            subprocess.run(
+                ["systemctl", "--user", "disable", "--now", "easyeffects.service"],
+                capture_output=True, text=True, timeout=8, check=False,
+            )
+        if ee_bin:
+            subprocess.run([ee_bin, "-q"], capture_output=True, text=True, timeout=4, check=False)
+        # Wait gracefully for EasyEffects to flush presets & exit before falling back to user-scoped pkill.
+        still_running = False
+        if shutil.which("pgrep"):
+            deadline = time.monotonic() + 2.0
+            while True:
+                still_running = subprocess.run(
+                    ["pgrep", "-u", uid_str, "-x", "easyeffects"], capture_output=True, timeout=1
+                ).returncode == 0
+                if not still_running or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.1)
+        if still_running and shutil.which("pkill"):
+            subprocess.run(["pkill", "-u", uid_str, "-x", "easyeffects"], capture_output=True, text=True, timeout=3, check=False)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                if not shutil.which("pgrep") or subprocess.run(
+                    ["pgrep", "-u", uid_str, "-x", "easyeffects"], capture_output=True, timeout=1
+                ).returncode != 0:
+                    break
+                time.sleep(0.1)
+    except (OSError, subprocess.SubprocessError) as err:
+        return False, str(err)
     return True, tr("EasyEffects DSP service stopped and disabled", "EasyEffects 后台音频服务已停止并禁用")
 
 
@@ -472,7 +410,8 @@ def set_ddc_contrast(value: int) -> tuple[bool, str]:
         if buses:
             bus = buses[0]
         lock_cm = brightness.ddc_lock()
-    except Exception:
+    except (ImportError, OSError, RuntimeError, ValueError) as err:
+        _sys_common.debug_log(__name__, "discover DDC buses", err)
         bus = None
         lock_cm = None
 
@@ -482,8 +421,8 @@ def set_ddc_contrast(value: int) -> tuple[bool, str]:
         max_vcp = live_probe.ddc_contrast_maximum(bus)
         if max_vcp and max_vcp != 100:
             raw_val = max(0, min(max_vcp, round(val * max_vcp / 100)))
-    except Exception:
-        pass
+    except (ImportError, OSError, RuntimeError, ValueError) as err:
+        _sys_common.debug_log(__name__, "read DDC contrast max", err)
 
     cmd = ["ddcutil", "--noconfig", "--terse"]
     if bus is not None:
@@ -499,8 +438,8 @@ def set_ddc_contrast(value: int) -> tuple[bool, str]:
             try:
                 import live_probe
                 live_probe.invalidate_ddc_cache()
-            except Exception:
-                pass
+            except (ImportError, OSError, RuntimeError) as err:
+                _sys_common.debug_log(__name__, "invalidate DDC cache", err)
             return True, tr(f"Monitor contrast set to {val}%", f"显示器硬件对比度已设为 {val}%")
         return False, (res.stderr or res.stdout).strip()[:160] or tr("DDC contrast failed", "DDC 对比度设置失败")
     except (OSError, RuntimeError, subprocess.SubprocessError) as err:
@@ -517,14 +456,28 @@ def set_compositor_tweaks(*, anim_speed: float | None = None, overview_zoom: int
         return False, tr("conf/animations.kdl not found", "未找到 conf/animations.kdl")
     text = target.read_text(encoding="utf-8")
     if anim_speed is not None:
-        speed = max(0.5, min(2.0, float(anim_speed)))
+        if isinstance(anim_speed, bool):
+            return False, tr("Invalid animation speed", "无效的动画速度")
+        try:
+            raw_speed = float(anim_speed)
+        except (TypeError, ValueError):
+            return False, tr("Invalid animation speed", "无效的动画速度")
+        if not math.isfinite(raw_speed):
+            return False, tr("Invalid animation speed", "无效的动画速度")
+        speed = max(0.5, min(2.0, raw_speed))
         slowdown = round(1.0 / speed, 2)
         if re.search(r"^\s*slowdown\s+[0-9.]+", text, re.MULTILINE):
             text = re.sub(r"^\s*slowdown\s+[0-9.]+", f"    slowdown {slowdown}", text, count=1, flags=re.MULTILINE)
         else:
             text = re.sub(r"(animations\s*\{)", f"\\1\n    slowdown {slowdown}", text, count=1)
     if overview_zoom is not None:
-        zoom = round(max(0.35, min(0.80, int(overview_zoom) / 100.0)), 2)
+        if isinstance(overview_zoom, bool):
+            return False, tr("Invalid overview zoom", "无效的概览缩放值")
+        try:
+            raw_zoom = int(overview_zoom)
+        except (TypeError, ValueError):
+            return False, tr("Invalid overview zoom", "无效的概览缩放值")
+        zoom = round(max(0.35, min(0.80, raw_zoom / 100.0)), 2)
         if re.search(r"^\s*zoom\s+[0-9.]+", text, re.MULTILINE):
             text = re.sub(r"^\s*zoom\s+[0-9.]+", f"    zoom {zoom}", text, count=1, flags=re.MULTILINE)
     return _validate_and_reload_niri(target, text)
@@ -535,7 +488,12 @@ def set_window_corner_radius(radius: int) -> tuple[bool, str]:
     target = BASE / "conf/windows.kdl"
     if not target.is_file():
         return False, tr("conf/windows.kdl not found", "未找到 conf/windows.kdl")
-    r = max(0, min(32, int(radius)))
+    if isinstance(radius, bool):
+        return False, tr("Invalid window corner radius", "无效的窗口圆角半径")
+    try:
+        r = max(0, min(32, int(radius)))
+    except (TypeError, ValueError):
+        return False, tr("Invalid window corner radius", "无效的窗口圆角半径")
     text = target.read_text(encoding="utf-8")
     updated, count = re.subn(
         r"(\bgeometry-corner-radius\s+)\d+",
@@ -553,8 +511,8 @@ def notify_bar_prefs_changed() -> tuple[bool, str]:
     try:
         import island
         island.send("reload-prefs")
-    except Exception:
-        pass
+    except (ImportError, OSError, RuntimeError, ValueError) as err:
+        _sys_common.debug_log(__name__, "notify island reload-prefs", err)
     return True, tr("Top Bar & Island updated live", "顶栏与灵动岛已实时刷新")
 
 
@@ -654,78 +612,52 @@ def apply_proxy_settings() -> tuple[bool, str]:
     conf_path = _xdg_config() / "environment.d/95-selandia-proxy.conf"
     if mode == "direct" or not http_addr:
         conf_path.unlink(missing_ok=True)
-        if shutil.which("systemctl"):
-            subprocess.run(
-                ["systemctl", "--user", "daemon-reload"],
-                capture_output=True, text=True, timeout=4, check=False,
-            )
-            subprocess.run(
-                ["systemctl", "--user", "unset-environment", *proxy_keys],
-                capture_output=True, text=True, timeout=4, check=False,
-            )
-        if shutil.which("dbus-update-activation-environment"):
-            subprocess.run(
-                ["dbus-update-activation-environment", *[f"{k}=" for k in proxy_keys]],
-                capture_output=True, text=True, timeout=4, check=False,
-            )
+        try:
+            if shutil.which("systemctl"):
+                subprocess.run(
+                    ["systemctl", "--user", "daemon-reload"],
+                    capture_output=True, text=True, timeout=4, check=False,
+                )
+                subprocess.run(
+                    ["systemctl", "--user", "unset-environment", *proxy_keys],
+                    capture_output=True, text=True, timeout=4, check=False,
+                )
+            if shutil.which("dbus-update-activation-environment"):
+                subprocess.run(
+                    ["dbus-update-activation-environment", *[f"{k}=" for k in proxy_keys]],
+                    capture_output=True, text=True, timeout=4, check=False,
+                )
+        except (OSError, subprocess.SubprocessError) as err:
+            _sys_common.debug_log(__name__, "clear session proxy env", err)
         return True, tr("System proxy disabled (Direct)", "已关闭系统代理（全部直连）")
 
-    for field in (http_addr, socks_addr, bypass):
-        if (
-            any(ch in field for ch in ("\n", "\r", "\0", "\\", "$", '"', "'", "`"))
-            or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in field)
-        ):
-            return False, tr("Proxy fields contain disallowed whitespace, quotes, or control characters",
-                             "代理地址与白名单不允许包含空白、引号、变量展开符或控制字符")
+    try:
+        pairs, unset_keys, safe_http_display = _fmt.validate_proxy_config(http_addr, socks_addr, bypass)
+    except ValueError as err:
+        return False, str(err)
 
-    import io_utils
-    from urllib.parse import urlsplit
-    http_url = http_addr if "://" in http_addr else f"http://{http_addr}"
-    parsed_http = urlsplit(http_url)
-    if parsed_http.scheme not in ("http", "https", "socks5", "socks5h") or not parsed_http.hostname:
-        return False, tr("Invalid HTTP proxy URL", "HTTP 代理地址格式无效")
-    pairs: dict[str, str] = {
-        "http_proxy": http_url,
-        "https_proxy": http_url,
-        "HTTP_PROXY": http_url,
-        "HTTPS_PROXY": http_url,
-    }
-    unset_keys: list[str] = []
-    if socks_addr:
-        socks_url = socks_addr if "://" in socks_addr else f"socks5h://{socks_addr}"
-        parsed_socks = urlsplit(socks_url)
-        if parsed_socks.scheme not in ("socks5", "socks5h", "socks4", "socks4a", "http", "https") or not parsed_socks.hostname:
-            return False, tr("Invalid SOCKS proxy URL", "SOCKS 代理地址格式无效")
-        pairs["all_proxy"] = socks_url
-        pairs["ALL_PROXY"] = socks_url
-    else:
-        unset_keys.extend(["all_proxy", "ALL_PROXY"])
-    if bypass:
-        pairs["no_proxy"] = bypass
-        pairs["NO_PROXY"] = bypass
-    else:
-        unset_keys.extend(["no_proxy", "NO_PROXY"])
     assignments = [f"{k}={v}" for k, v in pairs.items()]
     lines = ["# Managed by Selandia Control Center"] + assignments
     io_utils.atomic_write_text(conf_path, "\n".join(lines) + "\n", mode=0o600, fsync_dir=True)
-    if shutil.which("systemctl"):
-        if unset_keys:
+    try:
+        if shutil.which("systemctl"):
+            if unset_keys:
+                subprocess.run(
+                    ["systemctl", "--user", "unset-environment", *unset_keys],
+                    capture_output=True, text=True, timeout=4, check=False,
+                )
             subprocess.run(
-                ["systemctl", "--user", "unset-environment", *unset_keys],
+                ["systemctl", "--user", "set-environment", *assignments],
                 capture_output=True, text=True, timeout=4, check=False,
             )
-        subprocess.run(
-            ["systemctl", "--user", "set-environment", *assignments],
-            capture_output=True, text=True, timeout=4, check=False,
-        )
-    if shutil.which("dbus-update-activation-environment"):
-        dbus_args = assignments + [f"{k}=" for k in unset_keys]
-        subprocess.run(
-            ["dbus-update-activation-environment", *dbus_args],
-            capture_output=True, text=True, timeout=4, check=False,
-        )
-    display_host = parsed_http.hostname + (f":{parsed_http.port}" if parsed_http.port else "")
-    safe_http_display = f"{parsed_http.scheme}://{display_host}"
+        if shutil.which("dbus-update-activation-environment"):
+            dbus_args = assignments + [f"{k}=" for k in unset_keys]
+            subprocess.run(
+                ["dbus-update-activation-environment", *dbus_args],
+                capture_output=True, text=True, timeout=4, check=False,
+            )
+    except (OSError, subprocess.SubprocessError) as err:
+        _sys_common.debug_log(__name__, "sync session proxy env", err)
     return True, tr(f"Session proxy active ({safe_http_display})", f"系统代理已生效（{safe_http_display}）")
 
 
@@ -787,10 +719,13 @@ def set_swaync_timeout(seconds: int) -> tuple[bool, str]:
         try:
             import ui_assets
             ui_assets.write(base=BASE)
-        except Exception:
-            pass
+        except (ImportError, OSError, RuntimeError, ValueError) as err:
+            _sys_common.debug_log(__name__, "refresh ui_assets after swaync timeout change", err)
         if shutil.which("swaync-client"):
-            subprocess.run(["swaync-client", "--skip-wait", "-R"], capture_output=True, text=True, timeout=3, check=False)
+            try:
+                subprocess.run(["swaync-client", "--skip-wait", "-R"], capture_output=True, text=True, timeout=3, check=False)
+            except (OSError, subprocess.SubprocessError) as err:
+                _sys_common.debug_log(__name__, "reload swaync after timeout change", err)
         return True, tr(f"Notification auto-dismiss: {sec}s", f"通知自动消失时长已设为 {sec} 秒")
     except (OSError, ValueError) as err:
         return False, str(err)
@@ -799,58 +734,13 @@ def set_swaync_timeout(seconds: int) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 # 8. Icon Theme, Cursor Theme & Lockscreen Options
 # ---------------------------------------------------------------------------
-def _validate_theme_token(value: str, label: str) -> str:
-    if not isinstance(value, str):
-        raise ValueError(f"Invalid {label}")
-    cleaned = value.strip()
-    if (
-        not cleaned
-        or len(cleaned) > 128
-        or any(ch in cleaned for ch in ("\r", "\n", "\x00", "\\", '"', "[", "]", "$", "`"))
-        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned)
-    ):
-        raise ValueError(f"Invalid {label}: contains disallowed characters")
-    return cleaned
+_validate_theme_token = _fmt.validate_theme_token
 
 
 def _set_ini_section_key(path: Path, section: str, key: str, value: str) -> None:
     """Update or insert ``key=value`` inside ``[section]`` preserving all other lines."""
-    for part in (section, key, value):
-        if any(ch in part for ch in ("\r", "\n", "\x00")) or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in part):
-            raise ValueError("INI field contains disallowed control characters")
-    if "[$" in key or "[$" in section:
-        raise ValueError("INI key/section contains disallowed KConfig expansion")
     text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
-    lines = text.splitlines(keepends=True)
-    active = ""
-    seen_section = False
-    inserted = False
-    out: list[str] = []
-    for line in lines:
-        m = re.fullmatch(r"\s*\[(.+)\]\s*", line)
-        if m:
-            if active == section and not inserted:
-                out.append(f"{key}={value}\n")
-                inserted = True
-            active = m.group(1)
-            if active == section:
-                seen_section = True
-            out.append(line)
-            continue
-        if active == section and "=" in line and not line.lstrip().startswith(("#", ";")):
-            if line.split("=", 1)[0].strip() == key:
-                if not inserted:
-                    out.append(f"{key}={value}\n")
-                    inserted = True
-                continue
-        out.append(line)
-    if not inserted:
-        if out and not out[-1].endswith("\n"):
-            out.append("\n")
-        if not seen_section:
-            out.append(f"[{section}]\n")
-        out.append(f"{key}={value}\n")
-    _atomic_write(path, "".join(out))
+    _atomic_write(path, _fmt.render_ini_section_key(text, section, key, value))
 
 
 def set_icon_or_cursor_theme(*, icon_theme: str | None = None, cursor_theme: str | None = None) -> tuple[bool, str]:
@@ -929,8 +819,11 @@ def sync_swaylock_options() -> tuple[bool, str]:
 def set_mic_muted(muted: bool) -> tuple[bool, str]:
     if not shutil.which("wpctl"):
         return False, tr("wireplumber (wpctl) not found", "未安装 wireplumber")
-    res = subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "1" if muted else "0"],
-                         capture_output=True, text=True, timeout=3)
+    try:
+        res = subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "1" if muted else "0"],
+                             capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError) as err:
+        return False, str(err)
     if res.returncode != 0:
         return False, (res.stderr or res.stdout).strip()[:160] or tr("Failed to toggle mic", "切换麦克风失败")
     return True, tr("Microphone blocked" if muted else "Microphone active",
@@ -939,13 +832,16 @@ def set_mic_muted(muted: bool) -> tuple[bool, str]:
 
 def set_user_service(unit: str, enabled: bool) -> tuple[bool, str]:
     import polkit_helper
-    if not isinstance(unit, str) or not polkit_helper._UNIT_RE.fullmatch(unit):
+    if not polkit_helper.is_valid_unit_name(unit):
         return False, tr("Invalid systemd unit name", "无效的 systemd 单元名称")
     if not shutil.which("systemctl"):
         return False, tr("systemctl unavailable", "systemctl 不可用")
     action = "enable" if enabled else "disable"
-    res = subprocess.run(["systemctl", "--user", action, "--now", "--", unit],
-                         capture_output=True, text=True, timeout=8)
+    try:
+        res = subprocess.run(["systemctl", "--user", action, "--now", "--", unit],
+                             capture_output=True, text=True, timeout=8)
+    except (OSError, subprocess.SubprocessError) as err:
+        return False, str(err)
     if res.returncode != 0:
         return False, (res.stderr or res.stdout).strip()[:180] or tr("User service failed", "用户服务操作失败")
     return True, f"{unit}: {'enabled' if enabled else 'disabled'}"
@@ -972,16 +868,7 @@ def get_swappiness_persist() -> bool:
     return _SWAPPINESS_PERSIST
 
 
-def render_sysctl_assignment(orig_text: str, key: str, value: int) -> str:
-    """Replace ``key = ...`` in a sysctl drop-in or append if absent."""
-    pat = re.compile(rf"^\s*-?{re.escape(key)}\s*=.*$", re.MULTILINE)
-    new_line = f"{key} = {int(value)}"
-    if pat.search(orig_text):
-        updated = pat.sub(lambda _m: new_line, orig_text, count=1)
-        return updated.rstrip("\n") + "\n"
-    base_txt = orig_text.rstrip("\n")
-    sep = "\n" if base_txt else ""
-    return f"{base_txt}{sep}{new_line}\n"
+render_sysctl_assignment = _fmt.render_sysctl_assignment
 
 
 def set_swappiness(value: int, *, persist: bool | None = None) -> tuple[bool, str]:
@@ -1101,7 +988,7 @@ def set_scx_scheduler(scheduler: str, *, wait_timeout: float = 6.0) -> tuple[boo
             return False, str(err)
 
     installed = set(live_probe.installed_scx_names())
-    if not isinstance(scheduler, str) or not re.fullmatch(r"scx_[a-z0-9_]+", scheduler):
+    if not isinstance(scheduler, str) or not _SCX_NAME_RE.fullmatch(scheduler):
         return False, tr("Unsupported sched_ext scheduler", "不支持的 sched_ext 调度器")
     if scheduler not in installed:
         return False, tr(f"{scheduler} not installed (install scx-scheds first)", f"未安装 {scheduler}（请先安装 scx-scheds）")

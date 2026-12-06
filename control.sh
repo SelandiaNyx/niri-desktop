@@ -9,7 +9,9 @@ if command -v python3 >/dev/null; then
 import json, os, pathlib
 code = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG", "en_US")
 try:
-    state = pathlib.Path(os.environ.get("XDG_STATE_HOME", str(pathlib.Path.home() / ".local/state"))) / "selandia-niri/language.json"
+    raw_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    state_base = pathlib.Path(raw_state) if raw_state else (pathlib.Path.home() / ".local/state")
+    state = state_base / "selandia-niri/language.json"
     settings = json.loads(state.read_text())
     selected = settings.get("ui_language", "system")
     if selected in ("zh_CN", "en_US"):
@@ -186,6 +188,9 @@ esac
 if [[ "$action" != status ]] && ! "$preview"; then
     command -v flock >/dev/null || fail "$(tr 'flock (util-linux) is required' '需要 util-linux 提供的 flock。')"
     mkdir -p -- "$controller_state"
+    [[ ! -L "$controller_state" ]] || fail "$(tr 'State directory must not be a symbolic link' '状态目录不能是符号链接。')"
+    [[ ! -L "$controller_state/control.lock" ]] || fail "$(tr 'Lock file must not be a symbolic link' '锁文件不能是符号链接。')"
+    (umask 077 && : >> "$controller_state/control.lock")
     [[ ! -L "$controller_state/control.lock" ]] || fail "$(tr 'Lock file must not be a symbolic link' '锁文件不能是符号链接。')"
     exec 9>>"$controller_state/control.lock"
     flock -n 9 || fail "$(tr 'Another controller operation is running' '另一个控制操作正在运行。')"
@@ -214,10 +219,14 @@ if ! "$skip_packages"; then
     else
         [[ -f "$root/packages.txt" ]] || fail "$(tr 'packages.txt is missing' '缺少依赖清单 packages.txt。')"
         declare -A seen=()
+        declare -A seen_aur=()
         while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
             if [[ "$raw_line" =~ ^\#[[:space:]]+required[[:space:]]+aur[[:space:]]+([a-zA-Z0-9_+][a-zA-Z0-9@._+-]*)([[:space:]]|$) ]]; then
                 required_package=${BASH_REMATCH[1]}
-                pacman -Q "$required_package" >/dev/null 2>&1 || required_aur_missing+=("$required_package")
+                if [[ -z "${seen_aur[$required_package]+present}" ]]; then
+                    seen_aur[$required_package]=1
+                    pacman -Q "$required_package" >/dev/null 2>&1 || required_aur_missing+=("$required_package")
+                fi
                 continue
             fi
             package=${raw_line%%#*}
@@ -295,13 +304,17 @@ elif ! "$inventory_ok"; then
 else
     printf '%s\n' "$(tr 'No package transaction needed' '无需执行软件包事务。')"
 fi
+detect_aur_helper() {
+    if command -v paru >/dev/null; then
+        printf '%s' paru
+    elif command -v yay >/dev/null; then
+        printf '%s' yay
+    fi
+}
+
 aur_update_helper=
 if ! "$skip_packages" && "$inventory_ok" && [[ "$action" == update ]]; then
-    if command -v paru >/dev/null; then
-        aur_update_helper=paru
-    elif command -v yay >/dev/null; then
-        aur_update_helper=yay
-    fi
+    aur_update_helper=$(detect_aur_helper)
 fi
 if "$preview"; then
     if [[ -n "$aur_update_helper" ]]; then
@@ -310,12 +323,10 @@ if "$preview"; then
         printf '\n'
     fi
     if ((${#required_aur_missing[@]})); then
-        helper=paru
-        if ! command -v paru >/dev/null; then
+        helper=$(detect_aur_helper)
+        if [[ -z "$helper" ]]; then
             helper=yay
-            if ! command -v yay >/dev/null; then
-                printf '%s\n' "$(tr 'Neither paru nor yay was found; install an AUR helper or build with makepkg -si first.' '未检测到 paru 或 yay；请先安装 AUR 助手或使用 makepkg -si 构建。')"
-            fi
+            printf '%s\n' "$(tr 'Neither paru nor yay was found; install an AUR helper or build with makepkg -si first.' '未检测到 paru 或 yay；请先安装 AUR 助手或使用 makepkg -si 构建。')"
         fi
         printf '%s' "$(tr 'Required AUR transaction: ' '必需 AUR 事务：')"
         printf '%q ' "$helper" -S --needed -- "${required_aur_missing[@]}"
@@ -341,12 +352,10 @@ fi
 # Missing required AUR packages stop deployment, with an exact password-aware command.
 if ! "$skip_packages" && "$inventory_ok"; then
     if ((${#required_aur_missing[@]})); then
-        helper=paru
-        if ! command -v paru >/dev/null; then
+        helper=$(detect_aur_helper)
+        if [[ -z "$helper" ]]; then
             helper=yay
-            if ! command -v yay >/dev/null; then
-                printf '%s\n' "$(tr 'Neither paru nor yay was found; install an AUR helper or build with makepkg -si first.' '未检测到 paru 或 yay；请先安装 AUR 助手或使用 makepkg -si 构建。')" >&2
-            fi
+            printf '%s\n' "$(tr 'Neither paru nor yay was found; install an AUR helper or build with makepkg -si first.' '未检测到 paru 或 yay；请先安装 AUR 助手或使用 makepkg -si 构建。')" >&2
         fi
         printf '%s\n' "$(tr 'Required Rust components; enter your sudo password in this terminal when prompted.' '必需 Rust 组件：出现 sudo 提示时，请在当前终端输入密码。')"
         printf '%q ' "$helper" -S --needed -- "${required_aur_missing[@]}"

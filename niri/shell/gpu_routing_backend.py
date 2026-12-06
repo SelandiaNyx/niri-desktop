@@ -24,6 +24,8 @@ import subprocess
 import sys
 import threading
 
+import _sys_common
+import _sys_gpu_waydroid as _waydroid
 import io_utils
 
 MANAGED_HEADER = "# Managed-By: Selandia-GPU-Preference"
@@ -47,9 +49,14 @@ VENDOR_SHORT_NAMES = {
 }
 
 _LSPCI_CACHE: dict[str, str] | None = None
+_LSPCI_CACHE_LOCK = threading.Lock()
 _MUTATION_LOCK = threading.RLock()
-_PCI_SLOT_RE = re.compile(r"^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$")
-_RENDER_NODE_RE = re.compile(r"^/dev/dri/renderD[0-9]+$")
+_PCI_SLOT_RE = _waydroid.PCI_SLOT_RE
+_RENDER_NODE_RE = _waydroid.RENDER_NODE_RE
+_CARD_NAME_RE = re.compile(r"card[0-9]+")
+_RENDER_NAME_RE = re.compile(r"renderD[0-9]+")
+_PCI_SLOT_NAME_RE = re.compile(r"(?m)^PCI_SLOT_NAME=(\S+)$")
+_PCI_DEV_NAME_RE = re.compile(r"^([^\[\]]+?)\s*\[([^\[\]]+)\]$")
 _GPU_RUN_EXEC_RE = re.compile(
     r'^(?:"(?:(?:[^"\\]|\\.)*/)?gpu-run"|(?:[^\s]*/)?gpu-run)\s+(\S+)\s+--\s+(.*)$'
 )
@@ -57,20 +64,11 @@ _EXEC_NEEDS_QUOTE_RE = re.compile(r'[\s"\'`\\$><~|&;()*?#=]')
 
 
 def _read_text(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8", errors="ignore").strip()
-    except OSError:
-        return ""
+    return _sys_common.read_text_quiet(path, encoding="utf-8", errors="ignore")
 
 
 def _read_int(path: Path) -> int | None:
-    raw = _read_text(path)
-    if not raw:
-        return None
-    try:
-        return int(raw, 0)
-    except ValueError:
-        return None
+    return _sys_common.read_int_quiet(path, base=0)
 
 
 def _state_dir() -> Path:
@@ -149,7 +147,7 @@ def _format_pci_gpu_name(vendor_str: str, device_str: str, vendor_id: str) -> st
 
     # Turn "Battlemage G21 [Arc B580]" -> "Intel Arc B580 (Battlemage G21)"
     # and "Arrow Lake-S [Intel Graphics]" -> "Intel Graphics (Arrow Lake-S)".
-    m = re.match(r"^([^\[\]]+?)\s*\[([^\[\]]+)\]$", dev)
+    m = _PCI_DEV_NAME_RE.match(dev)
     if m:
         codename, marketing = m.group(1).strip(), m.group(2).strip()
         if marketing.lower().startswith(brand.lower()):
@@ -163,43 +161,44 @@ def _format_pci_gpu_name(vendor_str: str, device_str: str, vendor_id: str) -> st
 
 def _probe_lspci_names() -> dict[str, str]:
     global _LSPCI_CACHE
-    if _LSPCI_CACHE is not None:
-        return _LSPCI_CACHE
+    with _LSPCI_CACHE_LOCK:
+        if _LSPCI_CACHE is not None:
+            return dict(_LSPCI_CACHE)
     names: dict[str, str] = {}
     lspci = shutil.which("lspci")
-    if not lspci:
+    if lspci:
+        try:
+            proc = subprocess.run(
+                [lspci, "-D", "-mm"],
+                capture_output=True,
+                text=True,
+                env=io_utils.c_utf8_env(),
+                timeout=2,
+                check=False,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        toks = shlex.split(line)
+                    except ValueError:
+                        continue
+                    if len(toks) < 4:
+                        continue
+                    slot, cls_name, vendor_str, device_str = toks[0], toks[1], toks[2], toks[3]
+                    if not _PCI_SLOT_RE.match(slot):
+                        continue
+                    low_cls = cls_name.lower()
+                    if not any(k in low_cls for k in ("vga", "3d", "display")):
+                        continue
+                    names[slot] = _format_pci_gpu_name(vendor_str, device_str, "")
+        except (OSError, subprocess.SubprocessError):
+            pass
+    with _LSPCI_CACHE_LOCK:
         _LSPCI_CACHE = names
-        return names
-    try:
-        proc = subprocess.run(
-            [lspci, "-D", "-mm"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-        if proc.returncode == 0:
-            for line in proc.stdout.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    toks = shlex.split(line)
-                except ValueError:
-                    continue
-                if len(toks) < 4:
-                    continue
-                slot, cls_name, vendor_str, device_str = toks[0], toks[1], toks[2], toks[3]
-                if not _PCI_SLOT_RE.match(slot):
-                    continue
-                low_cls = cls_name.lower()
-                if not any(k in low_cls for k in ("vga", "3d", "display")):
-                    continue
-                names[slot] = _format_pci_gpu_name(vendor_str, device_str, "")
-    except (OSError, subprocess.SubprocessError):
-        pass
-    _LSPCI_CACHE = names
-    return names
+        return dict(names)
 
 
 def _classify_gpu_roles(gpus: list[dict]) -> None:
@@ -208,33 +207,14 @@ def _classify_gpu_roles(gpus: list[dict]) -> None:
         return
 
     for gpu in gpus:
-        slot = gpu["pci_slot"]
-        vendor = gpu["vendor_id"]
-        driver = gpu["driver"]
-        pci_class = gpu["pci_class"]
-        name_low = gpu["name"].lower()
-
-        if vendor == "10de" or driver in ("nvidia", "nouveau") or pci_class.startswith("0x0302"):
-            gpu["role"] = "dgpu"
-        elif vendor == "8086":
-            # Intel integrated GPUs live on root bus 0000:00:02.*; discrete Arc GPUs sit on PCIe bridges.
-            if slot.startswith("0000:00:02."):
-                gpu["role"] = "igpu"
-            elif driver == "xe" or not slot.startswith("0000:00:"):
-                gpu["role"] = "dgpu"
-            else:
-                gpu["role"] = "igpu"
-        elif vendor == "1002":
-            apu_hints = ("raphael", "phoenix", "rembrandt", "cezanne", "renoir", "strix", "hawk point", "granite ridge")
-            vram = gpu.get("vram_bytes")
-            if any(h in name_low for h in apu_hints):
-                gpu["role"] = "igpu"
-            elif vram is not None and vram <= 2 * 1024 * 1024 * 1024:
-                gpu["role"] = "igpu"
-            else:
-                gpu["role"] = "dgpu"
-        else:
-            gpu["role"] = "igpu" if slot.startswith("0000:00:") else "dgpu"
+        gpu["role"] = _sys_common.classify_gpu_role(
+            gpu["vendor_id"],
+            gpu["driver"],
+            gpu["pci_slot"],
+            vram_bytes=gpu.get("vram_bytes"),
+            pci_class=gpu["pci_class"],
+            name=gpu["name"],
+        )
 
     # Tie-breaker when multiple GPUs exist and all fell into the same bucket.
     if len(gpus) >= 2:
@@ -265,13 +245,27 @@ def discover_gpus(
     if not drm_root.is_dir():
         return []
 
+    try:
+        with os.scandir(drm_root) as it:
+            drm_names = sorted(item.name for item in it)
+    except OSError:
+        return []
+
+    connectors_by_card: dict[str, list[str]] = {}
+    card_names: list[str] = []
+    for name in drm_names:
+        if _CARD_NAME_RE.fullmatch(name):
+            card_names.append(name)
+        elif name.startswith("card") and "-" in name:
+            head, output_name = name.split("-", 1)
+            connectors_by_card.setdefault(head, []).append((name, output_name))
+
     pci_names = lspci_names if lspci_names is not None else (_probe_lspci_names() if include_names else {})
     gpus: list[dict] = []
     seen_slots: set[str] = set()
 
-    for entry in sorted(drm_root.iterdir(), key=lambda p: p.name):
-        if not re.fullmatch(r"card[0-9]+", entry.name):
-            continue
+    for card_name in card_names:
+        entry = drm_root / card_name
         dev_dir = entry / "device"
         if not dev_dir.exists():
             continue
@@ -289,7 +283,7 @@ def discover_gpus(
         if not _PCI_SLOT_RE.match(pci_slot):
             # Allow synthetic test fixtures with pci_slot stored or standard name.
             uevent = _read_text(dev_dir / "uevent")
-            m_slot = re.search(r"(?m)^PCI_SLOT_NAME=(\S+)$", uevent)
+            m_slot = _PCI_SLOT_NAME_RE.search(uevent)
             if m_slot and _PCI_SLOT_RE.match(m_slot.group(1)):
                 pci_slot = m_slot.group(1)
             else:
@@ -306,23 +300,25 @@ def discover_gpus(
         render_node = ""
         dev_drm_dir = dev_dir / "drm"
         if dev_drm_dir.is_dir():
-            renders = sorted(p.name for p in dev_drm_dir.iterdir() if re.fullmatch(r"renderD[0-9]+", p.name))
+            try:
+                with os.scandir(dev_drm_dir) as it:
+                    renders = sorted(p.name for p in it if _RENDER_NAME_RE.fullmatch(p.name))
+            except OSError:
+                renders = []
             if renders:
                 render_node = f"/dev/dri/{renders[0]}"
         if not render_node and by_path_dir.is_dir():
             by_path_render = by_path_dir / f"pci-{pci_slot}-render"
             if by_path_render.exists():
                 resolved = Path(os.path.realpath(by_path_render))
-                if re.fullmatch(r"renderD[0-9]+", resolved.name):
+                if _RENDER_NAME_RE.fullmatch(resolved.name):
                     render_node = f"/dev/dri/{resolved.name}"
 
-        connected_outputs: list[str] = []
-        prefix = f"{entry.name}-"
-        for child in sorted(drm_root.iterdir(), key=lambda p: p.name):
-            if not child.name.startswith(prefix):
-                continue
-            if _read_text(child / "status") == "connected":
-                connected_outputs.append(child.name[len(prefix):])
+        connected_outputs: list[str] = [
+            output_name
+            for child_name, output_name in connectors_by_card.get(card_name, ())
+            if _read_text(drm_root / child_name / "status") == "connected"
+        ]
 
         boot_vga = _read_text(dev_dir / "boot_vga") == "1"
         vram_bytes = _read_int(dev_dir / "mem_info_vram_total")
@@ -433,8 +429,9 @@ def apply_gpu_env_to_environ(gpu: dict, environ: dict[str, str] | None = None) -
 def _prefer_chinese() -> bool:
     try:
         import i18n
-        return bool(i18n.is_chinese())
-    except Exception:
+        return i18n.get_language() == "zh_CN"
+    except (ImportError, OSError, ValueError, RuntimeError) as err:
+        _sys_common.debug_log(__name__, "resolve UI language", err)
         code = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG", "")
         return str(code).lower().startswith("zh")
 
@@ -484,22 +481,7 @@ def is_waydroid_desktop_entry(
             tokens = clean_exec.split()
         idx = 0
         if tokens and os.path.basename(tokens[0]).lower() == "env":
-            idx = 1
-            while idx < len(tokens):
-                tok = tokens[idx]
-                if tok == "--":
-                    idx += 1
-                    break
-                if tok.startswith("-"):
-                    if tok in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
-                        idx += 2
-                    else:
-                        idx += 1
-                    continue
-                if "=" in tok and not tok.startswith("="):
-                    idx += 1
-                    continue
-                break
+            idx = _sys_common.skip_env_wrapper(tokens, 1)
         if idx < len(tokens) and os.path.basename(tokens[idx]).lower() == "waydroid":
             return True
     return False
@@ -615,6 +597,20 @@ def parse_desktop_entry(path: Path, *, prefer_zh: bool | None = None) -> dict | 
     }
 
 
+def _scan_desktop_files(directory: Path) -> list[tuple[str, Path]]:
+    try:
+        with os.scandir(directory) as it:
+            items = [
+                (entry.name, Path(entry.path))
+                for entry in it
+                if entry.name.endswith(".desktop") and entry.is_file(follow_symlinks=True)
+            ]
+    except OSError:
+        return []
+    items.sort(key=lambda pair: pair[0].lower())
+    return items
+
+
 def list_installed_apps(
     *,
     user_dir: Path | None = None,
@@ -624,35 +620,34 @@ def list_installed_apps(
     """List installed GUI desktop applications with their active GPU preference."""
     u_dir = user_dir if user_dir is not None else default_user_applications_dir()
     s_dirs = system_dirs if system_dirs is not None else default_system_applications_dirs()
+    resolved_zh = _prefer_chinese() if prefer_zh is None else prefer_zh
 
     entries: dict[str, dict] = {}
     seen_ids: set[str] = set()
     system_sources: dict[str, Path] = {}
+    scanned_system: list[tuple[Path, list[tuple[str, Path]]]] = []
 
     for s_dir in s_dirs:
-        if not s_dir.is_dir():
-            continue
-        for desktop_file in sorted(s_dir.glob("*.desktop"), key=lambda p: p.name.lower()):
-            if desktop_file.name not in system_sources:
-                system_sources[desktop_file.name] = desktop_file
+        files = _scan_desktop_files(s_dir)
+        scanned_system.append((s_dir, files))
+        for did, desktop_file in files:
+            if did not in system_sources:
+                system_sources[did] = desktop_file
 
-    search_order = [u_dir, *s_dirs]
-    for directory in search_order:
-        if not directory.is_dir():
-            continue
-        for desktop_file in sorted(directory.glob("*.desktop"), key=lambda p: p.name.lower()):
-            if not desktop_file.is_file():
-                continue
-            did = desktop_file.name
+    search_order: list[tuple[Path, list[tuple[str, Path]]]] = [(u_dir, _scan_desktop_files(u_dir)), *scanned_system]
+    for directory, files in search_order:
+        is_user = directory == u_dir
+        for did, desktop_file in files:
             if did in seen_ids:
                 continue
             seen_ids.add(did)
-            parsed = parse_desktop_entry(desktop_file, prefer_zh=prefer_zh)
+            parsed = parse_desktop_entry(desktop_file, prefer_zh=resolved_zh)
             if parsed is None:
                 continue
-            parsed["is_user_file"] = directory == u_dir
-            parsed["has_system_source"] = did in system_sources
-            parsed["system_source"] = str(system_sources[did]) if did in system_sources else ""
+            parsed["is_user_file"] = is_user
+            sys_src = system_sources.get(did)
+            parsed["has_system_source"] = sys_src is not None
+            parsed["system_source"] = str(sys_src) if sys_src is not None else ""
             entries[did] = parsed
 
     apps = list(entries.values())
@@ -853,6 +848,7 @@ def set_app_gpu_preference(
 
     restored_default = False
     with _gpu_prefs_lock(mpath.parent):
+        io_utils.ensure_regular_or_absent(user_file, label="desktop entry")
         if norm == "default":
             if user_file.is_file():
                 try:
@@ -991,187 +987,38 @@ def reset_all_app_preferences(
     return True, count
 
 
-WAYDROID_WATCH_PATHS = (
-    Path("/var/lib/waydroid/waydroid.cfg"),
-    Path("/var/lib/waydroid/waydroid_base.prop"),
-    Path("/var/lib/waydroid/lxc/waydroid/config_nodes"),
-    Path("/usr/local/libexec/waydroid-pin-arc-gpu.sh"),
-)
-
-WAYDROID_VERIFY_DEVICE_CMD = "sudo waydroid shell getprop gralloc.gbm.device"
-WAYDROID_VERIFY_RENDERER_CMD = 'sudo waydroid shell dumpsys SurfaceFlinger | grep -E "GLES|Vulkan"'
-WAYDROID_VERIFY_COMMAND = f"{WAYDROID_VERIFY_DEVICE_CMD} && {WAYDROID_VERIFY_RENDERER_CMD}"
-
-
-def _extract_pin_slot(text: str) -> str:
-    m = re.search(
-        r"preferred\s*=\s*[^\n]*?pci-([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7])-render",
-        text,
-    )
-    if not m:
-        m = re.search(
-            r"pci-([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7])-render",
-            text,
-        )
-    return m.group(1).lower() if m else ""
+WAYDROID_WATCH_PATHS = _waydroid.WAYDROID_WATCH_PATHS
+WAYDROID_VERIFY_DEVICE_CMD = _waydroid.WAYDROID_VERIFY_DEVICE_CMD
+WAYDROID_VERIFY_RENDERER_CMD = _waydroid.WAYDROID_VERIFY_RENDERER_CMD
+WAYDROID_VERIFY_COMMAND = _waydroid.WAYDROID_VERIFY_COMMAND
+_DEFAULT_WAYDROID_PIN_SCRIPT = _waydroid.DEFAULT_WAYDROID_PIN_SCRIPT
+_extract_pin_slot = _waydroid.extract_pin_slot
+_py_dq = _waydroid.py_dq
+_validate_waydroid_target = _waydroid.validate_waydroid_target
+_verify_waydroid_pin_trust = _waydroid.verify_waydroid_pin_trust
+build_waydroid_gpu_switch_command = _waydroid.build_waydroid_gpu_switch_command
 
 
 def read_waydroid_gpu_status(
     gpus: list[dict] | None = None,
     *,
     cfg_path: Path = Path("/var/lib/waydroid/waydroid.cfg"),
-    pin_script: Path = Path("/usr/local/libexec/waydroid-pin-arc-gpu.sh"),
+    pin_script: Path = _DEFAULT_WAYDROID_PIN_SCRIPT,
     base_prop_path: Path | None = None,
     prop_path: Path | None = None,
     config_nodes_path: Path | None = None,
 ) -> dict:
     """Inspect all Waydroid GPU config files & pin hook and detect drift/mismatches."""
-    wd_dir = cfg_path.parent
-    b_prop = base_prop_path if base_prop_path is not None else (wd_dir / "waydroid_base.prop")
-    r_prop = prop_path if prop_path is not None else (wd_dir / "waydroid.prop")
-    c_nodes = config_nodes_path if config_nodes_path is not None else (wd_dir / "lxc/waydroid/config_nodes")
-
-    installed = bool(shutil.which("waydroid") or cfg_path.exists() or b_prop.exists() or c_nodes.exists())
-    if not installed:
-        return {
-            "installed": False,
-            "drm_device": "",
-            "cfg_device": "",
-            "base_prop_device": "",
-            "prop_device": "",
-            "config_nodes_device": "",
-            "pin_slot": "",
-            "config_mismatch": False,
-            "gpu": None,
-            "has_pin_hook": False,
-        }
-
-    cfg_device = ""
-    if cfg_path.is_file():
-        m = re.search(r"(?m)^\s*drm_device\s*=\s*(\S+)", _read_text(cfg_path))
-        if m:
-            cfg_device = m.group(1).strip()
-
-    base_prop_device = ""
-    if b_prop.is_file():
-        m = re.search(r"(?m)^\s*gralloc\.gbm\.device\s*=\s*(\S+)", _read_text(b_prop))
-        if m:
-            base_prop_device = m.group(1).strip()
-
-    prop_device = ""
-    if r_prop.is_file():
-        m = re.search(r"(?m)^\s*gralloc\.gbm\.device\s*=\s*(\S+)", _read_text(r_prop))
-        if m:
-            prop_device = m.group(1).strip()
-
-    config_nodes_device = ""
-    config_nodes_all: list[str] = []
-    if c_nodes.is_file():
-        config_nodes_all = re.findall(
-            r"(?m)^\s*lxc\.mount\.entry\s*=\s*(/dev/dri/renderD\d+)\b",
-            _read_text(c_nodes),
-        )
-        if config_nodes_all:
-            config_nodes_device = config_nodes_all[0].strip()
-
-    has_pin_hook = pin_script.is_file()
-    pin_slot = _extract_pin_slot(_read_text(pin_script)) if has_pin_hook else ""
-
-    # Runtime precedence: LXC only mounts config_nodes; Android gralloc reads waydroid_base.prop -> waydroid.prop.
-    drm_device = config_nodes_device or base_prop_device or prop_device or cfg_device
-
-    devices = gpus if gpus is not None else discover_gpus(include_names=True)
-    matched = None
-    if drm_device:
-        for g in devices:
-            if g.get("render_node") == drm_device:
-                matched = g
-                break
-
-    present_nodes = [d for d in (config_nodes_device, base_prop_device, prop_device, cfg_device) if d]
-    config_mismatch = False
-    if len(set(present_nodes)) > 1:
-        config_mismatch = True
-    if len(set(config_nodes_all)) > 1:
-        config_mismatch = True
-    if drm_device:
-        if c_nodes.is_file() and not config_nodes_device:
-            config_mismatch = True
-        if b_prop.is_file() and not base_prop_device:
-            config_mismatch = True
-    if has_pin_hook and pin_slot:
-        pin_gpu = next((g for g in devices if str(g.get("pci_slot", "")).lower() == pin_slot), None)
-        if matched is not None and str(matched.get("pci_slot", "")).lower() != pin_slot:
-            config_mismatch = True
-        elif pin_gpu is not None and drm_device and pin_gpu.get("render_node") and pin_gpu["render_node"] != drm_device:
-            config_mismatch = True
-
-    return {
-        "installed": True,
-        "drm_device": drm_device,
-        "cfg_device": cfg_device,
-        "base_prop_device": base_prop_device,
-        "prop_device": prop_device,
-        "config_nodes_device": config_nodes_device,
-        "pin_slot": pin_slot,
-        "config_mismatch": config_mismatch,
-        "gpu": matched,
-        "has_pin_hook": has_pin_hook,
-    }
-
-
-def _py_dq(value: str) -> str:
-    """Return a Python double-quoted string literal free of single quotes and '\\\\'."""
-    out: list[str] = ['"']
-    for ch in str(value):
-        if ch == '"':
-            out.append(r"\x22")
-        elif ch == "'":
-            out.append(r"\x27")
-        elif ch == "\\":
-            out.append(r"\x5c")
-        elif ch == "\n":
-            out.append(r"\n")
-        elif ch == "\r":
-            out.append(r"\r")
-        elif ch == "\t":
-            out.append(r"\t")
-        elif ord(ch) < 0x20:
-            out.append(f"\\x{ord(ch):02x}")
-        else:
-            out.append(ch)
-    out.append('"')
-    return "".join(out)
-
-
-def _validate_waydroid_target(target_gpu: dict) -> tuple[str, str, str, str, str]:
-    if not isinstance(target_gpu, dict):
-        raise ValueError(f"Invalid target GPU specification: {target_gpu!r}")
-    raw_slot = target_gpu.get("pci_slot")
-    slot = raw_slot.strip() if isinstance(raw_slot, str) else ""
-    if not _PCI_SLOT_RE.match(slot):
-        raise ValueError(f"Invalid target GPU PCI slot: {raw_slot!r}")
-    raw_node = target_gpu.get("render_node")
-    node = raw_node.strip() if isinstance(raw_node, str) else ""
-    if not _RENDER_NODE_RE.fullmatch(node):
-        raise ValueError(f"Invalid target GPU render node: {raw_node!r}")
-    vendor_id = str(target_gpu.get("vendor_id") or "").strip().lower().removeprefix("0x")
-    vulkan_hal = {"8086": "intel", "1002": "radeon"}.get(vendor_id, "")
-    rel = node.lstrip("/")
-    name = str(target_gpu.get("name") or slot).strip()
-    return slot, node, rel, vulkan_hal, name
-
-
-_DEFAULT_WAYDROID_PIN_SCRIPT = Path("/usr/local/libexec/waydroid-pin-arc-gpu.sh")
-
-
-def _verify_waydroid_pin_trust(pin_script: Path) -> None:
-    st = os.lstat(pin_script)
-    if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISREG(st.st_mode):
-        raise RuntimeError(f"Refusing symlink or non-regular Waydroid pin hook: {pin_script}")
-    if os.geteuid() == 0 or pin_script == _DEFAULT_WAYDROID_PIN_SCRIPT:
-        if st.st_uid != 0 or (st.st_mode & 0o022):
-            raise RuntimeError(f"Refusing non-root or group/world-writable Waydroid pin hook: {pin_script}")
+    return _waydroid.read_waydroid_gpu_status(
+        gpus,
+        discover_fn=lambda: discover_gpus(include_names=True),
+        which_fn=shutil.which,
+        cfg_path=cfg_path,
+        pin_script=pin_script,
+        base_prop_path=base_prop_path,
+        prop_path=prop_path,
+        config_nodes_path=config_nodes_path,
+    )
 
 
 def patch_waydroid_gpu_files(
@@ -1182,308 +1029,13 @@ def patch_waydroid_gpu_files(
     run_pin_script: bool = False,
 ) -> dict:
     """Pure Python helper that patches and verifies all Waydroid GPU files + optional pin hook."""
-    slot, node, rel, vulkan_hal, _name = _validate_waydroid_target(target_gpu)
-    pin_token = f"pci-{slot}-render"
-    backups: list[tuple[Path, bytes, int]] = []
-
-    def _safe_replace(path: Path, text: str) -> None:
-        io_utils.ensure_regular_or_absent(path)
-        st = os.lstat(path)
-        mode = _stat.S_IMODE(st.st_mode) or 0o644
-        backups.append((path, path.read_bytes(), mode))
-        _atomic_write_text(path, text, mode=mode)
-
-    cfg = waydroid_dir / "waydroid.cfg"
-    nodes = waydroid_dir / "lxc/waydroid/config_nodes"
-
-    try:
-        if pin_script.is_file() or pin_script.is_symlink():
-            _verify_waydroid_pin_trust(pin_script)
-            pt = pin_script.read_text(encoding="utf-8")
-            pt_new, n = re.subn(
-                r"(preferred\s*=\s*[^\n]*?)pci-[0-9a-fA-F:.]+-render",
-                r"\g<1>" + pin_token,
-                pt,
-                count=1,
-            )
-            if n == 0:
-                pt_new, n = re.subn(r"pci-[0-9a-fA-F:.]+-render", pin_token, pt, count=1)
-            if n == 0:
-                raise RuntimeError(f"{pin_script} does not contain a pci-*-render token to update")
-            _safe_replace(pin_script, pt_new)
-            if run_pin_script:
-                subprocess.run([str(pin_script)], check=True, timeout=30)
-
-        if cfg.is_file() or cfg.is_symlink():
-            io_utils.ensure_regular_or_absent(cfg)
-            t = cfg.read_text(encoding="utf-8")
-            if re.search(r"(?m)^\s*drm_device\s*=", t):
-                t = re.sub(r"(?m)^\s*drm_device\s*=.*$", f"drm_device = {node}", t)
-            else:
-                out: list[str] = []
-                inserted = False
-                for ln in t.splitlines():
-                    out.append(ln)
-                    if not inserted and ln.strip() == "[waydroid]":
-                        out.append(f"drm_device = {node}")
-                        inserted = True
-                if not inserted:
-                    out = ["[waydroid]", f"drm_device = {node}"] + out
-                t = "\n".join(out) + "\n"
-            _safe_replace(cfg, t)
-
-        for prop_name in ("waydroid_base.prop", "waydroid.prop"):
-            prop = waydroid_dir / prop_name
-            if not (prop.is_file() or prop.is_symlink()):
-                continue
-            io_utils.ensure_regular_or_absent(prop)
-            t = prop.read_text(encoding="utf-8")
-            if re.search(r"(?m)^\s*gralloc\.gbm\.device\s*=", t):
-                t = re.sub(r"(?m)^\s*gralloc\.gbm\.device\s*=.*$", f"gralloc.gbm.device={node}", t)
-            else:
-                t = (t.rstrip("\n") + "\n" if t.strip() else "") + f"gralloc.gbm.device={node}\n"
-            if vulkan_hal:
-                if re.search(r"(?m)^\s*ro\.hardware\.vulkan\s*=", t):
-                    t = re.sub(r"(?m)^\s*ro\.hardware\.vulkan\s*=.*$", f"ro.hardware.vulkan={vulkan_hal}", t)
-                else:
-                    t = (t.rstrip("\n") + "\n" if t.strip() else "") + f"ro.hardware.vulkan={vulkan_hal}\n"
-            _safe_replace(prop, t)
-
-        if nodes.is_file() or nodes.is_symlink():
-            io_utils.ensure_regular_or_absent(nodes)
-            entry = f"lxc.mount.entry = {node} {rel} none bind,create=file,optional 0 0"
-            out_nodes: list[str] = []
-            done = False
-            for ln in nodes.read_text(encoding="utf-8").splitlines():
-                if re.match(r"^\s*lxc\.mount\.entry\s*=\s*/dev/dri/renderD\d+\b", ln):
-                    if not done:
-                        out_nodes.append(entry)
-                        done = True
-                else:
-                    out_nodes.append(ln)
-            if not done:
-                out_nodes.append(entry)
-            _safe_replace(nodes, "\n".join(out_nodes) + "\n")
-    except BaseException:
-        for orig_path, orig_bytes, orig_mode in reversed(backups):
-            try:
-                io_utils.atomic_write_bytes(orig_path, orig_bytes, mode=orig_mode, fsync_dir=True)
-            except OSError:
-                pass
-        raise
-
-    checked: list[str] = []
-    errors: list[str] = []
-    if pin_script.is_file():
-        if pin_token in pin_script.read_text(encoding="utf-8"):
-            checked.append(pin_script.name)
-        else:
-            errors.append(f"{pin_script} does not contain {pin_token}")
-    if cfg.is_file():
-        m = re.search(r"(?m)^\s*drm_device\s*=\s*(\S+)", cfg.read_text(encoding="utf-8"))
-        if m and m.group(1) == node:
-            checked.append("waydroid.cfg")
-        else:
-            errors.append(f"waydroid.cfg drm_device mismatch: {m.group(1) if m else None}")
-    for prop_name in ("waydroid_base.prop", "waydroid.prop"):
-        prop = waydroid_dir / prop_name
-        if prop.is_file():
-            m = re.search(r"(?m)^\s*gralloc\.gbm\.device\s*=\s*(\S+)", prop.read_text(encoding="utf-8"))
-            if m and m.group(1) == node:
-                checked.append(prop_name)
-            else:
-                errors.append(f"{prop_name} gralloc.gbm.device mismatch: {m.group(1) if m else None}")
-    if nodes.is_file():
-        found = re.findall(
-            r"(?m)^\s*lxc\.mount\.entry\s*=\s*(/dev/dri/renderD\d+)\b",
-            nodes.read_text(encoding="utf-8"),
-        )
-        if found == [node]:
-            checked.append("config_nodes")
-        else:
-            errors.append(f"config_nodes renderD mismatch: {found}")
-    if errors:
-        raise RuntimeError("; ".join(errors))
-    return {"slot": slot, "node": node, "pin_token": pin_token, "checked": checked}
-
-
-def build_waydroid_gpu_switch_command(
-    target_gpu: dict,
-    *,
-    pin_script: Path = Path("/usr/local/libexec/waydroid-pin-arc-gpu.sh"),
-    waydroid_dir: Path = Path("/var/lib/waydroid"),
-    use_sudo: bool = True,
-    manage_service: bool = True,
-    run_pin_script: bool | None = None,
-) -> str:
-    """Build a single-sudo, bash+fish-safe root command to switch Waydroid's GPU render node."""
-    slot, node, rel, vulkan_hal, gpu_name = _validate_waydroid_target(target_gpu)
-    pin_token = f"pci-{slot}-render"
-    if run_pin_script is None:
-        should_run_pin = waydroid_dir == Path("/var/lib/waydroid")
-    else:
-        should_run_pin = bool(run_pin_script)
-
-    script_lines = [
-        "from pathlib import Path",
-        "import os, re, stat, subprocess, tempfile",
-        f"slot = {_py_dq(slot)}",
-        f"node = {_py_dq(node)}",
-        f"rel = {_py_dq(rel)}",
-        f"hal = {_py_dq(vulkan_hal)}",
-        f"name = {_py_dq(gpu_name)}",
-        f"pin_token = {_py_dq(pin_token)}",
-        f"pin = Path({_py_dq(str(pin_script))})",
-        f"wd = Path({_py_dq(str(waydroid_dir))})",
-        f"manage_svc = {bool(manage_service)!r}",
-        f"run_pin = {bool(should_run_pin)!r}",
-        'svc = "waydroid-container.service"',
-        "backups = []",
-        "def _write_bytes(p, raw, mode):",
-        '    fd, tmp = tempfile.mkstemp(prefix=f".{p.name}.", suffix=".tmp", dir=str(p.parent))',
-        "    try:",
-        '        with os.fdopen(fd, "wb") as fh:',
-        "            fh.write(raw)",
-        "            fh.flush()",
-        "            os.fsync(fh.fileno())",
-        "        os.chmod(tmp, mode)",
-        "        os.replace(tmp, p)",
-        "    except BaseException:",
-        "        try:",
-        "            os.unlink(tmp)",
-        "        except OSError:",
-        "            pass",
-        "        raise",
-        "def _aw(p, txt):",
-        "    st = os.lstat(p)",
-        "    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):",
-        '        raise SystemExit(f"[ERROR] Refusing symlink or non-regular file: {p}")',
-        "    mode = stat.S_IMODE(st.st_mode) or 0o644",
-        "    backups.append((p, p.read_bytes(), mode))",
-        '    _write_bytes(p, txt.encode("utf-8"), mode)',
-        "if manage_svc:",
-        '    subprocess.run(["systemctl", "stop", svc], check=False, timeout=30)',
-        'cfg = wd / "waydroid.cfg"',
-        'nodes = wd / "lxc/waydroid/config_nodes"',
-        "try:",
-        "    if pin.is_file() or pin.is_symlink():",
-        "        pst = os.lstat(pin)",
-        "        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISREG(pst.st_mode):",
-        '            raise SystemExit(f"[ERROR] Refusing untrusted pin hook: {pin}")',
-        '        if (os.geteuid() == 0 or str(pin) == "/usr/local/libexec/waydroid-pin-arc-gpu.sh") and (pst.st_uid != 0 or (pst.st_mode & 0o022)):',
-        '            raise SystemExit(f"[ERROR] Refusing non-root or writable pin hook: {pin}")',
-        '        pt = pin.read_text(encoding="utf-8")',
-        '        pt_new, n = re.subn(r"(preferred\\s*=\\s*[^\\n]*?)pci-[0-9a-fA-F:.]+-render", r"\\g<1>" + pin_token, pt, count=1)',
-        "        if n == 0:",
-        '            pt_new, n = re.subn(r"pci-[0-9a-fA-F:.]+-render", pin_token, pt, count=1)',
-        "        if n == 0:",
-        '            raise SystemExit(f"[ERROR] {pin} missing pci-*-render token")',
-        "        _aw(pin, pt_new)",
-        "        if run_pin:",
-        "            subprocess.run([str(pin)], check=True, timeout=30)",
-        "    if cfg.is_file() or cfg.is_symlink():",
-        "        cst = os.lstat(cfg)",
-        "        if stat.S_ISLNK(cst.st_mode) or not stat.S_ISREG(cst.st_mode):",
-        '            raise SystemExit(f"[ERROR] Refusing symlink or non-regular file: {cfg}")',
-        '        t = cfg.read_text(encoding="utf-8")',
-        '        if re.search(r"(?m)^\\s*drm_device\\s*=", t):',
-        '            t = re.sub(r"(?m)^\\s*drm_device\\s*=.*$", f"drm_device = {node}", t)',
-        "        else:",
-        "            out, ins = [], False",
-        "            for ln in t.splitlines():",
-        "                out.append(ln)",
-        '                if not ins and ln.strip() == "[waydroid]":',
-        '                    out.append(f"drm_device = {node}")',
-        "                    ins = True",
-        "            if not ins:",
-        '                out = ["[waydroid]", f"drm_device = {node}"] + out',
-        '            t = "\\n".join(out) + "\\n"',
-        "        _aw(cfg, t)",
-        '    for pn in ("waydroid_base.prop", "waydroid.prop"):',
-        "        p = wd / pn",
-        "        if not (p.is_file() or p.is_symlink()):",
-        "            continue",
-        "        pst2 = os.lstat(p)",
-        "        if stat.S_ISLNK(pst2.st_mode) or not stat.S_ISREG(pst2.st_mode):",
-        '            raise SystemExit(f"[ERROR] Refusing symlink or non-regular file: {p}")',
-        '        t = p.read_text(encoding="utf-8")',
-        '        if re.search(r"(?m)^\\s*gralloc[.]gbm[.]device\\s*=", t):',
-        '            t = re.sub(r"(?m)^\\s*gralloc[.]gbm[.]device\\s*=.*$", f"gralloc.gbm.device={node}", t)',
-        "        else:",
-        '            t = (t.rstrip("\\n") + "\\n" if t.strip() else "") + f"gralloc.gbm.device={node}\\n"',
-        "        if hal:",
-        '            if re.search(r"(?m)^\\s*ro[.]hardware[.]vulkan\\s*=", t):',
-        '                t = re.sub(r"(?m)^\\s*ro[.]hardware[.]vulkan\\s*=.*$", f"ro.hardware.vulkan={hal}", t)',
-        "            else:",
-        '                t = (t.rstrip("\\n") + "\\n" if t.strip() else "") + f"ro.hardware.vulkan={hal}\\n"',
-        "        _aw(p, t)",
-        "    if nodes.is_file() or nodes.is_symlink():",
-        "        nst = os.lstat(nodes)",
-        "        if stat.S_ISLNK(nst.st_mode) or not stat.S_ISREG(nst.st_mode):",
-        '            raise SystemExit(f"[ERROR] Refusing symlink or non-regular file: {nodes}")',
-        '        entry = f"lxc.mount.entry = {node} {rel} none bind,create=file,optional 0 0"',
-        "        out, done = [], False",
-        '        for ln in nodes.read_text(encoding="utf-8").splitlines():',
-        '            if re.match(r"^\\s*lxc[.]mount[.]entry\\s*=\\s*/dev/dri/renderD\\d+\\b", ln):',
-        "                if not done:",
-        "                    out.append(entry)",
-        "                    done = True",
-        "            else:",
-        "                out.append(ln)",
-        "        if not done:",
-        "            out.append(entry)",
-        '        _aw(nodes, "\\n".join(out) + "\\n")',
-        "except BaseException:",
-        "    for bp, braw, bmode in reversed(backups):",
-        "        try:",
-        "            _write_bytes(bp, braw, bmode)",
-        "        except OSError:",
-        "            pass",
-        "    raise",
-        "if manage_svc:",
-        '    subprocess.run(["systemctl", "restart", svc], check=True, timeout=30)',
-        "checked, errs = [], []",
-        "if pin.is_file():",
-        '    if pin_token in pin.read_text(encoding="utf-8"):',
-        "        checked.append(pin.name)",
-        "    else:",
-        '        errs.append(f"{pin} does not contain {pin_token}")',
-        "if cfg.is_file():",
-        '    m = re.search(r"(?m)^\\s*drm_device\\s*=\\s*(\\S+)", cfg.read_text(encoding="utf-8"))',
-        "    if m and m.group(1) == node:",
-        '        checked.append("waydroid.cfg")',
-        "    else:",
-        '        errs.append(f"waydroid.cfg drm_device mismatch: {m.group(1) if m else None}")',
-        'for pn in ("waydroid_base.prop", "waydroid.prop"):',
-        "    p = wd / pn",
-        "    if p.is_file():",
-        '        m = re.search(r"(?m)^\\s*gralloc[.]gbm[.]device\\s*=\\s*(\\S+)", p.read_text(encoding="utf-8"))',
-        "        if m and m.group(1) == node:",
-        "            checked.append(pn)",
-        "        else:",
-        '            errs.append(f"{pn} gralloc.gbm.device mismatch: {m.group(1) if m else None}")',
-        "if nodes.is_file():",
-        '    found = re.findall(r"(?m)^\\s*lxc[.]mount[.]entry\\s*=\\s*(/dev/dri/renderD\\d+)\\b", nodes.read_text(encoding="utf-8"))',
-        "    if found == [node]:",
-        '        checked.append("config_nodes")',
-        "    else:",
-        '        errs.append(f"config_nodes renderD mismatch: {found}")',
-        "if errs:",
-        "    for e in errs:",
-        '        print("[ERROR]", e)',
-        "    raise SystemExit(1)",
-        'print(f"[OK] Waydroid GPU -> {node} ({slot} · {name})")',
-        'print("[OK] Verified:", ", ".join(checked) if checked else "no config files found")',
-        'print("Verify device:   sudo waydroid shell getprop gralloc.gbm.device")',
-        'print("Verify renderer: sudo waydroid shell dumpsys SurfaceFlinger | grep -E \\"GLES|Vulkan\\"")',
-        'print("Note: Niri composites Waydroid windows on its own render-drm-device; Intel i915 gt_act_freq_mhz may read 0 between frames due to RC6 power-saving (check SurfaceFlinger renderer or card*/gt/gt0/rc6_residency_ms).")',
-    ]
-    py_script = "\n".join(script_lines)
-    # Guarantee identical single-quote parsing in both bash and fish (fish interprets \\ and \' inside '...').
-    if "'" in py_script or "\\\\" in py_script:
-        raise RuntimeError("Generated Waydroid switch script must not contain single quotes or double backslashes")
-    runner = "sudo python3 -c" if use_sudo else "python3 -c"
-    return f"waydroid session stop 2>/dev/null; {runner} '{py_script}'"
+    return _waydroid.patch_waydroid_gpu_files(
+        target_gpu,
+        waydroid_dir=waydroid_dir,
+        pin_script=pin_script,
+        run_pin_script=run_pin_script,
+        run_fn=subprocess.run,
+    )
 
 
 def read_routing_summary(

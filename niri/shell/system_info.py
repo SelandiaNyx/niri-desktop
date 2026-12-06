@@ -1,4 +1,6 @@
 """Read-only system inventory, usable without fastfetch, lspci or shell tools."""
+from __future__ import annotations
+
 import ipaddress
 import json
 import os
@@ -7,8 +9,11 @@ import re
 import socket
 import time
 
+import _sys_common
 from i18n import tr
 from metrics import MetricsSampler, read_text, format_bytes, format_uptime
+
+_FIB_LOCAL_RE = re.compile(r"\|--\s+([0-9.]+)\s*\n\s*/32 host LOCAL")
 
 
 def niri_reply(request, environment):
@@ -31,6 +36,8 @@ def niri_reply(request, environment):
                 if not part:
                     return None
                 data.extend(part)
+        if b"\n" not in data:
+            return None
         response = json.loads(data.split(b"\n", 1)[0])
         return response.get("Ok", {}).get(request) if isinstance(response, dict) else None
     except (OSError, ValueError, AttributeError, TypeError):
@@ -41,7 +48,7 @@ def installed_packages(var):
     local = Path(var) / "lib/pacman/local"
     try:
         if local.is_dir():
-            return sum(entry.is_dir() and (entry / "desc").is_file() for entry in local.iterdir())
+            return _sys_common.count_pacman_packages(local)
         status = Path(var) / "lib/dpkg/status"
         if status.is_file():
             return sum("Status: install ok installed" in block.splitlines()
@@ -54,7 +61,7 @@ def installed_packages(var):
 def local_addresses(proc):
     addresses = set()
     text = read_text(Path(proc) / "net/fib_trie")
-    for raw in re.findall(r"\|--\s+([0-9.]+)\s*\n\s*/32 host LOCAL", text):
+    for raw in _FIB_LOCAL_RE.findall(text):
         try:
             address = ipaddress.ip_address(raw)
             if not address.is_loopback and not address.is_unspecified:
@@ -108,7 +115,8 @@ def collect(*, proc=Path("/proc"), sys=Path("/sys"), etc=Path("/etc"), var=Path(
     else:
         data = sampler.sample()
     system, cpu = data.get("system") or {}, data.get("cpu") or {}
-    config = Path(environment.get("XDG_CONFIG_HOME") or str(Path.home() / ".config"))
+    raw_cfg = environment.get("XDG_CONFIG_HOME", "")
+    config = Path(raw_cfg) if (raw_cfg and raw_cfg.strip()) else (Path.home() / ".config")
     desktop = desktop if desktop is not None else desktop_preferences(config, gio=proc == Path("/proc"))
     missing = tr("Unavailable", "不可用")
     def show(value):
@@ -144,7 +152,10 @@ def collect(*, proc=Path("/proc"), sys=Path("/sys"), etc=Path("/etc"), var=Path(
     if not timezone:
         localtime = etc / "localtime"
         if localtime.is_symlink():
-            target = str(localtime.resolve())
+            try:
+                target = str(localtime.resolve())
+            except (OSError, RuntimeError):
+                target = ""
             timezone = target.split("/zoneinfo/", 1)[1] if "/zoneinfo/" in target else None
         elif etc == Path("/etc"):
             timezone = " / ".join(time.tzname)

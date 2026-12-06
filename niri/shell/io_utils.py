@@ -146,7 +146,13 @@ def file_lock(lock_path: Path, *, mode: int = 0o600, timeout: float | None = Non
         parent.mkdir(parents=True, exist_ok=True)
     if check_parent_symlink and parent.is_symlink():
         raise OSError(f"Refusing symlink lock directory: {parent}")
-    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    flags = (
+        os.O_RDWR
+        | os.O_CREAT
+        | os.O_NOFOLLOW
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
         fd = os.open(target, flags, mode)
     except OSError as error:
@@ -154,14 +160,14 @@ def file_lock(lock_path: Path, *, mode: int = 0o600, timeout: float | None = Non
             raise OSError(f"Lock file must not be a symlink: {target}") from error
         raise
     try:
-        try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode):
-                raise OSError(f"Lock file is not regular: {target}")
-            if stat.S_IMODE(info.st_mode) != mode:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"Lock file is not regular: {target}")
+        if stat.S_IMODE(info.st_mode) != mode:
+            try:
                 os.fchmod(fd, mode)
-        except OSError:
-            pass
+            except OSError:
+                pass
         _acquire_flock(fd, timeout)
         try:
             yield fd
@@ -205,18 +211,25 @@ def reentrant_file_lock(lock_path: Path, *, mode: int = 0o600, timeout: float | 
 
 
 def stage_bytes(path: Path, data: bytes, mode: int) -> Path:
-    """Create a sibling temp file containing *data*, ``fchmod``'d and ``fsync``'d."""
+    """Create a sibling temp file containing *data*, ``fsync``'d and ``fchmod``'d."""
     target = Path(path)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
     staging = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as stream:
-            os.fchmod(stream.fileno(), mode)
+            fd = -1
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
+            # Apply target mode after content is fully written (mkstemp starts at 0600).
+            os.fchmod(stream.fileno(), mode)
         return staging
     except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         staging.unlink(missing_ok=True)
         raise
 
@@ -289,17 +302,18 @@ def read_proc_stat_fields(pid: int) -> tuple[str, int] | None:
     if type(pid) is not int or pid <= 0:
         return None
     try:
-        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            raw = handle.read()
     except OSError:
         return None
-    rparen = raw.rfind(")")
+    rparen = raw.rfind(b")")
     if rparen < 0:
         return None
     rest = raw[rparen + 1:].split()
     if len(rest) < 20:
         return None
     try:
-        return rest[0], int(rest[19])
+        return rest[0].decode("ascii", errors="replace"), int(rest[19])
     except ValueError:
         return None
 
@@ -327,7 +341,8 @@ def read_proc_cmdline(pid: int) -> list[str] | None:
     if type(pid) is not int or pid <= 0:
         return None
     try:
-        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        with open(f"/proc/{pid}/cmdline", "rb") as handle:
+            raw = handle.read()
     except OSError:
         return None
     if not raw:
@@ -337,12 +352,21 @@ def read_proc_cmdline(pid: int) -> list[str] | None:
 
 def verify_pid_cmdline(pid: int, needle: str, *, starttime: int | None = None) -> bool:
     """Check *pid* is alive (non-zombie), matches optional *starttime*, and mentions *needle* in argv."""
-    if not is_pid_alive_non_zombie(pid):
+    if type(pid) is not int or pid <= 0:
         return False
-    if starttime is not None:
-        info = read_proc_stat_fields(pid)
-        if info is None or info[1] != starttime:
-            return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+    info = read_proc_stat_fields(pid)
+    if info is not None and info[0] in ("Z", "X", "x"):
+        return False
+    if starttime is not None and (info is None or info[1] != starttime):
+        return False
     argv = read_proc_cmdline(pid)
     if not argv:
         return False

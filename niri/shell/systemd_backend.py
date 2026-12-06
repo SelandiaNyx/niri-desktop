@@ -26,16 +26,18 @@ def list_units(scope: str = "user", *, query: str = "", state_filter: str = "all
     """List systemd .service units (including unloaded unit files) for ``user`` or ``system`` scope."""
     if scope not in ("user", "system"):
         raise ValueError("scope must be user or system")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError("limit must be a positive integer")
     res = _systemctl(scope, ["list-units", "--type=service", "--all", "--output=json", "--no-pager"])
     if res.returncode != 0:
         detail = (res.stderr or res.stdout).strip()[:200]
         raise RuntimeError(detail or tr("Failed to query systemd units", "无法查询 systemd 服务列表"))
-    units_raw = []
+    units_raw: list[dict] = []
     if res.stdout.strip():
         try:
             parsed = json.loads(res.stdout)
             if isinstance(parsed, list):
-                units_raw = parsed
+                units_raw = [entry for entry in parsed if isinstance(entry, dict)]
         except ValueError:
             units_raw = []
 
@@ -44,10 +46,14 @@ def list_units(scope: str = "user", *, query: str = "", state_filter: str = "all
     file_states: dict[str, str] = {}
     if uf_res.returncode == 0 and uf_res.stdout.strip():
         try:
-            for item in json.loads(uf_res.stdout):
-                name = item.get("unit_file") or ""
-                if name:
-                    file_states[name] = item.get("state") or ""
+            parsed_files = json.loads(uf_res.stdout)
+            if isinstance(parsed_files, list):
+                for item in parsed_files:
+                    if not isinstance(item, dict):
+                        continue
+                    name = item.get("unit_file") or ""
+                    if isinstance(name, str) and name:
+                        file_states[name] = str(item.get("state") or "")
         except ValueError:
             pass
 
@@ -98,7 +104,7 @@ def control_unit(scope: str, unit: str, action: str) -> str:
         raise ValueError(tr("Unsupported systemd scope", "不支持的 systemd 作用域"))
     if action not in ("start", "stop", "restart", "enable", "disable"):
         raise ValueError(tr("Unsupported unit action", "不支持的服务动作"))
-    if not isinstance(unit, str) or not polkit_helper._UNIT_RE.fullmatch(unit):
+    if not polkit_helper.is_valid_unit_name(unit):
         raise ValueError(tr("Invalid systemd unit name", "无效的 systemd 单元名称"))
     if scope == "system":
         return polkit_helper.systemctl_system(action, unit)

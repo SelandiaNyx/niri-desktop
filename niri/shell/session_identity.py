@@ -1,23 +1,37 @@
 """Only the compositor owned by niri.service may export session environment."""
+from __future__ import annotations
+
+from collections.abc import Mapping
 import os
 from pathlib import Path
 import socket
 import struct
 import subprocess
 import sys
+from typing import Callable
 
 
-def peer(path):
+def peer(path: str | os.PathLike[str]) -> tuple[int, int, int]:
+    """Return ``(pid, uid, gid)`` from Linux ``SO_PEERCRED`` (``struct ucred``)."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(2)
         connection.connect(str(path))
-        return struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        return struct.unpack("iII", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
 
 
-def owns_session(*, environment=None, run=subprocess.run, credentials=peer):
+def owns_session(
+    *,
+    environment: Mapping[str, str] | None = None,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    credentials: Callable[[str | os.PathLike[str]], tuple[int, int, int]] = peer,
+) -> bool:
     environment = os.environ if environment is None else environment
     ipc, display, runtime = (environment.get(key) for key in ("NIRI_SOCKET", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"))
-    if not ipc or not display or not runtime or not Path(ipc).is_absolute() or not Path(runtime).is_absolute():
+    if (
+        not ipc or not display or not runtime
+        or any("\x00" in val for val in (ipc, display, runtime))
+        or not Path(ipc).is_absolute() or not Path(runtime).is_absolute()
+    ):
         return False
     try:
         result = run(["systemctl", "--user", "show", "niri.service", "--property=ActiveState,MainPID"],

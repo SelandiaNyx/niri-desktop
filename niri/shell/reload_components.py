@@ -54,7 +54,25 @@ def recover(component: str):
         raise RuntimeError(f"{component}: " + tr("Service did not start", "服务未能启动"))
 
 
-def validate_css(base: Path):
+_GTK_CSS_CHECK_SCRIPT = (
+    "import gi,os,sys; os.environ['NO_AT_BRIDGE']='1'; gi.require_version('Gtk',sys.argv[1]); "
+    "from gi.repository import Gtk; errs=[]; p=Gtk.CssProvider(); "
+    "p.connect('parsing-error', lambda _p,_s,e: errs.append(f'{sys.argv[2]}: {e.message}')); "
+    "p.load_from_path(sys.argv[2]); "
+    "sys.exit('\\n'.join(errs)) if errs else None"
+)
+
+
+def _validate_gtk_css(css_path: Path, gtk_version: str, fallback_error: str) -> None:
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", _GTK_CSS_CHECK_SCRIPT, gtk_version, str(css_path)],
+        capture_output=True, text=True, timeout=5,
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or fallback_error)
+
+
+def validate_css(base: Path) -> None:
     """Validate GTK 3 and GTK 4 theme CSS inside short-lived subprocesses.
 
     Running GTK 3 ``Gtk.CssProvider`` in-process is unsafe when called from a
@@ -62,35 +80,11 @@ def validate_css(base: Path):
     """
     eww_css = base / "theme/eww.css"
     if eww_css.is_file():
-        res3 = subprocess.run(
-            [sys.executable, "-B", "-c",
-             "import gi,os,sys; os.environ['NO_AT_BRIDGE']='1'; gi.require_version('Gtk','3.0'); "
-             "from gi.repository import Gtk; errs=[]; p=Gtk.CssProvider(); "
-             "p.connect('parsing-error', lambda _p,_s,e: errs.append(f'{sys.argv[1]}: {e.message}')); "
-             "p.load_from_path(sys.argv[1]); "
-             "sys.exit('\\n'.join(errs)) if errs else None",
-             str(eww_css)],
-            capture_output=True, text=True, timeout=5,
-        )
-        if res3.returncode:
-            raise RuntimeError(res3.stderr.strip() or res3.stdout.strip()
-                               or tr("Invalid status bar stylesheet", "状态栏样式校验失败"))
+        _validate_gtk_css(eww_css, "3.0", tr("Invalid status bar stylesheet", "状态栏样式校验失败"))
     swaync_css = base / "theme/swaync.css"
     if not swaync_css.is_file():
         swaync_css = base / "swaync/style.css"
-    result = subprocess.run(
-        [sys.executable, "-B", "-c",
-         "import gi,os,sys; os.environ['NO_AT_BRIDGE']='1'; gi.require_version('Gtk','4.0'); "
-         "from gi.repository import Gtk; errs=[]; p=Gtk.CssProvider(); "
-         "p.connect('parsing-error', lambda _p,_s,e: errs.append(f'{sys.argv[1]}: {e.message}')); "
-         "p.load_from_path(sys.argv[1]); "
-         "sys.exit('\\n'.join(errs)) if errs else None",
-         str(swaync_css)],
-        capture_output=True, text=True, timeout=5,
-    )
-    if result.returncode:
-        raise RuntimeError(result.stderr.strip() or result.stdout.strip()
-                           or tr("Invalid notification stylesheet", "通知样式校验失败"))
+    _validate_gtk_css(swaync_css, "4.0", tr("Invalid notification stylesheet", "通知样式校验失败"))
 
 
 def _is_bar_supervisor(pid: int, starttime: int | None = None) -> bool:
@@ -133,7 +127,12 @@ def _hot_reload_eww(base: Path, *, full: bool = False) -> bool:
         if type(daemon_pid) is not int or daemon_pid <= 0:
             return False
         os.kill(daemon_pid, 0)
-        config_dir = Path(str(data.get("config") or ""))
+        raw_config = data.get("config")
+        if not isinstance(raw_config, str) or not raw_config.strip() or "\x00" in raw_config:
+            return False
+        config_dir = Path(raw_config)
+        if not config_dir.is_absolute():
+            return False
         cfg_stat = config_dir.lstat()
         if cfg_stat.st_uid != os.getuid() or not stat.S_ISDIR(cfg_stat.st_mode):
             return False

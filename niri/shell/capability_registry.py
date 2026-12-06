@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import shutil
 from typing import Iterable
 
+import _sys_common
 from i18n import tr
 import software_deps
 
@@ -369,7 +370,14 @@ def _apply_value_inner(key: str, value, *, prev, installed_pkgs: set[str] | None
         ok_rule, msg_rule = tweaks.set_gaming_vrr_rule(bool(value))
         if not ok_rule:
             return False, msg_rule
-        performance_backend.set_auto_policy(gaming_vrr=bool(value))
+        try:
+            performance_backend.set_auto_policy(gaming_vrr=bool(value))
+        except Exception:
+            try:
+                tweaks.set_gaming_vrr_rule(bool(prev))
+            except Exception as rb_err:
+                _sys_common.debug_log(__name__, "rollback gaming_vrr KDL rule", rb_err)
+            raise
         tweaks.notify_bar_prefs_changed()
         return True, tr("Gaming VRR rule & policy updated", "游戏 VRR 规则与动态策略已生效")
     if key in ("perf.auto_dynamic", "perf.work_mode",
@@ -492,8 +500,8 @@ def _apply_value_inner(key: str, value, *, prev, installed_pkgs: set[str] | None
             if not ok_clean:
                 try:
                     tweaks.set_system_service("snapper-timeline.timer", False)
-                except Exception:
-                    pass
+                except Exception as rb_err:
+                    _sys_common.debug_log(__name__, "rollback snapper-timeline.timer", rb_err)
                 return False, msg_clean
             return True, tr(
                 "snapper-timeline.timer & snapper-cleanup.timer enabled",

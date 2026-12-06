@@ -11,11 +11,19 @@ import os
 from pathlib import Path
 import re
 import stat
+import threading
 import time
 
 
 _PCI = re.compile(r"([0-9a-fA-F]{4,8}):([0-9a-fA-F]{2}):([0-9a-fA-F]{2})\.([0-7])\Z")
 _UINT = re.compile(r"[0-9]+\Z")
+_MEM_MULTIPLIERS = {
+    "": 1,
+    "B": 1,
+    "KiB": 1024,
+    "MiB": 1024 ** 2,
+    "GiB": 1024 ** 3,
+}
 
 
 def pci_address(value):
@@ -27,7 +35,7 @@ def pci_address(value):
 
 
 def _uint(value):
-    if not isinstance(value, str) or not _UINT.fullmatch(value):
+    if not isinstance(value, str) or not value or not (value.isascii() and value.isdigit()):
         return None
     try:
         return int(value)
@@ -36,54 +44,80 @@ def _uint(value):
 
 
 def _text(path, limit=65536):
-    with path.open(errors="replace") as stream:
+    with open(path, "r", encoding="utf-8", errors="replace") as stream:
         return stream.read(limit)
 
 
 def parse_fdinfo(text):
-    """Parse standard DRM counters; invalid/absent fields stay unavailable."""
-    fields = {}
+    """Parse standard DRM counters in a single pass; invalid/absent fields stay unavailable."""
+    device_raw = None
+    client_raw = None
+    driver = ""
+    capacities = {}
+    engines = {}
+    pending_cycles = {}
+    total_cycles = {}
+    resident_mem = {}
+    shared_mem = {}
     for line in text.splitlines():
-        key, separator, value = line.partition(":")
-        if separator and key.startswith("drm-"):
-            fields[key] = value.strip()
-    device = pci_address(fields.get("drm-pdev"))
-    client = _uint(fields.get("drm-client-id"))
-    driver = fields.get("drm-driver", "")
+        if not line.startswith("drm-"):
+            continue
+        key, separator, raw_val = line.partition(":")
+        if not separator:
+            continue
+        value = raw_val.strip()
+        if key == "drm-pdev":
+            device_raw = value
+        elif key == "drm-client-id":
+            client_raw = value
+        elif key == "drm-driver":
+            driver = value
+        elif key.startswith("drm-engine-"):
+            if key.startswith("drm-engine-capacity-"):
+                capacity = _uint(value)
+                capacities[key[20:]] = capacity if capacity else None
+            else:
+                tokens = value.split()
+                if len(tokens) == 2 and tokens[1] == "ns":
+                    busy = _uint(tokens[0])
+                    if busy is not None:
+                        engines[key[11:]] = ("time", busy, None)
+        elif key.startswith("drm-cycles-"):
+            pending_cycles[key[11:]] = value
+        elif key.startswith("drm-total-cycles-"):
+            total_cycles[key[17:]] = value
+        elif key.startswith("drm-resident-"):
+            tokens = value.split()
+            if tokens and len(tokens) <= 2:
+                amount = _uint(tokens[0])
+                multiplier = _MEM_MULTIPLIERS.get(tokens[1] if len(tokens) == 2 else "")
+                if amount is not None and multiplier is not None:
+                    resident_mem[key[13:]] = amount * multiplier
+        elif key.startswith("drm-shared-"):
+            tokens = value.split()
+            if tokens and len(tokens) <= 2:
+                amount = _uint(tokens[0])
+                multiplier = _MEM_MULTIPLIERS.get(tokens[1] if len(tokens) == 2 else "")
+                if amount is not None and multiplier is not None:
+                    shared_mem[key[11:]] = amount * multiplier
+
+    device = pci_address(device_raw)
+    client = _uint(client_raw)
     if device is None or client is None or not driver:
         return None
-    capacities, engines = {}, {}
-    memory = {"resident": {}, "shared": {}}
-    for key, value in fields.items():
-        if key.startswith("drm-engine-capacity-"):
-            capacity = _uint(value)
-            capacities[key.removeprefix("drm-engine-capacity-")] = capacity if capacity else None
-        for kind in memory:
-            prefix = f"drm-{kind}-"
-            if key.startswith(prefix):
-                tokens = value.split()
-                amount = _uint(tokens[0]) if tokens else None
-                multiplier = {"": 1, "B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3}.get(
-                    tokens[1] if len(tokens) == 2 else ""
-                )
-                if amount is not None and multiplier is not None and len(tokens) <= 2:
-                    memory[kind][key.removeprefix(prefix)] = amount * multiplier
-    for key, value in fields.items():
-        if key.startswith("drm-engine-") and not key.startswith("drm-engine-capacity-"):
-            engine = key.removeprefix("drm-engine-")
-            tokens = value.split()
-            busy = _uint(tokens[0]) if len(tokens) == 2 and tokens[1] == "ns" else None
-            if busy is not None:
-                engines[engine] = ("time", busy, None)
-        elif key.startswith("drm-cycles-"):
-            engine = key.removeprefix("drm-cycles-")
-            busy = _uint(value)
-            total = _uint(fields.get(f"drm-total-cycles-{engine}"))
-            if busy is not None and total is not None and engine not in engines:
+    if pending_cycles:
+        for engine, busy_raw in pending_cycles.items():
+            if engine in engines:
+                continue
+            busy = _uint(busy_raw)
+            total = _uint(total_cycles.get(engine))
+            if busy is not None and total is not None:
                 engines[engine] = ("cycles", busy, total)
-    engines = {key: value for key, value in engines.items() if capacities.get(key, 1) is not None}
+    if capacities:
+        engines = {key: value for key, value in engines.items() if capacities.get(key, 1) is not None}
     return {"device": device, "client_id": client, "driver": driver,
-            "engines": engines, "capacities": capacities, "memory": memory}
+            "engines": engines, "capacities": capacities,
+            "memory": {"resident": resident_mem, "shared": shared_mem}}
 
 
 class DrmClientSampler:
@@ -106,17 +140,19 @@ class DrmClientSampler:
         self.max_gap = max_gap
         self.scan_budget = scan_budget
         self.max_descriptors = max_descriptors
+        self._lock = threading.Lock()
         self.reset()
 
     def reset(self):
-        self._paths = {}
-        self._previous = {}
-        self._last_scan = None
-        self._last_time = None
-        self._active = set()
-        self._scan_complete = True
-        self._inaccessible = 0
-        self._unreadable = {}
+        with self._lock:
+            self._paths = {}
+            self._previous = {}
+            self._last_scan = None
+            self._last_time = None
+            self._active = set()
+            self._scan_complete = True
+            self._inaccessible = 0
+            self._unreadable = {}
 
     @staticmethod
     def _nodes(devices):
@@ -143,39 +179,49 @@ class DrmClientSampler:
             return nodes.get((os.major(info.st_rdev), os.minor(info.st_rdev)))
         return None
 
-    def _record(self, path, nodes):
-        address = self._fd_device(path, nodes)
+    def _record(self, path, nodes, *, address=None, pid_start_cache=None):
+        if address is None:
+            address = self._fd_device(path, nodes)
         if address is None:
             return None
+        proc_dir = path.parent.parent
         try:
-            record = parse_fdinfo(_text(path.parent.parent / "fdinfo" / path.name))
+            record = parse_fdinfo(_text(proc_dir / "fdinfo" / path.name))
         except PermissionError:
             self._unreadable[address] = self._unreadable.get(address, 0) + 1
             return None
         if record is None or record["device"] != address:
             return None
-        try:
-            # PID reuse must not join the old process's sampling interval.
-            process_stat = _text(path.parent.parent / "stat", 8192).rsplit(")", 1)[1].split()
-            start_time = _uint(process_stat[19])
-        except (OSError, IndexError):
-            start_time = None
-        record["owner"] = (path.parent.parent.name, start_time, path.name)
+        pid_name = proc_dir.name
+        if pid_start_cache is not None and pid_name in pid_start_cache:
+            start_time = pid_start_cache[pid_name]
+        else:
+            try:
+                # PID reuse must not join the old process's sampling interval.
+                process_stat = _text(proc_dir / "stat", 8192).rsplit(")", 1)[1].split()
+                start_time = _uint(process_stat[19])
+            except (OSError, IndexError):
+                start_time = None
+            if pid_start_cache is not None:
+                pid_start_cache[pid_name] = start_time
+        record["owner"] = (pid_name, start_time, path.name)
         return record
 
     def _discover(self, nodes):
         records, paths = {}, {}
         checked, started = 0, time.monotonic()
         self._scan_complete, self._inaccessible = True, 0
+        custom_fd_device = self._fd_device is not _DEFAULT_FD_DEVICE
+        pid_start_cache = {}
         try:
             with os.scandir(self.proc) as processes:
                 for proc_entry in processes:
-                    if not proc_entry.name.isdigit():
+                    if not (proc_entry.name.isascii() and proc_entry.name.isdigit()):
                         continue
                     try:
                         if proc_entry.stat().st_uid != self.uid:
                             continue
-                        fd_dir = os.path.join(proc_entry.path, "fd")
+                        fd_dir = f"{proc_entry.path}/fd"
                         with os.scandir(fd_dir) as descriptors:
                             for fd_entry in descriptors:
                                 checked += 1
@@ -183,9 +229,19 @@ class DrmClientSampler:
                                     self._scan_complete = False
                                     self._paths = paths
                                     return records
-                                path = Path(fd_entry.path)
                                 try:
-                                    record = self._record(path, nodes)
+                                    if custom_fd_device:
+                                        path = Path(fd_entry.path)
+                                        record = self._record(path, nodes, pid_start_cache=pid_start_cache)
+                                    else:
+                                        info = fd_entry.stat(follow_symlinks=True)
+                                        if not stat.S_ISCHR(info.st_mode):
+                                            continue
+                                        address = nodes.get((os.major(info.st_rdev), os.minor(info.st_rdev)))
+                                        if address is None:
+                                            continue
+                                        path = Path(fd_entry.path)
+                                        record = self._record(path, nodes, address=address, pid_start_cache=pid_start_cache)
                                 except OSError:
                                     continue
                                 if record is not None:
@@ -215,6 +271,10 @@ class DrmClientSampler:
         return records, missing
 
     def sample(self, devices):
+        with self._lock:
+            return self._sample_locked(devices)
+
+    def _sample_locked(self, devices):
         now = self.clock()
         supplied = {address: Path(path) for key, path in devices.items()
                     if (address := pci_address(key)) is not None}
@@ -247,8 +307,12 @@ class DrmClientSampler:
         else:
             self._paths.clear()
         results, next_previous = {}, {}
+        rows_by_addr = {}
+        for key, record in records.items():
+            rows_by_addr.setdefault(key[0], []).append((key, record))
+        node_addresses = set(nodes.values())
         for address in supplied:
-            rows = [(key, record) for key, record in records.items() if key[0] == address]
+            rows = rows_by_addr.get(address, ())
             totals, capacities, unknown, memories = {}, {}, set(), {}
             for key, record in rows:
                 previous = self._previous.get(key, {})
@@ -295,7 +359,7 @@ class DrmClientSampler:
                 status = "suspended"
             elif not rows:
                 status = "unreadable" if self._unreadable.get(address) or self._inaccessible else "no-clients"
-                if address not in nodes.values():
+                if address not in node_addresses:
                     status = "unavailable"
             else:
                 status = "available" if percent is not None else "warmup" if engines else "unavailable"
@@ -308,3 +372,6 @@ class DrmClientSampler:
                                 "client_memory": memories, "client_memory_truncated": len(rows) > 64}
         self._previous = next_previous
         return results
+
+
+_DEFAULT_FD_DEVICE = DrmClientSampler._fd_device

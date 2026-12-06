@@ -8,11 +8,11 @@ import re
 import shutil
 import subprocess
 
+import _sys_common
 from i18n import tr
 import io_utils
 
 _DEV_PATH_RE = re.compile(r"^/dev/(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,63}){0,2}$")
-_MOUNT_OCTAL_RE = re.compile(r"\\([0-7]{3})")
 _ENABLED_STATES = frozenset({"enabled", "enabled-runtime", "static"})
 
 
@@ -21,7 +21,7 @@ def _env() -> dict[str, str]:
 
 
 def _decode_mount_field(raw: str) -> str:
-    return _MOUNT_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), raw)
+    return _sys_common.decode_octal_escapes(raw)
 
 
 def _validate_dev_path(dev_path: str) -> str:
@@ -73,8 +73,7 @@ def _batch_unit_states(units: tuple[str, ...]) -> dict[str, dict[str, str]]:
             return {}
     except (OSError, subprocess.SubprocessError):
         return {}
-    import live_probe
-    return live_probe.parse_systemctl_show(res.stdout)
+    return _sys_common.parse_systemctl_show(res.stdout)
 
 
 def _extract_mountpoints(node: dict) -> list[str]:
@@ -112,7 +111,7 @@ def _collect_partitions(nodes: list[dict], *, removable: bool) -> list[dict]:
         out.append({
             "name": node.get("name", ""),
             "path": node.get("path") or f"/dev/{node.get('name', '')}",
-            "size": int(node.get("size") or 0),
+            "size": _sys_common.safe_int(node.get("size"), 0),
             "type": node.get("type") or "",
             "fstype": node.get("fstype") or "",
             "mountpoint": mp,
@@ -149,7 +148,7 @@ def read_disks() -> list[dict]:
             "name": dev.get("name", ""),
             "path": dev.get("path") or f"/dev/{dev.get('name', '')}",
             "model": (dev.get("model") or dev.get("name") or "").strip(),
-            "size": int(dev.get("size") or 0),
+            "size": _sys_common.safe_int(dev.get("size"), 0),
             "tran": (dev.get("tran") or "").upper(),
             "removable": removable,
             "partitions": children,
@@ -198,7 +197,11 @@ def read_usb_devices() -> list[dict]:
         return []
     items = []
     seen = set()
-    for entry in sorted(root.iterdir()):
+    try:
+        entries = sorted(root.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
         # Skip interface sub-entries (e.g. 1-2:1.0) while preserving distinct identical devices (e.g. 1-2 vs 1-3).
         if ":" in entry.name:
             continue

@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 import subprocess
 import base64
+import _sys_common
+import io_utils
 import session_settings
 
 from appearance import BASE, _commit, preferences_path
@@ -25,18 +27,21 @@ APP_TYPES = {"browser": ("x-scheme-handler/http", "x-scheme-handler/https"),
              "text": ("text/plain",), "pdf": ("application/pdf",),
              "image": ("image/png", "image/jpeg"), "video": ("video/mp4",)}
 DESKTOP_ID = re.compile(r"[^/\x00\r\n]+\.desktop\Z")
+_POWER_TIMEOUT_RE = re.compile(r"^\s*timeout\s+([0-9]+)(?:\s|$)", re.MULTILINE)
+_UUID_LOOSE_RE = re.compile(r"[0-9a-fA-F-]{36}")
+_UUID_STRICT_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 
 def run(argv, *, timeout=8, check=True):
     result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
-                            env=dict(os.environ, LC_ALL="C"))
+                            env=io_utils.c_utf8_env())
     if check and result.returncode:
         raise RuntimeError((result.stderr or result.stdout).strip()[-500:] or str(argv[0]))
     return result.stdout.strip()
 
 
-def config_home():
-    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+def config_home() -> Path:
+    return io_utils.xdg_config_home()
 
 
 def _gio():
@@ -107,9 +112,8 @@ def _power_commands(config):
         return None
 
 
-def _power_timers_enabled(config):
-    return any(int(seconds) > 0 for seconds in
-               re.findall(r"^\s*timeout\s+([0-9]+)(?:\s|$)", config, re.MULTILINE))
+def _power_timers_enabled(config: str) -> bool:
+    return any(int(seconds) > 0 for seconds in _POWER_TIMEOUT_RE.findall(config))
 
 
 def validate_power(values):
@@ -143,8 +147,6 @@ def render_power(values):
 
 
 def save_power(values, *, base=None, state_path=None, reload=True):
-    import fcntl
-
     base = Path(base or BASE)
     state = Path(state_path or preferences_path().with_name("power.json"))
     values = validate_power(values)
@@ -152,9 +154,9 @@ def save_power(values, *, base=None, state_path=None, reload=True):
     (base / "swayidle").mkdir(parents=True, exist_ok=True)
     files = {base / "swayidle/managed.conf": render_power(values).encode(),
              state: (json.dumps(values) + "\n").encode()}
-    # Keep a concurrent Apply from being rolled back by an earlier failed reload.
-    with (state.parent / "power.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    # Use io_utils.reentrant_file_lock so sleep_guard.apply_timers() re-enters the
+    # same per-thread lock instead of self-deadlocking on a second flock fd.
+    with io_utils.reentrant_file_lock(state.parent / "power.lock", mode=0o600):
         previous_enabled = power_state(base=base, state_path=state)["timers_enabled"]
         original = {path: (path.read_bytes(), path.stat().st_mode & 0o7777)
                     if path.exists() else (None, None) for path in files}
@@ -199,11 +201,7 @@ def service_state():
         all_units = [unit for units in MANAGED_UNITS.values() for unit in units]
         output = run(["systemctl", "--user", "show", *all_units,
                       "--property=Id,UnitFileState,ActiveState"], check=False)
-        by_id = {}
-        for block in output.split("\n\n"):
-            values = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
-            if "Id" in values:
-                by_id[values["Id"]] = values
+        by_id = _sys_common.parse_systemctl_show(output)
         result = {}
         for group, units in MANAGED_UNITS.items():
             states = [by_id.get(unit, {}).get("UnitFileState", "") for unit in units]
@@ -287,6 +285,13 @@ def external_startup(*, home=None, config_dirs=None, owned_ids=()):
     for root in reversed([home, *map(Path, config_dirs)]):
         for path in sorted((root / "autostart").glob("*.desktop")):
             effective[path.name] = path
+    try:
+        import gi
+        gi.require_version("GioUnix", "2.0")
+        from gi.repository import GioUnix
+        desktop_cls = GioUnix.DesktopAppInfo
+    except (ImportError, ValueError):
+        desktop_cls = _gio().DesktopAppInfo
     result = []
     for identifier, path in sorted(effective.items()):
         if identifier in owned_ids:
@@ -303,13 +308,6 @@ def external_startup(*, home=None, config_dirs=None, owned_ids=()):
             if entry.get("Type", "Application") != "Application":
                 continue
             try:
-                try:
-                    import gi
-                    gi.require_version("GioUnix", "2.0")
-                    from gi.repository import GioUnix
-                    desktop_cls = GioUnix.DesktopAppInfo
-                except (ImportError, ValueError):
-                    desktop_cls = _gio().DesktopAppInfo
                 app = desktop_cls.new_from_filename(str(path))
             except TypeError:
                 # Gio rejects entries with a missing TryExec or incomplete
@@ -433,21 +431,8 @@ def remove_startup(identifier, *, home=None):
                            + str(error)) from error
 
 
-def _nm_fields(line):
-    fields, value, escaped = [], [], False
-    for char in line:
-        if escaped:
-            value.append(char)
-            escaped = False
-        elif char == "\\":
-            escaped = True
-        elif char == ":":
-            fields.append("".join(value))
-            value = []
-        else:
-            value.append(char)
-    fields.append("".join(value))
-    return fields
+def _nm_fields(line: str) -> list[str]:
+    return _sys_common.split_nmcli_terse(line)
 
 
 def network_state():
@@ -455,14 +440,14 @@ def network_state():
     profiles = []
     for line in output.splitlines():
         fields = _nm_fields(line)
-        if len(fields) == 4 and re.fullmatch(r"[0-9a-fA-F-]{36}", fields[0]):
+        if len(fields) == 4 and _UUID_LOOSE_RE.fullmatch(fields[0]):
             profiles.append({"id": fields[0], "name": fields[1], "type": fields[2],
                              "device": "" if fields[3] == "--" else fields[3]})
     return profiles
 
 
 def activate_connection(identifier, enabled):
-    if (not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", identifier)
+    if (not isinstance(identifier, str) or not _UUID_STRICT_RE.fullmatch(identifier)
             or not isinstance(enabled, bool)):
         raise ValueError(tr("Choose a saved network connection.", "请选择已保存的网络连接。"))
     run(["nmcli", "--wait", "30", "connection", "up" if enabled else "down", "uuid", identifier], timeout=35)

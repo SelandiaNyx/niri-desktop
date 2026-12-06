@@ -127,14 +127,18 @@ fn read_exclusive_zone_cached() -> i32 {
                 if let Some(cached) = guard.value {
                     return cached;
                 }
-            } else if let Some(parsed) = fs::read_to_string(&path)
-                .ok()
-                .and_then(|v| v.trim().parse::<i32>().ok())
-                .filter(|&v| v > 0)
-            {
+            } else {
+                let parsed = mtime.and_then(|_| {
+                    fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|v| v.trim().parse::<i32>().ok())
+                        .filter(|&v| v > 0)
+                });
                 guard.mtime = mtime;
-                guard.value = Some(parsed);
-                return parsed;
+                guard.value = parsed;
+                if let Some(value) = parsed {
+                    return value;
+                }
             }
         }
     }
@@ -145,24 +149,60 @@ fn read_exclusive_zone_cached() -> i32 {
         .unwrap_or(0)
 }
 
+fn finite_or_zero(value: f64) -> f64 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
+fn escape_json_controls(escaped: String) -> String {
+    if !escaped.bytes().any(|b| b < 0x20) {
+        return escaped;
+    }
+    let mut out = String::with_capacity(escaped.len());
+    for ch in escaped.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 unsafe fn class(widget: *mut c_void, name: &[u8]) -> bool {
-    unsafe { gtk_style_context_has_class(gtk_widget_get_style_context(widget), name.as_ptr().cast()) != 0 }
+    unsafe {
+        if widget.is_null() {
+            return false;
+        }
+        let ctx = gtk_widget_get_style_context(widget);
+        !ctx.is_null() && gtk_style_context_has_class(ctx, name.as_ptr().cast()) != 0
+    }
 }
 
 unsafe fn colors(widget: *mut c_void, values: &mut Vec<String>) {
     unsafe {
-        if gtk_widget_get_visible(widget) == 0 || gtk_widget_get_child_visible(widget) == 0 {
+        if widget.is_null() || gtk_widget_get_visible(widget) == 0 || gtk_widget_get_child_visible(widget) == 0 {
             return;
         }
         if class(widget, b"island\0") || class(widget, b"pill\0") || class(widget, b"segment\0") {
-            let mut c = Color {
-                r: 0.,
-                g: 0.,
-                b: 0.,
-                a: 0.,
-            };
-            gtk_style_context_get_background_color(gtk_widget_get_style_context(widget), 0, &mut c);
-            values.push(format!("[{},{},{},{}]", c.r, c.g, c.b, c.a));
+            let ctx = gtk_widget_get_style_context(widget);
+            if !ctx.is_null() {
+                let mut c = Color {
+                    r: 0.,
+                    g: 0.,
+                    b: 0.,
+                    a: 0.,
+                };
+                gtk_style_context_get_background_color(ctx, 0, &mut c);
+                values.push(format!(
+                    "[{},{},{},{}]",
+                    finite_or_zero(c.r),
+                    finite_or_zero(c.g),
+                    finite_or_zero(c.b),
+                    finite_or_zero(c.a)
+                ));
+            }
         }
         if g_type_check_instance_is_a(widget, gtk_container_get_type()) != 0 {
             let list = gtk_container_get_children(widget);
@@ -183,7 +223,9 @@ unsafe fn stacks(widget: *mut c_void, values: &mut Vec<String>) {
             let selected = if name.is_null() {
                 String::new()
             } else {
-                std::ffi::CStr::from_ptr(name).to_string_lossy().replace('\\',"\\\\").replace('"',"\\\"")
+                escape_json_controls(
+                    std::ffi::CStr::from_ptr(name).to_string_lossy().replace('\\',"\\\\").replace('"',"\\\"")
+                )
             };
             let (mut min, mut nat) = (0, 0);
             gtk_widget_get_preferred_height_for_width(
@@ -278,11 +320,11 @@ unsafe fn union_rounded_rect(region: *mut c_void, rectangle: &Rect, radius: i32)
             } else {
                 0
             };
-            let width = (rectangle.width - 2 * inset).max(0);
+            let width = rectangle.width.saturating_sub(inset.saturating_mul(2)).max(0);
             if width > 0 {
                 let stripe = Rect {
-                    x: rectangle.x + inset,
-                    y: rectangle.y + row,
+                    x: rectangle.x.saturating_add(inset),
+                    y: rectangle.y.saturating_add(row),
                     width,
                     height: 1,
                 };
@@ -290,29 +332,29 @@ unsafe fn union_rounded_rect(region: *mut c_void, rectangle: &Rect, radius: i32)
             }
         }
         // Coalesced flat interior block
-        let mid_height = rectangle.height - 2 * r_int;
+        let mid_height = rectangle.height.saturating_sub(r_int.saturating_mul(2));
         if mid_height > 0 {
             let middle = Rect {
                 x: rectangle.x,
-                y: rectangle.y + r_int,
+                y: rectangle.y.saturating_add(r_int),
                 width: rectangle.width,
                 height: mid_height,
             };
             cairo_region_union_rectangle(region, &middle);
         }
         // Bottom rounded rows
-        for row in (rectangle.height - r_int)..rectangle.height {
+        for row in (rectangle.height.saturating_sub(r_int))..rectangle.height {
             let distance = row as f64 + 0.5 - (rectangle.height as f64 - r);
             let inset = if distance > 0.0 {
                 (r - (r * r - distance * distance).max(0.0).sqrt()).ceil() as i32
             } else {
                 0
             };
-            let width = (rectangle.width - 2 * inset).max(0);
+            let width = rectangle.width.saturating_sub(inset.saturating_mul(2)).max(0);
             if width > 0 {
                 let stripe = Rect {
-                    x: rectangle.x + inset,
-                    y: rectangle.y + row,
+                    x: rectangle.x.saturating_add(inset),
+                    y: rectangle.y.saturating_add(row),
                     width,
                     height: 1,
                 };
@@ -361,20 +403,26 @@ unsafe fn update(widget: *mut c_void) {
                 gtk_widget_get_preferred_height_for_width(child, alloc_w, &mut minimum, &mut natural);
                 let height = natural.max(44);
                 preferred = height;
-                let prev_req = map
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.get(&key).map(|s| s.last_requested_height))
-                    .unwrap_or(0);
-                if height != alloc_h && height != prev_req {
+                let should_resize = if height != alloc_h {
                     if let Ok(mut guard) = map.lock() {
                         let entry = guard.entry(key).or_insert(WindowState {
                             sig: None,
                             last_requested_height: 0,
                             geometry_written: false,
                         });
-                        entry.last_requested_height = height;
+                        if entry.last_requested_height != height {
+                            entry.last_requested_height = height;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
                     }
+                } else {
+                    false
+                };
+                if should_resize {
                     gtk_widget_set_size_request(widget, -1, height);
                     gtk_window_resize(widget, 1, 1);
                 }
@@ -412,11 +460,13 @@ unsafe fn update(widget: *mut c_void) {
         }
         if changed {
             let region = cairo_region_create();
-            for (rectangle, radius) in &rectangles {
-                union_rounded_rect(region, rectangle, *radius);
+            if !region.is_null() {
+                for (rectangle, radius) in &rectangles {
+                    union_rounded_rect(region, rectangle, *radius);
+                }
+                gdk_window_input_shape_combine_region(native, region, 0, 0);
+                cairo_region_destroy(region);
             }
-            gdk_window_input_shape_combine_region(native, region, 0, 0);
-            cairo_region_destroy(region);
         }
         if let Some(root) = env::var_os("SELANDIA_EWW_GEOMETRY") {
             let root = PathBuf::from(root);
@@ -466,7 +516,11 @@ unsafe fn update(widget: *mut c_void) {
                 );
                 let temporary = root.join(format!("{}.{}.partial", kind, key));
                 if fs::write(&temporary, text).is_ok() {
-                    let _ = fs::rename(temporary, final_path);
+                    if fs::rename(&temporary, &final_path).is_err() {
+                        let _ = fs::remove_file(&temporary);
+                    }
+                } else {
+                    let _ = fs::remove_file(&temporary);
                 }
             }
         }
@@ -494,7 +548,7 @@ unsafe extern "C" fn destroyed(widget: *mut c_void, _data: *mut c_void) {
 
 unsafe fn attach(window: *mut c_void) {
     unsafe {
-        if g_type_check_instance_is_a(window, gtk_window_get_type()) == 0 {
+        if window.is_null() || g_type_check_instance_is_a(window, gtk_window_get_type()) == 0 {
             return;
         }
         let key = b"selandia-input-attached\0".as_ptr().cast();

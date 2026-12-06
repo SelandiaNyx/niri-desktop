@@ -16,8 +16,11 @@ import subprocess
 import sys
 import tempfile
 
+import io_utils
+
 CONFIG = Path("/etc/bluetooth/main.conf")
 SECTION = re.compile(r"^\s*\[([^\]]+)\]\s*(?:[#;].*)?$")
+_AUTO_ENABLE_LINE_RE = re.compile(r"\s*AutoEnable\s*=", re.IGNORECASE)
 OPTION = re.compile(r"^(\s*)AutoEnable\s*=\s*(true|false)\s*$", re.IGNORECASE)
 
 
@@ -37,7 +40,7 @@ def policy_lines(source):
                 if section_start is not None:
                     raise ValueError("Duplicate BlueZ [Policy] section")
                 section_start = index
-        if section == "Policy" and re.match(r"\s*AutoEnable\s*=", line, re.IGNORECASE):
+        if section == "Policy" and _AUTO_ENABLE_LINE_RE.match(line):
             option = OPTION.match(line.rstrip("\r\n"))
             if not option:
                 raise ValueError("Invalid BlueZ AutoEnable value")
@@ -76,13 +79,15 @@ def read_state(*, path=CONFIG):
 def write_policy(enabled, *, path=CONFIG):
     """Atomic update with a timestamped backup; test paths are not exposed by CLI."""
     path = Path(path)
-    if path.is_symlink() or path.exists() and not path.is_file():
+    if path.is_symlink() or (path.exists() and not path.is_file()):
         raise ValueError("Refusing non-regular BlueZ configuration")
-    previous = path.read_text() if path.exists() else ""
+    exists = path.exists()
+    raw_previous = path.read_bytes() if exists else b""
+    previous = raw_previous.decode("utf-8") if exists else ""
     rendered = render_policy(previous, enabled)
     if rendered == previous:
         return None
-    metadata = path.stat() if path.exists() else None
+    metadata = path.stat() if exists else None
     if not path.parent.is_dir():
         raise FileNotFoundError(str(path.parent))
     backup = None
@@ -91,21 +96,30 @@ def write_policy(enabled, *, path=CONFIG):
         backup = path.with_name(path.name + ".selandia-" + timestamp)
         # Exclusive creation prevents an existing path from being overwritten.
         with backup.open("xb") as destination:
-            destination.write(path.read_bytes())
+            destination.write(raw_previous)
+            destination.flush()
+            os.fsync(destination.fileno())
         shutil.copystat(path, backup)
     descriptor, name = tempfile.mkstemp(prefix=".selandia-bluez-", dir=path.parent)
+    tmp_path = Path(name)
     try:
-        with os.fdopen(descriptor, "w") as stream:
-            os.fchmod(stream.fileno(), stat.S_IMODE(metadata.st_mode) if metadata else 0o644)
-            if metadata and os.geteuid() == 0:
-                os.fchown(stream.fileno(), metadata.st_uid, metadata.st_gid)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            descriptor = -1
             stream.write(rendered)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(name, path)
+            os.fchmod(stream.fileno(), stat.S_IMODE(metadata.st_mode) if metadata else 0o644)
+            if metadata and os.geteuid() == 0:
+                os.fchown(stream.fileno(), metadata.st_uid, metadata.st_gid)
+        os.replace(tmp_path, path)
+        io_utils.fsync_directory(path.parent)
     finally:
-        if os.path.exists(name):
-            os.unlink(name)
+        if descriptor >= 0:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        tmp_path.unlink(missing_ok=True)
     return str(backup) if backup else None
 
 
