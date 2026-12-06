@@ -3,12 +3,19 @@
 Protocol: https://niri-wm.github.io/niri/IPC.html
 Niri sends complete window/workspace snapshots when a stream connects.
 """
+from __future__ import annotations
+
 import copy
 import json
+import logging
 import os
 import socket
 import threading
 import time
+
+import _desktop_event_loop as _event_loop
+
+_LOG = logging.getLogger(__name__)
 
 MAX_MESSAGE = 8 * 1024 * 1024
 MIN_BACKOFF = 1.0
@@ -176,11 +183,7 @@ class DesktopFeed:
             if state.outputs_version:
                 self.outputs_version += 1
                 state.outputs_version = 0
-        if self.on_change is not None:
-            try:
-                self.on_change()
-            except Exception:
-                pass
+        _event_loop.safe_callback(self.on_change, _LOG, 'niri-events')
 
     def run(self):
         retry = MIN_BACKOFF
@@ -215,6 +218,8 @@ class DesktopFeed:
                         pending = bytearray(lines.pop())
                         updated = False
                         for line in lines:
+                            if not line:
+                                continue
                             event = json.loads(line)
                             if not acknowledged:
                                 if event != {'Ok': 'Handled'}:
@@ -230,12 +235,14 @@ class DesktopFeed:
                                 ready_since = time.monotonic()
                             elif time.monotonic() - ready_since > 5.0:
                                 retry = MIN_BACKOFF
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                _LOG.debug('niri-events stream reconnecting: %s', exc)
             if ready_since is not None and time.monotonic() - ready_since > 5.0:
                 retry = MIN_BACKOFF
             # Never present stale app/workspace state across a disconnect.
             self.publish(DesktopState())
-            if self.stopping.wait(retry):
+            if _event_loop.sleep_backoff(
+                retry, self.stopping.is_set, self.stopping, poll=0.25, minimum=0.0, maximum=MAX_BACKOFF
+            ):
                 break
-            retry = min(retry * 2, MAX_BACKOFF)
+            retry = _event_loop.backoff_delay(retry, minimum=MIN_BACKOFF, maximum=MAX_BACKOFF)

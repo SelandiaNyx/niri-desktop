@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import colorsys
 import json
+import logging
 from pathlib import Path
 import re
 
@@ -46,6 +47,9 @@ SWAYNC_CONTENT_INSET = 16
 SWAYNC_CONTENT_BORDER = 1
 SWAYNC_CONTENT_WIDTH = SWAYNC_OUTER_WIDTH - 2 * (SWAYNC_CONTENT_INSET + SWAYNC_CONTENT_BORDER)
 SWAYNC_TOP_GAP = 12
+
+_LOG = logging.getLogger(__name__)
+_INI_SECTION_RE = re.compile(r"\s*\[([^]]+)\]\s*")
 
 
 def _scope_panel_css(css: str) -> str:
@@ -112,7 +116,7 @@ def _replace_ini(source: str, section: str, values: dict) -> str:
     output = []
     section_seen = section == ""
     for line in lines:
-        match = re.fullmatch(r"\s*\[([^]]+)\]\s*", line)
+        match = _INI_SECTION_RE.fullmatch(line)
         if match:
             if active == section:
                 output.extend(f"{key}={value}" for key, value in left.items())
@@ -217,7 +221,7 @@ def _render_panel(*, accent_hover, aliases, bg, card_alpha, card_edge, css_heade
 .panel-title {{ color: {r['on_surface']}; font-size: {px('headline')}; font-weight: 700; letter-spacing: -.2px; }}
 .subtitle, .hint, .control-label {{ color: {r['on_surface_variant']}; font-size: {px('body')}; }}
 .eyebrow, .section-title, .message-role {{ color: {r['on_surface_variant']}; font-family: {mono_family}; font-size: {px('overline')}; font-weight: 700; letter-spacing: 1.5px; }}
-.clock {{ color: {r['on_surface']}; font-family: {mono_family}; font-size: {px('display')}; font-weight: 300; letter-spacing: -.6px; font-feature-settings: "tnum 1"; }}
+.clock {{ color: {r['on_surface']}; font-family: {mono_family}; font-size: {px('display')}; font-weight: 300; letter-spacing: -.6px; font-feature-settings: "tnum"; }}
 .card, .message, .metric-card, .pulse-card, .application-audio {{ padding: 13px 21px;
     border: 1px solid @draft_line;
     background-color: {rgba(r['surface_container'], card_alpha)};
@@ -279,7 +283,7 @@ progressbar trough, .metric-progress trough {{ min-height: 4px; border: 1px soli
     background-color: {rgba(r['surface_sunken'], .96)}; background-image: none; }}
 progressbar progress, .metric-progress progress {{ min-height: 4px; border: none; border-radius: 1px;
     background-color: @miku_teal; background-image: none; }}
-.metric-value, .network-rate, .quick-slider-value, .pulse-value {{ font-family: {mono_family}; font-feature-settings: "tnum 1"; }}
+.metric-value, .network-rate, .quick-slider-value, .pulse-value {{ font-family: {mono_family}; font-feature-settings: "tnum"; }}
 .spec-value {{ font-family: {spec_family}; }}
 .metric-value, .network-rate {{ color: {r['primary']}; font-weight: 700; letter-spacing: -.3px; }}
 .metric-value {{ font-size: {type_sizes['headline']:g}px; }}
@@ -376,7 +380,7 @@ button.calendar-secondary:checked, button.calendar-secondary:active {{ color: {r
 .glass-calendar button.calendar-nav-btn:hover {{ color: {r['on_primary_container']}; background-color: {r['primary_container']}; border-color: @miku_teal; }}
 .glass-calendar button.calendar-day-btn {{ background: transparent; background-image: none; border: 1px solid transparent; box-shadow: none;
     padding: 4px 2px; min-width: 32px; min-height: 30px; border-radius: {MD3_SHAPE['badge']}px;
-    font-family: {mono_family}; font-size: {px('body')}; font-weight: 600; color: {r['on_surface']}; font-feature-settings: "tnum 1"; }}
+    font-family: {mono_family}; font-size: {px('body')}; font-weight: 600; color: {r['on_surface']}; font-feature-settings: "tnum"; }}
 .glass-calendar button.calendar-day-btn:hover {{ background-color: {r['surface_container_high']}; border-color: @draft_line_strong; }}
 .glass-calendar button.calendar-day-btn.today {{ border: 1.5px solid @miku_teal; color: {r['primary']};
     background-color: transparent; border-radius: 3px; font-weight: 800; }}
@@ -522,8 +526,8 @@ def _render_lock(*, accent, base, bg, border, danger, dark_mode, font, ink, opac
         import frontend_state
         use_bg_art = bool(frontend_state.get("power.lock_blur", True))
         show_failed = bool(frontend_state.get("power.lock_show_failed", True))
-    except Exception:
-        pass
+    except (ImportError, OSError, ValueError, TypeError) as exc:
+        _LOG.debug("Falling back to default swaylock preferences: %s", exc)
     img_path = "~/.config/niri/assets/miku/miku-lock-dark.png" if dark_mode else "~/.config/niri/assets/miku/miku-lock-light.png"
     rendered = _replace_ini((base / "swaylock/config").read_text(), "", {
         "color": bg[1:],
@@ -649,7 +653,7 @@ button {{ background: transparent; border: none; box-shadow: none; }}
 .segment .pill.resources:focus, .segment .pill.current-app:focus {{ outline: none; box-shadow: inset 0 0 0 2px @miku_teal; }}
 .workspace {{ color: {r['on_surface_variant']}; font-family: {mono_family}; background: transparent;
     border: none; border-bottom: 2px solid transparent; border-radius: 2px; padding: 3px 7px; min-width: 24px; font-weight: 600;
-    font-feature-settings: "tnum 1";
+    font-feature-settings: "tnum";
     transition: background-color 120ms ease-out, color 120ms ease-out, border-color 120ms ease-out; }}
 .workspace:hover, .pill:hover {{ color: {r['on_surface']}; background: {r['surface_container']}; border-radius: 3px; }}
 .workspace.active, .workspace:active {{ color: {r['on_surface']}; background: {r['surface_container']};
@@ -669,8 +673,8 @@ button {{ background: transparent; border: none; box-shadow: none; }}
 .resource.temp {{ border-bottom-color: {p['warning']}; }}
 .resource-icon {{ color: {r['on_surface_variant']}; font-family: {mono_family}; font-size: {icon_px:g}px; font-weight: 700; margin-right: 3px; }}
 .pill.network-btn .resource-icon {{ color: @miku_teal; }}
-.resource-value {{ color: {r['on_surface']}; font-family: {mono_family}; font-size: {val_px:g}px; font-weight: 700; font-feature-settings: "tnum 1"; }}
-.clock-time {{ color: {r['on_surface']}; font-family: {mono_family}; font-size: {round(size * 1.24, 2):g}px; font-weight: 300; letter-spacing: -0.4px; font-feature-settings: "tnum 1"; }}
+.resource-value {{ color: {r['on_surface']}; font-family: {mono_family}; font-size: {val_px:g}px; font-weight: 700; font-feature-settings: "tnum"; }}
+.clock-time {{ color: {r['on_surface']}; font-family: {mono_family}; font-size: {round(size * 1.24, 2):g}px; font-weight: 300; letter-spacing: -0.4px; font-feature-settings: "tnum"; }}
 .clock-date {{ color: {r['on_surface_variant']}; font-family: {mono_family}; font-size: {date_px:g}px; font-weight: 600; letter-spacing: .05em; margin-top: 0; }}
 .island {{ background-color: {isl_bg};
     background-image: url("../assets/miku/miku-01-mark.svg");

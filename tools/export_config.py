@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Export a hardware-neutral checkout without logs, history or user state."""
+from __future__ import annotations
+
 import argparse
 import datetime
 import gzip

@@ -1,10 +1,15 @@
 """Bounded PulseAudio detection and audio settings for owned wallpaper streams."""
+from __future__ import annotations
+
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import time
+
+import io_utils
 
 DEFAULTS = {"muted": False, "volume": 50}
 _STREAM_STATE_KEYS = {
@@ -27,7 +32,7 @@ def validate(value=None):
 def environment():
     # An explicit server prevents libpulse from auto-starting an unrelated daemon
     # or escaping a test's private runtime directory to the user's real session.
-    runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    runtime = io_utils.xdg_runtime_dir()
     return dict(os.environ, PULSE_SERVER=os.environ.get("PULSE_SERVER") or f"unix:{runtime}/pulse/native")
 
 
@@ -49,9 +54,10 @@ def saved_stream_target(kind="video"):
     keys = _STREAM_STATE_KEYS.get(kind, ())
     if not keys:
         return None
-    state = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "wireplumber/stream-properties"
+    state = io_utils.xdg_state_home() / "wireplumber/stream-properties"
     try:
-        if state.stat().st_size > 2_000_000:
+        info = state.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_size > 2_000_000:
             return None
         lines = state.read_text(encoding="utf-8", errors="ignore").splitlines()
     except OSError:
@@ -114,7 +120,7 @@ def wait_for_sinks(kind="video", *, timeout=3.0, poll_interval=0.1):
 
 
 def runtime_path():
-    return Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "selandia-wallpaper-renderer.json"
+    return io_utils.xdg_runtime_dir() / "selandia-wallpaper-renderer.json"
 
 
 def process_identity(pid):
@@ -123,8 +129,8 @@ def process_identity(pid):
     path = Path(f"/proc/{pid}/stat")
     if path.stat().st_uid != os.getuid():
         raise ValueError("Renderer belongs to another user")
-    fields = path.read_text().rsplit(")", 1)[1].split()
-    if fields[0] == "Z":
+    fields = path.read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+    if fields[0] in ("Z", "X", "x"):
         raise ValueError("Renderer exited")
     return {"pid": pid, "start": int(fields[19]), "parent": int(fields[1])}
 

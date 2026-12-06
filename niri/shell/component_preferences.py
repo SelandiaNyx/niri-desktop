@@ -1,13 +1,17 @@
 """Daily Rust components; legacy choices migrate safely to current defaults."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import shutil
 import sys
 import time
-from datetime import datetime,timezone
+
 from appearance import BASE, _commit, _lock
 from i18n import tr
+import io_utils
 
 DEFAULTS = {'bar':'eww', 'launcher':'anyrun', 'terminal':'alacritty'}
 CHOICES = {kind:(value,) for kind,value in DEFAULTS.items()}
@@ -54,8 +58,11 @@ def health(event, detail=''):
     try:
         import session_identity
         pid,uid,_=session_identity.peer(os.environ['NIRI_SOCKET'])
-        start=Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()[19]
-        boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        stat_fields = io_utils.read_proc_stat_fields(pid)
+        if stat_fields is None:
+            raise ValueError('unavailable proc stat')
+        start = stat_fields[1]
+        boot=Path('/proc/sys/kernel/random/boot_id').read_text(encoding='utf-8').strip()
         record['session']=f'{boot}:{pid}:{start}';record['uid']=uid
     except (OSError,ValueError,KeyError):record['session']=None
     try:
@@ -74,7 +81,8 @@ def health(event, detail=''):
                 _commit({log: ('\n'.join(existing) + '\n').encode()})
             else:
                 log.parent.mkdir(parents=True, exist_ok=True)
-                with log.open('a', encoding='utf-8') as stream:
+                fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, 'w', encoding='utf-8') as stream:
                     stream.write(line + '\n')
                     stream.flush()
     except (OSError,RuntimeError) as error:
@@ -104,14 +112,18 @@ def stability():
 
 
 def path():
-    return Path(os.environ.get('XDG_STATE_HOME', str(Path.home()/'.local/state'))) / 'selandia-niri/components.json'
+    return io_utils.xdg_state_home() / 'selandia-niri/components.json'
 
 
 def load():
-    try:
-        raw = json.loads(path().read_text())
-    except (OSError, ValueError):
+    target = path()
+    if target.is_symlink():
         raw = {}
+    else:
+        try:
+            raw = json.loads(target.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            raw = {}
     if not isinstance(raw,dict):raw={}
     return {key:raw.get(key) if raw.get(key) in choices else DEFAULTS[key] for key,choices in CHOICES.items()}
 
@@ -155,7 +167,7 @@ def choose_many(updates, *, restart=True):
             if socket and effective('bar',values)=='eww':
                 import bar_backend
                 deadline=time.monotonic()+20
-                info=Path(os.environ.get('XDG_RUNTIME_DIR','/run/user/'+str(os.getuid())))/'selandia-eww-runtime.json'
+                info = io_utils.xdg_runtime_dir() / 'selandia-eww-runtime.json'
                 while time.monotonic()<deadline:
                     try:
                         data=json.loads(info.read_text())

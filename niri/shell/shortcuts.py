@@ -6,6 +6,8 @@ truncated sentence. User data - commands, custom overlay titles, device and file
 names - is preserved verbatim in both languages. ``search`` additionally indexes
 both languages so one query finds the same binding either way.
 """
+from __future__ import annotations
+
 import os
 from pathlib import Path
 import re
@@ -23,6 +25,10 @@ _INCLUDE_RE = re.compile(
     re.M,
 )
 _MAX_INCLUDE_VISITS = 256
+_BINDS_SECTION_RE = re.compile(r"(?m)^\s*binds\s*\{")
+_POWER_ON_RE = re.compile(r'"niri"\s+"msg"\s+"action"\s+"power-on-monitors"')
+_QUOTED_ARG_RE = re.compile(r'"([^"\\]*)"')
+_HOTKEY_TITLE_RE = re.compile(r'hotkey-overlay-title="([^"\n]+)"')
 
 
 def _mask_kdl_comments(source: str) -> str:
@@ -48,7 +54,7 @@ def _mask_kdl_comments(source: str) -> str:
 
 def binding_sections(source):
     text = _mask_kdl_comments(source)
-    for match in re.finditer(r"(?m)^\s*binds\s*\{", text):
+    for match in _BINDS_SECTION_RE.finditer(text):
         depth = 1
         for token in TOKENS.finditer(text, match.end()):
             if token[0] == "{":
@@ -139,7 +145,7 @@ def entry(keys, english, chinese, category):
 def describe(body, attributes):
     """Return (english, chinese, category_english, category_chinese)."""
     action = body.strip().split()[0].rstrip(";")
-    if action == "power-on-monitors" or re.search(r'"niri"\s+"msg"\s+"action"\s+"power-on-monitors"', body):
+    if action == "power-on-monitors" or _POWER_ON_RE.search(body):
         return "Wake display output", "恢复显示输出", "Displays", "显示器"
     if action in ("next-window", "previous-window") and 'filter="app-id"' in body:
         if action == "next-window":
@@ -163,7 +169,7 @@ def describe(body, attributes):
     if action in ACTION:
         english, chinese = ACTION[action]
         if action in ("set-column-width", "set-window-height"):
-            arguments = " ".join(re.findall(r'"([^"\\]*)"', body))
+            arguments = " ".join(_QUOTED_ARG_RE.findall(body))
             english, chinese = f"{english} {arguments}".strip(), f"{chinese} {arguments}".strip()
         if action == "screenshot-screen":
             # The save mode is part of the meaning and must survive translation.
@@ -173,7 +179,7 @@ def describe(body, attributes):
         category = ("Capture", "截图") if action.startswith(("screenshot", "set-dynamic-cast", "clear-dynamic-cast")) else ("Windows", "窗口")
         return english, chinese, *category
     if "workspace" in action:
-        quoted = re.findall(r'"([^"\\]*)"', body)
+        quoted = _QUOTED_ARG_RE.findall(body)
         if quoted:
             target = quoted[0]
         else:
@@ -197,7 +203,7 @@ def describe(body, attributes):
         direction = DIRECTIONS[parts[-1]]
         category = ("Displays", "显示器") if "monitor" in parts else ("Windows", "窗口")
         return (f"{verb[0]} · {subject[0]} · {direction[0]}", f"{verb[1]} · {subject[1]} · {direction[1]}", *category)
-    title = re.search(r'hotkey-overlay-title="([^"\n]+)"', attributes)
+    title = _HOTKEY_TITLE_RE.search(attributes)
     # User data is never translated: the same text is shown in either language.
     custom = title[1] if title else body.strip().rstrip(";").strip()
     return custom, custom, *OTHER

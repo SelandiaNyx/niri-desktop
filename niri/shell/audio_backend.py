@@ -1,4 +1,6 @@
 """PipeWire/PulseAudio controls via pactl; callers run these off the GTK thread."""
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
@@ -54,8 +56,31 @@ def _read_batched_raw():
     return bundle, info
 
 
+_DEVICE_LABELS = {
+    "off": ("Off", "关闭声卡"),
+    "pro-audio": ("Pro Audio", "专业音频"),
+    "analog-output-headphones": ("Headphones", "耳机"),
+    "analog-output-speaker": ("Speakers", "扬声器"),
+    "analog-output-lineout": ("Line out", "音频输出"),
+    "analog-input-mic": ("Microphone", "麦克风"),
+    "analog-input-front-mic": ("Front microphone", "前置麦克风"),
+    "analog-input-rear-mic": ("Rear microphone", "后置麦克风"),
+    "analog-input-linein": ("Line in", "音频输入"),
+    "iec958-stereo-output": ("S/PDIF output", "数字音频输出"),
+    "a2dp-sink": ("Bluetooth stereo", "蓝牙立体声"),
+    "headset-head-unit": ("Headset call mode", "耳麦通话模式"),
+}
+_PROFILE_MODES = {
+    "analog-stereo": ("Analog stereo", "模拟立体声"),
+    "hdmi-stereo": ("HDMI stereo", "HDMI 立体声"),
+    "iec958-stereo": ("Digital stereo", "数字立体声"),
+    "analog-surround-51": ("Surround 5.1", "5.1 环绕声"),
+    "analog-surround-71": ("Surround 7.1", "7.1 环绕声"),
+}
+
+
 def _name(value):
-    if not isinstance(value, str) or not value or value.startswith("-") or any(ord(c) < 32 for c in value):
+    if not isinstance(value, str) or not value or value.startswith("-") or any(ord(c) < 32 or ord(c) == 127 for c in value):
         raise ValueError(tr("Invalid device identifier", "设备标识无效"))
     return value
 
@@ -73,23 +98,15 @@ def _description(item):
         if isinstance(value, str) and value and value != "(null)":
             return value
     name = item.get("name") or tr("Unknown device", "未知设备")
-    labels = {
-        "off": tr("Off", "关闭声卡"), "pro-audio": tr("Pro Audio", "专业音频"),
-        "analog-output-headphones": tr("Headphones", "耳机"), "analog-output-speaker": tr("Speakers", "扬声器"),
-        "analog-output-lineout": tr("Line out", "音频输出"), "analog-input-mic": tr("Microphone", "麦克风"),
-        "analog-input-front-mic": tr("Front microphone", "前置麦克风"), "analog-input-rear-mic": tr("Rear microphone", "后置麦克风"),
-        "analog-input-linein": tr("Line in", "音频输入"), "iec958-stereo-output": tr("S/PDIF output", "数字音频输出"),
-        "a2dp-sink": tr("Bluetooth stereo", "蓝牙立体声"), "headset-head-unit": tr("Headset call mode", "耳麦通话模式"),
-    }
-    if name in labels:
-        return labels[name]
-    modes = {"analog-stereo": tr("Analog stereo", "模拟立体声"), "hdmi-stereo": tr("HDMI stereo", "HDMI 立体声"),
-             "iec958-stereo": tr("Digital stereo", "数字立体声"), "analog-surround-51": tr("Surround 5.1", "5.1 环绕声"),
-             "analog-surround-71": tr("Surround 7.1", "7.1 环绕声")}
+    pair = _DEVICE_LABELS.get(name)
+    if pair is not None:
+        return tr(*pair)
     parts = name.split("+")
-    if all(part.startswith(("output:", "input:")) and part.split(":", 1)[1] in modes for part in parts):
-        return " + ".join(modes[part.split(":", 1)[1]] + (tr(" (Out)", " (出)") if part.startswith("output:") else tr(" (In)", " (入)"))
-                          for part in parts)
+    if all(part.startswith(("output:", "input:")) and part.split(":", 1)[1] in _PROFILE_MODES for part in parts):
+        return " + ".join(
+            tr(*_PROFILE_MODES[part.split(":", 1)[1]]) + (tr(" (Out)", " (出)") if part.startswith("output:") else tr(" (In)", " (入)"))
+            for part in parts
+        )
     return name
 
 
@@ -335,7 +352,10 @@ def set_stream_audio(stream, *, volume=None, muted=None):
     if volume is not None:
         if isinstance(volume, bool):
             raise ValueError(tr("Invalid volume", "音量无效"))
-        volume = float(volume)
+        try:
+            volume = float(volume)
+        except (TypeError, ValueError) as error:
+            raise ValueError(tr("Invalid volume", "音量无效")) from error
         if not math.isfinite(volume) or not 0 <= volume <= 100:
             raise ValueError(tr("Volume must be 0–100%", "音量范围为 0–100%"))
     if muted is not None and not isinstance(muted, bool):

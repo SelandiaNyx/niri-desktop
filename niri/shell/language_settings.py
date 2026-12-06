@@ -15,19 +15,21 @@ import shlex
 import stat
 import subprocess
 import sys
+import threading
+
+import io_utils
 
 BASE = Path(__file__).resolve().parent.parent
 UI_LANGUAGES = ("system", "zh_CN", "en_US")
 LOCALE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,79}\Z")
 LANGUAGE_LIST_RE = re.compile(r"[A-Za-z0-9_.@:-]{1,160}\Z")
+_UTF8_SUFFIX_RE = re.compile(r"\.utf-?8(?=@|$)", re.IGNORECASE)
 OVERRIDES = ("LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_NUMERIC", "LC_TIME", "LC_COLLATE",
              "LC_MONETARY", "LC_MESSAGES", "LC_PAPER", "LC_NAME", "LC_ADDRESS",
              "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION")
 DEFAULTS = {"ui_language": "system", "session_locale": ""}
 _PREF_CACHE: dict[str, tuple[tuple[int, int, int, int] | None, dict[str, str]]] = {}
-
-
-import io_utils
+_PREF_CACHE_LOCK = threading.Lock()
 
 
 def preferences_path():
@@ -46,7 +48,8 @@ def read_preferences(*, state_path=None):
     target = Path(state_path or preferences_path())
     cache_key = str(target)
     sig = _stat_key(target)
-    cached = _PREF_CACHE.get(cache_key)
+    with _PREF_CACHE_LOCK:
+        cached = _PREF_CACHE.get(cache_key)
     if cached is not None and cached[0] == sig:
         return dict(cached[1])
     if sig is None:
@@ -66,16 +69,16 @@ def read_preferences(*, state_path=None):
             result = {**DEFAULTS, **value}
         except (ValueError, TypeError):
             result = dict(DEFAULTS)
-    if len(_PREF_CACHE) > 32:
-        _PREF_CACHE.clear()
-    _PREF_CACHE[cache_key] = (sig, result)
+    with _PREF_CACHE_LOCK:
+        if len(_PREF_CACHE) > 32:
+            _PREF_CACHE.clear()
+        _PREF_CACHE[cache_key] = (sig, result)
     return dict(result)
 
 
-def resolve_ui_language(code=None, *, state_path=None, user_locale_path=None):
+def _resolve_ui_language_from(code, preferences: dict[str, str], user_conf: dict[str, str] | None, user_locale_path) -> str:
     if code in ("zh_CN", "en_US"):
         return code
-    preferences = read_preferences(state_path=state_path)
     code = code or preferences["ui_language"]
     if code == "system":
         env_code = next(
@@ -86,11 +89,19 @@ def resolve_ui_language(code=None, *, state_path=None, user_locale_path=None):
         elif env_code:
             code = env_code
         else:
-            user_conf = read_locale_conf(
-                Path(user_locale_path) if user_locale_path is not None else user_locale_conf_path()
-            )
+            if user_conf is None:
+                user_conf = read_locale_conf(
+                    Path(user_locale_path) if user_locale_path is not None else user_locale_conf_path()
+                )
             code = next((user_conf[key] for key in ("LC_ALL", "LC_MESSAGES", "LANG") if user_conf.get(key)), "en_US")
     return "zh_CN" if str(code).lower().startswith("zh") else "en_US"
+
+
+def resolve_ui_language(code=None, *, state_path=None, user_locale_path=None):
+    if code in ("zh_CN", "en_US"):
+        return code
+    preferences = read_preferences(state_path=state_path)
+    return _resolve_ui_language_from(code, preferences, None, user_locale_path)
 
 
 def _message(english, chinese):
@@ -113,18 +124,16 @@ def _write(path, value, *, mode=0o600):
         if path.exists():
             path.unlink()
             _sync_directory(path.parent)
-            _PREF_CACHE.pop(str(path), None)
+            with _PREF_CACHE_LOCK:
+                _PREF_CACHE.pop(str(path), None)
         return
     io_utils.atomic_write_text(path, value, mode=mode, fsync_dir=True, reject_symlink=True, mkdir_parents=False)
-    _PREF_CACHE.pop(str(path), None)
+    with _PREF_CACHE_LOCK:
+        _PREF_CACHE.pop(str(path), None)
 
 
 def _sync_directory(path):
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+    io_utils.fsync_directory(Path(path))
 
 
 def _json(value):
@@ -150,7 +159,7 @@ def save_ui_language(code, *, state_path=None):
 
 def _run(argv, *, timeout=10):
     result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
-                            env={**os.environ, "LC_ALL": "C.UTF-8"})
+                            env=io_utils.c_utf8_env())
     if result.returncode:
         raise RuntimeError((result.stderr or result.stdout).strip() or f"{argv[0]} exited {result.returncode}")
     return result.stdout.strip()
@@ -174,12 +183,12 @@ def validate_locale(value, *, locales=None):
         raise ValueError(_message("This locale has not been generated. Enable it in /etc/locale.gen, then run sudo locale-gen.",
                                   "此语言区域尚未生成。请在 /etc/locale.gen 中启用后运行 sudo locale-gen。"))
     # Standard UTF-8 spelling is accepted by glibc, even though locale -a uses utf8.
-    return re.sub(r"\.utf-?8(?=@|$)", ".UTF-8", match, flags=re.IGNORECASE)
+    return _UTF8_SUFFIX_RE.sub(".UTF-8", match)
 
 
 def user_locale_conf_path(config_home=None) -> Path:
     """Return per-user ``locale.conf`` path (``$XDG_CONFIG_HOME/locale.conf``)."""
-    config = Path(config_home or os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    config = Path(config_home) if config_home else io_utils.xdg_config_home()
     return config / "locale.conf"
 
 
@@ -227,7 +236,7 @@ def read_state(*, state_path=None, system_path=Path("/etc/locale.conf"), user_lo
     session_locale = preferences["session_locale"] or os.environ.get("LANG") or user_locale or "C.UTF-8"
     return {
         "preferences": preferences,
-        "ui_language": resolve_ui_language(state_path=state_path, user_locale_path=user_locale_path),
+        "ui_language": _resolve_ui_language_from(None, preferences, user_conf, user_locale_path),
         "locales": locales,
         "session_locale": session_locale,
         "system_locale": system_conf.get("LANG", "C.UTF-8"),
@@ -241,7 +250,7 @@ def read_state(*, state_path=None, system_path=Path("/etc/locale.conf"), user_lo
 
 
 def _paths(config_home=None, niri_home=None):
-    config = Path(config_home or os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))).absolute()
+    config = (Path(config_home) if config_home else io_utils.xdg_config_home()).absolute()
     return {"environment": config / "environment.d/90-selandia-language.conf",
             "niri": Path(niri_home or BASE).absolute() / "conf/language.kdl"}
 

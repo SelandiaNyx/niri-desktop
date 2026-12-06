@@ -6,38 +6,41 @@ Metadata commands and Application projects are never launched.
 """
 from __future__ import annotations
 
-from collections import Counter
 from copy import deepcopy
 from contextlib import contextmanager
-import colorsys
-import fcntl
 import hashlib
-import html
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import select
 import shutil
 import signal
 import socket
-import secrets
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import wallpaper_audio
-import wallpaper_playlist
-import wallpaper_options
-import wallpaper_remote
-import engine_compatibility
 
+import _desktop_wallpaper_props as _wp_props
+import engine_compatibility
 from i18n import tr
+import io_utils
+import wallpaper_audio
+import wallpaper_options
+import wallpaper_playlist
+import wallpaper_remote
 
 BASE = Path(__file__).resolve().parent.parent
 IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".svg", ".gif"}
 VIDEOS = {".mp4", ".webm", ".mkv", ".mov", ".m4v", ".avi"}
+_MEDIA_EXTENSIONS = frozenset(IMAGES | VIDEOS)
+_VDF_PATH_RE = re.compile(r'"path"\s+"((?:\\.|[^"\\])*)"')
+_VDF_UNESCAPE_RE = re.compile(r'\\([\\"])')
+_UNIT_CHANNEL = tuple(i / 255 for i in range(256))
 BACKEND_PACKAGES = {"mpvpaper": ("aur", "mpvpaper"),
                     "linux-wallpaperengine": ("aur", "linux-wallpaperengine-git"),
                     "ffmpeg": ("repo", "ffmpeg")}
@@ -69,11 +72,11 @@ LIMIT = 1000
 
 
 def state_dir():
-    return Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "selandia-niri"
+    return io_utils.xdg_state_home() / "selandia-niri"
 
 
 def cache_dir():
-    return Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "selandia-niri/wallpapers"
+    return io_utils.xdg_cache_home() / "selandia-niri/wallpapers"
 
 
 def read_json(path, limit=2_000_000):
@@ -137,17 +140,21 @@ def normalize_settings(value):
 
 
 _SETTINGS_CACHE: dict[str, tuple[tuple[int, int, int, int] | None, dict]] = {}
+_SETTINGS_CACHE_LOCK = threading.Lock()
 
 
 def load_settings():
     target = state_dir() / "wallpaper.json"
     cache_key = str(target)
     try:
-        info = target.stat()
+        info = target.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            return normalize_settings({})
         sig = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
     except OSError:
         sig = None
-    cached = _SETTINGS_CACHE.get(cache_key)
+    with _SETTINGS_CACHE_LOCK:
+        cached = _SETTINGS_CACHE.get(cache_key)
     if cached is not None and cached[0] == sig:
         return deepcopy(cached[1])
     if sig is None:
@@ -164,28 +171,21 @@ def load_settings():
                 result = normalize_settings(raw_obj)
             except (ValueError, TypeError):
                 result = normalize_settings({})
-    if len(_SETTINGS_CACHE) > 16:
-        _SETTINGS_CACHE.clear()
-    _SETTINGS_CACHE[cache_key] = (sig, result)
+    with _SETTINGS_CACHE_LOCK:
+        if len(_SETTINGS_CACHE) > 16:
+            _SETTINGS_CACHE.clear()
+        _SETTINGS_CACHE[cache_key] = (sig, result)
     return deepcopy(result)
 
 
 def atomic_write(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=".wallpaper-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+    io_utils.atomic_write_bytes(
+        Path(path),
+        data,
+        mode=0o600,
+        fsync_dir=True,
+        reject_symlink=True,
+    )
 
 
 def save_settings(value):
@@ -207,7 +207,8 @@ def save_settings(value):
         raise ValueError(tr("Wallpaper preferences exceed the 2 MB limit", "壁纸偏好超过 2 MB 上限"))
     target = state_dir() / "wallpaper.json"
     atomic_write(target, data)
-    _SETTINGS_CACHE.pop(str(target), None)
+    with _SETTINGS_CACHE_LOCK:
+        _SETTINGS_CACHE.pop(str(target), None)
 
 
 def steam_libraries(home=None):
@@ -221,8 +222,8 @@ def steam_libraries(home=None):
                 continue
             # Valve's libraryfolders contains quoted path values. Unescape only
             # VDF's backslash/quote escapes; don't reinterpret UTF-8 characters.
-            for raw in re.findall(r'"path"\s+"((?:\\.|[^"\\])*)"', metadata.read_text()):
-                path = re.sub(r'\\([\\"])', r'\1', raw)
+            for raw in _VDF_PATH_RE.findall(metadata.read_text(encoding="utf-8")):
+                path = _VDF_UNESCAPE_RE.sub(r'\1', raw)
                 if path.startswith("/"):
                     libraries.append(Path(path))
         except (OSError, UnicodeError):
@@ -275,20 +276,29 @@ def _resolution_bucket(tags: list[str]) -> str:
     return "other"
 
 
+def _describe_media_fast(path_str: str, name: str, ext: str, st: os.stat_result | None) -> dict:
+    mtime = int(st.st_mtime) if st is not None else 0
+    fsize = int(st.st_size) if st is not None else 0
+    kind = "image" if ext in IMAGES else "video"
+    stem = os.path.splitext(name)[0]
+    return {
+        "path": path_str, "title": stem, "type": kind,
+        "file": path_str, "preview": path_str if kind == "image" else "",
+        "contentrating": None, "rating_source": "local",
+        "tags": [], "workshop_id": "", "mtime": mtime, "size": fsize,
+        "source": "local", "resolution": "other",
+    }
+
+
 def describe(path):
     path = clean_path(path)
-    if path.is_file() and path.suffix.lower() in IMAGES | VIDEOS:
+    ext = path.suffix.lower()
+    if path.is_file() and ext in _MEDIA_EXTENSIONS:
         try:
             st = path.stat()
-            mtime, fsize = int(st.st_mtime), int(st.st_size)
         except OSError:
-            mtime, fsize = 0, 0
-        kind = "image" if path.suffix.lower() in IMAGES else "video"
-        return {"path": str(path), "title": path.stem, "type": kind,
-                "file": str(path), "preview": str(path) if kind == "image" else "",
-                "contentrating": None, "rating_source": "local",
-                "tags": [], "workshop_id": "", "mtime": mtime, "size": fsize,
-                "source": "local", "resolution": "other"}
+            st = None
+        return _describe_media_fast(str(path), path.name, ext, st)
     if path.name == "project.json":
         path = path.parent
     metadata = read_json(path / "project.json")
@@ -334,6 +344,9 @@ def describe(path):
             "source": _classify_source(path, wid), "resolution": _resolution_bucket(tags)}
 
 
+_DEFAULT_DESCRIBE = describe
+
+
 def find_assets(settings=None, *, libraries=None):
     """Locate Wallpaper Engine assets quickly without crawling wallpaper libraries."""
     settings = settings or load_settings()
@@ -363,30 +376,45 @@ def discover(settings=None, *, libraries=None):
                       engine / "projects/myprojects", engine / "projects/defaultprojects"])
         assets.append(str(engine / "assets"))
     items, errors, visited = [], [], set()
-    def visit(directory, depth):
+    fast_media = describe is _DEFAULT_DESCRIBE
+
+    def visit(directory: Path, depth: int, *, resolved: bool = False) -> None:
         if len(items) >= LIMIT or len(visited) >= 5000 or depth > 3:
             return
-        directory = directory.resolve()
+        if not resolved:
+            directory = directory.resolve()
         if directory in visited:
             return
         visited.add(directory)
-        if (directory / "project.json").is_file():
+        dir_str = str(directory)
+        if os.path.isfile(os.path.join(dir_str, "project.json")):
             try:
                 items.append(describe(directory))
             except (OSError, ValueError, TypeError) as error:
                 errors.append(f"{directory.name}: {error}")
             return
         try:
+            with os.scandir(dir_str) as it:
+                children = sorted(it, key=lambda e: e.name.casefold())
             # Don't recursively follow directory symlinks or traverse a drive.
-            for child in sorted(directory.iterdir(), key=lambda p: p.name.casefold()):
+            for child in children:
                 if len(items) >= LIMIT:
                     break
                 if child.is_symlink():
                     continue
-                if child.is_file() and child.suffix.lower() in IMAGES | VIDEOS:
-                    items.append(describe(child))
-                elif child.is_dir():
-                    visit(child, depth + 1)
+                if child.is_file(follow_symlinks=False):
+                    ext = os.path.splitext(child.name)[1].lower()
+                    if ext in _MEDIA_EXTENSIONS:
+                        if fast_media:
+                            try:
+                                st = child.stat(follow_symlinks=False)
+                            except OSError:
+                                st = None
+                            items.append(_describe_media_fast(child.path, child.name, ext, st))
+                        else:
+                            items.append(describe(Path(child.path)))
+                elif child.is_dir(follow_symlinks=False):
+                    visit(Path(child.path), depth + 1, resolved=True)
         except OSError as error:
             if directory.exists():
                 errors.append(str(error))
@@ -416,10 +444,7 @@ def add_root(path):
 
 @contextmanager
 def settings_lock():
-    directory = state_dir()
-    directory.mkdir(parents=True, exist_ok=True)
-    with (directory / "wallpaper.lock").open("a") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
+    with io_utils.file_lock(state_dir() / "wallpaper.lock", mode=0o600):
         yield
 
 
@@ -515,19 +540,38 @@ def extract_seed(path):
     image = pixbuf(path, 64, 64)
     pixels = image.get_pixels()
     stride, channels = image.get_rowstride(), image.get_n_channels()
-    buckets = Counter()
-    for y in range(image.get_height()):
-        for x in range(image.get_width()):
-            offset = y * stride + x * channels
-            if channels == 4 and pixels[offset + 3] < 128:
+    height, width = image.get_height(), image.get_width()
+    has_alpha = channels == 4
+    unit = _UNIT_CHANNEL
+    buckets: dict[int, float] = {}
+    for y in range(height):
+        row = y * stride
+        end = row + width * channels
+        for offset in range(row, end, channels):
+            if has_alpha and pixels[offset + 3] < 128:
                 continue
-            rgb = tuple(pixels[offset + c] for c in range(3))
-            _, light, saturation = colorsys.rgb_to_hls(*(c / 255 for c in rgb))
+            r = pixels[offset]
+            g = pixels[offset + 1]
+            b = pixels[offset + 2]
+            mx = r if (r >= g and r >= b) else (g if g >= b else b)
+            mn = r if (r <= g and r <= b) else (g if g <= b else b)
+            sum_i = mx + mn
+            if sum_i <= 40 or sum_i >= 480:
+                continue
+            maxc = unit[mx]
+            minc = unit[mn]
+            sumc = maxc + minc
+            light = sumc / 2.0
             if .08 < light < .94:
-                buckets[tuple(c // 24 for c in rgb)] += .15 + saturation
+                saturation = 0.0 if mx == mn else (maxc - minc) / (sumc if light <= 0.5 else (2.0 - sumc))
+                key = (r // 24) * 121 + (g // 24) * 11 + (b // 24)
+                buckets[key] = buckets.get(key, 0.0) + (.15 + saturation)
     if not buckets:
         return "#808080"
-    return "#" + "".join(f"{min(255, c * 24 + 12):02x}" for c in buckets.most_common(1)[0][0])
+    best = max(buckets, key=buckets.__getitem__)
+    br, rem = divmod(best, 121)
+    bg, bb = divmod(rem, 11)
+    return f"#{min(255, br * 24 + 12):02x}{min(255, bg * 24 + 12):02x}{min(255, bb * 24 + 12):02x}"
 
 
 def current_image():
@@ -813,7 +857,7 @@ def commit_settings(before, after, apply):
 
 def _quarantine_transition(path: Path, reason: str) -> None:
     try:
-        backup = path.with_name(f"{path.name}.bak-{int(time.time())}")
+        backup = path.with_name(f"{path.name}.bak-{int(time.time())}-{secrets.token_hex(4)}")
         os.replace(path, backup)
         log_rotation("transition-quarantined", reason=reason, backup=str(backup))
     except OSError:
@@ -823,6 +867,12 @@ def _quarantine_transition(path: Path, reason: str) -> None:
 def recover_transition(*, quarantine: bool = False):
     """Normalize old journals too, without losing their valid legacy settings."""
     path = state_dir() / "wallpaper-transition.json"
+    if path.is_symlink():
+        if quarantine:
+            path.unlink(missing_ok=True)
+            log_rotation("transition-quarantined", reason="symlink")
+            return
+        raise OSError(tr("Wallpaper transition journal must not be a symlink", "壁纸事务记录不能是符号链接"))
     if not path.exists():
         return
     try:
@@ -1101,7 +1151,6 @@ def import_windows_presets(*, config_path=None, handoff=None):
             for child in ws_root.iterdir():
                 if child.is_dir() and child.name.isdigit():
                     wid_to_path[child.name] = str(child.resolve())
-    align_map = {0: "cover", 1: "fill", 2: "fit", 3: "stretch", 4: "center"}
     preset_label = tr("Windows Original", "Windows 原版配置")
     imported = 0
     matched_sources: list[str] = []
@@ -1114,43 +1163,13 @@ def import_windows_presets(*, config_path=None, handoff=None):
                 raw_cfg = read_json(cfg_file)
             except (OSError, ValueError):
                 continue
-            file_hits = 0
-            for _user, udata in raw_cfg.items():
-                if not isinstance(udata, dict):
-                    continue
-                wprops = udata.get("wproperties")
-                if not isinstance(wprops, dict):
-                    continue
-                for win_path, mon_dict in wprops.items():
-                    if not isinstance(mon_dict, dict):
-                        continue
-                    m = re.search(r"workshop/content/431960/(\d+)", str(win_path).replace("\\", "/"))
-                    if not m or m.group(1) not in wid_to_path:
-                        continue
-                    local_path = wid_to_path[m.group(1)]
-                    mon_vals = next((v for v in mon_dict.values() if isinstance(v, dict)), None)
-                    if not mon_vals:
-                        continue
-                    wp_entry = dict(wallpaper_options.WALLPAPER_PROPS_DEFAULT)
-                    sc_entry = {}
-                    for k, v in mon_vals.items():
-                        if k == "alignment" and isinstance(v, int) and v in align_map:
-                            wp_entry["alignment"] = align_map[v]
-                        elif k == "rate" and isinstance(v, (int, float)) and 0.25 <= float(v) <= 2.0:
-                            wp_entry["speed"] = round(float(v), 2)
-                        elif k in ("brightness", "contrast", "saturation", "hue") and isinstance(v, (int, float)):
-                            # Windows WE stores 0..100 centered at 50; mpvpaper uses -100..100 centered at 0.
-                            wp_entry[k] = max(-100, min(100, int(round((float(v) - 50.0) * 2.0))))
-                        elif k not in ("alignment", "alignmentposition", "alignmentfree", "volume", "rate") and isinstance(v, (str, int, float, bool)):
-                            sc_entry[str(k)] = ("1" if v else "0") if isinstance(v, bool) else str(v)
-                    if sc_entry or wp_entry != wallpaper_options.WALLPAPER_PROPS_DEFAULT:
-                        all_presets.setdefault(local_path, {})[preset_label] = {
-                            "scene_properties": sc_entry,
-                            "wallpaper_properties": wp_entry,
-                        }
-                        imported += 1
-                        file_hits += 1
-            if file_hits:
+            entries = _wp_props.extract_windows_preset_entries(
+                raw_cfg, wid_to_path, wallpaper_options.WALLPAPER_PROPS_DEFAULT,
+            )
+            for local_path, preset_entry in entries:
+                all_presets.setdefault(local_path, {})[preset_label] = preset_entry
+                imported += 1
+            if entries:
                 matched_sources.append(str(cfg_file))
         if imported:
             save_settings({**before, "presets": wallpaper_options.presets(all_presets, clean_path)})
@@ -1158,172 +1177,22 @@ def import_windows_presets(*, config_path=None, handoff=None):
 
 
 _SCENE_PROPS_CACHE: dict[str, tuple[int, list[dict]]] = {}
+_SCENE_PROPS_CACHE_LOCK = threading.Lock()
 
 
 def _clean_prop_label(raw_text: str, key: str, loc_map: dict[str, str] | None = None) -> tuple[str, bool]:
     """Resolve localization keys, strip HTML markup, and detect empty image-only spam nodes."""
-    text = str(raw_text or "").strip()
-    if loc_map and text in loc_map:
-        text = str(loc_map[text]).strip()
-    if text == "ui_browse_properties_scheme_color" or key == "schemecolor":
-        return tr("Scheme Color", "配色方案"), False
-    if text.startswith("ui_browse_properties_"):
-        text = key
-    had_img_only = bool(re.search(r"<img\b", text, re.I))
-    cleaned = html.unescape(re.sub(r"<[^>]+>", "", text)).strip()
-    cleaned = " ".join(cleaned.split())
-    if not cleaned:
-        return ("" if had_img_only else key), had_img_only
-    return cleaned[:96], False
+    return _wp_props.clean_prop_label(raw_text, key, loc_map)
 
 
 def _read_project_properties(project_dir: Path) -> list[dict]:
     """Read structured properties (order, groups, textinput, conditions, localization) from project.json."""
-    pj = project_dir / "project.json"
-    if not pj.is_file():
-        return []
-    try:
-        meta = read_json(pj)
-    except (OSError, ValueError):
-        return []
-    general = meta.get("general")
-    if not isinstance(general, dict):
-        return []
-    raw_props = general.get("properties")
-    if not isinstance(raw_props, dict) or not raw_props:
-        return []
-    loc_root = general.get("localization")
-    loc_map: dict[str, str] = {}
-    if isinstance(loc_root, dict):
-        for lang_key in ("en-us", "en_us", "zh-chs", "zh-cn", "zh_cn"):
-            block = loc_root.get(lang_key)
-            if isinstance(block, dict):
-                for lk, lv in block.items():
-                    if isinstance(lk, str) and isinstance(lv, str):
-                        loc_map[lk] = lv
-    kind_map = {
-        "bool": "boolean", "boolean": "boolean",
-        "slider": "slider", "color": "color", "combo": "combo",
-        "text": "text", "textinput": "textinput",
-        "group": "group", "scenetexture": "scenetexture", "file": "file",
-    }
-    ordered = sorted(
-        ((k, v) for k, v in raw_props.items() if isinstance(k, str) and isinstance(v, dict)),
-        key=lambda kv: (
-            0 if kv[0] == "schemecolor" else 1,
-            int(kv[1].get("order")) if isinstance(kv[1].get("order"), (int, float)) else 9999,
-            int(kv[1].get("index")) if isinstance(kv[1].get("index"), (int, float)) else 9999,
-            kv[0],
-        ),
-    )
-    out: list[dict] = []
-    for key, spec in ordered:
-        raw_type = str(spec.get("type") or "").strip().lower()
-        kind = kind_map.get(raw_type)
-        if not kind:
-            continue
-        label, is_img_spam = _clean_prop_label(spec.get("text", ""), key, loc_map)
-        raw_val = spec.get("value", "")
-        if kind == "boolean":
-            val_str = "1" if (raw_val is True or str(raw_val).strip().lower() in ("1", "true", "yes")) else "0"
-        elif raw_val is None:
-            val_str = ""
-        else:
-            val_str = str(raw_val)
-        if is_img_spam and kind == "scenetexture" and not val_str:
-            continue
-        lo = float(spec["min"]) if isinstance(spec.get("min"), (int, float)) else None
-        hi = float(spec["max"]) if isinstance(spec.get("max"), (int, float)) else None
-        step = float(spec["step"]) if isinstance(spec.get("step"), (int, float)) and float(spec["step"]) > 0 else None
-        if step is None and kind == "slider":
-            if spec.get("fraction") is True or (lo is not None and hi is not None and (hi - lo) <= 10.0):
-                prec = int(spec.get("precision") or 2)
-                step = round(10.0 ** (-max(1, min(3, prec))), 3)
-            else:
-                step = 1.0
-        options_list: list[tuple[str, str]] = []
-        if isinstance(spec.get("options"), list):
-            for opt in spec["options"]:
-                if isinstance(opt, dict) and "value" in opt:
-                    opt_val = str(opt["value"])
-                    opt_lbl, _ = _clean_prop_label(opt.get("label", opt_val), opt_val, loc_map)
-                    options_list.append((opt_val, opt_lbl or opt_val))
-        out.append({
-            "key": key,
-            "kind": kind,
-            "label": label or key,
-            "value": val_str,
-            "min": lo,
-            "max": hi,
-            "step": step,
-            "options": options_list,
-            "condition": str(spec.get("condition") or "").strip(),
-            "order": int(spec.get("order")) if isinstance(spec.get("order"), (int, float)) else 9999,
-        })
-    return out
+    return _wp_props.read_project_properties(project_dir, read_json)
 
 
 def parse_scene_properties(stdout: str) -> list[dict]:
     """Parse ``linux-wallpaperengine --list-properties`` output into structured descriptors."""
-    props: list[dict] = []
-    current: dict | None = None
-    in_values = False
-    for raw_line in (stdout or "").splitlines():
-        line = raw_line.rstrip("\r")
-        if not line.strip():
-            in_values = False
-            continue
-        if not line.startswith(("\t", " ")):
-            m = re.match(r"^([A-Za-z0-9_.-]+)\s+-\s+(boolean|slider|color|combo|textinput|text|scene\s*texture|scenetexture|file)\s*$", line.strip(), re.I)
-            if m:
-                if current is not None:
-                    props.append(current)
-                raw_kind = re.sub(r"\s+", "", m.group(2).lower())
-                current = {
-                    "key": m.group(1),
-                    "kind": raw_kind,
-                    "label": m.group(1),
-                    "value": "",
-                    "min": None,
-                    "max": None,
-                    "step": None,
-                    "options": [],
-                    "condition": "",
-                    "order": 9999,
-                }
-                in_values = False
-            continue
-        if current is None:
-            continue
-        stripped = line.strip()
-        if stripped.startswith("Text:"):
-            cleaned_lbl, is_spam = _clean_prop_label(stripped[5:].strip(), current["key"])
-            current["label"] = cleaned_lbl or current["key"]
-            if is_spam and current["kind"] == "scenetexture":
-                current["_spam"] = True
-        elif stripped.startswith("Value:"):
-            current["value"] = stripped[6:].strip()
-            in_values = False
-        elif stripped.startswith("Values:"):
-            in_values = True
-        elif stripped.startswith("Min:"):
-            try: current["min"] = float(stripped[4:].strip())
-            except ValueError: pass
-        elif stripped.startswith("Max:"):
-            try: current["max"] = float(stripped[4:].strip())
-            except ValueError: pass
-        elif stripped.startswith("Step:"):
-            try:
-                st_val = float(stripped[5:].strip())
-                current["step"] = st_val if st_val > 0 else None
-            except ValueError:
-                pass
-        elif in_values and "=" in stripped:
-            opt_k, opt_v = stripped.split("=", 1)
-            current["options"].append((opt_k.strip(), opt_v.strip()))
-    if current is not None:
-        props.append(current)
-    return [p for p in props if not (p.pop("_spam", False) and not p.get("value"))]
+    return _wp_props.parse_scene_properties(stdout)
 
 
 def list_scene_properties(path, *, assets="") -> list[dict]:
@@ -1332,11 +1201,13 @@ def list_scene_properties(path, *, assets="") -> list[dict]:
     if target.name == "project.json":
         target = target.parent
     try:
-        mtime = int((target / "project.json").stat().st_mtime) if (target / "project.json").is_file() else int(target.stat().st_mtime)
+        pj = target / "project.json"
+        mtime = int(pj.stat().st_mtime) if pj.is_file() else int(target.stat().st_mtime)
     except OSError:
         mtime = 0
     cache_key = str(target)
-    hit = _SCENE_PROPS_CACHE.get(cache_key)
+    with _SCENE_PROPS_CACHE_LOCK:
+        hit = _SCENE_PROPS_CACHE.get(cache_key)
     if hit and hit[0] == mtime:
         return deepcopy(hit[1])
 
@@ -1353,33 +1224,11 @@ def list_scene_properties(path, *, assets="") -> list[dict]:
         except (OSError, subprocess.SubprocessError):
             lwe_props = []
 
-    if pj_props:
-        lwe_by_key = {p["key"]: p for p in lwe_props}
-        merged: list[dict] = []
-        seen: set[str] = set()
-        for prop in pj_props:
-            seen.add(prop["key"])
-            extra = lwe_by_key.get(prop["key"])
-            if extra:
-                if prop["min"] is None and extra.get("min") is not None:
-                    prop["min"] = extra["min"]
-                if prop["max"] is None and extra.get("max") is not None:
-                    prop["max"] = extra["max"]
-                if prop["step"] is None and extra.get("step"):
-                    prop["step"] = extra["step"]
-                if not prop["options"] and extra.get("options"):
-                    prop["options"] = extra["options"]
-            merged.append(prop)
-        for extra in lwe_props:
-            if extra["key"] not in seen:
-                merged.append(extra)
-        parsed = merged
-    else:
-        parsed = lwe_props
-
-    if len(_SCENE_PROPS_CACHE) > 64:
-        _SCENE_PROPS_CACHE.clear()
-    _SCENE_PROPS_CACHE[cache_key] = (mtime, parsed)
+    parsed = _wp_props.merge_scene_properties(pj_props, lwe_props)
+    with _SCENE_PROPS_CACHE_LOCK:
+        if len(_SCENE_PROPS_CACHE) > 64:
+            _SCENE_PROPS_CACHE.clear()
+        _SCENE_PROPS_CACHE[cache_key] = (mtime, parsed)
     return deepcopy(parsed)
 
 
@@ -1446,7 +1295,7 @@ def playlist_step(direction=1, *, handoff=None, expected=None):
 class PlaylistRenderer:
     """Own both renderers during handoff; never restart our own systemd unit."""
     def __init__(self):
-        runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+        runtime = io_utils.xdg_runtime_dir()
         self.runtime = Path(tempfile.mkdtemp(prefix="selandia-wallpaper-", dir=runtime))
         self.renderer = self.guard = self.record = self.selection = None
         self.ipc = None
@@ -1534,18 +1383,18 @@ class PlaylistRenderer:
                 pass
 
     @staticmethod
-    def _mpv_command(ipc_path, *args, timeout: float = 0.5) -> bool:
+    def _mpv_rpc(ipc_path, command: list, *, timeout: float) -> tuple[bool, object]:
         deadline = time.monotonic() + max(0.05, float(timeout))
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.settimeout(timeout)
                 client.connect(str(ipc_path))
-                client.sendall((json.dumps({"command": list(args), "request_id": 1}) + "\n").encode())
+                client.sendall((json.dumps({"command": command, "request_id": 1}) + "\n").encode())
                 data = bytearray()
                 while len(data) < 65536:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        return False
+                        return False, None
                     client.settimeout(remaining)
                     part = client.recv(4096)
                     if not part:
@@ -1555,37 +1404,21 @@ class PlaylistRenderer:
                         line, _, data = data.partition(b"\n")
                         reply = json.loads(line)
                         if isinstance(reply, dict) and reply.get("request_id") == 1:
-                            return reply.get("error") == "success"
+                            ok = reply.get("error") == "success"
+                            return ok, (reply.get("data") if ok else None)
         except (OSError, ValueError, TypeError, AttributeError):
             pass
-        return False
+        return False, None
+
+    @staticmethod
+    def _mpv_command(ipc_path, *args, timeout: float = 0.5) -> bool:
+        ok, _ = PlaylistRenderer._mpv_rpc(ipc_path, list(args), timeout=timeout)
+        return ok
 
     @staticmethod
     def property(path, name, *, timeout: float = 0.25):
-        deadline = time.monotonic() + max(0.05, float(timeout))
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-                client.settimeout(timeout)
-                client.connect(str(path))
-                client.sendall((json.dumps({"command": ["get_property", name], "request_id": 1}) + "\n").encode())
-                data = bytearray()
-                while len(data) < 65536:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return None
-                    client.settimeout(remaining)
-                    part = client.recv(4096)
-                    if not part:
-                        break
-                    data.extend(part)
-                    while b"\n" in data:
-                        line, _, data = data.partition(b"\n")
-                        reply = json.loads(line)
-                        if isinstance(reply, dict) and reply.get("request_id") == 1:
-                            return reply.get("data") if reply.get("error") == "success" else None
-        except (OSError, ValueError, TypeError, AttributeError):
-            pass
-        return None
+        _ok, value = PlaylistRenderer._mpv_rpc(path, ["get_property", name], timeout=timeout)
+        return value
 
     @staticmethod
     def _set_mpv_pause(ipc_path, paused: bool) -> bool:
@@ -1896,6 +1729,79 @@ _SCHEDULE_RESET_COMMANDS = frozenset({
 })
 
 
+def _recover_dead_renderer(
+    supervisor: PlaylistRenderer,
+    settings: dict,
+    playlist: dict,
+    now: float,
+    crash_count: int,
+    crash_backoff: float,
+    crash_retry_at: float,
+) -> tuple[int, float, float]:
+    """Restart an unexpectedly exited renderer with capped backoff and static preview fallback."""
+    if supervisor.renderer is not None and supervisor.renderer.poll() is not None:
+        rc = supervisor.renderer.returncode
+        expect_clean_eof = bool(playlist["enabled"] and playlist["trigger"] == "finished" and rc == 0)
+        if not expect_clean_eof and now >= crash_retry_at:
+            log_rotation("renderer-exited", returncode=rc, attempt=crash_count + 1)
+            try:
+                if crash_count >= 3 and settings.get("selection"):
+                    supervisor.replace({**settings, "selection": {**settings["selection"], "mode": "preview"}})
+                else:
+                    supervisor.replace(settings)
+                return 0, 1.0, crash_retry_at
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                crash_count += 1
+                log_rotation("renderer-restart-failed", error=str(error), backoff=crash_backoff)
+                return crash_count, min(crash_backoff * 2.0, 30.0), time.monotonic() + crash_backoff
+    elif crash_count > 0 and now >= crash_retry_at + 15.0:
+        return 0, 1.0, crash_retry_at
+    return crash_count, crash_backoff, crash_retry_at
+
+
+def _compute_wait_seconds(
+    playlist: dict,
+    *,
+    is_paused: bool,
+    need_finished: bool,
+    schedule: wallpaper_playlist.Schedule,
+    live_audio: bool,
+    has_audio_watch: bool,
+) -> float:
+    wait_seconds = 5.0
+    if playlist["enabled"] and not is_paused:
+        if playlist["trigger"] == "finished":
+            if need_finished:
+                wait_seconds = 0.5
+        else:
+            interval = max(1, int(playlist.get("seconds") or playlist["minutes"] * 60))
+            due_at = max(schedule.changed_at + interval, schedule.retry_at)
+            remaining = due_at - time.monotonic()
+            # Avoid 4 Hz busy-spin if no playlist entries are eligible.
+            wait_seconds = min(5.0, max(0.25, remaining)) if remaining > 0 else 5.0
+    if live_audio and not has_audio_watch:
+        wait_seconds = min(wait_seconds, 1.0)
+    return wait_seconds
+
+
+def _wait_for_wakeup(server, wake_r: int, wait_seconds: float, drain_fn) -> None:
+    sock = getattr(server, "socket", None)
+    if isinstance(sock, socket.socket):
+        try:
+            ready_fds, _, _ = select.select([sock, wake_r], [], [], wait_seconds)
+            if wake_r in ready_fds:
+                drain_fn()
+        except InterruptedError:
+            pass
+    else:
+        try:
+            ready_fds, _, _ = select.select([wake_r], [], [], wait_seconds)
+            if wake_r in ready_fds:
+                drain_fn()
+        except (InterruptedError, OSError):
+            time.sleep(wait_seconds)
+
+
 def run_playlist():
     supervisor = None
     schedule = wallpaper_playlist.Schedule(time.monotonic())
@@ -1986,26 +1892,9 @@ def run_playlist():
             playlist = settings["playlist"]
             is_paused = bool(settings.get("paused"))
             # Detect and recover unexpectedly dead wallpaper renderers with exponential backoff.
-            if supervisor.renderer is not None and supervisor.renderer.poll() is not None:
-                rc = supervisor.renderer.returncode
-                expect_clean_eof = bool(playlist["enabled"] and playlist["trigger"] == "finished" and rc == 0)
-                if not expect_clean_eof and now >= crash_retry_at:
-                    log_rotation("renderer-exited", returncode=rc, attempt=crash_count + 1)
-                    try:
-                        if crash_count >= 3 and settings.get("selection"):
-                            supervisor.replace({**settings, "selection": {**settings["selection"], "mode": "static"}})
-                        else:
-                            supervisor.replace(settings)
-                        crash_count = 0
-                        crash_backoff = 1.0
-                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-                        crash_count += 1
-                        log_rotation("renderer-restart-failed", error=str(error), backoff=crash_backoff)
-                        crash_retry_at = time.monotonic() + crash_backoff
-                        crash_backoff = min(crash_backoff * 2.0, 30.0)
-            elif crash_count > 0 and now >= crash_retry_at + 15.0:
-                crash_count = 0
-                crash_backoff = 1.0
+            crash_count, crash_backoff, crash_retry_at = _recover_dead_renderer(
+                supervisor, settings, playlist, now, crash_count, crash_backoff, crash_retry_at,
+            )
             need_finished = bool(
                 not is_paused and playlist["enabled"] and playlist["trigger"] == "finished"
                 and (supervisor.record or {}).get("kind") in ("video", "scene", "web")
@@ -2038,36 +1927,17 @@ def run_playlist():
             else:
                 last_audio = None
                 stop_audio_watch()
-            wait_seconds = 5.0
-            if playlist["enabled"] and not is_paused:
-                if playlist["trigger"] == "finished":
-                    if need_finished:
-                        wait_seconds = 0.5
-                else:
-                    interval = max(1, int(playlist.get("seconds") or playlist["minutes"] * 60))
-                    due_at = max(schedule.changed_at + interval, schedule.retry_at)
-                    remaining = due_at - time.monotonic()
-                    # Avoid 4 Hz busy-spin if no playlist entries are eligible.
-                    wait_seconds = min(5.0, max(0.25, remaining)) if remaining > 0 else 5.0
-            if live_audio and audio_changes is None:
-                wait_seconds = min(wait_seconds, 1.0)
+            wait_seconds = _compute_wait_seconds(
+                playlist,
+                is_paused=is_paused,
+                need_finished=need_finished,
+                schedule=schedule,
+                live_audio=live_audio,
+                has_audio_watch=audio_changes is not None,
+            )
             if stopping.is_set():
                 break
-            sock = getattr(server, "socket", None)
-            if isinstance(sock, socket.socket):
-                try:
-                    ready_fds, _, _ = select.select([sock, wake_r], [], [], wait_seconds)
-                    if wake_r in ready_fds:
-                        drain_wake()
-                except InterruptedError:
-                    pass
-            else:
-                try:
-                    ready_fds, _, _ = select.select([wake_r], [], [], wait_seconds)
-                    if wake_r in ready_fds:
-                        drain_wake()
-                except (InterruptedError, OSError):
-                    time.sleep(wait_seconds)
+            _wait_for_wakeup(server, wake_r, wait_seconds, drain_wake)
     finally:
         stopping.set()
         audio_stopping.set()

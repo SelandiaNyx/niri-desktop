@@ -8,17 +8,38 @@ from __future__ import annotations
 
 import ast
 import configparser
+from functools import lru_cache
 import math
+import os
 from pathlib import Path
 import re
 import shlex
 import shutil
 import subprocess
 
+import _desktop_kdl_edit as _kdl_edit
 import desktop_settings
 import kdl_resolver
 
 BASE = Path(__file__).resolve().parent.parent
+
+_ZRAM_INT_RE = re.compile(r"[0-9]{1,12}")
+_ZRAM_EXPR_RE = re.compile(r"[0-9.\s+\-*/(),a-zA-Z]+")
+_REGEX_CHIPS_RE = re.compile(r"\^\(([^()]+)\)\$")
+_EARLYOOM_SAFE_ARG_RE = re.compile(r"[A-Za-z0-9_.,:/+-]+")
+_EARLYOOM_VAR_ESC_RE = re.compile(r"\$(?=[A-Za-z_({])")
+_EARLYOOM_THRESH_RE = re.compile(r"^[0-9]{1,6}(?:\.[0-9]{1,2})?$")
+_EARLYOOM_LINE_RE = re.compile(r"^\s*EARLYOOM_ARGS=.*$", re.MULTILINE)
+_SCX_SCHED_LINE_RE = re.compile(r"^\s*SCX_SCHEDULER=.*$", re.MULTILINE)
+_SCX_FLAGS_LINE_RE = re.compile(r"^\s*SCX_FLAGS=.*$", re.MULTILINE)
+_SCX_FLAGS_DROP_RE = re.compile(r"^\s*SCX_FLAGS=.*\n?", re.MULTILINE)
+_MKINITCPIO_HOOKS_RE = re.compile(r"^HOOKS\s*=\s*(?:\(([^)]*)\)|\"([^\"]*)\"|'([^']*)')")
+
+
+def _require_int(value: object, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be an integer, not bool")
+    return int(value)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------
@@ -55,9 +76,11 @@ def zram_render(data: dict, orig_text: str = "") -> str:
     """Render ``/etc/systemd/zram-generator.conf`` cleanly preserving comments and extra sections."""
     size = str(data.get("zram_size", "16384")).strip() or "ram / 2"
     algo = str(data.get("compression_algorithm", "zstd")).strip() or "zstd"
-    prio = int(data.get("swap_priority", 100))
+    prio = _require_int(data.get("swap_priority", 100), "swap_priority")
     fs_type = str(data.get("fs_type", "swap")).strip() or "swap"
     extra = data.get("extra") or {}
+    if not isinstance(extra, dict):
+        raise ValueError("zram extra must be a mapping")
 
     desired = {
         "zram-size": size,
@@ -66,48 +89,7 @@ def zram_render(data: dict, orig_text: str = "") -> str:
         "fs-type": fs_type,
         **{str(k): str(v) for k, v in extra.items()},
     }
-
-    if not orig_text.strip():
-        lines = ["[zram0]"] + [f"{k} = {v}" for k, v in desired.items()]
-        return "\n".join(lines) + "\n"
-
-    out_lines: list[str] = []
-    in_zram0 = False
-    found_section = False
-    written: set[str] = set()
-
-    def _flush_missing():
-        for k, v in desired.items():
-            if k not in written:
-                out_lines.append(f"{k} = {v}")
-                written.add(k)
-
-    for line in orig_text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            if in_zram0:
-                _flush_missing()
-            in_zram0 = stripped.lower() == "[zram0]"
-            if in_zram0:
-                found_section = True
-            out_lines.append(line)
-            continue
-        if in_zram0 and stripped and not stripped.startswith(("#", ";")) and "=" in line:
-            k = line.split("=", 1)[0].strip()
-            if k in desired:
-                out_lines.append(f"{k} = {desired[k]}")
-                written.add(k)
-                continue
-        out_lines.append(line)
-
-    if in_zram0:
-        _flush_missing()
-    if not found_section:
-        if out_lines and out_lines[-1].strip():
-            out_lines.append("")
-        out_lines.append("[zram0]")
-        _flush_missing()
-    return "\n".join(out_lines).rstrip("\n") + "\n"
+    return _kdl_edit.update_ini_section(orig_text, "zram0", desired, sep=" = ")
 
 
 def _eval_zram_ast(node: ast.AST, ram: float, depth: int = 0) -> float:
@@ -172,11 +154,11 @@ def zram_eval_size_mib(expr: str, mem_total_mib: int) -> int | None:
     cleaned = expr.strip()
     if not cleaned or len(cleaned) > 128:
         return None
-    if re.fullmatch(r"[0-9]{1,12}", cleaned):
+    if _ZRAM_INT_RE.fullmatch(cleaned):
         val = int(cleaned)
         return val if val > 0 else None
     # Safe AST arithmetic evaluator restricted to ram, numbers, +, -, *, /, //, min, max.
-    if "**" in cleaned or not re.fullmatch(r"[0-9.\s+\-*/(),a-zA-Z]+", cleaned):
+    if "**" in cleaned or not _ZRAM_EXPR_RE.fullmatch(cleaned):
         return None
     try:
         tree = ast.parse(cleaned, mode="eval")
@@ -296,7 +278,7 @@ def zram_live_state(disk_text: str | None = None) -> dict:
 def _parse_regex_chips(expr: str) -> tuple[list[str], bool]:
     """Parse ``^(a|b|c)$`` into ``(['a', 'b', 'c'], True)``; fallback to raw expression."""
     cleaned = expr.strip()
-    m = re.fullmatch(r"\^\(([^()]+)\)\$", cleaned)
+    m = _REGEX_CHIPS_RE.fullmatch(cleaned)
     if m:
         items = [part.strip() for part in m.group(1).split("|") if part.strip()]
         return items, True
@@ -398,30 +380,42 @@ def _quote_for_double_quoted_env(arg: str) -> str:
     """Quote an argument safely for embedding inside ``EARLYOOM_ARGS="..."``."""
     if any(ch in arg for ch in ("\n", "\r", "\x00")):
         raise ValueError("EARLYOOM argument must not contain newlines or NUL bytes")
-    if re.fullmatch(r"[A-Za-z0-9_.,:/+-]+", arg):
+    if _EARLYOOM_SAFE_ARG_RE.fullmatch(arg):
         return arg
     # Single-quote inside double quotes while neutralizing double-quote escapes
     # and shell variable/command expansion (preserving trailing regex `$` anchors).
     escaped = arg.replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`")
-    escaped = re.sub(r"\$(?=[A-Za-z_({])", r"\\$", escaped)
+    escaped = _EARLYOOM_VAR_ESC_RE.sub(r"\\$", escaped)
     escaped = escaped.replace("'", "'\\''")
     return f"'{escaped}'"
+
+
+def _validate_earlyoom_threshold(raw: object, label: str) -> str:
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid EarlyOOM {label}: boolean not allowed")
+    val = str(raw).strip()
+    if val and not _EARLYOOM_THRESH_RE.fullmatch(val):
+        raise ValueError(f"Invalid EarlyOOM {label}: {val!r}")
+    return val
 
 
 def earlyoom_build_args_str(data: dict) -> str:
     """Build canonical ``EARLYOOM_ARGS`` payload string from structured dict."""
     parts: list[str] = []
-    mw = str(data.get("mem_warn", "")).strip()
-    mk = str(data.get("mem_kill", "")).strip()
+    mw = _validate_earlyoom_threshold(data.get("mem_warn", ""), "mem_warn")
+    mk = _validate_earlyoom_threshold(data.get("mem_kill", ""), "mem_kill")
     if mw:
         parts.extend(["-m", f"{mw},{mk}" if mk else mw])
-    sw = str(data.get("swap_warn", "")).strip()
-    sk = str(data.get("swap_kill", "")).strip()
+    sw = _validate_earlyoom_threshold(data.get("swap_warn", ""), "swap_warn")
+    sk = _validate_earlyoom_threshold(data.get("swap_kill", ""), "swap_kill")
     if sw:
         parts.extend(["-s", f"{sw},{sk}" if sk else sw])
     ri = data.get("report_interval")
     if ri is not None and str(ri).strip() != "":
-        parts.extend(["-r", str(int(ri))])
+        ri_int = _require_int(ri, "report_interval")
+        if ri_int < 0:
+            raise ValueError("EarlyOOM report_interval must be non-negative")
+        parts.extend(["-r", str(ri_int)])
     avoid_list = list(data.get("avoid") or [])
     if avoid_list:
         expr = _render_regex_chips(avoid_list, data.get("avoid_anchored", True))
@@ -441,30 +435,34 @@ def earlyoom_render(data: dict, orig_text: str = "") -> str:
     new_line = f'EARLYOOM_ARGS="{args_str}"'
     if not orig_text.strip():
         return new_line + "\n"
-    if re.search(r"^\s*EARLYOOM_ARGS=.*$", orig_text, re.MULTILINE):
-        updated = re.sub(r"^\s*EARLYOOM_ARGS=.*$", lambda _m: new_line, orig_text, count=1, flags=re.MULTILINE)
+    if _EARLYOOM_LINE_RE.search(orig_text):
+        updated = _EARLYOOM_LINE_RE.sub(lambda _m: new_line, orig_text, count=1)
         return updated.rstrip("\n") + "\n"
     return orig_text.rstrip("\n") + "\n" + new_line + "\n"
 
 
 def _find_earlyoom_cmdline() -> tuple[int | None, list[str]]:
     """Read running earlyoom ``/proc/<pid>/cmdline`` without spawning subprocesses."""
-    proc = Path("/proc")
-    if not proc.is_dir():
+    try:
+        scanner = os.scandir("/proc")
+    except OSError:
         return None, []
-    for entry in proc.iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
-            if comm != "earlyoom":
+    with scanner:
+        for entry in scanner:
+            name = entry.name
+            if not name.isdigit():
                 continue
-            raw = (entry / "cmdline").read_bytes()
-            parts = [p.decode("utf-8", errors="replace") for p in raw.split(b"\x00") if p]
-            if parts:
-                return int(entry.name), parts[1:]
-        except OSError:
-            continue
+            try:
+                with open(f"/proc/{name}/comm", "r", encoding="utf-8", errors="ignore") as fh:
+                    if fh.read().strip() != "earlyoom":
+                        continue
+                with open(f"/proc/{name}/cmdline", "rb") as fh:
+                    raw = fh.read()
+                parts = [p.decode("utf-8", errors="replace") for p in raw.split(b"\x00") if p]
+                if parts:
+                    return int(name), parts[1:]
+            except OSError:
+                continue
     return None, []
 
 
@@ -561,14 +559,8 @@ def scx_render(scheduler: str, *, flags: str | None = None, orig_text: str = "")
         return "\n".join(lines) + "\n"
 
     out = orig_text
-    if re.search(r"^\s*SCX_SCHEDULER=.*$", out, re.MULTILINE):
-        out = re.sub(
-            r"^\s*SCX_SCHEDULER=.*$",
-            lambda _m: f"SCX_SCHEDULER={sched_clean}",
-            out,
-            count=1,
-            flags=re.MULTILINE,
-        )
+    if _SCX_SCHED_LINE_RE.search(out):
+        out = _SCX_SCHED_LINE_RE.sub(lambda _m: f"SCX_SCHEDULER={sched_clean}", out, count=1)
     else:
         out = out.rstrip("\n") + f"\nSCX_SCHEDULER={sched_clean}\n"
 
@@ -578,24 +570,19 @@ def scx_render(scheduler: str, *, flags: str | None = None, orig_text: str = "")
         flags_clean = flags.strip()
         if flags_clean:
             new_flag_line = _format_scx_flags_line(flags_clean)
-            if re.search(r"^\s*SCX_FLAGS=.*$", out, re.MULTILINE):
-                out = re.sub(
-                    r"^\s*SCX_FLAGS=.*$",
-                    lambda _m: new_flag_line,
-                    out,
-                    count=1,
-                    flags=re.MULTILINE,
-                )
+            if _SCX_FLAGS_LINE_RE.search(out):
+                out = _SCX_FLAGS_LINE_RE.sub(lambda _m: new_flag_line, out, count=1)
             else:
                 out = out.rstrip("\n") + f"\n{new_flag_line}\n"
         else:
-            out = re.sub(r"^\s*SCX_FLAGS=.*\n?", "", out, flags=re.MULTILINE)
+            out = _SCX_FLAGS_DROP_RE.sub("", out)
     return out.rstrip("\n") + "\n"
 
 
 # ---------------------------------------------------------------------------
 # 4. Intel Arc xe Guard (read-only status probe; NEVER touches root-only sysfs)
 # ---------------------------------------------------------------------------
+@lru_cache(maxsize=1)
 def _boot_time_epoch() -> float | None:
     try:
         for line in Path("/proc/stat").read_text(encoding="utf-8").splitlines():
@@ -618,18 +605,25 @@ def _find_arc_pci_device() -> Path | None:
             pass
     pci_root = Path("/sys/bus/pci/devices")
     if pci_root.is_dir():
-        for dev in sorted(pci_root.iterdir()):
+        try:
+            devices = sorted(pci_root.iterdir())
+        except OSError:
+            return None
+        for dev in devices:
             try:
-                vendor = (dev / "vendor").read_text().strip().lower()
-                device = (dev / "device").read_text().strip().lower()
+                vendor = (dev / "vendor").read_text(encoding="utf-8").strip().lower()
+                device = (dev / "device").read_text(encoding="utf-8").strip().lower()
                 if vendor == "0x8086" and device in ("0xe20b", "0xe20c", "0xe211", "0xe212"):
                     return dev
             except OSError:
                 continue
-        for dev in sorted(pci_root.iterdir()):
+        for dev in devices:
             drv = dev / "driver"
-            if drv.exists() and drv.resolve().name == "xe":
-                return dev
+            try:
+                if drv.exists() and drv.resolve().name == "xe":
+                    return dev
+            except OSError:
+                continue
     return None
 
 
@@ -656,7 +650,7 @@ def _initramfs_uses_kms_modconf(mkinitcpio_path: Path | None = None) -> bool:
             line = raw_line.split("#", 1)[0].strip()
             if not line:
                 continue
-            m = re.match(r"^HOOKS\s*=\s*(?:\(([^)]*)\)|\"([^\"]*)\"|'([^']*)')", line)
+            m = _MKINITCPIO_HOOKS_RE.match(line)
             if m:
                 body = next((g for g in m.groups() if g is not None), "")
                 hooks = [tok.strip().strip("\"'") for tok in body.split() if tok.strip()]
@@ -853,8 +847,8 @@ def gamemode_parse(text: str) -> dict:
 def gamemode_render(data: dict, orig_text: str = "") -> str:
     """Update ``[general]`` keys in ``gamemode.ini`` while preserving ``[custom]`` and comments."""
     updates = {
-        "renice": str(_clamp_gamemode_renice(int(data.get("renice", 10)))),
-        "ioprio": str(_clamp_gamemode_ioprio(int(data.get("ioprio", 0)))),
+        "renice": str(_clamp_gamemode_renice(_require_int(data.get("renice", 10), "renice"))),
+        "ioprio": str(_clamp_gamemode_ioprio(_require_int(data.get("ioprio", 0), "ioprio"))),
         "softrealtime": str(data.get("softrealtime", "off")).strip() or "off",
         "desiredgov": str(data.get("desiredgov", "powersave")).strip() or "powersave",
         "defaultgov": str(data.get("defaultgov", "powersave")).strip() or "powersave",
@@ -863,45 +857,13 @@ def gamemode_render(data: dict, orig_text: str = "") -> str:
         updates["inhibit_screensaver"] = "1" if data["inhibit_screensaver"] else "0"
     if "disable_splitlock" in data:
         updates["disable_splitlock"] = "1" if data["disable_splitlock"] else "0"
-
-    if not orig_text.strip():
-        lines = ["[general]"] + [f"{k}={v}" for k, v in updates.items()]
-        return "\n".join(lines) + "\n"
-
-    out_lines: list[str] = []
-    in_general = False
-    found_general = False
-    written: set[str] = set()
-
-    def _flush_missing():
-        for k, v in updates.items():
-            if k not in written:
-                out_lines.append(f"{k}={v}")
-                written.add(k)
-
-    for line in orig_text.splitlines():
-        s = line.strip()
-        if s.startswith("[") and s.endswith("]"):
-            if in_general:
-                _flush_missing()
-            in_general = s.lower() == "[general]"
-            if in_general:
-                found_general = True
-            out_lines.append(line)
-            continue
-        if in_general and s and not s.startswith(("#", ";")) and "=" in line:
-            k = line.split("=", 1)[0].strip()
-            if k in updates:
-                out_lines.append(f"{k}={updates[k]}")
-                written.add(k)
-                continue
-        out_lines.append(line)
-
-    if in_general:
-        _flush_missing()
-    if not found_general:
-        out_lines = ["[general]"] + [f"{k}={v}" for k, v in updates.items()] + [""] + out_lines
-    return "\n".join(out_lines).rstrip("\n") + "\n"
+    return _kdl_edit.update_ini_section(
+        orig_text,
+        "general",
+        updates,
+        sep="=",
+        prepend_if_missing=True,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -957,236 +919,22 @@ def games_rules_parse(text: str) -> list[dict]:
 
 def _skip_kdl_comment(text: str, i: int, n: int) -> int:
     """Advance past a KDL ``//`` line comment or nested ``/* ... */`` block comment."""
-    if text.startswith("//", i):
-        nl = text.find("\n", i + 2)
-        return n if nl == -1 else nl
-    if text.startswith("/*", i):
-        i += 2
-        depth = 1
-        while i < n and depth > 0:
-            if text.startswith("/*", i):
-                depth += 1
-                i += 2
-            elif text.startswith("*/", i):
-                depth -= 1
-                i += 2
-            else:
-                i += 1
-        return i
-    return i
+    return _kdl_edit.skip_kdl_comment(text, i, n)
 
 
 def _skip_kdl_string(text: str, i: int, n: int) -> int:
     """Advance past a KDL quoted string or raw string (``r#*"..."#*`` or ``#+"..."#+``)."""
-    return desktop_settings._scan_kdl_string(text, i, n)
+    return _kdl_edit.skip_kdl_string(text, i, n)
 
 
 def _find_window_rule_spans(text: str) -> list[tuple[int, int]]:
     """Return ``[(start_char, end_char), ...]`` spans of top-level ``window-rule { ... }`` blocks."""
-    spans: list[tuple[int, int]] = []
-    n = len(text)
-    i = 0
-    head_first: str | None = None
-    head_start = -1
-    slashdashed = False
-
-    while i < n:
-        ch = text[i]
-        # Horizontal whitespace
-        if ch in (" ", "\t", "\r"):
-            i += 1
-            continue
-        # Statement terminator
-        if ch in ("\n", ";"):
-            head_first = None
-            head_start = -1
-            slashdashed = False
-            i += 1
-            continue
-        # Line or block comment
-        if text.startswith("//", i) or text.startswith("/*", i):
-            i = _skip_kdl_comment(text, i, n)
-            continue
-        # Slashdash disabled node/block
-        if text.startswith("/-", i):
-            if head_first is None:
-                slashdashed = True
-            i += 2
-            continue
-        # Block open
-        if ch == "{":
-            j = i + 1
-            depth = 1
-            while j < n and depth > 0:
-                c = text[j]
-                if text.startswith("//", j) or text.startswith("/*", j):
-                    j = _skip_kdl_comment(text, j, n)
-                    continue
-                if c == '"' or (c in ("r", "#") and (j == 0 or text[j - 1] in (" ", "\t", "\r", "\n", ";", "=", "(", "{"))):
-                    nxt = _skip_kdl_string(text, j, n)
-                    if nxt > j:
-                        j = nxt
-                        continue
-                if c == "{":
-                    depth += 1
-                elif c == "}":
-                    depth -= 1
-                    if depth == 0:
-                        if head_first == "window-rule" and not slashdashed and head_start >= 0:
-                            spans.append((head_start, j + 1))
-                        j += 1
-                        break
-                j += 1
-            head_first = None
-            head_start = -1
-            slashdashed = False
-            i = j
-            continue
-        if ch == "}":
-            head_first = None
-            head_start = -1
-            slashdashed = False
-            i += 1
-            continue
-        # Quoted or raw string token
-        if ch == '"' or (ch in ("r", "#") and (i == 0 or text[i - 1] in (" ", "\t", "\r", "\n", ";", "=", "(", "{"))):
-            nxt = _skip_kdl_string(text, i, n)
-            if nxt > i:
-                if head_first is None:
-                    head_first = text[i:nxt]
-                    head_start = i
-                i = nxt
-                continue
-        if ch == "=":
-            i += 1
-            continue
-        # Bare identifier / argument token (stop before delimiters, comments, or '=')
-        tok_start = i
-        while i < n and text[i] not in (" ", "\t", "\r", "\n", ";", "{", "}", '"', "="):
-            if text.startswith("//", i) or text.startswith("/*", i):
-                break
-            i += 1
-        tok = text[tok_start:i]
-        if head_first is None and tok:
-            head_first = tok
-            head_start = tok_start
-    return spans
+    return _kdl_edit.find_window_rule_spans(text)
 
 
 def _find_kdl_node_statements(text: str, start: int, end: int) -> list[tuple[str, int, int, int | None, int | None]]:
-    """Scan direct child nodes in ``text[start:end]`` ignoring comments, strings, and ``/-`` nodes.
-
-    Returns ``(name, head_start, head_end, open_brace_idx, close_brace_idx)`` tuples.
-    ``head_end`` is the end of the last non-whitespace head token before comments/terminator/``{``.
-    """
-    nodes: list[tuple[str, int, int, int | None, int | None]] = []
-    i = start
-    head_first: str | None = None
-    head_start = -1
-    head_end = -1
-    slashdashed = False
-    pending_slashdash = False
-
-    def _flush_leaf() -> None:
-        nonlocal head_first, head_start, head_end, slashdashed, pending_slashdash
-        if head_first is not None and not slashdashed and head_start >= 0:
-            nodes.append((head_first, head_start, head_end, None, None))
-        head_first = None
-        head_start = -1
-        head_end = -1
-        slashdashed = False
-        pending_slashdash = False
-
-    while i < end:
-        ch = text[i]
-        if ch in (" ", "\t", "\r"):
-            i += 1
-            continue
-        if ch in ("\n", ";"):
-            if head_first is not None:
-                _flush_leaf()
-            elif ch == ";":
-                slashdashed = False
-                pending_slashdash = False
-            i += 1
-            continue
-        if text.startswith("//", i) or text.startswith("/*", i):
-            i = _skip_kdl_comment(text, i, end)
-            continue
-        if text.startswith("/-", i):
-            if head_first is None:
-                slashdashed = True
-            else:
-                pending_slashdash = True
-            i += 2
-            continue
-        if ch == "{":
-            j = i + 1
-            depth = 1
-            close_idx = None
-            while j < end and depth > 0:
-                c = text[j]
-                if text.startswith("//", j) or text.startswith("/*", j):
-                    j = _skip_kdl_comment(text, j, end)
-                    continue
-                if c == '"' or (c in ("r", "#") and (j == start or text[j - 1] in (" ", "\t", "\r", "\n", ";", "=", "(", "{"))):
-                    nxt = _skip_kdl_string(text, j, end)
-                    if nxt > j:
-                        j = nxt
-                        continue
-                if c == "{":
-                    depth += 1
-                elif c == "}":
-                    depth -= 1
-                    if depth == 0:
-                        close_idx = j
-                        j += 1
-                        break
-                j += 1
-            if head_first is not None and not slashdashed and head_start >= 0:
-                if pending_slashdash:
-                    nodes.append((head_first, head_start, head_end, None, None))
-                elif close_idx is not None:
-                    nodes.append((head_first, head_start, head_end, i, close_idx))
-            head_first = None
-            head_start = -1
-            head_end = -1
-            slashdashed = False
-            pending_slashdash = False
-            i = j
-            continue
-        if ch == "}":
-            _flush_leaf()
-            i += 1
-            continue
-        if ch == '"' or (ch in ("r", "#") and (i == start or text[i - 1] in (" ", "\t", "\r", "\n", ";", "=", "(", "{"))):
-            nxt = _skip_kdl_string(text, i, end)
-            if nxt > i:
-                if head_first is None:
-                    head_first = text[i:nxt]
-                    head_start = i
-                head_end = nxt
-                pending_slashdash = False
-                i = nxt
-                continue
-        if ch == "=":
-            head_end = i + 1
-            i += 1
-            continue
-        tok_start = i
-        while i < end and text[i] not in (" ", "\t", "\r", "\n", ";", "{", "}", '"', "="):
-            if text.startswith("//", i) or text.startswith("/*", i):
-                break
-            i += 1
-        tok = text[tok_start:i]
-        if tok:
-            if head_first is None:
-                head_first = tok
-                head_start = tok_start
-            head_end = i
-            pending_slashdash = False
-    _flush_leaf()
-    return nodes
+    """Scan direct child nodes in ``text[start:end]`` ignoring comments, strings, and ``/-`` nodes."""
+    return _kdl_edit.find_kdl_node_statements(text, start, end)
 
 
 def games_rules_set_vrr(text: str, rule_index: int, enabled: bool) -> str:
@@ -1226,21 +974,15 @@ def games_rules_set_vrr(text: str, rule_index: int, enabled: bool) -> str:
 
 
 def _kdl_escape_regex(pattern: str) -> str:
-    if any(ch in pattern for ch in ("\n", "\r", "\x00")):
-        raise ValueError("KDL regex pattern must not contain newlines or NUL bytes")
-    if "\\" in pattern:
-        hashes = 1
-        while ('"' + ("#" * hashes)) in pattern:
-            hashes += 1
-        fence = "#" * hashes
-        return f'r{fence}"{pattern}"{fence}'
-    return '"' + pattern.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return _kdl_edit.kdl_escape_regex(pattern)
 
 
 def games_rules_add_rule(text: str, *, app_id: str, title: str = "",
                          open_fullscreen: bool = True, open_floating: bool = False,
                          variable_refresh_rate: bool = True, comment: str = "") -> str:
     """Append a well-formed Niri ``window-rule`` block to ``window-rules-games.kdl``."""
+    if not isinstance(app_id, str) or not isinstance(title, str):
+        raise ValueError("Game rule match patterns must be strings")
     if any(ch in app_id for ch in ("\n", "\r", "\x00")) or any(ch in title for ch in ("\n", "\r", "\x00")):
         raise ValueError("Game rule match patterns must not contain newlines or NUL bytes")
     app_clean = app_id.strip()
@@ -1343,31 +1085,7 @@ def layout_parse(text: str) -> dict:
 
 def _replace_named_block(text: str, block_name: str, replacement: str) -> str:
     """Replace ``block_name { ... }`` inside ``layout { ... }`` using comment/string-aware scanning."""
-    top_nodes = _find_kdl_node_statements(text, 0, len(text))
-    layout_node = next(
-        (item for item in top_nodes if item[0] == "layout" and item[3] is not None and item[4] is not None),
-        None,
-    )
-    if layout_node is not None:
-        _lname, _lhs, _lhe, lob, lcb = layout_node
-        children = _find_kdl_node_statements(text, lob + 1, lcb)
-        hit = next((c for c in children if c[0] == block_name and c[3] is not None and c[4] is not None), None)
-        if hit is not None:
-            _cname, hs, _he, _ob, cb = hit
-            line_start = text.rfind("\n", 0, hs) + 1
-            if text[line_start:hs].strip(" \t") == "":
-                return text[:line_start] + replacement + text[cb + 1:]
-            return text[:hs] + replacement.lstrip(" \t") + text[cb + 1:]
-        before = text[:lcb].rstrip("\n")
-        return before + "\n" + replacement + "\n" + text[lcb:]
-    hit = next((item for item in top_nodes if item[0] == block_name and item[3] is not None and item[4] is not None), None)
-    if hit is not None:
-        _cname, hs, _he, _ob, cb = hit
-        line_start = text.rfind("\n", 0, hs) + 1
-        if text[line_start:hs].strip(" \t") == "":
-            return text[:line_start] + replacement + text[cb + 1:]
-        return text[:hs] + replacement.lstrip(" \t") + text[cb + 1:]
-    return text.rstrip("\n") + "\n" + replacement + "\n"
+    return _kdl_edit.replace_named_block(text, block_name, replacement)
 
 
 def _fmt_kdl_float(v: float) -> str:
@@ -1377,7 +1095,15 @@ def _fmt_kdl_float(v: float) -> str:
 
 def layout_render(data: dict, orig_text: str = "") -> str:
     """Update ``preset-column-widths``, ``shadow`` and ``tab-indicator`` geometry in ``layout.kdl``."""
-    presets = [max(0.1, min(1.0, float(v))) for v in (data.get("preset_column_widths") or [0.25, 0.33333, 0.5, 0.66667, 0.75, 1.0])]
+    raw_presets = data.get("preset_column_widths") or [0.25, 0.33333, 0.5, 0.66667, 0.75, 1.0]
+    presets: list[float] = []
+    for v in raw_presets:
+        if isinstance(v, bool):
+            raise ValueError("preset_column_widths entries must be finite numbers")
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError("preset_column_widths entries must be finite numbers")
+        presets.append(max(0.1, min(1.0, fv)))
     sh = data.get("shadow") or {}
     ti = data.get("tab_indicator") or {}
 
@@ -1385,12 +1111,12 @@ def layout_render(data: dict, orig_text: str = "") -> str:
     preset_block = "\n".join(preset_lines)
 
     sh_on = "on" if sh.get("on", True) else "off"
-    sh_soft = max(0, min(100, int(sh.get("softness", 40))))
-    sh_spread = max(0, min(32, int(sh.get("spread", 3))))
-    sh_ox = max(-40, min(40, int(sh.get("offset_x", 0))))
-    sh_oy = max(-40, min(40, int(sh.get("offset_y", 12))))
+    sh_soft = max(0, min(100, _require_int(sh.get("softness", 40), "shadow.softness")))
+    sh_spread = max(0, min(32, _require_int(sh.get("spread", 3), "shadow.spread")))
+    sh_ox = max(-40, min(40, _require_int(sh.get("offset_x", 0), "shadow.offset_x")))
+    sh_oy = max(-40, min(40, _require_int(sh.get("offset_y", 12), "shadow.offset_y")))
     sh_col = str(sh.get("color", "#00000072")).strip() or "#00000072"
-    if any(ch in sh_col for ch in ("\n", "\r", "\x00", '"', "\\")):
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in ('"', "\\") for ch in sh_col):
         raise ValueError("Invalid shadow color string")
     shadow_block = "\n".join([
         "    shadow {",
@@ -1405,8 +1131,8 @@ def layout_render(data: dict, orig_text: str = "") -> str:
     ti_pos = str(ti.get("position", "top"))
     if ti_pos not in ("top", "bottom", "left", "right"):
         ti_pos = "top"
-    ti_gaps = max(0, min(32, int(ti.get("gaps_between_tabs", 6))))
-    ti_rad = max(0, min(24, int(ti.get("corner_radius", 4))))
+    ti_gaps = max(0, min(32, _require_int(ti.get("gaps_between_tabs", 6), "tab_indicator.gaps_between_tabs")))
+    ti_rad = max(0, min(24, _require_int(ti.get("corner_radius", 4), "tab_indicator.corner_radius")))
     tab_block = "\n".join([
         "    tab-indicator {",
         f'        position "{ti_pos}"',

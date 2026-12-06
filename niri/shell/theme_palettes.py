@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import colorsys
+from functools import lru_cache
 import math
 from pathlib import Path
 import re
@@ -10,6 +11,11 @@ import unicodedata
 from i18n import tr, tr_legacy
 
 BASE = Path(__file__).resolve().parent.parent
+_SEED_HEX_RE = re.compile(r"#[0-9a-fA-F]{6}")
+_LINEAR_LUT = tuple(
+    (i / 255) / 12.92 if (i / 255) <= .04045 else (((i / 255) + .055) / 1.055) ** 2.4
+    for i in range(256)
+)
 
 PRESETS = {
     "glacier": {"label_en": "Glacier", "label_zh": "冰川蓝", "label": "Glacier", "background": "#090d16", "surface": "#111827",
@@ -261,7 +267,7 @@ def validate_settings(settings: dict) -> dict:
     if not isinstance(values["wallpaper_colors"], bool):
         raise ValueError(tr("Invalid wallpaper color option", "壁纸配色选项无效"))
     seed = values["wallpaper_seed"]
-    if seed is not None and (not isinstance(seed, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", seed)):
+    if seed is not None and (not isinstance(seed, str) or not _SEED_HEX_RE.fullmatch(seed)):
         raise ValueError(tr("Invalid wallpaper color", "壁纸颜色无效"))
     for name in ("font", "mono_font"):
         values[name] = _font(values[name], name)
@@ -280,27 +286,37 @@ def _alpha(color: str, opacity: float) -> str:
 
 
 def _mix(first: str, second: str, weight: float) -> str:
-    a = [int(first[index:index + 2], 16) for index in (1, 3, 5)]
-    b = [int(second[index:index + 2], 16) for index in (1, 3, 5)]
-    return "#" + "".join(f"{round(x + (y - x) * weight):02x}" for x, y in zip(a, b))
+    r1, g1, b1 = int(first[1:3], 16), int(first[3:5], 16), int(first[5:7], 16)
+    r2, g2, b2 = int(second[1:3], 16), int(second[3:5], 16), int(second[5:7], 16)
+    return f"#{round(r1 + (r2 - r1) * weight):02x}{round(g1 + (g2 - g1) * weight):02x}{round(b1 + (b2 - b1) * weight):02x}"
 
 
-def _channels(color: str) -> list[float]:
-    return [int(color[index:index + 2], 16) / 255 for index in (1, 3, 5)]
+@lru_cache(maxsize=1024)
+def _channels(color: str) -> tuple[float, float, float]:
+    return (int(color[1:3], 16) / 255, int(color[3:5], 16) / 255, int(color[5:7], 16) / 255)
 
 
 def _channel_luminance(channels) -> float:
-    linear = [c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4 for c in channels]
-    return .2126 * linear[0] + .7152 * linear[1] + .0722 * linear[2]
+    r, g, b = channels
+    lr = r / 12.92 if r <= .04045 else ((r + .055) / 1.055) ** 2.4
+    lg = g / 12.92 if g <= .04045 else ((g + .055) / 1.055) ** 2.4
+    lb = b / 12.92 if b <= .04045 else ((b + .055) / 1.055) ** 2.4
+    return .2126 * lr + .7152 * lg + .0722 * lb
 
 
+@lru_cache(maxsize=2048)
 def _luminance(color: str) -> float:
-    return _channel_luminance(_channels(color))
+    return (
+        .2126 * _LINEAR_LUT[int(color[1:3], 16)]
+        + .7152 * _LINEAR_LUT[int(color[3:5], 16)]
+        + .0722 * _LINEAR_LUT[int(color[5:7], 16)]
+    )
 
 
 def _contrast_luminance(first: float, second: float) -> float:
-    high, low = sorted((first, second), reverse=True)
-    return (high + .05) / (low + .05)
+    if first >= second:
+        return (first + .05) / (second + .05)
+    return (second + .05) / (first + .05)
 
 
 def _contrast(first: str, second: str) -> float:
@@ -308,16 +324,24 @@ def _contrast(first: str, second: str) -> float:
 
 
 def _contrast_mix(color: str, toward: str, reference: str, minimum: float = 4.5) -> str:
-    if _contrast(color, reference) >= minimum:
+    ref_lum = _luminance(reference)
+    if _contrast_luminance(_luminance(color), ref_lum) >= minimum:
         return color
+    r1, g1, b1 = int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)
+    dr = int(toward[1:3], 16) - r1
+    dg = int(toward[3:5], 16) - g1
+    db = int(toward[5:7], 16) - b1
+    lut = _LINEAR_LUT
     low, high = 0.0, 1.0
     for _ in range(24):
         mid = (low + high) / 2
-        if _contrast(_mix(color, toward, mid), reference) >= minimum:
+        cand_lum = .2126 * lut[round(r1 + dr * mid)] + .7152 * lut[round(g1 + dg * mid)] + .0722 * lut[round(b1 + db * mid)]
+        ratio = (cand_lum + .05) / (ref_lum + .05) if cand_lum >= ref_lum else (ref_lum + .05) / (cand_lum + .05)
+        if ratio >= minimum:
             high = mid
         else:
             low = mid
-    return _mix(color, toward, high)
+    return f"#{round(r1 + dr * high):02x}{round(g1 + dg * high):02x}{round(b1 + db * high):02x}"
 
 
 def _composite_channels(color: str, opacity: float, under):
@@ -403,26 +427,39 @@ def _secondary_backdrops(roles: dict, opacity: float) -> list[tuple[str, float]]
 
 def _readable_secondary(roles: dict, opacity: float) -> str:
     color, ink = roles["on_surface_variant"], roles["on_surface"]
-    backdrops = _secondary_backdrops(roles, opacity)
+    backdrop_lums = tuple(
+        (_luminance(rounded), continuous)
+        for rounded, continuous in _secondary_backdrops(roles, opacity)
+    )
 
-    def passes(candidate, minimum):
-        candidate_luminance = _luminance(candidate)
-        return all(
-            _contrast(candidate, rounded) >= minimum
-            and _contrast_luminance(candidate_luminance, continuous) >= minimum
-            for rounded, continuous in backdrops
-        )
+    def passes_lum(cand_lum: float, minimum: float) -> bool:
+        c_plus = cand_lum + .05
+        for r_lum, cont_lum in backdrop_lums:
+            r_ratio = c_plus / (r_lum + .05) if cand_lum >= r_lum else (r_lum + .05) / c_plus
+            if r_ratio < minimum:
+                return False
+            c_ratio = c_plus / (cont_lum + .05) if cand_lum >= cont_lum else (cont_lum + .05) / c_plus
+            if c_ratio < minimum:
+                return False
+        return True
 
-    if passes(color, TEXT_CONTRAST):
+    if passes_lum(_luminance(color), TEXT_CONTRAST):
         return color
+    r1, g1, b1 = int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)
+    dr = int(ink[1:3], 16) - r1
+    dg = int(ink[3:5], 16) - g1
+    db = int(ink[5:7], 16) - b1
+    lut = _LINEAR_LUT
+    target = TEXT_CONTRAST + .05
     low, high = 0.0, 1.0
     for _ in range(24):
         mid = (low + high) / 2
-        if passes(_mix(color, ink, mid), TEXT_CONTRAST + .05):
+        cand_lum = .2126 * lut[round(r1 + dr * mid)] + .7152 * lut[round(g1 + dg * mid)] + .0722 * lut[round(b1 + db * mid)]
+        if passes_lum(cand_lum, target):
             high = mid
         else:
             low = mid
-    return _mix(color, ink, high)
+    return f"#{round(r1 + dr * high):02x}{round(g1 + dg * high):02x}{round(b1 + db * high):02x}"
 
 
 def semantic_roles(palette_values: dict, mode: str) -> dict:

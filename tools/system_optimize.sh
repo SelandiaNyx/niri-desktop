@@ -59,8 +59,8 @@ BOOST_PACKAGES=(
 
 to_remove=()
 for pkg in "${REDUNDANT_CANDIDATES[@]}"; do
-    if pacman -Q "$pkg" >/dev/null 2>&1; then
-        req=$(LC_ALL=C pacman -Qi "$pkg" | awk -F': ' '/^Required By/{print $2}')
+    if pacman -Q -- "$pkg" >/dev/null 2>&1; then
+        req=$(LC_ALL=C pacman -Qi -- "$pkg" | awk -F': ' '/^Required By/{print $2}')
         if [[ "$req" == "None" ]]; then
             to_remove+=("$pkg")
         else
@@ -71,7 +71,7 @@ done
 
 to_install=()
 for pkg in "${BOOST_PACKAGES[@]}"; do
-    if ! pacman -Q "$pkg" >/dev/null 2>&1; then
+    if ! pacman -Q -- "$pkg" >/dev/null 2>&1; then
         to_install+=("$pkg")
     fi
 done

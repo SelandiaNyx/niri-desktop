@@ -4,6 +4,8 @@ Run read_state/set_percent off the GTK thread: DDC communication can be slow.
 DRM connector links select the exact I²C bus; enumeration display numbers are
 deliberately not used because they can change when a monitor is unplugged.
 """
+from __future__ import annotations
+
 import argparse
 from contextlib import contextmanager
 import copy
@@ -33,6 +35,9 @@ COMMAND_TIMEOUT = 6
 _STEP_REUSE_WINDOW = 2.0
 _lock = threading.RLock()
 _cache = {}
+_VCP_RE = re.compile(r"^VCP\s+10\s+C\s+(\d+)\s+(\d+)\s*$", re.MULTILINE)
+_CARD_PREFIX_RE = re.compile(r"^card\d+-")
+_I2C_BUS_RE = re.compile(r"i2c-(\d+)")
 
 
 @contextmanager
@@ -96,7 +101,7 @@ def _run(arguments):
 
 def parse_vcp(output):
     """ddcutil --brief getvcp 10 returns decimal current and maximum values."""
-    match = re.search(r"^VCP\s+10\s+C\s+(\d+)\s+(\d+)\s*$", output, re.MULTILINE)
+    match = _VCP_RE.search(output)
     if not match:
         raise RuntimeError(tr("Brightness VCP 0x10 unavailable; enable DDC/CI in the monitor menu", "显示器未返回亮度；请在屏幕菜单启用 DDC/CI"))
     current, maximum = map(int, match.groups())
@@ -132,12 +137,15 @@ def _discover():
     for connector in sorted((SYSFS / "class/drm").glob("card*-*")):
         if _text(connector / "status") != "connected":
             continue
-        output = re.sub(r"^card\d+-", "", connector.name)
+        output = _CARD_PREFIX_RE.sub("", connector.name)
         if has_backlight and output.startswith(("eDP-", "LVDS-")):
             continue
         fingerprint, model = _edid(connector)
-        bus_name = (connector / "ddc").resolve().name
-        bus_match = re.fullmatch(r"i2c-(\d+)", bus_name)
+        try:
+            bus_name = (connector / "ddc").resolve().name
+        except OSError:
+            bus_name = ""
+        bus_match = _I2C_BUS_RE.fullmatch(bus_name)
         devices.append({"id": f"ddc:{connector.name}:{fingerprint}",
                         "label": f"{model} · {output}" if model else output,
                         "backend": "ddc", "output": output, "connector": connector.name,
@@ -306,6 +314,7 @@ def step(direction, device_id=None):
         if not discovered:
             raise RuntimeError(tr("No connected brightness device", "未检测到可调亮度的屏幕"))
         target = None
+        focused = None
         if device_id:
             target = next((item for item in discovered if item["id"] == device_id), None)
             if target is None:
@@ -331,7 +340,8 @@ def step(direction, device_id=None):
         if device is None:
             state = read_state(force=True)
             devices = [item for item in state["devices"] if item["available"]]
-            focused = _focused_output()
+            if focused is None:
+                focused = _focused_output()
             device = next((item for item in devices if item["output"] == focused), None)
             if device is None:
                 device = next((item for item in devices if item["backend"] == "backlight"), None)

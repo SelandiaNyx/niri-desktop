@@ -3,6 +3,8 @@
 Only explicitly saved groups are overridden. Original configuration files stay
 untouched, including custom pointing-device options that Niri cannot merge.
 """
+from __future__ import annotations
+
 from contextlib import contextmanager
 import ctypes
 import hashlib
@@ -11,12 +13,40 @@ import math
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 
+import _desktop_event_loop as _event_loop
 import io_utils
+
+_XKB_TOKEN_RE = re.compile(r"[A-Za-z0-9_,:+.-]*")
+_XKB_LIB_LOCK = threading.Lock()
+_XKB_LIB = None
+
+
+class _XkbRuleNames(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_char_p) for name in ("rules", "model", "layout", "variant", "options")]
+
+
+def _get_xkb_lib():
+    global _XKB_LIB
+    if _XKB_LIB is not None:
+        return _XKB_LIB
+    with _XKB_LIB_LOCK:
+        if _XKB_LIB is None:
+            try:
+                lib = ctypes.CDLL("libxkbcommon.so.0")
+            except OSError as exc:
+                raise RuntimeError(_error("Cannot validate keyboard layout", "无法校验键盘布局")) from exc
+            lib.xkb_context_new.argtypes, lib.xkb_context_new.restype = [ctypes.c_int], ctypes.c_void_p
+            lib.xkb_context_unref.argtypes = [ctypes.c_void_p]
+            lib.xkb_keymap_new_from_names.argtypes = [ctypes.c_void_p, ctypes.POINTER(_XkbRuleNames), ctypes.c_int]
+            lib.xkb_keymap_new_from_names.restype = ctypes.c_void_p
+            lib.xkb_keymap_unref.argtypes = [ctypes.c_void_p]
+            _XKB_LIB = lib
+        return _XKB_LIB
 
 BASE = Path(__file__).resolve().parent.parent
 GENERATED = Path("conf/desktop-settings.kdl")
@@ -92,7 +122,7 @@ def validate_settings(group, values):
         elif key in CHOICES:
             valid = value in CHOICES[key]
         else:
-            valid = isinstance(value, str) and len(value) <= 240 and bool(re.fullmatch(r"[A-Za-z0-9_,:+.-]*", value))
+            valid = isinstance(value, str) and len(value) <= 240 and bool(_XKB_TOKEN_RE.fullmatch(value))
             if key == "keyboard_layout":
                 valid = valid and bool(value) and all(value.split(","))
         if not valid:
@@ -590,20 +620,13 @@ def _validate_keymap(values, retained):
     if any(node["name"] == "file" for node in retained["xkb"]):
         raise ValueError(_error("A custom XKB file controls this keyboard. Remove its file setting before editing layouts here.",
                                 "键盘由自定义 XKB 文件控制，请先移除 file 设置后再修改布局。"))
-    class Names(ctypes.Structure):
-        _fields_ = [(name, ctypes.c_char_p) for name in ("rules", "model", "layout", "variant", "options")]
-    lib = ctypes.CDLL("libxkbcommon.so.0")
-    lib.xkb_context_new.argtypes, lib.xkb_context_new.restype = [ctypes.c_int], ctypes.c_void_p
-    lib.xkb_context_unref.argtypes = [ctypes.c_void_p]
-    lib.xkb_keymap_new_from_names.argtypes = [ctypes.c_void_p, ctypes.POINTER(Names), ctypes.c_int]
-    lib.xkb_keymap_new_from_names.restype = ctypes.c_void_p
-    lib.xkb_keymap_unref.argtypes = [ctypes.c_void_p]
+    lib = _get_xkb_lib()
     extras = {node["name"]: _value(node, "") for node in retained["xkb"]}
     def _xkb_str(key):
         raw = extras.get(key, "") if key in ("model", "rules") else values["keyboard_" + key]
         return raw if isinstance(raw, str) else ""
-    names = Names(*[_xkb_str(key).encode() or None
-                    for key in ("rules", "model", "layout", "variant", "options")])
+    names = _XkbRuleNames(*[_xkb_str(key).encode() or None
+                            for key in ("rules", "model", "layout", "variant", "options")])
     context = lib.xkb_context_new(0)
     if not context:
         raise RuntimeError(_error("Cannot validate keyboard layout", "无法校验键盘布局"))
@@ -630,26 +653,21 @@ def _identity(path):
 
 
 def _atomic(path, text, *, expected=UNCHECKED, mode=0o600):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_symlink():
+    target = Path(path)
+    if target.is_symlink():
         raise RuntimeError(_error("Settings path was replaced", "设置路径已被替换"))
-    handle, temporary = tempfile.mkstemp(prefix="." + path.name, dir=path.parent)
+    temporary = io_utils.stage_bytes(target, text.encode("utf-8"), mode)
     try:
-        with os.fdopen(handle, "w") as stream:
-            os.fchmod(stream.fileno(), mode)
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if expected is not UNCHECKED and _identity(path) != expected:
+        if expected is not UNCHECKED and _identity(target) != expected:
             raise RuntimeError(_error("Settings changed during validation; edits preserved", "设置在校验期间发生变化，已保留改动"))
-        os.replace(temporary, path)
+        os.replace(temporary, target)
+        io_utils.fsync_directory(target.parent)
     finally:
-        Path(temporary).unlink(missing_ok=True)
+        temporary.unlink(missing_ok=True)
 
 
 @contextmanager
 def _lock(path):
-    import io_utils
     with io_utils.file_lock(path.with_suffix(".lock")):
         yield
 
@@ -706,13 +724,9 @@ def _commit(group, values, base, state_path):
             raise RuntimeError(_error("Desktop settings include must be last in config.kdl", "桌面设置引用必须位于 config.kdl 末尾"))
         with tempfile.TemporaryDirectory(prefix="selandia-desktop-") as temporary:
             stage = Path(temporary) / "niri"
-            for kdl_file in base.rglob("*.kdl"):
-                if kdl_file.is_file():
-                    dest = stage / kdl_file.relative_to(base)
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(kdl_file, dest)
+            _event_loop.copy_kdl_tree(base, stage)
             (stage / GENERATED).parent.mkdir(parents=True, exist_ok=True)
-            (stage / GENERATED).write_text(contents)
+            (stage / GENERATED).write_text(contents, encoding="utf-8")
             _run("validate", "--config", str(stage / "config.kdl"))
         if _identity(target) != original_target or _identity(state_path) != original_state:
             raise RuntimeError(_error("Settings changed during validation; edits preserved", "设置在校验期间发生变化，已保留改动"))

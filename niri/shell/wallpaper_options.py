@@ -1,4 +1,6 @@
 """Backend display capabilities and independent age-rating preferences."""
+from __future__ import annotations
+
 import math
 import json
 import stat
@@ -73,7 +75,7 @@ def normalize_wallpaper_prop_entry(raw):
         if type(val) in (int, float) and math.isfinite(val):
             out[key] = max(-100, min(100, int(round(val))))
     sc = raw.get('schemecolor')
-    if isinstance(sc, str) and len(sc) <= 48 and all(ord(c) >= 32 for c in sc):
+    if isinstance(sc, str) and len(sc) <= 48 and all(ord(c) >= 32 and ord(c) != 127 for c in sc):
         out['schemecolor'] = sc.strip()
     return out
 
@@ -95,17 +97,17 @@ def wallpaper_properties(value, clean):
     return result
 
 
-def _clean_scene_prop_dict(raw):
-    cleaned = {}
+def _clean_scene_prop_dict(raw, *, max_key_len: int = 128) -> dict[str, str]:
+    cleaned: dict[str, str] = {}
     if not isinstance(raw, dict) or len(raw) > 128:
         return cleaned
     for k, v in raw.items():
-        if not isinstance(k, str) or not k or len(k) > 128:
+        if not isinstance(k, str) or not k or len(k) > max_key_len:
             continue
         if any(not (ch.isalnum() or ch in '_.-') for ch in k):
             continue
         sv = str(v)
-        if len(sv) > 256 or any(ord(ch) < 32 for ch in sv):
+        if len(sv) > 256 or any(ord(ch) < 32 or ord(ch) == 127 for ch in sv):
             continue
         cleaned[k] = sv
     return cleaned
@@ -127,7 +129,7 @@ def presets(value, clean):
             if not isinstance(pname, str) or not isinstance(payload, dict):
                 continue
             name = ' '.join(pname.split())[:48]
-            if not name or any(ord(c) < 32 for c in name):
+            if not name or any(ord(c) < 32 or ord(c) == 127 for c in name):
                 continue
             entry = {
                 'scene_properties': _clean_scene_prop_dict(payload.get('scene_properties')),
@@ -194,16 +196,7 @@ def scene_properties(value, clean):
             key_path = str(clean(path))
         except (OSError, ValueError, TypeError):
             continue
-        cleaned = {}
-        for k, v in props.items():
-            if not isinstance(k, str) or not k or len(k) > 80:
-                continue
-            if any(not (ch.isalnum() or ch in '_.-') for ch in k):
-                continue
-            sv = str(v)
-            if len(sv) > 256 or any(ord(ch) < 32 for ch in sv):
-                continue
-            cleaned[k] = sv
+        cleaned = _clean_scene_prop_dict(props, max_key_len=80)
         if cleaned:
             result[key_path] = cleaned
     return result

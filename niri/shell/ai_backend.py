@@ -1,4 +1,6 @@
 """Small chat transport. Credentials are read only from environment variables."""
+from __future__ import annotations
+
 import copy
 import ipaddress
 import json
@@ -13,9 +15,53 @@ import threading
 import time
 from urllib import error, parse, request
 
+import _desktop_event_loop as _event_loop
 import io_utils
 
 _LOG = logging.getLogger(__name__)
+_API_KEY_ENV_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+_BEARER_SECRET_RE = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+")
+_KEY_VALUE_SECRET_RE = re.compile(r"(?i)((?:api[_-]?key|token|secret|authorization)\s*[=:]\s*)[^\s&;,\"']+")
+_BLOCKED_SSRF_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "instance-data",
+    "instance-data.ec2.internal",
+})
+
+
+def redact_secrets(text: str, *, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Scrub bearer tokens, secret query/header pairs, and known secret values from text."""
+    cleaned = str(text)
+    for secret in extra_secrets:
+        if secret:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    cleaned = _BEARER_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _KEY_VALUE_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
+    return cleaned
+
+
+def _classify_endpoint_host(hostname: str) -> tuple[bool, bool]:
+    """Return ``(is_loopback, is_blocked_ssrf)`` for a parsed URL hostname."""
+    host = hostname.strip().rstrip(".").lower()
+    if not host:
+        return False, True
+    if host == "localhost":
+        return True, False
+    if host in _BLOCKED_SSRF_HOSTS:
+        return False, True
+    bare = host.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(bare)
+    except ValueError:
+        return False, False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback:
+        return True, False
+    if ip.is_unspecified or ip.is_link_local or ip.is_multicast:
+        return False, True
+    return False, False
 
 DEFAULTS = {
     "provider": "ollama",
@@ -56,12 +102,11 @@ def validate_settings(settings, require_model=False):
     ):
         raise ValueError("Enter an http(s) server URL / 请输入有效服务地址")
     url = parse.urlsplit(endpoint)
-    try:
-        loopback = ipaddress.ip_address(url.hostname or "").is_loopback
-    except ValueError:
-        loopback = url.hostname == "localhost"
     if url.scheme not in ("http", "https") or not url.hostname:
         raise ValueError("Enter an http(s) server URL / 请输入有效服务地址")
+    loopback, blocked = _classify_endpoint_host(url.hostname)
+    if blocked:
+        raise ValueError("Server address is not allowed / 不允许使用该服务地址")
     if url.scheme == "http" and not loopback:
         raise ValueError("Remote servers need HTTPS / 远程服务请使用 HTTPS")
     if url.username or url.password or url.query or url.fragment:
@@ -73,7 +118,7 @@ def validate_settings(settings, require_model=False):
     result["endpoint"] = endpoint.rstrip("/")
     if len(result["model"]) > 256 or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in result["model"]):
         raise ValueError("Invalid model name / 模型名称无效")
-    if result["api_key_env"] and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", result["api_key_env"]):
+    if result["api_key_env"] and not _API_KEY_ENV_RE.fullmatch(result["api_key_env"]):
         raise ValueError("Enter an environment variable name, not a key / 请填写环境变量名，而非密钥")
     if require_model and not result["model"]:
         raise ValueError("Choose a model in Settings first / 请先在设置中选择模型")
@@ -151,7 +196,9 @@ def _request(settings, suffix, payload=None, timeout=120):
         exc.close()
         raise ValueError(f"Server HTTP {code}; check endpoint, model and credentials / 请检查地址、模型和认证") from None
     except (error.URLError, TimeoutError, OSError) as exc:
-        raise ValueError("Cannot reach AI server or request timed out / 无法连接 AI 服务或请求超时") from exc
+        secret = os.environ.get(settings["api_key_env"], "") if settings.get("api_key_env") else ""
+        _LOG.debug("AI request failed: %s", redact_secrets(str(exc), extra_secrets=(secret,)))
+        raise ValueError("Cannot reach AI server or request timed out / 无法连接 AI 服务或请求超时") from None
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError("Server did not return valid JSON / 服务未返回有效 JSON") from exc
 
@@ -197,11 +244,21 @@ def chat_stream(messages, settings, emit_chunk):
                           data=body, headers=headers)
     parts = []
     total_bytes = 0
+    deadline = time.monotonic() + CHAT_REQUEST_TIMEOUT
     try:
         with request.build_opener(NoRedirect).open(req, timeout=CHAT_REQUEST_TIMEOUT) as response:
             readline_fn = getattr(response, "readline", None)
             line_iter = None if callable(readline_fn) else iter(response)
+            sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
             while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ValueError(TIMEOUT_ERROR)
+                if sock is not None and callable(getattr(sock, "settimeout", None)):
+                    try:
+                        sock.settimeout(remaining)
+                    except OSError:
+                        pass
                 if callable(readline_fn):
                     raw_line = readline_fn(MAX_RESPONSE - total_bytes + 1)
                     if not raw_line:
@@ -253,7 +310,9 @@ def chat_stream(messages, settings, emit_chunk):
         exc.close()
         raise ValueError(f"Server HTTP {code}; check endpoint, model and credentials / 请检查地址、模型和认证") from None
     except (error.URLError, TimeoutError, OSError) as exc:
-        raise ValueError("Cannot reach AI server or request timed out / 无法连接 AI 服务或请求超时") from exc
+        secret = os.environ.get(settings["api_key_env"], "") if settings.get("api_key_env") else ""
+        _LOG.debug("AI stream failed: %s", redact_secrets(str(exc), extra_secrets=(secret,)))
+        raise ValueError("Cannot reach AI server or request timed out / 无法连接 AI 服务或请求超时") from None
     full = "".join(parts)
     if not full.strip():
         raise ValueError("No text answer returned; choose a text chat model / 未收到文本回复，请选择文本聊天模型")
@@ -393,57 +452,72 @@ class ChatRequest:
                     process.stdin.close()
             except (OSError, ValueError, RuntimeError):
                 pass
-        threading.Thread(target=writer, daemon=True).start()
+        writer_thread = threading.Thread(target=writer, daemon=True)
+        writer_thread.start()
         fd = process.stdout.fileno()
         buf = bytearray()
         total_stream_bytes = 0
         max_buf_bytes = MAX_RESPONSE * 2
         max_total_bytes = MAX_RESPONSE * 4
         final_reply = None
-        while True:
-            if self._cancelled:
-                raise Cancelled("Chat request cancelled / 聊天请求已取消")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ValueError(TIMEOUT_ERROR)
-            ready, _, _ = select.select([fd], [], [], min(CANCEL_POLL_INTERVAL, remaining))
-            if not ready:
-                if process.poll() is not None:
-                    break
-                continue
-            chunk = os.read(fd, 8192)
-            if not chunk:
-                break
-            total_stream_bytes += len(chunk)
-            if total_stream_bytes > max_total_bytes or len(buf) + len(chunk) > max_buf_bytes:
-                raise ValueError("Response too large / 服务响应过大")
-            buf.extend(chunk)
-            pos = 0
+        try:
             while True:
-                nl = buf.find(b"\n", pos)
-                if nl == -1:
+                if self._cancelled:
+                    raise Cancelled("Chat request cancelled / 聊天请求已取消")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ValueError(TIMEOUT_ERROR)
+                try:
+                    ready, _, _ = select.select([fd], [], [], min(CANCEL_POLL_INTERVAL, remaining))
+                except (OSError, ValueError):
                     break
-                line = bytes(buf[pos:nl])
-                pos = nl + 1
-                if not line.strip():
+                if not ready:
+                    if process.poll() is not None:
+                        break
                     continue
                 try:
-                    msg = json.loads(line.decode("utf-8"))
-                except (UnicodeError, json.JSONDecodeError):
-                    raise ValueError(INVALID_REPLY) from None
-                if not isinstance(msg, dict):
-                    raise ValueError(INVALID_REPLY)
-                if msg.get("error"):
-                    raise ValueError(str(msg["error"]))
-                if "chunk" in msg and isinstance(msg["chunk"], str):
+                    chunk = os.read(fd, 8192)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                total_stream_bytes += len(chunk)
+                if total_stream_bytes > max_total_bytes or len(buf) + len(chunk) > max_buf_bytes:
+                    raise ValueError("Response too large / 服务响应过大")
+                buf.extend(chunk)
+                pos = 0
+                while True:
+                    nl = buf.find(b"\n", pos)
+                    if nl == -1:
+                        break
+                    line = bytes(buf[pos:nl])
+                    pos = nl + 1
+                    if not line.strip():
+                        continue
                     try:
-                        self.on_chunk(msg["chunk"])
-                    except Exception as exc:
-                        _LOG.debug("AI stream chunk callback failed: %s", exc)
-                if "reply" in msg:
-                    final_reply = msg["reply"]
-            if pos:
-                del buf[:pos]
+                        msg = json.loads(line.decode("utf-8"))
+                    except (UnicodeError, json.JSONDecodeError):
+                        raise ValueError(INVALID_REPLY) from None
+                    if not isinstance(msg, dict):
+                        raise ValueError(INVALID_REPLY)
+                    if msg.get("error"):
+                        raise ValueError(str(msg["error"]))
+                    if "chunk" in msg and isinstance(msg["chunk"], str):
+                        try:
+                            self.on_chunk(msg["chunk"])
+                        except Exception as exc:
+                            _LOG.debug("AI stream chunk callback failed: %s", exc)
+                    if "reply" in msg:
+                        final_reply = msg["reply"]
+                if pos:
+                    del buf[:pos]
+        finally:
+            if process.stdin is not None and not process.stdin.closed:
+                try:
+                    process.stdin.close()
+                except (OSError, ValueError):
+                    pass
+            writer_thread.join(timeout=0.5)
         if self._cancelled:
             raise Cancelled("Chat request cancelled / 聊天请求已取消")
         if buf.strip() and final_reply is None:
@@ -470,28 +544,11 @@ class ChatRequest:
 
     @classmethod
     def _reap(cls, process):
-        if process.poll() is None:
-            try:
-                process.terminate()
-            except OSError:
-                pass
-            try:
-                process.wait(timeout=REAP_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                try:
-                    process.kill()
-                except OSError:
-                    pass
-                try:
-                    process.wait(timeout=REAP_TIMEOUT)
-                except subprocess.TimeoutExpired:
-                    pass
-        for stream in (process.stdin, process.stdout, process.stderr):
-            if stream is not None and not stream.closed:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+        _event_loop.reap_process(
+            process,
+            terminate_timeout=REAP_TIMEOUT,
+            kill_timeout=REAP_TIMEOUT,
+        )
 
     @staticmethod
     def _reply_from(stdout):

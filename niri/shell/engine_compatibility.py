@@ -1,9 +1,12 @@
 """Optional local engine library; accept only the exact tested base package ABI."""
+from __future__ import annotations
+
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import stat
 
 ROOT = Path(__file__).resolve().parents[2]
 BINARY = Path("/opt/linux-wallpaperengine/linux-wallpaperengine")
@@ -12,7 +15,11 @@ LOCAL_NAME = "liblinux-wallpaperengine-lib.so"
 
 
 def fingerprint(path):
-    with Path(path).open("rb") as stream:
+    target = Path(path)
+    info = target.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Expected regular file for fingerprint: {target}")
+    with target.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
@@ -28,7 +35,7 @@ def compatible_directory():
     try:
         if target.is_symlink() or manifest.is_symlink() or manifest.stat().st_size > 4096:
             return None
-        value = json.loads(manifest.read_text())
+        value = json.loads(manifest.read_text(encoding="utf-8"))
         if value.get("version") != 1 or value.get("architecture") != platform.machine():
             return None
         for path, key in ((BINARY, "base_binary_sha256"), (LIBRARY, "base_library_sha256"),

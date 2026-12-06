@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import re
+import threading
 
 import desktop_settings
 from i18n import tr
@@ -112,18 +113,48 @@ def extract_node_value(node: dict):
     return True
 
 
-def _spec_id_for_rel(rel_path: str) -> str | None:
-    norm = rel_path.replace("\\", "/")
-    if norm in _REL_TO_SPEC_ID:
-        return _REL_TO_SPEC_ID[norm]
+_DYNAMIC_SPEC_LOCK = threading.Lock()
+_DYNAMIC_SPEC_CACHE: dict[str, str] | None = None
+_INDEX_CACHE_LOCK = threading.Lock()
+_INDEX_CACHE: dict[Path, KdlIndex] = {}
+_MAX_CACHED_INDEXES = 16
+
+
+def _stat_sig(path: Path) -> tuple[int, int, int, int] | None:
     try:
-        import config_files_backend as cfg_be
-        for spec in cfg_be.CONFIG_SPECS:
-            if spec.rel_or_abs == f"niri:{norm}":
-                return spec.id
-    except (ImportError, AttributeError):
+        info = path.stat()
+        return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+    except OSError:
         return None
-    return None
+
+
+def clear_cache() -> None:
+    """Clear the cached ``KdlIndex`` snapshots and dynamic spec-id map."""
+    global _DYNAMIC_SPEC_CACHE
+    with _INDEX_CACHE_LOCK:
+        _INDEX_CACHE.clear()
+    with _DYNAMIC_SPEC_LOCK:
+        _DYNAMIC_SPEC_CACHE = None
+
+
+def _spec_id_for_rel(rel_path: str) -> str | None:
+    global _DYNAMIC_SPEC_CACHE
+    norm = rel_path.replace("\\", "/")
+    hit = _REL_TO_SPEC_ID.get(norm)
+    if hit is not None:
+        return hit
+    with _DYNAMIC_SPEC_LOCK:
+        if _DYNAMIC_SPEC_CACHE is None:
+            mapping: dict[str, str] = {}
+            try:
+                import config_files_backend as cfg_be
+                for spec in cfg_be.CONFIG_SPECS:
+                    if isinstance(spec.rel_or_abs, str) and spec.rel_or_abs.startswith("niri:"):
+                        mapping[spec.rel_or_abs[5:]] = spec.id
+            except (ImportError, AttributeError):
+                return None
+            _DYNAMIC_SPEC_CACHE = mapping
+        return _DYNAMIC_SPEC_CACHE.get(norm)
 
 
 @dataclass(frozen=True)
@@ -199,11 +230,23 @@ class KdlIndex:
         self.base = Path(base or BASE).resolve()
         self.entries: list[tuple[Path, str, str | None, dict]] = []
         self.included_files: list[Path] = []
+        self._by_top_name: dict[str, list[tuple[Path, str, str | None, dict]]] = {}
+        self._file_sigs: list[tuple[Path, tuple[int, int, int, int] | None]] = []
+        self._seen_sig_paths: set[Path] = set()
         self._load()
+
+    def _record_sig(self, path: Path, sig: tuple[int, int, int, int] | None) -> None:
+        if path not in self._seen_sig_paths:
+            self._seen_sig_paths.add(path)
+            self._file_sigs.append((path, sig))
+
+    def _is_fresh(self) -> bool:
+        return all(_stat_sig(path) == sig for path, sig in self._file_sigs)
 
     def _load(self) -> None:
         entry_cfg = self.base / "config.kdl"
         if not entry_cfg.is_file():
+            self._record_sig(entry_cfg, _stat_sig(entry_cfg))
             return
         active: set[Path] = set()
         visits = 0
@@ -214,10 +257,12 @@ class KdlIndex:
                 return
             resolved = path.resolve()
             if resolved in active or not resolved.is_file():
+                self._record_sig(resolved, _stat_sig(resolved))
                 return
             visits += 1
             active.add(resolved)
             self.included_files.append(resolved)
+            self._record_sig(resolved, _stat_sig(resolved))
             try:
                 try:
                     rel = resolved.relative_to(self.base).as_posix()
@@ -245,8 +290,12 @@ class KdlIndex:
                             target = resolved.parent / target
                         if target.is_file():
                             visit(target)
+                        else:
+                            self._record_sig(target, None)
                     else:
-                        self.entries.append((resolved, rel, spec_id, node))
+                        entry = (resolved, rel, spec_id, node)
+                        self.entries.append(entry)
+                        self._by_top_name.setdefault(node["name"], []).append(entry)
             except OSError:
                 pass
             finally:
@@ -260,10 +309,11 @@ class KdlIndex:
         if not parts:
             return []
         hits: list[KdlHit] = []
+        last_depth = len(parts) - 1
 
-        def match_nodes(nodes: list[dict], depth: int, path: Path, rel: str, spec_id: str | None) -> None:
+        def match_children(nodes: list[dict], depth: int, path: Path, rel: str, spec_id: str | None) -> None:
             target = parts[depth]
-            is_last = depth == len(parts) - 1
+            is_last = depth == last_depth
             for node in nodes:
                 name = node["name"]
                 if target == "window-rule:global":
@@ -274,10 +324,6 @@ class KdlIndex:
                         continue
                 elif name != target:
                     continue
-                elif name == "window-rule" and unconditional_window_rules_only and depth == 0 and not is_last:
-                    children = node.get("children") or []
-                    if any(c["name"] == "match" for c in children):
-                        continue
 
                 if is_last:
                     hits.append(KdlHit(
@@ -291,10 +337,29 @@ class KdlIndex:
                 else:
                     children = node.get("children") or []
                     if children:
-                        match_nodes(children, depth + 1, path, rel, spec_id)
+                        match_children(children, depth + 1, path, rel, spec_id)
 
-        for path, rel, spec_id, top_node in self.entries:
-            match_nodes([top_node], 0, path, rel, spec_id)
+        top_target = parts[0]
+        top_key = "window-rule" if top_target == "window-rule:global" else top_target
+        filter_uncond = (
+            top_target == "window-rule:global"
+            or (top_target == "window-rule" and unconditional_window_rules_only and last_depth > 0)
+        )
+        for path, rel, spec_id, top_node in self._by_top_name.get(top_key, ()):
+            children = top_node.get("children") or []
+            if filter_uncond and any(c["name"] == "match" for c in children):
+                continue
+            if last_depth == 0:
+                hits.append(KdlHit(
+                    value=extract_node_value(top_node),
+                    path=str(path),
+                    rel_path=rel,
+                    line=int(top_node.get("line", 1)),
+                    config_id=spec_id,
+                    raw_head=tuple(top_node.get("head", ())),
+                ))
+            elif children:
+                match_children(children, 1, path, rel, spec_id)
         return hits
 
     def effective(self, node_path: str | tuple[str, ...] | list[str], *,
@@ -310,8 +375,8 @@ class KdlIndex:
         parts = ("window-rules-games", f"rule[{rule_index}]", prop)
         rule_nodes: list[tuple[Path, str, str | None, dict]] = [
             (p, rel, sid, node)
-            for p, rel, sid, node in self.entries
-            if rel == "conf/window-rules-games.kdl" and node["name"] == "window-rule"
+            for p, rel, sid, node in self._by_top_name.get("window-rule", ())
+            if rel == "conf/window-rules-games.kdl"
         ]
         if rule_index < 0 or rule_index >= len(rule_nodes):
             return KdlResolution(node_path=parts, effective=None, shadowed=())
@@ -332,11 +397,25 @@ class KdlIndex:
         return KdlResolution(node_path=parts, effective=hits[-1], shadowed=tuple(hits[:-1]))
 
 
+def _cached_index(base: Path | None = None) -> KdlIndex:
+    key = Path(base or BASE).resolve()
+    with _INDEX_CACHE_LOCK:
+        cached = _INDEX_CACHE.get(key)
+    if cached is not None and cached._is_fresh():
+        return cached
+    fresh = KdlIndex(base=key)
+    with _INDEX_CACHE_LOCK:
+        if len(_INDEX_CACHE) >= _MAX_CACHED_INDEXES and key not in _INDEX_CACHE:
+            _INDEX_CACHE.clear()
+        _INDEX_CACHE[key] = fresh
+    return fresh
+
+
 def effective(node_path: str | tuple[str, ...] | list[str], *,
               base: Path | None = None,
               unconditional_window_rules_only: bool = True) -> KdlResolution:
     """Resolve the winning KDL node value, file, line, and shadowed assignments."""
-    return KdlIndex(base=base).effective(
+    return _cached_index(base).effective(
         node_path,
         unconditional_window_rules_only=unconditional_window_rules_only,
     )
@@ -344,4 +423,4 @@ def effective(node_path: str | tuple[str, ...] | list[str], *,
 
 def effective_game_rule(prop: str, *, rule_index: int = 0, base: Path | None = None) -> KdlResolution:
     """Resolve a property inside rule ``rule_index`` of ``conf/window-rules-games.kdl``."""
-    return KdlIndex(base=base).effective_game_rule(prop, rule_index=rule_index)
+    return _cached_index(base).effective_game_rule(prop, rule_index=rule_index)

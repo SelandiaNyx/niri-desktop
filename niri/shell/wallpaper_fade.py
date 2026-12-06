@@ -4,6 +4,8 @@
 Draw the previous static wallpaper, then fade it away over the ready new swaybg.
 No control-center timer or compositor restart is involved.
 """
+from __future__ import annotations
+
 import argparse
 import math
 from pathlib import Path
@@ -20,7 +22,9 @@ import cairo
 from i18n import tr
 
 
-def geometry(iw, ih, width, height, mode):
+def geometry(iw: int | float, ih: int | float, width: int | float, height: int | float, mode: str) -> tuple[float, float, float, float]:
+    if iw <= 0 or ih <= 0 or width <= 0 or height <= 0:
+        return 0., 0., 1., 1.
     if mode == 'stretch':
         return 0., 0., width / iw, height / ih
     factor = 1. if mode in ('center', 'tile') else (min if mode == 'fit' else max)(width / iw, height / ih)
@@ -32,6 +36,8 @@ def main(args):
     display = Gdk.Display.get_default()
     if display is None:
         raise RuntimeError(tr('Wayland display unavailable', 'Wayland 显示不可用'))
+    if not GtkLayerShell.is_supported():
+        raise RuntimeError(tr('Layer shell unavailable', '图层协议不可用'))
     windows, drawn = [], set()
     started = None
     ready_sent = False
@@ -42,15 +48,16 @@ def main(args):
         context.push_group()
         context.set_source_rgb(16 / 255, 21 / 255, 34 / 255); context.paint()
         iw, ih = image.get_width(), image.get_height()
-        if args.mode == 'tile':
-            # swaybg tiles from the top-left, without scaling the source.
-            for y in range(0, height, ih):
-                for x in range(0, width, iw):
-                    Gdk.cairo_set_source_pixbuf(context, image, x, y); context.paint()
-        else:
-            x, y, sx, sy = geometry(iw, ih, width, height, args.mode)
-            context.save(); context.translate(x, y); context.scale(sx, sy)
-            Gdk.cairo_set_source_pixbuf(context, image, 0, 0); context.paint(); context.restore()
+        if iw > 0 and ih > 0 and width > 0 and height > 0:
+            if args.mode == 'tile':
+                # swaybg tiles from the top-left, without scaling the source.
+                for y in range(0, height, ih):
+                    for x in range(0, width, iw):
+                        Gdk.cairo_set_source_pixbuf(context, image, x, y); context.paint()
+            else:
+                x, y, sx, sy = geometry(iw, ih, width, height, args.mode)
+                context.save(); context.translate(x, y); context.scale(sx, sy)
+                Gdk.cairo_set_source_pixbuf(context, image, 0, 0); context.paint(); context.restore()
         context.pop_group_to_source(); context.paint_with_alpha(alpha)
         drawn.add(index)
         if not ready_sent and len(drawn) == len(windows):

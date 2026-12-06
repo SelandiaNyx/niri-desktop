@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -104,9 +105,42 @@ _BROWSE_CACHE: dict[tuple, tuple[float, dict]] = {}
 _DETAILS_CACHE: dict[str, tuple[float, dict]] = {}
 _CACHE_TTL_SEC = 240.0
 _ASCII_DIGITS_RE = re.compile(r"^[0-9]{1,32}$")
+_COOKIE_STEAMID_RE = re.compile(r"^(\d{17})(?:\|\||%7C%7C)")
+_LOGIN_BLOCK_RE = re.compile(r'"(\d{17})"\s*\{([^{}]*)\}', re.S)
+_MOST_RECENT_RE = re.compile(r'"MostRecent"\s+"1"')
+_ACCOUNT_NAME_RE = re.compile(r'"AccountName"\s+"([^"]+)"')
+_PERSONA_NAME_RE = re.compile(r'"PersonaName"\s+"([^"]+)"')
+_RESOLUTION_TAG_RE = re.compile(r"\d{3,4}\s*x\s*\d{3,4}|4k|ultrawide|dual|triple|dynamic", re.I)
+_FILEDETAILS_ID_RE = re.compile(r"sharedfiles/filedetails/\?id=(\d+)")
+_MAX_SESSION_BYTES = 262_144
+_MAX_ACF_BYTES = 32 * 1024 * 1024
+_MAX_API_BYTES = 8 * 1024 * 1024
 _MAX_IMAGE_REDIRECTS = 3
 _MAX_PREVIEW_CACHE_FILES = 250
 _MAX_PREVIEW_CACHE_BYTES = 150 * 1024 * 1024
+
+
+def _redact_session_text(text: str, sess_info: dict) -> str:
+    out = str(text)
+    cookies = sess_info.get("cookies") if isinstance(sess_info, dict) else None
+    if isinstance(cookies, dict):
+        for key in ("steamLoginSecure", "sessionid"):
+            secret = cookies.get(key)
+            if isinstance(secret, str) and len(secret) >= 6:
+                out = out.replace(secret, "[REDACTED]")
+    return out
+
+
+def _safe_author_url(raw: object) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip()
+    if not cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return ""
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("https", "http") or not parsed.hostname:
+        return ""
+    return cleaned
 
 
 def _safe_int(value: object, default: int = 0) -> int:
@@ -163,14 +197,19 @@ def _atomic_write_json(path: Path, payload: dict, *, mode: int = 0o600) -> None:
 
 def extract_steamid_from_cookie(cookie_value: str) -> str:
     raw = unquote(str(cookie_value or "")).strip()
-    m = re.match(r"^(\d{17})(?:\|\||%7C%7C)", raw)
+    m = _COOKIE_STEAMID_RE.match(raw)
     return m.group(1) if m else ""
 
 
 def load_session() -> dict:
+    empty = {"authenticated": False, "steamid": "", "persona": "", "cookies": {}, "updated_at": 0}
     path = session_path()
-    if not path.is_file():
-        return {"authenticated": False, "steamid": "", "persona": "", "cookies": {}, "updated_at": 0}
+    try:
+        info = path.lstat()
+    except OSError:
+        return empty
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_SESSION_BYTES:
+        return empty
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
@@ -187,11 +226,18 @@ def load_session() -> dict:
             "updated_at": int(data.get("updated_at") or 0),
         }
     except (OSError, ValueError, TypeError):
-        return {"authenticated": False, "steamid": "", "persona": "", "cookies": {}, "updated_at": 0}
+        return empty
 
 
 def save_session(cookies: dict[str, str], *, steamid: str = "", persona: str = "") -> dict:
-    clean = {str(k): str(v) for k, v in (cookies or {}).items() if k and v is not None}
+    clean: dict[str, str] = {}
+    for k, v in (cookies or {}).items():
+        if not k or v is None:
+            continue
+        sk, sv = str(k), str(v)
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in sk) or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in sv):
+            raise ValueError("Invalid control character in Steam session cookie")
+        clean[sk] = sv
     resolved_id = steamid or extract_steamid_from_cookie(clean.get("steamLoginSecure", ""))
     if not clean.get("sessionid"):
         clean["sessionid"] = hashlib.sha256(os.urandom(24)).hexdigest()[:24]
@@ -280,18 +326,18 @@ def read_local_steam_account(home: Path | None = None) -> dict:
             continue
         try:
             text = vdf.read_text(encoding="utf-8", errors="ignore")
-            blocks = re.findall(r'"(\d{17})"\s*\{([^{}]*)\}', text, re.S)
+            blocks = _LOGIN_BLOCK_RE.findall(text)
             chosen = None
             for sid, body in blocks:
-                if re.search(r'"MostRecent"\s+"1"', body):
+                if _MOST_RECENT_RE.search(body):
                     chosen = (sid, body)
                     break
             if chosen is None and blocks:
                 chosen = blocks[0]
             if chosen:
                 steamid, body = chosen
-                m_acc = re.search(r'"AccountName"\s+"([^"]+)"', body)
-                m_per = re.search(r'"PersonaName"\s+"([^"]+)"', body)
+                m_acc = _ACCOUNT_NAME_RE.search(body)
+                m_per = _PERSONA_NAME_RE.search(body)
                 account_name = m_acc.group(1) if m_acc else ""
                 persona = m_per.group(1) if m_per else account_name
             break
@@ -359,50 +405,56 @@ def _skip_vdf_block(text: str, i: int) -> int:
     return i
 
 
-def _parse_acf_section_items(text: str, section_name: str) -> dict[str, dict[str, str]]:
-    """Parse nested numeric ID blocks inside an ACF section with quote-aware VDF scanning."""
+def _parse_acf_sections(text: str, section_names: tuple[str, ...]) -> dict[str, dict[str, dict[str, str]]]:
+    """Parse multiple named ACF sections in a single quote-aware VDF scan."""
+    wanted = set(section_names)
+    results: dict[str, dict[str, dict[str, str]]] = {name: {} for name in section_names}
+    remaining = set(wanted)
     i = 0
-    section_pos: int | None = None
-    while True:
+    while remaining:
         kind, val, i = _vdf_next_token(text, i)
         if kind is None:
             break
-        if kind == "str" and val == section_name:
+        if kind == "str" and val in remaining:
             nkind, _nval, ni = _vdf_next_token(text, i)
-            if nkind == "{":
-                section_pos = ni
-                break
-            i = ni
-    if section_pos is None:
-        return {}
-    out: dict[str, dict[str, str]] = {}
-    i = section_pos
-    while True:
-        kind, key, i = _vdf_next_token(text, i)
-        if kind is None or kind == "}":
-            break
-        if kind != "str" or key is None:
-            continue
-        nkind, _nval, i = _vdf_next_token(text, i)
-        if nkind != "{":
-            continue
-        if not _is_ascii_digits(key):
-            i = _skip_vdf_block(text, i)
-            continue
-        kv: dict[str, str] = {}
-        while True:
-            ikind, ikey, i = _vdf_next_token(text, i)
-            if ikind is None or ikind == "}":
-                break
-            if ikind != "str" or ikey is None:
+            if nkind != "{":
+                i = ni
                 continue
-            vkind, vval, i = _vdf_next_token(text, i)
-            if vkind == "{":
-                i = _skip_vdf_block(text, i)
-            elif vkind == "str" and vval is not None:
-                kv[ikey] = vval
-        out[key] = kv
-    return out
+            section_map: dict[str, dict[str, str]] = {}
+            i = ni
+            while True:
+                ik, key, i = _vdf_next_token(text, i)
+                if ik is None or ik == "}":
+                    break
+                if ik != "str" or key is None:
+                    continue
+                nk, _nv, i = _vdf_next_token(text, i)
+                if nk != "{":
+                    continue
+                if not _is_ascii_digits(key):
+                    i = _skip_vdf_block(text, i)
+                    continue
+                kv: dict[str, str] = {}
+                while True:
+                    fk, fkey, i = _vdf_next_token(text, i)
+                    if fk is None or fk == "}":
+                        break
+                    if fk != "str" or fkey is None:
+                        continue
+                    vk, vval, i = _vdf_next_token(text, i)
+                    if vk == "{":
+                        i = _skip_vdf_block(text, i)
+                    elif vk == "str" and vval is not None:
+                        kv[fkey] = vval
+                section_map[key] = kv
+            results[val] = section_map
+            remaining.discard(val)
+    return results
+
+
+def _parse_acf_section_items(text: str, section_name: str) -> dict[str, dict[str, str]]:
+    """Parse nested numeric ID blocks inside an ACF section with quote-aware VDF scanning."""
+    return _parse_acf_sections(text, (section_name,))[section_name]
 
 
 def local_workshop_state(*, libraries: list[Path] | None = None) -> dict:
@@ -421,9 +473,13 @@ def local_workshop_state(*, libraries: list[Path] | None = None) -> dict:
 
         if acf.is_file():
             try:
-                raw = acf.read_text(encoding="utf-8", errors="ignore")
-                inst_map = _parse_acf_section_items(raw, "WorkshopItemsInstalled")
-                detail_map = _parse_acf_section_items(raw, "WorkshopItemDetails")
+                if acf.stat().st_size <= _MAX_ACF_BYTES:
+                    raw = acf.read_text(encoding="utf-8", errors="ignore")
+                    sections = _parse_acf_sections(raw, ("WorkshopItemsInstalled", "WorkshopItemDetails"))
+                    inst_map = sections["WorkshopItemsInstalled"]
+                    detail_map = sections["WorkshopItemDetails"]
+                else:
+                    inst_map, detail_map = {}, {}
                 for wid, info in inst_map.items():
                     sz = int(info.get("size") or 0) if _is_ascii_digits(info.get("size", "")) else 0
                     tu = int(info.get("timeupdated") or 0) if _is_ascii_digits(info.get("timeupdated", "")) else 0
@@ -496,7 +552,7 @@ def _normalize_item(raw: dict, local_state: dict) -> dict:
     tag_set = {t.casefold() for t in tags}
     kind = "scene" if "scene" in tag_set else ("video" if "video" in tag_set else ("web" if "web" in tag_set else "other"))
     rating = "mature" if "mature" in tag_set else ("questionable" if "questionable" in tag_set else "everyone")
-    resolutions = [t for t in tags if re.search(r"\d{3,4}\s*x\s*\d{3,4}|4k|ultrawide|dual|triple|dynamic", t, re.I)]
+    resolutions = [t for t in tags if _RESOLUTION_TAG_RE.search(t)]
     inst = local_state["installed"].get(wid)
     return {
         "id": wid,
@@ -542,9 +598,15 @@ def fetch_details_batch(wids: list[str], *, local_state: dict | None = None, tim
             data[f"publishedfileids[{idx}]"] = wid
         with requests.post(DETAILS_URL, data=data, headers={"User-Agent": USER_AGENT}, timeout=timeout) as resp:
             resp.raise_for_status()
-            details = resp.json().get("response", {}).get("publishedfiledetails", [])
+            body_raw = resp.json()
+            resp_obj = body_raw.get("response") if isinstance(body_raw, dict) else None
+            details = resp_obj.get("publishedfiledetails", []) if isinstance(resp_obj, dict) else []
+            if not isinstance(details, list):
+                details = []
         with _CACHE_LOCK:
             for raw in details:
+                if not isinstance(raw, dict):
+                    continue
                 wid = str(raw.get("publishedfileid") or "")
                 if wid and raw.get("result", 1) == 1:
                     _DETAILS_CACHE[wid] = (now, raw)
@@ -604,7 +666,7 @@ def browse_workshop(*, query: str = "", sort: str = "trend", days: int = 7, kind
         resp = client.get(BROWSE_URL, params=params, timeout=timeout)
         resp.raise_for_status()
         browse_html = resp.text
-    ids = list(dict.fromkeys(re.findall(r"sharedfiles/filedetails/\?id=(\d+)", browse_html)))
+    ids = list(dict.fromkeys(_FILEDETAILS_ID_RE.findall(browse_html[:_MAX_API_BYTES])))
     items = fetch_details_batch(ids[:30], local_state=local, timeout=timeout)
     if not include_mature and not is_mature_rating:
         items = [it for it in items if it["rating"] != "mature"]
@@ -664,7 +726,7 @@ def _parse_comments_html(html: str) -> list[dict]:
         results.append({
             "id": cid,
             "author": author_el.get_text(strip=True) if author_el else tr("Steam User", "Steam 用户"),
-            "author_url": str(author_el.get("href") or "") if author_el else "",
+            "author_url": _safe_author_url(author_el.get("href")) if author_el else "",
             "timestamp": ts_text,
             "text": text_el.get_text("\n", strip=True) if text_el else "",
         })
@@ -693,6 +755,8 @@ def fetch_comments(wid: str, creator_id: str = "", *, start: int = 0, count: int
         )
         resp.raise_for_status()
         payload = resp.json()
+    if not isinstance(payload, dict):
+        return {"total": 0, "comments": [], "creator": clean_creator}
     return {
         "total": _safe_int(payload.get("total_count")),
         "comments": _parse_comments_html(payload.get("comments_html", "")),
@@ -737,7 +801,10 @@ def post_comment(wid: str, creator_id: str, text: str, *, timeout: float = 12.0)
         resp.raise_for_status()
         payload = resp.json()
     if not isinstance(payload, dict) or not payload.get("success"):
-        err_msg = str((payload.get("error") if isinstance(payload, dict) else "") or tr("Steam rejected the comment", "Steam 拒绝了评论提交"))
+        err_msg = _redact_session_text(
+            str((payload.get("error") if isinstance(payload, dict) else "") or tr("Steam rejected the comment", "Steam 拒绝了评论提交")),
+            sess_info,
+        )
         if "login" in err_msg.lower() or "session" in err_msg.lower():
             raise SteamAuthRequiredError(err_msg)
         raise RuntimeError(err_msg)
@@ -776,7 +843,7 @@ def _mutate_subscription(url: str, wid: str, *, timeout: float = 12.0) -> dict:
     if not isinstance(payload, dict):
         raise RuntimeError(tr("Steam returned an unexpected response payload.", "Steam 返回了格式异常的响应。"))
     if payload.get("success") not in (1, True, None):
-        raise RuntimeError(str(payload.get("message") or f"Steam error ({payload.get('success')})"))
+        raise RuntimeError(_redact_session_text(str(payload.get("message") or f"Steam error ({payload.get('success')})"), sess_info))
     clear_browse_cache()
     return {"ok": True, "id": clean_wid}
 
@@ -820,15 +887,18 @@ def _prune_preview_cache(cache: Path) -> None:
             return
         entries: list[tuple[float, int, Path]] = []
         total_bytes = 0
-        for item in cache.glob("*.bin"):
-            try:
-                if item.is_symlink():
+        with os.scandir(cache) as it:
+            for item in it:
+                if not item.name.endswith(".bin"):
                     continue
-                st = item.stat()
-                entries.append((st.st_mtime, st.st_size, item))
+                try:
+                    st = item.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                entries.append((st.st_mtime, st.st_size, Path(item.path)))
                 total_bytes += st.st_size
-            except OSError:
-                continue
         entries.sort(key=lambda row: row[0])
         count = len(entries)
         for _mtime, size, item in entries:
