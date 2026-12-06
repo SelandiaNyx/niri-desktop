@@ -27,7 +27,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import GdkPixbuf, GLib, Gtk
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
 
 import _ui_probe_parsers
 import _ui_runtime
@@ -611,6 +611,79 @@ class TestSharedWidgetsAndCanvases(unittest.TestCase):
         hero.set_summary(dict(summary))
         self.assertEqual(list(hero.summary_box.get_children()), first_children)
         hero.destroy()
+
+    @_require_gtk
+    def test_drafting_hero_compact_height_avoids_summary_clipping(self) -> None:
+        prev_lang = i18n._language_override
+        screen = Gdk.Screen.get_default()
+        providers: list[Gtk.CssProvider] = []
+        win = Gtk.Window()
+        try:
+            if screen is not None:
+                for rel in ("style.css", "control_center.css"):
+                    path = SHELL_DIR / rel
+                    if path.is_file():
+                        prov = Gtk.CssProvider()
+                        prov.load_from_path(str(path))
+                        Gtk.StyleContext.add_provider_for_screen(
+                            screen, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                        )
+                        providers.append(prov)
+            win.get_style_context().add_class("glass-window")
+            win.get_style_context().add_class("control-center-window")
+
+            # Unshown pre-show_all compact baseline grows when summary_box is visible
+            hero = drafting_widgets.DraftingHero("performance", compact=True)
+            hero.set_summary(None)
+            self.assertEqual(hero._canvas.get_size_request().height, 128)
+            hero.set_summary({"bound": 8, "live": 4, "pref": 2, "drift": 2})
+            self.assertGreaterEqual(hero._canvas.get_size_request().height, 152)
+
+            win.add(hero)
+            win.show_all()
+
+            vpad = hero._COPY_PAD_TOP + hero._COPY_PAD_BOTTOM
+            for lang in ("zh_CN", "en_US"):
+                i18n.set_language(lang)
+                for page_key in ("performance", "gaming", "network", "displays", "appearance", "wallpapers"):
+                    hero.set_compact(True)
+                    hero.set_page(page_key)
+                    hero.set_summary({"bound": 12, "live": 6, "pref": 4, "drift": 2})
+                    left_w = hero._copy_column_width(640)
+                    min_h, nat_h = hero._copy_box.get_preferred_height_for_width(left_w)
+                    req_h = hero._canvas.get_size_request().height
+                    self.assertGreaterEqual(
+                        req_h - vpad,
+                        max(min_h, nat_h),
+                        f"[{lang}] compact hero clipped on {page_key}: req_h={req_h}, copy=({min_h},{nat_h})",
+                    )
+                    self.assertGreaterEqual(req_h, 128)
+
+                    # Hiding summary returns compact height to fit subtitle without bloat
+                    hero.set_summary(None)
+                    self.assertEqual(hero._canvas.get_size_request().height, 128)
+
+            # Non-compact default remains 176px
+            i18n.set_language("zh_CN")
+            hero.set_compact(False)
+            hero.set_page("performance")
+            hero.set_summary({"bound": 12, "live": 6, "pref": 4, "drift": 2})
+            self.assertEqual(hero._canvas.get_size_request().height, 176)
+
+            # Destroying hero cancels any queued size-allocate idle callback
+            hero._height_idle = 919
+            removed: list[int] = []
+            with mock.patch.object(drafting_widgets, "safe_source_remove", side_effect=removed.append):
+                win.destroy()
+            self.assertIn(919, removed)
+        finally:
+            if not win.in_destruction():
+                win.destroy()
+            if screen is not None:
+                for prov in providers:
+                    Gtk.StyleContext.remove_provider_for_screen(screen, prov)
+            i18n.set_language(prev_lang)
+            i18n.clear_cache()
 
     def test_drafting_pixbuf_cache_byte_budget(self) -> None:
         old_cache = drafting_widgets._PIXBUF_CACHE.copy()
