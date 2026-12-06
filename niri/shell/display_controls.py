@@ -9,12 +9,13 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk, Pango
 
+from _panel_runtime import guarded, set_widgets_sensitive, widget_alive
 from control_widgets import card_grid, grid_add, pack, setting_row, style, wrap_label
 import display_backend as backend
 from display_canvas import DisplayArrangeCanvas
-from i18n import tr, tr_legacy
+from i18n import tr
 import night_light
-from omni_ui import DependencyStrip, bento_card, omni_combo, omni_slider, omni_switch
+from omni_ui import bento_card, omni_slider
 
 
 class DisplaySettings(Gtk.Box):
@@ -27,6 +28,8 @@ class DisplaySettings(Gtk.Box):
         self.frozen = {}
         self.token = None
         self.timer = None
+        self._focus_source: int | None = None
+        self._panel_destroy_hid: int | None = None
         self.guard = False
         self._nl_guard = False
         self._dragged_positions: dict[str, tuple[int, int]] = {}
@@ -115,11 +118,11 @@ class DisplaySettings(Gtk.Box):
         pack(nl_card, self.nl_schedule)
         self.nl_status = pack(nl_card, wrap_label("", "hint"))
         nl_btns = pack(nl_card, Gtk.Box(spacing=8))
-        nl_apply = style(Gtk.Button(label=tr("Apply night light", "应用色温设置")), "small-button")
-        nl_apply.connect("clicked", lambda _: self._save_night_light())
+        self.nl_apply_btn = style(Gtk.Button(label=tr("Apply night light", "应用色温设置")), "small-button")
+        self.nl_apply_btn.connect("clicked", lambda _: self._save_night_light())
         nl_theme = style(Gtk.Button(label=tr("Theme eye-care mode…", "主题护眼档位…")), "small-button")
         nl_theme.connect("clicked", lambda _: self.panel.select_control_tab("appearance"))
-        pack(nl_btns, nl_apply, True)
+        pack(nl_btns, self.nl_apply_btn, True)
         pack(nl_btns, nl_theme, True)
         right_stack = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         pack(right_stack, nl_card)
@@ -137,26 +140,38 @@ class DisplaySettings(Gtk.Box):
         self.apply_button.get_style_context().add_class("accent-button")
         self.refresh_button = pack(actions, self.button(tr("Refresh outputs", "刷新屏幕"), self.refresh))
 
-        self.panel.connect("destroy", self.closed)
+        self._panel_destroy_hid = self.panel.connect("destroy", self.closed)
+        self.connect("destroy", self._on_self_destroy)
         self.form.set_sensitive(False)
         self.apply_button.set_sensitive(False)
         self._load_night_light()
         self.refresh()
 
+    def _on_self_destroy(self, *_):
+        self.closed()
+        hid = self._panel_destroy_hid
+        self._panel_destroy_hid = None
+        if hid is not None:
+            is_conn = getattr(self.panel, "handler_is_connected", None)
+            if callable(is_conn) and is_conn(hid):
+                self.panel.disconnect(hid)
+
     def _load_night_light(self):
-        cfg = night_light.load_settings()
-        self._nl_guard = True
-        self.nl_switch.set_active(cfg["enabled"])
-        self.nl_switch.set_state(cfg["enabled"])
-        self.nl_scale.set_value(cfg["kelvin"])
-        self.nl_kelvin_label.set_text(f"{cfg['kelvin']}K")
-        self.nl_schedule.set_active(cfg["schedule"])
-        self._nl_guard = False
+        cfg = night_light.load_settings() or {}
+        enabled = bool(cfg.get("enabled", False))
+        kelvin = int(cfg.get("kelvin", 4200))
+        schedule = bool(cfg.get("schedule", False))
+        with guarded(self, "_nl_guard"):
+            self.nl_switch.set_active(enabled)
+            self.nl_switch.set_state(enabled)
+            self.nl_scale.set_value(kelvin)
+            self.nl_kelvin_label.set_text(f"{kelvin}K")
+            self.nl_schedule.set_active(schedule)
         b = night_light.detect_backend()
         if b:
             self.nl_status.set_text(tr(f"Wayland gamma backend ready: {b}", f"Wayland 伽马色温后端已就绪：{b}"))
         else:
-            cmd = "pacman -S wlsunset"
+            cmd = "sudo pacman -Syu --needed wlsunset"
             self.nl_status.set_text(
                 tr(f"Install wlsunset ({cmd}) to enable display Kelvin gamma; theme-level warmth is available in Appearance.",
                    f"安装 wlsunset（{cmd}）即可启用屏幕硬件色温调节；主题级护眼暖色可在「外观」页配置。")
@@ -168,22 +183,53 @@ class DisplaySettings(Gtk.Box):
     def _on_nl_change(self, _sw, state):
         if self._nl_guard:
             return False
+        prev = bool(self.nl_switch.get_state())
         self.nl_switch.set_state(bool(state))
-        self._save_night_light(enabled_override=bool(state))
+        self._save_night_light(enabled_override=bool(state), prev_enabled=prev)
         return True
 
-    def _save_night_light(self, enabled_override=None):
+    def _save_night_light(self, enabled_override=None, *, prev_enabled: bool | None = None):
+        target_enabled = self.nl_switch.get_active() if enabled_override is None else bool(enabled_override)
+        rollback_to = bool(self.nl_switch.get_state()) if prev_enabled is None else bool(prev_enabled)
         data = {
-            "enabled": self.nl_switch.get_active() if enabled_override is None else bool(enabled_override),
+            "enabled": target_enabled,
             "kelvin": int(round(self.nl_scale.get_value())),
             "schedule": self.nl_schedule.get_active(),
         }
+        widgets = (self.nl_apply_btn, self.nl_switch)
+        set_widgets_sensitive(widgets, False)
+
+        def _revert_switch():
+            with guarded(self, "_nl_guard"):
+                self.nl_switch.set_active(rollback_to)
+                self.nl_switch.set_state(rollback_to)
+
         def op():
             saved = night_light.save_settings(data)
-            _ok, msg = night_light.apply_gamma(saved)
-            return msg
-        self.panel.work(op, lambda msg: self.nl_status.set_text(msg),
-                        lambda err: self.nl_status.set_text(str(err)), commit=True)
+            ok, msg = night_light.apply_gamma(saved)
+            return bool(ok), str(msg)
+
+        def done(res):
+            if not widget_alive(self, self.panel):
+                return
+            set_widgets_sensitive(widgets, True)
+            if isinstance(res, tuple) and len(res) == 2:
+                ok, msg = res
+            else:
+                ok, msg = True, str(res)
+            if not ok and enabled_override is not None:
+                _revert_switch()
+            self.nl_status.set_text(msg)
+
+        def failed(err):
+            if not widget_alive(self, self.panel):
+                return
+            set_widgets_sensitive(widgets, True)
+            if enabled_override is not None:
+                _revert_switch()
+            self.nl_status.set_text(str(err))
+
+        self.panel.work(op, done, failed, commit=True)
 
     def _canvas_select(self, name: str):
         self.output.set_active_id(name)
@@ -191,10 +237,9 @@ class DisplaySettings(Gtk.Box):
     def _canvas_move(self, name: str, x: int, y: int):
         self._dragged_positions[name] = (int(x), int(y))
         if self.output.get_active_id() == name:
-            self.guard = True
-            self.x.set_value(x)
-            self.y.set_value(y)
-            self.guard = False
+            with guarded(self, "guard"):
+                self.x.set_value(x)
+                self.y.set_value(y)
 
     def _rotation_changed(self, *_):
         if self.guard:
@@ -274,31 +319,31 @@ class DisplaySettings(Gtk.Box):
                 tr("Sets Niri max-bpc; hardware may select a lower depth.", "设置位深上限；实际位深由显卡、接口与屏幕共同决定。") if supported else
                 tr("Current Niri build does not expose max-bpc.", "当前 Niri 版本不支持 max-bpc，位深保持自动。"))
             prior = self.output.get_active_id()
-            self.guard = True
-            self.output.remove_all()
-            canvas_items = []
-            self._dragged_positions.clear()
-            for output in state["outputs"]:
-                self.output.append(output["name"], output.get("description") or output["name"])
-                cur = output.get("current") or {}
-                mode_str = str(cur.get("mode") or "1920x1080@60")
-                w, h = 1920, 1080
-                m = re.match(r"(\d+)x(\d+)", mode_str)
-                if m:
-                    w, h = int(m.group(1)), int(m.group(2))
-                if cur.get("transform") in ("90", "270", "flipped-90", "flipped-270"):
-                    w, h = h, w
-                sc = float(cur.get("scale") or 1.0)
-                canvas_items.append({
-                    "name": output["name"], "x": int(cur.get("x") or 0), "y": int(cur.get("y") or 0),
-                    "width": round(w / max(0.5, sc)), "height": round(h / max(0.5, sc)),
-                    "mode": mode_str, "scale": sc,
-                })
-            names = [item["name"] for item in state["outputs"]]
-            chosen = prior if prior in names else (names[0] if names else "")
-            self.output.set_active_id(chosen)
-            self.canvas.set_outputs(canvas_items, chosen)
-            self.guard = False
+            outputs = state.get("outputs") or []
+            with guarded(self, "guard"):
+                self.output.remove_all()
+                canvas_items = []
+                self._dragged_positions.clear()
+                for output in outputs:
+                    self.output.append(output["name"], output.get("description") or output["name"])
+                    cur = output.get("current") or {}
+                    mode_str = str(cur.get("mode") or "1920x1080@60")
+                    w, h = 1920, 1080
+                    m = re.match(r"(\d+)x(\d+)", mode_str)
+                    if m:
+                        w, h = int(m.group(1)), int(m.group(2))
+                    if cur.get("transform") in ("90", "270", "flipped-90", "flipped-270"):
+                        w, h = h, w
+                    sc = float(cur.get("scale") or 1.0)
+                    canvas_items.append({
+                        "name": output["name"], "x": int(cur.get("x") or 0), "y": int(cur.get("y") or 0),
+                        "width": round(w / max(0.5, sc)), "height": round(h / max(0.5, sc)),
+                        "mode": mode_str, "scale": sc,
+                    })
+                names = [item["name"] for item in outputs]
+                chosen = prior if prior in names else (names[0] if names else "")
+                self.output.set_active_id(chosen)
+                self.canvas.set_outputs(canvas_items, chosen)
             self.form.set_sensitive(bool(names))
             self.apply_button.set_sensitive(bool(names))
             self.notice.set_text("" if names else tr("No Niri outputs detected.", "未检测到 Niri 显示器。"))
@@ -335,23 +380,23 @@ class DisplaySettings(Gtk.Box):
             value = mode["mode"] if isinstance(mode, dict) else mode
             self.mode.append_text(value)
         self.mode.get_child().set_text(values.get("mode") or "")
-        self.guard = True
-        self.scale.set_value(values.get("scale", 1) * 100)
-        self.depth.set_active_id(str(values.get("max_bpc") or "auto") if self.state.get("max_bpc_supported") else "auto")
-        self.rotation.set_active_id(values.get("transform") or "normal")
-        self.x.set_value(values.get("x", 0))
-        self.y.set_value(values.get("y", 0))
-        self.vrr.set_active(bool(values.get("vrr")))
-        self.vrr.set_sensitive(bool(output.get("vrr_supported")))
-        self.guard = False
+        with guarded(self, "guard"):
+            self.scale.set_value(values.get("scale", 1) * 100)
+            self.depth.set_active_id(str(values.get("max_bpc") or "auto") if self.state.get("max_bpc_supported") else "auto")
+            self.rotation.set_active_id(values.get("transform") or "normal")
+            self.x.set_value(values.get("x", 0))
+            self.y.set_value(values.get("y", 0))
+            self.vrr.set_active(bool(values.get("vrr")))
+            self.vrr.set_sensitive(bool(output.get("vrr_supported")))
         actual = output.get("current") or {}
         self.current.set_text(tr("Current: ", "当前：") + f"{actual.get('mode') or '—'} · {actual.get('scale', 1) * 100:g}%")
 
     def draft(self):
         mode = self.mode.get_child().get_text().strip().replace("*", "x").replace("×", "x")
         mode = re.sub(r"\s*hz\s*$", "", mode, flags=re.IGNORECASE)
+        depth_id = self.depth.get_active_id()
         return {"mode": mode, "scale": self.scale.get_value() / 100,
-                "max_bpc": None if self.depth.get_active_id() == "auto" else int(self.depth.get_active_id()),
+                "max_bpc": None if depth_id in (None, "", "auto") else int(depth_id),
                 "transform": self.rotation.get_active_id(), "x": int(self.x.get_value()),
                 "y": int(self.y.get_value()), "vrr": self.vrr.get_active()}
 
@@ -398,7 +443,17 @@ class DisplaySettings(Gtk.Box):
         apply_call = (lambda: backend.begin_apply_many(batch)) if len(batch) > 1 else (lambda: backend.begin_apply(name, values))
         self.panel.work(apply_call, done, failed, commit=True)
 
+    def _focus_revert(self):
+        src = self._focus_source
+        self._focus_source = None
+        if src is not None:
+            self.panel.pending.discard(src)
+        if widget_alive(self.revert_btn, self.panel):
+            self.revert_btn.grab_focus()
+        return GLib.SOURCE_REMOVE
+
     def wait_for_confirmation(self, token, seconds):
+        self.stop_timer()
         self.token = token
         self.deadline = time.monotonic() + seconds
         self.form.set_sensitive(False)
@@ -408,7 +463,8 @@ class DisplaySettings(Gtk.Box):
         self.keep_box.show_all()
         self.keep_box.set_no_show_all(True)
         # Blind-safe recovery: default focus goes straight to Revert.
-        GLib.idle_add(self.revert_btn.grab_focus)
+        self._focus_source = GLib.idle_add(self._focus_revert)
+        self.panel.pending.add(self._focus_source)
         scroll = self.get_ancestor(Gtk.ScrolledWindow)
         if scroll:
             scroll.get_vadjustment().set_value(0)
@@ -419,6 +475,9 @@ class DisplaySettings(Gtk.Box):
 
     def countdown(self):
         if not self.token or not self.panel.alive:
+            if self.timer is not None:
+                self.panel.pending.discard(self.timer)
+                self.timer = None
             return GLib.SOURCE_REMOVE
         remaining = max(0, math.ceil(self.deadline - time.monotonic()))
         self.keep_label.set_text(tr("Keep these settings? ", "保留当前屏幕设置？") + f" {remaining}s")
@@ -430,10 +489,14 @@ class DisplaySettings(Gtk.Box):
         return GLib.SOURCE_CONTINUE
 
     def stop_timer(self):
-        if self.timer:
+        if self.timer is not None:
             self.panel.pending.discard(self.timer)
             GLib.source_remove(self.timer)
             self.timer = None
+        if self._focus_source is not None:
+            self.panel.pending.discard(self._focus_source)
+            GLib.source_remove(self._focus_source)
+            self._focus_source = None
 
     def finish(self, keep):
         if not self.token or self.busy:
@@ -470,3 +533,4 @@ class DisplaySettings(Gtk.Box):
 
     def closed(self, *_):
         self.token = None
+        self.stop_timer()

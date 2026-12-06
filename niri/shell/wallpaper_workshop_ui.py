@@ -7,8 +7,14 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Pango", "1.0")
-from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
+from gi.repository import Gdk, GdkPixbuf, Gtk, Pango
 
+from _panel_runtime import (
+    clear_container,
+    is_steam_auth_sentinel,
+    run_steam_auth_call,
+    widget_alive,
+)
 from control_widgets import pack, style
 from i18n import tr
 import steam_workshop as sw
@@ -173,8 +179,7 @@ class CommentsPanel(Gtk.Box):
         self.creator = ""
         self.total = 0
         self.loaded_count = 0
-        for child in self.list_box.get_children():
-            child.destroy()
+        clear_container(self.list_box)
         self.more_btn.hide()
         self.header_lbl.set_text(tr("Workshop Comments", "创意工坊评论"))
         self.status_lbl.set_text(tr("This is a local file without a Steam Workshop page.",
@@ -192,9 +197,10 @@ class CommentsPanel(Gtk.Box):
         self._set_enabled(True)
         if reset:
             self.loaded_count = 0
-            for child in self.list_box.get_children():
-                child.destroy()
+            clear_container(self.list_box)
             self.more_btn.hide()
+        else:
+            self.more_btn.set_sensitive(False)
         self.serial += 1
         serial = self.serial
         self.status_lbl.set_text(tr("Loading comments from Steam…", "正在从 Steam 拉取评论…"))
@@ -206,8 +212,9 @@ class CommentsPanel(Gtk.Box):
             return sw.fetch_comments(wid, self.creator, start=start, count=15)
 
         def done(res):
-            if serial != self.serial:
+            if serial != self.serial or not widget_alive(self, self.owner.panel):
                 return
+            self.more_btn.set_sensitive(True)
             self.creator = res.get("creator") or self.creator
             self.total = int(res.get("total") or 0)
             comments = res.get("comments") or []
@@ -226,8 +233,9 @@ class CommentsPanel(Gtk.Box):
                 self.more_btn.hide()
 
         def failed(err):
-            if serial != self.serial:
+            if serial != self.serial or not widget_alive(self, self.owner.panel):
                 return
+            self.more_btn.set_sensitive(True)
             self.status_lbl.set_text(tr("Failed to load comments: ", "评论加载失败：") + str(err))
             self.status_lbl.show()
 
@@ -258,9 +266,9 @@ class CommentsPanel(Gtk.Box):
 
     def submit(self) -> None:
         body = self.entry.get_text().strip()
-        if not self.wid or not body:
+        if not self.wid or not body or not self.post_btn.get_sensitive():
             return
-        if not sw.load_session()["authenticated"]:
+        if not sw.load_session().get("authenticated"):
             self.owner.prompt_steam_login(after=self.submit)
             return
         self.post_btn.set_sensitive(False)
@@ -270,32 +278,45 @@ class CommentsPanel(Gtk.Box):
         wid, creator = self.wid, self.creator
 
         def work():
-            return sw.post_comment(wid, creator, body)
+            return run_steam_auth_call(lambda: sw.post_comment(wid, creator, body), sw)
 
         def done(res):
-            self.post_btn.set_sensitive(True)
-            self.entry.set_sensitive(True)
+            if not widget_alive(self, self.owner.panel):
+                return
+            self.post_btn.set_sensitive(bool(self.wid))
+            self.entry.set_sensitive(bool(self.wid))
+            if is_steam_auth_sentinel(res):
+                self.owner.prompt_steam_login(after=self.submit)
+                return
             self.entry.set_text("")
-            for child in self.list_box.get_children():
-                child.destroy()
-            self.total = int(res.get("total") or 0)
-            comments = res.get("comments") or []
-            self.loaded_count = len(comments)
-            self.header_lbl.set_text(tr(f"Comments ({self.total})", f"评论 ({self.total})"))
-            self._append_comments(comments)
-            self.status_lbl.hide()
+            if self.wid == wid:
+                self.serial += 1
+                clear_container(self.list_box)
+                self.total = int(res.get("total") or 0)
+                comments = res.get("comments") or []
+                self.loaded_count = len(comments)
+                self.header_lbl.set_text(tr(f"Comments ({self.total})", f"评论 ({self.total})"))
+                self._append_comments(comments)
+                if self.loaded_count < self.total:
+                    self.more_btn.set_no_show_all(False)
+                    self.more_btn.show()
+                else:
+                    self.more_btn.hide()
+                self.status_lbl.hide()
             self.owner.notice.set_text(tr("Comment posted to Steam Workshop!", "评论已成功发布到 Steam 创意工坊！"))
 
         def failed(err):
-            self.post_btn.set_sensitive(True)
-            self.entry.set_sensitive(True)
+            if not widget_alive(self, self.owner.panel):
+                return
+            self.post_btn.set_sensitive(bool(self.wid))
+            self.entry.set_sensitive(bool(self.wid))
             if isinstance(err, sw.SteamAuthRequiredError):
                 self.owner.prompt_steam_login(after=self.submit)
                 return
             self.status_lbl.set_text(str(err))
             self.status_lbl.show()
 
-        self.owner.panel.work(work, done, failed)
+        self.owner.panel.work(work, done, failed, commit=True)
 
 
 class WorkshopBrowser:
@@ -323,7 +344,7 @@ class WorkshopBrowser:
         try:
             import wallpaper as backend
             return bool(backend.load_settings()["rating_filter"].get("mature"))
-        except Exception:
+        except (ImportError, KeyError, OSError, ValueError):
             return False
 
     def _build_discover_view(self) -> Gtk.Widget:
@@ -422,6 +443,14 @@ class WorkshopBrowser:
         self.ws_next = pack(pager, button(tr("Next page ▶", "下一页 ▶"), lambda: self.load_workshop(page=self.page + 1)))
         return root
 
+    def _prune_card_registry(self) -> None:
+        for wid, entries in list(self.card_registry.items()):
+            alive = [(lbl, item) for lbl, item in entries if lbl.get_parent() is not None and not lbl.in_destruction()]
+            if alive:
+                self.card_registry[wid] = alive
+            else:
+                self.card_registry.pop(wid, None)
+
     def _register_card(self, wid: str, status_lbl: Gtk.Label, item: dict) -> None:
         self.card_registry.setdefault(wid, []).append((status_lbl, item))
 
@@ -435,7 +464,7 @@ class WorkshopBrowser:
 
         def done(pb):
             cur = self._discover_thumb_serial if scope == "discover" else self._workshop_thumb_serial
-            if pb is not None and serial == cur and img_widget.get_parent() is not None:
+            if pb is not None and serial == cur and img_widget.get_parent() is not None and widget_alive(img_widget, self.owner.panel):
                 img_widget.set_from_pixbuf(pb)
 
         self.owner.panel.work(fetch, done, lambda _e: None)
@@ -457,8 +486,8 @@ class WorkshopBrowser:
             if serial != self.discover_serial:
                 return
             self.discover_loaded = True
-            for child in self.discover_box.get_children():
-                child.destroy()
+            clear_container(self.discover_box)
+            self._prune_card_registry()
             total = 0
             for shelf in shelves:
                 sec = pack(self.discover_box, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
@@ -523,8 +552,8 @@ class WorkshopBrowser:
             self.workshop_loaded = True
             self.has_more = bool(res.get("has_more"))
             items = res.get("items") or []
-            for child in self.ws_flow.get_children():
-                child.destroy()
+            clear_container(self.ws_flow)
+            self._prune_card_registry()
             for item in items:
                 card, img, status_lbl = build_remote_card(
                     item,
@@ -549,6 +578,7 @@ class WorkshopBrowser:
                 return
             self.ws_status.set_text(tr("Search failed: ", "检索失败：") + str(err))
             self.ws_prev.set_sensitive(self.page > 1)
+            self.ws_next.set_sensitive(self.has_more)
 
         self.owner.panel.work(work, done, failed)
 

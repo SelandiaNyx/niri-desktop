@@ -6,6 +6,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
 
+from _panel_runtime import guarded, widget_alive
 from control_widgets import pack, style
 from i18n import tr
 from system_controls import button
@@ -113,12 +114,9 @@ class FilterSidebar(Gtk.Box):
         return checks
 
     def sync_rating_filter(self, rating_filter: dict) -> None:
-        self._guard = True
-        try:
+        with guarded(self, "_guard"):
             for key, cb in self.rating_checks.items():
                 cb.set_active(bool(rating_filter.get(key, key == "everyone")))
-        finally:
-            self._guard = False
 
     def _on_rating_toggled(self, key: str, widget: Gtk.CheckButton) -> None:
         if self._guard:
@@ -127,32 +125,46 @@ class FilterSidebar(Gtk.Box):
         if prefs is None:
             self._emit()
             return
+        prev_filters = dict(prefs.filters)
         desired = {k: cb.get_active() for k, cb in self.rating_checks.items()}
         confirm = False
-        if key == "mature" and desired["mature"] and not prefs.filters.get("mature"):
+        if key == "mature" and desired["mature"] and not prev_filters.get("mature"):
             confirm = prefs.confirm(
                 tr("Show Mature (18+) wallpapers in the library and allow them in playlists?",
                    "显示 Mature (18+) 壁纸并允许在播放集中轮播？")
             )
             if not confirm:
-                self._guard = True
-                widget.set_active(False)
-                self._guard = False
+                with guarded(self, "_guard"):
+                    widget.set_active(False)
                 return
         prefs.filters = desired
         choice = wallpaper_options.filter_choice(desired)
         if choice != "custom":
-            prefs.rating_filter.set_active_id(choice)
+            with guarded(prefs, "guard"):
+                prefs.rating_filter.set_active_id(choice)
 
         def done(result):
+            if not widget_alive(self, self.owner.panel):
+                return
             prefs.filters = result
             self.sync_rating_filter(result)
             self._emit()
 
+        def failed(err):
+            if not widget_alive(self, self.owner.panel):
+                return
+            prefs.filters = prev_filters
+            prev_choice = wallpaper_options.filter_choice(prev_filters)
+            if prev_choice != "custom":
+                with guarded(prefs, "guard"):
+                    prefs.rating_filter.set_active_id(prev_choice)
+            self.sync_rating_filter(prev_filters)
+            self.owner.notice.set_text(str(err))
+
         self.owner.panel.work(
             lambda: backend.configure_rating_filter(desired, confirm_mature=confirm),
             done,
-            lambda err: (self.sync_rating_filter(prefs.filters), self.owner.notice.set_text(str(err))),
+            failed,
             commit=True,
         )
 
@@ -163,44 +175,55 @@ class FilterSidebar(Gtk.Box):
     def select_genre_tag(self, tag: str) -> None:
         """Jump straight to filtering by a clicked genre/tag."""
         needle = str(tag or "").strip().casefold()
-        self._guard = True
         matched = False
-        for key, cb in self.genre_checks.items():
-            hit = key in needle or needle in key
-            cb.set_active(hit)
-            matched |= hit
-        self._guard = False
+        with guarded(self, "_guard"):
+            for key, cb in self.genre_checks.items():
+                hit = key in needle or needle in key
+                cb.set_active(hit)
+                matched |= hit
         if not matched:
             self.owner.search.set_text(tag)
         self.owner.filter_changed()
 
     def reset_filters(self) -> None:
-        self._guard = True
-        try:
+        with guarded(self, "_guard"):
             self.only_favorites.set_active(False)
             for group in (self.type_checks, self.res_checks, self.genre_checks, self.source_checks):
                 for cb in group.values():
                     cb.set_active(False)
-        finally:
-            self._guard = False
         self.owner.search.set_text("")
         self.owner.filter_changed()
 
-    def matches(self, item: dict, favorites: set[str]) -> bool:
-        if self.only_favorites.get_active() and item["path"] not in favorites:
+    def snapshot(self) -> tuple[bool, frozenset[str], frozenset[str], frozenset[str], tuple[str, ...]]:
+        """Capture active checkbox sets once before scanning many wallpaper items."""
+        return (
+            bool(self.only_favorites.get_active()),
+            frozenset(k for k, cb in self.type_checks.items() if cb.get_active()),
+            frozenset(k for k, cb in self.res_checks.items() if cb.get_active()),
+            frozenset(k for k, cb in self.source_checks.items() if cb.get_active()),
+            tuple(k for k, cb in self.genre_checks.items() if cb.get_active()),
+        )
+
+    @staticmethod
+    def matches_snapshot(
+        item: dict,
+        favorites: set[str],
+        snap: tuple[bool, frozenset[str], frozenset[str], frozenset[str], tuple[str, ...]],
+    ) -> bool:
+        only_fav, active_types, active_res, active_src, active_genres = snap
+        if only_fav and item["path"] not in favorites:
             return False
-        active_types = {k for k, cb in self.type_checks.items() if cb.get_active()}
         if active_types and item.get("type") not in active_types:
             return False
-        active_res = {k for k, cb in self.res_checks.items() if cb.get_active()}
         if active_res and item.get("resolution", "other") not in active_res:
             return False
-        active_src = {k for k, cb in self.source_checks.items() if cb.get_active()}
         if active_src and item.get("source", "local") not in active_src:
             return False
-        active_genres = {k for k, cb in self.genre_checks.items() if cb.get_active()}
         if active_genres:
             hay = " ".join([item.get("title", ""), *(item.get("tags") or [])]).casefold()
             if not any(g in hay for g in active_genres):
                 return False
         return True
+
+    def matches(self, item: dict, favorites: set[str]) -> bool:
+        return self.matches_snapshot(item, favorites, self.snapshot())

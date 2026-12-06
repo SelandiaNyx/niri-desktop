@@ -2,179 +2,18 @@
 """1:1 Windows Wallpaper Engine right-hand Properties & Presets Inspector (Linux Native)."""
 from __future__ import annotations
 
-import re
-
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, Gtk, Pango
+from gi.repository import Gtk, Pango
 
+from _panel_runtime import guarded, transient_window, widget_alive
+from _panel_wallpaper_expr import eval_property_condition, rgba_from_prop
 from control_widgets import pack, style
 from i18n import tr
 from system_controls import button, text
 import wallpaper as backend
 import wallpaper_options
-
-_COND_TOKEN_RE = re.compile(
-    r"""
-    \s*(?:
-        (?P<op>&&|\|\||==|!=|<=|>=|<|>|!|\(|\))
-      | (?P<str>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')
-      | (?P<num>-?\d+(?:\.\d+)?)
-      | (?P<ident>[A-Za-z_][A-Za-z0-9_.-]*)
-    )
-    """,
-    re.VERBOSE,
-)
-
-
-def eval_property_condition(expr: str, values: dict[str, str]) -> bool:
-    """Safely evaluate Wallpaper Engine project.json condition expressions without eval()."""
-    expr = str(expr or "").strip()
-    if not expr:
-        return True
-    tokens: list[tuple[str, str]] = []
-    pos = 0
-    while pos < len(expr):
-        if expr[pos].isspace():
-            pos += 1
-            continue
-        m = _COND_TOKEN_RE.match(expr, pos)
-        if not m:
-            return True
-        kind = m.lastgroup or ""
-        tokens.append((kind, m.group(kind)))
-        pos = m.end()
-    if not tokens:
-        return True
-
-    idx = 0
-
-    def peek():
-        return tokens[idx] if idx < len(tokens) else (None, None)
-
-    def consume():
-        nonlocal idx
-        tok = tokens[idx]
-        idx += 1
-        return tok
-
-    def _to_bool(val) -> bool:
-        if isinstance(val, bool):
-            return val
-        if isinstance(val, (int, float)):
-            return val != 0
-        s = str(val).strip().lower()
-        return s not in ("", "0", "false", "no", "none", "null")
-
-    def _to_num(val):
-        if isinstance(val, bool):
-            return 1.0 if val else 0.0
-        if isinstance(val, (int, float)):
-            return float(val)
-        try:
-            return float(str(val).strip())
-        except ValueError:
-            return None
-
-    def _resolve(ident: str):
-        low = ident.lower()
-        if low == "true":
-            return True
-        if low == "false":
-            return False
-        key = ident[:-6] if ident.endswith(".value") else ident
-        return values.get(key, "")
-
-    def parse_or():
-        left = parse_and()
-        while peek() == ("op", "||"):
-            consume()
-            right = parse_and()
-            left = _to_bool(left) or _to_bool(right)
-        return left
-
-    def parse_and():
-        left = parse_cmp()
-        while peek() == ("op", "&&"):
-            consume()
-            right = parse_cmp()
-            left = _to_bool(left) and _to_bool(right)
-        return left
-
-    def parse_cmp():
-        left = parse_unary()
-        kind, op = peek()
-        if kind == "op" and op in ("==", "!=", "<", "<=", ">", ">="):
-            consume()
-            right = parse_unary()
-            if op in ("==", "!="):
-                if isinstance(right, bool) or isinstance(left, bool):
-                    eq = _to_bool(left) == _to_bool(right)
-                else:
-                    ln, rn = _to_num(left), _to_num(right)
-                    if ln is not None and rn is not None:
-                        eq = abs(ln - rn) < 1e-6
-                    else:
-                        eq = str(left).strip() == str(right).strip()
-                return eq if op == "==" else not eq
-            ln, rn = _to_num(left), _to_num(right)
-            if ln is None or rn is None:
-                return False
-            if op == "<": return ln < rn
-            if op == "<=": return ln <= rn
-            if op == ">": return ln > rn
-            return ln >= rn
-        return left
-
-    def parse_unary():
-        if peek() == ("op", "!"):
-            consume()
-            return not _to_bool(parse_unary())
-        return parse_primary()
-
-    def parse_primary():
-        kind, val = peek()
-        if kind == "op" and val == "(":
-            consume()
-            res = parse_or()
-            if peek() == ("op", ")"):
-                consume()
-            return res
-        if kind == "str":
-            consume()
-            return val[1:-1]
-        if kind == "num":
-            consume()
-            return float(val)
-        if kind == "ident":
-            consume()
-            return _resolve(val)
-        return True
-
-    try:
-        return _to_bool(parse_or())
-    except Exception:
-        return True
-
-
-def rgba_from_prop(val: str) -> Gdk.RGBA:
-    rgba = Gdk.RGBA()
-    raw = str(val or "").strip()
-    if raw.startswith("#") and rgba.parse(raw):
-        return rgba
-    parts = [p.strip() for p in raw.replace(",", " ").split() if p.strip()]
-    try:
-        r = float(parts[0]) if len(parts) > 0 else 0.22
-        g = float(parts[1]) if len(parts) > 1 else 0.77
-        b = float(parts[2]) if len(parts) > 2 else 0.73
-        a = float(parts[3]) if len(parts) > 3 else 1.0
-        if max(r, g, b) > 1.0:
-            r, g, b = r / 255.0, g / 255.0, b / 255.0
-        rgba.red, rgba.green, rgba.blue, rgba.alpha = r, g, b, max(0.0, min(1.0, a))
-    except ValueError:
-        rgba.parse("#39c5bb")
-    return rgba
 
 
 class WallpaperInspectorPanel(Gtk.Box):
@@ -251,16 +90,16 @@ class WallpaperInspectorPanel(Gtk.Box):
         self.align_combo.set_active_id("")
         self.align_combo.connect("changed", self._on_alignment_changed)
 
-        audio = initial_settings["audio"]
+        audio = initial_settings.get("audio") or {"muted": False, "volume": 100}
         audio_row = pack(core_card, Gtk.Box(spacing=6))
         self.audio_mute = pack(audio_row, Gtk.CheckButton(label=tr("Mute", "静音")))
-        self.audio_mute.set_active(audio["muted"])
-        self.audio_mute.connect("toggled", lambda *_: self.owner._schedule_audio_save())
+        self.audio_mute.set_active(bool(audio.get("muted", False)))
+        self.audio_mute.connect("toggled", lambda *_: self.owner._schedule_audio_save() if not self._guard else None)
         self.audio_volume = pack(audio_row, Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1), True)
-        self.audio_volume.set_value(audio["volume"])
+        self.audio_volume.set_value(float(audio.get("volume", 100)))
         self.audio_volume.set_digits(0)
         self.audio_volume.set_size_request(90, -1)
-        self.audio_volume.connect("value-changed", lambda *_: self.owner._schedule_audio_save())
+        self.audio_volume.connect("value-changed", lambda *_: self.owner._schedule_audio_save() if not self._guard else None)
 
         # ---- 3. Video Properties & Color Options (Playback Rate, Brightness/Contrast/Saturation/Hue) ----
         self.video_card = pack(self, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
@@ -421,14 +260,20 @@ class WallpaperInspectorPanel(Gtk.Box):
         assets = self.owner.assets.get_text().strip()
 
         def done(props):
-            if serial != self.props_serial:
+            if serial != self.props_serial or not widget_alive(self, self.owner.panel):
                 return
             self._build_scene_widgets(props, saved_map)
+
+        def failed(_err):
+            if serial != self.props_serial or not widget_alive(self, self.owner.panel):
+                return
+            self.scene_props_box.set_no_show_all(True)
+            self.scene_props_box.hide()
 
         self.owner.panel.work(
             lambda: backend.list_scene_properties(item["path"], assets=assets),
             done,
-            lambda _e: self.scene_props_box.hide(),
+            failed,
         )
 
     def _build_scene_widgets(self, props: list[dict], saved_map: dict) -> None:
@@ -482,7 +327,7 @@ class WallpaperInspectorPanel(Gtk.Box):
                 sc.set_value_pos(Gtk.PositionType.RIGHT)
                 try:
                     sc.set_value(max(lo, min(hi, float(cur))))
-                except ValueError:
+                except (TypeError, ValueError):
                     sc.set_value(lo)
                 sc.connect("value-changed", lambda *_: self._refresh_conditions())
                 self._scene_widgets[key] = (kind, sc)
@@ -521,7 +366,7 @@ class WallpaperInspectorPanel(Gtk.Box):
     def _pick_texture_file(self, entry: Gtk.Entry) -> None:
         dlg = Gtk.FileChooserDialog(
             title=tr("Choose texture / file", "选择自定义图片或文件"),
-            transient_for=self.owner.panel,
+            transient_for=transient_window(self.owner.panel),
             action=Gtk.FileChooserAction.OPEN,
         )
         dlg.add_buttons(tr("Cancel", "取消"), Gtk.ResponseType.CANCEL, tr("Select", "选择"), Gtk.ResponseType.OK)
@@ -669,11 +514,9 @@ class WallpaperInspectorPanel(Gtk.Box):
         def done(wp_presets):
             self.owner.busy = False
             self.owner.availability()
-            self._guard = True
-            try:
-                self._populate_presets_locked(wp_presets, active=name)
-            finally:
-                self._guard = False
+            if self.current_item and self.current_item.get("path") == target:
+                with guarded(self, "_guard"):
+                    self._populate_presets_locked(wp_presets, active=name)
             self.owner.notice.set_text(tr(f"Saved preset '{name}'.", f"预设「{name}」已保存！"))
 
         self.owner.panel.work(lambda: backend.save_preset(target, name, payload), done, self.owner.failed, commit=True)
@@ -692,11 +535,12 @@ class WallpaperInspectorPanel(Gtk.Box):
         def done(applied):
             self.owner.busy = False
             self.owner.availability()
-            self._guard = True
-            try:
+            if not (self.current_item and self.current_item.get("path") == target["path"]):
+                return
+            with guarded(self, "_guard"):
                 if isinstance(applied.get("audio"), dict):
-                    self.audio_mute.set_active(bool(applied["audio"]["muted"]))
-                    self.audio_volume.set_value(float(applied["audio"]["volume"]))
+                    self.audio_mute.set_active(bool(applied["audio"].get("muted", False)))
+                    self.audio_volume.set_value(float(applied["audio"].get("volume", 100)))
                 wp = applied.get("wallpaper_properties") or dict(wallpaper_options.WALLPAPER_PROPS_DEFAULT)
                 self.align_combo.set_active_id(wp.get("alignment") or "")
                 if target.get("type") == "video":
@@ -705,8 +549,6 @@ class WallpaperInspectorPanel(Gtk.Box):
                     self.vid_contrast.set_value(float(wp.get("contrast", 0)))
                     self.vid_saturation.set_value(float(wp.get("saturation", 0)))
                     self.vid_hue.set_value(float(wp.get("hue", 0)))
-            finally:
-                self._guard = False
             self._load_scene_properties(target, saved_map=applied.get("scene_properties") or {})
             self.owner.notice.set_text(tr(f"Applied preset '{name}'!", f"已切换并应用预设「{name}」！"))
 
@@ -725,11 +567,9 @@ class WallpaperInspectorPanel(Gtk.Box):
         def done(wp_presets):
             self.owner.busy = False
             self.owner.availability()
-            self._guard = True
-            try:
-                self._populate_presets_locked(wp_presets, active="__default__")
-            finally:
-                self._guard = False
+            if self.current_item and self.current_item.get("path") == target:
+                with guarded(self, "_guard"):
+                    self._populate_presets_locked(wp_presets, active="__default__")
             self.owner.notice.set_text(tr(f"Deleted preset '{name}'.", f"已删除预设「{name}」。"))
 
         self.owner.panel.work(lambda: backend.delete_preset(target, name), done, self.owner.failed, commit=True)

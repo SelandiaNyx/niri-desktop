@@ -9,6 +9,8 @@ Layout mirrors Wallpaper Engine directly (with Windows-only features stripped):
 """
 from __future__ import annotations
 
+from collections import deque
+import logging
 from pathlib import Path
 import shutil
 import subprocess
@@ -20,22 +22,26 @@ gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Pango", "1.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
 
+from _panel_runtime import guarded, widget_alive
+from _panel_wallpaper_actions import _WallpaperActionsMixin
+from _panel_wallpaper_playlist import FILM_H, FILM_W, _WallpaperPlaylistMixin
 from control_widgets import pack, style
 from i18n import tr
 import steam_auth_dialog
 import steam_workshop as sw
 from system_controls import button, text
 import wallpaper as backend
-import wallpaper_options
 from wallpaper_filters_ui import FilterSidebar
 from wallpaper_inspector_ui import WallpaperInspectorPanel
+import wallpaper_options
 from wallpaper_preferences import Preferences
 from wallpaper_settings_ui import WallpaperDisplaysView, WallpaperSettingsView
 from wallpaper_workshop_ui import CommentsPanel, WorkshopBrowser, _kind_badge
 
+_LOG = logging.getLogger(__name__)
 CARD_SIZES = {"small": (160, 90), "medium": (208, 117), "large": (264, 148)}
 PREVIEW_W, PREVIEW_H = 296, 166
-FILM_W, FILM_H = 96, 54
+_MAX_GIF_BYTES = 64 * 1024 * 1024
 
 
 def _load_preview_visual(path, width: int, height: int):
@@ -43,23 +49,26 @@ def _load_preview_visual(path, width: int, height: int):
     p = Path(path)
     if p.suffix.lower() == ".gif":
         try:
-            loader = GdkPixbuf.PixbufLoader()
-            def _on_size(ldr, orig_w, orig_h):
-                if orig_w > 0 and orig_h > 0 and (orig_w > width or orig_h > height):
-                    scale = min(width / orig_w, height / orig_h)
-                    ldr.set_size(max(1, round(orig_w * scale)), max(1, round(orig_h * scale)))
-            loader.connect("size-prepared", _on_size)
-            loader.write(p.read_bytes())
-            loader.close()
-            anim = loader.get_animation()
-            if anim and not anim.is_static_image():
-                return "anim", anim
-        except Exception:
-            pass
+            if p.stat().st_size <= _MAX_GIF_BYTES:
+                loader = GdkPixbuf.PixbufLoader()
+
+                def _on_size(ldr, orig_w, orig_h):
+                    if orig_w > 0 and orig_h > 0 and (orig_w > width or orig_h > height):
+                        scale = min(width / orig_w, height / orig_h)
+                        ldr.set_size(max(1, round(orig_w * scale)), max(1, round(orig_h * scale)))
+
+                loader.connect("size-prepared", _on_size)
+                loader.write(p.read_bytes())
+                loader.close()
+                anim = loader.get_animation()
+                if anim and not anim.is_static_image():
+                    return "anim", anim
+        except (GLib.Error, OSError) as exc:
+            _LOG.debug("GIF animation load fell back to static pixbuf for %s: %s", p, exc)
     return "pixbuf", backend.pixbuf(p, width, height)
 
 
-class WallpaperControls(Gtk.Box):
+class WallpaperControls(_WallpaperPlaylistMixin, _WallpaperActionsMixin, Gtk.Box):
     def __init__(self, panel):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.panel = panel
@@ -75,16 +84,18 @@ class WallpaperControls(Gtk.Box):
         self.current_serial = 0
         self.props_serial = 0
         self.film_serial = 0
-        self.catalog = {}
-        self.items = {}
-        self.thumbnail_queue = []
-        self.thumbnail_lru = []
+        self.catalog: dict = {}
+        self.items: dict = {}
+        self.thumbnail_queue: deque = deque()
+        self.thumbnail_lru: list[str] = []
         self.max_thumbnails = 72
         self.thumbnail_running = 0
-        self.thumbnail_source = None
-        self._download_watch_source = None
+        self.thumbnail_source: int | None = None
+        self._download_watch_source: int | None = None
+        self._unsub_refresh_source: int | None = None
+        self._download_poll_busy = False
         self._pending_downloads: set[str] = set()
-        self._audio_timer = None
+        self._audio_timer: int | None = None
         self._scene_prop_widgets: dict[str, tuple[str, Gtk.Widget]] = {}
         self.generation = 0
         self.selecting = False
@@ -94,12 +105,32 @@ class WallpaperControls(Gtk.Box):
         self.sort_desc = False
         self.card_size_key = "medium"
         self.single_click_apply = False
+        self._active_filter_snap = None
         initial_settings = backend.load_settings()
         self.favorites: set[str] = set(initial_settings.get("favorites") or [])
         self.paused: bool = bool(initial_settings.get("paused", False))
         self.current_preview_size = (56, 32)
 
-        # ---- 1. Top Wallpaper Engine 1:1 Navigation Bar ----
+        self._build_header()
+        self._build_stage_and_inspector(initial_settings)
+        self._build_library_toolbar()
+        self._build_library_views()
+        self._build_inspector_body(initial_settings)
+        self._build_playlist_and_filmstrip(initial_settings)
+
+        self.set_stage("installed")
+        self.set_inspector_tab("properties")
+        self.render_playlist()
+        self._refresh_steam_auth_ui()
+        self.availability()
+        self.connect("map", lambda *_: self.refresh() if not self.loaded else None)
+        self.connect("destroy", self.cleanup)
+        self.refresh_current()
+
+    # ------------------------------------------------------------------
+    # Section Builders
+    # ------------------------------------------------------------------
+    def _build_header(self) -> None:
         header = pack(self, Gtk.Box(spacing=8))
         header.set_vexpand(False)
         style(header, "wp-studio-header")
@@ -120,7 +151,6 @@ class WallpaperControls(Gtk.Box):
             tb.connect("clicked", lambda _b, k=key: self.set_stage(k))
             self.stage_buttons[key] = tb
 
-        # Compact "Now Playing" pill
         now_box = pack(header, Gtk.Box(spacing=6), True)
         style(now_box, "wp-now-pill")
         self.current_thumbnail = pack(now_box, Gtk.Image())
@@ -130,7 +160,6 @@ class WallpaperControls(Gtk.Box):
         self.current_description.set_ellipsize(Pango.EllipsizeMode.END)
         self.current_description.set_max_width_chars(24)
 
-        # Right-side Wallpaper Engine classic tools: Displays | Open | Pause/Resume | Steam Auth
         tools_box = pack(header, Gtk.Box(spacing=4))
         self.displays_btn = pack(tools_box, Gtk.ToggleButton(label=tr("Displays", "显示器")))
         style(self.displays_btn, "small-button")
@@ -146,7 +175,7 @@ class WallpaperControls(Gtk.Box):
         self.steam_logout_btn.set_no_show_all(True)
         self.steam_logout_btn.hide()
 
-        # ---- 2. Main Area: Stage Stack + Right Inspector (hidden on Settings/Displays) ----
+    def _build_stage_and_inspector(self, initial_settings: dict) -> None:
         self.installed_shell = Gtk.Box(spacing=8)
         self.filter_sidebar = FilterSidebar(self)
         pack(self.installed_shell, self.filter_sidebar)
@@ -165,7 +194,6 @@ class WallpaperControls(Gtk.Box):
         self.stage_stack.add_named(self.settings_view, "settings")
         self.stage_stack.add_named(self.displays_view, "displays")
 
-        # Right-hand 1:1 Inspector
         self.inspector_root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.inspector_root.set_size_request(336, -1)
         style(self.inspector_root, "wp-inspector")
@@ -193,7 +221,6 @@ class WallpaperControls(Gtk.Box):
         self.inspector_meta.set_max_width_chars(34)
         style(self.inspector_meta, "wp-card-meta")
 
-        # Primary & secondary context action rows
         act_row1 = pack(self.inspector_root, Gtk.Box(spacing=6))
         self.live_button = pack(act_row1, button(tr("Apply wallpaper", "立即应用"), self.on_primary_action), True)
         style(self.live_button, "accent-button")
@@ -211,7 +238,6 @@ class WallpaperControls(Gtk.Box):
         self.unsub_btn.set_no_show_all(True)
         self.unsub_btn.hide()
 
-        # Inspector Tabs: Properties | Comments
         insp_tabs = pack(self.inspector_root, Gtk.Box(spacing=2))
         style(insp_tabs, "omni-segmented")
         self.inspector_tab_btns: dict[str, Gtk.ToggleButton] = {}
@@ -243,7 +269,7 @@ class WallpaperControls(Gtk.Box):
         pack(body_row, self.stage_stack, True)
         pack(body_row, self.inspector_root)
 
-        # ---- 3. Installed Library Top Toolbar & Cover Wall ----
+    def _build_library_toolbar(self) -> None:
         toolbar = pack(self.library, Gtk.Box(spacing=6))
         self.filter_toggle_btn = pack(toolbar, Gtk.ToggleButton(label=tr("☰ Filters", "☰ 筛选")))
         self.filter_toggle_btn.set_active(True)
@@ -270,7 +296,11 @@ class WallpaperControls(Gtk.Box):
         self.sort_dir_btn.set_tooltip_text(tr("Ascending / Descending", "切换升序 / 降序"))
 
         self.size_combo = pack(toolbar, Gtk.ComboBoxText())
-        for k, label_txt in (("small", tr("Small", "小封面")), ("medium", tr("Medium", "中封面")), ("large", tr("Large", "大封面"))):
+        for k, label_txt in (
+            ("small", tr("Small", "小封面")),
+            ("medium", tr("Medium", "中封面")),
+            ("large", tr("Large", "大封面")),
+        ):
             self.size_combo.append(k, label_txt)
         self.size_combo.set_active_id("medium")
         self.size_combo.connect("changed", self._on_card_size_changed)
@@ -294,6 +324,7 @@ class WallpaperControls(Gtk.Box):
             b = pack(sub_bar, button(title_txt, cb))
             style(b, "small-button")
 
+    def _build_library_views(self) -> None:
         self.list = Gtk.ListBox()
         style(self.list, "wallpaper-list")
         self.list.set_selection_mode(Gtk.SelectionMode.SINGLE)
@@ -336,14 +367,13 @@ class WallpaperControls(Gtk.Box):
         self.list.connect("map", lambda *_: self.request_thumbnails())
         self.set_view("grid")
 
-        # ---- 4. Right Inspector Properties & Presets (1:1 Windows Wallpaper Engine, zero duplication) ----
+    def _build_inspector_body(self, initial_settings: dict) -> None:
         self.inspector_panel = pack(self.playback, WallpaperInspectorPanel(self, initial_settings), True)
         self.audio_mute = self.inspector_panel.audio_mute
         self.audio_volume = self.inspector_panel.audio_volume
         self.scene_props_box = self.inspector_panel.scene_props_box
         self.audio_notice = text("", "hint")
 
-        # Compatibility assets entry (also editable in Settings -> General)
         self.assets = Gtk.Entry()
         self.assets.set_no_show_all(True)
         self.assets.hide()
@@ -352,7 +382,7 @@ class WallpaperControls(Gtk.Box):
         self.installation_help.set_selectable(True)
         self.installation_help.set_no_show_all(True)
 
-        # ---- 5. Playlist Manager Popover + Bottom Real-Thumbnail Filmstrip ----
+    def _build_playlist_and_filmstrip(self, initial_settings: dict) -> None:
         self.build_playlist(initial_settings["playlist"])
         self.preferences = Preferences(self)
         self.settings_view.attach_transition_controls(self.preferences)
@@ -361,7 +391,6 @@ class WallpaperControls(Gtk.Box):
         style(self.playlist_popover, "control-popover")
         self.playlist_popover.add(self.playlist_page)
 
-        # Fixed-height bottom Playlist Filmstrip (1:1 Wallpaper Engine bottom bar, NEVER changes window size!)
         self.film_wrap = pack(self, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4))
         self.film_wrap.set_vexpand(False)
         style(self.film_wrap, "wp-filmstrip")
@@ -419,17 +448,8 @@ class WallpaperControls(Gtk.Box):
         self.film_scroll.set_min_content_height(FILM_H + 26)
         self.film_scroll.add(self.film_items_box)
 
-        self.set_stage("installed")
-        self.set_inspector_tab("properties")
-        self.render_playlist()
-        self._refresh_steam_auth_ui()
-        self.availability()
-        self.connect("map", lambda *_: self.refresh() if not self.loaded else None)
-        self.connect("destroy", self.cleanup)
-        self.refresh_current()
-
     # ------------------------------------------------------------------
-    # Navigation, Pause, Filter Sidebar & Card Size
+    # Navigation, Pause, Filter Sidebar & Steam Auth
     # ------------------------------------------------------------------
     def _exit_to_control(self) -> None:
         if hasattr(self.panel, "select_control_tab"):
@@ -444,12 +464,14 @@ class WallpaperControls(Gtk.Box):
         target = not self.paused
         self.busy = True
         self.availability()
+
         def done(val):
             self.paused = bool(val)
             self.busy = False
             self.pause_btn.set_label(self._pause_label())
             self.availability()
             self.notice.set_text(tr("Wallpaper paused.", "壁纸已暂停。") if self.paused else tr("Wallpaper resumed.", "壁纸已恢复播放。"))
+
         self.panel.work(lambda: backend.set_paused(target), done, self.failed, commit=True)
 
     def _on_filter_sidebar_toggled(self, btn: Gtk.ToggleButton) -> None:
@@ -479,8 +501,7 @@ class WallpaperControls(Gtk.Box):
     def set_stage(self, key: str) -> None:
         if getattr(self, "_stage_guard", False):
             return
-        self._stage_guard = True
-        try:
+        with guarded(self, "_stage_guard"):
             self.stage_mode = key
             for k, btn in self.stage_buttons.items():
                 btn.set_active(k == key)
@@ -493,8 +514,6 @@ class WallpaperControls(Gtk.Box):
             self.inspector_root.set_visible(show_inspector)
             self.film_wrap.set_no_show_all(not show_inspector)
             self.film_wrap.set_visible(show_inspector)
-        finally:
-            self._stage_guard = False
         if key == "discover":
             self.workshop_browser.load_discover()
         elif key == "workshop" and not self.workshop_browser.workshop_loaded:
@@ -505,15 +524,12 @@ class WallpaperControls(Gtk.Box):
     def set_inspector_tab(self, key: str) -> None:
         if getattr(self, "_insp_guard", False):
             return
-        self._insp_guard = True
-        try:
+        with guarded(self, "_insp_guard"):
             for k, btn in self.inspector_tab_btns.items():
                 btn.set_active(k == key)
                 ctx = btn.get_style_context()
                 (ctx.add_class if k == key else ctx.remove_class)("active")
             self.inspector_stack.set_visible_child_name(key)
-        finally:
-            self._insp_guard = False
         if key == "comments":
             wid, creator = self._current_workshop_identity()
             if wid and self.comments_panel.wid != wid:
@@ -521,8 +537,8 @@ class WallpaperControls(Gtk.Box):
 
     def _refresh_steam_auth_ui(self) -> None:
         sess = sw.load_session()
-        if sess["authenticated"]:
-            who = sess["persona"] or sess["steamid"][-6:]
+        if sess.get("authenticated"):
+            who = sess.get("persona") or str(sess.get("steamid") or "")[-6:]
             self.steam_auth_btn.set_label(f"● {who}")
             style(self.steam_auth_btn, "connected")
             self.steam_logout_btn.set_no_show_all(False)
@@ -537,14 +553,15 @@ class WallpaperControls(Gtk.Box):
     def prompt_steam_login(self, after=None) -> None:
         def on_ok(session):
             self._refresh_steam_auth_ui()
-            self.notice.set_text(tr(f"Signed in as {session.get('persona') or session.get('steamid')}.",
-                                    f"已登录 Steam：{session.get('persona') or session.get('steamid')}"))
+            who = session.get("persona") or session.get("steamid")
+            self.notice.set_text(tr(f"Signed in as {who}.", f"已登录 Steam：{who}"))
             if self.workshop_browser.discover_loaded:
                 self.workshop_browser.load_discover(force=True)
             if self.workshop_browser.workshop_loaded:
                 self.workshop_browser.load_workshop(page=self.workshop_browser.page, force=True)
             if after:
                 after()
+
         steam_auth_dialog.open_steam_login_dialog(self.panel, on_ok)
 
     def on_steam_auth_clicked(self) -> None:
@@ -556,22 +573,26 @@ class WallpaperControls(Gtk.Box):
         self.notice.set_text(tr("Signed out of Steam Community.", "已退出 Steam 社区会话。"))
 
     # ------------------------------------------------------------------
-    # Engine Config, Favorites & Scene Properties
+    # Engine Config & Favorites
     # ------------------------------------------------------------------
     def apply_engine_config(self, cfg: dict) -> None:
         if self.busy:
             return
         self.busy = True
         self.availability()
+
         def done(_res):
             self.busy = False
             self.availability()
             self.notice.set_text(tr("Performance settings applied!", "性能与引擎设置已实时生效！"))
+
         self.panel.work(lambda: backend.configure_engine(cfg), done, self.failed, commit=True)
 
     def _toggle_favorite_path(self, path: str) -> None:
         def done(res):
-            self.favorites = set(res["favorites"])
+            if not widget_alive(self, self.panel):
+                return
+            self.favorites = set(res.get("favorites") or [])
             entry = self.items.get(path)
             if entry and entry.get("fav_btn") is not None:
                 self._style_fav_button(entry["fav_btn"], path in self.favorites)
@@ -579,7 +600,11 @@ class WallpaperControls(Gtk.Box):
                 self._style_fav_button(self.insp_fav_btn, path in self.favorites)
             if self.filter_sidebar.only_favorites.get_active():
                 self.filter_changed()
-            self.notice.set_text(tr("Added to favorites ★", "已加入收藏 ★") if res["favorite"] else tr("Removed from favorites.", "已取消收藏。"))
+            self.notice.set_text(
+                tr("Added to favorites ★", "已加入收藏 ★")
+                if res.get("favorite") else tr("Removed from favorites.", "已取消收藏。")
+            )
+
         self.panel.work(lambda: backend.toggle_favorite(path), done, self.failed, commit=True)
 
     @staticmethod
@@ -603,340 +628,19 @@ class WallpaperControls(Gtk.Box):
             self.workshop_browser.load_workshop(page=1)
 
     # ------------------------------------------------------------------
-    # Playlist Manager & Real-Thumbnail Filmstrip
-    # ------------------------------------------------------------------
-    def build_playlist(self, playlist=None):
-        playlist = backend.load_settings()["playlist"] if playlist is None else playlist
-        self.playlist_items = list(playlist["items"])
-        self.playlist_buttons = []
-        self.playlist_page.set_size_request(468, -1)
-
-        # Clean header: active playlist selector slot + 2-tab switcher
-        self.playlist_header_row = pack(self.playlist_page, Gtk.Box(spacing=8))
-        pack(self.playlist_header_row, text(tr("Playlist", "播放集"), "section-title"))
-        self.playlist_selector_slot = pack(self.playlist_header_row, Gtk.Box(spacing=6), True)
-
-        self.playlist_stack = Gtk.Stack()
-        self.playlist_stack.set_vhomogeneous(False)
-        self.playlist_stack.set_transition_type(Gtk.StackTransitionType.NONE)
-        switcher = Gtk.StackSwitcher()
-        switcher.set_stack(self.playlist_stack)
-        switcher.set_halign(Gtk.Align.FILL)
-        pack(self.playlist_page, switcher)
-        pack(self.playlist_page, self.playlist_stack, True)
-
-        # ---- Tab 1: Rotation schedule + Playlist profiles + Batch actions ----
-        self.playlist_settings_tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        self.playlist_stack.add_titled(self.playlist_settings_tab, "settings", tr("Rotation & Profiles", "轮播与配置"))
-
-        rot_card = pack(self.playlist_settings_tab, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
-        style(rot_card, "wp-prop-card")
-        pack(rot_card, text(tr("ROTATION", "轮播规则"), "section-title"))
-        self.playlist_enabled = pack(rot_card, Gtk.CheckButton(label=tr("Automatic wallpaper rotation", "自动轮播壁纸")))
-        self.playlist_enabled.set_active(playlist["enabled"])
-
-        order_row = pack(rot_card, Gtk.Box(spacing=8))
-        pack(order_row, Gtk.Label(label=tr("Order", "播放顺序"), xalign=0), True)
-        self.playlist_order = pack(order_row, Gtk.ComboBoxText())
-        for key, title in (("sequential", tr("Sequential", "顺序")), ("random", tr("Random (weighted)", "随机（按权重）")), ("shuffle", tr("Shuffle without repeats", "洗牌不重复"))):
-            self.playlist_order.append(key, title)
-        self.playlist_order.set_active_id(playlist["order"])
-
-        trig_row = pack(rot_card, Gtk.Box(spacing=8))
-        pack(trig_row, Gtk.Label(label=tr("Switch when", "切换时机"), xalign=0), True)
-        self.playlist_trigger = pack(trig_row, Gtk.ComboBoxText())
-        for key, title in (("timer", tr("Timed switching", "定时切换")), ("finished", tr("After playback ends", "播完切换"))):
-            self.playlist_trigger.append(key, title)
-        self.playlist_trigger.set_active_id(playlist["trigger"])
-
-        timer = pack(rot_card, Gtk.Box(spacing=6))
-        pack(timer, Gtk.Label(label=tr("Interval", "切换间隔"), xalign=0), True)
-        self.playlist_minutes = pack(timer, Gtk.SpinButton.new_with_range(1, 180, 1))
-        self.playlist_minutes.set_value(playlist["minutes"])
-        self.playlist_unit = pack(timer, Gtk.ComboBoxText())
-        self.playlist_unit.append("seconds", tr("Seconds", "秒"))
-        self.playlist_unit.append("minutes", tr("Minutes", "分钟"))
-        self.playlist_unit.set_active_id("minutes")
-        self.playlist_unit.connect("changed", lambda combo: self.playlist_minutes.set_range(1, 180 if combo.get_active_id() == "minutes" else 10800))
-        self.playlist_minutes.set_sensitive(playlist["trigger"] == "timer")
-        self.playlist_trigger.connect("changed", lambda combo: self.playlist_minutes.set_sensitive(combo.get_active_id() == "timer"))
-
-        # Profiles card slot (populated by Preferences.build_names)
-        self.playlist_profiles_box = pack(self.playlist_settings_tab, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
-        style(self.playlist_profiles_box, "wp-prop-card")
-
-        # Quick batch actions card
-        batch_card = pack(self.playlist_settings_tab, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
-        style(batch_card, "wp-prop-card")
-        pack(batch_card, text(tr("BATCH ACTIONS", "批量操作"), "section-title"))
-        batch_row = pack(batch_card, Gtk.Box(spacing=6))
-        for title, action in (
-            (tr("Add All Listed", "全选加入壁纸"), lambda: self.playlist_add_all(auto_save=True)),
-            (tr("Remove Selected", "移出选中"), lambda: self.playlist_remove(auto_save=True)),
-            (tr("Clear All", "一键清空"), lambda: self.playlist_clear(auto_save=True)),
-        ):
-            b = pack(batch_row, button(title, action), True)
-            style(b, "small-button")
-            self.playlist_buttons.append(b)
-
-        # ---- Tab 2: Queue & Entry Order (populated by Preferences.build_editor) ----
-        self.playlist_entries_tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        self.playlist_stack.add_titled(self.playlist_entries_tab, "items", tr("Queue & Order", "管理条目"))
-
-        # ---- Sticky Footer: Status + Save Button (always visible!) ----
-        footer = pack(self.playlist_page, Gtk.Box(spacing=8))
-        self.playlist_summary = pack(footer, text("", "hint"), True)
-        self.playlist_summary.set_line_wrap(False)
-        self.playlist_summary.set_ellipsize(Pango.EllipsizeMode.END)
-        self.playlist_summary.set_max_width_chars(30)
-        self.playlist_save = pack(footer, button(tr("Save & Apply", "保存并应用"), self.save_playlist))
-        style(self.playlist_save, "accent-button")
-        self.playlist_buttons.append(self.playlist_save)
-
-    def render_playlist(self):
-        titles = [self.items[item["path"]]["item"]["title"] if item["path"] in self.items else
-                  backend.Path(item["path"]).name for item in self.playlist_items]
-        if titles:
-            rot_lbl = tr("rotation on", "轮播已开启") if self.playlist_enabled.get_active() else tr("rotation off", "未开启轮播")
-            self.playlist_summary.set_text(tr(f"{len(titles)} items · {rot_lbl}", f"共 {len(titles)} 项 · {rot_lbl}"))
-        else:
-            self.playlist_summary.set_text(tr("Playlist empty", "播放集为空"))
-        if getattr(self, "preferences", None):
-            self.preferences.render()
-        if getattr(self, "film_clear_btn", None) is not None:
-            self.film_clear_btn.set_sensitive(bool(self.playlist_items) and not self.busy)
-        if getattr(self, "film_items_box", None) is None:
-            return
-        self._pl_sync_guard = True
-        try:
-            self.film_rotate_check.set_active(self.playlist_enabled.get_active())
-        finally:
-            self._pl_sync_guard = False
-        self.film_collapse_btn.set_label(
-            (tr(f"▾ Playlist ({len(titles)})", f"▾ 播放集 ({len(titles)})")
-             if self.film_collapse_btn.get_active() else
-             tr(f"▸ Playlist ({len(titles)})", f"▸ 播放集 ({len(titles)})"))
-        )
-        self.film_serial += 1
-        fserial = self.film_serial
-        for child in self.film_items_box.get_children():
-            child.destroy()
-        if not self.playlist_items:
-            empty = pack(self.film_items_box, Gtk.Label(label=tr("Playlist empty — click '+ Add', '+ Add All', or right-click any wallpaper.", "播放集为空 — 点击「+ 加入」、「+ 全选加入」或右键任意壁纸即可添加"), xalign=0))
-            empty.set_line_wrap(False)
-            style(empty, "hint")
-            self.film_items_box.show_all()
-            return
-        film_targets = []
-        for idx, entry in enumerate(self.playlist_items[:24]):
-            path = entry["path"]
-            name = titles[idx]
-            tile = Gtk.Overlay()
-            tile.set_size_request(FILM_W + 4, FILM_H + 18)
-            tile.set_valign(Gtk.Align.CENTER)
-            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            img = pack(inner, Gtk.Image())
-            img.set_size_request(FILM_W, FILM_H)
-            img.set_from_icon_name("image-x-generic-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
-            lbl = pack(inner, Gtk.Label(label=name, xalign=0.5))
-            lbl.set_line_wrap(False)
-            lbl.set_ellipsize(Pango.EllipsizeMode.END)
-            lbl.set_max_width_chars(12)
-            style(lbl, "wp-film-label")
-
-            main_btn = Gtk.Button()
-            style(main_btn, "wp-film-tile")
-            main_btn.add(inner)
-            main_btn.set_tooltip_text(name)
-            main_btn.connect("clicked", lambda _b, p=path: self._quick_apply_path(p))
-            tile.add(main_btn)
-
-            rm_btn = button("×", lambda p=path: self._remove_from_playlist(p, auto_save=True))
-            style(rm_btn, "wp-film-rm")
-            rm_btn.set_halign(Gtk.Align.END)
-            rm_btn.set_valign(Gtk.Align.START)
-            tile.add_overlay(rm_btn)
-            pack(self.film_items_box, tile)
-            film_targets.append((path, self.items[path]["item"] if path in self.items else None, img))
-        overflow = len(self.playlist_items) - 24
-        if overflow > 0:
-            more_btn = pack(
-                self.film_items_box,
-                button(tr(f"+{overflow} more\nManage", f"其余 +{overflow} 项\n查看管理"), lambda: self._open_playlist_popover("items")),
-            )
-            more_btn.set_valign(Gtk.Align.CENTER)
-            more_btn.set_size_request(96, FILM_H + 12)
-            style(more_btn, "small-button")
-        self.film_items_box.show_all()
-
-        # Batch-load all filmstrip thumbnails in a single worker thread (no thread storm!)
-        if film_targets:
-            def load_batch(targets=[(p, it) for p, it, _ in film_targets]):
-                out = []
-                for p, it in targets:
-                    try:
-                        desc = it if it is not None else backend.describe(p)
-                        pb = backend.pixbuf(backend.preview_image(desc), FILM_W, FILM_H)
-                    except Exception:
-                        pb = None
-                    out.append(pb)
-                return out
-            def done_batch(pixbufs, widgets=[w for _, _, w in film_targets], s=fserial):
-                if s != self.film_serial:
-                    return
-                for pb, w_img in zip(pixbufs, widgets):
-                    if pb is not None and w_img.get_parent() is not None:
-                        w_img.set_from_pixbuf(pb)
-            self.panel.work(load_batch, done_batch, lambda _e: None)
-
-    def _remove_from_playlist(self, path: str, *, auto_save: bool = False) -> None:
-        if self.busy:
-            return
-        self.playlist_items = [it for it in self.playlist_items if it["path"] != path]
-        self.render_playlist()
-        if auto_save:
-            self.save_playlist(notice=tr("Removed from playlist and saved.", "已从播放集移出并保存。"))
-
-    def _quick_apply_path(self, path: str) -> None:
-        if path in self.items:
-            self.select(None, self.items[path]["list"])
-            self.apply("live")
-        else:
-            self._apply_local_path(path)
-
-    def playlist_entry(self, item):
-        capabilities = self.catalog.get("backends", {})
-        live = item["type"] == "image" or (item["type"] == "video" and capabilities.get("mpvpaper")) or (
-            item["type"] in ("scene", "web") and capabilities.get("linux-wallpaperengine"))
-        return {"path": item["path"], "mode": "live" if live else "preview", "enabled": True, "weight": 1}
-
-    def playlist_add(self, item=None, *, auto_save: bool = False):
-        target = item or self.selected
-        if target is None and self.selected_remote and self.selected_remote.get("local_path"):
-            lp = self.selected_remote["local_path"]
-            if lp in self.items:
-                target = self.items[lp]["item"]
-        if target and not self.busy:
-            entry = self.playlist_entry(target)
-            already = any(i["path"] == entry["path"] for i in self.playlist_items)
-            if not already:
-                self.playlist_items.append(entry)
-            self.render_playlist()
-            if auto_save:
-                if already:
-                    self.notice.set_text(tr("Already in playlist.", "该壁纸已在播放集中。"))
-                else:
-                    self.save_playlist(notice=tr("Added to playlist and saved.", "已加入播放集并保存。"))
-            else:
-                self.notice.set_text(tr("Added to playlist.", "已加入播放集。"))
-
-    def playlist_add_all(self, *, auto_save: bool = False):
-        if self.busy:
-            return
-        matching = [entry["item"] for entry in self.items.values() if self.matches(entry["list"])]
-        if not matching:
-            self.notice.set_text(tr("No matching wallpapers to add.", "当前列表没有可加入的壁纸。"))
-            return
-        existing = {it["path"] for it in self.playlist_items}
-        added = 0
-        capped = False
-        for item in matching:
-            if item["path"] not in existing:
-                if len(self.playlist_items) >= 1000:
-                    capped = True
-                    break
-                self.playlist_items.append(self.playlist_entry(item))
-                existing.add(item["path"])
-                added += 1
-        self.render_playlist()
-        if added == 0:
-            self.notice.set_text(
-                tr("Playlist reached the 1000-item limit.", "播放集已达 1000 项上限。")
-                if capped else
-                tr("All listed wallpapers are already in the playlist.", "当前列表中的全部壁纸均已在播放集中。")
-            )
-            return
-        msg = tr(f"Added {added} wallpapers to playlist (total {len(self.playlist_items)}).",
-                 f"已全选加入 {added} 张壁纸（播放集共 {len(self.playlist_items)} 项）。")
-        if capped:
-            msg += tr(" Reached 1000-item limit.", " 已达 1000 项上限。")
-        if auto_save:
-            self.save_playlist(notice=msg)
-        else:
-            self.notice.set_text(msg)
-
-    def playlist_remove(self, *, auto_save: bool = False):
-        if self.selected and not self.busy:
-            before = len(self.playlist_items)
-            self.playlist_items = [item for item in self.playlist_items if item["path"] != self.selected["path"]]
-            self.render_playlist()
-            if auto_save and len(self.playlist_items) != before:
-                self.save_playlist(notice=tr("Removed selected wallpaper and saved.", "已移出所选壁纸并保存。"))
-
-    def playlist_filtered(self, *, auto_save: bool = False):
-        if not self.busy:
-            self.playlist_items = [self.playlist_entry(entry["item"]) for entry in self.items.values()
-                                   if self.matches(entry["list"])]
-            self.render_playlist()
-            if auto_save:
-                self.save_playlist(notice=tr(f"Playlist updated with {len(self.playlist_items)} wallpapers.",
-                                             f"已将 {len(self.playlist_items)} 张壁纸保存至播放集。"))
-
-    def playlist_clear(self, *, auto_save: bool = False):
-        if not self.busy:
-            was_empty = not self.playlist_items
-            self.playlist_items = []
-            self.render_playlist()
-            if auto_save and not was_empty:
-                self.save_playlist(notice=tr("Cleared all wallpapers from playlist.", "已一键清空播放集中的全部壁纸并保存。"))
-            elif was_empty:
-                self.notice.set_text(tr("Playlist is already empty.", "播放集已经是空的。"))
-
-    def save_playlist(self, *, notice: str | None = None):
-        if self.busy:
-            return
-        self.preferences.store()
-        value = self.preferences.snapshot()
-        registry = backend.wallpaper_playlist.with_current(self.preferences.registry, value)
-        expected_registry = self.preferences.saved_registry
-        self.busy = True
-        self.availability()
-        def done(_playlist):
-            self.preferences.registry = registry
-            self.preferences.saved_registry = registry
-            self.busy = False
-            self.availability()
-            self.notice.set_text(notice or tr("Playlist saved!", "播放集已保存生效！"))
-            self.refresh_current()
-        self.panel.work(lambda: backend.configure_playlist(value, registry=registry, expected_registry=expected_registry), done, self.failed, commit=True)
-
-    def playlist_step(self, direction):
-        if self.busy:
-            return
-        self.busy = True
-        self.availability()
-        def done(result):
-            self.busy = False
-            self.availability()
-            self.notice.set_text(tr("Wallpaper switched.", "壁纸已切换。") if result else tr("Playlist is empty.", "播放集为空。"))
-            if result:
-                self.panel.get_application().reload_theme()
-            self.refresh_current()
-        self.panel.work(lambda: backend.playlist_step(direction), done, self.failed, commit=True)
-
-    # ------------------------------------------------------------------
     # Current Active Wallpaper Header & Lifecycle
     # ------------------------------------------------------------------
-    def refresh_current(self, *, force=False):
+    def refresh_current(self, *, force: bool = False) -> None:
         if not force and not getattr(self, "_page_visible", False):
             self._current_refresh_pending = True
             return
         self._current_refresh_pending = False
         self.current_serial += 1
         serial = self.current_serial
+
         def read():
             st = backend.load_settings()
-            selection = st["selection"]
+            selection = st.get("selection")
             if not selection:
                 return None, backend.pixbuf(backend.current_image(), *self.current_preview_size), st
             try:
@@ -945,9 +649,10 @@ class WallpaperControls(Gtk.Box):
             except (OSError, ValueError, backend.subprocess.SubprocessError):
                 item = {"title": backend.Path(selection["path"]).name, "type": "unavailable", "path": selection["path"]}
                 image = backend.pixbuf(backend.current_image(), *self.current_preview_size)
-            return (item, selection["mode"]), image, st
+            return (item, selection.get("mode", "live")), image, st
+
         def done(result):
-            if serial != self.current_serial:
+            if serial != self.current_serial or not widget_alive(self, self.panel):
                 return
             info, image, st = result
             self.paused = bool(st.get("paused", False))
@@ -960,11 +665,16 @@ class WallpaperControls(Gtk.Box):
             else:
                 item, _mode = info
                 self.active_path = item.get("path", "")
-                kinds = {"image": tr("Image", "图片"), "video": tr("Video", "视频"),
-                         "scene": tr("Scene", "场景"), "web": tr("Web", "网页")}
-                self.current_description.set_text(f"{item['title']} · {kinds.get(item['type'], '')}")
+                kinds = {
+                    "image": tr("Image", "图片"),
+                    "video": tr("Video", "视频"),
+                    "scene": tr("Scene", "场景"),
+                    "web": tr("Web", "网页"),
+                }
+                self.current_description.set_text(f"{item['title']} · {kinds.get(item.get('type'), '')}")
             self.current_description.set_tooltip_text(self.current_description.get_text())
             self._update_active_badges()
+
         self.panel.work(read, done, lambda error: self.current_description.set_text(str(error)))
 
     def _update_active_badges(self) -> None:
@@ -975,7 +685,7 @@ class WallpaperControls(Gtk.Box):
                 badge.set_no_show_all(not is_active)
                 (badge.show if is_active else badge.hide)()
 
-    def _activate_item(self, row):
+    def _activate_item(self, row) -> None:
         if row is not None:
             self.select(None, row)
             if self.live_button.get_sensitive():
@@ -983,7 +693,7 @@ class WallpaperControls(Gtk.Box):
             elif self.preview_button.get_sensitive():
                 self.apply("preview")
 
-    def _evict_thumbnails(self, *, keep: int = 0):
+    def _evict_thumbnails(self, *, keep: int = 0) -> None:
         while len(self.thumbnail_lru) > keep:
             path = self.thumbnail_lru.pop(0)
             entry = self.items.get(path)
@@ -993,7 +703,7 @@ class WallpaperControls(Gtk.Box):
             entry["grid_image"].clear()
             entry["list_image"].clear()
 
-    def suspend(self):
+    def suspend(self) -> None:
         self._page_visible = False
         self._thumbnail_suspended = True
         if self.thumbnail_source is not None:
@@ -1001,12 +711,11 @@ class WallpaperControls(Gtk.Box):
                 GLib.source_remove(self.thumbnail_source)
             self.panel.pending.discard(self.thumbnail_source)
             self.thumbnail_source = None
-        if self._download_watch_source is not None:
-            GLib.source_remove(self._download_watch_source)
-            self._download_watch_source = None
-        if self._audio_timer is not None:
-            GLib.source_remove(self._audio_timer)
-            self._audio_timer = None
+        for attr in ("_download_watch_source", "_unsub_refresh_source", "_audio_timer"):
+            src = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if src is not None:
+                GLib.source_remove(src)
         for entry in self.thumbnail_queue:
             if not entry["loaded"]:
                 entry["queued"] = False
@@ -1014,7 +723,7 @@ class WallpaperControls(Gtk.Box):
         self.thumbnail_queue.clear()
         self._evict_thumbnails(keep=0)
 
-    def resume(self):
+    def resume(self) -> None:
         self._page_visible = True
         self._thumbnail_suspended = False
         self._refresh_steam_auth_ui()
@@ -1031,7 +740,7 @@ class WallpaperControls(Gtk.Box):
         if self._pending_downloads:
             self._ensure_download_watcher()
 
-    def cleanup(self, *_):
+    def cleanup(self, *_) -> None:
         self.suspend()
         self.current_serial += 1
         self.film_serial += 1
@@ -1039,33 +748,30 @@ class WallpaperControls(Gtk.Box):
     # ------------------------------------------------------------------
     # View Mode, Sorting, Filtering & Right-Click Context Menu
     # ------------------------------------------------------------------
-    def set_view(self, mode):
+    def set_view(self, mode: str) -> None:
         if getattr(self, "changing_view", False):
             return
-        self.changing_view = True
-        self.view_mode = mode
-        try:
+        with guarded(self, "changing_view"):
+            self.view_mode = mode
             for value, toggle in self.view_buttons.items():
                 toggle.set_active(value == mode)
                 ctx = toggle.get_style_context()
                 (ctx.add_class if value == mode else ctx.remove_class)("active")
             self.views.set_visible_child_name(mode)
-        finally:
-            self.changing_view = False
         self.request_thumbnails()
 
-    def _on_sort_changed(self, combo):
+    def _on_sort_changed(self, combo) -> None:
         self.sort_mode = combo.get_active_id() or "title"
         if self.loaded and self.catalog.get("items"):
             self._repopulate_items(self.catalog["items"])
 
-    def _toggle_sort_dir(self):
+    def _toggle_sort_dir(self) -> None:
         self.sort_desc = not self.sort_desc
         self.sort_dir_btn.set_label("↓" if self.sort_desc else "↑")
         if self.loaded and self.catalog.get("items"):
             self._repopulate_items(self.catalog["items"])
 
-    def _on_card_size_changed(self, combo):
+    def _on_card_size_changed(self, combo) -> None:
         key = combo.get_active_id() or "medium"
         if key == self.card_size_key:
             return
@@ -1073,57 +779,84 @@ class WallpaperControls(Gtk.Box):
         if self.loaded and self.catalog.get("items"):
             self._repopulate_items(self.catalog["items"])
 
-    def matches(self, widget):
+    def _filter_snapshot(self):
         preferences = getattr(self, "preferences", None)
         settings = {"ratings": preferences.ratings, "rating_filter": preferences.filters} if preferences else {}
-        item = widget.item
-        if not self.filter_sidebar.matches(item, self.favorites):
-            return False
-        return (self.search.get_text().casefold() in widget.search_text and
-                wallpaper_options.allowed(settings, item["path"], item=item))
+        sidebar_snap = self.filter_sidebar.snapshot()
+        needle = self.search.get_text().casefold()
+        return settings, sidebar_snap, needle, self.favorites
 
-    def filter_changed(self, *_):
-        self.list.invalidate_filter()
-        self.grid.invalidate_filter()
-        if self.selected and self.selected["path"] in self.items and not self.matches(self.items[self.selected["path"]]["list"]):
-            self.select(self.list, None)
-        visible_n = sum(1 for e in self.items.values() if self.matches(e["list"]))
-        self.lib_count_lbl.set_text(tr(f"{visible_n} / {len(self.items)} wallpapers", f"显示 {visible_n} / {len(self.items)} 张壁纸"))
+    def _matches_with(self, widget, snap) -> bool:
+        settings, sidebar_snap, needle, favorites = snap
+        item = widget.item
+        if not self.filter_sidebar.matches_snapshot(item, favorites, sidebar_snap):
+            return False
+        return (needle in widget.search_text and wallpaper_options.allowed(settings, item["path"], item=item))
+
+    def matches(self, widget) -> bool:
+        snap = self._active_filter_snap if self._active_filter_snap is not None else self._filter_snapshot()
+        return self._matches_with(widget, snap)
+
+    def filter_changed(self, *_) -> None:
+        snap = self._filter_snapshot()
+        self._active_filter_snap = snap
+        try:
+            self.list.invalidate_filter()
+            self.grid.invalidate_filter()
+            if (self.selected and self.selected["path"] in self.items
+                    and not self._matches_with(self.items[self.selected["path"]]["list"], snap)):
+                self.select(self.list, None)
+            visible_n = sum(1 for e in self.items.values() if self._matches_with(e["list"], snap))
+        finally:
+            self._active_filter_snap = None
+        self.lib_count_lbl.set_text(
+            tr(f"{visible_n} / {len(self.items)} wallpapers", f"显示 {visible_n} / {len(self.items)} 张壁纸")
+        )
         self.request_thumbnails()
 
-    def request_thumbnails(self):
+    def request_thumbnails(self) -> None:
         if getattr(self, "_thumbnail_suspended", False) or self.thumbnail_source is not None:
             return
+
         def queue_visible():
             self.panel.pending.discard(self.thumbnail_source)
             self.thumbnail_source = None
+            if not widget_alive(self, self.panel):
+                return GLib.SOURCE_REMOVE
             adjustment = self.scroll.get_vadjustment()
             top = adjustment.get_value()
             bottom = top + max(adjustment.get_page_size(), 200) + 180
             for entry in self.items.values():
                 widget = entry[self.view_mode]
                 allocation = widget.get_allocation()
-                if (not entry["loaded"] and not entry["queued"] and widget.get_mapped() and
-                        allocation.height > 8 and allocation.y + allocation.height >= top - 180 and allocation.y <= bottom):
+                if (not entry["loaded"] and not entry["queued"] and widget.get_mapped()
+                        and allocation.height > 8 and allocation.y + allocation.height >= top - 180
+                        and allocation.y <= bottom):
                     entry["queued"] = True
                     self.thumbnail_queue.append(entry)
             self.load_thumbnails()
             return GLib.SOURCE_REMOVE
+
         self.thumbnail_source = GLib.idle_add(queue_visible)
         self.panel.pending.add(self.thumbnail_source)
 
-    def load_thumbnails(self):
+    def load_thumbnails(self) -> None:
         cw, ch = CARD_SIZES.get(self.card_size_key, CARD_SIZES["medium"])
         while self.thumbnail_queue and self.thumbnail_running < 3:
-            entry = self.thumbnail_queue.pop(0)
+            entry = self.thumbnail_queue.popleft()
             entry["generating"] = True
             self.thumbnail_running += 1
             generation = self.generation
+
             def finish(image, entry=entry, generation=generation, item=entry["item"]):
-                self.thumbnail_running -= 1
+                self.thumbnail_running = max(0, self.thumbnail_running - 1)
                 entry["generating"] = False
-                valid = (self.generation == generation and entry["item"] is item and
-                         self.items.get(item["path"]) is entry)
+                valid = (
+                    widget_alive(self, self.panel)
+                    and self.generation == generation
+                    and entry["item"] is item
+                    and self.items.get(item["path"]) is entry
+                )
                 entry["queued"] = False
                 if valid:
                     entry["loaded"] = True
@@ -1143,28 +876,34 @@ class WallpaperControls(Gtk.Box):
                             GdkPixbuf.InterpType.BILINEAR,
                         ))
                     self._evict_thumbnails(keep=self.max_thumbnails)
-                elif not getattr(self, "_thumbnail_suspended", False):
+                elif widget_alive(self, self.panel) and not getattr(self, "_thumbnail_suspended", False):
                     self.request_thumbnails()
-                self.load_thumbnails()
-            self.panel.work(lambda entry=entry, w=cw, h=ch: backend.pixbuf(backend.preview_image(entry["item"]), w, h),
-                            finish, lambda _error, finish=finish: finish(None))
+                if widget_alive(self, self.panel):
+                    self.load_thumbnails()
+
+            self.panel.work(
+                lambda entry=entry, w=cw, h=ch: backend.pixbuf(backend.preview_image(entry["item"]), w, h),
+                finish,
+                lambda _error, finish=finish: finish(None),
+            )
 
     def _open_item_context_menu(self, item: dict, event) -> bool:
         menu = Gtk.Menu()
-        is_fav = item["path"] in self.favorites
-        wid = item.get("workshop_id") or sw.workshop_id_from_path(item["path"])
+        path = item["path"]
+        is_fav = path in self.favorites
+        wid = item.get("workshop_id") or sw.workshop_id_from_path(path)
         entries = [
-            (tr("Apply wallpaper", "立即应用壁纸"), lambda: (self.select(None, self.items[item["path"]]["list"]), self.apply("live"))),
-            (tr("Use static wallpaper", "设为静态壁纸"), lambda: (self.select(None, self.items[item["path"]]["list"]), self.apply("preview"))),
-            (tr("Remove from favorites", "取消收藏 ☆") if is_fav else tr("Add to favorites ★", "加入收藏 ★"), lambda: self._toggle_favorite_path(item["path"])),
+            (tr("Apply wallpaper", "立即应用壁纸"), lambda: self._select_and_apply(path, "live")),
+            (tr("Use static wallpaper", "设为静态壁纸"), lambda: self._select_and_apply(path, "preview")),
+            (tr("Remove from favorites", "取消收藏 ☆") if is_fav else tr("Add to favorites ★", "加入收藏 ★"), lambda: self._toggle_favorite_path(path)),
             (tr("Add to playlist", "加入当前播放集"), lambda: self.playlist_add(item, auto_save=True)),
-            (tr("Open folder in file manager", "在文件管理器中打开目录"), lambda: self._open_path_folder(item["path"])),
+            (tr("Open folder in file manager", "在文件管理器中打开目录"), lambda: self._open_path_folder(path)),
         ]
         if wid:
             entries.extend([
                 (tr("Open Steam Workshop page ↗", "在 Steam 创意工坊中查看 ↗"), lambda: sw.open_in_steam(wid)),
                 (tr("Copy Workshop link", "复制创意工坊链接"), lambda: self._copy_text(f"https://steamcommunity.com/sharedfiles/filedetails/?id={wid}")),
-                (tr("Unsubscribe from Steam", "取消订阅 (Steam)"), lambda: (self.select(None, self.items[item["path"]]["list"]), self.on_unsubscribe_clicked())),
+                (tr("Unsubscribe from Steam", "取消订阅 (Steam)"), lambda: self._select_and_unsub(path)),
             ])
         for label_txt, cb in entries:
             mi = Gtk.MenuItem(label=label_txt)
@@ -1173,6 +912,18 @@ class WallpaperControls(Gtk.Box):
         menu.show_all()
         menu.popup_at_pointer(event)
         return True
+
+    def _select_and_apply(self, path: str, mode: str) -> None:
+        entry = self.items.get(path)
+        if entry is not None:
+            self.select(None, entry["list"])
+            self.apply(mode)
+
+    def _select_and_unsub(self, path: str) -> None:
+        entry = self.items.get(path)
+        if entry is not None:
+            self.select(None, entry["list"])
+            self.on_unsubscribe_clicked()
 
     def _copy_text(self, value: str) -> None:
         clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
@@ -1183,7 +934,16 @@ class WallpaperControls(Gtk.Box):
         p = Path(path)
         target = p if p.is_dir() else p.parent
         if target.exists() and shutil.which("xdg-open"):
-            subprocess.Popen(["xdg-open", str(target)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            try:
+                subprocess.Popen(
+                    ["xdg-open", str(target)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                self.notice.set_text(str(exc))
 
     # ------------------------------------------------------------------
     # Availability, Population & Selection
@@ -1196,13 +956,13 @@ class WallpaperControls(Gtk.Box):
             return str(wid or ""), ""
         return "", ""
 
-    def availability(self):
+    def availability(self) -> None:
         remote = self.selected_remote
         item = self.selected
         capabilities = self.catalog.get("backends", {})
 
         if remote is not None:
-            wid = remote["id"]
+            wid = remote.get("id", "")
             installed = bool(remote.get("installed") and remote.get("local_path"))
             downloading = bool(remote.get("downloading")) or (wid in self._pending_downloads and not installed)
             subscribed = bool(remote.get("subscribed")) or (wid in self._pending_downloads)
@@ -1224,13 +984,17 @@ class WallpaperControls(Gtk.Box):
             (self.unsub_btn.show if subscribed else self.unsub_btn.hide)()
             self.unsub_btn.set_sensitive(subscribed and not self.busy)
         else:
-            kind = item["type"] if item else ""
-            can_live = kind == "image" or (kind == "video" and capabilities.get("mpvpaper")) or (
-                kind in ("scene", "web") and capabilities.get("linux-wallpaperengine"))
-            self.live_button.set_label(tr("Play Web wallpaper", "播放网页壁纸") if kind == "web"
-                                       else tr("Apply wallpaper", "立即应用"))
+            kind = item.get("type", "") if item else ""
+            can_live = (
+                kind == "image"
+                or (kind == "video" and capabilities.get("mpvpaper"))
+                or (kind in ("scene", "web") and capabilities.get("linux-wallpaperengine"))
+            )
+            self.live_button.set_label(
+                tr("Play Web wallpaper", "播放网页壁纸") if kind == "web" else tr("Apply wallpaper", "立即应用")
+            )
             self.live_button.set_sensitive(bool(can_live) and not self.busy)
-            self.preview_button.set_sensitive(bool(item and (item["preview"] or kind in ("image", "video"))) and not self.busy)
+            self.preview_button.set_sensitive(bool(item and (item.get("preview") or kind in ("image", "video"))) and not self.busy)
             self.insp_fav_btn.set_sensitive(bool(item))
             self._style_fav_button(self.insp_fav_btn, bool(item and item["path"] in self.favorites))
             wid, _ = self._current_workshop_identity()
@@ -1255,20 +1019,18 @@ class WallpaperControls(Gtk.Box):
 
     def _sorted_items(self, items: list[dict]) -> list[dict]:
         if self.sort_mode == "newest":
-            key = lambda x: (int(x.get("mtime") or 0), x["title"].casefold())
-            return sorted(items, key=key, reverse=not self.sort_desc)
+            return sorted(items, key=lambda x: (int(x.get("mtime") or 0), x["title"].casefold()), reverse=not self.sort_desc)
         if self.sort_mode == "size":
-            key = lambda x: (int(x.get("size") or 0), x["title"].casefold())
-            return sorted(items, key=key, reverse=not self.sort_desc)
+            return sorted(items, key=lambda x: (int(x.get("size") or 0), x["title"].casefold()), reverse=not self.sort_desc)
         if self.sort_mode == "type":
-            key = lambda x: (x.get("type", ""), x["title"].casefold())
-            return sorted(items, key=key, reverse=self.sort_desc)
+            return sorted(items, key=lambda x: (x.get("type", ""), x["title"].casefold()), reverse=self.sort_desc)
         return sorted(items, key=lambda x: x["title"].casefold(), reverse=self.sort_desc)
 
     def _repopulate_items(self, raw_items: list[dict]) -> None:
         selected = self.selected["path"] if self.selected else None
         self.generation += 1
         self.thumbnail_queue.clear()
+        self.thumbnail_lru.clear()
         for child in self.list.get_children():
             self.list.remove(child)
             child.destroy()
@@ -1277,23 +1039,20 @@ class WallpaperControls(Gtk.Box):
             child.destroy()
         self.items.clear()
         for item in self._sorted_items(raw_items):
-            self.add_item(item)
+            self.add_item(item, _queue_thumbs=False)
         self.list.show_all()
         self.grid.show_all()
         self._update_active_badges()
         self.set_view(self.view_mode)
-        self._programmatic_select = True
-        try:
+        with guarded(self, "_programmatic_select"):
             if selected in self.items:
                 self.list.select_row(self.items[selected]["list"])
             elif self.selected:
                 self.select(self.list, None)
-        finally:
-            self._programmatic_select = False
         self.filter_changed()
         self.request_thumbnails()
 
-    def refresh(self):
+    def refresh(self) -> None:
         if not getattr(self, "_page_visible", False):
             self._folder_refresh_pending = True
             return
@@ -1302,39 +1061,29 @@ class WallpaperControls(Gtk.Box):
         self.busy = True
         self.availability()
         self.notice.set_text(tr("Scanning library…", "正在扫描壁纸库…"))
+
         def done(catalog):
             self.loaded, self.busy = True, False
             self.catalog = catalog
-            self.assets.set_text(catalog["assets"])
-            self.stage_buttons["installed"].set_label(tr(f"Installed ({len(catalog['items'])})", f"已安装 ({len(catalog['items'])})"))
-            self._repopulate_items(catalog["items"])
-            self.notice.set_text(tr(f"Ready · {len(catalog['items'])} wallpapers", f"就绪 · 共 {len(catalog['items'])} 张壁纸"))
+            self.assets.set_text(catalog.get("assets", ""))
+            items = catalog.get("items") or []
+            self.stage_buttons["installed"].set_label(tr(f"Installed ({len(items)})", f"已安装 ({len(items)})"))
+            self._repopulate_items(items)
+            self.notice.set_text(tr(f"Ready · {len(items)} wallpapers", f"就绪 · 共 {len(items)} 张壁纸"))
             self.availability()
             self.render_playlist()
             self.refresh_current()
+
         self.panel.work(backend.discover, done, self.failed)
         if not self.loaded:
             def preview(res):
-                if self.selected is None and self.selected_remote is None:
+                if widget_alive(self, self.panel) and self.selected is None and self.selected_remote is None:
                     kind, obj = res
                     (self.image.set_from_animation if kind == "anim" else self.image.set_from_pixbuf)(obj)
+
             self.panel.work(lambda: _load_preview_visual(backend.current_image(), PREVIEW_W, PREVIEW_H), preview, lambda _: None)
 
-    def add_item(self, item):
-        if item["path"] in self.items:
-            entry = self.items[item["path"]]
-            if entry["item"] == item:
-                return entry["list"]
-            del self.items[item["path"]]
-            self.thumbnail_queue = [queued for queued in self.thumbnail_queue if queued is not entry]
-            for mode in ("list", "grid"):
-                getattr(self, mode).remove(entry[mode])
-                entry[mode].destroy()
-        cw, ch = CARD_SIZES.get(self.card_size_key, CARD_SIZES["medium"])
-        tags_str = " ".join(item.get("tags") or [])
-        search_str = f"{item['title']} {item['type']} {tags_str} {item.get('workshop_id', '')}".casefold()
-
-        # List view row
+    def _build_list_row(self, item: dict, search_str: str, k_txt: str, k_cls: str) -> tuple[Gtk.ListBoxRow, Gtk.Image, Gtk.Label]:
         row = Gtk.ListBoxRow()
         row.item = item
         row.search_text = search_str
@@ -1345,7 +1094,6 @@ class WallpaperControls(Gtk.Box):
         list_image = pack(content, Gtk.Image())
         list_image.set_size_request(96, 54)
         pack(content, lbl, True)
-        k_txt, k_cls = _kind_badge(item["type"])
         list_badge = pack(content, Gtk.Label(label=k_txt))
         style(list_badge, "wp-badge")
         style(list_badge, k_cls)
@@ -1353,9 +1101,9 @@ class WallpaperControls(Gtk.Box):
         row.add(content)
         row.set_tooltip_text(item["title"])
         row.connect("button-press-event", lambda _w, ev, it=item: self._open_item_context_menu(it, ev) if ev.button == 3 else False)
-        self.list.add(row)
+        return row, list_image, lbl
 
-        # 1:1 Wallpaper Engine Full-Bleed Cover Tile with bottom overlay title & ★ favorite button
+    def _build_grid_tile(self, item: dict, search_str: str, k_txt: str, k_cls: str, cw: int, ch: int):
         child = Gtk.FlowBoxChild()
         child.item, child.search_text = item, search_str
         style(child, "wallpaper-tile")
@@ -1371,10 +1119,10 @@ class WallpaperControls(Gtk.Box):
         grid_image.set_size_request(cw, ch)
         overlay.add(grid_image)
 
-        # Top-left ★ favorite button
-        fav_btn = button("★" if item["path"] in self.favorites else "☆", lambda p=item["path"]: self._toggle_favorite_path(p))
+        path = item["path"]
+        fav_btn = button("★" if path in self.favorites else "☆", lambda p=path: self._toggle_favorite_path(p))
         style(fav_btn, "wp-fav-overlay")
-        if item["path"] in self.favorites:
+        if path in self.favorites:
             style(fav_btn, "favorited")
         fav_btn.set_halign(Gtk.Align.START)
         fav_btn.set_valign(Gtk.Align.START)
@@ -1382,7 +1130,6 @@ class WallpaperControls(Gtk.Box):
         fav_btn.set_margin_start(4)
         overlay.add_overlay(fav_btn)
 
-        # Top-right type badge
         badge = Gtk.Label(label=k_txt)
         style(badge, "wp-badge")
         style(badge, k_cls)
@@ -1392,14 +1139,13 @@ class WallpaperControls(Gtk.Box):
         badge.set_margin_end(4)
         overlay.add_overlay(badge)
 
-        # Bottom gradient title bar overlaid cleanly over the cover (1:1 Wallpaper Engine!)
         title_strip = Gtk.Box(spacing=4)
         style(title_strip, "wp-cover-titlebar")
         title_strip.set_halign(Gtk.Align.FILL)
         title_strip.set_valign(Gtk.Align.END)
         active_badge = Gtk.Label(label="●")
         style(active_badge, "wp-active-dot")
-        is_active = bool(self.active_path and item["path"] == self.active_path)
+        is_active = bool(self.active_path and path == self.active_path)
         active_badge.set_no_show_all(not is_active)
         if not is_active:
             active_badge.hide()
@@ -1413,21 +1159,42 @@ class WallpaperControls(Gtk.Box):
         ev_box.add(overlay)
         child.add(ev_box)
         child.set_tooltip_text(item["title"])
+        return child, grid_image, title, active_badge, fav_btn
+
+    def add_item(self, item: dict, *, _queue_thumbs: bool = True) -> Gtk.ListBoxRow:
+        path = item["path"]
+        if path in self.items:
+            entry = self.items[path]
+            if entry["item"] == item:
+                return entry["list"]
+            del self.items[path]
+            self.thumbnail_queue = deque(queued for queued in self.thumbnail_queue if queued is not entry)
+            for mode in ("list", "grid"):
+                getattr(self, mode).remove(entry[mode])
+                entry[mode].destroy()
+        cw, ch = CARD_SIZES.get(self.card_size_key, CARD_SIZES["medium"])
+        tags_str = " ".join(item.get("tags") or [])
+        search_str = f"{item['title']} {item['type']} {tags_str} {item.get('workshop_id', '')}".casefold()
+        k_txt, k_cls = _kind_badge(item["type"])
+
+        row, list_image, lbl = self._build_list_row(item, search_str, k_txt, k_cls)
+        self.list.add(row)
+        child, grid_image, title, active_badge, fav_btn = self._build_grid_tile(item, search_str, k_txt, k_cls, cw, ch)
         self.grid.add(child)
 
-        self.items[item["path"]] = dict(
+        self.items[path] = dict(
             item=item, list=row, grid=child, list_image=list_image,
             grid_image=grid_image, list_label=lbl, grid_label=title,
             active_badge=active_badge, fav_btn=fav_btn, loaded=False, queued=False, generating=False,
         )
-        self.request_thumbnails()
+        if _queue_thumbs:
+            self.request_thumbnails()
         return row
 
-    def select(self, _, row):
+    def select(self, _, row) -> None:
         if self.selecting:
             return
-        self.selecting = True
-        try:
+        with guarded(self, "selecting"):
             self.selected_remote = None
             entry = self.items.get(row.item["path"]) if row else None
             self.list.select_row(entry["list"] if entry else None)
@@ -1435,8 +1202,6 @@ class WallpaperControls(Gtk.Box):
                 self.grid.select_child(entry["grid"])
             else:
                 self.grid.unselect_all()
-        finally:
-            self.selecting = False
         self.serial += 1
         serial = self.serial
         self.selected = row.item if row else None
@@ -1456,11 +1221,15 @@ class WallpaperControls(Gtk.Box):
                  "scene": tr("Scene", "场景"), "web": tr("Web", "网页")}
         self.description.set_text(item["title"])
         wid = item.get("workshop_id") or sw.workshop_id_from_path(item["path"])
-        meta = [kinds.get(item["type"], tr("Static", "静态"))]
+        meta = [kinds.get(item.get("type"), tr("Static", "静态"))]
         if item.get("size"):
             meta.append(sw.format_size(item["size"]))
         if getattr(self, "preferences", None):
-            r_info = wallpaper_options.rating_info({"ratings": self.preferences.ratings, "rating_filter": self.preferences.filters}, item["path"], item=item)
+            r_info = wallpaper_options.rating_info(
+                {"ratings": self.preferences.ratings, "rating_filter": self.preferences.filters},
+                item["path"],
+                item=item,
+            )
             r_map = {"everyone": "Everyone", "questionable": "PG-13", "mature": "Mature", "unrated": tr("Unrated", "未分级")}
             meta.append(r_map.get(r_info.get("rating"), ""))
         if wid:
@@ -1490,13 +1259,14 @@ class WallpaperControls(Gtk.Box):
         self.selected = None
         self.selected_remote = item
         self.image.clear()
-        self.description.set_text(item.get("title") or item["id"])
+        wid = item.get("id", "")
+        self.description.set_text(item.get("title") or wid)
         meta_parts = [item.get("type", "").upper()]
         if item.get("subscriptions"):
             meta_parts.append(f"★ {item['subscriptions']:,}")
         if item.get("file_size"):
             meta_parts.append(sw.format_size(item["file_size"]))
-        meta_parts.append(f"#{item['id']}")
+        meta_parts.append(f"#{wid}")
         self.inspector_meta.set_text(" · ".join(p for p in meta_parts if p))
         local_path = item.get("local_path") or ""
         if item.get("installed") and local_path and local_path in self.items:
@@ -1508,7 +1278,7 @@ class WallpaperControls(Gtk.Box):
         self.availability()
 
         if self.inspector_stack.get_visible_child_name() == "comments":
-            self.comments_panel.load(item["id"], item.get("creator", ""), reset=True)
+            self.comments_panel.load(wid, item.get("creator", ""), reset=True)
         else:
             self.comments_panel.wid = ""
 
@@ -1517,10 +1287,12 @@ class WallpaperControls(Gtk.Box):
             def fetch():
                 cached = sw.download_preview_image(url)
                 return _load_preview_visual(cached, PREVIEW_W, PREVIEW_H) if cached else None
+
             def done(res):
-                if serial == self.serial and res is not None:
+                if serial == self.serial and res is not None and widget_alive(self, self.panel):
                     kind, obj = res
                     (self.image.set_from_animation if kind == "anim" else self.image.set_from_pixbuf)(obj)
+
             self.panel.work(fetch, done, lambda _e: None)
 
     def activate_remote_item(self, item: dict) -> None:
@@ -1528,222 +1300,14 @@ class WallpaperControls(Gtk.Box):
         if item.get("installed") and item.get("local_path"):
             self.on_primary_action()
 
-    def _load_selected_preview(self, item, serial):
+    def _load_selected_preview(self, item: dict, serial: int) -> None:
         def done(res):
-            if self.serial == serial:
+            if self.serial == serial and widget_alive(self, self.panel):
                 kind, obj = res
                 (self.image.set_from_animation if kind == "anim" else self.image.set_from_pixbuf)(obj)
+
         def failed(_):
-            if self.serial == serial:
+            if self.serial == serial and widget_alive(self, self.panel):
                 self.image.set_from_icon_name("image-missing-symbolic", Gtk.IconSize.DIALOG)
+
         self.panel.work(lambda: _load_preview_visual(backend.preview_image(item), PREVIEW_W, PREVIEW_H), done, failed)
-
-    # ------------------------------------------------------------------
-    # Actions: Apply, Subscribe, Unsubscribe, Download Monitor & Audio
-    # ------------------------------------------------------------------
-    def on_primary_action(self) -> None:
-        if self.selected_remote is not None:
-            remote = self.selected_remote
-            if remote.get("installed") and remote.get("local_path"):
-                self._apply_local_path(remote["local_path"])
-            else:
-                self._subscribe_remote(remote)
-            return
-        self.apply("live")
-
-    def _apply_local_path(self, path: str) -> None:
-        if self.busy:
-            return
-        assets = self.assets.get_text().strip()
-        self.busy = True
-        self.availability()
-        self.notice.set_text(tr("Applying wallpaper…", "正在应用壁纸…"))
-        def done(result):
-            self.busy = False
-            self.availability()
-            self.notice.set_text("\n".join(result["warnings"]) or tr("Wallpaper applied!", "壁纸已切换生效！"))
-            self.panel.get_application().reload_theme()
-            self.refresh_current()
-        self.panel.work(lambda: backend.activate(path, "live", assets=assets), done, self.failed, commit=True)
-
-    def _subscribe_remote(self, remote: dict) -> None:
-        if not sw.load_session()["authenticated"]:
-            self.prompt_steam_login(after=lambda: self._subscribe_remote(remote))
-            return
-        wid = remote["id"]
-        self.busy = True
-        self.availability()
-        self.notice.set_text(tr(f"Subscribing #{wid}…", f"正在订阅 #{wid}…"))
-        def done(_res):
-            self.busy = False
-            remote["subscribed"] = True
-            remote["downloading"] = True
-            self._pending_downloads.add(wid)
-            self.workshop_browser.sync_local_statuses(sw.local_workshop_state())
-            self.availability()
-            self._ensure_download_watcher()
-            self.notice.set_text(tr("Subscribed! Steam is downloading…", "已订阅！Steam 后台下载中，完成后自动入库…"))
-        def failed(err):
-            self.busy = False
-            self.availability()
-            if isinstance(err, sw.SteamAuthRequiredError):
-                self.prompt_steam_login(after=lambda: self._subscribe_remote(remote))
-                return
-            self.notice.set_text(tr("Subscribe failed: ", "订阅失败：") + str(err))
-        self.panel.work(lambda: sw.subscribe_item(wid), done, failed)
-
-    def on_unsubscribe_clicked(self) -> None:
-        wid, _ = self._current_workshop_identity()
-        if not wid or self.busy:
-            return
-        if not sw.load_session()["authenticated"]:
-            self.prompt_steam_login(after=self.on_unsubscribe_clicked)
-            return
-        if not self.preferences.confirm(tr(f"Unsubscribe Steam Workshop item #{wid}?", f"确定取消订阅创意工坊壁纸 #{wid}？")):
-            return
-        self.busy = True
-        self.availability()
-        def done(_res):
-            self.busy = False
-            self._pending_downloads.discard(wid)
-            if self.selected_remote and self.selected_remote["id"] == wid:
-                self.selected_remote["subscribed"] = False
-                self.selected_remote["downloading"] = False
-            self.workshop_browser.sync_local_statuses(sw.local_workshop_state())
-            self.availability()
-            self.notice.set_text(tr("Unsubscribed!", "已取消订阅，Steam 将自动同步清理。"))
-            if self.stage_mode == "installed":
-                def _delayed_refresh():
-                    if self.get_parent() is not None and getattr(self, "_page_visible", False):
-                        self.refresh()
-                    return False
-                GLib.timeout_add(2000, _delayed_refresh)
-        def failed(err):
-            self.busy = False
-            self.availability()
-            if isinstance(err, sw.SteamAuthRequiredError):
-                self.prompt_steam_login(after=self.on_unsubscribe_clicked)
-                return
-            self.notice.set_text(tr("Unsubscribe failed: ", "取消订阅失败：") + str(err))
-        self.panel.work(lambda: sw.unsubscribe_item(wid), done, failed)
-
-    def _ensure_download_watcher(self) -> None:
-        if self._download_watch_source is not None:
-            return
-        def tick():
-            if not self._pending_downloads or not self._page_visible:
-                self._download_watch_source = None
-                return False
-            def done(state):
-                self.workshop_browser.sync_local_statuses(state)
-                finished = [wid for wid in list(self._pending_downloads)
-                            if state["installed"].get(wid, {}).get("path")]
-                for wid in finished:
-                    self._pending_downloads.discard(wid)
-                    if self.selected_remote and self.selected_remote["id"] == wid:
-                        self.selected_remote["installed"] = True
-                        self.selected_remote["downloading"] = False
-                        self.selected_remote["local_path"] = state["installed"][wid]["path"]
-                if finished:
-                    self.availability()
-                    self.notice.set_text(tr(f"{len(finished)} new wallpaper(s) ready!", f"已有 {len(finished)} 张新壁纸下载完成！"))
-                    self.refresh()
-            self.panel.work(sw.local_workshop_state, done, lambda _e: None)
-            return True
-        self._download_watch_source = GLib.timeout_add(2500, tick)
-
-    def on_open_folder(self) -> None:
-        if self.selected is not None:
-            self._open_path_folder(self.selected["path"])
-        elif self.selected_remote and self.selected_remote.get("local_path"):
-            self._open_path_folder(self.selected_remote["local_path"])
-
-    def on_open_workshop_page(self) -> None:
-        wid, _ = self._current_workshop_identity()
-        sw.open_in_steam(wid or None)
-
-    def failed(self, error):
-        self.busy = False
-        self.availability()
-        self.notice.set_text(str(error))
-
-    def _schedule_audio_save(self) -> None:
-        if self._audio_timer is not None:
-            GLib.source_remove(self._audio_timer)
-        self._audio_timer = GLib.timeout_add(220, self._flush_audio_save)
-
-    def _flush_audio_save(self) -> bool:
-        self._audio_timer = None
-        if not self.busy:
-            self.save_audio()
-        return False
-
-    def save_audio(self):
-        if self.busy:
-            return
-        audio = {"muted": self.audio_mute.get_active(), "volume": round(self.audio_volume.get_value())}
-        self.busy = True
-        self.availability()
-        def done(result):
-            self.busy = False
-            self.availability()
-            msg = tr("Volume synced live.", "音量已实时同步。") if result["available"] else tr("Audio unavailable.", "音频不可用。")
-            self.audio_notice.set_text(msg)
-            self.notice.set_text(msg)
-        self.panel.work(lambda: backend.set_audio(audio), done, self.failed, commit=True)
-
-    def choose(self, folder):
-        if self.busy:
-            return
-        dialog = Gtk.FileChooserDialog(
-            title=tr("Choose wallpaper folder" if folder else "Open wallpaper", "选择壁纸目录" if folder else "打开本地壁纸"),
-            transient_for=self.panel,
-            action=Gtk.FileChooserAction.SELECT_FOLDER if folder else Gtk.FileChooserAction.OPEN,
-        )
-        dialog.add_buttons(tr("Cancel", "取消"), Gtk.ResponseType.CANCEL, tr("Select", "选择"), Gtk.ResponseType.OK)
-        dialog.set_local_only(True)
-        if not folder:
-            file_filter = Gtk.FileFilter()
-            file_filter.set_name(tr("Images, videos or project.json", "图片、视频或 project.json"))
-            for suffix in sorted(backend.IMAGES | backend.VIDEOS):
-                file_filter.add_pattern("*" + suffix)
-                file_filter.add_pattern("*" + suffix.upper())
-            file_filter.add_pattern("project.json")
-            dialog.add_filter(file_filter)
-        response = dialog.run()
-        path = dialog.get_filename()
-        dialog.destroy()
-        if response != Gtk.ResponseType.OK or not path:
-            return
-        if folder:
-            self.busy = True
-            self.panel.work(lambda: backend.add_root(path), lambda _: self.folder_added(), self.failed, commit=True)
-        else:
-            def done(item):
-                row = self.add_item(item)
-                self.set_stage("installed")
-                self.search.set_text("")
-                self.list.show_all()
-                self.grid.show_all()
-                self.list.select_row(row)
-            self.panel.work(lambda: backend.describe(path), done, self.failed)
-
-    def folder_added(self):
-        self.busy = False
-        self.settings_view.refresh_folders()
-        self.refresh()
-
-    def apply(self, mode="live"):
-        if not self.selected or self.busy:
-            return
-        path, assets = self.selected["path"], self.assets.get_text().strip()
-        self.busy = True
-        self.availability()
-        self.notice.set_text(tr("Applying wallpaper…", "正在应用壁纸…"))
-        def done(result):
-            self.busy = False
-            self.availability()
-            self.notice.set_text("\n".join(result["warnings"]) or tr("Wallpaper applied!", "壁纸已切换生效！"))
-            self.panel.get_application().reload_theme()
-            self.refresh_current()
-        self.panel.work(lambda: backend.activate(path, mode, assets=assets), done, self.failed, commit=True)

@@ -16,12 +16,18 @@ from __future__ import annotations
 import grp
 import os
 import pwd
-import subprocess
 
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
 
+from _panel_runtime import (
+    AsyncGate,
+    clear_container,
+    copy_to_clipboard,
+    set_widgets_sensitive,
+    widget_alive,
+)
 import capability_registry
 import config_files_backend as cfg_backend
 import config_structured
@@ -77,6 +83,9 @@ class GamingPage(Gtk.Box):
         self.controls: dict[str, object] = {}
         self._gm_orig_text = ""
         self._games_kdl_text = ""
+        self._gate = AsyncGate()
+        self._diag_gate = AsyncGate()
+        self.connect("destroy", lambda *_: self.suspend())
         wide = getattr(panel, "panel_width", 1200) >= 1020
 
         self.dep_strip = None
@@ -107,16 +116,12 @@ class GamingPage(Gtk.Box):
         self._installed_pkgs = None
         self._populate_tabs()
 
+    def suspend(self):
+        self._gate.invalidate()
+        self._diag_gate.invalidate()
+
     def _copy_text(self, text: str, label: str):
-        self.panel.work(
-            lambda: subprocess.run(
-                ["wl-copy"], input=text, text=True,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=True,
-            ),
-            lambda _: self.panel.feedback(tr("Copied: ", "已复制：") + label),
-            lambda err: self.panel.feedback(str(err), True),
-            commit=True,
-        )
+        copy_to_clipboard(self.panel, text, tr("Copied: ", "已复制：") + label)
 
     def _build_overlay(self, wide: bool) -> Gtk.Box:
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -224,7 +229,6 @@ class GamingPage(Gtk.Box):
 
         self.gm_desiredgov = Gtk.ComboBoxText()
         self.gm_defaultgov = Gtk.ComboBoxText()
-        self._populate_gamemode_governors()
         pack(gm_card, setting_row(tr("Game governor (desiredgov)", "游戏调频器（desiredgov）"), self.gm_desiredgov))
         pack(gm_card, setting_row(tr("Default governor (defaultgov)", "默认调频器（defaultgov）"), self.gm_defaultgov))
 
@@ -245,37 +249,54 @@ class GamingPage(Gtk.Box):
         self._load_gamemode_structured()
         return page
 
-    def _populate_gamemode_governors(self, extra_selected: tuple[str, ...] = ()) -> list[str]:
-        avail = config_structured.available_cpu_governors()
+    def _populate_gamemode_governors(
+        self,
+        extra_selected: tuple[str, ...] = (),
+        *,
+        avail: list[str] | None = None,
+    ) -> list[str]:
+        govs = list(config_structured.available_cpu_governors() if avail is None else avail)
+        if not govs:
+            govs = ["powersave"]
         for combo in (self.gm_desiredgov, self.gm_defaultgov):
             combo.remove_all()
-            for gov in avail:
+            for gov in govs:
                 combo.append(gov, gov)
             for item in extra_selected:
-                if item and item not in avail:
+                if item and item not in govs:
                     combo.append(item, f"{item} ({tr('unavailable', '本机不可用')})")
-        default_pick = "powersave" if "powersave" in avail else avail[0]
+        default_pick = "powersave" if "powersave" in govs else govs[0]
         self.gm_desiredgov.set_active_id(default_pick)
         self.gm_defaultgov.set_active_id(default_pick)
-        return avail
+        return govs
 
-    def _load_gamemode_structured(self):
+    @staticmethod
+    def _read_gamemode_data() -> dict:
         raw = cfg_backend.read_config("desk.gamemode").get("content", "")
-        self._gm_orig_text = raw
         parsed = config_structured.gamemode_parse(raw)
-        self._populate_gamemode_governors((parsed["desiredgov"], parsed["defaultgov"]))
-        self.gm_renice.set_value(int(parsed["renice"]))
-        self.gm_ioprio.set_value(int(parsed["ioprio"]))
-        self.gm_softrealtime.set_active_id(parsed["softrealtime"])
-        self.gm_desiredgov.set_active_id(parsed["desiredgov"])
-        self.gm_defaultgov.set_active_id(parsed["defaultgov"])
-        for ch in self.gm_hooks_box.get_children():
-            ch.destroy()
-
+        avail = list(config_structured.available_cpu_governors() or ())
         grp_info = probe_gamemode_group()
-        if grp_info["active_in_session"]:
+        return {"raw": raw, "parsed": parsed, "avail": avail, "grp_info": grp_info}
+
+    def _render_gamemode_data(self, payload: dict):
+        raw = str(payload.get("raw") or "")
+        parsed = payload.get("parsed") or {}
+        avail = payload.get("avail")
+        grp_info = payload.get("grp_info") or probe_gamemode_group()
+        self._gm_orig_text = raw
+        desired = str(parsed.get("desiredgov") or "powersave")
+        default = str(parsed.get("defaultgov") or "powersave")
+        self._populate_gamemode_governors((desired, default), avail=avail)
+        self.gm_renice.set_value(int(parsed.get("renice", 10)))
+        self.gm_ioprio.set_value(int(parsed.get("ioprio", 0)))
+        self.gm_softrealtime.set_active_id(str(parsed.get("softrealtime") or "off"))
+        self.gm_desiredgov.set_active_id(desired)
+        self.gm_defaultgov.set_active_id(default)
+        clear_container(self.gm_hooks_box)
+
+        if grp_info.get("active_in_session"):
             grp_badge = status_badge(tr("In gamemode group", "已加入 gamemode 组"), "ok")
-        elif grp_info["in_group"]:
+        elif grp_info.get("in_group"):
             grp_badge = status_badge(tr("In group (re-login to activate)", "已加入（重新登录生效）"), "warn")
         else:
             grp_badge = status_badge(tr("Not in gamemode group", "未加入 gamemode 组"), "warn")
@@ -283,15 +304,15 @@ class GamingPage(Gtk.Box):
             wrap_label(tr("User gamemode group membership", "当前用户 gamemode 组权限"), "control-label"),
             grp_badge,
         ))
-        if not grp_info["in_group"]:
-            add_cmd = f"sudo usermod -aG gamemode {grp_info['user']}"
+        if not grp_info.get("in_group"):
+            add_cmd = f"sudo usermod -aG gamemode {grp_info.get('user', '')}"
             pack(self.gm_hooks_box, wrap_label(
                 tr("Add your user to enable renice/ioprio: {cmd} (then re-login).",
                    "加入该组后方可启用 renice 与 ioprio：{cmd}（执行后重新登录）。").format(cmd=add_cmd),
                 "hint",
             ))
 
-        managed = parsed.get("custom_managed_by_selandia", False)
+        managed = bool(parsed.get("custom_managed_by_selandia", False))
         badge = status_badge(
             tr("Managed by Selandia", "由 Selandia 托管") if managed else tr("Custom hooks", "自定义钩子"),
             "ok" if managed else "info",
@@ -305,6 +326,9 @@ class GamingPage(Gtk.Box):
         if parsed.get("custom_end"):
             pack(self.gm_hooks_box, wrap_label(f"end={parsed['custom_end']}", "hint"))
         self.gm_hooks_box.show_all()
+
+    def _load_gamemode_structured(self):
+        self._render_gamemode_data(self._read_gamemode_data())
 
     def _save_gamemode_structured(self):
         data = {
@@ -333,9 +357,9 @@ class GamingPage(Gtk.Box):
         )
         self.diag_rows = pack(diag_card, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
         diag_btns = pack(diag_card, Gtk.Box(spacing=8))
-        diag_ref = style(Gtk.Button(label=tr("Refresh", "重新检测")), "small-button")
-        diag_ref.connect("clicked", lambda _: self._load_runtime_diagnostics())
-        pack(diag_btns, diag_ref)
+        self.diag_ref_btn = style(Gtk.Button(label=tr("Refresh", "重新检测")), "small-button")
+        self.diag_ref_btn.connect("clicked", lambda _: self._refresh_diagnostics_async())
+        pack(diag_btns, self.diag_ref_btn)
         self.clean_global_btn = style(Gtk.Button(label=tr("Clean legacy global overrides", "清理旧版全局覆盖项")), "small-button")
         self.clean_global_btn.connect("clicked", lambda _: self._clean_legacy_globals())
         pack(diag_btns, self.clean_global_btn)
@@ -400,102 +424,162 @@ class GamingPage(Gtk.Box):
         self._load_game_rules()
         return page
 
-    def _load_runtime_diagnostics(self):
-        diag = gaming_backend.read_runtime_diagnostics(installed_pkgs=self._installed_pkgs)
-        for ch in self.diag_rows.get_children():
-            ch.destroy()
-        hyg = diag["hygiene"]
+    def _render_runtime_diagnostics(self, diag: dict):
+        clear_container(self.diag_rows)
+        hyg = diag.get("hygiene") or {}
+        clean = bool(hyg.get("clean", True))
+        stale_n = len(hyg.get("stale_files") or ()) + len(hyg.get("polluted_vars") or ()) + int(bool(hyg.get("mangohud_timing_override")))
+        ntsync = bool(diag.get("ntsync_ready"))
+        vk_icds = bool(diag.get("vulkan_icds"))
+        lib32_vk = bool(diag.get("lib32_vulkan"))
+        gs_ready = bool(diag.get("gamescope_ready"))
+        gs_wsi = bool(diag.get("gamescope_wsi"))
+        gm_ready = bool(diag.get("gamemode_ready"))
+        lib32_gm = bool(diag.get("lib32_gamemode"))
+        mangoapp = bool(diag.get("mangoapp_ready"))
         rows = (
             (
                 tr("Kernel NTSync (/dev/ntsync)", "内核 NTSync（/dev/ntsync）"),
-                (tr("Ready", "就绪") + f" · {diag['kernel_release']}") if diag["ntsync_ready"] else tr("Unavailable", "不可用"),
-                "ok" if diag["ntsync_ready"] else "warn",
+                (tr("Ready", "就绪") + f" · {diag.get('kernel_release', '')}") if ntsync else tr("Unavailable", "不可用"),
+                "ok" if ntsync else "warn",
             ),
             (
                 tr("Vulkan ICD & 32-bit Multilib", "Vulkan 驱动与 32 位 Multilib"),
-                tr("64 + 32-bit ready", "64/32 位齐全") if (diag["vulkan_icds"] and diag["lib32_vulkan"]) else (
-                    tr("64-bit only", "仅 64 位") if diag["vulkan_icds"] else tr("Missing", "缺失")
+                tr("64 + 32-bit ready", "64/32 位齐全") if (vk_icds and lib32_vk) else (
+                    tr("64-bit only", "仅 64 位") if vk_icds else tr("Missing", "缺失")
                 ),
-                "ok" if (diag["vulkan_icds"] and diag["lib32_vulkan"]) else "warn",
+                "ok" if (vk_icds and lib32_vk) else "warn",
             ),
             (
                 tr("Gamescope & WSI Layer", "Gamescope 与 WSI 图层"),
-                tr("Ready", "就绪") if (diag["gamescope_ready"] and diag["gamescope_wsi"]) else tr("Not installed", "未安装"),
-                "ok" if (diag["gamescope_ready"] and diag["gamescope_wsi"]) else "info",
+                tr("Ready", "就绪") if (gs_ready and gs_wsi) else tr("Not installed", "未安装"),
+                "ok" if (gs_ready and gs_wsi) else "info",
             ),
             (
                 tr("GameMode (64/32-bit) & MangoApp", "GameMode 与 MangoApp"),
                 " · ".join([
-                    "GameMode" if diag["gamemode_ready"] else "No GameMode",
-                    "lib32" if diag["lib32_gamemode"] else "no-lib32",
-                    "mangoapp" if diag["mangoapp_ready"] else "no-mangoapp",
+                    "GameMode" if gm_ready else "No GameMode",
+                    "lib32" if lib32_gm else "no-lib32",
+                    "mangoapp" if mangoapp else "no-mangoapp",
                 ]),
-                "ok" if (diag["gamemode_ready"] and diag["lib32_gamemode"]) else "info",
+                "ok" if (gm_ready and lib32_gm) else "info",
             ),
             (
                 tr("Global Session Isolation", "全局会话环境洁净度"),
-                tr("Clean (no conflicting global overrides)", "洁净（无冲突全局覆盖）") if hyg["clean"] else tr(
-                    f"Legacy overrides found ({len(hyg['stale_files']) + len(hyg['polluted_vars']) + int(hyg['mangohud_timing_override'])})",
-                    f"检测到旧版全局覆盖（{len(hyg['stale_files']) + len(hyg['polluted_vars']) + int(hyg['mangohud_timing_override'])} 项）",
+                tr("Clean (no conflicting global overrides)", "洁净（无冲突全局覆盖）") if clean else tr(
+                    f"Legacy overrides found ({stale_n})",
+                    f"检测到旧版全局覆盖（{stale_n} 项）",
                 ),
-                "ok" if hyg["clean"] else "warn",
+                "ok" if clean else "warn",
             ),
         )
         for title, badge_txt, kind in rows:
             pack(self.diag_rows, data_row(wrap_label(title, "control-label"), status_badge(badge_txt, kind)))
-        self.clean_global_btn.set_sensitive(not hyg["clean"])
+        self.clean_global_btn.set_sensitive(not clean)
         self.diag_rows.show_all()
 
-    def _clean_legacy_globals(self):
-        def op():
-            return gaming_backend.clean_legacy_global_overrides()
+    def _load_runtime_diagnostics(self):
+        diag = gaming_backend.read_runtime_diagnostics(installed_pkgs=self._installed_pkgs)
+        self._render_runtime_diagnostics(diag if isinstance(diag, dict) else {})
 
-        def done(res):
-            n = len(res["removed_files"]) + len(res["unset_vars"]) + int(res["stripped_mangohud_timing"])
+    def _refresh_diagnostics_async(self):
+        token = self._diag_gate.next()
+        pkgs = self._installed_pkgs
+        ref_btn = getattr(self, "diag_ref_btn", None)
+        set_widgets_sensitive((ref_btn,), False)
+
+        def _done(diag):
+            if not self._diag_gate.is_current(token) or not widget_alive(self, self.panel):
+                return
+            set_widgets_sensitive((ref_btn,), True)
+            self._render_runtime_diagnostics(diag if isinstance(diag, dict) else {})
+
+        def _failed(err):
+            if not self._diag_gate.is_current(token) or not widget_alive(self, self.panel):
+                return
+            set_widgets_sensitive((ref_btn,), True)
+            self.panel.feedback(str(err), True)
+
+        self.panel.work(lambda: gaming_backend.read_runtime_diagnostics(installed_pkgs=pkgs), _done, _failed)
+
+    def _clean_legacy_globals(self):
+        set_widgets_sensitive((self.clean_global_btn,), False)
+        pkgs = self._installed_pkgs
+
+        def op():
+            res = gaming_backend.clean_legacy_global_overrides()
+            diag = gaming_backend.read_runtime_diagnostics(installed_pkgs=pkgs)
+            return res, diag
+
+        def done(payload):
+            if isinstance(payload, tuple) and len(payload) == 2:
+                res, diag = payload
+            else:
+                res, diag = payload, None
+            n = (
+                len(res.get("removed_files") or ())
+                + len(res.get("unset_vars") or ())
+                + int(bool(res.get("stripped_mangohud_timing")))
+            )
             self.panel.feedback(
                 tr(f"Cleaned {n} legacy global gaming override(s)", f"已清理 {n} 项旧版全局游戏覆盖配置")
                 if n else tr("Global environment is already clean", "全局游戏环境已保持洁净")
             )
-            self._load_runtime_diagnostics()
+            if isinstance(diag, dict):
+                self._render_runtime_diagnostics(diag)
+            else:
+                self._refresh_diagnostics_async()
 
-        self.panel.work(op, done, lambda err: self.panel.feedback(str(err), True), commit=True)
+        def failed(err):
+            set_widgets_sensitive((self.clean_global_btn,), True)
+            self.panel.feedback(str(err), True)
 
-    def _load_game_rules(self):
+        self.panel.work(op, done, failed, commit=True)
+
+    @staticmethod
+    def _read_game_rules_data() -> tuple[str, list[dict]]:
         raw = cfg_backend.read_config("niri.games").get("content", "")
+        return raw, config_structured.games_rules_parse(raw)
+
+    def _render_game_rules(self, raw: str, rules: list[dict]):
         self._games_kdl_text = raw
-        rules = config_structured.games_rules_parse(raw)
-        for ch in self.game_rules_list.get_children():
-            ch.destroy()
+        clear_container(self.game_rules_list)
         for rule in rules:
             idx = rule["index"]
             match_desc = " | ".join(
-                " ".join(f"{k}={v}" for k, v in m.items()) for m in rule["matches"]
+                " ".join(f"{k}={v}" for k, v in m.items()) for m in (rule.get("matches") or [])
             ) or tr("Unconditional rule", "通用规则")
-            title_txt = rule["comment"] or f"Rule #{idx + 1}"
+            title_txt = rule.get("comment") or f"Rule #{idx + 1}"
             left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
             pack(left, wrap_label(f"#{idx + 1} · {title_txt}", "control-label"))
             pack(left, wrap_label(match_desc, "hint"))
 
             chips = Gtk.Box(spacing=4)
-            if rule["open_fullscreen"]:
+            if rule.get("open_fullscreen"):
                 pack(chips, status_badge(tr("FS", "全屏"), "info"))
-            if rule["open_floating"]:
+            if rule.get("open_floating"):
                 pack(chips, status_badge(tr("FLOAT", "浮动"), "warn"))
+            vrr_on = bool(rule.get("variable_refresh_rate"))
             vrr_sw = Gtk.Switch()
-            vrr_sw.set_active(bool(rule["variable_refresh_rate"]))
+            vrr_sw.set_active(vrr_on)
+            vrr_sw.set_state(vrr_on)
             vrr_sw.set_valign(Gtk.Align.CENTER)
             vrr_sw.set_tooltip_text(tr("Toggle variable-refresh-rate for this rule", "切换该规则的 VRR 开关"))
-            vrr_sw.connect("state-set", lambda _w, flag, i=idx: (self._toggle_rule_vrr(i, bool(flag)), False)[1])
+            vrr_sw.connect("state-set", lambda _w, flag, i=idx: (self._toggle_rule_vrr(i, bool(flag)), True)[1])
             pack(chips, wrap_label("VRR", "hint"))
             pack(chips, vrr_sw)
             pack(self.game_rules_list, data_row(left, chips))
         self.game_rules_list.show_all()
 
+    def _load_game_rules(self):
+        raw, rules = self._read_game_rules_data()
+        self._render_game_rules(raw, rules)
+
     def _toggle_rule_vrr(self, rule_index: int, enabled: bool):
         try:
             rendered = config_structured.games_rules_set_vrr(self._games_kdl_text, rule_index, enabled)
             panel_configs.open_config(self.panel, "niri.games", show_diff=True, proposed_text=rendered)
-        except Exception as err:
+        except (ValueError, IndexError, KeyError, OSError, RuntimeError, TypeError) as err:
             self.panel.feedback(str(err), True)
 
     def _add_game_rule(self):
@@ -513,7 +597,7 @@ class GamingPage(Gtk.Box):
                 variable_refresh_rate=self.rule_vrr_chk.get_active(),
             )
             panel_configs.open_config(self.panel, "niri.games", show_diff=True, proposed_text=rendered)
-        except Exception as err:
+        except (ValueError, IndexError, KeyError, OSError, RuntimeError, TypeError) as err:
             self.panel.feedback(str(err), True)
 
     def _build_waydroid(self, wide: bool) -> Gtk.Box:
@@ -558,6 +642,26 @@ class GamingPage(Gtk.Box):
         self.subtabs.cycle(delta)
 
     def refresh(self):
-        self._load_gamemode_structured()
-        self._load_runtime_diagnostics()
-        self._load_game_rules()
+        token = self._gate.next()
+        pkgs = self._installed_pkgs
+
+        def _read_all():
+            gm = self._read_gamemode_data()
+            diag = gaming_backend.read_runtime_diagnostics(installed_pkgs=pkgs)
+            rules_raw, rules = self._read_game_rules_data()
+            return gm, diag, rules_raw, rules
+
+        def _done(payload):
+            if not self._gate.is_current(token) or not widget_alive(self, self.panel):
+                return
+            gm, diag, rules_raw, rules = payload
+            self._render_gamemode_data(gm)
+            self._render_runtime_diagnostics(diag if isinstance(diag, dict) else {})
+            self._render_game_rules(rules_raw, rules)
+
+        def _failed(err):
+            if not self._gate.is_current(token) or not widget_alive(self, self.panel):
+                return
+            self.panel.feedback(str(err), True)
+
+        self.panel.work(_read_all, _done, _failed)

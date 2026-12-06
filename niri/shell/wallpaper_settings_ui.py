@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import subprocess
 
@@ -10,12 +11,23 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Pango
 
+from _panel_runtime import (
+    AsyncGate,
+    clear_container,
+    guarded,
+    reload_app_theme,
+    set_widgets_sensitive,
+    transient_window,
+    widget_alive,
+)
 from control_widgets import pack, style
 from i18n import tr
 import steam_workshop as sw
 from system_controls import button, text
 import wallpaper as backend
 import wallpaper_options
+
+_LOG = logging.getLogger(__name__)
 
 
 class WallpaperSettingsView(Gtk.Box):
@@ -173,24 +185,45 @@ class WallpaperSettingsView(Gtk.Box):
         style(card, "card")
         pack(card, text(tr("GENERAL & DESKTOP INTEGRATION", "常规与 Niri 桌面联动"), "section-title"))
 
-        # Autostart systemd unit
+        # Autostart systemd unit (probed asynchronously to keep UI startup non-blocking)
         self.autostart_sw = Gtk.Switch()
-        try:
-            res = subprocess.run(["systemctl", "--user", "is-enabled", "selandia-niri@wallpaper.service"],
-                                 capture_output=True, text=True, timeout=2)
-            self.autostart_sw.set_active(res.returncode == 0)
-        except OSError:
-            self.autostart_sw.set_active(True)
+        self.autostart_sw.set_active(True)
+        self.autostart_sw.set_state(True)
+        self.autostart_sw.set_sensitive(False)
         self.autostart_sw.connect("state-set", self._toggle_autostart)
         self._row(card, tr("Start automatically with Niri", "随 Niri 会话开机自动启动壁纸引擎"), self.autostart_sw)
+
+        def _probe_autostart() -> bool:
+            if not shutil.which("systemctl"):
+                return True
+            try:
+                res = subprocess.run(
+                    ["systemctl", "--user", "is-enabled", "selandia-niri@wallpaper.service"],
+                    capture_output=True, text=True, timeout=2,
+                )
+                return res.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                return True
+
+        def _apply_autostart(enabled: bool) -> None:
+            if not widget_alive(self.autostart_sw, self.owner.panel):
+                return
+            with guarded(self, "_guard"):
+                self.autostart_sw.set_active(bool(enabled))
+                self.autostart_sw.set_state(bool(enabled))
+            self.autostart_sw.set_sensitive(True)
+
+        self.owner.panel.work(_probe_autostart, _apply_autostart, lambda _e: set_widgets_sensitive((self.autostart_sw,), True))
 
         # Theme color sync (Linux equivalent of Windows accent color sync!)
         self.theme_sync_sw = Gtk.Switch()
         try:
             import appearance
-            self.theme_sync_sw.set_active(bool(appearance.load_settings().get("wallpaper_colors", False)))
-        except Exception:
-            pass
+            wp_sync = bool(appearance.load_settings().get("wallpaper_colors", False))
+            self.theme_sync_sw.set_active(wp_sync)
+            self.theme_sync_sw.set_state(wp_sync)
+        except (ImportError, OSError, ValueError) as exc:
+            _LOG.debug("Could not read appearance wallpaper_colors flag: %s", exc)
         self.theme_sync_sw.connect("state-set", self._toggle_theme_sync)
         self._row(card, tr("Sync wallpaper dominant color to Niri theme", "自动提取壁纸主色同步到 Niri 桌面主题"),
                   self.theme_sync_sw,
@@ -240,8 +273,7 @@ class WallpaperSettingsView(Gtk.Box):
         self._render_folders(backend.load_settings().get("roots") or [])
 
     def _render_folders(self, roots: list[str]) -> None:
-        for ch in self.folders_box.get_children():
-            ch.destroy()
+        clear_container(self.folders_box)
         if not roots:
             pack(self.folders_box, text(tr("Steam Workshop libraries are detected automatically. Add extra local folders if needed.",
                                            "已自动扫描所有 Steam 库创意工坊；如需额外本地图片/视频目录可在此添加。"), "hint"))
@@ -250,22 +282,39 @@ class WallpaperSettingsView(Gtk.Box):
                 row = pack(self.folders_box, Gtk.Box(spacing=6))
                 lbl = pack(row, Gtk.Label(label=r, xalign=0), True)
                 lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
-                rm = pack(row, button(tr("Remove", "移除"), lambda p=r: self._remove_root(p)))
+                rm = Gtk.Button(label=tr("Remove", "移除"))
+                rm.connect("clicked", lambda b, p=r: self._remove_root(p, b))
+                pack(row, rm)
                 style(rm, "small-button")
         self.folders_box.show_all()
 
-    def _remove_root(self, path: str) -> None:
+    def _remove_root(self, path: str, btn: Gtk.Widget | None = None) -> None:
+        set_widgets_sensitive((btn,), False)
+
         def work():
             with backend.settings_lock():
                 cur = backend.load_settings()
-                cur["roots"] = [r for r in cur["roots"] if r != path]
+                cur["roots"] = [r for r in cur.get("roots", []) if r != path]
                 backend.save_settings(cur)
                 return cur["roots"]
-        self.owner.panel.work(work, lambda roots: (self._render_folders(roots), self.owner.refresh()), self.owner.failed, commit=True)
+
+        def failed(err):
+            set_widgets_sensitive((btn,), True)
+            self.owner.failed(err)
+
+        self.owner.panel.work(
+            work,
+            lambda roots: (self._render_folders(roots), self.owner.refresh()) if widget_alive(self, self.owner.panel) else None,
+            failed,
+            commit=True,
+        )
 
     def _pick_assets(self) -> None:
-        dlg = Gtk.FileChooserDialog(title=tr("Select Wallpaper Engine assets directory", "选择 Wallpaper Engine assets 目录"),
-                                    transient_for=self.owner.panel, action=Gtk.FileChooserAction.SELECT_FOLDER)
+        dlg = Gtk.FileChooserDialog(
+            title=tr("Select Wallpaper Engine assets directory", "选择 Wallpaper Engine assets 目录"),
+            transient_for=transient_window(self.owner.panel),
+            action=Gtk.FileChooserAction.SELECT_FOLDER,
+        )
         dlg.add_buttons(tr("Cancel", "取消"), Gtk.ResponseType.CANCEL, tr("Select", "选择"), Gtk.ResponseType.OK)
         resp = dlg.run()
         chosen = dlg.get_filename()
@@ -273,36 +322,88 @@ class WallpaperSettingsView(Gtk.Box):
         if resp == Gtk.ResponseType.OK and chosen:
             self.assets_entry.set_text(chosen)
             self.owner.assets.set_text(chosen)
+
             def save():
                 with backend.settings_lock():
                     cur = backend.load_settings()
                     cur["assets"] = str(backend.clean_path(chosen))
                     backend.save_settings(cur)
-            self.owner.panel.work(save, lambda _: self.owner.notice.set_text(tr("Assets path saved.", "assets 目录已保存。")), self.owner.failed, commit=True)
 
-    def _toggle_autostart(self, _sw, state: bool) -> bool:
-        verb = "enable" if state else "disable"
-        self.owner.panel.work(
-            lambda: subprocess.run(["systemctl", "--user", verb, "selandia-niri@wallpaper.service"], capture_output=True, timeout=5),
-            lambda _: self.owner.notice.set_text(tr("Autostart updated.", "壁纸开机自启已更新。")),
-            self.owner.failed,
-            commit=True,
-        )
-        return False
+            self.owner.panel.work(
+                save,
+                lambda _: self.owner.notice.set_text(tr("Assets path saved.", "assets 目录已保存。")),
+                self.owner.failed,
+                commit=True,
+            )
 
-    def _toggle_theme_sync(self, _sw, state: bool) -> bool:
+    def _toggle_autostart(self, sw_widget: Gtk.Switch, state: bool) -> bool:
+        if self._guard:
+            return False
+        desired = bool(state)
+        verb = "enable" if desired else "disable"
+        sw_widget.set_sensitive(False)
+
+        def op():
+            res = subprocess.run(
+                ["systemctl", "--user", verb, "selandia-niri@wallpaper.service"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout or "").strip()[:180]
+                raise RuntimeError(detail or tr("Failed to update autostart service.", "更新开机自启服务失败。"))
+
+        def done(_res):
+            if not widget_alive(sw_widget, self.owner.panel):
+                return
+            with guarded(self, "_guard"):
+                sw_widget.set_active(desired)
+                sw_widget.set_state(desired)
+            sw_widget.set_sensitive(True)
+            self.owner.notice.set_text(tr("Autostart updated.", "壁纸开机自启已更新。"))
+
+        def failed(err):
+            if widget_alive(sw_widget, self.owner.panel):
+                with guarded(self, "_guard"):
+                    sw_widget.set_active(not desired)
+                    sw_widget.set_state(not desired)
+                sw_widget.set_sensitive(True)
+            self.owner.failed(err)
+
+        self.owner.panel.work(op, done, failed, commit=True)
+        return True
+
+    def _toggle_theme_sync(self, sw_widget: Gtk.Switch, state: bool) -> bool:
+        if self._guard:
+            return False
+        desired = bool(state)
+        sw_widget.set_sensitive(False)
+
         def work():
             import appearance
             cur = appearance.load_settings()
-            cur["wallpaper_colors"] = bool(state)
+            cur["wallpaper_colors"] = desired
             appearance.apply_settings(cur)
+
         def done(_):
-            app = self.owner.panel.get_application()
-            if app is not None:
-                app.reload_theme()
+            if not widget_alive(sw_widget, self.owner.panel):
+                return
+            with guarded(self, "_guard"):
+                sw_widget.set_active(desired)
+                sw_widget.set_state(desired)
+            sw_widget.set_sensitive(True)
+            reload_app_theme(self.owner.panel, logger=_LOG)
             self.owner.notice.set_text(tr("Wallpaper theme color sync updated.", "壁纸取色联动已更新。"))
-        self.owner.panel.work(work, done, self.owner.failed, commit=True)
-        return False
+
+        def failed(err):
+            if widget_alive(sw_widget, self.owner.panel):
+                with guarded(self, "_guard"):
+                    sw_widget.set_active(not desired)
+                    sw_widget.set_state(not desired)
+                sw_widget.set_sensitive(True)
+            self.owner.failed(err)
+
+        self.owner.panel.work(work, done, failed, commit=True)
+        return True
 
     def _build_about(self) -> Gtk.Box:
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -321,11 +422,27 @@ class WallpaperSettingsView(Gtk.Box):
             style(badge, "ok" if ok else "warn")
             self._row(card, cmd, badge, desc)
 
-        local = sw.local_workshop_state()
-        self._row(card, tr("Local Steam Workshop library", "本地 Steam 创意工坊壁纸库"),
-                  Gtk.Label(label=f"{len(local['installed'])} · {sw.format_size(local['total_size'])}"),
-                  tr("Windows-only options (DirectX, Aero, Windows taskbar/lockscreen, .exe apps, mobile transfer) are excluded.",
-                     "不包含仅适用于 Windows 的功能（DirectX、任务栏着色、锁屏覆盖、.exe 应用壁纸、手机传输与 3D 编辑器）。"))
+        self._workshop_lib_lbl = Gtk.Label(label=tr("Scanning…", "扫描中…"))
+        self._row(
+            card,
+            tr("Local Steam Workshop library", "本地 Steam 创意工坊壁纸库"),
+            self._workshop_lib_lbl,
+            tr("Windows-only options (DirectX, Aero, Windows taskbar/lockscreen, .exe apps, mobile transfer) are excluded.",
+               "不包含仅适用于 Windows 的功能（DirectX、任务栏着色、锁屏覆盖、.exe 应用壁纸、手机传输与 3D 编辑器）。"),
+        )
+
+        def _done_local(local: dict) -> None:
+            if not widget_alive(self._workshop_lib_lbl, self.owner.panel):
+                return
+            installed = local.get("installed") or {}
+            total_size = local.get("total_size") or 0
+            self._workshop_lib_lbl.set_text(f"{len(installed)} · {sw.format_size(total_size)}")
+
+        self.owner.panel.work(
+            sw.local_workshop_state,
+            _done_local,
+            lambda _e: self._workshop_lib_lbl.set_text("—") if widget_alive(self._workshop_lib_lbl) else None,
+        )
         return page
 
 
@@ -336,6 +453,7 @@ class WallpaperDisplaysView(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         self.owner = owner
         self._guard = False
+        self._gate = AsyncGate()
         self.outputs: list[dict] = []
         self.selected_output: str = ""
         self.mon_cfg = backend.load_settings().get("monitors") or dict(wallpaper_options.MONITORS)
@@ -376,15 +494,26 @@ class WallpaperDisplaysView(Gtk.Box):
         self.refresh_outputs()
 
     def refresh_outputs(self) -> None:
+        token = self._gate.next()
+
         def work():
+            mon_cfg = backend.load_settings().get("monitors") or dict(wallpaper_options.MONITORS)
             if not shutil.which("niri"):
-                return []
-            res = subprocess.run(["niri", "msg", "--json", "outputs"], capture_output=True, text=True, timeout=4)
-            if res.returncode != 0:
-                return []
-            raw = json.loads(res.stdout)
+                return [], mon_cfg
+            try:
+                res = subprocess.run(["niri", "msg", "--json", "outputs"], capture_output=True, text=True, timeout=4)
+                if res.returncode != 0:
+                    return [], mon_cfg
+                raw = json.loads(res.stdout)
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+                _LOG.debug("Failed querying Niri outputs: %s", exc)
+                return [], mon_cfg
+            if not isinstance(raw, dict):
+                return [], mon_cfg
             out = []
             for name, info in raw.items():
+                if not isinstance(info, dict):
+                    continue
                 modes = info.get("modes") or []
                 idx = info.get("current_mode")
                 mode = modes[idx] if isinstance(idx, int) and 0 <= idx < len(modes) else {}
@@ -396,11 +525,16 @@ class WallpaperDisplaysView(Gtk.Box):
                     "height": mode.get("height", 0),
                     "hz": round((mode.get("refresh_rate") or 0) / 1000.0, 1),
                 })
-            return out
+            return out, mon_cfg
 
-        def done(outputs):
+        def done(payload):
+            if not self._gate.is_current(token) or not widget_alive(self, self.owner.panel):
+                return
+            outputs, mon_cfg = payload
             self.outputs = outputs
-            self.mon_cfg = backend.load_settings().get("monitors") or dict(wallpaper_options.MONITORS)
+            self.mon_cfg = mon_cfg
+            with guarded(self, "_guard"):
+                self.layout_combo.set_active_id(mon_cfg.get("layout", "clone"))
             if outputs and self.selected_output not in {o["name"] for o in outputs}:
                 self.selected_output = outputs[0]["name"]
             self._render_topology()
@@ -408,8 +542,7 @@ class WallpaperDisplaysView(Gtk.Box):
         self.owner.panel.work(work, done, lambda _e: None)
 
     def _render_topology(self) -> None:
-        for ch in self.topology_box.get_children():
-            ch.destroy()
+        clear_container(self.topology_box)
         assigns = self.mon_cfg.get("assignments") or {}
         for o in self.outputs:
             name = o["name"]

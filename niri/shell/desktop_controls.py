@@ -5,19 +5,17 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
 
-from control_widgets import card_grid, grid_add, pack, setting_row, style, wrap_label
+from _panel_runtime import clear_container, snapshot_changed, widget_alive
 import config_files_backend as cfg_backend
 import config_structured
+from control_widgets import card_grid, grid_add, pack, setting_row, style, wrap_label
 import desktop_settings as backend
 from i18n import tr
 import kdl_resolver
 from omni_ui import (
-    DependencyStrip,
     LIVE,
     SubtabBar,
     bento_card,
-    omni_combo,
-    omni_segmented,
     omni_slider,
     omni_switch,
 )
@@ -35,9 +33,6 @@ class SettingsPage(Gtk.Box):
         self.generation = 0
         self.frozen = {}
         self.settings = dict(backend.DEFAULTS)
-
-        dep_key = "input" if self.group == "input" else "desktop"
-        # Missing packages are auto-detected inline inside each feature card.
 
         self.notice = self.add(self, panel.compact_label(tr("Loading settings…", "正在读取设置…")))
         self.form = self.add(self, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12))
@@ -104,9 +99,9 @@ class SettingsPage(Gtk.Box):
         self.fields[key] = combo
 
     def populate(self, state):
-        self.settings = dict(state["settings"])
+        self.settings = dict(state.get("settings") or {})
         for key, field in self.fields.items():
-            value = self.settings[key]
+            value = self.settings.get(key, backend.DEFAULTS.get(key))
             if isinstance(field, Gtk.Switch):
                 field.set_active(value)
             elif isinstance(field, Gtk.SpinButton):
@@ -145,7 +140,7 @@ class SettingsPage(Gtk.Box):
         self.notice.set_text(tr("Reloading settings…", "正在重新读取设置…"))
 
         def done(state):
-            if generation != self.generation:
+            if generation != self.generation or not widget_alive(self, self.panel):
                 return
             self.busy = False
             self.frozen = {}
@@ -154,13 +149,17 @@ class SettingsPage(Gtk.Box):
             self.populate(state)
 
         def failed(error):
-            if generation != self.generation:
+            if generation != self.generation or not widget_alive(self, self.panel):
                 return
             self.busy = False
             self.restore_frozen()
             self.notice.set_text(str(error))
 
-        self.panel.work(backend.read_state, done, failed)
+        reader = getattr(self, "_read_state_payload", backend.read_state)
+        self.panel.work(reader, done, failed)
+
+    def _read_state_payload(self):
+        return backend.read_state()
 
     def frozen_widgets(self):
         return (self.form, self.apply_button, self.reset_button, self.refresh_button)
@@ -200,6 +199,7 @@ class SettingsPage(Gtk.Box):
 
     def commit(self, task):
         self.busy = True
+        self.generation += 1
         self.form.set_sensitive(False)
         self.apply_button.set_sensitive(False)
         self.reset_button.set_sensitive(False)
@@ -312,7 +312,12 @@ class DesktopSettings(SettingsPage):
         self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self.stack.set_transition_duration(120)
 
-        # Subtab 1: Live Niri Layout & Borders
+        self.stack.add_named(self._build_layout_tab(wide), "layout")
+        self.stack.add_named(self._build_bar_tab(wide), "bar")
+        self.stack.add_named(self._build_rules_tab(wide), "rules")
+        pack(self.form, self.stack, True)
+
+    def _build_layout_tab(self, wide: bool) -> Gtk.Box:
         layout_tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         lgrid = pack(layout_tab, card_grid(wide, 12))
         self.win_card = bento_card(
@@ -365,7 +370,11 @@ class DesktopSettings(SettingsPage):
         pack(right_l, self.p_card)
         grid_add(lgrid, right_l)
 
-        # Structured layout.kdl geometry card: preset-column-widths, shadow, tab-indicator (§3.4 item 7)
+        grid_add(lgrid, self._build_geometry_card(), full_width=True)
+        self._load_layout_structured()
+        return layout_tab
+
+    def _build_geometry_card(self) -> Gtk.Box:
         self._layout_orig_text = ""
         self._layout_presets: list[float] = [0.33333, 0.5, 0.66667, 1.0]
         self._layout_shadow_color = "#00000072"
@@ -432,17 +441,17 @@ class DesktopSettings(SettingsPage):
         geom_save.get_style_context().add_class("small-button")
         geom_save.connect("clicked", lambda _: self._save_layout_structured())
         pack(geom_card, geom_save)
-        grid_add(lgrid, geom_card, full_width=True)
-        self._load_layout_structured()
-        self.stack.add_named(layout_tab, "layout")
+        return geom_card
 
-        # Subtab 2: Top Bar & Dynamic Island Customizer (100% live via island.py!)
+    def _build_bar_tab(self, wide: bool) -> Gtk.Box:
         bar_tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         bgrid = pack(bar_tab, card_grid(wide, 12))
-        bar_card = bento_card(tr("TOP BAR MODULES", "顶栏模块显隐"),
-                              tr("Show or hide individual Eww top-bar widgets live without restarting the bar",
-                                 "实时控制 Eww 顶栏各模块的显示状态，无需重启状态栏"),
-                              icon_name="view-grid-symbolic", live=True, requires=("eww",))
+        bar_card = bento_card(
+            tr("TOP BAR MODULES", "顶栏模块显隐"),
+            tr("Show or hide individual Eww top-bar widgets live without restarting the bar",
+               "实时控制 Eww 顶栏各模块的显示状态，无需重启状态栏"),
+            icon_name="view-grid-symbolic", live=True, requires=("eww",),
+        )
         for k, en, zh in (
             ("desktop.bar_show_perf", "Show performance mode button", "显示性能模式切换按钮"),
             ("desktop.bar_show_telemetry", "Show CPU / RAM / TEMP metrics", "显示 CPU / 内存 / 温度读数"),
@@ -453,56 +462,56 @@ class DesktopSettings(SettingsPage):
             pack(bar_card, omni_switch(self.panel, k, tr(en, zh))[0])
         grid_add(bgrid, bar_card)
 
-        isl_card = bento_card(tr("DYNAMIC ISLAND & CLOCK", "顶部居中状态岛与时钟"),
-                              tr("Configures center status island clock format, date display, and OSD auto-collapse duration",
-                                 "配置顶部居中灵动岛的时钟制式、日期显示与弹窗自动收起时长"),
-                              icon_name="preferences-system-time-symbolic", live=True, requires=("eww",))
+        isl_card = bento_card(
+            tr("DYNAMIC ISLAND & CLOCK", "顶部居中状态岛与时钟"),
+            tr("Configures center status island clock format, date display, and OSD auto-collapse duration",
+               "配置顶部居中灵动岛的时钟制式、日期显示与弹窗自动收起时长"),
+            icon_name="preferences-system-time-symbolic", live=True, requires=("eww",),
+        )
         pack(isl_card, omni_switch(self.panel, "desktop.island_clock_24h", tr("24-hour clock format", "使用 24 小时制时钟"))[0])
         pack(isl_card, omni_switch(self.panel, "desktop.island_show_date", tr("Show date alongside clock on wide screens", "宽屏下在时钟旁显示日期"))[0])
         pack(isl_card, omni_slider(self.panel, "desktop.island_timeout_sec", tr("OSD auto-collapse duration", "状态岛弹窗自动收起时长"), 2, 12, 1, unit="s")[0])
         grid_add(bgrid, isl_card)
-        self.stack.add_named(bar_tab, "bar")
+        return bar_tab
 
-        # Subtab 3: Window Rules & Animations (100% live via conf/animations.kdl!)
+    def _build_rules_tab(self, wide: bool) -> Gtk.Box:
         rules_tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         rgrid = pack(rules_tab, card_grid(wide, 12))
-        anim_card = bento_card(tr("ANIMATIONS & OVERVIEW", "合成器动画与工作区总览"),
-                               tr("Updates conf/animations.kdl, checks with niri validate, and reloads live",
-                                  "更新 conf/animations.kdl，经配置校验后实时重载"),
-                               icon_name="preferences-desktop-multitasking-symbolic", live=True,
-                               requires=("niri",), panel=self.panel, config_id="niri.animations")
+        anim_card = bento_card(
+            tr("ANIMATIONS & OVERVIEW", "合成器动画与工作区总览"),
+            tr("Updates conf/animations.kdl, checks with niri validate, and reloads live",
+               "更新 conf/animations.kdl，经配置校验后实时重载"),
+            icon_name="preferences-desktop-multitasking-symbolic", live=True,
+            requires=("niri",), panel=self.panel, config_id="niri.animations",
+        )
         pack(anim_card, omni_slider(self.panel, "desktop.anim_speed", tr("Compositor animation speed", "合成器动画速度倍率"), 0.5, 2.0, 0.1, unit="×")[0])
         pack(anim_card, omni_slider(self.panel, "desktop.overview_zoom", tr("Overview workspace zoom", "工作区总览缩放比例"), 35, 80, 5, unit="%")[0])
         grid_add(rgrid, anim_card)
 
-        rules_card = bento_card(tr("WINDOW RULES (conf/windows*.kdl)", "窗口规则文件（conf/windows*.kdl）"),
-                                tr("General rules in conf/windows.kdl · Game rules in conf/window-rules-games.kdl",
-                                   "通用规则位于 conf/windows.kdl，游戏窗口规则位于 conf/window-rules-games.kdl"),
-                                icon_name="focus-windows-symbolic", live=True,
-                                panel=self.panel, config_id=("niri.windows", "niri.games"))
-        LIVE.register_strip(
-            rules_card, "niri.windows",
-            (("window-rule:global", "geometry-corner-radius"),),
-            page_key="desktop",
+        rules_card = bento_card(
+            tr("WINDOW RULES (conf/windows*.kdl)", "窗口规则文件（conf/windows*.kdl）"),
+            tr("General rules in conf/windows.kdl · Game rules in conf/window-rules-games.kdl",
+               "通用规则位于 conf/windows.kdl，游戏窗口规则位于 conf/window-rules-games.kdl"),
+            icon_name="focus-windows-symbolic", live=True,
+            panel=self.panel, config_id=("niri.windows", "niri.games"),
         )
-        LIVE.register_strip(
-            rules_card, "niri.games",
-            (("window-rules-games:0", "variable-refresh-rate"),),
-            page_key="desktop",
-        )
-        pack(rules_card, wrap_label(tr("Window rules are split across conf/windows.kdl, conf/window-rules-games.kdl, and conf/local.kdl for isolated editing.",
-                                       "Niri 规则按用途拆分为 conf/windows.kdl、conf/window-rules-games.kdl 与 conf/local.kdl，便于独立维护。"), "hint"))
+        LIVE.register_strip(rules_card, "niri.windows", (("window-rule:global", "geometry-corner-radius"),), page_key="desktop")
+        LIVE.register_strip(rules_card, "niri.games", (("window-rules-games:0", "variable-refresh-rate"),), page_key="desktop")
+        pack(rules_card, wrap_label(
+            tr("Window rules are split across conf/windows.kdl, conf/window-rules-games.kdl, and conf/local.kdl for isolated editing.",
+               "Niri 规则按用途拆分为 conf/windows.kdl、conf/window-rules-games.kdl 与 conf/local.kdl，便于独立维护。"),
+            "hint",
+        ))
         edit_btn = style(Gtk.Button(label=tr("Reload Niri & Desktop Components", "重载 Niri 与桌面组件")), "small-button")
         edit_btn.connect("clicked", lambda _: self.panel.launch_external([self.panel.desktop_script(), "reload"]))
         pack(rules_card, edit_btn)
         grid_add(rgrid, rules_card)
-        self.stack.add_named(rules_tab, "rules")
-
-        pack(self.form, self.stack, True)
+        return rules_tab
 
     def _rebuild_preset_chips(self):
-        for ch in self.preset_flow.get_children():
-            ch.destroy()
+        if not snapshot_changed(self.preset_flow, tuple(self._layout_presets)):
+            return
+        clear_container(self.preset_flow)
         for val in self._layout_presets:
             btn = style(Gtk.Button(label=f"{val:g} ×"), "prov-action")
             btn.connect("clicked", lambda _b, v=val: self._remove_preset_width(v))
@@ -521,8 +530,18 @@ class DesktopSettings(SettingsPage):
             self._layout_presets.remove(val)
             self._rebuild_preset_chips()
 
-    def _load_layout_structured(self):
+    def _read_state_payload(self):
+        state = dict(backend.read_state())
         raw = cfg_backend.read_config("niri.layout").get("content", "")
+        state["_layout_bundle"] = (raw, kdl_resolver.effective(("layout", "gaps")))
+        return state
+
+    def _load_layout_structured(self, bundle=None):
+        if bundle is not None:
+            raw, gaps_res = bundle
+        else:
+            raw = cfg_backend.read_config("niri.layout").get("content", "")
+            gaps_res = kdl_resolver.effective(("layout", "gaps"))
         self._layout_orig_text = raw
         parsed = config_structured.layout_parse(raw)
         self._layout_presets = list(parsed["preset_column_widths"])
@@ -539,8 +558,6 @@ class DesktopSettings(SettingsPage):
         self.tab_gaps_spin.set_value(int(ti.get("gaps_between_tabs", 6)))
         self.tab_rad_spin.set_value(int(ti.get("corner_radius", 8)))
 
-        # Update provenance strip shadowing notice via KDL include-order resolver
-        gaps_res = kdl_resolver.effective(("layout", "gaps"))
         strips = getattr(self.win_card, "provenance_strips", ())
         if strips and gaps_res.effective is not None:
             strips[0].update_manual(
@@ -583,7 +600,7 @@ class DesktopSettings(SettingsPage):
 
     def populate(self, state):
         super().populate(state)
-        self._load_layout_structured()
+        self._load_layout_structured(bundle=state.get("_layout_bundle"))
 
     def select_subtab(self, key: str | None):
         if key and hasattr(self, "subtabs"):

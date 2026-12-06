@@ -11,7 +11,6 @@ from gi.repository import Gtk
 from control_widgets import card_grid, grid_add, pack, wrap_label
 from i18n import tr
 from omni_ui import (
-    DependencyStrip,
     SubtabBar,
     bento_card,
     omni_action_grid,
