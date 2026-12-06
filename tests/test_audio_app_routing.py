@@ -408,12 +408,12 @@ class LiveRoutingAndValidationTests(unittest.TestCase):
         self.assertEqual(
             [c.args for c in run.call_args_list],
             [
-                ("move-sink-input", "--", "42", "alsa_output.hdmi"),
+                ("--", "move-sink-input", "42", "alsa_output.hdmi"),
                 ("get-default-sink",),
-                ("move-sink-input", "--", "42", "alsa_output.default"),
-                ("move-source-output", "--", "19", "alsa_input.usb"),
+                ("--", "move-sink-input", "42", "alsa_output.default"),
+                ("--", "move-source-output", "19", "alsa_input.usb"),
                 ("get-default-source",),
-                ("move-source-output", "--", "19", "alsa_input.default"),
+                ("--", "move-source-output", "19", "alsa_input.default"),
             ],
         )
 
@@ -477,8 +477,8 @@ class LiveRoutingAndValidationTests(unittest.TestCase):
                 self.assertEqual(reset["moved_input"], 1)
                 self.assertEqual(reset["errors"], [])
                 self.assertEqual(audio_backend.load_app_routes(), {})
-                self.assertIn(("move-sink-input", "--", "11", "def_sink"), [c.args for c in run.call_args_list])
-                self.assertIn(("move-source-output", "--", "22", "def_src"), [c.args for c in run.call_args_list])
+                self.assertIn(("--", "move-sink-input", "11", "def_sink"), [c.args for c in run.call_args_list])
+                self.assertIn(("--", "move-source-output", "22", "def_src"), [c.args for c in run.call_args_list])
 
 
 class PersistentRoutesAndApplyTests(unittest.TestCase):
@@ -622,8 +622,8 @@ class PersistentRoutesAndApplyTests(unittest.TestCase):
         self.assertEqual(
             [c.args for c in run.call_args_list],
             [
-                ("move-sink-input", "--", "1", "sink_usb"),
-                ("move-source-output", "--", "5", "mic_usb"),
+                ("--", "move-sink-input", "1", "sink_usb"),
+                ("--", "move-source-output", "5", "mic_usb"),
             ],
         )
         self.assertEqual(len(res["moved"]), 2)
@@ -935,7 +935,7 @@ class FrontendRoutingUITests(unittest.TestCase):
                     panel.run_next_job()
 
                 # Spotify stream (#1) was auto-routed from default usb to hdmi
-                run_mock.assert_called_once_with("move-sink-input", "--", "1", "alsa_output.hdmi")
+                run_mock.assert_called_once_with("--", "move-sink-input", "1", "alsa_output.hdmi")
                 sp_stream = next(s for s in panel.audio_state["streams"] if s["index"] == 1)
                 self.assertEqual(sp_stream["device_name"], "alsa_output.hdmi")
 
