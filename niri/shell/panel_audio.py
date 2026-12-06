@@ -13,7 +13,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GtkLayerShell", "0.1")
-from gi.repository import GLib, Gtk, Pango
+from gi.repository import Gdk, GLib, Gtk, Pango
 
 from _panel_runtime import guarded, set_widgets_sensitive
 from i18n import tr, tr_legacy
@@ -21,6 +21,51 @@ from page_host import PageEntry
 from panel_support import box, button, label, pack, scroller
 
 _LOG = logging.getLogger(__name__)
+_AUDIO_ROUTING_CSS_INSTALLED = False
+AUDIO_ROUTING_CSS = """
+window.glass-window.control-center-window .application-audio .audio-fg-card {
+    padding: 10px 12px;
+    border-radius: 5px;
+    border: 1px solid @draft_line_strong;
+    border-left: 2px solid @miku_teal;
+    background-color: @md3_surface_container_low;
+}
+window.glass-window.control-center-window .application-audio .audio-section-box {
+    padding-top: 8px;
+    border-top: 1px solid @draft_line;
+}
+window.glass-window.control-center-window .application-audio .audio-stream-row {
+    padding: 8px 10px;
+    border-radius: 4px;
+    border: 1px solid @draft_line;
+    background-color: @md3_surface_container_low;
+}
+window.glass-window.control-center-window .application-audio .audio-stream-row.foreground {
+    border-left: 2px solid @miku_teal;
+    background-color: alpha(@md3_primary, 0.06);
+}
+window.glass-window.control-center-window .application-audio .audio-rule-row {
+    padding: 8px 4px;
+}
+"""
+
+
+def _install_audio_routing_css() -> None:
+    global _AUDIO_ROUTING_CSS_INSTALLED
+    if _AUDIO_ROUTING_CSS_INSTALLED:
+        return
+    screen = Gdk.Screen.get_default()
+    if screen is None:
+        return
+    provider = Gtk.CssProvider()
+    try:
+        provider.load_from_data(AUDIO_ROUTING_CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(
+            screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        _AUDIO_ROUTING_CSS_INSTALLED = True
+    except GLib.Error as exc:
+        _LOG.debug("Failed to install scoped audio routing CSS: %s", exc)
 
 
 class AudioPage:
@@ -88,6 +133,7 @@ class AudioPage:
         return title
 
     def _build_sound(self):
+        _install_audio_routing_css()
         self.audio_state = {}
         self.audio_busy = False
         self.audio_loading = False
@@ -108,6 +154,15 @@ class AudioPage:
         self.audio_port_devices = {}
         self.audio_port_rows = {}
         self._audio_overamp_cached = None
+        self._audio_routing_ctx = {
+            "niri_available": False,
+            "windows": [],
+            "foreground": None,
+            "focus_status": "",
+            "rules": {},
+        }
+        self._audio_manual_overrides = set()
+        self._audio_failed_auto_routes = set()
         self._pw_persist_busy = False
         self._pw_reload_busy = False
         body = box(spacing=12)
@@ -314,6 +369,34 @@ class AudioPage:
         self.audio_deferred_state = None
         self.refresh_audio()
 
+    def mark_audio_manual_override(self, stream_key):
+        """Remember that the user manually moved *stream_key* away from any saved rule."""
+        overrides = getattr(self, "_audio_manual_overrides", None)
+        if overrides is None:
+            overrides = set()
+            self._audio_manual_overrides = overrides
+        overrides.add(stream_key)
+
+    def clear_audio_manual_overrides(self, app_key=None):
+        """Allow saved routing rules to re-apply (for *app_key* or all streams)."""
+        overrides = getattr(self, "_audio_manual_overrides", None)
+        failed = getattr(self, "_audio_failed_auto_routes", None)
+        if app_key is None:
+            if overrides is not None:
+                overrides.clear()
+            if failed is not None:
+                failed.clear()
+            return
+        if overrides is not None:
+            import audio_backend
+            streams = (getattr(self, "audio_state", None) or {}).get("streams") or ()
+            for stream in streams:
+                skey = (stream.get("kind"), stream.get("index"), tuple(stream.get("identity") or ()))
+                if skey in overrides and audio_backend._stream_matches_app(stream, app_key):
+                    overrides.discard(skey)
+        if failed is not None:
+            failed.difference_update({item for item in failed if item[0] == app_key})
+
     def refresh_audio(self):
         if not self.alive:
             return GLib.SOURCE_REMOVE
@@ -327,7 +410,11 @@ class AudioPage:
                 'sink', 'source', 'server', 'card', 'sink-input', 'source-output'))
             self.audio_changes.thread.start()
         self.audio_changes.changed.clear()
+        stream_changed = getattr(self.audio_changes, "stream_changed", None)
+        if stream_changed is not None:
+            stream_changed.clear()
         self.audio_refresh_at = time.monotonic() + 30
+        import audio_backend
         from audio_backend import read_state
         self.audio_loading = True
         refresh_button = getattr(self, 'audio_refresh_button', None)
@@ -335,8 +422,11 @@ class AudioPage:
             refresh_button.set_sensitive(False)
         generation = self.audio_generation
         advanced = self.audio_advanced.get_active()
+        manual_overrides = set(getattr(self, "_audio_manual_overrides", ()))
+        failed_auto = set(getattr(self, "_audio_failed_auto_routes", ()))
 
         overamp_box: list[bool | None] = [None]
+        routing_box: list[dict | None] = [None]
 
         def _read_audio_payload():
             import performance_backend as perf_backend
@@ -345,7 +435,63 @@ class AudioPage:
             except (OSError, KeyError, TypeError, ValueError) as exc:
                 _LOG.debug("read_audio_overamp failed: %s", exc)
                 overamp_box[0] = None
-            return read_state(include_unavailable=advanced)
+            state = read_state(include_unavailable=advanced)
+            fg_ctx = {"niri_available": False, "windows": [], "foreground": None, "focus_status": "unavailable"}
+            rules: dict = {}
+            new_failed: set[tuple] = set()
+            if isinstance(state, dict) and state:
+                try:
+                    fg_ctx = audio_backend.read_foreground_context()
+                except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                    _LOG.debug("read_foreground_context failed: %s", exc)
+                try:
+                    rules = audio_backend.load_app_routes()
+                except (OSError, ValueError, TypeError) as exc:
+                    _LOG.debug("load_app_routes failed: %s", exc)
+                raw_streams = state.get("streams")
+                if rules and isinstance(raw_streams, list) and raw_streams:
+                    skip_keys = set(manual_overrides)
+                    for app_k, s_key in failed_auto:
+                        if app_k in rules:
+                            skip_keys.add(s_key)
+                    try:
+                        auto_res = audio_backend.apply_saved_routes(
+                            state,
+                            routes=rules,
+                            windows=fg_ctx.get("windows"),
+                            skip_stream_keys=skip_keys,
+                        )
+                        moved_by_id = {
+                            (m["kind"], m["index"]): m["target"] for m in auto_res.get("moved") or ()
+                        }
+                        if moved_by_id:
+                            sink_desc = {
+                                d["name"]: d for d in (state.get("all_sinks") or state.get("sinks") or ())
+                                if isinstance(d, dict) and d.get("name")
+                            }
+                            src_desc = {
+                                d["name"]: d for d in (state.get("all_sources") or state.get("sources") or ())
+                                if isinstance(d, dict) and d.get("name")
+                            }
+                            for item in raw_streams:
+                                tgt = moved_by_id.get((item.get("kind"), item.get("index")))
+                                if tgt:
+                                    pool = sink_desc if item.get("kind") == "sink-input" else src_desc
+                                    info = pool.get(tgt, {})
+                                    item["device_name"] = tgt
+                                    item["device_description"] = info.get("description") or tgt
+                                    item["device_kind"] = info.get("kind", "")
+                                    default_key = "default_sink" if item.get("kind") == "sink-input" else "default_source"
+                                    item["is_default_device"] = tgt == state.get(default_key, "")
+                        for err_item in auto_res.get("errors") or ():
+                            for item in raw_streams:
+                                if item.get("kind") == err_item.get("kind") and item.get("index") == err_item.get("index"):
+                                    s_key = (item["kind"], item["index"], tuple(item.get("identity") or ()))
+                                    new_failed.add((err_item.get("app_key", ""), s_key))
+                    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                        _LOG.debug("apply_saved_routes failed: %s", exc)
+            routing_box[0] = {**fg_ctx, "rules": rules, "failed_auto": new_failed}
+            return state
 
         def done(state):
             self.audio_loading = False
@@ -354,6 +500,23 @@ class AudioPage:
             if generation == self.audio_generation and not self.audio_busy:
                 if overamp_box[0] is not None:
                     self._audio_overamp_cached = overamp_box[0]
+                if routing_box[0] is not None:
+                    ctx = dict(routing_box[0])
+                    new_failed = ctx.pop("failed_auto", set())
+                    self._audio_routing_ctx = ctx
+                    if isinstance(state, dict):
+                        active_keys = {
+                            (s.get("kind"), s.get("index"), tuple(s.get("identity") or ()))
+                            for s in (state.get("streams") or ())
+                            if isinstance(s, dict)
+                        }
+                        overrides = getattr(self, "_audio_manual_overrides", None)
+                        if overrides is not None:
+                            overrides.intersection_update(active_keys)
+                        failed = getattr(self, "_audio_failed_auto_routes", None)
+                        if failed is not None:
+                            failed.intersection_update({item for item in failed if item[1] in active_keys})
+                            failed.update(new_failed)
                 self.apply_audio(state)
             elif not self.audio_busy:
                 self.refresh_audio()
@@ -387,12 +550,45 @@ class AudioPage:
         return GLib.SOURCE_CONTINUE
 
     def apply_audio(self, state):
-        self.application_audio.update(state.get("streams", []), state.get("stream_errors", []))
         combos = [*self.audio_devices.values(), *self.audio_ports.values(),
                   self.audio_card_combo, self.audio_profile_combo]
-        if any(combo.get_property("popup-shown") for combo in combos):
+        has_app_popup = getattr(self.application_audio, "has_open_popup", None)
+        if any(combo.get_property("popup-shown") for combo in combos) or (
+            callable(has_app_popup) and has_app_popup()
+        ):
             self.audio_deferred_state = state
             return
+        ctx = getattr(self, "_audio_routing_ctx", None) or {}
+        windows = state.get("windows") if "windows" in state else ctx.get("windows", [])
+        foreground = state.get("foreground") if "foreground" in state else ctx.get("foreground")
+        focus_status = state.get("focus_status") if "focus_status" in state else ctx.get("focus_status", "")
+        rules = state.get("rules") if "rules" in state else ctx.get("rules", {})
+        raw_streams = state.get("streams", [])
+        if windows or foreground is not None:
+            import audio_backend
+            streams = audio_backend.annotate_streams(raw_streams, windows, foreground=foreground)
+        else:
+            streams = raw_streams
+        advanced = bool(self.audio_advanced.get_active()) if getattr(self, "audio_advanced", None) is not None else False
+        if callable(has_app_popup):
+            self.application_audio.update(
+                streams,
+                state.get("stream_errors", []),
+                sinks=state.get("sinks", []),
+                sources=state.get("sources", []),
+                all_sinks=state.get("all_sinks", state.get("sinks", [])),
+                all_sources=state.get("all_sources", state.get("sources", [])),
+                default_sink=state.get("default_sink", ""),
+                default_source=state.get("default_source", ""),
+                windows=windows,
+                foreground=foreground,
+                focus_status=focus_status,
+                rules=rules,
+                include_unavailable=advanced,
+                include_monitors=advanced,
+            )
+        else:
+            self.application_audio.update(streams, state.get("stream_errors", []))
         self.audio_state = state
         with guarded(self, "audio_updating"):
             for kind, collection in [("sink", "sinks"), ("source", "sources")]:
@@ -588,6 +784,12 @@ class AudioPage:
         from audio_backend import move_streams
         device = self.selected_audio_device(kind)
         if device:
+            stream_kind = "sink-input" if kind == "sink" else "source-output"
+            for stream in (getattr(self, "audio_state", None) or {}).get("streams") or ():
+                if isinstance(stream, dict) and stream.get("kind") == stream_kind:
+                    self.mark_audio_manual_override(
+                        (stream_kind, stream.get("index"), tuple(stream.get("identity") or ()))
+                    )
             self.audio_action(lambda: move_streams(kind, device["name"]))
 
     def selected_audio_card(self):

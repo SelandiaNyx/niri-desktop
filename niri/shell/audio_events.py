@@ -26,15 +26,18 @@ MAX_BACKOFF = 10.0
 
 
 class AudioChanges:
-    def __init__(self, stopping, *, command=None, facilities=('sink', 'server'), on_change=None):
+    def __init__(self, stopping, *, command=None, facilities=('sink', 'server'), on_change=None, on_event=None):
         self.stopping = stopping
         names = '|'.join(re.escape(name) for name in facilities)
-        self.event = re.compile(r"^Event '(?:new|change|remove)' on (?:" + names + r") #\d+$") if names else re.compile(r'(?!)')
+        self.event = re.compile(r"^Event '(new|change|remove)' on (" + names + r") #(\d+)$") if names else re.compile(r'(?!)')
         self.command = list(command) if command else list(COMMAND)
         self.on_change = on_change
+        self.on_event = on_event
         self.closed = threading.Event()
         self.changed = threading.Event()
         self.changed.set()
+        self.stream_changed = threading.Event()
+        self.last_event = None
         self.connected = False
         self.child = None
         self.lock = threading.Lock()
@@ -43,6 +46,16 @@ class AudioChanges:
     def _mark_changed(self) -> None:
         self.changed.set()
         _event_loop.safe_callback(self.on_change, _LOG, "audio-events")
+
+    def _record_event(self, action: str, facility: str, object_id: int) -> None:
+        self.last_event = (action, facility, object_id)
+        if (facility in ('sink-input', 'source-output') and action in ('new', 'change')) or (
+            facility in ('sink', 'source') and action == 'new'
+        ):
+            self.stream_changed.set()
+        self._mark_changed()
+        if self.on_event is not None:
+            _event_loop.safe_callback(lambda: self.on_event(action, facility, object_id), _LOG, "audio-events")
 
     def done(self):
         return self.stopping.is_set() or self.closed.is_set()
@@ -90,8 +103,10 @@ class AudioChanges:
                     start = index + 1
                     if discard:
                         discard = False
-                    elif len(raw) <= MAX_LINE and self.event.fullmatch(raw.decode('utf-8', 'replace').strip()):
-                        self._mark_changed()
+                    elif len(raw) <= MAX_LINE:
+                        match = self.event.fullmatch(raw.decode('utf-8', 'replace').strip())
+                        if match is not None:
+                            self._record_event(match.group(1), match.group(2), int(match.group(3)))
                 data = data[start:]
             if len(data) > MAX_LINE:
                 # Oversized partial line: drop it and ignore its tail as well.
