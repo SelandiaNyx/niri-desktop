@@ -9,7 +9,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk, Pango
 
-from _panel_runtime import guarded, set_widgets_sensitive, widget_alive
+from _panel_runtime import AsyncGate, guarded, set_widgets_sensitive, widget_alive
 from control_widgets import card_grid, grid_add, pack, setting_row, style, wrap_label
 import display_backend as backend
 from display_canvas import DisplayArrangeCanvas
@@ -32,6 +32,8 @@ class DisplaySettings(Gtk.Box):
         self._panel_destroy_hid: int | None = None
         self.guard = False
         self._nl_guard = False
+        self._nl_busy = False
+        self._nl_gate = AsyncGate()
         self._dragged_positions: dict[str, tuple[int, int]] = {}
 
         # Missing packages are auto-detected inline inside each feature card.
@@ -156,11 +158,40 @@ class DisplaySettings(Gtk.Box):
             if callable(is_conn) and is_conn(hid):
                 self.panel.disconnect(hid)
 
+    def _sync_nl_switch(self, active: bool) -> None:
+        val = bool(active)
+        with guarded(self, "_nl_guard"):
+            self.nl_switch.set_active(val)
+            self.nl_switch.set_state(val)
+
+    def _sync_overview_nightlight_tile(self, enabled: bool, kelvin: int) -> None:
+        aux_tiles = getattr(self.panel, "aux_tiles", None)
+        if not isinstance(aux_tiles, dict):
+            return
+        tile_ref = aux_tiles.get("nightlight")
+        if not tile_ref or len(tile_ref) < 3:
+            return
+        btn, lbl, group = tile_ref[0], tile_ref[1], tile_ref[2]
+        if not widget_alive(btn, self.panel):
+            return
+        label_txt = f"{kelvin}K" if enabled else tr("Off", "已关闭")
+        sync_fn = getattr(self.panel, "_sync_quick_aux_tile", None)
+        if callable(sync_fn):
+            sync_fn(tile_ref, enabled, label_txt)
+            return
+        with guarded(self.panel, "updating_tiles"):
+            btn.set_active(bool(enabled))
+        lbl.set_text(label_txt)
+        ctx = group.get_style_context()
+        (ctx.add_class if enabled else ctx.remove_class)("active")
+
     def _load_night_light(self):
         cfg = night_light.load_settings() or {}
         enabled = bool(cfg.get("enabled", False))
         kelvin = int(cfg.get("kelvin", 4200))
         schedule = bool(cfg.get("schedule", False))
+        start_hour = int(cfg.get("start_hour", night_light.DEFAULTS["start_hour"]))
+        end_hour = int(cfg.get("end_hour", night_light.DEFAULTS["end_hour"]))
         with guarded(self, "_nl_guard"):
             self.nl_switch.set_active(enabled)
             self.nl_switch.set_state(enabled)
@@ -169,7 +200,20 @@ class DisplaySettings(Gtk.Box):
             self.nl_schedule.set_active(schedule)
         b = night_light.detect_backend()
         if b:
-            self.nl_status.set_text(tr(f"Wayland gamma backend ready: {b}", f"Wayland 伽马色温后端已就绪：{b}"))
+            if enabled and schedule and b == "wlsunset":
+                self.nl_status.set_text(tr(
+                    f"Scheduled via {b} ({kelvin}K, {start_hour:02d}:00–{end_hour:02d}:00)",
+                    f"已通过 {b} 定时生效（{kelvin}K，{start_hour:02d}:00–{end_hour:02d}:00）",
+                ))
+            elif enabled and not schedule and b == "wlsunset" and kelvin >= 6500:
+                self.nl_status.set_text(tr(
+                    "Neutral daylight active (6500K, gamma override cleared)",
+                    "已恢复中性日光色温（6500K，已停止硬件色温偏移）",
+                ))
+            elif enabled:
+                self.nl_status.set_text(tr(f"Active via {b} ({kelvin}K)", f"已通过 {b} 生效（{kelvin}K）"))
+            else:
+                self.nl_status.set_text(tr(f"Wayland gamma backend ready: {b}", f"Wayland 伽马色温后端已就绪：{b}"))
         else:
             cmd = "sudo pacman -Syu --needed wlsunset"
             self.nl_status.set_text(
@@ -183,50 +227,68 @@ class DisplaySettings(Gtk.Box):
     def _on_nl_change(self, _sw, state):
         if self._nl_guard:
             return False
+        target = bool(state)
         prev = bool(self.nl_switch.get_state())
-        self.nl_switch.set_state(bool(state))
-        self._save_night_light(enabled_override=bool(state), prev_enabled=prev)
+        with guarded(self, "_nl_guard"):
+            self.nl_switch.set_state(target)
+        self._save_night_light(enabled_override=target, prev_enabled=prev)
         return True
 
     def _save_night_light(self, enabled_override=None, *, prev_enabled: bool | None = None):
-        target_enabled = self.nl_switch.get_active() if enabled_override is None else bool(enabled_override)
+        target_enabled = bool(self.nl_switch.get_active()) if enabled_override is None else bool(enabled_override)
         rollback_to = bool(self.nl_switch.get_state()) if prev_enabled is None else bool(prev_enabled)
-        data = {
-            "enabled": target_enabled,
-            "kelvin": int(round(self.nl_scale.get_value())),
-            "schedule": self.nl_schedule.get_active(),
-        }
+        kelvin = int(round(self.nl_scale.get_value()))
+        schedule = bool(self.nl_schedule.get_active())
         widgets = (self.nl_apply_btn, self.nl_switch)
+        token = self._nl_gate.next()
+        self._nl_busy = True
         set_widgets_sensitive(widgets, False)
 
-        def _revert_switch():
-            with guarded(self, "_nl_guard"):
-                self.nl_switch.set_active(rollback_to)
-                self.nl_switch.set_state(rollback_to)
-
         def op():
+            prev_cfg = night_light.load_settings() or dict(night_light.DEFAULTS)
+            data = {
+                **prev_cfg,
+                "enabled": target_enabled,
+                "kelvin": kelvin,
+                "schedule": schedule,
+            }
             saved = night_light.save_settings(data)
-            ok, msg = night_light.apply_gamma(saved)
-            return bool(ok), str(msg)
+            hw_active, msg = night_light.apply_gamma(saved)
+            # apply_gamma() returns (hardware_active, message), NOT (success, message):
+            # disabling night light succeeds with hw_active=False.
+            succeeded = (not target_enabled) or bool(hw_active)
+            if not succeeded:
+                night_light.save_settings({**prev_cfg, "enabled": False})
+                final_enabled = False
+            else:
+                final_enabled = bool(saved.get("enabled", target_enabled))
+            return succeeded, final_enabled, int(saved.get("kelvin", kelvin)), str(msg)
 
         def done(res):
-            if not widget_alive(self, self.panel):
+            if not self._nl_gate.is_current(token) or not widget_alive(self, self.panel):
                 return
+            self._nl_busy = False
             set_widgets_sensitive(widgets, True)
-            if isinstance(res, tuple) and len(res) == 2:
-                ok, msg = res
+            if isinstance(res, tuple) and len(res) == 4:
+                succeeded, final_enabled, final_kelvin, msg = res
+            elif isinstance(res, tuple) and len(res) == 2:
+                hw_active, msg = bool(res[0]), str(res[1])
+                succeeded = (not target_enabled) or hw_active
+                final_enabled = target_enabled if succeeded else False
+                final_kelvin = kelvin
             else:
-                ok, msg = True, str(res)
-            if not ok and enabled_override is not None:
-                _revert_switch()
+                succeeded, final_enabled, final_kelvin, msg = True, target_enabled, kelvin, str(res)
+            self._sync_nl_switch(final_enabled if succeeded else False)
+            self._sync_overview_nightlight_tile(final_enabled if succeeded else False, final_kelvin)
             self.nl_status.set_text(msg)
 
         def failed(err):
-            if not widget_alive(self, self.panel):
+            if not self._nl_gate.is_current(token) or not widget_alive(self, self.panel):
                 return
+            self._nl_busy = False
             set_widgets_sensitive(widgets, True)
             if enabled_override is not None:
-                _revert_switch()
+                self._sync_nl_switch(rollback_to)
             self.nl_status.set_text(str(err))
 
         self.panel.work(op, done, failed, commit=True)
@@ -348,6 +410,8 @@ class DisplaySettings(Gtk.Box):
             self.apply_button.set_sensitive(bool(names))
             self.notice.set_text("" if names else tr("No Niri outputs detected.", "未检测到 Niri 显示器。"))
             self.output_changed()
+            if not getattr(self, "_nl_busy", False) and hasattr(self, "nl_switch") and hasattr(self, "_load_night_light"):
+                self._load_night_light()
             pending = state.get("pending")
             if pending:
                 self.wait_for_confirmation(pending["token"], max(0, pending["deadline"] - time.time()))

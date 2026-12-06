@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 
 import _sys_common
 from i18n import tr
@@ -16,6 +17,7 @@ import io_utils
 _PROFILE_UUID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
 _IFNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 _SECRET_KEY_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_AIRPLANE_SYNC_LOCAL = threading.local()
 
 
 def _env() -> dict[str, str]:
@@ -87,24 +89,64 @@ def _read_bluetooth_adapter() -> dict | None:
         return None
 
 
+def sync_airplane_for_bluetooth(powered: bool) -> dict | None:
+    """Keep saved Airplane Mode metadata coherent when Bluetooth is toggled manually.
+
+    While Wi-Fi remains disabled, Airplane Mode stays active (allowing in-flight
+    Bluetooth use), and ``prev_bluetooth`` tracks the user's explicit override.
+    If Wi-Fi is already enabled, Airplane Mode is cleared.
+    """
+    if getattr(_AIRPLANE_SYNC_LOCAL, "active", False):
+        return None
+    path = airplane_state_path()
+    if not path.is_file():
+        return None
+    with io_utils.reentrant_file_lock(path.with_suffix(".lock"), mode=0o600, timeout=5.0):
+        st = load_airplane_state()
+        if not st["enabled"]:
+            return st
+        if powered and _probe_radio("wifi") == "enabled":
+            return save_airplane_state({
+                "enabled": False,
+                "prev_wifi": False,
+                "prev_wwan": False,
+                "prev_bluetooth": False,
+            })
+        target_prev_bt = bool(powered)
+        if st["prev_bluetooth"] != target_prev_bt:
+            return save_airplane_state({**st, "prev_bluetooth": target_prev_bt})
+        return st
+
+
 def _set_bluetooth_power(powered: bool) -> bool:
-    if powered and shutil.which("rfkill"):
-        try:
-            subprocess.run(["rfkill", "unblock", "bluetooth"], capture_output=True, text=True, env=_env(), timeout=3)
-        except (OSError, subprocess.SubprocessError):
-            pass
+    import bluetooth_backend
+
+    target = bool(powered)
+    if target:
+        rf = bluetooth_backend.read_rfkill_state()
+        if rf.get("hard_blocked"):
+            return False
     adapter = _read_bluetooth_adapter()
     if adapter and adapter.get("path"):
         try:
-            import bluetooth_backend
-            bluetooth_backend.set_power(adapter["path"], powered)
+            bluetooth_backend.set_power(adapter["path"], target)
             return True
         except Exception as err:
             _sys_common.debug_log(__name__, "set bluetooth adapter power via D-Bus", err)
+            if target:
+                # Never report success when BlueZ failed to power on an existing adapter.
+                return False
+    elif target:
+        try:
+            bluetooth_backend.enable_bluetooth()
+            return True
+        except Exception as err:
+            _sys_common.debug_log(__name__, "unblock and enable bluetooth adapter", err)
+            return False
     if shutil.which("rfkill"):
         try:
             res = subprocess.run(
-                ["rfkill", "unblock" if powered else "block", "bluetooth"],
+                ["rfkill", "block", "bluetooth"],
                 capture_output=True, text=True, env=_env(), timeout=3,
             )
             return res.returncode == 0
@@ -133,8 +175,13 @@ def read_airplane_mode(*, wifi_state: str | None = None) -> bool:
 def set_airplane_mode(enabled: bool) -> dict:
     """Enable or disable independent Airplane Mode with pre-state radio restore."""
     enabled = bool(enabled)
-    with io_utils.reentrant_file_lock(airplane_state_path().with_suffix(".lock"), mode=0o600, timeout=10.0):
-        return _set_airplane_mode_locked(enabled)
+    prev_flag = getattr(_AIRPLANE_SYNC_LOCAL, "active", False)
+    _AIRPLANE_SYNC_LOCAL.active = True
+    try:
+        with io_utils.reentrant_file_lock(airplane_state_path().with_suffix(".lock"), mode=0o600, timeout=10.0):
+            return _set_airplane_mode_locked(enabled)
+    finally:
+        _AIRPLANE_SYNC_LOCAL.active = prev_flag
 
 
 def _set_airplane_mode_locked(enabled: bool) -> dict:

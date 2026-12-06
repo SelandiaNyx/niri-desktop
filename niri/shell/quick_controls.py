@@ -209,19 +209,26 @@ def _make_aux_handlers(panel):
         lbl.set_text(tr("Updating…", "切换中…"))
 
         def op():
-            saved = night_light.save_settings({**night_light.load_settings(), "enabled": active})
+            prev = night_light.load_settings()
+            saved = night_light.save_settings({**prev, "enabled": active})
             ok, msg = night_light.apply_gamma(saved)
+            if active and not ok:
+                saved = night_light.save_settings({**prev, "enabled": False})
             return saved, ok, msg
 
         def done(res):
+            if not widget_alive(btn, panel):
+                return
             btn.set_sensitive(True)
             saved, ok, msg = res
-            on = bool(saved.get("enabled") and ok)
+            on = bool(active and ok)
             kelvin = saved.get("kelvin", 4200)
             _sync_aux_tile(panel, tile_ref, on, f"{kelvin}K" if on else tr("Off", "已关闭"))
-            panel.feedback(msg, not ok and bool(saved.get("enabled")))
+            panel.feedback(msg, active and not ok)
 
         def failed(err):
+            if not widget_alive(btn, panel):
+                return
             btn.set_sensitive(True)
             _sync_aux_tile(panel, tile_ref, not active, tr("Off", "已关闭") if active else tr("On", "已开启"))
             panel.feedback(str(err), True)

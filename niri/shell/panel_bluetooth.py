@@ -38,6 +38,10 @@ class BluetoothPage(Gtk.Box):
         self.busy = False
         self.adapter_path = None
         self._guard = False
+        self._soft_blocked = False
+        self._hard_blocked = False
+        self._can_unblock_without_adapter = False
+        self._sticky_notice = ""
         self._scan_timer = None
         self._poll_timer = None
         self._discovering = False
@@ -111,7 +115,9 @@ class BluetoothPage(Gtk.Box):
             path = self.adapter_path
             self.panel.work(lambda: backend.set_discovery(path, False), commit=False)
 
-    def refresh(self):
+    def refresh(self, *, preserve_notice: bool = False):
+        if not preserve_notice:
+            self._sticky_notice = ""
         token = self._gate.next()
         self.busy = True
 
@@ -137,19 +143,50 @@ class BluetoothPage(Gtk.Box):
 
     def _render(self, state: dict):
         adapter = state.get("adapter")
+        rfkill = state.get("rfkill") if isinstance(state.get("rfkill"), dict) else {}
         self.adapter_path = adapter.get("path") if isinstance(adapter, dict) else None
         powered = bool(isinstance(adapter, dict) and adapter.get("powered"))
+        power_state = str(adapter.get("power_state") or "") if isinstance(adapter, dict) else ""
+        hard_blocked = bool(
+            (isinstance(adapter, dict) and adapter.get("hard_blocked"))
+            or rfkill.get("hard_blocked")
+        )
+        soft_blocked = bool(
+            (isinstance(adapter, dict) and (adapter.get("soft_blocked") or power_state == "off-blocked"))
+            or rfkill.get("soft_blocked")
+        )
+        self._hard_blocked = hard_blocked
+        self._soft_blocked = soft_blocked
+        self._can_unblock_without_adapter = (adapter is None and soft_blocked and not hard_blocked)
+        can_toggle = (adapter is not None and (powered or not hard_blocked)) or self._can_unblock_without_adapter
         self._discovering = bool(isinstance(adapter, dict) and adapter.get("discovering"))
         with guarded(self, "_guard"):
-            self.power_switch.set_sensitive(adapter is not None)
+            self.power_switch.set_sensitive(can_toggle)
             self.power_switch.set_active(powered)
             self.power_switch.set_state(powered)
         self.scan_btn.set_sensitive(powered)
         self.scan_btn.set_label(
             tr("Stop scanning", "停止扫描") if self._discovering else tr("Scan nearby devices (15s)", "扫描附近设备（15 秒）")
         )
-        if not adapter:
+        if self._sticky_notice:
+            self._set_notice(self._sticky_notice)
+        elif hard_blocked and not powered:
+            self._set_notice(tr(
+                "Bluetooth is locked by a hardware kill switch (rfkill hard block). Disable the physical switch or BIOS/UEFI lock first.",
+                "蓝牙已被硬件开关锁定（rfkill 硬禁用），请先关闭机身物理无线开关或 BIOS/UEFI 锁定。",
+            ))
+        elif not adapter and self._can_unblock_without_adapter:
+            self._set_notice(tr(
+                "Bluetooth is soft-blocked (rfkill). Turn the switch on to unblock Bluetooth automatically (Wi-Fi stays unchanged).",
+                "蓝牙当前处于软件禁用状态（rfkill 软禁用）。开启开关将自动仅解除蓝牙禁用（不影响 Wi-Fi）。",
+            ))
+        elif not adapter:
             self._set_notice(state.get("error") or tr("No Bluetooth adapter detected.", "未检测到蓝牙适配器。"))
+        elif soft_blocked and not powered:
+            self._set_notice(tr(
+                "Bluetooth is soft-blocked (rfkill). Turn the switch on to unblock and power on the adapter (Wi-Fi stays unchanged).",
+                "蓝牙当前处于软件禁用状态（rfkill 软禁用）。开启开关将自动解除蓝牙禁用并通电（不影响 Wi-Fi）。",
+            ))
         else:
             self._set_notice("")
 
@@ -234,17 +271,61 @@ class BluetoothPage(Gtk.Box):
             self.found_box.show_all()
 
     def _on_power_toggle(self, _switch, state):
-        if self._guard or not self.adapter_path:
+        if self._guard:
             return False
+        target = bool(state)
+        prev = bool(self.power_switch.get_state())
         path = self.adapter_path
+        if not path and not (target and self._can_unblock_without_adapter):
+            with guarded(self, "_guard"):
+                self.power_switch.set_active(prev)
+                self.power_switch.set_state(prev)
+            return True
+        if target and self._hard_blocked:
+            msg = tr(
+                "Bluetooth is locked by a hardware kill switch (rfkill hard block). Disable the physical switch or BIOS/UEFI lock first.",
+                "蓝牙已被硬件开关锁定（rfkill 硬禁用），请先关闭机身物理无线开关或 BIOS/UEFI 锁定。",
+            )
+            self._sticky_notice = msg
+            self._set_notice(msg)
+            with guarded(self, "_guard"):
+                self.power_switch.set_active(prev)
+                self.power_switch.set_state(prev)
+            return True
+        self._sticky_notice = ""
         self._gate.invalidate()
         set_widgets_sensitive((self.power_switch, self.scan_btn), False)
-        self.panel.work(
-            lambda: backend.set_power(path, bool(state)),
-            lambda _: self.refresh(),
-            lambda err: (self._set_notice(str(err)), set_widgets_sensitive((self.power_switch,), True), self.refresh()),
-            commit=True,
-        )
+        if target and self._soft_blocked:
+            self._set_notice(tr("Unblocking and enabling Bluetooth…", "正在解除蓝牙软禁用并开启…"))
+        elif target:
+            self._set_notice(tr("Enabling Bluetooth…", "正在开启蓝牙…"))
+        else:
+            self._set_notice(tr("Disabling Bluetooth…", "正在关闭蓝牙…"))
+
+        op = (lambda: backend.set_power(path, target)) if path else backend.enable_bluetooth
+
+        def _on_ok(_res):
+            if not widget_alive(self, self.panel):
+                return
+            self._sticky_notice = ""
+            self.refresh()
+
+        def _on_err(err):
+            if not widget_alive(self, self.panel):
+                return
+            msg = str(err)
+            self._sticky_notice = msg
+            with guarded(self, "_guard"):
+                self.power_switch.set_active(prev)
+                self.power_switch.set_state(prev)
+            set_widgets_sensitive((self.power_switch,), not self._hard_blocked or prev)
+            self._set_notice(msg)
+            fb = getattr(self.panel, "feedback", None)
+            if callable(fb):
+                fb(msg, True)
+            self.refresh(preserve_notice=True)
+
+        self.panel.work(op, _on_ok, _on_err, commit=True)
         return True
 
     def _toggle_scan(self):
