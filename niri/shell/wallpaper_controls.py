@@ -852,29 +852,34 @@ class WallpaperControls(_WallpaperPlaylistMixin, _WallpaperActionsMixin, Gtk.Box
 
     def _sync_monitor_ui(self) -> None:
         layout = self.mon_cfg.get("layout", "clone")
-        if self.target_monitor and (len(self.outputs) > 1 or layout == "per-monitor"):
-            self.displays_btn.set_label(tr(f"Displays ({self.target_monitor})", f"显示器 ({self.target_monitor})"))
-        elif self.target_monitor:
-            self.displays_btn.set_label(tr(f"Display ({self.target_monitor})", f"显示器 ({self.target_monitor})"))
-        else:
-            self.displays_btn.set_label(tr("Displays", "显示器"))
+        displays_btn = getattr(self, "displays_btn", None)
+        if displays_btn is not None:
+            if self.target_monitor and (len(self.outputs) > 1 or layout == "per-monitor"):
+                displays_btn.set_label(tr(f"Displays ({self.target_monitor})", f"显示器 ({self.target_monitor})"))
+            elif self.target_monitor:
+                displays_btn.set_label(tr(f"Display ({self.target_monitor})", f"显示器 ({self.target_monitor})"))
+            else:
+                displays_btn.set_label(tr("Displays", "显示器"))
 
-        if layout == "per-monitor" and self.target_monitor:
-            self.target_monitor_lbl.set_text(
-                tr(f"Target: {self.target_monitor} (independent)", f"目标显示器: {self.target_monitor}（独立）")
-            )
-        elif layout == "span":
-            self.target_monitor_lbl.set_text(tr("Target: All displays (span)", "目标显示器: 全部（拼接）"))
-        elif self.target_monitor:
-            self.target_monitor_lbl.set_text(
-                tr(f"Target: {self.target_monitor} (clone)", f"目标显示器: {self.target_monitor}（克隆）")
-            )
-        else:
-            self.target_monitor_lbl.set_text(tr("Target: All displays (clone)", "目标显示器: 全部（克隆）"))
+        target_lbl = getattr(self, "target_monitor_lbl", None)
+        if target_lbl is not None:
+            if layout == "per-monitor" and self.target_monitor:
+                target_lbl.set_text(
+                    tr(f"Target: {self.target_monitor} (independent)", f"目标显示器: {self.target_monitor}（独立）")
+                )
+            elif layout == "span":
+                target_lbl.set_text(tr("Target: All displays (span)", "目标显示器: 全部（拼接）"))
+            elif self.target_monitor:
+                target_lbl.set_text(
+                    tr(f"Target: {self.target_monitor} (clone)", f"目标显示器: {self.target_monitor}（克隆）")
+                )
+            else:
+                target_lbl.set_text(tr("Target: All displays (clone)", "目标显示器: 全部（克隆）"))
 
-        if hasattr(self, "pop_layout_combo"):
+        pop_combo = getattr(self, "pop_layout_combo", None)
+        if pop_combo is not None:
             with guarded(self, "_mon_guard"):
-                self.pop_layout_combo.set_active_id(layout)
+                pop_combo.set_active_id(layout)
 
     def _rebuild_displays_popover(self) -> None:
         clear_container(self.pop_monitors_box)
