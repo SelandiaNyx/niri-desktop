@@ -501,6 +501,67 @@ EXPERIENCE_BOOST_REPO: tuple[str, ...] = (
     "lsp-plugins-lv2",
 )
 
+HERO_SUITE_IDS: tuple[str, ...] = ("full", "base")
+ADDON_SUITE_IDS: tuple[str, ...] = (
+    "experience_boost",
+    "gaming_perf",
+    "dev_containers",
+    "media_capture",
+    "ops_backup",
+)
+SUITE_ORDER: tuple[str, ...] = HERO_SUITE_IDS + ADDON_SUITE_IDS
+
+_BASE_PKG_ROLES: dict[str, tuple[str, str]] = {
+    "alacritty": ("GPU-accelerated Wayland terminal emulator", "GPU 加速 Wayland 终端模拟器"),
+    "fcitx5-gtk": ("Fcitx 5 input method module for GTK apps", "GTK 应用的 Fcitx5 输入法模块"),
+    "fcitx5-qt": ("Fcitx 5 input method module for Qt apps", "Qt 应用的 Fcitx5 输入法模块"),
+    "gcr-4": ("GNOME crypto prompt and keyring service", "密钥环加密提示与证书服务"),
+    "gtk-layer-shell": ("Wayland layer-shell library for GTK 3", "GTK3 的 Wayland 图层面板支持库"),
+    "gtk3": ("GTK 3 widget toolkit for Control Center", "控制中心与面板使用的 GTK3 界面库"),
+    "noto-fonts": ("Core Noto Latin and UI sans-serif fonts", "Noto 基础拉丁与界面无衬线字体"),
+    "noto-fonts-emoji": ("Color emoji font fallback set", "彩色 Emoji 表情回退字体集"),
+    "python": ("Python 3 runtime for shell scripts and UI", "桌面面板与脚本使用的 Python3 运行时"),
+    "python-cairo": ("Cairo vector drawing bindings for Python", "Python 的 Cairo 矢量绘图绑定库"),
+    "python-gobject": ("PyGObject bindings for GTK and GLib", "Python 的 PyGObject 界面绑定库"),
+    "rust": ("Rust toolchain for bar and launcher binaries", "顶栏与启动器组件所需的 Rust 工具链"),
+    "xdg-desktop-portal-gtk": ("GTK file chooser and settings portal", "GTK 文件选择器与系统设置门户"),
+    "xdg-desktop-portal-wlr": ("Wayland screen-capture portal backend", "Wayland 录屏与屏幕共享门户后端"),
+}
+
+
+def package_catalog_index(*, base_pkgs: set[str] | frozenset[str] | None = None) -> dict[str, dict]:
+    """Return a package-name lookup of source, required flag, and bilingual role."""
+    if base_pkgs is None:
+        br, ba = parse_base_packages_txt()
+        core_set: set[str] | frozenset[str] = set(br) | set(ba)
+    else:
+        core_set = base_pkgs
+    index: dict[str, dict] = {}
+    for deps in SUBMENU_DEPS.values():
+        for dep in deps:
+            prev = index.get(dep.package)
+            is_req = bool(dep.required or dep.package in core_set)
+            if prev is None:
+                index[dep.package] = {
+                    "package": dep.package,
+                    "source": dep.source,
+                    "role_en": dep.role_en,
+                    "role_zh": dep.role_zh,
+                    "required": is_req,
+                }
+            elif is_req and not prev["required"]:
+                prev["required"] = True
+    for pkg, (en, zh) in _BASE_PKG_ROLES.items():
+        if pkg not in index:
+            index[pkg] = {
+                "package": pkg,
+                "source": "repo",
+                "role_en": en,
+                "role_zh": zh,
+                "required": pkg in core_set,
+            }
+    return index
+
 
 def suite_definitions(*, packages_txt: Path | None = None) -> dict[str, dict]:
     """Build authoritative one-click installation suite definitions (zero duplicates)."""
@@ -533,10 +594,11 @@ def suite_definitions(*, packages_txt: Path | None = None) -> dict[str, dict]:
     return {
         "base": {
             "id": "base",
-            "title_en": "Base Essential Suite Only",
-            "title_zh": "仅安装基础包",
+            "title_en": "Base Essential Suite",
+            "title_zh": "基础核心套件",
             "subtitle_en": "Core Niri desktop packages without redundant legacy tray applets (synced with packages.txt).",
             "subtitle_zh": "核心 Niri 桌面软件包，不包含已被原生替代的旧托盘工具（与 packages.txt 同步）。",
+            "icon": "emblem-system-symbolic",
             "tier": "base",
             "repo": base_repo,
             "aur": base_aur,
@@ -547,6 +609,7 @@ def suite_definitions(*, packages_txt: Path | None = None) -> dict[str, dict]:
             "title_zh": "完整推荐桌面套件",
             "subtitle_en": "Base suite plus optional tools for all 25 Control Center pages: sched_ext, MangoHud, Docker/Waydroid, Snapper, Restic, Satty, VA-API capture, EasyEffects and QEMU/KVM.",
             "subtitle_zh": "基础包加全部 25 个控制中心页面可选工具：sched_ext、游戏叠层、Docker/Waydroid、Snapper、Restic、截图标注、硬件录屏、均衡器与虚拟化。",
+            "icon": "system-software-install-symbolic",
             "tier": "full",
             "repo": full_repo,
             "aur": full_aur,
@@ -557,6 +620,7 @@ def suite_definitions(*, packages_txt: Path | None = None) -> dict[str, dict]:
             "title_zh": "常用功能扩展包",
             "subtitle_en": "Official Arch packages extending this desktop: scx-scheds (BPF), satty (annotate), btop, gpu-screen-recorder (VA-API), Chinese OCR and EasyEffects LV2 plugins.",
             "subtitle_zh": "官方源常用扩展工具：scx-scheds 低延迟调度、Satty 截图标注、btop、VA-API 硬件录屏、中文 OCR 与 EasyEffects 均衡器插件。",
+            "icon": "applications-utilities-symbolic",
             "tier": "addon",
             "repo": list(EXPERIENCE_BOOST_REPO),
             "aur": [],
@@ -567,6 +631,7 @@ def suite_definitions(*, packages_txt: Path | None = None) -> dict[str, dict]:
             "title_zh": "性能调优与游戏工具包",
             "subtitle_en": "Power profiles, scx-scheds, ZRAM, EarlyOOM, GameMode, MangoHud, Gamescope, ProtonPlus & Waydroid.",
             "subtitle_zh": "动态性能档位、sched_ext、ZRAM、EarlyOOM、GameMode、MangoHud、Gamescope、ProtonPlus 与 Waydroid。",
+            "icon": "input-gaming-symbolic",
             "tier": "addon",
             "repo": gp_r,
             "aur": gp_a,
@@ -577,6 +642,7 @@ def suite_definitions(*, packages_txt: Path | None = None) -> dict[str, dict]:
             "title_zh": "容器、虚拟化与远程串流包",
             "subtitle_en": "Docker, Distrobox, Flatpak, QEMU/Libvirt, Ollama, Sunshine, SSH, Syncthing & Scrcpy.",
             "subtitle_zh": "Docker、Distrobox、Flatpak、QEMU 虚拟机、Ollama 本地 AI、Sunshine 串流与 Scrcpy。",
+            "icon": "applications-engineering-symbolic",
             "tier": "addon",
             "repo": dc_r,
             "aur": dc_a,
@@ -587,6 +653,7 @@ def suite_definitions(*, packages_txt: Path | None = None) -> dict[str, dict]:
             "title_zh": "截屏录屏、音效与动态壁纸包",
             "subtitle_en": "Satty, gpu-screen-recorder, Chinese OCR, EasyEffects + LV2 plugins, wlsunset, mpvpaper & Wallpaper Engine.",
             "subtitle_zh": "Satty 标注、硬件录屏、中文 OCR、EasyEffects 均衡器插件、硬件夜览与动态壁纸引擎。",
+            "icon": "audio-x-generic-symbolic",
             "tier": "addon",
             "repo": mc_r,
             "aur": mc_a,
@@ -597,10 +664,33 @@ def suite_definitions(*, packages_txt: Path | None = None) -> dict[str, dict]:
             "title_zh": "系统快照、Restic 备份与运维包",
             "subtitle_en": "Snapper, snap-pac, grub-btrfs, Restic, UFW, SMART health, CUPS, fwupd, nvtop & btop.",
             "subtitle_zh": "Btrfs 自动快照与引导回滚、Restic 加密备份、UFW 防火墙、硬盘 SMART、固件更新与监控工具。",
+            "icon": "drive-harddisk-symbolic",
             "tier": "addon",
             "repo": ob_r,
             "aur": ob_a,
         },
+    }
+
+
+def _pkg_present(name: str, pkgs: set[str] | frozenset[str]) -> bool:
+    return name in pkgs or (name == "paru" and "yay" in pkgs)
+
+
+def _evaluate_suite(spec: dict, pkgs: set[str] | frozenset[str]) -> dict:
+    missing_repo = [p for p in spec["repo"] if not _pkg_present(p, pkgs)]
+    missing_aur = [p for p in spec["aur"] if not _pkg_present(p, pkgs)]
+    total = len(spec["repo"]) + len(spec["aur"])
+    missing_count = len(missing_repo) + len(missing_aur)
+    return {
+        **spec,
+        "title": tr(spec["title_en"], spec["title_zh"]),
+        "subtitle": tr(spec["subtitle_en"], spec["subtitle_zh"]),
+        "total": total,
+        "installed_count": total - missing_count,
+        "missing_count": missing_count,
+        "missing_repo": missing_repo,
+        "missing_aur": missing_aur,
+        "all_installed": missing_count == 0,
     }
 
 
@@ -614,30 +704,77 @@ def suite_status(
     suites = suite_definitions(packages_txt=packages_txt)
     if suite_id not in suites:
         raise ValueError(f"Unknown suite: {suite_id}")
-    spec = suites[suite_id]
     pkgs = installed_pacman_packages() if installed_pkgs is None else installed_pkgs
+    return _evaluate_suite(suites[suite_id], pkgs)
 
-    def _present(name: str) -> bool:
-        if name in pkgs:
-            return True
-        if name == "paru" and "yay" in pkgs:
-            return True
-        return False
 
-    missing_repo = [p for p in spec["repo"] if not _present(p)]
-    missing_aur = [p for p in spec["aur"] if not _present(p)]
-    total = len(spec["repo"]) + len(spec["aur"])
-    missing_count = len(missing_repo) + len(missing_aur)
+def suite_package_items(
+    status: dict,
+    *,
+    catalog: dict[str, dict] | None = None,
+) -> list[dict]:
+    """Return sorted structured package rows (missing first, then alphabetical)."""
+    meta_map = package_catalog_index() if catalog is None else catalog
+    missing_set = set(status["missing_repo"]) | set(status["missing_aur"])
+    pairs = [(p, "repo") for p in status["repo"]] + [(p, "aur") for p in status["aur"]]
+    pairs.sort(key=lambda pair: (pair[0] not in missing_set, pair[0]))
+    rows: list[dict] = []
+    for pkg_name, src in pairs:
+        meta = meta_map.get(pkg_name)
+        role = tr(meta["role_en"], meta["role_zh"]) if meta else ""
+        required = bool(meta["required"]) if meta else (status.get("tier") == "base")
+        rows.append({
+            "package": pkg_name,
+            "source": src,
+            "required": required,
+            "installed": pkg_name not in missing_set,
+            "role": role,
+        })
+    return rows
+
+
+def suites_overview(
+    installed_pkgs: set[str] | None = None,
+    *,
+    packages_txt: Path | None = None,
+) -> dict:
+    """Single-pass summary across all declared software suites."""
+    defs = suite_definitions(packages_txt=packages_txt)
+    pkgs = installed_pacman_packages() if installed_pkgs is None else installed_pkgs
+    base_spec = defs.get("base", {})
+    base_set = frozenset(base_spec.get("repo", ())) | frozenset(base_spec.get("aur", ()))
+    catalog = package_catalog_index(base_pkgs=base_set)
+
+    statuses = {sid: _evaluate_suite(defs[sid], pkgs) for sid in SUITE_ORDER if sid in defs}
+    unique_repo: set[str] = set()
+    unique_aur: set[str] = set()
+    for st in statuses.values():
+        unique_repo.update(st["repo"])
+        unique_aur.update(st["aur"])
+    unique_all = unique_repo | unique_aur
+    unique_missing = {p for p in unique_all if not _pkg_present(p, pkgs)}
+    missing_required = sum(
+        1 for p in unique_missing
+        if (catalog.get(p) or {}).get("required", p in base_set)
+    )
+    missing_optional = len(unique_missing) - missing_required
+    suites_total = len(statuses)
+    suites_ready = sum(1 for st in statuses.values() if st["all_installed"])
+    suites_pending = suites_total - suites_ready
     return {
-        **spec,
-        "title": tr(spec["title_en"], spec["title_zh"]),
-        "subtitle": tr(spec["subtitle_en"], spec["subtitle_zh"]),
-        "total": total,
-        "installed_count": total - missing_count,
-        "missing_count": missing_count,
-        "missing_repo": missing_repo,
-        "missing_aur": missing_aur,
-        "all_installed": missing_count == 0,
+        "suites": statuses,
+        "catalog": catalog,
+        "suites_total": suites_total,
+        "suites_ready": suites_ready,
+        "suites_pending": suites_pending,
+        "unique_total": len(unique_all),
+        "unique_repo": len(unique_repo),
+        "unique_aur": len(unique_aur),
+        "unique_installed": len(unique_all) - len(unique_missing),
+        "unique_missing": len(unique_missing),
+        "missing_required": missing_required,
+        "missing_optional": missing_optional,
+        "all_ready": suites_pending == 0,
     }
 
 
