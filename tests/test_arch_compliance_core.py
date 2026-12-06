@@ -621,8 +621,8 @@ class TestArchWikiCoreCompliance(unittest.TestCase):
         self.assertEqual(daemon_check["status"], "ok")
         _ = by_title
 
-    def test_capability_registry_preserves_exact_63_keys_contract(self):
-        self.assertEqual(len(capability_registry.CAPABILITIES), 63)
+    def test_capability_registry_preserves_exact_64_keys_contract(self):
+        self.assertEqual(len(capability_registry.CAPABILITIES), 64)
         self.assertEqual(set(capability_registry.CAPABILITIES), set(capability_registry.BINDINGS))
         self.assertEqual(set(capability_registry.CAPABILITIES), set(frontend_state.DEFAULTS))
 

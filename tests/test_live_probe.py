@@ -155,7 +155,7 @@ class LiveProbeUnitTests(unittest.TestCase):
 
     def test_capability_bindings_complete_and_mirror_throttled(self):
         self.assertEqual(set(capability_registry.BINDINGS), set(capability_registry.CAPABILITIES))
-        self.assertEqual(len(capability_registry.CAPABILITIES), 63)
+        self.assertEqual(len(capability_registry.CAPABILITIES), 64)
         self.assertEqual(capability_registry.BINDINGS["perf.swappiness"], "sys.sysctl_zram")
         self.assertEqual(capability_registry.BINDINGS["perf.scx_scheduler"], "sys.scx")
         self.assertEqual(capability_registry.BINDINGS["sound.pw_quantum"], "desk.pipewire")

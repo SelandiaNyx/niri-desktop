@@ -804,5 +804,50 @@ class StorageFstabAutomountTests(unittest.TestCase):
         self.assertEqual(btns_en, ["Mount now", "Switch to boot mount", "Unmount", "Switch to on-demand"])
 
 
+class TestGamingMuteWallpaperSwitch(unittest.TestCase):
+    def test_capability_live_probe_and_immediate_unmute(self) -> None:
+        import capability_registry
+        import live_probe
+        import performance_backend as pb
+        import system_tweaks_backend as tweaks
+
+        cap = capability_registry.CAPABILITIES.get("perf.gaming_mute_wallpaper")
+        self.assertIsNotNone(cap)
+        self.assertTrue(cap.wired)
+        self.assertTrue(cap.default)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "XDG_STATE_HOME": tmp,
+                "XDG_CONFIG_HOME": tmp,
+                "XDG_CACHE_HOME": tmp,
+            }
+            with patch.dict(os.environ, env, clear=False), \
+                 patch.object(pb, "_apply_wallpaper_game_mute", return_value=True) as m_mute, \
+                 patch.object(tweaks, "notify_bar_prefs_changed"):
+                # Default True
+                lv_init = live_probe.probe_live_value("perf.gaming_mute_wallpaper", mirror=False)
+                self.assertTrue(lv_init.value)
+
+                # Disabling immediately releases game mute
+                ok, _ = capability_registry.apply_value("perf.gaming_mute_wallpaper", False)
+                self.assertTrue(ok)
+                m_mute.assert_called_once_with(False)
+                self.assertFalse(pb.read_state()["gaming_mute_wallpaper"])
+                lv_off = live_probe.probe_live_value("perf.gaming_mute_wallpaper", mirror=False)
+                self.assertFalse(lv_off.value)
+
+                # Re-enabling persists True without forcing an immediate mute outside a game
+                m_mute.reset_mock()
+                ok_on, _ = capability_registry.apply_value("perf.gaming_mute_wallpaper", True)
+                self.assertTrue(ok_on)
+                m_mute.assert_not_called()
+                self.assertTrue(pb.read_state()["gaming_mute_wallpaper"])
+
+                # apply_subsystems=False skips runtime IPC
+                pb.set_auto_policy(gaming_mute_wallpaper=False, apply_subsystems=False)
+                m_mute.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

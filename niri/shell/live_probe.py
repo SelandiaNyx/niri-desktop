@@ -1168,6 +1168,7 @@ _EXACT_HANDLERS = {
     "perf.auto_dynamic": _probe_perf_key,
     "perf.work_mode": _probe_perf_key,
     "perf.gaming_auto_dnd": _probe_perf_key,
+    "perf.gaming_mute_wallpaper": _probe_perf_key,
     "perf.gaming_pause_wallpaper": _probe_perf_key,
     "perf.gaming_vrr": _probe_perf_key,
     "perf.gaming_low_latency_audio": _probe_perf_key,

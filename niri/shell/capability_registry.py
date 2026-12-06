@@ -103,6 +103,7 @@ _REGISTRY_LIST: tuple[Capability, ...] = (
     _cap("perf.gaming_vrr", True, requires=("niri",), wired=True),
     _cap("perf.gaming_low_latency_audio", True, requires=("pipewire",), wired=True),
     _cap("perf.gaming_auto_dnd", True, requires=("swaync",), wired=True),
+    _cap("perf.gaming_mute_wallpaper", True, wired=True),
     _cap("perf.gaming_pause_wallpaper", False, wired=True),
     _cap("perf.scx_scheduler", "disabled", requires=("scx-scheds",), wired=True),
     _cap("perf.earlyoom_enabled", True, requires=("earlyoom",), wired=True),
@@ -381,7 +382,8 @@ def _apply_value_inner(key: str, value, *, prev, installed_pkgs: set[str] | None
         tweaks.notify_bar_prefs_changed()
         return True, tr("Gaming VRR rule & policy updated", "游戏 VRR 规则与动态策略已生效")
     if key in ("perf.auto_dynamic", "perf.work_mode",
-               "perf.gaming_low_latency_audio", "perf.gaming_auto_dnd", "perf.gaming_pause_wallpaper"):
+               "perf.gaming_low_latency_audio", "perf.gaming_auto_dnd",
+               "perf.gaming_mute_wallpaper", "perf.gaming_pause_wallpaper"):
         import performance_backend
         field = key.split(".", 1)[1]
         st = performance_backend.set_auto_policy(**{field: value})

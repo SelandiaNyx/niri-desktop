@@ -167,6 +167,21 @@ class WallpaperSettingsView(Gtk.Box):
         self.auto_mute_sw.set_active(bool(eng.get("auto_mute", False)))
         self._row(card, tr("Auto-mute when other apps play audio", "其他应用发声时自动静音场景壁纸"), self.auto_mute_sw)
 
+        self.game_mute_sw = Gtk.Switch()
+        self.game_mute_sw.set_active(True)
+        self.game_mute_sw.set_state(True)
+        self.game_mute_sw.set_sensitive(False)
+        self.game_mute_sw.connect("state-set", self._toggle_game_mute)
+        self._row(
+            card,
+            tr("Auto-mute wallpaper on foreground game window", "切到前台游戏窗口时自动静音壁纸"),
+            self.game_mute_sw,
+            tr("Applies immediately to both video and scene wallpapers; synced with Performance › Auto-switch policy.",
+               "立即生效，同时作用于视频与场景壁纸；与「性能与调优」页面中的同名策略保持同步。"),
+        )
+        self._refresh_game_mute()
+        page.connect("map", lambda *_a: self._refresh_game_mute())
+
         save_btn = pack(card, button(tr("Apply performance settings", "保存并应用性能设置"), self._save_performance))
         style(save_btn, "accent-button")
         return page
@@ -530,6 +545,75 @@ class WallpaperSettingsView(Gtk.Box):
             self.owner.notice.set_text(tr("Wallpaper theme color sync updated.", "壁纸取色联动已更新。"))
 
         def failed(err):
+            if widget_alive(sw_widget, self.owner.panel):
+                with guarded(self, "_guard"):
+                    sw_widget.set_active(not desired)
+                    sw_widget.set_state(not desired)
+                sw_widget.set_sensitive(True)
+            self.owner.failed(err)
+
+        self.owner.panel.work(work, done, failed, commit=True)
+        return True
+
+    def _refresh_game_mute(self) -> None:
+        sw_widget = getattr(self, "game_mute_sw", None)
+        if sw_widget is None or getattr(self, "_game_mute_busy", False):
+            return
+
+        def _probe() -> bool:
+            import performance_backend
+            return bool(performance_backend.read_state().get("gaming_mute_wallpaper", True))
+
+        def _apply(enabled: bool) -> None:
+            if getattr(self, "_game_mute_busy", False) or not widget_alive(sw_widget, self.owner.panel):
+                return
+            with guarded(self, "_guard"):
+                sw_widget.set_active(bool(enabled))
+                sw_widget.set_state(bool(enabled))
+            sw_widget.set_sensitive(True)
+
+        self.owner.panel.work(
+            _probe,
+            _apply,
+            lambda _e: set_widgets_sensitive((sw_widget,), True) if widget_alive(sw_widget, self.owner.panel) else None,
+        )
+
+    def _toggle_game_mute(self, sw_widget, state: bool) -> bool:
+        if getattr(self, "_guard", False):
+            return False
+        desired = bool(state)
+        self._game_mute_busy = True
+        sw_widget.set_sensitive(False)
+
+        def work() -> None:
+            import capability_registry
+            ok, msg = capability_registry.apply_value("perf.gaming_mute_wallpaper", desired)
+            if not ok:
+                raise RuntimeError(msg or "Failed to update foreground game mute policy")
+
+        def done(_res) -> None:
+            self._game_mute_busy = False
+            if not widget_alive(sw_widget, self.owner.panel):
+                return
+            with guarded(self, "_guard"):
+                sw_widget.set_active(desired)
+                sw_widget.set_state(desired)
+            sw_widget.set_sensitive(True)
+            try:
+                import omni_ui
+                live = getattr(omni_ui, "LIVE", None)
+                if live is not None and hasattr(live, "refresh_key"):
+                    live.refresh_key("perf.gaming_mute_wallpaper")
+            except (ImportError, AttributeError, RuntimeError) as exc:
+                _LOG.debug("Could not refresh LIVE perf.gaming_mute_wallpaper: %s", exc)
+            self.owner.notice.set_text(
+                tr("Foreground game wallpaper auto-mute enabled.", "已开启前台游戏自动静音壁纸。")
+                if desired
+                else tr("Foreground game wallpaper auto-mute disabled.", "已关闭前台游戏自动静音壁纸。")
+            )
+
+        def failed(err) -> None:
+            self._game_mute_busy = False
             if widget_alive(sw_widget, self.owner.panel):
                 with guarded(self, "_guard"):
                     sw_widget.set_active(not desired)

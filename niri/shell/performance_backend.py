@@ -902,6 +902,10 @@ def set_auto_policy(*, apply_subsystems: bool = True, **kwargs) -> dict:
                     subs.append(f"pipewire:{q_str}")
                     saved["subsystems_applied"] = subs
 
+        if "gaming_mute_wallpaper" in kwargs and kwargs["gaming_mute_wallpaper"] is not None:
+            if not dry and not bool(saved.get("gaming_mute_wallpaper", True)):
+                _apply_wallpaper_game_mute(False)
+
         if "gaming_pause_wallpaper" in kwargs and kwargs["gaming_pause_wallpaper"] is not None:
             new_wp_pause = bool(saved.get("gaming_pause_wallpaper", False))
             cur_auto_wp = bool(saved.get("auto_wallpaper_paused", False))

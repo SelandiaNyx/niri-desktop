@@ -224,10 +224,16 @@ class PerformancePage(_PerfGpuMixin, _PerfRulesMixin, Gtk.Box):
                "退出游戏后自动还原先前的 SwayNC 勿扰状态"),
         )[0])
         pack(auto_card, omni_switch(
+            self.panel, "perf.gaming_mute_wallpaper",
+            tr("Auto-mute wallpaper when a game window is focused", "切到前台游戏窗口时自动静音壁纸"),
+            tr("Mutes live/video wallpaper audio while a game is in focus and restores it shortly after switching away",
+               "前台聚焦游戏窗口时自动静音动态/视频壁纸声音，切出窗口后短暂延迟自动恢复"),
+        )[0])
+        pack(auto_card, omni_switch(
             self.panel, "perf.gaming_pause_wallpaper",
             tr("Pause video wallpaper in Gaming or Power Saver mode", "游戏或节能模式下暂停动态视频壁纸"),
-            tr("Foreground games automatically mute wallpaper audio; manually paused wallpapers stay paused on exit",
-               "前台运行游戏时已默认自动静音壁纸；勾选后仅自动暂停，退出时不会恢复你手动暂停的壁纸"),
+            tr("Pauses wallpaper automatically in Gaming/Eco mode; manually paused wallpapers stay paused on exit",
+               "游戏或节能模式下自动暂停壁纸，退出时不会恢复你手动暂停的壁纸"),
         )[0])
         grid_add(grid, auto_card)
 
