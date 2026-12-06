@@ -2,12 +2,18 @@
 from __future__ import annotations
 
 import shutil
-import subprocess
 
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
 
+from _panel_runtime import (
+    AsyncGate,
+    clear_container,
+    copy_to_clipboard,
+    set_widgets_sensitive,
+    widget_alive,
+)
 from control_widgets import (
     card_grid,
     data_row,
@@ -21,13 +27,9 @@ from control_widgets import (
 from i18n import tr
 from metrics import format_bytes
 from omni_ui import (
-    DependencyStrip,
     SubtabBar,
     bento_card,
     omni_action_grid,
-    omni_combo,
-    omni_slider,
-    omni_switch,
 )
 import package_docker_backend as backend
 import software_deps
@@ -44,8 +46,11 @@ class PackagesPage(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.panel = panel
         self.busy = False
+        self._gate = AsyncGate()
+        self._suites_gate = AsyncGate()
         self.suite_cards: dict[str, Gtk.Box] = {}
         self.suite_install_buttons: dict[str, Gtk.Button | None] = {}
+        self.connect("destroy", lambda *_: self.suspend())
         wide = getattr(panel, "panel_width", 1200) >= 1020
 
         # Missing packages are auto-detected inline inside each feature card.
@@ -76,9 +81,9 @@ class PackagesPage(Gtk.Box):
                "可选择仅安装基础核心包，或安装覆盖全部 25 个控制中心页面的完整推荐套件（通过 pacman 与 paru 安全更新安装）。"),
             "hint",
         ), True)
-        ref_btn = style(Gtk.Button(label=tr("Re-scan packages", "重新检测已装软件")), "small-button")
-        ref_btn.connect("clicked", lambda _: self.render_suites())
-        pack(hdr, ref_btn)
+        self.rescan_suites_btn = style(Gtk.Button(label=tr("Re-scan packages", "重新检测已装软件")), "small-button")
+        self.rescan_suites_btn.connect("clicked", lambda _: self._refresh_suites_async())
+        pack(hdr, self.rescan_suites_btn)
 
         self.hero_suites_grid = pack(page, card_grid(wide, 12))
         pack(page, wrap_label(tr("OPTIONAL FEATURE PACKS", "按需功能扩展包"), "section-title"))
@@ -184,13 +189,32 @@ class PackagesPage(Gtk.Box):
         self.panel.launch_external(cmd)
         self.panel.feedback(tr(f"Opened terminal installer for {st['title']}", f"已在终端启动安装：{st['title']}"))
 
+    def suspend(self):
+        self._gate.invalidate()
+        self._suites_gate.invalidate()
+        self.busy = False
+
+    def _refresh_suites_async(self):
+        token = self._suites_gate.next()
+        btn = getattr(self, "rescan_suites_btn", None)
+        set_widgets_sensitive((btn,), False)
+
+        def _done(pkgs):
+            if not self._suites_gate.is_current(token) or not widget_alive(self, self.panel):
+                return
+            set_widgets_sensitive((btn,), True)
+            self.render_suites(installed_pkgs=pkgs)
+
+        def _failed(err):
+            if not self._suites_gate.is_current(token) or not widget_alive(self, self.panel):
+                return
+            set_widgets_sensitive((btn,), True)
+            self._set_notice(str(err))
+
+        self.panel.work(software_deps.installed_pacman_packages, _done, _failed)
+
     def _copy_cmd(self, cmd: str):
-        self.panel.work(
-            lambda: subprocess.run(["wl-copy"], input=cmd, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=True),
-            lambda _: self.panel.feedback(tr("Install command copied to clipboard", "安装命令已复制到剪贴板")),
-            lambda err: self.panel.feedback(str(err), True),
-            commit=True,
-        )
+        copy_to_clipboard(self.panel, cmd, tr("Install command copied to clipboard", "安装命令已复制到剪贴板"))
 
     def _build_pacman(self, wide: bool) -> Gtk.Box:
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -278,22 +302,34 @@ class PackagesPage(Gtk.Box):
         self.notice.set_visible(bool(message))
 
     def _clear_confirm(self):
-        for child in self.confirm_slot.get_children():
-            child.destroy()
+        clear_container(self.confirm_slot)
         self.confirm_slot.hide()
 
     def refresh(self, *, check_updates: bool = False):
-        if self.busy:
-            return
+        token = self._gate.next()
         self.busy = True
         self.check_btn.set_sensitive(False)
         self._set_notice(tr("Checking Arch updates and Docker…", "正在检查软件包更新与 Docker 状态…")
                          if check_updates else tr("Reading packages and containers…", "正在读取软件包与容器状态…"))
 
         def read():
-            return backend.read_package_state(check_updates=check_updates), backend.read_docker_state()
+            return (
+                backend.read_package_state(check_updates=check_updates),
+                backend.read_docker_state(),
+                software_deps.detect_redundant_packages(),
+            )
 
-        self.panel.work(read, self._render, self._failed)
+        def _done(payload):
+            if not self._gate.is_current(token) or not widget_alive(self, self.panel):
+                return
+            self._render(payload)
+
+        def _failed(err):
+            if not self._gate.is_current(token) or not widget_alive(self, self.panel):
+                return
+            self._failed(err)
+
+        self.panel.work(read, _done, _failed)
 
     def _failed(self, err):
         self.busy = False
@@ -301,16 +337,21 @@ class PackagesPage(Gtk.Box):
         self._set_notice(str(err))
 
     def _render(self, payload):
-        pkg, dk = payload
+        if len(payload) == 3:
+            pkg, dk, redundant = payload
+        else:
+            pkg, dk = payload
+            redundant = software_deps.detect_redundant_packages()
+        pkg = pkg if isinstance(pkg, dict) else {}
+        dk = dk if isinstance(dk, dict) else {}
+        redundant = [r for r in (redundant or []) if isinstance(r, dict)]
         self.busy = False
         self.check_btn.set_sensitive(True)
         self._set_notice("")
 
         for container in (self.pkg_stats, self.updates_box, self.docker_box, self.redundant_box):
-            for child in container.get_children():
-                child.destroy()
+            clear_container(container)
 
-        redundant = software_deps.detect_redundant_packages()
         if not redundant:
             pack(self.redundant_box, wrap_label(
                 tr("No redundant legacy packages are installed.",
@@ -321,10 +362,10 @@ class PackagesPage(Gtk.Box):
             for item in redundant:
                 col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
                 col._row_expand = True
-                pack(col, wrap_label(item["package"], "control-label"))
-                pack(col, wrap_label(tr("Replaced by: ", "已替代为：") + item["replaced_by"], "hint"))
+                pack(col, wrap_label(str(item.get("package") or ""), "control-label"))
+                pack(col, wrap_label(tr("Replaced by: ", "已替代为：") + str(item.get("replaced_by") or ""), "hint"))
                 pack(self.redundant_box, data_row(col, status_badge(tr("Redundant", "可清理"), "warn")))
-            pkg_names = [r["package"] for r in redundant]
+            pkg_names = [str(r.get("package") or "") for r in redundant if r.get("package")]
             clean_btn = style(Gtk.Button(label=tr(f"Remove {len(pkg_names)} redundant packages (terminal)",
                                                   f"在终端安全卸载 {len(pkg_names)} 项冗余软件")), "accent-button")
             clean_btn.set_tooltip_text(software_deps.build_cleanup_command_preview(pkg_names))
@@ -335,20 +376,23 @@ class PackagesPage(Gtk.Box):
 
         pack(self.pkg_stats, data_row(
             wrap_label(tr("Installed packages", "已安装软件包"), "control-label"),
-            status_badge(str(pkg["installed_count"]), "info"),
+            status_badge(str(pkg.get("installed_count", 0)), "info"),
         ))
-        orphan_count = len(pkg["orphans"])
+        orphans = list(pkg.get("orphans") or [])
+        orphan_count = len(orphans)
         pack(self.pkg_stats, data_row(
             wrap_label(tr("Orphan packages", "孤立依赖包"), "control-label"),
             status_badge(str(orphan_count), "warn" if orphan_count else "ok"),
         ))
-        cache_lbl = f"{format_bytes(pkg['cache_bytes'])} ({pkg['cache_files']})"
+        cache_bytes = int(pkg.get("cache_bytes") or 0)
+        cache_files = int(pkg.get("cache_files") or 0)
+        cache_lbl = f"{format_bytes(cache_bytes)} ({cache_files})"
         pack(self.pkg_stats, data_row(
             wrap_label(tr("Pacman package cache", "Pacman 包缓存体积"), "control-label"),
-            status_badge(cache_lbl, "warn" if pkg["cache_bytes"] > 1024**3 else "info"),
+            status_badge(cache_lbl, "warn" if cache_bytes > 1024**3 else "info"),
         ))
 
-        if pkg["updates_checked"]:
+        if pkg.get("updates_checked"):
             used_fallback = bool(pkg.get("used_fallback_qu")) or (
                 not shutil.which("checkupdates") and bool(pkg.get("pacman_available", True))
             )
@@ -361,55 +405,60 @@ class PackagesPage(Gtk.Box):
                     ),
                     status_badge(tr("Cached DB", "本地缓存"), "warn"),
                 ))
-            total = len(pkg["updates"]) + len(pkg["aur_updates"])
+            updates = list(pkg.get("updates") or [])
+            aur_updates = list(pkg.get("aur_updates") or [])
+            total = len(updates) + len(aur_updates)
             if total == 0:
                 pack(self.updates_box, wrap_label(tr("System is up to date.", "所有软件包均为最新。"), "hint"))
             else:
                 pack(self.updates_box, wrap_label(
-                    tr(f"{len(pkg['updates'])} official + {len(pkg['aur_updates'])} AUR updates available:",
-                       f"发现 {len(pkg['updates'])} 个官方源更新 + {len(pkg['aur_updates'])} 个 AUR 更新："),
+                    tr(f"{len(updates)} official + {len(aur_updates)} AUR updates available:",
+                       f"发现 {len(updates)} 个官方源更新 + {len(aur_updates)} 个 AUR 更新："),
                     "control-label",
                 ))
-                for line in (pkg["updates"] + pkg["aur_updates"])[:14]:
+                for line in (updates + aur_updates)[:14]:
                     pack(self.updates_box, wrap_label(f"• {line}", "hint"))
                 if total > 14:
                     pack(self.updates_box, wrap_label(tr(f"… and {total - 14} more", f"… 还有 {total - 14} 项"), "hint"))
-        elif pkg["orphans"]:
+        elif orphans:
             pack(self.updates_box, wrap_label(
-                tr("Orphans: ", "孤立包：") + ", ".join(pkg["orphans"][:8]), "hint",
+                tr("Orphans: ", "孤立包：") + ", ".join(str(x) for x in orphans[:8]), "hint",
             ))
 
-        if not dk["installed"]:
+        if not dk.get("installed"):
             pack(self.docker_box, wrap_label(tr("Docker is not installed. Use the dependency strip or Full Suite to install.",
                                                 "本机未安装 Docker，点击本卡片内的安装按钮即可一键安装。"), "hint"))
-        elif not dk["running"]:
+        elif not dk.get("running"):
+            dk_err = dk.get("error") or ""
             pack(self.docker_box, wrap_label(
                 tr("Docker daemon is stopped or requires docker group access.", "Docker 守护进程未运行或当前用户暂无权限。")
-                + (f"\n{dk['error']}" if dk["error"] else ""),
+                + (f"\n{dk_err}" if dk_err else ""),
                 "hint",
             ))
             start_btn = style(Gtk.Button(label=tr("Start docker.service", "启动 Docker 服务")), "accent-button")
-            start_btn.connect("clicked", lambda _: self._start_docker())
+            start_btn.connect("clicked", lambda b: self._start_docker(b))
             pack(self.docker_box, start_btn)
         else:
-            containers = dk["containers"]
+            containers = [c for c in (dk.get("containers") or []) if isinstance(c, dict)]
             if not containers:
                 pack(self.docker_box, wrap_label(tr("Docker is running; no containers found.", "Docker 服务运行中，当前没有容器。"), "hint"))
             for c in containers:
+                c_name = str(c.get("name") or "")
+                c_state = str(c.get("state") or "unknown")
                 col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
                 col._row_expand = True
-                pack(col, wrap_label(c["name"], "control-label"))
-                sub = f"{c['image']} · {c['status']}"
-                if c["ports"]:
+                pack(col, wrap_label(c_name, "control-label"))
+                sub = f"{c.get('image', '')} · {c.get('status', '')}"
+                if c.get("ports"):
                     sub += f"\n{c['ports']}"
                 pack(col, wrap_label(sub, "hint"))
-                running = c["state"] == "running"
+                running = c_state == "running"
                 acts = Gtk.Box(spacing=4)
-                pack(acts, status_badge(c["state"], "ok" if running else "warn"))
+                pack(acts, status_badge(c_state, "ok" if running else "warn"))
                 tbtn = style(Gtk.Button(label=tr("Stop", "停止") if running else tr("Start", "启动")), "small-button")
-                tbtn.connect("clicked", lambda _b, n=c["name"], a=("stop" if running else "start"): self._docker_op(n, a))
                 rbtn = style(Gtk.Button(label=tr("Restart", "重启")), "small-button")
-                rbtn.connect("clicked", lambda _b, n=c["name"]: self._docker_op(n, "restart"))
+                tbtn.connect("clicked", lambda _b, n=c_name, a=("stop" if running else "start"), btns=(tbtn, rbtn): self._docker_op(n, a, btns))
+                rbtn.connect("clicked", lambda _b, n=c_name, btns=(tbtn, rbtn): self._docker_op(n, "restart", btns))
                 pack(acts, tbtn)
                 pack(acts, rbtn)
                 pack(self.docker_box, data_row(col, acts))
@@ -434,18 +483,36 @@ class PackagesPage(Gtk.Box):
 
     def _do_clean_cache(self):
         self._clear_confirm()
+        self._gate.invalidate()
+        set_widgets_sensitive((self.clean_btn,), False)
         self._set_notice(tr("Cleaning pacman cache…", "正在清理 Pacman 缓存…"))
-        self.panel.work(backend.clean_cache,
-                        lambda _: (self.panel.feedback(tr("Package cache cleaned", "包缓存已清理")), self.refresh()),
-                        lambda err: self._set_notice(str(err)), commit=True)
+        self.panel.work(
+            backend.clean_cache,
+            lambda _: (set_widgets_sensitive((self.clean_btn,), True), self.panel.feedback(tr("Package cache cleaned", "包缓存已清理")), self.refresh()),
+            lambda err: (set_widgets_sensitive((self.clean_btn,), True), self._set_notice(str(err))),
+            commit=True,
+        )
 
-    def _start_docker(self):
+    def _start_docker(self, btn: Gtk.Widget | None = None):
+        self._gate.invalidate()
+        set_widgets_sensitive((btn,), False)
         self._set_notice(tr("Starting docker.service…", "正在启动 docker.service…"))
-        self.panel.work(backend.start_docker_daemon, lambda _: self.refresh(),
-                        lambda err: self._set_notice(str(err)), commit=True)
+        self.panel.work(
+            backend.start_docker_daemon,
+            lambda _: (set_widgets_sensitive((btn,), True), self.refresh()),
+            lambda err: (set_widgets_sensitive((btn,), True), self._set_notice(str(err))),
+            commit=True,
+        )
 
-    def _docker_op(self, name: str, action: str):
+    def _docker_op(self, name: str, action: str, buttons: tuple[Gtk.Widget, ...] = ()):
+        if not name:
+            return
+        self._gate.invalidate()
+        set_widgets_sensitive(buttons, False)
         self._set_notice(tr(f"Docker: {action} {name}…", f"正在对容器 {name} 执行 {action}…"))
-        self.panel.work(lambda: backend.control_container(name, action),
-                        lambda _: (self.panel.feedback(tr(f"Container {name}: {action}", f"容器 {name} 已完成 {action}")), self.refresh()),
-                        lambda err: self._set_notice(str(err)), commit=True)
+        self.panel.work(
+            lambda: backend.control_container(name, action),
+            lambda _: (set_widgets_sensitive(buttons, True), self.panel.feedback(tr(f"Container {name}: {action}", f"容器 {name} 已完成 {action}")), self.refresh()),
+            lambda err: (set_widgets_sensitive(buttons, True), self._set_notice(str(err))),
+            commit=True,
+        )

@@ -8,8 +8,9 @@ import subprocess
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import GLib, Gtk
+from gi.repository import Gtk
 
+from _panel_runtime import guarded, reload_app_theme, set_widgets_sensitive
 from control_widgets import (
     StickyActionBar,
     card_grid,
@@ -19,8 +20,8 @@ from control_widgets import (
     style,
     wrap_label,
 )
-from i18n import tr, tr_legacy
-from omni_ui import DependencyStrip, bento_card, omni_combo, omni_segmented, omni_slider, omni_switch
+from i18n import tr
+from omni_ui import bento_card, omni_combo, omni_slider
 from page_host import PageEntry
 from panel_motion import animations_enabled, configure_stack
 from panel_support import DESKTOP, box, capture, label, scroller
@@ -32,6 +33,7 @@ _DEFAULT_ICON_SEARCH_DIRS = (
     Path.home() / ".icons",
 )
 _SKIP_ICON_THEMES = frozenset({"default", "hicolor", "locolor"})
+_INDEX_DIRS_RE = re.compile(r"^\s*Directories\s*=\s*\S")
 
 
 def _theme_display_label(theme_id: str) -> str:
@@ -57,12 +59,17 @@ def discover_icon_themes(*, search_dirs: tuple[Path, ...] | list[Path] | None = 
             idx = entry / "index.theme"
             if not idx.is_file():
                 continue
+            # Icon themes declare Directories=...; cursor-only packs omit it.
+            has_dirs = False
             try:
-                txt = idx.read_text(encoding="utf-8", errors="replace")
+                with idx.open(encoding="utf-8", errors="replace") as handle:
+                    for line in handle:
+                        if _INDEX_DIRS_RE.match(line):
+                            has_dirs = True
+                            break
             except OSError:
                 continue
-            # Icon themes declare Directories=...; cursor-only packs omit it.
-            if not re.search(r"^\s*Directories\s*=\s*\S", txt, re.MULTILINE):
+            if not has_dirs:
                 continue
             seen.add(name)
             found.append(name)
@@ -108,18 +115,52 @@ class AppearancePage:
         from appearance import DEFAULTS, EYE_CARE_MODES, MASCOT_SKINS, PRESETS, load_settings, preset_label
         self.appearance_busy = True
         self._appearance_guard = False
+        self._palette_preview_key = None
         self._saved_appearance = dict(DEFAULTS)
 
         wrapper = box(spacing=10)
         body = box(spacing=12)
         self.appearance_body = body
 
-        # Missing packages are auto-detected inline inside each feature card.
-
         wide = getattr(self, "panel_width", 1200) >= 1040
         grid = pack(body, card_grid(wide, 12))
 
-        # Left column: Visual Preset Grid + Mode & Eye Care
+        grid_add(grid, self._build_theme_card(wide, EYE_CARE_MODES, PRESETS, preset_label))
+
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        pack(right, self._build_artwork_card(MASCOT_SKINS))
+        pack(right, self._build_typography_card())
+        grid_add(grid, right)
+
+        pack(body, self._build_extra_appearance_card(wide))
+
+        pack(wrapper, scroller(body), True)
+        self.appearance_bar = StickyActionBar(
+            on_apply=self.apply_appearance,
+            on_discard=lambda: self.populate_appearance(self._saved_appearance),
+            on_defaults=lambda: self.apply_appearance(reset=True),
+            apply_label=tr("Apply appearance", "应用外观设置"),
+        )
+        self.appearance_apply = self.appearance_bar.apply_btn
+        self.appearance_reset = self.appearance_bar.defaults_btn
+        pack(wrapper, self.appearance_bar)
+
+        self.populate_appearance(DEFAULTS)
+
+        def loaded(settings):
+            self._saved_appearance = dict(settings)
+            self.populate_appearance(settings)
+            self.apply_local_appearance(settings)
+            self.appearance_busy = False
+
+        def failed(error):
+            self.appearance_busy = False
+            self.feedback(tr("Could not load appearance: ", "无法加载外观设置：") + str(error), True)
+
+        self.work(load_settings, loaded, failed)
+        return PageEntry(body, wrapper)
+
+    def _build_theme_card(self, wide: bool, eye_care_modes, presets, preset_label) -> Gtk.Box:
         theme = style(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10), "card")
         pack(theme, label(tr("COLOR THEME & PRESETS", "配色主题与预设"), "section-title"))
 
@@ -130,19 +171,17 @@ class AppearancePage:
         pack(mode_row, self.color_mode_combo, True)
 
         self.eye_care_combo = Gtk.ComboBoxText()
-        for key, (en, zh) in EYE_CARE_MODES.items():
+        for key, (en, zh) in eye_care_modes.items():
             self.eye_care_combo.append(key, tr(en, zh))
         pack(mode_row, self.eye_care_combo, True)
 
-        # Keep theme_combo synced for compatibility while showing the visual card grid.
         self.theme_combo = Gtk.ComboBoxText()
-        for key in PRESETS:
+        for key in presets:
             self.theme_combo.append(key, preset_label(key))
         self.theme_combo.set_no_show_all(True)
         self.theme_combo.hide()
         pack(theme, self.theme_combo)
 
-        # Visual clickable preset cards (compact 2-col FlowBox)
         self.preset_buttons = {}
         preset_flow = Gtk.FlowBox()
         preset_flow.set_selection_mode(Gtk.SelectionMode.NONE)
@@ -150,15 +189,15 @@ class AppearancePage:
         preset_flow.set_max_children_per_line(3 if wide else 2)
         preset_flow.set_column_spacing(6)
         preset_flow.set_row_spacing(6)
-        for key in PRESETS:
+        for key in presets:
             btn = style(Gtk.ToggleButton(), "preset-card")
             inner = Gtk.Box(spacing=6)
             dot = Gtk.Box()
             dot.set_size_request(14, 14)
             dot.set_valign(Gtk.Align.CENTER)
             prov = Gtk.CssProvider()
-            p_accent = PRESETS[key]["accent"]
-            p_sec = PRESETS[key]["secondary"]
+            p_accent = presets[key]["accent"]
+            p_sec = presets[key]["secondary"]
             prov.load_from_data(
                 f"box {{ background-image: linear-gradient(135deg, {p_accent} 0%, {p_accent} 60%, {p_sec} 100%); border-radius: 3px; }}".encode()
             )
@@ -188,15 +227,13 @@ class AppearancePage:
         self.wallpaper_colors_check = Gtk.CheckButton(label=tr("Match wallpaper accent colors", "根据壁纸自动生成配色"))
         pack(theme, self.wallpaper_colors_check)
         self.wallpaper_colors_check.connect("toggled", self._on_wallpaper_color_toggled)
-        grid_add(grid, theme)
+        return theme
 
-        # Right column: Sidebar Artwork + Surface/Motion + Fonts
-        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-
+    def _build_artwork_card(self, mascot_skins) -> Gtk.Box:
         mascot_card = style(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10), "card")
         pack(mascot_card, label(tr("SIDEBAR ARTWORK & SURFACE", "侧栏立绘与界面质感"), "section-title"))
         self.mascot_combo = Gtk.ComboBoxText()
-        for key, (en, zh) in MASCOT_SKINS.items():
+        for key, (en, zh) in mascot_skins.items():
             self.mascot_combo.append(key, tr(en, zh))
         self.mascot_combo.connect("changed", self._on_mascot_changed)
         pack(mascot_card, setting_row(tr("Sidebar artwork style", "侧栏立绘风格"), self.mascot_combo,
@@ -215,8 +252,9 @@ class AppearancePage:
         pack(mascot_card, self.opacity_scale)
         pack(mascot_card, wrap_label(tr("Recommended 90–100% for clear text contrast.",
                                         "建议保持 90–100% 以保证文字清晰度。"), "hint"))
-        pack(right, mascot_card)
+        return mascot_card
 
+    def _build_typography_card(self) -> Gtk.Box:
         fonts = style(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10), "card")
         pack(fonts, label(tr("TYPOGRAPHY", "字体与字号"), "section-title"))
         self.font_buttons = {}
@@ -239,10 +277,9 @@ class AppearancePage:
             size_spin.connect("value-changed", self._on_appearance_changed)
             self.font_sizes[key] = size_spin
             pack(fonts, setting_row(tr(f"{title} size ({unit})", f"{title}字号（{unit}）"), size_spin))
-        pack(right, fonts)
-        grid_add(grid, right)
+        return fonts
 
-        # Live Icons, Cursors & Window Corner Radius Card
+    def _build_extra_appearance_card(self, wide: bool) -> Gtk.Box:
         extra_card = bento_card(tr("ICONS, CURSORS & WINDOW CORNERS", "图标、光标与窗口圆角"),
                                 tr("Syncs GTK3/GTK4 themes and updates Niri window corner radius live",
                                    "同步 GTK3/GTK4 图标与光标主题，并实时更新 Niri 窗口圆角"),
@@ -258,33 +295,7 @@ class AppearancePage:
         col_b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         pack(col_b, omni_slider(self, "appearance.corner_radius", tr("Niri window corner radius", "Niri 全局窗口圆角半径"), 0, 32, 2, unit="px")[0])
         grid_add(extra_grid, col_b)
-        pack(body, extra_card)
-
-        pack(wrapper, scroller(body), True)
-        self.appearance_bar = StickyActionBar(
-            on_apply=self.apply_appearance,
-            on_discard=lambda: self.populate_appearance(self._saved_appearance),
-            on_defaults=lambda: self.apply_appearance(reset=True),
-            apply_label=tr("Apply appearance", "应用外观设置"),
-        )
-        self.appearance_apply = self.appearance_bar.apply_btn
-        self.appearance_reset = self.appearance_bar.defaults_btn
-        pack(wrapper, self.appearance_bar)
-
-        self.populate_appearance(DEFAULTS)
-
-        def loaded(settings):
-            self._saved_appearance = dict(settings)
-            self.populate_appearance(settings)
-            self.apply_local_appearance(settings)
-            self.appearance_busy = False
-
-        def failed(error):
-            self.appearance_busy = False
-            self.feedback(tr("Could not load appearance: ", "无法加载外观设置：") + str(error), True)
-
-        self.work(load_settings, loaded, failed)
-        return PageEntry(body, wrapper)
+        return extra_card
 
     def _on_preset_card_toggled(self, btn, key):
         if self._appearance_guard or not btn.get_active():
@@ -318,39 +329,37 @@ class AppearancePage:
 
     def _sync_preset_cards(self):
         active = self.theme_combo.get_active_id()
-        prev = self._appearance_guard
-        self._appearance_guard = True
-        for key, btn in getattr(self, "preset_buttons", {}).items():
-            on = key == active
-            btn.set_active(on)
-            ctx = btn.get_style_context()
-            (ctx.add_class if on else ctx.remove_class)("active")
-        self._appearance_guard = prev
+        with guarded(self, "_appearance_guard"):
+            for key, btn in getattr(self, "preset_buttons", {}).items():
+                on = key == active
+                btn.set_active(on)
+                ctx = btn.get_style_context()
+                (ctx.add_class if on else ctx.remove_class)("active")
 
     def populate_appearance(self, settings):
-        self._appearance_guard = True
-        self.wallpaper_colors_check.set_active(settings.get("wallpaper_colors", False))
-        self.color_mode_combo.set_active_id(settings.get("color_mode", "dark"))
-        self.eye_care_combo.set_active_id(settings.get("eye_care", "comfort"))
-        self.mascot_combo.set_active_id(settings.get("mascot", "miku_blueprint"))
-        self.reduced_motion_check.set_active(settings.get("reduced_motion", False))
-        self.theme_combo.set_active_id(settings["preset"])
-        self.theme_combo.set_sensitive(not self.wallpaper_colors_check.get_active())
-        self.opacity_scale.set_value(settings["opacity"] * 100)
-        self.opacity_value.set_text(f"{settings['opacity'] * 100:.0f}%")
-        installed = getattr(self, "_installed_fonts", None)
-        if installed is None:
-            installed = {family.get_name() for family in self.get_pango_context().list_families()}
-            self._installed_fonts = installed
-        for key, size_key in [("font", "font_size"), ("mono_font", "mono_size")]:
-            requested = settings[key]
-            fallbacks = ("Noto Sans CJK SC", "Noto Sans", "Sans") if key == "font" else ("JetBrainsMono Nerd Font", "Monospace")
-            selected = requested if requested in installed else next((name for name in fallbacks if name in installed), fallbacks[-1])
-            self.font_buttons[key].set_font(f"{selected} {settings[size_key]}")
-            self.font_buttons[key].set_tooltip_text(
-                None if selected == requested else tr(f"{requested} is unavailable; using {selected}", f"未安装 {requested}；已选择 {selected}"))
-            self.font_sizes[key].set_value(settings[size_key])
-        self._appearance_guard = False
+        with guarded(self, "_appearance_guard"):
+            self.wallpaper_colors_check.set_active(bool(settings.get("wallpaper_colors", False)))
+            self.color_mode_combo.set_active_id(settings.get("color_mode", "dark"))
+            self.eye_care_combo.set_active_id(settings.get("eye_care", "comfort"))
+            self.mascot_combo.set_active_id(settings.get("mascot", "miku_blueprint"))
+            self.reduced_motion_check.set_active(bool(settings.get("reduced_motion", False)))
+            self.theme_combo.set_active_id(settings["preset"])
+            self.theme_combo.set_sensitive(not self.wallpaper_colors_check.get_active())
+            opacity = float(settings.get("opacity", 1.0))
+            self.opacity_scale.set_value(opacity * 100)
+            self.opacity_value.set_text(f"{opacity * 100:.0f}%")
+            installed = getattr(self, "_installed_fonts", None)
+            if installed is None:
+                installed = {family.get_name() for family in self.get_pango_context().list_families()}
+                self._installed_fonts = installed
+            for key, size_key in [("font", "font_size"), ("mono_font", "mono_size")]:
+                requested = settings[key]
+                fallbacks = ("Noto Sans CJK SC", "Noto Sans", "Sans") if key == "font" else ("JetBrainsMono Nerd Font", "Monospace")
+                selected = requested if requested in installed else next((name for name in fallbacks if name in installed), fallbacks[-1])
+                self.font_buttons[key].set_font(f"{selected} {settings[size_key]}")
+                self.font_buttons[key].set_tooltip_text(
+                    None if selected == requested else tr(f"{requested} is unavailable; using {selected}", f"未安装 {requested}；已选择 {selected}"))
+                self.font_sizes[key].set_value(settings[size_key])
         self._sync_preset_cards()
         self._refresh_palette_preview()
         if getattr(self, "appearance_bar", None) is not None:
@@ -364,10 +373,16 @@ class AppearancePage:
         preset = self.theme_combo.get_active_id() or DEFAULTS["preset"]
         mode = self.color_mode_combo.get_active_id() or "dark"
         eye_care = self.eye_care_combo.get_active_id() or "comfort"
+        wp_colors = bool(self.wallpaper_colors_check.get_active())
+        wp_seed = getattr(self, "_saved_appearance", {}).get("wallpaper_seed")
+        cache_key = (preset, mode, eye_care, wp_colors, wp_seed)
+        if getattr(self, "_palette_preview_key", None) == cache_key:
+            return
+        self._palette_preview_key = cache_key
         req = {
             "preset": preset, "color_mode": mode, "eye_care": eye_care,
-            "wallpaper_colors": self.wallpaper_colors_check.get_active(),
-            "wallpaper_seed": self._saved_appearance.get("wallpaper_seed"),
+            "wallpaper_colors": wp_colors,
+            "wallpaper_seed": wp_seed,
         }
         colors = palette(req)
         keys = ("background", "surface_raised", "accent", "secondary", "ink")
@@ -379,6 +394,9 @@ class AppearancePage:
             )
 
     def draft_appearance(self):
+        font_desc = self.font_buttons["font"].get_font_desc()
+        mono_desc = self.font_buttons["mono_font"].get_font_desc()
+        saved = getattr(self, "_saved_appearance", {})
         return {
             "wallpaper_colors": self.wallpaper_colors_check.get_active(),
             "color_mode": self.color_mode_combo.get_active_id(),
@@ -386,9 +404,9 @@ class AppearancePage:
             "mascot": self.mascot_combo.get_active_id() or "miku_blueprint",
             "reduced_motion": self.reduced_motion_check.get_active(),
             "preset": self.theme_combo.get_active_id(),
-            "font": self.font_buttons["font"].get_font_desc().get_family(),
+            "font": font_desc.get_family() if font_desc is not None else saved.get("font", "Sans"),
             "font_size": self.font_sizes["font"].get_value(),
-            "mono_font": self.font_buttons["mono_font"].get_font_desc().get_family(),
+            "mono_font": mono_desc.get_family() if mono_desc is not None else saved.get("mono_font", "Monospace"),
             "mono_size": self.font_sizes["mono_font"].get_value(),
             "opacity": round(self.opacity_scale.get_value() / 100, 2),
         }
@@ -416,8 +434,13 @@ class AppearancePage:
         from application_theme import apply_mode
         settings = self.draft_appearance()
         self.appearance_busy = True
-        if self.appearance_apply:
-            self.appearance_apply.set_sensitive(False)
+        bar = getattr(self, "appearance_bar", None)
+        action_btns = (
+            getattr(self, "appearance_apply", None),
+            getattr(self, "appearance_reset", None),
+            getattr(bar, "discard_btn", None) if bar is not None else None,
+        )
+        set_widgets_sensitive(action_btns, False)
         self.feedback(tr("Applying appearance settings…", "正在应用外观设置…"))
 
         def apply():
@@ -438,15 +461,14 @@ class AppearancePage:
         def done(result):
             settings, reload_error = result
             self.appearance_busy = False
-            if self.appearance_apply:
-                self.appearance_apply.set_sensitive(True)
+            set_widgets_sensitive(action_btns, True)
             self._saved_appearance = dict(settings)
+            self._palette_preview_key = None
             self.populate_appearance(settings)
             self.apply_local_appearance(settings)
-            try:
-                self.get_application().reload_theme()
-            except (GLib.Error, OSError) as error:
-                reload_error = str(error)
+            theme_err = reload_app_theme(self)
+            if theme_err:
+                reload_error = theme_err
             if reload_error:
                 self.feedback(tr("Saved with issues: ", "已保存，部分设置未生效：") + reload_error, True)
             else:
@@ -455,8 +477,7 @@ class AppearancePage:
 
         def failed(error):
             self.appearance_busy = False
-            if self.appearance_apply:
-                self.appearance_apply.set_sensitive(True)
+            set_widgets_sensitive(action_btns, True)
             self.feedback(tr("Could not apply appearance: ", "无法应用外观：") + str(error), True)
 
         self.work(apply, done, failed, commit=True)

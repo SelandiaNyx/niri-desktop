@@ -9,6 +9,13 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk
 
+from _panel_runtime import (
+    AsyncGate,
+    clear_container,
+    set_widgets_sensitive,
+    snapshot_changed,
+    widget_alive,
+)
 from control_widgets import (
     data_row,
     inline_confirm_bar,
@@ -38,6 +45,7 @@ class ServicesPage(Gtk.Box):
         self.state_filter = "all"
         self.busy = False
         self._search_timer = None
+        self._gate = AsyncGate()
         self.connect("destroy", self._on_destroy)
 
         # Missing packages are auto-detected inline inside each feature card.
@@ -79,8 +87,7 @@ class ServicesPage(Gtk.Box):
         self.notice.set_visible(bool(text))
 
     def _clear_confirm(self):
-        for child in self.confirm_slot.get_children():
-            child.destroy()
+        clear_container(self.confirm_slot)
         self.confirm_slot.hide()
 
     def _on_tab_selected(self, key: str):
@@ -96,10 +103,15 @@ class ServicesPage(Gtk.Box):
     def cycle_subtab(self, delta: int):
         self.subtabs.cycle(delta)
 
-    def _on_destroy(self, *_):
+    def suspend(self):
+        self._gate.invalidate()
+        self.busy = False
         if self._search_timer is not None:
             GLib.source_remove(self._search_timer)
             self._search_timer = None
+
+    def _on_destroy(self, *_):
+        self.suspend()
 
     def _on_search(self, *_):
         if self._search_timer is not None:
@@ -108,27 +120,41 @@ class ServicesPage(Gtk.Box):
 
     def _run_search(self):
         self._search_timer = None
-        if not getattr(self.panel, "alive", True) or self.in_destruction():
+        if not widget_alive(self, self.panel):
             return GLib.SOURCE_REMOVE
         self.refresh()
         return GLib.SOURCE_REMOVE
 
     def refresh(self):
-        if self.busy:
-            return
+        token = self._gate.next()
         self.busy = True
         scope = self.scope
         query = self.search.get_text().strip()
         flt = self.state_combo.get_active_id() or "all"
         self._set_notice(tr("Loading services…", "正在读取服务状态…"))
 
+        def _guard_ok(fn):
+            def _wrapped(payload):
+                if not self._gate.is_current(token) or not widget_alive(self, self.panel):
+                    return
+                fn(payload)
+            return _wrapped
+
+        def _guard_fail(err):
+            if not self._gate.is_current(token) or not widget_alive(self, self.panel):
+                return
+            self._failed(err)
+
         if scope == "desktop":
-            self.panel.work(desktop_backend.service_state, self._render_desktop, self._failed)
+            self.panel.work(desktop_backend.service_state, _guard_ok(self._render_desktop), _guard_fail)
         elif scope == "timers":
-            self.panel.work(self._read_timers_and_boot, self._render_timers, self._failed)
+            self.panel.work(self._read_timers_and_boot, _guard_ok(self._render_timers), _guard_fail)
         else:
-            self.panel.work(lambda: sysd.list_units(scope, query=query, state_filter=flt),
-                            lambda items: self._render_systemd(scope, items), self._failed)
+            self.panel.work(
+                lambda: sysd.list_units(scope, query=query, state_filter=flt),
+                _guard_ok(lambda items: self._render_systemd(scope, items)),
+                _guard_fail,
+            )
 
     @staticmethod
     def _read_timers_and_boot() -> dict:
@@ -158,16 +184,21 @@ class ServicesPage(Gtk.Box):
     def _render_timers(self, data: dict):
         self.busy = False
         self._set_notice("")
-        for child in self.card_box.get_children():
-            child.destroy()
+        safe = data if isinstance(data, dict) else {}
+        boot = str(safe.get("boot") or "")
+        blame = tuple(str(x) for x in (safe.get("blame") or []))
+        timers = tuple(str(x) for x in (safe.get("timers") or []))
+        if not snapshot_changed(self.card_box, ("timers", boot, blame, timers)):
+            return
+        clear_container(self.card_box)
         pack(self.card_box, wrap_label(tr("BOOT PERFORMANCE (SYSTEMD-ANALYZE)", "系统开机启动耗时分析"), "section-title"))
-        pack(self.card_box, wrap_label(data["boot"] or tr("Boot timing unavailable", "无法读取启动耗时"), "control-label"))
-        for ln in data["blame"]:
+        pack(self.card_box, wrap_label(boot or tr("Boot timing unavailable", "无法读取启动耗时"), "control-label"))
+        for ln in blame:
             pack(self.card_box, data_row(wrap_label(ln, "hint"), status_badge("BOOT", "info")))
         pack(self.card_box, wrap_label(tr("SCHEDULED SYSTEMD TIMERS", "系统定时任务（Timers）"), "section-title"))
-        if not data["timers"]:
+        if not timers:
             pack(self.card_box, wrap_label(tr("No active timers found.", "未检测到活动定时任务。"), "hint"))
-        for ln in data["timers"]:
+        for ln in timers:
             pack(self.card_box, data_row(wrap_label(ln, "hint"), status_badge("TIMER", "ok")))
         self.card_box.show_all()
 
@@ -178,8 +209,22 @@ class ServicesPage(Gtk.Box):
     def _render_desktop(self, state: dict):
         self.busy = False
         self._set_notice("")
-        for child in self.card_box.get_children():
-            child.destroy()
+        safe = state if isinstance(state, dict) else {}
+        keys = ("clipboard", "notifications", "bar")
+        snap = (
+            "desktop",
+            tuple(
+                (
+                    k,
+                    bool((safe.get(k) or {}).get("enabled", True)),
+                    bool((safe.get(k) or {}).get("active", False)),
+                )
+                for k in keys
+            ),
+        )
+        if not snapshot_changed(self.card_box, snap):
+            return
+        clear_container(self.card_box)
         pack(self.card_box, wrap_label(tr("SELANDIA DESKTOP SERVICES", "桌面托管常驻服务"), "section-title"))
         names = {
             "clipboard": (tr("Clipboard history (cliphist)", "剪贴板历史守护"), tr("Stores text and image history across copies", "后台记录文本与图片剪贴板历史")),
@@ -187,7 +232,7 @@ class ServicesPage(Gtk.Box):
             "bar": (tr("Top status bar & center island (Eww)", "顶栏与居中信息岛（Eww）"), tr("Workspace capsules, telemetry and expandable clock island", "工作区标签、硬件监控与可展开居中信息岛")),
         }
         for key, (title, sub) in names.items():
-            info = state.get(key) or {}
+            info = safe.get(key) or {}
             enabled = bool(info.get("enabled", True))
             active = bool(info.get("active", False))
             col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
@@ -199,7 +244,7 @@ class ServicesPage(Gtk.Box):
             sw.set_active(enabled)
             sw.set_state(enabled)
             sw.set_valign(Gtk.Align.CENTER)
-            sw.connect("state-set", lambda _s, val, k=key: self._toggle_desktop(k, bool(val)))
+            sw.connect("state-set", lambda s, val, k=key: self._toggle_desktop(k, bool(val), s))
             pack(self.card_box, data_row(col, badge, sw))
 
         # Inline clipboard clear (no window destruction!)
@@ -213,10 +258,24 @@ class ServicesPage(Gtk.Box):
         pack(self.card_box, clip_row)
         self.card_box.show_all()
 
-    def _toggle_desktop(self, key: str, enabled: bool):
+    def _toggle_desktop(self, key: str, enabled: bool, switch: Gtk.Widget | None = None):
+        self._gate.invalidate()
+        set_widgets_sensitive((switch,), False)
         self._set_notice(tr("Applying desktop service change…", "正在切换桌面服务状态…"))
-        self.panel.work(lambda: desktop_backend.set_service(key, enabled),
-                        lambda _: self.refresh(), lambda err: self._set_notice(str(err)), commit=True)
+
+        def _reset_and_refresh(_=None):
+            set_widgets_sensitive((switch,), True)
+            # Clear cached snapshot so switch reverts visually even when backend state is unchanged.
+            if hasattr(self.card_box, "_selandia_snapshot"):
+                delattr(self.card_box, "_selandia_snapshot")
+            self.refresh()
+
+        self.panel.work(
+            lambda: desktop_backend.set_service(key, enabled),
+            _reset_and_refresh,
+            lambda err: (self._set_notice(str(err)), _reset_and_refresh()),
+            commit=True,
+        )
         return True
 
     def _ask_clear_clipboard(self):
@@ -248,32 +307,48 @@ class ServicesPage(Gtk.Box):
     def _render_systemd(self, scope: str, units: list[dict]):
         self.busy = False
         self._set_notice("")
-        for child in self.card_box.get_children():
-            child.destroy()
+        safe_units = [u for u in (units or []) if isinstance(u, dict)]
+        snap = (
+            "systemd",
+            scope,
+            tuple(
+                (
+                    str(u.get("unit") or ""),
+                    str(u.get("description") or ""),
+                    str(u.get("sub") or ""),
+                    str(u.get("enabled") or ""),
+                    str(u.get("active") or ""),
+                )
+                for u in safe_units
+            ),
+        )
+        if not snapshot_changed(self.card_box, snap):
+            return
+        clear_container(self.card_box)
         heading = tr("USER SYSTEMD UNITS", "当前用户服务单元") if scope == "user" else tr("SYSTEM-WIDE UNITS", "系统级服务单元")
-        pack(self.card_box, wrap_label(f"{heading} ({len(units)})", "section-title"))
-        if not units:
+        pack(self.card_box, wrap_label(f"{heading} ({len(safe_units)})", "section-title"))
+        if not safe_units:
             pack(self.card_box, wrap_label(tr("No matching systemd services.", "没有匹配的 systemd 服务。"), "hint"))
-        for item in units:
+        for u_name, u_desc, u_sub, u_enabled, u_active in snap[2]:
             col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
             col._row_expand = True
-            pack(col, wrap_label(item["unit"], "control-label"))
-            sub = item["description"] or item["sub"]
-            if item["enabled"]:
-                sub = f"[{item['enabled']}] {sub}"
+            pack(col, wrap_label(u_name, "control-label"))
+            sub = u_desc or u_sub
+            if u_enabled:
+                sub = f"[{u_enabled}] {sub}"
             pack(col, wrap_label(sub, "hint"))
 
-            kind = "ok" if item["active"] == "active" else ("err" if item["active"] == "failed" else "")
-            badge = status_badge(item["active"], kind)
+            kind = "ok" if u_active == "active" else ("err" if u_active == "failed" else "")
+            badge = status_badge(u_active or "unknown", kind)
             acts = Gtk.Box(spacing=4)
-            toggle_act = "stop" if item["active"] == "active" else "start"
+            toggle_act = "stop" if u_active == "active" else "start"
             tbtn = style(Gtk.Button(label=tr("Stop", "停止") if toggle_act == "stop" else tr("Start", "启动")), "small-button")
-            tbtn.connect("clicked", lambda _b, u=item["unit"], a=toggle_act, sc=scope: self._unit_op(sc, u, a))
             rbtn = style(Gtk.Button(label=tr("Restart", "重启")), "small-button")
-            rbtn.connect("clicked", lambda _b, u=item["unit"], sc=scope: self._unit_op(sc, u, "restart"))
+            tbtn.connect("clicked", lambda _b, u=u_name, a=toggle_act, sc=scope, btns=(tbtn, rbtn): self._unit_op(sc, u, a, btns))
+            rbtn.connect("clicked", lambda _b, u=u_name, sc=scope, btns=(tbtn, rbtn): self._unit_op(sc, u, "restart", btns))
             lbtn = style(Gtk.Button(label=tr("Logs", "日志")), "flat")
             lbtn.set_tooltip_text(tr("Inspect journal logs for this unit", "查看该服务的日志"))
-            lbtn.connect("clicked", lambda _b, u=item["unit"], sc=scope: self.panel.open_unit_logs(sc, u))
+            lbtn.connect("clicked", lambda _b, u=u_name, sc=scope: self.panel.open_unit_logs(sc, u))
             pack(acts, badge)
             pack(acts, tbtn)
             pack(acts, rbtn)
@@ -281,11 +356,15 @@ class ServicesPage(Gtk.Box):
             pack(self.card_box, data_row(col, acts))
         self.card_box.show_all()
 
-    def _unit_op(self, scope: str, unit: str, action: str):
+    def _unit_op(self, scope: str, unit: str, action: str, buttons: tuple[Gtk.Widget, ...] = ()):
+        if not unit:
+            return
+        self._gate.invalidate()
+        set_widgets_sensitive(buttons, False)
         self._set_notice(tr(f"Running {action} on {unit}…", f"正在对 {unit} 执行 {action}…"))
         self.panel.work(
             lambda: sysd.control_unit(scope, unit, action),
-            lambda _: (self.panel.feedback(tr(f"{unit}: {action} completed", f"{unit} 已完成 {action}")), self.refresh()),
-            lambda err: self._set_notice(str(err)),
+            lambda _: (set_widgets_sensitive(buttons, True), self.panel.feedback(tr(f"{unit}: {action} completed", f"{unit} 已完成 {action}")), self.refresh()),
+            lambda err: (set_widgets_sensitive(buttons, True), self._set_notice(str(err))),
             commit=True,
         )

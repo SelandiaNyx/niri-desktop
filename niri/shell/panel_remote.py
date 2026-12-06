@@ -8,15 +8,14 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
 
-from control_widgets import card_grid, data_row, grid_add, pack, status_badge, style, wrap_label
+from _panel_runtime import AsyncGate, clear_container, snapshot_changed, widget_alive
+from control_widgets import card_grid, data_row, grid_add, pack, status_badge, wrap_label
 import frontend_state
 from i18n import tr
 from omni_ui import (
-    DependencyStrip,
     SubtabBar,
     bento_card,
     omni_action_grid,
-    omni_combo,
     omni_slider,
     omni_switch,
     run_terminal_command,
@@ -84,6 +83,8 @@ class RemotePage(Gtk.Box):
     def __init__(self, panel):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.panel = panel
+        self._gate = AsyncGate()
+        self.connect("destroy", lambda *_: self.suspend())
         wide = getattr(panel, "panel_width", 1200) >= 1020
 
         # Missing packages are auto-detected inline inside each feature card.
@@ -186,7 +187,12 @@ class RemotePage(Gtk.Box):
     def cycle_subtab(self, delta: int):
         self.subtabs.cycle(delta)
 
+    def suspend(self):
+        self._gate.invalidate()
+
     def refresh(self):
+        token = self._gate.next()
+
         def probe_all():
             sunshine = probe_sunshine_service()
             if not shutil.which("adb"):
@@ -199,22 +205,31 @@ class RemotePage(Gtk.Box):
                     devices = []
             return sunshine, devices
 
-        self.panel.work(probe_all, self._render_remote)
+        def _done(payload):
+            if not self._gate.is_current(token) or not widget_alive(self, self.panel):
+                return
+            self._render_remote(payload)
+
+        self.panel.work(probe_all, _done)
 
     def _render_remote(self, payload):
         sunshine, devices = payload
-        self._render_sunshine(sunshine)
+        self._render_sunshine(sunshine if isinstance(sunshine, dict) else {})
         self._render_adb(devices)
 
     def _render_sunshine(self, st: dict):
-        for child in self.sunshine_status_box.get_children():
-            child.destroy()
-        unit = st.get("unit") or SUNSHINE_PRIMARY_UNIT
-        if not st.get("found"):
+        unit = str(st.get("unit") or SUNSHINE_PRIMARY_UNIT)
+        found = bool(st.get("found"))
+        active = bool(st.get("active"))
+        enabled = bool(st.get("enabled"))
+        if not snapshot_changed(self.sunshine_status_box, (unit, found, active, enabled)):
+            return
+        clear_container(self.sunshine_status_box)
+        if not found:
             badge_txt, kind = tr("Unit not found", "未检测到服务单元"), "warn"
-        elif st.get("active"):
+        elif active:
             badge_txt, kind = tr("Active", "运行中"), "ok"
-        elif st.get("enabled"):
+        elif enabled:
             badge_txt, kind = tr("Enabled (stopped)", "已启用（未运行）"), "info"
         else:
             badge_txt, kind = tr("Inactive", "未运行"), "info"
@@ -225,13 +240,15 @@ class RemotePage(Gtk.Box):
         self.sunshine_status_box.show_all()
 
     def _render_adb(self, devices):
-        for child in self.adb_box.get_children():
-            child.destroy()
-        if devices is None:
+        snap = None if devices is None else tuple(str(x) for x in devices)
+        if not snapshot_changed(self.adb_box, snap):
+            return
+        clear_container(self.adb_box)
+        if snap is None:
             pack(self.adb_box, wrap_label(tr("android-tools (adb) is not installed.", "未安装 android-tools（adb）。"), "hint"))
-        elif not devices:
+        elif not snap:
             pack(self.adb_box, wrap_label(tr("No Android devices connected via USB or wireless ADB.", "当前没有通过 USB 或无线 ADB 连接的手机。"), "hint"))
         else:
-            for line in devices:
+            for line in snap:
                 pack(self.adb_box, data_row(wrap_label(line, "control-label"), status_badge("ADB", "ok")))
         self.adb_box.show_all()

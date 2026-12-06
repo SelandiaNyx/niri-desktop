@@ -7,6 +7,13 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk
 
+from _panel_runtime import (
+    AsyncGate,
+    clear_container,
+    copy_to_clipboard,
+    snapshot_changed,
+    widget_alive,
+)
 from control_widgets import (
     card_grid,
     data_row,
@@ -18,7 +25,7 @@ from control_widgets import (
     wrap_label,
 )
 from i18n import tr
-from omni_ui import DependencyStrip, bento_card, run_terminal_command
+from omni_ui import bento_card, run_terminal_command
 from page_host import PageEntry
 from panel_support import box, button, label, scroller
 import process_backend
@@ -34,19 +41,26 @@ class SystemPage:
         self.system_info_busy = False
         self._proc_sort = "cpu"
         self._proc_search_timer = None
+        self._metrics_followup_source = None
+        self._ports_gate = AsyncGate()
 
         body = box(spacing=12)
         system_scroller = scroller(body)
         system_scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.ALWAYS)
 
-        # Missing packages are auto-detected inline inside each feature card.
-
         header = pack(body, box(False, 6))
         pack(header, label(tr("LIVE TELEMETRY", "实时硬件监控"), "section-title"), True)
         pack(header, label(tr("2 s interval", "每 2 秒刷新"), "hint"))
 
+        pack(body, self._build_metric_cards())
+        pack(body, self._build_gpu_live_section())
+        pack(body, self._build_process_card())
+        pack(body, self._build_lower_system_grid())
+        self._refresh_open_ports()
+        return PageEntry(body, system_scroller)
+
+    def _build_metric_cards(self) -> Gtk.Grid:
         grid = Gtk.Grid(column_spacing=10, row_spacing=10, column_homogeneous=True)
-        pack(body, grid)
         self.metric_values = {}
         self.metric_details = {}
         self.metric_bars = {}
@@ -57,6 +71,7 @@ class SystemPage:
             "gpu": (0.49, 0.88, 0.75),
             "disk": (1.0, 0.85, 0.47),
         }
+        columns = 4 if self.panel_width >= 1220 else 2
         for index, (key, title) in enumerate([
             ("cpu", tr("CPU", "处理器")), ("memory", tr("RAM", "内存")),
             ("gpu", tr("GPU", "显卡")), ("disk", tr("Storage (/)", "根目录存储")),
@@ -70,14 +85,15 @@ class SystemPage:
             progress.get_style_context().add_class("metric-progress")
             self.metric_bars[key] = pack(metric, progress)
             self.metric_details[key] = pack(metric, wrap_label(tr("Reading…", "读取中…"), "hint"))
-            columns = 4 if self.panel_width >= 1220 else 2
             grid.attach(metric, index % columns, index // columns, 1, 1)
+        return grid
 
-        # Dedicated Dual-GPU Live Telemetry Section (dGPU + iGPU side-by-side sparklines)
+    def _build_gpu_live_section(self) -> Gtk.Box:
         self._gpu_cards = {}
         self._gpu_card_order = ()
-        self.gpu_live_section = pack(body, box(spacing=8))
-        gpu_hdr = pack(self.gpu_live_section, Gtk.Box(spacing=8))
+        section = box(spacing=8)
+        self.gpu_live_section = section
+        gpu_hdr = pack(section, Gtk.Box(spacing=8))
         self.gpu_live_heading = pack(
             gpu_hdr,
             label(tr("DUAL-GPU LIVE TELEMETRY", "双显卡实时监控"), "section-title"),
@@ -98,9 +114,10 @@ class SystemPage:
         )
         pack(gpu_hdr, gpu_nvtop_btn)
         self.gpu_live_grid = Gtk.Grid(column_spacing=10, row_spacing=10, column_homogeneous=True)
-        pack(self.gpu_live_section, self.gpu_live_grid)
+        pack(section, self.gpu_live_grid)
+        return section
 
-        # Interactive Process Manager Card
+    def _build_process_card(self) -> Gtk.Box:
         proc_card = style(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8), "card")
         phdr = pack(proc_card, Gtk.Box(spacing=8))
         pack(phdr, label(tr("PROCESS MANAGER", "实时进程管理"), "section-title"), True)
@@ -119,11 +136,11 @@ class SystemPage:
         self.proc_confirm_slot = pack(proc_card, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6))
         self.proc_confirm_slot.set_no_show_all(True)
         self.proc_list = pack(proc_card, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5))
-        pack(body, proc_card)
+        return proc_card
 
-        # Two-column Network + Sensors & Hardware Summary
+    def _build_lower_system_grid(self) -> Gtk.Widget:
         wide = self.panel_width >= 1040
-        lower = pack(body, card_grid(wide, 12))
+        lower = card_grid(wide, 12)
 
         left_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         network = style(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8), "card")
@@ -153,7 +170,6 @@ class SystemPage:
         pack(left_col, ports_card)
         grid_add(lower, left_col)
 
-        # Right column: Structured System Specs (single non-duplicated truth)
         system = style(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8), "card")
         shdr = pack(system, Gtk.Box(spacing=8))
         pack(shdr, label(tr("ABOUT THIS SYSTEM", "系统与硬件规格"), "section-title"), True)
@@ -170,11 +186,15 @@ class SystemPage:
         self.display_detail.set_no_show_all(True)
         self.inventory_labels = []
         grid_add(lower, system)
-        self._refresh_open_ports()
-
-        return PageEntry(body, system_scroller)
+        return lower
 
     def _refresh_open_ports(self):
+        gate = getattr(self, "_ports_gate", None)
+        if gate is None:
+            gate = AsyncGate()
+            self._ports_gate = gate
+        token = gate.next()
+
         def scan():
             try:
                 res = subprocess.run(["ss", "-tulnH"], capture_output=True, text=True, timeout=3)
@@ -190,14 +210,18 @@ class SystemPage:
                 return []
 
         def done(rows):
-            box_w = getattr(self, "ports_box", None)
-            if box_w is None or not self.alive:
+            if not gate.is_current(token):
                 return
-            for ch in box_w.get_children():
-                ch.destroy()
-            if not rows:
+            box_w = getattr(self, "ports_box", None)
+            if not widget_alive(box_w, self):
+                return
+            snap = tuple((str(proto), str(addr)) for proto, addr in (rows or []))
+            if not snapshot_changed(box_w, snap):
+                return
+            clear_container(box_w)
+            if not snap:
                 pack(box_w, wrap_label(tr("No listening TCP/UDP sockets found.", "未检测到监听端口。"), "hint"))
-            for proto, addr in rows:
+            for proto, addr in snap:
                 pack(box_w, data_row(wrap_label(addr, "control-label"), status_badge(proto.upper(), "info")))
             box_w.show_all()
 
@@ -272,6 +296,14 @@ class SystemPage:
         if p_src is not None:
             self.pending.discard(p_src)
             GLib.source_remove(p_src)
+        f_src = getattr(self, "_metrics_followup_source", None)
+        self._metrics_followup_source = None
+        if f_src is not None:
+            self.pending.discard(f_src)
+            GLib.source_remove(f_src)
+        ports_gate = getattr(self, "_ports_gate", None)
+        if ports_gate is not None:
+            ports_gate.invalidate()
 
     def refresh_metrics(self, *, prime=False):
         if not self.alive or getattr(self, "metrics_sampler", None) is None:
@@ -315,34 +347,65 @@ class SystemPage:
                     if procs is not None:
                         self._render_processes(procs)
                     if prime and valid():
+                        prev_f = getattr(self, "_metrics_followup_source", None)
+                        if prev_f is not None:
+                            self._metrics_followup_source = None
+                            self.pending.discard(prev_f)
+                            GLib.source_remove(prev_f)
+                        followup_box: list[int] = []
+
                         def _followup():
+                            if followup_box:
+                                sid = followup_box[0]
+                                self.pending.discard(sid)
+                                if getattr(self, "_metrics_followup_source", None) == sid:
+                                    self._metrics_followup_source = None
                             if valid() and visible_monitor():
                                 self.refresh_metrics(prime=False)
                             return GLib.SOURCE_REMOVE
+
                         src_id = GLib.timeout_add(120, _followup)
+                        followup_box.append(src_id)
+                        self._metrics_followup_source = src_id
                         self.pending.add(src_id)
             self.work(task, complete, lambda error: complete(error=error))
         return GLib.SOURCE_CONTINUE
 
     def _render_processes(self, procs: list[dict]):
         from metrics import format_bytes
-        if not getattr(self, "proc_list", None):
+        proc_list = getattr(self, "proc_list", None)
+        if not proc_list:
             return
-        for child in self.proc_list.get_children():
-            child.destroy()
-        if not procs:
-            pack(self.proc_list, wrap_label(tr("No matching processes.", "没有匹配的进程。"), "hint"))
-        for p in procs:
+        safe_procs = [p for p in (procs or []) if isinstance(p, dict)]
+        snap = tuple(
+            (
+                p.get("pid"),
+                str(p.get("name") or ""),
+                str(p.get("user") or ""),
+                str(p.get("cmdline") or "")[:80],
+                round(float(p.get("cpu") or 0.0), 1),
+                int(p.get("rss") or 0),
+                bool(p.get("protected")),
+                p.get("starttime"),
+            )
+            for p in safe_procs
+        )
+        if not snapshot_changed(proc_list, snap):
+            return
+        clear_container(proc_list)
+        if not safe_procs:
+            pack(proc_list, wrap_label(tr("No matching processes.", "没有匹配的进程。"), "hint"))
+        for p, (pid, name, user, cmd, cpu, rss, protected, _st) in zip(safe_procs, snap):
             col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
             col._row_expand = True
-            pack(col, wrap_label(f"{p['name']}  (PID {p['pid']})", "control-label"))
-            pack(col, wrap_label(f"{p['user']} · {p['cmdline'][:80]}", "hint"))
-            cpu_b = status_badge(f"CPU {p['cpu']:.1f}%", "warn" if p["cpu"] >= 40 else "info")
-            ram_b = status_badge(format_bytes(p["rss"]), "info")
+            pack(col, wrap_label(f"{name}  (PID {pid})", "control-label"))
+            pack(col, wrap_label(f"{user} · {cmd}", "hint"))
+            cpu_b = status_badge(f"CPU {cpu:.1f}%", "warn" if cpu >= 40 else "info")
+            ram_b = status_badge(format_bytes(rss), "info")
             acts = Gtk.Box(spacing=4)
             pack(acts, cpu_b)
             pack(acts, ram_b)
-            if not p["protected"]:
+            if not protected:
                 term = style(Gtk.Button(label=tr("End", "结束")), "small-button")
                 term.set_tooltip_text(tr("Send SIGTERM (graceful)", "温和终止进程（SIGTERM）"))
                 term.connect("clicked", lambda _b, item=p: self._terminate_proc(item, force=False))
@@ -351,8 +414,8 @@ class SystemPage:
                 kill.connect("clicked", lambda _b, item=p: self._terminate_proc(item, force=True))
                 pack(acts, term)
                 pack(acts, kill)
-            pack(self.proc_list, data_row(col, acts))
-        self.proc_list.show_all()
+            pack(proc_list, data_row(col, acts))
+        proc_list.show_all()
 
     def metrics_error(self, error):
         self.metrics_busy = False
@@ -382,11 +445,15 @@ class SystemPage:
             cpu_parts.append(tr("Load ", "负载 ") + " / ".join(f"{value:.2f}" for value in load))
         metric("cpu", values.get("cpu_percent"), " · ".join(cpu_parts) or unavailable)
         memory = values.get("memory") or {}
+        mem_used, mem_total = memory.get("used"), memory.get("total")
         metric("memory", memory.get("percent"),
-               f"{format_bytes(memory['used'])} / {format_bytes(memory['total'])}" if memory else unavailable)
+               f"{format_bytes(mem_used)} / {format_bytes(mem_total)}"
+               if (mem_used is not None and mem_total is not None) else unavailable)
         disk = values.get("disk") or {}
+        disk_free = disk.get("free")
         metric("disk", disk.get("percent"),
-               tr(f"{format_bytes(disk['free'])} free", f"可用 {format_bytes(disk['free'])}") if disk else unavailable)
+               tr(f"{format_bytes(disk_free)} free", f"可用 {format_bytes(disk_free)}")
+               if disk_free is not None else unavailable)
         gpus = values.get("gpus") or []
         measured = [item for item in gpus if item.get("percent") is not None]
         gpu = max(measured, key=lambda item: item["percent"]) if measured else (gpus[0] if gpus else {})
@@ -409,17 +476,17 @@ class SystemPage:
         self.network_detail.set_text(network.get("interface") or tr("No active interface", "无活动网络接口"))
 
         sensors = [tr("Uptime ", "已运行 ") + format_uptime(values.get("uptime_seconds"))]
-        swap = values.get("swap")
-        if swap:
+        swap = values.get("swap") or {}
+        if swap.get("used") is not None and swap.get("total") is not None:
             sensors.append(tr("Swap ", "交换分区 ") + f"{format_bytes(swap['used'])} / {format_bytes(swap['total'])}")
-        temperatures = values.get("temperatures") or []
+        temperatures = [t for t in (values.get("temperatures") or []) if isinstance(t, dict)]
         if temperatures:
             measured_t = [item["celsius"] for item in temperatures if item.get("celsius") is not None]
             if measured_t:
                 sensors.append(tr(f"Peak {max(measured_t):.0f}°C · {len(temperatures)} sensors",
                                   f"最高温度 {max(measured_t):.0f}°C · {len(temperatures)} 个传感器"))
             self.sensor_readings.set_text("\n".join(
-                item["name"] + " · " + (f"{item['celsius']:.0f}°C" if item.get("celsius") is not None else unavailable)
+                str(item.get("name") or "sensor") + " · " + (f"{item['celsius']:.0f}°C" if item.get("celsius") is not None else unavailable)
                 for item in temperatures
             ))
         else:
@@ -589,10 +656,7 @@ class SystemPage:
 
     def copy_system_info(self):
         content = self.system_detail.get_text()
-        self.work(lambda: subprocess.run(["wl-copy"], input=content,
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                         text=True, check=True, timeout=5),
-                  lambda _: self.feedback(tr("System information copied", "系统信息已复制")), commit=True)
+        copy_to_clipboard(self, content, tr("System information copied", "系统信息已复制"))
 
     @staticmethod
     def describe_outputs(outputs):

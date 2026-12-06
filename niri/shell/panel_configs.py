@@ -16,8 +16,18 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("Pango", "1.0")
 from gi.repository import Gdk, GLib, Gtk, Pango
 
+from _panel_configs_diff import DiffSheet
+from _panel_runtime import (
+    AsyncGate,
+    TimerBag,
+    clear_container,
+    guarded,
+    set_badge,
+    set_widgets_sensitive,
+    widget_alive,
+)
 import config_files_backend as cfg_backend
-from control_widgets import icon, pack, status_badge, style, wrap_label
+from control_widgets import pack, status_badge, style, wrap_label
 from i18n import tr
 import live_probe
 import navigation_catalog as nav_cat
@@ -73,173 +83,6 @@ def open_config(
     return False
 
 
-class DiffSheet(Gtk.Revealer):
-    """Side-by-side disk vs proposed diff reviewer replacing the editor before every write."""
-
-    def __init__(self, *, on_cancel, on_validate, on_confirm, on_reload_disk):
-        super().__init__()
-        self.set_transition_type(Gtk.RevealerTransitionType.CROSSFADE)
-        self.set_transition_duration(120)
-        self.set_reveal_child(False)
-        self._on_cancel = on_cancel
-        self._on_validate = on_validate
-        self._on_confirm = on_confirm
-        self._on_reload_disk = on_reload_disk
-        self._spec_id: str | None = None
-        self._proposed_text: str = ""
-
-        root = style(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8), "diff-sheet")
-        self.add(root)
-
-        top = pack(root, Gtk.Box(spacing=8))
-        self.title_lbl = pack(top, wrap_label(tr("REVIEW DIFF BEFORE SAVING", "保存前检视变更差异"), "section-title"), True)
-        self.stats_badge = pack(top, status_badge("+0 −0", "info"))
-        self.polkit_badge = pack(top, status_badge(tr("Polkit", "提权"), "warn"))
-        self.polkit_badge.set_no_show_all(True)
-        self.polkit_badge.hide()
-
-        self.warn_bar = style(Gtk.Box(spacing=8), "module-install-bar")
-        self.warn_bar.set_no_show_all(True)
-        self.warn_bar.hide()
-        self.warn_lbl = pack(self.warn_bar, wrap_label(
-            tr("File changed on disk since it was loaded; review carefully or reload.",
-               "磁盘文件在载入后已被外部修改，请仔细核对或重新载入。"),
-            "module-install-pkg",
-        ), True)
-        reload_disk_btn = style(Gtk.Button(label=tr("Reload disk", "重读磁盘")), "small-button")
-        reload_disk_btn.connect("clicked", lambda _: self._on_reload_disk())
-        pack(self.warn_bar, reload_disk_btn)
-        pack(root, self.warn_bar)
-
-        cols = pack(root, Gtk.Box(spacing=8, homogeneous=True), True)
-
-        left_col = pack(cols, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4), True)
-        pack(left_col, wrap_label(tr("ON DISK (CURRENT)", "磁盘当前内容"), "hint"))
-        self.left_view = style(Gtk.TextView(), "config-editor")
-        self.left_view.set_editable(False)
-        self.left_view.set_monospace(True)
-        self.left_view.set_wrap_mode(Gtk.WrapMode.NONE)
-        self.left_buf = self.left_view.get_buffer()
-        self.left_del_tag = self.left_buf.create_tag("diff-line-del", background="rgba(255, 77, 151, 0.14)")
-        left_scroll = style(Gtk.ScrolledWindow(), "diff-pane")
-        left_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        left_scroll.set_min_content_height(340)
-        left_scroll.add(self.left_view)
-        pack(left_col, left_scroll, True)
-
-        right_col = pack(cols, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4), True)
-        pack(right_col, wrap_label(tr("PROPOSED (TO SAVE)", "拟保存的新内容"), "hint"))
-        self.right_view = style(Gtk.TextView(), "config-editor")
-        self.right_view.set_editable(False)
-        self.right_view.set_monospace(True)
-        self.right_view.set_wrap_mode(Gtk.WrapMode.NONE)
-        self.right_buf = self.right_view.get_buffer()
-        self.right_add_tag = self.right_buf.create_tag("diff-line-add", background="rgba(57, 197, 187, 0.14)")
-        right_scroll = style(Gtk.ScrolledWindow(), "diff-pane")
-        right_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        right_scroll.set_min_content_height(340)
-        right_scroll.add(self.right_view)
-        pack(right_col, right_scroll, True)
-
-        # Synchronize vertical scrolling between left and right diff panes.
-        v_left = left_scroll.get_vadjustment()
-        v_right = right_scroll.get_vadjustment()
-        syncing = [False]
-
-        def _sync_v(src, dst):
-            if syncing[0]:
-                return
-            syncing[0] = True
-            try:
-                dst.set_value(min(dst.get_upper() - dst.get_page_size(), src.get_value()))
-            finally:
-                syncing[0] = False
-
-        v_left.connect("value-changed", lambda a: _sync_v(a, v_right))
-        v_right.connect("value-changed", lambda a: _sync_v(a, v_left))
-
-        self.status_lbl = pack(root, wrap_label("", "hint"))
-
-        footer = pack(root, Gtk.Box(spacing=8))
-        cancel_btn = style(Gtk.Button(label=tr("Cancel", "取消")), "small-button")
-        cancel_btn.connect("clicked", lambda _: self._on_cancel())
-        pack(footer, cancel_btn)
-
-        self.val_btn = style(Gtk.Button(label=tr("Validate", "校验语法")), "small-button")
-        self.val_btn.connect("clicked", lambda _: self._on_validate(self._spec_id, self._proposed_text))
-        pack(footer, self.val_btn)
-
-        pack(footer, Gtk.Box(), True)
-
-        self.confirm_btn = style(Gtk.Button(label=tr("Confirm & Save", "确认并保存")), "accent-button")
-        self.confirm_btn.get_style_context().add_class("small-button")
-        self.confirm_btn.connect("clicked", lambda _: self._on_confirm(self._spec_id, self._proposed_text))
-        pack(footer, self.confirm_btn)
-
-    def populate(self, spec_id: str, diff_data: dict, *, access: str = "user") -> None:
-        self._spec_id = spec_id
-        self._proposed_text = diff_data.get("proposed", "")
-        adds, dels = diff_data.get("stats", (0, 0))
-        hunk_count = len(diff_data.get("hunks") or ())
-        self.stats_badge.set_text(
-            tr(f"+{adds} −{dels} · {hunk_count} hunks", f"+{adds} −{dels} · {hunk_count} 处变更")
-        )
-        is_polkit = access == "polkit"
-        self.polkit_badge.set_no_show_all(not is_polkit)
-        self.polkit_badge.set_visible(is_polkit)
-
-        changed_on_disk = bool(diff_data.get("changed_on_disk"))
-        self.warn_bar.set_no_show_all(not changed_on_disk)
-        self.warn_bar.set_visible(changed_on_disk)
-
-        readonly = access == "readonly"
-        self.confirm_btn.set_sensitive((not readonly) and (adds > 0 or dels > 0 or not diff_data.get("exists")))
-        if readonly:
-            self.status_lbl.set_text(tr("Read-only file: diff preview only.", "只读受保护文件，仅支持差异检视。"))
-        elif adds == 0 and dels == 0:
-            self.status_lbl.set_text(tr("No differences against current disk file.", "与当前磁盘文件完全一致，无变更。"))
-        else:
-            self.status_lbl.set_text(tr("Review highlighted lines, then click Confirm & Save.", "请核对高亮变更行，确认无误后保存。"))
-
-        self._render_side_by_side(diff_data)
-        self.set_reveal_child(True)
-
-    def _render_side_by_side(self, diff_data: dict) -> None:
-        disk_lines = diff_data.get("disk", "").splitlines()
-        new_lines = diff_data.get("proposed", "").splitlines()
-        hunks = diff_data.get("hunks") or ()
-
-        del_set: set[int] = set()
-        add_set: set[int] = set()
-        for h in hunks:
-            for idx in range(h["i1"], h["i2"]):
-                del_set.add(idx)
-            for idx in range(h["j1"], h["j2"]):
-                add_set.add(idx)
-
-        self.left_buf.set_text("")
-        for idx, line in enumerate(disk_lines):
-            is_del = idx in del_set
-            prefix = "− " if is_del else "  "
-            start_off = self.left_buf.get_char_count()
-            self.left_buf.insert(self.left_buf.get_end_iter(), f"{idx + 1:4d} {prefix}{line}\n")
-            if is_del:
-                it_s = self.left_buf.get_iter_at_offset(start_off)
-                it_e = self.left_buf.get_end_iter()
-                self.left_buf.apply_tag(self.left_del_tag, it_s, it_e)
-
-        self.right_buf.set_text("")
-        for idx, line in enumerate(new_lines):
-            is_add = idx in add_set
-            prefix = "+ " if is_add else "  "
-            start_off = self.right_buf.get_char_count()
-            self.right_buf.insert(self.right_buf.get_end_iter(), f"{idx + 1:4d} {prefix}{line}\n")
-            if is_add:
-                it_s = self.right_buf.get_iter_at_offset(start_off)
-                it_e = self.right_buf.get_end_iter()
-                self.right_buf.apply_tag(self.right_add_tag, it_s, it_e)
-
-
 class ConfigsPage(Gtk.Box):
     SUBTABS = (
         ("niri", "Niri Modules (KDL)", "Niri 模块配置"),
@@ -259,6 +102,13 @@ class ConfigsPage(Gtk.Box):
         self._items_by_id: dict[str, dict] = {}
         self._rows_by_id: dict[str, Gtk.ListBoxRow] = {}
         self._sync_chips_by_id: dict[str, Gtk.Label] = {}
+        self._timers = TimerBag(getattr(panel, "pending", None))
+        self._chips_gate = AsyncGate()
+        self._validate_gate = AsyncGate()
+        self._save_busy = False
+        self._undo_busy = False
+        self._reload_busy = False
+        self.connect("destroy", lambda *_: self.suspend())
 
         top_bar = pack(self, Gtk.Box(spacing=8))
         self.back_btn = style(Gtk.Button(label=tr("← Back", "← 返回来源页")), "small-button")
@@ -373,6 +223,14 @@ class ConfigsPage(Gtk.Box):
 
         self._populate_scope("niri")
 
+    def suspend(self) -> None:
+        self._timers.cancel_all()
+        self._chips_gate.invalidate()
+        self._validate_gate.invalidate()
+
+    def _is_dirty(self) -> bool:
+        return bool(self._current_id) and self._current_text() != self._saved_text
+
     def _go_back(self):
         self.back_btn.set_no_show_all(True)
         self.back_btn.hide()
@@ -442,12 +300,12 @@ class ConfigsPage(Gtk.Box):
         self.buffer.apply_tag(self.line_highlight_tag, it_start, it_end)
         self.buffer.place_cursor(it_start)
         def _scroll_if_mapped():
-            if self.text_view.get_mapped():
+            if widget_alive(self.text_view, self.panel) and self.text_view.get_mapped():
                 cur_it = self.buffer.get_iter_at_line(line_idx)
                 self.text_view.scroll_to_iter(cur_it, 0.15, True, 0.0, 0.35)
-            return False
+            return GLib.SOURCE_REMOVE
 
-        GLib.idle_add(_scroll_if_mapped)
+        self._timers.idle("scroll_line", _scroll_if_mapped)
 
     def _on_scope_changed(self, scope: str):
         self._current_scope = scope
@@ -461,8 +319,7 @@ class ConfigsPage(Gtk.Box):
 
     def _populate_scope(self, scope: str):
         self._close_diff_sheet()
-        for child in self.file_list.get_children():
-            child.destroy()
+        clear_container(self.file_list)
         self._rows_by_id.clear()
         self._sync_chips_by_id.clear()
 
@@ -525,25 +382,29 @@ class ConfigsPage(Gtk.Box):
     def _refresh_inventory_sync_chips(self, spec_ids: list[str]) -> None:
         if not spec_ids or not hasattr(self.panel, "work"):
             return
+        token = self._chips_gate.next()
 
         def op():
             return {sid: cfg_backend.sync_status(sid) for sid in spec_ids}
 
         def done(statuses: dict[str, dict]):
+            if not self._chips_gate.is_current(token) or not widget_alive(self, self.panel):
+                return
             for sid, st in statuses.items():
                 chip = self._sync_chips_by_id.get(sid)
-                if chip is None:
+                if not widget_alive(chip):
                     continue
                 sync = st.get("sync", live_probe.SYNC_UNKNOWN)
-                ctx = chip.get_style_context()
-                for cls in ("live", "drift", "reboot", "runtime", "absent", "ro", "pref", "unknown"):
-                    ctx.remove_class(cls)
-                ctx.add_class(sync)
-                chip.set_text(_sync_chip_label(sync))
+                set_badge(
+                    chip,
+                    _sync_chip_label(sync),
+                    sync,
+                    classes=("live", "drift", "reboot", "runtime", "absent", "ro", "pref", "unknown"),
+                )
                 if st.get("detail"):
                     chip.set_tooltip_text(st["detail"])
 
-        self.panel.work(op, done)
+        self.panel.work(op, done, lambda _e: None)
 
     def _on_file_selected(self, _lb, row):
         if row is None:
@@ -558,12 +419,11 @@ class ConfigsPage(Gtk.Box):
         self._current_id = spec_id
         meta = self._items_by_id.get(spec_id) or {}
         data = cfg_backend.read_config(spec_id)
-        self._guard = True
-        self._saved_text = data.get("content", "")
-        self._loaded_hash = data.get("sha256")
-        self._loaded_mtime_ns = data.get("mtime_ns")
-        self.buffer.set_text(self._saved_text)
-        self._guard = False
+        with guarded(self, "_guard"):
+            self._saved_text = data.get("content", "")
+            self._loaded_hash = data.get("sha256")
+            self._loaded_mtime_ns = data.get("mtime_ns")
+            self.buffer.set_text(self._saved_text)
 
         editable = data["access"] != "readonly" and data["readable"]
         self.text_view.set_editable(editable)
@@ -576,8 +436,7 @@ class ConfigsPage(Gtk.Box):
         self.desc_label.set_text(meta.get("desc", ""))
 
         # Populate clickable backlinks for the selected spec
-        for ch in self.backlinks_box.get_children():
-            ch.destroy()
+        clear_container(self.backlinks_box)
         links = cfg_backend.bindings_for(spec_id)
         if links:
             pack(self.backlinks_box, wrap_label(tr("Bound by:", "绑定模块："), "hint"))
@@ -616,11 +475,7 @@ class ConfigsPage(Gtk.Box):
             )
 
     def _set_valid_state(self, kind: str, label_txt: str):
-        ctx = self.valid_badge.get_style_context()
-        for cls in ("ok", "warn", "err", "info"):
-            ctx.remove_class(cls)
-        ctx.add_class(kind)
-        self.valid_badge.set_text(label_txt)
+        set_badge(self.valid_badge, label_txt, kind)
 
     def _current_text(self) -> str:
         return self.buffer.get_text(self.buffer.get_start_iter(), self.buffer.get_end_iter(), True)
@@ -665,57 +520,74 @@ class ConfigsPage(Gtk.Box):
     def _validate_text_async(self, spec_id: str | None, text: str):
         if not spec_id:
             return
-        self.validate_btn.set_sensitive(False)
-        self.diff_sheet.val_btn.set_sensitive(False)
+        token = self._validate_gate.next()
+        set_widgets_sensitive((self.validate_btn, self.diff_sheet.val_btn), False)
 
         def op():
             return cfg_backend.validate_content(spec_id, text)
 
         def done(res):
+            set_widgets_sensitive((self.validate_btn, self.diff_sheet.val_btn), True)
+            if not self._validate_gate.is_current(token) or not widget_alive(self, self.panel):
+                return
             ok, msg = res
-            self.validate_btn.set_sensitive(True)
-            self.diff_sheet.val_btn.set_sensitive(True)
             self._set_valid_state("ok" if ok else "err", tr("Valid", "语法通过") if ok else tr("Error", "语法错误"))
             self.result_label.set_text(msg)
             self.diff_sheet.status_lbl.set_text(msg)
             self.panel.feedback(msg, not ok)
 
-        self.panel.work(op, done)
+        def fail(err):
+            set_widgets_sensitive((self.validate_btn, self.diff_sheet.val_btn), True)
+            if not self._validate_gate.is_current(token) or not widget_alive(self, self.panel):
+                return
+            msg = str(err)
+            self._set_valid_state("err", tr("Error", "语法错误"))
+            self.result_label.set_text(msg)
+            self.diff_sheet.status_lbl.set_text(msg)
+            self.panel.feedback(msg, True)
+
+        self.panel.work(op, done, fail)
 
     def _validate_now(self):
         self._validate_text_async(self._current_id, self._current_text())
 
     def _commit_diff_save(self, spec_id: str | None, text: str):
-        if not spec_id:
+        if not spec_id or self._save_busy:
             return
-        self.save_btn.set_sensitive(False)
-        self.diff_sheet.confirm_btn.set_sensitive(False)
+        self._save_busy = True
+        set_widgets_sensitive((self.save_btn, self.diff_sheet.confirm_btn), False)
 
         def op():
-            return cfg_backend.save_config(spec_id, text, auto_reload=True)
-
-        def done(res):
-            self.save_btn.set_sensitive(True)
-            self.diff_sheet.confirm_btn.set_sensitive(True)
-            normalized = text if text.endswith("\n") or not text else text + "\n"
-            self._guard = True
-            self._saved_text = normalized
-            self.buffer.set_text(normalized)
-            self._guard = False
+            res = cfg_backend.save_config(spec_id, text, auto_reload=True)
             fresh = cfg_backend.read_config(spec_id)
-            self._loaded_hash = fresh.get("sha256")
-            self._loaded_mtime_ns = fresh.get("mtime_ns")
-            self._close_diff_sheet()
-            self.undo_btn.set_sensitive(res.get("backups", 0) > 0)
-            self._set_valid_state("ok", tr("Saved", "已生效"))
-            self.result_label.set_text(res["message"])
-            self.panel.feedback(res["message"])
+            return res, fresh
+
+        def done(payload):
+            self._save_busy = False
+            set_widgets_sensitive((self.save_btn, self.diff_sheet.confirm_btn), True)
+            if not widget_alive(self, self.panel):
+                return
+            res, fresh = payload
+            normalized = text if text.endswith("\n") or not text else text + "\n"
+            if self._current_id == spec_id:
+                with guarded(self, "_guard"):
+                    self._saved_text = normalized
+                    self.buffer.set_text(normalized)
+                self._loaded_hash = fresh.get("sha256")
+                self._loaded_mtime_ns = fresh.get("mtime_ns")
+                self._close_diff_sheet()
+                self.undo_btn.set_sensitive(res.get("backups", 0) > 0)
+                self._set_valid_state("ok", tr("Saved", "已生效"))
+                self.result_label.set_text(res.get("message", ""))
+            self.panel.feedback(res.get("message", ""))
             self._refresh_inventory_sync_chips([spec_id])
             LIVE.refresh_visible()
 
         def fail(err):
-            self.save_btn.set_sensitive(True)
-            self.diff_sheet.confirm_btn.set_sensitive(True)
+            self._save_busy = False
+            set_widgets_sensitive((self.save_btn, self.diff_sheet.confirm_btn), True)
+            if not widget_alive(self, self.panel):
+                return
             self._set_valid_state("err", tr("Blocked", "已拦截"))
             self.result_label.set_text(str(err))
             self.diff_sheet.status_lbl.set_text(str(err))
@@ -724,43 +596,65 @@ class ConfigsPage(Gtk.Box):
         self.panel.work(op, done, fail, commit=True)
 
     def _undo_now(self):
-        if not self._current_id:
+        if not self._current_id or self._undo_busy:
             return
+        self._undo_busy = True
+        set_widgets_sensitive((self.undo_btn,), False)
         spec_id = self._current_id
 
         def op():
-            return cfg_backend.restore_latest_backup(spec_id, auto_reload=True)
-
-        def done(res):
-            self._guard = True
-            self._saved_text = res["content"]
-            self.buffer.set_text(self._saved_text)
-            self._guard = False
+            res = cfg_backend.restore_latest_backup(spec_id, auto_reload=True)
             fresh = cfg_backend.read_config(spec_id)
-            self._loaded_hash = fresh.get("sha256")
-            self._loaded_mtime_ns = fresh.get("mtime_ns")
-            self.undo_btn.set_sensitive(res.get("backups", 0) > 0)
-            self._set_valid_state("ok", tr("Restored", "已撤销"))
-            self.result_label.set_text(res["message"])
-            self.panel.feedback(res["message"])
+            return res, fresh
+
+        def done(payload):
+            self._undo_busy = False
+            if not widget_alive(self, self.panel):
+                return
+            res, fresh = payload
+            if self._current_id == spec_id:
+                with guarded(self, "_guard"):
+                    self._saved_text = res.get("content", "")
+                    self.buffer.set_text(self._saved_text)
+                self._loaded_hash = fresh.get("sha256")
+                self._loaded_mtime_ns = fresh.get("mtime_ns")
+                self.undo_btn.set_sensitive(res.get("backups", 0) > 0)
+                self._set_valid_state("ok", tr("Restored", "已撤销"))
+                self.result_label.set_text(res.get("message", ""))
+            else:
+                set_widgets_sensitive((self.undo_btn,), True)
+            self.panel.feedback(res.get("message", ""))
             self._refresh_inventory_sync_chips([spec_id])
 
         def fail(err):
+            self._undo_busy = False
+            set_widgets_sensitive((self.undo_btn,), True)
             self.panel.feedback(str(err), True)
 
         self.panel.work(op, done, fail, commit=True)
 
     def _reload_now(self):
-        if not self._current_id:
+        if not self._current_id or self._reload_busy:
             return
+        self._reload_busy = True
+        set_widgets_sensitive((self.reload_btn,), False)
         spec_id = self._current_id
 
         def done(res):
+            self._reload_busy = False
+            set_widgets_sensitive((self.reload_btn,), True)
+            if not widget_alive(self, self.panel):
+                return
             ok, msg = res
             self.result_label.set_text(msg)
             self.panel.feedback(msg, not ok)
 
-        self.panel.work(lambda: cfg_backend.reload_config(spec_id), done)
+        def fail(err):
+            self._reload_busy = False
+            set_widgets_sensitive((self.reload_btn,), True)
+            self.panel.feedback(str(err), True)
+
+        self.panel.work(lambda: cfg_backend.reload_config(spec_id), done, fail)
 
     def _open_external(self):
         if not self._current_id:
@@ -770,4 +664,11 @@ class ConfigsPage(Gtk.Box):
         self.panel.feedback(tr("Opened in external editor: ", "已在外部编辑器打开：") + path)
 
     def refresh(self):
+        if self._is_dirty() or self.diff_sheet.get_reveal_child():
+            # Preserve unsaved user edits or open diff review; refresh sync chips only.
+            self._refresh_inventory_sync_chips(list(self._items_by_id.keys()))
+            return
+        prev_id = self._current_id
         self._populate_scope(self._current_scope)
+        if prev_id and prev_id in self._rows_by_id and prev_id != self._current_id:
+            self.file_list.select_row(self._rows_by_id[prev_id])

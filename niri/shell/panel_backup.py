@@ -3,13 +3,21 @@ from __future__ import annotations
 
 from pathlib import Path
 import platform
-import subprocess
 import sys
 
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
 
+from _panel_runtime import (
+    AsyncGate,
+    clear_container,
+    copy_to_clipboard,
+    reload_app_theme,
+    set_badge,
+    set_widgets_sensitive,
+    widget_alive,
+)
 from control_widgets import (
     card_grid,
     data_row,
@@ -23,7 +31,6 @@ from control_widgets import (
 import factory_defaults
 from i18n import tr
 from omni_ui import (
-    DependencyStrip,
     SubtabBar,
     bento_card,
     omni_action_grid,
@@ -45,6 +52,10 @@ class BackupPage(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.panel = panel
         self._last_audit: dict | None = None
+        self._refresh_gate = AsyncGate()
+        self._audit_gate = AsyncGate()
+        self._mutation_busy = False
+        self.connect("destroy", lambda *_: self.suspend())
         wide = getattr(panel, "panel_width", 1200) >= 1020
 
         # Missing packages are auto-detected inline inside each feature card.
@@ -66,9 +77,12 @@ class BackupPage(Gtk.Box):
         self.stack.add_named(self._build_boot(wide), "boot")
         pack(self, self.stack, True)
 
+    def suspend(self):
+        self._refresh_gate.invalidate()
+        self._audit_gate.invalidate()
+
     def _clear_confirm(self):
-        for child in self.confirm_slot.get_children():
-            child.destroy()
+        clear_container(self.confirm_slot)
         self.confirm_slot.hide()
 
     def _build_recovery(self, wide: bool) -> Gtk.Box:
@@ -94,9 +108,9 @@ class BackupPage(Gtk.Box):
         pack(scope_row, self.reset_scope)
 
         act_row = pack(def_card, Gtk.Box(spacing=8))
-        reset_btn = style(Gtk.Button(label=tr("↺  Load Default Config", "↺  恢复默认配置")), "accent-button")
-        reset_btn.connect("clicked", lambda _: self._ask_load_defaults())
-        pack(act_row, reset_btn, True)
+        self.reset_btn = style(Gtk.Button(label=tr("↺  Load Default Config", "↺  恢复默认配置")), "accent-button")
+        self.reset_btn.connect("clicked", lambda _: self._ask_load_defaults())
+        pack(act_row, self.reset_btn, True)
 
         self.undo_btn = style(Gtk.Button(label=tr("Undo last reset", "撤销上次恢复")), "small-button")
         self.undo_btn.connect("clicked", lambda _: self._undo_latest_snapshot())
@@ -109,11 +123,11 @@ class BackupPage(Gtk.Box):
         self.audit_score_badge = status_badge(tr("Scanning…", "体检中…"), "info")
         audit_hdr = Gtk.Box(spacing=6)
         pack(audit_hdr, self.audit_score_badge)
-        rescan_btn = style(Gtk.Button(label=tr("Re-audit", "重新体检")), "small-button")
-        rescan_btn.connect("clicked", lambda _: self._run_audit())
+        self.rescan_btn = style(Gtk.Button(label=tr("Re-audit", "重新体检")), "small-button")
+        self.rescan_btn.connect("clicked", lambda _: self._run_audit())
         copy_btn = style(Gtk.Button(label=tr("Copy report", "复制报告")), "flat")
         copy_btn.connect("clicked", lambda _: self._copy_audit_report())
-        pack(audit_hdr, rescan_btn)
+        pack(audit_hdr, self.rescan_btn)
         pack(audit_hdr, copy_btn)
 
         audit_card = bento_card(
@@ -208,6 +222,10 @@ class BackupPage(Gtk.Box):
 
     def _do_load_defaults(self, scope: str):
         self._clear_confirm()
+        if self._mutation_busy:
+            return
+        self._mutation_busy = True
+        set_widgets_sensitive((self.reset_btn, self.undo_btn), False)
         mods = None if scope == "all" else [scope]
         self.panel.feedback(tr("Creating backup snapshot and loading default config…",
                                "正在创建恢复快照并载入默认配置…"))
@@ -216,70 +234,95 @@ class BackupPage(Gtk.Box):
             return factory_defaults.load_defaults(modules=mods, include_displays=False, reload_live=True)
 
         def done(res):
-            self.panel.feedback(res["message"])
-            try:
-                self.panel.get_application().reload_theme()
-            except Exception:
-                pass
+            self._mutation_busy = False
+            set_widgets_sensitive((self.reset_btn, self.undo_btn), True)
+            self.panel.feedback(res.get("message", "") if isinstance(res, dict) else str(res))
+            reload_app_theme(self.panel)
             if hasattr(self.panel, "_init_header_perf"):
                 self.panel._init_header_perf()
             self.refresh()
 
-        self.panel.work(op, done, lambda err: self.panel.feedback(str(err), True), commit=True)
+        def failed(err):
+            self._mutation_busy = False
+            set_widgets_sensitive((self.reset_btn, self.undo_btn), True)
+            self.panel.feedback(str(err), True)
+
+        self.panel.work(op, done, failed, commit=True)
 
     def _undo_latest_snapshot(self):
+        if self._mutation_busy:
+            return
+        self._mutation_busy = True
+        set_widgets_sensitive((self.reset_btn, self.undo_btn), False)
         self.panel.feedback(tr("Restoring previous recovery snapshot…", "正在还原上次自动备份快照…"))
 
         def op():
             return factory_defaults.restore_snapshot(None, reload_live=True)
 
         def done(res):
-            self.panel.feedback(res["message"])
-            try:
-                self.panel.get_application().reload_theme()
-            except Exception:
-                pass
+            self._mutation_busy = False
+            set_widgets_sensitive((self.reset_btn, self.undo_btn), True)
+            self.panel.feedback(res.get("message", "") if isinstance(res, dict) else str(res))
+            reload_app_theme(self.panel)
             if hasattr(self.panel, "_init_header_perf"):
                 self.panel._init_header_perf()
             self.refresh()
 
-        self.panel.work(op, done, lambda err: self.panel.feedback(str(err), True), commit=True)
+        def failed(err):
+            self._mutation_busy = False
+            set_widgets_sensitive((self.reset_btn, self.undo_btn), True)
+            self.panel.feedback(str(err), True)
+
+        self.panel.work(op, done, failed, commit=True)
 
     def _run_audit(self):
-        self.panel.work(system_audit.run_audit, self._render_audit,
-                        lambda err: self.panel.feedback(str(err), True))
+        token = self._audit_gate.next()
+        set_widgets_sensitive((self.rescan_btn,), False)
+
+        def _done(audit):
+            if not self._audit_gate.is_current(token) or not widget_alive(self, self.panel):
+                return
+            set_widgets_sensitive((self.rescan_btn,), True)
+            self._render_audit(audit if isinstance(audit, dict) else {})
+
+        def _failed(err):
+            if not self._audit_gate.is_current(token) or not widget_alive(self, self.panel):
+                return
+            set_widgets_sensitive((self.rescan_btn,), True)
+            self.panel.feedback(str(err), True)
+
+        self.panel.work(system_audit.run_audit, _done, _failed)
 
     def _render_audit(self, audit: dict):
         self._last_audit = audit
-        score = audit["score"]
-        grade = audit["grade"]
-        self.audit_score_badge.set_text(f"{score}/100 · {grade}")
-        ctx = self.audit_score_badge.get_style_context()
-        for cls in ("ok", "warn", "err", "info"):
-            ctx.remove_class(cls)
-        ctx.add_class("ok" if score >= 85 else ("warn" if score >= 70 else "err"))
+        score = int(audit.get("score", 0))
+        grade = str(audit.get("grade", ""))
+        kind = "ok" if score >= 85 else ("warn" if score >= 70 else "err")
+        set_badge(self.audit_score_badge, f"{score}/100 · {grade}", kind)
 
-        for child in self.audit_box.get_children():
-            child.destroy()
-        for item in audit["checks"]:
+        clear_container(self.audit_box)
+        for item in (audit.get("checks") or []):
+            if not isinstance(item, dict):
+                continue
             col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
             col._row_expand = True
-            pack(col, wrap_label(f"[{item['layer']}]  {item['title']}", "control-label"))
-            detail_txt = item["detail"] + (f"\n→ {item['fix_hint']}" if item.get("fix_hint") else "")
+            pack(col, wrap_label(f"[{item.get('layer', '')}]  {item.get('title', '')}", "control-label"))
+            detail_txt = str(item.get("detail") or "") + (f"\n→ {item['fix_hint']}" if item.get("fix_hint") else "")
             pack(col, wrap_label(detail_txt, "hint"))
-            st_lbl = {"ok": tr("PASS", "正常"), "warn": tr("NOTE", "建议"), "err": tr("ISSUE", "异常")}.get(item["status"], "INFO")
-            pack(self.audit_box, data_row(col, status_badge(st_lbl, item["status"])))
+            st = str(item.get("status") or "info")
+            st_lbl = {"ok": tr("PASS", "正常"), "warn": tr("NOTE", "建议"), "err": tr("ISSUE", "异常")}.get(st, "INFO")
+            pack(self.audit_box, data_row(col, status_badge(st_lbl, st)))
         self.audit_box.show_all()
 
     def _copy_audit_report(self):
         if not self._last_audit:
             return
         report = system_audit.format_report(self._last_audit)
-        self.panel.work(
-            lambda: subprocess.run(["wl-copy"], input=report, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4, check=True),
-            lambda _: self.panel.feedback(tr("System audit report copied to clipboard", "底层系统体检报告已复制到剪贴板")),
-            lambda err: self.panel.feedback(str(err), True),
-            commit=True,
+        copy_to_clipboard(
+            self.panel,
+            report,
+            tr("System audit report copied to clipboard", "底层系统体检报告已复制到剪贴板"),
+            timeout=4,
         )
 
     def select_subtab(self, key: str | None):
@@ -289,14 +332,47 @@ class BackupPage(Gtk.Box):
     def cycle_subtab(self, delta: int):
         self.subtabs.cycle(delta)
 
-    def refresh(self):
+    @staticmethod
+    def _probe_system_status() -> dict:
         snaps = factory_defaults.list_snapshots()
-        self.undo_btn.set_sensitive(bool(snaps))
+        cleanup_enabled = system_audit._unit_enabled("snapper-cleanup.timer", user=False)
+        timeline_enabled = system_audit._unit_enabled("snapper-timeline.timer", user=False)
+        restic_active = (
+            system_audit._unit_enabled("selandia-restic-backup.timer", user=False)
+            or system_audit._unit_enabled("selandia-restic-backup.timer", user=True)
+        )
+        running = platform.release()
+        boot = Path("/boot")
+        imgs: list[str] = []
+        try:
+            if boot.is_dir():
+                imgs = sorted(p.name for p in boot.glob("vmlinuz-*"))
+        except OSError:
+            imgs = []
+        if not imgs:
+            mods = Path("/usr/lib/modules")
+            try:
+                if mods.is_dir():
+                    imgs = sorted(p.name for p in mods.iterdir() if p.is_dir())
+            except OSError:
+                imgs = []
+        return {
+            "snaps": snaps,
+            "cleanup_enabled": bool(cleanup_enabled),
+            "timeline_enabled": bool(timeline_enabled),
+            "restic_active": bool(restic_active),
+            "running_kernel": running,
+            "kernel_images": imgs,
+        }
+
+    def _render_system_status(self, data: dict):
+        snaps = data.get("snaps") or []
+        self.undo_btn.set_sensitive(bool(snaps) and not self._mutation_busy)
         if snaps:
-            latest = snaps[0]
+            latest = snaps[0] if isinstance(snaps[0], dict) else {}
             self.snap_summary.set_text(tr(
-                f"{len(snaps)} recovery snapshots saved · Latest: {latest['id']} ({latest['created_at']})",
-                f"已保存 {len(snaps)} 份恢复快照 · 最新：{latest['id']}（{latest['created_at']}）",
+                f"{len(snaps)} recovery snapshots saved · Latest: {latest.get('id', '')} ({latest.get('created_at', '')})",
+                f"已保存 {len(snaps)} 份恢复快照 · 最新：{latest.get('id', '')}（{latest.get('created_at', '')}）",
             ))
         else:
             self.snap_summary.set_text(tr(
@@ -304,12 +380,9 @@ class BackupPage(Gtk.Box):
                 "暂无恢复快照；每次恢复默认配置前都会自动创建可撤销备份。",
             ))
 
-        self._run_audit()
-
-        for child in self.snapper_cleanup_box.get_children():
-            child.destroy()
-        cleanup_enabled = system_audit._unit_enabled("snapper-cleanup.timer", user=False)
-        timeline_enabled = system_audit._unit_enabled("snapper-timeline.timer", user=False)
+        clear_container(self.snapper_cleanup_box)
+        cleanup_enabled = bool(data.get("cleanup_enabled"))
+        timeline_enabled = bool(data.get("timeline_enabled"))
         pack(self.snapper_cleanup_box, data_row(
             wrap_label("snapper-cleanup.timer", "control-label"),
             status_badge(
@@ -321,9 +394,8 @@ class BackupPage(Gtk.Box):
         ))
         self.snapper_cleanup_box.show_all()
 
-        for child in self.restic_box.get_children():
-            child.destroy()
-        restic_active = system_audit._unit_enabled("selandia-restic-backup.timer", user=False) or system_audit._unit_enabled("selandia-restic-backup.timer", user=True)
+        clear_container(self.restic_box)
+        restic_active = bool(data.get("restic_active"))
         pack(self.restic_box, data_row(
             wrap_label("selandia-restic-backup.timer", "control-label"),
             status_badge(tr("Enabled", "定时运行中") if restic_active else tr("Not active", "未启用"),
@@ -331,20 +403,31 @@ class BackupPage(Gtk.Box):
         ))
         self.restic_box.show_all()
 
-        for child in self.kernel_box.get_children():
-            child.destroy()
-        running = platform.release()
+        clear_container(self.kernel_box)
+        running = str(data.get("running_kernel") or platform.release())
         pack(self.kernel_box, data_row(
             wrap_label(tr("Running kernel", "当前运行内核"), "control-label"),
             status_badge(running, "ok"),
         ))
-        boot = Path("/boot")
-        imgs = sorted(p.name for p in boot.glob("vmlinuz-*")) if boot.is_dir() else []
-        if not imgs and Path("/usr/lib/modules").is_dir():
-            imgs = sorted(p.name for p in Path("/usr/lib/modules").iterdir() if p.is_dir())
-        for name in imgs:
+        for name in (data.get("kernel_images") or []):
             pack(self.kernel_box, data_row(
-                wrap_label(name, "control-label"),
+                wrap_label(str(name), "control-label"),
                 status_badge(tr("Installed", "可用"), "info"),
             ))
         self.kernel_box.show_all()
+
+    def refresh(self):
+        token = self._refresh_gate.next()
+
+        def _done(data):
+            if not self._refresh_gate.is_current(token) or not widget_alive(self, self.panel):
+                return
+            self._render_system_status(data if isinstance(data, dict) else {})
+
+        def _failed(err):
+            if not self._refresh_gate.is_current(token) or not widget_alive(self, self.panel):
+                return
+            self.panel.feedback(str(err), True)
+
+        self.panel.work(self._probe_system_status, _done, _failed)
+        self._run_audit()

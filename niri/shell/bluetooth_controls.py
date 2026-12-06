@@ -1,8 +1,11 @@
 """Explicit BlueZ startup policy, separate from the current adapter power."""
+from __future__ import annotations
+
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Pango
 
+from _panel_runtime import widget_alive
 import bluetooth_policy as backend
 from control_widgets import pack, style
 from i18n import tr
@@ -40,8 +43,10 @@ class BluetoothPolicyControls(Gtk.Box):
             self.panel.work(backend.read_state, self.show_state, self.failed)
 
     def show_state(self, state):
+        if not widget_alive(self, self.panel):
+            return
         self.loaded, self.busy = True, False
-        self.saved = state["auto_enable"]
+        self.saved = bool(state.get("auto_enable", False)) if isinstance(state, dict) else False
         self.enabled.set_active(self.saved)
         self.enabled.set_sensitive(True)
         self.update_button()
@@ -50,6 +55,8 @@ class BluetoothPolicyControls(Gtk.Box):
             "BlueZ 将在下次启动时读取此设置。当前蓝牙开关位于总览页，已配对设备会保留。"))
 
     def failed(self, error):
+        if not widget_alive(self, self.panel):
+            return
         self.busy = False
         self.enabled.set_sensitive(self.loaded)
         self.update_button()

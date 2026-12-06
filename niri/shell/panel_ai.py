@@ -6,7 +6,6 @@ Mixed into ``panel.Panel``; methods rely on the panel's shared state
 from __future__ import annotations
 
 import re
-import subprocess
 import threading
 
 import gi
@@ -15,6 +14,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import GLib, Gdk, Gtk
 
+from _panel_runtime import TimerBag, clear_container, copy_to_clipboard, guarded, widget_alive
 from i18n import tr, tr_legacy
 from panel_support import box, button, label, pack, scroller
 
@@ -47,6 +47,9 @@ class AiPage:
         self.ai_saving = False
         self.model_generation = 0
         self.ai_refreshing = False
+        self._ai_model_guard = False
+        self._ai_timers = TimerBag(getattr(self, "pending", None))
+        self._ai_stream_cancel = None
         settings_error = None
         try:
             self.workspace = ai_store.load()
@@ -102,7 +105,7 @@ class AiPage:
         pack(settings_actions, button(tr_legacy("Save · 保存"), self.save_ai_settings, "accent-button"), True)
         self.model_choices = Gtk.ComboBoxText()
         self.model_choices.set_no_show_all(True)
-        self.model_choices.connect("changed", lambda combo: self.setting_entries["model"].set_text(combo.get_active_text() or ""))
+        self.model_choices.connect("changed", self._on_model_choice_changed)
         pack(self.settings_box, self.model_choices)
         self.provider_status = pack(self.content, label("", "provider-status", wrap=True))
         self.update_provider_status()
@@ -137,9 +140,21 @@ class AiPage:
         self.update_ai_workspace(self.workspace)
         self.profile_choices.connect("changed", self.choose_ai_profile)
         self.conversation_choices.connect("changed", self.choose_ai_chat)
-        GLib.idle_add(self.input.grab_focus)
+        self._ai_timers.idle("focus_input", self._focus_ai_input)
         if settings_error:
             self.feedback(settings_error, True)
+
+    def _focus_ai_input(self) -> bool:
+        if widget_alive(getattr(self, "input", None), self):
+            self.input.grab_focus()
+        return False
+
+    def _on_model_choice_changed(self, combo) -> None:
+        if getattr(self, "_ai_model_guard", False):
+            return
+        chosen = combo.get_active_text()
+        if chosen is not None:
+            self.setting_entries["model"].set_text(chosen)
 
     def _build_welcome(self):
         if self.welcome is not None:
@@ -173,6 +188,8 @@ class AiPage:
         return settings
 
     def settings_edited(self, *_):
+        if getattr(self, "_ai_model_guard", False):
+            return
         self.model_generation += 1
 
     def save_ai_settings(self):
@@ -222,43 +239,42 @@ class AiPage:
     def update_ai_workspace(self, value):
         import ai_store
         self.workspace = value
-        self.ai_refreshing = True
-        selected = ai_store.profile(value)
-        self.profile_choices.remove_all()
-        for profile in value["profiles"]:
-            self.profile_choices.append(profile["id"], profile["name"])
-        self.profile_choices.set_active_id(selected["id"])
-        self.profile_name.set_text(selected["name"])
-        self.provider.set_active_id(selected["settings"]["provider"])
-        for key, entry in self.setting_entries.items():
-            entry.set_text(selected["settings"][key])
-        self.conversation_choices.remove_all()
-        self.conversation_choices.append("new", tr("New conversation", "新对话"))
-        for conversation in value["conversations"]:
-            if conversation["profile_id"] == selected["id"]:
-                title = conversation["title"][:36]
-                if conversation["settings"] != selected["settings"]:
-                    title += tr(" · earlier connection", " · 较早连接")
-                self.conversation_choices.append(conversation["id"], title)
-        conversation = ai_store.current_chat(value)
-        self.conversation_choices.set_active_id(conversation["id"] if conversation else "new")
-        self.settings = dict(conversation["settings"] if conversation else selected["settings"])
-        self.messages = [dict(message) for message in conversation["messages"]] if conversation else []
-        self.last_reply = next((m["content"] for m in reversed(self.messages) if m["role"] == "assistant"), "")
-        self.copy_button.set_sensitive(bool(self.last_reply))
-        if self.messages:
-            for child in self.chat_body.get_children():
-                child.destroy()
+        with guarded(self, "ai_refreshing"):
+            selected = ai_store.profile(value)
+            sel_settings = selected.get("settings") or {}
+            self.profile_choices.remove_all()
+            for profile in value.get("profiles") or []:
+                self.profile_choices.append(profile.get("id", ""), profile.get("name", ""))
+            self.profile_choices.set_active_id(selected.get("id", ""))
+            self.profile_name.set_text(selected.get("name", ""))
+            self.provider.set_active_id(sel_settings.get("provider", "ollama"))
+            for key, entry in self.setting_entries.items():
+                entry.set_text(str(sel_settings.get(key, "")))
+            self.conversation_choices.remove_all()
+            self.conversation_choices.append("new", tr("New conversation", "新对话"))
+            for conversation in value.get("conversations") or []:
+                if conversation.get("profile_id") == selected.get("id"):
+                    title = str(conversation.get("title") or "")[:36]
+                    if conversation.get("settings") != sel_settings:
+                        title += tr(" · earlier connection", " · 较早连接")
+                    self.conversation_choices.append(conversation.get("id", ""), title)
+            conversation = ai_store.current_chat(value)
+            self.conversation_choices.set_active_id(conversation.get("id", "new") if conversation else "new")
+            self.settings = dict((conversation.get("settings") if conversation else sel_settings) or {})
+            self.messages = [dict(message) for message in (conversation.get("messages") or [])] if conversation else []
+            self.last_reply = next(
+                (m.get("content", "") for m in reversed(self.messages) if m.get("role") == "assistant"),
+                "",
+            )
+            self.copy_button.set_sensitive(bool(self.last_reply))
+            clear_container(self.chat_body)
             self.welcome = None
-            for message in self.messages:
-                self.add_message(message["role"], message["content"])
-        else:
-            for child in self.chat_body.get_children():
-                child.destroy()
-            self.welcome = None
-            self._build_welcome()
-        self.update_provider_status()
-        self.ai_refreshing = False
+            if self.messages:
+                for message in self.messages:
+                    self.add_message(message.get("role", "assistant"), str(message.get("content", "")))
+            else:
+                self._build_welcome()
+            self.update_provider_status()
 
     def choose_ai_profile(self, combo):
         if self.ai_refreshing or self.ai_busy or self.ai_saving:
@@ -304,13 +320,26 @@ class AiPage:
         def found(models):
             if not current():
                 return
-            self.model_choices.remove_all()
-            for model in models:
-                self.model_choices.append_text(model)
-            self.model_choices.set_visible(bool(models))
-            if models:
-                self.model_choices.set_active(0)
-            self.feedback(tr(f"Found {len(models)} models", f"找到 {len(models)} 个模型") if models else tr_legacy("No models found. Check the server and install a model.\n未找到模型，请检查服务并安装模型。"), not bool(models))
+            model_list = [str(m) for m in (models or [])]
+            existing = self.setting_entries["model"].get_text().strip()
+            with guarded(self, "_ai_model_guard"):
+                self.model_choices.remove_all()
+                for model in model_list:
+                    self.model_choices.append_text(model)
+                self.model_choices.set_visible(bool(model_list))
+                if model_list:
+                    if existing in model_list:
+                        self.model_choices.set_active(model_list.index(existing))
+                    else:
+                        self.model_choices.set_active(0)
+                        if not existing:
+                            self.setting_entries["model"].set_text(model_list[0])
+            self.feedback(
+                tr(f"Found {len(model_list)} models", f"找到 {len(model_list)} 个模型")
+                if model_list
+                else tr_legacy("No models found. Check the server and install a model.\n未找到模型，请检查服务并安装模型。"),
+                not bool(model_list),
+            )
 
         def failed(error):
             if current():
@@ -327,10 +356,7 @@ class AiPage:
         return False
 
     def _copy_snippet(self, snippet: str):
-        self.work(lambda: subprocess.run(["wl-copy"], input=snippet,
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                         text=True, check=True, timeout=5),
-                  lambda _: self.feedback(tr("Code copied", "代码已复制")), commit=True)
+        copy_to_clipboard(self, snippet, tr("Code copied", "代码已复制"))
 
     def add_message(self, role, text, *, streaming=False):
         if self.welcome:
@@ -400,34 +426,53 @@ class AiPage:
         pending = self.add_message("assistant", "•••", streaming=True)
         snapshot = [dict(message) for message in self.messages]
         settings = dict(self.settings)
-        stream_buf = []
+        stream_buf: list[str] = []
         stream_lock = threading.Lock()
         stream_scheduled = [False]
+        stream_source: list[int | None] = [None]
+
+        def cancel_stream_timer() -> None:
+            with stream_lock:
+                src = stream_source[0]
+                stream_source[0] = None
+                stream_scheduled[0] = False
+            if src is not None:
+                try:
+                    GLib.source_remove(src)
+                except (TypeError, ValueError):
+                    pass
 
         def flush_stream():
             with stream_lock:
+                stream_source[0] = None
                 stream_scheduled[0] = False
                 full = "".join(stream_buf)
-            if self.alive and self.ai_request is request and full:
+            if widget_alive(pending, self) and self.ai_request is request and full:
                 pending.set_text(full)
             return GLib.SOURCE_REMOVE
 
         def on_chunk(delta):
+            if not getattr(self, "alive", True):
+                return
             with stream_lock:
                 stream_buf.append(delta)
                 if not stream_scheduled[0]:
                     stream_scheduled[0] = True
-                    GLib.timeout_add(50, flush_stream)
+                    stream_source[0] = GLib.timeout_add(50, flush_stream)
 
+        self._ai_stream_cancel = cancel_stream_timer
         request = ChatRequest(snapshot, settings, on_chunk=on_chunk)
         self.ai_request = request
         import ai_store
         profile_id = self.workspace["active_profile"]
         conversation = ai_store.current_chat(self.workspace)
-        chat_id = conversation["id"] if conversation else None
+        chat_id = conversation.get("id") if conversation else None
         before = snapshot[:-1]
 
         def reset():
+            cancel_stream_timer()
+            if getattr(self, "_ai_stream_cancel", None) is cancel_stream_timer:
+                self._ai_stream_cancel = None
             self.ai_busy = False
             self.ai_request = None
             self.stop_button.set_sensitive(False)
@@ -457,8 +502,10 @@ class AiPage:
                     buffer.set_text(text)
                 self.feedback(tr("Generation stopped", "已停止生成"))
             else:
-                pending.set_text(tr_legacy("Could not reach the model · 无法获取模型回复"))
-                self.messages.pop()
+                if widget_alive(pending, self):
+                    pending.set_text(tr_legacy("Could not reach the model · 无法获取模型回复"))
+                if self.messages:
+                    self.messages.pop()
                 if not buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False):
                     buffer.set_text(text)
                 self.feedback(error, True)
@@ -477,8 +524,4 @@ class AiPage:
     def copy_reply(self):
         if self.last_reply:
             # wl-copy retains clipboard ownership after the sidebar closes.
-            response = self.last_reply
-            self.work(lambda: subprocess.run(["wl-copy"], input=response,
-                                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                              text=True, check=True, timeout=5),
-                      lambda _: self.feedback(tr_legacy("Copied · 已复制")), commit=True)
+            copy_to_clipboard(self, self.last_reply, tr_legacy("Copied · 已复制"))

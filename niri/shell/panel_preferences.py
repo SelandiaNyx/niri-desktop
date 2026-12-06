@@ -7,20 +7,20 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk
 
+from _panel_runtime import widget_alive
 from control_widgets import pack, wrap_label
 import frontend_state
 from i18n import get_language, tr
-
-_WEEKDAYS_EN = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
-_WEEKDAYS_ZH = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 from language_controls import LanguageSettings
 from omni_ui import (
-    DependencyStrip,
     SubtabBar,
     bento_card,
     omni_switch,
 )
 from system_controls import ApplicationsSettings, StartupSettings, TimeSettings
+
+_WEEKDAYS_EN = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+_WEEKDAYS_ZH = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 
 
 class PreferencesPage(Gtk.Box):
@@ -35,6 +35,8 @@ class PreferencesPage(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.panel = panel
         self._clock_source = None
+        self._last_time_text: str | None = None
+        self._last_date_text: str | None = None
 
         # Missing packages are auto-detected inline inside each feature card.
 
@@ -79,7 +81,8 @@ class PreferencesPage(Gtk.Box):
         return wrapper
 
     def _tick_clock(self):
-        if getattr(self, "_live_time", None) is None:
+        if not widget_alive(self, self.panel) or getattr(self, "_live_time", None) is None:
+            self._clock_source = None
             return GLib.SOURCE_REMOVE
         now = datetime.datetime.now()
         zh = get_language() == "zh_CN"
@@ -90,8 +93,13 @@ class PreferencesPage(Gtk.Box):
             period = ("上午" if now.hour < 12 else "下午") if zh else ("AM" if now.hour < 12 else "PM")
             time_text = f"{hour12:02d}:{now.minute:02d}:{now.second:02d} {period}"
         weekday = (_WEEKDAYS_ZH if zh else _WEEKDAYS_EN)[now.weekday()]
-        self._live_time.set_text(time_text)
-        self._live_date.set_text(f"{now:%Y-%m-%d}  {weekday}")
+        date_text = f"{now:%Y-%m-%d}  {weekday}"
+        if time_text != getattr(self, "_last_time_text", None):
+            self._last_time_text = time_text
+            self._live_time.set_text(time_text)
+        if date_text != getattr(self, "_last_date_text", None):
+            self._last_date_text = date_text
+            self._live_date.set_text(date_text)
         return GLib.SOURCE_CONTINUE
 
     def resume(self):

@@ -1,4 +1,6 @@
 """Player-specific media controls; pause never depends on playlist navigation."""
+from __future__ import annotations
+
 from pathlib import Path
 import threading
 from urllib.parse import unquote, urlparse
@@ -8,10 +10,11 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import GdkPixbuf, GLib, Gtk, Pango
 
+from _panel_runtime import guarded, widget_alive
 from control_widgets import icon, icon_button, pack, style, text
+from i18n import tr, tr_legacy
 import media_backend as backend
 from media_events import MediaChanges
-from i18n import tr, tr_legacy
 
 
 def local_cover(uri):
@@ -84,6 +87,7 @@ class MediaControls(Gtk.Box):
         self.change_lock = threading.Lock()
         self.change_epoch = 0
         self.change_scheduled = False
+        self._change_source: int | None = None
         self.connect("destroy", lambda *_: self.dispose())
 
     def start(self):
@@ -110,10 +114,19 @@ class MediaControls(Gtk.Box):
             if epoch != self.change_epoch or self.change_scheduled or self.media_changes is None:
                 return
             self.change_scheduled = True
-        GLib.timeout_add(200, self.dispatch_change, epoch)
+        src = GLib.timeout_add(200, self.dispatch_change, epoch)
+        cancel_stale = False
+        with self.change_lock:
+            if epoch != self.change_epoch:
+                cancel_stale = True
+            elif self.change_scheduled:
+                self._change_source = src
+        if cancel_stale and src is not None:
+            GLib.source_remove(src)
 
     def dispatch_change(self, epoch):
         with self.change_lock:
+            self._change_source = None
             if epoch != self.change_epoch:
                 return GLib.SOURCE_REMOVE
             self.change_scheduled = False
@@ -126,6 +139,10 @@ class MediaControls(Gtk.Box):
         with self.change_lock:
             self.change_epoch += 1
             self.change_scheduled = False
+            change_src = getattr(self, "_change_source", None)
+            self._change_source = None
+        if change_src is not None:
+            GLib.source_remove(change_src)
         changes, self.media_changes = self.media_changes, None
         if changes is not None:
             changes.close()
@@ -181,26 +198,25 @@ class MediaControls(Gtk.Box):
         return GLib.SOURCE_CONTINUE
 
     def apply_state(self, state):
-        self.guard = True
-        players = state.get("players", [])
-        self.selected = state.get("selected")
-        ids = {player["id"] for player in players}
-        if self.preferred not in ids:
-            self.preferred = None
-        identity = self.selected.get("identity", "") if self.selected else ""
-        rows = [("__auto__", tr(f"Automatic · {identity}", f"自动 · {identity}") if identity else tr("Media", "音乐"))]
-        rows.extend((player["id"], player["identity"]) for player in players)
-        # Polling must not rebuild a menu while the user is choosing a player.
-        # Keep metadata verbatim; artist names and track titles are not UI text.
-        if not self.source.get_property("popup-shown"):
-            if rows != getattr(self, "source_rows", None):
-                self.source.remove_all()
-                for key, title in rows:
-                    self.source.append(key, title)
-                self.source_rows = rows
-            self.source.set_active_id(self.preferred or "__auto__")
-        self.source.set_sensitive(bool(players) and not self.busy)
-        self.guard = False
+        with guarded(self, "guard"):
+            players = [p for p in (state.get("players") or []) if isinstance(p, dict) and p.get("id")]
+            self.selected = state.get("selected")
+            ids = {player["id"] for player in players}
+            if self.preferred not in ids:
+                self.preferred = None
+            identity = self.selected.get("identity", "") if isinstance(self.selected, dict) else ""
+            rows = [("__auto__", tr(f"Automatic · {identity}", f"自动 · {identity}") if identity else tr("Media", "音乐"))]
+            rows.extend((player["id"], player.get("identity") or player["id"]) for player in players)
+            # Polling must not rebuild a menu while the user is choosing a player.
+            # Keep metadata verbatim; artist names and track titles are not UI text.
+            if not self.source.get_property("popup-shown"):
+                if rows != getattr(self, "source_rows", None):
+                    self.source.remove_all()
+                    for key, title in rows:
+                        self.source.append(key, title)
+                    self.source_rows = rows
+                self.source.set_active_id(self.preferred or "__auto__")
+            self.source.set_sensitive(bool(players) and not self.busy)
         self.show_player()
 
     def show_player(self):
@@ -236,7 +252,7 @@ class MediaControls(Gtk.Box):
                 return
             self.art_pending = None
             def show_art(pixbuf):
-                if uri == self.art_uri and pixbuf:
+                if widget_alive(self, self.panel) and uri == self.art_uri and pixbuf:
                     self.art.set_from_pixbuf(pixbuf)
             self.panel.work(lambda: local_cover(uri), show_art)
 
@@ -258,11 +274,13 @@ class MediaControls(Gtk.Box):
         self.panel.feedback(message, True)
 
     def perform(self, action):
-        if self.busy or not self.selected:
+        if self.busy or not isinstance(self.selected, dict):
+            return
+        identifier = self.selected.get("id")
+        if not identifier:
             return
         if action == "toggle":
-            action = "pause" if self.selected["status"] == "Playing" else "play"
-        identifier = self.selected["id"]
+            action = "pause" if self.selected.get("status") == "Playing" else "play"
         self.generation += 1
         self.busy = True
         self.source.set_sensitive(False)
@@ -271,7 +289,7 @@ class MediaControls(Gtk.Box):
 
         def done(player):
             self.busy = False
-            if self.selected and self.selected["id"] == identifier:
+            if isinstance(self.selected, dict) and self.selected.get("id") == identifier:
                 self.selected = player
             self.show_player()
             self.source.set_sensitive(True)

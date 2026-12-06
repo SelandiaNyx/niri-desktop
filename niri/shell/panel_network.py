@@ -3,8 +3,17 @@ from __future__ import annotations
 
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk
+from gi.repository import Gtk
 
+from _panel_runtime import (
+    AsyncGate,
+    TimerBag,
+    clear_container,
+    guarded,
+    set_widgets_sensitive,
+    snapshot_changed,
+    widget_alive,
+)
 from control_widgets import (
     card_grid,
     data_row,
@@ -20,7 +29,6 @@ from control_widgets import (
 from i18n import tr
 import network_backend as backend
 from omni_ui import (
-    DependencyStrip,
     SubtabBar,
     bento_card,
     omni_combo,
@@ -46,6 +54,9 @@ class NetworkPage(Gtk.Box):
         self._connect_ssid = None
         self._hotspot_active = False
         self._hotspot_info: dict | None = None
+        self._gate = AsyncGate()
+        self._timers = TimerBag(getattr(panel, "pending", None))
+        self.connect("destroy", lambda *_: self.suspend())
 
         # Missing packages are auto-detected inline inside each feature card.
         self.subtabs = SubtabBar(self.SUBTABS, lambda k: self.stack.set_visible_child_name(k))
@@ -97,10 +108,10 @@ class NetworkPage(Gtk.Box):
         self.pw_entry.connect("activate", lambda _: self._submit_wifi_join())
         cancel_pw = Gtk.Button(label=tr("Cancel", "取消"))
         cancel_pw.connect("clicked", lambda _: self._hide_pw())
-        join_pw = style(Gtk.Button(label=tr("Connect", "连接")), "accent-button")
-        join_pw.connect("clicked", lambda _: self._submit_wifi_join())
+        self.join_pw_btn = style(Gtk.Button(label=tr("Connect", "连接")), "accent-button")
+        self.join_pw_btn.connect("clicked", lambda _: self._submit_wifi_join())
         pack(pw_row, cancel_pw)
-        pack(pw_row, join_pw)
+        pack(pw_row, self.join_pw_btn)
         self.pw_box.set_no_show_all(True)
         pack(wifi_card, self.pw_box)
 
@@ -187,22 +198,33 @@ class NetworkPage(Gtk.Box):
         self.pw_entry.set_text("")
         self.pw_box.hide()
 
+    def suspend(self):
+        self._timers.cancel_all()
+        self._gate.invalidate()
+        self.busy = False
+
+    def _focus_pw_entry(self) -> bool:
+        if widget_alive(self.pw_entry, self.panel):
+            self.pw_entry.grab_focus()
+        return False
+
     def _clear_confirm(self):
-        for child in self.confirm_slot.get_children():
-            child.destroy()
+        clear_container(self.confirm_slot)
         self.confirm_slot.hide()
 
     def refresh(self, *, rescan: bool = False):
-        if self.busy:
-            return
+        token = self._gate.next()
         self.busy = True
         self.scan_btn.set_sensitive(False)
         self._set_notice(tr("Scanning Wi-Fi networks…", "正在扫描无线网络…") if rescan else tr("Reading network state…", "正在读取网络状态…"))
 
         def done(state):
+            if not self._gate.is_current(token) or not widget_alive(self, self.panel):
+                return
+            state = state if isinstance(state, dict) else {}
             self.busy = False
             self.loaded = True
-            self.scan_btn.set_sensitive(state.get("wifi_enabled", False))
+            self.scan_btn.set_sensitive(bool(state.get("wifi_enabled", False)))
             if not state.get("available"):
                 self._set_notice(tr("NetworkManager is unavailable.", "NetworkManager 不可用。"))
             elif state.get("hotspot_active") and self._hotspot_info and self._hotspot_info.get("password"):
@@ -219,6 +241,8 @@ class NetworkPage(Gtk.Box):
             self._render(state)
 
         def failed(err):
+            if not self._gate.is_current(token) or not widget_alive(self, self.panel):
+                return
             self.busy = False
             self.scan_btn.set_sensitive(True)
             self._set_notice(str(err))
@@ -226,135 +250,174 @@ class NetworkPage(Gtk.Box):
         self.panel.work(lambda: backend.read_state(rescan=rescan), done, failed)
 
     def _render(self, state: dict):
-        self._guard = True
         wifi_on = bool(state.get("wifi_enabled"))
-        self.wifi_switch.set_active(wifi_on)
-        self.wifi_switch.set_state(wifi_on)
-        self._guard = False
+        with guarded(self, "_guard"):
+            self.wifi_switch.set_sensitive(True)
+            self.wifi_switch.set_active(wifi_on)
+            self.wifi_switch.set_state(wifi_on)
         self._hotspot_active = bool(state.get("hotspot_active"))
         self.hotspot_btn.set_label(tr("Stop hotspot", "关闭个人热点") if self._hotspot_active else tr("Start hotspot", "开启个人热点"))
         self.hotspot_btn.set_sensitive(wifi_on)
 
-        for child in self.active_box.get_children():
-            child.destroy()
-        actives = state.get("active") or []
-        if not actives:
-            pack(self.active_box, wrap_label(tr("No active network interface.", "当前没有活动网络连接。"), "hint"))
-        for dev in actives:
-            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            col._row_expand = True
-            pack(col, wrap_label(f"{dev['connection']}  ({dev['device']})", "control-label"))
-            details = [part for part in (
-                f"IP: {dev['ip4']}" if dev.get("ip4") else "",
-                f"GW: {dev['gateway']}" if dev.get("gateway") else "",
-                f"DNS: {', '.join(dev['dns'][:2])}" if dev.get("dns") else "",
-            ) if part]
-            pack(col, wrap_label(" · ".join(details) or dev.get("type", ""), "hint"))
-            pack(self.active_box, data_row(
-                icon("network-wired-symbolic" if dev["type"] == "ethernet" else "network-wireless-symbolic", 18),
-                col,
-                status_badge(tr("Connected", "已连接"), "ok"),
-            ))
-        self.active_box.show_all()
+        actives = [d for d in (state.get("active") or []) if isinstance(d, dict)]
+        active_snap = tuple(
+            (
+                d.get("connection", ""),
+                d.get("device", ""),
+                d.get("ip4", ""),
+                d.get("gateway", ""),
+                tuple((d.get("dns") or [])[:2]),
+                d.get("type", ""),
+            )
+            for d in actives
+        )
+        if snapshot_changed(self.active_box, active_snap):
+            clear_container(self.active_box)
+            if not actives:
+                pack(self.active_box, wrap_label(tr("No active network interface.", "当前没有活动网络连接。"), "hint"))
+            for dev in actives:
+                col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                col._row_expand = True
+                pack(col, wrap_label(f"{dev.get('connection', '')}  ({dev.get('device', '')})", "control-label"))
+                dns = dev.get("dns") or []
+                details = [part for part in (
+                    f"IP: {dev['ip4']}" if dev.get("ip4") else "",
+                    f"GW: {dev['gateway']}" if dev.get("gateway") else "",
+                    f"DNS: {', '.join(str(x) for x in dns[:2])}" if dns else "",
+                ) if part]
+                dev_type = str(dev.get("type") or "")
+                pack(col, wrap_label(" · ".join(details) or dev_type, "hint"))
+                pack(self.active_box, data_row(
+                    icon("network-wired-symbolic" if dev_type == "ethernet" else "network-wireless-symbolic", 18),
+                    col,
+                    status_badge(tr("Connected", "已连接"), "ok"),
+                ))
+            self.active_box.show_all()
 
-        for child in self.ap_list.get_children():
-            child.destroy()
-        if not wifi_on:
-            pack(self.ap_list, wrap_label(tr("Wi-Fi is turned off. Enable the switch above to scan nearby networks.",
-                                             "Wi-Fi 已关闭，打开上方开关即可扫描周围网络。"), "hint"))
-        else:
-            aps = state.get("aps") or []
-            if not aps:
-                pack(self.ap_list, wrap_label(tr("No Wi-Fi networks found. Click Scan Wi-Fi to refresh.",
-                                                 "暂未发现无线网络，点击「扫描附近网络」刷新。"), "hint"))
-            for ap in aps[:18]:
+        aps = [a for a in (state.get("aps") or []) if isinstance(a, dict)][:18]
+        ap_snap = (
+            wifi_on,
+            tuple(
+                (a.get("ssid", ""), a.get("signal", 0), a.get("security", ""), a.get("freq", ""), bool(a.get("in_use")), bool(a.get("secured")))
+                for a in aps
+            ),
+        )
+        if snapshot_changed(self.ap_list, ap_snap):
+            clear_container(self.ap_list)
+            if not wifi_on:
+                pack(self.ap_list, wrap_label(tr("Wi-Fi is turned off. Enable the switch above to scan nearby networks.",
+                                                 "Wi-Fi 已关闭，打开上方开关即可扫描周围网络。"), "hint"))
+            else:
+                if not aps:
+                    pack(self.ap_list, wrap_label(tr("No Wi-Fi networks found. Click Scan Wi-Fi to refresh.",
+                                                     "暂未发现无线网络，点击「扫描附近网络」刷新。"), "hint"))
+                for ap in aps:
+                    ssid = str(ap.get("ssid") or "")
+                    info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                    info._row_expand = True
+                    pack(info, wrap_label(ssid, "control-label"))
+                    sub = f"{ap.get('signal', 0)}% · {ap.get('security', '')}" + (f" · {ap['freq']}" if ap.get("freq") else "")
+                    pack(info, wrap_label(sub, "hint"))
+                    if ap.get("in_use"):
+                        action = status_badge(tr("Active", "当前连接"), "ok")
+                    else:
+                        action = style(Gtk.Button(label=tr("Connect", "连接")), "small-button")
+                        action.connect("clicked", lambda b, item=ap: self._on_join_ap(item, b))
+                    pack(self.ap_list, data_row(icon("network-wireless-symbolic", 16), info, action))
+            self.ap_list.show_all()
+
+        profiles = [p for p in (state.get("profiles") or []) if isinstance(p, dict)][:14]
+        prof_snap = tuple(
+            (p.get("id", ""), p.get("name", ""), p.get("type", ""), p.get("device", ""), bool(p.get("active")))
+            for p in profiles
+        )
+        if snapshot_changed(self.profile_box, prof_snap):
+            clear_container(self.profile_box)
+            if not profiles:
+                pack(self.profile_box, wrap_label(tr("No saved network profiles.", "没有已保存的网络配置。"), "hint"))
+            for prof in profiles:
+                p_id = str(prof.get("id") or "")
+                p_name = str(prof.get("name") or "")
+                p_active = bool(prof.get("active"))
                 info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
                 info._row_expand = True
-                pack(info, wrap_label(ap["ssid"], "control-label"))
-                sub = f"{ap['signal']}% · {ap['security']}" + (f" · {ap['freq']}" if ap.get("freq") else "")
+                pack(info, wrap_label(p_name, "control-label"))
+                sub = f"{prof.get('type', '')}" + (f" · {prof.get('device', '')}" if p_active else "")
                 pack(info, wrap_label(sub, "hint"))
-                if ap["in_use"]:
-                    action = status_badge(tr("Active", "当前连接"), "ok")
-                else:
-                    action = style(Gtk.Button(label=tr("Connect", "连接")), "small-button")
-                    action.connect("clicked", lambda _b, item=ap: self._on_join_ap(item))
-                pack(self.ap_list, data_row(icon("network-wireless-symbolic", 16), info, action))
-        self.ap_list.show_all()
-
-        for child in self.profile_box.get_children():
-            child.destroy()
-        profiles = state.get("profiles") or []
-        if not profiles:
-            pack(self.profile_box, wrap_label(tr("No saved network profiles.", "没有已保存的网络配置。"), "hint"))
-        for prof in profiles[:14]:
-            info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-            info._row_expand = True
-            pack(info, wrap_label(prof["name"], "control-label"))
-            sub = f"{prof['type']}" + (f" · {prof['device']}" if prof["active"] else "")
-            pack(info, wrap_label(sub, "hint"))
-            toggle = style(Gtk.Button(label=tr("Disconnect", "断开") if prof["active"] else tr("Connect", "连接")), "small-button")
-            toggle.connect("clicked", lambda _b, p=prof: self._toggle_profile(p["id"], not p["active"]))
-            forget = style(Gtk.Button(label="×"), "flat")
-            forget.set_tooltip_text(tr("Forget connection", "忘记此网络"))
-            forget.connect("clicked", lambda _b, p=prof: self._ask_forget(p))
-            pack(self.profile_box, data_row(info, toggle, forget))
-        self.profile_box.show_all()
+                toggle = style(Gtk.Button(label=tr("Disconnect", "断开") if p_active else tr("Connect", "连接")), "small-button")
+                toggle.connect("clicked", lambda b, uid=p_id, en=not p_active: self._toggle_profile(uid, en, b))
+                forget = style(Gtk.Button(label="×"), "flat")
+                forget.set_tooltip_text(tr("Forget connection", "忘记此网络"))
+                forget.connect("clicked", lambda _b, p=prof: self._ask_forget(p))
+                pack(self.profile_box, data_row(info, toggle, forget))
+            self.profile_box.show_all()
 
     def _on_wifi_toggle(self, _switch, state):
         if self._guard:
             return False
+        self._gate.invalidate()
+        set_widgets_sensitive((self.wifi_switch, self.scan_btn, self.hotspot_btn), False)
         self._set_notice(tr("Updating Wi-Fi radio…", "正在切换 Wi-Fi 开关…"))
         self.panel.work(
             lambda: backend.set_wifi_radio(bool(state)),
             lambda _: self.refresh(rescan=bool(state)),
-            lambda err: (self._set_notice(str(err)), self.refresh()),
+            lambda err: (set_widgets_sensitive((self.wifi_switch,), True), self._set_notice(str(err)), self.refresh()),
             commit=True,
         )
         return True
 
-    def _on_join_ap(self, ap: dict):
-        if ap["secured"]:
-            self._connect_ssid = ap["ssid"]
-            self.pw_title.set_text(tr(f"Join “{ap['ssid']}”", f"连接“{ap['ssid']}”"))
+    def _on_join_ap(self, ap: dict, btn: Gtk.Widget | None = None):
+        ssid = str(ap.get("ssid") or "")
+        if ap.get("secured"):
+            self._connect_ssid = ssid
+            self.pw_title.set_text(tr(f"Join “{ssid}”", f"连接“{ssid}”"))
             self.pw_entry.set_text("")
             self.pw_box.set_no_show_all(False)
             self.pw_box.show_all()
             self.pw_box.set_no_show_all(True)
-            GLib.idle_add(self.pw_entry.grab_focus)
+            self._timers.idle("pw_focus", self._focus_pw_entry)
         else:
-            self._run_connect(ap["ssid"], "")
+            self._run_connect(ssid, "", btn)
 
     def _submit_wifi_join(self):
         if not self._connect_ssid:
             return
         ssid, pw = self._connect_ssid, self.pw_entry.get_text()
         self._hide_pw()
-        self._run_connect(ssid, pw)
+        self._run_connect(ssid, pw, self.join_pw_btn)
 
-    def _run_connect(self, ssid: str, password: str):
+    def _run_connect(self, ssid: str, password: str, btn: Gtk.Widget | None = None):
+        self._gate.invalidate()
+        set_widgets_sensitive((btn,), False)
         self._set_notice(tr(f"Connecting to {ssid}…", f"正在连接 {ssid}…"))
         self.panel.work(
             lambda: backend.connect_wifi(ssid, password),
-            lambda _: (self.panel.feedback(tr(f"Connected to {ssid}", f"已连接到 {ssid}")), self.refresh()),
-            lambda err: self._set_notice(str(err)),
+            lambda _: (set_widgets_sensitive((btn,), True), self.panel.feedback(tr(f"Connected to {ssid}", f"已连接到 {ssid}")), self.refresh()),
+            lambda err: (set_widgets_sensitive((btn,), True), self._set_notice(str(err))),
             commit=True,
         )
 
-    def _toggle_profile(self, uuid: str, enable: bool):
+    def _toggle_profile(self, uuid: str, enable: bool, btn: Gtk.Widget | None = None):
+        if not uuid:
+            return
+        self._gate.invalidate()
+        set_widgets_sensitive((btn,), False)
         self._set_notice(tr("Updating connection…", "正在切换连接状态…"))
         self.panel.work(
             lambda: backend.activate_profile(uuid, enable),
-            lambda _: self.refresh(),
-            lambda err: self._set_notice(str(err)),
+            lambda _: (set_widgets_sensitive((btn,), True), self.refresh()),
+            lambda err: (set_widgets_sensitive((btn,), True), self._set_notice(str(err))),
             commit=True,
         )
 
     def _ask_forget(self, prof: dict):
         self._clear_confirm()
+        p_name = str(prof.get("name") or "")
+        p_id = str(prof.get("id") or "")
         bar, cancel = inline_confirm_bar(
-            tr(f"Forget saved profile “{prof['name']}”?", f"确认忘记已保存的网络“{prof['name']}”？"),
+            tr(f"Forget saved profile “{p_name}”?", f"确认忘记已保存的网络“{p_name}”？"),
             tr("Forget", "确认忘记"),
-            lambda: self._do_forget(prof["id"]),
+            lambda: self._do_forget(p_id),
             self._clear_confirm,
         )
         self.confirm_slot.add(bar)
@@ -365,16 +428,25 @@ class NetworkPage(Gtk.Box):
 
     def _do_forget(self, uuid: str):
         self._clear_confirm()
+        if not uuid:
+            return
+        self._gate.invalidate()
         self.panel.work(lambda: backend.forget_profile(uuid), lambda _: self.refresh(),
                         lambda err: self._set_notice(str(err)), commit=True)
 
     def _on_hotspot(self, *_):
         target = not self._hotspot_active
+        self._gate.invalidate()
+        set_widgets_sensitive((self.hotspot_btn,), False)
         self._set_notice(tr("Updating hotspot…", "正在切换个人热点…"))
 
         def done(info):
             self._hotspot_info = info if (isinstance(info, dict) and info.get("active")) else None
+            set_widgets_sensitive((self.hotspot_btn,), True)
             self.refresh()
 
-        self.panel.work(lambda: backend.toggle_hotspot(target), done,
-                        lambda err: self._set_notice(str(err)), commit=True)
+        def failed(err):
+            set_widgets_sensitive((self.hotspot_btn,), True)
+            self._set_notice(str(err))
+
+        self.panel.work(lambda: backend.toggle_hotspot(target), done, failed, commit=True)

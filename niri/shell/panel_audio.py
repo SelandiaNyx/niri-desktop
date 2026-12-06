@@ -5,6 +5,7 @@ Mixed into ``panel.Panel``; methods rely on the panel's shared state
 """
 from __future__ import annotations
 
+import logging
 import threading
 import time
 
@@ -14,9 +15,12 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import GLib, Gtk, Pango
 
+from _panel_runtime import guarded, set_widgets_sensitive
 from i18n import tr, tr_legacy
 from page_host import PageEntry
 from panel_support import box, button, label, pack, scroller
+
+_LOG = logging.getLogger(__name__)
 
 
 class AudioPage:
@@ -103,9 +107,12 @@ class AudioPage:
         self.audio_device_notes = {}
         self.audio_port_devices = {}
         self.audio_port_rows = {}
+        self._audio_overamp_cached = None
+        self._pw_persist_busy = False
+        self._pw_reload_busy = False
         body = box(spacing=12)
         from control_widgets import card_grid, grid_add
-        from omni_ui import bento_card, omni_combo, omni_segmented, omni_slider, omni_switch
+        from omni_ui import bento_card, omni_combo, omni_segmented, omni_switch
         self.audio_status = pack(body, self.compact_label(tr_legacy("Reading audio devices… · 读取音频设备…")))
         # The connected status is normally two lines; reserve that height so the
         # cards below do not jump when the first read replaces the placeholder.
@@ -131,7 +138,7 @@ class AudioPage:
             self.audio_values[kind] = pack(row, label("—", "value"), True)
             self.audio_mutes[kind] = pack(row, button(tr_legacy("Mute · 静音"), lambda k=kind: self.audio_toggle_mute(k), "small-button"))
             import performance_backend as perf_backend
-            overamp_on = bool(perf_backend.read_audio_overamp()["enabled"]) if kind == "sink" else False
+            overamp_on = bool(perf_backend.read_audio_overamp().get("enabled", False)) if kind == "sink" else False
             scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 150 if overamp_on else 100, 1)
             scale.set_draw_value(False)
             scale.connect("value-changed", self.audio_volume_changed, kind)
@@ -273,39 +280,33 @@ class AudioPage:
         upper = 150 if enabled else 100
         prev_updating = self.audio_updating
         prev_value = round(scale.get_value())
-        if not prev_updating or perf_backend.read_audio_overamp()["enabled"] != enabled:
+        if not prev_updating or bool(perf_backend.read_audio_overamp().get("enabled", False)) != enabled:
             try:
                 perf_backend.write_audio_overamp(enabled)
-            except OSError:
-                pass
+            except OSError as exc:
+                _LOG.debug("write_audio_overamp failed: %s", exc)
             try:
                 import island
                 island.send("reload-prefs")
-            except Exception:
-                pass
-        self.audio_updating = True
-        try:
+            except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                _LOG.debug("island reload-prefs skipped: %s", exc)
+        self._audio_overamp_cached = enabled
+        with guarded(self, "audio_updating"):
             scale.set_range(0, upper)
             if prev_value > upper:
                 scale.set_value(upper)
                 self.audio_values["sink"].set_text(f"{upper}%")
-        finally:
-            self.audio_updating = prev_updating
         quick_scale = (getattr(self, "scales", None) or {}).get("volume")
         if quick_scale is not None:
-            prev_quick = getattr(self, "updating_scales", False)
-            self.updating_scales = True
-            try:
+            with guarded(self, "updating_scales"):
                 quick_scale.set_range(0, upper)
                 if quick_scale.get_value() > upper:
                     quick_scale.set_value(upper)
-            finally:
-                self.updating_scales = prev_quick
         if not prev_updating and prev_value > upper:
             from audio_backend import set_volume
             device = self.selected_audio_device("sink")
-            if device:
-                name = device["name"]
+            name = device.get("name") if device else None
+            if name:
                 self.audio_action(lambda: set_volume("sink", name, upper, max_percent=upper))
 
     def audio_advanced_changed(self, _check):
@@ -335,11 +336,24 @@ class AudioPage:
         generation = self.audio_generation
         advanced = self.audio_advanced.get_active()
 
+        overamp_box: list[bool | None] = [None]
+
+        def _read_audio_payload():
+            import performance_backend as perf_backend
+            try:
+                overamp_box[0] = bool(perf_backend.read_audio_overamp().get("enabled", False))
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                _LOG.debug("read_audio_overamp failed: %s", exc)
+                overamp_box[0] = None
+            return read_state(include_unavailable=advanced)
+
         def done(state):
             self.audio_loading = False
             if refresh_button is not None:
                 refresh_button.set_sensitive(True)
             if generation == self.audio_generation and not self.audio_busy:
+                if overamp_box[0] is not None:
+                    self._audio_overamp_cached = overamp_box[0]
                 self.apply_audio(state)
             elif not self.audio_busy:
                 self.refresh_audio()
@@ -361,18 +375,15 @@ class AudioPage:
                 self.audio_status.set_text(friendly)
                 self.audio_status.set_tooltip_text(message)
                 self.audio_deferred_state = None
-                self.audio_updating = True
-                try:
+                with guarded(self, "audio_updating"):
                     # An initial failed read has finished. Do not leave a
                     # disabled selector claiming it is still detecting devices.
                     for combo in (*self.audio_devices.values(), *self.audio_ports.values(),
                                   self.audio_card_combo, self.audio_profile_combo):
                         self.audio_set_choices(combo, [("", tr("Audio unavailable", "音频不可用"))])
-                finally:
-                    self.audio_updating = False
             elif not self.audio_busy:
                 self.refresh_audio()
-        self.work(lambda: read_state(include_unavailable=advanced), done, failed)
+        self.work(_read_audio_payload, done, failed)
         return GLib.SOURCE_CONTINUE
 
     def apply_audio(self, state):
@@ -383,22 +394,19 @@ class AudioPage:
             self.audio_deferred_state = state
             return
         self.audio_state = state
-        self.audio_updating = True
-        try:
+        with guarded(self, "audio_updating"):
             for kind, collection in [("sink", "sinks"), ("source", "sources")]:
                 self.audio_set_choices(self.audio_devices[kind],
-                    [(device["name"], self.audio_device_title(device)) for device in state.get(collection, [])],
+                    [(device["name"], self.audio_device_title(device)) for device in state.get(collection, []) if device.get("name")],
                     fallback=state.get(f"default_{kind}"))
                 self.populate_audio_device(kind)
             prior_card = self.audio_card_combo.get_active_id()
             prior_profile = self.audio_profile_combo.get_active_id()
             cards = state.get("cards", [])
             self.audio_set_choices(self.audio_card_combo,
-                [(card["name"], card.get("description") or card["name"]) for card in cards])
+                [(card["name"], card.get("description") or card["name"]) for card in cards if card.get("name")])
             preserve = self.audio_profile_dirty and prior_card == self.audio_card_combo.get_active_id()
             self.populate_audio_profiles(prior_profile if preserve else None)
-        finally:
-            self.audio_updating = False
         self.audio_controls.set_sensitive(True)
         hidden = state.get("hidden_counts") or {}
         count = sum(hidden.get(key, 0) for key in ("sinks", "sources"))
@@ -433,15 +441,24 @@ class AudioPage:
                 if kind == "sink":
                     import performance_backend as perf_backend
                     overamp_cb = getattr(self, "audio_overamp", None)
-                    persisted_on = bool(perf_backend.read_audio_overamp()["enabled"])
+                    cached_overamp = getattr(self, "_audio_overamp_cached", None)
+                    if cached_overamp is None:
+                        persisted_on = bool(perf_backend.read_audio_overamp().get("enabled", False))
+                    else:
+                        persisted_on = bool(cached_overamp)
                     want_on = True if volume > 100 else persisted_on
                     if overamp_cb is not None and overamp_cb.get_active() != want_on:
                         overamp_cb.set_active(want_on)
                     elif volume > 100 and not persisted_on:
-                        try:
-                            perf_backend.write_audio_overamp(True)
-                        except OSError:
-                            pass
+                        self._audio_overamp_cached = True
+                        work_fn = getattr(self, "work", None)
+                        if callable(work_fn):
+                            work_fn(lambda: perf_backend.write_audio_overamp(True), commit=True)
+                        else:
+                            try:
+                                perf_backend.write_audio_overamp(True)
+                            except OSError as exc:
+                                _LOG.debug("write_audio_overamp failed: %s", exc)
                     limit = 150 if want_on else 100
                     scale.set_range(0, limit)
                 scale.set_value(min(volume, limit))
@@ -506,11 +523,8 @@ class AudioPage:
         if prior:
             GLib.source_remove(prior)
             self.pending.discard(prior)
-        self.audio_updating = True
-        try:
+        with guarded(self, "audio_updating"):
             self.populate_audio_device(kind)
-        finally:
-            self.audio_updating = False
 
     def audio_use_device(self, kind):
         from audio_backend import set_default
@@ -522,8 +536,10 @@ class AudioPage:
     def audio_toggle_mute(self, kind):
         from audio_backend import set_mute
         device = self.selected_audio_device(kind)
-        if device:
-            self.audio_action(lambda: set_mute(kind, device["name"], not device["mute"]))
+        if device and device.get("name"):
+            name = device["name"]
+            target = not bool(device.get("mute", False))
+            self.audio_action(lambda: set_mute(kind, name, target))
 
     def audio_port_changed(self, combo, kind):
         if not self.audio_updating:
@@ -555,6 +571,8 @@ class AudioPage:
 
         def apply():
             self.pending.discard(self.audio_timers.pop(kind, None))
+            if not getattr(self, "alive", True):
+                return GLib.SOURCE_REMOVE
             if self.audio_busy or kind in self.audio_dragging:
                 source = GLib.timeout_add(100, apply)
                 self.audio_timers[kind] = source
@@ -606,11 +624,8 @@ class AudioPage:
     def audio_card_changed(self, _combo):
         if not self.audio_updating:
             self.audio_profile_dirty = False
-            self.audio_updating = True
-            try:
+            with guarded(self, "audio_updating"):
                 self.populate_audio_profiles()
-            finally:
-                self.audio_updating = False
 
     def audio_profile_changed(self, _combo):
         if not self.audio_updating:
@@ -635,56 +650,90 @@ class AudioPage:
             self.audio_action(lambda: set_profile(name, profile))
 
     def _persist_pipewire_runtime(self):
+        if getattr(self, "_pw_persist_busy", False):
+            return
         import omni_ui
         import performance_backend as perf_backend
         import system_tweaks_backend as tweaks
 
-        override = perf_backend.active_pipewire_quantum_override()
-        if override is not None:
-            mode_label = perf_backend.mode_meta(override["mode"])["label"]
-            quantum = override["quantum"]
-            self.feedback(
-                tr(
-                    f"Blocked persisting temporary {mode_label} quantum override ({quantum} samples). Switch back to your baseline mode or disable Gaming low-latency audio first.",
-                    f"当前正处于「{mode_label}」临时低延迟缓冲覆盖（{quantum} 帧），已阻止固化，避免将临时档位永久写入配置。请先切回日常模式或关闭低延迟音频开关。",
-                ),
-                True,
-            )
-            return
+        self._pw_persist_busy = True
+        btn = getattr(self, "audio_pw_persist_button", None)
+        set_widgets_sensitive((btn,), False)
 
         def op():
-            return tweaks.persist_pipewire_runtime()
+            override = perf_backend.active_pipewire_quantum_override()
+            if override is not None:
+                mode_label = perf_backend.mode_meta(override.get("mode", "")).get("label", override.get("mode", ""))
+                quantum = override.get("quantum", "")
+                return (
+                    False,
+                    tr(
+                        f"Blocked persisting temporary {mode_label} quantum override ({quantum} samples). Switch back to your baseline mode or disable Gaming low-latency audio first.",
+                        f"当前正处于「{mode_label}」临时低延迟缓冲覆盖（{quantum} 帧），已阻止固化，避免将临时档位永久写入配置。请先切回日常模式或关闭低延迟音频开关。",
+                    ),
+                    True,
+                )
+            ok, msg = tweaks.persist_pipewire_runtime()
+            return ok, msg, False
 
         def done(res):
-            ok, msg = res
+            self._pw_persist_busy = False
+            set_widgets_sensitive((btn,), True)
+            if len(res) == 3:
+                ok, msg, blocked = res
+            else:
+                ok, msg = res
+                blocked = False
             self.feedback(msg, not ok)
-            omni_ui.LIVE.refresh(("sound.pw_samplerate", "sound.pw_quantum"))
+            if not blocked:
+                omni_ui.LIVE.refresh(("sound.pw_samplerate", "sound.pw_quantum"))
 
-        self.work(op, done, lambda err: self.feedback(str(err), True), commit=True)
+        def failed(err):
+            self._pw_persist_busy = False
+            set_widgets_sensitive((btn,), True)
+            self.feedback(str(err), True)
+
+        self.work(op, done, failed, commit=True)
 
     def _reload_pipewire_stack(self):
+        if getattr(self, "_pw_reload_busy", False):
+            return
         import shutil
         import subprocess
         import omni_ui
 
+        self._pw_reload_busy = True
+        btn = getattr(self, "audio_pw_reload_button", None)
+        set_widgets_sensitive((btn,), False)
+
         def op():
             if not shutil.which("systemctl"):
                 return False, tr("systemctl unavailable", "systemctl 不可用")
-            res = subprocess.run(
-                ["systemctl", "--user", "restart",
-                 "pipewire.service", "pipewire-pulse.service", "wireplumber.service"],
-                capture_output=True, text=True, timeout=10,
-            )
+            try:
+                res = subprocess.run(
+                    ["systemctl", "--user", "restart",
+                     "pipewire.service", "pipewire-pulse.service", "wireplumber.service"],
+                    capture_output=True, text=True, timeout=10,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                return False, str(exc)
             if res.returncode != 0:
                 err = (res.stderr or res.stdout).strip()[:180]
                 return False, err or tr("Failed to reload PipeWire stack", "重载 PipeWire 服务栈失败")
             return True, tr("PipeWire stack reloaded from static drop-ins", "已重载 PipeWire 音频服务栈并应用静态配置")
 
         def done(res):
+            self._pw_reload_busy = False
+            set_widgets_sensitive((btn,), True)
             ok, msg = res
             self.feedback(msg, not ok)
             omni_ui.LIVE.refresh(("sound.pw_samplerate", "sound.pw_quantum"))
             if ok and hasattr(self, "refresh_audio"):
                 self.refresh_audio()
 
-        self.work(op, done, lambda err: self.feedback(str(err), True), commit=True)
+        def failed(err):
+            self._pw_reload_busy = False
+            set_widgets_sensitive((btn,), True)
+            self.feedback(str(err), True)
+
+        self.work(op, done, failed, commit=True)

@@ -5,6 +5,14 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk
 
+from _panel_runtime import (
+    AsyncGate,
+    clear_container,
+    guarded,
+    set_widgets_sensitive,
+    snapshot_changed,
+    widget_alive,
+)
 import bluetooth_backend as backend
 from bluetooth_controls import BluetoothPolicyControls
 from control_widgets import (
@@ -20,7 +28,7 @@ from control_widgets import (
     wrap_label,
 )
 from i18n import tr
-from omni_ui import DependencyStrip, bento_card, omni_combo, omni_slider, omni_switch
+from omni_ui import bento_card, omni_slider
 
 
 class BluetoothPage(Gtk.Box):
@@ -33,6 +41,7 @@ class BluetoothPage(Gtk.Box):
         self._scan_timer = None
         self._poll_timer = None
         self._discovering = False
+        self._gate = AsyncGate()
 
         # Missing packages are auto-detected inline inside each feature card.
 
@@ -86,11 +95,12 @@ class BluetoothPage(Gtk.Box):
         self.notice.set_visible(bool(message))
 
     def _clear_confirm(self):
-        for child in self.confirm_slot.get_children():
-            child.destroy()
+        clear_container(self.confirm_slot)
         self.confirm_slot.hide()
 
     def suspend(self):
+        self._gate.invalidate()
+        self.busy = False
         for attr in ("_scan_timer", "_poll_timer"):
             src = getattr(self, attr, None)
             setattr(self, attr, None)
@@ -102,14 +112,24 @@ class BluetoothPage(Gtk.Box):
             self.panel.work(lambda: backend.set_discovery(path, False), commit=False)
 
     def refresh(self):
-        if self.busy:
-            return
+        token = self._gate.next()
         self.busy = True
-        self.panel.work(backend.read_state, self._done, self._failed)
+
+        def _on_done(state):
+            if not self._gate.is_current(token) or not widget_alive(self, self.panel):
+                return
+            self._done(state)
+
+        def _on_failed(err):
+            if not self._gate.is_current(token) or not widget_alive(self, self.panel):
+                return
+            self._failed(err)
+
+        self.panel.work(backend.read_state, _on_done, _on_failed)
 
     def _done(self, state):
         self.busy = False
-        self._render(state)
+        self._render(state if isinstance(state, dict) else {})
 
     def _failed(self, err):
         self.busy = False
@@ -117,14 +137,13 @@ class BluetoothPage(Gtk.Box):
 
     def _render(self, state: dict):
         adapter = state.get("adapter")
-        self.adapter_path = adapter["path"] if adapter else None
-        powered = bool(adapter and adapter.get("powered"))
-        self._discovering = bool(adapter and adapter.get("discovering"))
-        self._guard = True
-        self.power_switch.set_sensitive(adapter is not None)
-        self.power_switch.set_active(powered)
-        self.power_switch.set_state(powered)
-        self._guard = False
+        self.adapter_path = adapter.get("path") if isinstance(adapter, dict) else None
+        powered = bool(isinstance(adapter, dict) and adapter.get("powered"))
+        self._discovering = bool(isinstance(adapter, dict) and adapter.get("discovering"))
+        with guarded(self, "_guard"):
+            self.power_switch.set_sensitive(adapter is not None)
+            self.power_switch.set_active(powered)
+            self.power_switch.set_state(powered)
         self.scan_btn.set_sensitive(powered)
         self.scan_btn.set_label(
             tr("Stop scanning", "停止扫描") if self._discovering else tr("Scan nearby devices (15s)", "扫描附近设备（15 秒）")
@@ -134,67 +153,98 @@ class BluetoothPage(Gtk.Box):
         else:
             self._set_notice("")
 
-        for container in (self.paired_box, self.found_box):
-            for child in container.get_children():
-                child.destroy()
+        devices = [d for d in (state.get("devices") or []) if isinstance(d, dict)]
+        paired = [d for d in devices if d.get("paired")]
+        nearby = [d for d in devices if not d.get("paired")][:15]
 
-        devices = state.get("devices") or []
-        paired = [d for d in devices if d["paired"]]
-        nearby = [d for d in devices if not d["paired"]]
+        paired_snap = tuple(
+            (
+                d.get("path", ""),
+                d.get("name", ""),
+                d.get("address", ""),
+                d.get("battery"),
+                bool(d.get("trusted")),
+                bool(d.get("connected")),
+            )
+            for d in paired
+        )
+        if snapshot_changed(self.paired_box, paired_snap):
+            clear_container(self.paired_box)
+            if not paired:
+                pack(self.paired_box, wrap_label(tr("No paired Bluetooth devices yet.", "还没有已配对的蓝牙设备。"), "hint"))
+            for dev in paired:
+                d_name = str(dev.get("name") or dev.get("address") or "")
+                d_addr = str(dev.get("address") or "")
+                d_path = str(dev.get("path") or "")
+                d_conn = bool(dev.get("connected"))
+                d_trust = bool(dev.get("trusted"))
+                info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                info._row_expand = True
+                pack(info, wrap_label(d_name, "control-label"))
+                meta = [d_addr] if d_addr else []
+                if dev.get("battery") is not None:
+                    meta.append(tr(f"Battery {dev['battery']}%", f"电量 {dev['battery']}%"))
+                if d_trust:
+                    meta.append(tr("Trusted", "已信任"))
+                pack(info, wrap_label(" · ".join(meta), "hint"))
 
-        if not paired:
-            pack(self.paired_box, wrap_label(tr("No paired Bluetooth devices yet.", "还没有已配对的蓝牙设备。"), "hint"))
-        for dev in paired:
-            info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-            info._row_expand = True
-            pack(info, wrap_label(dev["name"], "control-label"))
-            meta = [dev["address"]]
-            if dev.get("battery") is not None:
-                meta.append(tr(f"Battery {dev['battery']}%", f"电量 {dev['battery']}%"))
-            if dev.get("trusted"):
-                meta.append(tr("Trusted", "已信任"))
-            pack(info, wrap_label(" · ".join(meta), "hint"))
+                badges = Gtk.Box(spacing=6)
+                if d_conn:
+                    pack(badges, status_badge(tr("Connected", "已连接"), "ok"))
+                conn_btn = style(Gtk.Button(label=tr("Disconnect", "断开") if d_conn else tr("Connect", "连接")), "small-button")
+                conn_btn.connect("clicked", lambda b, p=d_path, en=not d_conn: self._connect(p, en, b))
+                trust_btn = style(Gtk.Button(label=tr("Untrust", "取消信任") if d_trust else tr("Trust", "信任")), "small-button")
+                trust_btn.connect("clicked", lambda b, p=d_path, tr_val=not d_trust: self._trust(p, tr_val, b))
+                rem_btn = style(Gtk.Button(label="×"), "flat")
+                rem_btn.set_tooltip_text(tr("Remove device", "移除设备"))
+                rem_btn.connect("clicked", lambda _b, d=dev: self._ask_remove(d))
+                pack(badges, conn_btn)
+                pack(badges, trust_btn)
+                pack(badges, rem_btn)
+                pack(self.paired_box, data_row(icon("bluetooth-active-symbolic", 18), info, badges))
+            self.paired_box.show_all()
 
-            badges = Gtk.Box(spacing=6)
-            if dev["connected"]:
-                pack(badges, status_badge(tr("Connected", "已连接"), "ok"))
-            conn_btn = style(Gtk.Button(label=tr("Disconnect", "断开") if dev["connected"] else tr("Connect", "连接")), "small-button")
-            conn_btn.connect("clicked", lambda _b, d=dev: self._connect(d["path"], not d["connected"]))
-            trust_btn = style(Gtk.Button(label=tr("Untrust", "取消信任") if dev["trusted"] else tr("Trust", "信任")), "small-button")
-            trust_btn.connect("clicked", lambda _b, d=dev: self._trust(d["path"], not d["trusted"]))
-            rem_btn = style(Gtk.Button(label="×"), "flat")
-            rem_btn.set_tooltip_text(tr("Remove device", "移除设备"))
-            rem_btn.connect("clicked", lambda _b, d=dev: self._ask_remove(d))
-            pack(badges, conn_btn)
-            pack(badges, trust_btn)
-            pack(badges, rem_btn)
-            pack(self.paired_box, data_row(icon("bluetooth-active-symbolic", 18), info, badges))
-
-        if not nearby:
-            pack(self.found_box, wrap_label(
-                tr("Scanning… put your device into pairing mode.", "正在扫描周围蓝牙设备，请将设备置于配对模式…")
-                if self._discovering else tr("Click Scan to discover nearby devices.", "点击「扫描附近设备」以发现可配对设备。"),
-                "hint",
-            ))
-        for dev in nearby[:15]:
-            info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-            info._row_expand = True
-            pack(info, wrap_label(dev["name"], "control-label"))
-            sub = dev["address"] + (f" · RSSI {dev['rssi']}" if dev.get("rssi") is not None else "")
-            pack(info, wrap_label(sub, "hint"))
-            pair_btn = style(Gtk.Button(label=tr("Pair & connect", "配对并连接")), "small-button")
-            pair_btn.connect("clicked", lambda _b, d=dev: self._pair(d["path"]))
-            pack(self.found_box, data_row(icon("bluetooth-active-symbolic", 16), info, pair_btn))
-
-        self.paired_box.show_all()
-        self.found_box.show_all()
+        nearby_snap = (
+            self._discovering,
+            tuple(
+                (d.get("path", ""), d.get("name", ""), d.get("address", ""), d.get("rssi"))
+                for d in nearby
+            ),
+        )
+        if snapshot_changed(self.found_box, nearby_snap):
+            clear_container(self.found_box)
+            if not nearby:
+                pack(self.found_box, wrap_label(
+                    tr("Scanning… put your device into pairing mode.", "正在扫描周围蓝牙设备，请将设备置于配对模式…")
+                    if self._discovering else tr("Click Scan to discover nearby devices.", "点击「扫描附近设备」以发现可配对设备。"),
+                    "hint",
+                ))
+            for dev in nearby:
+                d_name = str(dev.get("name") or dev.get("address") or "")
+                d_addr = str(dev.get("address") or "")
+                d_path = str(dev.get("path") or "")
+                info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                info._row_expand = True
+                pack(info, wrap_label(d_name, "control-label"))
+                sub = d_addr + (f" · RSSI {dev['rssi']}" if dev.get("rssi") is not None else "")
+                pack(info, wrap_label(sub, "hint"))
+                pair_btn = style(Gtk.Button(label=tr("Pair & connect", "配对并连接")), "small-button")
+                pair_btn.connect("clicked", lambda b, p=d_path: self._pair(p, b))
+                pack(self.found_box, data_row(icon("bluetooth-active-symbolic", 16), info, pair_btn))
+            self.found_box.show_all()
 
     def _on_power_toggle(self, _switch, state):
         if self._guard or not self.adapter_path:
             return False
         path = self.adapter_path
-        self.panel.work(lambda: backend.set_power(path, bool(state)), lambda _: self.refresh(),
-                        lambda err: (self._set_notice(str(err)), self.refresh()), commit=True)
+        self._gate.invalidate()
+        set_widgets_sensitive((self.power_switch, self.scan_btn), False)
+        self.panel.work(
+            lambda: backend.set_power(path, bool(state)),
+            lambda _: self.refresh(),
+            lambda err: (self._set_notice(str(err)), set_widgets_sensitive((self.power_switch,), True), self.refresh()),
+            commit=True,
+        )
         return True
 
     def _toggle_scan(self):
@@ -205,11 +255,18 @@ class BluetoothPage(Gtk.Box):
             self.suspend()
             self.refresh()
             return
-        self.panel.work(lambda: backend.set_discovery(path, True), lambda _: self._start_scan_timers(),
-                        lambda err: self._set_notice(str(err)), commit=True)
+        self._gate.invalidate()
+        set_widgets_sensitive((self.scan_btn,), False)
+        self.panel.work(
+            lambda: backend.set_discovery(path, True),
+            lambda _: self._start_scan_timers(),
+            lambda err: (set_widgets_sensitive((self.scan_btn,), True), self._set_notice(str(err))),
+            commit=True,
+        )
 
     def _start_scan_timers(self):
         self._discovering = True
+        set_widgets_sensitive((self.scan_btn,), True)
         self.refresh()
         if self._poll_timer is None:
             self._poll_timer = GLib.timeout_add_seconds(3, self._scan_poll)
@@ -218,7 +275,7 @@ class BluetoothPage(Gtk.Box):
         self._scan_timer = GLib.timeout_add_seconds(15, self._auto_stop_scan)
 
     def _scan_poll(self):
-        if not self._discovering or not self.panel.alive:
+        if not self._discovering or not widget_alive(self, self.panel):
             self._poll_timer = None
             return GLib.SOURCE_REMOVE
         self.refresh()
@@ -227,32 +284,60 @@ class BluetoothPage(Gtk.Box):
     def _auto_stop_scan(self):
         self._scan_timer = None
         self.suspend()
-        self.refresh()
+        if widget_alive(self, self.panel):
+            self.refresh()
         return GLib.SOURCE_REMOVE
 
-    def _pair(self, path: str):
+    def _pair(self, path: str, btn: Gtk.Widget | None = None):
+        if not path:
+            return
+        self._gate.invalidate()
+        set_widgets_sensitive((btn,), False)
         self._set_notice(tr("Pairing device…", "正在配对设备…"))
         def op():
             backend.pair_device(path)
             backend.set_trusted(path, True)
             backend.connect_device(path, True)
-        self.panel.work(op, lambda _: self.refresh(), lambda err: self._set_notice(str(err)), commit=True)
+        self.panel.work(
+            op,
+            lambda _: (set_widgets_sensitive((btn,), True), self.refresh()),
+            lambda err: (set_widgets_sensitive((btn,), True), self._set_notice(str(err))),
+            commit=True,
+        )
 
-    def _connect(self, path: str, enable: bool):
+    def _connect(self, path: str, enable: bool, btn: Gtk.Widget | None = None):
+        if not path:
+            return
+        self._gate.invalidate()
+        set_widgets_sensitive((btn,), False)
         self._set_notice(tr("Connecting…" if enable else "Disconnecting…", "正在连接…" if enable else "正在断开…"))
-        self.panel.work(lambda: backend.connect_device(path, enable), lambda _: self.refresh(),
-                        lambda err: self._set_notice(str(err)), commit=True)
+        self.panel.work(
+            lambda: backend.connect_device(path, enable),
+            lambda _: (set_widgets_sensitive((btn,), True), self.refresh()),
+            lambda err: (set_widgets_sensitive((btn,), True), self._set_notice(str(err))),
+            commit=True,
+        )
 
-    def _trust(self, path: str, trusted: bool):
-        self.panel.work(lambda: backend.set_trusted(path, trusted), lambda _: self.refresh(),
-                        lambda err: self._set_notice(str(err)), commit=True)
+    def _trust(self, path: str, trusted: bool, btn: Gtk.Widget | None = None):
+        if not path:
+            return
+        self._gate.invalidate()
+        set_widgets_sensitive((btn,), False)
+        self.panel.work(
+            lambda: backend.set_trusted(path, trusted),
+            lambda _: (set_widgets_sensitive((btn,), True), self.refresh()),
+            lambda err: (set_widgets_sensitive((btn,), True), self._set_notice(str(err))),
+            commit=True,
+        )
 
     def _ask_remove(self, dev: dict):
         self._clear_confirm()
+        d_name = str(dev.get("name") or dev.get("address") or "")
+        d_path = str(dev.get("path") or "")
         bar, cancel = inline_confirm_bar(
-            tr(f"Remove paired device “{dev['name']}”?", f"确认移除已配对设备“{dev['name']}”？"),
+            tr(f"Remove paired device “{d_name}”?", f"确认移除已配对设备“{d_name}”？"),
             tr("Remove", "确认移除"),
-            lambda: self._do_remove(dev["path"]),
+            lambda: self._do_remove(d_path),
             self._clear_confirm,
         )
         self.confirm_slot.add(bar)
@@ -264,5 +349,8 @@ class BluetoothPage(Gtk.Box):
     def _do_remove(self, device_path: str):
         self._clear_confirm()
         adapter = self.adapter_path
+        if not adapter or not device_path:
+            return
+        self._gate.invalidate()
         self.panel.work(lambda: backend.remove_device(adapter, device_path), lambda _: self.refresh(),
                         lambda err: self._set_notice(str(err)), commit=True)
