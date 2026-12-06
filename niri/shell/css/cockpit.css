@@ -45,7 +45,7 @@ window.glass-window.control-center-window .pulse-value {
     font-family: "JetBrainsMono Nerd Font", monospace;
     font-size: 0.93em;
     font-weight: 700;
-    font-feature-settings: "tnum 1";
+    font-feature-settings: "tnum";
 }
 
 /* Right 38.2% Drafting Performance Strip & Switch Matrix (F5: eco=success, balanced/perf/gaming=teal fill) */

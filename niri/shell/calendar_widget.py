@@ -7,7 +7,10 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GObject, Gtk
+from _ui_runtime import set_accessible_name
 from i18n import get_language
+
+_CALENDAR = calendar.Calendar(firstweekday=calendar.MONDAY)
 
 
 MONTH_NAMES_EN = [
@@ -148,9 +151,9 @@ class LocalizedCalendar(Gtk.Box):
         zh = self._is_zh()
         prev_name = "上个月" if zh else "Previous Month"
         next_name = "下个月" if zh else "Next Month"
-        self.prev_button.get_accessible().set_name(prev_name)
+        set_accessible_name(self.prev_button, prev_name)
         self.prev_button.set_tooltip_text(prev_name)
-        self.next_button.get_accessible().set_name(next_name)
+        set_accessible_name(self.next_button, next_name)
         self.next_button.set_tooltip_text(next_name)
         self.prev_button.set_sensitive((self.year, self.month) != (1, 0))
         self.next_button.set_sensitive((self.year, self.month) != (9999, 11))
@@ -181,8 +184,7 @@ class LocalizedCalendar(Gtk.Box):
             self.weekday_labels.append(wlbl)
             self.grid.attach(wlbl, col_idx, 0, 1, 1)
 
-        cal = calendar.Calendar(firstweekday=calendar.MONDAY)
-        weeks = list(cal.monthdays2calendar(self.year, self.month + 1))
+        weeks = list(_CALENDAR.monthdays2calendar(self.year, self.month + 1))
         # A fixed six-row frame keeps the drawer allocation stable when the
         # selected month needs only four or five week rows.
         while len(weeks) < 6:
@@ -211,7 +213,7 @@ class LocalizedCalendar(Gtk.Box):
 
                 btn = Gtk.Button(label=str(d))
                 full_date = datetime.date(self.year, self.month + 1, d).isoformat()
-                btn.get_accessible().set_name(full_date)
+                set_accessible_name(btn, full_date)
                 btn.set_tooltip_text(full_date)
                 btn.get_style_context().add_class("calendar-day-btn")
                 is_today = (self.year == today_date.year and (self.month + 1) == today_date.month and d == today_date.day)

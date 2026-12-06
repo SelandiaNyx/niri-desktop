@@ -6,6 +6,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk, Pango
 
+from _ui_runtime import safe_source_remove
 from control_widgets import icon, pack, style
 import domain_art
 from drafting_widgets import PlateWidget
@@ -27,6 +28,8 @@ class SettingsNavigation(Gtk.Box):
         self._active_page = "quick"
         self._active_domain = None
         self._skin = None
+        self._cached_query: str | None = None
+        self._cached_terms: tuple[str, ...] = ()
         style(self, "settings-sidebar")
         self.set_size_request(236, -1)
         self.set_hexpand(False)
@@ -173,13 +176,21 @@ class SettingsNavigation(Gtk.Box):
             return True
         return False
 
-    def matches(self, row):
+    def _query_terms(self) -> tuple[str, ...]:
+        raw = self.search.get_text()
+        if raw != self._cached_query:
+            self._cached_query = raw
+            self._cached_terms = tuple(raw.casefold().split())
+        return self._cached_terms
+
+    def matches(self, row) -> bool:
+        terms = self._query_terms()
         if getattr(row, "is_header", False):
-            return not self.search.get_text().strip()
-        terms = self.search.get_text().casefold().split()
+            return not terms
         return all(term in row.search_text for term in terms)
 
     def filter(self, *_):
+        self._query_terms()
         self.list.invalidate_filter()
         self.empty.set_visible(not any(self.matches(row) for row in self.rows.values()))
 
@@ -240,7 +251,7 @@ class SettingsNavigation(Gtk.Box):
         self._disposed = True
         self._reveal_pending = False
         if self._reveal_source is not None:
-            GLib.source_remove(self._reveal_source)
+            safe_source_remove(self._reveal_source)
             self._reveal_source = None
 
     def focus_current(self):

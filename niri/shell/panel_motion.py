@@ -11,10 +11,12 @@ original constructor and behaviour.
 from __future__ import annotations
 
 
-def animations_enabled(widget, enabled=None):
+def animations_enabled(widget, enabled=None) -> bool:
     """A bool or callable may further reduce motion, never override GTK's choice."""
     local = enabled() if callable(enabled) else enabled
-    settings = widget.get_settings()
+    settings = widget.get_settings() if widget is not None else None
+    if settings is None:
+        return local is not False
     return local is not False and bool(settings.get_property("gtk-enable-animations"))
 
 
@@ -148,10 +150,10 @@ class PanelMotion:
         if done is not None:
             done()
 
-    def _tick(self, _widget, frame_clock):
-        if self._disposed:
+    def _tick(self, _widget, frame_clock) -> bool:
+        if self._disposed or frame_clock is None:
             return False
-        if not animations_enabled(self.widget, self.enabled):
+        if not animations_enabled(self.widget, self.enabled) or self._duration_us <= 0:
             self._finish()
             return False
         now = frame_clock.get_frame_time()

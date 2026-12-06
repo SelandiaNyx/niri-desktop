@@ -12,6 +12,11 @@ window.glass-window.control-center-window .command-palette-box {
     background-color: @md3_surface_container_high;
     box-shadow: 0 22px 58px alpha(black, .48);
 }
+window.glass-window.control-center-window .command-palette-empty {
+    color: @md3_on_surface_variant;
+    padding: 18px 12px;
+    font-size: 0.9em;
+}
 
 /* Popovers (L2 Sheet) */
 popover.control-popover {

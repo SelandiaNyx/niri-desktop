@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Generate single-language labels for desktop components without changing commands."""
+from __future__ import annotations
+
 import json
 from pathlib import Path
 import sys
@@ -8,7 +10,7 @@ from appearance import BASE, _commit, _lock, load_settings, notification_config,
 from i18n import tr
 
 
-def render(*, base=BASE, layout=None, settings=None):
+def render(*, base: Path | str = BASE, layout=None, settings: dict | None = None) -> dict[str, dict]:
     """Return the generated SwayNC JSON.
 
     ``settings`` lets private generation pass the current appearance values

@@ -32,12 +32,17 @@ class DisplayArrangeCanvas(Gtk.DrawingArea):
         self.connect("motion-notify-event", self._on_motion)
         self.connect("button-release-event", self._on_release)
 
-    def set_outputs(self, outputs: list[dict], selected: str | None = None):
+    def set_outputs(self, outputs: list[dict], selected: str | None = None) -> None:
         """Each output dict has: name, x, y, width, height, mode, scale."""
         self.outputs = [dict(o) for o in outputs]
+        names = {o["name"] for o in self.outputs}
+        if self._dragging not in names:
+            self._dragging = None
         if selected is not None:
             self.selected = selected
-        elif self.outputs and self.selected not in {o["name"] for o in self.outputs}:
+        elif not self.outputs:
+            self.selected = None
+        elif self.selected not in names:
             self.selected = self.outputs[0]["name"]
         self.queue_draw()
 
@@ -71,12 +76,14 @@ class DisplayArrangeCanvas(Gtk.DrawingArea):
         rh = max(44.0, o["height"] * scale)
         return rx, ry, rw, rh
 
-    def _on_draw(self, _widget, cr):
+    def _on_draw(self, _widget, cr) -> bool:
         w = self.get_allocated_width()
         h = self.get_allocated_height()
+        if w <= 8 or h <= 8:
+            return False
         self._transform = self._compute_transform(w, h)
 
-        # Subtle rounded dark backing + grid dots
+        # Subtle rounded dark backing + batched grid dots (single Cairo fill)
         cr.set_source_rgba(0.55, 0.52, 0.78, 0.09)
         cr.rectangle(0, 0, w, h)
         cr.fill()
@@ -84,14 +91,14 @@ class DisplayArrangeCanvas(Gtk.DrawingArea):
         cr.set_source_rgba(0.62, 0.66, 1.0, 0.14)
         for gx in range(18, w, 24):
             for gy in range(18, h, 24):
+                cr.new_sub_path()
                 cr.arc(gx, gy, 1.0, 0, 6.283)
-                cr.fill()
+        cr.fill()
 
         for o in self.outputs:
             rx, ry, rw, rh = self._rect_for(o)
             active = o["name"] == self.selected
-            # Rounded monitor rectangle
-            r = 10.0
+            r = min(10.0, rw / 2.0, rh / 2.0)
             cr.new_sub_path()
             cr.arc(rx + rw - r, ry + r, r, -1.5708, 0)
             cr.arc(rx + rw - r, ry + rh - r, r, 0, 1.5708)
@@ -110,16 +117,22 @@ class DisplayArrangeCanvas(Gtk.DrawingArea):
                 cr.set_source_rgba(0.82, 0.78, 0.92, 0.42)
             cr.stroke()
 
-            # Labels
+            # Labels clipped inside monitor box so long names/modes never spill out
+            cr.save()
+            cr.rectangle(rx + 4, ry + 2, max(1.0, rw - 8), max(1.0, rh - 4))
+            cr.clip()
             cr.select_font_face("Sans", 0, 1 if active else 0)
             cr.set_font_size(12.5)
             cr.set_source_rgba(0.95, 0.93, 0.99, 0.95)
             cr.move_to(rx + 10, ry + 22)
-            cr.show_text(o["name"])
+            cr.show_text(str(o.get("name", "")))
             cr.set_font_size(10.5)
             cr.set_source_rgba(0.85, 0.81, 0.94, 0.82)
             cr.move_to(rx + 10, ry + 38)
-            cr.show_text(f"{o.get('mode', '')} · {o.get('scale', 1) * 100:g}%")
+            raw_scale = o.get("scale")
+            scale_pct = (float(raw_scale) if raw_scale not in (None, "") else 1.0) * 100.0
+            cr.show_text(f"{o.get('mode', '')} · {scale_pct:g}%")
+            cr.restore()
         return False
 
     def _hit(self, x: float, y: float):

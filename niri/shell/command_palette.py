@@ -4,8 +4,9 @@ from __future__ import annotations
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, GLib, Gtk
+from gi.repository import Gdk, GLib, Gtk, Pango
 
+from _ui_runtime import safe_source_remove, widget_alive
 from control_widgets import icon, pack, status_badge, style
 from i18n import tr
 from navigation_catalog import GROUP_LABELS, PAGES, QUICK_ACTIONS, SETTING_INDEX
@@ -17,11 +18,15 @@ class CommandPalette(Gtk.EventBox):
     def __init__(self, panel):
         super().__init__()
         self.panel = panel
+        self._focus_idle: int | None = None
+        self._cached_query: str | None = None
+        self._cached_terms: tuple[str, ...] = ()
         style(self, "command-palette-scrim")
         self.set_visible_window(True)
         self.set_above_child(False)
         self.set_no_show_all(True)
         self.connect("button-press-event", self._on_scrim_click)
+        self.connect("destroy", self._on_destroy)
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         outer.set_halign(Gtk.Align.CENTER)
@@ -30,15 +35,17 @@ class CommandPalette(Gtk.EventBox):
         self.add(outer)
 
         card = style(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10), "command-palette-box")
-        card.set_size_request(600, -1)
+        panel_w = int(getattr(panel, "panel_width", 648) or 648)
+        card.set_size_request(min(600, max(320, panel_w - 48)), -1)
         self._card = card
         outer.pack_start(card, False, False, 0)
 
         top = pack(card, Gtk.Box(spacing=8))
         self.entry = pack(top, Gtk.SearchEntry(), True)
+        page_count = len(PAGES)
         self.entry.set_placeholder_text(
-            tr("Search 25 pages, settings, or quick actions… (Ctrl+K)",
-               "搜索 25 个页面、设置项或快捷操作…（Ctrl+K）")
+            tr(f"Search {page_count} pages, settings, or quick actions… (Ctrl+K)",
+               f"搜索 {page_count} 个页面、设置项或快捷操作…（Ctrl+K）")
         )
         self.entry.connect("search-changed", self._filter)
         self.entry.connect("activate", self._activate_selected)
@@ -60,6 +67,14 @@ class CommandPalette(Gtk.EventBox):
         self.list.connect("row-activated", self._on_row_activated)
         scroll.add(self.list)
         pack(card, scroll, True)
+
+        self.empty_label = style(
+            Gtk.Label(label=tr("No matching pages, settings, or actions", "没有匹配的页面、设置项或快捷操作")),
+            "command-palette-empty",
+        )
+        self.empty_label.set_no_show_all(True)
+        self.empty_label.hide()
+        pack(card, self.empty_label)
 
         self.hint = pack(card, Gtk.Label(
             label=tr("↑↓ / Ctrl+N/P Navigate · PageUp/Down Jump · Enter Open/Run · Esc Close",
@@ -123,7 +138,9 @@ class CommandPalette(Gtk.EventBox):
             box.set_margin_start(6)
             box.set_margin_end(6)
             pack(box, icon(item["icon"], 16))
-            pack(box, Gtk.Label(label=item["title"], xalign=0), True)
+            title_lbl = Gtk.Label(label=item["title"], xalign=0)
+            title_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            pack(box, title_lbl, True)
             badge_kind = "ok" if item["kind"] == "action" else ("info" if item["kind"] == "page" else "")
             pack(box, status_badge(item["badge"], badge_kind))
             row.add(box)
@@ -132,19 +149,30 @@ class CommandPalette(Gtk.EventBox):
         self.list.show_all()
         self.list.set_filter_func(self._matches)
 
+    def _query_terms(self) -> tuple[str, ...]:
+        raw = self.entry.get_text()
+        if raw != self._cached_query:
+            self._cached_query = raw
+            self._cached_terms = tuple(raw.strip().casefold().split())
+        return self._cached_terms
+
     def _matches(self, row: Gtk.ListBoxRow) -> bool:
-        terms = self.entry.get_text().strip().casefold().split()
+        terms = self._query_terms()
         if not terms:
             return row._item["kind"] in ("page", "action")
         hay = row._item["search"]
         return all(t in hay for t in terms)
 
-    def _filter(self, *_):
+    def _filter(self, *_) -> None:
+        self._query_terms()
         self.list.invalidate_filter()
-        for row in self._rows:
-            if self._matches(row):
-                self.list.select_row(row)
-                break
+        first_match = next((row for row in self._rows if self._matches(row)), None)
+        if first_match is not None:
+            self.list.select_row(first_match)
+            self.empty_label.hide()
+        else:
+            self.list.unselect_all()
+            self.empty_label.show()
 
     def _on_scrim_click(self, _widget, event):
         alloc = self._card.get_allocation()
@@ -218,15 +246,31 @@ class CommandPalette(Gtk.EventBox):
             return
         self.panel.select_control_tab(item["page"], subtab=item.get("subtab"))
 
-    def open(self):
+    def _cancel_focus_idle(self) -> None:
+        if self._focus_idle is not None:
+            safe_source_remove(self._focus_idle)
+            self._focus_idle = None
+
+    def _on_destroy(self, *_args) -> None:
+        self._cancel_focus_idle()
+
+    def _focus_entry(self) -> bool:
+        self._focus_idle = None
+        if widget_alive(self) and self.get_visible() and widget_alive(self.entry):
+            self.entry.grab_focus()
+        return GLib.SOURCE_REMOVE
+
+    def open(self) -> None:
         self.entry.set_text("")
         self._filter()
         self.set_no_show_all(False)
         self.show_all()
         self.set_no_show_all(True)
-        GLib.idle_add(self.entry.grab_focus)
+        self._cancel_focus_idle()
+        self._focus_idle = GLib.idle_add(self._focus_entry)
 
-    def close(self):
+    def close(self) -> None:
+        self._cancel_focus_idle()
         self.hide()
 
     def is_open(self) -> bool:

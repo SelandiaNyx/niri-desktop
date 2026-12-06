@@ -18,15 +18,16 @@ DESKTOP = str(BASE / "scripts" / "desktop")
 ENV = dict(os.environ, LC_ALL="C")
 
 
-def capture(command, *, timeout=4, check=True):
-    result = subprocess.run(command, capture_output=True, text=True, env=ENV, timeout=timeout)
+def capture(command, *, timeout: float = 4, check: bool = True) -> str:
+    env = {**os.environ, "LC_ALL": "C"}
+    result = subprocess.run(command, capture_output=True, text=True, env=env, timeout=timeout)
     if check and result.returncode:
         detail = (result.stderr or result.stdout).strip()[-400:]
         raise RuntimeError(detail or f"{command[0]} exited with status {result.returncode}")
     return result.stdout.strip()
 
 
-def probe(command):
+def probe(command) -> str | None:
     try:
         return capture(command)
     except (OSError, subprocess.SubprocessError, RuntimeError):
@@ -76,6 +77,8 @@ def panel_monitor(display):
     the first monitor). Everything falls back to the previous behaviour when the
     seat or the point lookup is unavailable.
     """
+    if display is None:
+        return None
     try:
         seat = display.get_default_seat()
         pointer = seat.get_pointer() if seat is not None else None
@@ -86,7 +89,10 @@ def panel_monitor(display):
                 return monitor
     except (AttributeError, TypeError, ValueError):
         pass
-    return display.get_primary_monitor() or display.get_monitor(0)
+    try:
+        return display.get_primary_monitor() or display.get_monitor(0)
+    except (AttributeError, TypeError, ValueError):
+        return None
 
 
 def label(text, css=None, wrap=False, *, localize=True):

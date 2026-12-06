@@ -9,33 +9,102 @@ import os
 import re
 import sys
 
-_language_override = None
+_language_override: str | None = None
 _CJK = re.compile(r"[\u3400-\u9fff]")
 _SPLIT_DETAIL = re.compile(r"(: |：|\n)")
+_DEFAULT_HOME = os.path.expanduser("~")
+_LANG_MOD = None
+_LANG_MOD_CHECKED = False
+_ORIG_RESOLVE = None
+_LANG_CACHE_KEY: tuple | None = None
+_LANG_CACHE_VAL: str = "en_US"
+_LEGACY_CACHE: dict[tuple[str, str], str] = {}
+_LEGACY_CACHE_MAX = 512
 
 
-def get_language():
-    if _language_override in ("zh_CN", "en_US"):
-        return _language_override
+def _stat_sig(path: str) -> tuple[int, int, int, int] | None:
     try:
-        from language_settings import resolve_ui_language
-        return resolve_ui_language(_language_override)
-    except (ImportError, OSError, ValueError):
-        code = _language_override
-        if not code or code == "system":
-            code = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG", "en_US")
-        return "zh_CN" if str(code).lower().startswith("zh") else "en_US"
+        info = os.stat(path)
+        return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+    except OSError:
+        return None
 
 
-def set_language(code=None):
+def _get_language_settings():
+    global _LANG_MOD, _LANG_MOD_CHECKED, _ORIG_RESOLVE
+    if not _LANG_MOD_CHECKED:
+        _LANG_MOD_CHECKED = True
+        try:
+            import language_settings
+            _LANG_MOD = language_settings
+            _ORIG_RESOLVE = getattr(language_settings, "resolve_ui_language", None)
+        except ImportError:
+            _LANG_MOD = None
+            _ORIG_RESOLVE = None
+    return _LANG_MOD
+
+
+def clear_cache() -> None:
+    """Clear memoized language-resolution and legacy-translation caches."""
+    global _LANG_CACHE_KEY
+    _LANG_CACHE_KEY = None
+    _LEGACY_CACHE.clear()
+
+
+def get_language() -> str:
+    global _LANG_CACHE_KEY, _LANG_CACHE_VAL
+    override = _language_override
+    if override in ("zh_CN", "en_US"):
+        return override
+    env = os.environ
+    lc_all = env.get("LC_ALL") or ""
+    lc_msg = env.get("LC_MESSAGES") or ""
+    lang_env = env.get("LANG") or ""
+    home = env.get("HOME") or _DEFAULT_HOME
+    state_home = env.get("XDG_STATE_HOME") or (home + "/.local/state")
+    pref_path = state_home + "/selandia-niri/language.json"
+    pref_sig = _stat_sig(pref_path)
+    if lc_all or lc_msg or lang_env:
+        locale_key: tuple[str, tuple[int, int, int, int] | None] | None = None
+    else:
+        cfg_home = env.get("XDG_CONFIG_HOME") or (home + "/.config")
+        locale_path = cfg_home + "/locale.conf"
+        locale_key = (locale_path, _stat_sig(locale_path))
+    cache_key = (override, lc_all, lc_msg, lang_env, pref_path, pref_sig, locale_key)
+    mod = _get_language_settings()
+    resolve_fn = getattr(mod, "resolve_ui_language", None) if mod is not None else None
+    if cache_key == _LANG_CACHE_KEY and (mod is None or resolve_fn is _ORIG_RESOLVE):
+        return _LANG_CACHE_VAL
+    if callable(resolve_fn):
+        try:
+            resolved = resolve_fn(override)
+        except (OSError, ValueError):
+            code = lc_all or lc_msg or lang_env or "en_US"
+            resolved = "zh_CN" if str(code).lower().startswith("zh") else "en_US"
+    else:
+        code = lc_all or lc_msg or lang_env or "en_US"
+        resolved = "zh_CN" if str(code).lower().startswith("zh") else "en_US"
+    if mod is None or resolve_fn is _ORIG_RESOLVE:
+        _LANG_CACHE_KEY = cache_key
+        _LANG_CACHE_VAL = resolved
+    return resolved
+
+
+def is_chinese() -> bool:
+    """Return True when the active UI language is Simplified Chinese."""
+    return get_language() == "zh_CN"
+
+
+def set_language(code: str | None = None) -> None:
     """Change this process's language; persistence belongs to language_settings."""
-    global _language_override
+    global _language_override, _LANG_CACHE_KEY
     if code not in (None, "system", "zh_CN", "en_US"):
         raise ValueError("Unsupported interface language")
     _language_override = code
+    _LANG_CACHE_KEY = None
 
 
-def tr(english, chinese):
+def tr(english: str, chinese: str) -> str:
     return chinese if get_language() == "zh_CN" else english
 
 
@@ -304,30 +373,52 @@ def tr_legacy(value):
     """
     if not isinstance(value, str) or not value:
         return value
-    if value in _CATALOG:
-        return tr(*_CATALOG[value])
+    lang = get_language()
+    is_zh = lang == "zh_CN"
+    entry = _CATALOG.get(value)
+    if entry is not None:
+        return entry[1] if is_zh else entry[0]
+    cacheable = len(value) <= 256
+    if cacheable:
+        cached = _LEGACY_CACHE.get((lang, value))
+        if cached is not None:
+            return cached
+    result = value
     # Complete translations on separate lines are common in help paragraphs.
     if value.count("\n") == 1 and " · " not in value and "  /  " not in value:
         first, second = value.split("\n")
-        if first.strip() and second.strip() and bool(_CJK.search(first)) != bool(_CJK.search(second)):
-            english, chinese = (second, first) if _CJK.search(first) else (first, second)
-            return tr(english, chinese)
-    # Preserve any appended detail verbatim, including paths and user names.
-    # A colon/newline can delimit error detail after the bilingual prefix.
-    for separator in (" · ", "  /  "):
-        if value.count(separator) != 1:
-            continue
-        first, second = value.split(separator, 1)
-        tail = ""
-        second_head = _SPLIT_DETAIL.split(second, maxsplit=1)
-        if len(second_head) == 3:
-            second, delimiter, detail = second_head
-            tail = delimiter + detail
-        if not first.strip() or not second.strip() or bool(_CJK.search(first)) == bool(_CJK.search(second)):
-            continue
-        english, chinese = (second, first) if _CJK.search(first) else (first, second)
-        return tr(english.strip(), chinese.strip()) + tail
-    return value
+        if first.strip() and second.strip():
+            first_cjk = bool(_CJK.search(first))
+            second_cjk = bool(_CJK.search(second))
+            if first_cjk != second_cjk:
+                english, chinese = (second, first) if first_cjk else (first, second)
+                result = chinese if is_zh else english
+    else:
+        # Preserve any appended detail verbatim, including paths and user names.
+        # A colon/newline can delimit error detail after the bilingual prefix.
+        for separator in (" · ", "  /  "):
+            if value.count(separator) != 1:
+                continue
+            first, second = value.split(separator, 1)
+            tail = ""
+            second_head = _SPLIT_DETAIL.split(second, maxsplit=1)
+            if len(second_head) == 3:
+                second, delimiter, detail = second_head
+                tail = delimiter + detail
+            if not first.strip() or not second.strip():
+                continue
+            first_cjk = bool(_CJK.search(first))
+            second_cjk = bool(_CJK.search(second))
+            if first_cjk == second_cjk:
+                continue
+            english, chinese = (second, first) if first_cjk else (first, second)
+            result = (chinese.strip() if is_zh else english.strip()) + tail
+            break
+    if cacheable:
+        if len(_LEGACY_CACHE) >= _LEGACY_CACHE_MAX:
+            _LEGACY_CACHE.clear()
+        _LEGACY_CACHE[(lang, value)] = result
+    return result
 
 
 if __name__ == "__main__":

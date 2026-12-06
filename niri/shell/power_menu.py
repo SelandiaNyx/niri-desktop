@@ -24,6 +24,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import Gdk, Gio, Gtk, GtkLayerShell, Pango
 
+from _ui_runtime import load_css_providers, rgba_visual_or_none, set_accessible_name
 import domain_art
 from drafting_widgets import PlateWidget
 import sleep_guard
@@ -32,6 +33,7 @@ from i18n import tr
 
 BASE = Path(__file__).resolve().parent.parent
 MENU_WIDTH = 520
+_THEME_PROVIDERS: list[Gtk.CssProvider] = []
 
 # identifier, symbolic icon, english label, chinese label, confirmation question.
 # The question is None for actions that destroy nothing.
@@ -78,19 +80,13 @@ def sleep_blocked(status=None):
         return False
 
 
-def load_theme():
+def load_theme() -> None:
     """Apply the same native styles the control center uses, scoped by window class."""
-    screen = Gdk.Screen.get_default()
-    for path in (
-        BASE / "shell/style.css",
-        BASE / "theme/panel.css",
-        BASE / "shell/control_center.css",
-    ):
-        if not path.exists():
-            continue
-        provider = Gtk.CssProvider()
-        provider.load_from_path(str(path))
-        Gtk.StyleContext.add_provider_for_screen(screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    global _THEME_PROVIDERS
+    _THEME_PROVIDERS = load_css_providers(
+        (BASE / "shell/style.css", BASE / "theme/panel.css", BASE / "shell/control_center.css"),
+        existing=_THEME_PROVIDERS,
+    )
 
 
 class PowerMenu(Gtk.ApplicationWindow):
@@ -101,24 +97,16 @@ class PowerMenu(Gtk.ApplicationWindow):
         from appearance import load_settings
         preferences = load_settings()
         reduced_motion = bool(preferences.get("reduced_motion", False))
-        self.get_settings().set_property(
-            "gtk-application-prefer-dark-theme",
-            preferences.get("color_mode", "dark") == "dark",
-        )
+        gtk_settings = self.get_settings()
+        if gtk_settings is not None:
+            gtk_settings.set_property(
+                "gtk-application-prefer-dark-theme",
+                preferences.get("color_mode", "dark") == "dark",
+            )
         self.result = None
         self.pending = None
-        self.set_decorated(False)
-        self.set_resizable(False)
-        self.set_app_paintable(True)
-        self.set_default_size(MENU_WIDTH, -1)
-        visual = self.get_screen().get_rgba_visual()
-        if visual:
-            self.set_visual(visual)
-        context = self.get_style_context()
-        context.add_class("glass-window")
-        context.add_class("power-menu-window")
-        if reduced_motion:
-            context.add_class("reduce-motion")
+        self._configure_surface(reduced_motion)
+
         surface = style(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0), "glass-surface")
         self.add(surface)
         header = pack(surface, style(Gtk.Box(spacing=10), "panel-header"))
@@ -132,13 +120,11 @@ class PowerMenu(Gtk.ApplicationWindow):
         content = pack(surface, style(Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=13),
                                       "panel-content"))
 
-        # Left column: artwork card and host session caption
         plate = PlateWidget(width=184, height=238)
         plate.get_style_context().add_class("power-plate-pane")
         plate.set_image(domain_art.surface("power"), platform.node(), tr("Session", "会话"))
         pack(content, plate)
 
-        # Right column: five power action tiles & inline confirmation
         self.stack = Gtk.Stack()
         self.stack.set_transition_type(
             Gtk.StackTransitionType.NONE if reduced_motion else Gtk.StackTransitionType.CROSSFADE
@@ -146,14 +132,45 @@ class PowerMenu(Gtk.ApplicationWindow):
         self.stack.set_transition_duration(0 if reduced_motion else 140)
         self.stack.set_vhomogeneous(False)
         pack(content, self.stack, True)
-        self.action_buttons = {}
-        actions = style(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8), "power-actions")
+
         blocked_sleep = sleep_blocked() if blocked is None else bool(blocked)
+        self.action_buttons: dict[str, Gtk.Button] = {}
+        self.stack.add_named(self._build_actions_page(blocked_sleep), "actions")
+        self.stack.add_named(self._build_confirm_page(), "confirm")
+        self.stack.set_visible_child_name("actions")
+        self.connect("key-press-event", self.on_key)
+        self.connect("map", self.on_map)
+
+    def _configure_surface(self, reduced_motion: bool) -> None:
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_app_paintable(True)
+        self.set_default_size(MENU_WIDTH, -1)
+        visual = rgba_visual_or_none(self)
+        if visual is not None:
+            self.set_visual(visual)
+        context = self.get_style_context()
+        context.add_class("glass-window")
+        context.add_class("power-menu-window")
+        if reduced_motion:
+            context.add_class("reduce-motion")
+        if GtkLayerShell.is_supported():
+            GtkLayerShell.init_for_window(self)
+            GtkLayerShell.set_namespace(self, "selandia-power-menu")
+            GtkLayerShell.set_layer(self, GtkLayerShell.Layer.OVERLAY)
+            # This short action menu is modal. With ON_DEMAND, Niri's
+            # focus-follows-mouse can focus a window while the pointer travels
+            # toward the menu; dismissing on that focus loss made it unclickable.
+            GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+            GtkLayerShell.set_exclusive_zone(self, -1)
+        else:
+            self.set_position(Gtk.WindowPosition.CENTER)
+
+    def _build_actions_page(self, blocked_sleep: bool) -> Gtk.Box:
+        actions = style(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8), "power-actions")
         for index, (identifier, glyph, english, chinese, question) in enumerate(ACTIONS, start=1):
-            row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-            style(row, "power-action-row")
-            widget = Gtk.Button()
-            style(widget, "power-action")
+            row = style(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3), "power-action-row")
+            widget = style(Gtk.Button(), "power-action")
             if question:
                 style(widget, "danger")
             inner = Gtk.Box(spacing=13)
@@ -166,7 +183,7 @@ class PowerMenu(Gtk.ApplicationWindow):
             key_hint.set_valign(Gtk.Align.CENTER)
             pack(inner, key_hint)
             widget.add(inner)
-            widget.get_accessible().set_name(tr(english, chinese))
+            set_accessible_name(widget, tr(english, chinese))
             widget.set_tooltip_text(tr(*_HINTS[identifier]) + f" ({index})")
             widget.connect("clicked", lambda _widget, key=identifier: self.choose(key))
             pack(row, widget, True)
@@ -175,6 +192,9 @@ class PowerMenu(Gtk.ApplicationWindow):
                                           xalign=0), "power-note"))
             self.action_buttons[identifier] = widget
             pack(actions, row)
+        return actions
+
+    def _build_confirm_page(self) -> Gtk.Box:
         self.confirm_label = style(Gtk.Label(xalign=0), "power-question")
         self.confirm_label.set_line_wrap(True)
         self.confirm_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
@@ -185,22 +205,7 @@ class PowerMenu(Gtk.ApplicationWindow):
         style(self.cancel_button, "text-button")
         self.confirm_button = pack(answers, self.answer(tr("Confirm", "确认"), self.confirm), True)
         style(self.confirm_button, "accent-button")
-        self.stack.add_named(actions, "actions")
-        self.stack.add_named(confirm, "confirm")
-        self.stack.set_visible_child_name("actions")
-        self.connect("key-press-event", self.on_key)
-        self.connect("map", self.on_map)
-        if GtkLayerShell.is_supported():
-            GtkLayerShell.init_for_window(self)
-            GtkLayerShell.set_namespace(self, "selandia-power-menu")
-            GtkLayerShell.set_layer(self, GtkLayerShell.Layer.OVERLAY)
-            # This short action menu is modal. With ON_DEMAND, Niri's
-            # focus-follows-mouse can focus a window while the pointer travels
-            # toward the menu; dismissing on that focus loss made it unclickable.
-            GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.EXCLUSIVE)
-            GtkLayerShell.set_exclusive_zone(self, -1)
-        else:
-            self.set_position(Gtk.WindowPosition.CENTER)
+        return confirm
 
     @staticmethod
     def answer(title, callback):
@@ -281,15 +286,19 @@ class PowerMenu(Gtk.ApplicationWindow):
         # Nothing was chosen; the caller treats a missing action as cancelled.
         if self.result is None:
             self.pending = None
-            self.get_application().quit()
+            app = self.get_application()
+            if app is not None:
+                app.quit()
 
     def finish(self, identifier):
         if identifier not in ACTION_IDS:
             raise ValueError("Unknown power action · 未知电源操作")
         self.result = identifier
         self.pending = None
-        self.get_application().result = identifier
-        self.get_application().quit()
+        app = self.get_application()
+        if app is not None:
+            app.result = identifier
+            app.quit()
 
 
 class PowerMenuApplication(Gtk.Application):

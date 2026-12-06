@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict, deque
+import logging
 import math
 from pathlib import Path
 
@@ -20,15 +21,39 @@ gi.require_version("Pango", "1.0")
 gi.require_version("PangoCairo", "1.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango, PangoCairo
 
+from _ui_runtime import widget_alive
 import domain_art
 from i18n import tr
-from navigation_catalog import PAGE_SUBTITLES, PAGES, resolve_route
+from navigation_catalog import PAGE_BY_KEY, PAGE_SUBTITLES, PAGES, resolve_route
+
+_LOG = logging.getLogger(__name__)
 
 PHI_INV = 0.61803398875
 PHI_COMP = 1.0 - PHI_INV  # 0.381966...
 
 _PIXBUF_CACHE: OrderedDict[tuple[str, int, int, int, float], GdkPixbuf.Pixbuf] = OrderedDict()
 _PIXBUF_CACHE_MAX = 64
+_PIXBUF_CACHE_MAX_BYTES = 48 * 1024 * 1024
+_PIXBUF_CACHE_BYTES = 0
+
+_FONT_HERO_COMPACT = Pango.FontDescription.from_string("JetBrainsMono Nerd Font ExtraLight 42")
+_FONT_HERO_FULL = Pango.FontDescription.from_string("JetBrainsMono Nerd Font ExtraLight 55")
+_FONT_WAVE_VAL = Pango.FontDescription.from_string("JetBrainsMono Nerd Font 8.5")
+_FONT_GAUGE_VAL = Pango.FontDescription.from_string("JetBrainsMono Nerd Font 14")
+_FONT_GAUGE_LBL = Pango.FontDescription.from_string("JetBrainsMono Nerd Font Bold 7.8")
+
+
+def _pixbuf_nbytes(pix: GdkPixbuf.Pixbuf) -> int:
+    try:
+        return max(0, int(pix.get_rowstride()) * int(pix.get_height()))
+    except (AttributeError, TypeError, ValueError):
+        return 0
+
+
+def _clear_pixbuf_cache() -> None:
+    global _PIXBUF_CACHE_BYTES
+    _PIXBUF_CACHE.clear()
+    _PIXBUF_CACHE_BYTES = 0
 
 
 def _lookup_rgba(widget: Gtk.Widget, name: str, fallback: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
@@ -70,9 +95,17 @@ def _load_cover_pixbuf(path: Path | None, width_px: int, height_px: int, *, alig
         result = cropped.copy()
     except (GLib.Error, OSError, ValueError):
         return None
+    global _PIXBUF_CACHE_BYTES
+    nbytes = _pixbuf_nbytes(result)
+    if key in _PIXBUF_CACHE:
+        _PIXBUF_CACHE_BYTES = max(0, _PIXBUF_CACHE_BYTES - _pixbuf_nbytes(_PIXBUF_CACHE[key]))
     _PIXBUF_CACHE[key] = result
-    while len(_PIXBUF_CACHE) > _PIXBUF_CACHE_MAX:
-        _PIXBUF_CACHE.popitem(last=False)
+    _PIXBUF_CACHE_BYTES += nbytes
+    while len(_PIXBUF_CACHE) > _PIXBUF_CACHE_MAX or (
+        len(_PIXBUF_CACHE) > 1 and _PIXBUF_CACHE_BYTES > _PIXBUF_CACHE_MAX_BYTES
+    ):
+        _k, evicted = _PIXBUF_CACHE.popitem(last=False)
+        _PIXBUF_CACHE_BYTES = max(0, _PIXBUF_CACHE_BYTES - _pixbuf_nbytes(evicted))
     return result
 
 
@@ -135,22 +168,29 @@ def _draw_ruler_ticks(cr: cairo.Context, x0: float, x1: float, y: float,
     cr.save()
     cr.set_line_width(1.0)
     direction = 1.0 if downward else -1.0
-    pos = math.floor(x0)
+    start = math.floor(x0)
     end = math.floor(x1)
-    idx = 0
+    # Batch minor and major ticks into two strokes instead of stroking each tick individually.
+    minor_y = y + 4.0 * direction
+    major_y = y + 8.0 * direction
+    cr.set_source_rgba(*tick_color)
+    pos, idx = start, 0
     while pos <= end:
-        px = pos + 0.5
-        if idx % 5 == 0:
-            cr.set_source_rgba(*major_color)
+        if idx % 5 != 0:
+            px = pos + 0.5
             cr.move_to(px, y)
-            cr.line_to(px, y + 8.0 * direction)
-        else:
-            cr.set_source_rgba(*tick_color)
-            cr.move_to(px, y)
-            cr.line_to(px, y + 4.0 * direction)
-        cr.stroke()
+            cr.line_to(px, minor_y)
         pos += 8
         idx += 1
+    cr.stroke()
+    cr.set_source_rgba(*major_color)
+    pos = start
+    while pos <= end:
+        px = pos + 0.5
+        cr.move_to(px, y)
+        cr.line_to(px, major_y)
+        pos += 40
+    cr.stroke()
     cr.restore()
 
 
@@ -168,7 +208,8 @@ class DraftingHero(Gtk.Overlay):
         self._art_path: Path | None = None
         self._numeral = "01"
         self._compact = bool(compact)
-        self._summary: dict[str, int] = {}
+        self._summary: dict = {}
+        self._summary_sig: tuple | None = None
         self._live_unsub = None
 
         self._canvas = Gtk.DrawingArea()
@@ -221,7 +262,7 @@ class DraftingHero(Gtk.Overlay):
             live = getattr(omni_ui, "LIVE", None)
             if live is not None and hasattr(live, "connect_summary"):
                 def _on_live_summary(page_key=None, summary=None):
-                    if not self.get_parent():
+                    if not widget_alive(self) or not self.get_parent():
                         return
                     if page_key is None or resolve_route(str(page_key))[0] == self._page_key:
                         if isinstance(summary, dict):
@@ -229,15 +270,15 @@ class DraftingHero(Gtk.Overlay):
                         elif hasattr(live, "summary"):
                             self.set_summary(live.summary(self._page_key))
                 self._live_unsub = live.connect_summary(_on_live_summary)
-        except Exception:
-            pass
+        except (ImportError, AttributeError, RuntimeError) as exc:
+            _LOG.debug("Unable to subscribe DraftingHero to live summary: %s", exc)
 
     def _on_destroy(self, *_args) -> None:
         if callable(self._live_unsub):
             try:
                 self._live_unsub()
-            except Exception:
-                pass
+            except (RuntimeError, ValueError, TypeError) as exc:
+                _LOG.debug("Unable to unsubscribe DraftingHero live summary: %s", exc)
             self._live_unsub = None
 
     def set_compact(self, compact: bool) -> None:
@@ -254,7 +295,7 @@ class DraftingHero(Gtk.Overlay):
         self._art_path = domain_art.hero_for(canonical)
 
         self.eyebrow_label.set_text(f"{g_idx:02d} · " + tr(g_en, g_zh))
-        spec = next((item for item in PAGES if item[0] == canonical), PAGES[0])
+        spec = PAGE_BY_KEY.get(canonical, PAGES[0])
         self.title_label.set_text(tr(spec[1], spec[2]))
         sub_pair = PAGE_SUBTITLES.get(canonical)
         self.subtitle_label.set_text(tr(*sub_pair) if sub_pair else "")
@@ -271,34 +312,48 @@ class DraftingHero(Gtk.Overlay):
         self._canvas.queue_draw()
 
     def set_summary(self, summary: dict | None) -> None:
-        self._summary = dict(summary) if isinstance(summary, dict) else {}
+        if not widget_alive(self):
+            return
+        data = dict(summary) if isinstance(summary, dict) else {}
+        bound = int(data.get("bound", 0) or 0)
+        drift_keys = tuple(str(item) for item in (data.get("drift_keys") or ()))
+        sig = (
+            bound,
+            int(data.get("live", 0) or 0),
+            int(data.get("pref", 0) or 0),
+            int(data.get("runtime", 0) or 0),
+            int(data.get("drift", 0) or 0),
+            int(data.get("reboot", 0) or 0),
+            int(data.get("unknown", 0) or 0),
+            drift_keys,
+        )
+        self._summary = data
+        if sig == self._summary_sig:
+            return
+        self._summary_sig = sig
         for child in self.summary_box.get_children():
             child.destroy()
-        bound = int(self._summary.get("bound", 0) or 0)
         if bound <= 0:
             self.summary_box.hide()
             return
-        chips = [(tr("Bound", "已绑定"), int(self._summary.get("bound", 0) or 0), "bound")]
-        live_cnt = int(self._summary.get("live", 0) or 0)
-        chips.append((tr("Live", "实时"), live_cnt, "live"))
-        for key, label_txt, kind in (
-            ("pref", tr("Saved", "已保存"), "pref"),
-            ("runtime", tr("Runtime", "运行态"), "runtime"),
-            ("drift", tr("Modified", "有差异"), "drift"),
-            ("reboot", tr("Reboot", "需重启"), "reboot"),
-            ("unknown", tr("Unknown", "未知"), "unknown"),
-        ):
-            val = int(self._summary.get(key, 0) or 0)
+        chips = [(tr("Bound", "已绑定"), sig[0], "bound"), (tr("Live", "实时"), sig[1], "live")]
+        for idx, (label_txt, kind) in enumerate((
+            (tr("Saved", "已保存"), "pref"),
+            (tr("Runtime", "运行态"), "runtime"),
+            (tr("Modified", "有差异"), "drift"),
+            (tr("Reboot", "需重启"), "reboot"),
+            (tr("Unknown", "未知"), "unknown"),
+        ), start=2):
+            val = sig[idx]
             if val > 0:
                 chips.append((label_txt, val, kind))
-        drift_keys = self._summary.get("drift_keys") or ()
         for label_txt, val, kind in chips:
             chip = Gtk.Label(label=f"{label_txt} {val}")
             ctx = chip.get_style_context()
             ctx.add_class("hero-chip")
             ctx.add_class(kind)
             if kind == "drift" and drift_keys:
-                chip.set_tooltip_text("\n".join(str(item) for item in drift_keys))
+                chip.set_tooltip_text("\n".join(drift_keys))
             self.summary_box.pack_start(chip, False, False, 0)
         self.summary_box.set_no_show_all(False)
         self.summary_box.show_all()
@@ -320,6 +375,50 @@ class DraftingHero(Gtk.Overlay):
         allocation.height = max(84, h - 22)
         return True
 
+    def _draw_art_region(
+        self, cr: cairo.Context, split_x: int, right_w: int, w: int, h: int, scale: int,
+        scrim: tuple[float, float, float, float], line_c: tuple[float, float, float, float],
+    ) -> None:
+        pb = _load_cover_pixbuf(self._art_path, right_w * scale, h * scale, align_y=0.30)
+        if pb is not None:
+            cr.save()
+            cr.rectangle(split_x, 0, right_w, h)
+            cr.clip()
+            cr.scale(1.0 / scale, 1.0 / scale)
+            Gdk.cairo_set_source_pixbuf(cr, pb, split_x * scale, 0)
+            cr.paint()
+            cr.restore()
+
+            fade_end = split_x + max(48.0, w * 0.14)
+            grad = cairo.LinearGradient(split_x, 0, fade_end, 0)
+            grad.add_color_stop_rgba(0.0, scrim[0], scrim[1], scrim[2], 1.0)
+            grad.add_color_stop_rgba(0.35, scrim[0], scrim[1], scrim[2], 0.62)
+            grad.add_color_stop_rgba(1.0, scrim[0], scrim[1], scrim[2], 0.0)
+            cr.set_source(grad)
+            cr.rectangle(split_x, 0, fade_end - split_x, h)
+            cr.fill()
+
+            bgrad = cairo.LinearGradient(0, h - 22, 0, h)
+            bgrad.add_color_stop_rgba(0.0, scrim[0], scrim[1], scrim[2], 0.0)
+            bgrad.add_color_stop_rgba(1.0, scrim[0], scrim[1], scrim[2], 0.24)
+            cr.set_source(bgrad)
+            cr.rectangle(split_x, h - 22, right_w, 22)
+            cr.fill()
+            return
+        # Missing curated asset fallback: drafting geometry only (never borrow another slot).
+        cr.save()
+        cr.set_source_rgba(*line_c)
+        cr.set_line_width(1.0)
+        for frac in (0.382, 0.618):
+            gx = math.floor(split_x + right_w * frac) + 0.5
+            cr.move_to(gx, 0)
+            cr.line_to(gx, h)
+        gy = math.floor(h * PHI_COMP) + 0.5
+        cr.move_to(split_x, gy)
+        cr.line_to(w, gy)
+        cr.stroke()
+        cr.restore()
+
     def _on_draw(self, widget: Gtk.DrawingArea, cr: cairo.Context) -> bool:
         w = widget.get_allocated_width()
         h = widget.get_allocated_height()
@@ -332,77 +431,28 @@ class DraftingHero(Gtk.Overlay):
         strong_c = _lookup_rgba(widget, "draft_line_strong", (0.93, 0.97, 0.97, 0.26))
         tick_c = _lookup_rgba(widget, "ruler_tick", (0.93, 0.97, 0.97, 0.34))
         ink_c = _lookup_rgba(widget, "md3_on_surface", (0.93, 0.97, 0.97, 1.0))
-        crimson_c = _lookup_rgba(widget, "miku_crimson", _lookup_rgba(widget, "md3_secondary", (1.0, 0.30, 0.59, 1.0)))
 
-        # 1. Flat L0 paper/carbon background
         cr.set_source_rgba(scrim[0], scrim[1], scrim[2], 1.0)
         cr.rectangle(0, 0, w, h)
         cr.fill()
 
         split_x = int(round(w * PHI_COMP))
         right_w = max(1, w - split_x)
+        self._draw_art_region(cr, split_x, right_w, w, h, scale, scrim, line_c)
 
-        # 2. Right 61.8%: cover-scaled domain hero artwork (HiDPI) or pure drafting fallback
-        pb = _load_cover_pixbuf(self._art_path, right_w * scale, h * scale, align_y=0.30)
-        if pb is not None:
-            cr.save()
-            cr.rectangle(split_x, 0, right_w, h)
-            cr.clip()
-            cr.scale(1.0 / scale, 1.0 / scale)
-            Gdk.cairo_set_source_pixbuf(cr, pb, split_x * scale, 0)
-            cr.paint()
-            cr.restore()
-
-            # Smooth scrim fade from x=0.382W (α=1) to x=0.52W (α=0)
-            fade_end = split_x + max(48.0, w * 0.14)
-            grad = cairo.LinearGradient(split_x, 0, fade_end, 0)
-            grad.add_color_stop_rgba(0.0, scrim[0], scrim[1], scrim[2], 1.0)
-            grad.add_color_stop_rgba(0.35, scrim[0], scrim[1], scrim[2], 0.62)
-            grad.add_color_stop_rgba(1.0, scrim[0], scrim[1], scrim[2], 0.0)
-            cr.set_source(grad)
-            cr.rectangle(split_x, 0, fade_end - split_x, h)
-            cr.fill()
-
-            # Gentle right-bottom grounding scrim
-            bgrad = cairo.LinearGradient(0, h - 22, 0, h)
-            bgrad.add_color_stop_rgba(0.0, scrim[0], scrim[1], scrim[2], 0.0)
-            bgrad.add_color_stop_rgba(1.0, scrim[0], scrim[1], scrim[2], 0.24)
-            cr.set_source(bgrad)
-            cr.rectangle(split_x, h - 22, right_w, 22)
-            cr.fill()
-        else:
-            # Missing curated asset fallback: drafting geometry only (never borrow another slot!)
-            cr.save()
-            cr.set_source_rgba(*line_c)
-            cr.set_line_width(1.0)
-            for frac in (0.382, 0.618):
-                gx = math.floor(split_x + right_w * frac) + 0.5
-                cr.move_to(gx, 0)
-                cr.line_to(gx, h)
-            gy = math.floor(h * PHI_COMP) + 0.5
-            cr.move_to(split_x, gy)
-            cr.line_to(w, gy)
-            cr.stroke()
-            cr.restore()
-
-        # 3. Huge ultra-thin 55px index numeral watermark (anchored bottom-right of left column, clear of labels)
+        # Ultra-thin index numeral watermark (bottom-right of left column, clear of labels)
         cr.save()
         layout = PangoCairo.create_layout(cr)
-        font_desc = Pango.FontDescription.from_string("JetBrainsMono Nerd Font ExtraLight 42" if self._compact else "JetBrainsMono Nerd Font ExtraLight 55")
-        layout.set_font_description(font_desc)
+        layout.set_font_description(_FONT_HERO_COMPACT if self._compact else _FONT_HERO_FULL)
         layout.set_text(self._numeral, -1)
         _ink_r, log_r = layout.get_pixel_extents()
-        nx = max(12.0, split_x - log_r.width - 13.0)
-        ny = max(10.0, h - log_r.height - 10.0)
-        cr.move_to(nx, ny)
+        cr.move_to(max(12.0, split_x - log_r.width - 13.0), max(10.0, h - log_r.height - 10.0))
         cr.set_source_rgba(ink_c[0], ink_c[1], ink_c[2], 0.14)
         PangoCairo.show_layout(cr, layout)
         cr.restore()
 
-        # 4. Top drafting ruler ticks
         _draw_ruler_ticks(cr, 0, w, 0.5, tick_c, strong_c, downward=True)
 
-        # 5. Vertical golden-section hairline at x = 0.382·W + neutral drafting node (R2: preserve crimson budget)
         cr.save()
         sx = split_x + 0.5
         cr.set_source_rgba(*strong_c)
@@ -415,12 +465,9 @@ class DraftingHero(Gtk.Overlay):
         cr.fill()
         cr.restore()
 
-        # 6. Golden spiral quarter-arc anchored bottom-left of art region
-        arc_r = min(h * 0.72, right_w * 0.32)
-        _draw_golden_arc(cr, split_x, h - 1.0, arc_r, strong_c)
-
-        # 7. Crop marks on art region corners + bottom 1px hairline
+        _draw_golden_arc(cr, split_x, h - 1.0, min(h * 0.72, right_w * 0.32), strong_c)
         _draw_crop_marks(cr, split_x, 0, right_w, h, tick_c, inset=8.0, length=7.0)
+
         cr.save()
         cr.set_source_rgba(*line_c)
         cr.set_line_width(1.0)
@@ -524,31 +571,21 @@ class TelemetryWaveform(Gtk.DrawingArea):
     def push(self, value: float | None) -> None:
         if value is None:
             return
-        clamped = max(0.0, min(100.0, float(value)))
-        self._points.append(clamped)
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(num):
+            return
+        self._points.append(max(0.0, min(100.0, num)))
         self.queue_draw()
 
-    def _draw(self, widget: Gtk.DrawingArea, cr: cairo.Context) -> bool:
-        w = widget.get_allocated_width()
-        h = widget.get_allocated_height()
-        if w <= 8 or h <= 8:
-            return False
-
-        teal = _lookup_rgba(widget, "miku_teal", _lookup_rgba(widget, "md3_primary",
-                            (*(self._color or (0.224, 0.773, 0.733)), 1.0)))
-        if self._color is not None and not widget.get_style_context().lookup_color("miku_teal")[0]:
-            teal = (*self._color, 1.0)
-        crimson = _lookup_rgba(widget, "miku_crimson", _lookup_rgba(widget, "md3_secondary", (1.0, 0.30, 0.59, 1.0)))
-        line_c = _lookup_rgba(widget, "draft_line", (0.93, 0.97, 0.97, 0.10))
-        tick_c = _lookup_rgba(widget, "ruler_tick", (0.93, 0.97, 0.97, 0.34))
-        muted_c = _lookup_rgba(widget, "md3_on_surface_variant", (0.64, 0.77, 0.79, 1.0))
-
-        pad_top = 4.0
-        pad_bot = 6.0 if h >= 44 else 3.0
-        usable_h = max(1.0, h - pad_top - pad_bot)
-        base_y = h - pad_bot
-
-        # Horizontal golden-ratio hairlines at 0%, 38.2%, 61.8%, 100%
+    def _draw_grid(
+        self, cr: cairo.Context, w: int, base_y: float, usable_h: float,
+        line_c: tuple[float, float, float, float],
+        tick_c: tuple[float, float, float, float],
+        crimson: tuple[float, float, float, float],
+    ) -> None:
         cr.save()
         cr.set_source_rgba(*line_c)
         cr.set_line_width(1.0)
@@ -558,7 +595,6 @@ class TelemetryWaveform(Gtk.DrawingArea):
             cr.line_to(w, gy)
         cr.stroke()
 
-        # Vertical ticks along baseline every 5 samples
         max_pts = self._points.maxlen or 60
         step_x = w / max(1, max_pts - 1)
         cr.set_source_rgba(*tick_c)
@@ -568,7 +604,6 @@ class TelemetryWaveform(Gtk.DrawingArea):
             cr.line_to(tx, base_y + 4.0)
         cr.stroke()
 
-        # Optional dashed limit line (e.g., 90°C)
         if self._limit is not None and 0.0 <= self._limit <= 100.0:
             ly = math.floor(base_y - (self._limit / 100.0) * usable_h) + 0.5
             cr.set_source_rgba(crimson[0], crimson[1], crimson[2], 0.55)
@@ -579,17 +614,40 @@ class TelemetryWaveform(Gtk.DrawingArea):
             cr.set_dash([])
         cr.restore()
 
+    def _draw(self, widget: Gtk.DrawingArea, cr: cairo.Context) -> bool:
+        w = widget.get_allocated_width()
+        h = widget.get_allocated_height()
+        if w <= 8 or h <= 8:
+            return False
+
+        ctx = widget.get_style_context()
+        has_teal, teal_c = ctx.lookup_color("miku_teal")
+        if has_teal:
+            teal = (teal_c.red, teal_c.green, teal_c.blue, teal_c.alpha)
+        elif self._color is not None:
+            teal = (*self._color, 1.0)
+        else:
+            teal = _lookup_rgba(widget, "md3_primary", (0.224, 0.773, 0.733, 1.0))
+        crimson = _lookup_rgba(widget, "miku_crimson", _lookup_rgba(widget, "md3_secondary", (1.0, 0.30, 0.59, 1.0)))
+        line_c = _lookup_rgba(widget, "draft_line", (0.93, 0.97, 0.97, 0.10))
+        tick_c = _lookup_rgba(widget, "ruler_tick", (0.93, 0.97, 0.97, 0.34))
+        muted_c = _lookup_rgba(widget, "md3_on_surface_variant", (0.64, 0.77, 0.79, 1.0))
+
+        pad_top = 4.0
+        pad_bot = 6.0 if h >= 44 else 3.0
+        usable_h = max(1.0, h - pad_top - pad_bot)
+        base_y = h - pad_bot
+        self._draw_grid(cr, w, base_y, usable_h, line_c, tick_c, crimson)
+
         if not self._points:
             return False
 
         values = list(self._points)
         if len(values) == 1:
             values = [values[0], values[0]]
-        n = len(values)
-        step = w / max(1, n - 1)
+        step = w / max(1, len(values) - 1)
         pts = [(i * step, base_y - (val / 100.0) * usable_h) for i, val in enumerate(values)]
 
-        # Area gradient fill (teal α .22 -> 0)
         cr.save()
         cr.move_to(pts[0][0], base_y)
         for x, y in pts:
@@ -603,7 +661,6 @@ class TelemetryWaveform(Gtk.DrawingArea):
         cr.fill()
         cr.restore()
 
-        # Crisp 1.5px teal waveform stroke
         cr.save()
         cr.move_to(pts[0][0], pts[0][1])
         for x, y in pts[1:]:
@@ -613,21 +670,18 @@ class TelemetryWaveform(Gtk.DrawingArea):
         cr.set_line_join(cairo.LINE_JOIN_ROUND)
         cr.stroke()
 
-        # Latest sample: 3px crimson dot
         lx, ly = pts[-1]
         dot_x = min(w - 3.5, max(3.5, lx))
         cr.set_source_rgba(crimson[0], crimson[1], crimson[2], 0.98)
         cr.arc(dot_x, ly, 3.0, 0, 2 * math.pi)
         cr.fill()
 
-        # Mono value annotation in top-right when tall enough
         if h >= 42:
             latest = self._points[-1]
             prefix = f"{self._caption} " if self._caption else ""
-            text_val = f"{prefix}{latest:.0f}{self._unit}"
             layout = PangoCairo.create_layout(cr)
-            layout.set_font_description(Pango.FontDescription.from_string("JetBrainsMono Nerd Font 8.5"))
-            layout.set_text(text_val, -1)
+            layout.set_font_description(_FONT_WAVE_VAL)
+            layout.set_text(f"{prefix}{latest:.0f}{self._unit}", -1)
             _ir, lr = layout.get_pixel_extents()
             cr.move_to(max(2.0, w - lr.width - 4.0), 2.0)
             cr.set_source_rgba(muted_c[0], muted_c[1], muted_c[2], 0.96)
@@ -654,7 +708,16 @@ class PhiGauge(Gtk.DrawingArea):
         self.connect("draw", self._draw)
 
     def set_value(self, value: float | None, display_text: str | None = None) -> None:
-        new_val = None if value is None else max(0.0, float(value))
+        if value is None:
+            new_val = None
+        else:
+            try:
+                num = float(value)
+            except (TypeError, ValueError):
+                return
+            if not math.isfinite(num):
+                return
+            new_val = max(0.0, num)
         new_txt = display_text if display_text is not None else (f"{new_val:.0f}" if new_val is not None else "—")
         if new_val == self._value and new_txt == self._display_text:
             return
@@ -688,16 +751,17 @@ class PhiGauge(Gtk.DrawingArea):
         cr.arc(cx, cy, radius, start_a, start_a + sweep)
         cr.stroke()
 
-        # 2. Ticks every 10% + subtle radial reference tick
+        # 2. Ticks every 10% (batched into one stroke) + subtle radial reference tick
         cr.set_line_width(1.0)
+        cr.set_source_rgba(*tick_c)
         for step in range(11):
             ang = start_a + sweep * (step / 10.0)
             inner = radius - (5.0 if step % 5 == 0 else 3.0)
             outer = radius + 1.5
-            cr.set_source_rgba(*tick_c)
-            cr.move_to(cx + math.cos(ang) * inner, cy + math.sin(ang) * inner)
-            cr.line_to(cx + math.cos(ang) * outer, cy + math.sin(ang) * outer)
-            cr.stroke()
+            cos_a, sin_a = math.cos(ang), math.sin(ang)
+            cr.move_to(cx + cos_a * inner, cy + sin_a * inner)
+            cr.line_to(cx + cos_a * outer, cy + sin_a * outer)
+        cr.stroke()
         # Accent reference tick
         ref_ang = start_a + math.radians(39.0)
         cr.set_source_rgba(crimson[0], crimson[1], crimson[2], 0.55)
@@ -722,7 +786,7 @@ class PhiGauge(Gtk.DrawingArea):
 
         # 4. Center tabular numeral (21px)
         val_layout = PangoCairo.create_layout(cr)
-        val_layout.set_font_description(Pango.FontDescription.from_string("JetBrainsMono Nerd Font 14"))
+        val_layout.set_font_description(_FONT_GAUGE_VAL)
         val_layout.set_text(self._display_text, -1)
         _ir, vlr = val_layout.get_pixel_extents()
         cr.move_to(cx - vlr.width / 2.0, cy - vlr.height / 2.0 - 2.0)
@@ -732,7 +796,7 @@ class PhiGauge(Gtk.DrawingArea):
         # 5. Bottom mono title + unit
         lbl_text = f"{self._title} · {self._unit}" if self._unit else self._title
         lbl_layout = PangoCairo.create_layout(cr)
-        lbl_layout.set_font_description(Pango.FontDescription.from_string("JetBrainsMono Nerd Font Bold 7.8"))
+        lbl_layout.set_font_description(_FONT_GAUGE_LBL)
         lbl_layout.set_text(lbl_text, -1)
         _ir2, llr = lbl_layout.get_pixel_extents()
         cr.move_to(cx - llr.width / 2.0, min(h - llr.height - 1.0, cy + radius * 0.56))

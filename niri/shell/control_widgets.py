@@ -8,19 +8,23 @@ runtime directory and points this process at it.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 import tempfile
 
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, Pango
+from gi.repository import GLib, Gtk, Pango
 
+from _ui_runtime import set_accessible_name
 from i18n import tr
 
+_LOG = logging.getLogger(__name__)
 EXTENSION_NAME = "selandia-symbolic"
 ICON_ASSETS = Path(__file__).resolve().parent.parent / "assets/icons"
 PREPARED = {"base": None, "directory": None}
+_GUIDE_MARK_CACHE: tuple[tuple[str, int], object] | None = None
 
 
 def style(widget, name):
@@ -114,8 +118,14 @@ def prepare_icon_theme(*, runtime=None):
     if settings is None or theme is None:
         return None
     base = active_theme_name()
-    if PREPARED["base"] == base and PREPARED["directory"] is not None:
-        return str(PREPARED["directory"])
+    cached_dir = PREPARED["directory"]
+    if (
+        PREPARED["base"] == base
+        and cached_dir is not None
+        and Path(cached_dir).is_dir()
+        and (runtime is None or Path(cached_dir) == extension_root(runtime))
+    ):
+        return str(cached_dir)
     if not any(ICON_ASSETS.glob("*-symbolic.svg")):
         return None
     directory = build_extension(base, runtime)
@@ -137,7 +147,7 @@ def icon(name, size=20):
 def icon_button(name, tooltip, callback, css, title=None):
     button = style(Gtk.Button(), css)
     button.set_tooltip_text(tooltip)
-    button.get_accessible().set_name(tooltip)
+    set_accessible_name(button, tooltip)
     row = Gtk.Box(spacing=6)
     row.set_halign(Gtk.Align.CENTER)
     button.add(row)
@@ -256,8 +266,8 @@ def _guide_state_path() -> Path:
 
 def _guide_dismissed(page_key: str) -> bool:
     try:
-        data = json.loads(_guide_state_path().read_text())
-        return bool(data.get(page_key, False))
+        data = json.loads(_guide_state_path().read_text(encoding="utf-8"))
+        return isinstance(data, dict) and bool(data.get(page_key, False))
     except (OSError, ValueError, TypeError):
         return False
 
@@ -265,14 +275,47 @@ def _guide_dismissed(page_key: str) -> bool:
 def _set_guide_dismissed(page_key: str) -> None:
     path = _guide_state_path()
     try:
-        data = json.loads(path.read_text()) if path.is_file() else {}
-        if not isinstance(data, dict):
-            data = {}
+        data: dict[str, bool] = {}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except (ValueError, TypeError):
+                data = {}
         data[page_key] = True
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, indent=2) + "\n")
-    except OSError:
-        pass
+        fd, tmp = tempfile.mkstemp(prefix=".guides.", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2, sort_keys=True)
+                fh.write("\n")
+            os.replace(tmp, path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+    except OSError as exc:
+        _LOG.debug("Unable to persist guide banner state for %s: %s", page_key, exc)
+
+
+def _load_guide_mark_pixbuf():
+    global _GUIDE_MARK_CACHE
+    try:
+        import domain_art
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import GdkPixbuf
+        mark_file = domain_art.vector("miku-01-mark.svg")
+        if not mark_file.is_file():
+            return None
+        key = (str(mark_file), mark_file.stat().st_mtime_ns)
+        if _GUIDE_MARK_CACHE is not None and _GUIDE_MARK_CACHE[0] == key:
+            return _GUIDE_MARK_CACHE[1]
+        pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(mark_file), 36, 18, True)
+        _GUIDE_MARK_CACHE = (key, pix)
+        return pix
+    except (ImportError, GLib.Error, OSError, ValueError) as exc:
+        _LOG.debug("Unable to load guide banner mark: %s", exc)
+        return None
 
 
 def nyx_guide_banner(page_key: str, message: str, *, skin: str | None = None,
@@ -280,19 +323,12 @@ def nyx_guide_banner(page_key: str, message: str, *, skin: str | None = None,
     """Compact dismissible guide banner using ``miku-01-mark.svg``."""
     banner = style(Gtk.Box(spacing=10), "nyx-guide-banner")
     banner.set_valign(Gtk.Align.START)
-    try:
-        import domain_art
-        gi.require_version("GdkPixbuf", "2.0")
-        from gi.repository import GdkPixbuf
-        mark_file = domain_art.vector("miku-01-mark.svg")
-        if mark_file.is_file():
-            pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(mark_file), 36, 18, True)
-            frame = style(Gtk.Box(), "nyx-guide-mark")
-            frame.set_valign(Gtk.Align.CENTER)
-            pack(frame, Gtk.Image.new_from_pixbuf(pix))
-            pack(banner, frame)
-    except Exception:
-        pass
+    pix = _load_guide_mark_pixbuf()
+    if pix is not None:
+        frame = style(Gtk.Box(), "nyx-guide-mark")
+        frame.set_valign(Gtk.Align.CENTER)
+        pack(frame, Gtk.Image.new_from_pixbuf(pix))
+        pack(banner, frame)
     msg = pack(banner, wrap_label(message, "nyx-guide-text"), True)
     msg.set_valign(Gtk.Align.CENTER)
     if action_label and callable(action_cb):
