@@ -717,7 +717,7 @@ def move_sink_input(stream_id, sink_name_or_id=None, *, stream: dict | None = No
     index = _stream_index(stream_id)
     target = _resolve_target_device("sink", sink_name_or_id)
     _verify_stream_identity("sink-input", index, stream)
-    _run("move-sink-input", "--", str(index), target)
+    _run("--", "move-sink-input", str(index), target)
     return target
 
 
@@ -726,7 +726,7 @@ def move_source_output(stream_id, source_name_or_id=None, *, stream: dict | None
     index = _stream_index(stream_id)
     target = _resolve_target_device("source", source_name_or_id)
     _verify_stream_identity("source-output", index, stream)
-    _run("move-source-output", "--", str(index), target)
+    _run("--", "move-source-output", str(index), target)
     return target
 
 
