@@ -149,7 +149,10 @@ class CommentsPanel(Gtk.Box):
         scroll = pack(self, Gtk.ScrolledWindow(), True)
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scroll.set_shadow_type(Gtk.ShadowType.NONE)
-        scroll.set_min_content_height(180)
+        scroll.set_propagate_natural_width(False)
+        scroll.set_propagate_natural_height(False)
+        scroll.set_min_content_height(80)
+        scroll.set_vexpand(True)
         scroll.add(self.list_box)
 
         self.more_btn = pack(self, button(tr("Load more comments", "加载更多评论"), self.load_more))
@@ -350,20 +353,38 @@ class WorkshopBrowser:
     def _build_discover_view(self) -> Gtk.Widget:
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         bar = pack(root, Gtk.Box(spacing=8))
-        pack(bar, text(tr("DISCOVER · STEAM WORKSHOP SPOTLIGHT", "发现 · Steam 创意工坊精选"), "section-title"), True)
+        title_lbl = pack(bar, text(tr("DISCOVER · STEAM WORKSHOP SPOTLIGHT", "发现 · Steam 创意工坊精选"), "section-title"), True)
+        title_lbl.set_line_wrap(False)
+        title_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         self.discover_status = pack(bar, text("", "hint"))
-        ref = pack(bar, button(tr("Refresh Discover", "刷新发现页"), lambda: self.load_discover(force=True)))
+        self.discover_status.set_line_wrap(False)
+        self.discover_status.set_ellipsize(Pango.EllipsizeMode.END)
+        self.discover_steam_slot = pack(bar, Gtk.Box(spacing=4))
+        ref = pack(bar, button(tr("Refresh", "刷新"), lambda: self.load_discover(force=True)))
         style(ref, "small-button")
 
-        self.discover_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self.discover_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         sc = pack(root, Gtk.ScrolledWindow(), True)
         sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         sc.set_shadow_type(Gtk.ShadowType.NONE)
+        sc.set_propagate_natural_width(False)
+        sc.set_propagate_natural_height(False)
+        sc.set_min_content_height(96)
+        sc.set_vexpand(True)
         sc.add(self.discover_box)
         return root
 
     def _build_workshop_view(self) -> Gtk.Widget:
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+
+        # Steam account strip (moved out of Installed top bar into Workshop where it belongs)
+        acc_bar = pack(root, Gtk.Box(spacing=8))
+        style(acc_bar, "wp-ws-account-bar")
+        pack(acc_bar, text(tr("STEAM WORKSHOP", "Steam 创意工坊"), "section-title"))
+        self.ws_status = pack(acc_bar, text(tr("Sign in to subscribe and comment", "登录 Steam 可解锁完整分级、订阅与评论"), "hint"), True)
+        self.ws_status.set_halign(Gtk.Align.START)
+        self.ws_status.set_ellipsize(Pango.EllipsizeMode.END)
+        self.ws_steam_slot = pack(acc_bar, Gtk.Box(spacing=4))
 
         # Row 1: Search + Sort + Period
         row1 = pack(root, Gtk.Box(spacing=6))
@@ -408,39 +429,42 @@ class WorkshopBrowser:
 
         self.ws_rating = pack(row2, Gtk.ComboBoxText())
         for key, title in (
-            ("Everyone", tr("Everyone", "Everyone · 全年龄")),
-            ("Questionable", tr("Questionable (PG-13)", "Questionable · 青少年")),
-            ("Mature", tr("Mature (18+)", "Mature · 成人")),
+            ("Everyone", tr("Everyone", "全年龄")),
+            ("Questionable", tr("Questionable (PG-13)", "敏感 / 青少年")),
+            ("Mature", tr("Mature (18+)", "成人 (18+)")),
             ("all", tr("All Ratings", "全部分级")),
         ):
             self.ws_rating.append(key, title)
         self.ws_rating.set_active_id("all" if self._include_mature() else "Everyone")
         self.ws_rating.connect("changed", lambda *_: self.load_workshop(page=1) if self.workshop_loaded else None)
 
-        self.ws_status = pack(row2, text("", "hint"), True)
-        self.ws_status.set_halign(Gtk.Align.END)
-
         # Grid area
         self.ws_flow = Gtk.FlowBox()
         style(self.ws_flow, "wallpaper-grid")
         self.ws_flow.set_selection_mode(Gtk.SelectionMode.NONE)
         self.ws_flow.set_min_children_per_line(2)
-        self.ws_flow.set_max_children_per_line(5)
-        self.ws_flow.set_column_spacing(10)
-        self.ws_flow.set_row_spacing(10)
+        self.ws_flow.set_max_children_per_line(6)
+        self.ws_flow.set_column_spacing(8)
+        self.ws_flow.set_row_spacing(8)
         self.ws_flow.set_homogeneous(True)
 
         sc = pack(root, Gtk.ScrolledWindow(), True)
         sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         sc.set_shadow_type(Gtk.ShadowType.NONE)
+        sc.set_propagate_natural_width(False)
+        sc.set_propagate_natural_height(False)
+        sc.set_min_content_height(96)
+        sc.set_vexpand(True)
         sc.add(self.ws_flow)
 
         # Pagination footer
         pager = pack(root, Gtk.Box(spacing=8))
-        self.ws_prev = pack(pager, button(tr("◀ Previous page", "◀ 上一页"), lambda: self.load_workshop(page=max(1, self.page - 1))))
+        self.ws_prev = pack(pager, button(tr("◀ Previous", "◀ 上一页"), lambda: self.load_workshop(page=max(1, self.page - 1))))
+        style(self.ws_prev, "small-button")
         self.ws_page_lbl = pack(pager, text(tr("Page 1", "第 1 页"), "hint"), True)
         self.ws_page_lbl.set_halign(Gtk.Align.CENTER)
-        self.ws_next = pack(pager, button(tr("Next page ▶", "下一页 ▶"), lambda: self.load_workshop(page=self.page + 1)))
+        self.ws_next = pack(pager, button(tr("Next ▶", "下一页 ▶"), lambda: self.load_workshop(page=self.page + 1)))
+        style(self.ws_next, "small-button")
         return root
 
     def _prune_card_registry(self) -> None:
@@ -509,7 +533,9 @@ class WorkshopBrowser:
                 hscroll = pack(sec, Gtk.ScrolledWindow())
                 hscroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
                 hscroll.set_shadow_type(Gtk.ShadowType.NONE)
-                hscroll.set_min_content_height(CARD_H + 58)
+                hscroll.set_propagate_natural_width(False)
+                hscroll.set_propagate_natural_height(False)
+                hscroll.set_min_content_height(CARD_H + 54)
                 hscroll.add(row)
             self.discover_box.show_all()
             self.discover_status.set_text(tr(f"{total} spotlight wallpapers loaded", f"已加载 {total} 张精选壁纸"))
