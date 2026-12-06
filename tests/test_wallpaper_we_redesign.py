@@ -392,6 +392,26 @@ class WallpaperEngineRedesignTests(unittest.TestCase):
             ctrl.settings_view.set_tab(stab)
             self.assertEqual(ctrl.settings_view.stack.get_visible_child_name(), stab)
 
+    def test_sync_panel_work_during_init_does_not_raise(self):
+        class _SyncHost(_QueueHost):
+            def work(self, fn, done=None, fail=None, commit: bool = False):
+                try:
+                    res = fn()
+                except Exception as exc:
+                    if fail:
+                        fail(exc)
+                    return
+                if done:
+                    done(res)
+
+        host = _SyncHost()
+        with patch.object(wallpaper_settings_ui.shutil, "which", return_value=None), \
+             patch.object(wallpaper_settings_ui.sw, "local_workshop_state", return_value={"installed": {}, "total_size": 0}):
+            ctrl = wc.WallpaperControls(host)
+        self.addCleanup(host.destroy)
+        self.addCleanup(ctrl.cleanup)
+        self.assertIsNotNone(ctrl.target_monitor_lbl)
+
     def test_overlays_css_under_limit_and_valid_on_gtk3_and_gtk4(self):
         overlays = SHELL / "css/overlays.css"
         self.assertLessEqual(len(overlays.read_text(encoding="utf-8").splitlines()), 380)
