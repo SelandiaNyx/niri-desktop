@@ -25,50 +25,50 @@ blinking = "On"
 draw_bold_text_with_bright_colors = false
 transparent_background_colors = false
 [colors.primary]
-background = "#101316"
-foreground = "#f4f5f6"
+background = "#141212"
+foreground = "#f5f4f4"
 [colors.cursor]
-cursor = "#b5c7d9"
-text = "#101316"
+cursor = "#cec0c0"
+text = "#141212"
 [colors.vi_mode_cursor]
-cursor = "#beccda"
-text = "#101316"
+cursor = "#d1c7c7"
+text = "#141212"
 [colors.selection]
-background = "#4c545d"
-text = "#f4f5f6"
+background = "#585151"
+text = "#f5f4f4"
 [colors.search.matches]
-foreground = "#f4f5f6"
-background = "#4e545b"
+foreground = "#f5f4f4"
+background = "#565252"
 [colors.search.focused_match]
 foreground = "#061617"
-background = "#b5c7d9"
+background = "#cec0c0"
 [colors.hints.start]
 foreground = "#061617"
-background = "#b5c7d9"
+background = "#cec0c0"
 [colors.hints.end]
-foreground = "#f4f5f6"
-background = "#30353a"
+foreground = "#f5f4f4"
+background = "#373434"
 [colors.line_indicator]
-foreground = "#d2d7da"
-background = "#262b30"
+foreground = "#d9d6d6"
+background = "#2d2a2a"
 [colors.footer_bar]
-foreground = "#d2d7da"
-background = "#262b30"
+foreground = "#d9d6d6"
+background = "#2d2a2a"
 [colors.normal]
-black = "#262b30"
+black = "#2d2a2a"
 red = "#ff6f8e"
 green = "#4adeb2"
 yellow = "#ffd166"
-blue = "#b5c7d9"
+blue = "#94aedb"
 magenta = "#db94c3"
 cyan = "#94dbd9"
-white = "#f4f5f6"
+white = "#f5f4f4"
 [colors.bright]
-black = "#798084"
+black = "#817e7e"
 red = "#fd9fb3"
 green = "#6de9c4"
 yellow = "#fcde97"
-blue = "#d2deea"
+blue = "#b4c7e9"
 magenta = "#e9b4d7"
 cyan = "#b4e9e7"
 white = "#ffffff"
