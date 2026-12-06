@@ -327,6 +327,42 @@ class NiriComplianceTests(unittest.TestCase):
                                  capture_output=True, text=True, timeout=6)
             self.assertEqual(res.returncode, 0, f"{cfg}: {res.stderr}")
 
+    def test_native_dbus_replacements_and_wlr_portal_consistency(self):
+        # Media binds use native D-Bus via scripts/desktop media, zero playerctl dependency
+        media_binds = (NIRI / "conf/binds/media-system.kdl").read_text(encoding="utf-8")
+        self.assertNotIn("playerctl", media_binds)
+        self.assertIn(r'scripts/desktop\" media play-pause', media_binds)
+        self.assertIn(r'scripts/desktop\" media next', media_binds)
+        self.assertIn(r'scripts/desktop\" media stop', media_binds)
+
+        by_key = {row["keys"]: row for row in shortcuts.load_shortcuts()}
+        self.assertEqual(by_key["Super+Shift+P"]["category"], ("Media", "媒体"))
+        self.assertEqual(by_key["Super+Shift+P"]["description"], ("Play or pause", "播放或暂停"))
+        self.assertEqual(by_key["Super+Shift+N"]["description"], ("Next track", "下一曲"))
+        self.assertEqual(by_key["XF86AudioStop"]["description"], ("Stop playback", "停止播放"))
+
+        # packages.txt and check.sh drop playerctl, bluez-utils, brightnessctl, xdg-desktop-portal-gnome
+        pkg_lines = {ln.split("#", 1)[0].strip() for ln in (ROOT / "packages.txt").read_text(encoding="utf-8").splitlines()}
+        self.assertIn("xdg-desktop-portal-wlr", pkg_lines)
+        self.assertIn("xdg-desktop-portal-gtk", pkg_lines)
+        self.assertIn("bluez", pkg_lines)
+        for removed in ("playerctl", "bluez-utils", "brightnessctl", "xdg-desktop-portal-gnome", "nautilus"):
+            self.assertNotIn(removed, pkg_lines)
+
+        check_text = (ROOT / "check.sh").read_text(encoding="utf-8")
+        self.assertIn("xdg-desktop-portal-wlr", check_text)
+        for removed in ("xdg-desktop-portal-gnome", "playerctl", "bluetoothctl", "brightnessctl"):
+            self.assertNotIn(removed, check_text)
+
+        # WLR portal config is managed by deploy.py and matches niri-portals.conf
+        self.assertIn("xdg-desktop-portal-wlr/config", deploy.MANAGED_PATHS)
+        self.assertIn("portals/xdg-desktop-portal-wlr.conf", deploy.REQUIRED_SOURCES)
+        self.assertIn("xdg-desktop-portal-wlr/config", deploy.desired())
+        portal_conf = (ROOT / "portals/niri-portals.conf").read_text(encoding="utf-8")
+        self.assertIn("default=gtk;", portal_conf)
+        self.assertIn("org.freedesktop.impl.portal.ScreenCast=wlr;", portal_conf)
+        self.assertNotIn("gnome;", portal_conf)
+
 
 if __name__ == "__main__":
     unittest.main()

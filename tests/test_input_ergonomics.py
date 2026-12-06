@@ -50,9 +50,10 @@ class BarMouseErgonomicsTests(unittest.TestCase):
         self.assertIn("swaync-client --skip-wait -d", right)
         self.assertIn(" power", right)
         self.assertIn(" shortcuts", right)
-        # Dynamic Island: media right-click play/pause, middle-click next, wheel volume; clock right-click DND
+        # Dynamic Island: media right-click play/pause, middle-click next (native MPRIS), wheel volume; clock right-click DND
         self.assertIn("media-quick", center)
-        self.assertIn("playerctl next", center)
+        self.assertIn("media-next", center)
+        self.assertNotIn("playerctl", rendered)
         self.assertIn("volume-step {}", center)
         self.assertIn("swaync-client --skip-wait -d", center)
 

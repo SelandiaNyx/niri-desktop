@@ -14,16 +14,23 @@ Guarantees:
 from __future__ import annotations
 
 import datetime
+import inspect
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
-import tempfile
 
 from i18n import tr
+import io_utils
+
+_LOG = logging.getLogger(__name__)
+_SNAP_ID_RE = re.compile(r"^[0-9]{8}-[0-9]{6}(?:-[0-9]+)?$")
+_STORED_NAME_RE = re.compile(r"^[A-Za-z0-9_]+\.bak$")
 
 BASE = Path(__file__).resolve().parent.parent
 MAX_SNAPSHOTS = 15
@@ -39,27 +46,23 @@ DEFAULT_SWAYNC_TIMEOUT = 6
 
 
 def _state_dir() -> Path:
-    return Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "selandia-niri"
+    return io_utils.xdg_state_home() / "selandia-niri"
 
 
 def _xdg_config() -> Path:
-    return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    return io_utils.xdg_config_home()
 
 
 def snapshots_dir() -> Path:
     return _state_dir() / "recovery-snapshots"
 
 
-def _atomic_write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+def _defaults_lock():
+    return io_utils.reentrant_file_lock(_state_dir() / "factory-defaults.lock")
+
+
+def _atomic_write(path: Path, text: str, *, mode: int | None = None) -> None:
+    io_utils.atomic_write_text(path, text, mode=mode, default_mode=0o644, fsync_dir=True, reject_symlink=True)
 
 
 def _tracked_files(base: Path, *, include_displays: bool = False) -> list[tuple[str, Path]]:
@@ -92,63 +95,89 @@ def create_snapshot(*, base: Path | None = None, reason: str = "before-defaults"
                     include_displays: bool = False) -> dict:
     """Capture a complete rollback snapshot of all user desktop settings & KDL files."""
     root = BASE if base is None else Path(base)
-    snap_root = snapshots_dir()
-    snap_root.mkdir(parents=True, exist_ok=True)
-    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    snap_id = ts
-    suffix = 1
-    while (snap_root / snap_id).exists():
-        snap_id = f"{ts}-{suffix}"
-        suffix += 1
-    target = snap_root / snap_id
-    files_dir = target / "files"
-    files_dir.mkdir(parents=True, exist_ok=True)
+    with _defaults_lock():
+        snap_root = snapshots_dir()
+        if snap_root.is_symlink():
+            raise OSError(f"Refusing symlinked snapshots directory: {snap_root}")
+        snap_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(snap_root, 0o700)
+        except OSError:
+            pass
+        ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        suffix = 0
+        while True:
+            snap_id = ts if suffix == 0 else f"{ts}-{suffix}"
+            target = snap_root / snap_id
+            try:
+                target.mkdir(mode=0o700, exist_ok=False)
+                break
+            except FileExistsError:
+                suffix += 1
+        files_dir = target / "files"
+        files_dir.mkdir(mode=0o700, exist_ok=False)
 
-    entries: list[dict] = []
-    for key, src in _tracked_files(root, include_displays=include_displays):
-        exists = src.is_file()
-        stored_name = f"{key}.bak"
-        if exists:
-            shutil.copy2(src, files_dir / stored_name)
-        entries.append({
-            "key": key,
-            "path": str(src),
-            "existed": exists,
-            "stored": stored_name if exists else "",
-        })
+        entries: list[dict] = []
+        for key, src in _tracked_files(root, include_displays=include_displays):
+            exists = not src.is_symlink() and src.is_file()
+            stored_name = f"{key}.bak"
+            orig_mode = None
+            if exists:
+                orig_mode = stat.S_IMODE(src.lstat().st_mode)
+                io_utils.atomic_write_bytes(
+                    files_dir / stored_name,
+                    src.read_bytes(),
+                    mode=0o600,
+                    fsync_dir=False,
+                )
+            entries.append({
+                "key": key,
+                "path": str(src),
+                "existed": exists,
+                "stored": stored_name if exists else "",
+                "mode": orig_mode,
+            })
 
-    manifest = {
-        "id": snap_id,
-        "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
-        "reason": reason,
-        "include_displays": include_displays,
-        "entries": entries,
-    }
-    _atomic_write(target / "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
-    _prune_old_snapshots(snap_root)
-    return manifest
+        manifest = {
+            "id": snap_id,
+            "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "reason": reason,
+            "include_displays": include_displays,
+            "entries": entries,
+        }
+        _atomic_write(target / "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+        _prune_old_snapshots(snap_root)
+        return manifest
 
 
 def _prune_old_snapshots(snap_root: Path) -> None:
-    dirs = sorted((p for p in snap_root.iterdir() if p.is_dir() and (p / "manifest.json").is_file()),
-                  key=lambda p: p.name)
+    dirs = sorted(
+        (p for p in snap_root.iterdir()
+         if not p.is_symlink() and p.is_dir() and _SNAP_ID_RE.fullmatch(p.name) and (p / "manifest.json").is_file()),
+        key=lambda p: p.name,
+    )
     for old in dirs[:-MAX_SNAPSHOTS]:
         shutil.rmtree(old, ignore_errors=True)
 
 
 def list_snapshots() -> list[dict]:
-    """List saved recovery snapshots newest-first."""
+    """List saved recovery snapshots newest-first (ID strictly bound to folder name)."""
     snap_root = snapshots_dir()
-    if not snap_root.is_dir():
+    if snap_root.is_symlink() or not snap_root.is_dir():
         return []
     out: list[dict] = []
-    for folder in sorted((p for p in snap_root.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True):
+    for folder in sorted((p for p in snap_root.iterdir() if not p.is_symlink() and p.is_dir()),
+                         key=lambda p: p.name, reverse=True):
+        if not _SNAP_ID_RE.fullmatch(folder.name):
+            continue
         mf = folder / "manifest.json"
-        if not mf.is_file():
+        if mf.is_symlink() or not mf.is_file():
             continue
         try:
             data = json.loads(mf.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("id"):
+            if isinstance(data, dict) and isinstance(data.get("entries"), list):
+                # Never trust manifest-internal id to traverse outside folder.
+                data["id"] = folder.name
                 out.append(data)
         except (OSError, ValueError):
             continue
@@ -176,74 +205,113 @@ def _reset_live_pipewire_metadata() -> None:
         )
 
 
-def _reload_live_desktop(base: Path) -> None:
+def _reload_live_desktop(base: Path) -> list[str]:
+    warnings: list[str] = []
     if os.environ.get("SELANDIA_SKIP_LIVE_RELOAD") == "1":
-        return
+        return warnings
     if os.environ.get("NIRI_SOCKET") and shutil.which("niri"):
-        subprocess.run(["niri", "msg", "action", "load-config-file"],
-                       capture_output=True, text=True, timeout=5, check=False)
+        try:
+            subprocess.run(["niri", "msg", "action", "load-config-file"],
+                           capture_output=True, text=True, timeout=5, check=False)
+        except (OSError, subprocess.SubprocessError) as err:
+            warnings.append(f"niri reload: {err}")
     if shutil.which("swaync-client"):
-        subprocess.run(["swaync-client", "--skip-wait", "-R"], capture_output=True, text=True, timeout=3, check=False)
+        try:
+            subprocess.run(["swaync-client", "--skip-wait", "-R"], capture_output=True, text=True, timeout=3, check=False)
+        except (OSError, subprocess.SubprocessError) as err:
+            warnings.append(f"swaync reload: {err}")
     try:
         import reload_components
         reload_components.reload_components(full=False, base=base)
-    except Exception:
-        pass
+    except (OSError, RuntimeError, subprocess.SubprocessError) as err:
+        _LOG.debug("reload_components warning during defaults reload: %s", err)
+        warnings.append(f"components reload: {err}")
     pw_conf = _xdg_config() / "pipewire/pipewire.conf.d/90-selandia-audio.conf"
     if not pw_conf.is_file():
-        _reset_live_pipewire_metadata()
+        try:
+            _reset_live_pipewire_metadata()
+        except (OSError, subprocess.SubprocessError) as err:
+            warnings.append(f"pipewire reset: {err}")
     try:
         import config_files_backend as cfg_be
         cfg_be.reload_config("desk.pipewire", base=base)
         cfg_be.reload_config("desk.proxy", base=base)
-    except Exception:
-        pass
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
+        _LOG.debug("config reload warning during defaults reload: %s", err)
+        warnings.append(f"config reload: {err}")
     try:
         import island
         import performance_backend
         island.send("reload-prefs")
         island.send("perf", **performance_backend.bar_payload())
-    except Exception:
-        pass
+    except (OSError, ValueError, RuntimeError) as err:
+        _LOG.debug("island reload notify warning: %s", err)
+        warnings.append(f"island notify: {err}")
+    return warnings
 
 
 def restore_snapshot(snapshot_id: str | None = None, *, base: Path | None = None, reload_live: bool = True) -> dict:
     """Restore files from a previously saved recovery snapshot (default: latest)."""
     root = BASE if base is None else Path(base)
-    snaps = list_snapshots()
-    if not snaps:
-        raise RuntimeError(tr("No recovery snapshot available to restore", "没有可还原的恢复快照"))
-    chosen = snaps[0] if not snapshot_id else next((s for s in snaps if s["id"] == snapshot_id), None)
-    if chosen is None:
-        raise ValueError(tr(f"Snapshot not found: {snapshot_id}", f"未找到恢复快照：{snapshot_id}"))
+    if snapshot_id is not None and not _SNAP_ID_RE.fullmatch(str(snapshot_id)):
+        raise ValueError(tr(f"Invalid snapshot id: {snapshot_id}", f"无效的恢复快照编号：{snapshot_id}"))
+    allowed_targets = dict(_tracked_files(root, include_displays=True))
+    warnings: list[str] = []
+    with _defaults_lock():
+        snaps = list_snapshots()
+        if not snaps:
+            raise RuntimeError(tr("No recovery snapshot available to restore", "没有可还原的恢复快照"))
+        chosen = snaps[0] if not snapshot_id else next((s for s in snaps if s["id"] == snapshot_id), None)
+        if chosen is None:
+            raise ValueError(tr(f"Snapshot not found: {snapshot_id}", f"未找到恢复快照：{snapshot_id}"))
 
-    files_dir = snapshots_dir() / chosen["id"] / "files"
-    restored = 0
-    for entry in chosen.get("entries", []):
-        dst = Path(entry["path"])
-        if entry.get("existed") and entry.get("stored"):
-            src = files_dir / entry["stored"]
-            if src.is_file():
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-                restored += 1
-        else:
-            dst.unlink(missing_ok=True)
+        files_dir = snapshots_dir() / chosen["id"] / "files"
+        if files_dir.is_symlink() or not files_dir.is_dir():
+            raise OSError(tr("Snapshot files directory is missing or untrusted", "恢复快照文件目录缺失或不可信"))
+        files_dir_real = files_dir.resolve()
+        restored = 0
+        for entry in chosen.get("entries", []):
+            if not isinstance(entry, dict):
+                raise ValueError(tr("Malformed snapshot manifest entry", "恢复快照清单条目格式无效"))
+            key = entry.get("key")
+            if not isinstance(key, str) or key not in allowed_targets:
+                raise ValueError(tr(f"Untrusted snapshot target key: {key!r}", f"恢复快照包含不受信任的目标键：{key!r}"))
+            # Bind destination strictly to allow-listed tracked path; never trust raw entry["path"].
+            dst = allowed_targets[key]
+            io_utils.ensure_regular_or_absent(dst, label="restore target")
+            if entry.get("existed") and entry.get("stored"):
+                stored = entry["stored"]
+                if not isinstance(stored, str) or not _STORED_NAME_RE.fullmatch(stored):
+                    raise ValueError(tr(f"Untrusted snapshot stored filename: {stored!r}", f"恢复快照包含非法备份文件名：{stored!r}"))
+                src = files_dir / stored
+                if src.is_symlink() or not src.resolve().is_relative_to(files_dir_real):
+                    raise OSError(tr("Snapshot source escapes snapshot directory", "快照源文件越界"))
+                if src.is_file():
+                    raw_mode = entry.get("mode")
+                    target_mode = (raw_mode & 0o666) if type(raw_mode) is int and 0 < raw_mode <= 0o777 else (
+                        0o600 if key in ("proxy_env",) or key.startswith("state_") else 0o644
+                    )
+                    io_utils.atomic_write_bytes(dst, src.read_bytes(), mode=target_mode, fsync_dir=True, reject_symlink=True)
+                    restored += 1
+            else:
+                if not dst.is_symlink():
+                    dst.unlink(missing_ok=True)
 
-    # Clear in-memory caches so newly restored JSON is read immediately.
-    try:
-        import frontend_state
-        frontend_state.clear_cache()
-    except Exception:
-        pass
+        # Clear in-memory caches so newly restored JSON is read immediately.
+        try:
+            import frontend_state
+            frontend_state.clear_cache()
+        except (ImportError, OSError) as err:
+            warnings.append(f"cache clear: {err}")
 
     if reload_live:
-        _reload_live_desktop(root)
+        warnings.extend(_reload_live_desktop(root))
 
     return {
         "ok": True,
         "snapshot_id": chosen["id"],
         "restored_files": restored,
+        "warnings": warnings,
         "message": tr(f"Restored recovery snapshot {chosen['id']} ({restored} files)",
                       f"已还原恢复快照 {chosen['id']}（共 {restored} 份配置）"),
     }
@@ -286,116 +354,144 @@ def load_defaults(*, modules: tuple[str, ...] | list[str] | None = None,
     if not selected:
         raise ValueError(tr("No valid modules selected for default restore", "未选择有效的默认配置模块"))
 
-    snap = create_snapshot(base=root, reason="one-click-defaults:" + ",".join(selected),
-                           include_displays=include_displays)
+    warnings: list[str] = []
     applied: list[str] = []
+    with _defaults_lock():
+        snap = create_snapshot(base=root, reason="one-click-defaults:" + ",".join(selected),
+                               include_displays=include_displays)
+        rolled_back = False
+        try:
+            if "frontend" in selected:
+                import capability_registry
+                import frontend_state
+                frontend_state.clear_cache()
+                for key, default_val in capability_registry.DEFAULTS.items():
+                    frontend_state.set_value(key, default_val)
+                # Clear user session proxy/PipeWire/over-amplification overrides & reset SwayNC toast timeout
+                (_xdg_config() / "environment.d/95-selandia-proxy.conf").unlink(missing_ok=True)
+                (_xdg_config() / "pipewire/pipewire.conf.d/90-selandia-audio.conf").unlink(missing_ok=True)
+                (_xdg_config() / "pipewire/pipewire-pulse.conf.d/90-selandia-pulse.conf").unlink(missing_ok=True)
+                (_state_dir() / "audio_overamp.json").unlink(missing_ok=True)
+                swaync_cfg = root / "swaync/config.json"
+                if swaync_cfg.is_file():
+                    try:
+                        data = json.loads(swaync_cfg.read_text(encoding="utf-8"))
+                        if isinstance(data, dict):
+                            data["timeout"] = DEFAULT_SWAYNC_TIMEOUT
+                            data["timeout-low"] = max(2, DEFAULT_SWAYNC_TIMEOUT - 2)
+                            _atomic_write(swaync_cfg, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+                        else:
+                            warnings.append("swaync/config.json: expected JSON object")
+                    except (OSError, ValueError) as err:
+                        warnings.append(f"swaync/config.json: {err}")
+                applied.append("frontend")
 
-    try:
-        if "frontend" in selected:
-            import capability_registry
-            import frontend_state
-            frontend_state.clear_cache()
-            for key, default_val in capability_registry.DEFAULTS.items():
-                frontend_state.set_value(key, default_val)
-            # Clear user session proxy/PipeWire/over-amplification overrides & reset SwayNC toast timeout
-            (_xdg_config() / "environment.d/95-selandia-proxy.conf").unlink(missing_ok=True)
-            (_xdg_config() / "pipewire/pipewire.conf.d/90-selandia-audio.conf").unlink(missing_ok=True)
-            (_xdg_config() / "pipewire/pipewire-pulse.conf.d/90-selandia-pulse.conf").unlink(missing_ok=True)
-            (_state_dir() / "audio_overamp.json").unlink(missing_ok=True)
-            swaync_cfg = root / "swaync/config.json"
-            if swaync_cfg.is_file():
-                try:
-                    data = json.loads(swaync_cfg.read_text(encoding="utf-8"))
-                    data["timeout"] = DEFAULT_SWAYNC_TIMEOUT
-                    data["timeout-low"] = max(2, DEFAULT_SWAYNC_TIMEOUT - 2)
-                    _atomic_write(swaync_cfg, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-                except (OSError, ValueError):
-                    pass
-            applied.append("frontend")
+            if "performance" in selected:
+                import performance_backend
+                performance_backend.set_auto_policy(
+                    auto_dynamic=True,
+                    work_mode="balanced",
+                    app_rules=[],
+                    gaming_vrr=True,
+                    gaming_low_latency_audio=True,
+                    gaming_auto_dnd=True,
+                    gaming_mute_wallpaper=True,
+                    gaming_pause_wallpaper=False,
+                    apply_subsystems=False,
+                )
+                performance_backend.set_mode("balanced", source="manual",
+                                             reason=tr("Default config restored", "已恢复默认配置"),
+                                             apply_subsystems=False)
+                applied.append("performance")
 
-        if "performance" in selected:
-            import performance_backend
-            performance_backend.set_auto_policy(
-                auto_dynamic=True,
-                work_mode="balanced",
-                gaming_vrr=True,
-                gaming_low_latency_audio=True,
-                gaming_auto_dnd=True,
-                gaming_mute_wallpaper=True,
-                gaming_pause_wallpaper=False,
-                apply_subsystems=reload_live,
-            )
-            performance_backend.set_mode("balanced", source="manual",
-                                         reason=tr("Default config restored", "已恢复默认配置"),
-                                         apply_subsystems=reload_live)
-            applied.append("performance")
-
-        if "desktop" in selected:
-            _reset_kdl_defaults(root)
-            desk_kdl = root / "conf/desktop-settings.kdl"
-            try:
+            if "desktop" in selected:
+                _reset_kdl_defaults(root)
+                desk_kdl = root / "conf/desktop-settings.kdl"
                 import desktop_settings
+                accepts_base = "base" in inspect.signature(desktop_settings.restore_defaults).parameters
                 try:
-                    desktop_settings.restore_defaults("desktop", base=root)
-                    desktop_settings.restore_defaults("input", base=root)
+                    if accepts_base:
+                        desktop_settings.restore_defaults("desktop", base=root)
+                        desktop_settings.restore_defaults("input", base=root)
+                    elif root.resolve() == BASE.resolve():
+                        desktop_settings.restore_defaults("desktop")
+                        desktop_settings.restore_defaults("input")
+                    else:
+                        raise RuntimeError("desktop_settings.restore_defaults lacks base parameter for isolated reset")
                 except RuntimeError:
                     # One-Click Defaults already backed up the user's file in the snapshot above,
                     # so hand-edited or broken desktop-settings.kdl is safely reset to clean defaults.
                     _atomic_write(desk_kdl, "// Managed by Selandia Control Center — default layout & input settings.\n")
-            except TypeError:
-                import desktop_settings
-                desktop_settings.restore_defaults("desktop")
-                desktop_settings.restore_defaults("input")
-            applied.append("desktop")
+                applied.append("desktop")
 
-        if "appearance" in selected:
-            import appearance
-            res = appearance.restore_defaults(base=root)
-            try:
-                import application_theme
-                application_theme.apply_mode(res)
-            except Exception:
-                pass
-            applied.append("appearance")
+            appearance_res = None
+            if "appearance" in selected:
+                import appearance
+                appearance_res = appearance.restore_defaults(base=root)
+                applied.append("appearance")
 
-        if "power" in selected:
-            try:
+            if "power" in selected:
                 import system_settings
-                system_settings.save_power(
-                    dict(system_settings.DEFAULT_POWER),
-                    base=root,
-                    reload=reload_live,
-                )
-            except Exception:
-                pass
-            applied.append("power")
+                try:
+                    system_settings.save_power(
+                        dict(system_settings.DEFAULT_POWER),
+                        base=root,
+                        reload=reload_live,
+                    )
+                    applied.append("power")
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
+                    _LOG.warning("power defaults reset failed: %s", err)
+                    warnings.append(f"power: {err}")
 
-        if include_displays:
-            disp_kdl = root / "conf/display-settings.kdl"
-            if disp_kdl.is_file():
-                _atomic_write(disp_kdl, "// Managed by Selandia Control Center — default automatic monitor layout.\n")
-            applied.append("displays")
+            if include_displays:
+                disp_kdl = root / "conf/display-settings.kdl"
+                if disp_kdl.is_file():
+                    _atomic_write(disp_kdl, "// Managed by Selandia Control Center — default automatic monitor layout.\n")
+                applied.append("displays")
 
-        ok_kdl, kdl_err = _validate_kdl(root)
-        if not ok_kdl:
-            restore_snapshot(snap["id"], base=root, reload_live=False)
-            raise RuntimeError(tr("Validation failed after reset; rolled back automatically: ",
-                                  "载入默认配置后校验失败，已自动回滚原配置：") + kdl_err)
-    except Exception:
-        # Roll back on any failure so the user is never left half-reset.
+            ok_kdl, kdl_err = _validate_kdl(root)
+            if not ok_kdl:
+                rollback_note = ""
+                try:
+                    restore_snapshot(snap["id"], base=root, reload_live=False)
+                    rolled_back = True
+                except Exception as rb_err:
+                    rolled_back = True
+                    rollback_note = f" (rollback error: {rb_err})"
+                raise RuntimeError(tr("Validation failed after reset; rolled back automatically: ",
+                                      "载入默认配置后校验失败，已自动回滚原配置：") + kdl_err + rollback_note)
+        except BaseException as exc:
+            if not rolled_back:
+                try:
+                    restore_snapshot(snap["id"], base=root, reload_live=False)
+                except Exception as rb_err:
+                    raise RuntimeError(f"{exc} (rollback also failed: {rb_err})") from exc
+            raise
+
+    # Apply live desktop side effects only AFTER KDL validation passes so rollbacks stay clean.
+    if "appearance" in applied and appearance_res is not None and root.resolve() == BASE.resolve():
         try:
-            restore_snapshot(snap["id"], base=root, reload_live=False)
-        except Exception:
-            pass
-        raise
-
+            import application_theme
+            application_theme.apply_mode(appearance_res)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
+            _LOG.debug("application_theme sync warning: %s", err)
+            warnings.append(f"application_theme: {err}")
+    if "performance" in applied and reload_live:
+        try:
+            import performance_backend
+            performance_backend.set_mode("balanced", source="manual",
+                                         reason=tr("Default config restored", "已恢复默认配置"),
+                                         apply_subsystems=True)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
+            warnings.append(f"performance live apply: {err}")
     if reload_live:
-        _reload_live_desktop(root)
+        warnings.extend(_reload_live_desktop(root))
 
     return {
         "ok": True,
         "snapshot_id": snap["id"],
         "modules": applied,
+        "warnings": warnings,
         "preserved_displays": not include_displays,
         "message": tr(
             f"Factory defaults loaded ({', '.join(applied)}). Pre-reset backup saved as {snap['id']}.",

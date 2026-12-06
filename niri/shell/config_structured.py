@@ -9,7 +9,6 @@ from __future__ import annotations
 import ast
 import configparser
 import math
-import os
 from pathlib import Path
 import re
 import shlex
@@ -397,10 +396,15 @@ def earlyoom_parse(text: str) -> dict:
 
 def _quote_for_double_quoted_env(arg: str) -> str:
     """Quote an argument safely for embedding inside ``EARLYOOM_ARGS="..."``."""
+    if any(ch in arg for ch in ("\n", "\r", "\x00")):
+        raise ValueError("EARLYOOM argument must not contain newlines or NUL bytes")
     if re.fullmatch(r"[A-Za-z0-9_.,:/+-]+", arg):
         return arg
-    # Single-quote inside double quotes; escape any literal single quote defensively.
-    escaped = arg.replace("'", "'\\''")
+    # Single-quote inside double quotes while neutralizing double-quote escapes
+    # and shell variable/command expansion (preserving trailing regex `$` anchors).
+    escaped = arg.replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`")
+    escaped = re.sub(r"\$(?=[A-Za-z_({])", r"\\$", escaped)
+    escaped = escaped.replace("'", "'\\''")
     return f"'{escaped}'"
 
 
@@ -529,16 +533,31 @@ def scx_parse(text: str) -> dict:
     }
 
 
+_SCX_SCHED_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def _format_scx_flags_line(flags_clean: str) -> str:
+    if any(ch in flags_clean for ch in ("\n", "\r", "\x00")):
+        raise ValueError("SCX_FLAGS must not contain newlines or NUL bytes")
+    if "'" not in flags_clean:
+        return f"SCX_FLAGS='{flags_clean}'"
+    return f"SCX_FLAGS={shlex.quote(flags_clean)}"
+
+
 def scx_render(scheduler: str, *, flags: str | None = None, orig_text: str = "") -> str:
     """Update ``SCX_SCHEDULER`` in ``/etc/default/scx`` while preserving ``SCX_FLAGS`` and comments."""
+    if not isinstance(scheduler, str) or any(ch in scheduler for ch in ("\n", "\r", "\x00")):
+        raise ValueError("Invalid SCX_SCHEDULER value")
     sched_clean = scheduler.strip()
+    if not _SCX_SCHED_RE.fullmatch(sched_clean):
+        raise ValueError(f"Invalid SCX_SCHEDULER name: {sched_clean!r}")
     if not orig_text.strip():
         lines = [
             "# Configuration for scx.service",
             f"SCX_SCHEDULER={sched_clean}",
         ]
-        if flags:
-            lines.append(f"SCX_FLAGS='{flags}'")
+        if flags and flags.strip():
+            lines.append(_format_scx_flags_line(flags.strip()))
         return "\n".join(lines) + "\n"
 
     out = orig_text
@@ -554,9 +573,11 @@ def scx_render(scheduler: str, *, flags: str | None = None, orig_text: str = "")
         out = out.rstrip("\n") + f"\nSCX_SCHEDULER={sched_clean}\n"
 
     if flags is not None:
+        if not isinstance(flags, str):
+            raise ValueError("SCX_FLAGS must be a string")
         flags_clean = flags.strip()
         if flags_clean:
-            new_flag_line = f"SCX_FLAGS='{flags_clean}'"
+            new_flag_line = _format_scx_flags_line(flags_clean)
             if re.search(r"^\s*SCX_FLAGS=.*$", out, re.MULTILINE):
                 out = re.sub(
                     r"^\s*SCX_FLAGS=.*$",
@@ -957,39 +978,7 @@ def _skip_kdl_comment(text: str, i: int, n: int) -> int:
 
 def _skip_kdl_string(text: str, i: int, n: int) -> int:
     """Advance past a KDL quoted string or raw string (``r#*"..."#*`` or ``#+"..."#+``)."""
-    ch = text[i]
-    if ch == '"':
-        i += 1
-        while i < n:
-            c = text[i]
-            if c == "\\":
-                i += 2
-                continue
-            if c == '"':
-                return i + 1
-            i += 1
-        return n
-    # KDL v1 raw string: r"...", r#"..."#, r##"..."##
-    if ch == "r":
-        j = i + 1
-        while j < n and text[j] == "#":
-            j += 1
-        if j < n and text[j] == '"':
-            hashes = j - (i + 1)
-            closing = '"' + ("#" * hashes)
-            end = text.find(closing, j + 1)
-            return n if end == -1 else end + len(closing)
-    # KDL v2 raw string: #"..."#, ##"..."##
-    if ch == "#":
-        j = i
-        while j < n and text[j] == "#":
-            j += 1
-        if j < n and text[j] == '"':
-            hashes = j - i
-            closing = '"' + ("#" * hashes)
-            end = text.find(closing, j + 1)
-            return n if end == -1 else end + len(closing)
-    return i
+    return desktop_settings._scan_kdl_string(text, i, n)
 
 
 def _find_window_rule_spans(text: str) -> list[tuple[int, int]]:
@@ -1084,6 +1073,122 @@ def _find_window_rule_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _find_kdl_node_statements(text: str, start: int, end: int) -> list[tuple[str, int, int, int | None, int | None]]:
+    """Scan direct child nodes in ``text[start:end]`` ignoring comments, strings, and ``/-`` nodes.
+
+    Returns ``(name, head_start, head_end, open_brace_idx, close_brace_idx)`` tuples.
+    ``head_end`` is the end of the last non-whitespace head token before comments/terminator/``{``.
+    """
+    nodes: list[tuple[str, int, int, int | None, int | None]] = []
+    i = start
+    head_first: str | None = None
+    head_start = -1
+    head_end = -1
+    slashdashed = False
+    pending_slashdash = False
+
+    def _flush_leaf() -> None:
+        nonlocal head_first, head_start, head_end, slashdashed, pending_slashdash
+        if head_first is not None and not slashdashed and head_start >= 0:
+            nodes.append((head_first, head_start, head_end, None, None))
+        head_first = None
+        head_start = -1
+        head_end = -1
+        slashdashed = False
+        pending_slashdash = False
+
+    while i < end:
+        ch = text[i]
+        if ch in (" ", "\t", "\r"):
+            i += 1
+            continue
+        if ch in ("\n", ";"):
+            if head_first is not None:
+                _flush_leaf()
+            elif ch == ";":
+                slashdashed = False
+                pending_slashdash = False
+            i += 1
+            continue
+        if text.startswith("//", i) or text.startswith("/*", i):
+            i = _skip_kdl_comment(text, i, end)
+            continue
+        if text.startswith("/-", i):
+            if head_first is None:
+                slashdashed = True
+            else:
+                pending_slashdash = True
+            i += 2
+            continue
+        if ch == "{":
+            j = i + 1
+            depth = 1
+            close_idx = None
+            while j < end and depth > 0:
+                c = text[j]
+                if text.startswith("//", j) or text.startswith("/*", j):
+                    j = _skip_kdl_comment(text, j, end)
+                    continue
+                if c == '"' or (c in ("r", "#") and (j == start or text[j - 1] in (" ", "\t", "\r", "\n", ";", "=", "(", "{"))):
+                    nxt = _skip_kdl_string(text, j, end)
+                    if nxt > j:
+                        j = nxt
+                        continue
+                if c == "{":
+                    depth += 1
+                elif c == "}":
+                    depth -= 1
+                    if depth == 0:
+                        close_idx = j
+                        j += 1
+                        break
+                j += 1
+            if head_first is not None and not slashdashed and head_start >= 0:
+                if pending_slashdash:
+                    nodes.append((head_first, head_start, head_end, None, None))
+                elif close_idx is not None:
+                    nodes.append((head_first, head_start, head_end, i, close_idx))
+            head_first = None
+            head_start = -1
+            head_end = -1
+            slashdashed = False
+            pending_slashdash = False
+            i = j
+            continue
+        if ch == "}":
+            _flush_leaf()
+            i += 1
+            continue
+        if ch == '"' or (ch in ("r", "#") and (i == start or text[i - 1] in (" ", "\t", "\r", "\n", ";", "=", "(", "{"))):
+            nxt = _skip_kdl_string(text, i, end)
+            if nxt > i:
+                if head_first is None:
+                    head_first = text[i:nxt]
+                    head_start = i
+                head_end = nxt
+                pending_slashdash = False
+                i = nxt
+                continue
+        if ch == "=":
+            head_end = i + 1
+            i += 1
+            continue
+        tok_start = i
+        while i < end and text[i] not in (" ", "\t", "\r", "\n", ";", "{", "}", '"', "="):
+            if text.startswith("//", i) or text.startswith("/*", i):
+                break
+            i += 1
+        tok = text[tok_start:i]
+        if tok:
+            if head_first is None:
+                head_first = tok
+                head_start = tok_start
+            head_end = i
+            pending_slashdash = False
+    _flush_leaf()
+    return nodes
+
+
 def games_rules_set_vrr(text: str, rule_index: int, enabled: bool) -> str:
     """Toggle ``variable-refresh-rate`` inside rule ``rule_index`` while preserving all formatting."""
     spans = _find_window_rule_spans(text)
@@ -1091,23 +1196,44 @@ def games_rules_set_vrr(text: str, rule_index: int, enabled: bool) -> str:
         raise IndexError(f"Game window-rule index out of range: {rule_index}")
     s, e = spans[rule_index]
     block = text[s:e]
+    open_brace = -1
+    for name, _hs, _he, ob, cb in _find_kdl_node_statements(block, 0, len(block)):
+        if name == "window-rule" and ob is not None and cb is not None:
+            open_brace = ob
+            close_brace = cb
+            break
+    if open_brace == -1:
+        raise ValueError(f"Malformed window-rule block at index {rule_index}")
     val_str = "true" if enabled else "false"
-    if re.search(r"^\s*variable-refresh-rate\b.*$", block, re.MULTILINE):
-        new_block = re.sub(
-            r"^(\s*variable-refresh-rate)\b.*$",
-            rf"\1 {val_str}",
-            block,
-            count=1,
-            flags=re.MULTILINE,
-        )
+    vrr_node = next(
+        (item for item in _find_kdl_node_statements(block, open_brace + 1, close_brace)
+         if item[0] == "variable-refresh-rate"),
+        None,
+    )
+    if vrr_node is not None:
+        _name, hs, he, _ob, cb = vrr_node
+        end_pos = (cb + 1) if cb is not None else he
+        new_block = block[:hs] + f"variable-refresh-rate {val_str}" + block[end_pos:]
     else:
-        new_block = re.sub(r"\n?\}$", f"\n    variable-refresh-rate {val_str}\n}}", block, count=1)
+        before = block[:close_brace]
+        if "\n" in block:
+            before_trimmed = before.rstrip("\n")
+            new_block = f"{before_trimmed}\n    variable-refresh-rate {val_str}\n" + block[close_brace:]
+        else:
+            sep = "" if before.rstrip(" \t").endswith(("{", ";")) else "; "
+            new_block = before.rstrip(" \t") + f"{sep} variable-refresh-rate {val_str} " + block[close_brace:]
     return text[:s] + new_block + text[e:]
 
 
 def _kdl_escape_regex(pattern: str) -> str:
-    if '"' not in pattern and "\\" in pattern:
-        return f'r#"{pattern}"#'
+    if any(ch in pattern for ch in ("\n", "\r", "\x00")):
+        raise ValueError("KDL regex pattern must not contain newlines or NUL bytes")
+    if "\\" in pattern:
+        hashes = 1
+        while ('"' + ("#" * hashes)) in pattern:
+            hashes += 1
+        fence = "#" * hashes
+        return f'r{fence}"{pattern}"{fence}'
     return '"' + pattern.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
@@ -1115,6 +1241,8 @@ def games_rules_add_rule(text: str, *, app_id: str, title: str = "",
                          open_fullscreen: bool = True, open_floating: bool = False,
                          variable_refresh_rate: bool = True, comment: str = "") -> str:
     """Append a well-formed Niri ``window-rule`` block to ``window-rules-games.kdl``."""
+    if any(ch in app_id for ch in ("\n", "\r", "\x00")) or any(ch in title for ch in ("\n", "\r", "\x00")):
+        raise ValueError("Game rule match patterns must not contain newlines or NUL bytes")
     app_clean = app_id.strip()
     title_clean = title.strip()
     if not app_clean and not title_clean:
@@ -1125,8 +1253,9 @@ def games_rules_add_rule(text: str, *, app_id: str, title: str = "",
     if title_clean:
         match_parts.append(f"title={_kdl_escape_regex(title_clean)}")
     lines: list[str] = []
-    if comment.strip():
-        lines.append(f"// {comment.strip()}")
+    comment_clean = " ".join(str(comment or "").replace("\x00", " ").splitlines()).strip()
+    if comment_clean:
+        lines.append(f"// {comment_clean}")
     lines.append("window-rule {")
     lines.append(" ".join(match_parts))
     lines.append(f"    open-fullscreen {'true' if open_fullscreen else 'false'}")
@@ -1213,13 +1342,31 @@ def layout_parse(text: str) -> dict:
 
 
 def _replace_named_block(text: str, block_name: str, replacement: str) -> str:
-    pat = re.compile(rf"^[ \t]*{re.escape(block_name)}\s*\{{.*?^[ \t]*\}}", re.MULTILINE | re.S)
-    if pat.search(text):
-        return pat.sub(lambda _m: replacement, text, count=1)
-    # Insert before the closing brace of layout { ... }
-    idx = text.rfind("}")
-    if idx != -1:
-        return text[:idx].rstrip("\n") + "\n" + replacement + "\n" + text[idx:]
+    """Replace ``block_name { ... }`` inside ``layout { ... }`` using comment/string-aware scanning."""
+    top_nodes = _find_kdl_node_statements(text, 0, len(text))
+    layout_node = next(
+        (item for item in top_nodes if item[0] == "layout" and item[3] is not None and item[4] is not None),
+        None,
+    )
+    if layout_node is not None:
+        _lname, _lhs, _lhe, lob, lcb = layout_node
+        children = _find_kdl_node_statements(text, lob + 1, lcb)
+        hit = next((c for c in children if c[0] == block_name and c[3] is not None and c[4] is not None), None)
+        if hit is not None:
+            _cname, hs, _he, _ob, cb = hit
+            line_start = text.rfind("\n", 0, hs) + 1
+            if text[line_start:hs].strip(" \t") == "":
+                return text[:line_start] + replacement + text[cb + 1:]
+            return text[:hs] + replacement.lstrip(" \t") + text[cb + 1:]
+        before = text[:lcb].rstrip("\n")
+        return before + "\n" + replacement + "\n" + text[lcb:]
+    hit = next((item for item in top_nodes if item[0] == block_name and item[3] is not None and item[4] is not None), None)
+    if hit is not None:
+        _cname, hs, _he, _ob, cb = hit
+        line_start = text.rfind("\n", 0, hs) + 1
+        if text[line_start:hs].strip(" \t") == "":
+            return text[:line_start] + replacement + text[cb + 1:]
+        return text[:hs] + replacement.lstrip(" \t") + text[cb + 1:]
     return text.rstrip("\n") + "\n" + replacement + "\n"
 
 
@@ -1243,6 +1390,8 @@ def layout_render(data: dict, orig_text: str = "") -> str:
     sh_ox = max(-40, min(40, int(sh.get("offset_x", 0))))
     sh_oy = max(-40, min(40, int(sh.get("offset_y", 12))))
     sh_col = str(sh.get("color", "#00000072")).strip() or "#00000072"
+    if any(ch in sh_col for ch in ("\n", "\r", "\x00", '"', "\\")):
+        raise ValueError("Invalid shadow color string")
     shadow_block = "\n".join([
         "    shadow {",
         f"        {sh_on}",
@@ -1329,27 +1478,27 @@ def input_parse(text: str) -> dict:
 
 
 def input_set_cursor_theme(text: str, theme: str) -> str:
-    """Update ``cursor { xcursor-theme "..." }`` inside ``conf/input.kdl``."""
+    """Update ``cursor { xcursor-theme "..." }`` inside ``conf/input.kdl`` safely."""
+    if not isinstance(theme, str) or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch == "\\" for ch in theme):
+        raise ValueError("Cursor theme name contains invalid characters")
     clean = theme.strip().replace('"', "")
     if not clean:
         raise ValueError("Cursor theme name cannot be empty")
-    if re.search(r"^\s*xcursor-theme\b.*$", text, re.MULTILINE):
-        out = re.sub(
-            r'^([ \t]*)xcursor-theme\b.*$',
-            lambda m: f'{m.group(1)}xcursor-theme "{clean}"',
-            text,
-            count=1,
-            flags=re.MULTILINE,
-        )
-        return out.rstrip("\n") + "\n"
-    if re.search(r"^\s*cursor\s*\{", text, re.MULTILINE):
-        out = re.sub(
-            r"^([ \t]*cursor\s*\{)",
-            lambda m: f'{m.group(1)}\n    xcursor-theme "{clean}"',
-            text,
-            count=1,
-            flags=re.MULTILINE,
-        )
+    top_nodes = _find_kdl_node_statements(text, 0, len(text))
+    cursor_node = next(
+        (item for item in top_nodes if item[0] == "cursor" and item[3] is not None and item[4] is not None),
+        None,
+    )
+    if cursor_node is not None:
+        _name, _hs, _he, ob, cb = cursor_node
+        children = _find_kdl_node_statements(text, ob + 1, cb)
+        theme_node = next((c for c in children if c[0] == "xcursor-theme"), None)
+        if theme_node is not None:
+            _tn, ths, the, _tob, tcb = theme_node
+            end_pos = (tcb + 1) if tcb is not None else the
+            out = text[:ths] + f'xcursor-theme "{clean}"' + text[end_pos:]
+            return out.rstrip("\n") + "\n"
+        out = text[:ob + 1] + f'\n    xcursor-theme "{clean}"' + text[ob + 1:]
         return out.rstrip("\n") + "\n"
     base_txt = text.rstrip("\n")
     sep = "\n\n" if base_txt else ""

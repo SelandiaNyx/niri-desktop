@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import datetime
+import logging
 import os
-from pathlib import Path
 import platform
 import re
 import subprocess
@@ -51,6 +51,16 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell, Pango
 
+_LOG = logging.getLogger(__name__)
+
+
+def _notify_island_perf(perf_backend, st: dict | None = None) -> None:
+    try:
+        import island
+        island.send("perf", **perf_backend.bar_payload(st))
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        _LOG.debug("Unable to push perf state to island: %s", exc)
+
 
 class Tasks:
     """Application-level lifetime for work that must not be truncated."""
@@ -92,6 +102,7 @@ class Panel(AudioPage, SystemPage, AppearancePage, QuickControlsPage, AiPage, Gt
         super().__init__(application=app, title=f"Selandia · {mode}")
         self.mode = mode
         self.alive = True
+        self._destroyed = False
         self.closing = False
         self._close_callback = None
         self._nav_history = []
@@ -219,8 +230,8 @@ class Panel(AudioPage, SystemPage, AppearancePage, QuickControlsPage, AiPage, Gt
                     img = Gtk.Image.new_from_surface(Gdk.cairo_surface_create_from_pixbuf(pix, scale, None))
                     pack(art_frame, img)
                     pack(header, art_frame)
-            except Exception:
-                pass
+            except (ImportError, GLib.Error, OSError, ValueError) as exc:
+                _LOG.debug("Unable to load header artwork for %s: %s", mode, exc)
         titles = pack(header, box(spacing=2), True)
         if mode == "control":
             titles.set_valign(Gtk.Align.CENTER)
@@ -322,11 +333,7 @@ class Panel(AudioPage, SystemPage, AppearancePage, QuickControlsPage, AiPage, Gt
 
         def op():
             st = perf_backend.cycle_mode(1)
-            try:
-                import island
-                island.send("perf", **perf_backend.bar_payload())
-            except Exception:
-                pass
+            _notify_island_perf(perf_backend, st)
             return st
 
         def done(st):
@@ -347,11 +354,7 @@ class Panel(AudioPage, SystemPage, AppearancePage, QuickControlsPage, AiPage, Gt
 
             def op_auto():
                 st = perf_backend.toggle_auto()
-                try:
-                    import island
-                    island.send("perf", **perf_backend.bar_payload())
-                except Exception:
-                    pass
+                _notify_island_perf(perf_backend, st)
                 return st
 
             self.work(op_auto, lambda st: (
@@ -367,7 +370,8 @@ class Panel(AudioPage, SystemPage, AppearancePage, QuickControlsPage, AiPage, Gt
             self.select_control_tab("backup", subtab="recovery")
             entry = self.page_host.entries.get("backup") if self.page_host else None
             if entry is not None and hasattr(entry.content, "_ask_load_defaults"):
-                GLib.idle_add(entry.content._ask_load_defaults)
+                content = entry.content
+                GLib.idle_add(lambda c=content: (c._ask_load_defaults(), GLib.SOURCE_REMOVE)[1] if self.alive else GLib.SOURCE_REMOVE)
             return
         if action_id.startswith("perf:"):
             target = action_id.split(":", 1)[1]
@@ -375,11 +379,7 @@ class Panel(AudioPage, SystemPage, AppearancePage, QuickControlsPage, AiPage, Gt
 
             def op():
                 st = perf_backend.set_mode(target)
-                try:
-                    import island
-                    island.send("perf", **perf_backend.bar_payload())
-                except Exception:
-                    pass
+                _notify_island_perf(perf_backend, st)
                 return st
 
             self.work(op, lambda st: (self.sync_header_perf(st),
@@ -389,12 +389,16 @@ class Panel(AudioPage, SystemPage, AppearancePage, QuickControlsPage, AiPage, Gt
         if action_id.startswith("suite:"):
             suite_id = action_id.split(":", 1)[1]
             import software_deps
-            st = software_deps.suite_status(suite_id)
-            if st["all_installed"]:
-                self.feedback(tr("All packages in this suite are already installed.",
-                                 "该套件中的软件包已全部安装完成。"))
+            try:
+                st = software_deps.suite_status(suite_id)
+                if st["all_installed"]:
+                    self.feedback(tr("All packages in this suite are already installed.",
+                                     "该套件中的软件包已全部安装完成。"))
+                    return
+                cmd = software_deps.run_terminal_install(st["missing_repo"], st["missing_aur"], title=st["title"])
+            except (ValueError, RuntimeError) as err:
+                self.feedback(str(err) or type(err).__name__, True)
                 return
-            cmd = software_deps.run_terminal_install(st["missing_repo"], st["missing_aur"], title=st["title"])
             self.launch_external(cmd)
             self.feedback(tr(f"Launched terminal installer for {st['title']}",
                              f"已打开终端安装：{st['title']}"))
@@ -439,8 +443,8 @@ class Panel(AudioPage, SystemPage, AppearancePage, QuickControlsPage, AiPage, Gt
             try:
                 import frontend_state
                 show_lunar = bool(frontend_state.get("prefs.show_lunar", True))
-            except Exception:
-                pass
+            except (ImportError, OSError, ValueError) as exc:
+                _LOG.debug("Unable to read prefs.show_lunar: %s", exc)
             self.calendar_lunar.set_text(
                 date_caption(year, month + 1, day, get_language() == "zh_CN") if show_lunar else ""
             )
@@ -480,6 +484,9 @@ class Panel(AudioPage, SystemPage, AppearancePage, QuickControlsPage, AiPage, Gt
         selected()
 
     def on_destroy(self, *_):
+        if getattr(self, "_destroyed", False):
+            return
+        self._destroyed = True
         self.alive = False
         self.closing = False
         self._close_callback = None
@@ -488,12 +495,14 @@ class Panel(AudioPage, SystemPage, AppearancePage, QuickControlsPage, AiPage, Gt
             self.ai_request = None
             try:
                 ai_req.cancel()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.debug("Failed to cancel AI request on destroy: %s", exc)
         popover = getattr(self, "active_popover", None)
         if popover is not None:
-            popover.popdown()
             self.active_popover = None
+            popover.popdown()
+            if not popover.in_destruction():
+                popover.destroy()
         host = getattr(self, "page_host", None)
         if host is not None:
             host.dispose()
@@ -508,8 +517,13 @@ class Panel(AudioPage, SystemPage, AppearancePage, QuickControlsPage, AiPage, Gt
         for source in tuple(self.pending):
             GLib.source_remove(source)
         self.pending.clear()
-        if not getattr(self, "rebuilding", False):
-            self.get_application().request_finish()
+        self._shortcut_timer = None
+        self.quick_tick_source = None
+        self.audio_tick_source = None
+        self.metrics_tick_source = None
+        app = self.get_application()
+        if app is not None and not getattr(self, "rebuilding", False):
+            app.request_finish()
 
     def request_close(self, on_finished=None):
         if not self.alive or getattr(self, "closing", False):
@@ -548,7 +562,11 @@ class Panel(AudioPage, SystemPage, AppearancePage, QuickControlsPage, AiPage, Gt
             self.calendar.refresh_today()
         elif self.mode == "ai" and getattr(self, "input", None) is not None:
             if self.get_focus() is None:
-                GLib.idle_add(self.input.grab_focus)
+                GLib.idle_add(
+                    lambda: (self.input.grab_focus(), GLib.SOURCE_REMOVE)[1]
+                    if (self.alive and getattr(self, "input", None) is not None and not self.input.in_destruction())
+                    else GLib.SOURCE_REMOVE
+                )
 
     def on_unmap(self, *_):
         if self.mode == "control" and self.alive and self.page_host is not None:
@@ -584,7 +602,13 @@ class Panel(AudioPage, SystemPage, AppearancePage, QuickControlsPage, AiPage, Gt
         def closed(*_):
             if self.active_popover is popover:
                 self.active_popover = None
-            anchor.grab_focus()
+            if self.alive and not anchor.in_destruction():
+                anchor.grab_focus()
+            GLib.idle_add(
+                lambda p=popover: (p.destroy(), GLib.SOURCE_REMOVE)[1]
+                if not p.in_destruction()
+                else GLib.SOURCE_REMOVE
+            )
         popover.connect("closed", closed)
         popover.show_all()
         popover.popup()
@@ -750,7 +774,9 @@ class Panel(AudioPage, SystemPage, AppearancePage, QuickControlsPage, AiPage, Gt
                     self.navigation.search.grab_focus()
                     return True
                 if Gdk.KEY_1 <= event.keyval <= Gdk.KEY_9:
-                    self.select_control_tab(self.control_pages[event.keyval - Gdk.KEY_1], focus=True)
+                    idx = event.keyval - Gdk.KEY_1
+                    if idx < len(self.control_pages):
+                        self.select_control_tab(self.control_pages[idx], focus=True)
                     return True
                 if event.keyval in (Gdk.KEY_Page_Up, Gdk.KEY_KP_Page_Up):
                     self._step_page_or_subtab(-1)
@@ -760,7 +786,8 @@ class Panel(AudioPage, SystemPage, AppearancePage, QuickControlsPage, AiPage, Gt
                     return True
                 if event.keyval in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab):
                     direction = -1 if shift else 1
-                    index = self.control_pages.index(self.control_stack.get_visible_child_name())
+                    cur_name = self.control_stack.get_visible_child_name()
+                    index = self.control_pages.index(cur_name) if cur_name in self.control_pages else 0
                     self.select_control_tab(self.control_pages[(index + direction) % len(self.control_pages)], focus=True)
                     return True
         if self.mode == "calendar" and getattr(self, "calendar", None) is not None:
@@ -852,7 +879,7 @@ class Panel(AudioPage, SystemPage, AppearancePage, QuickControlsPage, AiPage, Gt
             registry.begin()
         finished = False
 
-        def finish(result, exception):
+        def finish(result, failed, message):
             nonlocal finished
             if not finished:
                 finished = True
@@ -860,32 +887,48 @@ class Panel(AudioPage, SystemPage, AppearancePage, QuickControlsPage, AiPage, Gt
                     registry.end()
             if not self.alive:
                 return GLib.SOURCE_REMOVE
-            if exception:
+            if failed:
                 if error:
-                    error(exception)
+                    error(message)
                 else:
-                    self.feedback(tr("Could not complete: ", "操作失败：") + str(exception), True)
+                    self.feedback(tr("Could not complete: ", "操作失败：") + str(message), True)
             elif done:
                 done(result)
             return GLib.SOURCE_REMOVE
 
         def run():
+            scheduled = False
             try:
                 result = task()
             except Exception as exception:
-                GLib.idle_add(finish, None, str(exception))
+                msg = str(exception) or type(exception).__name__
+                GLib.idle_add(finish, None, True, msg)
+                scheduled = True
+            except BaseException as exception:
+                msg = str(exception) or type(exception).__name__
+                GLib.idle_add(finish, None, True, msg)
+                scheduled = True
+                raise
             else:
-                GLib.idle_add(finish, result, None)
+                GLib.idle_add(finish, result, False, None)
+                scheduled = True
+            finally:
+                if commit and not scheduled:
+                    GLib.idle_add(finish, None, True, "Task aborted")
+
         if commit:
             try:
                 threading.Thread(target=run, daemon=True).start()
             except RuntimeError as exception:
-                GLib.idle_add(finish, None, str(exception))
+                GLib.idle_add(finish, None, True, str(exception) or type(exception).__name__)
+            except BaseException as exception:
+                GLib.idle_add(finish, None, True, str(exception) or type(exception).__name__)
+                raise
         else:
             try:
                 READ_POOL.submit(run, valid=lambda: self.alive)
             except RuntimeError as exception:
-                GLib.idle_add(finish, None, str(exception))
+                GLib.idle_add(finish, None, True, str(exception) or type(exception).__name__)
 
     def action(self, command):
         self.feedback(tr("Applying…", "正在应用…"))
@@ -1086,8 +1129,8 @@ class Panel(AudioPage, SystemPage, AppearancePage, QuickControlsPage, AiPage, Gt
             live = getattr(omni_ui, "LIVE", None)
             if live is not None and hasattr(live, "refresh_visible"):
                 live.refresh_visible()
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.debug("Live visible refresh failed: %s", exc)
         if self.page_visible("quick"):
             self.refresh_control()
             media = getattr(self, "media_controls", None)
@@ -1211,8 +1254,8 @@ class Panel(AudioPage, SystemPage, AppearancePage, QuickControlsPage, AiPage, Gt
                 live = getattr(omni_ui, "LIVE", None)
                 if live is not None and hasattr(live, "refresh_page"):
                     live.refresh_page(tab)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.debug("Live page refresh failed for %s: %s", tab, exc)
             hero = getattr(self, "drafting_hero", None)
             if hero is not None:
                 hero.set_page(tab)
@@ -1306,7 +1349,11 @@ class Panel(AudioPage, SystemPage, AppearancePage, QuickControlsPage, AiPage, Gt
         footer = pack(self.content, box(False, 8))
         pack(footer, label(tr("Mod = Super / Windows  ·  Esc = Clear search / Close", "Mod = Super / Windows  ·  Esc = 清空搜索或关闭"), "hint"), True)
         self.render_shortcuts("")
-        GLib.idle_add(search.grab_focus)
+        GLib.idle_add(
+            lambda s=search: (s.grab_focus(), GLib.SOURCE_REMOVE)[1]
+            if (self.alive and not s.in_destruction())
+            else GLib.SOURCE_REMOVE
+        )
 
     def _select_shortcut_category(self, toggle, category_key):
         if getattr(self, "_updating_shortcut_cats", False):
@@ -1437,12 +1484,15 @@ class Shell(Gtk.Application):
     def rebuild_control(self, tab):
         old = self.window
         self.hold()
-        old.rebuilding = True
-        old.destroy()
-        self.reload_theme()
-        self.window = Panel(self, tab)
-        self.window.show_all()
-        self.release()
+        try:
+            if old is not None:
+                old.rebuilding = True
+                old.destroy()
+            self.reload_theme()
+            self.window = Panel(self, tab)
+            self.window.show_all()
+        finally:
+            self.release()
 
     def do_activate(self):
         window = self._live_window()

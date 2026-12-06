@@ -6,16 +6,26 @@ truncated sentence. User data - commands, custom overlay titles, device and file
 names - is preserved verbatim in both languages. ``search`` additionally indexes
 both languages so one query finds the same binding either way.
 """
+import os
 from pathlib import Path
 import re
 
 BASE = Path(__file__).resolve().parents[1]
 NODE = re.compile(r'^\s*([\w+]+)\s+([^{}\n]*?)\{((?:"(?:\\.|[^"\\])*"|[^{}"])*?)\}', re.M)
 # Tokenize comments before searching nodes, so command strings containing // stay intact.
-TOKENS = re.compile(r'r(#+)?".*?"\1|"(?:\\.|[^"\\])*"|//[^\n]*|/\*|\*/|[{}]', re.S)
+TOKENS = re.compile(
+    r'(?<![\w-])r(#*)".*?"\1|(#+)".*?"\2|"(?:\\.|[^"\\])*"|//[^\n]*|/\*|\*/|[{}]',
+    re.S,
+)
+_INCLUDE_RE = re.compile(
+    r'^\s*include\s+(?:optional=(?:true|false|#true|#false)\s+)?'
+    r'(?:r(#*)"([^"\n]+)"\1|(#+)"([^"\n]+)"\3|"((?:\\.|[^"\\\n])+)")',
+    re.M,
+)
+_MAX_INCLUDE_VISITS = 256
 
 
-def binding_sections(source):
+def _mask_kdl_comments(source: str) -> str:
     masked = list(source)
     depth = 0
     start = 0
@@ -32,8 +42,12 @@ def binding_sections(source):
         elif value.startswith("//") and not depth:
             masked[token.start():token.end()] = " " * len(value)
     if depth:
-        masked[start:] = " " * (len(source) - start)
-    text = "".join(masked)
+        masked[start:] = ["\n" if char == "\n" else " " for char in source[start:]]
+    return "".join(masked)
+
+
+def binding_sections(source):
+    text = _mask_kdl_comments(source)
     for match in re.finditer(r"(?m)^\s*binds\s*\{", text):
         depth = 1
         for token in TOKENS.finditer(text, match.end()):
@@ -133,6 +147,11 @@ def describe(body, attributes):
         return "Previous window of current app", "当前应用的上一个窗口", "Windows", "窗口"
     if "scripts/desktop" in body:
         command = body.split("scripts/desktop", 1)[1].replace('\\"', '').strip().rstrip(';').strip().strip('"').strip()
+        if command.startswith("media "):
+            sub = command.split(None, 1)[1].strip()
+            if sub in MEDIA:
+                english, chinese = MEDIA[sub]
+                return english, chinese, "Media", "媒体"
         english, chinese = DESKTOP.get(command, (command, command))
         return english, chinese, "Desktop", "桌面"
     if '"swaync-client"' in body:
@@ -189,14 +208,28 @@ def _expand_kdl_files(roots):
     visited = set()
 
     def visit(path: Path):
-        resolved = path.resolve()
+        if len(visited) >= _MAX_INCLUDE_VISITS:
+            return
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return
         if resolved in visited or not resolved.is_file():
             return
         visited.add(resolved)
-        text = resolved.read_text(encoding="utf-8")
+        try:
+            text = resolved.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return
         yield resolved, text
-        for raw_target in re.findall(r'^\s*include\s+(?:optional=(?:true|false)\s+)?"([^"]+)"', text, re.M):
-            child = Path(raw_target)
+        masked = _mask_kdl_comments(text)
+        for match in _INCLUDE_RE.finditer(masked):
+            raw_target = match.group(2) or match.group(4) or match.group(5)
+            if not raw_target or "\x00" in raw_target:
+                continue
+            if match.group(5) is not None:
+                raw_target = raw_target.replace('\\"', '"').replace("\\\\", "\\")
+            child = Path(os.path.expanduser(raw_target))
             if not child.is_absolute():
                 child = resolved.parent / child
             yield from visit(child)

@@ -88,9 +88,19 @@ class PrismArchitectureV4Tests(unittest.TestCase):
         self.assertTrue({"scx-scheds", "satty", "btop", "tesseract-data-chi_sim", "lsp-plugins-lv2"} <= exp_repo)
 
         # Simulated installed set with redundant legacy packages -> detected accurately
-        fake_installed = {"fuzzel", "pavucontrol", "blueman", "niri"}
+        fake_installed = {"fuzzel", "pavucontrol", "blueman", "playerctl", "bluez-utils", "brightnessctl", "niri"}
         found = software_deps.detect_redundant_packages(installed_pkgs=fake_installed)
-        self.assertEqual({item["package"] for item in found}, {"fuzzel", "pavucontrol", "blueman"})
+        self.assertEqual(
+            {item["package"] for item in found},
+            {"fuzzel", "pavucontrol", "blueman", "playerctl", "bluez-utils", "brightnessctl"},
+        )
+        # grim & slurp are required by xdg-desktop-portal-wlr, so they must NOT be flagged when it is installed
+        with_wlr = software_deps.detect_redundant_packages(
+            installed_pkgs={"grim", "slurp", "xdg-desktop-portal-wlr", "niri"},
+        )
+        self.assertEqual(with_wlr, [])
+        without_wlr = software_deps.detect_redundant_packages(installed_pkgs={"grim", "slurp", "niri"})
+        self.assertEqual({item["package"] for item in without_wlr}, {"grim", "slurp"})
 
     def test_hundred_percent_wired_capabilities(self):
         unwired = [k for k, s in capability_registry.CAPABILITIES.items() if not s.wired]
@@ -124,38 +134,114 @@ class PrismArchitectureV4Tests(unittest.TestCase):
             env = {**os.environ, "XDG_STATE_HOME": tmp, "SELANDIA_PERF_DRY_RUN": "1"}
             with patch.dict(os.environ, env, clear=False), \
                  patch.object(performance_backend.shutil, "which", return_value=None):
-                performance_backend.set_auto_policy(auto_dynamic=True, work_mode="balanced")
+                performance_backend.set_auto_policy(auto_dynamic=True, work_mode="balanced", app_rules=[])
                 performance_backend.set_mode("balanced", source="auto")
                 ctrl = performance_backend.DynamicModeController(enter_delay=2.0, exit_delay=4.0)
 
-                game_win = {"app_id": "steam_app_1091500", "title": "Cyberpunk 2077"}
-                work_win = {"app_id": "code", "title": "editor"}
+                game_win = {"id": 1, "app_id": "steam_app_1091500", "title": "Cyberpunk 2077", "is_focused": True}
+                work_win = {"id": 2, "app_id": "code", "title": "editor", "is_focused": False}
+                blender_win = {"id": 3, "app_id": "org.blender.Blender", "title": "Blender", "is_focused": True}
+                azur_win = {"id": 4, "app_id": "gamescope", "title": "AzurPromilia", "is_focused": True}
 
-                # Below 2s enter delay -> stays balanced
-                self.assertIsNone(ctrl.observe(game_win, now=10.0, apply_subsystems=False))
-                self.assertIsNone(ctrl.observe(game_win, now=11.5, apply_subsystems=False))
-                # At >= 2s -> switches into gaming!
-                switched = ctrl.observe(game_win, now=12.1, apply_subsystems=False)
+                # 1. Empty filter -> unselected game window NEVER triggers auto-switch
+                self.assertIsNone(ctrl.observe(game_win, windows=[game_win], now=1.0, apply_subsystems=False))
+                self.assertIsNone(ctrl.observe(game_win, windows=[game_win], now=5.0, apply_subsystems=False))
+                self.assertEqual(performance_backend.read_state()["mode"], "balanced")
+
+                # 2. Add selected game rule -> enters gaming after 2s enter delay
+                performance_backend.upsert_app_rule({
+                    "id": "win:steam_app_1091500",
+                    "label": "Cyberpunk 2077",
+                    "match": "steam_app_1091500",
+                    "mode": "gaming",
+                })
+                self.assertIsNone(ctrl.observe(game_win, windows=[game_win, work_win], now=10.0, apply_subsystems=False))
+                self.assertIsNone(ctrl.observe(game_win, windows=[game_win, work_win], now=11.5, apply_subsystems=False))
+                switched = ctrl.observe(game_win, windows=[game_win, work_win], now=12.1, apply_subsystems=False)
                 self.assertIsNotNone(switched)
                 self.assertEqual(switched["mode"], "gaming")
 
-                # Below 4s exit delay -> stays gaming (no flicker during alt-tab)
-                self.assertIsNone(ctrl.observe(work_win, now=15.0, apply_subsystems=False))
-                self.assertIsNone(ctrl.observe(work_win, now=18.5, apply_subsystems=False))
-                # At >= 4s -> cleanly restores balanced work mode!
-                restored = ctrl.observe(work_win, now=19.2, apply_subsystems=False)
+                # 3. Alt-Tabbing to work_win while game_win is STILL RUNNING -> ZERO flapping!
+                focused_work = {**work_win, "is_focused": True}
+                bg_game = {**game_win, "is_focused": False}
+                self.assertIsNone(ctrl.observe(focused_work, windows=[bg_game, focused_work], now=15.0, apply_subsystems=False))
+                self.assertIsNone(ctrl.observe(focused_work, windows=[bg_game, focused_work], now=25.0, apply_subsystems=False))
+                self.assertEqual(performance_backend.read_state()["mode"], "gaming")
+
+                # 4. Closing game_win -> stays gaming below 4s exit delay, then restores balanced
+                self.assertIsNone(ctrl.observe(focused_work, windows=[focused_work], now=30.0, apply_subsystems=False))
+                self.assertIsNone(ctrl.observe(focused_work, windows=[focused_work], now=33.5, apply_subsystems=False))
+                restored = ctrl.observe(focused_work, windows=[focused_work], now=34.2, apply_subsystems=False)
                 self.assertIsNotNone(restored)
                 self.assertEqual(restored["mode"], "balanced")
+
+                # 5. Non-game app (Blender -> performance) + higher-priority title-scoped game rule (AzurPromilia -> gaming)
+                performance_backend.upsert_app_rule({
+                    "id": "app:org.blender.blender.desktop",
+                    "label": "Blender",
+                    "match": "blender",
+                    "mode": "performance",
+                })
+                performance_backend.upsert_app_rule({
+                    "id": "win:gamescope|azurpromilia",
+                    "label": "AzurPromilia (gamescope)",
+                    "match": "gamescope",
+                    "title": "AzurPromilia",
+                    "mode": "gaming",
+                })
+                # Other gamescope window with different title must NOT match AzurPromilia rule
+                other_gs = {"id": 5, "app_id": "gamescope", "title": "OtherTitle"}
+                self.assertIsNone(ctrl.observe(other_gs, windows=[other_gs], now=40.0, apply_subsystems=False))
+                self.assertIsNone(ctrl.observe(other_gs, windows=[other_gs], now=45.0, apply_subsystems=False))
+                self.assertEqual(performance_backend.read_state()["mode"], "balanced")
+
+                # Open Blender -> enters performance
+                self.assertIsNone(ctrl.observe(blender_win, windows=[blender_win], now=50.0, apply_subsystems=False))
+                perf_on = ctrl.observe(blender_win, windows=[blender_win], now=52.2, apply_subsystems=False)
+                self.assertIsNotNone(perf_on)
+                self.assertEqual(perf_on["mode"], "performance")
+
+                # Also open AzurPromilia -> upgrades performance -> gaming (higher priority)
+                self.assertIsNone(ctrl.observe(azur_win, windows=[blender_win, azur_win], now=60.0, apply_subsystems=False))
+                upgraded = ctrl.observe(azur_win, windows=[blender_win, azur_win], now=62.2, apply_subsystems=False)
+                self.assertIsNotNone(upgraded)
+                self.assertEqual(upgraded["mode"], "gaming")
+
+                # Close AzurPromilia while Blender still open -> steps down gaming -> performance (not balanced!)
+                self.assertIsNone(ctrl.observe(blender_win, windows=[blender_win], now=70.0, apply_subsystems=False))
+                stepped = ctrl.observe(blender_win, windows=[blender_win], now=74.2, apply_subsystems=False)
+                self.assertIsNotNone(stepped)
+                self.assertEqual(stepped["mode"], "performance")
+
+                # Disable Blender rule -> restores balanced after exit delay
+                performance_backend.toggle_app_rule("app:org.blender.blender.desktop", False)
+                self.assertIsNone(ctrl.observe(blender_win, windows=[blender_win], now=80.0, apply_subsystems=False))
+                back_bal = ctrl.observe(blender_win, windows=[blender_win], now=84.2, apply_subsystems=False)
+                self.assertIsNotNone(back_bal)
+                self.assertEqual(back_bal["mode"], "balanced")
+
+                # 6. Background/CLI process rule (match_process=True) works without any window
+                performance_backend.upsert_app_rule({
+                    "id": "proc:cargo",
+                    "label": "Cargo Build",
+                    "match": "cargo",
+                    "mode": "performance",
+                    "match_process": True,
+                })
+                self.assertIsNone(ctrl.observe(None, windows=[], running_processes={"cargo"}, now=90.0, apply_subsystems=False))
+                proc_on = ctrl.observe(None, windows=[], running_processes={"cargo"}, now=92.2, apply_subsystems=False)
+                self.assertIsNotNone(proc_on)
+                self.assertEqual(proc_on["mode"], "performance")
 
                 # Manual gaming lock prevents auto drop-back to work until restored
                 performance_backend.set_mode("gaming", source="manual")
                 self.assertTrue(performance_backend.read_state()["manual_lock"])
-                self.assertIsNone(ctrl.observe(work_win, now=30.0, apply_subsystems=False))
-                self.assertIsNone(ctrl.observe(work_win, now=36.0, apply_subsystems=False))
+                self.assertIsNone(ctrl.observe(work_win, windows=[work_win], running_processes=set(), now=100.0, apply_subsystems=False))
+                self.assertIsNone(ctrl.observe(work_win, windows=[work_win], running_processes=set(), now=106.0, apply_subsystems=False))
                 self.assertEqual(performance_backend.read_state()["mode"], "gaming")
 
-                # Explicit restore_auto_mode unlocks and returns to baseline
-                st = performance_backend.restore_auto_mode()
+                # Explicit restore_auto_mode unlocks and returns to baseline when no selected app is running
+                st = performance_backend.restore_auto_mode(running_windows=[])
                 self.assertEqual(st["mode"], "balanced")
                 self.assertFalse(st["manual_lock"])
 
@@ -385,6 +471,92 @@ class PrismArchitectureV4Tests(unittest.TestCase):
                 self.assertTrue(undone["ok"])
                 self.assertEqual(undone["backups"], 0)
                 self.assertEqual(ws_path.read_text(encoding="utf-8"), orig)
+
+    def test_performance_page_app_scheduling_filter_ui_and_selectable_apps(self):
+        import panel_performance
+
+        class _SyncPanel:
+            panel_width = 1280
+            def __init__(self):
+                self.messages = []
+            def work(self, task, done=None, failed=None, commit=False):
+                try:
+                    res = task()
+                    if done:
+                        done(res)
+                except Exception as err:
+                    if failed:
+                        failed(err)
+            def feedback(self, message, error=False):
+                self.messages.append((str(message), bool(error)))
+            def launch_external(self, *_a, **_kw):
+                pass
+            def select_control_tab(self, *_a, **_kw):
+                pass
+
+        with tempfile.TemporaryDirectory(prefix="selandia-perf-filter-ui-") as tmp:
+            env = {**os.environ, "XDG_STATE_HOME": tmp, "SELANDIA_PERF_DRY_RUN": "1"}
+            with patch.dict(os.environ, env, clear=False):
+                frontend_state.clear_cache()
+                fake_running = [
+                    {"id": 1, "app_id": "gamescope", "title": "AzurPromilia", "is_focused": True},
+                    {"id": 2, "app_id": "Alacritty", "title": "Terminal", "is_focused": False},
+                ]
+                fake_installed = [
+                    {"desktop_id": "blender.desktop", "name": "Blender", "name_en": "Blender",
+                     "icon": "blender", "wm_class": "Blender", "orig_exec": "/usr/bin/blender %f", "categories": ["Graphics"]},
+                    {"desktop_id": "google-chrome.desktop", "name": "Google Chrome", "name_en": "Google Chrome",
+                     "icon": "google-chrome", "wm_class": "google-chrome", "orig_exec": "/usr/bin/google-chrome-stable %U", "categories": ["Network"]},
+                ]
+
+                sel = performance_backend.list_selectable_apps(
+                    running_windows=fake_running,
+                    installed_apps=fake_installed,
+                )
+                self.assertEqual(sel["rules"], [])
+                # Generic wrapper gamescope preserves distinct window title in its selectable rule
+                gs_item = next(r for r in sel["running"] if r["match"] == "gamescope")
+                self.assertEqual(gs_item["title"], "AzurPromilia")
+                self.assertEqual(gs_item["id"], "win:gamescope|azurpromilia")
+                # Normal app Alacritty keeps title empty so all Alacritty windows match
+                ala_item = next(r for r in sel["running"] if r["match"] == "Alacritty")
+                self.assertEqual(ala_item["title"], "")
+
+                panel = _SyncPanel()
+                page = panel_performance.PerformancePage(panel)
+                self.addCleanup(page.destroy)
+                page._gpu_routing_data["apps"] = fake_installed
+                page._render_perf_rules(sel)
+                self.assertFalse(page.perf_rules_clear_btn.get_sensitive())
+
+                # Add a custom rule via UI -> persisted and displayed
+                page.perf_custom_match.set_text("blender")
+                page.perf_custom_mode.set_active_id("performance")
+                with patch.object(performance_backend, "_live_niri_windows", return_value=fake_running), \
+                     patch.object(panel_performance.tweaks, "notify_bar_prefs_changed"):
+                    page._add_custom_perf_rule()
+
+                rules = performance_backend.list_app_rules()
+                self.assertEqual(len(rules), 1)
+                self.assertEqual(rules[0]["match"], "blender")
+                self.assertEqual(rules[0]["mode"], "performance")
+                self.assertTrue(page.perf_rules_clear_btn.get_sensitive())
+
+                # Switch tabs cleanly between running and installed views
+                page.perf_tab_running_btn.set_active(True)
+                self.assertEqual(page._perf_rules_tab, "running")
+                self.assertEqual(len(page.perf_rule_rows.get_children()), 2)
+
+                page.perf_tab_installed_btn.set_active(True)
+                self.assertEqual(page._perf_rules_tab, "installed")
+                self.assertEqual(len(page.perf_rule_rows.get_children()), 2)
+
+                # Clear all rules via UI
+                with patch.object(performance_backend, "_live_niri_windows", return_value=fake_running), \
+                     patch.object(panel_performance.tweaks, "notify_bar_prefs_changed"):
+                    page._clear_all_perf_rules()
+                self.assertEqual(performance_backend.list_app_rules(), [])
+                self.assertFalse(page.perf_rules_clear_btn.get_sensitive())
 
 
 if __name__ == "__main__":

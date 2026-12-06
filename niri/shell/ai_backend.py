@@ -2,16 +2,20 @@
 import copy
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import select
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from urllib import error, parse, request
+
+import io_utils
+
+_LOG = logging.getLogger(__name__)
 
 DEFAULTS = {
     "provider": "ollama",
@@ -20,6 +24,8 @@ DEFAULTS = {
     "api_key_env": "",
 }
 MAX_RESPONSE = 4 * 1024 * 1024
+MAX_SETTINGS_BYTES = 65536
+MAX_WORKER_INPUT = 8 * 1024 * 1024
 CHAT_REQUEST_TIMEOUT = 120
 CANCEL_POLL_INTERVAL = 0.1
 REAP_TIMEOUT = 2.0
@@ -30,7 +36,7 @@ INVALID_REPLY = "AI worker returned an invalid reply / AI 工作进程回复无�
 
 
 def settings_path():
-    return Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "selandia-niri/ai.json"
+    return io_utils.xdg_state_home() / "selandia-niri/ai.json"
 
 
 def validate_settings(settings, require_model=False):
@@ -76,14 +82,18 @@ def validate_settings(settings, require_model=False):
 
 def load_settings():
     workspace = settings_path().with_name("ai-workspace.json")
-    if workspace.exists():
+    if workspace.is_symlink() or workspace.exists():
         import ai_store
         return dict(ai_store.profile(ai_store.load())["settings"])
     path = settings_path()
+    if path.is_symlink():
+        raise ValueError(f"Cannot read AI settings / AI 设置读取失败: {path}")
     if not path.exists():
         return dict(DEFAULTS)
     try:
-        data = json.loads(path.read_text())
+        if path.stat().st_size > MAX_SETTINGS_BYTES:
+            raise ValueError("settings file too large")
+        data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("settings must be an object")
         return validate_settings(data)
@@ -94,19 +104,11 @@ def load_settings():
 def save_settings(settings):
     result = validate_settings(settings)
     path = settings_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp = tempfile.mkstemp(prefix=".ai-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            json.dump(result, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temp, path)
-    finally:
-        if os.path.exists(temp):
-            os.unlink(temp)
+    if path.is_symlink():
+        raise ValueError(f"AI settings must not be a symlink / AI 设置不能是软链接: {path}")
+    payload = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+    with io_utils.file_lock(path.with_suffix(".lock"), mode=0o600):
+        io_utils.atomic_write_text(path, payload, mode=0o600, fsync_dir=True)
 
 
 class NoRedirect(request.HTTPRedirectHandler):
@@ -155,9 +157,11 @@ def _request(settings, suffix, payload=None, timeout=120):
 
 
 def _validate_messages(messages):
+    if not isinstance(messages, (list, tuple)):
+        raise ValueError("Invalid chat message / 聊天消息无效")
     clean = []
     for message in messages:
-        if message.get("role") not in ("user", "assistant", "system") or not isinstance(message.get("content"), str):
+        if not isinstance(message, dict) or message.get("role") not in ("user", "assistant", "system") or not isinstance(message.get("content"), str):
             raise ValueError("Invalid chat message / 聊天消息无效")
         clean.append({"role": message["role"], "content": message["content"]})
     if not clean:
@@ -195,7 +199,17 @@ def chat_stream(messages, settings, emit_chunk):
     total_bytes = 0
     try:
         with request.build_opener(NoRedirect).open(req, timeout=CHAT_REQUEST_TIMEOUT) as response:
-            for raw_line in response:
+            readline_fn = getattr(response, "readline", None)
+            line_iter = None if callable(readline_fn) else iter(response)
+            while True:
+                if callable(readline_fn):
+                    raw_line = readline_fn(MAX_RESPONSE - total_bytes + 1)
+                    if not raw_line:
+                        break
+                else:
+                    raw_line = next(line_iter, b"")
+                    if not raw_line:
+                        break
                 total_bytes += len(raw_line)
                 if total_bytes > MAX_RESPONSE:
                     raise ValueError("Response too large / 服务响应过大")
@@ -224,10 +238,11 @@ def chat_stream(messages, settings, emit_chunk):
                 else:
                     choices = item.get("choices")
                     if isinstance(choices, list) and choices:
-                        choice = choices[0] or {}
-                        d = choice.get("delta") or choice.get("message") or {}
-                        if isinstance(d, dict) and isinstance(d.get("content"), str):
-                            delta = d["content"]
+                        choice = choices[0]
+                        if isinstance(choice, dict):
+                            d = choice.get("delta") or choice.get("message") or {}
+                            if isinstance(d, dict) and isinstance(d.get("content"), str):
+                                delta = d["content"]
                 if delta:
                     parts.append(delta)
                     emit_chunk(delta)
@@ -376,11 +391,14 @@ class ChatRequest:
                 if process.stdin is not None:
                     process.stdin.write(payload)
                     process.stdin.close()
-            except OSError:
+            except (OSError, ValueError, RuntimeError):
                 pass
         threading.Thread(target=writer, daemon=True).start()
         fd = process.stdout.fileno()
-        buf = b""
+        buf = bytearray()
+        total_stream_bytes = 0
+        max_buf_bytes = MAX_RESPONSE * 2
+        max_total_bytes = MAX_RESPONSE * 4
         final_reply = None
         while True:
             if self._cancelled:
@@ -396,9 +414,17 @@ class ChatRequest:
             chunk = os.read(fd, 8192)
             if not chunk:
                 break
-            buf += chunk
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
+            total_stream_bytes += len(chunk)
+            if total_stream_bytes > max_total_bytes or len(buf) + len(chunk) > max_buf_bytes:
+                raise ValueError("Response too large / 服务响应过大")
+            buf.extend(chunk)
+            pos = 0
+            while True:
+                nl = buf.find(b"\n", pos)
+                if nl == -1:
+                    break
+                line = bytes(buf[pos:nl])
+                pos = nl + 1
                 if not line.strip():
                     continue
                 try:
@@ -412,14 +438,16 @@ class ChatRequest:
                 if "chunk" in msg and isinstance(msg["chunk"], str):
                     try:
                         self.on_chunk(msg["chunk"])
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOG.debug("AI stream chunk callback failed: %s", exc)
                 if "reply" in msg:
                     final_reply = msg["reply"]
+            if pos:
+                del buf[:pos]
         if self._cancelled:
             raise Cancelled("Chat request cancelled / 聊天请求已取消")
         if buf.strip() and final_reply is None:
-            return self._reply_from(buf)
+            return self._reply_from(bytes(buf))
         if not isinstance(final_reply, str) or not final_reply.strip():
             raise ValueError(INVALID_REPLY)
         return final_reply
@@ -488,7 +516,10 @@ def _emit_worker(message):
 
 def _chat_worker():
     try:
-        request = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+        raw_input = sys.stdin.buffer.read(MAX_WORKER_INPUT + 1)
+        if len(raw_input) > MAX_WORKER_INPUT:
+            raise ValueError("worker request too large")
+        request = json.loads(raw_input.decode("utf-8"))
         messages, settings = request["messages"], request["settings"]
         stream = bool(request.get("stream", False))
     except (UnicodeError, ValueError, KeyError, TypeError):

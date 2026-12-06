@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 import subprocess
-import time
 
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk, Pango
+from gi.repository import GLib, Gtk
 
 from control_widgets import (
     card_grid,
@@ -237,7 +236,7 @@ class SystemPage:
                 tr(f"Force kill (SIGKILL) {proc['name']} (PID {proc['pid']})? Unsaved data may be lost.",
                    f"确认强制结束进程 {proc['name']}（PID {proc['pid']}）？未保存数据可能丢失。"),
                 tr("Force kill", "确认强杀"),
-                lambda: self._do_signal(proc["pid"], True),
+                lambda: self._do_signal(proc["pid"], True, starttime=proc.get("starttime")),
                 self._clear_proc_confirm,
             )
             self.proc_confirm_slot.add(bar)
@@ -246,12 +245,12 @@ class SystemPage:
             self.proc_confirm_slot.set_no_show_all(True)
             cancel.grab_focus()
         else:
-            self._do_signal(proc["pid"], False)
+            self._do_signal(proc["pid"], False, starttime=proc.get("starttime"))
 
-    def _do_signal(self, pid: int, force: bool):
+    def _do_signal(self, pid: int, force: bool, *, starttime: int | None = None):
         self._clear_proc_confirm()
         self.work(
-            lambda: process_backend.signal_process(pid, force=force),
+            lambda: process_backend.signal_process(pid, force=force, starttime=starttime),
             lambda _: (self.feedback(tr(f"Sent signal to PID {pid}", f"已向进程 {pid} 发送终止信号")), self.refresh_metrics()),
             lambda err: self.feedback(str(err), True),
             commit=True,
@@ -295,7 +294,6 @@ class SystemPage:
                     self.metrics_sampler.prime()
                     if proc_sampler is not None:
                         proc_sampler.sample(limit=5)
-                        time.sleep(0.05)
                 if not valid():
                     return None
                 self.metrics_sampler.gpu_read_allowed = valid
@@ -316,6 +314,13 @@ class SystemPage:
                     self.apply_metrics(vals)
                     if procs is not None:
                         self._render_processes(procs)
+                    if prime and valid():
+                        def _followup():
+                            if valid() and visible_monitor():
+                                self.refresh_metrics(prime=False)
+                            return GLib.SOURCE_REMOVE
+                        src_id = GLib.timeout_add(120, _followup)
+                        self.pending.add(src_id)
             self.work(task, complete, lambda error: complete(error=error))
         return GLib.SOURCE_CONTINUE
 

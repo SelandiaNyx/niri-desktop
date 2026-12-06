@@ -1,8 +1,6 @@
 """Bluetooth page: BlueZ D-Bus adapter power, discovery, pairing, battery status, and boot policy."""
 from __future__ import annotations
 
-import shutil
-
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk

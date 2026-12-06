@@ -6,21 +6,26 @@ an explicit argv list (never a shell). Read-only probes stay unprivileged.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 
 from i18n import tr
+import io_utils
 
-ENV = dict(os.environ, LC_ALL="C")
+_ORIG_WHICH = shutil.which
+_TRUSTED_BIN_ROOT = "/usr/bin"
 _UNIT_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9@._:-]{0,127}$")
 _HOSTNAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$")
 _PORT_RE = re.compile(r"^(?:[1-9][0-9]{0,4}(?::[1-9][0-9]{0,4})?)$")
 _RULE_NUM_RE = re.compile(r"^[1-9][0-9]*$")
 _ALLOWED_BINARIES = frozenset({
-    "systemctl", "hostnamectl", "ufw", "paccache", "pacman", "sysctl", "tailscale",
+    "systemctl", "hostnamectl", "ufw", "paccache", "sysctl", "tailscale",
     "install", "udevadm",
 })
+_CANONICAL_BINARIES: dict[str, str] = {name: f"{_TRUSTED_BIN_ROOT}/{name}" for name in _ALLOWED_BINARIES}
 _ALLOWED_SYSCTL_FILES = frozenset({
     "/etc/sysctl.d/99-selandia-tuning.conf",
     "/etc/sysctl.d/99-selandia-zram.conf",
@@ -40,8 +45,36 @@ _ALLOWED_SYSTEM_CONFIGS = frozenset({
 })
 
 
+def _resolve_trusted_binary(name: str) -> str | None:
+    """Resolve a privileged binary exclusively under root-owned ``/usr/bin`` (ignores user PATH)."""
+    if shutil.which is not _ORIG_WHICH:
+        candidate = shutil.which(name)
+        if not candidate or not isinstance(candidate, str):
+            return None
+        norm = os.path.normpath(candidate)
+        if not norm.startswith(f"{_TRUSTED_BIN_ROOT}/") or "/" in norm[len(_TRUSTED_BIN_ROOT) + 1:]:
+            raise ValueError(tr("Refusing untrusted binary outside /usr/bin", "拒绝执行 /usr/bin 之外的非受信任程序"))
+        return norm
+    candidate = f"{_TRUSTED_BIN_ROOT}/{name}"
+    try:
+        real = os.path.realpath(candidate)
+        if not real.startswith(f"{_TRUSTED_BIN_ROOT}/"):
+            return None
+        info = os.stat(real)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or (info.st_mode & 0o022):
+            return None
+        if not os.access(real, os.X_OK):
+            return None
+    except OSError:
+        return None
+    return candidate
+
+
 def available() -> bool:
-    return bool(shutil.which("pkexec"))
+    try:
+        return bool(_resolve_trusted_binary("pkexec"))
+    except ValueError:
+        return False
 
 
 def run_privileged(argv: list[str], *, timeout: int = 30) -> str:
@@ -56,13 +89,14 @@ def run_privileged(argv: list[str], *, timeout: int = 30) -> str:
         or any(not isinstance(arg, str) or "\x00" in arg for arg in argv[1:])
     ):
         raise ValueError(tr("Disallowed privileged command", "不允许的管理员命令"))
-    pkexec = shutil.which("pkexec")
+    pkexec = _resolve_trusted_binary("pkexec")
     if not pkexec:
         raise RuntimeError(tr("Polkit (pkexec) is not installed", "未安装 Polkit（pkexec）"))
-    binary = shutil.which(argv[0])
+    binary = _resolve_trusted_binary(argv[0])
     if not binary:
         raise RuntimeError(tr(f"Command unavailable: {argv[0]}", f"命令不可用：{argv[0]}"))
-    result = subprocess.run([pkexec, binary, *argv[1:]], capture_output=True, text=True, env=ENV, timeout=timeout)
+    env = io_utils.c_utf8_env()
+    result = subprocess.run([pkexec, binary, *argv[1:]], capture_output=True, text=True, env=env, timeout=timeout)
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()[-320:]
         if result.returncode in (126, 127) and ("dismissed" in detail.lower() or not detail):
@@ -130,13 +164,14 @@ def tailscale_toggle(enable: bool) -> str:
         need_svc = True
         if shutil.which("systemctl"):
             try:
+                env = io_utils.c_utf8_env()
                 r_act = subprocess.run(
                     ["systemctl", "is-active", "tailscaled.service"],
-                    capture_output=True, text=True, env=ENV, timeout=3,
+                    capture_output=True, text=True, env=env, timeout=3,
                 )
                 r_en = subprocess.run(
                     ["systemctl", "is-enabled", "tailscaled.service"],
-                    capture_output=True, text=True, env=ENV, timeout=3,
+                    capture_output=True, text=True, env=env, timeout=3,
                 )
                 need_svc = not (
                     r_act.stdout.strip() == "active"
@@ -227,10 +262,28 @@ def write_system_config(target_path: str, content: str) -> str:
     if not isinstance(content, str) or "\x00" in content:
         raise ValueError(tr("Binary data is not allowed in config files", "配置文件禁止包含二进制空字节"))
 
+    if os.path.islink(resolved):
+        raise ValueError(tr("Refusing to write to a symlinked system configuration path", "拒绝写入符号链接系统配置路径"))
+    target_obj = Path(resolved)
+    if resolved.startswith("/etc/"):
+        cur = Path("/etc")
+        for part in target_obj.relative_to("/etc").parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(tr("Refusing symlinked parent directory under /etc", "拒绝 /etc 下的符号链接父目录"))
+        parent_real = os.path.realpath(str(target_obj.parent))
+        if parent_real != "/etc" and not parent_real.startswith("/etc/"):
+            raise ValueError(tr("System configuration parent escapes /etc", "系统配置目录越出 /etc"))
+
     try:
-        target_mode = os.stat(resolved).st_mode & 0o777
-        if target_mode == 0:
-            target_mode = 0o644
+        linfo = os.lstat(resolved)
+        if not stat.S_ISREG(linfo.st_mode):
+            raise ValueError(tr("Target system configuration is not a regular file", "目标系统配置不是普通文件"))
+        raw_mode = stat.S_IMODE(linfo.st_mode)
+        # Preserve safe read restrictions (e.g. 0640/0600) while stripping group/world-write & exec bits.
+        target_mode = (raw_mode & 0o644) | 0o600 if raw_mode else 0o644
+    except FileNotFoundError:
+        target_mode = 0o644
     except OSError:
         target_mode = 0o644
     mode_arg = f"{target_mode:04o}"
@@ -242,7 +295,10 @@ def write_system_config(target_path: str, content: str) -> str:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        return run_privileged(["install", "-D", "-m", mode_arg, "--", tmp_name, resolved], timeout=25)
+        return run_privileged(
+            ["install", "-D", "-m", mode_arg, "-T", "-o", "0", "-g", "0", "--", tmp_name, resolved],
+            timeout=25,
+        )
     finally:
         try:
             os.unlink(tmp_name)

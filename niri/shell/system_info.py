@@ -16,6 +16,11 @@ def niri_reply(request, environment):
     if not address:
         return None
     try:
+        from niri_events import request as niri_request
+        return niri_request(request, socket_path=address, timeout=0.8)
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError):
+        pass
+    try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(.8)
             client.connect(address)
@@ -97,10 +102,13 @@ def collect(*, proc=Path("/proc"), sys=Path("/sys"), etc=Path("/etc"), var=Path(
     if sampler is None:
         sampler = MetricsSampler(proc, sys, etc_root=etc, detailed=True)
         data = sampler.inventory_sample()
+    elif hasattr(sampler, "inventory_sample") and isinstance(sampler, MetricsSampler):
+        # Preserve caller's live CPU/network rate baselines without resetting them.
+        data = sampler.inventory_sample()
     else:
         data = sampler.sample()
     system, cpu = data.get("system") or {}, data.get("cpu") or {}
-    config = Path(environment.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    config = Path(environment.get("XDG_CONFIG_HOME") or str(Path.home() / ".config"))
     desktop = desktop if desktop is not None else desktop_preferences(config, gio=proc == Path("/proc"))
     missing = tr("Unavailable", "不可用")
     def show(value):

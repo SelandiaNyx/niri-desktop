@@ -2,7 +2,7 @@
 set -euo pipefail
 # Eww's GTK3 input helper must never be inherited by GTK4 launchers.
 if [[ -n "${SELANDIA_EWW_INPUT_LIB:-}" ]]; then
-    IFS=: read -ra preload_parts <<< "${LD_PRELOAD:-}"
+    IFS=$': \t' read -ra preload_parts <<< "${LD_PRELOAD:-}"
     filtered_preload=()
     for preload_part in "${preload_parts[@]}"; do
         [[ -z "$preload_part" || "$preload_part" == "$SELANDIA_EWW_INPUT_LIB" ]] || filtered_preload+=("$preload_part")
@@ -19,10 +19,10 @@ base=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 
 # Fast-path control actions skip Python language wrapper re-exec.
 case "${1:-}" in
-    volume|brightness|notification-toggle|bar-toggle|reload|theme-reload|lock|sleep|power|clipboard|clipboard-clear|idle-toggle|bar-backend|daily-components|perf-cycle|perf-set|perf-status|perf-toggle-auto|perf-restore-auto|color-pick|ocr|system-audit|defaults-restore) ;;
+    volume|brightness|media|notification-toggle|bar-toggle|reload|theme-reload|lock|sleep|power|clipboard|clipboard-clear|idle-toggle|bar-backend|daily-components|perf-cycle|perf-set|perf-status|perf-toggle-auto|perf-restore-auto|color-pick|ocr|system-audit|defaults-restore) ;;
     *)
         lang_state=${XDG_STATE_HOME:-$HOME/.local/state}/selandia-niri/language.json
-        if [[ "${SELANDIA_LANGUAGE_WRAPPED:-0}" != 1 && -f "$base/shell/language_settings.py" && -r "$lang_state" ]]; then
+        if [[ "${SELANDIA_LANGUAGE_WRAPPED:-0}" != 1 && -f "$base/shell/language_settings.py" && -f "$lang_state" && -r "$lang_state" ]]; then
             lang_raw=$(<"$lang_state")
             if [[ "$lang_raw" =~ \"session_locale\"[[:space:]]*:[[:space:]]*\"[^\"] ]]; then
                 export SELANDIA_LANGUAGE_WRAPPED=1
@@ -49,10 +49,29 @@ tr() {
     if [[ "$ui_language" == zh* ]]; then printf '%s' "$2"; else printf '%s' "$1"; fi
 }
 
-notify() { notify-send -a 'Selandia Niri' "$@" || true; }
+notify() {
+    local opts=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|-t|-u|-i|-c|-a)
+                [[ $# -ge 2 ]] || break
+                opts+=("$1" "$2")
+                shift 2
+                ;;
+            --)
+                shift
+                break
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    notify-send -a 'Selandia Niri' "${opts[@]}" -- "$@" || true
+}
 audio_volume_limit() {
     local state_file="${XDG_STATE_HOME:-$HOME/.local/state}/selandia-niri/audio_overamp.json"
-    if [[ ! -r "$state_file" ]]; then
+    if [[ ! -f "$state_file" || ! -r "$state_file" ]]; then
         printf '1.0'
         return 0
     fi
@@ -233,6 +252,14 @@ case "${1:-}" in
             notify -h string:x-canonical-private-synchronous:volume -t 1200 "$(tr 'Volume' '音量')" "$value"
         fi
         ;;
+    media)
+        case "${2:-}" in
+            play-pause|play|pause|next|previous|stop)
+                exec python3 -B "$base/shell/media_backend.py" "$2"
+                ;;
+            *) exit 2 ;;
+        esac
+        ;;
     brightness)
         [[ "${2:-}" == up || "${2:-}" == down ]] || exit 2
         if ! value=$(python3 -B "$base/shell/brightness.py" step "$2" 2>&1); then
@@ -256,7 +283,7 @@ case "${1:-}" in
             exec python3 -B "$base/shell/panel.py" wallpapers
         fi
         [[ -f "$path" && "$path" != *$'\n'* ]] || { notify "$(tr 'Image is missing or its path contains a newline' '图片不存在或路径含换行')"; exit 1; }
-        exec python3 -B "$base/shell/wallpaper.py" set "$path"
+        exec python3 -B "$base/shell/wallpaper.py" set -- "$path"
         ;;
     reload)
         if ! validation=$(niri validate -c "$base/config.kdl" 2>&1); then
@@ -272,5 +299,5 @@ case "${1:-}" in
         exec python3 -B "$base/shell/reload_components.py" theme
         ;;
     bar-toggle) exec python3 -B "$base/shell/component_preferences.py" toggle-bar ;;
-    *) printf '%s\n' "$(tr 'Usage' '用法'): desktop {control|quick|performance|gaming|remote|capture|backup|configs|config|virtualization|system|monitor|appearance|wallpapers|sound|displays|input|desktop|network|bluetooth|hardware|storage|applications|language|power-settings|time|startup|services|logs|packages|notifications|security|preferences|shortcuts|ai|calendar|perf-cycle|perf-set MODE [manual|auto]|perf-restore-auto|perf-toggle-auto|perf-status|color-pick|ocr|system-audit|defaults-restore|install-suite SUITE|updates|repair|status|check|system-monitor|launcher|launch APP|install-tool PACKAGE|password|clipboard|clipboard-clear|lock|sleep|power|volume up/down/mute/mic|brightness up/down|idle-toggle|wallpaper [IMAGE]|reload|theme-reload|bar-toggle|notification-toggle|bar-backend|daily-components}"; exit 2 ;;
+    *) printf '%s\n' "$(tr 'Usage' '用法'): desktop {control|quick|performance|gaming|remote|capture|backup|configs|config|virtualization|system|monitor|appearance|wallpapers|sound|displays|input|desktop|network|bluetooth|hardware|storage|applications|language|power-settings|time|startup|services|logs|packages|notifications|security|preferences|shortcuts|ai|calendar|perf-cycle|perf-set MODE [manual|auto]|perf-restore-auto|perf-toggle-auto|perf-status|color-pick|ocr|system-audit|defaults-restore|install-suite SUITE|updates|repair|status|check|system-monitor|launcher|launch APP|install-tool PACKAGE|password|clipboard|clipboard-clear|lock|sleep|power|volume up/down/mute/mic|media play-pause/play/pause/next/previous/stop|brightness up/down|idle-toggle|wallpaper [IMAGE]|reload|theme-reload|bar-toggle|notification-toggle|bar-backend|daily-components}"; exit 2 ;;
 esac

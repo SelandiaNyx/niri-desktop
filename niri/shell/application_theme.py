@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from copy import deepcopy
-import fcntl
 import importlib
 import inspect
 import json
@@ -21,6 +20,7 @@ import subprocess
 import sys
 
 import appearance
+import io_utils
 
 SCHEMA = "org.gnome.desktop.interface"
 CSS_FILES = ("gtk-3.0/gtk.css", "gtk-4.0/gtk.css")
@@ -42,7 +42,7 @@ COMPANION_MODULES = ("fcitx5_theme", "terminal_theme", "mpv_theme")
 
 
 def config_directory() -> Path:
-    return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))).absolute()
+    return io_utils.xdg_config_home()
 
 
 def journal_path() -> Path:
@@ -52,7 +52,7 @@ def journal_path() -> Path:
 def _read(path: Path) -> str | None:
     if path.is_symlink() or path.exists() and not path.is_file():
         raise OSError(f"Non-regular configuration file / 配置文件不是普通文件: {path}")
-    return path.read_text() if path.exists() else None
+    return path.read_text(encoding="utf-8") if path.exists() else None
 
 
 def _lines(source: str):
@@ -115,25 +115,13 @@ def _restore_owned(source: str, records: dict) -> tuple[str, list[str]]:
 
 
 def _safe_parent(path: Path, root: Path):
-    # Do not follow user-config symlinks to files outside the expected tree.
-    parent = path.parent
-    while parent != root.parent:
-        if parent.is_symlink():
-            raise OSError(f"Refusing symlink configuration directory / 拒绝写入符号链接目录: {parent}")
-        if parent == root:
-            break
-        parent = parent.parent
-    path.parent.mkdir(parents=True, exist_ok=True)
+    # Do not follow user-config symlinks or escape the expected tree.
+    io_utils.safe_parent(path, root, label="configuration directory / 配置目录")
 
 
 @contextmanager
 def _lock(path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lock = path.with_suffix(".lock")
-    if lock.is_symlink():
-        raise OSError("Application theme lock is a symlink / 应用主题锁不能是符号链接")
-    with lock.open("a") as stream:
-        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+    with io_utils.file_lock(path.with_suffix(".lock")):
         yield
 
 
@@ -437,7 +425,7 @@ def _gtk_css(version: int, t: dict) -> str:
         lines += ["", "/* libadwaita legacy named colours */"]
         lines += [f"@define-color {name} {value};" for name, value in adw.items()
                   if name not in ("warning_color", "error_color", "success_color")]
-        lines += ["", "/* libadwaita 1.6+ variables (Nautilus, GNOME apps) */", ":root {"]
+        lines += ["", "/* libadwaita 1.6+ variables (GTK4 / GNOME apps) */", ":root {"]
         lines += [f"  --{name.replace('_', '-')}: {value};" for name, value in adw.items()]
         lines += [f"  --border-color: {_rgba_css(t['ink'], .14)};", "}"]
         lines += [
@@ -716,9 +704,15 @@ def _companions(action: str, settings: dict | None = None) -> tuple[dict, list[s
 
 
 def _custom_css_warnings(config_home: Path) -> list[str]:
-    present = [str(config_home / version / "gtk.css") for version in ("gtk-3.0", "gtk-4.0")
-               if (config_home / version / "gtk.css").is_file() and
-               _has_custom_css((config_home / version / "gtk.css").read_text())]
+    present = []
+    for version in ("gtk-3.0", "gtk-4.0"):
+        css_path = config_home / version / "gtk.css"
+        try:
+            text = _read(css_path)
+        except (OSError, UnicodeDecodeError):
+            continue
+        if text is not None and _has_custom_css(text):
+            present.append(str(css_path))
     return (["Custom GTK CSS may override application colors / 自定义 GTK CSS 可能覆盖应用颜色: " + ", ".join(present)]
             if present else [])
 
@@ -855,17 +849,23 @@ def apply_mode(settings: dict, *, config_home: Path | None = None, state_path: P
                 desktop.set(key, value)
             appearance._commit({state_path: (json.dumps(updated, ensure_ascii=False, indent=2) + "\n").encode()}, private=state_path)
         except BaseException:
+            rollback_incomplete = False
             for key in reversed(changed_gs):
                 try:
                     desktop.set(key, before_gs[key])
                 except Exception:
-                    # Keep the journal on rollback failure so restore can finish.
-                    raise RuntimeError("Application theme rollback incomplete; run restore / 应用主题回滚未完成，请运行 restore")
-            rollback = {path: text.encode() for path, text in originals.items() if text is not None}
-            appearance._commit(rollback)
+                    rollback_incomplete = True
             for path, text in originals.items():
-                if text is None:
-                    path.unlink(missing_ok=True)
+                try:
+                    if text is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        appearance._commit({path: text.encode()})
+                except OSError:
+                    rollback_incomplete = True
+            if rollback_incomplete:
+                # Keep the pending journal on rollback failure so restore can finish.
+                raise RuntimeError("Application theme rollback incomplete; run restore / 应用主题回滚未完成，请运行 restore")
             if previous_state is None:
                 state_path.unlink(missing_ok=True)
             else:

@@ -165,17 +165,36 @@ class BrightnessTests(unittest.TestCase):
                     brightness.set_percent("ddc:test", value)
         run.assert_not_called()
 
-    def test_backlight_uses_real_range_and_absolute_device_selection(self):
+    def test_backlight_uses_native_logind_dbus_and_real_range_without_brightnessctl(self):
         path = self.backlight()
         self.display("eDP-1", bus=9)
-        state = brightness.read_state()
-        self.assertEqual(len(state["devices"]), 1)
-        self.assertEqual(state["devices"][0]["percent"], 20)
+        # Reading sysfs backlight works even when brightnessctl is absent
+        with patch.object(brightness.shutil, "which", return_value=None):
+            state = brightness.read_state()
+            self.assertEqual(len(state["devices"]), 1)
+            self.assertEqual(state["devices"][0]["percent"], 20)
+
+            called = []
+            def fake_logind(name, target):
+                called.append((name, target))
+                (path / "brightness").write_text(str(target))
+
+            with patch.object(brightness, "_set_backlight_logind", side_effect=fake_logind), \
+                    patch.object(brightness, "_run") as run:
+                updated = brightness.set_percent("backlight:intel_backlight", 50)
+            self.assertEqual(updated["percent"], 50)
+            self.assertEqual(called, [("intel_backlight", 100)])
+            run.assert_not_called()
+
+    def test_backlight_falls_back_to_brightnessctl_only_if_logind_and_sysfs_unavailable(self):
+        path = self.backlight()
         def write(arguments):
             self.assertEqual(arguments, ["brightnessctl", "--class=backlight", "--device", "intel_backlight", "set", "100"])
             (path / "brightness").write_text("100")
             return ""
-        with patch.object(brightness, "_run", side_effect=write):
+        with patch.object(brightness, "_set_backlight_logind", side_effect=RuntimeError("no logind")), \
+                patch.object(brightness.os, "access", return_value=False), \
+                patch.object(brightness, "_run", side_effect=write):
             self.assertEqual(brightness.set_percent("backlight:intel_backlight", 50)["percent"], 50)
 
     def test_zero_backlight_is_valid_but_missing_values_are_unavailable(self):

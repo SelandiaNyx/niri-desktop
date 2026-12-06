@@ -1,24 +1,28 @@
 // Generated Selandia Niri palette overrides. Keep layout preferences in conf/layout.kdl.
 layout {
-    struts { top 0; }
     // Keep workspace background transparent so place-within-backdrop wallpapers stay visible outside Overview.
     background-color "transparent"
     focus-ring {
-        active-gradient from="#a2ebeb" to="#b0e8e8" angle=135
-        inactive-color "#d8e8e866"
+        active-gradient from="#b5c7d9" to="#beccda" angle=135
+        inactive-color "#dce0e466"
         urgent-color "#ff6b8b"
-        width 3
     }
     tab-indicator {
-        active-gradient from="#a2ebeb" to="#b0e8e8" angle=90
-        inactive-color "#f3f7f728"
+        active-gradient from="#b5c7d9" to="#beccda" angle=90
+        inactive-color "#f4f5f628"
     }
 }
-overview { backdrop-color "#121c1c"; }
+overview { backdrop-color "#14171a"; }
+recent-windows {
+    highlight {
+        active-color "#b5c7d9cc"
+        urgent-color "#ff6b8bcc"
+    }
+}
 window-rule {
     match app-id=r#"^org\.selandia\.Glass$"# title="^Selandia · control$"
     background-effect { noise 0.02; }
-    shadow { on; softness 34; spread 2; offset x=0 y=10; color "#0e191988"; }
+    shadow { on; softness 34; spread 2; offset x=0 y=10; color "#10131688"; }
 }
 layer-rule {
     match namespace="^selandia-.*$"
@@ -26,7 +30,7 @@ layer-rule {
 }
 layer-rule {
     match namespace="^(launcher|anyrun|selandia-.*)$"
-    shadow { on; softness 38; spread 2; offset x=0 y=12; color "#0e191988"; }
+    shadow { on; softness 38; spread 2; offset x=0 y=12; color "#10131688"; }
 }
 layer-rule {
     match namespace="^(selandia-bar-.*|selandia-island)$"

@@ -9,10 +9,10 @@ Core invariants:
 """
 from __future__ import annotations
 
-import configparser
 from dataclasses import dataclass
 import datetime
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -24,6 +24,7 @@ from typing import Iterable
 
 import config_structured
 from i18n import tr
+import io_utils
 import kdl_resolver
 
 SYNC_LIVE, SYNC_DRIFT, SYNC_REBOOT, SYNC_RUNTIME, SYNC_ABSENT, SYNC_PREF, SYNC_RO, SYNC_UNKNOWN = (
@@ -31,7 +32,10 @@ SYNC_LIVE, SYNC_DRIFT, SYNC_REBOOT, SYNC_RUNTIME, SYNC_ABSENT, SYNC_PREF, SYNC_R
 )
 
 BASE = Path(__file__).resolve().parent.parent
-_ENV = dict(os.environ, LC_ALL="C")
+
+
+def _c_env() -> dict[str, str]:
+    return io_utils.c_utf8_env()
 
 _SYSCTL_DEFAULT_DIRS = (
     "/etc/sysctl.d",
@@ -51,7 +55,14 @@ _SCX_DESCRIPTIONS: dict[str, tuple[str, str]] = {
 
 _DDC_CACHE_LOCK = threading.Lock()
 _DDC_CACHE: tuple[float, LiveValue | None] = (0.0, None)
+_DDC_MAX_BY_BUS: dict[int | None, int] = {}
 _DDC_CACHE_TTL = 30.0
+_NMCLI_UNESCAPE_RE = re.compile(r"\\(.)")
+_DNS_SPLIT_RE = re.compile(r"[\s,|;]+")
+_PW_CLOCK_RE = re.compile(r"\b(default\.clock\.(?:rate|quantum))\s*=\s*(\d+)\b")
+_CF_DNS = frozenset({"1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"})
+_ALI_DNS = frozenset({"223.5.5.5", "223.6.6.6", "2400:3200::1", "2400:3200:baba::1"})
+_Q9_DNS = frozenset({"9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9"})
 
 
 @dataclass(frozen=True)
@@ -72,7 +83,7 @@ class LiveValue:
 # Pure Parsers & Resolvers (directly unit-tested)
 # ---------------------------------------------------------------------------
 def _xdg_config() -> Path:
-    return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    return io_utils.xdg_config_home()
 
 
 def sysctl_effective(
@@ -274,13 +285,27 @@ def parse_pipewire_conf(text: str) -> dict[str, tuple[str, int]]:
     """Parse ``default.clock.rate`` and ``default.clock.quantum`` from PipeWire drop-in."""
     out: dict[str, tuple[str, int]] = {}
     for lineno, line in enumerate((text or "").splitlines(), start=1):
-        s = line.strip()
-        if not s or s.startswith("#"):
+        s = line.split("#", 1)[0].strip()
+        if not s:
             continue
-        m = re.match(r"^(default\.clock\.(?:rate|quantum))\s*=\s*(\d+)", s)
-        if m:
+        for m in _PW_CLOCK_RE.finditer(s):
             out[m.group(1)] = (m.group(2), lineno)
     return out
+
+
+def _unescape_nmcli_field(raw: str) -> str:
+    """Unescape ``nmcli -g`` terse backslash escapes (e.g. IPv6 ``\\:`` -> ``:``)."""
+    return _NMCLI_UNESCAPE_RE.sub(r"\1", raw or "").strip()
+
+
+def _dns_tokens(*raw_parts: str) -> set[str]:
+    tokens: set[str] = set()
+    for part in raw_parts:
+        for tok in _DNS_SPLIT_RE.split(part.strip()):
+            clean = tok.strip().lower()
+            if clean:
+                tokens.add(clean)
+    return tokens
 
 
 def parse_nmcli_connection(text: str) -> dict[str, object]:
@@ -288,25 +313,24 @@ def parse_nmcli_connection(text: str) -> dict[str, object]:
     lines = (text or "").splitlines()
     while len(lines) < 6:
         lines.append("")
-    metered_raw = lines[0].strip().lower()
-    dns_raw = lines[1].strip()
-    ignore_auto = lines[2].strip().lower()
-    ipv6_raw = lines[3].strip().lower()
-    dns6_raw = lines[4].strip()
-    ignore6_auto = lines[5].strip().lower()
+    metered_raw = _unescape_nmcli_field(lines[0]).lower()
+    dns_raw = _unescape_nmcli_field(lines[1])
+    ignore_auto = _unescape_nmcli_field(lines[2]).lower()
+    ipv6_raw = _unescape_nmcli_field(lines[3]).lower()
+    dns6_raw = _unescape_nmcli_field(lines[4])
+    ignore6_auto = _unescape_nmcli_field(lines[5]).lower()
 
     metered = metered_raw in ("yes", "guess-yes")
     combined_dns = " ".join(part for part in (dns_raw, dns6_raw) if part)
-    if ignore_auto != "yes" and ignore6_auto != "yes" and not combined_dns:
-        dns_preset = "auto"
-    elif "1.1.1.1" in dns_raw or "2606:4700:" in dns6_raw:
+    tokens = _dns_tokens(dns_raw, dns6_raw)
+    if not tokens:
+        dns_preset = "custom" if (ignore_auto == "yes" or ignore6_auto == "yes") else "auto"
+    elif tokens <= _CF_DNS:
         dns_preset = "cloudflare"
-    elif "223.5.5.5" in dns_raw or "2400:3200:" in dns6_raw:
+    elif tokens <= _ALI_DNS:
         dns_preset = "alidns"
-    elif "9.9.9.9" in dns_raw or "2620:fe::" in dns6_raw:
+    elif tokens <= _Q9_DNS:
         dns_preset = "quad9"
-    elif not combined_dns:
-        dns_preset = "auto"
     else:
         dns_preset = "custom"
     ipv6_mode = "disabled" if ipv6_raw in ("disabled", "ignore") else "auto"
@@ -450,7 +474,7 @@ def resolve_sunshine_unit(user_units: dict[str, dict[str, str]] | None = None) -
             try:
                 res = subprocess.run(
                     ["systemctl", "--user", "show", "-p", "Id,LoadState,ActiveState,UnitFileState", "--", *SUNSHINE_UNITS],
-                    capture_output=True, text=True, env=_ENV, timeout=3,
+                    capture_output=True, text=True, env=_c_env(), timeout=3,
                 )
                 if res.returncode == 0:
                     units = parse_systemctl_show(res.stdout)
@@ -473,7 +497,7 @@ def resolve_libvirt_socket(sys_units: dict[str, dict[str, str]] | None = None) -
             try:
                 res = subprocess.run(
                     ["systemctl", "show", "-p", "Id,LoadState,ActiveState,UnitFileState", "--", *LIBVIRT_SOCKETS],
-                    capture_output=True, text=True, env=_ENV, timeout=3,
+                    capture_output=True, text=True, env=_c_env(), timeout=3,
                 )
                 if res.returncode == 0:
                     units = parse_systemctl_show(res.stdout)
@@ -556,20 +580,55 @@ class _ProbeContext:
         self._perf_state: dict | None = None
         self._user_env: dict[str, str] | None = None
         self._gsettings_cache: dict[str, str | None] = {}
+        self._proxy_conf_cache: tuple[Path, dict[str, str], dict[str, int]] | None = None
+        self._pipewire_conf_cache: tuple[Path, dict[str, tuple[str, int]]] | None = None
+        self._swaylock_conf_cache: tuple[Path, bool | None, bool | None, dict[str, int]] | None = None
 
-    def _timeout(self, cap: float = 1.5) -> float:
+    def _timeout(self, cap: float = 1.5) -> float | None:
         rem = self.deadline - time.monotonic()
-        return max(0.25, min(cap, rem))
+        if rem <= 0:
+            return None
+        return max(0.2, min(cap, rem))
 
     def _run(self, argv: list[str], *, cap: float = 1.5) -> subprocess.CompletedProcess | None:
         if not argv or not shutil.which(argv[0]):
             return None
+        timeout = self._timeout(cap)
+        if timeout is None:
+            return None
         try:
             return subprocess.run(
-                argv, capture_output=True, text=True, env=_ENV, timeout=self._timeout(cap),
+                argv, capture_output=True, text=True, env=_c_env(), timeout=timeout,
             )
         except (OSError, subprocess.SubprocessError):
             return None
+
+    def proxy_conf(self) -> tuple[Path, dict[str, str], dict[str, int]]:
+        if self._proxy_conf_cache is None:
+            conf_path = _xdg_config() / "environment.d/95-selandia-proxy.conf"
+            vals, lines_map = _parse_env_file(conf_path)
+            self._proxy_conf_cache = (conf_path, vals, lines_map)
+        return self._proxy_conf_cache
+
+    def pipewire_conf(self) -> tuple[Path, dict[str, tuple[str, int]]]:
+        if self._pipewire_conf_cache is None:
+            conf_path = _xdg_config() / "pipewire/pipewire.conf.d/90-selandia-audio.conf"
+            vals: dict[str, tuple[str, int]] = {}
+            if conf_path.is_file():
+                try:
+                    vals = parse_pipewire_conf(conf_path.read_text(encoding="utf-8", errors="replace"))
+                except OSError:
+                    vals = {}
+            self._pipewire_conf_cache = (conf_path, vals)
+        return self._pipewire_conf_cache
+
+    def swaylock_conf(self) -> tuple[Path, bool | None, bool | None, dict[str, int]]:
+        if self._swaylock_conf_cache is None:
+            gen_path = self.base / "theme/swaylock.conf"
+            src_path = gen_path if gen_path.is_file() else (self.base / "swaylock/config")
+            blur_v, failed_v, lmap = _parse_swaylock_conf(src_path)
+            self._swaylock_conf_cache = (src_path, blur_v, failed_v, lmap)
+        return self._swaylock_conf_cache
 
     def system_units(self) -> dict[str, dict[str, str]]:
         if self._sys_units is None:
@@ -578,6 +637,8 @@ class _ProbeContext:
             }
             if "vm.libvirt_autostart" in self.key_set:
                 needed_set.update(LIBVIRT_SOCKETS)
+            if "net.tailscale_active" in self.key_set:
+                needed_set.add("tailscaled.service")
             needed = sorted(needed_set)
             if not needed or not shutil.which("systemctl"):
                 self._sys_units = {}
@@ -746,6 +807,12 @@ def _probe_unit(key: str, unit: str, info: dict[str, str] | None, *, scope: str,
     )
 
 
+def ddc_contrast_maximum(bus: int | None = None) -> int:
+    """Return last-probed VCP 0x12 maximum for ``bus`` (defaults to 100 when unknown)."""
+    with _DDC_CACHE_LOCK:
+        return _DDC_MAX_BY_BUS.get(bus, 100)
+
+
 def invalidate_ddc_cache() -> None:
     """Clear the cached DDC/CI contrast probe after a hardware write."""
     global _DDC_CACHE
@@ -763,36 +830,45 @@ def _probe_ddc_contrast(key: str) -> LiveValue:
     if not shutil.which("ddcutil"):
         return LiveValue(key=key, value=50, disk=None, sync=SYNC_ABSENT, source="ddcutil",
                          config_id=None, path=None, line=None, detail="ddcutil not installed")
-    bus = None
+    bus: int | None = None
+    lock_cm = None
     try:
         import brightness
-        st = brightness.read_state()
-        for dev in st.get("devices") or []:
-            if dev.get("backend") == "ddc" and dev.get("bus") is not None:
-                bus = str(dev["bus"])
-                break
+        buses = brightness.discover_ddc_buses()
+        if buses:
+            bus = buses[0]
+        lock_cm = brightness.ddc_lock()
     except Exception:
         bus = None
+        lock_cm = None
     cmd = ["ddcutil", "--noconfig", "--terse"]
     if bus is not None:
-        cmd.extend(["--bus", bus])
+        cmd.extend(["--bus", str(bus)])
     cmd.extend(["getvcp", "12"])
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, env=_ENV, timeout=6.0)
+        if lock_cm is not None:
+            with lock_cm:
+                res = subprocess.run(cmd, capture_output=True, text=True, env=_c_env(), timeout=6.0)
+        else:
+            res = subprocess.run(cmd, capture_output=True, text=True, env=_c_env(), timeout=6.0)
         if res.returncode == 0:
             m = re.search(r"VCP\s+12\s+C\s+(\d+)(?:\s+(\d+))?", res.stdout)
             if m:
-                cur = int(m.group(1))
+                raw_cur = int(m.group(1))
+                raw_max = int(m.group(2)) if m.group(2) else 100
+                pct = max(0, min(100, round(raw_cur * 100 / raw_max))) if raw_max > 0 else raw_cur
                 lv = LiveValue(
-                    key=key, value=cur, disk=None, sync=SYNC_LIVE,
+                    key=key, value=pct, disk=None, sync=SYNC_LIVE,
                     source="ddcutil --terse getvcp 12", config_id=None,
                     path=None, line=None, detail=res.stdout.strip(),
                 )
                 with _DDC_CACHE_LOCK:
+                    if raw_max > 0:
+                        _DDC_MAX_BY_BUS[bus] = raw_max
                     _DDC_CACHE = (time.monotonic(), lv)
                 return lv
         err = (res.stderr or res.stdout).strip()[:160]
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         err = str(exc)
     lv = _cached_fallback(key, source="ddcutil --terse getvcp 12", detail=err)
     with _DDC_CACHE_LOCK:
@@ -800,18 +876,7 @@ def _probe_ddc_contrast(key: str) -> LiveValue:
     return lv
 
 
-def _probe_one(ctx: _ProbeContext, key: str) -> LiveValue:
-    # 1. Preference-store authoritative keys
-    if key in _PREF_KEYS:
-        import frontend_state
-        val = frontend_state.get(key)
-        return LiveValue(
-            key=key, value=val, disk=val, sync=SYNC_PREF,
-            source="omni_frontend_state.json", config_id=None,
-            path=str(frontend_state.state_path()), line=None,
-        )
-
-    # 2. Performance & Kernel keys
+def _probe_perf_key(ctx: _ProbeContext, key: str) -> LiveValue:
     if key == "perf.swappiness":
         live_val: int | None = None
         try:
@@ -825,12 +890,7 @@ def _probe_one(ctx: _ProbeContext, key: str) -> LiveValue:
         cid = sysctl_config_id_for_path(disk_path)
         if live_val is None:
             return _cached_fallback(key, config_id=cid, source="/proc/sys/vm/swappiness", detail="unreadable")
-        if disk_val is None:
-            sync = SYNC_RUNTIME
-        elif live_val == disk_val:
-            sync = SYNC_LIVE
-        else:
-            sync = SYNC_DRIFT
+        sync = SYNC_RUNTIME if disk_val is None else (SYNC_LIVE if live_val == disk_val else SYNC_DRIFT)
         return LiveValue(
             key=key, value=live_val, disk=disk_val, sync=sync,
             source="/proc/sys/vm/swappiness", config_id=cid,
@@ -856,9 +916,12 @@ def _probe_one(ctx: _ProbeContext, key: str) -> LiveValue:
         disk_sched: str | None = None
         disk_line: int | None = None
         if scx_path.is_file():
-            parsed = config_structured.scx_parse(scx_path.read_text(encoding="utf-8", errors="replace"))
-            disk_sched = parsed["scheduler"] or None
-            disk_line = parsed["scheduler_line"]
+            try:
+                parsed = config_structured.scx_parse(scx_path.read_text(encoding="utf-8", errors="replace"))
+                disk_sched = parsed["scheduler"] or None
+                disk_line = parsed["scheduler_line"]
+            except OSError:
+                pass
 
         unit_info = ctx.system_units().get("scx.service") or {}
         uf = unit_info.get("UnitFileState", "")
@@ -884,19 +947,6 @@ def _probe_one(ctx: _ProbeContext, key: str) -> LiveValue:
             scope="system", config_id="sys.earlyoom", cfg_path=Path("/etc/default/earlyoom"),
         )
 
-    if key in ("perf.auto_dynamic", "perf.work_mode", "perf.gaming_auto_dnd", "perf.gaming_pause_wallpaper"):
-        st = ctx.perf_state()
-        field = key.split(".", 1)[1]
-        val = st.get(field)
-        import performance_backend
-        p_path = str(performance_backend.state_path())
-        return LiveValue(
-            key=key, value=val, disk=val, sync=SYNC_LIVE if st.get("ppd_installed") else SYNC_PREF,
-            source="performance_backend.read_state()", config_id=None,
-            path=p_path, line=None,
-            detail=f"mode={st.get('mode', '?')}, ppd={st.get('ppd_active', '?')}",
-        )
-
     if key == "perf.gaming_vrr":
         res = ctx.kdl().effective_game_rule("variable-refresh-rate", rule_index=0)
         if res.effective is None:
@@ -908,13 +958,13 @@ def _probe_one(ctx: _ProbeContext, key: str) -> LiveValue:
             path=res.path, line=res.line, detail=res.summary_text(),
         )
 
+    st = ctx.perf_state()
+    import performance_backend
+    p_path = str(performance_backend.state_path())
     if key == "perf.gaming_low_latency_audio":
-        st = ctx.perf_state()
         val = bool(st.get("gaming_low_latency_audio", True))
         ok, meta = ctx.pw_metadata()
         fq = meta.get("clock.force-quantum", "0").strip() if ok else "unavailable"
-        import performance_backend
-        p_path = str(performance_backend.state_path())
         return LiveValue(
             key=key, value=val, disk=val,
             sync=SYNC_LIVE if ok else SYNC_PREF,
@@ -923,21 +973,27 @@ def _probe_one(ctx: _ProbeContext, key: str) -> LiveValue:
             detail=f"mode={st.get('mode', '?')}, clock.force-quantum={fq}",
         )
 
-    # 3. Gaming keys
+    field = key.split(".", 1)[1]
+    val = st.get(field)
+    return LiveValue(
+        key=key, value=val, disk=val, sync=SYNC_LIVE if st.get("ppd_installed") else SYNC_PREF,
+        source="performance_backend.read_state()", config_id=None,
+        path=p_path, line=None,
+        detail=f"mode={st.get('mode', '?')}, ppd={st.get('ppd_active', '?')}",
+    )
+
+
+def _probe_gaming_key(ctx: _ProbeContext, key: str) -> LiveValue:
     if key in _GAMING_FILE_KEYS:
-        gstate = ctx.gaming_state()
-        entry = gstate.get(key)
+        entry = ctx.gaming_state().get(key)
         if not entry:
             return _cached_fallback(key, source="gaming_backend.read_applied_state()")
         val = entry.get("value")
-        disk = entry.get("disk", val)
-        sync = entry.get("sync", SYNC_LIVE)
-        detail = entry.get("detail", "")
         return LiveValue(
-            key=key, value=val, disk=disk, sync=sync,
+            key=key, value=val, disk=entry.get("disk", val), sync=entry.get("sync", SYNC_LIVE),
             source=entry.get("source", "gaming_backend"),
             config_id=entry.get("config_id"),
-            path=entry.get("path"), line=entry.get("line"), detail=detail,
+            path=entry.get("path"), line=entry.get("line"), detail=entry.get("detail", ""),
         )
 
     if key == "gaming.waydroid_clipboard":
@@ -947,212 +1003,194 @@ def _probe_one(ctx: _ProbeContext, key: str) -> LiveValue:
                              source="waydroid", config_id=None, path=None, line=None, detail="not installed")
         has_pyclip = importlib.util.find_spec("pyclip") is not None
         has_wl = bool(shutil.which("wl-copy") and shutil.which("wl-paste"))
-        ready = has_pyclip and has_wl
-        detail = "" if ready else "missing python-pyclip (sudo pacman -S --needed python-pyclip)"
+        missing_pkgs = [
+            pkg for pkg, ok_dep in (("python-pyclip", has_pyclip), ("wl-clipboard", has_wl))
+            if not ok_dep
+        ]
+        ready = not missing_pkgs
+        detail = "" if ready else f"missing {', '.join(missing_pkgs)} (sudo pacman -S --needed {' '.join(missing_pkgs)})"
         return LiveValue(key=key, value=ready, disk=ready, sync=SYNC_LIVE if ready else SYNC_ABSENT,
                          source="pyclip + wl-clipboard", config_id=None, path=None, line=None, detail=detail)
 
-    if key == "gaming.waydroid_multiwindow":
-        if not shutil.which("waydroid"):
-            return LiveValue(key=key, value=False, disk=None, sync=SYNC_ABSENT,
-                             source="waydroid", config_id=None, path=None, line=None, detail="not installed")
-        prop = "persist.waydroid.multi_windows"
-        # Check live session state via `waydroid status` (avoids starting a stopped container
-        # and works even when the session process argv is `python3 /usr/bin/waydroid`).
-        st = ctx._run(["waydroid", "status"], cap=1.0)
-        session_running = bool(
-            st and st.returncode == 0
-            and re.search(r"^\s*Session:\s*RUNNING\b", st.stdout, re.M)
-        )
-        if not session_running:
-            return _cached_fallback(key, source=f"waydroid prop get {prop}", detail="waydroid session not running")
-        res = ctx._run(["waydroid", "prop", "get", prop], cap=1.2)
-        if res and res.returncode == 0:
-            val = res.stdout.strip().lower() == "true"
-            return LiveValue(key=key, value=val, disk=val, sync=SYNC_LIVE,
-                             source=f"waydroid prop get {prop}", config_id=None, path=None, line=None)
-        return _cached_fallback(key, source=f"waydroid prop get {prop}", detail="prop query failed")
+    if not shutil.which("waydroid"):
+        return LiveValue(key=key, value=False, disk=None, sync=SYNC_ABSENT,
+                         source="waydroid", config_id=None, path=None, line=None, detail="not installed")
+    prop = "persist.waydroid.multi_windows"
+    st = ctx._run(["waydroid", "status"], cap=1.0)
+    session_running = bool(
+        st and st.returncode == 0
+        and re.search(r"^\s*Session:\s*RUNNING\b", st.stdout, re.M)
+    )
+    if not session_running:
+        return _cached_fallback(key, source=f"waydroid prop get {prop}", detail="waydroid session not running")
+    res = ctx._run(["waydroid", "prop", "get", prop], cap=1.2)
+    if res and res.returncode == 0:
+        val = res.stdout.strip().lower() == "true"
+        return LiveValue(key=key, value=val, disk=val, sync=SYNC_LIVE,
+                         source=f"waydroid prop get {prop}", config_id=None, path=None, line=None)
+    return _cached_fallback(key, source=f"waydroid prop get {prop}", detail="prop query failed")
 
-    # 4. Network & Proxy keys
+
+def _strip_url_scheme(u: str) -> str:
+    return re.sub(r"^[a-zA-Z0-9+.-]+://", "", u)
+
+
+def _probe_proxy_key(ctx: _ProbeContext, key: str) -> LiveValue:
+    conf_path, file_env, file_lines = ctx.proxy_conf()
+    live_env = ctx.user_env()
+    file_http = file_env.get("http_proxy") or file_env.get("HTTP_PROXY") or ""
+    live_http = live_env.get("http_proxy") or live_env.get("HTTP_PROXY") or ""
+    file_https = file_env.get("https_proxy") or file_env.get("HTTPS_PROXY") or ""
+    live_https = live_env.get("https_proxy") or live_env.get("HTTPS_PROXY") or ""
+    file_socks = file_env.get("all_proxy") or file_env.get("ALL_PROXY") or ""
+    live_socks = live_env.get("all_proxy") or live_env.get("ALL_PROXY") or ""
+    file_bypass = file_env.get("no_proxy") or file_env.get("NO_PROXY") or ""
+    live_bypass = live_env.get("no_proxy") or live_env.get("NO_PROXY") or ""
+    path_str = str(conf_path) if conf_path.is_file() else None
+
+    if key == "net.proxy_mode":
+        live_mode = "manual" if (live_http or live_https or live_socks) else "direct"
+        disk_mode = "manual" if (file_http or file_https or file_socks) else "direct"
+        return LiveValue(
+            key=key, value=live_mode, disk=disk_mode,
+            sync=SYNC_LIVE if live_mode == disk_mode else SYNC_DRIFT,
+            source="systemctl --user show-environment", config_id="desk.proxy",
+            path=path_str, line=file_lines.get("http_proxy") or file_lines.get("all_proxy"),
+        )
+    if key in ("net.proxy_http", "net.proxy_socks"):
+        live_raw, file_raw, env_key = (
+            (live_http, file_http, "http_proxy")
+            if key == "net.proxy_http"
+            else (live_socks, file_socks, "all_proxy")
+        )
+        live_v = _strip_url_scheme(live_raw) if live_raw else _strip_url_scheme(file_raw)
+        disk_v = _strip_url_scheme(file_raw) if file_raw else None
+        if not live_v:
+            import frontend_state
+            live_v = str(frontend_state.get(key, "127.0.0.1:7897"))
+        return LiveValue(
+            key=key, value=live_v, disk=disk_v,
+            sync=SYNC_LIVE if live_raw == file_raw else SYNC_DRIFT,
+            source="95-selandia-proxy.conf", config_id="desk.proxy",
+            path=path_str, line=file_lines.get(env_key),
+        )
+    live_v = live_bypass or file_bypass
+    disk_v = file_bypass or None
+    if not live_v:
+        import frontend_state
+        live_v = str(frontend_state.get(key, ""))
+    return LiveValue(
+        key=key, value=live_v, disk=disk_v,
+        sync=SYNC_LIVE if live_bypass == file_bypass else SYNC_DRIFT,
+        source="95-selandia-proxy.conf", config_id="desk.proxy",
+        path=path_str, line=file_lines.get("no_proxy"),
+    )
+
+
+def _probe_network_key(ctx: _ProbeContext, key: str) -> LiveValue:
+    if key.startswith("net.proxy_"):
+        return _probe_proxy_key(ctx, key)
     if key in ("net.metered", "net.dns_preset", "net.ipv6_mode"):
         ok, nm = ctx.nm_state()
         if not ok:
             return _cached_fallback(key, source="nmcli", detail="no active ethernet/wifi connection")
         field = key.split(".", 1)[1]
-        val = nm.get(field)
-        detail = ""
-        if key == "net.dns_preset" and nm.get("dns_raw"):
-            detail = f"DNS: {nm['dns_raw']}"
+        detail = f"DNS: {nm['dns_raw']}" if (key == "net.dns_preset" and nm.get("dns_raw")) else ""
         return LiveValue(
-            key=key, value=val, disk=val, sync=SYNC_LIVE,
+            key=key, value=nm.get(field), disk=nm.get(field), sync=SYNC_LIVE,
             source="nmcli", config_id=None, path=None, line=None, detail=detail,
         )
-
-    if key == "net.tailscale_active":
-        if not shutil.which("tailscale"):
-            return LiveValue(key=key, value=False, disk=None, sync=SYNC_ABSENT,
-                             source="tailscale", config_id=None, path=None, line=None, detail="not installed")
-        svc = ctx._run(["systemctl", "is-active", "tailscaled.service"], cap=0.6)
-        if svc and svc.returncode != 0 and svc.stdout.strip() in ("inactive", "dead", "failed", "unknown"):
-            return LiveValue(key=key, value=False, disk=None, sync=SYNC_LIVE,
-                             source="tailscaled.service", config_id=None,
-                             path=None, line=None, detail=f"tailscaled {svc.stdout.strip()}")
-        res = ctx._run(["tailscale", "status", "--json"], cap=1.5)
-        if res and res.returncode == 0:
-            try:
-                data = json.loads(res.stdout)
-                running = data.get("BackendState") == "Running"
-                return LiveValue(key=key, value=running, disk=None, sync=SYNC_LIVE,
-                                 source="tailscale status --json", config_id=None,
-                                 path=None, line=None, detail=f"BackendState={data.get('BackendState')}")
-            except ValueError as err:
-                return _cached_fallback(key, source="tailscale status --json", detail=str(err))
-        err_out = ((res.stderr or "") + " " + (res.stdout or "")).lower() if res else ""
-        if "doesn't appear to be running" in err_out or "failed to connect to local tailscaled" in err_out:
-            return LiveValue(key=key, value=False, disk=None, sync=SYNC_LIVE,
+    if not shutil.which("tailscale"):
+        return LiveValue(key=key, value=False, disk=None, sync=SYNC_ABSENT,
+                         source="tailscale", config_id=None, path=None, line=None, detail="not installed")
+    ts_info = ctx.system_units().get("tailscaled.service") or {}
+    active_state = ts_info.get("ActiveState", "")
+    if active_state in ("inactive", "dead", "failed", "unknown"):
+        return LiveValue(key=key, value=False, disk=None, sync=SYNC_LIVE,
+                         source="tailscaled.service", config_id=None,
+                         path=None, line=None, detail=f"tailscaled {active_state}")
+    res = ctx._run(["tailscale", "status", "--json"], cap=1.5)
+    if res and res.returncode == 0:
+        try:
+            data = json.loads(res.stdout)
+            running = isinstance(data, dict) and data.get("BackendState") == "Running"
+            return LiveValue(key=key, value=running, disk=None, sync=SYNC_LIVE,
                              source="tailscale status --json", config_id=None,
-                             path=None, line=None, detail="tailscaled inactive")
-        return _cached_fallback(key, source="tailscale status --json", detail="tailscale daemon unreachable")
+                             path=None, line=None, detail=f"BackendState={data.get('BackendState') if isinstance(data, dict) else '?'}")
+        except ValueError as err:
+            return _cached_fallback(key, source="tailscale status --json", detail=str(err))
+    err_out = ((res.stderr or "") + " " + (res.stdout or "")).lower() if res else ""
+    if "doesn't appear to be running" in err_out or "failed to connect to local tailscaled" in err_out:
+        return LiveValue(key=key, value=False, disk=None, sync=SYNC_LIVE,
+                         source="tailscale status --json", config_id=None,
+                         path=None, line=None, detail="tailscaled inactive")
+    return _cached_fallback(key, source="tailscale status --json", detail="tailscale daemon unreachable")
 
-    if key.startswith("net.proxy_"):
-        conf_path = _xdg_config() / "environment.d/95-selandia-proxy.conf"
-        file_env, file_lines = _parse_env_file(conf_path)
-        live_env = ctx.user_env()
-        file_http = file_env.get("http_proxy", "")
-        live_http = live_env.get("http_proxy", "")
-        file_socks = file_env.get("all_proxy", "")
-        live_socks = live_env.get("all_proxy", "")
-        file_bypass = file_env.get("no_proxy", "")
-        live_bypass = live_env.get("no_proxy", "")
 
-        def _strip_scheme(u: str) -> str:
-            return re.sub(r"^[a-zA-Z0-9+.-]+://", "", u)
-
-        if key == "net.proxy_mode":
-            live_mode = "manual" if live_http else "direct"
-            disk_mode = "manual" if file_http else "direct"
-            sync = SYNC_LIVE if live_mode == disk_mode else SYNC_DRIFT
-            return LiveValue(
-                key=key, value=live_mode, disk=disk_mode, sync=sync,
-                source="systemctl --user show-environment", config_id="desk.proxy",
-                path=str(conf_path) if conf_path.is_file() else None,
-                line=file_lines.get("http_proxy"),
-            )
-        if key == "net.proxy_http":
-            live_v = _strip_scheme(live_http) if live_http else _strip_scheme(file_http)
-            disk_v = _strip_scheme(file_http) if file_http else None
-            if not live_v:
-                import frontend_state
-                live_v = str(frontend_state.get(key, "127.0.0.1:7897"))
-            sync = SYNC_LIVE if live_http == file_http else SYNC_DRIFT
-            return LiveValue(
-                key=key, value=live_v, disk=disk_v, sync=sync,
-                source="95-selandia-proxy.conf", config_id="desk.proxy",
-                path=str(conf_path) if conf_path.is_file() else None,
-                line=file_lines.get("http_proxy"),
-            )
-        if key == "net.proxy_socks":
-            live_v = _strip_scheme(live_socks) if live_socks else _strip_scheme(file_socks)
-            disk_v = _strip_scheme(file_socks) if file_socks else None
-            if not live_v:
-                import frontend_state
-                live_v = str(frontend_state.get(key, "127.0.0.1:7897"))
-            sync = SYNC_LIVE if live_socks == file_socks else SYNC_DRIFT
-            return LiveValue(
-                key=key, value=live_v, disk=disk_v, sync=sync,
-                source="95-selandia-proxy.conf", config_id="desk.proxy",
-                path=str(conf_path) if conf_path.is_file() else None,
-                line=file_lines.get("all_proxy"),
-            )
-        # net.proxy_bypass
-        live_v = live_bypass or file_bypass
-        disk_v = file_bypass or None
-        if not live_v:
-            import frontend_state
-            live_v = str(frontend_state.get(key, ""))
-        sync = SYNC_LIVE if live_bypass == file_bypass else SYNC_DRIFT
-        return LiveValue(
-            key=key, value=live_v, disk=disk_v, sync=sync,
-            source="95-selandia-proxy.conf", config_id="desk.proxy",
-            path=str(conf_path) if conf_path.is_file() else None,
-            line=file_lines.get("no_proxy"),
-        )
-
-    # 5. Bluetooth
-    if key == "bt.discoverable_timeout":
-        bt_conf = Path("/etc/bluetooth/main.conf")
-        disk_val: int | None = None
-        disk_line: int | None = None
-        if bt_conf.is_file():
-            try:
-                for lineno, raw in enumerate(bt_conf.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
-                    s = raw.strip()
-                    if not s or s.startswith("#"):
-                        continue
-                    if s.startswith("DiscoverableTimeout") and "=" in s:
-                        rhs = s.split("=", 1)[1].strip()
-                        if rhs.isdigit():
-                            disk_val = int(rhs)
+def _probe_bluetooth_key(key: str) -> LiveValue:
+    bt_conf = Path("/etc/bluetooth/main.conf")
+    disk_val: int | None = None
+    disk_line: int | None = None
+    if bt_conf.is_file():
+        in_general = False
+        try:
+            for lineno, raw in enumerate(bt_conf.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+                s = raw.split("#", 1)[0].strip()
+                if not s:
+                    continue
+                if s.startswith("[") and s.endswith("]"):
+                    in_general = s[1:-1].strip().lower() == "general"
+                    continue
+                if in_general and "=" in s:
+                    lhs, rhs = s.split("=", 1)
+                    if lhs.strip() == "DiscoverableTimeout":
+                        rhs_clean = rhs.strip()
+                        if rhs_clean.isdigit():
+                            disk_val = int(rhs_clean)
                             disk_line = lineno
                             break
-            except OSError:
-                pass
-        try:
-            from gi.repository import Gio, GLib
-            import bluetooth_backend
-            st = bluetooth_backend.read_state()
-            adapter = st.get("adapter")
-            if adapter and adapter.get("path"):
+        except OSError:
+            pass
+    try:
+        import bluetooth_backend
+        st = bluetooth_backend.read_state()
+        adapter = st.get("adapter")
+        if adapter and adapter.get("path"):
+            raw_timeout = adapter.get("discoverable_timeout")
+            if isinstance(raw_timeout, int) and not isinstance(raw_timeout, bool):
+                live_val = raw_timeout
+            else:
+                from gi.repository import Gio, GLib
                 bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
                 reply = bus.call_sync(
                     "org.bluez", adapter["path"], "org.freedesktop.DBus.Properties", "Get",
                     GLib.Variant("(ss)", ("org.bluez.Adapter1", "DiscoverableTimeout")),
-                    None, Gio.DBusCallFlags.NONE, 1200, None,
+                    None, Gio.DBusCallFlags.NO_AUTO_START, 1200, None,
                 )
                 live_val = int(reply.unpack()[0])
-                if disk_val is None:
-                    sync = SYNC_RUNTIME
-                    detail = "runtime only (BlueZ D-Bus; not set in /etc/bluetooth/main.conf)"
-                elif disk_val == live_val:
-                    sync = SYNC_LIVE
-                    detail = ""
-                else:
-                    sync = SYNC_DRIFT
-                    detail = f"runtime={live_val}s vs main.conf={disk_val}s (resets on reboot)"
-                return LiveValue(
-                    key=key, value=live_val, disk=disk_val, sync=sync,
-                    source="BlueZ Adapter1.DiscoverableTimeout", config_id="sys.bluetooth",
-                    path=str(bt_conf) if bt_conf.is_file() else None, line=disk_line, detail=detail,
-                )
-        except Exception as err:
-            return _cached_fallback(key, config_id="sys.bluetooth", source="BlueZ D-Bus", detail=str(err))
-        return _cached_fallback(key, config_id="sys.bluetooth", source="BlueZ D-Bus", detail="no adapter")
+            if disk_val is None:
+                sync = SYNC_RUNTIME
+                detail = "runtime only (BlueZ D-Bus; not set in /etc/bluetooth/main.conf)"
+            elif disk_val == live_val:
+                sync = SYNC_LIVE
+                detail = ""
+            else:
+                sync = SYNC_DRIFT
+                detail = f"runtime={live_val}s vs main.conf={disk_val}s (resets on reboot)"
+            return LiveValue(
+                key=key, value=live_val, disk=disk_val, sync=sync,
+                source="BlueZ Adapter1.DiscoverableTimeout", config_id="sys.bluetooth",
+                path=str(bt_conf) if bt_conf.is_file() else None, line=disk_line, detail=detail,
+            )
+    except Exception as err:
+        return _cached_fallback(key, config_id="sys.bluetooth", source="BlueZ D-Bus", detail=str(err))
+    return _cached_fallback(key, config_id="sys.bluetooth", source="BlueZ D-Bus", detail="no adapter")
 
-    # 6. Systemd unit keys (system & user)
-    if key == "vm.libvirt_autostart":
-        units = ctx.system_units()
-        unit = resolve_libvirt_socket(units)
-        return _probe_unit(key, unit, units.get(unit), scope="system")
-    if key == "remote.sunshine_enabled":
-        units = ctx.user_units()
-        unit = resolve_sunshine_unit(units)
-        return _probe_unit(key, unit, units.get(unit), scope="user")
-    if key in _SYSTEM_UNIT_KEYS:
-        unit = _SYSTEM_UNIT_KEYS[key]
-        return _probe_unit(key, unit, ctx.system_units().get(unit), scope="system")
-    if key in _USER_UNIT_KEYS:
-        unit = _USER_UNIT_KEYS[key]
-        return _probe_unit(key, unit, ctx.user_units().get(unit), scope="user")
 
-    # 7. Displays DDC/CI
-    if key == "displays.ddc_contrast":
-        return _probe_ddc_contrast(key)
-
-    # 8. Sound & PipeWire
+def _probe_sound_key(ctx: _ProbeContext, key: str) -> LiveValue:
     if key in ("sound.pw_samplerate", "sound.pw_quantum"):
         ok, meta = ctx.pw_metadata()
-        conf_path = _xdg_config() / "pipewire/pipewire.conf.d/90-selandia-audio.conf"
-        conf_vals = parse_pipewire_conf(conf_path.read_text(encoding="utf-8", errors="replace")) if conf_path.is_file() else {}
+        conf_path, conf_vals = ctx.pipewire_conf()
         if key == "sound.pw_samplerate":
             live_v = meta.get("clock.force-rate", "0").strip()
             if not live_v or live_v == "0":
@@ -1178,50 +1216,50 @@ def _probe_one(ctx: _ProbeContext, key: str) -> LiveValue:
             sync = SYNC_LIVE
             detail = ""
         else:
-            sync = SYNC_DRIFT
-            detail = f"live={live_v} vs disk={disk_v}"
+            override = None
+            if key == "sound.pw_quantum":
+                try:
+                    import performance_backend
+                    override = performance_backend.active_pipewire_quantum_override()
+                except Exception:
+                    override = None
+            if override and str(override.get("quantum")) == str(live_v):
+                sync = SYNC_LIVE
+                detail = f"temporary {override.get('mode', 'perf')} override ({live_v}; baseline={disk_v})"
+            else:
+                sync = SYNC_DRIFT
+                detail = f"live={live_v} vs disk={disk_v}"
         return LiveValue(
             key=key, value=str(live_v), disk=disk_v, sync=sync,
             source="pw-metadata -n settings 0", config_id="desk.pipewire",
             path=str(conf_path), line=disk_line, detail=detail,
         )
 
-    if key == "sound.easyeffects_enabled":
-        unit_info = ctx.user_units().get("easyeffects.service") or {}
-        unit_active = unit_info.get("ActiveState") == "active"
-        uf = unit_info.get("UnitFileState", "")
-        unit_enabled = uf in ("enabled", "enabled-runtime", "static", "indirect", "alias")
-        uid_str = str(os.getuid())
-        res = ctx._run(["pgrep", "-u", uid_str, "-x", "easyeffects"], cap=0.8)
-        proc_running = bool(res and res.returncode == 0)
-        running = unit_active or proc_running
-        unit_path = _xdg_config() / "systemd/user/easyeffects.service"
-        path_str = str(unit_path) if unit_path.is_file() else None
-        if unit_active and unit_enabled:
-            sync = SYNC_LIVE
-            detail = "easyeffects.service active & enabled"
-        elif not running and not unit_enabled:
-            sync = SYNC_LIVE
-            detail = "stopped"
-        elif proc_running and not unit_active and not unit_enabled:
-            sync = SYNC_RUNTIME
-            detail = "running without persistent easyeffects.service"
-        else:
-            sync = SYNC_DRIFT
-            detail = f"running={running}, unit={unit_info.get('ActiveState', '?')}/{uf or '?'}"
-        return LiveValue(
-            key=key,
-            value=running,
-            disk=unit_enabled,
-            sync=sync,
-            source="easyeffects.service + pgrep -u",
-            config_id=None,
-            path=path_str,
-            line=1 if path_str else None,
-            detail=detail,
-        )
+    unit_info = ctx.user_units().get("easyeffects.service") or {}
+    unit_active = unit_info.get("ActiveState") == "active"
+    uf = unit_info.get("UnitFileState", "")
+    unit_enabled = uf in ("enabled", "enabled-runtime", "static", "indirect", "alias")
+    res = ctx._run(["pgrep", "-u", str(os.getuid()), "-x", "easyeffects"], cap=0.8)
+    proc_running = bool(res and res.returncode == 0)
+    running = unit_active or proc_running
+    unit_path = _xdg_config() / "systemd/user/easyeffects.service"
+    path_str = str(unit_path) if unit_path.is_file() else None
+    if unit_active and unit_enabled:
+        sync, detail = SYNC_LIVE, "easyeffects.service active & enabled"
+    elif not running and not unit_enabled:
+        sync, detail = SYNC_LIVE, "stopped"
+    elif proc_running and not unit_active and not unit_enabled:
+        sync, detail = SYNC_RUNTIME, "running without persistent easyeffects.service"
+    else:
+        sync, detail = SYNC_DRIFT, f"running={running}, unit={unit_info.get('ActiveState', '?')}/{uf or '?'}"
+    return LiveValue(
+        key=key, value=running, disk=unit_enabled, sync=sync,
+        source="easyeffects.service + pgrep -u", config_id=None,
+        path=path_str, line=1 if path_str else None, detail=detail,
+    )
 
-    # 9. Desktop & Niri KDL keys
+
+def _probe_desktop_key(ctx: _ProbeContext, key: str) -> LiveValue:
     if key == "desktop.anim_speed":
         res = ctx.kdl().effective(("animations", "slowdown"))
         if res.effective is None:
@@ -1233,7 +1271,7 @@ def _probe_one(ctx: _ProbeContext, key: str) -> LiveValue:
             )
         try:
             slowdown = float(res.value)
-            speed = round(1.0 / slowdown, 1) if slowdown > 0 else 1.0
+            speed = round(1.0 / slowdown, 1) if (math.isfinite(slowdown) and slowdown > 0) else 1.0
         except (TypeError, ValueError):
             speed = 1.0
         return LiveValue(
@@ -1241,22 +1279,22 @@ def _probe_one(ctx: _ProbeContext, key: str) -> LiveValue:
             source=res.rel_path or "conf/animations.kdl", config_id=res.config_id or "niri.animations",
             path=res.path, line=res.line, detail=res.summary_text(),
         )
+    res = ctx.kdl().effective(("overview", "zoom"))
+    if res.effective is None:
+        return _cached_fallback(key, config_id="niri.animations", source="conf/animations.kdl")
+    try:
+        zoom_raw = float(res.value)
+        zoom_pct = int(round(zoom_raw * 100)) if math.isfinite(zoom_raw) else 50
+    except (TypeError, ValueError):
+        zoom_pct = 50
+    return LiveValue(
+        key=key, value=zoom_pct, disk=zoom_pct, sync=SYNC_LIVE,
+        source=res.rel_path or "conf/animations.kdl", config_id=res.config_id or "niri.animations",
+        path=res.path, line=res.line, detail=res.summary_text(),
+    )
 
-    if key == "desktop.overview_zoom":
-        res = ctx.kdl().effective(("overview", "zoom"))
-        if res.effective is None:
-            return _cached_fallback(key, config_id="niri.animations", source="conf/animations.kdl")
-        try:
-            zoom_pct = int(round(float(res.value) * 100))
-        except (TypeError, ValueError):
-            zoom_pct = 50
-        return LiveValue(
-            key=key, value=zoom_pct, disk=zoom_pct, sync=SYNC_LIVE,
-            source=res.rel_path or "conf/animations.kdl", config_id=res.config_id or "niri.animations",
-            path=res.path, line=res.line, detail=res.summary_text(),
-        )
 
-    # 10. Appearance keys
+def _probe_appearance_key(ctx: _ProbeContext, key: str) -> LiveValue:
     if key == "appearance.icon_theme":
         live_v = ctx.gsettings("icon-theme")
         gtk_ini = _xdg_config() / "gtk-3.0/settings.ini"
@@ -1264,18 +1302,13 @@ def _probe_one(ctx: _ProbeContext, key: str) -> LiveValue:
         if live_v is None and disk_v is None:
             return _cached_fallback(key, source="gsettings icon-theme")
         val = live_v if live_v is not None else disk_v
-        if live_v is not None and disk_v is not None and live_v != disk_v:
-            sync = SYNC_DRIFT
-            detail = f"gsettings={live_v} vs gtk-3.0={disk_v}"
-        else:
-            sync = SYNC_LIVE
-            detail = ""
+        drifted = live_v is not None and disk_v is not None and live_v != disk_v
         return LiveValue(
-            key=key, value=val, disk=disk_v, sync=sync,
+            key=key, value=val, disk=disk_v, sync=SYNC_DRIFT if drifted else SYNC_LIVE,
             source="gsettings icon-theme", config_id=None,
-            path=str(gtk_ini) if gtk_ini.is_file() else None, line=disk_line, detail=detail,
+            path=str(gtk_ini) if gtk_ini.is_file() else None, line=disk_line,
+            detail=f"gsettings={live_v} vs gtk-3.0={disk_v}" if drifted else "",
         )
-
     if key == "appearance.cursor_theme":
         res = ctx.kdl().effective(("cursor", "xcursor-theme"))
         gs_v = ctx.gsettings("cursor-theme")
@@ -1283,79 +1316,41 @@ def _probe_one(ctx: _ProbeContext, key: str) -> LiveValue:
         if niri_v is None and gs_v is None:
             return _cached_fallback(key, config_id="niri.input", source="conf/input.kdl")
         val = niri_v if niri_v is not None else gs_v
-        if niri_v is not None and gs_v is not None and niri_v != gs_v:
-            sync = SYNC_DRIFT
-            detail = f"niri={niri_v} vs gsettings={gs_v}"
-        else:
-            sync = SYNC_LIVE
-            detail = res.summary_text()
+        drifted = niri_v is not None and gs_v is not None and niri_v != gs_v
         return LiveValue(
-            key=key, value=val, disk=niri_v, sync=sync,
+            key=key, value=val, disk=niri_v, sync=SYNC_DRIFT if drifted else SYNC_LIVE,
             source="conf/input.kdl", config_id=res.config_id or "niri.input",
-            path=res.path, line=res.line, detail=detail,
+            path=res.path, line=res.line,
+            detail=f"niri={niri_v} vs gsettings={gs_v}" if drifted else res.summary_text(),
         )
+    res = ctx.kdl().effective(("window-rule:global", "geometry-corner-radius"))
+    if res.effective is None:
+        return _cached_fallback(key, config_id="niri.windows", source="conf/windows.kdl")
+    try:
+        rad_raw = float(res.value)
+        rad = int(round(rad_raw)) if math.isfinite(rad_raw) else 18
+    except (TypeError, ValueError):
+        rad = 18
+    return LiveValue(
+        key=key, value=rad, disk=rad, sync=SYNC_LIVE,
+        source=res.rel_path or "conf/windows.kdl", config_id=res.config_id or "niri.windows",
+        path=res.path, line=res.line, detail=res.summary_text(),
+    )
 
-    if key == "appearance.corner_radius":
-        res = ctx.kdl().effective(("window-rule:global", "geometry-corner-radius"))
-        if res.effective is None:
-            return _cached_fallback(key, config_id="niri.windows", source="conf/windows.kdl")
-        try:
-            rad = int(round(float(res.value)))
-        except (TypeError, ValueError):
-            rad = 18
-        return LiveValue(
-            key=key, value=rad, disk=rad, sync=SYNC_LIVE,
-            source=res.rel_path or "conf/windows.kdl", config_id=res.config_id or "niri.windows",
-            path=res.path, line=res.line, detail=res.summary_text(),
-        )
 
-    # 11. Capture save dir
-    if key == "capture.save_dir":
-        res = ctx.kdl().effective(("screenshot-path",))
-        if res.effective is None or not isinstance(res.value, str):
-            return _cached_fallback(key, config_id="niri.startup", source="conf/01-startup.kdl")
-        raw_p = res.value.strip()
-        save_dir = str(Path(raw_p).parent) if "/" in raw_p else raw_p
-        return LiveValue(
-            key=key, value=save_dir, disk=save_dir, sync=SYNC_LIVE,
-            source=res.rel_path or "conf/01-startup.kdl", config_id=res.config_id or "niri.startup",
-            path=res.path, line=res.line, detail=res.summary_text(),
-        )
+def _probe_power_key(ctx: _ProbeContext, key: str) -> LiveValue:
+    src_path, blur_v, failed_v, lmap = ctx.swaylock_conf()
+    target_val, line_key = (blur_v, "scaling") if key == "power.lock_blur" else (failed_v, "show-failed-attempts")
+    if target_val is None:
+        return _cached_fallback(key, config_id="desk.swaylock", source=str(src_path))
+    return LiveValue(
+        key=key, value=target_val, disk=target_val, sync=SYNC_LIVE,
+        source=src_path.name, config_id="desk.swaylock",
+        path=str(src_path), line=lmap.get(line_key),
+    )
 
-    # 12. Security mic mute
-    if key == "security.kill_mic":
-        res = ctx._run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"], cap=1.0)
-        if res and res.returncode == 0:
-            muted = "[MUTED]" in res.stdout
-            return LiveValue(
-                key=key, value=muted, disk=None, sync=SYNC_LIVE,
-                source="wpctl get-volume @DEFAULT_AUDIO_SOURCE@", config_id=None,
-                path=None, line=None, detail=res.stdout.strip(),
-            )
-        return _cached_fallback(key, source="wpctl get-volume @DEFAULT_AUDIO_SOURCE@")
 
-    # 13. Power / Lockscreen
-    if key in ("power.lock_blur", "power.lock_show_failed"):
-        gen_path = ctx.base / "theme/swaylock.conf"
-        src_path = gen_path if gen_path.is_file() else (ctx.base / "swaylock/config")
-        blur_v, failed_v, lmap = _parse_swaylock_conf(src_path)
-        if key == "power.lock_blur":
-            if blur_v is None:
-                return _cached_fallback(key, config_id="desk.swaylock", source=str(src_path))
-            return LiveValue(
-                key=key, value=blur_v, disk=blur_v, sync=SYNC_LIVE,
-                source=src_path.name, config_id="desk.swaylock",
-                path=str(src_path), line=lmap.get("scaling"),
-            )
-        if failed_v is None:
-            return _cached_fallback(key, config_id="desk.swaylock", source=str(src_path))
-        return LiveValue(
-            key=key, value=failed_v, disk=failed_v, sync=SYNC_LIVE,
-            source=src_path.name, config_id="desk.swaylock",
-            path=str(src_path), line=lmap.get("show-failed-attempts"),
-        )
-
-    # 14. Notifications
+def _probe_notif_key(ctx: _ProbeContext, key: str) -> LiveValue:
     if key == "notif.focus_mode":
         res = ctx._run(["swaync-client", "-D"], cap=1.0)
         import frontend_state
@@ -1369,7 +1364,7 @@ def _probe_one(ctx: _ProbeContext, key: str) -> LiveValue:
             )
             if dnd_on and stored not in ("work", "gaming", "sleep") and gaming_auto_dnd:
                 return LiveValue(
-                    key=key, value="gaming", disk="gaming", sync=SYNC_LIVE,
+                    key=key, value="gaming", disk=stored, sync=SYNC_LIVE,
                     source="swaync-client -D (gaming auto-DND)", config_id=None, path=None, line=None,
                     detail="gaming auto-DND active (swaync DND=true)",
                 )
@@ -1394,37 +1389,128 @@ def _probe_one(ctx: _ProbeContext, key: str) -> LiveValue:
             )
         return _cached_fallback(key, source="swaync-client -D")
 
-    if key == "notif.toast_timeout":
-        cfg_path = ctx.base / "swaync/config.json"
-        live_path = ctx.base / "theme/swaync.json"
-        if not cfg_path.is_file():
-            return _cached_fallback(key, config_id="desk.swaync", source="swaync/config.json")
-        try:
-            text = cfg_path.read_text(encoding="utf-8")
-            data = json.loads(text)
-            disk_val = int(data.get("timeout", 6))
-            live_val = disk_val
-            if live_path.is_file():
-                try:
-                    live_val = int(json.loads(live_path.read_text(encoding="utf-8")).get("timeout", disk_val))
-                except (OSError, ValueError):
-                    live_val = disk_val
-            line_no = None
-            for i, ln in enumerate(text.splitlines(), start=1):
-                if '"timeout"' in ln:
-                    line_no = i
-                    break
-            sync = SYNC_LIVE if live_val == disk_val else SYNC_DRIFT
-            detail = "" if sync == SYNC_LIVE else f"theme/swaync.json timeout={live_val}, swaync/config.json={disk_val}"
-            return LiveValue(
-                key=key, value=live_val, disk=disk_val, sync=sync,
-                source="theme/swaync.json" if live_path.is_file() else "swaync/config.json",
-                config_id="desk.swaync",
-                path=str(cfg_path), line=line_no, detail=detail,
-            )
-        except (OSError, ValueError) as err:
-            return _cached_fallback(key, config_id="desk.swaync", source="swaync/config.json", detail=str(err))
+    cfg_path = ctx.base / "swaync/config.json"
+    live_path = ctx.base / "theme/swaync.json"
+    if not cfg_path.is_file():
+        return _cached_fallback(key, config_id="desk.swaync", source="swaync/config.json")
+    try:
+        text = cfg_path.read_text(encoding="utf-8")
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError("swaync/config.json root is not an object")
+        disk_val = int(data.get("timeout", 6))
+        live_val = disk_val
+        if live_path.is_file():
+            try:
+                live_data = json.loads(live_path.read_text(encoding="utf-8"))
+                if isinstance(live_data, dict):
+                    live_val = int(live_data.get("timeout", disk_val))
+            except (OSError, ValueError, TypeError):
+                live_val = disk_val
+        line_no = next((i for i, ln in enumerate(text.splitlines(), start=1) if '"timeout"' in ln), None)
+        sync = SYNC_LIVE if live_val == disk_val else SYNC_DRIFT
+        detail = "" if sync == SYNC_LIVE else f"theme/swaync.json timeout={live_val}, swaync/config.json={disk_val}"
+        return LiveValue(
+            key=key, value=live_val, disk=disk_val, sync=sync,
+            source="theme/swaync.json" if live_path.is_file() else "swaync/config.json",
+            config_id="desk.swaync",
+            path=str(cfg_path), line=line_no, detail=detail,
+        )
+    except (OSError, ValueError, TypeError) as err:
+        return _cached_fallback(key, config_id="desk.swaync", source="swaync/config.json", detail=str(err))
 
+
+def _probe_capture_save_dir(ctx: _ProbeContext, key: str) -> LiveValue:
+    res = ctx.kdl().effective(("screenshot-path",))
+    if res.effective is None or not isinstance(res.value, str):
+        return _cached_fallback(key, config_id="niri.startup", source="conf/01-startup.kdl")
+    raw_p = res.value.strip()
+    save_dir = str(Path(raw_p).parent) if "/" in raw_p else raw_p
+    return LiveValue(
+        key=key, value=save_dir, disk=save_dir, sync=SYNC_LIVE,
+        source=res.rel_path or "conf/01-startup.kdl", config_id=res.config_id or "niri.startup",
+        path=res.path, line=res.line, detail=res.summary_text(),
+    )
+
+
+def _probe_kill_mic(ctx: _ProbeContext, key: str) -> LiveValue:
+    res = ctx._run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"], cap=1.0)
+    if res and res.returncode == 0:
+        return LiveValue(
+            key=key, value="[MUTED]" in res.stdout, disk=None, sync=SYNC_LIVE,
+            source="wpctl get-volume @DEFAULT_AUDIO_SOURCE@", config_id=None,
+            path=None, line=None, detail=res.stdout.strip(),
+        )
+    return _cached_fallback(key, source="wpctl get-volume @DEFAULT_AUDIO_SOURCE@")
+
+
+_EXACT_HANDLERS = {
+    "perf.swappiness": _probe_perf_key,
+    "perf.scx_scheduler": _probe_perf_key,
+    "perf.earlyoom_enabled": _probe_perf_key,
+    "perf.auto_dynamic": _probe_perf_key,
+    "perf.work_mode": _probe_perf_key,
+    "perf.gaming_auto_dnd": _probe_perf_key,
+    "perf.gaming_pause_wallpaper": _probe_perf_key,
+    "perf.gaming_vrr": _probe_perf_key,
+    "perf.gaming_low_latency_audio": _probe_perf_key,
+    "gaming.mangohud_preset": _probe_gaming_key,
+    "gaming.mangohud_position": _probe_gaming_key,
+    "gaming.waydroid_clipboard": _probe_gaming_key,
+    "gaming.waydroid_multiwindow": _probe_gaming_key,
+    "net.metered": _probe_network_key,
+    "net.dns_preset": _probe_network_key,
+    "net.ipv6_mode": _probe_network_key,
+    "net.tailscale_active": _probe_network_key,
+    "sound.pw_samplerate": _probe_sound_key,
+    "sound.pw_quantum": _probe_sound_key,
+    "sound.easyeffects_enabled": _probe_sound_key,
+    "desktop.anim_speed": _probe_desktop_key,
+    "desktop.overview_zoom": _probe_desktop_key,
+    "appearance.icon_theme": _probe_appearance_key,
+    "appearance.cursor_theme": _probe_appearance_key,
+    "appearance.corner_radius": _probe_appearance_key,
+    "capture.save_dir": _probe_capture_save_dir,
+    "security.kill_mic": _probe_kill_mic,
+    "power.lock_blur": _probe_power_key,
+    "power.lock_show_failed": _probe_power_key,
+    "notif.focus_mode": _probe_notif_key,
+    "notif.toast_timeout": _probe_notif_key,
+}
+
+
+def _probe_one(ctx: _ProbeContext, key: str) -> LiveValue:
+    if key in _PREF_KEYS:
+        import frontend_state
+        val = frontend_state.get(key)
+        return LiveValue(
+            key=key, value=val, disk=val, sync=SYNC_PREF,
+            source="omni_frontend_state.json", config_id=None,
+            path=str(frontend_state.state_path()), line=None,
+        )
+    handler = _EXACT_HANDLERS.get(key)
+    if handler is not None:
+        return handler(ctx, key)
+    if key.startswith("net.proxy_"):
+        return _probe_proxy_key(ctx, key)
+    if key == "bt.discoverable_timeout":
+        return _probe_bluetooth_key(key)
+    if key == "displays.ddc_contrast":
+        return _probe_ddc_contrast(key)
+    if key == "vm.libvirt_autostart":
+        units = ctx.system_units()
+        unit = resolve_libvirt_socket(units)
+        return _probe_unit(key, unit, units.get(unit), scope="system")
+    if key == "remote.sunshine_enabled":
+        units = ctx.user_units()
+        unit = resolve_sunshine_unit(units)
+        return _probe_unit(key, unit, units.get(unit), scope="user")
+    if key in _SYSTEM_UNIT_KEYS:
+        unit = _SYSTEM_UNIT_KEYS[key]
+        return _probe_unit(key, unit, ctx.system_units().get(unit), scope="system")
+    if key in _USER_UNIT_KEYS:
+        unit = _USER_UNIT_KEYS[key]
+        return _probe_unit(key, unit, ctx.user_units().get(unit), scope="user")
     return _cached_fallback(key, source="unmapped", detail=f"no probe for {key}")
 
 
@@ -1450,6 +1536,9 @@ def probe_live_values(keys: Iterable[str], *, base: Path | None = None,
         try:
             import frontend_state
             for key, lv in results.items():
+                if key == "notif.focus_mode" and "gaming auto-DND" in lv.source:
+                    # Never overwrite the user's persisted focus mode with temporary gaming auto-DND.
+                    continue
                 if lv.sync not in (SYNC_UNKNOWN, SYNC_ABSENT) and lv.value is not None:
                     frontend_state.mirror(key, lv.value)
         except Exception:

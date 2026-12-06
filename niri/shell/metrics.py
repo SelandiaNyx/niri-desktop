@@ -35,6 +35,15 @@ _CARD_RE = re.compile(r"card\d+")
 _PCI_ADDR_RE = re.compile(r"[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
 _PCI_SPLIT_RE = re.compile(r"[:.]")
 _HEX4 = frozenset("0123456789abcdefABCDEF")
+# Slow management-bus hwmon chips (NVMe SMART wakes drives from APST; DDR5 SPD5118 uses SMBus/I2C).
+_SLOW_HWMON_CHIPS = frozenset({"nvme", "spd5118"})
+_SLOW_TEMP_TTL = 30.0
+_HWMON_TOPOLOGY_TTL = 30.0
+_SKIP_MOUNT_FS = frozenset({
+    "nfs", "nfs4", "cifs", "smbfs", "fuse.sshfs", "autofs",
+    "fuse.gvfsd-fuse", "fuse.rclone", "9p", "ceph", "davfs",
+})
+_AMD_APU_MAX_VRAM_BYTES = 2 * 1024 ** 3
 
 
 def read_text(path: Path) -> str:
@@ -215,6 +224,9 @@ class MetricsSampler:
         self.gpu_read_allowed = lambda: True
         self._previous_i915_rc6 = {}
         self._previous_gpu_energy = {}
+        self._hwmon_topology = None  # (ts, dir_mtime_ns, entries)
+        self._thermal_topology = None  # (ts, dir_mtime_ns, entries)
+        self._slow_temp_cache = {}  # resolved_path -> (ts, celsius_or_none)
 
     def _cached_inventory(self, key, seconds, load):
         now = self.clock()
@@ -309,9 +321,10 @@ class MetricsSampler:
             if not mount.startswith("/"):
                 continue
             mounts[mount] = dict(mount=mount, device=source, filesystem=tail[0], total=None, used=None, free=None, percent=None)
-        for row in list(mounts.values())[:64]:
-            # Do not let an unavailable network/autofs mount stall all metrics.
-            if row["filesystem"] in ("nfs", "nfs4", "cifs", "smbfs", "fuse.sshfs", "autofs"):
+        ordered = sorted(mounts.values(), key=lambda row: row["mount"])[:64]
+        for row in ordered:
+            # Do not let an unavailable network/FUSE/autofs mount stall all metrics.
+            if row["filesystem"] in _SKIP_MOUNT_FS:
                 continue
             try:
                 usage = self.disk_usage(Path(row["mount"]))
@@ -319,7 +332,7 @@ class MetricsSampler:
                            percent=100 * usage.used / usage.total if usage.total else None)
             except OSError:
                 pass
-        return sorted(mounts.values(), key=lambda row: row["mount"])[:64]
+        return ordered
 
     def _processes(self, now):
         try:
@@ -329,7 +342,8 @@ class MetricsSampler:
         elapsed = now - self.previous_process_time if self.previous_process_time is not None else 0
         previous, current, rows = self.previous_processes, {}, []
         try:
-            proc_entries = list(os.scandir(self.proc))
+            with os.scandir(self.proc) as proc_iter:
+                proc_entries = list(proc_iter)
         except OSError:
             proc_entries = []
         for entry in proc_entries:
@@ -452,37 +466,115 @@ class MetricsSampler:
         return {"interface": primary, "down_bps": selected.get("down_bps"),
                 "up_bps": selected.get("up_bps"), "interfaces": rows}
 
-    def _temperatures(self):
+    @staticmethod
+    def _dir_mtime_ns(path: Path) -> int | None:
+        try:
+            return path.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def _get_hwmon_topology(self, now: float) -> list[tuple[str, str, Path, list[tuple[Path, Path, str]]]]:
+        hwmon_root = self.sys / "class/hwmon"
+        mtime_ns = self._dir_mtime_ns(hwmon_root)
+        cached = self._hwmon_topology
+        if (cached is not None and cached[1] == mtime_ns and mtime_ns is not None
+                and now >= cached[0] and now - cached[0] < _HWMON_TOPOLOGY_TTL):
+            return cached[2]
+        entries: list[tuple[str, str, Path, list[tuple[Path, Path, str]]]] = []
+        seen: set[Path] = set()
+        if mtime_ns is not None:
+            for directory in sorted(hwmon_root.glob("hwmon*")):
+                chip = read_text(directory / "name") or directory.name
+                chip_low = chip.lower()
+                rt_status = directory / "device/power/runtime_status"
+                sensors: list[tuple[Path, Path, str]] = []
+                for path in sorted(directory.glob("temp*_input")):
+                    try:
+                        resolved = path.resolve()
+                    except OSError:
+                        resolved = path
+                    if resolved in seen:
+                        continue
+                    seen.add(resolved)
+                    label = read_text(path.with_name(path.name.replace("_input", "_label")))
+                    sensors.append((path, resolved, f"{chip} · {label or path.stem}"))
+                entries.append((chip, chip_low, rt_status, sensors))
+        self._hwmon_topology = (now, mtime_ns, entries)
+        return entries
+
+    def _get_thermal_topology(self, now: float) -> list[tuple[Path, str]]:
+        thermal_root = self.sys / "class/thermal"
+        mtime_ns = self._dir_mtime_ns(thermal_root)
+        cached = self._thermal_topology
+        if (cached is not None and cached[1] == mtime_ns and mtime_ns is not None
+                and now >= cached[0] and now - cached[0] < _HWMON_TOPOLOGY_TTL):
+            return cached[2]
+        entries: list[tuple[Path, str]] = []
+        if mtime_ns is not None:
+            for directory in sorted(thermal_root.glob("thermal_zone*")):
+                entries.append((directory / "temp", read_text(directory / "type") or directory.name))
+        self._thermal_topology = (now, mtime_ns, entries)
+        return entries
+
+    def _temperatures(self, *, now: float | None = None, temp_cache: dict[Path, float | None] | None = None):
+        ts = self.clock() if now is None else now
         readings = []
-        seen = set()
-        for directory in sorted((self.sys / "class/hwmon").glob("hwmon*")):
-            chip = read_text(directory / "name") or directory.name
+        topology = self._get_hwmon_topology(ts)
+        rescan = False
+        for chip, chip_low, rt_status, sensors in topology:
             # xe hwmon callbacks acquire runtime-PM references: even a decorative
             # temperature read can wake an otherwise suspended discrete card.
-            if read_text(directory / "device/power/runtime_status") in ("suspended", "suspending", "resuming"):
+            if read_text(rt_status) in ("suspended", "suspending", "resuming"):
                 if self.detailed:
                     readings.append({"name": chip, "celsius": None})
                 continue
-            for path in sorted(directory.glob("temp*_input")):
-                value = number(read_text(path), -50000, 200000)
+            is_slow = chip_low in _SLOW_HWMON_CHIPS
+            for path, resolved, display_name in sensors:
+                if temp_cache is not None and resolved in temp_cache:
+                    value = temp_cache[resolved]
+                elif is_slow:
+                    cached_slow = self._slow_temp_cache.get(resolved)
+                    if cached_slow is not None and ts >= cached_slow[0] and ts - cached_slow[0] < _SLOW_TEMP_TTL:
+                        value = cached_slow[1]
+                    else:
+                        try:
+                            raw = path.read_text(errors="replace").strip()
+                        except FileNotFoundError:
+                            rescan = True
+                            raw = ""
+                        except OSError:
+                            raw = ""
+                        value = number(raw, -50000, 200000)
+                        self._slow_temp_cache[resolved] = (ts, value)
+                else:
+                    try:
+                        raw = path.read_text(errors="replace").strip()
+                    except FileNotFoundError:
+                        rescan = True
+                        raw = ""
+                    except OSError:
+                        raw = ""
+                    value = number(raw, -50000, 200000)
                 if value is None and not self.detailed:
                     continue
-                resolved = path.resolve()
-                if resolved in seen:
-                    continue
-                seen.add(resolved)
-                label = read_text(path.with_name(path.name.replace("_input", "_label")))
-                readings.append({"name": f"{chip} · {label or path.stem}", "celsius": value / 1000 if value is not None else None})
-        if not any(item['celsius'] is not None for item in readings):
-            for directory in sorted((self.sys / "class/thermal").glob("thermal_zone*")):
-                value = number(read_text(directory / "temp"), -50000, 200000)
+                readings.append({"name": display_name, "celsius": value / 1000 if value is not None else None})
+        if rescan:
+            self._hwmon_topology = None
+        if not any(item["celsius"] is not None for item in readings):
+            for temp_path, zone_name in self._get_thermal_topology(ts):
+                value = number(read_text(temp_path), -50000, 200000)
                 if value is not None or self.detailed:
-                    readings.append({"name": read_text(directory / "type") or directory.name,
-                                     "celsius": value / 1000 if value is not None else None})
+                    readings.append({"name": zone_name, "celsius": value / 1000 if value is not None else None})
         return readings
 
     @staticmethod
-    def _classify_gpu_role(vendor_id: str, driver: str | None, address: str | None) -> str:
+    def _classify_gpu_role(
+        vendor_id: str,
+        driver: str | None,
+        address: str | None,
+        *,
+        vram_bytes: float | int | None = None,
+    ) -> str:
         low_v = (vendor_id or "").lower()
         low_a = (address or "").lower()
         if low_v == "0x10de" or driver in ("nvidia", "nouveau"):
@@ -492,6 +584,8 @@ class MetricsSampler:
                 return "igpu"
             if driver == "xe" or (low_a and not low_a.startswith("0000:00:")):
                 return "dgpu"
+            return "igpu"
+        if low_v == "0x1002" and vram_bytes is not None and 0 < vram_bytes <= _AMD_APU_MAX_VRAM_BYTES:
             return "igpu"
         if low_a.startswith("0000:00:"):
             return "igpu"
@@ -538,18 +632,21 @@ class MetricsSampler:
                     if val is not None:
                         return round(val / 1e6, 1)
         chosen_energy = None
+        chosen_label = ""
         fallback_energy = None
         for hw in hwmons:
             for path in sorted(hw.glob("energy*_input")):
                 lbl = read_text(path.with_name(path.name.replace("_input", "_label"))).lower()
                 if lbl == "card":
                     chosen_energy = path
+                    chosen_label = "card"
                     break
                 if lbl == "pkg" and chosen_energy is None:
                     chosen_energy = path
+                    chosen_label = "pkg"
                 if fallback_energy is None:
                     fallback_energy = path
-            if chosen_energy is not None:
+            if chosen_label == "card":
                 break
         energy_path = chosen_energy or fallback_energy
         if energy_path is None:
@@ -629,7 +726,7 @@ class MetricsSampler:
             if driver == "i915":
                 self._sample_i915_rc6(address, card, now)
 
-    def _gpus(self, *, probe_clients=True):
+    def _gpus(self, *, probe_clients=True, temp_cache: dict[Path, float | None] | None = None):
         now = self.clock()
         readings, seen, nvidia_paths, pci_readings = [], set(), [], {}
         client_devices, client_readings, nvidia_targets = {}, {}, []
@@ -651,9 +748,17 @@ class MetricsSampler:
             if vendor == "NVIDIA":
                 nvidia_paths.append(device)
             suspended_card = read_text(device / "power/runtime_status") in ("suspended", "suspending", "resuming")
-            temperatures = [] if suspended_card else [number(read_text(path), -50000, 200000)
-                            for path in device.glob("hwmon/hwmon*/temp*_input")]
-            temperatures = [value / 1000 for value in temperatures if value is not None]
+            temperatures = []
+            if not suspended_card:
+                for path in device.glob("hwmon/hwmon*/temp*_input"):
+                    val_mc = number(read_text(path), -50000, 200000)
+                    if temp_cache is not None:
+                        try:
+                            temp_cache[path.resolve()] = val_mc
+                        except OSError:
+                            pass
+                    if val_mc is not None:
+                        temperatures.append(val_mc / 1000)
             driver_path = device / "driver"
             driver = driver_path.resolve().name if driver_path.exists() else None
             address = resolved.name if _PCI_ADDR_RE.fullmatch(resolved.name) else None
@@ -663,22 +768,23 @@ class MetricsSampler:
             fan_rpm = None
             if not suspended_card and self.detailed:
                 freq_mhz, max_freq_mhz = self._read_gpu_clocks(card, device, driver)
-                if probe_clients:
+                if probe_clients and self.gpu_read_allowed():
                     power_w = self._sample_gpu_power(hw_key, device, now)
                 fan_rpm = self._read_gpu_fan_rpm(device)
             elif suspended_card:
                 self._previous_i915_rc6.pop(hw_key, None)
                 self._previous_gpu_energy.pop(hw_key, None)
+            mem_total = None if suspended_card else number(read_text(device / "mem_info_vram_total"), 0)
             reading = {
                 "card": card.name,
                 "pci_address": address,
-                "role": self._classify_gpu_role(vendor_id, driver, address),
+                "role": self._classify_gpu_role(vendor_id, driver, address, vram_bytes=mem_total),
                 "name": read_text(device / "product_name") or
                         (self._pci_name(vendor_id, device_id) if self.detailed else None) or f"{vendor} · {card.name}",
                 "percent": None if suspended_card else number(read_text(device / "gpu_busy_percent"), 0, 100),
                 "temperature": max(temperatures) if temperatures else None,
                 "memory_used": None if suspended_card else number(read_text(device / "mem_info_vram_used"), 0),
-                "memory_total": None if suspended_card else number(read_text(device / "mem_info_vram_total"), 0),
+                "memory_total": mem_total,
                 "freq_mhz": freq_mhz,
                 "max_freq_mhz": max_freq_mhz,
                 "power_w": power_w,
@@ -698,7 +804,7 @@ class MetricsSampler:
                 if probe_clients and self.detailed and reading['percent'] is None and reading['driver'] in ('i915', 'xe', 'amdgpu'):
                     client_devices[address] = device
                     client_readings[address] = reading
-            if probe_clients and self.detailed and not suspended_card and reading['percent'] is None and driver == 'i915':
+            if probe_clients and self.detailed and not suspended_card and reading['percent'] is None and driver == 'i915' and self.gpu_read_allowed():
                 rc6 = self._sample_i915_rc6(hw_key, card, now)
                 if rc6 is not None:
                     i915_rc6_readings[hw_key] = (reading, rc6)
@@ -834,8 +940,11 @@ class MetricsSampler:
             disk = None
         uptime = read_text(self.proc / "uptime").split()
         load = [number(field, 0) for field in read_text(self.proc / "loadavg").split()[:3]]
+        temp_cache: dict[Path, float | None] = {}
         result = {"cpu_percent": self._cpu(), "memory": memory, "swap": swap,
-                "network": network, "gpus": self._gpus(), "temperatures": self._temperatures(),
+                "network": network,
+                "gpus": self._gpus(temp_cache=temp_cache),
+                "temperatures": self._temperatures(now=now, temp_cache=temp_cache),
                 "disk": disk, "uptime_seconds": number(uptime[0], 0) if uptime else None,
                 "load_average": load if len(load) == 3 and None not in load else None}
         if self.detailed:

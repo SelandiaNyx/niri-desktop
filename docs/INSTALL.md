@@ -23,11 +23,12 @@
 | Niri 渲染守护 drop-in | `~/.config/systemd/user/niri.service.d/10-gpu-render-guard.conf` |
 | 桌面用户服务 | `~/.config/systemd/user/selandia-niri.target`、`selandia-niri@.service`、`selandia-lock@.service` |
 | 壁纸音频顺序 drop-in | `~/.config/systemd/user/selandia-niri@wallpaper.service.d/10-audio-order.conf` |
-| Portal 选择 | `~/.config/xdg-desktop-portal/niri-portals.conf` |
+| SwayNC 托管 drop-in | `~/.config/systemd/user/swaync.service.d/10-selandia.conf` |
+| Portal 选择 | `~/.config/xdg-desktop-portal/niri-portals.conf`、`~/.config/xdg-desktop-portal-wlr/config` |
 | 偏好、部署清单、回滚备份 | `~/.local/state/selandia-niri/` |
 | 壁纸预览缓存 | `~/.cache/selandia-niri/wallpapers/` |
 
-共托管 **7** 处配置与服务路径，支持 `XDG_CONFIG_HOME`、`XDG_STATE_HOME`、`XDG_CACHE_HOME`。主题设置会统一同步受管理的跨生态应用外观（`Alacritty`、`Fish`、`Bash`、`btop`、`cava`、`Fcitx5+Rime`、`GTK 3/4`、`Qt 6/KDE`、`mpv`），并在状态目录记录原设置用于卸载恢复。默认输入法包含 `fcitx5-rime`。请保留解压目录及路径；它不是安装后可以删除的临时文件夹。
+共托管 **9** 处配置与服务路径，支持 `XDG_CONFIG_HOME`、`XDG_STATE_HOME`、`XDG_CACHE_HOME`。主题设置会统一同步受管理的跨生态应用外观（`Alacritty`、`Fish`、`Bash`、`btop`、`cava`、`Fcitx5+Rime`、`GTK 3/4`、`Qt 6/KDE`、`mpv`），并在状态目录记录原设置用于卸载恢复。默认输入法包含 `fcitx5-rime`。请保留解压目录及路径；它不是安装后可以删除的临时文件夹。
 
 ```bash
 ./control.sh update                 # 完整更新 Arch 软件包并应用本地配置
@@ -158,4 +159,4 @@ Super+A 打开聊天。顶部可切换本地 Ollama、中转站、Google Gemini�
 
 官方包 `alacritty`、`rust`、`gtk-layer-shell`、`fcitx5-rime` 等随必需依赖安装。必需 AUR 为 `eww`、`anyrun`（含 `anyrun-provider`，运行 `paru -S --needed eww anyrun` 或 `yay -S --needed eww anyrun`）。交互安装需要用户在当前终端输入 sudo 密码；非交互安装打印完整命令并停止部署，不能把空白顶栏作为成功。
 
-`Waybar`、`Kitty`、`Fuzzel`、`pavucontrol`、`blueman`、`network-manager-applet`、`polkit-kde-agent` 均已移除，不再声明、安装或导出。应用启动统一由 Anyrun 负责；剪贴板历史、电源菜单、Polkit 鉴权及音视频/网络/蓝牙管理均由控制中心与原生 GTK3 浮层提供。通知/壁纸/空闲/锁屏保留的理由见 [组件清单](../docs/RUST_COMPONENTS.md)，离线包与源码恢复见 [恢复方法](../docs/EMERGENCY_COMPONENTS.md)。
+`Waybar`、`Kitty`、`Fuzzel`、`pavucontrol`、`blueman`、`network-manager-applet`、`polkit-kde-agent`、`playerctl`、`bluez-utils`、`brightnessctl`、`xdg-desktop-portal-gnome`、`nautilus` 均已移除，不再声明、安装或导出。应用启动统一由 Anyrun 负责；剪贴板历史、电源菜单、Polkit 鉴权、MPRIS 媒体键、BlueZ 蓝牙、内置背光及音视频/网络管理均由控制中心、原生 GTK3 浮层与 D-Bus/systemd 原生后端提供，屏幕共享改用 `xdg-desktop-portal-wlr` + `xdg-desktop-portal-gtk`。通知/壁纸/空闲/锁屏保留的理由见 [组件清单](../docs/RUST_COMPONENTS.md)，离线包与源码恢复见 [恢复方法](../docs/EMERGENCY_COMPONENTS.md)。

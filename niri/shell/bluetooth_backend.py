@@ -44,7 +44,7 @@ def read_state() -> dict:
         res = _bus().call_sync(
             "org.bluez", "/", "org.freedesktop.DBus.ObjectManager",
             "GetManagedObjects", None, GLib.VariantType.new("(a{oa{sa{sv}}})"),
-            Gio.DBusCallFlags.NONE, 3000, None,
+            Gio.DBusCallFlags.NO_AUTO_START, 3000, None,
         )
         objects = res.unpack()[0]
     except GLib.Error as error:
@@ -62,6 +62,7 @@ def read_state() -> dict:
                 "powered": bool(adapter.get("Powered", False)),
                 "discovering": bool(adapter.get("Discovering", False)),
                 "discoverable": bool(adapter.get("Discoverable", False)),
+                "discoverable_timeout": adapter.get("DiscoverableTimeout"),
             })
         dev = ifaces.get("org.bluez.Device1")
         if dev is not None:
@@ -86,7 +87,12 @@ def read_state() -> dict:
     primary = adapters[0] if adapters else None
     if primary:
         devices = [d for d in devices if not d["adapter"] or d["adapter"] == primary["path"]]
-    devices.sort(key=lambda d: (not d["connected"], not d["paired"], -(d["rssi"] or -999), d["name"].casefold()))
+    devices.sort(key=lambda d: (
+        not d["connected"],
+        not d["paired"],
+        -(float(d["rssi"]) if isinstance(d["rssi"], (int, float)) and not isinstance(d["rssi"], bool) else -999.0),
+        d["name"].casefold(),
+    ))
     return {"available": primary is not None, "error": "", "adapter": primary, "devices": devices}
 
 

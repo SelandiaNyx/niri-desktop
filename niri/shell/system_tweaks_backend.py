@@ -44,36 +44,51 @@ def _atomic_write(path: Path, text: str, *, mode: int | None = None) -> None:
         raise
 
 
-def _validate_and_reload_niri(target_path: Path, new_text: str) -> tuple[bool, str]:
+def _validate_and_reload_niri(target_path: Path, new_text: str, *, base: Path | None = None) -> tuple[bool, str]:
     """Stage-validate a Niri KDL tree BEFORE writing to the live file, then reload."""
-    if shutil.which("niri") and (BASE / "config.kdl").is_file():
+    root = Path(base or BASE).resolve()
+    if shutil.which("niri") and (root / "config.kdl").is_file():
         try:
-            rel = target_path.resolve().relative_to(BASE.resolve())
+            rel = target_path.resolve().relative_to(root)
         except ValueError:
-            rel = None
+            return False, tr("Refusing to write Niri config outside base directory", "拒绝写入基准目录之外的 Niri 配置")
         with tempfile.TemporaryDirectory(prefix="selandia-niri-stage-") as tmp:
             stage = Path(tmp) / "niri"
-            for src in BASE.rglob("*.kdl"):
+            for src in root.rglob("*.kdl"):
+                if src.is_symlink():
+                    try:
+                        if not src.resolve().is_relative_to(root):
+                            continue
+                    except OSError:
+                        continue
                 if src.is_file():
-                    dest = stage / src.relative_to(BASE)
+                    dest = stage / src.relative_to(root)
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src, dest)
-            staged_target = (stage / rel) if rel is not None else (stage / target_path.name)
+            staged_target = stage / rel
             staged_target.parent.mkdir(parents=True, exist_ok=True)
+            if staged_target.is_symlink():
+                staged_target.unlink()
             staged_target.write_text(new_text, encoding="utf-8")
-            res = subprocess.run(
-                ["niri", "validate", "-c", str(stage / "config.kdl")],
-                capture_output=True, text=True, timeout=8,
-            )
+            try:
+                res = subprocess.run(
+                    ["niri", "validate", "-c", str(stage / "config.kdl")],
+                    capture_output=True, text=True, timeout=8,
+                )
+            except (OSError, subprocess.SubprocessError) as err:
+                return False, tr("Niri validation failed: ", "Niri 校验执行失败：") + str(err)
             if res.returncode != 0:
                 detail = (res.stderr or res.stdout).strip()[-240:]
                 return False, tr("Niri validation rejected change: ", "Niri 配置校验未通过，未写入磁盘：") + detail
     _atomic_write(target_path, new_text)
-    if shutil.which("niri") and os.environ.get("NIRI_SOCKET"):
-        reload_res = subprocess.run(
-            ["niri", "msg", "action", "load-config-file"],
-            capture_output=True, text=True, timeout=5, check=False,
-        )
+    if base is None and shutil.which("niri") and os.environ.get("NIRI_SOCKET"):
+        try:
+            reload_res = subprocess.run(
+                ["niri", "msg", "action", "load-config-file"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            return False, tr("Saved config, but live Niri reload failed: ", "配置已保存，但 Niri 热重载失败：") + str(err)
         if reload_res.returncode != 0:
             detail = (reload_res.stderr or reload_res.stdout).strip()[-180:]
             return False, tr("Saved config, but live Niri reload failed: ", "配置已保存，但 Niri 热重载失败：") + detail
@@ -126,7 +141,7 @@ def color_pick(fmt: str | None = None) -> tuple[bool, str]:
         if shutil.which("wl-copy"):
             subprocess.run(["wl-copy"], input=out, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
         if shutil.which("notify-send"):
-            subprocess.run(["notify-send", "-a", "Selandia Color Picker",
+            subprocess.run(["notify-send", "-a", "Selandia Color Picker", "--",
                             tr("Color Copied", "已复制取色"), out], timeout=3, check=False)
         return True, out
     except (OSError, ValueError, subprocess.SubprocessError) as err:
@@ -168,7 +183,7 @@ def ocr_clipboard(lang: str | None = None) -> tuple[bool, str]:
             subprocess.run(["wl-copy"], input=text, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
         if shutil.which("notify-send"):
             preview = text.replace("\n", " ")[:120]
-            subprocess.run(["notify-send", "-a", "Selandia OCR",
+            subprocess.run(["notify-send", "-a", "Selandia OCR", "--",
                             tr(f"OCR copied ({effective_lang})", f"已识字并复制（{effective_lang}）"),
                             preview], timeout=3, check=False)
         return True, tr(f"Recognized {len(text)} chars ({effective_lang})", f"已识别 {len(text)} 字（{effective_lang}）")
@@ -178,8 +193,14 @@ def ocr_clipboard(lang: str | None = None) -> tuple[bool, str]:
 
 def set_screenshot_dir(directory: str) -> tuple[bool, str]:
     """Update ``screenshot-path`` in ``niri/conf/01-startup.kdl`` safely."""
+    if not isinstance(directory, str):
+        return False, tr("Invalid screenshot directory path", "无效的截图保存路径")
     cleaned = directory.strip().rstrip("/")
-    if not cleaned or any(ch in cleaned for ch in ('"', "\n", "\r", ";")):
+    if (
+        not cleaned
+        or any(ch in cleaned for ch in ('"', "\\", ";", "\x00", "\n", "\r"))
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned)
+    ):
         return False, tr("Invalid screenshot directory path", "无效的截图保存路径")
     target = BASE / "conf/01-startup.kdl"
     if not target.is_file():
@@ -187,7 +208,7 @@ def set_screenshot_dir(directory: str) -> tuple[bool, str]:
     line = f'screenshot-path "{cleaned}/Screenshot from %Y-%m-%d %H-%M-%S.png"'
     text = target.read_text(encoding="utf-8")
     if re.search(r"^\s*screenshot-path\b.*$", text, re.MULTILINE):
-        updated = re.sub(r"^\s*screenshot-path\b.*$", line, text, count=1, flags=re.MULTILINE)
+        updated = re.sub(r"^\s*screenshot-path\b.*$", lambda _m: line, text, count=1, flags=re.MULTILINE)
     else:
         updated = text.rstrip() + "\n" + line + "\n"
     return _validate_and_reload_niri(target, updated)
@@ -355,10 +376,11 @@ def set_easyeffects_enabled(enabled: bool) -> tuple[bool, str]:
     import time
 
     uid_str = str(os.getuid())
-    ee_bin = shutil.which("easyeffects")
+    ee_bin = "/usr/bin/easyeffects" if os.access("/usr/bin/easyeffects", os.X_OK) else shutil.which("easyeffects")
     if enabled:
-        if not ee_bin:
+        if not ee_bin or any(ch in ee_bin for ch in ("\n", "\r", "\x00")):
             return False, tr("easyeffects is not installed", "未安装 easyeffects")
+        quoted_ee = '"' + ee_bin.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
         unit_path = easyeffects_unit_path()
         unit_text = (
             "# Managed by Selandia Control Center\n"
@@ -370,8 +392,8 @@ def set_easyeffects_enabled(enabled: bool) -> tuple[bool, str]:
             "\n"
             "[Service]\n"
             "Type=simple\n"
-            f"ExecStart={ee_bin} --service-mode\n"
-            f"ExecStop={ee_bin} -q\n"
+            f"ExecStart={quoted_ee} --service-mode\n"
+            f"ExecStop={quoted_ee} -q\n"
             "Restart=on-failure\n"
             "RestartSec=2\n"
             "\n"
@@ -442,22 +464,37 @@ def set_ddc_contrast(value: int) -> tuple[bool, str]:
     if not shutil.which("ddcutil"):
         return False, tr("ddcutil is not installed", "未安装 ddcutil")
     val = max(0, min(100, int(value)))
-    bus = None
+    bus: int | None = None
+    lock_cm = None
     try:
         import brightness
-        st = brightness.read_state()
-        for dev in st.get("devices") or []:
-            if dev.get("backend") == "ddc" and dev.get("bus") is not None:
-                bus = str(dev["bus"])
-                break
+        buses = brightness.discover_ddc_buses()
+        if buses:
+            bus = buses[0]
+        lock_cm = brightness.ddc_lock()
     except Exception:
         bus = None
+        lock_cm = None
+
+    raw_val = val
+    try:
+        import live_probe
+        max_vcp = live_probe.ddc_contrast_maximum(bus)
+        if max_vcp and max_vcp != 100:
+            raw_val = max(0, min(max_vcp, round(val * max_vcp / 100)))
+    except Exception:
+        pass
+
     cmd = ["ddcutil", "--noconfig", "--terse"]
     if bus is not None:
-        cmd.extend(["--bus", bus])
-    cmd.extend(["setvcp", "12", str(val)])
+        cmd.extend(["--bus", str(bus)])
+    cmd.extend(["setvcp", "12", str(raw_val)])
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        if lock_cm is not None:
+            with lock_cm:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        else:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
         if res.returncode == 0:
             try:
                 import live_probe
@@ -466,7 +503,7 @@ def set_ddc_contrast(value: int) -> tuple[bool, str]:
                 pass
             return True, tr(f"Monitor contrast set to {val}%", f"显示器硬件对比度已设为 {val}%")
         return False, (res.stderr or res.stdout).strip()[:160] or tr("DDC contrast failed", "DDC 对比度设置失败")
-    except (OSError, subprocess.SubprocessError) as err:
+    except (OSError, RuntimeError, subprocess.SubprocessError) as err:
         return False, str(err)
 
 
@@ -596,7 +633,10 @@ def apply_nm_policy(*, metered: bool | None = None, dns_preset: str | None = Non
                                          capture_output=True, text=True, timeout=6, check=False)
             reapplied = reapply_res.returncode == 0
         if not reapplied:
-            subprocess.run(["nmcli", "connection", "up", uuid], capture_output=True, text=True, timeout=8, check=False)
+            up_res = subprocess.run(["nmcli", "connection", "up", uuid], capture_output=True, text=True, timeout=8, check=False)
+            if up_res.returncode != 0:
+                detail = (up_res.stderr or up_res.stdout).strip()[:180] or tr("Failed to reactivate connection", "重新激活连接失败")
+                return False, detail
         return True, tr("Active connection policy applied live", "已实时应用至当前活动网络连接")
     except (OSError, subprocess.SubprocessError) as err:
         return False, str(err)
@@ -631,10 +671,19 @@ def apply_proxy_settings() -> tuple[bool, str]:
         return True, tr("System proxy disabled (Direct)", "已关闭系统代理（全部直连）")
 
     for field in (http_addr, socks_addr, bypass):
-        if any(ch in field for ch in ("\n", "\r", "\0")):
-            return False, tr("Proxy fields cannot contain newlines or control characters", "代理地址与白名单不允许包含换行或控制字符")
+        if (
+            any(ch in field for ch in ("\n", "\r", "\0", "\\", "$", '"', "'", "`"))
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in field)
+        ):
+            return False, tr("Proxy fields contain disallowed whitespace, quotes, or control characters",
+                             "代理地址与白名单不允许包含空白、引号、变量展开符或控制字符")
 
+    import io_utils
+    from urllib.parse import urlsplit
     http_url = http_addr if "://" in http_addr else f"http://{http_addr}"
+    parsed_http = urlsplit(http_url)
+    if parsed_http.scheme not in ("http", "https", "socks5", "socks5h") or not parsed_http.hostname:
+        return False, tr("Invalid HTTP proxy URL", "HTTP 代理地址格式无效")
     pairs: dict[str, str] = {
         "http_proxy": http_url,
         "https_proxy": http_url,
@@ -644,6 +693,9 @@ def apply_proxy_settings() -> tuple[bool, str]:
     unset_keys: list[str] = []
     if socks_addr:
         socks_url = socks_addr if "://" in socks_addr else f"socks5h://{socks_addr}"
+        parsed_socks = urlsplit(socks_url)
+        if parsed_socks.scheme not in ("socks5", "socks5h", "socks4", "socks4a", "http", "https") or not parsed_socks.hostname:
+            return False, tr("Invalid SOCKS proxy URL", "SOCKS 代理地址格式无效")
         pairs["all_proxy"] = socks_url
         pairs["ALL_PROXY"] = socks_url
     else:
@@ -655,7 +707,7 @@ def apply_proxy_settings() -> tuple[bool, str]:
         unset_keys.extend(["no_proxy", "NO_PROXY"])
     assignments = [f"{k}={v}" for k, v in pairs.items()]
     lines = ["# Managed by Selandia Control Center"] + assignments
-    _atomic_write(conf_path, "\n".join(lines) + "\n")
+    io_utils.atomic_write_text(conf_path, "\n".join(lines) + "\n", mode=0o600, fsync_dir=True)
     if shutil.which("systemctl"):
         if unset_keys:
             subprocess.run(
@@ -672,7 +724,9 @@ def apply_proxy_settings() -> tuple[bool, str]:
             ["dbus-update-activation-environment", *dbus_args],
             capture_output=True, text=True, timeout=4, check=False,
         )
-    return True, tr(f"Session proxy active ({http_url})", f"系统代理已生效（{http_url}）")
+    display_host = parsed_http.hostname + (f":{parsed_http.port}" if parsed_http.port else "")
+    safe_http_display = f"{parsed_http.scheme}://{display_host}"
+    return True, tr(f"Session proxy active ({safe_http_display})", f"系统代理已生效（{safe_http_display}）")
 
 
 # ---------------------------------------------------------------------------
@@ -745,8 +799,27 @@ def set_swaync_timeout(seconds: int) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 # 8. Icon Theme, Cursor Theme & Lockscreen Options
 # ---------------------------------------------------------------------------
+def _validate_theme_token(value: str, label: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid {label}")
+    cleaned = value.strip()
+    if (
+        not cleaned
+        or len(cleaned) > 128
+        or any(ch in cleaned for ch in ("\r", "\n", "\x00", "\\", '"', "[", "]", "$", "`"))
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned)
+    ):
+        raise ValueError(f"Invalid {label}: contains disallowed characters")
+    return cleaned
+
+
 def _set_ini_section_key(path: Path, section: str, key: str, value: str) -> None:
     """Update or insert ``key=value`` inside ``[section]`` preserving all other lines."""
+    for part in (section, key, value):
+        if any(ch in part for ch in ("\r", "\n", "\x00")) or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in part):
+            raise ValueError("INI field contains disallowed control characters")
+    if "[$" in key or "[$" in section:
+        raise ValueError("INI key/section contains disallowed KConfig expansion")
     text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
     lines = text.splitlines(keepends=True)
     active = ""
@@ -782,12 +855,19 @@ def _set_ini_section_key(path: Path, section: str, key: str, value: str) -> None
 
 def set_icon_or_cursor_theme(*, icon_theme: str | None = None, cursor_theme: str | None = None) -> tuple[bool, str]:
     """Sync icon or cursor theme across gsettings, GTK ini, qt6ct, kdeglobals, and Niri ``cursor { xcursor-theme }``."""
+    try:
+        if icon_theme is not None and icon_theme != "":
+            icon_theme = _validate_theme_token(icon_theme, "icon theme")
+        if cursor_theme is not None and cursor_theme != "":
+            cursor_theme = _validate_theme_token(cursor_theme, "cursor theme")
+    except ValueError as err:
+        return False, str(err)
     if shutil.which("gsettings"):
         if icon_theme:
-            subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", "icon-theme", icon_theme],
+            subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", "icon-theme", "--", icon_theme],
                            capture_output=True, text=True, timeout=3, check=False)
         if cursor_theme:
-            subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", "cursor-theme", cursor_theme],
+            subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", "cursor-theme", "--", cursor_theme],
                            capture_output=True, text=True, timeout=3, check=False)
     for ver in ("gtk-3.0", "gtk-4.0"):
         ini = _xdg_config() / ver / "settings.ini"
@@ -827,7 +907,7 @@ def set_gaming_vrr_rule(enabled: bool, *, base: Path | None = None) -> tuple[boo
     import config_structured
     try:
         updated = config_structured.games_rules_set_vrr(target.read_text(encoding="utf-8"), 0, bool(enabled))
-        return _validate_and_reload_niri(target, updated)
+        return _validate_and_reload_niri(target, updated, base=base)
     except Exception as err:
         return False, str(err)
 
@@ -858,6 +938,9 @@ def set_mic_muted(muted: bool) -> tuple[bool, str]:
 
 
 def set_user_service(unit: str, enabled: bool) -> tuple[bool, str]:
+    import polkit_helper
+    if not isinstance(unit, str) or not polkit_helper._UNIT_RE.fullmatch(unit):
+        return False, tr("Invalid systemd unit name", "无效的 systemd 单元名称")
     if not shutil.which("systemctl"):
         return False, tr("systemctl unavailable", "systemctl 不可用")
     action = "enable" if enabled else "disable"
@@ -907,9 +990,18 @@ def set_swappiness(value: int, *, persist: bool | None = None) -> tuple[bool, st
     import live_probe
     import polkit_helper
 
-    val = int(value)
+    if isinstance(value, bool):
+        return False, tr("Sysctl value must be an integer", "内核参数值必须为整数")
+    try:
+        val = int(value)
+    except (ValueError, TypeError):
+        return False, tr("Sysctl value must be an integer", "内核参数值必须为整数")
+    low, high = polkit_helper._ALLOWED_SYSCTL_INT["vm.swappiness"]
+    if not (low <= val <= high):
+        return False, tr(f"Value out of safe range ({low}..{high})", f"参数超出安全范围（{low}..{high}）")
     do_persist = _SWAPPINESS_PERSIST if persist is None else bool(persist)
     try:
+        polkit_helper.set_sysctl("vm.swappiness", val)
         if do_persist:
             _cur_disk, win_path, _line = live_probe.sysctl_effective("vm.swappiness")
             target_path = win_path if (win_path and os.path.normpath(win_path) in polkit_helper._ALLOWED_SYSTEM_CONFIGS) else (
@@ -919,8 +1011,6 @@ def set_swappiness(value: int, *, persist: bool | None = None) -> tuple[bool, st
             existing = Path(target_path).read_text(encoding="utf-8", errors="replace") if Path(target_path).is_file() else ""
             updated = render_sysctl_assignment(existing, "vm.swappiness", val)
             cfg_be.save_config(spec_id, updated, auto_reload=False)
-        polkit_helper.set_sysctl("vm.swappiness", val)
-        if do_persist:
             return True, tr(f"vm.swappiness={val} (live & persisted)", f"vm.swappiness={val}（实时生效并已持久化）")
         return True, tr(f"vm.swappiness={val} (runtime only)", f"vm.swappiness={val}（仅本次运行生效）")
     except Exception as err:
@@ -1011,9 +1101,12 @@ def set_scx_scheduler(scheduler: str, *, wait_timeout: float = 6.0) -> tuple[boo
             return False, str(err)
 
     installed = set(live_probe.installed_scx_names())
-    if not re.fullmatch(r"scx_[a-z0-9_]+", scheduler) or (installed and scheduler not in installed):
+    if not isinstance(scheduler, str) or not re.fullmatch(r"scx_[a-z0-9_]+", scheduler):
         return False, tr("Unsupported sched_ext scheduler", "不支持的 sched_ext 调度器")
-    if not shutil.which(scheduler):
+    if scheduler not in installed:
+        return False, tr(f"{scheduler} not installed (install scx-scheds first)", f"未安装 {scheduler}（请先安装 scx-scheds）")
+    usr_bin_sched = Path("/usr/bin") / scheduler
+    if not (usr_bin_sched.is_file() and os.access(usr_bin_sched, os.X_OK)):
         return False, tr(f"{scheduler} not installed (install scx-scheds first)", f"未安装 {scheduler}（请先安装 scx-scheds）")
 
     # Prevent conflict with scx_loader.service (Linux sched_ext allows only one active BPF scheduler).

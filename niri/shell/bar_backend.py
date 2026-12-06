@@ -66,11 +66,13 @@ def outputs():
             for _ in range(20):
                 if not context.pending():break
                 context.iteration(False)
-            display=Gdk.Display.get_default();ordered=[]
+            display=Gdk.Display.get_default();ordered=[];used_indices=set()
             for index in range(display.get_n_monitors()):
                 rectangle=display.get_monitor(index).get_geometry()
-                match=next((entry for entry in connected if all(entry[1]['logical'][field]==getattr(rectangle,field) for field in ('x','y','width','height'))),None)
-                if match:ordered.append(match)
+                match=next(((idx,entry) for idx,entry in enumerate(connected) if idx not in used_indices and all(entry[1]['logical'][field]==getattr(rectangle,field) for field in ('x','y','width','height'))),None)
+                if match:
+                    used_indices.add(match[0])
+                    ordered.append(match[1])
             if len(ordered)==len(connected):connected=ordered
         except (ImportError,AttributeError,ValueError):pass
     return [(key,item['logical']['width']) for key,item in connected]
@@ -85,8 +87,12 @@ def render(monitors, *, size=12):
     def box(*children,**attrs):return node('box',{'space-evenly':'false',**attrs},*children)
     # GUI actions outlive the click handler. Niri owns and reaps the spawned
     # application; Eww's bounded command timeout cannot kill its foreground UI.
-    desktop='niri msg action spawn -- '+shlex.quote(str(BASE/'scripts/desktop'))
-    bridge='python3 -B '+shlex.quote(str(BASE/'shell/island.py'))
+    # Strip input_region.so LD_PRELOAD from Eww child processes so Python bridge
+    # and swaync-client do not map the entire GTK3/Cairo/Pango stack (~28 MiB RSS saved).
+    clean_env='env -u LD_PRELOAD -u SELANDIA_EWW_INPUT_LIB -u SELANDIA_EWW_GEOMETRY -u SELANDIA_EWW_EXCLUSIVE_ZONE '
+    desktop=clean_env+'niri msg action spawn -- '+shlex.quote(str(BASE/'scripts/desktop'))
+    bridge=clean_env+'python3 -B '+shlex.quote(str(BASE/'shell/island.py'))
+    swaync_dnd=clean_env+'swaync-client --skip-wait -d'
     def button(text,command,tooltip=None,enabled='true',css='pill',*,right=None,middle=None):
         attrs={'class':q(css),'onclick':q(command),'timeout':q('5s'),'tooltip':q(tooltip or text),'active':enabled}
         if right:attrs['onrightclick']=q(right)
@@ -192,8 +198,8 @@ def render(monitors, *, size=12):
         hardware=box(perf_control,*([] if narrow else [network_button]),bt_button,audio,battery,tray,spacing='2' if narrow else '4')
         actions=box(*([] if very_narrow else [button('󰂚',desktop+' notification-toggle',
                                                      tr('Notifications · Right-click Do Not Disturb','通知中心 · 右键切换勿扰'),
-                                                     right='swaync-client --skip-wait -d',
-                                                     middle='swaync-client --skip-wait -d')]),
+                                                     right=swaync_dnd,
+                                                     middle=swaync_dnd)]),
                     button('󰒓',desktop+' control',
                            tr('Control Center · Right-click Power · Middle-click Shortcuts','控制中心 · 右键电源菜单 · 中键快捷键'),
                            css='pill control-btn bar-right',
@@ -207,12 +213,12 @@ def render(monitors, *, size=12):
         idle_media=wheel(bridge+' volume-step {}',
                          node('button',{'class':q('island-media-btn'),'onclick':q(bridge+' show media'),
                                         'onrightclick':q(bridge+' media-quick'),
-                                        'onmiddleclick':q('playerctl next'),
+                                        'onmiddleclick':q(bridge+' media-next'),
                                         'timeout':q('5s'),
                                         'tooltip':q(tr('Media · Right-click Play/Pause · Middle-click Next · Scroll Volume','媒体 · 右键播放或暂停 · 中键下一曲 · 滚轮音量'))},
                               label('{state.playing ? "󰎈" : "◈"}',**{'class':q('island-idle-icon')})))
         idle_clock=node('button',{'class':q('island-clock'),'onclick':q(desktop+' calendar'),
-                                  'onrightclick':q('swaync-client --skip-wait -d'),
+                                  'onrightclick':q(swaync_dnd),
                                   'timeout':q('5s'),
                                   'tooltip':q(tr('Calendar · Right-click Do Not Disturb','日历 · 右键切换勿扰'))},
                         box(label('{state.clock_time}',**{'class':q('clock-time')}),
@@ -236,7 +242,8 @@ def render(monitors, *, size=12):
                      button('⏭',bridge+' media next',tr('Next track','下一曲'),enabled='{state.can_next}'),**{'halign':q('center'),'spacing':'10'})
         title=label('{state.media ? state.title : '+q(tr('No media playing','暂无播放'))+'}',**{'class':q('island-title'),'limit-width':'8' if narrow else '32','xalign':'0'})
         media=box(box(cover,title,orientation=q('v' if narrow else 'h'),spacing='10'),progress,controls,orientation=q('v'),spacing='6',visible='{state.kind == "media"}')
-        slider=node('scale',{'orientation':q('h'),'min':'0','max':'{state.kind == "brightness" ? 100 : (state.volume_max == 150 ? 150 : 100)}','draw-value':'false','value':'{state.kind == "brightness" ? state.brightness : state.volume}','onchange':q(bridge+' ${state.kind} {}'),'timeout':q('5s'),'active':'{state.kind == "brightness" ? state.has_brightness : state.has_audio}'})
+        slider_cmd='case "${state.kind}" in volume|brightness) '+bridge+' ${state.kind} {} ;; esac'
+        slider=node('scale',{'orientation':q('h'),'min':'0','max':'{state.kind == "brightness" ? 100 : (state.volume_max == 150 ? 150 : 100)}','draw-value':'false','value':'{state.kind == "brightness" ? state.brightness : state.volume}','onchange':q(slider_cmd),'timeout':q('5s'),'active':'{state.kind == "brightness" ? state.has_brightness : state.has_audio}'})
         volume=box(label('{state.title}',**{'class':q('island-title'),'limit-width':'8' if narrow else '32','wrap':'true'}),slider,orientation=q('v'),spacing='6',visible='{state.kind == "volume" || state.kind == "brightness"}')
         notify_head=box(node('image',{'icon':'{state.notification_icon}','icon-size':q('large-toolbar')}),
                         box(label('{state.notification_app}',**{'class':q('island-eyebrow'),'xalign':'0','limit-width':'24'}),
@@ -305,7 +312,10 @@ def open_windows(directory, names, child):
 def wait_for_outputs(stopped, stopping, *, poll_interval=2.0):
     """Wait quietly while all monitors are disconnected instead of crash-looping."""
     while not stopping[0]:
-        current=outputs()
+        try:
+            current=outputs()
+        except (OSError,ValueError,RuntimeError):
+            current=[]
         if current:
             return current
         if stopped.wait(poll_interval):
@@ -313,15 +323,56 @@ def wait_for_outputs(stopped, stopping, *, poll_interval=2.0):
     return []
 
 
-def bridge_alive():
+def bridge_alive(*, exclude_pid=None):
+    import io_utils
     import island
     try:
-        state=json.loads(island.endpoint().with_suffix('.json').read_text())
+        state=json.loads(island.endpoint().with_suffix('.json').read_text(encoding='utf-8'))
         pid=state['bridge_pid'];heartbeat=state['heartbeat']
-        if not isinstance(pid,int) or pid<=0 or not isinstance(heartbeat,int):return False
-        os.kill(pid,0)
+        if type(pid) is not int or pid<=0 or type(heartbeat) is not int:return False
+        if exclude_pid is not None and pid==exclude_pid:return False
+        if not io_utils.is_pid_alive_non_zombie(pid):return False
         return 0<=time.monotonic()-heartbeat<10
-    except (OSError,ValueError,KeyError):return False
+    except (OSError,ValueError,KeyError,TypeError):return False
+
+
+def _bridge_pid():
+    import island
+    try:
+        state=json.loads(island.endpoint().with_suffix('.json').read_text(encoding='utf-8'))
+        pid=state.get('bridge_pid')
+        return pid if type(pid) is int and pid>0 else None
+    except (OSError,ValueError,TypeError):
+        return None
+
+
+def _wait_bridge_ready(stopping, reload_requested, *, timeout=10.0, grace_exclude_pid=None):
+    """Wait up to *timeout* seconds for a healthy island bridge, handling CSS/reload handoffs."""
+    deadline=time.monotonic()+timeout
+    # During live_reload, briefly prefer observing a new bridge PID (up to 1.5s) in case
+    # Eww is still tearing down the old deflisten child; then accept any healthy bridge.
+    prefer_new_until=time.monotonic()+1.5 if grace_exclude_pid is not None else 0.0
+    while not stopping[0] and time.monotonic()<deadline:
+        if reload_requested is not None and reload_requested.is_set():
+            return True
+        exclude=grace_exclude_pid if time.monotonic()<prefer_new_until else None
+        if (bridge_alive(exclude_pid=exclude) if exclude is not None else bridge_alive()):
+            return True
+        time.sleep(.1)
+    if reload_requested is not None and reload_requested.is_set():
+        return True
+    return bridge_alive()
+
+
+def _atomic_write_config(path: Path, text: str) -> None:
+    import io_utils
+    io_utils.atomic_write_text(path, text, mode=0o600, fsync_dir=False)
+
+
+def _clear_geometry_markers(directory: Path) -> None:
+    geo_dir = directory / 'geometry'
+    for kind in ('left', 'right', 'island'):
+        (geo_dir / (kind + '.json')).unlink(missing_ok=True)
 
 
 def eww_environment(helper,directory):
@@ -343,23 +394,27 @@ def _write_exclusive_zone(directory, size):
 
 
 def _write_runtime_info(directory, runtime_info, *, daemon_pid, font_size, language, reload_seq):
+    import io_utils
+    stat_info = io_utils.read_proc_stat_fields(os.getpid())
     appearance_path = directory / 'runtime.json'
-    appearance_path.write_text(json.dumps({
+    payload = json.dumps({
         'base': str(BASE.resolve()),
         'config': str(directory),
         'geometry': str(directory / 'geometry'),
         'ready': True,
         'daemon_pid': daemon_pid,
         'supervisor_pid': os.getpid(),
+        'supervisor_starttime': stat_info[1] if stat_info is not None else None,
         'font_size': font_size,
         'language': language,
         'reload_seq': reload_seq,
-    }))
-    os.chmod(appearance_path, 0o600)
+    })
+    io_utils.atomic_write_text(appearance_path, payload, mode=0o600, fsync_dir=False)
     os.replace(appearance_path, runtime_info)
 
 
 def run():
+    import io_utils
     component_preferences.effective('bar')
     child=None;stopping=[False];failure=None
     stopped=threading.Event()
@@ -367,12 +422,14 @@ def run():
     def stop(*_):
         stopping[0]=True
         stopped.set()
-        if child and child.poll() is None:child.terminate()
     def request_reload(*_):
         reload_requested.set()
         stopped.set()
+    # Register SIGUSR1 alongside SIGTERM/SIGINT BEFORE publishing runtime_info ready=True.
     for sig in (signal.SIGTERM,signal.SIGINT):signal.signal(sig,stop)
-    runtime=Path(os.environ.get('XDG_RUNTIME_DIR',f'/run/user/{os.getuid()}'))
+    signal.signal(signal.SIGUSR1, request_reload)
+    runtime=io_utils.xdg_runtime_dir()
+    runtime_info=runtime/'selandia-eww-runtime.json'
     with tempfile.TemporaryDirectory(prefix='selandia-eww-',dir=runtime) as temporary:
         directory=Path(temporary)
         try:
@@ -380,10 +437,12 @@ def run():
             environment=eww_environment(helper,directory)
             if os.environ.get('SELANDIA_PRIVATE_PROBE')=='1' and os.environ.get('SELANDIA_EWW_TRACE')=='1':environment['WAYLAND_DEBUG']='1'
             appearance_path=directory/'runtime.json'
-            appearance_path.write_text(json.dumps({'config':str(directory),'geometry':str(directory/'geometry')}))
-            runtime_info=runtime/'selandia-eww-runtime.json'
+            io_utils.atomic_write_text(
+                appearance_path,
+                json.dumps({'config':str(directory),'geometry':str(directory/'geometry'),'supervisor_pid':os.getpid()}),
+                mode=0o600, fsync_dir=False,
+            )
             os.replace(appearance_path,runtime_info)
-            os.chmod(runtime_info,0o600)
             previous=wait_for_outputs(stopped,stopping)
             if stopping[0] or not previous:
                 return
@@ -392,24 +451,25 @@ def run():
             appearance.apply_settings(settings,bar='eww')
             _write_exclusive_zone(directory, settings['font_size'])
             text,names=render(previous,size=settings['font_size'])
-            (directory/'eww.yuck').write_text(text)
-            (directory/'eww.css').write_text('@import '+json.dumps(str(BASE/'theme/eww.css'))+';\n')
+            _atomic_write_config(directory/'eww.yuck', text)
+            _atomic_write_config(directory/'eww.css', '@import '+json.dumps(str(BASE/'theme/eww.css'))+';\n')
             child=subprocess.Popen(['eww','--force-wayland','--no-daemonize','-c',str(directory),'daemon'],env=environment)
             deadline=time.monotonic()+6
-            while time.monotonic()<deadline:
+            while not stopping[0] and time.monotonic()<deadline:
                 if child.poll() is not None:raise RuntimeError('Eww daemon exited')
                 ping=client(directory,'ping',timeout=2)
                 if ping.returncode==0:break
                 time.sleep(.1)
-            else:raise RuntimeError('Eww daemon not ready')
+            else:
+                if not stopping[0]:raise RuntimeError('Eww daemon not ready')
+            if stopping[0]:
+                return
             open_windows(directory,names,child)
-            deadline=time.monotonic()+10
-            while not bridge_alive() and time.monotonic()<deadline:time.sleep(.1)
-            if not bridge_alive():raise RuntimeError('Island event bridge did not become ready')
+            if not _wait_bridge_ready(stopping, None, timeout=10.0) and not stopping[0]:
+                raise RuntimeError('Island event bridge did not become ready')
             reload_seq=0
             _write_runtime_info(directory, runtime_info, daemon_pid=child.pid,
                                 font_size=settings['font_size'], language=i18n.get_language(), reload_seq=reload_seq)
-            signal.signal(signal.SIGUSR1, request_reload)
             component_preferences.health('eww-ready')
             expected=hashlib.sha256((directory/'eww.yuck').read_bytes()).digest()
             last_check=time.monotonic()
@@ -419,24 +479,22 @@ def run():
                 cur_lang=i18n.get_language()
                 _write_exclusive_zone(directory, cur_size)
                 new_text,new_names=render(target_outputs,size=cur_size)
-                (directory/'eww.yuck').write_text(new_text)
-                (directory/'eww.css').write_text('@import '+json.dumps(str(BASE/'theme/eww.css'))+';\n')
+                old_bridge=_bridge_pid()
+                _atomic_write_config(directory/'eww.yuck', new_text)
+                _atomic_write_config(directory/'eww.css', '@import '+json.dumps(str(BASE/'theme/eww.css'))+';\n')
                 expected=hashlib.sha256(new_text.encode()).digest()
                 if outputs_changed:
                     client(directory,'close-all')
+                    _clear_geometry_markers(directory)
                 client(directory,'reload')
                 if new_names:
                     active=client(directory,'active-windows')
                     actual={line.partition(':')[0].strip() for line in active.stdout.splitlines()} if active.returncode==0 else set()
                     if outputs_changed or actual!=set(new_names):
                         open_windows(directory,new_names,child)
-                    deadline=time.monotonic()+10
-                    while not stopping[0] and not bridge_alive() and time.monotonic()<deadline:
-                        if reload_requested.is_set():
-                            break
-                        time.sleep(.1)
-                    if not stopping[0] and not bridge_alive():
-                        raise RuntimeError('Island event bridge did not become ready')
+                    if not _wait_bridge_ready(stopping, reload_requested, timeout=10.0, grace_exclude_pid=old_bridge):
+                        if not stopping[0] and not reload_requested.is_set():
+                            raise RuntimeError('Island event bridge did not become ready')
                 reload_seq+=1
                 _write_runtime_info(directory, runtime_info, daemon_pid=child.pid,
                                     font_size=cur_size, language=cur_lang, reload_seq=reload_seq)
@@ -455,7 +513,12 @@ def run():
                 if time.monotonic()-last_check>=10:
                     last_check=time.monotonic()
                     if hashlib.sha256((directory/'eww.yuck').read_bytes()).digest()!=expected:raise RuntimeError('Eww runtime configuration changed unexpectedly')
-                    if previous and not bridge_alive():raise RuntimeError('Island event bridge stopped')
+                    # Grace window prevents killing Eww when a CSS hot-reload restarts
+                    # island.py listen right as the 10s heartbeat check fires.
+                    if previous and not bridge_alive():
+                        if not _wait_bridge_ready(stopping, reload_requested, timeout=5.0):
+                            if not stopping[0] and not reload_requested.is_set():
+                                raise RuntimeError('Island event bridge stopped')
                     current=outputs()
                     if current!=previous:
                         live_reload(current, outputs_changed=True)
@@ -471,7 +534,12 @@ def run():
                 child.terminate()
                 try:child.wait(timeout=5)
                 except subprocess.TimeoutExpired:child.kill();child.wait(timeout=3)
-            (runtime/'selandia-eww-runtime.json').unlink(missing_ok=True)
+            try:
+                recorded=json.loads(runtime_info.read_text(encoding='utf-8'))
+                if isinstance(recorded,dict) and recorded.get('supervisor_pid') in (None, os.getpid()):
+                    runtime_info.unlink(missing_ok=True)
+            except (OSError,ValueError,TypeError):
+                pass
     if failure and not stopping[0]:unavailable(failure)
 
 

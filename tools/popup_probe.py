@@ -125,7 +125,7 @@ def main():
             def fixture_state():
                 try:return json.loads(status_path.read_text())
                 except (OSError,ValueError):return {}
-            pump_until(lambda:fixture_state().get('size') and record('Independent popup '+kind),timeout=6)
+            pump_until(lambda k=kind:fixture_state().get('size') and record('Independent popup '+k),timeout=6)
             item=record('Independent popup '+kind); assert item['is_floating'],item
             w,h=fixture_state()['size']; x=(1600-w)//2; y=(1000-h)//2
             # Position only: do not focus or raise it to manufacture a pass.
@@ -206,7 +206,7 @@ def main():
             # Drive the application's actual synchronous chooser and confirmation
             # paths; cancelling must never reach their write backends.
             for folder in (False, True):
-                check_native(lambda: card.choose(folder), Gtk.FileChooserDialog,
+                check_native(lambda f=folder: card.choose(f), Gtk.FileChooserDialog,
                              'folder-chooser' if folder else 'file-chooser')
             card.preferences.rating_filter.set_active_id('mature')
             with patch.object(panel_probe.wallpaper, 'configure_rating_filter') as save:

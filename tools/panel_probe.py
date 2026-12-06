@@ -1748,7 +1748,7 @@ class PanelInteractionTests(unittest.TestCase):
         self.assertGreater(total, 100)
         for query in ("workspace", "工作区"):
             with self.subTest(query=query):
-                window.filter_shortcuts(SimpleNamespace(get_text=lambda: query))
+                window.filter_shortcuts(SimpleNamespace(get_text=lambda q=query: q))
                 visible = list(labels(window.shortcut_body))
                 self.assertTrue(any("workspace" in text.lower() for text in visible))
                 self.assertNotIn("0 shortcuts", window.shortcut_summary.get_text())

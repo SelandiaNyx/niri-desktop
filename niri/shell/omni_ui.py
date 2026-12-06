@@ -15,8 +15,10 @@ Zero-clutter auto-detection + live bidirectional binding contract:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from typing import Callable
@@ -35,6 +37,7 @@ import performance_backend as perf_backend
 import software_deps
 
 BASE = Path(__file__).resolve().parent.parent
+_LOG = logging.getLogger(__name__)
 
 _SPEC_TO_PAGE: dict[str, str] = {
     "sys.sysctl_zram": "performance",
@@ -155,10 +158,11 @@ def _dispatch_work(panel, task, done=None, error=None, *, commit: bool = False):
     try:
         res = task()
     except Exception as exc:
+        msg = str(exc) or type(exc).__name__
         if callable(error):
-            error(str(exc))
+            error(msg)
         elif panel is not None and hasattr(panel, "feedback"):
-            panel.feedback(str(exc), True)
+            panel.feedback(msg, True)
         return
     if callable(done):
         done(res)
@@ -218,8 +222,8 @@ class ConfigProvenanceStrip(Gtk.Box):
             import config_files_backend as cfg_be
             if spec_id in cfg_be.SPEC_MAP:
                 initial_path = str(cfg_be.resolve_path(spec_id))
-        except Exception:
-            pass
+        except (ImportError, KeyError, OSError, ValueError) as exc:
+            _LOG.debug("Unable to resolve initial config path for %s: %s", spec_id, exc)
         self._path = initial_path
         disp_init = format_display_path(initial_path)
 
@@ -353,8 +357,10 @@ class ConfigProvenanceStrip(Gtk.Box):
     def update_manual(self, sync: str, path: str, *, line: int | None = None,
                       values_text: str = "", tooltip: str = "", detail: str = "",
                       spec_id: str | None = None):
-        if spec_id:
+        if spec_id and spec_id != self.spec_id:
+            old_spec = self.spec_id
             self.spec_id = spec_id
+            LIVE._reindex_strip_spec(self, old_spec, spec_id)
         self._line = line
         if path:
             self._path = path
@@ -434,7 +440,8 @@ class LiveBindingRegistry:
         self._idle_source: int | None = None
         self._poll_source: int | None = None
         self._in_flight: bool = False
-        self._monitors: dict[str, tuple[Gio.FileMonitor, int, set[str]]] = {}
+        self._in_flight_pages: set[str] = set()
+        self._monitors: dict[str, tuple[Gio.FileMonitor, int, dict[str, int]]] = {}
         self._monitor_debounce: dict[str, int] = {}
 
     def reset(self) -> None:
@@ -451,17 +458,19 @@ class LiveBindingRegistry:
         for mon, _rc, _keys in self._monitors.values():
             try:
                 mon.cancel()
-            except Exception:
-                pass
+            except (GLib.Error, RuntimeError) as exc:
+                _LOG.debug("FileMonitor cancel failed: %s", exc)
         self._monitors.clear()
         self._bindings.clear()
         self._by_key.clear()
         self._strips_by_spec.clear()
         self._strip_bindings.clear()
         self._last_values.clear()
+        self._summary_cbs.clear()
         self._pending_keys.clear()
         self._pending_pages.clear()
         self._pages_probed.clear()
+        self._in_flight_pages.clear()
         self._active_page = None
         self._in_flight = False
 
@@ -522,7 +531,9 @@ class LiveBindingRegistry:
 
         existing = next((sb for sb in self._strip_bindings if sb.strip is strip), None)
         if existing is not None:
-            existing.spec_id = spec_id
+            if existing.spec_id != spec_id:
+                self._reindex_strip_spec(strip, existing.spec_id, spec_id)
+                existing.spec_id = spec_id
             existing.page_key = pkey
             if norm_paths:
                 existing.kdl_paths = norm_paths
@@ -546,6 +557,21 @@ class LiveBindingRegistry:
                     break
         return strip
 
+    def _reindex_strip_spec(self, strip: ConfigProvenanceStrip, old_spec: str, new_spec: str) -> None:
+        if old_spec == new_spec:
+            return
+        old_bucket = self._strips_by_spec.get(old_spec)
+        if old_bucket and strip in old_bucket:
+            old_bucket.remove(strip)
+            if not old_bucket:
+                self._strips_by_spec.pop(old_spec, None)
+        new_bucket = self._strips_by_spec.setdefault(new_spec, [])
+        if strip not in new_bucket:
+            new_bucket.append(strip)
+        for sb in self._strip_bindings:
+            if sb.strip is strip:
+                sb.spec_id = new_spec
+
     def _unregister_strip(self, sb: _StripBinding) -> None:
         sb.mapped = False
         if sb in self._strip_bindings:
@@ -553,6 +579,8 @@ class LiveBindingRegistry:
         bucket = self._strips_by_spec.get(sb.spec_id)
         if bucket and sb.strip in bucket:
             bucket.remove(sb.strip)
+            if not bucket:
+                self._strips_by_spec.pop(sb.spec_id, None)
         self._maybe_stop_poll_timer()
 
     def _on_strip_updated(self, strip: ConfigProvenanceStrip) -> None:
@@ -623,38 +651,42 @@ class LiveBindingRegistry:
                     p = cfg_be.resolve_path(binding.config_id)
                     if p.exists():
                         return str(p)
-            except Exception:
-                pass
+            except (ImportError, KeyError, OSError, ValueError) as exc:
+                _LOG.debug("Unable to resolve watch path for %s: %s", binding.config_id, exc)
         return None
 
     def _retain_monitor(self, path: str, key: str) -> None:
         if path in self._monitors:
-            mon, rc, keys = self._monitors[path]
-            keys.add(key)
-            self._monitors[path] = (mon, rc + 1, keys)
+            mon, rc, key_counts = self._monitors[path]
+            key_counts[key] = key_counts.get(key, 0) + 1
+            self._monitors[path] = (mon, rc + 1, key_counts)
             return
         try:
             gfile = Gio.File.new_for_path(path)
             mon = gfile.monitor_file(Gio.FileMonitorFlags.NONE, None)
             mon.connect("changed", self._on_file_changed, path)
-            self._monitors[path] = (mon, 1, {key})
-        except Exception:
-            pass
+            self._monitors[path] = (mon, 1, {key: 1})
+        except (GLib.Error, OSError, RuntimeError) as exc:
+            _LOG.debug("Unable to watch file %s: %s", path, exc)
 
     def _release_monitor(self, path: str, key: str) -> None:
         entry = self._monitors.get(path)
         if not entry:
             return
-        mon, rc, keys = entry
-        if rc <= 1:
+        mon, rc, key_counts = entry
+        rem = key_counts.get(key, 0) - 1
+        if rem <= 0:
+            key_counts.pop(key, None)
+        else:
+            key_counts[key] = rem
+        if rc <= 1 or not key_counts:
             self._monitors.pop(path, None)
             try:
                 mon.cancel()
-            except Exception:
-                pass
+            except (GLib.Error, RuntimeError) as exc:
+                _LOG.debug("FileMonitor cancel failed for %s: %s", path, exc)
         else:
-            keys.discard(key)
-            self._monitors[path] = (mon, rc - 1, keys)
+            self._monitors[path] = (mon, rc - 1, key_counts)
 
     def _on_file_changed(self, _mon, _file, _other, event_type, path: str) -> None:
         if event_type not in (
@@ -789,10 +821,12 @@ class LiveBindingRegistry:
         panel = self._pick_panel(keys, pages=pages_set)
         if panel is None and not self._any_mapped() and not self._bindings and not self._strip_bindings:
             return
+        started_bindings: list[_Binding] = []
         for k in keys:
             for b in self._by_key.get(k, ()):
                 if b.mapped and callable(b.on_probe_start) and panel is not None:
                     b.on_probe_start()
+                    started_bindings.append(b)
 
         strip_targets = [sb for sb in self._strip_bindings if sb.page_key in pages_set]
         need_kdl = any(sb.kdl_paths for sb in strip_targets)
@@ -804,6 +838,22 @@ class LiveBindingRegistry:
             and sb.spec_id not in key_specs
             and sb.strip._sync == live_probe.SYNC_UNKNOWN
         ]
+        self._in_flight = True
+        self._in_flight_pages.update(pages_set)
+
+        def _end_started(ended: set[int] | None = None) -> None:
+            for b in started_bindings:
+                if ended is not None and id(b) in ended:
+                    continue
+                if callable(b.on_probe_end):
+                    try:
+                        b.on_probe_end()
+                    except Exception as exc:
+                        _LOG.debug("on_probe_end failed for %s: %s", b.key, exc)
+
+        def _clear_inflight() -> None:
+            self._in_flight_pages.difference_update(pages_set)
+            self._in_flight = bool(self._in_flight_pages)
 
         def op():
             probed = capability_registry.probe_live_values(keys) if keys else {}
@@ -812,43 +862,56 @@ class LiveBindingRegistry:
             if plain_strips:
                 try:
                     import config_files_backend as cfg_be
+                except ImportError as exc:
+                    _LOG.debug("Unable to import config_files_backend for strip probe: %s", exc)
+                    cfg_be = None
+                if cfg_be is not None:
                     for sb in plain_strips:
-                        if sb.spec_id not in strip_statuses:
+                        if sb.spec_id in strip_statuses:
+                            continue
+                        try:
                             strip_statuses[sb.spec_id] = cfg_be.sync_status(sb.spec_id)
-                except Exception:
-                    pass
+                        except Exception as exc:
+                            _LOG.debug("sync_status failed for %s: %s", sb.spec_id, exc)
             return probed, kdl_idx, strip_statuses
 
         def done(payload):
+            _clear_inflight()
             results, kdl_idx, strip_statuses = payload
-            self._apply_results(results, pages=pages_set, kdl_idx=kdl_idx, strip_statuses=strip_statuses)
+            ended = self._apply_results(results, pages=pages_set, kdl_idx=kdl_idx, strip_statuses=strip_statuses)
+            _end_started(ended)
 
         def fail(_err):
-            for k in keys:
-                for b in self._by_key.get(k, ()):
-                    if callable(b.on_probe_end):
-                        b.on_probe_end()
+            _clear_inflight()
+            _end_started()
 
-        _dispatch_work(panel, op, done, fail, commit=False)
+        try:
+            _dispatch_work(panel, op, done, fail, commit=False)
+        except BaseException:
+            _clear_inflight()
+            _end_started()
+            raise
 
     def _apply_results(self, results: dict[str, live_probe.LiveValue], *,
                        pages: set[str] | None = None,
                        kdl_idx: kdl_resolver.KdlIndex | None = None,
-                       strip_statuses: dict[str, dict] | None = None) -> None:
+                       strip_statuses: dict[str, dict] | None = None) -> set[int]:
         touched_pages: set[str] = set(pages or ())
+        ended_bindings: set[int] = set()
         for key, lv in results.items():
             self._last_values[key] = lv
             touched_pages.add(_page_for_key(key))
             for b in list(self._by_key.get(key, ())):
                 try:
                     b.setter(lv)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOG.debug("Live binding setter failed for %s: %s", key, exc)
                 if callable(b.on_probe_end):
+                    ended_bindings.add(id(b))
                     try:
                         b.on_probe_end()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOG.debug("Live binding on_probe_end failed for %s: %s", key, exc)
                 if b.mapped and lv.path and not b.monitored_path and Path(lv.path).exists():
                     b.monitored_path = lv.path
                     self._retain_monitor(lv.path, key)
@@ -860,16 +923,16 @@ class LiveBindingRegistry:
                         continue
                     try:
                         strip.update_from_live(lv)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOG.debug("Strip update_from_live failed for %s: %s", lv.config_id, exc)
 
         if kdl_idx is not None:
             for sb in list(self._strip_bindings):
                 if sb.kdl_paths and sb.page_key in touched_pages:
                     try:
                         self._apply_kdl_strip(sb, kdl_idx)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOG.debug("KDL strip update failed for %s: %s", sb.spec_id, exc)
 
         if strip_statuses:
             for sb in list(self._strip_bindings):
@@ -881,11 +944,12 @@ class LiveBindingRegistry:
                             sb.strip._path,
                             detail=st.get("detail", ""),
                         )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOG.debug("Strip update_manual failed for %s: %s", sb.spec_id, exc)
 
         for page_key in touched_pages:
             self._emit_summary(page_key)
+        return ended_bindings
 
     def notify_live_value(self, lv: live_probe.LiveValue) -> None:
         """Push an updated ``LiveValue`` (e.g., after read-after-write verification) to strips & summary."""
@@ -897,8 +961,8 @@ class LiveBindingRegistry:
                     continue
                 try:
                     strip.update_from_live(lv)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOG.debug("Strip notify update failed for %s: %s", lv.config_id, exc)
         self._emit_summary(_page_for_key(lv.key))
 
     def refresh(self, keys=None) -> None:
@@ -912,8 +976,13 @@ class LiveBindingRegistry:
     def refresh_page(self, page_key: str) -> None:
         if not page_key:
             return
+        self._pending_pages.discard(page_key)
+        page_keys = self._keys_for_page(page_key)
+        self._pending_keys.difference_update(page_keys)
         self._pages_probed.add(page_key)
-        self._run_probe(self._keys_for_page(page_key), pages={page_key})
+        if page_key in self._in_flight_pages:
+            return
+        self._run_probe(page_keys, pages={page_key})
 
     def refresh_visible(self) -> None:
         visible_pages = {b.page_key for b in self._bindings if b.mapped}
@@ -942,8 +1011,9 @@ class LiveBindingRegistry:
             return "runtime"
         return "unknown"
 
-    def summary(self, page_key: str) -> dict:
-        self._active_page = page_key
+    def summary(self, page_key: str, *, update_active: bool = True) -> dict:
+        if update_active:
+            self._active_page = page_key
         counts: dict = {
             "bound": 0,
             "live": 0,
@@ -1017,12 +1087,12 @@ class LiveBindingRegistry:
         return _unsub
 
     def _emit_summary(self, page_key: str) -> None:
-        snap = self.summary(page_key)
+        snap = self.summary(page_key, update_active=False)
         for cb in list(self._summary_cbs):
             try:
                 cb(page_key, snap)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.debug("Summary listener failed for %s: %s", page_key, exc)
 
 
 LIVE = LiveBindingRegistry()
@@ -1095,9 +1165,9 @@ def _launch_package_install(packages: list[str] | tuple[str, ...], *, panel=None
             repo_pkgs, aur_pkgs,
             title=tr(f"Install {names}", f"安装软件：{names}"),
         )
-    except ValueError as err:
+    except (ValueError, RuntimeError) as err:
         if target_panel is not None and hasattr(target_panel, "feedback"):
-            target_panel.feedback(str(err), True)
+            target_panel.feedback(str(err) or type(err).__name__, True)
         return
     if target_panel is not None and hasattr(target_panel, "launch_external"):
         target_panel.launch_external(cmd)
@@ -1228,17 +1298,21 @@ def _lock_widget(cap: dict, *, panel=None) -> Gtk.Widget:
     """For missing software, return a clickable inline Install button; otherwise a status badge."""
     missing = cap.get("missing") or []
     if missing:
-        install_targets = missing[:1] if len(missing) > 1 else list(missing)
+        any_of = bool(cap.get("any_of", False))
+        install_targets = list(missing[:1]) if (any_of and len(missing) > 1) else list(missing)
         repo_pkgs, aur_pkgs = _split_repo_aur(install_targets)
-        btn = style(
-            Gtk.Button(label=tr(f"Install {install_targets[0]}", f"安装 {install_targets[0]}")),
-            "small-button",
+        btn_label = (
+            tr(f"Install {install_targets[0]}", f"安装 {install_targets[0]}")
+            if len(install_targets) == 1
+            else tr(f"Install ({len(install_targets)})", f"一键安装（{len(install_targets)}）")
         )
+        btn = style(Gtk.Button(label=btn_label), "small-button")
         btn.get_style_context().add_class("cap-chip")
         btn.set_valign(Gtk.Align.CENTER)
+        sep = " / " if any_of else ", "
         btn.set_tooltip_text(
-            tr(f"Software not installed ({', '.join(missing)}) · Click to install: ",
-               f"软件未安装（{', '.join(missing)}）· 点击立即安装：")
+            tr(f"Software not installed ({sep.join(missing)}) · Click to install: ",
+               f"软件未安装（{sep.join(missing)}）· 点击立即安装：")
             + software_deps.build_install_command_preview(repo_pkgs, aur_pkgs)
         )
         btn.connect("clicked", lambda b: _launch_package_install(install_targets, panel=panel, anchor=b))
@@ -1346,6 +1420,7 @@ class PerformanceQuickStrip(Gtk.Box):
         self.on_changed = on_changed
         self._compact = bool(compact)
         self._guard = False
+        self._last_state: dict | None = None
         self.buttons: dict[str, Gtk.ToggleButton] = {}
         style(self, "perf-strip-card")
 
@@ -1401,6 +1476,7 @@ class PerformanceQuickStrip(Gtk.Box):
             self.apply_state(perf_backend.read_state())
 
     def apply_state(self, st: dict):
+        self._last_state = dict(st)
         mode = st.get("mode", "balanced")
         auto_on = bool(st.get("auto_dynamic", True))
         self._guard = True
@@ -1444,9 +1520,9 @@ class PerformanceQuickStrip(Gtk.Box):
             frontend_state.set_value("perf.auto_dynamic", enabled)
             try:
                 import island
-                island.send("perf", **perf_backend.bar_payload())
-            except Exception:
-                pass
+                island.send("perf", **perf_backend.bar_payload(st))
+            except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                _LOG.debug("Unable to push perf auto state to island: %s", exc)
             return st
 
         def done(st):
@@ -1459,10 +1535,19 @@ class PerformanceQuickStrip(Gtk.Box):
                     "已开启游戏/办公实时自动切换" if enabled else "已切换为手动性能档位锁定",
                 ))
 
-        if hasattr(self.panel, "work"):
-            self.panel.work(op, done, commit=True)
-        else:
-            done(op())
+        def fail(err):
+            if self._last_state is not None:
+                self.apply_state(self._last_state)
+            else:
+                self._guard = True
+                try:
+                    btn.set_active(not enabled)
+                finally:
+                    self._guard = False
+            if hasattr(self.panel, "feedback"):
+                self.panel.feedback(str(err), True)
+
+        _dispatch_work(self.panel, op, done, fail, commit=True)
 
     def _on_toggled(self, btn, mode_id: str):
         if self._guard:
@@ -1477,9 +1562,9 @@ class PerformanceQuickStrip(Gtk.Box):
             st = perf_backend.set_mode(mode_id)
             try:
                 import island
-                island.send("perf", **perf_backend.bar_payload())
-            except Exception:
-                pass
+                island.send("perf", **perf_backend.bar_payload(st))
+            except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                _LOG.debug("Unable to push perf mode to island: %s", exc)
             return st
 
         def done(st):
@@ -1491,10 +1576,19 @@ class PerformanceQuickStrip(Gtk.Box):
             if callable(self.on_changed):
                 self.on_changed(st)
 
-        if hasattr(self.panel, "work"):
-            self.panel.work(op, done, commit=True)
-        else:
-            done(op())
+        def fail(err):
+            if self._last_state is not None:
+                self.apply_state(self._last_state)
+            else:
+                self._guard = True
+                try:
+                    btn.set_active(False)
+                finally:
+                    self._guard = False
+            if hasattr(self.panel, "feedback"):
+                self.panel.feedback(str(err), True)
+
+        _dispatch_work(self.panel, op, done, fail, commit=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1516,9 +1610,8 @@ def _verify_after_write(state_key: str, expected):
         exp_str = str(expected).strip()
         got_str = str(lv.value).strip()
         if state_key in ("net.proxy_http", "net.proxy_socks"):
-            import re as _re
-            exp_str = _re.sub(r"^[a-zA-Z0-9+.-]+://", "", exp_str)
-            got_str = _re.sub(r"^[a-zA-Z0-9+.-]+://", "", got_str)
+            exp_str = re.sub(r"^[a-zA-Z0-9+.-]+://", "", exp_str)
+            got_str = re.sub(r"^[a-zA-Z0-9+.-]+://", "", got_str)
         drifted = got_str != exp_str
     if drifted:
         lv = live_probe.LiveValue(
@@ -1558,9 +1651,14 @@ def omni_switch(panel, state_key: str, title: str, subtitle: str = "", *,
     pack(ctrl_box, sw)
 
     guard = [False]
+    committing = [False]
+    probing = [False]
+
+    def _sync_sensitive():
+        sw.set_sensitive(cap["available"] and not committing[0] and not probing[0])
 
     def _set_from_probe(lv: live_probe.LiveValue):
-        if lv.sync == live_probe.SYNC_UNKNOWN or lv.value is None:
+        if lv.sync == live_probe.SYNC_UNKNOWN or lv.value is None or committing[0]:
             return
         flag = bool(lv.value)
         guard[0] = True
@@ -1583,8 +1681,9 @@ def omni_switch(panel, state_key: str, title: str, subtitle: str = "", *,
             return True
 
         flag = bool(active)
+        committing[0] = True
         widget.get_style_context().add_class("pending")
-        widget.set_sensitive(False)
+        _sync_sensitive()
 
         def op():
             ok, msg = capability_registry.apply_value(state_key, flag, installed_pkgs=installed_pkgs)
@@ -1593,8 +1692,9 @@ def omni_switch(panel, state_key: str, title: str, subtitle: str = "", *,
 
         def done(res):
             ok, msg, lv, drifted = res
+            committing[0] = False
             widget.get_style_context().remove_class("pending")
-            widget.set_sensitive(True)
+            _sync_sensitive()
             if not ok:
                 guard[0] = True
                 try:
@@ -1623,8 +1723,9 @@ def omni_switch(panel, state_key: str, title: str, subtitle: str = "", *,
                 panel.feedback(f"{title}：{tr('On' if flag else 'Off', '已开启' if flag else '已关闭')} · {msg}")
 
         def fail(err):
+            committing[0] = False
             widget.get_style_context().remove_class("pending")
-            widget.set_sensitive(True)
+            _sync_sensitive()
             guard[0] = True
             try:
                 widget.set_active(not flag)
@@ -1648,12 +1749,14 @@ def omni_switch(panel, state_key: str, title: str, subtitle: str = "", *,
         row.set_tooltip_text(cap["reason"])
     else:
         def _p_start():
+            probing[0] = True
             row.get_style_context().add_class("probing")
-            sw.set_sensitive(False)
+            _sync_sensitive()
 
         def _p_end():
+            probing[0] = False
             row.get_style_context().remove_class("probing")
-            sw.set_sensitive(True)
+            _sync_sensitive()
 
         LIVE.register(
             panel, state_key, sw, _set_from_probe,
@@ -1691,10 +1794,15 @@ def omni_combo(panel, state_key: str, title: str, choices: list[tuple[str, str]]
     pack(ctrl_box, combo)
 
     guard = [False]
+    committing = [False]
+    probing = [False]
     prev_id = [combo.get_active_id() or saved]
 
+    def _sync_sensitive():
+        combo.set_sensitive(cap["available"] and not committing[0] and not probing[0])
+
     def _set_from_probe(lv: live_probe.LiveValue):
-        if lv.sync == live_probe.SYNC_UNKNOWN or lv.value is None:
+        if lv.sync == live_probe.SYNC_UNKNOWN or lv.value is None or committing[0]:
             return
         guard[0] = True
         try:
@@ -1721,8 +1829,9 @@ def omni_combo(panel, state_key: str, title: str, choices: list[tuple[str, str]]
             return
         old_cid = prev_id[0]
         label_now = widget.get_active_text() or cid
+        committing[0] = True
         widget.get_style_context().add_class("pending")
-        widget.set_sensitive(False)
+        _sync_sensitive()
 
         def op():
             ok, msg = capability_registry.apply_value(state_key, cid, installed_pkgs=installed_pkgs)
@@ -1731,8 +1840,9 @@ def omni_combo(panel, state_key: str, title: str, choices: list[tuple[str, str]]
 
         def done(res):
             ok, msg, lv, drifted = res
+            committing[0] = False
             widget.get_style_context().remove_class("pending")
-            widget.set_sensitive(True)
+            _sync_sensitive()
             if not ok:
                 guard[0] = True
                 try:
@@ -1757,8 +1867,9 @@ def omni_combo(panel, state_key: str, title: str, choices: list[tuple[str, str]]
                 panel.feedback(tr(f"Updated {title}: {label_now}", f"已更新 {title}：{label_now}"))
 
         def fail(err):
+            committing[0] = False
             widget.get_style_context().remove_class("pending")
-            widget.set_sensitive(True)
+            _sync_sensitive()
             guard[0] = True
             try:
                 if old_cid:
@@ -1781,12 +1892,14 @@ def omni_combo(panel, state_key: str, title: str, choices: list[tuple[str, str]]
         row.set_tooltip_text(cap["reason"])
     else:
         def _p_start():
+            probing[0] = True
             row.get_style_context().add_class("probing")
-            combo.set_sensitive(False)
+            _sync_sensitive()
 
         def _p_end():
+            probing[0] = False
             row.get_style_context().remove_class("probing")
-            combo.set_sensitive(True)
+            _sync_sensitive()
 
         LIVE.register(
             panel, state_key, combo, _set_from_probe,
@@ -1817,8 +1930,14 @@ def omni_slider(panel, state_key: str, title: str, low: float, high: float, step
 
     guard = [False]
     dragging = [False]
+    committing = [False]
+    probing = [False]
+    queued_val: list = [None]
     timer_id: list[int | None] = [None]
     last_committed = [round(val, 2) if step < 1 else int(round(val))]
+
+    def _sync_sensitive():
+        scale.set_sensitive(cap["available"] and not probing[0])
 
     def _quantize(raw_v: float):
         return round(raw_v, 2) if step < 1 else int(round(raw_v))
@@ -1828,12 +1947,24 @@ def omni_slider(panel, state_key: str, title: str, low: float, high: float, step
             GLib.source_remove(timer_id[0])
             timer_id[0] = None
 
+    def _drain_queued():
+        nxt = queued_val[0]
+        queued_val[0] = None
+        if nxt is not None and nxt != last_committed[0]:
+            _commit_value(nxt)
+
     def _commit_value(cur):
         _cancel_timer()
-        if not cap["available"] or cur == last_committed[0]:
+        if not cap["available"]:
+            return
+        if committing[0]:
+            queued_val[0] = cur
+            return
+        if cur == last_committed[0]:
             return
         prev_val = last_committed[0]
         last_committed[0] = cur
+        committing[0] = True
         scale.get_style_context().add_class("pending")
 
         def op():
@@ -1843,17 +1974,20 @@ def omni_slider(panel, state_key: str, title: str, low: float, high: float, step
 
         def done(res):
             ok, msg, lv, drifted = res
+            committing[0] = False
             scale.get_style_context().remove_class("pending")
             if not ok:
                 last_committed[0] = prev_val
-                guard[0] = True
-                try:
-                    scale.set_value(max(low, min(high, float(prev_val))))
-                    readout.set_text(fmt(prev_val))
-                finally:
-                    guard[0] = False
+                if queued_val[0] is None:
+                    guard[0] = True
+                    try:
+                        scale.set_value(max(low, min(high, float(prev_val))))
+                        readout.set_text(fmt(prev_val))
+                    finally:
+                        guard[0] = False
                 if panel is not None and hasattr(panel, "feedback"):
                     panel.feedback(msg, True)
+                _drain_queued()
                 return
             if lv is not None:
                 LIVE.notify_live_value(lv)
@@ -1866,18 +2000,22 @@ def omni_slider(panel, state_key: str, title: str, low: float, high: float, step
                 on_change(cur)
             elif panel is not None and hasattr(panel, "feedback"):
                 panel.feedback(f"{title}：{fmt(cur)} · {msg}")
+            _drain_queued()
 
         def fail(err):
+            committing[0] = False
             scale.get_style_context().remove_class("pending")
             last_committed[0] = prev_val
-            guard[0] = True
-            try:
-                scale.set_value(max(low, min(high, float(prev_val))))
-                readout.set_text(fmt(prev_val))
-            finally:
-                guard[0] = False
+            if queued_val[0] is None:
+                guard[0] = True
+                try:
+                    scale.set_value(max(low, min(high, float(prev_val))))
+                    readout.set_text(fmt(prev_val))
+                finally:
+                    guard[0] = False
             if panel is not None and hasattr(panel, "feedback"):
                 panel.feedback(str(err), True)
+            _drain_queued()
 
         _dispatch_work(panel, op, done, fail, commit=True)
 
@@ -1907,7 +2045,7 @@ def omni_slider(panel, state_key: str, title: str, low: float, high: float, step
         return False
 
     def _set_from_probe(lv: live_probe.LiveValue):
-        if lv.sync == live_probe.SYNC_UNKNOWN or lv.value is None or dragging[0]:
+        if lv.sync == live_probe.SYNC_UNKNOWN or lv.value is None or dragging[0] or committing[0]:
             return
         try:
             num = float(lv.value)
@@ -1938,14 +2076,18 @@ def omni_slider(panel, state_key: str, title: str, low: float, high: float, step
         outer.set_tooltip_text(cap["reason"])
     else:
         def _p_start():
+            if committing[0]:
+                return
+            probing[0] = True
             outer.get_style_context().add_class("probing")
             readout.set_text("…")
-            scale.set_sensitive(False)
+            _sync_sensitive()
 
         def _p_end():
+            probing[0] = False
             outer.get_style_context().remove_class("probing")
             readout.set_text(fmt(_quantize(scale.get_value())))
-            scale.set_sensitive(True)
+            _sync_sensitive()
 
         LIVE.register(
             panel, state_key, scale, _set_from_probe,
@@ -2062,7 +2204,14 @@ def omni_segmented(panel, state_key: str, title: str, options: list[tuple[str, s
     saved = str(frontend_state.get(state_key, options[0][0] if options else ""))
     buttons: dict[str, Gtk.ToggleButton] = {}
     guard = [False]
+    committing = [False]
+    probing = [False]
     current_key = [saved if any(k == saved for k, _ in options) else (options[0][0] if options else "")]
+
+    def _sync_sensitive():
+        sens = cap["available"] and not committing[0] and not probing[0]
+        for b in buttons.values():
+            b.set_sensitive(sens)
 
     def _apply_visual(key: str):
         guard[0] = True
@@ -2076,7 +2225,7 @@ def omni_segmented(panel, state_key: str, title: str, options: list[tuple[str, s
             guard[0] = False
 
     def _set_from_probe(lv: live_probe.LiveValue):
-        if lv.sync == live_probe.SYNC_UNKNOWN or lv.value is None:
+        if lv.sync == live_probe.SYNC_UNKNOWN or lv.value is None or committing[0]:
             return
         k = str(lv.value)
         if k in buttons:
@@ -2089,9 +2238,9 @@ def omni_segmented(panel, state_key: str, title: str, options: list[tuple[str, s
         if not (notify and cap["available"]):
             current_key[0] = key
             return
+        committing[0] = True
         bar.get_style_context().add_class("pending")
-        for b in buttons.values():
-            b.set_sensitive(False)
+        _sync_sensitive()
 
         def op():
             ok, msg = capability_registry.apply_value(state_key, key, installed_pkgs=installed_pkgs)
@@ -2100,9 +2249,9 @@ def omni_segmented(panel, state_key: str, title: str, options: list[tuple[str, s
 
         def done(res):
             ok, msg, lv, drifted = res
+            committing[0] = False
             bar.get_style_context().remove_class("pending")
-            for b in buttons.values():
-                b.set_sensitive(True)
+            _sync_sensitive()
             if not ok:
                 _apply_visual(old_key)
                 if panel is not None and hasattr(panel, "feedback"):
@@ -2123,9 +2272,9 @@ def omni_segmented(panel, state_key: str, title: str, options: list[tuple[str, s
                 panel.feedback(tr(f"{title}: {lbl}", f"{title}：{lbl}"))
 
         def fail(err):
+            committing[0] = False
             bar.get_style_context().remove_class("pending")
-            for b in buttons.values():
-                b.set_sensitive(True)
+            _sync_sensitive()
             _apply_visual(old_key)
             if panel is not None and hasattr(panel, "feedback"):
                 panel.feedback(str(err), True)
@@ -2155,14 +2304,14 @@ def omni_segmented(panel, state_key: str, title: str, options: list[tuple[str, s
         outer.set_tooltip_text(cap["reason"])
     else:
         def _p_start():
+            probing[0] = True
             outer.get_style_context().add_class("probing")
-            for b in buttons.values():
-                b.set_sensitive(False)
+            _sync_sensitive()
 
         def _p_end():
+            probing[0] = False
             outer.get_style_context().remove_class("probing")
-            for b in buttons.values():
-                b.set_sensitive(True)
+            _sync_sensitive()
 
         LIVE.register(
             panel, state_key, bar, _set_from_probe,

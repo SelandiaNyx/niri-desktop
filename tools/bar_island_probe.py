@@ -128,7 +128,7 @@ else:raise SystemExit('Unexpected audio command in read-only fixture')
         for width in (1600,800):
             assert session_probe.resize_host_window(int(sys.argv[1]),width,os.environ['SELANDIA_PROBE_HOST_SOCKET'],height=1000)
             out=session_probe.connected_output()[0];session_probe.niri('output',out,'scale','1').check_returncode()
-            wait(lambda:session_probe.connected_output()[1]==width)
+            wait(lambda w=width:session_probe.connected_output()[1]==w)
             (PRIVATE/'canvas-ready').unlink(missing_ok=True)
             bg=start('canvas-'+str(width),[sys.executable,'-B',__file__,'--canvas']);wait(lambda:(PRIVATE/'canvas-ready').exists());time.sleep(.3);baseline=shot(str(width)+'-baseline');time.sleep(.3)
             assert baseline.get_width()==width
@@ -168,7 +168,7 @@ else:raise SystemExit('Unexpected audio command in read-only fixture')
                     island.send('dismiss');wait(lambda:state().get('kind')=='idle');wait(lambda:geom()['island']['width']==small);time.sleep(.3)
                     island.send('show',kind='volume');sizes=[]
                     for _ in range(14):time.sleep(.04);sizes.append(geom()['island']['width'])
-                    wait(lambda:geom()['island']['width']==bar_backend.geometry(width,size)['island'])
+                    wait(lambda w=width, s=size:geom()['island']['width']==bar_backend.geometry(w,s)['island'])
                     expanded=geom()
                     assert state()['muted'] and ('Muted' in state()['title'] or '已静音' in state()['title']),state()
                     shot(f'{width}-{size}-{alpha}-volume')

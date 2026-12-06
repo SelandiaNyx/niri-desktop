@@ -10,13 +10,17 @@ import subprocess
 import tempfile
 
 from i18n import tr
+import io_utils
 
-ENV = dict(os.environ, LC_ALL="C")
 _PROFILE_UUID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
 
 
+def _env() -> dict[str, str]:
+    return io_utils.c_utf8_env()
+
+
 def airplane_state_path() -> Path:
-    return Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "selandia-niri/airplane.json"
+    return io_utils.xdg_state_home() / "selandia-niri/airplane.json"
 
 
 def load_airplane_state() -> dict:
@@ -43,16 +47,12 @@ def save_airplane_state(data: dict) -> dict:
         "prev_bluetooth": bool(data.get("prev_bluetooth", False)),
     }
     path = airplane_state_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".airplane.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+    io_utils.atomic_write_text(
+        path,
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        mode=0o600,
+        fsync_dir=True,
+    )
     return payload
 
 
@@ -66,7 +66,7 @@ def _probe_radio(kind: str) -> str | None:
     if not shutil.which("nmcli"):
         return None
     try:
-        res = subprocess.run(["nmcli", "radio", kind], capture_output=True, text=True, env=ENV, timeout=3)
+        res = subprocess.run(["nmcli", "radio", kind], capture_output=True, text=True, env=_env(), timeout=3)
         if res.returncode == 0:
             return res.stdout.strip().lower()
     except (OSError, subprocess.SubprocessError):
@@ -76,8 +76,9 @@ def _probe_radio(kind: str) -> str | None:
 
 def _read_bluetooth_adapter() -> dict | None:
     try:
-        from panel_support import bluetooth_state
-        return bluetooth_state()
+        import bluetooth_backend
+        st = bluetooth_backend.read_state()
+        return st.get("adapter") if isinstance(st, dict) else None
     except Exception:
         return None
 
@@ -85,14 +86,14 @@ def _read_bluetooth_adapter() -> dict | None:
 def _set_bluetooth_power(powered: bool) -> bool:
     if powered and shutil.which("rfkill"):
         try:
-            subprocess.run(["rfkill", "unblock", "bluetooth"], capture_output=True, text=True, env=ENV, timeout=3)
+            subprocess.run(["rfkill", "unblock", "bluetooth"], capture_output=True, text=True, env=_env(), timeout=3)
         except (OSError, subprocess.SubprocessError):
             pass
     adapter = _read_bluetooth_adapter()
     if adapter and adapter.get("path"):
         try:
-            from panel_support import set_bluetooth
-            set_bluetooth(adapter["path"], powered)
+            import bluetooth_backend
+            bluetooth_backend.set_power(adapter["path"], powered)
             return True
         except Exception:
             pass
@@ -100,7 +101,7 @@ def _set_bluetooth_power(powered: bool) -> bool:
         try:
             res = subprocess.run(
                 ["rfkill", "unblock" if powered else "block", "bluetooth"],
-                capture_output=True, text=True, env=ENV, timeout=3,
+                capture_output=True, text=True, env=_env(), timeout=3,
             )
             return res.returncode == 0
         except (OSError, subprocess.SubprocessError):
@@ -139,43 +140,65 @@ def set_airplane_mode(enabled: bool) -> dict:
             prev_wwan = _probe_radio("wwan") == "enabled"
             bt = _read_bluetooth_adapter()
             prev_bt = bool(bt and bt.get("powered"))
+        if shutil.which("nmcli"):
+            _run(["radio", "all", "off"], timeout=8)
+        elif shutil.which("rfkill"):
+            try:
+                res = subprocess.run(["rfkill", "block", "wifi"], capture_output=True, text=True, env=_env(), timeout=3)
+                if res.returncode != 0:
+                    raise RuntimeError((res.stderr or res.stdout).strip() or tr("Failed to block Wi-Fi", "无法关闭无线网卡"))
+            except (OSError, subprocess.SubprocessError) as err:
+                raise RuntimeError(str(err)) from err
+        _set_bluetooth_power(False)
         save_airplane_state({
             "enabled": True,
             "prev_wifi": prev_wifi,
             "prev_wwan": prev_wwan,
             "prev_bluetooth": prev_bt,
         })
-        if shutil.which("nmcli"):
-            _run(["radio", "all", "off"], timeout=8)
-        elif shutil.which("rfkill"):
-            subprocess.run(["rfkill", "block", "wifi"], capture_output=True, text=True, env=ENV, timeout=3)
-        _set_bluetooth_power(False)
         return {"enabled": True, "restored_wifi": False, "restored_bluetooth": False}
 
     prev_wifi = current["prev_wifi"]
     prev_wwan = current["prev_wwan"]
     prev_bt = current["prev_bluetooth"]
-    save_airplane_state({"enabled": False, "prev_wifi": False, "prev_wwan": False, "prev_bluetooth": False})
     restored_wifi = False
     restored_bt = False
+    errors: list[str] = []
     if prev_wifi:
         if shutil.which("nmcli"):
-            _run(["radio", "wifi", "on"], timeout=10)
-            restored_wifi = True
+            try:
+                _run(["radio", "wifi", "on"], timeout=10)
+                restored_wifi = True
+            except RuntimeError as err:
+                errors.append(str(err))
         elif shutil.which("rfkill"):
-            res = subprocess.run(["rfkill", "unblock", "wifi"], capture_output=True, text=True, env=ENV, timeout=3)
-            restored_wifi = res.returncode == 0
+            try:
+                res = subprocess.run(["rfkill", "unblock", "wifi"], capture_output=True, text=True, env=_env(), timeout=3)
+                restored_wifi = res.returncode == 0
+            except (OSError, subprocess.SubprocessError) as err:
+                errors.append(str(err))
     if prev_wwan and shutil.which("nmcli"):
-        _run(["radio", "wwan", "on"], timeout=10, check=False)
+        try:
+            _run(["radio", "wwan", "on"], timeout=10, check=False)
+        except RuntimeError as err:
+            errors.append(str(err))
     if prev_bt:
         restored_bt = _set_bluetooth_power(True)
+    save_airplane_state({"enabled": False, "prev_wifi": False, "prev_wwan": False, "prev_bluetooth": False})
+    if errors and not restored_wifi and not restored_bt:
+        raise RuntimeError("; ".join(errors))
     return {"enabled": False, "restored_wifi": restored_wifi, "restored_bluetooth": restored_bt}
 
 
 def _run(argv: list[str], *, timeout: int = 12, check: bool = True) -> str:
     if not shutil.which("nmcli"):
         raise RuntimeError(tr("NetworkManager (nmcli) is not installed", "未安装 NetworkManager（nmcli）"))
-    res = subprocess.run(["nmcli", *argv], capture_output=True, text=True, env=ENV, timeout=timeout)
+    try:
+        res = subprocess.run(["nmcli", *argv], capture_output=True, text=True, env=_env(), timeout=timeout)
+    except subprocess.TimeoutExpired as err:
+        raise RuntimeError(tr("Network command timed out", "网络操作超时")) from err
+    except (OSError, subprocess.SubprocessError) as err:
+        raise RuntimeError(str(err)) from err
     if check and res.returncode != 0:
         detail = (res.stderr or res.stdout).strip()[-280:]
         raise RuntimeError(detail or tr("Network command failed", "网络操作失败"))
@@ -230,33 +253,52 @@ def read_state(*, rescan: bool = False) -> dict:
         })
     profiles.sort(key=lambda item: (not item["active"], item["name"].casefold()))
 
-    # Active device IP / DNS details
+    # Active device IP / DNS details (single batched nmcli device show call)
     dev_raw = _run(["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status"], check=False)
-    active_devs = []
+    connected_meta: list[tuple[str, str, str]] = []
     for line in dev_raw.splitlines():
         if not line.strip():
             continue
         dev, dtype, state, conn = _split_terse(line, 4)
         if dtype == "loopback" or not state.startswith("connected"):
             continue
-        detail_raw = _run(["-t", "-f", "IP4.ADDRESS,IP4.GATEWAY,IP4.DNS,GENERAL.HWADDR", "device", "show", dev], check=False)
-        info = {"device": dev, "type": dtype, "connection": conn, "ip4": "", "gateway": "", "dns": [], "mac": ""}
-        for dline in detail_raw.splitlines():
+        connected_meta.append((dev, dtype, conn))
+
+    details_by_dev: dict[str, dict] = {}
+    if connected_meta:
+        all_details = _run(
+            ["-t", "-f", "GENERAL.DEVICE,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS,GENERAL.HWADDR", "device", "show"],
+            check=False,
+        )
+        cur_dev = ""
+        for dline in all_details.splitlines():
+            if not dline.strip():
+                cur_dev = ""
+                continue
             if ":" not in dline:
                 continue
             k, v = dline.split(":", 1)
             v = v.strip()
-            if not v or v == "--":
+            if k == "GENERAL.DEVICE":
+                cur_dev = v
+                details_by_dev.setdefault(cur_dev, {"ip4": "", "gateway": "", "dns": [], "mac": ""})
                 continue
-            if k.startswith("IP4.ADDRESS") and not info["ip4"]:
-                info["ip4"] = v
+            if not cur_dev or not v or v == "--":
+                continue
+            bucket = details_by_dev[cur_dev]
+            if k.startswith("IP4.ADDRESS") and not bucket["ip4"]:
+                bucket["ip4"] = v
             elif k == "IP4.GATEWAY":
-                info["gateway"] = v
+                bucket["gateway"] = v
             elif k.startswith("IP4.DNS"):
-                info["dns"].append(v)
+                bucket["dns"].append(v)
             elif k == "GENERAL.HWADDR":
-                info["mac"] = v
-        active_devs.append(info)
+                bucket["mac"] = v
+
+    active_devs = []
+    for dev, dtype, conn in connected_meta:
+        extra = details_by_dev.get(dev, {"ip4": "", "gateway": "", "dns": [], "mac": ""})
+        active_devs.append({"device": dev, "type": dtype, "connection": conn, **extra})
 
     # Scanned Wi-Fi access points (deduplicated by SSID keeping strongest signal)
     aps = []
@@ -350,6 +392,8 @@ def _detect_wifi_key_mgmt(ssid: str) -> str:
         ap_ssid, sec = _split_terse(line, 2)
         if ap_ssid == ssid:
             upper = sec.upper()
+            if "802.1X" in upper and "PSK" not in upper and "SAE" not in upper:
+                return "wpa-eap"
             if "SAE" in upper and "WPA2" not in upper and "WPA1" not in upper:
                 return "sae"
             return "wpa-psk"
@@ -383,7 +427,7 @@ def _validate_ssid(ssid: str, *, empty_msg: str, invalid_msg: str, allow_empty_d
         if allow_empty_default:
             return allow_empty_default
         raise ValueError(empty_msg)
-    if clean.startswith("-") or len(clean.encode("utf-8")) > 64:
+    if clean.startswith("-") or len(clean.encode("utf-8")) > 32:
         raise ValueError(invalid_msg)
     return clean
 
@@ -411,11 +455,21 @@ def connect_wifi(ssid: str, password: str = "") -> None:
 
     existing_uuid = _find_wifi_profile_uuid(ssid)
     key_mgmt = _detect_wifi_key_mgmt(ssid)
+    if key_mgmt == "wpa-eap":
+        raise ValueError(tr(
+            "Enterprise 802.1X Wi-Fi requires manual profile setup via nm-connection-editor",
+            "企业级 802.1X 无线网络请使用 nm-connection-editor 手动配置",
+        ))
     created_uuid = ""
+    prev_key_mgmt = ""
     if existing_uuid:
         target_uuid = existing_uuid
-        _run(["connection", "modify", "uuid", target_uuid, "wifi-sec.key-mgmt", key_mgmt], timeout=10, check=False)
-        _run(["connection", "modify", "uuid", target_uuid, "remove", "802-11-wireless-security.psk"], timeout=10, check=False)
+        prev_key_mgmt = _run(
+            ["-g", "802-11-wireless-security.key-mgmt", "connection", "show", "uuid", target_uuid],
+            timeout=8, check=False,
+        ).strip()
+        if prev_key_mgmt != key_mgmt:
+            _run(["connection", "modify", "uuid", target_uuid, "wifi-sec.key-mgmt", key_mgmt], timeout=10, check=False)
     else:
         _run([
             "connection", "add", "type", "wifi", "con-name", ssid, "ssid", ssid,
@@ -426,10 +480,13 @@ def connect_wifi(ssid: str, password: str = "") -> None:
 
     up_argv = ["connection", "up", "uuid", target_uuid] if target_uuid else ["connection", "up", "id", ssid]
     try:
+        # Passing passwd-file supplies the new PSK without wiping an existing saved PSK first.
         _run_with_passwd_file(up_argv, "802-11-wireless-security.psk", password, timeout=25)
     except Exception:
         if created_uuid:
             _run(["connection", "delete", "uuid", created_uuid], timeout=8, check=False)
+        elif existing_uuid and prev_key_mgmt and prev_key_mgmt != key_mgmt:
+            _run(["connection", "modify", "uuid", existing_uuid, "wifi-sec.key-mgmt", prev_key_mgmt], timeout=8, check=False)
         raise
 
 

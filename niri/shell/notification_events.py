@@ -46,15 +46,15 @@ def urgency_from_hints(hints):
 
 def read_config(path):
     """Use JSON-GLib like SwayNC, including its support for comments."""
-    import gi
-    gi.require_version('Json', '1.0')
-    from gi.repository import Json
     try:
+        import gi
+        gi.require_version('Json', '1.0')
+        from gi.repository import Json
         parser = Json.Parser.new()
         parser.load_from_file(str(path))
         value = json.loads(Json.to_string(parser.get_root(), False))
         return value if isinstance(value, dict) else {}
-    except (GLib.Error, OSError, ValueError, TypeError):
+    except (ImportError, GLib.Error, OSError, ValueError, TypeError):
         return {}
 
 
@@ -94,7 +94,10 @@ class NotificationFeed:
                 ('notifications_available', 'notification_dnd', 'notification_center_open', 'notification_inhibited'), state))})
 
     def connect(self):
-        connection = Gio.DBusConnection.new_for_address_sync(self.address,
+        address = self.address or os.environ.get('DBUS_SESSION_BUS_ADDRESS', '')
+        if not address:
+            address = Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, self.cancellable)
+        connection = Gio.DBusConnection.new_for_address_sync(address,
             Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
             None, self.cancellable)
         connection.set_exit_on_close(False)
@@ -122,7 +125,7 @@ class NotificationFeed:
                 path = Path(candidate)
                 if not path.is_absolute(): path = (process/'cwd').resolve()/path
                 if path.is_file(): return path
-            for path in (Path(os.environ.get('XDG_CONFIG_HOME', str(Path.home()/'.config')))/'swaync/config.json',
+            for path in (Path(os.environ.get('XDG_CONFIG_HOME') or str(Path.home()/'.config'))/'swaync/config.json',
                          Path('/etc/xdg/swaync/config.json')):
                 if path.is_file(): return path
         except (GLib.Error, OSError, ValueError, IndexError):
@@ -131,8 +134,32 @@ class NotificationFeed:
 
     def run(self):
         delay = MIN_BACKOFF
-        while not self.done():
+        history_queue: queue.Queue = queue.Queue(maxsize=256)
+        history_stop = threading.Event()
+        def _history_writer():
+            while not history_stop.is_set() or not history_queue.empty():
+                try:
+                    first = history_queue.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                batch = [first]
+                while len(batch) < 64:
+                    try:
+                        batch.append(history_queue.get_nowait())
+                    except queue.Empty:
+                        break
+                try:
+                    import notification_history
+                    for rec in batch:
+                        notification_history.record_notification(rec)
+                except Exception as error:
+                    print(f"notification history save failed: {error}", file=sys.stderr)
+        writer_thread = threading.Thread(target=_history_writer, name='notification-history-writer', daemon=True)
+        writer_thread.start()
+        try:
+          while not self.done():
             monitor = control = None
+            filter_id = 0
             policy = Policy(self.events.put)
             self.state(policy, available=False)
             try:
@@ -149,7 +176,7 @@ class NotificationFeed:
                     if incoming and message.get_message_type() == Gio.DBusMessageType.METHOD_CALL:
                         return None
                     return message
-                monitor.add_filter(capture, None)
+                filter_id = monitor.add_filter(capture, None)
                 self.call(monitor, BUS, BUS_PATH, BUS + '.Monitoring', 'BecomeMonitor',
                           GLib.Variant('(asu)', (RULES, 0)))
                 owners = {}
@@ -163,6 +190,7 @@ class NotificationFeed:
                 config_owner = None
                 rules = Rules({})
                 refresh_at = 0
+                refresh_delay = 1.0
                 connected_at = time.monotonic()
                 self.connected = True
                 while not self.done() and not monitor.is_closed() and not control.is_closed():
@@ -179,9 +207,11 @@ class NotificationFeed:
                                     config_owner = owners[CC]
                                 dnd, cc_open, _count, inhibited = self.call(control, owners[CC], CC_PATH, CC, 'GetSubscribeData')[0]
                                 self.state(policy, available=True, dnd=dnd, cc_open=cc_open, inhibited=inhibited)
+                                refresh_delay = 1.0
                             except (GLib.Error, ValueError, TypeError):
                                 self.state(policy, available=False)
-                                refresh_at = now + 1
+                                refresh_at = now + refresh_delay
+                                refresh_delay = min(refresh_delay * 2, MAX_BACKOFF)
                         else:
                             self.state(policy, available=False)
                     while pending and next(iter(pending.values()))[0] < now - 10:
@@ -201,6 +231,7 @@ class NotificationFeed:
                             owners[name] = new; pending.clear(); closed_ids.clear(); changes.clear(); config_owner = None
                             self.state(policy, available=False)
                             refresh_at = 0
+                            refresh_delay = 1.0
                     elif (kind == Gio.DBusMessageType.SIGNAL and sender == owners[CC] and interface == CC
                             and member == 'SubscribeV2' and body.get_type_string() == '(ubbb)'):
                         _count, dnd, cc_open, inhibited = body.unpack()
@@ -267,13 +298,12 @@ class NotificationFeed:
                             if closed_ids.get(identifier, 0) < entry[0]:
                                 policy.notify(identifier, entry[1], visible=entry[2])
                                 if len(entry) > 3 and isinstance(entry[3], dict):
+                                    rec = dict(entry[3])
+                                    rec['id'] = identifier
                                     try:
-                                        import notification_history
-                                        rec = dict(entry[3])
-                                        rec['id'] = identifier
-                                        notification_history.record_notification(rec)
-                                    except Exception as error:
-                                        print(f"notification history save failed: {error}", file=sys.stderr)
+                                        history_queue.put_nowait(rec)
+                                    except queue.Full:
+                                        pass
                 if time.monotonic() - connected_at > 5:
                     delay = MIN_BACKOFF
             except (GLib.Error, OSError, ValueError, KeyError, RuntimeError):
@@ -282,6 +312,9 @@ class NotificationFeed:
                 self.connected = False
                 self.connection = None
                 self.state(policy, available=False)
+                if monitor and filter_id:
+                    try: monitor.remove_filter(filter_id)
+                    except (GLib.Error, ValueError): pass
                 for connection in (monitor, control):
                     if connection and not connection.is_closed():
                         try: connection.close_sync(None)
@@ -290,3 +323,6 @@ class NotificationFeed:
             while not self.done() and time.monotonic() < deadline:
                 self.closed.wait(min(POLL, max(0, deadline - time.monotonic())))
             delay = min(delay * 2, MAX_BACKOFF)
+        finally:
+            history_stop.set()
+            writer_thread.join(timeout=2)

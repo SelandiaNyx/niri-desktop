@@ -106,9 +106,13 @@ def write_value(path, value, *, temporary=None):
             sync_directory(path.parent)
     elif "link" in value:
         ensure_directory(path.parent)
-        temporary = temporary or path.with_name("." + path.name + ".link")
-        Path(temporary).symlink_to(value["link"])
-        os.replace(temporary, path)
+        temp_path = Path(temporary) if temporary is not None else path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.link")
+        temp_path.symlink_to(value["link"])
+        try:
+            os.replace(temp_path, path)
+        except BaseException:
+            temp_path.unlink(missing_ok=True)
+            raise
         sync_directory(path.parent)
     else:
         atomic_bytes(path, base64.b64decode(value["bytes"], validate=True), value["mode"], temporary=temporary)

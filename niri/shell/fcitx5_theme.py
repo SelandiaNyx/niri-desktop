@@ -26,8 +26,7 @@ CLI::
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
-import fcntl
+from copy import deepcopy
 import functools
 import hashlib
 import json
@@ -38,10 +37,10 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 
 import appearance
 import font_scale
+import io_utils
 from theme_palettes import _composite, _contrast_mix, _mix
 
 THEME_NAME = "selandia-miku"
@@ -75,11 +74,11 @@ THEME_FILES = ("theme.conf", "panel.svg", "highlight.svg", "menu-highlight.svg",
 # ─────────────────────────────── paths ────────────────────────────────
 
 def config_directory() -> Path:
-    return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))).absolute()
+    return io_utils.xdg_config_home()
 
 
 def data_directory() -> Path:
-    return Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))).absolute()
+    return io_utils.xdg_data_home()
 
 
 def journal_path() -> Path:
@@ -96,15 +95,7 @@ def _paths(config_home, data_home, state_path) -> tuple[Path, Path, Path, Path, 
 
 def _refuse_symlinks(path: Path, root: Path) -> None:
     """Refuse symlinked components strictly below *root* (root itself is the user's choice)."""
-    try:
-        relative = Path(path).relative_to(root)
-    except ValueError as error:
-        raise OSError(f"Path escapes its root / 路径越界: {path}") from error
-    current = root
-    for part in relative.parts:
-        current = current / part
-        if current.is_symlink():
-            raise OSError(f"Refusing symlinked Fcitx5 path / 拒绝写入符号链接路径: {current}")
+    io_utils.refuse_symlinks_under(path, root, label="Fcitx5 path")
 
 
 def _read_regular(path: Path) -> bytes | None:
@@ -114,20 +105,7 @@ def _read_regular(path: Path) -> bytes | None:
 
 
 def _atomic_write(path: Path, data: bytes, mode: int) -> None:
-    if path.is_symlink() or path.exists() and not path.is_file():
-        raise OSError(f"Refusing to overwrite non-regular file / 拒绝覆盖非普通文件: {path}")
-    handle, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    staging = Path(name)
-    try:
-        with os.fdopen(handle, "wb") as stream:
-            os.fchmod(stream.fileno(), mode)
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(staging, path)
-    except BaseException:
-        staging.unlink(missing_ok=True)
-        raise
+    io_utils.atomic_write_bytes(path, data, mode=mode, fsync_dir=True, reject_symlink=True, mkdir_parents=False)
 
 
 def _mkdirs(path: Path, root: Path) -> None:
@@ -136,17 +114,8 @@ def _mkdirs(path: Path, root: Path) -> None:
     _refuse_symlinks(path, root)
 
 
-@contextmanager
 def _lock(state: Path):
-    if state.parent.is_symlink():
-        raise OSError(f"Refusing symlinked state directory / 拒绝符号链接状态目录: {state.parent}")
-    state.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(state.with_suffix(".lock"), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(descriptor)
+    return io_utils.file_lock(state.with_suffix(".lock"))
 
 
 def _digest(data: bytes) -> str:
@@ -504,6 +473,10 @@ def _meaningful(source: str) -> bool:
 
 # ───────────────────────────── journal ────────────────────────────────
 
+def _valid_theme_filename(name: object) -> bool:
+    return isinstance(name, str) and name in THEME_FILES
+
+
 def _load_journal(state: Path) -> dict | None:
     raw = _read_regular(state)
     if raw is None:
@@ -514,6 +487,23 @@ def _load_journal(state: Path) -> dict | None:
         raise OSError(f"Corrupt Fcitx5 theme journal / 输入法主题日志损坏: {state}") from error
     if not isinstance(journal, dict) or journal.get("version") != STATE_VERSION:
         raise OSError(f"Unsupported Fcitx5 theme journal / 输入法主题日志版本不支持: {state}")
+    classicui = journal.get("classicui")
+    theme_dir = journal.get("theme_dir")
+    if (not isinstance(classicui, dict) or not isinstance(classicui.get("path"), str)
+            or not isinstance(classicui.get("keys"), dict)
+            or not isinstance(theme_dir, dict) or not isinstance(theme_dir.get("path"), str)
+            or not isinstance(theme_dir.get("files"), dict)):
+        raise OSError(f"Malformed Fcitx5 theme journal / 输入法主题日志结构无效: {state}")
+    for key, rec in classicui["keys"].items():
+        if (not isinstance(key, str) or not isinstance(rec, dict)
+                or "before" not in rec or "applied" not in rec
+                or not isinstance(rec["before"], (str, type(None)))
+                or not isinstance(rec["applied"], str)
+                or ("pending_applied" in rec and not isinstance(rec["pending_applied"], (str, type(None))))):
+            raise OSError(f"Malformed Fcitx5 classicui journal entry / 输入法配置日志条目无效: {state}")
+    for name, digest in theme_dir["files"].items():
+        if not _valid_theme_filename(name) or not isinstance(digest, str):
+            raise OSError(f"Invalid Fcitx5 theme file entry in journal / 日志含非法主题文件名: {name!r}")
     return journal
 
 
@@ -562,6 +552,7 @@ def apply(settings: dict | None = None, *, config_home: Path | None = None, data
     _refuse_symlinks(classicui, config_home)
     _refuse_symlinks(theme_dir, data_home)
     with _lock(state):
+        previous_journal_raw = _read_regular(state)
         journal = _load_journal(state) or {
             "version": STATE_VERSION, "theme": THEME_NAME,
             "classicui": {"path": str(classicui), "created": not classicui.exists(), "keys": {}},
@@ -569,53 +560,114 @@ def apply(settings: dict | None = None, *, config_home: Path | None = None, data
         }
         if (journal["classicui"]["path"], journal["theme_dir"]["path"]) != (str(classicui), str(theme_dir)):
             raise OSError("Journal belongs to other Fcitx5 paths; restore it first / 日志属于其他路径，请先恢复")
+        journal = deepcopy(journal)
 
         raw = _read_regular(classicui)
-        source = raw.decode() if raw is not None else ""
+        source = raw.decode("utf-8") if raw is not None else ""
+        classicui_mode = stat.S_IMODE(classicui.stat().st_mode) if raw is not None else 0o600
         records = journal["classicui"]["keys"]
         wanted = managed_values(values)
         for key, value in DEFAULT_ONLY.items():
             current = read_value(source, key)
-            if current is None or key in records and current == records[key]["applied"]:
+            rec = records.get(key)
+            owned = rec is not None and (current == rec["applied"] or
+                                         "pending_applied" in rec and current == rec["pending_applied"])
+            if current is None or owned:
                 wanted[key] = value
+        pending_currents: dict[str, str | None] = {}
         for key, value in wanted.items():
             current = read_value(source, key)
+            pending_currents[key] = current
             record = records.get(key)
-            if record is None or current != record["applied"]:
+            owned = record is not None and (current == record["applied"] or
+                                            "pending_applied" in record and current == record["pending_applied"])
+            if not owned:
                 records[key] = {"before": current, "applied": value}   # first apply or user edited since
             else:
                 record["applied"] = value
+                record.pop("pending_applied", None)
         updated = source
         for key, value in wanted.items():
             updated = set_value(updated, key, value)
 
-        # Journal first: a crash after this point is still fully restorable.
         written = journal["theme_dir"]["files"]
         stale = {name: digest for name, digest in written.items() if name not in files}
         written.update({name: _digest(data) for name, data in files.items()})
-        _save_journal(state, journal)
 
-        _mkdirs(theme_dir, data_home)
+        # Two-phase journal: save pending state before mutations, rollback on error, then finalize.
+        pending = deepcopy(journal)
+        for key, prev_val in pending_currents.items():
+            pending["classicui"]["keys"][key]["pending_applied"] = prev_val
+        pending_files: dict[str, list[str]] = {}
+        original_files: dict[Path, tuple[bytes | None, int]] = {}
+        for name in (*files, *stale):
+            target = theme_dir / name
+            old_bytes = _read_regular(target)
+            old_mode = stat.S_IMODE(target.stat().st_mode) if old_bytes is not None else 0o644
+            original_files[target] = (old_bytes, old_mode)
+            if old_bytes is not None:
+                pending_files[name] = [_digest(old_bytes)]
+        if pending_files:
+            pending["theme_dir"]["pending_files"] = pending_files
+        _save_journal(state, pending)
+
+        theme_dir_existed = theme_dir.exists()
         changed_files = []
-        for name, data in files.items():
-            target = theme_dir / name
-            if _read_regular(target) != data:
-                _atomic_write(target, data, 0o644)
-                changed_files.append(name)
-        for name, digest in stale.items():
-            target = theme_dir / name
-            old = _read_regular(target)
-            if old is not None and _digest(old) == digest:
-                target.unlink()
-            written.pop(name, None)
-        if stale:
-            _save_journal(state, journal)
+        classicui_written = False
+        try:
+            _mkdirs(theme_dir, data_home)
+            for name, data in files.items():
+                target = theme_dir / name
+                if original_files[target][0] != data:
+                    _atomic_write(target, data, 0o644)
+                    changed_files.append(name)
+            for name, digest in stale.items():
+                target = theme_dir / name
+                old = original_files[target][0]
+                if old is not None and _digest(old) == digest:
+                    target.unlink(missing_ok=True)
+                written.pop(name, None)
 
-        changed_keys = [key for key, value in wanted.items() if read_value(source, key) != value]
-        if updated != source or raw is None:
-            _mkdirs(classicui.parent, config_home)
-            mode = stat.S_IMODE(classicui.stat().st_mode) if raw is not None else 0o600
-            _atomic_write(classicui, updated.encode(), mode)
+            changed_keys = [key for key, value in wanted.items() if read_value(source, key) != value]
+            if updated != source or raw is None:
+                _mkdirs(classicui.parent, config_home)
+                _atomic_write(classicui, updated.encode("utf-8"), classicui_mode)
+                classicui_written = True
+            journal["theme_dir"].pop("pending_files", None)
+            _save_journal(state, journal)
+        except BaseException:
+            rollback_incomplete = False
+            if classicui_written:
+                try:
+                    if raw is None:
+                        classicui.unlink(missing_ok=True)
+                    else:
+                        _atomic_write(classicui, raw, classicui_mode)
+                except OSError:
+                    rollback_incomplete = True
+            for target, (old_bytes, old_mode) in original_files.items():
+                try:
+                    if old_bytes is None:
+                        target.unlink(missing_ok=True)
+                    elif _read_regular(target) != old_bytes:
+                        _atomic_write(target, old_bytes, old_mode)
+                except OSError:
+                    rollback_incomplete = True
+            if not theme_dir_existed and theme_dir.is_dir():
+                try:
+                    if not any(theme_dir.iterdir()):
+                        theme_dir.rmdir()
+                except OSError:
+                    pass
+            if not rollback_incomplete:
+                try:
+                    if previous_journal_raw is None:
+                        state.unlink(missing_ok=True)
+                    else:
+                        _atomic_write(state, previous_journal_raw, 0o600)
+                except OSError:
+                    pass
+            raise
     status = reload_fcitx() if reload else "skipped"
     return {"theme": THEME_NAME, "theme_dir": str(theme_dir), "classicui": str(classicui), "state": str(state),
             "files": sorted(files), "changed_files": changed_files, "changed_keys": changed_keys,
@@ -634,38 +686,49 @@ def restore(*, config_home: Path | None = None, data_home: Path | None = None,
         journal = _load_journal(state)
         if journal is None:
             return {"restored": False, "reason": "not-applied", "skipped": [], "reload": "skipped"}
-        classicui = Path(journal["classicui"]["path"])
-        theme_dir = Path(journal["theme_dir"]["path"])
+        if (journal["classicui"]["path"], journal["theme_dir"]["path"]) != (str(classicui), str(theme_dir)):
+            raise OSError("Journal belongs to other Fcitx5 paths; pass matching roots / 日志属于其他路径")
         _refuse_symlinks(classicui, config_home)
         _refuse_symlinks(theme_dir, data_home)
         skipped = []
 
         raw = _read_regular(classicui)
         if raw is not None:
-            source = raw.decode()
+            source = raw.decode("utf-8")
             updated = source
             for key, record in journal["classicui"]["keys"].items():
                 current = read_value(updated, key)
-                if current == record["applied"]:
+                if (current == record["applied"] or
+                        "pending_applied" in record and current == record["pending_applied"]):
                     updated = set_value(updated, key, record["before"])
                 elif current != record["before"]:
                     skipped.append(f"classicui.conf/{key}")
-            if journal["classicui"]["created"] and not _meaningful(updated):
+            if journal["classicui"].get("created") and not _meaningful(updated):
                 classicui.unlink()
             elif updated != source:
-                _atomic_write(classicui, updated.encode(), stat.S_IMODE(classicui.stat().st_mode))
+                _atomic_write(classicui, updated.encode("utf-8"), stat.S_IMODE(classicui.stat().st_mode))
 
         if theme_dir.is_dir():
+            pending_files = journal["theme_dir"].get("pending_files")
+            if not isinstance(pending_files, dict):
+                pending_files = {}
             for name, digest in journal["theme_dir"]["files"].items():
+                if not _valid_theme_filename(name):
+                    raise OSError(f"Invalid Fcitx5 theme file entry in journal / 日志含非法主题文件名: {name!r}")
                 target = theme_dir / name
                 data = _read_regular(target)
                 if data is None:
                     continue
-                if _digest(data) == digest:
+                actual = _digest(data)
+                allowed_digests = {digest}
+                extra = pending_files.get(name)
+                if isinstance(extra, list):
+                    allowed_digests.update(d for d in extra if isinstance(d, str))
+                if actual in allowed_digests:
                     target.unlink()
                 else:
                     skipped.append(f"themes/{THEME_NAME}/{name}")
-            if journal["theme_dir"]["created"] and not any(theme_dir.iterdir()):
+            if journal["theme_dir"].get("created") and not any(theme_dir.iterdir()):
                 theme_dir.rmdir()
         state.unlink()
     status = reload_fcitx() if reload else "skipped"
@@ -853,7 +916,7 @@ def main(argv: list[str] | None = None) -> int:
         if len(args) in (2, 3) and args[0] == "preview":
             print(render_preview(Path(args[1]), scale=float(args[2]) if len(args) == 3 else 1.25))
             return 0
-    except (OSError, ValueError, TypeError) as error:
+    except (OSError, ValueError, TypeError, KeyError) as error:
         print(f"Fcitx5 theme failed · 输入法主题失败: {error}", file=sys.stderr)
         return 1
     print(USAGE, file=sys.stderr)

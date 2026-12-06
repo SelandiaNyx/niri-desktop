@@ -30,7 +30,7 @@ def request(value, *, path=None, timeout=3):
         stream.connect(path or address())
         stream.sendall(json.dumps(value).encode() + b'\n')
         data = bytearray()
-        while b'\n' not in data:
+        while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError('Niri reply deadline exceeded')
@@ -41,6 +41,8 @@ def request(value, *, path=None, timeout=3):
             data.extend(block)
             if len(data) > MAX_MESSAGE:
                 raise ValueError('Niri reply too large')
+            if b'\n' in block:
+                break
     reply = json.loads(data.split(b'\n', 1)[0])
     if not isinstance(reply, dict) or 'Ok' not in reply:
         raise RuntimeError('Niri rejected request')
@@ -61,7 +63,7 @@ class DesktopState:
         self.focus = None
         self.ready = set()
 
-    def apply(self, event):
+    def apply(self, event) -> bool:
         if not isinstance(event, dict) or len(event) != 1:
             raise ValueError('Invalid Niri event')
         kind, data = next(iter(event.items()))
@@ -69,49 +71,77 @@ class DesktopState:
             self.windows = {item['id']: dict(item) for item in data['windows']}
             self.focus = next((item['id'] for item in self.windows.values() if item.get('is_focused')), None)
             self.ready.add('windows')
+            return True
         elif kind == 'WindowOpenedOrChanged':
             window = dict(data['window'])
-            self.windows[window['id']] = window
+            prev_focus = self.focus
             if window.get('is_focused'):
+                if prev_focus is not None and prev_focus != window['id'] and prev_focus in self.windows:
+                    self.windows[prev_focus]['is_focused'] = False
                 self.focus = window['id']
             elif self.focus == window['id']:
                 self.focus = None
+            self.windows[window['id']] = window
+            return True
         elif kind == 'WindowFocusChanged':
-            self.focus = data['id']
+            new_focus = data['id']
+            if self.focus == new_focus:
+                return False
+            if self.focus is not None and self.focus in self.windows:
+                self.windows[self.focus]['is_focused'] = False
+            self.focus = new_focus
+            if new_focus is not None and new_focus in self.windows:
+                self.windows[new_focus]['is_focused'] = True
+            return True
         elif kind == 'WindowClosed':
-            self.windows.pop(data['id'], None)
-            if self.focus == data['id']:
+            removed = self.windows.pop(data['id'], None)
+            focus_changed = self.focus == data['id']
+            if focus_changed:
                 self.focus = None
+            return removed is not None or focus_changed
         elif kind == 'WorkspacesChanged':
             self.workspaces = {item['id']: dict(item) for item in data['workspaces']}
             self.ready.add('workspaces')
+            return True
         elif kind == 'WorkspaceActivated':
             target = self.workspaces.get(data['id'])
-            if target:
-                for item in self.workspaces.values():
-                    if item.get('output') == target.get('output'):
-                        item['is_active'] = item['id'] == target['id']
-                    if data.get('focused'):
-                        item['is_focused'] = item['id'] == target['id']
+            if not target:
+                return False
+            for item in self.workspaces.values():
+                if item.get('output') == target.get('output'):
+                    item['is_active'] = item['id'] == target['id']
+                if data.get('focused'):
+                    item['is_focused'] = item['id'] == target['id']
+            return True
         elif kind == 'WorkspaceUrgencyChanged':
             if data['id'] in self.workspaces:
                 self.workspaces[data['id']]['is_urgent'] = data['urgent']
+                return True
+            return False
         elif kind == 'OutputsChanged':
             self.outputs_version += 1
-        # Ignore future protocol variants and deltas irrelevant to this bar.
+            return True
+        # Ignore future protocol variants and deltas irrelevant to this bar (e.g. WindowLayoutsChanged).
+        return False
 
     def snapshot(self):
         return {'available': len(self.ready) == 2,
                 'window': copy.deepcopy(self.windows.get(self.focus)),
                 'workspaces': copy.deepcopy(list(self.workspaces.values()))}
 
+    def windows_snapshot(self):
+        return copy.deepcopy(list(self.windows.values())) if 'windows' in self.ready else []
+
 
 class DesktopFeed:
-    def __init__(self, stopping, *, path=None):
+    def __init__(self, stopping, *, path=None, on_change=None):
         self.stopping = stopping
         self.path = path
+        self.on_change = on_change
         self.lock = threading.Lock()
-        self.value = DesktopState().snapshot()
+        initial = DesktopState()
+        self.value = initial.snapshot()
+        self._windows = initial.windows_snapshot()
         self.version = 0
         self.outputs_version = 0
         self.thread = threading.Thread(target=self.run, name='niri-events', daemon=True)
@@ -120,25 +150,43 @@ class DesktopFeed:
         with self.lock:
             return copy.deepcopy(self.value)
 
+    def windows_snapshot(self):
+        with self.lock:
+            return copy.deepcopy(self._windows)
+
     def snapshot_if_changed(self, last_version):
         with self.lock:
             if self.version == last_version:
                 return last_version, None
             return self.version, copy.deepcopy(self.value)
 
+    def snapshot_if_changed_with_outputs(self, last_version):
+        with self.lock:
+            if self.version == last_version:
+                return last_version, self.outputs_version, None
+            return self.version, self.outputs_version, copy.deepcopy(self.value)
+
     def publish(self, state):
         snapshot = state.snapshot()
+        windows = state.windows_snapshot()
         with self.lock:
             self.value = snapshot
+            self._windows = windows
             self.version += 1
             if state.outputs_version:
                 self.outputs_version += 1
                 state.outputs_version = 0
+        if self.on_change is not None:
+            try:
+                self.on_change()
+            except Exception:
+                pass
 
     def run(self):
         retry = MIN_BACKOFF
         while not self.stopping.is_set():
             state = DesktopState()
+            ready_since = None
             try:
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
                     stream.settimeout(.5)
@@ -153,13 +201,15 @@ class DesktopFeed:
                         try:
                             block = stream.recv(65536)
                         except socket.timeout:
+                            if ready_since is not None and time.monotonic() - ready_since > 5.0:
+                                retry = MIN_BACKOFF
                             continue
                         if not block:
                             raise OSError('Niri event stream closed')
                         pending.extend(block)
                         if len(pending) > MAX_MESSAGE:
                             raise ValueError('Niri event too large')
-                        if b'\n' not in pending:
+                        if b'\n' not in block:
                             continue
                         lines = pending.split(b'\n')
                         pending = bytearray(lines.pop())
@@ -171,14 +221,19 @@ class DesktopFeed:
                                     raise ValueError('Niri event stream rejected')
                                 acknowledged = True
                             else:
-                                state.apply(event)
-                                updated = True
+                                if state.apply(event):
+                                    updated = True
                         if updated:
                             self.publish(state)
                         if len(state.ready) == 2:
-                            retry = MIN_BACKOFF
+                            if ready_since is None:
+                                ready_since = time.monotonic()
+                            elif time.monotonic() - ready_since > 5.0:
+                                retry = MIN_BACKOFF
             except (OSError, ValueError, KeyError, TypeError):
                 pass
+            if ready_since is not None and time.monotonic() - ready_since > 5.0:
+                retry = MIN_BACKOFF
             # Never present stale app/workspace state across a disconnect.
             self.publish(DesktopState())
             if self.stopping.wait(retry):

@@ -17,21 +17,21 @@
   ],
   "widget-config": {
     "title": {
-      "text": "Notifications",
+      "text": "通知",
       "clear-all-button": true,
-      "button-text": "Clear"
+      "button-text": "清空"
     },
     "dnd": {
-      "text": "Do not disturb"
+      "text": "勿扰"
     },
-    "mpris": {},
     "notifications": {
       "vexpand": true
     }
   },
+  "cssPriority": "user",
   "ignore-gtk-theme": true,
   "layer-shell-cover-screen": false,
-  "text-empty": "All caught up",
+  "text-empty": "暂无通知",
   "control-center-exclusive-zone": true,
   "control-center-margin-left": 16
 }

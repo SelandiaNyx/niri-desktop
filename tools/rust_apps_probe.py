@@ -71,8 +71,8 @@ def main():
    output=next(value for value in json.loads(command('niri','msg','--json','outputs')).values() if value.get('logical'))['logical']
    x=(output['width']-g['width'])//2+r['x']+r['width']//2;y=12+r['y']+r['height']//2
    command(str(pointer),str(x),str(y),str(output['width']),str(output['height']),'click')
-   wait(lambda:any(method==expected for _,method in players.calls))
-   if expected in ('Play','Pause'):wait(lambda:state()['playing']==(expected=='Play'))
+   wait(lambda e=expected:any(method==e for _,method in players.calls))
+   if expected in ('Play','Pause'):wait(lambda e=expected:state()['playing']==(e=='Play'))
   command('pactl','set-sink-volume','rust-island','61%');wait(lambda:state()['kind']=='volume' and state()['volume']==61)
   session_probe.screenshot(EVID/'volume.png')
   command(sys.executable,'-B',str(BASE/'shell/island.py'),'volume','44');wait(lambda:'44%' in command('pactl','get-sink-volume','rust-island'))

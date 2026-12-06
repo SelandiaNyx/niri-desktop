@@ -9,17 +9,18 @@ client publishes verifies the PID, its start time and its display. A successful
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import time
 
+import io_utils
 from i18n import tr
+
+MAX_LOCK_LOG_BYTES = 1024 * 1024
 
 BASE = Path(__file__).resolve().parent.parent
 CLIENT = Path(__file__).resolve().parent / "lock_client.py"
@@ -83,18 +84,7 @@ def read_record(path):
 
 
 def _atomic_write(path, text):
-    path = Path(path)
-    if path.is_symlink():
-        raise OSError("Lock state file is not a regular file")
-    descriptor, name = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "w") as stream:
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(name, path)
-    finally:
-        Path(name).unlink(missing_ok=True)
+    io_utils.atomic_write_text(Path(path), text, mode=0o600, fsync_dir=True, reject_symlink=True, mkdir_parents=False)
 
 
 def write_record(path, identity):
@@ -172,16 +162,33 @@ def systemd_launcher(unit_template):
         if result.returncode:
             detail = (result.stderr or result.stdout).strip()
             raise RuntimeError(tr("The screen lock service did not start: ", "锁屏服务未能启动：") + (detail or unit))
-        state = {"checked": 0.0, "failed": False}
+        state = {"checked": 0.0, "failed": False, "restarted": False}
 
         def failed():
-            # The component template has no readiness notification, so a failed
-            # client must be reported without waiting out the whole deadline.
-            if state["failed"] or time.monotonic() - state["checked"] < .5:
+            # Probe ActiveState instead of is-failed alone: if swaylock just unlocked
+            # right as start ran, systemd treats start as a no-op and transitions to
+            # inactive (not failed). Re-issue start once before declaring failure so
+            # before-sleep never suspends unlocked.
+            if state["failed"] or time.monotonic() - state["checked"] < .4:
                 return state["failed"]
             state["checked"] = time.monotonic()
             try:
-                state["failed"] = _systemctl("is-failed", "--quiet", unit, timeout=5).returncode == 0
+                res = _systemctl("show", "--property=ActiveState", "--value", unit, timeout=5)
+                active_state = res.stdout.strip() if res.returncode == 0 else ""
+                if active_state == "failed":
+                    state["failed"] = True
+                elif active_state == "inactive" and not state["restarted"]:
+                    state["restarted"] = True
+                    _systemctl("reset-failed", unit, timeout=5)
+                    retry = _systemctl("start", unit, timeout=float(timeout) + 5)
+                    if retry.returncode:
+                        state["failed"] = True
+                elif active_state == "inactive":
+                    state["failed"] = True
+                elif active_state:
+                    state["failed"] = False
+                else:
+                    state["failed"] = _systemctl("is-failed", "--quiet", unit, timeout=5).returncode == 0
             except (OSError, subprocess.SubprocessError):
                 state["failed"] = False
             return state["failed"]
@@ -189,11 +196,27 @@ def systemd_launcher(unit_template):
     return start
 
 
+def _trim_lock_log(log_path: Path) -> None:
+    try:
+        info = log_path.lstat()
+        if not info.st_size > MAX_LOCK_LOG_BYTES:
+            return
+        if log_path.is_symlink() or not log_path.is_file():
+            return
+        data = log_path.read_bytes()[-(MAX_LOCK_LOG_BYTES // 2):]
+        _atomic_write(log_path, data.decode("utf-8", errors="replace"))
+    except OSError:
+        pass
+
+
 def direct_launcher(runtime, note=None):
     """Nested-preview path: no reachable user manager, so no service to isolate from."""
     def start(key, timeout):
+        import signal
+        import threading
         prefix = Path(runtime) / ("selandia-lock-" + key)
         log_path = prefix.with_suffix(".log")
+        _trim_lock_log(log_path)
         descriptor = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         with os.fdopen(descriptor, "a") as log:
             log.write((note or tr(
@@ -202,7 +225,27 @@ def direct_launcher(runtime, note=None):
             log.flush()
             process = subprocess.Popen([sys.executable, "-B", str(CLIENT), key], stdin=subprocess.DEVNULL,
                                        stdout=subprocess.DEVNULL, stderr=log, start_new_session=True)
-        return lambda: process.poll() is not None
+        # Reap asynchronously so long-lived callers never accumulate zombie lock_client children.
+        threading.Thread(target=process.wait, name="lock-reaper", daemon=True).start()
+
+        def probe():
+            return process.poll() is not None
+
+        def cancel():
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                try:
+                    process.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+        probe.cancel = cancel
+        return probe
     return start
 
 
@@ -218,6 +261,35 @@ def select_launcher(runtime, *, loaded=unit_loaded, inside=None):
     return direct_launcher(runtime)
 
 
+def _wipe_clipboard_on_lock(source_env) -> None:
+    """Clear Wayland clipboard and thumbnail cache AFTER lock confirmation using target session env."""
+    try:
+        import frontend_state
+        if not frontend_state.get("capture.clip_wipe_on_lock", False):
+            return
+    except Exception:
+        return
+    env = dict(source_env)
+    try:
+        subprocess.run(["wl-copy", "--clear"], env=env, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=1.5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        subprocess.run(["cliphist", "wipe"], env=env, capture_output=True, timeout=1.5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        cache_base = Path(env.get("XDG_CACHE_HOME") or str(Path.home() / ".cache"))
+        thumb_dir = cache_base / "selandia-niri" / "cliphist-thumbs"
+        if not thumb_dir.is_symlink() and thumb_dir.is_dir():
+            for thumb in thumb_dir.glob("*.png"):
+                if not thumb.is_symlink():
+                    thumb.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def lock(*, base=BASE, timeout=10, locker=("swaylock",), runtime=None, launcher=None,
          environment=None):
     source = os.environ if environment is None else environment
@@ -226,23 +298,10 @@ def lock(*, base=BASE, timeout=10, locker=("swaylock",), runtime=None, launcher=
     key, prefix = paths(runtime, display)
     record_path = prefix.with_suffix(".json")
     log_path = prefix.with_suffix(".log")
-    with prefix.with_suffix(".lock").open("a") as mutex:
-        fcntl.flock(mutex, fcntl.LOCK_EX)
+    with io_utils.file_lock(prefix.with_suffix(".lock")):
         record = read_record(record_path)
         if confirmed(record, display):
             return record
-        # Honor Control Center clipboard wipe-on-lock privacy toggle cleanly.
-        try:
-            import frontend_state
-            if frontend_state.get("capture.clip_wipe_on_lock", False):
-                subprocess.run(["wl-copy", "--clear"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2, check=False)
-                subprocess.run(["cliphist", "wipe"], capture_output=True, timeout=2, check=False)
-                thumb_dir = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "selandia-niri" / "cliphist-thumbs"
-                if thumb_dir.is_dir():
-                    for thumb in thumb_dir.glob("*.png"):
-                        thumb.unlink(missing_ok=True)
-        except Exception:
-            pass
         config = Path(base) / "theme/swaylock.conf"
         if not config.exists():
             config = Path(base) / "swaylock/config"
@@ -253,16 +312,20 @@ def lock(*, base=BASE, timeout=10, locker=("swaylock",), runtime=None, launcher=
         start = launcher or select_launcher(runtime)
         launched = start(key, timeout)
         failed = launched if callable(launched) else (lambda: False)
+        cancel = getattr(launched, "cancel", None)
         # Service start is not readiness: wait for the record the client publishes
         # only after swaylock reported ready on this display.
         deadline = time.monotonic() + max(0.1, float(timeout)) + READY_GRACE
         while time.monotonic() < deadline:
             record = read_record(record_path)
             if confirmed(record, display):
+                _wipe_clipboard_on_lock(source)
                 return record
             if failed():
                 break
             time.sleep(.05)
+        if callable(cancel):
+            cancel()
         raise RuntimeError(tr("Current display lock was not confirmed; refusing sleep. See ",
                               "未确认当前屏幕已锁定，拒绝睡眠。日志：") + str(log_path))
 

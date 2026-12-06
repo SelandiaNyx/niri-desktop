@@ -251,6 +251,36 @@ class MediaTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Disconnected"):
             media._call(connection, ":1.21", media.PLAYER_INTERFACE, "Pause")
 
+    def test_quick_action_routes_media_keys_natively_over_dbus_without_playerctl(self):
+        # Playing player receives Pause on play-pause, then Play when paused, plus Next/Stop
+        state = media.quick_action("play-pause")
+        self.assertEqual(state["status"], "Paused")
+        self.assertEqual(self.actions, [(":1.21", "Pause")])
+
+        self.actions.clear()
+        state = media.quick_action("play-pause")
+        self.assertEqual(state["status"], "Playing")
+        self.assertEqual(self.actions, [(":1.21", "Play")])
+
+        # CanGoNext=False by default in fixture -> safe no-op; once enabled -> sends Next
+        self.actions.clear()
+        self.assertIsNone(media.quick_action("next"))
+        self.assertEqual(self.actions, [])
+
+        self.properties[":1.21"]["CanGoNext"] = True
+        media.quick_action("next")
+        media.quick_action("stop")
+        self.assertEqual(self.actions, [(":1.21", "Next"), (":1.21", "Stop")])
+
+        # No running players -> clean no-op
+        self.actions.clear()
+        self.names = []
+        self.assertIsNone(media.quick_action("play-pause"))
+        self.assertEqual(self.actions, [])
+
+        with self.assertRaises(ValueError):
+            media.quick_action("invalid-action")
+
 
 if __name__ == "__main__":
     unittest.main()

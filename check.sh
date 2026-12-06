@@ -128,7 +128,7 @@ for cmd in eww anyrun anyrun-provider alacritty rustc; do
         failed=1
     fi
 done
-for cmd in niri xwayland-satellite swaync swaync-client swaybg swayidle swaylock wl-copy wl-paste cliphist notify-send ddcutil playerctl wpctl pactl nmcli bluetoothctl pkexec fcitx5 gdbus flock xdg-open systemd-inhibit qt6ct; do
+for cmd in niri xwayland-satellite swaync swaync-client swaybg swayidle swaylock wl-copy wl-paste cliphist notify-send ddcutil wpctl pactl nmcli pkexec fcitx5 gdbus flock xdg-open systemd-inhibit qt6ct; do
     if command -v "$cmd" >/dev/null; then
         printf '  %s  %s\n' "$(tr 'OK' '正常')" "$cmd"
     else
@@ -136,15 +136,8 @@ for cmd in niri xwayland-satellite swaync swaync-client swaybg swayidle swaylock
         failed=1
     fi
 done
-if compgen -G '/sys/class/backlight/*' >/dev/null 2>&1; then
-    if command -v brightnessctl >/dev/null; then
-        printf '  %s  brightnessctl\n' "$(tr 'OK' '正常')"
-    else
-        printf '  %s  brightnessctl\n' "$(tr 'Optional laptop backlight tool missing:' '缺少笔记本背光调节工具：')"
-    fi
-fi
 if command -v pacman >/dev/null; then
-    for pkg in xdg-desktop-portal-gnome xdg-desktop-portal-gtk polkit gnome-keyring fcitx5-gtk fcitx5-qt; do
+    for pkg in xdg-desktop-portal-wlr xdg-desktop-portal-gtk polkit gnome-keyring fcitx5-gtk fcitx5-qt; do
         timeout --kill-after=2s 5s pacman -Q "$pkg" || failed=1
     done
 fi

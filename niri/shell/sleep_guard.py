@@ -5,7 +5,6 @@ No sleep or monitor power command is ever issued by this module. The guard is
 bound to the desktop's systemd target and expires when the Niri session ends.
 """
 import json
-import fcntl
 import os
 from pathlib import Path
 import re
@@ -14,7 +13,19 @@ import sys
 import time
 
 from i18n import tr
-from appearance import preferences_path
+import io_utils
+
+
+def preferences_path() -> Path:
+    return io_utils.xdg_state_home() / "selandia-niri/appearance.json"
+
+
+def _parse_pid(value) -> int:
+    try:
+        pid = int(str(value or "").strip())
+        return pid if pid > 0 else 0
+    except (ValueError, TypeError):
+        return 0
 
 BASE = Path(__file__).resolve().parent.parent
 WHO = "Selandia Niri"
@@ -72,20 +83,23 @@ def timers_enabled(*, base=BASE):
 def _has_inhibitor(pid):
     if not pid:
         return False
-    from gi.repository import Gio, GLib
-    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
-    result = bus.call_sync("org.freedesktop.login1", "/org/freedesktop/login1",
-                           "org.freedesktop.login1.Manager", "ListInhibitors", None,
-                           GLib.VariantType.new("(a(ssssuu))"), Gio.DBusCallFlags.NONE, 2500, None)
-    return any(who == WHO and mode == "block" and uid == os.getuid() and owner == pid
-               and {"idle", "sleep"} <= set(what.split(":"))
-               for what, who, _reason, mode, uid, owner in result.unpack()[0])
+    try:
+        from gi.repository import Gio, GLib
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        result = bus.call_sync("org.freedesktop.login1", "/org/freedesktop/login1",
+                               "org.freedesktop.login1.Manager", "ListInhibitors", None,
+                               GLib.VariantType.new("(a(ssssuu))"), Gio.DBusCallFlags.NONE, 2500, None)
+        return any(who == WHO and mode == "block" and uid == os.getuid() and owner == pid
+                   and {"idle", "sleep"} <= set(what.split(":"))
+                   for what, who, _reason, mode, uid, owner in result.unpack()[0])
+    except Exception:
+        return False
 
 
 def status():
     timer, guard = _units("idle", "awake")
     enabled = timers_enabled()
-    awake = guard.get("ActiveState") == "active" and _has_inhibitor(int(guard.get("MainPID", 0)))
+    awake = guard.get("ActiveState") == "active" and _has_inhibitor(_parse_pid(guard.get("MainPID")))
     error = (guard.get("ActiveState") in ("failed", "active") and not awake
              or enabled and not awake and timer.get("ActiveState") != "active")
     if awake:
@@ -108,7 +122,7 @@ def status():
             "guard_state": guard.get("ActiveState"), "label": title, "detail": detail}
 
 
-def apply_timers(enabled):
+def _apply_timers_unlocked(enabled):
     if type(enabled) is not bool:
         raise ValueError("Timer state must be boolean")
     if not enabled or _unit("awake").get("ActiveState") == "active":
@@ -122,19 +136,20 @@ def apply_timers(enabled):
             raise RuntimeError(tr("Idle timers did not start.", "空闲计时器未能启动。"))
 
 
+def apply_timers(enabled):
+    if type(enabled) is not bool:
+        raise ValueError("Timer state must be boolean")
+    with io_utils.reentrant_file_lock(preferences_path().with_name("power.lock")):
+        _apply_timers_unlocked(enabled)
+
+
 def set_awake(enabled):
-    path = preferences_path().with_name("power.lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with io_utils.reentrant_file_lock(preferences_path().with_name("power.lock")):
         return _set_awake(enabled)
 
 
 def toggle():
-    path = preferences_path().with_name("power.lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with io_utils.reentrant_file_lock(preferences_path().with_name("power.lock")):
         return _set_awake(not status()["awake"])
 
 
@@ -152,25 +167,28 @@ def _set_awake(enabled):
             deadline = time.monotonic() + 4
             while True:
                 unit = _unit("awake")
-                if unit.get("ActiveState") == "active" and _has_inhibitor(int(unit.get("MainPID", 0))):
+                if unit.get("ActiveState") == "active" and _has_inhibitor(_parse_pid(unit.get("MainPID"))):
                     break
                 if unit.get("ActiveState") == "failed" or time.monotonic() >= deadline:
                     raise RuntimeError(tr("Could not acquire the system sleep inhibitor.", "无法取得系统睡眠抑制锁。"))
                 time.sleep(.1)
             # Only pause timers once logind confirms the guard really exists.
             _service("idle", "stop")
-        except Exception:
+        except BaseException:
             try:
                 _service("awake", "stop")
-            except RuntimeError:
+            except (OSError, RuntimeError, subprocess.SubprocessError):
                 pass
             raise
     else:
         _service("awake", "stop")
         try:
             apply_timers(timers_enabled())
-        except Exception:
-            _service("awake", "start")
+        except BaseException:
+            try:
+                _service("awake", "start")
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                pass
             raise
     return status()
 

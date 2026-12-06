@@ -7,14 +7,17 @@ Thread-safe and process-safe using atomic staging and file locks.
 from __future__ import annotations
 
 from contextlib import contextmanager
-import fcntl
 import json
 import math
 import os
 from pathlib import Path
-import tempfile
 import time
 import uuid
+
+import io_utils
+
+MAX_HISTORY_BYTES = 16 * 1024 * 1024
+HARD_MAX_ENTRIES = 5000
 
 DEFAULT_SETTINGS = {
     "limit": 100,         # Maximum number of stored notifications (0 = unlimited)
@@ -28,7 +31,7 @@ EXPIRE_CHOICES = (1, 3, 7, 14, 30, 0)
 
 def state_dir() -> Path:
     """Return the base state directory for selandia-niri."""
-    base = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "selandia-niri"
+    base = io_utils.xdg_state_home() / "selandia-niri"
     base.mkdir(parents=True, exist_ok=True)
     return base
 
@@ -43,32 +46,13 @@ def settings_path() -> Path:
 
 @contextmanager
 def _lock(lock_name: str = "notification.lock"):
-    path = state_dir() / lock_name
-    with path.open("a") as stream:
-        try:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
-            yield
-        finally:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+    with io_utils.file_lock(state_dir() / lock_name, timeout=10.0):
+        yield
 
 
 def _atomic_write(target: Path, text: str):
-    """Write text atomically via temporary file and replace."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(tmp, target)
-    except BaseException:
-        if os.path.exists(tmp):
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-        raise
+    """Write text atomically via temporary file and replace with 0o600 permissions."""
+    io_utils.atomic_write_text(target, text, mode=0o600, fsync_dir=True)
 
 
 def validate_settings(data: dict) -> dict:
@@ -148,23 +132,55 @@ def prune_entries(entries: list[dict], settings: dict | None = None, now: float 
     # Sort descending by timestamp
     valid_entries.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
 
-    # Apply limit
+    # Apply limit (plus hard safety cap so limit=0 cannot grow without bound on disk).
     limit = cfg.get("limit", 0)
-    if limit > 0 and len(valid_entries) > limit:
-        valid_entries = valid_entries[:limit]
+    effective = limit if limit > 0 else HARD_MAX_ENTRIES
+    if len(valid_entries) > effective:
+        valid_entries = valid_entries[:effective]
 
     return valid_entries
 
 
-def _load_history_unlocked() -> list[dict]:
+def _quarantine_corrupt_history(path: Path) -> None:
+    try:
+        backup = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
+        if not backup.exists():
+            os.replace(path, backup)
+    except OSError:
+        pass
+
+
+def _load_history_unlocked(*, strict_io: bool = False) -> list[dict]:
     path = history_path()
     try:
-        if path.is_file():
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                return data
-    except (OSError, ValueError, TypeError):
+        info = path.lstat()
+    except FileNotFoundError:
+        return []
+    except OSError:
+        if strict_io:
+            raise
+        return []
+    if path.is_symlink() or not path.is_file():
+        if strict_io:
+            raise OSError(f"Non-regular notification history file: {path}")
+        return []
+    if info.st_size > MAX_HISTORY_BYTES:
+        _quarantine_corrupt_history(path)
+        return []
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        if strict_io:
+            raise
+        return []
+    try:
+        data = json.loads(raw)
+        if isinstance(data, list):
+            return data
+    except (ValueError, TypeError):
         pass
+    # Corrupt JSON or wrong top-level type: preserve a backup instead of silently erasing data.
+    _quarantine_corrupt_history(path)
     return []
 
 
@@ -193,7 +209,10 @@ def _ensure_history_ids(entries: list[dict]) -> bool:
 
 
 def _prune_file(settings: dict | None = None):
-    entries = _load_history_unlocked()
+    try:
+        entries = _load_history_unlocked(strict_io=True)
+    except OSError:
+        return
     pruned = prune_entries(entries, settings=settings)
     _save_history_unlocked(pruned)
 
@@ -201,7 +220,10 @@ def _prune_file(settings: dict | None = None):
 def load_history() -> list[dict]:
     """Return all active notification history records, newest first."""
     with _lock():
-        entries = _load_history_unlocked()
+        try:
+            entries = _load_history_unlocked(strict_io=True)
+        except OSError:
+            return []
         pruned = prune_entries(entries)
         migrated = _ensure_history_ids(pruned)
         if migrated or len(pruned) != len(entries):
@@ -245,7 +267,11 @@ def record_notification(item: dict) -> bool:
         cfg = load_settings()
         if not cfg.get("enabled", True):
             return False
-        entries = [entry for entry in _load_history_unlocked() if isinstance(entry, dict)]
+        try:
+            loaded = _load_history_unlocked(strict_io=True)
+        except OSError:
+            return False
+        entries = [entry for entry in loaded if isinstance(entry, dict)]
         # Avoid exact duplicate spam within 1 second for same app + title + body
         for existing in entries[:5]:
             existing_ts = existing.get("timestamp", 0)

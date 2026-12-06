@@ -186,7 +186,8 @@ esac
 if [[ "$action" != status ]] && ! "$preview"; then
     command -v flock >/dev/null || fail "$(tr 'flock (util-linux) is required' '需要 util-linux 提供的 flock。')"
     mkdir -p -- "$controller_state"
-    exec 9>"$controller_state/control.lock"
+    [[ ! -L "$controller_state/control.lock" ]] || fail "$(tr 'Lock file must not be a symbolic link' '锁文件不能是符号链接。')"
+    exec 9>>"$controller_state/control.lock"
     flock -n 9 || fail "$(tr 'Another controller operation is running' '另一个控制操作正在运行。')"
 fi
 if [[ "$action" != status ]] && ! "$preview" && [[ -e "$controller_state/lifecycle-transaction.json" || -e "$controller_state/deployment-transaction.json" ]]; then
@@ -214,7 +215,7 @@ if ! "$skip_packages"; then
         [[ -f "$root/packages.txt" ]] || fail "$(tr 'packages.txt is missing' '缺少依赖清单 packages.txt。')"
         declare -A seen=()
         while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
-            if [[ "$raw_line" =~ ^\#[[:space:]]required[[:space:]]aur[[:space:]]([a-zA-Z0-9@._+-]+)([[:space:]]|$) ]]; then
+            if [[ "$raw_line" =~ ^\#[[:space:]]+required[[:space:]]+aur[[:space:]]+([a-zA-Z0-9_+][a-zA-Z0-9@._+-]*)([[:space:]]|$) ]]; then
                 required_package=${BASH_REMATCH[1]}
                 pacman -Q "$required_package" >/dev/null 2>&1 || required_aur_missing+=("$required_package")
                 continue

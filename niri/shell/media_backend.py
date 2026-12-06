@@ -24,7 +24,9 @@ BUS_NAME = "org.freedesktop.DBus"
 BUS_PATH = "/org/freedesktop/DBus"
 TIMEOUT_MS = 1200
 ACTIONS = {"play": ("Play", "can_play"), "pause": ("Pause", "can_pause"),
-           "next": ("Next", "can_next"), "previous": ("Previous", "can_previous")}
+           "next": ("Next", "can_next"), "previous": ("Previous", "can_previous"),
+           "stop": ("Stop", "can_control")}
+QUICK_ACTIONS = ("play-pause", "play", "pause", "next", "previous", "stop")
 
 
 def _connection():
@@ -100,18 +102,19 @@ def _snapshot(name, owner, properties, identity):
     return result
 
 
-def _read_player(connection, name, owner=None):
+def _read_player(connection, name, owner=None, *, identity=None):
     owner = owner or _owner(connection, name)
     properties, = _call(connection, owner, PROPERTIES, "GetAll",
                         GLib.Variant("(s)", (PLAYER_INTERFACE,)), "(a{sv})")
     position_at = time.monotonic()
-    try:
-        root, = _call(connection, owner, PROPERTIES, "GetAll",
-                     GLib.Variant("(s)", (ROOT_INTERFACE,)), "(a{sv})")
-        identity = root.get("Identity", "") if isinstance(root, dict) else ""
-    except RuntimeError:
-        # Some browser integrations omit the friendly-name interface.
-        identity = ""
+    if identity is None:
+        try:
+            root, = _call(connection, owner, PROPERTIES, "GetAll",
+                         GLib.Variant("(s)", (ROOT_INTERFACE,)), "(a{sv})")
+            identity = root.get("Identity", "") if isinstance(root, dict) else ""
+        except RuntimeError:
+            # Some browser integrations omit the friendly-name interface.
+            identity = ""
     if _owner(connection, name) != owner:
         raise RuntimeError("Media player restarted; refresh and select again · 播放器已重启，请刷新后重新选择")
     return {**_snapshot(name, owner, properties, identity), 'position_at': position_at}
@@ -166,10 +169,11 @@ accepted the command but has not yet reported its new playback status.
         raise RuntimeError(f"{player['identity']} does not support {requested} for this track · 当前曲目不支持此操作")
     # Address the unique owner: a name reassignment cannot redirect this command.
     _call(connection, owner, PLAYER_INTERFACE, method)
-    expected = {"play": "Playing", "pause": "Paused"}.get(requested)
+    expected = {"play": "Playing", "pause": "Paused", "stop": "Stopped"}.get(requested)
+    cached_identity = player["identity"]
     deadline = time.monotonic() + 0.6
     while True:
-        current = _read_player(connection, name, owner)
+        current = _read_player(connection, name, owner, identity=cached_identity)
         if expected is None or current["status"] == expected:
             return current
         if time.monotonic() >= deadline:
@@ -178,11 +182,51 @@ accepted the command but has not yet reported its new playback status.
         time.sleep(0.05)
 
 
+def quick_action(requested, *, preferred=None):
+    """Send a media-key command to the highest-priority active MPRIS player over D-Bus."""
+    if not isinstance(requested, str) or requested not in QUICK_ACTIONS:
+        raise ValueError("Unknown media action · 媒体操作无效")
+    state = read_state(preferred=preferred)
+    selected = state["selected"]
+    if selected is None:
+        return None
+    if requested == "play-pause":
+        if selected["status"] == "Playing":
+            if selected["can_pause"]:
+                return action(selected["id"], "pause")
+        elif selected["can_play"]:
+            return action(selected["id"], "play")
+        if selected["can_control"]:
+            name, owner = _identifier(selected["id"])
+            connection = _connection()
+            if _owner(connection, name) != owner:
+                return None
+            _call(connection, owner, PLAYER_INTERFACE, "PlayPause")
+            return _read_player(connection, name, owner, identity=selected.get("identity"))
+        return None
+    _method, capability = ACTIONS[requested]
+    if not selected.get(capability):
+        return None
+    return action(selected["id"], requested)
+
+
 if __name__ == "__main__":
-    # A read-only diagnostic: deliberately omit track/artwork URLs from logs.
-    state = read_state()
-    summary = {"selected_id": state["selected_id"], "players": [
-        {key: value for key, value in player.items()
-         if key not in ("title", "artist", "album", "art_url")}
-        for player in state["players"]], "errors": state["errors"]}
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    import sys
+    args = sys.argv[1:]
+    if not args:
+        # A read-only diagnostic: deliberately omit track/artwork URLs from logs.
+        state = read_state()
+        summary = {"selected_id": state["selected_id"], "players": [
+            {key: value for key, value in player.items()
+             if key not in ("title", "artist", "album", "art_url")}
+            for player in state["players"]], "errors": state["errors"]}
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+    elif len(args) == 1 and args[0] in QUICK_ACTIONS:
+        try:
+            quick_action(args[0])
+        except RuntimeError as error:
+            print(str(error), file=sys.stderr)
+            raise SystemExit(1)
+    else:
+        print("Usage: media_backend.py [play-pause|play|pause|next|previous|stop]", file=sys.stderr)
+        raise SystemExit(2)

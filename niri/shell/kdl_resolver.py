@@ -22,6 +22,12 @@ BASE = Path(__file__).resolve().parent.parent
 
 _RAW_STRING_RE = re.compile(r'^r(#*)"(.*)"\1$', re.S)
 _RAW_V2_STRING_RE = re.compile(r'^(#+)"(.*)"\1$', re.S)
+_KDL_HEX_RE = re.compile(r"^[+-]?0x[0-9a-fA-F][0-9a-fA-F_]*$")
+_KDL_OCT_RE = re.compile(r"^[+-]?0o[0-7][0-7_]*$")
+_KDL_BIN_RE = re.compile(r"^[+-]?0b[01][01_]*$")
+_KDL_DEC_RE = re.compile(r"^[+-]?[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?$")
+_MAX_INCLUDE_VISITS = 256
+_MAX_INCLUDE_DEPTH = 32
 
 # Static relative-path -> config_files_backend spec_id map (augmented dynamically when available).
 _REL_TO_SPEC_ID: dict[str, str] = {
@@ -46,16 +52,30 @@ _REL_TO_SPEC_ID: dict[str, str] = {
 
 
 def decode_kdl_atom(token: str):
-    """Decode a single KDL scalar token (quoted string, raw string, bool, number)."""
-    if token == "true":
+    """Decode a single KDL scalar token (quoted string, raw string, bool, null, number)."""
+    if token in ("true", "#true"):
         return True
-    if token == "false":
+    if token in ("false", "#false"):
         return False
-    if token == "null":
+    if token in ("null", "#null"):
         return None
+    if token in ("#inf", "#-inf", "#nan"):
+        return token
     raw_m = _RAW_STRING_RE.match(token) or _RAW_V2_STRING_RE.match(token)
     if raw_m:
         return raw_m.group(2)
+    if _KDL_HEX_RE.match(token):
+        return int(token.replace("_", ""), 16)
+    if _KDL_OCT_RE.match(token):
+        return int(token.replace("_", ""), 8)
+    if _KDL_BIN_RE.match(token):
+        return int(token.replace("_", ""), 2)
+    if _KDL_DEC_RE.match(token):
+        cleaned = token.replace("_", "")
+        if "." in cleaned or "e" in cleaned or "E" in cleaned:
+            val = float(cleaned)
+            return val if math.isfinite(val) else token
+        return int(cleaned, 10)
     try:
         val = json.loads(token)
     except ValueError:
@@ -101,8 +121,8 @@ def _spec_id_for_rel(rel_path: str) -> str | None:
         for spec in cfg_be.CONFIG_SPECS:
             if spec.rel_or_abs == f"niri:{norm}":
                 return spec.id
-    except Exception:
-        pass
+    except (ImportError, AttributeError):
+        return None
     return None
 
 
@@ -186,11 +206,16 @@ class KdlIndex:
         if not entry_cfg.is_file():
             return
         active: set[Path] = set()
+        visits = 0
 
         def visit(path: Path) -> None:
+            nonlocal visits
+            if len(active) >= _MAX_INCLUDE_DEPTH or visits >= _MAX_INCLUDE_VISITS:
+                return
             resolved = path.resolve()
             if resolved in active or not resolved.is_file():
                 return
+            visits += 1
             active.add(resolved)
             self.included_files.append(resolved)
             try:
@@ -204,7 +229,10 @@ class KdlIndex:
                 for node in nodes:
                     if node["name"] == "include":
                         raw = next(
-                            (p for p in node["head"][1:] if p.startswith(('"', "r#", 'r"'))),
+                            (
+                                p for p in node["head"][1:]
+                                if p.startswith(('"', "r#", 'r"')) or _RAW_V2_STRING_RE.match(p)
+                            ),
                             None,
                         )
                         if raw is None:

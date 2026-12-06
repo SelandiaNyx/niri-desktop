@@ -5,7 +5,6 @@ untouched, including custom pointing-device options that Niri cannot merge.
 """
 from contextlib import contextmanager
 import ctypes
-import fcntl
 import hashlib
 import json
 import math
@@ -16,6 +15,8 @@ import shutil
 import stat
 import subprocess
 import tempfile
+
+import io_utils
 
 BASE = Path(__file__).resolve().parent.parent
 GENERATED = Path("conf/desktop-settings.kdl")
@@ -63,7 +64,7 @@ CHOICES = {"keyboard_track_layout": ("global", "window"),
 
 
 def _state_path():
-    return Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "selandia-niri/desktop-settings.json"
+    return io_utils.xdg_state_home() / "selandia-niri/desktop-settings.json"
 
 
 def _error(english, chinese):
@@ -102,10 +103,27 @@ def validate_settings(group, values):
     return result
 
 
+_RAW_INC_V1_RE = re.compile(r'^r(#*)"(.*)"\1$', re.S)
+_RAW_INC_V2_RE = re.compile(r'^(#+)"(.*)"\1$', re.S)
+_MAX_INCLUDE_VISITS = 256
+_MAX_INCLUDE_DEPTH = 32
+
+
 def _scan_kdl_string(contents: str, i: int, n: int) -> int:
-    """Return end index after a KDL quoted or raw string starting at ``i``, or ``i`` if none."""
+    """Return end index after a KDL quoted, multiline, or raw string at ``i``, or ``i`` if none."""
     ch = contents[i]
     if ch == '"':
+        if contents.startswith('"""', i):
+            j = i + 3
+            while j < n:
+                c = contents[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if contents.startswith('"""', j):
+                    return j + 3
+                j += 1
+            return n
         j = i + 1
         while j < n:
             c = contents[j]
@@ -121,22 +139,49 @@ def _scan_kdl_string(contents: str, i: int, n: int) -> int:
         while j < n and contents[j] == "#":
             j += 1
         if j < n and contents[j] == '"':
-            closing = '"' + ("#" * (j - (i + 1)))
-            end = contents.find(closing, j + 1)
+            hashes = "#" * (j - (i + 1))
+            if contents.startswith('"""', j):
+                closing = '"""' + hashes
+                end = contents.find(closing, j + 3)
+            else:
+                closing = '"' + hashes
+                end = contents.find(closing, j + 1)
             return n if end == -1 else end + len(closing)
     if ch == "#":
         j = i
         while j < n and contents[j] == "#":
             j += 1
         if j < n and contents[j] == '"':
-            closing = '"' + ("#" * (j - i))
-            end = contents.find(closing, j + 1)
+            hashes = "#" * (j - i)
+            if contents.startswith('"""', j):
+                closing = '"""' + hashes
+                end = contents.find(closing, j + 3)
+            else:
+                closing = '"' + hashes
+                end = contents.find(closing, j + 1)
             return n if end == -1 else end + len(closing)
     return i
 
 
+def _skip_block_comment(contents: str, i: int, n: int, line: int) -> tuple[int, int]:
+    i += 2
+    depth = 1
+    while i < n and depth > 0:
+        if contents.startswith("/*", i):
+            depth += 1
+            i += 2
+        elif contents.startswith("*/", i):
+            depth -= 1
+            i += 2
+        else:
+            if contents[i] == "\n":
+                line += 1
+            i += 1
+    return i, line
+
+
 def _tokenize_kdl(contents: str) -> list[tuple[str, str, int]]:
-    """Tokenize KDL handling UTF-8 BOM, nested ``/* */`` comments, ``//`` comments, and ``key=string`` props."""
+    """Tokenize KDL handling BOM, nested ``/* */``, ``//``, ``/-`` slashdash, ``\\`` continuations, and strings."""
     if contents.startswith("\ufeff"):
         contents = contents[1:]
     tokens: list[tuple[str, str, int]] = []
@@ -153,24 +198,37 @@ def _tokenize_kdl(contents: str) -> list[tuple[str, str, int]]:
         if ch in (" ", "\t", "\r"):
             i += 1
             continue
+        if ch == "\\":
+            # KDL escline (line continuation): backslash + optional ws/comments + newline/EOF.
+            j = i + 1
+            j_line = line
+            while j < n:
+                if contents[j] in (" ", "\t", "\r"):
+                    j += 1
+                elif contents.startswith("/*", j):
+                    j, j_line = _skip_block_comment(contents, j, n, j_line)
+                elif contents.startswith("//", j):
+                    nl = contents.find("\n", j + 2)
+                    j = n if nl == -1 else nl
+                    break
+                else:
+                    break
+            if j >= n:
+                i, line = n, j_line
+                continue
+            if contents[j] == "\n":
+                i, line = j + 1, j_line + 1
+                continue
         if contents.startswith("//", i):
             nl = contents.find("\n", i + 2)
             i = n if nl == -1 else nl
             continue
         if contents.startswith("/*", i):
+            i, line = _skip_block_comment(contents, i, n, line)
+            continue
+        if contents.startswith("/-", i):
+            tokens.append(("slashdash", "/-", line))
             i += 2
-            depth = 1
-            while i < n and depth > 0:
-                if contents.startswith("/*", i):
-                    depth += 1
-                    i += 2
-                elif contents.startswith("*/", i):
-                    depth -= 1
-                    i += 2
-                else:
-                    if contents[i] == "\n":
-                        line += 1
-                    i += 1
             continue
         if ch in ("{", "}", ";"):
             tokens.append(("symbol", ch, line))
@@ -205,9 +263,11 @@ def _tokenize_kdl(contents: str) -> list[tuple[str, str, int]]:
 def parse_nodes(contents, *, include_lines=False):
     """Read Niri nodes without interpreting their arguments; retain unknown nodes.
 
-    This scanner handles nested block comments, line comments, quoted/raw strings
-    (including ``key="value with spaces"`` / ``key=r#"..."#`` properties) and
-    arbitrarily nested blocks iteratively without hitting Python recursion limits.
+    This scanner handles nested block comments, line comments, ``/-`` slashdash
+    (on nodes, arguments/properties, and child blocks, including across newlines),
+    ``\\`` line continuations, quoted/multiline/raw strings (including
+    ``key="value with spaces"`` / ``key=r#"..."#`` properties) and arbitrarily
+    nested blocks iteratively without hitting Python recursion limits.
     It is deliberately not a KDL validator: the installed Niri parser validates
     writes. When ``include_lines=True``, every returned node dict also contains a
     1-based ``line`` integer pointing at the node's first token.
@@ -217,40 +277,58 @@ def parse_nodes(contents, *, include_lines=False):
     n_tokens = len(tokens)
     root: list[dict] = []
     stack: list[list[dict]] = [root]
+    pending_node_slashdash = False
 
     while index < n_tokens:
         while index < n_tokens and tokens[index][1] in ("\n", ";"):
+            if tokens[index][1] == ";":
+                pending_node_slashdash = False
             index += 1
         if index >= n_tokens:
             break
+        if tokens[index][0] == "slashdash":
+            pending_node_slashdash = True
+            index += 1
+            continue
         if tokens[index][1] == "}":
+            pending_node_slashdash = False
             index += 1
             if len(stack) > 1:
                 stack.pop()
             continue
-        head = []
+        head: list[str] = []
         node_line = tokens[index][2]
+        node_disabled = pending_node_slashdash
+        pending_node_slashdash = False
+        skip_next_item = False
         while index < n_tokens and tokens[index][1] not in ("\n", ";", "{", "}"):
-            head.append(tokens[index][1])
+            kind, val, _tok_line = tokens[index]
             index += 1
+            if kind == "slashdash":
+                skip_next_item = True
+                continue
+            if skip_next_item:
+                skip_next_item = False
+                continue
+            head.append(val)
         if index < n_tokens and tokens[index][1] == "{":
             index += 1
             children: list[dict] = []
-            if head:
-                disabled = head[0] == "/-" or head[0].startswith("/-")
-                if not disabled:
-                    entry = {"name": head[0], "head": head, "children": children}
-                    if include_lines:
-                        entry["line"] = node_line
-                    stack[-1].append(entry)
-            stack.append(children)
-        elif head:
-            disabled = head[0] == "/-" or head[0].startswith("/-")
-            if not disabled:
-                entry = {"name": head[0], "head": head, "children": None}
+            if head and not node_disabled:
+                entry = {
+                    "name": head[0],
+                    "head": head,
+                    "children": None if skip_next_item else children,
+                }
                 if include_lines:
                     entry["line"] = node_line
                 stack[-1].append(entry)
+            stack.append(children)
+        elif head and not node_disabled:
+            entry = {"name": head[0], "head": head, "children": None}
+            if include_lines:
+                entry["line"] = node_line
+            stack[-1].append(entry)
         elif index < n_tokens and tokens[index][1] not in ("}", "\n", ";"):
             index += 1
     return root
@@ -273,43 +351,66 @@ def _value(node, default=None):
     if not args:
         return True
     value = args[0]
-    if value in ("true", "false"):
-        return value == "true"
+    if value in ("true", "#true", "false", "#false"):
+        return value in ("true", "#true")
+    if value in ("null", "#null"):
+        return None
     try:
         return json.loads(value)
     except ValueError:
         return default
 
 
+def _decode_include_token(raw: str) -> str:
+    raw_m = _RAW_INC_V1_RE.match(raw) or _RAW_INC_V2_RE.match(raw)
+    if raw_m:
+        decoded = raw_m.group(2)
+    else:
+        try:
+            decoded = json.loads(raw)
+        except ValueError as error:
+            raise RuntimeError(_error("Unsupported include path", "无法读取配置引用路径")) from error
+    if not isinstance(decoded, str) or not decoded or "\x00" in decoded:
+        raise RuntimeError(_error("Unsupported include path", "无法读取配置引用路径"))
+    return decoded
+
+
 def _configuration_nodes(base):
     active = set()
+    visits = 0
     generated = (base / GENERATED).resolve()
 
     def visit(path):
+        nonlocal visits
         path = path.resolve()
         if path == generated:
             return []
         if path in active:
             raise RuntimeError(_error("Circular Niri include", "Niri 配置存在循环引用"))
+        if len(active) >= _MAX_INCLUDE_DEPTH or visits >= _MAX_INCLUDE_VISITS:
+            raise RuntimeError(_error("Too many nested Niri includes", "Niri 配置引用层级或次数过多"))
+        visits += 1
         active.add(path)
         result = []
         try:
             nodes = _nodes(path.read_text(encoding="utf-8", errors="replace"))
             for node in nodes:
                 if node["name"] == "include":
-                    raw = next((part for part in node["head"][1:] if part.startswith('"')), None)
+                    raw = next(
+                        (
+                            part for part in node["head"][1:]
+                            if part.startswith(('"', "r#", 'r"')) or _RAW_INC_V2_RE.match(part)
+                        ),
+                        None,
+                    )
                     if raw is None:
                         raise RuntimeError(_error("Unsupported include path", "无法读取配置引用路径"))
-                    try:
-                        decoded = json.loads(raw)
-                    except ValueError as error:
-                        raise RuntimeError(_error("Unsupported include path", "无法读取配置引用路径")) from error
-                    if not isinstance(decoded, str) or not decoded or "\x00" in decoded:
-                        raise RuntimeError(_error("Unsupported include path", "无法读取配置引用路径"))
+                    decoded = _decode_include_token(raw)
                     target = Path(os.path.expanduser(decoded))
                     if not target.is_absolute():
                         target = path.parent / target
-                    if target.exists() or "optional=true" not in node["head"]:
+                    is_optional = "optional=true" in node["head"] or "optional=#true" in node["head"]
+                    if target.exists() or not is_optional:
                         result.extend(visit(target))
                 else:
                     result.append(node)
@@ -498,7 +599,10 @@ def _validate_keymap(values, retained):
     lib.xkb_keymap_new_from_names.restype = ctypes.c_void_p
     lib.xkb_keymap_unref.argtypes = [ctypes.c_void_p]
     extras = {node["name"]: _value(node, "") for node in retained["xkb"]}
-    names = Names(*[(extras.get(key, "") if key in ("model", "rules") else values["keyboard_" + key]).encode() or None
+    def _xkb_str(key):
+        raw = extras.get(key, "") if key in ("model", "rules") else values["keyboard_" + key]
+        return raw if isinstance(raw, str) else ""
+    names = Names(*[_xkb_str(key).encode() or None
                     for key in ("rules", "model", "layout", "variant", "options")])
     context = lib.xkb_context_new(0)
     if not context:
@@ -545,9 +649,8 @@ def _atomic(path, text, *, expected=UNCHECKED, mode=0o600):
 
 @contextmanager
 def _lock(path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_suffix(".lock").open("a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    import io_utils
+    with io_utils.file_lock(path.with_suffix(".lock")):
         yield
 
 
@@ -625,7 +728,7 @@ def _commit(group, values, base, state_path):
             if _identity(target) != installed:
                 raise RuntimeError(_error("Settings changed during reload; edits preserved", "设置在重载期间发生变化，已保留改动"))
             _atomic(state_path, json.dumps(saved, indent=2, ensure_ascii=False) + "\n", expected=original_state)
-        except Exception:
+        except BaseException:
             if installed is not None and _identity(target) == installed:
                 if original_target is None:
                     target.unlink()

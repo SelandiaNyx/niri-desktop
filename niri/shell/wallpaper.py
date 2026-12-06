@@ -154,9 +154,16 @@ def load_settings():
         result = normalize_settings({})
     else:
         try:
-            result = normalize_settings(read_json(target))
-        except (OSError, ValueError, TypeError):
+            raw_obj = read_json(target)
+        except OSError:
+            return normalize_settings({})
+        except ValueError:
             result = normalize_settings({})
+        else:
+            try:
+                result = normalize_settings(raw_obj)
+            except (ValueError, TypeError):
+                result = normalize_settings({})
     if len(_SETTINGS_CACHE) > 16:
         _SETTINGS_CACHE.clear()
     _SETTINGS_CACHE[cache_key] = (sig, result)
@@ -398,6 +405,7 @@ def add_root(path):
     if not path.is_dir():
         raise ValueError(tr("Folder not found", "目录不存在"))
     with settings_lock():
+        recover_transition()
         settings = load_settings()
         roots = list(dict.fromkeys([*settings["roots"], str(path)]))
         if len(roots) > 32:
@@ -445,7 +453,62 @@ def preview_image(item):
         if result.returncode or not result.stdout:
             raise ValueError(tr("Could not extract video preview", "无法提取视频预览图"))
         atomic_write(target, result.stdout)
+        _extract_video_preview_post_write(target)
     return target
+
+
+MAX_WALLPAPER_CACHE_FILES = 120
+MAX_WALLPAPER_CACHE_BYTES = 128 * 1024 * 1024
+
+
+def _prune_wallpaper_cache(*, keep: Path | None = None) -> None:
+    """LRU-evict old cached preview/fallback PNGs without removing the active fallback."""
+    directory = cache_dir()
+    if directory.is_symlink() or not directory.is_dir():
+        return
+    keep_names: set[str] = set()
+    if keep is not None:
+        keep_names.add(Path(keep).name)
+    try:
+        active_fb = (load_settings().get("selection") or {}).get("fallback")
+        if isinstance(active_fb, str) and active_fb:
+            keep_names.add(Path(active_fb).name)
+    except (OSError, ValueError, TypeError):
+        pass
+    entries: list[tuple[float, int, Path]] = []
+    total_bytes = 0
+    try:
+        with os.scandir(directory) as it:
+            for item in it:
+                if not item.name.endswith(".png") or item.is_symlink():
+                    continue
+                try:
+                    st = item.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                total_bytes += st.st_size
+                entries.append((st.st_mtime, st.st_size, Path(item.path)))
+    except OSError:
+        return
+    if len(entries) <= MAX_WALLPAPER_CACHE_FILES and total_bytes <= MAX_WALLPAPER_CACHE_BYTES:
+        return
+    entries.sort(key=lambda row: row[0])
+    count = len(entries)
+    for _mtime, size, entry_path in entries:
+        if count <= MAX_WALLPAPER_CACHE_FILES and total_bytes <= MAX_WALLPAPER_CACHE_BYTES:
+            break
+        if entry_path.name in keep_names:
+            continue
+        try:
+            entry_path.unlink(missing_ok=True)
+            count -= 1
+            total_bytes -= size
+        except OSError:
+            pass
+
+
+def _extract_video_preview_post_write(target: Path) -> None:
+    _prune_wallpaper_cache(keep=target)
 
 
 def extract_seed(path):
@@ -604,7 +667,10 @@ def restart_renderer():
 
 def set_audio(audio):
     audio = wallpaper_audio.validate(audio)
+    needs_restart = False
+    applied = set()
     with settings_lock():
+        recover_transition()
         before = load_settings()
         settings = {**before, "audio": audio}
         save_settings(settings)
@@ -612,22 +678,28 @@ def set_audio(audio):
         available = wallpaper_audio.available()
         record = wallpaper_audio.current_renderer(selection) if selection and selection["mode"] == "live" else None
         changed = {key for key in audio if before["audio"][key] != audio[key]}
-        applied = set()
         if record and record["audio_available"] != available:
-            try:
-                restart_renderer()
-            except (OSError, subprocess.SubprocessError):
-                save_settings(before)
-                restart_renderer()
-                raise
+            needs_restart = True
         elif record:
             try:
                 applied = wallpaper_audio.sync_streams(record["renderer"]["pid"], audio, fields=changed, strict=True)
             except RuntimeError:
                 save_settings(before)
                 raise
+    if needs_restart:
+        # Release settings_lock before restarting the service so shutdown/startup cannot deadlock on it.
+        try:
+            restart_renderer()
+        except (OSError, subprocess.SubprocessError):
+            with settings_lock():
+                save_settings(before)
+            try:
+                restart_renderer()
+            except (OSError, subprocess.SubprocessError):
+                pass
+            raise
     return {"audio": audio, "available": available, "streams_updated": len(applied),
-            "restarted": bool(record and record["audio_available"] != available)}
+            "restarted": needs_restart}
 
 
 def activate(path, mode="live", *, assets="", handoff=None, expected=None, rotation=None):
@@ -668,6 +740,7 @@ def activate(path, mode="live", *, assets="", handoff=None, expected=None, rotat
         raise ValueError(tr("Cannot cache wallpaper", "无法缓存壁纸"))
     fallback = cache_dir() / (hashlib.sha256(bytes(image_bytes)).hexdigest() + ".png")
     atomic_write(fallback, bytes(image_bytes))
+    _prune_wallpaper_cache(keep=fallback)
     with settings_lock():
         recover_transition()
         settings = load_settings()
@@ -685,6 +758,8 @@ def activate(path, mode="live", *, assets="", handoff=None, expected=None, rotat
     owner = getattr(handoff, "__self__", None)
     if owner is not None and getattr(owner, "_game_muted", False):
         owner._pending_theme_seed = seed
+    elif owner is not None and hasattr(owner, "schedule_theme_seed"):
+        owner.schedule_theme_seed(seed)
     else:
         warnings.extend(_apply_wallpaper_theme_seed(seed))
     return {"item": item, "warnings": warnings}
@@ -736,18 +811,40 @@ def commit_settings(before, after, apply):
         raise RuntimeError(tr("Wallpaper change failed: ", "壁纸切换失败：") + str(failure) + "; " + recovery) from failure
 
 
-def recover_transition():
+def _quarantine_transition(path: Path, reason: str) -> None:
+    try:
+        backup = path.with_name(f"{path.name}.bak-{int(time.time())}")
+        os.replace(path, backup)
+        log_rotation("transition-quarantined", reason=reason, backup=str(backup))
+    except OSError:
+        path.unlink(missing_ok=True)
+
+
+def recover_transition(*, quarantine: bool = False):
     """Normalize old journals too, without losing their valid legacy settings."""
     path = state_dir() / "wallpaper-transition.json"
     if not path.exists():
         return
-    value = read_json(path, limit=8_100_000)
+    try:
+        value = read_json(path, limit=8_100_000)
+    except (OSError, ValueError) as error:
+        if quarantine:
+            _quarantine_transition(path, f"corrupt: {error}")
+            return
+        raise
     current = load_settings()
-    if (value.get("version") != 1 or value.get("phase") not in ("prepared", "committed") or
-            not isinstance(value.get("before"), dict) or not isinstance(value.get("after"), dict)):
+    if (not isinstance(value, dict) or value.get("version") != 1
+            or value.get("phase") not in ("prepared", "committed")
+            or not isinstance(value.get("before"), dict) or not isinstance(value.get("after"), dict)):
+        if quarantine:
+            _quarantine_transition(path, "invalid-schema")
+            return
         raise RuntimeError(tr("Invalid interrupted wallpaper transaction", "中断的壁纸事务记录无效"))
     before, after = normalize_settings(value["before"]), normalize_settings(value["after"])
     if current not in (before, after):
+        if quarantine:
+            _quarantine_transition(path, "superseded-settings")
+            return
         raise RuntimeError(tr("Preserving wallpaper settings edited after interruption", "保留壁纸中断后被修改的设置"))
     if value["phase"] == "prepared":
         save_settings(before)
@@ -832,6 +929,7 @@ def toggle_favorite(path, *, handoff=None):
         remote = wallpaper_remote.request("toggle_favorite", path=target)
         if remote is not wallpaper_remote.NO_SERVICE: return remote
     with settings_lock():
+        recover_transition()
         before = load_settings()
         favs = list(before.get("favorites") or [])
         if target in favs:
@@ -916,6 +1014,7 @@ def save_preset(path, name, payload, *, handoff=None):
         remote = wallpaper_remote.request("save_preset", path=target, name=clean_name, payload=payload)
         if remote is not wallpaper_remote.NO_SERVICE: return remote
     with settings_lock():
+        recover_transition()
         before = load_settings()
         all_presets = deepcopy(before.get("presets") or {})
         wp_map = dict(all_presets.get(target) or {})
@@ -933,6 +1032,7 @@ def delete_preset(path, name, *, handoff=None):
         remote = wallpaper_remote.request("delete_preset", path=target, name=clean_name)
         if remote is not wallpaper_remote.NO_SERVICE: return remote
     with settings_lock():
+        recover_transition()
         before = load_settings()
         all_presets = deepcopy(before.get("presets") or {})
         wp_map = dict(all_presets.get(target) or {})
@@ -1006,6 +1106,7 @@ def import_windows_presets(*, config_path=None, handoff=None):
     imported = 0
     matched_sources: list[str] = []
     with settings_lock():
+        recover_transition()
         before = load_settings()
         all_presets = deepcopy(before.get("presets") or {})
         for cfg_file in cfg_files:
@@ -1355,6 +1456,36 @@ class PlaylistRenderer:
         self._paused = False
         self._game_muted = False
         self._pending_theme_seed = None
+        self._seed_lock = threading.Lock()
+        self._seed_pending = None
+        self._seed_running = False
+
+    def schedule_theme_seed(self, seed: str) -> None:
+        """Apply wallpaper adaptive theme on a single coalescing worker thread.
+
+        Avoids an AB-BA deadlock between wallpaper.py's IPC loop and
+        reload_components.py holding appearance.lock while sending IPC reload.
+        """
+        with self._seed_lock:
+            self._seed_pending = seed
+            if self._seed_running:
+                return
+            self._seed_running = True
+
+        def _drain():
+            while True:
+                with self._seed_lock:
+                    next_seed = self._seed_pending
+                    self._seed_pending = None
+                    if next_seed is None:
+                        self._seed_running = False
+                        return
+                try:
+                    _apply_wallpaper_theme_seed(next_seed)
+                except Exception as error:
+                    log_rotation("theme-seed-failed", error=str(error))
+
+        threading.Thread(target=_drain, name="wallpaper-theme-seed", daemon=True).start()
 
     @property
     def game_muted(self) -> bool:
@@ -1367,24 +1498,44 @@ class PlaylistRenderer:
         return audio
 
     @staticmethod
-    def stop(child):
+    def stop(child, *, resume_first: bool = False):
         if child is None:
             return
+        # Never signal an already-reaped child (prevents killpg against a recycled PID).
+        rc = getattr(child, "returncode", None)
+        if type(rc) is int:
+            return
+        poll = getattr(child, "poll", None)
+        if callable(poll) and type(poll()) is int:
+            try:
+                child.wait(timeout=0.1)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            return
+        if resume_first:
+            try:
+                os.killpg(child.pid, signal.SIGCONT)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
         try:
             os.killpg(child.pid, signal.SIGTERM)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError, OSError):
             pass
         try:
             child.wait(timeout=2)
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError, OSError):
                 pass
-            child.wait(timeout=2)
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
 
     @staticmethod
     def _mpv_command(ipc_path, *args, timeout: float = 0.5) -> bool:
+        deadline = time.monotonic() + max(0.05, float(timeout))
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.settimeout(timeout)
@@ -1392,6 +1543,10 @@ class PlaylistRenderer:
                 client.sendall((json.dumps({"command": list(args), "request_id": 1}) + "\n").encode())
                 data = bytearray()
                 while len(data) < 65536:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    client.settimeout(remaining)
                     part = client.recv(4096)
                     if not part:
                         break
@@ -1399,21 +1554,26 @@ class PlaylistRenderer:
                     while b"\n" in data:
                         line, _, data = data.partition(b"\n")
                         reply = json.loads(line)
-                        if reply.get("request_id") == 1:
+                        if isinstance(reply, dict) and reply.get("request_id") == 1:
                             return reply.get("error") == "success"
         except (OSError, ValueError, TypeError, AttributeError):
             pass
         return False
 
     @staticmethod
-    def property(path, name):
+    def property(path, name, *, timeout: float = 0.25):
+        deadline = time.monotonic() + max(0.05, float(timeout))
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-                client.settimeout(.25)
+                client.settimeout(timeout)
                 client.connect(str(path))
                 client.sendall((json.dumps({"command": ["get_property", name], "request_id": 1}) + "\n").encode())
                 data = bytearray()
                 while len(data) < 65536:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    client.settimeout(remaining)
                     part = client.recv(4096)
                     if not part:
                         break
@@ -1421,7 +1581,7 @@ class PlaylistRenderer:
                     while b"\n" in data:
                         line, _, data = data.partition(b"\n")
                         reply = json.loads(line)
-                        if reply.get("request_id") == 1:
+                        if isinstance(reply, dict) and reply.get("request_id") == 1:
                             return reply.get("data") if reply.get("error") == "success" else None
         except (OSError, ValueError, TypeError, AttributeError):
             pass
@@ -1461,7 +1621,7 @@ class PlaylistRenderer:
         if not self._game_muted and self._pending_theme_seed is not None:
             seed = self._pending_theme_seed
             self._pending_theme_seed = None
-            _apply_wallpaper_theme_seed(seed)
+            self.schedule_theme_seed(seed)
         return self._game_muted
 
     @staticmethod
@@ -1493,10 +1653,44 @@ class PlaylistRenderer:
             ("pause", bool(paused)),
             ("mute", bool(muted)),
         ]
-        for prop_name, prop_val in props:
-            if not self._mpv_command(ipc_path, "set_property", prop_name, prop_val, timeout=0.35):
-                return False
-        return True
+        if PlaylistRenderer._mpv_command is not _DEFAULT_MPV_COMMAND or self._mpv_command is not _DEFAULT_MPV_COMMAND:
+            for prop_name, prop_val in props:
+                if not self._mpv_command(ipc_path, "set_property", prop_name, prop_val, timeout=0.35):
+                    return False
+            return True
+        # Pipeline all property updates over a single Unix socket connection.
+        deadline = time.monotonic() + 1.5
+        expected_ids = set(range(1, len(props) + 1))
+        try:
+            payload = "".join(
+                json.dumps({"command": ["set_property", prop_name, prop_val], "request_id": idx}) + "\n"
+                for idx, (prop_name, prop_val) in enumerate(props, 1)
+            ).encode()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(1.5)
+                client.connect(str(ipc_path))
+                client.sendall(payload)
+                data = bytearray()
+                while expected_ids and len(data) < 131072:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    client.settimeout(remaining)
+                    part = client.recv(8192)
+                    if not part:
+                        return False
+                    data.extend(part)
+                    while b"\n" in data:
+                        line, _, data = data.partition(b"\n")
+                        reply = json.loads(line)
+                        req_id = reply.get("request_id") if isinstance(reply, dict) else None
+                        if req_id in expected_ids:
+                            if reply.get("error") != "success":
+                                return False
+                            expected_ids.discard(req_id)
+            return not expected_ids
+        except (OSError, ValueError, TypeError, AttributeError):
+            return False
 
     def _try_hot_swap_video(self, item, selection, settings, config, display, ready, paused) -> bool:
         """Update video properties or switch video -> video inside running mpvpaper via IPC (zero restart)."""
@@ -1681,26 +1875,40 @@ class PlaylistRenderer:
         return bool(self.record and self.record["kind"] == "video" and self.property(self.ipc, "eof-reached") is True)
 
     def close(self):
-        self.stop(self.renderer)
+        self.stop(self.renderer, resume_first=bool(self._paused))
         self.stop(self.guard)
         try:
             record = read_json(wallpaper_audio.runtime_path())
             if record.get("supervisor", {}).get("pid") == os.getpid():
-                wallpaper_audio.runtime_path().unlink()
+                wallpaper_audio.runtime_path().unlink(missing_ok=True)
         except (OSError, ValueError):
             pass
-        shutil.rmtree(self.runtime)
+        shutil.rmtree(self.runtime, ignore_errors=True)
+
+
+_DEFAULT_MPV_COMMAND = PlaylistRenderer._mpv_command
+
+
+_SCHEDULE_RESET_COMMANDS = frozenset({
+    "activate", "configure_playlist", "manage_playlists", "configure_display",
+    "configure_engine", "apply_preset", "configure_monitors", "set_paused",
+    "configure_rating_filter", "playlist_step",
+})
 
 
 def run_playlist():
-    supervisor = PlaylistRenderer()
+    supervisor = None
     schedule = wallpaper_playlist.Schedule(time.monotonic())
     previous = {}
     server = None
+    stopping = threading.Event()
     audio_stopping = threading.Event()
     audio_changes = None
     audio_fallback_at = 0.0
     last_audio = None
+    crash_backoff = 1.0
+    crash_retry_at = 0.0
+    crash_count = 0
     wake_r, wake_w = os.pipe()
     os.set_blocking(wake_r, False)
     os.set_blocking(wake_w, False)
@@ -1723,7 +1931,7 @@ def run_playlist():
         if audio_changes is not None:
             audio_changes.close()
             if audio_changes.thread.ident is not None:
-                audio_changes.thread.join(timeout=2)
+                audio_changes.thread.join(timeout=3.0)
             audio_changes = None
     def ensure_audio_watch():
         nonlocal audio_changes
@@ -1753,13 +1961,16 @@ def run_playlist():
         if command not in functions:
             raise ValueError(tr("Unknown wallpaper service action", "壁纸服务操作未知"))
         result = functions[command](**values, handoff=supervisor.replace)
-        schedule.attempted(time.monotonic(), True)
+        if command in _SCHEDULE_RESET_COMMANDS:
+            schedule.attempted(time.monotonic(), True)
         return result
     def terminate(signum, frame):
-        raise SystemExit(0)
+        stopping.set()
+        wake_audio()
     try:
         for signum in (signal.SIGTERM, signal.SIGINT):
             previous[signum] = signal.signal(signum, terminate)
+        supervisor = PlaylistRenderer()
         server = wallpaper_remote.Server()
         settings = load_settings()
         try:
@@ -1767,15 +1978,42 @@ def run_playlist():
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             log_rotation("startup-fallback", error=str(error))
             supervisor.replace({**settings, "selection": None})
-        while True:
+        while not stopping.is_set():
             if server.poll(dispatch):
                 continue
             settings = load_settings()
             now = time.monotonic()
             playlist = settings["playlist"]
-            need_finished = bool(playlist["enabled"] and playlist["trigger"] == "finished")
-            if schedule.due(settings, now, finished=supervisor.finished() if need_finished else False,
-                            allowed=lambda item: wallpaper_options.allowed(settings, item["path"])):
+            is_paused = bool(settings.get("paused"))
+            # Detect and recover unexpectedly dead wallpaper renderers with exponential backoff.
+            if supervisor.renderer is not None and supervisor.renderer.poll() is not None:
+                rc = supervisor.renderer.returncode
+                expect_clean_eof = bool(playlist["enabled"] and playlist["trigger"] == "finished" and rc == 0)
+                if not expect_clean_eof and now >= crash_retry_at:
+                    log_rotation("renderer-exited", returncode=rc, attempt=crash_count + 1)
+                    try:
+                        if crash_count >= 3 and settings.get("selection"):
+                            supervisor.replace({**settings, "selection": {**settings["selection"], "mode": "static"}})
+                        else:
+                            supervisor.replace(settings)
+                        crash_count = 0
+                        crash_backoff = 1.0
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                        crash_count += 1
+                        log_rotation("renderer-restart-failed", error=str(error), backoff=crash_backoff)
+                        crash_retry_at = time.monotonic() + crash_backoff
+                        crash_backoff = min(crash_backoff * 2.0, 30.0)
+            elif crash_count > 0 and now >= crash_retry_at + 15.0:
+                crash_count = 0
+                crash_backoff = 1.0
+            need_finished = bool(
+                not is_paused and playlist["enabled"] and playlist["trigger"] == "finished"
+                and (supervisor.record or {}).get("kind") in ("video", "scene", "web")
+            )
+            if not is_paused and schedule.due(
+                settings, now, finished=supervisor.finished() if need_finished else False,
+                allowed=lambda item: wallpaper_options.allowed(settings, item["path"]),
+            ):
                 try:
                     switched = playlist_step(handoff=supervisor.replace, expected=settings)
                     schedule.attempted(time.monotonic(), switched is not None)
@@ -1792,22 +2030,29 @@ def run_playlist():
                         or now >= audio_fallback_at):
                     if audio_changes is not None:
                         audio_changes.changed.clear()
-                    wallpaper_audio.sync_streams(supervisor.renderer.pid, eff_audio, applied=supervisor.applied)
+                    current_streams = wallpaper_audio.sync_streams(supervisor.renderer.pid, eff_audio, applied=supervisor.applied)
+                    if isinstance(current_streams, set) and len(supervisor.applied) > 64:
+                        supervisor.applied.intersection_update(current_streams)
                     last_audio = eff_audio
                     audio_fallback_at = now + (30.0 if audio_changes is not None else 2.0)
             else:
                 last_audio = None
                 stop_audio_watch()
             wait_seconds = 5.0
-            if playlist["enabled"]:
+            if playlist["enabled"] and not is_paused:
                 if playlist["trigger"] == "finished":
-                    wait_seconds = 0.5
+                    if need_finished:
+                        wait_seconds = 0.5
                 else:
                     interval = max(1, int(playlist.get("seconds") or playlist["minutes"] * 60))
                     due_at = max(schedule.changed_at + interval, schedule.retry_at)
-                    wait_seconds = min(5.0, max(0.25, due_at - time.monotonic()))
+                    remaining = due_at - time.monotonic()
+                    # Avoid 4 Hz busy-spin if no playlist entries are eligible.
+                    wait_seconds = min(5.0, max(0.25, remaining)) if remaining > 0 else 5.0
             if live_audio and audio_changes is None:
                 wait_seconds = min(wait_seconds, 1.0)
+            if stopping.is_set():
+                break
             sock = getattr(server, "socket", None)
             if isinstance(sock, socket.socket):
                 try:
@@ -1824,6 +2069,7 @@ def run_playlist():
                 except (InterruptedError, OSError):
                     time.sleep(wait_seconds)
     finally:
+        stopping.set()
         audio_stopping.set()
         stop_audio_watch()
         for fd in (wake_r, wake_w):
@@ -1832,14 +2078,14 @@ def run_playlist():
             except OSError:
                 pass
         if server is not None: server.close()
-        supervisor.close()
+        if supervisor is not None: supervisor.close()
         for signum, handler in previous.items():
             signal.signal(signum, handler)
 
 
 def run():
     with settings_lock():
-        recover_transition()
+        recover_transition(quarantine=True)
     # Always resident: edits and static fades use the same atomic handoff path,
     # including when rotation is disabled or the active playlist is empty.
     run_playlist()

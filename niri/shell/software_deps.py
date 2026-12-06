@@ -8,7 +8,8 @@ Architectural rules:
 2. Niri-native & Control-Center-native replacements first:
    Legacy packages replaced by Niri 26.04 or our native GTK/D-Bus shells
    (fuzzel, polkit-kde-agent, blueman, network-manager-applet, pavucontrol,
-   grim, slurp, hyprpicker, nwg-displays, and brightnessctl on desktops)
+   playerctl, bluez-utils, brightnessctl, grim/slurp when xdg-desktop-portal-wlr
+   is absent, hyprpicker, and nwg-displays)
    are removed from recommendations and flagged for optional cleanup.
 3. Strict conditional install UI:
    Quick-install actions are exposed ONLY when packages are missing, and always
@@ -53,6 +54,7 @@ class RedundantPkg:
     replaced_by_en: str
     replaced_by_zh: str
     desktop_only: bool = False  # True -> redundant only when no laptop backlight exists
+    unless_installed: tuple[str, ...] = ()  # Skip flagging when a required consumer package is installed
 
     @property
     def replaced_by(self) -> str:
@@ -109,14 +111,20 @@ def installed_pacman_packages(*, db_path: Path | None = None) -> set[str]:
     return installed
 
 
-def is_dep_installed(dep: SoftwareDep, installed_pkgs: set[str] | None = None) -> bool:
+def is_dep_installed(
+    dep: SoftwareDep,
+    installed_pkgs: set[str] | None = None,
+    *,
+    allow_binary_fallback: bool | None = None,
+) -> bool:
     """Return True if the package (or any alternate) is installed or its binary exists."""
     pkgs = installed_pacman_packages() if installed_pkgs is None else installed_pkgs
     if dep.package in pkgs:
         return True
     if any(alt in pkgs for alt in dep.alternates):
         return True
-    if installed_pkgs is None and dep.binary and shutil.which(dep.binary):
+    use_binary = (installed_pkgs is None) if allow_binary_fallback is None else bool(allow_binary_fallback)
+    if use_binary and dep.binary and shutil.which(dep.binary):
         return True
     return False
 
@@ -166,11 +174,13 @@ REDUNDANT_PACKAGES: tuple[RedundantPkg, ...] = (
     RedundantPkg("network-manager-applet", "Native NetworkManager Control Center + Bar", "控制中心原生网络管理与顶栏胶囊"),
     RedundantPkg("pavucontrol", "Native PipeWire/WirePlumber Mixer in Control Center", "控制中心原生 PipeWire 音频混音页"),
     RedundantPkg("pavucontrol-qt", "Native PipeWire/WirePlumber Mixer in Control Center", "控制中心原生 PipeWire 音频混音页"),
-    RedundantPkg("grim", "Niri 26.04 native screenshot engine", "Niri 原生截图引擎"),
-    RedundantPkg("slurp", "Niri 26.04 native interactive region selector", "Niri 原生交互选区截图"),
+    RedundantPkg("playerctl", "Native MPRIS2 D-Bus media backend (media_backend.py)", "原生 MPRIS2 D-Bus 媒体控制后端"),
+    RedundantPkg("bluez-utils", "Native BlueZ D-Bus Control Center & Agent1", "原生 BlueZ D-Bus 蓝牙管理与鉴权代理"),
+    RedundantPkg("grim", "Niri 26.04 native screenshot engine", "Niri 原生截图引擎", unless_installed=("xdg-desktop-portal-wlr",)),
+    RedundantPkg("slurp", "Niri 26.04 native interactive region selector", "Niri 原生交互选区截图", unless_installed=("xdg-desktop-portal-wlr",)),
     RedundantPkg("hyprpicker", "Niri 26.04 native color picker (niri msg pick-color)", "Niri 原生取色器（niri msg pick-color）"),
     RedundantPkg("nwg-displays", "Niri native + Control Center Display Canvas", "控制中心原生多屏拖拽画布"),
-    RedundantPkg("brightnessctl", "ddcutil DDC/CI (desktop has no laptop backlight)", "桌面无内置背光，已由 ddcutil 硬件控制替代", desktop_only=True),
+    RedundantPkg("brightnessctl", "Native systemd-logind D-Bus backlight & ddcutil DDC/CI", "systemd-logind 原生背光与 ddcutil 硬件控制"),
 )
 
 
@@ -186,6 +196,8 @@ def detect_redundant_packages(
     for item in REDUNDANT_PACKAGES:
         if item.desktop_only and bl:
             continue
+        if item.unless_installed and any(consumer in pkgs for consumer in item.unless_installed):
+            continue
         if item.package in pkgs:
             found.append({
                 "package": item.package,
@@ -200,11 +212,10 @@ def detect_redundant_packages(
 SUBMENU_DEPS: dict[str, tuple[SoftwareDep, ...]] = {
     "quick": (
         _dep("networkmanager", "nmcli", "Wi-Fi, Ethernet & Hotspot backend", "Wi-Fi、有线与热点底座", "network_daemon"),
-        _dep("bluez-utils", "bluetoothctl", "Bluetooth quick controls", "蓝牙快捷控制", "bluetooth_cli"),
+        _dep("bluez", "", "Core BlueZ D-Bus Bluetooth stack", "BlueZ 蓝牙协议栈核心守护", "bluetooth_daemon"),
         _dep("swaync", "swaync-client", "Do Not Disturb & notifications", "勿扰模式与通知中心", "notification_daemon"),
         _dep("wireplumber", "wpctl", "Volume & microphone session routing", "音量与麦克风会话路由", "audio_session"),
         _dep("ddcutil", "ddcutil", "External monitor DDC/CI brightness & contrast", "外接显示器 DDC/CI 亮度与对比度", "monitor_ddc"),
-        _dep("playerctl", "playerctl", "MPRIS media deck playback control", "媒体卡片 MPRIS 播放控制", "media_mpris"),
         _dep("power-profiles-daemon", "powerprofilesctl", "Dynamic CPU EPP & power profiles", "动态 CPU EPP 与硬件性能档位", "power_profiles", required=False),
         _dep("gamemode", "gamemoded", "Automatic game priority & split-lock boost", "游戏自动优先级与调度加速", "game_booster", required=False),
     ),
@@ -236,7 +247,6 @@ SUBMENU_DEPS: dict[str, tuple[SoftwareDep, ...]] = {
     ),
     "bluetooth": (
         _dep("bluez", "", "Core BlueZ D-Bus Bluetooth stack", "BlueZ 蓝牙协议栈核心守护", "bluetooth_daemon"),
-        _dep("bluez-utils", "bluetoothctl", "Bluetooth adapter & pairing CLI tools", "蓝牙适配器与配对工具", "bluetooth_cli"),
         _dep("kdeconnect", "kdeconnect-cli", "Phone notifications, clipboard & LAN drop", "手机通知、剪贴板与局域网文件互传", "phone_sync", required=False),
     ),
     "remote": (
@@ -418,8 +428,9 @@ def submenu_status(page_key: str, *, installed_pkgs: set[str] | None = None) -> 
     items = []
     missing_repo = []
     missing_aur = []
+    allow_bin = installed_pkgs is None
     for dep in deps:
-        present = is_dep_installed(dep, pkgs)
+        present = is_dep_installed(dep, pkgs, allow_binary_fallback=allow_bin)
         items.append({
             "dep": dep,
             "package": dep.package,

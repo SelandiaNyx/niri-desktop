@@ -7,7 +7,6 @@ user files are journaled so uninstall can restore them without erasing later edi
 from __future__ import annotations
 
 from contextlib import contextmanager
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -16,7 +15,6 @@ import shlex
 import stat
 import subprocess
 import sys
-import tempfile
 
 BASE = Path(__file__).resolve().parent.parent
 UI_LANGUAGES = ("system", "zh_CN", "en_US")
@@ -29,8 +27,11 @@ DEFAULTS = {"ui_language": "system", "session_locale": ""}
 _PREF_CACHE: dict[str, tuple[tuple[int, int, int, int] | None, dict[str, str]]] = {}
 
 
+import io_utils
+
+
 def preferences_path():
-    return Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "selandia-niri/language.json"
+    return io_utils.xdg_state_home() / "selandia-niri/language.json"
 
 
 def _stat_key(path: Path):
@@ -52,14 +53,18 @@ def read_preferences(*, state_path=None):
         result = dict(DEFAULTS)
     else:
         try:
-            value = json.loads(target.read_text())
+            raw = target.read_text(encoding="utf-8")
+        except OSError:
+            return dict(DEFAULTS)
+        try:
+            value = json.loads(raw)
             if (not isinstance(value, dict) or set(value) - set(DEFAULTS)
                     or value.get("ui_language", "system") not in UI_LANGUAGES
                     or not isinstance(value.get("session_locale", ""), str)
                     or value.get("session_locale") and not LOCALE_RE.fullmatch(value["session_locale"])):
                 raise ValueError("Invalid language preferences")
             result = {**DEFAULTS, **value}
-        except (OSError, ValueError, TypeError):
+        except (ValueError, TypeError):
             result = dict(DEFAULTS)
     if len(_PREF_CACHE) > 32:
         _PREF_CACHE.clear()
@@ -101,26 +106,17 @@ def _read(path):
 
 def _write(path, value, *, mode=0o600):
     path = Path(path)
-    _read(path)
+    if path.is_symlink() or path.exists() and not path.is_file():
+        raise OSError(_message("Refusing a non-regular settings file: ", "不能写入非普通配置文件：") + str(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     if value is None:
         if path.exists():
             path.unlink()
             _sync_directory(path.parent)
+            _PREF_CACHE.pop(str(path), None)
         return
-    descriptor, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "w") as stream:
-            os.fchmod(stream.fileno(), mode)
-            stream.write(value)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        _sync_directory(path.parent)
-        _PREF_CACHE.pop(str(path), None)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    io_utils.atomic_write_text(path, value, mode=mode, fsync_dir=True, reject_symlink=True, mkdir_parents=False)
+    _PREF_CACHE.pop(str(path), None)
 
 
 def _sync_directory(path):
@@ -137,12 +133,7 @@ def _json(value):
 
 @contextmanager
 def _lock(state_path):
-    state_path = Path(state_path)
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = state_path.with_suffix(".lock")
-    _read(lock_path)
-    with lock_path.open("a") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
+    with io_utils.file_lock(Path(state_path).with_suffix(".lock")):
         yield
 
 
@@ -359,11 +350,18 @@ def apply_session_locale(locale, *, config_home=None, niri_home=None, state_path
             for key in paths:
                 data["files"][key]["applied"] = data["files"][key].pop("pending")
             _write(journal_path, _json(data))
-        except Exception:
+        except BaseException:
             for key, path in paths.items():
-                _write(path, originals[key], mode=original_modes[key] or 0o644)
-            _write(state_path, previous_preferences)
-            _write(journal_path, previous_journal)
+                try:
+                    mode = original_modes[key]
+                    _write(path, originals[key], mode=mode if mode is not None else 0o644)
+                except OSError:
+                    pass
+            try:
+                _write(state_path, previous_preferences)
+                _write(journal_path, previous_journal)
+            except OSError:
+                pass
             raise
     result = sync_session(locale, state_path=state_path) if notify else {"locale": locale, "warnings": []}
     result["preferences"] = preferences

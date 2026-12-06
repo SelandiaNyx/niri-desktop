@@ -62,7 +62,7 @@ _PKG_BINARIES.update({
     "snapper": "snapper",
     "grub-btrfs": "grub-btrfsd",
     "libvirt": "virsh",
-    "bluez-utils": "bluetoothctl",
+    "bluez": "",
     "power-profiles-daemon": "powerprofilesctl",
 })
 
@@ -124,7 +124,7 @@ _REGISTRY_LIST: tuple[Capability, ...] = (
     _cap("net.proxy_bypass", "localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8", wired=True),
 
     # --- Bluetooth (panel_bluetooth.py) ---
-    _cap("bt.discoverable_timeout", 180, requires=("bluez-utils",), wired=True),
+    _cap("bt.discoverable_timeout", 180, requires=("bluez",), wired=True),
 
     # --- Remote, Stream & Sync (panel_remote.py) ---
     _cap("remote.sunshine_enabled", False, requires=("sunshine",), wired=True),
@@ -236,19 +236,25 @@ def probe_live_values(keys: Iterable[str]) -> dict:
     return live_probe.probe_live_values(keys)
 
 
-def is_pkg_installed(pkg: str, *, installed_pkgs: set[str] | None = None) -> bool:
+def is_pkg_installed(
+    pkg: str,
+    *,
+    installed_pkgs: set[str] | None = None,
+    allow_binary_fallback: bool | None = None,
+) -> bool:
     pkgs = software_deps.installed_pacman_packages() if installed_pkgs is None else installed_pkgs
     if pkg in pkgs:
         return True
+    use_binary = (installed_pkgs is None) if allow_binary_fallback is None else bool(allow_binary_fallback)
     binary = _PKG_BINARIES.get(pkg, "")
-    if installed_pkgs is None and binary and shutil.which(binary):
+    if use_binary and binary and shutil.which(binary):
         return True
-    if installed_pkgs is None and pkg == "scx-scheds":
+    if use_binary and pkg == "scx-scheds":
         try:
             import live_probe
             if live_probe.installed_scx_names():
                 return True
-        except Exception:
+        except (ImportError, OSError):
             pass
     return False
 
@@ -259,7 +265,8 @@ def check_packages(requires: tuple[str, ...], *, any_of: bool = False,
     if not requires:
         return True, []
     pkgs = software_deps.installed_pacman_packages() if installed_pkgs is None else installed_pkgs
-    missing = [p for p in requires if not is_pkg_installed(p, installed_pkgs=pkgs)]
+    allow_bin = installed_pkgs is None
+    missing = [p for p in requires if not is_pkg_installed(p, installed_pkgs=pkgs, allow_binary_fallback=allow_bin)]
     if any_of:
         if len(missing) < len(requires):
             return True, []
@@ -277,6 +284,7 @@ def status(key: str, *, installed_pkgs: set[str] | None = None) -> dict:
             "installed": False,
             "wired": False,
             "available": False,
+            "any_of": False,
             "missing": [],
             "badge": tr("Unregistered", "未注册"),
             "badge_kind": "warn",
@@ -311,6 +319,7 @@ def status(key: str, *, installed_pkgs: set[str] | None = None) -> dict:
         "installed": installed,
         "wired": cap.wired,
         "available": available,
+        "any_of": bool(cap.any_of),
         "missing": missing,
         "badge": badge,
         "badge_kind": badge_kind,
@@ -327,10 +336,26 @@ def apply_value(key: str, value, *, installed_pkgs: set[str] | None = None) -> t
     import frontend_state
 
     prev = frontend_state.get(key, DEFAULTS.get(key))
-    frontend_state.set_value(key, value)
-    ok, msg = _apply_value_inner(key, value, prev=prev, installed_pkgs=installed_pkgs)
-    if not ok:
+    paired_key = (
+        "prefs.clock_24h"
+        if key == "desktop.island_clock_24h"
+        else ("desktop.island_clock_24h" if key == "prefs.clock_24h" else None)
+    )
+    paired_prev = frontend_state.get(paired_key, DEFAULTS.get(paired_key)) if paired_key else None
+
+    def _rollback() -> None:
         frontend_state.set_value(key, prev)
+        if paired_key is not None:
+            frontend_state.set_value(paired_key, paired_prev)
+
+    frontend_state.set_value(key, value)
+    try:
+        ok, msg = _apply_value_inner(key, value, prev=prev, installed_pkgs=installed_pkgs)
+    except BaseException:
+        _rollback()
+        raise
+    if not ok:
+        _rollback()
     return ok, msg
 
 
@@ -343,7 +368,6 @@ def _apply_value_inner(key: str, value, *, prev, installed_pkgs: set[str] | None
         import performance_backend
         ok_rule, msg_rule = tweaks.set_gaming_vrr_rule(bool(value))
         if not ok_rule:
-            frontend_state.set_value(key, prev)
             return False, msg_rule
         performance_backend.set_auto_policy(gaming_vrr=bool(value))
         tweaks.notify_bar_prefs_changed()
@@ -353,25 +377,21 @@ def _apply_value_inner(key: str, value, *, prev, installed_pkgs: set[str] | None
         import performance_backend
         field = key.split(".", 1)[1]
         st = performance_backend.set_auto_policy(**{field: value})
-        if key == "perf.gaming_low_latency_audio" and st.get("mode") in ("gaming", "performance"):
+        if (
+            key == "perf.gaming_low_latency_audio"
+            and isinstance(st, dict)
+            and "subsystems_applied" not in st
+            and st.get("mode") in ("gaming", "performance")
+        ):
             performance_backend._apply_pipewire_quantum(st["mode"] if value else "balanced")
         tweaks.notify_bar_prefs_changed()
         return True, tr("Dynamic performance policy updated", "动态性能策略已实时生效")
     if key == "perf.scx_scheduler":
-        ok, msg = tweaks.set_scx_scheduler(str(value))
-        if not ok:
-            frontend_state.set_value(key, prev)
-        return ok, msg
+        return tweaks.set_scx_scheduler(str(value))
     if key == "perf.earlyoom_enabled":
-        ok, msg = tweaks.set_system_service("earlyoom.service", bool(value))
-        if not ok:
-            frontend_state.set_value(key, prev)
-        return ok, msg
+        return tweaks.set_system_service("earlyoom.service", bool(value))
     if key == "perf.swappiness":
-        ok, msg = tweaks.set_swappiness(int(value))
-        if not ok:
-            frontend_state.set_value(key, prev)
-        return ok, msg
+        return tweaks.set_swappiness(int(value))
 
     # 2. Gaming & Waydroid (strictly display-only MangoHud template + Waydroid host integration)
     if key == "gaming.waydroid_multiwindow":
@@ -389,28 +409,18 @@ def _apply_value_inner(key: str, value, *, prev, installed_pkgs: set[str] | None
 
     # 3. Network, VPN & Proxy
     if key == "net.metered":
-        ok, msg = tweaks.apply_nm_policy(metered=bool(value))
-        if not ok:
-            frontend_state.set_value(key, prev)
-        return ok, msg
+        return tweaks.apply_nm_policy(metered=bool(value))
     if key == "net.dns_preset":
-        ok, msg = tweaks.apply_nm_policy(dns_preset=str(value))
-        if not ok:
-            frontend_state.set_value(key, prev)
-        return ok, msg
+        return tweaks.apply_nm_policy(dns_preset=str(value))
     if key == "net.ipv6_mode":
-        ok, msg = tweaks.apply_nm_policy(ipv6_mode=str(value))
-        if not ok:
-            frontend_state.set_value(key, prev)
-        return ok, msg
+        return tweaks.apply_nm_policy(ipv6_mode=str(value))
     if key == "net.tailscale_active":
         import polkit_helper
         try:
             polkit_helper.tailscale_toggle(bool(value))
             return True, tr("Tailscale updated", "Tailscale 状态已更新")
         except Exception as err:
-            frontend_state.set_value(key, prev)
-            return False, str(err)
+            return False, str(err) or type(err).__name__
     if key.startswith("net.proxy_"):
         return tweaks.apply_proxy_settings()
 
@@ -420,22 +430,13 @@ def _apply_value_inner(key: str, value, *, prev, installed_pkgs: set[str] | None
 
     # 5. Remote, Stream & Sync
     if key == "remote.sshd_enabled":
-        ok, msg = tweaks.set_system_service("sshd.service", bool(value))
-        if not ok:
-            frontend_state.set_value(key, prev)
-        return ok, msg
+        return tweaks.set_system_service("sshd.service", bool(value))
     if key == "remote.sunshine_enabled":
         import live_probe
         unit = live_probe.resolve_sunshine_unit()
-        ok, msg = tweaks.set_user_service(unit, bool(value))
-        if not ok:
-            frontend_state.set_value(key, prev)
-        return ok, msg
+        return tweaks.set_user_service(unit, bool(value))
     if key == "remote.syncthing_enabled":
-        ok, msg = tweaks.set_user_service("syncthing.service", bool(value))
-        if not ok:
-            frontend_state.set_value(key, prev)
-        return ok, msg
+        return tweaks.set_user_service("syncthing.service", bool(value))
     if key.startswith("remote.scrcpy_"):
         return True, tr("Scrcpy launch flags updated", "已更新 Scrcpy 启动参数")
 
@@ -463,10 +464,7 @@ def _apply_value_inner(key: str, value, *, prev, installed_pkgs: set[str] | None
 
     # 9. Storage
     if key == "storage.fstrim_timer":
-        ok, msg = tweaks.set_system_service("fstrim.timer", bool(value))
-        if not ok:
-            frontend_state.set_value(key, prev)
-        return ok, msg
+        return tweaks.set_system_service("fstrim.timer", bool(value))
 
     # 10. Appearance
     if key == "appearance.icon_theme":
@@ -478,28 +476,24 @@ def _apply_value_inner(key: str, value, *, prev, installed_pkgs: set[str] | None
 
     # 11. Capture, OCR & Clipboard
     if key == "capture.save_dir":
-        ok, msg = tweaks.set_screenshot_dir(str(value))
-        if not ok:
-            frontend_state.set_value(key, prev)
-        return ok, msg
+        return tweaks.set_screenshot_dir(str(value))
     if key in ("capture.ocr_lang", "capture.picker_format", "capture.clip_wipe_on_lock"):
         return True, tr("Capture preference saved", "截屏/识字/剪贴板偏好已生效")
     if key == "capture.clip_store_images":
-        ok, msg = tweaks.set_clip_store_images(bool(value))
-        if not ok:
-            frontend_state.set_value(key, prev)
-        return ok, msg
+        return tweaks.set_clip_store_images(bool(value))
 
     # 12. Backup & Snapshots
     if key == "backup.snapper_timeline":
         ok, msg = tweaks.set_system_service("snapper-timeline.timer", bool(value))
         if not ok:
-            frontend_state.set_value(key, prev)
             return ok, msg
         if bool(value):
             ok_clean, msg_clean = tweaks.set_system_service("snapper-cleanup.timer", True)
             if not ok_clean:
-                frontend_state.set_value(key, prev)
+                try:
+                    tweaks.set_system_service("snapper-timeline.timer", False)
+                except Exception:
+                    pass
                 return False, msg_clean
             return True, tr(
                 "snapper-timeline.timer & snapper-cleanup.timer enabled",
@@ -507,10 +501,7 @@ def _apply_value_inner(key: str, value, *, prev, installed_pkgs: set[str] | None
             )
         return ok, msg
     if key == "backup.grub_btrfs_sync":
-        ok, msg = tweaks.set_system_service("grub-btrfsd.service", bool(value))
-        if not ok:
-            frontend_state.set_value(key, prev)
-        return ok, msg
+        return tweaks.set_system_service("grub-btrfsd.service", bool(value))
 
     # 13. Virtualization & Local AI
     if key == "vm.libvirt_autostart":
@@ -523,29 +514,19 @@ def _apply_value_inner(key: str, value, *, prev, installed_pkgs: set[str] | None
                 r_act = subprocess.run(["systemctl", "is-active", other], capture_output=True, text=True, timeout=2)
                 r_en = subprocess.run(["systemctl", "is-enabled", other], capture_output=True, text=True, timeout=2)
                 if r_act.stdout.strip() == "active" or r_en.stdout.strip() in ("enabled", "enabled-runtime"):
-                    frontend_state.set_value(key, prev)
                     return False, tr(
                         f"Conflicting {other} is active/enabled; disable {other} before enabling {unit}",
                         f"检测到互斥的 {other} 已启用或运行，请先禁用 {other} 再启用 {unit}",
                     )
             except (OSError, subprocess.SubprocessError):
                 pass
-        ok, msg = tweaks.set_system_service(unit, bool(value))
-        if not ok:
-            frontend_state.set_value(key, prev)
-        return ok, msg
+        return tweaks.set_system_service(unit, bool(value))
     if key == "vm.ollama_autostart":
-        ok, msg = tweaks.set_system_service("ollama.service", bool(value))
-        if not ok:
-            frontend_state.set_value(key, prev)
-        return ok, msg
+        return tweaks.set_system_service("ollama.service", bool(value))
 
     # 14. Security
     if key == "security.kill_mic":
-        ok, msg = tweaks.set_mic_muted(bool(value))
-        if not ok:
-            frontend_state.set_value(key, prev)
-        return ok, msg
+        return tweaks.set_mic_muted(bool(value))
 
     # 15. Power & Lockscreen
     if key in ("power.lock_blur", "power.lock_show_failed"):

@@ -517,7 +517,7 @@ class DesktopFeedTests(unittest.TestCase):
     def test_publish_and_snapshot_are_defensive_copies(self):
         feed = niri_events.DesktopFeed(threading.Event(), path='unused')
         state = niri_events.DesktopState()
-        state.apply({'WindowsChanged': {'windows': [window(1, 'One', focused=True)]}})
+        state.apply({'WindowsChanged': {'windows': [window(1, 'One', focused=True), window(2, 'Two', focused=False)]}})
         state.apply({'WorkspacesChanged': {'workspaces': [workspace(4, 1, 'DP-1', active=True)]}})
         feed.publish(state)
         snapshot = feed.snapshot()
@@ -527,6 +527,13 @@ class DesktopFeedTests(unittest.TestCase):
         again = feed.snapshot()
         self.assertEqual(again['window']['id'], 1)
         self.assertTrue(again['workspaces'][0]['is_active'])
+
+        # windows_snapshot returns defensive copies of ALL open windows (including unfocused ones)
+        all_wins = feed.windows_snapshot()
+        self.assertEqual({w['id'] for w in all_wins}, {1, 2})
+        all_wins[0]['title'] = 'mutated'
+        all_wins.clear()
+        self.assertEqual({w['title'] for w in feed.windows_snapshot()}, {'One', 'Two'})
 
 
 if __name__ == '__main__':

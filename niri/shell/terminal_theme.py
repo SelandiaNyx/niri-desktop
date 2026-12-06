@@ -12,9 +12,7 @@ reverts managed changes while preserving all user customizations.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 from copy import deepcopy
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -23,10 +21,10 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 
 import appearance
+import io_utils
 from theme_palettes import _contrast_mix, _mix, preset_label
 from theme_renderers import _ansi_16, _ink_tiers, _render_context
 
@@ -78,7 +76,7 @@ CAVA_THEME_VALUE = "'selandia-miku'"
 
 
 def config_directory() -> Path:
-    return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))).absolute()
+    return io_utils.xdg_config_home()
 
 
 def home_directory() -> Path:
@@ -111,14 +109,7 @@ def _ensure_regular(path: Path) -> None:
 
 
 def _safe_parent(path: Path, root: Path) -> None:
-    parent = path.parent
-    while True:
-        if parent.is_symlink():
-            raise OSError(f"Refusing symlink configuration directory: {parent}")
-        if parent == root or parent == parent.parent:
-            break
-        parent = parent.parent
-    path.parent.mkdir(parents=True, exist_ok=True)
+    io_utils.safe_parent(path, root, label="configuration directory")
 
 
 def _read_regular(path: Path) -> str | None:
@@ -126,40 +117,21 @@ def _read_regular(path: Path) -> str | None:
     return path.read_text(encoding="utf-8") if path.exists() else None
 
 
-@contextmanager
 def _lock(state_path: Path):
-    if state_path.parent.is_symlink():
-        raise OSError(f"Refusing symlink state directory: {state_path.parent}")
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_file = state_path.with_suffix(".lock")
-    if lock_file.is_symlink():
-        raise OSError(f"Terminal theme lock file must not be a symlink: {lock_file}")
-    with lock_file.open("a", encoding="utf-8") as stream:
-        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
-        yield
+    return io_utils.file_lock(state_path.with_suffix(".lock"))
 
 
 def _stage_bytes(path: Path, data: bytes, mode: int) -> Path:
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    staging = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            os.fchmod(stream.fileno(), mode)
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        return staging
-    except BaseException:
-        staging.unlink(missing_ok=True)
-        raise
+    return io_utils.stage_bytes(path, data, mode)
 
 
 def _commit_batch(writes: dict[Path, bytes], *, private: Path | None = None, unlinks: list[Path] | None = None) -> None:
-    """Atomically write/unlink a batch of regular files with rollback on error."""
+    """Atomically write/unlink a batch of regular files with per-file isolated rollback."""
     original: dict[Path, tuple[bytes | None, int]] = {}
     staged: dict[Path, Path] = {}
     committed_writes: list[Path] = []
     committed_unlinks: list[Path] = []
+    synced_dirs: set[Path] = set()
     try:
         for path, data in writes.items():
             _ensure_regular(path)
@@ -177,29 +149,39 @@ def _commit_batch(writes: dict[Path, bytes], *, private: Path | None = None, unl
         for path, staging in staged.items():
             os.replace(staging, path)
             committed_writes.append(path)
+            synced_dirs.add(path.parent)
         for path in unlinks or ():
             if path in original:
                 path.unlink(missing_ok=True)
                 committed_unlinks.append(path)
+                synced_dirs.add(path.parent)
+        for directory in synced_dirs:
+            io_utils.fsync_directory(directory)
     except BaseException:
         for path in reversed(committed_unlinks):
             old, mode = original[path]
             if old is not None:
-                rollback = _stage_bytes(path, old, mode)
                 try:
-                    os.replace(rollback, path)
-                finally:
-                    rollback.unlink(missing_ok=True)
+                    rollback = _stage_bytes(path, old, mode)
+                    try:
+                        os.replace(rollback, path)
+                    finally:
+                        rollback.unlink(missing_ok=True)
+                except OSError:
+                    pass
         for path in reversed(committed_writes):
             old, mode = original[path]
-            if old is None:
-                path.unlink(missing_ok=True)
-            else:
-                rollback = _stage_bytes(path, old, mode)
-                try:
-                    os.replace(rollback, path)
-                finally:
-                    rollback.unlink(missing_ok=True)
+            try:
+                if old is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    rollback = _stage_bytes(path, old, mode)
+                    try:
+                        os.replace(rollback, path)
+                    finally:
+                        rollback.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
     finally:
         for staging in staged.values():
@@ -346,7 +328,7 @@ def render_fish_conf(settings: dict | None = None) -> str:
         "status is-interactive; or return\n"
         "\n"
         "function __selandia_miku_apply_colors\n"
-        "    set -l cfg_root (set -q XDG_CONFIG_HOME; and echo $XDG_CONFIG_HOME; or echo $HOME/.config)\n"
+        "    set -l cfg_root (set -q XDG_CONFIG_HOME; and test -n \"$XDG_CONFIG_HOME\"; and echo $XDG_CONFIG_HOME; or echo $HOME/.config)\n"
         "    set -l colors_file \"$cfg_root/selandia-niri/miku-fish-colors.fish\"\n"
         "    if test -r \"$colors_file\"\n"
         "        source \"$colors_file\"\n"
@@ -890,16 +872,31 @@ def _restore_cava_conf(source: str, rec: dict) -> tuple[str, list[str]]:
     return "".join(output), skipped
 
 
-def _load_journal(path: Path) -> dict | None:
+def _load_journal(path: Path, expected_config_home: Path | None = None) -> dict | None:
     raw = _read_regular(path)
     if raw is None:
         return None
     data = json.loads(raw)
     if not isinstance(data, dict) or data.get("version") != 1:
         raise ValueError(f"Invalid terminal theme journal: {path}")
+    recorded_cfg = data.get("config_home")
+    if not isinstance(recorded_cfg, str) or not recorded_cfg:
+        raise ValueError(f"Invalid terminal theme journal config_home: {path}")
+    if expected_config_home is not None and Path(recorded_cfg).absolute() != Path(expected_config_home).absolute():
+        raise ValueError(f"Terminal theme journal belongs to another config_home: {recorded_cfg}")
     for key in ("owned_files", "btop_conf", "cava_conf"):
         if not isinstance(data.get(key), dict):
             raise ValueError(f"Invalid terminal theme journal section '{key}': {path}")
+    for rel, rec in data["owned_files"].items():
+        if (rel not in OWNED_RELS or not isinstance(rec, dict)
+                or "before_text" not in rec or "applied_text" not in rec
+                or not isinstance(rec["before_text"], (str, type(None)))
+                or not isinstance(rec["applied_text"], str)
+                or ("pending_text" in rec and not isinstance(rec["pending_text"], (str, type(None))))):
+            raise ValueError(f"Invalid terminal theme owned_files entry '{rel}': {path}")
+    bashrc = data.get("bashrc")
+    if bashrc is not None and (not isinstance(bashrc, dict) or not isinstance(bashrc.get("path"), str)):
+        raise ValueError(f"Invalid terminal theme journal bashrc entry: {path}")
     return data
 
 
@@ -907,7 +904,7 @@ def _reload_cava() -> list[str]:
     """Signal running cava instances with SIGUSR2 to reload colors live."""
     try:
         subprocess.run(
-            ["pkill", "-USR2", "-x", "cava"],
+            ["pkill", "-u", str(os.getuid()), "-USR2", "-x", "cava"],
             check=False,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -922,7 +919,7 @@ def _reload_btop() -> list[str]:
     """Signal running btop instances with SIGUSR2 to reload config & theme live."""
     try:
         subprocess.run(
-            ["pkill", "-USR2", "-x", "btop"],
+            ["pkill", "-u", str(os.getuid()), "-USR2", "-x", "btop"],
             check=False,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -973,7 +970,8 @@ def apply(
     state = Path(state_path or journal_path()).absolute()
 
     with _lock(state):
-        journal = _load_journal(state)
+        previous_state_raw = _read_regular(state)
+        journal = _load_journal(state, expected_config_home=cfg_root)
         if journal is None:
             journal = {
                 "version": 1,
@@ -989,6 +987,7 @@ def apply(
             journal = deepcopy(journal)
 
         writes: dict[Path, bytes] = {}
+        pending_owned: dict[str, str | None] = {}
         rendered_owned: dict[str, str] = {
             FISH_COLORS_REL: render_fish_colors(tokens["settings"]),
             FISH_CONF_REL: render_fish_conf(tokens["settings"]),
@@ -1006,10 +1005,18 @@ def apply(
             target = cfg_root / rel
             _safe_parent(target, cfg_root)
             existing = _read_regular(target)
-            if rel not in journal["owned_files"]:
+            prev_rec = journal["owned_files"].get(rel)
+            owned = prev_rec is not None and (
+                existing == prev_rec["applied_text"]
+                or ("pending_text" in prev_rec and existing == prev_rec["pending_text"])
+            )
+            pending_owned[rel] = existing
+            if prev_rec is None or not owned:
+                # Preserve intervening user edits as the new restore baseline instead of losing them.
                 journal["owned_files"][rel] = {"before_text": existing, "applied_text": content}
             else:
-                journal["owned_files"][rel]["applied_text"] = content
+                prev_rec["applied_text"] = content
+                prev_rec.pop("pending_text", None)
             writes[target] = content.encode("utf-8")
 
         # Bashrc guarded marker block (never touches existing user aliases/exports/fish-exec).
@@ -1045,12 +1052,18 @@ def apply(
             }
         else:
             if not journal["btop_conf"].get("existed"):
-                journal["btop_conf"]["created_text"] = updated_btop
-            for key, val in BTOP_MANAGED_KEYS.items():
-                if key not in journal["btop_conf"]["keys"]:
-                    journal["btop_conf"]["keys"][key] = {"before": btop_before[key], "applied": val}
+                prev_created = journal["btop_conf"].get("created_text")
+                if prev_created is not None and existing_btop == prev_created:
+                    journal["btop_conf"]["created_text"] = updated_btop
                 else:
-                    journal["btop_conf"]["keys"][key]["applied"] = val
+                    journal["btop_conf"]["created_text"] = None
+            keys_rec = journal["btop_conf"].setdefault("keys", {})
+            for key, val in BTOP_MANAGED_KEYS.items():
+                prev_key = keys_rec.get(key)
+                if prev_key is None or (btop_before[key] is not None and btop_before[key] != prev_key.get("applied")):
+                    keys_rec[key] = {"before": btop_before[key], "applied": val}
+                else:
+                    prev_key["applied"] = val
         writes[btop_conf_path] = updated_btop.encode("utf-8")
 
         # cava/config non-destructive sync
@@ -1066,8 +1079,18 @@ def apply(
             }
         else:
             if not journal["cava_conf"].get("existed"):
-                journal["cava_conf"]["created_text"] = updated_cava
-            journal["cava_conf"]["theme"]["applied"] = CAVA_THEME_VALUE
+                prev_created = journal["cava_conf"].get("created_text")
+                if prev_created is not None and existing_cava == prev_created:
+                    journal["cava_conf"]["created_text"] = updated_cava
+                else:
+                    journal["cava_conf"]["created_text"] = None
+            prev_theme = journal["cava_conf"].get("theme")
+            if not isinstance(prev_theme, dict) or (
+                cava_before["theme"] is not None and cava_before["theme"] != prev_theme.get("applied")
+            ):
+                journal["cava_conf"]["theme"] = {"before": cava_before["theme"], "applied": CAVA_THEME_VALUE}
+            else:
+                prev_theme["applied"] = CAVA_THEME_VALUE
         writes[cava_conf_path] = updated_cava.encode("utf-8")
 
         journal["settings"] = {
@@ -1075,8 +1098,32 @@ def apply(
             "color_mode": tokens["mode"],
             "eye_care": tokens["eye_care"],
         }
-        writes[state] = (json.dumps(journal, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        _commit_batch(writes, private=state)
+        # Two-phase journal commit: write pending journal first so a crash mid-batch remains restorable.
+        pending = deepcopy(journal)
+        for rel, old_text in pending_owned.items():
+            if rel in pending["owned_files"]:
+                pending["owned_files"][rel]["pending_text"] = old_text
+        io_utils.atomic_write_bytes(
+            state,
+            (json.dumps(pending, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+            mode=0o600,
+        )
+        try:
+            _commit_batch(writes)
+            io_utils.atomic_write_bytes(
+                state,
+                (json.dumps(journal, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                mode=0o600,
+            )
+        except BaseException:
+            try:
+                if previous_state_raw is None:
+                    state.unlink(missing_ok=True)
+                else:
+                    io_utils.atomic_write_bytes(state, previous_state_raw.encode("utf-8"), mode=0o600)
+            except OSError:
+                pass
+            raise
 
     warnings: list[str] = []
     if reload and cfg_root == config_directory():
@@ -1137,7 +1184,8 @@ def restore(
     warnings: list[str] = []
 
     with _lock(state):
-        journal = _load_journal(state)
+        expected_cfg = Path(config_home).absolute() if config_home is not None else None
+        journal = _load_journal(state, expected_config_home=expected_cfg)
         if journal is None:
             return {
                 "restored": False,
@@ -1147,7 +1195,10 @@ def restore(
                 "skipped": [],
                 "warnings": [],
             }
-        cfg_root = Path(config_home or journal["config_home"]).absolute()
+        cfg_root, resolved_home = _resolve_roots(
+            Path(config_home) if config_home is not None else Path(journal["config_home"]),
+            home_dir,
+        )
         writes: dict[Path, bytes] = {}
         unlinks: list[Path] = []
 
@@ -1156,10 +1207,14 @@ def restore(
             if rel not in OWNED_RELS:
                 continue
             target = cfg_root / rel
+            io_utils.refuse_symlinks_under(target, cfg_root, label="configuration path")
             current = _read_regular(target)
             if current is None:
                 continue
-            if current != rec["applied_text"]:
+            owned = current == rec["applied_text"] or (
+                "pending_text" in rec and current == rec["pending_text"]
+            )
+            if not owned:
                 skipped.append(str(target))
                 continue
             if rec["before_text"] is None:
@@ -1169,10 +1224,20 @@ def restore(
                 writes[target] = rec["before_text"].encode("utf-8")
                 reverted.append(str(target))
 
-        # Restore bashrc marker block
+        # Restore bashrc marker block — never trust an arbitrary path outside expected home_root.
         bashrc_rec = journal.get("bashrc")
         if isinstance(bashrc_rec, dict):
-            bashrc_path = (Path(home_dir).absolute() / ".bashrc") if home_dir is not None else Path(bashrc_rec["path"])
+            expected_home = resolved_home
+            if expected_home is None:
+                recorded_home = journal.get("home_dir")
+                if isinstance(recorded_home, str) and recorded_home:
+                    expected_home = Path(recorded_home).absolute()
+            if expected_home is None:
+                raise ValueError("Terminal theme journal missing trusted home_dir for .bashrc restore")
+            bashrc_path = expected_home / ".bashrc"
+            if Path(bashrc_rec["path"]).absolute() != bashrc_path:
+                raise ValueError(f"Refusing untrusted bashrc path in journal: {bashrc_rec['path']!r}")
+            io_utils.refuse_symlinks_under(bashrc_path, expected_home, label="bashrc path")
             current_bashrc = _read_regular(bashrc_path)
             if current_bashrc is not None:
                 cleaned = _remove_bashrc_block(current_bashrc)
@@ -1187,6 +1252,7 @@ def restore(
         btop_rec = journal.get("btop_conf") or {}
         if btop_rec:
             btop_path = cfg_root / BTOP_CONF_REL
+            io_utils.refuse_symlinks_under(btop_path, cfg_root, label="configuration path")
             current_btop = _read_regular(btop_path)
             if current_btop is not None:
                 if not btop_rec.get("existed") and current_btop == btop_rec.get("created_text"):
@@ -1208,6 +1274,7 @@ def restore(
         cava_rec = journal.get("cava_conf") or {}
         if cava_rec:
             cava_path = cfg_root / CAVA_CONF_REL
+            io_utils.refuse_symlinks_under(cava_path, cfg_root, label="configuration path")
             current_cava = _read_regular(cava_path)
             if current_cava is not None:
                 if not cava_rec.get("existed") and current_cava == cava_rec.get("created_text"):
@@ -1269,7 +1336,7 @@ def main(argv: list[str] | None = None) -> int:
             result = status()
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
-    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.TimeoutExpired) as error:
         print(f"Terminal theme failed / 终端主题操作失败: {error}", file=sys.stderr)
         return 1
 

@@ -214,6 +214,7 @@ class ReloadTests(unittest.TestCase):
             with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(runtime)}), \
                  patch.object(reload, "load_settings", return_value={"font_size": 16.0}), \
                  patch.object(reload.i18n, "get_language", return_value="zh_CN"), \
+                 patch.object(reload, "_is_bar_supervisor", return_value=True), \
                  patch.object(reload.os, "kill", side_effect=fake_kill), \
                  patch.object(wallpaper_remote, "request", return_value=True) as wp_req:
                 reload.reload_components(full=True, base=base)

@@ -6,7 +6,19 @@ case "${CLIPBOARD_STATE:-}" in
     sensitive|clear|nil) exit 0 ;;
 esac
 if command -v wl-paste >/dev/null 2>&1; then
-    mime_types=$(wl-paste --list-types 2>/dev/null || true)
+    mime_types=""
+    if command -v timeout >/dev/null 2>&1; then
+        if ! mime_types=$(timeout 1 wl-paste --list-types 2>/dev/null); then
+            [[ "${CLIPBOARD_STATE:-}" == "data" ]] || exit 0
+            mime_types=""
+        fi
+    elif ! mime_types=$(wl-paste --list-types 2>/dev/null); then
+        [[ "${CLIPBOARD_STATE:-}" == "data" ]] || exit 0
+        mime_types=""
+    fi
+    if [[ -z "$mime_types" && "${CLIPBOARD_STATE:-}" != "data" ]]; then
+        exit 0
+    fi
     if grep -Fxq 'x-kde-passwordManagerHint' <<<"$mime_types"; then
         exit 0
     fi

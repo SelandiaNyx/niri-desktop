@@ -40,7 +40,7 @@ class DesktopActionTests(unittest.TestCase):
         self.stub(self.root / "control.sh")
         shell=self.base/'shell';shell.mkdir()
         source=Path(__file__).resolve().parents[1]/'niri/shell'
-        for name in ('component_preferences.py','appearance.py','theme_palettes.py','theme_renderers.py','font_scale.py','session_identity.py'):
+        for name in ('io_utils.py','component_preferences.py','appearance.py','theme_palettes.py','theme_renderers.py','font_scale.py','session_identity.py'):
             shutil.copy2(source/name,shell/name)
         shutil.copy2(source/'i18n.py',shell/'i18n.py')
         state=self.root/'state/selandia-niri';state.mkdir(parents=True)

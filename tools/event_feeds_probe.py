@@ -113,7 +113,7 @@ else:raise SystemExit('Unexpected fixture command')
                     for muted in (True, False):
                         (root / 'mute').write_text('yes' if muted else 'no')
                         os.write(pipe, b"Event 'change' on sink #1\n")
-                        wait(lambda: state().get('muted') is muted and state().get('kind') == 'volume', 2)
+                        wait(lambda m=muted: state().get('muted') is m and state().get('kind') == 'volume', 2)
                         assert state()['volume'] == 30
                         assert ('Muted' in state()['title'] or '已静音' in state()['title']) == muted, state()
                         if not muted: assert '30%' in state()['title']

@@ -5,7 +5,6 @@ Niri uses the FIRST matching output block. The generated include must precede
 the user's output files; those files are never rewritten by this module.
 """
 from contextlib import contextmanager
-import fcntl
 import hashlib
 import json
 import math
@@ -23,6 +22,7 @@ import uuid
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import tr
+import io_utils
 
 BASE = Path(__file__).resolve().parent.parent
 CONFIRM_SECONDS = 15
@@ -33,7 +33,7 @@ DEPTHS = (6, 8, 10, 12, 14, 16)
 
 
 def _state_dir():
-    return Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "selandia-niri/display"
+    return io_utils.xdg_state_home() / "selandia-niri/display"
 
 
 def _run(*arguments):
@@ -65,14 +65,23 @@ def _transform(value):
 def read_outputs():
     """Return live capabilities, not settings inferred from configuration files."""
     try:
-        raw = json.loads(_run("msg", "--json", "outputs"))
+        raw = None
+        if _run is _DEFAULT_RUN and os.environ.get("NIRI_SOCKET"):
+            try:
+                from niri_events import request as niri_request
+                raw = niri_request("Outputs", timeout=3)
+            except (ImportError, OSError, RuntimeError, ValueError):
+                raw = None
+        if raw is None:
+            raw = json.loads(_run("msg", "--json", "outputs"))
         if not isinstance(raw, dict):
             raise ValueError("expected an object")
         outputs = []
         for item in raw.values():
             name = _name(item["name"])
+            raw_modes = item.get("modes") or []
             modes, seen = [], set()
-            for candidate in item.get("modes", []):
+            for candidate in raw_modes:
                 width, height, refresh = (candidate[key] for key in ("width", "height", "refresh_rate"))
                 if any(not isinstance(value, int) or isinstance(value, bool) or value <= 0 for value in (width, height, refresh)):
                     raise ValueError("invalid mode")
@@ -83,8 +92,8 @@ def read_outputs():
                     seen.add(mode)
             index = item.get("current_mode")
             current = None
-            if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(item.get("modes", [])):
-                active = item["modes"][index]
+            if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(raw_modes):
+                active = raw_modes[index]
                 logical = item.get("logical") or {}
                 current = {"mode": _mode(active["width"], active["height"], active["refresh_rate"]),
                            "scale": logical.get("scale", 1.0), "max_bpc": item.get("max_bpc"),
@@ -214,8 +223,25 @@ def max_bpc_supported():
     return supported
 
 
-def read_state():
+def _load_pending():
     pending = _read_json(_state_dir() / "pending.json")
+    if pending is None:
+        return None
+    if (
+        not isinstance(pending, dict)
+        or not isinstance(pending.get("token"), str)
+        or not pending["token"]
+        or not isinstance(pending.get("deadline"), (int, float))
+        or isinstance(pending.get("deadline"), bool)
+        or not math.isfinite(pending["deadline"])
+        or not isinstance(pending.get("output"), str)
+    ):
+        raise RuntimeError(tr("Invalid pending display preview state", "待确认的屏幕预览状态无效"))
+    return pending
+
+
+def read_state():
+    pending = _load_pending()
     return {"outputs": read_outputs(), "saved": _saved(),
             "pending": ({key: pending[key] for key in ("token", "deadline", "output")} if pending else None),
             "max_bpc_supported": max_bpc_supported()}
@@ -244,8 +270,7 @@ def _write_json(path, value):
 def _lock():
     directory = _state_dir()
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (directory / "lock").open("a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    with io_utils.file_lock(directory / "lock", mode=0o600):
         yield
 
 
@@ -287,6 +312,14 @@ def _spawn_watchdog(token):
         ready, _, _ = select.select([reader], [], [], 3)
         if not ready or os.read(reader, 1) != b"1":
             process.terminate()
+            try:
+                process.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                try:
+                    process.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
             raise RuntimeError(tr("Rollback timer did not start", "自动恢复计时器未能启动"))
     finally:
         os.close(reader)
@@ -369,7 +402,7 @@ def begin_apply_many(changes_by_output):
         previous_runtimes[name] = output["current"]
     primary_name = next(iter(normalized))
     with _lock():
-        pending = _read_json(_state_dir() / "pending.json")
+        pending = _load_pending()
         if pending:
             if pending.get("phase") == "confirmed":
                 _finish_confirmation(pending)
@@ -414,7 +447,7 @@ def begin_apply(name, settings):
 
 def confirm(token):
     with _lock():
-        pending = _read_json(_state_dir() / "pending.json")
+        pending = _load_pending()
         if not pending or pending["token"] != token:
             return False
         if pending["deadline"] <= time.time():
@@ -430,7 +463,7 @@ def confirm(token):
 
 def revert(token):
     with _lock():
-        pending = _read_json(_state_dir() / "pending.json")
+        pending = _load_pending()
         if not pending or pending["token"] != token:
             return False
         if pending.get("phase") == "confirmed":
@@ -444,15 +477,29 @@ def _watch(token, ready_fd):
     # Tell the parent this independent process is alive before it changes a display.
     os.write(ready_fd, b"1")
     os.close(ready_fd)
+    mono_deadline = None
+    last_wall_deadline = None
     while True:
         with _lock():
-            pending = _read_json(_state_dir() / "pending.json")
+            try:
+                pending = _load_pending()
+            except RuntimeError as error:
+                _write_json(_state_dir() / "last-error.json", {"error": str(error), "token": token})
+                return
             if not pending or pending["token"] != token:
                 return
             if pending.get("phase") == "confirmed":
                 _finish_confirmation(pending)
                 return
-            remaining = pending["deadline"] - time.time()
+            wall_deadline = float(pending["deadline"])
+            now_mono = time.monotonic()
+            wall_rem = wall_deadline - time.time()
+            # Anchor a monotonic countdown whenever deadline is first seen or updated by parent,
+            # so NTP/RTC backward clock jumps cannot extend or cancel auto-rollback.
+            if mono_deadline is None or wall_deadline != last_wall_deadline:
+                last_wall_deadline = wall_deadline
+                mono_deadline = now_mono + max(0.0, min(wall_rem, float(CONFIRM_SECONDS) + 5.0))
+            remaining = min(wall_rem, mono_deadline - now_mono)
             if remaining <= 0:
                 try:
                     _rollback(pending)

@@ -140,6 +140,14 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
                "HTTP/HTTPS/ALL_PROXY variables inherited by desktop apps",
                "桌面应用继承的代理环境变量配置",
                "xdg:environment.d/95-selandia-proxy.conf", "conf", "user", "proxy"),
+    ConfigSpec("desk.portals", "desktop", "XDG Desktop Portal (niri-portals.conf)", "XDG 桌面 Portal 路由（niri-portals.conf）",
+               "Portal backend selection (GTK default + wlr screencast + gnome-keyring secrets)",
+               "桌面 Portal 后端路由配置（GTK 通用 + wlr 录屏/共享 + gnome-keyring 密钥）",
+               "xdg:xdg-desktop-portal/niri-portals.conf", "ini", "user", ""),
+    ConfigSpec("desk.portals_wlr", "desktop", "WLR ScreenCast Portal (xdg-desktop-portal-wlr/config)", "WLR 屏幕共享配置（xdg-desktop-portal-wlr/config）",
+               "PipeWire screencast max FPS and output chooser settings for Niri",
+               "Niri 的 PipeWire 屏幕共享帧率上限与显示器选择策略",
+               "xdg:xdg-desktop-portal-wlr/config", "ini", "user", ""),
 
     # --- 3. Underlying Arch Linux System Configs (/etc) ---
     ConfigSpec("sys.xe", "system", "Arc GPU PSR Guard (/etc/modprobe.d/xe-display-stability.conf)",
@@ -280,9 +288,10 @@ def read_config(spec_id: str, *, base: Path | None = None) -> dict:
             "backups": len(list_backups(spec_id)),
         }
     try:
-        raw_bytes = path.read_bytes()
+        with path.open("rb") as fh:
+            st = os.fstat(fh.fileno())
+            raw_bytes = fh.read()
         content = raw_bytes.decode("utf-8", errors="replace")
-        st = path.stat()
         return {
             "id": spec_id,
             "path": str(path),
@@ -421,6 +430,59 @@ def validate_content(spec_id: str, content: str, *, base: Path | None = None) ->
     if spec_id == "desk.pipewire":
         return _validate_spa_json(content)
 
+    # Validate security-sensitive /etc configs executed by root services/kernel.
+    if spec_id in ("sys.sysctl", "sys.sysctl_zram"):
+        for lineno, raw in enumerate(content.splitlines(), 1):
+            stripped = raw.strip()
+            if not stripped or stripped.startswith(("#", ";")):
+                continue
+            if "=" not in stripped:
+                return False, tr(f"Invalid sysctl line {lineno}: missing '='", f"第 {lineno} 行 sysctl 语法无效：缺少 '='")
+            key = stripped.split("=", 1)[0].strip().lstrip("-")
+            if not re.fullmatch(r"[A-Za-z0-9_./-]+", key):
+                return False, tr(f"Invalid sysctl key on line {lineno}: {key}", f"第 {lineno} 行 sysctl 键名无效：{key}")
+            if key in ("kernel.core_pattern", "kernel.modprobe", "kernel.hotplug", "kernel.poweroff_cmd"):
+                return False, tr(f"Disallowed privileged sysctl key: {key}", f"禁止在此修改高危内核执行键：{key}")
+        return True, tr("Valid sysctl configuration", "sysctl 配置校验通过")
+
+    if spec_id == "sys.xe":
+        for lineno, raw in enumerate(content.splitlines(), 1):
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            head = stripped.split(None, 1)[0]
+            if head in ("install", "remove"):
+                return False, tr(f"modprobe '{head}' command hooks are forbidden on line {lineno}",
+                                 f"第 {lineno} 行禁止使用 modprobe '{head}' 命令钩子")
+            if head not in ("options", "blacklist", "alias", "softdep", "weakdep"):
+                return False, tr(f"Unknown modprobe directive '{head}' on line {lineno}",
+                                 f"第 {lineno} 行未知 modprobe 指令：{head}")
+        return True, tr("Valid modprobe configuration", "modprobe 配置校验通过")
+
+    if spec_id == "sys.udev_arc":
+        for lineno, raw in enumerate(content.splitlines(), 1):
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if re.search(r"\b(?:RUN|PROGRAM|IMPORT\{program\})\s*[+:]?=", stripped):
+                return False, tr(f"udev command execution directive forbidden on line {lineno}",
+                                 f"第 {lineno} 行禁止 udev 执行外部命令指令")
+        return True, tr("Valid udev rule syntax", "udev 规则校验通过")
+
+    if spec_id in ("sys.scx", "sys.earlyoom"):
+        allowed_env = {"SCX_SCHEDULER", "SCX_FLAGS"} if spec_id == "sys.scx" else {"EARLYOOM_ARGS"}
+        for lineno, raw in enumerate(content.splitlines(), 1):
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if "=" not in stripped:
+                return False, tr(f"Invalid EnvironmentFile line {lineno}", f"第 {lineno} 行环境变量格式无效")
+            key = stripped.split("=", 1)[0].strip()
+            if key not in allowed_env:
+                return False, tr(f"Disallowed environment variable '{key}' on line {lineno}",
+                                 f"第 {lineno} 行不允许的环境变量：{key}")
+        return True, tr("Valid systemd EnvironmentFile", "systemd 环境文件校验通过")
+
     if spec.kind == "json":
         try:
             json.loads(content)
@@ -443,12 +505,17 @@ def validate_content(spec_id: str, content: str, *, base: Path | None = None) ->
         rel = spec.rel_or_abs[5:] if spec.rel_or_abs.startswith("niri:") else None
         with tempfile.TemporaryDirectory(prefix="selandia-kdl-val-") as tmp:
             stage = Path(tmp) / "niri"
-            shutil.copytree(root, stage, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "assets"))
+            shutil.copytree(root, stage, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "assets"))
             target = (stage / rel) if rel else (stage / "candidate.kdl")
             target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_symlink():
+                target.unlink()
             target.write_text(content, encoding="utf-8")
             cfg = stage / "config.kdl"
-            res = subprocess.run(["niri", "validate", "-c", str(cfg)], capture_output=True, text=True, timeout=6)
+            try:
+                res = subprocess.run(["niri", "validate", "-c", str(cfg)], capture_output=True, text=True, timeout=6)
+            except (OSError, subprocess.SubprocessError) as err:
+                return False, tr("Niri validation failed: ", "Niri 校验执行失败：") + str(err)
             if res.returncode == 0:
                 return True, tr("Niri KDL validation passed", "Niri 配置语法校验通过")
             err_msg = (res.stderr or res.stdout).strip().splitlines()
@@ -462,7 +529,13 @@ def validate_content(spec_id: str, content: str, *, base: Path | None = None) ->
     return True, tr("Configuration syntax looks clean", "配置文件格式校验通过")
 
 
-def _create_backup(spec_id: str, path: Path) -> Path | None:
+def _prune_backups(spec_id: str) -> None:
+    backups = list_backups(spec_id)
+    for stale in backups[MAX_BACKUPS_PER_FILE:]:
+        stale.unlink(missing_ok=True)
+
+
+def _create_backup(spec_id: str, path: Path, *, prune: bool = True) -> Path | None:
     if not path.is_file():
         return None
     try:
@@ -470,41 +543,49 @@ def _create_backup(spec_id: str, path: Path) -> Path | None:
     except OSError:
         return None
     folder = _backup_root() / spec_id
+    if folder.is_symlink():
+        raise OSError(f"Refusing symlinked backup folder: {folder}")
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         os.chmod(folder, 0o700)
     except OSError:
         pass
-    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    dest = folder / f"{ts}.bak"
-    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(raw)
-        fh.flush()
-        os.fsync(fh.fileno())
-    backups = list_backups(spec_id)
-    for stale in backups[MAX_BACKUPS_PER_FILE:]:
-        stale.unlink(missing_ok=True)
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    suffix = 0
+    while True:
+        name = f"{ts}.bak" if suffix == 0 else f"{ts}-{suffix}.bak"
+        dest = folder / name
+        try:
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            break
+        except FileExistsError:
+            suffix += 1
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        dest.unlink(missing_ok=True)
+        raise
+    if prune:
+        _prune_backups(spec_id)
     return dest
 
 
-def _atomic_write_text(path: Path, text: str):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        mode = path.stat().st_mode & 0o777
-    except OSError:
-        mode = 0o644
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            os.fchmod(fh.fileno(), mode)
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+def _resolve_writable_user_target(spec_id: str, path: Path, *, base: Path | None = None) -> Path:
+    """Preserve deploy.py-managed portal symlinks by writing atomically to their repo target."""
+    if spec_id in ("desk.portals", "desk.portals_wlr") and path.is_symlink():
+        repo_portals = (Path(base or BASE).resolve().parent / "portals").resolve()
+        resolved = path.resolve()
+        if resolved.is_relative_to(repo_portals):
+            return resolved
+    return path
+
+
+def _atomic_write_text(path: Path, text: str, *, mode: int | None = None):
+    import io_utils
+    io_utils.atomic_write_text(path, text, mode=mode, default_mode=0o644, fsync_dir=True, reject_symlink=True)
 
 
 def _hot_reload_pipewire_conf(path: Path) -> tuple[bool, str]:
@@ -584,7 +665,10 @@ def reload_config(spec_id: str, *, base: Path | None = None) -> tuple[bool, str]
     spec = SPEC_MAP[spec_id]
     hint = spec.reload_hint
     if hint == "niri" and shutil.which("niri") and os.environ.get("NIRI_SOCKET"):
-        res = subprocess.run(["niri", "msg", "action", "load-config-file"], capture_output=True, text=True, timeout=5)
+        try:
+            res = subprocess.run(["niri", "msg", "action", "load-config-file"], capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError) as err:
+            return False, str(err)
         if res.returncode == 0:
             return True, tr("Niri reloaded configuration live", "Niri 已即时热重载生效")
         return False, (res.stderr or res.stdout).strip()
@@ -595,7 +679,10 @@ def reload_config(spec_id: str, *, base: Path | None = None) -> tuple[bool, str]
         except Exception:
             pass
         if shutil.which("swaync-client"):
-            res = subprocess.run(["swaync-client", "--skip-wait", "-R"], capture_output=True, text=True, timeout=4)
+            try:
+                res = subprocess.run(["swaync-client", "--skip-wait", "-R"], capture_output=True, text=True, timeout=4)
+            except (OSError, subprocess.SubprocessError) as err:
+                return False, str(err)
             if res.returncode == 0:
                 return True, tr("SwayNC reloaded configuration", "SwayNC 通知中心已热重载")
     if hint == "theme":
@@ -643,8 +730,18 @@ def reload_config(spec_id: str, *, base: Path | None = None) -> tuple[bool, str]
     return True, tr("Saved on disk", "已保存到磁盘")
 
 
-def save_config(spec_id: str, content: str, *, base: Path | None = None, auto_reload: bool = True) -> dict:
+def save_config(
+    spec_id: str,
+    content: str,
+    *,
+    base: Path | None = None,
+    auto_reload: bool = True,
+    expected_sha256: str | None = None,
+) -> dict:
     """Validate, back up, atomically write (user or Polkit), and optionally reload."""
+    import hashlib
+    import io_utils
+
     spec = SPEC_MAP[spec_id]
     if spec.access == "readonly":
         raise PermissionError(tr("This critical system file is read-only inside Control Center",
@@ -654,15 +751,33 @@ def save_config(spec_id: str, content: str, *, base: Path | None = None, auto_re
         raise ValueError(vmsg)
 
     path = resolve_path(spec_id, base=base)
+    write_target = path if spec.access == "polkit" else _resolve_writable_user_target(spec_id, path, base=base)
     if content and not content.endswith("\n"):
         content += "\n"
 
-    backup = _create_backup(spec_id, path)
-    if spec.access == "polkit":
-        import polkit_helper
-        polkit_helper.write_system_config(str(path), content)
-    else:
-        _atomic_write_text(path, content)
+    lock_path = _backup_root() / f".{spec_id}.lock"
+    with io_utils.reentrant_file_lock(lock_path, dir_mode=0o700):
+        if expected_sha256 is not None:
+            current_bytes = write_target.read_bytes() if write_target.is_file() else b""
+            actual_sha = hashlib.sha256(current_bytes).hexdigest()
+            if actual_sha != expected_sha256:
+                raise RuntimeError(tr("File was modified on disk since loading; reload before saving",
+                                      "文件加载后已在磁盘上被修改，请刷新后再保存"))
+        # Delay pruning until the write succeeds so cancelled Polkit prompts never wipe historical backups.
+        backup = _create_backup(spec_id, write_target, prune=False)
+        try:
+            if spec.access == "polkit":
+                import polkit_helper
+                polkit_helper.write_system_config(str(path), content)
+            else:
+                file_mode = 0o600 if spec_id == "desk.proxy" else None
+                _atomic_write_text(write_target, content, mode=file_mode)
+        except BaseException:
+            if backup is not None:
+                backup.unlink(missing_ok=True)
+            raise
+        if backup is not None:
+            _prune_backups(spec_id)
 
     reload_ok = True
     reload_msg = ""
@@ -686,25 +801,32 @@ def save_config(spec_id: str, content: str, *, base: Path | None = None, auto_re
 
 def restore_latest_backup(spec_id: str, *, base: Path | None = None, auto_reload: bool = True) -> dict:
     """Restore the most recent pre-save backup for ``spec_id``."""
+    import io_utils
+
     spec = SPEC_MAP[spec_id]
     if spec.access == "readonly":
         raise PermissionError(tr("Read-only file cannot be restored here", "只读文件不支持在此覆盖恢复"))
-    backups = list_backups(spec_id)
-    if not backups:
-        raise FileNotFoundError(tr("No backup found for this config file", "该配置文件暂无历史备份可恢复"))
-    latest = backups[0]
-    content = latest.read_text(encoding="utf-8")
-    ok, vmsg = validate_content(spec_id, content, base=base)
-    if not ok:
-        raise ValueError(vmsg)
+    lock_path = _backup_root() / f".{spec_id}.lock"
+    with io_utils.reentrant_file_lock(lock_path, dir_mode=0o700):
+        backups = list_backups(spec_id)
+        if not backups:
+            raise FileNotFoundError(tr("No backup found for this config file", "该配置文件暂无历史备份可恢复"))
+        latest = backups[0]
+        raw = latest.read_bytes()
+        content = raw.decode("utf-8", errors="replace")
+        ok, vmsg = validate_content(spec_id, content, base=base)
+        if not ok:
+            raise ValueError(vmsg)
 
-    path = resolve_path(spec_id, base=base)
-    if spec.access == "polkit":
-        import polkit_helper
-        polkit_helper.write_system_config(str(path), content)
-    else:
-        _atomic_write_text(path, content)
-    latest.unlink(missing_ok=True)
+        path = resolve_path(spec_id, base=base)
+        write_target = path if spec.access == "polkit" else _resolve_writable_user_target(spec_id, path, base=base)
+        if spec.access == "polkit":
+            import polkit_helper
+            polkit_helper.write_system_config(str(path), content)
+        else:
+            file_mode = 0o600 if spec_id == "desk.proxy" else None
+            io_utils.atomic_write_bytes(write_target, raw, mode=file_mode, default_mode=0o644, fsync_dir=True, reject_symlink=True)
+        latest.unlink(missing_ok=True)
     reload_ok = True
     reload_msg = ""
     if auto_reload:

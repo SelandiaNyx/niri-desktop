@@ -49,11 +49,11 @@ class AudioChanges:
         self.closed.set()
         with self.lock:
             child = self.child
-        if child is not None and child.poll() is None:
-            try:
-                child.terminate()
-            except OSError:
-                pass
+            if child is not None and child.poll() is None:
+                try:
+                    child.terminate()
+                except OSError:
+                    pass
 
     def read(self, child):
         """Drain stdout until stop/EOF, coalescing matching lines into ``changed``."""
@@ -73,15 +73,19 @@ class AudioChanges:
                 break
             received = True
             data += block
-            while True:
-                index = data.find(b'\n')
-                if index < 0:
-                    break
-                raw, data = data[:index], data[index + 1:]
-                if discard:
-                    discard = False
-                elif len(raw) <= MAX_LINE and self.event.fullmatch(raw.decode('utf-8', 'replace').strip()):
-                    self._mark_changed()
+            if b'\n' in block:
+                start = 0
+                while True:
+                    index = data.find(b'\n', start)
+                    if index < 0:
+                        break
+                    raw = data[start:index]
+                    start = index + 1
+                    if discard:
+                        discard = False
+                    elif len(raw) <= MAX_LINE and self.event.fullmatch(raw.decode('utf-8', 'replace').strip()):
+                        self._mark_changed()
+                data = data[start:]
             if len(data) > MAX_LINE:
                 # Oversized partial line: drop it and ignore its tail as well.
                 data, discard = b'', True
@@ -110,11 +114,15 @@ class AudioChanges:
         except OSError:
             pass
         if child.stdout is not None:
-            child.stdout.close()
+            try:
+                child.stdout.close()
+            except OSError:
+                pass
 
     def run(self):
         delay = MIN_BACKOFF
         while not self.done():
+            connected_at = None
             received = False
             try:
                 child = subprocess.Popen(self.command, stdin=subprocess.DEVNULL,
@@ -123,6 +131,7 @@ class AudioChanges:
                 with self.lock:
                     self.child = child
                 self.connected = True
+                connected_at = time.monotonic()
                 self._mark_changed()
                 received = self.read(child)
             except OSError:
@@ -132,7 +141,7 @@ class AudioChanges:
                 self._mark_changed()
             if self.done():
                 break
-            if received:
+            if received and connected_at is not None and (time.monotonic() - connected_at) > 5.0:
                 delay = MIN_BACKOFF
             deadline = time.monotonic() + delay
             while not self.done() and time.monotonic() < deadline:

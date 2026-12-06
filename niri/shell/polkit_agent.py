@@ -14,10 +14,14 @@ stylesheet (dark/light, 18 palettes, eye-care mode, font scaling).
 """
 from __future__ import annotations
 
+import ctypes
 import os
 from pathlib import Path
 import pwd
+import re
+import resource
 import signal
+import subprocess
 import sys
 import threading
 
@@ -100,6 +104,22 @@ BLUEZ_AGENT_XML = """
 _THEME_PROVIDERS: list[Gtk.CssProvider] = []
 
 
+_PASSKEY_RE = re.compile(r"^[0-9]{1,6}$")
+
+
+def _harden_process_memory() -> None:
+    """Prevent core dumps and ptrace inspection of PAM/PIN memory."""
+    try:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (OSError, ValueError):
+        pass
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE = 4
+    except (OSError, AttributeError):
+        pass
+
+
 def reload_theme() -> dict:
     """Reload the active theme CSS before showing any auth modal."""
     prepare_icon_theme()
@@ -116,7 +136,11 @@ def reload_theme() -> dict:
             if not path.is_file():
                 continue
             provider = Gtk.CssProvider()
-            provider.load_from_path(str(path))
+            try:
+                provider.load_from_path(str(path))
+            except (GLib.Error, OSError, ValueError) as err:
+                print(f"Skipping invalid theme CSS {path}: {err}", file=sys.stderr, flush=True)
+                continue
             Gtk.StyleContext.add_provider_for_screen(screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
             _THEME_PROVIDERS.append(provider)
     return prefs
@@ -240,6 +264,7 @@ class PolkitAuthDialog:
         self.session: PolkitAgent.Session | None = None
         self._finished = False
         self._authenticating = False
+        self._awaiting_response = bool(preview)
         self._attempts = 0
         self._last_error = ""
 
@@ -330,6 +355,8 @@ class PolkitAuthDialog:
         GLib.idle_add(self.entry.grab_focus)
 
         if not self.preview:
+            self.entry.set_sensitive(False)
+            self.auth_btn.set_sensitive(False)
             self._start_session()
 
     def _selected_identity(self):
@@ -345,10 +372,11 @@ class PolkitAuthDialog:
         if self.preview or self._finished:
             return
         self._cancel_session_only()
-        self._attempts = 0
+        # Keep cumulative _attempts across identity switches to prevent resetting the retry cap.
         self._last_error = ""
         self._set_error("")
         self._set_info("")
+        self.reveal_btn.set_active(False)
         self.entry.set_text("")
         self._start_session()
 
@@ -357,8 +385,8 @@ class PolkitAuthDialog:
             sess, self.session = self.session, None
             try:
                 sess.cancel()
-            except Exception:
-                pass
+            except GLib.Error as err:
+                print(f"Polkit session cancel failed: {err}", file=sys.stderr, flush=True)
 
     def _start_session(self):
         identity = self._selected_identity()
@@ -366,6 +394,9 @@ class PolkitAuthDialog:
             self._finish(False, cancelled=False, error="No valid authentication identity")
             return
         self._authenticating = False
+        self._awaiting_response = False
+        self.entry.set_sensitive(False)
+        self.auth_btn.set_sensitive(False)
         sess = PolkitAgent.Session.new(identity, self.cookie)
         sess.connect("request", self._on_request)
         sess.connect("show-info", self._on_show_info)
@@ -380,11 +411,14 @@ class PolkitAuthDialog:
         # Multi-step PAM / 2FA conversations emit additional requests within the
         # same session; unlock submission so the next factor can be sent.
         self._authenticating = False
+        self._awaiting_response = True
         cleaned = (request_text or "").strip().rstrip(":")
         if cleaned.lower() == "password":
             cleaned = tr("Password", "请输入密码")
         self.prompt_label.set_text(cleaned or tr("Password", "请输入密码"))
         self.entry.set_text("")
+        if not echo_on and self.reveal_btn.get_active():
+            self.reveal_btn.set_active(False)
         self.entry.set_visibility(bool(echo_on) or self.reveal_btn.get_active())
         self.entry.set_sensitive(True)
         self.auth_btn.set_sensitive(True)
@@ -408,6 +442,8 @@ class PolkitAuthDialog:
             return
         self.session = None
         self._authenticating = False
+        self._awaiting_response = False
+        self.reveal_btn.set_active(False)
         self.entry.set_text("")
         if gained_authorization:
             self._finish(True, cancelled=False)
@@ -422,10 +458,7 @@ class PolkitAuthDialog:
                 self._finish(False, cancelled=False, error=detail)
                 return
             self._set_error(detail)
-            self.entry.set_sensitive(True)
-            self.auth_btn.set_sensitive(True)
             self._start_session()
-            self.entry.grab_focus()
 
     def _set_info(self, text: str):
         self.info_label.set_text(text)
@@ -441,7 +474,7 @@ class PolkitAuthDialog:
         if self.preview:
             self.cancel()
             return
-        if self.session is None:
+        if self.session is None or not getattr(self, "_awaiting_response", True):
             return
         password = self.entry.get_text()
         # Wipe entry immediately so password never lingers in UI memory.
@@ -449,6 +482,7 @@ class PolkitAuthDialog:
         self._last_error = ""
         self._set_error("")
         self._authenticating = True
+        self._awaiting_response = False
         self.entry.set_sensitive(False)
         self.auth_btn.set_sensitive(False)
         self.session.response(password)
@@ -487,7 +521,7 @@ class BluezPromptDialog:
     """Modal dialog for BlueZ pairing confirmation, PIN, and passkey."""
 
     def __init__(self, *, mode: str, device_name: str, device_addr: str,
-                 passkey_text: str = "", on_result):
+                 passkey_text: str = "", service_uuid: str = "", on_result):
         self.mode = mode
         self.on_result = on_result
         self._done = False
@@ -518,6 +552,7 @@ class BluezPromptDialog:
             lbl.set_line_wrap(True)
             pack(card, lbl)
             self.entry = style(Gtk.Entry(), "polkit-entry")
+            self.entry.set_max_length(6 if mode == "passkey" else 16)
             self.entry.set_placeholder_text("000000")
             self.entry.connect("activate", lambda _: self.accept())
             pack(card, self.entry)
@@ -526,6 +561,11 @@ class BluezPromptDialog:
                                            "是否允许此蓝牙设备建立配对与连接？"), xalign=0), "auth-message")
             lbl.set_line_wrap(True)
             pack(card, lbl)
+            if service_uuid:
+                uuid_lbl = style(Gtk.Label(label=service_uuid, xalign=0), "polkit-cmd-block")
+                uuid_lbl.set_line_wrap(True)
+                uuid_lbl.set_line_wrap_mode(Pango.WrapMode.CHAR)
+                pack(card, uuid_lbl)
 
         actions = pack(body, Gtk.Box(spacing=8))
         actions.set_halign(Gtk.Align.END)
@@ -552,11 +592,15 @@ class BluezPromptDialog:
         if self._done:
             return
         value = self.entry.get_text().strip() if self.entry is not None else ""
-        if self.mode == "passkey" and not value.isdigit():
+        if self.mode == "passkey" and not _PASSKEY_RE.fullmatch(value):
             return
-        if self.mode == "pin" and not value:
-            return
+        if self.mode == "pin":
+            encoded = value.encode("utf-8")
+            if not (1 <= len(encoded) <= 16):
+                return
         self._done = True
+        if self.entry is not None:
+            self.entry.set_text("")
         self.window.destroy()
         self.on_result(True, value)
 
@@ -564,6 +608,8 @@ class BluezPromptDialog:
         if self._done:
             return
         self._done = True
+        if self.entry is not None:
+            self.entry.set_text("")
         self.window.destroy()
         self.on_result(False, "")
 
@@ -582,12 +628,101 @@ class NativeSystemAgent:
         self.bluez_registered = False
         self.active_bluez: BluezPromptDialog | None = None
         self._name_watch_id = 0
+        self._polkit_owner = ""
+        self._bluez_owner = ""
+        self._notify_lock = threading.Lock()
+        self._notify_pending: tuple[str, str] | None = None
+        self._notify_running = False
         self._polkit_locale = (
             os.environ.get("LC_ALL")
             or os.environ.get("LC_MESSAGES")
             or os.environ.get("LANG")
             or "en_US.UTF-8"
         )
+
+    def _get_name_owner(self, bus_name: str) -> str:
+        bus = getattr(self, "bus", None)
+        if bus is None:
+            return ""
+        try:
+            res = bus.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetNameOwner",
+                GLib.Variant("(s)", (bus_name,)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+            return str(res.unpack()[0] or "")
+        except GLib.Error:
+            return ""
+
+    def _verify_sender(self, sender: str | None, bus_name: str, attr: str) -> bool:
+        if not sender:
+            return True
+        expected = getattr(self, attr, "")
+        if not expected:
+            expected = self._get_name_owner(bus_name)
+            if expected:
+                setattr(self, attr, expected)
+            else:
+                return True
+        if sender == expected:
+            return True
+        refreshed = self._get_name_owner(bus_name)
+        if refreshed:
+            setattr(self, attr, refreshed)
+        return sender == refreshed
+
+    def _queue_pairing_notification(self, device_name: str, code: str) -> None:
+        safe_name = GLib.markup_escape_text(device_name)
+        safe_code = GLib.markup_escape_text(code)
+        lock = getattr(self, "_notify_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._notify_lock = lock
+            self._notify_pending = None
+            self._notify_running = False
+
+        def _drain() -> None:
+            while True:
+                with lock:
+                    item = self._notify_pending
+                    self._notify_pending = None
+                    if item is None:
+                        self._notify_running = False
+                        return
+                title, body = item
+                try:
+                    subprocess.run(
+                        [
+                            "notify-send",
+                            "-a", "Selandia Bluetooth",
+                            "-h", "boolean:transient:true",
+                            "-h", "string:x-canonical-private-synchronous:selandia-bt-pair",
+                            "--",
+                            title,
+                            body,
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
+        title = tr("Bluetooth Pairing Code", "蓝牙配对码")
+        body = f"{safe_name}: {safe_code}"
+        with lock:
+            self._notify_pending = (title, body)
+            if self._notify_running:
+                return
+            self._notify_running = True
+        threading.Thread(target=_drain, daemon=True, name="selandia-bt-notify").start()
 
     def _resolve_session_id(self) -> str:
         try:
@@ -596,7 +731,7 @@ class NativeSystemAgent:
                 sid = subject.get_session_id()
                 if sid:
                     return sid
-        except Exception:
+        except GLib.Error:
             pass
         env_sid = os.environ.get("XDG_SESSION_ID", "").strip()
         if env_sid:
@@ -630,6 +765,7 @@ class NativeSystemAgent:
     def _on_name_owner_changed(self, _conn, _sender, _path, _iface, _signal, params):
         name, _old_owner, new_owner = params.unpack()
         if name == "org.freedesktop.PolicyKit1":
+            self._polkit_owner = str(new_owner or "")
             if not new_owner:
                 self.polkit_registered = False
                 for dialog in list(self.active_polkit.values()):
@@ -641,6 +777,7 @@ class NativeSystemAgent:
                 except Exception as err:
                     print(f"Polkit re-registration failed: {err}", file=sys.stderr, flush=True)
         elif name == "org.bluez":
+            self._bluez_owner = str(new_owner or "")
             if not new_owner:
                 self.bluez_registered = False
                 if self.active_bluez is not None:
@@ -660,6 +797,7 @@ class NativeSystemAgent:
             10000,
             None,
         )
+        self._polkit_owner = self._get_name_owner("org.freedesktop.PolicyKit1")
         self.polkit_registered = True
 
     def _start_polkit(self):
@@ -700,6 +838,7 @@ class NativeSystemAgent:
                 5000,
                 None,
             )
+            self._bluez_owner = self._get_name_owner("org.bluez")
             self.bluez_registered = True
         except Exception as err:
             self.bluez_registered = False
@@ -722,46 +861,67 @@ class NativeSystemAgent:
                 return
         self._register_bluez_agent()
 
-    def _on_polkit_call(self, _conn, _sender, _path, _iface, method, params, invocation):
-        if method == "BeginAuthentication":
-            action_id, message, _icon_name, details, cookie, raw_ids = params.unpack()
-            identities = parse_identities(raw_ids)
-            if not identities:
-                invocation.return_dbus_error("org.freedesktop.PolicyKit1.Error.Failed",
-                                             "No eligible administrator identity")
+    def _on_polkit_call(self, _conn, sender, _path, _iface, method, params, invocation):
+        try:
+            if not self._verify_sender(sender, "org.freedesktop.PolicyKit1", "_polkit_owner"):
+                invocation.return_dbus_error(
+                    "org.freedesktop.DBus.Error.AccessDenied",
+                    "Caller is not org.freedesktop.PolicyKit1",
+                )
                 return
 
-            def done(ok: bool, cancelled: bool, _remote: bool, error: str):
-                self.active_polkit.pop(cookie, None)
-                if ok:
-                    invocation.return_value(None)
-                elif cancelled:
-                    invocation.return_dbus_error("org.freedesktop.PolicyKit1.Error.Cancelled",
-                                                 "Authentication cancelled by user")
-                else:
+            if method == "BeginAuthentication":
+                action_id, message, _icon_name, details, cookie, raw_ids = params.unpack()
+                identities = parse_identities(raw_ids)
+                if not identities:
                     invocation.return_dbus_error("org.freedesktop.PolicyKit1.Error.Failed",
-                                                 error or "Authentication failed")
+                                                 "No eligible administrator identity")
+                    return
 
-            dialog = PolkitAuthDialog(
-                action_id=action_id,
-                message=message,
-                details=details or {},
-                cookie=cookie,
-                identities=identities,
-                on_done=done,
-            )
-            self.active_polkit[cookie] = dialog
-            return
+                prev = self.active_polkit.get(cookie)
+                if prev is not None:
+                    prev.cancel(remote=True)
 
-        if method == "CancelAuthentication":
-            (cookie,) = params.unpack()
-            dialog = self.active_polkit.get(cookie)
-            if dialog is not None:
-                dialog.cancel(remote=True)
-            invocation.return_value(None)
-            return
+                dialog_ref: list[PolkitAuthDialog | None] = [None]
 
-        invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
+                def done(ok: bool, cancelled: bool, _remote: bool, error: str):
+                    cur = dialog_ref[0]
+                    if cur is not None and self.active_polkit.get(cookie) is cur:
+                        del self.active_polkit[cookie]
+                    if ok:
+                        invocation.return_value(None)
+                    elif cancelled:
+                        invocation.return_dbus_error("org.freedesktop.PolicyKit1.Error.Cancelled",
+                                                     "Authentication cancelled by user")
+                    else:
+                        invocation.return_dbus_error("org.freedesktop.PolicyKit1.Error.Failed",
+                                                     error or "Authentication failed")
+
+                dialog = PolkitAuthDialog(
+                    action_id=action_id,
+                    message=message,
+                    details=details or {},
+                    cookie=cookie,
+                    identities=identities,
+                    on_done=done,
+                )
+                dialog_ref[0] = dialog
+                if not dialog._finished:
+                    self.active_polkit[cookie] = dialog
+                return
+
+            if method == "CancelAuthentication":
+                (cookie,) = params.unpack()
+                dialog = self.active_polkit.get(cookie)
+                if dialog is not None:
+                    dialog.cancel(remote=True)
+                invocation.return_value(None)
+                return
+
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
+        except Exception as err:
+            print(f"Polkit D-Bus handler error ({method}): {err}", file=sys.stderr, flush=True)
+            invocation.return_dbus_error("org.freedesktop.PolicyKit1.Error.Failed", str(err) or "Internal agent error")
 
     def _bluez_device_info(self, device_path: str) -> tuple[str, str]:
         try:
@@ -781,90 +941,108 @@ class NativeSystemAgent:
         except Exception:
             return device_path.rsplit("/", 1)[-1], ""
 
-    def _on_bluez_call(self, _conn, _sender, _path, _iface, method, params, invocation):
-        if method == "Release":
-            invocation.return_value(None)
-            return
-        if method == "Cancel":
+    def _on_bluez_call(self, _conn, sender, _path, _iface, method, params, invocation):
+        try:
+            if not self._verify_sender(sender, "org.bluez", "_bluez_owner"):
+                invocation.return_dbus_error(
+                    "org.freedesktop.DBus.Error.AccessDenied",
+                    "Caller is not org.bluez",
+                )
+                return
+
+            if method == "Release":
+                invocation.return_value(None)
+                return
+            if method == "Cancel":
+                if self.active_bluez is not None:
+                    self.active_bluez.reject()
+                invocation.return_value(None)
+                return
+            if method in ("DisplayPasskey", "DisplayPinCode"):
+                args = params.unpack()
+                name, _addr = self._bluez_device_info(args[0])
+                code = format_passkey(args[1]) if method == "DisplayPasskey" else str(args[1])
+                self._queue_pairing_notification(name, code)
+                invocation.return_value(None)
+                return
+
             if self.active_bluez is not None:
                 self.active_bluez.reject()
-            invocation.return_value(None)
-            return
-        if method in ("DisplayPasskey", "DisplayPinCode"):
+
             args = params.unpack()
-            name, _addr = self._bluez_device_info(args[0])
-            code = format_passkey(args[1]) if method == "DisplayPasskey" else str(args[1])
-            def _notify_passkey(_name=name, _code=code):
-                try:
-                    import subprocess
-                    subprocess.run(
-                        ["notify-send", "-a", "Selandia Bluetooth",
-                         tr("Bluetooth Pairing Code", "蓝牙配对码"),
-                         f"{_name}: {_code}"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        timeout=5, check=False,
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    pass
-            threading.Thread(target=_notify_passkey, daemon=True).start()
-            invocation.return_value(None)
-            return
+            name, addr = self._bluez_device_info(args[0])
+            dialog_ref: list[BluezPromptDialog | None] = [None]
 
-        if self.active_bluez is not None:
-            self.active_bluez.reject()
+            def _clear_active() -> None:
+                if dialog_ref[0] is not None and self.active_bluez is dialog_ref[0]:
+                    self.active_bluez = None
 
-        args = params.unpack()
-        name, addr = self._bluez_device_info(args[0])
+            if method == "RequestConfirmation":
+                code = format_passkey(args[1])
+                def done(ok, _val):
+                    _clear_active()
+                    if ok:
+                        invocation.return_value(None)
+                    else:
+                        invocation.return_dbus_error("org.bluez.Error.Rejected", "Pairing rejected")
+                dlg = BluezPromptDialog(mode="confirm", device_name=name, device_addr=addr,
+                                        passkey_text=code, on_result=done)
+                dialog_ref[0] = dlg
+                if not dlg._done:
+                    self.active_bluez = dlg
+                return
 
-        if method == "RequestConfirmation":
-            code = format_passkey(args[1])
-            def done(ok, _val):
-                self.active_bluez = None
-                if ok:
-                    invocation.return_value(None)
-                else:
-                    invocation.return_dbus_error("org.bluez.Error.Rejected", "Pairing rejected")
-            self.active_bluez = BluezPromptDialog(mode="confirm", device_name=name, device_addr=addr,
-                                                  passkey_text=code, on_result=done)
-            return
+            if method == "RequestPinCode":
+                def done(ok, val):
+                    _clear_active()
+                    if ok and 1 <= len(val.encode("utf-8")) <= 16:
+                        invocation.return_value(GLib.Variant("(s)", (val,)))
+                    else:
+                        invocation.return_dbus_error("org.bluez.Error.Rejected", "PIN entry cancelled")
+                dlg = BluezPromptDialog(mode="pin", device_name=name, device_addr=addr, on_result=done)
+                dialog_ref[0] = dlg
+                if not dlg._done:
+                    self.active_bluez = dlg
+                return
 
-        if method == "RequestPinCode":
-            def done(ok, val):
-                self.active_bluez = None
-                if ok and val:
-                    invocation.return_value(GLib.Variant("(s)", (val,)))
-                else:
-                    invocation.return_dbus_error("org.bluez.Error.Rejected", "PIN entry cancelled")
-            self.active_bluez = BluezPromptDialog(mode="pin", device_name=name, device_addr=addr, on_result=done)
-            return
+            if method == "RequestPasskey":
+                def done(ok, val):
+                    _clear_active()
+                    if ok and _PASSKEY_RE.fullmatch(val):
+                        invocation.return_value(GLib.Variant("(u)", (int(val),)))
+                    else:
+                        invocation.return_dbus_error("org.bluez.Error.Rejected", "Passkey entry cancelled")
+                dlg = BluezPromptDialog(mode="passkey", device_name=name, device_addr=addr, on_result=done)
+                dialog_ref[0] = dlg
+                if not dlg._done:
+                    self.active_bluez = dlg
+                return
 
-        if method == "RequestPasskey":
-            def done(ok, val):
-                self.active_bluez = None
-                if ok and val.isdigit():
-                    invocation.return_value(GLib.Variant("(u)", (int(val),)))
-                else:
-                    invocation.return_dbus_error("org.bluez.Error.Rejected", "Passkey entry cancelled")
-            self.active_bluez = BluezPromptDialog(mode="passkey", device_name=name, device_addr=addr, on_result=done)
-            return
+            if method in ("RequestAuthorization", "AuthorizeService"):
+                service_uuid = str(args[1]) if method == "AuthorizeService" and len(args) > 1 else ""
+                def done(ok, _val):
+                    _clear_active()
+                    if ok:
+                        invocation.return_value(None)
+                    else:
+                        invocation.return_dbus_error("org.bluez.Error.Rejected", "Authorization denied")
+                dlg = BluezPromptDialog(mode="authorize", device_name=name, device_addr=addr,
+                                        service_uuid=service_uuid, on_result=done)
+                dialog_ref[0] = dlg
+                if not dlg._done:
+                    self.active_bluez = dlg
+                return
 
-        if method in ("RequestAuthorization", "AuthorizeService"):
-            def done(ok, _val):
-                self.active_bluez = None
-                if ok:
-                    invocation.return_value(None)
-                else:
-                    invocation.return_dbus_error("org.bluez.Error.Rejected", "Authorization denied")
-            self.active_bluez = BluezPromptDialog(mode="authorize", device_name=name, device_addr=addr, on_result=done)
-            return
-
-        invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
+        except Exception as err:
+            print(f"BlueZ D-Bus handler error ({method}): {err}", file=sys.stderr, flush=True)
+            invocation.return_dbus_error("org.bluez.Error.Rejected", str(err) or "Internal agent error")
 
     def stop(self):
         if self._name_watch_id:
             try:
                 self.bus.signal_unsubscribe(self._name_watch_id)
-            except Exception:
+            except GLib.Error:
                 pass
             self._name_watch_id = 0
         for dialog in list(self.active_polkit.values()):
@@ -884,7 +1062,7 @@ class NativeSystemAgent:
                     3000,
                     None,
                 )
-            except Exception:
+            except GLib.Error:
                 pass
             self.polkit_registered = False
         if self.polkit_reg_id:
@@ -903,7 +1081,7 @@ class NativeSystemAgent:
                     2000,
                     None,
                 )
-            except Exception:
+            except GLib.Error:
                 pass
             self.bluez_registered = False
         if self.bluez_reg_id:
@@ -943,6 +1121,7 @@ def run_preview():
 
 
 def main(argv=None) -> int:
+    _harden_process_memory()
     args = sys.argv[1:] if argv is None else argv
     if args == ["--preview"]:
         return run_preview()

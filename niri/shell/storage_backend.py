@@ -9,9 +9,19 @@ import shutil
 import subprocess
 
 from i18n import tr
+import io_utils
 
-ENV = dict(os.environ, LC_ALL="C")
 _DEV_PATH_RE = re.compile(r"^/dev/(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,63}){0,2}$")
+_MOUNT_OCTAL_RE = re.compile(r"\\([0-7]{3})")
+_ENABLED_STATES = frozenset({"enabled", "enabled-runtime", "static"})
+
+
+def _env() -> dict[str, str]:
+    return io_utils.c_utf8_env()
+
+
+def _decode_mount_field(raw: str) -> str:
+    return _MOUNT_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), raw)
 
 
 def _validate_dev_path(dev_path: str) -> str:
@@ -29,7 +39,7 @@ def _capture(argv: list[str], *, timeout: int = 8) -> str | None:
     if not shutil.which(argv[0]):
         return None
     try:
-        res = subprocess.run(argv, capture_output=True, text=True, env=ENV, timeout=timeout)
+        res = subprocess.run(argv, capture_output=True, text=True, env=_env(), timeout=timeout)
         return res.stdout if res.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         return None
@@ -41,11 +51,30 @@ def _systemctl_state(action: str, unit: str) -> str:
     try:
         res = subprocess.run(
             ["systemctl", action, unit],
-            capture_output=True, text=True, env=ENV, timeout=4,
+            capture_output=True, text=True, env=_env(), timeout=4,
         )
         return (res.stdout or "").strip().lower()
     except (OSError, subprocess.SubprocessError):
         return ""
+
+
+_DEFAULT_SYSTEMCTL_STATE = _systemctl_state
+
+
+def _batch_unit_states(units: tuple[str, ...]) -> dict[str, dict[str, str]]:
+    if not units or not shutil.which("systemctl"):
+        return {}
+    try:
+        res = subprocess.run(
+            ["systemctl", "show", "-p", "Id,ActiveState,UnitFileState", "--", *units],
+            capture_output=True, text=True, env=_env(), timeout=4,
+        )
+        if res.returncode != 0:
+            return {}
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    import live_probe
+    return live_probe.parse_systemctl_show(res.stdout)
 
 
 def _extract_mountpoints(node: dict) -> list[str]:
@@ -132,7 +161,10 @@ def mount_partition(dev_path: str) -> str:
     clean_dev = _validate_dev_path(dev_path)
     if not shutil.which("udisksctl"):
         raise RuntimeError(tr("udisksctl is not installed", "未安装 udisksctl"))
-    res = subprocess.run(["udisksctl", "mount", "-b", clean_dev], capture_output=True, text=True, env=ENV, timeout=15)
+    try:
+        res = subprocess.run(["udisksctl", "mount", "-b", clean_dev], capture_output=True, text=True, env=_env(), timeout=15)
+    except (OSError, subprocess.SubprocessError) as err:
+        raise RuntimeError(str(err)) from err
     if res.returncode != 0:
         raise RuntimeError((res.stderr or res.stdout).strip() or tr("Mount failed", "挂载失败"))
     return res.stdout.strip()
@@ -142,11 +174,20 @@ def unmount_partition(dev_path: str, *, power_off: bool = False) -> str:
     clean_dev = _validate_dev_path(dev_path)
     if not shutil.which("udisksctl"):
         raise RuntimeError(tr("udisksctl is not installed", "未安装 udisksctl"))
-    res = subprocess.run(["udisksctl", "unmount", "-b", clean_dev], capture_output=True, text=True, env=ENV, timeout=15)
+    try:
+        res = subprocess.run(["udisksctl", "unmount", "-b", clean_dev], capture_output=True, text=True, env=_env(), timeout=15)
+    except (OSError, subprocess.SubprocessError) as err:
+        raise RuntimeError(str(err)) from err
     if res.returncode != 0:
         raise RuntimeError((res.stderr or res.stdout).strip() or tr("Unmount failed", "卸载失败"))
     if power_off:
-        subprocess.run(["udisksctl", "power-off", "-b", clean_dev], capture_output=True, text=True, env=ENV, timeout=10)
+        try:
+            po = subprocess.run(["udisksctl", "power-off", "-b", clean_dev], capture_output=True, text=True, env=_env(), timeout=10)
+        except (OSError, subprocess.SubprocessError) as err:
+            raise RuntimeError(tr("Unmounted, but power-off failed: ", "已卸载，但安全断电失败：") + str(err)) from err
+        if po.returncode != 0:
+            detail = (po.stderr or po.stdout).strip()
+            raise RuntimeError(tr("Unmounted, but power-off failed: ", "已卸载，但安全断电失败：") + (detail or "exit " + str(po.returncode)))
     return res.stdout.strip()
 
 
@@ -158,6 +199,9 @@ def read_usb_devices() -> list[dict]:
     items = []
     seen = set()
     for entry in sorted(root.iterdir()):
+        # Skip interface sub-entries (e.g. 1-2:1.0) while preserving distinct identical devices (e.g. 1-2 vs 1-3).
+        if ":" in entry.name:
+            continue
         prod_file = entry / "product"
         if not prod_file.is_file():
             continue
@@ -170,11 +214,11 @@ def read_usb_devices() -> list[dict]:
             continue
         if not product or "root hub" in product.lower():
             continue
-        key = (vid, pid, product)
+        key = entry.name
         if key in seen:
             continue
         seen.add(key)
-        items.append({"name": product, "vendor": vendor, "id": f"{vid}:{pid}" if vid and pid else ""})
+        items.append({"name": product, "vendor": vendor, "id": f"{vid}:{pid}" if vid and pid else "", "bus_id": entry.name})
     return items[:24]
 
 
@@ -198,7 +242,7 @@ def read_pci_summary() -> list[dict]:
     return devices[:16]
 
 
-def read_trim_state(*, mounts_path: Path | None = None) -> dict:
+def read_trim_state(*, mounts_path: Path | None = None, _unit_states: dict[str, dict[str, str]] | None = None) -> dict:
     """Inspect ``/proc/mounts`` for Btrfs ``discard=async`` alongside ``fstrim.timer`` status."""
     target = Path(mounts_path) if mounts_path is not None else Path("/proc/mounts")
     async_mounts: list[str] = []
@@ -208,14 +252,19 @@ def read_trim_state(*, mounts_path: Path | None = None) -> dict:
             parts = line.split()
             if len(parts) < 4:
                 continue
-            dev, mp, fstype, opts = parts[:4]
+            dev, mp, fstype, opts = _decode_mount_field(parts[0]), _decode_mount_field(parts[1]), parts[2], parts[3]
             if fstype == "btrfs" and "discard=async" in opts.split(","):
                 async_mounts.append(mp)
                 async_devices.add(dev)
     except OSError:
         pass
-    fstrim_active = _systemctl_state("is-active", "fstrim.timer") == "active"
-    fstrim_enabled = _systemctl_state("is-enabled", "fstrim.timer") == "enabled"
+    if _systemctl_state is _DEFAULT_SYSTEMCTL_STATE:
+        info = (_unit_states if _unit_states is not None else _batch_unit_states(("fstrim.timer",))).get("fstrim.timer") or {}
+        fstrim_active = info.get("ActiveState", "").lower() == "active"
+        fstrim_enabled = info.get("UnitFileState", "").lower() in _ENABLED_STATES
+    else:
+        fstrim_active = _systemctl_state("is-active", "fstrim.timer") == "active"
+        fstrim_enabled = _systemctl_state("is-enabled", "fstrim.timer") in _ENABLED_STATES
     return {
         "btrfs_discard_async": bool(async_mounts),
         "btrfs_async_mounts": async_mounts,
@@ -225,7 +274,7 @@ def read_trim_state(*, mounts_path: Path | None = None) -> dict:
     }
 
 
-def read_printers() -> dict:
+def read_printers(*, _unit_states: dict[str, dict[str, str]] | None = None) -> dict:
     cups_installed = bool(shutil.which("lpstat") or shutil.which("cupsd"))
     if not cups_installed:
         return {
@@ -238,8 +287,13 @@ def read_printers() -> dict:
     socket_active = False
     service_active = False
     if shutil.which("systemctl"):
-        socket_active = _systemctl_state("is-active", "cups.socket") == "active"
-        service_active = _systemctl_state("is-active", "cups.service") == "active"
+        if _systemctl_state is _DEFAULT_SYSTEMCTL_STATE:
+            table = _unit_states if _unit_states is not None else _batch_unit_states(("cups.socket", "cups.service"))
+            socket_active = (table.get("cups.socket") or {}).get("ActiveState", "").lower() == "active"
+            service_active = (table.get("cups.service") or {}).get("ActiveState", "").lower() == "active"
+        else:
+            socket_active = _systemctl_state("is-active", "cups.socket") == "active"
+            service_active = _systemctl_state("is-active", "cups.service") == "active"
         running = socket_active or service_active
         if not running:
             return {
@@ -268,11 +322,16 @@ def read_printers() -> dict:
 
 
 def read_state() -> dict:
+    unit_states = (
+        _batch_unit_states(("fstrim.timer", "cups.socket", "cups.service"))
+        if _systemctl_state is _DEFAULT_SYSTEMCTL_STATE
+        else None
+    )
     return {
         "disks": read_disks(),
         "usb": read_usb_devices(),
         "pci": read_pci_summary(),
-        "printers": read_printers(),
-        "trim": read_trim_state(),
+        "printers": read_printers(_unit_states=unit_states),
+        "trim": read_trim_state(_unit_states=unit_states),
         "udisks_available": bool(shutil.which("udisksctl")),
     }

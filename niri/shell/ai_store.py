@@ -1,16 +1,16 @@
 """Private, atomic AI profiles and conversations; credentials stay in the environment."""
 from contextlib import contextmanager
 from copy import deepcopy
-import fcntl
 import json
 import os
 from pathlib import Path
-import tempfile
 import uuid
 
 import ai_backend
+import io_utils
 
 MAX_BYTES = 8 * 1024 * 1024
+MAX_MESSAGE_CHARS = 262144
 TEMPLATES = (
     ("ollama", "Ollama", "ollama", "http://localhost:11434", ""),
     ("relay", "Relay / 中转站", "openai-compatible", "https://example.invalid/v1", "RELAY_API_KEY"),
@@ -40,7 +40,12 @@ def defaults(legacy=None):
 
 
 def _string(value, limit=100):
-    if not isinstance(value, str) or not value.strip() or len(value) > limit or any(ord(char) < 32 for char in value):
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value) > limit
+        or any(ord(char) < 32 or ord(char) == 127 for char in value)
+    ):
         raise ValueError("Invalid AI profile or conversation name / AI 配置或对话名称无效")
     return value
 
@@ -81,7 +86,7 @@ def validate(value):
         if not isinstance(messages, list) or len(messages) > 2000:
             raise ValueError("Conversation is too long / 对话过长，请新建对话")
         for message in messages:
-            if not isinstance(message, dict) or set(message) != {"role", "content"} or message["role"] not in ("user", "assistant", "system") or not isinstance(message["content"], str) or len(message["content"]) > 65536:
+            if not isinstance(message, dict) or set(message) != {"role", "content"} or message["role"] not in ("user", "assistant", "system") or not isinstance(message["content"], str) or len(message["content"]) > MAX_MESSAGE_CHARS:
                 raise ValueError("Invalid conversation message / 对话消息无效")
     if result["active_profile"] not in ids or not isinstance(result["active_chats"], dict):
         raise ValueError("Invalid active AI profile / 当前 AI 配置无效")
@@ -106,9 +111,7 @@ def load():
 @contextmanager
 def _lock():
     target = path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with target.with_suffix(".lock").open("a") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
+    with io_utils.file_lock(target.with_suffix(".lock"), mode=0o600):
         yield
 
 
@@ -120,21 +123,12 @@ def _write(value):
     target = path()
     if target.is_symlink():
         raise ValueError("AI workspace must not be a symlink / AI 工作区不能是软链接")
-    descriptor, name = tempfile.mkstemp(prefix=".ai-workspace-", dir=target.parent)
+    staged = io_utils.stage_bytes(target, data, mode=0o600)
     try:
-        with os.fdopen(descriptor, "wb") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(name, target)
-        directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        os.replace(staged, target)
+        io_utils.fsync_directory(target.parent)
     finally:
-        Path(name).unlink(missing_ok=True)
+        Path(staged).unlink(missing_ok=True)
     return value
 
 
@@ -147,7 +141,10 @@ def update(operation):
 
 def profile(value, identifier=None):
     identifier = identifier or value["active_profile"]
-    return next(p for p in value["profiles"] if p["id"] == identifier)
+    found = next((p for p in value["profiles"] if p["id"] == identifier), None)
+    if found is None:
+        raise ValueError(f"Unknown AI profile / 未知 AI 配置: {identifier}")
+    return found
 
 
 def current_chat(value):
@@ -163,6 +160,8 @@ def select_profile(identifier):
 
 
 def save_profile(identifier, name, settings):
+    if not isinstance(name, str):
+        raise ValueError("Invalid AI profile or conversation name / AI 配置或对话名称无效")
     settings, name = _settings(settings), _string(name.strip())
     def operation(value):
         selected = profile(value, identifier)
@@ -188,7 +187,12 @@ def new_chat():
 
 def select_chat(identifier):
     def operation(value):
-        selected = next(c for c in value["conversations"] if c["id"] == identifier and c["profile_id"] == value["active_profile"])
+        selected = next(
+            (c for c in value["conversations"] if c["id"] == identifier and c["profile_id"] == value["active_profile"]),
+            None,
+        )
+        if selected is None:
+            raise ValueError("Conversation not found / 未找到对应对话")
         value["active_chats"][value["active_profile"]] = selected["id"]
     return update(operation)
 
@@ -203,15 +207,21 @@ def delete_chat():
 
 
 def append_turn(profile_id, chat_id, settings, before, prompt, answer):
+    if not isinstance(prompt, str) or not isinstance(answer, str):
+        raise ValueError("Invalid conversation message / 对话消息无效")
+    norm_settings = _settings(settings)
+    sanitized_title_src = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in prompt)
+    title = " ".join(sanitized_title_src.split())[:80] or "Conversation"
+
     def operation(value):
         selected = next((c for c in value["conversations"] if c["id"] == chat_id and c["profile_id"] == profile_id), None)
         if selected is None:
             if chat_id or before:
                 raise ValueError("Conversation changed while waiting / 等待期间对话已变化")
-            selected = {"id": uuid.uuid4().hex, "profile_id": profile_id, "settings": _settings(settings),
-                        "title": " ".join(prompt.split())[:80] or "Conversation", "messages": []}
+            selected = {"id": uuid.uuid4().hex, "profile_id": profile_id, "settings": dict(norm_settings),
+                        "title": title, "messages": []}
             value["conversations"].append(selected)
-        if selected["messages"] != before or selected["settings"] != settings:
+        if selected["messages"] != before or selected["settings"] != norm_settings:
             raise ValueError("Conversation changed while waiting / 等待期间对话已变化")
         selected["messages"].extend(({"role": "user", "content": prompt}, {"role": "assistant", "content": answer}))
         value["active_chats"][profile_id] = selected["id"]

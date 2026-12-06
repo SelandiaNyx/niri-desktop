@@ -1,12 +1,13 @@
 """Undo records for autostart entries and persistent component masks we change."""
-from contextlib import contextmanager
 import base64
-import fcntl
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import stat
 import tempfile
+
+import io_utils
 
 UNITS = {"selandia-niri@" + component + ".service" for component in
          ("clipboard-text", "clipboard-image", "notifications", "waybar")} | {"swaync.service"}
@@ -15,7 +16,7 @@ JOURNAL = "session-settings-backup.json"
 
 
 def journal_path():
-    return Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "selandia-niri" / JOURNAL
+    return io_utils.xdg_state_home() / "selandia-niri" / JOURNAL
 
 
 def managed_relative(relative):
@@ -131,9 +132,7 @@ def save(path, data):
 @contextmanager
 def record_changes(home, desired, *, state_path=None):
     home, path = Path(home).absolute(), Path(state_path or journal_path())
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with io_utils.file_lock(path.with_suffix(".lock")):
         data = load(home, path)
         for relative, value in desired.items():
             if not managed_relative(relative):
@@ -176,11 +175,13 @@ def restoration_plan(home, state_path=None):
 
 def restore(home, state_path=None):
     home, path = Path(home).absolute(), Path(state_path or journal_path())
-    data, restored, preserved = restoration_plan(home, path)
-    for relative in restored:
-        record = data["files"][relative]
-        if read_value(home / relative) != record["before"]:
-            write_value(home / relative, record["before"])
-        del data["files"][relative]
-        save(path, data)
+    with io_utils.file_lock(path.with_suffix(".lock")):
+        data, restored, preserved = restoration_plan(home, path)
+        for relative in restored:
+            record = data["files"][relative]
+            target = checked_path(home, relative)
+            if read_value(target) != record["before"]:
+                write_value(target, record["before"])
+            del data["files"][relative]
+            save(path, data)
     return {"restored": restored, "preserved": preserved}

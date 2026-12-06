@@ -40,32 +40,32 @@ class ReadPool:
 
     def _run(self):
         with self._condition:
-            while True:
-                if not self._queue:
-                    if self._closed:
-                        self._workers -= 1
-                        self._condition.notify_all()
-                        return
-                    self._condition.wait_for(lambda: self._queue or self._closed,
-                                             timeout=self.idle_seconds)
+            try:
+                while True:
                     if not self._queue:
-                        self._workers -= 1
+                        if self._closed:
+                            return
+                        self._condition.wait_for(lambda: self._queue or self._closed,
+                                                 timeout=self.idle_seconds)
+                        if not self._queue:
+                            return
+                    task, valid = self._queue.popleft()
+                    self._active += 1
+                    self._condition.release()
+                    try:
+                        if valid():
+                            task()
+                    except Exception:
+                        # Panel.work translates task failures into main-thread
+                        # callbacks. A faulty client must not permanently lose a slot.
+                        pass
+                    finally:
+                        self._condition.acquire()
+                        self._active -= 1
                         self._condition.notify_all()
-                        return
-                task, valid = self._queue.popleft()
-                self._active += 1
-                self._condition.release()
-                try:
-                    if valid():
-                        task()
-                except Exception:
-                    # Panel.work translates task failures into main-thread
-                    # callbacks. A faulty client must not permanently lose a slot.
-                    pass
-                finally:
-                    self._condition.acquire()
-                    self._active -= 1
-                    self._condition.notify_all()
+            finally:
+                self._workers -= 1
+                self._condition.notify_all()
 
     def close(self):
         """Discard queued reads; already running reads may complete normally."""

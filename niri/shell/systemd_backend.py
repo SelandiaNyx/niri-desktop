@@ -2,32 +2,40 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 
 from i18n import tr
+import io_utils
 import polkit_helper
-
-ENV = dict(os.environ, LC_ALL="C")
 
 
 def _systemctl(scope: str, args: list[str], *, timeout: int = 10) -> subprocess.CompletedProcess:
     if not shutil.which("systemctl"):
         raise RuntimeError(tr("systemctl is unavailable", "systemctl 不可用"))
     prefix = ["systemctl", "--user"] if scope == "user" else ["systemctl"]
-    return subprocess.run([*prefix, *args], capture_output=True, text=True, env=ENV, timeout=timeout)
+    try:
+        return subprocess.run([*prefix, *args], capture_output=True, text=True, env=io_utils.c_utf8_env(), timeout=timeout)
+    except subprocess.TimeoutExpired as err:
+        raise RuntimeError(tr("systemctl timed out", "systemctl 执行超时")) from err
+    except (OSError, subprocess.SubprocessError) as err:
+        raise RuntimeError(str(err)) from err
 
 
 def list_units(scope: str = "user", *, query: str = "", state_filter: str = "all", limit: int = 80) -> list[dict]:
-    """List systemd .service units for ``user`` or ``system`` scope."""
+    """List systemd .service units (including unloaded unit files) for ``user`` or ``system`` scope."""
     if scope not in ("user", "system"):
         raise ValueError("scope must be user or system")
     res = _systemctl(scope, ["list-units", "--type=service", "--all", "--output=json", "--no-pager"])
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()[:200]
+        raise RuntimeError(detail or tr("Failed to query systemd units", "无法查询 systemd 服务列表"))
     units_raw = []
-    if res.returncode == 0 and res.stdout.strip():
+    if res.stdout.strip():
         try:
-            units_raw = json.loads(res.stdout)
+            parsed = json.loads(res.stdout)
+            if isinstance(parsed, list):
+                units_raw = parsed
         except ValueError:
             units_raw = []
 
@@ -45,10 +53,12 @@ def list_units(scope: str = "user", *, query: str = "", state_filter: str = "all
 
     needle = query.strip().casefold() if isinstance(query, str) else ""
     items = []
+    seen_units: set[str] = set()
     for entry in units_raw:
         unit = str(entry.get("unit") or "")
         if not unit:
             continue
+        seen_units.add(unit)
         active = str(entry.get("active") or "unknown")
         sub = str(entry.get("sub") or "")
         desc = str(entry.get("description") or "")
@@ -65,6 +75,18 @@ def list_units(scope: str = "user", *, query: str = "", state_filter: str = "all
             "unit": unit, "scope": scope, "active": active, "sub": sub,
             "enabled": enabled, "description": desc,
         })
+
+    # Merge unloaded non-template service unit files so stopped/disabled services stay discoverable.
+    if state_filter in ("all", "inactive"):
+        for unit, enabled in file_states.items():
+            if unit in seen_units or "@." in unit:
+                continue
+            if needle and needle not in unit.casefold():
+                continue
+            items.append({
+                "unit": unit, "scope": scope, "active": "inactive", "sub": "dead",
+                "enabled": enabled, "description": "",
+            })
 
     items.sort(key=lambda x: (0 if x["active"] == "failed" else (1 if x["active"] == "active" else 2), x["unit"].casefold()))
     return items[:limit]

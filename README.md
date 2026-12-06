@@ -3,10 +3,10 @@
 2026-12-02：核心架构与跨生态主题更新：
 - **统一跨生态动态主题（18 套深浅配色）**：内置 18 套深浅配色（4 套初音主题皮肤 + 14 套精选深浅调色板，默认深色模式、`10/6/4 px` 紧凑圆角与 WCAG AAA ≥ 7:1 文字对比度），同步应用于 Niri、控制中心、Eww 顶栏与顶部居中可扩展状态岛、Anyrun、SwayNC、SwayLock，以及 **Alacritty、Fish、Bash、btop、cava、Fcitx5+Rime、GTK 3/4、Qt 6/KDE、mpv**。
 - **按需依赖感知与就地安装提示**：控制中心自动检测系统已装软件包，已安装功能纯净展示，仅在缺少对应软件包的功能模块内就地显示缺失提示与一键安装按钮。
-- **内置系统与 Niri 配置文件管理（25 个设置页）**：分类管理 17 份模块化 Niri KDL、7 份桌面组件配置及 11 份 Arch 底层 `/etc` 系统配置，内置保存前真实语法校验（`niri validate` / JSON / INI）、自动时间戳备份、一键撤销、实时热重载与 Polkit 白名单提权安全写入。
-- **动态顺序工作区与依赖精简**：工作区交由 Niri 原生顺序编号（`1, 2, 3…`）；默认包含 `fcitx5-rime` 输入法，不再依赖已移除的 `fuzzel`、`polkit-kde-agent`、`blueman`、`network-manager-applet`、`pavucontrol`；配套可审计优化脚本 `./tools/system_optimize.sh`（支持 `--dry-run` / `--cleanup` / `--install` / `--all`）。
+- **内置系统与 Niri 配置文件管理（25 个设置页）**：分类管理 17 份模块化 Niri KDL、9 份桌面组件配置（含 XDG Portal 路由）及 11 份 Arch 底层 `/etc` 系统配置，内置保存前真实语法校验（`niri validate` / JSON / INI）、自动时间戳备份、一键撤销、实时热重载与 Polkit 白名单提权安全写入。
+- **动态顺序工作区与依赖精简**：工作区交由 Niri 原生顺序编号（`1, 2, 3…`）；默认包含 `fcitx5-rime` 输入法，原生 D-Bus/systemd 全面替代旧第三方 CLI 与托盘工具，不再依赖已移除的 `fuzzel`、`polkit-kde-agent`、`blueman`、`network-manager-applet`、`pavucontrol`、`playerctl`、`bluez-utils`、`brightnessctl`、`xdg-desktop-portal-gnome`、`nautilus`；配套可审计优化脚本 `./tools/system_optimize.sh`（支持 `--dry-run` / `--cleanup` / `--install` / `--all`）。
 - **全栈控制中心（8 大分组 25 个设置页、75 项真实后端能力）**：全部控制能力均已接入真实底层后端（`wired=True`）。
-- **动态性能调度**：`eco / balanced / performance / gaming` 四档实时联动 `power-profiles-daemon`、Niri 动态 VRR、PipeWire 音频量子与 SwayNC 自动勿扰，内置 `DynamicModeController` 支持前景游戏/工作负载自动切换（2s 进入 / 4s 退出防抖）并与 GameMode 联动。
+- **动态性能调度**：`eco / balanced / performance / gaming` 四档实时联动 `power-profiles-daemon`、Niri 动态 VRR、PipeWire 音频量子与 SwayNC 自动勿扰，内置 `DynamicModeController` 支持**按运行中已选应用筛选器**自动切至指定性能档位（监听全部打开窗口，切窗不来回抖动，2s 进入 / 4s 退出防抖），支持游戏与非游戏软件分别指定策略并与 GameMode 联动。
 - **模块化配置与样式架构**：Niri 配置拆分为 `conf/00-environment.kdl`、`01-startup.kdl`、`layout.kdl`、`animations.kdl`、`layer-rules.kdl`、`workspaces.kdl`、`windows.kdl`、`window-rules-games.kdl` 与 `conf/binds/{apps,windows,workspaces,media-system}.kdl`；主题模块拆分为 `theme_palettes.py` + `theme_renderers.py` + `appearance.py` + `application_theme.py` + `fcitx5_theme.py` + `terminal_theme.py` + `mpv_theme.py`；控制中心样式拆分为 `shell/css/{shell,navigation,cockpit,components,overlays,motion}.css`。
 - **7 层只读系统体检与事务式恢复默认**：内置只读 7 层健康检查（`system_audit.py`）与事务式「一键恢复默认配置」（`factory_defaults.py`），重置前自动生成可逆快照，提交前强制 `niri validate` 门禁，验证失败自动回滚，并默认保护 `display-settings.kdl` 与 `local.kdl`。
 - **零功能重复的推荐套件**：`software_deps.py` 强制每个推荐软件拥有唯一功能分类，提供基础套件、完整套件与可选推荐包（`scx-scheds`、`satty`、`btop`、`gpu-screen-recorder`、`tesseract-data-chi_sim`、`lsp-plugins-lv2`）。
@@ -80,7 +80,7 @@ Repair restores missing managed files while preserving the original backup. Unin
 
 修复会恢复缺失的托管文件，并保留原始备份。卸载也允许已安装目标缺失，仍会恢复其原配置。若本项目源文件被删除，安装/更新/修复前需先恢复项目目录。Python 正常时先检查源文件与配置冲突，再修改软件包；Python 缺失或运行依赖损坏时先补依赖，再检查。并发管理操作通过锁阻止。
 
-Managed destinations (**7** paths, respecting `XDG_CONFIG_HOME`) / 托管部署路径（共 **7** 处，支持 `XDG_CONFIG_HOME`）：
+Managed destinations (**9** paths, respecting `XDG_CONFIG_HOME`) / 托管部署路径（共 **9** 处，支持 `XDG_CONFIG_HOME`）：
 
 - `~/.config/niri`
 - `~/.config/systemd/user/niri.service.d/10-gpu-render-guard.conf`
@@ -88,7 +88,9 @@ Managed destinations (**7** paths, respecting `XDG_CONFIG_HOME`) / 托管部署�
 - `~/.config/systemd/user/selandia-niri@.service`
 - `~/.config/systemd/user/selandia-niri@wallpaper.service.d/10-audio-order.conf`
 - `~/.config/systemd/user/selandia-lock@.service`
+- `~/.config/systemd/user/swaync.service.d/10-selandia.conf`
 - `~/.config/xdg-desktop-portal/niri-portals.conf`
+- `~/.config/xdg-desktop-portal-wlr/config`
 
 ## Everyday controls · 日常操作
 
@@ -246,9 +248,9 @@ Theme application reloads notification CSS and restarts the managed Eww service.
 
 Eww 根据显示器宽度选择布局。外观应用先校验 CSS，再重载通知样式并重启托管 Eww 服务；主题写入与重载串行，不重启 Niri。可按 Super+Ctrl+R 恢复已停止或失败的桌面组件。
 
-**Brightness** uses `brightnessctl` for built-in Linux backlights and `ddcutil` for external monitors. Select the screen in **Overview → More controls** before moving its slider. Keyboard brightness keys follow Niri's focused output, with a built-in/sole-device fallback; ambiguous multiple-monitor selection asks you to use the selector. DDC reads are cached for 15 seconds and writes are verified. The P275MV PLUS on DP-6 was successfully queried at 100% through DDC/CI. Enable **DDC/CI** in your monitor's menu if unavailable; errors distinguish unsupported hardware, missing packages, the `i2c-dev` module and I²C access permissions. See [ddcutil permissions](https://www.ddcutil.com/i2c_permissions/) and [brightness value format](https://www.ddcutil.com/command_getvcp/).
+**Brightness** uses native `systemd-logind` D-Bus (`SetBrightness`) + sysfs for built-in Linux backlights (no `brightnessctl` needed) and `ddcutil` for external monitors. Select the screen in **Overview → More controls** before moving its slider. Keyboard brightness keys follow Niri's focused output, with a built-in/sole-device fallback; ambiguous multiple-monitor selection asks you to use the selector. DDC reads are cached for 15 seconds and writes are verified. The P275MV PLUS on DP-6 was successfully queried at 100% through DDC/CI. Enable **DDC/CI** in your monitor's menu if unavailable; errors distinguish unsupported hardware, missing packages, the `i2c-dev` module and I²C access permissions. See [ddcutil permissions](https://www.ddcutil.com/i2c_permissions/) and [brightness value format](https://www.ddcutil.com/command_getvcp/).
 
-**亮度**对内置 Linux 背光使用 `brightnessctl`，对外接屏幕使用 `ddcutil`。先在**总览 → 更多控制**中选择屏幕，再调整亮度。键盘亮度键跟随 Niri 当前聚焦屏幕，必要时回退至内置背光或唯一设备；多个屏幕无法明确匹配时，会提示使用选择器。DDC 读数缓存 15 秒，写入后验证。已通过 DDC/CI 成功读取 DP-6 上 P275MV PLUS 的当前亮度 100%。不可用时请先检查屏幕菜单中的 **DDC/CI**；面板会区分硬件不支持、软件缺失、`i2c-dev` 模块及 I²C 访问权限问题。相关权限和数据格式见上述 ddcutil 官方文档。
+**亮度**对内置 Linux 背光使用原生 `systemd-logind` D-Bus 与 sysfs（无需 `brightnessctl`），对外接屏幕使用 `ddcutil`。先在**总览 → 更多控制**中选择屏幕，再调整亮度。键盘亮度键跟随 Niri 当前聚焦屏幕，必要时回退至内置背光或唯一设备；多个屏幕无法明确匹配时，会提示使用选择器。DDC 读数缓存 15 秒，写入后验证。已通过 DDC/CI 成功读取 DP-6 上 P275MV PLUS 的当前亮度 100%。不可用时请先检查屏幕菜单中的 **DDC/CI**；面板会区分硬件不支持、软件缺失、`i2c-dev` 模块及 I²C 访问权限问题。相关权限和数据格式见上述 ddcutil 官方文档。
 
 Other controls follow hardware/services. Bluetooth needs BlueZ and a controller; Wi-Fi needs NetworkManager. Profiles need optional `power-profiles-daemon`. Unsupported controls are disabled or report an error. The installer does not replace your existing network/power service policy.
 

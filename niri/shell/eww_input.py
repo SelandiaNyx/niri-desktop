@@ -2,17 +2,20 @@
 import hashlib
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import tempfile
-from appearance import BASE
+import io_utils
+
+BASE = Path(__file__).resolve().parent.parent
 
 
 def clean_environment(environment=None):
     values=dict(os.environ if environment is None else environment)
     helper=values.pop('SELANDIA_EWW_INPUT_LIB',None)
     if helper:
-        preload=[item for item in values.get('LD_PRELOAD','').split(':') if item and item!=helper]
+        preload=[item for item in re.split(r'[:\s]+', values.get('LD_PRELOAD','')) if item and item!=helper]
         if preload:values['LD_PRELOAD']=':'.join(preload)
         else:values.pop('LD_PRELOAD',None)
     values.pop('SELANDIA_EWW_GEOMETRY',None)
@@ -20,11 +23,27 @@ def clean_environment(environment=None):
     return values
 
 
+def _prune_stale_libraries(cache: Path, keep: Path) -> None:
+    """Remove older compiled helper .so files so rustc upgrades do not bloat cache."""
+    try:
+        entries = list(cache.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if entry == keep or entry.suffix != '.so':
+            continue
+        try:
+            if entry.is_symlink() or entry.is_file():
+                entry.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def library():
     source=BASE/'eww/input_region.rs'
     version=subprocess.check_output(['rustc','--version'],text=True,timeout=8)
     identity=hashlib.sha256(source.read_bytes()+version.encode()+os.uname().machine.encode()).hexdigest()[:24]
-    cache=Path(os.environ.get('XDG_CACHE_HOME',str(Path.home()/'.cache')))/'selandia-niri/eww-input'
+    cache=io_utils.xdg_cache_home()/'selandia-niri/eww-input'
     cache.mkdir(mode=0o700,parents=True,exist_ok=True)
     info=cache.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode&0o022:
@@ -39,9 +58,10 @@ def library():
         return target
     with tempfile.TemporaryDirectory(prefix='build-',dir=cache) as temporary:
         built=Path(temporary)/'input.so'
-        result=subprocess.run(['rustc','--edition=2024','--crate-type','cdylib','-O',str(source),'-o',str(built),
+        result=subprocess.run(['rustc','--edition=2024','--crate-type','cdylib','-O','-C','panic=abort',str(source),'-o',str(built),
                                '-l','dl','-l','gtk-3','-l','gdk-3','-l','gtk-layer-shell','-l','cairo','-l','gobject-2.0','-l','glib-2.0'],
                               capture_output=True,text=True,timeout=90,env=clean_environment())
         if result.returncode:raise RuntimeError(result.stderr[-3000:])
         os.chmod(built,0o600);os.replace(built,target)
+    _prune_stale_libraries(cache, target)
     return target

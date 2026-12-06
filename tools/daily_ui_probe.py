@@ -261,7 +261,7 @@ class DailyUIInteractionTests(PanelInteractionTests):
             window.navigation.search.grab_focus()
             before = window.get_focus()
             window.select_control_tab(key, focus=False)
-            pump_until(lambda: self.ready(window, key), timeout=5)
+            pump_until(lambda k=key: self.ready(window, k), timeout=5)
             wait_gtk(.08)
             retained = before is not None and window.get_focus() == before
             body_focus = self.body_focus_is_preserved(window, key)

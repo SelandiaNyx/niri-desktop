@@ -413,8 +413,9 @@ class TerminalThemeTests(unittest.TestCase):
              patch.object(terminal_theme.shutil, "which", return_value="/usr/bin/fish"):
             warnings = terminal_theme._reload_live_terminals()
         self.assertEqual(warnings, [])
-        self.assertIn(["pkill", "-USR2", "-x", "cava"], calls)
-        self.assertIn(["pkill", "-USR2", "-x", "btop"], calls)
+        uid = str(os.getuid())
+        self.assertIn(["pkill", "-u", uid, "-USR2", "-x", "cava"], calls)
+        self.assertIn(["pkill", "-u", uid, "-USR2", "-x", "btop"], calls)
         self.assertTrue(any(c[:2] == ["fish", "-c"] and "__selandia_miku_theme_gen" in c[2] for c in calls))
 
     def test_cli_status_and_invalid_args(self):

@@ -7,7 +7,7 @@
 | 内容 | 默认位置 | 说明 |
 | --- | --- | --- |
 | 生效配置 | `~/.config/niri/config.kdl` | 指向项目的 `niri/config.kdl`；非默认 XDG 路径以部署记录为准 |
-| 安装及恢复记录 | `~/.local/state/selandia-niri/install.json` | 保留原配置及 7 处受管理部署路径（含 `niri.service.d/10-gpu-render-guard.conf` 与 `selandia-niri@wallpaper.service.d/10-audio-order.conf`）的记录 |
+| 安装及恢复记录 | `~/.local/state/selandia-niri/install.json` | 保留原配置及 9 处受管理部署路径（含 `niri.service.d/10-gpu-render-guard.conf`、`selandia-niri@wallpaper.service.d/10-audio-order.conf`、`swaync.service.d/10-selandia.conf` 与 `xdg-desktop-portal-wlr/config`）的记录 |
 | 用户偏好、主题恢复日志与聊天记录 | `~/.local/state/selandia-niri/` | 不导出；含 `application-theme.json`、`fcitx5-theme.json`、`terminal-theme.json`、`mpv-theme.json` 等可逆恢复记录；API 密钥只从指定环境变量读取 |
 | 临时壁纸进程记录 | `$XDG_RUNTIME_DIR/selandia-wallpaper-renderer.json` | 校验 PID、启动时间、父进程和进程组；过期记录无效 |
 | 验证证据与发布备份 | 项目 `.validation/` | 日期对应独立批次；删除前先确认不再需要回滚 |

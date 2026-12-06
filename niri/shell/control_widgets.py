@@ -14,7 +14,7 @@ import tempfile
 
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk, Pango
+from gi.repository import Gtk, Pango
 
 from i18n import tr
 

@@ -2,7 +2,7 @@
 # required aur anyrun | Rust launcher including anyrun-provider / Rust 启动器及 provider，必需
 # Required / 必需: bare names below are official Arch repository packages, installed by pacman.
 # Optional declarations / 可选声明: comments are excluded from the required pacman transaction.
-# Replaced by Niri / native Control Center (no longer required): fuzzel, polkit-kde-agent, blueman, network-manager-applet, pavucontrol.
+# Replaced by Niri / native Control Center (no longer required): fuzzel, polkit-kde-agent, blueman, network-manager-applet, pavucontrol, playerctl, bluez-utils, brightnessctl, xdg-desktop-portal-gnome, nautilus.
 alacritty
 rust
 # optional repo power-profiles-daemon | hardware CPU EPP & performance profiles / 硬件性能模式
@@ -19,7 +19,6 @@ rust
 # optional repo wl-clip-persist | persist Wayland clipboard after source app closes / 关闭源应用后保留剪贴板
 # optional repo udiskie | automatic external drive mounting daemon / 外接盘自动挂载守护
 # optional repo lsp-plugins-lv2 | EasyEffects 10-band EQ & audio DSP plugins / 音频均衡器插件
-# optional repo brightnessctl | laptop built-in panel backlight (unneeded on desktops with ddcutil) / 笔记本内屏背光
 # optional repo wlsunset | Wayland hardware Kelvin night light / 硬件护眼色温夜览
 # optional repo ffmpeg | video thumbnails / 视频首帧与缩略图
 # optional aur mpvpaper | video wallpaper playback / 视频壁纸播放
@@ -39,12 +38,11 @@ wl-clipboard
 cliphist
 libnotify
 ddcutil
-playerctl
 wireplumber
 pipewire
 pipewire-pulse
 pipewire-alsa
-xdg-desktop-portal-gnome
+xdg-desktop-portal-wlr
 xdg-desktop-portal-gtk
 polkit
 gnome-keyring
@@ -52,7 +50,6 @@ gcr-4
 udisks2
 networkmanager
 bluez
-bluez-utils
 fcitx5
 fcitx5-gtk
 fcitx5-qt

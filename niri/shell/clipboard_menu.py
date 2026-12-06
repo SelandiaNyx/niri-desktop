@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import array
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 import gi
@@ -44,6 +46,7 @@ from appearance import load_settings
 from control_widgets import icon, pack, prepare_icon_theme, style
 import domain_art
 from i18n import tr
+import io_utils
 
 _BINARY_IMAGE_RE = re.compile(r"^\[\[ binary data .+ (png|jpe?g|webp|bmp|gif|tiff|avif) .+ \]\]$", re.IGNORECASE)
 _URL_RE = re.compile(r"^https?://\S+", re.IGNORECASE)
@@ -144,15 +147,27 @@ window.glass-window.clipboard-window .clipboard-type-chip.img {
 
 
 def _thumb_cache_dir() -> Path:
-    base = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache")))
-    return base / "selandia-niri" / "cliphist-thumbs"
+    return io_utils.xdg_cache_home() / "selandia-niri" / "cliphist-thumbs"
 
 
 def _prune_thumb_cache(cache_dir: Path) -> None:
     try:
-        files = sorted(cache_dir.glob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
-        for stale in files[MAX_THUMB_CACHE_FILES:]:
-            stale.unlink(missing_ok=True)
+        if cache_dir.is_symlink() or not cache_dir.is_dir():
+            return
+        dated: list[tuple[float, Path]] = []
+        for path in cache_dir.glob("*.png"):
+            try:
+                if path.is_symlink():
+                    continue
+                dated.append((path.stat().st_mtime, path))
+            except OSError:
+                continue
+        dated.sort(key=lambda pair: pair[0], reverse=True)
+        for _mtime, stale in dated[MAX_THUMB_CACHE_FILES:]:
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                continue
     except OSError:
         pass
 
@@ -181,17 +196,18 @@ def parse_entries(raw: str) -> list[dict]:
 
 
 def read_history() -> list[dict]:
-    res = subprocess.run(["cliphist", "list"], capture_output=True, text=True, timeout=5)
+    res = subprocess.run(["cliphist", "list"], capture_output=True, text=False, timeout=5)
     if res.returncode != 0:
         return []
-    return parse_entries(res.stdout)
+    raw = res.stdout.decode("utf-8", errors="replace") if isinstance(res.stdout, (bytes, bytearray)) else str(res.stdout or "")
+    return parse_entries(raw)
 
 
 def copy_entry(raw_line: str) -> None:
     """Decode a cliphist entry and hand it to ``wl-copy`` without blocking on daemon pipes."""
     decoded = subprocess.run(
         ["cliphist", "decode"],
-        input=raw_line.encode("utf-8"),
+        input=raw_line.encode("utf-8", errors="replace"),
         capture_output=True,
         check=True,
         timeout=5,
@@ -211,7 +227,7 @@ def copy_entry(raw_line: str) -> None:
 def delete_entry(raw_line: str) -> None:
     subprocess.run(
         ["cliphist", "delete"],
-        input=(raw_line + "\n").encode("utf-8"),
+        input=(raw_line + "\n").encode("utf-8", errors="replace"),
         capture_output=True,
         check=True,
         timeout=5,
@@ -219,18 +235,24 @@ def delete_entry(raw_line: str) -> None:
 
 
 def clear_all_history() -> None:
-    subprocess.run(["cliphist", "wipe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=5)
-    subprocess.run(["wl-copy", "--clear"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=5)
+    for argv in (["cliphist", "wipe"], ["wl-copy", "--clear"]):
+        try:
+            subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
     try:
         cache_dir = _thumb_cache_dir()
-        if cache_dir.is_dir():
+        if not cache_dir.is_symlink() and cache_dir.is_dir():
             for path in cache_dir.glob("*.png"):
-                path.unlink(missing_ok=True)
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    continue
     except OSError:
         pass
     try:
         subprocess.Popen(
-            ["notify-send", "-a", "Selandia Niri", tr("Clipboard history cleared", "剪贴板历史已清空")],
+            ["notify-send", "-a", "Selandia Niri", "--", tr("Clipboard history cleared", "剪贴板历史已清空")],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -302,14 +324,20 @@ def _send_paste_virtual_keyboard(*, shift: bool = False) -> bool:
                 oid, word = struct.unpack_from("<II", buf, off)
                 size = word >> 16
                 op = word & 0xFFFF
+                if size < 8:
+                    return False
                 if off + size > len(buf):
                     break
                 payload = buf[off + 8:off + size]
                 off += size
                 if oid == 2 and op == 0:
+                    if len(payload) < 8:
+                        return False
                     name, slen = struct.unpack_from("<II", payload, 0)
-                    iface = payload[8:8 + slen - 1].decode("utf-8", "replace")
                     pad = (4 - (slen % 4)) % 4
+                    if slen == 0 or 8 + slen + pad + 4 > len(payload):
+                        return False
+                    iface = payload[8:8 + slen - 1].decode("utf-8", "replace")
                     ver = struct.unpack_from("<I", payload, 8 + slen + pad)[0]
                     globals_found[iface] = (name, ver)
                 elif oid == 3 and op == 0:
@@ -355,17 +383,17 @@ def _send_paste_virtual_keyboard(*, shift: bool = False) -> bool:
         mods_mask = 5 if shift else 4
         press_seq = _wl_pack_msg(6, 1, struct.pack("<III", ts, 29, 1))
         if shift:
-            press_seq += _wl_pack_msg(6, 1, struct.pack("<III", ts + 2, 42, 1))
+            press_seq += _wl_pack_msg(6, 1, struct.pack("<III", (ts + 2) & 0xFFFFFFFF, 42, 1))
         press_seq += _wl_pack_msg(6, 2, struct.pack("<IIII", mods_mask, 0, 0, 0))
-        press_seq += _wl_pack_msg(6, 1, struct.pack("<III", ts + 5, 47, 1))
+        press_seq += _wl_pack_msg(6, 1, struct.pack("<III", (ts + 5) & 0xFFFFFFFF, 47, 1))
         sock.sendall(press_seq)
         time.sleep(0.025)
 
         ts2 = (ts + 30) & 0xFFFFFFFF
         rel_seq = _wl_pack_msg(6, 1, struct.pack("<III", ts2, 47, 0))
         if shift:
-            rel_seq += _wl_pack_msg(6, 1, struct.pack("<III", ts2 + 2, 42, 0))
-        rel_seq += _wl_pack_msg(6, 1, struct.pack("<III", ts2 + 4, 29, 0))
+            rel_seq += _wl_pack_msg(6, 1, struct.pack("<III", (ts2 + 2) & 0xFFFFFFFF, 42, 0))
+        rel_seq += _wl_pack_msg(6, 1, struct.pack("<III", (ts2 + 4) & 0xFFFFFFFF, 29, 0))
         rel_seq += _wl_pack_msg(6, 2, struct.pack("<IIII", 0, 0, 0, 0))
         rel_seq += _wl_pack_msg(6, 3)  # destroy virtual keyboard
         rel_seq += _wl_pack_msg(1, 0, struct.pack("<I", 7))  # wl_display.sync(7)
@@ -384,6 +412,8 @@ def _send_paste_virtual_keyboard(*, shift: bool = False) -> bool:
                 oid, word = struct.unpack_from("<II", buf, off)
                 size = word >> 16
                 op = word & 0xFFFF
+                if size < 8:
+                    return False
                 if off + size > len(buf):
                     break
                 off += size
@@ -391,7 +421,7 @@ def _send_paste_virtual_keyboard(*, shift: bool = False) -> bool:
                     done = True
             buf = buf[off:]
         return True
-    except Exception:
+    except (OSError, struct.error, ValueError):
         return False
     finally:
         sock.close()
@@ -401,6 +431,8 @@ def trigger_paste_now(*, shift: bool = False, delay_ms: int = 85) -> bool:
     """Wait briefly for focus handoff after overlay unmap, then send Ctrl+V / Ctrl+Shift+V."""
     if delay_ms > 0:
         time.sleep(delay_ms / 1000.0)
+    if _send_paste_virtual_keyboard(shift=shift):
+        return True
     if shutil.which("wtype"):
         argv = ["wtype", "-M", "ctrl"]
         if shift:
@@ -412,7 +444,7 @@ def trigger_paste_now(*, shift: bool = False, delay_ms: int = 85) -> bool:
         res = subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=2)
         if res.returncode == 0:
             return True
-    return _send_paste_virtual_keyboard(shift=shift)
+    return False
 
 
 def spawn_detached_paste(*, shift: bool = False) -> None:
@@ -434,19 +466,25 @@ def spawn_detached_paste(*, shift: bool = False) -> None:
 
 def decode_thumbnail(raw_line: str, max_w: int = 84, max_h: int = 48, *, item_id: str = "") -> GdkPixbuf.Pixbuf | None:
     """Decode a binary cliphist image into a prescaled, disk-cached GdkPixbuf thumbnail."""
+    digest = hashlib.sha256(raw_line.encode("utf-8", errors="replace")).hexdigest()[:16]
     cache_path: Path | None = None
     if item_id and item_id.isdigit():
         cache_dir = _thumb_cache_dir()
-        cache_path = cache_dir / f"{item_id}-{max_w}x{max_h}.png"
-        if cache_path.is_file():
-            try:
-                return GdkPixbuf.Pixbuf.new_from_file(str(cache_path))
-            except (GLib.Error, OSError):
-                cache_path.unlink(missing_ok=True)
+        candidate = cache_dir / f"{item_id}-{max_w}x{max_h}.png"
+        if not cache_dir.is_symlink() and not candidate.is_symlink():
+            cache_path = candidate
+            if cache_path.is_file():
+                try:
+                    cached = GdkPixbuf.Pixbuf.new_from_file(str(cache_path))
+                    if cached is not None and cached.get_option("tEXt::selandia_hash") == digest:
+                        return cached
+                    cache_path.unlink(missing_ok=True)
+                except (GLib.Error, OSError):
+                    cache_path.unlink(missing_ok=True)
     try:
         res = subprocess.run(
             ["cliphist", "decode"],
-            input=raw_line.encode("utf-8"),
+            input=raw_line.encode("utf-8", errors="replace"),
             capture_output=True,
             check=True,
             timeout=4,
@@ -461,8 +499,17 @@ def decode_thumbnail(raw_line: str, max_w: int = 84, max_h: int = 48, *, item_id
                 ldr.set_size(max(1, round(w * scale)), max(1, round(h * scale)))
 
         loader.connect("size-prepared", _on_size_prepared)
-        loader.write(res.stdout)
-        loader.close()
+        closed = False
+        try:
+            loader.write(res.stdout)
+            loader.close()
+            closed = True
+        finally:
+            if not closed:
+                try:
+                    loader.close()
+                except GLib.Error:
+                    pass
         pix = loader.get_pixbuf()
         if pix is None:
             return None
@@ -470,13 +517,15 @@ def decode_thumbnail(raw_line: str, max_w: int = 84, max_h: int = 48, *, item_id
             tmp_name = None
             try:
                 cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                if cache_path.parent.is_symlink() or cache_path.is_symlink():
+                    return pix
                 os.chmod(cache_path.parent, 0o700)
-                ok, png_bytes = pix.save_to_bufferv("png", [], [])
+                ok, png_bytes = pix.save_to_bufferv("png", ["tEXt::selandia_hash"], [digest])
                 if ok and png_bytes:
                     fd, tmp_name = tempfile.mkstemp(prefix=".thumb-", suffix=".png", dir=cache_path.parent)
                     try:
-                        os.fchmod(fd, 0o600)
                         with os.fdopen(fd, "wb") as fh:
+                            os.fchmod(fh.fileno(), 0o600)
                             fh.write(png_bytes)
                             fh.flush()
                             os.fsync(fh.fileno())
@@ -490,7 +539,7 @@ def decode_thumbnail(raw_line: str, max_w: int = 84, max_h: int = 48, *, item_id
                 if tmp_name:
                     Path(tmp_name).unlink(missing_ok=True)
         return pix
-    except Exception:
+    except (OSError, subprocess.SubprocessError, GLib.Error, ValueError):
         return None
 
 
@@ -506,12 +555,18 @@ def load_theme() -> dict:
         for path in (BASE / "shell/style.css", BASE / "theme/panel.css"):
             if not path.is_file():
                 continue
-            provider = Gtk.CssProvider()
-            provider.load_from_path(str(path))
-            Gtk.StyleContext.add_provider_for_screen(screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-        local = Gtk.CssProvider()
-        local.load_from_data(_CLIPBOARD_CSS)
-        Gtk.StyleContext.add_provider_for_screen(screen, local, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+            try:
+                provider = Gtk.CssProvider()
+                provider.load_from_path(str(path))
+                Gtk.StyleContext.add_provider_for_screen(screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            except (GLib.Error, OSError):
+                continue
+        try:
+            local = Gtk.CssProvider()
+            local.load_from_data(_CLIPBOARD_CSS)
+            Gtk.StyleContext.add_provider_for_screen(screen, local, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        except GLib.Error:
+            pass
     return prefs
 
 
@@ -586,8 +641,18 @@ class ConfirmClearWindow(Gtk.ApplicationWindow):
         return False
 
     def _confirm(self, *_):
-        clear_all_history()
-        self.get_application().quit()
+        self.cancel_btn.set_sensitive(False)
+        self.confirm_btn.set_sensitive(False)
+        app = self.get_application()
+
+        def worker():
+            try:
+                clear_all_history()
+            finally:
+                if app is not None:
+                    GLib.idle_add(lambda: (app.quit(), GLib.SOURCE_REMOVE)[1])
+
+        threading.Thread(target=worker, daemon=True).start()
 
 
 class ClipboardWindow(Gtk.ApplicationWindow):
@@ -601,6 +666,7 @@ class ClipboardWindow(Gtk.ApplicationWindow):
         _configure_layer(self, 580, 620)
 
         self.pool = ThreadPoolExecutor(max_workers=1)
+        self.delete_pool = ThreadPoolExecutor(max_workers=1)
         self._alive = True
         self._target_is_terminal = False
         self._shift_click_copy_only = False
@@ -691,6 +757,7 @@ class ClipboardWindow(Gtk.ApplicationWindow):
     def _on_destroy(self, *_):
         self._alive = False
         self.pool.shutdown(wait=False, cancel_futures=True)
+        self.delete_pool.shutdown(wait=False, cancel_futures=False)
 
     def _show_confirm(self, show: bool):
         if show:
@@ -703,14 +770,31 @@ class ClipboardWindow(Gtk.ApplicationWindow):
             self.search.grab_focus()
 
     def _wipe_all(self, *_):
-        clear_all_history()
-        self.get_application().quit()
+        self.confirm_cancel.set_sensitive(False)
+        self.confirm_ok.set_sensitive(False)
+        self.clear_btn.set_sensitive(False)
+        app = self.get_application()
+
+        def worker():
+            try:
+                clear_all_history()
+            finally:
+                if app is not None:
+                    GLib.idle_add(lambda: (app.quit(), GLib.SOURCE_REMOVE)[1])
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _load_async(self):
         def worker():
-            is_term = detect_target_is_terminal()
-            items = read_history()
-            GLib.idle_add(self._populate, items, is_term)
+            is_term = False
+            items: list[dict] = []
+            load_failed = False
+            try:
+                is_term = detect_target_is_terminal()
+                items = read_history()
+            except Exception:
+                load_failed = True
+            GLib.idle_add(self._populate, items, is_term, load_failed)
         self.pool.submit(worker)
 
     def _make_row(self, item: dict, display_idx: int) -> Gtk.ListBoxRow:
@@ -769,7 +853,7 @@ class ClipboardWindow(Gtk.ApplicationWindow):
         row.add(box)
         return row
 
-    def _populate(self, items: list[dict], target_is_terminal: bool = False):
+    def _populate(self, items: list[dict], target_is_terminal: bool = False, load_failed: bool = False):
         if not self._alive:
             return GLib.SOURCE_REMOVE
         self._target_is_terminal = target_is_terminal
@@ -787,7 +871,12 @@ class ClipboardWindow(Gtk.ApplicationWindow):
             self.rows.append(row)
 
         self.listbox.show_all()
-        self._update_summary()
+        if load_failed:
+            self.count_label.set_text(tr("Failed to load clipboard history", "剪贴板历史读取失败"))
+            self.empty_label.set_visible(True)
+            self.clear_btn.set_sensitive(False)
+        else:
+            self._update_summary()
         if self.rows:
             self.listbox.select_row(self.rows[0])
         if self._pending_items:
@@ -884,7 +973,12 @@ class ClipboardWindow(Gtk.ApplicationWindow):
         visible = [r for r in self.rows if self._matches(r)]
         if visible:
             self.listbox.select_row(visible[min(idx, len(visible) - 1)])
-        self.pool.submit(lambda: delete_entry(raw))
+        def _do_delete():
+            try:
+                delete_entry(raw)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        self.delete_pool.submit(_do_delete)
 
     def _activate_selected(self, *_args, auto_paste: bool = True):
         row = self.listbox.get_selected_row()

@@ -1,8 +1,6 @@
 """Network, VPN, and Proxy page: NetworkManager Wi-Fi/Ethernet, Tailscale, session proxy, and DNS."""
 from __future__ import annotations
 
-import shutil
-
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk

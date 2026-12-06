@@ -9,14 +9,12 @@ Split into focused modules for maintainability:
 from __future__ import annotations
 
 from contextlib import contextmanager
-import fcntl
 import functools
 import inspect
 import json
 import os
 from pathlib import Path
 import stat
-import tempfile
 
 from theme_palettes import (  # noqa: F401 — re-exported public API
     ANIME_PRESETS,
@@ -73,11 +71,13 @@ from theme_renderers import (  # noqa: F401 — re-exported public API
     _scope_panel_css,
 )
 
+import io_utils
+
 _SETTINGS_CACHE: dict[str, tuple[tuple[int, int, int, int] | None, dict]] = {}
 
 
 def preferences_path() -> Path:
-    return Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "selandia-niri/appearance.json"
+    return io_utils.xdg_state_home() / "selandia-niri/appearance.json"
 
 
 def load_settings(*, state_path: Path | None = None) -> dict:
@@ -96,8 +96,12 @@ def load_settings(*, state_path: Path | None = None) -> dict:
         result = dict(DEFAULTS)
     else:
         try:
-            result = validate_settings(json.loads(target.read_text()))
-        except (OSError, ValueError, TypeError):
+            raw = target.read_text(encoding="utf-8")
+        except OSError:
+            return dict(DEFAULTS)
+        try:
+            result = validate_settings(json.loads(raw))
+        except (ValueError, TypeError):
             result = dict(DEFAULTS)
     if len(_SETTINGS_CACHE) > 32:
         _SETTINGS_CACHE.clear()
@@ -165,31 +169,19 @@ def render_files(settings: dict, *, base: Path | None = None, layout: str | None
 
 @contextmanager
 def _lock(state_path: Path):
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    with (state_path.parent / "appearance.lock").open("a") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    with io_utils.file_lock(state_path.parent / "appearance.lock"):
         yield
 
 
 def _staged(path: Path, data: bytes, mode: int) -> Path:
-    handle, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    staging = Path(name)
-    try:
-        with os.fdopen(handle, "wb") as stream:
-            os.fchmod(stream.fileno(), mode)
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        return staging
-    except BaseException:
-        staging.unlink(missing_ok=True)
-        raise
+    return io_utils.stage_bytes(path, data, mode)
 
 
 def _commit(files: dict[Path, bytes], *, private: Path | None = None):
     original = {}
     staged = {}
     committed = []
+    synced_dirs: set[Path] = set()
     try:
         for path, data in files.items():
             if path.is_symlink() or path.exists() and not path.is_file():
@@ -204,18 +196,25 @@ def _commit(files: dict[Path, bytes], *, private: Path | None = None):
         for path, staging in staged.items():
             os.replace(staging, path)
             committed.append(path)
+            synced_dirs.add(path.parent)
             _SETTINGS_CACHE.pop(str(path), None)
+        for directory in synced_dirs:
+            io_utils.fsync_directory(directory)
     except BaseException:
         for path in reversed(committed):
             old, mode = original[path]
-            if old is None:
-                path.unlink(missing_ok=True)
-            else:
-                rollback = _staged(path, old, mode)
-                try:
-                    os.replace(rollback, path)
-                finally:
-                    rollback.unlink(missing_ok=True)
+            try:
+                if old is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    rollback = _staged(path, old, mode)
+                    try:
+                        os.replace(rollback, path)
+                    finally:
+                        rollback.unlink(missing_ok=True)
+            except OSError:
+                pass
+            _SETTINGS_CACHE.pop(str(path), None)
         raise
     finally:
         for staging in staged.values():

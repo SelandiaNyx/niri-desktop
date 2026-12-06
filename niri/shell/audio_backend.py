@@ -2,7 +2,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -10,12 +9,13 @@ import sys
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import tr
+import io_utils
 
 
 def _run(*arguments):
     try:
         result = subprocess.run(["pactl", *arguments], capture_output=True, text=True,
-                                timeout=6, env=dict(os.environ, LC_ALL="C.UTF-8"))
+                                timeout=6, env=io_utils.c_utf8_env())
     except (OSError, subprocess.SubprocessError) as error:
         raise RuntimeError(tr("Audio service unavailable: ", "音频服务不可用: ") + str(error)) from error
     if result.returncode:
@@ -32,6 +32,26 @@ def _list(kind):
     if not isinstance(result, list) or any(not isinstance(item, dict) for item in result):
         raise RuntimeError(tr("Invalid audio device list", "音频设备列表无效"))
     return result
+
+
+_DEFAULT_RUN = _run
+_DEFAULT_LIST = _list
+
+
+def _read_batched_raw():
+    """Fetch full inventory + default endpoints in 2 pactl calls instead of 7."""
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        list_fut = executor.submit(_run, "--format=json", "list")
+        info_fut = executor.submit(_run, "--format=json", "info")
+        bundle = json.loads(list_fut.result())
+        info = json.loads(info_fut.result())
+    if not isinstance(bundle, dict) or not isinstance(info, dict):
+        raise ValueError("expected JSON objects")
+    for req in ("sinks", "sources", "cards"):
+        items = bundle.get(req)
+        if not isinstance(items, list) or any(not isinstance(x, dict) for x in items):
+            raise ValueError(f"missing {req}")
+    return bundle, info
 
 
 def _name(value):
@@ -112,9 +132,15 @@ def _volume(raw):
             continue
         try:
             if "value_percent" in channel:
-                value = float(str(channel["value_percent"]).rstrip("%"))
+                raw_pct = channel["value_percent"]
+                if isinstance(raw_pct, bool):
+                    continue
+                value = float(str(raw_pct).strip().rstrip("%"))
             else:
-                value = float(channel["value"]) / 65536 * 100
+                raw_val = channel["value"]
+                if isinstance(raw_val, bool):
+                    continue
+                value = float(raw_val) / 65536 * 100
             if math.isfinite(value) and value >= 0:
                 values.append(value)
         except (KeyError, TypeError, ValueError):
@@ -223,24 +249,47 @@ def read_state(include_unavailable=False):
     Raw Pro Audio endpoints have no reliable jack status; they are never called
     disconnected merely because Pro Audio created them or they are suspended.
     """
-    with ThreadPoolExecutor(max_workers=5) as executor:
-        pending = {kind: executor.submit(_list, kind) for kind in ("sinks", "sources", "cards")}
-        defaults = {kind: executor.submit(_run, f"get-default-{kind}") for kind in ("sink", "source")}
-        streams = {kind: executor.submit(_list, kind + "s") for kind in ("sink-input", "source-output")}
-        result = {kind: task.result() for kind, task in pending.items()}
-        result["cards"] = [_card(item) for item in result["cards"] if item.get("name")]
-        for kind, task in defaults.items():
-            # A machine with no input or output may not expose a default.
-            try:
-                result[f"default_{kind}"] = task.result()
-            except RuntimeError:
-                result[f"default_{kind}"] = ""
-        result["streams"], result["stream_errors"] = [], []
-        for kind, task in streams.items():
-            try:
-                result["streams"].extend(row for item in task.result() if (row := _stream(item, kind)) is not None)
-            except RuntimeError as error:
-                result["stream_errors"].append(str(error))
+    result = None
+    if _list is _DEFAULT_LIST and _run is _DEFAULT_RUN:
+        try:
+            bundle, info = _read_batched_raw()
+            result = {
+                "sinks": bundle["sinks"],
+                "sources": bundle["sources"],
+                "cards": [_card(item) for item in bundle["cards"] if item.get("name")],
+                "default_sink": str(info.get("default_sink_name") or ""),
+                "default_source": str(info.get("default_source_name") or ""),
+                "streams": [],
+                "stream_errors": [],
+            }
+            for kind, key in (("sink-input", "sink_inputs"), ("source-output", "source_outputs")):
+                raw_streams = bundle.get(key)
+                if isinstance(raw_streams, list):
+                    result["streams"].extend(
+                        row for item in raw_streams
+                        if isinstance(item, dict) and (row := _stream(item, kind)) is not None
+                    )
+        except (ValueError, KeyError, TypeError):
+            result = None
+    if result is None:
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            pending = {kind: executor.submit(_list, kind) for kind in ("sinks", "sources", "cards")}
+            defaults = {kind: executor.submit(_run, f"get-default-{kind}") for kind in ("sink", "source")}
+            streams = {kind: executor.submit(_list, kind + "s") for kind in ("sink-input", "source-output")}
+            result = {kind: task.result() for kind, task in pending.items()}
+            result["cards"] = [_card(item) for item in result["cards"] if item.get("name")]
+            for kind, task in defaults.items():
+                # A machine with no input or output may not expose a default.
+                try:
+                    result[f"default_{kind}"] = task.result()
+                except RuntimeError:
+                    result[f"default_{kind}"] = ""
+            result["streams"], result["stream_errors"] = [], []
+            for kind, task in streams.items():
+                try:
+                    result["streams"].extend(row for item in task.result() if (row := _stream(item, kind)) is not None)
+                except RuntimeError as error:
+                    result["stream_errors"].append(str(error))
     result["hidden_counts"] = {}
     for plural, kind in (("sinks", "sink"), ("sources", "source")):
         devices = [_device(item, result[f"default_{kind}"]) for item in result[plural] if item.get("name")]
@@ -263,10 +312,13 @@ def set_default(kind, name):
 def set_volume(kind, name, percent, *, max_percent=100):
     if isinstance(percent, bool) or isinstance(max_percent, bool):
         raise ValueError(tr("Invalid volume", "音量无效"))
-    limit = float(max_percent)
+    try:
+        limit = float(max_percent)
+        value = float(percent)
+    except (TypeError, ValueError) as error:
+        raise ValueError(tr("Invalid volume", "音量无效")) from error
     if not math.isfinite(limit) or not 100 <= limit <= 150:
         raise ValueError(tr("Volume limit must be 100–150%", "音量上限范围为 100–150%"))
-    value = float(percent)
     if not math.isfinite(value) or not 0 <= value <= limit:
         raise ValueError(tr(f"Volume must be 0–{limit:.0f}%", f"音量范围为 0–{limit:.0f}%"))
     return _run(f"set-{_kind(kind)}-volume", _name(name), f"{value:.0f}%")

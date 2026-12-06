@@ -81,7 +81,10 @@ class MediaChanges:
     def notify(self):
         self.changed.set()
         if self.on_change is not None:
-            self.on_change()
+            try:
+                self.on_change()
+            except Exception:
+                pass
 
     def done(self):
         return self.stopping.is_set() or self.closed.is_set()
@@ -167,7 +170,6 @@ class MediaChanges:
                 pass
             finally:
                 self.connected = False
-                self.notify()
                 with self.lock:
                     self.loop = None
                 if timer:
@@ -183,6 +185,7 @@ class MediaChanges:
                         except GLib.Error:
                             pass
                 context.pop_thread_default()
+                self.notify()
             deadline = time.monotonic() + delay
             while not self.done() and time.monotonic() < deadline:
                 self.closed.wait(min(POLL, max(0, deadline - time.monotonic())))

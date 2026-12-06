@@ -106,7 +106,7 @@ def stage(destination, root=ROOT):
                        "模块化 Niri KDL（conf/*.kdl + conf/binds/*.kdl）与 CSS（shell/css/*.css）、"
                        "四档动态性能调度（支持工作/游戏自动切换与 GameMode 联动）、7 层只读系统健康检查、"
                        "内置系统与 Niri 配置文件管理器及事务式「一键恢复默认配置」（自动快照与验证回滚）；"
-                       "默认包含 fcitx5-rime 输入法，不再依赖已移除的 fuzzel/pavucontrol/blueman/nm-applet/polkit-kde-agent。\n"
+                       "默认包含 fcitx5-rime 输入法，不再依赖已移除的 fuzzel/pavucontrol/blueman/nm-applet/polkit-kde-agent/playerctl/bluez-utils/brightnessctl/xdg-desktop-portal-gnome/nautilus。\n"
                        "使用与资源边界见 [日常操作](docs/DAILY_USE.md)。"
                        "Intel i915/Xe 按需显示可读DRM客户端的最忙引擎占比，首样本和休眠状态不伪造0%；"
                        "接口覆盖范围见 [显卡监控](docs/GPU_MONITORING.md)。\n")

@@ -37,7 +37,7 @@ def discover_gpus() -> list[dict[str, object]]:
     for entry in sorted(by_path_dir.glob("pci-*-render")):
         if not entry.exists():
             continue
-        match = re.match(r"^pci-([0-9a-fA-F:.]+)-render$", entry.name)
+        match = re.match(r"^pci-([0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7])-render$", entry.name)
         if not match:
             continue
         pci_slot = match.group(1)
@@ -56,7 +56,18 @@ def discover_gpus() -> list[dict[str, object]]:
                     connected = True
                     break
 
-        is_igpu = pci_slot == INTEL_IGPU_PCI_SLOT and vendor == "0x8086"
+        is_igpu = (
+            (pci_slot == INTEL_IGPU_PCI_SLOT and vendor == "0x8086")
+            or (vendor in ("0x8086", "0x1002") and pci_slot.startswith("0000:00:"))
+        )
+        if not is_igpu and vendor == "0x1002":
+            # Detect Ryzen/APU integrated AMD graphics (small UMA carveout <= 2 GiB).
+            vram_raw = _read_text(sys_dev / "mem_info_vram_total")
+            try:
+                if vram_raw and 0 < int(vram_raw) <= 2 * 1024 ** 3:
+                    is_igpu = True
+            except ValueError:
+                pass
         gpus.append(
             {
                 "by_path": str(entry),
@@ -89,13 +100,13 @@ def choose_render_device(gpus: list[dict[str, object]]) -> str | None:
             if g["by_path"] == preferred:
                 return str(g["by_path"])
 
-    discrete = [g for g in gpus if g["is_discrete"]]
-    if discrete:
-        return str(discrete[0]["by_path"])
-
     connected = [g for g in gpus if g["connected"]]
     if connected:
         return str(connected[0]["by_path"])
+
+    discrete = [g for g in gpus if g["is_discrete"]]
+    if discrete:
+        return str(discrete[0]["by_path"])
 
     return None
 
@@ -132,14 +143,14 @@ def update_local_kdl(config_path: Path, new_block: str, dry_run: bool) -> bool:
         flags=re.DOTALL,
     )
     if pattern.search(original):
-        updated = pattern.sub(new_block, original, count=1)
+        updated = pattern.sub(lambda _m: new_block, original, count=1)
     else:
         legacy_pattern = re.compile(
-            r"debug\s*\{\s*render-drm-device\s+\"[^\"]+\"\s*\}",
-            flags=re.DOTALL,
+            r"^[ \t]*debug\s*\{\s*render-drm-device\s+\"[^\"]+\"\s*\}",
+            flags=re.DOTALL | re.MULTILINE,
         )
         if legacy_pattern.search(original):
-            updated = legacy_pattern.sub(new_block, original, count=1)
+            updated = legacy_pattern.sub(lambda _m: new_block, original, count=1)
         else:
             updated = original.rstrip("\n") + "\n\n" + new_block + "\n"
 
@@ -156,12 +167,12 @@ def update_local_kdl(config_path: Path, new_block: str, dry_run: bool) -> bool:
     fd, tmp_name = tempfile.mkstemp(prefix=".local.kdl.", dir=real_path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+            os.fchmod(tmp_file.fileno(), mode)
             tmp_file.write(updated)
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
-        os.chmod(tmp_name, mode)
         os.replace(tmp_name, real_path)
-    except Exception:
+    except BaseException:
         Path(tmp_name).unlink(missing_ok=True)
         raise
     return True

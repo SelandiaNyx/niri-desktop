@@ -21,14 +21,14 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 import requests
 
+import io_utils
 import wallpaper as wp_backend
 from i18n import tr
 
@@ -104,6 +104,18 @@ _BROWSE_CACHE: dict[tuple, tuple[float, dict]] = {}
 _DETAILS_CACHE: dict[str, tuple[float, dict]] = {}
 _CACHE_TTL_SEC = 240.0
 _ASCII_DIGITS_RE = re.compile(r"^[0-9]{1,32}$")
+_MAX_IMAGE_REDIRECTS = 3
+_MAX_PREVIEW_CACHE_FILES = 250
+_MAX_PREVIEW_CACHE_BYTES = 150 * 1024 * 1024
+
+
+def _safe_int(value: object, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (ValueError, TypeError):
+        return default
 
 
 def _is_ascii_digits(value: object) -> bool:
@@ -126,11 +138,11 @@ class SteamAuthRequiredError(RuntimeError):
 
 
 def _state_dir() -> Path:
-    return Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "selandia-niri"
+    return io_utils.xdg_state_home() / "selandia-niri"
 
 
 def _cache_dir() -> Path:
-    return Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "selandia-niri/workshop-thumbs"
+    return io_utils.xdg_cache_home() / "selandia-niri/workshop-thumbs"
 
 
 def session_path() -> Path:
@@ -142,19 +154,11 @@ def webkit_data_dir() -> Path:
 
 
 def _atomic_write_json(path: Path, payload: dict, *, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+    if path.is_symlink():
+        raise OSError(f"Refusing to write through symlink: {path}")
+    data = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    with io_utils.file_lock(path.with_suffix(".lock"), mode=0o600):
+        io_utils.atomic_write_text(path, data, mode=mode, fsync_dir=True)
 
 
 def extract_steamid_from_cookie(cookie_value: str) -> str:
@@ -251,13 +255,18 @@ def read_local_steam_account(home: Path | None = None) -> dict:
     try:
         if pid_file.is_file():
             pid = int(pid_file.read_text(encoding="utf-8").strip())
-            if pid > 0 and Path(f"/proc/{pid}").is_dir():
-                running = True
+            if pid > 0 and io_utils.is_pid_alive_non_zombie(pid):
+                comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="ignore").strip()
+                if comm == "steam":
+                    running = True
     except (OSError, ValueError):
         pass
     if not running:
         try:
-            res = subprocess.run(["pgrep", "-x", "steam"], capture_output=True, text=True, timeout=2)
+            res = subprocess.run(
+                ["pgrep", "-u", str(os.getuid()), "-x", "steam"],
+                capture_output=True, text=True, timeout=2,
+            )
             running = res.returncode == 0
         except (OSError, subprocess.SubprocessError):
             running = False
@@ -296,26 +305,103 @@ def read_local_steam_account(home: Path | None = None) -> dict:
     }
 
 
-def _parse_acf_section_items(text: str, section_name: str) -> dict[str, dict[str, str]]:
-    """Parse nested numeric ID blocks inside an ACF top-level section."""
-    m = re.search(rf'"{re.escape(section_name)}"\s*\{{', text)
-    if not m:
-        return {}
-    pos = m.end()
+def _scan_vdf_string(text: str, start: int) -> tuple[str, int]:
+    out: list[str] = []
+    i = start + 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            out.append("\n" if nxt == "n" else ("\t" if nxt == "t" else nxt))
+            i += 2
+            continue
+        if ch == '"':
+            return "".join(out), i + 1
+        out.append(ch)
+        i += 1
+    return "".join(out), n
+
+
+def _vdf_next_token(text: str, i: int) -> tuple[str | None, str | None, int]:
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in (" ", "\t", "\r", "\n"):
+            i += 1
+            continue
+        if text.startswith("//", i):
+            nl = text.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == '"':
+            val, nxt = _scan_vdf_string(text, i)
+            return "str", val, nxt
+        if ch in ("{", "}"):
+            return ch, ch, i + 1
+        j = i
+        while j < n and text[j] not in (" ", "\t", "\r", "\n", "{", "}", '"'):
+            j += 1
+        return "str", text[i:j], j
+    return None, None, n
+
+
+def _skip_vdf_block(text: str, i: int) -> int:
     depth = 1
-    end = pos
-    while end < len(text) and depth > 0:
-        ch = text[end]
-        if ch == "{":
+    while depth > 0:
+        kind, _val, i = _vdf_next_token(text, i)
+        if kind is None:
+            return i
+        if kind == "{":
             depth += 1
-        elif ch == "}":
+        elif kind == "}":
             depth -= 1
-        end += 1
-    section_body = text[pos:max(pos, end - 1)]
+    return i
+
+
+def _parse_acf_section_items(text: str, section_name: str) -> dict[str, dict[str, str]]:
+    """Parse nested numeric ID blocks inside an ACF section with quote-aware VDF scanning."""
+    i = 0
+    section_pos: int | None = None
+    while True:
+        kind, val, i = _vdf_next_token(text, i)
+        if kind is None:
+            break
+        if kind == "str" and val == section_name:
+            nkind, _nval, ni = _vdf_next_token(text, i)
+            if nkind == "{":
+                section_pos = ni
+                break
+            i = ni
+    if section_pos is None:
+        return {}
     out: dict[str, dict[str, str]] = {}
-    for wid, body in re.findall(r'"(\d+)"\s*\{([^{}]*)\}', section_body, re.S):
-        kv = dict(re.findall(r'"([^"]+)"\s+"([^"]*)"', body))
-        out[wid] = kv
+    i = section_pos
+    while True:
+        kind, key, i = _vdf_next_token(text, i)
+        if kind is None or kind == "}":
+            break
+        if kind != "str" or key is None:
+            continue
+        nkind, _nval, i = _vdf_next_token(text, i)
+        if nkind != "{":
+            continue
+        if not _is_ascii_digits(key):
+            i = _skip_vdf_block(text, i)
+            continue
+        kv: dict[str, str] = {}
+        while True:
+            ikind, ikey, i = _vdf_next_token(text, i)
+            if ikind is None or ikind == "}":
+                break
+            if ikind != "str" or ikey is None:
+                continue
+            vkind, vval, i = _vdf_next_token(text, i)
+            if vkind == "{":
+                i = _skip_vdf_block(text, i)
+            elif vkind == "str" and vval is not None:
+                kv[ikey] = vval
+        out[key] = kv
     return out
 
 
@@ -418,12 +504,12 @@ def _normalize_item(raw: dict, local_state: dict) -> dict:
         "preview_url": str(raw.get("preview_url") or ""),
         "description": str(raw.get("description") or "").strip(),
         "creator": str(raw.get("creator") or ""),
-        "file_size": int(raw.get("file_size") or 0) if _is_ascii_digits(raw.get("file_size", "")) else 0,
-        "subscriptions": int(raw.get("subscriptions") or 0),
-        "favorited": int(raw.get("favorited") or 0),
-        "views": int(raw.get("views") or 0),
-        "time_created": int(raw.get("time_created") or 0),
-        "time_updated": int(raw.get("time_updated") or 0),
+        "file_size": _safe_int(raw.get("file_size")) if _is_ascii_digits(raw.get("file_size", "")) else 0,
+        "subscriptions": _safe_int(raw.get("subscriptions")),
+        "favorited": _safe_int(raw.get("favorited")),
+        "views": _safe_int(raw.get("views")),
+        "time_created": _safe_int(raw.get("time_created")),
+        "time_updated": _safe_int(raw.get("time_updated")),
         "type": kind,
         "rating": rating,
         "tags": tags,
@@ -454,9 +540,9 @@ def fetch_details_batch(wids: list[str], *, local_state: dict | None = None, tim
         data: dict[str, object] = {"itemcount": len(missing)}
         for idx, wid in enumerate(missing):
             data[f"publishedfileids[{idx}]"] = wid
-        resp = requests.post(DETAILS_URL, data=data, headers={"User-Agent": USER_AGENT}, timeout=timeout)
-        resp.raise_for_status()
-        details = resp.json().get("response", {}).get("publishedfiledetails", [])
+        with requests.post(DETAILS_URL, data=data, headers={"User-Agent": USER_AGENT}, timeout=timeout) as resp:
+            resp.raise_for_status()
+            details = resp.json().get("response", {}).get("publishedfiledetails", [])
         with _CACHE_LOCK:
             for raw in details:
                 wid = str(raw.get("publishedfileid") or "")
@@ -509,15 +595,18 @@ def browse_workshop(*, query: str = "", sort: str = "trend", days: int = 7, kind
         params.append(("requiredtags[]", genre))
     if resolution:
         params.append(("requiredtags[]", resolution))
-    if not include_mature and rating != "Mature":
+    is_mature_rating = str(rating or "").strip().casefold() == "mature"
+    if not include_mature and not is_mature_rating:
         params.append(("excludedtags[]", "Mature"))
 
-    client, sess_info = _http_session(include_mature=bool(include_mature or rating == "Mature"))
-    resp = client.get(BROWSE_URL, params=params, timeout=timeout)
-    resp.raise_for_status()
-    ids = list(dict.fromkeys(re.findall(r"sharedfiles/filedetails/\?id=(\d+)", resp.text)))
+    client, sess_info = _http_session(include_mature=bool(include_mature or is_mature_rating))
+    with client:
+        resp = client.get(BROWSE_URL, params=params, timeout=timeout)
+        resp.raise_for_status()
+        browse_html = resp.text
+    ids = list(dict.fromkeys(re.findall(r"sharedfiles/filedetails/\?id=(\d+)", browse_html)))
     items = fetch_details_batch(ids[:30], local_state=local, timeout=timeout)
-    if not include_mature and rating != "Mature":
+    if not include_mature and not is_mature_rating:
         items = [it for it in items if it["rating"] != "mature"]
     result = {
         "items": items,
@@ -596,15 +685,16 @@ def fetch_comments(wid: str, creator_id: str = "", *, start: int = 0, count: int
     if not clean_creator:
         return {"total": 0, "comments": [], "creator": ""}
     client, _ = _http_session()
-    resp = client.get(
-        COMMENT_RENDER_URL.format(creator=clean_creator, wid=clean_wid),
-        params={"start": max(0, int(start)), "count": max(1, min(50, int(count)))},
-        timeout=timeout,
-    )
-    resp.raise_for_status()
-    payload = resp.json()
+    with client:
+        resp = client.get(
+            COMMENT_RENDER_URL.format(creator=clean_creator, wid=clean_wid),
+            params={"start": max(0, int(start)), "count": max(1, min(50, int(count)))},
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
     return {
-        "total": int(payload.get("total_count") or 0),
+        "total": _safe_int(payload.get("total_count")),
         "comments": _parse_comments_html(payload.get("comments_html", "")),
         "creator": clean_creator,
     }
@@ -629,29 +719,30 @@ def post_comment(wid: str, creator_id: str, text: str, *, timeout: float = 12.0)
     if not clean_creator:
         raise RuntimeError(tr("Cannot resolve Workshop creator ID", "无法获取该壁纸作者 ID"))
     client, sess_info = _http_session(require_auth=True)
-    resp = client.post(
-        COMMENT_POST_URL.format(creator=clean_creator, wid=clean_wid),
-        data={
-            "comment": body,
-            "count": 20,
-            "sessionid": sess_info["cookies"]["sessionid"],
-            "extended_data": json.dumps({"contributors": [clean_creator], "appid": int(APP_ID)}),
-            "feature2": -1,
-        },
-        headers={"Referer": f"https://steamcommunity.com/sharedfiles/filedetails/?id={clean_wid}"},
-        timeout=timeout,
-    )
-    if resp.status_code in (401, 403):
-        raise SteamAuthRequiredError(tr("Steam session expired; please sign in again.", "Steam 会话已过期，请重新登录。"))
-    resp.raise_for_status()
-    payload = resp.json()
-    if not payload.get("success"):
-        err_msg = str(payload.get("error") or tr("Steam rejected the comment", "Steam 拒绝了评论提交"))
+    with client:
+        resp = client.post(
+            COMMENT_POST_URL.format(creator=clean_creator, wid=clean_wid),
+            data={
+                "comment": body,
+                "count": 20,
+                "sessionid": sess_info["cookies"]["sessionid"],
+                "extended_data": json.dumps({"contributors": [clean_creator], "appid": int(APP_ID)}),
+                "feature2": -1,
+            },
+            headers={"Referer": f"https://steamcommunity.com/sharedfiles/filedetails/?id={clean_wid}"},
+            timeout=timeout,
+        )
+        if resp.status_code in (401, 403):
+            raise SteamAuthRequiredError(tr("Steam session expired; please sign in again.", "Steam 会话已过期，请重新登录。"))
+        resp.raise_for_status()
+        payload = resp.json()
+    if not isinstance(payload, dict) or not payload.get("success"):
+        err_msg = str((payload.get("error") if isinstance(payload, dict) else "") or tr("Steam rejected the comment", "Steam 拒绝了评论提交"))
         if "login" in err_msg.lower() or "session" in err_msg.lower():
             raise SteamAuthRequiredError(err_msg)
         raise RuntimeError(err_msg)
     return {
-        "total": int(payload.get("total_count") or 0),
+        "total": _safe_int(payload.get("total_count")),
         "comments": _parse_comments_html(payload.get("comments_html", "")),
         "creator": clean_creator,
     }
@@ -662,25 +753,28 @@ def _mutate_subscription(url: str, wid: str, *, timeout: float = 12.0) -> dict:
     if not clean_wid:
         raise ValueError(tr("Invalid Workshop ID", "无效的创意工坊 ID"))
     client, sess_info = _http_session(require_auth=True)
-    resp = client.post(
-        url,
-        data={
-            "id": clean_wid,
-            "appid": APP_ID,
-            "sessionid": sess_info["cookies"]["sessionid"],
-        },
-        headers={"Referer": f"https://steamcommunity.com/sharedfiles/filedetails/?id={clean_wid}"},
-        timeout=timeout,
-    )
-    if resp.status_code in (401, 403):
-        raise SteamAuthRequiredError(tr("Steam session expired; please sign in again.", "Steam 会话已过期，请重新登录。"))
-    resp.raise_for_status()
-    try:
-        payload = resp.json()
-    except ValueError:
-        if "g_steamID = false" in resp.text or "login" in resp.url.lower():
+    with client:
+        resp = client.post(
+            url,
+            data={
+                "id": clean_wid,
+                "appid": APP_ID,
+                "sessionid": sess_info["cookies"]["sessionid"],
+            },
+            headers={"Referer": f"https://steamcommunity.com/sharedfiles/filedetails/?id={clean_wid}"},
+            timeout=timeout,
+        )
+        if resp.status_code in (401, 403):
             raise SteamAuthRequiredError(tr("Steam session expired; please sign in again.", "Steam 会话已过期，请重新登录。"))
-        payload = {"success": 1}
+        resp.raise_for_status()
+        try:
+            payload = resp.json()
+        except ValueError:
+            if "g_steamID = false" in resp.text or "login" in str(resp.url).lower():
+                raise SteamAuthRequiredError(tr("Steam session expired; please sign in again.", "Steam 会话已过期，请重新登录。")) from None
+            raise RuntimeError(tr("Steam returned an unexpected non-JSON response.", "Steam 返回了非预期的非 JSON 响应。")) from None
+    if not isinstance(payload, dict):
+        raise RuntimeError(tr("Steam returned an unexpected response payload.", "Steam 返回了格式异常的响应。"))
     if payload.get("success") not in (1, True, None):
         raise RuntimeError(str(payload.get("message") or f"Steam error ({payload.get('success')})"))
     clear_browse_cache()
@@ -695,8 +789,7 @@ def unsubscribe_item(wid: str, *, timeout: float = 12.0) -> dict:
     return _mutate_subscription(UNSUBSCRIBE_URL, wid, timeout=timeout)
 
 
-def download_preview_image(url: str, *, timeout: float = 10.0) -> Path | None:
-    """Download and cache a Steam Workshop preview image/GIF safely on disk."""
+def _validate_preview_url(url: object) -> str | None:
     if not isinstance(url, str) or any(ch in url for ch in ("\r", "\n", "\x00")):
         return None
     clean_url = url.strip()
@@ -707,6 +800,10 @@ def download_preview_image(url: str, *, timeout: float = 10.0) -> Path | None:
     ):
         return None
     parsed = urlparse(clean_url)
+    try:
+        _ = parsed.port
+    except ValueError:
+        return None
     if (
         parsed.scheme != "https"
         or parsed.hostname not in ALLOWED_IMAGE_HOSTS
@@ -714,29 +811,84 @@ def download_preview_image(url: str, *, timeout: float = 10.0) -> Path | None:
         or parsed.password is not None
     ):
         return None
+    return clean_url
+
+
+def _prune_preview_cache(cache: Path) -> None:
+    try:
+        if cache.is_symlink() or not cache.is_dir():
+            return
+        entries: list[tuple[float, int, Path]] = []
+        total_bytes = 0
+        for item in cache.glob("*.bin"):
+            try:
+                if item.is_symlink():
+                    continue
+                st = item.stat()
+                entries.append((st.st_mtime, st.st_size, item))
+                total_bytes += st.st_size
+            except OSError:
+                continue
+        entries.sort(key=lambda row: row[0])
+        count = len(entries)
+        for _mtime, size, item in entries:
+            if count <= _MAX_PREVIEW_CACHE_FILES and total_bytes <= _MAX_PREVIEW_CACHE_BYTES:
+                break
+            try:
+                item.unlink(missing_ok=True)
+                count -= 1
+                total_bytes -= size
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
+def download_preview_image(url: str, *, timeout: float = 10.0) -> Path | None:
+    """Download and cache a Steam Workshop preview image/GIF safely on disk."""
+    clean_url = _validate_preview_url(url)
+    if clean_url is None:
+        return None
     cache = _cache_dir()
+    if cache.is_symlink():
+        return None
     cache.mkdir(parents=True, exist_ok=True)
     key = hashlib.sha256(clean_url.encode("utf-8")).hexdigest()
     target = cache / f"{key}.bin"
+    if target.is_symlink():
+        return None
     if target.is_file() and target.stat().st_size > 0:
         return target
-    resp = requests.get(clean_url, headers={"User-Agent": USER_AGENT}, timeout=timeout, stream=True)
-    resp.raise_for_status()
+
+    current_url = clean_url
     chunks = bytearray()
-    for chunk in resp.iter_content(chunk_size=65536):
-        chunks.extend(chunk)
-        if len(chunks) > 12_000_000:
-            raise ValueError("Preview image exceeds 12 MB limit")
+    for hop in range(_MAX_IMAGE_REDIRECTS + 1):
+        with requests.get(
+            current_url,
+            headers={"User-Agent": USER_AGENT},
+            timeout=timeout,
+            stream=True,
+            allow_redirects=False,
+        ) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("location") or ""
+                if not loc or hop >= _MAX_IMAGE_REDIRECTS:
+                    return None
+                next_url = _validate_preview_url(urljoin(current_url, loc))
+                if next_url is None:
+                    return None
+                current_url = next_url
+                continue
+            resp.raise_for_status()
+            for chunk in resp.iter_content(chunk_size=65536):
+                chunks.extend(chunk)
+                if len(chunks) > 12_000_000:
+                    raise ValueError("Preview image exceeds 12 MB limit")
+            break
     if not chunks:
         return None
-    fd, tmp = tempfile.mkstemp(prefix=".thumb-", dir=cache)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(chunks)
-        os.replace(tmp, target)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+    io_utils.atomic_write_bytes(target, bytes(chunks), mode=0o600)
+    _prune_preview_cache(cache)
     return target
 
 

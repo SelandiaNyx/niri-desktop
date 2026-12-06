@@ -30,15 +30,25 @@ for arg in "$@"; do
     esac
 done
 
-REDUNDANT_CANDIDATES=(fuzzel polkit-kde-agent blueman network-manager-applet pavucontrol pavucontrol-qt grim slurp hyprpicker nwg-displays)
-if ! compgen -G '/sys/class/backlight/*' >/dev/null 2>&1; then
-    REDUNDANT_CANDIDATES+=(brightnessctl)
-fi
+REDUNDANT_CANDIDATES=(
+    fuzzel
+    polkit-kde-agent
+    blueman
+    network-manager-applet
+    pavucontrol
+    pavucontrol-qt
+    playerctl
+    bluez-utils
+    brightnessctl
+    grim
+    slurp
+    hyprpicker
+    nwg-displays
+)
 
 BOOST_PACKAGES=(
     networkmanager
     bluez
-    bluez-utils
     scx-scheds
     satty
     btop

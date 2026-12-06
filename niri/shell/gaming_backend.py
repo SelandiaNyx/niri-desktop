@@ -19,11 +19,12 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
-import tempfile
 
 from i18n import tr
+import io_utils
 import software_deps
 
 GLOBAL_CONFLICT_VARS: tuple[str, ...] = (
@@ -84,11 +85,11 @@ OFFICIAL_LAUNCH_TEMPLATES: tuple[dict[str, str], ...] = (
 
 
 def _xdg_config() -> Path:
-    return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    return io_utils.xdg_config_home()
 
 
 def _xdg_data() -> Path:
-    return Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
+    return io_utils.xdg_data_home()
 
 
 def _local_bin() -> Path:
@@ -115,18 +116,7 @@ def legacy_runner_script_path() -> Path:
 
 
 def _atomic_write(path: Path, text: str, *, mode: int = 0o644) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            os.fchmod(fh.fileno(), mode)
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+    io_utils.atomic_write_text(path, text, mode=mode, fsync_dir=True)
 
 
 def _has(pkg: str, binary: str = "", *, installed_pkgs: set[str] | None = None) -> bool:
@@ -225,10 +215,14 @@ def audit_global_conflicts(*, session_env: dict[str, str] | None = None) -> dict
 def clean_legacy_global_overrides(*, touch_systemd: bool = True) -> dict:
     """Remove legacy global gaming overrides so Steam and Lutris manage games without conflict."""
     removed_files: list[str] = []
+    errors: list[str] = []
     for candidate in (legacy_global_env_path(), legacy_runner_env_path(), legacy_runner_script_path()):
         if candidate.is_file() or candidate.is_symlink():
-            candidate.unlink(missing_ok=True)
-            removed_files.append(str(candidate))
+            try:
+                candidate.unlink(missing_ok=True)
+                removed_files.append(str(candidate))
+            except OSError as err:
+                errors.append(f"{candidate}: {err}")
 
     unset_vars: list[str] = []
     if touch_systemd and shutil.which("systemctl"):
@@ -236,16 +230,25 @@ def clean_legacy_global_overrides(*, touch_systemd: bool = True) -> dict:
         active_vars = [var for var in GLOBAL_CONFLICT_VARS if var in env_map]
         if removed_files or active_vars:
             # Flush systemd-environment-d-generator cached entries from deleted environment.d files.
-            subprocess.run(
-                ["systemctl", "--user", "daemon-reload"],
-                capture_output=True, text=True, timeout=6, check=False,
-            )
+            try:
+                subprocess.run(
+                    ["systemctl", "--user", "daemon-reload"],
+                    capture_output=True, text=True, timeout=6, check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as err:
+                errors.append(f"daemon-reload: {err}")
         if active_vars:
-            subprocess.run(
-                ["systemctl", "--user", "unset-environment", *active_vars],
-                capture_output=True, text=True, timeout=4, check=False,
-            )
-            unset_vars = active_vars
+            try:
+                res = subprocess.run(
+                    ["systemctl", "--user", "unset-environment", *active_vars],
+                    capture_output=True, text=True, timeout=4, check=False,
+                )
+                if res.returncode == 0:
+                    unset_vars = active_vars
+                else:
+                    errors.append((res.stderr or res.stdout).strip()[:160] or "unset-environment failed")
+            except (OSError, subprocess.SubprocessError) as err:
+                errors.append(f"unset-environment: {err}")
 
     stripped_mangohud = False
     mh_path = mangohud_conf_path()
@@ -266,6 +269,7 @@ def clean_legacy_global_overrides(*, touch_systemd: bool = True) -> dict:
         "removed_files": removed_files,
         "unset_vars": unset_vars,
         "stripped_mangohud_timing": stripped_mangohud,
+        "errors": errors,
         "audit": audit_global_conflicts(session_env={} if not touch_systemd else None),
     }
 
@@ -351,6 +355,12 @@ def read_waydroid_multiwindow() -> bool:
     if not shutil.which("waydroid"):
         return False
     try:
+        st = subprocess.run(
+            ["waydroid", "status"],
+            capture_output=True, text=True, timeout=3,
+        )
+        if st.returncode != 0 or not re.search(r"^\s*Session:\s*RUNNING\b", st.stdout, re.M):
+            return False
         res = subprocess.run(
             ["waydroid", "prop", "get", "persist.waydroid.multi_windows"],
             capture_output=True, text=True, timeout=4,
@@ -367,8 +377,8 @@ def _parse_kv_file(path: Path) -> tuple[dict[str, str], dict[str, int]]:
         return vals, lines_map
     try:
         for lineno, raw in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
-            s = raw.strip()
-            if not s or s.startswith("#"):
+            s = raw.split("#", 1)[0].strip()
+            if not s:
                 continue
             if "=" in s:
                 k, v = s.split("=", 1)
@@ -382,15 +392,21 @@ def _parse_kv_file(path: Path) -> tuple[dict[str, str], dict[str, int]]:
     return vals, lines_map
 
 
+def _kv_truthy(vals: dict[str, str], key: str) -> bool:
+    if key not in vals:
+        return False
+    return vals[key].strip().lower() not in ("0", "false", "no", "off", "")
+
+
 def read_applied_state() -> dict[str, dict]:
     """Read real on-disk MangoHud display-only appearance settings."""
     out: dict[str, dict] = {}
     mh_path = mangohud_conf_path()
     mh_vals, mh_lines = _parse_kv_file(mh_path)
     if mh_path.is_file():
-        if "fps_only" in mh_vals:
+        if _kv_truthy(mh_vals, "fps_only"):
             preset, p_line = "fps", mh_lines.get("fps_only")
-        elif "full" in mh_vals:
+        elif _kv_truthy(mh_vals, "full"):
             preset, p_line = "full", mh_lines.get("full")
         else:
             preset, p_line = "compact", mh_lines.get("horizontal", 1)

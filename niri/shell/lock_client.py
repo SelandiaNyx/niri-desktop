@@ -15,15 +15,18 @@ import os
 from pathlib import Path
 import re
 import select
+import signal
 import socket
+import stat
 import subprocess
 import sys
 
 from i18n import tr
-from lock_session import (ENVIRONMENT_KEYS, confirmed, display_identity, paths, process_identity,
-                          read_record, write_record)
+from lock_session import (ENVIRONMENT_KEYS, MAX_LOCK_LOG_BYTES, confirmed, display_identity, paths,
+                          process_identity, read_record, write_record)
 
 KEY = re.compile(r"[0-9a-f]{20}")
+MAX_REQUEST_BYTES = 65536
 
 
 def runtime_directory():
@@ -58,9 +61,22 @@ def validate_request(data):
 def load_request(key):
     runtime = runtime_directory()
     request_path = (runtime / ("selandia-lock-" + key)).with_suffix(".request")
-    if request_path.is_symlink():
-        raise RuntimeError("Lock request is not a regular file")
-    return runtime, validate_request(json.loads(request_path.read_text()))
+    fd = os.open(request_path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise RuntimeError("Lock request is not a trusted regular file")
+        if info.st_size > MAX_REQUEST_BYTES:
+            raise ValueError("Lock request is too large")
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            fd = -1
+            raw = stream.read(MAX_REQUEST_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw.encode("utf-8")) > MAX_REQUEST_BYTES:
+        raise ValueError("Lock request is too large")
+    return runtime, validate_request(json.loads(raw))
 
 
 def notify_ready():
@@ -81,6 +97,15 @@ def notify_ready():
 
 def note(log_path, message):
     try:
+        try:
+            info = Path(log_path).lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_size > MAX_LOCK_LOG_BYTES:
+                tail = Path(log_path).read_bytes()[-(MAX_LOCK_LOG_BYTES // 2):]
+                fd_t = os.open(log_path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd_t, "wb") as stream:
+                    stream.write(tail)
+        except OSError:
+            pass
         descriptor = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         with os.fdopen(descriptor, "a") as stream:
             stream.write(message.rstrip("\n") + "\n")
@@ -122,11 +147,11 @@ def start_locker(request, display, log_path):
         if process is not None and not confirmed_ok:
             if process.poll() is None:
                 try:
-                    process.terminate()
+                    os.killpg(process.pid, signal.SIGTERM)
                     process.wait(timeout=2)
                 except (OSError, subprocess.TimeoutExpired):
                     try:
-                        process.kill()
+                        os.killpg(process.pid, signal.SIGKILL)
                         process.wait(timeout=2)
                     except (OSError, subprocess.TimeoutExpired):
                         pass
@@ -149,6 +174,7 @@ def serve(key):
                               "锁屏请求与显示标识不匹配。"))
     prefix = runtime / ("selandia-lock-" + key)
     record_path = prefix.with_suffix(".json")
+    recovery_path = prefix.with_suffix(".recovering")
     log_path = prefix.with_suffix(".log")
     if confirmed(read_record(record_path), display):
         # A confirmed lock already exists for this display; never start a second
@@ -160,6 +186,14 @@ def serve(key):
         write_record(record_path, identity)
     except OSError as error:
         note(log_path, "readiness record could not be published: " + str(error))
+    # Persist a recovery marker once a locker reached READY so systemd crash-recovery
+    # restarts exit 3 (retryable up to StartLimitBurst) instead of 1 (prevented forever)
+    # on a transient readiness error such as a GPU reset after resume.
+    try:
+        fd_m = os.open(recovery_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        os.close(fd_m)
+    except OSError:
+        pass
     notify_ready()
     # Keeping the main process alive is what keeps the unit's cgroup alive; the
     # locker is never signalled by this process.
@@ -174,6 +208,7 @@ def serve(key):
         # RestartPreventExitStatus; map runtime locker exit 1/2 to 3 so
         # systemd restarts a crashed locker without spinning on bad startups.
         return returncode if returncode not in (1, 2) else 3
+    recovery_path.unlink(missing_ok=True)
     return 0
 
 
@@ -186,11 +221,15 @@ def main(argv=None):
         return serve(argv[1])
     except Exception as error:
         print(str(error), file=sys.stderr)
+        recovering = False
         try:
-            note((runtime_directory() / ("selandia-lock-" + argv[1])).with_suffix(".log"), str(error))
+            prefix = runtime_directory() / ("selandia-lock-" + argv[1])
+            note(prefix.with_suffix(".log"), str(error))
+            rec = prefix.with_suffix(".recovering")
+            recovering = rec.exists() and not rec.is_symlink()
         except Exception:
             pass
-        return 1
+        return 3 if recovering else 1
 
 
 if __name__ == "__main__":

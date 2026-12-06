@@ -364,16 +364,24 @@ def apply(settings: dict | None = None, *, config_home: Path | None = None, stat
             appearance._commit(writes)
             _write_state(state_path, updated)
         except BaseException:
+            rollback_incomplete = False
             for relative, (before, _r, _a) in plan.items():
                 path = home / relative
-                if before is None:
-                    path.unlink(missing_ok=True)
-                elif application_theme._read(path) != before:
-                    appearance._commit({path: before.encode()})
-            if previous_state is None:
-                state_path.unlink(missing_ok=True)
-            else:
-                appearance._commit({state_path: previous_state.encode()}, private=state_path)
+                try:
+                    if before is None:
+                        path.unlink(missing_ok=True)
+                    elif application_theme._read(path) != before:
+                        appearance._commit({path: before.encode()})
+                except OSError:
+                    rollback_incomplete = True
+            if not rollback_incomplete:
+                try:
+                    if previous_state is None:
+                        state_path.unlink(missing_ok=True)
+                    else:
+                        appearance._commit({state_path: previous_state.encode()}, private=state_path)
+                except OSError:
+                    pass
             raise
     return {"applied": sorted(plan), "kept_user_keys": {key: value for key, value in kept.items() if value},
             "warnings": warnings, "preset": values["preset"], "mode": values["color_mode"],

@@ -104,6 +104,10 @@ class PerformancePage(Gtk.Box):
         self._gpu_filter_custom = False
         self._gpu_show_all_apps = False
         self._populating_gpu_apps = False
+        self._perf_rules_data: dict = {"rules": [], "running": [], "installed": [], "active_matches": []}
+        self._perf_rules_tab: str = "rules"
+        self._perf_rules_show_all: bool = False
+        self._populating_perf_rules: bool = False
         self._waydroid_monitors: list[Gio.FileMonitor] = []
         self._waydroid_monitor_timer: int | None = None
         self._waydroid_igpu_btn: Gtk.Button | None = None
@@ -143,19 +147,19 @@ class PerformancePage(Gtk.Box):
         pack(hw_card, ref_btn)
         grid_add(grid, hw_card)
 
-        auto_card = bento_card(tr("AUTOMATIC GAME MODE SWITCHING", "游戏与日常模式自动切换"),
-                               tr("Switches to Gaming mode when a game window is focused and restores your baseline mode on exit",
-                                  "检测到游戏窗口时自动切换高性能档位，退出后恢复原档位"),
+        auto_card = bento_card(tr("AUTOMATIC PER-APP SCHEDULING", "按运行中应用自动切换调度"),
+                               tr("Switches to an app's assigned mode only while selected apps are running; switching windows never flaps",
+                                  "仅当下方筛选器中的已选应用处于运行状态时自动切档，切窗不来回抖动，全部退出后恢复基础档位"),
                                icon_name="preferences-system-time-symbolic", live=True,
                                panel=self.panel, config_id="niri.games", page_key="performance")
         pack(auto_card, omni_switch(
             self.panel, "perf.auto_dynamic",
-            tr("Auto-switch on game window focus", "检测到游戏窗口时自动切换模式"),
-            tr("Monitors Niri focused windows and GameMode with 2s enter / 4s exit hysteresis",
-               "监听 Niri 焦点窗口与 GameMode 状态（2 秒进入 / 4 秒退回防抖）"),
+            tr("Auto-switch for selected running apps", "仅在已选应用运行时自动切换调度策略"),
+            tr("Monitors open Niri windows with 2s enter / 4s exit hysteresis; unselected apps never trigger switches",
+               "监听 Niri 运行中窗口（2 秒进入 / 4 秒退回防抖），未选中的应用不会触发自动切档"),
             on_change=lambda _v: self.refresh(),
         )[0])
-        pack(auto_card, omni_combo(self.panel, "perf.work_mode", tr("Baseline mode after exiting games", "退出游戏后恢复的基础档位"), [
+        pack(auto_card, omni_combo(self.panel, "perf.work_mode", tr("Baseline mode when no selected app is running", "无已选应用运行时的默认基础档位"), [
             ("eco", tr("Power Saver", "节能模式")),
             ("balanced", tr("Balanced (Recommended)", "平衡模式（推荐）")),
             ("performance", tr("Performance", "高性能")),
@@ -185,6 +189,74 @@ class PerformancePage(Gtk.Box):
                "前台运行游戏时已默认自动静音壁纸，仅在勾选此项时才暂停壁纸画面"),
         )[0])
         grid_add(grid, auto_card)
+
+        self.perf_filter_card = bento_card(
+            tr("APPLICATION SCHEDULING FILTER (RUNNING-APP RULES)", "应用调度筛选器（指定应用与目标策略）"),
+            tr("Only selected apps in this filter trigger auto-switching while running; assign any game or work app to Eco, Balanced, Performance, or Gaming",
+               "只有加入下方筛选器且正在运行的应用才会触发自动切档；可为任意游戏或生产力软件单独指定节能、平衡、高性能或游戏模式"),
+            icon_name="view-list-symbolic", live=True, panel=self.panel,
+        )
+        fbar = pack(self.perf_filter_card, Gtk.Box(spacing=8))
+        self.perf_rule_search = pack(fbar, Gtk.SearchEntry(), True)
+        self.perf_rule_search.set_placeholder_text(tr("Search rules, running windows, or installed apps…", "搜索规则、运行窗口或已安装软件…"))
+        self.perf_rule_search.connect("search-changed", lambda _e: self._rebuild_perf_rule_rows())
+
+        self.perf_tab_rules_btn = style(Gtk.ToggleButton(label=tr("Selected (0)", "已选规则（0）")), "small-button")
+        self.perf_tab_rules_btn.set_active(True)
+        self.perf_tab_rules_btn.connect("toggled", self._on_perf_rule_tab_toggled, "rules")
+        pack(fbar, self.perf_tab_rules_btn)
+
+        self.perf_tab_running_btn = style(Gtk.ToggleButton(label=tr("Running (0)", "当前运行（0）")), "small-button")
+        self.perf_tab_running_btn.connect("toggled", self._on_perf_rule_tab_toggled, "running")
+        pack(fbar, self.perf_tab_running_btn)
+
+        self.perf_tab_installed_btn = style(Gtk.ToggleButton(label=tr("Installed", "已安装软件")), "small-button")
+        self.perf_tab_installed_btn.connect("toggled", self._on_perf_rule_tab_toggled, "installed")
+        pack(fbar, self.perf_tab_installed_btn)
+
+        perf_ref_btn = style(Gtk.Button(label=tr("Refresh", "刷新")), "small-button")
+        perf_ref_btn.connect("clicked", lambda _: self.refresh_perf_rules())
+        pack(fbar, perf_ref_btn)
+
+        self.perf_rules_clear_btn = style(Gtk.Button(label=tr("Clear all", "清空规则")), "small-button")
+        self.perf_rules_clear_btn.set_sensitive(False)
+        self.perf_rules_clear_btn.connect("clicked", lambda _: self._clear_all_perf_rules())
+        pack(fbar, self.perf_rules_clear_btn)
+
+        self.perf_rule_scroll = Gtk.ScrolledWindow()
+        self.perf_rule_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.perf_rule_scroll.set_min_content_height(200)
+        self.perf_rule_scroll.set_max_content_height(340)
+        self.perf_rule_scroll.set_propagate_natural_height(False)
+        self.perf_rule_rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.perf_rule_scroll.add(self.perf_rule_rows)
+        pack(self.perf_filter_card, self.perf_rule_scroll)
+
+        self.perf_rule_footer = pack(self.perf_filter_card, Gtk.Box(spacing=8))
+
+        custom_row = pack(self.perf_filter_card, Gtk.Box(spacing=6))
+        self.perf_custom_match = pack(custom_row, Gtk.Entry(), True)
+        self.perf_custom_match.set_placeholder_text(tr("app_id or process (e.g. blender, gamescope, cargo)", "app_id 或进程名（如 blender / gamescope / cargo）"))
+        self.perf_custom_title = pack(custom_row, Gtk.Entry(), True)
+        self.perf_custom_title.set_placeholder_text(tr("Optional title keyword (e.g. AzurPromilia)", "可选窗口标题关键词（如 AzurPromilia）"))
+        self.perf_custom_proc = Gtk.CheckButton(label=tr("Background process", "含后台进程"))
+        self.perf_custom_proc.set_tooltip_text(tr("Also match headless/CLI processes by /proc/<pid>/comm", "同时按进程名匹配无窗口的后台/命令行程序"))
+        pack(custom_row, self.perf_custom_proc)
+        self.perf_custom_mode = Gtk.ComboBoxText()
+        for mid, mlbl in self._perf_target_mode_choices(include_off=False):
+            self.perf_custom_mode.append(mid, mlbl)
+        self.perf_custom_mode.set_active_id("performance")
+        pack(custom_row, self.perf_custom_mode)
+        add_btn = style(Gtk.Button(label=tr("Add rule", "添加规则")), "accent-button")
+        add_btn.connect("clicked", lambda _: self._add_custom_perf_rule())
+        pack(custom_row, add_btn)
+
+        pack(self.perf_filter_card, wrap_label(
+            tr("Alt-Tabbing to other windows never drops the active mode while a selected app stays open. When multiple selected apps run together, the highest-priority target mode applies (Gaming > Performance > Balanced > Power Saver).",
+               "只要已选应用仍在运行，切窗到浏览器或终端不会回退档位；多个已选应用同时运行时自动采用最高优先级策略（游戏 > 高性能 > 平衡 > 节能）。"),
+            "hint",
+        ))
+        grid_add(grid, self.perf_filter_card, full_width=True)
         return page
 
     def _build_cpu(self, wide: bool) -> Gtk.Box:
@@ -498,12 +570,13 @@ class PerformancePage(Gtk.Box):
         panel_configs.open_config(self.panel, "sys.zram", show_diff=True, proposed_text=rendered)
 
     def _restart_zram_now(self):
+        fs_type = self.zram_fs_combo.get_active_id() or "swap"
+        unit = "dev-zram0.swap" if fs_type == "swap" else "systemd-zram-setup@zram0.service"
+
         def op():
             reload_fn = getattr(polkit_helper, "daemon_reload", None)
             if callable(reload_fn):
                 reload_fn()
-            fs_type = self.zram_fs_combo.get_active_id() or "swap"
-            unit = "dev-zram0.swap" if fs_type == "swap" else "systemd-zram-setup@zram0.service"
             return polkit_helper.systemctl_system("restart", unit)
 
         self.panel.work(
@@ -514,11 +587,51 @@ class PerformancePage(Gtk.Box):
         )
 
     def _save_earlyoom_structured(self):
+        mem_warn = self.eo_mem_warn.get_text().strip()
+        mem_kill = self.eo_mem_kill.get_text().strip()
+        swap_warn = self.eo_swap_warn.get_text().strip()
+        swap_kill = self.eo_swap_kill.get_text().strip()
+        for label_en, label_zh, warn_s, kill_s in (
+            ("Memory", "内存", mem_warn, mem_kill),
+            ("Swap", "交换空间", swap_warn, swap_kill),
+        ):
+            if kill_s and not warn_s:
+                self.panel.feedback(
+                    tr(f"{label_en} kill threshold requires a warn threshold",
+                       f"{label_zh}强杀阈值必须同时填写预警阈值"),
+                    True,
+                )
+                return
+            for raw in (warn_s, kill_s):
+                if raw:
+                    try:
+                        num = float(raw)
+                    except ValueError:
+                        self.panel.feedback(
+                            tr(f"Invalid {label_en.lower()} threshold: {raw}",
+                               f"{label_zh}阈值无效：{raw}"),
+                            True,
+                        )
+                        return
+                    if not (0.0 <= num <= 100.0):
+                        self.panel.feedback(
+                            tr(f"{label_en} threshold must be 0–100%",
+                               f"{label_zh}阈值必须在 0–100% 范围内"),
+                            True,
+                        )
+                        return
+            if warn_s and kill_s and float(kill_s) > float(warn_s):
+                self.panel.feedback(
+                    tr(f"{label_en} kill threshold ({kill_s}%) cannot exceed warn threshold ({warn_s}%)",
+                       f"{label_zh}强杀阈值（{kill_s}%）不能高于预警阈值（{warn_s}%）"),
+                    True,
+                )
+                return
         data = {
-            "mem_warn": self.eo_mem_warn.get_text().strip(),
-            "mem_kill": self.eo_mem_kill.get_text().strip(),
-            "swap_warn": self.eo_swap_warn.get_text().strip(),
-            "swap_kill": self.eo_swap_kill.get_text().strip(),
+            "mem_warn": mem_warn,
+            "mem_kill": mem_kill,
+            "swap_warn": swap_warn,
+            "swap_kill": swap_kill,
             "report_interval": self.eo_interval_spin.get_value_as_int(),
             "avoid": list(self._earlyoom_avoid),
             "avoid_anchored": self._earlyoom_avoid_anchored,
@@ -613,7 +726,11 @@ class PerformancePage(Gtk.Box):
                    "已设置 {app} → {mode}（重启该软件后生效）").format(app=app_name, mode=mode_lbl)
             )
 
-        self.panel.work(op, done, lambda err: self.panel.feedback(str(err), True), commit=True)
+        def on_err(err):
+            self._rebuild_gpu_app_rows()
+            self.panel.feedback(str(err), True)
+
+        self.panel.work(op, done, on_err, commit=True)
 
     def _reset_all_gpu_prefs(self):
         def op():
@@ -1148,6 +1265,336 @@ class PerformancePage(Gtk.Box):
     def cycle_subtab(self, delta: int):
         self.subtabs.cycle(delta)
 
+    def _perf_target_mode_choices(self, *, include_off: bool = True) -> list[tuple[str, str]]:
+        items: list[tuple[str, str]] = []
+        if include_off:
+            items.append(("off", tr("Do not auto-switch", "不自动切换")))
+        items.extend([
+            ("performance", tr("Performance", "高性能")),
+            ("gaming", tr("Gaming", "游戏模式")),
+            ("balanced", tr("Balanced", "平衡模式")),
+            ("eco", tr("Power Saver", "节能模式")),
+        ])
+        return items
+
+    def _on_perf_rule_tab_toggled(self, btn: Gtk.ToggleButton, tab_key: str):
+        if self._populating_perf_rules:
+            return
+        all_tabs = (
+            ("rules", self.perf_tab_rules_btn),
+            ("running", self.perf_tab_running_btn),
+            ("installed", self.perf_tab_installed_btn),
+        )
+        if not btn.get_active():
+            if not any(w.get_active() for _k, w in all_tabs):
+                self._populating_perf_rules = True
+                try:
+                    btn.set_active(True)
+                finally:
+                    self._populating_perf_rules = False
+            return
+        self._perf_rules_tab = tab_key
+        self._perf_rules_show_all = False
+        self._populating_perf_rules = True
+        try:
+            for key, widget in all_tabs:
+                if widget.get_active() != (key == tab_key):
+                    widget.set_active(key == tab_key)
+        finally:
+            self._populating_perf_rules = False
+        self._rebuild_perf_rule_rows()
+
+    def refresh_perf_rules(self):
+        apps_snapshot = self._gpu_routing_data.get("apps")
+        installed = list(apps_snapshot) if apps_snapshot else None
+        self.panel.work(lambda: perf_backend.list_selectable_apps(installed_apps=installed), self._render_perf_rules)
+
+    def _render_perf_rules(self, data: dict):
+        self._perf_rules_data = data or {"rules": [], "running": [], "installed": [], "active_matches": []}
+        rules = self._perf_rules_data.get("rules") or []
+        running = self._perf_rules_data.get("running") or []
+        self.perf_tab_rules_btn.set_label(tr(f"Selected ({len(rules)})", f"已选规则（{len(rules)}）"))
+        self.perf_tab_running_btn.set_label(tr(f"Running ({len(running)})", f"当前运行（{len(running)}）"))
+        self.perf_rules_clear_btn.set_sensitive(bool(rules))
+        self._rebuild_perf_rule_rows()
+
+    def _rebuild_perf_rule_rows(self):
+        self._populating_perf_rules = True
+        try:
+            for ch in self.perf_rule_rows.get_children():
+                ch.destroy()
+            for ch in self.perf_rule_footer.get_children():
+                ch.destroy()
+
+            query = (self.perf_rule_search.get_text() or "").strip().casefold()
+            tab = self._perf_rules_tab
+            if tab == "rules":
+                items = list(self._perf_rules_data.get("rules") or [])
+            elif tab == "running":
+                items = list(self._perf_rules_data.get("running") or [])
+            else:
+                items = list(self._perf_rules_data.get("installed") or [])
+
+            if query:
+                filtered = []
+                for item in items:
+                    hay = " ".join((
+                        str(item.get("label") or ""),
+                        str(item.get("name_en") or ""),
+                        str(item.get("match") or ""),
+                        str(item.get("title") or ""),
+                        str(item.get("desktop_id") or ""),
+                        " ".join(item.get("aliases") or ()),
+                    )).casefold()
+                    if query in hay:
+                        filtered.append(item)
+            else:
+                filtered = items
+
+            if not filtered:
+                if tab == "rules" and not query:
+                    msg = tr(
+                        "No apps selected yet. Switch to “Running” or “Installed” above, or add a custom rule below — unselected apps will never trigger automatic mode changes.",
+                        "尚未添加任何应用规则。可点击上方「当前运行」或「已安装软件」直接勾选，或在下方添加自定义规则；筛选器为空时不会触发自动切档。",
+                    )
+                elif tab == "running" and not query:
+                    msg = tr("No open Niri windows detected.", "未检测到正在运行的 Niri 窗口。")
+                else:
+                    msg = tr("No matching applications or rules.", "未找到匹配的应用或规则。")
+                pack(self.perf_rule_rows, wrap_label(msg, "hint"))
+                self.perf_rule_rows.show_all()
+                self.perf_rule_footer.show_all()
+                return
+
+            limit = len(filtered) if (self._perf_rules_show_all or query or tab != "installed") else 60
+            visible = filtered[:limit]
+
+            for item in visible:
+                info_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                info_box._row_expand = True
+                pack(info_box, wrap_label(str(item.get("label") or item.get("match") or ""), "control-label"))
+
+                meta_parts: list[str] = []
+                if item.get("match"):
+                    meta_parts.append(str(item["match"]))
+                if item.get("title"):
+                    meta_parts.append(tr(f"title: {item['title']}", f"标题含：{item['title']}"))
+                elif item.get("window_title") and tab == "running":
+                    wt = str(item["window_title"])[:48]
+                    if wt and wt.lower() != str(item.get("match") or "").lower():
+                        meta_parts.append(wt)
+                if item.get("match_process"):
+                    meta_parts.append(tr("process match", "含后台进程"))
+                pack(info_box, wrap_label(" · ".join(meta_parts) or "—", "hint"))
+
+                row_children: list[Gtk.Widget] = [_app_icon_widget(str(item.get("icon") or "")), info_box]
+                if item.get("is_running"):
+                    row_children.append(status_badge(tr("Running", "运行中"), "ok"))
+
+                if tab == "rules":
+                    combo = Gtk.ComboBoxText()
+                    for mid, mlbl in self._perf_target_mode_choices(include_off=False):
+                        combo.append(mid, mlbl)
+                    combo.set_active_id(item["mode"])
+                    combo.set_valign(Gtk.Align.CENTER)
+                    combo.connect("changed", self._on_perf_rule_mode_changed, dict(item), False)
+                    row_children.append(combo)
+
+                    sw = Gtk.Switch()
+                    sw.set_valign(Gtk.Align.CENTER)
+                    sw.set_active(bool(item.get("enabled", True)))
+                    sw.set_tooltip_text(tr("Enable or pause this rule", "启用或暂停该规则"))
+                    sw.connect("state-set", self._on_perf_rule_toggled, item["id"])
+                    row_children.append(sw)
+
+                    rm_btn = style(Gtk.Button(label="×"), "flat")
+                    rm_btn.set_valign(Gtk.Align.CENTER)
+                    rm_btn.set_tooltip_text(tr("Remove rule", "移除规则"))
+                    rm_btn.connect("clicked", lambda _b, rid=item["id"], lbl=item["label"]: self._remove_perf_rule(rid, lbl))
+                    row_children.append(rm_btn)
+                else:
+                    active_mode = item.get("configured_mode") or "off"
+                    if active_mode != "off":
+                        row_children.append(status_badge(perf_backend.mode_meta(active_mode)["short"], "info"))
+                    combo = Gtk.ComboBoxText()
+                    for mid, mlbl in self._perf_target_mode_choices(include_off=True):
+                        combo.append(mid, mlbl)
+                    combo.set_active_id(active_mode)
+                    combo.set_valign(Gtk.Align.CENTER)
+                    combo.connect("changed", self._on_perf_rule_mode_changed, dict(item), True)
+                    row_children.append(combo)
+
+                pack(self.perf_rule_rows, data_row(*row_children))
+
+            if len(filtered) > len(visible):
+                pack(self.perf_rule_footer, wrap_label(
+                    tr("Showing first {shown} of {total} apps — use search to filter",
+                       "当前显示前 {shown} / {total} 个应用，请输入关键词快速筛选").format(
+                        shown=len(visible), total=len(filtered),
+                    ),
+                    "hint",
+                ), True)
+                show_all_btn = style(
+                    Gtk.Button(label=tr("Show all ({total})", "显示全部（{total}）").format(total=len(filtered))),
+                    "small-button",
+                )
+                def _expand(_btn):
+                    self._perf_rules_show_all = True
+                    self._rebuild_perf_rule_rows()
+                show_all_btn.connect("clicked", _expand)
+                pack(self.perf_rule_footer, show_all_btn)
+
+            self.perf_rule_rows.show_all()
+            self.perf_rule_footer.show_all()
+        finally:
+            self._populating_perf_rules = False
+
+    def _on_perf_rule_mode_changed(self, combo: Gtk.ComboBoxText, item: dict, allow_off: bool):
+        if self._populating_perf_rules:
+            return
+        chosen = combo.get_active_id() or ""
+        if not chosen:
+            return
+        rule_id = str(item.get("rule_id") or item.get("id") or "")
+        label = str(item.get("label") or item.get("match") or rule_id)
+        if allow_off and chosen == "off":
+            self._remove_perf_rule(rule_id, label)
+            return
+        existing = next(
+            (r for r in (self._perf_rules_data.get("rules") or ()) if str(r.get("id") or "") == rule_id),
+            None,
+        )
+        if existing is not None:
+            payload = {
+                "id": rule_id,
+                "label": str(existing.get("label") or label),
+                "match": str(existing.get("match") or item.get("match") or ""),
+                "title": str(existing.get("title") or item.get("title") or ""),
+                "aliases": list(existing.get("aliases") or item.get("aliases") or ()),
+                "mode": chosen,
+                "enabled": bool(existing.get("enabled", True)),
+                "match_process": bool(existing.get("match_process", False)),
+                "icon": str(existing.get("icon") or item.get("icon") or ""),
+            }
+        else:
+            payload = {
+                "id": rule_id,
+                "label": label,
+                "match": str(item.get("match") or ""),
+                "title": str(item.get("title") or ""),
+                "aliases": list(item.get("aliases") or ()),
+                "mode": chosen,
+                "enabled": bool(item.get("enabled", True)) if not allow_off else True,
+                "match_process": bool(item.get("match_process", False)),
+                "icon": str(item.get("icon") or ""),
+            }
+        apps_snapshot = self._gpu_routing_data.get("apps")
+        installed = list(apps_snapshot) if apps_snapshot else None
+        def op():
+            perf_backend.upsert_app_rule(payload)
+            tweaks.notify_bar_prefs_changed()
+            return perf_backend.read_state(detailed=True), perf_backend.list_selectable_apps(installed_apps=installed)
+        def done(res):
+            st, selectable = res
+            self._render_perf_rules(selectable)
+            self._render_hw(st)
+            self.panel.feedback(
+                tr("Rule saved: {app} → {mode}", "已保存调度规则：{app} → {mode}").format(
+                    app=label, mode=perf_backend.mode_meta(chosen)["label"],
+                )
+            )
+        def on_err(err):
+            self._rebuild_perf_rule_rows()
+            self.panel.feedback(str(err), True)
+        self.panel.work(op, done, on_err, commit=True)
+
+    def _on_perf_rule_toggled(self, _switch: Gtk.Switch, state: bool, rule_id: str):
+        if self._populating_perf_rules:
+            return False
+        apps_snapshot = self._gpu_routing_data.get("apps")
+        installed = list(apps_snapshot) if apps_snapshot else None
+        def op():
+            perf_backend.toggle_app_rule(rule_id, bool(state))
+            tweaks.notify_bar_prefs_changed()
+            return perf_backend.read_state(detailed=True), perf_backend.list_selectable_apps(installed_apps=installed)
+        def done(res):
+            st, selectable = res
+            self._render_perf_rules(selectable)
+            self._render_hw(st)
+        def on_err(err):
+            self._rebuild_perf_rule_rows()
+            self.panel.feedback(str(err), True)
+        self.panel.work(op, done, on_err, commit=True)
+        return False
+
+    def _remove_perf_rule(self, rule_id: str, label: str):
+        installed = self._gpu_routing_data.get("apps") or None
+        def op():
+            perf_backend.remove_app_rule(rule_id)
+            tweaks.notify_bar_prefs_changed()
+            return perf_backend.read_state(detailed=True), perf_backend.list_selectable_apps(installed_apps=installed)
+        def done(res):
+            st, selectable = res
+            self._render_perf_rules(selectable)
+            self._render_hw(st)
+            self.panel.feedback(tr("Removed scheduling rule for {app}", "已移除 {app} 的自动调度规则").format(app=label))
+        self.panel.work(op, done, lambda err: self.panel.feedback(str(err), True), commit=True)
+
+    def _clear_all_perf_rules(self):
+        installed = self._gpu_routing_data.get("apps") or None
+        def op():
+            perf_backend.set_app_rules([])
+            tweaks.notify_bar_prefs_changed()
+            return perf_backend.read_state(detailed=True), perf_backend.list_selectable_apps(installed_apps=installed)
+        def done(res):
+            st, selectable = res
+            self._render_perf_rules(selectable)
+            self._render_hw(st)
+            self.panel.feedback(tr("Cleared all app scheduling rules", "已清空全部应用调度规则"))
+        self.panel.work(op, done, lambda err: self.panel.feedback(str(err), True), commit=True)
+
+    def _add_custom_perf_rule(self):
+        match_txt = (self.perf_custom_match.get_text() or "").strip()
+        title_txt = (self.perf_custom_title.get_text() or "").strip()
+        mode_id = self.perf_custom_mode.get_active_id() or "performance"
+        match_proc = bool(self.perf_custom_proc.get_active())
+        if not match_txt and not title_txt:
+            self.panel.feedback(tr("Enter an app_id/process name or window title keyword", "请输入 app_id/进程名或窗口标题关键词"), True)
+            return
+        payload = {
+            "match": match_txt,
+            "title": title_txt,
+            "mode": mode_id,
+            "enabled": True,
+            "match_process": match_proc,
+        }
+        installed = self._gpu_routing_data.get("apps") or None
+        def op():
+            perf_backend.upsert_app_rule(payload)
+            tweaks.notify_bar_prefs_changed()
+            return perf_backend.read_state(detailed=True), perf_backend.list_selectable_apps(installed_apps=installed)
+        def done(res):
+            st, selectable = res
+            self.perf_custom_match.set_text("")
+            self.perf_custom_title.set_text("")
+            self.perf_custom_proc.set_active(False)
+            self._perf_rules_tab = "rules"
+            self._populating_perf_rules = True
+            try:
+                self.perf_tab_rules_btn.set_active(True)
+                self.perf_tab_running_btn.set_active(False)
+                self.perf_tab_installed_btn.set_active(False)
+            finally:
+                self._populating_perf_rules = False
+            self._render_perf_rules(selectable)
+            self._render_hw(st)
+            self.panel.feedback(
+                tr("Added rule: {target} → {mode}", "已添加规则：{target} → {mode}").format(
+                    target=title_txt or match_txt, mode=perf_backend.mode_meta(mode_id)["label"],
+                )
+            )
+        self.panel.work(op, done, lambda err: self.panel.feedback(str(err), True), commit=True)
+
     def refresh(self):
         self.perf_strip.refresh()
 
@@ -1159,9 +1606,10 @@ class PerformancePage(Gtk.Box):
             eo_raw = cfg_backend.read_config("sys.earlyoom").get("content", "")
             eo = config_structured.earlyoom_live_state(eo_raw)
             routing = gpu_routing.read_routing_summary()
+            perf_rules = perf_backend.list_selectable_apps(installed_apps=routing.get("apps"))
             return {
                 "hw": hw, "arc": arc, "zram": zram, "zram_raw": zram_raw,
-                "eo": eo, "eo_raw": eo_raw, "routing": routing,
+                "eo": eo, "eo_raw": eo_raw, "routing": routing, "perf_rules": perf_rules,
             }
 
         self.panel.work(_collect, self._render_all)
@@ -1175,6 +1623,7 @@ class PerformancePage(Gtk.Box):
 
     def _render_all(self, bundle: dict):
         self._render_hw(bundle["hw"])
+        self._render_perf_rules(bundle.get("perf_rules") or {})
         self._render_gpu_routing(bundle["routing"])
         self._render_arc_guard(bundle["arc"])
         self._render_zram(bundle["zram"], bundle["zram_raw"])
@@ -1247,10 +1696,17 @@ class PerformancePage(Gtk.Box):
 
         self.zram_size_entry.set_text(str(disk.get("zram_size", "16384")))
         self.zram_algo_combo.remove_all()
-        algos = zram.get("available_algos") or ["zstd", "lz4", "lzo-rle"]
+        algos = list(zram.get("available_algos") or ["zstd", "lz4", "lzo-rle"])
+        disk_algo = str(disk.get("compression_algorithm") or "zstd").strip() or "zstd"
+        if disk_algo not in algos:
+            algos.append(disk_algo)
         for a in algos:
             self.zram_algo_combo.append(a, a)
-        self.zram_algo_combo.set_active_id(disk.get("compression_algorithm", "zstd"))
+        self.zram_algo_combo.set_active_id(disk_algo)
+        disk_fs = str(disk.get("fs_type") or "swap").strip() or "swap"
+        if not self.zram_fs_combo.set_active_id(disk_fs):
+            self.zram_fs_combo.append(disk_fs, disk_fs)
+            self.zram_fs_combo.set_active_id(disk_fs)
         self.zram_prio_spin.set_value(int(disk.get("swap_priority", 100)))
         self.zram_apply_now_btn.set_sensitive(bool(zram["can_apply_now"]))
 
@@ -1291,12 +1747,20 @@ class PerformancePage(Gtk.Box):
             strip.update_manual(sync, "/etc/default/earlyoom", values_text=state_lbl, detail=eo.get("detail", ""))
 
     def _render_hw(self, st: dict):
-        auto_lbl = tr("Active (Auto)", "自动切换运行中") if st.get("auto_dynamic") else tr("Manual Lock", "手动锁定")
+        enabled_rules = [r for r in (st.get("app_rules") or []) if r.get("enabled", True)]
+        if st.get("auto_dynamic"):
+            auto_lbl = (
+                tr(f"Active ({len(enabled_rules)} app rules)", f"已开启（{len(enabled_rules)} 条应用规则）")
+                if enabled_rules
+                else tr("Active (no apps selected)", "已开启（筛选器为空）")
+            )
+        else:
+            auto_lbl = tr("Manual Lock", "手动锁定")
         subs = ", ".join(st.get("subsystems_applied") or []) or tr("None / Baseline", "基线就绪")
         self._fill_rows(self.hw_rows, (
             (tr("Active mode", "当前性能模式"), f"{st['glyph']} {st['label']}", "ok"),
             (tr("Auto switching", "自动模式切换"), auto_lbl, "ok" if st.get("auto_dynamic") else "info"),
-            (tr("Work baseline", "退出游戏恢复档位"), perf_backend.mode_meta(st.get("work_mode", "balanced"))["label"], "info"),
+            (tr("Baseline mode", "默认基础档位"), perf_backend.mode_meta(st.get("work_mode", "balanced"))["label"], "info"),
             (tr("Last switch reason", "最近切换原因"), st.get("reason") or tr("Manual / Startup", "初始基线"), "info"),
             (tr("Active subsystems", "联动子系统"), subs, "info"),
             (tr("GameMode daemon", "GameMode 守护"),
@@ -1338,8 +1802,8 @@ class PerformancePage(Gtk.Box):
             (tr("Cooling fans", "显卡风扇转速"), g_fan, "info"),
         ))
 
-        zram_algo = _read_live_zram_algorithm(st)
         if st.get("zram_active"):
+            zram_algo = _read_live_zram_algorithm(st)
             zram_lbl = (
                 tr("Active ({algo})", "运行中（{algo}）").format(algo=zram_algo)
                 if zram_algo

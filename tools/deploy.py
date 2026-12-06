@@ -13,8 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from transactions import Transaction, atomic_bytes, file_value
 
 ROOT = Path(__file__).resolve().parent.parent
-CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "selandia-niri"
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+STATE = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state")) / "selandia-niri"
 MANIFEST = STATE / "install.json"
 
 
@@ -42,6 +42,7 @@ MANAGED_PATHS = {
     "systemd/user/selandia-lock@.service",
     "systemd/user/swaync.service.d/10-selandia.conf",
     "xdg-desktop-portal/niri-portals.conf",
+    "xdg-desktop-portal-wlr/config",
 }
 REQUIRED_SOURCES = (
     "tools/run_tests.py",
@@ -59,7 +60,7 @@ REQUIRED_SOURCES = (
     "systemd/selandia-niri@wallpaper.service.d/10-audio-order.conf",
     "systemd/selandia-lock@.service.in", "systemd/swaync.service.d/10-selandia.conf.in",
     "niri/shell/lock_client.py",
-    "portals/niri-portals.conf", "niri/config.kdl", "niri/preview.kdl", "niri/monitor.kdl",
+    "portals/niri-portals.conf", "portals/xdg-desktop-portal-wlr.conf", "niri/config.kdl", "niri/preview.kdl", "niri/monitor.kdl",
     "niri/assets/selandia-glass.svg", "niri/assets/icons/input-keyboard-symbolic.svg",
     "niri/assets/anime/README.md",
     "niri/assets/anime/mascot-full.png", "niri/assets/anime/mascot-gemini.png",
@@ -147,7 +148,7 @@ REQUIRED_SOURCES = (
     "niri/shell/application_theme.py", "niri/shell/fcitx5_theme.py",
     "niri/shell/terminal_theme.py", "niri/shell/mpv_theme.py",
     "niri/shell/panel_motion.py",
-    "niri/shell/settings_navigation.py", "niri/shell/scroll_guard.py", "niri/shell/i18n.py",
+    "niri/shell/settings_navigation.py", "niri/shell/scroll_guard.py", "niri/shell/i18n.py", "niri/shell/io_utils.py",
     "niri/shell/system_settings.py", "niri/shell/system_controls.py", "niri/shell/ui_assets.py",
     "niri/shell/session_settings.py",
     "niri/shell/session_cleanup.py",
@@ -172,10 +173,15 @@ REQUIRED_SOURCES = (
 
 
 def systemd_quote(path):
-    return '"' + str(path).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"'
+    raw = str(path)
+    if any(ch in raw for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"systemd path contains forbidden control character: {raw!r}")
+    return '"' + raw.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"'
 
 
 def python_command():
+    if os.path.isfile("/usr/bin/python3") and os.access("/usr/bin/python3", os.X_OK):
+        return "/usr/bin/python3"
     return shutil.which("python3") or sys.executable
 
 
@@ -201,6 +207,7 @@ def desired():
         "systemd/user/selandia-lock@.service": {"text": lock},
         "systemd/user/swaync.service.d/10-selandia.conf": {"text": swaync},
         "xdg-desktop-portal/niri-portals.conf": {"link": str(ROOT / "portals/niri-portals.conf")},
+        "xdg-desktop-portal-wlr/config": {"link": str(ROOT / "portals/xdg-desktop-portal-wlr.conf")},
     }
 
 
@@ -282,7 +289,13 @@ def check_coordinator(*, defer=False):
 def deployment_lock():
     """A second setup must not back up half of another setup's transaction."""
     STATE.mkdir(parents=True, exist_ok=True)
-    with (STATE / "deploy.lock").open("a") as lock:
+    lock_path = STATE / "deploy.lock"
+    flags = os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as error:
+        raise RuntimeError(tr("Cannot open deployment lock file.", "无法打开部署锁文件。")) from error
+    with os.fdopen(fd, "a+") as lock:
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
@@ -478,19 +491,19 @@ def uninstall(*, defer=False):
     data = read_manifest(allow_missing=True)
     try:
         was_active = subprocess.run(["systemctl", "--user", "is-active", "--quiet", "selandia-niri.target"], check=False, timeout=5).returncode == 0
-    except FileNotFoundError as error:
-        raise RuntimeError(tr("Cannot stop desktop services: systemctl is missing; configuration was not changed.",
-                              "无法停止桌面服务：缺少 systemctl；配置未改动。")) from error
+    except (FileNotFoundError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(tr("Cannot stop desktop services: systemctl is unavailable or timed out; configuration was not changed.",
+                              "无法停止桌面服务：systemctl 不可用或超时；配置未改动。")) from error
     state_times = (STATE.stat().st_atime_ns, STATE.stat().st_mtime_ns)
     pending = transaction({"action": "uninstall", "was_active": was_active})
     pending.save()  # Includes service state before stop, even before the first file move.
     try:
         result = subprocess.run(["systemctl", "--user", "stop", "selandia-niri.target"], check=False, timeout=15)
-    except FileNotFoundError as error:
+    except (FileNotFoundError, subprocess.TimeoutExpired) as error:
         pending.rollback()
         os.utime(STATE, ns=state_times)
-        raise RuntimeError(tr("Cannot stop desktop services: systemctl is missing. Restore systemd and retry as your desktop user; "
-                              "configuration was not changed.", "无法停止桌面服务：缺少 systemctl。请恢复 systemd 后以桌面用户重试；配置未改动。")) from error
+        raise RuntimeError(tr("Cannot stop desktop services: systemctl is unavailable or timed out. Retry as your desktop user; "
+                              "configuration was not changed.", "无法停止桌面服务：systemctl 不可用或超时。请以桌面用户重试；配置未改动。")) from error
     if result.returncode:
         pending.rollback()
         os.utime(STATE, ns=state_times)

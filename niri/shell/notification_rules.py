@@ -105,7 +105,8 @@ class _Rule:
                     return False
                 value = hints.get(key)
             else:
-                value = _URGENCY_NAMES[urgency]
+                idx = urgency if type(urgency) is int and 0 <= urgency < len(_URGENCY_NAMES) else 0
+                value = _URGENCY_NAMES[idx]
             if not isinstance(value, str):
                 return False
             try:

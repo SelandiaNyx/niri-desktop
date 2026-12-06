@@ -77,6 +77,9 @@ class PageHost:
     def _visible_changed(self, _stack, _property):
         name = self.stack.get_visible_child_name()
         if name not in self.entries:
+            previous, self.active = self.active, None
+            if previous is not None and hasattr(self.panel, "_page_hidden"):
+                self.panel._page_hidden(previous)
             return
         if name == self.active:
             return
@@ -98,9 +101,9 @@ class PageHost:
             except (TypeError, RuntimeError):
                 pass
             self._visible_handler = None
-        if self.active is not None and hasattr(self.panel, "_page_hidden"):
-            self.panel._page_hidden(self.active)
-        self.active = None
+        previous, self.active = self.active, None
+        if previous is not None and hasattr(self.panel, "_page_hidden"):
+            self.panel._page_hidden(previous)
         for key in tuple(self.entries):
             if hasattr(self.panel, "_page_dispose"):
                 self.panel._page_dispose(key)

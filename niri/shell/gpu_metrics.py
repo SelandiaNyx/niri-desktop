@@ -63,7 +63,9 @@ def parse_fdinfo(text):
             if key.startswith(prefix):
                 tokens = value.split()
                 amount = _uint(tokens[0]) if tokens else None
-                multiplier = {"": 1, "KiB": 1024, "MiB": 1024 ** 2}.get(tokens[1] if len(tokens) == 2 else "")
+                multiplier = {"": 1, "B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3}.get(
+                    tokens[1] if len(tokens) == 2 else ""
+                )
                 if amount is not None and multiplier is not None and len(tokens) <= 2:
                     memory[kind][key.removeprefix(prefix)] = amount * multiplier
     for key, value in fields.items():
@@ -239,6 +241,7 @@ class DrmClientSampler:
             else:
                 records, missing = self._cached(nodes)
                 if missing:
+                    self._unreadable.clear()
                     records = self._discover(nodes)
                     self._last_scan = now
         else:
@@ -255,13 +258,19 @@ class DrmClientSampler:
                 for engine, (mode, busy, total) in record["engines"].items():
                     capacities[engine] = max(capacities.get(engine, 1), record["capacities"].get(engine, 1))
                     old = previous.get("engines", {}).get(engine) if same_owner else None
-                    baseline = (mode, busy, total, now)
+                    baseline = (mode, busy, total, now, 0)
                     ratio = None
                     if old is not None and old[0] == mode:
+                        old_regress = old[4] if len(old) >= 5 else 0
                         if mode == "cycles" and total < old[2]:
                             pass  # GPU time reset: start a new interval.
                         elif busy < old[1]:
-                            baseline = old  # Kernel permits temporary regression.
+                            # Permit a single minor kernel counter wobble, but reset baseline
+                            # on a real GPU reset (>50% drop) or repeated consecutive regressions.
+                            if old_regress + 1 >= 2 or busy * 2 < old[1]:
+                                baseline = (mode, busy, total, now, 0)
+                            else:
+                                baseline = (old[0], old[1], old[2], old[3], old_regress + 1)
                         else:
                             elapsed = total - old[2] if mode == "cycles" else (now - old[3]) * 1e9
                             if elapsed > 0:

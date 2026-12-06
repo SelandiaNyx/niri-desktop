@@ -5,6 +5,7 @@ DRM connector links select the exact I²C bus; enumeration display numbers are
 deliberately not used because they can change when a monitor is unplugged.
 """
 import argparse
+from contextlib import contextmanager
 import copy
 import hashlib
 import json
@@ -21,6 +22,7 @@ import time
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from i18n import tr
+import io_utils
 
 
 SYSFS = Path("/sys")
@@ -31,6 +33,43 @@ COMMAND_TIMEOUT = 6
 _STEP_REUSE_WINDOW = 2.0
 _lock = threading.RLock()
 _cache = {}
+
+
+@contextmanager
+def ddc_lock(timeout: float = 10.0):
+    """Serialize DDC/CI I²C operations both within this process and across helper processes."""
+    with _lock:
+        lock_path = io_utils.xdg_runtime_dir() / "selandia-ddc.lock"
+        try:
+            cm = io_utils.reentrant_file_lock(lock_path, timeout=timeout)
+        except OSError:
+            cm = None
+        if cm is None:
+            yield
+            return
+        try:
+            with cm:
+                yield
+        except TimeoutError as error:
+            raise RuntimeError(tr("Brightness request timed out waiting for DDC/CI lock", "等待显示器 DDC/CI 总线锁超时")) from error
+        except OSError:
+            yield
+
+
+def discover_ddc_buses() -> list[int]:
+    """Return attached DDC I²C bus numbers via cheap sysfs discovery (no ddcutil I/O)."""
+    if read_state is not _DEFAULT_READ_STATE:
+        st = read_state()
+        return [
+            int(dev["bus"])
+            for dev in (st.get("devices") or [])
+            if dev.get("backend") == "ddc" and dev.get("bus") is not None
+        ]
+    return [
+        int(dev["bus"])
+        for dev in _discover()
+        if dev.get("backend") == "ddc" and dev.get("bus") is not None
+    ]
 
 
 def _text(path):
@@ -44,7 +83,7 @@ def _run(arguments):
     try:
         result = subprocess.run(arguments, capture_output=True, text=True,
                                 timeout=COMMAND_TIMEOUT,
-                                env=dict(os.environ, LC_ALL="C.UTF-8"))
+                                env=io_utils.c_utf8_env())
     except subprocess.TimeoutExpired as error:
         raise RuntimeError(tr("Brightness request timed out; check monitor DDC/CI", "亮度操作超时；请检查显示器 DDC/CI")) from error
     except OSError as error:
@@ -108,10 +147,29 @@ def _discover():
     return devices
 
 
+def _set_backlight_logind(name, target):
+    """Set built-in backlight natively via systemd-logind D-Bus (no brightnessctl required)."""
+    if SYSFS != Path("/sys"):
+        raise RuntimeError("fake sysfs active; skipping host logind D-Bus")
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    bus.call_sync(
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1/session/auto",
+        "org.freedesktop.login1.Session",
+        "SetBrightness",
+        GLib.Variant("(ssu)", ("backlight", str(name), int(target))),
+        None,
+        Gio.DBusCallFlags.NONE,
+        3000,
+        None,
+    )
+
+
 def _read_device(device):
     if device["backend"] == "backlight":
-        if not shutil.which("brightnessctl"):
-            raise RuntimeError(tr("Install brightnessctl with: ", "请安装 brightnessctl：") + "./control.sh repair")
         path = Path(device["path"])
         try:
             current, maximum = int(_text(path / "brightness")), int(_text(path / "max_brightness"))
@@ -139,8 +197,8 @@ def _read_device(device):
 
 
 def read_state(force=False):
-    """Hardware values are cached 5 s; failures 30 s. No brightness is changed."""
-    with _lock:
+    """Hardware values are cached 15 s (READ_INTERVAL); failures 30 s. No brightness is changed."""
+    with ddc_lock():
         now = time.monotonic()
         devices = _discover()
         active = {device["id"] for device in devices}
@@ -173,7 +231,7 @@ def set_percent(device_id, value):
         raise ValueError(tr("Brightness must be 0–100%", "亮度必须在 0–100% 范围内"))
     if not isinstance(device_id, str) or not device_id:
         raise ValueError(tr("Select a brightness device", "请选择亮度设备"))
-    with _lock:
+    with ddc_lock():
         devices = _discover()
         device = next((item for item in devices if item["id"] == device_id), None)
         if device is None:
@@ -188,9 +246,27 @@ def set_percent(device_id, value):
                           percent=cached[1]["percent"], available=True, reason="")
         else:
             _read_device(device)
-        target = round(value * device["maximum"] / 100)
+        target = max(0, min(device["maximum"], round(value * device["maximum"] / 100)))
         if device["backend"] == "backlight":
-            _run(["brightnessctl", "--class=backlight", "--device", device["name"], "set", str(target)])
+            try:
+                _set_backlight_logind(device["name"], target)
+            except Exception as logind_error:
+                sysfs_node = Path(device["path"]) / "brightness"
+                wrote_sysfs = False
+                if os.access(sysfs_node, os.W_OK):
+                    try:
+                        sysfs_node.write_text(f"{target}\n")
+                        wrote_sysfs = True
+                    except OSError:
+                        wrote_sysfs = False
+                if not wrote_sysfs:
+                    if shutil.which("brightnessctl"):
+                        _run(["brightnessctl", "--class=backlight", "--device", device["name"], "set", str(target)])
+                    else:
+                        raise RuntimeError(
+                            tr("Built-in backlight write failed via systemd-logind: ", "无法通过 systemd-logind 调节内置背光：")
+                            + str(logind_error)
+                        ) from logind_error
             _read_device(device)
         else:
             # Recheck EDID/bus after the read so a hotplug cannot redirect a write.
@@ -204,6 +280,7 @@ def set_percent(device_id, value):
 
 
 _DEFAULT_RUN = _run
+_DEFAULT_READ_STATE = read_state
 
 
 def _focused_output():
@@ -224,7 +301,7 @@ def _focused_output():
 def step(direction, device_id=None):
     if direction not in ("up", "down"):
         raise ValueError(tr("Use up or down", "请使用 up 或 down"))
-    with _lock:
+    with ddc_lock():
         discovered = _discover()
         if not discovered:
             raise RuntimeError(tr("No connected brightness device", "未检测到可调亮度的屏幕"))
@@ -251,18 +328,29 @@ def step(direction, device_id=None):
                 device = None
         else:
             device = None
-    if device is None:
-        state = read_state(force=True)
-        devices = [item for item in state["devices"] if item["available"]]
-        focused = _focused_output()
-        device = next((item for item in devices if item["output"] == focused), None)
         if device is None:
-            device = next((item for item in devices if item["backend"] == "backlight"), None)
-        if device is None and len(devices) == 1:
-            device = devices[0]
-        if device is None:
-            raise RuntimeError(state["reason"] or tr("Select a monitor in Control Center", "请在控制中心选择显示器"))
-    return set_percent(device["id"], max(0, min(100, device["percent"] + (5 if direction == "up" else -5))))
+            state = read_state(force=True)
+            devices = [item for item in state["devices"] if item["available"]]
+            focused = _focused_output()
+            device = next((item for item in devices if item["output"] == focused), None)
+            if device is None:
+                device = next((item for item in devices if item["backend"] == "backlight"), None)
+            if device is None and len(devices) == 1:
+                device = devices[0]
+            if device is None:
+                raise RuntimeError(state["reason"] or tr("Select a monitor in Control Center", "请在控制中心选择显示器"))
+        delta = 5 if direction == "up" else -5
+        next_pct = max(0, min(100, device["percent"] + delta))
+        maximum = device.get("maximum")
+        current = device.get("current")
+        if isinstance(maximum, int) and maximum > 0 and isinstance(current, int):
+            raw_target = max(0, min(maximum, round(next_pct * maximum / 100)))
+            # Prevent low-granularity backlights (e.g. max_brightness <= 10) from locking up on round().
+            if direction == "up" and current < maximum and raw_target <= current:
+                next_pct = min(100.0, (current + 1) * 100.0 / maximum)
+            elif direction == "down" and current > 0 and raw_target >= current:
+                next_pct = max(0.0, (current - 1) * 100.0 / maximum)
+        return set_percent(device["id"], next_pct)
 
 
 def main():
