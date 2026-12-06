@@ -189,9 +189,11 @@ def _load_saved() -> dict:
                 merged["auto_vrr_outputs"] = []
             if not isinstance(merged.get("subsystems_applied"), list):
                 merged["subsystems_applied"] = []
-            for str_key in ("source", "reason", "auto_audio_quantum_override"):
+            for str_key in ("source", "reason", "auto_audio_quantum_override", "auto_wallpaper_pause_reason"):
                 if not isinstance(merged.get(str_key), str):
                     merged[str_key] = DEFAULT_POLICY[str_key]
+            if merged.get("auto_wallpaper_pause_reason") not in ("", "gamemode", "eco"):
+                merged["auto_wallpaper_pause_reason"] = ""
         with _SAVED_CACHE_LOCK:
             _SAVED_CACHE = (path_key, mtime_ns, size, _rules.clone_policy(merged))
     except (OSError, ValueError, TypeError):
@@ -710,14 +712,76 @@ def _apply_gaming_dnd(enter_gaming: bool, saved: dict) -> tuple[bool, bool]:
     return False, False
 
 
-def _apply_wallpaper_pause(pause: bool) -> bool:
+_AUTO_WALLPAPER_REASONS: dict[str, str] = {
+    "gaming": "gamemode",
+    "eco": "eco",
+}
+
+
+def _apply_wallpaper_pause_state(pause: bool, *, reason: str | None = None) -> tuple[bool, bool | None]:
     try:
         import wallpaper_remote
-        res = wallpaper_remote.request("set_paused", paused=bool(pause))
-        return res is not wallpaper_remote.NO_SERVICE
+        kwargs: dict[str, object] = {"paused": bool(pause)}
+        if reason is not None:
+            kwargs["source"] = "auto"
+            kwargs["reason"] = str(reason)
+        res = wallpaper_remote.request("set_paused", **kwargs)
+        if res is wallpaper_remote.NO_SERVICE:
+            return False, None
+        return True, bool(res)
     except (ImportError, OSError, RuntimeError, ValueError) as err:
         _sys_common.debug_log(__name__, "wallpaper set_paused", err)
-        return False
+        return False, None
+
+
+def _apply_wallpaper_pause(pause: bool, *, reason: str | None = None) -> bool:
+    ok, _effective = _apply_wallpaper_pause_state(pause, reason=reason)
+    return ok
+
+
+def _release_auto_wallpaper_pause(prev_reason: str) -> tuple[bool, bool | None]:
+    targets = (prev_reason,) if prev_reason in ("gamemode", "eco") else ("gamemode", "eco")
+    all_ok = True
+    last_effective: bool | None = None
+    for token in targets:
+        ok, effective = _apply_wallpaper_pause_state(False, reason=token)
+        if not ok:
+            all_ok = False
+        else:
+            last_effective = effective
+    return all_ok, last_effective
+
+
+def _sync_auto_wallpaper_pause(
+    target_mode: str,
+    *,
+    pause_enabled: bool,
+    auto_wp_paused: bool,
+    prev_reason: str,
+    applied: list[str] | None = None,
+) -> tuple[bool, str]:
+    """Acquire or release performance-mode wallpaper pause without overriding manual pause."""
+    desired = _AUTO_WALLPAPER_REASONS.get(target_mode, "") if pause_enabled else ""
+    if desired:
+        if auto_wp_paused and prev_reason == desired:
+            return True, desired
+        ok, _eff = _apply_wallpaper_pause_state(True, reason=desired)
+        if not ok:
+            return auto_wp_paused, prev_reason
+        if auto_wp_paused and prev_reason and prev_reason != desired:
+            # Release the previous mode's lease only after acquiring the new one (no unpause flicker).
+            _apply_wallpaper_pause_state(False, reason=prev_reason)
+        if applied is not None:
+            applied.append("wallpaper:paused")
+        return True, desired
+    if auto_wp_paused or prev_reason:
+        ok, eff_paused = _release_auto_wallpaper_pause(prev_reason)
+        if ok:
+            if applied is not None:
+                applied.append("wallpaper:kept-paused" if eff_paused else "wallpaper:resumed")
+            return False, ""
+        return auto_wp_paused, prev_reason
+    return False, ""
 
 
 def _apply_wallpaper_game_mute(muted: bool) -> bool:
@@ -780,6 +844,7 @@ def read_state(*, detailed: bool = False) -> dict:
         "gaming_pause_wallpaper": bool(saved.get("gaming_pause_wallpaper", False)),
         "auto_dnd_restorable": bool(saved.get("auto_dnd_restorable", False)),
         "auto_wallpaper_paused": bool(saved.get("auto_wallpaper_paused", False)),
+        "auto_wallpaper_pause_reason": str(saved.get("auto_wallpaper_pause_reason") or ""),
         "auto_audio_quantum_override": str(saved.get("auto_audio_quantum_override") or ""),
         "subsystems_applied": list(saved.get("subsystems_applied") or []),
     }
@@ -835,6 +900,29 @@ def set_auto_policy(*, apply_subsystems: bool = True, **kwargs) -> dict:
                         if not str(item).startswith("pipewire:")
                     ]
                     subs.append(f"pipewire:{q_str}")
+                    saved["subsystems_applied"] = subs
+
+        if "gaming_pause_wallpaper" in kwargs and kwargs["gaming_pause_wallpaper"] is not None:
+            new_wp_pause = bool(saved.get("gaming_pause_wallpaper", False))
+            cur_auto_wp = bool(saved.get("auto_wallpaper_paused", False))
+            cur_auto_reason = str(saved.get("auto_wallpaper_pause_reason") or "")
+            if not dry:
+                wp_events: list[str] = []
+                next_auto_wp, next_auto_reason = _sync_auto_wallpaper_pause(
+                    cur_mode,
+                    pause_enabled=new_wp_pause,
+                    auto_wp_paused=cur_auto_wp,
+                    prev_reason=cur_auto_reason,
+                    applied=wp_events,
+                )
+                saved["auto_wallpaper_paused"] = next_auto_wp
+                saved["auto_wallpaper_pause_reason"] = next_auto_reason
+                if wp_events:
+                    subs = [
+                        item for item in (saved.get("subsystems_applied") or [])
+                        if not str(item).startswith("wallpaper:")
+                    ]
+                    subs.extend(wp_events)
                     saved["subsystems_applied"] = subs
 
         _save_state(saved)
@@ -896,6 +984,8 @@ def set_mode(
         auto_vrr_outputs = list(saved.get("auto_vrr_outputs") or [])
         auto_dnd_restorable = bool(saved.get("auto_dnd_restorable", False))
         auto_wp_paused = bool(saved.get("auto_wallpaper_paused", False))
+        auto_wp_reason = str(saved.get("auto_wallpaper_pause_reason") or "")
+        wp_pause_enabled = bool(saved.get("gaming_pause_wallpaper", False))
         prev_audio_override = str(saved.get("auto_audio_quantum_override") or "")
         audio_override = prev_audio_override
         low_latency_enabled = bool(saved.get("gaming_low_latency_audio", True))
@@ -919,10 +1009,13 @@ def set_mode(
                     dnd_ok, auto_dnd_restorable = _apply_gaming_dnd(True, saved)
                     if dnd_ok:
                         applied.append("swaync:dnd-on")
-                if saved.get("gaming_pause_wallpaper", False):
-                    if _apply_wallpaper_pause(True):
-                        auto_wp_paused = True
-                        applied.append("wallpaper:paused")
+                auto_wp_paused, auto_wp_reason = _sync_auto_wallpaper_pause(
+                    mode_id,
+                    pause_enabled=wp_pause_enabled,
+                    auto_wp_paused=auto_wp_paused,
+                    prev_reason=auto_wp_reason,
+                    applied=applied,
+                )
             else:
                 if auto_vrr_outputs:
                     vrr_ok, auto_vrr_outputs = _apply_niri_vrr(False, saved)
@@ -941,14 +1034,13 @@ def set_mode(
                     dnd_ok, auto_dnd_restorable = _apply_gaming_dnd(False, saved)
                     if dnd_ok:
                         applied.append("swaync:dnd-restored")
-                if mode_id == "eco" and saved.get("gaming_pause_wallpaper", False):
-                    if _apply_wallpaper_pause(True):
-                        auto_wp_paused = True
-                        applied.append("wallpaper:paused")
-                elif auto_wp_paused:
-                    if _apply_wallpaper_pause(False):
-                        auto_wp_paused = False
-                        applied.append("wallpaper:resumed")
+                auto_wp_paused, auto_wp_reason = _sync_auto_wallpaper_pause(
+                    mode_id,
+                    pause_enabled=wp_pause_enabled,
+                    auto_wp_paused=auto_wp_paused,
+                    prev_reason=auto_wp_reason,
+                    applied=applied,
+                )
         else:
             if mode_id not in ("gaming", "performance") or not low_latency_enabled:
                 audio_override = ""
@@ -960,6 +1052,7 @@ def set_mode(
         saved["auto_vrr_outputs"] = auto_vrr_outputs
         saved["auto_dnd_restorable"] = auto_dnd_restorable
         saved["auto_wallpaper_paused"] = auto_wp_paused
+        saved["auto_wallpaper_pause_reason"] = auto_wp_reason
         saved["auto_audio_quantum_override"] = audio_override
         saved["subsystems_applied"] = applied
         if source == "manual":

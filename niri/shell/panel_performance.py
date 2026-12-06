@@ -226,8 +226,8 @@ class PerformancePage(_PerfGpuMixin, _PerfRulesMixin, Gtk.Box):
         pack(auto_card, omni_switch(
             self.panel, "perf.gaming_pause_wallpaper",
             tr("Pause video wallpaper in Gaming or Power Saver mode", "游戏或节能模式下暂停动态视频壁纸"),
-            tr("Foreground games automatically mute wallpaper audio without pausing playback",
-               "前台运行游戏时已默认自动静音壁纸，仅在勾选此项时才暂停壁纸画面"),
+            tr("Foreground games automatically mute wallpaper audio; manually paused wallpapers stay paused on exit",
+               "前台运行游戏时已默认自动静音壁纸；勾选后仅自动暂停，退出时不会恢复你手动暂停的壁纸"),
         )[0])
         grid_add(grid, auto_card)
 

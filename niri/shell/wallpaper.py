@@ -94,6 +94,107 @@ def clean_path(value):
     return Path(value).expanduser().resolve()
 
 
+_PAUSE_REASON_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+_MAX_PAUSE_REASONS = 16
+
+
+def _normalize_pause_reasons(raw) -> list[str]:
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    found: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        token = item.strip().lower()
+        if not token or token == "manual" or not _PAUSE_REASON_RE.fullmatch(token):
+            continue
+        found.add(token)
+        if len(found) >= _MAX_PAUSE_REASONS:
+            break
+    return sorted(found)
+
+
+def _normalize_pause_fields(value: dict) -> tuple[bool, bool, list[str]]:
+    if not isinstance(value, dict):
+        return False, False, []
+    has_manual = type(value.get("manual_paused")) is bool
+    has_auto = isinstance(value.get("auto_pause_reasons"), list)
+    if not has_manual and not has_auto:
+        manual = bool(value.get("paused")) if type(value.get("paused")) is bool else False
+        reasons: list[str] = []
+    else:
+        manual = bool(value.get("manual_paused")) if has_manual else False
+        reasons = _normalize_pause_reasons(value.get("auto_pause_reasons")) if has_auto else []
+    return bool(manual or reasons), manual, reasons
+
+
+def _resolve_pause_origin(source, reason) -> tuple[str, str]:
+    if source is None:
+        if reason is None or reason == "" or reason == "manual":
+            return "manual", "manual"
+        source = "auto"
+    if source == "manual":
+        if reason not in (None, "", "manual"):
+            raise ValueError(tr(
+                "Manual pause does not accept an automatic pause reason",
+                "手动暂停不接受自动暂停原因",
+            ))
+        return "manual", "manual"
+    if source == "auto":
+        raw = "auto" if reason in (None, "") else reason
+        if not isinstance(raw, str):
+            raise ValueError(tr("Invalid automatic pause reason", "自动暂停原因无效"))
+        token = raw.strip().lower()
+        if not token or token == "manual" or not _PAUSE_REASON_RE.fullmatch(token):
+            raise ValueError(tr("Invalid automatic pause reason", "自动暂停原因无效"))
+        return "auto", token
+    raise ValueError(tr("Invalid pause source", "暂停来源无效"))
+
+
+def _apply_pause_transition(before: dict, paused: bool, source: str, reason: str) -> dict:
+    _eff, manual, reasons = _normalize_pause_fields(before)
+    reason_set = set(reasons)
+    if source == "manual":
+        if paused:
+            manual = True
+        else:
+            # Explicit user resume immediately unpauses even if an automatic reason was active.
+            manual = False
+            reason_set.clear()
+    else:
+        if paused:
+            if len(reason_set) >= _MAX_PAUSE_REASONS and reason not in reason_set:
+                raise ValueError(tr("Too many active automatic pause reasons", "活动自动暂停原因过多"))
+            reason_set.add(reason)
+        else:
+            reason_set.discard(reason)
+    next_reasons = sorted(reason_set)
+    next_paused = bool(manual or next_reasons)
+    return {
+        **before,
+        "paused": next_paused,
+        "manual_paused": manual,
+        "auto_pause_reasons": next_reasons,
+    }
+
+
+def pause_status(settings: dict | None = None, *, remote: bool = False) -> dict:
+    """Return effective wallpaper pause status with distinct manual vs automatic reasons."""
+    if settings is None and remote:
+        res = wallpaper_remote.request("pause_status")
+        if res is not wallpaper_remote.NO_SERVICE and isinstance(res, dict):
+            return res
+    current = load_settings() if settings is None else settings
+    paused, manual, reasons = _normalize_pause_fields(current)
+    return {
+        "paused": paused,
+        "manual_paused": manual,
+        "auto_pause_reasons": reasons,
+        "auto_paused": bool(reasons),
+        "reason": "manual" if manual else (reasons[0] if reasons else ""),
+    }
+
+
 def normalize_settings(value):
     try:
         roots = value.get("roots", [])
@@ -115,6 +216,7 @@ def normalize_settings(value):
         except ValueError:
             audio = dict(wallpaper_audio.DEFAULTS)
         registry = wallpaper_playlist.registry(value.get("playlists"), value.get("playlist"), clean_path)
+        paused, manual_paused, auto_pause_reasons = _normalize_pause_fields(value)
         return {"roots": [str(clean_path(p)) for p in roots],
                 "assets": str(clean_path(value["assets"])) if value.get("assets") else "",
                 "selection": selection, "audio": audio,
@@ -127,7 +229,9 @@ def normalize_settings(value):
                 "wallpaper_properties": wallpaper_options.wallpaper_properties(value.get("wallpaper_properties"), clean_path),
                 "presets": wallpaper_options.presets(value.get("presets"), clean_path),
                 "favorites": wallpaper_options.favorites(value.get("favorites"), clean_path),
-                "paused": bool(value.get("paused")) if type(value.get("paused")) is bool else False,
+                "paused": paused,
+                "manual_paused": manual_paused,
+                "auto_pause_reasons": auto_pause_reasons,
                 "monitors": wallpaper_options.monitors(value.get("monitors"), clean_path)}
     except (OSError, ValueError, TypeError):
         return {"roots": [], "assets": "", "selection": None, "audio": dict(wallpaper_audio.DEFAULTS),
@@ -136,7 +240,8 @@ def normalize_settings(value):
                 "rating_filter": dict(wallpaper_options.FILTER), "display": dict(wallpaper_options.DISPLAY),
                 "engine": dict(wallpaper_options.ENGINE), "scene_properties": {},
                 "wallpaper_properties": {}, "presets": {},
-                "favorites": [], "paused": False, "monitors": dict(wallpaper_options.MONITORS)}
+                "favorites": [], "paused": False, "manual_paused": False, "auto_pause_reasons": [],
+                "monitors": dict(wallpaper_options.MONITORS)}
 
 
 _SETTINGS_CACHE: dict[str, tuple[tuple[int, int, int, int] | None, dict]] = {}
@@ -1004,13 +1109,69 @@ def configure_monitors(value, *, handoff=None):
     return result["monitors"]
 
 
-def set_paused(paused, *, handoff=None):
+def set_paused(paused, *, source=None, reason=None, handoff=None):
     flag = bool(paused)
+    src, clean_reason = _resolve_pause_origin(source, reason)
     if handoff is None:
-        remote = wallpaper_remote.request("set_paused", paused=flag)
-        if remote is not wallpaper_remote.NO_SERVICE: return remote
-    result = change_preferences(lambda before: {**before, "paused": flag}, handoff)
-    log_rotation("paused" if flag else "resumed")
+        req_kwargs: dict[str, object] = {"paused": flag}
+        if src == "auto":
+            req_kwargs["source"] = src
+            req_kwargs["reason"] = clean_reason
+        remote = wallpaper_remote.request("set_paused", **req_kwargs)
+        if remote is not wallpaper_remote.NO_SERVICE:
+            return remote
+    if src == "auto":
+        with settings_lock():
+            recover_transition()
+            before = load_settings()
+            after = _apply_pause_transition(before, flag, src, clean_reason)
+            if (
+                after["paused"] == before.get("paused")
+                and after["manual_paused"] == before.get("manual_paused")
+                and after["auto_pause_reasons"] == before.get("auto_pause_reasons")
+            ):
+                return bool(before["paused"])
+            commit_settings(before, after, (lambda: handoff(load_settings())) if handoff else restart_renderer)
+        result = after
+    else:
+        result = change_preferences(
+            lambda before: _apply_pause_transition(before, flag, src, clean_reason),
+            handoff,
+        )
+    log_rotation(
+        "paused" if result["paused"] else "resumed",
+        source=src,
+        reason=clean_reason,
+        manual_paused=result["manual_paused"],
+        auto_pause_reasons=result["auto_pause_reasons"],
+    )
+    return result["paused"]
+
+
+def set_auto_paused(reason: str, paused: bool, *, handoff=None):
+    """Acquire or release a named automatic wallpaper pause reason without clobbering manual pause."""
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError(tr("Invalid automatic pause reason", "自动暂停原因无效"))
+    return set_paused(paused, source="auto", reason=reason, handoff=handoff)
+
+
+def toggle_paused(*, handoff=None):
+    """Toggle manual wallpaper pause/resume (resuming clears active automatic pause reasons)."""
+    if handoff is None:
+        remote = wallpaper_remote.request("toggle_paused")
+        if remote is not wallpaper_remote.NO_SERVICE:
+            return remote
+    result = change_preferences(
+        lambda before: _apply_pause_transition(before, not bool(before.get("paused", False)), "manual", "manual"),
+        handoff,
+    )
+    log_rotation(
+        "paused" if result["paused"] else "resumed",
+        source="manual",
+        reason="manual",
+        manual_paused=result["manual_paused"],
+        auto_pause_reasons=result["auto_pause_reasons"],
+    )
     return result["paused"]
 
 
@@ -1724,7 +1885,7 @@ _DEFAULT_MPV_COMMAND = PlaylistRenderer._mpv_command
 
 _SCHEDULE_RESET_COMMANDS = frozenset({
     "activate", "configure_playlist", "manage_playlists", "configure_display",
-    "configure_engine", "apply_preset", "configure_monitors", "set_paused",
+    "configure_engine", "apply_preset", "configure_monitors", "set_paused", "toggle_paused",
     "configure_rating_filter", "playlist_step",
 })
 
@@ -1851,6 +2012,8 @@ def run_playlist():
     def dispatch(command, values):
         if command == "set_game_mute":
             return supervisor.apply_game_mute(bool(values.get("muted", False)))
+        if command in ("pause_status", "status"):
+            return pause_status(load_settings())
         if command == "reload":
             supervisor.replace(load_settings())
             return True
@@ -1861,7 +2024,7 @@ def run_playlist():
                      "save_preset": save_preset, "delete_preset": delete_preset,
                      "apply_preset": apply_preset, "import_windows_presets": import_windows_presets,
                      "toggle_favorite": toggle_favorite, "configure_monitors": configure_monitors,
-                     "set_paused": set_paused,
+                     "set_paused": set_paused, "toggle_paused": toggle_paused,
                      "set_ratings": set_ratings, "configure_rating_filter": configure_rating_filter,
                      "playlist_step": playlist_step}
         if command not in functions:
@@ -1964,10 +2127,14 @@ def run():
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("list", "run", "set", "add-folder", "dependencies"))
+    parser.add_argument(
+        "action",
+        choices=("list", "run", "set", "add-folder", "dependencies", "pause", "resume", "toggle", "status"),
+    )
     parser.add_argument("path", nargs="?")
     parser.add_argument("--preview", action="store_true")
     parser.add_argument("--assets", default="")
+    parser.add_argument("--reason", default="")
     args = parser.parse_args()
     try:
         if args.action == "run":
@@ -1976,6 +2143,17 @@ if __name__ == "__main__":
             print(json.dumps(discover(), ensure_ascii=False, indent=2))
         elif args.action == "dependencies":
             print(dependency_report())
+        elif args.action == "pause":
+            set_paused(True, reason=args.reason or None)
+            print(json.dumps(pause_status(remote=True), ensure_ascii=False))
+        elif args.action == "resume":
+            set_paused(False, reason=args.reason or None)
+            print(json.dumps(pause_status(remote=True), ensure_ascii=False))
+        elif args.action == "toggle":
+            toggle_paused()
+            print(json.dumps(pause_status(remote=True), ensure_ascii=False))
+        elif args.action == "status":
+            print(json.dumps(pause_status(remote=True), ensure_ascii=False))
         elif not args.path:
             parser.error("path is required")
         elif args.action == "add-folder":
