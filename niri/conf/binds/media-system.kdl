@@ -6,6 +6,8 @@ binds {
     Alt+Print repeat=false hotkey-overlay-title=null { screenshot-window; }
     Mod+Shift+S hotkey-overlay-title="交互截图（选区 / 窗口 / 屏幕）" repeat=false { screenshot; }
     Mod+Shift+C hotkey-overlay-title="原生屏幕取色" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" color-pick"; }
+    Mod+Shift+O hotkey-overlay-title="屏幕识字" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" ocr"; }
+    Mod+Shift+R hotkey-overlay-title="屏幕录制" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" record"; }
     // Niri 26.04 原生动态投屏目标控制（屏幕共享中一键切窗口 / 切整屏 / 隐私黑屏）
     Mod+Ctrl+Shift+W hotkey-overlay-title="动态投屏：设为当前窗口" repeat=false { set-dynamic-cast-window; }
     Mod+Ctrl+Shift+M hotkey-overlay-title="动态投屏：设为当前显示器" repeat=false { set-dynamic-cast-monitor; }

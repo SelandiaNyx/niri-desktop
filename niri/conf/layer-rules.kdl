@@ -1,10 +1,17 @@
 // Selandia Nyx Spatial Architecture · Native Layer-Shell Rules
 // Active structural archetype radii, shadows, and blur flags are dynamically synchronized in theme/theme.kdl.
 
-// Floating spatial overlays (Quick Deck, Omni-Ray, Notifications, Toast, Micro-OSD, Power, Polkit)
+// Floating spatial overlays (Quick Deck, AI Drawer, Omni-Ray, Notifications, Toast, Micro-OSD, Power, Polkit)
 layer-rule {
-    match namespace="^selandia-(deck|omniray|notifications|toast|osd|power|polkit)$"
+    match namespace="^selandia-(deck|ai|omniray|notifications|toast|osd|power|polkit)$"
     geometry-corner-radius 8
+    shadow {
+        on
+        softness 26
+        spread 1
+        offset x=0 y=10
+        color "#0000006b"
+    }
     background-effect {
         blur true
         xray true
@@ -13,7 +20,7 @@ layer-rule {
     }
 }
 
-// Docked architectural edge spine (Nyx Rail — 48px/52px/44px 1.25x integer-aligned)
+// Docked architectural edge spine (Nyx Rail — 4-way Left/Right/Top/Bottom integer-aligned)
 layer-rule {
     match namespace="^selandia-rail$"
     geometry-corner-radius 0
@@ -25,9 +32,9 @@ layer-rule {
     }
 }
 
-// Screencast & screen-share privacy block-out for sensitive notifications, OTPs, clipboard, OSD, and Polkit prompts
+// Screencast & screen-share privacy block-out for sensitive notifications, OTPs, clipboard, AI prompts, OSD, and Polkit prompts
 layer-rule {
-    match namespace="^selandia-(osd|toast|notifications|omniray|polkit)$"
+    match namespace="^selandia-(osd|toast|notifications|omniray|polkit|ai)$"
     block-out-from "screencast"
 }
 
