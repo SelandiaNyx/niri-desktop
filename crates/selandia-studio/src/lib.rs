@@ -107,7 +107,7 @@ pub const STUDIO_DOMAINS: [StudioDomainDescriptor; 10] = [
         icon_name: "network-wireless-symbolic",
         title_zh: "网络、蓝牙与远程",
         title_en: "Network & Remote",
-        subtitle_zh: "Wi-Fi、Bluetooth、SSH 与组网",
+        subtitle_zh: "Wi-Fi、蓝牙、SSH 与组网",
         subtitle_en: "Wi-Fi, Bluetooth, SSH, and Tailscale",
     },
     StudioDomainDescriptor {

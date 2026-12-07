@@ -345,10 +345,11 @@ impl MicroOsdSurface {
         self.active.set(true);
         self.unmap_seq.set(self.unmap_seq.get().wrapping_add(1));
         self.window.set_opacity(1.0);
-        if !self.window.is_visible() {
+        let was_visible = self.window.is_visible();
+        if !was_visible {
             self.window.set_visible(true);
+            apply_empty_input_region(&self.window);
         }
-        apply_empty_input_region(&self.window);
 
         if let Some(prev) = self.hide_timer.borrow_mut().take() {
             prev.remove();

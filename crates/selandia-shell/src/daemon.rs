@@ -49,7 +49,7 @@ use crate::surfaces::quick_deck::QuickDeckSurface;
 use crate::surfaces::rail::NyxRailSurface;
 use crate::surfaces::toast::{ToastItem, ToastOverlaySurface};
 use crate::surfaces::wallpaper::WallpaperSurface;
-use crate::wayland_bridge::WaylandBlurManager;
+use crate::wayland_bridge::{WaylandBlurManager, apply_empty_input_region};
 
 const MAX_ARCHIVED_NOTIFICATIONS: usize = 200;
 const STUDIO_APP_ID: &str = "com.selandianyx.Studio";
@@ -96,6 +96,7 @@ struct MainLoopIpcCall {
 pub struct ShellCoordinator {
     pub model: ShellModel,
     pub css_provider: gtk4::CssProvider,
+    pub dynamic_css_provider: gtk4::CssProvider,
     pub css_cache: HashMap<(String, bool), gtk4::CssProvider>,
     pub css_errors: Rc<RefCell<Vec<String>>>,
     pub blur_mgr: Option<WaylandBlurManager>,
@@ -106,8 +107,14 @@ pub struct ShellCoordinator {
     pub studio_seen_on_niri: bool,
     pub deck_telemetry_timer: Option<glib::SourceId>,
     pub last_deck_hw_sample: Option<Instant>,
+    pub last_surface_transition: Option<Instant>,
+    pub surface_burst_active: bool,
     pub surface_unmap_seq: HashMap<&'static str, u64>,
+    pub input_region_cleared: BTreeSet<&'static str>,
+    pub pending_kb_modes: HashMap<&'static str, (gtk4::ApplicationWindow, KeyboardMode)>,
+    pub kb_flush_scheduled: bool,
     pub notif_drawer_dirty: bool,
+    pub ai_drawer_dirty: bool,
     pub omniray_clip_dirty: bool,
     pub ui_flush_scheduled: bool,
     pub next_ai_request_id: u64,
@@ -170,6 +177,19 @@ impl ShellCoordinator {
             }
         }
 
+        let dynamic_css_provider = gtk4::CssProvider::new();
+        {
+            let errs_clone = Rc::clone(&css_errors);
+            dynamic_css_provider.connect_parsing_error(move |_, section, err| {
+                errs_clone.borrow_mut().push(format!(
+                    "CSS parse error lines {}..{}: {}",
+                    section.start_location().lines() + 1,
+                    section.end_location().lines() + 1,
+                    err
+                ));
+            });
+        }
+
         let active_key = (
             model.snapshot.active_theme_preset.clone(),
             model.snapshot.dark_mode,
@@ -182,9 +202,8 @@ impl ShellCoordinator {
             None
         }
         .unwrap_or_else(|| {
-            let prov = gtk4::CssProvider::new();
-            prov.load_from_string(&compose_full_shell_css(&model.theme));
-            prov
+            dynamic_css_provider.load_from_string(&compose_full_shell_css(&model.theme));
+            dynamic_css_provider.clone()
         });
 
         if let Some(display) = gdk4::Display::default() {
@@ -229,6 +248,7 @@ impl ShellCoordinator {
         let mut coord = Self {
             model,
             css_provider,
+            dynamic_css_provider,
             css_cache,
             css_errors,
             blur_mgr,
@@ -239,8 +259,14 @@ impl ShellCoordinator {
             studio_seen_on_niri: false,
             deck_telemetry_timer: None,
             last_deck_hw_sample: None,
+            last_surface_transition: None,
+            surface_burst_active: false,
             surface_unmap_seq: HashMap::with_capacity(10),
+            input_region_cleared: BTreeSet::new(),
+            pending_kb_modes: HashMap::with_capacity(8),
+            kb_flush_scheduled: false,
             notif_drawer_dirty: false,
+            ai_drawer_dirty: true,
             omniray_clip_dirty: false,
             ui_flush_scheduled: false,
             next_ai_request_id: 1,
@@ -340,12 +366,21 @@ impl ShellCoordinator {
         }
     }
 
+    fn record_surface_transition(&mut self) {
+        let now = Instant::now();
+        self.surface_burst_active = self
+            .last_surface_transition
+            .is_some_and(|prev| now.duration_since(prev) < Duration::from_millis(240));
+        self.last_surface_transition = Some(now);
+    }
+
     fn present_layer_surface(
         &mut self,
         key: &'static str,
         win: &gtk4::ApplicationWindow,
         kb_mode: KeyboardMode,
     ) {
+        self.record_surface_transition();
         let next_seq = self
             .surface_unmap_seq
             .get(key)
@@ -355,27 +390,76 @@ impl ShellCoordinator {
         self.surface_unmap_seq.insert(key, next_seq);
         win.set_opacity(1.0);
         win.set_can_target(true);
-        if gtk4_layer_shell::is_supported() {
-            // Re-apply keyboard interactivity even when still mapped inside the 48ms window.
-            win.set_keyboard_mode(kb_mode);
+        if self.input_region_cleared.remove(key)
+            && let Some(surf) = win.surface()
+        {
+            surf.set_input_region(None);
         }
-        if !win.is_visible() {
+        let was_visible = win.is_visible();
+        if gtk4_layer_shell::is_supported() {
+            if !was_visible {
+                self.pending_kb_modes.remove(key);
+                if win.keyboard_mode() != kb_mode {
+                    win.set_keyboard_mode(kb_mode);
+                }
+            } else {
+                // `zwlr_layer_surface_v1.set_keyboard_interactivity` is double-buffered until
+                // `wl_surface.commit`; coalesce rapid same-turn toggles to prevent socket EAGAIN.
+                self.pending_kb_modes.insert(key, (win.clone(), kb_mode));
+            }
+        }
+        if !was_visible {
             win.set_visible(true);
         }
-        if kb_mode == KeyboardMode::Exclusive {
+        if kb_mode == KeyboardMode::Exclusive && !was_visible {
             win.present();
         }
         win.queue_draw();
     }
 
-    /// Release Wayland keyboard grab (`KeyboardMode::None`), input targeting, and visibility
-    /// opacity in 0ms while deferring `wl_surface` unmap by `48ms` (`schedule_deferred_unmap`)
-    /// so rapid toggles never destroy a swapchain mid-frame (`GDK_FRAME_PREPARING`).
+    fn flush_pending_keyboard_modes(&mut self) {
+        self.kb_flush_scheduled = false;
+        if !gtk4_layer_shell::is_supported() {
+            self.pending_kb_modes.clear();
+            return;
+        }
+        for (_key, (win, mode)) in self.pending_kb_modes.drain() {
+            if win.keyboard_mode() != mode {
+                win.set_keyboard_mode(mode);
+                if win.is_visible() {
+                    win.queue_draw();
+                }
+            }
+        }
+    }
+
+    fn schedule_keyboard_mode_flush(rc_self: &Rc<RefCell<Self>>) {
+        {
+            let mut guard = rc_self.borrow_mut();
+            if guard.pending_kb_modes.is_empty() || guard.kb_flush_scheduled {
+                return;
+            }
+            guard.kb_flush_scheduled = true;
+        }
+        let weak = Rc::downgrade(rc_self);
+        glib::source::idle_add_local_full(glib::Priority::HIGH, move || {
+            if let Some(strong) = weak.upgrade() {
+                strong.borrow_mut().flush_pending_keyboard_modes();
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
+    /// Release Wayland keyboard grab (`KeyboardMode::None`), pointer input targeting, and visual
+    /// opacity in 0ms while deferring `wl_surface` unmap (`schedule_deferred_unmap`) so rapid
+    /// multi-surface bursts never trigger `gtk4-layer-shell` `wl_display_roundtrip()` cascades,
+    /// overflow the Wayland socket buffer, or destroy a swapchain mid-frame (`GDK_FRAME_PREPARING`).
     fn prepare_retire_layer_surface(
         &mut self,
         key: &'static str,
         win: &gtk4::ApplicationWindow,
     ) -> u64 {
+        self.record_surface_transition();
         let next_seq = self
             .surface_unmap_seq
             .get(key)
@@ -384,7 +468,8 @@ impl ShellCoordinator {
             .wrapping_add(1);
         self.surface_unmap_seq.insert(key, next_seq);
         if gtk4_layer_shell::is_supported() {
-            win.set_keyboard_mode(KeyboardMode::None);
+            self.pending_kb_modes
+                .insert(key, (win.clone(), KeyboardMode::None));
         }
         win.set_can_target(false);
         win.set_opacity(0.0);
@@ -397,23 +482,89 @@ impl ShellCoordinator {
         seq: u64,
         win: gtk4::ApplicationWindow,
     ) {
+        // Defer empty `wl_region` click-through mask to the next main-loop idle turn so tight
+        // synchronous toggle bursts never flood `libwayland-client`'s outgoing buffer (`EAGAIN`).
+        let weak_idle = Rc::downgrade(rc_self);
+        let win_idle = win.clone();
+        glib::idle_add_local_once(move || {
+            let Some(strong) = weak_idle.upgrade() else {
+                return;
+            };
+            let mut guard = strong.borrow_mut();
+            if !guard.is_surface_key_open(key)
+                && guard.surface_unmap_seq.get(key).copied() == Some(seq)
+                && win_idle.is_visible()
+                && guard.input_region_cleared.insert(key)
+            {
+                apply_empty_input_region(&win_idle);
+            }
+        });
+        Self::schedule_deferred_unmap_step(rc_self, key, seq, win, Duration::from_millis(48), 0);
+    }
+
+    fn schedule_deferred_unmap_step(
+        rc_self: &Rc<RefCell<Self>>,
+        key: &'static str,
+        seq: u64,
+        win: gtk4::ApplicationWindow,
+        delay: Duration,
+        frame_wait_retries: u8,
+    ) {
         let weak = Rc::downgrade(rc_self);
-        glib::timeout_add_local_once(Duration::from_millis(48), move || {
+        glib::timeout_add_local_once(delay, move || {
             let Some(strong) = weak.upgrade() else {
                 return;
             };
-            let should_unmap = {
+            let (still_stale, burst_active) = {
                 let guard = strong.borrow();
-                !guard.is_surface_key_open(key)
-                    && guard.surface_unmap_seq.get(key).copied() == Some(seq)
+                let stale = !guard.is_surface_key_open(key)
+                    && guard.surface_unmap_seq.get(key).copied() == Some(seq);
+                let active = guard.surface_burst_active
+                    && guard
+                        .last_surface_transition
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(240));
+                (stale, active)
             };
-            if should_unmap {
-                if gtk4_layer_shell::is_supported() {
-                    win.set_keyboard_mode(KeyboardMode::None);
-                }
-                win.set_visible(false);
-                win.set_opacity(1.0);
-                win.set_can_target(true);
+            if !still_stale {
+                return;
+            }
+            if burst_active && frame_wait_retries < 40 {
+                Self::schedule_deferred_unmap_step(
+                    &strong,
+                    key,
+                    seq,
+                    win,
+                    Duration::from_millis(96),
+                    frame_wait_retries.saturating_add(1),
+                );
+                return;
+            }
+            if frame_wait_retries < 44
+                && win
+                    .frame_clock()
+                    .and_then(|clock| clock.current_timings())
+                    .is_some_and(|timings| !timings.is_complete())
+            {
+                Self::schedule_deferred_unmap_step(
+                    &strong,
+                    key,
+                    seq,
+                    win,
+                    Duration::from_millis(34),
+                    frame_wait_retries.saturating_add(1),
+                );
+                return;
+            }
+            if gtk4_layer_shell::is_supported() && win.keyboard_mode() != KeyboardMode::None {
+                win.set_keyboard_mode(KeyboardMode::None);
+            }
+            win.set_visible(false);
+            win.set_opacity(1.0);
+            win.set_can_target(true);
+            if strong.borrow_mut().input_region_cleared.remove(key)
+                && let Some(surf) = win.surface()
+            {
+                surf.set_input_region(None);
             }
         });
     }
@@ -515,6 +666,7 @@ impl ShellCoordinator {
         self.omniray.refresh_results(&self.model);
         self.notif_drawer.sync_from_model(&self.model);
         self.ai_drawer.sync_from_model(&self.model);
+        self.ai_drawer_dirty = false;
         self.power.set_locale(loc);
         self.polkit.set_locale(loc);
         self.osd.set_locale(loc);
@@ -719,7 +871,10 @@ impl ShellCoordinator {
             ShellSurface::AiDrawer => {
                 let win = this.ai_drawer.window.clone();
                 if target_open {
-                    this.ai_drawer.sync_from_model(&this.model);
+                    if this.ai_drawer_dirty {
+                        this.ai_drawer.sync_from_model(&this.model);
+                        this.ai_drawer_dirty = false;
+                    }
                     this.present_layer_surface("selandia-ai", &win, KeyboardMode::Exclusive);
                     this.ai_drawer.grab_initial_focus();
                 } else {
@@ -778,6 +933,7 @@ impl ShellCoordinator {
         let need_deck_timer = this.is_quick_deck_open();
         drop(this);
 
+        Self::schedule_keyboard_mode_flush(rc_self);
         if let Some((key, seq, win)) = pending_unmap {
             Self::schedule_deferred_unmap(rc_self, key, seq, win);
         }
@@ -901,30 +1057,22 @@ impl ShellCoordinator {
                 && (target_font_scale - 1.0).abs() < 1e-4
                 && explicit_corner.is_none();
             let cache_key = (preset.id.to_string(), dark);
+            let mut reparsed_dynamic = false;
             let next_provider = if can_use_default_cache
                 && target_eye_care == EyeCareMode::Comfort
                 && let Some(cached) = self.css_cache.get(&cache_key)
             {
                 cached.clone()
             } else {
-                let prov = gtk4::CssProvider::new();
-                let errs_clone = Rc::clone(&self.css_errors);
-                prov.connect_parsing_error(move |_, section, err| {
-                    errs_clone.borrow_mut().push(format!(
-                        "CSS parse error lines {}..{}: {}",
-                        section.start_location().lines() + 1,
-                        section.end_location().lines() + 1,
-                        err
-                    ));
-                });
-                prov.load_from_string(&compose_full_shell_css(&resolved));
-                if can_use_default_cache && target_eye_care == EyeCareMode::Comfort {
-                    self.css_cache.insert(cache_key, prov.clone());
-                }
-                prov
+                reparsed_dynamic = true;
+                self.dynamic_css_provider
+                    .load_from_string(&compose_full_shell_css(&resolved));
+                self.dynamic_css_provider.clone()
             };
 
-            if let Some(display) = gdk4::Display::default() {
+            if self.css_provider != next_provider
+                && let Some(display) = gdk4::Display::default()
+            {
                 gtk4::style_context_remove_provider_for_display(&display, &self.css_provider);
                 gtk4::style_context_add_provider_for_display(
                     &display,
@@ -934,6 +1082,9 @@ impl ShellCoordinator {
             }
             self.css_provider = next_provider;
             self.drain_css_errors();
+            if reparsed_dynamic {
+                trim_allocator_memory();
+            }
 
             self.model.theme = resolved.clone();
             self.model.snapshot.active_theme_preset = preset.id.to_string();
@@ -3010,8 +3161,13 @@ fn trim_allocator_memory() {
 async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>) {
     let layer_supported = gtk4_layer_shell::is_supported();
     {
-        let guard = rc_coord.borrow();
+        let mut guard = rc_coord.borrow_mut();
+        if guard.ai_drawer_dirty {
+            guard.ai_drawer.sync_from_model(&guard.model);
+            guard.ai_drawer_dirty = false;
+        }
         guard.toast.window.set_size_request(360, 48);
+        guard.osd.window.set_size_request(280, 44);
         for win in [
             &guard.quick_deck.window,
             &guard.omniray.window,
@@ -3031,7 +3187,34 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
         }
     }
 
-    glib::timeout_future(Duration::from_millis(35)).await;
+    // First settle wait for initial Wayland `configure` & frame #1, then rapid 16ms ticks while
+    // the compositor still holds buffer #0 so Mesa EGL pre-allocates back/triple `/dmabuf:` FDs.
+    glib::timeout_future(Duration::from_millis(48)).await;
+    for (wait_ms, tick_opacity) in [
+        (16_u64, 0.02_f64),
+        (16, 0.03),
+        (16, 0.02),
+        (24, 0.01),
+    ] {
+        {
+            let guard = rc_coord.borrow();
+            for win in [
+                &guard.quick_deck.window,
+                &guard.omniray.window,
+                &guard.notif_drawer.window,
+                &guard.ai_drawer.window,
+                &guard.power.window,
+                &guard.osd.window,
+                &guard.toast.window,
+                &guard.polkit.window,
+            ] {
+                win.set_opacity(tick_opacity);
+                win.queue_draw();
+            }
+            guard.rail.window.queue_draw();
+        }
+        glib::timeout_future(Duration::from_millis(wait_ms)).await;
+    }
     {
         let guard = rc_coord.borrow();
         for win in [
@@ -3044,15 +3227,15 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
             &guard.toast.window,
             &guard.polkit.window,
         ] {
-            win.set_opacity(0.02);
-            win.queue_draw();
+            win.set_opacity(0.0);
         }
     }
-    glib::timeout_future(Duration::from_millis(35)).await;
+    glib::timeout_future(Duration::from_millis(48)).await;
 
     {
         let guard = rc_coord.borrow();
         guard.toast.window.set_size_request(-1, -1);
+        guard.osd.window.set_size_request(-1, -1);
         for win in [
             &guard.quick_deck.window,
             &guard.omniray.window,
@@ -3071,7 +3254,8 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
         }
     }
 
-    glib::timeout_future(Duration::from_millis(48)).await;
+    glib::timeout_future(Duration::from_millis(64)).await;
+    trim_allocator_memory();
 }
 
 /// Run deterministic `--self-test` verifying GTK4 linkage, all 36 Dark/Light CSS stylesheets,
@@ -3355,9 +3539,15 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
                 let coord_ipc = Rc::clone(&coord);
                 glib::MainContext::default().spawn_local(async move {
                     prewarm_overlay_surfaces_async(&coord_ipc).await;
+                    let mut batch = 0u8;
                     while let Some(call) = rx_ipc.recv().await {
                         let resp = handle_ipc_request(&coord_ipc, call.request);
                         let _ = call.reply_tx.send(resp);
+                        batch = batch.saturating_add(1);
+                        if batch >= 8 {
+                            batch = 0;
+                            glib::timeout_future(Duration::ZERO).await;
+                        }
                     }
                 });
             }
