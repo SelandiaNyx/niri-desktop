@@ -1,4 +1,9 @@
-//! Pure-Rust Wayland client & extension protocol bindings for Selandia Nyx.
+//! Pure-Rust Wayland client, extension protocol bindings, and zero-helper native desktop engines
+//! for Selandia Nyx:
+//! - [`clipboard`]: Native `ext-data-control-v1` / `zwlr-data-control-v1` clipboard watcher & publisher
+//! - [`virtual_input`]: Native `zwp-virtual-keyboard-v1` auto-paste injector & `zwlr-virtual-pointer-v1` driver
+//! - [`idle_and_effects`]: Native `ext-idle-notify-v1` v2 watcher, `zwp-idle-inhibit-v1` handle,
+//!   `zwlr-gamma-control-v1` Kelvin Night Light controller, and `ext-background-effect-v1` blur helper.
 //!
 //! All protocol bindings are compiled from embedded XML inside `wayland-protocols`,
 //! `wayland-protocols-wlr`, and `wayland-protocols-misc` without requiring
@@ -6,6 +11,26 @@
 
 pub use wayland_client;
 pub use wayland_client::Proxy;
+
+pub mod clipboard;
+pub mod idle_and_effects;
+pub mod virtual_input;
+
+pub use clipboard::{
+    ClipboardContentKind, ClipboardDaemonHandle, ClipboardEngine, ClipboardError, ClipboardEvent,
+    DataControlProtocol, MAX_CLIPBOARD_BYTES, PASSWORD_MANAGER_HINT_MIME, is_secret_selection,
+    select_preferred_mime,
+};
+pub use idle_and_effects::{
+    BlurRegionRect, EffectsError, GammaRampTable, IdleEvent, IdlePowerSchedule, IdleStage,
+    IdleTimeoutConfig, IdleWatcher, IdleWatcherHandle, MIN_NIGHT_LIGHT_KELVIN,
+    NEUTRAL_DAYLIGHT_KELVIN, NightLightController, SurfaceBlurEffect, SurfaceIdleInhibitor,
+    compute_kelvin_gamma_ramps, kelvin_to_srgb_multipliers, probe_compositor_blur_support,
+};
+pub use virtual_input::{
+    PasteChord, ScrollAxis, TERMINAL_APP_IDS, VirtualInputError, VirtualKeyboard, VirtualPointer,
+    is_terminal_app_id, paste_chord_for_app,
+};
 
 /// Official staging & unstable Wayland protocols (`ext-session-lock-v1`, `ext-idle-notify-v1`,
 /// `ext-data-control-v1`, `ext-foreign-toplevel-list-v1`, `ext-workspace-v1`, `ext-background-effect-v1`,
@@ -24,7 +49,7 @@ pub mod official {
 
 /// wlroots Wayland protocols (`zwlr_layer_shell_v1`, `zwlr_data_control_manager_v1`,
 /// `zwlr_screencopy_manager_v1`, `zwlr_foreign_toplevel_manager_v1`, `zwlr_output_manager_v1`,
-/// `zwlr_output_power_manager_v1`, `zwlr_gamma_control_manager_v1`).
+/// `zwlr_output_power_manager_v1`, `zwlr_gamma_control_manager_v1`, `zwlr_virtual_pointer_manager_v1`).
 pub mod wlr {
     pub use wayland_protocols_wlr::data_control::v1::client as zwlr_data_control_v1;
     pub use wayland_protocols_wlr::foreign_toplevel::v1::client as zwlr_foreign_toplevel_v1;
@@ -33,6 +58,7 @@ pub mod wlr {
     pub use wayland_protocols_wlr::output_management::v1::client as zwlr_output_management_v1;
     pub use wayland_protocols_wlr::output_power_management::v1::client as zwlr_output_power_v1;
     pub use wayland_protocols_wlr::screencopy::v1::client as zwlr_screencopy_v1;
+    pub use wayland_protocols_wlr::virtual_pointer::v1::client as zwlr_virtual_pointer_v1;
 }
 
 /// Miscellaneous Wayland protocols (`zwp_virtual_keyboard_v1`, `gtk_primary_selection`).
@@ -49,7 +75,7 @@ pub struct ProtocolDescriptor {
 }
 
 /// Return verified compile-time descriptors for all Wayland protocol managers used by Selandia Nyx.
-pub fn supported_protocol_descriptors() -> [ProtocolDescriptor; 10] {
+pub fn supported_protocol_descriptors() -> [ProtocolDescriptor; 13] {
     use wayland_client::Proxy;
 
     [
@@ -86,6 +112,18 @@ pub fn supported_protocol_descriptors() -> [ProtocolDescriptor; 10] {
             max_known_version: misc::zwp_virtual_keyboard_v1::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1::interface().version,
         },
         ProtocolDescriptor {
+            interface_name: wlr::zwlr_virtual_pointer_v1::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1::interface().name,
+            max_known_version: wlr::zwlr_virtual_pointer_v1::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1::interface().version,
+        },
+        ProtocolDescriptor {
+            interface_name: wlr::zwlr_gamma_control_v1::zwlr_gamma_control_manager_v1::ZwlrGammaControlManagerV1::interface().name,
+            max_known_version: wlr::zwlr_gamma_control_v1::zwlr_gamma_control_manager_v1::ZwlrGammaControlManagerV1::interface().version,
+        },
+        ProtocolDescriptor {
+            interface_name: official::ext_background_effect_v1::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1::interface().name,
+            max_known_version: official::ext_background_effect_v1::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1::interface().version,
+        },
+        ProtocolDescriptor {
             interface_name: official::wp_fractional_scale_v1::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1::interface().name,
             max_known_version: official::wp_fractional_scale_v1::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1::interface().version,
         },
@@ -112,6 +150,9 @@ mod tests {
         assert!(names.contains(&"zwlr_data_control_manager_v1"));
         assert!(names.contains(&"zwlr_screencopy_manager_v1"));
         assert!(names.contains(&"zwp_virtual_keyboard_manager_v1"));
+        assert!(names.contains(&"zwlr_virtual_pointer_manager_v1"));
+        assert!(names.contains(&"zwlr_gamma_control_manager_v1"));
+        assert!(names.contains(&"ext_background_effect_manager_v1"));
         assert!(names.contains(&"wp_fractional_scale_manager_v1"));
         assert!(names.contains(&"wp_viewporter"));
         for d in descriptors {
