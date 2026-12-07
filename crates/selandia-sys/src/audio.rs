@@ -1,0 +1,784 @@
+use std::collections::HashMap;
+use std::ffi::{CStr, c_char};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::{RwLock, watch};
+
+// Direct FFI against installed `libpulse.so` (`-lpulse` via build.rs).
+unsafe extern "C" {
+    fn pa_get_library_version() -> *const c_char;
+}
+
+/// Return the linked runtime `libpulse.so` version string (e.g. `"17.0.0"`).
+pub fn pulse_library_version() -> String {
+    // SAFETY: `pa_get_library_version` takes no arguments and returns a static NUL-terminated C string.
+    let ptr = unsafe { pa_get_library_version() };
+    if ptr.is_null() {
+        return String::from("unknown");
+    }
+    // SAFETY: Non-null static string from `libpulse`.
+    unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[derive(Debug, Error)]
+pub enum AudioError {
+    #[error("audio process I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("audio JSON parse error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("audio command failed: {0}")]
+    CommandFailed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SinkInfo {
+    pub index: u32,
+    pub name: String,
+    pub description: String,
+    pub volume_percent: u16,
+    pub muted: bool,
+    pub is_default: bool,
+    pub icon_name: Option<String>,
+    pub active_port: Option<String>,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceInfo {
+    pub index: u32,
+    pub name: String,
+    pub description: String,
+    pub volume_percent: u16,
+    pub muted: bool,
+    pub is_default: bool,
+    pub is_monitor: bool,
+    pub icon_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SinkInputInfo {
+    pub index: u32,
+    pub sink_index: u32,
+    pub app_name: String,
+    pub binary_name: Option<String>,
+    pub media_name: Option<String>,
+    pub icon_name: Option<String>,
+    pub pid: Option<u32>,
+    pub volume_percent: u16,
+    pub muted: bool,
+    pub corked: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipeWireClockSettings {
+    pub quantum: Option<u32>,
+    pub force_quantum: Option<u32>,
+    pub rate: Option<u32>,
+    pub force_rate: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioSnapshot {
+    pub server_name: String,
+    pub default_sink: Option<String>,
+    pub default_source: Option<String>,
+    pub sinks: Vec<SinkInfo>,
+    pub sources: Vec<SourceInfo>,
+    pub sink_inputs: Vec<SinkInputInfo>,
+    pub overamp_enabled: bool,
+    pub clock: PipeWireClockSettings,
+}
+
+impl AudioSnapshot {
+    pub fn active_sink(&self) -> Option<&SinkInfo> {
+        self.sinks
+            .iter()
+            .find(|s| s.is_default)
+            .or_else(|| self.sinks.first())
+    }
+
+    pub fn active_source(&self) -> Option<&SourceInfo> {
+        self.sources
+            .iter()
+            .find(|s| s.is_default && !s.is_monitor)
+            .or_else(|| self.sources.iter().find(|s| !s.is_monitor))
+            .or_else(|| self.sources.first())
+    }
+}
+
+/// Event-driven PipeWire / PulseAudio controller and zero-polling subscriber.
+#[derive(Clone)]
+pub struct AudioController {
+    overamp_enabled: Arc<AtomicBool>,
+    cache: Arc<RwLock<AudioSnapshot>>,
+}
+
+impl Default for AudioController {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl AudioController {
+    pub fn new(overamp_enabled: bool) -> Self {
+        Self {
+            overamp_enabled: Arc::new(AtomicBool::new(overamp_enabled)),
+            cache: Arc::new(RwLock::new(AudioSnapshot {
+                overamp_enabled,
+                ..AudioSnapshot::default()
+            })),
+        }
+    }
+
+    /// Return the active volume ceiling (`150%` when over-amplification is enabled, else `100%`).
+    pub fn max_volume_percent(&self) -> u16 {
+        if self.overamp_enabled.load(Ordering::Relaxed) {
+            150
+        } else {
+            100
+        }
+    }
+
+    pub fn is_overamp_enabled(&self) -> bool {
+        self.overamp_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_overamp_enabled(&self, enabled: bool) {
+        self.overamp_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Read the latest cached `AudioSnapshot` without spawning or awaiting I/O.
+    pub async fn cached_snapshot(&self) -> AudioSnapshot {
+        let mut snap = self.cache.read().await.clone();
+        snap.overamp_enabled = self.is_overamp_enabled();
+        snap
+    }
+
+    /// Query PipeWire-Pulse (`pactl --format=json`) and `pw-metadata` concurrently, updating the cache.
+    pub async fn refresh_snapshot(&self) -> Result<AudioSnapshot, AudioError> {
+        let (info_res, sinks_res, sources_res, inputs_res, clock) = tokio::join!(
+            run_pactl_json(&["info"]),
+            run_pactl_json(&["list", "sinks"]),
+            run_pactl_json(&["list", "sources"]),
+            run_pactl_json(&["list", "sink-inputs"]),
+            query_pipewire_clock_settings(),
+        );
+
+        let info = info_res?;
+        let sinks_val = sinks_res?;
+        let sources_val = sources_res?;
+        let inputs_val = inputs_res?;
+
+        let server_name = info
+            .get("server_name")
+            .and_then(Value::as_str)
+            .unwrap_or("PipeWire")
+            .to_string();
+        let default_sink = info
+            .get("default_sink_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let default_source = info
+            .get("default_source_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let sinks = parse_sinks_json(&sinks_val, default_sink.as_deref());
+        let sources = parse_sources_json(&sources_val, default_source.as_deref());
+        let sink_inputs = parse_sink_inputs_json(&inputs_val);
+
+        let snapshot = AudioSnapshot {
+            server_name,
+            default_sink,
+            default_source,
+            sinks,
+            sources,
+            sink_inputs,
+            overamp_enabled: self.is_overamp_enabled(),
+            clock,
+        };
+
+        *self.cache.write().await = snapshot.clone();
+        Ok(snapshot)
+    }
+
+    /// Step default output sink volume by `delta` percentage points, clamped to `0..=100%` (or `150%` over-amp).
+    /// Returns `(new_percent, muted, device_description)` ready for `OsdPayload::Volume`.
+    pub async fn step_default_volume(
+        &self,
+        delta: i16,
+    ) -> Result<(u16, bool, Option<String>), AudioError> {
+        let snap = self.refresh_snapshot().await?;
+        let current = snap.active_sink().map_or(65_i32, |s| i32::from(s.volume_percent));
+        let limit = i32::from(self.max_volume_percent());
+        let target = (current + i32::from(delta)).clamp(0, limit) as u16;
+        self.set_sink_volume(None, target).await?;
+
+        let muted = snap.active_sink().is_some_and(|s| s.muted);
+        let label = snap.active_sink().map(|s| s.description.clone());
+        Ok((target, muted, label))
+    }
+
+    /// Set absolute volume (`0..=max_volume_percent`) on `sink_name` (or `@DEFAULT_SINK@` when `None`).
+    pub async fn set_sink_volume(
+        &self,
+        sink_name: Option<&str>,
+        percent: u16,
+    ) -> Result<u16, AudioError> {
+        let clamped = percent.min(self.max_volume_percent());
+        let target = sink_name.unwrap_or("@DEFAULT_SINK@");
+        run_pactl_cmd(&["set-sink-volume", target, &format!("{clamped}%")]).await?;
+        Ok(clamped)
+    }
+
+    /// Toggle mute on `@DEFAULT_SINK@` and return `(volume_percent, muted, device_description)`.
+    pub async fn toggle_default_mute(&self) -> Result<(u16, bool, Option<String>), AudioError> {
+        run_pactl_cmd(&["set-sink-mute", "@DEFAULT_SINK@", "toggle"]).await?;
+        let snap = self.refresh_snapshot().await?;
+        let vol = snap.active_sink().map_or(0, |s| s.volume_percent);
+        let muted = snap.active_sink().is_some_and(|s| s.muted);
+        let label = snap.active_sink().map(|s| s.description.clone());
+        Ok((vol, muted, label))
+    }
+
+    pub async fn set_sink_mute(
+        &self,
+        sink_name: Option<&str>,
+        muted: bool,
+    ) -> Result<(), AudioError> {
+        let target = sink_name.unwrap_or("@DEFAULT_SINK@");
+        let flag = if muted { "1" } else { "0" };
+        run_pactl_cmd(&["set-sink-mute", target, flag]).await
+    }
+
+    /// Toggle microphone mute on `@DEFAULT_SOURCE@` and return the new `muted` state.
+    pub async fn toggle_default_mic_mute(&self) -> Result<bool, AudioError> {
+        run_pactl_cmd(&["set-source-mute", "@DEFAULT_SOURCE@", "toggle"]).await?;
+        let snap = self.refresh_snapshot().await?;
+        Ok(snap.active_source().is_some_and(|s| s.muted))
+    }
+
+    pub async fn set_source_mute(
+        &self,
+        source_name: Option<&str>,
+        muted: bool,
+    ) -> Result<(), AudioError> {
+        let target = source_name.unwrap_or("@DEFAULT_SOURCE@");
+        let flag = if muted { "1" } else { "0" };
+        run_pactl_cmd(&["set-source-mute", target, flag]).await
+    }
+
+    pub async fn set_source_volume(
+        &self,
+        source_name: Option<&str>,
+        percent: u16,
+    ) -> Result<u16, AudioError> {
+        let clamped = percent.min(150);
+        let target = source_name.unwrap_or("@DEFAULT_SOURCE@");
+        run_pactl_cmd(&["set-source-volume", target, &format!("{clamped}%")]).await?;
+        Ok(clamped)
+    }
+
+    /// Switch `@DEFAULT_SINK@` and move all currently playing `SinkInputInfo` streams to `sink_name`.
+    pub async fn set_default_sink(&self, sink_name: &str) -> Result<(), AudioError> {
+        run_pactl_cmd(&["set-default-sink", sink_name]).await?;
+        if let Ok(snap) = self.refresh_snapshot().await {
+            for stream in &snap.sink_inputs {
+                let _ = self.move_sink_input_to_sink(stream.index, sink_name).await;
+            }
+            let _ = self.refresh_snapshot().await;
+        }
+        Ok(())
+    }
+
+    /// Switch `@DEFAULT_SOURCE@` (active microphone input).
+    pub async fn set_default_source(&self, source_name: &str) -> Result<(), AudioError> {
+        run_pactl_cmd(&["set-default-source", source_name]).await
+    }
+
+    /// Adjust per-application stream (`sink-input`) volume.
+    pub async fn set_sink_input_volume(
+        &self,
+        stream_index: u32,
+        percent: u16,
+    ) -> Result<u16, AudioError> {
+        let clamped = percent.min(self.max_volume_percent());
+        run_pactl_cmd(&[
+            "set-sink-input-volume",
+            &stream_index.to_string(),
+            &format!("{clamped}%"),
+        ])
+        .await?;
+        Ok(clamped)
+    }
+
+    /// Mute or unmute a specific application audio stream (`sink-input`).
+    pub async fn set_sink_input_mute(
+        &self,
+        stream_index: u32,
+        muted: bool,
+    ) -> Result<(), AudioError> {
+        let flag = if muted { "1" } else { "0" };
+        run_pactl_cmd(&["set-sink-input-mute", &stream_index.to_string(), flag]).await
+    }
+
+    /// Route an active application stream (`sink-input`) to a specific output sink.
+    pub async fn move_sink_input_to_sink(
+        &self,
+        stream_index: u32,
+        sink_name: &str,
+    ) -> Result<(), AudioError> {
+        run_pactl_cmd(&["move-sink-input", &stream_index.to_string(), sink_name]).await
+    }
+
+    /// Override PipeWire hardware clock quantum (`None` or `Some(0)` restores dynamic auto quantum).
+    pub async fn set_pipewire_force_quantum(&self, quantum: Option<u32>) -> Result<(), AudioError> {
+        let val = quantum.unwrap_or(0).to_string();
+        run_pw_metadata_set("clock.force-quantum", &val).await
+    }
+
+    /// Override PipeWire hardware sample rate (`None` or `Some(0)` restores dynamic auto sample rate).
+    pub async fn set_pipewire_force_rate(&self, rate_hz: Option<u32>) -> Result<(), AudioError> {
+        let val = rate_hz.unwrap_or(0).to_string();
+        run_pw_metadata_set("clock.force-rate", &val).await
+    }
+
+    /// Start a zero-polling event-driven `pactl subscribe` task (`LC_MESSAGES=C`).
+    /// Ignores `client` connect/disconnect events to eliminate refresh feedback loops,
+    /// coalesces rapid bursts over `50ms`, and broadcasts updated `AudioSnapshot`s.
+    pub fn subscribe(&self) -> (watch::Receiver<AudioSnapshot>, tokio::task::JoinHandle<()>) {
+        let (tx, rx) = watch::channel(AudioSnapshot::default());
+        let controller = self.clone();
+
+        let handle = tokio::spawn(async move {
+            if let Ok(initial) = controller.refresh_snapshot().await {
+                let _ = tx.send(initial);
+            }
+
+            let mut backoff = Duration::from_millis(500);
+            loop {
+                if tx.is_closed() {
+                    break;
+                }
+
+                let child_res = Command::new("pactl")
+                    .arg("subscribe")
+                    .env("LC_MESSAGES", "C")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn();
+
+                let Ok(mut child) = child_res else {
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(8));
+                    continue;
+                };
+
+                backoff = Duration::from_millis(500);
+                let Some(stdout) = child.stdout.take() else {
+                    continue;
+                };
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+
+                loop {
+                    if tx.is_closed() {
+                        break;
+                    }
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if !is_relevant_pactl_event(&line) {
+                                continue;
+                            }
+                            // Coalesce rapid volume-wheel / stream burst events over 50ms.
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            // Drain any buffered lines already queued during the 50ms coalesce window.
+                            while let Ok(Ok(n)) = tokio::time::timeout(
+                                Duration::from_millis(1),
+                                reader.read_line(&mut line),
+                            )
+                            .await
+                            {
+                                if n == 0 {
+                                    break;
+                                }
+                                line.clear();
+                            }
+
+                            if let Ok(snap) = controller.refresh_snapshot().await {
+                                let _ = tx.send(snap);
+                            }
+                        }
+                    }
+                }
+
+                let _ = child.kill().await;
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(8));
+            }
+        });
+
+        (rx, handle)
+    }
+}
+
+/// Return `true` only for state-bearing audio topology events (`sink`, `source`, `sink-input`, `server`, `card`),
+/// strictly ignoring `client` events so running `pactl list` never triggers a feedback loop!
+pub fn is_relevant_pactl_event(line: &str) -> bool {
+    // Format under `LC_MESSAGES=C`: `Event 'change' on sink #62`
+    let Some((_, on_part)) = line.split_once(" on ") else {
+        return false;
+    };
+    let facility = on_part.split_whitespace().next().unwrap_or("");
+    matches!(
+        facility,
+        "sink" | "source" | "sink-input" | "server" | "card"
+    )
+}
+
+async fn run_pactl_json(args: &[&str]) -> Result<Value, AudioError> {
+    let output = Command::new("pactl")
+        .arg("--format=json")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(AudioError::CommandFailed(format!(
+            "pactl {:?} failed: {stderr}",
+            args
+        )));
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+async fn run_pactl_cmd(args: &[&str]) -> Result<(), AudioError> {
+    let output = Command::new("pactl")
+        .args(args)
+        .env("LC_MESSAGES", "C")
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(AudioError::CommandFailed(format!(
+            "pactl {:?} failed: {stderr}",
+            args
+        )));
+    }
+    Ok(())
+}
+
+/// Read PipeWire runtime clock settings via `pw-metadata -n settings 0`.
+pub async fn query_pipewire_clock_settings() -> PipeWireClockSettings {
+    let Ok(output) = Command::new("pw-metadata")
+        .args(["-n", "settings", "0"])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+        .await
+    else {
+        return PipeWireClockSettings::default();
+    };
+    if !output.status.success() {
+        return PipeWireClockSettings::default();
+    }
+    parse_pw_metadata_settings(&String::from_utf8_lossy(&output.stdout))
+}
+
+pub fn parse_pw_metadata_settings(stdout: &str) -> PipeWireClockSettings {
+    let mut map: HashMap<String, u32> = HashMap::new();
+    for line in stdout.lines() {
+        // E.g. `update: id:0 key:'clock.quantum' value:'1024' type:''`
+        let Some(k_start) = line.find("key:'") else {
+            continue;
+        };
+        let after_k = &line[k_start + 5..];
+        let Some(k_end) = after_k.find('\'') else {
+            continue;
+        };
+        let key = &after_k[..k_end];
+
+        let Some(v_start) = after_k.find("value:'") else {
+            continue;
+        };
+        let after_v = &after_k[v_start + 7..];
+        let Some(v_end) = after_v.find('\'') else {
+            continue;
+        };
+        if let Ok(num) = after_v[..v_end].trim().parse::<u32>() {
+            map.insert(key.to_string(), num);
+        }
+    }
+
+    PipeWireClockSettings {
+        quantum: map.get("clock.quantum").copied(),
+        force_quantum: map.get("clock.force-quantum").copied().filter(|&v| v > 0),
+        rate: map.get("clock.rate").copied(),
+        force_rate: map.get("clock.force-rate").copied().filter(|&v| v > 0),
+    }
+}
+
+async fn run_pw_metadata_set(key: &str, value: &str) -> Result<(), AudioError> {
+    let output = Command::new("pw-metadata")
+        .args(["-n", "settings", "0", key, value])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(AudioError::CommandFailed(format!(
+            "pw-metadata {key}={value} failed: {stderr}"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_average_volume_percent(vol_obj: Option<&Value>) -> u16 {
+    let Some(map) = vol_obj.and_then(Value::as_object) else {
+        return 0;
+    };
+    let mut sum = 0_u32;
+    let mut count = 0_u32;
+    for ch in map.values() {
+        if let Some(pct_str) = ch.get("value_percent").and_then(Value::as_str)
+            && let Ok(pct) = pct_str.trim().trim_end_matches('%').parse::<u32>()
+        {
+            sum += pct;
+            count += 1;
+        }
+    }
+    (sum + count / 2)
+        .checked_div(count)
+        .map_or(0, |avg| avg.min(u32::from(u16::MAX)) as u16)
+}
+
+fn parse_sinks_json(val: &Value, default_sink: Option<&str>) -> Vec<SinkInfo> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let index = item.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&name)
+            .to_string();
+        let muted = item.get("mute").and_then(Value::as_bool).unwrap_or(false);
+        let volume_percent = parse_average_volume_percent(item.get("volume"));
+        let state = item
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("IDLE")
+            .to_string();
+        let active_port = item
+            .get("active_port")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let icon_name = item
+            .get("properties")
+            .and_then(|p| p.get("device.icon_name"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let is_default = default_sink.is_some_and(|d| d == name);
+
+        out.push(SinkInfo {
+            index,
+            name,
+            description,
+            volume_percent,
+            muted,
+            is_default,
+            icon_name,
+            active_port,
+            state,
+        });
+    }
+    out
+}
+
+fn parse_sources_json(val: &Value, default_source: Option<&str>) -> Vec<SourceInfo> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let index = item.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&name)
+            .to_string();
+        let muted = item.get("mute").and_then(Value::as_bool).unwrap_or(false);
+        let volume_percent = parse_average_volume_percent(item.get("volume"));
+        let is_monitor = name.ends_with(".monitor")
+            || item
+                .get("properties")
+                .and_then(|p| p.get("device.class"))
+                .and_then(Value::as_str)
+                == Some("monitor");
+        let icon_name = item
+            .get("properties")
+            .and_then(|p| p.get("device.icon_name"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let is_default = default_source.is_some_and(|d| d == name);
+
+        out.push(SourceInfo {
+            index,
+            name,
+            description,
+            volume_percent,
+            muted,
+            is_default,
+            is_monitor,
+            icon_name,
+        });
+    }
+    out
+}
+
+fn parse_sink_inputs_json(val: &Value) -> Vec<SinkInputInfo> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let index = item.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let sink_index = item.get("sink").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let muted = item.get("mute").and_then(Value::as_bool).unwrap_or(false);
+        let corked = item.get("corked").and_then(Value::as_bool).unwrap_or(false);
+        let volume_percent = parse_average_volume_percent(item.get("volume"));
+
+        let props = item.get("properties");
+        let binary_name = props
+            .and_then(|p| p.get("application.process.binary"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let app_name = props
+            .and_then(|p| p.get("application.name"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .or_else(|| binary_name.clone())
+            .unwrap_or_else(|| format!("Stream #{index}"));
+        let media_name = props
+            .and_then(|p| p.get("media.name"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let icon_name = props
+            .and_then(|p| {
+                p.get("application.icon_name")
+                    .or_else(|| p.get("media.icon_name"))
+            })
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let pid = props
+            .and_then(|p| p.get("application.process.id"))
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u32>().ok());
+
+        out.push(SinkInputInfo {
+            index,
+            sink_index,
+            app_name,
+            binary_name,
+            media_name,
+            icon_name,
+            pid,
+            volume_percent,
+            muted,
+            corked,
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn libpulse_links_and_pactl_event_filter_blocks_client_feedback_loops() {
+        let ver = pulse_library_version();
+        assert!(!ver.is_empty() && ver != "unknown", "libpulse version: {ver}");
+
+        assert!(is_relevant_pactl_event("Event 'change' on sink #62"));
+        assert!(is_relevant_pactl_event("Event 'new' on sink-input #8800"));
+        assert!(is_relevant_pactl_event("Event 'change' on source #63"));
+        assert!(is_relevant_pactl_event("Event 'change' on server #0"));
+        // `client` events MUST be ignored so running `pactl` queries never self-triggers!
+        assert!(!is_relevant_pactl_event("Event 'new' on client #9336"));
+        assert!(!is_relevant_pactl_event("Event 'remove' on client #9336"));
+    }
+
+    #[test]
+    fn overamp_ceiling_switches_between_100_and_150_percent() {
+        let ctrl = AudioController::new(false);
+        assert_eq!(ctrl.max_volume_percent(), 100);
+        ctrl.set_overamp_enabled(true);
+        assert_eq!(ctrl.max_volume_percent(), 150);
+
+        let clock = parse_pw_metadata_settings(
+            "update: id:0 key:'clock.rate' value:'48000' type:''\n\
+             update: id:0 key:'clock.quantum' value:'1024' type:''\n\
+             update: id:0 key:'clock.force-quantum' value:'256' type:''\n",
+        );
+        assert_eq!(clock.rate, Some(48_000));
+        assert_eq!(clock.quantum, Some(1024));
+        assert_eq!(clock.force_quantum, Some(256));
+    }
+
+    #[tokio::test]
+    async fn queries_live_pipewire_pulse_sinks_and_streams_readonly() {
+        let ctrl = AudioController::new(false);
+        let Ok(snap) = ctrl.refresh_snapshot().await else {
+            return;
+        };
+        assert!(!snap.server_name.is_empty());
+        assert!(!snap.sinks.is_empty(), "expected at least 1 PipeWire output sink");
+        let cached = ctrl.cached_snapshot().await;
+        assert_eq!(cached.sinks.len(), snap.sinks.len());
+    }
+}

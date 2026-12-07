@@ -1,0 +1,1734 @@
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use selandia_ipc::{DockEdge, PerfMode};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::process::Command;
+
+use crate::db::{AppFrecency, NewNotification, StateStore, StoreError, state_root_dir};
+
+#[derive(Debug, Error)]
+pub enum AppsStoreError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("store error: {0}")]
+    Store(#[from] StoreError),
+
+    #[error("JSON parse error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("invalid desktop Exec command for {0}")]
+    InvalidExec(String),
+}
+
+// ============================================================================
+// 1. Fast XDG `.desktop` Indexer, Bilingual Fuzzy Matcher & Detached Launcher
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuLaunchMode {
+    #[default]
+    Auto,
+    Igpu,
+    Dgpu,
+}
+
+impl GpuLaunchMode {
+    pub fn from_legacy_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "igpu" | "integrated" => Self::Igpu,
+            "dgpu" | "discrete" | "arc" | "xe" => Self::Dgpu,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopAppEntry {
+    /// E.g. `"Alacritty.desktop"` or `"org.gnome.Nautilus.desktop"`.
+    pub desktop_id: String,
+    pub desktop_path: PathBuf,
+    pub name_en: String,
+    pub name_zh: Option<String>,
+    pub generic_name: Option<String>,
+    pub comment_en: Option<String>,
+    pub comment_zh: Option<String>,
+    pub icon: Option<String>,
+    pub exec_raw: String,
+    pub exec_argv: Vec<String>,
+    pub working_dir: Option<PathBuf>,
+    pub terminal: bool,
+    pub categories: Vec<String>,
+    pub keywords: Vec<String>,
+    pub startup_wm_class: Option<String>,
+    pub prefers_dgpu: bool,
+}
+
+impl DesktopAppEntry {
+    /// Return localized display title according to active `ui_language` (`"zh_CN"` vs `"en_US"`).
+    pub fn localized_name(&self, locale: &str) -> &str {
+        if locale.starts_with("zh")
+            && let Some(ref zh) = self.name_zh
+            && !zh.is_empty()
+        {
+            return zh.as_str();
+        }
+        &self.name_en
+    }
+
+    pub fn localized_comment(&self, locale: &str) -> Option<&str> {
+        if locale.starts_with("zh")
+            && let Some(ref zh) = self.comment_zh
+            && !zh.is_empty()
+        {
+            return Some(zh.as_str());
+        }
+        self.comment_en
+            .as_deref()
+            .or(self.generic_name.as_deref())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScoredDesktopApp {
+    pub app: DesktopAppEntry,
+    pub score: f64,
+}
+
+/// Discover standard XDG `.desktop` search directories in override priority order
+/// (`~/.local/share/applications` -> Flatpak exports -> `/usr/local/share/applications` -> `/usr/share/applications`).
+pub fn xdg_application_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+
+    if let Some(data_home) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(data_home);
+        dirs.push(base.join("applications"));
+        dirs.push(base.join("flatpak/exports/share/applications"));
+    } else if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(home).join(".local/share");
+        dirs.push(base.join("applications"));
+        dirs.push(base.join("flatpak/exports/share/applications"));
+    }
+
+    dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+
+    if let Some(data_dirs) = env::var_os("XDG_DATA_DIRS").filter(|v| !v.is_empty()) {
+        for raw in env::split_paths(&data_dirs) {
+            let candidate = raw.join("applications");
+            if !dirs.contains(&candidate) {
+                dirs.push(candidate);
+            }
+        }
+    } else {
+        for fallback in [
+            "/usr/local/share/applications",
+            "/usr/share/applications",
+        ] {
+            let p = PathBuf::from(fallback);
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+
+    dirs
+}
+
+/// Scan all XDG application directories, deduplicating by `desktop_id` with user overrides winning.
+pub fn scan_desktop_apps() -> Vec<DesktopAppEntry> {
+    scan_desktop_apps_in(&xdg_application_dirs())
+}
+
+pub fn scan_desktop_apps_in(search_dirs: &[PathBuf]) -> Vec<DesktopAppEntry> {
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut apps = Vec::new();
+
+    for root in search_dirs {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_desktop_files(root, root, &mut files);
+        for (desktop_id, path) in files {
+            if !seen_ids.insert(desktop_id.clone()) {
+                continue;
+            }
+            if let Ok(content) = fs::read_to_string(&path)
+                && let Some(entry) = parse_desktop_entry_str(&desktop_id, &path, &content)
+            {
+                apps.push(entry);
+            }
+        }
+    }
+
+    apps.sort_by_key(|a| a.name_en.to_lowercase());
+    apps
+}
+
+fn collect_desktop_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_desktop_files(root, &path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("desktop")
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            // XDG Desktop ID replaces subdirectory `/` with `-`
+            let id = rel.to_string_lossy().replace('/', "-");
+            out.push((id, path));
+        }
+    }
+}
+
+/// Parse a Freedesktop `[Desktop Entry]` INI file with `zh_CN` / `zh` localization & Exec field-code stripping.
+pub fn parse_desktop_entry_str(
+    desktop_id: &str,
+    path: &Path,
+    content: &str,
+) -> Option<DesktopAppEntry> {
+    let mut in_desktop_entry = false;
+    let mut fields: HashMap<String, String> = HashMap::new();
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            if in_desktop_entry {
+                // Stop once we enter `[Desktop Action ...]` so action `Name=`/`Exec=` never overwrite main entry!
+                break;
+            }
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            fields.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+
+    if fields.get("Type").map(String::as_str) != Some("Application") {
+        return None;
+    }
+    if fields.get("Hidden").is_some_and(|v| v == "true")
+        || fields.get("NoDisplay").is_some_and(|v| v == "true")
+    {
+        return None;
+    }
+    if let Some(only_in) = fields.get("OnlyShowIn") {
+        let allowed: Vec<&str> = only_in.split(';').filter(|s| !s.is_empty()).collect();
+        if !allowed.is_empty()
+            && !allowed
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case("niri") || d.eq_ignore_ascii_case("gnome"))
+        {
+            return None;
+        }
+    }
+    if let Some(not_in) = fields.get("NotShowIn")
+        && not_in
+            .split(';')
+            .any(|d| d.eq_ignore_ascii_case("niri"))
+    {
+        return None;
+    }
+
+    let name_en = fields.get("Name")?.clone();
+    if name_en.is_empty() {
+        return None;
+    }
+    let exec_raw = fields.get("Exec")?.clone();
+    let exec_argv = parse_xdg_exec_argv(&exec_raw);
+    if exec_argv.is_empty() {
+        return None;
+    }
+
+    let name_zh = fields
+        .get("Name[zh_CN]")
+        .or_else(|| fields.get("Name[zh_SG]"))
+        .or_else(|| fields.get("Name[zh]"))
+        .cloned();
+    let generic_name = fields
+        .get("GenericName[zh_CN]")
+        .or_else(|| fields.get("GenericName"))
+        .cloned();
+    let comment_en = fields.get("Comment").cloned();
+    let comment_zh = fields
+        .get("Comment[zh_CN]")
+        .or_else(|| fields.get("Comment[zh]"))
+        .cloned();
+    let icon = fields.get("Icon").filter(|s| !s.is_empty()).cloned();
+    let working_dir = fields
+        .get("Path")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let terminal = fields.get("Terminal").is_some_and(|v| v == "true");
+    let prefers_dgpu = fields
+        .get("PrefersNonDefaultGPU")
+        .or_else(|| fields.get("X-KDE-RunOnDiscreteGpu"))
+        .is_some_and(|v| v == "true");
+    let startup_wm_class = fields
+        .get("StartupWMClass")
+        .filter(|s| !s.is_empty())
+        .cloned();
+
+    let categories: Vec<String> = fields
+        .get("Categories")
+        .map(|c| {
+            c.split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut keywords = Vec::new();
+    for key in ["Keywords", "Keywords[zh_CN]", "Keywords[zh]", "GenericName"] {
+        if let Some(val) = fields.get(key) {
+            for kw in val.split([';', ',']) {
+                let trimmed = kw.trim();
+                if !trimmed.is_empty() && !keywords.iter().any(|e| e == trimmed) {
+                    keywords.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    Some(DesktopAppEntry {
+        desktop_id: desktop_id.to_string(),
+        desktop_path: path.to_path_buf(),
+        name_en,
+        name_zh,
+        generic_name,
+        comment_en,
+        comment_zh,
+        icon,
+        exec_raw,
+        exec_argv,
+        working_dir,
+        terminal,
+        categories,
+        keywords,
+        startup_wm_class,
+        prefers_dgpu,
+    })
+}
+
+/// Tokenize an XDG `Exec=` string respecting quotes/escapes and stripping `%f/%F/%u/%U/%i/%c/%k` placeholders.
+pub fn parse_xdg_exec_argv(exec_line: &str) -> Vec<String> {
+    let mut raw_tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut token_started = false;
+    let mut chars = exec_line.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else if ch == '"' {
+                in_quotes = false;
+            } else {
+                cur.push(ch);
+            }
+            token_started = true;
+        } else if ch == '"' {
+            in_quotes = true;
+            token_started = true;
+        } else if ch == '\\' {
+            if let Some(next) = chars.next() {
+                cur.push(next);
+                token_started = true;
+            }
+        } else if ch.is_whitespace() {
+            if token_started {
+                raw_tokens.push(std::mem::take(&mut cur));
+                token_started = false;
+            }
+        } else {
+            cur.push(ch);
+            token_started = true;
+        }
+    }
+    if token_started {
+        raw_tokens.push(cur);
+    }
+
+    let mut clean = Vec::with_capacity(raw_tokens.len());
+    for tok in raw_tokens {
+        // Pure field-code token (`%U`, `%F`, `%f`, `%u`, etc.) is dropped when launching without file args.
+        if tok.len() == 2 && tok.starts_with('%') && tok != "%%" {
+            continue;
+        }
+        let expanded = replace_exec_field_codes(&tok);
+        if !expanded.is_empty() {
+            clean.push(expanded);
+        }
+    }
+    clean
+}
+
+fn replace_exec_field_codes(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut chars = token.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            match chars.peek().copied() {
+                Some('%') => {
+                    chars.next();
+                    out.push('%');
+                }
+                Some(code) if code.is_ascii_alphabetic() => {
+                    chars.next();
+                }
+                _ => out.push('%'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Rank and filter installed applications using bilingual (`zh_CN` + `en_US`) fuzzy matching
+/// combined with SQLite time-decayed launch frecency.
+pub fn rank_desktop_apps(
+    apps: &[DesktopAppEntry],
+    query: &str,
+    frecency: &HashMap<String, AppFrecency>,
+    now_ms: i64,
+    limit: usize,
+) -> Vec<ScoredDesktopApp> {
+    let q = query.trim().to_lowercase();
+    let mut scored = Vec::new();
+
+    for app in apps {
+        let frec_boost = frecency
+            .get(&app.desktop_id)
+            .map_or(0.0, |f| f.score(now_ms));
+
+        if q.is_empty() {
+            scored.push(ScoredDesktopApp {
+                app: app.clone(),
+                score: 10.0 + frec_boost,
+            });
+            continue;
+        }
+
+        let mut best_match = 0.0_f64;
+        best_match = best_match.max(fuzzy_field_score(&app.name_en, &q) * 1.25);
+        if let Some(ref zh) = app.name_zh {
+            best_match = best_match.max(fuzzy_field_score(zh, &q) * 1.30);
+        }
+        if let Some(bin) = app.exec_argv.first() {
+            let bin_base = Path::new(bin)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(bin);
+            best_match = best_match.max(fuzzy_field_score(bin_base, &q) * 1.10);
+        }
+        best_match = best_match.max(fuzzy_field_score(&app.desktop_id, &q) * 0.90);
+        for kw in &app.keywords {
+            best_match = best_match.max(fuzzy_field_score(kw, &q) * 0.95);
+        }
+        if let Some(ref c_zh) = app.comment_zh {
+            best_match = best_match.max(fuzzy_field_score(c_zh, &q) * 0.70);
+        }
+        if let Some(ref c_en) = app.comment_en {
+            best_match = best_match.max(fuzzy_field_score(c_en, &q) * 0.65);
+        }
+
+        if best_match > 0.0 {
+            scored.push(ScoredDesktopApp {
+                app: app.clone(),
+                score: best_match + frec_boost,
+            });
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.app.name_en.cmp(&b.app.name_en))
+    });
+    scored.truncate(limit);
+    scored
+}
+
+fn fuzzy_field_score(haystack: &str, needle_lower: &str) -> f64 {
+    if haystack.is_empty() || needle_lower.is_empty() {
+        return 0.0;
+    }
+    let hay_lower = haystack.to_lowercase();
+    if hay_lower == needle_lower {
+        return 240.0;
+    }
+    if hay_lower.starts_with(needle_lower) {
+        return 190.0 - ((hay_lower.len() - needle_lower.len()).min(40) as f64 * 0.5);
+    }
+    if let Some(pos) = hay_lower.find(needle_lower) {
+        let word_boundary = pos == 0
+            || hay_lower[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_alphanumeric());
+        return if word_boundary { 145.0 } else { 105.0 } - (pos.min(40) as f64 * 0.5);
+    }
+
+    // Subsequence fuzzy match (e.g., `alcr` -> `Alacritty`)
+    let needle_chars: Vec<char> = needle_lower.chars().collect();
+    let mut n_idx = 0_usize;
+    let mut streak = 0_u32;
+    let mut subseq_score = 0.0_f64;
+
+    for ch in hay_lower.chars() {
+        if n_idx < needle_chars.len() && ch == needle_chars[n_idx] {
+            n_idx += 1;
+            streak += 1;
+            subseq_score += 8.0 + f64::from(streak * 3);
+        } else {
+            streak = 0;
+        }
+    }
+
+    if n_idx == needle_chars.len() {
+        subseq_score.min(85.0)
+    } else {
+        0.0
+    }
+}
+
+/// Spawn a `.desktop` application detached from the daemon session (wrapping `Terminal=true`
+/// apps in the user's installed terminal emulator and applying iGPU/Arc B580 dGPU routing).
+pub fn launch_desktop_app(
+    app: &DesktopAppEntry,
+    gpu_override: GpuLaunchMode,
+) -> Result<u32, AppsStoreError> {
+    if app.exec_argv.is_empty() {
+        return Err(AppsStoreError::InvalidExec(app.desktop_id.clone()));
+    }
+
+    let (program, args): (String, Vec<String>) = if app.terminal {
+        let (term_bin, term_flag) = detect_terminal_emulator();
+        let mut wrapped = vec![term_flag.to_string()];
+        wrapped.extend(app.exec_argv.iter().cloned());
+        (term_bin.to_string(), wrapped)
+    } else {
+        (app.exec_argv[0].clone(), app.exec_argv[1..].to_vec())
+    };
+
+    let mut cmd = Command::new(&program);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    if let Some(ref cwd) = app.working_dir
+        && cwd.is_dir()
+    {
+        cmd.current_dir(cwd);
+    }
+
+    let effective_gpu = match gpu_override {
+        GpuLaunchMode::Auto if app.prefers_dgpu => GpuLaunchMode::Dgpu,
+        other => other,
+    };
+    match effective_gpu {
+        GpuLaunchMode::Dgpu => {
+            // Route to discrete Intel Arc B580 (`0000:03:00.0`) or primary discrete GPU
+            cmd.env("DRI_PRIME", "1");
+        }
+        GpuLaunchMode::Igpu => {
+            // Route to integrated Arrow Lake iGPU (`0000:00:02.0`) when present
+            cmd.env("DRI_PRIME", "pci-0000_00_02_0");
+        }
+        GpuLaunchMode::Auto => {}
+    }
+
+    // SAFETY: `setsid()` is async-signal-safe in POSIX post-fork `pre_exec`.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+
+    let child = cmd.spawn()?;
+    let pid = child.id().unwrap_or(0);
+    Ok(pid)
+}
+
+fn detect_terminal_emulator() -> (&'static str, &'static str) {
+    for (bin, exec_flag) in [
+        ("alacritty", "-e"),
+        ("kitty", "--"),
+        ("foot", "--"),
+        ("ghostty", "-e"),
+        ("wezterm", "start"),
+    ] {
+        if command_exists_in_path(bin) {
+            return (bin, exec_flag);
+        }
+    }
+    ("alacritty", "-e")
+}
+
+fn command_exists_in_path(bin: &str) -> bool {
+    let Some(path_var) = env::var_os("PATH") else {
+        return false;
+    };
+    env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+}
+
+// ============================================================================
+// 2. Pure-Rust Omni-Ray Expression, Unit, Base & Color Evaluator
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColorSwatchInfo {
+    pub hex: String,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+    pub hsl_summary: String,
+    pub oklch_summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OmniEvalResult {
+    /// Primary formatted answer copied on `Enter` (e.g. `"2400"`, `"#39C5BB"`, `"22.22 °C"`).
+    pub primary_output: String,
+    /// Secondary detail line (`HEX / RGB / OKLCH / Binary`).
+    pub subtitle: String,
+    pub color: Option<ColorSwatchInfo>,
+}
+
+/// Evaluate an Omni-Ray query as a color literal (`#39C5BB`, `0x39C5BB`), unit/base conversion
+/// (`72F in C`, `12809404416 B in GiB`, `3072 in hex`), or mathematical expression (`1920 * 1.25`).
+pub fn eval_omni_expression(input: &str) -> Option<OmniEvalResult> {
+    let trimmed = input.trim().trim_start_matches('=').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Direct CSS hex color `#RGB`, `#RRGGBB`, `#RRGGBBAA`
+    if let Some(hex_body) = trimmed.strip_prefix('#')
+        && let Some(swatch) = parse_hex_color(hex_body)
+    {
+        let dec = (u32::from(swatch.r) << 16) | (u32::from(swatch.g) << 8) | u32::from(swatch.b);
+        return Some(OmniEvalResult {
+            primary_output: swatch.hex.clone(),
+            subtitle: format!(
+                "RGB({}, {}, {}) · {} · {} · DEC {dec}",
+                swatch.r, swatch.g, swatch.b, swatch.hsl_summary, swatch.oklch_summary
+            ),
+            color: Some(swatch),
+        });
+    }
+
+    // 2. Standalone 6-digit `0xRRGGBB` hex literal -> provide BOTH numeric & color swatch!
+    if (trimmed.starts_with("0x") || trimmed.starts_with("0X"))
+        && trimmed.len() == 8
+        && trimmed[2..].chars().all(|c| c.is_ascii_hexdigit())
+        && let Some(swatch) = parse_hex_color(&trimmed[2..])
+    {
+        let dec = u64::from_str_radix(&trimmed[2..], 16).ok()?;
+        return Some(OmniEvalResult {
+            primary_output: dec.to_string(),
+            subtitle: format!(
+                "{} · RGB({}, {}, {}) · {} · 0b{:b}",
+                swatch.hex, swatch.r, swatch.g, swatch.b, swatch.oklch_summary, dec
+            ),
+            color: Some(swatch),
+        });
+    }
+
+    // 3. Unit & Base conversions (`<expr><unit> in|to <target>`, e.g. `72F in C`, `3072 in hex`)
+    if let Some(conv) = try_eval_conversion(trimmed) {
+        return Some(conv);
+    }
+
+    // 4. Arithmetic / bitwise / scientific recursive-descent expression evaluator
+    let has_math_signal = trimmed.chars().any(|c| {
+        matches!(
+            c,
+            '+' | '-' | '*' | '/' | '%' | '^' | '(' | ')' | '×' | '÷'
+        )
+    }) || trimmed.starts_with("0x")
+        || trimmed.starts_with("0X")
+        || trimmed.starts_with("0b")
+        || trimmed.starts_with("0B")
+        || trimmed.starts_with("0o")
+        || trimmed.starts_with("sqrt(")
+        || trimmed.starts_with("sin(")
+        || trimmed.starts_with("cos(")
+        || trimmed.starts_with("log")
+        || trimmed.starts_with("ln(")
+        || trimmed.starts_with("abs(");
+
+    if !has_math_signal {
+        return None;
+    }
+
+    let value = MathParser::evaluate(trimmed)?;
+    if !value.is_finite() {
+        return None;
+    }
+
+    let primary = format_clean_f64(value);
+    let subtitle = if value.fract().abs() < 1e-9 && value >= 0.0 && value <= (u64::MAX as f64) {
+        let int_val = value.round() as u64;
+        format!("HEX 0x{int_val:X} · OCT 0o{int_val:o} · BIN 0b{int_val:b}")
+    } else {
+        format!("{trimmed} = {primary}")
+    };
+
+    Some(OmniEvalResult {
+        primary_output: primary,
+        subtitle,
+        color: None,
+    })
+}
+
+fn parse_hex_color(hex: &str) -> Option<ColorSwatchInfo> {
+    let clean: String = hex.chars().filter(|&c| c != '_').collect();
+    let (r, g, b, a) = match clean.len() {
+        3 => {
+            let r = u8::from_str_radix(&clean[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&clean[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&clean[2..3], 16).ok()? * 17;
+            (r, g, b, 255)
+        }
+        6 => {
+            let r = u8::from_str_radix(&clean[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&clean[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&clean[4..6], 16).ok()?;
+            (r, g, b, 255)
+        }
+        8 => {
+            let r = u8::from_str_radix(&clean[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&clean[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&clean[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&clean[6..8], 16).ok()?;
+            (r, g, b, a)
+        }
+        _ => return None,
+    };
+
+    let formatted_hex = if a == 255 {
+        format!("#{r:02X}{g:02X}{b:02X}")
+    } else {
+        format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
+    };
+    let (h, s, l) = rgb_to_hsl(r, g, b);
+    let (ok_l, ok_c, ok_h) = rgb_to_oklch(r, g, b);
+
+    Some(ColorSwatchInfo {
+        hex: formatted_hex,
+        r,
+        g,
+        b,
+        a,
+        hsl_summary: format!("HSL({:.0}°, {:.0}%, {:.0}%)", h, s * 100.0, l * 100.0),
+        oklch_summary: format!("OKLCH({:.1}%, {:.3}, {:.1}°)", ok_l * 100.0, ok_c, ok_h),
+    })
+}
+
+fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
+    let rf = f64::from(r) / 255.0;
+    let gf = f64::from(g) / 255.0;
+    let bf = f64::from(b) / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d.abs() < 1e-9 {
+        return (0.0, 0.0, l);
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let mut h = if (max - rf).abs() < 1e-9 {
+        (gf - bf) / d + if gf < bf { 6.0 } else { 0.0 }
+    } else if (max - gf).abs() < 1e-9 {
+        (bf - rf) / d + 2.0
+    } else {
+        (rf - gf) / d + 4.0
+    };
+    h *= 60.0;
+    (h, s, l)
+}
+
+fn srgb_to_linear(c: u8) -> f64 {
+    let v = f64::from(c) / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn rgb_to_oklch(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
+    let lr = srgb_to_linear(r);
+    let lg = srgb_to_linear(g);
+    let lb = srgb_to_linear(b);
+
+    let l = (0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb).cbrt();
+    let m = (0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb).cbrt();
+    let s = (0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb).cbrt();
+
+    let ok_l = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+    let ok_a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+    let ok_b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+
+    let chroma = ok_a.hypot(ok_b);
+    let mut hue = ok_b.atan2(ok_a).to_degrees();
+    if hue < 0.0 {
+        hue += 360.0;
+    }
+    (ok_l, chroma, hue)
+}
+
+fn try_eval_conversion(input: &str) -> Option<OmniEvalResult> {
+    let lower = input.to_ascii_lowercase();
+    let (lhs, rhs) = if let Some(idx) = lower.rfind(" in ") {
+        (input[..idx].trim(), input[idx + 4..].trim())
+    } else {
+        let idx = lower.rfind(" to ")?;
+        (input[..idx].trim(), input[idx + 4..].trim())
+    };
+
+    let target_lower = rhs.to_ascii_lowercase();
+
+    // Base conversion (`3072 in hex`, `0xff in bin`, `255 in oct`, `0x100 in dec`)
+    if matches!(
+        target_lower.as_str(),
+        "hex" | "bin" | "binary" | "oct" | "octal" | "dec" | "decimal"
+    ) {
+        let num = MathParser::evaluate(lhs)?;
+        if num < 0.0 || num > (u64::MAX as f64) {
+            return None;
+        }
+        let int_val = num.round() as u64;
+        let formatted = match target_lower.as_str() {
+            "hex" => format!("0x{int_val:X}"),
+            "bin" | "binary" => format!("0b{int_val:b}"),
+            "oct" | "octal" => format!("0o{int_val:o}"),
+            _ => int_val.to_string(),
+        };
+        return Some(OmniEvalResult {
+            primary_output: formatted.clone(),
+            subtitle: format!("{lhs} → {formatted}"),
+            color: None,
+        });
+    }
+
+    // Split `<number><source_unit>` (e.g. `72F`, `72 F`, `-40 C`, `12809404416 B`)
+    let unit_start = lhs
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| c.is_ascii_alphabetic() || c == '°')
+        .last()
+        .map(|(idx, _)| idx)?;
+    let num_part = lhs[..unit_start].trim();
+    let src_unit = lhs[unit_start..].trim().trim_start_matches('°');
+    let dst_unit = rhs.trim().trim_start_matches('°');
+    let val = MathParser::evaluate(num_part)?;
+
+    // Temperature (`C`, `F`, `K`)
+    if let Some((converted, canonical_dst)) = convert_temperature(val, src_unit, dst_unit) {
+        let formatted = format!("{} {}", format_clean_f64_prec(converted, 2), canonical_dst);
+        return Some(OmniEvalResult {
+            primary_output: formatted.clone(),
+            subtitle: format!("{val} {src_unit} = {formatted}"),
+            color: None,
+        });
+    }
+
+    // Linear factor units (bytes, length, mass, duration)
+    let (src_cat, src_factor, _) = unit_factor(src_unit)?;
+    let (dst_cat, dst_factor, dst_label) = unit_factor(dst_unit)?;
+    if src_cat != dst_cat {
+        return None;
+    }
+    let converted = (val * src_factor) / dst_factor;
+    let formatted = format!("{} {}", format_clean_f64_prec(converted, 4), dst_label);
+    Some(OmniEvalResult {
+        primary_output: formatted.clone(),
+        subtitle: format!("{lhs} = {formatted}"),
+        color: None,
+    })
+}
+
+fn convert_temperature(val: f64, from: &str, to: &str) -> Option<(f64, &'static str)> {
+    let f = from.to_ascii_lowercase();
+    let t = to.to_ascii_lowercase();
+    let celsius = match f.as_str() {
+        "c" | "celsius" => val,
+        "f" | "fahrenheit" => (val - 32.0) * (5.0 / 9.0),
+        "k" | "kelvin" => val - 273.15,
+        _ => return None,
+    };
+    match t.as_str() {
+        "c" | "celsius" => Some((celsius, "°C")),
+        "f" | "fahrenheit" => Some((celsius * (9.0 / 5.0) + 32.0, "°F")),
+        "k" | "kelvin" => Some((celsius + 273.15, "K")),
+        _ => None,
+    }
+}
+
+fn unit_factor(u: &str) -> Option<(&'static str, f64, &'static str)> {
+    match u {
+        "B" | "b" | "bytes" => Some(("data", 1.0, "B")),
+        "KB" | "kb" => Some(("data", 1_000.0, "KB")),
+        "MB" | "mb" => Some(("data", 1_000_000.0, "MB")),
+        "GB" | "gb" => Some(("data", 1_000_000_000.0, "GB")),
+        "TB" | "tb" => Some(("data", 1_000_000_000_000.0, "TB")),
+        "KiB" | "kib" => Some(("data", 1024.0, "KiB")),
+        "MiB" | "mib" => Some(("data", 1_048_576.0, "MiB")),
+        "GiB" | "gib" => Some(("data", 1_073_741_824.0, "GiB")),
+        "TiB" | "tib" => Some(("data", 1_099_511_627_776.0, "TiB")),
+        _ => match u.to_ascii_lowercase().as_str() {
+            "mm" => Some(("len", 0.001, "mm")),
+            "cm" => Some(("len", 0.01, "cm")),
+            "m" => Some(("len", 1.0, "m")),
+            "km" => Some(("len", 1000.0, "km")),
+            "in" | "inch" | "inches" => Some(("len", 0.0254, "in")),
+            "ft" | "feet" => Some(("len", 0.3048, "ft")),
+            "mi" | "mile" | "miles" => Some(("len", 1609.344, "mi")),
+            "g" => Some(("mass", 1.0, "g")),
+            "kg" => Some(("mass", 1000.0, "kg")),
+            "oz" => Some(("mass", 28.349_523_125, "oz")),
+            "lb" | "lbs" => Some(("mass", 453.592_37, "lb")),
+            "us" => Some(("time", 0.000_001, "us")),
+            "ms" => Some(("time", 0.001, "ms")),
+            "s" | "sec" => Some(("time", 1.0, "s")),
+            "min" => Some(("time", 60.0, "min")),
+            "h" | "hr" | "hours" => Some(("time", 3600.0, "h")),
+            "d" | "day" | "days" => Some(("time", 86_400.0, "d")),
+            _ => None,
+        },
+    }
+}
+
+fn format_clean_f64(val: f64) -> String {
+    format_clean_f64_prec(val, 8)
+}
+
+fn format_clean_f64_prec(val: f64, decimals: usize) -> String {
+    if (val - val.round()).abs() < 1e-9 && val.abs() < 1e15 {
+        return format!("{:.0}", val.round());
+    }
+    let s = format!("{val:.decimals$}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+struct MathParser<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> MathParser<'a> {
+    fn evaluate(expr: &'a str) -> Option<f64> {
+        let normalized = expr.replace('×', "*").replace('÷', "/").replace("π", "pi");
+        let mut p = MathParser {
+            src: &normalized,
+            pos: 0,
+        };
+        let val = p.parse_bitwise_or()?;
+        p.skip_ws();
+        if p.pos == p.src.len() {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(ch) = self.peek_char() {
+            if ch.is_whitespace() {
+                self.pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek_char(&self) -> Option<char> {
+        self.src[self.pos..].chars().next()
+    }
+
+    fn eat_str(&mut self, lit: &str) -> bool {
+        self.skip_ws();
+        if self.src[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_bitwise_or(&mut self) -> Option<f64> {
+        let mut lhs = self.parse_bitwise_and()?;
+        while self.eat_str("|") {
+            let rhs = self.parse_bitwise_and()?;
+            lhs = ((lhs as i64) | (rhs as i64)) as f64;
+        }
+        Some(lhs)
+    }
+
+    fn parse_bitwise_and(&mut self) -> Option<f64> {
+        let mut lhs = self.parse_shift()?;
+        while self.eat_str("&") {
+            let rhs = self.parse_shift()?;
+            lhs = ((lhs as i64) & (rhs as i64)) as f64;
+        }
+        Some(lhs)
+    }
+
+    fn parse_shift(&mut self) -> Option<f64> {
+        let mut lhs = self.parse_add_sub()?;
+        loop {
+            if self.eat_str("<<") {
+                let rhs = self.parse_add_sub()?;
+                lhs = ((lhs as i64).wrapping_shl(rhs as u32)) as f64;
+            } else if self.eat_str(">>") {
+                let rhs = self.parse_add_sub()?;
+                lhs = ((lhs as i64).wrapping_shr(rhs as u32)) as f64;
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_add_sub(&mut self) -> Option<f64> {
+        let mut lhs = self.parse_mul_div()?;
+        loop {
+            if self.eat_str("+") {
+                let rhs = self.parse_mul_div()?;
+                lhs += rhs;
+            } else if self.eat_str("-") {
+                let rhs = self.parse_mul_div()?;
+                lhs -= rhs;
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_mul_div(&mut self) -> Option<f64> {
+        let mut lhs = self.parse_power()?;
+        loop {
+            if self.src[self.pos..].trim_start().starts_with("**") {
+                break;
+            }
+            if self.eat_str("*") {
+                let rhs = self.parse_power()?;
+                lhs *= rhs;
+            } else if self.eat_str("/") {
+                let rhs = self.parse_power()?;
+                if rhs == 0.0 {
+                    return None;
+                }
+                lhs /= rhs;
+            } else if self.eat_str("%") {
+                let rhs = self.parse_power()?;
+                if rhs == 0.0 {
+                    return None;
+                }
+                lhs %= rhs;
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_power(&mut self) -> Option<f64> {
+        let base = self.parse_unary()?;
+        if self.eat_str("**") || self.eat_str("^") {
+            let exp = self.parse_power()?;
+            Some(base.powf(exp))
+        } else {
+            Some(base)
+        }
+    }
+
+    fn parse_unary(&mut self) -> Option<f64> {
+        if self.eat_str("+") {
+            return self.parse_unary();
+        }
+        if self.eat_str("-") {
+            return self.parse_unary().map(|v| -v);
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Option<f64> {
+        self.skip_ws();
+        if self.eat_str("(") {
+            let inner = self.parse_bitwise_or()?;
+            if !self.eat_str(")") {
+                return None;
+            }
+            return Some(inner);
+        }
+
+        let rest = &self.src[self.pos..];
+        if rest.starts_with("0x") || rest.starts_with("0X") {
+            self.pos += 2;
+            let digits = self.take_digits(16)?;
+            return u64::from_str_radix(&digits, 16).ok().map(|v| v as f64);
+        }
+        if rest.starts_with("0b") || rest.starts_with("0B") {
+            self.pos += 2;
+            let digits = self.take_digits(2)?;
+            return u64::from_str_radix(&digits, 2).ok().map(|v| v as f64);
+        }
+        if rest.starts_with("0o") || rest.starts_with("0O") {
+            self.pos += 2;
+            let digits = self.take_digits(8)?;
+            return u64::from_str_radix(&digits, 8).ok().map(|v| v as f64);
+        }
+
+        if rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() || c == '.')
+        {
+            let start = self.pos;
+            while let Some(c) = self.peek_char() {
+                if c.is_ascii_digit() || c == '.' || c == '_' {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            let clean: String = self.src[start..self.pos]
+                .chars()
+                .filter(|&c| c != '_')
+                .collect();
+            return clean.parse::<f64>().ok();
+        }
+
+        // Identifiers: constants (`pi`, `e`, `tau`) & functions (`sqrt`, `sin`, `cos`, `tan`, `abs`, `ln`, `log2`, `log10`, `round`, `floor`, `ceil`)
+        if rest.chars().next().is_some_and(char::is_alphabetic) {
+            let start = self.pos;
+            while let Some(c) = self.peek_char() {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            let ident = self.src[start..self.pos].to_ascii_lowercase();
+            match ident.as_str() {
+                "pi" => return Some(std::f64::consts::PI),
+                "e" => return Some(std::f64::consts::E),
+                "tau" => return Some(std::f64::consts::TAU),
+                _ => {}
+            }
+            if !self.eat_str("(") {
+                return None;
+            }
+            let arg1 = self.parse_bitwise_or()?;
+            let val = if self.eat_str(",") {
+                let arg2 = self.parse_bitwise_or()?;
+                match ident.as_str() {
+                    "min" => arg1.min(arg2),
+                    "max" => arg1.max(arg2),
+                    "pow" => arg1.powf(arg2),
+                    _ => return None,
+                }
+            } else {
+                match ident.as_str() {
+                    "sqrt" => arg1.sqrt(),
+                    "abs" => arg1.abs(),
+                    "sin" => arg1.sin(),
+                    "cos" => arg1.cos(),
+                    "tan" => arg1.tan(),
+                    "ln" => arg1.ln(),
+                    "log2" => arg1.log2(),
+                    "log10" | "log" => arg1.log10(),
+                    "round" => arg1.round(),
+                    "floor" => arg1.floor(),
+                    "ceil" => arg1.ceil(),
+                    _ => return None,
+                }
+            };
+            if !self.eat_str(")") {
+                return None;
+            }
+            return Some(val);
+        }
+
+        None
+    }
+
+    fn take_digits(&mut self, radix: u32) -> Option<String> {
+        let mut out = String::new();
+        while let Some(c) = self.peek_char() {
+            if c == '_' {
+                self.pos += 1;
+                continue;
+            }
+            if c.is_digit(radix) {
+                out.push(c);
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
+}
+
+// ============================================================================
+// 3. Safe Legacy `~/.local/state/selandia-niri/*.json` Reader & SQLite Migrator
+// ============================================================================
+
+const LEGACY_NOTIF_MIGRATION_KEY: &str = "migrated_legacy_notification_history_v1";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MigratedLanguageState {
+    #[serde(default = "default_zh_cn")]
+    pub ui_language: String,
+    #[serde(default)]
+    pub session_locale: String,
+}
+
+fn default_zh_cn() -> String {
+    "zh_CN".to_string()
+}
+
+impl Default for MigratedLanguageState {
+    fn default() -> Self {
+        Self {
+            ui_language: default_zh_cn(),
+            session_locale: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MigratedAppearanceState {
+    #[serde(default = "default_preset")]
+    pub preset: String,
+    #[serde(default = "default_dark")]
+    pub color_mode: String,
+    #[serde(default = "default_comfort")]
+    pub eye_care: String,
+    #[serde(default)]
+    pub reduced_motion: bool,
+    #[serde(default = "default_ui_font")]
+    pub font: String,
+    #[serde(default = "default_font_size")]
+    pub font_size: f64,
+    #[serde(default = "default_mono_font")]
+    pub mono_font: String,
+    #[serde(default = "default_mono_size")]
+    pub mono_size: f64,
+    #[serde(default = "default_opacity")]
+    pub opacity: f64,
+    #[serde(default)]
+    pub wallpaper_colors: bool,
+    #[serde(default)]
+    pub wallpaper_seed: Option<String>,
+    #[serde(default)]
+    pub rail_edge: DockEdge,
+}
+
+fn default_preset() -> String {
+    "miku_blueprint".into()
+}
+fn default_dark() -> String {
+    "dark".into()
+}
+fn default_comfort() -> String {
+    "comfort".into()
+}
+fn default_ui_font() -> String {
+    "Noto Sans CJK SC".into()
+}
+fn default_font_size() -> f64 {
+    14.0
+}
+fn default_mono_font() -> String {
+    "JetBrainsMono Nerd Font".into()
+}
+fn default_mono_size() -> f64 {
+    11.5
+}
+fn default_opacity() -> f64 {
+    0.95
+}
+
+impl Default for MigratedAppearanceState {
+    fn default() -> Self {
+        Self {
+            preset: default_preset(),
+            color_mode: default_dark(),
+            eye_care: default_comfort(),
+            reduced_motion: false,
+            font: default_ui_font(),
+            font_size: default_font_size(),
+            mono_font: default_mono_font(),
+            mono_size: default_mono_size(),
+            opacity: default_opacity(),
+            wallpaper_colors: true,
+            wallpaper_seed: None,
+            rail_edge: DockEdge::Left,
+        }
+    }
+}
+
+impl MigratedAppearanceState {
+    pub fn is_dark(&self) -> bool {
+        !self.color_mode.eq_ignore_ascii_case("light")
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WallpaperSelection {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub fallback: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WallpaperAudioPrefs {
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default = "default_vol_100")]
+    pub volume: u8,
+}
+
+fn default_vol_100() -> u8 {
+    100
+}
+
+impl Default for WallpaperAudioPrefs {
+    fn default() -> Self {
+        Self {
+            muted: false,
+            volume: 100,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WallpaperPlaylistItem {
+    pub path: String,
+    #[serde(default)]
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WallpaperPlaylist {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub trigger: String,
+    #[serde(default)]
+    pub minutes: u32,
+    #[serde(default)]
+    pub order: String,
+    #[serde(default)]
+    pub items: Vec<WallpaperPlaylistItem>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigratedWallpaperState {
+    #[serde(default)]
+    pub roots: Vec<String>,
+    #[serde(default)]
+    pub assets: Option<String>,
+    #[serde(default)]
+    pub selection: WallpaperSelection,
+    #[serde(default)]
+    pub audio: WallpaperAudioPrefs,
+    #[serde(default)]
+    pub playlist: WallpaperPlaylist,
+}
+
+impl MigratedWallpaperState {
+    /// Resolve the best static image path for `selandia-shell` `Background` layer & `selandia-lock`
+    /// (returning the cached Workshop PNG `fallback` when `selection.mode == "live"`).
+    pub fn resolved_static_backdrop(&self) -> Option<PathBuf> {
+        if let Some(ref fb) = self.selection.fallback
+            && !fb.is_empty()
+            && Path::new(fb).is_file()
+        {
+            return Some(PathBuf::from(fb));
+        }
+        if !self.selection.path.is_empty() && Path::new(&self.selection.path).is_file() {
+            return Some(PathBuf::from(&self.selection.path));
+        }
+        self.selection
+            .fallback
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigratedPerformanceState {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub work_mode: String,
+    #[serde(default = "default_true")]
+    pub auto_dynamic: bool,
+    #[serde(default = "default_true")]
+    pub gaming_vrr: bool,
+    #[serde(default = "default_true")]
+    pub gaming_low_latency_audio: bool,
+    #[serde(default = "default_true")]
+    pub gaming_auto_dnd: bool,
+    #[serde(default = "default_true")]
+    pub gaming_mute_wallpaper: bool,
+    #[serde(default = "default_true")]
+    pub gaming_pause_wallpaper: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for MigratedPerformanceState {
+    fn default() -> Self {
+        Self {
+            mode: "balanced".into(),
+            work_mode: "balanced".into(),
+            auto_dynamic: true,
+            gaming_vrr: true,
+            gaming_low_latency_audio: true,
+            gaming_auto_dnd: true,
+            gaming_mute_wallpaper: true,
+            gaming_pause_wallpaper: true,
+        }
+    }
+}
+
+impl MigratedPerformanceState {
+    pub fn resolved_perf_mode(&self) -> PerfMode {
+        PerfMode::from_slug(&self.mode).unwrap_or(PerfMode::Balanced)
+    }
+
+    pub fn resolved_work_mode(&self) -> PerfMode {
+        PerfMode::from_slug(&self.work_mode).unwrap_or(PerfMode::Balanced)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigratedPowerState {
+    #[serde(default = "default_lock_min")]
+    pub lock_minutes: u32,
+    #[serde(default = "default_screen_min")]
+    pub screen_minutes: u32,
+    #[serde(default = "default_suspend_min")]
+    pub suspend_minutes: u32,
+}
+
+fn default_lock_min() -> u32 {
+    10
+}
+fn default_screen_min() -> u32 {
+    15
+}
+fn default_suspend_min() -> u32 {
+    30
+}
+
+impl Default for MigratedPowerState {
+    fn default() -> Self {
+        Self {
+            lock_minutes: 10,
+            screen_minutes: 15,
+            suspend_minutes: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigratedNightLightState {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_kelvin")]
+    pub kelvin: u16,
+    #[serde(default)]
+    pub schedule: bool,
+    #[serde(default = "default_start_hour")]
+    pub start_hour: u8,
+    #[serde(default = "default_end_hour")]
+    pub end_hour: u8,
+}
+
+fn default_kelvin() -> u16 {
+    4200
+}
+fn default_start_hour() -> u8 {
+    21
+}
+fn default_end_hour() -> u8 {
+    7
+}
+
+impl Default for MigratedNightLightState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            kelvin: 4200,
+            schedule: false,
+            start_hour: 21,
+            end_hour: 7,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UserDesktopState {
+    pub language: MigratedLanguageState,
+    pub appearance: MigratedAppearanceState,
+    pub wallpaper: MigratedWallpaperState,
+    pub performance: MigratedPerformanceState,
+    pub power: MigratedPowerState,
+    pub night_light: MigratedNightLightState,
+    pub gpu_app_prefs: HashMap<String, GpuLaunchMode>,
+}
+
+#[derive(Deserialize)]
+struct LegacyGpuPrefItem {
+    #[serde(default)]
+    mode: String,
+}
+
+#[derive(Deserialize)]
+struct LegacyNotificationItem {
+    #[serde(default)]
+    id: Option<u32>,
+    #[serde(default)]
+    app_name: String,
+    #[serde(default)]
+    icon: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    urgency: u8,
+    #[serde(default)]
+    timestamp: f64,
+}
+
+fn read_json_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
+    let Ok(bytes) = fs::read(path) else {
+        return T::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+/// Safely load all existing user JSON settings from `~/.local/state/selandia-niri/` (read-only;
+/// never modifies, truncates, or deletes user files).
+pub fn load_user_desktop_state() -> UserDesktopState {
+    load_user_desktop_state_from(&state_root_dir())
+}
+
+pub fn load_user_desktop_state_from(state_dir: &Path) -> UserDesktopState {
+    let language = read_json_or_default(&state_dir.join("language.json"));
+    let appearance = read_json_or_default(&state_dir.join("appearance.json"));
+    let wallpaper = read_json_or_default(&state_dir.join("wallpaper.json"));
+    let performance = read_json_or_default(&state_dir.join("performance.json"));
+    let power = read_json_or_default(&state_dir.join("power.json"));
+    let night_light = read_json_or_default(&state_dir.join("night-light.json"));
+
+    let raw_gpu: HashMap<String, LegacyGpuPrefItem> =
+        read_json_or_default(&state_dir.join("gpu_app_prefs.json"));
+    let gpu_app_prefs = raw_gpu
+        .into_iter()
+        .map(|(k, v)| (k, GpuLaunchMode::from_legacy_str(&v.mode)))
+        .collect();
+
+    UserDesktopState {
+        language,
+        appearance,
+        wallpaper,
+        performance,
+        power,
+        night_light,
+        gpu_app_prefs,
+    }
+}
+
+/// Idempotently migrate legacy `notification_history.json` into the SQLite WAL `notifications` table
+/// while loading the user's `zh_CN`, `wallpaper.json`, `performance.json`, and `power.json` state.
+/// Returns `(UserDesktopState, imported_notification_count)`.
+pub fn load_and_migrate_legacy_state(
+    state_dir: &Path,
+    store: &StateStore,
+) -> Result<(UserDesktopState, usize), AppsStoreError> {
+    let desktop_state = load_user_desktop_state_from(state_dir);
+
+    if store.get_meta(LEGACY_NOTIF_MIGRATION_KEY)?.is_some() {
+        return Ok((desktop_state, 0));
+    }
+
+    let notif_path = state_dir.join("notification_history.json");
+    let mut imported = 0_usize;
+    if notif_path.is_file()
+        && let Ok(bytes) = fs::read(&notif_path)
+        && let Ok(items) = serde_json::from_slice::<Vec<LegacyNotificationItem>>(&bytes)
+    {
+        for item in items.into_iter().rev() {
+            let ts_ms = if item.timestamp > 0.0 {
+                (item.timestamp * 1000.0) as i64
+            } else {
+                0
+            };
+            store.insert_notification(&NewNotification {
+                external_id: item.id,
+                app_name: item.app_name,
+                app_icon: item.icon,
+                summary: item.summary,
+                body: item.body,
+                category: item.category,
+                urgency: item.urgency,
+                actions: Vec::new(),
+                timestamp_ms: ts_ms,
+                read: true,
+            })?;
+            imported += 1;
+        }
+    }
+
+    store.set_meta(LEGACY_NOTIF_MIGRATION_KEY, &imported.to_string())?;
+    Ok((desktop_state, imported))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omni_calculator_evaluates_math_hex_colors_and_unit_conversions() {
+        let math = eval_omni_expression("1920 * 1.25").expect("eval 1920*1.25");
+        assert_eq!(math.primary_output, "2400");
+
+        let scale_4k = eval_omni_expression("3840 / 1.25").expect("eval 3840/1.25");
+        assert_eq!(scale_4k.primary_output, "3072");
+
+        let hex_color = eval_omni_expression("0x39C5BB").expect("eval 0x39C5BB");
+        assert_eq!(hex_color.primary_output, "3786171");
+        assert_eq!(
+            hex_color.color.as_ref().map(|c| c.hex.as_str()),
+            Some("#39C5BB")
+        );
+
+        let css_color = eval_omni_expression("#39c5bb").expect("eval #39c5bb");
+        assert_eq!(css_color.primary_output, "#39C5BB");
+        assert!(css_color.subtitle.contains("RGB(57, 197, 187)"));
+        assert!(css_color.subtitle.contains("OKLCH("));
+
+        let temp = eval_omni_expression("72F in C").expect("eval 72F in C");
+        assert_eq!(temp.primary_output, "22.22 °C");
+
+        let gib = eval_omni_expression("12809404416 B in GiB").expect("eval VRAM GiB");
+        assert!(gib.primary_output.starts_with("11.929"), "got {}", gib.primary_output);
+    }
+
+    #[test]
+    fn desktop_parser_and_bilingual_fuzzy_ranking_with_frecency_work() {
+        let sample = "\
+[Desktop Entry]
+Type=Application
+Name=Alacritty
+Name[zh_CN]=Alacritty 终端
+Comment=A fast, cross-platform, OpenGL terminal emulator
+Comment[zh_CN]=极速 GPU 加速终端模拟器
+Exec=alacritty %F
+Icon=Alacritty
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;终端;
+
+[Desktop Action New]
+Name=New Terminal
+Exec=alacritty msg create-window
+";
+        let entry =
+            parse_desktop_entry_str("Alacritty.desktop", Path::new("/usr/share/applications/Alacritty.desktop"), sample)
+                .expect("parse Alacritty.desktop");
+        assert_eq!(entry.name_en, "Alacritty");
+        assert_eq!(entry.name_zh.as_deref(), Some("Alacritty 终端"));
+        assert_eq!(entry.exec_argv, vec!["alacritty".to_string()]);
+        assert_eq!(entry.localized_name("zh_CN"), "Alacritty 终端");
+
+        let mut frec = HashMap::new();
+        frec.insert(
+            "Alacritty.desktop".to_string(),
+            AppFrecency {
+                launch_count: 15,
+                last_launched_ms: 1_000_000,
+            },
+        );
+        let hits_zh =
+            rank_desktop_apps(std::slice::from_ref(&entry), "终端", &frec, 1_010_000, 5);
+        assert_eq!(hits_zh.len(), 1);
+        let hits_en = rank_desktop_apps(&[entry], "alcr", &frec, 1_010_000, 5);
+        assert_eq!(hits_en.len(), 1);
+
+        // Live XDG desktop scan sanity check
+        let live_apps = scan_desktop_apps();
+        assert!(!live_apps.is_empty(), "expected installed XDG .desktop apps on host");
+    }
+
+    #[test]
+    fn reads_and_idempotently_migrates_live_user_state_readonly() {
+        let live_dir = state_root_dir();
+        if !live_dir.exists() {
+            return;
+        }
+        let store = StateStore::open_in_memory().unwrap();
+        let (state, first_import) =
+            load_and_migrate_legacy_state(&live_dir, &store).expect("migrate legacy state");
+
+        assert_eq!(state.language.ui_language, "zh_CN");
+        assert!(state.power.lock_minutes > 0);
+
+        // Second call must be strictly idempotent (0 duplicate imports!)
+        let (_state2, second_import) =
+            load_and_migrate_legacy_state(&live_dir, &store).expect("idempotent second run");
+        assert_eq!(second_import, 0);
+        if first_import > 0 {
+            let stored = store.list_notifications(500, false).unwrap();
+            assert_eq!(stored.len(), first_import);
+        }
+    }
+}

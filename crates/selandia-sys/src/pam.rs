@@ -1,7 +1,12 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::path::Path;
 use std::ptr;
 
 use thiserror::Error;
+
+/// Ordered PAM service candidates probed by `selandia-lock`.
+/// Falls back to `"login"` (`util-linux`) so removing the legacy `swaylock` package never breaks unlock.
+pub const PAM_SERVICE_CANDIDATES: [&str; 3] = ["selandia-lock", "swaylock", "login"];
 
 pub const PAM_SUCCESS: c_int = 0;
 pub const PAM_BUF_ERR: c_int = 5;
@@ -300,6 +305,93 @@ pub async fn verify_user_password_async(
     }
 }
 
+/// Probe `/etc/pam.d` in `PAM_SERVICE_CANDIDATES` order (`selandia-lock` -> `swaylock` -> `login`).
+pub fn resolve_pam_service() -> &'static str {
+    resolve_pam_service_in(Path::new("/etc/pam.d"))
+}
+
+/// Resolve the first present PAM service inside `pam_dir`, defaulting to `"login"`.
+pub fn resolve_pam_service_in(pam_dir: &Path) -> &'static str {
+    for &candidate in &PAM_SERVICE_CANDIDATES {
+        if pam_dir.join(candidate).is_file() {
+            return candidate;
+        }
+    }
+    "login"
+}
+
+/// Resolve the effective OS username for `geteuid()` using thread-safe `libc::getpwuid_r`.
+pub fn current_username() -> Result<String, PamError> {
+    // SAFETY: `geteuid` takes no arguments and is always thread-safe.
+    let uid = unsafe { libc::geteuid() };
+    let mut pwd = libc::passwd {
+        pw_name: ptr::null_mut(),
+        pw_passwd: ptr::null_mut(),
+        pw_uid: 0,
+        pw_gid: 0,
+        pw_gecos: ptr::null_mut(),
+        pw_dir: ptr::null_mut(),
+        pw_shell: ptr::null_mut(),
+    };
+    let mut result: *mut libc::passwd = ptr::null_mut();
+    let mut buf = vec![0_u8; 4096];
+
+    // SAFETY: `pwd`, `buf`, and `result` are stack/heap-owned valid writable locations for `getpwuid_r`.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &raw mut pwd,
+            buf.as_mut_ptr().cast::<c_char>(),
+            buf.len(),
+            &raw mut result,
+        )
+    };
+    if rc == 0 && !result.is_null() && !pwd.pw_name.is_null() {
+        // SAFETY: `pwd.pw_name` points into `buf` as a valid NUL-terminated string when `rc == 0`.
+        let name = unsafe { CStr::from_ptr(pwd.pw_name) }
+            .to_string_lossy()
+            .into_owned();
+        if !name.is_empty() {
+            return Ok(name);
+        }
+    }
+
+    for var in ["USER", "LOGNAME"] {
+        if let Ok(val) = std::env::var(var)
+            && !val.trim().is_empty()
+        {
+            return Ok(val);
+        }
+    }
+
+    Err(PamError::Rejected {
+        code: PAM_PERM_DENIED,
+        message: format!("unable to resolve username for uid {uid}"),
+        prompts_info: Vec::new(),
+    })
+}
+
+/// Authenticate the current effective user synchronously against the resolved PAM service
+/// (`selandia-lock` -> `swaylock` -> `login`).
+pub fn authenticate_current_user(password: &[u8]) -> Result<Vec<String>, PamError> {
+    let service = resolve_pam_service();
+    let username = current_username()?;
+    verify_user_password(service, &username, password)
+}
+
+/// Authenticate the current effective user asynchronously on Tokio's blocking pool, zeroizing `password`.
+pub async fn authenticate_current_user_async(mut password: Vec<u8>) -> Result<Vec<String>, PamError> {
+    let service = resolve_pam_service().to_string();
+    let username = match current_username() {
+        Ok(user) => user,
+        Err(err) => {
+            password.fill(0);
+            return Err(err);
+        }
+    };
+    verify_user_password_async(service, username, password).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,5 +448,20 @@ mod tests {
             assert_eq!(CStr::from_ptr(secret_ptr).to_bytes(), b"s3cr3t-nyx!");
             free_partial_responses(resp_out, 2);
         }
+    }
+
+    #[test]
+    fn pam_service_fallback_and_current_username_work() {
+        let missing_dir = Path::new("/nonexistent-selandia-pam-dir");
+        assert_eq!(resolve_pam_service_in(missing_dir), "login");
+
+        let live_service = resolve_pam_service();
+        assert!(
+            PAM_SERVICE_CANDIDATES.contains(&live_service),
+            "unexpected resolved PAM service: {live_service}"
+        );
+
+        let user = current_username().expect("resolve current username");
+        assert!(!user.is_empty());
     }
 }
