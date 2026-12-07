@@ -61,7 +61,7 @@ recent-windows {{
     }}
 }}
 window-rule {{
-    match app-id=r#"^org\.selandia\.Studio$"#
+    match app-id=r#"^(com\.selandianyx\.Studio|org\.selandia\.Studio)$"#
     geometry-corner-radius {win_r}
     shadow {{ on; softness {sh_blur}; spread {sh_spread}; offset x=0 y={sh_y}; color "{shadow_hex}"; }}
 }}
@@ -662,6 +662,12 @@ mod tests {
                 let theme = preset.resolve(mode, EyeCareMode::Comfort, false);
                 let kdl = render_niri_kdl(&theme);
 
+                assert!(
+                    kdl.contains(
+                        r##"match app-id=r#"^(com\.selandianyx\.Studio|org\.selandia\.Studio)$"#"##
+                    ),
+                    "missing Studio app-id window-rule:\n{kdl}"
+                );
                 assert!(
                     kdl.contains(
                         r#"match namespace="^selandia-(deck|omniray|notifications|toast|osd|power|polkit)$""#
