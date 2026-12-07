@@ -1,14 +1,16 @@
 //! Spatial GTK4 4.24 + `gtk4-layer-shell` 1.3 surfaces for `selandia-shell`:
-//! - [`rail`]: Docked `Nyx Rail` (`selandia-rail`, 1.25× grid, vertical workspace & column strip, stacked clock, activity capsule)
-//! - [`quick_deck`]: Edge-anchored `Quick Control Deck` (`selandia-deck`, sliders, 2×3 bento, inline expanders, MPRIS, Arc B580 telemetry)
-//! - [`omniray`]: Floating `Omni-Ray` (`selandia-omniray`, `760×480` Apps / Clipboard / Windows / Calc + 440px live preview & auto-paste)
-//! - [`notifications`]: `Notification & Calendar Drawer` (`selandia-notifications`, interactive month calendar + DND + grouped history)
+//! - [`rail`]: Docked `Nyx Rail` (`selandia-rail`, 4-way `DockEdge`, Niri workspaces + running apps dock, clock, SNI tray, recording pill)
+//! - [`quick_deck`]: Edge-anchored `Quick Control Deck` (`selandia-deck`, `KeyboardMode::Exclusive`, sliders, 2×3 bento, MPRIS, telemetry)
+//! - [`omniray`]: Floating `Omni-Ray` (`selandia-omniray`, `KeyboardMode::Exclusive`, `760×480` Apps / Clipboard / Windows / Calc + live preview)
+//! - [`notifications`]: `Notification & Calendar Drawer` (`selandia-notifications`, `KeyboardMode::Exclusive`, full keyboard nav + calendar + history)
+//! - [`ai_drawer`]: Native `AI Assistant Drawer` (`selandia-ai`, `KeyboardMode::Exclusive`, multi-turn SQLite sessions + SSE/NDJSON streaming)
 //! - [`toast`]: Screencast-blocked hover-pausable `Toast Overlay` (`selandia-toast`, `KeyboardMode::None`)
 //! - [`osd`]: Click-through non-focus-stealing `Micro-OSD` (`selandia-osd`, `KeyboardMode::None` + `0×0` Cairo input region)
 //! - [`wallpaper`]: Native GPU crossfade `Wallpaper Layer` (`selandia-wallpaper`, `420ms` `GtkStack` crossfade)
-//! - [`power`]: Tactile 5-card `Power Overlay` (`selandia-power`, `L`/`S`/`E`/`R`/`P`/`Esc`)
-//! - [`polkit`]: Native `Polkit Authentication Dialog` (`selandia-polkit`)
+//! - [`power`]: Tactile 5-card `Power Overlay` (`selandia-power`, `KeyboardMode::Exclusive`)
+//! - [`polkit`]: Native `Polkit Authentication Dialog` (`selandia-polkit`, `KeyboardMode::Exclusive`)
 
+pub mod ai_drawer;
 pub mod notifications;
 pub mod omniray;
 pub mod osd;
@@ -19,9 +21,20 @@ pub mod rail;
 pub mod toast;
 pub mod wallpaper;
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use selandia_ipc::DockEdge;
+
+/// Flyout drawer alignment role relative to the docked `Nyx Rail`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlyoutKind {
+    QuickDeck,
+    NotificationDrawer,
+    AiDrawer,
+}
 
 /// Initialize a `gtk4::ApplicationWindow` or `gtk4::Window` as a Wayland Layer-Shell surface
 /// when `zwlr_layer_shell_v1` is supported by the active display (gracefully falling back to
@@ -48,12 +61,12 @@ pub fn init_layer_window(
     }
 }
 
-/// Anchor a flyout drawer (`Quick Deck` or `Notification Drawer`) beside the docked `Nyx Rail`
-/// with `8px` edge gap, respecting `DockEdge` (`Left` / `Right` / `Top` / `Bottom`).
-pub fn anchor_flyout_beside_rail(
+/// Anchor a flyout drawer (`Quick Deck`, `Notification Drawer`, or `AI Drawer`) beside the docked `Nyx Rail`
+/// with `8px` edge gap across all 4 `DockEdge`s (`Left`, `Right`, `Top`, `Bottom`).
+pub fn anchor_flyout_for_kind(
     window: &impl IsA<gtk4::Window>,
     rail_edge: DockEdge,
-    stretch_vertical: bool,
+    kind: FlyoutKind,
 ) {
     if !gtk4_layer_shell::is_supported() {
         return;
@@ -65,6 +78,8 @@ pub fn anchor_flyout_beside_rail(
         win.set_anchor(edge, false);
         win.set_margin(edge, 0);
     }
+
+    let stretch_vertical = matches!(kind, FlyoutKind::NotificationDrawer | FlyoutKind::AiDrawer);
 
     match rail_edge {
         DockEdge::Left => {
@@ -89,17 +104,108 @@ pub fn anchor_flyout_beside_rail(
         }
         DockEdge::Top => {
             win.set_anchor(Edge::Top, true);
-            win.set_anchor(Edge::Left, true);
             win.set_margin(Edge::Top, 8);
-            win.set_margin(Edge::Left, 12);
+            match kind {
+                FlyoutKind::AiDrawer => {
+                    win.set_anchor(Edge::Left, true);
+                    win.set_anchor(Edge::Bottom, true);
+                    win.set_margin(Edge::Left, 12);
+                    win.set_margin(Edge::Bottom, 12);
+                }
+                FlyoutKind::NotificationDrawer => {
+                    win.set_anchor(Edge::Right, true);
+                    win.set_anchor(Edge::Bottom, true);
+                    win.set_margin(Edge::Right, 12);
+                    win.set_margin(Edge::Bottom, 12);
+                }
+                FlyoutKind::QuickDeck => {
+                    win.set_anchor(Edge::Right, true);
+                    win.set_margin(Edge::Right, 12);
+                }
+            }
         }
         DockEdge::Bottom => {
             win.set_anchor(Edge::Bottom, true);
-            win.set_anchor(Edge::Left, true);
             win.set_margin(Edge::Bottom, 8);
-            win.set_margin(Edge::Left, 12);
+            match kind {
+                FlyoutKind::AiDrawer => {
+                    win.set_anchor(Edge::Left, true);
+                    win.set_anchor(Edge::Top, true);
+                    win.set_margin(Edge::Left, 12);
+                    win.set_margin(Edge::Top, 12);
+                }
+                FlyoutKind::NotificationDrawer => {
+                    win.set_anchor(Edge::Right, true);
+                    win.set_anchor(Edge::Top, true);
+                    win.set_margin(Edge::Right, 12);
+                    win.set_margin(Edge::Top, 12);
+                }
+                FlyoutKind::QuickDeck => {
+                    win.set_anchor(Edge::Right, true);
+                    win.set_margin(Edge::Right, 12);
+                }
+            }
         }
     }
+}
+
+/// Backwards-compatible wrapper around [`anchor_flyout_for_kind`].
+pub fn anchor_flyout_beside_rail(
+    window: &impl IsA<gtk4::Window>,
+    rail_edge: DockEdge,
+    stretch_vertical: bool,
+) {
+    let kind = if stretch_vertical {
+        FlyoutKind::NotificationDrawer
+    } else {
+        FlyoutKind::QuickDeck
+    };
+    anchor_flyout_for_kind(window, rail_edge, kind);
+}
+
+/// Wire `connect_map` and `connect_is_active_notify` on an interactive Layer-Shell window so its
+/// primary focus widget receives focus the exact moment Niri grants `wl_keyboard.enter`.
+pub fn install_reliable_focus_grab<W>(
+    window: &gtk4::ApplicationWindow,
+    target: &W,
+    pending_flag: &Rc<Cell<bool>>,
+) where
+    W: IsA<gtk4::Widget> + Clone + 'static,
+{
+    {
+        let target_map = target.clone();
+        let flag_map = Rc::clone(pending_flag);
+        window.connect_map(move |_| {
+            if flag_map.get() {
+                let _ = target_map.as_ref().grab_focus();
+            }
+        });
+    }
+    {
+        let target_act = target.clone();
+        let flag_act = Rc::clone(pending_flag);
+        window.connect_is_active_notify(move |win| {
+            if win.is_active() && win.is_visible() && (flag_act.replace(false) || GtkWindowExt::focus(win).is_none()) {
+                let _ = target_act.as_ref().grab_focus();
+            }
+        });
+    }
+}
+
+/// Grab widget focus both immediately AND on `glib::idle_add_local_once`, arming `pending_flag`
+/// for `connect_map` / `connect_is_active_notify`.
+pub fn trigger_reliable_focus_grab<W>(target: &W, pending_flag: &Rc<Cell<bool>>)
+where
+    W: IsA<gtk4::Widget> + Clone + 'static,
+{
+    pending_flag.set(true);
+    let _ = target.as_ref().grab_focus();
+    let target_idle = target.clone();
+    glib::idle_add_local_once(move || {
+        if target_idle.as_ref().is_mapped() || target_idle.as_ref().is_visible() {
+            let _ = target_idle.as_ref().grab_focus();
+        }
+    });
 }
 
 /// Recursively count live `gtk4::Widget` nodes inside `root` for `MonkeyAction::InspectTree`.
@@ -114,6 +220,80 @@ pub fn count_real_widgets(root: &impl IsA<gtk4::Widget>) -> u32 {
         total
     }
     walk(root.as_ref())
+}
+
+/// Walk every widget inside `root` and collect `(widget_path_context, user_facing_text)` pairs
+/// across window titles, labels, buttons, entry/password placeholders, dropdown options, and tooltips.
+pub fn collect_widget_copy_strings(root: &impl IsA<gtk4::Widget>) -> Vec<(String, String)> {
+    fn push_non_empty(out: &mut Vec<(String, String)>, ctx: &str, text: &str) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            out.push((ctx.to_string(), trimmed.to_string()));
+        }
+    }
+
+    fn walk(w: &gtk4::Widget, path: &str, out: &mut Vec<(String, String)>) {
+        let cur_path = format!("{path}/{}", w.type_().name());
+
+        if let Some(tip) = w.tooltip_text() {
+            push_non_empty(out, &format!("{cur_path}[tooltip]"), tip.as_str());
+        }
+
+        if let Some(win) = w.downcast_ref::<gtk4::Window>()
+            && let Some(title) = win.title()
+        {
+            push_non_empty(out, &format!("{cur_path}[window-title]"), title.as_str());
+        }
+
+        if let Some(lbl) = w.downcast_ref::<gtk4::Label>() {
+            push_non_empty(out, &format!("{cur_path}[label]"), lbl.text().as_str());
+        } else if let Some(entry) = w.downcast_ref::<gtk4::Entry>() {
+            if let Some(ph) = entry.placeholder_text() {
+                push_non_empty(out, &format!("{cur_path}[placeholder]"), ph.as_str());
+            }
+            return;
+        } else if let Some(pw) = w.downcast_ref::<gtk4::PasswordEntry>() {
+            if let Some(ph) = pw.placeholder_text() {
+                push_non_empty(out, &format!("{cur_path}[pw-placeholder]"), ph.as_str());
+            }
+            // Skip GTK4 private composite shadow icons (`gtk40.mo` tooltips like CapsLock/Peek).
+            return;
+        }
+
+        if let Some(dd) = w.downcast_ref::<gtk4::DropDown>() {
+            if let Some(model) = dd.model()
+                && let Some(str_list) = model.downcast_ref::<gtk4::StringList>()
+            {
+                for idx in 0..str_list.n_items() {
+                    if let Some(item) = str_list.string(idx) {
+                        push_non_empty(
+                            out,
+                            &format!("{cur_path}[dropdown-item-{idx}]"),
+                            item.as_str(),
+                        );
+                    }
+                }
+            }
+            // Skip GTK4 private composite `GtkDropDown` shadow search/empty (`gtk40.mo`) children.
+            return;
+        }
+
+        if let Some(btn) = w.downcast_ref::<gtk4::Button>()
+            && let Some(lbl) = btn.label()
+        {
+            push_non_empty(out, &format!("{cur_path}[button-label]"), lbl.as_str());
+        }
+
+        let mut child_opt = w.first_child();
+        while let Some(child) = child_opt {
+            walk(&child, &cur_path, out);
+            child_opt = child.next_sibling();
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(root.as_ref(), "", &mut out);
+    out
 }
 
 /// Remove all children from a `gtk4::Box` cleanly.

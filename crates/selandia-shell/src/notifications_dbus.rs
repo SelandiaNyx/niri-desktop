@@ -36,6 +36,7 @@ pub struct IncomingDbusNotification {
     pub summary: String,
     pub body: String,
     pub category: String,
+    pub desktop_entry: String,
     pub urgency: u8,
     pub actions: Vec<(String, String)>,
     pub expire_timeout_ms: i32,
@@ -107,6 +108,21 @@ pub fn extract_category_hint(hints: &HashMap<String, OwnedVariant>) -> String {
         && let Variant::Str(s) = &**val
     {
         return sanitize_notification_text(s.as_str(), 64);
+    }
+    String::new()
+}
+
+/// Extract optional `desktop-entry` string hint for SwayNC-compatible rule matching.
+pub fn extract_desktop_entry_hint(hints: &HashMap<String, OwnedVariant>) -> String {
+    for key in ["desktop-entry", "desktop_entry"] {
+        if let Some(val) = hints.get(key)
+            && let Variant::Str(s) = &**val
+        {
+            let clean = sanitize_notification_text(s.as_str(), 128);
+            if !clean.is_empty() {
+                return clean;
+            }
+        }
     }
     String::new()
 }
@@ -354,6 +370,7 @@ impl NotificationsDbusObject {
         let urgency = normalize_urgency_hint(&hints);
         let sync_tag = extract_sync_tag(&hints);
         let category = extract_category_hint(&hints);
+        let desktop_entry = extract_desktop_entry_hint(&hints);
         let clean_app = sanitize_notification_text(app_name, 64);
         let clean_icon = sanitize_notification_text(app_icon, 128);
         let clean_summary = sanitize_notification_text(summary, MAX_SUMMARY_CHARS);
@@ -371,6 +388,7 @@ impl NotificationsDbusObject {
                     summary: clean_summary,
                     body: clean_body,
                     category,
+                    desktop_entry,
                     urgency,
                     actions: action_pairs,
                     expire_timeout_ms: expire_timeout,

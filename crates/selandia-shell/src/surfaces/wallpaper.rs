@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use selandia_design::ResolvedTheme;
+use selandia_design::{ResolvedTheme, tr};
+use selandia_ipc::UiLocale;
 
 use crate::state::ShellModel;
 use crate::surfaces::init_layer_window;
@@ -33,8 +34,13 @@ pub struct WallpaperSurface {
 
 impl WallpaperSurface {
     pub fn new(app: &gtk4::Application, model: &ShellModel) -> Self {
+        let loc = model.locale();
         let window = gtk4::ApplicationWindow::new(app);
-        window.set_title(Some("Selandia Wallpaper Backdrop"));
+        window.set_title(Some(tr(
+            loc,
+            "Selandia 壁纸背景层",
+            "Selandia Wallpaper Backdrop",
+        )));
         init_layer_window(&window, "selandia-wallpaper", Layer::Background, KeyboardMode::None);
         install_click_through_guard(&window);
 
@@ -83,6 +89,14 @@ impl WallpaperSurface {
         };
         surface.apply_wallpaper(model.snapshot.wallpaper_path.as_deref(), &model.theme, false);
         surface
+    }
+
+    pub fn set_locale(&self, loc: UiLocale) {
+        self.window.set_title(Some(tr(
+            loc,
+            "Selandia 壁纸背景层",
+            "Selandia Wallpaper Backdrop",
+        )));
     }
 
     pub fn is_using_procedural(&self) -> bool {

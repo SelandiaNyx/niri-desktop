@@ -12,10 +12,55 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use selandia_design::all_presets;
 use selandia_ipc::{
-    DaemonEvent, DaemonRequest, DaemonResponse, IpcClient, MediaCommand, MonkeyAction, OsdPayload,
-    PerfMode, ShellSurface, StudioTab, SurfaceAction, WireCodec,
+    DaemonEvent, DaemonRequest, DaemonResponse, DockEdge, IpcClient, MediaCommand, MonkeyAction,
+    OsdPayload, PerfMode, ShellSurface, StudioTab, SurfaceAction, UiLocale, WireCodec,
 };
-use zbus::{Str, Variant};
+use zbus::{Str, Variant, interface};
+
+struct MockSniItem;
+
+#[interface(name = "org.kde.StatusNotifierItem")]
+impl MockSniItem {
+    #[zbus(property)]
+    fn category(&self) -> &'static str {
+        "ApplicationStatus"
+    }
+
+    #[zbus(property)]
+    fn id(&self) -> &'static str {
+        "selandia-e2e-tray"
+    }
+
+    #[zbus(property)]
+    fn title(&self) -> &'static str {
+        "Selandia Tray Probe"
+    }
+
+    #[zbus(property)]
+    fn status(&self) -> &'static str {
+        "Active"
+    }
+
+    #[zbus(property)]
+    fn icon_name(&self) -> &'static str {
+        ""
+    }
+
+    #[zbus(property)]
+    fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
+        vec![(16, 16, vec![0xaa; 16 * 16 * 4])]
+    }
+
+    #[zbus(property)]
+    fn item_is_menu(&self) -> bool {
+        false
+    }
+
+    fn activate(&self, _x: i32, _y: i32) {}
+    fn secondary_activate(&self, _x: i32, _y: i32) {}
+    fn context_menu(&self, _x: i32, _y: i32) {}
+    fn scroll(&self, _delta: i32, _orientation: &str) {}
+}
 
 struct IsolatedDaemonFixture {
     temp_dir: PathBuf,
@@ -191,6 +236,7 @@ async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm(
         DaemonRequest::Launcher,
         DaemonRequest::Clipboard,
         DaemonRequest::QuickDeck,
+        DaemonRequest::AiDrawer,
         DaemonRequest::Studio(Some(StudioTab::VisualThemes)),
         DaemonRequest::Notifications,
         DaemonRequest::PowerMenu,
@@ -296,7 +342,195 @@ async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm(
             )
             .await
             .unwrap();
+
+        // 3B. Exercise live SNI `org.kde.StatusNotifierWatcher` registration + ARGB32 IconPixmap + NameOwnerChanged disconnect!
+        let sni_conn = zbus::connection::Builder::address(addr.as_str())
+            .serve_at("/StatusNotifierItem", MockSniItem)
+            .build()
+            .await
+            .unwrap();
+        let unique = sni_conn.unique_name().unwrap().as_str().to_string();
+        sni_conn
+            .call_method(
+                Some("org.kde.StatusNotifierWatcher"),
+                "/StatusNotifierWatcher",
+                Some("org.kde.StatusNotifierWatcher"),
+                "RegisterStatusNotifierItem",
+                &(unique.as_str(),),
+            )
+            .await
+            .unwrap();
+
+        let tray_deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_tray_one = false;
+        while Instant::now() < tray_deadline {
+            if let DaemonResponse::StateSnapshot(s) =
+                json_client.call(DaemonRequest::GetStateSnapshot).await.unwrap()
+                && s.tray_item_count == 1
+            {
+                saw_tray_one = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(saw_tray_one, "expected snapshot.tray_item_count == 1 after SNI register");
+
+        drop(sni_conn);
+        let drop_deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_tray_zero = false;
+        while Instant::now() < drop_deadline {
+            if let DaemonResponse::StateSnapshot(s) =
+                json_client.call(DaemonRequest::GetStateSnapshot).await.unwrap()
+                && s.tray_item_count == 0
+            {
+                saw_tray_zero = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(saw_tray_zero, "expected snapshot.tray_item_count == 0 after SNI disconnect");
     }
+
+    // 3C. Exercise 4-way `SetDockEdge`, `SetLocale`, `ReloadTheme` overrides, `ScreenRecordToggle`, and `SyntheticKey` shortcuts!
+    for edge in [
+        DockEdge::Right,
+        DockEdge::Top,
+        DockEdge::Bottom,
+        DockEdge::Left,
+    ] {
+        let resp = json_client
+            .call(DaemonRequest::SetDockEdge { edge })
+            .await
+            .unwrap();
+        assert!(matches!(resp, DaemonResponse::Ack { .. }));
+        let snap = match json_client.call(DaemonRequest::GetStateSnapshot).await.unwrap() {
+            DaemonResponse::StateSnapshot(s) => *s,
+            other => panic!("expected StateSnapshot, got {other:?}"),
+        };
+        assert_eq!(snap.rail_edge, edge);
+    }
+
+    for locale in [UiLocale::EnUs, UiLocale::ZhCn] {
+        let resp = json_client
+            .call(DaemonRequest::SetLocale { locale })
+            .await
+            .unwrap();
+        assert!(matches!(resp, DaemonResponse::Ack { .. }));
+        let snap = match json_client.call(DaemonRequest::GetStateSnapshot).await.unwrap() {
+            DaemonResponse::StateSnapshot(s) => *s,
+            other => panic!("expected StateSnapshot, got {other:?}"),
+        };
+        assert_eq!(snap.locale, locale);
+    }
+
+    let reload_ack = json_client
+        .call(DaemonRequest::ReloadTheme {
+            preset: Some(all_presets()[0].id.to_string()),
+            dark: Some(true),
+            eye_care: Some("comfort".to_string()),
+            corner_profile: Some("soft_tactile".to_string()),
+            rail_edge: Some(DockEdge::Left),
+            locale: Some(UiLocale::ZhCn),
+            opacity_override: Some(0.88),
+            font_scale: Some(1.05),
+        })
+        .await
+        .unwrap();
+    assert!(
+        !matches!(reload_ack, DaemonResponse::Error { .. }),
+        "ReloadTheme error: {reload_ack:?}"
+    );
+
+    // ScreenRecordToggle (`true` -> `false`)
+    let _ = bincode_client
+        .call(DaemonRequest::ScreenRecordToggle)
+        .await
+        .unwrap();
+    let rec_deadline = Instant::now() + Duration::from_secs(1);
+    let mut rec_on = false;
+    while Instant::now() < rec_deadline {
+        if let DaemonResponse::StateSnapshot(s) =
+            bincode_client.call(DaemonRequest::GetStateSnapshot).await.unwrap()
+            && s.recording_active
+        {
+            rec_on = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(rec_on, "expected snapshot.recording_active == true");
+
+    let _ = bincode_client
+        .call(DaemonRequest::ScreenRecordToggle)
+        .await
+        .unwrap();
+    let stop_deadline = Instant::now() + Duration::from_secs(1);
+    let mut rec_off = false;
+    while Instant::now() < stop_deadline {
+        if let DaemonResponse::StateSnapshot(s) =
+            bincode_client.call(DaemonRequest::GetStateSnapshot).await.unwrap()
+            && !s.recording_active
+        {
+            rec_off = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(rec_off, "expected snapshot.recording_active == false");
+
+    // Keyboard navigation on `Notifications` (`d` toggles DND, `Escape` closes) & `AiDrawer` (`Escape` closes)
+    let _ = bincode_client
+        .call(DaemonRequest::Surface {
+            surface: ShellSurface::Notifications,
+            action: SurfaceAction::Open,
+        })
+        .await
+        .unwrap();
+    let _ = bincode_client
+        .call(DaemonRequest::MonkeyProbe(MonkeyAction::SyntheticKey {
+            surface: ShellSurface::Notifications,
+            keyval: u32::from(b'd'),
+            modifiers: 0,
+        }))
+        .await
+        .unwrap();
+    let dnd_deadline = Instant::now() + Duration::from_millis(800);
+    let mut dnd_on = false;
+    while Instant::now() < dnd_deadline {
+        if let DaemonResponse::StateSnapshot(s) =
+            bincode_client.call(DaemonRequest::GetStateSnapshot).await.unwrap()
+            && s.dnd_enabled
+        {
+            dnd_on = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(dnd_on, "expected 'd' key in Notifications to enable DND");
+    let _ = bincode_client
+        .call(DaemonRequest::MonkeyProbe(MonkeyAction::SyntheticKey {
+            surface: ShellSurface::Notifications,
+            keyval: u32::from(b'd'),
+            modifiers: 0,
+        }))
+        .await
+        .unwrap();
+    let _ = bincode_client
+        .call(DaemonRequest::MonkeyProbe(MonkeyAction::SyntheticKey {
+            surface: ShellSurface::Notifications,
+            keyval: 0xff1b,
+            modifiers: 0,
+        }))
+        .await
+        .unwrap();
+    let _ = bincode_client
+        .call(DaemonRequest::MonkeyProbe(MonkeyAction::SyntheticKey {
+            surface: ShellSurface::AiDrawer,
+            keyval: 0xff1b,
+            modifiers: 0,
+        }))
+        .await
+        .unwrap();
 
     // 4. Exercise MonkeyProbe ClipboardInject (corrupt PNG + secret + valid UTF-8), OSD non-focus-steal, and all 12 theme hot-swaps
     for (mime, bytes) in [
@@ -351,6 +585,7 @@ async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm(
         ShellSurface::Launcher,
         ShellSurface::Clipboard,
         ShellSurface::QuickDeck,
+        ShellSurface::AiDrawer,
         ShellSurface::Studio(None),
         ShellSurface::Notifications,
         ShellSurface::PowerMenu,

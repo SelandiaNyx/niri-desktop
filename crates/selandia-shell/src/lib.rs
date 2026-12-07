@@ -67,20 +67,76 @@ impl LayerSurfaceSpec {
         }
     }
 
-    /// Quick Control Deck (`selandia-deck`, `Layer::Overlay`, `KeyboardMode::OnDemand`).
+    /// Quick Control Deck (`selandia-deck`, `Layer::Overlay`, `KeyboardMode::Exclusive`).
     pub const fn quick_deck(edge: DockEdge) -> Self {
         let anchors = match edge {
             DockEdge::Left => [true, false, false, true],
             DockEdge::Right => [false, true, false, true],
-            DockEdge::Top => [true, false, true, false],
-            DockEdge::Bottom => [true, false, false, true],
+            DockEdge::Top => [false, true, true, false],
+            DockEdge::Bottom => [false, true, false, true],
         };
         Self {
             namespace: "selandia-deck",
             layer: Layer::Overlay,
-            keyboard_mode: KeyboardMode::OnDemand,
+            keyboard_mode: KeyboardMode::Exclusive,
             exclusive_zone: 0,
             anchors,
+        }
+    }
+
+    /// Notification & Calendar Drawer (`selandia-notifications`, `Layer::Overlay`, `KeyboardMode::Exclusive`).
+    pub const fn notifications(edge: DockEdge) -> Self {
+        let anchors = match edge {
+            DockEdge::Left => [true, false, true, true],
+            DockEdge::Right => [false, true, true, true],
+            DockEdge::Top => [false, true, true, true],
+            DockEdge::Bottom => [false, true, true, true],
+        };
+        Self {
+            namespace: "selandia-notifications",
+            layer: Layer::Overlay,
+            keyboard_mode: KeyboardMode::Exclusive,
+            exclusive_zone: 0,
+            anchors,
+        }
+    }
+
+    /// AI Assistant Drawer (`selandia-ai`, `Layer::Overlay`, `KeyboardMode::Exclusive`).
+    pub const fn ai_drawer(edge: DockEdge) -> Self {
+        let anchors = match edge {
+            DockEdge::Left => [true, false, true, true],
+            DockEdge::Right => [false, true, true, true],
+            DockEdge::Top => [true, false, true, true],
+            DockEdge::Bottom => [true, false, true, true],
+        };
+        Self {
+            namespace: "selandia-ai",
+            layer: Layer::Overlay,
+            keyboard_mode: KeyboardMode::Exclusive,
+            exclusive_zone: 0,
+            anchors,
+        }
+    }
+
+    /// Power Overlay (`selandia-power`, `Layer::Overlay`, `KeyboardMode::Exclusive`).
+    pub const fn power_overlay() -> Self {
+        Self {
+            namespace: "selandia-power",
+            layer: Layer::Overlay,
+            keyboard_mode: KeyboardMode::Exclusive,
+            exclusive_zone: -1,
+            anchors: [true, true, true, true],
+        }
+    }
+
+    /// Polkit Dialog (`selandia-polkit`, `Layer::Overlay`, `KeyboardMode::Exclusive`).
+    pub const fn polkit_dialog() -> Self {
+        Self {
+            namespace: "selandia-polkit",
+            layer: Layer::Overlay,
+            keyboard_mode: KeyboardMode::Exclusive,
+            exclusive_zone: -1,
+            anchors: [true, true, true, true],
         }
     }
 
@@ -164,6 +220,42 @@ pub fn linked_toolkit_versions() -> (u32, u32, u32, u32, u32, u32) {
 }
 
 #[cfg(test)]
+pub(crate) fn run_on_gtk_test_thread<R: Send + 'static>(
+    f: impl FnOnce() -> R + Send + 'static,
+) -> R {
+    use std::sync::{OnceLock, mpsc};
+
+    type GtkJob = Box<dyn FnOnce() + Send>;
+    static GTK_THREAD: OnceLock<mpsc::Sender<GtkJob>> = OnceLock::new();
+
+    let job_tx = GTK_THREAD.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<GtkJob>();
+        std::thread::Builder::new()
+            .name("selandia-gtk-test".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            })
+            .expect("spawn dedicated GTK4 test thread");
+        tx
+    });
+
+    let (res_tx, res_rx) = mpsc::channel();
+    job_tx
+        .send(Box::new(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let _ = res_tx.send(outcome);
+        }))
+        .expect("dispatch job to GTK4 test thread");
+
+    match res_rx.recv().expect("receive GTK4 test result") {
+        Ok(val) => val,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -181,6 +273,31 @@ mod tests {
         assert_eq!(rail.exclusive_zone, i32::from(cfg.theme.geometry.rail_width_px));
         assert_eq!(rail.keyboard_mode, KeyboardMode::None);
 
+        assert_eq!(
+            LayerSurfaceSpec::quick_deck(cfg.rail_edge).keyboard_mode,
+            KeyboardMode::Exclusive
+        );
+        assert_eq!(
+            LayerSurfaceSpec::notifications(cfg.rail_edge).keyboard_mode,
+            KeyboardMode::Exclusive
+        );
+        assert_eq!(
+            LayerSurfaceSpec::ai_drawer(cfg.rail_edge).keyboard_mode,
+            KeyboardMode::Exclusive
+        );
+        assert_eq!(
+            LayerSurfaceSpec::omniray().keyboard_mode,
+            KeyboardMode::Exclusive
+        );
+        assert_eq!(
+            LayerSurfaceSpec::power_overlay().keyboard_mode,
+            KeyboardMode::Exclusive
+        );
+        assert_eq!(
+            LayerSurfaceSpec::polkit_dialog().keyboard_mode,
+            KeyboardMode::Exclusive
+        );
+
         let osd = LayerSurfaceSpec::micro_osd();
         assert_eq!(osd.keyboard_mode, KeyboardMode::None);
         assert_eq!(osd.layer, Layer::Overlay);
@@ -196,6 +313,8 @@ mod tests {
         let empty_region = cairo::Region::create();
         assert_eq!(empty_region.num_rectangles(), 0);
 
-        run_self_test().expect("selandia-shell self-test must pass cleanly");
+        run_on_gtk_test_thread(|| {
+            run_self_test().expect("selandia-shell self-test must pass cleanly");
+        });
     }
 }

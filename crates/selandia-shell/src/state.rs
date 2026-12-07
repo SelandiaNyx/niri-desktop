@@ -1,5 +1,5 @@
 //! Central shell domain types, UI action bus, calendar math, wallpaper catalog,
-//! and live desktop state snapshot management.
+//! single-language localization helpers, and live desktop state snapshot management.
 
 use std::collections::HashMap;
 use std::env;
@@ -11,17 +11,21 @@ use selandia_design::{
     ColorMode, CornerProfile, EyeCareMode, ResolvedTheme, all_presets, default_preset, find_preset,
 };
 use selandia_ipc::{
-    MediaCommand, OsdPayload, PerfMode, ShellStateSnapshot, ShellSurface, StudioTab, SurfaceAction,
+    DockEdge, MediaCommand, OsdPayload, PerfMode, ShellStateSnapshot, ShellSurface, StudioTab,
+    SurfaceAction, UiLocale,
 };
 use selandia_sys::{
+    AiCancelHandle, AiChatMessage, AiConnectionSettings, AiStreamEvent, AiWorkspaceConfig,
     AudioSnapshot, BluetoothSnapshot, DesktopAppEntry, GpuLaunchMode, MprisTrackInfo,
-    NetworkStatus, NiriLiveState, PolkitAuthPrompt, StateStore, SystemTelemetrySnapshot,
-    UserDesktopState, WifiAccessPoint,
+    NetworkStatus, NiriLiveState, NotificationRuleEngine, OcrOutcome, PolkitAuthPrompt,
+    ScreenRecordingResult, SniItemSnapshot, SniScrollOrientation, StateStore,
+    SystemTelemetrySnapshot, TrayMenuNode, UserDesktopState, WifiAccessPoint,
+    load_and_migrate_ai_workspace, state_root_dir,
 };
 
 use crate::notifications_dbus::{IncomingDbusNotification, NotificationCloseReason};
 
-///Omni-Ray active interactive mode (`Mod+Space` / `Mod+V`).
+/// Omni-Ray active interactive mode (`Mod+Space` / `Mod+V`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OmniMode {
     #[default]
@@ -52,17 +56,21 @@ impl OmniMode {
         }
     }
 
-    pub const fn label_zh(self) -> &'static str {
-        match self {
-            Self::Apps => "应用 Apps",
-            Self::Clipboard => "剪贴板 Clip",
-            Self::Windows => "窗口 Wins",
-            Self::Calc => "速算 Calc",
+    pub const fn label(self, locale: UiLocale) -> &'static str {
+        match (self, locale) {
+            (Self::Apps, UiLocale::ZhCn) => "应用",
+            (Self::Clipboard, UiLocale::ZhCn) => "剪贴板",
+            (Self::Windows, UiLocale::ZhCn) => "窗口",
+            (Self::Calc, UiLocale::ZhCn) => "速算",
+            (Self::Apps, UiLocale::EnUs) => "Apps",
+            (Self::Clipboard, UiLocale::EnUs) => "Clipboard",
+            (Self::Windows, UiLocale::EnUs) => "Windows",
+            (Self::Calc, UiLocale::EnUs) => "Calculator",
         }
     }
 }
 
-/// Power overlay action choices (`L` / `S` / `E` / `R` / `P`).
+/// Power overlay action choices (`L` / `S` / `E` / `R` / `P` and `1`..`5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerActionKind {
     Lock,
@@ -95,23 +103,31 @@ impl PowerActionKind {
         }
     }
 
-    pub const fn title_zh(self) -> &'static str {
-        match self {
-            Self::Lock => "锁定屏幕",
-            Self::Suspend => "待机睡眠",
-            Self::Logout => "注销会话",
-            Self::Reboot => "重新启动",
-            Self::PowerOff => "关闭电源",
+    /// Strict single-language keycap badge (`01`..`05` in `ZhCn` so no bare Latin letters appear,
+    /// `L`/`S`/`E`/`R`/`P` in `EnUs`; both key sets remain active in keyboard shortcuts).
+    pub const fn display_badge(self, locale: UiLocale) -> &'static str {
+        match (self, locale) {
+            (Self::Lock, UiLocale::ZhCn) => "01",
+            (Self::Suspend, UiLocale::ZhCn) => "02",
+            (Self::Logout, UiLocale::ZhCn) => "03",
+            (Self::Reboot, UiLocale::ZhCn) => "04",
+            (Self::PowerOff, UiLocale::ZhCn) => "05",
+            (_, UiLocale::EnUs) => self.key_badge(),
         }
     }
 
-    pub const fn subtitle_en(self) -> &'static str {
-        match self {
-            Self::Lock => "Lock Session",
-            Self::Suspend => "Suspend RAM",
-            Self::Logout => "Exit Niri",
-            Self::Reboot => "System Reboot",
-            Self::PowerOff => "Power Off",
+    pub const fn title(self, locale: UiLocale) -> &'static str {
+        match (self, locale) {
+            (Self::Lock, UiLocale::ZhCn) => "锁定屏幕",
+            (Self::Suspend, UiLocale::ZhCn) => "待机睡眠",
+            (Self::Logout, UiLocale::ZhCn) => "注销会话",
+            (Self::Reboot, UiLocale::ZhCn) => "重新启动",
+            (Self::PowerOff, UiLocale::ZhCn) => "关闭电源",
+            (Self::Lock, UiLocale::EnUs) => "Lock Screen",
+            (Self::Suspend, UiLocale::EnUs) => "Suspend",
+            (Self::Logout, UiLocale::EnUs) => "Log Out",
+            (Self::Reboot, UiLocale::EnUs) => "Reboot",
+            (Self::PowerOff, UiLocale::EnUs) => "Power Off",
         }
     }
 
@@ -127,7 +143,7 @@ impl PowerActionKind {
 }
 
 /// High-level UI & internal events routed to the GTK4 main-loop coordinator.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum UiEvent {
     // Surface visibility & navigation
     Surface {
@@ -136,12 +152,15 @@ pub enum UiEvent {
     },
     OpenOmni(OmniMode),
     BarToggle,
+    SetDockEdge(DockEdge),
+    SetLocale(UiLocale),
 
     // Niri workspace & window commands
     FocusWorkspaceId(u64),
     FocusWorkspaceIndex(u8),
     StepWorkspace(i8),
     FocusWindow(u64),
+    CloseWindow(u64),
     ToggleOverview,
 
     // Audio & Brightness
@@ -167,7 +186,7 @@ pub enum UiEvent {
         connect: bool,
     },
 
-    // Performance, Focus, Idle, Theme, Wallpaper
+    // Performance, Focus, Idle, Theme, Wallpaper, Capture
     CyclePerfMode,
     SetPerfMode(PerfMode),
     TogglePerfAuto,
@@ -182,6 +201,8 @@ pub enum UiEvent {
     CycleWallpaper,
     SetWallpaper(String),
     MediaControl(MediaCommand),
+    ToggleScreenRecord,
+    TriggerOcrCapture,
 
     // App launching & Clipboard actions
     LaunchDesktopApp {
@@ -204,6 +225,10 @@ pub enum UiEvent {
         text: String,
         label: String,
     },
+    CopyPlainText {
+        text: String,
+        toast_label: Option<String>,
+    },
 
     // Notifications & Toast
     DismissNotification {
@@ -216,8 +241,57 @@ pub enum UiEvent {
         external_id: Option<u32>,
         action_key: String,
     },
+    MarkNotificationRead(i64),
     MarkAllNotificationsRead,
     ClearAllNotifications,
+
+    // Native SNI System Tray & DBusMenu
+    TrayActivate {
+        registered_id: String,
+        x: i32,
+        y: i32,
+    },
+    TraySecondaryActivate {
+        registered_id: String,
+        x: i32,
+        y: i32,
+    },
+    TrayContextMenu {
+        registered_id: String,
+        x: i32,
+        y: i32,
+    },
+    TrayScroll {
+        registered_id: String,
+        delta: i32,
+        orientation: SniScrollOrientation,
+    },
+    TrayFetchMenu {
+        registered_id: String,
+        menu_path: String,
+    },
+    TrayMenuClick {
+        registered_id: String,
+        menu_path: String,
+        item_id: i32,
+    },
+
+    // Native AI Assistant Drawer (`Mod+A`)
+    AiNewConversation,
+    AiSelectConversation(String),
+    AiDeleteConversation(String),
+    AiSubmitPrompt {
+        prompt: String,
+        attach_clipboard: bool,
+        attach_diagnostics: bool,
+    },
+    AiCancelStream,
+    AiStartStream {
+        conversation_id: String,
+        settings: Box<AiConnectionSettings>,
+        messages: Vec<AiChatMessage>,
+    },
+    AiSaveWorkspaceConfig(Box<AiWorkspaceConfig>),
 
     // Session Power & Polkit
     ExecutePowerAction(PowerActionKind),
@@ -260,6 +334,36 @@ pub enum UiEvent {
         mode: PerfMode,
         recommended_dnd: Option<bool>,
     },
+    TrayItemsUpdated(Vec<SniItemSnapshot>),
+    TrayMenuFetched {
+        registered_id: String,
+        menu_path: String,
+        root: TrayMenuNode,
+    },
+    AiStreamStarted {
+        request_id: u64,
+        conversation_id: String,
+        cancel_handle: AiCancelHandle,
+    },
+    AiStreamChunk {
+        request_id: u64,
+        conversation_id: String,
+        event: AiStreamEvent,
+    },
+    StudioProcessExited {
+        pid: Option<u32>,
+    },
+    ScreenRecordingChanged {
+        active: bool,
+        elapsed_ms: u64,
+        finished: Option<ScreenRecordingResult>,
+        error: Option<String>,
+    },
+    OcrCaptureFinished(Result<OcrOutcome, String>),
+    WallpaperBackdropUpdated {
+        image_path: Option<PathBuf>,
+        fallback_notice: Option<(String, String)>,
+    },
 }
 
 /// Commands dispatched from the GTK4 main loop to the background Tokio `BackendWorker`.
@@ -269,6 +373,7 @@ pub enum BackendCommand {
     FocusWorkspaceIndex(u8),
     StepWorkspace(i8),
     FocusWindow(u64),
+    CloseWindow(u64),
     ToggleOverview,
 
     SetVolumePercent(u16),
@@ -324,6 +429,50 @@ pub enum BackendCommand {
         cookie: String,
         password: Vec<u8>,
     },
+
+    WallpaperCycleNext,
+    WallpaperApplyPath(String),
+    ToggleScreenRecord,
+    RunScreenOcr {
+        preferred_lang: Option<String>,
+    },
+
+    TrayActivate {
+        registered_id: String,
+        x: i32,
+        y: i32,
+    },
+    TraySecondaryActivate {
+        registered_id: String,
+        x: i32,
+        y: i32,
+    },
+    TrayContextMenu {
+        registered_id: String,
+        x: i32,
+        y: i32,
+    },
+    TrayScroll {
+        registered_id: String,
+        delta: i32,
+        orientation: SniScrollOrientation,
+    },
+    TrayFetchMenu {
+        registered_id: String,
+        menu_path: String,
+    },
+    TrayMenuClick {
+        registered_id: String,
+        menu_path: String,
+        item_id: i32,
+    },
+
+    StartAiStream {
+        request_id: u64,
+        conversation_id: String,
+        settings: Box<AiConnectionSettings>,
+        messages: Vec<AiChatMessage>,
+    },
 }
 
 /// Current UNIX epoch timestamp in milliseconds.
@@ -334,14 +483,15 @@ pub fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Format byte size cleanly (`412 B`, `14.2 KiB`, `2.00 MiB`).
+/// Format byte size cleanly with attached unit (`412B`, `14.2KiB`, `2.00MiB`)
+/// so both `ZhCn` and `EnUs` copy validators treat it as a valid numeric measurement token.
 pub fn format_bytes_human(bytes: usize) -> String {
     if bytes < 1024 {
-        format!("{bytes} B")
+        format!("{bytes}B")
     } else if bytes < 1024 * 1024 {
-        format!("{:.1} KiB", (bytes as f64) / 1024.0)
+        format!("{:.1}KiB", (bytes as f64) / 1024.0)
     } else {
-        format!("{:.2} MiB", (bytes as f64) / (1024.0 * 1024.0))
+        format!("{:.2}MiB", (bytes as f64) / (1024.0 * 1024.0))
     }
 }
 
@@ -364,6 +514,45 @@ pub const fn weekday_zh_short(iso_dow_1_to_7: i32) -> &'static str {
         5 => "周五",
         6 => "周六",
         _ => "周日",
+    }
+}
+
+/// Localized English weekday short label (`Mon`..`Sun`).
+pub const fn weekday_en_short(iso_dow_1_to_7: i32) -> &'static str {
+    match iso_dow_1_to_7 {
+        1 => "Mon",
+        2 => "Tue",
+        3 => "Wed",
+        4 => "Thu",
+        5 => "Fri",
+        6 => "Sat",
+        _ => "Sun",
+    }
+}
+
+/// Strict single-language weekday short label for `locale`.
+pub const fn weekday_short(iso_dow_1_to_7: i32, locale: UiLocale) -> &'static str {
+    match locale {
+        UiLocale::ZhCn => weekday_zh_short(iso_dow_1_to_7),
+        UiLocale::EnUs => weekday_en_short(iso_dow_1_to_7),
+    }
+}
+
+/// Localized English month short label (`Jan`..`Dec`).
+pub const fn month_en_short(month_1_to_12: i32) -> &'static str {
+    match month_1_to_12 {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        _ => "Dec",
     }
 }
 
@@ -402,6 +591,26 @@ pub const fn step_year_month(year: i32, month: i32, delta_months: i32) -> (i32, 
     (new_year, new_month)
 }
 
+/// Step `(year, month, day)` by `delta_days` (`-1` or `+1`) across month boundaries cleanly.
+pub fn step_calendar_day(year: i32, month: i32, day: u8, delta_days: i32) -> (i32, i32, u8) {
+    let cur_max = days_in_month(year, month);
+    let clamped_d = i32::from(day.clamp(1, cur_max));
+    let next = clamped_d + delta_days;
+    if next >= 1 && next <= i32::from(cur_max) {
+        (year, month, next as u8)
+    } else if next < 1 {
+        let (py, pm) = step_year_month(year, month, -1);
+        let pmax = days_in_month(py, pm);
+        let pd = (i32::from(pmax) + next).clamp(1, i32::from(pmax)) as u8;
+        (py, pm, pd)
+    } else {
+        let (ny, nm) = step_year_month(year, month, 1);
+        let nmax = days_in_month(ny, nm);
+        let nd = (next - i32::from(cur_max)).clamp(1, i32::from(nmax)) as u8;
+        (ny, nm, nd)
+    }
+}
+
 /// Cell descriptor for a 6×7 (42-cell) Monday-first monthly calendar grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CalendarCell {
@@ -413,7 +622,7 @@ pub struct CalendarCell {
 
 /// Build a 42-day Monday-first calendar grid for `(year, month)`.
 pub fn build_month_calendar_grid(year: i32, month: i32) -> [CalendarCell; 42] {
-    let first_dow = iso_weekday(year, month, 1); // 1=Mon..7=Sun
+    let first_dow = iso_weekday(year, month, 1);
     let leading_prev = (first_dow - 1) as usize;
     let (prev_y, prev_m) = step_year_month(year, month, -1);
     let (next_y, next_m) = step_year_month(year, month, 1);
@@ -478,7 +687,6 @@ pub fn discover_wallpaper_catalog(user_state: &UserDesktopState) -> Vec<PathBuf>
         }
     }
 
-    // Check `~/.cache/selandia-niri/wallpapers/` cached Workshop frames
     if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
         collect_images_shallow(&home.join(".cache/selandia-niri/wallpapers"), &mut push_if_image);
         collect_images_shallow(&home.join("Pictures/Wallpapers"), &mut push_if_image);
@@ -486,7 +694,6 @@ pub fn discover_wallpaper_catalog(user_state: &UserDesktopState) -> Vec<PathBuf>
         collect_images_shallow(&home.join(".config/niri/assets/anime"), &mut push_if_image);
     }
 
-    // Also inspect workspace-relative `niri/assets/`
     if let Ok(cwd) = env::current_dir() {
         for rel in [
             "niri/assets/miku/miku-lock-dark.png",
@@ -562,25 +769,28 @@ pub fn next_archetype_preset_id(current_profile: CornerProfile) -> &'static str 
 
 /// Resolve initial `ResolvedTheme` from migrated `UserDesktopState`.
 pub fn resolve_initial_theme(user_state: &UserDesktopState) -> ResolvedTheme {
-    let preset =
-        find_preset(&user_state.appearance.preset).unwrap_or_else(|| default_preset());
+    let preset = find_preset(&user_state.appearance.preset).unwrap_or_else(|| default_preset());
     let mode = if user_state.appearance.is_dark() {
         ColorMode::Dark
     } else {
         ColorMode::Light
     };
-    let eye_care = match user_state
-        .appearance
-        .eye_care
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
+    let eye_care = EyeCareMode::from_slug(&user_state.appearance.eye_care)
+        .unwrap_or(EyeCareMode::Comfort);
+    let opacity_override = if (0.65..=1.0).contains(&(user_state.appearance.opacity as f32))
+        && (user_state.appearance.opacity - 0.95).abs() > 0.005
     {
-        "standard" | "off" | "none" => EyeCareMode::Standard,
-        "night_warm" | "warm" | "night" => EyeCareMode::NightWarm,
-        _ => EyeCareMode::Comfort,
+        Some(user_state.appearance.opacity as f32)
+    } else {
+        None
     };
-    preset.resolve(mode, eye_care, user_state.appearance.reduced_motion)
+    preset.resolve_with_overrides(
+        mode,
+        eye_care,
+        user_state.appearance.reduced_motion,
+        opacity_override,
+        None,
+    )
 }
 
 /// Core mutable state owned exclusively on the GTK4 main thread.
@@ -603,6 +813,10 @@ pub struct ShellModel {
     pub bluetooth: BluetoothSnapshot,
     pub mpris: Option<MprisTrackInfo>,
     pub telemetry: Option<SystemTelemetrySnapshot>,
+    pub tray_items: Vec<SniItemSnapshot>,
+    pub ai_workspace: AiWorkspaceConfig,
+    pub notif_rules: NotificationRuleEngine,
+    pub recording_elapsed_ms: u64,
     pub next_notif_external_id: u32,
     pub sync_tag_to_ext_id: HashMap<String, u32>,
     pub ext_id_to_db_id: HashMap<u32, i64>,
@@ -627,6 +841,18 @@ impl ShellModel {
         let unread = store.unread_notification_count().unwrap_or(0);
         let dark_mode = theme.mode.is_dark();
         let preset_id = theme.preset_id.clone();
+        let locale = UiLocale::from_code(&user_state.language.ui_language);
+
+        let (ai_workspace, notif_rules) = if ephemeral {
+            (AiWorkspaceConfig::default(), NotificationRuleEngine::default())
+        } else {
+            let state_dir = state_root_dir();
+            let ai_cfg = load_and_migrate_ai_workspace(&state_dir, &store)
+                .map(|(cfg, _)| cfg)
+                .unwrap_or_default();
+            let rules = NotificationRuleEngine::load(Some(&store), None);
+            (ai_cfg, rules)
+        };
 
         let snapshot = ShellStateSnapshot {
             daemon_pid: std::process::id(),
@@ -649,6 +875,10 @@ impl ShellModel {
             active_theme_preset: preset_id,
             dark_mode,
             wallpaper_path: initial_wp.map(|p| p.display().to_string()),
+            locale,
+            recording_active: false,
+            tray_item_count: 0,
+            running_window_count: 0,
         };
 
         Self {
@@ -670,6 +900,10 @@ impl ShellModel {
             bluetooth: BluetoothSnapshot::default(),
             mpris: None,
             telemetry: None,
+            tray_items: Vec::new(),
+            ai_workspace,
+            notif_rules,
+            recording_elapsed_ms: 0,
             next_notif_external_id: 1,
             sync_tag_to_ext_id: HashMap::new(),
             ext_id_to_db_id: HashMap::new(),
@@ -684,10 +918,31 @@ impl ShellModel {
             u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     }
 
+    #[inline]
+    pub fn locale(&self) -> UiLocale {
+        self.snapshot.locale
+    }
+
     /// Return `true` when localized UI is Chinese (`zh_CN` default).
+    #[inline]
     pub fn is_zh(&self) -> bool {
-        self.user_state.language.ui_language.is_empty()
-            || self.user_state.language.ui_language.starts_with("zh")
+        self.snapshot.locale.is_zh()
+    }
+
+    pub fn reload_notification_rules(&mut self) {
+        if self.ephemeral {
+            if let Ok(rows) = self.store.load_notification_rule_rows()
+                && !rows.is_empty()
+            {
+                let parsed = rows
+                    .into_iter()
+                    .filter_map(|j| serde_json::from_str(&j).ok())
+                    .collect();
+                self.notif_rules = NotificationRuleEngine::new(parsed);
+            }
+        } else {
+            self.notif_rules = NotificationRuleEngine::load(Some(&self.store), None);
+        }
     }
 
     pub fn format_osds_for_perf(&self) -> OsdPayload {
@@ -703,11 +958,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn calendar_grid_and_archetype_cycle_are_exact() {
-        // 2026-12-07 is a Monday (`1`)
+    fn calendar_grid_day_stepping_and_archetype_cycle_are_exact() {
         assert_eq!(iso_weekday(2026, 12, 7), 1);
         assert_eq!(days_in_month(2024, 2), 29);
         assert_eq!(days_in_month(2026, 2), 28);
+        assert_eq!(step_calendar_day(2026, 12, 1, -1), (2026, 11, 30));
+        assert_eq!(step_calendar_day(2026, 12, 31, 1), (2027, 1, 1));
 
         let grid = build_month_calendar_grid(2026, 12);
         assert_eq!(grid.len(), 42);

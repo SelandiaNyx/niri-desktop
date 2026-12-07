@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use selandia_design::tr;
+use selandia_ipc::UiLocale;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::notifications_dbus::NotificationCloseReason;
@@ -35,6 +37,7 @@ pub struct ToastOverlaySurface {
     pub window: gtk4::ApplicationWindow,
     stack_box: gtk4::Box,
     items: Rc<RefCell<VecDeque<ToastItem>>>,
+    locale: Rc<Cell<UiLocale>>,
     hovered: Rc<Cell<bool>>,
     rebuild_pending: Rc<Cell<bool>>,
     last_tick: Rc<Cell<Instant>>,
@@ -44,9 +47,9 @@ pub struct ToastOverlaySurface {
 }
 
 impl ToastOverlaySurface {
-    pub fn new(app: &gtk4::Application, ui_tx: UnboundedSender<UiEvent>) -> Self {
+    pub fn new(app: &gtk4::Application, loc: UiLocale, ui_tx: UnboundedSender<UiEvent>) -> Self {
         let window = gtk4::ApplicationWindow::new(app);
-        window.set_title(Some("Selandia Toast Stack"));
+        window.set_title(Some(tr(loc, "Selandia 通知横幅", "Selandia Toast Stack")));
         window.set_focusable(false);
         window.set_can_focus(false);
         init_layer_window(&window, "selandia-toast", Layer::Overlay, KeyboardMode::None);
@@ -87,6 +90,7 @@ impl ToastOverlaySurface {
             window,
             stack_box,
             items: Rc::new(RefCell::new(VecDeque::with_capacity(MAX_VISIBLE_TOASTS))),
+            locale: Rc::new(Cell::new(loc)),
             hovered,
             rebuild_pending: Rc::new(Cell::new(false)),
             last_tick,
@@ -96,11 +100,29 @@ impl ToastOverlaySurface {
         }
     }
 
+    pub fn set_locale(&self, loc: UiLocale) {
+        self.locale.set(loc);
+        self.window
+            .set_title(Some(tr(loc, "Selandia 通知横幅", "Selandia Toast Stack")));
+        if !self.items.borrow().is_empty() {
+            self.rebuild_cards();
+        }
+    }
+
     pub fn is_active(&self) -> bool {
         !self.items.borrow().is_empty()
     }
 
-    /// Push or replace a toast in the bounded `4`-card stack and coalesce rapid burst updates onto 1 frame (`10ms`).
+    pub fn load_items_offscreen(&self, list: Vec<ToastItem>) {
+        let mut q = self.items.borrow_mut();
+        q.clear();
+        for item in list.into_iter().take(MAX_VISIBLE_TOASTS) {
+            q.push_back(item);
+        }
+        drop(q);
+        self.rebuild_cards();
+    }
+
     pub fn push_toast(&self, item: ToastItem) {
         {
             let mut q = self.items.borrow_mut();
@@ -126,7 +148,6 @@ impl ToastOverlaySurface {
         self.ensure_timer_running();
     }
 
-    /// Remove a specific toast by `external_id` (e.g. `CloseNotification` or user dismiss).
     pub fn remove_by_external_id(&self, ext_id: u32) {
         let before = self.items.borrow().len();
         self.items.borrow_mut().retain(|t| t.external_id != ext_id);
@@ -135,7 +156,6 @@ impl ToastOverlaySurface {
         }
     }
 
-    /// Immediately clear all visible toasts (e.g. when DND is toggled on or `NotificationsClear`).
     pub fn clear_all(&self) {
         self.items.borrow_mut().clear();
         self.rebuild_pending.set(false);
@@ -174,12 +194,13 @@ impl ToastOverlaySurface {
         self.rebuild_pending.set(true);
         let pending_flag = Rc::clone(&self.rebuild_pending);
         let items_ref = Rc::clone(&self.items);
+        let loc_ref = Rc::clone(&self.locale);
         let stack_box = self.stack_box.clone();
         let tx = self.ui_tx.clone();
         glib::timeout_add_local_once(Duration::from_millis(10), move || {
             pending_flag.set(false);
             if !items_ref.borrow().is_empty() {
-                render_toast_cards(&stack_box, &items_ref.borrow(), &tx);
+                render_toast_cards(&stack_box, &items_ref.borrow(), loc_ref.get(), &tx);
             }
         });
     }
@@ -191,6 +212,7 @@ impl ToastOverlaySurface {
         self.last_tick.set(Instant::now());
 
         let items_ref = Rc::clone(&self.items);
+        let loc_ref = Rc::clone(&self.locale);
         let hovered_ref = Rc::clone(&self.hovered);
         let last_tick_ref = Rc::clone(&self.last_tick);
         let unmap_seq_ref = Rc::clone(&self.unmap_seq);
@@ -201,8 +223,8 @@ impl ToastOverlaySurface {
 
         let source_id = glib::timeout_add_local(Duration::from_millis(250), move || {
             let now = Instant::now();
-            let elapsed_ms = i64::try_from(now.duration_since(last_tick_ref.get()).as_millis())
-                .unwrap_or(250);
+            let elapsed_ms =
+                i64::try_from(now.duration_since(last_tick_ref.get()).as_millis()).unwrap_or(250);
             last_tick_ref.set(now);
 
             if hovered_ref.get() {
@@ -228,7 +250,7 @@ impl ToastOverlaySurface {
             if !expired_ids.is_empty() {
                 for ext_id in expired_ids {
                     let _ = tx.send(UiEvent::DismissNotification {
-                        db_id: -1, // Keep in SQLite archive, only emit D-Bus Expired signal!
+                        db_id: -1,
                         external_id: Some(ext_id),
                         reason: NotificationCloseReason::Expired,
                     });
@@ -243,7 +265,7 @@ impl ToastOverlaySurface {
                     *tick_slot.borrow_mut() = None;
                     return glib::ControlFlow::Break;
                 }
-                render_toast_cards(&stack_box, &items_ref.borrow(), &tx);
+                render_toast_cards(&stack_box, &items_ref.borrow(), loc_ref.get(), &tx);
             }
 
             glib::ControlFlow::Continue
@@ -253,13 +275,19 @@ impl ToastOverlaySurface {
     }
 
     fn rebuild_cards(&self) {
-        render_toast_cards(&self.stack_box, &self.items.borrow(), &self.ui_tx);
+        render_toast_cards(
+            &self.stack_box,
+            &self.items.borrow(),
+            self.locale.get(),
+            &self.ui_tx,
+        );
     }
 }
 
 fn render_toast_cards(
     stack_box: &gtk4::Box,
     items: &VecDeque<ToastItem>,
+    loc: UiLocale,
     tx: &UnboundedSender<UiEvent>,
 ) {
     clear_box_children(stack_box);
@@ -274,7 +302,7 @@ fn render_toast_cards(
 
         let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let app_lbl = gtk4::Label::new(Some(if item.app_name.is_empty() {
-            "通知"
+            tr(loc, "系统通知", "Notification")
         } else {
             &item.app_name
         }));

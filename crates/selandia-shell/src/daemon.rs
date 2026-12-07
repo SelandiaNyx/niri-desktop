@@ -1,6 +1,6 @@
 //! Non-blocking single-process GTK4 (`com.selandianyx.Shell`) + Tokio daemon coordinator,
 //! Unix domain socket IPC server (`Bincode` + `Json` + `SubscribeEvents`), CSS hot-swap engine,
-//! on-demand hardware telemetry timer, and real GTK4 `MonkeyProbe` executor.
+//! 4-way `DockEdge` & live `UiLocale` manager, and real GTK4 `MonkeyProbe` executor.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -13,16 +13,19 @@ use gio::prelude::*;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, LayerShell};
 use selandia_design::{
-    ColorMode, all_presets, default_preset, find_preset, generate_shell_gtk4_css,
+    ColorMode, CornerProfile, EyeCareMode, all_presets, default_preset, find_preset,
+    generate_shell_gtk4_css, tr,
 };
 use selandia_ipc::{
-    DaemonEvent, DaemonRequest, DaemonResponse, ErrorCode, MonkeyAction, MonkeyProbeReport,
-    OsdPayload, PROTOCOL_VERSION, ShellSurface, SurfaceAction, bind_unix_listener,
-    spawn_ipc_server,
+    DaemonEvent, DaemonRequest, DaemonResponse, DockEdge, ErrorCode, MonkeyAction,
+    MonkeyProbeReport, OsdPayload, PROTOCOL_VERSION, ShellSurface, SurfaceAction, UiLocale,
+    bind_unix_listener, spawn_ipc_server,
 };
 use selandia_sys::{
-    NewNotification, ProcessHealth, StateStore, UserDesktopState, default_state_db_path,
-    launch_desktop_app, load_and_migrate_legacy_state, scan_desktop_apps, state_root_dir,
+    AiSessionManager, AiStreamEvent, AiWorkspaceConfig, AppearanceConfigFile, LanguageConfigFile,
+    NewNotification, NotificationEvalInput, ProcessHealth, StateStore, UserDesktopState,
+    default_state_db_path, launch_desktop_app, load_and_migrate_legacy_state, scan_desktop_apps,
+    state_root_dir,
 };
 use selandia_wayland::{MAX_CLIPBOARD_BYTES, is_secret_selection};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -35,6 +38,7 @@ use crate::state::{
     BackendCommand, OmniMode, PowerActionKind, ShellModel, UiEvent, next_archetype_preset_id,
     now_epoch_ms,
 };
+use crate::surfaces::ai_drawer::AiDrawerSurface;
 use crate::surfaces::count_real_widgets;
 use crate::surfaces::notifications::NotificationDrawerSurface;
 use crate::surfaces::omniray::OmniRaySurface;
@@ -48,6 +52,39 @@ use crate::surfaces::wallpaper::WallpaperSurface;
 use crate::wayland_bridge::WaylandBlurManager;
 
 const MAX_ARCHIVED_NOTIFICATIONS: usize = 200;
+const STUDIO_APP_ID: &str = "com.selandianyx.Studio";
+
+const EXTRA_SHELL_CSS: &str = r#"
+.nyx-notif-card.selected {
+  background-color: var(--nyx-accent-container);
+  color: var(--nyx-on-accent-container);
+  border-color: var(--nyx-accent);
+}
+.nyx-record-pill.pulsing,
+button.nyx-record-pill.pulsing {
+  background-color: var(--nyx-error);
+  color: var(--nyx-bg);
+}
+popover,
+popover.background > contents {
+  background-color: var(--nyx-surface-highest);
+  color: var(--nyx-ink);
+  border: 1px solid var(--nyx-hairline-strong);
+}
+"#;
+
+/// Full theme & desktop customization parameters accepted by `ReloadTheme` / `SetDockEdge` / `SetLocale`.
+#[derive(Debug, Clone, Default)]
+pub struct ThemeUpdateParams {
+    pub preset: Option<String>,
+    pub dark: Option<bool>,
+    pub eye_care: Option<String>,
+    pub corner_profile: Option<String>,
+    pub rail_edge: Option<DockEdge>,
+    pub locale: Option<UiLocale>,
+    pub opacity_override: Option<f32>,
+    pub font_scale: Option<f32>,
+}
 
 /// Correlated IPC call bridged from Tokio onto the GTK4 main thread.
 struct MainLoopIpcCall {
@@ -66,12 +103,15 @@ pub struct ShellCoordinator {
     pub event_tx: broadcast::Sender<DaemonEvent>,
     pub open_interactive: BTreeSet<String>,
     pub studio_logical_open: bool,
+    pub studio_seen_on_niri: bool,
     pub deck_telemetry_timer: Option<glib::SourceId>,
     pub last_deck_hw_sample: Option<Instant>,
     pub surface_unmap_seq: HashMap<&'static str, u64>,
     pub notif_drawer_dirty: bool,
     pub omniray_clip_dirty: bool,
     pub ui_flush_scheduled: bool,
+    pub next_ai_request_id: u64,
+    pub active_ai_request_id: Option<u64>,
 
     // Real GTK4 Spatial Surfaces
     pub wallpaper: WallpaperSurface,
@@ -79,10 +119,17 @@ pub struct ShellCoordinator {
     pub quick_deck: QuickDeckSurface,
     pub omniray: OmniRaySurface,
     pub notif_drawer: NotificationDrawerSurface,
+    pub ai_drawer: AiDrawerSurface,
     pub toast: ToastOverlaySurface,
     pub osd: MicroOsdSurface,
     pub power: PowerOverlaySurface,
     pub polkit: PolkitDialogSurface,
+}
+
+fn compose_full_shell_css(theme: &selandia_design::ResolvedTheme) -> String {
+    let mut sheet = generate_shell_gtk4_css(theme);
+    sheet.push_str(EXTRA_SHELL_CSS);
+    sheet
 }
 
 impl ShellCoordinator {
@@ -106,7 +153,7 @@ impl ShellCoordinator {
                 };
                 let resolved =
                     preset.resolve(mode, model.theme.eye_care, model.theme.reduced_motion);
-                let sheet = generate_shell_gtk4_css(&resolved);
+                let sheet = compose_full_shell_css(&resolved);
                 let prov = gtk4::CssProvider::new();
                 let errs_clone = Rc::clone(&css_errors);
                 let pid = preset.id.to_string();
@@ -127,11 +174,19 @@ impl ShellCoordinator {
             model.snapshot.active_theme_preset.clone(),
             model.snapshot.dark_mode,
         );
-        let css_provider = css_cache.get(&active_key).cloned().unwrap_or_else(|| {
+        let css_provider = if model.theme.opacity_override.is_none()
+            && (model.theme.font_scale - 1.0).abs() < 1e-4
+        {
+            css_cache.get(&active_key).cloned()
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
             let prov = gtk4::CssProvider::new();
-            prov.load_from_string(&generate_shell_gtk4_css(&model.theme));
+            prov.load_from_string(&compose_full_shell_css(&model.theme));
             prov
         });
+
         if let Some(display) = gdk4::Display::default() {
             gtk4::style_context_add_provider_for_display(
                 &display,
@@ -141,24 +196,25 @@ impl ShellCoordinator {
         }
 
         let blur_mgr = WaylandBlurManager::try_from_default_display();
+        let loc = model.locale();
 
         let wallpaper = WallpaperSurface::new(app, &model);
         let rail = NyxRailSurface::new(app, &model, ui_tx.clone());
         let quick_deck = QuickDeckSurface::new(app, &model, ui_tx.clone());
         let omniray = OmniRaySurface::new(app, &model, ui_tx.clone());
         let notif_drawer = NotificationDrawerSurface::new(app, &model, ui_tx.clone());
-        let toast = ToastOverlaySurface::new(app, ui_tx.clone());
-        let osd = MicroOsdSurface::new(app, model.ephemeral);
-        let power = PowerOverlaySurface::new(app, ui_tx.clone());
-        let polkit = PolkitDialogSurface::new(app, ui_tx);
+        let ai_drawer = AiDrawerSurface::new(app, &model, ui_tx.clone());
+        let toast = ToastOverlaySurface::new(app, loc, ui_tx.clone());
+        let osd = MicroOsdSurface::new(app, model.ephemeral, loc);
+        let power = PowerOverlaySurface::new(app, &model, ui_tx.clone());
+        let polkit = PolkitDialogSurface::new(app, &model, ui_tx);
 
-        // Pre-warm Omni-Ray app list & realize all shell windows upfront so EGL context,
-        // Wayland surfaces, and icon caches are settled before serving the first IPC call!
         omniray.refresh_results(&model);
         for win in [
             &quick_deck.window,
             &omniray.window,
             &notif_drawer.window,
+            &ai_drawer.window,
             &toast.window,
             &osd.window,
             &power.window,
@@ -167,7 +223,6 @@ impl ShellCoordinator {
             WidgetExt::realize(win);
         }
 
-        // Present persistent background & docked Nyx Rail immediately!
         wallpaper.window.set_visible(true);
         rail.window.set_visible(model.snapshot.rail_visible);
 
@@ -181,17 +236,21 @@ impl ShellCoordinator {
             event_tx,
             open_interactive: BTreeSet::new(),
             studio_logical_open: false,
+            studio_seen_on_niri: false,
             deck_telemetry_timer: None,
             last_deck_hw_sample: None,
-            surface_unmap_seq: HashMap::with_capacity(8),
+            surface_unmap_seq: HashMap::with_capacity(10),
             notif_drawer_dirty: false,
             omniray_clip_dirty: false,
             ui_flush_scheduled: false,
+            next_ai_request_id: 1,
+            active_ai_request_id: None,
             wallpaper,
             rail,
             quick_deck,
             omniray,
             notif_drawer,
+            ai_drawer,
             toast,
             osd,
             power,
@@ -202,7 +261,6 @@ impl ShellCoordinator {
 
         let rc = Rc::new(RefCell::new(coord));
 
-        // Wire live Omni-Ray search entry typing -> instant result & preview refresh
         {
             let weak_coord = Rc::downgrade(&rc);
             rc.borrow().omniray.connect_query_changed(move || {
@@ -213,7 +271,6 @@ impl ShellCoordinator {
             });
         }
 
-        // Lightweight 15-second clock refresh on Nyx Rail (0% idle wakeups between ticks!)
         {
             let weak_coord = Rc::downgrade(&rc);
             glib::timeout_add_seconds_local(15, move || {
@@ -256,6 +313,11 @@ impl ShellCoordinator {
     }
 
     #[inline]
+    pub fn is_ai_drawer_open(&self) -> bool {
+        self.open_interactive.contains("selandia-ai")
+    }
+
+    #[inline]
     pub fn is_power_open(&self) -> bool {
         self.open_interactive.contains("selandia-power")
     }
@@ -263,18 +325,6 @@ impl ShellCoordinator {
     #[inline]
     pub fn is_polkit_open(&self) -> bool {
         self.open_interactive.contains("selandia-polkit") && self.polkit.is_open()
-    }
-
-    fn is_surface_key_open(&self, key: &str) -> bool {
-        match key {
-            "selandia-rail" => self.is_rail_open(),
-            "selandia-deck" => self.is_quick_deck_open(),
-            "selandia-omniray" => self.is_omniray_open(),
-            "selandia-notifications" => self.is_notif_drawer_open(),
-            "selandia-power" => self.is_power_open(),
-            "selandia-polkit" => self.is_polkit_open(),
-            _ => false,
-        }
     }
 
     fn present_layer_surface(
@@ -295,16 +345,15 @@ impl ShellCoordinator {
         if gtk4_layer_shell::is_supported() {
             win.set_keyboard_mode(kb_mode);
         }
-        if !win.is_visible() {
-            win.set_visible(true);
+        win.set_visible(true);
+        if kb_mode == KeyboardMode::Exclusive {
+            win.present();
         }
     }
 
-    fn prepare_retire_layer_surface(
-        &mut self,
-        key: &'static str,
-        win: &gtk4::ApplicationWindow,
-    ) -> u64 {
+    /// Immediately release Wayland keyboard grab (`KeyboardMode::None`) and hide `win`
+    /// so reopening during rapid toggles or handing focus back to Niri windows is instant.
+    fn retire_layer_surface(&mut self, key: &'static str, win: &gtk4::ApplicationWindow) {
         let next_seq = self
             .surface_unmap_seq
             .get(key)
@@ -315,37 +364,9 @@ impl ShellCoordinator {
         if gtk4_layer_shell::is_supported() {
             win.set_keyboard_mode(KeyboardMode::None);
         }
-        win.set_can_target(false);
-        win.set_opacity(0.0);
-        next_seq
-    }
-
-    fn schedule_deferred_unmap(
-        rc_self: &Rc<RefCell<Self>>,
-        key: &'static str,
-        seq: u64,
-        win: gtk4::ApplicationWindow,
-        restore_kb: KeyboardMode,
-    ) {
-        let weak = Rc::downgrade(rc_self);
-        glib::timeout_add_local_once(Duration::from_millis(48), move || {
-            let Some(strong) = weak.upgrade() else {
-                return;
-            };
-            let should_unmap = {
-                let guard = strong.borrow();
-                !guard.is_surface_key_open(key)
-                    && guard.surface_unmap_seq.get(key).copied() == Some(seq)
-            };
-            if should_unmap {
-                win.set_visible(false);
-                win.set_opacity(1.0);
-                win.set_can_target(true);
-                if gtk4_layer_shell::is_supported() {
-                    win.set_keyboard_mode(restore_kb);
-                }
-            }
-        });
+        win.set_visible(false);
+        win.set_opacity(1.0);
+        win.set_can_target(true);
     }
 
     fn sync_compositor_blur_all(&mut self) {
@@ -354,6 +375,7 @@ impl ShellCoordinator {
         let deck_vis = self.is_quick_deck_open();
         let omni_vis = self.is_omniray_open();
         let notif_vis = self.is_notif_drawer_open();
+        let ai_vis = self.is_ai_drawer_open();
         let toast_vis = self.toast.is_active();
         let osd_vis = self.osd.is_active();
         let power_vis = self.is_power_open();
@@ -366,6 +388,7 @@ impl ShellCoordinator {
             (&self.quick_deck.window, deck_vis),
             (&self.omniray.window, omni_vis),
             (&self.notif_drawer.window, notif_vis),
+            (&self.ai_drawer.window, ai_vis),
             (&self.toast.window, toast_vis),
             (&self.osd.window, osd_vis),
             (&self.power.window, power_vis),
@@ -413,6 +436,9 @@ impl ShellCoordinator {
         if self.is_notif_drawer_open() {
             total = total.saturating_add(count_real_widgets(&self.notif_drawer.window));
         }
+        if self.is_ai_drawer_open() {
+            total = total.saturating_add(count_real_widgets(&self.ai_drawer.window));
+        }
         if self.is_power_open() {
             total = total.saturating_add(count_real_widgets(&self.power.window));
         }
@@ -426,10 +452,24 @@ impl ShellCoordinator {
             total = total.saturating_add(count_real_widgets(&self.toast.window));
         }
         if self.studio_logical_open {
-            // Supervised `selandia-studio` child window node estimate when Rail is hidden
             total = total.saturating_add(64);
         }
         total
+    }
+
+    /// Synchronize every constructed surface to the active `UiLocale` & `ShellModel`.
+    pub fn refresh_all_surfaces(&mut self) {
+        let loc = self.model.locale();
+        self.wallpaper.set_locale(loc);
+        self.rail.sync_from_model(&self.model);
+        self.quick_deck.sync_from_model(&self.model);
+        self.omniray.refresh_results(&self.model);
+        self.notif_drawer.sync_from_model(&self.model);
+        self.ai_drawer.sync_from_model(&self.model);
+        self.power.set_locale(loc);
+        self.polkit.set_locale(loc);
+        self.osd.set_locale(loc);
+        self.toast.set_locale(loc);
     }
 
     /// Open, close, or toggle any interactive or OSD surface cleanly.
@@ -451,10 +491,107 @@ impl ShellCoordinator {
             return true;
         }
 
+        // Special single-press Studio lifecycle handling (`Mod+I`) inspecting live `NiriLiveState`!
+        if let ShellSurface::Studio(tab_opt) = surface {
+            let target_open =
+                if !this.model.ephemeral && spawn_studio_process && this.model.niri.connected {
+                    let studio_win = this
+                    .model
+                    .niri
+                    .windows
+                    .values()
+                    .find(|w| w.app_id.as_deref() == Some(STUDIO_APP_ID))
+                    .cloned();
+
+                match action {
+                    SurfaceAction::Close => {
+                        if let Some(ref w) = studio_win {
+                            this.backend.send(BackendCommand::CloseWindow(w.id));
+                        }
+                        this.backend.send(BackendCommand::CloseStudio);
+                        false
+                    }
+                    SurfaceAction::Open => {
+                        if let Some(ref w) = studio_win {
+                            if spawn_studio_process && tab_opt.is_some() {
+                                this.backend.send(BackendCommand::OpenStudio(*tab_opt));
+                            }
+                            this.backend.send(BackendCommand::FocusWindow(w.id));
+                        } else if spawn_studio_process {
+                            this.backend.send(BackendCommand::OpenStudio(*tab_opt));
+                        }
+                        true
+                    }
+                    SurfaceAction::Toggle => match studio_win {
+                        None => {
+                            // Absent on Niri -> 1st press ALWAYS opens Studio immediately!
+                            if spawn_studio_process {
+                                this.backend.send(BackendCommand::OpenStudio(*tab_opt));
+                            }
+                            true
+                        }
+                        Some(w) if !w.is_focused => {
+                            // Present & unfocused -> focus its Niri window (& switch tab if requested)
+                            if spawn_studio_process && tab_opt.is_some() {
+                                this.backend.send(BackendCommand::OpenStudio(*tab_opt));
+                            }
+                            this.backend.send(BackendCommand::FocusWindow(w.id));
+                            true
+                        }
+                        Some(w) => {
+                            if let Some(tab) = *tab_opt {
+                                // Present & focused with specific tab -> switch tab & keep focused
+                                if spawn_studio_process {
+                                    this.backend.send(BackendCommand::OpenStudio(Some(tab)));
+                                }
+                                this.backend.send(BackendCommand::FocusWindow(w.id));
+                                true
+                            } else {
+                                // Present & focused with `tab == None` -> close cleanly
+                                this.backend.send(BackendCommand::CloseWindow(w.id));
+                                this.backend.send(BackendCommand::CloseStudio);
+                                false
+                            }
+                        }
+                    },
+                }
+            } else {
+                let currently_open = this.open_interactive.contains("selandia-studio");
+                let open_next = match action {
+                    SurfaceAction::Open => true,
+                    SurfaceAction::Close => false,
+                    SurfaceAction::Toggle => !currently_open,
+                };
+                if spawn_studio_process {
+                    if open_next {
+                        this.backend.send(BackendCommand::OpenStudio(*tab_opt));
+                    } else {
+                        this.backend.send(BackendCommand::CloseStudio);
+                    }
+                } else if !open_next {
+                    this.backend.send(BackendCommand::CloseStudio);
+                }
+                open_next
+            };
+
+            this.studio_logical_open = target_open;
+            if target_open {
+                this.open_interactive.insert("selandia-studio".to_string());
+            } else {
+                this.open_interactive.remove("selandia-studio");
+                this.studio_seen_on_niri = false;
+            }
+            this.sync_snapshot_surfaces();
+            let _ = this.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
+                surface: "selandia-studio".to_string(),
+                visible: target_open,
+            });
+            return target_open;
+        }
+
         let ns = surface.namespace().to_string();
         let currently_open = this.open_interactive.contains(&ns);
 
-        // Special handling when switching between Launcher (`Apps`) and Clipboard inside `selandia-omniray`
         let target_open = match action {
             SurfaceAction::Open => true,
             SurfaceAction::Close => false,
@@ -467,6 +604,7 @@ impl ShellCoordinator {
                     if this.omniray.current_mode() != req_mode {
                         this.omniray.set_mode_and_reset_query(req_mode, true);
                         this.omniray.refresh_results(&this.model);
+                        this.omniray.grab_initial_focus();
                         return true;
                     }
                 }
@@ -480,9 +618,6 @@ impl ShellCoordinator {
             this.open_interactive.remove(&ns);
         }
 
-        let mut pending_unmap: Option<(&'static str, u64, gtk4::ApplicationWindow, KeyboardMode)> =
-            None;
-
         match surface {
             ShellSurface::Launcher => {
                 let win = this.omniray.window.clone();
@@ -490,9 +625,9 @@ impl ShellCoordinator {
                     this.omniray.set_mode_and_reset_query(OmniMode::Apps, true);
                     this.omniray.refresh_results(&this.model);
                     this.present_layer_surface("selandia-omniray", &win, KeyboardMode::Exclusive);
+                    this.omniray.grab_initial_focus();
                 } else {
-                    let seq = this.prepare_retire_layer_surface("selandia-omniray", &win);
-                    pending_unmap = Some(("selandia-omniray", seq, win, KeyboardMode::Exclusive));
+                    this.retire_layer_surface("selandia-omniray", &win);
                 }
             }
             ShellSurface::Clipboard => {
@@ -502,9 +637,9 @@ impl ShellCoordinator {
                         .set_mode_and_reset_query(OmniMode::Clipboard, true);
                     this.omniray.refresh_results(&this.model);
                     this.present_layer_surface("selandia-omniray", &win, KeyboardMode::Exclusive);
+                    this.omniray.grab_initial_focus();
                 } else {
-                    let seq = this.prepare_retire_layer_surface("selandia-omniray", &win);
-                    pending_unmap = Some(("selandia-omniray", seq, win, KeyboardMode::Exclusive));
+                    this.retire_layer_surface("selandia-omniray", &win);
                 }
             }
             ShellSurface::QuickDeck => {
@@ -520,23 +655,21 @@ impl ShellCoordinator {
                         this.backend.send(BackendCommand::SampleHardwareOnce);
                         this.backend.send(BackendCommand::RefreshMpris);
                     }
-                    this.present_layer_surface("selandia-deck", &win, KeyboardMode::OnDemand);
+                    this.present_layer_surface("selandia-deck", &win, KeyboardMode::Exclusive);
+                    this.quick_deck.grab_initial_focus();
                 } else {
                     this.quick_deck.collapse_expanders();
-                    let seq = this.prepare_retire_layer_surface("selandia-deck", &win);
-                    pending_unmap = Some(("selandia-deck", seq, win, KeyboardMode::OnDemand));
+                    this.retire_layer_surface("selandia-deck", &win);
                 }
             }
-            ShellSurface::Studio(tab_opt) => {
-                this.studio_logical_open = target_open;
-                if spawn_studio_process {
-                    if target_open {
-                        this.backend.send(BackendCommand::OpenStudio(*tab_opt));
-                    } else {
-                        this.backend.send(BackendCommand::CloseStudio);
-                    }
-                } else if !target_open {
-                    this.backend.send(BackendCommand::CloseStudio);
+            ShellSurface::AiDrawer => {
+                let win = this.ai_drawer.window.clone();
+                if target_open {
+                    this.ai_drawer.sync_from_model(&this.model);
+                    this.present_layer_surface("selandia-ai", &win, KeyboardMode::Exclusive);
+                    this.ai_drawer.grab_initial_focus();
+                } else {
+                    this.retire_layer_surface("selandia-ai", &win);
                 }
             }
             ShellSurface::Notifications => {
@@ -546,7 +679,8 @@ impl ShellCoordinator {
                     if had_unread {
                         let _ = this.model.store.mark_all_notifications_read();
                         this.model.snapshot.unread_notifications = 0;
-                        this.rail.sync_notification_badge(0, this.model.snapshot.dnd_enabled);
+                        this.rail
+                            .sync_notification_badge(0, this.model.snapshot.dnd_enabled);
                     }
                     if this.notif_drawer_dirty || had_unread {
                         this.notif_drawer_dirty = false;
@@ -557,16 +691,11 @@ impl ShellCoordinator {
                     this.present_layer_surface(
                         "selandia-notifications",
                         &win,
-                        KeyboardMode::OnDemand,
+                        KeyboardMode::Exclusive,
                     );
+                    this.notif_drawer.grab_initial_focus();
                 } else {
-                    let seq = this.prepare_retire_layer_surface("selandia-notifications", &win);
-                    pending_unmap = Some((
-                        "selandia-notifications",
-                        seq,
-                        win,
-                        KeyboardMode::OnDemand,
-                    ));
+                    this.retire_layer_surface("selandia-notifications", &win);
                 }
             }
             ShellSurface::PowerMenu => {
@@ -574,12 +703,12 @@ impl ShellCoordinator {
                 if target_open {
                     this.power.reset_state();
                     this.present_layer_surface("selandia-power", &win, KeyboardMode::Exclusive);
+                    this.power.grab_initial_focus();
                 } else {
-                    let seq = this.prepare_retire_layer_surface("selandia-power", &win);
-                    pending_unmap = Some(("selandia-power", seq, win, KeyboardMode::Exclusive));
+                    this.retire_layer_surface("selandia-power", &win);
                 }
             }
-            ShellSurface::Osd(_) => {}
+            ShellSurface::Studio(_) | ShellSurface::Osd(_) => {}
         }
 
         this.sync_snapshot_surfaces();
@@ -592,11 +721,6 @@ impl ShellCoordinator {
         let need_deck_timer = this.is_quick_deck_open();
         drop(this);
 
-        if let Some((key, seq, win, restore_kb)) = pending_unmap {
-            Self::schedule_deferred_unmap(rc_self, key, seq, win, restore_kb);
-        }
-
-        // Start or stop the `1.5s` HardwareMonitor timer strictly based on Quick Deck visibility (`0%` idle CPU!)
         Self::sync_deck_telemetry_timer(rc_self, need_deck_timer);
         target_open
     }
@@ -629,22 +753,80 @@ impl ShellCoordinator {
         this.deck_telemetry_timer = Some(src);
     }
 
-    /// Apply a live structural archetype & palette hot-swap across CSS, Nyx Rail geometry,
-    /// compositor blur, and cross-app writers (`0` GTK 4.24.2 CSS warnings!).
+    /// Convenience wrapper for simple `(preset, dark)` hot-swaps.
     pub fn apply_theme_live(
         &mut self,
         preset_id: Option<&str>,
         dark_opt: Option<bool>,
     ) -> Result<(), String> {
-        let target_id = preset_id.unwrap_or(&self.model.snapshot.active_theme_preset);
+        self.apply_theme_and_settings_live(ThemeUpdateParams {
+            preset: preset_id.map(str::to_string),
+            dark: dark_opt,
+            ..ThemeUpdateParams::default()
+        })
+    }
+
+    /// Apply live theme, `CornerProfile`, `EyeCareMode`, `DockEdge`, `UiLocale`, `opacity_override`,
+    /// and `font_scale` updates atomically across GTK4 CSS, Layer-Shell anchors, and state files.
+    pub fn apply_theme_and_settings_live(
+        &mut self,
+        params: ThemeUpdateParams,
+    ) -> Result<(), String> {
+        let target_id = params
+            .preset
+            .as_deref()
+            .unwrap_or(&self.model.snapshot.active_theme_preset);
         let Some(preset) = find_preset(target_id) else {
             return Err(format!("unknown theme preset '{target_id}'"));
         };
 
-        let dark = dark_opt.unwrap_or(self.model.snapshot.dark_mode);
-        if preset.id == self.model.snapshot.active_theme_preset
-            && dark == self.model.snapshot.dark_mode
-        {
+        let dark = params.dark.unwrap_or(self.model.snapshot.dark_mode);
+        let mode = if dark {
+            ColorMode::Dark
+        } else {
+            ColorMode::Light
+        };
+
+        let target_eye_care = match params.eye_care.as_deref() {
+            Some(s) if !s.trim().is_empty() => EyeCareMode::from_slug(s)
+                .ok_or_else(|| format!("unknown eye_care mode '{s}'"))?,
+            _ => self.model.theme.eye_care,
+        };
+
+        let explicit_corner = match params.corner_profile.as_deref() {
+            Some(s) if !s.trim().is_empty() => Some(
+                CornerProfile::from_slug(s)
+                    .ok_or_else(|| format!("unknown corner_profile '{s}'"))?,
+            ),
+            _ => None,
+        };
+
+        let target_opacity = params
+            .opacity_override
+            .or(self.model.theme.opacity_override);
+        let target_font_scale = params.font_scale.unwrap_or(self.model.theme.font_scale);
+        let target_edge = params.rail_edge.unwrap_or(self.model.snapshot.rail_edge);
+        let target_locale = params.locale.unwrap_or(self.model.snapshot.locale);
+
+        let mut resolved = preset.resolve_with_overrides(
+            mode,
+            target_eye_care,
+            self.model.theme.reduced_motion,
+            target_opacity,
+            Some(target_font_scale),
+        );
+        if let Some(cp) = explicit_corner {
+            resolved = resolved.with_corner_profile(cp);
+        }
+
+        let theme_changed = resolved != self.model.theme;
+        let edge_changed = target_edge != self.model.snapshot.rail_edge;
+        let locale_changed = target_locale != self.model.snapshot.locale;
+
+        // Also reload notification rules whenever Studio triggers a settings reload
+        self.model.reload_notification_rules();
+
+        if !theme_changed && !edge_changed && !locale_changed {
             let _ = self.event_tx.send(DaemonEvent::ThemeReloaded {
                 preset: self.model.snapshot.active_theme_preset.clone(),
                 dark,
@@ -652,67 +834,131 @@ impl ShellCoordinator {
             return Ok(());
         }
 
-        let mode = if dark {
-            ColorMode::Dark
-        } else {
-            ColorMode::Light
-        };
-        let resolved = preset.resolve(mode, self.model.theme.eye_care, self.model.theme.reduced_motion);
+        if theme_changed {
+            let can_use_default_cache = target_opacity.is_none()
+                && (target_font_scale - 1.0).abs() < 1e-4
+                && explicit_corner.is_none();
+            let cache_key = (preset.id.to_string(), dark);
+            let next_provider = if can_use_default_cache
+                && target_eye_care == EyeCareMode::Comfort
+                && let Some(cached) = self.css_cache.get(&cache_key)
+            {
+                cached.clone()
+            } else {
+                let prov = gtk4::CssProvider::new();
+                let errs_clone = Rc::clone(&self.css_errors);
+                prov.connect_parsing_error(move |_, section, err| {
+                    errs_clone.borrow_mut().push(format!(
+                        "CSS parse error lines {}..{}: {}",
+                        section.start_location().lines() + 1,
+                        section.end_location().lines() + 1,
+                        err
+                    ));
+                });
+                prov.load_from_string(&compose_full_shell_css(&resolved));
+                if can_use_default_cache && target_eye_care == EyeCareMode::Comfort {
+                    self.css_cache.insert(cache_key, prov.clone());
+                }
+                prov
+            };
 
-        let cache_key = (preset.id.to_string(), dark);
-        let next_provider = if let Some(cached) = self.css_cache.get(&cache_key) {
-            cached.clone()
-        } else {
-            let prov = gtk4::CssProvider::new();
-            let errs_clone = Rc::clone(&self.css_errors);
-            prov.connect_parsing_error(move |_, section, err| {
-                errs_clone.borrow_mut().push(format!(
-                    "CSS parse error lines {}..{}: {}",
-                    section.start_location().lines() + 1,
-                    section.end_location().lines() + 1,
-                    err
-                ));
-            });
-            prov.load_from_string(&generate_shell_gtk4_css(&resolved));
-            self.css_cache.insert(cache_key, prov.clone());
-            prov
-        };
+            if let Some(display) = gdk4::Display::default() {
+                gtk4::style_context_remove_provider_for_display(&display, &self.css_provider);
+                gtk4::style_context_add_provider_for_display(
+                    &display,
+                    &next_provider,
+                    gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+                );
+            }
+            self.css_provider = next_provider;
+            self.drain_css_errors();
 
-        if let Some(display) = gdk4::Display::default() {
-            gtk4::style_context_remove_provider_for_display(&display, &self.css_provider);
-            gtk4::style_context_add_provider_for_display(
-                &display,
-                &next_provider,
-                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
+            self.model.theme = resolved.clone();
+            self.model.snapshot.active_theme_preset = preset.id.to_string();
+            self.model.snapshot.dark_mode = dark;
+            self.model.user_state.appearance.preset = preset.id.to_string();
+            self.model.user_state.appearance.color_mode = mode.as_str().to_string();
+            self.model.user_state.appearance.eye_care = target_eye_care.as_str().to_string();
+            if let Some(op) = target_opacity {
+                self.model.user_state.appearance.opacity = f64::from(op);
+            }
         }
-        self.css_provider = next_provider;
-        self.drain_css_errors();
 
-        self.model.theme = resolved.clone();
-        self.model.snapshot.active_theme_preset = preset.id.to_string();
-        self.model.snapshot.dark_mode = dark;
+        if edge_changed {
+            self.model.snapshot.rail_edge = target_edge;
+            self.model.user_state.appearance.rail_edge = target_edge;
+        }
 
-        self.rail.apply_geometry_and_edge(&self.model, true);
+        if locale_changed {
+            self.model.snapshot.locale = target_locale;
+            self.model.user_state.language.ui_language = target_locale.as_code().to_string();
+            self.model.omni_data_gen = self.model.omni_data_gen.wrapping_add(1);
+        }
+
+        // Reflow Nyx Rail (`debounce = false` when `edge_changed` so Niri unmap/remap happens immediately!)
+        self.rail
+            .apply_geometry_and_edge(&self.model, !edge_changed);
         self.quick_deck.update_anchor(&self.model);
         self.notif_drawer.update_anchor(&self.model);
-        if self.is_quick_deck_open() {
-            self.quick_deck.sync_from_model(&self.model);
+        self.ai_drawer.update_anchor(&self.model);
+
+        if locale_changed {
+            self.refresh_all_surfaces();
+        } else {
+            self.rail.sync_from_model(&self.model);
+            if self.is_quick_deck_open() {
+                self.quick_deck.sync_from_model(&self.model);
+            }
         }
-        if self.wallpaper.is_using_procedural() {
-            self.wallpaper.apply_wallpaper(None, &self.model.theme, false);
+
+        if theme_changed && self.wallpaper.is_using_procedural() {
+            self.wallpaper
+                .apply_wallpaper(None, &self.model.theme, false);
         }
         self.sync_compositor_blur_all();
 
+        // Persist `appearance.json` and `language.json` in non-ephemeral sessions
         if !self.model.ephemeral {
-            self.backend
-                .send(BackendCommand::WriteCrossAppTheme(Box::new(resolved)));
+            if theme_changed || edge_changed {
+                let app_path = AppearanceConfigFile::default_path();
+                let mut app_cfg = AppearanceConfigFile::load_from(&app_path);
+                app_cfg.preset = self.model.snapshot.active_theme_preset.clone();
+                app_cfg.color_mode = self.model.theme.mode.as_str().to_string();
+                app_cfg.eye_care = self.model.theme.eye_care.as_str().to_string();
+                if let Some(cp) = explicit_corner {
+                    app_cfg.corner_profile = Some(cp.as_str().to_string());
+                } else if params.preset.is_some() {
+                    app_cfg.corner_profile = None;
+                }
+                if let Some(op) = target_opacity {
+                    app_cfg.opacity = f64::from(op);
+                }
+                app_cfg.font_scale = self.model.theme.font_scale;
+                app_cfg.rail_edge = self.model.snapshot.rail_edge;
+                let _ = app_cfg.save_to(&app_path);
+            }
+            if locale_changed {
+                let lang_path = LanguageConfigFile::default_path();
+                let mut lang_cfg = LanguageConfigFile::load_from(&lang_path);
+                lang_cfg.ui_language = target_locale.as_code().to_string();
+                let _ = lang_cfg.save_to(&lang_path);
+            }
+            if theme_changed {
+                self.backend
+                    .send(BackendCommand::WriteCrossAppTheme(Box::new(resolved)));
+            }
         }
 
-        let _ = self.event_tx.send(DaemonEvent::ThemeReloaded {
-            preset: self.model.snapshot.active_theme_preset.clone(),
-            dark,
-        });
+        if theme_changed {
+            let _ = self.event_tx.send(DaemonEvent::ThemeReloaded {
+                preset: self.model.snapshot.active_theme_preset.clone(),
+                dark,
+            });
+        }
+        self.sync_snapshot_surfaces();
+        let _ = self
+            .event_tx
+            .send(DaemonEvent::StateUpdated(Box::new(self.model.snapshot.clone())));
         Ok(())
     }
 
@@ -729,7 +975,7 @@ impl ShellCoordinator {
         if let Ok(entry_id) = self.model.store.record_clipboard(&mime_type, &payload, now) {
             self.model.omni_data_gen = self.model.omni_data_gen.wrapping_add(1);
             let preview = if mime_type.starts_with("image/") {
-                format!("[{} · {} B]", mime_type, payload.len())
+                format!("[{} · {}B]", mime_type, payload.len())
             } else {
                 String::from_utf8_lossy(&payload[..payload.len().min(256)])
                     .chars()
@@ -742,8 +988,7 @@ impl ShellCoordinator {
                 mime_type,
                 preview,
             });
-            if self.is_omniray_open() && self.omniray.current_mode() == OmniMode::Clipboard
-            {
+            if self.is_omniray_open() && self.omniray.current_mode() == OmniMode::Clipboard {
                 self.omniray_clip_dirty = true;
             }
         }
@@ -756,21 +1001,39 @@ impl ShellCoordinator {
         }
         if self.omniray_clip_dirty {
             self.omniray_clip_dirty = false;
-            if self.is_omniray_open() && self.omniray.current_mode() == OmniMode::Clipboard
-            {
+            if self.is_omniray_open() && self.omniray.current_mode() == OmniMode::Clipboard {
                 self.omniray.refresh_results(&self.model);
             }
         }
     }
 
-    /// Persist a sanitized notification, prune excess history, push `DaemonEvent::NotificationAdded`,
-    /// and display a non-focus-stealing Toast unless DND is active.
+    /// Evaluate SwayNC-compatible `NotificationRuleEngine`, persist non-ignored notifications,
+    /// prune excess history, push `DaemonEvent::NotificationAdded`, and display Toast unless muted or DND.
     pub fn ingest_notification(
         &mut self,
         notif: IncomingDbusNotification,
         assigned_ext_id: u32,
         show_toast: bool,
     ) {
+        // Refresh rules periodically or when non-burst so Studio rule edits apply live
+        if assigned_ext_id == 1 || assigned_ext_id.is_multiple_of(16) {
+            self.model.reload_notification_rules();
+        }
+
+        let decision = self.model.notif_rules.evaluate(&NotificationEvalInput {
+            app_name: &notif.app_name,
+            summary: &notif.summary,
+            body: &notif.body,
+            category: &notif.category,
+            desktop_entry: &notif.desktop_entry,
+            urgency: notif.urgency,
+        });
+
+        if !decision.archive_to_drawer && !decision.show_popup {
+            return;
+        }
+        let effective_urgency = decision.effective_urgency;
+
         let effective_ext_id = if let Some(ref tag) = notif.sync_tag {
             if let Some(&prev_ext) = self.model.sync_tag_to_ext_id.get(tag) {
                 if let Some(&prev_db) = self.model.ext_id_to_db_id.get(&prev_ext) {
@@ -792,72 +1055,74 @@ impl ShellCoordinator {
             assigned_ext_id
         };
 
-        // Amortized SQLite history pruning (every 32 arrivals) so 120-call D-Bus bursts stay O(1)!
-        if effective_ext_id.is_multiple_of(32)
-            && let Ok(existing) = self
+        let mut db_id = -1_i64;
+        if decision.archive_to_drawer {
+            if effective_ext_id.is_multiple_of(32)
+                && let Ok(existing) = self
+                    .model
+                    .store
+                    .list_notifications(MAX_ARCHIVED_NOTIFICATIONS + 32, false)
+                && existing.len() >= MAX_ARCHIVED_NOTIFICATIONS
+            {
+                for stale in existing.into_iter().skip(MAX_ARCHIVED_NOTIFICATIONS - 1) {
+                    let _ = self.model.store.delete_notification(stale.id);
+                }
+            }
+
+            let drawer_open = self.is_notif_drawer_open();
+            db_id = self
                 .model
                 .store
-                .list_notifications(MAX_ARCHIVED_NOTIFICATIONS + 32, false)
-            && existing.len() >= MAX_ARCHIVED_NOTIFICATIONS
-        {
-            for stale in existing.into_iter().skip(MAX_ARCHIVED_NOTIFICATIONS - 1) {
-                let _ = self.model.store.delete_notification(stale.id);
+                .insert_notification(&NewNotification {
+                    external_id: Some(effective_ext_id),
+                    app_name: notif.app_name.clone(),
+                    app_icon: notif.app_icon.clone(),
+                    summary: notif.summary.clone(),
+                    body: notif.body.clone(),
+                    category: notif.category.clone(),
+                    urgency: effective_urgency,
+                    actions: notif.actions.clone(),
+                    timestamp_ms: now_epoch_ms(),
+                    read: drawer_open,
+                })
+                .unwrap_or(0);
+
+            let replaced_existing = self
+                .model
+                .ext_id_to_db_id
+                .insert(effective_ext_id, db_id)
+                .is_some();
+            if drawer_open {
+                self.model.snapshot.unread_notifications = 0;
+            } else if replaced_existing || effective_ext_id.is_multiple_of(32) {
+                self.model.snapshot.unread_notifications =
+                    self.model.store.unread_notification_count().unwrap_or(0);
+            } else {
+                self.model.snapshot.unread_notifications =
+                    self.model.snapshot.unread_notifications.saturating_add(1);
+            }
+
+            let _ = self.event_tx.send(DaemonEvent::NotificationAdded {
+                id: effective_ext_id,
+                app_name: notif.app_name.clone(),
+                summary: notif.summary.clone(),
+                urgency: effective_urgency,
+            });
+
+            self.rail.sync_notification_badge(
+                self.model.snapshot.unread_notifications,
+                self.model.snapshot.dnd_enabled,
+            );
+            self.notif_drawer_dirty = true;
+            if self.is_notif_drawer_open() {
+                self.notif_drawer.sync_header_only(&self.model);
             }
         }
 
-        let drawer_open = self.is_notif_drawer_open();
-        let db_id = self
-            .model
-            .store
-            .insert_notification(&NewNotification {
-                external_id: Some(effective_ext_id),
-                app_name: notif.app_name.clone(),
-                app_icon: notif.app_icon.clone(),
-                summary: notif.summary.clone(),
-                body: notif.body.clone(),
-                category: notif.category.clone(),
-                urgency: notif.urgency,
-                actions: notif.actions.clone(),
-                timestamp_ms: now_epoch_ms(),
-                read: drawer_open,
-            })
-            .unwrap_or(0);
-
-        let replaced_existing = self
-            .model
-            .ext_id_to_db_id
-            .insert(effective_ext_id, db_id)
-            .is_some();
-        if drawer_open {
-            self.model.snapshot.unread_notifications = 0;
-        } else if replaced_existing || effective_ext_id.is_multiple_of(32) {
-            self.model.snapshot.unread_notifications =
-                self.model.store.unread_notification_count().unwrap_or(0);
-        } else {
-            self.model.snapshot.unread_notifications =
-                self.model.snapshot.unread_notifications.saturating_add(1);
-        }
-
-        let _ = self.event_tx.send(DaemonEvent::NotificationAdded {
-            id: effective_ext_id,
-            app_name: notif.app_name.clone(),
-            summary: notif.summary.clone(),
-            urgency: notif.urgency,
-        });
-
-        self.rail.sync_notification_badge(
-            self.model.snapshot.unread_notifications,
-            self.model.snapshot.dnd_enabled,
-        );
-        self.notif_drawer_dirty = true;
-        if self.is_notif_drawer_open() {
-            self.notif_drawer.sync_header_only(&self.model);
-        }
-
-        if show_toast && !self.model.snapshot.dnd_enabled {
+        if show_toast && decision.show_popup && !self.model.snapshot.dnd_enabled {
             let timeout_ms = if notif.expire_timeout_ms > 0 {
                 i64::from(notif.expire_timeout_ms).clamp(1500, 15_000)
-            } else if notif.urgency == 0 {
+            } else if effective_urgency == 0 {
                 4000
             } else {
                 5500
@@ -868,10 +1133,10 @@ impl ShellCoordinator {
                 app_name: notif.app_name,
                 summary: notif.summary,
                 body: notif.body,
-                urgency: notif.urgency,
+                urgency: effective_urgency,
                 actions: notif.actions,
                 remaining_ms: timeout_ms,
-                sticky_critical: notif.urgency >= 2 && notif.expire_timeout_ms == 0,
+                sticky_critical: effective_urgency >= 2 && notif.expire_timeout_ms == 0,
             });
         }
     }
@@ -897,6 +1162,45 @@ impl ShellCoordinator {
     }
 }
 
+fn format_ai_system_diagnostics(model: &ShellModel) -> String {
+    let mut out = String::from("[Selandia System Diagnostics]\n");
+    out.push_str(&format!(
+        "Theme: {} (dark={}, edge={})\n",
+        model.snapshot.active_theme_preset,
+        model.snapshot.dark_mode,
+        model.snapshot.rail_edge.as_slug()
+    ));
+    out.push_str(&format!(
+        "PerfMode: {} (auto={}), Volume: {}% (muted={}), RunningWindows: {}, TrayItems: {}\n",
+        model.snapshot.perf_mode.as_slug(),
+        model.snapshot.perf_auto,
+        model.snapshot.audio_volume_percent,
+        model.snapshot.audio_muted,
+        model.snapshot.running_window_count,
+        model.snapshot.tray_item_count,
+    ));
+    if let Some(ref app_id) = model.snapshot.focused_app_id {
+        out.push_str(&format!(
+            "FocusedWindow: {} ({})\n",
+            app_id,
+            model.snapshot.focused_title.as_deref().unwrap_or("")
+        ));
+    }
+    if let Some(ref tele) = model.telemetry {
+        out.push_str(&format!(
+            "CPU: {:.1}% @ {}MHz, RAM: {:.1}%\n",
+            tele.cpu.usage_percent, tele.cpu.cur_freq_mhz, tele.memory.usage_percent
+        ));
+        if let Some(gpu) = tele.primary_gpu() {
+            out.push_str(&format!(
+                "GPU ({}): {:.1}% busy, VRAM {} / {} B\n",
+                gpu.info.model_name, gpu.busy_percent, gpu.vram_used_bytes, gpu.vram_total_bytes
+            ));
+        }
+    }
+    out
+}
+
 /// Handle a single `UiEvent` on the GTK4 main loop.
 fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
     match ev {
@@ -920,39 +1224,42 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
                 guard.omniray.set_mode_and_reset_query(mode, !is_open);
                 guard.omniray.refresh_results(&guard.model);
                 guard.present_layer_surface("selandia-omniray", &win, KeyboardMode::Exclusive);
+                guard.omniray.grab_initial_focus();
                 guard.sync_snapshot_surfaces();
                 guard.sync_compositor_blur_all();
             }
         }
         UiEvent::BarToggle => {
-            let pending = {
-                let mut guard = rc_coord.borrow_mut();
-                let next = !guard.model.snapshot.rail_visible;
-                guard.model.snapshot.rail_visible = next;
-                let win = guard.rail.window.clone();
-                let unmap = if next {
-                    guard.present_layer_surface("selandia-rail", &win, KeyboardMode::None);
-                    None
-                } else {
-                    let seq = guard.prepare_retire_layer_surface("selandia-rail", &win);
-                    Some((seq, win))
-                };
-                guard.sync_compositor_blur_all();
-                let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
-                    surface: "selandia-rail".to_string(),
-                    visible: next,
-                });
-                unmap
-            };
-            if let Some((seq, win)) = pending {
-                ShellCoordinator::schedule_deferred_unmap(
-                    rc_coord,
-                    "selandia-rail",
-                    seq,
-                    win,
-                    KeyboardMode::None,
-                );
+            let mut guard = rc_coord.borrow_mut();
+            let next = !guard.model.snapshot.rail_visible;
+            guard.model.snapshot.rail_visible = next;
+            let win = guard.rail.window.clone();
+            if next {
+                guard.present_layer_surface("selandia-rail", &win, KeyboardMode::None);
+            } else {
+                guard.retire_layer_surface("selandia-rail", &win);
             }
+            guard.sync_compositor_blur_all();
+            let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
+                surface: "selandia-rail".to_string(),
+                visible: next,
+            });
+        }
+        UiEvent::SetDockEdge(edge) => {
+            let _ = rc_coord
+                .borrow_mut()
+                .apply_theme_and_settings_live(ThemeUpdateParams {
+                    rail_edge: Some(edge),
+                    ..ThemeUpdateParams::default()
+                });
+        }
+        UiEvent::SetLocale(locale) => {
+            let _ = rc_coord
+                .borrow_mut()
+                .apply_theme_and_settings_live(ThemeUpdateParams {
+                    locale: Some(locale),
+                    ..ThemeUpdateParams::default()
+                });
         }
         UiEvent::FocusWorkspaceId(id) => {
             let mut guard = rc_coord.borrow_mut();
@@ -977,6 +1284,12 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
                 .backend
                 .send(BackendCommand::FocusWindow(win_id));
         }
+        UiEvent::CloseWindow(win_id) => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::CloseWindow(win_id));
+        }
         UiEvent::ToggleOverview => {
             rc_coord
                 .borrow()
@@ -985,7 +1298,11 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
         }
         UiEvent::SetVolumePercent(pct) => {
             let mut guard = rc_coord.borrow_mut();
-            let max_v = if guard.model.audio.overamp_enabled { 150 } else { 100 };
+            let max_v = if guard.model.audio.overamp_enabled {
+                150
+            } else {
+                100
+            };
             let clamped = pct.min(max_v);
             guard.model.snapshot.audio_volume_percent = clamped;
             guard.rail.sync_from_model(&guard.model);
@@ -994,7 +1311,11 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
         }
         UiEvent::StepVolume(delta) => {
             let mut guard = rc_coord.borrow_mut();
-            let max_v = if guard.model.audio.overamp_enabled { 150 } else { 100 };
+            let max_v = if guard.model.audio.overamp_enabled {
+                150
+            } else {
+                100
+            };
             let next = (i32::from(guard.model.snapshot.audio_volume_percent) + i32::from(delta))
                 .clamp(0, max_v) as u16;
             guard.model.snapshot.audio_volume_percent = next;
@@ -1066,17 +1387,20 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             guard.model.night_light_enabled = !guard.model.night_light_enabled;
             let en = guard.model.night_light_enabled;
             let kelvin = guard.model.night_light_kelvin;
+            let loc = guard.model.locale();
             guard.quick_deck.sync_from_model(&guard.model);
             guard
                 .backend
                 .send(BackendCommand::SetNightLight { enabled: en, kelvin });
+            let label = match (en, loc) {
+                (true, UiLocale::ZhCn) => format!("{kelvin}K 护眼夜览已开启"),
+                (false, UiLocale::ZhCn) => "护眼夜览已关闭".to_string(),
+                (true, UiLocale::EnUs) => format!("{kelvin}K Night Light Enabled"),
+                (false, UiLocale::EnUs) => "Night Light Disabled".to_string(),
+            };
             guard.osd.show_payload(&OsdPayload::Custom {
                 icon: "weather-clear-night-symbolic".to_string(),
-                label: if en {
-                    format!("{kelvin}K 护眼夜览已开启")
-                } else {
-                    "护眼夜览已关闭".to_string()
-                },
+                label,
                 progress: None,
             });
         }
@@ -1253,20 +1577,178 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
                     .wallpaper
                     .apply_wallpaper(Some(&next_path), &theme_clone, true);
                 guard.osd.show_payload(&OsdPayload::WallpaperChanged {
-                    path: next_path,
+                    path: next_path.clone(),
                 });
+                if !guard.model.ephemeral {
+                    guard
+                        .backend
+                        .send(BackendCommand::WallpaperApplyPath(next_path));
+                }
+            } else if !guard.model.ephemeral {
+                guard.backend.send(BackendCommand::WallpaperCycleNext);
             }
         }
         UiEvent::SetWallpaper(path) => {
             let mut guard = rc_coord.borrow_mut();
             guard.model.snapshot.wallpaper_path = Some(path.clone());
-            let theme_clone = guard.model.theme.clone();
-            guard
-                .wallpaper
-                .apply_wallpaper(Some(&path), &theme_clone, true);
+            if Path::new(&path).is_file() {
+                let theme_clone = guard.model.theme.clone();
+                guard
+                    .wallpaper
+                    .apply_wallpaper(Some(&path), &theme_clone, true);
+            }
+            if !guard.model.ephemeral {
+                guard.backend.send(BackendCommand::WallpaperApplyPath(path));
+            }
+        }
+        UiEvent::WallpaperBackdropUpdated {
+            image_path,
+            fallback_notice,
+        } => {
+            let mut guard = rc_coord.borrow_mut();
+            if let Some(ref p) = image_path {
+                let p_str = p.display().to_string();
+                guard.model.snapshot.wallpaper_path = Some(p_str.clone());
+                let theme_clone = guard.model.theme.clone();
+                guard
+                    .wallpaper
+                    .apply_wallpaper(Some(&p_str), &theme_clone, true);
+            }
+            if let Some((zh, en)) = fallback_notice {
+                let loc = guard.model.locale();
+                let msg = if loc.is_zh() { zh } else { en };
+                guard.osd.show_payload(&OsdPayload::Custom {
+                    icon: "preferences-desktop-wallpaper-symbolic".to_string(),
+                    label: msg,
+                    progress: None,
+                });
+            }
         }
         UiEvent::MediaControl(cmd) => {
-            rc_coord.borrow().backend.send(BackendCommand::MediaControl(cmd));
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::MediaControl(cmd));
+        }
+        UiEvent::ToggleScreenRecord => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::ToggleScreenRecord);
+        }
+        UiEvent::TriggerOcrCapture => {
+            let guard = rc_coord.borrow();
+            let pref = if guard.model.locale().is_zh() {
+                Some("chi_sim+eng".to_string())
+            } else {
+                Some("eng".to_string())
+            };
+            guard
+                .backend
+                .send(BackendCommand::RunScreenOcr { preferred_lang: pref });
+        }
+        UiEvent::ScreenRecordingChanged {
+            active,
+            elapsed_ms,
+            finished,
+            error,
+        } => {
+            let mut guard = rc_coord.borrow_mut();
+            let was_active = guard.model.snapshot.recording_active;
+            guard.model.snapshot.recording_active = active;
+            guard.model.recording_elapsed_ms = elapsed_ms;
+            guard.rail.sync_recording_pill(&guard.model);
+            let loc = guard.model.locale();
+
+            if let Some(err_msg) = error {
+                guard.osd.show_payload(&OsdPayload::Custom {
+                    icon: "dialog-error-symbolic".to_string(),
+                    label: err_msg,
+                    progress: None,
+                });
+            } else if let Some(res) = finished {
+                let path_disp = res.output_path.display();
+                let label = match loc {
+                    UiLocale::ZhCn => format!("录屏已保存：{path_disp}"),
+                    UiLocale::EnUs => format!("Recording saved: {path_disp}"),
+                };
+                guard.osd.show_payload(&OsdPayload::Custom {
+                    icon: "media-record-symbolic".to_string(),
+                    label,
+                    progress: None,
+                });
+            } else if active && !was_active {
+                guard.osd.show_payload(&OsdPayload::Custom {
+                    icon: "media-record-symbolic".to_string(),
+                    label: tr(loc, "硬件屏幕录制已开始", "Screen Recording Started")
+                        .to_string(),
+                    progress: None,
+                });
+            }
+        }
+        UiEvent::OcrCaptureFinished(res) => {
+            let mut guard = rc_coord.borrow_mut();
+            let loc = guard.model.locale();
+            match res {
+                Ok(outcome) => {
+                    if outcome.text.trim().is_empty() {
+                        guard.osd.show_payload(&OsdPayload::Custom {
+                            icon: "edit-find-symbolic".to_string(),
+                            label: tr(loc, "选区内未识别到文字", "No text detected in region")
+                                .to_string(),
+                            progress: None,
+                        });
+                    } else {
+                        let bytes = outcome.text.as_bytes().to_vec();
+                        guard.ingest_clipboard_bytes(
+                            "text/plain;charset=utf-8".to_string(),
+                            bytes.clone(),
+                        );
+                        guard.backend.send(BackendCommand::PublishClipboard {
+                            mime_type: "text/plain;charset=utf-8".to_string(),
+                            bytes,
+                            auto_paste_for_app: None,
+                        });
+                        let char_cnt = outcome.text.chars().count();
+                        let summary = match loc {
+                            UiLocale::ZhCn => format!("OCR 识字完成（共 {char_cnt} 字，已复制）"),
+                            UiLocale::EnUs => {
+                                format!("OCR copied ({char_cnt} chars)")
+                            }
+                        };
+                        guard.osd.show_payload(&OsdPayload::Custom {
+                            icon: "edit-copy-symbolic".to_string(),
+                            label: summary.clone(),
+                            progress: None,
+                        });
+                        if !guard.model.snapshot.dnd_enabled {
+                            let ext_id = guard.model.next_notif_external_id;
+                            guard.model.next_notif_external_id =
+                                guard.model.next_notif_external_id.wrapping_add(1).max(1);
+                            guard.toast.push_toast(ToastItem {
+                                db_id: -1,
+                                external_id: ext_id,
+                                app_name: "OCR".to_string(),
+                                summary,
+                                body: outcome.text.chars().take(120).collect(),
+                                urgency: 1,
+                                actions: Vec::new(),
+                                remaining_ms: 4500,
+                                sticky_critical: false,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    if !err.contains("cancelled") {
+                        guard.osd.show_payload(&OsdPayload::Custom {
+                            icon: "dialog-warning-symbolic".to_string(),
+                            label: err,
+                            progress: None,
+                        });
+                    }
+                }
+            }
         }
         UiEvent::LaunchDesktopApp { app, gpu_mode } => {
             let _ = ShellCoordinator::set_surface_visibility(
@@ -1366,6 +1848,23 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
                 progress: None,
             });
         }
+        UiEvent::CopyPlainText { text, toast_label } => {
+            let mut guard = rc_coord.borrow_mut();
+            let bytes = text.into_bytes();
+            guard.ingest_clipboard_bytes("text/plain;charset=utf-8".to_string(), bytes.clone());
+            guard.backend.send(BackendCommand::PublishClipboard {
+                mime_type: "text/plain;charset=utf-8".to_string(),
+                bytes,
+                auto_paste_for_app: None,
+            });
+            if let Some(label) = toast_label {
+                guard.osd.show_payload(&OsdPayload::Custom {
+                    icon: "edit-copy-symbolic".to_string(),
+                    label,
+                    progress: None,
+                });
+            }
+        }
         UiEvent::DismissNotification {
             db_id,
             external_id,
@@ -1402,13 +1901,12 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             }
             if let Some(ext_id) = external_id {
                 guard.toast.remove_by_external_id(ext_id);
-                let _ = guard
-                    .backend
-                    .notif_sig_tx
-                    .send(OutboundNotificationSignal::ActionInvoked {
+                let _ = guard.backend.notif_sig_tx.send(
+                    OutboundNotificationSignal::ActionInvoked {
                         id: ext_id,
                         action_key,
-                    });
+                    },
+                );
             }
             guard.model.snapshot.unread_notifications =
                 guard.model.store.unread_notification_count().unwrap_or(0);
@@ -1417,6 +1915,18 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             if guard.is_notif_drawer_open() {
                 guard.notif_drawer_dirty = false;
                 guard.notif_drawer.sync_from_model(&guard.model);
+            }
+        }
+        UiEvent::MarkNotificationRead(db_id) => {
+            let mut guard = rc_coord.borrow_mut();
+            if db_id >= 0 {
+                let _ = guard.model.store.mark_notification_read(db_id);
+            }
+            guard.model.snapshot.unread_notifications =
+                guard.model.store.unread_notification_count().unwrap_or(0);
+            guard.rail.sync_from_model(&guard.model);
+            if guard.is_notif_drawer_open() {
+                guard.notif_drawer.sync_header_only(&guard.model);
             }
         }
         UiEvent::MarkAllNotificationsRead => {
@@ -1439,8 +1949,311 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             guard.notif_drawer.sync_from_model(&guard.model);
             trim_allocator_memory();
         }
+        UiEvent::TrayActivate {
+            registered_id,
+            x,
+            y,
+        } => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::TrayActivate {
+                    registered_id,
+                    x,
+                    y,
+                });
+        }
+        UiEvent::TraySecondaryActivate {
+            registered_id,
+            x,
+            y,
+        } => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::TraySecondaryActivate {
+                    registered_id,
+                    x,
+                    y,
+                });
+        }
+        UiEvent::TrayContextMenu {
+            registered_id,
+            x,
+            y,
+        } => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::TrayContextMenu {
+                    registered_id,
+                    x,
+                    y,
+                });
+        }
+        UiEvent::TrayScroll {
+            registered_id,
+            delta,
+            orientation,
+        } => {
+            rc_coord.borrow().backend.send(BackendCommand::TrayScroll {
+                registered_id,
+                delta,
+                orientation,
+            });
+        }
+        UiEvent::TrayFetchMenu {
+            registered_id,
+            menu_path,
+        } => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::TrayFetchMenu {
+                    registered_id,
+                    menu_path,
+                });
+        }
+        UiEvent::TrayMenuClick {
+            registered_id,
+            menu_path,
+            item_id,
+        } => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::TrayMenuClick {
+                    registered_id,
+                    menu_path,
+                    item_id,
+                });
+        }
+        UiEvent::TrayItemsUpdated(items) => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.snapshot.tray_item_count = u32::try_from(items.len()).unwrap_or(u32::MAX);
+            guard.model.tray_items = items;
+            guard.rail.sync_from_model(&guard.model);
+        }
+        UiEvent::TrayMenuFetched {
+            registered_id,
+            menu_path,
+            root,
+        } => {
+            let guard = rc_coord.borrow();
+            guard.rail.present_tray_menu(
+                &registered_id,
+                &menu_path,
+                &root,
+                guard.model.locale(),
+            );
+        }
+        UiEvent::AiNewConversation => {
+            let guard = rc_coord.borrow_mut();
+            let _ = guard.ai_drawer.cancel_active_stream(&guard.model);
+            let loc = guard.model.locale();
+            if let Some(profile) = guard.model.ai_workspace.active_profile_entry() {
+                let mgr = AiSessionManager::new(&guard.model.store);
+                if let Ok(conv) =
+                    mgr.create_conversation(profile, tr(loc, "新对话", "New Chat"))
+                {
+                    guard.ai_drawer.set_active_conversation_id(Some(conv.id));
+                }
+            }
+            guard.ai_drawer.sync_from_model(&guard.model);
+            guard.ai_drawer.grab_initial_focus();
+        }
+        UiEvent::AiSelectConversation(cid) => {
+            let guard = rc_coord.borrow();
+            guard.ai_drawer.set_active_conversation_id(Some(cid));
+            guard.ai_drawer.sync_from_model(&guard.model);
+        }
+        UiEvent::AiDeleteConversation(cid) => {
+            let guard = rc_coord.borrow();
+            let _ = guard.ai_drawer.cancel_active_stream(&guard.model);
+            let mgr = AiSessionManager::new(&guard.model.store);
+            let _ = mgr.delete_conversation(&cid);
+            guard.ai_drawer.set_active_conversation_id(None);
+            guard.ai_drawer.sync_from_model(&guard.model);
+        }
+        UiEvent::AiCancelStream => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.active_ai_request_id = None;
+            let _ = guard.ai_drawer.cancel_active_stream(&guard.model);
+        }
+        UiEvent::AiSaveWorkspaceConfig(ws) => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.ai_workspace = *ws;
+            if !guard.model.ephemeral {
+                let _ = guard
+                    .model
+                    .ai_workspace
+                    .save_to(&AiWorkspaceConfig::default_path());
+            }
+            guard
+                .ai_drawer
+                .populate_config_entries_from_workspace(&guard.model);
+            guard.ai_drawer.sync_from_model(&guard.model);
+        }
+        UiEvent::AiSubmitPrompt {
+            prompt,
+            attach_clipboard,
+            attach_diagnostics,
+        } => {
+            let mut guard = rc_coord.borrow_mut();
+            let Some(profile) = guard.model.ai_workspace.active_profile_entry().cloned() else {
+                return;
+            };
+            let mut full_prompt = String::new();
+            if attach_clipboard
+                && let Ok(rows) = guard.model.store.search_clipboard("", 1)
+                && let Some(top) = rows.first()
+                && !top.mime_type.starts_with("image/")
+            {
+                let clip_str = String::from_utf8_lossy(
+                    &top.payload[..top.payload.len().min(8192)],
+                );
+                if !clip_str.trim().is_empty() {
+                    full_prompt.push_str("[Clipboard Context]\n```\n");
+                    full_prompt.push_str(clip_str.trim());
+                    full_prompt.push_str("\n```\n\n");
+                }
+            }
+            if attach_diagnostics {
+                full_prompt.push_str(&format_ai_system_diagnostics(&guard.model));
+                full_prompt.push('\n');
+            }
+            full_prompt.push_str(&prompt);
+
+            let mgr = AiSessionManager::new(&guard.model.store);
+            let conv_row = if let Some(cid) = guard.ai_drawer.active_conversation_id()
+                && let Ok(existing) = mgr.list_conversations(None, 40)
+                && let Some(found) = existing.into_iter().find(|c| c.id == cid)
+            {
+                found
+            } else {
+                let title_snippet: String = prompt.chars().take(28).collect();
+                let Ok(created) = mgr.create_conversation(&profile, &title_snippet) else {
+                    return;
+                };
+                guard
+                    .ai_drawer
+                    .set_active_conversation_id(Some(created.id.clone()));
+                created
+            };
+
+            let _ = mgr.record_user_prompt(&conv_row.id, &full_prompt);
+            let fallback_sys = tr(
+                guard.model.locale(),
+                "你是 Selandia Nyx 空间桌面的原生系统与开发 AI 助手，回答简洁准确。",
+                "You are the native system and coding AI assistant of Selandia Nyx on Arch Linux. Be concise and accurate.",
+            );
+            let Ok(messages) = mgr.build_context_messages(&conv_row, fallback_sys) else {
+                return;
+            };
+
+            let req_id = guard.next_ai_request_id;
+            guard.next_ai_request_id = guard.next_ai_request_id.wrapping_add(1).max(1);
+            guard.active_ai_request_id = Some(req_id);
+            guard.ai_drawer.sync_from_model(&guard.model);
+
+            guard.backend.send(BackendCommand::StartAiStream {
+                request_id: req_id,
+                conversation_id: conv_row.id,
+                settings: Box::new(profile.settings),
+                messages,
+            });
+        }
+        UiEvent::AiStreamStarted {
+            request_id,
+            conversation_id,
+            cancel_handle,
+        } => {
+            let guard = rc_coord.borrow();
+            if guard.active_ai_request_id == Some(request_id) {
+                guard
+                    .ai_drawer
+                    .begin_stream_ui(conversation_id, cancel_handle, &guard.model);
+            } else {
+                cancel_handle.cancel();
+            }
+        }
+        UiEvent::AiStreamChunk {
+            request_id,
+            conversation_id,
+            event,
+        } => {
+            let mut guard = rc_coord.borrow_mut();
+            if guard.active_ai_request_id != Some(request_id) {
+                return;
+            }
+            match event {
+                AiStreamEvent::Delta(d) => {
+                    guard.ai_drawer.append_stream_delta(false, &d, &guard.model);
+                }
+                AiStreamEvent::ReasoningDelta(rd) => {
+                    guard
+                        .ai_drawer
+                        .append_stream_delta(true, &rd, &guard.model);
+                }
+                AiStreamEvent::Done { full_text } => {
+                    guard.active_ai_request_id = None;
+                    if !full_text.trim().is_empty() {
+                        let mgr = AiSessionManager::new(&guard.model.store);
+                        let _ = mgr.record_assistant_reply(&conversation_id, &full_text);
+                    }
+                    guard.ai_drawer.finish_stream_ui(None, &guard.model);
+                }
+                AiStreamEvent::Error(err_msg) => {
+                    guard.active_ai_request_id = None;
+                    guard
+                        .ai_drawer
+                        .finish_stream_ui(Some(err_msg), &guard.model);
+                }
+            }
+        }
+        UiEvent::AiStartStream {
+            conversation_id,
+            settings,
+            messages,
+        } => {
+            let mut guard = rc_coord.borrow_mut();
+            let req_id = guard.next_ai_request_id;
+            guard.next_ai_request_id = guard.next_ai_request_id.wrapping_add(1).max(1);
+            guard.active_ai_request_id = Some(req_id);
+            guard.backend.send(BackendCommand::StartAiStream {
+                request_id: req_id,
+                conversation_id,
+                settings,
+                messages,
+            });
+        }
+        UiEvent::StudioProcessExited { pid: _ } => {
+            let mut guard = rc_coord.borrow_mut();
+            let still_on_niri = guard.model.niri.connected
+                && guard
+                    .model
+                    .niri
+                    .windows
+                    .values()
+                    .any(|w| w.app_id.as_deref() == Some(STUDIO_APP_ID));
+            if !still_on_niri {
+                let was_open = guard.open_interactive.remove("selandia-studio");
+                guard.studio_logical_open = false;
+                guard.studio_seen_on_niri = false;
+                guard.sync_snapshot_surfaces();
+                if was_open {
+                    let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
+                        surface: "selandia-studio".to_string(),
+                        visible: false,
+                    });
+                }
+            }
+        }
         UiEvent::ExecutePowerAction(kind) => {
-            rc_coord.borrow().backend.send(BackendCommand::ExecutePower(kind));
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::ExecutePower(kind));
         }
         UiEvent::SubmitPolkitAuth {
             username,
@@ -1465,6 +2278,8 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
         UiEvent::NiriUpdated(niri_live) => {
             let mut guard = rc_coord.borrow_mut();
             guard.model.snapshot.active_workspace_id = niri_live.focused_workspace().map(|w| w.id);
+            guard.model.snapshot.running_window_count =
+                u32::try_from(niri_live.windows.len()).unwrap_or(u32::MAX);
             if let Some(win) = niri_live.focused_window() {
                 guard.model.snapshot.focused_app_id = win.app_id.clone();
                 guard.model.snapshot.focused_title = win.title.clone();
@@ -1472,11 +2287,28 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
                 guard.model.snapshot.focused_app_id = None;
                 guard.model.snapshot.focused_title = None;
             }
+
+            if !guard.model.ephemeral {
+                let has_studio = niri_live
+                    .windows
+                    .values()
+                    .any(|w| w.app_id.as_deref() == Some(STUDIO_APP_ID));
+                if has_studio {
+                    guard.studio_seen_on_niri = true;
+                    guard.studio_logical_open = true;
+                    guard.open_interactive.insert("selandia-studio".to_string());
+                } else if guard.studio_seen_on_niri {
+                    guard.studio_seen_on_niri = false;
+                    guard.studio_logical_open = false;
+                    guard.open_interactive.remove("selandia-studio");
+                }
+            }
+
             guard.model.niri = niri_live;
             guard.model.omni_data_gen = guard.model.omni_data_gen.wrapping_add(1);
+            guard.sync_snapshot_surfaces();
             guard.rail.sync_from_model(&guard.model);
-            if guard.is_omniray_open() && guard.omniray.current_mode() == OmniMode::Windows
-            {
+            if guard.is_omniray_open() && guard.omniray.current_mode() == OmniMode::Windows {
                 guard.omniray.refresh_results(&guard.model);
             }
         }
@@ -1609,7 +2441,10 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
 }
 
 /// Handle every `DaemonRequest` RPC variant deterministically on the GTK4 main loop.
-fn handle_ipc_request(rc_coord: &Rc<RefCell<ShellCoordinator>>, req: DaemonRequest) -> DaemonResponse {
+fn handle_ipc_request(
+    rc_coord: &Rc<RefCell<ShellCoordinator>>,
+    req: DaemonRequest,
+) -> DaemonResponse {
     let started = Instant::now();
 
     let resp = match req {
@@ -1618,12 +2453,14 @@ fn handle_ipc_request(rc_coord: &Rc<RefCell<ShellCoordinator>>, req: DaemonReque
             DaemonResponse::Pong {
                 pid: guard.model.snapshot.daemon_pid,
                 protocol_version: PROTOCOL_VERSION,
-                timestamp_ns: u64::try_from(guard.model.started_at.elapsed().as_nanos()).unwrap_or(0),
+                timestamp_ns: u64::try_from(guard.model.started_at.elapsed().as_nanos())
+                    .unwrap_or(0),
             }
         }
         DaemonRequest::Surface { surface, action } => {
             let ns = surface.namespace().to_string();
-            let visible = ShellCoordinator::set_surface_visibility(rc_coord, &surface, action, true);
+            let visible =
+                ShellCoordinator::set_surface_visibility(rc_coord, &surface, action, true);
             DaemonResponse::SurfaceState {
                 surface: ns,
                 visible,
@@ -1668,6 +2505,18 @@ fn handle_ipc_request(rc_coord: &Rc<RefCell<ShellCoordinator>>, req: DaemonReque
             );
             DaemonResponse::SurfaceState {
                 surface: "selandia-deck".to_string(),
+                visible,
+            }
+        }
+        DaemonRequest::AiDrawer => {
+            let visible = ShellCoordinator::set_surface_visibility(
+                rc_coord,
+                &ShellSurface::AiDrawer,
+                SurfaceAction::Toggle,
+                false,
+            );
+            DaemonResponse::SurfaceState {
+                surface: "selandia-ai".to_string(),
                 visible,
             }
         }
@@ -1737,6 +2586,30 @@ fn handle_ipc_request(rc_coord: &Rc<RefCell<ShellCoordinator>>, req: DaemonReque
             let visible = rc_coord.borrow().model.snapshot.rail_visible;
             DaemonResponse::BarState { visible }
         }
+        DaemonRequest::SetDockEdge { edge } => {
+            handle_ui_event(rc_coord, UiEvent::SetDockEdge(edge));
+            DaemonResponse::Ack {
+                message: format!("rail_edge={}", edge.as_slug()),
+            }
+        }
+        DaemonRequest::SetLocale { locale } => {
+            handle_ui_event(rc_coord, UiEvent::SetLocale(locale));
+            DaemonResponse::Ack {
+                message: format!("locale={}", locale.as_code()),
+            }
+        }
+        DaemonRequest::ScreenRecordToggle => {
+            handle_ui_event(rc_coord, UiEvent::ToggleScreenRecord);
+            DaemonResponse::Ack {
+                message: "screen_record_toggled".to_string(),
+            }
+        }
+        DaemonRequest::OcrCapture => {
+            handle_ui_event(rc_coord, UiEvent::TriggerOcrCapture);
+            DaemonResponse::Ack {
+                message: "ocr_dispatched".to_string(),
+            }
+        }
         DaemonRequest::WallpaperCycle => {
             handle_ui_event(rc_coord, UiEvent::CycleWallpaper);
             DaemonResponse::Ack {
@@ -1778,18 +2651,38 @@ fn handle_ipc_request(rc_coord: &Rc<RefCell<ShellCoordinator>>, req: DaemonReque
             let inhibited = rc_coord.borrow().model.snapshot.idle_inhibited;
             DaemonResponse::IdleState { inhibited }
         }
-        DaemonRequest::ReloadTheme { preset, dark } => {
+        DaemonRequest::ReloadTheme {
+            preset,
+            dark,
+            eye_care,
+            corner_profile,
+            rail_edge,
+            locale,
+            opacity_override,
+            font_scale,
+        } => {
             let res = rc_coord
                 .borrow_mut()
-                .apply_theme_live(preset.as_deref(), dark);
+                .apply_theme_and_settings_live(ThemeUpdateParams {
+                    preset,
+                    dark,
+                    eye_care,
+                    corner_profile,
+                    rail_edge,
+                    locale,
+                    opacity_override,
+                    font_scale,
+                });
             match res {
                 Ok(()) => {
                     let guard = rc_coord.borrow();
                     DaemonResponse::Ack {
                         message: format!(
-                            "theme={} dark={}",
+                            "theme={} dark={} edge={} locale={}",
                             guard.model.snapshot.active_theme_preset,
-                            guard.model.snapshot.dark_mode
+                            guard.model.snapshot.dark_mode,
+                            guard.model.snapshot.rail_edge.as_slug(),
+                            guard.model.snapshot.locale.as_code(),
                         ),
                     }
                 }
@@ -1837,6 +2730,7 @@ fn handle_ipc_request(rc_coord: &Rc<RefCell<ShellCoordinator>>, req: DaemonReque
             for s in [
                 ShellSurface::Launcher,
                 ShellSurface::QuickDeck,
+                ShellSurface::AiDrawer,
                 ShellSurface::Notifications,
                 ShellSurface::PowerMenu,
             ] {
@@ -1901,11 +2795,20 @@ fn execute_monkey_probe(
             {
                 let guard = rc_coord.borrow();
                 match surface {
-                    ShellSurface::Launcher | ShellSurface::Clipboard
-                        if guard.is_omniray_open() =>
-                    {
+                    ShellSurface::Launcher | ShellSurface::Clipboard if guard.is_omniray_open() => {
                         should_close =
-                            guard.omniray.handle_synthetic_key(keyval, modifiers, &guard.model);
+                            guard
+                                .omniray
+                                .handle_synthetic_key(keyval, modifiers, &guard.model);
+                    }
+                    ShellSurface::Notifications if guard.is_notif_drawer_open() => {
+                        should_close = guard.notif_drawer.handle_synthetic_key(keyval);
+                    }
+                    ShellSurface::QuickDeck if guard.is_quick_deck_open() => {
+                        should_close = guard.quick_deck.handle_synthetic_key(keyval);
+                    }
+                    ShellSurface::AiDrawer if guard.is_ai_drawer_open() => {
+                        should_close = guard.ai_drawer.handle_synthetic_key(keyval, &guard.model);
                     }
                     ShellSurface::PowerMenu if guard.is_power_open() => {
                         should_close = guard.power.handle_synthetic_key(keyval);
@@ -1939,6 +2842,9 @@ fn execute_monkey_probe(
                     ShellSurface::Notifications => {
                         guard.notif_drawer.handle_synthetic_scroll(dy);
                     }
+                    ShellSurface::AiDrawer => {
+                        guard.ai_drawer.handle_synthetic_scroll(dy);
+                    }
                     _ => {}
                 }
             }
@@ -1946,21 +2852,33 @@ fn execute_monkey_probe(
         MonkeyAction::NotificationFlood { count, urgency } => {
             let norm_urgency = if urgency <= 2 { urgency } else { 1 };
             let mut guard = rc_coord.borrow_mut();
+            let loc = guard.model.locale();
             let capped = count.min(200);
             for i in 0..capped {
                 let ext_id = guard.model.next_notif_external_id;
                 guard.model.next_notif_external_id =
                     guard.model.next_notif_external_id.wrapping_add(1).max(1);
                 let show_toast_for_last = i + 1 == capped;
+                let (summary, body) = match loc {
+                    UiLocale::ZhCn => (
+                        format!("压力验证通知 #{i}"),
+                        "非抢占焦点通知队列验证".to_string(),
+                    ),
+                    UiLocale::EnUs => (
+                        format!("Flood probe notification #{i}"),
+                        "Non-focus-stealing notification queue verification".to_string(),
+                    ),
+                };
                 guard.ingest_notification(
                     IncomingDbusNotification {
-                        app_name: "selandia-monkey".to_string(),
+                        app_name: "Selandia".to_string(),
                         replaces_id: 0,
                         sync_tag: None,
                         app_icon: "dialog-information-symbolic".to_string(),
-                        summary: format!("洪泛压力通知 #{i}"),
-                        body: "MonkeyAction::NotificationFlood non-focus-stealing check".to_string(),
+                        summary,
+                        body,
                         category: "test".to_string(),
+                        desktop_entry: String::new(),
                         urgency: norm_urgency,
                         actions: Vec::new(),
                         expire_timeout_ms: 2500,
@@ -2014,17 +2932,14 @@ fn schedule_coalesced_ui_flush(rc_coord: &Rc<RefCell<ShellCoordinator>>) {
 }
 
 fn trim_allocator_memory() {
-    // Return freed multi-megabyte SQLite/clipboard fuzz pages to the Linux kernel cleanly.
     // SAFETY: `malloc_trim(0)` is standard thread-safe glibc heap trimming on Arch Linux.
     unsafe {
         let _ = libc::malloc_trim(0);
     }
 }
 
-/// Pre-allocate Mesa EGL `/dmabuf:` double-buffers & warm GSK NGL shaders for all overlay
-/// windows invisibly (`opacity = 0.01` so GTK does not elide `snapshot()` / `eglSwapBuffers`,
-/// `KeyboardMode::None` + empty input region so zero focus/input is touched) once at daemon
-/// startup before servicing IPC requests, guaranteeing `<1ms` first-open latency and `0` FD/RSS growth.
+/// Pre-allocate Mesa EGL `/dmabuf:` double-buffers & warm GSK shaders for all overlay windows
+/// invisibly (`opacity = 0.01`, `KeyboardMode::None` while hidden) once at daemon startup.
 async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>) {
     let layer_supported = gtk4_layer_shell::is_supported();
     {
@@ -2034,6 +2949,7 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
             &guard.quick_deck.window,
             &guard.omniray.window,
             &guard.notif_drawer.window,
+            &guard.ai_drawer.window,
             &guard.power.window,
             &guard.osd.window,
             &guard.toast.window,
@@ -2048,8 +2964,6 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
         }
     }
 
-    // Yield across 2 frame ticks (`35ms` + `35ms`) so Mesa `eglSwapBuffers` allocates BOTH
-    // front and back double-buffer `/dmabuf:` FDs upfront before servicing IPC requests!
     glib::timeout_future(Duration::from_millis(35)).await;
     {
         let guard = rc_coord.borrow();
@@ -2057,6 +2971,7 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
             &guard.quick_deck.window,
             &guard.omniray.window,
             &guard.notif_drawer.window,
+            &guard.ai_drawer.window,
             &guard.power.window,
             &guard.osd.window,
             &guard.toast.window,
@@ -2071,28 +2986,29 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
     {
         let guard = rc_coord.borrow();
         guard.toast.window.set_size_request(-1, -1);
-        for (win, restore_kb) in [
-            (&guard.quick_deck.window, KeyboardMode::OnDemand),
-            (&guard.omniray.window, KeyboardMode::Exclusive),
-            (&guard.notif_drawer.window, KeyboardMode::OnDemand),
-            (&guard.power.window, KeyboardMode::Exclusive),
-            (&guard.osd.window, KeyboardMode::None),
-            (&guard.toast.window, KeyboardMode::None),
-            (&guard.polkit.window, KeyboardMode::Exclusive),
+        for win in [
+            &guard.quick_deck.window,
+            &guard.omniray.window,
+            &guard.notif_drawer.window,
+            &guard.ai_drawer.window,
+            &guard.power.window,
+            &guard.osd.window,
+            &guard.toast.window,
+            &guard.polkit.window,
         ] {
+            if layer_supported {
+                win.set_keyboard_mode(KeyboardMode::None);
+            }
             win.set_visible(false);
             win.set_opacity(1.0);
-            if layer_supported {
-                win.set_keyboard_mode(restore_kb);
-            }
         }
     }
 
     glib::timeout_future(Duration::from_millis(20)).await;
 }
 
-/// Run deterministic `--self-test` verifying GTK4 linkage, all 12 Dark/Light CSS stylesheets,
-/// SQLite WAL store, notification markup sanitizer, and model initialization without blocking.
+/// Run deterministic `--self-test` verifying GTK4 linkage, all 36 Dark/Light CSS stylesheets,
+/// SQLite WAL store, notification rule engine, and model initialization without blocking.
 pub fn run_self_test() -> Result<(), String> {
     let store = StateStore::open_in_memory().map_err(|e| e.to_string())?;
     let mut model = ShellModel::new(true, store, UserDesktopState::default());
@@ -2101,7 +3017,7 @@ pub fn run_self_test() -> Result<(), String> {
     for preset in all_presets() {
         for mode in [ColorMode::Dark, ColorMode::Light] {
             let resolved = preset.resolve(mode, model.theme.eye_care, false);
-            let css = generate_shell_gtk4_css(&resolved);
+            let css = compose_full_shell_css(&resolved);
             if gtk4::init().is_ok() {
                 let provider = gtk4::CssProvider::new();
                 let errs: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
@@ -2168,6 +3084,12 @@ pub fn run_render_showcase(out_dir: &Path) -> Result<Vec<std::path::PathBuf>, St
         SurfaceAction::Open,
         false,
     );
+    let _ = ShellCoordinator::set_surface_visibility(
+        &coord,
+        &ShellSurface::AiDrawer,
+        SurfaceAction::Open,
+        false,
+    );
 
     let ctx = glib::MainContext::default();
     for _ in 0..20 {
@@ -2179,6 +3101,7 @@ pub fn run_render_showcase(out_dir: &Path) -> Result<Vec<std::path::PathBuf>, St
     for (name, win) in [
         ("quick-deck.png", &guard.quick_deck.window),
         ("omniray.png", &guard.omniray.window),
+        ("ai-drawer.png", &guard.ai_drawer.window),
     ] {
         if let Some(child) = win.child() {
             let paintable = gtk4::WidgetPaintable::new(Some(&child));
@@ -2225,14 +3148,11 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
         .build()
         .map_err(|e| format!("failed to initialize Tokio runtime: {e}"))?;
 
-    // 1. Bind `$XDG_RUNTIME_DIR/selandia-shell.sock` (or `--socket <path>`) BEFORE starting GTK
-    //    so duplicate instances fail cleanly with `AddrInUse`.
     let socket_path = args.socket_path.clone();
     let listener = rt
         .block_on(bind_unix_listener(&socket_path))
         .map_err(|e| format!("failed to bind IPC socket {}: {e}", socket_path.display()))?;
 
-    // 2. Open SQLite 3.54 WAL store (or isolated in-memory DB when `--ephemeral`) & migrate legacy user state
     let (store, user_state) = if args.ephemeral {
         let mem_store = StateStore::open_in_memory().map_err(|e| e.to_string())?;
         (mem_store, UserDesktopState::default())
@@ -2252,7 +3172,6 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
     let (event_tx, _) = broadcast::channel::<DaemonEvent>(512);
     let (quit_tx, quit_rx) = mpsc::unbounded_channel::<()>();
 
-    // 3. Spawn background IPC server (`Bincode` + `Json` + `SubscribeEvents`) on Tokio
     let _ipc_task = {
         let _enter = rt.enter();
         let ipc_tx_clone = ipc_tx.clone();
@@ -2280,7 +3199,6 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
         })
     };
 
-    // 4. Graceful `SIGTERM` / `SIGINT` handler so daemon exits with code `0` and cleans up socket!
     {
         let qtx = quit_tx.clone();
         rt.spawn(async move {
@@ -2308,10 +3226,8 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
         });
     }
 
-    // 5. Spawn live async backends (`Niri`, `Audio`, `Brightness`, `NM`, `BlueZ`, `Perf`, `MPRIS`, `Logind`, `Polkit`, `Wayland`)
     let backend = spawn_backend_hub(rt.handle(), args.ephemeral, user_state, ui_tx.clone());
 
-    // 6. Initialize `gtk4::Application` (`com.selandianyx.Shell`, `NON_UNIQUE` supported for isolated nested testing)
     let flags = if args.custom_socket || args.ephemeral {
         gio::ApplicationFlags::NON_UNIQUE
     } else {
@@ -2327,7 +3243,6 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
     let event_tx_slot = event_tx;
     let backend_slot = backend;
 
-    // Move receivers into `Once`-guarded `connect_activate` via `RefCell<Option<...>>`
     let ui_rx_cell = Rc::new(RefCell::new(Some(ui_rx)));
     let ipc_rx_cell = Rc::new(RefCell::new(Some(ipc_rx)));
     let quit_rx_cell = Rc::new(RefCell::new(Some(quit_rx)));
@@ -2344,7 +3259,6 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
             let Some(model) = model_cell.borrow_mut().take() else {
                 return;
             };
-            // Hold application alive even when interactive windows hide
             *hold_c.borrow_mut() = Some(app_ref.hold());
 
             let coord = ShellCoordinator::build(
@@ -2364,7 +3278,6 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
                         batch = batch.saturating_add(1);
                         if batch >= 4 {
                             batch = 0;
-                            // Cooperatively yield to `glib::MainContext` so IPC RPCs never wait behind 120-event bursts!
                             glib::timeout_future(Duration::ZERO).await;
                         }
                     }
@@ -2398,9 +3311,864 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
     let exit_code = app.run_with_args::<&str>(&[]);
     let _ = fs::remove_file(&socket_path);
     rt.shutdown_background();
-
-    if exit_code != glib::ExitCode::SUCCESS {
-        return Err(format!("gtk4::Application exited with {exit_code:?}"));
+    if exit_code == glib::ExitCode::SUCCESS {
+        Ok(())
+    } else {
+        Err(format!("GTK4 application exited with {exit_code:?}"))
     }
-    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use selandia_design::validate_single_language_copy;
+    use selandia_ipc::{PerfMode, StudioTab};
+    use selandia_sys::{
+        BluetoothAdapterInfo, BluetoothDeviceInfo, BrightnessBackend, BrightnessController,
+        CpuTelemetry, DesktopAppEntry, GpuDeviceInfo, GpuEngineUtilization, GpuTelemetry,
+        MemoryTelemetry, MprisPlaybackStatus, MprisTrackInfo, NetworkStatus, NiriWindow,
+        NiriWindowLayout, NiriWorkspace, NotificationRule, NotificationRuleAction,
+        NotificationRuleEngine, SinkInfo, SniIconPixmap, SniItemCategory, SniItemSnapshot,
+        SniItemStatus, SniToolTip, SystemTelemetrySnapshot, WifiAccessPoint, WifiSecurity,
+    };
+
+    use super::*;
+    use crate::surfaces::collect_widget_copy_strings;
+
+    fn assert_surface_single_language(
+        surface_name: &str,
+        locale: UiLocale,
+        root: &impl IsA<gtk4::Widget>,
+        violations: &mut Vec<String>,
+    ) -> usize {
+        let pairs = collect_widget_copy_strings(root);
+        for (widget_ctx, text) in &pairs {
+            if let Err(err) = validate_single_language_copy(locale, text) {
+                violations.push(format!(
+                    "[{surface_name} @ {}] {widget_ctx}: {err}",
+                    locale.as_code()
+                ));
+            }
+        }
+        pairs.len()
+    }
+
+    fn populate_model_fixtures_for_locale(model: &mut ShellModel, locale: UiLocale) {
+        model.snapshot.locale = locale;
+        model.user_state.language.ui_language = locale.as_code().to_string();
+        model.desktop_apps = vec![DesktopAppEntry {
+            desktop_id: "Alacritty.desktop".to_string(),
+            desktop_path: PathBuf::from("/usr/share/applications/Alacritty.desktop"),
+            name_en: "Alacritty Terminal".to_string(),
+            name_zh: Some("Alacritty 终端".to_string()),
+            generic_name: None,
+            comment_en: Some("GPU-accelerated Wayland terminal".to_string()),
+            comment_zh: Some("GPU 加速 Wayland 终端".to_string()),
+            icon: Some("utilities-terminal-symbolic".to_string()),
+            exec_raw: "/usr/bin/alacritty".to_string(),
+            exec_argv: vec!["/usr/bin/alacritty".to_string()],
+            working_dir: None,
+            terminal: false,
+            categories: vec!["System".to_string(), "TerminalEmulator".to_string()],
+            keywords: vec!["terminal".to_string()],
+            startup_wm_class: Some("Alacritty".to_string()),
+            prefers_dgpu: false,
+        }];
+
+        let _ = model.store.clear_unpinned_clipboard();
+        let _ = model
+            .store
+            .record_clipboard("text/plain;charset=utf-8", b"#39C5BB", 1_700_000_000_000);
+
+        model.niri.connected = true;
+        model.niri.workspaces = vec![
+            NiriWorkspace {
+                id: 1,
+                idx: 1,
+                name: None,
+                output: Some("DP-6".to_string()),
+                is_urgent: false,
+                is_active: true,
+                is_focused: true,
+                active_window_id: Some(101),
+            },
+            NiriWorkspace {
+                id: 2,
+                idx: 2,
+                name: None,
+                output: Some("DP-6".to_string()),
+                is_urgent: false,
+                is_active: false,
+                is_focused: false,
+                active_window_id: None,
+            },
+        ];
+        model.niri.windows.clear();
+        model.niri.windows.insert(
+            101,
+            NiriWindow {
+                id: 101,
+                title: Some(
+                    tr(locale, "Alacritty 终端", "Alacritty Terminal").to_string(),
+                ),
+                app_id: Some("Alacritty".to_string()),
+                pid: Some(4242),
+                workspace_id: Some(1),
+                is_focused: true,
+                is_floating: false,
+                is_urgent: false,
+                layout: NiriWindowLayout {
+                    pos_in_scrolling_layout: Some([1, 1]),
+                    tile_size: [1440.0, 900.0],
+                    window_size: [1440, 900],
+                    tile_pos_in_workspace_view: Some([0.0, 0.0]),
+                    window_offset_in_tile: [0.0, 0.0],
+                },
+                focus_timestamp: None,
+            },
+        );
+        model.snapshot.running_window_count = 1;
+
+        model.tray_items = vec![SniItemSnapshot {
+            registered_id: ":1.88/StatusNotifierItem".to_string(),
+            bus_name: ":1.88".to_string(),
+            object_path: "/StatusNotifierItem".to_string(),
+            interface_name: "org.kde.StatusNotifierItem".to_string(),
+            id: "Fcitx5".to_string(),
+            title: tr(locale, "Fcitx5 输入法", "Fcitx5 Input Method").to_string(),
+            category: SniItemCategory::ApplicationStatus,
+            status: SniItemStatus::Active,
+            icon_name: String::new(),
+            icon_theme_path: None,
+            icon_pixmap: Some(SniIconPixmap {
+                width: 16,
+                height: 16,
+                rgba8: vec![0x7f; 16 * 16 * 4],
+                cairo_bgra8_premultiplied: vec![0x7f; 16 * 16 * 4],
+            }),
+            overlay_icon_name: None,
+            attention_icon_name: None,
+            tooltip: Some(SniToolTip {
+                icon_name: String::new(),
+                title: tr(locale, "Fcitx5 输入法", "Fcitx5 Input Method").to_string(),
+                description: tr(locale, "Wayland 输入法就绪", "Wayland IME Ready").to_string(),
+            }),
+            menu_path: Some("/MenuBar".to_string()),
+            item_is_menu: false,
+        }];
+        model.snapshot.tray_item_count = 1;
+
+        model.audio.sinks = vec![SinkInfo {
+            index: 1,
+            name: "alsa_output.pci".to_string(),
+            description: tr(locale, "PipeWire 主声卡", "PipeWire Primary Output").to_string(),
+            volume_percent: 68,
+            muted: false,
+            is_default: true,
+            icon_name: None,
+            active_port: None,
+            state: "RUNNING".to_string(),
+        }];
+        model.network_status = Some(NetworkStatus {
+            nm_state: 70,
+            connected: true,
+            connectivity: 4,
+            primary_connection_type: "802-11-wireless".to_string(),
+            wifi_enabled: true,
+            wifi_hardware_enabled: true,
+            active_ssid: Some("Selandia".to_string()),
+            vpn_active: false,
+            active_vpn_names: Vec::new(),
+        });
+        model.wifi_aps = vec![WifiAccessPoint {
+            ap_path: "/org/freedesktop/NetworkManager/AccessPoint/1".to_string(),
+            device_path: "/org/freedesktop/NetworkManager/Devices/2".to_string(),
+            ssid: "Selandia".to_string(),
+            signal_percent: 92,
+            security: WifiSecurity::Wpa3,
+            frequency_mhz: 5180,
+            active: true,
+        }];
+        model.bluetooth.adapter = Some(BluetoothAdapterInfo {
+            object_path: "/org/bluez/hci0".to_string(),
+            address: "11:22:33:44:55:66".to_string(),
+            alias: "Selandia".to_string(),
+            powered: true,
+            discovering: false,
+        });
+        model.bluetooth.devices = vec![BluetoothDeviceInfo {
+            object_path: "/org/bluez/hci0/dev_AA".to_string(),
+            address: "AA:BB:CC:DD:EE:FF".to_string(),
+            name: tr(locale, "PipeWire 蓝牙耳机", "PipeWire Bluetooth Headset").to_string(),
+            icon: "audio-headphones-symbolic".to_string(),
+            paired: true,
+            trusted: true,
+            connected: true,
+            battery_percent: Some(88),
+        }];
+        model.mpris = Some(MprisTrackInfo {
+            bus_name: "org.mpris.MediaPlayer2.mpv".to_string(),
+            player_identity: "mpv".to_string(),
+            status: MprisPlaybackStatus::Playing,
+            title: tr(locale, "夜序空间原声", "Spatial Nocturne").to_string(),
+            artist: "Selandia".to_string(),
+            album: String::new(),
+            art_url: None,
+            length_us: Some(180_000_000),
+            position_us: 42_000_000,
+        });
+        model.telemetry = Some(SystemTelemetrySnapshot {
+            cpu: CpuTelemetry {
+                usage_percent: 14.0,
+                per_core_percent: vec![14.0; 4],
+                cur_freq_mhz: 3800,
+                min_freq_mhz: 800,
+                max_freq_mhz: 5400,
+                scaling_driver: "intel_pstate".to_string(),
+                scaling_governor: "powersave".to_string(),
+                epp: Some("balance_performance".to_string()),
+                available_epp: vec!["balance_performance".to_string()],
+                package_temp_c: Some(46.0),
+            },
+            memory: MemoryTelemetry {
+                total_bytes: 32 * 1024 * 1024 * 1024,
+                available_bytes: 22 * 1024 * 1024 * 1024,
+                used_bytes: 10 * 1024 * 1024 * 1024,
+                usage_percent: 31.2,
+                swap_total_bytes: 8 * 1024 * 1024 * 1024,
+                swap_free_bytes: 8 * 1024 * 1024 * 1024,
+                swap_used_bytes: 0,
+                swap_usage_percent: 0.0,
+            },
+            disks: Vec::new(),
+            nvme_temps: Vec::new(),
+            gpus: vec![GpuTelemetry {
+                info: GpuDeviceInfo {
+                    card_name: "card1".to_string(),
+                    sysfs_card_path: PathBuf::from("/sys/class/drm/card1"),
+                    sysfs_device_path: PathBuf::from("/sys/class/drm/card1/device"),
+                    render_node: Some(PathBuf::from("/dev/dri/renderD128")),
+                    pci_bdf: "0000:03:00.0".to_string(),
+                    vendor_id: "0x8086".to_string(),
+                    device_id: "0xe20b".to_string(),
+                    driver: "xe".to_string(),
+                    model_name: "Intel Arc B580".to_string(),
+                    has_connected_display: true,
+                },
+                runtime_suspended: false,
+                busy_percent: 22.0,
+                engines: GpuEngineUtilization {
+                    render_3d_percent: 22.0,
+                    video_decode_percent: 0.0,
+                    video_enhance_percent: 0.0,
+                    copy_percent: 0.0,
+                    compute_percent: 0.0,
+                },
+                vram_total_bytes: 12 * 1024 * 1024 * 1024,
+                vram_used_bytes: 2 * 1024 * 1024 * 1024,
+                sysmem_used_bytes: 0,
+                act_freq_mhz: 2400,
+                cur_freq_mhz: 2400,
+                max_freq_mhz: 2850,
+                power_profile: None,
+                power_watts: Some(38.0),
+                power_cap_watts: Some(190.0),
+                pkg_temp_c: Some(48.0),
+                vram_temp_c: Some(50.0),
+                fan_rpm: Some(0),
+            }],
+        });
+
+        model.snapshot.perf_mode = PerfMode::Gaming;
+        model.snapshot.idle_inhibited = true;
+        model.snapshot.recording_active = true;
+        model.recording_elapsed_ms = 65_000;
+        model.omni_data_gen = model.omni_data_gen.wrapping_add(1);
+    }
+
+    #[test]
+    fn every_surface_widget_tree_obeys_strict_single_language_copy_in_zh_and_en() {
+        crate::run_on_gtk_test_thread(|| {
+            if gtk4::init().is_err() {
+                return;
+            }
+
+            let app = gtk4::Application::builder()
+                .application_id("com.selandianyx.Shell.CopyAudit")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>)
+                .expect("register offscreen GTK4 test app");
+
+            let store = StateStore::open_in_memory().unwrap();
+            let mut model = ShellModel::new(true, store, UserDesktopState::default());
+            populate_model_fixtures_for_locale(&mut model, UiLocale::ZhCn);
+
+            let (ui_tx, _ui_rx) = mpsc::unbounded_channel::<UiEvent>();
+
+            let wallpaper = WallpaperSurface::new(&app, &model);
+            let mut rail = NyxRailSurface::new(&app, &model, ui_tx.clone());
+            let quick_deck = QuickDeckSurface::new(&app, &model, ui_tx.clone());
+            let omniray = OmniRaySurface::new(&app, &model, ui_tx.clone());
+            let notif_drawer = NotificationDrawerSurface::new(&app, &model, ui_tx.clone());
+            let ai_drawer = AiDrawerSurface::new(&app, &model, ui_tx.clone());
+            let toast = ToastOverlaySurface::new(&app, model.locale(), ui_tx.clone());
+            let osd = MicroOsdSurface::new(&app, true, model.locale());
+            let power = PowerOverlaySurface::new(&app, &model, ui_tx.clone());
+            let polkit = PolkitDialogSurface::new(&app, &model, ui_tx);
+
+            let mut violations = Vec::new();
+            let mut audited_strings = 0usize;
+
+            // Walk all 10 surfaces across BOTH `ZhCn` -> `EnUs` -> `ZhCn` live switches!
+            for locale in [UiLocale::ZhCn, UiLocale::EnUs, UiLocale::ZhCn] {
+                populate_model_fixtures_for_locale(&mut model, locale);
+
+                wallpaper.set_locale(locale);
+                audited_strings += assert_surface_single_language(
+                    "Wallpaper",
+                    locale,
+                    &wallpaper.window,
+                    &mut violations,
+                );
+
+                // Audit NyxRail in BOTH vertical (`Left`) and horizontal (`Top`) layouts!
+                for edge in [DockEdge::Left, DockEdge::Top] {
+                    model.snapshot.rail_edge = edge;
+                    rail.apply_geometry_and_edge(&model, false);
+                    rail.sync_from_model(&model);
+                    audited_strings += assert_surface_single_language(
+                        "NyxRail",
+                        locale,
+                        &rail.window,
+                        &mut violations,
+                    );
+                }
+
+                quick_deck.sync_from_model(&model);
+                audited_strings += assert_surface_single_language(
+                    "QuickDeck",
+                    locale,
+                    &quick_deck.window,
+                    &mut violations,
+                );
+
+                // Audit Omni-Ray across all 4 modes + math & hex-color expressions
+                for omni_mode in OmniMode::ALL {
+                    omniray.set_mode_and_reset_query(omni_mode, true);
+                    match omni_mode {
+                        OmniMode::Calc => {
+                            for expr in ["3840/1.25", "#39C5BB"] {
+                                omniray.set_query(expr, &model);
+                                audited_strings += assert_surface_single_language(
+                                    "OmniRay(Calc)",
+                                    locale,
+                                    &omniray.window,
+                                    &mut violations,
+                                );
+                            }
+                        }
+                        _ => {
+                            omniray.refresh_results(&model);
+                            audited_strings += assert_surface_single_language(
+                                &format!("OmniRay({omni_mode:?})"),
+                                locale,
+                                &omniray.window,
+                                &mut violations,
+                            );
+                        }
+                    }
+                }
+
+                // Audit Notification Drawer in BOTH empty state AND populated card state + DND
+                let _ = model.store.clear_notifications();
+                model.snapshot.unread_notifications = 0;
+                model.snapshot.dnd_enabled = false;
+                notif_drawer.sync_from_model(&model);
+                audited_strings += assert_surface_single_language(
+                    "NotificationDrawer(empty)",
+                    locale,
+                    &notif_drawer.window,
+                    &mut violations,
+                );
+
+                let _ = model.store.insert_notification(&NewNotification {
+                    external_id: Some(7),
+                    app_name: "Selandia".to_string(),
+                    app_icon: "dialog-information-symbolic".to_string(),
+                    summary: tr(locale, "系统更新检查完成", "System update check finished")
+                        .to_string(),
+                    body: tr(
+                        locale,
+                        "Niri 与 PipeWire 状态正常",
+                        "Niri and PipeWire services are healthy",
+                    )
+                    .to_string(),
+                    category: "system".to_string(),
+                    urgency: 2,
+                    actions: vec![(
+                        "default".to_string(),
+                        tr(locale, "查看详情", "View Details").to_string(),
+                    )],
+                    timestamp_ms: 1_700_000_000_000,
+                    read: false,
+                });
+                model.snapshot.unread_notifications = 1;
+                model.snapshot.dnd_enabled = true;
+                notif_drawer.sync_from_model(&model);
+                audited_strings += assert_surface_single_language(
+                    "NotificationDrawer(cards+dnd)",
+                    locale,
+                    &notif_drawer.window,
+                    &mut violations,
+                );
+
+                // Audit AI Drawer in BOTH empty welcome state AND multi-turn code-block conversation + expanded config
+                if let Some(prev_cid) = ai_drawer.active_conversation_id() {
+                    let _ = AiSessionManager::new(&model.store).delete_conversation(&prev_cid);
+                }
+                ai_drawer.set_active_conversation_id(None);
+                ai_drawer.set_config_expanded(true);
+                ai_drawer.sync_from_model(&model);
+                audited_strings += assert_surface_single_language(
+                    "AiDrawer(empty+config)",
+                    locale,
+                    &ai_drawer.window,
+                    &mut violations,
+                );
+
+                let profile = model
+                    .ai_workspace
+                    .active_profile_entry()
+                    .cloned()
+                    .unwrap();
+                let mgr = AiSessionManager::new(&model.store);
+                let conv = mgr
+                    .create_conversation(&profile, tr(locale, "新对话", "New Chat"))
+                    .unwrap();
+                let _ = mgr.record_user_prompt(
+                    &conv.id,
+                    tr(
+                        locale,
+                        "如何查看 Niri 配置文件 config.kdl？",
+                        "How do I inspect Niri config.kdl?",
+                    ),
+                );
+                let _ = mgr.record_assistant_reply(
+                    &conv.id,
+                    tr(
+                        locale,
+                        "可读取 Niri 配置文件 config.kdl：\n```\n/etc/os-release\n```",
+                        "Inspect Niri config.kdl here:\n```\n/etc/os-release\n```",
+                    ),
+                );
+                ai_drawer.set_active_conversation_id(Some(conv.id.clone()));
+                ai_drawer.sync_from_model(&model);
+                audited_strings += assert_surface_single_language(
+                    "AiDrawer(messages+code)",
+                    locale,
+                    &ai_drawer.window,
+                    &mut violations,
+                );
+                let _ = mgr.delete_conversation(&conv.id);
+
+                // Audit Toast Overlay with active notification banner
+                toast.set_locale(locale);
+                toast.load_items_offscreen(vec![ToastItem {
+                    db_id: 1,
+                    external_id: 1,
+                    app_name: "Selandia".to_string(),
+                    summary: tr(locale, "蓝牙耳机已连接", "Bluetooth headset connected")
+                        .to_string(),
+                    body: tr(locale, "PipeWire 音频通道已就绪", "PipeWire audio channel ready")
+                        .to_string(),
+                    urgency: 1,
+                    actions: vec![(
+                        "default".to_string(),
+                        tr(locale, "打开", "Open").to_string(),
+                    )],
+                    remaining_ms: 4000,
+                    sticky_critical: false,
+                }]);
+                audited_strings += assert_surface_single_language(
+                    "ToastOverlay",
+                    locale,
+                    &toast.window,
+                    &mut violations,
+                );
+
+                // Audit Micro-OSD across all 9 OsdPayload variants (keeping window hidden offscreen)
+                osd.set_locale(locale);
+                for payload in [
+                    OsdPayload::Volume {
+                        percent: 72,
+                        muted: false,
+                        device_label: None,
+                    },
+                    OsdPayload::Volume {
+                        percent: 72,
+                        muted: true,
+                        device_label: None,
+                    },
+                    OsdPayload::MicMute { muted: true },
+                    OsdPayload::MicMute { muted: false },
+                    OsdPayload::Brightness {
+                        percent: 85,
+                        output_name: None,
+                    },
+                    OsdPayload::PerformanceMode {
+                        mode: PerfMode::Gaming,
+                        auto_enabled: true,
+                    },
+                    OsdPayload::IdleInhibit { active: true },
+                    OsdPayload::DoNotDisturb { enabled: true },
+                    OsdPayload::WallpaperChanged {
+                        path: "/usr/share/backgrounds/selandia.png".to_string(),
+                    },
+                    OsdPayload::MediaPlayback {
+                        title: tr(locale, "夜序原声", "Nocturne").to_string(),
+                        artist: "Selandia".to_string(),
+                        playing: true,
+                    },
+                    OsdPayload::Custom {
+                        icon: "color-swatch:#39C5BB".to_string(),
+                        label: "#39C5BB".to_string(),
+                        progress: Some(0.5),
+                    },
+                ] {
+                    osd.show_payload(&payload);
+                    osd.window.set_visible(false);
+                    audited_strings += assert_surface_single_language(
+                        "MicroOsd",
+                        locale,
+                        &osd.window,
+                        &mut violations,
+                    );
+                }
+
+                // Audit Power Overlay in BOTH default state AND 2-step confirmation state
+                power.set_locale(locale);
+                power.reset_state();
+                audited_strings += assert_surface_single_language(
+                    "PowerOverlay(normal)",
+                    locale,
+                    &power.window,
+                    &mut violations,
+                );
+                power.set_confirming_action(Some(PowerActionKind::PowerOff));
+                audited_strings += assert_surface_single_language(
+                    "PowerOverlay(confirming)",
+                    locale,
+                    &power.window,
+                    &mut violations,
+                );
+
+                // Audit Polkit Dialog
+                polkit.set_locale(locale);
+                audited_strings += assert_surface_single_language(
+                    "PolkitDialog",
+                    locale,
+                    &polkit.window,
+                    &mut violations,
+                );
+            }
+
+            assert!(
+                audited_strings >= 500,
+                "expected to walk >=500 widget copy strings, walked {audited_strings}"
+            );
+            assert!(
+                violations.is_empty(),
+                "found {} single-language UI copy violation(s):\n{}",
+                violations.len(),
+                violations.join("\n")
+            );
+        });
+    }
+
+    #[test]
+    fn four_way_dock_edge_reflow_studio_mod_i_and_notification_rules_are_exact() {
+        crate::run_on_gtk_test_thread(|| {
+            if gtk4::init().is_err() {
+                return;
+            }
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _enter = rt.enter();
+
+            let app = gtk4::Application::builder()
+                .application_id("com.selandianyx.Shell.UnitLifecycle")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+
+            let store = StateStore::open_in_memory().unwrap();
+            let mut model = ShellModel::new(true, store, UserDesktopState::default());
+            model.snapshot.rail_visible = false;
+
+            let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
+            let (notif_sig_tx, _notif_sig_rx) = mpsc::unbounded_channel();
+            let backend = BackendHandle {
+                cmd_tx,
+                notif_sig_tx,
+                brightness: BrightnessController::spawn_with_backend(
+                    BrightnessBackend::Unavailable,
+                    Duration::ZERO,
+                ),
+            };
+            let (ui_tx, _ui_rx) = mpsc::unbounded_channel::<UiEvent>();
+            let (event_tx, _) = broadcast::channel::<DaemonEvent>(64);
+
+            let coord = ShellCoordinator::build(&app, model, backend, ui_tx, event_tx);
+            coord.borrow().wallpaper.window.set_visible(false);
+
+            // 1. Verify 4-way DockEdge instant orientation & clock layout flip
+            for (edge, expect_horiz) in [
+                (DockEdge::Left, false),
+                (DockEdge::Top, true),
+                (DockEdge::Right, false),
+                (DockEdge::Bottom, true),
+            ] {
+                handle_ui_event(&coord, UiEvent::SetDockEdge(edge));
+                let guard = coord.borrow();
+                assert_eq!(guard.model.snapshot.rail_edge, edge);
+                assert!(guard.rail.has_edge_class(edge));
+                assert_eq!(
+                    guard.rail.root_orientation(),
+                    if expect_horiz {
+                        gtk4::Orientation::Horizontal
+                    } else {
+                        gtk4::Orientation::Vertical
+                    }
+                );
+                assert_eq!(guard.rail.is_inline_clock_visible(), expect_horiz);
+            }
+
+            // 2. Verify non-ephemeral `Mod+I` Studio single-press open/focus/tab-switch/close + exit reaper!
+            {
+                let mut guard = coord.borrow_mut();
+                guard.model.ephemeral = false;
+                guard.model.niri.connected = true;
+                guard.model.niri.windows.clear();
+            }
+            while cmd_rx.try_recv().is_ok() {}
+
+            // Press 1 when absent on Niri -> ALWAYS opens immediately!
+            let vis1 = ShellCoordinator::set_surface_visibility(
+                &coord,
+                &ShellSurface::Studio(None),
+                SurfaceAction::Toggle,
+                true,
+            );
+            assert!(vis1);
+            assert!(matches!(
+                cmd_rx.try_recv(),
+                Ok(BackendCommand::OpenStudio(None))
+            ));
+
+            // Studio closes via `X` / `Esc` -> `StudioProcessExited` clears stale open flag immediately!
+            handle_ui_event(&coord, UiEvent::StudioProcessExited { pid: Some(9001) });
+            assert!(
+                !coord
+                    .borrow()
+                    .open_interactive
+                    .contains("selandia-studio")
+            );
+
+            // Next single press of `Mod+I` opens Studio on the 1st press!
+            let vis2 = ShellCoordinator::set_surface_visibility(
+                &coord,
+                &ShellSurface::Studio(None),
+                SurfaceAction::Toggle,
+                true,
+            );
+            assert!(vis2);
+            assert!(matches!(
+                cmd_rx.try_recv(),
+                Ok(BackendCommand::OpenStudio(None))
+            ));
+
+            // Simulate Studio window present on Niri but UNFOCUSED -> `Mod+I` focuses it!
+            coord.borrow_mut().model.niri.windows.insert(
+                555,
+                NiriWindow {
+                    id: 555,
+                    title: Some("Selandia Studio".to_string()),
+                    app_id: Some(STUDIO_APP_ID.to_string()),
+                    pid: Some(9002),
+                    workspace_id: Some(1),
+                    is_focused: false,
+                    is_floating: false,
+                    is_urgent: false,
+                    layout: NiriWindowLayout::default(),
+                    focus_timestamp: None,
+                },
+            );
+            let vis3 = ShellCoordinator::set_surface_visibility(
+                &coord,
+                &ShellSurface::Studio(None),
+                SurfaceAction::Toggle,
+                true,
+            );
+            assert!(vis3);
+            assert!(matches!(
+                cmd_rx.try_recv(),
+                Ok(BackendCommand::FocusWindow(555))
+            ));
+
+            // Simulate Studio window FOCUSED -> `Studio(Some(tab))` switches tab & keeps open,
+            // while `Studio(None)` closes cleanly!
+            coord
+                .borrow_mut()
+                .model
+                .niri
+                .windows
+                .get_mut(&555)
+                .unwrap()
+                .is_focused = true;
+            let vis4 = ShellCoordinator::set_surface_visibility(
+                &coord,
+                &ShellSurface::Studio(Some(StudioTab::NetworkBluetooth)),
+                SurfaceAction::Toggle,
+                true,
+            );
+            assert!(vis4);
+            assert!(matches!(
+                cmd_rx.try_recv(),
+                Ok(BackendCommand::OpenStudio(Some(StudioTab::NetworkBluetooth)))
+            ));
+            assert!(matches!(
+                cmd_rx.try_recv(),
+                Ok(BackendCommand::FocusWindow(555))
+            ));
+
+            let vis5 = ShellCoordinator::set_surface_visibility(
+                &coord,
+                &ShellSurface::Studio(None),
+                SurfaceAction::Toggle,
+                true,
+            );
+            assert!(!vis5);
+            assert!(matches!(
+                cmd_rx.try_recv(),
+                Ok(BackendCommand::CloseWindow(555))
+            ));
+            assert!(matches!(cmd_rx.try_recv(), Ok(BackendCommand::CloseStudio)));
+
+            // Restore ephemeral flag before testing NotificationRuleEngine
+            {
+                let mut guard = coord.borrow_mut();
+                guard.model.ephemeral = true;
+                guard.model.notif_rules = NotificationRuleEngine::new(vec![
+                    NotificationRule {
+                        id: "ignore-spam".to_string(),
+                        name: "Ignore spam".to_string(),
+                        enabled: true,
+                        app_name_regex: Some("^SpamApp$".to_string()),
+                        summary_regex: None,
+                        body_regex: None,
+                        category_regex: None,
+                        desktop_entry_regex: None,
+                        urgency_regex: None,
+                        action: NotificationRuleAction::IgnoreCompletely,
+                    },
+                    NotificationRule {
+                        id: "mute-chat".to_string(),
+                        name: "Mute chat".to_string(),
+                        enabled: true,
+                        app_name_regex: Some("^QuietChat$".to_string()),
+                        summary_regex: None,
+                        body_regex: None,
+                        category_regex: None,
+                        desktop_entry_regex: None,
+                        urgency_regex: None,
+                        action: NotificationRuleAction::MuteToDrawer,
+                    },
+                    NotificationRule {
+                        id: "force-crit".to_string(),
+                        name: "Force critical".to_string(),
+                        enabled: true,
+                        app_name_regex: Some("^UrgentBot$".to_string()),
+                        summary_regex: None,
+                        body_regex: None,
+                        category_regex: None,
+                        desktop_entry_regex: None,
+                        urgency_regex: None,
+                        action: NotificationRuleAction::OverrideUrgency(2),
+                    },
+                ]);
+                let _ = guard.model.store.clear_notifications();
+                guard.model.snapshot.unread_notifications = 0;
+                guard.toast.clear_all();
+                guard.toast.window.set_visible(false);
+
+                // Ignored notification is neither archived nor shown as Toast
+                guard.ingest_notification(
+                    IncomingDbusNotification {
+                        app_name: "SpamApp".to_string(),
+                        replaces_id: 0,
+                        sync_tag: None,
+                        app_icon: String::new(),
+                        summary: "Ignored".to_string(),
+                        body: String::new(),
+                        category: String::new(),
+                        desktop_entry: String::new(),
+                        urgency: 1,
+                        actions: Vec::new(),
+                        expire_timeout_ms: 2000,
+                    },
+                    101,
+                    true,
+                );
+                assert_eq!(guard.model.snapshot.unread_notifications, 0);
+                assert!(!guard.toast.is_active());
+
+                // MutePopup notification archives to drawer (unread == 1) without popping Toast!
+                guard.ingest_notification(
+                    IncomingDbusNotification {
+                        app_name: "QuietChat".to_string(),
+                        replaces_id: 0,
+                        sync_tag: None,
+                        app_icon: String::new(),
+                        summary: "Archived silently".to_string(),
+                        body: String::new(),
+                        category: String::new(),
+                        desktop_entry: String::new(),
+                        urgency: 1,
+                        actions: Vec::new(),
+                        expire_timeout_ms: 2000,
+                    },
+                    102,
+                    true,
+                );
+                assert_eq!(guard.model.snapshot.unread_notifications, 1);
+                assert!(!guard.toast.is_active());
+
+                // OverrideUrgency(2) upgrades urgency from 0 -> 2 in SQLite store!
+                guard.ingest_notification(
+                    IncomingDbusNotification {
+                        app_name: "UrgentBot".to_string(),
+                        replaces_id: 0,
+                        sync_tag: None,
+                        app_icon: String::new(),
+                        summary: "Upgraded alert".to_string(),
+                        body: String::new(),
+                        category: String::new(),
+                        desktop_entry: String::new(),
+                        urgency: 0,
+                        actions: Vec::new(),
+                        expire_timeout_ms: 2000,
+                    },
+                    103,
+                    false,
+                );
+                let latest = guard.model.store.list_notifications(1, false).unwrap();
+                assert_eq!(latest[0].urgency, 2);
+            }
+        });
+    }
 }

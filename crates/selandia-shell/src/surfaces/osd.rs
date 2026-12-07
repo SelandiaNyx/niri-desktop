@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use selandia_design::Rgb;
-use selandia_ipc::{OsdPayload, PerfMode};
+use selandia_design::{Rgb, tr};
+use selandia_ipc::{OsdPayload, UiLocale};
 
 use crate::surfaces::init_layer_window;
 use crate::wayland_bridge::{apply_empty_input_region, install_click_through_guard};
@@ -28,6 +28,7 @@ pub struct MicroOsdSurface {
     title_label: gtk4::Label,
     level_bar: gtk4::LevelBar,
     value_label: gtk4::Label,
+    locale: Cell<UiLocale>,
     timeout_ms: u64,
     active: Rc<Cell<bool>>,
     unmap_seq: Rc<Cell<u64>>,
@@ -35,9 +36,9 @@ pub struct MicroOsdSurface {
 }
 
 impl MicroOsdSurface {
-    pub fn new(app: &gtk4::Application, ephemeral: bool) -> Self {
+    pub fn new(app: &gtk4::Application, ephemeral: bool, locale: UiLocale) -> Self {
         let window = gtk4::ApplicationWindow::new(app);
-        window.set_title(Some("Selandia Micro-OSD"));
+        window.set_title(Some(tr(loc_or_def(locale), "Selandia OSD 提示", "Selandia Micro-OSD")));
         init_layer_window(&window, "selandia-osd", Layer::Overlay, KeyboardMode::None);
         install_click_through_guard(&window);
 
@@ -88,7 +89,7 @@ impl MicroOsdSurface {
         mid_col.set_hexpand(true);
         mid_col.set_valign(gtk4::Align::Center);
 
-        let title_label = gtk4::Label::new(Some("音量"));
+        let title_label = gtk4::Label::new(Some(tr(locale, "音频输出", "Audio Output")));
         title_label.add_css_class("nyx-caption");
         title_label.set_halign(gtk4::Align::Start);
         title_label.set_ellipsize(pango::EllipsizeMode::End);
@@ -120,6 +121,7 @@ impl MicroOsdSurface {
             title_label,
             level_bar,
             value_label,
+            locale: Cell::new(locale),
             timeout_ms: if ephemeral {
                 OSD_EPHEMERAL_TIMEOUT_MS
             } else {
@@ -128,6 +130,16 @@ impl MicroOsdSurface {
             active: Rc::new(Cell::new(false)),
             unmap_seq: Rc::new(Cell::new(0)),
             hide_timer: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    pub fn set_locale(&self, loc: UiLocale) {
+        self.locale.set(loc);
+        self.window
+            .set_title(Some(tr(loc, "Selandia OSD 提示", "Selandia Micro-OSD")));
+        if !self.is_active() {
+            self.title_label
+                .set_text(tr(loc, "音频输出", "Audio Output"));
         }
     }
 
@@ -146,9 +158,9 @@ impl MicroOsdSurface {
         );
     }
 
-    /// Show or update the click-through Micro-OSD pill without touching keyboard/pointer focus,
-    /// resetting the `1400ms` auto-hide countdown.
+    /// Show or update the click-through Micro-OSD pill without touching keyboard/pointer focus.
     pub fn show_payload(&self, payload: &OsdPayload) {
+        let loc = self.locale.get();
         self.swatch_dot.set_visible(false);
         self.icon_image.set_visible(true);
 
@@ -168,14 +180,20 @@ impl MicroOsdSurface {
                     "audio-volume-high-symbolic"
                 };
                 self.icon_image.set_icon_name(Some(icon));
-                self.title_label
-                    .set_text(device_label.as_deref().unwrap_or("音频输出"));
+                self.title_label.set_text(
+                    device_label
+                        .as_deref()
+                        .unwrap_or(tr(loc, "音频输出", "Audio Output")),
+                );
                 self.level_bar.set_visible(true);
                 let max_v = if *percent > 100 { 150.0 } else { 100.0 };
-                self.level_bar
-                    .set_value(if *muted { 0.0 } else { (f64::from(*percent) / max_v).clamp(0.0, 1.0) });
+                self.level_bar.set_value(if *muted {
+                    0.0
+                } else {
+                    (f64::from(*percent) / max_v).clamp(0.0, 1.0)
+                });
                 self.value_label.set_text(&if *muted {
-                    "静音".to_string()
+                    tr(loc, "静音", "Muted").to_string()
                 } else {
                     format!("{percent}%")
                 });
@@ -186,10 +204,14 @@ impl MicroOsdSurface {
                 } else {
                     "microphone-sensitivity-high-symbolic"
                 }));
-                self.title_label.set_text("麦克风输入");
+                self.title_label
+                    .set_text(tr(loc, "麦克风输入", "Microphone"));
                 self.level_bar.set_visible(false);
-                self.value_label
-                    .set_text(if *muted { "已静音" } else { "已开启" });
+                self.value_label.set_text(if *muted {
+                    tr(loc, "已静音", "Muted")
+                } else {
+                    tr(loc, "已开启", "Live")
+                });
             }
             OsdPayload::Brightness {
                 percent,
@@ -197,8 +219,11 @@ impl MicroOsdSurface {
             } => {
                 self.icon_image
                     .set_icon_name(Some("display-brightness-symbolic"));
-                self.title_label
-                    .set_text(output_name.as_deref().unwrap_or("屏幕亮度"));
+                self.title_label.set_text(
+                    output_name
+                        .as_deref()
+                        .unwrap_or(tr(loc, "屏幕亮度", "Brightness")),
+                );
                 self.level_bar.set_visible(true);
                 self.level_bar
                     .set_value((f64::from(*percent) / 100.0).clamp(0.0, 1.0));
@@ -207,27 +232,25 @@ impl MicroOsdSurface {
             OsdPayload::PerformanceMode { mode, auto_enabled } => {
                 self.icon_image
                     .set_icon_name(Some("power-profile-performance-symbolic"));
-                let name_zh = match mode {
-                    PerfMode::Eco => "节能 Eco",
-                    PerfMode::Balanced => "平衡 Balanced",
-                    PerfMode::Performance => "性能 Perf",
-                    PerfMode::Gaming => "电竞 Gaming",
-                };
                 self.title_label.set_text(if *auto_enabled {
-                    "性能调度 (AUTO)"
+                    tr(loc, "性能调度（自动）", "Performance (Auto)")
                 } else {
-                    "性能调度"
+                    tr(loc, "性能调度", "Performance")
                 });
                 self.level_bar.set_visible(false);
-                self.value_label.set_text(name_zh);
+                self.value_label.set_text(mode.label(loc));
             }
             OsdPayload::IdleInhibit { active } => {
                 self.icon_image
                     .set_icon_name(Some("weather-clear-symbolic"));
-                self.title_label.set_text("常亮抑制 Stay-Awake");
+                self.title_label
+                    .set_text(tr(loc, "常亮防休眠", "Stay Awake"));
                 self.level_bar.set_visible(false);
-                self.value_label
-                    .set_text(if *active { "已启用" } else { "已关闭" });
+                self.value_label.set_text(if *active {
+                    tr(loc, "已启用", "Enabled")
+                } else {
+                    tr(loc, "已关闭", "Disabled")
+                });
             }
             OsdPayload::DoNotDisturb { enabled } => {
                 self.icon_image.set_icon_name(Some(if *enabled {
@@ -235,21 +258,34 @@ impl MicroOsdSurface {
                 } else {
                     "preferences-system-notifications-symbolic"
                 }));
-                self.title_label.set_text("勿扰模式 Focus");
+                self.title_label
+                    .set_text(tr(loc, "勿扰模式", "Do Not Disturb"));
                 self.level_bar.set_visible(false);
-                self.value_label
-                    .set_text(if *enabled { "已静默" } else { "已恢复" });
+                self.value_label.set_text(if *enabled {
+                    tr(loc, "已开启", "Enabled")
+                } else {
+                    tr(loc, "已关闭", "Disabled")
+                });
             }
             OsdPayload::WallpaperChanged { path } => {
                 self.icon_image
                     .set_icon_name(Some("preferences-desktop-wallpaper-symbolic"));
-                let fname = Path::new(path)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(path.as_str());
-                self.title_label.set_text(fname);
+                let disp = if loc.is_zh() {
+                    if path.starts_with('/') || path.starts_with("~/") {
+                        path.as_str()
+                    } else {
+                        "桌面壁纸"
+                    }
+                } else {
+                    Path::new(path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(path.as_str())
+                };
+                self.title_label.set_text(disp);
                 self.level_bar.set_visible(false);
-                self.value_label.set_text("壁纸切换");
+                self.value_label
+                    .set_text(tr(loc, "壁纸已切换", "Wallpaper"));
             }
             OsdPayload::MediaPlayback {
                 title,
@@ -267,8 +303,11 @@ impl MicroOsdSurface {
                     artist
                 });
                 self.level_bar.set_visible(false);
-                self.value_label
-                    .set_text(if *playing { "播放" } else { "暂停" });
+                self.value_label.set_text(if *playing {
+                    tr(loc, "播放", "Playing")
+                } else {
+                    tr(loc, "暂停", "Paused")
+                });
             }
             OsdPayload::Custom {
                 icon,
@@ -312,7 +351,6 @@ impl MicroOsdSurface {
         if !self.window.is_visible() {
             self.window.set_visible(true);
         }
-        // Re-assert empty `0×0` Cairo input region on every show so clicks always pass through!
         apply_empty_input_region(&self.window);
 
         if let Some(prev) = self.hide_timer.borrow_mut().take() {
@@ -334,6 +372,10 @@ impl MicroOsdSurface {
         });
         *self.hide_timer.borrow_mut() = Some(src);
     }
+}
+
+const fn loc_or_def(loc: UiLocale) -> UiLocale {
+    loc
 }
 
 fn schedule_osd_unmap(

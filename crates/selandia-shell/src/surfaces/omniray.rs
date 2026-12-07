@@ -1,22 +1,18 @@
-//! Surface 3: `Omni-Ray` (`namespace = "selandia-omniray"`, `Layer::Overlay`, `KeyboardMode::Exclusive`).
+//! Surface 3: `Omni-Ray` (`Mod+Space` / `Mod+V`, `namespace = "selandia-omniray"`, `Layer::Overlay`, `KeyboardMode::Exclusive`).
 //!
 //! `760 × 480` upper-third floating command & clipboard deck:
-//! - Mode switcher (`应用 Apps` | `剪贴板 Clip` | `窗口 Wins` | `速算 Calc`)
-//! - Instant search entry (`Up`/`Down`, `Ctrl+J`/`Ctrl+K`, `Tab`, `Enter`, `Shift+Enter`, `Delete`, `Ctrl+P`, `Esc`)
-//! - Left `320px` keyboard-navigable result list
-//! - Right `440px` **Live Rich Preview Pane**:
-//!   - Apps: localized details, categories, `.desktop` exec, Arc B580 dGPU launch button (`DRI_PRIME=1`)
-//!   - Clipboard: full scrollable code/text view (clamped safely for 2MiB blobs!), byte/line stats,
-//!     RGB/OKLCH color swatch, or safe `gdk4::Texture::from_bytes` scaled image preview + `VirtualKeyboard` auto-paste!
-//!   - Windows: live Niri workspace/column coordinates & window focus
-//!   - Calc: live `eval_omni_expression` math/hex/unit/color evaluator.
+//! - Pure single-language Mode Switcher (`应用` | `剪贴板` | `窗口` | `速算` vs `Apps` | `Clipboard` | `Windows` | `Calculator`)
+//! - Guaranteed focus grab on `search_entry` (`Up`/`Down`, `Ctrl+J`/`Ctrl+K`, `Tab`, `Enter`, `Shift+Enter`, `Delete`, `Ctrl+P`, `Esc`)
+//! - Left `320px` keyboard-navigable result list + auto-scroll
+//! - Right `440px` Live Rich Preview Pane + `VirtualKeyboard` auto-paste.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use selandia_ipc::{ShellSurface, SurfaceAction};
+use selandia_design::tr;
+use selandia_ipc::{ShellSurface, SurfaceAction, UiLocale};
 use selandia_sys::{
     ClipboardRow, ColorSwatchInfo, DesktopAppEntry, GpuLaunchMode, NiriWindow, OmniEvalResult,
     eval_omni_expression, rank_desktop_apps,
@@ -24,7 +20,10 @@ use selandia_sys::{
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::state::{OmniMode, ShellModel, UiEvent, format_bytes_human, now_epoch_ms};
-use crate::surfaces::{clear_box_children, clear_listbox_rows, init_layer_window};
+use crate::surfaces::{
+    clear_box_children, clear_listbox_rows, init_layer_window, install_reliable_focus_grab,
+    trigger_reliable_focus_grab,
+};
 
 const MAX_DISPLAY_RESULTS: usize = 48;
 const MAX_CODE_PREVIEW_CHARS: usize = 3072;
@@ -41,18 +40,26 @@ pub struct OmniRaySurface {
     pub window: gtk4::ApplicationWindow,
     mode: Rc<Cell<OmniMode>>,
     mode_buttons: [gtk4::Button; 4],
+    hint_label: gtk4::Label,
     search_entry: gtk4::Entry,
     list_scroller: gtk4::ScrolledWindow,
     listbox: gtk4::ListBox,
     preview_box: gtk4::Box,
     items: Rc<RefCell<Vec<OmniItem>>>,
-    last_render_key: RefCell<Option<(OmniMode, String, u64)>>,
+    locale: Rc<Cell<UiLocale>>,
+    last_render_key: RefCell<Option<(OmniMode, String, u64, UiLocale)>>,
     suppress_entry_signal: Rc<Cell<bool>>,
+    pending_focus: Rc<Cell<bool>>,
     ui_tx: UnboundedSender<UiEvent>,
 }
 
 impl OmniRaySurface {
-    pub fn new(app: &gtk4::Application, _model: &ShellModel, ui_tx: UnboundedSender<UiEvent>) -> Self {
+    pub fn new(
+        app: &gtk4::Application,
+        model: &ShellModel,
+        ui_tx: UnboundedSender<UiEvent>,
+    ) -> Self {
+        let loc = model.locale();
         let window = gtk4::ApplicationWindow::new(app);
         window.set_title(Some("Selandia Omni-Ray"));
         init_layer_window(
@@ -78,15 +85,17 @@ impl OmniRaySurface {
         card.set_margin_end(16);
 
         let mode = Rc::new(Cell::new(OmniMode::Apps));
+        let locale = Rc::new(Cell::new(loc));
         let items: Rc<RefCell<Vec<OmniItem>>> = Rc::new(RefCell::new(Vec::new()));
         let suppress_entry_signal = Rc::new(Cell::new(false));
+        let pending_focus = Rc::new(Cell::new(false));
 
         // ---------------------------------------------------------------------
         // 1. Mode Switcher Bar + Keyboard Shortcut Hints
         // ---------------------------------------------------------------------
         let top_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let mode_buttons = OmniMode::ALL.map(|m| {
-            let btn = gtk4::Button::with_label(m.label_zh());
+            let btn = gtk4::Button::with_label(m.label(loc));
             btn.add_css_class("nyx-chip");
             btn.set_cursor_from_name(Some("pointer"));
             top_bar.append(&btn);
@@ -97,9 +106,13 @@ impl OmniRaySurface {
         spacer.set_hexpand(true);
         top_bar.append(&spacer);
 
-        let hint_lbl = gtk4::Label::new(Some("Tab 切模式 · Enter 执行 · Shift+Enter 独显/仅复制 · Esc 关闭"));
-        hint_lbl.add_css_class("nyx-caption");
-        top_bar.append(&hint_lbl);
+        let hint_label = gtk4::Label::new(Some(tr(
+            loc,
+            "Tab 切模式 · Enter 执行 · Shift+Enter 独显或仅复制 · Esc 关闭",
+            "Tab Mode · Enter Run · Shift+Enter dGPU/Copy · Esc Close",
+        )));
+        hint_label.add_css_class("nyx-caption");
+        top_bar.append(&hint_label);
         card.append(&top_bar);
 
         // ---------------------------------------------------------------------
@@ -107,9 +120,11 @@ impl OmniRaySurface {
         // ---------------------------------------------------------------------
         let search_entry = gtk4::Entry::new();
         search_entry.add_css_class("nyx-omniray-entry");
-        search_entry.set_placeholder_text(Some(
-            "搜索应用 / 剪贴板历史 / 窗口，或输入算式如 3840/1.25、#39C5BB、72F in C…",
-        ));
+        search_entry.set_placeholder_text(Some(tr(
+            loc,
+            "搜索应用、剪贴板历史、窗口，或输入算式如 3840/1.25、#39C5BB…",
+            "Search apps, clipboard, windows, or evaluate 3840/1.25, #39C5BB, 72F in C…",
+        )));
         card.append(&search_entry);
 
         // ---------------------------------------------------------------------
@@ -141,28 +156,32 @@ impl OmniRaySurface {
         outer.append(&card);
         window.set_child(Some(&outer));
 
+        install_reliable_focus_grab(&window, &search_entry, &pending_focus);
+
         // Wire row selection -> Live Rich Preview Pane
         {
             let items_ref = Rc::clone(&items);
+            let loc_ref = Rc::clone(&locale);
             let prev_ref = preview_box.clone();
             let tx = ui_tx.clone();
             listbox.connect_row_selected(move |_, row_opt| {
                 let idx = row_opt.and_then(|r| usize::try_from(r.index()).ok());
                 let borrowed = items_ref.borrow();
                 let selected = idx.and_then(|i| borrowed.get(i));
-                render_preview_pane(&prev_ref, selected, &tx);
+                render_preview_pane(&prev_ref, selected, loc_ref.get(), &tx);
             });
         }
 
         // Double-click row activates primary action
         {
             let items_ref = Rc::clone(&items);
+            let loc_ref = Rc::clone(&locale);
             let tx = ui_tx.clone();
             listbox.connect_row_activated(move |_, row| {
                 if let Ok(idx) = usize::try_from(row.index())
                     && let Some(item) = items_ref.borrow().get(idx)
                 {
-                    activate_omni_item(item, false, &tx);
+                    activate_omni_item(item, false, loc_ref.get(), &tx);
                 }
             });
         }
@@ -175,12 +194,13 @@ impl OmniRaySurface {
             });
         }
 
-        // Capture phase keyboard controller on window so `Up/Down`, `Ctrl+J/K`, `Tab`, `Enter`,
-        // `Shift+Enter`, `Delete`, `Ctrl+P`, and `Escape` work while `search_entry` keeps focus!
+        // Capture phase keyboard controller on window
         {
             let listbox_ref = listbox.clone();
+            let scroller_ref = list_scroller.clone();
             let items_ref = Rc::clone(&items);
             let mode_ref = Rc::clone(&mode);
+            let loc_ref = Rc::clone(&locale);
             let tx = ui_tx.clone();
             let key_ctrl = gtk4::EventControllerKey::new();
             key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -209,15 +229,18 @@ impl OmniRaySurface {
                 if keyval == gdk4::Key::Down
                     || (ctrl && (keyval == gdk4::Key::j || keyval == gdk4::Key::n))
                 {
-                    step_listbox_selection(&listbox_ref, items_ref.borrow().len(), 1);
+                    step_listbox_selection(
+                        &listbox_ref,
+                        &scroller_ref,
+                        items_ref.borrow().len(),
+                        1,
+                    );
                     return glib::Propagation::Stop;
                 }
 
                 if keyval == gdk4::Key::Up
                     || (ctrl && (keyval == gdk4::Key::k || keyval == gdk4::Key::p))
                 {
-                    // Note: Ctrl+P in Clipboard mode toggles pin unless Ctrl+K is used; keep Up & Ctrl+K for up,
-                    // and handle Ctrl+P pin in Clipboard mode!
                     if ctrl && keyval == gdk4::Key::p && mode_ref.get() == OmniMode::Clipboard {
                         if let Some(row) = listbox_ref.selected_row()
                             && let Ok(idx) = usize::try_from(row.index())
@@ -230,7 +253,12 @@ impl OmniRaySurface {
                         }
                         return glib::Propagation::Stop;
                     }
-                    step_listbox_selection(&listbox_ref, items_ref.borrow().len(), -1);
+                    step_listbox_selection(
+                        &listbox_ref,
+                        &scroller_ref,
+                        items_ref.borrow().len(),
+                        -1,
+                    );
                     return glib::Propagation::Stop;
                 }
 
@@ -249,7 +277,7 @@ impl OmniRaySurface {
                         && let Ok(idx) = usize::try_from(row.index())
                         && let Some(item) = items_ref.borrow().get(idx)
                     {
-                        activate_omni_item(item, shift || ctrl, &tx);
+                        activate_omni_item(item, shift || ctrl, loc_ref.get(), &tx);
                     }
                     return glib::Propagation::Stop;
                 }
@@ -263,15 +291,22 @@ impl OmniRaySurface {
             window,
             mode,
             mode_buttons,
+            hint_label,
             search_entry,
             list_scroller,
             listbox,
             preview_box,
             items,
+            locale,
             last_render_key: RefCell::new(None),
             suppress_entry_signal,
+            pending_focus,
             ui_tx,
         }
+    }
+
+    pub fn grab_initial_focus(&self) {
+        trigger_reliable_focus_grab(&self.search_entry, &self.pending_focus);
     }
 
     /// Connect live typing in `search_entry` to a main-loop refresh callback.
@@ -302,18 +337,40 @@ impl OmniRaySurface {
             self.search_entry.set_text("");
             self.suppress_entry_signal.set(false);
         }
-        let _ = self.search_entry.grab_focus();
+        self.grab_initial_focus();
     }
 
-    /// Refresh results & preview pane from `ShellModel` according to current `mode` and `search_entry` text.
+    pub fn set_query(&self, query: &str, model: &ShellModel) {
+        self.suppress_entry_signal.set(true);
+        self.search_entry.set_text(query);
+        self.suppress_entry_signal.set(false);
+        self.refresh_results(model);
+    }
+
+    /// Refresh results & preview pane from `ShellModel` according to current `mode`, `locale`, and `search_entry` text.
     pub fn refresh_results(&self, model: &ShellModel) {
+        let loc = model.locale();
+        self.locale.set(loc);
+
+        self.window.set_title(Some("Selandia Omni-Ray"));
         for (i, m) in OmniMode::ALL.into_iter().enumerate() {
+            self.mode_buttons[i].set_label(m.label(loc));
             if m == self.mode.get() {
                 self.mode_buttons[i].add_css_class("active");
             } else {
                 self.mode_buttons[i].remove_css_class("active");
             }
         }
+        self.hint_label.set_text(tr(
+            loc,
+            "Tab 切模式 · Enter 执行 · Shift+Enter 独显或仅复制 · Esc 关闭",
+            "Tab Mode · Enter Run · Shift+Enter dGPU/Copy · Esc Close",
+        ));
+        self.search_entry.set_placeholder_text(Some(tr(
+            loc,
+            "搜索应用、剪贴板历史、窗口，或输入算式如 3840/1.25、#39C5BB…",
+            "Search apps, clipboard, windows, or evaluate 3840/1.25, #39C5BB, 72F in C…",
+        )));
 
         let query = self.search_entry.text();
         let q_str = query.as_str().trim();
@@ -323,7 +380,7 @@ impl OmniRaySurface {
             self.mode.get()
         };
 
-        let next_key = (active_mode, q_str.to_string(), model.omni_data_gen);
+        let next_key = (active_mode, q_str.to_string(), model.omni_data_gen, loc);
         if *self.last_render_key.borrow() == Some(next_key.clone()) {
             if self.listbox.selected_row().is_none()
                 && let Some(first_row) = self.listbox.row_at_index(0)
@@ -336,7 +393,6 @@ impl OmniRaySurface {
 
         let mut next_items: Vec<OmniItem> = Vec::with_capacity(MAX_DISPLAY_RESULTS);
 
-        // Always surface an inline calculator/color hit at the top if query evaluates!
         if active_mode != OmniMode::Clipboard
             && !q_str.is_empty()
             && let Some(eval) = eval_omni_expression(q_str)
@@ -402,7 +458,7 @@ impl OmniRaySurface {
         }
 
         clear_listbox_rows(&self.listbox);
-        let locale = &model.user_state.language.ui_language;
+        let locale_code = loc.as_code();
 
         for item in &next_items {
             let row = gtk4::ListBoxRow::new();
@@ -414,28 +470,51 @@ impl OmniRaySurface {
                     app.icon
                         .as_deref()
                         .unwrap_or("application-x-executable-symbolic"),
-                    app.localized_name(locale).to_string(),
+                    app.localized_name(locale_code).to_string(),
                     if app.prefers_dgpu {
-                        "dGPU".to_string()
+                        tr(loc, "独显", "dGPU").to_string()
                     } else {
-                        "App".to_string()
+                        tr(loc, "应用", "App").to_string()
                     },
                 ),
                 OmniItem::Clipboard(clip) => {
                     let label = if clip.mime_type.starts_with("image/") {
-                        match clip.dimensions() {
-                            Some((w, h)) => format!("图像 {w}×{h} ({})", format_bytes_human(clip.payload.len())),
-                            None => format!("图像数据 ({})", format_bytes_human(clip.payload.len())),
+                        match (clip.dimensions(), loc) {
+                            (Some((w, h)), UiLocale::ZhCn) => {
+                                format!("图像 {w}×{h} ({})", format_bytes_human(clip.payload.len()))
+                            }
+                            (Some((w, h)), UiLocale::EnUs) => {
+                                format!("Image {w}×{h} ({})", format_bytes_human(clip.payload.len()))
+                            }
+                            (None, UiLocale::ZhCn) => {
+                                format!("图像数据 ({})", format_bytes_human(clip.payload.len()))
+                            }
+                            (None, UiLocale::EnUs) => {
+                                format!("Image Data ({})", format_bytes_human(clip.payload.len()))
+                            }
                         }
                     } else {
                         let raw_prev = clip.text_preview.as_deref().unwrap_or("");
                         let one_line: String = raw_prev
                             .chars()
-                            .map(|c| if c == '\n' || c == '\r' || c == '\0' { ' ' } else { c })
+                            .map(|c| {
+                                if c == '\n' || c == '\r' || c == '\0' {
+                                    ' '
+                                } else {
+                                    c
+                                }
+                            })
                             .take(44)
                             .collect();
                         if one_line.trim().is_empty() {
-                            format!("二进制数据 ({})", format_bytes_human(clip.payload.len()))
+                            match loc {
+                                UiLocale::ZhCn => {
+                                    format!("二进制数据 ({})", format_bytes_human(clip.payload.len()))
+                                }
+                                UiLocale::EnUs => {
+                                    format!("Binary Data ({})", format_bytes_human(clip.payload.len()))
+                                }
+                            }
                         } else {
                             one_line
                         }
@@ -445,7 +524,11 @@ impl OmniRaySurface {
                     } else {
                         "edit-paste-symbolic"
                     };
-                    let pin_tag = if clip.pinned { "置顶" } else { "复制" };
+                    let pin_tag = if clip.pinned {
+                        tr(loc, "置顶", "Pinned")
+                    } else {
+                        tr(loc, "复制", "Copy")
+                    };
                     (icon, label, pin_tag.to_string())
                 }
                 OmniItem::Window(win) => {
@@ -454,17 +537,24 @@ impl OmniRaySurface {
                         .as_deref()
                         .filter(|s| !s.is_empty())
                         .or(win.app_id.as_deref())
-                        .unwrap_or("Wayland Window");
+                        .unwrap_or(tr(loc, "未命名窗口", "Wayland Window"));
                     let ws_tag = win
                         .workspace_id
-                        .map(|id| format!("WS#{id}"))
-                        .unwrap_or_else(|| "浮动".into());
-                    ("preferences-system-windows-symbolic", title.to_string(), ws_tag)
+                        .map(|id| match loc {
+                            UiLocale::ZhCn => format!("工作区 {id}"),
+                            UiLocale::EnUs => format!("WS #{id}"),
+                        })
+                        .unwrap_or_else(|| tr(loc, "浮动", "Float").into());
+                    (
+                        "preferences-system-windows-symbolic",
+                        title.to_string(),
+                        ws_tag,
+                    )
                 }
                 OmniItem::Calc(res) => (
                     "accessories-calculator-symbolic",
                     format!("= {}", res.primary_output),
-                    "速算".to_string(),
+                    tr(loc, "速算", "Calc").to_string(),
                 ),
             };
 
@@ -491,17 +581,15 @@ impl OmniRaySurface {
         if let Some(first_row) = self.listbox.row_at_index(0) {
             self.listbox.select_row(Some(&first_row));
         } else {
-            render_preview_pane(&self.preview_box, None, &self.ui_tx);
+            render_preview_pane(&self.preview_box, None, loc, &self.ui_tx);
         }
     }
 
-    /// Handle deterministic `MonkeyAction::SyntheticKey` without requiring Wayland seat focus.
     pub fn handle_synthetic_key(&self, keyval: u32, modifiers: u32, model: &ShellModel) -> bool {
         let ctrl = (modifiers & 4) != 0;
         let shift = (modifiers & 1) != 0;
         match keyval {
             0xff1b => {
-                // Escape -> signal caller to close
                 return true;
             }
             0xff09 | 0xfe20 => {
@@ -514,10 +602,20 @@ impl OmniRaySurface {
                 self.refresh_results(model);
             }
             0xff52 => {
-                step_listbox_selection(&self.listbox, self.items.borrow().len(), -1);
+                step_listbox_selection(
+                    &self.listbox,
+                    &self.list_scroller,
+                    self.items.borrow().len(),
+                    -1,
+                );
             }
             0xff54 => {
-                step_listbox_selection(&self.listbox, self.items.borrow().len(), 1);
+                step_listbox_selection(
+                    &self.listbox,
+                    &self.list_scroller,
+                    self.items.borrow().len(),
+                    1,
+                );
             }
             0xff08 => {
                 let mut cur = self.search_entry.text().to_string();
@@ -562,20 +660,41 @@ impl OmniRaySurface {
     }
 }
 
-fn step_listbox_selection(listbox: &gtk4::ListBox, total: usize, delta: i32) {
+fn step_listbox_selection(
+    listbox: &gtk4::ListBox,
+    scroller: &gtk4::ScrolledWindow,
+    total: usize,
+    delta: i32,
+) {
     if total == 0 {
         return;
     }
-    let cur = listbox
-        .selected_row()
-        .map_or(0_i32, |r| r.index().max(0));
+    let cur = listbox.selected_row().map_or(0_i32, |r| r.index().max(0));
     let next = (cur + delta).rem_euclid(total as i32);
     if let Some(row) = listbox.row_at_index(next) {
         listbox.select_row(Some(&row));
+        let adj = scroller.vadjustment();
+        let page = adj.page_size();
+        let max_v = (adj.upper() - page).max(adj.lower());
+        if let Some(bounds) = row.compute_bounds(listbox) {
+            let top = f64::from(bounds.y());
+            let bottom = top + f64::from(bounds.height());
+            let val = adj.value();
+            if top < val {
+                adj.set_value(top.clamp(adj.lower(), max_v));
+            } else if bottom > val + page && page > 0.0 {
+                adj.set_value((bottom - page + 6.0).clamp(adj.lower(), max_v));
+            }
+        }
     }
 }
 
-fn activate_omni_item(item: &OmniItem, secondary_modifier: bool, tx: &UnboundedSender<UiEvent>) {
+fn activate_omni_item(
+    item: &OmniItem,
+    secondary_modifier: bool,
+    locale: UiLocale,
+    tx: &UnboundedSender<UiEvent>,
+) {
     match item {
         OmniItem::App(app) => {
             let gpu_mode = if secondary_modifier {
@@ -604,9 +723,13 @@ fn activate_omni_item(item: &OmniItem, secondary_modifier: bool, tx: &UnboundedS
             let _ = tx.send(UiEvent::FocusWindow(win.id));
         }
         OmniItem::Calc(res) => {
+            let label = match locale {
+                UiLocale::ZhCn => format!("已复制结果 {}", res.primary_output),
+                UiLocale::EnUs => format!("Copied {}", res.primary_output),
+            };
             let _ = tx.send(UiEvent::CopyTextAndClose {
                 text: res.primary_output.clone(),
-                label: format!("已复制结果 {}", res.primary_output),
+                label,
             });
         }
     }
@@ -615,17 +738,24 @@ fn activate_omni_item(item: &OmniItem, secondary_modifier: bool, tx: &UnboundedS
 fn render_preview_pane(
     preview_box: &gtk4::Box,
     selected: Option<&OmniItem>,
+    locale: UiLocale,
     tx: &UnboundedSender<UiEvent>,
 ) {
     clear_box_children(preview_box);
 
     let Some(item) = selected else {
-        let empty = gtk4::Label::new(Some("无匹配条目 · 输入算式或关键词即时检索"));
+        let empty = gtk4::Label::new(Some(tr(
+            locale,
+            "无匹配条目 · 输入算式或关键词即时检索",
+            "No matching items · Type keywords or a math expression",
+        )));
         empty.add_css_class("nyx-caption");
         empty.set_vexpand(true);
         preview_box.append(&empty);
         return;
     };
+
+    let locale_code = locale.as_code();
 
     match item {
         OmniItem::App(app) => {
@@ -637,7 +767,7 @@ fn render_preview_pane(
             );
             icon.set_pixel_size(36);
             let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-            let title = gtk4::Label::new(Some(app.localized_name("zh_CN")));
+            let title = gtk4::Label::new(Some(app.localized_name(locale_code)));
             title.add_css_class("nyx-headline");
             title.set_halign(gtk4::Align::Start);
             title.set_ellipsize(pango::EllipsizeMode::End);
@@ -650,7 +780,7 @@ fn render_preview_pane(
             hdr.append(&col);
             preview_box.append(&hdr);
 
-            if let Some(desc) = app.localized_comment("zh_CN") {
+            if let Some(desc) = app.localized_comment(locale_code) {
                 let d_lbl = gtk4::Label::new(Some(desc));
                 d_lbl.add_css_class("nyx-caption");
                 d_lbl.set_wrap(true);
@@ -658,17 +788,23 @@ fn render_preview_pane(
                 preview_box.append(&d_lbl);
             }
 
-            let exec_card = gtk4::Label::new(Some(&format!("Exec: {}", app.exec_raw)));
+            let exec_prefix = tr(locale, "启动命令：", "Command: ");
+            let exec_card = gtk4::Label::new(Some(&format!("{exec_prefix}{}", app.exec_raw)));
             exec_card.add_css_class("nyx-code-preview");
             exec_card.set_halign(gtk4::Align::Fill);
             exec_card.set_xalign(0.0);
             exec_card.set_ellipsize(pango::EllipsizeMode::End);
             preview_box.append(&exec_card);
 
-            if !app.categories.is_empty() {
+            if !app.categories.is_empty() && locale.is_en() {
                 let cats = gtk4::Label::new(Some(&format!(
-                    "分类: {}",
-                    app.categories.iter().take(5).cloned().collect::<Vec<_>>().join(" · ")
+                    "Categories: {}",
+                    app.categories
+                        .iter()
+                        .take(5)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" · ")
                 )));
                 cats.add_css_class("nyx-caption");
                 cats.set_halign(gtk4::Align::Start);
@@ -680,7 +816,11 @@ fn render_preview_pane(
             preview_box.append(&spacer);
 
             let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-            let launch_btn = gtk4::Button::with_label("启动应用 (Enter)");
+            let launch_btn = gtk4::Button::with_label(tr(
+                locale,
+                "启动应用 (Enter)",
+                "Launch App (Enter)",
+            ));
             launch_btn.add_css_class("nyx-action-btn");
             launch_btn.add_css_class("primary");
             launch_btn.set_hexpand(true);
@@ -695,7 +835,11 @@ fn render_preview_pane(
                 });
             }
 
-            let dgpu_btn = gtk4::Button::with_label("Arc B580 独显启动");
+            let dgpu_btn = gtk4::Button::with_label(tr(
+                locale,
+                "Intel Arc B580 独显启动",
+                "Launch on Arc B580 dGPU",
+            ));
             dgpu_btn.add_css_class("nyx-action-btn");
             {
                 let app_c = app.clone();
@@ -712,11 +856,19 @@ fn render_preview_pane(
             preview_box.append(&btn_row);
         }
         OmniItem::Clipboard(clip) => {
+            let pin_suffix = if clip.pinned {
+                tr(locale, " · 已置顶", " · Pinned")
+            } else {
+                ""
+            };
+            let kind_str = if clip.mime_type.starts_with("image/") {
+                tr(locale, "剪贴板图像", "Clipboard Image")
+            } else {
+                tr(locale, "剪贴板文本", "Clipboard Text")
+            };
             let meta_lbl = gtk4::Label::new(Some(&format!(
-                "{} · {}{}",
-                clip.mime_type,
-                format_bytes_human(clip.payload.len()),
-                if clip.pinned { " · ★ 已置顶" } else { "" }
+                "{kind_str} · {}{pin_suffix}",
+                format_bytes_human(clip.payload.len())
             )));
             meta_lbl.add_css_class("nyx-overline");
             meta_lbl.set_halign(gtk4::Align::Start);
@@ -726,7 +878,14 @@ fn render_preview_pane(
                 let gbytes = glib::Bytes::from(&clip.payload);
                 match gdk4::Texture::from_bytes(&gbytes) {
                     Ok(tex) => {
-                        let dim_txt = format!("像素尺寸: {} × {} px", tex.width(), tex.height());
+                        let dim_txt = match locale {
+                            UiLocale::ZhCn => {
+                                format!("像素尺寸：{}px × {}px", tex.width(), tex.height())
+                            }
+                            UiLocale::EnUs => {
+                                format!("Dimensions: {}px × {}px", tex.width(), tex.height())
+                            }
+                        };
                         let dim_lbl = gtk4::Label::new(Some(&dim_txt));
                         dim_lbl.add_css_class("nyx-tabular");
                         dim_lbl.add_css_class("nyx-caption");
@@ -740,9 +899,11 @@ fn render_preview_pane(
                         preview_box.append(&pic);
                     }
                     Err(_) => {
-                        let bad = gtk4::Label::new(Some(
-                            "图像头已损坏或截断 — 已安全隔离解码，原始字节仍可复制",
-                        ));
+                        let bad = gtk4::Label::new(Some(tr(
+                            locale,
+                            "图像头已损坏或截断，原始字节仍可安全复制",
+                            "Corrupt or truncated image header; raw bytes remain copyable",
+                        )));
                         bad.add_css_class("nyx-caption");
                         bad.set_wrap(true);
                         bad.set_vexpand(true);
@@ -750,7 +911,6 @@ fn render_preview_pane(
                     }
                 }
             } else {
-                // Sample bounded prefix for preview & stats without scanning or cloning multi-megabyte blobs!
                 let sample_slice = &clip.payload[..clip.payload.len().min(16 * 1024)];
                 let lossy = String::from_utf8_lossy(sample_slice);
                 let sampled_lines = sample_slice.iter().filter(|&&b| b == b'\n').count() + 1;
@@ -760,24 +920,36 @@ fn render_preview_pane(
                     ""
                 };
 
-                let stats = gtk4::Label::new(Some(&format!(
-                    "字节: {} B · 行数: {}{} 行",
-                    clip.payload.len(),
-                    sampled_lines,
-                    line_suffix
-                )));
+                let stats_txt = match locale {
+                    UiLocale::ZhCn => format!(
+                        "大小：{}B · 行数：{}{} 行",
+                        clip.payload.len(),
+                        sampled_lines,
+                        line_suffix
+                    ),
+                    UiLocale::EnUs => format!(
+                        "Size: {}B · Lines: {}{}",
+                        clip.payload.len(),
+                        sampled_lines,
+                        line_suffix
+                    ),
+                };
+                let stats = gtk4::Label::new(Some(&stats_txt));
                 stats.add_css_class("nyx-tabular");
                 stats.add_css_class("nyx-caption");
                 stats.set_halign(gtk4::Align::Start);
                 preview_box.append(&stats);
 
-                // Render live Color Swatch when clipboard text is a color code!
                 let clean_trim = lossy.trim();
                 if clean_trim.len() <= 32
                     && let Some(eval) = eval_omni_expression(clean_trim)
                     && let Some(ref sw) = eval.color
                 {
-                    preview_box.append(&build_color_swatch_widget(sw, &eval.subtitle));
+                    let sw_sub = match locale {
+                        UiLocale::ZhCn => format!("sRGB {}, {}, {} · OKLCH 色彩预览", sw.r, sw.g, sw.b),
+                        UiLocale::EnUs => eval.subtitle.clone(),
+                    };
+                    preview_box.append(&build_color_swatch_widget(sw, &sw_sub));
                 }
 
                 let sanitized_code: String = lossy
@@ -799,7 +971,11 @@ fn render_preview_pane(
             }
 
             let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-            let paste_btn = gtk4::Button::with_label("自动粘贴 (Enter)");
+            let paste_btn = gtk4::Button::with_label(tr(
+                locale,
+                "自动粘贴 (Enter)",
+                "Auto-Paste (Enter)",
+            ));
             paste_btn.add_css_class("nyx-action-btn");
             paste_btn.add_css_class("primary");
             paste_btn.set_hexpand(true);
@@ -818,7 +994,11 @@ fn render_preview_pane(
                 });
             }
 
-            let pin_btn = gtk4::Button::with_label(if clip.pinned { "取消置顶" } else { "置顶 (Ctrl+P)" });
+            let pin_btn = gtk4::Button::with_label(if clip.pinned {
+                tr(locale, "取消置顶", "Unpin")
+            } else {
+                tr(locale, "置顶 (Ctrl+P)", "Pin (Ctrl+P)")
+            });
             pin_btn.add_css_class("nyx-action-btn");
             {
                 let row_id = clip.id;
@@ -837,7 +1017,9 @@ fn render_preview_pane(
         }
         OmniItem::Window(win) => {
             let title = gtk4::Label::new(Some(
-                win.title.as_deref().unwrap_or("未命名窗口"),
+                win.title
+                    .as_deref()
+                    .unwrap_or(tr(locale, "未命名窗口", "Untitled Window")),
             ));
             title.add_css_class("nyx-section-title");
             title.set_wrap(true);
@@ -847,24 +1029,42 @@ fn render_preview_pane(
             let col_pos = win
                 .layout
                 .pos_in_scrolling_layout
-                .map(|[c, r]| format!("第 {c} 列 · 第 {r} 格"))
-                .unwrap_or_else(|| "浮动层 (Floating)".into());
+                .map(|[c, r]| match locale {
+                    UiLocale::ZhCn => format!("第 {c} 列 · 第 {r} 格"),
+                    UiLocale::EnUs => format!("Column {c} · Tile {r}"),
+                })
+                .unwrap_or_else(|| tr(locale, "浮动窗口层", "Floating Layer").into());
 
-            let info = gtk4::Label::new(Some(&format!(
-                "App ID: {}\nPID: {}\n工作区 ID: {:?}\n空间坐标: {}\n尺寸: {} × {} px",
-                win.app_id.as_deref().unwrap_or("-"),
-                win.pid.map_or_else(|| "-".into(), |p| p.to_string()),
-                win.workspace_id,
-                col_pos,
-                win.layout.window_size[0],
-                win.layout.window_size[1],
-            )));
+            let ws_disp = win
+                .workspace_id
+                .map_or_else(|| "-".to_string(), |id| format!("#{id}"));
+            let info_txt = match locale {
+                UiLocale::ZhCn => format!(
+                    "应用标识：{}\nPID：{}\n工作区：{ws_disp}\n空间坐标：{col_pos}\n尺寸：{}px × {}px",
+                    win.app_id.as_deref().unwrap_or("-"),
+                    win.pid.map_or_else(|| "-".into(), |p| p.to_string()),
+                    win.layout.window_size[0],
+                    win.layout.window_size[1],
+                ),
+                UiLocale::EnUs => format!(
+                    "App ID: {}\nPID: {}\nWorkspace: {ws_disp}\nPosition: {col_pos}\nSize: {}px × {}px",
+                    win.app_id.as_deref().unwrap_or("-"),
+                    win.pid.map_or_else(|| "-".into(), |p| p.to_string()),
+                    win.layout.window_size[0],
+                    win.layout.window_size[1],
+                ),
+            };
+            let info = gtk4::Label::new(Some(&info_txt));
             info.add_css_class("nyx-code-preview");
             info.set_xalign(0.0);
             info.set_vexpand(true);
             preview_box.append(&info);
 
-            let focus_btn = gtk4::Button::with_label("聚焦此窗口 (Enter)");
+            let focus_btn = gtk4::Button::with_label(tr(
+                locale,
+                "聚焦此窗口 (Enter)",
+                "Focus Window (Enter)",
+            ));
             focus_btn.add_css_class("nyx-action-btn");
             focus_btn.add_css_class("primary");
             let wid = win.id;
@@ -885,29 +1085,51 @@ fn render_preview_pane(
             big.set_halign(gtk4::Align::Start);
             preview_box.append(&big);
 
-            let sub = gtk4::Label::new(Some(&res.subtitle));
+            let sub_text = match locale {
+                UiLocale::ZhCn => {
+                    if let Some(ref sw) = res.color {
+                        format!("RGB {}, {}, {} · HEX {} · OKLCH 色彩空间", sw.r, sw.g, sw.b, sw.hex)
+                    } else {
+                        format!("即时算式与进制求值 · 结果 {}", res.primary_output)
+                    }
+                }
+                UiLocale::EnUs => res.subtitle.clone(),
+            };
+            let sub = gtk4::Label::new(Some(&sub_text));
             sub.add_css_class("nyx-code-preview");
             sub.set_wrap(true);
             sub.set_xalign(0.0);
             preview_box.append(&sub);
 
             if let Some(ref sw) = res.color {
-                preview_box.append(&build_color_swatch_widget(sw, &sw.oklch_summary));
+                let sw_sub = match locale {
+                    UiLocale::ZhCn => format!("sRGB {}, {}, {}", sw.r, sw.g, sw.b),
+                    UiLocale::EnUs => sw.oklch_summary.clone(),
+                };
+                preview_box.append(&build_color_swatch_widget(sw, &sw_sub));
             }
 
             let spacer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
             spacer.set_vexpand(true);
             preview_box.append(&spacer);
 
-            let copy_btn = gtk4::Button::with_label("复制计算结果 (Enter)");
+            let copy_btn = gtk4::Button::with_label(tr(
+                locale,
+                "复制计算结果 (Enter)",
+                "Copy Result (Enter)",
+            ));
             copy_btn.add_css_class("nyx-action-btn");
             copy_btn.add_css_class("primary");
             let out_txt = res.primary_output.clone();
+            let toast_lbl = match locale {
+                UiLocale::ZhCn => format!("已复制 {}", res.primary_output),
+                UiLocale::EnUs => format!("Copied {}", res.primary_output),
+            };
             let tx_c = tx.clone();
             copy_btn.connect_clicked(move |_| {
                 let _ = tx_c.send(UiEvent::CopyTextAndClose {
                     text: out_txt.clone(),
-                    label: format!("已复制 {}", out_txt),
+                    label: toast_lbl.clone(),
                 });
             });
             preview_box.append(&copy_btn);

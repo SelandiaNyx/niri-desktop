@@ -2,25 +2,34 @@
 //! subsystems without ever blocking the GTK4 main loop, with clean graceful degradation
 //! inside isolated/nested test environments.
 
+use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use selandia_design::{ThemeTargetPaths, write_cross_app_themes};
 use selandia_ipc::StudioTab;
 use selandia_sys::{
-    AudioController, BluezClient, BrightnessBackend, BrightnessController, HardwareMonitor,
-    InhibitGuard, LogindManager, MprisController, NetworkManagerClient, NiriAction, NiriClient,
-    PerfOrchestrator, PerfPolicyConfig, PolkitAgentEvent, PolkitAgentRegistration,
-    PowerProfilesClient, UserDesktopState, WorkspaceReference, authenticate_polkit_cookie,
+    AiStreamEvent, AspectCategory, AudioController, AudioSnapshot, BluezClient, BrightnessBackend,
+    BrightnessController, HardwareMonitor, InhibitGuard, LogindManager, MprisController,
+    NetworkManagerClient, NiriAction, NiriClient, NiriLiveState, NiriOutput, PerfOrchestrator,
+    PerfPolicyConfig, PolkitAgentEvent, PolkitAgentRegistration, PowerProfilesClient,
+    ScreenRecorderConfig, ScreenRecorderController, ScreenRecordingResult, SniItemClient,
+    StatusNotifierWatcherHandle, UserDesktopState, WallpaperBackendController, WallpaperItem,
+    WallpaperKind, WallpaperLibraryFilter, WallpaperLibrarySnapshot, WallpaperRenderAction,
+    WallpaperResolution, WallpaperSource, WallpaperStateFile, WorkspaceReference,
+    authenticate_polkit_cookie, compute_output_occlusion, parse_workshop_project_dir,
+    run_screen_ocr, scan_wallpaper_library, sha256_hex, stream_chat_completion,
 };
 use selandia_wayland::{
     ClipboardDaemonHandle, ClipboardEvent, IdleEvent, IdlePowerSchedule, IdleStage,
     IdleWatcherHandle, NightLightController, VirtualKeyboard,
 };
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{RwLock, mpsc, oneshot};
 
 use crate::notifications_dbus::{
     DbusNotificationCommand, OutboundNotificationSignal, spawn_notifications_dbus_server,
@@ -52,8 +61,6 @@ pub fn spawn_backend_hub(
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
     let (notif_sig_tx, notif_sig_rx) = mpsc::unbounded_channel::<OutboundNotificationSignal>();
 
-    // In `--ephemeral` mode, avoid hardware DDC/CI I2C probing/writes on the host's physical monitor
-    // while keeping `<1ms` `AtomicU8` brightness state 100% live!
     let brightness = {
         let _enter = rt_handle.enter();
         if ephemeral {
@@ -97,13 +104,13 @@ async fn run_backend_worker(
     let is_private_probe = env::var("SELANDIA_PRIVATE_PROBE").ok().as_deref() == Some("1");
 
     // 1. Native `org.freedesktop.Notifications` D-Bus Server
-    // When running in isolated nested probe OR normal session, register on session D-Bus.
-    // Skip stealing host notifications only if `--ephemeral` was invoked on the live host session without a private bus!
     let host_safe_dbus = !ephemeral
         || is_private_probe
         || env::var("DBUS_SESSION_BUS_ADDRESS")
             .ok()
-            .is_some_and(|a| a.contains("/tmp/") || a.contains("selandia-") || a.contains("private"));
+            .is_some_and(|a| {
+                a.contains("/tmp/") || a.contains("selandia-") || a.contains("private")
+            });
 
     let (dbus_notif_tx, mut dbus_notif_rx) = mpsc::unbounded_channel::<DbusNotificationCommand>();
     let _dbus_notif_conn = if host_safe_dbus {
@@ -140,6 +147,36 @@ async fn run_backend_worker(
         });
     }
 
+    // 1B. Native Freedesktop & KDE `StatusNotifierWatcher` + `StatusNotifierHost` on Session D-Bus
+    let sni_conn: Option<zbus::Connection> =
+        if host_safe_dbus && env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
+            match StatusNotifierWatcherHandle::start_session().await {
+                Ok(watcher) => {
+                    let conn = watcher.connection().clone();
+                    let mut items_rx = watcher.watch_items();
+                    let ui_tx_tray = ui_tx.clone();
+                    tokio::spawn(async move {
+                        let initial = watcher.snapshot_all_items(24).await;
+                        if !initial.is_empty() {
+                            let _ = ui_tx_tray.send(UiEvent::TrayItemsUpdated(initial));
+                        }
+                        while items_rx.changed().await.is_ok() {
+                            let _ = items_rx.borrow_and_update();
+                            let snaps = watcher.snapshot_all_items(24).await;
+                            let _ = ui_tx_tray.send(UiEvent::TrayItemsUpdated(snaps));
+                        }
+                    });
+                    Some(conn)
+                }
+                Err(err) => {
+                    tracing::debug!(?err, "StatusNotifierWatcher registration skipped");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
     // 2. Niri `$NIRI_SOCKET` Live EventStream & Client
     let allow_compositor_connect = !ephemeral || is_private_probe;
     let niri_client = if allow_compositor_connect {
@@ -148,14 +185,23 @@ async fn run_backend_worker(
         None
     };
 
+    let mut niri_outputs: HashMap<String, NiriOutput> = HashMap::new();
+    if let Some(ref niri) = niri_client
+        && let Ok(outs) = niri.outputs().await
+    {
+        niri_outputs = outs;
+    }
+
     // 3. PipeWire / PulseAudio Controller & Event-Driven Subscriber
     let audio = AudioController::new(false);
+    let (audio_internal_tx, mut audio_internal_rx) = mpsc::unbounded_channel::<AudioSnapshot>();
     if !ephemeral {
         let (mut audio_rx, _audio_task) = audio.subscribe();
         let ui_tx_audio = ui_tx.clone();
         tokio::spawn(async move {
             while audio_rx.changed().await.is_ok() {
                 let snap = audio_rx.borrow_and_update().clone();
+                let _ = audio_internal_tx.send(snap.clone());
                 let _ = ui_tx_audio.send(UiEvent::AudioUpdated(snap));
             }
         });
@@ -178,12 +224,10 @@ async fn run_backend_worker(
                         while let Some(ev) = polkit_rx.recv().await {
                             match ev {
                                 PolkitAgentEvent::BeginAuthentication(prompt) => {
-                                    let _ =
-                                        ui_tx_pk.send(UiEvent::PolkitPromptRequested(prompt));
+                                    let _ = ui_tx_pk.send(UiEvent::PolkitPromptRequested(prompt));
                                 }
                                 PolkitAgentEvent::CancelAuthentication { cookie } => {
-                                    let _ =
-                                        ui_tx_pk.send(UiEvent::PolkitPromptCancelled(cookie));
+                                    let _ = ui_tx_pk.send(UiEvent::PolkitPromptCancelled(cookie));
                                 }
                             }
                         }
@@ -204,7 +248,6 @@ async fn run_backend_worker(
         (None, None, None, None, None)
     };
 
-    // Subscribe to `PrepareForSleep` on logind -> spawn `selandia-lock` before system sleep!
     if let Some(ref logind) = logind_mgr
         && let Ok((mut sleep_rx, _sleep_task)) = logind.subscribe_prepare_for_sleep().await
     {
@@ -217,15 +260,19 @@ async fn run_backend_worker(
         });
     }
 
-    // 5. 4-Stage `PerfOrchestrator` + Niri Window-Focus Auto-Gaming Watcher
+    // 5. 4-Stage `PerfOrchestrator` + Niri Window-Focus & Occlusion Watcher
+    let gaming_mute_wallpaper = user_state.performance.gaming_mute_wallpaper;
+    let gaming_pause_wallpaper = user_state.performance.gaming_pause_wallpaper;
+    let mut current_perf_mode = user_state.performance.resolved_perf_mode();
+
     let perf_policy = PerfPolicyConfig {
         work_mode: user_state.performance.resolved_work_mode(),
         auto_dynamic: user_state.performance.auto_dynamic,
         gaming_vrr: user_state.performance.gaming_vrr,
         gaming_low_latency_audio: user_state.performance.gaming_low_latency_audio,
         gaming_auto_dnd: user_state.performance.gaming_auto_dnd,
-        gaming_mute_wallpaper: user_state.performance.gaming_mute_wallpaper,
-        gaming_pause_wallpaper: user_state.performance.gaming_pause_wallpaper,
+        gaming_mute_wallpaper,
+        gaming_pause_wallpaper,
         custom_game_app_ids: Vec::new(),
     };
     let mut perf_orchestrator = PerfOrchestrator::new(
@@ -235,7 +282,7 @@ async fn run_backend_worker(
         perf_policy,
     );
 
-    let (niri_focus_tx, mut niri_focus_rx) = mpsc::unbounded_channel();
+    let (niri_live_tx, mut niri_live_rx) = mpsc::unbounded_channel::<(NiriLiveState, bool)>();
     if let Some(ref niri) = niri_client {
         let (mut niri_state_rx, _niri_ev_rx, _niri_task) = niri.subscribe_events();
         let ui_tx_niri = ui_tx.clone();
@@ -243,10 +290,11 @@ async fn run_backend_worker(
             let mut last_focused_id = None;
             while niri_state_rx.changed().await.is_ok() {
                 let live = niri_state_rx.borrow_and_update().clone();
-                if live.focused_window_id != last_focused_id {
+                let focus_changed = live.focused_window_id != last_focused_id;
+                if focus_changed {
                     last_focused_id = live.focused_window_id;
-                    let _ = niri_focus_tx.send(live.focused_window().cloned());
                 }
+                let _ = niri_live_tx.send((live.clone(), focus_changed));
                 let _ = ui_tx_niri.send(UiEvent::NiriUpdated(live));
             }
         });
@@ -259,7 +307,6 @@ async fn run_backend_worker(
         None
     };
 
-    // Seed initial network/BT/MPRIS snapshots non-blockingly
     if let Some(ref nm) = nm_client {
         let nm_c = nm.clone();
         let ui_c = ui_tx.clone();
@@ -318,7 +365,7 @@ async fn run_backend_worker(
         None
     };
 
-    // 8. Native Wayland `ext-idle-notify-v1` Idle Watcher (`power.json` 3-tier schedule)
+    // 8. Native Wayland `ext-idle-notify-v1` Idle Watcher
     let (inh_tx, mut inh_rx) = tokio::sync::watch::channel(false);
     let mut logind_inhibit_guard: Option<InhibitGuard> = None;
     let _idle_watcher = if !ephemeral && env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -378,10 +425,11 @@ async fn run_backend_worker(
     // 9. Hardware Monitor (sampled ONLY on-demand when Quick Control Deck is visible!)
     let mut hw_monitor = HardwareMonitor::new();
 
-    // 10. Supervised `selandia-studio` child handle (zero zombies, zero FD leaks!)
-    let mut studio_child: Option<Child> = None;
+    // 10. Supervised `selandia-studio` process reaper (`child.wait().await` -> `UiEvent::StudioProcessExited`)
+    let active_studio_pid = Arc::new(AtomicU32::new(0));
+    let mut studio_kill_tx: Option<oneshot::Sender<()>> = None;
 
-    // 11. Persistent Night Light gamma LUT worker (keeps `zwlr_gamma_control_v1` FD alive while active!)
+    // 11. Persistent Night Light gamma LUT worker
     let night_light_tx = spawn_persistent_night_light_worker();
     if !ephemeral
         && user_state.night_light.enabled
@@ -390,14 +438,170 @@ async fn run_backend_worker(
         let _ = tx.send((true, u32::from(user_state.night_light.kelvin)));
     }
 
+    // 12. Native Wallpaper Engine (`431960` / `mpvpaper` / static crossfade + smart pause & mute + playlist)
+    let mut wp_controller = if ephemeral {
+        WallpaperBackendController::new(PathBuf::from("/dev/null"), WallpaperStateFile::default())
+    } else {
+        WallpaperBackendController::from_default_state()
+    };
+    let wp_library: Arc<RwLock<WallpaperLibrarySnapshot>> =
+        Arc::new(RwLock::new(WallpaperLibrarySnapshot::default()));
+    let (wp_boot_tx, mut wp_boot_rx) = oneshot::channel::<()>();
+    if !ephemeral {
+        let init_state = wp_controller.state().clone();
+        let lib_slot = Arc::clone(&wp_library);
+        tokio::spawn(async move {
+            if let Ok(scanned) =
+                tokio::task::spawn_blocking(move || scan_wallpaper_library(&init_state, &[])).await
+            {
+                *lib_slot.write().await = scanned;
+                let _ = wp_boot_tx.send(());
+            }
+        });
+    } else {
+        drop(wp_boot_tx);
+    }
+    let mut wp_boot_done = ephemeral;
+
+    let mut latest_niri_state = NiriLiveState::default();
+    let mut latest_audio_snap = AudioSnapshot::default();
+    let mut last_occluded = false;
+
+    // 13. Hardware Screen Recorder (`gpu-screen-recorder`) + 1s pulsing status ticker
+    let mut screen_recorder = ScreenRecorderController::new();
+    let mut ephemeral_rec_started: Option<Instant> = None;
+    let mut record_ticker = tokio::time::interval(Duration::from_secs(1));
+    record_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut playlist_ticker = tokio::time::interval(Duration::from_secs(30));
+    playlist_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
         tokio::select! {
-            Some(focused_win) = niri_focus_rx.recv() => {
-                if let Some(outcome) = perf_orchestrator.on_focused_window_changed(focused_win.as_ref()).await {
+            Ok(()) = &mut wp_boot_rx, if !wp_boot_done => {
+                wp_boot_done = true;
+                if let Some(sel) = wp_controller.state().selection.clone()
+                    && sel.mode == "live"
+                    && !sel.path.is_empty()
+                {
+                    let lib = wp_library.read().await;
+                    if let Some(item) = resolve_wallpaper_item_for_path(&sel.path, &lib, wp_controller.state()) {
+                        let primary_out = primary_output_name(&latest_niri_state, &niri_outputs);
+                        if let Ok(act) = wp_controller.apply_wallpaper(
+                            &item,
+                            primary_out.as_deref(),
+                            lib.assets_dir.as_deref(),
+                        ).await {
+                            dispatch_wallpaper_render_action(act, &ui_tx);
+                            let _ = wp_controller.sync_smart_pause(
+                                last_occluded,
+                                current_perf_mode,
+                                gaming_pause_wallpaper,
+                            ).await;
+                            let _ = wp_controller.sync_smart_mute(
+                                &audio,
+                                &latest_audio_snap,
+                                current_perf_mode,
+                                gaming_mute_wallpaper,
+                            ).await;
+                        }
+                    }
+                }
+            }
+            _ = record_ticker.tick() => {
+                if ephemeral {
+                    if let Some(started) = ephemeral_rec_started {
+                        let _ = ui_tx.send(UiEvent::ScreenRecordingChanged {
+                            active: true,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            finished: None,
+                            error: None,
+                        });
+                    }
+                } else {
+                    let st = screen_recorder.status();
+                    if st.active {
+                        let _ = ui_tx.send(UiEvent::ScreenRecordingChanged {
+                            active: true,
+                            elapsed_ms: st.elapsed_ms,
+                            finished: None,
+                            error: None,
+                        });
+                    }
+                }
+            }
+            _ = playlist_ticker.tick(), if !ephemeral => {
+                sync_wp_controller_prefs_from_disk(&mut wp_controller);
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                let next_item_opt = {
+                    let lib = wp_library.read().await;
+                    wp_controller
+                        .poll_playlist_due(now_ms, &lib.items, &WallpaperLibraryFilter::default())
+                        .cloned()
+                };
+                if let Some(next_item) = next_item_opt {
+                    let assets = wp_library.read().await.assets_dir.clone();
+                    let primary_out = primary_output_name(&latest_niri_state, &niri_outputs);
+                    if let Ok(act) = wp_controller
+                        .apply_wallpaper(&next_item, primary_out.as_deref(), assets.as_deref())
+                        .await
+                    {
+                        dispatch_wallpaper_render_action(act, &ui_tx);
+                    }
+                }
+            }
+            Some((live, focus_changed)) = niri_live_rx.recv() => {
+                if niri_outputs.is_empty()
+                    && let Some(ref niri) = niri_client
+                    && let Ok(outs) = niri.outputs().await
+                {
+                    niri_outputs = outs;
+                }
+                if focus_changed
+                    && let Some(outcome) = perf_orchestrator
+                        .on_focused_window_changed(live.focused_window())
+                        .await
+                {
+                    current_perf_mode = outcome.mode;
                     let _ = ui_tx.send(UiEvent::PerfOutcomeApplied {
                         mode: outcome.mode,
                         recommended_dnd: outcome.recommended_dnd,
                     });
+                    if !ephemeral {
+                        let _ = wp_controller
+                            .sync_smart_mute(
+                                &audio,
+                                &latest_audio_snap,
+                                current_perf_mode,
+                                gaming_mute_wallpaper,
+                            )
+                            .await;
+                    }
+                }
+                let occluded = compute_output_occlusion(&live, &niri_outputs, None);
+                last_occluded = occluded;
+                latest_niri_state = live;
+                if !ephemeral {
+                    sync_wp_controller_prefs_from_disk(&mut wp_controller);
+                    let _ = wp_controller
+                        .sync_smart_pause(occluded, current_perf_mode, gaming_pause_wallpaper)
+                        .await;
+                }
+            }
+            Some(audio_snap) = audio_internal_rx.recv() => {
+                latest_audio_snap = audio_snap;
+                if !ephemeral {
+                    sync_wp_controller_prefs_from_disk(&mut wp_controller);
+                    let _ = wp_controller
+                        .sync_smart_mute(
+                            &audio,
+                            &latest_audio_snap,
+                            current_perf_mode,
+                            gaming_mute_wallpaper,
+                        )
+                        .await;
                 }
             }
             maybe_cmd = cmd_rx.recv() => {
@@ -412,7 +616,9 @@ async fn run_backend_worker(
                     }
                     BackendCommand::FocusWorkspaceIndex(idx) => {
                         if let Some(ref niri) = niri_client {
-                            let _ = niri.action(NiriAction::FocusWorkspace(WorkspaceReference::Index(idx))).await;
+                            let _ = niri
+                                .action(NiriAction::FocusWorkspace(WorkspaceReference::Index(idx)))
+                                .await;
                         }
                     }
                     BackendCommand::StepWorkspace(dir) => {
@@ -428,6 +634,13 @@ async fn run_backend_worker(
                     BackendCommand::FocusWindow(win_id) => {
                         if let Some(ref niri) = niri_client {
                             let _ = niri.focus_window(win_id).await;
+                        }
+                    }
+                    BackendCommand::CloseWindow(win_id) => {
+                        if let Some(ref niri) = niri_client {
+                            let _ = niri
+                                .action(NiriAction::CloseWindow { id: Some(win_id) })
+                                .await;
                         }
                     }
                     BackendCommand::ToggleOverview => {
@@ -491,7 +704,10 @@ async fn run_backend_worker(
                             let _ = nm.set_wifi_enabled(enabled).await;
                             let status = nm.status().await.ok();
                             let access_points = nm.list_access_points().await.unwrap_or_default();
-                            let _ = ui_tx.send(UiEvent::NetworkUpdated { status, access_points });
+                            let _ = ui_tx.send(UiEvent::NetworkUpdated {
+                                status,
+                                access_points,
+                            });
                         }
                     }
                     BackendCommand::RequestWifiScan => {
@@ -499,7 +715,10 @@ async fn run_backend_worker(
                             let _ = nm.request_wifi_scan().await;
                             let status = nm.status().await.ok();
                             let access_points = nm.list_access_points().await.unwrap_or_default();
-                            let _ = ui_tx.send(UiEvent::NetworkUpdated { status, access_points });
+                            let _ = ui_tx.send(UiEvent::NetworkUpdated {
+                                status,
+                                access_points,
+                            });
                         }
                     }
                     BackendCommand::ConnectWifi { ssid } => {
@@ -507,7 +726,10 @@ async fn run_backend_worker(
                             let _ = nm.connect_wifi(&ssid, None).await;
                             let status = nm.status().await.ok();
                             let access_points = nm.list_access_points().await.unwrap_or_default();
-                            let _ = ui_tx.send(UiEvent::NetworkUpdated { status, access_points });
+                            let _ = ui_tx.send(UiEvent::NetworkUpdated {
+                                status,
+                                access_points,
+                            });
                         }
                     }
                     BackendCommand::DisconnectWifi => {
@@ -515,14 +737,20 @@ async fn run_backend_worker(
                             let _ = nm.disconnect_wifi().await;
                             let status = nm.status().await.ok();
                             let access_points = nm.list_access_points().await.unwrap_or_default();
-                            let _ = ui_tx.send(UiEvent::NetworkUpdated { status, access_points });
+                            let _ = ui_tx.send(UiEvent::NetworkUpdated {
+                                status,
+                                access_points,
+                            });
                         }
                     }
                     BackendCommand::RefreshNetwork => {
                         if let Some(ref nm) = nm_client {
                             let status = nm.status().await.ok();
                             let access_points = nm.list_access_points().await.unwrap_or_default();
-                            let _ = ui_tx.send(UiEvent::NetworkUpdated { status, access_points });
+                            let _ = ui_tx.send(UiEvent::NetworkUpdated {
+                                status,
+                                access_points,
+                            });
                         }
                     }
                     BackendCommand::SetBluetoothPowered(powered) => {
@@ -540,7 +768,10 @@ async fn run_backend_worker(
                             let _ = ui_tx.send(UiEvent::BluetoothUpdated(snap));
                         }
                     }
-                    BackendCommand::SetBluetoothDeviceConnected { object_path, connect } => {
+                    BackendCommand::SetBluetoothDeviceConnected {
+                        object_path,
+                        connect,
+                    } => {
                         if let Some(ref bz) = bluez_client {
                             if connect {
                                 let _ = bz.connect_device(&object_path).await;
@@ -553,13 +784,30 @@ async fn run_backend_worker(
                         }
                     }
                     BackendCommand::ApplyPerfMode { mode, auto_enabled } => {
+                        current_perf_mode = mode;
                         perf_orchestrator.set_auto_enabled(auto_enabled);
                         if !ephemeral {
                             let outcome = perf_orchestrator.apply_mode(mode, false).await;
+                            current_perf_mode = outcome.mode;
                             let _ = ui_tx.send(UiEvent::PerfOutcomeApplied {
                                 mode: outcome.mode,
                                 recommended_dnd: outcome.recommended_dnd,
                             });
+                            let _ = wp_controller
+                                .sync_smart_pause(
+                                    last_occluded,
+                                    current_perf_mode,
+                                    gaming_pause_wallpaper,
+                                )
+                                .await;
+                            let _ = wp_controller
+                                .sync_smart_mute(
+                                    &audio,
+                                    &latest_audio_snap,
+                                    current_perf_mode,
+                                    gaming_mute_wallpaper,
+                                )
+                                .await;
                         }
                     }
                     BackendCommand::SetIdleInhibited(inhibited) => {
@@ -570,7 +818,10 @@ async fn run_backend_worker(
                             && let Some(ref lg) = logind_mgr
                         {
                             logind_inhibit_guard = lg
-                                .inhibit_idle_sleep("selandia-shell", "User enabled Stay-Awake mode")
+                                .inhibit_idle_sleep(
+                                    "selandia-shell",
+                                    "User enabled Stay-Awake mode",
+                                )
                                 .await
                                 .ok();
                         }
@@ -607,8 +858,6 @@ async fn run_backend_worker(
                             && allow_compositor_connect
                         {
                             tokio::spawn(async move {
-                                // Allow Omni-Ray layer surface keyboard grab to release cleanly
-                                // so the underlying Niri window receives the injected paste chord.
                                 tokio::time::sleep(Duration::from_millis(35)).await;
                                 let _ = tokio::task::spawn_blocking(move || {
                                     if let Ok(mut vkbd) = VirtualKeyboard::connect() {
@@ -634,29 +883,341 @@ async fn run_backend_worker(
                         }
                     }
                     BackendCommand::OpenStudio(tab_opt) => {
-                        // Reap finished child if any
-                        if let Some(ref mut ch) = studio_child
-                            && ch.try_wait().ok().flatten().is_some()
-                        {
-                            studio_child = None;
-                        }
                         if !ephemeral {
-                            if studio_child.is_none() {
-                                studio_child = spawn_studio_child(tab_opt);
-                            } else if let Some(tab) = tab_opt {
-                                // Forward tab selection via single-instance activation
-                                let _ = spawn_studio_child(Some(tab));
+                            let running_pid = active_studio_pid.load(Ordering::SeqCst);
+                            if running_pid == 0 {
+                                if let Some(mut ch) = spawn_studio_child(tab_opt) {
+                                    let pid = ch.id().unwrap_or(0);
+                                    active_studio_pid.store(pid, Ordering::SeqCst);
+                                    let (kill_tx, kill_rx) = oneshot::channel::<()>();
+                                    studio_kill_tx = Some(kill_tx);
+
+                                    let pid_slot = Arc::clone(&active_studio_pid);
+                                    let ui_tx_exit = ui_tx.clone();
+                                    tokio::spawn(async move {
+                                        tokio::select! {
+                                            _ = ch.wait() => {}
+                                            _ = kill_rx => {
+                                                let _ = ch.kill().await;
+                                                let _ = ch.wait().await;
+                                            }
+                                        }
+                                        let _ = pid_slot.compare_exchange(
+                                            pid,
+                                            0,
+                                            Ordering::SeqCst,
+                                            Ordering::SeqCst,
+                                        );
+                                        let _ = ui_tx_exit.send(UiEvent::StudioProcessExited {
+                                            pid: (pid > 0).then_some(pid),
+                                        });
+                                    });
+                                } else {
+                                    let _ = ui_tx.send(UiEvent::StudioProcessExited { pid: None });
+                                }
+                            } else {
+                                // Single-instance GApplication re-activation (switches tab & presents window)
+                                if let Some(mut fwd) = spawn_studio_child(tab_opt) {
+                                    tokio::spawn(async move {
+                                        let _ = fwd.wait().await;
+                                    });
+                                }
                             }
                         }
                     }
                     BackendCommand::CloseStudio => {
-                        if let Some(mut ch) = studio_child.take() {
-                            let _ = ch.kill().await;
+                        if let Some(ktx) = studio_kill_tx.take() {
+                            let _ = ktx.send(());
                         }
                     }
+                    BackendCommand::WallpaperCycleNext => {
+                        if !ephemeral {
+                            sync_wp_controller_prefs_from_disk(&mut wp_controller);
+                            let next_opt = {
+                                let lib = wp_library.read().await;
+                                wp_controller
+                                    .select_next_wallpaper(
+                                        &lib.items,
+                                        &WallpaperLibraryFilter::default(),
+                                    )
+                                    .cloned()
+                            };
+                            if let Some(item) = next_opt {
+                                let assets = wp_library.read().await.assets_dir.clone();
+                                let primary_out =
+                                    primary_output_name(&latest_niri_state, &niri_outputs);
+                                if let Ok(act) = wp_controller
+                                    .apply_wallpaper(
+                                        &item,
+                                        primary_out.as_deref(),
+                                        assets.as_deref(),
+                                    )
+                                    .await
+                                {
+                                    dispatch_wallpaper_render_action(act, &ui_tx);
+                                }
+                            }
+                        }
+                    }
+                    BackendCommand::WallpaperApplyPath(path) => {
+                        if !ephemeral {
+                            sync_wp_controller_prefs_from_disk(&mut wp_controller);
+                            let (item_opt, assets) = {
+                                let lib = wp_library.read().await;
+                                (
+                                    resolve_wallpaper_item_for_path(
+                                        &path,
+                                        &lib,
+                                        wp_controller.state(),
+                                    ),
+                                    lib.assets_dir.clone(),
+                                )
+                            };
+                            if let Some(item) = item_opt {
+                                let primary_out =
+                                    primary_output_name(&latest_niri_state, &niri_outputs);
+                                if let Ok(act) = wp_controller
+                                    .apply_wallpaper(
+                                        &item,
+                                        primary_out.as_deref(),
+                                        assets.as_deref(),
+                                    )
+                                    .await
+                                {
+                                    dispatch_wallpaper_render_action(act, &ui_tx);
+                                    let _ = wp_controller
+                                        .sync_smart_pause(
+                                            last_occluded,
+                                            current_perf_mode,
+                                            gaming_pause_wallpaper,
+                                        )
+                                        .await;
+                                    let _ = wp_controller
+                                        .sync_smart_mute(
+                                            &audio,
+                                            &latest_audio_snap,
+                                            current_perf_mode,
+                                            gaming_mute_wallpaper,
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                    BackendCommand::ToggleScreenRecord => {
+                        if ephemeral {
+                            if let Some(started) = ephemeral_rec_started.take() {
+                                let dur = started.elapsed().as_millis() as u64;
+                                let _ = ui_tx.send(UiEvent::ScreenRecordingChanged {
+                                    active: false,
+                                    elapsed_ms: 0,
+                                    finished: Some(ScreenRecordingResult {
+                                        output_path: PathBuf::from("/tmp/ephemeral.mp4"),
+                                        duration_ms: dur,
+                                        file_size_bytes: 0,
+                                    }),
+                                    error: None,
+                                });
+                            } else {
+                                ephemeral_rec_started = Some(Instant::now());
+                                let _ = ui_tx.send(UiEvent::ScreenRecordingChanged {
+                                    active: true,
+                                    elapsed_ms: 0,
+                                    finished: None,
+                                    error: None,
+                                });
+                            }
+                        } else if screen_recorder.status().active {
+                            match screen_recorder.stop().await {
+                                Ok(res) => {
+                                    let _ = ui_tx.send(UiEvent::ScreenRecordingChanged {
+                                        active: false,
+                                        elapsed_ms: 0,
+                                        finished: res,
+                                        error: None,
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = ui_tx.send(UiEvent::ScreenRecordingChanged {
+                                        active: false,
+                                        elapsed_ms: 0,
+                                        finished: None,
+                                        error: Some(err.to_string()),
+                                    });
+                                }
+                            }
+                        } else {
+                            match screen_recorder.start(&ScreenRecorderConfig::default()) {
+                                Ok(st) => {
+                                    let _ = ui_tx.send(UiEvent::ScreenRecordingChanged {
+                                        active: st.active,
+                                        elapsed_ms: st.elapsed_ms,
+                                        finished: None,
+                                        error: None,
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = ui_tx.send(UiEvent::ScreenRecordingChanged {
+                                        active: false,
+                                        elapsed_ms: 0,
+                                        finished: None,
+                                        error: Some(err.to_string()),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    BackendCommand::RunScreenOcr { preferred_lang } => {
+                        if !ephemeral {
+                            let ui_ocr = ui_tx.clone();
+                            tokio::spawn(async move {
+                                let res = run_screen_ocr(preferred_lang.as_deref(), true)
+                                    .await
+                                    .map_err(|e| e.to_string());
+                                let _ = ui_ocr.send(UiEvent::OcrCaptureFinished(res));
+                            });
+                        }
+                    }
+                    BackendCommand::TrayActivate {
+                        registered_id,
+                        x,
+                        y,
+                    } => {
+                        if let Some(ref conn) = sni_conn {
+                            let c = conn.clone();
+                            tokio::spawn(async move {
+                                if let Ok(client) =
+                                    SniItemClient::from_registered_id(c, &registered_id)
+                                {
+                                    let _ = client.activate(x, y).await;
+                                }
+                            });
+                        }
+                    }
+                    BackendCommand::TraySecondaryActivate {
+                        registered_id,
+                        x,
+                        y,
+                    } => {
+                        if let Some(ref conn) = sni_conn {
+                            let c = conn.clone();
+                            tokio::spawn(async move {
+                                if let Ok(client) =
+                                    SniItemClient::from_registered_id(c, &registered_id)
+                                {
+                                    let _ = client.secondary_activate(x, y).await;
+                                }
+                            });
+                        }
+                    }
+                    BackendCommand::TrayContextMenu {
+                        registered_id,
+                        x,
+                        y,
+                    } => {
+                        if let Some(ref conn) = sni_conn {
+                            let c = conn.clone();
+                            tokio::spawn(async move {
+                                if let Ok(client) =
+                                    SniItemClient::from_registered_id(c, &registered_id)
+                                {
+                                    let _ = client.context_menu(x, y).await;
+                                }
+                            });
+                        }
+                    }
+                    BackendCommand::TrayScroll {
+                        registered_id,
+                        delta,
+                        orientation,
+                    } => {
+                        if let Some(ref conn) = sni_conn {
+                            let c = conn.clone();
+                            tokio::spawn(async move {
+                                if let Ok(client) =
+                                    SniItemClient::from_registered_id(c, &registered_id)
+                                {
+                                    let _ = client.scroll(delta, orientation).await;
+                                }
+                            });
+                        }
+                    }
+                    BackendCommand::TrayFetchMenu {
+                        registered_id,
+                        menu_path,
+                    } => {
+                        if let Some(ref conn) = sni_conn {
+                            let c = conn.clone();
+                            let ui_m = ui_tx.clone();
+                            tokio::spawn(async move {
+                                if let Ok(client) =
+                                    SniItemClient::from_registered_id(c, &registered_id)
+                                    && let Ok(menu_client) = client.menu_client(&menu_path)
+                                    && let Ok((_rev, root)) = menu_client.fetch_full_menu().await
+                                {
+                                    let _ = ui_m.send(UiEvent::TrayMenuFetched {
+                                        registered_id,
+                                        menu_path,
+                                        root,
+                                    });
+                                }
+                            });
+                        }
+                    }
+                    BackendCommand::TrayMenuClick {
+                        registered_id,
+                        menu_path,
+                        item_id,
+                    } => {
+                        if let Some(ref conn) = sni_conn {
+                            let c = conn.clone();
+                            tokio::spawn(async move {
+                                if let Ok(client) =
+                                    SniItemClient::from_registered_id(c, &registered_id)
+                                    && let Ok(menu_client) = client.menu_client(&menu_path)
+                                {
+                                    let _ = menu_client.click_item(item_id).await;
+                                }
+                            });
+                        }
+                    }
+                    BackendCommand::StartAiStream {
+                        request_id,
+                        conversation_id,
+                        settings,
+                        messages,
+                    } => match stream_chat_completion(&settings, messages) {
+                        Ok((mut rx, cancel_handle)) => {
+                            let _ = ui_tx.send(UiEvent::AiStreamStarted {
+                                request_id,
+                                conversation_id: conversation_id.clone(),
+                                cancel_handle,
+                            });
+                            let ui_ai = ui_tx.clone();
+                            tokio::spawn(async move {
+                                while let Some(event) = rx.recv().await {
+                                    let _ = ui_ai.send(UiEvent::AiStreamChunk {
+                                        request_id,
+                                        conversation_id: conversation_id.clone(),
+                                        event,
+                                    });
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            let _ = ui_tx.send(UiEvent::AiStreamChunk {
+                                request_id,
+                                conversation_id,
+                                event: AiStreamEvent::Error(err.to_string()),
+                            });
+                        }
+                    },
                     BackendCommand::ExecutePower(kind) => {
                         if ephemeral {
-                            tracing::info!(?kind, "ephemeral mode: skipping destructive power action");
+                            tracing::info!(
+                                ?kind,
+                                "ephemeral mode: skipping destructive power action"
+                            );
                             continue;
                         }
                         match kind {
@@ -700,13 +1261,7 @@ async fn run_backend_worker(
                                     let err_msg = if outcome.authorized {
                                         None
                                     } else {
-                                        Some(
-                                            outcome
-                                                .error_messages
-                                                .first()
-                                                .cloned()
-                                                .unwrap_or_else(|| "密码验证未通过，请重试".to_string()),
-                                        )
+                                        outcome.error_messages.first().cloned()
                                     };
                                     let _ = ui_tx_pk.send(UiEvent::PolkitAuthFinished {
                                         cookie: cookie_clone,
@@ -729,8 +1284,12 @@ async fn run_backend_worker(
         }
     }
 
-    if let Some(mut ch) = studio_child.take() {
-        let _ = ch.kill().await;
+    if let Some(ktx) = studio_kill_tx.take() {
+        let _ = ktx.send(());
+    }
+    if !ephemeral {
+        let _ = screen_recorder.stop().await;
+        wp_controller.stop_external_renderer().await;
     }
 }
 
@@ -740,6 +1299,137 @@ trait PipeOk: Sized {
     }
 }
 impl<T> PipeOk for T {}
+
+fn primary_output_name(
+    live: &NiriLiveState,
+    outputs: &HashMap<String, NiriOutput>,
+) -> Option<String> {
+    live.focused_workspace()
+        .and_then(|w| w.output.clone())
+        .or_else(|| outputs.keys().next().cloned())
+}
+
+fn sync_wp_controller_prefs_from_disk(ctrl: &mut WallpaperBackendController) {
+    let disk_path = WallpaperStateFile::default_path();
+    if let Ok(fresh) = WallpaperStateFile::load_from(&disk_path) {
+        let st = ctrl.state_mut();
+        st.engine = fresh.engine;
+        st.audio = fresh.audio;
+        st.playlist = fresh.playlist;
+        st.favorites = fresh.favorites;
+        st.rating_filter = fresh.rating_filter;
+    }
+}
+
+fn resolve_wallpaper_item_for_path(
+    raw_path: &str,
+    lib: &WallpaperLibrarySnapshot,
+    state: &WallpaperStateFile,
+) -> Option<WallpaperItem> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(found) = lib.items.iter().find(|it| {
+        it.canonical_key == trimmed
+            || it.media_path == Path::new(trimmed)
+            || it.id == trimmed
+            || it.workshop_id.as_deref() == Some(trimmed)
+    }) {
+        return Some(found.clone());
+    }
+
+    let path = Path::new(trimmed);
+    if path.is_dir() {
+        let proj = path.join("project.json");
+        if proj.is_file() {
+            return parse_workshop_project_dir(path, &proj, state);
+        }
+    } else if path.is_file() {
+        if let Some(parent) = path.parent() {
+            let proj = parent.join("project.json");
+            if proj.is_file()
+                && let Some(item) = parse_workshop_project_dir(parent, &proj, state)
+            {
+                return Some(item);
+            }
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let kind = if matches!(
+            ext.as_str(),
+            "mp4" | "webm" | "mkv" | "mov" | "m4v" | "avi"
+        ) {
+            WallpaperKind::Video
+        } else {
+            WallpaperKind::Image
+        };
+        let preview = (kind == WallpaperKind::Image).then(|| path.to_path_buf());
+        return Some(WallpaperItem {
+            id: sha256_hex(trimmed.as_bytes())[..16].to_string(),
+            workshop_id: None,
+            title: path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Wallpaper")
+                .to_string(),
+            kind,
+            source: WallpaperSource::Local,
+            canonical_key: trimmed.to_string(),
+            project_dir: None,
+            media_path: path.to_path_buf(),
+            preview_path: preview,
+            tags: Vec::new(),
+            resolution: WallpaperResolution::Unknown,
+            dimensions: None,
+            aspect: AspectCategory::Standard16x9,
+            content_rating: "Everyone".to_string(),
+            favorite: state.is_favorite(trimmed),
+            file_size_bytes: std::fs::metadata(path).map_or(0, |m| m.len()),
+            modified_unix_secs: 0,
+        });
+    }
+    None
+}
+
+fn dispatch_wallpaper_render_action(
+    action: WallpaperRenderAction,
+    ui_tx: &mpsc::UnboundedSender<UiEvent>,
+) {
+    match action {
+        WallpaperRenderAction::NativeGtkCrossfade { image_path } => {
+            let _ = ui_tx.send(UiEvent::WallpaperBackdropUpdated {
+                image_path: Some(image_path),
+                fallback_notice: None,
+            });
+        }
+        WallpaperRenderAction::ExternalMpvpaper {
+            backdrop_fallback, ..
+        }
+        | WallpaperRenderAction::ExternalSceneEngine {
+            backdrop_fallback, ..
+        } => {
+            let _ = ui_tx.send(UiEvent::WallpaperBackdropUpdated {
+                image_path: backdrop_fallback,
+                fallback_notice: None,
+            });
+        }
+        WallpaperRenderAction::FallbackPreview {
+            preview_path,
+            status_zh,
+            status_en,
+            ..
+        } => {
+            let _ = ui_tx.send(UiEvent::WallpaperBackdropUpdated {
+                image_path: preview_path,
+                fallback_notice: Some((status_zh, status_en)),
+            });
+        }
+    }
+}
 
 fn resolve_host_theme_targets() -> Option<ThemeTargetPaths> {
     let config_home = env::var_os("XDG_CONFIG_HOME")
@@ -807,7 +1497,6 @@ fn spawn_session_locker_detached() {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Ok(mut child) = cmd.spawn() {
-        // Reap cleanly on a detached thread so `selandia-lock` never leaves a zombie!
         std::thread::spawn(move || {
             let _ = child.wait();
         });
