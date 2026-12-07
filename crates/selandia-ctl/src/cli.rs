@@ -1,12 +1,12 @@
-//! Command-line parser for `selandia-ctl` supporting both modern subcommands
-//! and 100% drop-in compatibility aliases from legacy `niri/scripts/desktop` and `binds/*.kdl`.
+//! Command-line parser for `selandia-ctl` supporting all v2 protocol commands,
+//! 10 `StudioTab` domains, and 100% drop-in compatibility aliases from `niri/scripts/desktop` and `binds/*.kdl`.
 
 use std::path::PathBuf;
 
-use selandia_design::find_preset;
+use selandia_design::{CornerProfile, EyeCareMode, find_preset};
 use selandia_ipc::{
-    DaemonRequest, MediaCommand, MonkeyAction, OsdPayload, PerfMode, ShellSurface, StudioTab,
-    SurfaceAction,
+    DaemonRequest, DockEdge, MediaCommand, MonkeyAction, OsdPayload, PerfMode, ShellSurface,
+    StudioTab, SurfaceAction, UiLocale,
 };
 use thiserror::Error;
 
@@ -14,7 +14,7 @@ use thiserror::Error;
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CliParseError {
     #[error(
-        "missing subcommand (expected e.g. launcher, clipboard, quick, studio, notifications, dnd, power, bar-toggle, osd, volume, brightness, media, perf-cycle, perf-set, perf-status, wallpaper, theme-reload, lock, launch, color-pick, status, ping, events, monkey)"
+        "missing subcommand (expected e.g. launcher, clipboard, quick, ai, studio, notifications, dnd, power, bar-toggle, dock-edge, locale, record, ocr, osd, volume, brightness, media, perf-cycle, perf-set, perf-status, wallpaper, theme-reload, lock, launch, color-pick, status, ping, events, monkey)"
     )]
     MissingCommand,
 
@@ -114,6 +114,10 @@ pub enum CliCommand {
     BrightnessSet { percent: u8 },
     /// Query and display current 4-stage performance profile & auto-game state.
     PerfStatus,
+    /// Query and display current hardware screen-recording status (`record status`).
+    RecordStatus,
+    /// Toggle UI language (`zh_CN` <-> `en_US`) computed against current daemon snapshot.
+    LocaleToggle,
     /// Lock session via daemon RPC with direct `execvp("selandia-lock")` fallback if unreachable.
     Lock,
     /// Fast direct `execvp` application launcher without spawning Python.
@@ -137,45 +141,94 @@ pub struct CliInvocation {
     pub command: CliCommand,
 }
 
-/// Map both canonical Studio slugs and legacy 25-tab `niri/scripts/desktop` page aliases
-/// to one of the 6 consolidated `StudioTab` domains.
+/// Map canonical 10-domain Studio slugs, Wave 3 6-domain aliases, and all 25+ legacy
+/// `niri/scripts/desktop` page slugs to one of the 10 [`StudioTab`] domains.
 pub fn resolve_studio_tab_alias(raw: &str) -> Option<StudioTab> {
     let normalized = raw.trim().to_ascii_lowercase();
     if let Some(tab) = StudioTab::from_slug(&normalized) {
         return Some(tab);
     }
     match normalized.as_str() {
-        // Domain 1: Visual & Themes
-        "appearance" | "wallpapers" | "theme" | "desktop" | "preferences" | "language" => {
-            Some(StudioTab::VisualThemes)
-        }
-        // Domain 2: Display & Niri Layout
-        "displays" | "monitors" | "capture" => Some(StudioTab::DisplayLayout),
-        // Domain 3: Audio & Streams
-        "sound" | "volume-settings" => Some(StudioTab::AudioStreams),
-        // Domain 4: Network & Bluetooth
-        "network" | "wifi" | "bluetooth" | "bt" | "remote" => Some(StudioTab::NetworkBluetooth),
-        // Domain 5: Performance & Hardware
-        "performance" | "hardware" | "gaming" | "system" | "monitor" | "power-settings"
-        | "storage" | "virtualization" => Some(StudioTab::PerformanceHardware),
-        // Domain 6: Keybinds, Snapshots & Config
-        "shortcuts" | "configs" | "config" | "backup" | "input" | "security" | "applications"
-        | "time" | "startup" | "services" | "logs" | "packages" | "ai" | "calendar" => {
-            Some(StudioTab::KeybindsConfig)
-        }
+        "preferences" => Some(StudioTab::Appearance),
+        "power-settings" => Some(StudioTab::PerformanceGaming),
+        "time" | "calendar" => Some(StudioTab::NotificationsKeybinds),
         _ => None,
     }
 }
 
 /// Top-level direct Studio tab aliases accepted as first-class subcommands
-/// (e.g. `selandia-ctl appearance`, `selandia-ctl sound`, `selandia-ctl shortcuts`).
+/// (e.g. `selandia-ctl appearance`, `selandia-ctl wallpapers`, `selandia-ctl storage-services`).
+///
+/// Note: `notifications`, `ai`, `ocr`, and `wallpaper` are dedicated first-class shell actions
+/// at the top level (`Mod+N`, `Mod+A`, `Mod+Shift+O`, `Mod+Ctrl+T`) and map to Studio tabs when
+/// passed as arguments to `selandia-ctl studio <tab>`.
 fn parse_direct_studio_subcommand(cmd: &str) -> Option<StudioTab> {
     match cmd {
-        "appearance" | "wallpapers" | "displays" | "sound" | "network" | "bluetooth"
-        | "performance" | "shortcuts" | "configs" | "config" | "backup" | "gaming" | "hardware"
-        | "system" | "monitor" | "input" | "desktop" | "power-settings" | "preferences"
-        | "security" | "storage" | "applications" | "language" | "time" | "startup"
-        | "services" | "logs" | "packages" | "remote" | "capture" | "virtualization" | "ai"
+        // Canonical 10-domain Studio slugs
+        "appearance"
+        | "wallpapers"
+        | "display-input"
+        | "display_input"
+        | "audio-capture"
+        | "audio_capture"
+        | "network-remote"
+        | "network_remote"
+        | "performance-gaming"
+        | "performance_gaming"
+        | "storage-services"
+        | "storage_services"
+        | "packages-security"
+        | "packages_security"
+        | "notifications-keybinds"
+        | "notifications_keybinds"
+        | "configs-audit"
+        | "configs_audit"
+        // Legacy Wave 3 6-domain slugs
+        | "visual-themes"
+        | "visual_themes"
+        | "display-layout"
+        | "display_layout"
+        | "audio-streams"
+        | "audio_streams"
+        | "network-bluetooth"
+        | "network_bluetooth"
+        | "performance-hardware"
+        | "performance_hardware"
+        | "keybinds-config"
+        | "keybinds_config"
+        // All legacy page subcommand aliases
+        | "displays"
+        | "input"
+        | "desktop"
+        | "applications"
+        | "sound"
+        | "capture"
+        | "network"
+        | "bluetooth"
+        | "remote"
+        | "performance"
+        | "gaming"
+        | "hardware"
+        | "monitor"
+        | "power-settings"
+        | "storage"
+        | "services"
+        | "logs"
+        | "packages"
+        | "virtualization"
+        | "security"
+        | "notification-rules"
+        | "shortcuts"
+        | "startup"
+        | "configs"
+        | "config"
+        | "backup"
+        | "system"
+        | "audit"
+        | "health"
+        | "preferences"
+        | "language"
+        | "time"
         | "calendar" => resolve_studio_tab_alias(cmd),
         _ => None,
     }
@@ -272,7 +325,9 @@ where
 /// Parse CLI argument tokens (excluding `argv[0]`) directly into a [`DaemonRequest`].
 ///
 /// Subcommands that map 1:1 to a daemon RPC return that `DaemonRequest`; `lock` returns
-/// `DaemonRequest::LockSession`, and `perf-status` returns `DaemonRequest::GetStateSnapshot`.
+/// `DaemonRequest::LockSession`, `perf-status` and `record status` return
+/// `DaemonRequest::GetStateSnapshot`, and `locale toggle` returns `DaemonRequest::SetLocale`
+/// toggled against `UiLocale::from_env()`.
 pub fn parse_cli_request<I, S>(args: I) -> Result<DaemonRequest, CliParseError>
 where
     I: IntoIterator<Item = S>,
@@ -282,7 +337,10 @@ where
     match invocation.command {
         CliCommand::Rpc(req) => Ok(req),
         CliCommand::Lock => Ok(DaemonRequest::LockSession),
-        CliCommand::PerfStatus => Ok(DaemonRequest::GetStateSnapshot),
+        CliCommand::PerfStatus | CliCommand::RecordStatus => Ok(DaemonRequest::GetStateSnapshot),
+        CliCommand::LocaleToggle => Ok(DaemonRequest::SetLocale {
+            locale: UiLocale::from_env().toggle(),
+        }),
         CliCommand::VolumeSet { percent } => Ok(DaemonRequest::Osd(OsdPayload::Volume {
             percent,
             muted: percent == 0,
@@ -315,7 +373,16 @@ where
     }
 }
 
-fn parse_surface_action_flag(cmd: &str, rest: &[String]) -> Result<Option<SurfaceAction>, CliParseError> {
+fn parse_surface_action_flag(
+    cmd: &str,
+    rest: &[String],
+) -> Result<Option<SurfaceAction>, CliParseError> {
+    if rest.len() > 1 {
+        return Err(CliParseError::InvalidArgument {
+            command: cmd.to_string(),
+            reason: format!("unexpected trailing argument '{}'", rest[1]),
+        });
+    }
     let Some(first) = rest.first().map(String::as_str) else {
         return Ok(None);
     };
@@ -598,9 +665,83 @@ fn parse_osd_command(cmd: &str, rest: &[String]) -> Result<OsdPayload, CliParseE
     }
 }
 
+fn parse_ratio_in_range(
+    cmd: &str,
+    flag: &str,
+    raw: &str,
+    min: f32,
+    max: f32,
+) -> Result<f32, CliParseError> {
+    let trimmed = raw.trim();
+    let value = if let Some(pct_str) = trimmed.strip_suffix('%') {
+        let pct = pct_str.trim().parse::<f32>().map_err(|_| {
+            CliParseError::InvalidArgument {
+                command: cmd.to_string(),
+                reason: format!("invalid {flag} percentage '{raw}'"),
+            }
+        })?;
+        pct / 100.0
+    } else {
+        trimmed
+            .parse::<f32>()
+            .map_err(|_| CliParseError::InvalidArgument {
+                command: cmd.to_string(),
+                reason: format!("invalid {flag} float '{raw}'"),
+            })?
+    };
+
+    if !value.is_finite() || value < min - 1e-5 || value > max + 1e-5 {
+        return Err(CliParseError::InvalidArgument {
+            command: cmd.to_string(),
+            reason: format!("{flag} value '{raw}' out of range {min:.2}..={max:.2}"),
+        });
+    }
+    Ok(value.clamp(min, max))
+}
+
+fn parse_dock_edge_arg(cmd: &str, flag: &str, raw: &str) -> Result<DockEdge, CliParseError> {
+    DockEdge::from_slug(raw).ok_or_else(|| CliParseError::InvalidArgument {
+        command: cmd.to_string(),
+        reason: format!("invalid {flag} '{raw}' (expected left|right|top|bottom)"),
+    })
+}
+
+fn parse_eye_care_arg(cmd: &str, raw: &str) -> Result<String, CliParseError> {
+    EyeCareMode::from_slug(raw)
+        .map(|m| m.as_str().to_string())
+        .ok_or_else(|| CliParseError::InvalidArgument {
+            command: cmd.to_string(),
+            reason: format!("invalid --eye-care '{raw}' (expected standard|comfort|night_warm)"),
+        })
+}
+
+fn parse_corner_profile_arg(cmd: &str, raw: &str) -> Result<String, CliParseError> {
+    CornerProfile::from_slug(raw)
+        .map(|p| p.as_str().to_string())
+        .ok_or_else(|| CliParseError::InvalidArgument {
+            command: cmd.to_string(),
+            reason: format!(
+                "invalid --corner '{raw}' (expected architectural_crisp|soft_tactile|technical_chamfer)"
+            ),
+        })
+}
+
+fn parse_locale_strict(cmd: &str, flag: &str, raw: &str) -> Result<UiLocale, CliParseError> {
+    UiLocale::try_from_code(raw).ok_or_else(|| CliParseError::InvalidArgument {
+        command: cmd.to_string(),
+        reason: format!("invalid {flag} '{raw}' (expected zh_CN|en_US)"),
+    })
+}
+
 fn parse_theme_reload(cmd: &str, rest: &[String]) -> Result<DaemonRequest, CliParseError> {
     let mut preset: Option<String> = None;
     let mut dark: Option<bool> = None;
+    let mut eye_care: Option<String> = None;
+    let mut corner_profile: Option<String> = None;
+    let mut rail_edge: Option<DockEdge> = None;
+    let mut locale: Option<UiLocale> = None;
+    let mut opacity_override: Option<f32> = None;
+    let mut font_scale: Option<f32> = None;
     let mut positional_idx = 0usize;
     let mut i = 0usize;
 
@@ -636,10 +777,131 @@ fn parse_theme_reload(cmd: &str, rest: &[String]) -> Result<DaemonRequest, CliPa
                 preset = Some(normalize_preset_id(val));
                 i += 1;
             }
+            "--edge" | "--rail-edge" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err(CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: format!("missing edge after {tok} (expected left|right|top|bottom)"),
+                    });
+                };
+                rail_edge = Some(parse_dock_edge_arg(cmd, tok, val)?);
+                i += 2;
+            }
+            _ if tok.starts_with("--edge=") => {
+                rail_edge = Some(parse_dock_edge_arg(cmd, "--edge", &tok["--edge=".len()..])?);
+                i += 1;
+            }
+            _ if tok.starts_with("--rail-edge=") => {
+                rail_edge = Some(parse_dock_edge_arg(
+                    cmd,
+                    "--rail-edge",
+                    &tok["--rail-edge=".len()..],
+                )?);
+                i += 1;
+            }
+            "--eye-care" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err(CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: "missing mode after --eye-care (expected standard|comfort|night_warm)"
+                            .to_string(),
+                    });
+                };
+                eye_care = Some(parse_eye_care_arg(cmd, val)?);
+                i += 2;
+            }
+            _ if tok.starts_with("--eye-care=") => {
+                eye_care = Some(parse_eye_care_arg(cmd, &tok["--eye-care=".len()..])?);
+                i += 1;
+            }
+            "--corner" | "--corner-profile" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err(CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: format!(
+                            "missing profile after {tok} (expected architectural_crisp|soft_tactile|technical_chamfer)"
+                        ),
+                    });
+                };
+                corner_profile = Some(parse_corner_profile_arg(cmd, val)?);
+                i += 2;
+            }
+            _ if tok.starts_with("--corner=") => {
+                corner_profile = Some(parse_corner_profile_arg(cmd, &tok["--corner=".len()..])?);
+                i += 1;
+            }
+            _ if tok.starts_with("--corner-profile=") => {
+                corner_profile = Some(parse_corner_profile_arg(
+                    cmd,
+                    &tok["--corner-profile=".len()..],
+                )?);
+                i += 1;
+            }
+            "--locale" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err(CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: "missing locale after --locale (expected zh_CN|en_US)".to_string(),
+                    });
+                };
+                locale = Some(parse_locale_strict(cmd, "--locale", val)?);
+                i += 2;
+            }
+            _ if tok.starts_with("--locale=") => {
+                locale = Some(parse_locale_strict(
+                    cmd,
+                    "--locale",
+                    &tok["--locale=".len()..],
+                )?);
+                i += 1;
+            }
+            "--opacity" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err(CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: "missing float after --opacity (expected 0.65..=1.0)".to_string(),
+                    });
+                };
+                opacity_override = Some(parse_ratio_in_range(cmd, "--opacity", val, 0.65, 1.0)?);
+                i += 2;
+            }
+            _ if tok.starts_with("--opacity=") => {
+                opacity_override = Some(parse_ratio_in_range(
+                    cmd,
+                    "--opacity",
+                    &tok["--opacity=".len()..],
+                    0.65,
+                    1.0,
+                )?);
+                i += 1;
+            }
+            "--font-scale" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err(CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: "missing float after --font-scale (expected 0.85..=1.35)"
+                            .to_string(),
+                    });
+                };
+                font_scale = Some(parse_ratio_in_range(cmd, "--font-scale", val, 0.85, 1.35)?);
+                i += 2;
+            }
+            _ if tok.starts_with("--font-scale=") => {
+                font_scale = Some(parse_ratio_in_range(
+                    cmd,
+                    "--font-scale",
+                    &tok["--font-scale=".len()..],
+                    0.85,
+                    1.35,
+                )?);
+                i += 1;
+            }
             _ if tok.starts_with('-') => {
                 return Err(CliParseError::InvalidArgument {
                     command: cmd.to_string(),
-                    reason: format!("unknown flag '{tok}' (expected --preset <id>, --dark, --light)"),
+                    reason: format!(
+                        "unknown flag '{tok}' (expected --preset, --dark, --light, --edge, --eye-care, --corner, --locale, --opacity, --font-scale)"
+                    ),
                 });
             }
             pos => {
@@ -675,7 +937,16 @@ fn parse_theme_reload(cmd: &str, rest: &[String]) -> Result<DaemonRequest, CliPa
         }
     }
 
-    Ok(DaemonRequest::ReloadTheme { preset, dark })
+    Ok(DaemonRequest::ReloadTheme {
+        preset,
+        dark,
+        eye_care,
+        corner_profile,
+        rail_edge,
+        locale,
+        opacity_override,
+        font_scale,
+    })
 }
 
 fn normalize_preset_id(raw: &str) -> String {
@@ -814,12 +1085,12 @@ fn parse_monkey_args(cmd: &str, rest: &[String]) -> Result<MonkeyCliArgs, CliPar
 
 fn parse_u64_flexible(cmd: &str, flag: &str, raw: &str) -> Result<u64, CliParseError> {
     let trimmed = raw.trim();
-    let parsed = if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X"))
-    {
-        u64::from_str_radix(hex, 16)
-    } else {
-        trimmed.parse::<u64>()
-    };
+    let parsed =
+        if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+            u64::from_str_radix(hex, 16)
+        } else {
+            trimmed.parse::<u64>()
+        };
     parsed.map_err(|_| CliParseError::InvalidArgument {
         command: cmd.to_string(),
         reason: format!("invalid {flag} value '{raw}'"),
@@ -828,6 +1099,14 @@ fn parse_u64_flexible(cmd: &str, flag: &str, raw: &str) -> Result<u64, CliParseE
 
 fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseError> {
     if let Some(tab) = parse_direct_studio_subcommand(cmd) {
+        if !rest.is_empty() {
+            return wrap_surface_or_default(
+                cmd,
+                rest,
+                ShellSurface::Studio(Some(tab)),
+                DaemonRequest::Studio(Some(tab)),
+            );
+        }
         return Ok(CliCommand::Rpc(DaemonRequest::Studio(Some(tab))));
     }
 
@@ -886,9 +1165,16 @@ fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseEr
             ShellSurface::QuickDeck,
             DaemonRequest::QuickDeck,
         ),
+        "ai" | "ai-drawer" => wrap_surface_or_default(
+            cmd,
+            rest,
+            ShellSurface::AiDrawer,
+            DaemonRequest::AiDrawer,
+        ),
         "studio" | "control" => {
             let tab = match rest.first().map(String::as_str) {
-                None | Some("open") | Some("toggle") | Some("close") => None,
+                None | Some("open") | Some("--open") | Some("toggle") | Some("--toggle")
+                | Some("close") | Some("--close") => None,
                 Some(raw) => Some(resolve_studio_tab_alias(raw).ok_or_else(|| {
                     CliParseError::InvalidArgument {
                         command: cmd.to_string(),
@@ -919,18 +1205,83 @@ fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseEr
             DaemonRequest::PowerMenu,
         ),
         "bar-toggle" | "rail-toggle" => Ok(CliCommand::Rpc(DaemonRequest::BarToggle)),
+        "dock-edge" | "rail-edge" => {
+            let Some(raw) = rest.first() else {
+                return Err(CliParseError::InvalidArgument {
+                    command: cmd.to_string(),
+                    reason: "missing dock edge (expected left|right|top|bottom)".to_string(),
+                });
+            };
+            if rest.len() > 1 {
+                return Err(CliParseError::InvalidArgument {
+                    command: cmd.to_string(),
+                    reason: format!("unexpected trailing argument '{}'", rest[1]),
+                });
+            }
+            let edge = parse_dock_edge_arg(cmd, cmd, raw)?;
+            Ok(CliCommand::Rpc(DaemonRequest::SetDockEdge { edge }))
+        }
+        "locale" => {
+            let Some(raw) = rest.first() else {
+                return Err(CliParseError::InvalidArgument {
+                    command: cmd.to_string(),
+                    reason: "missing locale (expected zh_CN|en_US|toggle)".to_string(),
+                });
+            };
+            if rest.len() > 1 {
+                return Err(CliParseError::InvalidArgument {
+                    command: cmd.to_string(),
+                    reason: format!("unexpected trailing argument '{}'", rest[1]),
+                });
+            }
+            if raw.trim().eq_ignore_ascii_case("toggle") {
+                Ok(CliCommand::LocaleToggle)
+            } else {
+                let locale = parse_locale_strict(cmd, "locale", raw)?;
+                Ok(CliCommand::Rpc(DaemonRequest::SetLocale { locale }))
+            }
+        }
+        "ocr" | "ocr-capture" => {
+            if let Some(extra) = rest.first() {
+                return Err(CliParseError::InvalidArgument {
+                    command: cmd.to_string(),
+                    reason: format!("unexpected argument '{extra}'"),
+                });
+            }
+            Ok(CliCommand::Rpc(DaemonRequest::OcrCapture))
+        }
+        "record" | "screen-record" => {
+            if rest.len() > 1 {
+                return Err(CliParseError::InvalidArgument {
+                    command: cmd.to_string(),
+                    reason: format!("unexpected trailing argument '{}'", rest[1]),
+                });
+            }
+            match rest.first().map(String::as_str) {
+                None | Some("toggle") | Some("--toggle") => {
+                    Ok(CliCommand::Rpc(DaemonRequest::ScreenRecordToggle))
+                }
+                Some("status") | Some("--status") => Ok(CliCommand::RecordStatus),
+                Some(other) => Err(CliParseError::InvalidArgument {
+                    command: cmd.to_string(),
+                    reason: format!("expected optional toggle|status, got '{other}'"),
+                }),
+            }
+        }
         "surface" => {
             let Some(target) = rest.first() else {
                 return Err(CliParseError::InvalidArgument {
                     command: cmd.to_string(),
-                    reason: "missing surface name (launcher|clipboard|quick|studio|notifications|power)"
-                        .to_string(),
+                    reason:
+                        "missing surface name (launcher|clipboard|quick|ai|studio|notifications|power)"
+                            .to_string(),
                 });
             };
             let surface = match target.as_str() {
                 "launcher" | "omniray" => ShellSurface::Launcher,
                 "clipboard" => ShellSurface::Clipboard,
                 "quick" | "deck" | "quick-deck" => ShellSurface::QuickDeck,
+                "ai" | "ai-drawer" => ShellSurface::AiDrawer,
                 "studio" | "control" => ShellSurface::Studio(None),
                 "notifications" => ShellSurface::Notifications,
                 "power" => ShellSurface::PowerMenu,
@@ -951,7 +1302,8 @@ fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseEr
                     }
                 }
             };
-            let action = parse_surface_action_flag(cmd, &rest[1..])?.unwrap_or(SurfaceAction::Toggle);
+            let action =
+                parse_surface_action_flag(cmd, &rest[1..])?.unwrap_or(SurfaceAction::Toggle);
             Ok(CliCommand::Rpc(DaemonRequest::Surface { surface, action }))
         }
         "osd" => Ok(CliCommand::Rpc(DaemonRequest::Osd(parse_osd_command(
@@ -1155,12 +1507,11 @@ fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseEr
                     category: LaunchCategory::Input,
                     extra_args,
                 }),
-                // Compatibility with `niri/scripts/desktop` lines 208-210 routing directly to Studio tabs:
                 "audio" | "sound" => Ok(CliCommand::Rpc(DaemonRequest::Studio(Some(
-                    StudioTab::AudioStreams,
+                    StudioTab::AudioCapture,
                 )))),
                 "network" | "bluetooth" => Ok(CliCommand::Rpc(DaemonRequest::Studio(Some(
-                    StudioTab::NetworkBluetooth,
+                    StudioTab::NetworkRemote,
                 )))),
                 other => Err(CliParseError::InvalidArgument {
                     command: cmd.to_string(),
@@ -1244,29 +1595,36 @@ fn validate_wallpaper_path(cmd: &str, path: &str) -> Result<(), CliParseError> {
     Ok(())
 }
 
-/// Concise usage help text displayed on `selandia-ctl --help`.
+/// Concise pure-English usage help text (`UiLocale::EnUs`).
 pub const HELP_TEXT: &str = "\
 selandia-ctl — Sub-millisecond native desktop controller & chaos monkey harness
 
 USAGE:
   selandia-ctl [--json] [--socket <path>] <SUBCOMMAND> [ARGS...]
 
-SURFACES & STUDIO DOMAINS:
+SURFACES & 10 STUDIO DOMAINS:
   launcher [open|close|toggle]          Toggle Omni-Ray application launcher (Mod+Space)
   clipboard [open|close|toggle]         Toggle Omni-Ray visual clipboard (Mod+V)
   clipboard-clear                       Clear unpinned clipboard history (Mod+Shift+V)
-  quick                                 Toggle Edge Quick Control Deck
-  control | studio [tab]                Toggle 6-Domain Spatial Studio (Mod+I)
-    Direct tab aliases: appearance, wallpapers, displays, sound, network,
-                        bluetooth, performance, shortcuts, configs, backup
-  notifications | notification-toggle   Toggle Notification & Lunar Drawer (Mod+N)
+  ai [open|close|toggle]                Toggle AI Assistant Drawer (Mod+A)
+  quick [open|close|toggle]             Toggle Quick Control Deck (Mod+Shift+A)
+  control | studio [tab]                Toggle 10-Domain Selandia Studio (Mod+I)
+    Domains: appearance, wallpapers, display-input, audio-capture, network-remote,
+             performance-gaming, storage-services, packages-security,
+             notifications-keybinds, configs-audit
+  notifications | notification-toggle   Toggle Notification & Calendar Drawer (Mod+N)
   notifications-clear                   Dismiss all notifications
   dnd                                   Toggle Do Not Disturb focus mode
   power                                 Open Tactile Power Overlay (Ctrl+Alt+Delete)
-  bar-toggle                            Toggle Nyx Rail Zen auto-hide (Mod+J)
+  bar-toggle                            Toggle Nyx Rail auto-hide (Mod+J)
+  dock-edge <left|right|top|bottom>     Move Nyx Rail to left, right, top, or bottom edge
+  locale <zh_CN|en_US|toggle>           Switch desktop UI language live
   osd <kind> [value]                    Show non-focus-stealing Micro-OSD
 
-HARDWARE, MEDIA & THEMES:
+CAPTURE, HARDWARE, MEDIA & THEMES:
+  ocr                                   Capture region screen OCR to clipboard (Mod+Shift+O)
+  record [toggle|status]                Toggle hardware screen recording or query status (Mod+Shift+R)
+  color-pick [--format hex|rgb|hsl]     Pick screen pixel via Niri, copy color & show swatch OSD
   volume <up|down|set|mute|mic> [step]  Step/set PipeWire sink volume or toggle mute/mic
   brightness <up|down|set> [step]       Step/set backlight or DDC/CI monitor brightness
   media <play-pause|next|previous|stop> Dispatch MPRIS playback command
@@ -1275,15 +1633,67 @@ HARDWARE, MEDIA & THEMES:
   perf-toggle-auto                      Toggle automatic game/workload performance mode
   perf-status                           Print active performance mode & quantum state
   idle-toggle                           Toggle Wayland idle inhibitor (Mod+Ctrl+I)
-  wallpaper [cycle | set <path>]        Cycle playlist or crossfade to image (Mod+Ctrl+T)
-  theme-reload [--preset <id>] [--dark|--light]
+  wallpaper [cycle | set <path>]        Cycle playlist or crossfade to wallpaper (Mod+Ctrl+T)
+  theme-reload [--preset <id>] [--dark|--light] [--edge <left|right|top|bottom>]
+               [--eye-care <standard|comfort|night_warm>]
+               [--corner <architectural_crisp|soft_tactile|technical_chamfer>]
+               [--locale <zh_CN|en_US>] [--opacity <0.65..1.0>] [--font-scale <0.85..1.35>]
 
 SESSION, APPS & INTROSPECTION:
   lock                                  Lock via daemon or fallback directly to selandia-lock (Mod+L)
-  launch <terminal|files|browser|editor>
-                                        Direct zero-Python execvp of preferred installed app
-  color-pick [--format hex|rgb|hsl]     Pick screen pixel via Niri, copy #RRGGBB & show swatch OSD
+  launch <terminal|files|browser|editor|input>
+                                        Direct execvp of preferred installed application
   status | ping | events [--count <n>]  Inspect daemon health or watch live IPC events
-  monkey [--seed <u64>] [--rounds <u32>] [--report <path.json>]
+  monkey [--seed <u64>] [--rounds <u32>] [--wayland-input] [--report <path.json>]
                                         Execute 5-stage deterministic Chaos Monkey Test Suite
 ";
+
+/// Pure-Chinese usage help text (`UiLocale::ZhCn`).
+pub const HELP_TEXT_ZH: &str = "\
+Selandia Nyx 原生桌面命令行控制器
+
+用法：
+  selandia-ctl [--json] [--socket <路径>] <子命令> [参数...]
+
+桌面浮层与 10 大系统设置域：
+  launcher        切换 Omni-Ray 应用启动器 (Mod+Space)
+  clipboard       切换剪贴板历史面板 (Mod+V)
+  clipboard-clear 清空未固定剪贴板记录 (Mod+Shift+V)
+  ai              切换 AI 助手侧栏 (Mod+A)
+  quick           切换快捷控制面板 (Mod+Shift+A)
+  studio          打开 Studio 系统设置工作台 (Mod+I)
+  notifications   切换通知与日历抽屉 (Mod+N)
+  dnd             切换勿扰模式
+  power           打开电源会话菜单 (Ctrl+Alt+Delete)
+  bar-toggle      切换 Nyx 侧栏显示或自动隐藏 (Mod+J)
+  dock-edge       切换侧栏停靠边缘（左侧、右侧、顶部、底部）
+  locale          即时切换界面语言（简体中文 / English）
+
+录屏识字、硬件、媒体与主题：
+  ocr             选区离线屏幕识字并写入剪贴板 (Mod+Shift+O)
+  record          切换 GPU 硬件录屏或查看录制状态 (Mod+Shift+R)
+  color-pick      Niri 原生屏幕像素取色 (Mod+Shift+C)
+  volume          调节 PipeWire 音量或静音开关
+  brightness      调节屏幕背光或 DDC/CI 硬件亮度
+  media           发送 MPRIS 媒体播放控制指令
+  perf-cycle      循环切换四档性能模式 (Mod+Ctrl+P)
+  perf-status     查询当前性能档位与音频周期
+  idle-toggle     切换 Wayland 空闲常亮唤醒锁 (Mod+Ctrl+I)
+  wallpaper       切换壁纸或指定壁纸路径 (Mod+Ctrl+T)
+  theme-reload    热重载 18 套 WCAG AAA 主题预设、停靠边缘、语言、透明度与字号缩放
+
+会话、启动与诊断：
+  lock            锁定会话或回退直调原生锁屏 (Mod+L)
+  launch          启动首选终端、文件管理器、浏览器、编辑器或 Fcitx5 配置
+  status | ping   查询守护进程实时状态快照与通信延迟
+  events          订阅实时 IPC 事件流
+  monkey          运行 5 阶段自动化混沌压力测试套件
+";
+
+/// Return single-language usage text matching `locale`.
+pub const fn help_text_for_locale(locale: UiLocale) -> &'static str {
+    match locale {
+        UiLocale::ZhCn => HELP_TEXT_ZH,
+        UiLocale::EnUs => HELP_TEXT,
+    }
+}

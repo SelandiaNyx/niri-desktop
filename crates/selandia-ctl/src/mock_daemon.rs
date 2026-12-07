@@ -1,23 +1,34 @@
 //! In-process stateful Mock Selandia Shell Daemon + isolated private `dbus-daemon --session`
-//! `org.freedesktop.Notifications` service for deterministic offline verification of `selandia-ctl`
+//! hosting both `org.freedesktop.Notifications` and `org.kde.StatusNotifierWatcher`
+//! (with `NameOwnerChanged` auto-pruning) for deterministic offline verification of `selandia-ctl`
 //! and all 5 stages of the Chaos Monkey Test Suite.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Instant;
 
-use selandia_design::{ColorMode, EyeCareMode, find_preset, generate_shell_gtk4_css};
+use selandia_design::{
+    ColorMode, CornerProfile, EyeCareMode, find_preset, generate_shell_gtk4_css,
+};
 use selandia_ipc::{
-    DaemonEvent, DaemonRequest, DaemonResponse, ErrorCode, MonkeyAction, MonkeyProbeReport,
-    PROTOCOL_VERSION, ShellStateSnapshot, ShellSurface, SurfaceAction, bind_unix_listener,
-    spawn_ipc_server,
+    DaemonEvent, DaemonRequest, DaemonResponse, DockEdge, ErrorCode, MonkeyAction,
+    MonkeyProbeReport, PROTOCOL_VERSION, ShellStateSnapshot, ShellSurface, SurfaceAction, UiLocale,
+    bind_unix_listener, spawn_ipc_server,
 };
 use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle;
-use zbus::OwnedVariant;
+use zbus::export::futures_core::Stream;
+use zbus::message::Header;
+use zbus::object_server::SignalEmitter;
+use zbus::{Connection, OwnedVariant};
+
+async fn next_stream_item<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
+    std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
+}
 
 /// Optional fault-injection toggles verifying that `run_monkey_suite` catches regressions.
 #[derive(Debug, Clone, Default)]
@@ -36,6 +47,12 @@ pub struct StoredClipboardItem {
     pub preview: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct RegisteredMockSniItem {
+    pub registered_id: String,
+    pub owner: String,
+}
+
 #[derive(Debug)]
 pub struct MockDaemonState {
     pub started_at: Instant,
@@ -50,6 +67,7 @@ pub struct MockDaemonState {
     pub next_notification_id: u32,
     pub dbus_notify_calls: usize,
     pub dbus_close_calls: usize,
+    pub sni_items: Vec<RegisteredMockSniItem>,
     pub warnings: Vec<String>,
     pub faults: FaultInjection,
 }
@@ -74,6 +92,7 @@ impl MockDaemonState {
             next_notification_id: 1,
             dbus_notify_calls: 0,
             dbus_close_calls: 0,
+            sni_items: Vec::new(),
             warnings: Vec::new(),
             faults,
         }
@@ -83,6 +102,7 @@ impl MockDaemonState {
         self.snapshot.uptime_ms =
             u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.snapshot.open_surfaces = self.open_interactive.iter().cloned().collect();
+        self.snapshot.tray_item_count = self.sni_items.len() as u32;
     }
 
     fn mapped_surfaces(&self) -> Vec<String> {
@@ -101,7 +121,11 @@ impl MockDaemonState {
     }
 
     fn widget_count(&self) -> u32 {
-        let base = if self.snapshot.rail_visible { 38 } else { 0 };
+        let base = if self.snapshot.rail_visible {
+            38 + self.snapshot.tray_item_count * 2
+        } else {
+            0
+        };
         let interactive = (self.open_interactive.len() as u32) * 42;
         let osd = u32::from(self.transient_osd_active) * 6;
         let toast = u32::from(self.transient_toast_active) * 8;
@@ -141,7 +165,11 @@ impl MockDaemonState {
         now_open
     }
 
-    fn ingest_clipboard(&mut self, mime_type: String, payload: Vec<u8>) -> Option<StoredClipboardItem> {
+    fn ingest_clipboard(
+        &mut self,
+        mime_type: String,
+        payload: Vec<u8>,
+    ) -> Option<StoredClipboardItem> {
         if mime_type == "x-kde-passwordManagerHint" {
             return None;
         }
@@ -160,12 +188,7 @@ impl MockDaemonState {
             }
         } else {
             let lossy = String::from_utf8_lossy(&payload);
-            let sanitized: String = lossy
-                .chars()
-                .filter(|&c| c != '\0')
-                .take(48)
-                .collect();
-            sanitized
+            lossy.chars().filter(|&c| c != '\0').take(48).collect()
         };
 
         // Bounded 64-entry ring so 2 MiB blobs never accumulate unboundedly in RAM.
@@ -182,11 +205,35 @@ impl MockDaemonState {
         Some(item)
     }
 
-    fn apply_theme(&mut self, preset_opt: Option<&str>, dark_opt: Option<bool>) -> Result<(), String> {
+    #[allow(clippy::too_many_arguments)]
+    fn apply_theme_v2(
+        &mut self,
+        preset_opt: Option<&str>,
+        dark_opt: Option<bool>,
+        eye_care_opt: Option<&str>,
+        corner_opt: Option<&str>,
+        rail_edge_opt: Option<DockEdge>,
+        locale_opt: Option<UiLocale>,
+        opacity_override: Option<f32>,
+        font_scale: Option<f32>,
+    ) -> Result<(), String> {
         let target_id = preset_opt.unwrap_or(&self.snapshot.active_theme_preset);
         let Some(preset) = find_preset(target_id) else {
             return Err(format!("unknown theme preset '{target_id}'"));
         };
+        let eye_mode = match eye_care_opt {
+            Some(raw) => EyeCareMode::from_slug(raw)
+                .ok_or_else(|| format!("unknown eye_care mode '{raw}'"))?,
+            None => EyeCareMode::Comfort,
+        };
+        let corner_override = match corner_opt {
+            Some(raw) => Some(
+                CornerProfile::from_slug(raw)
+                    .ok_or_else(|| format!("unknown corner_profile '{raw}'"))?,
+            ),
+            None => None,
+        };
+
         let dark = dark_opt.unwrap_or(self.snapshot.dark_mode);
         let mode = if dark {
             ColorMode::Dark
@@ -195,9 +242,18 @@ impl MockDaemonState {
         };
 
         // Exercise real `selandia-design` WCAG AAA resolution + GTK 4.24 CSS generation on every cycle!
-        let resolved = preset.resolve(mode, EyeCareMode::Comfort, false);
+        let mut resolved =
+            preset.resolve_with_overrides(mode, eye_mode, false, opacity_override, font_scale);
+        if let Some(cp) = corner_override {
+            resolved = resolved.with_corner_profile(cp);
+        }
         let css = generate_shell_gtk4_css(&resolved);
-        if !css.contains(".nyx-rail") || css.contains("backdrop-filter") {
+        if !css.contains(".nyx-rail")
+            || !css.contains(".nyx-rail.edge-top")
+            || !css.contains(".nyx-tray-pod")
+            || !css.contains(".nyx-ai-drawer")
+            || css.contains("backdrop-filter")
+        {
             self.warnings
                 .push(format!("invalid generated GTK4 CSS for preset {}", preset.id));
         }
@@ -209,6 +265,12 @@ impl MockDaemonState {
 
         self.snapshot.active_theme_preset = preset.id.to_string();
         self.snapshot.dark_mode = dark;
+        if let Some(edge) = rail_edge_opt {
+            self.snapshot.rail_edge = edge;
+        }
+        if let Some(loc) = locale_opt {
+            self.snapshot.locale = loc;
+        }
         Ok(())
     }
 
@@ -279,7 +341,7 @@ impl MockNotificationsDbus {
         (
             "selandia-shell-mock".to_string(),
             "SelandiaNyx".to_string(),
-            "0.1.0".to_string(),
+            "0.2.0".to_string(),
             "1.2".to_string(),
         )
     }
@@ -296,8 +358,6 @@ impl MockNotificationsDbus {
         hints: HashMap<String, OwnedVariant>,
         _expire_timeout: i32,
     ) -> u32 {
-        // Safely extract urgency regardless of Variant type (U8, Bool, I32, Str) without ever panicking,
-        // and sanitize markup safely via Pango-safe XML escaping rather than raw broken markup parsing.
         let urgency = match hints.get("urgency").map(|v| &**v) {
             Some(zbus::Variant::U8(u)) => (*u).min(2),
             Some(zbus::Variant::I32(i)) => (*i).clamp(0, 2) as u8,
@@ -322,7 +382,6 @@ impl MockNotificationsDbus {
             next
         };
 
-        // Bound stored notifications to 200 entries so burst floods cannot grow unboundedly.
         if guard.notifications.len() >= 200
             && !guard.notifications.contains_key(&id)
             && let Some(&oldest_key) = guard.notifications.keys().next()
@@ -350,6 +409,109 @@ impl MockNotificationsDbus {
     }
 }
 
+/// Real `org.kde.StatusNotifierWatcher` hosted on the isolated private `dbus-daemon`
+/// so Stage 3 SNI tray registration & disconnect auto-pruning is verified offline too.
+struct MockStatusNotifierWatcher {
+    state: Arc<Mutex<MockDaemonState>>,
+}
+
+#[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+impl MockStatusNotifierWatcher {
+    async fn register_status_notifier_item(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        service: &str,
+    ) -> zbus::fdo::Result<()> {
+        let sender = header
+            .sender()
+            .map(|s| s.as_str().to_string())
+            .unwrap_or_default();
+        let trimmed = service.trim();
+        if trimmed.is_empty() {
+            return Err(zbus::fdo::Error::InvalidArgs("empty SNI service".into()));
+        }
+
+        let (owner, registered_id) = if trimmed.starts_with('/') {
+            (sender.clone(), format!("{sender}{trimmed}"))
+        } else if trimmed.contains('/') {
+            let bus = trimmed.split('/').next().unwrap_or(&sender);
+            let resolved_owner = if !sender.is_empty() {
+                sender.clone()
+            } else {
+                bus.to_string()
+            };
+            (resolved_owner, trimmed.to_string())
+        } else {
+            let resolved_owner = if !sender.is_empty() {
+                sender.clone()
+            } else {
+                trimmed.to_string()
+            };
+            (resolved_owner, format!("{trimmed}/StatusNotifierItem"))
+        };
+
+        let inserted = {
+            let mut guard = self.state.lock().await;
+            if guard
+                .sni_items
+                .iter()
+                .any(|item| item.registered_id == registered_id)
+            {
+                false
+            } else {
+                guard.sni_items.push(RegisteredMockSniItem {
+                    registered_id: registered_id.clone(),
+                    owner,
+                });
+                guard.snapshot.tray_item_count = guard.sni_items.len() as u32;
+                true
+            }
+        };
+
+        if inserted {
+            let _ = Self::status_notifier_item_registered(&emitter, &registered_id).await;
+        }
+        Ok(())
+    }
+
+    async fn register_status_notifier_host(&self, _service: &str) -> zbus::fdo::Result<()> {
+        Ok(())
+    }
+
+    #[zbus(property)]
+    async fn registered_status_notifier_items(&self) -> Vec<String> {
+        let guard = self.state.lock().await;
+        guard
+            .sni_items
+            .iter()
+            .map(|i| i.registered_id.clone())
+            .collect()
+    }
+
+    #[zbus(property)]
+    async fn is_status_notifier_host_registered(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    async fn protocol_version(&self) -> i32 {
+        0
+    }
+
+    #[zbus(signal)]
+    async fn status_notifier_item_registered(
+        emitter: &SignalEmitter<'_>,
+        service: &str,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn status_notifier_item_unregistered(
+        emitter: &SignalEmitter<'_>,
+        service: &str,
+    ) -> zbus::Result<()>;
+}
+
 fn escape_pango_markup(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(512));
     for ch in raw.chars().take(512) {
@@ -374,7 +536,8 @@ pub struct MockShellHarness {
     pub state: Arc<Mutex<MockDaemonState>>,
     pub event_tx: broadcast::Sender<DaemonEvent>,
     ipc_task: JoinHandle<()>,
-    _dbus_conn: Option<zbus::Connection>,
+    sni_monitor_task: Option<JoinHandle<()>>,
+    _dbus_conn: Option<Connection>,
     dbus_child: Option<Child>,
 }
 
@@ -405,10 +568,10 @@ impl MockShellHarness {
             async move { handle_mock_request(&state, &events, req).await }
         });
 
-        let (dbus_address, dbus_child, dbus_conn) = if with_private_dbus {
-            spawn_private_dbus_notifications(&temp_dir, Arc::clone(&state)).await
+        let (dbus_address, dbus_child, dbus_conn, sni_monitor_task) = if with_private_dbus {
+            spawn_private_dbus_services(&temp_dir, Arc::clone(&state)).await
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
 
         Self {
@@ -418,6 +581,7 @@ impl MockShellHarness {
             state,
             event_tx,
             ipc_task,
+            sni_monitor_task,
             _dbus_conn: dbus_conn,
             dbus_child,
         }
@@ -427,6 +591,9 @@ impl MockShellHarness {
 impl Drop for MockShellHarness {
     fn drop(&mut self) {
         self.ipc_task.abort();
+        if let Some(task) = self.sni_monitor_task.take() {
+            task.abort();
+        }
         if let Some(mut child) = self.dbus_child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -435,10 +602,15 @@ impl Drop for MockShellHarness {
     }
 }
 
-async fn spawn_private_dbus_notifications(
+async fn spawn_private_dbus_services(
     temp_dir: &Path,
     state: Arc<Mutex<MockDaemonState>>,
-) -> (Option<String>, Option<Child>, Option<zbus::Connection>) {
+) -> (
+    Option<String>,
+    Option<Child>,
+    Option<Connection>,
+    Option<JoinHandle<()>>,
+) {
     let bus_sock = temp_dir.join("private-dbus.sock");
     let addr = format!("unix:path={}", bus_sock.display());
 
@@ -455,29 +627,71 @@ async fn spawn_private_dbus_notifications(
         .stderr(Stdio::null())
         .spawn()
     else {
-        return (None, None, None);
+        return (None, None, None, None);
     };
 
-    // Wait up to 1.5s for `private-dbus.sock` to appear.
     for _ in 0..150 {
         if bus_sock.exists() {
             break;
         }
         if let Ok(Some(_)) = child.try_wait() {
-            return (None, None, None);
+            return (None, None, None, None);
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 
-    let iface = MockNotificationsDbus { state };
+    let notif_iface = MockNotificationsDbus {
+        state: Arc::clone(&state),
+    };
+    let sni_iface = MockStatusNotifierWatcher {
+        state: Arc::clone(&state),
+    };
+
     let conn = zbus::connection::Builder::address(addr.as_str())
         .name("org.freedesktop.Notifications")
-        .serve_at("/org/freedesktop/Notifications", iface)
+        .name("org.kde.StatusNotifierWatcher")
+        .name("org.freedesktop.StatusNotifierWatcher")
+        .serve_at("/org/freedesktop/Notifications", notif_iface)
+        .serve_at("/StatusNotifierWatcher", sni_iface)
         .build()
         .await
-        .expect("register mock org.freedesktop.Notifications on private dbus-daemon");
+        .expect("register mock Notifications & StatusNotifierWatcher on private dbus-daemon");
 
-    (Some(addr), Some(child), Some(conn))
+    let monitor_conn = conn.clone();
+    let monitor_state = Arc::clone(&state);
+    let monitor_task = tokio::spawn(async move {
+        let Ok(dbus) = zbus::fdo::DBusProxy::new(&monitor_conn).await else {
+            return;
+        };
+        let Ok(mut stream) = dbus.receive_name_owner_changed().await else {
+            return;
+        };
+        while let Some(signal) = next_stream_item(&mut stream).await {
+            let Ok(args) = signal.args() else {
+                continue;
+            };
+            let new_owner_empty = args
+                .new_owner()
+                .as_ref()
+                .is_none_or(|owner| owner.as_str().is_empty());
+            if new_owner_empty {
+                let exited = args.name().as_str();
+                if exited.is_empty() {
+                    continue;
+                }
+                let mut guard = monitor_state.lock().await;
+                let before = guard.sni_items.len();
+                guard.sni_items.retain(|item| {
+                    item.owner != exited && !item.registered_id.starts_with(exited)
+                });
+                if guard.sni_items.len() != before {
+                    guard.snapshot.tray_item_count = guard.sni_items.len() as u32;
+                }
+            }
+        }
+    });
+
+    (Some(addr), Some(child), Some(conn), Some(monitor_task))
 }
 
 async fn handle_mock_request(
@@ -507,7 +721,8 @@ async fn handle_mock_request(
             }
         }
         DaemonRequest::Launcher => {
-            let visible = guard.set_surface_visibility(&ShellSurface::Launcher, SurfaceAction::Toggle);
+            let visible =
+                guard.set_surface_visibility(&ShellSurface::Launcher, SurfaceAction::Toggle);
             DaemonResponse::SurfaceState {
                 surface: "selandia-omniray".to_string(),
                 visible,
@@ -532,6 +747,18 @@ async fn handle_mock_request(
                 guard.set_surface_visibility(&ShellSurface::QuickDeck, SurfaceAction::Toggle);
             DaemonResponse::SurfaceState {
                 surface: "selandia-deck".to_string(),
+                visible,
+            }
+        }
+        DaemonRequest::AiDrawer => {
+            let visible =
+                guard.set_surface_visibility(&ShellSurface::AiDrawer, SurfaceAction::Toggle);
+            let _ = events.send(DaemonEvent::SurfaceVisibilityChanged {
+                surface: "selandia-ai".to_string(),
+                visible,
+            });
+            DaemonResponse::SurfaceState {
+                surface: "selandia-ai".to_string(),
                 visible,
             }
         }
@@ -593,6 +820,45 @@ async fn handle_mock_request(
                 visible: guard.snapshot.rail_visible,
             }
         }
+        DaemonRequest::SetDockEdge { edge } => {
+            guard.snapshot.rail_edge = edge;
+            guard.sync_snapshot_surfaces();
+            let _ = events.send(DaemonEvent::StateUpdated(Box::new(guard.snapshot.clone())));
+            DaemonResponse::Ack {
+                message: format!("rail_edge={}", edge.as_slug()),
+            }
+        }
+        DaemonRequest::SetLocale { locale } => {
+            guard.snapshot.locale = locale;
+            guard.sync_snapshot_surfaces();
+            let _ = events.send(DaemonEvent::StateUpdated(Box::new(guard.snapshot.clone())));
+            DaemonResponse::Ack {
+                message: format!("locale={}", locale.as_code()),
+            }
+        }
+        DaemonRequest::ScreenRecordToggle => {
+            guard.snapshot.recording_active = !guard.snapshot.recording_active;
+            guard.sync_snapshot_surfaces();
+            let _ = events.send(DaemonEvent::StateUpdated(Box::new(guard.snapshot.clone())));
+            DaemonResponse::Ack {
+                message: format!("recording_active={}", guard.snapshot.recording_active),
+            }
+        }
+        DaemonRequest::OcrCapture => {
+            if let Some(item) = guard.ingest_clipboard(
+                "text/plain;charset=utf-8".to_string(),
+                b"Selandia OCR".to_vec(),
+            ) {
+                let _ = events.send(DaemonEvent::ClipboardUpdated {
+                    entry_id: guard.clipboard_ring.len() as i64,
+                    mime_type: item.mime_type,
+                    preview: item.preview,
+                });
+            }
+            DaemonResponse::Ack {
+                message: "ocr captured".to_string(),
+            }
+        }
         DaemonRequest::WallpaperCycle => DaemonResponse::Ack {
             message: "wallpaper cycled".to_string(),
         },
@@ -628,26 +894,45 @@ async fn handle_mock_request(
             let _ = events.send(DaemonEvent::IdleInhibitChanged { inhibited });
             DaemonResponse::IdleState { inhibited }
         }
-        DaemonRequest::ReloadTheme { preset, dark } => {
-            match guard.apply_theme(preset.as_deref(), dark) {
-                Ok(()) => {
-                    let _ = events.send(DaemonEvent::ThemeReloaded {
-                        preset: guard.snapshot.active_theme_preset.clone(),
-                        dark: guard.snapshot.dark_mode,
-                    });
-                    DaemonResponse::Ack {
-                        message: format!(
-                            "theme={} dark={}",
-                            guard.snapshot.active_theme_preset, guard.snapshot.dark_mode
-                        ),
-                    }
+        DaemonRequest::ReloadTheme {
+            preset,
+            dark,
+            eye_care,
+            corner_profile,
+            rail_edge,
+            locale,
+            opacity_override,
+            font_scale,
+        } => match guard.apply_theme_v2(
+            preset.as_deref(),
+            dark,
+            eye_care.as_deref(),
+            corner_profile.as_deref(),
+            rail_edge,
+            locale,
+            opacity_override,
+            font_scale,
+        ) {
+            Ok(()) => {
+                let _ = events.send(DaemonEvent::ThemeReloaded {
+                    preset: guard.snapshot.active_theme_preset.clone(),
+                    dark: guard.snapshot.dark_mode,
+                });
+                DaemonResponse::Ack {
+                    message: format!(
+                        "theme={} dark={} edge={} locale={}",
+                        guard.snapshot.active_theme_preset,
+                        guard.snapshot.dark_mode,
+                        guard.snapshot.rail_edge.as_slug(),
+                        guard.snapshot.locale.as_code()
+                    ),
                 }
-                Err(message) => DaemonResponse::Error {
-                    code: ErrorCode::InvalidArgument,
-                    message,
-                },
             }
-        }
+            Err(message) => DaemonResponse::Error {
+                code: ErrorCode::InvalidArgument,
+                message,
+            },
+        },
         DaemonRequest::VolumeStep { delta } => {
             let next = (i32::from(guard.snapshot.audio_volume_percent) + i32::from(delta))
                 .clamp(0, 150) as u16;
@@ -704,6 +989,11 @@ async fn handle_mock_request(
                     // Escape (`0xff1b`) closes transient interactive surfaces cleanly.
                     if keyval == 0xff1b {
                         guard.set_surface_visibility(&surface, SurfaceAction::Close);
+                    } else if matches!(surface, ShellSurface::Notifications)
+                        && matches!(keyval, 0x0064 | 0x0044)
+                    {
+                        // `d` / `D` inside Notifications drawer toggles DND.
+                        guard.snapshot.dnd_enabled = !guard.snapshot.dnd_enabled;
                     }
                 }
                 MonkeyAction::SyntheticPointer { .. } => {}
@@ -745,7 +1035,16 @@ async fn handle_mock_request(
                     }
                 }
                 MonkeyAction::ThemeCycleStep { preset_id, dark } => {
-                    if let Err(message) = guard.apply_theme(Some(&preset_id), Some(dark)) {
+                    if let Err(message) = guard.apply_theme_v2(
+                        Some(&preset_id),
+                        Some(dark),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ) {
                         return DaemonResponse::Error {
                             code: ErrorCode::InvalidArgument,
                             message,

@@ -8,8 +8,9 @@ binds {
     Mod+W hotkey-overlay-title="浏览器" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" launch browser"; }
     Mod+C hotkey-overlay-title="代码编辑器" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" launch editor"; }
     Mod+Space hotkey-overlay-title="Omni-Ray 应用启动器" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" launcher"; }
-    Mod+I hotkey-overlay-title="空间工作台 Studio" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" studio"; }
-    Mod+A hotkey-overlay-title="快捷控制舱" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" quick"; }
+    Mod+I hotkey-overlay-title="Studio 系统设置" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" studio"; }
+    Mod+A hotkey-overlay-title="AI 侧栏" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" ai"; }
+    Mod+Shift+A hotkey-overlay-title="快捷控制面板" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" quick"; }
     Mod+N hotkey-overlay-title="通知与日历抽屉" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" notifications"; }
     Mod+V hotkey-overlay-title="视觉剪贴板" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" clipboard"; }
     Mod+Shift+V repeat=false hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" clipboard-clear"; }

@@ -1,10 +1,11 @@
 //! GTK 4.24.2 zero-warning stylesheet generator for `selandia-studio` (`com.selandianyx.Studio`).
 //!
-//! Enforces the `#9` GTK4 4.24.2 CSS blacklist (zero Web-only properties) and layers
+//! Enforces the GTK4 4.24.2 CSS blacklist (zero Web-only properties) and layers
 //! structural archetype geometry (`ArchitecturalCrisp` / `SoftTactile` / `TechnicalChamfer`)
 //! and tabular OpenType numerals (`"tnum" 1`) onto `selandia_design::generate_shell_gtk4_css`.
 
 use selandia_design::{CornerProfile, ResolvedTheme, generate_shell_gtk4_css};
+use selandia_ipc::UiLocale;
 
 /// Web-only CSS properties strictly forbidden in GTK 4.24.2 (`GtkCssProvider` parsing-error traps).
 pub const FORBIDDEN_GTK4_CSS_PROPERTIES: [&str; 15] = [
@@ -34,29 +35,47 @@ pub const fn archetype_css_class(profile: CornerProfile) -> &'static str {
     }
 }
 
-/// Short bilingual label for a `CornerProfile`.
-pub const fn archetype_labels(profile: CornerProfile) -> (&'static str, &'static str, &'static str) {
-    match profile {
-        CornerProfile::ArchitecturalCrisp => (
-            "建筑锐利 · Architectural Crisp",
-            "48px 齐边侧脊 · 12/6px 折角 · 2px 青红脊线",
-            "48px Rail · 6px Card",
+/// Pure single-language `(title, description, short_badge)` for a `CornerProfile` in `locale`.
+pub const fn archetype_labels(
+    profile: CornerProfile,
+    locale: UiLocale,
+) -> (&'static str, &'static str, &'static str) {
+    match (profile, locale) {
+        (CornerProfile::ArchitecturalCrisp, UiLocale::ZhCn) => (
+            "建筑锐角",
+            "48px 齐边侧栏，6px 精密折角卡片与双色强调脊线",
+            "48px 建筑锐角",
         ),
-        CornerProfile::SoftTactile => (
-            "柔和触感 · Soft Tactile",
-            "52px 悬浮岛栏 · 14/999px 圆润胶囊 · 16px 呼吸间距",
-            "52px Inset · Pill UI",
+        (CornerProfile::SoftTactile, UiLocale::ZhCn) => (
+            "温润触感",
+            "52px 悬浮岛栏，圆润胶囊控件与舒展卡片间距",
+            "52px 温润触感",
         ),
-        CornerProfile::TechnicalChamfer => (
-            "工业切角 · Technical Chamfer",
-            "44px 极密仪表 · 4/2px 机能切角 · 3px 遥测导轨",
-            "44px HUD · 2px Chamfer",
+        (CornerProfile::TechnicalChamfer, UiLocale::ZhCn) => (
+            "工程切角",
+            "44px 紧凑侧栏，2px 利落切角边框与高密度排版",
+            "44px 工程切角",
+        ),
+        (CornerProfile::ArchitecturalCrisp, UiLocale::EnUs) => (
+            "Architectural Crisp",
+            "48px docked rail, 6px crisp cards, and dual accent spine",
+            "48px Crisp",
+        ),
+        (CornerProfile::SoftTactile, UiLocale::EnUs) => (
+            "Soft Tactile",
+            "52px floating island rail, pill controls, and airy spacing",
+            "52px Tactile",
+        ),
+        (CornerProfile::TechnicalChamfer, UiLocale::EnUs) => (
+            "Technical Chamfer",
+            "44px compact HUD strip, 2px chamfered frames, and tight grid",
+            "44px Chamfer",
         ),
     }
 }
 
 /// Generate the complete GTK 4.24.2 CSS for `selandia-studio` combining `selandia-design`
-/// base tokens with asymmetric 236px rail, domain cards, `<kbd>` badges, and `Ctrl+K` jump bar.
+/// base tokens with asymmetric 240px rail, domain cards, `<kbd>` badges, and `Ctrl+K` jump bar.
 pub fn generate_studio_css(theme: &ResolvedTheme) -> String {
     let mut css = generate_shell_gtk4_css(theme);
     let g = &theme.geometry;
@@ -64,9 +83,9 @@ pub fn generate_studio_css(theme: &ResolvedTheme) -> String {
 
     let spine_w = g.accent_spine_px.max(2);
     let nav_pad_v = match theme.corner_profile {
-        CornerProfile::ArchitecturalCrisp => 9,
-        CornerProfile::SoftTactile => 11,
-        CornerProfile::TechnicalChamfer => 7,
+        CornerProfile::ArchitecturalCrisp => 4,
+        CornerProfile::SoftTactile => 5,
+        CornerProfile::TechnicalChamfer => 3,
     };
     let card_pad = match theme.corner_profile {
         CornerProfile::ArchitecturalCrisp => 14,
@@ -92,7 +111,7 @@ pub fn generate_studio_css(theme: &ResolvedTheme) -> String {
 
     let studio_extra = format!(
         r#"
-/* === Selandia 6-Domain Spatial Studio (`com.selandianyx.Studio`) === */
+/* === Selandia Studio (`com.selandianyx.Studio`) === */
 window.nyx-studio-window {{
   background-color: var(--nyx-bg);
   color: var(--nyx-ink);
@@ -108,13 +127,13 @@ window.nyx-studio-window {{
 .nyx-studio-rail {{
   background-color: var(--nyx-surface-low);
   border-right: 1px solid var(--nyx-hairline-strong);
-  min-width: 236px;
-  padding: 12px 10px;
+  min-width: 240px;
+  padding: 10px 10px;
 }}
 
 window.nyx-studio-window.archetype-soft .nyx-studio-rail {{
   background-color: var(--nyx-surface-card);
-  padding: 14px 12px;
+  padding: 12px 12px;
 }}
 
 window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
@@ -128,7 +147,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   border: 1px solid var(--nyx-hairline);
   border-left: {spine_w}px solid var(--nyx-accent);
   border-radius: {card_r}px;
-  padding: 10px 12px;
+  padding: 9px 11px;
 }}
 
 .nyx-jump-trigger {{
@@ -136,8 +155,8 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   color: var(--nyx-ink-secondary);
   border: 1px solid var(--nyx-hairline-strong);
   border-radius: {ctrl_r}px;
-  padding: 7px 10px;
-  min-height: 34px;
+  padding: 6px 10px;
+  min-height: 32px;
   {motion}
 }}
 
@@ -155,7 +174,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   background-color: transparent;
   border-radius: {nav_radius}px;
   padding: 0;
-  margin: 2px 0;
+  margin: 1px 0;
 }}
 
 .nyx-nav-row {{
@@ -163,7 +182,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   color: var(--nyx-ink-secondary);
   border: 1px solid transparent;
   border-radius: {nav_radius}px;
-  padding: {nav_pad_v}px 10px;
+  padding: {nav_pad_v}px 9px;
   {motion}
 }}
 
@@ -201,13 +220,13 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 }}
 
 .nyx-nav-title {{
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 700;
   color: var(--nyx-ink);
 }}
 
 .nyx-nav-subtitle {{
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--nyx-ink-muted);
 }}
 
@@ -215,7 +234,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   background-color: var(--nyx-sunken);
   border: 1px solid var(--nyx-hairline-strong);
   border-radius: {card_r}px;
-  padding: 9px 10px;
+  padding: 8px 10px;
 }}
 
 /* Editorial Asymmetric Content Viewport */
@@ -224,7 +243,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 }}
 
 .nyx-domain-page {{
-  padding: 18px 22px 26px 22px;
+  padding: 16px 20px 26px 20px;
 }}
 
 .nyx-domain-hero {{
@@ -260,7 +279,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   background-color: var(--nyx-surface-high);
   border: 1px solid var(--nyx-hairline);
   border-radius: {ctrl_r}px;
-  padding: 10px 12px;
+  padding: 9px 11px;
   {motion}
 }}
 
@@ -278,7 +297,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   color: var(--nyx-ink);
   border: 1px solid var(--nyx-hairline-strong);
   border-radius: {card_r}px;
-  padding: 10px 12px;
+  padding: 9px 11px;
   {motion}
 }}
 
@@ -316,13 +335,13 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   outline-offset: -2px;
 }}
 
-/* Tactile Pills, Status Badges & <kbd> Keycaps */
+/* Tactile Pills, Danger Actions, Swatches, Status Badges & <kbd> Keycaps */
 .nyx-pill-btn {{
   background-color: var(--nyx-surface-high);
   color: var(--nyx-ink);
   border: 1px solid var(--nyx-hairline-strong);
   border-radius: {pill_r}px;
-  padding: 5px 11px;
+  padding: 4px 10px;
   min-height: 28px;
   font-weight: 600;
   {motion}
@@ -346,7 +365,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   color: var(--nyx-on-accent);
   border: 1px solid var(--nyx-accent);
   border-radius: {ctrl_r}px;
-  padding: 6px 14px;
+  padding: 6px 13px;
   min-height: 30px;
   font-weight: 700;
   {motion}
@@ -354,6 +373,35 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 
 .nyx-action-primary:hover {{
   background-color: var(--nyx-accent-hover);
+}}
+
+.nyx-action-danger {{
+  background-color: color-mix(in oklab, var(--nyx-error) 20%, var(--nyx-surface-high));
+  color: var(--nyx-error);
+  border: 1px solid var(--nyx-error);
+  border-radius: {ctrl_r}px;
+  padding: 5px 11px;
+  min-height: 28px;
+  font-weight: 700;
+  {motion}
+}}
+
+.nyx-action-danger:hover {{
+  background-color: var(--nyx-error);
+  color: var(--nyx-on-error);
+}}
+
+.nyx-swatch-chip {{
+  background-color: var(--nyx-sunken);
+  border: 1px solid var(--nyx-hairline-strong);
+  border-radius: {ctrl_r}px;
+  padding: 4px 6px;
+  min-width: 78px;
+  min-height: 28px;
+}}
+
+.nyx-swatch-chip:hover {{
+  border-color: var(--nyx-accent);
 }}
 
 .nyx-badge {{
@@ -409,7 +457,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 /* Telemetry Metric Readouts & Progress Bars */
 .nyx-metric-big {{
   font-family: "{mono}", "{cjk}", monospace;
-  font-size: 21px;
+  font-size: 20px;
   font-weight: 700;
   font-feature-settings: "tnum" 1, "zero" 1;
   font-variant-numeric: tabular-nums slashed-zero;
@@ -446,7 +494,7 @@ progressbar.nyx-meter.warn progress {{
   background-color: var(--nyx-warning);
 }}
 
-/* Canvas & Monospace KDL Inspector */
+/* Canvas & Monospace Code / Log Inspector */
 .nyx-canvas-frame {{
   background-color: var(--nyx-sunken);
   border: 1px solid var(--nyx-hairline-strong);
@@ -457,7 +505,7 @@ progressbar.nyx-meter.warn progress {{
 textview.nyx-code-editor,
 textview.nyx-code-editor text {{
   font-family: "{mono}", "{cjk}", monospace;
-  font-size: 12.5px;
+  font-size: 12px;
   font-feature-settings: "tnum" 1, "zero" 1;
   background-color: {sunken};
   color: {ink};
@@ -470,7 +518,7 @@ textview.nyx-code-editor text {{
   border-radius: {ctrl_r}px;
 }}
 
-/* Ctrl+K Bilingual Command & Setting Jump Overlay */
+/* Ctrl+K Command & Setting Jump Overlay */
 .nyx-jump-scrim {{
   background-color: rgba(4, 7, 11, 0.62);
 }}

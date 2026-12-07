@@ -20,13 +20,13 @@ Selandia Nyx (`crates/selandia-sys/src/hardware.rs`、`tools/niri-render-guard.s
    - 温度与风扇：分别读取 `temp2_input` (`pkg` 核心温度)、`temp3_input` (`vram` 显存温度) 与 `fan1..3_input` (RPM)。
 4. **运行时电源管理保护 (`runtime_status` 守卫 & 按需采样)**：
    - 探测前必先检查 `/sys/bus/pci/devices/<slot>/power/runtime_status != "suspended"`，绝不因读取传感器强行唤醒休眠显卡。
-   - 硬件轮询**仅在 `Quick Control Deck` 展开或 `selandia-studio` 硬件舱可见时激活**；面板关闭时采样定时器彻底停摆（**0% 空闲 CPU 开销**）。
+   - 硬件轮询**仅在 `Quick Control Deck` 展开或 `selandia-studio` 性能与游戏域 (`PerformanceGaming`) 可见时激活**；面板关闭时采样定时器彻底停摆（**0% 空闲 CPU 开销**）。
 
 ---
 
 ## 2. 合成器主渲染卡拓扑守护 (`tools/niri-render-guard.sh`)
 
-通过 `~/.config/systemd/user/niri.service.d/10-gpu-render-guard.conf` 在 `niri.service` 启动前（`ExecStartPre`）运行零 Python 的 `tools/niri-render-guard.sh`：
+通过 `~/.config/systemd/user/niri.service.d/10-gpu-render-guard.conf` 在 `niri.service` 启动前（`ExecStartPre`）运行纯 Bash 的 `tools/niri-render-guard.sh`：
 - 扫描 `/dev/dri/by-path/pci-*-render` 及各卡 DRM 接口的 `connected` 状态；
 - 在多显卡主机上自动锁定已连接显示器的独立显卡（如 `/dev/dri/by-path/pci-0000:03:00.0-render`）至 `niri/conf/local.kdl` 的受管标记块；
 - 常规开机标记块一致时执行 **0 次磁盘写入**；若更换主板插槽或拔除独显退回单卡环境，自动改写或解除 `render-drm-device` 锁定，彻底杜绝 Niri 启动黑屏。
@@ -37,9 +37,9 @@ Selandia Nyx (`crates/selandia-sys/src/hardware.rs`、`tools/niri-render-guard.s
 
 ---
 
-## 3. 单应用显卡定向启动 (`niri/scripts/gpu-run`)
+## 3. 单应用显卡定向启动 (`niri/scripts/gpu-run` & `gpu_app_prefs.json`)
 
-零 Python 的 `niri/scripts/gpu-run` 支持在核显与独显之间按应用精确分流（可直接用于命令行、`.desktop` 覆盖或 Steam 启动项 `~/.config/niri/scripts/gpu-run dgpu -- %command%`）：
+可在 `selandia-studio` 性能与游戏域中配置单应用显卡偏好（持久化至 `gpu_app_prefs.json`），或通过纯 Bash 的 `niri/scripts/gpu-run` 在核显与独显之间按应用精确分流（可直接用于命令行、`.desktop` 覆盖或 Steam 启动项 `~/.config/niri/scripts/gpu-run dgpu -- %command%`）：
 
 ```bash
 # 列出当前主机检测到的全部 PCI 渲染节点与对应 DRI_PRIME 标签

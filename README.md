@@ -1,139 +1,132 @@
-# Selandia Nyx · Arch Linux 原生 Rust + GTK4 空间桌面架构 (Niri 26.04+)
+# Selandia Nyx · Arch Linux 原生 Rust + GTK4 空间桌面环境 (Niri 26.04+)
 
-**Selandia Nyx** 是面向 **Arch Linux (`linux-zen`, Wayland, Niri ≥ 26.04)** 从零构建的纯原生 **Rust 2024 + GTK 4.24 + `gtk4-layer-shell` 1.3 + `libadwaita` 1.10** 空间桌面环境（**0 行 Python 代码、0 第三方顶栏/通知/锁屏/剪贴板守护进程**）。
+**Selandia Nyx** 是面向 **Arch Linux (`linux-zen`, Wayland, Niri ≥ 26.04)** 构建的纯原生 **Rust 2024 + GTK 4.24 + `gtk4-layer-shell` 1.3 + `libadwaita` 1.10** 空间桌面环境（全仓无 Python 运行时依赖，无需额外第三方状态栏、通知、锁屏或剪贴板后台服务）。
 
-通过单一常驻空间守护进程 `selandia-shell`、6 域空间工作台 `selandia-studio`、`<0.5ms` 极速控制器 `selandia-ctl` 与原生 `ext-session-lock-v1` + `libpam` 4K 会话锁 `selandia-lock`，彻底取代旧版 75,776 行 Python/GTK3 及 11 个常驻外部进程（`eww`、`anyrun`、`swaync`、`swaybg`、`swayidle` ×2、`swaylock`、`wl-paste` ×2、`cliphist`、`wlsunset`）。
+整套桌面由常驻空间守护进程 `selandia-shell`、10 大控制域系统设置工作台 `selandia-studio`、`<0.5ms` 命令行控制器 `selandia-ctl` 与原生 `ext-session-lock-v1` + `libpam` 4K 会话锁 `selandia-lock` 协同组成。
 
 ---
 
-## 1. 核心架构亮点 · Architectural Highlights
+## 1. 核心架构特性
 
-### 1.1 Nyx 空间范式与 `1.25×` 整数物理像素网格
-- **100% 纵向像素零损耗**：摒弃传统三段式水平顶栏（占用 `3072×56 = 172,032 px²` 且工作区方向与 Niri 纵向堆叠存在 90° 轴向错位），采用左侧无限 Fitts 停靠边 **`Nyx Rail` (`48 × 1728` 逻辑像素 = `60 × 2160` 精确整数物理像素 @ `1.25×`)**，将全部 `1728px` 纵向视口完整还给代码编辑器与双栏分屏（两列 `0.5` 宽度在 `16px` 间距下各得精确 `1488px = 1860` 物理像素，零亚像素模糊）。
-- **二维空间微缩映射 (2D Spatial Minimap)**：`Nyx Rail` 纵向工作区胶囊与 Niri 纵向工作区切换同轴运动，焦点工作区内部实时渲染横向滚动列指示点 (`WorkspaceColumnPips`)。按 `Super+J` 可一键切换沉浸式 Zen 自动隐藏。
-- **三大真实结构原型（拒绝“只换配色的假主题”）**：
-  1. **`ArchitecturalCrisp`（默认 · 建筑制图）**：`48px` 贴边脊柱、`12/8/6/4px` 锐利圆角、`1px` 发丝线边框 + `2px` 强调色脊线。
-  2. **`SoftTactile`（冰川/樱花触感）**：`52px` 悬浮内缩栏、`14/10/999px` 胶囊圆角、柔和环境阴影与宽裕 `16px` 网格。
-  3. **`TechnicalChamfer`（黑曜石/赛博遥测 HUD）**：`44px` 紧凑仪表条、`4/2/0px` 工业倒角、`3px` 遥测脊线、零模糊高帧率渲染。
-  - 内置 6 套精选深/浅双模预设（12 组组合），全部通过 IEC 61966-2-1 **WCAG AAA (`≥ 7.0:1`)** 二分对比度求解器与 `JetBrainsMono Nerd Font` OpenType `tnum` 等宽数字校验，并原子同步 Niri `theme.kdl`、Alacritty `.toml`、GTK 3/4 `gtk.css` 与 Fcitx5 `selandia-nyx` 矢量皮肤。
+### 1.1 Nyx 四向自适应侧栏与 `1.25×` 整数物理像素网格
+- **四向即时重排 (`Left` / `Right` / `Top` / `Bottom`)**：`Nyx Rail` 默认停靠于屏幕左侧（`48 × 1728` 逻辑像素 = `60 × 2160` 精确整数物理像素 @ `1.25×`），完整保留 `1728px` 纵向视口供代码编辑与双栏分屏使用；同时支持通过 `selandia-ctl dock-edge <left|right|top|bottom>` 或 Studio 外观页一键实时切换至左侧、右侧、顶部或底部，所有子组件朝向与抽屉锚点即时自适应。
+- **二维空间工作区、运行中应用栏与原生 SNI 系统托盘**：`Nyx Rail` 集成 Niri 工作区与横向滚动列指示点 (`WorkspaceColumnPips`)、实时运行窗口图标栏（支持左键聚焦/轮换、中键关闭、右键快捷菜单）、原生 Freedesktop/KDE `StatusNotifierWatcher` + `com.canonical.dbusmenu` 系统托盘（支持 `IconName` 与 `IconPixmap` ARGB32 内存纹理渲染）以及硬件录屏状态胶囊。按 `Super+J` 可一键切换沉浸自动隐藏。
+- **纯净单语界面实时切换 (`zh_CN` / `en_US`)**：全桌面图层、锁屏、Studio 10 大控制域及 CLI 输出均严格遵循单一语言排版规范（简体中文模式纯中文呈现，English 模式纯英文呈现），支持 `selandia-ctl locale <zh_CN|en_US|toggle>` 实时热切换。
+- **三大结构几何原型、18 套 WCAG AAA 预设与 9 应用跨生态同步**：
+  1. **`ArchitecturalCrisp`（建筑锐角）**：`48px` 贴边侧栏、`12/8/6/4px` 几何圆角、`1px` 细边框与 `2px` 强调脊线。
+  2. **`SoftTactile`（温润触感）**：`52px` 悬浮内缩侧栏、`14/10/999px` 胶囊圆角与柔和环境投影。
+  3. **`TechnicalChamfer`（工程切角）**：`44px` 紧凑仪表栏、`4/2/0px` 工业切角与 `3px` 遥测脊线。
+  - 内置 **18 套精选深/浅双模预设（36 种组合）**，全部通过 IEC 61966-2-1 **WCAG AAA (`≥ 7.0:1`)** 对比度校验，支持自定义面板透明度（`65%–100%`）与字号缩放（`85%–135%`），并原子同步 **Niri、GTK 3/4、Qt6/KDE (`qt6ct`/`kdeglobals`)、Alacritty、Fcitx5、btop、cava、mpv、Fish** 9 类桌面应用配置。
 
-### 1.2 零外部守护进程 · 全栈原生 Wayland 与系统引擎
-| 桌面能力 | 原生 Rust 实现模块 | 已淘汰的旧组件 |
+### 1.2 原生 Wayland 与系统能力矩阵
+| 桌面子系统 | 原生 Rust 实现模块 | 核心技术规格 |
 | :--- | :--- | :--- |
-| 空间侧栏、快捷控制舱、OSD、电源面板 | `selandia-shell` (`gtk4-layer-shell` 1.3 + `ext-background-effect-v1` 原生模糊) | `eww`、`LD_PRELOAD` `input_region.rs`、`island.py`、`power_menu.py` |
-| 应用启动器、窗口跳转、速算与视觉剪贴板 | `selandia-shell` **Omni-Ray** (`760×480` 左列表 + 右实时富预览) | `anyrun`、`clipboard_menu.py` |
-| Wayland 剪贴板监听与终端感知自动粘贴 | `selandia-wayland` (`ext-data-control-v1` / `zwlr-data-control-v1` + `zwp-virtual-keyboard-v1`) | `wl-paste --watch` ×2、`cliphist`、`wl-clip-persist` |
-| D-Bus 通知服务器、防录屏弹窗与日历抽屉 | `selandia-shell` (`zbus` `org.freedesktop.Notifications` + SQLite WAL 持久化) | `swaync`、`swaync-client` |
-| 原生 GPU 交叉淡入壁纸层 | `selandia-shell` (`Layer::Background` 双缓冲 `GtkPicture` 交叉渐变 + 可选 `mpvpaper`/WE 托管) | `swaybg`、`wallpaper.py` |
-| 空闲三级调度、睡眠抑制与硬件色温夜览 | `selandia-wayland` (`ext-idle-notify-v1` v2、`zwp-idle-inhibit-v1`、`zwlr-gamma-control-v1` LUT) | `swayidle` ×2、`wlsunset` |
-| 4K 零泄漏会话锁与 PAM 异步鉴权 | `selandia-lock` (`ext-session-lock-v1` + `libpam` FFI + `PR_SET_DUMPABLE=0` + 内存清零) | `swaylock`、`lock_client.py` |
-| 6 域空间设置工作台 | `selandia-studio` (`libadwaita` 1.10、`1120×760`、`Ctrl+K` 中英双语瞬时跳转) | 25 页臃肿 `panel.py` |
-| `<0.5ms` IPC 控制器与 5 阶段混沌猴压测 | `selandia-ctl` (8 字节帧头 `Bincode` / `Json` 双编码 Unix Socket RPC) | 308 行 Python 重入脚本 |
+| 空间侧栏、快捷控制面板、OSD、电源面板 | `selandia-shell` | `gtk4-layer-shell` 1.3、`KeyboardMode::Exclusive` 全键盘控制、`0×0` 空输入区点击穿透 OSD |
+| 应用启动器、窗口直达、速算与视觉剪贴板 | `selandia-shell` (**Omni-Ray**) | `760×480` 双栏虚拟化列表 + 实时富预览、终端感知自动粘贴 |
+| AI 助手侧栏 (`Super+A`) | `selandia-shell` (`selandia-ai`) & `selandia-sys::ai` | `420px` 贴边图层抽屉、SQLite WAL 多轮会话管理、OpenAI/Gemini/DeepSeek/Ollama 流式输出 |
+| D-Bus 通知中心、应用规则引擎与月历抽屉 | `selandia-shell` & `selandia-sys` | `org.freedesktop.Notifications`、SwayNC 兼容正则/紧急度过滤规则、全键盘导航 (`j/k/d/c/Esc`) |
+| 原生系统托盘 (`SNI` + `DBusMenu`) | `selandia-sys::sni_tray` & `selandia-shell` | `org.kde/freedesktop.StatusNotifierWatcher`、`ARGB32` 像素转换、递归 `DBusMenu`、`NameOwnerChanged` 自动回收 |
+| 动态壁纸与创意工坊引擎 | `selandia-sys::wallpaper_engine` & `selandia-shell` | 原生 GPU 交叉淡入、`mpvpaper` 视频壁纸、Steam Workshop `431960` 场景、全屏/最大化自动暂停 (`SIGSTOP`/`SIGCONT`)、音频/游戏自动静音 |
+| 屏幕识字 (`OCR`)、GPU 录屏与屏幕取色 | `selandia-sys::capture` & `selandia-ctl` | `slurp` + `grim` + `tesseract` (`chi_sim+eng`) 离线识字、`gpu-screen-recorder` VA-API 硬件录制、24 色历史色板 |
+| 空闲调度、唤醒抑制与硬件色温夜览 | `selandia-wayland` | `ext-idle-notify-v1` v2、`zwp-idle-inhibit-v1`、`zwlr-gamma-control-v1` (`2500K–6500K`) |
+| 4K 会话锁与 PAM 异步鉴权 | `selandia-lock` | `ext-session-lock-v1`、`wp-fractional-scale-v1`、`libpam` FFI、`PR_SET_DUMPABLE=0` 内存清零保护 |
+| 10 大控制域系统设置工作台 | `selandia-studio` | `libadwaita` 1.10、`<60ms` 瞬时窗口呈现、异步后台硬件探测、中英纯净单语实时重绘 |
+| `<0.5ms` IPC 控制器与 5 阶段混沌压测 | `selandia-ctl` | 8 字节帧头 `Bincode`/`Json` Unix Socket RPC、真实 Wayland 虚拟键盘门禁与 D-Bus/SNI 压测套件 |
 
 ---
 
-## 2. Cargo 工作区拓扑 · Workspace Architecture
+## 2. Cargo 工作区拓扑
 
 ```text
 Selandia's Niri/
 ├── crates/
-│   ├── selandia-ipc/      # 8-byte framed Bincode/Json Unix socket RPC & SubscribeEvents 广播协议
-│   ├── selandia-design/   # 3 种结构原型 × 6 套 WCAG AAA 深浅预设、GTK4 4.24 零警告 CSS 与跨应用原子写出器
-│   ├── selandia-sys/      # Niri 26.04 IPC/KDL、Intel Arc B580 xe ioctl+fdinfo、PipeWire/libpulse、DDC/CI、zbus、PAM、SQLite WAL
+│   ├── selandia-ipc/      # 8-byte framed Bincode/Json Unix socket RPC、10 域 StudioTab、UiLocale 与 SubscribeEvents 协议
+│   ├── selandia-design/   # 3 种几何原型 × 18 套 WCAG AAA 深浅预设、单语文案校验器、GTK4 4.24 CSS 与 9 应用原子写出器
+│   ├── selandia-sys/      # Niri 26.04 IPC/KDL、Arc B580 xe 遥测、PipeWire、DDC/CI、SNI/DBusMenu、壁纸引擎、AI 流、截图录屏 OCR、7 层体检
 │   ├── selandia-wayland/  # 纯 Rust data-control 剪贴板、virtual-keyboard/pointer、ext-idle-notify-v1、gamma-control LUT
-│   ├── selandia-shell/    # 常驻空间桌面守护进程 (Nyx Rail, Quick Deck, Omni-Ray, Notifications, Toast, 0x0 OSD, Wallpaper, Power, Polkit)
-│   ├── selandia-studio/   # 6 域空间设置工作台 (Visual, Display, Audio, Network/BT, Performance/Arc B580, Keybinds/Snapshots)
-│   ├── selandia-ctl/      # <0.5ms 命令行控制器、零 Python 应用启动器、原生屏幕取色与 5 阶段确定性 Chaos Monkey 测试套件
+│   ├── selandia-shell/    # 常驻空间守护进程 (Nyx Rail, Quick Deck, AI Drawer, Omni-Ray, Notifications, Toast, OSD, Wallpaper, Power, Polkit)
+│   ├── selandia-studio/   # 10 大控制域系统设置工作台 (com.selandianyx.Studio)
+│   ├── selandia-ctl/      # <0.5ms 命令行控制器、应用启动器、屏幕取色与 5 阶段确定性 Chaos Monkey 测试套件
 │   └── selandia-lock/     # 原生 ext-session-lock-v1 + wp-fractional-scale-v1 + Cairo/Pango + libpam 4K 锁屏引擎
 ├── niri/
 │   ├── config.kdl         # Niri >= 26.04 模块化主配置清单
 │   ├── preview.kdl        # 隔离嵌套预览与 Chaos Monkey 专用配置（不触碰宿主 systemd/D-Bus）
-│   ├── conf/              # 模块化环境、输入、布局、动画、原生图层/窗口规则、Arc B580 游戏 VRR 规则与快捷键
-│   ├── scripts/           # 零 Python 纯 Bash 脚本：desktop (18 行极薄 exec 包装)、start-session、gpu-run
+│   ├── conf/              # 模块化环境、输入、布局、动画、图层隐私规则、Arc B580 游戏 VRR 规则与快捷键
+│   ├── scripts/           # 纯 Bash 脚本：desktop (极薄 exec 包装)、start-session、gpu-run
 │   ├── theme/             # selandia-design 同步生成的 theme.kdl 与 alacritty.toml
-│   └── assets/            # 精选矢量徽标、锁屏背景与主题素材
+│   └── assets/            # 矢量徽标、锁屏背景与主题素材
 ├── systemd/               # selandia-niri.target、selandia-shell.service.in 与 niri.service GPU 渲染节点守护 drop-in
 ├── portals/               # xdg-desktop-portal-wlr + gtk 路由配置
-├── tools/                 # niri-render-guard.sh (零 Python PCI 拓扑守护) 与 system_optimize.sh (包清理审计)
-├── packages.txt           # 纯 Arch 官方仓库依赖清单（0 必需 AUR 包，附精确 sudo pacman -Rn 清理清单）
-├── control.sh             # 零 Python 桌面生命周期管理脚本 (install/build/update/status/check/uninstall/print-sudo-cleanup)
+├── tools/                 # niri-render-guard.sh (PCI 拓扑守护) 与 system_optimize.sh (包清理审计)
+├── packages.txt           # 纯 Arch 官方仓库依赖清单（0 必需 AUR 包）
+├── control.sh             # 桌面生命周期管理脚本 (install/build/update/status/check/uninstall/print-sudo-cleanup)
 ├── install.sh             # 兼容安装快捷入口（转发至 control.sh）
-└── check.sh               # 零 Python 全量校验门禁 (--config / --tests / all)
+└── check.sh               # 全量校验门禁 (--config / --tests / all)
 ```
 
 详细架构与协议契约见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ---
 
-## 3. 快速部署与生命周期管理 · Lifecycle & Deployment
+## 3. 快速部署与生命周期管理
 
-请以**普通桌面用户**运行（切勿 `sudo ./control.sh`；所有命令均**不会擅自自动执行 `sudo`**）：
+请以**普通桌面用户**运行（切勿 `sudo ./control.sh`；所有脚本均**不会擅自自动执行 `sudo`**）：
 
 ```bash
 ./control.sh install              # 编译 release 二进制、原子链接 ~/.local/bin 并部署 Niri 与 systemd 用户服务
 ./control.sh build                # 仅编译 cargo build --workspace --release 并更新 ~/.local/bin 软链接
 ./control.sh status               # 只读审计 Arch 依赖包、Rust 二进制、配置软链接与 systemd 单元状态
 ./control.sh check                # 运行完整自检 (niri validate + shellcheck + clippy -D warnings + cargo test + lock self-test)
-./control.sh print-sudo-cleanup   # 检查旧包逆向依赖并输出精确的 sudo pacman -Rn 清理命令（绝不自动执行 sudo）
-./control.sh uninstall --dry-run  # 预览卸载与原备份恢复计划
+./control.sh print-sudo-cleanup   # 检查逆向依赖并输出精确的 sudo pacman -Rn 清理命令（绝不自动执行 sudo）
+./control.sh uninstall --dry-run  # 预览卸载与备份恢复计划
 ```
 
-### 托管部署路径
-- `~/.local/bin/{selandia-shell,selandia-studio,selandia-ctl,selandia-lock}` $\rightarrow$ `target/release/*`
-- `~/.config/niri` $\rightarrow$ `<repo>/niri`
-- `~/.config/systemd/user/selandia-niri.target` $\rightarrow$ `<repo>/systemd/selandia-niri.target`
-- `~/.config/systemd/user/selandia-shell.service`（由 `systemd/selandia-shell.service.in` 生成）
-- `~/.config/systemd/user/niri.service.d/10-gpu-render-guard.conf`（指向零 Python 的 `tools/niri-render-guard.sh`）
-- `~/.config/xdg-desktop-portal/niri-portals.conf` & `~/.config/xdg-desktop-portal-wlr/config`
-
-### 清理已被原生架构淘汰的旧软件包
-确认切换完成后，可运行 `./control.sh print-sudo-cleanup` 查看本机逆向依赖安全列表，并在终端手动执行（始终使用 `-Rn`，严禁 `-Rns` 级联误删系统服务）：
-
-```bash
-sudo pacman -Rn -- eww gtk-layer-shell anyrun swaync swaybg swayidle swaylock cliphist wlsunset
-```
-
-完整安装、可选视频壁纸依赖（`mpvpaper` / `linux-wallpaperengine-git`）及回退说明见 [docs/INSTALL.md](docs/INSTALL.md)。
+完整安装、可选增强工具（`mpvpaper`、`linux-wallpaperengine-git`、`gpu-screen-recorder`、`tesseract`）及回退说明见 [docs/INSTALL.md](docs/INSTALL.md)。
 
 ---
 
-## 4. 快捷键速查 · Spatial Keybindings
+## 4. 快捷键速查
 
-`Super`（嵌套预览下为 `Alt`）驱动全套 `<0.5ms` `selandia-ctl` IPC 动作，100% 保持肌肉记忆兼容：
+`Super`（嵌套预览下为 `Alt`）驱动全套 `<0.5ms` `selandia-ctl` IPC 动作：
 
 | 快捷键 | 功能说明 | 底层路由 (`selandia-ctl`) |
 | :--- | :--- | :--- |
 | **`Super+Space`** | **Omni-Ray** 应用/窗口/速算启动器 | `selandia-ctl launcher` |
 | **`Super+V`** / `Super+Shift+V` | **Omni-Ray** 视觉剪贴板（回车自动粘贴） / 清空未固定记录 | `selandia-ctl clipboard` / `clipboard-clear` |
-| **`Super+I`** | **6 域空间工作台 (`selandia-studio`)**（支持 `Ctrl+K` 全局搜索） | `selandia-ctl studio` |
-| **`Super+A`** | **快捷控制舱 (`Quick Control Deck`)** | `selandia-ctl quick` |
-| **`Super+N`** | **通知中心与月历抽屉** | `selandia-ctl notifications` |
-| **`Super+J`** | 切换左侧 **Nyx Rail** 常驻 / Zen 沉浸隐藏 | `selandia-ctl bar-toggle` |
-| **`Super+/`** / `Super+Shift+/` | Studio 快捷键速查与配置快照页 / Niri 原生快捷键浮层 | `selandia-ctl shortcuts` / `show-hotkey-overlay` |
+| **`Super+A`** | **AI 助手侧栏 (`AI Assistant Drawer`)** | `selandia-ctl ai` |
+| **`Super+Shift+A`** | **快捷控制面板 (`Quick Control Deck`)** | `selandia-ctl quick` |
+| **`Super+I`** | **Studio 系统设置工作台 (`selandia-studio`)**（支持 `Ctrl+K` 搜索） | `selandia-ctl studio` |
+| **`Super+N`** | **通知中心与月历抽屉**（支持 `j/k/d/c/Esc` 全键盘操控） | `selandia-ctl notifications` |
+| **`Super+J`** | 切换 **Nyx Rail** 常驻显示 / 自动隐藏 | `selandia-ctl bar-toggle` |
+| **`Super+/`** / `Super+Shift+/` | Studio 通知规则与快捷键矩阵页 / Niri 原生快捷键浮层 | `selandia-ctl shortcuts` / `show-hotkey-overlay` |
 | **`Super+L`** | 原生 `ext-session-lock-v1` + PAM 4K 会话锁（守护进程不可达时直调兜底） | `selandia-ctl lock` |
-| **`Ctrl+Alt+Delete`** | 零输入框 5 键触感电源面板 (`L/S/E/R/P/Esc`) | `selandia-ctl power` |
+| **`Ctrl+Alt+Delete`** | 5 键触感电源面板 (`L/S/E/R/P/Esc`) | `selandia-ctl power` |
 | **`Super+Return`** / `Super+T` | 启动终端（Alacritty，自动加载当前动态主题） | `selandia-ctl launch terminal` |
 | **`Super+E` / `W` / `C`** | 文件管理器 / 浏览器 / 代码编辑器 | `selandia-ctl launch files/browser/editor` |
-| **`Super+Ctrl+P`** / `Super+Ctrl+Shift+P` | 循环切换四档性能模式 (`Eco/Balanced/Perf/Gaming`) / 开关自动游戏识别 | `selandia-ctl perf-cycle` / `perf-toggle-auto` |
-| **`Super+Ctrl+I`** | 开关 Wayland 空闲与睡眠唤醒锁 (`Stay Awake`) | `selandia-ctl idle-toggle` |
-| **`Super+Ctrl+T`** | 切换壁纸（原生 GPU 420ms 交叉渐变） | `selandia-ctl wallpaper` |
-| **`Super+Ctrl+R`** | 热重载桌面主题与样式 | `selandia-ctl reload` |
 | **`Super+Shift+S`** / `Print` | Niri 原生交互截图 / 全屏截图 | Niri `screenshot` / `screenshot-screen` |
-| **`Super+Shift+C`** | Niri 原生屏幕像素取色 + 剪贴板写入 + 色卡微距 OSD | `selandia-ctl color-pick` |
-| **`XF86Audio*` / `XF86MonBrightness*`** | 锁屏可用的 PipeWire 音量/静音与 DDC/CI 硬件亮度调节（零抢焦点点击穿透 OSD） | `selandia-ctl volume ...` / `brightness ...` |
+| **`Super+Shift+C`** | Niri 原生屏幕像素取色 + 剪贴板写入 + 色卡 OSD | `selandia-ctl color-pick` |
+| **`Super+Shift+O`** | 选区离线屏幕识字 (`OCR`) 并自动复制至剪贴板 | `selandia-ctl ocr` |
+| **`Super+Shift+R`** | 切换 GPU 硬件屏幕录制 (`gpu-screen-recorder`) | `selandia-ctl record` |
+| **`Super+Ctrl+P`** / `Super+Ctrl+Shift+P` | 循环切换四档性能模式 / 开关自动游戏识别 | `selandia-ctl perf-cycle` / `perf-toggle-auto` |
+| **`Super+Ctrl+I`** | 开关 Wayland 空闲唤醒锁 | `selandia-ctl idle-toggle` |
+| **`Super+Ctrl+T`** | 切换壁纸播放列表 | `selandia-ctl wallpaper` |
+| **`Super+Ctrl+R`** | 热重载桌面主题与跨应用配色 | `selandia-ctl reload` |
+| **`XF86Audio*` / `XF86MonBrightness*`** | 锁屏可用的 PipeWire 音量/静音与 DDC/CI 硬件亮度调节 | `selandia-ctl volume ...` / `brightness ...` |
 
 ---
 
-## 5. 6 域空间工作台 · 6-Domain Spatial Studio (`selandia-studio`)
+## 5. 10 大控制域系统设置工作台 (`selandia-studio`)
 
-遵循 Hick 定律，将旧版 25 个碎片化标签页精炼为 **6 个正交空间域**（信息熵降低 54%）：
-
-1. **视觉与主题工坊 (`VisualThemes`)**：三大结构原型实时切换、6 套 WCAG AAA 深浅预设与护眼色温、侧栏停靠边（`Left`/`Right`/`Top`）与异步缩略图壁纸画廊。
-2. **显示与滚动视口 (`DisplayLayout`)**：Cairo 交互式多显示器画布（`DP-6` `3840×2160@160Hz`、`1.25×`、按需 VRR、安全自动回退确认）、DDC/CI 硬件亮度、硬件色温夜览（`2500K–6500K`）与 Niri 滚动列宽/间距调节。
-3. **音频与混音路由 (`AudioStreams`)**：PipeWire 输出/输入设备路由、`150%` 增益开关、`256/512/1024` 低延迟音频量子切换，以及单应用实时混音流与目标声卡路由。
-4. **网络与蓝牙连接 (`NetworkBluetooth`)**：纯 `zbus` NetworkManager Wi-Fi 扫描/连接/信号强度管理与 BlueZ 蓝牙适配器、配对连接及耳机实时电量胶囊。
-5. **性能与锐炫硬件舱 (`PerformanceHardware`)**：**Intel Core Ultra 7 270K Plus** 与 **Intel Arc B580 (`xe`)** 实时 Cairo 平滑面积波形图（`DRM_IOCTL_XE_DEVICE_QUERY` 单次无特权 ioctl 读取精确 `11.93 GiB` 整卡显存、`/proc/<pid>/fdinfo` 真实引擎忙占比、`energy1_input` 实时板载功耗、核心/显存温度与风扇转速；窗口隐藏时自动挂起轮询实现 **0% 空闲 CPU**），以及四档性能调度与自动游戏联动（详见 [docs/GPU_MONITORING.md](docs/GPU_MONITORING.md)）。
-6. **快捷键与配置快照 (`KeybindsConfig`)**：递归解析 `niri/config.kdl` 的实时按键矩阵、模块化 KDL 代码检视器、`niri validate -c` 原子校验保存与可逆时间戳快照管理。
+1. **外观与主题 (`Appearance`)**：三大几何原型、18 套 WCAG AAA 深浅预设、护眼模式、四向侧栏停靠边（`Left`/`Right`/`Top`/`Bottom`）、界面语言（简体中文 / English）、面板透明度与字号缩放，以及 9 类应用跨生态主题同步。
+2. **壁纸与创意工坊 (`Wallpapers`)**：兼容 `wallpaper.json` 与 Steam Workshop `431960` 资源库扫描、分类筛选、异步缩略图画廊、定时轮播、全屏/最大化智能暂停与音频/游戏智能静音。
+3. **显示与输入 (`DisplayInput`)**：Cairo 交互式多显示器画布（`DP-6` `3840×2160@160Hz`、`1.25×`、VRR、10 秒安全自动回退）、DDC/CI 硬件亮度、色温夜览、Niri 滚动布局与动画、鼠标/触控板/键盘重复率/XKB 布局、Fcitx5 及 `xdg-mime` 默认应用设置。
+4. **音频与录屏 (`AudioCapture`)**：PipeWire 输出/输入设备路由、`150%` 增益开关、低延迟音频周期、单应用混音流，以及截图 + `satty` 标注、`gpu-screen-recorder` 硬件录屏、`tesseract` 离线屏幕识字与 24 色取色历史。
+5. **网络与远程 (`NetworkRemote`)**：纯 `zbus` NetworkManager Wi-Fi 扫描/连接、有线/VPN 管理、BlueZ 蓝牙设备与电量卡片，以及 SSH、Tailscale 与远程桌面门户状态检查。
+6. **性能与游戏 (`PerformanceGaming`)**：四档性能模式与自动游戏联动、**Intel Core Ultra 7 270K Plus + Intel Arc B580 (`xe`)** 实时 Cairo 面积波形图、单应用核显/独显分流配置 (`gpu_app_prefs.json`)、`scx-scheds`/GameMode 状态、实时进程与显存任务管理器以及空闲电源定时器（详见 [docs/GPU_MONITORING.md](docs/GPU_MONITORING.md)）。
+7. **存储与服务 (`StorageServices`)**：磁盘挂载与 NVMe 温度、UDisks2 移动存储挂载/弹出、缩略图与回收站清理、`systemd` 用户/系统服务管理以及 `journalctl` 实时日志过滤检视器。
+8. **软件与安全 (`PackagesSecurity`)**：Arch 软件包只读概览、可选增强工具一键终端安装指令生成、容器与虚拟化（Docker / Podman / Waydroid / Libvirt）探测以及防火墙、Polkit、密钥环与录屏隐私状态。
+9. **通知与快捷键 (`NotificationsKeybinds`)**：单应用通知正则/紧急度过滤规则增删改查，以及递归解析 `niri/config.kdl` 的可搜索可视化快捷键矩阵。
+10. **配置与系统诊断 (`ConfigsAudit`)**：三分类配置文件编辑器（内置统一 Diff 预览、`niri validate -c` 语法门禁、时间戳自动备份与一键撤销）、7 层桌面系统健康体检以及事务级恢复出厂默认配置。
 
 ---
 
@@ -145,4 +138,4 @@ sudo pacman -Rn -- eww gtk-layer-shell anyrun swaync swaybg swayidle swaylock cl
 ./check.sh            # 全量配置 + 编译测试 + 运行时依赖 + 当前活跃 Niri 会话健康检查
 ```
 
-在隔离嵌套 `niri --config niri/preview.kdl` 与私有 `dbus-daemon --session` 沙箱中，`selandia-ctl monkey` 执行确定性 `Xoshiro256**` 5 阶段混沌猴压测（`640+` 随机高频表面翻转与 8 客户端并发 RPC、`310+` 原生 Wayland 虚拟键鼠输入与 OSD/Toast 零抢焦点校验、`120` 条畸形 Pango/UTF-8/Variant D-Bus 通知洪峰、`56` 组损坏图像/NUL/2MiB 剪贴板模糊注入、`30` 轮全结构原型热切换与 RSS/FD 泄漏门禁）。详见 [docs/MAINTENANCE.md](docs/MAINTENANCE.md) 与 [VALIDATION.md](VALIDATION.md)。
+在隔离嵌套 `niri --config niri/preview.kdl` 与私有 `dbus-daemon --session` 沙箱中，`selandia-ctl monkey` 执行确定性 `Xoshiro256**` 5 阶段混沌压测：覆盖 `640+` 次高频图层翻转与 8 客户端并发 RPC、真实 Wayland `zwp_virtual_keyboard_v1` 硬件键码控制门禁与 OSD/Toast 零抢焦点校验、`120` 条畸形 D-Bus 通知洪峰与 4 项 `SNI`+`DBusMenu` 系统托盘注册/断连自动回收、`56` 组二进制/损坏图像/2MiB 剪贴板模糊注入，以及四向停靠边、中英双语和 18 套预设 × 深浅（`36` 态）热切换与 RSS/FD 泄漏门禁。详见 [docs/MAINTENANCE.md](docs/MAINTENANCE.md) 与 [VALIDATION.md](VALIDATION.md)。

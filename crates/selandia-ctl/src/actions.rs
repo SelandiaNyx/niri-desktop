@@ -1,6 +1,6 @@
 //! Native sub-millisecond RPC execution, bulletproof session lock fallback,
 //! zero-Python `execvp` app launcher, native `niri msg pick-color` swatch pipeline,
-//! and live IPC event stream watcher.
+//! pure single-language (`zh_CN` / `en_US`) human output formatting, and live IPC event watcher.
 
 use std::env;
 use std::fs;
@@ -11,17 +11,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use selandia_design::find_preset;
 use selandia_ipc::{
-    DaemonEvent, DaemonRequest, DaemonResponse, IpcClient, MonkeyAction, OsdPayload,
-    default_socket_path,
+    DaemonEvent, DaemonRequest, DaemonResponse, DockEdge, IpcClient, MonkeyAction, OsdPayload,
+    ShellStateSnapshot, UiLocale, default_socket_path,
 };
 use serde::Serialize;
 use thiserror::Error;
 
 use crate::cli::{
-    CliCommand, CliInvocation, ColorFormat, HELP_TEXT, LaunchCategory, OutputFormat,
+    CliCommand, CliInvocation, ColorFormat, LaunchCategory, OutputFormat, help_text_for_locale,
 };
-use crate::monkey::{MonkeyConfig, run_monkey_suite};
+use crate::monkey::{MonkeyConfig, MonkeySuiteReport, run_monkey_suite};
 
 /// Execution errors returned by `selandia-ctl`.
 #[derive(Debug, Error)]
@@ -132,21 +133,67 @@ impl PickedColor {
     }
 }
 
-/// Outcome of `lock_session_with_fallback` before/when invoking fallback binary.
+/// Outcome of `prepare_lock_with_fallback` before/when invoking fallback binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LockOutcome {
     LockedViaDaemon,
     ExecFallback(PathBuf),
 }
 
+/// Resolve the active single-language [`UiLocale`] from `$SELANDIA_LOCALE`, persisted
+/// `language.json` / `appearance.json`, or POSIX environment variables.
+pub fn resolve_active_cli_locale() -> UiLocale {
+    if let Ok(explicit) = env::var("SELANDIA_LOCALE")
+        && let Some(parsed) = UiLocale::try_from_code(&explicit)
+    {
+        return parsed;
+    }
+
+    if let Some(state_base) = env::var_os("XDG_STATE_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+    {
+        for (rel, keys) in [
+            (
+                "selandia-niri/language.json",
+                &["ui_language", "locale"][..],
+            ),
+            (
+                "selandia-niri/appearance.json",
+                &["locale", "ui_language"][..],
+            ),
+        ] {
+            let path = state_base.join(rel);
+            if let Ok(meta) = fs::symlink_metadata(&path)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+                && let Ok(raw) = fs::read_to_string(&path)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            {
+                for &key in keys {
+                    if let Some(code) = val.get(key).and_then(serde_json::Value::as_str)
+                        && let Some(loc) = UiLocale::try_from_code(code)
+                    {
+                        return loc;
+                    }
+                }
+            }
+        }
+    }
+
+    UiLocale::from_env()
+}
+
 /// Execute a parsed [`CliInvocation`] end-to-end.
 pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlError> {
     let sock = invocation.socket_path.unwrap_or_else(default_socket_path);
     let format = invocation.format;
+    let locale = resolve_active_cli_locale();
 
     match invocation.command {
         CliCommand::Help => {
-            print!("{HELP_TEXT}");
+            print!("{}", help_text_for_locale(locale));
             Ok(())
         }
         CliCommand::Version => {
@@ -160,16 +207,31 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
                     })
                 );
             } else {
-                println!(
-                    "{} {} (protocol v{})",
-                    env!("CARGO_PKG_NAME"),
-                    env!("CARGO_PKG_VERSION"),
-                    selandia_ipc::PROTOCOL_VERSION
-                );
+                match locale {
+                    UiLocale::ZhCn => println!(
+                        "Selandia CLI v{}（IPC 协议 v{}）",
+                        env!("CARGO_PKG_VERSION"),
+                        selandia_ipc::PROTOCOL_VERSION
+                    ),
+                    UiLocale::EnUs => println!(
+                        "{} {} (protocol v{})",
+                        env!("CARGO_PKG_NAME"),
+                        env!("CARGO_PKG_VERSION"),
+                        selandia_ipc::PROTOCOL_VERSION
+                    ),
+                }
             }
             Ok(())
         }
         CliCommand::Rpc(req) => {
+            let target_locale = match &req {
+                DaemonRequest::SetLocale { locale: req_loc } => *req_loc,
+                DaemonRequest::ReloadTheme {
+                    locale: Some(req_loc),
+                    ..
+                } => *req_loc,
+                _ => locale,
+            };
             let started = Instant::now();
             let resp = IpcClient::send_oneshot(&sock, req)
                 .await
@@ -181,10 +243,10 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
             if let DaemonResponse::Error { code, message } = resp {
                 return Err(CtlError::Daemon { code, message });
             }
-            print_response(&resp, format, rtt);
+            print_response(&resp, format, target_locale, rtt);
             Ok(())
         }
-        CliCommand::VolumeSet { percent } => {
+        CliCommand::LocaleToggle => {
             let started = Instant::now();
             let mut client =
                 IpcClient::connect(&sock)
@@ -200,11 +262,49 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
                     socket: sock.clone(),
                     source,
                 })? {
-                DaemonResponse::StateSnapshot(snap) => snap.audio_volume_percent,
+                DaemonResponse::StateSnapshot(snap) => snap.locale,
                 DaemonResponse::Error { code, message } => {
                     return Err(CtlError::Daemon { code, message });
                 }
-                _ => percent,
+                _ => locale,
+            };
+            let next_locale = current.toggle();
+            let resp = client
+                .call(DaemonRequest::SetLocale {
+                    locale: next_locale,
+                })
+                .await
+                .map_err(|source| CtlError::Ipc {
+                    socket: sock.clone(),
+                    source,
+                })?;
+            if let DaemonResponse::Error { code, message } = resp {
+                return Err(CtlError::Daemon { code, message });
+            }
+            print_response(&resp, format, next_locale, started.elapsed());
+            Ok(())
+        }
+        CliCommand::VolumeSet { percent } => {
+            let started = Instant::now();
+            let mut client =
+                IpcClient::connect(&sock)
+                    .await
+                    .map_err(|source| CtlError::Ipc {
+                        socket: sock.clone(),
+                        source,
+                    })?;
+            let (current, active_loc) = match client
+                .call(DaemonRequest::GetStateSnapshot)
+                .await
+                .map_err(|source| CtlError::Ipc {
+                    socket: sock.clone(),
+                    source,
+                })? {
+                DaemonResponse::StateSnapshot(snap) => (snap.audio_volume_percent, snap.locale),
+                DaemonResponse::Error { code, message } => {
+                    return Err(CtlError::Daemon { code, message });
+                }
+                _ => (percent, locale),
             };
             let delta = (percent as i16).saturating_sub(current as i16);
             let resp = client
@@ -217,7 +317,7 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
             if let DaemonResponse::Error { code, message } = resp {
                 return Err(CtlError::Daemon { code, message });
             }
-            print_response(&resp, format, started.elapsed());
+            print_response(&resp, format, active_loc, started.elapsed());
             Ok(())
         }
         CliCommand::BrightnessSet { percent } => {
@@ -229,18 +329,18 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
                         socket: sock.clone(),
                         source,
                     })?;
-            let current = match client
+            let (current, active_loc) = match client
                 .call(DaemonRequest::GetStateSnapshot)
                 .await
                 .map_err(|source| CtlError::Ipc {
                     socket: sock.clone(),
                     source,
                 })? {
-                DaemonResponse::StateSnapshot(snap) => snap.brightness_percent,
+                DaemonResponse::StateSnapshot(snap) => (snap.brightness_percent, snap.locale),
                 DaemonResponse::Error { code, message } => {
                     return Err(CtlError::Daemon { code, message });
                 }
-                _ => percent,
+                _ => (percent, locale),
             };
             let delta = i16::from(percent) - i16::from(current);
             let resp = client
@@ -253,7 +353,7 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
             if let DaemonResponse::Error { code, message } = resp {
                 return Err(CtlError::Daemon { code, message });
             }
-            print_response(&resp, format, started.elapsed());
+            print_response(&resp, format, active_loc, started.elapsed());
             Ok(())
         }
         CliCommand::PerfStatus => {
@@ -277,13 +377,7 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
                             .unwrap_or_default()
                         );
                     } else {
-                        println!(
-                            "mode={} auto={} ppd={} quantum={}",
-                            snap.perf_mode.as_slug(),
-                            snap.perf_auto,
-                            snap.perf_mode.ppd_profile(),
-                            snap.perf_mode.pipewire_quantum()
-                        );
+                        println!("{}", format_perf_status_human(&snap, snap.locale));
                     }
                     Ok(())
                 }
@@ -291,7 +385,38 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
                     Err(CtlError::Daemon { code, message })
                 }
                 other => {
-                    print_response(&other, format, Duration::ZERO);
+                    print_response(&other, format, locale, Duration::ZERO);
+                    Ok(())
+                }
+            }
+        }
+        CliCommand::RecordStatus => {
+            let resp = IpcClient::send_oneshot(&sock, DaemonRequest::GetStateSnapshot)
+                .await
+                .map_err(|source| CtlError::Ipc {
+                    socket: sock.clone(),
+                    source,
+                })?;
+            match resp {
+                DaemonResponse::StateSnapshot(snap) => {
+                    if format == OutputFormat::Json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "recording_active": snap.recording_active,
+                            }))
+                            .unwrap_or_default()
+                        );
+                    } else {
+                        println!("{}", format_record_status_human(&snap, snap.locale));
+                    }
+                    Ok(())
+                }
+                DaemonResponse::Error { code, message } => {
+                    Err(CtlError::Daemon { code, message })
+                }
+                other => {
+                    print_response(&other, format, locale, Duration::ZERO);
                     Ok(())
                 }
             }
@@ -326,7 +451,7 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
         CliCommand::ColorPick { format: fmt_opt } => {
             execute_color_pick(&sock, fmt_opt, format).await
         }
-        CliCommand::Events { limit } => watch_events(&sock, limit, format).await,
+        CliCommand::Events { limit } => watch_events(&sock, limit, format, locale).await,
         CliCommand::Monkey(cli_args) => {
             let cfg = MonkeyConfig::from_cli_args(&sock, cli_args);
             let report = run_monkey_suite(cfg)
@@ -338,27 +463,7 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
                     serde_json::to_string_pretty(&report).unwrap_or_default()
                 );
             } else {
-                println!(
-                    "Monkey Suite {}: seed=0x{:016X} rounds={} total_ops={} p95={:.2}ms p99={:.2}ms rss_delta={}KiB fd_delta={:+}",
-                    if report.passed { "PASSED" } else { "FAILED" },
-                    report.seed,
-                    report.rounds,
-                    report.total_operations,
-                    report.overall_latency.p95_us as f64 / 1000.0,
-                    report.overall_latency.p99_us as f64 / 1000.0,
-                    report.rss_delta_kib,
-                    report.fd_delta
-                );
-                for stage in &report.stages {
-                    println!(
-                        "  [Stage {}] {} — {} ops, p99={:.2}ms ({})",
-                        stage.stage_number,
-                        stage.name,
-                        stage.operations,
-                        stage.latency.p99_us as f64 / 1000.0,
-                        if stage.passed { "ok" } else { "FAIL" }
-                    );
-                }
+                println!("{}", format_monkey_report_human(&report, locale));
             }
             if !report.passed {
                 return Err(CtlError::Monkey(report.failures.join("; ")));
@@ -701,7 +806,9 @@ async fn execute_color_pick(
         .args(["msg", "--json", "pick-color"])
         .output()
         .await
-        .map_err(|e| CtlError::ColorPick(format!("failed to invoke 'niri msg --json pick-color': {e}")))?;
+        .map_err(|e| {
+            CtlError::ColorPick(format!("failed to invoke 'niri msg --json pick-color': {e}"))
+        })?;
 
     if !niri_output.status.success() {
         let stderr = String::from_utf8_lossy(&niri_output.stderr);
@@ -752,8 +859,28 @@ async fn execute_color_pick(
     Ok(())
 }
 
+/// Format a strictly single-language OSD swatch label for [`PickedColor`].
+pub fn format_picked_color_osd_label(color: PickedColor, locale: UiLocale) -> String {
+    match locale {
+        UiLocale::ZhCn => format!(
+            "已复制 {}（RGB {}, {}, {}）",
+            color.to_hex(),
+            color.r,
+            color.g,
+            color.b
+        ),
+        UiLocale::EnUs => format!(
+            "Copied {} (RGB {}, {}, {})",
+            color.to_hex(),
+            color.r,
+            color.g,
+            color.b
+        ),
+    }
+}
+
 /// Push a picked color into the `selandia-shell` clipboard store AND trigger a non-focus-stealing
-/// `OsdPayload::Custom` swatch toast over `sock`.
+/// single-language `OsdPayload::Custom` swatch toast over `sock`.
 pub async fn dispatch_picked_color_to_shell(
     sock: &Path,
     color: PickedColor,
@@ -761,6 +888,11 @@ pub async fn dispatch_picked_color_to_shell(
 ) -> bool {
     let Ok(mut client) = IpcClient::connect(sock).await else {
         return false;
+    };
+
+    let daemon_locale = match client.call(DaemonRequest::GetStateSnapshot).await {
+        Ok(DaemonResponse::StateSnapshot(snap)) => snap.locale,
+        _ => resolve_active_cli_locale(),
     };
 
     let clip_ok = client
@@ -771,7 +903,7 @@ pub async fn dispatch_picked_color_to_shell(
         .await
         .is_ok();
 
-    let swatch_label = format!("{} · RGB({}, {}, {})", color.to_hex(), color.r, color.g, color.b);
+    let swatch_label = format_picked_color_osd_label(color, daemon_locale);
     let osd_ok = client
         .call(DaemonRequest::Osd(OsdPayload::Custom {
             icon: format!("color-swatch:{}", color.to_hex()),
@@ -788,6 +920,7 @@ async fn watch_events(
     sock: &Path,
     limit: Option<usize>,
     format: OutputFormat,
+    locale: UiLocale,
 ) -> Result<(), CtlError> {
     let client = IpcClient::connect(sock)
         .await
@@ -812,7 +945,13 @@ async fn watch_events(
         socket: sock.to_path_buf(),
         source,
     })? {
-        print_event(&event, format);
+        if format == OutputFormat::Json {
+            if let Ok(line) = serde_json::to_string(&event) {
+                println!("{line}");
+            }
+        } else {
+            println!("{}", format_event_human(&event, locale));
+        }
         seen += 1;
         if let Some(max) = limit
             && seen >= max
@@ -823,143 +962,467 @@ async fn watch_events(
     Ok(())
 }
 
-fn print_response(resp: &DaemonResponse, format: OutputFormat, rtt: Duration) {
-    if format == OutputFormat::Json {
-        if let Ok(json) = serde_json::to_string_pretty(resp) {
-            println!("{json}");
-        }
-        return;
+fn localize_surface_name(surface: &str, locale: UiLocale) -> &'static str {
+    match (surface, locale) {
+        ("selandia-omniray", UiLocale::ZhCn) => "Omni-Ray",
+        ("selandia-ai", UiLocale::ZhCn) => "AI 侧栏",
+        ("selandia-studio", UiLocale::ZhCn) => "Studio",
+        ("selandia-notifications", UiLocale::ZhCn) => "通知中心",
+        ("selandia-deck", UiLocale::ZhCn) => "快捷控制面板",
+        ("selandia-power", UiLocale::ZhCn) => "电源菜单",
+        ("selandia-osd", UiLocale::ZhCn) => "OSD",
+        ("selandia-toast", UiLocale::ZhCn) => "通知横幅",
+        ("selandia-rail", UiLocale::ZhCn) => "Nyx 侧栏",
+        ("selandia-polkit", UiLocale::ZhCn) => "Polkit 鉴权窗口",
+        ("selandia-wallpaper", UiLocale::ZhCn) => "桌面壁纸层",
+        (_, UiLocale::ZhCn) => "桌面浮层",
+        ("selandia-omniray", UiLocale::EnUs) => "Omni-Ray",
+        ("selandia-ai", UiLocale::EnUs) => "AI Drawer",
+        ("selandia-studio", UiLocale::EnUs) => "Studio",
+        ("selandia-notifications", UiLocale::EnUs) => "Notifications",
+        ("selandia-deck", UiLocale::EnUs) => "Quick Deck",
+        ("selandia-power", UiLocale::EnUs) => "Power Menu",
+        ("selandia-osd", UiLocale::EnUs) => "OSD",
+        ("selandia-toast", UiLocale::EnUs) => "Notification Toast",
+        ("selandia-rail", UiLocale::EnUs) => "Nyx Rail",
+        ("selandia-polkit", UiLocale::EnUs) => "Polkit Prompt",
+        ("selandia-wallpaper", UiLocale::EnUs) => "Wallpaper Layer",
+        (_, UiLocale::EnUs) => "Shell Surface",
     }
+}
 
+fn localize_preset_name(preset_id: &str, locale: UiLocale) -> String {
+    if let Some(preset) = find_preset(preset_id) {
+        return preset.label(locale).to_string();
+    }
+    match locale {
+        UiLocale::ZhCn => "自定义主题".to_string(),
+        UiLocale::EnUs => preset_id.to_string(),
+    }
+}
+
+fn localize_ack_message(raw: &str, locale: UiLocale) -> String {
+    let trimmed = raw.trim();
+    match locale {
+        UiLocale::EnUs => {
+            if selandia_design::contains_cjk(trimmed) {
+                "Operation completed".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        UiLocale::ZhCn => {
+            match trimmed {
+                "clipboard cleared" => return "已清空剪贴板历史".to_string(),
+                "notifications cleared" => return "已清空全部通知".to_string(),
+                "wallpaper cycled" => return "已切换下一张壁纸".to_string(),
+                "wallpaper updated" => return "已应用新壁纸".to_string(),
+                "session locked" => return "会话已锁定".to_string(),
+                "ocr captured" => return "已完成屏幕识字并写入剪贴板".to_string(),
+                _ => {}
+            }
+            if let Some(val) = trimmed.strip_prefix("dnd=") {
+                let on = val == "true";
+                return format!("勿扰模式：{}", if on { "已开启" } else { "已关闭" });
+            }
+            if let Some(val) = trimmed.strip_prefix("rail_edge=") {
+                let label = DockEdge::from_slug(val)
+                    .map(|e| e.label(UiLocale::ZhCn))
+                    .unwrap_or("左侧");
+                return format!("侧栏停靠位置：{label}");
+            }
+            if let Some(val) = trimmed.strip_prefix("locale=") {
+                let label = match UiLocale::from_code(val) {
+                    UiLocale::ZhCn => "简体中文",
+                    UiLocale::EnUs => "简体中文切换完成",
+                };
+                return if UiLocale::from_code(val).is_zh() {
+                    format!("界面语言：{label}")
+                } else {
+                    "已切换界面语言".to_string()
+                };
+            }
+            if let Some(val) = trimmed.strip_prefix("recording_active=") {
+                let on = val == "true";
+                return format!("屏幕录制：{}", if on { "进行中" } else { "已停止" });
+            }
+            if let Some(val) = trimmed.strip_prefix("volume=") {
+                return format!("当前音量：{val}");
+            }
+            if let Some(val) = trimmed.strip_prefix("brightness=") {
+                return format!("屏幕亮度：{val}");
+            }
+            if let Some(val) = trimmed.strip_prefix("muted=") {
+                let on = val == "true";
+                return format!("音频静音：{}", if on { "已开启" } else { "已取消" });
+            }
+            if let Some(val) = trimmed.strip_prefix("mic_muted=") {
+                let on = val == "true";
+                return format!("麦克风静音：{}", if on { "已开启" } else { "已取消" });
+            }
+            if trimmed.starts_with("theme=") {
+                return "主题与外观配置已更新".to_string();
+            }
+            if trimmed.starts_with("media=") {
+                return "已发送媒体播放指令".to_string();
+            }
+            if selandia_design::validate_single_language_copy(UiLocale::ZhCn, trimmed).is_ok() {
+                trimmed.to_string()
+            } else {
+                "操作已完成".to_string()
+            }
+        }
+    }
+}
+
+/// Format `perf-status` output strictly in `locale`.
+pub fn format_perf_status_human(snap: &ShellStateSnapshot, locale: UiLocale) -> String {
+    match locale {
+        UiLocale::ZhCn => format!(
+            "性能模式：{}，自动游戏识别：{}，PipeWire 周期：{}",
+            snap.perf_mode.label(UiLocale::ZhCn),
+            if snap.perf_auto { "开启" } else { "关闭" },
+            snap.perf_mode.pipewire_quantum()
+        ),
+        UiLocale::EnUs => format!(
+            "Performance mode: {} (auto={}, ppd={}, quantum={})",
+            snap.perf_mode.label(UiLocale::EnUs),
+            snap.perf_auto,
+            snap.perf_mode.ppd_profile(),
+            snap.perf_mode.pipewire_quantum()
+        ),
+    }
+}
+
+/// Format `record status` output strictly in `locale`.
+pub fn format_record_status_human(snap: &ShellStateSnapshot, locale: UiLocale) -> String {
+    match locale {
+        UiLocale::ZhCn => format!(
+            "屏幕录制：{}",
+            if snap.recording_active {
+                "进行中"
+            } else {
+                "未开启"
+            }
+        ),
+        UiLocale::EnUs => format!(
+            "Screen recording: {}",
+            if snap.recording_active {
+                "active"
+            } else {
+                "inactive"
+            }
+        ),
+    }
+}
+
+/// Format a [`DaemonResponse`] for terminal display strictly in `locale`.
+pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Duration) -> String {
     match resp {
         DaemonResponse::Pong {
             pid,
             protocol_version,
-            timestamp_ns,
-        } => {
-            println!(
-                "pong pid={pid} protocol=v{protocol_version} rtt={:.3}ms ts={timestamp_ns}",
+            ..
+        } => match locale {
+            UiLocale::ZhCn => format!(
+                "守护进程在线 PID={pid} 协议=v{protocol_version} 响应={:.3}ms",
                 rtt.as_secs_f64() * 1000.0
-            );
-        }
-        DaemonResponse::Ack { message } => {
-            println!("{message}");
-        }
+            ),
+            UiLocale::EnUs => format!(
+                "Daemon online: PID={pid} protocol=v{protocol_version} rtt={:.3}ms",
+                rtt.as_secs_f64() * 1000.0
+            ),
+        },
+        DaemonResponse::Ack { message } => localize_ack_message(message, locale),
         DaemonResponse::SurfaceState { surface, visible } => {
-            println!(
-                "{surface}: {}",
-                if *visible { "open" } else { "closed" }
-            );
+            let name = localize_surface_name(surface, locale);
+            match locale {
+                UiLocale::ZhCn => {
+                    format!("{name}：{}", if *visible { "已打开" } else { "已关闭" })
+                }
+                UiLocale::EnUs => {
+                    format!("{name}: {}", if *visible { "open" } else { "closed" })
+                }
+            }
         }
-        DaemonResponse::PerfState { mode, auto_enabled } => {
-            println!(
-                "perf={} auto={} ppd={} quantum={}",
-                mode.as_slug(),
+        DaemonResponse::PerfState { mode, auto_enabled } => match locale {
+            UiLocale::ZhCn => format!(
+                "性能模式：{}，自动调度：{}，PipeWire 周期：{}",
+                mode.label(UiLocale::ZhCn),
+                if *auto_enabled { "开启" } else { "关闭" },
+                mode.pipewire_quantum()
+            ),
+            UiLocale::EnUs => format!(
+                "Performance: {} (auto={}, ppd={}, quantum={})",
+                mode.label(UiLocale::EnUs),
                 auto_enabled,
                 mode.ppd_profile(),
                 mode.pipewire_quantum()
-            );
-        }
-        DaemonResponse::IdleState { inhibited } => {
-            println!("idle_inhibited={inhibited}");
-        }
-        DaemonResponse::BarState { visible } => {
-            println!("nyx_rail={}", if *visible { "visible" } else { "hidden" });
-        }
+            ),
+        },
+        DaemonResponse::IdleState { inhibited } => match locale {
+            UiLocale::ZhCn => format!(
+                "保持唤醒：{}",
+                if *inhibited { "已开启" } else { "已关闭" }
+            ),
+            UiLocale::EnUs => format!(
+                "Idle inhibitor: {}",
+                if *inhibited { "enabled" } else { "disabled" }
+            ),
+        },
+        DaemonResponse::BarState { visible } => match locale {
+            UiLocale::ZhCn => format!(
+                "Nyx 侧栏：{}",
+                if *visible { "常驻显示" } else { "自动隐藏" }
+            ),
+            UiLocale::EnUs => format!(
+                "Nyx Rail: {}",
+                if *visible { "visible" } else { "hidden" }
+            ),
+        },
         DaemonResponse::StateSnapshot(snap) => {
-            println!(
-                "selandia-shell pid={} uptime={}ms rail={:?}({}) theme={}({}) perf={}(auto={}) vol={}%{} bright={}% dnd={} unread={} surfaces={:?}",
-                snap.daemon_pid,
-                snap.uptime_ms,
-                snap.rail_edge,
-                if snap.rail_visible { "visible" } else { "zen-hidden" },
-                snap.active_theme_preset,
-                if snap.dark_mode { "dark" } else { "light" },
-                snap.perf_mode.as_slug(),
-                snap.perf_auto,
-                snap.audio_volume_percent,
-                if snap.audio_muted { " [muted]" } else { "" },
-                snap.brightness_percent,
-                snap.dnd_enabled,
-                snap.unread_notifications,
-                snap.open_surfaces,
-            );
+            let out_loc = snap.locale;
+            match out_loc {
+                UiLocale::ZhCn => {
+                    let open_labels: Vec<&str> = snap
+                        .open_surfaces
+                        .iter()
+                        .map(|s| localize_surface_name(s, UiLocale::ZhCn))
+                        .collect();
+                    let open_desc = if open_labels.is_empty() {
+                        "无".to_string()
+                    } else {
+                        open_labels.join("、")
+                    };
+                    format!(
+                        "Selandia 守护进程 PID={} 运行={}ms 侧栏={}（{}） 主题={}（{}） 性能={} 音量={}%{} 亮度={}% 勿扰={} 未读={} 录屏={} 托盘={} 窗口={} 活跃浮层={}",
+                        snap.daemon_pid,
+                        snap.uptime_ms,
+                        snap.rail_edge.label(UiLocale::ZhCn),
+                        if snap.rail_visible { "显示" } else { "隐藏" },
+                        localize_preset_name(&snap.active_theme_preset, UiLocale::ZhCn),
+                        if snap.dark_mode { "深色" } else { "浅色" },
+                        snap.perf_mode.label(UiLocale::ZhCn),
+                        snap.audio_volume_percent,
+                        if snap.audio_muted { "（静音）" } else { "" },
+                        snap.brightness_percent,
+                        if snap.dnd_enabled { "开启" } else { "关闭" },
+                        snap.unread_notifications,
+                        if snap.recording_active { "进行中" } else { "未开启" },
+                        snap.tray_item_count,
+                        snap.running_window_count,
+                        open_desc,
+                    )
+                }
+                UiLocale::EnUs => format!(
+                    "Selandia Shell PID={} uptime={}ms rail={}({}) locale={} theme={}({}) perf={}(auto={}) vol={}%{} bright={}% dnd={} unread={} recording={} tray={} windows={} surfaces={:?}",
+                    snap.daemon_pid,
+                    snap.uptime_ms,
+                    snap.rail_edge.label(UiLocale::EnUs),
+                    if snap.rail_visible { "visible" } else { "hidden" },
+                    snap.locale.as_code(),
+                    localize_preset_name(&snap.active_theme_preset, UiLocale::EnUs),
+                    if snap.dark_mode { "Dark" } else { "Light" },
+                    snap.perf_mode.label(UiLocale::EnUs),
+                    snap.perf_auto,
+                    snap.audio_volume_percent,
+                    if snap.audio_muted { " [muted]" } else { "" },
+                    snap.brightness_percent,
+                    snap.dnd_enabled,
+                    snap.unread_notifications,
+                    snap.recording_active,
+                    snap.tray_item_count,
+                    snap.running_window_count,
+                    snap.open_surfaces,
+                ),
+            }
         }
-        DaemonResponse::MonkeyReport(rep) => {
-            println!(
-                "ok={} rss={}KiB fds={} widgets={} latency={}us dropped_frames={} surfaces={:?} warnings={}",
+        DaemonResponse::MonkeyReport(rep) => match locale {
+            UiLocale::ZhCn => format!(
+                "健康探测：状态={} 内存={}KiB FD={} 组件数={} 延迟={}us 丢帧={} 告警数={}",
+                if rep.ok { "正常" } else { "异常" },
+                rep.rss_kib,
+                rep.open_fds,
+                rep.widget_count,
+                rep.last_dispatch_latency_us,
+                rep.dropped_frames,
+                rep.warnings.len()
+            ),
+            UiLocale::EnUs => format!(
+                "Health probe: ok={} rss={}KiB fds={} widgets={} latency={}us dropped_frames={} warnings={}",
                 rep.ok,
                 rep.rss_kib,
                 rep.open_fds,
                 rep.widget_count,
                 rep.last_dispatch_latency_us,
                 rep.dropped_frames,
-                rep.mapped_surfaces,
                 rep.warnings.len()
-            );
-        }
-        DaemonResponse::Subscribed => {
-            println!("subscribed");
-        }
-        DaemonResponse::Error { code, message } => {
-            eprintln!("error [{code:?}]: {message}");
-        }
+            ),
+        },
+        DaemonResponse::Subscribed => match locale {
+            UiLocale::ZhCn => "已订阅 IPC 事件流".to_string(),
+            UiLocale::EnUs => "Subscribed to IPC events".to_string(),
+        },
+        DaemonResponse::Error { code, message } => match locale {
+            UiLocale::ZhCn => format!("守护进程返回错误（代码={}): {}", error_code_zh(*code), localize_ack_message(message, UiLocale::ZhCn)),
+            UiLocale::EnUs => format!("Daemon error [{code:?}]: {message}"),
+        },
     }
 }
 
-fn print_event(ev: &DaemonEvent, format: OutputFormat) {
+const fn error_code_zh(code: selandia_ipc::ErrorCode) -> &'static str {
+    match code {
+        selandia_ipc::ErrorCode::InvalidArgument => "参数无效",
+        selandia_ipc::ErrorCode::UnsupportedOperation => "不支持该操作",
+        selandia_ipc::ErrorCode::SubsystemUnavailable => "子系统不可用",
+        selandia_ipc::ErrorCode::InternalError => "内部错误",
+    }
+}
+
+fn print_response(resp: &DaemonResponse, format: OutputFormat, locale: UiLocale, rtt: Duration) {
     if format == OutputFormat::Json {
-        if let Ok(line) = serde_json::to_string(ev) {
-            println!("{line}");
+        if let Ok(json) = serde_json::to_string_pretty(resp) {
+            println!("{json}");
         }
         return;
     }
+    if matches!(resp, DaemonResponse::Error { .. }) {
+        eprintln!("{}", format_response_human(resp, locale, rtt));
+    } else {
+        println!("{}", format_response_human(resp, locale, rtt));
+    }
+}
 
+/// Format a streamed [`DaemonEvent`] strictly in `locale`.
+pub fn format_event_human(ev: &DaemonEvent, locale: UiLocale) -> String {
     match ev {
         DaemonEvent::SurfaceVisibilityChanged { surface, visible } => {
-            println!(
-                "[surface] {surface} -> {}",
-                if *visible { "open" } else { "closed" }
-            );
+            let name = localize_surface_name(surface, locale);
+            match locale {
+                UiLocale::ZhCn => format!(
+                    "浮层变更：{name} -> {}",
+                    if *visible { "已打开" } else { "已关闭" }
+                ),
+                UiLocale::EnUs => format!(
+                    "[surface] {name} -> {}",
+                    if *visible { "open" } else { "closed" }
+                ),
+            }
         }
-        DaemonEvent::StateUpdated(snap) => {
-            println!(
-                "[state] pid={} theme={} perf={} open={:?}",
+        DaemonEvent::StateUpdated(snap) => match locale {
+            UiLocale::ZhCn => format!(
+                "状态更新：PID={} 侧栏={} 主题={} 性能={} 托盘={} 窗口={}",
                 snap.daemon_pid,
-                snap.active_theme_preset,
-                snap.perf_mode.as_slug(),
-                snap.open_surfaces
-            );
+                snap.rail_edge.label(UiLocale::ZhCn),
+                localize_preset_name(&snap.active_theme_preset, UiLocale::ZhCn),
+                snap.perf_mode.label(UiLocale::ZhCn),
+                snap.tray_item_count,
+                snap.running_window_count,
+            ),
+            UiLocale::EnUs => format!(
+                "[state] PID={} edge={} theme={} perf={} tray={} windows={}",
+                snap.daemon_pid,
+                snap.rail_edge.label(UiLocale::EnUs),
+                localize_preset_name(&snap.active_theme_preset, UiLocale::EnUs),
+                snap.perf_mode.label(UiLocale::EnUs),
+                snap.tray_item_count,
+                snap.running_window_count,
+            ),
+        },
+        DaemonEvent::ThemeReloaded { preset, dark } => match locale {
+            UiLocale::ZhCn => format!(
+                "主题重载：{}（{}）",
+                localize_preset_name(preset, UiLocale::ZhCn),
+                if *dark { "深色" } else { "浅色" }
+            ),
+            UiLocale::EnUs => format!(
+                "[theme] preset={} mode={}",
+                localize_preset_name(preset, UiLocale::EnUs),
+                if *dark { "Dark" } else { "Light" }
+            ),
+        },
+        DaemonEvent::PerfModeChanged { mode, auto_enabled } => match locale {
+            UiLocale::ZhCn => format!(
+                "性能变更：{}（自动调度：{}）",
+                mode.label(UiLocale::ZhCn),
+                if *auto_enabled { "开启" } else { "关闭" }
+            ),
+            UiLocale::EnUs => format!(
+                "[perf] mode={} auto={auto_enabled}",
+                mode.label(UiLocale::EnUs)
+            ),
+        },
+        DaemonEvent::IdleInhibitChanged { inhibited } => match locale {
+            UiLocale::ZhCn => format!(
+                "唤醒抑制：{}",
+                if *inhibited { "已开启" } else { "已关闭" }
+            ),
+            UiLocale::EnUs => format!(
+                "[idle] inhibited={inhibited}"
+            ),
+        },
+        DaemonEvent::NotificationAdded { id, urgency, .. } => match locale {
+            UiLocale::ZhCn => format!("新增通知：编号={id} 紧急度={urgency}"),
+            UiLocale::EnUs => format!("[notification #{id}] urgency={urgency}"),
+        },
+        DaemonEvent::ClipboardUpdated { entry_id, .. } => match locale {
+            UiLocale::ZhCn => format!("剪贴板更新：记录={entry_id}"),
+            UiLocale::EnUs => format!("[clipboard #{entry_id}] updated"),
+        },
+        DaemonEvent::OsdTriggered(_) => match locale {
+            UiLocale::ZhCn => "已触发 OSD 状态提示".to_string(),
+            UiLocale::EnUs => "[osd] triggered".to_string(),
+        },
+    }
+}
+
+fn format_monkey_report_human(report: &MonkeySuiteReport, locale: UiLocale) -> String {
+    let mut lines = Vec::with_capacity(report.stages.len() + 2);
+    match locale {
+        UiLocale::ZhCn => {
+            lines.push(format!(
+                "压力测试结果：{}（轮次={}，总操作={}，95%分位={:.2}ms，99%分位={:.2}ms，内存增量={}KiB，FD={:+}）",
+                if report.passed { "通过" } else { "失败" },
+                report.rounds,
+                report.total_operations,
+                report.overall_latency.p95_us as f64 / 1000.0,
+                report.overall_latency.p99_us as f64 / 1000.0,
+                report.rss_delta_kib,
+                report.fd_delta
+            ));
+            for stage in &report.stages {
+                lines.push(format!(
+                    "  阶段 {}：{} 次操作，99%分位={:.2}ms（{}）",
+                    stage.stage_number,
+                    stage.operations,
+                    stage.latency.p99_us as f64 / 1000.0,
+                    if stage.passed { "通过" } else { "失败" }
+                ));
+            }
         }
-        DaemonEvent::ThemeReloaded { preset, dark } => {
-            println!(
-                "[theme] preset={preset} mode={}",
-                if *dark { "dark" } else { "light" }
-            );
-        }
-        DaemonEvent::PerfModeChanged { mode, auto_enabled } => {
-            println!("[perf] mode={} auto={auto_enabled}", mode.as_slug());
-        }
-        DaemonEvent::IdleInhibitChanged { inhibited } => {
-            println!("[idle] inhibited={inhibited}");
-        }
-        DaemonEvent::NotificationAdded {
-            id,
-            app_name,
-            summary,
-            urgency,
-        } => {
-            println!("[notification #{id}] ({app_name}, urgency={urgency}) {summary}");
-        }
-        DaemonEvent::ClipboardUpdated {
-            entry_id,
-            mime_type,
-            preview,
-        } => {
-            println!("[clipboard #{entry_id}] ({mime_type}) {preview}");
-        }
-        DaemonEvent::OsdTriggered(payload) => {
-            println!("[osd] {payload:?}");
+        UiLocale::EnUs => {
+            lines.push(format!(
+                "Monkey Suite {}: seed=0x{:016X} rounds={} total_ops={} p95={:.2}ms p99={:.2}ms rss_delta={}KiB fd_delta={:+}",
+                if report.passed { "PASSED" } else { "FAILED" },
+                report.seed,
+                report.rounds,
+                report.total_operations,
+                report.overall_latency.p95_us as f64 / 1000.0,
+                report.overall_latency.p99_us as f64 / 1000.0,
+                report.rss_delta_kib,
+                report.fd_delta
+            ));
+            for stage in &report.stages {
+                lines.push(format!(
+                    "  [Stage {}] {} — {} ops, p99={:.2}ms ({})",
+                    stage.stage_number,
+                    stage.name,
+                    stage.operations,
+                    stage.latency.p99_us as f64 / 1000.0,
+                    if stage.passed { "ok" } else { "FAIL" }
+                ));
+            }
         }
     }
+    lines.join("\n")
 }

@@ -1,14 +1,17 @@
 //! Pure-Rust Wayland virtual pointer (`zwlr_virtual_pointer_manager_v1`) and
-//! virtual keyboard (`zwp_virtual_keyboard_manager_v1`) stress driver for Wave 3 Monkey Testing.
+//! virtual keyboard (`zwp_virtual_keyboard_manager_v1`) driver for Monkey Testing.
 //!
-//! Safety: Refuses to inject physical-equivalent Wayland input events unless explicitly
-//! running inside an isolated nested compositor probe (`SELANDIA_PRIVATE_PROBE=1` or
-//! `SELANDIA_MONKEY_ALLOW_WAYLAND_INPUT=1`).
+//! Safety: Refuses to inject physical-equivalent Wayland input events into a physical
+//! host desktop session; only activates when authorized via `SELANDIA_PRIVATE_PROBE=1`,
+//! `SELANDIA_MONKEY_ALLOW_WAYLAND_INPUT=1`, or verified virtual nested Niri outputs (`winit`/`headless`).
 
 use std::ffi::CString;
-use std::io::Write;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use wayland_client::protocol::wl_keyboard::KeyState;
 use wayland_client::protocol::wl_pointer::{Axis, ButtonState};
@@ -24,30 +27,96 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
 };
 
-/// Minimal valid XKB v1 keymap covering Escape, Return, Tab, BackSpace, Arrows, Space, and ASCII letters/digits.
-const MINIMAL_XKB_KEYMAP: &str = r#"xkb_keymap {
+// Kernel-verified Linux `evdev` hardware keycodes (`<linux/input-event-codes.h>`).
+pub const EVDEV_KEY_ESC: u32 = 1;
+pub const EVDEV_KEY_BACKSPACE: u32 = 14;
+pub const EVDEV_KEY_TAB: u32 = 15;
+pub const EVDEV_KEY_T: u32 = 20;
+pub const EVDEV_KEY_LEFTBRACE: u32 = 26;
+pub const EVDEV_KEY_RIGHTBRACE: u32 = 27;
+pub const EVDEV_KEY_ENTER: u32 = 28;
+pub const EVDEV_KEY_A: u32 = 30;
+pub const EVDEV_KEY_D: u32 = 32;
+pub const EVDEV_KEY_H: u32 = 35;
+pub const EVDEV_KEY_J: u32 = 36;
+pub const EVDEV_KEY_K: u32 = 37;
+pub const EVDEV_KEY_L: u32 = 38;
+pub const EVDEV_KEY_X: u32 = 45;
+pub const EVDEV_KEY_C: u32 = 46;
+pub const EVDEV_KEY_V: u32 = 47;
+pub const EVDEV_KEY_N: u32 = 49;
+pub const EVDEV_KEY_SPACE: u32 = 57;
+pub const EVDEV_KEY_HOME: u32 = 102;
+pub const EVDEV_KEY_UP: u32 = 103;
+pub const EVDEV_KEY_PAGEUP: u32 = 104;
+pub const EVDEV_KEY_LEFT: u32 = 105;
+pub const EVDEV_KEY_RIGHT: u32 = 106;
+pub const EVDEV_KEY_END: u32 = 107;
+pub const EVDEV_KEY_DOWN: u32 = 108;
+pub const EVDEV_KEY_PAGEDOWN: u32 = 109;
+pub const EVDEV_KEY_DELETE: u32 = 111;
+
+/// Complete XKB v1 US QWERTY keymap (`xkb_keycode = evdev + 8`) covering all ASCII letters,
+/// digits, brackets, modifiers, Escape, Return, Tab, BackSpace, Delete, Space, and navigation keys.
+pub const MINIMAL_XKB_KEYMAP: &str = r#"xkb_keymap {
 xkb_keycodes "minimal" {
     minimum = 8;
     maximum = 255;
     <ESC>  = 9;
     <AE01> = 10;
     <AE02> = 11;
+    <AE03> = 12;
+    <AE04> = 13;
+    <AE05> = 14;
+    <AE06> = 15;
+    <AE07> = 16;
+    <AE08> = 17;
+    <AE09> = 18;
+    <AE10> = 19;
     <BKSP> = 22;
     <TAB>  = 23;
     <AD01> = 24;
     <AD02> = 25;
     <AD03> = 26;
+    <AD04> = 27;
+    <AD05> = 28;
+    <AD06> = 29;
+    <AD07> = 30;
+    <AD08> = 31;
+    <AD09> = 32;
+    <AD10> = 33;
+    <AD11> = 34;
+    <AD12> = 35;
     <RTRN> = 36;
-    <AC01> = 38;
-    <LFSH> = 50;
-    <AB04> = 55;
-    <SPCE> = 65;
     <LCTL> = 37;
+    <AC01> = 38;
+    <AC02> = 39;
+    <AC03> = 40;
+    <AC04> = 41;
+    <AC05> = 42;
+    <AC06> = 43;
+    <AC07> = 44;
+    <AC08> = 45;
+    <AC09> = 46;
+    <LFSH> = 50;
+    <AB01> = 52;
+    <AB02> = 53;
+    <AB03> = 54;
+    <AB04> = 55;
+    <AB05> = 56;
+    <AB06> = 57;
+    <AB07> = 58;
     <LALT> = 64;
+    <SPCE> = 65;
+    <HOME> = 110;
     <UP>   = 111;
+    <PGUP> = 112;
     <LEFT> = 113;
     <RGHT> = 114;
+    <END>  = 115;
     <DOWN> = 116;
+    <PGDN> = 117;
+    <DELE> = 119;
 };
 xkb_types "minimal" {
     virtual_modifiers NumLock;
@@ -71,22 +140,58 @@ xkb_symbols "minimal" {
     key <ESC>  { [ Escape ] };
     key <AE01> { [ 1, exclam ] };
     key <AE02> { [ 2, at ] };
+    key <AE03> { [ 3, numbersign ] };
+    key <AE04> { [ 4, dollar ] };
+    key <AE05> { [ 5, percent ] };
+    key <AE06> { [ 6, asciicircum ] };
+    key <AE07> { [ 7, ampersand ] };
+    key <AE08> { [ 8, asterisk ] };
+    key <AE09> { [ 9, parenleft ] };
+    key <AE10> { [ 0, parenright ] };
     key <BKSP> { [ BackSpace ] };
     key <TAB>  { [ Tab ] };
     key <AD01> { [ q, Q ] };
     key <AD02> { [ w, W ] };
     key <AD03> { [ e, E ] };
+    key <AD04> { [ r, R ] };
+    key <AD05> { [ t, T ] };
+    key <AD06> { [ y, Y ] };
+    key <AD07> { [ u, U ] };
+    key <AD08> { [ i, I ] };
+    key <AD09> { [ o, O ] };
+    key <AD10> { [ p, P ] };
+    key <AD11> { [ bracketleft, braceleft ] };
+    key <AD12> { [ bracketright, braceright ] };
     key <RTRN> { [ Return ] };
     key <AC01> { [ a, A ] };
+    key <AC02> { [ s, S ] };
+    key <AC03> { [ d, D ] };
+    key <AC04> { [ f, F ] };
+    key <AC05> { [ g, G ] };
+    key <AC06> { [ h, H ] };
+    key <AC07> { [ j, J ] };
+    key <AC08> { [ k, K ] };
+    key <AC09> { [ l, L ] };
+    key <AB01> { [ z, Z ] };
+    key <AB02> { [ x, X ] };
+    key <AB03> { [ c, C ] };
     key <AB04> { [ v, V ] };
+    key <AB05> { [ b, B ] };
+    key <AB06> { [ n, N ] };
+    key <AB07> { [ m, M ] };
     key <SPCE> { [ space ] };
     key <LFSH> { [ Shift_L ] };
     key <LCTL> { [ Control_L ] };
     key <LALT> { [ Alt_L ] };
+    key <HOME> { [ Home ] };
     key <UP>   { [ Up ] };
+    key <PGUP> { [ Prior ] };
     key <LEFT> { [ Left ] };
     key <RGHT> { [ Right ] };
+    key <END>  { [ End ] };
     key <DOWN> { [ Down ] };
+    key <PGDN> { [ Next ] };
+    key <DELE> { [ Delete ] };
     modifier_map Shift   { <LFSH> };
     modifier_map Control { <LCTL> };
     modifier_map Mod1    { <LALT> };
@@ -96,14 +201,100 @@ xkb_symbols "minimal" {
 
 /// Check whether live Wayland virtual input injection is safely authorized in the current environment.
 pub fn is_isolated_wayland_probe_authorized() -> bool {
-    if std::env::var("SELANDIA_MONKEY_ALLOW_WAYLAND_INPUT").ok().as_deref() == Some("1") {
+    if std::env::var("SELANDIA_MONKEY_ALLOW_WAYLAND_INPUT")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
         return true;
     }
-    let private_probe = std::env::var("SELANDIA_PRIVATE_PROBE").ok().as_deref() == Some("1");
-    let isolated_state = std::env::var("XDG_STATE_HOME")
+    if std::env::var("SELANDIA_PRIVATE_PROBE").ok().as_deref() == Some("1") {
+        return true;
+    }
+    is_active_wayland_display_nested_niri()
+}
+
+/// Inspect the Niri IPC socket corresponding to `$WAYLAND_DISPLAY` to verify whether all outputs
+/// on that Wayland display are virtual nested outputs (`winit*` / `headless*`) rather than
+/// physical DRM connectors (`DP-*`, `HDMI-*`, `eDP-*`).
+pub fn is_active_wayland_display_nested_niri() -> bool {
+    let Some(wl_display) = std::env::var("WAYLAND_DISPLAY")
         .ok()
-        .is_some_and(|p| p.contains("selandia-smoke-") || p.contains("selandia-monkey-"));
-    private_probe && isolated_state
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return false;
+    };
+
+    let Some(niri_sock) = find_niri_socket_for_wayland_display(&wl_display) else {
+        return false;
+    };
+
+    let Ok(mut stream) = StdUnixStream::connect(&niri_sock) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+    if stream.write_all(b"\"Outputs\"\n").is_err() || stream.flush().is_err() {
+        return false;
+    }
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        return false;
+    }
+
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+        return false;
+    };
+    let Some(outputs_obj) = val
+        .get("Ok")
+        .and_then(|ok| ok.get("Outputs"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+
+    !outputs_obj.is_empty()
+        && outputs_obj.keys().all(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.starts_with("winit") || lower.starts_with("headless")
+        })
+}
+
+fn find_niri_socket_for_wayland_display(wl_display: &str) -> Option<PathBuf> {
+    let wl_base = Path::new(wl_display)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(wl_display);
+
+    if let Some(env_sock) = std::env::var_os("NIRI_SOCKET").map(PathBuf::from)
+        && env_sock.exists()
+    {
+        let fname = env_sock
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if fname.contains(&format!(".{wl_base}.")) {
+            return Some(env_sock);
+        }
+    }
+
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)?;
+    let prefix = format!("niri.{wl_base}.");
+    let entries = fs::read_dir(&runtime_dir).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with(&prefix) && name_str.ends_with(".sock") {
+            return Some(entry.path());
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -218,7 +409,7 @@ impl Dispatch<ZwpVirtualKeyboardV1, ()> for RegistryState {
     }
 }
 
-/// Connected Wayland virtual pointer + keyboard injector for isolated nested-compositor fuzzing.
+/// Connected Wayland virtual pointer + keyboard injector for isolated nested-compositor verification.
 pub struct WaylandVirtualInput {
     conn: Connection,
     event_queue: wayland_client::EventQueue<RegistryState>,
@@ -228,11 +419,18 @@ pub struct WaylandVirtualInput {
 }
 
 impl WaylandVirtualInput {
-    /// Connect to `$WAYLAND_DISPLAY` only if isolated probe authorization is active.
+    /// Connect to `$WAYLAND_DISPLAY` only if isolated probe authorization or nested Niri is active.
     pub fn try_connect_authorized() -> Result<Option<Self>, String> {
         if !is_isolated_wayland_probe_authorized() {
             return Ok(None);
         }
+        if std::env::var_os("WAYLAND_DISPLAY")
+            .filter(|v| !v.is_empty())
+            .is_none()
+        {
+            return Ok(None);
+        }
+
         let conn = Connection::connect_to_env()
             .map_err(|e| format!("Wayland virtual input connect error: {e}"))?;
         let mut event_queue = conn.new_event_queue::<RegistryState>();
@@ -271,7 +469,15 @@ impl WaylandVirtualInput {
         }))
     }
 
-    /// Inject absolute pointer motion and optional left-button (`BTN_LEFT = 0x110`) click or vertical scroll.
+    pub const fn has_keyboard(&self) -> bool {
+        self.keyboard.is_some()
+    }
+
+    pub const fn has_pointer(&self) -> bool {
+        self.pointer.is_some()
+    }
+
+    /// Inject absolute pointer motion and optional button click or vertical scroll.
     pub fn inject_pointer(
         &mut self,
         x: u32,
@@ -315,18 +521,14 @@ impl WaylandVirtualInput {
         Ok(())
     }
 
-    /// Inject a Linux evdev keycode press + release sequence.
+    /// Inject a Linux evdev keycode press + release sequence and flush.
     pub fn inject_key(&mut self, evdev_key: u32, mods_depressed: u32) -> Result<(), String> {
         let Some(kb) = &self.keyboard else {
             return Ok(());
         };
         let t = now_ms();
         kb.modifiers(mods_depressed, 0, 0, 0);
-        kb.key(
-            t,
-            evdev_key,
-            WEnum::Value(KeyState::Pressed).into(),
-        );
+        kb.key(t, evdev_key, WEnum::Value(KeyState::Pressed).into());
         kb.key(
             t.wrapping_add(1),
             evdev_key,
@@ -339,6 +541,36 @@ impl WaylandVirtualInput {
             .flush()
             .map_err(|e| format!("Wayland virtual keyboard flush error: {e}"))?;
         let _ = self.event_queue.dispatch_pending(&mut self.state);
+        Ok(())
+    }
+
+    /// Inject a Linux evdev keycode press + release sequence and synchronize with the compositor
+    /// via a full `wl_display.sync` roundtrip so the keystroke has been processed before returning.
+    pub fn inject_key_roundtrip(
+        &mut self,
+        evdev_key: u32,
+        mods_depressed: u32,
+    ) -> Result<(), String> {
+        let Some(kb) = &self.keyboard else {
+            return Err(
+                "zwp_virtual_keyboard_manager_v1 was not advertised by Wayland compositor"
+                    .to_string(),
+            );
+        };
+        let t = now_ms();
+        kb.modifiers(mods_depressed, 0, 0, 0);
+        kb.key(t, evdev_key, WEnum::Value(KeyState::Pressed).into());
+        kb.key(
+            t.wrapping_add(2),
+            evdev_key,
+            WEnum::Value(KeyState::Released).into(),
+        );
+        if mods_depressed != 0 {
+            kb.modifiers(0, 0, 0, 0);
+        }
+        self.event_queue
+            .roundtrip(&mut self.state)
+            .map_err(|e| format!("Wayland virtual keyboard roundtrip error: {e}"))?;
         Ok(())
     }
 }
@@ -358,23 +590,33 @@ impl Drop for WaylandVirtualInput {
 /// Map common X11/GDK keyvals used by `MonkeyAction::SyntheticKey` to Linux evdev keycodes.
 pub const fn gdk_keyval_to_evdev(keyval: u32) -> u32 {
     match keyval {
-        0xff1b => 1,   // Escape -> KEY_ESC
-        0xff08 => 14,  // BackSpace -> KEY_BACKSPACE
-        0xff09 => 15,  // Tab -> KEY_TAB
-        0xff0d => 28,  // Return -> KEY_ENTER
-        0x0020 => 57,  // Space -> KEY_SPACE
-        0xff51 => 105, // Left -> KEY_LEFT
-        0xff52 => 103, // Up -> KEY_UP
-        0xff53 => 106, // Right -> KEY_RIGHT
-        0xff54 => 108, // Down -> KEY_DOWN
-        0x0071 | 0x0051 => 16, // q / Q
-        0x0077 | 0x0057 => 17, // w / W
-        0x0065 | 0x0045 => 18, // e / E
-        0x0061 | 0x0041 => 30, // a / A
-        0x0076 | 0x0056 => 47, // v / V
-        0x0031 => 2,           // 1
-        0x0032 => 3,           // 2
-        _ => 30,               // KEY_A safe printable fallback
+        0xff1b => EVDEV_KEY_ESC,
+        0xff08 => EVDEV_KEY_BACKSPACE,
+        0xff09 => EVDEV_KEY_TAB,
+        0xff0d => EVDEV_KEY_ENTER,
+        0x0020 => EVDEV_KEY_SPACE,
+        0xff51 => EVDEV_KEY_LEFT,
+        0xff52 => EVDEV_KEY_UP,
+        0xff53 => EVDEV_KEY_RIGHT,
+        0xff54 => EVDEV_KEY_DOWN,
+        0xffff => EVDEV_KEY_DELETE,
+        0x0071 | 0x0051 => 16,          // q / Q
+        0x0077 | 0x0057 => 17,          // w / W
+        0x0065 | 0x0045 => 18,          // e / E
+        0x0074 | 0x0054 => EVDEV_KEY_T, // t / T
+        0x0061 | 0x0041 => EVDEV_KEY_A, // a / A
+        0x0064 | 0x0044 => EVDEV_KEY_D, // d / D
+        0x0068 | 0x0048 => EVDEV_KEY_H, // h / H
+        0x006a | 0x004a => EVDEV_KEY_J, // j / J
+        0x006b | 0x004b => EVDEV_KEY_K, // k / K
+        0x006c | 0x004c => EVDEV_KEY_L, // l / L
+        0x0078 | 0x0058 => EVDEV_KEY_X, // x / X
+        0x0063 | 0x0043 => EVDEV_KEY_C, // c / C
+        0x0076 | 0x0056 => EVDEV_KEY_V, // v / V
+        0x006e | 0x004e => EVDEV_KEY_N, // n / N
+        0x0031 => 2,                    // 1
+        0x0032 => 3,                    // 2
+        _ => EVDEV_KEY_A,
     }
 }
 
