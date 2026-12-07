@@ -1,5 +1,5 @@
-// Selandia Niri · Keybindings — Applications, Shell & Surfaces
-// Mod 在正常会话中为 Super，在嵌套预览中为 Alt。
+// Selandia Nyx · Keybindings — Applications, Spatial Surfaces & Studio
+// Mod maps to Super in bare-metal sessions and Alt in nested winit previews.
 binds {
     Mod+Return hotkey-overlay-title="终端" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" launch terminal"; }
     Mod+T repeat=false hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" launch terminal"; }
@@ -7,13 +7,13 @@ binds {
     Mod+E hotkey-overlay-title="文件管理器" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" launch files"; }
     Mod+W hotkey-overlay-title="浏览器" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" launch browser"; }
     Mod+C hotkey-overlay-title="代码编辑器" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" launch editor"; }
-    Mod+Space hotkey-overlay-title="应用启动器" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" launcher"; }
-    Mod+I hotkey-overlay-title="控制中心" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" control"; }
-    Mod+A hotkey-overlay-title="AI 侧栏" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" ai"; }
-    Mod+N hotkey-overlay-title="通知中心" repeat=false { spawn "swaync-client" "-t"; }
-    Mod+V hotkey-overlay-title="剪贴板历史" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" clipboard"; }
+    Mod+Space hotkey-overlay-title="Omni-Ray 应用启动器" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" launcher"; }
+    Mod+I hotkey-overlay-title="空间工作台 Studio" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" studio"; }
+    Mod+A hotkey-overlay-title="快捷控制舱" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" quick"; }
+    Mod+N hotkey-overlay-title="通知与日历抽屉" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" notifications"; }
+    Mod+V hotkey-overlay-title="视觉剪贴板" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" clipboard"; }
     Mod+Shift+V repeat=false hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" clipboard-clear"; }
-    Mod+Ctrl+T hotkey-overlay-title="更换壁纸" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" wallpaper"; }
-    Mod+Slash hotkey-overlay-title="快捷键指南" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" shortcuts"; }
+    Mod+Ctrl+T hotkey-overlay-title="切换壁纸" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" wallpaper"; }
+    Mod+Slash hotkey-overlay-title="快捷键与快照指南" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" shortcuts"; }
     Mod+Shift+Slash hotkey-overlay-title="原生快捷键提示" repeat=false { show-hotkey-overlay; }
 }

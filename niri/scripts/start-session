@@ -1,27 +1,91 @@
 #!/usr/bin/env bash
+# Selandia Nyx · Zero-Python Native Session Bootstrapper
+# Verifies active Niri compositor session, synchronizes Wayland/IME environment into
+# systemd --user & D-Bus, retires legacy multi-daemon units on upgrade, and starts selandia-niri.target.
 set -euo pipefail
-# 活跃服务本身不能证明身份；IPC 和 Wayland 必须属于其 MainPID。
-base=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-if ! python3 -B "$base/shell/session_identity.py"; then
-    printf '%s\n' '桌面组件仅在 niri-session 正式会话中启动。' >&2
+
+if [[ -z "${NIRI_SOCKET:-}" || ! -S "${NIRI_SOCKET}" || -z "${WAYLAND_DISPLAY:-}" ]]; then
+    printf 'selandia start-session: skipped (requires active NIRI_SOCKET and WAYLAND_DISPLAY).\n' >&2
     exit 0
 fi
-python3 -B "$base/shell/language_settings.py" sync-session || true
-python3 -B "$base/shell/ui_assets.py" || true
-python3 -B "$base/shell/session_cleanup.py" ensure || true
-# 若 gcr-ssh-agent 套接字就绪且尚未设置 SSH_AUTH_SOCK，则注入当前会话环境。
+
+if [[ "${WAYLAND_DISPLAY}" == /* ]]; then
+    wayland_sock="${WAYLAND_DISPLAY}"
+elif [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+    wayland_sock="${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}"
+else
+    wayland_sock=""
+fi
+
+if [[ -n "${wayland_sock}" && ! -S "${wayland_sock}" ]]; then
+    printf 'selandia start-session: skipped (Wayland socket %s not found).\n' "${wayland_sock}" >&2
+    exit 0
+fi
+
+if command -v niri >/dev/null 2>&1; then
+    if ! timeout --kill-after=2s 3s niri msg version >/dev/null 2>&1; then
+        printf 'selandia start-session: skipped (NIRI_SOCKET did not answer version probe).\n' >&2
+        exit 0
+    fi
+fi
+
+# Inject gcr-ssh-agent socket into session environment if available and SSH_AUTH_SOCK is unset.
 if [[ -z "${SSH_AUTH_SOCK:-}" && -n "${XDG_RUNTIME_DIR:-}" && -S "${XDG_RUNTIME_DIR}/gcr/ssh" ]]; then
     export SSH_AUTH_SOCK="${XDG_RUNTIME_DIR}/gcr/ssh"
 fi
-import_vars=(NIRI_SOCKET WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_ID QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME XMODIFIERS QT_IM_MODULES ELECTRON_OZONE_PLATFORM_HINT)
-dbus_vars=(WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_ID QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME XMODIFIERS QT_IM_MODULES ELECTRON_OZONE_PLATFORM_HINT)
+
+import_vars=(
+    NIRI_SOCKET
+    WAYLAND_DISPLAY
+    DISPLAY
+    XDG_CURRENT_DESKTOP
+    XDG_SESSION_TYPE
+    XDG_SESSION_ID
+    QT_QPA_PLATFORM
+    QT_QPA_PLATFORMTHEME
+    XMODIFIERS
+    QT_IM_MODULES
+    ELECTRON_OZONE_PLATFORM_HINT
+)
+dbus_vars=(
+    NIRI_SOCKET
+    WAYLAND_DISPLAY
+    DISPLAY
+    XDG_CURRENT_DESKTOP
+    XDG_SESSION_TYPE
+    XDG_SESSION_ID
+    QT_QPA_PLATFORM
+    QT_QPA_PLATFORMTHEME
+    XMODIFIERS
+    QT_IM_MODULES
+    ELECTRON_OZONE_PLATFORM_HINT
+)
 if [[ -n "${SSH_AUTH_SOCK:-}" ]]; then
     import_vars+=(SSH_AUTH_SOCK)
     dbus_vars+=(SSH_AUTH_SOCK)
 fi
+
 systemctl --user import-environment "${import_vars[@]}"
-dbus-update-activation-environment "${dbus_vars[@]}" QT_IM_MODULE= GTK_IM_MODULE= XDG_MENU_PREFIX=
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    dbus-update-activation-environment "${dbus_vars[@]}" QT_IM_MODULE= GTK_IM_MODULE= XDG_MENU_PREFIX=
+fi
 systemctl --user unset-environment XDG_MENU_PREFIX QT_IM_MODULE GTK_IM_MODULE
-mkdir -p "$HOME/Pictures/Screenshots"
-python3 -B "$base/shell/night_light.py" restore >/dev/null 2>&1 || true
-systemctl --user start selandia-niri.target
+
+mkdir -p -- "${XDG_PICTURES_DIR:-$HOME/Pictures}/Screenshots"
+
+# Cleanly stop any leftover legacy multi-process units from pre-Nyx upgrades before starting selandia-shell.
+legacy_units=(
+    swaync.service
+    selandia-niri@waybar.service
+    selandia-niri@notifications.service
+    selandia-niri@wallpaper.service
+    selandia-niri@idle.service
+    selandia-niri@sleep-lock.service
+    selandia-niri@clipboard-text.service
+    selandia-niri@clipboard-image.service
+    selandia-niri@polkit.service
+)
+systemctl --user stop "${legacy_units[@]}" >/dev/null 2>&1 || true
+systemctl --user reset-failed "${legacy_units[@]}" >/dev/null 2>&1 || true
+
+exec systemctl --user start selandia-niri.target

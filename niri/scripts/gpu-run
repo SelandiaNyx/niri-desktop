@@ -1,19 +1,157 @@
 #!/usr/bin/env bash
-# Launch an application on a chosen GPU (iGPU / dGPU / PCI slot).
-# Used by Control Center per-app GPU preferences (~/.local/share/applications)
-# and Steam / CLI launch options (e.g. ~/.config/niri/scripts/gpu-run igpu -- %command%).
+# Selandia Nyx · Zero-Python Per-Application GPU Launcher (Intel Arc B580 xe / iGPU / AMD / NVIDIA)
+# Usage:
+#   gpu-run <igpu|dgpu|auto|pci-0000:xx:xx.x|pci-0000_xx_xx_x> [--] <command> [args...]
+#   gpu-run --list
+#   gpu-run --env <igpu|dgpu|auto|pci-0000:xx:xx.x|pci-0000_xx_xx_x>
 set -euo pipefail
 
 usage() {
     cat >&2 <<'EOF'
 Usage: gpu-run <igpu|dgpu|auto|pci-0000:xx:xx.x> [--] <command> [args...]
        gpu-run --list
-       gpu-run --env <igpu|dgpu|pci-0000:xx:xx.x>
+       gpu-run --env <igpu|dgpu|auto|pci-0000:xx:xx.x>
 EOF
 }
 
-script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-backend="${script_dir}/../shell/gpu_routing_backend.py"
+read_sysfs_line() {
+    local file="$1"
+    local val=""
+    if [[ -r "${file}" ]]; then
+        IFS= read -r val < "${file}" || true
+    fi
+    printf '%s' "${val}"
+}
+
+# Populates parallel arrays: GPU_SLOTS, GPU_TAGS, GPU_DRIVERS, GPU_KINDS, GPU_VENDORS, GPU_DEVICES, GPU_BYPATHS
+GPU_SLOTS=()
+GPU_TAGS=()
+GPU_DRIVERS=()
+GPU_KINDS=()
+GPU_VENDORS=()
+GPU_DEVICES=()
+GPU_BYPATHS=()
+
+discover_gpus() {
+    local entry base slot sys_dev pci_class vendor device driver_link driver kind vram_total
+    [[ -d /dev/dri/by-path ]] || return 0
+    for entry in /dev/dri/by-path/pci-*-render; do
+        [[ -e "${entry}" ]] || continue
+        base="${entry##*/}"
+        slot="${base#pci-}"
+        slot="${slot%-render}"
+        [[ "${slot}" =~ ^[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$ ]] || continue
+
+        sys_dev="/sys/bus/pci/devices/${slot}"
+        pci_class="$(read_sysfs_line "${sys_dev}/class")"
+        if [[ -n "${pci_class}" && "${pci_class}" != 0x03* ]]; then
+            continue
+        fi
+        vendor="$(read_sysfs_line "${sys_dev}/vendor")"
+        device="$(read_sysfs_line "${sys_dev}/device")"
+        driver="unknown"
+        if [[ -L "${sys_dev}/driver" ]]; then
+            driver_link="$(readlink -f -- "${sys_dev}/driver" || true)"
+            [[ -z "${driver_link}" ]] || driver="${driver_link##*/}"
+        fi
+
+        kind="dgpu"
+        if [[ "${slot}" == "0000:00:02.0" && "${vendor,,}" == "0x8086" ]]; then
+            kind="igpu"
+        elif [[ "${slot}" == 0000:00:* && ( "${vendor,,}" == "0x8086" || "${vendor,,}" == "0x1002" ) ]]; then
+            kind="igpu"
+        elif [[ "${vendor,,}" == "0x1002" ]]; then
+            vram_total="$(read_sysfs_line "${sys_dev}/mem_info_vram_total")"
+            if [[ "${vram_total}" =~ ^[0-9]+$ ]] && (( vram_total > 0 && vram_total <= 2147483648 )); then
+                kind="igpu"
+            fi
+        fi
+
+        local tag="pci-${slot//[:.]/_}"
+        GPU_SLOTS+=("${slot}")
+        GPU_TAGS+=("${tag}")
+        GPU_DRIVERS+=("${driver}")
+        GPU_KINDS+=("${kind}")
+        GPU_VENDORS+=("${vendor}")
+        GPU_DEVICES+=("${device}")
+        GPU_BYPATHS+=("${entry}")
+    done
+}
+
+SELECTED_TAG=""
+SELECTED_DRIVER=""
+
+resolve_gpu_target() {
+    local mode="$1"
+    local i normalized
+    discover_gpus
+
+    case "${mode}" in
+        auto|default)
+            SELECTED_TAG=""
+            SELECTED_DRIVER="auto"
+            return 0
+            ;;
+        dgpu|discrete)
+            for i in "${!GPU_SLOTS[@]}"; do
+                if [[ "${GPU_KINDS[$i]}" == "dgpu" ]]; then
+                    SELECTED_TAG="${GPU_TAGS[$i]}"
+                    SELECTED_DRIVER="${GPU_DRIVERS[$i]}"
+                    return 0
+                fi
+            done
+            # Fallback to primary discrete PCIe slot (Intel Arc B580 0000:03:00.0) or first render node
+            if (( ${#GPU_TAGS[@]} > 0 )); then
+                SELECTED_TAG="${GPU_TAGS[0]}"
+                SELECTED_DRIVER="${GPU_DRIVERS[0]}"
+            else
+                SELECTED_TAG="pci-0000_03_00_0"
+                SELECTED_DRIVER="xe"
+            fi
+            return 0
+            ;;
+        igpu|integrated)
+            for i in "${!GPU_SLOTS[@]}"; do
+                if [[ "${GPU_KINDS[$i]}" == "igpu" ]]; then
+                    SELECTED_TAG="${GPU_TAGS[$i]}"
+                    SELECTED_DRIVER="${GPU_DRIVERS[$i]}"
+                    return 0
+                fi
+            done
+            if (( ${#GPU_TAGS[@]} > 0 )); then
+                SELECTED_TAG="${GPU_TAGS[$((${#GPU_TAGS[@]} - 1))]}"
+                SELECTED_DRIVER="${GPU_DRIVERS[$((${#GPU_DRIVERS[@]} - 1))]}"
+            else
+                SELECTED_TAG="pci-0000_00_02_0"
+                SELECTED_DRIVER="i915"
+            fi
+            return 0
+            ;;
+        pci-*)
+            normalized="pci-${mode#pci-}"
+            normalized="${normalized//[:.]/_}"
+            if [[ ! "${normalized}" =~ ^pci-[0-9a-fA-F]{4,8}_[0-9a-fA-F]{2}_[0-9a-fA-F]{2}_[0-7]$ ]]; then
+                printf 'gpu-run: invalid PCI selector: %s\n' "${mode}" >&2
+                return 2
+            fi
+            SELECTED_TAG="${normalized}"
+            SELECTED_DRIVER="mesa"
+            for i in "${!GPU_TAGS[@]}"; do
+                if [[ "${GPU_TAGS[$i],,}" == "${normalized,,}" ]]; then
+                    SELECTED_TAG="${GPU_TAGS[$i]}"
+                    SELECTED_DRIVER="${GPU_DRIVERS[$i]}"
+                    break
+                fi
+            done
+            return 0
+            ;;
+        *)
+            printf 'gpu-run: unknown GPU selector: %s\n' "${mode}" >&2
+            usage
+            return 2
+            ;;
+    esac
+}
 
 if [[ $# -eq 0 ]]; then
     usage
@@ -26,14 +164,37 @@ case "$1" in
         exit 0
         ;;
     --list|list)
-        exec python3 -B "$backend" list
+        discover_gpus
+        if (( ${#GPU_SLOTS[@]} == 0 )); then
+            printf 'No /dev/dri/by-path/pci-*-render nodes detected.\n'
+            exit 0
+        fi
+        for idx in "${!GPU_SLOTS[@]}"; do
+            printf '%s\tslot=%s\tdriver=%s\tdevice=%s:%s\tDRI_PRIME=%s\tnode=%s\n' \
+                "${GPU_KINDS[$idx]}" \
+                "${GPU_SLOTS[$idx]}" \
+                "${GPU_DRIVERS[$idx]}" \
+                "${GPU_VENDORS[$idx]#0x}" \
+                "${GPU_DEVICES[$idx]#0x}" \
+                "${GPU_TAGS[$idx]}" \
+                "${GPU_BYPATHS[$idx]}"
+        done
+        exit 0
         ;;
     --env)
         if [[ $# -lt 2 ]]; then
             usage
             exit 2
         fi
-        exec python3 -B "$backend" env "$2"
+        resolve_gpu_target "$2"
+        if [[ -z "${SELECTED_TAG}" ]]; then
+            exit 0
+        elif [[ "${SELECTED_DRIVER}" == "nvidia" ]]; then
+            printf 'DRI_PRIME=%s\n__NV_PRIME_RENDER_OFFLOAD=1\n__GLX_VENDOR_LIBRARY_NAME=nvidia\n__VK_LAYER_NV_optimus=NVIDIA_only\n' "${SELECTED_TAG}"
+        else
+            printf 'DRI_PRIME=%s\n' "${SELECTED_TAG}"
+        fi
+        exit 0
         ;;
 esac
 
@@ -48,10 +209,20 @@ if [[ $# -eq 0 ]]; then
     exit 2
 fi
 
-case "$mode" in
-    auto|default)
-        exec -- "$@"
-        ;;
-esac
+resolve_gpu_target "${mode}"
 
-exec python3 -B "$backend" exec "$mode" -- "$@"
+if [[ -z "${SELECTED_TAG}" ]]; then
+    exec -- "$@"
+fi
+
+if [[ "${SELECTED_DRIVER}" == "nvidia" ]]; then
+    export DRI_PRIME="${SELECTED_TAG}"
+    export __NV_PRIME_RENDER_OFFLOAD=1
+    export __GLX_VENDOR_LIBRARY_NAME=nvidia
+    export __VK_LAYER_NV_optimus=NVIDIA_only
+else
+    export DRI_PRIME="${SELECTED_TAG}"
+    unset __NV_PRIME_RENDER_OFFLOAD __GLX_VENDOR_LIBRARY_NAME __VK_LAYER_NV_optimus
+fi
+
+exec -- "$@"

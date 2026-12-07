@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# Selandia Nyx · Zero-Python Niri render-drm-device Topology Guard
+# Executed via systemd/niri.service.d/10-gpu-render-guard.conf (ExecStartPre) before Niri reads config.kdl.
+# - Zero disk writes on normal boots when the managed marker block already matches.
+# - Re-pins to the connected discrete GPU (e.g. Intel Arc B580) if PCIe topology shifts.
+# - Unpins automatically on single-GPU setups so Niri never fails to start.
+set -uo pipefail
+
+BEGIN_MARKER="// BEGIN SELANDIA-RENDER-GUARD"
+END_MARKER="// END SELANDIA-RENDER-GUARD"
+
+dry_run=false
+config_path="${XDG_CONFIG_HOME:-$HOME/.config}/niri/conf/local.kdl"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dry-run)
+            dry_run=true
+            shift
+            ;;
+        --config)
+            if [[ $# -lt 2 ]]; then
+                printf 'niri-render-guard: missing path after --config\n' >&2
+                exit 0
+            fi
+            config_path="$2"
+            shift 2
+            ;;
+        --config=*)
+            config_path="${1#--config=}"
+            shift
+            ;;
+        -h|--help)
+            printf 'Usage: niri-render-guard.sh [--dry-run] [--config <path/to/local.kdl>]\n'
+            exit 0
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+
+read_first_line() {
+    local f="$1"
+    local v=""
+    if [[ -r "${f}" ]]; then
+        IFS= read -r v < "${f}" || true
+    fi
+    printf '%s' "${v}"
+}
+
+guard_main() {
+    if [[ ! -e "${config_path}" ]]; then
+        if "${dry_run}"; then
+            printf '[dry-run] %s does not exist; skipping.\n' "${config_path}"
+        fi
+        return 0
+    fi
+
+    local real_path
+    real_path="$(readlink -f -- "${config_path}")" || return 0
+    [[ -f "${real_path}" && -r "${real_path}" ]] || return 0
+
+    local by_paths=()
+    local discrete_flags=()
+    local connected_flags=()
+    local entry base slot sys_dev pci_class vendor is_igpu vram_raw connected status_file
+
+    if [[ -d /dev/dri/by-path ]]; then
+        for entry in /dev/dri/by-path/pci-*-render; do
+            [[ -e "${entry}" ]] || continue
+            base="${entry##*/}"
+            slot="${base#pci-}"
+            slot="${slot%-render}"
+            [[ "${slot}" =~ ^[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$ ]] || continue
+
+            sys_dev="/sys/bus/pci/devices/${slot}"
+            pci_class="$(read_first_line "${sys_dev}/class")"
+            if [[ -n "${pci_class}" && "${pci_class}" != 0x03* ]]; then
+                continue
+            fi
+            vendor="$(read_first_line "${sys_dev}/vendor")"
+
+            connected=0
+            for status_file in "${sys_dev}"/drm/card*/card*-*/status; do
+                [[ -r "${status_file}" ]] || continue
+                if [[ "$(read_first_line "${status_file}")" == "connected" ]]; then
+                    connected=1
+                    break
+                fi
+            done
+
+            is_igpu=0
+            if [[ "${slot}" == "0000:00:02.0" && "${vendor,,}" == "0x8086" ]]; then
+                is_igpu=1
+            elif [[ "${slot}" == 0000:00:* && ( "${vendor,,}" == "0x8086" || "${vendor,,}" == "0x1002" ) ]]; then
+                is_igpu=1
+            elif [[ "${vendor,,}" == "0x1002" ]]; then
+                vram_raw="$(read_first_line "${sys_dev}/mem_info_vram_total")"
+                if [[ "${vram_raw}" =~ ^[0-9]+$ ]] && (( vram_raw > 0 && vram_raw <= 2147483648 )); then
+                    is_igpu=1
+                fi
+            fi
+
+            by_paths+=("${entry}")
+            discrete_flags+=("$((1 - is_igpu))")
+            connected_flags+=("${connected}")
+        done
+    fi
+
+    local selected=""
+    local preferred="${SELANDIA_PREFERRED_RENDER_BY_PATH:-}"
+    local i
+
+    if (( ${#by_paths[@]} > 1 )); then
+        # 1. Discrete + connected (preferring SELANDIA_PREFERRED_RENDER_BY_PATH if matched)
+        if [[ -n "${preferred}" ]]; then
+            for i in "${!by_paths[@]}"; do
+                if (( discrete_flags[i] == 1 && connected_flags[i] == 1 )) && [[ "${by_paths[$i]}" == "${preferred}" ]]; then
+                    selected="${by_paths[$i]}"
+                    break
+                fi
+            done
+        fi
+        if [[ -z "${selected}" ]]; then
+            for i in "${!by_paths[@]}"; do
+                if (( discrete_flags[i] == 1 && connected_flags[i] == 1 )); then
+                    selected="${by_paths[$i]}"
+                    break
+                fi
+            done
+        fi
+        # 2. Explicit preferred render node
+        if [[ -z "${selected}" && -n "${preferred}" ]]; then
+            for i in "${!by_paths[@]}"; do
+                if [[ "${by_paths[$i]}" == "${preferred}" ]]; then
+                    selected="${by_paths[$i]}"
+                    break
+                fi
+            done
+        fi
+        # 3. Any connected GPU
+        if [[ -z "${selected}" ]]; then
+            for i in "${!by_paths[@]}"; do
+                if (( connected_flags[i] == 1 )); then
+                    selected="${by_paths[$i]}"
+                    break
+                fi
+            done
+        fi
+        # 4. Any discrete GPU
+        if [[ -z "${selected}" ]]; then
+            for i in "${!by_paths[@]}"; do
+                if (( discrete_flags[i] == 1 )); then
+                    selected="${by_paths[$i]}"
+                    break
+                fi
+            done
+        fi
+    fi
+
+    local new_block
+    if [[ -n "${selected}" && "${selected}" != *\"* && "${selected}" != *\\* ]]; then
+        new_block="${BEGIN_MARKER}
+// 自动守护主渲染节点（由 niri-render-guard 在会话启动前校验）；
+// 更换显卡、PCIe 插槽或退回单显卡时会自动重选或解除锁定，避免 Niri 黑屏。
+debug {
+    render-drm-device \"${selected}\"
+}
+${END_MARKER}"
+    else
+        new_block="${BEGIN_MARKER}
+// 单显卡或未检测到多卡环境：由 Niri 原生自动选择渲染节点。
+${END_MARKER}"
+    fi
+
+    if "${dry_run}"; then
+        printf '[dry-run] Discovered %d GPU render node(s); selected=%s\n' "${#by_paths[@]}" "${selected:-<auto>}"
+    fi
+
+    local original
+    original="$(<"${real_path}")"
+
+    local updated=""
+    if [[ "${original}" == *"${BEGIN_MARKER}"* && "${original}" == *"${END_MARKER}"* ]]; then
+        local prefix="${original%%"${BEGIN_MARKER}"*}"
+        local suffix="${original#*"${END_MARKER}"}"
+        updated="${prefix}${new_block}${suffix}"
+    else
+        local trimmed="${original%"${original##*[![:space:]]}"}"
+        if [[ -n "${trimmed}" ]]; then
+            updated="${trimmed}"$'\n\n'"${new_block}"
+        else
+            updated="${new_block}"
+        fi
+    fi
+
+    if [[ "${updated}" == "${original}" ]]; then
+        if "${dry_run}"; then
+            printf '[dry-run] No changes needed in %s.\n' "${real_path}"
+        fi
+        return 0
+    fi
+
+    if "${dry_run}"; then
+        printf '[dry-run] Would update %s with:\n%s\n' "${real_path}" "${new_block}"
+        return 0
+    fi
+
+    local dir_path tmp_file orig_mode
+    dir_path="$(dirname -- "${real_path}")"
+    orig_mode="$(stat -c '%a' -- "${real_path}" 2>/dev/null || printf '644')"
+    tmp_file="$(mktemp "${dir_path}/.local.kdl.XXXXXX")" || return 0
+    if printf '%s\n' "${updated}" > "${tmp_file}" && chmod "${orig_mode}" -- "${tmp_file}"; then
+        mv -f -- "${tmp_file}" "${real_path}" || rm -f -- "${tmp_file}"
+    else
+        rm -f -- "${tmp_file}"
+    fi
+    return 0
+}
+
+guard_main || printf 'niri-render-guard warning: non-fatal guard check skipped\n' >&2
+exit 0

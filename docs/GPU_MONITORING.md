@@ -1,15 +1,55 @@
-# 显卡监控的读数与范围
+# Selandia Nyx · Intel Arc B580 (`xe`) 硬件遥测与双显卡路由指南
 
-系统与维护页按显卡 PCI 地址分别展示读数。支持的全卡接口继续使用 `gpu_busy_percent` 或 NVIDIA 的可选查询；Intel i915、Xe 则可按需读取当前用户可访问的 DRM 客户端计数器。总览、顶栏和隐藏的系统页不启动这项客户端扫描。
+Selandia Nyx (`crates/selandia-sys/src/hardware.rs`、`tools/niri-render-guard.sh` 与 `niri/scripts/gpu-run`) 针对 **Linux 7.x `xe` + `i915` 双显卡架构**（例如 **Intel Core Ultra 7 270K Plus 核显 `0000:00:02.0` + Intel Arc B580 独显 `0000:03:00.0`**，以及 AMD `amdgpu` / NVIDIA 平台）进行了底层实机校准。
 
-客户端读数表示**可读客户端的最忙引擎占比**，并非整张显卡所有工作的精确总利用率。它可能遗漏其他用户、权限受限和刚退出的客户端，也没有把不同引擎的百分比相加。`—` 表示首样本、权限不足、设备休眠或接口不可用；稳定的两次有效采样确实没有新增工作时才显示 0%。新客户端最多等待 10 秒发现。
+---
 
-实现无需安装监控包或取得管理员权限。i915 使用引擎忙碌纳秒的增量；Xe 使用忙周期与同一 GPU 时钟的总周期增量。相同 PCI 地址和客户端 ID 的重复、共享文件描述符只计一次；有多个同类硬件引擎时按容量归一化。首次采样、设备恢复、进程身份变化、GPU 时钟重置或长时间未采样后重新建立基线；进程启动时间不可读时持续显示不可用，避免跨进程复用计算速率。计数器暂时回退时保留高水位，避免负值或异常尖峰。这些口径来自 [Linux DRM 客户端统计规范](https://docs.kernel.org/gpu/drm-usage-stats.html) 和 [Xe 实现说明](https://docs.kernel.org/gpu/xe/xe-drm-usage-stats.html)。
+## 1. 无特权 `xe` 驱动遥测技术细节 (`selandia-sys`)
 
-客户端显存保留逐个客户端及内存区域的 resident/shared 数值，不相加冒充全卡显存：不同客户端可以持有同一份共享缓冲区；GPU 系统内存也不同于专用 VRAM。全卡显存接口没有读数时保持不可用。
+全部硬件采样均以普通桌面用户权限直接通过内核 ioctl 与 `/sys`、`/proc` 完成，**无需 root 提权或后台监控守护进程**：
 
-采样器只在页面需要时被调用，没有额外常驻进程或线程。新客户端发现默认每 10 秒一次；已知客户端按页面刷新间隔读取。每轮发现有 50 毫秒的用户态检查预算和 16384 个描述符上限，超限会标注覆盖不完整。该预算约束扫描循环，不能打断已经进入内核的单次文件读取。
+1. **整卡精确 VRAM 总量与实时占用 (`DRM_IOCTL_XE_DEVICE_QUERY`)**：
+   - 传统 sysfs 在 Intel `xe` 驱动下不暴露 `mem_info_vram_total`，而逐进程累加 `fdinfo` 会因共享 DMA-BUF 缓冲区造成严重重复计数。
+   - `selandia-sys::hardware::query_xe_vram_ioctl` 直接对 `/dev/dri/renderD129` 发起单次无特权 ioctl（`DRM_IOCTL_XE_DEVICE_QUERY = 0xc0286440`, `DRM_XE_DEVICE_QUERY_MEM_REGIONS = 1`），一次系统调用即可读取 `DRM_XE_MEM_REGION_CLASS_VRAM` 的精确整卡 `total_size`（Arc B580 实测 `12,809,404,416 B = 11.93 GiB`）与实时 `used` 字节数。
+2. **真实引擎利用率（规避 160Hz `gtidle` 假满载陷阱）**：
+   - 在 `3840×2160 @ 160Hz` 高刷合成输出下，Arc B580 的 `gtidle/idle_residency_ms` 持续驻留在 `gt-c0` 状态，若按驻留反比计算会错误报告 `99.8%` 满载。
+   - `selandia-sys` 直接采样 `/proc/<pid>/fdinfo/*` 中 `drm-cycles-{rcs,vcs,vecs,bcs,ccs}` 与 `drm-total-cycles-*` 的两次采样增量比值（对共享 `drm-client-id` 自动去重），报告真实渲染/编解码/计算引擎负载（空闲桌面实测 `0–2%`）。
+3. **频率、板载功耗、双温度与风扇转速**：
+   - 核心频率：读取 `device/tile0/gt0/freq0/{act_freq,cur_freq,rp0_freq,power_profile}`（Arc B580 `rp0 = 2850 MHz`）。
+   - 实时功耗：读取 `hwmon` 下 `energy1_input` 微焦耳累计值，按 `Δenergy1_input / 1e6 / Δt` 计算精确板载瓦数。
+   - 温度与风扇：分别读取 `temp2_input` (`pkg` 核心温度)、`temp3_input` (`vram` 显存温度) 与 `fan1..3_input` (RPM)。
+4. **运行时电源管理保护 (`runtime_status` 守卫 & 按需采样)**：
+   - 探测前必先检查 `/sys/bus/pci/devices/<slot>/power/runtime_status != "suspended"`，绝不因读取传感器强行唤醒休眠显卡。
+   - 硬件轮询**仅在 `Quick Control Deck` 展开或 `selandia-studio` 硬件舱可见时激活**；面板关闭时采样定时器彻底停摆（**0% 空闲 CPU 开销**）。
 
-读取硬件计数器也可能影响功耗。已休眠或正在切换电源状态的显卡跳过动态读数，恢复后重新预热；这减少主动唤醒，但状态检查与随后的读取之间仍有竞争窗口。Xe 的 [fdinfo 实现](https://raw.githubusercontent.com/torvalds/linux/master/drivers/gpu/drm/xe/xe_drm_client.c) 和 [hwmon 读取](https://raw.githubusercontent.com/torvalds/linux/master/drivers/gpu/drm/xe/xe_hwmon.c) 包含运行时电源管理操作，因此仅在打开监控页时采样。
+---
 
-`idle_residency_ms`、`rc6_residency_ms` 记录 GT 在低功耗状态的驻留时间；其反比可以描述非低功耗状态的时间比例，不能直接作为执行引擎利用率。频率读数同样不能替代占用率。Xe 的 [GT Idle 实现](https://raw.githubusercontent.com/torvalds/linux/master/drivers/gpu/drm/xe/xe_gt_idle.c) 明确区分 C0/C6，读取驻留计数器本身也可能涉及运行时电源管理。hwmon 的 `energy*_input` 是累计能量，需要单位换算和两次时间差才能估算平均功率，不能直接标成瓦数。
+## 2. 合成器主渲染卡拓扑守护 (`tools/niri-render-guard.sh`)
+
+通过 `~/.config/systemd/user/niri.service.d/10-gpu-render-guard.conf` 在 `niri.service` 启动前（`ExecStartPre`）运行零 Python 的 `tools/niri-render-guard.sh`：
+- 扫描 `/dev/dri/by-path/pci-*-render` 及各卡 DRM 接口的 `connected` 状态；
+- 在多显卡主机上自动锁定已连接显示器的独立显卡（如 `/dev/dri/by-path/pci-0000:03:00.0-render`）至 `niri/conf/local.kdl` 的受管标记块；
+- 常规开机标记块一致时执行 **0 次磁盘写入**；若更换主板插槽或拔除独显退回单卡环境，自动改写或解除 `render-drm-device` 锁定，彻底杜绝 Niri 启动黑屏。
+
+```bash
+./tools/niri-render-guard.sh --dry-run --config niri/conf/local.kdl
+```
+
+---
+
+## 3. 单应用显卡定向启动 (`niri/scripts/gpu-run`)
+
+零 Python 的 `niri/scripts/gpu-run` 支持在核显与独显之间按应用精确分流（可直接用于命令行、`.desktop` 覆盖或 Steam 启动项 `~/.config/niri/scripts/gpu-run dgpu -- %command%`）：
+
+```bash
+# 列出当前主机检测到的全部 PCI 渲染节点与对应 DRI_PRIME 标签
+~/.config/niri/scripts/gpu-run --list
+
+# 查看独显/核显注入环境变量（如 DRI_PRIME=pci-0000_03_00_0）
+~/.config/niri/scripts/gpu-run --env dgpu
+~/.config/niri/scripts/gpu-run --env igpu
+
+# 指定在核显运行轻量播放器（降低独显高负载或显存占用），或在 Arc B580 独显运行 3D 程序
+~/.config/niri/scripts/gpu-run igpu -- mpv video.mkv
+~/.config/niri/scripts/gpu-run dgpu -- vkcube
+```

@@ -1,16 +1,20 @@
-// 在现有桌面中嵌套试用布局：niri --config niri/preview.kdl
-// 不启动后台服务、不更新 D-Bus/systemd 环境。
+// Selandia Nyx · Isolated Nested Compositor & Chaos Monkey Harness Config
+// Usage: niri --config niri/preview.kdl
+// Deliberately omits conf/01-startup.kdl so nested runs NEVER touch host systemd --user or D-Bus activation env.
 include "conf/input.kdl"
 include "conf/appearance.kdl"
 include "conf/workspaces.kdl"
 include "conf/windows.kdl"
 include optional=true "theme/theme.kdl"
+include "conf/window-rules-games.kdl"
 include "conf/binds.kdl"
+
 prefer-no-csd
 hotkey-overlay { skip-at-startup; }
-// A readable preview on high-density displays / 高分屏上的清晰预览。
-output "winit" { scale 1.5; }
+
+// Match 1.25x integer-aligned spatial grid inside nested winit window
+output "winit" { scale 1.25; }
+
 binds {
-    Mod+L repeat=false hotkey-overlay-title=null { toggle-overview; }
-    Mod+Shift+Escape repeat=false hotkey-overlay-title="退出预览" { quit skip-confirmation=true; }
+    Mod+Alt+Escape repeat=false hotkey-overlay-title="退出嵌套预览" { quit skip-confirmation=true; }
 }
