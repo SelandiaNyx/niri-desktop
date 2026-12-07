@@ -276,6 +276,21 @@ pub enum NiriAction {
     LoadConfigFile { path: Option<String> },
     DoScreenTransition { delay_ms: Option<u16> },
     SwitchLayout(LayoutSwitchTarget),
+    Screenshot {
+        show_pointer: bool,
+        path: Option<String>,
+    },
+    ScreenshotScreen {
+        write_to_disk: bool,
+        show_pointer: bool,
+        path: Option<String>,
+    },
+    ScreenshotWindow {
+        id: Option<u64>,
+        write_to_disk: bool,
+        show_pointer: bool,
+        path: Option<String>,
+    },
     Spawn { command: Vec<String> },
 }
 
@@ -313,6 +328,33 @@ impl NiriAction {
                 };
                 json!({ "SwitchLayout": { "layout": layout } })
             }
+            Self::Screenshot { show_pointer, path } => {
+                json!({ "Screenshot": { "show_pointer": show_pointer, "path": path } })
+            }
+            Self::ScreenshotScreen {
+                write_to_disk,
+                show_pointer,
+                path,
+            } => json!({
+                "ScreenshotScreen": {
+                    "write_to_disk": write_to_disk,
+                    "show_pointer": show_pointer,
+                    "path": path,
+                }
+            }),
+            Self::ScreenshotWindow {
+                id,
+                write_to_disk,
+                show_pointer,
+                path,
+            } => json!({
+                "ScreenshotWindow": {
+                    "id": id,
+                    "write_to_disk": write_to_disk,
+                    "show_pointer": show_pointer,
+                    "path": path,
+                }
+            }),
             Self::Spawn { command } => json!({ "Spawn": { "command": command } }),
         };
         json!({ "Action": action_obj })
@@ -951,6 +993,30 @@ impl NiriClient {
         let ok = self.request_raw(&json!("Layers")).await?;
         let inner = Self::extract_variant(ok, "Layers")?;
         Ok(serde_json::from_value(inner)?)
+    }
+
+    /// Invoke interactive `"PickColor"` on `$NIRI_SOCKET` and return `(r, g, b)` in `0..=255`,
+    /// or `None` if the user cancelled color picking.
+    pub async fn pick_color(&self) -> Result<Option<(u8, u8, u8)>, NiriError> {
+        let ok = self.request_raw(&json!("PickColor")).await?;
+        let inner = Self::extract_variant(ok, "PickedColor")?;
+        if inner.is_null() {
+            return Ok(None);
+        }
+        if let Some(rgb) = inner.get("rgb").and_then(Value::as_array)
+            && rgb.len() == 3
+        {
+            let to_u8 = |v: &Value| -> u8 {
+                let f = v.as_f64().unwrap_or(0.0);
+                if f <= 1.0 {
+                    (f.clamp(0.0, 1.0) * 255.0).round() as u8
+                } else {
+                    f.round().clamp(0.0, 255.0) as u8
+                }
+            };
+            return Ok(Some((to_u8(&rgb[0]), to_u8(&rgb[1]), to_u8(&rgb[2]))));
+        }
+        Ok(None)
     }
 
     /// Dispatch a compositor `NiriAction` (verifying `"Handled"` acknowledgement).

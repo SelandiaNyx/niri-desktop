@@ -11,6 +11,9 @@ use thiserror::Error;
 /// (unpinned oldest entries are pruned automatically once exceeded).
 pub const MAX_CLIPBOARD_ENTRIES: usize = 500;
 
+/// Default maximum number of picked color swatches retained in the ring buffer.
+pub const MAX_COLOR_SWATCHES: usize = 24;
+
 /// Maximum number of characters stored in `text_preview` for fast SQLite `LIKE` search.
 const MAX_TEXT_PREVIEW_CHARS: usize = 512;
 
@@ -333,6 +336,39 @@ pub struct AppFrecency {
     pub last_launched_ms: i64,
 }
 
+/// Stored AI assistant conversation metadata in SQLite WAL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiConversationRow {
+    pub id: String,
+    pub profile_id: String,
+    pub title: String,
+    pub model: String,
+    pub system_prompt: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Stored AI assistant message row in SQLite WAL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiMessageRow {
+    pub id: i64,
+    pub conversation_id: String,
+    pub role: String,
+    pub content: String,
+    pub created_at_ms: i64,
+}
+
+/// Stored color picker swatch row in SQLite WAL (24-item ring buffer).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColorSwatchRow {
+    pub hex: String,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+    pub picked_at_ms: i64,
+}
+
 impl AppFrecency {
     /// Compute time-decayed frecency score relative to `now_ms`.
     pub fn score(&self, now_ms: i64) -> f64 {
@@ -441,13 +477,56 @@ impl StateStore {
                  desktop_id TEXT PRIMARY KEY,
                  launch_count INTEGER NOT NULL DEFAULT 0,
                  last_launched_ms INTEGER NOT NULL DEFAULT 0
-             );",
+             );
+
+             CREATE TABLE IF NOT EXISTS ai_conversations (
+                 id TEXT PRIMARY KEY,
+                 profile_id TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 model TEXT NOT NULL DEFAULT '',
+                 system_prompt TEXT NOT NULL DEFAULT '',
+                 created_at_ms INTEGER NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_ai_conversations_updated
+                 ON ai_conversations(updated_at_ms DESC);
+
+             CREATE TABLE IF NOT EXISTS ai_messages (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 conversation_id TEXT NOT NULL REFERENCES ai_conversations(id) ON DELETE CASCADE,
+                 role TEXT NOT NULL,
+                 content TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_ai_messages_conv
+                 ON ai_messages(conversation_id, id ASC);
+
+             CREATE TABLE IF NOT EXISTS color_swatches (
+                 hex TEXT PRIMARY KEY,
+                 r INTEGER NOT NULL,
+                 g INTEGER NOT NULL,
+                 b INTEGER NOT NULL,
+                 a INTEGER NOT NULL DEFAULT 255,
+                 picked_at_ms INTEGER NOT NULL,
+                 seq INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_color_swatches_recent
+                 ON color_swatches(picked_at_ms DESC, seq DESC);
+
+             CREATE TABLE IF NOT EXISTS notification_rules (
+                 id TEXT PRIMARY KEY,
+                 position INTEGER NOT NULL,
+                 rule_json TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_notification_rules_pos
+                 ON notification_rules(position ASC);",
         )?;
 
         // Idempotent schema upgrade if `clipboard_entries` existed from an earlier schema without dimension columns.
         self.ensure_column("clipboard_entries", "text_preview", "TEXT")?;
         self.ensure_column("clipboard_entries", "width", "INTEGER")?;
         self.ensure_column("clipboard_entries", "height", "INTEGER")?;
+        self.ensure_column("color_swatches", "seq", "INTEGER NOT NULL DEFAULT 0")?;
 
         Ok(())
     }
@@ -799,6 +878,296 @@ impl StateStore {
             );
         }
         Ok(map)
+    }
+
+    // ========================================================================
+    // AI Conversations & Multi-Turn Messages (SQLite WAL)
+    // ========================================================================
+
+    /// Create or update an AI conversation metadata row.
+    pub fn upsert_ai_conversation(&self, conv: &AiConversationRow) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO ai_conversations
+                 (id, profile_id, title, model, system_prompt, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                 profile_id = excluded.profile_id,
+                 title = excluded.title,
+                 model = excluded.model,
+                 system_prompt = excluded.system_prompt,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![
+                conv.id,
+                conv.profile_id,
+                conv.title,
+                conv.model,
+                conv.system_prompt,
+                conv.created_at_ms,
+                conv.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fetch a single AI conversation metadata row by `id`.
+    pub fn get_ai_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<AiConversationRow>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, profile_id, title, model, system_prompt, created_at_ms, updated_at_ms
+                 FROM ai_conversations
+                 WHERE id = ?1",
+                params![conversation_id],
+                |row| {
+                    Ok(AiConversationRow {
+                        id: row.get(0)?,
+                        profile_id: row.get(1)?,
+                        title: row.get(2)?,
+                        model: row.get(3)?,
+                        system_prompt: row.get(4)?,
+                        created_at_ms: row.get(5)?,
+                        updated_at_ms: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// List AI conversations ordered by `updated_at_ms DESC`.
+    pub fn list_ai_conversations(
+        &self,
+        profile_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AiConversationRow>, StoreError> {
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<AiConversationRow> {
+            Ok(AiConversationRow {
+                id: row.get(0)?,
+                profile_id: row.get(1)?,
+                title: row.get(2)?,
+                model: row.get(3)?,
+                system_prompt: row.get(4)?,
+                created_at_ms: row.get(5)?,
+                updated_at_ms: row.get(6)?,
+            })
+        };
+
+        if let Some(pid) = profile_filter {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, profile_id, title, model, system_prompt, created_at_ms, updated_at_ms
+                 FROM ai_conversations
+                 WHERE profile_id = ?1
+                 ORDER BY updated_at_ms DESC, created_at_ms DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![pid, limit as i64], map_row)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+        } else {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, profile_id, title, model, system_prompt, created_at_ms, updated_at_ms
+                 FROM ai_conversations
+                 ORDER BY updated_at_ms DESC, created_at_ms DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit as i64], map_row)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+        }
+    }
+
+    /// Delete an AI conversation and cascade-delete all its messages.
+    pub fn delete_ai_conversation(&self, conversation_id: &str) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "DELETE FROM ai_conversations WHERE id = ?1",
+            params![conversation_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Append a message (`"system"` | `"user"` | `"assistant"`) to `conversation_id`,
+    /// bumping `ai_conversations.updated_at_ms`.
+    pub fn append_ai_message(
+        &self,
+        conversation_id: &str,
+        role: &str,
+        content: &str,
+        now_ms: i64,
+    ) -> Result<i64, StoreError> {
+        self.conn.execute(
+            "INSERT INTO ai_messages (conversation_id, role, content, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![conversation_id, role, content, now_ms],
+        )?;
+        let msg_id = self.conn.last_insert_rowid();
+        self.conn.execute(
+            "UPDATE ai_conversations SET updated_at_ms = ?1 WHERE id = ?2",
+            params![now_ms, conversation_id],
+        )?;
+        Ok(msg_id)
+    }
+
+    /// Fetch all messages in `conversation_id` in chronological order.
+    pub fn list_ai_messages(&self, conversation_id: &str) -> Result<Vec<AiMessageRow>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, conversation_id, role, content, created_at_ms
+             FROM ai_messages
+             WHERE conversation_id = ?1
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![conversation_id], |row| {
+            Ok(AiMessageRow {
+                id: row.get(0)?,
+                conversation_id: row.get(1)?,
+                role: row.get(2)?,
+                content: row.get(3)?,
+                created_at_ms: row.get(4)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+    }
+
+    /// Clear all messages inside `conversation_id` while retaining the conversation shell.
+    pub fn clear_ai_conversation_messages(
+        &self,
+        conversation_id: &str,
+    ) -> Result<usize, StoreError> {
+        Ok(self.conn.execute(
+            "DELETE FROM ai_messages WHERE conversation_id = ?1",
+            params![conversation_id],
+        )?)
+    }
+
+    // ========================================================================
+    // Color Swatches Ring Buffer (Max 24 Recent Colors)
+    // ========================================================================
+
+    /// Upsert a picked RGBA color swatch into the 24-item ring buffer (`color_swatches`).
+    pub fn record_color_swatch(
+        &self,
+        r: u8,
+        g: u8,
+        b: u8,
+        a: u8,
+        now_ms: i64,
+    ) -> Result<String, StoreError> {
+        let hex = if a == 255 {
+            format!("#{r:02X}{g:02X}{b:02X}")
+        } else {
+            format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
+        };
+        let next_seq: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM color_swatches",
+            [],
+            |row| row.get(0),
+        )?;
+        self.conn.execute(
+            "INSERT INTO color_swatches (hex, r, g, b, a, picked_at_ms, seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(hex) DO UPDATE SET
+                 r = excluded.r,
+                 g = excluded.g,
+                 b = excluded.b,
+                 a = excluded.a,
+                 picked_at_ms = excluded.picked_at_ms,
+                 seq = excluded.seq",
+            params![
+                hex,
+                i64::from(r),
+                i64::from(g),
+                i64::from(b),
+                i64::from(a),
+                now_ms,
+                next_seq
+            ],
+        )?;
+
+        let total: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM color_swatches", [], |row| row.get(0))?;
+        let excess = total - (MAX_COLOR_SWATCHES as i64);
+        if excess > 0 {
+            self.conn.execute(
+                "DELETE FROM color_swatches
+                 WHERE hex IN (
+                     SELECT hex FROM color_swatches
+                     ORDER BY picked_at_ms ASC, seq ASC
+                     LIMIT ?1
+                 )",
+                params![excess],
+            )?;
+        }
+        Ok(hex)
+    }
+
+    /// Return up to `MAX_COLOR_SWATCHES` recent picked color swatches newest-first.
+    pub fn list_color_swatches(&self) -> Result<Vec<ColorSwatchRow>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT hex, r, g, b, a, picked_at_ms
+             FROM color_swatches
+             ORDER BY picked_at_ms DESC, seq DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![MAX_COLOR_SWATCHES as i64], |row| {
+            Ok(ColorSwatchRow {
+                hex: row.get(0)?,
+                r: row.get::<_, i64>(1)?.clamp(0, 255) as u8,
+                g: row.get::<_, i64>(2)?.clamp(0, 255) as u8,
+                b: row.get::<_, i64>(3)?.clamp(0, 255) as u8,
+                a: row.get::<_, i64>(4)?.clamp(0, 255) as u8,
+                picked_at_ms: row.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+    }
+
+    /// Delete a color swatch by `#RRGGBB` / `#RRGGBBAA` hex key.
+    pub fn delete_color_swatch(&self, hex: &str) -> Result<bool, StoreError> {
+        let normalized = hex.trim().to_ascii_uppercase();
+        let key = if normalized.starts_with('#') {
+            normalized
+        } else {
+            format!("#{normalized}")
+        };
+        let changed = self
+            .conn
+            .execute("DELETE FROM color_swatches WHERE hex = ?1", params![key])?;
+        Ok(changed > 0)
+    }
+
+    /// Clear all stored color swatches.
+    pub fn clear_color_swatches(&self) -> Result<usize, StoreError> {
+        Ok(self.conn.execute("DELETE FROM color_swatches", [])?)
+    }
+
+    // ========================================================================
+    // Notification Rules Persistence (`notification_rules` ordered table)
+    // ========================================================================
+
+    /// Atomically replace the ordered list of `(rule_id, rule_json)` entries.
+    pub fn save_notification_rule_rows(
+        &mut self,
+        rows: &[(String, String)],
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM notification_rules", [])?;
+        for (idx, (id, json_str)) in rows.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO notification_rules (id, position, rule_json) VALUES (?1, ?2, ?3)",
+                params![id, idx as i64, json_str],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load ordered `rule_json` strings from `notification_rules`.
+    pub fn load_notification_rule_rows(&self) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT rule_json FROM notification_rules ORDER BY position ASC",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
     }
 }
 
