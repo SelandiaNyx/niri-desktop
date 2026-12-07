@@ -11,6 +11,7 @@ description = "Native GTK4 + Layer-Shell spatial desktop daemon (Nyx Rail, Quick
 workspace = true
 
 [dependencies]
+bincode = { workspace = true }
 cairo-rs = { workspace = true }
 gdk4 = { workspace = true }
 gio = { workspace = true }
@@ -18,11 +19,15 @@ glib = { workspace = true }
 gtk4 = { workspace = true }
 gtk4-layer-shell = { workspace = true }
 libadwaita = { workspace = true }
+libc = { workspace = true }
 pango = { workspace = true }
 selandia-design = { workspace = true }
 selandia-ipc = { workspace = true }
 selandia-sys = { workspace = true }
 selandia-wayland = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 zbus = { workspace = true }

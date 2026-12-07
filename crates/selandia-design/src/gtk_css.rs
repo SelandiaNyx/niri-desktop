@@ -322,6 +322,239 @@ tooltip.background {{
   border-radius: {badge_r}px;
   opacity: 1;
 }}
+
+/* Extended Spatial Shell Widget Classes (GTK 4.24.2 Zero-Warning Verified) */
+.nyx-rail.edge-right {{
+  border-right: none;
+  border-left: {border_w}px solid var(--nyx-hairline-strong);
+}}
+
+.nyx-rail.edge-top {{
+  border-right: none;
+  border-bottom: {border_w}px solid var(--nyx-hairline-strong);
+  min-width: 0;
+  min-height: 40px;
+  padding: 4px 12px;
+}}
+
+.nyx-rail.edge-bottom {{
+  border-right: none;
+  border-top: {border_w}px solid var(--nyx-hairline-strong);
+  min-width: 0;
+  min-height: 40px;
+  padding: 4px 12px;
+}}
+
+.nyx-rail-workspace.occupied {{
+  color: var(--nyx-ink-secondary);
+}}
+
+.nyx-rail-workspace.urgent {{
+  border-color: var(--nyx-error);
+  color: var(--nyx-error);
+}}
+
+.nyx-column-pip {{
+  background-color: var(--nyx-ink-muted);
+  border-radius: 2px;
+  min-width: 4px;
+  min-height: 4px;
+  opacity: 0.55;
+}}
+
+.nyx-column-pip.active {{
+  background-color: var(--nyx-accent);
+  min-width: 10px;
+  min-height: 4px;
+  opacity: 1;
+}}
+
+button.nyx-icon-btn,
+button.nyx-action-btn,
+button.nyx-chip {{
+  background-image: none;
+  background-color: transparent;
+  color: var(--nyx-ink-secondary);
+  border: {border_w}px solid transparent;
+  border-radius: {ctrl_r}px;
+  padding: 6px;
+  min-width: 28px;
+  min-height: 28px;
+  {motion_fast}
+}}
+
+button.nyx-action-btn,
+button.nyx-chip {{
+  background-color: var(--nyx-surface-card);
+  color: var(--nyx-ink);
+  border-color: var(--nyx-hairline);
+  padding: 6px 10px;
+}}
+
+button.nyx-icon-btn:hover,
+button.nyx-action-btn:hover,
+button.nyx-chip:hover {{
+  background-color: var(--nyx-surface-high);
+  color: var(--nyx-ink);
+  border-color: var(--nyx-hairline-strong);
+}}
+
+button.nyx-icon-btn.active,
+button.nyx-action-btn.active,
+button.nyx-chip.active,
+.nyx-bento-card.active {{
+  background-color: var(--nyx-accent-container);
+  color: var(--nyx-on-accent-container);
+  border-color: var(--nyx-accent);
+}}
+
+button.nyx-action-btn.primary {{
+  background-color: var(--nyx-accent);
+  color: var(--nyx-on-accent);
+  border-color: var(--nyx-accent);
+  font-weight: 700;
+}}
+
+button.nyx-action-btn.destructive {{
+  background-color: var(--nyx-error);
+  color: var(--nyx-bg);
+  border-color: var(--nyx-error);
+  font-weight: 700;
+}}
+
+.nyx-rail-capsule {{
+  background-color: var(--nyx-surface-card);
+  color: var(--nyx-ink);
+  border: {border_w}px solid var(--nyx-hairline);
+  border-radius: {pill_r}px;
+  padding: 4px 2px;
+}}
+
+.nyx-badge-unread {{
+  background-color: var(--nyx-secondary);
+  color: var(--nyx-on-secondary);
+  border-radius: {pill_r}px;
+  padding: 1px 5px;
+  font-size: {overline_px}px;
+  font-weight: 700;
+}}
+
+.nyx-keycap {{
+  background-color: var(--nyx-sunken);
+  color: var(--nyx-ink-secondary);
+  border: 1px solid var(--nyx-hairline-strong);
+  border-radius: {badge_r}px;
+  padding: 2px 6px;
+  font-family: "{mono}", "{cjk}", monospace;
+  font-size: {overline_px}px;
+  font-weight: 700;
+}}
+
+.nyx-preview-pane {{
+  background-color: var(--nyx-sunken);
+  color: var(--nyx-ink);
+  border: {border_w}px solid var(--nyx-hairline);
+  border-radius: {card_r}px;
+  padding: 12px;
+}}
+
+.nyx-code-preview {{
+  background-color: var(--nyx-bg);
+  color: var(--nyx-ink);
+  border: 1px solid var(--nyx-hairline);
+  border-radius: {ctrl_r}px;
+  padding: 10px;
+  font-family: "{mono}", "{cjk}", monospace;
+  {tnum_rule}
+}}
+
+.nyx-notif-card {{
+  background-color: var(--nyx-surface-high);
+  color: var(--nyx-ink);
+  border: {border_w}px solid var(--nyx-hairline);
+  border-radius: {card_r}px;
+  padding: 10px 12px;
+}}
+
+.nyx-notif-card.critical,
+.nyx-toast.critical {{
+  border-color: var(--nyx-error);
+  border-left: 3px solid var(--nyx-error);
+}}
+
+button.nyx-calendar-cell {{
+  background-image: none;
+  background-color: transparent;
+  color: var(--nyx-ink);
+  border: 1px solid transparent;
+  border-radius: {ctrl_r}px;
+  min-width: 32px;
+  min-height: 28px;
+  padding: 2px;
+  font-family: "{mono}", "{cjk}", monospace;
+  {tnum_rule}
+}}
+
+button.nyx-calendar-cell.muted {{
+  color: var(--nyx-ink-muted);
+  opacity: 0.45;
+}}
+
+button.nyx-calendar-cell.selected {{
+  background-color: var(--nyx-surface-highest);
+  border-color: var(--nyx-accent);
+}}
+
+button.nyx-calendar-cell.today {{
+  background-color: var(--nyx-accent);
+  color: var(--nyx-on-accent);
+  font-weight: 700;
+}}
+
+.nyx-power-scrim {{
+  background-color: rgba(4, 7, 11, 0.62);
+}}
+
+button.nyx-power-card {{
+  background-image: none;
+  background-color: var(--nyx-surface-card);
+  color: var(--nyx-ink);
+  border: {border_w}px solid var(--nyx-hairline);
+  border-radius: {card_r}px;
+  min-width: 112px;
+  min-height: 128px;
+  padding: 12px 8px;
+  {motion_fast}
+}}
+
+button.nyx-power-card:hover,
+button.nyx-power-card.selected {{
+  background-color: var(--nyx-accent-container);
+  color: var(--nyx-on-accent-container);
+  border-color: var(--nyx-accent);
+}}
+
+button.nyx-power-card.confirming {{
+  background-color: var(--nyx-secondary-container);
+  color: var(--nyx-on-secondary-container);
+  border-color: var(--nyx-error);
+}}
+
+levelbar.nyx-osd-level trough {{
+  background-color: var(--nyx-sunken);
+  border-radius: {pill_r}px;
+  min-height: 6px;
+  min-width: 120px;
+}}
+
+levelbar.nyx-osd-level block.filled {{
+  background-color: var(--nyx-accent);
+  border-radius: {pill_r}px;
+}}
+
+levelbar.nyx-osd-level block.empty {{
+  background-color: transparent;
+}}
 "#,
         preset = theme.preset_id,
         mode = theme.mode.as_str(),
