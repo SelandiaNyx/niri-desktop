@@ -1,30 +1,38 @@
-// Selandia Niri · Layer-Shell Blur, Corner Radius & Shadow Rules
-// SwayNC 通知窗口包含透明外边距，不强制合成器模糊以避免矩形色块。
+// Selandia Nyx Spatial Architecture · Native Layer-Shell Rules
+// Active structural archetype radii, shadows, and blur flags are dynamically synchronized in theme/theme.kdl.
+
+// Floating spatial overlays (Quick Deck, Omni-Ray, Notifications, Toast, Micro-OSD, Power, Polkit)
 layer-rule {
-    match namespace="^(launcher|anyrun|selandia-.*)$"
-    exclude namespace="^(selandia-bar-.*|selandia-island)$"
-    geometry-corner-radius 10
+    match namespace="^selandia-(deck|omniray|notifications|toast|osd|power|polkit)$"
+    geometry-corner-radius 8
     background-effect {
         blur true
         xray true
         saturation 1.18
-        noise 0.0
+        noise 0.015
     }
 }
 
+// Docked architectural edge spine (Nyx Rail — 48px/52px/44px 1.25x integer-aligned)
 layer-rule {
-    match namespace="^(selandia-bar-.*|selandia-island)$"
-    geometry-corner-radius 6
+    match namespace="^selandia-rail$"
+    geometry-corner-radius 0
+    shadow { off; }
+    background-effect {
+        blur true
+        xray true
+        noise 0
+    }
 }
 
-// 录屏与屏幕共享时自动隐蔽通知弹窗、通知中心、Polkit 鉴权与剪贴板浮层，防止验证码或敏感记录外泄。
+// Screencast & screen-share privacy block-out for sensitive notifications, OTPs, clipboard, OSD, and Polkit prompts
 layer-rule {
-    match namespace="^(swaync-notification-window|swaync-control-center|selandia-polkit|selandia-clipboard)$"
+    match namespace="^selandia-(osd|toast|notifications|omniray|polkit)$"
     block-out-from "screencast"
 }
 
-// 将静态/动态壁纸及淡入过渡层嵌入 Overview 概览背景，避免缩放概览时出现单调纯色空洞。
+// Embed native GPU crossfade wallpaper layer & video/scene renderers inside Niri Overview backdrop
 layer-rule {
-    match namespace="^(wallpaper|wallpaper-crossfade|mpvpaper|linux-wallpaperengine|wallpaperengine)$"
+    match namespace="^(selandia-wallpaper|selandia-wallpaper-crossfade|mpvpaper|linux-wallpaperengine|wallpaperengine)$"
     place-within-backdrop true
 }

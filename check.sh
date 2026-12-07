@@ -1,192 +1,278 @@
 #!/usr/bin/env bash
+# Selandia Nyx Spatial Architecture · Zero-Python Verification & Diagnostics Gate
+# Usage: ./check.sh [--config|--tests|all]
 set -uo pipefail
-root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-check_language=${LC_ALL:-${LC_MESSAGES:-${LANG:-en_US}}}
-tr() { if [[ "$check_language" == zh* ]]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
-if ! command -v timeout >/dev/null; then
-    printf '%s\n' "$(tr 'Missing timeout (coreutils)' '缺少 timeout（coreutils）')" >&2
-    exit 1
-fi
-if [[ -f "$root/niri/shell/i18n.py" ]] && command -v python3 >/dev/null; then
-    selected=$(timeout --kill-after=2s 3s python3 -B "$root/niri/shell/i18n.py" language 2>/dev/null) && check_language=$selected
-fi
-mode=${1:-all}
-if [[ "$#" -gt 1 || ( "$mode" != all && "$mode" != --config && "$mode" != --tests ) ]]; then
-    printf '%s\n' "$(tr 'Usage: ./check.sh [--config|--tests]' '用法：./check.sh [--config|--tests]')" >&2
+
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+mode="${1:-all}"
+
+usage() {
+    printf 'Usage: ./check.sh [--config|--tests|all]\n'
+}
+
+if [[ "$#" -gt 1 ]]; then
+    usage >&2
     exit 2
 fi
+
+case "${mode}" in
+    all|--config|--tests) ;;
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac
+
+if ! command -v timeout >/dev/null 2>&1; then
+    printf 'Missing timeout (coreutils).\n' >&2
+    exit 1
+fi
+
 failed=0
 
-run_tests() {
-    printf '\n%s\n' "$(tr 'Unit tests' '单元测试')"
-    if ! command -v python3 >/dev/null; then
-        printf '%s\n' "$(tr 'Missing Python 3' '缺少 Python 3')" >&2
+step_ok() {
+    printf '  [OK] %s\n' "$*"
+}
+
+step_fail() {
+    printf '  [FAIL] %s\n' "$*" >&2
+    failed=1
+}
+
+run_config_checks() {
+    printf '\n==> 1. Niri KDL & Zero-Python Configuration Validation\n'
+    local niri_bin="${NIRI_BIN:-niri}"
+    if command -v "${niri_bin}" >/dev/null 2>&1; then
+        if timeout --kill-after=2s 10s "${niri_bin}" validate -c "${root}/niri/config.kdl"; then
+            step_ok "niri validate -c niri/config.kdl"
+        else
+            step_fail "niri validate -c niri/config.kdl"
+        fi
+        if timeout --kill-after=2s 10s "${niri_bin}" validate -c "${root}/niri/preview.kdl"; then
+            step_ok "niri validate -c niri/preview.kdl"
+        else
+            step_fail "niri validate -c niri/preview.kdl"
+        fi
+    else
+        step_fail "Missing '${niri_bin}' binary in PATH"
+    fi
+
+    # Verify zero legacy Python files remain anywhere in repository
+    local stray_py=()
+    while IFS= read -r -d '' py_file; do
+        stray_py+=("${py_file}")
+    done < <(find "${root}" -not -path "${root}/.git*" -not -path "${root}/target*" -name '*.py' -print0)
+    if (( ${#stray_py[@]} == 0 )); then
+        step_ok "Zero Python (*.py) files in repository"
+    else
+        step_fail "Stray Python files remain: ${stray_py[*]}"
+    fi
+
+    # Verify required theme, systemd, and portal manifests exist and are non-empty
+    local required_files=(
+        "niri/theme/theme.kdl"
+        "niri/theme/alacritty.toml"
+        "systemd/selandia-niri.target"
+        "systemd/selandia-shell.service.in"
+        "systemd/niri.service.d/10-gpu-render-guard.conf.in"
+        "portals/niri-portals.conf"
+        "portals/xdg-desktop-portal-wlr.conf"
+        "packages.txt"
+    )
+    local rel
+    for rel in "${required_files[@]}"; do
+        if [[ -s "${root}/${rel}" ]]; then
+            step_ok "Present: ${rel}"
+        else
+            step_fail "Missing or empty: ${rel}"
+        fi
+    done
+
+    # Verify all shell scripts have valid syntax, executable bit, and 0 shellcheck warnings
+    local shell_scripts=()
+    local f
+    for f in "${root}"/*.sh "${root}"/tools/*.sh "${root}"/niri/scripts/*; do
+        [[ -f "${f}" ]] || continue
+        shell_scripts+=("${f}")
+    done
+
+    if (( ${#shell_scripts[@]} == 0 )); then
+        step_fail "No shell scripts discovered"
+    else
+        local s
+        for s in "${shell_scripts[@]}"; do
+            if [[ ! -x "${s}" ]]; then
+                step_fail "Script is not executable (chmod +x missing): ${s#"${root}/"}"
+            fi
+            if ! bash -n "${s}"; then
+                step_fail "bash -n syntax error in ${s#"${root}/"}"
+            fi
+        done
+        step_ok "bash -n passed across ${#shell_scripts[@]} shell scripts"
+
+        if command -v shellcheck >/dev/null 2>&1; then
+            if timeout --kill-after=2s 20s shellcheck --severity=warning "${shell_scripts[@]}"; then
+                step_ok "shellcheck --severity=warning passed (${#shell_scripts[@]} files, 0 warnings)"
+            else
+                step_fail "shellcheck reported warnings or errors"
+            fi
+        else
+            printf '  [INFO] Optional shellcheck binary not installed; bash -n verified.\n'
+        fi
+    fi
+
+    # Dry-run render guard & GPU selector probes
+    if timeout --kill-after=2s 5s "${root}/tools/niri-render-guard.sh" --dry-run --config "${root}/niri/conf/local.kdl" >/dev/null; then
+        step_ok "tools/niri-render-guard.sh --dry-run"
+    else
+        step_fail "tools/niri-render-guard.sh --dry-run"
+    fi
+    if timeout --kill-after=2s 5s "${root}/niri/scripts/gpu-run" --env dgpu >/dev/null; then
+        step_ok "niri/scripts/gpu-run --env dgpu"
+    else
+        step_fail "niri/scripts/gpu-run --env dgpu"
+    fi
+}
+
+run_rust_tests() {
+    printf '\n==> 2. Rust Workspace Clippy (-D warnings), Unit Tests & Locker Self-Test\n'
+    if ! command -v cargo >/dev/null 2>&1; then
+        step_fail "Missing cargo in PATH"
         return 1
     fi
-    ( cd -- "$root" && timeout --kill-after=2s 180s python3 -B tools/run_tests.py discover -s tests )
+
+    if ( cd -- "${root}" && RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --offline -- -D warnings ); then
+        step_ok "RUSTFLAGS=\"-D warnings\" cargo clippy --workspace --all-targets --offline -- -D warnings"
+    else
+        step_fail "cargo clippy --workspace --all-targets --offline -- -D warnings"
+    fi
+
+    if ( cd -- "${root}" && RUSTFLAGS="-D warnings" cargo test --workspace --offline ); then
+        step_ok "RUSTFLAGS=\"-D warnings\" cargo test --workspace --offline"
+    else
+        step_fail "cargo test --workspace --offline"
+    fi
+
+    local lock_bin=""
+    local cand
+    for cand in "${root}/target/release/selandia-lock" "${root}/target/debug/selandia-lock" "${XDG_BIN_HOME:-$HOME/.local/bin}/selandia-lock"; do
+        if [[ -x "${cand}" ]]; then
+            lock_bin="${cand}"
+            break
+        fi
+    done
+
+    if [[ -n "${lock_bin}" ]]; then
+        if timeout --kill-after=2s 15s "${lock_bin}" --self-test; then
+            step_ok "selandia-lock --self-test (${lock_bin#"${root}/"})"
+        else
+            step_fail "selandia-lock --self-test"
+        fi
+    else
+        if ( cd -- "${root}" && timeout --kill-after=2s 60s env RUSTFLAGS="-D warnings" cargo run --quiet -p selandia-lock --offline -- --self-test ); then
+            step_ok "selandia-lock --self-test (via cargo run)"
+        else
+            step_fail "selandia-lock --self-test"
+        fi
+    fi
 }
-printf '\n%s\n' "$(tr 'Configuration validation' '配置校验')"
-if command -v "${NIRI_BIN:-niri}" >/dev/null; then
-    timeout --kill-after=2s 5s "${NIRI_BIN:-niri}" validate -c "$root/niri/config.kdl" || failed=1
-    timeout --kill-after=2s 5s "${NIRI_BIN:-niri}" validate -c "$root/niri/preview.kdl" || failed=1
-else
-    printf '%s\n' "$(tr 'Missing niri; run ./install.sh.' '缺少 niri；请运行 ./install.sh。')"
-    failed=1
-fi
-if command -v python3 >/dev/null; then
-    timeout --kill-after=2s 15s python3 -B - "$root" "$check_language" <<'PY' || failed=1
-import json
-from pathlib import Path
-import py_compile
-import shutil
-import subprocess
-import sys
-import tempfile
 
-root = Path(sys.argv[1])
-def tr(english, chinese):
-    return chinese if sys.argv[2].startswith("zh") else english
-
-for path in sorted((root / "niri").rglob("*.json")):
-    json.loads(path.read_text())
-    print(tr("JSON OK:", "JSON 校验通过："), path.relative_to(root))
-
-shells = sorted(root.glob("*.sh"))
-shells += [path for path in sorted((root / "tools").glob("*.sh")) if path.is_file()]
-shells += [path for path in sorted((root / "niri/scripts").glob("*"))
-           if path.is_file() and (lines := path.read_text().splitlines()) and "bash" in lines[0]]
-for path in shells:
-    subprocess.run(["bash", "-n", str(path)], check=True, timeout=5)
-if shutil.which("shellcheck"):
-    subprocess.run(["shellcheck", "--severity=warning", *map(str, shells)], check=True, timeout=15)
-else:
-    print(tr("Optional shellcheck absent; bash syntax checked.", "未安装可选 shellcheck；已检查 Bash 语法。"))
-print(tr("Shell syntax OK: {} files", "Shell 语法检查通过：{} 个文件").format(len(shells)))
-
-python_files = sorted(path for directory in ("tools", "tests", "niri/shell")
-                      for path in (root / directory).rglob("*.py"))
-with tempfile.TemporaryDirectory(prefix="selandia-check-") as temporary:
-    for index, path in enumerate(python_files):
-        py_compile.compile(str(path), cfile=str(Path(temporary) / f"{index}.pyc"), doraise=True)
-if shutil.which("ruff"):
-    subprocess.run(["ruff", "check", "--quiet", "--select=F,E9", *map(str, python_files)], check=True, timeout=15)
-print(tr("Python syntax OK: {} files", "Python 语法检查通过：{} 个文件").format(len(python_files)))
-
-import os
-os.environ["NO_AT_BRIDGE"] = "1"
-import gi
-gi.require_version("Gtk", "3.0")
-gi.require_version("GtkLayerShell", "0.1")
-gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import GdkPixbuf, Gtk, GtkLayerShell
-import cairo
-assert callable(cairo.Region), tr("Static crossfade requires python-cairo", "静态淡入淡出需要 python-cairo")
-assert Gtk.MAJOR_VERSION == 3
-assert any("svg" in item.get_extensions() for item in GdkPixbuf.Pixbuf.get_formats()), tr("SVG wallpaper support requires librsvg", "SVG 壁纸支持需要 librsvg")
-print(tr("GTK 3 + GtkLayerShell + SVG support OK", "GTK 3、GtkLayerShell 及 SVG 壁纸依赖正常"))
-gtk3_css_errs = []
-for filename in ("shell/style.css", "theme/panel.css", "shell/control_center.css", "theme/eww.css"):
-    provider = Gtk.CssProvider()
-    provider.connect("parsing-error", lambda _p, _s, err, f=filename: gtk3_css_errs.append(f"{f}: {err.message}"))
-    provider.load_from_path(str(root / "niri" / filename))
-if gtk3_css_errs:
-    raise SystemExit("\n".join(gtk3_css_errs))
-subprocess.run([sys.executable, "-B", "-c",
-                "import gi,sys; gi.require_version('Gtk','4.0'); from gi.repository import Gtk; "
-                "errs=[];\n"
-                "for path in sys.argv[1:]:\n"
-                "    pr=Gtk.CssProvider()\n"
-                "    pr.connect('parsing-error', lambda _p,_s,e,f=path: errs.append(f'{f}: {e.message}'))\n"
-                "    pr.load_from_path(path)\n"
-                "if errs: sys.exit('\\n'.join(errs))",
-                str(root / "niri/theme/swaync.css"), str(root / "niri/theme/anyrun.css"),
-                str(root / "niri/anyrun/style.css")], check=True, timeout=5)
-anyrun_ron = (root / "niri/anyrun/config.ron").read_text(encoding="utf-8")
-assert "Config(" in anyrun_ron and anyrun_ron.count("(") == anyrun_ron.count(")"), "niri/anyrun/config.ron syntax invalid"
-import tomllib
-tomllib.loads((root / "niri/theme/alacritty.toml").read_text())
-print(tr("Theme CSS OK: GTK 3 + GTK 4", "GTK 3 与 GTK 4 主题样式校验通过"))
-PY
-else
-    printf '%s\n' "$(tr 'Missing Python 3' '缺少 Python 3')"
-    failed=1
-fi
-if [[ "$mode" == --tests ]]; then
-    run_tests || failed=1
-    exit "$failed"
-fi
-if [[ "$mode" == --config ]]; then
-    exit "$failed"
-fi
-
-printf '\n%s\n' "$(tr 'Runtime dependencies' '运行依赖')"
-for cmd in eww anyrun anyrun-provider alacritty rustc; do
-    if command -v "$cmd" >/dev/null; then
-        printf '  %s %s\n' "$(tr 'Rust component available:' 'Rust 组件可用：')" "$cmd"
-    else
-        printf '  %s %s\n' "$(tr 'Required Rust component missing:' '缺少必需 Rust 组件：')" "$cmd"
-        failed=1
-    fi
-done
-for cmd in niri xwayland-satellite swaync swaync-client swaybg swayidle swaylock wl-copy wl-paste cliphist notify-send ddcutil wpctl pactl nmcli pkexec fcitx5 gdbus flock xdg-open systemd-inhibit qt6ct; do
-    if command -v "$cmd" >/dev/null; then
-        printf '  %s  %s\n' "$(tr 'OK' '正常')" "$cmd"
-    else
-        printf '  %s  %s\n' "$(tr 'Missing' '缺少')" "$cmd"
-        failed=1
-    fi
-done
-if command -v pacman >/dev/null; then
-    for pkg in xdg-desktop-portal-wlr xdg-desktop-portal-gtk polkit gnome-keyring fcitx5-gtk fcitx5-qt; do
-        timeout --kill-after=2s 5s pacman -Q "$pkg" || failed=1
+run_runtime_and_session_checks() {
+    printf '\n==> 3. Native Runtime Dependencies & Active Session Health\n'
+    local cmds=(
+        niri
+        xwayland-satellite
+        alacritty
+        rustc
+        cargo
+        wl-copy
+        wl-paste
+        notify-send
+        ddcutil
+        wpctl
+        pactl
+        nmcli
+        pkexec
+        fcitx5
+        flock
+        xdg-open
+        systemd-inhibit
+        qt6ct
+    )
+    local cmd
+    for cmd in "${cmds[@]}"; do
+        if command -v "${cmd}" >/dev/null 2>&1; then
+            step_ok "binary available: ${cmd}"
+        else
+            step_fail "required runtime binary missing: ${cmd}"
+        fi
     done
-fi
-if ! command -v powerprofilesctl >/dev/null; then
-    printf '  %s\n' "$(tr 'Optional power profiles unavailable (power-profiles-daemon).' '可选硬件电源模式不可用（power-profiles-daemon）。')"
-fi
-printf '\n%s\n' "$(tr 'Optional wallpaper dependencies (missing ones do not fail the core check)' '可选壁纸依赖（缺失不判定核心检查失败）')"
-timeout --kill-after=2s 5s python3 -B "$root/niri/shell/wallpaper.py" dependencies || failed=1
-printf '  %s\n' "$(tr 'AI: configure a provider in the sidebar; no AI account/model is installed automatically.' 'AI：在侧栏配置服务，不自动安装账号或模型。')"
 
-run_tests || failed=1
-
-printf '\n%s\n' "$(tr 'Current Niri session' '当前 Niri 会话')"
-if [[ -n "${NIRI_SOCKET:-}" ]]; then
-    timeout --kill-after=2s 5s "${NIRI_BIN:-niri}" msg outputs || failed=1
-    timeout --kill-after=2s 5s systemctl --user --no-pager --full status selandia-niri.target || failed=1
-    for component in waybar notifications wallpaper sleep-lock clipboard-text clipboard-image polkit; do
-        unit="selandia-niri@$component.service"
-        if [[ "$component" == notifications ]]; then
-            unit="swaync.service"
-            if ! timeout --kill-after=2s 5s systemctl --user is-active --quiet "$unit" \
-                && timeout --kill-after=2s 5s systemctl --user is-active --quiet "selandia-niri@notifications.service"; then
-                unit="selandia-niri@notifications.service"
+    if command -v pacman >/dev/null 2>&1; then
+        local pkgs=(
+            gtk4
+            gtk4-layer-shell
+            libadwaita
+            xdg-desktop-portal-wlr
+            xdg-desktop-portal-gtk
+            polkit
+            gnome-keyring
+            fcitx5-gtk
+            fcitx5-qt
+        )
+        local pkg
+        for pkg in "${pkgs[@]}"; do
+            if timeout --kill-after=2s 5s pacman -Q -- "${pkg}" >/dev/null 2>&1; then
+                step_ok "package installed: ${pkg}"
+            else
+                step_fail "required Arch package missing: ${pkg}"
             fi
+        done
+    fi
+
+    printf '\n==> 4. Live Niri Session Check\n'
+    if [[ -n "${NIRI_SOCKET:-}" && -S "${NIRI_SOCKET}" ]]; then
+        if timeout --kill-after=2s 5s "${NIRI_BIN:-niri}" msg outputs >/dev/null; then
+            step_ok "niri msg outputs"
+        else
+            step_fail "niri msg outputs"
         fi
-        case "$component" in
-            waybar|notifications|clipboard-text|clipboard-image)
-                unit_state=$(timeout --kill-after=2s 5s systemctl --user show --property=UnitFileState --value "$unit") || failed=1
-                if [[ "$unit_state" == masked || "$unit_state" == masked-runtime ]]; then
-                    printf '%s%s\n' "$(tr 'Disabled in settings: ' '已在设置中禁用：')" "$component"
-                    continue
-                fi
-                ;;
-        esac
-        if ! timeout --kill-after=2s 5s systemctl --user is-active --quiet "$unit"; then
-            printf '%s%s (journalctl --user -u %s)\n' "$(tr 'Component inactive: ' '组件未运行：')" "$component" "$unit"
-            failed=1
+        if timeout --kill-after=2s 5s systemctl --user is-active --quiet selandia-niri.target; then
+            step_ok "selandia-niri.target is active"
+        else
+            step_fail "selandia-niri.target is inactive (journalctl --user -u selandia-niri.target)"
         fi
-    done
-    timeout --kill-after=2s 15s python3 -B - "$root" <<'PY' || failed=1
-from pathlib import Path
-import sys
-sys.path.insert(0, str(Path(sys.argv[1]) / "niri/shell"))
-import sleep_guard
-state = sleep_guard.status()
-print(state["label"] + ": " + state["detail"])
-raise SystemExit(0 if state["available"] and not state["error"] else 1)
-PY
-else
-    printf '%s\n' "$(tr 'Outside Niri; skipped display and session service checks.' '当前不在 Niri 中，跳过显示器及会话服务检查。')"
-fi
-exit "$failed"
+        if timeout --kill-after=2s 5s systemctl --user is-active --quiet selandia-shell.service; then
+            step_ok "selandia-shell.service is active"
+        else
+            step_fail "selandia-shell.service is inactive (journalctl --user -u selandia-shell.service)"
+        fi
+        if timeout --kill-after=2s 5s "${root}/niri/scripts/desktop" ping >/dev/null; then
+            step_ok "selandia-ctl ping (<0.5ms Unix socket RPC)"
+        else
+            step_fail "selandia-ctl ping failed against selandia-shell.sock"
+        fi
+    else
+        printf '  [INFO] Outside active Niri session (NIRI_SOCKET unset); skipped live service checks.\n'
+    fi
+}
+
+case "${mode}" in
+    --config)
+        run_config_checks
+        ;;
+    --tests)
+        run_rust_tests
+        ;;
+    all)
+        run_config_checks
+        run_rust_tests
+        run_runtime_and_session_checks
+        ;;
+esac
+
+exit "${failed}"

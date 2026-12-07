@@ -1,2 +1,2 @@
 [Service]
-ExecStartPre=-@PYTHON@ -B @RENDERGUARD@
+ExecStartPre=-@RENDERGUARD@

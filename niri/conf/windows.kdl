@@ -1,27 +1,29 @@
-// Selandia Niri · General Application & Privacy Window Rules
+// Selandia Nyx · Native Studio, Application & Privacy Window Rules
 window-rule {
     geometry-corner-radius 12
     clip-to-geometry true
     draw-border-with-background false
 }
 
-// 控制中心保持普通浮动窗口，确保文件/字体选择器与弹窗始终在最上方。
+// 6-Domain Spatial Studio (selandia-studio) — standard floating toplevel so native GTK4 file/font dialogs stack cleanly
 window-rule {
-    match app-id=r#"^org\.selandia\.Glass$"# title="^Selandia · control$"
+    match app-id=r#"^(com\.selandianyx\.Studio|org\.selandia\.Studio)$"#
     open-floating true
-    default-column-width {}
-    default-window-height {}
-    geometry-corner-radius 10
+    default-column-width { fixed 1120; }
+    default-window-height { fixed 760; }
+    geometry-corner-radius 12
     border { off; }
     focus-ring { off; }
+    shadow { on; softness 26; spread 1; offset x=0 y=10; color "#0000006b"; }
     background-effect {
         blur true
         xray true
         saturation 1.18
+        noise 0.015
     }
 }
 
-// 专用终端启用原生毛玻璃，不影响普通应用的不透明度。
+// Terminal emulators & maintenance consoles with native compositor xray frosted glass
 window-rule {
     match app-id=r#"^(Alacritty|alacritty|selandia-terminal|selandia-settings|selandia-monitor)$"#
     background-effect {
@@ -32,22 +34,22 @@ window-rule {
     }
 }
 
-// 保留仍使用的系统配置工具浮动规则（已移除由原生控制中心替代的旧第三方托盘工具）。
+// Floating standalone hardware/IME utilities
 window-rule {
-    match app-id=r#"^(org\.fcitx\.fcitx5-config-qt|org\.gnome\.DiskUtility|com\.github\.wwmm\.easyeffects|org\.kde\.systemsettings)$"#
+    match app-id=r#"^(org\.fcitx\.fcitx5-config-qt|org\.gnome\.DiskUtility|com\.github\.wwmm\.easyeffects)$"#
     open-floating true
     default-column-width { fixed 920; }
     default-window-height { fixed 660; }
 }
 
-// 浏览器画中画悬浮至右下角。
+// Browser Picture-in-Picture pinned floating at bottom-right
 window-rule {
     match app-id=r#"(?i)^(firefox|org\.mozilla\.firefox|firefox-.*|zen(-browser)?|google-chrome.*|chromium.*|brave-browser|vivaldi.*|microsoft-edge.*)$"# title=r#"(?i)(picture[- ]in[- ]picture|画中画)"#
     open-floating true
     default-floating-position x=24 y=24 relative-to="bottom-right"
 }
 
-// 密码管理器与密钥库在录屏、截图及屏幕共享时自动隐私遮蔽。
+// Password managers & keyrings blocked out from all screen captures & screencasts
 window-rule {
     match app-id=r#"(?i)^(org\.keepassxc\.keepassxc|keepassxc|org\.gnome\.world\.secrets|org\.gnome\.seahorse\.application|1password|bitwarden|com\.bitwarden\.desktop|proton-pass|me\.proton\.pass)$"#
     block-out-from "screen-capture"

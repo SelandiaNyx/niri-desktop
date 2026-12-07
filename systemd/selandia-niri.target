@@ -1,11 +1,6 @@
 [Unit]
-Description=Selandia's Niri desktop
+Description=Selandia Nyx Spatial Desktop (Niri)
 Requisite=niri.service graphical-session.target
 After=niri.service graphical-session.target
 PartOf=niri.service graphical-session.target
-Wants=selandia-niri@waybar.service swaync.service
-Wants=selandia-niri@wallpaper.service selandia-niri@idle.service
-Wants=selandia-niri@sleep-lock.service
-Wants=selandia-niri@clipboard-text.service selandia-niri@clipboard-image.service
-Wants=selandia-niri@polkit.service
-# Fcitx5 由 Niri 的 XDG autostart 启动；SwayNC 通过 swaync.service.d/10-selandia.conf 统一由 D-Bus/systemd 托管。
+Wants=selandia-shell.service

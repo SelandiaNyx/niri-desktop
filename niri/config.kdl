@@ -1,30 +1,30 @@
-// Selandia Niri · Niri >= 26.04 Modular Entry Manifest
-// Niri 优先采用首个匹配的 output 规则，故 conf/display-settings.kdl 必须位于首位。
+// Selandia Nyx Spatial Desktop · Niri >= 26.04 Modular Entry Manifest
+// Niri adopts the first matching output rule, so conf/display-settings.kdl MUST stay first.
 include optional=true "conf/display-settings.kdl"
 
-// 1. 会话环境与启动项
+// 1. Session environment & zero-Python startup hook
 include "conf/00-environment.kdl"
 include "conf/01-startup.kdl"
 
-// 2. 输入设备与显示器回退默认
+// 2. Input devices & personal fallback monitor configuration
 include "conf/input.kdl"
 include optional=true "monitor.kdl"
 
-// 3. 视觉外观（模块化：layout + animations + layer-rules）
+// 3. Spatial appearance (layout + spring animations + native layer-shell rules)
 include "conf/appearance.kdl"
 
-// 4. 工作区与分类窗口规则，随后载入动态生成主题（确保主题可正确覆写窗口与图层规则）
+// 4. Workspaces, native Studio/app window rules, selandia-design theme, and Arc B580 game VRR rules
 include "conf/workspaces.kdl"
 include "conf/windows.kdl"
 include optional=true "theme/theme.kdl"
 include "conf/window-rules-games.kdl"
 
-// 5. 分模块快捷键（apps + windows + workspaces + media-system）
+// 5. Modular keybindings routed via <0.5ms selandia-ctl IPC
 include "conf/binds.kdl"
 
-// 6. 本机渲染守护与个人覆盖
+// 6. Machine-local GPU render-drm-device guard & personal overrides
 include optional=true "conf/local.kdl"
 
-// 7. 控制中心托管的桌面与语言覆盖（必须位于配置末尾）
+// 7. Studio-managed desktop & locale overrides (evaluated last)
 include optional=true "conf/desktop-settings.kdl"
 include optional=true "conf/language.kdl"
