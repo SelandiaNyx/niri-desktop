@@ -20,7 +20,7 @@ recent-windows {
     }
 }
 window-rule {
-    match app-id=r#"^org\.selandia\.Studio$"#
+    match app-id=r#"^(com\.selandianyx\.Studio|org\.selandia\.Studio)$"#
     geometry-corner-radius 12
     shadow { on; softness 26; spread 1; offset x=0 y=10; color "#0000006b"; }
 }
