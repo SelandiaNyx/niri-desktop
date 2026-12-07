@@ -309,3 +309,31 @@ pub fn clear_listbox_rows(listbox: &gtk4::ListBox) {
         listbox.remove(&child);
     }
 }
+
+/// Resolve a crisp symbolic notification bell icon present in the active icon theme
+/// (preferring `notifications-symbolic` for `breeze-dark`/`breeze`, falling back to
+/// `preferences-system-notifications-symbolic` if absent).
+pub fn notification_bell_icon_name(dnd_enabled: bool) -> &'static str {
+    let candidates: &[&str] = if dnd_enabled {
+        &[
+            "notifications-disabled-symbolic",
+            "notification-disabled-symbolic",
+        ]
+    } else {
+        &[
+            "notifications-symbolic",
+            "notification-inactive-symbolic",
+            "preferences-desktop-notification-symbolic",
+            "preferences-system-notifications-symbolic",
+        ]
+    };
+    if let Some(display) = gdk4::Display::default() {
+        let theme = gtk4::IconTheme::for_display(&display);
+        for &name in candidates {
+            if theme.has_icon(name) {
+                return name;
+            }
+        }
+    }
+    candidates[0]
+}

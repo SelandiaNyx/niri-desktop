@@ -14,7 +14,7 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use selandia_design::{Rgb, tr};
 use selandia_ipc::{OsdPayload, UiLocale};
 
-use crate::surfaces::init_layer_window;
+use crate::surfaces::{init_layer_window, notification_bell_icon_name};
 use crate::wayland_bridge::{apply_empty_input_region, install_click_through_guard};
 
 const OSD_TIMEOUT_MS: u64 = 1400;
@@ -253,11 +253,8 @@ impl MicroOsdSurface {
                 });
             }
             OsdPayload::DoNotDisturb { enabled } => {
-                self.icon_image.set_icon_name(Some(if *enabled {
-                    "notifications-disabled-symbolic"
-                } else {
-                    "preferences-system-notifications-symbolic"
-                }));
+                self.icon_image
+                    .set_icon_name(Some(notification_bell_icon_name(*enabled)));
                 self.title_label
                     .set_text(tr(loc, "勿扰模式", "Do Not Disturb"));
                 self.level_bar.set_visible(false);

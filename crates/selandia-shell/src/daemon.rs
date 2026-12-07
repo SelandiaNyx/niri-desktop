@@ -327,6 +327,19 @@ impl ShellCoordinator {
         self.open_interactive.contains("selandia-polkit") && self.polkit.is_open()
     }
 
+    fn is_surface_key_open(&self, key: &str) -> bool {
+        match key {
+            "selandia-rail" => self.is_rail_open(),
+            "selandia-deck" => self.is_quick_deck_open(),
+            "selandia-omniray" => self.is_omniray_open(),
+            "selandia-notifications" => self.is_notif_drawer_open(),
+            "selandia-ai" => self.is_ai_drawer_open(),
+            "selandia-power" => self.is_power_open(),
+            "selandia-polkit" => self.is_polkit_open(),
+            _ => false,
+        }
+    }
+
     fn present_layer_surface(
         &mut self,
         key: &'static str,
@@ -343,17 +356,26 @@ impl ShellCoordinator {
         win.set_opacity(1.0);
         win.set_can_target(true);
         if gtk4_layer_shell::is_supported() {
+            // Re-apply keyboard interactivity even when still mapped inside the 48ms window.
             win.set_keyboard_mode(kb_mode);
         }
-        win.set_visible(true);
+        if !win.is_visible() {
+            win.set_visible(true);
+        }
         if kb_mode == KeyboardMode::Exclusive {
             win.present();
         }
+        win.queue_draw();
     }
 
-    /// Immediately release Wayland keyboard grab (`KeyboardMode::None`) and hide `win`
-    /// so reopening during rapid toggles or handing focus back to Niri windows is instant.
-    fn retire_layer_surface(&mut self, key: &'static str, win: &gtk4::ApplicationWindow) {
+    /// Release Wayland keyboard grab (`KeyboardMode::None`), input targeting, and visibility
+    /// opacity in 0ms while deferring `wl_surface` unmap by `48ms` (`schedule_deferred_unmap`)
+    /// so rapid toggles never destroy a swapchain mid-frame (`GDK_FRAME_PREPARING`).
+    fn prepare_retire_layer_surface(
+        &mut self,
+        key: &'static str,
+        win: &gtk4::ApplicationWindow,
+    ) -> u64 {
         let next_seq = self
             .surface_unmap_seq
             .get(key)
@@ -364,9 +386,36 @@ impl ShellCoordinator {
         if gtk4_layer_shell::is_supported() {
             win.set_keyboard_mode(KeyboardMode::None);
         }
-        win.set_visible(false);
-        win.set_opacity(1.0);
-        win.set_can_target(true);
+        win.set_can_target(false);
+        win.set_opacity(0.0);
+        next_seq
+    }
+
+    fn schedule_deferred_unmap(
+        rc_self: &Rc<RefCell<Self>>,
+        key: &'static str,
+        seq: u64,
+        win: gtk4::ApplicationWindow,
+    ) {
+        let weak = Rc::downgrade(rc_self);
+        glib::timeout_add_local_once(Duration::from_millis(48), move || {
+            let Some(strong) = weak.upgrade() else {
+                return;
+            };
+            let should_unmap = {
+                let guard = strong.borrow();
+                !guard.is_surface_key_open(key)
+                    && guard.surface_unmap_seq.get(key).copied() == Some(seq)
+            };
+            if should_unmap {
+                if gtk4_layer_shell::is_supported() {
+                    win.set_keyboard_mode(KeyboardMode::None);
+                }
+                win.set_visible(false);
+                win.set_opacity(1.0);
+                win.set_can_target(true);
+            }
+        });
     }
 
     fn sync_compositor_blur_all(&mut self) {
@@ -618,6 +667,8 @@ impl ShellCoordinator {
             this.open_interactive.remove(&ns);
         }
 
+        let mut pending_unmap: Option<(&'static str, u64, gtk4::ApplicationWindow)> = None;
+
         match surface {
             ShellSurface::Launcher => {
                 let win = this.omniray.window.clone();
@@ -627,7 +678,8 @@ impl ShellCoordinator {
                     this.present_layer_surface("selandia-omniray", &win, KeyboardMode::Exclusive);
                     this.omniray.grab_initial_focus();
                 } else {
-                    this.retire_layer_surface("selandia-omniray", &win);
+                    let seq = this.prepare_retire_layer_surface("selandia-omniray", &win);
+                    pending_unmap = Some(("selandia-omniray", seq, win));
                 }
             }
             ShellSurface::Clipboard => {
@@ -639,7 +691,8 @@ impl ShellCoordinator {
                     this.present_layer_surface("selandia-omniray", &win, KeyboardMode::Exclusive);
                     this.omniray.grab_initial_focus();
                 } else {
-                    this.retire_layer_surface("selandia-omniray", &win);
+                    let seq = this.prepare_retire_layer_surface("selandia-omniray", &win);
+                    pending_unmap = Some(("selandia-omniray", seq, win));
                 }
             }
             ShellSurface::QuickDeck => {
@@ -659,7 +712,8 @@ impl ShellCoordinator {
                     this.quick_deck.grab_initial_focus();
                 } else {
                     this.quick_deck.collapse_expanders();
-                    this.retire_layer_surface("selandia-deck", &win);
+                    let seq = this.prepare_retire_layer_surface("selandia-deck", &win);
+                    pending_unmap = Some(("selandia-deck", seq, win));
                 }
             }
             ShellSurface::AiDrawer => {
@@ -669,7 +723,8 @@ impl ShellCoordinator {
                     this.present_layer_surface("selandia-ai", &win, KeyboardMode::Exclusive);
                     this.ai_drawer.grab_initial_focus();
                 } else {
-                    this.retire_layer_surface("selandia-ai", &win);
+                    let seq = this.prepare_retire_layer_surface("selandia-ai", &win);
+                    pending_unmap = Some(("selandia-ai", seq, win));
                 }
             }
             ShellSurface::Notifications => {
@@ -695,7 +750,8 @@ impl ShellCoordinator {
                     );
                     this.notif_drawer.grab_initial_focus();
                 } else {
-                    this.retire_layer_surface("selandia-notifications", &win);
+                    let seq = this.prepare_retire_layer_surface("selandia-notifications", &win);
+                    pending_unmap = Some(("selandia-notifications", seq, win));
                 }
             }
             ShellSurface::PowerMenu => {
@@ -705,7 +761,8 @@ impl ShellCoordinator {
                     this.present_layer_surface("selandia-power", &win, KeyboardMode::Exclusive);
                     this.power.grab_initial_focus();
                 } else {
-                    this.retire_layer_surface("selandia-power", &win);
+                    let seq = this.prepare_retire_layer_surface("selandia-power", &win);
+                    pending_unmap = Some(("selandia-power", seq, win));
                 }
             }
             ShellSurface::Studio(_) | ShellSurface::Osd(_) => {}
@@ -721,6 +778,9 @@ impl ShellCoordinator {
         let need_deck_timer = this.is_quick_deck_open();
         drop(this);
 
+        if let Some((key, seq, win)) = pending_unmap {
+            Self::schedule_deferred_unmap(rc_self, key, seq, win);
+        }
         Self::sync_deck_telemetry_timer(rc_self, need_deck_timer);
         target_open
     }
@@ -824,7 +884,9 @@ impl ShellCoordinator {
         let locale_changed = target_locale != self.model.snapshot.locale;
 
         // Also reload notification rules whenever Studio triggers a settings reload
-        self.model.reload_notification_rules();
+        if !self.model.ephemeral {
+            self.model.reload_notification_rules();
+        }
 
         if !theme_changed && !edge_changed && !locale_changed {
             let _ = self.event_tx.send(DaemonEvent::ThemeReloaded {
@@ -1016,7 +1078,7 @@ impl ShellCoordinator {
         show_toast: bool,
     ) {
         // Refresh rules periodically or when non-burst so Studio rule edits apply live
-        if assigned_ext_id == 1 || assigned_ext_id.is_multiple_of(16) {
+        if !self.model.ephemeral && (assigned_ext_id == 1 || assigned_ext_id.is_multiple_of(16)) {
             self.model.reload_notification_rules();
         }
 
@@ -1234,16 +1296,21 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             let next = !guard.model.snapshot.rail_visible;
             guard.model.snapshot.rail_visible = next;
             let win = guard.rail.window.clone();
-            if next {
+            let pending_seq = if next {
                 guard.present_layer_surface("selandia-rail", &win, KeyboardMode::None);
+                None
             } else {
-                guard.retire_layer_surface("selandia-rail", &win);
-            }
+                Some(guard.prepare_retire_layer_surface("selandia-rail", &win))
+            };
             guard.sync_compositor_blur_all();
             let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
                 surface: "selandia-rail".to_string(),
                 visible: next,
             });
+            drop(guard);
+            if let Some(seq) = pending_seq {
+                ShellCoordinator::schedule_deferred_unmap(rc_coord, "selandia-rail", seq, win);
+            }
         }
         UiEvent::SetDockEdge(edge) => {
             let _ = rc_coord
@@ -3004,7 +3071,7 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
         }
     }
 
-    glib::timeout_future(Duration::from_millis(20)).await;
+    glib::timeout_future(Duration::from_millis(48)).await;
 }
 
 /// Run deterministic `--self-test` verifying GTK4 linkage, all 36 Dark/Light CSS stylesheets,

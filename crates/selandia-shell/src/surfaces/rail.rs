@@ -27,7 +27,7 @@ use crate::state::{
     OmniMode, ShellModel, UiEvent, local_clock_parts, month_en_short, resolve_brand_svg_path,
     weekday_short,
 };
-use crate::surfaces::{clear_box_children, init_layer_window};
+use crate::surfaces::{clear_box_children, init_layer_window, notification_bell_icon_name};
 
 pub struct NyxRailSurface {
     pub window: gtk4::ApplicationWindow,
@@ -422,7 +422,7 @@ impl NyxRailSurface {
         let notif_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         notif_box.set_halign(gtk4::Align::Center);
         notif_box.set_valign(gtk4::Align::Center);
-        let notif_icon = gtk4::Image::from_icon_name("preferences-system-notifications-symbolic");
+        let notif_icon = gtk4::Image::from_icon_name(notification_bell_icon_name(false));
         notif_icon.set_pixel_size(15);
         let notif_badge_label = gtk4::Label::new(Some("0"));
         notif_badge_label.add_css_class("nyx-badge-unread");
@@ -694,13 +694,8 @@ impl NyxRailSurface {
 
     /// Fast `O(1)` update of the notification unread counter & DND icon during high-rate D-Bus bursts.
     pub fn sync_notification_badge(&self, unread: u32, dnd_enabled: bool) {
-        if dnd_enabled {
-            self.notif_icon
-                .set_icon_name(Some("notifications-disabled-symbolic"));
-        } else {
-            self.notif_icon
-                .set_icon_name(Some("preferences-system-notifications-symbolic"));
-        }
+        self.notif_icon
+            .set_icon_name(Some(notification_bell_icon_name(dnd_enabled)));
         if unread > 0 {
             let txt = if unread > 99 {
                 "99+".to_string()
