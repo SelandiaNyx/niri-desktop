@@ -1,24 +1,40 @@
-//! System FFI, IPC, D-Bus, hardware telemetry, and persistence foundation for Selandia Nyx:
+//! System FFI, IPC, D-Bus, hardware telemetry, persistence, and desktop backend foundation for Selandia Nyx:
 //! - `niri`: Async Niri `26.04` `$NIRI_SOCKET` client, auto-reconnecting `EventStream`, and validated KDL config/keybind/snapshot manager.
-//! - `hardware`: Zero-spawn Linux `/proc` + `/sys` + `statvfs` + Intel Arc B580 `xe` `DRM_IOCTL_XE_DEVICE_QUERY` & `fdinfo` engine telemetry.
-//! - `audio`: PipeWire/PulseAudio (`libpulse` + zero-polling `pactl subscribe` & JSON) sink/source/per-app stream mixer & quantum controller.
-//! - `brightness`: `/sys/class/backlight` + direct `libddcutil.so.5` (`VCP 0x10`) `<1ms` cached & coalesced brightness engine.
+//! - `hardware`: Linux `/proc` + `/sys` + `statvfs` + Intel Arc B580 `xe` `DRM_IOCTL_XE_DEVICE_QUERY` & `fdinfo` engine telemetry.
+//! - `audio`: PipeWire/PulseAudio (`libpulse` + event-driven `pactl subscribe` & JSON) sink/source/per-app stream mixer & quantum controller.
+//! - `brightness`: `/sys/class/backlight` + direct `libddcutil.so.5` (`VCP 0x10`) cached & coalesced brightness engine.
 //! - `dbus_services`: Pure `zbus 6.6` async clients & agents for `NetworkManager`, `BlueZ`, `PowerProfiles`/`PerfOrchestrator`, `MPRIS`, `Logind`, and `PolkitAgent`.
-//! - `apps_and_store`: Fast XDG `.desktop` scanner with SQLite frecency & bilingual fuzzy ranking, pure-Rust Omni-Ray calculator/unit/color evaluator, and safe user state migrator.
-//! - `pam`: Direct safe/raw FFI bindings to Linux-PAM 1.7.3 (`libpam.so`).
-//! - `db`: SQLite 3.54 WAL persistence (`clipboard_entries` with SHA-256 dedup & max-500 ring prune, `notifications`, `app_frecency`).
-//! - `telemetry`: Zero-subprocess `/proc/self` RSS/FD monitoring and `zbus` 6.6 D-Bus names.
+//! - `sni_tray`: Native `StatusNotifierWatcher` (`org.kde.*` & `org.freedesktop.*`), `StatusNotifierHost`, `SniItemClient` (`ARGB32` -> `RGBA8`/`BGRA8`), and recursive `com.canonical.dbusmenu` engine.
+//! - `wallpaper_engine`: Lossless `wallpaper.json` state, Steam Workshop `431960` (`Wallpaper Engine`) + local scanner, `mpvpaper`/`linux-wallpaperengine` controller, fullscreen/gaming `SIGSTOP`/`SIGCONT` auto-pauser, PipeWire smart muter, and playlist scheduler.
+//! - `ai`: Native async AI assistant (`ai-workspace.json` migrator, SQLite WAL multi-turn session store, SSRF guard, and `curl` SSE/NDJSON token streamer with cancellation handle).
+//! - `capture`: Screenshot (`NiriAction` + `grim`/`slurp` + `satty`), Arc B580 VA-API hardware screen recorder (`gpu-screen-recorder`), offline Tesseract OCR (`chi_sim+eng` / `eng`), and 24-item color swatch ring buffer.
+//! - `system_ops`: Input/Desktop KDL configurator, `xdg-mime`, SwayNC-compatible `NotificationRuleEngine`, `/proc` task & GPU routing inspector, systemd/journalctl/UDisks2/pacman/container/security probes, categorized config editor with unified diff & undo, 7-Layer Health Audit, and transactional Factory Defaults.
+//! - `apps_and_store`: Fast XDG `.desktop` scanner with SQLite frecency & fuzzy ranking, Omni-Ray calculator/unit/color evaluator, and user state loader.
+//! - `pam`: Direct FFI bindings to Linux-PAM 1.7.3 (`libpam.so`).
+//! - `db`: SQLite 3.54 WAL persistence (`clipboard_entries`, `notifications`, `app_frecency`, `ai_conversations`, `ai_messages`, `color_swatches`, `notification_rules`).
+//! - `telemetry`: `/proc/self` RSS/FD monitoring and `zbus` 6.6 D-Bus names.
 
+pub mod ai;
 pub mod apps_and_store;
 pub mod audio;
 pub mod brightness;
+pub mod capture;
 pub mod db;
 pub mod dbus_services;
 pub mod hardware;
 pub mod niri;
 pub mod pam;
+pub mod sni_tray;
+pub mod system_ops;
 pub mod telemetry;
+pub mod wallpaper_engine;
 
+pub use ai::{
+    AiCancelHandle, AiChatMessage, AiConnectionSettings, AiError, AiProfile, AiProviderPreset,
+    AiSessionManager, AiStreamEvent, AiWorkspaceConfig, LegacyAiConversation, ParsedStreamChunk,
+    built_in_ai_profiles, load_and_migrate_ai_workspace, parse_sse_or_ndjson_line,
+    redact_ai_secrets, stream_chat_completion, validate_and_classify_endpoint,
+};
 pub use apps_and_store::{
     AppsStoreError, ColorSwatchInfo, DesktopAppEntry, GpuLaunchMode, OmniEvalResult,
     ScoredDesktopApp, UserDesktopState, eval_omni_expression, launch_desktop_app,
@@ -32,8 +48,19 @@ pub use brightness::{
     BrightnessBackend, BrightnessController, BrightnessError, ddcutil_library_version,
     detect_brightness_backend,
 };
+pub use capture::{
+    CaptureError, OcrOutcome, PickedColorSwatch, RecordCodec, RecordFps, RecordTarget,
+    RegionScreenshotOutcome, ScreenRecorderConfig, ScreenRecorderController, ScreenRecorderStatus,
+    ScreenRecordingResult, ScreenshotTarget, build_gpu_screen_recorder_args,
+    capture_region_screenshot, default_color_swatches_json_path, default_recordings_dir,
+    default_screenshots_dir, list_installed_tesseract_langs, list_picked_color_swatches,
+    load_swatches_json, open_image_in_satty, parse_tesseract_list_langs,
+    pick_screen_color_and_store, record_picked_color_swatch, resolve_ocr_language_spec,
+    run_png_bytes_ocr, run_screen_ocr, select_region_slurp, trigger_niri_screenshot,
+};
 pub use db::{
-    AppFrecency, ClipboardRow, MAX_CLIPBOARD_ENTRIES, NewNotification, NotificationRow, StateStore,
+    AiConversationRow, AiMessageRow, AppFrecency, ClipboardRow, ColorSwatchRow,
+    MAX_CLIPBOARD_ENTRIES, MAX_COLOR_SWATCHES, NewNotification, NotificationRow, StateStore,
     StoreError, default_state_db_path, sha256_bytes, sha256_hex, sniff_image_dimensions,
     state_root_dir,
 };
@@ -64,4 +91,45 @@ pub use pam::{
     current_username, resolve_pam_service, strerror as pam_strerror, verify_user_password,
     verify_user_password_async,
 };
+pub use sni_tray::{
+    DBUSMENU_INTERFACE, DBUSMENU_LAYOUT_PROPERTIES, DbusMenuClient,
+    SNI_DEFAULT_ITEM_OBJECT_PATH, SNI_ITEM_FDO_INTERFACE, SNI_ITEM_KDE_INTERFACE,
+    SNI_WATCHER_FDO_BUS_NAME, SNI_WATCHER_KDE_BUS_NAME, SNI_WATCHER_OBJECT_PATH, SniError,
+    SniIconPixmap, SniItemCategory, SniItemClient, SniItemSnapshot, SniItemStatus,
+    SniScrollOrientation, SniServiceAddress, SniToolTip, SniWatcherEvent,
+    StatusNotifierWatcherHandle, TrayMenuNode, TrayMenuToggleType,
+    argb32_be_to_cairo_bgra8_premultiplied, argb32_be_to_rgba8_straight,
+    parse_dbusmenu_layout_owned, parse_dbusmenu_layout_variant, parse_dbusmenu_structure,
+    parse_sni_service_registration, select_best_sni_pixmap, split_registered_sni_id,
+    strip_dbusmenu_mnemonic,
+};
+pub use system_ops::{
+    AppearanceConfigFile, ArchPackageReport, AuditSeverity, ConfigBackupMeta, ConfigCatalogEntry,
+    ConfigCategory, ConfigFilesManager, ConfigSyntaxKind, ContainerVirtReport, DefaultAppRole,
+    DesktopSettingsKdl, FactoryResetOutcome, GamingSchedulerStatus, HealthAuditItem,
+    InputSettingsKdl, JournalLogEntry, JournalLogFilter, LanguageConfigFile,
+    NotificationEvalInput, NotificationRule, NotificationRuleAction, NotificationRuleDecision,
+    NotificationRuleEngine, OptionalToolInfo, ProcessEntry, ProcessSampler, RemoteSecurityReport,
+    RemovableDriveInfo, SafeCacheTarget, StorageOverview, SystemHealthAuditReport, SystemOpsError,
+    SystemdServiceInfo, SystemdUnitAction, UserCacheInspection, build_terminal_install_command,
+    clean_specific_cache_dir, clean_user_cache, control_systemd_user_unit, detect_optional_tools,
+    generate_unified_diff, inspect_user_caches, list_systemd_services, load_gpu_app_routing_prefs,
+    parse_journalctl_json_lines, parse_ufw_conf_enabled, probe_arch_packages,
+    probe_containers_and_virt, probe_remote_and_security, probe_scx_and_gamemode,
+    probe_storage_overview, query_default_apps, query_journalctl_logs,
+    restore_factory_defaults_transactional, run_seven_layer_health_audit, set_default_app,
+    set_gpu_app_routing_pref, systemctl_is_active, terminate_user_process,
+    udisks2_mount_removable, udisks2_unmount_removable,
+};
 pub use telemetry::{ProcessHealth, dbus_names, parse_well_known_bus_name};
+pub use wallpaper_engine::{
+    AspectCategory, PlaylistInterval, PlaylistOrder, STEAM_WORKSHOP_WALLPAPER_ENGINE_APP_ID,
+    WallpaperAudioConfig, WallpaperBackendController, WallpaperBackendsInstalled,
+    WallpaperDisplayPrefs, WallpaperEnginePrefs, WallpaperError, WallpaperItem, WallpaperKind,
+    WallpaperLibraryFilter, WallpaperLibrarySnapshot, WallpaperPauseState, WallpaperPlaylistConfig,
+    WallpaperPlaylistEntry, WallpaperRatingFilter, WallpaperRenderAction, WallpaperResolution,
+    WallpaperSelectionEntry, WallpaperSource, WallpaperStateFile, compute_output_occlusion,
+    discover_steam_libraries, filter_wallpaper_items, is_wallpaper_sink_input,
+    parse_vdf_library_paths, parse_workshop_project_dir, scan_wallpaper_library,
+    scan_wallpaper_roots_isolated, should_auto_mute_wallpaper,
+};
