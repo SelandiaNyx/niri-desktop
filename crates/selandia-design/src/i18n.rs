@@ -379,6 +379,64 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "Omni-Ray",
     "Arch",
     "Linux",
+    // Additional Linux/Arch Kernel, Driver, Codec, Package & Portal Proper Nouns
+    "UUID",
+    "TRIM",
+    "PSR",
+    "iHD",
+    "i915",
+    "amdgpu",
+    "nouveau",
+    "XDG",
+    "Portal",
+    "xdg-desktop-portal",
+    "xdg-desktop-portal-gtk",
+    "xdg-desktop-portal-gnome",
+    "xdg-mime",
+    "SwayNC",
+    "sched_ext",
+    "scx_lavd",
+    "scx_bpfland",
+    "scx_rusty",
+    "libpulse",
+    "libddcutil",
+    "libpam",
+    "xkbcommon",
+    "linux-wallpaperengine",
+    "gpu-screen-recorder",
+    "intel-media-driver",
+    "checkupdates",
+    "yay",
+    "wl-copy",
+    "wl-paste",
+    "Kvantum",
+    "Breeze",
+    "Dolphin",
+    "H264",
+    "H.264",
+    "HEVC",
+    "H.265",
+    "AV1",
+    "Opus",
+    "FLAC",
+    "PCM",
+    "PWM",
+    "ACPI",
+    "UEFI",
+    "BIOS",
+    "TPM",
+    "LUKS",
+    "NTP",
+    "RTC",
+    "PID",
+    "UID",
+    "GID",
+    "FD",
+    "IPC",
+    "RPC",
+    "CLI",
+    "TUI",
+    "GUI",
     // Keyboard Keycap Proper Names (excluding directional words like Left/Right!)
     "Mod",
     "Super",
@@ -490,6 +548,70 @@ fn is_keychord_token(token: &str) -> bool {
         )
 }
 
+fn matches_allowed_proper_noun(candidate: &str) -> bool {
+    ALLOWED_ZH_LATIN_PROPER_NOUNS
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(candidate))
+}
+
+fn is_technical_filename_or_sysctl(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+
+    // Kernel sysctl keys (e.g. `vm.swappiness`, `kernel.yama.ptrace_scope`, `fs.inotify.max_user_watches`).
+    for prefix in ["vm.", "kernel.", "fs.", "net.", "xe."] {
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        {
+            return true;
+        }
+    }
+
+    // Technical config, systemd unit, shared library, and data filenames (e.g. `config.kdl`, `libpam.so.0`).
+    const ALLOWED_FILE_EXTS: &[&str] = &[
+        ".kdl",
+        ".json",
+        ".toml",
+        ".yaml",
+        ".yml",
+        ".conf",
+        ".css",
+        ".ini",
+        ".theme",
+        ".fish",
+        ".service",
+        ".target",
+        ".timer",
+        ".socket",
+        ".desktop",
+        ".so",
+        ".traineddata",
+        ".db",
+        ".sqlite",
+    ];
+    for ext in ALLOWED_FILE_EXTS {
+        if let Some(stem) = lower.strip_suffix(ext)
+            && !stem.is_empty()
+            && stem
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@'))
+        {
+            return true;
+        }
+    }
+    if let Some((stem, ver)) = lower.split_once(".so.")
+        && !stem.is_empty()
+        && !ver.is_empty()
+        && ver.chars().all(|c| c.is_ascii_digit() || c == '.')
+    {
+        return true;
+    }
+
+    false
+}
+
 fn is_allowed_zh_latin_token(raw_token: &str) -> bool {
     let trimmed = raw_token.trim_matches(|c: char| {
         matches!(
@@ -513,17 +635,20 @@ fn is_allowed_zh_latin_token(raw_token: &str) -> bool {
     if trimmed.starts_with('/') || trimmed.starts_with("~/") {
         return true;
     }
-    if is_keychord_token(trimmed) || is_numeric_unit_or_version(trimmed) {
+    if is_keychord_token(trimmed)
+        || is_numeric_unit_or_version(trimmed)
+        || is_technical_filename_or_sysctl(trimmed)
+    {
         return true;
     }
-    if ALLOWED_ZH_LATIN_PROPER_NOUNS.contains(&trimmed) {
+    if matches_allowed_proper_noun(trimmed) {
         return true;
     }
     // Slash-joined proper nouns such as `GTK3/GTK4`, `VA-API/Vulkan`, `SSH/Tailscale`.
     if trimmed.contains('/')
         && trimmed
             .split('/')
-            .all(|part| !part.is_empty() && ALLOWED_ZH_LATIN_PROPER_NOUNS.contains(&part))
+            .all(|part| !part.is_empty() && matches_allowed_proper_noun(part))
     {
         return true;
     }
@@ -643,6 +768,13 @@ mod tests {
             "应用 Apps",
             "节能 Eco",
             "左侧 Left",
+            "右侧 Right",
+            "顶部 Top",
+            "底部 Bottom",
+            "系统设置 Settings",
+            "壁纸 Wallpaper",
+            "创意工坊 Workshop",
+            "D-Bus 会话总线与 XDG Desktop Portal",
             "输入密码解锁 · Type to unlock",
             "12月07日 星期一 · MON 07 DEC",
             "夜序建筑蓝图 · 01 Blueprint",
@@ -696,6 +828,12 @@ mod tests {
             "Niri 窗口合成器与 Fcitx5 输入法同步",
             "Mod+Space 启动器与剪贴板",
             "3840x2160 @ 160Hz (1.25x)",
+            "未安装 linux-wallpaperengine，已自动回退至工坊静态预览图",
+            "config.kdl 及所有子模块通过语法校验",
+            "ZRAM：已激活，vm.swappiness=60，Btrfs 异步 TRIM：已启用",
+            "Pacman 软件源配置",
+            "D-Bus 会话总线与 XDG Portal",
+            "Firewalld 与 niri/easyeffects 状态正常",
         ];
 
         for good in valid_zh {
