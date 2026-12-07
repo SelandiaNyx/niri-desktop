@@ -24,3 +24,7 @@ dist/
 
 # Parallel refactor worktrees
 .worktrees/
+
+# Rust workspace build artifacts
+/target/
+

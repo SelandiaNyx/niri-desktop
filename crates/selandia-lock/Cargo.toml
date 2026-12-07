@@ -1,0 +1,22 @@
+[package]
+name = "selandia-lock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Native ext-session-lock-v1 + libpam FFI + GTK4 Wayland session locker"
+
+[lints]
+workspace = true
+
+[dependencies]
+gtk4 = { workspace = true }
+libc = { workspace = true }
+selandia-design = { workspace = true }
+selandia-ipc = { workspace = true }
+selandia-sys = { workspace = true }
+selandia-wayland = { workspace = true }
+tokio = { workspace = true }
+wayland-client = { workspace = true }
+wayland-protocols = { workspace = true }

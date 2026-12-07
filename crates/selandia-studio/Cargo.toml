@@ -1,0 +1,20 @@
+[package]
+name = "selandia-studio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "6-Domain Spatial Studio control application built with GTK4 4.24 & Libadwaita 1.10"
+
+[lints]
+workspace = true
+
+[dependencies]
+gtk4 = { workspace = true }
+libadwaita = { workspace = true }
+selandia-design = { workspace = true }
+selandia-ipc = { workspace = true }
+selandia-sys = { workspace = true }
+tokio = { workspace = true }
+zbus = { workspace = true }
