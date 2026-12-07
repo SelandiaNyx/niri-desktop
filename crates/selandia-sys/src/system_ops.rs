@@ -3953,7 +3953,7 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
         layer_index: 4,
         layer_zh: "桌面门户与会话总线".to_string(),
         layer_en: "Portal and D-Bus".to_string(),
-        title_zh: "D-Bus 会话总线与 XDG Desktop Portal".to_string(),
+        title_zh: "D-Bus 会话总线与 XDG 桌面门户".to_string(),
         title_en: "Session D-Bus and XDG Desktop Portal".to_string(),
         severity: if dbus_ok && portal_ok {
             AuditSeverity::Ok
