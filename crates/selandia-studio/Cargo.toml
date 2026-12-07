@@ -11,10 +11,19 @@ description = "6-Domain Spatial Studio control application built with GTK4 4.24 
 workspace = true
 
 [dependencies]
+cairo-rs = { workspace = true }
+gdk4 = { workspace = true }
+gio = { workspace = true }
+glib = { workspace = true }
 gtk4 = { workspace = true }
 libadwaita = { workspace = true }
+pango = { workspace = true }
 selandia-design = { workspace = true }
 selandia-ipc = { workspace = true }
 selandia-sys = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }
 zbus = { workspace = true }
