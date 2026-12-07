@@ -3,11 +3,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use selandia_design::ColorMode;
+use selandia_ipc::UiLocale;
 use selandia_lock::{
     AuthVisualState, BackdropCache, ClockSnapshot, KeyPressAction, LockFrameParams,
     SecretPasswordBuffer, XkbKeyboardState, current_unix_username, harden_locker_process,
-    is_process_dumpable, load_visual_config, pam_ready_banner, render_into_shm_buffer,
-    render_offscreen_preview_png, resolve_pam_service, run_wayland_session_locker,
+    is_process_dumpable, load_visual_config_with_locale, pam_ready_banner, render_into_shm_buffer,
+    render_offscreen_preview_png, resolve_pam_service, run_wayland_session_locker_with_locale,
     session_lock_protocol_name,
 };
 
@@ -22,6 +23,7 @@ struct CliOptions {
     scale: Option<f64>,
     preset: Option<String>,
     mode: Option<ColorMode>,
+    locale: Option<UiLocale>,
     wallpaper: Option<PathBuf>,
     demo_state: Option<String>,
     caps_lock: bool,
@@ -78,6 +80,15 @@ fn parse_args() -> Result<CliOptions, String> {
                         .ok_or_else(|| "--preset requires a preset id".to_string())?,
                 );
             }
+            "--locale" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--locale requires <zh_CN|en_US>".to_string())?;
+                opts.locale = Some(
+                    UiLocale::try_from_code(&raw)
+                        .ok_or_else(|| format!("invalid --locale '{raw}' (expected zh_CN or en_US)"))?,
+                );
+            }
             "--wallpaper" => {
                 opts.wallpaper = Some(PathBuf::from(
                     args.next()
@@ -111,7 +122,8 @@ OPTIONS:
     --width <PX>              Preview physical pixel width (default: 3840)
     --height <PX>             Preview physical pixel height (default: 2160)
     --scale <FACTOR>          Preview fractional scale factor (default: 1.25)
-    --preset <ID>             Override design preset (e.g. nyx_architectural, editorial_monograph)
+    --preset <ID>             Override design preset (e.g. miku_blueprint, nyx_architectural)
+    --locale <zh_CN|en_US>    Override UI language (default: read language.json / appearance.json)
     --dark / --light          Override luminance polarity
     --wallpaper <PATH>        Override wallpaper image file for preview
     --state <STATE>           Preview capsule state: idle | typing | verifying | error
@@ -153,10 +165,11 @@ fn run_self_test(opts: &CliOptions) -> Result<(), String> {
         return Err("SecretPasswordBuffer clear failed".to_string());
     }
 
-    let visual = load_visual_config(
+    let visual = load_visual_config_with_locale(
         opts.preset.as_deref(),
         opts.mode,
         opts.wallpaper.as_deref(),
+        opts.locale,
     );
     let backdrop = BackdropCache::build(
         960,
@@ -167,7 +180,7 @@ fn run_self_test(opts: &CliOptions) -> Result<(), String> {
     )
     .map_err(|e| format!("BackdropCache build failed: {e}"))?;
 
-    let clock = ClockSnapshot::now();
+    let clock = ClockSnapshot::now_for_locale(visual.locale);
     let mut shm = vec![0_u8; 960 * 540 * 4];
     let params = LockFrameParams {
         theme: &visual.theme,
@@ -176,14 +189,16 @@ fn run_self_test(opts: &CliOptions) -> Result<(), String> {
         auth_state: AuthVisualState::Typing { char_count: 6 },
         caps_lock_active: true,
         scale_factor: 1.25,
+        locale: visual.locale,
     };
     render_into_shm_buffer(&mut shm, &backdrop, &params)
         .map_err(|e| format!("Cairo/Pango SHM render failed: {e}"))?;
 
     println!(
-        "selandia-lock self-test PASSED (protocol={}, pam_service={pam_service}, user={username}, preset={}, dumpable=false)",
+        "selandia-lock self-test PASSED (protocol={}, pam_service={pam_service}, user={username}, preset={}, locale={}, dumpable=false)",
         session_lock_protocol_name(),
-        visual.theme.preset_id
+        visual.theme.preset_id,
+        visual.locale.as_code()
     );
     Ok(())
 }
@@ -210,7 +225,6 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    // Security hardening FIRST before reading secrets or locking the Wayland session!
     if let Err(err) = harden_locker_process() {
         eprintln!("selandia-lock: warning: PR_SET_DUMPABLE=0 failed: {err}");
     }
@@ -225,10 +239,11 @@ fn main() -> ExitCode {
         };
     }
 
-    let visual = load_visual_config(
+    let visual = load_visual_config_with_locale(
         opts.preset.as_deref(),
         opts.mode,
         opts.wallpaper.as_deref(),
+        opts.locale,
     );
     let username = current_unix_username().unwrap_or_else(|| "user".to_string());
 
@@ -236,7 +251,7 @@ fn main() -> ExitCode {
         let width = opts.width.unwrap_or(3840);
         let height = opts.height.unwrap_or(2160);
         let scale = opts.scale.unwrap_or(1.25);
-        let clock = ClockSnapshot::now();
+        let clock = ClockSnapshot::now_for_locale(visual.locale);
 
         let auth_state = match opts
             .demo_state
@@ -265,6 +280,7 @@ fn main() -> ExitCode {
             auth_state,
             caps_lock_active: opts.caps_lock,
             scale_factor: scale,
+            locale: visual.locale,
         };
 
         return match render_offscreen_preview_png(
@@ -276,11 +292,12 @@ fn main() -> ExitCode {
         ) {
             Ok(()) => {
                 println!(
-                    "Rendered {}x{} (@{:.2}x, preset={}) lockscreen preview -> {}",
+                    "Rendered {}x{} (@{:.2}x, preset={}, locale={}) lockscreen preview -> {}",
                     width,
                     height,
                     scale,
                     visual.theme.preset_id,
+                    visual.locale.as_code(),
                     out_png.display()
                 );
                 ExitCode::SUCCESS
@@ -292,7 +309,12 @@ fn main() -> ExitCode {
         };
     }
 
-    match run_wayland_session_locker(visual.theme, visual.wallpaper_path, username) {
+    match run_wayland_session_locker_with_locale(
+        visual.theme,
+        visual.wallpaper_path,
+        username,
+        visual.locale,
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("selandia-lock: session lock failed: {err}");

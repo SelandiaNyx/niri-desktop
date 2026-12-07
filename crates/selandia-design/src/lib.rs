@@ -1,8 +1,11 @@
-//! Shared architectural design system, WCAG AAA contrast verification math, GTK 4.24 CSS generator,
-//! and atomic cross-application theme writers (`theme.kdl`, `alacritty.toml`, `gtk-3.0/4.0`, `fcitx5`).
+//! Shared architectural design system, strict single-language i18n copy validator,
+//! 18 WCAG AAA (`>= 7.0:1`) contrast-verified presets, GTK 4.24 CSS generator,
+//! and atomic 9-application cross-ecosystem theme writers (`theme.kdl`, `alacritty.toml`,
+//! `gtk-3.0/4.0`, `fcitx5`, `kdeglobals`/`qt6ct`, `btop`, `cava`, `mpv`, `fish`).
 
 pub mod contrast;
 pub mod gtk_css;
+pub mod i18n;
 pub mod presets;
 pub mod tokens;
 pub mod writers;
@@ -11,20 +14,28 @@ pub use contrast::{
     AnsiPalette, ColorParseError, Rgb, WCAG_AA_NORMAL, WCAG_AAA_NORMAL, WCAG_UI_COMPONENT,
 };
 pub use gtk_css::{GtkVersion, generate_app_gtk_css, generate_shell_gtk4_css};
+pub use i18n::{
+    CopyViolation, IntoUiLocale, UiLocale, contains_cjk, is_cjk_char, tr, tr_const, tr_str,
+    validate_single_language_copy,
+};
 pub use presets::{PRESETS, all_presets, default_preset, find_preset};
 pub use tokens::{
     ColorMode, CornerGeometry, CornerProfile, DesignPreset, ElevationTokens, EyeCareMode,
-    RawPalette, ResolvedTheme, SemanticRoles, TypographyPairing,
+    MAX_FONT_SCALE, MAX_OPACITY_OVERRIDE, MIN_FONT_SCALE, MIN_OPACITY_OVERRIDE, RawPalette,
+    ResolvedTheme, SemanticRoles, TypographyPairing,
 };
 pub use writers::{
     DesignWriteError, Fcitx5ThemeBundle, ThemeTargetPaths, render_alacritty_toml,
-    render_fcitx5_theme, render_niri_kdl, write_cross_app_themes,
+    render_btop_theme, render_cava_theme, render_fcitx5_theme, render_fish_theme,
+    render_kdeglobals, render_mpv_conf, render_mpv_osc_conf, render_niri_kdl,
+    render_qt6ct_color_scheme, render_qt6ct_conf, write_cross_app_themes,
 };
 
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeSet;
+    use std::process::Command;
     use std::rc::Rc;
 
     use super::*;
@@ -45,13 +56,74 @@ mod tests {
     }
 
     #[test]
-    fn presets_provide_distinct_structural_profiles_and_pass_wcag_aaa() {
+    fn all_18_presets_have_pure_single_language_copy_and_pass_wcag_aaa() {
+        let presets = all_presets();
+        assert_eq!(presets.len(), 18);
+
+        let expected_ids = [
+            "miku_blueprint",
+            "miku_cyber",
+            "miku_snow",
+            "miku_sakura",
+            "nyx_architectural",
+            "editorial_monograph",
+            "glacier_tactile",
+            "obsidian_hud",
+            "sakura",
+            "sora",
+            "lavender",
+            "mint",
+            "nordic_frost",
+            "catppuccin_mocha",
+            "tokyo_night",
+            "gruvbox_paper",
+            "emerald_forest",
+            "amber_forge",
+        ];
+        for id in expected_ids {
+            assert!(
+                find_preset(id).is_some_and(|p| p.id == id),
+                "missing required preset id '{id}'"
+            );
+        }
+
+        // Verify legacy aliases still resolve cleanly.
+        assert_eq!(find_preset("obsidian_chamfer").unwrap().id, "obsidian_hud");
+        assert_eq!(find_preset("sakura_atelier").unwrap().id, "sakura");
+        assert_eq!(find_preset("cyber_neon").unwrap().id, "miku_cyber");
+
         let mut profiles = BTreeSet::new();
         let mut rail_widths = BTreeSet::new();
         let mut window_radii = BTreeSet::new();
         let mut display_fonts = BTreeSet::new();
 
-        for preset in all_presets() {
+        for preset in presets {
+            // Validate 100% pure single-language labels and taglines in both ZhCn and EnUs!
+            assert_eq!(
+                validate_single_language_copy(UiLocale::ZhCn, preset.label(UiLocale::ZhCn)),
+                Ok(()),
+                "preset={} label_zh failed single-language check",
+                preset.id
+            );
+            assert_eq!(
+                validate_single_language_copy(UiLocale::EnUs, preset.label(UiLocale::EnUs)),
+                Ok(()),
+                "preset={} label_en failed single-language check",
+                preset.id
+            );
+            assert_eq!(
+                validate_single_language_copy(UiLocale::ZhCn, preset.tagline(UiLocale::ZhCn)),
+                Ok(()),
+                "preset={} tagline_zh failed single-language check",
+                preset.id
+            );
+            assert_eq!(
+                validate_single_language_copy(UiLocale::EnUs, preset.tagline(UiLocale::EnUs)),
+                Ok(()),
+                "preset={} tagline_en failed single-language check",
+                preset.id
+            );
+
             profiles.insert(format!("{:?}", preset.corner_profile));
             rail_widths.insert(preset.corner_profile.geometry().rail_width_px);
             window_radii.insert(preset.corner_profile.geometry().window_radius_px);
@@ -116,7 +188,18 @@ mod tests {
             }
         }
 
-        // Verify all 3 architectural corner profiles & distinct geometry/typography are represented.
+        // Verify resolve_with_overrides clamps opacity_override (0.65..=1.0) and font_scale (0.85..=1.35).
+        let overridden = default_preset().resolve_with_overrides(
+            ColorMode::Dark,
+            EyeCareMode::Comfort,
+            false,
+            Some(0.40),
+            Some(1.80),
+        );
+        assert!((overridden.elevation.rail_opacity - 0.65).abs() < 1e-5);
+        assert!((overridden.font_scale - 1.35).abs() < 1e-5);
+        assert!(overridden.base_size_px > default_preset().typography.base_size_px);
+
         assert_eq!(profiles.len(), 3);
         assert!(rail_widths.len() >= 3);
         assert!(window_radii.len() >= 3);
@@ -124,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn gtk4_24_css_provider_parses_all_generated_stylesheets_with_zero_errors() {
+    fn gtk4_24_css_provider_parses_all_18_presets_and_edge_tray_ai_classes_with_zero_errors() {
         for preset in all_presets() {
             for mode in [ColorMode::Dark, ColorMode::Light] {
                 let theme = preset.resolve(mode, EyeCareMode::Comfort, false);
@@ -135,10 +218,28 @@ mod tests {
                 ] {
                     assert!(css.contains(":root"));
                     if kind == "shell" {
-                        assert!(css.contains("font-feature-settings: \"tnum\" 1;"));
-                        assert!(css.contains(".nyx-rail"));
-                        assert!(css.contains(".nyx-quick-deck"));
-                        assert!(css.contains(".nyx-omniray"));
+                        for required_selector in [
+                            "font-feature-settings: \"tnum\" 1;",
+                            ".nyx-rail.edge-left",
+                            ".nyx-rail.edge-right",
+                            ".nyx-rail.edge-top",
+                            ".nyx-rail.edge-bottom",
+                            "min-height: 44px;",
+                            "min-width: 0px;",
+                            "padding: 4px 10px;",
+                            ".nyx-tray-pod",
+                            ".nyx-tray-btn",
+                            ".nyx-app-dock-btn",
+                            ".nyx-app-dock-btn.focused",
+                            ".nyx-ai-drawer",
+                            ".nyx-record-pill",
+                        ] {
+                            assert!(
+                                css.contains(required_selector),
+                                "missing '{required_selector}' in shell CSS for {}",
+                                preset.id
+                            );
+                        }
                     }
 
                     let provider = gtk4::glib::Object::new::<gtk4::CssProvider>();
@@ -157,7 +258,7 @@ mod tests {
                     let collected = errors.borrow();
                     assert!(
                         collected.is_empty(),
-                        "GTK 4.24 CssProvider reported errors in preset={} mode={:?} ({kind}): {:?}",
+                        "GTK 4.24 CssProvider reported errors/warnings in preset={} mode={:?} ({kind}): {:?}",
                         preset.id,
                         mode,
                         *collected
@@ -168,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_app_writers_atomic_roundtrip_and_format_integrity() {
+    fn cross_app_9_ecosystem_writers_atomic_roundtrip_and_non_destructive_preservation() {
         let sandbox = std::env::temp_dir().join(format!(
             "selandia-design-test-{}-{}",
             std::process::id(),
@@ -178,17 +279,26 @@ mod tests {
                 .as_nanos()
         ));
         let targets = ThemeTargetPaths::under_roots(sandbox.join("config"), sandbox.join("data"));
-        let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+
+        // Pre-seed user settings in `mpv.conf` and `btop.conf` to verify non-destructive preservation!
+        std::fs::create_dir_all(targets.mpv_conf.parent().unwrap()).unwrap();
+        std::fs::write(&targets.mpv_conf, "hwdec=vaapi\nvo=gpu-next\n").unwrap();
+        std::fs::create_dir_all(targets.btop_conf.parent().unwrap()).unwrap();
+        std::fs::write(&targets.btop_conf, "update_ms = 500\ncolor_theme = \"Default\"\n").unwrap();
+
+        let theme = find_preset("miku_blueprint")
+            .unwrap()
+            .resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
 
         let written = write_cross_app_themes(&theme, &targets, 1.25).expect("atomic write ok");
-        assert_eq!(written.len(), 13);
+        assert_eq!(written.len(), 22);
         for path in &written {
             assert!(path.is_file(), "expected written file {}", path.display());
         }
 
         let kdl = std::fs::read_to_string(&targets.niri_theme_kdl).unwrap();
         assert!(kdl.contains("focus-ring {"));
-        assert!(kdl.contains("match namespace=\"^selandia-rail$\""));
+        assert!(kdl.contains("selandia-(deck|omniray|ai|notifications"));
 
         let alacritty = std::fs::read_to_string(&targets.alacritty_toml).unwrap();
         assert!(alacritty.contains("[colors.normal]"));
@@ -196,6 +306,53 @@ mod tests {
 
         let gtk3 = std::fs::read_to_string(&targets.gtk3_css).unwrap();
         assert!(gtk3.contains("@define-color theme_bg_color"));
+
+        let kde = std::fs::read_to_string(&targets.kdeglobals).unwrap();
+        assert!(kde.contains("[Colors:Selection]"));
+        assert!(kde.contains("AccentColor="));
+
+        let qt_scheme = std::fs::read_to_string(&targets.qt6ct_colors_conf).unwrap();
+        assert!(qt_scheme.contains("[ColorScheme]"));
+        let active_line = qt_scheme
+            .lines()
+            .find(|l| l.starts_with("active_colors="))
+            .unwrap();
+        assert_eq!(active_line.split(", ").count(), 22, "Qt6 QPalette expects 22 roles");
+
+        let btop_theme = std::fs::read_to_string(&targets.btop_theme).unwrap();
+        assert!(btop_theme.contains("theme[cpu_mid]="));
+        let btop_conf = std::fs::read_to_string(&targets.btop_conf).unwrap();
+        assert!(btop_conf.contains("update_ms = 500"));
+        assert!(btop_conf.contains("color_theme = \"selandia-nyx\""));
+
+        let cava = std::fs::read_to_string(&targets.cava_theme).unwrap();
+        assert!(cava.contains("gradient_color_4 ="));
+
+        let mpv = std::fs::read_to_string(&targets.mpv_conf).unwrap();
+        assert!(mpv.contains("osd-selected-color="));
+        assert!(
+            mpv.contains("hwdec=vaapi") && mpv.contains("vo=gpu-next"),
+            "mpv writer must preserve user hardware decoding lines!"
+        );
+
+        let fish = std::fs::read_to_string(&targets.fish_theme).unwrap();
+        assert!(fish.contains("set --global fish_color_command"));
+        if Command::new("fish")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let syntax_check = Command::new("fish")
+                .arg("--no-execute")
+                .arg(&targets.fish_theme)
+                .output()
+                .unwrap();
+            assert!(
+                syntax_check.status.success(),
+                "fish --no-execute failed: {}",
+                String::from_utf8_lossy(&syntax_check.stderr)
+            );
+        }
 
         let fcitx_conf =
             std::fs::read_to_string(targets.fcitx5_theme_dir.join("theme.conf")).unwrap();

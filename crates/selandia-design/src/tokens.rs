@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::contrast::{AnsiPalette, AnsiSeed, Rgb, WCAG_AA_NORMAL, WCAG_AAA_NORMAL};
+use crate::i18n::{IntoUiLocale, UiLocale};
 
 /// Active luminance polarity.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -12,6 +13,8 @@ pub enum ColorMode {
 }
 
 impl ColorMode {
+    pub const ALL: [Self; 2] = [Self::Dark, Self::Light];
+
     pub const fn is_dark(self) -> bool {
         matches!(self, Self::Dark)
     }
@@ -20,6 +23,23 @@ impl ColorMode {
         match self {
             Self::Dark => "dark",
             Self::Light => "light",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug.trim().to_ascii_lowercase().as_str() {
+            "dark" | "night" => Some(Self::Dark),
+            "light" | "day" => Some(Self::Light),
+            _ => None,
+        }
+    }
+
+    pub fn label(self, locale: impl IntoUiLocale) -> &'static str {
+        match (self, locale.into_ui_locale()) {
+            (Self::Dark, UiLocale::ZhCn) => "深色",
+            (Self::Light, UiLocale::ZhCn) => "浅色",
+            (Self::Dark, UiLocale::EnUs) => "Dark",
+            (Self::Light, UiLocale::EnUs) => "Light",
         }
     }
 }
@@ -44,9 +64,29 @@ impl EyeCareMode {
             Self::NightWarm => "night_warm",
         }
     }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug.trim().to_ascii_lowercase().as_str() {
+            "standard" | "off" | "none" => Some(Self::Standard),
+            "comfort" | "balanced" | "soft" => Some(Self::Comfort),
+            "night_warm" | "night-warm" | "warm" | "night" => Some(Self::NightWarm),
+            _ => None,
+        }
+    }
+
+    pub fn label(self, locale: impl IntoUiLocale) -> &'static str {
+        match (self, locale.into_ui_locale()) {
+            (Self::Standard, UiLocale::ZhCn) => "标准色彩",
+            (Self::Comfort, UiLocale::ZhCn) => "柔和护眼",
+            (Self::NightWarm, UiLocale::ZhCn) => "夜间暖光",
+            (Self::Standard, UiLocale::EnUs) => "Standard",
+            (Self::Comfort, UiLocale::EnUs) => "Eye Comfort",
+            (Self::NightWarm, UiLocale::EnUs) => "Night Warm",
+        }
+    }
 }
 
-/// Distinct structural corner & border archetypes (NOT mere color swaps).
+/// Distinct structural corner & border archetypes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CornerProfile {
@@ -76,6 +116,46 @@ pub struct CornerGeometry {
 }
 
 impl CornerProfile {
+    pub const ALL: [Self; 3] = [
+        Self::ArchitecturalCrisp,
+        Self::SoftTactile,
+        Self::TechnicalChamfer,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ArchitecturalCrisp => "architectural_crisp",
+            Self::SoftTactile => "soft_tactile",
+            Self::TechnicalChamfer => "technical_chamfer",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug.trim().to_ascii_lowercase().as_str() {
+            "architectural_crisp" | "architectural-crisp" | "architectural" | "crisp" => {
+                Some(Self::ArchitecturalCrisp)
+            }
+            "soft_tactile" | "soft-tactile" | "soft" | "tactile" | "rounded" => {
+                Some(Self::SoftTactile)
+            }
+            "technical_chamfer" | "technical-chamfer" | "technical" | "chamfer" | "hud" => {
+                Some(Self::TechnicalChamfer)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn label(self, locale: impl IntoUiLocale) -> &'static str {
+        match (self, locale.into_ui_locale()) {
+            (Self::ArchitecturalCrisp, UiLocale::ZhCn) => "建筑锐角",
+            (Self::SoftTactile, UiLocale::ZhCn) => "温润触感",
+            (Self::TechnicalChamfer, UiLocale::ZhCn) => "工程切角",
+            (Self::ArchitecturalCrisp, UiLocale::EnUs) => "Architectural Crisp",
+            (Self::SoftTactile, UiLocale::EnUs) => "Soft Tactile",
+            (Self::TechnicalChamfer, UiLocale::EnUs) => "Technical Chamfer",
+        }
+    }
+
     pub const fn geometry(self) -> CornerGeometry {
         match self {
             Self::ArchitecturalCrisp => CornerGeometry {
@@ -181,6 +261,7 @@ pub struct DesignPreset {
     pub label_en: &'static str,
     pub label_zh: &'static str,
     pub tagline_en: &'static str,
+    pub tagline_zh: &'static str,
     pub corner_profile: CornerProfile,
     pub elevation: ElevationTokens,
     pub typography: TypographyPairing,
@@ -220,6 +301,10 @@ pub struct SemanticRoles {
     pub ansi: AnsiPalette,
 }
 
+fn default_font_scale() -> f32 {
+    1.0
+}
+
 /// Resolved, mathematically verified theme snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedTheme {
@@ -237,12 +322,33 @@ pub struct ResolvedTheme {
     pub mono_family: String,
     pub base_size_px: f32,
     pub mono_size_pt: f32,
+    #[serde(default = "default_font_scale")]
+    pub font_scale: f32,
+    #[serde(default)]
+    pub opacity_override: Option<f32>,
     pub tabular_numerals: bool,
     pub headline_weight: u16,
     pub body_weight: u16,
     pub overline_tracking_px: f32,
     pub reduced_motion: bool,
     pub roles: SemanticRoles,
+}
+
+impl ResolvedTheme {
+    /// Return ONLY the active locale's pure single-language preset label.
+    pub fn label(&self, locale: impl IntoUiLocale) -> &str {
+        match locale.into_ui_locale() {
+            UiLocale::ZhCn => &self.label_zh,
+            UiLocale::EnUs => &self.label_en,
+        }
+    }
+
+    /// Override the structural [`CornerProfile`] and recalculate [`CornerGeometry`].
+    pub const fn with_corner_profile(mut self, profile: CornerProfile) -> Self {
+        self.corner_profile = profile;
+        self.geometry = profile.geometry();
+        self
+    }
 }
 
 fn apply_eye_care(seed: RawPalette, mode: ColorMode, eye_care: EyeCareMode) -> RawPalette {
@@ -269,13 +375,51 @@ fn apply_eye_care(seed: RawPalette, mode: ColorMode, eye_care: EyeCareMode) -> R
     }
 }
 
+/// Minimum allowed surface opacity override (`0.65`).
+pub const MIN_OPACITY_OVERRIDE: f32 = 0.65;
+/// Maximum allowed surface opacity override (`1.00`).
+pub const MAX_OPACITY_OVERRIDE: f32 = 1.00;
+/// Minimum allowed typography scale factor (`0.85`).
+pub const MIN_FONT_SCALE: f32 = 0.85;
+/// Maximum allowed typography scale factor (`1.35`).
+pub const MAX_FONT_SCALE: f32 = 1.35;
+
 impl DesignPreset {
+    /// Return ONLY the active locale's pure single-language preset label (`label_zh` or `label_en`).
+    pub fn label(&self, locale: impl IntoUiLocale) -> &'static str {
+        match locale.into_ui_locale() {
+            UiLocale::ZhCn => self.label_zh,
+            UiLocale::EnUs => self.label_en,
+        }
+    }
+
+    /// Return ONLY the active locale's pure single-language preset tagline (`tagline_zh` or `tagline_en`).
+    pub fn tagline(&self, locale: impl IntoUiLocale) -> &'static str {
+        match locale.into_ui_locale() {
+            UiLocale::ZhCn => self.tagline_zh,
+            UiLocale::EnUs => self.tagline_en,
+        }
+    }
+
     /// Resolve this preset into a WCAG AAA contrast-verified `ResolvedTheme`.
     pub fn resolve(
         &self,
         mode: ColorMode,
         eye_care: EyeCareMode,
         reduced_motion: bool,
+    ) -> ResolvedTheme {
+        self.resolve_with_overrides(mode, eye_care, reduced_motion, None, None)
+    }
+
+    /// Resolve this preset into a WCAG AAA contrast-verified `ResolvedTheme`, applying optional
+    /// user overrides for surface translucency (`0.65..=1.0`) and font scale (`0.85..=1.35`).
+    pub fn resolve_with_overrides(
+        &self,
+        mode: ColorMode,
+        eye_care: EyeCareMode,
+        reduced_motion: bool,
+        opacity_override: Option<f32>,
+        font_scale: Option<f32>,
     ) -> ResolvedTheme {
         let raw = apply_eye_care(
             match mode {
@@ -321,14 +465,17 @@ impl DesignPreset {
         }
 
         // Accent & semantic colors are contrast-guarded on surfaces and carry AAA `on_*` ink.
-        let accent = raw.accent.enforce_contrast(high_pole, surface_card, WCAG_AA_NORMAL);
+        let accent = raw
+            .accent
+            .enforce_contrast(high_pole, surface_card, WCAG_AA_NORMAL);
         let accent_hover = accent
             .mix(high_pole, 0.16)
             .enforce_contrast(high_pole, surface_card, WCAG_AA_NORMAL);
         let on_accent = accent.ideal_on_color(if dark { Rgb::hex("#051316") } else { Rgb::WHITE });
 
         let accent_container = surface_card.mix(accent, if dark { 0.22 } else { 0.16 });
-        let on_accent_container = ink.enforce_contrast(high_pole, accent_container, WCAG_AAA_NORMAL);
+        let on_accent_container =
+            ink.enforce_contrast(high_pole, accent_container, WCAG_AAA_NORMAL);
 
         let secondary = raw
             .secondary
@@ -371,6 +518,26 @@ impl DesignPreset {
             dark_mode: dark,
         });
 
+        let mut elevation = self.elevation;
+        let sanitized_opacity = opacity_override
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE));
+        if let Some(op) = sanitized_opacity {
+            elevation.rail_opacity = op;
+            elevation.deck_opacity = (op - 0.02).clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE);
+            elevation.studio_opacity =
+                (op + 0.02).clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE);
+            elevation.osd_opacity = op;
+            elevation.terminal_opacity = op;
+        }
+
+        let sanitized_scale = font_scale
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(MIN_FONT_SCALE, MAX_FONT_SCALE))
+            .unwrap_or(1.0);
+        let base_size_px = ((self.typography.base_size_px * sanitized_scale) * 10.0).round() / 10.0;
+        let mono_size_pt = ((self.typography.mono_size_pt * sanitized_scale) * 10.0).round() / 10.0;
+
         ResolvedTheme {
             preset_id: self.id.to_string(),
             label_en: self.label_en.to_string(),
@@ -379,13 +546,15 @@ impl DesignPreset {
             eye_care,
             corner_profile: self.corner_profile,
             geometry: self.corner_profile.geometry(),
-            elevation: self.elevation,
+            elevation,
             ui_sans_family: self.typography.ui_sans_family.to_string(),
             cjk_fallback_family: self.typography.cjk_fallback_family.to_string(),
             display_family: self.typography.display_family.to_string(),
             mono_family: self.typography.mono_family.to_string(),
-            base_size_px: self.typography.base_size_px,
-            mono_size_pt: self.typography.mono_size_pt,
+            base_size_px,
+            mono_size_pt,
+            font_scale: sanitized_scale,
+            opacity_override: sanitized_opacity,
             tabular_numerals: self.typography.tabular_numerals,
             headline_weight: self.typography.headline_weight,
             body_weight: self.typography.body_weight,

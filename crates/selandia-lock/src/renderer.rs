@@ -1,5 +1,6 @@
 //! Native Cairo + Pango + GdkPixbuf 4K (`3840x2160` @ `1.25x` fractional-scale aware)
-//! Swiss/Editorial lockscreen renderer with cached atmospheric wallpaper backdrop.
+//! Swiss/Editorial lockscreen renderer with cached atmospheric wallpaper backdrop and
+//! strict single-language (`UiLocale::ZhCn` / `UiLocale::EnUs`) typography.
 
 use std::f64::consts::{PI, TAU};
 use std::fs::File;
@@ -10,7 +11,8 @@ use cairo::{Context, Format, ImageSurface, LinearGradient, Operator, RadialGradi
 use glib::translate::{FromGlibPtrFull, ToGlibPtr};
 use gtk4::gdk_pixbuf::{Colorspace, InterpType, Pixbuf};
 use pango::{Alignment, AttrFontFeatures, AttrInt, AttrList, FontDescription, Weight};
-use selandia_design::{CornerProfile, ResolvedTheme, Rgb};
+use selandia_design::{CornerProfile, ResolvedTheme, Rgb, tr};
+use selandia_ipc::UiLocale;
 use thiserror::Error;
 
 use crate::state_loader::ClockSnapshot;
@@ -68,6 +70,91 @@ pub struct LockFrameParams<'a> {
     pub auth_state: AuthVisualState,
     pub caps_lock_active: bool,
     pub scale_factor: f64,
+    pub locale: UiLocale,
+}
+
+fn status_badge_label(locale: UiLocale, auth_state: &AuthVisualState) -> &'static str {
+    match auth_state {
+        AuthVisualState::Verifying { .. } => tr(locale, "正在核验身份", "Verifying Credentials"),
+        AuthVisualState::Error { .. } => tr(locale, "凭据验证未通过", "Authentication Failed"),
+        AuthVisualState::Typing { .. } => tr(locale, "按 Enter 解锁", "Press Enter to Unlock"),
+        AuthVisualState::Idle { .. } => tr(locale, "已安全锁定", "Session Locked"),
+    }
+}
+
+fn capslock_badge_label(locale: UiLocale) -> &'static str {
+    tr(locale, "⇪  大写锁定已开启", "⇪  Caps Lock On")
+}
+
+fn capsule_idle_placeholder(locale: UiLocale) -> &'static str {
+    tr(locale, "输入密码解锁", "Enter password to unlock")
+}
+
+fn capsule_verifying_label(locale: UiLocale) -> &'static str {
+    tr(locale, "正在验证身份…", "Verifying identity…")
+}
+
+fn capsule_error_label(locale: UiLocale) -> &'static str {
+    tr(locale, "密码错误，请重新输入", "Incorrect password, try again")
+}
+
+fn error_feedback_message(locale: UiLocale, failed_attempts: u32) -> String {
+    let attempts = failed_attempts.max(1);
+    match locale {
+        UiLocale::ZhCn => format!("密码验证未通过，请重试（第 {attempts} 次）"),
+        UiLocale::EnUs => format!("Authentication failed, please try again (attempt {attempts})"),
+    }
+}
+
+fn footer_hint_label(locale: UiLocale, username: &str) -> String {
+    match locale {
+        UiLocale::ZhCn => format!("@{username}   ·   Esc 清空   ·   Enter 解锁"),
+        UiLocale::EnUs => format!("@{username}   ·   Esc Clear   ·   Enter Unlock"),
+    }
+}
+
+fn top_right_theme_caption(locale: UiLocale, theme: &ResolvedTheme) -> String {
+    format!("{}  ·  {}", theme.label(locale), theme.mode.label(locale))
+}
+
+/// Enumerate every user-visible UI string rendered by `selandia-lock` for automated
+/// single-language & zero-meta-copy verification.
+pub fn collect_lockscreen_copy(
+    locale: UiLocale,
+    theme: &ResolvedTheme,
+    clock: &ClockSnapshot,
+    username: &str,
+    failed_attempts: u32,
+) -> Vec<String> {
+    vec![
+        "Selandia Nyx".to_string(),
+        top_right_theme_caption(locale, theme),
+        clock.date_subtitle.clone(),
+        status_badge_label(locale, &AuthVisualState::Idle { breath_phase: 0.0 }).to_string(),
+        status_badge_label(locale, &AuthVisualState::Typing { char_count: 4 }).to_string(),
+        status_badge_label(
+            locale,
+            &AuthVisualState::Verifying {
+                char_count: 4,
+                spinner_phase: 0.2,
+            },
+        )
+        .to_string(),
+        status_badge_label(
+            locale,
+            &AuthVisualState::Error {
+                failed_attempts,
+                shake_offset_px: 0.0,
+            },
+        )
+        .to_string(),
+        capslock_badge_label(locale).to_string(),
+        capsule_idle_placeholder(locale).to_string(),
+        capsule_verifying_label(locale).to_string(),
+        capsule_error_label(locale).to_string(),
+        error_feedback_message(locale, failed_attempts),
+        footer_hint_label(locale, username),
+    ]
 }
 
 /// Pre-rendered full-bleed dimmed, softly diffused, and vignetted backdrop surface cached per
@@ -105,22 +192,18 @@ impl BackdropCache {
         let r = &theme.roles;
         let dark = theme.mode.is_dark();
 
-        let loaded_wallpaper = wallpaper_path.and_then(|p| {
-            load_and_soften_wallpaper_surface(p, phys_width, phys_height).ok()
-        });
+        let loaded_wallpaper = wallpaper_path
+            .and_then(|p| load_and_soften_wallpaper_surface(p, phys_width, phys_height).ok());
 
         if let Some(wp_surf) = loaded_wallpaper {
-            // Paint crisp softened aspect-fill wallpaper across full 4K buffer.
             cr.set_source_surface(&wp_surf, 0.0, 0.0)?;
             cr.paint()?;
 
-            // Atmospheric editorial tonal veil ensuring >= 7:1 WCAG AAA contrast on any bright scene.
             let veil_alpha = if dark { 0.56 } else { 0.64 };
             set_rgb_alpha(&cr, r.surface_sunken, veil_alpha);
             cr.rectangle(0.0, 0.0, w, h);
             cr.fill()?;
         } else {
-            // Procedural Swiss architectural gradient fallback when no wallpaper image is present.
             let bg_grad = LinearGradient::new(0.0, 0.0, w * 0.85, h);
             let c0 = r.surface_sunken;
             let c1 = r.background.mix(r.accent, if dark { 0.08 } else { 0.05 });
@@ -133,7 +216,6 @@ impl BackdropCache {
             cr.fill()?;
         }
 
-        // Subtle ambient top-center accent luminescence bloom behind the clock.
         let bloom = RadialGradient::new(w * 0.5, h * 0.24, w * 0.02, w * 0.5, h * 0.24, w * 0.44);
         add_stop_rgb(&bloom, 0.0, r.accent, if dark { 0.11 } else { 0.07 });
         add_stop_rgb(&bloom, 0.55, r.secondary, if dark { 0.03 } else { 0.02 });
@@ -142,7 +224,6 @@ impl BackdropCache {
         cr.rectangle(0.0, 0.0, w, h);
         cr.fill()?;
 
-        // Deep cinema radial vignette framing edges cleanly toward `surface_sunken`.
         let vig = RadialGradient::new(w * 0.5, h * 0.48, h * 0.22, w * 0.5, h * 0.50, w * 0.72);
         let edge_pole = if dark {
             Rgb::BLACK.mix(r.surface_sunken, 0.35)
@@ -156,9 +237,8 @@ impl BackdropCache {
         cr.rectangle(0.0, 0.0, w, h);
         cr.fill()?;
 
-        // Architectural drafting corner registration ticks & fine top hairline (scaled cleanly).
         let s = scale_factor.clamp(0.75, 4.0);
-        draw_architectural_frame_marks(&cr, w, h, s, theme);
+        draw_architectural_corner_ticks(&cr, w, h, s, theme);
 
         surface.flush();
         Ok(Self {
@@ -169,9 +249,6 @@ impl BackdropCache {
     }
 }
 
-/// Load a wallpaper via `gtk4::gdk_pixbuf::Pixbuf`, crop aspect-fill (`cover`), apply a smooth
-/// 3-pass separable box blur at quarter resolution for silky depth-of-field, and blend with
-/// sharp detail so wallpaper textures remain rich without competing with foreground typography.
 fn load_and_soften_wallpaper_surface(
     path: &Path,
     target_w: i32,
@@ -181,7 +258,6 @@ fn load_and_soften_wallpaper_surface(
     let sw = src.width().max(1);
     let sh = src.height().max(1);
 
-    // Compute aspect-fill ("cover") crop rectangle inside `src`.
     let scale = (f64::from(target_w) / f64::from(sw)).max(f64::from(target_h) / f64::from(sh));
     let crop_w = ((f64::from(target_w) / scale).round() as i32).clamp(1, sw);
     let crop_h = ((f64::from(target_h) / scale).round() as i32).clamp(1, sh);
@@ -190,8 +266,6 @@ fn load_and_soften_wallpaper_surface(
 
     let cropped = src.new_subpixbuf(crop_x, crop_y, crop_w, crop_h);
 
-    // Downscale to 1/4 working buffer (e.g. 960x540 for 4K), apply 3-pass Gaussian-equivalent
-    // separable box blur in ~3ms, then upscale smoothly to `target_w x target_h`!
     let blur_w = (target_w / 4).clamp(160, 1280);
     let blur_h = (target_h / 4).clamp(90, 720);
     let small = cropped
@@ -252,7 +326,6 @@ fn box_blur_rgb_3pass(buf: &mut [u8], w: usize, h: usize, radius: usize) {
     let kernel = (2 * r + 1) as u32;
 
     for _ in 0..3 {
-        // Horizontal pass: `buf` -> `scratch`
         for y in 0..h {
             let row_off = y * w * 3;
             let mut sum_r = 0_u32;
@@ -281,7 +354,6 @@ fn box_blur_rgb_3pass(buf: &mut [u8], w: usize, h: usize, radius: usize) {
             }
         }
 
-        // Vertical pass: `scratch` -> `buf`
         for x in 0..w {
             let mut sum_r = 0_u32;
             let mut sum_g = 0_u32;
@@ -330,7 +402,6 @@ fn pixbuf_to_cairo_rgb24(pb: &Pixbuf) -> Result<ImageSurface, String> {
         for x in 0..(w as usize) {
             let sp = x * n_chan;
             let dp = x * 4;
-            // Cairo Format::Rgb24 on little-endian x86_64 stores `[B, G, R, 0xFF]`.
             drow[dp] = srow[sp + 2];
             drow[dp + 1] = srow[sp + 1];
             drow[dp + 2] = srow[sp];
@@ -451,7 +522,7 @@ fn draw_centered_text(
     (f64::from(px_w), f64::from(px_h))
 }
 
-fn draw_architectural_frame_marks(
+fn draw_architectural_corner_ticks(
     cr: &Context,
     w: f64,
     h: f64,
@@ -466,7 +537,7 @@ fn draw_architectural_frame_marks(
     cr.set_line_width(line_w);
     set_rgb_alpha(cr, r.ink_muted, 0.22);
 
-    // Four precision L-shaped corner registration marks.
+    // Four precision L-shaped corner registration marks (zero engineering protocol text!).
     for &(cx, cy, dx, dy) in &[
         (margin, margin, 1.0, 1.0),
         (w - margin, margin, -1.0, 1.0),
@@ -478,39 +549,46 @@ fn draw_architectural_frame_marks(
         cr.line_to(cx + dx * tick, cy);
         let _ = cr.stroke();
     }
+}
 
-    // Subtle editorial header metadata labels inside top registration bar.
-    let mono_stack = format!("{}, {}", theme.mono_family, theme.cjk_fallback_family);
-    let header_px = (11.0 * s).round();
+fn draw_top_corner_captions(
+    cr: &Context,
+    w: f64,
+    s: f64,
+    theme: &ResolvedTheme,
+    locale: UiLocale,
+    cjk_sans_stack: &str,
+) {
+    let r = &theme.roles;
+    let margin = (32.0 * s).round();
+    let header_px = (11.5 * s).round();
 
-    let left_layout = create_pango_layout(cr);
+    let layout = create_pango_layout(cr);
     let mut desc = FontDescription::new();
-    desc.set_family(&mono_stack);
+    desc.set_family(cjk_sans_stack);
     desc.set_weight(Weight::Semibold);
     desc.set_absolute_size(header_px * f64::from(pango::SCALE));
-    left_layout.set_font_description(Some(&desc));
-    let attrs = AttrList::new();
-    attrs.insert(AttrFontFeatures::new("tnum=1, zero=1"));
-    attrs.insert(AttrInt::new_letter_spacing((1.1 * s * f64::from(pango::SCALE)) as i32));
-    left_layout.set_attributes(Some(&attrs));
+    layout.set_font_description(Some(&desc));
 
-    left_layout.set_text("SELANDIA NYX  //  EXT-SESSION-LOCK-V1");
+    let attrs = AttrList::new();
+    attrs.insert(AttrInt::new_letter_spacing(
+        (0.7 * s * f64::from(pango::SCALE)) as i32,
+    ));
+    layout.set_attributes(Some(&attrs));
+
+    layout.set_text("Selandia Nyx");
     set_rgb_alpha(cr, r.ink_muted, 0.56);
     cr.move_to(margin + (12.0 * s).round(), margin + (8.0 * s).round());
-    show_pango_layout(cr, &left_layout);
+    show_pango_layout(cr, &layout);
 
-    let right_text = format!(
-        "{}  ·  {}",
-        theme.label_zh,
-        theme.mode.as_str().to_ascii_uppercase()
-    );
-    left_layout.set_text(&right_text);
-    let (rw, _) = left_layout.pixel_size();
+    let right_text = top_right_theme_caption(locale, theme);
+    layout.set_text(&right_text);
+    let (rw, _) = layout.pixel_size();
     cr.move_to(
         w - margin - (12.0 * s).round() - f64::from(rw),
         margin + (8.0 * s).round(),
     );
-    show_pango_layout(cr, &left_layout);
+    show_pango_layout(cr, &layout);
 }
 
 /// Paint a complete lockscreen frame onto `cr` using pre-built `backdrop` (`phys_width x phys_height`).
@@ -524,6 +602,7 @@ pub fn paint_lockscreen_frame(
     let h = f64::from(ph);
     let s = params.scale_factor.clamp(0.75, 4.0);
     let theme = params.theme;
+    let locale = params.locale;
     let r = &theme.roles;
     let dark = theme.mode.is_dark();
 
@@ -535,11 +614,25 @@ pub fn paint_lockscreen_frame(
 
     let center_x = (w * 0.5).round();
     let mono_stack = format!("{}, {}", theme.mono_family, theme.cjk_fallback_family);
-    let cjk_sans_stack = format!("{}, {}", theme.cjk_fallback_family, theme.ui_sans_family);
+    let sans_stack = match locale {
+        UiLocale::ZhCn => format!("{}, {}", theme.cjk_fallback_family, theme.ui_sans_family),
+        UiLocale::EnUs => format!("{}, {}", theme.ui_sans_family, theme.cjk_fallback_family),
+    };
 
-    // 2. Upper-Center Swiss Architectural Clock & Bilingual Date Block (`y ≈ 19%..36%`).
+    draw_top_corner_captions(cr, w, s, theme, locale, &sans_stack);
+
+    // 2. Upper-Center Swiss Architectural Clock & Single-Language Date Block (`y ≈ 19%..36%`).
     let overline_y = (h * 0.175).round();
-    draw_status_overline_badge(cr, center_x, overline_y, s, theme, &params.auth_state);
+    draw_status_overline_badge(
+        cr,
+        center_x,
+        overline_y,
+        s,
+        theme,
+        locale,
+        &params.auth_state,
+        &sans_stack,
+    );
 
     let clock_px = (116.0 * s).round();
     let clock_y = overline_y + (38.0 * s).round();
@@ -564,7 +657,7 @@ pub fn paint_lockscreen_frame(
         center_x,
         date_y,
         &params.clock.date_subtitle,
-        &cjk_sans_stack,
+        &sans_stack,
         (18.0 * s).round(),
         Weight::Medium,
         true,
@@ -601,7 +694,6 @@ pub fn paint_lockscreen_frame(
     let pill_x = (center_x - pill_w * 0.5 + shake_dx).round();
     let pill_y = (h * 0.695).round();
 
-    // Optional Amber CapsLock Warning Badge right above the password capsule.
     if params.caps_lock_active {
         draw_capslock_amber_badge(
             cr,
@@ -609,7 +701,8 @@ pub fn paint_lockscreen_frame(
             pill_y - (42.0 * s).round(),
             s,
             theme,
-            &cjk_sans_stack,
+            locale,
+            &sans_stack,
         )?;
     }
 
@@ -621,26 +714,23 @@ pub fn paint_lockscreen_frame(
         pill_h,
         s,
         theme,
+        locale,
         &params.auth_state,
-        &cjk_sans_stack,
+        &sans_stack,
         &mono_stack,
     )?;
 
-    // Error feedback pill below the password capsule on wrong password.
     if let AuthVisualState::Error {
         failed_attempts, ..
     } = params.auth_state
     {
-        let err_msg = format!(
-            "密码验证未通过，请重试  ·  Authentication failed (×{})",
-            failed_attempts.max(1)
-        );
+        let err_msg = error_feedback_message(locale, failed_attempts);
         draw_centered_text(
             cr,
             center_x,
             pill_y + pill_h + (16.0 * s).round(),
             &err_msg,
-            &cjk_sans_stack,
+            &sans_stack,
             (13.0 * s).round(),
             Weight::Semibold,
             true,
@@ -653,13 +743,13 @@ pub fn paint_lockscreen_frame(
 
     // 4. Bottom Session Identity & Keyboard Hint Footer (`y ≈ 88%`).
     let footer_y = (h * 0.875).round();
-    let identity_text = format!("@{}   ·   Esc 清空   ·   Enter 解锁", params.username);
+    let identity_text = footer_hint_label(locale, params.username);
     draw_centered_text(
         cr,
         center_x,
         footer_y,
         &identity_text,
-        &cjk_sans_stack,
+        &sans_stack,
         (12.5 * s).round(),
         Weight::Medium,
         true,
@@ -672,31 +762,35 @@ pub fn paint_lockscreen_frame(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_status_overline_badge(
     cr: &Context,
     center_x: f64,
     top_y: f64,
     s: f64,
     theme: &ResolvedTheme,
+    locale: UiLocale,
     auth_state: &AuthVisualState,
+    sans_stack: &str,
 ) {
     let r = &theme.roles;
-    let (dot_color, label) = match auth_state {
-        AuthVisualState::Verifying { .. } => (r.success, "VERIFYING PAM  ·  正在核验凭据"),
-        AuthVisualState::Error { .. } => (r.error, "ACCESS DENIED  ·  凭据验证失败"),
-        AuthVisualState::Typing { .. } => (r.accent, "READY TO UNLOCK  ·  按回车解锁"),
-        AuthVisualState::Idle { .. } => (r.accent, "LOCKED SESSION  ·  已安全锁定"),
+    let dot_color = match auth_state {
+        AuthVisualState::Verifying { .. } => r.success,
+        AuthVisualState::Error { .. } => r.error,
+        AuthVisualState::Typing { .. } | AuthVisualState::Idle { .. } => r.accent,
     };
+    let label = status_badge_label(locale, auth_state);
 
-    let cjk_mono = format!("{}, {}", theme.mono_family, theme.cjk_fallback_family);
     let layout = create_pango_layout(cr);
     let mut desc = FontDescription::new();
-    desc.set_family(&cjk_mono);
+    desc.set_family(sans_stack);
     desc.set_weight(Weight::Semibold);
-    desc.set_absolute_size((11.5 * s).round() * f64::from(pango::SCALE));
+    desc.set_absolute_size((12.0 * s).round() * f64::from(pango::SCALE));
     layout.set_font_description(Some(&desc));
     let attrs = AttrList::new();
-    attrs.insert(AttrInt::new_letter_spacing((1.0 * s * f64::from(pango::SCALE)) as i32));
+    attrs.insert(AttrInt::new_letter_spacing(
+        (0.8 * s * f64::from(pango::SCALE)) as i32,
+    ));
     layout.set_attributes(Some(&attrs));
     layout.set_text(label);
 
@@ -740,16 +834,17 @@ fn draw_capslock_amber_badge(
     top_y: f64,
     s: f64,
     theme: &ResolvedTheme,
-    cjk_sans_stack: &str,
+    locale: UiLocale,
+    sans_stack: &str,
 ) -> Result<(), RenderError> {
     let r = &theme.roles;
     let layout = create_pango_layout(cr);
     let mut desc = FontDescription::new();
-    desc.set_family(cjk_sans_stack);
+    desc.set_family(sans_stack);
     desc.set_weight(Weight::Bold);
     desc.set_absolute_size((12.0 * s).round() * f64::from(pango::SCALE));
     layout.set_font_description(Some(&desc));
-    layout.set_text("⇪  大写锁定已开启  ·  CAPS LOCK ON");
+    layout.set_text(capslock_badge_label(locale));
 
     let (tw, th) = layout.pixel_size();
     let pad_x = (14.0 * s).round();
@@ -786,8 +881,9 @@ fn draw_password_capsule(
     h: f64,
     s: f64,
     theme: &ResolvedTheme,
+    locale: UiLocale,
     auth_state: &AuthVisualState,
-    cjk_sans_stack: &str,
+    sans_stack: &str,
     mono_stack: &str,
 ) -> Result<(), RenderError> {
     let r = &theme.roles;
@@ -799,7 +895,6 @@ fn draw_password_capsule(
         CornerProfile::TechnicalChamfer => (4.0 * s).round(),
     };
 
-    // Soft ambient elevation shadow under the capsule.
     for i in 0..3 {
         let spread = f64::from(i + 1) * 3.5 * s;
         let dy = (6.0 + f64::from(i) * 3.0) * s;
@@ -815,12 +910,10 @@ fn draw_password_capsule(
         cr.fill()?;
     }
 
-    // Elevated frosted card body.
     rounded_rect(cr, x, y, w, h, radius);
     set_rgb_alpha(cr, r.surface_card, if dark { 0.88 } else { 0.94 });
     cr.fill()?;
 
-    // Top 1px specular glass edge inside capsule.
     cr.save()?;
     rounded_rect(cr, x, y, w, h, radius);
     cr.clip();
@@ -834,7 +927,6 @@ fn draw_password_capsule(
     cr.line_to(x + w - radius, y + 0.5 * s);
     cr.stroke()?;
 
-    // Left architectural spine for `ArchitecturalCrisp` / `TechnicalChamfer`.
     let spine_px = f64::from(theme.geometry.accent_spine_px) * s;
     if spine_px >= 1.0 {
         let spine_color = match auth_state {
@@ -848,7 +940,6 @@ fn draw_password_capsule(
     }
     cr.restore()?;
 
-    // State-reactive perimeter ring!
     let (ring_color, ring_alpha, ring_width) = match auth_state {
         AuthVisualState::Idle { breath_phase } => {
             let pulse = 0.5 + 0.5 * (breath_phase * TAU).sin();
@@ -865,7 +956,6 @@ fn draw_password_capsule(
     set_rgb_alpha(cr, ring_color, ring_alpha);
     cr.stroke()?;
 
-    // Left vector icon inside capsule (padlock or emerald spinner).
     let icon_cx = x + (28.0 * s).round();
     let icon_cy = y + h * 0.5;
     match auth_state {
@@ -892,15 +982,14 @@ fn draw_password_capsule(
         }
     }
 
-    // Capsule interior content by state.
     match auth_state {
         AuthVisualState::Idle { .. } => {
             draw_centered_text(
                 cr,
                 x + w * 0.5 + (6.0 * s),
                 y + (h - 19.0 * s) * 0.5,
-                "输入密码解锁  ·  Type to unlock",
-                cjk_sans_stack,
+                capsule_idle_placeholder(locale),
+                sans_stack,
                 (14.0 * s).round(),
                 Weight::Medium,
                 false,
@@ -915,8 +1004,8 @@ fn draw_password_capsule(
                 cr,
                 x + w * 0.5 + (8.0 * s),
                 y + (h - 19.0 * s) * 0.5,
-                "正在验证身份  ·  Verifying…",
-                cjk_sans_stack,
+                capsule_verifying_label(locale),
+                sans_stack,
                 (14.0 * s).round(),
                 Weight::Semibold,
                 false,
@@ -931,8 +1020,8 @@ fn draw_password_capsule(
                 cr,
                 x + w * 0.5 + (6.0 * s),
                 y + (h - 19.0 * s) * 0.5,
-                "密码错误，请重新输入  ·  Try again",
-                cjk_sans_stack,
+                capsule_error_label(locale),
+                sans_stack,
                 (14.0 * s).round(),
                 Weight::Semibold,
                 false,
@@ -977,7 +1066,6 @@ fn draw_password_capsule(
                 );
             }
 
-            // Right-aligned tactile `[↵]` submit keycap badge.
             let kc_w = (26.0 * s).round();
             let kc_h = (24.0 * s).round();
             let kc_x = x + w - kc_w - (16.0 * s).round();
@@ -1025,7 +1113,6 @@ fn draw_vector_padlock(
     cr.set_line_width((1.65 * s).max(1.2));
     set_rgb_alpha(cr, color, alpha);
 
-    // Shackle arch
     let shackle_r = (4.0 * s).round();
     cr.new_sub_path();
     cr.move_to(cx - shackle_r, by);
@@ -1034,11 +1121,9 @@ fn draw_vector_padlock(
     cr.line_to(cx + shackle_r, by);
     cr.stroke()?;
 
-    // Lock body
     rounded_rect(cr, bx, by, bw, bh, (2.5 * s).round());
     cr.stroke()?;
 
-    // Keyhole pip
     cr.arc(cx, by + bh * 0.52, (1.3 * s).max(1.0), 0.0, TAU);
     cr.fill()?;
     Ok(())
@@ -1063,9 +1148,7 @@ pub fn render_into_shm_buffer(
         });
     }
 
-    // Render onto a Cairo surface wrapping a temporary/direct buffer, or directly via unsafe
-    // `cairo_image_surface_create_for_data` so zero heap reallocation occurs per frame!
-    // SAFETY: `shm_slice` has at least `stride * ph` writable bytes and outlives `surface` + `flush()`.
+    // SAFETY: `shm_slice` has at least `stride * ph` writable bytes and outlives `surf` + `flush()`.
     let raw_surf = unsafe {
         cairo::ffi::cairo_image_surface_create_for_data(
             shm_slice.as_mut_ptr(),
@@ -1075,7 +1158,7 @@ pub fn render_into_shm_buffer(
             stride,
         )
     };
-    // SAFETY: `cairo_image_surface_create_for_data` always returns a valid surface pointer (or nil-surface with status).
+    // SAFETY: `cairo_image_surface_create_for_data` always returns a valid surface pointer.
     let surf = unsafe { ImageSurface::from_raw_full(raw_surf) }?;
     {
         let cr = Context::new(&surf)?;
@@ -1119,19 +1202,39 @@ pub fn render_offscreen_preview_png(
 
 #[cfg(test)]
 mod tests {
-    use selandia_design::{ColorMode, EyeCareMode, all_presets};
+    use selandia_design::{
+        ColorMode, EyeCareMode, all_presets, default_preset, validate_single_language_copy,
+    };
 
     use super::*;
 
     #[test]
-    fn renders_crisp_offscreen_frames_across_all_presets_and_auth_states() {
-        let clock = ClockSnapshot {
-            hh_mm: "21:42".to_string(),
-            seconds: 18,
-            date_subtitle: "12月07日 星期一  ·  MON 07 DEC".to_string(),
-        };
+    fn every_lockscreen_string_passes_strict_single_language_copy_validator() {
+        for locale in UiLocale::ALL {
+            let clock = ClockSnapshot::from_unix_timestamp_for_locale(1_733_659_200, locale);
+            for preset in all_presets() {
+                for mode in [ColorMode::Dark, ColorMode::Light] {
+                    let theme = preset.resolve(mode, EyeCareMode::Comfort, false);
+                    let strings = collect_lockscreen_copy(locale, &theme, &clock, "SelandiaNyx", 2);
+                    for s in &strings {
+                        assert!(!s.contains("EXT-SESSION-LOCK"));
+                        assert_eq!(
+                            validate_single_language_copy(locale, s),
+                            Ok(()),
+                            "lockscreen string {s:?} violated {locale:?} single-language rule (preset={})",
+                            preset.id
+                        );
+                    }
+                }
+            }
+        }
+    }
 
-        for preset in all_presets() {
+    #[test]
+    fn renders_crisp_offscreen_frames_across_locales_and_auth_states() {
+        let preset = default_preset();
+        for locale in UiLocale::ALL {
+            let clock = ClockSnapshot::from_unix_timestamp_for_locale(1_733_659_200, locale);
             for mode in [ColorMode::Dark, ColorMode::Light] {
                 let theme = preset.resolve(mode, EyeCareMode::Comfort, false);
                 let backdrop = BackdropCache::build(640, 360, 1.25, &theme, None).unwrap();
@@ -1156,9 +1259,9 @@ mod tests {
                         auth_state: state,
                         caps_lock_active: true,
                         scale_factor: 1.25,
+                        locale,
                     };
                     render_into_shm_buffer(&mut shm, &backdrop, &params).unwrap();
-                    // Verify non-blank opaque ARGB8888 output (`alpha == 0xFF`).
                     assert_eq!(shm[3], 0xFF);
                     assert!(
                         shm.as_chunks::<4>()

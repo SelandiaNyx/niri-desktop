@@ -13,7 +13,7 @@ pub use protocol::{
     DEFAULT_SOCKET_NAME, DaemonEvent, DaemonRequest, DaemonResponse, DockEdge, ErrorCode,
     MediaCommand, MonkeyAction, MonkeyProbeReport, OsdPayload, PROTOCOL_VERSION, PerfMode,
     RpcRequestEnvelope, RpcResponseEnvelope, ShellStateSnapshot, ShellSurface, StudioTab,
-    SurfaceAction, default_socket_path,
+    SurfaceAction, UiLocale, default_socket_path,
 };
 pub use transport::{IpcClient, IpcEventStream, bind_unix_listener, spawn_ipc_server};
 
@@ -28,15 +28,15 @@ mod tests {
     use super::*;
 
     fn sample_requests() -> Vec<DaemonRequest> {
-        vec![
+        let mut reqs = vec![
             DaemonRequest::Ping,
             DaemonRequest::Launcher,
             DaemonRequest::Clipboard,
             DaemonRequest::ClipboardClear,
             DaemonRequest::QuickDeck,
+            DaemonRequest::AiDrawer,
             DaemonRequest::Studio(None),
             DaemonRequest::Studio(Some(StudioTab::VisualThemes)),
-            DaemonRequest::Studio(Some(StudioTab::PerformanceHardware)),
             DaemonRequest::Notifications,
             DaemonRequest::NotificationsClear,
             DaemonRequest::DoNotDisturbToggle,
@@ -51,7 +51,11 @@ mod tests {
                 output_name: Some("DP-6".to_string()),
             }),
             DaemonRequest::Surface {
-                surface: ShellSurface::Studio(Some(StudioTab::DisplayLayout)),
+                surface: ShellSurface::AiDrawer,
+                action: SurfaceAction::Toggle,
+            },
+            DaemonRequest::Surface {
+                surface: ShellSurface::Studio(Some(StudioTab::DisplayInput)),
                 action: SurfaceAction::Open,
             },
             DaemonRequest::Surface {
@@ -62,6 +66,14 @@ mod tests {
                 action: SurfaceAction::Open,
             },
             DaemonRequest::BarToggle,
+            DaemonRequest::SetDockEdge {
+                edge: DockEdge::Top,
+            },
+            DaemonRequest::SetLocale {
+                locale: UiLocale::EnUs,
+            },
+            DaemonRequest::ScreenRecordToggle,
+            DaemonRequest::OcrCapture,
             DaemonRequest::WallpaperCycle,
             DaemonRequest::WallpaperSet {
                 path: "/usr/share/backgrounds/nyx.webp".to_string(),
@@ -73,9 +85,16 @@ mod tests {
             DaemonRequest::PerfToggleAuto,
             DaemonRequest::IdleToggle,
             DaemonRequest::ReloadTheme {
-                preset: Some("nyx_architectural".to_string()),
+                preset: Some("miku_blueprint".to_string()),
                 dark: Some(true),
+                eye_care: Some("comfort".to_string()),
+                corner_profile: Some("architectural_crisp".to_string()),
+                rail_edge: Some(DockEdge::Right),
+                locale: Some(UiLocale::ZhCn),
+                opacity_override: Some(0.92),
+                font_scale: Some(1.10),
             },
+            DaemonRequest::reload_theme_simple(Some("nyx_architectural".to_string()), Some(false)),
             DaemonRequest::VolumeStep { delta: 5 },
             DaemonRequest::VolumeMuteToggle,
             DaemonRequest::MicMuteToggle,
@@ -95,7 +114,103 @@ mod tests {
                 payload: vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a],
             }),
             DaemonRequest::MonkeyProbe(MonkeyAction::HealthMetrics),
-        ]
+        ];
+
+        for tab in StudioTab::ALL {
+            reqs.push(DaemonRequest::Studio(Some(tab)));
+        }
+
+        reqs
+    }
+
+    #[test]
+    fn studio_tab_10_domains_and_legacy_slugs_resolve_cleanly() {
+        assert_eq!(StudioTab::ALL.len(), 10);
+        assert_eq!(ShellSurface::AiDrawer.namespace(), "selandia-ai");
+
+        // Canonical roundtrip for all 10 domains.
+        for (idx, tab) in StudioTab::ALL.into_iter().enumerate() {
+            assert_eq!(tab.index(), idx);
+            assert_eq!(StudioTab::from_slug(tab.as_slug()), Some(tab));
+            assert!(!tab.label(UiLocale::ZhCn).is_empty());
+            assert!(!tab.label(UiLocale::EnUs).is_empty());
+            assert!(
+                tab.label(UiLocale::EnUs).is_ascii(),
+                "EnUs label for {tab:?} must be pure ASCII"
+            );
+            assert!(
+                tab.label(UiLocale::ZhCn).chars().all(|c| !c.is_ascii_alphabetic()),
+                "ZhCn label for {tab:?} must be pure Chinese without mixed English"
+            );
+        }
+
+        // Backward-compatible legacy page aliases across all 25+ legacy names.
+        let expected_aliases = [
+            ("visual-themes", StudioTab::Appearance),
+            ("appearance", StudioTab::Appearance),
+            ("wallpapers", StudioTab::Wallpapers),
+            ("display-layout", StudioTab::DisplayInput),
+            ("displays", StudioTab::DisplayInput),
+            ("input", StudioTab::DisplayInput),
+            ("desktop", StudioTab::DisplayInput),
+            ("applications", StudioTab::DisplayInput),
+            ("audio-streams", StudioTab::AudioCapture),
+            ("sound", StudioTab::AudioCapture),
+            ("capture", StudioTab::AudioCapture),
+            ("network-bluetooth", StudioTab::NetworkRemote),
+            ("network", StudioTab::NetworkRemote),
+            ("bluetooth", StudioTab::NetworkRemote),
+            ("remote", StudioTab::NetworkRemote),
+            ("performance-hardware", StudioTab::PerformanceGaming),
+            ("performance", StudioTab::PerformanceGaming),
+            ("gaming", StudioTab::PerformanceGaming),
+            ("monitor", StudioTab::PerformanceGaming),
+            ("power", StudioTab::PerformanceGaming),
+            ("storage", StudioTab::StorageServices),
+            ("services", StudioTab::StorageServices),
+            ("logs", StudioTab::StorageServices),
+            ("packages", StudioTab::PackagesSecurity),
+            ("virtualization", StudioTab::PackagesSecurity),
+            ("security", StudioTab::PackagesSecurity),
+            ("notifications", StudioTab::NotificationsKeybinds),
+            ("shortcuts", StudioTab::NotificationsKeybinds),
+            ("startup", StudioTab::NotificationsKeybinds),
+            ("keybinds-config", StudioTab::ConfigsAudit),
+            ("configs", StudioTab::ConfigsAudit),
+            ("backup", StudioTab::ConfigsAudit),
+            ("system", StudioTab::ConfigsAudit),
+        ];
+
+        for (slug, expected) in expected_aliases {
+            assert_eq!(
+                StudioTab::from_slug(slug),
+                Some(expected),
+                "legacy slug '{slug}' must map to {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ui_locale_and_legacy_json_reload_theme_compat() {
+        assert_eq!(UiLocale::default(), UiLocale::ZhCn);
+        assert_eq!(UiLocale::ZhCn.as_code(), "zh_CN");
+        assert_eq!(UiLocale::EnUs.as_code(), "en_US");
+        assert_eq!(UiLocale::from_code("zh_CN"), UiLocale::ZhCn);
+        assert_eq!(UiLocale::from_code("zh_CN.UTF-8"), UiLocale::ZhCn);
+        assert_eq!(UiLocale::from_code("en_US"), UiLocale::EnUs);
+        assert_eq!(UiLocale::from_code("en-US.UTF-8"), UiLocale::EnUs);
+        assert_eq!(UiLocale::try_from_code("bogus"), None);
+
+        // Verify serde_json serializes UiLocale as "zh_CN" / "en_US" and accepts old minimal ReloadTheme JSON.
+        assert_eq!(serde_json::to_string(&UiLocale::ZhCn).unwrap(), "\"zh_CN\"");
+        assert_eq!(serde_json::to_string(&UiLocale::EnUs).unwrap(), "\"en_US\"");
+
+        let legacy_reload_json = r#"{"reload_theme":{"preset":"nyx_architectural","dark":true}}"#;
+        let parsed: DaemonRequest = serde_json::from_str(legacy_reload_json).unwrap();
+        assert_eq!(
+            parsed,
+            DaemonRequest::reload_theme_simple(Some("nyx_architectural".to_string()), Some(true))
+        );
     }
 
     #[test]
@@ -114,7 +229,14 @@ mod tests {
                 assert_eq!(decoded, env);
             }
 
-            let snapshot = ShellStateSnapshot::default();
+            let snapshot = ShellStateSnapshot {
+                locale: UiLocale::EnUs,
+                recording_active: true,
+                tray_item_count: 5,
+                running_window_count: 11,
+                rail_edge: DockEdge::Bottom,
+                ..ShellStateSnapshot::default()
+            };
             let responses = vec![
                 DaemonResponse::Pong {
                     pid: 4242,
@@ -126,7 +248,7 @@ mod tests {
                     ok: true,
                     rss_kib: 18_432,
                     open_fds: 29,
-                    mapped_surfaces: vec!["selandia-rail".to_string(), "selandia-deck".to_string()],
+                    mapped_surfaces: vec!["selandia-rail".to_string(), "selandia-ai".to_string()],
                     widget_count: 148,
                     last_dispatch_latency_us: 190,
                     dropped_frames: 0,

@@ -1,4 +1,5 @@
 use std::env;
+use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,106 @@ pub fn default_socket_path() -> PathBuf {
     PathBuf::from(format!("/run/user/{uid}")).join(DEFAULT_SOCKET_NAME)
 }
 
+/// Strict single-language UI locale (`zh_CN` pure Chinese vs `en_US` pure English).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UiLocale {
+    #[default]
+    #[serde(rename = "zh_CN", alias = "zh_cn", alias = "zh", alias = "ZhCn")]
+    ZhCn,
+    #[serde(rename = "en_US", alias = "en_us", alias = "en", alias = "EnUs")]
+    EnUs,
+}
+
+impl UiLocale {
+    pub const ALL: [Self; 2] = [Self::ZhCn, Self::EnUs];
+
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::ZhCn => "zh_CN",
+            Self::EnUs => "en_US",
+        }
+    }
+
+    /// Strict locale parser returning `None` on unrecognized tags.
+    pub fn try_from_code(code: &str) -> Option<Self> {
+        let trimmed = code.trim();
+        let base = trimmed
+            .split(['.', '@'])
+            .next()
+            .unwrap_or(trimmed)
+            .to_ascii_lowercase();
+        match base.as_str() {
+            "zh" | "zh_cn" | "zh-cn" | "zh_hans" | "zh-hans" | "chinese" => Some(Self::ZhCn),
+            "en" | "en_us" | "en-us" | "en_gb" | "en-gb" | "c" | "posix" | "english" => {
+                Some(Self::EnUs)
+            }
+            _ if base.starts_with("zh_") || base.starts_with("zh-") => Some(Self::ZhCn),
+            _ if base.starts_with("en_") || base.starts_with("en-") => Some(Self::EnUs),
+            _ => None,
+        }
+    }
+
+    /// Resolve active locale from POSIX environment (`LC_ALL` -> `LC_MESSAGES` -> `LANG`),
+    /// defaulting to `Self::ZhCn`.
+    pub fn from_env() -> Self {
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Some(val) = env::var_os(key) {
+                let text = val.to_string_lossy();
+                if !text.trim().is_empty()
+                    && let Some(parsed) = Self::try_from_code(&text)
+                {
+                    return parsed;
+                }
+            }
+        }
+        Self::ZhCn
+    }
+
+    /// Parse `"zh_CN"` / `"en_US"` (or `"system"` / POSIX locale tags), falling back to
+    /// environment or `Self::ZhCn`.
+    pub fn from_code(code: &str) -> Self {
+        let trimmed = code.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("system") {
+            return Self::from_env();
+        }
+        Self::try_from_code(trimmed).unwrap_or(Self::ZhCn)
+    }
+
+    pub const fn is_zh(self) -> bool {
+        matches!(self, Self::ZhCn)
+    }
+
+    pub const fn is_en(self) -> bool {
+        matches!(self, Self::EnUs)
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::ZhCn => Self::EnUs,
+            Self::EnUs => Self::ZhCn,
+        }
+    }
+
+    pub const fn native_label(self) -> &'static str {
+        match self {
+            Self::ZhCn => "简体中文",
+            Self::EnUs => "English",
+        }
+    }
+}
+
+impl AsRef<str> for UiLocale {
+    fn as_ref(&self) -> &str {
+        self.as_code()
+    }
+}
+
+impl fmt::Display for UiLocale {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_code())
+    }
+}
+
 /// Edge orientation of the docked Nyx Rail.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,50 +131,236 @@ pub enum DockEdge {
     Bottom,
 }
 
-/// The 6 consolidated domains of `selandia-studio` (`Mod+I`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StudioTab {
-    VisualThemes,
-    DisplayLayout,
-    AudioStreams,
-    NetworkBluetooth,
-    PerformanceHardware,
-    KeybindsConfig,
-}
-
-impl StudioTab {
-    pub const ALL: [Self; 6] = [
-        Self::VisualThemes,
-        Self::DisplayLayout,
-        Self::AudioStreams,
-        Self::NetworkBluetooth,
-        Self::PerformanceHardware,
-        Self::KeybindsConfig,
-    ];
+impl DockEdge {
+    pub const ALL: [Self; 4] = [Self::Left, Self::Right, Self::Top, Self::Bottom];
 
     pub const fn as_slug(self) -> &'static str {
         match self {
-            Self::VisualThemes => "visual-themes",
-            Self::DisplayLayout => "display-layout",
-            Self::AudioStreams => "audio-streams",
-            Self::NetworkBluetooth => "network-bluetooth",
-            Self::PerformanceHardware => "performance-hardware",
-            Self::KeybindsConfig => "keybinds-config",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+        }
+    }
+
+    pub const fn css_class(self) -> &'static str {
+        match self {
+            Self::Left => "edge-left",
+            Self::Right => "edge-right",
+            Self::Top => "edge-top",
+            Self::Bottom => "edge-bottom",
+        }
+    }
+
+    pub const fn is_horizontal(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+
+    pub const fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Top,
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Left,
         }
     }
 
     pub fn from_slug(slug: &str) -> Option<Self> {
         match slug.trim().to_ascii_lowercase().as_str() {
-            "visual" | "themes" | "visual-themes" | "appearance" => Some(Self::VisualThemes),
-            "display" | "layout" | "display-layout" => Some(Self::DisplayLayout),
-            "audio" | "streams" | "audio-streams" => Some(Self::AudioStreams),
-            "network" | "bluetooth" | "network-bluetooth" => Some(Self::NetworkBluetooth),
-            "performance" | "hardware" | "performance-hardware" | "perf" => {
-                Some(Self::PerformanceHardware)
-            }
-            "keybinds" | "config" | "snapshots" | "keybinds-config" => Some(Self::KeybindsConfig),
+            "left" | "edge-left" | "edge_left" | "l" => Some(Self::Left),
+            "right" | "edge-right" | "edge_right" | "r" => Some(Self::Right),
+            "top" | "edge-top" | "edge_top" | "t" => Some(Self::Top),
+            "bottom" | "edge-bottom" | "edge_bottom" | "b" => Some(Self::Bottom),
             _ => None,
+        }
+    }
+
+    pub const fn label(self, locale: UiLocale) -> &'static str {
+        match (self, locale) {
+            (Self::Left, UiLocale::ZhCn) => "左侧",
+            (Self::Right, UiLocale::ZhCn) => "右侧",
+            (Self::Top, UiLocale::ZhCn) => "顶部",
+            (Self::Bottom, UiLocale::ZhCn) => "底部",
+            (Self::Left, UiLocale::EnUs) => "Left",
+            (Self::Right, UiLocale::EnUs) => "Right",
+            (Self::Top, UiLocale::EnUs) => "Top",
+            (Self::Bottom, UiLocale::EnUs) => "Bottom",
+        }
+    }
+}
+
+/// The 10 comprehensive domains of `selandia-studio` (`Mod+I`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StudioTab {
+    #[default]
+    #[serde(alias = "visual_themes", alias = "visual-themes")]
+    Appearance,
+    Wallpapers,
+    #[serde(
+        alias = "display_layout",
+        alias = "display-layout",
+        alias = "display-input"
+    )]
+    DisplayInput,
+    #[serde(
+        alias = "audio_streams",
+        alias = "audio-streams",
+        alias = "audio-capture"
+    )]
+    AudioCapture,
+    #[serde(
+        alias = "network_bluetooth",
+        alias = "network-bluetooth",
+        alias = "network-remote"
+    )]
+    NetworkRemote,
+    #[serde(
+        alias = "performance_hardware",
+        alias = "performance-hardware",
+        alias = "performance-gaming"
+    )]
+    PerformanceGaming,
+    #[serde(alias = "storage-services")]
+    StorageServices,
+    #[serde(alias = "packages-security")]
+    PackagesSecurity,
+    #[serde(alias = "notifications-keybinds")]
+    NotificationsKeybinds,
+    #[serde(
+        alias = "keybinds_config",
+        alias = "keybinds-config",
+        alias = "configs-audit"
+    )]
+    ConfigsAudit,
+}
+
+#[allow(non_upper_case_globals)]
+impl StudioTab {
+    /// Legacy alias mapping `VisualThemes` -> `StudioTab::Appearance`.
+    pub const VisualThemes: Self = Self::Appearance;
+    /// Legacy alias mapping `DisplayLayout` -> `StudioTab::DisplayInput`.
+    pub const DisplayLayout: Self = Self::DisplayInput;
+    /// Legacy alias mapping `AudioStreams` -> `StudioTab::AudioCapture`.
+    pub const AudioStreams: Self = Self::AudioCapture;
+    /// Legacy alias mapping `NetworkBluetooth` -> `StudioTab::NetworkRemote`.
+    pub const NetworkBluetooth: Self = Self::NetworkRemote;
+    /// Legacy alias mapping `PerformanceHardware` -> `StudioTab::PerformanceGaming`.
+    pub const PerformanceHardware: Self = Self::PerformanceGaming;
+    /// Legacy alias mapping `KeybindsConfig` -> `StudioTab::ConfigsAudit`.
+    pub const KeybindsConfig: Self = Self::ConfigsAudit;
+
+    pub const ALL: [Self; 10] = [
+        Self::Appearance,
+        Self::Wallpapers,
+        Self::DisplayInput,
+        Self::AudioCapture,
+        Self::NetworkRemote,
+        Self::PerformanceGaming,
+        Self::StorageServices,
+        Self::PackagesSecurity,
+        Self::NotificationsKeybinds,
+        Self::ConfigsAudit,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Appearance => 0,
+            Self::Wallpapers => 1,
+            Self::DisplayInput => 2,
+            Self::AudioCapture => 3,
+            Self::NetworkRemote => 4,
+            Self::PerformanceGaming => 5,
+            Self::StorageServices => 6,
+            Self::PackagesSecurity => 7,
+            Self::NotificationsKeybinds => 8,
+            Self::ConfigsAudit => 9,
+        }
+    }
+
+    pub const fn as_slug(self) -> &'static str {
+        match self {
+            Self::Appearance => "appearance",
+            Self::Wallpapers => "wallpapers",
+            Self::DisplayInput => "display-input",
+            Self::AudioCapture => "audio-capture",
+            Self::NetworkRemote => "network-remote",
+            Self::PerformanceGaming => "performance-gaming",
+            Self::StorageServices => "storage-services",
+            Self::PackagesSecurity => "packages-security",
+            Self::NotificationsKeybinds => "notifications-keybinds",
+            Self::ConfigsAudit => "configs-audit",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug.trim().to_ascii_lowercase().as_str() {
+            "appearance" | "visual-themes" | "visual_themes" | "visual" | "themes" | "theme"
+            | "language" | "locale" | "i18n" | "fonts" => Some(Self::Appearance),
+            "wallpapers" | "wallpaper" | "workshop" | "mpvpaper" | "backdrop" => {
+                Some(Self::Wallpapers)
+            }
+            "display-input" | "display_input" | "display-layout" | "display_layout" | "display"
+            | "displays" | "layout" | "monitors" | "input" | "mouse" | "touchpad" | "keyboard"
+            | "desktop" | "applications" | "default-apps" | "apps" => Some(Self::DisplayInput),
+            "audio-capture" | "audio_capture" | "audio-streams" | "audio_streams" | "audio"
+            | "streams" | "sound" | "volume" | "volume-settings" | "pipewire" | "capture"
+            | "screenshot" | "recorder" | "recording" | "ocr" => Some(Self::AudioCapture),
+            "network-remote" | "network_remote" | "network-bluetooth" | "network_bluetooth"
+            | "network" | "wifi" | "wlan" | "vpn" | "bluetooth" | "bt" | "remote" | "ssh"
+            | "tailscale" => Some(Self::NetworkRemote),
+            "performance-gaming" | "performance_gaming" | "performance-hardware"
+            | "performance_hardware" | "performance" | "hardware" | "perf" | "gaming" | "game"
+            | "gpu" | "monitor" | "processes" | "power" | "battery" | "energy" => {
+                Some(Self::PerformanceGaming)
+            }
+            "storage-services" | "storage_services" | "storage" | "disks" | "drives" | "mounts"
+            | "trash" | "services" | "systemd" | "logs" | "journal" | "journalctl" => {
+                Some(Self::StorageServices)
+            }
+            "packages-security" | "packages_security" | "packages" | "pacman" | "software"
+            | "updates" | "virtualization" | "containers" | "docker" | "podman" | "waydroid"
+            | "libvirt" | "security" | "firewall" | "polkit" | "keyring" => {
+                Some(Self::PackagesSecurity)
+            }
+            "notifications-keybinds" | "notifications_keybinds" | "notifications"
+            | "notification-rules" | "dnd" | "shortcuts" | "keybinds" | "hotkeys" | "binds"
+            | "startup" | "autostart" => Some(Self::NotificationsKeybinds),
+            "configs-audit" | "configs_audit" | "keybinds-config" | "keybinds_config"
+            | "configs" | "config" | "kdl" | "backup" | "snapshots" | "restore"
+            | "factory-reset" | "audit" | "health" | "system" | "about" | "ai" => {
+                Some(Self::ConfigsAudit)
+            }
+            _ => None,
+        }
+    }
+
+    pub const fn label(self, locale: UiLocale) -> &'static str {
+        match (self, locale) {
+            (Self::Appearance, UiLocale::ZhCn) => "外观与主题",
+            (Self::Wallpapers, UiLocale::ZhCn) => "壁纸与创意工坊",
+            (Self::DisplayInput, UiLocale::ZhCn) => "显示与输入",
+            (Self::AudioCapture, UiLocale::ZhCn) => "音频与录屏",
+            (Self::NetworkRemote, UiLocale::ZhCn) => "网络与远程",
+            (Self::PerformanceGaming, UiLocale::ZhCn) => "性能与游戏",
+            (Self::StorageServices, UiLocale::ZhCn) => "存储与服务",
+            (Self::PackagesSecurity, UiLocale::ZhCn) => "软件与安全",
+            (Self::NotificationsKeybinds, UiLocale::ZhCn) => "通知与快捷键",
+            (Self::ConfigsAudit, UiLocale::ZhCn) => "配置与系统诊断",
+            (Self::Appearance, UiLocale::EnUs) => "Appearance & Themes",
+            (Self::Wallpapers, UiLocale::EnUs) => "Wallpapers & Workshop",
+            (Self::DisplayInput, UiLocale::EnUs) => "Displays & Input",
+            (Self::AudioCapture, UiLocale::EnUs) => "Audio & Capture",
+            (Self::NetworkRemote, UiLocale::EnUs) => "Network & Remote",
+            (Self::PerformanceGaming, UiLocale::EnUs) => "Performance & Gaming",
+            (Self::StorageServices, UiLocale::EnUs) => "Storage & Services",
+            (Self::PackagesSecurity, UiLocale::EnUs) => "Packages & Security",
+            (Self::NotificationsKeybinds, UiLocale::EnUs) => "Notifications & Keybinds",
+            (Self::ConfigsAudit, UiLocale::EnUs) => "Configs & System Audit",
         }
     }
 }
@@ -134,6 +421,19 @@ impl PerfMode {
             Self::Balanced => 1024,
             Self::Performance => 512,
             Self::Gaming => 256,
+        }
+    }
+
+    pub const fn label(self, locale: UiLocale) -> &'static str {
+        match (self, locale) {
+            (Self::Eco, UiLocale::ZhCn) => "节能",
+            (Self::Balanced, UiLocale::ZhCn) => "均衡",
+            (Self::Performance, UiLocale::ZhCn) => "性能",
+            (Self::Gaming, UiLocale::ZhCn) => "游戏",
+            (Self::Eco, UiLocale::EnUs) => "Eco",
+            (Self::Balanced, UiLocale::EnUs) => "Balanced",
+            (Self::Performance, UiLocale::EnUs) => "Performance",
+            (Self::Gaming, UiLocale::EnUs) => "Gaming",
         }
     }
 }
@@ -206,6 +506,7 @@ pub enum ShellSurface {
     Launcher,
     Clipboard,
     QuickDeck,
+    AiDrawer,
     Studio(Option<StudioTab>),
     Notifications,
     PowerMenu,
@@ -217,6 +518,7 @@ impl ShellSurface {
         match self {
             Self::Launcher | Self::Clipboard => "selandia-omniray",
             Self::QuickDeck => "selandia-deck",
+            Self::AiDrawer => "selandia-ai",
             Self::Studio(_) => "selandia-studio",
             Self::Notifications => "selandia-notifications",
             Self::PowerMenu => "selandia-power",
@@ -225,7 +527,7 @@ impl ShellSurface {
     }
 }
 
-/// Introspection & synthetic stress actions for Wave 3 automated Monkey Testing.
+/// Introspection & synthetic stress actions for automated Monkey Testing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MonkeyAction {
@@ -296,6 +598,14 @@ pub struct ShellStateSnapshot {
     pub active_theme_preset: String,
     pub dark_mode: bool,
     pub wallpaper_path: Option<String>,
+    #[serde(default)]
+    pub locale: UiLocale,
+    #[serde(default)]
+    pub recording_active: bool,
+    #[serde(default)]
+    pub tray_item_count: u32,
+    #[serde(default)]
+    pub running_window_count: u32,
 }
 
 impl Default for ShellStateSnapshot {
@@ -321,6 +631,10 @@ impl Default for ShellStateSnapshot {
             active_theme_preset: "nyx_architectural".to_string(),
             dark_mode: true,
             wallpaper_path: None,
+            locale: UiLocale::ZhCn,
+            recording_active: false,
+            tray_item_count: 0,
+            running_window_count: 0,
         }
     }
 }
@@ -337,6 +651,7 @@ pub enum DaemonRequest {
     Clipboard,
     ClipboardClear,
     QuickDeck,
+    AiDrawer,
     Studio(Option<StudioTab>),
     Notifications,
     NotificationsClear,
@@ -344,6 +659,14 @@ pub enum DaemonRequest {
     PowerMenu,
     Osd(OsdPayload),
     BarToggle,
+    SetDockEdge {
+        edge: DockEdge,
+    },
+    SetLocale {
+        locale: UiLocale,
+    },
+    ScreenRecordToggle,
+    OcrCapture,
     WallpaperCycle,
     WallpaperSet {
         path: String,
@@ -355,8 +678,22 @@ pub enum DaemonRequest {
     PerfToggleAuto,
     IdleToggle,
     ReloadTheme {
+        #[serde(default)]
         preset: Option<String>,
+        #[serde(default)]
         dark: Option<bool>,
+        #[serde(default)]
+        eye_care: Option<String>,
+        #[serde(default)]
+        corner_profile: Option<String>,
+        #[serde(default)]
+        rail_edge: Option<DockEdge>,
+        #[serde(default)]
+        locale: Option<UiLocale>,
+        #[serde(default)]
+        opacity_override: Option<f32>,
+        #[serde(default)]
+        font_scale: Option<f32>,
     },
     VolumeStep {
         delta: i16,
@@ -374,6 +711,22 @@ pub enum DaemonRequest {
     SubscribeEvents,
     GetStateSnapshot,
     MonkeyProbe(MonkeyAction),
+}
+
+impl DaemonRequest {
+    /// Convenience constructor for simple preset/polarity theme reload requests.
+    pub const fn reload_theme_simple(preset: Option<String>, dark: Option<bool>) -> Self {
+        Self::ReloadTheme {
+            preset,
+            dark,
+            eye_care: None,
+            corner_profile: None,
+            rail_edge: None,
+            locale: None,
+            opacity_override: None,
+            font_scale: None,
+        }
+    }
 }
 
 /// Machine-readable RPC error classification.

@@ -9,7 +9,8 @@ pub enum GtkVersion {
 }
 
 /// Generate valid, warning-free GTK 4.24 CSS for the native Selandia Shell & Studio surfaces
-/// (`Nyx Rail`, `Quick Control Deck`, `6-Domain Studio`, `Omni-Ray`, `Notification Center`, `OSD`, `Lock`, `Power`).
+/// (`Nyx Rail`, `Quick Control Deck`, `10-Domain Studio`, `Omni-Ray`, `AI Drawer`,
+/// `Notification Center`, `OSD`, `Lock`, `Power`).
 ///
 /// Uses modern GTK 4.16+/4.24 `:root` CSS custom properties (`var(--nyx-*)`), Pango OpenType
 /// tabular numerals (`font-feature-settings: "tnum"`), and zero unsupported Web-only properties.
@@ -107,7 +108,7 @@ window.nyx-layer-transparent {{
   {tnum_rule}
 }}
 
-/* Left Architectural Edge Spine ("Nyx Rail") */
+/* Architectural Edge Spine ("Nyx Rail") & Live 4-Edge Orientation Classes */
 .nyx-rail {{
   background-color: {rail_bg};
   color: var(--nyx-ink);
@@ -115,6 +116,46 @@ window.nyx-layer-transparent {{
   border-radius: {rail_r}px;
   min-width: {rail_w}px;
   padding: 8px 4px;
+}}
+
+.nyx-rail.edge-left {{
+  border-right: {border_w}px solid var(--nyx-hairline-strong);
+  border-left: none;
+  border-top: none;
+  border-bottom: none;
+  min-width: {rail_w}px;
+  min-height: 0px;
+  padding: 8px 4px;
+}}
+
+.nyx-rail.edge-right {{
+  border-left: {border_w}px solid var(--nyx-hairline-strong);
+  border-right: none;
+  border-top: none;
+  border-bottom: none;
+  min-width: {rail_w}px;
+  min-height: 0px;
+  padding: 8px 4px;
+}}
+
+.nyx-rail.edge-top {{
+  border-bottom: {border_w}px solid var(--nyx-hairline-strong);
+  border-right: none;
+  border-left: none;
+  border-top: none;
+  min-height: 44px;
+  min-width: 0px;
+  padding: 4px 10px;
+}}
+
+.nyx-rail.edge-bottom {{
+  border-top: {border_w}px solid var(--nyx-hairline-strong);
+  border-right: none;
+  border-left: none;
+  border-bottom: none;
+  min-height: 44px;
+  min-width: 0px;
+  padding: 4px 10px;
 }}
 
 .nyx-rail-workspace {{
@@ -143,16 +184,127 @@ window.nyx-layer-transparent {{
   font-weight: 700;
 }}
 
-/* Edge-Anchored Quick Control Deck & Flyouts */
+.nyx-rail.edge-top .nyx-rail-workspace.active,
+.nyx-rail.edge-bottom .nyx-rail-workspace.active {{
+  border-left: {border_w}px solid var(--nyx-accent);
+  border-bottom: 2px solid var(--nyx-accent);
+}}
+
+/* Native SNI System Tray Pod, Running Applications Bar & Screen Recording Pill */
+.nyx-tray-pod {{
+  background-color: var(--nyx-surface-card);
+  color: var(--nyx-ink);
+  border: {border_w}px solid var(--nyx-hairline);
+  border-radius: {pill_r}px;
+  padding: 3px;
+}}
+
+.nyx-tray-btn,
+button.nyx-tray-btn {{
+  background-image: none;
+  background-color: transparent;
+  color: var(--nyx-ink-secondary);
+  border: {border_w}px solid transparent;
+  border-radius: {ctrl_r}px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 4px;
+  {motion_fast}
+}}
+
+.nyx-tray-btn:hover,
+button.nyx-tray-btn:hover {{
+  background-color: var(--nyx-surface-high);
+  color: var(--nyx-ink);
+  border-color: var(--nyx-hairline-strong);
+}}
+
+.nyx-tray-btn.attention,
+button.nyx-tray-btn.attention {{
+  border-color: var(--nyx-secondary);
+  color: var(--nyx-secondary);
+}}
+
+.nyx-app-dock-btn,
+button.nyx-app-dock-btn {{
+  background-image: none;
+  background-color: transparent;
+  color: var(--nyx-ink-secondary);
+  border: {border_w}px solid transparent;
+  border-radius: {ctrl_r}px;
+  min-width: 34px;
+  min-height: 34px;
+  padding: 4px;
+  {motion_fast}
+}}
+
+.nyx-app-dock-btn:hover,
+button.nyx-app-dock-btn:hover {{
+  background-color: var(--nyx-surface-high);
+  color: var(--nyx-ink);
+  border-color: var(--nyx-hairline);
+}}
+
+.nyx-app-dock-btn.focused,
+button.nyx-app-dock-btn.focused {{
+  background-color: var(--nyx-accent-container);
+  color: var(--nyx-on-accent-container);
+  border-color: var(--nyx-accent);
+  {spine_rule}
+}}
+
+.nyx-rail.edge-top .nyx-app-dock-btn.focused,
+.nyx-rail.edge-bottom .nyx-app-dock-btn.focused {{
+  border-left: {border_w}px solid var(--nyx-accent);
+  border-bottom: 2px solid var(--nyx-accent);
+}}
+
+.nyx-record-pill,
+button.nyx-record-pill {{
+  background-image: none;
+  background-color: var(--nyx-secondary-container);
+  color: var(--nyx-on-secondary-container);
+  border: {border_w}px solid var(--nyx-error);
+  border-radius: {pill_r}px;
+  padding: 3px 8px;
+  font-family: "{mono}", "{cjk}", monospace;
+  font-size: {overline_px}px;
+  font-weight: 700;
+  {tnum_rule}
+  {motion_fast}
+}}
+
+.nyx-record-pill:hover,
+button.nyx-record-pill:hover {{
+  background-color: var(--nyx-error);
+  color: var(--nyx-bg);
+}}
+
+/* Edge-Anchored Quick Control Deck, AI Drawer & Flyouts */
 .nyx-quick-deck,
 .nyx-notification-drawer,
-.nyx-omniray {{
+.nyx-omniray,
+.nyx-ai-drawer {{
   background-color: {deck_bg};
   color: var(--nyx-ink);
   border: {border_w}px solid var(--nyx-hairline-strong);
   border-radius: {deck_r}px;
   box-shadow: 0 {sh_y}px {sh_blur}px {sh_spread}px {shadow_color};
   padding: {gap}px;
+}}
+
+.nyx-ai-bubble {{
+  background-color: var(--nyx-surface-high);
+  color: var(--nyx-ink);
+  border: {border_w}px solid var(--nyx-hairline);
+  border-radius: {card_r}px;
+  padding: 10px 12px;
+}}
+
+.nyx-ai-bubble.user {{
+  background-color: var(--nyx-accent-container);
+  color: var(--nyx-on-accent-container);
+  border-color: var(--nyx-accent);
 }}
 
 .nyx-bento-card,
@@ -169,7 +321,7 @@ window.nyx-layer-transparent {{
   border-color: var(--nyx-hairline-strong);
 }}
 
-/* 6-Domain Spatial Studio */
+/* 10-Domain Spatial Studio */
 window.nyx-studio-window {{
   background-color: {studio_bg};
   color: var(--nyx-ink);
@@ -324,27 +476,6 @@ tooltip.background {{
 }}
 
 /* Extended Spatial Shell Widget Classes (GTK 4.24.2 Zero-Warning Verified) */
-.nyx-rail.edge-right {{
-  border-right: none;
-  border-left: {border_w}px solid var(--nyx-hairline-strong);
-}}
-
-.nyx-rail.edge-top {{
-  border-right: none;
-  border-bottom: {border_w}px solid var(--nyx-hairline-strong);
-  min-width: 0;
-  min-height: 40px;
-  padding: 4px 12px;
-}}
-
-.nyx-rail.edge-bottom {{
-  border-right: none;
-  border-top: {border_w}px solid var(--nyx-hairline-strong);
-  min-width: 0;
-  min-height: 40px;
-  padding: 4px 12px;
-}}
-
 .nyx-rail-workspace.occupied {{
   color: var(--nyx-ink-secondary);
 }}
@@ -428,6 +559,11 @@ button.nyx-action-btn.destructive {{
   border: {border_w}px solid var(--nyx-hairline);
   border-radius: {pill_r}px;
   padding: 4px 2px;
+}}
+
+.nyx-rail.edge-top .nyx-rail-capsule,
+.nyx-rail.edge-bottom .nyx-rail-capsule {{
+  padding: 2px 6px;
 }}
 
 .nyx-badge-unread {{

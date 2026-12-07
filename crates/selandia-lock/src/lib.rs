@@ -1,6 +1,5 @@
 //! Production native `ext-session-lock-v1` + Linux-PAM (`libpam.so`) + `libxkbcommon` +
-//! Cairo/Pango 4K fractional-scale-aware Wayland session locker (`selandia-lock`),
-//! completely replacing `swaylock`.
+//! Cairo/Pango 4K fractional-scale-aware Wayland session locker (`selandia-lock`).
 
 pub mod renderer;
 pub mod security;
@@ -13,16 +12,21 @@ use selandia_wayland::Proxy;
 use selandia_wayland::official::ext_session_lock_v1::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
 
 pub use renderer::{
-    AuthVisualState, BackdropCache, LockFrameParams, RenderError, paint_lockscreen_frame,
-    render_into_shm_buffer, render_offscreen_preview_png,
+    AuthVisualState, BackdropCache, LockFrameParams, RenderError, collect_lockscreen_copy,
+    paint_lockscreen_frame, render_into_shm_buffer, render_offscreen_preview_png,
 };
 pub use security::{
     LockAuthError, MAX_PASSWORD_BYTES, PAM_SERVICE_CANDIDATES, SecretPasswordBuffer,
     authenticate_current_user, candidate_pam_services, current_unix_username,
     harden_locker_process, is_process_dumpable, resolve_pam_service, volatile_zeroize,
 };
-pub use state_loader::{ClockSnapshot, LockVisualConfig, load_visual_config};
-pub use wayland_locker::{SessionLockError, run_wayland_session_locker};
+pub use state_loader::{
+    ClockSnapshot, LockVisualConfig, load_visual_config, load_visual_config_from_dir,
+    load_visual_config_with_locale,
+};
+pub use wayland_locker::{
+    SessionLockError, run_wayland_session_locker, run_wayland_session_locker_with_locale,
+};
 pub use xkb::{KeyPressAction, XkbKeyboardState};
 
 /// Verified toolkit & protocol re-exports for workspace integration.

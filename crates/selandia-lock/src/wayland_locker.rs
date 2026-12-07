@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use selandia_design::ResolvedTheme;
+use selandia_ipc::UiLocale;
 use selandia_wayland::clipboard::create_nonblocking_pipe;
 use selandia_wayland::official::ext_session_lock_v1::{
     ext_session_lock_manager_v1::ExtSessionLockManagerV1,
@@ -34,7 +35,7 @@ use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, deleg
 
 use crate::renderer::{AuthVisualState, BackdropCache, LockFrameParams, render_into_shm_buffer};
 use crate::security::{LockAuthError, SecretPasswordBuffer, authenticate_current_user};
-use crate::state_loader::ClockSnapshot;
+use crate::state_loader::{ClockSnapshot, load_visual_config};
 use crate::xkb::{KeyPressAction, XkbKeyboardState};
 
 const SHAKE_DURATION: Duration = Duration::from_millis(380);
@@ -221,6 +222,7 @@ struct LockerState {
     theme: ResolvedTheme,
     wallpaper_path: Option<PathBuf>,
     username: String,
+    locale: UiLocale,
 
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
@@ -367,7 +369,7 @@ impl LockerState {
             return;
         };
         let now = Instant::now();
-        let clock = ClockSnapshot::now();
+        let clock = ClockSnapshot::now_for_locale(self.locale);
         let auth_visual = self.current_auth_visual_state(now);
 
         let keys: Vec<u32> = self.outputs.keys().copied().collect();
@@ -449,6 +451,7 @@ impl LockerState {
             auth_state: auth_visual.clone(),
             caps_lock_active: self.caps_lock_active,
             scale_factor,
+            locale: self.locale,
         };
 
         if let Err(err) = render_into_shm_buffer(slot.as_mut_slice(), backdrop, &params) {
@@ -507,6 +510,17 @@ pub fn run_wayland_session_locker(
     wallpaper_path: Option<PathBuf>,
     username: String,
 ) -> Result<(), SessionLockError> {
+    let locale = load_visual_config(None, None, None).locale;
+    run_wayland_session_locker_with_locale(theme, wallpaper_path, username, locale)
+}
+
+/// Run the live native `ext-session-lock-v1` Wayland session locker with an explicit `UiLocale`.
+pub fn run_wayland_session_locker_with_locale(
+    theme: ResolvedTheme,
+    wallpaper_path: Option<PathBuf>,
+    username: String,
+    locale: UiLocale,
+) -> Result<(), SessionLockError> {
     let xkb = XkbKeyboardState::new().ok_or(SessionLockError::XkbInitFailed)?;
     let (pam_wakeup_read, pam_wakeup_write) = create_nonblocking_pipe()?;
     let (pam_tx, pam_rx) = mpsc::channel::<PamResultMsg>();
@@ -519,6 +533,7 @@ pub fn run_wayland_session_locker(
         theme,
         wallpaper_path,
         username,
+        locale,
         compositor: None,
         shm: None,
         seat: None,
@@ -588,7 +603,7 @@ pub fn run_wayland_session_locker(
     }
 
     let mut pam_authenticated_pending_unlock = false;
-    let mut last_rendered_minute = ClockSnapshot::now().hh_mm;
+    let mut last_rendered_minute = ClockSnapshot::now_for_locale(state.locale).hh_mm;
     let mut drain_buf = [0_u8; 64];
 
     loop {
@@ -657,7 +672,7 @@ pub fn run_wayland_session_locker(
         }
 
         // 3. Check wall-clock minute rollover or active animation frame.
-        let cur_clock = ClockSnapshot::now();
+        let cur_clock = ClockSnapshot::now_for_locale(state.locale);
         if cur_clock.hh_mm != last_rendered_minute {
             last_rendered_minute = cur_clock.hh_mm.clone();
             state.needs_redraw = true;

@@ -1,0 +1,727 @@
+use std::env;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Strict single-language UI locale (`zh_CN` pure Chinese vs `en_US` pure English).
+///
+/// Implements `AsRef<str>` returning `"zh_CN"` / `"en_US"`, enabling zero-boilerplate
+/// interoperability with `selandia_ipc::UiLocale` via [`IntoUiLocale`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UiLocale {
+    #[default]
+    #[serde(rename = "zh_CN", alias = "zh_cn", alias = "zh", alias = "ZhCn")]
+    ZhCn,
+    #[serde(rename = "en_US", alias = "en_us", alias = "en", alias = "EnUs")]
+    EnUs,
+}
+
+impl UiLocale {
+    pub const ALL: [Self; 2] = [Self::ZhCn, Self::EnUs];
+
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::ZhCn => "zh_CN",
+            Self::EnUs => "en_US",
+        }
+    }
+
+    pub fn try_from_code(code: &str) -> Option<Self> {
+        let trimmed = code.trim();
+        let base = trimmed
+            .split(['.', '@'])
+            .next()
+            .unwrap_or(trimmed)
+            .to_ascii_lowercase();
+        match base.as_str() {
+            "zh" | "zh_cn" | "zh-cn" | "zh_hans" | "zh-hans" | "chinese" => Some(Self::ZhCn),
+            "en" | "en_us" | "en-us" | "en_gb" | "en-gb" | "c" | "posix" | "english" => {
+                Some(Self::EnUs)
+            }
+            _ if base.starts_with("zh_") || base.starts_with("zh-") => Some(Self::ZhCn),
+            _ if base.starts_with("en_") || base.starts_with("en-") => Some(Self::EnUs),
+            _ => None,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Some(val) = env::var_os(key) {
+                let text = val.to_string_lossy();
+                if !text.trim().is_empty()
+                    && let Some(parsed) = Self::try_from_code(&text)
+                {
+                    return parsed;
+                }
+            }
+        }
+        Self::ZhCn
+    }
+
+    pub fn from_code(code: &str) -> Self {
+        let trimmed = code.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("system") {
+            return Self::from_env();
+        }
+        Self::try_from_code(trimmed).unwrap_or(Self::ZhCn)
+    }
+
+    pub const fn is_zh(self) -> bool {
+        matches!(self, Self::ZhCn)
+    }
+
+    pub const fn is_en(self) -> bool {
+        matches!(self, Self::EnUs)
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::ZhCn => Self::EnUs,
+            Self::EnUs => Self::ZhCn,
+        }
+    }
+
+    pub const fn native_label(self) -> &'static str {
+        match self {
+            Self::ZhCn => "简体中文",
+            Self::EnUs => "English",
+        }
+    }
+}
+
+impl AsRef<str> for UiLocale {
+    fn as_ref(&self) -> &str {
+        self.as_code()
+    }
+}
+
+impl fmt::Display for UiLocale {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_code())
+    }
+}
+
+/// Trait converting `selandia_ipc::UiLocale`, `selandia_design::UiLocale`, or `"zh_CN"`/`"en_US"`
+/// strings into [`UiLocale`].
+pub trait IntoUiLocale {
+    fn into_ui_locale(self) -> UiLocale;
+}
+
+impl<T: AsRef<str>> IntoUiLocale for T {
+    fn into_ui_locale(self) -> UiLocale {
+        UiLocale::from_code(self.as_ref())
+    }
+}
+
+/// Select the pure-Chinese (`zh`) or pure-English (`en`) static UI copy for `locale`.
+#[inline]
+pub fn tr(locale: impl IntoUiLocale, zh: &'static str, en: &'static str) -> &'static str {
+    match locale.into_ui_locale() {
+        UiLocale::ZhCn => zh,
+        UiLocale::EnUs => en,
+    }
+}
+
+/// Select borrowed pure-Chinese (`zh`) or pure-English (`en`) UI copy for `locale`.
+#[inline]
+pub fn tr_str<'a>(locale: impl IntoUiLocale, zh: &'a str, en: &'a str) -> &'a str {
+    match locale.into_ui_locale() {
+        UiLocale::ZhCn => zh,
+        UiLocale::EnUs => en,
+    }
+}
+
+/// Const-friendly selector for compile-time single-language copy tables.
+#[inline]
+pub const fn tr_const(locale: UiLocale, zh: &'static str, en: &'static str) -> &'static str {
+    match locale {
+        UiLocale::ZhCn => zh,
+        UiLocale::EnUs => en,
+    }
+}
+
+/// Return `true` if `ch` is a CJK ideograph, Kana, Hangul, or CJK fullwidth punctuation glyph.
+pub const fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF01..=0xFF60
+            | 0x20000..=0x2CEAF
+    )
+}
+
+/// Return `true` if `text` contains any CJK character or CJK fullwidth punctuation.
+pub fn contains_cjk(text: &str) -> bool {
+    text.chars().any(is_cjk_char)
+}
+
+/// Defect classification returned by [`validate_single_language_copy`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CopyViolation {
+    #[error("forbidden meta/report phrase '{phrase}' found in UI copy: {text:?}")]
+    ForbiddenMetaPhrase { phrase: &'static str, text: String },
+
+    #[error("CJK characters are forbidden in en_US UI copy: {text:?}")]
+    CjkInEnglishCopy { text: String },
+
+    #[error("mixed bilingual ' · ' / ' / ' concatenation forbidden in zh_CN UI copy: {text:?}")]
+    BilingualConcatenation { text: String },
+
+    #[error("non-proper-noun English word '{token}' forbidden in zh_CN UI copy: {text:?}")]
+    DisallowedEnglishInChinese { token: String, text: String },
+}
+
+const FORBIDDEN_META_CJK: &[&str] = &["取代", "旧面板", "非单纯换色", "零子进程", "旧版"];
+
+const FORBIDDEN_META_ASCII_LOWER: &[&str] = &[
+    "ext-session-lock",
+    "domain 01",
+    "domain 02",
+    "domain 03",
+    "domain 04",
+    "domain 05",
+    "domain 06",
+    "domain 07",
+    "domain 08",
+    "domain 09",
+    "domain 10",
+    "01 blueprint",
+];
+
+/// Strict allowlist of genuine technical acronyms, hardware/software proper nouns, and keyboard
+/// keycap names permitted in Latin script inside `zh_CN` UI copy.
+const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
+    // Network & Connectivity
+    "Wi-Fi",
+    "WiFi",
+    "WLAN",
+    "LAN",
+    "WAN",
+    "DNS",
+    "DHCP",
+    "IPv4",
+    "IPv6",
+    "IP",
+    "MAC",
+    "MTU",
+    "SSH",
+    "VPN",
+    "WireGuard",
+    "Tailscale",
+    "Bluetooth",
+    "BLE",
+    "LDAC",
+    "aptX",
+    "AAC",
+    "SBC",
+    // Audio, Media & Desktop Bus
+    "PipeWire",
+    "WirePlumber",
+    "PulseAudio",
+    "ALSA",
+    "EasyEffects",
+    "MPRIS",
+    "DBus",
+    "D-Bus",
+    "SNI",
+    "OSD",
+    "HUD",
+    // Compositor, Toolkits & Input Methods
+    "Wayland",
+    "XWayland",
+    "X11",
+    "Niri",
+    "KDL",
+    "GTK",
+    "GTK3",
+    "GTK4",
+    "Libadwaita",
+    "Qt",
+    "Qt5",
+    "Qt6",
+    "Qt6ct",
+    "KDE",
+    "Fcitx5",
+    "XKB",
+    "IME",
+    // Ecosystem Applications & System Tools
+    "Alacritty",
+    "Fish",
+    "Bash",
+    "Zsh",
+    "btop",
+    "cava",
+    "mpv",
+    "mpvpaper",
+    "satty",
+    "grim",
+    "slurp",
+    "tesseract",
+    "Steam",
+    "Docker",
+    "Podman",
+    "Waydroid",
+    "Libvirt",
+    "KVM",
+    "QEMU",
+    "systemd",
+    "journalctl",
+    "pacman",
+    "AUR",
+    "paru",
+    "Flatpak",
+    "Polkit",
+    "PAM",
+    "UFW",
+    "firewalld",
+    "UDisks2",
+    "scx",
+    "scx-scheds",
+    "GameMode",
+    "gamemoded",
+    // Display, Storage & Silicon Hardware
+    "VRR",
+    "HDR",
+    "SDR",
+    "DDC/CI",
+    "DDC",
+    "CI",
+    "EDID",
+    "DP",
+    "HDMI",
+    "eDP",
+    "USB",
+    "USB-C",
+    "Thunderbolt",
+    "PCIe",
+    "NVMe",
+    "SSD",
+    "SATA",
+    "SMART",
+    "ZRAM",
+    "Swap",
+    "Btrfs",
+    "ext4",
+    "CPU",
+    "GPU",
+    "iGPU",
+    "dGPU",
+    "VRAM",
+    "RAM",
+    "DDR4",
+    "DDR5",
+    "Intel",
+    "Arc",
+    "B580",
+    "AMD",
+    "NVIDIA",
+    "Xe",
+    "xe",
+    "VA-API",
+    "VAAPI",
+    "Vulkan",
+    "OpenGL",
+    "DRM",
+    "Mesa",
+    // Color Science, Formats & AI
+    "OKLCH",
+    "sRGB",
+    "RGB",
+    "RGBA",
+    "HEX",
+    "ANSI",
+    "WCAG",
+    "AA",
+    "AAA",
+    "DPI",
+    "HiDPI",
+    "FPS",
+    "AI",
+    "LLM",
+    "API",
+    "SSE",
+    "TLS",
+    "URL",
+    "HTTP",
+    "HTTPS",
+    "JSON",
+    "TOML",
+    "YAML",
+    "INI",
+    "SQL",
+    "SQLite",
+    "WAL",
+    "OCR",
+    "PNG",
+    "JPG",
+    "JPEG",
+    "WEBP",
+    "SVG",
+    "MP4",
+    "MKV",
+    "WEBM",
+    "OpenAI",
+    "Gemini",
+    "DeepSeek",
+    "Ollama",
+    // Suite & Brand Proper Nouns
+    "Selandia",
+    "Nyx",
+    "Miku",
+    "Studio",
+    "Omni-Ray",
+    "Arch",
+    "Linux",
+    // Keyboard Keycap Proper Names (excluding directional words like Left/Right!)
+    "Mod",
+    "Super",
+    "Ctrl",
+    "Alt",
+    "Shift",
+    "Tab",
+    "Esc",
+    "Escape",
+    "Enter",
+    "Return",
+    "Space",
+    "Backspace",
+    "Delete",
+    "Del",
+    "Home",
+    "End",
+    "PgUp",
+    "PgDn",
+    "CapsLock",
+    "PrtSc",
+    "Print",
+];
+
+fn is_numeric_unit_or_version(token: &str) -> bool {
+    if let Some(rest) = token.strip_prefix('v').or_else(|| token.strip_prefix('V'))
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+    {
+        return true;
+    }
+
+    // Screen resolutions like `3840x2160` or scale factors like `1.25x`.
+    if let Some((lhs, rhs)) = token.split_once('x').or_else(|| token.split_once('X'))
+        && !lhs.is_empty()
+        && lhs.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && rhs.chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+
+    // Output connector IDs like `DP-6`, `HDMI-A-1`, `eDP-1`, `card0`, `F1`..`F12`.
+    for prefix in ["DP-", "HDMI-", "eDP-", "DVI-", "USB-", "card", "renderD", "nvme", "F"] {
+        if let Some(rest) = token.strip_prefix(prefix)
+            && !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '-' || c == 'A' || c == 'B' || c == 'n' || c == 'p')
+        {
+            return true;
+        }
+    }
+
+    // Numeric measurements with technical units (`160Hz`, `48kHz`, `512MiB`, `14ms`, `65°C`, `4K`, `1080p`).
+    let num_end = token
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+'))
+        .unwrap_or(token.len());
+    if num_end == 0 {
+        return false;
+    }
+    let unit = token[num_end..].trim_start_matches('°');
+    matches!(
+        unit,
+        "Hz" | "kHz"
+            | "MHz"
+            | "GHz"
+            | "ms"
+            | "us"
+            | "ns"
+            | "s"
+            | "m"
+            | "h"
+            | "px"
+            | "pt"
+            | "B"
+            | "KB"
+            | "KiB"
+            | "MB"
+            | "MiB"
+            | "GB"
+            | "GiB"
+            | "TB"
+            | "TiB"
+            | "bps"
+            | "Kbps"
+            | "Mbps"
+            | "Gbps"
+            | "W"
+            | "mW"
+            | "V"
+            | "mV"
+            | "A"
+            | "mA"
+            | "C"
+            | "K"
+            | "p"
+            | "x"
+    )
+}
+
+fn is_keychord_token(token: &str) -> bool {
+    let Some((first, rest)) = token.split_once('+') else {
+        return false;
+    };
+    !rest.is_empty()
+        && matches!(
+            first,
+            "Mod" | "Super" | "Ctrl" | "Alt" | "Shift" | "XF86"
+        )
+}
+
+fn is_allowed_zh_latin_token(raw_token: &str) -> bool {
+    let trimmed = raw_token.trim_matches(|c: char| {
+        matches!(
+            c,
+            ',' | '.' | ':' | ';' | '!' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\''
+        )
+    });
+    if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_ascii_alphabetic()) {
+        return true;
+    }
+    // User handles (`@SelandiaNyx`), hex colors (`#39c5bb`), and POSIX paths (`/etc/...`, `~/.config/...`).
+    if trimmed.starts_with('@') && trimmed.len() > 1 {
+        return true;
+    }
+    if let Some(hex) = trimmed.strip_prefix('#')
+        && matches!(hex.len(), 6 | 8)
+        && hex.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return true;
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with("~/") {
+        return true;
+    }
+    if is_keychord_token(trimmed) || is_numeric_unit_or_version(trimmed) {
+        return true;
+    }
+    if ALLOWED_ZH_LATIN_PROPER_NOUNS.contains(&trimmed) {
+        return true;
+    }
+    // Slash-joined proper nouns such as `GTK3/GTK4`, `VA-API/Vulkan`, `SSH/Tailscale`.
+    if trimmed.contains('/')
+        && trimmed
+            .split('/')
+            .all(|part| !part.is_empty() && ALLOWED_ZH_LATIN_PROPER_NOUNS.contains(&part))
+    {
+        return true;
+    }
+    false
+}
+
+/// Validate that a user-facing UI string strictly obeys single-language rules for `locale`
+/// and contains zero engineering report / comparison meta-copy.
+pub fn validate_single_language_copy(
+    locale: impl IntoUiLocale,
+    text: &str,
+) -> Result<(), CopyViolation> {
+    let loc = locale.into_ui_locale();
+
+    for &phrase in FORBIDDEN_META_CJK {
+        if text.contains(phrase) {
+            return Err(CopyViolation::ForbiddenMetaPhrase {
+                phrase,
+                text: text.to_string(),
+            });
+        }
+    }
+
+    let lower = text.to_ascii_lowercase();
+    for &phrase in FORBIDDEN_META_ASCII_LOWER {
+        if lower.contains(phrase) {
+            return Err(CopyViolation::ForbiddenMetaPhrase {
+                phrase,
+                text: text.to_string(),
+            });
+        }
+    }
+
+    match loc {
+        UiLocale::EnUs => {
+            if contains_cjk(text) {
+                return Err(CopyViolation::CjkInEnglishCopy {
+                    text: text.to_string(),
+                });
+            }
+            Ok(())
+        }
+        UiLocale::ZhCn => {
+            // Detect side-by-side `" · "` or `" / "` bilingual concatenation where one side has CJK
+            // and another side is non-CJK English prose.
+            for sep in ['·', '|'] {
+                if text.contains(sep) {
+                    let parts: Vec<&str> = text.split(sep).map(str::trim).collect();
+                    let any_cjk = parts.iter().any(|p| contains_cjk(p));
+                    if any_cjk {
+                        for part in &parts {
+                            if !part.is_empty()
+                                && !contains_cjk(part)
+                                && part.chars().any(|c| c.is_ascii_alphabetic())
+                                && !part
+                                    .split_whitespace()
+                                    .all(is_allowed_zh_latin_token)
+                            {
+                                return Err(CopyViolation::BilingualConcatenation {
+                                    text: text.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Every ASCII word inside `zh_CN` copy MUST be a genuine proper noun, technical acronym,
+            // keycap/keychord, handle, hex color, path, or numeric unit!
+            let mut token = String::new();
+            for ch in text.chars() {
+                if ch.is_ascii_alphanumeric()
+                    || matches!(ch, '_' | '+' | '-' | '/' | '.' | '@' | '#' | '°')
+                {
+                    token.push(ch);
+                } else if !token.is_empty() {
+                    if !is_allowed_zh_latin_token(&token) {
+                        return Err(CopyViolation::DisallowedEnglishInChinese {
+                            token,
+                            text: text.to_string(),
+                        });
+                    }
+                    token.clear();
+                }
+            }
+            if !token.is_empty() && !is_allowed_zh_latin_token(&token) {
+                return Err(CopyViolation::DisallowedEnglishInChinese {
+                    token,
+                    text: text.to_string(),
+                });
+            }
+
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tr_helper_selects_strict_active_locale() {
+        assert_eq!(tr(UiLocale::ZhCn, "外观与主题", "Appearance & Themes"), "外观与主题");
+        assert_eq!(
+            tr(UiLocale::EnUs, "外观与主题", "Appearance & Themes"),
+            "Appearance & Themes"
+        );
+        assert_eq!(tr("zh_CN", "左侧", "Left"), "左侧");
+        assert_eq!(tr("en_US", "左侧", "Left"), "Left");
+    }
+
+    #[test]
+    fn validator_catches_all_forbidden_bilingual_and_meta_defects() {
+        let forbidden_zh = [
+            "视觉与主题 · Visual & Themes",
+            "应用 Apps",
+            "节能 Eco",
+            "左侧 Left",
+            "输入密码解锁 · Type to unlock",
+            "12月07日 星期一 · MON 07 DEC",
+            "夜序建筑蓝图 · 01 Blueprint",
+            "大写锁定已开启 · CAPS LOCK ON",
+            "LOCKED SESSION · 已安全锁定",
+            "取代25页旧面板",
+            "非单纯换色",
+            "零子进程",
+            "旧版设置迁移",
+            "DOMAIN 01 // 外观",
+            "SELANDIA NYX // EXT-SESSION-LOCK-V1",
+        ];
+
+        for bad in forbidden_zh {
+            assert!(
+                validate_single_language_copy(UiLocale::ZhCn, bad).is_err(),
+                "expected ZhCn validator to reject: {bad:?}"
+            );
+        }
+
+        let forbidden_en = [
+            "Visual & Themes · 视觉与主题",
+            "Session Locked · 已安全锁定",
+            "初音青蓝图",
+            "Enter password（输入密码）",
+            "DOMAIN 01 // APPEARANCE",
+            "SELANDIA NYX // EXT-SESSION-LOCK-V1",
+        ];
+
+        for bad in forbidden_en {
+            assert!(
+                validate_single_language_copy(UiLocale::EnUs, bad).is_err(),
+                "expected EnUs validator to reject: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validator_accepts_pure_single_language_and_technical_proper_nouns() {
+        let valid_zh = [
+            "已安全锁定",
+            "12月08日 星期二",
+            "输入密码解锁",
+            "Esc 清空 · Enter 解锁",
+            "@SelandiaNyx · Esc 清空 · Enter 解锁",
+            "Wi-Fi 与远程访问",
+            "PipeWire 低延迟音频与录屏",
+            "Intel Arc B580 硬件编解码",
+            "DDC/CI 外接显示器亮度与 VRR 自适应刷新率",
+            "NVMe 温度监控与 DDR5 内存占用",
+            "Niri 窗口合成器与 Fcitx5 输入法同步",
+            "Mod+Space 启动器与剪贴板",
+            "3840x2160 @ 160Hz (1.25x)",
+        ];
+
+        for good in valid_zh {
+            assert_eq!(
+                validate_single_language_copy(UiLocale::ZhCn, good),
+                Ok(()),
+                "expected ZhCn validator to accept: {good:?}"
+            );
+        }
+
+        let valid_en = [
+            "Session Locked",
+            "Tue, Dec 08",
+            "Enter password to unlock",
+            "Esc Clear · Enter Unlock",
+            "@SelandiaNyx · Esc Clear · Enter Unlock",
+            "Appearance & Themes",
+            "Intel Arc B580 Hardware Encoder",
+        ];
+
+        for good in valid_en {
+            assert_eq!(
+                validate_single_language_copy(UiLocale::EnUs, good),
+                Ok(()),
+                "expected EnUs validator to accept: {good:?}"
+            );
+        }
+    }
+}
