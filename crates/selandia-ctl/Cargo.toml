@@ -5,13 +5,20 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Sub-millisecond Unix socket CLI controller & monkey probe client for Selandia Shell"
+description = "Sub-millisecond Unix socket CLI controller & 5-stage chaos monkey harness for Selandia Shell"
 
 [lints]
 workspace = true
 
 [dependencies]
+libc = { workspace = true }
+selandia-design = { workspace = true }
 selandia-ipc = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+wayland-client = { workspace = true }
+wayland-protocols-misc = { workspace = true }
+wayland-protocols-wlr = { workspace = true }
+zbus = { workspace = true }

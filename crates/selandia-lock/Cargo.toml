@@ -5,18 +5,26 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Native ext-session-lock-v1 + libpam FFI + GTK4 Wayland session locker"
+description = "Native ext-session-lock-v1 + libpam + libxkbcommon + Cairo/Pango Wayland session locker"
 
 [lints]
 workspace = true
 
 [dependencies]
+cairo-rs = { workspace = true, features = ["png"] }
+gdk4 = { workspace = true }
+glib = { workspace = true }
 gtk4 = { workspace = true }
 libc = { workspace = true }
+pango = { workspace = true }
 selandia-design = { workspace = true }
 selandia-ipc = { workspace = true }
 selandia-sys = { workspace = true }
 selandia-wayland = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }
 wayland-client = { workspace = true }
 wayland-protocols = { workspace = true }

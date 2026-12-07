@@ -66,7 +66,7 @@ window-rule {{
     shadow {{ on; softness {sh_blur}; spread {sh_spread}; offset x=0 y={sh_y}; color "{shadow_hex}"; }}
 }}
 layer-rule {{
-    match namespace="^selandia-(deck|omniray|notifications|osd|power)$"
+    match namespace="^selandia-(deck|omniray|notifications|toast|osd|power|polkit)$"
     geometry-corner-radius {deck_r}
     shadow {{ on; softness {sh_blur}; spread {sh_spread}; offset x=0 y={sh_y}; color "{shadow_hex}"; }}
     background-effect {{
@@ -82,7 +82,7 @@ layer-rule {{
     background-effect {{ blur {blur_bool}; xray {xray_bool}; noise 0; }}
 }}
 layer-rule {{
-    match namespace="^selandia-(notifications|omniray|polkit)$"
+    match namespace="^selandia-(osd|toast|notifications|omniray|polkit)$"
     block-out-from "screencast"
 }}
 "##,
@@ -630,4 +630,72 @@ pub fn write_cross_app_themes(
     }
 
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+    use crate::presets::all_presets;
+    use crate::tokens::{ColorMode, EyeCareMode};
+
+    #[test]
+    fn render_niri_kdl_includes_toast_rules_and_validates_with_niri() {
+        let sandbox = std::env::temp_dir().join(format!(
+            "selandia-niri-kdl-validate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&sandbox).unwrap();
+
+        let has_niri = Command::new("niri")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+
+        for preset in all_presets() {
+            for mode in [ColorMode::Dark, ColorMode::Light] {
+                let theme = preset.resolve(mode, EyeCareMode::Comfort, false);
+                let kdl = render_niri_kdl(&theme);
+
+                assert!(
+                    kdl.contains(
+                        r#"match namespace="^selandia-(deck|omniray|notifications|toast|osd|power|polkit)$""#
+                    ),
+                    "missing selandia-toast in floating layer-rule:\n{kdl}"
+                );
+                assert!(
+                    kdl.contains(
+                        r#"match namespace="^selandia-(osd|toast|notifications|omniray|polkit)$""#
+                    ),
+                    "missing selandia-toast in screencast block-out layer-rule:\n{kdl}"
+                );
+                assert!(kdl.contains(r#"block-out-from "screencast""#));
+
+                if has_niri {
+                    let kdl_path = sandbox.join(format!("{}-{}.kdl", preset.id, mode.as_str()));
+                    fs::write(&kdl_path, &kdl).unwrap();
+                    let out = Command::new("niri")
+                        .args(["validate", "-c"])
+                        .arg(&kdl_path)
+                        .output()
+                        .expect("failed to execute niri validate");
+                    assert!(
+                        out.status.success(),
+                        "niri validate failed for {} ({:?}): stdout={} stderr={}",
+                        preset.id,
+                        mode,
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr),
+                    );
+                }
+            }
+        }
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
 }

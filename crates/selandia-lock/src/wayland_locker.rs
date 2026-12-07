@@ -1,0 +1,1066 @@
+//! Pure-Rust Wayland `ext-session-lock-v1` + `wp-fractional-scale-v1` + `wp-viewporter` +
+//! double-buffered `wl_shm` (`ARGB8888`) session locker state machine with hotplug safety.
+
+use std::collections::HashMap;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::path::PathBuf;
+use std::ptr;
+use std::sync::mpsc::{self, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use selandia_design::ResolvedTheme;
+use selandia_wayland::clipboard::create_nonblocking_pipe;
+use selandia_wayland::official::ext_session_lock_v1::{
+    ext_session_lock_manager_v1::ExtSessionLockManagerV1,
+    ext_session_lock_surface_v1::{self, ExtSessionLockSurfaceV1},
+    ext_session_lock_v1::{self, ExtSessionLockV1},
+};
+use selandia_wayland::official::wp_fractional_scale_v1::{
+    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
+use selandia_wayland::official::wp_viewporter::{
+    wp_viewport::WpViewport,
+    wp_viewporter::WpViewporter,
+};
+use thiserror::Error;
+use wayland_client::protocol::{
+    wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_surface,
+};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
+
+use crate::renderer::{AuthVisualState, BackdropCache, LockFrameParams, render_into_shm_buffer};
+use crate::security::{LockAuthError, SecretPasswordBuffer, authenticate_current_user};
+use crate::state_loader::ClockSnapshot;
+use crate::xkb::{KeyPressAction, XkbKeyboardState};
+
+const SHAKE_DURATION: Duration = Duration::from_millis(380);
+const ERROR_BANNER_DURATION: Duration = Duration::from_millis(3200);
+
+#[derive(Debug, Error)]
+pub enum SessionLockError {
+    #[error("Wayland connection failed: {0}")]
+    Connect(#[from] wayland_client::ConnectError),
+
+    #[error("Wayland dispatch failed: {0}")]
+    Dispatch(#[from] wayland_client::DispatchError),
+
+    #[error("Wayland wire error: {0}")]
+    Backend(#[from] wayland_client::backend::WaylandError),
+
+    #[error("compositor missing required global '{0}'")]
+    MissingGlobal(&'static str),
+
+    #[error("compositor denied session lock (`ext_session_lock_v1.finished` before `locked`)")]
+    LockRejectedByCompositor,
+
+    #[error("failed to initialize libxkbcommon keyboard context")]
+    XkbInitFailed,
+
+    #[error("system I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+struct ShmBufferSlot {
+    width: i32,
+    height: i32,
+    byte_len: usize,
+    mmap_ptr: *mut u8,
+    _fd: OwnedFd,
+    pool: wl_shm_pool::WlShmPool,
+    buffer: wl_buffer::WlBuffer,
+    busy: bool,
+}
+
+impl ShmBufferSlot {
+    fn allocate(
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<LockerState>,
+        output_name: u32,
+        slot_idx: usize,
+        width: i32,
+        height: i32,
+    ) -> io::Result<Self> {
+        let stride = width
+            .checked_mul(4)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SHM stride overflow"))?;
+        let byte_len = (stride as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SHM size overflow"))?;
+
+        // SAFETY: `memfd_create` creates an anonymous RAM-backed file with `MFD_CLOEXEC`.
+        let raw_fd = unsafe { libc::memfd_create(c"selandia-lock-shm".as_ptr(), libc::MFD_CLOEXEC) };
+        if raw_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw_fd` is a fresh owned descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+        // SAFETY: Size the anonymous SHM file to exact `byte_len`.
+        if unsafe { libc::ftruncate(fd.as_raw_fd(), byte_len as libc::off_t) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        // SAFETY: Map writable shared memory for zero-copy Cairo ARGB8888 rendering.
+        let ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                byte_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+
+        let pool = shm.create_pool(fd.as_fd(), byte_len as i32, qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            width,
+            height,
+            stride,
+            wl_shm::Format::Argb8888,
+            qh,
+            (output_name, slot_idx),
+        );
+
+        Ok(Self {
+            width,
+            height,
+            byte_len,
+            mmap_ptr: ptr.cast::<u8>(),
+            _fd: fd,
+            pool,
+            buffer,
+            busy: false,
+        })
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `self.mmap_ptr` is mapped `PROT_READ | PROT_WRITE` for `self.byte_len` bytes,
+        // and we only mutate slots whose `self.busy == false`.
+        unsafe { std::slice::from_raw_parts_mut(self.mmap_ptr, self.byte_len) }
+    }
+}
+
+impl Drop for ShmBufferSlot {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+        self.pool.destroy();
+        if !self.mmap_ptr.is_null() && self.byte_len > 0 {
+            // SAFETY: `mmap_ptr` and `byte_len` came from `libc::mmap` in `allocate`.
+            unsafe {
+                let _ = libc::munmap(self.mmap_ptr.cast::<libc::c_void>(), self.byte_len);
+            }
+            self.mmap_ptr = ptr::null_mut();
+        }
+    }
+}
+
+struct LockedOutputSurface {
+    output: wl_output::WlOutput,
+    wl_surface: wl_surface::WlSurface,
+    lock_surface: ExtSessionLockSurfaceV1,
+    viewport: Option<WpViewport>,
+    fractional_scale: Option<WpFractionalScaleV1>,
+    logical_width: u32,
+    logical_height: u32,
+    buffer_scale_int: i32,
+    preferred_scale_120: Option<u32>,
+    configured: bool,
+    slots: [Option<ShmBufferSlot>; 2],
+    backdrop: Option<BackdropCache>,
+}
+
+impl LockedOutputSurface {
+    fn physical_dimensions(&self) -> (i32, i32, f64) {
+        let lw = self.logical_width.max(1);
+        let lh = self.logical_height.max(1);
+
+        if let (Some(scale_120), Some(_)) = (self.preferred_scale_120, &self.viewport)
+            && scale_120 > 0
+        {
+            let pw = ((u64::from(lw) * u64::from(scale_120) + 60) / 120).max(1) as i32;
+            let ph = ((u64::from(lh) * u64::from(scale_120) + 60) / 120).max(1) as i32;
+            let factor = f64::from(scale_120) / 120.0;
+            return (pw, ph, factor);
+        }
+
+        let s = self.buffer_scale_int.clamp(1, 4);
+        ((lw as i32) * s, (lh as i32) * s, f64::from(s))
+    }
+
+    fn destroy_all(mut self) {
+        self.slots = [None, None];
+        self.lock_surface.destroy();
+        if let Some(fs) = self.fractional_scale.take() {
+            fs.destroy();
+        }
+        if let Some(vp) = self.viewport.take() {
+            vp.destroy();
+        }
+        self.wl_surface.destroy();
+        if wayland_client::Proxy::version(&self.output) >= 3 {
+            self.output.release();
+        }
+    }
+}
+
+enum PamResultMsg {
+    Authenticated,
+    Rejected(LockAuthError),
+}
+
+struct LockerState {
+    theme: ResolvedTheme,
+    wallpaper_path: Option<PathBuf>,
+    username: String,
+
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    seat: Option<wl_seat::WlSeat>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    lock_manager: Option<ExtSessionLockManagerV1>,
+    fractional_manager: Option<WpFractionalScaleManagerV1>,
+    viewporter: Option<WpViewporter>,
+
+    session_lock: Option<ExtSessionLockV1>,
+    pending_outputs: Vec<(u32, wl_output::WlOutput)>,
+    outputs: HashMap<u32, LockedOutputSurface>,
+
+    xkb: XkbKeyboardState,
+    password: SecretPasswordBuffer,
+    caps_lock_active: bool,
+    repeat_rate_hz: i32,
+    repeat_delay_ms: i32,
+    held_backspace_since: Option<Instant>,
+    last_backspace_repeat: Option<Instant>,
+
+    is_locked: bool,
+    lock_finished: bool,
+    unlocked_cleanly: bool,
+    verifying: bool,
+    verifying_started: Option<Instant>,
+    verifying_char_count: usize,
+    failed_attempts: u32,
+    error_started: Option<Instant>,
+    start_instant: Instant,
+    needs_redraw: bool,
+
+    pam_tx: mpsc::Sender<PamResultMsg>,
+    pam_wakeup_write: OwnedFd,
+}
+
+impl LockerState {
+    fn bind_lock_surface_for_output(
+        &mut self,
+        output_name: u32,
+        output: wl_output::WlOutput,
+        qh: &QueueHandle<Self>,
+    ) {
+        if self.outputs.contains_key(&output_name) {
+            return;
+        }
+        let (Some(comp), Some(session_lock)) = (&self.compositor, &self.session_lock) else {
+            self.pending_outputs.push((output_name, output));
+            return;
+        };
+
+        let wl_surface = comp.create_surface(qh, ());
+        let viewport = self
+            .viewporter
+            .as_ref()
+            .map(|vp| vp.get_viewport(&wl_surface, qh, ()));
+        let fractional_scale = self
+            .fractional_manager
+            .as_ref()
+            .map(|fm| fm.get_fractional_scale(&wl_surface, qh, output_name));
+
+        // Note per `ext-session-lock-v1`: NEVER commit `wl_surface` before `ack_configure`!
+        let lock_surface = session_lock.get_lock_surface(&wl_surface, &output, qh, output_name);
+
+        self.outputs.insert(
+            output_name,
+            LockedOutputSurface {
+                output,
+                wl_surface,
+                lock_surface,
+                viewport,
+                fractional_scale,
+                logical_width: 0,
+                logical_height: 0,
+                buffer_scale_int: 1,
+                preferred_scale_120: None,
+                configured: false,
+                slots: [None, None],
+                backdrop: None,
+            },
+        );
+    }
+
+    fn current_auth_visual_state(&self, now: Instant) -> AuthVisualState {
+        if self.verifying {
+            let phase = self
+                .verifying_started
+                .map(|t0| now.saturating_duration_since(t0).as_secs_f64() * 1.4)
+                .unwrap_or(0.0)
+                .fract();
+            return AuthVisualState::Verifying {
+                char_count: self.verifying_char_count,
+                spinner_phase: phase,
+            };
+        }
+
+        if let Some(err_t0) = self.error_started {
+            let elapsed = now.saturating_duration_since(err_t0);
+            if elapsed < ERROR_BANNER_DURATION {
+                let shake = if elapsed < SHAKE_DURATION && !self.theme.reduced_motion {
+                    let u = elapsed.as_secs_f64() / SHAKE_DURATION.as_secs_f64();
+                    16.0 * (-4.2 * u).exp() * (u * 4.0 * std::f64::consts::PI).sin()
+                } else {
+                    0.0
+                };
+                return AuthVisualState::Error {
+                    failed_attempts: self.failed_attempts,
+                    shake_offset_px: shake,
+                };
+            }
+        }
+
+        if !self.password.is_empty() {
+            AuthVisualState::Typing {
+                char_count: self.password.char_count(),
+            }
+        } else {
+            let breath = if self.theme.reduced_motion {
+                0.25
+            } else {
+                (now.saturating_duration_since(self.start_instant).as_secs_f64() / 3.8).fract()
+            };
+            AuthVisualState::Idle {
+                breath_phase: breath,
+            }
+        }
+    }
+
+    fn is_animating(&self, now: Instant) -> bool {
+        if self.verifying {
+            return true;
+        }
+        if let Some(err_t0) = self.error_started
+            && now.saturating_duration_since(err_t0) < SHAKE_DURATION
+            && !self.theme.reduced_motion
+        {
+            return true;
+        }
+        false
+    }
+
+    fn render_all_configured_outputs(&mut self, qh: &QueueHandle<Self>) {
+        let Some(shm) = self.shm.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        let clock = ClockSnapshot::now();
+        let auth_visual = self.current_auth_visual_state(now);
+
+        let keys: Vec<u32> = self.outputs.keys().copied().collect();
+        for name in keys {
+            self.render_single_output(name, &shm, qh, &clock, &auth_visual);
+        }
+        self.needs_redraw = false;
+    }
+
+    fn render_single_output(
+        &mut self,
+        output_name: u32,
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<Self>,
+        clock: &ClockSnapshot,
+        auth_visual: &AuthVisualState,
+    ) {
+        let Some(out) = self.outputs.get_mut(&output_name) else {
+            return;
+        };
+        if !out.configured || out.logical_width == 0 || out.logical_height == 0 {
+            return;
+        }
+
+        let (phys_w, phys_h, scale_factor) = out.physical_dimensions();
+
+        // Rebuild cached wallpaper backdrop only if physical output resolution changed.
+        if out
+            .backdrop
+            .as_ref()
+            .is_none_or(|b| b.dimensions() != (phys_w, phys_h))
+        {
+            match BackdropCache::build(
+                phys_w,
+                phys_h,
+                scale_factor,
+                &self.theme,
+                self.wallpaper_path.as_deref(),
+            ) {
+                Ok(cache) => out.backdrop = Some(cache),
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to build lockscreen backdrop");
+                    return;
+                }
+            }
+        }
+
+        // Pick a free double-buffer slot (`0` or `1`), reallocating if dimensions changed.
+        let chosen_idx = if out.slots[0].as_ref().is_none_or(|s| !s.busy) {
+            0
+        } else if out.slots[1].as_ref().is_none_or(|s| !s.busy) {
+            1
+        } else {
+            // Both buffers still held by compositor; reallocate slot 0 cleanly.
+            0
+        };
+
+        let needs_alloc = out.slots[chosen_idx]
+            .as_ref()
+            .is_none_or(|s| s.busy || s.width != phys_w || s.height != phys_h);
+        if needs_alloc {
+            match ShmBufferSlot::allocate(shm, qh, output_name, chosen_idx, phys_w, phys_h) {
+                Ok(slot) => out.slots[chosen_idx] = Some(slot),
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to allocate Wayland SHM lock buffer");
+                    return;
+                }
+            }
+        }
+
+        let (Some(backdrop), Some(slot)) = (&out.backdrop, &mut out.slots[chosen_idx]) else {
+            return;
+        };
+
+        let params = LockFrameParams {
+            theme: &self.theme,
+            username: &self.username,
+            clock,
+            auth_state: auth_visual.clone(),
+            caps_lock_active: self.caps_lock_active,
+            scale_factor,
+        };
+
+        if let Err(err) = render_into_shm_buffer(slot.as_mut_slice(), backdrop, &params) {
+            tracing::error!(error = %err, "failed to paint lockscreen SHM buffer");
+            return;
+        }
+
+        if let Some(vp) = &out.viewport {
+            vp.set_destination(out.logical_width as i32, out.logical_height as i32);
+            out.wl_surface.set_buffer_scale(1);
+        } else {
+            out.wl_surface
+                .set_buffer_scale(out.buffer_scale_int.clamp(1, 4));
+        }
+
+        slot.busy = true;
+        out.wl_surface.attach(Some(&slot.buffer), 0, 0);
+        out.wl_surface.damage_buffer(0, 0, phys_w, phys_h);
+        out.wl_surface.commit();
+    }
+
+    fn submit_password(&mut self) {
+        if self.verifying {
+            return;
+        }
+        let char_count = self.password.char_count();
+        let mut secret_bytes = self.password.take_secret_bytes();
+        self.error_started = None;
+        self.verifying = true;
+        self.verifying_started = Some(Instant::now());
+        self.verifying_char_count = char_count;
+        self.needs_redraw = true;
+
+        let tx = self.pam_tx.clone();
+        let wake_fd = self.pam_wakeup_write.as_raw_fd();
+        let _ = thread::Builder::new()
+            .name("selandia-lock-pam".to_string())
+            .spawn(move || {
+                let res = match authenticate_current_user(&mut secret_bytes) {
+                    Ok(()) => PamResultMsg::Authenticated,
+                    Err(err) => PamResultMsg::Rejected(err),
+                };
+                let _ = tx.send(res);
+                let one = [1_u8];
+                // SAFETY: `wake_fd` remains open for the lifetime of `run_wayland_session_locker`.
+                unsafe {
+                    let _ = libc::write(wake_fd, one.as_ptr().cast::<libc::c_void>(), 1);
+                }
+            });
+    }
+}
+
+/// Run the live native `ext-session-lock-v1` Wayland session locker until PAM authentication succeeds.
+pub fn run_wayland_session_locker(
+    theme: ResolvedTheme,
+    wallpaper_path: Option<PathBuf>,
+    username: String,
+) -> Result<(), SessionLockError> {
+    let xkb = XkbKeyboardState::new().ok_or(SessionLockError::XkbInitFailed)?;
+    let (pam_wakeup_read, pam_wakeup_write) = create_nonblocking_pipe()?;
+    let (pam_tx, pam_rx) = mpsc::channel::<PamResultMsg>();
+
+    let conn = Connection::connect_to_env()?;
+    let mut event_queue: EventQueue<LockerState> = conn.new_event_queue();
+    let qh = event_queue.handle();
+
+    let mut state = LockerState {
+        theme,
+        wallpaper_path,
+        username,
+        compositor: None,
+        shm: None,
+        seat: None,
+        keyboard: None,
+        lock_manager: None,
+        fractional_manager: None,
+        viewporter: None,
+        session_lock: None,
+        pending_outputs: Vec::new(),
+        outputs: HashMap::new(),
+        xkb,
+        password: SecretPasswordBuffer::new(),
+        caps_lock_active: false,
+        repeat_rate_hz: 35,
+        repeat_delay_ms: 250,
+        held_backspace_since: None,
+        last_backspace_repeat: None,
+        is_locked: false,
+        lock_finished: false,
+        unlocked_cleanly: false,
+        verifying: false,
+        verifying_started: None,
+        verifying_char_count: 0,
+        failed_attempts: 0,
+        error_started: None,
+        start_instant: Instant::now(),
+        needs_redraw: false,
+        pam_tx,
+        pam_wakeup_write,
+    };
+
+    let _registry = conn.display().get_registry(&qh, ());
+    event_queue.roundtrip(&mut state)?;
+
+    if state.compositor.is_none() {
+        return Err(SessionLockError::MissingGlobal("wl_compositor"));
+    }
+    if state.shm.is_none() {
+        return Err(SessionLockError::MissingGlobal("wl_shm"));
+    }
+    let lock_mgr = state
+        .lock_manager
+        .as_ref()
+        .ok_or(SessionLockError::MissingGlobal(
+            "ext_session_lock_manager_v1",
+        ))?
+        .clone();
+
+    // Acquire session lock and immediately create lock surfaces for all connected outputs!
+    let session_lock = lock_mgr.lock(&qh, ());
+    state.session_lock = Some(session_lock);
+
+    let initial_outputs = std::mem::take(&mut state.pending_outputs);
+    for (out_name, wl_out) in initial_outputs {
+        state.bind_lock_surface_for_output(out_name, wl_out, &qh);
+    }
+
+    // Roundtrip to receive `configure` (and `preferred_scale`), render 4K buffers, and receive `locked`.
+    event_queue.roundtrip(&mut state)?;
+    if state.needs_redraw {
+        state.render_all_configured_outputs(&qh);
+        event_queue.roundtrip(&mut state)?;
+    }
+
+    if state.lock_finished && !state.is_locked {
+        return Err(SessionLockError::LockRejectedByCompositor);
+    }
+
+    let mut pam_authenticated_pending_unlock = false;
+    let mut last_rendered_minute = ClockSnapshot::now().hh_mm;
+    let mut drain_buf = [0_u8; 64];
+
+    loop {
+        // 1. Check PAM background worker completion.
+        loop {
+            match pam_rx.try_recv() {
+                Ok(PamResultMsg::Authenticated) => {
+                    state.verifying = false;
+                    state.password.clear();
+                    pam_authenticated_pending_unlock = true;
+                }
+                Ok(PamResultMsg::Rejected(_err)) => {
+                    state.verifying = false;
+                    state.failed_attempts = state.failed_attempts.saturating_add(1);
+                    state.error_started = Some(Instant::now());
+                    state.needs_redraw = true;
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+
+        // Per `ext_session_lock_v1` spec: `unlock_and_destroy` MUST ONLY be called after `locked` event!
+        if pam_authenticated_pending_unlock && state.is_locked {
+            if let Some(lock) = state.session_lock.take() {
+                lock.unlock_and_destroy();
+            }
+            state.unlocked_cleanly = true;
+            // Synchronize cleanly with compositor before tearing down surfaces and exiting!
+            event_queue.roundtrip(&mut state)?;
+            for (_, out) in state.outputs.drain() {
+                out.destroy_all();
+            }
+            if let Some(kbd) = state.keyboard.take()
+                && wayland_client::Proxy::version(&kbd) >= 3
+            {
+                kbd.release();
+            }
+            let _ = conn.flush();
+            return Ok(());
+        }
+
+        if state.lock_finished && !state.unlocked_cleanly {
+            return Err(SessionLockError::LockRejectedByCompositor);
+        }
+
+        // 2. Handle held Backspace auto-repeat.
+        let now = Instant::now();
+        if let Some(held_t0) = state.held_backspace_since
+            && !state.verifying
+            && state.repeat_rate_hz > 0
+        {
+            let delay = Duration::from_millis(state.repeat_delay_ms.max(120) as u64);
+            if now.saturating_duration_since(held_t0) >= delay {
+                let interval =
+                    Duration::from_micros((1_000_000 / state.repeat_rate_hz.max(1)) as u64);
+                let due = state
+                    .last_backspace_repeat
+                    .is_none_or(|last| now.saturating_duration_since(last) >= interval);
+                if due {
+                    state.last_backspace_repeat = Some(now);
+                    if state.password.pop_char() {
+                        state.needs_redraw = true;
+                    }
+                }
+            }
+        }
+
+        // 3. Check wall-clock minute rollover or active animation frame.
+        let cur_clock = ClockSnapshot::now();
+        if cur_clock.hh_mm != last_rendered_minute {
+            last_rendered_minute = cur_clock.hh_mm.clone();
+            state.needs_redraw = true;
+        }
+        if state.is_animating(now) {
+            state.needs_redraw = true;
+        }
+
+        if state.needs_redraw {
+            state.render_all_configured_outputs(&qh);
+        }
+
+        conn.flush()?;
+
+        // 4. Compute optimal `poll` timeout (`16ms` during active shake/spinner, `35ms` when
+        // holding Backspace, otherwise sleep ~1000ms for 0.0% idle CPU!).
+        let poll_timeout_ms = if state.is_animating(now) {
+            16
+        } else if state.held_backspace_since.is_some() {
+            30
+        } else if let Some(err_t0) = state.error_started
+            && now.saturating_duration_since(err_t0) < ERROR_BANNER_DURATION
+        {
+            250
+        } else {
+            1000
+        };
+
+        let guard = event_queue.prepare_read();
+        let mut pfds = [
+            libc::pollfd {
+                fd: conn.as_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: pam_wakeup_read.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+
+        // SAFETY: Both `conn` and `pam_wakeup_read` are valid open file descriptors.
+        let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_timeout_ms) };
+        if prc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(SessionLockError::Io(err));
+        }
+
+        if (pfds[1].revents & libc::POLLIN) != 0 {
+            // SAFETY: Drain wakeup pipe bytes.
+            unsafe {
+                while libc::read(
+                    pam_wakeup_read.as_raw_fd(),
+                    drain_buf.as_mut_ptr().cast::<libc::c_void>(),
+                    drain_buf.len(),
+                ) > 0
+                {}
+            }
+        }
+
+        if let Some(read_guard) = guard
+            && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+        {
+            match read_guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(err))
+                    if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => return Err(SessionLockError::Backend(err)),
+            }
+        }
+
+        event_queue.dispatch_pending(&mut state)?;
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for LockerState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => match interface.as_str() {
+                "wl_compositor" if state.compositor.is_none() => {
+                    state.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
+                        name,
+                        version.min(6),
+                        qh,
+                        (),
+                    ));
+                }
+                "wl_shm" if state.shm.is_none() => {
+                    state.shm =
+                        Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
+                }
+                "wl_seat" if state.seat.is_none() => {
+                    state.seat =
+                        Some(registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(8), qh, ()));
+                }
+                "ext_session_lock_manager_v1" if state.lock_manager.is_none() => {
+                    state.lock_manager = Some(registry.bind::<ExtSessionLockManagerV1, _, _>(
+                        name,
+                        version.min(1),
+                        qh,
+                        (),
+                    ));
+                }
+                "wp_fractional_scale_manager_v1" if state.fractional_manager.is_none() => {
+                    state.fractional_manager =
+                        Some(registry.bind::<WpFractionalScaleManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                }
+                "wp_viewporter" if state.viewporter.is_none() => {
+                    state.viewporter =
+                        Some(registry.bind::<WpViewporter, _, _>(name, version.min(1), qh, ()));
+                }
+                "wl_output" => {
+                    // Handles BOTH startup outputs AND monitors hotplugged while session is locked!
+                    let output = registry.bind::<wl_output::WlOutput, _, _>(
+                        name,
+                        version.min(4),
+                        qh,
+                        name,
+                    );
+                    if state.session_lock.is_some() {
+                        state.bind_lock_surface_for_output(name, output, qh);
+                    } else {
+                        state.pending_outputs.push((name, output));
+                    }
+                }
+                _ => {}
+            },
+            wl_registry::Event::GlobalRemove { name } => {
+                state.pending_outputs.retain(|(n, _)| *n != name);
+                if let Some(removed) = state.outputs.remove(&name) {
+                    removed.destroy_all();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(LockerState: wl_compositor::WlCompositor);
+delegate_noop!(LockerState: ignore wl_shm::WlShm);
+delegate_noop!(LockerState: wl_shm_pool::WlShmPool);
+delegate_noop!(LockerState: ignore wl_surface::WlSurface);
+delegate_noop!(LockerState: ExtSessionLockManagerV1);
+delegate_noop!(LockerState: WpFractionalScaleManagerV1);
+delegate_noop!(LockerState: WpViewporter);
+delegate_noop!(LockerState: WpViewport);
+
+impl Dispatch<wl_output::WlOutput, u32> for LockerState {
+    fn event(
+        state: &mut Self,
+        _output: &wl_output::WlOutput,
+        event: wl_output::Event,
+        output_name: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Scale { factor } = event
+            && let Some(out) = state.outputs.get_mut(output_name)
+        {
+            out.buffer_scale_int = factor.max(1);
+            if out.configured {
+                state.needs_redraw = true;
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, (u32, usize)> for LockerState {
+    fn event(
+        state: &mut Self,
+        _buffer: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        &(output_name, slot_idx): &(u32, usize),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event
+            && let Some(out) = state.outputs.get_mut(&output_name)
+            && let Some(slot) = out.slots.get_mut(slot_idx).and_then(Option::as_mut)
+        {
+            slot.busy = false;
+        }
+    }
+}
+
+impl Dispatch<WpFractionalScaleV1, u32> for LockerState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        output_name: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
+            && let Some(out) = state.outputs.get_mut(output_name)
+        {
+            out.preferred_scale_120 = Some(scale);
+            if out.configured {
+                state.needs_redraw = true;
+            }
+        }
+    }
+}
+
+impl Dispatch<ExtSessionLockV1, ()> for LockerState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtSessionLockV1,
+        event: ext_session_lock_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_session_lock_v1::Event::Locked => {
+                state.is_locked = true;
+            }
+            ext_session_lock_v1::Event::Finished => {
+                state.lock_finished = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtSessionLockSurfaceV1, u32> for LockerState {
+    fn event(
+        state: &mut Self,
+        lock_surface: &ExtSessionLockSurfaceV1,
+        event: ext_session_lock_surface_v1::Event,
+        output_name: &u32,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let ext_session_lock_surface_v1::Event::Configure {
+            serial,
+            width,
+            height,
+        } = event
+        {
+            lock_surface.ack_configure(serial);
+            if let Some(out) = state.outputs.get_mut(output_name) {
+                out.logical_width = width.max(1);
+                out.logical_height = height.max(1);
+                out.configured = true;
+            }
+            // Per `ext-session-lock-v1`: attach and commit non-null buffer immediately after first `ack_configure`!
+            if let Some(shm) = state.shm.clone() {
+                let clock = ClockSnapshot::now();
+                let auth_vis = state.current_auth_visual_state(Instant::now());
+                state.render_single_output(*output_name, &shm, qh, &clock, &auth_vis);
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for LockerState {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
+            let has_kbd = caps.contains(wl_seat::Capability::Keyboard);
+            if has_kbd && state.keyboard.is_none() {
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            } else if !has_kbd
+                && let Some(kbd) = state.keyboard.take()
+                && wayland_client::Proxy::version(&kbd) >= 3
+            {
+                kbd.release();
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for LockerState {
+    fn event(
+        state: &mut Self,
+        _kbd: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd,
+                size,
+            } => {
+                let _ = state.xkb.load_keymap_from_fd(fd.as_fd(), size);
+                let caps = state.xkb.is_caps_lock_active();
+                if caps != state.caps_lock_active {
+                    state.caps_lock_active = caps;
+                    state.needs_redraw = true;
+                }
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                state
+                    .xkb
+                    .update_modifiers(mods_depressed, mods_latched, mods_locked, group);
+                let caps = state.xkb.is_caps_lock_active();
+                if caps != state.caps_lock_active {
+                    state.caps_lock_active = caps;
+                    state.needs_redraw = true;
+                }
+            }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                state.repeat_rate_hz = rate.clamp(0, 100);
+                state.repeat_delay_ms = delay.clamp(100, 2000);
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                state.held_backspace_since = None;
+                state.last_backspace_repeat = None;
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(key_state),
+                ..
+            } => {
+                if key_state == wl_keyboard::KeyState::Released {
+                    if key == 14 {
+                        state.held_backspace_since = None;
+                        state.last_backspace_repeat = None;
+                    }
+                    return;
+                }
+                if key_state != wl_keyboard::KeyState::Pressed || state.verifying {
+                    return;
+                }
+
+                // Dismiss error banner immediately as soon as user starts typing or clearing.
+                state.error_started = None;
+
+                match state.xkb.translate_key_press(key) {
+                    KeyPressAction::Submit => {
+                        state.held_backspace_since = None;
+                        state.submit_password();
+                    }
+                    KeyPressAction::Clear => {
+                        state.held_backspace_since = None;
+                        state.password.clear();
+                        state.needs_redraw = true;
+                    }
+                    KeyPressAction::Backspace => {
+                        if key == 14 {
+                            state.held_backspace_since = Some(Instant::now());
+                            state.last_backspace_repeat = None;
+                        }
+                        let _ = state.password.pop_char();
+                        state.needs_redraw = true;
+                    }
+                    KeyPressAction::InsertText(mut text) => {
+                        let changed = state.password.push_utf8(&text);
+                        // Zeroize temporary decoded UTF-8 string immediately.
+                        // SAFETY: Zeroing valid UTF-8 bytes yields valid NUL UTF-8 bytes.
+                        unsafe {
+                            crate::security::volatile_zeroize(text.as_bytes_mut());
+                        }
+                        if changed {
+                            state.needs_redraw = true;
+                        }
+                    }
+                    KeyPressAction::NoOp => {
+                        state.needs_redraw = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
