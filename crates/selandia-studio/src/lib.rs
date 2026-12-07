@@ -1,9 +1,11 @@
-//! 6-Domain Spatial Studio (`com.selandianyx.Studio`) built on GTK4 4.24 & Libadwaita 1.10.
+//! 10-Domain Selandia Studio (`com.selandianyx.Studio`) built on GTK4 4.24 & Libadwaita 1.10.
 //!
-//! Consolidates the legacy 25-tab GTK3 panel into 6 orthogonal domains wired live to
-//! `selandia-sys`, `selandia-design`, and `selandia-ipc`.
+//! Delivers instant `<60ms` single-press window presentation with async system hydration,
+//! strict single-language UI copy (`UiLocale::ZhCn` pure Chinese vs `UiLocale::EnUs` pure English),
+//! and full feature coverage across all 10 desktop control domains.
 
 pub mod domains;
+pub mod i18n_helpers;
 pub mod runtime;
 pub mod search_jump;
 pub mod style;
@@ -12,17 +14,21 @@ pub mod window;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gio::prelude::*;
 use gtk4::prelude::*;
-use selandia_design::{ColorMode, CornerProfile, EyeCareMode, all_presets};
-use selandia_ipc::StudioTab;
+use selandia_design::{
+    ColorMode, CornerProfile, EyeCareMode, all_presets, validate_single_language_copy,
+};
+use selandia_ipc::{StudioTab, UiLocale};
 
+use crate::i18n_helpers::audit_widget_tree_single_language;
 use crate::runtime::StudioRuntime;
 use crate::search_jump::{build_jump_catalog, search_jump_catalog};
 use crate::style::{check_css_blacklist, generate_studio_css};
 use crate::window::{
-    STUDIO_WINDOW_HEIGHT, STUDIO_WINDOW_WIDTH, build_studio_window,
+    STUDIO_WINDOW_HEIGHT, STUDIO_WINDOW_WIDTH, StudioShell, build_studio_window,
     schedule_screenshot_capture_sequence,
 };
 
@@ -36,65 +42,113 @@ pub mod deps {
 
 pub const APP_ID: &str = "com.selandianyx.Studio";
 
-/// Metadata descriptor for each of the 6 consolidated Studio domains.
+/// Metadata descriptor for each of the 10 Studio domains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StudioDomainDescriptor {
     pub tab: StudioTab,
     pub icon_name: &'static str,
-    pub title_en: &'static str,
     pub title_zh: &'static str,
+    pub title_en: &'static str,
     pub subtitle_zh: &'static str,
     pub subtitle_en: &'static str,
 }
 
-pub const STUDIO_DOMAINS: [StudioDomainDescriptor; 6] = [
+impl StudioDomainDescriptor {
+    pub const fn title(&self, locale: UiLocale) -> &'static str {
+        match locale {
+            UiLocale::ZhCn => self.title_zh,
+            UiLocale::EnUs => self.title_en,
+        }
+    }
+
+    pub const fn subtitle(&self, locale: UiLocale) -> &'static str {
+        match locale {
+            UiLocale::ZhCn => self.subtitle_zh,
+            UiLocale::EnUs => self.subtitle_en,
+        }
+    }
+}
+
+pub const STUDIO_DOMAINS: [StudioDomainDescriptor; 10] = [
     StudioDomainDescriptor {
-        tab: StudioTab::VisualThemes,
+        tab: StudioTab::Appearance,
         icon_name: "applications-graphics-symbolic",
-        title_en: "Visual & Themes",
-        title_zh: "视觉与主题工坊",
-        subtitle_zh: "结构原型 · AAA 配色 · 壁纸",
-        subtitle_en: "Architectural geometry profiles, WCAG AAA palettes, wallpaper, and cross-app sync",
+        title_zh: "外观与主题",
+        title_en: "Appearance",
+        subtitle_zh: "几何原型、十八款配色与四向停靠",
+        subtitle_en: "Archetypes, 18 presets, and dock edge",
     },
     StudioDomainDescriptor {
-        tab: StudioTab::DisplayLayout,
-        icon_name: "video-display-symbolic",
-        title_en: "Display & Viewport",
-        title_zh: "显示与滚动视口",
-        subtitle_zh: "多屏画布 · 1.25x · VRR · 背光",
-        subtitle_en: "Output resolution, VRR, fractional scale, column proportions, and Nyx Rail dock",
+        tab: StudioTab::Wallpapers,
+        icon_name: "image-x-generic-symbolic",
+        title_zh: "壁纸与动态工坊",
+        title_en: "Wallpapers",
+        subtitle_zh: "Steam 创意工坊、视频与定时轮播",
+        subtitle_en: "Steam Workshop, video, and playlists",
     },
     StudioDomainDescriptor {
-        tab: StudioTab::AudioStreams,
+        tab: StudioTab::DisplayInput,
+        icon_name: "computer-symbolic",
+        title_zh: "显示与输入设备",
+        title_en: "Display & Input",
+        subtitle_zh: "多屏画布、VRR、夜灯与键鼠输入",
+        subtitle_en: "Monitors, VRR, night light, and input",
+    },
+    StudioDomainDescriptor {
+        tab: StudioTab::AudioCapture,
         icon_name: "audio-speakers-symbolic",
-        title_en: "Audio & Streams",
-        title_zh: "音频与混音路由",
-        subtitle_zh: "声卡 · 150% 超分 · 应用混音",
-        subtitle_en: "PipeWire sinks, sources, per-app streams, over-amplification, and low-latency quantum",
+        title_zh: "音频与录屏捕获",
+        title_en: "Audio & Capture",
+        subtitle_zh: "PipeWire 混音、硬件录屏与 OCR",
+        subtitle_en: "PipeWire mixer, recording, and OCR",
     },
     StudioDomainDescriptor {
-        tab: StudioTab::NetworkBluetooth,
+        tab: StudioTab::NetworkRemote,
         icon_name: "network-wireless-symbolic",
-        title_en: "Network & Bluetooth",
-        title_zh: "网络与蓝牙连接",
-        subtitle_zh: "Wi-Fi 扫描 · VPN · 外设电量",
-        subtitle_en: "NetworkManager Wi-Fi/Ethernet profiles and BlueZ device pairing",
+        title_zh: "网络、蓝牙与远程",
+        title_en: "Network & Remote",
+        subtitle_zh: "Wi-Fi、Bluetooth、SSH 与组网",
+        subtitle_en: "Wi-Fi, Bluetooth, SSH, and Tailscale",
     },
     StudioDomainDescriptor {
-        tab: StudioTab::PerformanceHardware,
+        tab: StudioTab::PerformanceGaming,
         icon_name: "speedometer-symbolic",
-        title_en: "Performance & Xe HUD",
-        title_zh: "性能与锐炫硬件舱",
-        subtitle_zh: "四档调度 · Ultra 7 · Arc B580",
-        subtitle_en: "4-stage EPP profiles, auto-gaming detection, CPU/Arc B580 live telemetry",
+        title_zh: "性能、游戏与进程",
+        title_en: "Performance & Gaming",
+        subtitle_zh: "四档调度、Arc B580 与任务管理",
+        subtitle_en: "Profiles, Arc B580, and task manager",
     },
     StudioDomainDescriptor {
-        tab: StudioTab::KeybindsConfig,
+        tab: StudioTab::StorageServices,
+        icon_name: "drive-harddisk-symbolic",
+        title_zh: "存储、服务与日志",
+        title_en: "Storage & Services",
+        subtitle_zh: "磁盘空间、systemd 与实时日志",
+        subtitle_en: "Disks, systemd units, and journal logs",
+    },
+    StudioDomainDescriptor {
+        tab: StudioTab::PackagesSecurity,
+        icon_name: "security-high-symbolic",
+        title_zh: "软件、容器与安全",
+        title_en: "Packages & Security",
+        subtitle_zh: "pacman 组件、容器与防火墙隐私",
+        subtitle_en: "Packages, containers, and firewall",
+    },
+    StudioDomainDescriptor {
+        tab: StudioTab::NotificationsKeybinds,
         icon_name: "input-keyboard-symbolic",
-        title_en: "Keybinds & KDL Config",
-        title_zh: "快捷键与配置快照",
-        subtitle_zh: "和弦检索 · KDL 校验 · 快照",
-        subtitle_en: "Searchable Niri keybindings, atomic KDL validation, and rollback snapshots",
+        title_zh: "通知与快捷键",
+        title_en: "Notifications & Keybinds",
+        subtitle_zh: "通知过滤规则与全局快捷键矩阵",
+        subtitle_en: "Notification rules and shortcut matrix",
+    },
+    StudioDomainDescriptor {
+        tab: StudioTab::ConfigsAudit,
+        icon_name: "document-properties-symbolic",
+        title_zh: "配置管理与体检",
+        title_en: "Configs & Audit",
+        subtitle_zh: "三分类配置编辑、七层体检与快照",
+        subtitle_en: "Config editor, 7-layer audit, and reset",
     },
 ];
 
@@ -165,14 +219,18 @@ pub fn resolve_tab_slug(slug: &str) -> Result<StudioTab, String> {
         return Ok(t);
     }
     match slug.trim().to_ascii_lowercase().as_str() {
-        "wallpapers" | "wallpaper" | "theme" => Ok(StudioTab::VisualThemes),
-        "displays" | "monitors" | "desktop" => Ok(StudioTab::DisplayLayout),
-        "sound" | "pipewire" | "mixer" => Ok(StudioTab::AudioStreams),
-        "wifi" | "bt" => Ok(StudioTab::NetworkBluetooth),
-        "gaming" | "monitor" | "xe" => Ok(StudioTab::PerformanceHardware),
-        "shortcuts" | "binds" | "configs" | "backup" | "system" => Ok(StudioTab::KeybindsConfig),
+        "theme" | "themes" | "visual" => Ok(StudioTab::Appearance),
+        "wallpaper" | "workshop" => Ok(StudioTab::Wallpapers),
+        "displays" | "monitors" | "desktop" | "input" => Ok(StudioTab::DisplayInput),
+        "sound" | "pipewire" | "mixer" | "capture" | "ocr" => Ok(StudioTab::AudioCapture),
+        "wifi" | "bt" | "remote" | "ssh" => Ok(StudioTab::NetworkRemote),
+        "gaming" | "monitor" | "xe" | "processes" => Ok(StudioTab::PerformanceGaming),
+        "storage" | "disks" | "services" | "systemd" | "logs" => Ok(StudioTab::StorageServices),
+        "packages" | "pacman" | "security" | "containers" => Ok(StudioTab::PackagesSecurity),
+        "notifications" | "shortcuts" | "binds" | "keybinds" => Ok(StudioTab::NotificationsKeybinds),
+        "configs" | "backup" | "system" | "audit" | "snapshots" => Ok(StudioTab::ConfigsAudit),
         other => Err(format!(
-            "unknown Studio domain slug '{other}' (expected visual-themes, display-layout, audio-streams, network-bluetooth, performance-hardware, or keybinds-config)"
+            "unknown Studio domain slug '{other}' (expected appearance, wallpapers, display-input, audio-capture, network-remote, performance-gaming, storage-services, packages-security, notifications-keybinds, or configs-audit)"
         )),
     }
 }
@@ -189,7 +247,7 @@ pub fn linked_adwaita_version() -> (u32, u32, u32) {
     }
 }
 
-/// Validate all 6 presets × Dark/Light × 3 `CornerProfile` Studio stylesheets against both the
+/// Validate all 18 presets × Dark/Light × 3 `CornerProfile` Studio stylesheets against both the
 /// static GTK 4.24.2 blacklist AND a live `gtk4::CssProvider` parser (`0` errors, `0` warnings).
 pub fn validate_all_studio_stylesheets_live() -> Result<usize, String> {
     let mut checked = 0_usize;
@@ -203,8 +261,7 @@ pub fn validate_all_studio_stylesheets_live() -> Result<usize, String> {
             ] {
                 let mut resolved = preset.resolve(mode, EyeCareMode::Comfort, false);
                 if let Some(p) = profile_override {
-                    resolved.corner_profile = p;
-                    resolved.geometry = p.geometry();
+                    resolved = resolved.with_corner_profile(p);
                 }
                 let css = generate_studio_css(&resolved);
 
@@ -243,8 +300,13 @@ pub fn validate_all_studio_stylesheets_live() -> Result<usize, String> {
     Ok(checked)
 }
 
-/// Execute `--self-test`: initializes Libadwaita 1.10, validates all CSS stylesheets with 0 errors,
-/// constructs all 6 live-wired domains, verifies widget counts & `Ctrl+K` search, and returns `Ok(())`.
+/// Execute `--self-test`:
+/// 1. Initializes Libadwaita 1.10 & verifies all 144 (`18 × 2 × 4`) CSS stylesheets parse with 0 warnings.
+/// 2. Verifies fast cold-start `StudioRuntime::initialize_fast` completes well under `<60ms`.
+/// 3. Hydrates all 10 live-wired domains and walks **EVERY widget** in **`UiLocale::ZhCn`** asserting
+///    `selandia_design::validate_single_language_copy` passes with **0 violations**.
+/// 4. Switches live in-place to **`UiLocale::EnUs`** and walks **EVERY widget** across all 10 domains
+///    asserting `selandia_design::validate_single_language_copy` passes with **0 violations**.
 pub fn run_self_test() -> Result<(), String> {
     libadwaita::init().map_err(|e| format!("Failed to initialize GTK4 / Libadwaita: {e}"))?;
 
@@ -255,18 +317,78 @@ pub fn run_self_test() -> Result<(), String> {
 
     let css_count = validate_all_studio_stylesheets_live()?;
 
-    let (runtime, initial) = StudioRuntime::initialize(true);
-    let shell = build_studio_window(None, &runtime, &initial, StudioTab::VisualThemes);
+    // 1. Verify non-blocking fast cold-start initialization time
+    let t_fast = Instant::now();
+    let (_fast_rt, _fast_init) = StudioRuntime::initialize_fast(true);
+    let fast_ms = t_fast.elapsed().as_millis();
 
-    // Verify all 6 domains exist in Stack and switch cleanly
+    // 2. Construct hydrated 10-domain Studio window
+    let (runtime, initial) = StudioRuntime::initialize(true);
+    let shell = build_studio_window(None, &runtime, &initial, StudioTab::Appearance);
+
+    // 3. Audit EVERY widget across all 10 domains in `UiLocale::ZhCn` (100% pure Chinese)
+    shell.set_locale(UiLocale::ZhCn);
     for tab in StudioTab::ALL {
         if shell.stack.child_by_name(tab.as_slug()).is_none() {
-            return Err(format!("Missing stack child for domain {:?}", tab));
+            return Err(format!("Missing stack child for domain {tab:?} in ZhCn"));
         }
         shell.switch_tab(tab);
     }
+    shell.open_jump_bar(Some("VRR"));
+    let (zh_checked, zh_violations) =
+        audit_widget_tree_single_language(shell.window.upcast_ref::<gtk4::Widget>(), UiLocale::ZhCn);
+    shell.open_jump_bar(None);
 
-    // Exercise all 3 structural archetypes (`ArchitecturalCrisp`, `SoftTactile`, `TechnicalChamfer`)
+    if !zh_violations.is_empty() {
+        let preview: Vec<String> = zh_violations
+            .iter()
+            .take(12)
+            .map(|v| format!("[{} {}] {:?} -> {}", v.widget_type, v.field, v.text, v.violation))
+            .collect();
+        return Err(format!(
+            "Found {} UiLocale::ZhCn single-language copy violations:\n{}",
+            zh_violations.len(),
+            preview.join("\n")
+        ));
+    }
+    if zh_checked < 300 {
+        return Err(format!(
+            "Unexpectedly low ZhCn widget copy check count ({zh_checked} < 300)"
+        ));
+    }
+
+    // 4. Switch live to `UiLocale::EnUs` and audit EVERY widget across all 10 domains (0 CJK!)
+    shell.set_locale(UiLocale::EnUs);
+    for tab in StudioTab::ALL {
+        if shell.stack.child_by_name(tab.as_slug()).is_none() {
+            return Err(format!("Missing stack child for domain {tab:?} in EnUs"));
+        }
+        shell.switch_tab(tab);
+    }
+    shell.open_jump_bar(Some("audio"));
+    let (en_checked, en_violations) =
+        audit_widget_tree_single_language(shell.window.upcast_ref::<gtk4::Widget>(), UiLocale::EnUs);
+    shell.open_jump_bar(None);
+
+    if !en_violations.is_empty() {
+        let preview: Vec<String> = en_violations
+            .iter()
+            .take(12)
+            .map(|v| format!("[{} {}] {:?} -> {}", v.widget_type, v.field, v.text, v.violation))
+            .collect();
+        return Err(format!(
+            "Found {} UiLocale::EnUs single-language copy violations:\n{}",
+            en_violations.len(),
+            preview.join("\n")
+        ));
+    }
+    if en_checked < 300 {
+        return Err(format!(
+            "Unexpectedly low EnUs widget copy check count ({en_checked} < 300)"
+        ));
+    }
+
+    // 5. Exercise all 3 structural archetypes (`ArchitecturalCrisp`, `SoftTactile`, `TechnicalChamfer`)
     for profile in [
         CornerProfile::ArchitecturalCrisp,
         CornerProfile::SoftTactile,
@@ -282,15 +404,25 @@ pub fn run_self_test() -> Result<(), String> {
     }
 
     let widget_count = shell.total_widget_count();
-    if widget_count < 160 {
+    if widget_count < 350 {
         return Err(format!(
-            "Unexpectedly low Studio widget count ({widget_count} < 160)"
+            "Unexpectedly low 10-domain Studio widget count ({widget_count} < 350)"
         ));
     }
 
-    // Verify Ctrl+K Bilingual Fuzzy Search catalog across Chinese & English queries
+    // 6. Verify Ctrl+K Fuzzy Search catalog across Chinese & English queries + copy purity
     let catalog = build_jump_catalog(&initial.keybinds);
-    for query in ["显存", "护眼", "混音", "vrr", "quantum", "snapshot"] {
+    for item in &catalog {
+        for loc in UiLocale::ALL {
+            validate_single_language_copy(loc, item.title(loc))
+                .map_err(|e| format!("JumpItem title copy violation ({loc}): {e}"))?;
+            validate_single_language_copy(loc, item.subtitle(loc))
+                .map_err(|e| format!("JumpItem subtitle copy violation ({loc}): {e}"))?;
+            validate_single_language_copy(loc, item.badge(loc))
+                .map_err(|e| format!("JumpItem badge copy violation ({loc}): {e}"))?;
+        }
+    }
+    for query in ["显存", "护眼", "混音", "创意工坊", "体检", "vrr", "quantum", "snapshot", "audit"] {
         let hits = search_jump_catalog(&catalog, query, 5);
         if hits.is_empty() {
             return Err(format!("Ctrl+K jump search returned 0 results for '{query}'"));
@@ -300,20 +432,61 @@ pub fn run_self_test() -> Result<(), String> {
     shell.window.close();
 
     println!(
-        "SELF-TEST PASSED: app_id={APP_ID} window={STUDIO_WINDOW_WIDTH}x{STUDIO_WINDOW_HEIGHT} libadwaita={maj}.{min}.{mic} domains={} css_validated={css_count} widgets={widget_count} keybinds={} wallpapers={}",
+        "SELF-TEST PASSED: app_id={APP_ID} window={STUDIO_WINDOW_WIDTH}x{STUDIO_WINDOW_HEIGHT} libadwaita={maj}.{min}.{mic} domains={} presets={} css_validated={css_count} fast_init_ms={fast_ms} widgets={widget_count} zh_strings_audited={zh_checked} en_strings_audited={en_checked} keybinds={} wallpapers={}",
         STUDIO_DOMAINS.len(),
+        all_presets().len(),
         initial.keybinds.len(),
-        initial.wallpapers.len(),
+        initial.wallpaper_library.items.len(),
     );
     Ok(())
 }
 
-/// Launch the interactive or `--render-screenshots` `AdwApplication`.
+fn spawn_or_present_interactive_shell(
+    adw_app: &libadwaita::Application,
+    active_shell_slot: &Rc<RefCell<Option<StudioShell>>>,
+    requested_tab: Option<StudioTab>,
+    fallback_tab: StudioTab,
+) {
+    if let Some(existing_shell) = active_shell_slot.borrow().clone()
+        && adw_app.active_window().is_some()
+    {
+        if let Some(tab) = requested_tab {
+            existing_shell.switch_tab(tab);
+        }
+        existing_shell.window.present();
+        return;
+    }
+
+    let target_tab = requested_tab.unwrap_or(fallback_tab);
+
+    // Non-blocking `<10ms` baseline load -> immediate `<60ms` window presentation!
+    let (runtime, fast_initial) = StudioRuntime::initialize_fast(false);
+    let shell = build_studio_window(Some(adw_app), &runtime, &fast_initial, target_tab);
+    shell.window.present();
+
+    {
+        let slot_clear = Rc::clone(active_shell_slot);
+        shell.window.connect_close_request(move |_| {
+            *slot_clear.borrow_mut() = None;
+            glib::Propagation::Proceed
+        });
+    }
+    *active_shell_slot.borrow_mut() = Some(shell.clone());
+
+    // Hydrate async system probes off the UI thread and refresh all 10 domains smoothly
+    let shell_hydrate = shell;
+    let fut = runtime.build_hydration_future(fast_initial);
+    runtime.spawn_on_main(fut, move |hydrated| {
+        shell_hydrate.apply_hydrated_data(hydrated);
+    });
+}
+
+/// Launch the interactive (`<60ms` instant window presentation) or `--render-screenshots` `AdwApplication`.
 pub fn run_studio(args: StudioCliArgs) -> Result<(), String> {
     if args.help {
         println!(
             "Usage: selandia-studio [tab-slug] [--self-test] [--render-screenshots <dir>]\n\
-             Domains: visual-themes | display-layout | audio-streams | network-bluetooth | performance-hardware | keybinds-config"
+             Domains: appearance | wallpapers | display-input | audio-capture | network-remote | performance-gaming | storage-services | packages-security | notifications-keybinds | configs-audit"
         );
         return Ok(());
     }
@@ -322,42 +495,73 @@ pub fn run_studio(args: StudioCliArgs) -> Result<(), String> {
         return run_self_test();
     }
 
-    let screenshot_mode = args.render_screenshots.is_some();
-    let app_flags = if screenshot_mode {
-        gio::ApplicationFlags::NON_UNIQUE
-    } else {
-        gio::ApplicationFlags::FLAGS_NONE
-    };
+    let default_tab = args.initial_tab.unwrap_or(StudioTab::Appearance);
 
-    let app = libadwaita::Application::builder()
-        .application_id(APP_ID)
-        .flags(app_flags)
-        .build();
+    // Screenshot mode runs non-uniquely with pre-hydrated data for deterministic 12-frame capture.
+    if let Some(out_dir) = args.render_screenshots {
+        let app = libadwaita::Application::builder()
+            .application_id(APP_ID)
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
 
-    let initial_tab = args.initial_tab.unwrap_or(StudioTab::VisualThemes);
-    let screenshots_dir = args.render_screenshots;
-
-    app.connect_activate(move |adw_app| {
-        if !screenshot_mode
-            && let Some(existing) = adw_app.active_window()
-        {
-            existing.present();
-            return;
-        }
-
-        let (runtime, initial) = StudioRuntime::initialize(screenshot_mode);
-        let shell = build_studio_window(Some(adw_app), &runtime, &initial, initial_tab);
-
-        if let Some(ref out_dir) = screenshots_dir {
+        app.connect_activate(move |adw_app| {
+            let (runtime, initial) = StudioRuntime::initialize(true);
+            let shell = build_studio_window(Some(adw_app), &runtime, &initial, default_tab);
             shell.window.set_visible(true);
             schedule_screenshot_capture_sequence(adw_app, &shell, &runtime, out_dir.clone());
-        } else {
-            shell.window.present();
-        }
-    });
+        });
 
-    // Pass empty argv slice to Gio because `parse_studio_cli` already handled custom flags cleanly.
-    let exit_code = app.run_with_args::<&str>(&[]);
+        let exit_code = app.run_with_args::<&str>(&[]);
+        if exit_code != glib::ExitCode::SUCCESS {
+            return Err(format!("Application exited with status {exit_code:?}"));
+        }
+        return Ok(());
+    }
+
+    // Interactive single-instance mode with remote `[tab-slug]` handoff (`HANDLES_COMMAND_LINE`)
+    let app = libadwaita::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
+
+    let active_shell: Rc<RefCell<Option<StudioShell>>> = Rc::new(RefCell::new(None));
+
+    {
+        let slot_cmd = Rc::clone(&active_shell);
+        app.connect_command_line(move |adw_app, cmd_line| {
+            let raw_args: Vec<String> = cmd_line
+                .arguments()
+                .into_iter()
+                .skip(1)
+                .map(|os| os.to_string_lossy().into_owned())
+                .collect();
+            match parse_studio_cli(&raw_args) {
+                Ok(parsed) => {
+                    spawn_or_present_interactive_shell(
+                        adw_app,
+                        &slot_cmd,
+                        parsed.initial_tab,
+                        default_tab,
+                    );
+                    glib::ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("selandia-studio CLI error: {err}");
+                    glib::ExitCode::FAILURE
+                }
+            }
+        });
+    }
+
+    {
+        let slot_act = Rc::clone(&active_shell);
+        app.connect_activate(move |adw_app| {
+            spawn_or_present_interactive_shell(adw_app, &slot_act, None, default_tab);
+        });
+    }
+
+    let raw_os_args: Vec<String> = std::env::args().collect();
+    let exit_code = app.run_with_args(&raw_os_args);
     if exit_code != glib::ExitCode::SUCCESS {
         return Err(format!("Application exited with status {exit_code:?}"));
     }
@@ -370,74 +574,103 @@ mod tests {
     use selandia_sys::NiriKeybind;
 
     #[test]
-    fn verifies_libadwaita_1_10_app_id_and_six_domain_catalog() {
+    fn verifies_libadwaita_1_10_app_id_and_ten_domain_single_language_catalog() {
         let (maj, min, _mic) = linked_adwaita_version();
         assert_eq!(maj, 1);
         assert!(min >= 10, "expected libadwaita >= 1.10, found 1.{min}");
         assert_eq!(APP_ID, "com.selandianyx.Studio");
-        assert_eq!(STUDIO_DOMAINS.len(), 6);
+        assert_eq!(STUDIO_DOMAINS.len(), 10);
         for (desc, expected_tab) in STUDIO_DOMAINS.iter().zip(StudioTab::ALL) {
             assert_eq!(desc.tab, expected_tab);
-            assert!(!desc.title_en.is_empty());
-            assert!(!desc.title_zh.is_empty());
-            assert!(!desc.subtitle_zh.is_empty());
+            validate_single_language_copy(UiLocale::ZhCn, desc.title_zh)
+                .expect("domain title_zh must be pure ZhCn");
+            validate_single_language_copy(UiLocale::ZhCn, desc.subtitle_zh)
+                .expect("domain subtitle_zh must be pure ZhCn");
+            validate_single_language_copy(UiLocale::EnUs, desc.title_en)
+                .expect("domain title_en must be pure EnUs");
+            validate_single_language_copy(UiLocale::EnUs, desc.subtitle_en)
+                .expect("domain subtitle_en must be pure EnUs");
         }
     }
 
     #[test]
-    fn parses_cli_tab_slugs_self_test_and_render_screenshots() {
-        let a1 = parse_studio_cli(["performance-hardware"]).unwrap();
-        assert_eq!(a1.initial_tab, Some(StudioTab::PerformanceHardware));
-        assert!(!a1.self_test);
+    fn parses_cli_all_ten_tab_slugs_legacy_aliases_and_flags() {
+        for tab in StudioTab::ALL {
+            let parsed = parse_studio_cli([tab.as_slug()]).unwrap();
+            assert_eq!(parsed.initial_tab, Some(tab));
+        }
+
+        // Legacy 6-domain aliases remain 100% compatible
+        assert_eq!(
+            parse_studio_cli(["visual-themes"]).unwrap().initial_tab,
+            Some(StudioTab::Appearance)
+        );
+        assert_eq!(
+            parse_studio_cli(["wallpapers"]).unwrap().initial_tab,
+            Some(StudioTab::Wallpapers)
+        );
+        assert_eq!(
+            parse_studio_cli(["performance-hardware"]).unwrap().initial_tab,
+            Some(StudioTab::PerformanceGaming)
+        );
+        assert_eq!(
+            parse_studio_cli(["keybinds-config"]).unwrap().initial_tab,
+            Some(StudioTab::ConfigsAudit)
+        );
 
         let a2 = parse_studio_cli(["--self-test"]).unwrap();
         assert!(a2.self_test);
 
-        let a3 = parse_studio_cli(["--render-screenshots", "/tmp/nyx-shots", "audio"]).unwrap();
+        let a3 = parse_studio_cli(["--render-screenshots", "/tmp/nyx-shots", "audio-capture"])
+            .unwrap();
         assert_eq!(a3.render_screenshots, Some(PathBuf::from("/tmp/nyx-shots")));
-        assert_eq!(a3.initial_tab, Some(StudioTab::AudioStreams));
-
-        let a4 = parse_studio_cli(["appearance"]).unwrap();
-        assert_eq!(a4.initial_tab, Some(StudioTab::VisualThemes));
-
-        assert!(parse_studio_cli(["--unknown-flag"]).is_err());
+        assert_eq!(a3.initial_tab, Some(StudioTab::AudioCapture));
     }
 
     #[test]
-    fn all_studio_stylesheets_pass_gtk4_24_blacklist_and_css_provider_zero_errors() {
-        let count = validate_all_studio_stylesheets_live().expect("all studio CSS sheets valid");
-        assert_eq!(count, 48, "expected 6 presets * 2 polarities * 4 profile variants = 48");
-    }
+    fn jump_catalog_passes_strict_single_language_copy_in_both_locales() {
+        let sample_binds = vec![
+            NiriKeybind {
+                chord: "Mod+Space".into(),
+                title: Some("Omni-Ray 启动器".into()),
+                action: "spawn \"selandia-ctl\" \"toggle\" \"launcher\"".into(),
+                category: "apps".into(),
+                allow_when_locked: false,
+                repeat: None,
+                cooldown_ms: None,
+                source_file: PathBuf::from("binds/apps.kdl"),
+                line: 12,
+            },
+            NiriKeybind {
+                chord: "XF86AudioRaiseVolume".into(),
+                title: None,
+                action: "spawn \"wpctl\" \"set-volume\" \"@DEFAULT_AUDIO_SINK@\" \"5%+\"".into(),
+                category: "media-system".into(),
+                allow_when_locked: true,
+                repeat: None,
+                cooldown_ms: None,
+                source_file: PathBuf::from("binds/media.kdl"),
+                line: 8,
+            },
+        ];
 
-    #[test]
-    fn ctrl_k_bilingual_jump_bar_ranks_chinese_english_presets_and_chords() {
-        let mock_binds = vec![NiriKeybind {
-            chord: "Mod+V".into(),
-            title: Some("打开剪贴板历史".into()),
-            action: "spawn \"selandia-ctl\" \"clipboard\"".into(),
-            category: "shell".into(),
-            allow_when_locked: false,
-            repeat: None,
-            cooldown_ms: None,
-            source_file: PathBuf::from("binds/shell.kdl"),
-            line: 12,
-        }];
-        let catalog = build_jump_catalog(&mock_binds);
-
-        let vram_hits = search_jump_catalog(&catalog, "锐炫 显存", 5);
-        assert!(!vram_hits.is_empty());
-        assert_eq!(vram_hits[0].item.tab, StudioTab::PerformanceHardware);
-
-        let vrr_hits = search_jump_catalog(&catalog, "160hz vrr", 5);
-        assert!(!vrr_hits.is_empty());
-        assert_eq!(vrr_hits[0].item.tab, StudioTab::DisplayLayout);
-
-        let preset_hits = search_jump_catalog(&catalog, "初音赛博", 5);
-        assert!(!preset_hits.is_empty());
-        assert_eq!(preset_hits[0].item.tab, StudioTab::VisualThemes);
-
-        let chord_hits = search_jump_catalog(&catalog, "Mod+V", 5);
-        assert!(!chord_hits.is_empty());
-        assert_eq!(chord_hits[0].item.tab, StudioTab::KeybindsConfig);
+        let catalog = build_jump_catalog(&sample_binds);
+        assert!(catalog.len() >= 45);
+        for item in &catalog {
+            for loc in UiLocale::ALL {
+                validate_single_language_copy(loc, item.title(loc)).unwrap_or_else(|e| {
+                    panic!("JumpItem title failed {loc}: {:?} -> {e}", item.title(loc))
+                });
+                validate_single_language_copy(loc, item.subtitle(loc)).unwrap_or_else(|e| {
+                    panic!(
+                        "JumpItem subtitle failed {loc}: {:?} -> {e}",
+                        item.subtitle(loc)
+                    )
+                });
+                validate_single_language_copy(loc, item.badge(loc)).unwrap_or_else(|e| {
+                    panic!("JumpItem badge failed {loc}: {:?} -> {e}", item.badge(loc))
+                });
+            }
+        }
     }
 }

@@ -1,24 +1,29 @@
-//! Instant `Ctrl+K` Bilingual Command & Setting Jump Bar catalog and fuzzy ranker.
+//! Instant `Ctrl+K` Command & Setting Jump Bar catalog and fuzzy ranker.
 //!
-//! Indexes all 6 Spatial Domains, every Studio card/setting (`zh_CN` + `en_US`),
-//! all 6 curated `DesignPreset`s, and all live-parsed `NiriKeybind` chords.
+//! Indexes all 10 Studio Domains, every setting card (`zh_CN` + `en_US`),
+//! all 18 curated WCAG AAA `DesignPreset`s, and all live-parsed `NiriKeybind` chords,
+//! while rendering strictly pure single-language UI copy in the active `UiLocale`.
 
 use selandia_design::all_presets;
-use selandia_ipc::StudioTab;
+use selandia_ipc::{StudioTab, UiLocale};
 use selandia_sys::NiriKeybind;
+
+use crate::i18n_helpers::{
+    localize_keybind_category, localize_keybind_title, localize_keychord_badge,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JumpAction {
-    /// Switch to `tab` and scroll/flash `card_id` (if `Some`).
+    /// Switch to `tab` and scroll/flash `card_id`.
     NavigateCard {
         tab: StudioTab,
         card_id: &'static str,
     },
-    /// Jump to `VisualThemes` and immediately apply `preset_id`.
+    /// Jump to `Appearance` and immediately apply `preset_id`.
     ApplyThemePreset {
         preset_id: &'static str,
     },
-    /// Jump to `KeybindsConfig` and pre-fill the keybind search filter with `chord`.
+    /// Jump to `NotificationsKeybinds` and pre-fill the keybind search filter with `chord`.
     InspectKeybind {
         chord: String,
     },
@@ -28,11 +33,36 @@ pub enum JumpAction {
 pub struct JumpItem {
     pub title_zh: String,
     pub title_en: String,
-    pub subtitle: String,
-    pub badge: String,
+    pub subtitle_zh: String,
+    pub subtitle_en: String,
+    pub badge_zh: String,
+    pub badge_en: String,
     pub keywords: String,
     pub tab: StudioTab,
     pub action: JumpAction,
+}
+
+impl JumpItem {
+    pub fn title(&self, locale: UiLocale) -> &str {
+        match locale {
+            UiLocale::ZhCn => &self.title_zh,
+            UiLocale::EnUs => &self.title_en,
+        }
+    }
+
+    pub fn subtitle(&self, locale: UiLocale) -> &str {
+        match locale {
+            UiLocale::ZhCn => &self.subtitle_zh,
+            UiLocale::EnUs => &self.subtitle_en,
+        }
+    }
+
+    pub fn badge(&self, locale: UiLocale) -> &str {
+        match locale {
+            UiLocale::ZhCn => &self.badge_zh,
+            UiLocale::EnUs => &self.badge_en,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -41,181 +71,370 @@ pub struct ScoredJumpItem {
     pub score: i64,
 }
 
-/// Build the full bilingual searchable catalog for `Ctrl+K`.
-pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
-    let mut catalog = Vec::with_capacity(64 + keybinds.len());
+struct StaticCardSpec {
+    tab: StudioTab,
+    card_id: &'static str,
+    zh: &'static str,
+    en: &'static str,
+    sub_zh: &'static str,
+    sub_en: &'static str,
+    kw: &'static str,
+}
 
-    // 1. Core Setting Cards across all 6 Orthogonal Domains
-    let static_cards: &[(
-        StudioTab,
-        &'static str,
-        &'static str,
-        &'static str,
-        &'static str,
-        &'static str,
-    )] = &[
-        (
-            StudioTab::VisualThemes,
-            "visual-archetypes",
-            "结构几何原型切换",
-            "Structural Archetype Cards",
-            "48px 建筑锐利 / 52px 柔和悬浮 / 44px 工业切角实时变形",
-            "archetype crisp soft tactile chamfer geometry corner radius rail width 结构 原型 圆角 侧栏宽度",
-        ),
-        (
-            StudioTab::VisualThemes,
-            "visual-presets",
-            "色彩预设、护眼与停靠边",
-            "Editorial Presets, Eye-Care & Dock Edge",
-            "6 款 WCAG AAA 主题 × 深浅色 × 护眼模式 × Nyx Rail 左/右/顶边缘",
-            "theme palette dark light eye care comfort warm dock edge left right top niri alacritty gtk fcitx5 主题 配色 深色 浅色 护眼 停靠",
-        ),
-        (
-            StudioTab::VisualThemes,
-            "visual-wallpapers",
-            "壁纸工坊与动态轮播",
-            "Wallpaper Studio Grid & Cycle",
-            "异步缩略图画廊、Steam Workshop 缓存帧与一键切换壁纸",
-            "wallpaper background gallery cycle workshop picture 壁纸 背景 画廊 轮播 切换",
-        ),
-        (
-            StudioTab::DisplayLayout,
-            "display-canvas",
-            "多显示器空间画布与刷新率",
-            "Multi-Monitor Spatial Canvas, Scale & VRR",
-            "DP-6 3840x2160@160Hz · 1.25x 分数缩放 · VRR 可变刷新率 · 10秒防黑屏回退",
-            "display monitor resolution refresh 160hz 4k fractional scale 1.25 vrr freesync adaptive sync revert 显示器 分辨率 刷新率 缩放 可变刷新率",
-        ),
-        (
-            StudioTab::DisplayLayout,
-            "display-luminance",
-            "硬件亮度与色温夜灯",
-            "DDC/CI Hardware Brightness & Kelvin Night Light",
-            "libddcutil VCP 0x10 硬件背光控制与 2500K–6500K 护眼色温",
-            "brightness luminance ddc backlight night light kelvin warm 2500k 4200k 6500k 亮度 背光 夜灯 色温 蓝光",
-        ),
-        (
-            StudioTab::DisplayLayout,
-            "display-tiling",
-            "Niri 滚动视口与列宽比例",
-            "Niri Scrolling Column Proportions & Gaps",
-            "预设列宽 (1/3, 1/2, 2/3, Full)、窗口间距 Gaps 与焦点环宽度",
-            "niri scrolling column proportion gaps focus ring tiling 平铺 滚动 列宽 间距 焦点环",
-        ),
-        (
-            StudioTab::AudioStreams,
-            "audio-master",
-            "主输出设备与 150% 超分音量",
-            "Output Sinks & 150% Over-Amplification",
-            "PipeWire 输出声卡路由、主音量推子与 150% 增益上限开关",
-            "audio sound speaker headphone sink volume mute 150% overamp 音频 声音 扬声器 耳机 音量 静音 超分",
-        ),
-        (
-            StudioTab::AudioStreams,
-            "audio-input-quantum",
-            "麦克风输入与 PipeWire 低延迟 Quantum",
-            "Input Sources & PipeWire Clock Quantum",
-            "输入源选择、麦克风硬件静音与 256 / 512 / 1024 采样缓冲帧切换",
-            "microphone mic input source pipewire quantum latency 256 512 1024 48khz 麦克风 录音 延迟 缓冲",
-        ),
-        (
-            StudioTab::AudioStreams,
-            "audio-mixer",
-            "应用独立混音与输出路由",
-            "Per-Application Stream Mixer",
-            "每个正在播放应用的独立音量滑杆、静音与目标声卡热切换",
-            "mixer stream app sink-input per-app routing 混音 应用音量 音频流 路由",
-        ),
-        (
-            StudioTab::NetworkBluetooth,
-            "net-wifi",
-            "Wi-Fi 无线网络、信号扫描与 VPN",
-            "NetworkManager Wi-Fi Scan & VPN Telemetry",
-            "Wi-Fi 开关、信号强度排序 SSID 列表、WPA2/WPA3 连接与 Tailscale/VPN 状态",
-            "network wifi wireless ssid scan wpa2 wpa3 ethernet vpn tailscale wireguard 网络 无线 连接 扫描",
-        ),
-        (
-            StudioTab::NetworkBluetooth,
-            "net-bluetooth",
-            "BlueZ 蓝牙适配器与设备电量",
-            "BlueZ Bluetooth Pairing & Battery Pills",
-            "hci0 蓝牙电源、外设扫描、配对设备一键重连与 org.bluez.Battery1 电量百分比",
-            "bluetooth bluez hci0 pair headphone mouse controller battery 蓝牙 配对 耳机 手柄 电量",
-        ),
-        (
-            StudioTab::PerformanceHardware,
-            "perf-modes",
-            "四档性能引擎与游戏自动感知",
-            "4-Stage PerfMode & Auto-Gaming Orchestrator",
-            "Eco / Balanced / Performance / Gaming 四档切换与全屏游戏自动提频",
-            "performance power profile eco balanced gaming auto ppd 性能 电源 节能 平衡 游戏 自动提频",
-        ),
-        (
-            StudioTab::PerformanceHardware,
-            "perf-cockpit",
-            "酷睿 Ultra 7 与锐炫 Arc B580 实时遥测舱",
-            "Core Ultra 7 270K Plus & Intel Arc B580 (xe) Cockpit",
-            "Cairo 平滑面积曲线、11.93 GiB 精确显存 ioctl、fdinfo 引擎负载、实时功耗与风扇转速",
-            "cpu gpu intel core ultra arc b580 xe vram drm ioctl fdinfo watts temp fan sparkline 处理器 显卡 锐炫 显存 温度 功耗 风扇",
-        ),
-        (
-            StudioTab::PerformanceHardware,
-            "perf-storage",
-            "DDR5 内存、ZRAM 与 NVMe 温度监控",
-            "Memory, Swap & NVMe Storage Thermals",
-            "物理内存/交换分区占用条、磁盘空间与 NVMe / SPD5118 传感器温度",
-            "ram memory swap zram disk nvme ssd temperature 内存 交换 磁盘 硬盘 固态 温度",
-        ),
-        (
-            StudioTab::KeybindsConfig,
-            "keybinds-table",
-            "可视化快捷键和弦检索表",
-            "Visual Keybind Chord Cheat Sheet",
-            "实时解析 niri/conf/binds/*.kdl，<kbd> 键帽徽章与中英双语模糊过滤",
-            "keybinds shortcuts hotkeys kbd mod Bindings 快捷键 热键 键位 绑定",
-        ),
-        (
-            StudioTab::KeybindsConfig,
-            "kdl-inspector",
-            "Niri KDL 模块化配置检视与原子校验保存",
-            "Validated Niri KDL Inspector & Atomic Editor",
-            "浏览编辑 niri/*.kdl，实时调用 niri validate -c 校验并在错误时自动回滚",
-            "kdl config editor validate niri syntax atomic save 配置 编辑器 校验 保存",
-        ),
-        (
-            StudioTab::KeybindsConfig,
-            "kdl-snapshots",
-            "配置时间点快照与一键回滚",
-            "Transactional Config Snapshot Manager",
-            "创建带标签的 Niri 配置快照，校验通过后原子级无损恢复",
-            "snapshot backup restore rollback recovery 快照 备份 恢复 回滚",
-        ),
+/// Build the full searchable catalog for `Ctrl+K` across all 10 domains and 18 presets.
+pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
+    let mut catalog = Vec::with_capacity(96 + keybinds.len());
+
+    let static_cards: &[StaticCardSpec] = &[
+        // Domain 1: Appearance
+        StaticCardSpec {
+            tab: StudioTab::Appearance,
+            card_id: "appearance-archetypes",
+            zh: "空间结构原型切换",
+            en: "Structural Geometry Archetypes",
+            sub_zh: "切换建筑锐角、温润触感与工程切角三种桌面几何骨架",
+            sub_en: "Switch between Architectural Crisp, Soft Tactile, and Technical Chamfer",
+            kw: "archetype crisp soft tactile chamfer geometry corner radius 结构 原型 圆角 侧栏",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Appearance,
+            card_id: "appearance-presets",
+            zh: "十八款主题预设、护眼与四向停靠",
+            en: "18 WCAG AAA Theme Presets, Eye-Care & 4-Edge Dock",
+            sub_zh: "切换深浅色、护眼色温、四向侧栏停靠、界面语言、透明度与字号缩放",
+            sub_en: "Configure dark/light polarity, eye comfort, 4-way dock edge, language, opacity, and font scale",
+            kw: "theme palette dark light eye care dock edge left right top bottom language locale opacity font scale 主题 配色 深色 浅色 护眼 停靠 语言 透明度 字体",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Appearance,
+            card_id: "appearance-ecosystem",
+            zh: "跨生态九大应用主题同步",
+            en: "9-App Cross-Ecosystem Theme Synchronization",
+            sub_zh: "一键同步 Niri、GTK3/GTK4、Qt6/KDE、Alacritty、Fcitx5、btop、cava、mpv 与 Fish",
+            sub_en: "Synchronize Niri, GTK 3/4, Qt6/KDE, Alacritty, Fcitx5, btop, cava, mpv, and Fish",
+            kw: "niri gtk qt6 kde alacritty fcitx5 btop cava mpv fish sync 同步 终端 输入法",
+        },
+        // Domain 2: Wallpapers
+        StaticCardSpec {
+            tab: StudioTab::Wallpapers,
+            card_id: "wallpapers-gallery",
+            zh: "壁纸画廊与 Steam 创意工坊",
+            en: "Wallpaper Gallery & Steam Workshop 431960",
+            sub_zh: "浏览静态图片、mpvpaper 视频与 linux-wallpaperengine 动态场景及收藏筛选",
+            sub_en: "Browse static backdrops, mpvpaper videos, and Steam Workshop dynamic scenes",
+            kw: "wallpaper workshop 431960 mpvpaper scene video favorite 壁纸 创意工坊 动态 视频 收藏",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Wallpapers,
+            card_id: "wallpapers-playlist",
+            zh: "壁纸定时轮播、全屏暂停与智能静音",
+            en: "Wallpaper Playlist, Fullscreen Auto-Pause & Smart Mute",
+            sub_zh: "配置定时切换、随机轮播、全屏自动暂停与音频播放时自动静音",
+            sub_en: "Configure rotation intervals, shuffle, fullscreen auto-pause, and smart audio mute",
+            kw: "playlist shuffle timer pause fullscreen mute 轮播 随机 全屏暂停 自动静音",
+        },
+        // Domain 3: Display & Input
+        StaticCardSpec {
+            tab: StudioTab::DisplayInput,
+            card_id: "display-canvas",
+            zh: "多显示器画布、高刷缩放与防黑屏保护",
+            en: "Multi-Monitor Spatial Canvas, Scale & VRR",
+            sub_zh: "调整 DP-6 4K 160Hz 分辨率、1.25x 缩放、VRR 可变刷新率与 10s 安全回退",
+            sub_en: "Configure monitor layout, refresh rate, fractional scale, VRR, and 10s safety revert",
+            kw: "display monitor resolution 160hz 4k scale 1.25 vrr revert 显示器 分辨率 刷新率 缩放 可变刷新率",
+        },
+        StaticCardSpec {
+            tab: StudioTab::DisplayInput,
+            card_id: "display-luminance",
+            zh: "硬件背光亮度与色温夜灯",
+            en: "Hardware Brightness & Kelvin Night Light",
+            sub_zh: "DDC/CI 硬件调光与 2500K 至 6500K 暖色护眼夜灯",
+            sub_en: "DDC/CI hardware luminance and 2500K-6500K warm night light",
+            kw: "brightness luminance ddc backlight night light kelvin 亮度 背光 夜灯 色温",
+        },
+        StaticCardSpec {
+            tab: StudioTab::DisplayInput,
+            card_id: "display-tiling",
+            zh: "Niri 滚动布局、窗口间距与动效",
+            en: "Niri Scrolling Layout, Gaps & Animations",
+            sub_zh: "调整默认列宽比例、窗口间距、焦点环、焦点跟随鼠标与过渡动画速率",
+            sub_en: "Configure default column proportions, window gaps, focus ring, and motion speed",
+            kw: "niri scrolling column proportion gaps focus ring animations 平铺 滚动 列宽 间距 动画",
+        },
+        StaticCardSpec {
+            tab: StudioTab::DisplayInput,
+            card_id: "input-devices",
+            zh: "键盘连发、XKB 布局、鼠标触控板与 Fcitx5",
+            en: "Keyboard Repeat, XKB Layout, Mouse, Touchpad & Fcitx5",
+            sub_zh: "配置按键延迟与速率、鼠标加速曲线、触控板轻点手势及 Fcitx5 输入法",
+            sub_en: "Configure key repeat delay/rate, XKB layout, pointer acceleration, touchpad, and Fcitx5",
+            kw: "keyboard xkb repeat mouse touchpad tap dwt fcitx5 cursor 键盘 鼠标 触控板 输入法 光标",
+        },
+        StaticCardSpec {
+            tab: StudioTab::DisplayInput,
+            card_id: "default-apps",
+            zh: "系统默认应用程序关联",
+            en: "Default Applications (XDG MIME)",
+            sub_zh: "设置默认网页浏览器、文件管理器、终端、编辑器、图片与视频播放器",
+            sub_en: "Assign default browser, file manager, terminal, text editor, image viewer, and video player",
+            kw: "xdg-mime default browser terminal file manager editor 默认应用 浏览器 终端 文件管理器",
+        },
+        // Domain 4: Audio & Capture
+        StaticCardSpec {
+            tab: StudioTab::AudioCapture,
+            card_id: "audio-master",
+            zh: "PipeWire 输出设备与 150% 音量增益",
+            en: "PipeWire Output Devices & 150% Over-Amplification",
+            sub_zh: "切换默认扬声器与耳机输出、主音量调节及 150% 音量上限开关",
+            sub_en: "Switch audio output sinks, adjust master volume, and toggle 150% over-amplification",
+            kw: "audio speaker headphone sink volume mute 150% overamp 音频 扬声器 耳机 音量 静音 增益",
+        },
+        StaticCardSpec {
+            tab: StudioTab::AudioCapture,
+            card_id: "audio-input-quantum",
+            zh: "麦克风输入与 PipeWire 低延迟采样帧",
+            en: "Input Microphones & PipeWire Low-Latency Quantum",
+            sub_zh: "管理录音输入设备并切换 256 / 512 / 1024 采样缓冲帧",
+            sub_en: "Select microphone input sources and lock PipeWire 256 / 512 / 1024 clock quantum",
+            kw: "microphone mic input source pipewire quantum latency 256 512 1024 麦克风 录音 延迟 采样帧",
+        },
+        StaticCardSpec {
+            tab: StudioTab::AudioCapture,
+            card_id: "audio-mixer",
+            zh: "应用独立混音与声卡路由",
+            en: "Per-Application Audio Stream Mixer",
+            sub_zh: "独立调节每个应用的播放音量、静音状态与目标输出设备",
+            sub_en: "Control per-application playback volume, mute state, and target output device",
+            kw: "mixer stream per-app routing 混音 应用音量 音频流 路由",
+        },
+        StaticCardSpec {
+            tab: StudioTab::AudioCapture,
+            card_id: "capture-center",
+            zh: "截图构建、VA-API 硬件录屏、离线 OCR 与取色盘",
+            en: "Screenshots, Hardware Screen Recorder, Offline OCR & Color Swatches",
+            sub_zh: "区域截图与 satty 标注、gpu-screen-recorder 硬件录屏、tesseract 识字与 24 色历史",
+            sub_en: "Region/window capture with satty, gpu-screen-recorder VA-API MP4, tesseract OCR, and 24 color swatches",
+            kw: "screenshot satty record gpu-screen-recorder ocr tesseract color picker swatch 截图 录屏 识字 取色",
+        },
+        // Domain 5: Network & Remote
+        StaticCardSpec {
+            tab: StudioTab::NetworkRemote,
+            card_id: "net-wifi",
+            zh: "Wi-Fi 无线网络扫描、以太网与 VPN",
+            en: "Wi-Fi Radio, SSID Scanner, Ethernet & VPN",
+            sub_zh: "管理无线射频开关、扫描周围热点、连接加密网络与查看 VPN 隧道",
+            sub_en: "Manage Wi-Fi radio, scan nearby access points, connect networks, and inspect VPN status",
+            kw: "network wifi wireless ssid scan ethernet vpn wireguard 网络 无线 热点 扫描",
+        },
+        StaticCardSpec {
+            tab: StudioTab::NetworkRemote,
+            card_id: "net-bluetooth",
+            zh: "Bluetooth 蓝牙适配器与外设电量",
+            en: "Bluetooth Adapter, Pairing & Peripheral Battery",
+            sub_zh: "开关蓝牙电源、发现周边外设并查看无线耳机与手柄实时电量",
+            sub_en: "Toggle Bluetooth power, scan peripherals, and monitor wireless device battery levels",
+            kw: "bluetooth bluez pair headphone controller battery 蓝牙 配对 耳机 手柄 电量",
+        },
+        StaticCardSpec {
+            tab: StudioTab::NetworkRemote,
+            card_id: "net-remote",
+            zh: "SSH、Tailscale 组网与远程桌面共享",
+            en: "SSH, Tailscale Mesh & Remote Desktop Portal",
+            sub_zh: "查看 SSH 服务与密钥代理、Tailscale 虚拟组网及 Wayland 屏幕共享门户状态",
+            sub_en: "Inspect SSH daemon and agent, Tailscale mesh connectivity, and Wayland screencast portal",
+            kw: "remote ssh tailscale portal screencast sharing 远程 组网 屏幕共享",
+        },
+        // Domain 6: Performance & Gaming
+        StaticCardSpec {
+            tab: StudioTab::PerformanceGaming,
+            card_id: "perf-modes",
+            zh: "四档性能模式、自动游戏识别与内核调度",
+            en: "4-Stage Performance Profiles, Auto-Gaming & Kernel Schedulers",
+            sub_zh: "切换节能、均衡、性能与游戏四档策略，查看 sched_ext 与 GameMode 状态",
+            sub_en: "Switch Eco, Balanced, Performance, and Gaming profiles with sched_ext and GameMode status",
+            kw: "performance eco balanced gaming auto scx gamemode 性能 节能 均衡 游戏 调度",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PerformanceGaming,
+            card_id: "perf-cockpit",
+            zh: "处理器与 Intel Arc B580 实时监控图表",
+            en: "Processor & Intel Arc B580 Live Telemetry Curves",
+            sub_zh: "实时查看 CPU 负载、温度频率及 Intel Arc B580 显存占用、功耗与风扇转速",
+            sub_en: "Monitor live CPU load, clocks, and Intel Arc B580 VRAM usage, board power, and thermals",
+            kw: "cpu gpu intel core ultra arc b580 xe vram watts temp fan 处理器 显卡 锐炫 显存 温度 功耗 风扇",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PerformanceGaming,
+            card_id: "perf-gpu-routing",
+            zh: "应用级独显与核显渲染分配",
+            en: "Per-Application Discrete / Integrated GPU Routing",
+            sub_zh: "为指定桌面应用分配 Intel Arc B580 独显 dGPU 或核显 iGPU 启动策略",
+            sub_en: "Assign per-application discrete dGPU or integrated iGPU launch preferences",
+            kw: "gpu routing dgpu igpu discrete integrated 独显 核显 显卡分配",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PerformanceGaming,
+            card_id: "perf-processes",
+            zh: "实时进程与 GPU 任务管理器",
+            en: "Live Process & GPU Task Manager",
+            sub_zh: "按 CPU 或内存排序查看活跃进程、DRM 显卡占用并安全结束用户进程",
+            sub_en: "Inspect top CPU and memory processes, DRM GPU clients, and safely terminate user tasks",
+            kw: "process task manager pid cpu ram kill terminate 进程 任务管理器 内存 结束进程",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PerformanceGaming,
+            card_id: "perf-power-timers",
+            zh: "空闲自动锁屏、息屏与休眠计时器",
+            en: "Idle Auto-Lock, Screen-Off & Suspend Power Timers",
+            sub_zh: "配置无操作自动锁定会话、关闭显示器背光与系统待机休眠时间",
+            sub_en: "Configure idle durations before locking session, turning off displays, and suspending",
+            kw: "power idle lock screen suspend sleep timer 电源 锁屏 息屏 休眠 待机",
+        },
+        // Domain 7: Storage & Services
+        StaticCardSpec {
+            tab: StudioTab::StorageServices,
+            card_id: "storage-mounts",
+            zh: "磁盘分区、NVMe 温度与 UDisks2 移动存储",
+            en: "Disk Partitions, NVMe Thermals & Removable Drives",
+            sub_zh: "查看挂载点空间占用、固态硬盘温度并一键挂载或弹出移动设备",
+            sub_en: "Monitor filesystem usage, NVMe temperatures, and mount or eject UDisks2 removable drives",
+            kw: "storage disk mount nvme ssd usb udisks2 eject 存储 磁盘 分区 固态 挂载 弹出",
+        },
+        StaticCardSpec {
+            tab: StudioTab::StorageServices,
+            card_id: "storage-cleaner",
+            zh: "缩略图缓存与回收站安全清理",
+            en: "Thumbnail Cache & Trash Cleaner",
+            sub_zh: "统计并一键清理用户缩略图缓存与回收站占用空间",
+            sub_en: "Inspect and safely clean user thumbnail cache and trash directories",
+            kw: "cache trash thumbnails clean free space 缓存 回收站 缩略图 清理",
+        },
+        StaticCardSpec {
+            tab: StudioTab::StorageServices,
+            card_id: "services-systemd",
+            zh: "systemd 用户与系统服务管理",
+            en: "Systemd User & System Service Manager",
+            sub_zh: "搜索服务单元并一键启动、停止或重启用户会话服务",
+            sub_en: "Search systemd units and start, stop, or restart user session services",
+            kw: "systemd service unit start stop restart 服务 单元 启动 停止 重启",
+        },
+        StaticCardSpec {
+            tab: StudioTab::StorageServices,
+            card_id: "services-journal",
+            zh: "journalctl 实时系统日志检视器",
+            en: "Live journalctl Structured Log Viewer",
+            sub_zh: "按服务单元、严重级别与关键词实时筛选查看系统与会话日志",
+            sub_en: "Filter live system and session journal logs by unit, priority, and keyword",
+            kw: "journalctl logs error warning syslog 日志 报错 排查",
+        },
+        // Domain 8: Packages & Security
+        StaticCardSpec {
+            tab: StudioTab::PackagesSecurity,
+            card_id: "pkg-inventory",
+            zh: "Arch 软件包统计与可选组件一键安装",
+            en: "Arch Package Summary & Optional Tool Installer",
+            sub_zh: "查看 pacman 已装包与孤立包，一键在终端安装 satty、mpvpaper、tesseract 等组件",
+            sub_en: "Inspect pacman inventory and launch safe terminal installs for optional desktop tools",
+            kw: "pacman paru aur packages updates optional install 软件包 更新 安装 孤立包",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PackagesSecurity,
+            card_id: "pkg-containers",
+            zh: "容器与虚拟化环境状态",
+            en: "Containers & Virtualization Engines",
+            sub_zh: "检测 Docker、Podman、Waydroid 与 Libvirt/KVM 虚拟化运行状态",
+            sub_en: "Monitor Docker, Podman, Waydroid, and Libvirt/KVM installation and service states",
+            kw: "docker podman waydroid libvirt kvm containers virtualization 容器 虚拟机",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PackagesSecurity,
+            card_id: "pkg-security",
+            zh: "防火墙、Polkit 鉴权、密钥环与录屏隐私保护",
+            en: "Firewall, Polkit, Keyring & Screencast Privacy",
+            sub_zh: "检查 UFW/firewalld 防火墙、Polkit 权限代理与敏感通知录屏自动屏蔽状态",
+            sub_en: "Verify host firewall, Polkit authority, secret keyring, and screencast privacy rules",
+            kw: "security firewall ufw firewalld polkit keyring privacy 安全 防火墙 密钥环 隐私",
+        },
+        // Domain 9: Notifications & Keybinds
+        StaticCardSpec {
+            tab: StudioTab::NotificationsKeybinds,
+            card_id: "notif-rules",
+            zh: "应用级通知过滤与紧急度规则",
+            en: "Per-App Notification Regex & Urgency Rules",
+            sub_zh: "添加、启用或删除按应用与标题匹配的通知静默收纳、忽略及紧急度覆盖规则",
+            sub_en: "Create, toggle, and delete regex rules to mute, ignore, or override notification urgency",
+            kw: "notifications rules dnd mute ignore urgency regex 通知 勿扰 规则 过滤 紧急度",
+        },
+        StaticCardSpec {
+            tab: StudioTab::NotificationsKeybinds,
+            card_id: "keybinds-table",
+            zh: "全局快捷键可视化速查矩阵",
+            en: "Searchable Visual Keybind Matrix",
+            sub_zh: "检索全部 Niri 快捷键组合、分类筛选与锁屏可用标识",
+            sub_en: "Search all Niri keyboard shortcuts with visual keycaps and category filters",
+            kw: "keybinds shortcuts hotkeys kbd mod bindings 快捷键 热键 键位 绑定",
+        },
+        // Domain 10: Configs & System Audit
+        StaticCardSpec {
+            tab: StudioTab::ConfigsAudit,
+            card_id: "configs-editor",
+            zh: "三分类配置编辑器、差异预览与一键撤销",
+            en: "3-Category Config Editor, Diff Preview & Undo",
+            sub_zh: "编辑 Niri 模块与桌面配置、只读查看 /etc 文件、预览差异并通过语法校验保存",
+            sub_en: "Edit Niri and desktop configs, inspect /etc files, preview unified diffs, validate, and undo",
+            kw: "kdl config editor diff preview validate undo backup 配置 编辑器 差异 校验 撤销",
+        },
+        StaticCardSpec {
+            tab: StudioTab::ConfigsAudit,
+            card_id: "system-audit",
+            zh: "七层系统健康诊断中心",
+            en: "7-Layer System Health Audit",
+            sub_zh: "一键全面体检合成器、显卡编解码、PipeWire、桌面门户、输入法、存储与安全",
+            sub_en: "Run a 7-layer diagnostic across compositor, GPU VA-API, PipeWire, portals, IME, ZRAM, and security",
+            kw: "audit health diagnostic check seven layer 诊断 体检 健康 检查",
+        },
+        StaticCardSpec {
+            tab: StudioTab::ConfigsAudit,
+            card_id: "kdl-snapshots",
+            zh: "配置快照管理与恢复出厂默认设置",
+            en: "Config Snapshots & Transactional Factory Defaults",
+            sub_zh: "创建与恢复时间点配置快照，或在保留显示器与硬件参数前提下恢复出厂默认",
+            sub_en: "Create or restore config snapshots and run transactional factory reset preserving monitor guards",
+            kw: "snapshot backup restore rollback factory reset default 快照 备份 恢复 回滚 出厂设置",
+        },
     ];
 
-    for &(tab, card_id, zh, en, sub, kw) in static_cards {
+    for spec in static_cards {
         catalog.push(JumpItem {
-            title_zh: zh.to_string(),
-            title_en: en.to_string(),
-            subtitle: sub.to_string(),
-            badge: domain_short_badge(tab).to_string(),
-            keywords: kw.to_string(),
-            tab,
-            action: JumpAction::NavigateCard { tab, card_id },
+            title_zh: spec.zh.to_string(),
+            title_en: spec.en.to_string(),
+            subtitle_zh: spec.sub_zh.to_string(),
+            subtitle_en: spec.sub_en.to_string(),
+            badge_zh: spec.tab.label(UiLocale::ZhCn).to_string(),
+            badge_en: spec.tab.label(UiLocale::EnUs).to_string(),
+            keywords: spec.kw.to_string(),
+            tab: spec.tab,
+            action: JumpAction::NavigateCard {
+                tab: spec.tab,
+                card_id: spec.card_id,
+            },
         });
     }
 
-    // 2. All 6 Curated Design Presets
+    // 2. All 18 Curated WCAG AAA Design Presets
     for preset in all_presets() {
         catalog.push(JumpItem {
             title_zh: format!("应用主题预设：{}", preset.label_zh),
-            title_en: preset.label_en.to_string(),
-            subtitle: preset.tagline_en.to_string(),
-            badge: "THEME".to_string(),
+            title_en: format!("Apply Theme Preset: {}", preset.label_en),
+            subtitle_zh: preset.tagline_zh.to_string(),
+            subtitle_en: preset.tagline_en.to_string(),
+            badge_zh: "主题预设".to_string(),
+            badge_en: "Theme Preset".to_string(),
             keywords: format!(
                 "{} {} {} {:?} preset theme 主题 预设",
                 preset.id, preset.label_zh, preset.label_en, preset.corner_profile
             ),
-            tab: StudioTab::VisualThemes,
+            tab: StudioTab::Appearance,
             action: JumpAction::ApplyThemePreset {
                 preset_id: preset.id,
             },
@@ -224,16 +443,20 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
 
     // 3. Live Niri Keybinds
     for kb in keybinds {
-        let human = kb
-            .title
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&kb.action);
+        let title_zh = localize_keybind_title(kb, UiLocale::ZhCn);
+        let title_en = localize_keybind_title(kb, UiLocale::EnUs);
+        let cat_zh = localize_keybind_category(&kb.category, UiLocale::ZhCn);
+        let cat_en = localize_keybind_category(&kb.category, UiLocale::EnUs);
+        let badge_zh = localize_keychord_badge(&kb.chord, UiLocale::ZhCn);
+        let badge_en = localize_keychord_badge(&kb.chord, UiLocale::EnUs);
+
         catalog.push(JumpItem {
-            title_zh: format!("快捷键 {} · {}", kb.chord, human),
-            title_en: kb.action.clone(),
-            subtitle: format!("分类: {} · 动作: {}", kb.category, kb.action),
-            badge: kb.chord.clone(),
+            title_zh,
+            title_en,
+            subtitle_zh: format!("快捷键组：{cat_zh}"),
+            subtitle_en: format!("Category: {cat_en}"),
+            badge_zh,
+            badge_en,
             keywords: format!(
                 "{} {} {} {} keybind shortcut 快捷键",
                 kb.chord,
@@ -241,7 +464,7 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
                 kb.action,
                 kb.title.as_deref().unwrap_or("")
             ),
-            tab: StudioTab::KeybindsConfig,
+            tab: StudioTab::NotificationsKeybinds,
             action: JumpAction::InspectKeybind {
                 chord: kb.chord.clone(),
             },
@@ -251,18 +474,8 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
     catalog
 }
 
-pub const fn domain_short_badge(tab: StudioTab) -> &'static str {
-    match tab {
-        StudioTab::VisualThemes => "01 · VISUAL",
-        StudioTab::DisplayLayout => "02 · DISPLAY",
-        StudioTab::AudioStreams => "03 · AUDIO",
-        StudioTab::NetworkBluetooth => "04 · NET/BT",
-        StudioTab::PerformanceHardware => "05 · PERF/XE",
-        StudioTab::KeybindsConfig => "06 · KDL/KEYS",
-    }
-}
-
-/// Filter and rank `catalog` against a bilingual fuzzy query (`""` returns top curated cards).
+/// Filter and rank `catalog` against a fuzzy query (`""` returns top curated cards).
+/// Matches both Chinese and English queries regardless of the currently active UI language!
 pub fn search_jump_catalog(catalog: &[JumpItem], query: &str, limit: usize) -> Vec<ScoredJumpItem> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -294,7 +507,6 @@ pub fn search_jump_catalog(catalog: &[JumpItem], query: &str, limit: usize) -> V
         }
 
         if matched_all && total_score > 0 {
-            // Slight boost for direct Studio cards & presets over raw keybind rows on ties
             if !matches!(item.action, JumpAction::InspectKeybind { .. }) {
                 total_score += 25;
             }
@@ -314,9 +526,10 @@ fn best_token_score(item: &JumpItem, tok: &str) -> i64 {
     let fields = [
         (&item.title_zh, 150_i64),
         (&item.title_en, 145),
-        (&item.badge, 140),
-        (&item.keywords, 110),
-        (&item.subtitle, 90),
+        (&item.badge_en, 140),
+        (&item.keywords, 115),
+        (&item.subtitle_zh, 95),
+        (&item.subtitle_en, 95),
     ];
 
     let mut best = 0_i64;

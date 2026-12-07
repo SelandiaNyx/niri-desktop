@@ -1,11 +1,16 @@
-//! Shared domain UI primitives, scroll-and-flash card anchor registry, and cross-domain hooks.
+//! Shared domain UI primitives, scroll-and-flash card anchor registry, and cross-domain hooks
+//! across all 10 complete Selandia Studio domains.
 
-pub mod audio_streams;
-pub mod display_layout;
-pub mod keybinds_config;
-pub mod network_bluetooth;
-pub mod performance_hardware;
-pub mod visual_themes;
+pub mod appearance;
+pub mod audio_capture;
+pub mod configs_audit;
+pub mod display_input;
+pub mod network_remote;
+pub mod notifications_keybinds;
+pub mod packages_security;
+pub mod performance_gaming;
+pub mod storage_services;
+pub mod wallpapers;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -13,20 +18,22 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gtk4::prelude::*;
-use selandia_ipc::StudioTab;
+use selandia_ipc::{StudioTab, UiLocale};
 
 use crate::runtime::ActiveThemeConfig;
 
 type ThemeListener = Box<dyn Fn(&ActiveThemeConfig)>;
 pub type StrHook = Rc<RefCell<Option<Box<dyn Fn(&str)>>>>;
+pub type LocaleHook = Rc<RefCell<Option<Box<dyn Fn(UiLocale)>>>>;
 
-/// Shared coordinator connecting the shell window, `Ctrl+K` jump bar, and all 6 domains.
+/// Shared coordinator connecting the shell window, `Ctrl+K` jump bar, locale switcher, and all 10 domains.
 #[derive(Clone)]
 pub struct DomainCoordinator {
     cards: Rc<RefCell<HashMap<&'static str, (gtk4::ScrolledWindow, gtk4::Widget)>>>,
     theme_listeners: Rc<RefCell<Vec<ThemeListener>>>,
     pub apply_preset_hook: StrHook,
     pub inspect_keybind_hook: StrHook,
+    pub locale_switch_hook: LocaleHook,
     pub active_tab: Rc<RefCell<StudioTab>>,
     pub overlay_host: gtk4::Overlay,
 }
@@ -38,9 +45,17 @@ impl DomainCoordinator {
             theme_listeners: Rc::new(RefCell::new(Vec::new())),
             apply_preset_hook: Rc::new(RefCell::new(None)),
             inspect_keybind_hook: Rc::new(RefCell::new(None)),
+            locale_switch_hook: Rc::new(RefCell::new(None)),
             active_tab: Rc::new(RefCell::new(initial_tab)),
             overlay_host,
         }
+    }
+
+    pub fn clear_for_rebuild(&self) {
+        self.cards.borrow_mut().clear();
+        self.theme_listeners.borrow_mut().clear();
+        *self.apply_preset_hook.borrow_mut() = None;
+        *self.inspect_keybind_hook.borrow_mut() = None;
     }
 
     pub fn register_card(
@@ -49,9 +64,10 @@ impl DomainCoordinator {
         scroller: &gtk4::ScrolledWindow,
         card: &impl IsA<gtk4::Widget>,
     ) {
-        self.cards
-            .borrow_mut()
-            .insert(card_id, (scroller.clone(), card.upcast_ref::<gtk4::Widget>().clone()));
+        self.cards.borrow_mut().insert(
+            card_id,
+            (scroller.clone(), card.upcast_ref::<gtk4::Widget>().clone()),
+        );
     }
 
     pub fn on_theme_changed(&self, listener: impl Fn(&ActiveThemeConfig) + 'static) {
@@ -61,6 +77,13 @@ impl DomainCoordinator {
     pub fn notify_theme_changed(&self, cfg: &ActiveThemeConfig) {
         for cb in self.theme_listeners.borrow().iter() {
             cb(cfg);
+        }
+    }
+
+    pub fn request_locale_switch(&self, locale: UiLocale) {
+        let cb_opt = self.locale_switch_hook.borrow();
+        if let Some(ref cb) = *cb_opt {
+            cb(locale);
         }
     }
 
@@ -138,11 +161,10 @@ pub fn create_domain_scroller() -> (gtk4::ScrolledWindow, gtk4::Box) {
     (scroller, page_box)
 }
 
-/// Build the asymmetric editorial hero banner at the top of a domain.
+/// Build the pure single-language editorial hero banner at the top of a domain.
 pub fn build_domain_hero(
-    domain_code: &str,
-    title_zh: &str,
-    title_en: &str,
+    category_overline: &str,
+    title: &str,
     subtitle: &str,
     initial_badge: &str,
 ) -> (gtk4::Box, gtk4::Label) {
@@ -153,11 +175,11 @@ pub fn build_domain_hero(
     let left_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     left_col.set_hexpand(true);
 
-    let overline = gtk4::Label::new(Some(&format!("{domain_code}  //  {title_en}")));
+    let overline = gtk4::Label::new(Some(category_overline));
     overline.add_css_class("nyx-overline");
     overline.set_halign(gtk4::Align::Start);
 
-    let headline = gtk4::Label::new(Some(title_zh));
+    let headline = gtk4::Label::new(Some(title));
     headline.add_css_class("nyx-headline");
     headline.set_halign(gtk4::Align::Start);
 
@@ -182,10 +204,9 @@ pub fn build_domain_hero(
     (hero, badge)
 }
 
-/// Build a structured `.nyx-domain-card` with bilingual header & optional right-hand widget/badge.
+/// Build a structured `.nyx-domain-card` with pure single-language header & right-hand action box.
 pub fn build_section_card(
-    title_zh: &str,
-    title_en: &str,
+    title: &str,
     subtitle: Option<&str>,
 ) -> (gtk4::Box, gtk4::Box, gtk4::Box) {
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
@@ -198,18 +219,10 @@ pub fn build_section_card(
     let title_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     title_col.set_hexpand(true);
 
-    let title_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let lbl_zh = gtk4::Label::new(Some(title_zh));
-    lbl_zh.add_css_class("nyx-section-title");
-    lbl_zh.set_halign(gtk4::Align::Start);
-
-    let lbl_en = gtk4::Label::new(Some(title_en));
-    lbl_en.add_css_class("nyx-overline");
-    lbl_en.set_valign(gtk4::Align::Baseline);
-
-    title_line.append(&lbl_zh);
-    title_line.append(&lbl_en);
-    title_col.append(&title_line);
+    let lbl_title = gtk4::Label::new(Some(title));
+    lbl_title.add_css_class("nyx-section-title");
+    lbl_title.set_halign(gtk4::Align::Start);
+    title_col.append(&lbl_title);
 
     if let Some(sub_txt) = subtitle {
         let sub_lbl = gtk4::Label::new(Some(sub_txt));
@@ -233,4 +246,38 @@ pub fn build_section_card(
     card.append(&body);
 
     (card, header_actions, body)
+}
+
+pub fn make_pill_button(label: &str, active: bool) -> gtk4::Button {
+    let b = gtk4::Button::with_label(label);
+    b.add_css_class("nyx-pill-btn");
+    if active {
+        b.add_css_class("active");
+    }
+    set_pointer(&b);
+    b
+}
+
+pub fn set_pill_active(btn: &gtk4::Button, active: bool) {
+    if active {
+        btn.add_css_class("active");
+    } else {
+        btn.remove_css_class("active");
+    }
+}
+
+pub fn clear_box_children(container: &gtk4::Box) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
+}
+
+pub fn labeled_field(label: &str, widget: &impl IsA<gtk4::Widget>) -> gtk4::Box {
+    let col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    let lbl = gtk4::Label::new(Some(label));
+    lbl.add_css_class("nyx-caption");
+    lbl.set_halign(gtk4::Align::Start);
+    col.append(&lbl);
+    col.append(widget);
+    col
 }

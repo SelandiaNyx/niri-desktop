@@ -1,7 +1,9 @@
 //! `1120×760` Editorial Asymmetric `AdwApplicationWindow` (`com.selandianyx.Studio`):
-//! - `236px` Left Architectural Navigation Rail with the 6 Orthogonal Domains + live Footer Card
-//! - Instant `Ctrl+K` Bilingual Command & Setting Jump Bar overlay
-//! - `WidgetPaintable` + GSK `render_texture` + `gdk4::Texture::save_to_png` pixel-exact domain capture
+//! - `240px` Left Architectural Navigation Rail with all 10 Complete Domains + live Footer Card
+//! - Strict single-language UI (`UiLocale::ZhCn` pure Chinese vs `UiLocale::EnUs` pure English)
+//!   with instant live in-place language re-rendering and async system hydration
+//! - Instant `Ctrl+K` Command & Setting Jump Bar overlay
+//! - `WidgetPaintable` + GSK `render_texture` + `gdk4::Texture::save_to_png` pixel-exact capture
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -11,18 +13,23 @@ use std::time::Duration;
 use gdk4::prelude::*;
 use gtk4::gsk::prelude::*;
 use libadwaita::prelude::*;
-use selandia_design::CornerProfile;
-use selandia_ipc::{DaemonRequest, DaemonResponse, IpcClient, StudioTab};
+use selandia_design::{CornerProfile, tr, validate_single_language_copy};
+use selandia_ipc::{DaemonRequest, DaemonResponse, IpcClient, StudioTab, UiLocale};
 
 use crate::STUDIO_DOMAINS;
 use crate::domains::DomainCoordinator;
-use crate::domains::audio_streams::build_audio_streams_domain;
-use crate::domains::display_layout::build_display_layout_domain;
-use crate::domains::keybinds_config::build_keybinds_config_domain;
-use crate::domains::network_bluetooth::build_network_bluetooth_domain;
-use crate::domains::performance_hardware::build_performance_hardware_domain;
-use crate::domains::visual_themes::build_visual_themes_domain;
-use crate::domains::{configure_ellipsize, set_pointer};
+use crate::domains::appearance::build_appearance_domain;
+use crate::domains::audio_capture::build_audio_capture_domain;
+use crate::domains::configs_audit::build_configs_audit_domain;
+use crate::domains::display_input::build_display_input_domain;
+use crate::domains::network_remote::build_network_remote_domain;
+use crate::domains::notifications_keybinds::build_notifications_keybinds_domain;
+use crate::domains::packages_security::build_packages_security_domain;
+use crate::domains::performance_gaming::build_performance_gaming_domain;
+use crate::domains::storage_services::build_storage_services_domain;
+use crate::domains::wallpapers::build_wallpapers_domain;
+use crate::domains::{configure_ellipsize, safe_icon, set_pointer};
+use crate::i18n_helpers::localize_gtk_stock_chrome;
 use crate::runtime::{StudioInitialData, StudioRuntime};
 use crate::search_jump::{
     JumpAction, JumpItem, ScoredJumpItem, build_jump_catalog, search_jump_catalog,
@@ -31,12 +38,13 @@ use crate::style::{archetype_css_class, archetype_labels, generate_studio_css};
 
 pub const STUDIO_WINDOW_WIDTH: i32 = 1120;
 pub const STUDIO_WINDOW_HEIGHT: i32 = 760;
-pub const LEFT_RAIL_WIDTH: i32 = 236;
+pub const LEFT_RAIL_WIDTH: i32 = 240;
 
 pub type ToggleJumpFn = Rc<dyn Fn(Option<&str>)>;
 type ScreenshotStep = (&'static str, Box<dyn Fn(&StudioShell, &StudioRuntime)>);
 
-/// Live handle to the constructed Studio window, domain switcher, and `Ctrl+K` Jump Bar.
+/// Live handle to the constructed Studio window, 10-domain switcher, locale switcher,
+/// async hydration applier, and `Ctrl+K` Jump Bar.
 #[derive(Clone)]
 pub struct StudioShell {
     pub window: libadwaita::ApplicationWindow,
@@ -46,6 +54,8 @@ pub struct StudioShell {
     pub css_provider: gtk4::CssProvider,
     switch_tab_fn: Rc<dyn Fn(StudioTab)>,
     toggle_jump_fn: ToggleJumpFn,
+    set_locale_fn: Rc<dyn Fn(UiLocale)>,
+    apply_hydrated_fn: Rc<dyn Fn(StudioInitialData)>,
 }
 
 impl StudioShell {
@@ -55,6 +65,17 @@ impl StudioShell {
 
     pub fn open_jump_bar(&self, query: Option<&str>) {
         (self.toggle_jump_fn)(query);
+    }
+
+    /// Immediately switch Studio's active `UiLocale`, re-render all 10 domains + navigation rail
+    /// + headerbar + `Ctrl+K` overlay in-place, and broadcast `SetLocale` / `ReloadTheme` over IPC.
+    pub fn set_locale(&self, locale: UiLocale) {
+        (self.set_locale_fn)(locale);
+    }
+
+    /// Hydrate all 10 domains in-place once background async system probes complete after `<60ms` cold start.
+    pub fn apply_hydrated_data(&self, hydrated: StudioInitialData) {
+        (self.apply_hydrated_fn)(hydrated);
     }
 
     /// Recursively count all GTK4 widgets inside the Studio window tree.
@@ -73,7 +94,41 @@ pub fn count_widgets_recursive(root: &gtk4::Widget) -> usize {
     total
 }
 
-/// Build the complete `1120×760` 6-Domain Spatial Studio `AdwApplicationWindow`.
+fn format_window_title(loc: UiLocale) -> &'static str {
+    tr(
+        loc,
+        "Selandia Studio — 系统设置中心",
+        "Selandia Studio — System Settings",
+    )
+}
+
+fn format_niri_version_badge(niri_version: Option<&str>, loc: UiLocale) -> String {
+    if let Some(raw) = niri_version
+        && let Some(first_tok) = raw.split_whitespace().next()
+        && !first_tok.is_empty()
+    {
+        let candidate = format!("Niri {first_tok}");
+        if validate_single_language_copy(loc, &candidate).is_ok() {
+            return candidate;
+        }
+    }
+    tr(loc, "Niri Wayland", "Niri Wayland").to_string()
+}
+
+fn format_ipc_status_badge(online: bool, pid: Option<u32>, loc: UiLocale) -> String {
+    if online {
+        let p = pid.unwrap_or(0);
+        if loc.is_zh() {
+            format!("在线 · PID {p}")
+        } else {
+            format!("Online · PID {p}")
+        }
+    } else {
+        tr(loc, "直连系统", "Direct Mode").to_string()
+    }
+}
+
+/// Build the complete `1120×760` 10-Domain `AdwApplicationWindow`.
 pub fn build_studio_window(
     app: Option<&libadwaita::Application>,
     runtime: &StudioRuntime,
@@ -81,6 +136,7 @@ pub fn build_studio_window(
     initial_tab: StudioTab,
 ) -> StudioShell {
     let init_cfg = runtime.theme_state.borrow().clone();
+    let init_loc = init_cfg.locale;
 
     // Install Studio GTK 4.24.2 CssProvider at APPLICATION priority
     let css_provider = gtk4::CssProvider::new();
@@ -96,12 +152,12 @@ pub fn build_studio_window(
     let window = match app {
         Some(adw_app) => libadwaita::ApplicationWindow::builder()
             .application(adw_app)
-            .title("Selandia Studio · 夜序空间控制中心")
+            .title(format_window_title(init_loc))
             .default_width(STUDIO_WINDOW_WIDTH)
             .default_height(STUDIO_WINDOW_HEIGHT)
             .build(),
         None => libadwaita::ApplicationWindow::builder()
-            .title("Selandia Studio · 夜序空间控制中心")
+            .title(format_window_title(init_loc))
             .default_width(STUDIO_WINDOW_WIDTH)
             .default_height(STUDIO_WINDOW_HEIGHT)
             .build(),
@@ -114,6 +170,7 @@ pub fn build_studio_window(
     overlay_host.set_vexpand(true);
 
     let coord = DomainCoordinator::new(overlay_host.clone(), initial_tab);
+    let data_state: Rc<RefCell<StudioInitialData>> = Rc::new(RefCell::new(initial.clone()));
 
     // Top HeaderBar inside AdwToolbarView
     let toolbar_view = libadwaita::ToolbarView::new();
@@ -121,51 +178,57 @@ pub fn build_studio_window(
     header_bar.add_css_class("nyx-studio-headerbar");
 
     let header_title_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let hdr_brand = gtk4::Label::new(Some("SELANDIA NYX STUDIO"));
+    let hdr_brand = gtk4::Label::new(Some(tr(init_loc, "Selandia Studio", "SELANDIA STUDIO")));
     hdr_brand.add_css_class("nyx-overline");
-    let hdr_sep = gtk4::Label::new(Some("//"));
+    let hdr_sep = gtk4::Label::new(Some("/"));
     hdr_sep.add_css_class("nyx-caption");
-    let hdr_active_domain = gtk4::Label::new(Some("视觉与建筑主题"));
+    let hdr_active_domain = gtk4::Label::new(Some(STUDIO_DOMAINS[0].title(init_loc)));
     hdr_active_domain.add_css_class("nyx-nav-title");
     header_title_box.append(&hdr_brand);
     header_title_box.append(&hdr_sep);
     header_title_box.append(&hdr_active_domain);
     header_bar.set_title_widget(Some(&header_title_box));
 
-    let niri_ver_txt = initial
-        .niri_version
-        .as_deref()
-        .map(|v| format!("Niri {v}"))
-        .unwrap_or_else(|| "Niri 26.04 Wayland".into());
-    let niri_badge = gtk4::Label::new(Some(&niri_ver_txt));
+    let niri_badge = gtk4::Label::new(Some(&format_niri_version_badge(
+        initial.niri_version.as_deref(),
+        init_loc,
+    )));
     niri_badge.add_css_class("nyx-badge");
     niri_badge.add_css_class("nyx-tabular");
     header_bar.pack_start(&niri_badge);
 
-    let hdr_jump_btn = gtk4::Button::with_label("⌘ 全局跳转  Ctrl+K");
+    let hdr_jump_btn = gtk4::Button::with_label(tr(
+        init_loc,
+        "全局搜索 Ctrl+K",
+        "Quick Jump Ctrl+K",
+    ));
     hdr_jump_btn.add_css_class("nyx-pill-btn");
     set_pointer(&hdr_jump_btn);
     header_bar.pack_end(&hdr_jump_btn);
 
     toolbar_view.add_top_bar(&header_bar);
 
-    // Main Asymmetric Split Body (`236px` Left Architectural Rail + Content Stack)
+    // Main Asymmetric Split Body (`240px` Left Architectural Rail + Content Stack)
     let split_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     split_box.set_hexpand(true);
     split_box.set_vexpand(true);
 
-    // --- Left Architectural Navigation Rail (`236px`) ---
-    let left_rail = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    // --- Left Architectural Navigation Rail (`240px`) ---
+    let left_rail = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     left_rail.add_css_class("nyx-studio-rail");
     left_rail.set_size_request(LEFT_RAIL_WIDTH, -1);
     left_rail.set_vexpand(true);
 
-    let brand_card = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+    let brand_card = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     brand_card.add_css_class("nyx-rail-brand-box");
-    let brand_top = gtk4::Label::new(Some("NYX SPATIAL STUDIO"));
+    let brand_top = gtk4::Label::new(Some(tr(init_loc, "Selandia Nyx", "SELANDIA NYX")));
     brand_top.add_css_class("nyx-overline");
     brand_top.set_halign(gtk4::Align::Start);
-    let brand_sub = gtk4::Label::new(Some("6 大正交控制域 · 取代 25 页旧面板"));
+    let brand_sub = gtk4::Label::new(Some(tr(
+        init_loc,
+        "桌面与系统设置中心",
+        "Desktop & System Settings",
+    )));
     brand_sub.add_css_class("nyx-caption");
     brand_sub.set_halign(gtk4::Align::Start);
     brand_card.append(&brand_top);
@@ -177,10 +240,15 @@ pub fn build_studio_window(
     rail_jump_btn.add_css_class("nyx-jump-trigger");
     set_pointer(&rail_jump_btn);
     let rj_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let rj_icon = gtk4::Image::from_icon_name("system-search-symbolic");
-    let rj_lbl = gtk4::Label::new(Some("搜索设置 / 快捷键…"));
+    let rj_icon = safe_icon(Some("system-search-symbolic"), "edit-find-symbolic");
+    let rj_lbl = gtk4::Label::new(Some(tr(
+        init_loc,
+        "搜索设置或快捷键…",
+        "Search settings...",
+    )));
     rj_lbl.set_halign(gtk4::Align::Start);
     rj_lbl.set_hexpand(true);
+    configure_ellipsize(&rj_lbl, 16);
     let rj_kbd = gtk4::Label::new(Some("Ctrl+K"));
     rj_kbd.add_css_class("nyx-kbd");
     rj_row.append(&rj_icon);
@@ -189,59 +257,26 @@ pub fn build_studio_window(
     rail_jump_btn.set_child(Some(&rj_row));
     left_rail.append(&rail_jump_btn);
 
-    // 6 Orthogonal Domain Rows
+    // Scrollable 10-Domain Navigation List inside Left Rail
+    let nav_scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .vexpand(true)
+        .build();
     let nav_list = gtk4::ListBox::new();
     nav_list.add_css_class("nyx-nav-list");
     nav_list.set_selection_mode(gtk4::SelectionMode::Browse);
     nav_list.set_vexpand(true);
-
-    for (idx, desc) in STUDIO_DOMAINS.iter().enumerate() {
-        let row = gtk4::ListBoxRow::new();
-        row.set_selectable(true);
-        set_pointer(&row);
-
-        let item_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 9);
-        item_box.add_css_class("nyx-nav-row");
-
-        let idx_lbl = gtk4::Label::new(Some(&format!("{:02}", idx + 1)));
-        idx_lbl.add_css_class("nyx-nav-index");
-        idx_lbl.set_valign(gtk4::Align::Center);
-
-        let icon = gtk4::Image::from_icon_name(desc.icon_name);
-        icon.set_valign(gtk4::Align::Center);
-
-        let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
-        text_col.set_hexpand(true);
-
-        let title = gtk4::Label::new(Some(desc.title_zh));
-        title.add_css_class("nyx-nav-title");
-        title.set_halign(gtk4::Align::Start);
-        configure_ellipsize(&title, 18);
-
-        let sub = gtk4::Label::new(Some(desc.subtitle_zh));
-        sub.add_css_class("nyx-nav-subtitle");
-        sub.set_halign(gtk4::Align::Start);
-        configure_ellipsize(&sub, 22);
-
-        text_col.append(&title);
-        text_col.append(&sub);
-
-        item_box.append(&idx_lbl);
-        item_box.append(&icon);
-        item_box.append(&text_col);
-        row.set_child(Some(&item_box));
-        nav_list.append(&row);
-    }
-
-    left_rail.append(&nav_list);
+    nav_scroll.set_child(Some(&nav_list));
+    left_rail.append(&nav_scroll);
 
     // Live Footer Card: Structural Archetype + Daemon Connection Status
     let footer_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     footer_card.add_css_class("nyx-rail-footer-card");
 
-    let (_, _, init_arch_short) = archetype_labels(init_cfg.resolved.corner_profile);
+    let (_, _, init_arch_short) = archetype_labels(init_cfg.resolved.corner_profile, init_loc);
     let footer_arch_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let footer_arch_key = gtk4::Label::new(Some("ARCHETYPE"));
+    let footer_arch_key = gtk4::Label::new(Some(tr(init_loc, "几何骨架", "Archetype")));
     footer_arch_key.add_css_class("nyx-overline");
     footer_arch_key.set_halign(gtk4::Align::Start);
     footer_arch_key.set_hexpand(true);
@@ -252,16 +287,13 @@ pub fn build_studio_window(
     footer_arch_row.append(&footer_arch_val);
 
     let footer_ipc_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let footer_ipc_key = gtk4::Label::new(Some("SHELL IPC"));
+    let footer_ipc_key = gtk4::Label::new(Some(tr(init_loc, "桌面守护", "Shell IPC")));
     footer_ipc_key.add_css_class("nyx-overline");
     footer_ipc_key.set_halign(gtk4::Align::Start);
     footer_ipc_key.set_hexpand(true);
 
-    let ipc_init_txt = if initial.daemon_online {
-        format!("ONLINE · PID {}", initial.daemon_pid.unwrap_or(0))
-    } else {
-        "DIRECT SYS".into()
-    };
+    let ipc_init_txt =
+        format_ipc_status_badge(initial.daemon_online, initial.daemon_pid, init_loc);
     let footer_ipc_val = gtk4::Label::new(Some(&ipc_init_txt));
     footer_ipc_val.add_css_class("nyx-badge");
     footer_ipc_val.add_css_class("nyx-tabular");
@@ -275,34 +307,17 @@ pub fn build_studio_window(
     footer_card.append(&footer_ipc_row);
     left_rail.append(&footer_card);
 
-    // --- Right Content Stack (All 6 Production Domains) ---
+    // --- Right Content Stack (All 10 Production Domains) ---
     let stack = gtk4::Stack::builder()
         .transition_type(if init_cfg.reduced_motion {
             gtk4::StackTransitionType::None
         } else {
             gtk4::StackTransitionType::Crossfade
         })
-        .transition_duration(130)
+        .transition_duration(120)
         .hexpand(true)
         .vexpand(true)
         .build();
-
-    let page_visual = build_visual_themes_domain(runtime, initial, &coord);
-    let page_display = build_display_layout_domain(runtime, initial, &coord);
-    let page_audio = build_audio_streams_domain(runtime, initial, &coord);
-    let page_network = build_network_bluetooth_domain(runtime, initial, &coord);
-    let page_perf = build_performance_hardware_domain(runtime, initial, &coord);
-    let page_keybinds = build_keybinds_config_domain(runtime, initial, &coord);
-
-    stack.add_named(&page_visual, Some(StudioTab::VisualThemes.as_slug()));
-    stack.add_named(&page_display, Some(StudioTab::DisplayLayout.as_slug()));
-    stack.add_named(&page_audio, Some(StudioTab::AudioStreams.as_slug()));
-    stack.add_named(&page_network, Some(StudioTab::NetworkBluetooth.as_slug()));
-    stack.add_named(
-        &page_perf,
-        Some(StudioTab::PerformanceHardware.as_slug()),
-    );
-    stack.add_named(&page_keybinds, Some(StudioTab::KeybindsConfig.as_slug()));
 
     split_box.append(&left_rail);
     split_box.append(&stack);
@@ -310,53 +325,25 @@ pub fn build_studio_window(
     overlay_host.set_child(Some(&toolbar_view));
     window.set_content(Some(&overlay_host));
 
-    // Synchronize window CSS, archetype classes & footer badge whenever theme/archetype changes!
-    {
-        let prov = css_provider.clone();
-        let win_weak = window.downgrade();
-        let arch_lbl = footer_arch_val;
-        let stack_weak = stack.downgrade();
-
-        coord.on_theme_changed(move |cfg| {
-            prov.load_from_string(&generate_studio_css(&cfg.resolved));
-            let (_, _, short_tag) = archetype_labels(cfg.resolved.corner_profile);
-            arch_lbl.set_text(short_tag);
-
-            if let Some(win) = win_weak.upgrade() {
-                for p in [
-                    CornerProfile::ArchitecturalCrisp,
-                    CornerProfile::SoftTactile,
-                    CornerProfile::TechnicalChamfer,
-                ] {
-                    win.remove_css_class(archetype_css_class(p));
-                }
-                win.add_css_class(archetype_css_class(cfg.resolved.corner_profile));
-            }
-            if let Some(st) = stack_weak.upgrade() {
-                st.set_transition_type(if cfg.reduced_motion {
-                    gtk4::StackTransitionType::None
-                } else {
-                    gtk4::StackTransitionType::Crossfade
-                });
-            }
-        });
-    }
-
     // Tab navigation synchronizer
     let suppress_nav_signal = Rc::new(Cell::new(false));
     let switch_tab_fn: Rc<dyn Fn(StudioTab)> = {
         let st = stack.clone();
         let nl = nav_list.clone();
         let active_ref = Rc::clone(&coord.active_tab);
-        let hdr_lbl = hdr_active_domain;
+        let hdr_lbl = hdr_active_domain.clone();
         let sup = Rc::clone(&suppress_nav_signal);
+        let theme_ref = Rc::clone(&runtime.theme_state);
 
         Rc::new(move |tab: StudioTab| {
             *active_ref.borrow_mut() = tab;
-            st.set_visible_child_name(tab.as_slug());
+            if st.child_by_name(tab.as_slug()).is_some() {
+                st.set_visible_child_name(tab.as_slug());
+            }
+            let loc = theme_ref.borrow().locale;
             if let Some(pos) = StudioTab::ALL.iter().position(|t| *t == tab) {
                 let desc = &STUDIO_DOMAINS[pos];
-                hdr_lbl.set_text(&format!("{}  ·  {}", desc.title_zh, desc.title_en));
+                hdr_lbl.set_text(desc.title(loc));
                 sup.set(true);
                 if let Some(row) = nl.row_at_index(pos as i32) {
                     nl.select_row(Some(&row));
@@ -365,8 +352,6 @@ pub fn build_studio_window(
             }
         })
     };
-
-    switch_tab_fn(initial_tab);
 
     {
         let sw = Rc::clone(&switch_tab_fn);
@@ -387,14 +372,16 @@ pub fn build_studio_window(
     }
 
     // ========================================================================
-    // Instant `Ctrl+K` Bilingual Command & Setting Jump Bar Overlay
+    // Instant `Ctrl+K` Single-Language Command & Setting Jump Bar Overlay
     // ========================================================================
-    let jump_catalog: Rc<Vec<JumpItem>> = Rc::new(build_jump_catalog(&initial.keybinds));
-    let toggle_jump_fn = install_ctrl_k_jump_overlay(
+    let jump_catalog: Rc<RefCell<Vec<JumpItem>>> =
+        Rc::new(RefCell::new(build_jump_catalog(&initial.keybinds)));
+    let (toggle_jump_fn, refresh_jump_locale_fn) = install_ctrl_k_jump_overlay(
         &window,
         &overlay_host,
         &jump_catalog,
         &coord,
+        &runtime.theme_state,
         Rc::clone(&switch_tab_fn),
     );
 
@@ -406,6 +393,251 @@ pub fn build_studio_window(
         let tj = Rc::clone(&toggle_jump_fn);
         rail_jump_btn.connect_clicked(move |_| tj(None));
     }
+
+    // ========================================================================
+    // Shared In-Place UI Rebuilder (Powers `<10ms` Live Locale Switch & Async Hydration!)
+    // ========================================================================
+    let rebuild_all_fn: Rc<dyn Fn()> = {
+        let win = window.clone();
+        let st = stack.clone();
+        let nl = nav_list.clone();
+        let sup = Rc::clone(&suppress_nav_signal);
+        let coord_r = coord.clone();
+        let rt_r = runtime.clone();
+        let data_r = Rc::clone(&data_state);
+        let prov = css_provider.clone();
+        let sw_fn = Rc::clone(&switch_tab_fn);
+        let jump_cat_r = Rc::clone(&jump_catalog);
+        let refresh_jump_loc = Rc::clone(&refresh_jump_locale_fn);
+
+        let hdr_brand_w = hdr_brand;
+        let niri_badge_w = niri_badge;
+        let hdr_jump_w = hdr_jump_btn;
+        let brand_top_w = brand_top;
+        let brand_sub_w = brand_sub;
+        let rj_lbl_w = rj_lbl;
+        let footer_arch_key_w = footer_arch_key;
+        let footer_arch_val_w = footer_arch_val.clone();
+        let footer_ipc_key_w = footer_ipc_key;
+        let footer_ipc_val_w = footer_ipc_val.clone();
+
+        Rc::new(move || {
+            let cfg = rt_r.theme_state.borrow().clone();
+            let loc = cfg.locale;
+            let data = data_r.borrow().clone();
+            let preserved_tab = *coord_r.active_tab.borrow();
+
+            // 1. Update shell chrome copy in active single-language `UiLocale`
+            win.set_title(Some(format_window_title(loc)));
+            hdr_brand_w.set_text(tr(loc, "Selandia Studio", "SELANDIA STUDIO"));
+            niri_badge_w.set_text(&format_niri_version_badge(
+                data.niri_version.as_deref(),
+                loc,
+            ));
+            hdr_jump_w.set_label(tr(loc, "全局搜索 Ctrl+K", "Quick Jump Ctrl+K"));
+            brand_top_w.set_text(tr(loc, "Selandia Nyx", "SELANDIA NYX"));
+            brand_sub_w.set_text(tr(
+                loc,
+                "桌面与系统设置中心",
+                "Desktop & System Settings",
+            ));
+            rj_lbl_w.set_text(tr(loc, "搜索设置或快捷键…", "Search settings..."));
+            footer_arch_key_w.set_text(tr(loc, "几何骨架", "Archetype"));
+            let (_, _, arch_short) = archetype_labels(cfg.resolved.corner_profile, loc);
+            footer_arch_val_w.set_text(arch_short);
+            footer_ipc_key_w.set_text(tr(loc, "桌面守护", "Shell IPC"));
+            footer_ipc_val_w.set_text(&format_ipc_status_badge(
+                data.daemon_online,
+                data.daemon_pid,
+                loc,
+            ));
+            if data.daemon_online {
+                footer_ipc_val_w.add_css_class("nyx-badge-ok");
+            } else {
+                footer_ipc_val_w.remove_css_class("nyx-badge-ok");
+            }
+
+            // 2. Rebuild 10-Domain Left Navigation Rail rows
+            sup.set(true);
+            while let Some(child) = nl.first_child() {
+                nl.remove(&child);
+            }
+            for (idx, desc) in STUDIO_DOMAINS.iter().enumerate() {
+                let row = gtk4::ListBoxRow::new();
+                row.set_selectable(true);
+                set_pointer(&row);
+
+                let item_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 9);
+                item_box.add_css_class("nyx-nav-row");
+
+                let idx_lbl = gtk4::Label::new(Some(&format!("{:02}", idx + 1)));
+                idx_lbl.add_css_class("nyx-nav-index");
+                idx_lbl.set_valign(gtk4::Align::Center);
+
+                let icon = safe_icon(Some(desc.icon_name), "applications-system-symbolic");
+                icon.set_valign(gtk4::Align::Center);
+
+                let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+                text_col.set_hexpand(true);
+
+                let title = gtk4::Label::new(Some(desc.title(loc)));
+                title.add_css_class("nyx-nav-title");
+                title.set_halign(gtk4::Align::Start);
+                configure_ellipsize(&title, 18);
+
+                let sub = gtk4::Label::new(Some(desc.subtitle(loc)));
+                sub.add_css_class("nyx-nav-subtitle");
+                sub.set_halign(gtk4::Align::Start);
+                configure_ellipsize(&sub, 22);
+
+                text_col.append(&title);
+                text_col.append(&sub);
+
+                item_box.append(&idx_lbl);
+                item_box.append(&icon);
+                item_box.append(&text_col);
+                row.set_child(Some(&item_box));
+                nl.append(&row);
+            }
+            sup.set(false);
+
+            // 3. Clear coordinator hooks & rebuild all 10 domain pages cleanly inside `stack`
+            let prev_transition = st.transition_type();
+            st.set_transition_type(gtk4::StackTransitionType::None);
+            coord_r.clear_for_rebuild();
+            while let Some(child) = st.first_child() {
+                st.remove(&child);
+            }
+
+            let p1 = build_appearance_domain(&rt_r, &data, &coord_r);
+            let p2 = build_wallpapers_domain(&rt_r, &data, &coord_r);
+            let p3 = build_display_input_domain(&rt_r, &data, &coord_r);
+            let p4 = build_audio_capture_domain(&rt_r, &data, &coord_r);
+            let p5 = build_network_remote_domain(&rt_r, &data, &coord_r);
+            let p6 = build_performance_gaming_domain(&rt_r, &data, &coord_r);
+            let p7 = build_storage_services_domain(&rt_r, &data, &coord_r);
+            let p8 = build_packages_security_domain(&rt_r, &data, &coord_r);
+            let p9 = build_notifications_keybinds_domain(&rt_r, &data, &coord_r);
+            let p10 = build_configs_audit_domain(&rt_r, &data, &coord_r);
+
+            st.add_named(&p1, Some(StudioTab::Appearance.as_slug()));
+            st.add_named(&p2, Some(StudioTab::Wallpapers.as_slug()));
+            st.add_named(&p3, Some(StudioTab::DisplayInput.as_slug()));
+            st.add_named(&p4, Some(StudioTab::AudioCapture.as_slug()));
+            st.add_named(&p5, Some(StudioTab::NetworkRemote.as_slug()));
+            st.add_named(&p6, Some(StudioTab::PerformanceGaming.as_slug()));
+            st.add_named(&p7, Some(StudioTab::StorageServices.as_slug()));
+            st.add_named(&p8, Some(StudioTab::PackagesSecurity.as_slug()));
+            st.add_named(&p9, Some(StudioTab::NotificationsKeybinds.as_slug()));
+            st.add_named(&p10, Some(StudioTab::ConfigsAudit.as_slug()));
+
+            // 4. Re-register shell theme listener on coordinator
+            {
+                let prov_c = prov.clone();
+                let win_weak = win.downgrade();
+                let arch_lbl = footer_arch_val_w.clone();
+                let stack_weak = st.downgrade();
+
+                coord_r.on_theme_changed(move |new_cfg| {
+                    prov_c.load_from_string(&generate_studio_css(&new_cfg.resolved));
+                    let (_, _, short_tag) =
+                        archetype_labels(new_cfg.resolved.corner_profile, new_cfg.locale);
+                    arch_lbl.set_text(short_tag);
+
+                    if let Some(w) = win_weak.upgrade() {
+                        for p in [
+                            CornerProfile::ArchitecturalCrisp,
+                            CornerProfile::SoftTactile,
+                            CornerProfile::TechnicalChamfer,
+                        ] {
+                            w.remove_css_class(archetype_css_class(p));
+                        }
+                        w.add_css_class(archetype_css_class(new_cfg.resolved.corner_profile));
+                    }
+                    if let Some(s) = stack_weak.upgrade() {
+                        s.set_transition_type(if new_cfg.reduced_motion {
+                            gtk4::StackTransitionType::None
+                        } else {
+                            gtk4::StackTransitionType::Crossfade
+                        });
+                    }
+                });
+            }
+
+            // 5. Refresh `Ctrl+K` Jump Catalog & localized overlay labels
+            *jump_cat_r.borrow_mut() = build_jump_catalog(&data.keybinds);
+            refresh_jump_loc(loc);
+
+            // 6. Synchronize GTK4 stock internal widget chrome (SearchEntry / DropDown tooltips & labels)
+            localize_gtk_stock_chrome(win.upcast_ref::<gtk4::Widget>(), loc);
+
+            // 7. Restore active tab & transition setting
+            sw_fn(preserved_tab);
+            st.set_transition_type(if cfg.reduced_motion {
+                gtk4::StackTransitionType::None
+            } else {
+                prev_transition
+            });
+            prov.load_from_string(&generate_studio_css(&cfg.resolved));
+        })
+    };
+
+    // Populate initial 10 domains & rail immediately
+    rebuild_all_fn();
+
+    // Direct synchronous `set_locale_fn` (for external callers, self-test, and screenshot runner)
+    let set_locale_fn: Rc<dyn Fn(UiLocale)> = {
+        let rt_loc = runtime.clone();
+        let rb_loc = Rc::clone(&rebuild_all_fn);
+        Rc::new(move |new_locale: UiLocale| {
+            let changed = {
+                let mut cfg = rt_loc.theme_state.borrow_mut();
+                if cfg.locale == new_locale {
+                    false
+                } else {
+                    cfg.locale = new_locale;
+                    cfg.recompute();
+                    true
+                }
+            };
+            if changed {
+                let snap = rt_loc.theme_state.borrow().clone();
+                rt_loc.persist_and_broadcast_locale(&snap);
+            }
+            rb_loc();
+        })
+    };
+
+    // Wire `coord.locale_switch_hook` (invoked from Domain 1 `Appearance` language buttons;
+    // deferred via `idle_add_local_once` so child button signal emission unwinds cleanly first!)
+    {
+        let set_loc = Rc::clone(&set_locale_fn);
+        *coord.locale_switch_hook.borrow_mut() = Some(Box::new(move |target_locale: UiLocale| {
+            let sl = Rc::clone(&set_loc);
+            glib::idle_add_local_once(move || {
+                sl(target_locale);
+            });
+        }));
+    }
+
+    // Hydrated async system data applier (invoked after `<60ms` fast window presentation)
+    let apply_hydrated_fn: Rc<dyn Fn(StudioInitialData)> = {
+        let rt_h = runtime.clone();
+        let data_h = Rc::clone(&data_state);
+        let rb_h = Rc::clone(&rebuild_all_fn);
+        Rc::new(move |hydrated: StudioInitialData| {
+            if let Some(scale) = hydrated
+                .niri_outputs
+                .first()
+                .and_then(|o| o.logical.as_ref().map(|l| l.scale))
+                .filter(|s| s.is_finite() && (0.5..=4.0).contains(s))
+            {
+                rt_h.theme_state.borrow_mut().output_scale = scale;
+            }
+            *data_h.borrow_mut() = hydrated;
+            rb_h();
+        })
+    };
 
     // Periodic lightweight daemon connection heartbeat when running interactively
     if !runtime.read_only_mode {
@@ -423,6 +655,7 @@ pub fn build_studio_window(
             }
             let s_path = sock.clone();
             let lbl_done = ipc_lbl.clone();
+            let loc_now = rt_hb.theme_state.borrow().locale;
             rt_hb.spawn_on_main(
                 async move {
                     tokio::time::timeout(
@@ -435,11 +668,11 @@ pub fn build_studio_window(
                 },
                 move |resp_opt| match resp_opt {
                     Some(DaemonResponse::Pong { pid, .. }) => {
-                        lbl_done.set_text(&format!("ONLINE · PID {pid}"));
+                        lbl_done.set_text(&format_ipc_status_badge(true, Some(pid), loc_now));
                         lbl_done.add_css_class("nyx-badge-ok");
                     }
                     _ => {
-                        lbl_done.set_text("DIRECT SYS");
+                        lbl_done.set_text(&format_ipc_status_badge(false, None, loc_now));
                         lbl_done.remove_css_class("nyx-badge-ok");
                     }
                 },
@@ -456,16 +689,21 @@ pub fn build_studio_window(
         css_provider,
         switch_tab_fn,
         toggle_jump_fn,
+        set_locale_fn,
+        apply_hydrated_fn,
     }
 }
 
 fn install_ctrl_k_jump_overlay(
     window: &libadwaita::ApplicationWindow,
     overlay_host: &gtk4::Overlay,
-    catalog: &Rc<Vec<JumpItem>>,
+    catalog: &Rc<RefCell<Vec<JumpItem>>>,
     coord: &DomainCoordinator,
+    theme_state: &Rc<RefCell<crate::runtime::ActiveThemeConfig>>,
     switch_tab_fn: Rc<dyn Fn(StudioTab)>,
-) -> ToggleJumpFn {
+) -> (ToggleJumpFn, Rc<dyn Fn(UiLocale)>) {
+    let init_loc = theme_state.borrow().locale;
+
     let scrim = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     scrim.add_css_class("nyx-jump-scrim");
     scrim.set_hexpand(true);
@@ -479,17 +717,29 @@ fn install_ctrl_k_jump_overlay(
     dialog.set_size_request(620, -1);
 
     let header_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let title_lbl = gtk4::Label::new(Some("⌘ 全局指令与设置跳转 · Command & Setting Jump"));
+    let title_lbl = gtk4::Label::new(Some(tr(
+        init_loc,
+        "全局设置与快捷键跳转",
+        "Command & Setting Quick Jump",
+    )));
     title_lbl.add_css_class("nyx-overline");
     title_lbl.set_halign(gtk4::Align::Start);
     title_lbl.set_hexpand(true);
-    let esc_hint = gtk4::Label::new(Some("↑↓ 选择 · Enter 跳转 · Esc 关闭"));
+    let esc_hint = gtk4::Label::new(Some(tr(
+        init_loc,
+        "上下键选择 · Enter 跳转 · Esc 关闭",
+        "Up/Down Select · Enter Jump · Esc Close",
+    )));
     esc_hint.add_css_class("nyx-caption");
     header_row.append(&title_lbl);
     header_row.append(&esc_hint);
 
     let search_entry = gtk4::SearchEntry::builder()
-        .placeholder_text("输入任意中英文关键词搜索：VRR、150%、显存、护眼、快捷键、快照、蓝牙…")
+        .placeholder_text(tr(
+            init_loc,
+            "输入关键词搜索设置、主题预设或快捷键（如：VRR、护眼、显存、PipeWire）",
+            "Search settings, theme presets, or shortcuts (e.g. VRR, audio, wallpaper, audit)",
+        ))
         .hexpand(true)
         .build();
 
@@ -533,14 +783,14 @@ fn install_ctrl_k_jump_overlay(
                     coord_c.scroll_and_flash_card(card_id);
                 }
                 JumpAction::ApplyThemePreset { preset_id } => {
-                    sw_c(StudioTab::VisualThemes);
+                    sw_c(StudioTab::Appearance);
                     if let Some(ref hook) = *coord_c.apply_preset_hook.borrow() {
                         hook(preset_id);
                     }
-                    coord_c.scroll_and_flash_card("visual-presets");
+                    coord_c.scroll_and_flash_card("appearance-presets");
                 }
                 JumpAction::InspectKeybind { chord } => {
-                    sw_c(StudioTab::KeybindsConfig);
+                    sw_c(StudioTab::NotificationsKeybinds);
                     if let Some(ref hook) = *coord_c.inspect_keybind_hook.borrow() {
                         hook(&chord);
                     }
@@ -553,12 +803,14 @@ fn install_ctrl_k_jump_overlay(
         let cat = Rc::clone(catalog);
         let list_w = results_list.clone();
         let hits_ref = Rc::clone(&current_hits);
+        let theme_ref = Rc::clone(theme_state);
 
         Rc::new(move |query: &str| {
+            let loc = theme_ref.borrow().locale;
             while let Some(c) = list_w.first_child() {
                 list_w.remove(&c);
             }
-            let ranked = search_jump_catalog(&cat, query, 14);
+            let ranked = search_jump_catalog(&cat.borrow(), query, 14);
             for scored in &ranked {
                 let row = gtk4::ListBoxRow::new();
                 set_pointer(&row);
@@ -567,15 +819,12 @@ fn install_ctrl_k_jump_overlay(
                 let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
                 text_col.set_hexpand(true);
 
-                let top_lbl = gtk4::Label::new(Some(&format!(
-                    "{}  ·  {}",
-                    scored.item.title_zh, scored.item.title_en
-                )));
+                let top_lbl = gtk4::Label::new(Some(scored.item.title(loc)));
                 top_lbl.add_css_class("nyx-nav-title");
                 top_lbl.set_halign(gtk4::Align::Start);
                 configure_ellipsize(&top_lbl, 52);
 
-                let sub_lbl = gtk4::Label::new(Some(&scored.item.subtitle));
+                let sub_lbl = gtk4::Label::new(Some(scored.item.subtitle(loc)));
                 sub_lbl.add_css_class("nyx-caption");
                 sub_lbl.set_halign(gtk4::Align::Start);
                 configure_ellipsize(&sub_lbl, 64);
@@ -583,7 +832,7 @@ fn install_ctrl_k_jump_overlay(
                 text_col.append(&top_lbl);
                 text_col.append(&sub_lbl);
 
-                let badge = gtk4::Label::new(Some(&scored.item.badge));
+                let badge = gtk4::Label::new(Some(scored.item.badge(loc)));
                 badge.add_css_class("nyx-badge");
                 badge.add_css_class("nyx-badge-accent");
                 badge.set_valign(gtk4::Align::Center);
@@ -660,6 +909,32 @@ fn install_ctrl_k_jump_overlay(
         search_entry.add_controller(key_ctrl);
     }
 
+    let refresh_locale_fn: Rc<dyn Fn(UiLocale)> = {
+        let t_w = title_lbl;
+        let e_w = esc_hint;
+        let s_w = search_entry.clone();
+        let repop = Rc::clone(&repopulate_jump_list);
+
+        Rc::new(move |loc: UiLocale| {
+            t_w.set_text(tr(
+                loc,
+                "全局设置与快捷键跳转",
+                "Command & Setting Quick Jump",
+            ));
+            e_w.set_text(tr(
+                loc,
+                "上下键选择 · Enter 跳转 · Esc 关闭",
+                "Up/Down Select · Enter Jump · Esc Close",
+            ));
+            s_w.set_placeholder_text(Some(tr(
+                loc,
+                "输入关键词搜索设置、主题预设或快捷键（如：VRR、护眼、显存、PipeWire）",
+                "Search settings, theme presets, or shortcuts (e.g. VRR, audio, wallpaper, audit)",
+            )));
+            repop(&s_w.text());
+        })
+    };
+
     let toggle_fn: ToggleJumpFn = {
         let scrim_t = scrim.clone();
         let entry_t = search_entry;
@@ -683,7 +958,7 @@ fn install_ctrl_k_jump_overlay(
         })
     };
 
-    // Global window shortcut controller (`Ctrl+K`, `Alt+1..6`, `Escape`)
+    // Global window shortcut controller (`Ctrl+K`, `Alt+1..9`, `Alt+0`, `Escape`)
     {
         let win_keys = gtk4::EventControllerKey::new();
         win_keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -705,12 +980,16 @@ fn install_ctrl_k_jump_overlay(
             }
             if alt {
                 let tab_opt = match keyval {
-                    gdk4::Key::_1 => Some(StudioTab::VisualThemes),
-                    gdk4::Key::_2 => Some(StudioTab::DisplayLayout),
-                    gdk4::Key::_3 => Some(StudioTab::AudioStreams),
-                    gdk4::Key::_4 => Some(StudioTab::NetworkBluetooth),
-                    gdk4::Key::_5 => Some(StudioTab::PerformanceHardware),
-                    gdk4::Key::_6 => Some(StudioTab::KeybindsConfig),
+                    gdk4::Key::_1 => Some(StudioTab::Appearance),
+                    gdk4::Key::_2 => Some(StudioTab::Wallpapers),
+                    gdk4::Key::_3 => Some(StudioTab::DisplayInput),
+                    gdk4::Key::_4 => Some(StudioTab::AudioCapture),
+                    gdk4::Key::_5 => Some(StudioTab::NetworkRemote),
+                    gdk4::Key::_6 => Some(StudioTab::PerformanceGaming),
+                    gdk4::Key::_7 => Some(StudioTab::StorageServices),
+                    gdk4::Key::_8 => Some(StudioTab::PackagesSecurity),
+                    gdk4::Key::_9 => Some(StudioTab::NotificationsKeybinds),
+                    gdk4::Key::_0 => Some(StudioTab::ConfigsAudit),
                     _ => None,
                 };
                 if let Some(t) = tab_opt {
@@ -723,7 +1002,7 @@ fn install_ctrl_k_jump_overlay(
         window.add_controller(win_keys);
     }
 
-    toggle_fn
+    (toggle_fn, refresh_locale_fn)
 }
 
 /// Capture `window` to a pixel-exact PNG via `gtk4::WidgetPaintable` + GSK `render_texture` + `gdk4::Texture::save_to_png`.
@@ -768,15 +1047,14 @@ pub fn try_capture_window_to_png(
     Ok(Some((texture.width(), texture.height())))
 }
 
-/// Run the automated `--render-screenshots <dir>` showcase pipeline, capturing every domain
-/// plus the `Ctrl+K` Jump Bar to pixel-accurate PNG files and quitting cleanly.
+/// Run the automated `--render-screenshots <dir>` showcase pipeline across all 10 domains
+/// in both `UiLocale::ZhCn` (pure Chinese) and `UiLocale::EnUs` (pure English), then quit cleanly.
 pub fn schedule_screenshot_capture_sequence(
     app: &libadwaita::Application,
     shell: &StudioShell,
     runtime: &StudioRuntime,
     out_dir: PathBuf,
 ) {
-    // Lock exact 1120x760 geometry & disable crossfade so every frame is crisp and floating
     shell
         .window
         .set_size_request(STUDIO_WINDOW_WIDTH, STUDIO_WINDOW_HEIGHT);
@@ -789,45 +1067,63 @@ pub fn schedule_screenshot_capture_sequence(
 
     let steps: Vec<ScreenshotStep> = vec![
         (
-            "studio-01-visual-themes.png",
-            Box::new(|s, _| s.switch_tab(StudioTab::VisualThemes)),
-        ),
-        (
-            "studio-02-display-layout.png",
-            Box::new(|s, _| s.switch_tab(StudioTab::DisplayLayout)),
-        ),
-        (
-            "studio-03-audio-streams.png",
-            Box::new(|s, _| s.switch_tab(StudioTab::AudioStreams)),
-        ),
-        (
-            "studio-04-network-bluetooth.png",
-            Box::new(|s, _| s.switch_tab(StudioTab::NetworkBluetooth)),
-        ),
-        (
-            "studio-05-performance-hardware.png",
-            Box::new(|s, _| s.switch_tab(StudioTab::PerformanceHardware)),
-        ),
-        (
-            "studio-06-keybinds-config.png",
-            Box::new(|s, _| s.switch_tab(StudioTab::KeybindsConfig)),
-        ),
-        (
-            "studio-07-ctrl-k-jump.png",
+            "studio-01-appearance-zh.png",
             Box::new(|s, _| {
-                s.switch_tab(StudioTab::VisualThemes);
-                s.open_jump_bar(Some("锐炫"));
+                s.set_locale(UiLocale::ZhCn);
+                s.switch_tab(StudioTab::Appearance);
             }),
         ),
         (
-            "studio-08-archetype-chamfer.png",
-            Box::new(|s, _rt| {
-                // Close jump bar and demonstrate live TechnicalChamfer 44px structural transformation!
-                s.open_jump_bar(None);
-                s.switch_tab(StudioTab::VisualThemes);
-                if let Some(ref hook) = *s.coord.apply_preset_hook.borrow() {
-                    hook("cyber_neon");
-                }
+            "studio-02-appearance-en.png",
+            Box::new(|s, _| {
+                s.set_locale(UiLocale::EnUs);
+                s.switch_tab(StudioTab::Appearance);
+            }),
+        ),
+        (
+            "studio-03-wallpapers-workshop.png",
+            Box::new(|s, _| {
+                s.set_locale(UiLocale::ZhCn);
+                s.switch_tab(StudioTab::Wallpapers);
+            }),
+        ),
+        (
+            "studio-04-display-input.png",
+            Box::new(|s, _| s.switch_tab(StudioTab::DisplayInput)),
+        ),
+        (
+            "studio-05-audio-capture.png",
+            Box::new(|s, _| s.switch_tab(StudioTab::AudioCapture)),
+        ),
+        (
+            "studio-06-network-remote.png",
+            Box::new(|s, _| s.switch_tab(StudioTab::NetworkRemote)),
+        ),
+        (
+            "studio-07-performance-gaming.png",
+            Box::new(|s, _| s.switch_tab(StudioTab::PerformanceGaming)),
+        ),
+        (
+            "studio-08-storage-services.png",
+            Box::new(|s, _| s.switch_tab(StudioTab::StorageServices)),
+        ),
+        (
+            "studio-09-packages-security.png",
+            Box::new(|s, _| s.switch_tab(StudioTab::PackagesSecurity)),
+        ),
+        (
+            "studio-10-notifications-keybinds.png",
+            Box::new(|s, _| s.switch_tab(StudioTab::NotificationsKeybinds)),
+        ),
+        (
+            "studio-11-configs-audit-zh.png",
+            Box::new(|s, _| s.switch_tab(StudioTab::ConfigsAudit)),
+        ),
+        (
+            "studio-12-configs-audit-en.png",
+            Box::new(|s, _| {
+                s.set_locale(UiLocale::EnUs);
+                s.switch_tab(StudioTab::ConfigsAudit);
             }),
         ),
     ];
@@ -840,8 +1136,7 @@ pub fn schedule_screenshot_capture_sequence(
     let shell_c = shell.clone();
     let rt_c = runtime.clone();
 
-    // Wait 240ms initially so async wallpaper GdkTextures & Wayland surface allocation complete cleanly
-    glib::timeout_add_local_once(Duration::from_millis(240), move || {
+    glib::timeout_add_local_once(Duration::from_millis(280), move || {
         if let Some((_, prep)) = steps_rc.first() {
             prep(&shell_c, &rt_c);
             shell_c.window.queue_draw();
@@ -857,7 +1152,7 @@ pub fn schedule_screenshot_capture_sequence(
         let dir_loop = out_dir.clone();
         let paintable_loop = paintable.clone();
 
-        glib::timeout_add_local(Duration::from_millis(65), move || {
+        glib::timeout_add_local(Duration::from_millis(75), move || {
             let cur = idx_loop.get();
             let Some((filename, _)) = steps_loop.get(cur) else {
                 shell_loop.window.close();
@@ -865,7 +1160,6 @@ pub fn schedule_screenshot_capture_sequence(
                 return glib::ControlFlow::Break;
             };
 
-            // Give GTK4 at least 1 frame tick after `prep` before snapshotting
             if !ready_loop.replace(true) {
                 shell_loop.window.queue_draw();
                 return glib::ControlFlow::Continue;
@@ -881,7 +1175,7 @@ pub fn schedule_screenshot_capture_sequence(
                 Ok(None) => {
                     let tries = wait_loop.get() + 1;
                     wait_loop.set(tries);
-                    if tries > 30 {
+                    if tries > 35 {
                         eprintln!("ERROR timeout waiting for RenderNode on {}", dst.display());
                         std::process::exit(1);
                     }
