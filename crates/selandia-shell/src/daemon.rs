@@ -67,6 +67,8 @@ pub struct ShellCoordinator {
     pub open_interactive: BTreeSet<String>,
     pub studio_logical_open: bool,
     pub deck_telemetry_timer: Option<glib::SourceId>,
+    pub last_deck_hw_sample: Option<Instant>,
+    pub surface_unmap_seq: HashMap<&'static str, u64>,
     pub notif_drawer_dirty: bool,
     pub omniray_clip_dirty: bool,
     pub ui_flush_scheduled: bool,
@@ -180,6 +182,8 @@ impl ShellCoordinator {
             open_interactive: BTreeSet::new(),
             studio_logical_open: false,
             deck_telemetry_timer: None,
+            last_deck_hw_sample: None,
+            surface_unmap_seq: HashMap::with_capacity(8),
             notif_drawer_dirty: false,
             omniray_clip_dirty: false,
             ui_flush_scheduled: false,
@@ -231,22 +235,143 @@ impl ShellCoordinator {
         }
     }
 
+    #[inline]
+    pub fn is_rail_open(&self) -> bool {
+        self.model.snapshot.rail_visible
+    }
+
+    #[inline]
+    pub fn is_quick_deck_open(&self) -> bool {
+        self.open_interactive.contains("selandia-deck")
+    }
+
+    #[inline]
+    pub fn is_omniray_open(&self) -> bool {
+        self.open_interactive.contains("selandia-omniray")
+    }
+
+    #[inline]
+    pub fn is_notif_drawer_open(&self) -> bool {
+        self.open_interactive.contains("selandia-notifications")
+    }
+
+    #[inline]
+    pub fn is_power_open(&self) -> bool {
+        self.open_interactive.contains("selandia-power")
+    }
+
+    #[inline]
+    pub fn is_polkit_open(&self) -> bool {
+        self.open_interactive.contains("selandia-polkit") && self.polkit.is_open()
+    }
+
+    fn is_surface_key_open(&self, key: &str) -> bool {
+        match key {
+            "selandia-rail" => self.is_rail_open(),
+            "selandia-deck" => self.is_quick_deck_open(),
+            "selandia-omniray" => self.is_omniray_open(),
+            "selandia-notifications" => self.is_notif_drawer_open(),
+            "selandia-power" => self.is_power_open(),
+            "selandia-polkit" => self.is_polkit_open(),
+            _ => false,
+        }
+    }
+
+    fn present_layer_surface(
+        &mut self,
+        key: &'static str,
+        win: &gtk4::ApplicationWindow,
+        kb_mode: KeyboardMode,
+    ) {
+        let next_seq = self
+            .surface_unmap_seq
+            .get(key)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.surface_unmap_seq.insert(key, next_seq);
+        win.set_opacity(1.0);
+        win.set_can_target(true);
+        if gtk4_layer_shell::is_supported() {
+            win.set_keyboard_mode(kb_mode);
+        }
+        if !win.is_visible() {
+            win.set_visible(true);
+        }
+    }
+
+    fn prepare_retire_layer_surface(
+        &mut self,
+        key: &'static str,
+        win: &gtk4::ApplicationWindow,
+    ) -> u64 {
+        let next_seq = self
+            .surface_unmap_seq
+            .get(key)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.surface_unmap_seq.insert(key, next_seq);
+        if gtk4_layer_shell::is_supported() {
+            win.set_keyboard_mode(KeyboardMode::None);
+        }
+        win.set_can_target(false);
+        win.set_opacity(0.0);
+        next_seq
+    }
+
+    fn schedule_deferred_unmap(
+        rc_self: &Rc<RefCell<Self>>,
+        key: &'static str,
+        seq: u64,
+        win: gtk4::ApplicationWindow,
+        restore_kb: KeyboardMode,
+    ) {
+        let weak = Rc::downgrade(rc_self);
+        glib::timeout_add_local_once(Duration::from_millis(48), move || {
+            let Some(strong) = weak.upgrade() else {
+                return;
+            };
+            let should_unmap = {
+                let guard = strong.borrow();
+                !guard.is_surface_key_open(key)
+                    && guard.surface_unmap_seq.get(key).copied() == Some(seq)
+            };
+            if should_unmap {
+                win.set_visible(false);
+                win.set_opacity(1.0);
+                win.set_can_target(true);
+                if gtk4_layer_shell::is_supported() {
+                    win.set_keyboard_mode(restore_kb);
+                }
+            }
+        });
+    }
+
     fn sync_compositor_blur_all(&mut self) {
         let blur_on = self.model.theme.elevation.niri_blur_enabled;
+        let rail_vis = self.is_rail_open();
+        let deck_vis = self.is_quick_deck_open();
+        let omni_vis = self.is_omniray_open();
+        let notif_vis = self.is_notif_drawer_open();
+        let toast_vis = self.toast.is_active();
+        let osd_vis = self.osd.is_active();
+        let power_vis = self.is_power_open();
+        let polkit_vis = self.is_polkit_open();
         let Some(ref mut mgr) = self.blur_mgr else {
             return;
         };
-        for win in [
-            &self.rail.window,
-            &self.quick_deck.window,
-            &self.omniray.window,
-            &self.notif_drawer.window,
-            &self.toast.window,
-            &self.osd.window,
-            &self.power.window,
-            &self.polkit.window,
+        for (win, vis) in [
+            (&self.rail.window, rail_vis),
+            (&self.quick_deck.window, deck_vis),
+            (&self.omniray.window, omni_vis),
+            (&self.notif_drawer.window, notif_vis),
+            (&self.toast.window, toast_vis),
+            (&self.osd.window, osd_vis),
+            (&self.power.window, power_vis),
+            (&self.polkit.window, polkit_vis),
         ] {
-            if win.is_visible() {
+            if vis && win.is_visible() {
                 mgr.sync_window_blur(win.upcast_ref(), blur_on);
             } else {
                 mgr.release_window_blur(win.upcast_ref());
@@ -261,7 +386,7 @@ impl ShellCoordinator {
 
     pub fn mapped_surface_namespaces(&self) -> Vec<String> {
         let mut out = Vec::with_capacity(self.open_interactive.len() + 3);
-        if self.model.snapshot.rail_visible && self.rail.window.is_visible() {
+        if self.is_rail_open() {
             out.push("selandia-rail".to_string());
         }
         out.extend(self.open_interactive.iter().cloned());
@@ -276,22 +401,22 @@ impl ShellCoordinator {
 
     pub fn mapped_widget_count(&self) -> u32 {
         let mut total = 0u32;
-        if self.rail.window.is_visible() {
+        if self.is_rail_open() {
             total = total.saturating_add(count_real_widgets(&self.rail.window));
         }
-        if self.quick_deck.window.is_visible() {
+        if self.is_quick_deck_open() {
             total = total.saturating_add(count_real_widgets(&self.quick_deck.window));
         }
-        if self.omniray.window.is_visible() {
+        if self.is_omniray_open() {
             total = total.saturating_add(count_real_widgets(&self.omniray.window));
         }
-        if self.notif_drawer.window.is_visible() {
+        if self.is_notif_drawer_open() {
             total = total.saturating_add(count_real_widgets(&self.notif_drawer.window));
         }
-        if self.power.window.is_visible() {
+        if self.is_power_open() {
             total = total.saturating_add(count_real_widgets(&self.power.window));
         }
-        if self.polkit.window.is_visible() {
+        if self.is_polkit_open() {
             total = total.saturating_add(count_real_widgets(&self.polkit.window));
         }
         if self.osd.is_active() {
@@ -355,31 +480,52 @@ impl ShellCoordinator {
             this.open_interactive.remove(&ns);
         }
 
+        let mut pending_unmap: Option<(&'static str, u64, gtk4::ApplicationWindow, KeyboardMode)> =
+            None;
+
         match surface {
             ShellSurface::Launcher => {
+                let win = this.omniray.window.clone();
                 if target_open {
                     this.omniray.set_mode_and_reset_query(OmniMode::Apps, true);
                     this.omniray.refresh_results(&this.model);
+                    this.present_layer_surface("selandia-omniray", &win, KeyboardMode::Exclusive);
+                } else {
+                    let seq = this.prepare_retire_layer_surface("selandia-omniray", &win);
+                    pending_unmap = Some(("selandia-omniray", seq, win, KeyboardMode::Exclusive));
                 }
-                this.omniray.window.set_visible(target_open);
             }
             ShellSurface::Clipboard => {
+                let win = this.omniray.window.clone();
                 if target_open {
                     this.omniray
                         .set_mode_and_reset_query(OmniMode::Clipboard, true);
                     this.omniray.refresh_results(&this.model);
+                    this.present_layer_surface("selandia-omniray", &win, KeyboardMode::Exclusive);
+                } else {
+                    let seq = this.prepare_retire_layer_surface("selandia-omniray", &win);
+                    pending_unmap = Some(("selandia-omniray", seq, win, KeyboardMode::Exclusive));
                 }
-                this.omniray.window.set_visible(target_open);
             }
             ShellSurface::QuickDeck => {
+                let win = this.quick_deck.window.clone();
                 if target_open {
                     this.quick_deck.sync_from_model(&this.model);
-                    this.backend.send(BackendCommand::SampleHardwareOnce);
-                    this.backend.send(BackendCommand::RefreshMpris);
+                    if !this.model.ephemeral
+                        && this
+                            .last_deck_hw_sample
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                    {
+                        this.last_deck_hw_sample = Some(Instant::now());
+                        this.backend.send(BackendCommand::SampleHardwareOnce);
+                        this.backend.send(BackendCommand::RefreshMpris);
+                    }
+                    this.present_layer_surface("selandia-deck", &win, KeyboardMode::OnDemand);
                 } else {
                     this.quick_deck.collapse_expanders();
+                    let seq = this.prepare_retire_layer_surface("selandia-deck", &win);
+                    pending_unmap = Some(("selandia-deck", seq, win, KeyboardMode::OnDemand));
                 }
-                this.quick_deck.window.set_visible(target_open);
             }
             ShellSurface::Studio(tab_opt) => {
                 this.studio_logical_open = target_open;
@@ -394,20 +540,44 @@ impl ShellCoordinator {
                 }
             }
             ShellSurface::Notifications => {
+                let win = this.notif_drawer.window.clone();
                 if target_open {
-                    this.notif_drawer_dirty = false;
-                    let _ = this.model.store.mark_all_notifications_read();
-                    this.model.snapshot.unread_notifications = 0;
-                    this.rail.sync_notification_badge(0, this.model.snapshot.dnd_enabled);
-                    this.notif_drawer.sync_from_model(&this.model);
+                    let had_unread = this.model.snapshot.unread_notifications > 0;
+                    if had_unread {
+                        let _ = this.model.store.mark_all_notifications_read();
+                        this.model.snapshot.unread_notifications = 0;
+                        this.rail.sync_notification_badge(0, this.model.snapshot.dnd_enabled);
+                    }
+                    if this.notif_drawer_dirty || had_unread {
+                        this.notif_drawer_dirty = false;
+                        this.notif_drawer.sync_from_model(&this.model);
+                    } else {
+                        this.notif_drawer.sync_header_only(&this.model);
+                    }
+                    this.present_layer_surface(
+                        "selandia-notifications",
+                        &win,
+                        KeyboardMode::OnDemand,
+                    );
+                } else {
+                    let seq = this.prepare_retire_layer_surface("selandia-notifications", &win);
+                    pending_unmap = Some((
+                        "selandia-notifications",
+                        seq,
+                        win,
+                        KeyboardMode::OnDemand,
+                    ));
                 }
-                this.notif_drawer.window.set_visible(target_open);
             }
             ShellSurface::PowerMenu => {
+                let win = this.power.window.clone();
                 if target_open {
                     this.power.reset_state();
+                    this.present_layer_surface("selandia-power", &win, KeyboardMode::Exclusive);
+                } else {
+                    let seq = this.prepare_retire_layer_surface("selandia-power", &win);
+                    pending_unmap = Some(("selandia-power", seq, win, KeyboardMode::Exclusive));
                 }
-                this.power.window.set_visible(target_open);
             }
             ShellSurface::Osd(_) => {}
         }
@@ -419,8 +589,12 @@ impl ShellCoordinator {
             visible: target_open,
         });
 
-        let need_deck_timer = this.quick_deck.window.is_visible();
+        let need_deck_timer = this.is_quick_deck_open();
         drop(this);
+
+        if let Some((key, seq, win, restore_kb)) = pending_unmap {
+            Self::schedule_deferred_unmap(rc_self, key, seq, win, restore_kb);
+        }
 
         // Start or stop the `1.5s` HardwareMonitor timer strictly based on Quick Deck visibility (`0%` idle CPU!)
         Self::sync_deck_telemetry_timer(rc_self, need_deck_timer);
@@ -445,7 +619,7 @@ impl ShellCoordinator {
                 return glib::ControlFlow::Break;
             };
             let mut guard = strong.borrow_mut();
-            if !guard.quick_deck.window.is_visible() {
+            if !guard.is_quick_deck_open() {
                 guard.deck_telemetry_timer = None;
                 return glib::ControlFlow::Break;
             }
@@ -522,7 +696,7 @@ impl ShellCoordinator {
         self.rail.apply_geometry_and_edge(&self.model, true);
         self.quick_deck.update_anchor(&self.model);
         self.notif_drawer.update_anchor(&self.model);
-        if self.quick_deck.window.is_visible() {
+        if self.is_quick_deck_open() {
             self.quick_deck.sync_from_model(&self.model);
         }
         if self.wallpaper.is_using_procedural() {
@@ -568,7 +742,7 @@ impl ShellCoordinator {
                 mime_type,
                 preview,
             });
-            if self.omniray.window.is_visible() && self.omniray.current_mode() == OmniMode::Clipboard
+            if self.is_omniray_open() && self.omniray.current_mode() == OmniMode::Clipboard
             {
                 self.omniray_clip_dirty = true;
             }
@@ -576,15 +750,13 @@ impl ShellCoordinator {
     }
 
     pub fn flush_pending_ui_refreshes(&mut self) {
-        if self.notif_drawer_dirty {
+        if self.notif_drawer_dirty && self.is_notif_drawer_open() {
             self.notif_drawer_dirty = false;
-            if self.notif_drawer.window.is_visible() {
-                self.notif_drawer.sync_from_model(&self.model);
-            }
+            self.notif_drawer.sync_from_model(&self.model);
         }
         if self.omniray_clip_dirty {
             self.omniray_clip_dirty = false;
-            if self.omniray.window.is_visible() && self.omniray.current_mode() == OmniMode::Clipboard
+            if self.is_omniray_open() && self.omniray.current_mode() == OmniMode::Clipboard
             {
                 self.omniray.refresh_results(&self.model);
             }
@@ -633,7 +805,7 @@ impl ShellCoordinator {
             }
         }
 
-        let drawer_open = self.notif_drawer.window.is_visible();
+        let drawer_open = self.is_notif_drawer_open();
         let db_id = self
             .model
             .store
@@ -677,9 +849,9 @@ impl ShellCoordinator {
             self.model.snapshot.unread_notifications,
             self.model.snapshot.dnd_enabled,
         );
-        if self.notif_drawer.window.is_visible() {
+        self.notif_drawer_dirty = true;
+        if self.is_notif_drawer_open() {
             self.notif_drawer.sync_header_only(&self.model);
-            self.notif_drawer_dirty = true;
         }
 
         if show_toast && !self.model.snapshot.dnd_enabled {
@@ -732,7 +904,7 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             let _ = ShellCoordinator::set_surface_visibility(rc_coord, &surface, action, true);
         }
         UiEvent::OpenOmni(mode) => {
-            let is_open = rc_coord.borrow().omniray.window.is_visible();
+            let is_open = rc_coord.borrow().is_omniray_open();
             let same_mode = rc_coord.borrow().omniray.current_mode() == mode;
             if is_open && same_mode {
                 let _ = ShellCoordinator::set_surface_visibility(
@@ -742,27 +914,45 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
                     false,
                 );
             } else {
-                {
-                    let mut guard = rc_coord.borrow_mut();
-                    guard.open_interactive.insert("selandia-omniray".to_string());
-                    guard.omniray.set_mode_and_reset_query(mode, !is_open);
-                    guard.omniray.refresh_results(&guard.model);
-                    guard.omniray.window.set_visible(true);
-                    guard.sync_snapshot_surfaces();
-                    guard.sync_compositor_blur_all();
-                }
+                let mut guard = rc_coord.borrow_mut();
+                let win = guard.omniray.window.clone();
+                guard.open_interactive.insert("selandia-omniray".to_string());
+                guard.omniray.set_mode_and_reset_query(mode, !is_open);
+                guard.omniray.refresh_results(&guard.model);
+                guard.present_layer_surface("selandia-omniray", &win, KeyboardMode::Exclusive);
+                guard.sync_snapshot_surfaces();
+                guard.sync_compositor_blur_all();
             }
         }
         UiEvent::BarToggle => {
-            let mut guard = rc_coord.borrow_mut();
-            let next = !guard.model.snapshot.rail_visible;
-            guard.model.snapshot.rail_visible = next;
-            guard.rail.window.set_visible(next);
-            guard.sync_compositor_blur_all();
-            let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
-                surface: "selandia-rail".to_string(),
-                visible: next,
-            });
+            let pending = {
+                let mut guard = rc_coord.borrow_mut();
+                let next = !guard.model.snapshot.rail_visible;
+                guard.model.snapshot.rail_visible = next;
+                let win = guard.rail.window.clone();
+                let unmap = if next {
+                    guard.present_layer_surface("selandia-rail", &win, KeyboardMode::None);
+                    None
+                } else {
+                    let seq = guard.prepare_retire_layer_surface("selandia-rail", &win);
+                    Some((seq, win))
+                };
+                guard.sync_compositor_blur_all();
+                let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
+                    surface: "selandia-rail".to_string(),
+                    visible: next,
+                });
+                unmap
+            };
+            if let Some((seq, win)) = pending {
+                ShellCoordinator::schedule_deferred_unmap(
+                    rc_coord,
+                    "selandia-rail",
+                    seq,
+                    win,
+                    KeyboardMode::None,
+                );
+            }
         }
         UiEvent::FocusWorkspaceId(id) => {
             let mut guard = rc_coord.borrow_mut();
@@ -1017,8 +1207,10 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
                 guard.toast.clear_all();
             }
             guard.rail.sync_from_model(&guard.model);
-            guard.quick_deck.sync_from_model(&guard.model);
-            guard.notif_drawer.sync_from_model(&guard.model);
+            if guard.is_quick_deck_open() {
+                guard.quick_deck.sync_from_model(&guard.model);
+            }
+            guard.notif_drawer.sync_header_only(&guard.model);
             guard.osd.show_payload(&OsdPayload::DoNotDisturb { enabled: dnd });
         }
         UiEvent::ToggleIdleInhibit => {
@@ -1131,7 +1323,7 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             let mut guard = rc_coord.borrow_mut();
             let _ = guard.model.store.set_clipboard_pinned(row_id, pinned);
             guard.model.omni_data_gen = guard.model.omni_data_gen.wrapping_add(1);
-            if guard.omniray.window.is_visible() {
+            if guard.is_omniray_open() {
                 guard.omniray.refresh_results(&guard.model);
             }
         }
@@ -1139,7 +1331,7 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             let mut guard = rc_coord.borrow_mut();
             let _ = guard.model.store.delete_clipboard_entry(row_id);
             guard.model.omni_data_gen = guard.model.omni_data_gen.wrapping_add(1);
-            if guard.omniray.window.is_visible() {
+            if guard.is_omniray_open() {
                 guard.omniray.refresh_results(&guard.model);
             }
         }
@@ -1148,7 +1340,7 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             let _ = guard.model.store.clear_unpinned_clipboard();
             guard.model.omni_data_gen = guard.model.omni_data_gen.wrapping_add(1);
             guard.backend.send(BackendCommand::ClearWaylandClipboard);
-            if guard.omniray.window.is_visible() {
+            if guard.is_omniray_open() {
                 guard.omniray.refresh_results(&guard.model);
             }
             trim_allocator_memory();
@@ -1193,7 +1385,9 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             guard.model.snapshot.unread_notifications =
                 guard.model.store.unread_notification_count().unwrap_or(0);
             guard.rail.sync_from_model(&guard.model);
-            if guard.notif_drawer.window.is_visible() {
+            guard.notif_drawer_dirty = true;
+            if guard.is_notif_drawer_open() {
+                guard.notif_drawer_dirty = false;
                 guard.notif_drawer.sync_from_model(&guard.model);
             }
         }
@@ -1219,7 +1413,9 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             guard.model.snapshot.unread_notifications =
                 guard.model.store.unread_notification_count().unwrap_or(0);
             guard.rail.sync_from_model(&guard.model);
-            if guard.notif_drawer.window.is_visible() {
+            guard.notif_drawer_dirty = true;
+            if guard.is_notif_drawer_open() {
+                guard.notif_drawer_dirty = false;
                 guard.notif_drawer.sync_from_model(&guard.model);
             }
         }
@@ -1228,6 +1424,7 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             let _ = guard.model.store.mark_all_notifications_read();
             guard.model.snapshot.unread_notifications = 0;
             guard.rail.sync_from_model(&guard.model);
+            guard.notif_drawer_dirty = false;
             guard.notif_drawer.sync_from_model(&guard.model);
         }
         UiEvent::ClearAllNotifications => {
@@ -1238,6 +1435,7 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             guard.model.sync_tag_to_ext_id.clear();
             guard.toast.clear_all();
             guard.rail.sync_from_model(&guard.model);
+            guard.notif_drawer_dirty = false;
             guard.notif_drawer.sync_from_model(&guard.model);
             trim_allocator_memory();
         }
@@ -1277,7 +1475,7 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             guard.model.niri = niri_live;
             guard.model.omni_data_gen = guard.model.omni_data_gen.wrapping_add(1);
             guard.rail.sync_from_model(&guard.model);
-            if guard.omniray.window.is_visible() && guard.omniray.current_mode() == OmniMode::Windows
+            if guard.is_omniray_open() && guard.omniray.current_mode() == OmniMode::Windows
             {
                 guard.omniray.refresh_results(&guard.model);
             }
@@ -1293,7 +1491,7 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             }
             guard.model.audio = audio_snap;
             guard.rail.sync_from_model(&guard.model);
-            if guard.quick_deck.window.is_visible() {
+            if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
             }
         }
@@ -1305,14 +1503,14 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             guard.model.network_status = status;
             guard.model.wifi_aps = access_points;
             guard.rail.sync_from_model(&guard.model);
-            if guard.quick_deck.window.is_visible() {
+            if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
             }
         }
         UiEvent::BluetoothUpdated(bt_snap) => {
             let mut guard = rc_coord.borrow_mut();
             guard.model.bluetooth = bt_snap;
-            if guard.quick_deck.window.is_visible() {
+            if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
             }
         }
@@ -1320,7 +1518,7 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             let mut guard = rc_coord.borrow_mut();
             guard.model.mpris = track_opt;
             guard.rail.sync_from_model(&guard.model);
-            if guard.quick_deck.window.is_visible() {
+            if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
             }
         }
@@ -1328,7 +1526,7 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             let mut guard = rc_coord.borrow_mut();
             guard.model.telemetry = Some(tele);
             guard.rail.sync_from_model(&guard.model);
-            if guard.quick_deck.window.is_visible() {
+            if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
             }
         }
@@ -1357,9 +1555,9 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
                     guard.model.snapshot.unread_notifications,
                     guard.model.snapshot.dnd_enabled,
                 );
-                if guard.notif_drawer.window.is_visible() {
+                guard.notif_drawer_dirty = true;
+                if guard.is_notif_drawer_open() {
                     guard.notif_drawer.sync_header_only(&guard.model);
-                    guard.notif_drawer_dirty = true;
                 }
             }
             schedule_coalesced_ui_flush(rc_coord);
@@ -1403,7 +1601,7 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
                 guard.model.snapshot.dnd_enabled = dnd;
             }
             guard.rail.sync_from_model(&guard.model);
-            if guard.quick_deck.window.is_visible() {
+            if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
             }
         }
@@ -1704,12 +1902,12 @@ fn execute_monkey_probe(
                 let guard = rc_coord.borrow();
                 match surface {
                     ShellSurface::Launcher | ShellSurface::Clipboard
-                        if guard.omniray.window.is_visible() =>
+                        if guard.is_omniray_open() =>
                     {
                         should_close =
                             guard.omniray.handle_synthetic_key(keyval, modifiers, &guard.model);
                     }
-                    ShellSurface::PowerMenu if guard.power.window.is_visible() => {
+                    ShellSurface::PowerMenu if guard.is_power_open() => {
                         should_close = guard.power.handle_synthetic_key(keyval);
                     }
                     _ => {}
@@ -1799,7 +1997,8 @@ fn execute_monkey_probe(
 fn schedule_coalesced_ui_flush(rc_coord: &Rc<RefCell<ShellCoordinator>>) {
     {
         let mut guard = rc_coord.borrow_mut();
-        if (!guard.notif_drawer_dirty && !guard.omniray_clip_dirty) || guard.ui_flush_scheduled {
+        let need_notif = guard.notif_drawer_dirty && guard.is_notif_drawer_open();
+        if (!need_notif && !guard.omniray_clip_dirty) || guard.ui_flush_scheduled {
             return;
         }
         guard.ui_flush_scheduled = true;
@@ -1849,8 +2048,25 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
         }
     }
 
-    // Yield 60ms so Wayland `configure` -> GTK `snapshot()` -> Mesa `eglSwapBuffers` commits 1 frame per surface
-    glib::timeout_future(Duration::from_millis(60)).await;
+    // Yield across 2 frame ticks (`35ms` + `35ms`) so Mesa `eglSwapBuffers` allocates BOTH
+    // front and back double-buffer `/dmabuf:` FDs upfront before servicing IPC requests!
+    glib::timeout_future(Duration::from_millis(35)).await;
+    {
+        let guard = rc_coord.borrow();
+        for win in [
+            &guard.quick_deck.window,
+            &guard.omniray.window,
+            &guard.notif_drawer.window,
+            &guard.power.window,
+            &guard.osd.window,
+            &guard.toast.window,
+            &guard.polkit.window,
+        ] {
+            win.set_opacity(0.02);
+            win.queue_draw();
+        }
+    }
+    glib::timeout_future(Duration::from_millis(35)).await;
 
     {
         let guard = rc_coord.borrow();

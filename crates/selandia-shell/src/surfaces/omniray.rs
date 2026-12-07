@@ -324,9 +324,7 @@ impl OmniRaySurface {
         };
 
         let next_key = (active_mode, q_str.to_string(), model.omni_data_gen);
-        if *self.last_render_key.borrow() == Some(next_key.clone())
-            && !self.items.borrow().is_empty()
-        {
+        if *self.last_render_key.borrow() == Some(next_key.clone()) {
             if self.listbox.selected_row().is_none()
                 && let Some(first_row) = self.listbox.row_at_index(0)
             {

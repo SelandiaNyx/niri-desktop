@@ -38,6 +38,7 @@ pub struct ToastOverlaySurface {
     hovered: Rc<Cell<bool>>,
     rebuild_pending: Rc<Cell<bool>>,
     last_tick: Rc<Cell<Instant>>,
+    unmap_seq: Rc<Cell<u64>>,
     tick_source: Rc<RefCell<Option<glib::SourceId>>>,
     ui_tx: UnboundedSender<UiEvent>,
 }
@@ -89,13 +90,14 @@ impl ToastOverlaySurface {
             hovered,
             rebuild_pending: Rc::new(Cell::new(false)),
             last_tick,
+            unmap_seq: Rc::new(Cell::new(0)),
             tick_source: Rc::new(RefCell::new(None)),
             ui_tx,
         }
     }
 
     pub fn is_active(&self) -> bool {
-        self.window.is_visible() && !self.items.borrow().is_empty()
+        !self.items.borrow().is_empty()
     }
 
     /// Push or replace a toast in the bounded `4`-card stack and coalesce rapid burst updates onto 1 frame (`10ms`).
@@ -116,7 +118,11 @@ impl ToastOverlaySurface {
         } else {
             self.schedule_coalesced_rebuild();
         }
-        self.window.set_visible(true);
+        self.unmap_seq.set(self.unmap_seq.get().wrapping_add(1));
+        self.window.set_opacity(1.0);
+        if !self.window.is_visible() {
+            self.window.set_visible(true);
+        }
         self.ensure_timer_running();
     }
 
@@ -137,7 +143,11 @@ impl ToastOverlaySurface {
             src.remove();
         }
         clear_box_children(&self.stack_box);
-        self.window.set_visible(false);
+        schedule_toast_unmap(
+            self.window.clone(),
+            Rc::clone(&self.items),
+            Rc::clone(&self.unmap_seq),
+        );
     }
 
     fn sync_visibility_after_change(&self) {
@@ -147,7 +157,11 @@ impl ToastOverlaySurface {
                 src.remove();
             }
             clear_box_children(&self.stack_box);
-            self.window.set_visible(false);
+            schedule_toast_unmap(
+                self.window.clone(),
+                Rc::clone(&self.items),
+                Rc::clone(&self.unmap_seq),
+            );
         } else {
             self.schedule_coalesced_rebuild();
         }
@@ -179,6 +193,7 @@ impl ToastOverlaySurface {
         let items_ref = Rc::clone(&self.items);
         let hovered_ref = Rc::clone(&self.hovered);
         let last_tick_ref = Rc::clone(&self.last_tick);
+        let unmap_seq_ref = Rc::clone(&self.unmap_seq);
         let tick_slot = Rc::clone(&self.tick_source);
         let stack_box = self.stack_box.clone();
         let win = self.window.clone();
@@ -220,7 +235,11 @@ impl ToastOverlaySurface {
                 }
                 if items_ref.borrow().is_empty() {
                     clear_box_children(&stack_box);
-                    win.set_visible(false);
+                    schedule_toast_unmap(
+                        win.clone(),
+                        Rc::clone(&items_ref),
+                        Rc::clone(&unmap_seq_ref),
+                    );
                     *tick_slot.borrow_mut() = None;
                     return glib::ControlFlow::Break;
                 }
@@ -327,4 +346,20 @@ fn render_toast_cards(
 
         stack_box.append(&card);
     }
+}
+
+fn schedule_toast_unmap(
+    win: gtk4::ApplicationWindow,
+    items: Rc<RefCell<VecDeque<ToastItem>>>,
+    unmap_seq: Rc<Cell<u64>>,
+) {
+    let seq = unmap_seq.get().wrapping_add(1);
+    unmap_seq.set(seq);
+    win.set_opacity(0.0);
+    glib::timeout_add_local_once(Duration::from_millis(48), move || {
+        if items.borrow().is_empty() && unmap_seq.get() == seq {
+            win.set_visible(false);
+            win.set_opacity(1.0);
+        }
+    });
 }

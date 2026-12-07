@@ -29,6 +29,8 @@ pub struct MicroOsdSurface {
     level_bar: gtk4::LevelBar,
     value_label: gtk4::Label,
     timeout_ms: u64,
+    active: Rc<Cell<bool>>,
+    unmap_seq: Rc<Cell<u64>>,
     hide_timer: Rc<RefCell<Option<glib::SourceId>>>,
 }
 
@@ -123,19 +125,25 @@ impl MicroOsdSurface {
             } else {
                 OSD_TIMEOUT_MS
             },
+            active: Rc::new(Cell::new(false)),
+            unmap_seq: Rc::new(Cell::new(0)),
             hide_timer: Rc::new(RefCell::new(None)),
         }
     }
 
     pub fn is_active(&self) -> bool {
-        self.window.is_visible()
+        self.active.get()
     }
 
     pub fn hide_immediately(&self) {
         if let Some(src) = self.hide_timer.borrow_mut().take() {
             src.remove();
         }
-        self.window.set_visible(false);
+        schedule_osd_unmap(
+            self.window.clone(),
+            Rc::clone(&self.active),
+            Rc::clone(&self.unmap_seq),
+        );
     }
 
     /// Show or update the click-through Micro-OSD pill without touching keyboard/pointer focus,
@@ -298,7 +306,12 @@ impl MicroOsdSurface {
             }
         }
 
-        self.window.set_visible(true);
+        self.active.set(true);
+        self.unmap_seq.set(self.unmap_seq.get().wrapping_add(1));
+        self.window.set_opacity(1.0);
+        if !self.window.is_visible() {
+            self.window.set_visible(true);
+        }
         // Re-assert empty `0×0` Cairo input region on every show so clicks always pass through!
         apply_empty_input_region(&self.window);
 
@@ -306,13 +319,36 @@ impl MicroOsdSurface {
             prev.remove();
         }
         let win_ref = self.window.clone();
+        let active_ref = Rc::clone(&self.active);
+        let seq_ref = Rc::clone(&self.unmap_seq);
         let slot_ref = Rc::clone(&self.hide_timer);
         let timeout_ms = self.timeout_ms;
         let src = glib::timeout_add_local(Duration::from_millis(timeout_ms), move || {
-            win_ref.set_visible(false);
+            schedule_osd_unmap(
+                win_ref.clone(),
+                Rc::clone(&active_ref),
+                Rc::clone(&seq_ref),
+            );
             *slot_ref.borrow_mut() = None;
             glib::ControlFlow::Break
         });
         *self.hide_timer.borrow_mut() = Some(src);
     }
+}
+
+fn schedule_osd_unmap(
+    win: gtk4::ApplicationWindow,
+    active: Rc<Cell<bool>>,
+    unmap_seq: Rc<Cell<u64>>,
+) {
+    active.set(false);
+    let seq = unmap_seq.get().wrapping_add(1);
+    unmap_seq.set(seq);
+    win.set_opacity(0.0);
+    glib::timeout_add_local_once(Duration::from_millis(48), move || {
+        if !active.get() && unmap_seq.get() == seq {
+            win.set_visible(false);
+            win.set_opacity(1.0);
+        }
+    });
 }
