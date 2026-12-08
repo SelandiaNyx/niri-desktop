@@ -60,3 +60,10 @@ window-rule {
     open-fullscreen true
     variable-refresh-rate false
 }
+
+// Skyrim Special Edition 仅匹配主游戏窗口全屏并关闭 VRR（规避 Arc B580 xe EBUSY，同时避免报错弹窗被强行全屏遮挡）。
+window-rule {
+    match app-id=r#"^skyrimse\.exe$"# title=r#"^Skyrim Special Edition$"#
+    open-fullscreen true
+    variable-refresh-rate false
+}
