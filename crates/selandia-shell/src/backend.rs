@@ -154,14 +154,32 @@ async fn run_backend_worker(
                 Ok(watcher) => {
                     let conn = watcher.connection().clone();
                     let mut items_rx = watcher.watch_items();
+                    let mut updates_rx = watcher.watch_item_updates();
                     let ui_tx_tray = ui_tx.clone();
                     tokio::spawn(async move {
                         let initial = watcher.snapshot_all_items(24).await;
                         if !initial.is_empty() {
                             let _ = ui_tx_tray.send(UiEvent::TrayItemsUpdated(initial));
                         }
-                        while items_rx.changed().await.is_ok() {
-                            let _ = items_rx.borrow_and_update();
+                        loop {
+                            let changed = tokio::select! {
+                                res = items_rx.changed() => {
+                                    let _ = items_rx.borrow_and_update();
+                                    res.is_ok()
+                                }
+                                res = updates_rx.changed() => {
+                                    let _ = updates_rx.borrow_and_update();
+                                    if res.is_ok() {
+                                        // Coalesce rapid NewIcon + NewToolTip + NewStatus bursts (e.g. Fcitx5 IM toggle).
+                                        tokio::time::sleep(Duration::from_millis(45)).await;
+                                        let _ = updates_rx.borrow_and_update();
+                                    }
+                                    res.is_ok()
+                                }
+                            };
+                            if !changed {
+                                break;
+                            }
                             let snaps = watcher.snapshot_all_items(24).await;
                             let _ = ui_tx_tray.send(UiEvent::TrayItemsUpdated(snaps));
                         }
@@ -493,10 +511,16 @@ async fn run_backend_worker(
                     let lib = wp_library.read().await;
                     if let Some(item) = resolve_wallpaper_item_for_path(&sel.path, &lib, wp_controller.state()) {
                         let primary_out = primary_output_name(&latest_niri_state, &niri_outputs);
+                        let primary_dims = primary_output_dims(primary_out.as_deref(), &niri_outputs);
+                        let eff_disp = wp_controller
+                            .state()
+                            .effective_display_for(Some(&item.canonical_key));
+                        let _ = ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
                         if sel.mode == "live" || item.kind != selandia_sys::WallpaperKind::Image {
-                            if let Ok(act) = wp_controller.apply_wallpaper(
+                            if let Ok(act) = wp_controller.apply_wallpaper_for_output(
                                 &item,
                                 primary_out.as_deref(),
+                                primary_dims,
                                 lib.assets_dir.as_deref(),
                             ).await {
                                 wp_boot_retry_left = 0;
@@ -540,8 +564,13 @@ async fn run_backend_worker(
                         let lib = wp_library.read().await;
                         if let Some(item) = resolve_wallpaper_item_for_path(&sel.path, &lib, wp_controller.state()) {
                             let primary_out = primary_output_name(&latest_niri_state, &niri_outputs);
+                            let primary_dims = primary_output_dims(primary_out.as_deref(), &niri_outputs);
+                            let eff_disp = wp_controller
+                                .state()
+                                .effective_display_for(Some(&item.canonical_key));
+                            let _ = ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
                             if let Ok(act) = wp_controller
-                                .apply_wallpaper(&item, primary_out.as_deref(), lib.assets_dir.as_deref())
+                                .apply_wallpaper_for_output(&item, primary_out.as_deref(), primary_dims, lib.assets_dir.as_deref())
                                 .await
                             {
                                 wp_boot_retry_left = 0;
@@ -561,6 +590,10 @@ async fn run_backend_worker(
                         fallback_notice: None,
                     });
                 } else if wp_controller.has_external_renderer() {
+                    // Resolve `auto` aspect-ratio fit from live mpv decoded video dimensions once ready.
+                    let primary_out = primary_output_name(&latest_niri_state, &niri_outputs);
+                    let primary_dims = primary_output_dims(primary_out.as_deref(), &niri_outputs);
+                    wp_controller.probe_and_apply_auto_mpv_fit(primary_dims).await;
                     // Apply deferred occlusion pause once the 1.2s first-frame grace window finishes.
                     let _ = wp_controller
                         .sync_smart_pause(last_occluded, current_perf_mode, gaming_pause_wallpaper)
@@ -603,8 +636,13 @@ async fn run_backend_worker(
                 if let Some(next_item) = next_item_opt {
                     let assets = wp_library.read().await.assets_dir.clone();
                     let primary_out = primary_output_name(&latest_niri_state, &niri_outputs);
+                    let primary_dims = primary_output_dims(primary_out.as_deref(), &niri_outputs);
+                    let eff_disp = wp_controller
+                        .state()
+                        .effective_display_for(Some(&next_item.canonical_key));
+                    let _ = ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
                     if let Ok(act) = wp_controller
-                        .apply_wallpaper(&next_item, primary_out.as_deref(), assets.as_deref())
+                        .apply_wallpaper_for_output(&next_item, primary_out.as_deref(), primary_dims, assets.as_deref())
                         .await
                     {
                         dispatch_wallpaper_render_action(act, &ui_tx);
@@ -1005,10 +1043,17 @@ async fn run_backend_worker(
                                 let assets = wp_library.read().await.assets_dir.clone();
                                 let primary_out =
                                     primary_output_name(&latest_niri_state, &niri_outputs);
+                                let primary_dims =
+                                    primary_output_dims(primary_out.as_deref(), &niri_outputs);
+                                let eff_disp = wp_controller
+                                    .state()
+                                    .effective_display_for(Some(&item.canonical_key));
+                                let _ = ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
                                 if let Ok(act) = wp_controller
-                                    .apply_wallpaper(
+                                    .apply_wallpaper_for_output(
                                         &item,
                                         primary_out.as_deref(),
+                                        primary_dims,
                                         assets.as_deref(),
                                     )
                                     .await
@@ -1035,10 +1080,17 @@ async fn run_backend_worker(
                             if let Some(item) = item_opt {
                                 let primary_out =
                                     primary_output_name(&latest_niri_state, &niri_outputs);
+                                let primary_dims =
+                                    primary_output_dims(primary_out.as_deref(), &niri_outputs);
+                                let eff_disp = wp_controller
+                                    .state()
+                                    .effective_display_for(Some(&item.canonical_key));
+                                let _ = ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
                                 if let Ok(act) = wp_controller
-                                    .apply_wallpaper(
+                                    .apply_wallpaper_for_output(
                                         &item,
                                         primary_out.as_deref(),
+                                        primary_dims,
                                         assets.as_deref(),
                                     )
                                     .await
@@ -1061,6 +1113,31 @@ async fn run_backend_worker(
                                         .await;
                                 }
                             }
+                        }
+                    }
+                    BackendCommand::WallpaperReloadDisplay => {
+                        if !ephemeral {
+                            sync_wp_controller_prefs_from_disk(&mut wp_controller);
+                            let sel_key = wp_controller
+                                .state()
+                                .selection
+                                .as_ref()
+                                .map(|s| s.path.clone());
+                            let eff_disp = wp_controller
+                                .state()
+                                .effective_display_for(sel_key.as_deref());
+                            let _ = ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
+                            if let Some(ref niri) = niri_client
+                                && let Ok(outs) = niri.outputs().await
+                                && !outs.is_empty()
+                            {
+                                niri_outputs = outs;
+                            }
+                            let primary_out =
+                                primary_output_name(&latest_niri_state, &niri_outputs);
+                            let primary_dims =
+                                primary_output_dims(primary_out.as_deref(), &niri_outputs);
+                            let _ = wp_controller.apply_display_live(primary_dims).await;
                         }
                     }
                     BackendCommand::ToggleScreenRecord => {
@@ -1368,6 +1445,31 @@ fn primary_output_name(
         .or_else(|| outputs.keys().next().cloned())
 }
 
+fn primary_output_dims(
+    output_name: Option<&str>,
+    outputs: &HashMap<String, NiriOutput>,
+) -> Option<(u32, u32)> {
+    let out = output_name
+        .and_then(|name| outputs.get(name))
+        .or_else(|| outputs.values().next())?;
+    let rotated = out.logical.as_ref().is_some_and(|l| {
+        let t = l.transform.to_ascii_lowercase();
+        t.contains("90") || t.contains("270")
+    });
+    if let Some(mode_idx) = out.current_mode
+        && let Some(m) = out.modes.get(mode_idx)
+        && m.width > 0
+        && m.height > 0
+    {
+        let (w, h) = (u32::from(m.width), u32::from(m.height));
+        return Some(if rotated { (h, w) } else { (w, h) });
+    }
+    out.logical
+        .as_ref()
+        .filter(|l| l.width > 0 && l.height > 0)
+        .map(|l| (l.width, l.height))
+}
+
 fn sync_wp_controller_prefs_from_disk(ctrl: &mut WallpaperBackendController) {
     let disk_path = WallpaperStateFile::default_path();
     if let Ok(fresh) = WallpaperStateFile::load_from(&disk_path) {
@@ -1379,6 +1481,10 @@ fn sync_wp_controller_prefs_from_disk(ctrl: &mut WallpaperBackendController) {
         st.playlist = fresh.playlist;
         st.favorites = fresh.favorites;
         st.rating_filter = fresh.rating_filter;
+        if let Some(wp_props) = fresh.extra.get("wallpaper_properties") {
+            st.extra
+                .insert("wallpaper_properties".to_string(), wp_props.clone());
+        }
     }
 }
 

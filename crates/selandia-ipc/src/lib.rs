@@ -78,6 +78,7 @@ mod tests {
             DaemonRequest::WallpaperSet {
                 path: "/usr/share/backgrounds/nyx.webp".to_string(),
             },
+            DaemonRequest::WallpaperReloadDisplay,
             DaemonRequest::PerfCycle,
             DaemonRequest::PerfSet {
                 mode: PerfMode::Performance,

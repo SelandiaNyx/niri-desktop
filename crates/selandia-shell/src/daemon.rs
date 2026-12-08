@@ -1821,6 +1821,12 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
                         )
                     });
             if is_raster {
+                if !guard.model.ephemeral {
+                    let st = selandia_sys::WallpaperStateFile::load_default();
+                    let eff = st.effective_display_for(Some(&path));
+                    guard.model.wallpaper_display = eff.clone();
+                    guard.wallpaper.apply_display_prefs(eff);
+                }
                 let theme_clone = guard.model.theme.clone();
                 guard.wallpaper.window.set_visible(true);
                 guard
@@ -1830,6 +1836,26 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             if !guard.model.ephemeral {
                 guard.backend.send(BackendCommand::WallpaperApplyPath(path));
             }
+        }
+        UiEvent::WallpaperReloadDisplay => {
+            let mut guard = rc_coord.borrow_mut();
+            if !guard.model.ephemeral {
+                let st = selandia_sys::WallpaperStateFile::load_default();
+                let key = st
+                    .selection
+                    .as_ref()
+                    .map(|s| s.path.as_str())
+                    .or(guard.model.snapshot.wallpaper_path.as_deref());
+                let eff = st.effective_display_for(key);
+                guard.model.wallpaper_display = eff.clone();
+                guard.wallpaper.apply_display_prefs(eff);
+                guard.backend.send(BackendCommand::WallpaperReloadDisplay);
+            }
+        }
+        UiEvent::WallpaperDisplayUpdated(prefs) => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.wallpaper_display = prefs.clone();
+            guard.wallpaper.apply_display_prefs(prefs);
         }
         UiEvent::WallpaperBackdropUpdated {
             image_path,
@@ -2890,6 +2916,12 @@ fn handle_ipc_request(
                 message: "wallpaper updated".to_string(),
             }
         }
+        DaemonRequest::WallpaperReloadDisplay => {
+            handle_ui_event(rc_coord, UiEvent::WallpaperReloadDisplay);
+            DaemonResponse::Ack {
+                message: "wallpaper display updated".to_string(),
+            }
+        }
         DaemonRequest::PerfCycle => {
             handle_ui_event(rc_coord, UiEvent::CyclePerfMode);
             let guard = rc_coord.borrow();
@@ -3783,6 +3815,7 @@ mod tests {
                 rgba8: vec![0x7f; 16 * 16 * 4],
                 cairo_bgra8_premultiplied: vec![0x7f; 16 * 16 * 4],
             }),
+            label: None,
             overlay_icon_name: None,
             attention_icon_name: None,
             tooltip: Some(SniToolTip {

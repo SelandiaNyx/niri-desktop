@@ -131,7 +131,7 @@ pub fn wallpaper_kind_label(kind: WallpaperKind, locale: UiLocale) -> &'static s
 pub fn wallpaper_source_label(src: WallpaperSource, locale: UiLocale) -> &'static str {
     match (src, locale) {
         (WallpaperSource::SteamWorkshop, UiLocale::ZhCn) => "Steam 创意工坊",
-        (WallpaperSource::WallpaperEngineDefault, UiLocale::ZhCn) => "内置精选工程",
+        (WallpaperSource::WallpaperEngineDefault, UiLocale::ZhCn) => "内置工程",
         (WallpaperSource::Local, UiLocale::ZhCn) => "本地壁纸库",
         (WallpaperSource::SteamWorkshop, UiLocale::EnUs) => "Steam Workshop",
         (WallpaperSource::WallpaperEngineDefault, UiLocale::EnUs) => "Built-in Project",
@@ -176,40 +176,40 @@ pub fn wallpaper_aspect_label(aspect: AspectCategory, locale: UiLocale) -> &'sta
     }
 }
 
-/// Format a `WallpaperItem` display title guaranteed to pass single-language validation.
+/// Format a `WallpaperItem` display title using its real filename stem or Workshop title.
+///
+/// Labels displaying this user-provided media title should carry the `"nyx-user-content"` CSS
+/// class so strict UI-copy single-language auditing never mangles actual filenames or Workshop titles.
 pub fn localize_wallpaper_title(item: &WallpaperItem, idx: usize, locale: UiLocale) -> String {
     let clean = item.title.trim();
+    if !clean.is_empty() {
+        return clean.to_string();
+    }
+    if let Some(stem) = item
+        .media_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return stem.to_string();
+    }
+    if let Some(ref wid) = item.workshop_id {
+        return match locale {
+            UiLocale::ZhCn => format!("创意工坊 #{wid}"),
+            UiLocale::EnUs => format!("Workshop #{wid}"),
+        };
+    }
     match locale {
-        UiLocale::ZhCn => {
-            if !clean.is_empty() && validate_single_language_copy(DesignLocale::ZhCn, clean).is_ok() {
-                return clean.to_string();
-            }
-            if let Some(ref wid) = item.workshop_id {
-                format!("创意工坊作品 #{wid}")
-            } else {
-                format!("精选壁纸 #{:02}", idx + 1)
-            }
-        }
-        UiLocale::EnUs => {
-            if !clean.is_empty()
-                && !contains_cjk(clean)
-                && validate_single_language_copy(DesignLocale::EnUs, clean).is_ok()
-            {
-                return clean.to_string();
-            }
-            if let Some(ref wid) = item.workshop_id {
-                format!("Workshop Item #{wid}")
-            } else {
-                format!("Studio Backdrop #{:02}", idx + 1)
-            }
-        }
+        UiLocale::ZhCn => format!("本地壁纸 #{:02}", idx + 1),
+        UiLocale::EnUs => format!("Local Wallpaper #{:02}", idx + 1),
     }
 }
 
 /// Format a `WallpaperItem` tag list guaranteed to pass single-language validation.
 pub fn localize_wallpaper_tags(tags: &[String], locale: UiLocale) -> String {
     if tags.is_empty() {
-        return tr(locale, "桌面精选", "Curated").to_string();
+        return tr(locale, "无标签", "No Tags").to_string();
     }
     let mut out = Vec::new();
     for raw in tags.iter().take(4) {
@@ -250,7 +250,7 @@ pub fn localize_wallpaper_tags(tags: &[String], locale: UiLocale) -> String {
         }
     }
     if out.is_empty() {
-        tr(locale, "桌面精选", "Curated").to_string()
+        tr(locale, "无标签", "No Tags").to_string()
     } else {
         out.join(" / ")
     }
@@ -776,6 +776,12 @@ fn walk_widget_copy_recursive(
     checked: &mut usize,
     violations: &mut Vec<WidgetCopyViolation>,
 ) {
+    // Skip dynamic user-owned media filenames / Workshop titles / directory paths
+    // so genuine user filenames display verbatim without being overwritten by generic placeholders.
+    if widget.has_css_class("nyx-user-content") {
+        return;
+    }
+
     check_str_field(
         widget,
         locale,

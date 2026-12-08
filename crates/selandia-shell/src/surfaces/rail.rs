@@ -59,6 +59,8 @@ pub struct NyxRailSurface {
     vol_icon: gtk4::Image,
     net_btn: gtk4::Button,
     net_icon: gtk4::Image,
+    bt_btn: gtk4::Button,
+    bt_icon: gtk4::Image,
     perf_btn: gtk4::Button,
     perf_icon_label: gtk4::Label,
     notif_btn: gtk4::Button,
@@ -382,11 +384,15 @@ impl NyxRailSurface {
         }
         end_box.append(&vol_btn);
 
-        // Network / BT status button
+        // Network status button (avoids breeze-dark 16px `network-wired-symbolic` -> `network-vpn` shield symlink)
         let net_btn = gtk4::Button::new();
         net_btn.add_css_class("nyx-icon-btn");
         net_btn.set_cursor_from_name(Some("pointer"));
-        let net_icon = gtk4::Image::from_icon_name("network-wireless-signal-excellent-symbolic");
+        let net_icon = gtk4::Image::from_icon_name(resolve_first_available_icon(&[
+            "network-wired-activated-symbolic",
+            "network-wireless-signal-excellent-symbolic",
+            "network-wireless-symbolic",
+        ]));
         net_icon.set_pixel_size(16);
         net_btn.set_child(Some(&net_icon));
         {
@@ -399,6 +405,28 @@ impl NyxRailSurface {
             });
         }
         end_box.append(&net_btn);
+
+        // Dedicated Bluetooth status button
+        let bt_btn = gtk4::Button::new();
+        bt_btn.add_css_class("nyx-icon-btn");
+        bt_btn.set_cursor_from_name(Some("pointer"));
+        let bt_icon = gtk4::Image::from_icon_name(resolve_first_available_icon(&[
+            "network-bluetooth-symbolic",
+            "network-bluetooth-activated-symbolic",
+            "bluetooth-active-symbolic",
+        ]));
+        bt_icon.set_pixel_size(15);
+        bt_btn.set_child(Some(&bt_icon));
+        {
+            let tx = ui_tx.clone();
+            bt_btn.connect_clicked(move |_| {
+                let _ = tx.send(UiEvent::Surface {
+                    surface: ShellSurface::QuickDeck,
+                    action: SurfaceAction::Toggle,
+                });
+            });
+        }
+        end_box.append(&bt_btn);
 
         // Perf mode quick cycle pill
         let perf_btn = gtk4::Button::new();
@@ -531,6 +559,8 @@ impl NyxRailSurface {
             vol_icon,
             net_btn,
             net_icon,
+            bt_btn,
+            bt_icon,
             perf_btn,
             perf_icon_label,
             notif_btn,
@@ -739,8 +769,13 @@ impl NyxRailSurface {
         )));
         self.net_btn.set_tooltip_text(Some(tr(
             loc,
-            "网络与蓝牙 · 点击打开快捷控制舱",
-            "Network & Bluetooth · Click for Quick Deck",
+            "网络状态 · 点击打开快捷控制舱",
+            "Network Status · Click for Quick Deck",
+        )));
+        self.bt_btn.set_tooltip_text(Some(tr(
+            loc,
+            "蓝牙状态 · 点击打开快捷控制舱",
+            "Bluetooth Status · Click for Quick Deck",
         )));
         self.perf_btn.set_tooltip_text(Some(tr(
             loc,
@@ -808,14 +843,144 @@ impl NyxRailSurface {
         };
         self.vol_icon.set_tooltip_text(Some(&vol_tip));
 
-        // Network icon
-        let net_icon_name = match &model.network_status {
-            Some(st) if !st.connected => "network-offline-symbolic",
-            Some(st) if st.primary_connection_type.contains("ethernet") => "network-wired-symbolic",
-            Some(st) if st.wifi_enabled => "network-wireless-signal-excellent-symbolic",
-            _ => "network-wired-symbolic",
+        // Network icon (explicitly uses `network-wired-activated-symbolic` so breeze-dark 16px never loads its `network-vpn` shield symlink)
+        let (net_candidates, net_tip): (&[&str], String) = match &model.network_status {
+            Some(st) if !st.connected => (
+                &[
+                    "network-offline-symbolic",
+                    "network-wired-unavailable-symbolic",
+                ],
+                tr(
+                    loc,
+                    "网络未连接 · 点击打开快捷控制舱",
+                    "Network Disconnected · Click for Quick Deck",
+                )
+                .to_string(),
+            ),
+            Some(st) if st.primary_connection_type.contains("wireless") || st.primary_connection_type.contains("wifi") => (
+                &[
+                    "network-wireless-signal-excellent-symbolic",
+                    "network-wireless-connected-100-symbolic",
+                    "network-wireless-symbolic",
+                ],
+                tr(
+                    loc,
+                    "Wi-Fi 已连接 · 点击打开快捷控制舱",
+                    "Wi-Fi Connected · Click for Quick Deck",
+                )
+                .to_string(),
+            ),
+            Some(st) if st.primary_connection_type.contains("ethernet") => (
+                &[
+                    "network-wired-activated-symbolic",
+                    "network-wired",
+                    "network-transmit-receive-symbolic",
+                    "network-wireless-symbolic",
+                ],
+                tr(
+                    loc,
+                    "有线网络已连接 · 点击打开快捷控制舱",
+                    "Ethernet Connected · Click for Quick Deck",
+                )
+                .to_string(),
+            ),
+            Some(st) if st.wifi_enabled => (
+                &[
+                    "network-wireless-signal-excellent-symbolic",
+                    "network-wireless-connected-100-symbolic",
+                    "network-wireless-symbolic",
+                ],
+                tr(
+                    loc,
+                    "无线网络就绪 · 点击打开快捷控制舱",
+                    "Wi-Fi Ready · Click for Quick Deck",
+                )
+                .to_string(),
+            ),
+            _ => (
+                &[
+                    "network-wired-activated-symbolic",
+                    "network-wired",
+                    "network-transmit-receive-symbolic",
+                    "network-wireless-symbolic",
+                ],
+                tr(
+                    loc,
+                    "有线网络 · 点击打开快捷控制舱",
+                    "Wired Network · Click for Quick Deck",
+                )
+                .to_string(),
+            ),
         };
-        self.net_icon.set_icon_name(Some(net_icon_name));
+        self.net_icon
+            .set_icon_name(Some(resolve_first_available_icon(net_candidates)));
+        self.net_btn.set_tooltip_text(Some(&net_tip));
+
+        // Bluetooth icon & tooltip
+        let bt_powered = model
+            .bluetooth
+            .adapter
+            .as_ref()
+            .is_some_and(|a| a.powered);
+        let bt_connected_count = model
+            .bluetooth
+            .devices
+            .iter()
+            .filter(|d| d.connected)
+            .count();
+        let (bt_candidates, bt_opacity, bt_tip): (&[&str], f64, String) =
+            if bt_powered && bt_connected_count > 0 {
+                (
+                    &[
+                        "network-bluetooth-activated-symbolic",
+                        "network-bluetooth-symbolic",
+                        "bluetooth-active-symbolic",
+                    ],
+                    1.0,
+                    match loc {
+                        UiLocale::ZhCn => {
+                            format!("蓝牙已连接（{bt_connected_count} 台）· 点击打开快捷控制舱")
+                        }
+                        UiLocale::EnUs => {
+                            format!("Bluetooth Connected ({bt_connected_count}) · Click for Quick Deck")
+                        }
+                    },
+                )
+            } else if bt_powered {
+                (
+                    &[
+                        "network-bluetooth-symbolic",
+                        "network-bluetooth-activated-symbolic",
+                        "bluetooth-active-symbolic",
+                    ],
+                    0.92,
+                    tr(
+                        loc,
+                        "蓝牙已开启 · 点击打开快捷控制舱",
+                        "Bluetooth On · Click for Quick Deck",
+                    )
+                    .to_string(),
+                )
+            } else {
+                (
+                    &[
+                        "network-bluetooth-inactive-symbolic",
+                        "network-bluetooth-symbolic",
+                        "bluetooth-disabled-symbolic",
+                    ],
+                    0.46,
+                    tr(
+                        loc,
+                        "蓝牙已关闭 · 点击打开快捷控制舱",
+                        "Bluetooth Off · Click for Quick Deck",
+                    )
+                    .to_string(),
+                )
+            };
+        self.bt_icon
+            .set_icon_name(Some(resolve_first_available_icon(bt_candidates)));
+        self.bt_icon.set_opacity(bt_opacity);
+        self.bt_btn.set_tooltip_text(Some(&bt_tip));
 
         // Perf glyph & Activity Capsule (strictly single-language!)
         let short_glyph = match (model.snapshot.perf_mode, loc) {
@@ -1153,9 +1318,8 @@ impl NyxRailSurface {
                 btn.add_css_class("attention");
             }
 
-            let img = build_sni_tray_image(item);
-            img.set_pixel_size(18);
-            btn.set_child(Some(&img));
+            let child_widget = build_sni_tray_widget(item);
+            btn.set_child(Some(&child_widget));
 
             let tip = item.effective_tooltip_text();
             if !tip.is_empty() {
@@ -1619,7 +1783,41 @@ fn find_icon_in_theme_path(theme_dir: &Path, icon_name: &str) -> Option<PathBuf>
     None
 }
 
-fn build_sni_tray_image(item: &SniItemSnapshot) -> gtk4::Image {
+fn resolve_first_available_icon<'a>(candidates: &[&'a str]) -> &'a str {
+    if let Some(display) = gdk4::Display::default() {
+        let icon_theme = gtk4::IconTheme::for_display(&display);
+        for &name in candidates {
+            if !name.is_empty() && icon_theme.has_icon(name) {
+                return name;
+            }
+        }
+    }
+    candidates
+        .first()
+        .copied()
+        .unwrap_or("application-x-executable-symbolic")
+}
+
+fn build_sni_tray_widget(item: &SniItemSnapshot) -> gtk4::Widget {
+    // Support text-label tray items (e.g. Fcitx5 with `PreferTextIcon=True` exposing `"中"` / `"EN"`).
+    if let Some(ref raw_label) = item.label {
+        let short = raw_label.trim();
+        if !short.is_empty() && short.chars().count() <= 3 && item.icon_name.trim().is_empty() {
+            let lbl = gtk4::Label::new(Some(short));
+            lbl.add_css_class("nyx-tabular");
+            return lbl.upcast();
+        }
+    }
+    let (img, pixel_size) = build_sni_tray_image(item);
+    img.set_pixel_size(pixel_size);
+    img.upcast()
+}
+
+fn sni_pixmap_has_visible_pixels(rgba8: &[u8]) -> bool {
+    rgba8.as_chunks::<4>().0.iter().any(|px| px[3] > 8)
+}
+
+fn build_sni_tray_image(item: &SniItemSnapshot) -> (gtk4::Image, i32) {
     let preferred_name = if item.status == SniItemStatus::NeedsAttention {
         item.attention_icon_name
             .as_deref()
@@ -1627,29 +1825,66 @@ fn build_sni_tray_image(item: &SniItemSnapshot) -> gtk4::Image {
             .unwrap_or(&item.icon_name)
     } else {
         item.icon_name.as_str()
-    };
+    }
+    .trim();
+
+    let is_fcitx = item.id.to_ascii_lowercase().contains("fcitx")
+        || item.title.contains("输入法")
+        || preferred_name.to_ascii_lowercase().contains("fcitx");
 
     if !preferred_name.is_empty() {
         let as_path = Path::new(preferred_name);
         if as_path.is_file() {
-            return gtk4::Image::from_file(as_path);
+            return (gtk4::Image::from_file(as_path), 18);
         }
         if let Some(ref theme_path) = item.icon_theme_path {
             let tp = Path::new(theme_path);
             if let Some(found) = find_icon_in_theme_path(tp, preferred_name) {
-                return gtk4::Image::from_file(found);
+                return (gtk4::Image::from_file(found), 18);
             }
             if let Some(display) = gdk4::Display::default() {
                 let icon_theme = gtk4::IconTheme::for_display(&display);
                 icon_theme.add_search_path(tp);
-                if icon_theme.has_icon(preferred_name) {
-                    return gtk4::Image::from_icon_name(preferred_name);
-                }
             }
-        } else if let Some(display) = gdk4::Display::default() {
+        }
+
+        // Build prioritized candidate chain:
+        // IMPORTANT: In Arch `breeze-dark`, `devices/32/input-keyboard-symbolic.svg` (selected at
+        // 18px @ scale=2 on fractional HiDPI displays like 1.25x) renders as a solid blank white
+        // square under GTK 4.24 symbolic recoloring. Prefer crisp `fcitx-kbd` for Fcitx keyboard
+        // state, and cap all `*-symbolic` tray icons at 16px (`16@2x/`).
+        let mut candidates: Vec<String> = Vec::with_capacity(8);
+        if is_fcitx
+            && matches!(
+                preferred_name,
+                "input-keyboard-symbolic" | "input-keyboard" | "fcitx-kbd-symbolic"
+            )
+        {
+            candidates.push("fcitx-kbd".to_string());
+        }
+        candidates.push(preferred_name.to_string());
+        if let Some(stripped_sym) = preferred_name.strip_suffix("-symbolic") {
+            candidates.push(stripped_sym.to_string());
+        }
+        if let Some(stripped_app) = preferred_name.strip_prefix("org.fcitx.Fcitx5.") {
+            candidates.push(stripped_app.to_string());
+            if let Some(s) = stripped_app.strip_suffix("-symbolic") {
+                candidates.push(s.to_string());
+            }
+        }
+        if is_fcitx {
+            for fallback in ["fcitx", "org.fcitx.Fcitx5", "input-keyboard-symbolic"] {
+                candidates.push(fallback.to_string());
+            }
+        }
+
+        if let Some(display) = gdk4::Display::default() {
             let icon_theme = gtk4::IconTheme::for_display(&display);
-            if icon_theme.has_icon(preferred_name) {
-                return gtk4::Image::from_icon_name(preferred_name);
+            for cand in &candidates {
+                if !cand.is_empty() && icon_theme.has_icon(cand) {
+                    let px = if cand.ends_with("-symbolic") { 16 } else { 18 };
+                    return (gtk4::Image::from_icon_name(cand), px);
+                }
             }
         }
     }
@@ -1659,7 +1894,9 @@ fn build_sni_tray_image(item: &SniItemSnapshot) -> gtk4::Image {
         && pix.height > 0
     {
         let stride = (pix.width as usize) * 4;
-        if pix.rgba8.len() >= stride * (pix.height as usize) {
+        if pix.rgba8.len() >= stride * (pix.height as usize)
+            && sni_pixmap_has_visible_pixels(&pix.rgba8[..stride * (pix.height as usize)])
+        {
             let bytes = glib::Bytes::from(&pix.rgba8);
             let tex = gdk4::MemoryTexture::new(
                 pix.width as i32,
@@ -1668,15 +1905,25 @@ fn build_sni_tray_image(item: &SniItemSnapshot) -> gtk4::Image {
                 &bytes,
                 stride,
             );
-            return gtk4::Image::from_paintable(Some(&tex));
+            return (gtk4::Image::from_paintable(Some(&tex)), 18);
         }
     }
 
-    if !preferred_name.is_empty() {
-        return gtk4::Image::from_icon_name(preferred_name);
+    if is_fcitx {
+        let fb = resolve_first_available_icon(&[
+            "fcitx-kbd",
+            "fcitx",
+            "org.fcitx.Fcitx5",
+            "input-keyboard-symbolic",
+        ]);
+        let px = if fb.ends_with("-symbolic") { 16 } else { 18 };
+        return (gtk4::Image::from_icon_name(fb), px);
     }
 
-    gtk4::Image::from_icon_name("application-x-executable-symbolic")
+    (
+        gtk4::Image::from_icon_name("application-x-executable-symbolic"),
+        16,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

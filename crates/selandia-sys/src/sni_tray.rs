@@ -610,7 +610,9 @@ pub struct StatusNotifierWatcherHandle {
     conn: Connection,
     shared: Arc<WatcherSharedState>,
     items_rx: watch::Receiver<Vec<String>>,
+    changes_rx: watch::Receiver<u64>,
     monitor_task: tokio::task::JoinHandle<()>,
+    signal_task: tokio::task::JoinHandle<()>,
 }
 
 impl StatusNotifierWatcherHandle {
@@ -679,11 +681,69 @@ impl StatusNotifierWatcherHandle {
             }
         });
 
+        let (changes_tx, changes_rx) = watch::channel(0_u64);
+        let sig_conn = conn.clone();
+        let sig_shared = Arc::clone(&shared);
+        let sig_changes_tx = changes_tx.clone();
+        let signal_task = tokio::spawn(async move {
+            if let Ok(dbus_proxy) = Proxy::new(
+                &sig_conn,
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+            )
+            .await
+            {
+                for iface in [SNI_ITEM_KDE_INTERFACE, SNI_ITEM_FDO_INTERFACE] {
+                    let rule = format!("type='signal',interface='{iface}'");
+                    let _ = dbus_proxy.call::<_, _, ()>("AddMatch", &(rule,)).await;
+                }
+            }
+            let mut stream = zbus::MessageStream::from(&sig_conn);
+            while let Some(msg_res) = next_stream_item(&mut stream).await {
+                let Ok(msg) = msg_res else {
+                    continue;
+                };
+                if msg.message_type() != zbus::message::Type::Signal {
+                    continue;
+                }
+                let header = msg.header();
+                let Some(iface) = header.interface().map(|i| i.as_str()) else {
+                    continue;
+                };
+                if iface != SNI_ITEM_KDE_INTERFACE && iface != SNI_ITEM_FDO_INTERFACE {
+                    continue;
+                }
+                let Some(member) = header.member().map(|m| m.as_str()) else {
+                    continue;
+                };
+                if matches!(
+                    member,
+                    "NewIcon"
+                        | "NewAttentionIcon"
+                        | "NewOverlayIcon"
+                        | "NewIconThemePath"
+                        | "NewStatus"
+                        | "NewTitle"
+                        | "NewToolTip"
+                        | "XAyatanaNewLabel"
+                ) {
+                    let sender_matches = header.sender().map(|s| s.as_str()).is_some_and(|s| !s.is_empty());
+                    if sender_matches && !sig_shared.registered_ids().await.is_empty() {
+                        let next = sig_changes_tx.borrow().wrapping_add(1);
+                        let _ = sig_changes_tx.send(next);
+                    }
+                }
+            }
+        });
+
         Ok(Self {
             conn,
             shared,
             items_rx,
+            changes_rx,
             monitor_task,
+            signal_task,
         })
     }
 
@@ -694,6 +754,12 @@ impl StatusNotifierWatcherHandle {
     /// Watch channel yielding the live list of `RegisteredStatusNotifierItems`.
     pub fn watch_items(&self) -> watch::Receiver<Vec<String>> {
         self.items_rx.clone()
+    }
+
+    /// Watch channel incremented whenever a registered `StatusNotifierItem` emits
+    /// `NewIcon`, `NewStatus`, `NewTitle`, `NewToolTip`, `NewIconThemePath`, or `XAyatanaNewLabel`.
+    pub fn watch_item_updates(&self) -> watch::Receiver<u64> {
+        self.changes_rx.clone()
     }
 
     /// Subscribe to individual `ItemRegistered` / `ItemUnregistered` / `HostRegistered` events.
@@ -732,6 +798,7 @@ impl StatusNotifierWatcherHandle {
 impl Drop for StatusNotifierWatcherHandle {
     fn drop(&mut self) {
         self.monitor_task.abort();
+        self.signal_task.abort();
     }
 }
 
@@ -815,6 +882,8 @@ pub struct SniItemSnapshot {
     pub icon_name: String,
     pub icon_theme_path: Option<String>,
     pub icon_pixmap: Option<SniIconPixmap>,
+    #[serde(default)]
+    pub label: Option<String>,
     pub overlay_icon_name: Option<String>,
     pub attention_icon_name: Option<String>,
     pub tooltip: Option<SniToolTip>,
@@ -938,6 +1007,7 @@ impl SniItemClient {
                 "IconName",
                 "IconThemePath",
                 "IconPixmap",
+                "XAyatanaLabel",
                 "OverlayIconName",
                 "AttentionIconName",
                 "ToolTip",
@@ -1006,6 +1076,11 @@ impl SniItemClient {
             .get("IconPixmap")
             .and_then(extract_sni_pixmap_array)
             .and_then(|arr| select_best_sni_pixmap(&arr, preferred_icon_px));
+        let label = props
+            .get("XAyatanaLabel")
+            .and_then(owned_variant_to_string)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let tooltip = props.get("ToolTip").and_then(extract_sni_tooltip);
         let item_is_menu = props
@@ -1029,6 +1104,7 @@ impl SniItemClient {
             icon_name,
             icon_theme_path,
             icon_pixmap,
+            label,
             overlay_icon_name,
             attention_icon_name,
             tooltip,

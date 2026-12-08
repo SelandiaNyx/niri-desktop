@@ -13,7 +13,7 @@ use selandia_ipc::PerfMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 
@@ -175,10 +175,160 @@ impl Default for WallpaperEnginePrefs {
     }
 }
 
+/// Supported wallpaper display/aspect-ratio adaptation modes across resolutions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WallpaperFitMode {
+    /// Automatically choose `Cover` when aspect ratios are close (`<= 1.25x` mismatch)
+    /// and `Contain` when wildly different (e.g. portrait/square on 16:9) so subjects are never cut off.
+    #[default]
+    Auto,
+    /// Proportional fill covering the entire display edge-to-edge (may crop excess margins).
+    Cover,
+    /// Proportional fit showing 100% of the wallpaper with no cropping.
+    Contain,
+    /// Non-proportional stretch filling the exact display bounds.
+    Stretch,
+    /// Native 1:1 centered size (scaled down proportionally if larger than the display).
+    Center,
+}
+
+impl WallpaperFitMode {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Cover,
+        Self::Contain,
+        Self::Stretch,
+        Self::Center,
+    ];
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "smart" | "adaptive" | "" => Self::Auto,
+            "cover" | "fill" | "crop" => Self::Cover,
+            "contain" | "fit" | "letterbox" | "inside" => Self::Contain,
+            "stretch" | "fill-stretch" | "fill_stretch" | "distort" => Self::Stretch,
+            "center" | "original" | "original_center" | "none" | "unscaled" => Self::Center,
+            _ => Self::Auto,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cover => "cover",
+            Self::Contain => "contain",
+            Self::Stretch => "stretch",
+            Self::Center => "center",
+        }
+    }
+
+    /// Corresponding `--scaling` argument for `linux-wallpaperengine`.
+    pub const fn as_lwe_scaling(self) -> &'static str {
+        match self {
+            Self::Auto | Self::Cover => "fill",
+            Self::Contain => "fit",
+            Self::Stretch => "stretch",
+            Self::Center => "default",
+        }
+    }
+}
+
+/// Resolve `WallpaperFitMode::Auto` against known `(media_w, media_h)` and `(output_w, output_h)`.
+///
+/// Aspect mismatch threshold `1.25` keeps `16:10` (`1.60`) and `16:9` (`1.78`, mismatch `1.11`)
+/// full-bleed `Cover`, while switching portrait (`9:16`, `747x1200`), square (`1:1`), `4:3` (`1.33`),
+/// and super-ultrawide (`32:9`) on a `16:9` monitor cleanly to `Contain` so nothing gets chopped off.
+pub fn resolve_effective_fit_mode(
+    requested: WallpaperFitMode,
+    media_dims: Option<(u32, u32)>,
+    output_dims: Option<(u32, u32)>,
+) -> WallpaperFitMode {
+    if requested != WallpaperFitMode::Auto {
+        return requested;
+    }
+    if let (Some((mw, mh)), Some((ow, oh))) = (media_dims, output_dims)
+        && mw > 0
+        && mh > 0
+        && ow > 0
+        && oh > 0
+    {
+        let media_ar = f64::from(mw) / f64::from(mh);
+        let out_ar = f64::from(ow) / f64::from(oh);
+        let mismatch = (media_ar / out_ar).max(out_ar / media_ar);
+        if mismatch <= 1.25 {
+            WallpaperFitMode::Cover
+        } else {
+            WallpaperFitMode::Contain
+        }
+    } else {
+        // Safe default when media dimensions are not yet decoded (live video refines via mpv IPC).
+        WallpaperFitMode::Contain
+    }
+}
+
+/// Compute destination `(x, y, width, height, resolved_mode)` inside `(viewport_w, viewport_h)`
+/// matching mpv's `video-align-x` / `video-align-y` (`-1.0` top/left .. `0.0` center .. `+1.0` bottom/right)
+/// and linear `zoom` (`0.5..=2.5`).
+pub fn compute_wallpaper_draw_rect(
+    viewport_w: f64,
+    viewport_h: f64,
+    media_w: f64,
+    media_h: f64,
+    display: &WallpaperDisplayPrefs,
+) -> (f64, f64, f64, f64, WallpaperFitMode) {
+    let vw = viewport_w.max(1.0);
+    let vh = viewport_h.max(1.0);
+    let mw = media_w.max(1.0);
+    let mh = media_h.max(1.0);
+
+    let requested = display.fit_mode();
+    let effective = resolve_effective_fit_mode(
+        requested,
+        Some((mw.round() as u32, mh.round() as u32)),
+        Some((vw.round() as u32, vh.round() as u32)),
+    );
+
+    let (base_w, base_h) = match effective {
+        WallpaperFitMode::Stretch => (vw, vh),
+        WallpaperFitMode::Cover | WallpaperFitMode::Auto => {
+            let scale = (vw / mw).max(vh / mh);
+            (mw * scale, mh * scale)
+        }
+        WallpaperFitMode::Contain => {
+            let scale = (vw / mw).min(vh / mh);
+            (mw * scale, mh * scale)
+        }
+        WallpaperFitMode::Center => {
+            let scale = (vw / mw).min(vh / mh).min(1.0);
+            (mw * scale, mh * scale)
+        }
+    };
+
+    let zoom = display.clamped_zoom();
+    let draw_w = base_w * zoom;
+    let draw_h = base_h * zoom;
+    let ax = display.clamped_align_x();
+    let ay = display.clamped_align_y();
+    let x = (vw - draw_w) * (0.5 + 0.5 * ax);
+    let y = (vh - draw_h) * (0.5 + 0.5 * ay);
+    (x, y, draw_w, draw_h, effective)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WallpaperDisplayPrefs {
     #[serde(default = "default_fill_mode")]
     pub mode: String,
+    #[serde(default)]
+    pub align_x: f64,
+    #[serde(default)]
+    pub align_y: f64,
+    #[serde(default = "default_zoom_1")]
+    pub zoom: f64,
+    #[serde(default = "default_bool_true")]
+    pub blur_backdrop: bool,
+    #[serde(default = "default_bg_color")]
+    pub bg_color: String,
     #[serde(default = "default_crossfade")]
     pub transition: String,
     /// Crossfade duration in seconds (e.g. `0.6`).
@@ -187,7 +337,13 @@ pub struct WallpaperDisplayPrefs {
 }
 
 fn default_fill_mode() -> String {
-    "cover".to_string()
+    "auto".to_string()
+}
+fn default_zoom_1() -> f64 {
+    1.0
+}
+fn default_bg_color() -> String {
+    "#0b0f14".to_string()
 }
 fn default_crossfade() -> String {
     "fade".to_string()
@@ -196,10 +352,69 @@ fn default_duration_0_6() -> f64 {
     0.6
 }
 
+impl WallpaperDisplayPrefs {
+    pub fn fit_mode(&self) -> WallpaperFitMode {
+        WallpaperFitMode::parse(&self.mode)
+    }
+
+    pub fn clamped_align_x(&self) -> f64 {
+        if self.align_x.is_finite() {
+            self.align_x.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn clamped_align_y(&self) -> f64 {
+        if self.align_y.is_finite() {
+            self.align_y.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn clamped_zoom(&self) -> f64 {
+        if self.zoom.is_finite() && self.zoom > 0.0 {
+            self.zoom.clamp(0.5, 2.5)
+        } else {
+            1.0
+        }
+    }
+
+    /// Return sanitized `#RRGGBB` color string safe for mpv `--background-color` and GTK4 RGBA.
+    pub fn sanitized_bg_hex(&self) -> String {
+        let trimmed = self.bg_color.trim();
+        let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+        if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            format!("#{}", hex.to_ascii_lowercase())
+        } else if hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            format!("#{}", hex[2..].to_ascii_lowercase())
+        } else {
+            default_bg_color()
+        }
+    }
+
+    /// Parse `sanitized_bg_hex` into `(r, g, b)` normalized `0.0..=1.0`.
+    pub fn bg_rgb_f32(&self) -> (f32, f32, f32) {
+        let hex = self.sanitized_bg_hex();
+        let bytes = &hex.as_bytes()[1..];
+        let parse_pair = |lo: usize| -> f32 {
+            let s = std::str::from_utf8(&bytes[lo..lo + 2]).unwrap_or("0b");
+            f32::from(u8::from_str_radix(s, 16).unwrap_or(11)) / 255.0
+        };
+        (parse_pair(0), parse_pair(2), parse_pair(4))
+    }
+}
+
 impl Default for WallpaperDisplayPrefs {
     fn default() -> Self {
         Self {
             mode: default_fill_mode(),
+            align_x: 0.0,
+            align_y: 0.0,
+            zoom: 1.0,
+            blur_backdrop: true,
+            bg_color: default_bg_color(),
             transition: default_crossfade(),
             duration: 0.6,
         }
@@ -329,6 +544,111 @@ impl WallpaperStateFile {
         self.roots.len() != before
     }
 
+    /// Return per-wallpaper alignment override (`"auto"` / `"cover"` / `"contain"` / `"stretch"` / `"center"`)
+    /// saved in `wallpaper_properties[canonical_key].alignment`, if set.
+    pub fn per_wallpaper_alignment(&self, canonical_key: &str) -> Option<WallpaperFitMode> {
+        let obj = self
+            .extra
+            .get("wallpaper_properties")
+            .and_then(Value::as_object)?
+            .get(canonical_key)
+            .and_then(Value::as_object)?;
+        let raw = obj.get("alignment").and_then(Value::as_str)?.trim();
+        if raw.is_empty() {
+            None
+        } else {
+            Some(WallpaperFitMode::parse(raw))
+        }
+    }
+
+    /// Merge optional per-wallpaper overrides from `wallpaper_properties[canonical_key]`
+    /// onto global `self.display`.
+    pub fn effective_display_for(&self, canonical_key: Option<&str>) -> WallpaperDisplayPrefs {
+        let mut out = self.display.clone();
+        let Some(key) = canonical_key.map(str::trim).filter(|s| !s.is_empty()) else {
+            return out;
+        };
+        let Some(entry) = self
+            .extra
+            .get("wallpaper_properties")
+            .and_then(Value::as_object)
+            .and_then(|map| map.get(key))
+            .and_then(Value::as_object)
+        else {
+            return out;
+        };
+        if let Some(raw_align) = entry.get("alignment").and_then(Value::as_str) {
+            let trimmed = raw_align.trim();
+            if !trimmed.is_empty() {
+                out.mode = WallpaperFitMode::parse(trimmed).as_str().to_string();
+            }
+        }
+        if let Some(ax) = entry.get("align_x").and_then(Value::as_f64)
+            && ax.is_finite()
+        {
+            out.align_x = ax.clamp(-1.0, 1.0);
+        }
+        if let Some(ay) = entry.get("align_y").and_then(Value::as_f64)
+            && ay.is_finite()
+        {
+            out.align_y = ay.clamp(-1.0, 1.0);
+        }
+        if let Some(z) = entry.get("zoom").and_then(Value::as_f64)
+            && z.is_finite()
+            && z > 0.0
+        {
+            out.zoom = z.clamp(0.5, 2.5);
+        }
+        if let Some(blur) = entry.get("blur_backdrop").and_then(Value::as_bool) {
+            out.blur_backdrop = blur;
+        }
+        out
+    }
+
+    /// Update or clear `wallpaper_properties[canonical_key]` alignment while preserving
+    /// any existing shader/color keys (`brightness`, `contrast`, `speed`, `schemecolor`, etc.).
+    pub fn set_per_wallpaper_alignment(
+        &mut self,
+        canonical_key: &str,
+        mode_override: Option<WallpaperFitMode>,
+    ) {
+        let key = canonical_key.trim();
+        if key.is_empty() {
+            return;
+        }
+        let props = self
+            .extra
+            .entry("wallpaper_properties".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !props.is_object() {
+            *props = Value::Object(Map::new());
+        }
+        let Some(map) = props.as_object_mut() else {
+            return;
+        };
+        match mode_override {
+            Some(mode) => {
+                let entry = map
+                    .entry(key.to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if !entry.is_object() {
+                    *entry = Value::Object(Map::new());
+                }
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert(
+                        "alignment".to_string(),
+                        Value::String(mode.as_str().to_string()),
+                    );
+                }
+            }
+            None => {
+                if let Some(obj) = map.get_mut(key).and_then(Value::as_object_mut) {
+                    obj.insert("alignment".to_string(), Value::String(String::new()));
+                }
+            }
+        }
+    }
+
     /// Extract Workshop `431960` root hints embedded in `assets`, `scene_properties`, or `wallpaper_properties`.
     pub fn embedded_workshop_roots(&self) -> Vec<PathBuf> {
         let mut roots = Vec::new();
@@ -337,7 +657,6 @@ impl WallpaperStateFile {
         {
             let base = PathBuf::from(&assets[..idx]);
             roots.push(base.join("steamapps/workshop/content/431960"));
-            roots.push(base.join("steamapps/common/wallpaper_engine/projects/defaultprojects"));
             roots.push(base.join("steamapps/common/wallpaper_engine/projects/myprojects"));
         }
 
@@ -598,21 +917,6 @@ pub fn scan_wallpaper_library(
                 push_unique(candidate);
             }
         }
-        let cfg_root = env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"));
-        for builtin_file in [
-            cfg_root.join("niri/assets/miku/miku-lock-dark.png"),
-            cfg_root.join("niri/assets/miku/miku-lock-light.png"),
-            cfg_root.join("niri/assets/miku/miku-orbit-dark.png"),
-            cfg_root.join("niri/assets/anime/lock-bg.png"),
-            cfg_root.join("niri/assets/anime/lock-bg-light.png"),
-        ] {
-            if builtin_file.is_file() {
-                explicit_files.push(builtin_file);
-            }
-        }
     }
     for extra in extra_roots {
         push_unique(extra.clone());
@@ -642,7 +946,6 @@ pub fn scan_wallpaper_library(
                 .join(STEAM_WORKSHOP_WALLPAPER_ENGINE_APP_ID),
         );
         push_unique(engine_dir.join("projects/myprojects"));
-        push_unique(engine_dir.join("projects/defaultprojects"));
     }
 
     let mut items_by_key: HashMap<String, WallpaperItem> = HashMap::new();
@@ -1029,7 +1332,17 @@ pub fn describe_standalone_media_file(
 fn sniff_file_dimensions_fast(path: &Path) -> Option<(u32, u32)> {
     use std::io::Read;
     let mut f = fs::File::open(path).ok()?;
-    let mut header = [0_u8; 4096];
+    // EXIF-rich JPEGs often place SOF0/SOF2 past 4 KiB; read up to 64 KiB for JPEG headers.
+    let cap = if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+    {
+        65_536
+    } else {
+        4096
+    };
+    let mut header = vec![0_u8; cap];
     let n = f.read(&mut header).ok()?;
     if n < 24 {
         return None;
@@ -1426,6 +1739,13 @@ struct ManagedExternalRenderer {
     kind: ActiveExternalKind,
     child: Child,
     pid: u32,
+    item_key: String,
+    media_dims: Option<(u32, u32)>,
+    effective_mode: WallpaperFitMode,
+    auto_probed_via_ipc: bool,
+    output_name: Option<String>,
+    project_dir: Option<PathBuf>,
+    assets_dir: Option<PathBuf>,
     mpv_ipc_socket: Option<PathBuf>,
     backdrop_fallback: Option<PathBuf>,
     spawned_at: std::time::Instant,
@@ -1569,13 +1889,44 @@ impl WallpaperBackendController {
         )
     }
 
-    /// Build `mpvpaper` CLI arguments honoring `display.mode` (`cover` / `contain` / `stretch`).
+    /// Build `mpvpaper` CLI arguments honoring `display.mode` (`auto` / `cover` / `contain` / `stretch` / `center`).
     pub fn build_mpvpaper_args_with_display(
         output_name: Option<&str>,
         video_path: &Path,
         prefs: &WallpaperEnginePrefs,
         audio: &WallpaperAudioConfig,
         display_mode: &str,
+        muted_now: bool,
+        ipc_socket: Option<&Path>,
+    ) -> Vec<String> {
+        let disp = WallpaperDisplayPrefs {
+            mode: display_mode.to_string(),
+            ..WallpaperDisplayPrefs::default()
+        };
+        Self::build_mpvpaper_args_with_prefs(
+            output_name,
+            video_path,
+            prefs,
+            audio,
+            &disp,
+            None,
+            None,
+            muted_now,
+            ipc_socket,
+        )
+    }
+
+    /// Build `mpvpaper` CLI arguments honoring full `WallpaperDisplayPrefs` (fit mode, alignment,
+    /// zoom, solid background color to avoid mpv's default checkerboard tiles) and output resolution.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_mpvpaper_args_with_prefs(
+        output_name: Option<&str>,
+        video_path: &Path,
+        prefs: &WallpaperEnginePrefs,
+        audio: &WallpaperAudioConfig,
+        display: &WallpaperDisplayPrefs,
+        media_dims: Option<(u32, u32)>,
+        output_dims: Option<(u32, u32)>,
         muted_now: bool,
         ipc_socket: Option<&Path>,
     ) -> Vec<String> {
@@ -1586,13 +1937,15 @@ impl WallpaperBackendController {
         };
         let mute_flag = if muted_now { "yes" } else { "no" };
         let vol = audio.volume.min(100);
-        let scale_opts = match display_mode.trim().to_ascii_lowercase().as_str() {
-            "contain" | "fit" => "panscan=0.0 keepaspect=yes",
-            "stretch" | "fill-stretch" => "panscan=0.0 keepaspect=no",
-            _ => "panscan=1.0 keepaspect=yes",
-        };
+        let effective = resolve_effective_fit_mode(display.fit_mode(), media_dims, output_dims);
+        let (panscan, keepaspect, unscaled) = mpv_scale_params(effective);
+        let align_x = display.clamped_align_x();
+        let align_y = display.clamped_align_y();
+        let video_zoom = display.clamped_zoom().log2();
+        let bg_hex = display.sanitized_bg_hex();
+
         let mut mpv_opts = format!(
-            "no-config load-scripts=no terminal=no input-terminal=no loop-file=inf no-osc hwdec={hwdec} ao=pulse volume={vol} mute={mute_flag} {scale_opts}"
+            "no-config load-scripts=no terminal=no input-terminal=no loop-file=inf no-osc hwdec={hwdec} ao=pulse volume={vol} mute={mute_flag} background=color background-color={bg_hex} panscan={panscan:.1} keepaspect={keepaspect} video-unscaled={unscaled} video-align-x={align_x:.3} video-align-y={align_y:.3} video-zoom={video_zoom:.4}"
         );
         if (prefs.speed - 1.0).abs() > 0.01 && (0.25..=4.0).contains(&prefs.speed) {
             mpv_opts.push_str(&format!(" speed={:.2}", prefs.speed));
@@ -1620,9 +1973,36 @@ impl WallpaperBackendController {
         audio: &WallpaperAudioConfig,
         muted_now: bool,
     ) -> Vec<String> {
+        Self::build_scene_engine_args_with_scaling(
+            output_name,
+            project_dir,
+            assets_dir,
+            prefs,
+            audio,
+            WallpaperFitMode::Cover,
+            muted_now,
+        )
+    }
+
+    /// Build `linux-wallpaperengine` CLI arguments with explicit `--layer background`, `--scaling`, and `--clamp border`.
+    pub fn build_scene_engine_args_with_scaling(
+        output_name: Option<&str>,
+        project_dir: &Path,
+        assets_dir: Option<&Path>,
+        prefs: &WallpaperEnginePrefs,
+        audio: &WallpaperAudioConfig,
+        effective_mode: WallpaperFitMode,
+        muted_now: bool,
+    ) -> Vec<String> {
         let mut args = vec![
+            "--layer".to_string(),
+            "background".to_string(),
             "--screen-root".to_string(),
             output_name.unwrap_or("DP-6").to_string(),
+            "--scaling".to_string(),
+            effective_mode.as_lwe_scaling().to_string(),
+            "--clamp".to_string(),
+            "border".to_string(),
             "--fps".to_string(),
             prefs.fps.clamp(10, 240).to_string(),
         ];
@@ -1691,8 +2071,21 @@ impl WallpaperBackendController {
         output_name: Option<&str>,
         assets_dir: Option<&Path>,
     ) -> Result<WallpaperRenderAction, WallpaperError> {
+        self.apply_wallpaper_for_output(item, output_name, None, assets_dir)
+            .await
+    }
+
+    /// Activate `item` with explicit output resolution `(width, height)` for accurate `auto` aspect adaptation.
+    pub async fn apply_wallpaper_for_output(
+        &mut self,
+        item: &WallpaperItem,
+        output_name: Option<&str>,
+        output_dims: Option<(u32, u32)>,
+        assets_dir: Option<&Path>,
+    ) -> Result<WallpaperRenderAction, WallpaperError> {
         self.stop_external_renderer().await;
 
+        let effective_display = self.state.effective_display_for(Some(&item.canonical_key));
         let preview = item.effective_preview_image().map(Path::to_path_buf);
         match item.kind {
             WallpaperKind::Image => {
@@ -1728,14 +2121,27 @@ impl WallpaperBackendController {
                     });
                 }
 
+                // Workshop preview.jpg is often square-cropped; probe real video dimensions via mpv IPC for `Auto`.
+                let initial_video_dims = if item.source == WallpaperSource::Local {
+                    item.dimensions
+                } else {
+                    None
+                };
+                let effective_mode = resolve_effective_fit_mode(
+                    effective_display.fit_mode(),
+                    initial_video_dims,
+                    output_dims,
+                );
                 let ipc_sock = runtime_mpv_socket_path();
                 let _ = fs::remove_file(&ipc_sock);
-                let args = Self::build_mpvpaper_args_with_display(
+                let args = Self::build_mpvpaper_args_with_prefs(
                     output_name,
                     &item.media_path,
                     &self.state.engine,
                     &self.state.audio,
-                    &self.state.display.mode,
+                    &effective_display,
+                    initial_video_dims,
+                    output_dims,
                     self.effective_muted,
                     Some(&ipc_sock),
                 );
@@ -1753,6 +2159,13 @@ impl WallpaperBackendController {
                     kind: ActiveExternalKind::Mpvpaper,
                     child,
                     pid,
+                    item_key: item.canonical_key.clone(),
+                    media_dims: initial_video_dims,
+                    effective_mode,
+                    auto_probed_via_ipc: false,
+                    output_name: output_name.map(ToOwned::to_owned),
+                    project_dir: None,
+                    assets_dir: None,
                     mpv_ipc_socket: Some(ipc_sock),
                     backdrop_fallback: preview.clone(),
                     spawned_at: std::time::Instant::now(),
@@ -1810,12 +2223,18 @@ impl WallpaperBackendController {
                         .filter(|s| !s.is_empty())
                         .map(PathBuf::from)
                 });
-                let args = Self::build_scene_engine_args(
+                let effective_mode = resolve_effective_fit_mode(
+                    effective_display.fit_mode(),
+                    item.dimensions,
+                    output_dims,
+                );
+                let args = Self::build_scene_engine_args_with_scaling(
                     output_name,
                     &project_dir,
                     resolved_assets.as_deref(),
                     &self.state.engine,
                     &self.state.audio,
+                    effective_mode,
                     self.effective_muted,
                 );
                 let child = Command::new("linux-wallpaperengine")
@@ -1832,6 +2251,13 @@ impl WallpaperBackendController {
                     kind: ActiveExternalKind::LinuxWallpaperEngine,
                     child,
                     pid,
+                    item_key: item.canonical_key.clone(),
+                    media_dims: item.dimensions,
+                    effective_mode,
+                    auto_probed_via_ipc: true,
+                    output_name: output_name.map(ToOwned::to_owned),
+                    project_dir: Some(project_dir.clone()),
+                    assets_dir: resolved_assets,
                     mpv_ipc_socket: None,
                     backdrop_fallback: preview.clone(),
                     spawned_at: std::time::Instant::now(),
@@ -1854,6 +2280,158 @@ impl WallpaperBackendController {
                 })
             }
         }
+    }
+
+    /// Push updated display scaling, alignment, zoom, and background color to the live renderer
+    /// (`mpvpaper` updates smoothly via JSON IPC with zero flicker; `linux-wallpaperengine` restarts
+    /// only when its `--scaling` argument changes).
+    pub async fn apply_display_live(&mut self, output_dims: Option<(u32, u32)>) -> bool {
+        let Some((kind, item_key, cached_dims, old_mode, sock_opt)) =
+            self.active_renderer.as_ref().map(|r| {
+                (
+                    r.kind,
+                    r.item_key.clone(),
+                    r.media_dims,
+                    r.effective_mode,
+                    r.mpv_ipc_socket.clone(),
+                )
+            })
+        else {
+            return false;
+        };
+
+        let display = self.state.effective_display_for(Some(&item_key));
+        match kind {
+            ActiveExternalKind::Mpvpaper => {
+                let Some(sock) = sock_opt else {
+                    return false;
+                };
+                let mut dims = cached_dims;
+                if dims.is_none()
+                    && let Some(probed) = query_mpv_video_dimensions(&sock).await
+                {
+                    dims = Some(probed);
+                }
+                let effective =
+                    resolve_effective_fit_mode(display.fit_mode(), dims, output_dims);
+                let (panscan, keepaspect, unscaled) = mpv_scale_params(effective);
+                let align_x = display.clamped_align_x();
+                let align_y = display.clamped_align_y();
+                let video_zoom = display.clamped_zoom().log2();
+                let bg_hex = display.sanitized_bg_hex();
+
+                let keepaspect_bool = keepaspect == "yes";
+                let cmds = [
+                    r#"{"command":["set_property","background","color"]}"#.to_string(),
+                    format!(r#"{{"command":["set_property","background-color","{bg_hex}"]}}"#),
+                    format!(r#"{{"command":["set_property","panscan",{panscan:.3}]}}"#),
+                    format!(r#"{{"command":["set_property","keepaspect",{keepaspect_bool}]}}"#),
+                    format!(r#"{{"command":["set_property","video-unscaled","{unscaled}"]}}"#),
+                    format!(r#"{{"command":["set_property","video-align-x",{align_x:.3}]}}"#),
+                    format!(r#"{{"command":["set_property","video-align-y",{align_y:.3}]}}"#),
+                    format!(r#"{{"command":["set_property","video-zoom",{video_zoom:.4}]}}"#),
+                ];
+                let mut ok = true;
+                for cmd in &cmds {
+                    if !send_mpv_ipc_command(&sock, cmd).await.unwrap_or(false) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && let Some(ref mut r) = self.active_renderer {
+                    r.media_dims = dims;
+                    r.effective_mode = effective;
+                    if dims.is_some() {
+                        r.auto_probed_via_ipc = true;
+                    }
+                }
+                ok
+            }
+            ActiveExternalKind::LinuxWallpaperEngine => {
+                let effective =
+                    resolve_effective_fit_mode(display.fit_mode(), cached_dims, output_dims);
+                if effective.as_lwe_scaling() == old_mode.as_lwe_scaling() {
+                    return true;
+                }
+                let Some((out_name, proj_dir, assets_dir, fallback)) =
+                    self.active_renderer.as_ref().and_then(|r| {
+                        Some((
+                            r.output_name.clone(),
+                            r.project_dir.clone()?,
+                            r.assets_dir.clone(),
+                            r.backdrop_fallback.clone(),
+                        ))
+                    })
+                else {
+                    return false;
+                };
+                self.stop_external_renderer().await;
+                let args = Self::build_scene_engine_args_with_scaling(
+                    out_name.as_deref(),
+                    &proj_dir,
+                    assets_dir.as_deref(),
+                    &self.state.engine,
+                    &self.state.audio,
+                    effective,
+                    self.effective_muted,
+                );
+                let Ok(child) = Command::new("linux-wallpaperengine")
+                    .args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                else {
+                    return false;
+                };
+                let pid = child.id().unwrap_or(0);
+                write_runtime_renderer_pid(pid);
+                self.active_renderer = Some(ManagedExternalRenderer {
+                    kind: ActiveExternalKind::LinuxWallpaperEngine,
+                    child,
+                    pid,
+                    item_key,
+                    media_dims: cached_dims,
+                    effective_mode: effective,
+                    auto_probed_via_ipc: true,
+                    output_name: out_name,
+                    project_dir: Some(proj_dir),
+                    assets_dir,
+                    mpv_ipc_socket: None,
+                    backdrop_fallback: fallback,
+                    spawned_at: std::time::Instant::now(),
+                    paused_via_ipc: false,
+                    sigstopped: false,
+                });
+                true
+            }
+        }
+    }
+
+    /// After a video starts in `Auto` mode, query its decoded `(width, height)` once over mpv IPC
+    /// and apply the exact aspect-matched fit mode (`Cover` vs `Contain`).
+    pub async fn probe_and_apply_auto_mpv_fit(&mut self, output_dims: Option<(u32, u32)>) {
+        let needs_probe = self.active_renderer.as_ref().is_some_and(|r| {
+            r.kind == ActiveExternalKind::Mpvpaper
+                && !r.auto_probed_via_ipc
+                && r.spawned_at.elapsed() >= std::time::Duration::from_millis(350)
+        });
+        if !needs_probe {
+            return;
+        }
+        let item_key = self
+            .active_renderer
+            .as_ref()
+            .map(|r| r.item_key.clone())
+            .unwrap_or_default();
+        if self.state.effective_display_for(Some(&item_key)).fit_mode() != WallpaperFitMode::Auto {
+            if let Some(ref mut r) = self.active_renderer {
+                r.auto_probed_via_ipc = true;
+            }
+            return;
+        }
+        let _ = self.apply_display_live(output_dims).await;
     }
 
     /// Toggle or explicitly set manual wallpaper pause, immediately engaging `SIGSTOP`/`SIGCONT`.
@@ -2112,6 +2690,15 @@ fn write_runtime_renderer_pid(pid: u32) {
     }
 }
 
+fn mpv_scale_params(mode: WallpaperFitMode) -> (f64, &'static str, &'static str) {
+    match mode {
+        WallpaperFitMode::Cover => (1.0, "yes", "no"),
+        WallpaperFitMode::Contain | WallpaperFitMode::Auto => (0.0, "yes", "no"),
+        WallpaperFitMode::Stretch => (0.0, "no", "no"),
+        WallpaperFitMode::Center => (0.0, "yes", "downscale-big"),
+    }
+}
+
 async fn send_mpv_ipc_command(socket_path: &Path, json_line: &str) -> std::io::Result<bool> {
     let Ok(Ok(mut stream)) = tokio::time::timeout(
         std::time::Duration::from_millis(80),
@@ -2127,6 +2714,44 @@ async fn send_mpv_ipc_command(socket_path: &Path, json_line: &str) -> std::io::R
     stream.write_all(&payload).await?;
     stream.flush().await?;
     Ok(true)
+}
+
+async fn query_mpv_video_dimensions(socket_path: &Path) -> Option<(u32, u32)> {
+    let w = query_mpv_ipc_property_u32(socket_path, "width").await?;
+    let h = query_mpv_ipc_property_u32(socket_path, "height").await?;
+    if w > 0 && h > 0 { Some((w, h)) } else { None }
+}
+
+async fn query_mpv_ipc_property_u32(socket_path: &Path, prop: &str) -> Option<u32> {
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_millis(90),
+        UnixStream::connect(socket_path),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let (reader, mut writer) = stream.into_split();
+    let req = format!(r#"{{"command":["get_property","{prop}"]}}"#);
+    let mut payload = req.into_bytes();
+    payload.push(b'\n');
+    writer.write_all(&payload).await.ok()?;
+    writer.flush().await.ok()?;
+
+    let mut lines = BufReader::new(reader).lines();
+    for _ in 0..8 {
+        let line = tokio::time::timeout(std::time::Duration::from_millis(90), lines.next_line())
+            .await
+            .ok()?
+            .ok()??;
+        let val: Value = serde_json::from_str(&line).ok()?;
+        if val.get("error").and_then(Value::as_str) == Some("success") {
+            let n = val
+                .get("data")
+                .and_then(|d| d.as_u64().or_else(|| d.as_f64().map(|f| f.round() as u64)))?;
+            return u32::try_from(n).ok().filter(|&x| x > 0);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2375,9 +3000,64 @@ mod tests {
         assert!(args[3].contains("no-config"));
         assert!(args[3].contains("loop-file=inf"));
         assert!(args[3].contains("hwdec=auto"));
+        assert!(args[3].contains("background=color"));
+        assert!(args[3].contains("background-color=#0b0f14"));
         assert!(args[3].contains("panscan=1.0"));
+        assert!(args[3].contains("video-align-x=0.000"));
+        assert!(args[3].contains("video-align-y=0.000"));
         assert_eq!(args[4], "DP-6");
         assert_eq!(args[5], "/wallpapers/nyx.mp4");
+
+        // Multi-resolution `Auto` fit mode adaptation:
+        // 16:9 / 16:10 on 4K 16:9 -> Cover (full-bleed)
+        assert_eq!(
+            resolve_effective_fit_mode(WallpaperFitMode::Auto, Some((2560, 1440)), Some((3840, 2160))),
+            WallpaperFitMode::Cover
+        );
+        assert_eq!(
+            resolve_effective_fit_mode(WallpaperFitMode::Auto, Some((1920, 1200)), Some((3840, 2160))),
+            WallpaperFitMode::Cover
+        );
+        // Portrait (747x1200) and square (703x703) on 4K 16:9 -> Contain (never cropped!)
+        assert_eq!(
+            resolve_effective_fit_mode(WallpaperFitMode::Auto, Some((747, 1200)), Some((3840, 2160))),
+            WallpaperFitMode::Contain
+        );
+        assert_eq!(
+            resolve_effective_fit_mode(WallpaperFitMode::Auto, Some((703, 703)), Some((3840, 2160))),
+            WallpaperFitMode::Contain
+        );
+        // Portrait (1080x1920) on rotated vertical monitor (2160x3840) -> Cover!
+        assert_eq!(
+            resolve_effective_fit_mode(WallpaperFitMode::Auto, Some((1080, 1920)), Some((2160, 3840))),
+            WallpaperFitMode::Cover
+        );
+
+        // Draw rect alignment sign check (align_y = -1.0 anchors top when Cover crops vertically)
+        let cover_top = WallpaperDisplayPrefs {
+            mode: "cover".to_string(),
+            align_y: -1.0,
+            ..Default::default()
+        };
+        let (x, y, dw, dh, eff) = compute_wallpaper_draw_rect(1920.0, 1080.0, 1000.0, 2000.0, &cover_top);
+        assert_eq!(eff, WallpaperFitMode::Cover);
+        assert!((dw - 1920.0).abs() < 0.1 && (dh - 3840.0).abs() < 0.1);
+        assert!(x.abs() < 0.1 && y.abs() < 0.1);
+
+        // Per-wallpaper alignment override merges over global display losslessly
+        let mut st = WallpaperStateFile::default();
+        st.display.mode = "auto".to_string();
+        st.set_per_wallpaper_alignment("/wp/portrait.mp4", Some(WallpaperFitMode::Cover));
+        assert_eq!(
+            st.effective_display_for(Some("/wp/portrait.mp4")).fit_mode(),
+            WallpaperFitMode::Cover
+        );
+        assert_eq!(
+            st.effective_display_for(Some("/wp/other.mp4")).fit_mode(),
+            WallpaperFitMode::Auto
+        );
+        st.set_per_wallpaper_alignment("/wp/portrait.mp4", None);
+        assert_eq!(st.per_wallpaper_alignment("/wp/portrait.mp4"), None);
 
         // Local wallpapers must never be hidden by Steam Workshop mature-only rating filters
         let local_item = WallpaperItem {

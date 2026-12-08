@@ -546,7 +546,7 @@ impl BluezClient {
                 let icon = dev
                     .get("Icon")
                     .and_then(variant_as_str)
-                    .unwrap_or_else(|| "bluetooth-symbolic".into());
+                    .unwrap_or_else(|| "network-bluetooth-symbolic".into());
                 let paired = dev.get("Paired").and_then(variant_as_bool).unwrap_or(false);
                 let trusted = dev.get("Trusted").and_then(variant_as_bool).unwrap_or(false);
                 let connected = dev

@@ -671,6 +671,7 @@ pub enum DaemonRequest {
     WallpaperSet {
         path: String,
     },
+    WallpaperReloadDisplay,
     PerfCycle,
     PerfSet {
         mode: PerfMode,

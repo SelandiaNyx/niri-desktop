@@ -868,6 +868,9 @@ async fn handle_mock_request(
                 message: "wallpaper updated".to_string(),
             }
         }
+        DaemonRequest::WallpaperReloadDisplay => DaemonResponse::Ack {
+            message: "wallpaper display updated".to_string(),
+        },
         DaemonRequest::PerfCycle => {
             guard.snapshot.perf_mode = guard.snapshot.perf_mode.next();
             let mode = guard.snapshot.perf_mode;

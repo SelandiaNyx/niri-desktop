@@ -1435,6 +1435,9 @@ fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseEr
         "idle-toggle" => Ok(CliCommand::Rpc(DaemonRequest::IdleToggle)),
         "wallpaper" | "wallpaper-cycle" => match rest.first().map(String::as_str) {
             None | Some("cycle") => Ok(CliCommand::Rpc(DaemonRequest::WallpaperCycle)),
+            Some("reload-display") | Some("reload") => {
+                Ok(CliCommand::Rpc(DaemonRequest::WallpaperReloadDisplay))
+            }
             Some("set") => {
                 let path = rest.get(1).ok_or_else(|| CliParseError::InvalidArgument {
                     command: cmd.to_string(),

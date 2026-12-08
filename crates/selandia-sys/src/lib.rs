@@ -125,11 +125,12 @@ pub use telemetry::{ProcessHealth, dbus_names, parse_well_known_bus_name};
 pub use wallpaper_engine::{
     AspectCategory, PlaylistInterval, PlaylistOrder, STEAM_WORKSHOP_WALLPAPER_ENGINE_APP_ID,
     WallpaperAudioConfig, WallpaperBackendController, WallpaperBackendsInstalled,
-    WallpaperDisplayPrefs, WallpaperEnginePrefs, WallpaperError, WallpaperItem, WallpaperKind,
-    WallpaperLibraryFilter, WallpaperLibrarySnapshot, WallpaperPauseState, WallpaperPlaylistConfig,
-    WallpaperPlaylistEntry, WallpaperRatingFilter, WallpaperRenderAction, WallpaperResolution,
-    WallpaperSelectionEntry, WallpaperSource, WallpaperStateFile, compute_output_occlusion,
-    describe_standalone_media_file, discover_steam_libraries, filter_wallpaper_items,
-    is_wallpaper_sink_input, parse_vdf_library_paths, parse_workshop_project_dir,
+    WallpaperDisplayPrefs, WallpaperEnginePrefs, WallpaperError, WallpaperFitMode, WallpaperItem,
+    WallpaperKind, WallpaperLibraryFilter, WallpaperLibrarySnapshot, WallpaperPauseState,
+    WallpaperPlaylistConfig, WallpaperPlaylistEntry, WallpaperRatingFilter, WallpaperRenderAction,
+    WallpaperResolution, WallpaperSelectionEntry, WallpaperSource, WallpaperStateFile,
+    compute_output_occlusion, compute_wallpaper_draw_rect, describe_standalone_media_file,
+    discover_steam_libraries, filter_wallpaper_items, is_wallpaper_sink_input,
+    parse_vdf_library_paths, parse_workshop_project_dir, resolve_effective_fit_mode,
     scan_wallpaper_library, scan_wallpaper_roots_isolated, should_auto_mute_wallpaper,
 };

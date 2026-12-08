@@ -95,7 +95,10 @@ pub fn build_network_remote_domain(
     let telemetry_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
     telemetry_strip.add_css_class("nyx-subcard");
 
-    let net_icon = safe_icon(Some("network-wired-symbolic"), "network-wireless-symbolic");
+    let net_icon = safe_icon(
+        Some("network-wired-activated-symbolic"),
+        "network-wireless-symbolic",
+    );
     let net_meta_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     net_meta_col.set_hexpand(true);
 
@@ -533,7 +536,7 @@ fn populate_remote_cards(
     for (icon_name, title_txt, sub_txt, is_active) in items {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         row.add_css_class("nyx-subcard");
-        let icon = safe_icon(Some(icon_name), "network-wired-symbolic");
+        let icon = safe_icon(Some(icon_name), "network-wired-activated-symbolic");
         let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         col.set_hexpand(true);
 
@@ -766,8 +769,8 @@ fn rebuild_bt_devices(
         let empty = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         empty.add_css_class("nyx-subcard");
         let icon = safe_icon(
-            Some("bluetooth-active-symbolic"),
-            "network-wireless-symbolic",
+            Some("network-bluetooth-activated-symbolic"),
+            "network-bluetooth-symbolic",
         );
         let lbl = gtk4::Label::new(Some(tr(
             locale,
@@ -791,7 +794,7 @@ fn rebuild_bt_devices(
             row.add_css_class("selected");
         }
 
-        let icon = safe_icon(Some(&dev.icon), "bluetooth-active-symbolic");
+        let icon = safe_icon(Some(&dev.icon), "network-bluetooth-symbolic");
         let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         text_col.set_hexpand(true);
 

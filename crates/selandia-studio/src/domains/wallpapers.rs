@@ -1,22 +1,25 @@
 //! Domain 2 — Wallpapers & Dynamic Workshop (`StudioTab::Wallpapers`):
 //! - Wired to `selandia_sys::wallpaper_engine` (`WallpaperStateFile`, Steam Workshop `431960`, local dirs)
-//! - Filter chips (`全部 / 静态图片 / 视频壁纸 / 动态场景 / 仅看收藏`) & keyword search
-//! - Async thumbnail gallery + Inspector pane (resolution, type, source, tags, favorite toggle, apply button)
+//! - Filter chips (`全部 / 本地壁纸 / 创意工坊 / 静态图片 / 视频壁纸 / 动态场景 / 仅看收藏`) & keyword search
+//! - Local file & folder picker (`gtk4::FileDialog`), async thumbnail gallery, and Inspector pane
+//! - Multi-resolution display adaptation (`智能适配 / 完整显示 / 等比填充 / 拉伸铺满 / 原始居中`),
+//!   per-wallpaper alignment override, horizontal/vertical focal alignment, zoom slider, and ambient blur fill
 //! - Playlist timer (`关闭 / 5分钟 / 15分钟 / 30分钟 / 1小时`) & Shuffle switch
-//! - Fullscreen/Maximized Auto-Pause (`全屏或最大化时自动暂停`) & Audio/Gaming Smart Auto-Mute (`其他应用播放音频或游戏时自动静音`)
+//! - Fullscreen/Maximized Auto-Pause & Audio/Gaming Smart Auto-Mute
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gtk4::prelude::*;
 use selandia_design::tr;
 use selandia_ipc::{DaemonRequest, DaemonResponse, IpcClient, UiLocale};
 use selandia_sys::{
-    PlaylistInterval, PlaylistOrder, WallpaperItem, WallpaperKind, WallpaperLibraryFilter,
-    WallpaperSource, WallpaperStateFile, describe_standalone_media_file, filter_wallpaper_items,
-    scan_wallpaper_library,
+    NiriOutput, PlaylistInterval, PlaylistOrder, WallpaperFitMode, WallpaperItem, WallpaperKind,
+    WallpaperLibraryFilter, WallpaperSource, WallpaperStateFile, describe_standalone_media_file,
+    filter_wallpaper_items, resolve_effective_fit_mode, scan_wallpaper_library,
 };
 
 use crate::domains::{
@@ -238,7 +241,7 @@ pub fn build_wallpapers_domain(
     inspector.set_size_request(264, -1);
 
     let insp_pic = gtk4::Picture::builder()
-        .content_fit(gtk4::ContentFit::Cover)
+        .content_fit(gtk4::ContentFit::Contain)
         .can_shrink(true)
         .hexpand(true)
         .build();
@@ -247,6 +250,7 @@ pub fn build_wallpapers_domain(
 
     let insp_title = gtk4::Label::new(Some(tr(loc, "未选择壁纸", "No Wallpaper Selected")));
     insp_title.add_css_class("nyx-nav-title");
+    insp_title.add_css_class("nyx-user-content");
     insp_title.set_halign(gtk4::Align::Start);
     configure_ellipsize(&insp_title, 26);
 
@@ -266,10 +270,49 @@ pub fn build_wallpapers_domain(
     insp_meta.set_wrap(true);
     insp_meta.set_xalign(0.0);
 
-    let insp_tags = gtk4::Label::new(Some(tr(loc, "标签：桌面精选", "Tags: Curated")));
+    let insp_tags = gtk4::Label::new(Some(tr(loc, "标签：无标签", "Tags: No Tags")));
     insp_tags.add_css_class("nyx-caption");
     insp_tags.set_halign(gtk4::Align::Start);
     configure_ellipsize(&insp_tags, 32);
+
+    // Per-wallpaper fit override chips (writes cleanly to `wallpaper_properties[key].alignment`)
+    let item_fit_hdr = gtk4::Label::new(Some(tr(
+        loc,
+        "此壁纸独立适配：",
+        "Per-wallpaper fit:",
+    )));
+    item_fit_hdr.add_css_class("nyx-caption");
+    item_fit_hdr.set_halign(gtk4::Align::Start);
+
+    let item_fit_flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .max_children_per_line(3)
+        .min_children_per_line(3)
+        .column_spacing(4)
+        .row_spacing(4)
+        .homogeneous(true)
+        .build();
+    let item_fit_choices: [(Option<WallpaperFitMode>, &str); 6] = [
+        (None, tr(loc, "跟随全局", "Global")),
+        (Some(WallpaperFitMode::Auto), tr(loc, "智能", "Auto")),
+        (Some(WallpaperFitMode::Contain), tr(loc, "完整", "Fit")),
+        (Some(WallpaperFitMode::Cover), tr(loc, "填充", "Fill")),
+        (Some(WallpaperFitMode::Stretch), tr(loc, "拉伸", "Stretch")),
+        (Some(WallpaperFitMode::Center), tr(loc, "居中", "Center")),
+    ];
+    type FitOverrideButtons = Rc<RefCell<Vec<(Option<WallpaperFitMode>, gtk4::Button)>>>;
+    let item_fit_btns: FitOverrideButtons = Rc::new(RefCell::new(Vec::new()));
+    for (mode_opt, lbl) in item_fit_choices {
+        let b = make_pill_button(lbl, mode_opt.is_none());
+        item_fit_flow.insert(&b, -1);
+        item_fit_btns.borrow_mut().push((mode_opt, b));
+    }
+
+    let insp_fit_hint = gtk4::Label::new(None);
+    insp_fit_hint.add_css_class("nyx-caption");
+    insp_fit_hint.set_halign(gtk4::Align::Start);
+    insp_fit_hint.set_wrap(true);
+    insp_fit_hint.set_xalign(0.0);
 
     let insp_btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let fav_btn = gtk4::Button::with_label(tr(loc, "☆ 收藏", "☆ Favorite"));
@@ -299,6 +342,9 @@ pub fn build_wallpapers_domain(
     inspector.append(&insp_badges);
     inspector.append(&insp_meta);
     inspector.append(&insp_tags);
+    inspector.append(&item_fit_hdr);
+    inspector.append(&item_fit_flow);
+    inspector.append(&insp_fit_hint);
     inspector.append(&insp_btn_row);
     inspector.append(&insp_status);
 
@@ -308,7 +354,137 @@ pub fn build_wallpapers_domain(
     page.append(&gal_card);
 
     // ========================================================================
-    // Card 2: Playlist Scheduler, Shuffle & Smart Fullscreen Pause / Audio Mute
+    // Card 2: Multi-Resolution Display Fit, Focal Alignment, Zoom & Ambient Blur
+    // ========================================================================
+    let primary_out_info = resolve_primary_output_info(&initial.niri_outputs);
+    let primary_out_dims = primary_out_info.map(|(_, w, h, _)| (w, h));
+
+    let (fit_card, fit_actions, fit_body) = build_section_card(
+        tr(loc, "画面适配与分辨率调节", "Display Fit & Resolution Adaptation"),
+        Some(tr(
+            loc,
+            "针对不同显示器分辨率与横竖屏比例自动适配壁纸，避免裁切或显示不全；所有调节实时生效。",
+            "Adapt wallpapers cleanly to any display resolution or orientation without cropping; all adjustments apply live.",
+        )),
+    );
+    coord.register_card("wallpapers-display-fit", &scroller, &fit_card);
+
+    let out_badge_txt = match primary_out_info {
+        Some((_, w, h, scale)) => match loc {
+            UiLocale::ZhCn => format!("当前屏幕 {w}x{h} · {scale:.2}×"),
+            UiLocale::EnUs => format!("Display {w}x{h} · {scale:.2}×"),
+        },
+        None => tr(loc, "自适应当前屏幕", "Adaptive Display").to_string(),
+    };
+    let out_res_badge = gtk4::Label::new(Some(&out_badge_txt));
+    out_res_badge.add_css_class("nyx-badge");
+    out_res_badge.add_css_class("nyx-tabular");
+    fit_actions.append(&out_res_badge);
+
+    let reset_fit_btn = gtk4::Button::with_label(tr(loc, "重置居中", "Reset Center"));
+    reset_fit_btn.add_css_class("nyx-pill-btn");
+    set_pointer(&reset_fit_btn);
+    fit_actions.append(&reset_fit_btn);
+
+    let init_disp = initial.wallpaper_state.display.clone();
+    let init_mode = init_disp.fit_mode();
+
+    let mode_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let mode_lbl = gtk4::Label::new(Some(tr(loc, "默认适配模式", "Default Fit Mode")));
+    mode_lbl.add_css_class("nyx-nav-title");
+    mode_lbl.set_valign(gtk4::Align::Center);
+    mode_row.append(&mode_lbl);
+
+    let global_mode_btns: Rc<RefCell<Vec<(WallpaperFitMode, gtk4::Button)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    for mode in WallpaperFitMode::ALL {
+        let btn = make_pill_button(fit_mode_label(mode, loc), mode == init_mode);
+        btn.set_tooltip_text(Some(fit_mode_tooltip(mode, loc)));
+        mode_row.append(&btn);
+        global_mode_btns.borrow_mut().push((mode, btn));
+    }
+    fit_body.append(&mode_row);
+
+    let mode_desc_lbl = gtk4::Label::new(Some(fit_mode_tooltip(init_mode, loc)));
+    mode_desc_lbl.add_css_class("nyx-caption");
+    mode_desc_lbl.set_halign(gtk4::Align::Start);
+    mode_desc_lbl.set_wrap(true);
+    mode_desc_lbl.set_xalign(0.0);
+    fit_body.append(&mode_desc_lbl);
+
+    let sliders_grid = gtk4::Grid::builder()
+        .column_spacing(12)
+        .row_spacing(8)
+        .column_homogeneous(true)
+        .hexpand(true)
+        .build();
+
+    let (ax_card, ax_scale, ax_val_lbl) = build_fit_slider_card(
+        tr(loc, "水平位置（左 / 中 / 右）", "Horizontal Position"),
+        -100.0,
+        100.0,
+        1.0,
+        (init_disp.clamped_align_x() * 100.0).round(),
+        format_signed_percent((init_disp.clamped_align_x() * 100.0).round() as i32),
+    );
+    let (ay_card, ay_scale, ay_val_lbl) = build_fit_slider_card(
+        tr(loc, "垂直位置（上 / 中 / 下）", "Vertical Position"),
+        -100.0,
+        100.0,
+        1.0,
+        (init_disp.clamped_align_y() * 100.0).round(),
+        format_signed_percent((init_disp.clamped_align_y() * 100.0).round() as i32),
+    );
+    let (zm_card, zm_scale, zm_val_lbl) = build_fit_slider_card(
+        tr(loc, "画面缩放比例", "Zoom Scale"),
+        50.0,
+        250.0,
+        5.0,
+        (init_disp.clamped_zoom() * 100.0).round(),
+        format!("{}%", (init_disp.clamped_zoom() * 100.0).round() as i32),
+    );
+
+    sliders_grid.attach(&ax_card, 0, 0, 1, 1);
+    sliders_grid.attach(&ay_card, 1, 0, 1, 1);
+    sliders_grid.attach(&zm_card, 2, 0, 1, 1);
+    fit_body.append(&sliders_grid);
+
+    let blur_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    blur_row.add_css_class("nyx-subcard");
+    let blur_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    blur_col.set_hexpand(true);
+    let blur_title = gtk4::Label::new(Some(tr(
+        loc,
+        "留白区域模糊背景填充（静态壁纸）",
+        "Blurred Ambient Fill for Letterbox Bars (Static)",
+    )));
+    blur_title.add_css_class("nyx-nav-title");
+    blur_title.set_halign(gtk4::Align::Start);
+    let blur_sub = gtk4::Label::new(Some(tr(
+        loc,
+        "当竖屏或非宽屏图片使用“完整显示 / 原始居中”时，用柔和 GPU 模糊延伸画面替代纯黑边。",
+        "Fill exposed margins on portrait or non-16:9 images with a soft GPU-blurred backdrop instead of solid dark bars.",
+    )));
+    blur_sub.add_css_class("nyx-caption");
+    blur_sub.set_halign(gtk4::Align::Start);
+    blur_sub.set_wrap(true);
+    blur_sub.set_xalign(0.0);
+    blur_col.append(&blur_title);
+    blur_col.append(&blur_sub);
+
+    let blur_switch = gtk4::Switch::builder()
+        .active(init_disp.blur_backdrop)
+        .valign(gtk4::Align::Center)
+        .build();
+    set_pointer(&blur_switch);
+    blur_row.append(&blur_col);
+    blur_row.append(&blur_switch);
+    fit_body.append(&blur_row);
+
+    page.append(&fit_card);
+
+    // ========================================================================
+    // Card 3: Playlist Scheduler, Shuffle & Smart Fullscreen Pause / Audio Mute
     // ========================================================================
     let (play_card, play_actions, play_body) = build_section_card(
         tr(
@@ -458,13 +634,16 @@ pub fn build_wallpapers_domain(
     let update_inspector: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let lib_ref = Rc::clone(&library_items);
+        let st_ref = Rc::clone(&wp_state);
         let sel_ref = Rc::clone(&selected_key);
+        let item_fit_ref = Rc::clone(&item_fit_btns);
         let insp_pic = insp_pic.clone();
         let insp_title = insp_title.clone();
         let insp_kind_badge = insp_kind_badge.clone();
         let insp_res_badge = insp_res_badge.clone();
         let insp_meta = insp_meta.clone();
         let insp_tags = insp_tags.clone();
+        let insp_fit_hint = insp_fit_hint.clone();
         let fav_btn = fav_btn.clone();
 
         Rc::new(move || {
@@ -482,10 +661,14 @@ pub fn build_wallpapers_domain(
 
             let Some((idx, item)) = found else {
                 insp_title.set_text(tr(loc, "暂无匹配壁纸", "No Matching Wallpapers"));
+                insp_title.set_tooltip_text(None);
+                insp_fit_hint.set_text("");
                 return;
             };
 
-            insp_title.set_text(&localize_wallpaper_title(item, idx, loc));
+            let display_title = localize_wallpaper_title(item, idx, loc);
+            insp_title.set_text(&display_title);
+            insp_title.set_tooltip_text(Some(&display_title));
             insp_kind_badge.set_text(wallpaper_kind_label(item.kind, loc));
             insp_res_badge.set_text(&wallpaper_resolution_label(
                 item.resolution,
@@ -505,6 +688,54 @@ pub fn build_wallpapers_domain(
             insp_tags.set_text(&match loc {
                 UiLocale::ZhCn => format!("标签：{tags_txt}"),
                 UiLocale::EnUs => format!("Tags: {tags_txt}"),
+            });
+
+            let (per_override, eff_disp) = {
+                let g = st_ref.borrow();
+                (
+                    g.per_wallpaper_alignment(&item.canonical_key),
+                    g.effective_display_for(Some(&item.canonical_key)),
+                )
+            };
+            for (opt, btn) in item_fit_ref.borrow().iter() {
+                set_pill_active(btn, *opt == per_override);
+            }
+            let effective =
+                resolve_effective_fit_mode(eff_disp.fit_mode(), item.dimensions, primary_out_dims);
+            insp_pic.set_content_fit(match effective {
+                WallpaperFitMode::Cover => gtk4::ContentFit::Cover,
+                WallpaperFitMode::Stretch => gtk4::ContentFit::Fill,
+                WallpaperFitMode::Contain | WallpaperFitMode::Center | WallpaperFitMode::Auto => {
+                    gtk4::ContentFit::Contain
+                }
+            });
+            insp_fit_hint.set_text(match (eff_disp.fit_mode(), effective, loc) {
+                (WallpaperFitMode::Auto, WallpaperFitMode::Contain, UiLocale::ZhCn) => {
+                    "当前生效：智能适配 → 完整显示（防止比例差异裁切）"
+                }
+                (WallpaperFitMode::Auto, WallpaperFitMode::Cover, UiLocale::ZhCn) => {
+                    "当前生效：智能适配 → 等比填充（比例匹配）"
+                }
+                (WallpaperFitMode::Auto, WallpaperFitMode::Contain, UiLocale::EnUs) => {
+                    "Active: Auto → Fit Complete (prevents cropping)"
+                }
+                (WallpaperFitMode::Auto, WallpaperFitMode::Cover, UiLocale::EnUs) => {
+                    "Active: Auto → Proportional Fill (aspect matched)"
+                }
+                (_, m, UiLocale::ZhCn) => match m {
+                    WallpaperFitMode::Cover => "当前生效：等比填充（可调下方位置滑块防切头）",
+                    WallpaperFitMode::Contain => "当前生效：完整显示（零裁切）",
+                    WallpaperFitMode::Stretch => "当前生效：拉伸铺满",
+                    WallpaperFitMode::Center => "当前生效：原始居中（大图自动缩小）",
+                    WallpaperFitMode::Auto => "当前生效：智能适配",
+                },
+                (_, m, UiLocale::EnUs) => match m {
+                    WallpaperFitMode::Cover => "Active: Fill (use alignment sliders to frame)",
+                    WallpaperFitMode::Contain => "Active: Fit Complete (zero crop)",
+                    WallpaperFitMode::Stretch => "Active: Stretch to Display",
+                    WallpaperFitMode::Center => "Active: Native Center",
+                    WallpaperFitMode::Auto => "Active: Smart Auto",
+                },
             });
 
             fav_btn.set_label(if item.favorite {
@@ -698,8 +929,8 @@ pub fn build_wallpapers_domain(
             if roots_list.is_empty() {
                 let hint = gtk4::Label::new(Some(tr(
                     loc,
-                    "默认已扫描系统图片目录与内置壁纸，可随时选择本地图片/视频或添加目录。",
-                    "Pictures and built-in backdrops are scanned automatically; pick any local file or add folders.",
+                    "默认已扫描系统图片与壁纸目录，可随时选择本地图片/视频或添加目录。",
+                    "Pictures and wallpaper folders are scanned automatically; pick any local file or add folders.",
                 )));
                 hint.add_css_class("nyx-caption");
                 hint.set_halign(gtk4::Align::Start);
@@ -718,6 +949,7 @@ pub fn build_wallpapers_domain(
                     .unwrap_or_else(|| format!("{root_str} ×"));
                 let rm_btn = gtk4::Button::with_label(&short);
                 rm_btn.add_css_class("nyx-badge");
+                rm_btn.add_css_class("nyx-user-content");
                 rm_btn.set_tooltip_text(Some(&root_str));
                 set_pointer(&rm_btn);
                 let rt_c = rt.clone();
@@ -1111,6 +1343,186 @@ pub fn build_wallpapers_domain(
         });
     }
 
+    // Debounced live display-prefs persister + instant IPC sync (`WallpaperReloadDisplay`)
+    let display_sync_seq = Rc::new(Cell::new(0_u64));
+    let persist_display_and_sync: Rc<dyn Fn(u64)> = {
+        let rt = runtime.clone();
+        let st_ref = Rc::clone(&wp_state);
+        let seq_ref = Rc::clone(&display_sync_seq);
+        let upd = Rc::clone(&update_inspector);
+
+        Rc::new(move |debounce_ms: u64| {
+            upd();
+            if rt.read_only_mode {
+                return;
+            }
+            let seq = seq_ref.get().wrapping_add(1);
+            seq_ref.set(seq);
+            let dispatch = {
+                let rt_c = rt.clone();
+                let st_c = Rc::clone(&st_ref);
+                move || {
+                    let (disp, wp_props) = {
+                        let g = st_c.borrow();
+                        (
+                            g.display.clone(),
+                            g.extra.get("wallpaper_properties").cloned(),
+                        )
+                    };
+                    let ctrl = Arc::clone(&rt_c.wallpaper_ctrl);
+                    let sock = rt_c.socket_path.clone();
+                    rt_c.tokio_rt.spawn(async move {
+                        {
+                            let mut guard = ctrl.lock().await;
+                            guard.state_mut().display = disp;
+                            if let Some(props) = wp_props {
+                                guard
+                                    .state_mut()
+                                    .extra
+                                    .insert("wallpaper_properties".to_string(), props);
+                            }
+                            let _ = guard.save_state();
+                        }
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(800),
+                            IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
+                        )
+                        .await;
+                    });
+                }
+            };
+            if debounce_ms == 0 {
+                dispatch();
+            } else {
+                let seq_check = Rc::clone(&seq_ref);
+                glib::timeout_add_local_once(Duration::from_millis(debounce_ms), move || {
+                    if seq_check.get() == seq {
+                        dispatch();
+                    }
+                });
+            }
+        })
+    };
+
+    // Wire Global Fit Mode pills
+    for (mode, btn) in global_mode_btns.borrow().iter() {
+        let target_mode = *mode;
+        let all_m = Rc::clone(&global_mode_btns);
+        let st_ref = Rc::clone(&wp_state);
+        let desc_lbl = mode_desc_lbl.clone();
+        let sync_fn = Rc::clone(&persist_display_and_sync);
+        btn.connect_clicked(move |_| {
+            for (m, b) in all_m.borrow().iter() {
+                set_pill_active(b, *m == target_mode);
+            }
+            st_ref.borrow_mut().display.mode = target_mode.as_str().to_string();
+            desc_lbl.set_text(fit_mode_tooltip(target_mode, loc));
+            sync_fn(0);
+        });
+    }
+
+    // Wire Per-Wallpaper Alignment Override chips in Inspector
+    for (mode_opt, btn) in item_fit_btns.borrow().iter() {
+        let target_opt = *mode_opt;
+        let sel_ref = Rc::clone(&selected_key);
+        let st_ref = Rc::clone(&wp_state);
+        let sync_fn = Rc::clone(&persist_display_and_sync);
+        btn.connect_clicked(move |_| {
+            let Some(key) = sel_ref.borrow().clone() else {
+                return;
+            };
+            st_ref
+                .borrow_mut()
+                .set_per_wallpaper_alignment(&key, target_opt);
+            sync_fn(0);
+        });
+    }
+
+    // Wire Horizontal / Vertical Alignment & Zoom sliders + Reset Center button
+    let suppress_slider_sync = Rc::new(Cell::new(false));
+    {
+        let st_ref = Rc::clone(&wp_state);
+        let lbl = ax_val_lbl.clone();
+        let sup = Rc::clone(&suppress_slider_sync);
+        let sync_fn = Rc::clone(&persist_display_and_sync);
+        ax_scale.connect_value_changed(move |sc| {
+            let pct = sc.value().round().clamp(-100.0, 100.0);
+            lbl.set_text(&format_signed_percent(pct as i32));
+            if sup.get() {
+                return;
+            }
+            st_ref.borrow_mut().display.align_x = pct / 100.0;
+            sync_fn(50);
+        });
+    }
+    {
+        let st_ref = Rc::clone(&wp_state);
+        let lbl = ay_val_lbl.clone();
+        let sup = Rc::clone(&suppress_slider_sync);
+        let sync_fn = Rc::clone(&persist_display_and_sync);
+        ay_scale.connect_value_changed(move |sc| {
+            let pct = sc.value().round().clamp(-100.0, 100.0);
+            lbl.set_text(&format_signed_percent(pct as i32));
+            if sup.get() {
+                return;
+            }
+            st_ref.borrow_mut().display.align_y = pct / 100.0;
+            sync_fn(50);
+        });
+    }
+    {
+        let st_ref = Rc::clone(&wp_state);
+        let lbl = zm_val_lbl.clone();
+        let sup = Rc::clone(&suppress_slider_sync);
+        let sync_fn = Rc::clone(&persist_display_and_sync);
+        zm_scale.connect_value_changed(move |sc| {
+            let pct = sc.value().round().clamp(50.0, 250.0);
+            lbl.set_text(&format!("{}%", pct as i32));
+            if sup.get() {
+                return;
+            }
+            st_ref.borrow_mut().display.zoom = pct / 100.0;
+            sync_fn(50);
+        });
+    }
+    {
+        let st_ref = Rc::clone(&wp_state);
+        let sync_fn = Rc::clone(&persist_display_and_sync);
+        blur_switch.connect_state_set(move |_, active| {
+            st_ref.borrow_mut().display.blur_backdrop = active;
+            sync_fn(0);
+            glib::Propagation::Proceed
+        });
+    }
+    {
+        let st_ref = Rc::clone(&wp_state);
+        let sup = Rc::clone(&suppress_slider_sync);
+        let ax_s = ax_scale;
+        let ay_s = ay_scale;
+        let zm_s = zm_scale;
+        let ax_l = ax_val_lbl;
+        let ay_l = ay_val_lbl;
+        let zm_l = zm_val_lbl;
+        let sync_fn = Rc::clone(&persist_display_and_sync);
+        reset_fit_btn.connect_clicked(move |_| {
+            sup.set(true);
+            ax_s.set_value(0.0);
+            ay_s.set_value(0.0);
+            zm_s.set_value(100.0);
+            ax_l.set_text("0%");
+            ay_l.set_text("0%");
+            zm_l.set_text("100%");
+            sup.set(false);
+            {
+                let mut g = st_ref.borrow_mut();
+                g.display.align_x = 0.0;
+                g.display.align_y = 0.0;
+                g.display.zoom = 1.0;
+            }
+            sync_fn(0);
+        });
+    }
+
     // Wire Playlist Timer, Shuffle, Auto-Pause Fullscreen, and Auto-Mute Audio
     let persist_playlist_and_engine: Rc<dyn Fn()> = {
         let rt = runtime.clone();
@@ -1233,7 +1645,7 @@ fn build_gallery_tile(
 
     let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     let pic = gtk4::Picture::builder()
-        .content_fit(gtk4::ContentFit::Cover)
+        .content_fit(gtk4::ContentFit::Contain)
         .can_shrink(true)
         .hexpand(true)
         .build();
@@ -1244,8 +1656,10 @@ fn build_gallery_tile(
     let title_txt = localize_wallpaper_title(item, idx, locale);
     let title_lbl = gtk4::Label::new(Some(&title_txt));
     title_lbl.add_css_class("nyx-caption");
+    title_lbl.add_css_class("nyx-user-content");
     title_lbl.set_halign(gtk4::Align::Start);
     title_lbl.set_hexpand(true);
+    title_lbl.set_tooltip_text(Some(&title_txt));
     configure_ellipsize(&title_lbl, 15);
 
     let tag_lbl = gtk4::Label::new(Some(wallpaper_kind_label(item.kind, locale)));
@@ -1263,6 +1677,121 @@ fn build_gallery_tile(
     }
 
     btn
+}
+
+fn fit_mode_label(mode: WallpaperFitMode, locale: UiLocale) -> &'static str {
+    match (mode, locale) {
+        (WallpaperFitMode::Auto, UiLocale::ZhCn) => "智能适配",
+        (WallpaperFitMode::Contain, UiLocale::ZhCn) => "完整显示",
+        (WallpaperFitMode::Cover, UiLocale::ZhCn) => "等比填充",
+        (WallpaperFitMode::Stretch, UiLocale::ZhCn) => "拉伸铺满",
+        (WallpaperFitMode::Center, UiLocale::ZhCn) => "原始居中",
+        (WallpaperFitMode::Auto, UiLocale::EnUs) => "Smart Auto",
+        (WallpaperFitMode::Contain, UiLocale::EnUs) => "Fit Complete",
+        (WallpaperFitMode::Cover, UiLocale::EnUs) => "Fill Crop",
+        (WallpaperFitMode::Stretch, UiLocale::EnUs) => "Stretch",
+        (WallpaperFitMode::Center, UiLocale::EnUs) => "Center",
+    }
+}
+
+fn fit_mode_tooltip(mode: WallpaperFitMode, locale: UiLocale) -> &'static str {
+    match (mode, locale) {
+        (WallpaperFitMode::Auto, UiLocale::ZhCn) => {
+            "比例接近当前屏幕时自动等比铺满；竖屏、方图或超宽比例差异较大时自动完整显示，避免裁切主体。"
+        }
+        (WallpaperFitMode::Contain, UiLocale::ZhCn) => {
+            "始终完整显示整张壁纸，绝不裁切任何画面边缘。"
+        }
+        (WallpaperFitMode::Cover, UiLocale::ZhCn) => {
+            "按比例放大铺满整块屏幕无黑边，可配合水平/垂直位置滑块保留人物或主体焦点。"
+        }
+        (WallpaperFitMode::Stretch, UiLocale::ZhCn) => {
+            "强制拉伸至显示器分辨率，铺满全屏但可能改变画面比例。"
+        }
+        (WallpaperFitMode::Center, UiLocale::ZhCn) => {
+            "保持原始像素比例居中显示，超出屏幕分辨率时自动等比缩小。"
+        }
+        (WallpaperFitMode::Auto, UiLocale::EnUs) => {
+            "Uses proportional Fill when aspect ratio matches the display, and Fit Complete for portrait/square/ultrawide assets to prevent cropping."
+        }
+        (WallpaperFitMode::Contain, UiLocale::EnUs) => {
+            "Always displays 100% of the wallpaper with zero edge cropping."
+        }
+        (WallpaperFitMode::Cover, UiLocale::EnUs) => {
+            "Fills the entire display edge-to-edge; combine with alignment sliders to keep faces centered."
+        }
+        (WallpaperFitMode::Stretch, UiLocale::EnUs) => {
+            "Stretches wallpaper to exact display bounds without preserving aspect ratio."
+        }
+        (WallpaperFitMode::Center, UiLocale::EnUs) => {
+            "Centers at native pixel size and proportionally downscales oversized media."
+        }
+    }
+}
+
+fn format_signed_percent(pct: i32) -> String {
+    if pct > 0 {
+        format!("+{pct}%")
+    } else {
+        format!("{pct}%")
+    }
+}
+
+fn build_fit_slider_card(
+    title: &str,
+    min: f64,
+    max: f64,
+    step: f64,
+    initial: f64,
+    initial_badge: String,
+) -> (gtk4::Box, gtk4::Scale, gtk4::Label) {
+    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    card.add_css_class("nyx-subcard");
+    card.set_hexpand(true);
+
+    let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let lbl = gtk4::Label::new(Some(title));
+    lbl.add_css_class("nyx-caption");
+    lbl.set_halign(gtk4::Align::Start);
+    lbl.set_hexpand(true);
+    let val = gtk4::Label::new(Some(&initial_badge));
+    val.add_css_class("nyx-badge");
+    val.add_css_class("nyx-tabular");
+    top.append(&lbl);
+    top.append(&val);
+
+    let scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, min, max, step);
+    scale.set_draw_value(false);
+    scale.set_value(initial.clamp(min, max));
+    scale.set_hexpand(true);
+    set_pointer(&scale);
+
+    card.append(&top);
+    card.append(&scale);
+    (card, scale, val)
+}
+
+fn resolve_primary_output_info(outputs: &[NiriOutput]) -> Option<(&str, u32, u32, f64)> {
+    let out = outputs.first()?;
+    let scale = out.logical.as_ref().map_or(1.0, |l| l.scale);
+    let rotated = out.logical.as_ref().is_some_and(|l| {
+        let t = l.transform.to_ascii_lowercase();
+        t.contains("90") || t.contains("270")
+    });
+    if let Some(idx) = out.current_mode
+        && let Some(m) = out.modes.get(idx)
+        && m.width > 0
+        && m.height > 0
+    {
+        let (w, h) = (u32::from(m.width), u32::from(m.height));
+        return Some((out.name.as_str(), if rotated { h } else { w }, if rotated { w } else { h }, scale));
+    }
+    let log = out.logical.as_ref()?;
+    if log.width > 0 && log.height > 0 {
+        Some((out.name.as_str(), log.width, log.height, scale))
+    } else {
+        None
+    }
 }
 
 fn load_picture_async(runtime: &StudioRuntime, pic: &gtk4::Picture, path: PathBuf) {

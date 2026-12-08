@@ -19,8 +19,8 @@ use selandia_sys::{
     AudioSnapshot, BluetoothSnapshot, DesktopAppEntry, GpuLaunchMode, MprisTrackInfo,
     NetworkStatus, NiriLiveState, NotificationRuleEngine, OcrOutcome, PolkitAuthPrompt,
     ScreenRecordingResult, SniItemSnapshot, SniScrollOrientation, StateStore,
-    SystemTelemetrySnapshot, TrayMenuNode, UserDesktopState, WifiAccessPoint,
-    load_and_migrate_ai_workspace, state_root_dir,
+    SystemTelemetrySnapshot, TrayMenuNode, UserDesktopState, WallpaperDisplayPrefs,
+    WallpaperStateFile, WifiAccessPoint, load_and_migrate_ai_workspace, state_root_dir,
 };
 
 use crate::notifications_dbus::{IncomingDbusNotification, NotificationCloseReason};
@@ -365,6 +365,8 @@ pub enum UiEvent {
         external_active: bool,
         fallback_notice: Option<(String, String)>,
     },
+    WallpaperReloadDisplay,
+    WallpaperDisplayUpdated(WallpaperDisplayPrefs),
 }
 
 /// Commands dispatched from the GTK4 main loop to the background Tokio `BackendWorker`.
@@ -433,6 +435,7 @@ pub enum BackendCommand {
 
     WallpaperCycleNext,
     WallpaperApplyPath(String),
+    WallpaperReloadDisplay,
     ToggleScreenRecord,
     RunScreenOcr {
         preferred_lang: Option<String>,
@@ -806,6 +809,7 @@ pub struct ShellModel {
     pub night_light_kelvin: u32,
     pub wallpaper_catalog: Vec<PathBuf>,
     pub wallpaper_idx: usize,
+    pub wallpaper_display: WallpaperDisplayPrefs,
     pub desktop_apps: Vec<DesktopAppEntry>,
     pub niri: NiriLiveState,
     pub audio: AudioSnapshot,
@@ -855,6 +859,14 @@ impl ShellModel {
             (ai_cfg, rules)
         };
 
+        let wallpaper_display = if ephemeral {
+            WallpaperDisplayPrefs::default()
+        } else {
+            let wp_state = WallpaperStateFile::load_default();
+            let sel_key = wp_state.selection.as_ref().map(|s| s.path.as_str());
+            wp_state.effective_display_for(sel_key)
+        };
+
         let snapshot = ShellStateSnapshot {
             daemon_pid: std::process::id(),
             uptime_ms: 0,
@@ -893,6 +905,7 @@ impl ShellModel {
             snapshot,
             wallpaper_catalog,
             wallpaper_idx,
+            wallpaper_display,
             desktop_apps: Vec::new(),
             niri: NiriLiveState::default(),
             audio: AudioSnapshot::default(),
