@@ -25,7 +25,7 @@ window-rule {
     shadow { on; softness 26; spread 1; offset x=0 y=10; color "#0000006b"; }
 }
 layer-rule {
-    match namespace="^selandia-(deck|omniray|notifications|toast|osd|power|polkit)$"
+    match namespace="^selandia-(deck|omniray|ai|notifications|toast|osd|power|polkit)$"
     geometry-corner-radius 8
     shadow { on; softness 26; spread 1; offset x=0 y=10; color "#0000006b"; }
     background-effect {
@@ -41,6 +41,6 @@ layer-rule {
     background-effect { blur true; xray true; noise 0; }
 }
 layer-rule {
-    match namespace="^selandia-(osd|toast|notifications|omniray|polkit)$"
+    match namespace="^selandia-(osd|toast|notifications|omniray|ai|polkit)$"
     block-out-from "screencast"
 }

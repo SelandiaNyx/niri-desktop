@@ -439,6 +439,9 @@ async fn run_backend_worker(
     }
 
     // 12. Native Wallpaper Engine (`431960` / `mpvpaper` / static crossfade + smart pause & mute + playlist)
+    if !ephemeral {
+        WallpaperBackendController::reap_stale_managed_renderer();
+    }
     let mut wp_controller = if ephemeral {
         WallpaperBackendController::new(PathBuf::from("/dev/null"), WallpaperStateFile::default())
     } else {
@@ -476,36 +479,92 @@ async fn run_backend_worker(
     let mut playlist_ticker = tokio::time::interval(Duration::from_secs(30));
     playlist_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut wp_health_ticker = tokio::time::interval(Duration::from_millis(1500));
+    wp_health_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut wp_boot_retry_left: u8 = if ephemeral { 0 } else { 2 };
+
     loop {
         tokio::select! {
             Ok(()) = &mut wp_boot_rx, if !wp_boot_done => {
                 wp_boot_done = true;
                 if let Some(sel) = wp_controller.state().selection.clone()
-                    && sel.mode == "live"
                     && !sel.path.is_empty()
                 {
                     let lib = wp_library.read().await;
                     if let Some(item) = resolve_wallpaper_item_for_path(&sel.path, &lib, wp_controller.state()) {
                         let primary_out = primary_output_name(&latest_niri_state, &niri_outputs);
-                        if let Ok(act) = wp_controller.apply_wallpaper(
-                            &item,
-                            primary_out.as_deref(),
-                            lib.assets_dir.as_deref(),
-                        ).await {
-                            dispatch_wallpaper_render_action(act, &ui_tx);
-                            let _ = wp_controller.sync_smart_pause(
-                                last_occluded,
-                                current_perf_mode,
-                                gaming_pause_wallpaper,
-                            ).await;
-                            let _ = wp_controller.sync_smart_mute(
-                                &audio,
-                                &latest_audio_snap,
-                                current_perf_mode,
-                                gaming_mute_wallpaper,
-                            ).await;
+                        if sel.mode == "live" || item.kind != selandia_sys::WallpaperKind::Image {
+                            if let Ok(act) = wp_controller.apply_wallpaper(
+                                &item,
+                                primary_out.as_deref(),
+                                lib.assets_dir.as_deref(),
+                            ).await {
+                                wp_boot_retry_left = 0;
+                                dispatch_wallpaper_render_action(act, &ui_tx);
+                                let _ = wp_controller.sync_smart_mute(
+                                    &audio,
+                                    &latest_audio_snap,
+                                    current_perf_mode,
+                                    gaming_mute_wallpaper,
+                                ).await;
+                            }
+                        } else {
+                            wp_boot_retry_left = 0;
+                            let _ = ui_tx.send(UiEvent::WallpaperBackdropUpdated {
+                                image_path: Some(item.media_path.clone()),
+                                external_active: false,
+                                fallback_notice: None,
+                            });
                         }
                     }
+                } else {
+                    wp_boot_retry_left = 0;
+                }
+            }
+            _ = wp_health_ticker.tick(), if !ephemeral => {
+                // Retry late-mounted volumes (e.g. `/mnt/games`) right after reboot if live selection failed initial scan.
+                if wp_boot_done && wp_boot_retry_left > 0 && !wp_controller.has_external_renderer() {
+                    wp_boot_retry_left = wp_boot_retry_left.saturating_sub(1);
+                    if let Some(sel) = wp_controller.state().selection.clone()
+                        && sel.mode == "live"
+                        && !sel.path.is_empty()
+                    {
+                        let retry_state = wp_controller.state().clone();
+                        if let Ok(scanned) = tokio::task::spawn_blocking(move || {
+                            scan_wallpaper_library(&retry_state, &[])
+                        })
+                        .await
+                        {
+                            *wp_library.write().await = scanned;
+                        }
+                        let lib = wp_library.read().await;
+                        if let Some(item) = resolve_wallpaper_item_for_path(&sel.path, &lib, wp_controller.state()) {
+                            let primary_out = primary_output_name(&latest_niri_state, &niri_outputs);
+                            if let Ok(act) = wp_controller
+                                .apply_wallpaper(&item, primary_out.as_deref(), lib.assets_dir.as_deref())
+                                .await
+                            {
+                                wp_boot_retry_left = 0;
+                                dispatch_wallpaper_render_action(act, &ui_tx);
+                            }
+                        }
+                    } else {
+                        wp_boot_retry_left = 0;
+                    }
+                }
+
+                // If mpvpaper/linux-wallpaperengine exited unexpectedly, reveal static fallback immediately.
+                if let Some(fallback) = wp_controller.poll_external_renderer_exited() {
+                    let _ = ui_tx.send(UiEvent::WallpaperBackdropUpdated {
+                        image_path: fallback,
+                        external_active: false,
+                        fallback_notice: None,
+                    });
+                } else if wp_controller.has_external_renderer() {
+                    // Apply deferred occlusion pause once the 1.2s first-frame grace window finishes.
+                    let _ = wp_controller
+                        .sync_smart_pause(last_occluded, current_perf_mode, gaming_pause_wallpaper)
+                        .await;
                 }
             }
             _ = record_ticker.tick() => {
@@ -1313,6 +1372,8 @@ fn sync_wp_controller_prefs_from_disk(ctrl: &mut WallpaperBackendController) {
     let disk_path = WallpaperStateFile::default_path();
     if let Ok(fresh) = WallpaperStateFile::load_from(&disk_path) {
         let st = ctrl.state_mut();
+        st.roots = fresh.roots;
+        st.display = fresh.display;
         st.engine = fresh.engine;
         st.audio = fresh.audio;
         st.playlist = fresh.playlist;
@@ -1403,6 +1464,7 @@ fn dispatch_wallpaper_render_action(
         WallpaperRenderAction::NativeGtkCrossfade { image_path } => {
             let _ = ui_tx.send(UiEvent::WallpaperBackdropUpdated {
                 image_path: Some(image_path),
+                external_active: false,
                 fallback_notice: None,
             });
         }
@@ -1414,6 +1476,7 @@ fn dispatch_wallpaper_render_action(
         } => {
             let _ = ui_tx.send(UiEvent::WallpaperBackdropUpdated {
                 image_path: backdrop_fallback,
+                external_active: true,
                 fallback_notice: None,
             });
         }
@@ -1425,6 +1488,7 @@ fn dispatch_wallpaper_render_action(
         } => {
             let _ = ui_tx.send(UiEvent::WallpaperBackdropUpdated {
                 image_path: preview_path,
+                external_active: false,
                 fallback_notice: Some((status_zh, status_en)),
             });
         }

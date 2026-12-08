@@ -1,13 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
 use selandia_ipc::{DockEdge, PerfMode};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::process::Command;
 
 use crate::db::{AppFrecency, NewNotification, StateStore, StoreError, state_root_dir};
 
@@ -569,8 +569,16 @@ pub fn launch_desktop_app(
         });
     }
 
-    let child = cmd.spawn()?;
-    let pid = child.id().unwrap_or(0);
+    // Spawn with `std::process::Command` so callers on the GTK4 main loop (outside any Tokio
+    // reactor) never panic in `tokio::process`'s `pidfd_reaper` on `Child` drop.
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let _ = std::thread::Builder::new()
+        .name(format!("reap-{pid}"))
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let _ = child.wait();
+        });
     Ok(pid)
 }
 
@@ -1730,5 +1738,22 @@ Exec=alacritty msg create-window
             let stored = store.list_notifications(500, false).unwrap();
             assert_eq!(stored.len(), first_import);
         }
+    }
+
+    #[test]
+    fn launch_desktop_app_succeeds_outside_tokio_runtime() {
+        let sample = "[Desktop Entry]\nType=Application\nName=True\nExec=/usr/bin/true\nTerminal=false\n";
+        let entry = parse_desktop_entry_str(
+            "test-true.desktop",
+            Path::new("/usr/share/applications/test-true.desktop"),
+            sample,
+        )
+        .expect("parse synthetic .desktop");
+        // Run on a plain OS thread with NO Tokio runtime (mirrors GTK4 main loop)
+        let pid = std::thread::spawn(move || launch_desktop_app(&entry, GpuLaunchMode::Auto))
+            .join()
+            .expect("must not panic without a Tokio reactor")
+            .expect("spawning /usr/bin/true should succeed");
+        assert!(pid > 0);
     }
 }

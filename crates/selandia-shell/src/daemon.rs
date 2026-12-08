@@ -1809,8 +1809,20 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
         UiEvent::SetWallpaper(path) => {
             let mut guard = rc_coord.borrow_mut();
             guard.model.snapshot.wallpaper_path = Some(path.clone());
-            if Path::new(&path).is_file() {
+            let p = Path::new(&path);
+            let is_raster = p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .is_some_and(|e| {
+                        matches!(
+                            e.as_str(),
+                            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "svg" | "gif"
+                        )
+                    });
+            if is_raster {
                 let theme_clone = guard.model.theme.clone();
+                guard.wallpaper.window.set_visible(true);
                 guard
                     .wallpaper
                     .apply_wallpaper(Some(&path), &theme_clone, true);
@@ -1821,24 +1833,62 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
         }
         UiEvent::WallpaperBackdropUpdated {
             image_path,
+            external_active,
             fallback_notice,
         } => {
-            let mut guard = rc_coord.borrow_mut();
-            if let Some(ref p) = image_path {
-                let p_str = p.display().to_string();
-                guard.model.snapshot.wallpaper_path = Some(p_str.clone());
-                let theme_clone = guard.model.theme.clone();
-                guard
-                    .wallpaper
-                    .apply_wallpaper(Some(&p_str), &theme_clone, true);
-            }
-            if let Some((zh, en)) = fallback_notice {
-                let loc = guard.model.locale();
-                let msg = if loc.is_zh() { zh } else { en };
-                guard.osd.show_payload(&OsdPayload::Custom {
-                    icon: "preferences-desktop-wallpaper-symbolic".to_string(),
-                    label: msg,
-                    progress: None,
+            let hide_seq = {
+                let mut guard = rc_coord.borrow_mut();
+                if let Some(ref p) = image_path {
+                    let p_str = p.display().to_string();
+                    guard.model.snapshot.wallpaper_path = Some(p_str.clone());
+                    let theme_clone = guard.model.theme.clone();
+                    guard
+                        .wallpaper
+                        .apply_wallpaper(Some(&p_str), &theme_clone, !external_active);
+                }
+                if let Some((zh, en)) = fallback_notice {
+                    let loc = guard.model.locale();
+                    let msg = if loc.is_zh() { zh } else { en };
+                    guard.osd.show_payload(&OsdPayload::Custom {
+                        icon: "preferences-desktop-wallpaper-symbolic".to_string(),
+                        label: msg,
+                        progress: None,
+                    });
+                }
+                let seq = guard
+                    .surface_unmap_seq
+                    .get("selandia-wallpaper")
+                    .copied()
+                    .unwrap_or(0)
+                    .wrapping_add(1);
+                guard.surface_unmap_seq.insert("selandia-wallpaper", seq);
+                if external_active {
+                    // Keep the static fallback visible briefly while mpvpaper/linux-wallpaperengine
+                    // initializes and maps its own Layer::Background surface, then unmap ours so it
+                    // never occludes or z-fights live video/scene playback.
+                    Some((seq, guard.wallpaper.window.clone()))
+                } else {
+                    if !guard.wallpaper.window.is_visible() {
+                        guard.wallpaper.window.set_visible(true);
+                    }
+                    None
+                }
+            };
+            if let Some((seq, win)) = hide_seq {
+                let weak = Rc::downgrade(rc_coord);
+                glib::timeout_add_local_once(Duration::from_millis(650), move || {
+                    let Some(strong) = weak.upgrade() else {
+                        return;
+                    };
+                    let still_latest = strong
+                        .borrow()
+                        .surface_unmap_seq
+                        .get("selandia-wallpaper")
+                        .copied()
+                        == Some(seq);
+                    if still_latest && win.is_visible() {
+                        win.set_visible(false);
+                    }
                 });
             }
         }
@@ -3525,7 +3575,16 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
                 glib::MainContext::default().spawn_local(async move {
                     let mut batch = 0u8;
                     while let Some(ev) = rx_ui.recv().await {
-                        handle_ui_event(&coord_ui, ev);
+                        if let Err(payload) = std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(|| handle_ui_event(&coord_ui, ev)),
+                        ) {
+                            let msg = payload
+                                .downcast_ref::<&str>()
+                                .copied()
+                                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                                .unwrap_or("unknown panic");
+                            tracing::error!(panic = msg, "recovered from panic inside GTK UI event handler");
+                        }
                         batch = batch.saturating_add(1);
                         if batch >= 4 {
                             batch = 0;
@@ -3541,7 +3600,27 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
                     prewarm_overlay_surfaces_async(&coord_ipc).await;
                     let mut batch = 0u8;
                     while let Some(call) = rx_ipc.recv().await {
-                        let resp = handle_ipc_request(&coord_ipc, call.request);
+                        let resp = match std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(|| {
+                                handle_ipc_request(&coord_ipc, call.request)
+                            }),
+                        ) {
+                            Ok(r) => r,
+                            Err(payload) => {
+                                let msg = payload
+                                    .downcast_ref::<&str>()
+                                    .copied()
+                                    .or_else(|| {
+                                        payload.downcast_ref::<String>().map(String::as_str)
+                                    })
+                                    .unwrap_or("internal handler panic");
+                                tracing::error!(panic = msg, "recovered from panic inside IPC handler");
+                                DaemonResponse::Error {
+                                    code: ErrorCode::InternalError,
+                                    message: msg.to_string(),
+                                }
+                            }
+                        };
                         let _ = call.reply_tx.send(resp);
                         batch = batch.saturating_add(1);
                         if batch >= 8 {

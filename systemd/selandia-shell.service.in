@@ -2,7 +2,8 @@
 Description=Selandia Nyx Spatial Shell Daemon (GTK4 + Layer-Shell + Wayland Protocols)
 Requisite=graphical-session.target
 PartOf=selandia-niri.target graphical-session.target
-After=niri.service graphical-session.target
+Wants=wireplumber.service pipewire-pulse.service
+After=niri.service graphical-session.target wireplumber.service pipewire-pulse.service
 ConditionEnvironment=WAYLAND_DISPLAY
 StartLimitIntervalSec=30
 StartLimitBurst=5

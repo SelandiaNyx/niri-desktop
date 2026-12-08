@@ -362,6 +362,7 @@ pub enum UiEvent {
     OcrCaptureFinished(Result<OcrOutcome, String>),
     WallpaperBackdropUpdated {
         image_path: Option<PathBuf>,
+        external_active: bool,
         fallback_notice: Option<(String, String)>,
     },
 }

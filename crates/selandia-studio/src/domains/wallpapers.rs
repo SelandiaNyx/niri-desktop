@@ -12,10 +12,11 @@ use std::sync::Arc;
 
 use gtk4::prelude::*;
 use selandia_design::tr;
-use selandia_ipc::{DaemonRequest, UiLocale};
+use selandia_ipc::{DaemonRequest, DaemonResponse, IpcClient, UiLocale};
 use selandia_sys::{
     PlaylistInterval, PlaylistOrder, WallpaperItem, WallpaperKind, WallpaperLibraryFilter,
-    WallpaperRenderAction, WallpaperStateFile, filter_wallpaper_items,
+    WallpaperSource, WallpaperStateFile, describe_standalone_media_file, filter_wallpaper_items,
+    scan_wallpaper_library,
 };
 
 use crate::domains::{
@@ -32,6 +33,8 @@ use crate::runtime::{StudioInitialData, StudioRuntime};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FilterChip {
     All,
+    LocalOnly,
+    WorkshopOnly,
     StaticImage,
     Video,
     Scene,
@@ -39,8 +42,10 @@ enum FilterChip {
 }
 
 impl FilterChip {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::All,
+        Self::LocalOnly,
+        Self::WorkshopOnly,
         Self::StaticImage,
         Self::Video,
         Self::Scene,
@@ -50,15 +55,19 @@ impl FilterChip {
     fn label(self, locale: UiLocale) -> &'static str {
         match (self, locale) {
             (Self::All, UiLocale::ZhCn) => "全部",
+            (Self::LocalOnly, UiLocale::ZhCn) => "本地壁纸",
+            (Self::WorkshopOnly, UiLocale::ZhCn) => "创意工坊",
             (Self::StaticImage, UiLocale::ZhCn) => "静态图片",
             (Self::Video, UiLocale::ZhCn) => "视频壁纸",
             (Self::Scene, UiLocale::ZhCn) => "动态场景",
             (Self::FavoritesOnly, UiLocale::ZhCn) => "仅看收藏",
             (Self::All, UiLocale::EnUs) => "All",
-            (Self::StaticImage, UiLocale::EnUs) => "Static Images",
-            (Self::Video, UiLocale::EnUs) => "Video Wallpapers",
-            (Self::Scene, UiLocale::EnUs) => "Dynamic Scenes",
-            (Self::FavoritesOnly, UiLocale::EnUs) => "Favorites Only",
+            (Self::LocalOnly, UiLocale::EnUs) => "Local",
+            (Self::WorkshopOnly, UiLocale::EnUs) => "Workshop",
+            (Self::StaticImage, UiLocale::EnUs) => "Static",
+            (Self::Video, UiLocale::EnUs) => "Video",
+            (Self::Scene, UiLocale::EnUs) => "Scene",
+            (Self::FavoritesOnly, UiLocale::EnUs) => "Favorites",
         }
     }
 }
@@ -93,7 +102,6 @@ pub fn build_wallpapers_domain(
         Rc::new(RefCell::new(initial.wallpaper_library.items.clone()));
     let wp_state: Rc<RefCell<WallpaperStateFile>> =
         Rc::new(RefCell::new(initial.wallpaper_state.clone()));
-    let assets_dir: Option<PathBuf> = initial.wallpaper_library.assets_dir.clone();
     let active_chip = Rc::new(Cell::new(FilterChip::All));
     let selected_key: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(
         initial
@@ -146,7 +154,43 @@ pub fn build_wallpapers_domain(
     set_pointer(&cycle_btn);
     gal_actions.append(&cycle_btn);
 
-    // Filter chips + Search Entry
+    // Local wallpaper toolbar (Choose Local File / Add Local Folder / Rescan / Search)
+    let local_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    local_bar.set_hexpand(true);
+
+    let pick_file_btn = gtk4::Button::with_label(tr(loc, "选择本地文件", "Choose File"));
+    pick_file_btn.add_css_class("nyx-pill-btn");
+    pick_file_btn.add_css_class("active");
+    set_pointer(&pick_file_btn);
+    local_bar.append(&pick_file_btn);
+
+    let add_folder_btn = gtk4::Button::with_label(tr(loc, "添加本地目录", "Add Folder"));
+    add_folder_btn.add_css_class("nyx-pill-btn");
+    set_pointer(&add_folder_btn);
+    local_bar.append(&add_folder_btn);
+
+    let rescan_btn = gtk4::Button::with_label(tr(loc, "重新扫描", "Rescan"));
+    rescan_btn.add_css_class("nyx-pill-btn");
+    set_pointer(&rescan_btn);
+    local_bar.append(&rescan_btn);
+
+    let search_entry = gtk4::SearchEntry::builder()
+        .placeholder_text(tr(
+            loc,
+            "搜索壁纸标题、标签或工坊编号…",
+            "Search wallpaper title, tag, or Workshop ID...",
+        ))
+        .hexpand(true)
+        .build();
+    local_bar.append(&search_entry);
+    gal_body.append(&local_bar);
+
+    // Custom local roots strip (removable chips for folders/files saved in wallpaper.json)
+    let roots_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    roots_row.set_hexpand(true);
+    gal_body.append(&roots_row);
+
+    // Source & media-type filter chips
     let filter_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     filter_row.set_hexpand(true);
 
@@ -157,16 +201,6 @@ pub fn build_wallpapers_domain(
         filter_row.append(&btn);
         chip_buttons.borrow_mut().push((chip, btn));
     }
-
-    let search_entry = gtk4::SearchEntry::builder()
-        .placeholder_text(tr(
-            loc,
-            "搜索壁纸标题、标签或工坊编号…",
-            "Search wallpaper title, tag, or Workshop ID...",
-        ))
-        .hexpand(true)
-        .build();
-    filter_row.append(&search_entry);
     gal_body.append(&filter_row);
 
     // Split Gallery (left) + Inspector Pane (right)
@@ -506,10 +540,18 @@ pub fn build_wallpapers_domain(
             let chip = chip_ref.get();
             let filter = WallpaperLibraryFilter {
                 kind: match chip {
-                    FilterChip::All | FilterChip::FavoritesOnly => None,
+                    FilterChip::All
+                    | FilterChip::LocalOnly
+                    | FilterChip::WorkshopOnly
+                    | FilterChip::FavoritesOnly => None,
                     FilterChip::StaticImage => Some(WallpaperKind::Image),
                     FilterChip::Video => Some(WallpaperKind::Video),
                     FilterChip::Scene => Some(WallpaperKind::Scene),
+                },
+                source: match chip {
+                    FilterChip::LocalOnly => Some(WallpaperSource::Local),
+                    FilterChip::WorkshopOnly => Some(WallpaperSource::SteamWorkshop),
+                    _ => None,
                 },
                 aspect: None,
                 favorites_only: chip == FilterChip::FavoritesOnly,
@@ -518,18 +560,45 @@ pub fn build_wallpapers_domain(
 
             let items_guard = lib_ref.borrow();
             let st_guard = st_ref.borrow();
-            let filtered = filter_wallpaper_items(&items_guard, &filter, &st_guard.rating_filter);
+            let local_total = items_guard
+                .iter()
+                .filter(|i| i.source == WallpaperSource::Local)
+                .count();
+            let mut filtered =
+                filter_wallpaper_items(&items_guard, &filter, &st_guard.rating_filter);
+            if chip == FilterChip::All {
+                // Keep favorited items first, then surface user local wallpapers before long Workshop lists
+                filtered.sort_by(|a, b| {
+                    b.favorite
+                        .cmp(&a.favorite)
+                        .then_with(|| {
+                            (b.source == WallpaperSource::Local)
+                                .cmp(&(a.source == WallpaperSource::Local))
+                        })
+                        .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                });
+            }
 
             hero_b.set_text(&match loc {
-                UiLocale::ZhCn => format!("显示 {} / {} 项", filtered.len(), items_guard.len()),
-                UiLocale::EnUs => format!("{} / {} Items", filtered.len(), items_guard.len()),
+                UiLocale::ZhCn => format!(
+                    "显示 {} / {} 项（本地 {}）",
+                    filtered.len(),
+                    items_guard.len(),
+                    local_total
+                ),
+                UiLocale::EnUs => format!(
+                    "{} / {} Items ({} Local)",
+                    filtered.len(),
+                    items_guard.len(),
+                    local_total
+                ),
             });
 
             let cur_sel = sel_ref.borrow().clone();
             let tile_btns: Rc<RefCell<Vec<(String, gtk4::Button)>>> =
                 Rc::new(RefCell::new(Vec::new()));
 
-            for (idx, item) in filtered.into_iter().take(24).enumerate() {
+            for (idx, item) in filtered.into_iter().take(48).enumerate() {
                 let is_sel = cur_sel
                     .as_deref()
                     .is_some_and(|k| k == item.canonical_key || k == item.media_path.to_string_lossy())
@@ -563,6 +632,314 @@ pub fn build_wallpapers_domain(
     };
 
     rebuild_gallery();
+
+    // Shared async library rescan helper (used by Add Folder / Remove Folder / Rescan)
+    let trigger_rescan: Rc<dyn Fn(Option<String>)> = {
+        let rt = runtime.clone();
+        let lib_ref = Rc::clone(&library_items);
+        let st_ref = Rc::clone(&wp_state);
+        let sel_ref = Rc::clone(&selected_key);
+        let reb = Rc::clone(&rebuild_gallery);
+        let status_lbl = insp_status.clone();
+        Rc::new(move |select_after: Option<String>| {
+            let snap = st_ref.borrow().clone();
+            let lib_c = Rc::clone(&lib_ref);
+            let sel_c = Rc::clone(&sel_ref);
+            let reb_c = Rc::clone(&reb);
+            let status_c = status_lbl.clone();
+            status_lbl.set_text(tr(loc, "正在扫描壁纸目录…", "Scanning wallpaper library..."));
+            rt.spawn_on_main(
+                async move {
+                    tokio::task::spawn_blocking(move || scan_wallpaper_library(&snap, &[]))
+                        .await
+                        .ok()
+                },
+                move |res| {
+                    if let Some(scanned) = res {
+                        let local_n = scanned
+                            .items
+                            .iter()
+                            .filter(|i| i.source == WallpaperSource::Local)
+                            .count();
+                        let total_n = scanned.items.len();
+                        *lib_c.borrow_mut() = scanned.items;
+                        if let Some(k) = select_after {
+                            *sel_c.borrow_mut() = Some(k);
+                        }
+                        reb_c();
+                        status_c.set_text(&match loc {
+                            UiLocale::ZhCn => {
+                                format!("扫描完成：共 {total_n} 项（本地 {local_n} 项）。")
+                            }
+                            UiLocale::EnUs => {
+                                format!("Scan complete: {total_n} items ({local_n} local).")
+                            }
+                        });
+                    }
+                },
+            );
+        })
+    };
+
+    // Custom local folder chips builder
+    type CallbackSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+    let rebuild_roots_row: CallbackSlot = Rc::new(RefCell::new(None));
+    {
+        let rt = runtime.clone();
+        let st_ref = Rc::clone(&wp_state);
+        let row_w = roots_row.clone();
+        let rescan_fn = Rc::clone(&trigger_rescan);
+        let self_slot = Rc::clone(&rebuild_roots_row);
+        let cb: Rc<dyn Fn()> = Rc::new(move || {
+            while let Some(child) = row_w.first_child() {
+                row_w.remove(&child);
+            }
+            let roots_list = st_ref.borrow().roots.clone();
+            if roots_list.is_empty() {
+                let hint = gtk4::Label::new(Some(tr(
+                    loc,
+                    "默认已扫描系统图片目录与内置壁纸，可随时选择本地图片/视频或添加目录。",
+                    "Pictures and built-in backdrops are scanned automatically; pick any local file or add folders.",
+                )));
+                hint.add_css_class("nyx-caption");
+                hint.set_halign(gtk4::Align::Start);
+                configure_ellipsize(&hint, 88);
+                row_w.append(&hint);
+                return;
+            }
+            let lbl = gtk4::Label::new(Some(tr(loc, "自定义目录：", "Custom folders:")));
+            lbl.add_css_class("nyx-caption");
+            row_w.append(&lbl);
+            for root_str in roots_list.into_iter().take(6) {
+                let short = PathBuf::from(&root_str)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| format!("{n} ×"))
+                    .unwrap_or_else(|| format!("{root_str} ×"));
+                let rm_btn = gtk4::Button::with_label(&short);
+                rm_btn.add_css_class("nyx-badge");
+                rm_btn.set_tooltip_text(Some(&root_str));
+                set_pointer(&rm_btn);
+                let rt_c = rt.clone();
+                let st_c = Rc::clone(&st_ref);
+                let target = root_str.clone();
+                let rescan_c = Rc::clone(&rescan_fn);
+                let slot_c = Rc::clone(&self_slot);
+                rm_btn.connect_clicked(move |_| {
+                    if st_c.borrow_mut().remove_root_path(&target) && !rt_c.read_only_mode {
+                        let new_roots = st_c.borrow().roots.clone();
+                        let ctrl = Arc::clone(&rt_c.wallpaper_ctrl);
+                        rt_c.tokio_rt.spawn(async move {
+                            let mut g = ctrl.lock().await;
+                            g.state_mut().roots = new_roots;
+                            let _ = g.save_state();
+                        });
+                    }
+                    if let Some(f) = slot_c.borrow().as_ref() {
+                        f();
+                    }
+                    rescan_c(None);
+                });
+                row_w.append(&rm_btn);
+            }
+        });
+        cb();
+        *rebuild_roots_row.borrow_mut() = Some(cb);
+    }
+
+    // Wire `Choose Local File` (`gtk4::FileDialog` supporting images + videos)
+    {
+        let rt = runtime.clone();
+        let lib_ref = Rc::clone(&library_items);
+        let st_ref = Rc::clone(&wp_state);
+        let sel_ref = Rc::clone(&selected_key);
+        let chip_ref = Rc::clone(&active_chip);
+        let all_c = Rc::clone(&chip_buttons);
+        let reb = Rc::clone(&rebuild_gallery);
+        let roots_cb_slot = Rc::clone(&rebuild_roots_row);
+        let status_lbl = insp_status.clone();
+
+        pick_file_btn.connect_clicked(move |btn| {
+            let filter = gtk4::FileFilter::new();
+            filter.set_name(Some(tr(
+                loc,
+                "图片与视频壁纸",
+                "Image & Video Wallpapers",
+            )));
+            for pat in [
+                "*.png", "*.PNG", "*.jpg", "*.JPG", "*.jpeg", "*.JPEG", "*.webp", "*.WEBP",
+                "*.bmp", "*.BMP", "*.svg", "*.SVG", "*.gif", "*.GIF", "*.mp4", "*.MP4",
+                "*.webm", "*.WEBM", "*.mkv", "*.MKV", "*.mov", "*.MOV", "*.m4v", "*.avi",
+            ] {
+                filter.add_pattern(pat);
+            }
+            let filters = gio::ListStore::new::<gtk4::FileFilter>();
+            filters.append(&filter);
+
+            let dialog = gtk4::FileDialog::builder()
+                .title(tr(loc, "选择本地壁纸文件", "Choose Local Wallpaper"))
+                .modal(true)
+                .filters(&filters)
+                .default_filter(&filter)
+                .build();
+            let parent_win = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
+
+            let rt_c = rt.clone();
+            let lib_c = Rc::clone(&lib_ref);
+            let st_c = Rc::clone(&st_ref);
+            let sel_c = Rc::clone(&sel_ref);
+            let chip_c = Rc::clone(&chip_ref);
+            let all_chips = Rc::clone(&all_c);
+            let reb_c = Rc::clone(&reb);
+            let roots_slot = Rc::clone(&roots_cb_slot);
+            let status_c = status_lbl.clone();
+
+            dialog.open(parent_win.as_ref(), gio::Cancellable::NONE, move |res| {
+                let Ok(file) = res else {
+                    return;
+                };
+                let Some(path) = file.path() else {
+                    return;
+                };
+                let added_root = st_c.borrow_mut().add_root_path(&path);
+                let item_opt = describe_standalone_media_file(&path, &st_c.borrow());
+                let Some(item) = item_opt else {
+                    status_c.set_text(tr(
+                        loc,
+                        "不支持的文件格式，请选择常见图片或视频。",
+                        "Unsupported file format; choose an image or video.",
+                    ));
+                    return;
+                };
+                let key = item.canonical_key.clone();
+                let kind = item.kind;
+                {
+                    let mut list = lib_c.borrow_mut();
+                    if !list.iter().any(|it| it.canonical_key == key) {
+                        list.insert(0, item);
+                    }
+                }
+                *sel_c.borrow_mut() = Some(key.clone());
+                chip_c.set(FilterChip::LocalOnly);
+                for (c, b) in all_chips.borrow().iter() {
+                    set_pill_active(b, *c == FilterChip::LocalOnly);
+                }
+                if added_root
+                    && let Some(f) = roots_slot.borrow().as_ref()
+                {
+                    f();
+                }
+                reb_c();
+
+                if !rt_c.read_only_mode {
+                    let new_roots = st_c.borrow().roots.clone();
+                    let ctrl = Arc::clone(&rt_c.wallpaper_ctrl);
+                    let sock = rt_c.socket_path.clone();
+                    let apply_key = key.clone();
+                    let status_done = status_c.clone();
+                    rt_c.spawn_on_main(
+                        async move {
+                            {
+                                let mut g = ctrl.lock().await;
+                                g.state_mut().roots = new_roots;
+                                let _ = g.save_state();
+                            }
+                            tokio::time::timeout(
+                                std::time::Duration::from_millis(1200),
+                                IpcClient::send_oneshot(
+                                    &sock,
+                                    DaemonRequest::WallpaperSet { path: apply_key },
+                                ),
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                        },
+                        move |resp| match (resp, kind) {
+                            (Some(DaemonResponse::Ack { .. }), WallpaperKind::Image) => {
+                                status_done.set_text(tr(
+                                    loc,
+                                    "已应用所选本地静态壁纸。",
+                                    "Applied selected local static wallpaper.",
+                                ));
+                            }
+                            (Some(DaemonResponse::Ack { .. }), _) => {
+                                status_done.set_text(tr(
+                                    loc,
+                                    "已交由桌面守护进程播放本地视频壁纸。",
+                                    "Started selected local video wallpaper.",
+                                ));
+                            }
+                            _ => {
+                                status_done.set_text(tr(
+                                    loc,
+                                    "已添加至本地壁纸库，但未连接到桌面守护进程。",
+                                    "Added to local library; shell daemon unreachable.",
+                                ));
+                            }
+                        },
+                    );
+                }
+            });
+        });
+    }
+
+    // Wire `Add Local Folder` (`gtk4::FileDialog::select_folder`)
+    {
+        let rt = runtime.clone();
+        let st_ref = Rc::clone(&wp_state);
+        let chip_ref = Rc::clone(&active_chip);
+        let all_c = Rc::clone(&chip_buttons);
+        let roots_cb_slot = Rc::clone(&rebuild_roots_row);
+        let rescan_fn = Rc::clone(&trigger_rescan);
+
+        add_folder_btn.connect_clicked(move |btn| {
+            let dialog = gtk4::FileDialog::builder()
+                .title(tr(loc, "添加本地壁纸目录", "Add Local Wallpaper Folder"))
+                .modal(true)
+                .build();
+            let parent_win = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
+            let rt_c = rt.clone();
+            let st_c = Rc::clone(&st_ref);
+            let chip_c = Rc::clone(&chip_ref);
+            let all_chips = Rc::clone(&all_c);
+            let roots_slot = Rc::clone(&roots_cb_slot);
+            let rescan_c = Rc::clone(&rescan_fn);
+
+            dialog.select_folder(parent_win.as_ref(), gio::Cancellable::NONE, move |res| {
+                let Ok(folder) = res else {
+                    return;
+                };
+                let Some(path) = folder.path() else {
+                    return;
+                };
+                let changed = st_c.borrow_mut().add_root_path(&path);
+                if changed && !rt_c.read_only_mode {
+                    let new_roots = st_c.borrow().roots.clone();
+                    let ctrl = Arc::clone(&rt_c.wallpaper_ctrl);
+                    rt_c.tokio_rt.spawn(async move {
+                        let mut g = ctrl.lock().await;
+                        g.state_mut().roots = new_roots;
+                        let _ = g.save_state();
+                    });
+                }
+                chip_c.set(FilterChip::LocalOnly);
+                for (c, b) in all_chips.borrow().iter() {
+                    set_pill_active(b, *c == FilterChip::LocalOnly);
+                }
+                if let Some(f) = roots_slot.borrow().as_ref() {
+                    f();
+                }
+                rescan_c(None);
+            });
+        });
+    }
+
+    // Wire `Rescan`
+    {
+        let rescan_fn = Rc::clone(&trigger_rescan);
+        rescan_btn.connect_clicked(move |_| rescan_fn(None));
+    }
 
     // Wire filter chips & search
     for (chip, btn) in chip_buttons.borrow().iter() {
@@ -616,20 +993,23 @@ pub fn build_wallpapers_domain(
         });
     }
 
-    // Wire Apply Wallpaper button
+    // Wire Apply Wallpaper button (single authoritative `selandia-shell` daemon owns mpvpaper/LWE)
     {
         let rt = runtime.clone();
         let lib_ref = Rc::clone(&library_items);
         let sel_ref = Rc::clone(&selected_key);
         let status_lbl = insp_status.clone();
-        let assets = assets_dir;
 
         apply_wp_btn.connect_clicked(move |_| {
             let item_opt = {
                 let items = lib_ref.borrow();
                 let sel = sel_ref.borrow().clone();
                 sel.as_deref()
-                    .and_then(|k| items.iter().find(|i| i.canonical_key == k))
+                    .and_then(|k| {
+                        items
+                            .iter()
+                            .find(|i| i.canonical_key == k || i.media_path.to_string_lossy() == k)
+                    })
                     .or_else(|| items.first())
                     .cloned()
             };
@@ -637,52 +1017,84 @@ pub fn build_wallpapers_domain(
                 return;
             };
             if rt.read_only_mode {
-                status_lbl.set_text(tr(loc, "预览模式：已验证壁纸参数。", "Preview mode: parameters verified."));
+                status_lbl.set_text(tr(
+                    loc,
+                    "预览模式：已验证壁纸参数。",
+                    "Preview mode: parameters verified.",
+                ));
                 return;
             }
 
-            let ipc_path = item
-                .effective_preview_image()
-                .unwrap_or(&item.media_path)
-                .display()
-                .to_string();
-            rt.send_daemon_ipc(DaemonRequest::WallpaperSet { path: ipc_path });
-
+            let ipc_path = item.canonical_key.clone();
+            let kind = item.kind;
+            let sock = rt.socket_path.clone();
             let ctrl = Arc::clone(&rt.wallpaper_ctrl);
-            let assets_c = assets.clone();
             let status_done = status_lbl.clone();
+            let preview_fallback = item
+                .effective_preview_image()
+                .map(|p| p.display().to_string());
+
             rt.spawn_on_main(
                 async move {
-                    let mut guard = ctrl.lock().await;
-                    guard
-                        .apply_wallpaper(&item, None, assets_c.as_deref())
-                        .await
+                    let resp = tokio::time::timeout(
+                        std::time::Duration::from_millis(1200),
+                        IpcClient::send_oneshot(
+                            &sock,
+                            DaemonRequest::WallpaperSet {
+                                path: ipc_path.clone(),
+                            },
+                        ),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                    if resp.is_none() {
+                        // Persist selection when shell daemon is stopped so next session restores it.
+                        let mut guard = ctrl.lock().await;
+                        guard.state_mut().selection = Some(selandia_sys::WallpaperSelectionEntry {
+                            path: ipc_path,
+                            mode: if kind == WallpaperKind::Image {
+                                "preview".to_string()
+                            } else {
+                                "live".to_string()
+                            },
+                            fallback: preview_fallback,
+                        });
+                        let _ = guard.save_state();
+                    }
+                    resp
                 },
-                move |res| match res {
-                    Ok(WallpaperRenderAction::NativeGtkCrossfade { .. }) => {
-                        status_done.set_text(tr(loc, "已应用高清静态壁纸。", "Static backdrop applied."));
+                move |resp| match (resp, kind) {
+                    (Some(DaemonResponse::Ack { .. }), WallpaperKind::Image) => {
+                        status_done.set_text(tr(
+                            loc,
+                            "已应用高清静态壁纸。",
+                            "Static wallpaper applied.",
+                        ));
                     }
-                    Ok(WallpaperRenderAction::ExternalMpvpaper { pid, .. }) => {
-                        status_done.set_text(&match loc {
-                            UiLocale::ZhCn => format!("已启动 mpvpaper 硬件视频壁纸 (PID {pid})。"),
-                            UiLocale::EnUs => format!("Started mpvpaper video wallpaper (PID {pid})."),
-                        });
+                    (Some(DaemonResponse::Ack { .. }), WallpaperKind::Video) => {
+                        status_done.set_text(tr(
+                            loc,
+                            "已交由桌面守护进程播放视频壁纸。",
+                            "Video wallpaper started via shell daemon.",
+                        ));
                     }
-                    Ok(WallpaperRenderAction::ExternalSceneEngine { pid, .. }) => {
-                        status_done.set_text(&match loc {
-                            UiLocale::ZhCn => format!("已启动 linux-wallpaperengine 场景 (PID {pid})。"),
-                            UiLocale::EnUs => format!("Started linux-wallpaperengine scene (PID {pid})."),
-                        });
+                    (Some(DaemonResponse::Ack { .. }), _) => {
+                        status_done.set_text(tr(
+                            loc,
+                            "已交由桌面守护进程加载动态场景。",
+                            "Dynamic scene started via shell daemon.",
+                        ));
                     }
-                    Ok(WallpaperRenderAction::FallbackPreview {
-                        status_zh,
-                        status_en,
-                        ..
-                    }) => {
-                        status_done.set_text(if loc.is_zh() { &status_zh } else { &status_en });
+                    (Some(DaemonResponse::Error { message, .. }), _) => {
+                        status_done.set_text(&message);
                     }
-                    Err(_) => {
-                        status_done.set_text(tr(loc, "应用壁纸时遇到读写错误。", "Failed to apply wallpaper."));
+                    _ => {
+                        status_done.set_text(tr(
+                            loc,
+                            "已保存壁纸选择，将在守护进程启动后生效。",
+                            "Selection saved; will activate once shell daemon starts.",
+                        ));
                     }
                 },
             );

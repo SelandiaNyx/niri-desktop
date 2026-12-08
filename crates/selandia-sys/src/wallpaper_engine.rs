@@ -311,6 +311,24 @@ impl WallpaperStateFile {
         }
     }
 
+    /// Add a local wallpaper folder or media file path to `roots` (deduplicated).
+    pub fn add_root_path(&mut self, raw_path: &Path) -> bool {
+        let canonical = fs::canonicalize(raw_path).unwrap_or_else(|_| raw_path.to_path_buf());
+        let text = canonical.to_string_lossy().into_owned();
+        if text.trim().is_empty() || self.roots.iter().any(|r| r == &text) {
+            return false;
+        }
+        self.roots.push(text);
+        true
+    }
+
+    /// Remove a local wallpaper folder or file path from `roots`.
+    pub fn remove_root_path(&mut self, target: &str) -> bool {
+        let before = self.roots.len();
+        self.roots.retain(|r| r != target);
+        self.roots.len() != before
+    }
+
     /// Extract Workshop `431960` root hints embedded in `assets`, `scene_properties`, or `wallpaper_properties`.
     pub fn embedded_workshop_roots(&self) -> Vec<PathBuf> {
         let mut roots = Vec::new();
@@ -549,19 +567,50 @@ pub fn scan_wallpaper_library(
         }
     };
 
+    let mut explicit_files: Vec<PathBuf> = Vec::new();
     for r in &state.roots {
-        if !r.trim().is_empty() {
-            push_unique(PathBuf::from(r));
+        let trimmed = r.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(trimmed);
+        if p.is_file() {
+            explicit_files.push(p);
+        } else {
+            push_unique(p);
+        }
+    }
+    if let Some(sel) = &state.selection {
+        let sel_path = PathBuf::from(sel.path.trim());
+        if sel_path.is_file() {
+            explicit_files.push(sel_path);
         }
     }
     if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
         for candidate in [
             home.join("Pictures/Wallpapers"),
             home.join("Pictures/wallpapers"),
+            home.join("Pictures"),
+            home.join(".local/share/wallpapers"),
             home.join(".local/share/backgrounds"),
         ] {
             if candidate.is_dir() {
                 push_unique(candidate);
+            }
+        }
+        let cfg_root = env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        for builtin_file in [
+            cfg_root.join("niri/assets/miku/miku-lock-dark.png"),
+            cfg_root.join("niri/assets/miku/miku-lock-light.png"),
+            cfg_root.join("niri/assets/miku/miku-orbit-dark.png"),
+            cfg_root.join("niri/assets/anime/lock-bg.png"),
+            cfg_root.join("niri/assets/anime/lock-bg-light.png"),
+        ] {
+            if builtin_file.is_file() {
+                explicit_files.push(builtin_file);
             }
         }
     }
@@ -599,6 +648,12 @@ pub fn scan_wallpaper_library(
     let mut items_by_key: HashMap<String, WallpaperItem> = HashMap::new();
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     let mut scanned_roots = Vec::new();
+
+    for file_path in explicit_files {
+        if let Some(item) = describe_standalone_media_file(&file_path, state) {
+            items_by_key.insert(item.canonical_key.clone(), item);
+        }
+    }
 
     for root in roots {
         if !root.is_dir() {
@@ -716,6 +771,13 @@ fn scan_dir_recursive(
             continue;
         }
         let path = entry.path();
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with('.'))
+        {
+            continue;
+        }
         if ft.is_dir() {
             scan_dir_recursive(&path, depth + 1, state, visited, out);
         } else if ft.is_file()
@@ -904,7 +966,10 @@ fn resolve_safe_child_file(base_dir: &Path, rel_raw: &str) -> Option<PathBuf> {
     }
 }
 
-fn describe_standalone_media_file(path: &Path, state: &WallpaperStateFile) -> Option<WallpaperItem> {
+pub fn describe_standalone_media_file(
+    path: &Path,
+    state: &WallpaperStateFile,
+) -> Option<WallpaperItem> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())?
@@ -1118,6 +1183,8 @@ impl PlaylistOrder {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WallpaperLibraryFilter {
     pub kind: Option<WallpaperKind>,
+    #[serde(default)]
+    pub source: Option<WallpaperSource>,
     pub aspect: Option<AspectCategory>,
     pub favorites_only: bool,
     pub query: String,
@@ -1133,31 +1200,40 @@ impl WallpaperLibraryFilter {
         {
             return false;
         }
+        if let Some(src) = self.source
+            && item.source != src
+        {
+            return false;
+        }
         if let Some(a) = self.aspect
             && item.aspect != a
         {
             return false;
         }
 
-        match item.content_rating.to_ascii_lowercase().as_str() {
-            "everyone" => {
-                if !rating_filter.everyone {
-                    return false;
+        // Steam Workshop age-rating filters apply strictly to subscribed Workshop items so
+        // user-selected local pictures/videos are never hidden by a Workshop rating preset.
+        if item.source == WallpaperSource::SteamWorkshop {
+            match item.content_rating.to_ascii_lowercase().as_str() {
+                "everyone" => {
+                    if !rating_filter.everyone {
+                        return false;
+                    }
                 }
-            }
-            "questionable" => {
-                if !rating_filter.questionable {
-                    return false;
+                "questionable" => {
+                    if !rating_filter.questionable {
+                        return false;
+                    }
                 }
-            }
-            "mature" | "adult" => {
-                if !rating_filter.mature {
-                    return false;
+                "mature" | "adult" => {
+                    if !rating_filter.mature {
+                        return false;
+                    }
                 }
-            }
-            _ => {
-                if !rating_filter.unrated {
-                    return false;
+                _ => {
+                    if !rating_filter.unrated {
+                        return false;
+                    }
                 }
             }
         }
@@ -1351,6 +1427,9 @@ struct ManagedExternalRenderer {
     child: Child,
     pid: u32,
     mpv_ipc_socket: Option<PathBuf>,
+    backdrop_fallback: Option<PathBuf>,
+    spawned_at: std::time::Instant,
+    paused_via_ipc: bool,
     sigstopped: bool,
 }
 
@@ -1409,7 +1488,55 @@ impl WallpaperBackendController {
     pub fn is_renderer_paused(&self) -> bool {
         self.active_renderer
             .as_ref()
-            .is_some_and(|r| r.sigstopped)
+            .is_some_and(|r| r.sigstopped || r.paused_via_ipc)
+    }
+
+    pub fn has_external_renderer(&self) -> bool {
+        self.active_renderer.is_some()
+    }
+
+    /// Reap any stale `mpvpaper` or `linux-wallpaperengine` process left behind by a previous
+    /// crashed shell instance (verified by `/proc/<pid>/cmdline` before signaling).
+    pub fn reap_stale_managed_renderer() {
+        let pid_file = runtime_renderer_pid_path();
+        let Ok(raw) = fs::read_to_string(&pid_file) else {
+            return;
+        };
+        let _ = fs::remove_file(&pid_file);
+        let Ok(pid) = raw.trim().parse::<u32>() else {
+            return;
+        };
+        if pid <= 1 || pid == std::process::id() {
+            return;
+        }
+        let Ok(cmdline_bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            return;
+        };
+        let cmdline = String::from_utf8_lossy(&cmdline_bytes);
+        if cmdline.contains("mpvpaper") || cmdline.contains("linux-wallpaperengine") {
+            // SAFETY: Validated PID owns an orphaned managed wallpaper renderer process.
+            unsafe {
+                let _ = libc::kill(pid as i32, libc::SIGCONT);
+                let _ = libc::kill(pid as i32, libc::SIGTERM);
+            }
+        }
+    }
+
+    /// Check whether the active external renderer exited unexpectedly; returns its fallback image.
+    pub fn poll_external_renderer_exited(&mut self) -> Option<Option<PathBuf>> {
+        let exited = self
+            .active_renderer
+            .as_mut()
+            .is_some_and(|r| r.child.try_wait().ok().flatten().is_some());
+        if !exited {
+            return None;
+        }
+        let old = self.active_renderer.take()?;
+        if let Some(sock) = old.mpv_ipc_socket {
+            let _ = fs::remove_file(sock);
+        }
+        let _ = fs::remove_file(runtime_renderer_pid_path());
+        Some(old.backdrop_fallback)
     }
 
     /// Build terminal installation hint command for an optional dynamic wallpaper backend
@@ -1422,12 +1549,33 @@ impl WallpaperBackendController {
         }
     }
 
-    /// Build the exact `mpvpaper` CLI arguments (`--mpv-options="loop no-osc hwdec=auto ..."`).
+    /// Build the exact `mpvpaper` CLI arguments isolated from user `mpv.conf` with clean fill scaling.
     pub fn build_mpvpaper_args(
         output_name: Option<&str>,
         video_path: &Path,
         prefs: &WallpaperEnginePrefs,
         audio: &WallpaperAudioConfig,
+        muted_now: bool,
+        ipc_socket: Option<&Path>,
+    ) -> Vec<String> {
+        Self::build_mpvpaper_args_with_display(
+            output_name,
+            video_path,
+            prefs,
+            audio,
+            "cover",
+            muted_now,
+            ipc_socket,
+        )
+    }
+
+    /// Build `mpvpaper` CLI arguments honoring `display.mode` (`cover` / `contain` / `stretch`).
+    pub fn build_mpvpaper_args_with_display(
+        output_name: Option<&str>,
+        video_path: &Path,
+        prefs: &WallpaperEnginePrefs,
+        audio: &WallpaperAudioConfig,
+        display_mode: &str,
         muted_now: bool,
         ipc_socket: Option<&Path>,
     ) -> Vec<String> {
@@ -1438,7 +1586,14 @@ impl WallpaperBackendController {
         };
         let mute_flag = if muted_now { "yes" } else { "no" };
         let vol = audio.volume.min(100);
-        let mut mpv_opts = format!("loop no-osc hwdec={hwdec} volume={vol} mute={mute_flag}");
+        let scale_opts = match display_mode.trim().to_ascii_lowercase().as_str() {
+            "contain" | "fit" => "panscan=0.0 keepaspect=yes",
+            "stretch" | "fill-stretch" => "panscan=0.0 keepaspect=no",
+            _ => "panscan=1.0 keepaspect=yes",
+        };
+        let mut mpv_opts = format!(
+            "no-config load-scripts=no terminal=no input-terminal=no loop-file=inf no-osc hwdec={hwdec} ao=pulse volume={vol} mute={mute_flag} {scale_opts}"
+        );
         if (prefs.speed - 1.0).abs() > 0.01 && (0.25..=4.0).contains(&prefs.speed) {
             mpv_opts.push_str(&format!(" speed={:.2}", prefs.speed));
         }
@@ -1447,7 +1602,10 @@ impl WallpaperBackendController {
         }
 
         vec![
-            format!("--mpv-options={mpv_opts}"),
+            "-l".to_string(),
+            "background".to_string(),
+            "-o".to_string(),
+            mpv_opts,
             output_name.unwrap_or("ALL").to_string(),
             video_path.to_string_lossy().into_owned(),
         ]
@@ -1522,6 +1680,7 @@ impl WallpaperBackendController {
         if let Some(sock) = renderer.mpv_ipc_socket {
             let _ = fs::remove_file(sock);
         }
+        let _ = fs::remove_file(runtime_renderer_pid_path());
     }
 
     /// Activate `item` (delegating static images to GTK4 crossfade, spawning `mpvpaper` /
@@ -1571,11 +1730,12 @@ impl WallpaperBackendController {
 
                 let ipc_sock = runtime_mpv_socket_path();
                 let _ = fs::remove_file(&ipc_sock);
-                let args = Self::build_mpvpaper_args(
+                let args = Self::build_mpvpaper_args_with_display(
                     output_name,
                     &item.media_path,
                     &self.state.engine,
                     &self.state.audio,
+                    &self.state.display.mode,
                     self.effective_muted,
                     Some(&ipc_sock),
                 );
@@ -1587,12 +1747,16 @@ impl WallpaperBackendController {
                     .kill_on_drop(true)
                     .spawn()?;
                 let pid = child.id().unwrap_or(0);
+                write_runtime_renderer_pid(pid);
 
                 self.active_renderer = Some(ManagedExternalRenderer {
                     kind: ActiveExternalKind::Mpvpaper,
                     child,
                     pid,
                     mpv_ipc_socket: Some(ipc_sock),
+                    backdrop_fallback: preview.clone(),
+                    spawned_at: std::time::Instant::now(),
+                    paused_via_ipc: false,
                     sigstopped: false,
                 });
                 self.state.selection = Some(WallpaperSelectionEntry {
@@ -1662,12 +1826,16 @@ impl WallpaperBackendController {
                     .kill_on_drop(true)
                     .spawn()?;
                 let pid = child.id().unwrap_or(0);
+                write_runtime_renderer_pid(pid);
 
                 self.active_renderer = Some(ManagedExternalRenderer {
                     kind: ActiveExternalKind::LinuxWallpaperEngine,
                     child,
                     pid,
                     mpv_ipc_socket: None,
+                    backdrop_fallback: preview.clone(),
+                    spawned_at: std::time::Instant::now(),
+                    paused_via_ipc: false,
                     sigstopped: false,
                 });
                 self.state.selection = Some(WallpaperSelectionEntry {
@@ -1723,30 +1891,43 @@ impl WallpaperBackendController {
         if let Some(ref mut renderer) = self.active_renderer
             && renderer.pid > 1
         {
-            if should_pause && !renderer.sigstopped {
+            // Give a freshly spawned renderer a brief grace window to decode & present its first
+            // Wayland frame and bind its IPC socket before applying an automatic occlusion pause.
+            let within_boot_grace = !self.state.manual_paused
+                && renderer.spawned_at.elapsed() < std::time::Duration::from_millis(1200);
+            if should_pause && !within_boot_grace {
+                if renderer.kind == ActiveExternalKind::Mpvpaper {
+                    if !renderer.paused_via_ipc
+                        && let Some(ref sock) = renderer.mpv_ipc_socket
+                        && send_mpv_ipc_command(sock, r#"{"command":["set_property","pause",true]}"#)
+                            .await
+                            .unwrap_or(false)
+                    {
+                        renderer.paused_via_ipc = true;
+                    }
+                } else if !renderer.sigstopped {
+                    // SAFETY: `renderer.pid` is our live child renderer PID (`> 1`).
+                    let rc = unsafe { libc::kill(renderer.pid as i32, libc::SIGSTOP) };
+                    if rc == 0 {
+                        renderer.sigstopped = true;
+                    }
+                }
+            } else if !should_pause {
+                if renderer.sigstopped {
+                    // SAFETY: `renderer.pid` is our live child renderer PID (`> 1`).
+                    let rc = unsafe { libc::kill(renderer.pid as i32, libc::SIGCONT) };
+                    if rc == 0 {
+                        renderer.sigstopped = false;
+                    }
+                }
                 if renderer.kind == ActiveExternalKind::Mpvpaper
+                    && renderer.paused_via_ipc
                     && let Some(ref sock) = renderer.mpv_ipc_socket
+                    && send_mpv_ipc_command(sock, r#"{"command":["set_property","pause",false]}"#)
+                        .await
+                        .unwrap_or(false)
                 {
-                    let _ = send_mpv_ipc_command(sock, r#"{"command":["set_property","pause",true]}"#)
-                        .await;
-                }
-                // SAFETY: `renderer.pid` is our live child renderer PID (`> 1`).
-                let rc = unsafe { libc::kill(renderer.pid as i32, libc::SIGSTOP) };
-                if rc == 0 {
-                    renderer.sigstopped = true;
-                }
-            } else if !should_pause && renderer.sigstopped {
-                // SAFETY: `renderer.pid` is our live child renderer PID (`> 1`).
-                let rc = unsafe { libc::kill(renderer.pid as i32, libc::SIGCONT) };
-                if rc == 0 {
-                    renderer.sigstopped = false;
-                }
-                if renderer.kind == ActiveExternalKind::Mpvpaper
-                    && let Some(ref sock) = renderer.mpv_ipc_socket
-                {
-                    let _ =
-                        send_mpv_ipc_command(sock, r#"{"command":["set_property","pause",false]}"#)
-                            .await;
+                    renderer.paused_via_ipc = false;
                 }
             }
         }
@@ -1917,20 +2098,35 @@ fn runtime_mpv_socket_path() -> PathBuf {
     base.join(format!("selandia-mpvpaper-{}.sock", std::process::id()))
 }
 
-async fn send_mpv_ipc_command(socket_path: &Path, json_line: &str) -> std::io::Result<()> {
+fn runtime_renderer_pid_path() -> PathBuf {
+    let base = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir);
+    base.join("selandia-wallpaper-renderer.pid")
+}
+
+fn write_runtime_renderer_pid(pid: u32) {
+    if pid > 1 {
+        let _ = fs::write(runtime_renderer_pid_path(), format!("{pid}\n"));
+    }
+}
+
+async fn send_mpv_ipc_command(socket_path: &Path, json_line: &str) -> std::io::Result<bool> {
     let Ok(Ok(mut stream)) = tokio::time::timeout(
         std::time::Duration::from_millis(80),
         UnixStream::connect(socket_path),
     )
     .await
     else {
-        return Ok(());
+        return Ok(false);
     };
     let mut payload = Vec::with_capacity(json_line.len() + 1);
     payload.extend_from_slice(json_line.as_bytes());
     payload.push(b'\n');
     stream.write_all(&payload).await?;
-    stream.flush().await
+    stream.flush().await?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -2173,9 +2369,54 @@ mod tests {
             false,
             None,
         );
-        assert!(args[0].starts_with("--mpv-options=loop no-osc hwdec=auto"));
-        assert_eq!(args[1], "DP-6");
-        assert_eq!(args[2], "/wallpapers/nyx.mp4");
+        assert_eq!(args[0], "-l");
+        assert_eq!(args[1], "background");
+        assert_eq!(args[2], "-o");
+        assert!(args[3].contains("no-config"));
+        assert!(args[3].contains("loop-file=inf"));
+        assert!(args[3].contains("hwdec=auto"));
+        assert!(args[3].contains("panscan=1.0"));
+        assert_eq!(args[4], "DP-6");
+        assert_eq!(args[5], "/wallpapers/nyx.mp4");
+
+        // Local wallpapers must never be hidden by Steam Workshop mature-only rating filters
+        let local_item = WallpaperItem {
+            id: "local1".to_string(),
+            workshop_id: None,
+            title: "My Local BG".to_string(),
+            kind: WallpaperKind::Image,
+            source: WallpaperSource::Local,
+            canonical_key: "/home/u/Pictures/bg.png".to_string(),
+            project_dir: None,
+            media_path: PathBuf::from("/home/u/Pictures/bg.png"),
+            preview_path: Some(PathBuf::from("/home/u/Pictures/bg.png")),
+            tags: Vec::new(),
+            resolution: WallpaperResolution::Uhd4K,
+            dimensions: Some((3840, 2160)),
+            aspect: AspectCategory::Standard16x9,
+            content_rating: "Everyone".to_string(),
+            favorite: false,
+            file_size_bytes: 1024,
+            modified_unix_secs: 0,
+        };
+        let mature_only = WallpaperRatingFilter {
+            everyone: false,
+            questionable: false,
+            mature: true,
+            unrated: false,
+        };
+        let all_filter = WallpaperLibraryFilter::default();
+        assert!(all_filter.matches(&local_item, &mature_only));
+        let local_only = WallpaperLibraryFilter {
+            source: Some(WallpaperSource::Local),
+            ..Default::default()
+        };
+        assert!(local_only.matches(&local_item, &mature_only));
+        let workshop_only = WallpaperLibraryFilter {
+            source: Some(WallpaperSource::SteamWorkshop),
+            ..Default::default()
+        };
+        assert!(!workshop_only.matches(&local_item, &mature_only));
 
         assert_eq!(PlaylistInterval::Min5.duration_ms(), 300_000);
         assert_eq!(PlaylistInterval::Min15.duration_ms(), 900_000);

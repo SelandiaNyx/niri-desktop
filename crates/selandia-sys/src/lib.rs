@@ -129,7 +129,7 @@ pub use wallpaper_engine::{
     WallpaperLibraryFilter, WallpaperLibrarySnapshot, WallpaperPauseState, WallpaperPlaylistConfig,
     WallpaperPlaylistEntry, WallpaperRatingFilter, WallpaperRenderAction, WallpaperResolution,
     WallpaperSelectionEntry, WallpaperSource, WallpaperStateFile, compute_output_occlusion,
-    discover_steam_libraries, filter_wallpaper_items, is_wallpaper_sink_input,
-    parse_vdf_library_paths, parse_workshop_project_dir, scan_wallpaper_library,
-    scan_wallpaper_roots_isolated, should_auto_mute_wallpaper,
+    describe_standalone_media_file, discover_steam_libraries, filter_wallpaper_items,
+    is_wallpaper_sink_input, parse_vdf_library_paths, parse_workshop_project_dir,
+    scan_wallpaper_library, scan_wallpaper_roots_isolated, should_auto_mute_wallpaper,
 };
