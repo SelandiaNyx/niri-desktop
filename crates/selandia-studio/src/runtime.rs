@@ -607,20 +607,14 @@ fn build_fast_seed_wallpaper_library(
     if let Some(active) = user_state.wallpaper.resolved_static_backdrop() {
         candidates.push(active);
     }
-    for base in [
-        env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join(".config/niri/assets/miku"))
-            .unwrap_or_default(),
-        PathBuf::from("niri/assets/miku"),
-    ] {
-        if base.is_dir()
-            && let Ok(rd) = fs::read_dir(&base)
-        {
-            let mut list: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            list.sort();
-            for p in list.into_iter().take(6) {
-                candidates.push(p);
-            }
+    let local_dir = selandia_sys::default_local_wallpapers_dir();
+    if local_dir.is_dir()
+        && let Ok(rd) = fs::read_dir(&local_dir)
+    {
+        let mut list: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        list.sort();
+        for p in list.into_iter().take(6) {
+            candidates.push(p);
         }
     }
 
@@ -873,9 +867,8 @@ async fn hydrate_all_domains_async(
     let seed_wp = data.wallpaper_library.clone();
     let snap_mgr_c = snapshot_mgr.clone();
     let fs_fut = tokio::task::spawn_blocking(move || {
-        // Note: `~/.config/niri/assets/{miku,anime}` high-res artworks are auto-scanned by
-        // `scan_wallpaper_library`; intentionally exclude `~/.cache/selandia-niri/wallpapers`
-        // SHA-256 cache thumbnails so they never drown out real user & Miku wallpapers.
+        // Local wallpapers are strictly fixed to `~/Pictures/Wallpapers` (SHA-256 deduplicated);
+        // Steam Workshop `431960` libraries are discovered alongside automatically.
         let mut wp_lib = scan_wallpaper_library(&wp_state_clone, &[]);
         if wp_lib.items.is_empty() {
             wp_lib = seed_wp;

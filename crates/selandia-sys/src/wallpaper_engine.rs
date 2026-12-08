@@ -147,7 +147,7 @@ fn default_fps_30() -> u32 {
     30
 }
 fn default_bg_layer() -> String {
-    "background".to_string()
+    "bottom".to_string()
 }
 fn default_bool_true() -> bool {
     true
@@ -157,6 +157,29 @@ fn default_speed_1() -> f64 {
 }
 fn default_hwdec_auto() -> String {
     "auto".to_string()
+}
+
+impl WallpaperEnginePrefs {
+    /// Return sanitized `wlr-layer-shell` target layer (`"bottom"` preserves Wayland `wl_pointer`
+    /// input for X-Ray & parallax interaction; `"background"` pairs with Niri's `place-within-backdrop`).
+    pub fn sanitized_layer(&self) -> &'static str {
+        if self.layer.trim().eq_ignore_ascii_case("background") {
+            "background"
+        } else {
+            "bottom"
+        }
+    }
+
+    /// Return sanitized libmpv `--hwdec` option for `linux-wallpaperengine`.
+    pub fn sanitized_hwdec(&self) -> &'static str {
+        match self.hwdec.trim().to_ascii_lowercase().as_str() {
+            "no" | "off" | "false" => "no",
+            "vaapi" => "vaapi",
+            "vaapi-copy" => "vaapi-copy",
+            "nvdec-copy" => "nvdec-copy",
+            _ => "auto",
+        }
+    }
 }
 
 impl Default for WallpaperEnginePrefs {
@@ -227,9 +250,8 @@ impl WallpaperFitMode {
     pub const fn as_lwe_scaling(self) -> &'static str {
         match self {
             Self::Auto | Self::Cover => "fill",
-            Self::Contain => "fit",
+            Self::Contain | Self::Center => "fit",
             Self::Stretch => "stretch",
-            Self::Center => "default",
         }
     }
 }
@@ -649,6 +671,101 @@ impl WallpaperStateFile {
         }
     }
 
+    /// Return sorted `(property_key, string_value)` overrides stored under
+    /// `extra["scene_properties"][canonical_key]` for `linux-wallpaperengine --set-property`.
+    pub fn scene_properties_for(&self, canonical_key: &str) -> Vec<(String, String)> {
+        let trimmed = canonical_key.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let Some(root) = self.extra.get("scene_properties").and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        let entry = root.get(trimmed).or_else(|| {
+            root.iter()
+                .find(|(k, _)| k.trim().trim_end_matches('/') == trimmed)
+                .map(|(_, v)| v)
+        });
+        let Some(map) = entry.and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        let mut pairs: Vec<(String, String)> = map
+            .iter()
+            .filter_map(|(k, v)| {
+                let key = k.trim();
+                if key.is_empty() || key.contains('=') || key.contains('\0') {
+                    return None;
+                }
+                let val_str = match v {
+                    Value::String(s) => s.clone(),
+                    Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+                    Value::Number(n) => n.to_string(),
+                    _ => return None,
+                };
+                if val_str.contains('\0') {
+                    return None;
+                }
+                Some((key.to_string(), val_str))
+            })
+            .collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        pairs
+    }
+
+    /// Return a single overridden scene property string value, if present.
+    pub fn scene_property_value(&self, canonical_key: &str, prop_key: &str) -> Option<String> {
+        self.scene_properties_for(canonical_key)
+            .into_iter()
+            .find(|(k, _)| k == prop_key)
+            .map(|(_, v)| v)
+    }
+
+    /// Persist a single per-scene property override into `extra["scene_properties"][canonical_key]`.
+    pub fn set_scene_property(&mut self, canonical_key: &str, prop_key: &str, value: &str) {
+        let key = canonical_key.trim().trim_end_matches('/');
+        let pkey = prop_key.trim();
+        if key.is_empty() || pkey.is_empty() || pkey.contains('=') || pkey.contains('\0') {
+            return;
+        }
+        let root = self
+            .extra
+            .entry("scene_properties".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !root.is_object() {
+            *root = Value::Object(Map::new());
+        }
+        let Some(root_map) = root.as_object_mut() else {
+            return;
+        };
+        let entry = root_map
+            .entry(key.to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(Map::new());
+        }
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert(pkey.to_string(), Value::String(value.to_string()));
+        }
+    }
+
+    /// Clear all saved `scene_properties` overrides for `canonical_key`.
+    pub fn reset_scene_properties(&mut self, canonical_key: &str) -> bool {
+        let key = canonical_key.trim().trim_end_matches('/');
+        if key.is_empty() {
+            return false;
+        }
+        let Some(root_map) = self
+            .extra
+            .get_mut("scene_properties")
+            .and_then(Value::as_object_mut)
+        else {
+            return false;
+        };
+        let before = root_map.len();
+        root_map.retain(|k, _| k.trim().trim_end_matches('/') != key);
+        root_map.len() != before
+    }
+
     /// Extract Workshop `431960` root hints embedded in `assets`, `scene_properties`, or `wallpaper_properties`.
     pub fn embedded_workshop_roots(&self) -> Vec<PathBuf> {
         let mut roots = Vec::new();
@@ -874,63 +991,544 @@ pub fn parse_vdf_library_paths(vdf_text: &str) -> Vec<String> {
     out
 }
 
-/// Scan user wallpaper directories AND all Steam Workshop `431960` libraries.
+/// Strictly fixed local wallpaper root directory (`~/Pictures/Wallpapers`).
+pub fn default_local_wallpapers_dir() -> PathBuf {
+    env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join("Pictures/Wallpapers"))
+        .unwrap_or_else(|| PathBuf::from("Pictures/Wallpapers"))
+}
+
+const FULL_SHA256_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const LARGE_SAMPLE_BYTES: usize = 1024 * 1024;
+
+fn is_supported_media_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    IMAGE_EXTENSIONS.contains(&lower.as_str()) || VIDEO_EXTENSIONS.contains(&lower.as_str())
+}
+
+/// Compute a content SHA-256 fingerprint for deduplication (full SHA-256 for files `<= 64 MiB`;
+/// length + head 1 MiB + tail 1 MiB SHA-256 for huge videos `> 64 MiB`).
+fn file_content_fingerprint_sha256(path: &Path) -> std::io::Result<(u64, String, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let meta = fs::metadata(path)?;
+    let len = meta.len();
+    if len <= FULL_SHA256_MAX_BYTES {
+        let bytes = fs::read(path)?;
+        return Ok((len, sha256_hex(&bytes), true));
+    }
+    let mut f = fs::File::open(path)?;
+    let mut buf = Vec::with_capacity(8 + LARGE_SAMPLE_BYTES * 2);
+    buf.extend_from_slice(&len.to_le_bytes());
+    let mut head = vec![0_u8; LARGE_SAMPLE_BYTES];
+    let n_head = f.read(&mut head)?;
+    buf.extend_from_slice(&head[..n_head]);
+    if len > LARGE_SAMPLE_BYTES as u64 {
+        f.seek(SeekFrom::End(-(LARGE_SAMPLE_BYTES as i64)))?;
+        let mut tail = vec![0_u8; LARGE_SAMPLE_BYTES];
+        let n_tail = f.read(&mut tail)?;
+        buf.extend_from_slice(&tail[..n_tail]);
+    }
+    Ok((len, format!("large:{}", sha256_hex(&buf)), false))
+}
+
+fn files_byte_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut fa = fs::File::open(a)?;
+    let mut fb = fs::File::open(b)?;
+    let mut ba = vec![0_u8; 256 * 1024];
+    let mut bb = vec![0_u8; 256 * 1024];
+    loop {
+        let na = fa.read(&mut ba)?;
+        let nb = fb.read(&mut bb)?;
+        if na != nb {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+        if ba[..na] != bb[..nb] {
+            return Ok(false);
+        }
+    }
+}
+
+fn collect_local_media_files_sorted(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 3 || !dir.is_dir() {
+        return;
+    }
+    if dir.join("project.json").is_file() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<_> = entries.flatten().collect();
+    children.sort_by_key(|e| e.file_name());
+    for entry in children {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with('.'))
+        {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            collect_local_media_files_sorted(&path, depth + 1, out);
+        } else if ft.is_file() && is_supported_media_extension(&path) {
+            out.push(path);
+        }
+    }
+}
+
+/// Remove exact duplicate media files inside `dir` using SHA-256 content hashes (keeping the
+/// lexicographically first file for every identical payload). Returns the number removed.
+pub fn deduplicate_local_wallpapers_dir(dir: &Path) -> Result<usize, WallpaperError> {
+    if !dir.is_dir() {
+        return Ok(0);
+    }
+    let mut files = Vec::new();
+    collect_local_media_files_sorted(dir, 0, &mut files);
+    files.sort();
+
+    let mut seen: HashMap<(u64, String), Vec<PathBuf>> = HashMap::new();
+    let mut removed = 0_usize;
+    for path in files {
+        let Ok((len, fp, exact_hash)) = file_content_fingerprint_sha256(&path) else {
+            continue;
+        };
+        let key = (len, fp);
+        let is_dup = if let Some(existing_list) = seen.get(&key) {
+            if exact_hash {
+                true
+            } else {
+                existing_list
+                    .iter()
+                    .any(|prev| files_byte_equal(prev, &path).unwrap_or(false))
+            }
+        } else {
+            false
+        };
+        if is_dup {
+            fs::remove_file(&path)?;
+            removed += 1;
+        } else {
+            seen.entry(key).or_default().push(path);
+        }
+    }
+    Ok(removed)
+}
+
+/// Import a standalone image or video file into the strictly fixed `~/Pictures/Wallpapers`
+/// directory, deduplicating by SHA-256 content hash.
+///
+/// Returns `(dest_path, true)` when newly copied, or `(existing_path, false)` when `src` is
+/// already inside `~/Pictures/Wallpapers` or matches an existing file byte-for-byte.
+pub fn import_file_to_local_wallpapers_dir(src: &Path) -> Result<(PathBuf, bool), WallpaperError> {
+    import_file_to_wallpapers_dir(src, &default_local_wallpapers_dir())
+}
+
+fn import_file_to_wallpapers_dir(
+    src: &Path,
+    dest_dir: &Path,
+) -> Result<(PathBuf, bool), WallpaperError> {
+    if !src.is_file() {
+        return Err(WallpaperError::InvalidConfig(format!(
+            "source wallpaper file does not exist: {}",
+            src.display()
+        )));
+    }
+    if !is_supported_media_extension(src) {
+        return Err(WallpaperError::InvalidConfig(format!(
+            "unsupported wallpaper file extension: {}",
+            src.display()
+        )));
+    }
+    fs::create_dir_all(dest_dir)?;
+    let dest_root_canon = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
+    let src_canon = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    if src_canon.starts_with(&dest_root_canon) {
+        return Ok((src_canon, false));
+    }
+
+    let (src_len, src_fp, src_exact) = file_content_fingerprint_sha256(&src_canon)?;
+    let mut existing = Vec::new();
+    collect_local_media_files_sorted(&dest_root_canon, 0, &mut existing);
+    existing.sort();
+    for cand in existing {
+        let Ok(meta) = fs::metadata(&cand) else {
+            continue;
+        };
+        if meta.len() != src_len {
+            continue;
+        }
+        let Ok((_, cand_fp, _)) = file_content_fingerprint_sha256(&cand) else {
+            continue;
+        };
+        if cand_fp == src_fp && (src_exact || files_byte_equal(&cand, &src_canon).unwrap_or(false)) {
+            return Ok((cand, false));
+        }
+    }
+
+    let orig_name = src
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && !s.starts_with('.'))
+        .unwrap_or("wallpaper.png");
+    let stem = Path::new(orig_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("wallpaper");
+    let ext = Path::new(orig_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("png");
+
+    let mut target = dest_root_canon.join(orig_name);
+    let mut suffix = 2_u32;
+    while target.exists() {
+        target = dest_root_canon.join(format!("{stem}-{suffix}.{ext}"));
+        suffix = suffix.saturating_add(1);
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = dest_root_canon.join(format!(".selandia-import-{}-{nonce}.tmp", std::process::id()));
+    if let Err(err) = fs::copy(&src_canon, &tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(WallpaperError::Io(err));
+    }
+    if let Err(err) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(WallpaperError::Io(err));
+    }
+    Ok((target, true))
+}
+
+/// Option entry inside a Wallpaper Engine `combo` property.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenePropertyOption {
+    pub label: String,
+    pub value: String,
+}
+
+/// Supported editable property kinds in Wallpaper Engine `project.json -> general.properties`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScenePropertyKind {
+    Bool {
+        default: bool,
+    },
+    Slider {
+        default: f64,
+        min: f64,
+        max: f64,
+        step: f64,
+        precision: u8,
+    },
+    Combo {
+        default: String,
+        options: Vec<ScenePropertyOption>,
+    },
+    Color {
+        default: String,
+    },
+    Text {
+        default: String,
+    },
+}
+
+/// Structured editable scene property parsed from `<project_dir>/project.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScenePropertyDef {
+    pub key: String,
+    pub label: String,
+    pub order: i64,
+    pub index: i64,
+    pub kind: ScenePropertyKind,
+}
+
+/// Parse editable `general.properties` (`bool`, `combo`, `slider`, `color`, `textinput`) from a
+/// Wallpaper Engine `project.json` directory (UTF-8 BOM safe, resolves localization keys, strips
+/// inline HTML markup, and drops non-editable decorative image banners).
+pub fn parse_scene_properties(project_dir: &Path) -> Vec<ScenePropertyDef> {
+    let pj = project_dir.join("project.json");
+    let Ok(meta) = fs::metadata(&pj) else {
+        return Vec::new();
+    };
+    if meta.len() > 2_000_000 {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read_to_string(&pj) else {
+        return Vec::new();
+    };
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let Ok(json) = serde_json::from_str::<Value>(clean) else {
+        return Vec::new();
+    };
+    let Some(general) = json.get("general").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let Some(raw_props) = general.get("properties").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+
+    let mut loc_map: HashMap<String, String> = HashMap::new();
+    if let Some(loc_root) = general.get("localization").and_then(Value::as_object) {
+        for lang in ["en-us", "en_us", "zh-chs", "zh-cn", "zh_cn"] {
+            if let Some(block) = loc_root.get(lang).and_then(Value::as_object) {
+                for (lk, lv) in block {
+                    if let Some(s) = lv.as_str() {
+                        loc_map.insert(lk.clone(), s.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut defs = Vec::new();
+    for (key, val) in raw_props {
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        if key.trim().is_empty() || key.contains('=') || key.contains('\0') {
+            continue;
+        }
+        let raw_type = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let raw_text = obj.get("text").and_then(Value::as_str).unwrap_or("");
+        let (label, img_only) = clean_scene_prop_label(raw_text, key, &loc_map);
+
+        let kind = match raw_type.as_str() {
+            "bool" | "boolean" => {
+                let default = match obj.get("value") {
+                    Some(Value::Bool(b)) => *b,
+                    Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0.0),
+                    Some(Value::String(s)) => {
+                        matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                    }
+                    _ => false,
+                };
+                ScenePropertyKind::Bool { default }
+            }
+            "slider" => {
+                let mut min = json_to_finite_f64(obj.get("min")).unwrap_or(0.0);
+                let mut max = json_to_finite_f64(obj.get("max")).unwrap_or(100.0);
+                if max < min {
+                    std::mem::swap(&mut min, &mut max);
+                }
+                if (max - min).abs() < f64::EPSILON {
+                    max = min + 1.0;
+                }
+                let default = json_to_finite_f64(obj.get("value"))
+                    .unwrap_or(min)
+                    .clamp(min, max);
+                let fraction = obj
+                    .get("fraction")
+                    .and_then(Value::as_bool)
+                    .unwrap_or((max - min) <= 2.0);
+                let precision = obj
+                    .get("precision")
+                    .and_then(Value::as_u64)
+                    .map(|p| p.min(4) as u8)
+                    .unwrap_or(if fraction { 2 } else { 0 });
+                let raw_step = json_to_finite_f64(obj.get("step")).unwrap_or(0.0);
+                let step = if raw_step > 0.0 {
+                    raw_step
+                } else if fraction {
+                    10_f64.powi(-i32::from(precision.max(1)))
+                } else {
+                    1.0
+                };
+                ScenePropertyKind::Slider {
+                    default,
+                    min,
+                    max,
+                    step,
+                    precision,
+                }
+            }
+            "combo" => {
+                let mut options = Vec::new();
+                if let Some(arr) = obj.get("options").and_then(Value::as_array) {
+                    for entry in arr {
+                        let Some(opt_obj) = entry.as_object() else {
+                            continue;
+                        };
+                        let opt_val = json_scalar_to_string(opt_obj.get("value"));
+                        if opt_val.is_empty() {
+                            continue;
+                        }
+                        let opt_raw_lbl = opt_obj
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&opt_val);
+                        let (opt_lbl, _) = clean_scene_prop_label(opt_raw_lbl, &opt_val, &loc_map);
+                        options.push(ScenePropertyOption {
+                            label: if opt_lbl.is_empty() {
+                                opt_val.clone()
+                            } else {
+                                opt_lbl
+                            },
+                            value: opt_val,
+                        });
+                    }
+                }
+                if options.is_empty() {
+                    continue;
+                }
+                let default_raw = json_scalar_to_string(obj.get("value"));
+                let default = if default_raw.is_empty() {
+                    options[0].value.clone()
+                } else {
+                    default_raw
+                };
+                ScenePropertyKind::Combo { default, options }
+            }
+            "color" => {
+                let default = obj
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("1 1 1")
+                    .to_string();
+                ScenePropertyKind::Color { default }
+            }
+            "textinput" => {
+                let default = json_scalar_to_string(obj.get("value"));
+                ScenePropertyKind::Text { default }
+            }
+            // Skip non-editable visual headings/separators (`text`, `group`), texture pickers, and files.
+            _ => continue,
+        };
+
+        if img_only && label.is_empty() {
+            continue;
+        }
+        let order = json_to_finite_f64(obj.get("order"))
+            .map(|n| n.round() as i64)
+            .unwrap_or(9999);
+        let index = json_to_finite_f64(obj.get("index"))
+            .map(|n| n.round() as i64)
+            .unwrap_or(9999);
+        defs.push(ScenePropertyDef {
+            key: key.clone(),
+            label: if label.is_empty() { key.clone() } else { label },
+            order,
+            index,
+            kind,
+        });
+    }
+
+    defs.sort_by(|a, b| {
+        a.order
+            .cmp(&b.order)
+            .then_with(|| a.index.cmp(&b.index))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    defs
+}
+
+fn json_to_finite_f64(v: Option<&Value>) -> Option<f64> {
+    let val = v?;
+    let num = match val {
+        Value::Number(n) => n.as_f64()?,
+        Value::String(s) => s.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    num.is_finite().then_some(num)
+}
+
+fn json_scalar_to_string(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => if *b { "1" } else { "0" }.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn clean_scene_prop_label(
+    raw_text: &str,
+    key: &str,
+    loc_map: &HashMap<String, String>,
+) -> (String, bool) {
+    let mut text = raw_text.trim().to_string();
+    if let Some(localized) = loc_map.get(&text) {
+        text = localized.trim().to_string();
+    }
+    if text == "ui_browse_properties_scheme_color" || key == "schemecolor" {
+        return ("Scheme Color".to_string(), false);
+    }
+    if text.starts_with("ui_browse_properties_") {
+        text = key.to_string();
+    }
+    let lower = text.to_ascii_lowercase();
+    let had_img = lower.contains("<img");
+    let stripped = strip_simple_html_tags(&text);
+    let unescaped = stripped
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ");
+    let collapsed = unescaped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return (if had_img { String::new() } else { key.to_string() }, had_img);
+    }
+    let truncated: String = collapsed.chars().take(96).collect();
+    (truncated, false)
+}
+
+fn strip_simple_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Scan the strictly fixed local wallpaper directory (`~/Pictures/Wallpapers`, deduplicated by
+/// SHA-256 content hash) AND all Steam Workshop `431960` libraries.
 pub fn scan_wallpaper_library(
     state: &WallpaperStateFile,
-    extra_roots: &[PathBuf],
+    _extra_roots: &[PathBuf],
 ) -> WallpaperLibrarySnapshot {
-    let mut roots: Vec<PathBuf> = Vec::new();
+    let local_root = default_local_wallpapers_dir();
+    let _ = fs::create_dir_all(&local_root);
+
+    let mut roots: Vec<PathBuf> = vec![local_root];
     let mut push_unique = |p: PathBuf| {
         if !roots.contains(&p) {
             roots.push(p);
         }
     };
 
-    let mut explicit_files: Vec<PathBuf> = Vec::new();
-    for r in &state.roots {
-        let trimmed = r.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let p = PathBuf::from(trimmed);
-        if p.is_file() {
-            explicit_files.push(p);
-        } else {
-            push_unique(p);
-        }
-    }
-    if let Some(sel) = &state.selection {
-        let sel_path = PathBuf::from(sel.path.trim());
-        if sel_path.is_file() {
-            explicit_files.push(sel_path);
-        }
-    }
-    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        for candidate in [
-            home.join("Pictures/Wallpapers"),
-            home.join("Pictures/wallpapers"),
-            home.join("Pictures"),
-            home.join(".local/share/wallpapers"),
-            home.join(".local/share/backgrounds"),
-        ] {
-            if candidate.is_dir() {
-                push_unique(candidate);
-            }
-        }
-        let cfg_root = env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"));
-        for asset_dir in [
-            cfg_root.join("niri/assets/miku"),
-            cfg_root.join("niri/assets/anime"),
-        ] {
-            collect_curated_free_miku_and_anime_assets(&asset_dir, &mut explicit_files);
-        }
-    }
-    for extra in extra_roots {
-        push_unique(extra.clone());
-    }
     for emb in state.embedded_workshop_roots() {
         push_unique(emb);
     }
@@ -962,12 +1560,6 @@ pub fn scan_wallpaper_library(
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     let mut scanned_roots = Vec::new();
 
-    for file_path in explicit_files {
-        if let Some(item) = describe_standalone_media_file(&file_path, state) {
-            items_by_key.insert(item.canonical_key.clone(), item);
-        }
-    }
-
     for root in roots {
         if !root.is_dir() {
             continue;
@@ -987,7 +1579,22 @@ pub fn scan_wallpaper_library(
 
     let truncated =
         items_by_key.len() >= MAX_LIBRARY_ITEMS || visited_dirs.len() >= MAX_SCAN_VISITED_DIRS;
-    let mut items: Vec<WallpaperItem> = items_by_key.into_values().collect();
+    let mut raw_items: Vec<WallpaperItem> = items_by_key.into_values().collect();
+    // Deduplicate local standalone files by SHA-256 content hash in deterministic path order.
+    raw_items.sort_by(|a, b| a.canonical_key.cmp(&b.canonical_key));
+    let mut seen_local_hashes: HashSet<(u64, String)> = HashSet::new();
+    let mut items = Vec::with_capacity(raw_items.len());
+    for item in raw_items {
+        if item.source == WallpaperSource::Local
+            && item.project_dir.is_none()
+            && let Ok((len, fp, _)) = file_content_fingerprint_sha256(&item.media_path)
+            && !seen_local_hashes.insert((len, fp))
+        {
+            continue;
+        }
+        items.push(item);
+    }
+
     items.sort_by(|a, b| {
         b.favorite
             .cmp(&a.favorite)
@@ -1041,48 +1648,6 @@ pub fn scan_wallpaper_roots_isolated(
         backends: WallpaperBackendsInstalled::detect(),
         scanned_roots,
         truncated: false,
-    }
-}
-
-/// Collect the high-resolution Hatsune Miku and anime artwork files stored in
-/// `~/.config/niri/assets/{miku,anime}` into the local wallpaper library while skipping
-/// tiny UI icon sprites (`*-avatar*`, `*-emblem*`, `*-surface-*`, `mascot-*`, `*.svg`).
-fn collect_curated_free_miku_and_anime_assets(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    paths.sort();
-    for path in paths {
-        if !path.is_file() {
-            continue;
-        }
-        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-            continue;
-        };
-        let ext_lower = ext.to_ascii_lowercase();
-        if !matches!(ext_lower.as_str(), "png" | "jpg" | "jpeg" | "webp") {
-            continue;
-        }
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if stem.contains("avatar")
-            || stem.contains("emblem")
-            || stem.contains("surface")
-            || stem.contains("peek")
-            || stem.starts_with("mascot-")
-        {
-            continue;
-        }
-        if let Some((w, h)) = sniff_file_dimensions_fast(&path)
-            && w.max(h) < 440
-        {
-            continue;
-        }
-        out.push(path);
     }
 }
 
@@ -1792,6 +2357,8 @@ struct ManagedExternalRenderer {
     child: Child,
     pid: u32,
     item_key: String,
+    scene_kind: WallpaperKind,
+    scene_args_fingerprint: Vec<String>,
     media_dims: Option<(u32, u32)>,
     effective_mode: WallpaperFitMode,
     auto_probed_via_ipc: bool,
@@ -2036,7 +2603,7 @@ impl WallpaperBackendController {
         )
     }
 
-    /// Build `linux-wallpaperengine` CLI arguments with explicit `--layer background`, `--scaling`, and `--clamp border`.
+    /// Build `linux-wallpaperengine` CLI arguments honoring `prefs.layer`, `--scaling`, and `--clamp border`.
     pub fn build_scene_engine_args_with_scaling(
         output_name: Option<&str>,
         project_dir: &Path,
@@ -2046,28 +2613,53 @@ impl WallpaperBackendController {
         effective_mode: WallpaperFitMode,
         muted_now: bool,
     ) -> Vec<String> {
+        Self::build_scene_engine_args_full(
+            output_name,
+            project_dir,
+            WallpaperKind::Scene,
+            assets_dir,
+            prefs,
+            audio,
+            effective_mode,
+            muted_now,
+            &[],
+        )
+    }
+
+    /// Build complete verified `linux-wallpaperengine` CLI arguments using exact upstream syntax:
+    /// - `--layer bottom` (default) preserves Wayland `wl_pointer` events on exposed desktop areas
+    ///   for X-Ray and parallax; `--layer background` pairs with Niri's `place-within-backdrop`.
+    /// - `--disable-particles` (valid upstream flag, never `--no-particles`).
+    /// - `--set-property key=value` for per-scene overrides (`xray=1`, combo variants, sliders, color).
+    /// - `--screen-root <out> --bg <project_dir> --scaling <fill|fit|stretch> --clamp border`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_scene_engine_args_full(
+        output_name: Option<&str>,
+        project_dir: &Path,
+        kind: WallpaperKind,
+        assets_dir: Option<&Path>,
+        prefs: &WallpaperEnginePrefs,
+        audio: &WallpaperAudioConfig,
+        effective_mode: WallpaperFitMode,
+        muted_now: bool,
+        scene_props: &[(String, String)],
+    ) -> Vec<String> {
         let mut args = vec![
             "--layer".to_string(),
-            "background".to_string(),
-            "--screen-root".to_string(),
-            output_name.unwrap_or("DP-6").to_string(),
-            "--scaling".to_string(),
-            effective_mode.as_lwe_scaling().to_string(),
-            "--clamp".to_string(),
-            "border".to_string(),
+            prefs.sanitized_layer().to_string(),
             "--fps".to_string(),
             prefs.fps.clamp(10, 240).to_string(),
+            "--hwdec".to_string(),
+            prefs.sanitized_hwdec().to_string(),
         ];
-        if prefs.pause_fullscreen {
-            args.push("--fullscreen-pause-only-active".to_string());
-        } else {
-            args.push("--no-fullscreen-pause".to_string());
+        if let Some(assets) = assets_dir
+            && assets.is_dir()
+        {
+            args.push("--assets-dir".to_string());
+            args.push(assets.to_string_lossy().into_owned());
         }
-        if muted_now || audio.volume == 0 {
-            args.push("--silent".to_string());
-        } else {
-            args.push("--volume".to_string());
-            args.push(audio.volume.min(100).to_string());
+        if !prefs.auto_mute {
+            args.push("--noautomute".to_string());
         }
         if !prefs.mouse {
             args.push("--disable-mouse".to_string());
@@ -2076,15 +2668,43 @@ impl WallpaperBackendController {
             args.push("--disable-parallax".to_string());
         }
         if !prefs.particles {
-            args.push("--no-particles".to_string());
+            args.push("--disable-particles".to_string());
         }
-        if let Some(assets) = assets_dir
-            && assets.is_dir()
-        {
-            args.push("--assets-dir".to_string());
-            args.push(assets.to_string_lossy().into_owned());
+        if prefs.pause_fullscreen {
+            args.push("--fullscreen-pause-only-active".to_string());
+        } else {
+            args.push("--no-fullscreen-pause".to_string());
         }
+        let silent = muted_now || audio.volume == 0;
+        if silent {
+            args.push("--silent".to_string());
+            args.push("--no-audio-processing".to_string());
+        } else {
+            args.push("--volume".to_string());
+            args.push(audio.volume.min(100).to_string());
+        }
+        if kind == WallpaperKind::Web {
+            args.push("--ozone-platform=wayland".to_string());
+            args.push("--autoplay-policy=no-user-gesture-required".to_string());
+            if silent {
+                args.push("--mute-audio".to_string());
+            }
+        }
+        for (prop_key, prop_val) in scene_props {
+            let k = prop_key.trim();
+            if !k.is_empty() && !k.contains('=') && !k.contains('\0') && !prop_val.contains('\0') {
+                args.push("--set-property".to_string());
+                args.push(format!("{k}={prop_val}"));
+            }
+        }
+        args.push("--screen-root".to_string());
+        args.push(output_name.unwrap_or("DP-6").to_string());
+        args.push("--bg".to_string());
         args.push(project_dir.to_string_lossy().into_owned());
+        args.push("--scaling".to_string());
+        args.push(effective_mode.as_lwe_scaling().to_string());
+        args.push("--clamp".to_string());
+        args.push("border".to_string());
         args
     }
 
@@ -2217,6 +2837,8 @@ impl WallpaperBackendController {
                     child,
                     pid,
                     item_key: item.canonical_key.clone(),
+                    scene_kind: WallpaperKind::Video,
+                    scene_args_fingerprint: Vec::new(),
                     media_dims: initial_video_dims,
                     effective_mode,
                     auto_probed_via_ipc: false,
@@ -2298,22 +2920,19 @@ impl WallpaperBackendController {
                     scene_aspect_dims,
                     output_dims,
                 );
-                let args = Self::build_scene_engine_args_with_scaling(
+                let scene_props = self.state.scene_properties_for(&item.canonical_key);
+                let args = Self::build_scene_engine_args_full(
                     output_name,
                     &project_dir,
+                    item.kind,
                     resolved_assets.as_deref(),
                     &self.state.engine,
                     &self.state.audio,
                     effective_mode,
                     self.effective_muted,
+                    &scene_props,
                 );
-                let child = Command::new("linux-wallpaperengine")
-                    .args(&args)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true)
-                    .spawn()?;
+                let child = spawn_scene_engine_process(&args, item.kind)?;
                 let pid = child.id().unwrap_or(0);
                 write_runtime_renderer_pid(pid);
 
@@ -2322,6 +2941,8 @@ impl WallpaperBackendController {
                     child,
                     pid,
                     item_key: item.canonical_key.clone(),
+                    scene_kind: item.kind,
+                    scene_args_fingerprint: args,
                     media_dims: scene_aspect_dims,
                     effective_mode,
                     auto_probed_via_ipc: true,
@@ -2352,17 +2973,16 @@ impl WallpaperBackendController {
         }
     }
 
-    /// Push updated display scaling, alignment, zoom, and background color to the live renderer
-    /// (`mpvpaper` updates smoothly via JSON IPC with zero flicker; `linux-wallpaperengine` restarts
-    /// only when its `--scaling` argument changes).
+    /// Push updated display scaling, alignment, zoom, background color, and scene engine/property
+    /// overrides to the live renderer (`mpvpaper` updates smoothly via JSON IPC with zero flicker;
+    /// `linux-wallpaperengine` restarts whenever its effective CLI arguments change).
     pub async fn apply_display_live(&mut self, output_dims: Option<(u32, u32)>) -> bool {
-        let Some((kind, item_key, cached_dims, old_mode, sock_opt)) =
+        let Some((kind, item_key, cached_dims, sock_opt)) =
             self.active_renderer.as_ref().map(|r| {
                 (
                     r.kind,
                     r.item_key.clone(),
                     r.media_dims,
-                    r.effective_mode,
                     r.mpv_ipc_socket.clone(),
                 )
             })
@@ -2420,39 +3040,37 @@ impl WallpaperBackendController {
             ActiveExternalKind::LinuxWallpaperEngine => {
                 let effective =
                     resolve_effective_fit_mode(display.fit_mode(), cached_dims, output_dims);
-                if effective.as_lwe_scaling() == old_mode.as_lwe_scaling() {
-                    return true;
-                }
-                let Some((out_name, proj_dir, assets_dir, fallback)) =
+                let Some((out_name, proj_dir, assets_dir, fallback, scene_kind, old_args)) =
                     self.active_renderer.as_ref().and_then(|r| {
                         Some((
                             r.output_name.clone(),
                             r.project_dir.clone()?,
                             r.assets_dir.clone(),
                             r.backdrop_fallback.clone(),
+                            r.scene_kind,
+                            r.scene_args_fingerprint.clone(),
                         ))
                     })
                 else {
                     return false;
                 };
-                self.stop_external_renderer().await;
-                let args = Self::build_scene_engine_args_with_scaling(
+                let scene_props = self.state.scene_properties_for(&item_key);
+                let args = Self::build_scene_engine_args_full(
                     out_name.as_deref(),
                     &proj_dir,
+                    scene_kind,
                     assets_dir.as_deref(),
                     &self.state.engine,
                     &self.state.audio,
                     effective,
                     self.effective_muted,
+                    &scene_props,
                 );
-                let Ok(child) = Command::new("linux-wallpaperengine")
-                    .args(&args)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true)
-                    .spawn()
-                else {
+                if args == old_args {
+                    return true;
+                }
+                self.stop_external_renderer().await;
+                let Ok(child) = spawn_scene_engine_process(&args, scene_kind) else {
                     return false;
                 };
                 let pid = child.id().unwrap_or(0);
@@ -2462,6 +3080,8 @@ impl WallpaperBackendController {
                     child,
                     pid,
                     item_key,
+                    scene_kind,
+                    scene_args_fingerprint: args,
                     media_dims: cached_dims,
                     effective_mode: effective,
                     auto_probed_via_ipc: true,
@@ -2770,6 +3390,59 @@ fn runtime_renderer_pid_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(env::temp_dir);
     base.join("selandia-wallpaper-renderer.pid")
+}
+
+fn runtime_scene_engine_log_path() -> PathBuf {
+    let base = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir);
+    base.join("selandia-wallpaper-engine.log")
+}
+
+/// Spawn `linux-wallpaperengine` with PulseAudio SDL driver (avoids blocking ALSA probing),
+/// Arch CEF `LD_PRELOAD` ordering for `Web` wallpapers, and truncated diagnostic stderr log.
+fn spawn_scene_engine_process(args: &[String], kind: WallpaperKind) -> std::io::Result<Child> {
+    let mut cmd = Command::new("linux-wallpaperengine");
+    cmd.args(args)
+        .env("SDL_AUDIODRIVER", "pulseaudio")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .kill_on_drop(true);
+
+    if kind == WallpaperKind::Web {
+        const CEF_LIB: &str = "/opt/linux-wallpaperengine/libcef.so";
+        if Path::new(CEF_LIB).is_file() {
+            let existing = env::var("LD_PRELOAD").unwrap_or_default();
+            let already_present = existing
+                .split([':', ' ', '\t'])
+                .any(|entry| entry == CEF_LIB);
+            let next_preload = if already_present {
+                existing
+            } else if existing.trim().is_empty() {
+                CEF_LIB.to_string()
+            } else {
+                format!("{CEF_LIB} {existing}")
+            };
+            cmd.env("LD_PRELOAD", next_preload);
+        }
+    }
+
+    let log_path = runtime_scene_engine_log_path();
+    let stderr_io = match fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&log_path)
+    {
+        Ok(file) => {
+            let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
+            Stdio::from(file)
+        }
+        Err(_) => Stdio::null(),
+    };
+    cmd.stderr(stderr_io);
+    cmd.spawn()
 }
 
 fn write_runtime_renderer_pid(pid: u32) {
@@ -3191,19 +3864,60 @@ mod tests {
         assert_eq!(PlaylistInterval::Min30.duration_ms(), 1_800_000);
         assert_eq!(PlaylistInterval::Hour1.duration_ms(), 3_600_000);
 
-        // `linux-wallpaperengine` uses native Wayland fullscreen pause flag
-        let lwe_args = WallpaperBackendController::build_scene_engine_args_with_scaling(
+        // `linux-wallpaperengine` defaults to `--layer bottom` (preserves `wl_pointer` X-Ray input),
+        // uses valid `--disable-particles`, passes `--set-property`, and binds `--bg` to `--screen-root`.
+        let mut custom_prefs = WallpaperEnginePrefs::default();
+        assert_eq!(custom_prefs.sanitized_layer(), "bottom");
+        custom_prefs.particles = false;
+        custom_prefs.mouse = true;
+        custom_prefs.auto_mute = false;
+        let lwe_props = vec![
+            ("newproperty2".to_string(), "A1".to_string()),
+            ("xray".to_string(), "1".to_string()),
+        ];
+        let lwe_args = WallpaperBackendController::build_scene_engine_args_full(
             Some("DP-6"),
             Path::new("/wp/3093693276"),
+            WallpaperKind::Scene,
             None,
-            &WallpaperEnginePrefs::default(),
+            &custom_prefs,
+            &WallpaperAudioConfig::default(),
+            WallpaperFitMode::Center,
+            false,
+            &lwe_props,
+        );
+        assert_eq!(lwe_args[0], "--layer");
+        assert_eq!(lwe_args[1], "bottom");
+        assert!(lwe_args.contains(&"--hwdec".to_string()));
+        assert!(lwe_args.contains(&"--noautomute".to_string()));
+        assert!(lwe_args.contains(&"--disable-particles".to_string()));
+        assert!(!lwe_args.contains(&"--no-particles".to_string()));
+        assert!(lwe_args.contains(&"--fullscreen-pause-only-active".to_string()));
+        assert!(lwe_args.windows(2).any(|w| w == ["--set-property", "xray=1"]));
+        assert!(lwe_args.windows(2).any(|w| w == ["--set-property", "newproperty2=A1"]));
+        assert!(lwe_args.windows(4).any(|w| {
+            w == ["--screen-root", "DP-6", "--bg", "/wp/3093693276"]
+        }));
+        assert!(lwe_args.windows(4).any(|w| w == ["--scaling", "fit", "--clamp", "border"]));
+
+        // Background overview layer opt-in + Web flags when muted
+        custom_prefs.layer = "background".to_string();
+        let web_args = WallpaperBackendController::build_scene_engine_args_full(
+            Some("DP-6"),
+            Path::new("/wp/web1"),
+            WallpaperKind::Web,
+            None,
+            &custom_prefs,
             &WallpaperAudioConfig::default(),
             WallpaperFitMode::Cover,
-            false,
+            true,
+            &[],
         );
-        assert!(lwe_args.contains(&"--fullscreen-pause-only-active".to_string()));
-        assert!(lwe_args.contains(&"--layer".to_string()));
-        assert!(lwe_args.contains(&"background".to_string()));
+        assert!(web_args.windows(2).any(|w| w == ["--layer", "background"]));
+        assert!(web_args.contains(&"--silent".to_string()));
+        assert!(web_args.contains(&"--no-audio-processing".to_string()));
+        assert!(web_args.contains(&"--ozone-platform=wayland".to_string()));
+        assert!(web_args.contains(&"--mute-audio".to_string()));
 
         // Visible desktop in Gaming mode must NEVER freeze dynamic wallpaper
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -3216,6 +3930,91 @@ mod tests {
         assert!(!unoccluded.paused);
         let occluded = rt.block_on(ctrl.sync_smart_pause(true, PerfMode::Gaming, true));
         assert!(occluded.paused);
+    }
+
+    #[test]
+    fn hardcoded_local_dir_sha256_import_dedup_and_scene_properties_work() {
+        assert!(default_local_wallpapers_dir().ends_with("Pictures/Wallpapers"));
+
+        let tmp = env::temp_dir().join(format!(
+            "selandia-wp-dedup-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dest = tmp.join("Wallpapers");
+        let src_dir = tmp.join("Incoming");
+        fs::create_dir_all(&dest).unwrap();
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let src_a = src_dir.join("miku-a.png");
+        let src_b_dup = src_dir.join("miku-copy.png");
+        let src_c_unique = src_dir.join("miku-b.png");
+        fs::write(&src_a, b"PNG_PAYLOAD_IDENTICAL_001").unwrap();
+        fs::write(&src_b_dup, b"PNG_PAYLOAD_IDENTICAL_001").unwrap();
+        fs::write(&src_c_unique, b"PNG_PAYLOAD_DIFFERENT_002").unwrap();
+
+        let (first_path, copied1) = import_file_to_wallpapers_dir(&src_a, &dest).unwrap();
+        assert!(copied1);
+        assert!(first_path.is_file());
+
+        // Importing byte-identical file under a different filename skips copy & returns existing!
+        let (dup_path, copied2) = import_file_to_wallpapers_dir(&src_b_dup, &dest).unwrap();
+        assert!(!copied2);
+        assert_eq!(dup_path, first_path);
+
+        let (_, copied3) = import_file_to_wallpapers_dir(&src_c_unique, &dest).unwrap();
+        assert!(copied3);
+
+        // Manual duplicate dropped inside dir is removed by `deduplicate_local_wallpapers_dir`
+        fs::write(dest.join("z-manual-dup.png"), b"PNG_PAYLOAD_IDENTICAL_001").unwrap();
+        assert_eq!(deduplicate_local_wallpapers_dir(&dest).unwrap(), 1);
+        assert!(first_path.is_file());
+        assert!(!dest.join("z-manual-dup.png").exists());
+
+        // `parse_scene_properties` parses BOM JSON, strips HTML, keeps bool/combo/slider/color/textinput
+        let scene_dir = tmp.join("scene_xray");
+        fs::create_dir_all(&scene_dir).unwrap();
+        let pj = "\u{feff}{
+            \"title\": \"XRay Demo\",
+            \"type\": \"scene\",
+            \"general\": {
+                \"properties\": {
+                    \"schemecolor\": {\"order\": 0, \"text\": \"ui_browse_properties_scheme_color\", \"type\": \"color\", \"value\": \"0.5 0.6 0.7\"},
+                    \"xray\": {\"order\": 100, \"index\": 1, \"text\": \"<b>X-ray</b> &amp; Peek\", \"type\": \"bool\", \"value\": true},
+                    \"variant\": {\"order\": 101, \"index\": 2, \"text\": \"差分\", \"type\": \"combo\", \"value\": \"B1\", \"options\": [{\"label\": \"白丝\", \"value\": \"B1\"}, {\"label\": \"黑丝\", \"value\": \"A1\"}]},
+                    \"radius\": {\"order\": 102, \"index\": 3, \"text\": \"\", \"type\": \"slider\", \"min\": 0, \"max\": 1, \"step\": 0.1, \"precision\": 2, \"fraction\": true, \"value\": 0.3},
+                    \"banner\": {\"order\": 103, \"text\": \"<img src='spam.png'>\", \"type\": \"text\"}
+                }
+            }
+        }";
+        fs::write(scene_dir.join("project.json"), pj).unwrap();
+        let props = parse_scene_properties(&scene_dir);
+        assert_eq!(props.len(), 4);
+        assert_eq!(props[0].key, "schemecolor");
+        assert_eq!(props[1].key, "xray");
+        assert_eq!(props[1].label, "X-ray & Peek");
+        assert_eq!(props[2].key, "variant");
+        assert_eq!(props[3].key, "radius");
+        assert_eq!(props[3].label, "radius");
+
+        // `WallpaperStateFile` scene property round-trip + reset
+        let mut st = WallpaperStateFile::default();
+        st.set_scene_property("/wp/3093693276", "xray", "1");
+        st.set_scene_property("/wp/3093693276", "variant", "A1");
+        assert_eq!(
+            st.scene_properties_for("/wp/3093693276"),
+            vec![
+                ("variant".to_string(), "A1".to_string()),
+                ("xray".to_string(), "1".to_string()),
+            ]
+        );
+        assert!(st.reset_scene_properties("/wp/3093693276"));
+        assert!(st.scene_properties_for("/wp/3093693276").is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

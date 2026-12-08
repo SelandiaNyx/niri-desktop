@@ -1,7 +1,8 @@
 //! Domain 2 — Wallpapers & Dynamic Workshop (`StudioTab::Wallpapers`):
-//! - Wired to `selandia_sys::wallpaper_engine` (`WallpaperStateFile`, Steam Workshop `431960`, local dirs)
-//! - Filter chips (`全部 / 本地壁纸 / 创意工坊 / 静态图片 / 视频壁纸 / 动态场景 / 仅看收藏`) & keyword search
-//! - Local file & folder picker (`gtk4::FileDialog`), async thumbnail gallery, and Inspector pane
+//! - Strictly hardcoded local wallpaper directory: `~/Pictures/Wallpapers` (SHA-256 deduplicated import & scan)
+//! - Wired to `selandia_sys::wallpaper_engine` (`WallpaperStateFile`, Steam Workshop `431960`)
+//! - Filter chips (`全部 / 本地壁纸 / 创意工坊 / 静态图片 / 视频壁纸 / 动态场景 / 仅看收藏`), rating toggles & keyword search
+//! - Dynamic Scene Engine & `project.json` Properties (`--layer bottom` for interactive X-Ray, mouse, parallax, particles, FPS, bool/combo/slider/color/text)
 //! - Multi-resolution display adaptation (`智能适配 / 完整显示 / 等比填充 / 拉伸铺满 / 原始居中`),
 //!   per-wallpaper alignment override, horizontal/vertical focal alignment, zoom slider, and ambient blur fill
 //! - Playlist timer (`关闭 / 5分钟 / 15分钟 / 30分钟 / 1小时`) & Shuffle switch
@@ -17,9 +18,11 @@ use gtk4::prelude::*;
 use selandia_design::tr;
 use selandia_ipc::{DaemonRequest, DaemonResponse, IpcClient, UiLocale};
 use selandia_sys::{
-    NiriOutput, PlaylistInterval, PlaylistOrder, WallpaperFitMode, WallpaperItem, WallpaperKind,
-    WallpaperLibraryFilter, WallpaperSource, WallpaperStateFile, describe_standalone_media_file,
-    filter_wallpaper_items, resolve_effective_fit_mode, scan_wallpaper_library,
+    NiriOutput, PlaylistInterval, PlaylistOrder, ScenePropertyKind, WallpaperFitMode,
+    WallpaperItem, WallpaperKind, WallpaperLibraryFilter, WallpaperSource, WallpaperStateFile,
+    deduplicate_local_wallpapers_dir, default_local_wallpapers_dir, describe_standalone_media_file,
+    filter_wallpaper_items, import_file_to_local_wallpapers_dir, parse_scene_properties,
+    resolve_effective_fit_mode, scan_wallpaper_library,
 };
 
 use crate::domains::{
@@ -158,22 +161,22 @@ pub fn build_wallpapers_domain(
     set_pointer(&cycle_btn);
     gal_actions.append(&cycle_btn);
 
-    // Local wallpaper toolbar (Choose Local File / Add Local Folder / Rescan / Search)
+    // Strictly fixed local wallpaper toolbar (`~/Pictures/Wallpapers`, SHA-256 deduplicated)
     let local_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     local_bar.set_hexpand(true);
 
-    let pick_file_btn = gtk4::Button::with_label(tr(loc, "选择本地文件", "Choose File"));
-    pick_file_btn.add_css_class("nyx-pill-btn");
-    pick_file_btn.add_css_class("active");
-    set_pointer(&pick_file_btn);
-    local_bar.append(&pick_file_btn);
+    let import_file_btn = gtk4::Button::with_label(tr(loc, "导入本地壁纸", "Import Wallpaper"));
+    import_file_btn.add_css_class("nyx-pill-btn");
+    import_file_btn.add_css_class("active");
+    set_pointer(&import_file_btn);
+    local_bar.append(&import_file_btn);
 
-    let add_folder_btn = gtk4::Button::with_label(tr(loc, "添加本地目录", "Add Folder"));
-    add_folder_btn.add_css_class("nyx-pill-btn");
-    set_pointer(&add_folder_btn);
-    local_bar.append(&add_folder_btn);
+    let open_dir_btn = gtk4::Button::with_label(tr(loc, "打开目录", "Open Folder"));
+    open_dir_btn.add_css_class("nyx-pill-btn");
+    set_pointer(&open_dir_btn);
+    local_bar.append(&open_dir_btn);
 
-    let rescan_btn = gtk4::Button::with_label(tr(loc, "重新扫描", "Rescan"));
+    let rescan_btn = gtk4::Button::with_label(tr(loc, "去重并扫描", "Dedupe & Scan"));
     rescan_btn.add_css_class("nyx-pill-btn");
     set_pointer(&rescan_btn);
     local_bar.append(&rescan_btn);
@@ -189,10 +192,37 @@ pub fn build_wallpapers_domain(
     local_bar.append(&search_entry);
     gal_body.append(&local_bar);
 
-    // Custom local roots strip (removable chips for folders/files saved in wallpaper.json)
-    let roots_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    roots_row.set_hexpand(true);
-    gal_body.append(&roots_row);
+    // Locked directory badge + Steam Workshop rating filter toggles
+    let meta_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    meta_strip.set_hexpand(true);
+
+    let fixed_dir_lbl = gtk4::Label::new(Some(tr(loc, "本地目录（固定）：", "Local directory (fixed):")));
+    fixed_dir_lbl.add_css_class("nyx-caption");
+    meta_strip.append(&fixed_dir_lbl);
+
+    let fixed_dir_full = default_local_wallpapers_dir().display().to_string();
+    let fixed_dir_badge = gtk4::Label::new(Some("~/Pictures/Wallpapers"));
+    fixed_dir_badge.add_css_class("nyx-badge");
+    fixed_dir_badge.add_css_class("nyx-user-content");
+    fixed_dir_badge.set_tooltip_text(Some(&fixed_dir_full));
+    meta_strip.append(&fixed_dir_badge);
+
+    let strip_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    strip_spacer.set_hexpand(true);
+    meta_strip.append(&strip_spacer);
+
+    let rating_lbl = gtk4::Label::new(Some(tr(loc, "工坊分级：", "Workshop rating:")));
+    rating_lbl.add_css_class("nyx-caption");
+    meta_strip.append(&rating_lbl);
+
+    let init_rf = initial.wallpaper_state.rating_filter.clone();
+    let rf_everyone_btn = make_pill_button(tr(loc, "全年龄", "Everyone"), init_rf.everyone);
+    let rf_question_btn = make_pill_button(tr(loc, "轻度", "Questionable"), init_rf.questionable);
+    let rf_mature_btn = make_pill_button(tr(loc, "成人", "Mature"), init_rf.mature);
+    meta_strip.append(&rf_everyone_btn);
+    meta_strip.append(&rf_question_btn);
+    meta_strip.append(&rf_mature_btn);
+    gal_body.append(&meta_strip);
 
     // Source & media-type filter chips
     let filter_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -363,6 +393,655 @@ pub fn build_wallpapers_domain(
     split.append(&inspector);
     gal_body.append(&split);
     page.append(&gal_card);
+
+    // ========================================================================
+    // Card 1B: Dynamic Scene Engine (`linux-wallpaperengine`) & X-Ray Properties
+    // ========================================================================
+    let (scene_card, scene_actions, scene_body) = build_section_card(
+        tr(
+            loc,
+            "动态场景引擎与 X-Ray 属性",
+            "Dynamic Scene Engine & X-Ray Properties",
+        ),
+        Some(tr(
+            loc,
+            "使用“底部交互层”以在空白桌面接收鼠标事件（启用 X-Ray 透视、眼动与视差）；修改下方属性后自动同步生效。",
+            "Use the Bottom Interactive Layer to receive pointer input on exposed desktop areas (X-Ray, eye tracking, parallax); changes sync live.",
+        )),
+    );
+    coord.register_card("wallpapers-scene", &scroller, &scene_card);
+
+    let init_eng = initial.wallpaper_state.engine.clone();
+    let init_layer_is_bottom = init_eng.sanitized_layer() == "bottom";
+    let scene_layer_badge = gtk4::Label::new(Some(format_scene_layer_badge(
+        init_layer_is_bottom,
+        init_eng.mouse,
+        loc,
+    )));
+    scene_layer_badge.add_css_class("nyx-badge");
+    if init_layer_is_bottom && init_eng.mouse {
+        scene_layer_badge.add_css_class("nyx-badge-accent");
+    }
+    scene_actions.append(&scene_layer_badge);
+
+    let reset_scene_props_btn =
+        gtk4::Button::with_label(tr(loc, "重置场景属性", "Reset Scene Props"));
+    reset_scene_props_btn.add_css_class("nyx-pill-btn");
+    reset_scene_props_btn.set_visible(false);
+    set_pointer(&reset_scene_props_btn);
+    scene_actions.append(&reset_scene_props_btn);
+
+    // Layer toggle + FPS pills row
+    let engine_top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    engine_top_row.set_hexpand(true);
+    let layer_lbl = gtk4::Label::new(Some(tr(loc, "渲染层级：", "Layer:")));
+    layer_lbl.add_css_class("nyx-caption");
+    engine_top_row.append(&layer_lbl);
+
+    let layer_bottom_btn = make_pill_button(
+        tr(loc, "底部交互层（支持 X-Ray）", "Bottom (X-Ray Input)"),
+        init_layer_is_bottom,
+    );
+    let layer_bg_btn = make_pill_button(
+        tr(loc, "背景概览层", "Background (Overview)"),
+        !init_layer_is_bottom,
+    );
+    engine_top_row.append(&layer_bottom_btn);
+    engine_top_row.append(&layer_bg_btn);
+
+    let eng_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    eng_spacer.set_hexpand(true);
+    engine_top_row.append(&eng_spacer);
+
+    let fps_lbl = gtk4::Label::new(Some(tr(loc, "帧率上限：", "Target FPS:")));
+    fps_lbl.add_css_class("nyx-caption");
+    engine_top_row.append(&fps_lbl);
+
+    let fps_choices: [u32; 5] = [30, 60, 120, 144, 160];
+    let fps_btns: Rc<RefCell<Vec<(u32, gtk4::Button)>>> = Rc::new(RefCell::new(Vec::new()));
+    for fps in fps_choices {
+        let b = make_pill_button(&format!("{fps} FPS"), init_eng.fps == fps);
+        b.add_css_class("nyx-tabular");
+        engine_top_row.append(&b);
+        fps_btns.borrow_mut().push((fps, b));
+    }
+    scene_body.append(&engine_top_row);
+
+    // Interactive switches: Mouse (X-Ray / eye tracking), Parallax, Particles
+    let eng_switches_grid = gtk4::Grid::builder()
+        .column_spacing(10)
+        .row_spacing(8)
+        .column_homogeneous(true)
+        .hexpand(true)
+        .build();
+
+    let (mouse_card, mouse_switch) = build_toggle_subcard(
+        tr(loc, "鼠标交互（X-Ray / 眼动）", "Mouse Input (X-Ray / Eye)"),
+        tr(
+            loc,
+            "将桌面光标坐标传递给动态场景",
+            "Forward pointer motion to live scenes",
+        ),
+        init_eng.mouse,
+    );
+    let (parallax_card, parallax_switch) = build_toggle_subcard(
+        tr(loc, "视差效果", "Depth Parallax"),
+        tr(
+            loc,
+            "随光标轻微平移多层景深画面",
+            "Shift depth layers with cursor offset",
+        ),
+        init_eng.parallax,
+    );
+    let (particles_card, particles_switch) = build_toggle_subcard(
+        tr(loc, "粒子特效", "Particle Effects"),
+        tr(
+            loc,
+            "渲染花瓣、光点、雪花等动态粒子",
+            "Render petals, glow dust, and snow particles",
+        ),
+        init_eng.particles,
+    );
+    eng_switches_grid.attach(&mouse_card, 0, 0, 1, 1);
+    eng_switches_grid.attach(&parallax_card, 1, 0, 1, 1);
+    eng_switches_grid.attach(&particles_card, 2, 0, 1, 1);
+    scene_body.append(&eng_switches_grid);
+
+    // Per-scene dynamic `project.json` properties container
+    let scene_props_hdr_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let scene_props_hdr = gtk4::Label::new(Some(tr(
+        loc,
+        "当前选中场景自定义属性",
+        "Selected Scene Properties",
+    )));
+    scene_props_hdr.add_css_class("nyx-nav-title");
+    scene_props_hdr.set_halign(gtk4::Align::Start);
+    scene_props_hdr_row.append(&scene_props_hdr);
+
+    let scene_props_item_badge = gtk4::Label::new(None);
+    scene_props_item_badge.add_css_class("nyx-badge");
+    scene_props_item_badge.add_css_class("nyx-user-content");
+    scene_props_item_badge.set_visible(false);
+    scene_props_hdr_row.append(&scene_props_item_badge);
+    scene_body.append(&scene_props_hdr_row);
+
+    let scene_props_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    scene_props_box.set_hexpand(true);
+    scene_body.append(&scene_props_box);
+
+    page.append(&scene_card);
+
+    // Debounced live scene-engine & `scene_properties` persister + IPC reload (`WallpaperReloadDisplay`)
+    let scene_sync_seq = Rc::new(Cell::new(0_u64));
+    let persist_scene_and_sync: Rc<dyn Fn(u64)> = {
+        let rt = runtime.clone();
+        let st_ref = Rc::clone(&wp_state);
+        let seq_ref = Rc::clone(&scene_sync_seq);
+        let layer_badge = scene_layer_badge.clone();
+
+        Rc::new(move |debounce_ms: u64| {
+            {
+                let g = st_ref.borrow();
+                let is_bottom = g.engine.sanitized_layer() == "bottom";
+                layer_badge.set_text(format_scene_layer_badge(is_bottom, g.engine.mouse, loc));
+                if is_bottom && g.engine.mouse {
+                    layer_badge.add_css_class("nyx-badge-accent");
+                } else {
+                    layer_badge.remove_css_class("nyx-badge-accent");
+                }
+            }
+            if rt.read_only_mode {
+                return;
+            }
+            let seq = seq_ref.get().wrapping_add(1);
+            seq_ref.set(seq);
+            let dispatch = {
+                let rt_c = rt.clone();
+                let st_c = Rc::clone(&st_ref);
+                move || {
+                    let (eng, sc_props) = {
+                        let g = st_c.borrow();
+                        (g.engine.clone(), g.extra.get("scene_properties").cloned())
+                    };
+                    let ctrl = Arc::clone(&rt_c.wallpaper_ctrl);
+                    let sock = rt_c.socket_path.clone();
+                    rt_c.tokio_rt.spawn(async move {
+                        {
+                            let mut guard = ctrl.lock().await;
+                            guard.state_mut().engine = eng;
+                            if let Some(sp) = sc_props {
+                                guard
+                                    .state_mut()
+                                    .extra
+                                    .insert("scene_properties".to_string(), sp);
+                            } else {
+                                guard.state_mut().extra.remove("scene_properties");
+                            }
+                            let _ = guard.save_state();
+                        }
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(900),
+                            IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
+                        )
+                        .await;
+                    });
+                }
+            };
+            if debounce_ms == 0 {
+                dispatch();
+            } else {
+                let seq_check = Rc::clone(&seq_ref);
+                glib::timeout_add_local_once(Duration::from_millis(debounce_ms), move || {
+                    if seq_check.get() == seq {
+                        dispatch();
+                    }
+                });
+            }
+        })
+    };
+
+    // Wire engine layer pills, FPS pills, and interactive switches
+    {
+        let st_ref = Rc::clone(&wp_state);
+        let b_bot = layer_bottom_btn.clone();
+        let b_bg = layer_bg_btn.clone();
+        let sync_fn = Rc::clone(&persist_scene_and_sync);
+        layer_bottom_btn.connect_clicked(move |_| {
+            set_pill_active(&b_bot, true);
+            set_pill_active(&b_bg, false);
+            st_ref.borrow_mut().engine.layer = "bottom".to_string();
+            sync_fn(0);
+        });
+    }
+    {
+        let st_ref = Rc::clone(&wp_state);
+        let b_bot = layer_bottom_btn.clone();
+        let b_bg = layer_bg_btn.clone();
+        let sync_fn = Rc::clone(&persist_scene_and_sync);
+        layer_bg_btn.connect_clicked(move |_| {
+            set_pill_active(&b_bot, false);
+            set_pill_active(&b_bg, true);
+            st_ref.borrow_mut().engine.layer = "background".to_string();
+            sync_fn(0);
+        });
+    }
+    for (fps, btn) in fps_btns.borrow().iter() {
+        let target_fps = *fps;
+        let all_f = Rc::clone(&fps_btns);
+        let st_ref = Rc::clone(&wp_state);
+        let sync_fn = Rc::clone(&persist_scene_and_sync);
+        btn.connect_clicked(move |_| {
+            for (f, b) in all_f.borrow().iter() {
+                set_pill_active(b, *f == target_fps);
+            }
+            st_ref.borrow_mut().engine.fps = target_fps;
+            sync_fn(0);
+        });
+    }
+    {
+        let st_ref = Rc::clone(&wp_state);
+        let sync_fn = Rc::clone(&persist_scene_and_sync);
+        mouse_switch.connect_state_set(move |_, active| {
+            st_ref.borrow_mut().engine.mouse = active;
+            sync_fn(0);
+            glib::Propagation::Proceed
+        });
+    }
+    {
+        let st_ref = Rc::clone(&wp_state);
+        let sync_fn = Rc::clone(&persist_scene_and_sync);
+        parallax_switch.connect_state_set(move |_, active| {
+            st_ref.borrow_mut().engine.parallax = active;
+            sync_fn(0);
+            glib::Propagation::Proceed
+        });
+    }
+    {
+        let st_ref = Rc::clone(&wp_state);
+        let sync_fn = Rc::clone(&persist_scene_and_sync);
+        particles_switch.connect_state_set(move |_, active| {
+            st_ref.borrow_mut().engine.particles = active;
+            sync_fn(0);
+            glib::Propagation::Proceed
+        });
+    }
+
+    // Track last rendered scene key so display/fit slider drags do not recreate scene widgets.
+    let rendered_scene_key: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    type ScenePropsRebuilder = Rc<dyn Fn(Option<(&WallpaperItem, &str)>, bool)>;
+    let rebuild_scene_props: ScenePropsRebuilder = {
+        let st_ref = Rc::clone(&wp_state);
+        let box_w = scene_props_box.clone();
+        let item_badge = scene_props_item_badge.clone();
+        let reset_btn = reset_scene_props_btn.clone();
+        let cache_key = Rc::clone(&rendered_scene_key);
+        let sync_fn = Rc::clone(&persist_scene_and_sync);
+
+        Rc::new(move |selected: Option<(&WallpaperItem, &str)>, force: bool| {
+            let next_key = selected.map(|(it, _)| it.canonical_key.clone());
+            if !force && *cache_key.borrow() == next_key {
+                return;
+            }
+            *cache_key.borrow_mut() = next_key;
+
+            while let Some(child) = box_w.first_child() {
+                box_w.remove(&child);
+            }
+
+            let Some((item, display_title)) = selected else {
+                item_badge.set_visible(false);
+                reset_btn.set_visible(false);
+                let hint = gtk4::Label::new(Some(tr(
+                    loc,
+                    "请在上方选择一张动态场景壁纸以查看和调节属性。",
+                    "Select a dynamic scene wallpaper above to inspect and adjust properties.",
+                )));
+                hint.add_css_class("nyx-caption");
+                hint.set_halign(gtk4::Align::Start);
+                box_w.append(&hint);
+                return;
+            };
+
+            if !matches!(item.kind, WallpaperKind::Scene | WallpaperKind::Web) {
+                item_badge.set_visible(false);
+                reset_btn.set_visible(false);
+                let hint = gtk4::Label::new(Some(tr(
+                    loc,
+                    "当前选中的是静态图片或视频壁纸；选中任意动态场景后，将在此显示 X-Ray、差分、眼动与滑块等专属属性。",
+                    "Selected item is a static image or video; pick any dynamic scene to adjust X-Ray, variants, eye tracking, and sliders.",
+                )));
+                hint.add_css_class("nyx-caption");
+                hint.set_halign(gtk4::Align::Start);
+                hint.set_wrap(true);
+                hint.set_xalign(0.0);
+                box_w.append(&hint);
+                return;
+            }
+
+            item_badge.set_text(display_title);
+            item_badge.set_visible(true);
+            let proj_dir = item
+                .project_dir
+                .as_deref()
+                .unwrap_or(item.media_path.as_path());
+            let defs = parse_scene_properties(proj_dir);
+            if defs.is_empty() {
+                reset_btn.set_visible(false);
+                let hint = gtk4::Label::new(Some(tr(
+                    loc,
+                    "此动态场景未声明额外自定义属性（仍支持上方的底部交互层、鼠标、视差与粒子开关）。",
+                    "This scene declares no extra custom properties (layer, mouse, parallax, and particle toggles above still apply).",
+                )));
+                hint.add_css_class("nyx-caption");
+                hint.set_halign(gtk4::Align::Start);
+                hint.set_wrap(true);
+                hint.set_xalign(0.0);
+                box_w.append(&hint);
+                return;
+            }
+
+            reset_btn.set_visible(true);
+            let canonical_key = item.canonical_key.clone();
+            let grid = gtk4::Grid::builder()
+                .column_spacing(10)
+                .row_spacing(8)
+                .column_homogeneous(true)
+                .hexpand(true)
+                .build();
+            let mut row_idx: i32 = 0;
+            let mut col_idx: i32 = 0;
+
+            for def in defs {
+                let saved_val = st_ref.borrow().scene_property_value(&canonical_key, &def.key);
+                let is_scheme = def.key == "schemecolor";
+                let label_text: String = if is_scheme {
+                    tr(loc, "配色方案", "Scheme Color").to_string()
+                } else {
+                    def.label.clone()
+                };
+
+                let (widget, span_full) = match def.kind {
+                    ScenePropertyKind::Bool { default } => {
+                        let active = saved_val.as_deref().map_or(default, |s| {
+                            matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                        });
+                        let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                        card.add_css_class("nyx-subcard");
+                        card.set_hexpand(true);
+                        let lbl = gtk4::Label::new(Some(&label_text));
+                        lbl.add_css_class("nyx-nav-title");
+                        if !is_scheme {
+                            lbl.add_css_class("nyx-user-content");
+                        }
+                        lbl.set_halign(gtk4::Align::Start);
+                        lbl.set_hexpand(true);
+                        configure_ellipsize(&lbl, 26);
+                        lbl.set_tooltip_text(Some(&label_text));
+                        let sw = gtk4::Switch::builder()
+                            .active(active)
+                            .valign(gtk4::Align::Center)
+                            .build();
+                        set_pointer(&sw);
+                        let st_c = Rc::clone(&st_ref);
+                        let ck = canonical_key.clone();
+                        let pk = def.key.clone();
+                        let sync_c = Rc::clone(&sync_fn);
+                        sw.connect_state_set(move |_, is_on| {
+                            st_c.borrow_mut()
+                                .set_scene_property(&ck, &pk, if is_on { "1" } else { "0" });
+                            sync_c(0);
+                            glib::Propagation::Proceed
+                        });
+                        card.append(&lbl);
+                        card.append(&sw);
+                        (card, false)
+                    }
+                    ScenePropertyKind::Slider {
+                        default,
+                        min,
+                        max,
+                        step,
+                        precision,
+                    } => {
+                        let cur = saved_val
+                            .as_deref()
+                            .and_then(|s| s.trim().parse::<f64>().ok())
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(default)
+                            .clamp(min, max);
+                        let prec = usize::from(precision);
+                        let (card, scale, val_lbl) = build_fit_slider_card(
+                            &label_text,
+                            min,
+                            max,
+                            step,
+                            cur,
+                            format!("{cur:.prec$}"),
+                        );
+                        if !is_scheme
+                            && let Some(top_row) = card.first_child()
+                            && let Some(lbl_w) = top_row.first_child()
+                        {
+                            lbl_w.add_css_class("nyx-user-content");
+                        }
+                        let st_c = Rc::clone(&st_ref);
+                        let ck = canonical_key.clone();
+                        let pk = def.key.clone();
+                        let sync_c = Rc::clone(&sync_fn);
+                        scale.connect_value_changed(move |sc| {
+                            let v = sc.value().clamp(min, max);
+                            let formatted = format_scene_slider_value(v, prec);
+                            val_lbl.set_text(&formatted);
+                            st_c.borrow_mut().set_scene_property(&ck, &pk, &formatted);
+                            sync_c(180);
+                        });
+                        (card, false)
+                    }
+                    ScenePropertyKind::Combo { default, options } => {
+                        let cur = saved_val.unwrap_or(default);
+                        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+                        card.add_css_class("nyx-subcard");
+                        card.set_hexpand(true);
+                        let lbl = gtk4::Label::new(Some(&label_text));
+                        lbl.add_css_class("nyx-nav-title");
+                        if !is_scheme {
+                            lbl.add_css_class("nyx-user-content");
+                        }
+                        lbl.set_halign(gtk4::Align::Start);
+                        card.append(&lbl);
+
+                        let flow_opts = gtk4::FlowBox::builder()
+                            .selection_mode(gtk4::SelectionMode::None)
+                            .column_spacing(6)
+                            .row_spacing(6)
+                            .max_children_per_line(8)
+                            .min_children_per_line(2)
+                            .hexpand(true)
+                            .build();
+                        let opt_btns: Rc<RefCell<Vec<(String, gtk4::Button)>>> =
+                            Rc::new(RefCell::new(Vec::new()));
+                        for opt in options {
+                            let b = make_pill_button(&opt.label, opt.value == cur);
+                            b.add_css_class("nyx-user-content");
+                            b.set_tooltip_text(Some(&opt.value));
+                            flow_opts.insert(&b, -1);
+                            opt_btns.borrow_mut().push((opt.value, b));
+                        }
+                        for (val_str, btn) in opt_btns.borrow().iter() {
+                            let target_val = val_str.clone();
+                            let all_b = Rc::clone(&opt_btns);
+                            let st_c = Rc::clone(&st_ref);
+                            let ck = canonical_key.clone();
+                            let pk = def.key.clone();
+                            let sync_c = Rc::clone(&sync_fn);
+                            btn.connect_clicked(move |_| {
+                                for (v, b) in all_b.borrow().iter() {
+                                    set_pill_active(b, v == &target_val);
+                                }
+                                st_c.borrow_mut().set_scene_property(&ck, &pk, &target_val);
+                                sync_c(0);
+                            });
+                        }
+                        card.append(&flow_opts);
+                        (card, true)
+                    }
+                    ScenePropertyKind::Color { default } => {
+                        let cur = saved_val.unwrap_or(default);
+                        let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                        card.add_css_class("nyx-subcard");
+                        card.set_hexpand(true);
+
+                        let rgb_state = Rc::new(Cell::new(parse_lwe_rgb_tuple(&cur)));
+                        let swatch = gtk4::DrawingArea::new();
+                        swatch.set_content_width(18);
+                        swatch.set_content_height(18);
+                        swatch.set_valign(gtk4::Align::Center);
+                        let rgb_draw = Rc::clone(&rgb_state);
+                        swatch.set_draw_func(move |_, cr, w, h| {
+                            let (r, g, b) = rgb_draw.get();
+                            cr.set_source_rgb(r, g, b);
+                            cr.rectangle(0.0, 0.0, f64::from(w), f64::from(h));
+                            let _ = cr.fill();
+                        });
+
+                        let lbl = gtk4::Label::new(Some(&label_text));
+                        lbl.add_css_class("nyx-caption");
+                        if !is_scheme {
+                            lbl.add_css_class("nyx-user-content");
+                        }
+                        lbl.set_halign(gtk4::Align::Start);
+                        configure_ellipsize(&lbl, 18);
+
+                        let entry = gtk4::Entry::builder()
+                            .text(&cur)
+                            .hexpand(true)
+                            .max_width_chars(22)
+                            .build();
+                        entry.add_css_class("nyx-user-content");
+                        entry.add_css_class("nyx-tabular");
+
+                        let apply_btn = gtk4::Button::with_label(tr(loc, "应用", "Apply"));
+                        apply_btn.add_css_class("nyx-pill-btn");
+                        set_pointer(&apply_btn);
+
+                        let commit_color = {
+                            let entry_c = entry.clone();
+                            let sw_c = swatch.clone();
+                            let rgb_c = Rc::clone(&rgb_state);
+                            let st_c = Rc::clone(&st_ref);
+                            let ck = canonical_key.clone();
+                            let pk = def.key.clone();
+                            let sync_c = Rc::clone(&sync_fn);
+                            Rc::new(move || {
+                                let (r, g, b) = parse_lwe_rgb_tuple(&entry_c.text());
+                                let norm = format!("{r:.4} {g:.4} {b:.4}");
+                                rgb_c.set((r, g, b));
+                                entry_c.set_text(&norm);
+                                sw_c.queue_draw();
+                                st_c.borrow_mut().set_scene_property(&ck, &pk, &norm);
+                                sync_c(0);
+                            })
+                        };
+                        {
+                            let c = Rc::clone(&commit_color);
+                            apply_btn.connect_clicked(move |_| c());
+                        }
+                        {
+                            let c = Rc::clone(&commit_color);
+                            entry.connect_activate(move |_| c());
+                        }
+
+                        card.append(&swatch);
+                        card.append(&lbl);
+                        card.append(&entry);
+                        card.append(&apply_btn);
+                        (card, false)
+                    }
+                    ScenePropertyKind::Text { default } => {
+                        let cur = saved_val.unwrap_or(default);
+                        let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                        card.add_css_class("nyx-subcard");
+                        card.set_hexpand(true);
+                        let lbl = gtk4::Label::new(Some(&label_text));
+                        lbl.add_css_class("nyx-caption");
+                        lbl.add_css_class("nyx-user-content");
+                        configure_ellipsize(&lbl, 18);
+                        let entry = gtk4::Entry::builder().text(&cur).hexpand(true).build();
+                        entry.add_css_class("nyx-user-content");
+                        let apply_btn = gtk4::Button::with_label(tr(loc, "应用", "Apply"));
+                        apply_btn.add_css_class("nyx-pill-btn");
+                        set_pointer(&apply_btn);
+                        let commit_txt = {
+                            let entry_c = entry.clone();
+                            let st_c = Rc::clone(&st_ref);
+                            let ck = canonical_key.clone();
+                            let pk = def.key.clone();
+                            let sync_c = Rc::clone(&sync_fn);
+                            Rc::new(move || {
+                                let txt = entry_c.text().to_string();
+                                st_c.borrow_mut().set_scene_property(&ck, &pk, &txt);
+                                sync_c(0);
+                            })
+                        };
+                        {
+                            let c = Rc::clone(&commit_txt);
+                            apply_btn.connect_clicked(move |_| c());
+                        }
+                        {
+                            let c = Rc::clone(&commit_txt);
+                            entry.connect_activate(move |_| c());
+                        }
+                        card.append(&lbl);
+                        card.append(&entry);
+                        card.append(&apply_btn);
+                        (card, true)
+                    }
+                };
+
+                if span_full {
+                    if col_idx > 0 {
+                        row_idx += 1;
+                        col_idx = 0;
+                    }
+                    grid.attach(&widget, 0, row_idx, 2, 1);
+                    row_idx += 1;
+                } else {
+                    grid.attach(&widget, col_idx, row_idx, 1, 1);
+                    col_idx += 1;
+                    if col_idx >= 2 {
+                        col_idx = 0;
+                        row_idx += 1;
+                    }
+                }
+            }
+            box_w.append(&grid);
+        })
+    };
+
+    // Wire `Reset Scene Props` button
+    {
+        let lib_ref = Rc::clone(&library_items);
+        let st_ref = Rc::clone(&wp_state);
+        let sel_ref = Rc::clone(&selected_key);
+        let reb_props = Rc::clone(&rebuild_scene_props);
+        let sync_fn = Rc::clone(&persist_scene_and_sync);
+        reset_scene_props_btn.connect_clicked(move |_| {
+            let Some(key) = sel_ref.borrow().clone() else {
+                return;
+            };
+            st_ref.borrow_mut().reset_scene_properties(&key);
+            let items = lib_ref.borrow();
+            let found = items
+                .iter()
+                .enumerate()
+                .find(|(_, it)| it.canonical_key == key || it.media_path.to_string_lossy() == key);
+            if let Some((idx, it)) = found {
+                let title = localize_wallpaper_title(it, idx, loc);
+                reb_props(Some((it, &title)), true);
+            }
+            sync_fn(0);
+        });
+    }
 
     // ========================================================================
     // Card 2: Multi-Resolution Display Fit, Focal Alignment, Zoom & Ambient Blur
@@ -656,6 +1335,7 @@ pub fn build_wallpapers_domain(
         let insp_tags = insp_tags.clone();
         let insp_fit_hint = insp_fit_hint.clone();
         let fav_btn = fav_btn.clone();
+        let reb_scene = Rc::clone(&rebuild_scene_props);
 
         Rc::new(move || {
             let items = lib_ref.borrow();
@@ -674,10 +1354,12 @@ pub fn build_wallpapers_domain(
                 insp_title.set_text(tr(loc, "暂无匹配壁纸", "No Matching Wallpapers"));
                 insp_title.set_tooltip_text(None);
                 insp_fit_hint.set_text("");
+                reb_scene(None, false);
                 return;
             };
 
             let display_title = localize_wallpaper_title(item, idx, loc);
+            reb_scene(Some((item, &display_title)), false);
             insp_title.set_text(&display_title);
             insp_title.set_tooltip_text(Some(&display_title));
             insp_kind_badge.set_text(wallpaper_kind_label(item.kind, loc));
@@ -787,10 +1469,10 @@ pub fn build_wallpapers_domain(
                     FilterChip::All
                     | FilterChip::LocalOnly
                     | FilterChip::WorkshopOnly
+                    | FilterChip::Scene
                     | FilterChip::FavoritesOnly => None,
                     FilterChip::StaticImage => Some(WallpaperKind::Image),
                     FilterChip::Video => Some(WallpaperKind::Video),
-                    FilterChip::Scene => Some(WallpaperKind::Scene),
                 },
                 source: match chip {
                     FilterChip::LocalOnly => Some(WallpaperSource::Local),
@@ -810,6 +1492,9 @@ pub fn build_wallpapers_domain(
                 .count();
             let mut filtered =
                 filter_wallpaper_items(&items_guard, &filter, &st_guard.rating_filter);
+            if chip == FilterChip::Scene {
+                filtered.retain(|i| matches!(i.kind, WallpaperKind::Scene | WallpaperKind::Web));
+            }
             if chip == FilterChip::All {
                 // Keep favorited items first, then surface user local wallpapers before long Workshop lists
                 filtered.sort_by(|a, b| {
@@ -895,16 +1580,17 @@ pub fn build_wallpapers_domain(
 
     rebuild_gallery();
 
-    // Shared async library rescan helper (used by Add Folder / Remove Folder / Rescan)
-    let trigger_rescan: Rc<dyn Fn(Option<String>)> = {
+    // Shared async library rescan + SHA-256 local deduplication helper
+    let trigger_rescan: Rc<dyn Fn(Option<String>, bool)> = {
         let rt = runtime.clone();
         let lib_ref = Rc::clone(&library_items);
         let st_ref = Rc::clone(&wp_state);
         let sel_ref = Rc::clone(&selected_key);
         let reb = Rc::clone(&rebuild_gallery);
         let status_lbl = insp_status.clone();
-        Rc::new(move |select_after: Option<String>| {
+        Rc::new(move |select_after: Option<String>, dedupe_disk: bool| {
             let snap = st_ref.borrow().clone();
+            let ro = rt.read_only_mode;
             let lib_c = Rc::clone(&lib_ref);
             let sel_c = Rc::clone(&sel_ref);
             let reb_c = Rc::clone(&reb);
@@ -912,12 +1598,20 @@ pub fn build_wallpapers_domain(
             status_lbl.set_text(tr(loc, "正在扫描壁纸目录…", "Scanning wallpaper library..."));
             rt.spawn_on_main(
                 async move {
-                    tokio::task::spawn_blocking(move || scan_wallpaper_library(&snap, &[]))
-                        .await
-                        .ok()
+                    tokio::task::spawn_blocking(move || {
+                        let removed = if dedupe_disk && !ro {
+                            deduplicate_local_wallpapers_dir(&default_local_wallpapers_dir())
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        (scan_wallpaper_library(&snap, &[]), removed)
+                    })
+                    .await
+                    .ok()
                 },
                 move |res| {
-                    if let Some(scanned) = res {
+                    if let Some((scanned, removed)) = res {
                         let local_n = scanned
                             .items
                             .iter()
@@ -929,12 +1623,18 @@ pub fn build_wallpapers_domain(
                             *sel_c.borrow_mut() = Some(k);
                         }
                         reb_c();
-                        status_c.set_text(&match loc {
-                            UiLocale::ZhCn => {
-                                format!("扫描完成：共 {total_n} 项（本地 {local_n} 项）。")
+                        status_c.set_text(&match (loc, removed) {
+                            (UiLocale::ZhCn, 0) => {
+                                format!("扫描完成：共 {total_n} 项（本地 {local_n} 项，无重复）。")
                             }
-                            UiLocale::EnUs => {
-                                format!("Scan complete: {total_n} items ({local_n} local).")
+                            (UiLocale::ZhCn, n) => {
+                                format!("扫描完成：共 {total_n} 项（本地 {local_n} 项，已去重 {n} 个重复文件）。")
+                            }
+                            (UiLocale::EnUs, 0) => {
+                                format!("Scan complete: {total_n} items ({local_n} local, no duplicates).")
+                            }
+                            (UiLocale::EnUs, n) => {
+                                format!("Scan complete: {total_n} items ({local_n} local, removed {n} duplicates).")
                             }
                         });
                     }
@@ -943,74 +1643,71 @@ pub fn build_wallpapers_domain(
         })
     };
 
-    // Custom local folder chips builder
-    type CallbackSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
-    let rebuild_roots_row: CallbackSlot = Rc::new(RefCell::new(None));
-    {
+    // Wire Workshop age-rating filter toggles (Everyone / Questionable / Mature)
+    let persist_rating_filter: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let st_ref = Rc::clone(&wp_state);
-        let row_w = roots_row.clone();
-        let rescan_fn = Rc::clone(&trigger_rescan);
-        let self_slot = Rc::clone(&rebuild_roots_row);
-        let cb: Rc<dyn Fn()> = Rc::new(move || {
-            while let Some(child) = row_w.first_child() {
-                row_w.remove(&child);
-            }
-            let roots_list = st_ref.borrow().roots.clone();
-            if roots_list.is_empty() {
-                let hint = gtk4::Label::new(Some(tr(
-                    loc,
-                    "默认已扫描系统图片与壁纸目录，可随时选择本地图片/视频或添加目录。",
-                    "Pictures and wallpaper folders are scanned automatically; pick any local file or add folders.",
-                )));
-                hint.add_css_class("nyx-caption");
-                hint.set_halign(gtk4::Align::Start);
-                configure_ellipsize(&hint, 88);
-                row_w.append(&hint);
+        let limit_ref = Rc::clone(&visible_limit);
+        let reb = Rc::clone(&rebuild_gallery);
+        Rc::new(move || {
+            limit_ref.set(72);
+            reb();
+            if rt.read_only_mode {
                 return;
             }
-            let lbl = gtk4::Label::new(Some(tr(loc, "自定义目录：", "Custom folders:")));
-            lbl.add_css_class("nyx-caption");
-            row_w.append(&lbl);
-            for root_str in roots_list.into_iter().take(6) {
-                let short = PathBuf::from(&root_str)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| format!("{n} ×"))
-                    .unwrap_or_else(|| format!("{root_str} ×"));
-                let rm_btn = gtk4::Button::with_label(&short);
-                rm_btn.add_css_class("nyx-badge");
-                rm_btn.add_css_class("nyx-user-content");
-                rm_btn.set_tooltip_text(Some(&root_str));
-                set_pointer(&rm_btn);
-                let rt_c = rt.clone();
-                let st_c = Rc::clone(&st_ref);
-                let target = root_str.clone();
-                let rescan_c = Rc::clone(&rescan_fn);
-                let slot_c = Rc::clone(&self_slot);
-                rm_btn.connect_clicked(move |_| {
-                    if st_c.borrow_mut().remove_root_path(&target) && !rt_c.read_only_mode {
-                        let new_roots = st_c.borrow().roots.clone();
-                        let ctrl = Arc::clone(&rt_c.wallpaper_ctrl);
-                        rt_c.tokio_rt.spawn(async move {
-                            let mut g = ctrl.lock().await;
-                            g.state_mut().roots = new_roots;
-                            let _ = g.save_state();
-                        });
-                    }
-                    if let Some(f) = slot_c.borrow().as_ref() {
-                        f();
-                    }
-                    rescan_c(None);
-                });
-                row_w.append(&rm_btn);
-            }
+            let rf = st_ref.borrow().rating_filter.clone();
+            let ctrl = Arc::clone(&rt.wallpaper_ctrl);
+            rt.tokio_rt.spawn(async move {
+                let mut g = ctrl.lock().await;
+                g.state_mut().rating_filter = rf;
+                let _ = g.save_state();
+            });
+        })
+    };
+    {
+        let st_ref = Rc::clone(&wp_state);
+        let btn = rf_everyone_btn.clone();
+        let save_rf = Rc::clone(&persist_rating_filter);
+        rf_everyone_btn.connect_clicked(move |_| {
+            let next = {
+                let mut g = st_ref.borrow_mut();
+                g.rating_filter.everyone = !g.rating_filter.everyone;
+                g.rating_filter.everyone
+            };
+            set_pill_active(&btn, next);
+            save_rf();
         });
-        cb();
-        *rebuild_roots_row.borrow_mut() = Some(cb);
+    }
+    {
+        let st_ref = Rc::clone(&wp_state);
+        let btn = rf_question_btn.clone();
+        let save_rf = Rc::clone(&persist_rating_filter);
+        rf_question_btn.connect_clicked(move |_| {
+            let next = {
+                let mut g = st_ref.borrow_mut();
+                g.rating_filter.questionable = !g.rating_filter.questionable;
+                g.rating_filter.questionable
+            };
+            set_pill_active(&btn, next);
+            save_rf();
+        });
+    }
+    {
+        let st_ref = Rc::clone(&wp_state);
+        let btn = rf_mature_btn.clone();
+        let save_rf = Rc::clone(&persist_rating_filter);
+        rf_mature_btn.connect_clicked(move |_| {
+            let next = {
+                let mut g = st_ref.borrow_mut();
+                g.rating_filter.mature = !g.rating_filter.mature;
+                g.rating_filter.mature
+            };
+            set_pill_active(&btn, next);
+            save_rf();
+        });
     }
 
-    // Wire `Choose Local File` (`gtk4::FileDialog` supporting images + videos)
+    // Wire `Import Local Wallpaper` -> copies into strictly fixed `~/Pictures/Wallpapers` with SHA-256 dedup
     {
         let rt = runtime.clone();
         let lib_ref = Rc::clone(&library_items);
@@ -1019,10 +1716,9 @@ pub fn build_wallpapers_domain(
         let chip_ref = Rc::clone(&active_chip);
         let all_c = Rc::clone(&chip_buttons);
         let reb = Rc::clone(&rebuild_gallery);
-        let roots_cb_slot = Rc::clone(&rebuild_roots_row);
         let status_lbl = insp_status.clone();
 
-        pick_file_btn.connect_clicked(move |btn| {
+        import_file_btn.connect_clicked(move |btn| {
             let filter = gtk4::FileFilter::new();
             filter.set_name(Some(tr(
                 loc,
@@ -1040,7 +1736,11 @@ pub fn build_wallpapers_domain(
             filters.append(&filter);
 
             let dialog = gtk4::FileDialog::builder()
-                .title(tr(loc, "选择本地壁纸文件", "Choose Local Wallpaper"))
+                .title(tr(
+                    loc,
+                    "导入壁纸至本地壁纸目录",
+                    "Import Wallpaper to Local Folder",
+                ))
                 .modal(true)
                 .filters(&filters)
                 .default_filter(&filter)
@@ -1054,154 +1754,171 @@ pub fn build_wallpapers_domain(
             let chip_c = Rc::clone(&chip_ref);
             let all_chips = Rc::clone(&all_c);
             let reb_c = Rc::clone(&reb);
-            let roots_slot = Rc::clone(&roots_cb_slot);
             let status_c = status_lbl.clone();
 
             dialog.open(parent_win.as_ref(), gio::Cancellable::NONE, move |res| {
                 let Ok(file) = res else {
                     return;
                 };
-                let Some(path) = file.path() else {
+                let Some(src_path) = file.path() else {
                     return;
                 };
-                let added_root = st_c.borrow_mut().add_root_path(&path);
-                let item_opt = describe_standalone_media_file(&path, &st_c.borrow());
-                let Some(item) = item_opt else {
+                if rt_c.read_only_mode {
                     status_c.set_text(tr(
                         loc,
-                        "不支持的文件格式，请选择常见图片或视频。",
-                        "Unsupported file format; choose an image or video.",
+                        "预览模式：已跳过文件导入。",
+                        "Preview mode: skipped file import.",
                     ));
                     return;
-                };
-                let key = item.canonical_key.clone();
-                let kind = item.kind;
-                {
-                    let mut list = lib_c.borrow_mut();
-                    if !list.iter().any(|it| it.canonical_key == key) {
-                        list.insert(0, item);
-                    }
                 }
-                *sel_c.borrow_mut() = Some(key.clone());
-                chip_c.set(FilterChip::LocalOnly);
-                for (c, b) in all_chips.borrow().iter() {
-                    set_pill_active(b, *c == FilterChip::LocalOnly);
-                }
-                if added_root
-                    && let Some(f) = roots_slot.borrow().as_ref()
-                {
-                    f();
-                }
-                reb_c();
+                status_c.set_text(tr(
+                    loc,
+                    "正在校验哈希并导入本地壁纸…",
+                    "Hashing and importing local wallpaper...",
+                ));
+                let rt_bg = rt_c.clone();
+                let st_snap = st_c.borrow().clone();
+                let lib_done = Rc::clone(&lib_c);
+                let st_done = Rc::clone(&st_c);
+                let sel_done = Rc::clone(&sel_c);
+                let chip_done = Rc::clone(&chip_c);
+                let chips_done = Rc::clone(&all_chips);
+                let reb_done = Rc::clone(&reb_c);
+                let status_done = status_c.clone();
+                let sock = rt_c.socket_path.clone();
+                let ctrl = Arc::clone(&rt_c.wallpaper_ctrl);
 
-                if !rt_c.read_only_mode {
-                    let new_roots = st_c.borrow().roots.clone();
-                    let ctrl = Arc::clone(&rt_c.wallpaper_ctrl);
-                    let sock = rt_c.socket_path.clone();
-                    let apply_key = key.clone();
-                    let status_done = status_c.clone();
-                    rt_c.spawn_on_main(
-                        async move {
-                            {
-                                let mut g = ctrl.lock().await;
-                                g.state_mut().roots = new_roots;
-                                let _ = g.save_state();
+                rt_bg.spawn_on_main(
+                    async move {
+                        let imported = tokio::task::spawn_blocking(move || {
+                            let (dest_path, newly_copied) =
+                                import_file_to_local_wallpapers_dir(&src_path)?;
+                            let item = describe_standalone_media_file(&dest_path, &st_snap);
+                            Ok::<_, selandia_sys::WallpaperError>((dest_path, newly_copied, item))
+                        })
+                        .await
+                        .ok()?;
+                        let Ok((dest_path, newly_copied, Some(item))) = imported else {
+                            return None;
+                        };
+                        let fixed_root = default_local_wallpapers_dir().display().to_string();
+                        {
+                            let mut g = ctrl.lock().await;
+                            g.state_mut().roots = vec![fixed_root];
+                            let _ = g.save_state();
+                        }
+                        let ipc_resp = tokio::time::timeout(
+                            std::time::Duration::from_millis(1200),
+                            IpcClient::send_oneshot(
+                                &sock,
+                                DaemonRequest::WallpaperSet {
+                                    path: dest_path.to_string_lossy().into_owned(),
+                                },
+                            ),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+                        Some((item, newly_copied, ipc_resp))
+                    },
+                    move |outcome| {
+                        let Some((item, newly_copied, resp)) = outcome else {
+                            status_done.set_text(tr(
+                                loc,
+                                "导入失败：不支持的文件格式或无法读取源文件。",
+                                "Import failed: unsupported format or unreadable source file.",
+                            ));
+                            return;
+                        };
+                        let key = item.canonical_key.clone();
+                        st_done.borrow_mut().roots =
+                            vec![default_local_wallpapers_dir().display().to_string()];
+                        {
+                            let mut list = lib_done.borrow_mut();
+                            if !list.iter().any(|it| it.canonical_key == key) {
+                                list.insert(0, item);
                             }
-                            tokio::time::timeout(
-                                std::time::Duration::from_millis(1200),
-                                IpcClient::send_oneshot(
-                                    &sock,
-                                    DaemonRequest::WallpaperSet { path: apply_key },
-                                ),
-                            )
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                        },
-                        move |resp| match (resp, kind) {
-                            (Some(DaemonResponse::Ack { .. }), WallpaperKind::Image) => {
-                                status_done.set_text(tr(
-                                    loc,
-                                    "已应用所选本地静态壁纸。",
-                                    "Applied selected local static wallpaper.",
-                                ));
+                        }
+                        *sel_done.borrow_mut() = Some(key);
+                        chip_done.set(FilterChip::LocalOnly);
+                        for (c, b) in chips_done.borrow().iter() {
+                            set_pill_active(b, *c == FilterChip::LocalOnly);
+                        }
+                        reb_done();
+                        status_done.set_text(match (newly_copied, resp, loc) {
+                            (true, Some(DaemonResponse::Ack { .. }), UiLocale::ZhCn) => {
+                                "已导入本地壁纸目录并立即应用。"
                             }
-                            (Some(DaemonResponse::Ack { .. }), _) => {
-                                status_done.set_text(tr(
-                                    loc,
-                                    "已交由桌面守护进程播放本地视频壁纸。",
-                                    "Started selected local video wallpaper.",
-                                ));
+                            (false, Some(DaemonResponse::Ack { .. }), UiLocale::ZhCn) => {
+                                "检测到内容完全相同的壁纸，已自动去重并应用已有文件。"
                             }
-                            _ => {
-                                status_done.set_text(tr(
-                                    loc,
-                                    "已添加至本地壁纸库，但未连接到桌面守护进程。",
-                                    "Added to local library; shell daemon unreachable.",
-                                ));
+                            (true, _, UiLocale::ZhCn) => {
+                                "已导入本地壁纸目录（未连接到桌面守护进程）。"
                             }
-                        },
-                    );
-                }
+                            (false, _, UiLocale::ZhCn) => {
+                                "检测到相同壁纸，已自动去重并选中已有文件。"
+                            }
+                            (true, Some(DaemonResponse::Ack { .. }), UiLocale::EnUs) => {
+                                "Imported into local wallpaper directory and applied."
+                            }
+                            (false, Some(DaemonResponse::Ack { .. }), UiLocale::EnUs) => {
+                                "Identical file already exists; deduplicated and applied existing wallpaper."
+                            }
+                            (true, _, UiLocale::EnUs) => {
+                                "Imported into local wallpaper directory; shell daemon unreachable."
+                            }
+                            (false, _, UiLocale::EnUs) => {
+                                "Identical file already exists; deduplicated and selected existing wallpaper."
+                            }
+                        });
+                    },
+                );
             });
         });
     }
 
-    // Wire `Add Local Folder` (`gtk4::FileDialog::select_folder`)
+    // Wire `Open Folder` -> detached `xdg-open ~/Pictures/Wallpapers`
     {
-        let rt = runtime.clone();
-        let st_ref = Rc::clone(&wp_state);
-        let chip_ref = Rc::clone(&active_chip);
-        let all_c = Rc::clone(&chip_buttons);
-        let roots_cb_slot = Rc::clone(&rebuild_roots_row);
-        let rescan_fn = Rc::clone(&trigger_rescan);
-
-        add_folder_btn.connect_clicked(move |btn| {
-            let dialog = gtk4::FileDialog::builder()
-                .title(tr(loc, "添加本地壁纸目录", "Add Local Wallpaper Folder"))
-                .modal(true)
-                .build();
-            let parent_win = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
-            let rt_c = rt.clone();
-            let st_c = Rc::clone(&st_ref);
-            let chip_c = Rc::clone(&chip_ref);
-            let all_chips = Rc::clone(&all_c);
-            let roots_slot = Rc::clone(&roots_cb_slot);
-            let rescan_c = Rc::clone(&rescan_fn);
-
-            dialog.select_folder(parent_win.as_ref(), gio::Cancellable::NONE, move |res| {
-                let Ok(folder) = res else {
-                    return;
-                };
-                let Some(path) = folder.path() else {
-                    return;
-                };
-                let changed = st_c.borrow_mut().add_root_path(&path);
-                if changed && !rt_c.read_only_mode {
-                    let new_roots = st_c.borrow().roots.clone();
-                    let ctrl = Arc::clone(&rt_c.wallpaper_ctrl);
-                    rt_c.tokio_rt.spawn(async move {
-                        let mut g = ctrl.lock().await;
-                        g.state_mut().roots = new_roots;
-                        let _ = g.save_state();
+        let ro = runtime.read_only_mode;
+        let status_lbl = insp_status.clone();
+        open_dir_btn.connect_clicked(move |_| {
+            let dir = default_local_wallpapers_dir();
+            if ro {
+                status_lbl.set_text(tr(
+                    loc,
+                    "预览模式：已跳过打开文件管理器。",
+                    "Preview mode: skipped opening file manager.",
+                ));
+                return;
+            }
+            let _ = std::fs::create_dir_all(&dir);
+            match std::process::Command::new("xdg-open")
+                .arg(&dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
                     });
                 }
-                chip_c.set(FilterChip::LocalOnly);
-                for (c, b) in all_chips.borrow().iter() {
-                    set_pill_active(b, *c == FilterChip::LocalOnly);
+                Err(_) => {
+                    status_lbl.set_text(tr(
+                        loc,
+                        "无法启动文件管理器打开本地壁纸目录。",
+                        "Could not launch file manager for local wallpaper folder.",
+                    ));
                 }
-                if let Some(f) = roots_slot.borrow().as_ref() {
-                    f();
-                }
-                rescan_c(None);
-            });
+            }
         });
     }
 
-    // Wire `Rescan`
+    // Wire `Dedupe & Scan`
     {
         let rescan_fn = Rc::clone(&trigger_rescan);
-        rescan_btn.connect_clicked(move |_| rescan_fn(None));
+        rescan_btn.connect_clicked(move |_| rescan_fn(None, true));
     }
 
     // Wire Load More pagination button
@@ -1588,11 +2305,19 @@ pub fn build_wallpapers_domain(
                 return;
             }
             let ctrl = Arc::clone(&rt.wallpaper_ctrl);
+            let sock = rt.socket_path.clone();
             rt.tokio_rt.spawn(async move {
-                let mut guard = ctrl.lock().await;
-                guard.state_mut().playlist = snap.playlist;
-                guard.state_mut().engine = snap.engine;
-                let _ = guard.save_state();
+                {
+                    let mut guard = ctrl.lock().await;
+                    guard.state_mut().playlist = snap.playlist;
+                    guard.state_mut().engine = snap.engine;
+                    let _ = guard.save_state();
+                }
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(800),
+                    IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
+                )
+                .await;
             });
         })
     };
@@ -1655,6 +2380,75 @@ pub fn build_wallpapers_domain(
     }
 
     scroller
+}
+
+fn format_scene_layer_badge(is_bottom: bool, mouse_on: bool, locale: UiLocale) -> &'static str {
+    match (is_bottom, mouse_on, locale) {
+        (true, true, UiLocale::ZhCn) => "底部交互层 · X-Ray 鼠标可用",
+        (true, false, UiLocale::ZhCn) => "底部交互层 · 鼠标交互已关闭",
+        (false, _, UiLocale::ZhCn) => "背景概览层 · 不接收桌面鼠标",
+        (true, true, UiLocale::EnUs) => "Bottom Layer · X-Ray Active",
+        (true, false, UiLocale::EnUs) => "Bottom Layer · Mouse Disabled",
+        (false, _, UiLocale::EnUs) => "Background Layer · No Pointer",
+    }
+}
+
+fn build_toggle_subcard(title: &str, subtitle: &str, active: bool) -> (gtk4::Box, gtk4::Switch) {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    row.add_css_class("nyx-subcard");
+    row.set_hexpand(true);
+    let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    col.set_hexpand(true);
+    let t_lbl = gtk4::Label::new(Some(title));
+    t_lbl.add_css_class("nyx-nav-title");
+    t_lbl.set_halign(gtk4::Align::Start);
+    configure_ellipsize(&t_lbl, 24);
+    let s_lbl = gtk4::Label::new(Some(subtitle));
+    s_lbl.add_css_class("nyx-caption");
+    s_lbl.set_halign(gtk4::Align::Start);
+    s_lbl.set_wrap(true);
+    s_lbl.set_xalign(0.0);
+    col.append(&t_lbl);
+    col.append(&s_lbl);
+    let sw = gtk4::Switch::builder()
+        .active(active)
+        .valign(gtk4::Align::Center)
+        .build();
+    set_pointer(&sw);
+    row.append(&col);
+    row.append(&sw);
+    (row, sw)
+}
+
+fn format_scene_slider_value(v: f64, precision: usize) -> String {
+    if precision == 0 {
+        format!("{}", v.round() as i64)
+    } else {
+        let s = format!("{v:.precision$}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if trimmed.is_empty() || trimmed == "-0" {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
+fn parse_lwe_rgb_tuple(raw: &str) -> (f64, f64, f64) {
+    let mut parts = raw
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite());
+    let mut r = parts.next().unwrap_or(0.5);
+    let mut g = parts.next().unwrap_or(0.6);
+    let mut b = parts.next().unwrap_or(0.8);
+    if r > 1.0 || g > 1.0 || b > 1.0 {
+        r /= 255.0;
+        g /= 255.0;
+        b /= 255.0;
+    }
+    (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0))
 }
 
 fn format_playlist_badge(enabled: bool, minutes: u32, order: &str, locale: UiLocale) -> String {

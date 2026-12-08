@@ -1484,6 +1484,14 @@ fn sync_wp_controller_prefs_from_disk(ctrl: &mut WallpaperBackendController) {
         if let Some(wp_props) = fresh.extra.get("wallpaper_properties") {
             st.extra
                 .insert("wallpaper_properties".to_string(), wp_props.clone());
+        } else {
+            st.extra.remove("wallpaper_properties");
+        }
+        if let Some(scene_props) = fresh.extra.get("scene_properties") {
+            st.extra
+                .insert("scene_properties".to_string(), scene_props.clone());
+        } else {
+            st.extra.remove("scene_properties");
         }
     }
 }

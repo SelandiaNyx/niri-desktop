@@ -126,6 +126,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::Wallpapers,
+            card_id: "wallpapers-scene",
+            zh: "动态场景引擎与 X-Ray 属性",
+            en: "Dynamic Scene Engine & X-Ray Properties",
+            sub_zh: "切换底部交互层以启用 X-Ray 鼠标透视、视差粒子、帧率及工坊自定义属性",
+            sub_en: "Configure bottom interactive layer for X-Ray pointer input, parallax, particles, FPS, and project properties",
+            kw: "scene xray x-ray layer bottom mouse parallax particles fps property 动态场景 透视 差分 眼动 属性",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Wallpapers,
             card_id: "wallpapers-playlist",
             zh: "壁纸定时轮播、全屏暂停与智能静音",
             en: "Wallpaper Playlist, Fullscreen Auto-Pause & Smart Mute",

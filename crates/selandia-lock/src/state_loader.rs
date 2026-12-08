@@ -223,17 +223,23 @@ fn resolve_active_wallpaper(state_dir: &Path, mode: ColorMode) -> Option<PathBuf
         }
     }
 
-    let asset_filename = match mode {
-        ColorMode::Dark => "niri/assets/miku/miku-lock-dark.png",
-        ColorMode::Light => "niri/assets/miku/miku-lock-light.png",
+    let lock_basename = match mode {
+        ColorMode::Dark => "miku-lock-dark.png",
+        ColorMode::Light => "miku-lock-light.png",
     };
+    let fixed_local = selandia_sys::default_local_wallpapers_dir().join(lock_basename);
+    if fixed_local.is_file() {
+        return Some(fixed_local);
+    }
+
+    let asset_filename = format!("niri/assets/miku/{lock_basename}");
     if let Some(home) = env::var_os("HOME") {
-        let cfg_asset = PathBuf::from(&home).join(".config").join(asset_filename);
+        let cfg_asset = PathBuf::from(&home).join(".config").join(&asset_filename);
         if cfg_asset.is_file() {
             return Some(cfg_asset);
         }
     }
-    let repo_asset = PathBuf::from(asset_filename);
+    let repo_asset = PathBuf::from(&asset_filename);
     if repo_asset.is_file() {
         return Some(repo_asset);
     }

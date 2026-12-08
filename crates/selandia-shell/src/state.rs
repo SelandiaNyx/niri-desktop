@@ -691,24 +691,10 @@ pub fn discover_wallpaper_catalog(user_state: &UserDesktopState) -> Vec<PathBuf>
         }
     }
 
-    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        collect_images_shallow(&home.join(".cache/selandia-niri/wallpapers"), &mut push_if_image);
-        collect_images_shallow(&home.join("Pictures/Wallpapers"), &mut push_if_image);
-        collect_images_shallow(&home.join(".config/niri/assets/miku"), &mut push_if_image);
-        collect_images_shallow(&home.join(".config/niri/assets/anime"), &mut push_if_image);
-    }
-
-    if let Ok(cwd) = env::current_dir() {
-        for rel in [
-            "niri/assets/miku/miku-lock-dark.png",
-            "niri/assets/miku/miku-orbit-dark.png",
-            "niri/assets/miku/miku-lock-light.png",
-            "niri/assets/anime/lock-bg.png",
-            "niri/assets/anime/lock-bg-light.png",
-        ] {
-            push_if_image(cwd.join(rel));
-        }
-    }
+    collect_images_shallow(
+        &selandia_sys::default_local_wallpapers_dir(),
+        &mut push_if_image,
+    );
 
     paths
 }
