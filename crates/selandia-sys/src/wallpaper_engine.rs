@@ -917,6 +917,16 @@ pub fn scan_wallpaper_library(
                 push_unique(candidate);
             }
         }
+        let cfg_root = env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        for asset_dir in [
+            cfg_root.join("niri/assets/miku"),
+            cfg_root.join("niri/assets/anime"),
+        ] {
+            collect_curated_free_miku_and_anime_assets(&asset_dir, &mut explicit_files);
+        }
     }
     for extra in extra_roots {
         push_unique(extra.clone());
@@ -1031,6 +1041,48 @@ pub fn scan_wallpaper_roots_isolated(
         backends: WallpaperBackendsInstalled::detect(),
         scanned_roots,
         truncated: false,
+    }
+}
+
+/// Collect the high-resolution Hatsune Miku and anime artwork files stored in
+/// `~/.config/niri/assets/{miku,anime}` into the local wallpaper library while skipping
+/// tiny UI icon sprites (`*-avatar*`, `*-emblem*`, `*-surface-*`, `mascot-*`, `*.svg`).
+fn collect_curated_free_miku_and_anime_assets(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let ext_lower = ext.to_ascii_lowercase();
+        if !matches!(ext_lower.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if stem.contains("avatar")
+            || stem.contains("emblem")
+            || stem.contains("surface")
+            || stem.contains("peek")
+            || stem.starts_with("mascot-")
+        {
+            continue;
+        }
+        if let Some((w, h)) = sniff_file_dimensions_fast(&path)
+            && w.max(h) < 440
+        {
+            continue;
+        }
+        out.push(path);
     }
 }
 
@@ -2006,6 +2058,11 @@ impl WallpaperBackendController {
             "--fps".to_string(),
             prefs.fps.clamp(10, 240).to_string(),
         ];
+        if prefs.pause_fullscreen {
+            args.push("--fullscreen-pause-only-active".to_string());
+        } else {
+            args.push("--no-fullscreen-pause".to_string());
+        }
         if muted_now || audio.volume == 0 {
             args.push("--silent".to_string());
         } else {
@@ -2223,9 +2280,22 @@ impl WallpaperBackendController {
                         .filter(|s| !s.is_empty())
                         .map(PathBuf::from)
                 });
+                // Workshop Scene/Web `preview.jpg` is almost always a square thumbnail (e.g. 512x512 /
+                // 1024x1024) even for widescreen 3D scenes; only auto-fit as `Contain` when tags explicitly
+                // indicate portrait/mobile framing, otherwise fill (`Cover`). Explicit user overrides always win.
+                let scene_aspect_dims = if item.source == WallpaperSource::SteamWorkshop {
+                    let tags_lower = item.tags.join(" ").to_ascii_lowercase();
+                    if tags_lower.contains("portrait") || tags_lower.contains("mobile") {
+                        Some((1080, 1920))
+                    } else {
+                        output_dims.or(Some((1920, 1080)))
+                    }
+                } else {
+                    item.dimensions
+                };
                 let effective_mode = resolve_effective_fit_mode(
                     effective_display.fit_mode(),
-                    item.dimensions,
+                    scene_aspect_dims,
                     output_dims,
                 );
                 let args = Self::build_scene_engine_args_with_scaling(
@@ -2252,7 +2322,7 @@ impl WallpaperBackendController {
                     child,
                     pid,
                     item_key: item.canonical_key.clone(),
-                    media_dims: item.dimensions,
+                    media_dims: scene_aspect_dims,
                     effective_mode,
                     auto_probed_via_ipc: true,
                     output_name: output_name.map(ToOwned::to_owned),
@@ -2443,8 +2513,11 @@ impl WallpaperBackendController {
         self.apply_effective_pause_state().await
     }
 
-    /// Re-evaluate smart fullscreen/maximized occlusion & `PerfMode::Gaming` auto-pause,
-    /// freezing the external video/scene process with `SIGSTOP` (`0%` CPU/GPU) when occluded.
+    /// Re-evaluate smart fullscreen/maximized occlusion & `PerfMode::Gaming` auto-pause.
+    ///
+    /// IMPORTANT: Only pauses when `output_occluded` is true (a fullscreen/maximized window covers
+    /// the wallpaper and Overview is closed). Switching manually to `PerfMode::Gaming` while viewing
+    /// an empty workspace or half-screen desktop window NEVER freezes the visible dynamic wallpaper.
     pub async fn sync_smart_pause(
         &mut self,
         output_occluded: bool,
@@ -2455,7 +2528,7 @@ impl WallpaperBackendController {
         if output_occluded && self.state.engine.pause_fullscreen {
             reasons.push("fullscreen".to_string());
         }
-        if perf_mode == PerfMode::Gaming && gaming_pause_wallpaper {
+        if output_occluded && perf_mode == PerfMode::Gaming && gaming_pause_wallpaper {
             reasons.push("gaming".to_string());
         }
         self.state.auto_pause_reasons = reasons;
@@ -2473,39 +2546,54 @@ impl WallpaperBackendController {
             // Wayland frame and bind its IPC socket before applying an automatic occlusion pause.
             let within_boot_grace = !self.state.manual_paused
                 && renderer.spawned_at.elapsed() < std::time::Duration::from_millis(1200);
-            if should_pause && !within_boot_grace {
-                if renderer.kind == ActiveExternalKind::Mpvpaper {
-                    if !renderer.paused_via_ipc
-                        && let Some(ref sock) = renderer.mpv_ipc_socket
-                        && send_mpv_ipc_command(sock, r#"{"command":["set_property","pause",true]}"#)
+            match renderer.kind {
+                ActiveExternalKind::Mpvpaper => {
+                    if should_pause && !within_boot_grace {
+                        if !renderer.paused_via_ipc
+                            && let Some(ref sock) = renderer.mpv_ipc_socket
+                            && send_mpv_ipc_command(
+                                sock,
+                                r#"{"command":["set_property","pause",true]}"#,
+                            )
                             .await
                             .unwrap_or(false)
-                    {
-                        renderer.paused_via_ipc = true;
-                    }
-                } else if !renderer.sigstopped {
-                    // SAFETY: `renderer.pid` is our live child renderer PID (`> 1`).
-                    let rc = unsafe { libc::kill(renderer.pid as i32, libc::SIGSTOP) };
-                    if rc == 0 {
-                        renderer.sigstopped = true;
-                    }
-                }
-            } else if !should_pause {
-                if renderer.sigstopped {
-                    // SAFETY: `renderer.pid` is our live child renderer PID (`> 1`).
-                    let rc = unsafe { libc::kill(renderer.pid as i32, libc::SIGCONT) };
-                    if rc == 0 {
-                        renderer.sigstopped = false;
-                    }
-                }
-                if renderer.kind == ActiveExternalKind::Mpvpaper
-                    && renderer.paused_via_ipc
-                    && let Some(ref sock) = renderer.mpv_ipc_socket
-                    && send_mpv_ipc_command(sock, r#"{"command":["set_property","pause",false]}"#)
+                        {
+                            renderer.paused_via_ipc = true;
+                        }
+                    } else if !should_pause
+                        && renderer.paused_via_ipc
+                        && let Some(ref sock) = renderer.mpv_ipc_socket
+                        && send_mpv_ipc_command(
+                            sock,
+                            r#"{"command":["set_property","pause",false]}"#,
+                        )
                         .await
                         .unwrap_or(false)
-                {
-                    renderer.paused_via_ipc = false;
+                    {
+                        renderer.paused_via_ipc = false;
+                    }
+                }
+                ActiveExternalKind::LinuxWallpaperEngine => {
+                    // `linux-wallpaperengine` handles fullscreen occlusion pause natively via
+                    // `--fullscreen-pause-only-active` inside its own Wayland loop. Never send
+                    // automatic `SIGSTOP` (which leaves its Wayland EGL client frozen in `Tl`
+                    // state and unresponsive to configure/frame callbacks). Only use `SIGSTOP`
+                    // when the user explicitly activates `manual_paused`.
+                    if self.state.manual_paused {
+                        if !renderer.sigstopped {
+                            // SAFETY: `renderer.pid` is our live child renderer PID (`> 1`).
+                            let rc = unsafe { libc::kill(renderer.pid as i32, libc::SIGSTOP) };
+                            if rc == 0 {
+                                renderer.sigstopped = true;
+                            }
+                        }
+                    } else if renderer.sigstopped {
+                        // SAFETY: `renderer.pid` is our live child renderer PID (`> 1`).
+                        let rc = unsafe { libc::kill(renderer.pid as i32, libc::SIGCONT) };
+                        if rc == 0 {
+                            renderer.sigstopped = false;
+                        }
+                    }
                 }
             }
         }
@@ -3102,6 +3190,32 @@ mod tests {
         assert_eq!(PlaylistInterval::Min15.duration_ms(), 900_000);
         assert_eq!(PlaylistInterval::Min30.duration_ms(), 1_800_000);
         assert_eq!(PlaylistInterval::Hour1.duration_ms(), 3_600_000);
+
+        // `linux-wallpaperengine` uses native Wayland fullscreen pause flag
+        let lwe_args = WallpaperBackendController::build_scene_engine_args_with_scaling(
+            Some("DP-6"),
+            Path::new("/wp/3093693276"),
+            None,
+            &WallpaperEnginePrefs::default(),
+            &WallpaperAudioConfig::default(),
+            WallpaperFitMode::Cover,
+            false,
+        );
+        assert!(lwe_args.contains(&"--fullscreen-pause-only-active".to_string()));
+        assert!(lwe_args.contains(&"--layer".to_string()));
+        assert!(lwe_args.contains(&"background".to_string()));
+
+        // Visible desktop in Gaming mode must NEVER freeze dynamic wallpaper
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut ctrl =
+            WallpaperBackendController::new(env::temp_dir().join("unused-wp.json"), st);
+        let unoccluded = rt.block_on(ctrl.sync_smart_pause(false, PerfMode::Gaming, true));
+        assert!(!unoccluded.paused);
+        let occluded = rt.block_on(ctrl.sync_smart_pause(true, PerfMode::Gaming, true));
+        assert!(occluded.paused);
     }
 
     #[test]

@@ -27,7 +27,10 @@ use crate::state::{
     OmniMode, ShellModel, UiEvent, local_clock_parts, month_en_short, resolve_brand_svg_path,
     weekday_short,
 };
-use crate::surfaces::{clear_box_children, init_layer_window, notification_bell_icon_name};
+use crate::surfaces::{
+    clear_box_children, init_layer_window, notification_bell_icon_name, perf_mode_icon_name,
+    resolve_first_available_icon,
+};
 
 pub struct NyxRailSurface {
     pub window: gtk4::ApplicationWindow,
@@ -62,7 +65,7 @@ pub struct NyxRailSurface {
     bt_btn: gtk4::Button,
     bt_icon: gtk4::Image,
     perf_btn: gtk4::Button,
-    perf_icon_label: gtk4::Label,
+    perf_icon: gtk4::Image,
     notif_btn: gtk4::Button,
     notif_box: gtk4::Box,
     notif_badge_label: gtk4::Label,
@@ -428,13 +431,13 @@ impl NyxRailSurface {
         }
         end_box.append(&bt_btn);
 
-        // Perf mode quick cycle pill
+        // Perf mode quick cycle button (symbolic icon: leaf / gauge / rocket / gamepad)
         let perf_btn = gtk4::Button::new();
         perf_btn.add_css_class("nyx-icon-btn");
         perf_btn.set_cursor_from_name(Some("pointer"));
-        let perf_icon_label = gtk4::Label::new(Some("均"));
-        perf_icon_label.add_css_class("nyx-tabular");
-        perf_btn.set_child(Some(&perf_icon_label));
+        let perf_icon = gtk4::Image::from_icon_name(perf_mode_icon_name(model.snapshot.perf_mode));
+        perf_icon.set_pixel_size(16);
+        perf_btn.set_child(Some(&perf_icon));
         {
             let tx = ui_tx.clone();
             perf_btn.connect_clicked(move |_| {
@@ -562,7 +565,7 @@ impl NyxRailSurface {
             bt_btn,
             bt_icon,
             perf_btn,
-            perf_icon_label,
+            perf_icon,
             notif_btn,
             notif_box,
             notif_badge_label,
@@ -982,18 +985,30 @@ impl NyxRailSurface {
         self.bt_icon.set_opacity(bt_opacity);
         self.bt_btn.set_tooltip_text(Some(&bt_tip));
 
-        // Perf glyph & Activity Capsule (strictly single-language!)
-        let short_glyph = match (model.snapshot.perf_mode, loc) {
-            (PerfMode::Eco, UiLocale::ZhCn) => "节",
-            (PerfMode::Balanced, UiLocale::ZhCn) => "均",
-            (PerfMode::Performance, UiLocale::ZhCn) => "性",
-            (PerfMode::Gaming, UiLocale::ZhCn) => "游",
-            (PerfMode::Eco, UiLocale::EnUs) => "E",
-            (PerfMode::Balanced, UiLocale::EnUs) => "B",
-            (PerfMode::Performance, UiLocale::EnUs) => "P",
-            (PerfMode::Gaming, UiLocale::EnUs) => "G",
+        // Perf mode symbolic icon & localized live tooltip (leaf / gauge / rocket / gamepad)
+        self.perf_icon
+            .set_icon_name(Some(perf_mode_icon_name(model.snapshot.perf_mode)));
+        let perf_tip = match loc {
+            UiLocale::ZhCn => format!(
+                "性能档位：{}{} · 点击切换 (Mod+Ctrl+P)",
+                model.snapshot.perf_mode.label(loc),
+                if model.snapshot.perf_auto {
+                    "（自动）"
+                } else {
+                    ""
+                }
+            ),
+            UiLocale::EnUs => format!(
+                "Performance: {}{} · Click to cycle (Mod+Ctrl+P)",
+                model.snapshot.perf_mode.label(loc),
+                if model.snapshot.perf_auto {
+                    " (Auto)"
+                } else {
+                    ""
+                }
+            ),
         };
-        self.perf_icon_label.set_text(short_glyph);
+        self.perf_btn.set_tooltip_text(Some(&perf_tip));
 
         let mpris_playing = model
             .mpris
@@ -1781,21 +1796,6 @@ fn find_icon_in_theme_path(theme_dir: &Path, icon_name: &str) -> Option<PathBuf>
         }
     }
     None
-}
-
-fn resolve_first_available_icon<'a>(candidates: &[&'a str]) -> &'a str {
-    if let Some(display) = gdk4::Display::default() {
-        let icon_theme = gtk4::IconTheme::for_display(&display);
-        for &name in candidates {
-            if !name.is_empty() && icon_theme.has_icon(name) {
-                return name;
-            }
-        }
-    }
-    candidates
-        .first()
-        .copied()
-        .unwrap_or("application-x-executable-symbolic")
 }
 
 fn build_sni_tray_widget(item: &SniItemSnapshot) -> gtk4::Widget {

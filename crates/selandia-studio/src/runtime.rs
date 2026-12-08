@@ -873,16 +873,10 @@ async fn hydrate_all_domains_async(
     let seed_wp = data.wallpaper_library.clone();
     let snap_mgr_c = snapshot_mgr.clone();
     let fs_fut = tokio::task::spawn_blocking(move || {
-        let extra_roots = [
-            env::var_os("HOME")
-                .map(|h| PathBuf::from(h).join(".config/niri/assets/miku"))
-                .unwrap_or_default(),
-            PathBuf::from("niri/assets/miku"),
-            env::var_os("HOME")
-                .map(|h| PathBuf::from(h).join(".cache/selandia-niri/wallpapers"))
-                .unwrap_or_default(),
-        ];
-        let mut wp_lib = scan_wallpaper_library(&wp_state_clone, &extra_roots);
+        // Note: `~/.config/niri/assets/{miku,anime}` high-res artworks are auto-scanned by
+        // `scan_wallpaper_library`; intentionally exclude `~/.cache/selandia-niri/wallpapers`
+        // SHA-256 cache thumbnails so they never drown out real user & Miku wallpapers.
+        let mut wp_lib = scan_wallpaper_library(&wp_state_clone, &[]);
         if wp_lib.items.is_empty() {
             wp_lib = seed_wp;
         }

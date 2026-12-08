@@ -106,6 +106,7 @@ pub fn build_wallpapers_domain(
     let wp_state: Rc<RefCell<WallpaperStateFile>> =
         Rc::new(RefCell::new(initial.wallpaper_state.clone()));
     let active_chip = Rc::new(Cell::new(FilterChip::All));
+    let visible_limit = Rc::new(Cell::new(72_usize));
     let selected_key: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(
         initial
             .wallpaper_state
@@ -348,7 +349,17 @@ pub fn build_wallpapers_domain(
     inspector.append(&insp_btn_row);
     inspector.append(&insp_status);
 
-    split.append(&gallery_scroll);
+    let gallery_col = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    gallery_col.set_hexpand(true);
+    gallery_col.append(&gallery_scroll);
+
+    let load_more_btn = gtk4::Button::with_label(tr(loc, "加载更多壁纸", "Load More Wallpapers"));
+    load_more_btn.add_css_class("nyx-pill-btn");
+    load_more_btn.set_visible(false);
+    set_pointer(&load_more_btn);
+    gallery_col.append(&load_more_btn);
+
+    split.append(&gallery_col);
     split.append(&inspector);
     gal_body.append(&split);
     page.append(&gal_card);
@@ -757,9 +768,11 @@ pub fn build_wallpapers_domain(
         let lib_ref = Rc::clone(&library_items);
         let st_ref = Rc::clone(&wp_state);
         let chip_ref = Rc::clone(&active_chip);
+        let limit_ref = Rc::clone(&visible_limit);
         let sel_ref = Rc::clone(&selected_key);
         let search_w = search_entry.clone();
         let flow_w = flow.clone();
+        let more_btn = load_more_btn.clone();
         let hero_b = hero_badge.clone();
         let upd_insp = Rc::clone(&update_inspector);
 
@@ -829,7 +842,25 @@ pub fn build_wallpapers_domain(
             let tile_btns: Rc<RefCell<Vec<(String, gtk4::Button)>>> =
                 Rc::new(RefCell::new(Vec::new()));
 
-            for (idx, item) in filtered.into_iter().take(48).enumerate() {
+            let total_matched = filtered.len();
+            let cur_limit = limit_ref.get().max(72);
+            let shown_count = total_matched.min(cur_limit);
+            if total_matched > shown_count {
+                let remaining = total_matched - shown_count;
+                more_btn.set_label(&match loc {
+                    UiLocale::ZhCn => {
+                        format!("加载更多（已显示 {shown_count} / {total_matched}，剩余 {remaining} 项）")
+                    }
+                    UiLocale::EnUs => {
+                        format!("Load More ({shown_count} / {total_matched} shown, {remaining} remaining)")
+                    }
+                });
+                more_btn.set_visible(true);
+            } else {
+                more_btn.set_visible(false);
+            }
+
+            for (idx, item) in filtered.into_iter().take(cur_limit).enumerate() {
                 let is_sel = cur_sel
                     .as_deref()
                     .is_some_and(|k| k == item.canonical_key || k == item.media_path.to_string_lossy())
@@ -1173,14 +1204,26 @@ pub fn build_wallpapers_domain(
         rescan_btn.connect_clicked(move |_| rescan_fn(None));
     }
 
+    // Wire Load More pagination button
+    {
+        let limit_ref = Rc::clone(&visible_limit);
+        let reb = Rc::clone(&rebuild_gallery);
+        load_more_btn.connect_clicked(move |_| {
+            limit_ref.set(limit_ref.get().saturating_add(72));
+            reb();
+        });
+    }
+
     // Wire filter chips & search
     for (chip, btn) in chip_buttons.borrow().iter() {
         let target = *chip;
         let chip_ref = Rc::clone(&active_chip);
+        let limit_ref = Rc::clone(&visible_limit);
         let all_c = Rc::clone(&chip_buttons);
         let reb = Rc::clone(&rebuild_gallery);
         btn.connect_clicked(move |_| {
             chip_ref.set(target);
+            limit_ref.set(72);
             for (c, b) in all_c.borrow().iter() {
                 set_pill_active(b, *c == target);
             }
@@ -1188,8 +1231,12 @@ pub fn build_wallpapers_domain(
         });
     }
     {
+        let limit_ref = Rc::clone(&visible_limit);
         let reb = Rc::clone(&rebuild_gallery);
-        search_entry.connect_search_changed(move |_| reb());
+        search_entry.connect_search_changed(move |_| {
+            limit_ref.set(72);
+            reb();
+        });
     }
 
     // Wire Favorite Toggle

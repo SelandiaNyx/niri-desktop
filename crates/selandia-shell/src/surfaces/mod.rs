@@ -310,6 +310,62 @@ pub fn clear_listbox_rows(listbox: &gtk4::ListBox) {
     }
 }
 
+/// Return the first icon name present in the active display `gtk4::IconTheme`.
+pub fn resolve_first_available_icon<'a>(candidates: &[&'a str]) -> &'a str {
+    if let Some(display) = gdk4::Display::default() {
+        let theme = gtk4::IconTheme::for_display(&display);
+        for &name in candidates {
+            if !name.is_empty() && theme.has_icon(name) {
+                return name;
+            }
+        }
+    }
+    candidates
+        .first()
+        .copied()
+        .unwrap_or("application-x-executable-symbolic")
+}
+
+/// Resolve distinct, crisp symbolic icons for each `PerfMode` verified against `breeze-dark`
+/// (leaf / balanced speedometer gauge / rocket / gamepad) with Adwaita fallbacks so neither
+/// `Nyx Rail` nor the bottom `Micro-OSD` ever displays `image-missing`.
+pub fn perf_mode_icon_name(mode: selandia_ipc::PerfMode) -> &'static str {
+    let candidates: &[&str] = match mode {
+        selandia_ipc::PerfMode::Eco => &[
+            "battery-profile-powersave-symbolic",
+            "power-profile-power-saver-symbolic",
+            "battery-good-symbolic",
+        ],
+        selandia_ipc::PerfMode::Balanced => &[
+            "battery-profile-balanced-symbolic",
+            "power-profile-balanced-symbolic",
+            "speedometer-symbolic",
+        ],
+        selandia_ipc::PerfMode::Performance => &[
+            "battery-profile-performance-symbolic",
+            "power-profile-performance-symbolic",
+            "speedometer-symbolic",
+        ],
+        selandia_ipc::PerfMode::Gaming => &[
+            "applications-games-symbolic",
+            "input-gaming-symbolic",
+            "applications-games",
+        ],
+    };
+    resolve_first_available_icon(candidates)
+}
+
+/// Resolve a crisp symbolic wallpaper/picture icon present in both `breeze-dark` and `Adwaita`.
+pub fn wallpaper_icon_name() -> &'static str {
+    resolve_first_available_icon(&[
+        "folder-pictures-symbolic",
+        "view-preview-symbolic",
+        "preferences-desktop-wallpaper",
+        "preferences-desktop-wallpaper-symbolic",
+        "image-x-generic-symbolic",
+    ])
+}
+
 /// Resolve a crisp symbolic notification bell icon present in the active icon theme
 /// (preferring `notifications-symbolic` for `breeze-dark`/`breeze`, falling back to
 /// `preferences-system-notifications-symbolic` if absent).
@@ -327,13 +383,5 @@ pub fn notification_bell_icon_name(dnd_enabled: bool) -> &'static str {
             "preferences-system-notifications-symbolic",
         ]
     };
-    if let Some(display) = gdk4::Display::default() {
-        let theme = gtk4::IconTheme::for_display(&display);
-        for &name in candidates {
-            if theme.has_icon(name) {
-                return name;
-            }
-        }
-    }
-    candidates[0]
+    resolve_first_available_icon(candidates)
 }

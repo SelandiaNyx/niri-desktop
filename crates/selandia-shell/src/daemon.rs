@@ -1876,7 +1876,7 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
                     let loc = guard.model.locale();
                     let msg = if loc.is_zh() { zh } else { en };
                     guard.osd.show_payload(&OsdPayload::Custom {
-                        icon: "preferences-desktop-wallpaper-symbolic".to_string(),
+                        icon: crate::surfaces::wallpaper_icon_name().to_string(),
                         label: msg,
                         progress: None,
                     });

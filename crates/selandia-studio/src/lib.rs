@@ -80,7 +80,7 @@ pub const STUDIO_DOMAINS: [StudioDomainDescriptor; 10] = [
     },
     StudioDomainDescriptor {
         tab: StudioTab::Wallpapers,
-        icon_name: "image-x-generic-symbolic",
+        icon_name: "folder-pictures-symbolic",
         title_zh: "壁纸与动态工坊",
         title_en: "Wallpapers",
         subtitle_zh: "Steam 创意工坊、视频与定时轮播",

@@ -14,7 +14,9 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use selandia_design::{Rgb, tr};
 use selandia_ipc::{OsdPayload, UiLocale};
 
-use crate::surfaces::{init_layer_window, notification_bell_icon_name};
+use crate::surfaces::{
+    init_layer_window, notification_bell_icon_name, perf_mode_icon_name, wallpaper_icon_name,
+};
 use crate::wayland_bridge::{apply_empty_input_region, install_click_through_guard};
 
 const OSD_TIMEOUT_MS: u64 = 1400;
@@ -62,7 +64,7 @@ impl MicroOsdSurface {
         pill.set_margin_end(12);
 
         let icon_image = gtk4::Image::from_icon_name("audio-volume-high-symbolic");
-        icon_image.set_pixel_size(18);
+        icon_image.set_pixel_size(16);
 
         let swatch_rgb = Rc::new(Cell::new((0.22, 0.77, 0.73)));
         let swatch_dot = gtk4::DrawingArea::new();
@@ -231,7 +233,7 @@ impl MicroOsdSurface {
             }
             OsdPayload::PerformanceMode { mode, auto_enabled } => {
                 self.icon_image
-                    .set_icon_name(Some("power-profile-performance-symbolic"));
+                    .set_icon_name(Some(perf_mode_icon_name(*mode)));
                 self.title_label.set_text(if *auto_enabled {
                     tr(loc, "性能调度（自动）", "Performance (Auto)")
                 } else {
@@ -265,8 +267,7 @@ impl MicroOsdSurface {
                 });
             }
             OsdPayload::WallpaperChanged { path } => {
-                self.icon_image
-                    .set_icon_name(Some("preferences-desktop-wallpaper-symbolic"));
+                self.icon_image.set_icon_name(Some(wallpaper_icon_name()));
                 let disp = if loc.is_zh() {
                     if path.starts_with('/') || path.starts_with("~/") {
                         path.as_str()
