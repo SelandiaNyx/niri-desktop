@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use selandia_design::{ThemeTargetPaths, write_cross_app_themes};
-use selandia_ipc::StudioTab;
+use selandia_ipc::{PerfMode, StudioTab};
 use selandia_sys::{
     AiStreamEvent, AspectCategory, AudioController, AudioSnapshot, BluezClient, BrightnessBackend,
     BrightnessController, HardwareMonitor, InhibitGuard, LogindManager, MprisController,
@@ -21,8 +21,9 @@ use selandia_sys::{
     StatusNotifierWatcherHandle, UserDesktopState, WallpaperBackendController, WallpaperItem,
     WallpaperKind, WallpaperLibraryFilter, WallpaperLibrarySnapshot, WallpaperRenderAction,
     WallpaperResolution, WallpaperSource, WallpaperStateFile, WorkspaceReference,
-    authenticate_polkit_cookie, compute_output_occlusion, parse_workshop_project_dir,
-    run_screen_ocr, scan_wallpaper_library, sha256_hex, stream_chat_completion,
+    authenticate_polkit_cookie, compute_output_occlusion, load_user_desktop_state,
+    parse_workshop_project_dir, run_screen_ocr, scan_wallpaper_library, sha256_hex,
+    state_root_dir, stream_chat_completion,
 };
 use selandia_wayland::{
     ClipboardDaemonHandle, ClipboardEvent, IdleEvent, IdlePowerSchedule, IdleStage,
@@ -279,8 +280,8 @@ async fn run_backend_worker(
     }
 
     // 5. 4-Stage `PerfOrchestrator` + Niri Window-Focus & Occlusion Watcher
-    let gaming_mute_wallpaper = user_state.performance.gaming_mute_wallpaper;
-    let gaming_pause_wallpaper = user_state.performance.gaming_pause_wallpaper;
+    let mut gaming_mute_wallpaper = user_state.performance.gaming_mute_wallpaper;
+    let mut gaming_pause_wallpaper = user_state.performance.gaming_pause_wallpaper;
     let mut current_perf_mode = user_state.performance.resolved_perf_mode();
 
     let perf_policy = PerfPolicyConfig {
@@ -735,25 +736,33 @@ async fn run_backend_worker(
                 {
                     niri_outputs = outs;
                 }
-                if focus_changed
-                    && let Some(outcome) = perf_orchestrator
+                if focus_changed {
+                    if !ephemeral {
+                        sync_perf_policy_from_disk(
+                            &mut perf_orchestrator,
+                            &mut gaming_mute_wallpaper,
+                            &mut gaming_pause_wallpaper,
+                        );
+                    }
+                    if let Some(outcome) = perf_orchestrator
                         .on_focused_window_changed(live.focused_window())
                         .await
-                {
-                    current_perf_mode = outcome.mode;
-                    let _ = ui_tx.send(UiEvent::PerfOutcomeApplied {
-                        mode: outcome.mode,
-                        recommended_dnd: outcome.recommended_dnd,
-                    });
-                    if !ephemeral {
-                        let _ = wp_controller
-                            .sync_smart_mute(
-                                &audio,
-                                &latest_audio_snap,
-                                current_perf_mode,
-                                gaming_mute_wallpaper,
-                            )
-                            .await;
+                    {
+                        current_perf_mode = outcome.mode;
+                        let _ = ui_tx.send(UiEvent::PerfOutcomeApplied {
+                            mode: outcome.mode,
+                            recommended_dnd: outcome.recommended_dnd,
+                        });
+                        if !ephemeral {
+                            let _ = wp_controller
+                                .sync_smart_mute(
+                                    &audio,
+                                    &latest_audio_snap,
+                                    current_perf_mode,
+                                    gaming_mute_wallpaper,
+                                )
+                                .await;
+                        }
                     }
                 }
                 let occluded = compute_output_occlusion(&live, &niri_outputs, None);
@@ -965,6 +974,13 @@ async fn run_backend_worker(
                         if !ephemeral {
                             let outcome = perf_orchestrator.apply_mode(mode, false).await;
                             current_perf_mode = outcome.mode;
+                            let mut perf_json = load_user_desktop_state().performance;
+                            perf_json.mode = outcome.mode.as_slug().to_string();
+                            if outcome.mode != PerfMode::Gaming {
+                                perf_json.work_mode = outcome.mode.as_slug().to_string();
+                            }
+                            perf_json.auto_dynamic = auto_enabled;
+                            persist_performance_json(&perf_json);
                             let _ = ui_tx.send(UiEvent::PerfOutcomeApplied {
                                 mode: outcome.mode,
                                 recommended_dnd: outcome.recommended_dnd,
@@ -1584,6 +1600,36 @@ fn primary_output_dims(
         .as_ref()
         .filter(|l| l.width > 0 && l.height > 0)
         .map(|l| (l.width, l.height))
+}
+
+fn persist_performance_json<T: serde::Serialize>(perf: &T) {
+    let path = state_root_dir().join("performance.json");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(perf) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, format!("{json}\n")).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn sync_perf_policy_from_disk(
+    orch: &mut PerfOrchestrator,
+    gaming_mute_wallpaper: &mut bool,
+    gaming_pause_wallpaper: &mut bool,
+) {
+    let perf = load_user_desktop_state().performance;
+    orch.set_auto_enabled(perf.auto_dynamic);
+    orch.policy.work_mode = perf.resolved_work_mode();
+    orch.policy.gaming_vrr = perf.gaming_vrr;
+    orch.policy.gaming_low_latency_audio = perf.gaming_low_latency_audio;
+    orch.policy.gaming_auto_dnd = perf.gaming_auto_dnd;
+    orch.policy.gaming_mute_wallpaper = perf.gaming_mute_wallpaper;
+    orch.policy.gaming_pause_wallpaper = perf.gaming_pause_wallpaper;
+    *gaming_mute_wallpaper = perf.gaming_mute_wallpaper;
+    *gaming_pause_wallpaper = perf.gaming_pause_wallpaper;
 }
 
 fn sync_wp_controller_prefs_from_disk(ctrl: &mut WallpaperBackendController) {

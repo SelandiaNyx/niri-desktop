@@ -84,6 +84,7 @@ mod tests {
                 mode: PerfMode::Performance,
             },
             DaemonRequest::PerfToggleAuto,
+            DaemonRequest::PerfSetAuto { enabled: false },
             DaemonRequest::IdleToggle,
             DaemonRequest::ReloadTheme {
                 preset: Some("miku_blueprint".to_string()),

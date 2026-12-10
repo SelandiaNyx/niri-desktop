@@ -192,6 +192,7 @@ pub enum UiEvent {
     CyclePerfMode,
     SetPerfMode(PerfMode),
     TogglePerfAuto,
+    SetPerfAuto(bool),
     ToggleDnd,
     ToggleIdleInhibit,
     CycleArchetypeTheme,

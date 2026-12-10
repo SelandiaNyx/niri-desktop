@@ -891,6 +891,13 @@ async fn handle_mock_request(
             let _ = events.send(DaemonEvent::PerfModeChanged { mode, auto_enabled });
             DaemonResponse::PerfState { mode, auto_enabled }
         }
+        DaemonRequest::PerfSetAuto { enabled } => {
+            guard.snapshot.perf_auto = enabled;
+            let mode = guard.snapshot.perf_mode;
+            let auto_enabled = guard.snapshot.perf_auto;
+            let _ = events.send(DaemonEvent::PerfModeChanged { mode, auto_enabled });
+            DaemonResponse::PerfState { mode, auto_enabled }
+        }
         DaemonRequest::IdleToggle => {
             guard.snapshot.idle_inhibited = !guard.snapshot.idle_inhibited;
             let inhibited = guard.snapshot.idle_inhibited;

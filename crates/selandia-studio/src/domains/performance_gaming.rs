@@ -206,7 +206,7 @@ pub fn build_performance_gaming_domain(
             h_badge.set_text(&format_perf_hero_badge(m_title, active, loc));
 
             if !rt.read_only_mode {
-                rt.send_daemon_ipc(DaemonRequest::PerfToggleAuto);
+                rt.send_daemon_ipc(DaemonRequest::PerfSetAuto { enabled: active });
                 let orch = Arc::clone(&rt.perf_orchestrator);
                 rt.tokio_rt.spawn(async move {
                     orch.lock().await.set_auto_enabled(active);

@@ -830,6 +830,9 @@ impl PerfOrchestrator {
 
     pub fn set_auto_enabled(&mut self, enabled: bool) {
         self.policy.auto_dynamic = enabled;
+        if !enabled {
+            self.auto_game_active = false;
+        }
     }
 
     /// Explicitly apply one of the 4 stages (`Eco`, `Balanced`, `Performance`, `Gaming`).
@@ -911,6 +914,7 @@ impl PerfOrchestrator {
         focused: Option<&NiriWindow>,
     ) -> Option<PerfTransitionOutcome> {
         if !self.policy.auto_dynamic {
+            self.auto_game_active = false;
             return None;
         }
         let is_game =
@@ -1813,6 +1817,43 @@ mod tests {
             &dummy_window("antigravity", "Rust Workspace"),
             &[]
         ));
+    }
+
+    #[tokio::test]
+    async fn perf_orchestrator_respects_auto_dynamic_toggle() {
+        let mut policy = PerfPolicyConfig::default();
+        policy.work_mode = PerfMode::Performance;
+        policy.auto_dynamic = false;
+        let mut orch = PerfOrchestrator::new(None, None, AudioController::new(false), policy);
+
+        let game = dummy_window("cs2", "Counter-Strike 2");
+        let desktop = dummy_window("antigravity", "Rust Workspace");
+
+        // When `auto_dynamic` is OFF, focusing a game MUST NOT switch to Gaming mode.
+        assert!(orch.on_focused_window_changed(Some(&game)).await.is_none());
+        assert_eq!(orch.current_mode(), PerfMode::Performance);
+
+        // When `auto_dynamic` is ON, focusing a game elevates to Gaming mode and exiting restores `work_mode`.
+        orch.set_auto_enabled(true);
+        let entered = orch
+            .on_focused_window_changed(Some(&game))
+            .await
+            .expect("should auto-enter Gaming mode when auto_dynamic is enabled");
+        assert_eq!(entered.mode, PerfMode::Gaming);
+        assert!(entered.auto_triggered);
+        assert_eq!(orch.current_mode(), PerfMode::Gaming);
+
+        let exited = orch
+            .on_focused_window_changed(Some(&desktop))
+            .await
+            .expect("should restore work_mode when leaving game");
+        assert_eq!(exited.mode, PerfMode::Performance);
+        assert_eq!(orch.current_mode(), PerfMode::Performance);
+
+        // Turning `auto_dynamic` back OFF prevents any further automatic switch to Gaming mode.
+        orch.set_auto_enabled(false);
+        assert!(orch.on_focused_window_changed(Some(&game)).await.is_none());
+        assert_eq!(orch.current_mode(), PerfMode::Performance);
     }
 
     #[tokio::test]

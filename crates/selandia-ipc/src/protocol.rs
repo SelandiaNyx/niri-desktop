@@ -687,6 +687,9 @@ pub enum DaemonRequest {
         mode: PerfMode,
     },
     PerfToggleAuto,
+    PerfSetAuto {
+        enabled: bool,
+    },
     IdleToggle,
     ReloadTheme {
         #[serde(default)]

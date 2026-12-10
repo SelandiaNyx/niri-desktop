@@ -1737,6 +1737,7 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             let mode = guard.model.snapshot.perf_mode;
             let auto_en = guard.model.snapshot.perf_auto;
             let osd_p = guard.model.format_osds_for_perf();
+            guard.rail.sync_from_model(&guard.model);
             guard.quick_deck.sync_from_model(&guard.model);
             guard.osd.show_payload(&osd_p);
             let _ = guard.event_tx.send(DaemonEvent::PerfModeChanged {
@@ -1746,6 +1747,23 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             guard.backend.send(BackendCommand::ApplyPerfMode {
                 mode,
                 auto_enabled: auto_en,
+            });
+        }
+        UiEvent::SetPerfAuto(enabled) => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.snapshot.perf_auto = enabled;
+            let mode = guard.model.snapshot.perf_mode;
+            let osd_p = guard.model.format_osds_for_perf();
+            guard.rail.sync_from_model(&guard.model);
+            guard.quick_deck.sync_from_model(&guard.model);
+            guard.osd.show_payload(&osd_p);
+            let _ = guard.event_tx.send(DaemonEvent::PerfModeChanged {
+                mode,
+                auto_enabled: enabled,
+            });
+            guard.backend.send(BackendCommand::ApplyPerfMode {
+                mode,
+                auto_enabled: enabled,
             });
         }
         UiEvent::ToggleDnd => {
@@ -2951,6 +2969,14 @@ fn handle_ipc_request(
         }
         DaemonRequest::PerfToggleAuto => {
             handle_ui_event(rc_coord, UiEvent::TogglePerfAuto);
+            let guard = rc_coord.borrow();
+            DaemonResponse::PerfState {
+                mode: guard.model.snapshot.perf_mode,
+                auto_enabled: guard.model.snapshot.perf_auto,
+            }
+        }
+        DaemonRequest::PerfSetAuto { enabled } => {
+            handle_ui_event(rc_coord, UiEvent::SetPerfAuto(enabled));
             let guard = rc_coord.borrow();
             DaemonResponse::PerfState {
                 mode: guard.model.snapshot.perf_mode,
