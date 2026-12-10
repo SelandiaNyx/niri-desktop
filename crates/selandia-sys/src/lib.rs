@@ -74,8 +74,9 @@ pub use dbus_services::{
 };
 pub use hardware::{
     CpuTelemetry, DRM_IOCTL_XE_DEVICE_QUERY, DiskTelemetry, GpuDeviceInfo, GpuEngineUtilization,
-    GpuTelemetry, HardwareError, HardwareMonitor, MemoryTelemetry, SystemTelemetrySnapshot,
-    ThermalSensor, discover_gpus, query_xe_vram_ioctl, sample_disk_statvfs, sample_memory,
+    GpuTelemetry, HardwareError, HardwareMonitor, MemoryTelemetry, NetworkTelemetry,
+    SystemTelemetrySnapshot, ThermalSensor, discover_gpus, query_xe_vram_ioctl,
+    sample_disk_statvfs, sample_memory,
 };
 pub use niri::{
     ConfigSnapshotMeta, DisplayOutputConfig, LayoutSwitchTarget, NiriAction, NiriClient, NiriError,
@@ -113,17 +114,19 @@ pub use system_ops::{
     RemovableDriveInfo, SafeCacheTarget, StorageOverview, SystemHealthAuditReport, SystemOpsError,
     SystemdServiceInfo, SystemdUnitAction, UserCacheInspection, build_terminal_install_command,
     clean_specific_cache_dir, clean_user_cache, control_systemd_user_unit, detect_optional_tools,
-    generate_unified_diff, inspect_user_caches, list_systemd_services, load_gpu_app_routing_prefs,
-    parse_journalctl_json_lines, parse_ufw_conf_enabled, probe_arch_packages,
-    probe_containers_and_virt, probe_remote_and_security, probe_scx_and_gamemode,
-    probe_storage_overview, query_default_apps, query_journalctl_logs,
-    restore_factory_defaults_transactional, run_seven_layer_health_audit, set_default_app,
-    set_gpu_app_routing_pref, systemctl_is_active, terminate_user_process,
-    udisks2_mount_removable, udisks2_unmount_removable,
+    generate_unified_diff, inspect_user_caches, is_valid_iana_timezone, list_available_timezones,
+    list_systemd_services, load_gpu_app_routing_prefs, parse_journalctl_json_lines,
+    parse_ufw_conf_enabled, probe_arch_packages, probe_containers_and_virt,
+    probe_remote_and_security, probe_scx_and_gamemode, probe_storage_overview, query_default_apps,
+    query_journalctl_logs, read_system_timezone, restore_factory_defaults_transactional,
+    run_seven_layer_health_audit, set_default_app, set_gpu_app_routing_pref, set_system_timezone,
+    systemctl_is_active, terminate_user_process, udisks2_mount_removable,
+    udisks2_unmount_removable,
 };
 pub use telemetry::{ProcessHealth, dbus_names, parse_well_known_bus_name};
 pub use wallpaper_engine::{
-    AspectCategory, PlaylistInterval, PlaylistOrder, STEAM_WORKSHOP_WALLPAPER_ENGINE_APP_ID,
+    AspectCategory, PlaylistInterval, PlaylistOrder, PlaylistTrigger,
+    STEAM_WORKSHOP_WALLPAPER_ENGINE_APP_ID,
     ScenePropertyDef, ScenePropertyKind, ScenePropertyOption, WallpaperAudioConfig,
     WallpaperBackendController, WallpaperBackendsInstalled, WallpaperDisplayPrefs,
     WallpaperEnginePrefs, WallpaperError, WallpaperFitMode, WallpaperItem, WallpaperKind,

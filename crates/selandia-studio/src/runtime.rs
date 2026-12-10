@@ -33,11 +33,12 @@ use selandia_sys::{
     WallpaperBackendController, WallpaperItem, WallpaperKind, WallpaperLibrarySnapshot,
     WallpaperResolution, WallpaperSource, WallpaperStateFile, WifiAccessPoint,
     default_color_swatches_json_path, default_niri_config_path, detect_optional_tools,
-    inspect_user_caches, list_systemd_services, load_gpu_app_routing_prefs, load_swatches_json,
-    load_user_desktop_state, parse_niri_keybinds, probe_arch_packages, probe_containers_and_virt,
-    probe_remote_and_security, probe_scx_and_gamemode, probe_storage_overview, query_default_apps,
-    query_journalctl_logs, run_seven_layer_health_audit, scan_desktop_apps, scan_wallpaper_library,
-    state_root_dir,
+    inspect_user_caches, list_available_timezones, list_systemd_services,
+    load_gpu_app_routing_prefs, load_swatches_json, load_user_desktop_state, parse_niri_keybinds,
+    probe_arch_packages, probe_containers_and_virt, probe_remote_and_security,
+    probe_scx_and_gamemode, probe_storage_overview, query_default_apps, query_journalctl_logs,
+    read_system_timezone, run_seven_layer_health_audit, scan_desktop_apps, scan_wallpaper_library,
+    set_system_timezone, state_root_dir,
 };
 
 /// Active visual, structural, and single-language locale state inside Studio.
@@ -192,6 +193,10 @@ pub struct StudioInitialData {
     pub wallpaper_state: WallpaperStateFile,
     pub wallpaper_library: WallpaperLibrarySnapshot,
     pub health_audit: Option<SystemHealthAuditReport>,
+    pub system_timezone: String,
+    pub clock_sync_system_tz: bool,
+    pub clock_timezone: String,
+    pub available_timezones: Vec<String>,
 }
 
 /// Shared runtime services passed cleanly across all 10 Studio domains.
@@ -301,6 +306,15 @@ impl StudioRuntime {
         let gpu_app_prefs = load_gpu_app_routing_prefs(&state_dir);
         let optional_tools = detect_optional_tools();
 
+        let system_timezone = read_system_timezone();
+        let clock_sync_system_tz = lang_file.clock_sync_system_tz;
+        let clock_timezone = if !lang_file.clock_timezone.trim().is_empty() {
+            lang_file.clock_timezone.trim().to_string()
+        } else {
+            "Asia/Shanghai".to_string()
+        };
+        let available_timezones = list_available_timezones();
+
         let shell_snapshot = ShellStateSnapshot {
             perf_mode: user_state.performance.resolved_perf_mode(),
             perf_auto: user_state.performance.auto_dynamic,
@@ -312,6 +326,12 @@ impl StudioRuntime {
                 .wallpaper
                 .resolved_static_backdrop()
                 .map(|p| p.display().to_string()),
+            clock_sync_system_tz,
+            clock_timezone: if clock_sync_system_tz {
+                None
+            } else {
+                Some(clock_timezone.clone())
+            },
             ..ShellStateSnapshot::default()
         };
 
@@ -379,6 +399,10 @@ impl StudioRuntime {
             wallpaper_state: wp_state,
             wallpaper_library: fast_wallpapers,
             health_audit: None,
+            system_timezone,
+            clock_sync_system_tz,
+            clock_timezone,
+            available_timezones,
         };
 
         let runtime = Self {
@@ -572,6 +596,81 @@ impl StudioRuntime {
             .await;
         });
         self.persist_and_broadcast_theme(cfg);
+    }
+
+    /// Persist status-bar/calendar/lockscreen clock timezone settings to `language.json` and
+    /// immediately push `DaemonRequest::SetClockTimezone` to `selandia-shell`.
+    pub fn persist_and_broadcast_clock_timezone(
+        &self,
+        sync_with_system: bool,
+        timezone: Option<String>,
+    ) {
+        if self.read_only_mode {
+            return;
+        }
+        let sock = self.socket_path.clone();
+        self.tokio_rt.spawn(async move {
+            let lang_path = LanguageConfigFile::default_path();
+            let mut lang_cfg = LanguageConfigFile::load_from(&lang_path);
+            lang_cfg.clock_sync_system_tz = sync_with_system;
+            if let Some(ref tz) = timezone
+                && !tz.trim().is_empty()
+            {
+                lang_cfg.clock_timezone = tz.trim().to_string();
+            }
+            let _ = lang_cfg.save_to(&lang_path);
+
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                IpcClient::send_oneshot(
+                    &sock,
+                    DaemonRequest::SetClockTimezone {
+                        sync_with_system,
+                        timezone: if sync_with_system { None } else { timezone },
+                    },
+                ),
+            )
+            .await;
+        });
+    }
+
+    /// Switch the OS system timezone via `org.freedesktop.timedate1` (interactive Polkit prompt)
+    /// and notify `selandia-shell` to refresh its clock if synced with system timezone.
+    pub fn apply_system_timezone_async<F>(
+        &self,
+        target_tz: String,
+        clock_sync_system_tz: bool,
+        clock_tz: Option<String>,
+        on_done: F,
+    ) where
+        F: FnOnce(Result<String, String>) + 'static,
+    {
+        if self.read_only_mode {
+            on_done(Err("read-only mode".to_string()));
+            return;
+        }
+        let sock = self.socket_path.clone();
+        self.spawn_on_main(
+            async move {
+                set_system_timezone(&target_tz)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let live_tz = read_system_timezone();
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    IpcClient::send_oneshot(
+                        &sock,
+                        DaemonRequest::SetClockTimezone {
+                            sync_with_system: clock_sync_system_tz,
+                            timezone: if clock_sync_system_tz { None } else { clock_tz },
+                        },
+                    ),
+                )
+                .await;
+                Ok(live_tz)
+            },
+            on_done,
+        );
     }
 }
 

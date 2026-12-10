@@ -121,6 +121,17 @@ impl Default for WallpaperPlaylistConfig {
     }
 }
 
+impl WallpaperPlaylistConfig {
+    pub fn trigger_mode(&self) -> PlaylistTrigger {
+        PlaylistTrigger::from_legacy(&self.trigger)
+    }
+
+    /// Return `true` when automatic rotation is enabled in "switch after playback finishes" mode.
+    pub fn is_finite_playback(&self) -> bool {
+        self.enabled && self.trigger_mode() == PlaylistTrigger::Finished
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WallpaperEnginePrefs {
     #[serde(default = "default_fps_30")]
@@ -2110,6 +2121,30 @@ impl PlaylistOrder {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaylistTrigger {
+    #[default]
+    Timer,
+    Finished,
+}
+
+impl PlaylistTrigger {
+    pub fn from_legacy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "finished" | "eof" | "playback_end" | "after_playback" => Self::Finished,
+            _ => Self::Timer,
+        }
+    }
+
+    pub const fn as_legacy_str(self) -> &'static str {
+        match self {
+            Self::Timer => "timer",
+            Self::Finished => "finished",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WallpaperLibraryFilter {
     pub kind: Option<WallpaperKind>,
@@ -2368,6 +2403,7 @@ struct ManagedExternalRenderer {
     mpv_ipc_socket: Option<PathBuf>,
     backdrop_fallback: Option<PathBuf>,
     spawned_at: std::time::Instant,
+    last_eof_advance_attempt: Option<std::time::Instant>,
     paused_via_ipc: bool,
     sigstopped: bool,
 }
@@ -2434,6 +2470,17 @@ impl WallpaperBackendController {
         self.active_renderer.is_some()
     }
 
+    pub fn is_playing_video_renderer(&self) -> bool {
+        self.active_renderer
+            .as_ref()
+            .is_some_and(|r| r.kind == ActiveExternalKind::Mpvpaper)
+    }
+
+    /// Record that a playlist step just occurred at `now_ms`, resetting the timer baseline.
+    pub fn note_playlist_step(&mut self, now_ms: u64) {
+        self.last_playlist_step_ms = now_ms;
+    }
+
     /// Reap any stale `mpvpaper` or `linux-wallpaperengine` process left behind by a previous
     /// crashed shell instance (verified by `/proc/<pid>/cmdline` before signaling).
     pub fn reap_stale_managed_renderer() {
@@ -2463,19 +2510,62 @@ impl WallpaperBackendController {
 
     /// Check whether the active external renderer exited unexpectedly; returns its fallback image.
     pub fn poll_external_renderer_exited(&mut self) -> Option<Option<PathBuf>> {
-        let exited = self
+        self.poll_external_renderer_exited_with_status()
+            .map(|(fallback, _)| fallback)
+    }
+
+    /// Check whether the active external renderer exited; returns `(backdrop_fallback, clean_video_eof)`
+    /// where `clean_video_eof` is `true` when `mpvpaper` exited cleanly (`rc == 0`) in finite playback mode.
+    pub fn poll_external_renderer_exited_with_status(&mut self) -> Option<(Option<PathBuf>, bool)> {
+        let status = self
             .active_renderer
             .as_mut()
-            .is_some_and(|r| r.child.try_wait().ok().flatten().is_some());
-        if !exited {
-            return None;
-        }
+            .and_then(|r| r.child.try_wait().ok().flatten())?;
         let old = self.active_renderer.take()?;
+        let clean_video_eof =
+            old.kind == ActiveExternalKind::Mpvpaper && status.success();
         if let Some(sock) = old.mpv_ipc_socket {
             let _ = fs::remove_file(sock);
         }
         let _ = fs::remove_file(runtime_renderer_pid_path());
-        Some(old.backdrop_fallback)
+        Some((old.backdrop_fallback, clean_video_eof))
+    }
+
+    /// Query `mpvpaper` JSON IPC for `eof-reached` when `PlaylistTrigger::Finished` is enabled.
+    /// Returns `true` once the active video has finished playing (with a retry cooldown if advance fails).
+    pub async fn poll_video_playback_finished(&mut self) -> bool {
+        if !self.state.playlist.is_finite_playback() || self.state.paused {
+            return false;
+        }
+        let sock = {
+            let Some(ref r) = self.active_renderer else {
+                return false;
+            };
+            if r.kind != ActiveExternalKind::Mpvpaper
+                || r.paused_via_ipc
+                || r.sigstopped
+                || r.spawned_at.elapsed() < std::time::Duration::from_millis(500)
+            {
+                return false;
+            }
+            if let Some(last_attempt) = r.last_eof_advance_attempt
+                && last_attempt.elapsed() < std::time::Duration::from_secs(5)
+            {
+                return false;
+            }
+            let Some(ref sock) = r.mpv_ipc_socket else {
+                return false;
+            };
+            sock.clone()
+        };
+
+        if query_mpv_ipc_property_bool(&sock, "eof-reached").await == Some(true) {
+            if let Some(ref mut r) = self.active_renderer {
+                r.last_eof_advance_attempt = Some(std::time::Instant::now());
+            }
+            return true;
+        }
+        false
     }
 
     /// Build terminal installation hint command for an optional dynamic wallpaper backend
@@ -2549,12 +2639,43 @@ impl WallpaperBackendController {
         muted_now: bool,
         ipc_socket: Option<&Path>,
     ) -> Vec<String> {
+        Self::build_mpvpaper_args_with_playback(
+            output_name,
+            video_path,
+            prefs,
+            audio,
+            display,
+            media_dims,
+            output_dims,
+            muted_now,
+            ipc_socket,
+            false,
+        )
+    }
+
+    /// Build `mpvpaper` CLI arguments honoring full `WallpaperDisplayPrefs` and finite video playback
+    /// (`loop-file=no keep-open=yes` when `finite_playback` is `true` for "switch after playback ends").
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_mpvpaper_args_with_playback(
+        output_name: Option<&str>,
+        video_path: &Path,
+        prefs: &WallpaperEnginePrefs,
+        audio: &WallpaperAudioConfig,
+        display: &WallpaperDisplayPrefs,
+        media_dims: Option<(u32, u32)>,
+        output_dims: Option<(u32, u32)>,
+        muted_now: bool,
+        ipc_socket: Option<&Path>,
+        finite_playback: bool,
+    ) -> Vec<String> {
         let hwdec = if prefs.hwdec.trim().is_empty() {
             "auto"
         } else {
             prefs.hwdec.trim()
         };
         let mute_flag = if muted_now { "yes" } else { "no" };
+        let loop_flag = if finite_playback { "no" } else { "inf" };
+        let keep_open_flag = if finite_playback { "yes" } else { "no" };
         let vol = audio.volume.min(100);
         let effective = resolve_effective_fit_mode(display.fit_mode(), media_dims, output_dims);
         let (panscan, keepaspect, unscaled) = mpv_scale_params(effective);
@@ -2564,7 +2685,7 @@ impl WallpaperBackendController {
         let bg_hex = display.sanitized_bg_hex();
 
         let mut mpv_opts = format!(
-            "no-config load-scripts=no terminal=no input-terminal=no loop-file=inf no-osc hwdec={hwdec} ao=pulse volume={vol} mute={mute_flag} background=color background-color={bg_hex} panscan={panscan:.1} keepaspect={keepaspect} video-unscaled={unscaled} video-align-x={align_x:.3} video-align-y={align_y:.3} video-zoom={video_zoom:.4}"
+            "no-config load-scripts=no terminal=no input-terminal=no loop-file={loop_flag} keep-open={keep_open_flag} no-osc hwdec={hwdec} ao=pulse volume={vol} mute={mute_flag} background=color background-color={bg_hex} panscan={panscan:.1} keepaspect={keepaspect} video-unscaled={unscaled} video-align-x={align_x:.3} video-align-y={align_y:.3} video-zoom={video_zoom:.4}"
         );
         if (prefs.speed - 1.0).abs() > 0.01 && (0.25..=4.0).contains(&prefs.speed) {
             mpv_opts.push_str(&format!(" speed={:.2}", prefs.speed));
@@ -2811,7 +2932,8 @@ impl WallpaperBackendController {
                 );
                 let ipc_sock = runtime_mpv_socket_path();
                 let _ = fs::remove_file(&ipc_sock);
-                let args = Self::build_mpvpaper_args_with_prefs(
+                let finite_playback = self.state.playlist.is_finite_playback();
+                let args = Self::build_mpvpaper_args_with_playback(
                     output_name,
                     &item.media_path,
                     &self.state.engine,
@@ -2821,6 +2943,7 @@ impl WallpaperBackendController {
                     output_dims,
                     self.effective_muted,
                     Some(&ipc_sock),
+                    finite_playback,
                 );
                 let child = Command::new("mpvpaper")
                     .args(&args)
@@ -2848,6 +2971,7 @@ impl WallpaperBackendController {
                     mpv_ipc_socket: Some(ipc_sock),
                     backdrop_fallback: preview.clone(),
                     spawned_at: std::time::Instant::now(),
+                    last_eof_advance_attempt: None,
                     paused_via_ipc: false,
                     sigstopped: false,
                 });
@@ -2952,6 +3076,7 @@ impl WallpaperBackendController {
                     mpv_ipc_socket: None,
                     backdrop_fallback: preview.clone(),
                     spawned_at: std::time::Instant::now(),
+                    last_eof_advance_attempt: None,
                     paused_via_ipc: false,
                     sigstopped: false,
                 });
@@ -3011,6 +3136,8 @@ impl WallpaperBackendController {
                 let bg_hex = display.sanitized_bg_hex();
 
                 let keepaspect_bool = keepaspect == "yes";
+                let finite_playback = self.state.playlist.is_finite_playback();
+                let loop_flag = if finite_playback { "no" } else { "inf" };
                 let cmds = [
                     r#"{"command":["set_property","background","color"]}"#.to_string(),
                     format!(r#"{{"command":["set_property","background-color","{bg_hex}"]}}"#),
@@ -3020,6 +3147,8 @@ impl WallpaperBackendController {
                     format!(r#"{{"command":["set_property","video-align-x",{align_x:.3}]}}"#),
                     format!(r#"{{"command":["set_property","video-align-y",{align_y:.3}]}}"#),
                     format!(r#"{{"command":["set_property","video-zoom",{video_zoom:.4}]}}"#),
+                    format!(r#"{{"command":["set_property","loop-file","{loop_flag}"]}}"#),
+                    format!(r#"{{"command":["set_property","keep-open",{finite_playback}]}}"#),
                 ];
                 let mut ok = true;
                 for cmd in &cmds {
@@ -3028,9 +3157,19 @@ impl WallpaperBackendController {
                         break;
                     }
                 }
+                // If user switched back to looping while video was parked at EOF, resume cleanly.
+                if ok
+                    && !finite_playback
+                    && !self.state.paused
+                    && query_mpv_ipc_property_bool(&sock, "eof-reached").await == Some(true)
+                {
+                    let _ = send_mpv_ipc_command(&sock, r#"{"command":["seek",0,"absolute"]}"#).await;
+                    let _ = send_mpv_ipc_command(&sock, r#"{"command":["set_property","pause",false]}"#).await;
+                }
                 if ok && let Some(ref mut r) = self.active_renderer {
                     r.media_dims = dims;
                     r.effective_mode = effective;
+                    r.last_eof_advance_attempt = None;
                     if dims.is_some() {
                         r.auto_probed_via_ipc = true;
                     }
@@ -3091,6 +3230,7 @@ impl WallpaperBackendController {
                     mpv_ipc_socket: None,
                     backdrop_fallback: fallback,
                     spawned_at: std::time::Instant::now(),
+                    last_eof_advance_attempt: None,
                     paused_via_ipc: false,
                     sigstopped: false,
                 });
@@ -3270,14 +3410,26 @@ impl WallpaperBackendController {
         mute_now
     }
 
-    /// Configure playlist rotation settings and persist `wallpaper.json`.
+    /// Configure playlist rotation settings (timer mode) and persist `wallpaper.json`.
     pub fn configure_playlist(
         &mut self,
         enabled: bool,
         interval: PlaylistInterval,
         order: PlaylistOrder,
     ) -> Result<(), WallpaperError> {
+        self.configure_playlist_with_trigger(enabled, PlaylistTrigger::Timer, interval, order)
+    }
+
+    /// Configure playlist rotation settings including trigger mode (`Timer` vs `Finished`) and persist `wallpaper.json`.
+    pub fn configure_playlist_with_trigger(
+        &mut self,
+        enabled: bool,
+        trigger: PlaylistTrigger,
+        interval: PlaylistInterval,
+        order: PlaylistOrder,
+    ) -> Result<(), WallpaperError> {
         self.state.playlist.enabled = enabled;
+        self.state.playlist.trigger = trigger.as_legacy_str().to_string();
         self.state.playlist.minutes = interval.minutes();
         self.state.playlist.order = order.as_legacy_str().to_string();
         self.save_state()
@@ -3337,13 +3489,23 @@ impl WallpaperBackendController {
     }
 
     /// Check whether the playlist timer has elapsed at `now_ms`; if due, returns the next `WallpaperItem`.
+    ///
+    /// In `PlaylistTrigger::Finished` mode, actively playing video wallpapers (`mpvpaper`) are NEVER
+    /// cut off by the timer (they advance via `poll_video_playback_finished` on EOF). Non-video items
+    /// (static images and infinite 3D scenes) gracefully fall back to the configured `minutes` interval
+    /// so rotation does not permanently stall when landing on a non-video item.
     pub fn poll_playlist_due<'a>(
         &mut self,
         now_ms: u64,
         library: &'a [WallpaperItem],
         filter: &WallpaperLibraryFilter,
     ) -> Option<&'a WallpaperItem> {
-        if !self.state.playlist.enabled {
+        if !self.state.playlist.enabled || self.state.paused {
+            return None;
+        }
+        if self.state.playlist.trigger_mode() == PlaylistTrigger::Finished
+            && self.is_playing_video_renderer()
+        {
             return None;
         }
         let interval = PlaylistInterval::from_minutes(self.state.playlist.minutes);
@@ -3484,6 +3646,19 @@ async fn query_mpv_video_dimensions(socket_path: &Path) -> Option<(u32, u32)> {
 }
 
 async fn query_mpv_ipc_property_u32(socket_path: &Path, prop: &str) -> Option<u32> {
+    let val = query_mpv_ipc_property_value(socket_path, prop).await?;
+    let n = val
+        .as_u64()
+        .or_else(|| val.as_f64().map(|f| f.round() as u64))?;
+    u32::try_from(n).ok().filter(|&x| x > 0)
+}
+
+async fn query_mpv_ipc_property_bool(socket_path: &Path, prop: &str) -> Option<bool> {
+    let val = query_mpv_ipc_property_value(socket_path, prop).await?;
+    val.as_bool()
+}
+
+async fn query_mpv_ipc_property_value(socket_path: &Path, prop: &str) -> Option<Value> {
     let stream = tokio::time::timeout(
         std::time::Duration::from_millis(90),
         UnixStream::connect(socket_path),
@@ -3506,10 +3681,7 @@ async fn query_mpv_ipc_property_u32(socket_path: &Path, prop: &str) -> Option<u3
             .ok()??;
         let val: Value = serde_json::from_str(&line).ok()?;
         if val.get("error").and_then(Value::as_str) == Some("success") {
-            let n = val
-                .get("data")
-                .and_then(|d| d.as_u64().or_else(|| d.as_f64().map(|f| f.round() as u64)))?;
-            return u32::try_from(n).ok().filter(|&x| x > 0);
+            return val.get("data").cloned();
         }
     }
     None
@@ -4015,6 +4187,166 @@ mod tests {
         assert!(st.scene_properties_for("/wp/3093693276").is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn playlist_finished_trigger_mpv_args_and_ipc_eof_detection_work() {
+        assert_eq!(PlaylistTrigger::from_legacy("finished"), PlaylistTrigger::Finished);
+        assert_eq!(PlaylistTrigger::from_legacy("eof"), PlaylistTrigger::Finished);
+        assert_eq!(PlaylistTrigger::from_legacy("timer"), PlaylistTrigger::Timer);
+        assert_eq!(PlaylistTrigger::from_legacy(""), PlaylistTrigger::Timer);
+        assert_eq!(PlaylistTrigger::Finished.as_legacy_str(), "finished");
+        assert_eq!(PlaylistTrigger::Timer.as_legacy_str(), "timer");
+
+        let mut cfg = WallpaperPlaylistConfig::default();
+        assert!(!cfg.is_finite_playback());
+        cfg.enabled = true;
+        cfg.trigger = "timer".to_string();
+        assert!(!cfg.is_finite_playback());
+        cfg.trigger = "finished".to_string();
+        assert!(cfg.is_finite_playback());
+
+        let finite_args = WallpaperBackendController::build_mpvpaper_args_with_playback(
+            Some("DP-6"),
+            Path::new("/wallpapers/demo.mp4"),
+            &WallpaperEnginePrefs::default(),
+            &WallpaperAudioConfig::default(),
+            &WallpaperDisplayPrefs::default(),
+            Some((3840, 2160)),
+            Some((3840, 2160)),
+            false,
+            None,
+            true,
+        );
+        assert!(finite_args[3].contains("loop-file=no"));
+        assert!(finite_args[3].contains("keep-open=yes"));
+
+        let loop_args = WallpaperBackendController::build_mpvpaper_args_with_playback(
+            Some("DP-6"),
+            Path::new("/wallpapers/demo.mp4"),
+            &WallpaperEnginePrefs::default(),
+            &WallpaperAudioConfig::default(),
+            &WallpaperDisplayPrefs::default(),
+            Some((3840, 2160)),
+            Some((3840, 2160)),
+            false,
+            None,
+            false,
+        );
+        assert!(loop_args[3].contains("loop-file=inf"));
+        assert!(loop_args[3].contains("keep-open=no"));
+
+        // Verify `configure_playlist_with_trigger` persists `"finished"` and `poll_playlist_due`
+        // honors `paused` and non-video fallback interval.
+        let tmp_state = env::temp_dir().join(format!(
+            "selandia-wp-pl-test-{}.json",
+            std::process::id()
+        ));
+        let mut ctrl = WallpaperBackendController::new(&tmp_state, WallpaperStateFile::default());
+        ctrl.configure_playlist_with_trigger(
+            true,
+            PlaylistTrigger::Finished,
+            PlaylistInterval::Min5,
+            PlaylistOrder::Shuffle,
+        )
+        .unwrap();
+        let reloaded = WallpaperStateFile::load_from(&tmp_state).unwrap();
+        assert!(reloaded.playlist.enabled);
+        assert_eq!(reloaded.playlist.trigger, "finished");
+        assert_eq!(reloaded.playlist.minutes, 5);
+        assert_eq!(reloaded.playlist.order, "random");
+        let _ = fs::remove_file(&tmp_state);
+
+        let items = vec![
+            WallpaperItem {
+                id: "v1".to_string(),
+                workshop_id: None,
+                title: "Video 1".to_string(),
+                kind: WallpaperKind::Video,
+                source: WallpaperSource::Local,
+                canonical_key: "/wp/v1.mp4".to_string(),
+                project_dir: None,
+                media_path: PathBuf::from("/wp/v1.mp4"),
+                preview_path: None,
+                tags: Vec::new(),
+                resolution: WallpaperResolution::Uhd4K,
+                dimensions: Some((3840, 2160)),
+                aspect: AspectCategory::Standard16x9,
+                content_rating: "Everyone".to_string(),
+                favorite: false,
+                file_size_bytes: 100,
+                modified_unix_secs: 0,
+            },
+            WallpaperItem {
+                id: "v2".to_string(),
+                workshop_id: None,
+                title: "Video 2".to_string(),
+                kind: WallpaperKind::Video,
+                source: WallpaperSource::Local,
+                canonical_key: "/wp/v2.mp4".to_string(),
+                project_dir: None,
+                media_path: PathBuf::from("/wp/v2.mp4"),
+                preview_path: None,
+                tags: Vec::new(),
+                resolution: WallpaperResolution::Uhd4K,
+                dimensions: Some((3840, 2160)),
+                aspect: AspectCategory::Standard16x9,
+                content_rating: "Everyone".to_string(),
+                favorite: false,
+                file_size_bytes: 100,
+                modified_unix_secs: 0,
+            },
+        ];
+
+        // Paused controller never fires timer rotation
+        ctrl.state_mut().paused = true;
+        ctrl.note_playlist_step(1_000);
+        assert!(
+            ctrl.poll_playlist_due(1_000 + 600_000, &items, &WallpaperLibraryFilter::default())
+                .is_none()
+        );
+        ctrl.state_mut().paused = false;
+        // When no mpvpaper video renderer is active (e.g. static image), fallback timer fires cleanly
+        assert!(
+            ctrl.poll_playlist_due(1_000 + 300_000, &items, &WallpaperLibraryFilter::default())
+                .is_some()
+        );
+
+        // Verify `query_mpv_ipc_property_bool` against a local mock Unix socket mpv IPC server.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let sock_path = env::temp_dir().join(format!(
+                "selandia-mock-mpv-{}-{}.sock",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = fs::remove_file(&sock_path);
+            let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+            let server = tokio::spawn(async move {
+                if let Ok((stream, _)) = listener.accept().await {
+                    let (r, mut w) = stream.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    if let Ok(Some(req)) = lines.next_line().await
+                        && req.contains("eof-reached")
+                    {
+                        let _ = w
+                            .write_all(b"{\"data\":true,\"request_id\":0,\"error\":\"success\"}\n")
+                            .await;
+                        let _ = w.flush().await;
+                    }
+                }
+            });
+            let eof = query_mpv_ipc_property_bool(&sock_path, "eof-reached").await;
+            assert_eq!(eof, Some(true));
+            let _ = server.await;
+            let _ = fs::remove_file(&sock_path);
+        });
     }
 
     #[test]

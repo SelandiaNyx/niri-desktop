@@ -12,6 +12,7 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use selandia_design::{ColorMode, CornerProfile, EyeCareMode, Rgb, all_presets, tr};
 use selandia_ipc::{DockEdge, UiLocale};
+use selandia_sys::{LanguageConfigFile, read_system_timezone};
 
 use crate::domains::{
     DomainCoordinator, build_domain_hero, build_section_card, configure_ellipsize,
@@ -22,7 +23,7 @@ use crate::style::archetype_labels;
 
 pub fn build_appearance_domain(
     runtime: &StudioRuntime,
-    _initial: &StudioInitialData,
+    initial: &StudioInitialData,
     coord: &DomainCoordinator,
 ) -> gtk4::ScrolledWindow {
     let (scroller, page) = create_domain_scroller();
@@ -353,7 +354,13 @@ pub fn build_appearance_domain(
     page.append(&preset_card);
 
     // ========================================================================
-    // Card 3: 9-App Cross-Ecosystem Theme Synchronization
+    // Card 3: System Timezone & Independent Status-Bar Clock Timezone
+    // ========================================================================
+    let tz_card = build_timezone_card(runtime, initial, &scroller, coord, loc);
+    page.append(&tz_card);
+
+    // ========================================================================
+    // Card 4: 9-App Cross-Ecosystem Theme Synchronization
     // ========================================================================
     let (eco_card, eco_actions, eco_body) = build_section_card(
         tr(loc, "跨生态应用主题同步", "Cross-Ecosystem Theme Sync"),
@@ -844,4 +851,572 @@ fn chamfer_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, cut: f64) {
     cr.line_to(x, y + h - c);
     cr.line_to(x, y + c);
     cr.close_path();
+}
+
+const QUICK_TIMEZONES: &[(&str, &str, &str)] = &[
+    ("Asia/Shanghai", "中国上海", "Shanghai"),
+    ("America/New_York", "美国纽约", "New York"),
+    ("America/Los_Angeles", "美国洛杉矶", "Los Angeles"),
+    ("Asia/Tokyo", "日本东京", "Tokyo"),
+    ("Asia/Singapore", "新加坡", "Singapore"),
+    ("Asia/Hong_Kong", "中国香港", "Hong Kong"),
+    ("Europe/London", "英国伦敦", "London"),
+    ("UTC", "协调世界时", "UTC"),
+];
+
+fn localized_timezone_label(tz_id: &str, loc: UiLocale) -> String {
+    for &(iana, zh, en) in QUICK_TIMEZONES {
+        if iana == tz_id {
+            return match loc {
+                UiLocale::ZhCn => format!("{zh} ({iana})"),
+                UiLocale::EnUs => format!("{en} ({iana})"),
+            };
+        }
+    }
+    tz_id.to_string()
+}
+
+fn format_live_clock_preview(tz_id: &str, loc: UiLocale) -> String {
+    let tz = gtk4::glib::TimeZone::new(Some(tz_id));
+    if let Ok(dt) = gtk4::glib::DateTime::now(&tz) {
+        let (_, m, d) = dt.ymd();
+        let hh = dt.hour();
+        let mm = dt.minute();
+        let ss = dt.second();
+        let offset_secs = dt.utc_offset().as_seconds();
+        let sign = if offset_secs >= 0 { '+' } else { '-' };
+        let abs_secs = offset_secs.unsigned_abs();
+        let off_h = abs_secs / 3600;
+        let off_m = (abs_secs % 3600) / 60;
+        let utc_str = if off_m == 0 {
+            format!("UTC{sign}{off_h}")
+        } else {
+            format!("UTC{sign}{off_h}:{off_m:02}")
+        };
+        return match loc {
+            UiLocale::ZhCn => format!("{hh:02}:{mm:02}:{ss:02} · {m:02}月{d:02}日 · {utc_str}"),
+            UiLocale::EnUs => format!("{hh:02}:{mm:02}:{ss:02} · {m:02}-{d:02} · {utc_str}"),
+        };
+    }
+    "--:--:--".to_string()
+}
+
+fn build_timezone_card(
+    runtime: &StudioRuntime,
+    initial: &StudioInitialData,
+    scroller: &gtk4::ScrolledWindow,
+    coord: &DomainCoordinator,
+    loc: UiLocale,
+) -> gtk4::Box {
+    let (tz_card, tz_actions, tz_body) = build_section_card(
+        tr(loc, "系统时区与状态栏时钟", "System & Status Bar Timezone"),
+        Some(tr(
+            loc,
+            "独立控制系统全局时区（浏览器与应用）以及状态栏、日历抽屉与锁屏时钟的显示时区。",
+            "Independently control OS system timezone (browsers & apps) and status bar, calendar, and lockscreen display timezone.",
+        )),
+    );
+    coord.register_card("appearance-timezone", scroller, &tz_card);
+
+    // Read fresh state so locale rebuilds keep latest edits.
+    let live_lang = LanguageConfigFile::load_from(&LanguageConfigFile::default_path());
+    let init_sys_tz = read_system_timezone();
+    let init_sync = live_lang.clock_sync_system_tz;
+    let init_clock_tz = if !live_lang.clock_timezone.trim().is_empty() {
+        live_lang.clock_timezone.trim().to_string()
+    } else if !initial.clock_timezone.trim().is_empty() {
+        initial.clock_timezone.trim().to_string()
+    } else {
+        "Asia/Shanghai".to_string()
+    };
+
+    let all_zones: Rc<Vec<String>> = Rc::new(if initial.available_timezones.is_empty() {
+        QUICK_TIMEZONES.iter().map(|(z, _, _)| (*z).to_string()).collect()
+    } else {
+        initial.available_timezones.clone()
+    });
+
+    let active_sys_tz = Rc::new(RefCell::new(init_sys_tz.clone()));
+    let selected_sys_tz = Rc::new(RefCell::new(init_sys_tz.clone()));
+    let clock_sync_state = Rc::new(Cell::new(init_sync));
+    let active_clock_tz = Rc::new(RefCell::new(init_clock_tz.clone()));
+    let updating_ui = Rc::new(Cell::new(false));
+
+    let mode_badge = gtk4::Label::new(Some(if init_sync {
+        tr(loc, "时钟已同步系统", "Clock Synced")
+    } else {
+        tr(loc, "时钟独立显示", "Independent Clock")
+    }));
+    mode_badge.add_css_class("nyx-badge");
+    if init_sync {
+        mode_badge.add_css_class("nyx-badge-ok");
+    }
+    tz_actions.append(&mode_badge);
+
+    // Live Dual-Clock Preview Grid
+    let preview_grid = gtk4::Grid::builder()
+        .column_spacing(12)
+        .row_spacing(8)
+        .column_homogeneous(true)
+        .hexpand(true)
+        .build();
+
+    let sys_preview = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    sys_preview.add_css_class("nyx-subcard");
+    let sys_p_title = gtk4::Label::new(Some(tr(
+        loc,
+        "系统全局时间（浏览器与应用）",
+        "OS System Time (Browsers & Apps)",
+    )));
+    sys_p_title.add_css_class("nyx-caption");
+    sys_p_title.set_halign(gtk4::Align::Start);
+    let sys_p_time = gtk4::Label::new(Some(&format_live_clock_preview(&init_sys_tz, loc)));
+    sys_p_time.add_css_class("nyx-nav-title");
+    sys_p_time.add_css_class("nyx-tabular");
+    sys_p_time.set_halign(gtk4::Align::Start);
+    let sys_p_tz = gtk4::Label::new(Some(&localized_timezone_label(&init_sys_tz, loc)));
+    sys_p_tz.add_css_class("nyx-caption");
+    sys_p_tz.set_halign(gtk4::Align::Start);
+    sys_preview.append(&sys_p_title);
+    sys_preview.append(&sys_p_time);
+    sys_preview.append(&sys_p_tz);
+
+    let bar_preview = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    bar_preview.add_css_class("nyx-subcard");
+    let bar_p_title = gtk4::Label::new(Some(tr(
+        loc,
+        "状态栏、日历与锁屏显示时间",
+        "Status Bar, Calendar & Lockscreen Time",
+    )));
+    bar_p_title.add_css_class("nyx-caption");
+    bar_p_title.set_halign(gtk4::Align::Start);
+    let init_eff_bar_tz = if init_sync { &init_sys_tz } else { &init_clock_tz };
+    let bar_p_time = gtk4::Label::new(Some(&format_live_clock_preview(init_eff_bar_tz, loc)));
+    bar_p_time.add_css_class("nyx-nav-title");
+    bar_p_time.add_css_class("nyx-tabular");
+    bar_p_time.set_halign(gtk4::Align::Start);
+    let bar_p_tz = gtk4::Label::new(Some(&if init_sync {
+        match loc {
+            UiLocale::ZhCn => format!("跟随系统（{}）", localized_timezone_label(&init_sys_tz, loc)),
+            UiLocale::EnUs => format!("Synced ({})", localized_timezone_label(&init_sys_tz, loc)),
+        }
+    } else {
+        localized_timezone_label(&init_clock_tz, loc)
+    }));
+    bar_p_tz.add_css_class("nyx-caption");
+    bar_p_tz.set_halign(gtk4::Align::Start);
+    bar_preview.append(&bar_p_title);
+    bar_preview.append(&bar_p_time);
+    bar_preview.append(&bar_p_tz);
+
+    preview_grid.attach(&sys_preview, 0, 0, 1, 1);
+    preview_grid.attach(&bar_preview, 1, 0, 1, 1);
+    tz_body.append(&preview_grid);
+
+    // Section A: OS System Timezone Selector
+    let sys_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    sys_pane.add_css_class("nyx-subcard");
+
+    let sys_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let sys_lbl = gtk4::Label::new(Some(tr(
+        loc,
+        "系统全局时区",
+        "System Global Timezone",
+    )));
+    sys_lbl.add_css_class("nyx-nav-title");
+    sys_lbl.set_halign(gtk4::Align::Start);
+    sys_lbl.set_hexpand(true);
+
+    let apply_sys_btn = gtk4::Button::with_label(tr(
+        loc,
+        "应用系统时区",
+        "Apply System Timezone",
+    ));
+    apply_sys_btn.add_css_class("nyx-action-primary");
+    set_pointer(&apply_sys_btn);
+    sys_hdr.append(&sys_lbl);
+    sys_hdr.append(&apply_sys_btn);
+    sys_pane.append(&sys_hdr);
+
+    let sys_pills_flow = gtk4::FlowBox::builder()
+        .max_children_per_line(4)
+        .min_children_per_line(2)
+        .selection_mode(gtk4::SelectionMode::None)
+        .column_spacing(6)
+        .row_spacing(6)
+        .hexpand(true)
+        .build();
+    let sys_pill_buttons: Rc<RefCell<Vec<(&'static str, gtk4::Button)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    for &(iana, zh, en) in QUICK_TIMEZONES {
+        let btn = make_pill_button(tr(loc, zh, en), init_sys_tz == iana);
+        sys_pills_flow.insert(&btn, -1);
+        sys_pill_buttons.borrow_mut().push((iana, btn));
+    }
+    sys_pane.append(&sys_pills_flow);
+
+    let sys_drop_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let sys_drop_lbl = gtk4::Label::new(Some(tr(loc, "完整时区列表：", "All Timezones:")));
+    sys_drop_lbl.add_css_class("nyx-caption");
+    let zone_strs: Vec<&str> = all_zones.iter().map(String::as_str).collect();
+    let sys_model = gtk4::StringList::new(&zone_strs);
+    let sys_dropdown = gtk4::DropDown::new(Some(sys_model), gtk4::Expression::NONE);
+    sys_dropdown.set_enable_search(true);
+    sys_dropdown.set_hexpand(true);
+    if let Some(pos) = all_zones.iter().position(|z| z == &init_sys_tz) {
+        sys_dropdown.set_selected(pos as u32);
+    }
+    sys_drop_row.append(&sys_drop_lbl);
+    sys_drop_row.append(&sys_dropdown);
+    sys_pane.append(&sys_drop_row);
+    tz_body.append(&sys_pane);
+
+    // Section B: Status Bar & Lockscreen Display Timezone
+    let bar_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    bar_pane.add_css_class("nyx-subcard");
+
+    let bar_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let bar_hdr_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    bar_hdr_col.set_hexpand(true);
+    let bar_lbl = gtk4::Label::new(Some(tr(
+        loc,
+        "状态栏时钟与系统时区同步",
+        "Sync Status Bar Clock with System Timezone",
+    )));
+    bar_lbl.add_css_class("nyx-nav-title");
+    bar_lbl.set_halign(gtk4::Align::Start);
+    let bar_sub = gtk4::Label::new(Some(tr(
+        loc,
+        "关闭后可手动指定状态栏、日历与锁屏的显示时区，不影响浏览器和应用的系统时区。",
+        "Disable to manually choose a display timezone for the status bar, calendar, and lockscreen without affecting browsers.",
+    )));
+    bar_sub.add_css_class("nyx-caption");
+    bar_sub.set_halign(gtk4::Align::Start);
+    bar_sub.set_wrap(true);
+    bar_hdr_col.append(&bar_lbl);
+    bar_hdr_col.append(&bar_sub);
+
+    let sync_switch = gtk4::Switch::builder()
+        .active(init_sync)
+        .valign(gtk4::Align::Center)
+        .build();
+    set_pointer(&sync_switch);
+    bar_hdr.append(&bar_hdr_col);
+    bar_hdr.append(&sync_switch);
+    bar_pane.append(&bar_hdr);
+
+    let manual_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    manual_box.set_sensitive(!init_sync);
+
+    let bar_pills_flow = gtk4::FlowBox::builder()
+        .max_children_per_line(4)
+        .min_children_per_line(2)
+        .selection_mode(gtk4::SelectionMode::None)
+        .column_spacing(6)
+        .row_spacing(6)
+        .hexpand(true)
+        .build();
+    let bar_pill_buttons: Rc<RefCell<Vec<(&'static str, gtk4::Button)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    for &(iana, zh, en) in QUICK_TIMEZONES {
+        let btn = make_pill_button(tr(loc, zh, en), init_clock_tz == iana);
+        bar_pills_flow.insert(&btn, -1);
+        bar_pill_buttons.borrow_mut().push((iana, btn));
+    }
+    manual_box.append(&bar_pills_flow);
+
+    let bar_drop_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let bar_drop_lbl = gtk4::Label::new(Some(tr(
+        loc,
+        "手动选择时钟时区：",
+        "Manual Clock Timezone:",
+    )));
+    bar_drop_lbl.add_css_class("nyx-caption");
+    let bar_model = gtk4::StringList::new(&zone_strs);
+    let bar_dropdown = gtk4::DropDown::new(Some(bar_model), gtk4::Expression::NONE);
+    bar_dropdown.set_enable_search(true);
+    bar_dropdown.set_hexpand(true);
+    if let Some(pos) = all_zones.iter().position(|z| z == &init_clock_tz) {
+        bar_dropdown.set_selected(pos as u32);
+    }
+    bar_drop_row.append(&bar_drop_lbl);
+    bar_drop_row.append(&bar_dropdown);
+    manual_box.append(&bar_drop_row);
+    bar_pane.append(&manual_box);
+    tz_body.append(&bar_pane);
+
+    let tz_status_lbl = gtk4::Label::new(Some(tr(
+        loc,
+        "切换系统时区将弹出系统鉴权窗口；切换状态栏时钟时区即时生效。",
+        "Changing OS timezone requests Polkit authentication; status bar clock updates apply immediately.",
+    )));
+    tz_status_lbl.add_css_class("nyx-caption");
+    tz_status_lbl.set_halign(gtk4::Align::Start);
+    tz_status_lbl.set_wrap(true);
+    tz_body.append(&tz_status_lbl);
+
+    // Helper closure: refresh preview labels and badge immediately
+    let refresh_previews: Rc<dyn Fn()> = {
+        let sys_tz_ref = Rc::clone(&active_sys_tz);
+        let sync_ref = Rc::clone(&clock_sync_state);
+        let clk_tz_ref = Rc::clone(&active_clock_tz);
+        let sys_t = sys_p_time.clone();
+        let sys_l = sys_p_tz.clone();
+        let bar_t = bar_p_time.clone();
+        let bar_l = bar_p_tz.clone();
+        let badge = mode_badge.clone();
+        Rc::new(move || {
+            let sys = sys_tz_ref.borrow().clone();
+            let synced = sync_ref.get();
+            let clk = clk_tz_ref.borrow().clone();
+            let eff_bar = if synced { sys.as_str() } else { clk.as_str() };
+            sys_t.set_text(&format_live_clock_preview(&sys, loc));
+            sys_l.set_text(&localized_timezone_label(&sys, loc));
+            bar_t.set_text(&format_live_clock_preview(eff_bar, loc));
+            bar_l.set_text(&if synced {
+                match loc {
+                    UiLocale::ZhCn => format!("跟随系统（{}）", localized_timezone_label(&sys, loc)),
+                    UiLocale::EnUs => format!("Synced ({})", localized_timezone_label(&sys, loc)),
+                }
+            } else {
+                localized_timezone_label(&clk, loc)
+            });
+            badge.set_text(if synced {
+                tr(loc, "时钟已同步系统", "Clock Synced")
+            } else {
+                tr(loc, "时钟独立显示", "Independent Clock")
+            });
+            if synced {
+                badge.add_css_class("nyx-badge-ok");
+            } else {
+                badge.remove_css_class("nyx-badge-ok");
+            }
+        })
+    };
+
+    // 1-second live clock preview timer (auto-stops when card is dropped)
+    {
+        let card_weak = tz_card.downgrade();
+        let refresh = Rc::clone(&refresh_previews);
+        gtk4::glib::timeout_add_seconds_local(1, move || {
+            if card_weak.upgrade().is_none() {
+                return gtk4::glib::ControlFlow::Break;
+            }
+            refresh();
+            gtk4::glib::ControlFlow::Continue
+        });
+    }
+
+    // Wire System Timezone quick pills
+    for &(iana, _, _) in QUICK_TIMEZONES {
+        if let Some((_, btn)) = sys_pill_buttons
+            .borrow()
+            .iter()
+            .find(|(z, _)| *z == iana)
+            .cloned()
+        {
+            let sel_sys = Rc::clone(&selected_sys_tz);
+            let pills = Rc::clone(&sys_pill_buttons);
+            let zones = Rc::clone(&all_zones);
+            let dd = sys_dropdown.clone();
+            let guard = Rc::clone(&updating_ui);
+            btn.connect_clicked(move |_| {
+                *sel_sys.borrow_mut() = iana.to_string();
+                guard.set(true);
+                for (z, b) in pills.borrow().iter() {
+                    set_pill_active(b, *z == iana);
+                }
+                if let Some(pos) = zones.iter().position(|z| z == iana) {
+                    dd.set_selected(pos as u32);
+                }
+                guard.set(false);
+            });
+        }
+    }
+
+    // Wire System Timezone dropdown
+    {
+        let sel_sys = Rc::clone(&selected_sys_tz);
+        let pills = Rc::clone(&sys_pill_buttons);
+        let zones = Rc::clone(&all_zones);
+        let guard = Rc::clone(&updating_ui);
+        sys_dropdown.connect_selected_notify(move |dd| {
+            if guard.get() {
+                return;
+            }
+            let idx = dd.selected() as usize;
+            if let Some(tz) = zones.get(idx) {
+                *sel_sys.borrow_mut() = tz.clone();
+                for (z, b) in pills.borrow().iter() {
+                    set_pill_active(b, *z == tz.as_str());
+                }
+            }
+        });
+    }
+
+    // Wire Apply System Timezone button (Polkit-authenticated via `org.freedesktop.timedate1`)
+    {
+        let rt = runtime.clone();
+        let sel_sys = Rc::clone(&selected_sys_tz);
+        let act_sys = Rc::clone(&active_sys_tz);
+        let sync_ref = Rc::clone(&clock_sync_state);
+        let clk_ref = Rc::clone(&active_clock_tz);
+        let st_lbl = tz_status_lbl.clone();
+        let refresh = Rc::clone(&refresh_previews);
+        let apply_btn_ref = apply_sys_btn.clone();
+        apply_sys_btn.connect_clicked(move |_| {
+            let target = sel_sys.borrow().clone();
+            let synced = sync_ref.get();
+            let clk = if synced {
+                None
+            } else {
+                Some(clk_ref.borrow().clone())
+            };
+            apply_btn_ref.set_sensitive(false);
+            st_lbl.set_text(tr(
+                loc,
+                "正在请求鉴权并更新系统时区...",
+                "Requesting authentication to update system timezone...",
+            ));
+            let act_done = Rc::clone(&act_sys);
+            let st_done = st_lbl.clone();
+            let ref_done = Rc::clone(&refresh);
+            let btn_done = apply_btn_ref.clone();
+            rt.apply_system_timezone_async(target, synced, clk, move |res| {
+                btn_done.set_sensitive(true);
+                match res {
+                    Ok(live_tz) => {
+                        *act_done.borrow_mut() = live_tz.clone();
+                        ref_done();
+                        let label = localized_timezone_label(&live_tz, loc);
+                        st_done.set_text(&match loc {
+                            UiLocale::ZhCn => {
+                                format!("系统时区已更新为 {label}；重启浏览器后网页即可读取新时区。")
+                            }
+                            UiLocale::EnUs => {
+                                format!("System timezone updated to {label}; restart browsers for web pages to pick it up.")
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        st_done.set_text(&match loc {
+                            UiLocale::ZhCn => {
+                                format!("系统时区切换未完成（可能已取消鉴权）：{err}")
+                            }
+                            UiLocale::EnUs => {
+                                format!("System timezone update failed or canceled: {err}")
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    }
+
+    // Wire Clock Sync Switch (instant IPC push to `selandia-shell`)
+    {
+        let rt = runtime.clone();
+        let sync_ref = Rc::clone(&clock_sync_state);
+        let clk_ref = Rc::clone(&active_clock_tz);
+        let m_box = manual_box.clone();
+        let st_lbl = tz_status_lbl.clone();
+        let refresh = Rc::clone(&refresh_previews);
+        sync_switch.connect_state_set(move |_sw, synced| {
+            sync_ref.set(synced);
+            m_box.set_sensitive(!synced);
+            let clk = clk_ref.borrow().clone();
+            rt.persist_and_broadcast_clock_timezone(synced, if synced { None } else { Some(clk.clone()) });
+            refresh();
+            st_lbl.set_text(&if synced {
+                tr(
+                    loc,
+                    "状态栏、日历与锁屏时钟已恢复与系统时区同步。",
+                    "Status bar, calendar, and lockscreen clock synced with system timezone.",
+                )
+                .to_string()
+            } else {
+                let label = localized_timezone_label(&clk, loc);
+                match loc {
+                    UiLocale::ZhCn => format!("状态栏、日历与锁屏时钟已切换为独立显示：{label}。"),
+                    UiLocale::EnUs => format!("Status bar, calendar, and lockscreen clock set independently to {label}."),
+                }
+            });
+            gtk4::glib::Propagation::Proceed
+        });
+    }
+
+    // Wire Status-Bar Clock quick pills (instant apply)
+    for &(iana, _, _) in QUICK_TIMEZONES {
+        if let Some((_, btn)) = bar_pill_buttons
+            .borrow()
+            .iter()
+            .find(|(z, _)| *z == iana)
+            .cloned()
+        {
+            let rt = runtime.clone();
+            let sync_ref = Rc::clone(&clock_sync_state);
+            let clk_ref = Rc::clone(&active_clock_tz);
+            let pills = Rc::clone(&bar_pill_buttons);
+            let zones = Rc::clone(&all_zones);
+            let dd = bar_dropdown.clone();
+            let guard = Rc::clone(&updating_ui);
+            let st_lbl = tz_status_lbl.clone();
+            let refresh = Rc::clone(&refresh_previews);
+            btn.connect_clicked(move |_| {
+                *clk_ref.borrow_mut() = iana.to_string();
+                guard.set(true);
+                for (z, b) in pills.borrow().iter() {
+                    set_pill_active(b, *z == iana);
+                }
+                if let Some(pos) = zones.iter().position(|z| z == iana) {
+                    dd.set_selected(pos as u32);
+                }
+                guard.set(false);
+                if !sync_ref.get() {
+                    rt.persist_and_broadcast_clock_timezone(false, Some(iana.to_string()));
+                    refresh();
+                    let label = localized_timezone_label(iana, loc);
+                    st_lbl.set_text(&match loc {
+                        UiLocale::ZhCn => format!("状态栏时钟已即时切换为：{label}。"),
+                        UiLocale::EnUs => format!("Status bar clock updated live to {label}."),
+                    });
+                }
+            });
+        }
+    }
+
+    // Wire Status-Bar Clock full dropdown (instant apply)
+    {
+        let rt = runtime.clone();
+        let sync_ref = Rc::clone(&clock_sync_state);
+        let clk_ref = Rc::clone(&active_clock_tz);
+        let pills = Rc::clone(&bar_pill_buttons);
+        let zones = Rc::clone(&all_zones);
+        let guard = Rc::clone(&updating_ui);
+        let st_lbl = tz_status_lbl.clone();
+        let refresh = Rc::clone(&refresh_previews);
+        bar_dropdown.connect_selected_notify(move |dd| {
+            if guard.get() {
+                return;
+            }
+            let idx = dd.selected() as usize;
+            if let Some(tz) = zones.get(idx) {
+                *clk_ref.borrow_mut() = tz.clone();
+                for (z, b) in pills.borrow().iter() {
+                    set_pill_active(b, *z == tz.as_str());
+                }
+                if !sync_ref.get() {
+                    rt.persist_and_broadcast_clock_timezone(false, Some(tz.clone()));
+                    refresh();
+                    let label = localized_timezone_label(tz, loc);
+                    st_lbl.set_text(&match loc {
+                        UiLocale::ZhCn => format!("状态栏时钟已即时切换为：{label}。"),
+                        UiLocale::EnUs => format!("Status bar clock updated live to {label}."),
+                    });
+                }
+            }
+        });
+    }
+
+    tz_card
 }

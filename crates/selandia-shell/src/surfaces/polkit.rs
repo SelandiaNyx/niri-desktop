@@ -188,19 +188,36 @@ impl PolkitDialogSurface {
         let trigger_cancel = {
             let prompt_ref = Rc::clone(&active_prompt);
             let pw_ref = password_entry.clone();
+            let sub_ref = submit_btn.clone();
+            let err_ref = error_label.clone();
+            let win_ref = window.clone();
             let tx_c = ui_tx;
             move || {
+                let cookie = prompt_ref
+                    .borrow_mut()
+                    .take()
+                    .map(|p| p.cookie)
+                    .unwrap_or_default();
                 pw_ref.set_text("");
-                if let Some(prompt) = prompt_ref.borrow_mut().take() {
-                    let _ = tx_c.send(UiEvent::CancelPolkitPrompt {
-                        cookie: prompt.cookie,
-                    });
+                err_ref.set_visible(false);
+                sub_ref.set_sensitive(true);
+                if gtk4_layer_shell::is_supported() {
+                    win_ref.set_keyboard_mode(KeyboardMode::None);
                 }
+                win_ref.set_visible(false);
+                let _ = tx_c.send(UiEvent::CancelPolkitPrompt { cookie });
             }
         };
         {
             let tc = trigger_cancel.clone();
             cancel_btn.connect_clicked(move |_| tc());
+        }
+        {
+            let tc = trigger_cancel.clone();
+            window.connect_close_request(move |_| {
+                tc();
+                glib::Propagation::Stop
+            });
         }
         {
             let tc = trigger_cancel;

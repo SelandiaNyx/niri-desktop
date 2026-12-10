@@ -107,6 +107,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::Appearance,
+            card_id: "appearance-timezone",
+            zh: "系统时区与状态栏时钟",
+            en: "System & Status Bar Timezone",
+            sub_zh: "独立设置操作系统全局时区（浏览器与应用）与状态栏、日历、锁屏时钟显示时区",
+            sub_en: "Independently configure OS system timezone and status bar, calendar, and lockscreen clock timezone",
+            kw: "timezone time clock utc shanghai new york tokyo sync system bar 时区 时钟 时间 北京 上海 纽约 东京 同步 状态栏",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Appearance,
             card_id: "appearance-ecosystem",
             zh: "跨生态九大应用主题同步",
             en: "9-App Cross-Ecosystem Theme Synchronization",
@@ -136,11 +145,11 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::Wallpapers,
             card_id: "wallpapers-playlist",
-            zh: "壁纸定时轮播、全屏暂停与智能静音",
+            zh: "壁纸轮播、全屏暂停与智能静音",
             en: "Wallpaper Playlist, Fullscreen Auto-Pause & Smart Mute",
-            sub_zh: "配置定时切换、随机轮播、全屏自动暂停与音频播放时自动静音",
-            sub_en: "Configure rotation intervals, shuffle, fullscreen auto-pause, and smart audio mute",
-            kw: "playlist shuffle timer pause fullscreen mute 轮播 随机 全屏暂停 自动静音",
+            sub_zh: "配置播完切换、定时轮播、随机顺序、全屏自动暂停与音频播放时自动静音",
+            sub_en: "Configure switch-on-finish, rotation intervals, shuffle, fullscreen auto-pause, and smart audio mute",
+            kw: "playlist shuffle timer finish finished eof pause fullscreen mute 轮播 播完切换 随机 全屏暂停 自动静音",
         },
         // Domain 3: Display & Input
         StaticCardSpec {

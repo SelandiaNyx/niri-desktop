@@ -23,8 +23,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::notifications_dbus::NotificationCloseReason;
 use crate::state::{
-    ShellModel, UiEvent, build_month_calendar_grid, days_in_month, iso_weekday, local_clock_parts,
-    month_en_short, step_calendar_day, step_year_month, weekday_short,
+    ShellModel, UiEvent, build_month_calendar_grid, days_in_month, format_unix_hhmm, iso_weekday,
+    local_clock_parts, month_en_short, step_calendar_day, step_year_month, weekday_short,
 };
 use crate::surfaces::{
     FlyoutKind, anchor_flyout_for_kind, clear_box_children, init_layer_window,
@@ -451,9 +451,9 @@ impl NotificationDrawerSurface {
             app_lbl.set_ellipsize(pango::EllipsizeMode::End);
 
             let time_str = if notif.timestamp_ms > 0
-                && let Ok(dt) = glib::DateTime::from_unix_local(notif.timestamp_ms / 1000)
+                && let Some(hhmm) = format_unix_hhmm(notif.timestamp_ms / 1000)
             {
-                format!("{:02}:{:02}", dt.hour(), dt.minute())
+                hhmm
             } else {
                 tr(loc, "刚刚", "Now").to_string()
             };

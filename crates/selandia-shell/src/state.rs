@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use selandia_design::{
@@ -16,11 +17,12 @@ use selandia_ipc::{
 };
 use selandia_sys::{
     AiCancelHandle, AiChatMessage, AiConnectionSettings, AiStreamEvent, AiWorkspaceConfig,
-    AudioSnapshot, BluetoothSnapshot, DesktopAppEntry, GpuLaunchMode, MprisTrackInfo,
-    NetworkStatus, NiriLiveState, NotificationRuleEngine, OcrOutcome, PolkitAuthPrompt,
-    ScreenRecordingResult, SniItemSnapshot, SniScrollOrientation, StateStore,
+    AudioSnapshot, BluetoothSnapshot, DesktopAppEntry, GpuLaunchMode, LanguageConfigFile,
+    MprisTrackInfo, NetworkStatus, NiriLiveState, NotificationRuleEngine, OcrOutcome,
+    PolkitAuthPrompt, ScreenRecordingResult, SniItemSnapshot, SniScrollOrientation, StateStore,
     SystemTelemetrySnapshot, TrayMenuNode, UserDesktopState, WallpaperDisplayPrefs,
-    WallpaperStateFile, WifiAccessPoint, load_and_migrate_ai_workspace, state_root_dir,
+    WallpaperStateFile, WifiAccessPoint, is_valid_iana_timezone, load_and_migrate_ai_workspace,
+    read_system_timezone, state_root_dir,
 };
 
 use crate::notifications_dbus::{IncomingDbusNotification, NotificationCloseReason};
@@ -432,6 +434,9 @@ pub enum BackendCommand {
         cookie: String,
         password: Vec<u8>,
     },
+    CancelPolkit {
+        cookie: String,
+    },
 
     WallpaperCycleNext,
     WallpaperApplyPath(String),
@@ -499,8 +504,57 @@ pub fn format_bytes_human(bytes: usize) -> String {
     }
 }
 
-/// Return current local `(year, month 1..=12, day 1..=31, weekday 1=Mon..=7=Sun, hour 0..=23, minute 0..=59)`.
+static CLOCK_TZ_OVERRIDE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+fn clock_tz_slot() -> &'static RwLock<Option<String>> {
+    CLOCK_TZ_OVERRIDE.get_or_init(|| RwLock::new(None))
+}
+
+/// Update the in-process clock display timezone override (`None` = follow live OS timezone).
+/// Does NOT touch the process `TZ` environment variable so spawned child apps always inherit OS time.
+pub fn set_clock_timezone_override(tz: Option<String>) {
+    let clean = tz
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && is_valid_iana_timezone(s));
+    if let Ok(mut guard) = clock_tz_slot().write() {
+        *guard = clean;
+    }
+}
+
+/// Return the active independent clock timezone override, or `None` when synced with OS timezone.
+pub fn current_clock_timezone_override() -> Option<String> {
+    clock_tz_slot().read().ok().and_then(|g| g.clone())
+}
+
+/// Resolve the active `glib::TimeZone` for status-bar clock, calendar drawer, and notification timestamps.
+/// When synced with system timezone, reads `/etc/localtime` fresh so runtime OS timezone switches
+/// take effect immediately without restarting `selandia-shell`.
+pub fn active_display_timezone() -> glib::TimeZone {
+    if let Some(tz_id) = current_clock_timezone_override() {
+        return glib::TimeZone::new(Some(&tz_id));
+    }
+    let sys_tz = read_system_timezone();
+    if is_valid_iana_timezone(&sys_tz) {
+        return glib::TimeZone::new(Some(&sys_tz));
+    }
+    glib::TimeZone::local()
+}
+
+/// Format a Unix timestamp in seconds as `HH:MM` in the active desktop clock display timezone.
+pub fn format_unix_hhmm(unix_secs: i64) -> Option<String> {
+    let utc = glib::DateTime::from_unix_utc(unix_secs).ok()?;
+    let tz = active_display_timezone();
+    let local = utc.to_timezone(&tz).ok()?;
+    Some(format!("{:02}:{:02}", local.hour(), local.minute()))
+}
+
+/// Return current display-timezone `(year, month 1..=12, day 1..=31, weekday 1=Mon..=7=Sun, hour 0..=23, minute 0..=59)`.
 pub fn local_clock_parts() -> (i32, i32, i32, i32, i32, i32) {
+    let tz = active_display_timezone();
+    if let Ok(dt) = glib::DateTime::now(&tz) {
+        let (y, m, d) = dt.ymd();
+        return (y, m, d, dt.day_of_week(), dt.hour(), dt.minute());
+    }
     if let Ok(dt) = glib::DateTime::now_local() {
         let (y, m, d) = dt.ymd();
         return (y, m, d, dt.day_of_week(), dt.hour(), dt.minute());
@@ -853,6 +907,17 @@ impl ShellModel {
             wp_state.effective_display_for(sel_key)
         };
 
+        let (clock_sync_system_tz, clock_timezone) = if ephemeral {
+            set_clock_timezone_override(None);
+            (true, None)
+        } else {
+            let lang_cfg = LanguageConfigFile::load_from(&LanguageConfigFile::default_path());
+            let eff_tz = lang_cfg.effective_clock_timezone().map(str::to_string);
+            let sync = eff_tz.is_none();
+            set_clock_timezone_override(eff_tz.clone());
+            (sync, eff_tz)
+        };
+
         let snapshot = ShellStateSnapshot {
             daemon_pid: std::process::id(),
             uptime_ms: 0,
@@ -878,6 +943,8 @@ impl ShellModel {
             recording_active: false,
             tray_item_count: 0,
             running_window_count: 0,
+            clock_sync_system_tz,
+            clock_timezone,
         };
 
         Self {

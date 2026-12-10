@@ -115,6 +115,14 @@ mod tests {
                 payload: vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a],
             }),
             DaemonRequest::MonkeyProbe(MonkeyAction::HealthMetrics),
+            DaemonRequest::SetClockTimezone {
+                sync_with_system: true,
+                timezone: None,
+            },
+            DaemonRequest::SetClockTimezone {
+                sync_with_system: false,
+                timezone: Some("Asia/Shanghai".to_string()),
+            },
         ];
 
         for tab in StudioTab::ALL {

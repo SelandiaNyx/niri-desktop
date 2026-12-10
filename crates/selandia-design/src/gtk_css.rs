@@ -566,6 +566,123 @@ button.nyx-action-btn.destructive {{
   padding: 2px 6px;
 }}
 
+/* Redesigned Nyx Rail Architectural Dividers & Grouped Pods */
+.nyx-rail-divider {{
+  background-color: var(--nyx-hairline-strong);
+  min-width: 22px;
+  min-height: 1px;
+  margin: 2px 0;
+  opacity: 0.72;
+}}
+
+.nyx-rail.edge-top .nyx-rail-divider,
+.nyx-rail.edge-bottom .nyx-rail-divider {{
+  min-width: 1px;
+  min-height: 18px;
+  margin: 0 2px;
+}}
+
+.nyx-telemetry-pod {{
+  background-color: var(--nyx-surface-card);
+  color: var(--nyx-ink);
+  border: {border_w}px solid var(--nyx-hairline);
+  border-radius: {pill_r}px;
+  padding: 3px 2px;
+}}
+
+.nyx-rail.edge-top .nyx-telemetry-pod,
+.nyx-rail.edge-bottom .nyx-telemetry-pod {{
+  padding: 2px 4px;
+}}
+
+button.nyx-telemetry-cell {{
+  background-image: none;
+  background-color: transparent;
+  color: var(--nyx-ink);
+  border: {border_w}px solid transparent;
+  border-radius: {ctrl_r}px;
+  min-width: 34px;
+  min-height: 26px;
+  padding: 3px 2px;
+  {motion_fast}
+}}
+
+.nyx-rail.edge-top button.nyx-telemetry-cell,
+.nyx-rail.edge-bottom button.nyx-telemetry-cell {{
+  min-width: 0px;
+  min-height: 26px;
+  padding: 2px 7px;
+}}
+
+button.nyx-telemetry-cell:hover {{
+  background-color: var(--nyx-surface-high);
+  border-color: var(--nyx-hairline-strong);
+}}
+
+button.nyx-telemetry-cell.alt-mode {{
+  background-color: var(--nyx-accent-container);
+  color: var(--nyx-on-accent-container);
+  border-color: var(--nyx-accent);
+}}
+
+button.nyx-telemetry-cell.warn {{
+  border-color: var(--nyx-warning);
+}}
+
+button.nyx-telemetry-cell.warn .nyx-telemetry-val {{
+  color: var(--nyx-warning);
+}}
+
+button.nyx-telemetry-cell.hot {{
+  border-color: var(--nyx-error);
+}}
+
+button.nyx-telemetry-cell.hot .nyx-telemetry-val {{
+  color: var(--nyx-error);
+}}
+
+.nyx-telemetry-tag {{
+  font-family: "{mono}", "{cjk}", monospace;
+  font-size: 9px;
+  font-weight: 700;
+  color: var(--nyx-ink-muted);
+}}
+
+button.nyx-telemetry-cell.alt-mode .nyx-telemetry-tag {{
+  color: var(--nyx-accent);
+}}
+
+.nyx-telemetry-val {{
+  font-family: "{mono}", "{cjk}", monospace;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--nyx-ink);
+  {tnum_rule}
+}}
+
+.nyx-controls-pod,
+.nyx-actions-pod {{
+  background-color: var(--nyx-surface-card);
+  color: var(--nyx-ink);
+  border: {border_w}px solid var(--nyx-hairline);
+  border-radius: {pill_r}px;
+  padding: 3px 2px;
+}}
+
+.nyx-rail.edge-top .nyx-controls-pod,
+.nyx-rail.edge-bottom .nyx-controls-pod,
+.nyx-rail.edge-top .nyx-actions-pod,
+.nyx-rail.edge-bottom .nyx-actions-pod {{
+  padding: 2px 4px;
+}}
+
+.nyx-controls-pod button.nyx-icon-btn,
+.nyx-actions-pod button.nyx-icon-btn {{
+  min-width: 28px;
+  min-height: 28px;
+  padding: 3px;
+}}
+
 .nyx-badge-unread {{
   background-color: var(--nyx-secondary);
   color: var(--nyx-on-secondary);

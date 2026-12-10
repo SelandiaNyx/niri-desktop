@@ -3,7 +3,7 @@
 //! Architectural 4-way edge spine (`Left` / `Right` / `Top` / `Bottom`) aligned to the `1.25×` physical grid:
 //! - Start Zone: Brand/Omni-Ray sigil trigger + Niri Workspace & 2D Column Pips strip + Live Running Applications Bar (`.nyx-app-dock-btn`)
 //! - Center Zone: Tabular Clock (stacked `HH` / `MM` / `周二` when vertical vs single-line `16:12 · 周二` when horizontal) + Activity Capsule + Pulsing `.nyx-record-pill`
-//! - End Zone: Native SNI + DBusMenu System Tray (`.nyx-tray-pod` / `.nyx-tray-btn`), CPU/Arc B580 micro-bars, Volume, Net/BT, Perf mode, Unread badge, AI Drawer (`Mod+A`), Quick Deck, Power.
+//! - End Zone: Grouped 4-pod architecture — Live Telemetry Pod (CPU / GPU / MEM / NET with click-to-toggle & right-click Studio), Native SNI System Tray Pod, Quick Controls Pod (Volume, Net, BT, Perf, Notifications), and System Actions Pod (AI Drawer, Quick Deck, Power).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -19,7 +19,7 @@ use selandia_ipc::{
 };
 use selandia_sys::{
     DesktopAppEntry, MprisPlaybackStatus, NiriWindow, NiriWorkspace, SniItemSnapshot,
-    SniItemStatus, SniScrollOrientation, TrayMenuNode, TrayMenuToggleType,
+    SniItemStatus, SniScrollOrientation, SystemTelemetrySnapshot, TrayMenuNode, TrayMenuToggleType,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -31,6 +31,41 @@ use crate::surfaces::{
     clear_box_children, init_layer_window, notification_bell_icon_name, perf_mode_icon_name,
     resolve_first_available_icon,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MonitorKind {
+    Cpu,
+    Gpu,
+    Mem,
+    Net,
+}
+
+impl MonitorKind {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU",
+            Self::Gpu => "GPU",
+            Self::Mem => "MEM",
+            Self::Net => "NET",
+        }
+    }
+
+    fn studio_tab(self) -> StudioTab {
+        match self {
+            Self::Cpu | Self::Gpu | Self::Mem => StudioTab::PerformanceGaming,
+            Self::Net => StudioTab::NetworkRemote,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct MonitorCell {
+    kind: MonitorKind,
+    btn: gtk4::Button,
+    inner_box: gtk4::Box,
+    val_label: gtk4::Label,
+    alt_mode: Rc<Cell<bool>>,
+}
 
 pub struct NyxRailSurface {
     pub window: gtk4::ApplicationWindow,
@@ -52,13 +87,14 @@ pub struct NyxRailSurface {
     perf_mode_badge: gtk4::Label,
     awake_dot: gtk4::Image,
     end_box: gtk4::Box,
+    telemetry_pod: gtk4::Box,
+    monitor_cells: [MonitorCell; 4],
+    latest_telemetry: Rc<RefCell<Option<SystemTelemetrySnapshot>>>,
     tray_box: gtk4::Box,
     tray_buttons: Rc<RefCell<HashMap<String, gtk4::Button>>>,
     active_popover: Rc<RefCell<Option<gtk4::Popover>>>,
-    telemetry_area: gtk4::DrawingArea,
-    cpu_ratio: Rc<Cell<f64>>,
-    gpu_ratio: Rc<Cell<f64>>,
-    gpu_temp_c: Rc<Cell<f32>>,
+    controls_pod: gtk4::Box,
+    actions_pod: gtk4::Box,
     vol_icon: gtk4::Image,
     net_btn: gtk4::Button,
     net_icon: gtk4::Image,
@@ -165,6 +201,12 @@ impl NyxRailSurface {
             brand_btn.add_controller(mid_click);
         }
         start_box.append(&brand_btn);
+
+        let start_divider = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        start_divider.add_css_class("nyx-rail-divider");
+        start_divider.set_halign(gtk4::Align::Center);
+        start_divider.set_valign(gtk4::Align::Center);
+        start_box.append(&start_divider);
 
         let workspaces_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         workspaces_box.set_halign(gtk4::Align::Center);
@@ -281,70 +323,64 @@ impl NyxRailSurface {
         center_box.append(&activity_capsule);
 
         // ---------------------------------------------------------------------
-        // 3. End Zone: SNI Tray Pod, Telemetry, Volume, Net, Perf, Notif, AI, Deck, Power
+        // 3. End Zone: 4-Pod Architecture (Telemetry -> Tray -> Quick Controls -> Actions)
         // ---------------------------------------------------------------------
-        let tray_box = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+        let latest_telemetry: Rc<RefCell<Option<SystemTelemetrySnapshot>>> =
+            Rc::new(RefCell::new(model.telemetry.clone()));
+
+        let telemetry_pod = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        telemetry_pod.add_css_class("nyx-telemetry-pod");
+        telemetry_pod.set_halign(gtk4::Align::Center);
+        telemetry_pod.set_valign(gtk4::Align::Center);
+
+        let cpu_cell = build_monitor_cell(
+            MonitorKind::Cpu,
+            &latest_telemetry,
+            &current_edge,
+            &locale,
+            &ui_tx,
+        );
+        let gpu_cell = build_monitor_cell(
+            MonitorKind::Gpu,
+            &latest_telemetry,
+            &current_edge,
+            &locale,
+            &ui_tx,
+        );
+        let mem_cell = build_monitor_cell(
+            MonitorKind::Mem,
+            &latest_telemetry,
+            &current_edge,
+            &locale,
+            &ui_tx,
+        );
+        let net_cell = build_monitor_cell(
+            MonitorKind::Net,
+            &latest_telemetry,
+            &current_edge,
+            &locale,
+            &ui_tx,
+        );
+
+        telemetry_pod.append(&cpu_cell.btn);
+        telemetry_pod.append(&gpu_cell.btn);
+        telemetry_pod.append(&mem_cell.btn);
+        telemetry_pod.append(&net_cell.btn);
+        end_box.append(&telemetry_pod);
+
+        let monitor_cells = [cpu_cell, gpu_cell, mem_cell, net_cell];
+
+        let tray_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         tray_box.add_css_class("nyx-tray-pod");
         tray_box.set_halign(gtk4::Align::Center);
         tray_box.set_valign(gtk4::Align::Center);
         tray_box.set_visible(false);
         end_box.append(&tray_box);
 
-        let cpu_ratio = Rc::new(Cell::new(0.08_f64));
-        let gpu_ratio = Rc::new(Cell::new(0.05_f64));
-        let gpu_temp_c = Rc::new(Cell::new(42.0_f32));
-
-        let telemetry_area = gtk4::DrawingArea::new();
-        telemetry_area.set_content_width(26);
-        telemetry_area.set_content_height(24);
-        telemetry_area.set_cursor_from_name(Some("pointer"));
-        {
-            let cr_cpu = Rc::clone(&cpu_ratio);
-            let cr_gpu = Rc::clone(&gpu_ratio);
-            let cr_temp = Rc::clone(&gpu_temp_c);
-            telemetry_area.set_draw_func(move |_area, cr, width, height| {
-                let w = f64::from(width);
-                let h = f64::from(height);
-                let bar_w = 5.0;
-                let left_x = (w * 0.5) - bar_w - 2.0;
-                let right_x = (w * 0.5) + 2.0;
-                let track_h = (h - 4.0).max(8.0);
-
-                cr.set_source_rgba(0.5, 0.58, 0.65, 0.22);
-                cr.rectangle(left_x, 2.0, bar_w, track_h);
-                cr.rectangle(right_x, 2.0, bar_w, track_h);
-                let _ = cr.fill();
-
-                let cpu_h = (track_h * cr_cpu.get().clamp(0.06, 1.0)).round();
-                cr.set_source_rgba(0.22, 0.77, 0.73, 0.92);
-                cr.rectangle(left_x, 2.0 + track_h - cpu_h, bar_w, cpu_h);
-                let _ = cr.fill();
-
-                let temp = cr_temp.get();
-                if temp >= 80.0 {
-                    cr.set_source_rgba(1.0, 0.42, 0.54, 0.95);
-                } else if temp >= 65.0 {
-                    cr.set_source_rgba(1.0, 0.82, 0.40, 0.95);
-                } else {
-                    cr.set_source_rgba(0.36, 0.88, 0.90, 0.92);
-                }
-                let gpu_h = (track_h * cr_gpu.get().clamp(0.06, 1.0)).round();
-                cr.rectangle(right_x, 2.0 + track_h - gpu_h, bar_w, gpu_h);
-                let _ = cr.fill();
-            });
-        }
-        {
-            let tx = ui_tx.clone();
-            let click = gtk4::GestureClick::new();
-            click.connect_released(move |_, _, _, _| {
-                let _ = tx.send(UiEvent::Surface {
-                    surface: ShellSurface::Studio(Some(StudioTab::PerformanceGaming)),
-                    action: SurfaceAction::Open,
-                });
-            });
-            telemetry_area.add_controller(click);
-        }
-        end_box.append(&telemetry_area);
+        let controls_pod = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        controls_pod.add_css_class("nyx-controls-pod");
+        controls_pod.set_halign(gtk4::Align::Center);
+        controls_pod.set_valign(gtk4::Align::Center);
 
         // Volume button
         let vol_btn = gtk4::Button::new();
@@ -385,7 +421,7 @@ impl NyxRailSurface {
             });
             vol_btn.add_controller(scroll);
         }
-        end_box.append(&vol_btn);
+        controls_pod.append(&vol_btn);
 
         // Network status button (avoids breeze-dark 16px `network-wired-symbolic` -> `network-vpn` shield symlink)
         let net_btn = gtk4::Button::new();
@@ -407,7 +443,7 @@ impl NyxRailSurface {
                 });
             });
         }
-        end_box.append(&net_btn);
+        controls_pod.append(&net_btn);
 
         // Dedicated Bluetooth status button
         let bt_btn = gtk4::Button::new();
@@ -429,7 +465,7 @@ impl NyxRailSurface {
                 });
             });
         }
-        end_box.append(&bt_btn);
+        controls_pod.append(&bt_btn);
 
         // Perf mode quick cycle button (symbolic icon: leaf / gauge / rocket / gamepad)
         let perf_btn = gtk4::Button::new();
@@ -444,7 +480,7 @@ impl NyxRailSurface {
                 let _ = tx.send(UiEvent::CyclePerfMode);
             });
         }
-        end_box.append(&perf_btn);
+        controls_pod.append(&perf_btn);
 
         // Notification Bell + Unread counter badge
         let notif_btn = gtk4::Button::new();
@@ -480,7 +516,13 @@ impl NyxRailSurface {
             });
             notif_btn.add_controller(mid);
         }
-        end_box.append(&notif_btn);
+        controls_pod.append(&notif_btn);
+        end_box.append(&controls_pod);
+
+        let actions_pod = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        actions_pod.add_css_class("nyx-actions-pod");
+        actions_pod.set_halign(gtk4::Align::Center);
+        actions_pod.set_valign(gtk4::Align::Center);
 
         // Native AI Assistant Drawer trigger (`Mod+A`)
         let ai_btn = gtk4::Button::from_icon_name("starred-symbolic");
@@ -495,7 +537,7 @@ impl NyxRailSurface {
                 });
             });
         }
-        end_box.append(&ai_btn);
+        actions_pod.append(&ai_btn);
 
         // Quick Control Deck trigger
         let deck_btn = gtk4::Button::from_icon_name("emblem-system-symbolic");
@@ -510,7 +552,7 @@ impl NyxRailSurface {
                 });
             });
         }
-        end_box.append(&deck_btn);
+        actions_pod.append(&deck_btn);
 
         // Power overlay button
         let power_btn = gtk4::Button::from_icon_name("system-shutdown-symbolic");
@@ -525,7 +567,8 @@ impl NyxRailSurface {
                 });
             });
         }
-        end_box.append(&power_btn);
+        actions_pod.append(&power_btn);
+        end_box.append(&actions_pod);
 
         root_center.set_start_widget(Some(&start_box));
         root_center.set_center_widget(Some(&center_box));
@@ -552,13 +595,14 @@ impl NyxRailSurface {
             perf_mode_badge,
             awake_dot,
             end_box,
+            telemetry_pod,
+            monitor_cells,
+            latest_telemetry,
             tray_box,
             tray_buttons,
             active_popover,
-            telemetry_area,
-            cpu_ratio,
-            gpu_ratio,
-            gpu_temp_c,
+            controls_pod,
+            actions_pod,
             vol_icon,
             net_btn,
             net_icon,
@@ -621,7 +665,11 @@ impl NyxRailSurface {
                 &self.clock_day_label,
                 &self.clock_inline_label,
                 &self.activity_capsule,
+                &self.telemetry_pod,
+                &self.monitor_cells,
                 &self.tray_box,
+                &self.controls_pod,
+                &self.actions_pod,
                 &self.notif_box,
                 &self.end_box,
                 edge,
@@ -630,6 +678,7 @@ impl NyxRailSurface {
                 edge_changed,
             );
             self.refresh_clock();
+            self.refresh_monitor_cells();
             return;
         }
 
@@ -648,7 +697,11 @@ impl NyxRailSurface {
         let day_l = self.clock_day_label.clone();
         let inl_l = self.clock_inline_label.clone();
         let act_c = self.activity_capsule.clone();
+        let tele_p = self.telemetry_pod.clone();
+        let cells_c = self.monitor_cells.clone();
         let tray_b = self.tray_box.clone();
+        let ctrl_p = self.controls_pod.clone();
+        let act_p = self.actions_pod.clone();
         let notif_b = self.notif_box.clone();
         let end_b = self.end_box.clone();
 
@@ -672,7 +725,11 @@ impl NyxRailSurface {
                     &day_l,
                     &inl_l,
                     &act_c,
+                    &tele_p,
+                    &cells_c,
                     &tray_b,
+                    &ctrl_p,
+                    &act_p,
                     &notif_b,
                     &end_b,
                     edge,
@@ -764,11 +821,6 @@ impl NyxRailSurface {
             loc,
             "常亮防休眠已开启",
             "Stay Awake Enabled",
-        )));
-        self.telemetry_area.set_tooltip_text(Some(tr(
-            loc,
-            "CPU 与 Intel Arc B580 实时负载 · 点击打开性能设置",
-            "CPU & Intel Arc B580 Live Telemetry · Click for Performance",
         )));
         self.net_btn.set_tooltip_text(Some(tr(
             loc,
@@ -1041,14 +1093,22 @@ impl NyxRailSurface {
             model.snapshot.dnd_enabled,
         );
 
-        if let Some(ref tele) = model.telemetry {
-            self.cpu_ratio
-                .set(f64::from(tele.cpu.usage_percent) / 100.0);
-            if let Some(gpu) = tele.primary_gpu() {
-                self.gpu_ratio.set(f64::from(gpu.busy_percent) / 100.0);
-                self.gpu_temp_c.set(gpu.pkg_temp_c.unwrap_or(42.0));
-            }
-            self.telemetry_area.queue_draw();
+        self.sync_telemetry(model);
+    }
+
+    /// Fast `O(1)` update of the 4 live telemetry monitor cells (CPU / GPU / MEM / NET).
+    pub fn sync_telemetry(&self, model: &ShellModel) {
+        self.locale.set(model.locale());
+        *self.latest_telemetry.borrow_mut() = model.telemetry.clone();
+        self.refresh_monitor_cells();
+    }
+
+    fn refresh_monitor_cells(&self) {
+        let tele = self.latest_telemetry.borrow();
+        let horizontal = self.current_edge.get().is_horizontal();
+        let loc = self.locale.get();
+        for cell in &self.monitor_cells {
+            render_monitor_cell(cell, tele.as_ref(), horizontal, loc);
         }
     }
 
@@ -1926,6 +1986,297 @@ fn build_sni_tray_image(item: &SniItemSnapshot) -> (gtk4::Image, i32) {
     )
 }
 
+fn build_monitor_cell(
+    kind: MonitorKind,
+    latest_telemetry: &Rc<RefCell<Option<SystemTelemetrySnapshot>>>,
+    current_edge: &Rc<Cell<DockEdge>>,
+    locale: &Rc<Cell<UiLocale>>,
+    ui_tx: &UnboundedSender<UiEvent>,
+) -> MonitorCell {
+    let btn = gtk4::Button::new();
+    btn.add_css_class("nyx-telemetry-cell");
+    btn.set_cursor_from_name(Some("pointer"));
+
+    let inner_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    inner_box.set_halign(gtk4::Align::Center);
+    inner_box.set_valign(gtk4::Align::Center);
+
+    let tag_label = gtk4::Label::new(Some(kind.tag()));
+    tag_label.add_css_class("nyx-telemetry-tag");
+
+    let val_label = gtk4::Label::new(Some("--"));
+    val_label.add_css_class("nyx-telemetry-val");
+    val_label.set_justify(gtk4::Justification::Center);
+
+    inner_box.append(&tag_label);
+    inner_box.append(&val_label);
+    btn.set_child(Some(&inner_box));
+
+    let alt_mode = Rc::new(Cell::new(false));
+    let cell = MonitorCell {
+        kind,
+        btn: btn.clone(),
+        inner_box,
+        val_label,
+        alt_mode: Rc::clone(&alt_mode),
+    };
+
+    // Left-click: toggle Usage <-> Temp (CPU/GPU/MEM) or Rate <-> IP (NET).
+    {
+        let cell_c = cell.clone();
+        let tele_c = Rc::clone(latest_telemetry);
+        let edge_c = Rc::clone(current_edge);
+        let loc_c = Rc::clone(locale);
+        btn.connect_clicked(move |_| {
+            cell_c.alt_mode.set(!cell_c.alt_mode.get());
+            render_monitor_cell(
+                &cell_c,
+                tele_c.borrow().as_ref(),
+                edge_c.get().is_horizontal(),
+                loc_c.get(),
+            );
+        });
+    }
+
+    // Right-click: jump straight into Studio (Performance & Hardware / Network).
+    {
+        let tx = ui_tx.clone();
+        let target_tab = kind.studio_tab();
+        let right = gtk4::GestureClick::new();
+        right.set_button(3);
+        right.connect_released(move |_, _, _, _| {
+            let _ = tx.send(UiEvent::Surface {
+                surface: ShellSurface::Studio(Some(target_tab)),
+                action: SurfaceAction::Open,
+            });
+        });
+        btn.add_controller(right);
+    }
+
+    // Intentionally attach NO scroll controller so scroll wheel has zero effect.
+    cell
+}
+
+fn format_compact_rate(bytes_per_sec: u64) -> String {
+    if bytes_per_sec >= 1_000_000_000 {
+        format!("{:.1}G", bytes_per_sec as f64 / 1_000_000_000.0)
+    } else if bytes_per_sec >= 10_000_000 {
+        format!("{}M", bytes_per_sec / 1_000_000)
+    } else if bytes_per_sec >= 1_000_000 {
+        format!("{:.1}M", bytes_per_sec as f64 / 1_000_000.0)
+    } else if bytes_per_sec >= 1_000 {
+        format!("{}K", bytes_per_sec / 1_000)
+    } else {
+        format!("{bytes_per_sec}B")
+    }
+}
+
+fn format_tooltip_rate(bytes_per_sec: u64) -> String {
+    if bytes_per_sec >= 1_000_000_000 {
+        format!("{:.2}GB/s", bytes_per_sec as f64 / 1_000_000_000.0)
+    } else if bytes_per_sec >= 1_000_000 {
+        format!("{:.1}MB/s", bytes_per_sec as f64 / 1_000_000.0)
+    } else if bytes_per_sec >= 1_000 {
+        format!("{}KB/s", bytes_per_sec / 1_000)
+    } else {
+        format!("{bytes_per_sec}B/s")
+    }
+}
+
+fn format_vertical_ipv4(ip: &str) -> String {
+    let mut parts = ip.split('.');
+    if let (Some(a), Some(b), Some(c), Some(d)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    {
+        format!("{a}.{b}\n.{c}.{d}")
+    } else {
+        ip.to_string()
+    }
+}
+
+fn render_monitor_cell(
+    cell: &MonitorCell,
+    telemetry: Option<&SystemTelemetrySnapshot>,
+    horizontal: bool,
+    loc: UiLocale,
+) {
+    let alt = cell.alt_mode.get();
+    if alt {
+        cell.btn.add_css_class("alt-mode");
+    } else {
+        cell.btn.remove_css_class("alt-mode");
+    }
+    cell.btn.remove_css_class("warn");
+    cell.btn.remove_css_class("hot");
+
+    match cell.kind {
+        MonitorKind::Cpu => {
+            if let Some(tele) = telemetry {
+                let pct = tele.cpu.usage_percent.clamp(0.0, 100.0);
+                let temp = tele.cpu.package_temp_c;
+                let text = if alt {
+                    temp.map(|t| format!("{t:.0}°C"))
+                        .unwrap_or_else(|| "--°C".to_string())
+                } else {
+                    format!("{pct:.0}%")
+                };
+                cell.val_label.set_text(&text);
+
+                if pct >= 90.0 || temp.is_some_and(|t| t >= 85.0) {
+                    cell.btn.add_css_class("hot");
+                } else if pct >= 75.0 || temp.is_some_and(|t| t >= 70.0) {
+                    cell.btn.add_css_class("warn");
+                }
+
+                let temp_str = temp
+                    .map(|t| format!("{t:.0}°C"))
+                    .unwrap_or_else(|| tr(loc, "不可用", "N/A").to_string());
+                let tip = match loc {
+                    UiLocale::ZhCn => format!(
+                        "CPU 占用率 {pct:.0}% · 温度 {temp_str} · 左键切换占用率与温度 · 右键打开 Studio"
+                    ),
+                    UiLocale::EnUs => format!(
+                        "CPU Usage {pct:.0}% · Temp {temp_str} · Left-click to toggle · Right-click for Studio"
+                    ),
+                };
+                cell.btn.set_tooltip_text(Some(&tip));
+            } else {
+                cell.val_label.set_text(if alt { "--°C" } else { "--%" });
+                cell.btn.set_tooltip_text(Some(tr(
+                    loc,
+                    "CPU 监控 · 左键切换占用率与温度 · 右键打开 Studio",
+                    "CPU Monitor · Left-click to toggle usage/temp · Right-click for Studio",
+                )));
+            }
+        }
+        MonitorKind::Gpu => {
+            if let Some(gpu) = telemetry.and_then(SystemTelemetrySnapshot::primary_gpu) {
+                let pct = gpu.busy_percent.clamp(0.0, 100.0);
+                let temp = gpu.pkg_temp_c;
+                let text = if alt {
+                    temp.map(|t| format!("{t:.0}°C"))
+                        .unwrap_or_else(|| "--°C".to_string())
+                } else {
+                    format!("{pct:.0}%")
+                };
+                cell.val_label.set_text(&text);
+
+                if pct >= 90.0 || temp.is_some_and(|t| t >= 80.0) {
+                    cell.btn.add_css_class("hot");
+                } else if pct >= 75.0 || temp.is_some_and(|t| t >= 65.0) {
+                    cell.btn.add_css_class("warn");
+                }
+
+                let temp_str = temp
+                    .map(|t| format!("{t:.0}°C"))
+                    .unwrap_or_else(|| tr(loc, "不可用", "N/A").to_string());
+                let tip = match loc {
+                    UiLocale::ZhCn => format!(
+                        "GPU 占用率 {pct:.0}% · 温度 {temp_str} · 左键切换占用率与温度 · 右键打开 Studio"
+                    ),
+                    UiLocale::EnUs => format!(
+                        "GPU Usage {pct:.0}% · Temp {temp_str} · Left-click to toggle · Right-click for Studio"
+                    ),
+                };
+                cell.btn.set_tooltip_text(Some(&tip));
+            } else {
+                cell.val_label.set_text(if alt { "--°C" } else { "--%" });
+                cell.btn.set_tooltip_text(Some(tr(
+                    loc,
+                    "GPU 监控 · 左键切换占用率与温度 · 右键打开 Studio",
+                    "GPU Monitor · Left-click to toggle usage/temp · Right-click for Studio",
+                )));
+            }
+        }
+        MonitorKind::Mem => {
+            if let Some(tele) = telemetry {
+                let pct = tele.memory.usage_percent.clamp(0.0, 100.0);
+                let temp = tele.memory_temp_c();
+                let used_gib = tele.memory.used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                let total_gib = tele.memory.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                let text = if alt {
+                    temp.map(|t| format!("{t:.0}°C"))
+                        .unwrap_or_else(|| "--°C".to_string())
+                } else {
+                    format!("{pct:.0}%")
+                };
+                cell.val_label.set_text(&text);
+
+                if pct >= 90.0 || temp.is_some_and(|t| t >= 70.0) {
+                    cell.btn.add_css_class("hot");
+                } else if pct >= 80.0 || temp.is_some_and(|t| t >= 55.0) {
+                    cell.btn.add_css_class("warn");
+                }
+
+                let temp_str = temp
+                    .map(|t| format!("{t:.0}°C"))
+                    .unwrap_or_else(|| tr(loc, "无传感器", "No sensor").to_string());
+                let tip = match loc {
+                    UiLocale::ZhCn => format!(
+                        "MEM 占用率 {pct:.0}% ({used_gib:.1}GiB / {total_gib:.1}GiB) · 温度 {temp_str} · 左键切换占用率与温度 · 右键打开 Studio"
+                    ),
+                    UiLocale::EnUs => format!(
+                        "MEM Usage {pct:.0}% ({used_gib:.1}GiB / {total_gib:.1}GiB) · Temp {temp_str} · Left-click to toggle · Right-click for Studio"
+                    ),
+                };
+                cell.btn.set_tooltip_text(Some(&tip));
+            } else {
+                cell.val_label.set_text(if alt { "--°C" } else { "--%" });
+                cell.btn.set_tooltip_text(Some(tr(
+                    loc,
+                    "MEM 监控 · 左键切换占用率与温度 · 右键打开 Studio",
+                    "MEM Monitor · Left-click to toggle usage/temp · Right-click for Studio",
+                )));
+            }
+        }
+        MonitorKind::Net => {
+            if let Some(tele) = telemetry {
+                let rx = tele.network.rx_bytes_per_sec;
+                let tx = tele.network.tx_bytes_per_sec;
+                let ip = tele.network.ipv4.as_deref();
+                let text = if alt {
+                    match ip {
+                        Some(addr) if horizontal => addr.to_string(),
+                        Some(addr) => format_vertical_ipv4(addr),
+                        None => tr(loc, "离线", "Offline").to_string(),
+                    }
+                } else if horizontal {
+                    format!(
+                        "↓{} ↑{}",
+                        format_compact_rate(rx),
+                        format_compact_rate(tx)
+                    )
+                } else if tx > rx {
+                    format!("↑{}", format_compact_rate(tx))
+                } else {
+                    format!("↓{}", format_compact_rate(rx))
+                };
+                cell.val_label.set_text(&text);
+
+                let rx_s = format_tooltip_rate(rx);
+                let tx_s = format_tooltip_rate(tx);
+                let ip_s = ip.unwrap_or_else(|| tr(loc, "未分配", "Unassigned"));
+                let tip = match loc {
+                    UiLocale::ZhCn => format!(
+                        "NET 下行 {rx_s} · 上行 {tx_s} · IP {ip_s} · 左键切换显示当前 IP · 右键打开 Studio"
+                    ),
+                    UiLocale::EnUs => format!(
+                        "NET Down {rx_s} · Up {tx_s} · IP {ip_s} · Left-click to toggle IP · Right-click for Studio"
+                    ),
+                };
+                cell.btn.set_tooltip_text(Some(&tip));
+            } else {
+                cell.val_label.set_text(if alt { "--" } else { "↓0B" });
+                cell.btn.set_tooltip_text(Some(tr(
+                    loc,
+                    "NET 监控 · 左键切换显示当前 IP · 右键打开 Studio",
+                    "NET Monitor · Left-click to toggle current IP · Right-click for Studio",
+                )));
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit_rail_geometry(
     window: &gtk4::ApplicationWindow,
@@ -1940,7 +2291,11 @@ fn commit_rail_geometry(
     clock_day_label: &gtk4::Label,
     clock_inline_label: &gtk4::Label,
     activity_capsule: &gtk4::Box,
+    telemetry_pod: &gtk4::Box,
+    monitor_cells: &[MonitorCell; 4],
     tray_box: &gtk4::Box,
+    controls_pod: &gtk4::Box,
+    actions_pod: &gtk4::Box,
     notif_box: &gtk4::Box,
     end_box: &gtk4::Box,
     edge: DockEdge,
@@ -1976,11 +2331,18 @@ fn commit_rail_geometry(
         center_box,
         clock_box,
         activity_capsule,
+        telemetry_pod,
         tray_box,
+        controls_pod,
+        actions_pod,
         notif_box,
         end_box,
     ] {
         b.set_orientation(orient);
+    }
+    for cell in monitor_cells {
+        cell.inner_box.set_orientation(orient);
+        cell.inner_box.set_spacing(if horizontal { 4 } else { 0 });
     }
     root_center.set_orientation(orient);
 

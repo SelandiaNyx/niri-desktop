@@ -308,6 +308,13 @@ impl ShellCoordinator {
             });
         }
 
+        if !rc.borrow().model.ephemeral {
+            if rc.borrow().is_rail_open() {
+                rc.borrow().backend.send(BackendCommand::SampleHardwareOnce);
+                Self::sync_deck_telemetry_timer(&rc, true);
+            }
+        }
+
         rc
     }
 
@@ -930,7 +937,7 @@ impl ShellCoordinator {
             visible: target_open,
         });
 
-        let need_deck_timer = this.is_quick_deck_open();
+        let need_deck_timer = !this.model.ephemeral && (this.is_quick_deck_open() || this.is_rail_open());
         drop(this);
 
         Self::schedule_keyboard_mode_flush(rc_self);
@@ -943,7 +950,7 @@ impl ShellCoordinator {
 
     fn sync_deck_telemetry_timer(rc_self: &Rc<RefCell<Self>>, active: bool) {
         let mut this = rc_self.borrow_mut();
-        if !active {
+        if !active || this.model.ephemeral {
             if let Some(src) = this.deck_telemetry_timer.take() {
                 src.remove();
             }
@@ -959,7 +966,7 @@ impl ShellCoordinator {
                 return glib::ControlFlow::Break;
             };
             let mut guard = strong.borrow_mut();
-            if !guard.is_quick_deck_open() {
+            if guard.model.ephemeral || (!guard.is_quick_deck_open() && !guard.is_rail_open()) {
                 guard.deck_telemetry_timer = None;
                 return glib::ControlFlow::Break;
             }
@@ -2565,9 +2572,13 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
         }
         UiEvent::CancelPolkitPrompt { cookie } => {
             let mut guard = rc_coord.borrow_mut();
-            guard.polkit.close_if_cookie(&cookie);
+            guard.polkit.close_any();
             guard.open_interactive.remove("selandia-polkit");
+            if !cookie.is_empty() {
+                guard.backend.send(BackendCommand::CancelPolkit { cookie });
+            }
             guard.sync_snapshot_surfaces();
+            guard.sync_compositor_blur_all();
         }
         UiEvent::NiriUpdated(niri_live) => {
             let mut guard = rc_coord.borrow_mut();
@@ -2651,7 +2662,7 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
         UiEvent::HardwareSampled(tele) => {
             let mut guard = rc_coord.borrow_mut();
             guard.model.telemetry = Some(tele);
-            guard.rail.sync_from_model(&guard.model);
+            guard.rail.sync_telemetry(&guard.model);
             if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
             }
@@ -3053,6 +3064,52 @@ fn handle_ipc_request(
             DaemonResponse::StateSnapshot(Box::new(guard.model.snapshot.clone()))
         }
         DaemonRequest::MonkeyProbe(action) => execute_monkey_probe(rc_coord, action, started),
+        DaemonRequest::SetClockTimezone {
+            sync_with_system,
+            timezone,
+        } => {
+            let mut guard = rc_coord.borrow_mut();
+            let clean_tz = if sync_with_system {
+                None
+            } else {
+                let raw = timezone.as_deref().unwrap_or("").trim();
+                if raw.is_empty() || !selandia_sys::is_valid_iana_timezone(raw) {
+                    return DaemonResponse::Error {
+                        code: ErrorCode::InvalidArgument,
+                        message: format!("invalid IANA timezone: {raw}"),
+                    };
+                }
+                Some(raw.to_string())
+            };
+
+            crate::state::set_clock_timezone_override(clean_tz.clone());
+            guard.model.snapshot.clock_sync_system_tz = sync_with_system;
+            guard.model.snapshot.clock_timezone = clean_tz.clone();
+
+            if !guard.model.ephemeral {
+                let lang_path = LanguageConfigFile::default_path();
+                let mut lang_cfg = LanguageConfigFile::load_from(&lang_path);
+                lang_cfg.clock_sync_system_tz = sync_with_system;
+                if let Some(ref tz) = clean_tz {
+                    lang_cfg.clock_timezone = tz.clone();
+                }
+                let _ = lang_cfg.save_to(&lang_path);
+            }
+
+            guard.rail.refresh_clock();
+            guard.notif_drawer.sync_from_model(&guard.model);
+            let _ = guard
+                .event_tx
+                .send(DaemonEvent::StateUpdated(Box::new(guard.model.snapshot.clone())));
+
+            DaemonResponse::Ack {
+                message: format!(
+                    "clock_sync_system_tz={} clock_timezone={}",
+                    sync_with_system,
+                    clean_tz.as_deref().unwrap_or("system")
+                ),
+            }
+        }
     };
 
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(0);
@@ -3947,6 +4004,12 @@ mod tests {
                 vram_temp_c: Some(50.0),
                 fan_rpm: Some(0),
             }],
+            network: selandia_sys::NetworkTelemetry {
+                interface: Some("enp5s0".to_string()),
+                ipv4: Some("192.168.1.24".to_string()),
+                rx_bytes_per_sec: 1_250_000,
+                tx_bytes_per_sec: 48_000,
+            },
         });
 
         model.snapshot.perf_mode = PerfMode::Gaming;

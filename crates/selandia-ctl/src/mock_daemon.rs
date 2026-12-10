@@ -1058,5 +1058,16 @@ async fn handle_mock_request(
             let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(0);
             DaemonResponse::MonkeyReport(guard.build_report(elapsed_us))
         }
+        DaemonRequest::SetClockTimezone {
+            sync_with_system,
+            timezone,
+        } => {
+            guard.snapshot.clock_sync_system_tz = sync_with_system;
+            guard.snapshot.clock_timezone = if sync_with_system { None } else { timezone };
+            let _ = events.send(DaemonEvent::StateUpdated(Box::new(guard.snapshot.clone())));
+            DaemonResponse::Ack {
+                message: format!("clock_sync_system_tz={sync_with_system}"),
+            }
+        }
     }
 }

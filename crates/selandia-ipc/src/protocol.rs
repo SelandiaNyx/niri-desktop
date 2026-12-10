@@ -606,6 +606,14 @@ pub struct ShellStateSnapshot {
     pub tray_item_count: u32,
     #[serde(default)]
     pub running_window_count: u32,
+    #[serde(default = "default_clock_sync_true")]
+    pub clock_sync_system_tz: bool,
+    #[serde(default)]
+    pub clock_timezone: Option<String>,
+}
+
+const fn default_clock_sync_true() -> bool {
+    true
 }
 
 impl Default for ShellStateSnapshot {
@@ -635,6 +643,8 @@ impl Default for ShellStateSnapshot {
             recording_active: false,
             tray_item_count: 0,
             running_window_count: 0,
+            clock_sync_system_tz: true,
+            clock_timezone: None,
         }
     }
 }
@@ -712,6 +722,12 @@ pub enum DaemonRequest {
     SubscribeEvents,
     GetStateSnapshot,
     MonkeyProbe(MonkeyAction),
+    /// Configure status-bar, calendar drawer, notification timestamp, and lockscreen clock timezone.
+    SetClockTimezone {
+        sync_with_system: bool,
+        #[serde(default)]
+        timezone: Option<String>,
+    },
 }
 
 impl DaemonRequest {

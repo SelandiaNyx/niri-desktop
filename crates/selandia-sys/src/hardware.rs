@@ -149,6 +149,14 @@ pub struct GpuTelemetry {
     pub fan_rpm: Option<u32>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkTelemetry {
+    pub interface: Option<String>,
+    pub ipv4: Option<String>,
+    pub rx_bytes_per_sec: u64,
+    pub tx_bytes_per_sec: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SystemTelemetrySnapshot {
     pub cpu: CpuTelemetry,
@@ -156,12 +164,23 @@ pub struct SystemTelemetrySnapshot {
     pub disks: Vec<DiskTelemetry>,
     pub nvme_temps: Vec<ThermalSensor>,
     pub gpus: Vec<GpuTelemetry>,
+    #[serde(default)]
+    pub network: NetworkTelemetry,
 }
 
 impl SystemTelemetrySnapshot {
     /// Return the primary active GPU (preferring connected discrete `xe` / `amdgpu`).
     pub fn primary_gpu(&self) -> Option<&GpuTelemetry> {
         self.gpus.first()
+    }
+
+    /// Return the hottest DIMM/memory thermal sensor (`spd5118` / `jc42`), if present.
+    pub fn memory_temp_c(&self) -> Option<f32> {
+        self.nvme_temps
+            .iter()
+            .filter(|s| matches!(s.subsystem.as_str(), "spd5118" | "jc42"))
+            .map(|s| s.temp_c)
+            .fold(None, |acc: Option<f32>, t| Some(acc.map_or(t, |a| a.max(t))))
     }
 }
 
@@ -187,14 +206,23 @@ struct EnergyReading {
     at: Instant,
 }
 
+#[derive(Debug, Clone)]
+struct NetBytesReading {
+    interface: String,
+    rx_bytes: u64,
+    tx_bytes: u64,
+    at: Instant,
+}
+
 /// Zero-subprocess stateful hardware telemetry sampler for Linux (`intel_pstate`, `coretemp`,
-/// NVMe, `statvfs`, and Intel Arc B580 `xe` / `i915` / `amdgpu` DRM).
+/// NVMe, `statvfs`, `/proc/net/dev`, and Intel Arc B580 `xe` / `i915` / `amdgpu` DRM).
 pub struct HardwareMonitor {
     prev_cpu_agg: Option<CpuTicks>,
     prev_cpu_cores: Vec<CpuTicks>,
     gpus: Vec<GpuDeviceInfo>,
     prev_gpu_energy: HashMap<String, EnergyReading>,
     prev_gpu_fdinfo: HashMap<String, DrmFdinfoSnapshot>,
+    prev_net: Option<NetBytesReading>,
     tracked_mounts: Vec<PathBuf>,
 }
 
@@ -221,6 +249,7 @@ impl HardwareMonitor {
             gpus,
             prev_gpu_energy: HashMap::new(),
             prev_gpu_fdinfo: HashMap::new(),
+            prev_net: None,
             tracked_mounts,
         };
         // Prime baseline counters (`t0`) so the very next `sample()` yields real deltas.
@@ -254,6 +283,14 @@ impl HardwareMonitor {
                     .insert(gpu.pci_bdf.clone(), snap.clone());
             }
         }
+        if let Some((iface, rx, tx)) = read_primary_net_bytes() {
+            self.prev_net = Some(NetBytesReading {
+                interface: iface,
+                rx_bytes: rx,
+                tx_bytes: tx,
+                at: now,
+            });
+        }
         Ok(())
     }
 
@@ -268,6 +305,7 @@ impl HardwareMonitor {
             .collect();
         let nvme_temps = sample_nvme_and_dimm_thermals();
         let gpus = self.sample_gpus();
+        let network = self.sample_network();
 
         Ok(SystemTelemetrySnapshot {
             cpu,
@@ -275,7 +313,49 @@ impl HardwareMonitor {
             disks,
             nvme_temps,
             gpus,
+            network,
         })
+    }
+
+    fn sample_network(&mut self) -> NetworkTelemetry {
+        let now = Instant::now();
+        let sampled = read_primary_net_bytes();
+        let (interface, rx_bytes_per_sec, tx_bytes_per_sec) =
+            if let Some((iface, rx, tx)) = sampled {
+                let (rx_rate, tx_rate) = if let Some(ref prev) = self.prev_net
+                    && prev.interface == iface
+                {
+                    let dt = now.saturating_duration_since(prev.at).as_secs_f64();
+                    if dt >= 0.05 && rx >= prev.rx_bytes && tx >= prev.tx_bytes {
+                        (
+                            ((rx - prev.rx_bytes) as f64 / dt).round() as u64,
+                            ((tx - prev.tx_bytes) as f64 / dt).round() as u64,
+                        )
+                    } else {
+                        (0, 0)
+                    }
+                } else {
+                    (0, 0)
+                };
+                self.prev_net = Some(NetBytesReading {
+                    interface: iface.clone(),
+                    rx_bytes: rx,
+                    tx_bytes: tx,
+                    at: now,
+                });
+                (Some(iface), rx_rate, tx_rate)
+            } else {
+                self.prev_net = None;
+                (None, 0, 0)
+            };
+
+        let ipv4 = read_primary_ipv4(interface.as_deref());
+        NetworkTelemetry {
+            interface,
+            ipv4,
+            rx_bytes_per_sec,
+            tx_bytes_per_sec,
+        }
     }
 
     fn sample_cpu(&mut self) -> Result<CpuTelemetry, HardwareError> {
@@ -1126,7 +1206,7 @@ fn sample_nvme_and_dimm_thermals() -> Vec<ThermalSensor> {
         let Some(name) = read_trimmed_sysfs(&dir.join("name")) else {
             continue;
         };
-        if !matches!(name.as_str(), "nvme" | "spd5118") {
+        if !matches!(name.as_str(), "nvme" | "spd5118" | "jc42") {
             continue;
         }
         if let Some(mc) = read_i64_sysfs(&dir.join("temp1_input")) {
@@ -1147,6 +1227,115 @@ fn sample_nvme_and_dimm_thermals() -> Vec<ThermalSensor> {
     }
     out.sort_by(|a, b| a.label.cmp(&b.label));
     out
+}
+
+fn read_default_route_interface() -> Option<String> {
+    let raw = fs::read_to_string("/proc/net/route").ok()?;
+    for line in raw.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let iface = cols.next()?;
+        let dest = cols.next()?;
+        if dest == "00000000" && iface != "lo" {
+            return Some(iface.to_string());
+        }
+    }
+    None
+}
+
+fn read_primary_net_bytes() -> Option<(String, u64, u64)> {
+    let raw = fs::read_to_string("/proc/net/dev").ok()?;
+    let default_iface = read_default_route_interface();
+    let mut fallback: Option<(String, u64, u64)> = None;
+
+    for line in raw.lines().skip(2) {
+        let Some((iface_raw, stats)) = line.split_once(':') else {
+            continue;
+        };
+        let iface = iface_raw.trim();
+        if iface.is_empty() || iface == "lo" {
+            continue;
+        }
+        let mut cols = stats.split_whitespace();
+        let Some(rx_bytes) = cols.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        // Skip 7 RX columns to reach TX bytes (column index 8).
+        let Some(tx_bytes) = cols.nth(7).and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+
+        if default_iface.as_deref() == Some(iface) {
+            return Some((iface.to_string(), rx_bytes, tx_bytes));
+        }
+        let is_virtual = iface.starts_with("docker")
+            || iface.starts_with("br-")
+            || iface.starts_with("veth")
+            || iface.starts_with("virbr");
+        if !is_virtual {
+            let total = rx_bytes.saturating_add(tx_bytes);
+            let replace = fallback
+                .as_ref()
+                .is_none_or(|(_, prx, ptx)| total > prx.saturating_add(*ptx));
+            if replace {
+                fallback = Some((iface.to_string(), rx_bytes, tx_bytes));
+            }
+        }
+    }
+    fallback
+}
+
+fn read_primary_ipv4(preferred_iface: Option<&str>) -> Option<String> {
+    let mut ifaddrs: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `getifaddrs` writes a valid linked list head into `ifaddrs` and returns 0 on success.
+    if unsafe { libc::getifaddrs(&mut ifaddrs) } != 0 || ifaddrs.is_null() {
+        return None;
+    }
+
+    let mut fallback_ip: Option<String> = None;
+    let mut preferred_ip: Option<String> = None;
+    let mut cur = ifaddrs;
+
+    while !cur.is_null() {
+        // SAFETY: `cur` is a valid non-null node from `getifaddrs`.
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+
+        if ifa.ifa_addr.is_null() || ifa.ifa_name.is_null() {
+            continue;
+        }
+        let flags = ifa.ifa_flags as i32;
+        if (flags & libc::IFF_UP) == 0 || (flags & libc::IFF_LOOPBACK) != 0 {
+            continue;
+        }
+        // SAFETY: `ifa_addr` is non-null; reading `sa_family` is always valid.
+        let family = unsafe { (*ifa.ifa_addr).sa_family as i32 };
+        if family != libc::AF_INET {
+            continue;
+        }
+        // SAFETY: `ifa_name` is a NUL-terminated C string from `getifaddrs`.
+        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: `sa_family == AF_INET`, so `ifa_addr` points to a `sockaddr_in`.
+        let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+        let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)).to_string();
+
+        if preferred_iface == Some(name.as_str()) {
+            preferred_ip = Some(ip);
+            break;
+        }
+        let is_virtual = name.starts_with("docker")
+            || name.starts_with("br-")
+            || name.starts_with("veth")
+            || name.starts_with("virbr");
+        if !is_virtual && fallback_ip.is_none() {
+            fallback_ip = Some(ip);
+        }
+    }
+
+    // SAFETY: `ifaddrs` was allocated by `getifaddrs`.
+    unsafe { libc::freeifaddrs(ifaddrs) };
+    preferred_ip.or(fallback_ip)
 }
 
 fn read_trimmed_sysfs(path: &Path) -> Option<String> {

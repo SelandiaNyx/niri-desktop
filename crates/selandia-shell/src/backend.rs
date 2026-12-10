@@ -226,7 +226,7 @@ async fn run_backend_worker(
     }
 
     // 4. System D-Bus Clients (`NetworkManager`, `BlueZ`, `PowerProfiles`, `Logind`, `PolkitAgent`)
-    let (nm_client, bluez_client, ppd_client, logind_mgr, _polkit_reg) = if !ephemeral {
+    let (nm_client, bluez_client, ppd_client, logind_mgr, polkit_reg) = if !ephemeral {
         let nm = NetworkManagerClient::connect_system().await.ok();
         let bz = BluezClient::connect_system().await.ok();
         let ppd = PowerProfilesClient::connect_system().await.ok();
@@ -250,7 +250,7 @@ async fn run_backend_worker(
                             }
                         }
                     });
-                    Some(reg)
+                    Some(Arc::new(reg))
                 }
                 Err(err) => {
                     tracing::debug!(?err, "Polkit agent registration skipped");
@@ -497,7 +497,7 @@ async fn run_backend_worker(
     let mut playlist_ticker = tokio::time::interval(Duration::from_secs(30));
     playlist_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut wp_health_ticker = tokio::time::interval(Duration::from_millis(1500));
+    let mut wp_health_ticker = tokio::time::interval(Duration::from_millis(1000));
     wp_health_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut wp_boot_retry_left: u8 = if ephemeral { 0 } else { 2 };
 
@@ -582,13 +582,20 @@ async fn run_backend_worker(
                     }
                 }
 
-                // If mpvpaper/linux-wallpaperengine exited unexpectedly, reveal static fallback immediately.
-                if let Some(fallback) = wp_controller.poll_external_renderer_exited() {
-                    let _ = ui_tx.send(UiEvent::WallpaperBackdropUpdated {
-                        image_path: fallback,
-                        external_active: false,
-                        fallback_notice: None,
-                    });
+                // Check whether mpvpaper/linux-wallpaperengine exited or finished video playback.
+                let mut advance_on_video_finish = false;
+                if let Some((fallback, clean_video_eof)) =
+                    wp_controller.poll_external_renderer_exited_with_status()
+                {
+                    if clean_video_eof && wp_controller.state().playlist.is_finite_playback() {
+                        advance_on_video_finish = true;
+                    } else {
+                        let _ = ui_tx.send(UiEvent::WallpaperBackdropUpdated {
+                            image_path: fallback,
+                            external_active: false,
+                            fallback_notice: None,
+                        });
+                    }
                 } else if wp_controller.has_external_renderer() {
                     // Resolve `auto` aspect-ratio fit from live mpv decoded video dimensions once ready.
                     let primary_out = primary_output_name(&latest_niri_state, &niri_outputs);
@@ -598,6 +605,57 @@ async fn run_backend_worker(
                     let _ = wp_controller
                         .sync_smart_pause(last_occluded, current_perf_mode, gaming_pause_wallpaper)
                         .await;
+                    if wp_controller.poll_video_playback_finished().await {
+                        advance_on_video_finish = true;
+                    }
+                }
+
+                if advance_on_video_finish {
+                    let next_item_opt = {
+                        let lib = wp_library.read().await;
+                        wp_controller
+                            .select_next_wallpaper(&lib.items, &WallpaperLibraryFilter::default())
+                            .cloned()
+                    };
+                    if let Some(next_item) = next_item_opt {
+                        let now_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as u64);
+                        wp_controller.note_playlist_step(now_ms);
+                        let assets = wp_library.read().await.assets_dir.clone();
+                        let primary_out = primary_output_name(&latest_niri_state, &niri_outputs);
+                        let primary_dims = primary_output_dims(primary_out.as_deref(), &niri_outputs);
+                        let eff_disp = wp_controller
+                            .state()
+                            .effective_display_for(Some(&next_item.canonical_key));
+                        let _ = ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
+                        if let Ok(act) = wp_controller
+                            .apply_wallpaper_for_output(
+                                &next_item,
+                                primary_out.as_deref(),
+                                primary_dims,
+                                assets.as_deref(),
+                            )
+                            .await
+                        {
+                            dispatch_wallpaper_render_action(act, &ui_tx);
+                            let _ = wp_controller
+                                .sync_smart_pause(
+                                    last_occluded,
+                                    current_perf_mode,
+                                    gaming_pause_wallpaper,
+                                )
+                                .await;
+                            let _ = wp_controller
+                                .sync_smart_mute(
+                                    &audio,
+                                    &latest_audio_snap,
+                                    current_perf_mode,
+                                    gaming_mute_wallpaper,
+                                )
+                                .await;
+                        }
+                    }
                 }
             }
             _ = record_ticker.tick() => {
@@ -623,7 +681,13 @@ async fn run_backend_worker(
                 }
             }
             _ = playlist_ticker.tick(), if !ephemeral => {
+                let prev_finite = wp_controller.state().playlist.is_finite_playback();
                 sync_wp_controller_prefs_from_disk(&mut wp_controller);
+                if wp_controller.state().playlist.is_finite_playback() != prev_finite {
+                    let primary_out = primary_output_name(&latest_niri_state, &niri_outputs);
+                    let primary_dims = primary_output_dims(primary_out.as_deref(), &niri_outputs);
+                    let _ = wp_controller.apply_display_live(primary_dims).await;
+                }
                 let now_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis() as u64);
@@ -646,6 +710,21 @@ async fn run_backend_worker(
                         .await
                     {
                         dispatch_wallpaper_render_action(act, &ui_tx);
+                        let _ = wp_controller
+                            .sync_smart_pause(
+                                last_occluded,
+                                current_perf_mode,
+                                gaming_pause_wallpaper,
+                            )
+                            .await;
+                        let _ = wp_controller
+                            .sync_smart_mute(
+                                &audio,
+                                &latest_audio_snap,
+                                current_perf_mode,
+                                gaming_mute_wallpaper,
+                            )
+                            .await;
                     }
                 }
             }
@@ -1040,6 +1119,10 @@ async fn run_backend_worker(
                                     .cloned()
                             };
                             if let Some(item) = next_opt {
+                                let now_ms = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map_or(0, |d| d.as_millis() as u64);
+                                wp_controller.note_playlist_step(now_ms);
                                 let assets = wp_library.read().await.assets_dir.clone();
                                 let primary_out =
                                     primary_output_name(&latest_niri_state, &niri_outputs);
@@ -1059,6 +1142,21 @@ async fn run_backend_worker(
                                     .await
                                 {
                                     dispatch_wallpaper_render_action(act, &ui_tx);
+                                    let _ = wp_controller
+                                        .sync_smart_pause(
+                                            last_occluded,
+                                            current_perf_mode,
+                                            gaming_pause_wallpaper,
+                                        )
+                                        .await;
+                                    let _ = wp_controller
+                                        .sync_smart_mute(
+                                            &audio,
+                                            &latest_audio_snap,
+                                            current_perf_mode,
+                                            gaming_mute_wallpaper,
+                                        )
+                                        .await;
                                 }
                             }
                         }
@@ -1078,6 +1176,10 @@ async fn run_backend_worker(
                                 )
                             };
                             if let Some(item) = item_opt {
+                                let now_ms = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map_or(0, |d| d.as_millis() as u64);
+                                wp_controller.note_playlist_step(now_ms);
                                 let primary_out =
                                     primary_output_name(&latest_niri_state, &niri_outputs);
                                 let primary_dims =
@@ -1390,10 +1492,16 @@ async fn run_backend_worker(
                         password,
                     } => {
                         let ui_tx_pk = ui_tx.clone();
+                        let reg_opt = polkit_reg.clone();
                         tokio::spawn(async move {
                             let cookie_clone = cookie.clone();
                             match authenticate_polkit_cookie(&username, &cookie, password).await {
                                 Ok(outcome) => {
+                                    if outcome.authorized
+                                        && let Some(ref reg) = reg_opt
+                                    {
+                                        reg.complete_authentication(&cookie_clone).await;
+                                    }
                                     let err_msg = if outcome.authorized {
                                         None
                                     } else {
@@ -1414,6 +1522,14 @@ async fn run_backend_worker(
                                 }
                             }
                         });
+                    }
+                    BackendCommand::CancelPolkit { cookie } => {
+                        if let Some(ref reg) = polkit_reg {
+                            let reg_c = Arc::clone(reg);
+                            tokio::spawn(async move {
+                                reg_c.cancel_authentication(&cookie).await;
+                            });
+                        }
                     }
                 }
             }
@@ -1671,7 +1787,10 @@ fn spawn_session_locker_detached() {
         return;
     };
     let mut cmd = std::process::Command::new(bin);
-    cmd.stdin(Stdio::null())
+    let lock_tz = crate::state::current_clock_timezone_override()
+        .unwrap_or_else(selandia_sys::read_system_timezone);
+    cmd.env("TZ", lock_tz)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Ok(mut child) = cmd.spawn() {

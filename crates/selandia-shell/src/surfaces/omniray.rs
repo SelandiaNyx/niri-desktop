@@ -41,6 +41,7 @@ pub struct OmniRaySurface {
     mode: Rc<Cell<OmniMode>>,
     mode_buttons: [gtk4::Button; 4],
     hint_label: gtk4::Label,
+    close_btn: gtk4::Button,
     search_entry: gtk4::Entry,
     list_scroller: gtk4::ScrolledWindow,
     listbox: gtk4::ListBox,
@@ -50,6 +51,7 @@ pub struct OmniRaySurface {
     last_render_key: RefCell<Option<(OmniMode, String, u64, UiLocale)>>,
     suppress_entry_signal: Rc<Cell<bool>>,
     pending_focus: Rc<Cell<bool>>,
+    had_active_focus: Rc<Cell<bool>>,
     ui_tx: UnboundedSender<UiEvent>,
 }
 
@@ -89,6 +91,7 @@ impl OmniRaySurface {
         let items: Rc<RefCell<Vec<OmniItem>>> = Rc::new(RefCell::new(Vec::new()));
         let suppress_entry_signal = Rc::new(Cell::new(false));
         let pending_focus = Rc::new(Cell::new(false));
+        let had_active_focus = Rc::new(Cell::new(false));
 
         // ---------------------------------------------------------------------
         // 1. Mode Switcher Bar + Keyboard Shortcut Hints
@@ -113,6 +116,21 @@ impl OmniRaySurface {
         )));
         hint_label.add_css_class("nyx-caption");
         top_bar.append(&hint_label);
+
+        let close_btn = gtk4::Button::from_icon_name("window-close-symbolic");
+        close_btn.add_css_class("nyx-icon-btn");
+        close_btn.set_cursor_from_name(Some("pointer"));
+        close_btn.set_tooltip_text(Some(tr(loc, "关闭 (Esc)", "Close (Esc)")));
+        {
+            let tx = ui_tx.clone();
+            close_btn.connect_clicked(move |_| {
+                let _ = tx.send(UiEvent::Surface {
+                    surface: ShellSurface::Launcher,
+                    action: SurfaceAction::Close,
+                });
+            });
+        }
+        top_bar.append(&close_btn);
         card.append(&top_bar);
 
         // ---------------------------------------------------------------------
@@ -157,6 +175,37 @@ impl OmniRaySurface {
         window.set_child(Some(&outer));
 
         install_reliable_focus_grab(&window, &search_entry, &pending_focus);
+
+        // Auto-dismiss Omni-Ray / Clipboard if user clicks outside onto another window after focus
+        // was established, and handle WM close requests safely without destroying the singleton window.
+        {
+            let had_focus = Rc::clone(&had_active_focus);
+            let tx = ui_tx.clone();
+            window.connect_is_active_notify(move |win| {
+                if !win.is_visible() {
+                    had_focus.set(false);
+                    return;
+                }
+                if win.is_active() {
+                    had_focus.set(true);
+                } else if had_focus.replace(false) {
+                    let _ = tx.send(UiEvent::Surface {
+                        surface: ShellSurface::Launcher,
+                        action: SurfaceAction::Close,
+                    });
+                }
+            });
+        }
+        {
+            let tx = ui_tx.clone();
+            window.connect_close_request(move |_| {
+                let _ = tx.send(UiEvent::Surface {
+                    surface: ShellSurface::Launcher,
+                    action: SurfaceAction::Close,
+                });
+                glib::Propagation::Stop
+            });
+        }
 
         // Wire row selection -> Live Rich Preview Pane
         {
@@ -292,6 +341,7 @@ impl OmniRaySurface {
             mode,
             mode_buttons,
             hint_label,
+            close_btn,
             search_entry,
             list_scroller,
             listbox,
@@ -301,11 +351,13 @@ impl OmniRaySurface {
             last_render_key: RefCell::new(None),
             suppress_entry_signal,
             pending_focus,
+            had_active_focus,
             ui_tx,
         }
     }
 
     pub fn grab_initial_focus(&self) {
+        self.had_active_focus.set(false);
         trigger_reliable_focus_grab(&self.search_entry, &self.pending_focus);
     }
 
@@ -366,6 +418,8 @@ impl OmniRaySurface {
             "Tab 切模式 · Enter 执行 · Shift+Enter 独显或仅复制 · Esc 关闭",
             "Tab Mode · Enter Run · Shift+Enter dGPU/Copy · Esc Close",
         ));
+        self.close_btn
+            .set_tooltip_text(Some(tr(loc, "关闭 (Esc)", "Close (Esc)")));
         self.search_entry.set_placeholder_text(Some(tr(
             loc,
             "搜索应用、剪贴板历史、窗口，或输入算式如 3840/1.25、#39C5BB…",

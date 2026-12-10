@@ -5,7 +5,7 @@
 //! - Dynamic Scene Engine & `project.json` Properties (`--layer bottom` for interactive X-Ray, mouse, parallax, particles, FPS, bool/combo/slider/color/text)
 //! - Multi-resolution display adaptation (`智能适配 / 完整显示 / 等比填充 / 拉伸铺满 / 原始居中`),
 //!   per-wallpaper alignment override, horizontal/vertical focal alignment, zoom slider, and ambient blur fill
-//! - Playlist timer (`关闭 / 5分钟 / 15分钟 / 30分钟 / 1小时`) & Shuffle switch
+//! - Playlist rotation (`关闭 / 播完切换 / 5分钟 / 15分钟 / 30分钟 / 1小时`) & Shuffle switch
 //! - Fullscreen/Maximized Auto-Pause & Audio/Gaming Smart Auto-Mute
 
 use std::cell::{Cell, RefCell};
@@ -18,11 +18,11 @@ use gtk4::prelude::*;
 use selandia_design::tr;
 use selandia_ipc::{DaemonRequest, DaemonResponse, IpcClient, UiLocale};
 use selandia_sys::{
-    NiriOutput, PlaylistInterval, PlaylistOrder, ScenePropertyKind, WallpaperFitMode,
-    WallpaperItem, WallpaperKind, WallpaperLibraryFilter, WallpaperSource, WallpaperStateFile,
-    deduplicate_local_wallpapers_dir, default_local_wallpapers_dir, describe_standalone_media_file,
-    filter_wallpaper_items, import_file_to_local_wallpapers_dir, parse_scene_properties,
-    resolve_effective_fit_mode, scan_wallpaper_library,
+    NiriOutput, PlaylistInterval, PlaylistOrder, PlaylistTrigger, ScenePropertyKind,
+    WallpaperFitMode, WallpaperItem, WallpaperKind, WallpaperLibraryFilter, WallpaperSource,
+    WallpaperStateFile, deduplicate_local_wallpapers_dir, default_local_wallpapers_dir,
+    describe_standalone_media_file, filter_wallpaper_items, import_file_to_local_wallpapers_dir,
+    parse_scene_properties, resolve_effective_fit_mode, scan_wallpaper_library,
 };
 
 use crate::domains::{
@@ -1179,13 +1179,13 @@ pub fn build_wallpapers_domain(
     let (play_card, play_actions, play_body) = build_section_card(
         tr(
             loc,
-            "定时轮播与智能节能策略",
-            "Playlist Timer & Smart Power/Audio Policies",
+            "壁纸轮播与智能节能策略",
+            "Playlist Rotation & Smart Power/Audio Policies",
         ),
         Some(tr(
             loc,
-            "配置自动轮换周期、随机播放，以及全屏应用遮挡暂停和媒体发声自动静音。",
-            "Configure automatic wallpaper rotation, shuffle order, fullscreen occlusion pause, and smart audio mute.",
+            "配置播完切换、定时轮换周期、随机播放，以及全屏应用遮挡暂停和媒体发声自动静音。",
+            "Configure switch-on-finish, timed rotation, shuffle order, fullscreen occlusion pause, and smart audio mute.",
         )),
     );
     coord.register_card("wallpapers-playlist", &scroller, &play_card);
@@ -1193,6 +1193,7 @@ pub fn build_wallpapers_domain(
     let init_pl = initial.wallpaper_state.playlist.clone();
     let pl_status_badge = gtk4::Label::new(Some(&format_playlist_badge(
         init_pl.enabled,
+        &init_pl.trigger,
         init_pl.minutes,
         &init_pl.order,
         loc,
@@ -1200,29 +1201,43 @@ pub fn build_wallpapers_domain(
     pl_status_badge.add_css_class("nyx-badge");
     play_actions.append(&pl_status_badge);
 
-    // Timer interval pills (`Off / 5m / 15m / 30m / 1h`) + Shuffle switch
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum RotationOption {
+        Off,
+        OnFinish,
+        Interval(PlaylistInterval),
+    }
+
+    // Rotation mode pills (`Off / On Finish / 5m / 15m / 30m / 1h`) + Shuffle switch
     let timer_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let timer_lbl = gtk4::Label::new(Some(tr(loc, "自动轮播周期：", "Rotation Timer:")));
+    let timer_lbl = gtk4::Label::new(Some(tr(loc, "自动轮播方式：", "Rotation Mode:")));
     timer_lbl.add_css_class("nyx-caption");
     timer_row.append(&timer_lbl);
 
-    let timer_choices: [(Option<PlaylistInterval>, &'static str, &'static str); 5] = [
-        (None, "关闭", "Off"),
-        (Some(PlaylistInterval::Min5), "5分钟", "5 min"),
-        (Some(PlaylistInterval::Min15), "15分钟", "15 min"),
-        (Some(PlaylistInterval::Min30), "30分钟", "30 min"),
-        (Some(PlaylistInterval::Hour1), "1小时", "1 hour"),
+    let timer_choices: [(RotationOption, &'static str, &'static str); 6] = [
+        (RotationOption::Off, "关闭", "Off"),
+        (RotationOption::OnFinish, "播完切换", "On Finish"),
+        (RotationOption::Interval(PlaylistInterval::Min5), "5分钟", "5 min"),
+        (RotationOption::Interval(PlaylistInterval::Min15), "15分钟", "15 min"),
+        (RotationOption::Interval(PlaylistInterval::Min30), "30分钟", "30 min"),
+        (RotationOption::Interval(PlaylistInterval::Hour1), "1小时", "1 hour"),
     ];
-    type TimerButtonList = Rc<RefCell<Vec<(Option<PlaylistInterval>, gtk4::Button)>>>;
+    let init_trigger = init_pl.trigger_mode();
+    type TimerButtonList = Rc<RefCell<Vec<(RotationOption, gtk4::Button)>>>;
     let timer_btns: TimerButtonList = Rc::new(RefCell::new(Vec::new()));
-    for (iv_opt, zh_t, en_t) in timer_choices {
-        let is_cur = match iv_opt {
-            None => !init_pl.enabled,
-            Some(iv) => init_pl.enabled && init_pl.minutes == iv.minutes(),
+    for (opt, zh_t, en_t) in timer_choices {
+        let is_cur = match opt {
+            RotationOption::Off => !init_pl.enabled,
+            RotationOption::OnFinish => init_pl.enabled && init_trigger == PlaylistTrigger::Finished,
+            RotationOption::Interval(iv) => {
+                init_pl.enabled
+                    && init_trigger == PlaylistTrigger::Timer
+                    && init_pl.minutes == iv.minutes()
+            }
         };
         let b = make_pill_button(tr(loc, zh_t, en_t), is_cur);
         timer_row.append(&b);
-        timer_btns.borrow_mut().push((iv_opt, b));
+        timer_btns.borrow_mut().push((opt, b));
     }
 
     let timer_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -1242,6 +1257,18 @@ pub fn build_wallpapers_domain(
     timer_row.append(&timer_spacer);
     timer_row.append(&shuffle_box);
     play_body.append(&timer_row);
+
+    let finish_hint_lbl = gtk4::Label::new(Some(tr(
+        loc,
+        "视频壁纸将在播放完毕后立即切换下一张；静态图片与动态场景按定时周期自动兜底轮换。",
+        "Video wallpapers switch immediately after playback ends; static images and dynamic scenes fall back to timed rotation.",
+    )));
+    finish_hint_lbl.add_css_class("nyx-caption");
+    finish_hint_lbl.set_halign(gtk4::Align::Start);
+    finish_hint_lbl.set_wrap(true);
+    finish_hint_lbl.set_xalign(0.0);
+    finish_hint_lbl.set_visible(init_pl.is_finite_playback());
+    play_body.append(&finish_hint_lbl);
 
     // Two Mandatory Smart Switches:
     // 1. 全屏或最大化时自动暂停 (`pause_fullscreen`)
@@ -2287,20 +2314,23 @@ pub fn build_wallpapers_domain(
         });
     }
 
-    // Wire Playlist Timer, Shuffle, Auto-Pause Fullscreen, and Auto-Mute Audio
+    // Wire Playlist Rotation (Off / On Finish / Timer), Shuffle, Auto-Pause Fullscreen, and Auto-Mute Audio
     let persist_playlist_and_engine: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let st_ref = Rc::clone(&wp_state);
         let badge = pl_status_badge;
+        let finish_hint = finish_hint_lbl;
 
         Rc::new(move || {
             let snap = st_ref.borrow().clone();
             badge.set_text(&format_playlist_badge(
                 snap.playlist.enabled,
+                &snap.playlist.trigger,
                 snap.playlist.minutes,
                 &snap.playlist.order,
                 loc,
             ));
+            finish_hint.set_visible(snap.playlist.is_finite_playback());
             if rt.read_only_mode {
                 return;
             }
@@ -2322,22 +2352,27 @@ pub fn build_wallpapers_domain(
         })
     };
 
-    for (iv_opt, btn) in timer_btns.borrow().iter() {
-        let target_iv = *iv_opt;
+    for (opt, btn) in timer_btns.borrow().iter() {
+        let target_opt = *opt;
         let all_t = Rc::clone(&timer_btns);
         let st_ref = Rc::clone(&wp_state);
         let save = Rc::clone(&persist_playlist_and_engine);
 
         btn.connect_clicked(move |_| {
-            for (iv, b) in all_t.borrow().iter() {
-                set_pill_active(b, *iv == target_iv);
+            for (o, b) in all_t.borrow().iter() {
+                set_pill_active(b, *o == target_opt);
             }
             {
                 let mut g = st_ref.borrow_mut();
-                match target_iv {
-                    None => g.playlist.enabled = false,
-                    Some(iv) => {
+                match target_opt {
+                    RotationOption::Off => g.playlist.enabled = false,
+                    RotationOption::OnFinish => {
                         g.playlist.enabled = true;
+                        g.playlist.trigger = PlaylistTrigger::Finished.as_legacy_str().to_string();
+                    }
+                    RotationOption::Interval(iv) => {
+                        g.playlist.enabled = true;
+                        g.playlist.trigger = PlaylistTrigger::Timer.as_legacy_str().to_string();
                         g.playlist.minutes = iv.minutes();
                     }
                 }
@@ -2451,11 +2486,29 @@ fn parse_lwe_rgb_tuple(raw: &str) -> (f64, f64, f64) {
     (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0))
 }
 
-fn format_playlist_badge(enabled: bool, minutes: u32, order: &str, locale: UiLocale) -> String {
+fn format_playlist_badge(
+    enabled: bool,
+    trigger: &str,
+    minutes: u32,
+    order: &str,
+    locale: UiLocale,
+) -> String {
     if !enabled {
         return tr(locale, "轮播：已关闭", "Rotation: Off").to_string();
     }
     let is_shuffle = PlaylistOrder::from_legacy(order) == PlaylistOrder::Shuffle;
+    if PlaylistTrigger::from_legacy(trigger) == PlaylistTrigger::Finished {
+        return match locale {
+            UiLocale::ZhCn => format!(
+                "播完切换 · {}",
+                if is_shuffle { "随机顺序" } else { "顺序播放" }
+            ),
+            UiLocale::EnUs => format!(
+                "On Finish · {}",
+                if is_shuffle { "Shuffle" } else { "Sequential" }
+            ),
+        };
+    }
     match locale {
         UiLocale::ZhCn => format!(
             "每 {} 分钟 · {}",

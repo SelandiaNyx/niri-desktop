@@ -4,6 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use selandia_ipc::{MediaCommand, PerfMode};
@@ -1327,9 +1328,21 @@ pub struct PolkitHelperOutcome {
     pub error_messages: Vec<String>,
 }
 
+/// Standard Polkit agent D-Bus error codes returned to `polkitd` from `BeginAuthentication`.
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.PolicyKit1.Error")]
+enum PolkitAgentDbusError {
+    Cancelled(String),
+    Failed(String),
+}
+
+type PendingPolkitMap =
+    Arc<tokio::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<(), PolkitAgentDbusError>>>>>;
+
 /// D-Bus server interface exported at `/org/selandia/PolicyKit1/AuthenticationAgent`.
 struct PolkitAgentDbusObject {
     event_tx: mpsc::Sender<PolkitAgentEvent>,
+    pending: PendingPolkitMap,
 }
 
 #[zbus::interface(name = "org.freedesktop.PolicyKit1.AuthenticationAgent")]
@@ -1342,7 +1355,7 @@ impl PolkitAgentDbusObject {
         details: HashMap<String, String>,
         cookie: String,
         identities: Vec<(String, HashMap<String, OwnedVariant>)>,
-    ) -> zbus::fdo::Result<()> {
+    ) -> Result<(), PolkitAgentDbusError> {
         let candidate_users = extract_polkit_usernames(&identities);
         let current_user = crate::pam::current_username().unwrap_or_default();
         let default_user = candidate_users
@@ -1352,24 +1365,56 @@ impl PolkitAgentDbusObject {
             .or_else(|| candidate_users.first().cloned())
             .unwrap_or(current_user);
 
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        {
+            let mut map = self.pending.lock().await;
+            if let Some(prev) = map.insert(cookie.clone(), done_tx) {
+                let _ = prev.send(Err(PolkitAgentDbusError::Cancelled(
+                    "replaced by newer authentication request".into(),
+                )));
+            }
+        }
+
         let prompt = PolkitAuthPrompt {
             action_id,
             message,
             icon_name,
             details,
-            cookie,
+            cookie: cookie.clone(),
             candidate_users,
             default_user,
         };
 
-        self.event_tx
+        if self
+            .event_tx
             .send(PolkitAgentEvent::BeginAuthentication(prompt))
             .await
-            .map_err(|_| zbus::fdo::Error::Failed("Polkit UI channel closed".into()))?;
-        Ok(())
+            .is_err()
+        {
+            self.pending.lock().await.remove(&cookie);
+            return Err(PolkitAgentDbusError::Failed(
+                "Polkit UI channel closed".into(),
+            ));
+        }
+
+        // Per Polkit AuthenticationAgent spec, `BeginAuthentication` MUST stay pending until
+        // `polkit-agent-helper-1` completes authorization OR the user/daemon cancels the cookie.
+        let outcome = match done_rx.await {
+            Ok(res) => res,
+            Err(_) => Err(PolkitAgentDbusError::Cancelled(
+                "authentication dialog dismissed".into(),
+            )),
+        };
+        self.pending.lock().await.remove(&cookie);
+        outcome
     }
 
     async fn cancel_authentication(&self, cookie: String) -> zbus::fdo::Result<()> {
+        if let Some(tx) = self.pending.lock().await.remove(&cookie) {
+            let _ = tx.send(Err(PolkitAgentDbusError::Cancelled(
+                "cancelled by authority".into(),
+            )));
+        }
         let _ = self
             .event_tx
             .send(PolkitAgentEvent::CancelAuthentication { cookie })
@@ -1438,6 +1483,7 @@ fn username_from_uid(uid: u32) -> Option<String> {
 pub struct PolkitAgentRegistration {
     conn: Connection,
     session_id: Option<String>,
+    pending: PendingPolkitMap,
 }
 
 impl PolkitAgentRegistration {
@@ -1448,10 +1494,14 @@ impl PolkitAgentRegistration {
         locale: &str,
     ) -> Result<(Self, mpsc::Receiver<PolkitAgentEvent>), DbusServiceError> {
         let (tx, rx) = mpsc::channel(32);
+        let pending: PendingPolkitMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         conn.object_server()
             .at(
                 POLKIT_AGENT_OBJECT_PATH,
-                PolkitAgentDbusObject { event_tx: tx },
+                PolkitAgentDbusObject {
+                    event_tx: tx,
+                    pending: Arc::clone(&pending),
+                },
             )
             .await?;
 
@@ -1494,11 +1544,41 @@ impl PolkitAgentRegistration {
                 .await?;
         }
 
-        Ok((Self { conn, session_id }, rx))
+        Ok((
+            Self {
+                conn,
+                session_id,
+                pending,
+            },
+            rx,
+        ))
+    }
+
+    /// Complete a pending `BeginAuthentication` D-Bus call after `polkit-agent-helper-1` succeeds.
+    pub async fn complete_authentication(&self, cookie: &str) {
+        if let Some(tx) = self.pending.lock().await.remove(cookie) {
+            let _ = tx.send(Ok(()));
+        }
+    }
+
+    /// Cancel a pending `BeginAuthentication` D-Bus call when the user dismisses the Polkit dialog.
+    pub async fn cancel_authentication(&self, cookie: &str) {
+        if let Some(tx) = self.pending.lock().await.remove(cookie) {
+            let _ = tx.send(Err(PolkitAgentDbusError::Cancelled(
+                "cancelled by user".into(),
+            )));
+        }
     }
 
     /// Cleanly unregister the authentication agent from `polkitd`.
     pub async fn unregister(self) -> Result<(), DbusServiceError> {
+        let mut map = self.pending.lock().await;
+        for (_, tx) in map.drain() {
+            let _ = tx.send(Err(PolkitAgentDbusError::Cancelled(
+                "agent shutting down".into(),
+            )));
+        }
+        drop(map);
         let authority = Proxy::new(
             &self.conn,
             "org.freedesktop.PolicyKit1",

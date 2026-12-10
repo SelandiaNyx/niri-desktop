@@ -311,6 +311,8 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "ext4",
     "CPU",
     "GPU",
+    "MEM",
+    "NET",
     "iGPU",
     "dGPU",
     "VRAM",
@@ -525,6 +527,15 @@ fn is_numeric_unit_or_version(token: &str) -> bool {
             | "GiB"
             | "TB"
             | "TiB"
+            | "B/s"
+            | "K/s"
+            | "M/s"
+            | "G/s"
+            | "KB/s"
+            | "MB/s"
+            | "GB/s"
+            | "M"
+            | "G"
             | "bps"
             | "Kbps"
             | "Mbps"
@@ -654,6 +665,46 @@ fn is_allowed_zh_latin_token(raw_token: &str) -> bool {
         && trimmed
             .split('/')
             .all(|part| !part.is_empty() && matches_allowed_proper_noun(part))
+    {
+        return true;
+    }
+    // Canonical IANA timezone identifiers (`Asia/Shanghai`, `America/New_York`, `UTC`, `UTC+8`, etc.).
+    if is_iana_timezone_token(trimmed) {
+        return true;
+    }
+    false
+}
+
+fn is_iana_timezone_token(token: &str) -> bool {
+    if matches!(token, "UTC" | "GMT" | "IANA" | "NTP") {
+        return true;
+    }
+    if let Some(rest) = token.strip_prefix("UTC").or_else(|| token.strip_prefix("GMT"))
+        && (rest.starts_with('+') || rest.starts_with('-'))
+        && rest.len() >= 2
+        && rest[1..].chars().all(|c| c.is_ascii_digit() || c == ':')
+    {
+        return true;
+    }
+    const IANA_REGIONS: &[&str] = &[
+        "Africa",
+        "America",
+        "Antarctica",
+        "Arctic",
+        "Asia",
+        "Atlantic",
+        "Australia",
+        "Etc",
+        "Europe",
+        "Indian",
+        "Pacific",
+    ];
+    if let Some((region, rest)) = token.split_once('/')
+        && IANA_REGIONS.contains(&region)
+        && !rest.is_empty()
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/'))
     {
         return true;
     }
