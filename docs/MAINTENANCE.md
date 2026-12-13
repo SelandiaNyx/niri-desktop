@@ -5,9 +5,10 @@
 `~/.config/niri` 以符号链接指向本仓库的 `niri/` 目录。Niri 26.04 会在 KDL 文件保存后自动热加载合成器配置，但为防止语法错误影响运行会话，任何手动编辑后均应运行：
 
 ```bash
-./check.sh --config   # <2s 完成 config.kdl + preview.kdl 校验、include 与 147 键位去重、shellcheck、systemd-analyze 及无损脚本自检矩阵
-./check.sh --tests    # clippy -D warnings + 全工作区测试 + selandia-lock / selandia-shell / selandia-studio --self-test
-./control.sh status   # 检查 ~/.local/bin 软链接与 crate 源码过期状态、systemd 单元模板漂移、实时内存/子进程与可选工具
+./check.sh --config         # <2s 完成 config.kdl + preview.kdl + niri-greeter.kdl 校验、include 与键位去重、shellcheck、systemd-analyze 及无损脚本自检矩阵
+./check.sh --tests          # clippy -D warnings + 12-crate 全工作区测试 + 全部原生组件 --self-test（lock / shell / wallpaperd / greeter / capture / rgb / studio）
+./control.sh status         # 检查全部 8 个 ~/.local/bin 软链接与源码过期状态、systemd 单元模板漂移、可选工具及系统级部署状态
+./control.sh print-cutover  # 仅只读核查可选系统级文件（/usr/local/bin/selandia-greeter、udev 规则、greetd、snapper drop-in）并打印手动 sudo 指引
 ```
 
 ### 热重载、停靠边、语言与守护进程管理
@@ -18,12 +19,16 @@
   selandia-ctl dock-edge top          # 即时切换侧栏至 left | right | top | bottom
   selandia-ctl locale toggle          # 即时在 zh_CN（纯中文）与 en_US（纯英文）间切换
   ```
-- **AI 侧栏、离线屏幕识字与硬件录屏**：
+- **AI 侧栏、原生截图/识字、动态壁纸、硬件灯效与录屏**：
   ```bash
-  selandia-ctl ai                     # 切换 AI 助手侧栏 (Super+A)
-  selandia-ctl ocr                    # 选区屏幕识字并写入剪贴板 (Super+Shift+O)
-  selandia-ctl record toggle          # 启停 GPU 硬件屏幕录制 (Super+Shift+R)
-  selandia-ctl record status          # 查询当前屏幕录制状态
+  selandia-ctl ai                                       # 切换 AI 助手侧栏 (Super+A)
+  selandia-ctl ocr                                      # 原生选区识字并写入剪贴板 (Super+Shift+O，调用 selandia-capture + tesseract)
+  selandia-capture region --annotate --copy --save      # 原生磁吸选区截图 + 10 工具矢量标注与脱敏
+  selandia-capture edit /path/to/image.png --copy       # 独立打开原生截图编辑器
+  selandia-rgb probe --json                             # 只读枚举主板 ENE MS-ARGB 与 Razer HyperSpeed hidraw 设备
+  selandia-rgb rgb sync-theme --dry-run                 # 预览将当前 Selandia 主题色同步至主板 ARGB
+  selandia-ctl record toggle                            # 启停 GPU 硬件屏幕录制 (Super+Shift+R)
+  selandia-ctl record status                            # 查询当前屏幕录制状态
   ```
 - **查看空间守护进程状态与实时日志**：
   ```bash
@@ -87,3 +92,27 @@ dbus-run-session -- bash -c '
    - 按 **`Super+Ctrl+F12`** 可在锁屏或未锁屏状态下直接触发 Niri 26.04 原生 `power-on-monitors` 重新点亮 DPMS 输出。
 3. **所有外部守护进程探测必须设置超时 (`timeout --kill-after=2s`)**：
    - 在脚本或终端诊断 D-Bus、`systemctl`、`pactl`、`nmcli`、`niri msg` 时，一律加装 `timeout --kill-after=2s 5s`，防止客户端在异常套接字 `poll()` 上无界挂起。
+
+---
+
+## 5. Phase 4 可选系统级切换与组件自检
+
+项目日常运行全部位于用户态（`~/.local/bin`、`~/.config`），无需 root 权限。如需启用原生 `greetd` 登录界面、非特权主板/鼠标 `hidraw` 权限或 `snapper-cleanup` 锁冲突重试，可先运行只读检查：
+
+```bash
+./control.sh print-cutover
+```
+
+受管控的可选系统路径与仓库模板对照（脚本**绝不自动执行 `sudo`**，所有写入均需手动核对后执行）：
+- `/usr/local/bin/selandia-greeter` $\leftarrow$ `target/release/selandia-greeter`
+- `/etc/udev/rules.d/99-selandia-rgb.rules` $\leftarrow$ `systemd/udev/99-selandia-rgb.rules`
+- `/etc/greetd/config.toml` & `/etc/greetd/niri-greeter.kdl` $\leftarrow$ `systemd/greetd/{config.toml,niri-greeter.kdl}`
+- `/etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf` $\leftarrow$ `systemd/system/snapper-cleanup-retry.conf`
+
+4 个 Phase 4 原生组件均支持零副作用无头 `--self-test` 独立回归：
+```bash
+env -u WAYLAND_DISPLAY -u DISPLAY selandia-wallpaperd --self-test
+env -u WAYLAND_DISPLAY -u DISPLAY selandia-greeter --self-test
+env -u WAYLAND_DISPLAY -u DISPLAY selandia-capture --self-test
+env -u WAYLAND_DISPLAY -u DISPLAY selandia-rgb --self-test
+```

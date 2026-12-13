@@ -57,6 +57,13 @@ run_config_checks() {
         else
             step_fail "niri validate -c niri/preview.kdl"
         fi
+        if [[ -f "${root}/systemd/greetd/niri-greeter.kdl" ]]; then
+            if timeout --kill-after=2s 10s "${niri_bin}" validate -c "${root}/systemd/greetd/niri-greeter.kdl"; then
+                step_ok "niri validate -c systemd/greetd/niri-greeter.kdl"
+            else
+                step_fail "niri validate -c systemd/greetd/niri-greeter.kdl"
+            fi
+        fi
     else
         step_fail "Missing '${niri_bin}' binary in PATH"
     fi
@@ -79,6 +86,10 @@ run_config_checks() {
         "systemd/selandia-niri.target"
         "systemd/selandia-shell.service.in"
         "systemd/niri.service.d/10-gpu-render-guard.conf.in"
+        "systemd/udev/99-selandia-rgb.rules"
+        "systemd/greetd/config.toml"
+        "systemd/greetd/niri-greeter.kdl"
+        "systemd/system/snapper-cleanup-retry.conf"
         "portals/niri-portals.conf"
         "portals/xdg-desktop-portal-wlr.conf"
         "packages.txt"
@@ -309,7 +320,7 @@ run_config_checks() {
     fi
 
     local ctl_action ctl_out=""
-    for ctl_action in install update repair uninstall print-sudo-cleanup; do
+    for ctl_action in install update repair uninstall print-sudo-cleanup print-cutover; do
         if ctl_out="$(timeout --kill-after=2s 15s "${root}/control.sh" --dry-run "${ctl_action}" 2>&1)"; then
             step_ok "control.sh --dry-run ${ctl_action}"
         else
@@ -387,15 +398,28 @@ resolve_workspace_bin() {
 
 run_component_self_test() {
     local pkg="$1"
+    local headless="${2:-false}"
     local bin_path=""
     if bin_path="$(resolve_workspace_bin "${pkg}")"; then
-        if timeout --kill-after=2s 30s "${bin_path}" --self-test; then
+        local ok=false
+        if [[ "${headless}" == "true" ]]; then
+            timeout --kill-after=2s 30s env -u WAYLAND_DISPLAY -u DISPLAY "${bin_path}" --self-test && ok=true
+        else
+            timeout --kill-after=2s 30s "${bin_path}" --self-test && ok=true
+        fi
+        if "${ok}"; then
             step_ok "${pkg} --self-test (${bin_path#"${root}/"})"
         else
             step_fail "${pkg} --self-test (${bin_path#"${root}/"})"
         fi
     else
-        if ( cd -- "${root}" && timeout --kill-after=2s 60s env RUSTFLAGS="-D warnings" cargo run --quiet -p "${pkg}" --offline -- --self-test ); then
+        local ok=false
+        if [[ "${headless}" == "true" ]]; then
+            ( cd -- "${root}" && timeout --kill-after=2s 60s env -u WAYLAND_DISPLAY -u DISPLAY RUSTFLAGS="-D warnings" cargo run --quiet -p "${pkg}" --offline -- --self-test ) && ok=true
+        else
+            ( cd -- "${root}" && timeout --kill-after=2s 60s env RUSTFLAGS="-D warnings" cargo run --quiet -p "${pkg}" --offline -- --self-test ) && ok=true
+        fi
+        if "${ok}"; then
             step_ok "${pkg} --self-test (via cargo run)"
         else
             step_fail "${pkg} --self-test"
@@ -422,11 +446,15 @@ run_rust_tests() {
         step_fail "cargo test --workspace --offline"
     fi
 
-    run_component_self_test "selandia-lock"
-    run_component_self_test "selandia-shell"
+    run_component_self_test "selandia-lock" true
+    run_component_self_test "selandia-shell" false
+    run_component_self_test "selandia-wallpaperd" true
+    run_component_self_test "selandia-greeter" true
+    run_component_self_test "selandia-capture" true
+    run_component_self_test "selandia-rgb" true
 
     if [[ -n "${WAYLAND_DISPLAY:-}" || -n "${DISPLAY:-}" ]]; then
-        run_component_self_test "selandia-studio"
+        run_component_self_test "selandia-studio" false
     else
         printf '  [SKIP] selandia-studio --self-test (requires active WAYLAND_DISPLAY or DISPLAY)\n'
     fi
@@ -444,8 +472,6 @@ run_runtime_and_session_checks() {
         wl-copy
         wl-paste
         notify-send
-        grim
-        slurp
         tesseract
         ddcutil
         wpctl
@@ -473,11 +499,29 @@ run_runtime_and_session_checks() {
         fi
     done
 
+    local capture_bin=""
+    if [[ -x "${XDG_BIN_HOME:-$HOME/.local/bin}/selandia-capture" ]]; then
+        capture_bin="${XDG_BIN_HOME:-$HOME/.local/bin}/selandia-capture"
+    elif capture_bin="$(resolve_workspace_bin "selandia-capture")"; then
+        :
+    elif capture_bin="$(command -v selandia-capture 2>/dev/null || true)" && [[ -n "${capture_bin}" && -x "${capture_bin}" ]]; then
+        :
+    else
+        capture_bin=""
+    fi
+    if [[ -n "${capture_bin}" ]]; then
+        step_ok "binary available: selandia-capture (${capture_bin#"${root}/"})"
+    else
+        step_fail "required native binary missing: selandia-capture (checked ~/.local/bin, target/{release,debug}, PATH; run ./control.sh build)"
+    fi
+
     if command -v pacman >/dev/null 2>&1; then
         local pkgs=(
             gtk4
             gtk4-layer-shell
             libadwaita
+            mpv
+            papirus-icon-theme
             xdg-desktop-portal-gtk
             xdg-desktop-portal-wlr
             polkit

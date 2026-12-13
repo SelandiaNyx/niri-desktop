@@ -55,17 +55,18 @@ usage() {
     if [[ "${ui_lang}" == "zh_CN" ]]; then
         cat <<'HELP'
 Selandia Nyx · 原生 Rust 空间桌面控制脚本（零 Python）
-用法: ./control.sh [install|build|update|status|check|uninstall|print-sudo-cleanup] [选项]
+用法: ./control.sh [install|build|update|status|doctor|check|uninstall|print-sudo-cleanup|print-cutover] [选项]
 无参数且在交互终端运行时显示菜单。
 
 操作命令:
-  install             构建 Rust release 工作区、原子链接 ~/.local/bin 并部署 Niri 与 systemd 用户单元
-  build               仅构建 cargo build --workspace --release 并更新 ~/.local/bin/{selandia-shell,selandia-studio,selandia-ctl,selandia-lock}
+  install             构建 12-crate Rust release 工作区、原子链接全部 8 个原生组件并部署 Niri 与 systemd 用户单元
+  build               仅构建 cargo build --workspace --release 并原子链接 ~/.local/bin/{selandia-shell,selandia-studio,selandia-ctl,selandia-lock,selandia-wallpaperd,selandia-greeter,selandia-capture,selandia-rgb}
   update              重新构建并同步本地配置，同时打印完整 Arch 包更新命令（绝不擅自自动执行 sudo）
-  status              只读检查 Arch 依赖包、Rust 二进制链接、配置文件与 systemd 部署状态
-  check               调用 ./check.sh 运行完整配置、Clippy、测试与锁屏自检
+  status / doctor     只读检查 Arch 依赖包、全部 8 个原生组件链接、配置文件、systemd 用户单元与可选系统级部署状态
+  check               调用 ./check.sh 运行完整配置、Clippy、测试与全部原生组件自检
   uninstall           停止用户服务、移除托管链接并安全恢复安装前备份（保留软件包与用户数据）
   print-sudo-cleanup  检查已被原生 Rust 替代的旧包逆向依赖，输出精确的 sudo pacman -Rn 清理命令
+  print-cutover       只读检查可选系统级文件（greetd、udev 规则、snapper 重试 drop-in）部署状态并打印手动 sudo 安装指引
 
 选项:
   --dry-run           仅预览计划操作，不写入文件或重载服务
@@ -77,17 +78,18 @@ HELP
     else
         cat <<'HELP'
 Selandia Nyx · Zero-Python Native Rust Spatial Desktop Controller
-Usage: ./control.sh [install|build|update|status|check|uninstall|print-sudo-cleanup] [OPTIONS]
+Usage: ./control.sh [install|build|update|status|doctor|check|uninstall|print-sudo-cleanup|print-cutover] [OPTIONS]
 No arguments in an interactive terminal opens the action menu.
 
 COMMANDS:
-  install             Build release workspace, atomically link ~/.local/bin, and deploy Niri & systemd user units
-  build               Run cargo build --workspace --release and atomically link ~/.local/bin/{selandia-shell,selandia-studio,selandia-ctl,selandia-lock}
+  install             Build 12-crate release workspace, atomically link all 8 binaries, and deploy Niri & systemd user units
+  build               Run cargo build --workspace --release and atomically link ~/.local/bin/{selandia-shell,selandia-studio,selandia-ctl,selandia-lock,selandia-wallpaperd,selandia-greeter,selandia-capture,selandia-rgb}
   update              Rebuild & redeploy local configuration and print full Arch upgrade command (never runs sudo unprompted)
-  status              Read-only audit of Arch packages, Rust binaries, Niri symlinks, and systemd user units
+  status / doctor     Read-only audit of Arch packages, all 8 native binaries, Niri symlinks, systemd user units & optional system cutover
   check               Delegate to ./check.sh ([--config|--tests|all])
   uninstall           Stop user units, remove managed links, and restore pre-install backups (retains packages & user state)
   print-sudo-cleanup  Inspect reverse dependencies of obsolete packages and print exact sudo pacman -Rn command
+  print-cutover       Read-only audit of optional system-level files (greetd, RGB udev rules, snapper drop-in) & manual sudo guide
 
 OPTIONS:
   --dry-run           Preview operations without modifying files or services
@@ -105,14 +107,15 @@ choose_action_interactive() {
         printf '\n%s\n' \
             "$(msg_tr 'Selandia Nyx · Spatial Desktop Controller' 'Selandia Nyx · 原生空间桌面管理')" \
             "$(msg_tr '  1) Install (build + link + deploy)' '  1) 安装（编译 + 链接 + 部署）')" \
-            "$(msg_tr '  2) Build release binaries only' '  2) 仅编译并链接 Rust 组件')" \
+            "$(msg_tr '  2) Build all 8 release binaries only' '  2) 仅编译并链接全部 8 个原生 Rust 组件')" \
             "$(msg_tr '  3) Update configuration & binaries' '  3) 更新编译产物与本地配置')" \
-            "$(msg_tr '  4) Status' '  4) 查看部署状态')" \
+            "$(msg_tr '  4) Status / Doctor' '  4) 查看部署状态与诊断')" \
             "$(msg_tr '  5) Check (validate + clippy + tests)' '  5) 完整自检（check.sh）')" \
             "$(msg_tr '  6) Print obsolete package cleanup (no sudo)' '  6) 打印旧包清理命令（不自动执行 sudo）')" \
-            "$(msg_tr '  7) Uninstall configuration' '  7) 卸载托管配置并恢复备份')" \
+            "$(msg_tr '  7) Print optional system cutover status (no sudo)' '  7) 查看可选系统级部署状态与手动命令（不执行 sudo）')" \
+            "$(msg_tr '  8) Uninstall configuration' '  8) 卸载托管配置并恢复备份')" \
             "$(msg_tr '  0) Exit' '  0) 退出')"
-        if ! read -r -p "$(msg_tr 'Choose [0-7]: ' '请选择 [0-7]：')" choice; then
+        if ! read -r -p "$(msg_tr 'Choose [0-8]: ' '请选择 [0-8]：')" choice; then
             exit 0
         fi
         case "${choice}" in
@@ -122,9 +125,10 @@ choose_action_interactive() {
             4) action="status"; return 0 ;;
             5) action="check"; return 0 ;;
             6) action="print-sudo-cleanup"; return 0 ;;
-            7) action="uninstall"; return 0 ;;
+            7) action="print-cutover"; return 0 ;;
+            8) action="uninstall"; return 0 ;;
             0|"") exit 0 ;;
-            *) printf '%s\n' "$(msg_tr 'Enter a number from 0 to 7.' '请输入 0 到 7 之间的数字。')" ;;
+            *) printf '%s\n' "$(msg_tr 'Enter a number from 0 to 8.' '请输入 0 到 8 之间的数字。')" ;;
         esac
     done
 }
@@ -280,7 +284,82 @@ print_sudo_cleanup() {
     fi
 }
 
-BINARIES=(selandia-shell selandia-studio selandia-ctl selandia-lock)
+print_system_cutover() {
+    printf '%s\n' "$(msg_tr '==> Optional System-Level Cutover Status (read-only; never runs sudo):' '==> 可选系统级部署状态（只读检查，绝不自动执行 sudo）：')"
+    local entries=(
+        "/usr/local/bin/selandia-greeter|${root}/target/release/selandia-greeter|0755|greeter-bin"
+        "/etc/udev/rules.d/99-selandia-rgb.rules|${root}/systemd/udev/99-selandia-rgb.rules|0644|udev-rgb"
+        "/etc/greetd/config.toml|${root}/systemd/greetd/config.toml|0644|greetd-cfg"
+        "/etc/greetd/niri-greeter.kdl|${root}/systemd/greetd/niri-greeter.kdl|0644|greetd-kdl"
+        "/etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf|${root}/systemd/system/snapper-cleanup-retry.conf|0644|snapper-dropin"
+    )
+
+    local manual_cmds=()
+    local needs_udev_reload=false
+    local needs_systemd_reload=false
+    local needs_greetd_enable=false
+    local entry dest src mode tag rest quoted_src quoted_dest
+    for entry in "${entries[@]}"; do
+        dest="${entry%%|*}"
+        rest="${entry#*|}"
+        src="${rest%%|*}"
+        rest="${rest#*|}"
+        mode="${rest%%|*}"
+        tag="${rest#*|}"
+
+        printf -v quoted_src '%q' "${src}"
+        printf -v quoted_dest '%q' "${dest}"
+
+        if [[ ! -e "${dest}" && ! -L "${dest}" ]]; then
+            printf '  [not installed] %s (template: %s)\n' "${dest}" "${src#"${root}/"}"
+            manual_cmds+=("sudo install -Dm${mode} ${quoted_src} ${quoted_dest}")
+            case "${tag}" in
+                udev-rgb) needs_udev_reload=true ;;
+                snapper-dropin) needs_systemd_reload=true ;;
+                greetd-cfg|greetd-kdl) needs_greetd_enable=true ;;
+            esac
+        elif [[ -r "${dest}" ]]; then
+            if [[ -r "${src}" ]]; then
+                if cmp -s -- "${src}" "${dest}"; then
+                    printf '  [ok] %s (matches repo)\n' "${dest}"
+                else
+                    printf '  [differs] %s (differs from %s)\n' "${dest}" "${src#"${root}/"}"
+                    manual_cmds+=("sudo install -Dm${mode} ${quoted_src} ${quoted_dest}")
+                    case "${tag}" in
+                        udev-rgb) needs_udev_reload=true ;;
+                        snapper-dropin) needs_systemd_reload=true ;;
+                        greetd-cfg|greetd-kdl) needs_greetd_enable=true ;;
+                    esac
+                fi
+            else
+                printf '  [installed] %s (source not built yet: %s)\n' "${dest}" "${src#"${root}/"}"
+            fi
+        else
+            printf '  [installed] %s (present; unreadable without root)\n' "${dest}"
+        fi
+    done
+
+    if (( ${#manual_cmds[@]} > 0 )); then
+        printf '%s\n' "$(msg_tr '  [guide] Manual sudo cutover commands (review before running):' '  [指引] 可按需手动执行的系统级安装命令（不会自动执行）：')"
+        local cmd
+        for cmd in "${manual_cmds[@]}"; do
+            printf '    %s\n' "${cmd}"
+        done
+        if "${needs_udev_reload}"; then
+            printf '    sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb\n'
+        fi
+        if "${needs_systemd_reload}"; then
+            printf '    sudo systemctl daemon-reload\n'
+        fi
+        if "${needs_greetd_enable}"; then
+            printf '    # Optional (switch display manager to greetd + selandia-greeter): sudo systemctl enable greetd.service\n'
+        fi
+    else
+        printf '  %s\n' "$(msg_tr 'All optional system-level cutover files are deployed and up to date.' '所有可选系统级文件均已部署且与仓库一致。')"
+    fi
+}
+
+BINARIES=(selandia-shell selandia-studio selandia-ctl selandia-lock selandia-wallpaperd selandia-greeter selandia-capture selandia-rgb)
 
 build_and_link_binaries() {
     local cargo_args=(build --workspace --release)
@@ -323,7 +402,7 @@ reload_user_systemd() {
         if run_with_timeout 10 systemctl --user daemon-reload >/dev/null 2>&1; then
             printf '%s\n' "$(msg_tr '==> Reloaded systemd --user daemon.' '==> 已重载 systemd --user 守护进程。')"
         else
-            printf '%s\n' "$(msg_tr 'Note: systemd --user bus unavailable in current environment; run `systemctl --user daemon-reload` inside your desktop session.' '提示：当前环境未连接用户态 systemd 总线；进入桌面会话后可执行 `systemctl --user daemon-reload`。')"
+            printf '%s\n' "$(msg_tr 'Note: systemd --user bus unavailable in current environment; run "systemctl --user daemon-reload" inside your desktop session.' '提示：当前环境未连接用户态 systemd 总线；进入桌面会话后可执行 "systemctl --user daemon-reload"。')"
         fi
     fi
 }
@@ -465,12 +544,32 @@ is_release_binary_stale() {
             done
             ;;
         selandia-studio)
-            for c in selandia-studio selandia-design selandia-ipc selandia-sys; do
+            for c in selandia-studio selandia-design selandia-ipc selandia-sys selandia-wallpaperd selandia-capture selandia-rgb; do
                 [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
             done
             ;;
         selandia-lock|selandia-shell)
-            for c in "${bin_name}" selandia-design selandia-ipc selandia-sys selandia-wayland; do
+            for c in "${bin_name}" selandia-design selandia-ipc selandia-sys selandia-wayland selandia-wallpaperd; do
+                [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
+            done
+            ;;
+        selandia-wallpaperd)
+            for c in selandia-wallpaperd selandia-wayland; do
+                [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
+            done
+            ;;
+        selandia-greeter)
+            for c in selandia-greeter selandia-lock selandia-design selandia-ipc selandia-sys selandia-wayland selandia-wallpaperd; do
+                [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
+            done
+            ;;
+        selandia-capture)
+            for c in selandia-capture selandia-design selandia-wayland; do
+                [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
+            done
+            ;;
+        selandia-rgb)
+            for c in selandia-rgb selandia-design; do
                 [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
             done
             ;;
@@ -487,13 +586,13 @@ check_rendered_unit_status() {
     local unit_path="$1"
     local rendered_text="$2"
     if [[ ! -e "${unit_path}" && ! -L "${unit_path}" ]]; then
-        printf '  [missing] %s (run `./control.sh install`)\n' "${unit_path}"
+        printf '  [missing] %s (run "./control.sh install")\n' "${unit_path}"
         healthy=1
     elif [[ -L "${unit_path}" ]]; then
-        printf '  [drift] %s is a symlink (expected regular rendered unit; run `./control.sh update`)\n' "${unit_path}"
+        printf '  [drift] %s is a symlink (expected regular rendered unit; run "./control.sh update")\n' "${unit_path}"
         healthy=1
     elif [[ ! -r "${unit_path}" || "$(<"${unit_path}")" != "${rendered_text}" ]]; then
-        printf '  [drift] %s differs from rendered template (run `./control.sh update`)\n' "${unit_path}"
+        printf '  [drift] %s differs from rendered template (run "./control.sh update")\n' "${unit_path}"
         healthy=1
     else
         printf '  [ok] %s\n' "${unit_path}"
@@ -528,21 +627,21 @@ run_status() {
             actual_target="$(readlink -- "${dst_bin}")"
             resolved_target="$(readlink -f -- "${dst_bin}" 2>/dev/null || true)"
             if [[ ! -x "${dst_bin}" ]]; then
-                printf '  [broken] %s -> %s (target missing or not executable; run `./control.sh build`)\n' "${dst_bin}" "${actual_target}"
+                printf '  [broken] %s -> %s (target missing or not executable; run "./control.sh build")\n' "${dst_bin}" "${actual_target}"
                 healthy=1
             elif [[ "${actual_target}" != "${expected_bin}" && "${resolved_target}" != "${expected_bin}" ]]; then
-                printf '  [drift] %s -> %s (expected symlink -> %s; run `./control.sh build`)\n' "${dst_bin}" "${actual_target}" "${expected_bin}"
+                printf '  [drift] %s -> %s (expected symlink -> %s; run "./control.sh build")\n' "${dst_bin}" "${actual_target}" "${expected_bin}"
                 healthy=1
             elif is_release_binary_stale "${b}" "${expected_bin}"; then
-                printf '  [stale] %s -> %s (source newer than release binary; run `./control.sh build`)\n' "${dst_bin}" "${expected_bin}"
+                printf '  [stale] %s -> %s (source newer than release binary; run "./control.sh build")\n' "${dst_bin}" "${expected_bin}"
             else
                 printf '  [ok] %s -> %s\n' "${dst_bin}" "${expected_bin}"
             fi
         elif [[ -e "${dst_bin}" ]]; then
-            printf '  [drift] %s is a regular file, not symlinked to %s (run `./control.sh build`)\n' "${dst_bin}" "${expected_bin}"
+            printf '  [drift] %s is a regular file, not symlinked to %s (run "./control.sh build")\n' "${dst_bin}" "${expected_bin}"
             healthy=1
         else
-            printf '  [missing] %s (run `./control.sh build` or `./control.sh install`)\n' "${dst_bin}"
+            printf '  [missing] %s (run "./control.sh build" or "./control.sh install")\n' "${dst_bin}"
             healthy=1
         fi
     done
@@ -635,7 +734,7 @@ run_status() {
     fi
 
     local opt_tool opt_present=() opt_missing=()
-    for opt_tool in mpvpaper linux-wallpaperengine gpu-screen-recorder satty btop easyeffects; do
+    for opt_tool in yazi zeditor nvtop btop gpu-screen-recorder greetd doggo; do
         if command -v "${opt_tool}" >/dev/null 2>&1; then
             opt_present+=("${opt_tool}")
         else
@@ -651,6 +750,8 @@ run_status() {
             "${opt_missing[*]}"
     fi
 
+    printf '\n'
+    print_system_cutover
     printf '\n'
     print_sudo_cleanup
     return "${healthy}"
@@ -752,10 +853,11 @@ check_forward_args=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        install|build|update|status|check|uninstall|print-sudo-cleanup|repair)
+        install|build|update|status|doctor|check|uninstall|print-sudo-cleanup|print-cutover|repair)
             [[ -z "${action}" ]] || fail "Specify only one action command."
             action="$1"
             [[ "${action}" != "repair" ]] || action="install"
+            [[ "${action}" != "doctor" ]] || action="status"
             shift
             ;;
         --dry-run)
@@ -812,6 +914,11 @@ if [[ "${action}" == "print-sudo-cleanup" ]]; then
     exit 0
 fi
 
+if [[ "${action}" == "print-cutover" ]]; then
+    print_system_cutover
+    exit 0
+fi
+
 if [[ "${action}" == "status" ]]; then
     run_status
     exit $?
@@ -852,7 +959,7 @@ case "${action}" in
         printf '\n'
         print_sudo_cleanup
         if ! "${dry_run}"; then
-            printf '\n%s\n' "$(msg_tr 'Done. Start or reload with `systemctl --user restart selandia-shell.service` (or press Super+Ctrl+R in Niri).' '部署完成。在 Niri 会话中可执行 `systemctl --user restart selandia-shell.service` 或按 Super+Ctrl+R 热重载。')"
+            printf '\n%s\n' "$(msg_tr 'Done. Start or reload with "systemctl --user restart selandia-shell.service" (or press Super+Ctrl+R in Niri).' '部署完成。在 Niri 会话中可执行 "systemctl --user restart selandia-shell.service" 或按 Super+Ctrl+R 热重载。')"
         fi
         ;;
     uninstall)

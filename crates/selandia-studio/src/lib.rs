@@ -36,7 +36,7 @@ use crate::window::{
 pub mod deps {
     pub use {
         cairo, gdk4, gio, glib, gtk4, libadwaita, pango, selandia_design, selandia_ipc,
-        selandia_sys, tokio, tracing, zbus,
+        selandia_rgb, selandia_sys, tokio, tracing, zbus,
     };
 }
 
@@ -428,8 +428,11 @@ pub fn run_self_test() -> Result<(), String> {
         "混音",
         "创意工坊",
         "清空播放列表",
+        "灯效",
         "体检",
         "vrr",
+        "argb",
+        "razer",
         "quantum",
         "snapshot",
         "audit",

@@ -21,9 +21,9 @@ use selandia_design::tr;
 use selandia_ipc::{DaemonRequest, DaemonResponse, IpcClient, UiLocale};
 use selandia_sys::{
     NiriOutput, PlaylistInterval, PlaylistOrder, PlaylistTrigger, ScenePropertyKind,
-    WallpaperFitMode, WallpaperItem, WallpaperKind, WallpaperLibraryFilter, WallpaperSource,
-    WallpaperStateFile, default_local_wallpapers_dir, describe_standalone_media_file,
-    filter_wallpaper_items, find_local_wallpaper_duplicates,
+    WallpaperBackendsInstalled, WallpaperFitMode, WallpaperItem, WallpaperKind,
+    WallpaperLibraryFilter, WallpaperSource, WallpaperStateFile, default_local_wallpapers_dir,
+    describe_standalone_media_file, filter_wallpaper_items, find_local_wallpaper_duplicates,
     import_file_to_local_wallpapers_dir, parse_scene_properties, resolve_effective_fit_mode,
     scan_wallpaper_library,
 };
@@ -105,8 +105,8 @@ pub fn build_wallpapers_domain(
         tr(loc, "壁纸与创意工坊", "Wallpapers & Workshop"),
         tr(
             loc,
-            "管理高清静态壁纸、硬件解码视频壁纸与 Steam 创意工坊 (431960) 动态场景，支持智能节能暂停。",
-            "Manage static backdrops, hardware-decoded video wallpapers, and Steam Workshop 431960 dynamic scenes with smart occlusion pause.",
+            "管理高清静态壁纸、selandia-wallpaperd 硬件加速视频壁纸与 Steam 创意工坊 (431960) 作品，支持智能节能暂停。",
+            "Manage static backdrops, selandia-wallpaperd GPU video wallpapers, and Steam Workshop 431960 items with smart occlusion pause.",
         ),
         &hero_badge_txt,
     );
@@ -148,28 +148,10 @@ pub fn build_wallpapers_domain(
     coord.register_card("wallpapers-gallery", &scroller, &gal_card);
 
     let backends = initial.wallpaper_library.backends;
-    let backend_txt = match loc {
-        UiLocale::ZhCn => format!(
-            "mpvpaper：{} · linux-wallpaperengine：{}",
-            if backends.mpvpaper { "就绪" } else { "仅预览" },
-            if backends.linux_wallpaperengine { "就绪" } else { "仅预览" },
-        ),
-        UiLocale::EnUs => format!(
-            "mpvpaper: {} · linux-wallpaperengine: {}",
-            if backends.mpvpaper { "Ready" } else { "Preview only" },
-            if backends.linux_wallpaperengine { "Ready" } else { "Preview only" },
-        ),
-    };
+    let (backend_kind, backend_txt, backend_tip) = format_wallpaper_backend_badge(backends, loc);
     let backend_badge = gtk4::Label::new(None);
-    set_badge_state(
-        &backend_badge,
-        if backends.mpvpaper && backends.linux_wallpaperengine {
-            BadgeKind::Ok
-        } else {
-            BadgeKind::Warn
-        },
-        &backend_txt,
-    );
+    set_badge_state(&backend_badge, backend_kind, backend_txt);
+    backend_badge.set_tooltip_text(Some(backend_tip));
     gal_actions.append(&backend_badge);
 
     let cycle_btn = gtk4::Button::with_label(tr(loc, "切换下一张", "Next Wallpaper"));
@@ -558,17 +540,12 @@ pub fn build_wallpapers_domain(
 
     let lwe_installed = backends.linux_wallpaperengine;
     if !lwe_installed {
-        let missing_notice = gtk4::Label::new(Some(tr(
-            loc,
-            "未安装 linux-wallpaperengine，动态场景控制已禁用（仅支持静态预览图）。",
-            "linux-wallpaperengine not installed — dynamic scene engine controls are disabled.",
-        )));
-        missing_notice.add_css_class("nyx-badge");
-        missing_notice.add_css_class("nyx-badge-warn");
-        missing_notice.set_halign(gtk4::Align::Start);
-        missing_notice.set_wrap(true);
-        missing_notice.set_xalign(0.0);
-        scene_body.append(&missing_notice);
+        let preview_notice = gtk4::Label::new(Some(scene_preview_fallback_notice(loc)));
+        preview_notice.add_css_class("nyx-badge");
+        preview_notice.set_halign(gtk4::Align::Start);
+        preview_notice.set_wrap(true);
+        preview_notice.set_xalign(0.0);
+        scene_body.append(&preview_notice);
     }
 
     // Layer toggle + FPS pills row (wrapping FlowBox prevents overflow)
@@ -1758,6 +1735,7 @@ pub fn build_wallpapers_domain(
         let pl_lbl_insp = playlist_lbl.clone();
         let apply_btn = apply_wp_btn.clone();
         let apply_busy_ref = Rc::clone(&apply_busy);
+        let insp_status_ref = insp_status.clone();
         let reb_scene = Rc::clone(&rebuild_scene_props);
         let cache_insp = Rc::clone(&thumb_cache);
 
@@ -1902,6 +1880,13 @@ pub fn build_wallpapers_domain(
             sync_favorite_button(&fav_btn, &fav_icon_insp, &fav_lbl_insp, item.favorite, loc);
             let in_playlist = st_ref.borrow().is_in_playlist(&item.canonical_key);
             sync_playlist_button(&pl_btn_insp, &pl_lbl_insp, in_playlist, loc);
+            if matches!(item.kind, WallpaperKind::Scene | WallpaperKind::Web) && !lwe_installed {
+                insp_status_ref.set_text(tr(
+                    loc,
+                    "当前创意工坊动态场景将以高清静态预览图展示。",
+                    "This Workshop scene displays via static preview fallback.",
+                ));
+            }
 
             if let Some(preview) = item.effective_preview_image().map(PathBuf::from) {
                 load_thumbnail_async(
@@ -2124,6 +2109,7 @@ pub fn build_wallpapers_domain(
         let reb = Rc::clone(&rebuild_gallery);
         let status_lbl = insp_status.clone();
         let rescan_w = rescan_btn.clone();
+        let backend_badge_r = backend_badge.clone();
         let coord_c = coord.clone();
         Rc::new(move |select_after: Option<String>| {
             let snap = st_ref.borrow().clone();
@@ -2132,6 +2118,7 @@ pub fn build_wallpapers_domain(
             let reb_c = Rc::clone(&reb);
             let status_c = status_lbl.clone();
             let btn_done = rescan_w.clone();
+            let badge_done = backend_badge_r.clone();
             let coord_done = coord_c.clone();
             rescan_w.set_sensitive(false);
             status_lbl.set_text(tr(loc, "正在扫描壁纸目录…", "Scanning wallpaper library..."));
@@ -2160,6 +2147,10 @@ pub fn build_wallpapers_domain(
                         .filter(|i| i.source == WallpaperSource::Local)
                         .count();
                     let total_n = scanned.items.len();
+                    let (b_kind, b_txt, b_tip) =
+                        format_wallpaper_backend_badge(scanned.backends, loc);
+                    set_badge_state(&badge_done, b_kind, b_txt);
+                    badge_done.set_tooltip_text(Some(b_tip));
                     *lib_c.borrow_mut() = scanned.items;
                     if let Some(k) = select_after {
                         *sel_c.borrow_mut() = Some(k);
@@ -2835,7 +2826,7 @@ pub fn build_wallpapers_domain(
         });
     }
 
-    // Wire Apply Wallpaper button (single authoritative `selandia-shell` daemon owns mpvpaper/LWE)
+    // Wire Apply Wallpaper button (single authoritative `selandia-shell` daemon owns `selandia-wallpaperd`)
     {
         let rt = runtime.clone();
         let lib_ref = Rc::clone(&library_items);
@@ -2945,18 +2936,38 @@ pub fn build_wallpapers_domain(
                             "Static wallpaper applied.",
                         )
                         .to_string(),
-                        (Some(DaemonResponse::Ack { .. }), WallpaperKind::Video) => tr(
-                            loc,
-                            "已交由桌面守护进程播放视频壁纸。",
-                            "Video wallpaper started via shell daemon.",
-                        )
-                        .to_string(),
-                        (Some(DaemonResponse::Ack { .. }), _) => tr(
-                            loc,
-                            "已交由桌面守护进程加载动态场景。",
-                            "Dynamic scene started via shell daemon.",
-                        )
-                        .to_string(),
+                        (Some(DaemonResponse::Ack { .. }), WallpaperKind::Video) => {
+                            if backends.selandia_wallpaperd {
+                                tr(
+                                    loc,
+                                    "已交由 selandia-wallpaperd 硬件加速播放视频壁纸。",
+                                    "Video wallpaper started via selandia-wallpaperd GPU daemon.",
+                                )
+                            } else {
+                                tr(
+                                    loc,
+                                    "已交由桌面守护进程播放视频壁纸。",
+                                    "Video wallpaper started via shell daemon.",
+                                )
+                            }
+                            .to_string()
+                        }
+                        (Some(DaemonResponse::Ack { .. }), _) => {
+                            if lwe_installed {
+                                tr(
+                                    loc,
+                                    "已交由桌面守护进程加载动态场景。",
+                                    "Dynamic scene started via shell daemon.",
+                                )
+                            } else {
+                                tr(
+                                    loc,
+                                    "已应用该创意工坊场景的高清静态预览图。",
+                                    "Applied static preview fallback for this Workshop scene.",
+                                )
+                            }
+                            .to_string()
+                        }
                         (Some(DaemonResponse::Error { message, .. }), _) => message,
                         _ => tr(
                             loc,
@@ -4008,6 +4019,68 @@ fn load_thumbnail_async(
     );
 }
 
+fn format_wallpaper_backend_badge(
+    backends: WallpaperBackendsInstalled,
+    locale: UiLocale,
+) -> (BadgeKind, &'static str, &'static str) {
+    if backends.selandia_wallpaperd {
+        let tip = if backends.linux_wallpaperengine {
+            tr(
+                locale,
+                "原生 selandia-wallpaperd GPU 视频引擎与动态场景引擎均已就绪。",
+                "Native selandia-wallpaperd GPU video daemon and dynamic scene engine are ready.",
+            )
+        } else {
+            tr(
+                locale,
+                "原生 selandia-wallpaperd GPU 视频引擎已就绪；创意工坊动态场景自动以高清静态预览图展示。",
+                "Native selandia-wallpaperd GPU video daemon ready; Workshop scene items gracefully use static preview fallback.",
+            )
+        };
+        (
+            BadgeKind::Ok,
+            tr(
+                locale,
+                "selandia-wallpaperd GPU 就绪",
+                "selandia-wallpaperd GPU Ready",
+            ),
+            tip,
+        )
+    } else if backends.has_video_backend() {
+        (
+            BadgeKind::Accent,
+            tr(
+                locale,
+                "视频壁纸引擎就绪 (mpvpaper)",
+                "Video Engine Ready (mpvpaper)",
+            ),
+            tr(
+                locale,
+                "未检测到 selandia-wallpaperd，当前通过 mpvpaper 兼容后端播放视频壁纸。",
+                "selandia-wallpaperd not detected; playing video wallpapers via mpvpaper fallback.",
+            ),
+        )
+    } else {
+        (
+            BadgeKind::Warn,
+            tr(locale, "视频引擎：静态预览", "Video Engine: Preview Only"),
+            tr(
+                locale,
+                "未检测到 selandia-wallpaperd GPU 守护进程，视频与动态场景将自动展示高清静态预览图。",
+                "selandia-wallpaperd GPU daemon not detected; video and scene items use static preview fallback.",
+            ),
+        )
+    }
+}
+
+fn scene_preview_fallback_notice(locale: UiLocale) -> &'static str {
+    tr(
+        locale,
+        "创意工坊动态场景当前自动以高清静态预览图展示；高清视频壁纸由原生 selandia-wallpaperd 硬件加速驱动。",
+        "Workshop scene items gracefully use static preview fallback; video wallpapers run on the native selandia-wallpaperd GPU daemon.",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4118,6 +4191,57 @@ mod tests {
             assert_eq!(selandia_design::validate_single_language_copy(d_loc, heading), Ok(()));
             assert_eq!(selandia_design::validate_single_language_copy(d_loc, &body), Ok(()));
             assert_eq!(selandia_design::validate_single_language_copy(d_loc, accept), Ok(()));
+        }
+    }
+
+    #[test]
+    fn wallpaperd_backend_badges_and_scene_fallback_copy_pass_i18n_and_retire_aur_prompts() {
+        let cases = [
+            (
+                WallpaperBackendsInstalled {
+                    selandia_wallpaperd: true,
+                    selandia_capture: true,
+                    mpvpaper: false,
+                    linux_wallpaperengine: false,
+                    ffmpeg: true,
+                },
+                BadgeKind::Ok,
+            ),
+            (
+                WallpaperBackendsInstalled {
+                    selandia_wallpaperd: false,
+                    selandia_capture: false,
+                    mpvpaper: true,
+                    linux_wallpaperengine: false,
+                    ffmpeg: false,
+                },
+                BadgeKind::Accent,
+            ),
+            (WallpaperBackendsInstalled::default(), BadgeKind::Warn),
+        ];
+
+        for (backends, expected_kind) in cases {
+            for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+                let d_loc = match loc {
+                    UiLocale::ZhCn => selandia_design::UiLocale::ZhCn,
+                    UiLocale::EnUs => selandia_design::UiLocale::EnUs,
+                };
+                let (kind, text, tip) = format_wallpaper_backend_badge(backends, loc);
+                assert_eq!(kind, expected_kind);
+                assert_eq!(selandia_design::validate_single_language_copy(d_loc, text), Ok(()));
+                assert_eq!(selandia_design::validate_single_language_copy(d_loc, tip), Ok(()));
+                assert!(!text.contains("paru") && !tip.contains("linux-wallpaperengine-git"));
+            }
+        }
+
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let d_loc = match loc {
+                UiLocale::ZhCn => selandia_design::UiLocale::ZhCn,
+                UiLocale::EnUs => selandia_design::UiLocale::EnUs,
+            };
+            let notice = scene_preview_fallback_notice(loc);
+            assert_eq!(selandia_design::validate_single_language_copy(d_loc, notice), Ok(()));
+            assert!(!notice.contains("paru") && !notice.contains("linux-wallpaperengine-git"));
         }
     }
 }

@@ -32,7 +32,7 @@ window-rule {
     }
 }
 
-// Floating XDG Portal file choosers & screenshot annotation (satty)
+// Floating XDG Portal file choosers
 window-rule {
     match app-id=r#"^(xdg-desktop-portal-(gtk|gnome|kde)|org\.freedesktop\.impl\.portal\.desktop\.(gtk|gnome|kde))$"#
     open-floating true
@@ -40,14 +40,15 @@ window-rule {
     default-window-height { fixed 680; }
 }
 
+// Standalone native screenshot annotation & redaction window (`selandia-capture edit <file>`)
 window-rule {
-    match app-id=r#"^(com\.gabm\.satty|satty)$"#
+    match app-id=r#"^(selandia-capture|com\.selandianyx\.Capture|org\.selandia\.Capture)$"#
     open-floating true
 }
 
 // Floating standalone hardware, network, audio, Qt & IME utilities
 window-rule {
-    match app-id=r#"^(org\.fcitx\.fcitx5-config-qt|org\.gnome\.DiskUtility|com\.github\.wwmm\.easyeffects|nm-connection-editor|org\.pulseaudio\.pavucontrol|pavucontrol(-qt)?|com\.saivert\.pwvucontrol|blueman-manager|qt[56]ct|nwg-look)$"#
+    match app-id=r#"^(org\.fcitx\.fcitx5-config-qt|nm-connection-editor|org\.pulseaudio\.pavucontrol|pavucontrol(-qt)?|com\.saivert\.pwvucontrol|blueman-manager|qt[56]ct|nwg-look)$"#
     open-floating true
     default-column-width { fixed 920; }
     default-window-height { fixed 660; }

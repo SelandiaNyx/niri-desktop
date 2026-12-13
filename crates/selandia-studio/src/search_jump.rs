@@ -129,9 +129,9 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
             card_id: "wallpapers-gallery",
             zh: "壁纸画廊、播放列表队列与 Steam 创意工坊",
             en: "Wallpaper Gallery, Playlist Queue & Steam Workshop 431960",
-            sub_zh: "浏览静态图片、mpvpaper 视频与动态场景，加入播放列表队列或按收藏与队列筛选",
-            sub_en: "Browse static backdrops, mpvpaper videos, and dynamic scenes; filter or curate the playlist queue",
-            kw: "wallpaper workshop 431960 mpvpaper scene video favorite playlist queue add remove 壁纸 创意工坊 动态 视频 收藏 播放列表 加入播放列表 队列",
+            sub_zh: "浏览静态图片、selandia-wallpaperd 视频与工坊壁纸，加入播放列表队列或按收藏与队列筛选",
+            sub_en: "Browse static backdrops, selandia-wallpaperd GPU videos, and Workshop items; filter or curate the playlist queue",
+            kw: "wallpaper workshop 431960 selandia-wallpaperd mpvpaper scene video favorite playlist queue add remove 壁纸 创意工坊 动态 视频 收藏 播放列表 加入播放列表 队列",
         },
         StaticCardSpec {
             tab: StudioTab::Wallpapers,
@@ -199,6 +199,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::DisplayInput,
+            card_id: "hardware-rgb-peripherals",
+            zh: "硬件灯效与外设",
+            en: "Hardware Lighting & Peripherals",
+            sub_zh: "通过 selandia-rgb 控制主板 ARGB 灯效与主题色同步，配置 Razer 鼠标 DPI、回报率、无线休眠与电量",
+            sub_en: "Control motherboard ENE MS-ARGB lighting with Selandia theme sync and Razer DeathAdder V3 HyperSpeed DPI, polling rate, sleep, and battery",
+            kw: "argb rgb led ene ms-argb 0cf2:7750 razer deathadder v3 hyperspeed 1532:00c5 mouse dpi polling hz sleep battery 99-selandia-rgb.rules selandia-rgb 灯效 主板 鼠标 电量 回报率 休眠 同步主题",
+        },
+        StaticCardSpec {
+            tab: StudioTab::DisplayInput,
             card_id: "default-apps",
             zh: "系统默认应用程序关联",
             en: "Default Applications (XDG MIME)",
@@ -237,11 +246,11 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::AudioCapture,
             card_id: "capture-center",
-            zh: "截图构建、VA-API 硬件录屏、离线 OCR 与取色盘",
+            zh: "截图标注、VA-API 硬件录屏、离线 OCR 与取色盘",
             en: "Screenshots, Hardware Screen Recorder, Offline OCR & Color Swatches",
-            sub_zh: "区域截图与 satty 标注、gpu-screen-recorder 硬件录屏、tesseract 识字与 24 色历史",
-            sub_en: "Region/window capture with satty, gpu-screen-recorder VA-API MP4, tesseract OCR, and 24 color swatches",
-            kw: "screenshot satty record gpu-screen-recorder ocr tesseract color picker swatch 截图 录屏 识字 取色",
+            sub_zh: "selandia-capture 区域截图与标注、gpu-screen-recorder 硬件录屏、离线 OCR 识字与 24 色历史",
+            sub_en: "Native selandia-capture region screenshot & annotation, gpu-screen-recorder VA-API MP4, offline OCR, and 24 color swatches",
+            kw: "screenshot selandia-capture annotate satty record gpu-screen-recorder ocr tesseract color picker swatch 截图 标注 录屏 识字 取色",
         },
         // Domain 5: Network & Remote
         StaticCardSpec {
@@ -360,7 +369,7 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
             card_id: "pkg-inventory",
             zh: "Arch 软件包统计与可选组件一键安装",
             en: "Arch Package Summary & Optional Tool Installer",
-            sub_zh: "查看 pacman 已装包与孤立包，一键在终端安装 satty、mpvpaper、tesseract 等组件",
+            sub_zh: "查看 pacman 已装包与孤立包，一键在终端安装可选系统与录屏组件",
             sub_en: "Inspect pacman inventory and launch safe terminal installs for optional desktop tools",
             kw: "pacman paru aur packages updates optional install 软件包 更新 安装 孤立包",
         },

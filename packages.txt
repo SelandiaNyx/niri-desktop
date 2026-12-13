@@ -12,7 +12,7 @@ niri
 xwayland-satellite
 alacritty
 
-# Native GTK4 + Layer-Shell + Libadwaita + System FFI Libraries Linked by selandia-*
+# Native GTK4 + Layer-Shell + Libadwaita + libmpv + System FFI Libraries Linked by selandia-*
 gtk4
 gtk4-layer-shell
 libadwaita
@@ -25,13 +25,13 @@ pam
 libpulse
 ddcutil
 polkit
+mpv
 
-# Wayland Utilities, Networking & XDG Portals
+# Wayland Utilities, Offline OCR, Networking & XDG Portals
+# Note: screenshot/region capture & annotation are provided natively by `selandia-capture` (zwlr_screencopy_manager_v1).
 curl
 wl-clipboard
 libnotify
-grim
-slurp
 tesseract
 tesseract-data-eng
 xdg-desktop-portal-gnome
@@ -57,15 +57,26 @@ fcitx5-gtk
 fcitx5-qt
 fcitx5-rime
 
-# Qt6 Platform Integration & Editorial/Tabular Typography
+# Qt6 Fusion Platform Integration, Icon Theme & Editorial/Tabular Typography
 qt6ct
-breeze
+papirus-icon-theme
 noto-fonts
 noto-fonts-cjk
 noto-fonts-emoji
 ttf-jetbrains-mono-nerd
 
-# Optional official Arch enhancers (excluded from required transactions):
+# Optional official Arch `extra` enhancers & modern companions (excluded from required transactions; 0 AUR required):
+# optional repo greetd | native Wayland display manager hosting `selandia-greeter`
+# optional repo nautilus | GTK4 graphical file manager (`Mod+E` primary)
+# optional repo yazi | fast terminal file manager with live Selandia theme sync (`y`)
+# optional repo zed | GPU-accelerated native code editor (`zeditor`)
+# optional repo neovim | flagship terminal editor with `SIGUSR1` live Selandia theme sync
+# optional repo fd | fast file finder for Neovim & Yazi workflows
+# optional repo fzf | fuzzy finder for terminal & Yazi navigation
+# optional repo lazygit | terminal Git UI companion
+# optional repo rust-analyzer | Rust LSP server for Neovim & Zed
+# optional repo lua-language-server | Lua LSP server for Neovim configuration
+# optional repo doggo | modern DNS & DoH/DoT diagnostic CLI
 # optional repo power-profiles-daemon | hardware CPU EPP & 4-stage performance profiles
 # optional repo scx-scheds | sched_ext low-latency BPF schedulers
 # optional repo earlyoom | low-memory freeze guard
@@ -73,17 +84,11 @@ ttf-jetbrains-mono-nerd
 # optional repo lm_sensors | hardware temperature & fan sensors
 # optional repo nvtop | unified GPU monitor (Intel Arc / AMD / NVIDIA)
 # optional repo btop | terminal resource monitor
-# optional repo satty | screenshot annotation editor for Niri native captures
 # optional repo gpu-screen-recorder | VA-API/NVENC hardware screen recorder
 # optional repo tesseract-data-chi_sim | Simplified Chinese offline OCR language pack
-# optional repo easyeffects | PipeWire DSP & parametric audio effects
-# optional repo lsp-plugins-lv2 | LV2 audio plugin suite for EasyEffects
 # optional repo pacman-contrib | read-only `checkupdates` repository update checker
 # optional repo gamemode | automatic CPU/GPU game performance daemon (`gamemoded`)
 # optional repo ffmpeg | video wallpaper thumbnails
-# optional aur mpvpaper | video wallpaper playback
-# optional aur bibata-cursor-theme-bin | default Bibata-Modern-Classic pointer theme
-# optional-experimental aur linux-wallpaperengine-git | Steam Workshop 431960 scene/Web backend
 # hardware-optional repo intel-media-driver | Intel iHD VA-API hardware video acceleration
 # hardware-optional repo mesa | Intel/AMD Mesa Vulkan & VA-API drivers
 # hardware-optional repo nvidia-utils | nvidia-smi metrics (NVIDIA GPUs only)

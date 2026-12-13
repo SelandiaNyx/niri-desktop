@@ -1,6 +1,6 @@
 // Selandia Niri · Keybindings — Capture, Media, Performance & System
 binds {
-    // Niri 原生截图与取色（OCR 识字使用 grim + slurp + tesseract）
+    // 原生截图、取色与离线识字（Niri 截图 + selandia-capture 原生区域/标注 + tesseract 识字）
     Print repeat=false hotkey-overlay-title="全屏截图（复制到剪贴板）" { screenshot-screen write-to-disk=false show-pointer=false; }
     Ctrl+Print repeat=false hotkey-overlay-title="全屏截图并保存" { screenshot-screen show-pointer=false; }
     Alt+Print repeat=false hotkey-overlay-title="当前窗口截图并保存" { screenshot-window; }

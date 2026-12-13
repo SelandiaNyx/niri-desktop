@@ -170,6 +170,7 @@ pub struct StudioInitialData {
     pub brightness_percent: u8,
     pub desktop_kdl: DesktopSettingsKdl,
     pub input_kdl: InputSettingsKdl,
+    pub hidraw_devices: Option<Vec<selandia_rgb::HidrawDeviceInfo>>,
     pub desktop_apps: Vec<DesktopAppEntry>,
     pub default_apps: HashMap<DefaultAppRole, Option<String>>,
     pub audio_snapshot: AudioSnapshot,
@@ -455,6 +456,7 @@ impl StudioRuntime {
             brightness_percent: brightness.get_percent(),
             desktop_kdl,
             input_kdl,
+            hidraw_devices: None,
             desktop_apps: Vec::new(),
             default_apps: HashMap::new(),
             audio_snapshot: AudioSnapshot::default(),
@@ -1211,6 +1213,7 @@ async fn hydrate_all_domains_async(
         let notif_rules = NotificationRuleEngine::load(None, None).rules();
         let opt_tools = detect_optional_tools();
         let avail_tz = list_available_timezones();
+        let hidraw_devs = selandia_rgb::probe_hidraw_devices().unwrap_or_default();
         (
             wp_lib,
             desktop_apps,
@@ -1220,6 +1223,7 @@ async fn hydrate_all_domains_async(
             notif_rules,
             opt_tools,
             avail_tz,
+            hidraw_devs,
         )
     });
 
@@ -1294,7 +1298,17 @@ async fn hydrate_all_domains_async(
     }
     data.health_audit = health_audit;
 
-    if let Ok((wp_lib, apps, caches, snaps, swatches, notif_rules, opt_tools, avail_tz)) = fs_res
+    if let Ok((
+        wp_lib,
+        apps,
+        caches,
+        snaps,
+        swatches,
+        notif_rules,
+        opt_tools,
+        avail_tz,
+        hidraw_devs,
+    )) = fs_res
     {
         data.wallpaper_library = wp_lib;
         data.desktop_apps = apps;
@@ -1302,6 +1316,7 @@ async fn hydrate_all_domains_async(
         data.snapshots = snaps;
         data.color_swatches = swatches;
         data.notification_rules = notif_rules;
+        data.hidraw_devices = Some(hidraw_devs);
         if pkgs_failed || data.arch_packages.optional_tools.is_empty() {
             data.arch_packages.optional_tools = opt_tools;
         }

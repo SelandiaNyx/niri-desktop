@@ -1,9 +1,9 @@
 //! Domain 4 — Audio & Screen Capture (`StudioTab::AudioCapture`):
 //! - PipeWire Output/Input devices, `150%` Overamp, Low-Latency Clock Quantum, Per-App Stream Mixer
 //! - Capture & OCR Center:
-//!   - Region/Window/Screen Screenshot + `satty` annotation
+//!   - Native `selandia-capture` Region/Window/Screen Screenshot + inline annotation
 //!   - Hardware Screen Recorder (`gpu-screen-recorder` VA-API start/stop, FPS, codec, desktop/mic audio)
-//!   - Offline Screen OCR (`tesseract` `chi_sim+eng` / `eng`)
+//!   - Offline Screen OCR (`selandia-capture` / `tesseract` `chi_sim+eng` / `eng`)
 //!   - 24-Color Picked Swatch History (`pick_screen_color_and_store` + 1-click `#RRGGBB` copy)
 
 use std::cell::{Cell, RefCell};
@@ -16,11 +16,12 @@ use gtk4::prelude::*;
 use selandia_design::tr;
 use selandia_ipc::{DaemonRequest, UiLocale};
 use selandia_sys::{
-    AudioSnapshot, PickedColorSwatch, RecordCodec, RecordFps, RecordTarget, ScreenRecorderConfig,
-    ScreenRecorderController, ScreenshotTarget, SinkInfo, SinkInputInfo, SourceInfo, StateStore,
-    capture_region_screenshot, default_color_swatches_json_path, default_recordings_dir,
-    default_state_db_path, load_swatches_json, pulse_library_version, record_picked_color_swatch,
-    run_screen_ocr, trigger_niri_screenshot,
+    AudioSnapshot, CaptureError, PickedColorSwatch, RecordCodec, RecordFps, RecordTarget,
+    ScreenRecorderConfig, ScreenRecorderController, ScreenshotTarget, SinkInfo, SinkInputInfo,
+    SourceInfo, StateStore, capture_region_screenshot, default_color_swatches_json_path,
+    default_recordings_dir, default_state_db_path, is_selandia_capture_available,
+    load_swatches_json, pulse_library_version, record_picked_color_swatch, run_screen_ocr,
+    trigger_niri_screenshot,
 };
 
 use crate::domains::{
@@ -319,19 +320,37 @@ pub fn build_audio_capture_domain(
     // ========================================================================
     // Card 4: Capture, Hardware Screen Recorder, Offline OCR & 24-Color Swatches
     // ========================================================================
+    let native_capture_available =
+        initial.wallpaper_library.backends.selandia_capture || is_selandia_capture_available();
+    let cap_subtitle = if native_capture_available {
+        tr(
+            loc,
+            "使用原生 selandia-capture 进行区域截图、画笔标注与离线 OCR 识字，集成 gpu-screen-recorder 硬件录屏与 24 色取色历史。",
+            "Native selandia-capture for region screenshots, inline annotation, and offline OCR alongside VA-API screen recording and 24-color swatches.",
+        )
+    } else {
+        tr(
+            loc,
+            "调用合成器原生截图、gpu-screen-recorder 硬件录屏、离线 OCR 识字及 24 色取色历史。",
+            "Capture screenshots, record VA-API MP4 video, run offline OCR, and pick screen color swatches.",
+        )
+    };
     let (cap_card, cap_actions, cap_body) = build_section_card(
         tr(
             loc,
             "截图、硬件录屏、离线 OCR 与取色盘",
             "Screenshots, Screen Recorder, Offline OCR & Color Swatches",
         ),
-        Some(tr(
-            loc,
-            "调用合成器截图与 satty 标注、gpu-screen-recorder 硬件录屏、tesseract 屏幕识字及 24 色取色历史。",
-            "Capture screenshots with satty annotation, record VA-API MP4 video, run offline Tesseract OCR, and pick screen colors.",
-        )),
+        Some(cap_subtitle),
     );
     coord.register_card("capture-center", &scroller, &cap_card);
+
+    let (cap_eng_kind, cap_eng_txt, cap_eng_tip) =
+        format_capture_engine_badge(native_capture_available, loc);
+    let cap_engine_badge = gtk4::Label::new(None);
+    set_badge_state(&cap_engine_badge, cap_eng_kind, cap_eng_txt);
+    cap_engine_badge.set_tooltip_text(Some(cap_eng_tip));
+    cap_actions.append(&cap_engine_badge);
 
     let rec_installed = ScreenRecorderController::is_installed();
     let rec_badge = gtk4::Label::new(None);
@@ -351,7 +370,7 @@ pub fn build_audio_capture_domain(
     }
     cap_actions.append(&rec_badge);
 
-    // Subsection A: Screenshot + `satty`
+    // Subsection A: Screenshot + Native Annotation (`selandia-capture`)
     let shot_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     shot_box.add_css_class("nyx-subcard");
     let shot_lbl = gtk4::Label::new(Some(tr(loc, "快速截图：", "Screenshots:")));
@@ -372,31 +391,43 @@ pub fn build_audio_capture_domain(
     btn_shot_screen.add_css_class("nyx-pill-btn");
     set_pointer(&btn_shot_screen);
 
-    let satty_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    satty_spacer.set_hexpand(true);
-    let satty_lbl = gtk4::Label::new(Some(tr(loc, "截图后打开 satty 标注", "Annotate in satty")));
-    satty_lbl.add_css_class("nyx-caption");
-    let satty_switch = gtk4::Switch::builder()
+    let annotate_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    annotate_spacer.set_hexpand(true);
+    let annotate_lbl = gtk4::Label::new(Some(tr(
+        loc,
+        "截图后打开标注编辑器",
+        "Open Annotation Editor",
+    )));
+    annotate_lbl.add_css_class("nyx-caption");
+    let annotate_switch = gtk4::Switch::builder()
         .active(true)
         .valign(gtk4::Align::Center)
         .build();
-    satty_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        satty_lbl.upcast_ref(),
+    annotate_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        annotate_lbl.upcast_ref(),
     ])]);
-    satty_switch.set_tooltip_text(Some(tr(
-        loc,
-        "区域截图完成后自动在 satty 编辑器中打开标注",
-        "Open satty annotation editor automatically after region capture",
-    )));
-    set_pointer(&satty_switch);
+    annotate_switch.set_tooltip_text(Some(if native_capture_available {
+        tr(
+            loc,
+            "框选截图完成后在 selandia-capture 原生标注画布中编辑并复制",
+            "Open the native selandia-capture annotation canvas after region selection",
+        )
+    } else {
+        tr(
+            loc,
+            "区域截图完成后自动打开标注编辑器",
+            "Open annotation editor automatically after region capture",
+        )
+    }));
+    set_pointer(&annotate_switch);
 
     shot_box.append(&shot_lbl);
     shot_box.append(&btn_shot_region);
     shot_box.append(&btn_shot_win);
     shot_box.append(&btn_shot_screen);
-    shot_box.append(&satty_spacer);
-    shot_box.append(&satty_lbl);
-    shot_box.append(&satty_switch);
+    shot_box.append(&annotate_spacer);
+    shot_box.append(&annotate_lbl);
+    shot_box.append(&annotate_switch);
     cap_body.append(&shot_box);
 
     // Subsection B: Hardware Screen Recorder (`gpu-screen-recorder`)
@@ -579,37 +610,30 @@ pub fn build_audio_capture_domain(
     let ocr_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     ocr_pane.add_css_class("nyx-subcard");
     let ocr_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let ocr_title = gtk4::Label::new(Some(tr(
-        loc,
-        "离线屏幕识字 OCR (tesseract)",
-        "Offline Screen OCR (tesseract)",
-    )));
+    let ocr_title = gtk4::Label::new(Some(if native_capture_available {
+        tr(
+            loc,
+            "离线屏幕识字 OCR (selandia-capture)",
+            "Offline Screen OCR (selandia-capture)",
+        )
+    } else {
+        tr(
+            loc,
+            "离线屏幕识字 OCR (tesseract)",
+            "Offline Screen OCR (tesseract)",
+        )
+    }));
     ocr_title.add_css_class("nyx-nav-title");
     ocr_title.set_halign(gtk4::Align::Start);
     ocr_title.set_hexpand(true);
 
     let has_tesseract = !initial.tesseract_langs.is_empty();
     let has_chi_sim = initial.tesseract_langs.iter().any(|l| l == "chi_sim");
+    let ocr_ready = native_capture_available || has_tesseract;
+    let (ocr_badge_kind, ocr_badge_txt) =
+        format_ocr_engine_badge(native_capture_available, has_tesseract, has_chi_sim, loc);
     let ocr_lang_badge = gtk4::Label::new(None);
-    if !has_tesseract {
-        set_badge_state(
-            &ocr_lang_badge,
-            BadgeKind::Warn,
-            tr(loc, "未安装 tesseract", "tesseract missing"),
-        );
-    } else if has_chi_sim {
-        set_badge_state(
-            &ocr_lang_badge,
-            BadgeKind::Ok,
-            tr(loc, "中英双语包已就绪", "Chinese + English Ready"),
-        );
-    } else {
-        set_badge_state(
-            &ocr_lang_badge,
-            BadgeKind::Accent,
-            tr(loc, "英文识别包已就绪", "English Pack Ready"),
-        );
-    }
+    set_badge_state(&ocr_lang_badge, ocr_badge_kind, ocr_badge_txt);
 
     let copy_ocr_btn = gtk4::Button::with_label(tr(loc, "复制", "Copy"));
     copy_ocr_btn.add_css_class("nyx-pill-btn");
@@ -618,12 +642,12 @@ pub fn build_audio_capture_domain(
 
     let run_ocr_btn = gtk4::Button::with_label(tr(loc, "框选识字", "Capture OCR"));
     run_ocr_btn.add_css_class("nyx-action-primary");
-    if !has_tesseract {
+    if !ocr_ready {
         run_ocr_btn.set_sensitive(false);
         run_ocr_btn.set_tooltip_text(Some(tr(
             loc,
-            "未安装 tesseract 或语言包",
-            "tesseract or language packs not installed",
+            "未检测到 selandia-capture 或离线 OCR 语言包",
+            "selandia-capture or offline OCR language packs not detected",
         )));
     } else if runtime.read_only_mode {
         run_ocr_btn.set_sensitive(false);
@@ -753,18 +777,20 @@ pub fn build_audio_capture_domain(
     // Wire Screenshots, Recorder, OCR, and Color Picker
     {
         let rt = runtime.clone();
-        let satty_sw = satty_switch;
+        let annotate_sw = annotate_switch;
         let st_lbl = cap_status_lbl.clone();
         let dir_ref = Rc::clone(&last_capture_dir);
+        let coord_c = coord.clone();
         btn_shot_region.connect_clicked(move |_| {
             if rt.read_only_mode {
                 return;
             }
-            let use_satty = satty_sw.is_active();
+            let open_annotation = annotate_sw.is_active();
             let st_done = st_lbl.clone();
             let dir_done = Rc::clone(&dir_ref);
+            let coord_done = coord_c.clone();
             rt.spawn_on_main(
-                async move { capture_region_screenshot(None, use_satty).await },
+                async move { capture_region_screenshot(None, open_annotation).await },
                 move |res| match res {
                     Ok(out) => {
                         if let Some(parent) = out.saved_path.parent() {
@@ -772,7 +798,20 @@ pub fn build_audio_capture_domain(
                         }
                         st_done.set_text(&out.saved_path.display().to_string());
                     }
-                    Err(_) => st_done.set_text(tr(loc, "区域截图已取消。", "Region capture cancelled.")),
+                    Err(CaptureError::Cancelled) => {
+                        st_done.set_text(tr(loc, "区域截图已取消。", "Region capture cancelled."));
+                    }
+                    Err(err) => {
+                        let msg = match loc {
+                            UiLocale::ZhCn => {
+                                "区域截图未完成，请确认 selandia-capture 与 Wayland 合成器运行正常。"
+                                    .to_string()
+                            }
+                            UiLocale::EnUs => format!("Region capture failed: {err}"),
+                        };
+                        st_done.set_text(&msg);
+                        coord_done.toast(&msg);
+                    }
                 },
             );
         });
@@ -1929,6 +1968,71 @@ fn apply_mute_and_overamp_visuals(
     }
 }
 
+fn format_capture_engine_badge(
+    native_available: bool,
+    locale: UiLocale,
+) -> (BadgeKind, &'static str, &'static str) {
+    if native_available {
+        (
+            BadgeKind::Ok,
+            tr(locale, "selandia-capture 就绪", "selandia-capture Ready"),
+            tr(
+                locale,
+                "原生 selandia-capture 引擎负责区域截图、即时标注与离线 OCR 识字。",
+                "Native selandia-capture engine powers region screenshots, inline annotation, and offline OCR.",
+            ),
+        )
+    } else {
+        (
+            BadgeKind::Neutral,
+            tr(locale, "合成器截图模式", "Compositor Capture Mode"),
+            tr(
+                locale,
+                "当前使用 Niri 合成器原生截图与系统兼容后端。",
+                "Using native Niri compositor screenshots and system fallback tools.",
+            ),
+        )
+    }
+}
+
+fn format_ocr_engine_badge(
+    native_capture: bool,
+    has_tesseract: bool,
+    has_chi_sim: bool,
+    locale: UiLocale,
+) -> (BadgeKind, &'static str) {
+    match (native_capture, has_tesseract, has_chi_sim) {
+        (true, _, true) => (
+            BadgeKind::Ok,
+            tr(locale, "原生中英双语就绪", "Native ZH+EN Ready"),
+        ),
+        (true, true, false) => (
+            BadgeKind::Ok,
+            tr(locale, "原生英文识字就绪", "Native EN Ready"),
+        ),
+        (true, false, false) => (
+            BadgeKind::Ok,
+            tr(
+                locale,
+                "selandia-capture OCR 就绪",
+                "selandia-capture OCR Ready",
+            ),
+        ),
+        (false, _, true) => (
+            BadgeKind::Ok,
+            tr(locale, "中英双语包已就绪", "Chinese + English Ready"),
+        ),
+        (false, true, false) => (
+            BadgeKind::Accent,
+            tr(locale, "英文识别包已就绪", "English Pack Ready"),
+        ),
+        (false, false, false) => (
+            BadgeKind::Warn,
+            tr(locale, "未安装 OCR 语言包", "OCR Language Pack Missing"),
+        ),
+    }
+}
+
 fn clamp_volume_percent(raw: f64) -> u16 {
     if !raw.is_finite() {
         return 0;
@@ -1987,5 +2091,35 @@ mod tests {
         assert!(mic_untracked.muted);
         assert!(!mic_untracked.overamp);
         assert!((mic_untracked.scale_opacity() - 0.45).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn selandia_capture_and_ocr_badges_obey_single_language_copy_without_legacy_warnings() {
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let d_loc = match loc {
+                UiLocale::ZhCn => selandia_design::UiLocale::ZhCn,
+                UiLocale::EnUs => selandia_design::UiLocale::EnUs,
+            };
+            for avail in [true, false] {
+                let (kind, text, tip) = format_capture_engine_badge(avail, loc);
+                assert_eq!(kind, if avail { BadgeKind::Ok } else { BadgeKind::Neutral });
+                assert_eq!(selandia_design::validate_single_language_copy(d_loc, text), Ok(()));
+                assert_eq!(selandia_design::validate_single_language_copy(d_loc, tip), Ok(()));
+                for removed in ["grim", "slurp", "satty"] {
+                    assert!(!text.contains(removed) && !tip.contains(removed));
+                }
+            }
+            for (native, tess, chi) in [
+                (true, true, true),
+                (true, true, false),
+                (true, false, false),
+                (false, true, true),
+                (false, true, false),
+                (false, false, false),
+            ] {
+                let (_kind, txt) = format_ocr_engine_badge(native, tess, chi, loc);
+                assert_eq!(selandia_design::validate_single_language_copy(d_loc, txt), Ok(()));
+            }
+        }
     }
 }

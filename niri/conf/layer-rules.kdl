@@ -7,8 +7,19 @@ layer-rule {
     block-out-from "screencast"
 }
 
-// Embed native GPU crossfade wallpaper layer & video/scene renderers inside Niri Overview backdrop
+// Native frozen-frame screenshot, magnetic snap & annotation overlay (`selandia-capture`):
+// keep pixel-exact unblurred rendering without corner clipping, shadow, or screencast block-out interference.
 layer-rule {
-    match namespace="^(selandia-wallpaper|selandia-wallpaper-crossfade|mpvpaper|linux-wallpaperengine|wallpaperengine)$"
+    match namespace="^selandia-capture$"
+    geometry-corner-radius 0
+    shadow { off; }
+    background-effect {
+        blur false
+    }
+}
+
+// Embed native wallpaper daemon (`selandia-wallpaperd`) & GTK4 crossfade layers inside Niri Overview backdrop
+layer-rule {
+    match namespace="^(selandia-wallpaper|selandia-wallpaper-crossfade)$"
     place-within-backdrop true
 }
