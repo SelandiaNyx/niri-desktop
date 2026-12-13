@@ -6,11 +6,11 @@ layout {
         width 2
         active-gradient from="#39c5bb" to="#ff4d97" angle=135
         inactive-color "#edf8f847"
-        urgent-color "#ff6b8b"
+        urgent-color "#ff8098"
     }
     tab-indicator {
         corner-radius 2
-        active-gradient from="#39c5bb" to="#59cec6" angle=90
+        active-gradient from="#39c5bb" to="#66cfc6" angle=90
         inactive-color "#edf8f82e"
     }
     insert-hint {
@@ -21,7 +21,7 @@ overview { backdrop-color "#070b0e"; }
 recent-windows {
     highlight {
         active-color "#39c5bbd1"
-        urgent-color "#ff6b8bd1"
+        urgent-color "#ff8098d1"
     }
 }
 window-rule {

@@ -835,6 +835,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
 
 [[package]]
+name = "selandia-capture"
+version = "0.1.0"
+dependencies = [
+ "cairo-rs",
+ "gdk4",
+ "gio",
+ "glib",
+ "gtk4",
+ "gtk4-layer-shell",
+ "libc",
+ "pango",
+ "selandia-design",
+ "selandia-wayland",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "selandia-ctl"
 version = "0.1.0"
 dependencies = [
@@ -858,6 +878,30 @@ dependencies = [
  "gtk4",
  "serde",
  "thiserror",
+]
+
+[[package]]
+name = "selandia-greeter"
+version = "0.1.0"
+dependencies = [
+ "cairo-rs",
+ "gdk4",
+ "glib",
+ "gtk4",
+ "libc",
+ "pango",
+ "selandia-design",
+ "selandia-ipc",
+ "selandia-lock",
+ "selandia-sys",
+ "selandia-wayland",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]
@@ -894,6 +938,17 @@ dependencies = [
  "tracing",
  "wayland-client",
  "wayland-protocols",
+]
+
+[[package]]
+name = "selandia-rgb"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "selandia-design",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -935,6 +990,7 @@ dependencies = [
  "pango",
  "selandia-design",
  "selandia-ipc",
+ "selandia-rgb",
  "selandia-sys",
  "serde",
  "serde_json",
@@ -951,12 +1007,29 @@ dependencies = [
  "libc",
  "rusqlite",
  "selandia-ipc",
+ "selandia-wallpaperd",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
  "tracing",
  "zbus",
+]
+
+[[package]]
+name = "selandia-wallpaperd"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "selandia-wayland",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]

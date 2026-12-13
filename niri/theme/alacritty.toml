@@ -3,7 +3,7 @@
 live_config_reload = true
 
 [window]
-opacity = 0.95
+opacity = 1.00
 padding = { x = 12, y = 6 }
 dynamic_padding = true
 
@@ -43,12 +43,12 @@ cursor = "#ff4d97"
 text = "#000000"
 
 [colors.selection]
-background = "#1c4244"
+background = "#203d41"
 text = "#edf8f8"
 
 [colors.search.matches]
 foreground = "#edf8f8"
-background = "#48283d"
+background = "#442c3a"
 
 [colors.search.focused_match]
 foreground = "#051316"
@@ -60,32 +60,32 @@ background = "#39c5bb"
 
 [colors.hints.end]
 foreground = "#edf8f8"
-background = "#2a363e"
+background = "#27343d"
 
 [colors.line_indicator]
-foreground = "#bed8db"
+foreground = "#bdd7db"
 background = "#1c2932"
 
 [colors.footer_bar]
-foreground = "#bed8db"
+foreground = "#bdd7db"
 background = "#1c2932"
 
 [colors.normal]
 black = "#1c2932"
-red = "#ff6e8d"
+red = "#ff8098"
 green = "#4adeb2"
 yellow = "#ffd166"
-blue = "#61b9ee"
-magenta = "#f076db"
+blue = "#63baee"
+magenta = "#f17adb"
 cyan = "#46d8d0"
 white = "#edf8f8"
 
 [colors.bright]
 black = "#a4c6cb"
-red = "#ff88a2"
-green = "#6be4c0"
-yellow = "#ffd982"
-blue = "#7dc6f1"
-magenta = "#f38fe1"
-cyan = "#67dfd8"
+red = "#ff98aa"
+green = "#77e5c0"
+yellow = "#ffda86"
+blue = "#82c7f2"
+magenta = "#f694e2"
+cyan = "#75e0d8"
 white = "#ffffff"
