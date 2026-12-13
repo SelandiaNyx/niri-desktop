@@ -10,6 +10,7 @@ input {
         dwt
         natural-scroll
         scroll-method "two-finger"
+        tap-button-map "left-right-middle"
     }
     mouse { accel-profile "flat"; }
     // focus-follows-mouse 统一交由 conf/desktop-settings.kdl 托管，以便控制中心真实开关（Niri 26.04 无法从后续 include 取消基础文件中的 focus-follows-mouse）。
@@ -21,6 +22,7 @@ cursor {
     xcursor-size 24
     // 注意：部分 Wine 原生 Wayland 游戏在启用 hide-when-typing 时可能出现视角跳变，可在控制中心桌面设置关闭。
     hide-when-typing
+    hide-after-inactive-ms 3000
 }
 
 gestures {

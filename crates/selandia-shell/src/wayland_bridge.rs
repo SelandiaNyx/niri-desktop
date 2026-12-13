@@ -140,6 +140,12 @@ impl WaylandBlurManager {
     /// Discover `ext_background_effect_manager_v1` on the default `gdk4::Display` if running on Wayland.
     /// Gracefully returns `None` if headless, X11/Broadway, or if the compositor lacks the protocol.
     pub fn try_from_default_display() -> Option<Self> {
+        let gdk_owns_surface_effect =
+            (gtk4::major_version(), gtk4::minor_version()) >= (4, 22);
+        if gdk_owns_surface_effect {
+            return None;
+        }
+
         let display = gdk4::Display::default()?;
         let disp_ptr: *mut gdk4::ffi::GdkDisplay = display.to_glib_none().0;
         if disp_ptr.is_null() {

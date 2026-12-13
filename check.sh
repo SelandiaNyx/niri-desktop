@@ -125,21 +125,286 @@ run_config_checks() {
         fi
     fi
 
-    # Dry-run render guard & GPU selector probes
+    # Verify required Niri KDL includes exist and zero duplicate keybind chords exist across binds/*.kdl
+    if command -v awk >/dev/null 2>&1; then
+        local visited_includes="|"
+        local include_stack=("${root}/niri/config.kdl" "${root}/niri/preview.kdl")
+        local include_err=0
+        local cur_kdl cur_dir is_opt rel_inc cand_inc resolved_inc
+        while (( ${#include_stack[@]} > 0 )); do
+            cur_kdl="${include_stack[0]}"
+            include_stack=("${include_stack[@]:1}")
+            [[ "${visited_includes}" == *"|${cur_kdl}|"* ]] && continue
+            visited_includes+="${cur_kdl}|"
+            cur_dir="$(dirname -- "${cur_kdl}")"
+            while IFS=$'\t' read -r is_opt rel_inc; do
+                [[ -n "${rel_inc}" ]] || continue
+                if [[ "${rel_inc}" == /* ]]; then
+                    resolved_inc="${rel_inc}"
+                else
+                    cand_inc="${cur_dir}/${rel_inc}"
+                    if [[ -e "${cand_inc}" ]]; then
+                        resolved_inc="${cand_inc}"
+                    else
+                        resolved_inc="${root}/niri/${rel_inc}"
+                    fi
+                fi
+                if [[ -f "${resolved_inc}" ]]; then
+                    include_stack+=("${resolved_inc}")
+                elif [[ "${is_opt}" == "0" ]]; then
+                    step_fail "Missing required Niri include '${rel_inc}' referenced by ${cur_kdl#"${root}/"}"
+                    include_err=1
+                fi
+            done < <(LC_ALL=C awk '
+                {
+                    line = $0
+                    sub(/\/\/.*/, "", line)
+                    if (match(line, /^[[:space:]]*include[[:space:]]+/)) {
+                        rest = substr(line, RLENGTH + 1)
+                        opt = (rest ~ /optional=true/) ? "1" : "0"
+                        if (match(rest, /"[^"]+"/)) {
+                            p = substr(rest, RSTART + 1, RLENGTH - 2)
+                            printf "%s\t%s\n", opt, p
+                        }
+                    }
+                }
+            ' "${cur_kdl}")
+        done
+        if (( include_err == 0 )); then
+            step_ok "All required Niri KDL include paths exist"
+        fi
+
+        local dup_report=""
+        local bind_files=("${root}"/niri/conf/binds/*.kdl)
+        if (( ${#bind_files[@]} > 0 )) && [[ -f "${bind_files[0]}" ]]; then
+            dup_report="$(LC_ALL=C awk '
+                function norm_chord(raw,    n, parts, i, j, tmp, key, out) {
+                    n = split(raw, parts, "+")
+                    if (n <= 1) return raw
+                    key = parts[n]
+                    for (i = 1; i < n; i++) {
+                        for (j = i + 1; j < n; j++) {
+                            if (parts[i] > parts[j]) {
+                                tmp = parts[i]; parts[i] = parts[j]; parts[j] = tmp
+                            }
+                        }
+                    }
+                    out = parts[1]
+                    for (i = 2; i < n; i++) out = out "+" parts[i]
+                    return out "+" key
+                }
+                BEGIN {
+                    depth = 0; in_binds = 0; binds_depth = 0; recent_depth = 0; count = 0; dups = 0
+                }
+                FNR == 1 {
+                    depth = 0; in_binds = 0; binds_depth = 0; recent_depth = 0
+                }
+                {
+                    s = $0
+                    n = length(s)
+                    clean = ""
+                    in_dq = 0
+                    in_raw = 0
+                    i = 1
+                    while (i <= n) {
+                        c = substr(s, i, 1)
+                        c2 = (i < n) ? substr(s, i, 2) : ""
+                        if (in_raw) {
+                            if (c2 == "\"#") { in_raw = 0; i += 2; continue }
+                            i++; continue
+                        }
+                        if (in_dq) {
+                            if (c == "\\") { i += 2; continue }
+                            if (c == "\"") { in_dq = 0 }
+                            i++; continue
+                        }
+                        if (c2 == "//") break
+                        if (c2 == "#\"") { in_raw = 1; i += 2; continue }
+                        if (c == "\"") { in_dq = 1; i++; continue }
+                        clean = clean c
+                        i++
+                    }
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", clean)
+                    if (clean == "") next
+
+                    if (recent_depth == 0 && clean ~ /^recent-windows[[:space:]]*\{/) {
+                        recent_depth = depth + 1
+                    } else if (recent_depth == 0 && !in_binds && clean ~ /^binds[[:space:]]*\{/) {
+                        in_binds = 1
+                        binds_depth = depth + 1
+                    } else if (in_binds && depth == binds_depth && clean ~ /\{/) {
+                        split(clean, tok, /[[:space:]]+/)
+                        chord = tok[1]
+                        if (chord != "" && chord != "{" && chord != "}") {
+                            nchord = norm_chord(chord)
+                            count++
+                            loc = FILENAME ":" FNR " (" chord ")"
+                            if (nchord in seen) {
+                                dups++
+                                printf "DUPLICATE\t%s\t%s\t%s\n", nchord, seen[nchord], loc
+                            } else {
+                                seen[nchord] = loc
+                            }
+                        }
+                    }
+
+                    opens = gsub(/\{/, "{", clean)
+                    closes = gsub(/\}/, "}", clean)
+                    depth += opens - closes
+                    if (in_binds && depth < binds_depth) { in_binds = 0; binds_depth = 0 }
+                    if (recent_depth > 0 && depth < recent_depth) { recent_depth = 0 }
+                }
+                END {
+                    printf "TOTAL\t%d\t%d\n", count, dups
+                }
+            ' "${bind_files[@]}")"
+            local total_chords=0 dup_chords=0
+            while IFS=$'\t' read -r tag c1 c2 c3; do
+                if [[ "${tag}" == "DUPLICATE" ]]; then
+                    step_fail "Duplicate Niri keybind '${c1}': ${c2} vs ${c3}"
+                elif [[ "${tag}" == "TOTAL" ]]; then
+                    total_chords="${c1:-0}"
+                    dup_chords="${c2:-0}"
+                fi
+            done <<< "${dup_report}"
+            if (( dup_chords == 0 )); then
+                step_ok "Zero duplicate top-level keybind chords across niri/conf/binds/*.kdl (${total_chords} binds)"
+            fi
+        fi
+    fi
+
+    # Non-destructive script self-test matrix (dry-run & hardware selector probes)
     if timeout --kill-after=2s 5s "${root}/tools/niri-render-guard.sh" --dry-run --config "${root}/niri/conf/local.kdl" >/dev/null; then
         step_ok "tools/niri-render-guard.sh --dry-run"
     else
         step_fail "tools/niri-render-guard.sh --dry-run"
     fi
-    if timeout --kill-after=2s 5s "${root}/niri/scripts/gpu-run" --env dgpu >/dev/null; then
-        step_ok "niri/scripts/gpu-run --env dgpu"
+
+    local gpu_out=""
+    if gpu_out="$(timeout --kill-after=2s 5s "${root}/niri/scripts/gpu-run" --env dgpu)" && [[ "${gpu_out}" == DRI_PRIME=pci-* ]]; then
+        step_ok "niri/scripts/gpu-run --env dgpu (${gpu_out})"
     else
         step_fail "niri/scripts/gpu-run --env dgpu"
+    fi
+    if gpu_out="$(timeout --kill-after=2s 5s "${root}/niri/scripts/gpu-run" --env igpu)" && [[ "${gpu_out}" == DRI_PRIME=pci-* ]]; then
+        step_ok "niri/scripts/gpu-run --env igpu (${gpu_out})"
+    else
+        step_fail "niri/scripts/gpu-run --env igpu"
+    fi
+    if gpu_out="$(timeout --kill-after=2s 5s "${root}/niri/scripts/gpu-run" --env pci-0000:03:00.0-render)" && [[ "${gpu_out}" == "DRI_PRIME=pci-0000_03_00_0" ]]; then
+        step_ok "niri/scripts/gpu-run --env pci-0000:03:00.0-render (${gpu_out})"
+    else
+        step_fail "niri/scripts/gpu-run --env pci-0000:03:00.0-render"
+    fi
+
+    if timeout --kill-after=2s 10s "${root}/tools/system_optimize.sh" --dry-run >/dev/null; then
+        step_ok "tools/system_optimize.sh --dry-run"
+    else
+        step_fail "tools/system_optimize.sh --dry-run"
+    fi
+    if timeout --kill-after=2s 10s "${root}/tools/system_optimize.sh" --porcelain-cleanup >/dev/null; then
+        step_ok "tools/system_optimize.sh --porcelain-cleanup"
+    else
+        step_fail "tools/system_optimize.sh --porcelain-cleanup"
+    fi
+
+    local ctl_action ctl_out=""
+    for ctl_action in install update repair uninstall print-sudo-cleanup; do
+        if ctl_out="$(timeout --kill-after=2s 15s "${root}/control.sh" --dry-run "${ctl_action}" 2>&1)"; then
+            step_ok "control.sh --dry-run ${ctl_action}"
+        else
+            step_fail "control.sh --dry-run ${ctl_action}: ${ctl_out}"
+        fi
+    done
+
+    if command -v systemd-analyze >/dev/null 2>&1; then
+        local unit_tmp=""
+        if ! unit_tmp="$(mktemp -d 2>/dev/null)"; then
+            step_fail "mktemp -d failed for systemd-analyze verification"
+        else
+            local verify_rc=0 verify_out="" tpl_shell tpl_guard quoted_shell quoted_guard
+            mkdir -p -- "${unit_tmp}/systemd/user/niri.service.d"
+            printf '[Unit]\nDescription=Niri stub\n[Service]\nExecStart=/usr/bin/true\n' > "${unit_tmp}/systemd/user/niri.service"
+            cp -- "${root}/systemd/selandia-niri.target" "${unit_tmp}/systemd/user/selandia-niri.target"
+            tpl_shell="$(<"${root}/systemd/selandia-shell.service.in")"
+            quoted_shell='"/usr/bin/true"'
+            printf '%s\n' "${tpl_shell//@BIN_DIR@\/selandia-shell/${quoted_shell}}" > "${unit_tmp}/systemd/user/selandia-shell.service"
+            tpl_guard="$(<"${root}/systemd/niri.service.d/10-gpu-render-guard.conf.in")"
+            quoted_guard="${root}/tools/niri-render-guard.sh"
+            quoted_guard="${quoted_guard//\\/\\\\}"
+            quoted_guard="${quoted_guard//\"/\\\"}"
+            quoted_guard="${quoted_guard//%/%%}"
+            quoted_guard="${quoted_guard//\$/\$\$}"
+            quoted_guard="\"${quoted_guard}\""
+            printf '%s\n' "${tpl_guard//@RENDERGUARD@/${quoted_guard}}" > "${unit_tmp}/systemd/user/niri.service.d/10-gpu-render-guard.conf"
+
+            verify_out="$(XDG_CONFIG_HOME="${unit_tmp}" timeout --kill-after=2s 10s systemd-analyze --user verify \
+                "${unit_tmp}/systemd/user/niri.service" \
+                "${unit_tmp}/systemd/user/selandia-shell.service" \
+                "${unit_tmp}/systemd/user/selandia-niri.target" 2>&1)" || verify_rc=$?
+
+            rm -f -- \
+                "${unit_tmp}/systemd/user/niri.service" \
+                "${unit_tmp}/systemd/user/selandia-niri.target" \
+                "${unit_tmp}/systemd/user/selandia-shell.service" \
+                "${unit_tmp}/systemd/user/niri.service.d/10-gpu-render-guard.conf"
+            rmdir -- \
+                "${unit_tmp}/systemd/user/niri.service.d" \
+                "${unit_tmp}/systemd/user" \
+                "${unit_tmp}/systemd" \
+                "${unit_tmp}" 2>/dev/null || true
+
+            if (( verify_rc == 0 )) && ! grep -qE 'special characters|Unknown key|bad unit|Refusing|ignoring' <<< "${verify_out}"; then
+                step_ok "systemd-analyze --user verify passed on rendered systemd units & drop-in"
+            else
+                step_fail "systemd-analyze --user verify failed: ${verify_out}"
+            fi
+        fi
+    else
+        printf '  [INFO] Optional systemd-analyze binary not installed; skipped rendered unit verification.\n'
+    fi
+
+    local status_rc=0
+    timeout --kill-after=2s 15s "${root}/control.sh" --dry-run status >/dev/null || status_rc=$?
+    if (( status_rc <= 1 )); then
+        step_ok "control.sh --dry-run status (exit=${status_rc})"
+    else
+        step_fail "control.sh --dry-run status (exit=${status_rc})"
+    fi
+}
+
+resolve_workspace_bin() {
+    local name="$1"
+    local cand
+    for cand in "${root}/target/release/${name}" "${root}/target/debug/${name}" "${XDG_BIN_HOME:-$HOME/.local/bin}/${name}"; do
+        if [[ -x "${cand}" ]]; then
+            printf '%s' "${cand}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+run_component_self_test() {
+    local pkg="$1"
+    local bin_path=""
+    if bin_path="$(resolve_workspace_bin "${pkg}")"; then
+        if timeout --kill-after=2s 30s "${bin_path}" --self-test; then
+            step_ok "${pkg} --self-test (${bin_path#"${root}/"})"
+        else
+            step_fail "${pkg} --self-test (${bin_path#"${root}/"})"
+        fi
+    else
+        if ( cd -- "${root}" && timeout --kill-after=2s 60s env RUSTFLAGS="-D warnings" cargo run --quiet -p "${pkg}" --offline -- --self-test ); then
+            step_ok "${pkg} --self-test (via cargo run)"
+        else
+            step_fail "${pkg} --self-test"
+        fi
     fi
 }
 
 run_rust_tests() {
-    printf '\n==> 2. Rust Workspace Clippy (-D warnings), Unit Tests & Locker Self-Test\n'
+    printf '\n==> 2. Rust Workspace Clippy (-D warnings), Unit Tests & Component Self-Tests\n'
     if ! command -v cargo >/dev/null 2>&1; then
         step_fail "Missing cargo in PATH"
         return 1
@@ -157,27 +422,13 @@ run_rust_tests() {
         step_fail "cargo test --workspace --offline"
     fi
 
-    local lock_bin=""
-    local cand
-    for cand in "${root}/target/release/selandia-lock" "${root}/target/debug/selandia-lock" "${XDG_BIN_HOME:-$HOME/.local/bin}/selandia-lock"; do
-        if [[ -x "${cand}" ]]; then
-            lock_bin="${cand}"
-            break
-        fi
-    done
+    run_component_self_test "selandia-lock"
+    run_component_self_test "selandia-shell"
 
-    if [[ -n "${lock_bin}" ]]; then
-        if timeout --kill-after=2s 15s "${lock_bin}" --self-test; then
-            step_ok "selandia-lock --self-test (${lock_bin#"${root}/"})"
-        else
-            step_fail "selandia-lock --self-test"
-        fi
+    if [[ -n "${WAYLAND_DISPLAY:-}" || -n "${DISPLAY:-}" ]]; then
+        run_component_self_test "selandia-studio"
     else
-        if ( cd -- "${root}" && timeout --kill-after=2s 60s env RUSTFLAGS="-D warnings" cargo run --quiet -p selandia-lock --offline -- --self-test ); then
-            step_ok "selandia-lock --self-test (via cargo run)"
-        else
-            step_fail "selandia-lock --self-test"
-        fi
+        printf '  [SKIP] selandia-studio --self-test (requires active WAYLAND_DISPLAY or DISPLAY)\n'
     fi
 }
 
@@ -187,20 +438,30 @@ run_runtime_and_session_checks() {
         niri
         xwayland-satellite
         alacritty
+        curl
         rustc
         cargo
         wl-copy
         wl-paste
         notify-send
+        grim
+        slurp
+        tesseract
         ddcutil
         wpctl
+        pw-metadata
         pactl
         nmcli
         pkexec
         fcitx5
+        fcitx5-configtool
         flock
+        lsblk
         xdg-open
+        xdg-mime
         systemd-inhibit
+        systemd-run
+        dbus-update-activation-environment
         qt6ct
     )
     local cmd
@@ -217,12 +478,13 @@ run_runtime_and_session_checks() {
             gtk4
             gtk4-layer-shell
             libadwaita
-            xdg-desktop-portal-wlr
             xdg-desktop-portal-gtk
+            xdg-desktop-portal-wlr
             polkit
             gnome-keyring
             fcitx5-gtk
             fcitx5-qt
+            tesseract-data-eng
         )
         local pkg
         for pkg in "${pkgs[@]}"; do
@@ -232,6 +494,13 @@ run_runtime_and_session_checks() {
                 step_fail "required Arch package missing: ${pkg}"
             fi
         done
+        if timeout --kill-after=2s 5s pacman -Q -- xdg-desktop-portal-gnome >/dev/null 2>&1; then
+            step_ok "package installed: xdg-desktop-portal-gnome"
+        elif timeout --kill-after=2s 5s pacman -Q -- xdg-desktop-portal-wlr >/dev/null 2>&1; then
+            printf '  [INFO] Optional/recommended xdg-desktop-portal-gnome not installed (using wlr portal fallback; needed for per-window & dynamic screencast).\n'
+        else
+            step_fail "missing screencast portal backend (xdg-desktop-portal-gnome or xdg-desktop-portal-wlr)"
+        fi
     fi
 
     printf '\n==> 4. Live Niri Session Check\n'

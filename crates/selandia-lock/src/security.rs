@@ -69,33 +69,49 @@ pub fn candidate_pam_services() -> Vec<&'static str> {
 }
 
 /// Resolve the current POSIX username via `getuid()` + reentrant `getpwuid_r`
-/// (never trusting mutable `$USER` / `$LOGNAME` environment variables).
+/// (retrying with doubled buffer capacity on `ERANGE`, never trusting `$USER` / `$LOGNAME`).
 pub fn current_unix_username() -> Option<String> {
     // SAFETY: `getuid()` is thread-safe and infallible.
     let uid = unsafe { libc::getuid() };
+    resolve_unix_username_with_initial_cap(uid, 4096)
+}
+
+fn resolve_unix_username_with_initial_cap(uid: libc::uid_t, initial_cap: usize) -> Option<String> {
     let mut pwd = unsafe { std::mem::zeroed::<libc::passwd>() };
     let mut result: *mut libc::passwd = ptr::null_mut();
-    let mut buf = vec![0_u8; 4096];
+    let mut cap = initial_cap.max(1);
+    const MAX_CAP: usize = 1024 * 1024;
 
-    // SAFETY: `pwd`, `buf`, and `result` are valid stack/heap allocations for `getpwuid_r`.
-    let rc = unsafe {
-        libc::getpwuid_r(
-            uid,
-            &raw mut pwd,
-            buf.as_mut_ptr().cast::<libc::c_char>(),
-            buf.len(),
-            &raw mut result,
-        )
-    };
-    if rc != 0 || result.is_null() || pwd.pw_name.is_null() {
-        return None;
+    loop {
+        let mut buf = vec![0_u8; cap];
+        // SAFETY: `pwd`, `buf`, and `result` are valid stack/heap allocations for `getpwuid_r`.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &raw mut pwd,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &raw mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            let next = cap.checked_mul(2)?;
+            if next > MAX_CAP {
+                return None;
+            }
+            cap = next;
+            continue;
+        }
+        if rc != 0 || result.is_null() || pwd.pw_name.is_null() {
+            return None;
+        }
+        // SAFETY: `pwd.pw_name` points to a NUL-terminated C string inside `buf`.
+        return Some(
+            unsafe { CStr::from_ptr(pwd.pw_name) }
+                .to_string_lossy()
+                .into_owned(),
+        );
     }
-    // SAFETY: `pwd.pw_name` points to a NUL-terminated C string inside `buf`.
-    Some(
-        unsafe { CStr::from_ptr(pwd.pw_name) }
-            .to_string_lossy()
-            .into_owned(),
-    )
 }
 
 /// Overwrite `buf` with zeros using volatile byte writes + compiler fence so dead-store
@@ -243,6 +259,11 @@ impl SecretPasswordBuffer {
         self.clear();
         out
     }
+
+    #[cfg(test)]
+    pub(crate) fn raw_storage_bytes(&self) -> &[u8] {
+        &self.storage[..]
+    }
 }
 
 impl Drop for SecretPasswordBuffer {
@@ -289,5 +310,14 @@ mod tests {
     fn prctl_dumpable_hardening_succeeds_without_root() {
         harden_locker_process().expect("PR_SET_DUMPABLE=0 must succeed unprivileged");
         assert!(!is_process_dumpable());
+    }
+
+    #[test]
+    fn getpwuid_r_retries_cleanly_on_erange() {
+        let uid = unsafe { libc::getuid() };
+        let expected = current_unix_username();
+        let retried = resolve_unix_username_with_initial_cap(uid, 2);
+        assert_eq!(retried, expected);
+        assert!(retried.is_some());
     }
 }

@@ -164,12 +164,25 @@ pub fn build_studio_window(
     };
     window.add_css_class("nyx-studio-window");
     window.add_css_class(archetype_css_class(init_cfg.resolved.corner_profile));
+    {
+        let prov_destroy = css_provider.clone();
+        window.connect_destroy(move |_| {
+            if let Some(display) = gdk4::Display::default() {
+                gtk4::style_context_remove_provider_for_display(&display, &prov_destroy);
+            }
+        });
+    }
 
     let overlay_host = gtk4::Overlay::new();
     overlay_host.set_hexpand(true);
     overlay_host.set_vexpand(true);
 
-    let coord = DomainCoordinator::new(overlay_host.clone(), initial_tab);
+    let toast_overlay = libadwaita::ToastOverlay::new();
+    toast_overlay.set_hexpand(true);
+    toast_overlay.set_vexpand(true);
+    toast_overlay.set_child(Some(&overlay_host));
+
+    let coord = DomainCoordinator::new(toast_overlay.clone(), overlay_host.clone(), initial_tab);
     let data_state: Rc<RefCell<StudioInitialData>> = Rc::new(RefCell::new(initial.clone()));
 
     // Top HeaderBar inside AdwToolbarView
@@ -197,14 +210,61 @@ pub fn build_studio_window(
     niri_badge.add_css_class("nyx-tabular");
     header_bar.pack_start(&niri_badge);
 
-    let hdr_jump_btn = gtk4::Button::with_label(tr(
-        init_loc,
-        "全局搜索 Ctrl+K",
-        "Quick Jump Ctrl+K",
-    ));
-    hdr_jump_btn.add_css_class("nyx-pill-btn");
-    set_pointer(&hdr_jump_btn);
-    header_bar.pack_end(&hdr_jump_btn);
+    let hdr_mode_label = |mode: selandia_design::ColorMode, loc: UiLocale| -> &'static str {
+        if mode.is_dark() {
+            tr(loc, "浅色", "Light")
+        } else {
+            tr(loc, "深色", "Dark")
+        }
+    };
+    let hdr_mode_tip = |mode: selandia_design::ColorMode, loc: UiLocale| -> &'static str {
+        if mode.is_dark() {
+            tr(loc, "切换为浅色模式", "Switch to Light mode")
+        } else {
+            tr(loc, "切换为深色模式", "Switch to Dark mode")
+        }
+    };
+    let hdr_mode_icon_name = |mode: selandia_design::ColorMode| -> &'static str {
+        if mode.is_dark() {
+            "weather-clear-symbolic"
+        } else {
+            "weather-clear-night-symbolic"
+        }
+    };
+    let init_mode = runtime.theme_state.borrow().mode;
+    let hdr_quick_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let hdr_mode_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+    let hdr_mode_icon = safe_icon(Some(hdr_mode_icon_name(init_mode)), "weather-clear-symbolic");
+    hdr_mode_icon.set_pixel_size(16);
+    let hdr_mode_lbl = gtk4::Label::new(Some(hdr_mode_label(init_mode, init_loc)));
+    hdr_mode_box.append(&hdr_mode_icon);
+    hdr_mode_box.append(&hdr_mode_lbl);
+    let hdr_mode_btn = gtk4::Button::builder().child(&hdr_mode_box).build();
+    hdr_mode_btn.add_css_class("nyx-pill-btn");
+    let mode_tip = hdr_mode_tip(init_mode, init_loc);
+    hdr_mode_btn.set_tooltip_text(Some(mode_tip));
+    hdr_mode_btn.update_property(&[gtk4::accessible::Property::Label(mode_tip)]);
+    set_pointer(&hdr_mode_btn);
+
+    let hdr_loc_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+    let hdr_loc_icon = safe_icon(
+        Some("preferences-desktop-locale-symbolic"),
+        "preferences-system-symbolic",
+    );
+    hdr_loc_icon.set_pixel_size(16);
+    let hdr_loc_lbl = gtk4::Label::new(Some(tr(init_loc, "英文", "Chinese")));
+    hdr_loc_box.append(&hdr_loc_icon);
+    hdr_loc_box.append(&hdr_loc_lbl);
+    let hdr_loc_btn = gtk4::Button::builder().child(&hdr_loc_box).build();
+    hdr_loc_btn.add_css_class("nyx-pill-btn");
+    let loc_tip = tr(init_loc, "切换界面语言", "Switch interface language");
+    hdr_loc_btn.set_tooltip_text(Some(loc_tip));
+    hdr_loc_btn.update_property(&[gtk4::accessible::Property::Label(loc_tip)]);
+    set_pointer(&hdr_loc_btn);
+
+    hdr_quick_box.append(&hdr_mode_btn);
+    hdr_quick_box.append(&hdr_loc_btn);
+    header_bar.pack_end(&hdr_quick_box);
 
     toolbar_view.add_top_bar(&header_bar);
 
@@ -323,7 +383,7 @@ pub fn build_studio_window(
     split_box.append(&stack);
     toolbar_view.set_content(Some(&split_box));
     overlay_host.set_child(Some(&toolbar_view));
-    window.set_content(Some(&overlay_host));
+    window.set_content(Some(&toast_overlay));
 
     // Tab navigation synchronizer
     let suppress_nav_signal = Rc::new(Cell::new(false));
@@ -336,7 +396,9 @@ pub fn build_studio_window(
         let theme_ref = Rc::clone(&runtime.theme_state);
 
         Rc::new(move |tab: StudioTab| {
-            *active_ref.borrow_mut() = tab;
+            {
+                *active_ref.borrow_mut() = tab;
+            }
             if st.child_by_name(tab.as_slug()).is_some() {
                 st.set_visible_child_name(tab.as_slug());
             }
@@ -352,6 +414,15 @@ pub fn build_studio_window(
             }
         })
     };
+
+    {
+        let sw_nav = Rc::clone(&switch_tab_fn);
+        let coord_nav = coord.clone();
+        *coord.navigate_card_hook.borrow_mut() = Some(Box::new(move |tab, card_id| {
+            sw_nav(tab);
+            coord_nav.scroll_and_flash_card(card_id);
+        }));
+    }
 
     {
         let sw = Rc::clone(&switch_tab_fn);
@@ -379,16 +450,17 @@ pub fn build_studio_window(
     let (toggle_jump_fn, refresh_jump_locale_fn) = install_ctrl_k_jump_overlay(
         &window,
         &overlay_host,
+        &stack,
         &jump_catalog,
         &coord,
         &runtime.theme_state,
         Rc::clone(&switch_tab_fn),
     );
 
-    {
-        let tj = Rc::clone(&toggle_jump_fn);
-        hdr_jump_btn.connect_clicked(move |_| tj(None));
-    }
+    let niri_badge_h = niri_badge.clone();
+    let footer_ipc_h = footer_ipc_val.clone();
+    let hdr_mode_m = hdr_mode_btn.clone();
+    let hdr_loc_m = hdr_loc_btn.clone();
     {
         let tj = Rc::clone(&toggle_jump_fn);
         rail_jump_btn.connect_clicked(move |_| tj(None));
@@ -412,7 +484,11 @@ pub fn build_studio_window(
 
         let hdr_brand_w = hdr_brand;
         let niri_badge_w = niri_badge;
-        let hdr_jump_w = hdr_jump_btn;
+        let hdr_mode_w = hdr_mode_btn.clone();
+        let hdr_mode_icon_w = hdr_mode_icon.clone();
+        let hdr_mode_lbl_w = hdr_mode_lbl.clone();
+        let hdr_loc_w = hdr_loc_btn.clone();
+        let hdr_loc_lbl_w = hdr_loc_lbl;
         let brand_top_w = brand_top;
         let brand_sub_w = brand_sub;
         let rj_lbl_w = rj_lbl;
@@ -434,7 +510,16 @@ pub fn build_studio_window(
                 data.niri_version.as_deref(),
                 loc,
             ));
-            hdr_jump_w.set_label(tr(loc, "全局搜索 Ctrl+K", "Quick Jump Ctrl+K"));
+            let mode_lbl = hdr_mode_label(cfg.mode, loc);
+            let mode_t = hdr_mode_tip(cfg.mode, loc);
+            hdr_mode_icon_w.set_icon_name(Some(hdr_mode_icon_name(cfg.mode)));
+            hdr_mode_lbl_w.set_text(mode_lbl);
+            hdr_mode_w.set_tooltip_text(Some(mode_t));
+            hdr_mode_w.update_property(&[gtk4::accessible::Property::Label(mode_t)]);
+            hdr_loc_lbl_w.set_text(tr(loc, "英文", "Chinese"));
+            let loc_t = tr(loc, "切换界面语言", "Switch interface language");
+            hdr_loc_w.set_tooltip_text(Some(loc_t));
+            hdr_loc_w.update_property(&[gtk4::accessible::Property::Label(loc_t)]);
             brand_top_w.set_text(tr(loc, "Selandia Nyx", "SELANDIA NYX"));
             brand_sub_w.set_text(tr(
                 loc,
@@ -465,6 +550,12 @@ pub fn build_studio_window(
             for (idx, desc) in STUDIO_DOMAINS.iter().enumerate() {
                 let row = gtk4::ListBoxRow::new();
                 row.set_selectable(true);
+                let key_digit = if idx == 9 { 0 } else { idx + 1 };
+                let row_tip = match loc {
+                    UiLocale::ZhCn => format!("{}（快捷键 Ctrl+{key_digit}）", desc.title(loc)),
+                    UiLocale::EnUs => format!("{} (Ctrl+{key_digit})", desc.title(loc)),
+                };
+                row.set_tooltip_text(Some(&row_tip));
                 set_pointer(&row);
 
                 let item_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 9);
@@ -537,12 +628,27 @@ pub fn build_studio_window(
                 let win_weak = win.downgrade();
                 let arch_lbl = footer_arch_val_w.clone();
                 let stack_weak = st.downgrade();
+                let mode_btn_weak = hdr_mode_w.downgrade();
+                let mode_icon_weak = hdr_mode_icon_w.downgrade();
+                let mode_lbl_weak = hdr_mode_lbl_w.downgrade();
 
                 coord_r.on_theme_changed(move |new_cfg| {
                     prov_c.load_from_string(&generate_studio_css(&new_cfg.resolved));
                     let (_, _, short_tag) =
                         archetype_labels(new_cfg.resolved.corner_profile, new_cfg.locale);
                     arch_lbl.set_text(short_tag);
+                    if let Some(mb) = mode_btn_weak.upgrade() {
+                        let lbl = hdr_mode_label(new_cfg.mode, new_cfg.locale);
+                        let tip = hdr_mode_tip(new_cfg.mode, new_cfg.locale);
+                        if let Some(mi) = mode_icon_weak.upgrade() {
+                            mi.set_icon_name(Some(hdr_mode_icon_name(new_cfg.mode)));
+                        }
+                        if let Some(ml) = mode_lbl_weak.upgrade() {
+                            ml.set_text(lbl);
+                        }
+                        mb.set_tooltip_text(Some(tip));
+                        mb.update_property(&[gtk4::accessible::Property::Label(tip)]);
+                    }
 
                     if let Some(w) = win_weak.upgrade() {
                         for p in [
@@ -620,22 +726,141 @@ pub fn build_studio_window(
         }));
     }
 
+    // Wire Header Dark/Light & Locale quick toggles
+    {
+        let rt_mode = runtime.clone();
+        let coord_mode = coord.clone();
+        hdr_mode_m.connect_clicked(move |_| {
+            let snap = {
+                let mut cfg = rt_mode.theme_state.borrow_mut();
+                cfg.mode = match cfg.mode {
+                    selandia_design::ColorMode::Dark => selandia_design::ColorMode::Light,
+                    selandia_design::ColorMode::Light => selandia_design::ColorMode::Dark,
+                };
+                cfg.recompute();
+                cfg.clone()
+            };
+            coord_mode.notify_theme_changed(&snap);
+            rt_mode.persist_and_broadcast_theme(&snap);
+        });
+    }
+    {
+        let rt_loc = runtime.clone();
+        let set_loc = Rc::clone(&set_locale_fn);
+        hdr_loc_m.connect_clicked(move |_| {
+            let next_loc = match rt_loc.theme_state.borrow().locale {
+                UiLocale::ZhCn => UiLocale::EnUs,
+                UiLocale::EnUs => UiLocale::ZhCn,
+            };
+            let sl = Rc::clone(&set_loc);
+            glib::idle_add_local_once(move || {
+                sl(next_loc);
+            });
+        });
+    }
+
     // Hydrated async system data applier (invoked after `<60ms` fast window presentation)
     let apply_hydrated_fn: Rc<dyn Fn(StudioInitialData)> = {
         let rt_h = runtime.clone();
         let data_h = Rc::clone(&data_state);
         let rb_h = Rc::clone(&rebuild_all_fn);
+        let coord_h = coord.clone();
+        let win_h = window.clone();
+        let stack_h = stack.clone();
+        let jump_cat_h = Rc::clone(&jump_catalog);
+        let sw_h = Rc::clone(&switch_tab_fn);
+
         Rc::new(move |hydrated: StudioInitialData| {
-            if let Some(scale) = hydrated
-                .niri_outputs
-                .first()
-                .and_then(|o| o.logical.as_ref().map(|l| l.scale))
-                .filter(|s| s.is_finite() && (0.5..=4.0).contains(s))
+            if let Some(scale) = crate::runtime::primary_niri_output(
+                &hydrated.niri_outputs,
+                hydrated.primary_output_name.as_deref(),
+            )
+            .and_then(|o| o.logical.as_ref().map(|l| l.scale))
+            .filter(|s| s.is_finite() && (0.5..=4.0).contains(s))
             {
                 rt_h.theme_state.borrow_mut().output_scale = scale;
             }
+            let active_tab = *coord_h.active_tab.borrow();
+            let focus_is_editing = gtk4::prelude::GtkWindowExt::focus(&win_h).is_some_and(|w| {
+                w.is::<gtk4::TextView>()
+                    || w.is::<gtk4::Entry>()
+                    || w.is::<gtk4::SearchEntry>()
+                    || w.is::<gtk4::PasswordEntry>()
+                    || w.is::<gtk4::Text>()
+            });
+            let preserve_active = coord_h.editor_dirty.get()
+                || coord_h.active_revert_dialog.get()
+                || focus_is_editing;
+
+            *jump_cat_h.borrow_mut() = build_jump_catalog(&hydrated.keybinds);
             *data_h.borrow_mut() = hydrated;
-            rb_h();
+
+            if !preserve_active {
+                rb_h();
+                return;
+            }
+
+            // Preserve the user's active tab/input/dialog while hydrating all other domains cleanly.
+            let data_snap = data_h.borrow().clone();
+            let loc = rt_h.theme_state.borrow().locale;
+            niri_badge_h.set_text(&format_niri_version_badge(
+                data_snap.niri_version.as_deref(),
+                loc,
+            ));
+            footer_ipc_h.set_text(&format_ipc_status_badge(
+                data_snap.daemon_online,
+                data_snap.daemon_pid,
+                loc,
+            ));
+            if data_snap.daemon_online {
+                footer_ipc_h.add_css_class("nyx-badge-ok");
+            } else {
+                footer_ipc_h.remove_css_class("nyx-badge-ok");
+            }
+            let prev_transition = stack_h.transition_type();
+            stack_h.set_transition_type(gtk4::StackTransitionType::None);
+            for tab in StudioTab::ALL {
+                if tab == active_tab
+                    || (tab == StudioTab::ConfigsAudit && coord_h.editor_dirty.get())
+                {
+                    continue;
+                }
+                if let Some(old_child) = stack_h.child_by_name(tab.as_slug()) {
+                    stack_h.remove(&old_child);
+                }
+                let new_child = match tab {
+                    StudioTab::Appearance => build_appearance_domain(&rt_h, &data_snap, &coord_h),
+                    StudioTab::Wallpapers => build_wallpapers_domain(&rt_h, &data_snap, &coord_h),
+                    StudioTab::DisplayInput => {
+                        build_display_input_domain(&rt_h, &data_snap, &coord_h)
+                    }
+                    StudioTab::AudioCapture => {
+                        build_audio_capture_domain(&rt_h, &data_snap, &coord_h)
+                    }
+                    StudioTab::NetworkRemote => {
+                        build_network_remote_domain(&rt_h, &data_snap, &coord_h)
+                    }
+                    StudioTab::PerformanceGaming => {
+                        build_performance_gaming_domain(&rt_h, &data_snap, &coord_h)
+                    }
+                    StudioTab::StorageServices => {
+                        build_storage_services_domain(&rt_h, &data_snap, &coord_h)
+                    }
+                    StudioTab::PackagesSecurity => {
+                        build_packages_security_domain(&rt_h, &data_snap, &coord_h)
+                    }
+                    StudioTab::NotificationsKeybinds => {
+                        build_notifications_keybinds_domain(&rt_h, &data_snap, &coord_h)
+                    }
+                    StudioTab::ConfigsAudit => {
+                        build_configs_audit_domain(&rt_h, &data_snap, &coord_h)
+                    }
+                };
+                stack_h.add_named(&new_child, Some(tab.as_slug()));
+            }
+            localize_gtk_stock_chrome(win_h.upcast_ref::<gtk4::Widget>(), loc);
+            sw_h(active_tab);
+            stack_h.set_transition_type(prev_transition);
         })
     };
 
@@ -643,7 +868,7 @@ pub fn build_studio_window(
     if !runtime.read_only_mode {
         let sock = runtime.socket_path.clone();
         let rt_hb = runtime.clone();
-        let ipc_lbl = footer_ipc_val;
+        let ipc_lbl_weak = footer_ipc_val.downgrade();
         let win_weak = window.downgrade();
 
         glib::timeout_add_seconds_local(4, move || {
@@ -654,7 +879,8 @@ pub fn build_studio_window(
                 return glib::ControlFlow::Continue;
             }
             let s_path = sock.clone();
-            let lbl_done = ipc_lbl.clone();
+            let lbl_weak = ipc_lbl_weak.clone();
+            let win_done = win_weak.clone();
             let loc_now = rt_hb.theme_state.borrow().locale;
             rt_hb.spawn_on_main(
                 async move {
@@ -666,14 +892,24 @@ pub fn build_studio_window(
                     .ok()
                     .and_then(Result::ok)
                 },
-                move |resp_opt| match resp_opt {
-                    Some(DaemonResponse::Pong { pid, .. }) => {
-                        lbl_done.set_text(&format_ipc_status_badge(true, Some(pid), loc_now));
-                        lbl_done.add_css_class("nyx-badge-ok");
+                move |resp_opt| {
+                    let (Some(win_now), Some(lbl_done)) =
+                        (win_done.upgrade(), lbl_weak.upgrade())
+                    else {
+                        return;
+                    };
+                    if !win_now.is_mapped() {
+                        return;
                     }
-                    _ => {
-                        lbl_done.set_text(&format_ipc_status_badge(false, None, loc_now));
-                        lbl_done.remove_css_class("nyx-badge-ok");
+                    match resp_opt {
+                        Some(DaemonResponse::Pong { pid, .. }) => {
+                            lbl_done.set_text(&format_ipc_status_badge(true, Some(pid), loc_now));
+                            lbl_done.add_css_class("nyx-badge-ok");
+                        }
+                        _ => {
+                            lbl_done.set_text(&format_ipc_status_badge(false, None, loc_now));
+                            lbl_done.remove_css_class("nyx-badge-ok");
+                        }
                     }
                 },
             );
@@ -694,9 +930,45 @@ pub fn build_studio_window(
     }
 }
 
+pub(crate) fn tab_for_digit_shortcut(keyval: gdk4::Key) -> Option<StudioTab> {
+    match keyval {
+        gdk4::Key::_1 | gdk4::Key::KP_1 => Some(StudioTab::Appearance),
+        gdk4::Key::_2 | gdk4::Key::KP_2 => Some(StudioTab::Wallpapers),
+        gdk4::Key::_3 | gdk4::Key::KP_3 => Some(StudioTab::DisplayInput),
+        gdk4::Key::_4 | gdk4::Key::KP_4 => Some(StudioTab::AudioCapture),
+        gdk4::Key::_5 | gdk4::Key::KP_5 => Some(StudioTab::NetworkRemote),
+        gdk4::Key::_6 | gdk4::Key::KP_6 => Some(StudioTab::PerformanceGaming),
+        gdk4::Key::_7 | gdk4::Key::KP_7 => Some(StudioTab::StorageServices),
+        gdk4::Key::_8 | gdk4::Key::KP_8 => Some(StudioTab::PackagesSecurity),
+        gdk4::Key::_9 | gdk4::Key::KP_9 => Some(StudioTab::NotificationsKeybinds),
+        gdk4::Key::_0 | gdk4::Key::KP_0 => Some(StudioTab::ConfigsAudit),
+        _ => None,
+    }
+}
+
+fn find_visible_search_entry(root: &gtk4::Widget) -> Option<gtk4::SearchEntry> {
+    if !root.is_visible() {
+        return None;
+    }
+    if let Some(se) = root.downcast_ref::<gtk4::SearchEntry>()
+        && se.is_sensitive()
+    {
+        return Some(se.clone());
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if let Some(found) = find_visible_search_entry(&c) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
 fn install_ctrl_k_jump_overlay(
     window: &libadwaita::ApplicationWindow,
     overlay_host: &gtk4::Overlay,
+    stack: &gtk4::Stack,
     catalog: &Rc<RefCell<Vec<JumpItem>>>,
     coord: &DomainCoordinator,
     theme_state: &Rc<RefCell<crate::runtime::ActiveThemeConfig>>,
@@ -761,6 +1033,38 @@ fn install_ctrl_k_jump_overlay(
     dialog.append(&results_scroll);
     scrim.append(&dialog);
     overlay_host.add_overlay(&scrim);
+
+    let prev_focus: Rc<RefCell<Option<gtk4::Widget>>> = Rc::new(RefCell::new(None));
+    let close_jump: Rc<dyn Fn()> = {
+        let scrim_c = scrim.clone();
+        let prev_c = Rc::clone(&prev_focus);
+        Rc::new(move || {
+            scrim_c.set_visible(false);
+            if let Some(w) = prev_c.borrow_mut().take()
+                && w.is_mapped()
+                && w.is_sensitive()
+            {
+                let _ = w.grab_focus();
+            }
+        })
+    };
+
+    // Dismiss Jump Bar when clicking the translucent scrim outside `dialog`.
+    {
+        let click = gtk4::GestureClick::new();
+        let scrim_click = scrim.clone();
+        let dialog_bounds = dialog.clone();
+        let close_c = Rc::clone(&close_jump);
+        click.connect_released(move |_, _, x, y| {
+            let inside = dialog_bounds
+                .compute_bounds(&scrim_click)
+                .is_some_and(|b| b.contains_point(&gtk4::graphene::Point::new(x as f32, y as f32)));
+            if !inside {
+                close_c();
+            }
+        });
+        scrim.add_controller(click);
+    }
 
     let current_hits: Rc<RefCell<Vec<ScoredJumpItem>>> = Rc::new(RefCell::new(Vec::new()));
 
@@ -881,12 +1185,13 @@ fn install_ctrl_k_jump_overlay(
         let key_ctrl = gtk4::EventControllerKey::new();
         key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let list_w = results_list;
-        let scrim_k = scrim.clone();
+        let scroll_w = results_scroll;
+        let close_esc = Rc::clone(&close_jump);
         let hits_ref = Rc::clone(&current_hits);
 
         key_ctrl.connect_key_pressed(move |_, keyval, _, _| {
             if keyval == gdk4::Key::Escape {
-                scrim_k.set_visible(false);
+                close_esc();
                 return glib::Propagation::Stop;
             }
             if keyval == gdk4::Key::Down || keyval == gdk4::Key::Up {
@@ -900,6 +1205,18 @@ fn install_ctrl_k_jump_overlay(
                     };
                     if let Some(r) = list_w.row_at_index(next) {
                         list_w.select_row(Some(&r));
+                        if let Some(bounds) = r.compute_bounds(&list_w) {
+                            let vadj = scroll_w.vadjustment();
+                            let top = f64::from(bounds.y());
+                            let bottom = top + f64::from(bounds.height());
+                            let view_top = vadj.value();
+                            let view_bottom = view_top + vadj.page_size();
+                            if top < view_top {
+                                vadj.set_value(top.max(0.0));
+                            } else if bottom > view_bottom && vadj.page_size() > 0.0 {
+                                vadj.set_value((bottom - vadj.page_size()).max(0.0));
+                            }
+                        }
                     }
                 }
                 return glib::Propagation::Stop;
@@ -936,12 +1253,18 @@ fn install_ctrl_k_jump_overlay(
     };
 
     let toggle_fn: ToggleJumpFn = {
+        let win_f = window.clone();
         let scrim_t = scrim.clone();
         let entry_t = search_entry;
         let repop = Rc::clone(&repopulate_jump_list);
+        let prev_f = Rc::clone(&prev_focus);
+        let close_t = Rc::clone(&close_jump);
 
         Rc::new(move |seed_query: Option<&str>| {
             if let Some(q) = seed_query {
+                if !scrim_t.is_visible() {
+                    *prev_f.borrow_mut() = gtk4::prelude::GtkWindowExt::focus(&win_f);
+                }
                 scrim_t.set_visible(true);
                 entry_t.set_text(q);
                 repop(q);
@@ -949,53 +1272,57 @@ fn install_ctrl_k_jump_overlay(
                 return;
             }
             let next_vis = !scrim_t.is_visible();
-            scrim_t.set_visible(next_vis);
             if next_vis {
+                *prev_f.borrow_mut() = gtk4::prelude::GtkWindowExt::focus(&win_f);
+                scrim_t.set_visible(true);
                 entry_t.set_text("");
                 repop("");
                 let _ = entry_t.grab_focus();
+            } else {
+                close_t();
             }
         })
     };
 
-    // Global window shortcut controller (`Ctrl+K`, `Alt+1..9`, `Alt+0`, `Escape`)
+    // Global window shortcut controller (`Ctrl+K`, `Ctrl+F`, `Ctrl+1..0`, `Alt+1..0`, `Escape`)
     {
         let win_keys = gtk4::EventControllerKey::new();
         win_keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let tj = Rc::clone(&toggle_fn);
         let sw = switch_tab_fn;
         let scrim_w = scrim;
+        let close_w = close_jump;
+        let stack_w = stack.clone();
 
         win_keys.connect_key_pressed(move |_, keyval, _, state| {
             let ctrl = state.contains(gdk4::ModifierType::CONTROL_MASK);
             let alt = state.contains(gdk4::ModifierType::ALT_MASK);
 
-            if ctrl && (keyval == gdk4::Key::k || keyval == gdk4::Key::K) {
+            if ctrl && !alt && (keyval == gdk4::Key::k || keyval == gdk4::Key::K) {
+                tj(None);
+                return glib::Propagation::Stop;
+            }
+            if ctrl && !alt && (keyval == gdk4::Key::f || keyval == gdk4::Key::F) {
+                if !scrim_w.is_visible()
+                    && let Some(vis_page) = stack_w.visible_child()
+                    && let Some(se) = find_visible_search_entry(&vis_page)
+                {
+                    let _ = se.grab_focus();
+                    return glib::Propagation::Stop;
+                }
                 tj(None);
                 return glib::Propagation::Stop;
             }
             if keyval == gdk4::Key::Escape && scrim_w.is_visible() {
-                scrim_w.set_visible(false);
+                close_w();
                 return glib::Propagation::Stop;
             }
-            if alt {
-                let tab_opt = match keyval {
-                    gdk4::Key::_1 => Some(StudioTab::Appearance),
-                    gdk4::Key::_2 => Some(StudioTab::Wallpapers),
-                    gdk4::Key::_3 => Some(StudioTab::DisplayInput),
-                    gdk4::Key::_4 => Some(StudioTab::AudioCapture),
-                    gdk4::Key::_5 => Some(StudioTab::NetworkRemote),
-                    gdk4::Key::_6 => Some(StudioTab::PerformanceGaming),
-                    gdk4::Key::_7 => Some(StudioTab::StorageServices),
-                    gdk4::Key::_8 => Some(StudioTab::PackagesSecurity),
-                    gdk4::Key::_9 => Some(StudioTab::NotificationsKeybinds),
-                    gdk4::Key::_0 => Some(StudioTab::ConfigsAudit),
-                    _ => None,
-                };
-                if let Some(t) = tab_opt {
-                    sw(t);
-                    return glib::Propagation::Stop;
-                }
+            if ((ctrl && !alt) || (alt && !ctrl))
+                && !scrim_w.is_visible()
+                && let Some(t) = tab_for_digit_shortcut(keyval)
+            {
+                sw(t);
+                return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
         });
@@ -1200,4 +1527,20 @@ pub fn schedule_screenshot_capture_sequence(
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digit_shortcuts_map_all_ten_studio_domains() {
+        assert_eq!(tab_for_digit_shortcut(gdk4::Key::_1), Some(StudioTab::Appearance));
+        assert_eq!(tab_for_digit_shortcut(gdk4::Key::KP_2), Some(StudioTab::Wallpapers));
+        assert_eq!(tab_for_digit_shortcut(gdk4::Key::_5), Some(StudioTab::NetworkRemote));
+        assert_eq!(tab_for_digit_shortcut(gdk4::Key::_9), Some(StudioTab::NotificationsKeybinds));
+        assert_eq!(tab_for_digit_shortcut(gdk4::Key::_0), Some(StudioTab::ConfigsAudit));
+        assert_eq!(tab_for_digit_shortcut(gdk4::Key::KP_0), Some(StudioTab::ConfigsAudit));
+        assert_eq!(tab_for_digit_shortcut(gdk4::Key::a), None);
+    }
 }

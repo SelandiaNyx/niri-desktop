@@ -6,7 +6,9 @@
 //! - End Zone: Grouped 4-pod architecture — Live Telemetry Pod (CPU / GPU / MEM / NET with click-to-toggle & right-click Studio), Native SNI System Tray Pod, Quick Controls Pod (Volume, Net, BT, Perf, Notifications), and System Actions Pod (AI Drawer, Quick Deck, Power).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -24,8 +26,8 @@ use selandia_sys::{
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::state::{
-    OmniMode, ShellModel, UiEvent, local_clock_parts, month_en_short, resolve_brand_svg_path,
-    weekday_short,
+    OmniMode, QuickDeckSection, ShellModel, UiEvent, local_clock_parts, month_en_short,
+    resolve_brand_svg_path, weekday_short,
 };
 use crate::surfaces::{
     clear_box_children, init_layer_window, notification_bell_icon_name, perf_mode_icon_name,
@@ -67,6 +69,34 @@ struct MonitorCell {
     alt_mode: Rc<Cell<bool>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RailGeometry {
+    edge: DockEdge,
+    rail_w: i32,
+    inset: i32,
+    gap: i32,
+}
+
+/// Exact rail widget dimensions derived from `rail_width_px` so vertical orientation never
+/// overflows `44`/`48`/`52`px and horizontal rail height stays locked to `rail_w`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RailCellDims {
+    pub cell_dim: i32,
+    pub pod_btn_dim: i32,
+    pub compact_record_dim: i32,
+}
+
+impl RailCellDims {
+    pub(crate) fn for_rail(rail_w: i32) -> Self {
+        let clamped_w = rail_w.clamp(36, 72);
+        Self {
+            cell_dim: (clamped_w - 10).clamp(30, 42),
+            pod_btn_dim: (clamped_w - 14).clamp(26, 38),
+            compact_record_dim: (clamped_w - 12).clamp(28, 40),
+        }
+    }
+}
+
 pub struct NyxRailSurface {
     pub window: gtk4::ApplicationWindow,
     root_center: gtk4::CenterBox,
@@ -82,9 +112,10 @@ pub struct NyxRailSurface {
     clock_day_label: gtk4::Label,
     clock_inline_label: gtk4::Label,
     record_pill_btn: gtk4::Button,
+    recording_state: Rc<Cell<(bool, u64)>>,
     activity_capsule: gtk4::Box,
     mpris_btn: gtk4::Button,
-    perf_mode_badge: gtk4::Label,
+    perf_mode_badge: gtk4::Image,
     awake_dot: gtk4::Image,
     end_box: gtk4::Box,
     telemetry_pod: gtk4::Box,
@@ -95,6 +126,7 @@ pub struct NyxRailSurface {
     active_popover: Rc<RefCell<Option<gtk4::Popover>>>,
     controls_pod: gtk4::Box,
     actions_pod: gtk4::Box,
+    vol_btn: gtk4::Button,
     vol_icon: gtk4::Image,
     net_btn: gtk4::Button,
     net_icon: gtk4::Image,
@@ -110,9 +142,14 @@ pub struct NyxRailSurface {
     deck_btn: gtk4::Button,
     power_btn: gtk4::Button,
     current_edge: Rc<Cell<DockEdge>>,
+    current_rail_w: Rc<Cell<i32>>,
     locale: Rc<Cell<UiLocale>>,
-    applied_geometry: Rc<Cell<Option<(DockEdge, i32, i32)>>>,
+    applied_geometry: Rc<Cell<Option<RailGeometry>>>,
     geometry_timer: Rc<RefCell<Option<glib::SourceId>>>,
+    workspaces_sig: Rc<Cell<u64>>,
+    apps_sig: Rc<Cell<u64>>,
+    tray_sig: Rc<Cell<u64>>,
+    added_icon_search_paths: Rc<RefCell<HashSet<PathBuf>>>,
     ui_tx: UnboundedSender<UiEvent>,
 }
 
@@ -133,24 +170,28 @@ impl NyxRailSurface {
         }
 
         let current_edge = Rc::new(Cell::new(edge));
+        let current_rail_w = Rc::new(Cell::new(i32::from(model.theme.geometry.rail_width_px)));
         let locale = Rc::new(Cell::new(loc));
         let tray_buttons: Rc<RefCell<HashMap<String, gtk4::Button>>> =
             Rc::new(RefCell::new(HashMap::new()));
         let active_popover: Rc<RefCell<Option<gtk4::Popover>>> = Rc::new(RefCell::new(None));
 
+        let zone_gap = i32::from(model.theme.geometry.layout_gap_px).max(4);
+        let item_gap = (zone_gap / 2).max(2);
+
         let root_center = gtk4::CenterBox::new();
         root_center.set_orientation(gtk4::Orientation::Vertical);
         root_center.add_css_class("nyx-rail");
 
-        let start_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        let start_box = gtk4::Box::new(gtk4::Orientation::Vertical, zone_gap);
         start_box.set_halign(gtk4::Align::Center);
         start_box.set_valign(gtk4::Align::Center);
 
-        let center_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        let center_box = gtk4::Box::new(gtk4::Orientation::Vertical, zone_gap);
         center_box.set_halign(gtk4::Align::Center);
         center_box.set_valign(gtk4::Align::Center);
 
-        let end_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        let end_box = gtk4::Box::new(gtk4::Orientation::Vertical, zone_gap);
         end_box.set_halign(gtk4::Align::Center);
         end_box.set_valign(gtk4::Align::Center);
 
@@ -160,7 +201,8 @@ impl NyxRailSurface {
         let brand_btn = gtk4::Button::new();
         brand_btn.add_css_class("nyx-icon-btn");
         brand_btn.set_cursor_from_name(Some("pointer"));
-        brand_btn.set_size_request(34, 34);
+        let init_dims = RailCellDims::for_rail(i32::from(model.theme.geometry.rail_width_px));
+        brand_btn.set_size_request(init_dims.cell_dim, init_dims.cell_dim);
 
         if let Some(svg_path) = resolve_brand_svg_path() {
             let pic = gtk4::Picture::for_filename(&svg_path);
@@ -208,7 +250,7 @@ impl NyxRailSurface {
         start_divider.set_valign(gtk4::Align::Center);
         start_box.append(&start_divider);
 
-        let workspaces_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        let workspaces_box = gtk4::Box::new(gtk4::Orientation::Vertical, item_gap);
         workspaces_box.set_halign(gtk4::Align::Center);
         workspaces_box.set_valign(gtk4::Align::Center);
         {
@@ -233,7 +275,7 @@ impl NyxRailSurface {
         }
         start_box.append(&workspaces_box);
 
-        let running_apps_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        let running_apps_box = gtk4::Box::new(gtk4::Orientation::Vertical, item_gap);
         running_apps_box.set_halign(gtk4::Align::Center);
         running_apps_box.set_valign(gtk4::Align::Center);
         running_apps_box.set_visible(false);
@@ -254,7 +296,6 @@ impl NyxRailSurface {
         clock_hh_label.add_css_class("nyx-clock");
         let clock_mm_label = gtk4::Label::new(Some("42"));
         clock_mm_label.add_css_class("nyx-clock");
-        clock_mm_label.add_css_class("nyx-caption");
         let clock_day_label = gtk4::Label::new(Some(weekday_short(1, loc)));
         clock_day_label.add_css_class("nyx-overline");
 
@@ -280,6 +321,10 @@ impl NyxRailSurface {
         center_box.append(&clock_btn);
 
         // Pulsing `.nyx-record-pill` indicator when `gpu-screen-recorder` is active
+        let recording_state = Rc::new(Cell::new((
+            model.snapshot.recording_active,
+            model.recording_elapsed_ms,
+        )));
         let record_pill_btn =
             gtk4::Button::with_label(tr(loc, "● 录制", "● REC"));
         record_pill_btn.add_css_class("nyx-record-pill");
@@ -308,12 +353,12 @@ impl NyxRailSurface {
             });
         }
 
-        let perf_mode_badge = gtk4::Label::new(Some(PerfMode::Balanced.label(loc)));
-        perf_mode_badge.add_css_class("nyx-overline");
+        let perf_mode_badge = gtk4::Image::from_icon_name(perf_mode_icon_name(model.snapshot.perf_mode));
+        perf_mode_badge.set_pixel_size(16);
         perf_mode_badge.set_visible(false);
 
         let awake_dot = gtk4::Image::from_icon_name("weather-clear-symbolic");
-        awake_dot.set_pixel_size(14);
+        awake_dot.set_pixel_size(12);
         awake_dot.set_visible(false);
 
         activity_capsule.append(&mpris_btn);
@@ -437,10 +482,7 @@ impl NyxRailSurface {
         {
             let tx = ui_tx.clone();
             net_btn.connect_clicked(move |_| {
-                let _ = tx.send(UiEvent::Surface {
-                    surface: ShellSurface::QuickDeck,
-                    action: SurfaceAction::Toggle,
-                });
+                let _ = tx.send(UiEvent::OpenQuickDeck(QuickDeckSection::Wifi));
             });
         }
         controls_pod.append(&net_btn);
@@ -454,15 +496,12 @@ impl NyxRailSurface {
             "network-bluetooth-activated-symbolic",
             "bluetooth-active-symbolic",
         ]));
-        bt_icon.set_pixel_size(15);
+        bt_icon.set_pixel_size(16);
         bt_btn.set_child(Some(&bt_icon));
         {
             let tx = ui_tx.clone();
             bt_btn.connect_clicked(move |_| {
-                let _ = tx.send(UiEvent::Surface {
-                    surface: ShellSurface::QuickDeck,
-                    action: SurfaceAction::Toggle,
-                });
+                let _ = tx.send(UiEvent::OpenQuickDeck(QuickDeckSection::Bluetooth));
             });
         }
         controls_pod.append(&bt_btn);
@@ -490,7 +529,7 @@ impl NyxRailSurface {
         notif_box.set_halign(gtk4::Align::Center);
         notif_box.set_valign(gtk4::Align::Center);
         let notif_icon = gtk4::Image::from_icon_name(notification_bell_icon_name(false));
-        notif_icon.set_pixel_size(15);
+        notif_icon.set_pixel_size(16);
         let notif_badge_label = gtk4::Label::new(Some("0"));
         notif_badge_label.add_css_class("nyx-badge-unread");
         notif_badge_label.add_css_class("nyx-tabular");
@@ -525,7 +564,10 @@ impl NyxRailSurface {
         actions_pod.set_valign(gtk4::Align::Center);
 
         // Native AI Assistant Drawer trigger (`Mod+A`)
-        let ai_btn = gtk4::Button::from_icon_name("starred-symbolic");
+        let ai_btn = gtk4::Button::from_icon_name(resolve_first_available_icon(&[
+            "sparkle-symbolic",
+            "starred-symbolic",
+        ]));
         ai_btn.add_css_class("nyx-icon-btn");
         ai_btn.set_cursor_from_name(Some("pointer"));
         {
@@ -540,7 +582,10 @@ impl NyxRailSurface {
         actions_pod.append(&ai_btn);
 
         // Quick Control Deck trigger
-        let deck_btn = gtk4::Button::from_icon_name("emblem-system-symbolic");
+        let deck_btn = gtk4::Button::from_icon_name(resolve_first_available_icon(&[
+            "view-grid-symbolic",
+            "view-app-grid-symbolic",
+        ]));
         deck_btn.add_css_class("nyx-icon-btn");
         deck_btn.set_cursor_from_name(Some("pointer"));
         {
@@ -590,6 +635,7 @@ impl NyxRailSurface {
             clock_day_label,
             clock_inline_label,
             record_pill_btn,
+            recording_state,
             activity_capsule,
             mpris_btn,
             perf_mode_badge,
@@ -603,6 +649,7 @@ impl NyxRailSurface {
             active_popover,
             controls_pod,
             actions_pod,
+            vol_btn,
             vol_icon,
             net_btn,
             net_icon,
@@ -618,9 +665,14 @@ impl NyxRailSurface {
             deck_btn,
             power_btn,
             current_edge,
+            current_rail_w,
             locale,
             applied_geometry: Rc::new(Cell::new(None)),
             geometry_timer: Rc::new(RefCell::new(None)),
+            workspaces_sig: Rc::new(Cell::new(0)),
+            apps_sig: Rc::new(Cell::new(0)),
+            tray_sig: Rc::new(Cell::new(0)),
+            added_icon_search_paths: Rc::new(RefCell::new(HashSet::new())),
             ui_tx,
         };
 
@@ -635,6 +687,7 @@ impl NyxRailSurface {
     pub fn apply_geometry_and_edge(&mut self, model: &ShellModel, debounce: bool) {
         let edge = model.snapshot.rail_edge;
         let rail_w = i32::from(model.theme.geometry.rail_width_px);
+        let gap = i32::from(model.theme.geometry.layout_gap_px);
         let is_soft_island = model.theme.corner_profile == CornerProfile::SoftTactile;
         let inset = if is_soft_island { 8 } else { 0 };
 
@@ -642,100 +695,175 @@ impl NyxRailSurface {
             prev.remove();
         }
 
+        let target_geom = RailGeometry {
+            edge,
+            rail_w,
+            inset,
+            gap,
+        };
         let prev_applied = self.applied_geometry.get();
-        if prev_applied == Some((edge, rail_w, inset)) {
+        if prev_applied == Some(target_geom) {
             return;
         }
-        let edge_changed = prev_applied.is_some_and(|(old_edge, _, _)| old_edge != edge);
+        let edge_changed = prev_applied.is_some_and(|old| old.edge != edge);
+        let orientation_changed =
+            prev_applied.is_some_and(|old| old.edge.is_horizontal() != edge.is_horizontal());
+        let rail_w_changed = prev_applied.is_some_and(|old| old.rail_w != rail_w);
+        let rec_snap = self.recording_state.get();
+        let loc_now = model.locale();
+        self.locale.set(loc_now);
 
         // Whenever `DockEdge` itself changes, NEVER debounce: reflow & remap immediately!
         if !debounce || edge_changed {
-            self.applied_geometry.set(Some((edge, rail_w, inset)));
+            self.applied_geometry.set(Some(target_geom));
             self.current_edge.set(edge);
+            self.current_rail_w.set(rail_w);
             commit_rail_geometry(
                 &self.window,
                 &self.root_center,
                 &self.start_box,
+                &self.brand_btn,
                 &self.workspaces_box,
                 &self.running_apps_box,
                 &self.center_box,
+                &self.clock_btn,
                 &self.clock_box,
                 &self.clock_hh_label,
                 &self.clock_mm_label,
                 &self.clock_day_label,
                 &self.clock_inline_label,
+                &self.record_pill_btn,
+                rec_snap.0,
+                rec_snap.1,
+                loc_now,
                 &self.activity_capsule,
+                &self.mpris_btn,
                 &self.telemetry_pod,
                 &self.monitor_cells,
                 &self.tray_box,
                 &self.controls_pod,
                 &self.actions_pod,
+                &[
+                    &self.vol_btn,
+                    &self.net_btn,
+                    &self.bt_btn,
+                    &self.perf_btn,
+                    &self.ai_btn,
+                    &self.deck_btn,
+                    &self.power_btn,
+                ],
+                &self.notif_btn,
                 &self.notif_box,
                 &self.end_box,
                 edge,
                 rail_w,
                 inset,
-                edge_changed,
+                gap,
+                orientation_changed,
             );
             self.refresh_clock();
             self.refresh_monitor_cells();
+            if edge_changed || rail_w_changed {
+                self.rebuild_workspaces(model);
+                self.rebuild_running_apps(model);
+                self.rebuild_tray(model);
+            }
             return;
         }
 
         let applied_ref = Rc::clone(&self.applied_geometry);
         let cur_edge_ref = Rc::clone(&self.current_edge);
+        let cur_rw_ref = Rc::clone(&self.current_rail_w);
+        let rec_ref = Rc::clone(&self.recording_state);
+        let loc_ref = Rc::clone(&self.locale);
         let timer_slot = Rc::clone(&self.geometry_timer);
         let win = self.window.clone();
         let root_c = self.root_center.clone();
         let start_b = self.start_box.clone();
+        let brand_b = self.brand_btn.clone();
         let ws_b = self.workspaces_box.clone();
         let apps_b = self.running_apps_box.clone();
         let center_b = self.center_box.clone();
+        let clock_btn_r = self.clock_btn.clone();
         let clock_b = self.clock_box.clone();
         let hh_l = self.clock_hh_label.clone();
         let mm_l = self.clock_mm_label.clone();
         let day_l = self.clock_day_label.clone();
         let inl_l = self.clock_inline_label.clone();
+        let rec_b = self.record_pill_btn.clone();
         let act_c = self.activity_capsule.clone();
+        let mpris_b = self.mpris_btn.clone();
         let tele_p = self.telemetry_pod.clone();
         let cells_c = self.monitor_cells.clone();
         let tray_b = self.tray_box.clone();
         let ctrl_p = self.controls_pod.clone();
         let act_p = self.actions_pod.clone();
+        let pod_btns = [
+            self.vol_btn.clone(),
+            self.net_btn.clone(),
+            self.bt_btn.clone(),
+            self.perf_btn.clone(),
+            self.ai_btn.clone(),
+            self.deck_btn.clone(),
+            self.power_btn.clone(),
+        ];
+        let notif_btn_r = self.notif_btn.clone();
         let notif_b = self.notif_box.clone();
         let end_b = self.end_box.clone();
 
         let src = glib::timeout_add_local(Duration::from_millis(25), move || {
             *timer_slot.borrow_mut() = None;
             let prev = applied_ref.get();
-            if prev != Some((edge, rail_w, inset)) {
-                let did_change_edge = prev.is_some_and(|(old_e, _, _)| old_e != edge);
-                applied_ref.set(Some((edge, rail_w, inset)));
+            if prev != Some(target_geom) {
+                let did_flip_orientation =
+                    prev.is_some_and(|old| old.edge.is_horizontal() != edge.is_horizontal());
+                applied_ref.set(Some(target_geom));
                 cur_edge_ref.set(edge);
+                cur_rw_ref.set(rail_w);
+                let (rec_active, rec_ms) = rec_ref.get();
+                let pod_btn_refs: [&gtk4::Button; 7] = [
+                    &pod_btns[0],
+                    &pod_btns[1],
+                    &pod_btns[2],
+                    &pod_btns[3],
+                    &pod_btns[4],
+                    &pod_btns[5],
+                    &pod_btns[6],
+                ];
                 commit_rail_geometry(
                     &win,
                     &root_c,
                     &start_b,
+                    &brand_b,
                     &ws_b,
                     &apps_b,
                     &center_b,
+                    &clock_btn_r,
                     &clock_b,
                     &hh_l,
                     &mm_l,
                     &day_l,
                     &inl_l,
+                    &rec_b,
+                    rec_active,
+                    rec_ms,
+                    loc_ref.get(),
                     &act_c,
+                    &mpris_b,
                     &tele_p,
                     &cells_c,
                     &tray_b,
                     &ctrl_p,
                     &act_p,
+                    &pod_btn_refs,
+                    &notif_btn_r,
                     &notif_b,
                     &end_b,
                     edge,
                     rail_w,
                     inset,
-                    did_change_edge,
+                    gap,
+                    did_flip_orientation,
                 );
             }
             glib::ControlFlow::Break
@@ -778,8 +906,15 @@ impl NyxRailSurface {
             UiLocale::ZhCn => format!("{m:02}月{d:02}日 · {wd}"),
             UiLocale::EnUs => format!("{wd}, {} {d:02}", month_en_short(m)),
         };
-        self.clock_day_label.set_tooltip_text(Some(&date_tip));
-        self.clock_inline_label.set_tooltip_text(Some(&date_tip));
+        let clock_tip = match loc {
+            UiLocale::ZhCn => format!("{date_tip} · 通知与日历 (Mod+N)"),
+            UiLocale::EnUs => format!("{date_tip} · Notifications & Calendar (Mod+N)"),
+        };
+        self.clock_day_label.set_tooltip_text(None);
+        self.clock_inline_label.set_tooltip_text(None);
+        self.clock_btn.set_tooltip_text(Some(&clock_tip));
+        self.clock_btn
+            .update_property(&[gtk4::accessible::Property::Label(&clock_tip)]);
     }
 
     /// Fast `O(1)` update of the notification unread counter & DND icon during high-rate D-Bus bursts.
@@ -799,6 +934,19 @@ impl NyxRailSurface {
         }
     }
 
+    /// Lightweight `O(1)` alias to refresh only the notification unread badge & DND icon.
+    pub fn sync_notification_badge_only(&self, model: &ShellModel) {
+        self.sync_notification_badge(
+            model.snapshot.unread_notifications,
+            model.snapshot.dnd_enabled,
+        );
+    }
+
+    /// Lightweight incremental sync for SNI tray updates without rebuilding workspaces, apps, or telemetry.
+    pub fn sync_tray_only(&self, model: &ShellModel) {
+        self.rebuild_tray(model);
+    }
+
     /// Synchronize workspaces, running apps dock, SNI tray, recording pill, and localized tooltips from `model`.
     pub fn sync_from_model(&self, model: &ShellModel) {
         let loc = model.locale();
@@ -806,57 +954,46 @@ impl NyxRailSurface {
         self.window
             .set_title(Some(tr(loc, "Selandia Nyx 边栏", "Selandia Nyx Rail")));
 
-        // Localized static tooltips
-        self.brand_btn.set_tooltip_text(Some(tr(
+        // Localized static tooltips & accessible names
+        let brand_tip = tr(
             loc,
-            "打开 Omni-Ray (Mod+Space) · 右键打开 Studio 设置",
-            "Open Omni-Ray (Mod+Space) · Right-click for Studio",
-        )));
-        self.clock_btn.set_tooltip_text(Some(tr(
-            loc,
-            "通知与日历抽屉 (Mod+N)",
-            "Notifications & Calendar (Mod+N)",
-        )));
-        self.awake_dot.set_tooltip_text(Some(tr(
-            loc,
-            "常亮防休眠已开启",
-            "Stay Awake Enabled",
-        )));
-        self.net_btn.set_tooltip_text(Some(tr(
-            loc,
-            "网络状态 · 点击打开快捷控制舱",
-            "Network Status · Click for Quick Deck",
-        )));
-        self.bt_btn.set_tooltip_text(Some(tr(
-            loc,
-            "蓝牙状态 · 点击打开快捷控制舱",
-            "Bluetooth Status · Click for Quick Deck",
-        )));
-        self.perf_btn.set_tooltip_text(Some(tr(
-            loc,
-            "性能档位切换 (Mod+Ctrl+P)",
-            "Cycle Performance Mode (Mod+Ctrl+P)",
-        )));
-        self.notif_btn.set_tooltip_text(Some(tr(
+            "打开 Omni-Ray (Mod+Space) · 右键打开 Studio · 中键切换显示",
+            "Open Omni-Ray (Mod+Space) · Right-click for Studio · Middle-click toggle bar",
+        );
+        self.brand_btn.set_tooltip_text(Some(brand_tip));
+        self.brand_btn
+            .update_property(&[gtk4::accessible::Property::Label(brand_tip)]);
+
+        let awake_tip = tr(loc, "常亮防休眠已开启", "Stay Awake Enabled");
+        self.awake_dot.set_tooltip_text(Some(awake_tip));
+
+        let notif_tip = tr(
             loc,
             "通知中心 (Mod+N) · 中键切换勿扰",
             "Notification Center (Mod+N) · Middle-click DND",
-        )));
-        self.ai_btn.set_tooltip_text(Some(tr(
-            loc,
-            "AI 智能助手 (Mod+A)",
-            "AI Assistant (Mod+A)",
-        )));
-        self.deck_btn.set_tooltip_text(Some(tr(
-            loc,
-            "快捷控制舱",
-            "Quick Control Deck",
-        )));
-        self.power_btn.set_tooltip_text(Some(tr(
+        );
+        self.notif_btn.set_tooltip_text(Some(notif_tip));
+        self.notif_btn
+            .update_property(&[gtk4::accessible::Property::Label(notif_tip)]);
+
+        let ai_tip = tr(loc, "AI 智能助手 (Mod+A)", "AI Assistant (Mod+A)");
+        self.ai_btn.set_tooltip_text(Some(ai_tip));
+        self.ai_btn
+            .update_property(&[gtk4::accessible::Property::Label(ai_tip)]);
+
+        let deck_tip = tr(loc, "快捷控制舱", "Quick Control Deck");
+        self.deck_btn.set_tooltip_text(Some(deck_tip));
+        self.deck_btn
+            .update_property(&[gtk4::accessible::Property::Label(deck_tip)]);
+
+        let power_tip = tr(
             loc,
             "电源控制面板 (Ctrl+Alt+Delete)",
             "Power Menu (Ctrl+Alt+Delete)",
-        )));
+        );
+        self.power_btn.set_tooltip_text(Some(power_tip));
+        self.power_btn
+            .update_property(&[gtk4::accessible::Property::Label(power_tip)]);
 
         self.refresh_clock();
         self.rebuild_workspaces(model);
@@ -864,7 +1001,7 @@ impl NyxRailSurface {
         self.rebuild_tray(model);
         self.sync_recording_pill(model);
 
-        // Volume icon
+        // Volume icon & button tooltip
         let vol_icon_name =
             if model.snapshot.audio_muted || model.snapshot.audio_volume_percent == 0 {
                 "audio-volume-muted-symbolic"
@@ -896,7 +1033,9 @@ impl NyxRailSurface {
                 }
             ),
         };
-        self.vol_icon.set_tooltip_text(Some(&vol_tip));
+        self.vol_btn.set_tooltip_text(Some(&vol_tip));
+        self.vol_btn
+            .update_property(&[gtk4::accessible::Property::Label(&vol_tip)]);
 
         // Network icon (explicitly uses `network-wired-activated-symbolic` so breeze-dark 16px never loads its `network-vpn` shield symlink)
         let (net_candidates, net_tip): (&[&str], String) = match &model.network_status {
@@ -970,6 +1109,8 @@ impl NyxRailSurface {
         self.net_icon
             .set_icon_name(Some(resolve_first_available_icon(net_candidates)));
         self.net_btn.set_tooltip_text(Some(&net_tip));
+        self.net_btn
+            .update_property(&[gtk4::accessible::Property::Label(&net_tip)]);
 
         // Bluetooth icon & tooltip
         let bt_powered = model
@@ -983,7 +1124,7 @@ impl NyxRailSurface {
             .iter()
             .filter(|d| d.connected)
             .count();
-        let (bt_candidates, bt_opacity, bt_tip): (&[&str], f64, String) =
+        let (bt_candidates, bt_dim, bt_tip): (&[&str], bool, String) =
             if bt_powered && bt_connected_count > 0 {
                 (
                     &[
@@ -991,7 +1132,7 @@ impl NyxRailSurface {
                         "network-bluetooth-symbolic",
                         "bluetooth-active-symbolic",
                     ],
-                    1.0,
+                    false,
                     match loc {
                         UiLocale::ZhCn => {
                             format!("蓝牙已连接（{bt_connected_count} 台）· 点击打开快捷控制舱")
@@ -1008,7 +1149,7 @@ impl NyxRailSurface {
                         "network-bluetooth-activated-symbolic",
                         "bluetooth-active-symbolic",
                     ],
-                    0.92,
+                    false,
                     tr(
                         loc,
                         "蓝牙已开启 · 点击打开快捷控制舱",
@@ -1023,7 +1164,7 @@ impl NyxRailSurface {
                         "network-bluetooth-symbolic",
                         "bluetooth-disabled-symbolic",
                     ],
-                    0.46,
+                    true,
                     tr(
                         loc,
                         "蓝牙已关闭 · 点击打开快捷控制舱",
@@ -1034,8 +1175,14 @@ impl NyxRailSurface {
             };
         self.bt_icon
             .set_icon_name(Some(resolve_first_available_icon(bt_candidates)));
-        self.bt_icon.set_opacity(bt_opacity);
+        if bt_dim {
+            self.bt_icon.add_css_class("dim");
+        } else {
+            self.bt_icon.remove_css_class("dim");
+        }
         self.bt_btn.set_tooltip_text(Some(&bt_tip));
+        self.bt_btn
+            .update_property(&[gtk4::accessible::Property::Label(&bt_tip)]);
 
         // Perf mode symbolic icon & localized live tooltip (leaf / gauge / rocket / gamepad)
         self.perf_icon
@@ -1061,28 +1208,36 @@ impl NyxRailSurface {
             ),
         };
         self.perf_btn.set_tooltip_text(Some(&perf_tip));
+        self.perf_btn
+            .update_property(&[gtk4::accessible::Property::Label(&perf_tip)]);
 
         let mpris_playing = model
             .mpris
             .as_ref()
             .is_some_and(|t| t.status == MprisPlaybackStatus::Playing);
         self.mpris_btn.set_visible(mpris_playing);
-        if let Some(ref track) = model.mpris {
-            let mpris_tip = match loc {
+        let mpris_tip = if let Some(ref track) = model.mpris {
+            match loc {
                 UiLocale::ZhCn => format!("{} — {}（点击播放或暂停）", track.title, track.artist),
                 UiLocale::EnUs => {
                     format!("{} — {} (Click to play/pause)", track.title, track.artist)
                 }
-            };
-            self.mpris_btn.set_tooltip_text(Some(&mpris_tip));
-        }
+            }
+        } else {
+            tr(loc, "媒体播放控制", "Media Playback").to_string()
+        };
+        self.mpris_btn.set_tooltip_text(Some(&mpris_tip));
+        self.mpris_btn
+            .update_property(&[gtk4::accessible::Property::Label(&mpris_tip)]);
 
         let show_perf_badge = matches!(
             model.snapshot.perf_mode,
             PerfMode::Performance | PerfMode::Gaming
         );
         self.perf_mode_badge
-            .set_text(model.snapshot.perf_mode.label(loc));
+            .set_icon_name(Some(perf_mode_icon_name(model.snapshot.perf_mode)));
+        self.perf_mode_badge
+            .set_tooltip_text(Some(model.snapshot.perf_mode.label(loc)));
         self.perf_mode_badge.set_visible(show_perf_badge);
         self.awake_dot.set_visible(model.snapshot.idle_inhibited);
         self.activity_capsule
@@ -1114,38 +1269,56 @@ impl NyxRailSurface {
 
     pub fn sync_recording_pill(&self, model: &ShellModel) {
         let loc = model.locale();
-        if !model.snapshot.recording_active {
-            self.record_pill_btn.set_visible(false);
-            self.record_pill_btn.remove_css_class("pulsing");
-            return;
-        }
-        let secs = model.recording_elapsed_ms / 1000;
-        let mm = secs / 60;
-        let ss = secs % 60;
-        let horizontal = self.current_edge.get().is_horizontal();
-        let label = if horizontal {
-            match loc {
-                UiLocale::ZhCn => format!("● 录制 {mm:02}:{ss:02}"),
-                UiLocale::EnUs => format!("● REC {mm:02}:{ss:02}"),
-            }
-        } else {
-            format!("● {mm:02}:{ss:02}")
-        };
-        self.record_pill_btn.set_label(&label);
-        self.record_pill_btn.set_tooltip_text(Some(tr(
+        self.locale.set(loc);
+        self.recording_state
+            .set((model.snapshot.recording_active, model.recording_elapsed_ms));
+        render_recording_pill(
+            &self.record_pill_btn,
+            model.snapshot.recording_active,
+            model.recording_elapsed_ms,
+            self.current_edge.get().is_horizontal(),
+            self.current_rail_w.get(),
             loc,
-            "正在硬件录屏 · 点击停止并保存 MP4",
-            "Hardware screen recording active · Click to stop & save MP4",
-        )));
-        if secs.is_multiple_of(2) {
-            self.record_pill_btn.add_css_class("pulsing");
-        } else {
-            self.record_pill_btn.remove_css_class("pulsing");
-        }
-        self.record_pill_btn.set_visible(true);
+        );
     }
 
     fn rebuild_workspaces(&self, model: &ShellModel) {
+        let loc = model.locale();
+        let horizontal = self.current_edge.get().is_horizontal();
+        let rail_w = self.current_rail_w.get();
+        let dims = RailCellDims::for_rail(rail_w);
+        let connected = model.niri.connected;
+
+        let mut hasher = DefaultHasher::new();
+        loc.as_code().hash(&mut hasher);
+        horizontal.hash(&mut hasher);
+        rail_w.hash(&mut hasher);
+        connected.hash(&mut hasher);
+        model.niri.workspaces.len().hash(&mut hasher);
+        if model.niri.workspaces.is_empty() {
+            model.snapshot.active_workspace_id.hash(&mut hasher);
+        } else {
+            for ws in &model.niri.workspaces {
+                ws.id.hash(&mut hasher);
+                ws.idx.hash(&mut hasher);
+                ws.name.hash(&mut hasher);
+                ws.is_urgent.hash(&mut hasher);
+                ws.is_active.hash(&mut hasher);
+                ws.is_focused.hash(&mut hasher);
+                ws.active_window_id.is_some().hash(&mut hasher);
+                if ws.is_focused || ws.is_active {
+                    let pips = model.niri.workspace_column_pips(ws.id);
+                    pips.total_columns.hash(&mut hasher);
+                    pips.focused_column.hash(&mut hasher);
+                }
+            }
+        }
+        let sig = hasher.finish();
+        if self.workspaces_sig.get() == sig {
+            return;
+        }
+        self.workspaces_sig.set(sig);
+
         clear_box_children(&self.workspaces_box);
 
         let fallback_workspaces: Vec<NiriWorkspace>;
@@ -1168,11 +1341,17 @@ impl NyxRailSurface {
             &model.niri.workspaces
         };
 
-        let horizontal = self.current_edge.get().is_horizontal();
-
         for ws in list {
             let btn = gtk4::Button::new();
             btn.add_css_class("nyx-rail-workspace");
+            if horizontal {
+                btn.set_size_request(-1, dims.cell_dim);
+            } else {
+                btn.set_size_request(dims.cell_dim, -1);
+            }
+            if !connected {
+                btn.add_css_class("disconnected");
+            }
             btn.set_cursor_from_name(Some("pointer"));
             if ws.is_focused || ws.is_active {
                 btn.add_css_class("active");
@@ -1193,6 +1372,10 @@ impl NyxRailSurface {
             );
             pill_box.set_halign(gtk4::Align::Center);
             pill_box.set_valign(gtk4::Align::Center);
+            if horizontal {
+                pill_box.set_margin_start(6);
+                pill_box.set_margin_end(6);
+            }
 
             let num_lbl = gtk4::Label::new(Some(&format!("{:02}", ws.idx)));
             num_lbl.add_css_class("nyx-workspace-index");
@@ -1217,9 +1400,22 @@ impl NyxRailSurface {
             }
 
             btn.set_child(Some(&pill_box));
+            let ws_tip = match (connected, ws.name.as_deref().map(str::trim).filter(|s| !s.is_empty())) {
+                (false, _) => match loc {
+                    UiLocale::ZhCn => format!("工作区 {:02}（未连接 Niri）", ws.idx),
+                    UiLocale::EnUs => format!("Workspace {:02} (Niri offline)", ws.idx),
+                },
+                (true, Some(name)) => format!("{:02} · {name}", ws.idx),
+                (true, None) => match loc {
+                    UiLocale::ZhCn => format!("工作区 {:02}", ws.idx),
+                    UiLocale::EnUs => format!("Workspace {:02}", ws.idx),
+                },
+            };
+            btn.set_tooltip_text(Some(&ws_tip));
+            btn.update_property(&[gtk4::accessible::Property::Label(&ws_tip)]);
+
             let ws_id = ws.id;
             let ws_idx = ws.idx;
-            let connected = model.niri.connected;
             let tx = self.ui_tx.clone();
             btn.connect_clicked(move |_| {
                 if connected {
@@ -1235,20 +1431,46 @@ impl NyxRailSurface {
 
     /// Render live Running Applications Strip (`.nyx-app-dock-btn`) right after workspaces.
     fn rebuild_running_apps(&self, model: &ShellModel) {
-        clear_box_children(&self.running_apps_box);
-        if model.niri.windows.is_empty() {
-            self.running_apps_box.set_visible(false);
+        if self.active_popover.borrow().is_some() {
             return;
         }
-        self.running_apps_box.set_visible(true);
-
         let loc = model.locale();
+        let horizontal = self.current_edge.get().is_horizontal();
+        let rail_w = self.current_rail_w.get();
+        let dims = RailCellDims::for_rail(rail_w);
         let mut sorted_wins: Vec<&NiriWindow> = model.niri.windows.values().collect();
         sorted_wins.sort_by(|a, b| {
             a.workspace_id
                 .cmp(&b.workspace_id)
                 .then_with(|| a.id.cmp(&b.id))
         });
+
+        let mut hasher = DefaultHasher::new();
+        loc.as_code().hash(&mut hasher);
+        horizontal.hash(&mut hasher);
+        rail_w.hash(&mut hasher);
+        model.desktop_apps.len().hash(&mut hasher);
+        model.desktop_apps_gen.hash(&mut hasher);
+        sorted_wins.len().hash(&mut hasher);
+        for w in &sorted_wins {
+            w.id.hash(&mut hasher);
+            w.app_id.hash(&mut hasher);
+            w.title.hash(&mut hasher);
+            w.is_focused.hash(&mut hasher);
+            w.workspace_id.hash(&mut hasher);
+        }
+        let sig = hasher.finish();
+        if self.apps_sig.get() == sig {
+            return;
+        }
+        self.apps_sig.set(sig);
+
+        clear_box_children(&self.running_apps_box);
+        if sorted_wins.is_empty() {
+            self.running_apps_box.set_visible(false);
+            return;
+        }
+        self.running_apps_box.set_visible(true);
 
         let mut groups: Vec<(String, Vec<NiriWindow>)> = Vec::new();
         for win in sorted_wins {
@@ -1265,6 +1487,7 @@ impl NyxRailSurface {
             }
         }
 
+        let total_groups = groups.len();
         for (_key, wins) in groups.into_iter().take(12) {
             let any_focused = wins.iter().any(|w| w.is_focused);
             let primary_win = wins
@@ -1278,6 +1501,11 @@ impl NyxRailSurface {
 
             let btn = gtk4::Button::new();
             btn.add_css_class("nyx-app-dock-btn");
+            if horizontal {
+                btn.set_size_request(-1, dims.cell_dim);
+            } else {
+                btn.set_size_request(dims.cell_dim, dims.cell_dim);
+            }
             btn.set_cursor_from_name(Some("pointer"));
             if any_focused {
                 btn.add_css_class("focused");
@@ -1288,7 +1516,7 @@ impl NyxRailSurface {
             content.set_valign(gtk4::Align::Center);
 
             let img = build_app_dock_icon(app_entry, primary_win.app_id.as_deref());
-            img.set_pixel_size(18);
+            img.set_pixel_size(20);
             content.append(&img);
 
             let pips_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
@@ -1313,12 +1541,17 @@ impl NyxRailSurface {
                 .as_deref()
                 .filter(|t| !t.trim().is_empty())
                 .unwrap_or(&app_name);
-            let tip = if wins.len() > 1 {
+            let base_tip = if wins.len() > 1 {
                 format!("{title_str} ({})", wins.len())
             } else {
                 title_str.to_string()
             };
+            let tip = match loc {
+                UiLocale::ZhCn => format!("{base_tip} · 中键关闭窗口"),
+                UiLocale::EnUs => format!("{base_tip} · Middle-click to close"),
+            };
             btn.set_tooltip_text(Some(&tip));
+            btn.update_property(&[gtk4::accessible::Property::Label(&tip)]);
 
             // Left-click: focus or cycle window in group
             let next_focus_id = if let Some(pos) = wins.iter().position(|w| w.is_focused) {
@@ -1351,12 +1584,14 @@ impl NyxRailSurface {
                 let tx = self.ui_tx.clone();
                 let btn_ref = btn.clone();
                 let pop_slot = Rc::clone(&self.active_popover);
+                let win_ref = self.window.clone();
                 let wins_for_menu = wins.clone();
                 let right = gtk4::GestureClick::new();
                 right.set_button(3);
                 right.connect_released(move |_, _, _, _| {
                     show_app_dock_context_popover(
                         &btn_ref,
+                        &win_ref,
                         &wins_for_menu,
                         target_close_id,
                         loc,
@@ -1369,10 +1604,66 @@ impl NyxRailSurface {
 
             self.running_apps_box.append(&btn);
         }
+
+        if total_groups > 12 {
+            let overflow = total_groups - 12;
+            let more_btn = gtk4::Button::with_label(&format!("+{overflow}"));
+            more_btn.add_css_class("nyx-app-dock-btn");
+            more_btn.add_css_class("nyx-tabular");
+            if horizontal {
+                more_btn.set_size_request(-1, dims.cell_dim);
+            } else {
+                more_btn.set_size_request(dims.cell_dim, dims.cell_dim);
+            }
+            more_btn.set_cursor_from_name(Some("pointer"));
+            let more_tip = match loc {
+                UiLocale::ZhCn => format!("还有 {overflow} 个运行中应用 · 点击进入概览"),
+                UiLocale::EnUs => format!("{overflow} more running apps · Click for overview"),
+            };
+            more_btn.set_tooltip_text(Some(&more_tip));
+            more_btn.update_property(&[gtk4::accessible::Property::Label(&more_tip)]);
+            let tx = self.ui_tx.clone();
+            more_btn.connect_clicked(move |_| {
+                let _ = tx.send(UiEvent::ToggleOverview);
+            });
+            self.running_apps_box.append(&more_btn);
+        }
     }
 
     /// Render live SNI System Tray icons (`.nyx-tray-pod` / `.nyx-tray-btn`).
     fn rebuild_tray(&self, model: &ShellModel) {
+        if self.active_popover.borrow().is_some() {
+            return;
+        }
+        let rail_w = self.current_rail_w.get();
+        let dims = RailCellDims::for_rail(rail_w);
+        let mut hasher = DefaultHasher::new();
+        rail_w.hash(&mut hasher);
+        model.tray_items.len().hash(&mut hasher);
+        for item in &model.tray_items {
+            item.registered_id.hash(&mut hasher);
+            item.id.hash(&mut hasher);
+            item.title.hash(&mut hasher);
+            item.label.hash(&mut hasher);
+            item.icon_name.hash(&mut hasher);
+            item.attention_icon_name.hash(&mut hasher);
+            item.icon_theme_path.hash(&mut hasher);
+            item.menu_path.hash(&mut hasher);
+            item.item_is_menu.hash(&mut hasher);
+            (item.status as u8).hash(&mut hasher);
+            item.effective_tooltip_text().hash(&mut hasher);
+            if let Some(ref pix) = item.icon_pixmap {
+                pix.width.hash(&mut hasher);
+                pix.height.hash(&mut hasher);
+                pix.rgba8.len().hash(&mut hasher);
+            }
+        }
+        let sig = hasher.finish();
+        if self.tray_sig.get() == sig {
+            return;
+        }
+        self.tray_sig.set(sig);
+
         clear_box_children(&self.tray_box);
         self.tray_buttons.borrow_mut().clear();
 
@@ -1382,23 +1673,29 @@ impl NyxRailSurface {
         }
         self.tray_box.set_visible(true);
 
+        let mut added_paths = self.added_icon_search_paths.borrow_mut();
+
         for item in &model.tray_items {
             if item.status == SniItemStatus::Passive {
                 // Render Passive items subtly or normally so tray count matches visible controls
             }
             let btn = gtk4::Button::new();
             btn.add_css_class("nyx-tray-btn");
+            btn.set_size_request(dims.pod_btn_dim, dims.pod_btn_dim);
             btn.set_cursor_from_name(Some("pointer"));
             if item.status == SniItemStatus::NeedsAttention {
                 btn.add_css_class("attention");
             }
 
-            let child_widget = build_sni_tray_widget(item);
+            let child_widget = build_sni_tray_widget(item, &mut added_paths);
             btn.set_child(Some(&child_widget));
 
             let tip = item.effective_tooltip_text();
             if !tip.is_empty() {
                 btn.set_tooltip_text(Some(&tip));
+                btn.update_property(&[gtk4::accessible::Property::Label(&tip)]);
+            } else {
+                btn.update_property(&[gtk4::accessible::Property::Label(&item.id)]);
             }
 
             let reg_id = item.registered_id.clone();
@@ -1410,7 +1707,9 @@ impl NyxRailSurface {
                 let tx = self.ui_tx.clone();
                 let rid = reg_id.clone();
                 let mp = menu_path.clone();
+                let btn_ref = btn.clone();
                 btn.connect_clicked(move |_| {
+                    let (x, y) = tray_anchor_coords(&btn_ref, None);
                     if item_is_menu {
                         if let Some(ref path) = mp {
                             let _ = tx.send(UiEvent::TrayFetchMenu {
@@ -1420,15 +1719,15 @@ impl NyxRailSurface {
                         } else {
                             let _ = tx.send(UiEvent::TrayContextMenu {
                                 registered_id: rid.clone(),
-                                x: 0,
-                                y: 0,
+                                x,
+                                y,
                             });
                         }
                     } else {
                         let _ = tx.send(UiEvent::TrayActivate {
                             registered_id: rid.clone(),
-                            x: 0,
-                            y: 0,
+                            x,
+                            y,
                         });
                     }
                 });
@@ -1438,13 +1737,15 @@ impl NyxRailSurface {
             {
                 let tx = self.ui_tx.clone();
                 let rid = reg_id.clone();
+                let btn_ref = btn.clone();
                 let mid = gtk4::GestureClick::new();
                 mid.set_button(2);
-                mid.connect_released(move |_, _, _, _| {
+                mid.connect_released(move |_, _, lx, ly| {
+                    let (x, y) = tray_anchor_coords(&btn_ref, Some((lx, ly)));
                     let _ = tx.send(UiEvent::TraySecondaryActivate {
                         registered_id: rid.clone(),
-                        x: 0,
-                        y: 0,
+                        x,
+                        y,
                     });
                 });
                 btn.add_controller(mid);
@@ -1455,19 +1756,21 @@ impl NyxRailSurface {
                 let tx = self.ui_tx.clone();
                 let rid = reg_id.clone();
                 let mp = menu_path;
+                let btn_ref = btn.clone();
                 let right = gtk4::GestureClick::new();
                 right.set_button(3);
-                right.connect_released(move |_, _, _, _| {
+                right.connect_released(move |_, _, lx, ly| {
                     if let Some(ref path) = mp {
                         let _ = tx.send(UiEvent::TrayFetchMenu {
                             registered_id: rid.clone(),
                             menu_path: path.clone(),
                         });
                     } else {
+                        let (x, y) = tray_anchor_coords(&btn_ref, Some((lx, ly)));
                         let _ = tx.send(UiEvent::TrayContextMenu {
                             registered_id: rid.clone(),
-                            x: 0,
-                            y: 0,
+                            x,
+                            y,
                         });
                     }
                 });
@@ -1553,6 +1856,7 @@ impl NyxRailSurface {
         popover.set_child(Some(&menu_box));
         popover.set_parent(&anchor_btn);
         let slot_cleanup = Rc::clone(&self.active_popover);
+        let win_cleanup = self.window.clone();
         popover.connect_closed(move |pop| {
             let matches_self = slot_cleanup
                 .borrow()
@@ -1560,10 +1864,19 @@ impl NyxRailSurface {
                 .is_some_and(|cur| cur == pop);
             if matches_self {
                 let _ = slot_cleanup.borrow_mut().take();
+                if gtk4_layer_shell::is_supported()
+                    && win_cleanup.keyboard_mode() != KeyboardMode::None
+                {
+                    win_cleanup.set_keyboard_mode(KeyboardMode::None);
+                }
             }
             pop.unparent();
         });
         *self.active_popover.borrow_mut() = Some(popover.clone());
+        if gtk4_layer_shell::is_supported() && self.window.keyboard_mode() != KeyboardMode::OnDemand
+        {
+            self.window.set_keyboard_mode(KeyboardMode::OnDemand);
+        }
         popover.popup();
     }
 }
@@ -1625,16 +1938,8 @@ fn append_dbusmenu_children(
             continue;
         }
 
-        let prefix = match (node.toggle_type, node.toggle_state) {
-            (TrayMenuToggleType::Checkmark, Some(true)) => "✓ ",
-            (TrayMenuToggleType::Checkmark, _) => "  ",
-            (TrayMenuToggleType::Radio, Some(true)) => "● ",
-            (TrayMenuToggleType::Radio, _) => "○ ",
-            (TrayMenuToggleType::None, _) => "",
-        };
-
         let row_btn = gtk4::Button::new();
-        row_btn.add_css_class("nyx-action-btn");
+        row_btn.add_css_class("nyx-menu-row");
         if node.disposition.as_deref() == Some("alert") {
             row_btn.add_css_class("destructive");
         }
@@ -1642,16 +1947,33 @@ fn append_dbusmenu_children(
         row_btn.set_margin_start((depth * 10) as i32);
 
         let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        if node.toggle_type != TrayMenuToggleType::None {
+            let mark = match (node.toggle_type, node.toggle_state) {
+                (TrayMenuToggleType::Checkmark, Some(true)) => "✓",
+                (TrayMenuToggleType::Checkmark, _) => "",
+                (TrayMenuToggleType::Radio, Some(true)) => "●",
+                (TrayMenuToggleType::Radio, _) => "○",
+                (TrayMenuToggleType::None, _) => "",
+            };
+            let chk = gtk4::Label::new(Some(mark));
+            chk.set_width_chars(2);
+            chk.set_xalign(0.5);
+            hbox.append(&chk);
+        }
         if let Some(ref ic) = node.icon_name {
             let img = gtk4::Image::from_icon_name(ic);
-            img.set_pixel_size(14);
+            img.set_pixel_size(16);
             hbox.append(&img);
         }
-        let lbl = gtk4::Label::new(Some(&format!("{prefix}{}", node.label.trim())));
+        let clean_label = node.label.trim();
+        let lbl = gtk4::Label::new(Some(clean_label));
         lbl.set_halign(gtk4::Align::Start);
+        lbl.set_xalign(0.0);
+        lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         lbl.set_hexpand(true);
         hbox.append(&lbl);
         row_btn.set_child(Some(&hbox));
+        row_btn.set_tooltip_text(Some(clean_label));
 
         let rid = registered_id.to_string();
         let mp = menu_path.to_string();
@@ -1674,6 +1996,7 @@ fn append_dbusmenu_children(
 
 fn show_app_dock_context_popover(
     anchor_btn: &gtk4::Button,
+    rail_window: &gtk4::ApplicationWindow,
     wins: &[NiriWindow],
     target_close_id: u64,
     locale: UiLocale,
@@ -1700,12 +2023,18 @@ fn show_app_dock_context_popover(
                 .filter(|s| !s.is_empty())
                 .or(w.app_id.as_deref())
                 .unwrap_or(tr(locale, "窗口", "Window"));
-            let wbtn = gtk4::Button::with_label(&format!(
+            let wbtn = gtk4::Button::new();
+            wbtn.add_css_class("nyx-menu-row");
+            let row_lbl = gtk4::Label::new(Some(&format!(
                 "{}{}",
                 if w.is_focused { "● " } else { "○ " },
-                title.chars().take(36).collect::<String>()
-            ));
-            wbtn.add_css_class("nyx-action-btn");
+                title
+            )));
+            row_lbl.set_xalign(0.0);
+            row_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            row_lbl.set_max_width_chars(32);
+            wbtn.set_child(Some(&row_lbl));
+            wbtn.set_tooltip_text(Some(title));
             let wid = w.id;
             let pop_c = popover.clone();
             let tx_c = tx.clone();
@@ -1719,7 +2048,7 @@ fn show_app_dock_context_popover(
     }
 
     let focus_btn = gtk4::Button::with_label(tr(locale, "聚焦窗口", "Focus Window"));
-    focus_btn.add_css_class("nyx-action-btn");
+    focus_btn.add_css_class("nyx-menu-row");
     {
         let pop_c = popover.clone();
         let tx_c = tx.clone();
@@ -1731,7 +2060,7 @@ fn show_app_dock_context_popover(
     vbox.append(&focus_btn);
 
     let close_btn = gtk4::Button::with_label(tr(locale, "关闭窗口", "Close Window"));
-    close_btn.add_css_class("nyx-action-btn");
+    close_btn.add_css_class("nyx-menu-row");
     close_btn.add_css_class("destructive");
     {
         let pop_c = popover.clone();
@@ -1746,6 +2075,7 @@ fn show_app_dock_context_popover(
     popover.set_child(Some(&vbox));
     popover.set_parent(anchor_btn);
     let slot_cleanup = Rc::clone(slot);
+    let win_cleanup = rail_window.clone();
     popover.connect_closed(move |pop| {
         let matches_self = slot_cleanup
             .borrow()
@@ -1753,10 +2083,17 @@ fn show_app_dock_context_popover(
             .is_some_and(|cur| cur == pop);
         if matches_self {
             let _ = slot_cleanup.borrow_mut().take();
+            if gtk4_layer_shell::is_supported() && win_cleanup.keyboard_mode() != KeyboardMode::None
+            {
+                win_cleanup.set_keyboard_mode(KeyboardMode::None);
+            }
         }
         pop.unparent();
     });
     *slot.borrow_mut() = Some(popover.clone());
+    if gtk4_layer_shell::is_supported() && rail_window.keyboard_mode() != KeyboardMode::OnDemand {
+        rail_window.set_keyboard_mode(KeyboardMode::OnDemand);
+    }
     popover.popup();
 }
 
@@ -1858,7 +2195,10 @@ fn find_icon_in_theme_path(theme_dir: &Path, icon_name: &str) -> Option<PathBuf>
     None
 }
 
-fn build_sni_tray_widget(item: &SniItemSnapshot) -> gtk4::Widget {
+fn build_sni_tray_widget(
+    item: &SniItemSnapshot,
+    added_paths: &mut HashSet<PathBuf>,
+) -> gtk4::Widget {
     // Support text-label tray items (e.g. Fcitx5 with `PreferTextIcon=True` exposing `"中"` / `"EN"`).
     if let Some(ref raw_label) = item.label {
         let short = raw_label.trim();
@@ -1868,7 +2208,7 @@ fn build_sni_tray_widget(item: &SniItemSnapshot) -> gtk4::Widget {
             return lbl.upcast();
         }
     }
-    let (img, pixel_size) = build_sni_tray_image(item);
+    let (img, pixel_size) = build_sni_tray_image(item, added_paths);
     img.set_pixel_size(pixel_size);
     img.upcast()
 }
@@ -1877,7 +2217,10 @@ fn sni_pixmap_has_visible_pixels(rgba8: &[u8]) -> bool {
     rgba8.as_chunks::<4>().0.iter().any(|px| px[3] > 8)
 }
 
-fn build_sni_tray_image(item: &SniItemSnapshot) -> (gtk4::Image, i32) {
+fn build_sni_tray_image(
+    item: &SniItemSnapshot,
+    added_paths: &mut HashSet<PathBuf>,
+) -> (gtk4::Image, i32) {
     let preferred_name = if item.status == SniItemStatus::NeedsAttention {
         item.attention_icon_name
             .as_deref()
@@ -1895,14 +2238,16 @@ fn build_sni_tray_image(item: &SniItemSnapshot) -> (gtk4::Image, i32) {
     if !preferred_name.is_empty() {
         let as_path = Path::new(preferred_name);
         if as_path.is_file() {
-            return (gtk4::Image::from_file(as_path), 18);
+            return (gtk4::Image::from_file(as_path), 16);
         }
         if let Some(ref theme_path) = item.icon_theme_path {
             let tp = Path::new(theme_path);
             if let Some(found) = find_icon_in_theme_path(tp, preferred_name) {
-                return (gtk4::Image::from_file(found), 18);
+                return (gtk4::Image::from_file(found), 16);
             }
-            if let Some(display) = gdk4::Display::default() {
+            if added_paths.insert(tp.to_path_buf())
+                && let Some(display) = gdk4::Display::default()
+            {
                 let icon_theme = gtk4::IconTheme::for_display(&display);
                 icon_theme.add_search_path(tp);
             }
@@ -1942,7 +2287,7 @@ fn build_sni_tray_image(item: &SniItemSnapshot) -> (gtk4::Image, i32) {
             let icon_theme = gtk4::IconTheme::for_display(&display);
             for cand in &candidates {
                 if !cand.is_empty() && icon_theme.has_icon(cand) {
-                    let px = if cand.ends_with("-symbolic") { 16 } else { 18 };
+                    let px = 16;
                     return (gtk4::Image::from_icon_name(cand), px);
                 }
             }
@@ -1952,21 +2297,20 @@ fn build_sni_tray_image(item: &SniItemSnapshot) -> (gtk4::Image, i32) {
     if let Some(ref pix) = item.icon_pixmap
         && pix.width > 0
         && pix.height > 0
+        && let Some(stride) = (pix.width as usize).checked_mul(4)
+        && let Some(required_len) = stride.checked_mul(pix.height as usize)
+        && let Some(slice) = pix.rgba8.get(..required_len)
+        && sni_pixmap_has_visible_pixels(slice)
     {
-        let stride = (pix.width as usize) * 4;
-        if pix.rgba8.len() >= stride * (pix.height as usize)
-            && sni_pixmap_has_visible_pixels(&pix.rgba8[..stride * (pix.height as usize)])
-        {
-            let bytes = glib::Bytes::from(&pix.rgba8);
-            let tex = gdk4::MemoryTexture::new(
-                pix.width as i32,
-                pix.height as i32,
-                gdk4::MemoryFormat::R8g8b8a8,
-                &bytes,
-                stride,
-            );
-            return (gtk4::Image::from_paintable(Some(&tex)), 18);
-        }
+        let bytes = glib::Bytes::from(&pix.rgba8);
+        let tex = gdk4::MemoryTexture::new(
+            pix.width as i32,
+            pix.height as i32,
+            gdk4::MemoryFormat::R8g8b8a8,
+            &bytes,
+            stride,
+        );
+        return (gtk4::Image::from_paintable(Some(&tex)), 16);
     }
 
     if is_fcitx {
@@ -1976,7 +2320,7 @@ fn build_sni_tray_image(item: &SniItemSnapshot) -> (gtk4::Image, i32) {
             "org.fcitx.Fcitx5",
             "input-keyboard-symbolic",
         ]);
-        let px = if fb.ends_with("-symbolic") { 16 } else { 18 };
+        let px = 16;
         return (gtk4::Image::from_icon_name(fb), px);
     }
 
@@ -2277,30 +2621,88 @@ fn render_monitor_cell(
     }
 }
 
+fn render_recording_pill(
+    record_pill_btn: &gtk4::Button,
+    active: bool,
+    elapsed_ms: u64,
+    horizontal: bool,
+    rail_w: i32,
+    loc: UiLocale,
+) {
+    if !active {
+        record_pill_btn.set_visible(false);
+        record_pill_btn.remove_css_class("pulsing");
+        return;
+    }
+    let secs = elapsed_ms / 1000;
+    let mm = secs / 60;
+    let ss = secs % 60;
+    let dims = RailCellDims::for_rail(rail_w);
+    if horizontal {
+        let label = match loc {
+            UiLocale::ZhCn => format!("● 录制 {mm:02}:{ss:02}"),
+            UiLocale::EnUs => format!("● REC {mm:02}:{ss:02}"),
+        };
+        record_pill_btn.set_label(&label);
+        record_pill_btn.set_size_request(-1, dims.pod_btn_dim);
+    } else {
+        let rec_icon = gtk4::Image::from_icon_name(resolve_first_available_icon(&[
+            "media-record-symbolic",
+            "radio-checked-symbolic",
+            "media-playback-stop-symbolic",
+        ]));
+        rec_icon.set_pixel_size(if rail_w <= 46 { 12 } else { 16 });
+        record_pill_btn.set_child(Some(&rec_icon));
+        record_pill_btn.set_size_request(dims.compact_record_dim, dims.compact_record_dim.min(28));
+    }
+    let tip = match loc {
+        UiLocale::ZhCn => format!("正在录制 {mm:02}:{ss:02} · 点击停止并保存"),
+        UiLocale::EnUs => format!("Recording {mm:02}:{ss:02} · Click to stop & save"),
+    };
+    record_pill_btn.set_tooltip_text(Some(&tip));
+    record_pill_btn.update_property(&[gtk4::accessible::Property::Label(&tip)]);
+    if secs.is_multiple_of(2) {
+        record_pill_btn.add_css_class("pulsing");
+    } else {
+        record_pill_btn.remove_css_class("pulsing");
+    }
+    record_pill_btn.set_visible(true);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit_rail_geometry(
     window: &gtk4::ApplicationWindow,
     root_center: &gtk4::CenterBox,
     start_box: &gtk4::Box,
+    brand_btn: &gtk4::Button,
     workspaces_box: &gtk4::Box,
     running_apps_box: &gtk4::Box,
     center_box: &gtk4::Box,
+    clock_btn: &gtk4::Button,
     clock_box: &gtk4::Box,
     clock_hh_label: &gtk4::Label,
     clock_mm_label: &gtk4::Label,
     clock_day_label: &gtk4::Label,
     clock_inline_label: &gtk4::Label,
+    record_pill_btn: &gtk4::Button,
+    recording_active: bool,
+    recording_elapsed_ms: u64,
+    loc: UiLocale,
     activity_capsule: &gtk4::Box,
+    mpris_btn: &gtk4::Button,
     telemetry_pod: &gtk4::Box,
     monitor_cells: &[MonitorCell; 4],
     tray_box: &gtk4::Box,
     controls_pod: &gtk4::Box,
     actions_pod: &gtk4::Box,
+    pod_buttons: &[&gtk4::Button],
+    notif_btn: &gtk4::Button,
     notif_box: &gtk4::Box,
     end_box: &gtk4::Box,
     edge: DockEdge,
     rail_w: i32,
     inset: i32,
+    gap: i32,
     remap_for_edge_change: bool,
 ) {
     for cls in ["edge-left", "edge-right", "edge-top", "edge-bottom"] {
@@ -2309,6 +2711,7 @@ fn commit_rail_geometry(
     root_center.add_css_class(edge.css_class());
 
     let horizontal = edge.is_horizontal();
+    let dims = RailCellDims::for_rail(rail_w);
     let orient = if horizontal {
         gtk4::Orientation::Horizontal
     } else {
@@ -2317,12 +2720,43 @@ fn commit_rail_geometry(
 
     window.set_default_size(
         if horizontal { 0 } else { rail_w },
-        if horizontal { 44 } else { 0 },
+        if horizontal { rail_w } else { 0 },
     );
     root_center.set_size_request(
         if horizontal { -1 } else { rail_w },
-        if horizontal { 44 } else { -1 },
+        if horizontal { rail_w } else { -1 },
     );
+
+    brand_btn.set_size_request(dims.cell_dim, dims.cell_dim);
+    clock_btn.set_size_request(
+        if horizontal { -1 } else { dims.cell_dim },
+        if horizontal { dims.cell_dim } else { -1 },
+    );
+    render_recording_pill(
+        record_pill_btn,
+        recording_active,
+        recording_elapsed_ms,
+        horizontal,
+        rail_w,
+        loc,
+    );
+    mpris_btn.set_size_request(dims.pod_btn_dim, dims.pod_btn_dim);
+    for btn in pod_buttons {
+        btn.set_size_request(dims.pod_btn_dim, dims.pod_btn_dim);
+    }
+    notif_btn.set_size_request(
+        if horizontal { -1 } else { dims.pod_btn_dim },
+        if horizontal { dims.pod_btn_dim } else { -1 },
+    );
+
+    let zone_gap = gap.max(4);
+    let item_gap = (zone_gap / 2).max(2);
+    for b in [start_box, center_box, end_box] {
+        b.set_spacing(zone_gap);
+    }
+    for b in [workspaces_box, running_apps_box] {
+        b.set_spacing(item_gap);
+    }
 
     for b in [
         start_box,
@@ -2341,6 +2775,10 @@ fn commit_rail_geometry(
         b.set_orientation(orient);
     }
     for cell in monitor_cells {
+        cell.btn.set_size_request(
+            if horizontal { -1 } else { dims.pod_btn_dim },
+            if horizontal { dims.pod_btn_dim.min(28) } else { -1 },
+        );
         cell.inner_box.set_orientation(orient);
         cell.inner_box.set_spacing(if horizontal { 4 } else { 0 });
     }
@@ -2398,5 +2836,127 @@ fn commit_rail_geometry(
     if remap_for_edge_change && window.is_visible() {
         window.set_visible(false);
         window.set_visible(true);
+    }
+}
+
+fn tray_anchor_coords(btn: &gtk4::Button, local_xy: Option<(f64, f64)>) -> (i32, i32) {
+    if let Some(native) = btn.native() {
+        let (tx, ty) = native.surface_transform();
+        let root_widget: &gtk4::Widget = native.upcast_ref();
+        if let Some((lx, ly)) = local_xy {
+            let pt = gtk4::graphene::Point::new(lx as f32, ly as f32);
+            if let Some(mapped) = btn.compute_point(root_widget, &pt) {
+                return (
+                    (f64::from(mapped.x()) + tx).round() as i32,
+                    (f64::from(mapped.y()) + ty).round() as i32,
+                );
+            }
+        }
+        if let Some(bounds) = btn.compute_bounds(root_widget) {
+            return (
+                (f64::from(bounds.x() + bounds.width() * 0.5) + tx).round() as i32,
+                (f64::from(bounds.y() + bounds.height() * 0.5) + ty).round() as i32,
+            );
+        }
+    }
+    local_xy
+        .map(|(lx, ly)| (lx.round() as i32, ly.round() as i32))
+        .unwrap_or((0, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use selandia_sys::{StateStore, UserDesktopState};
+    use tokio::sync::mpsc;
+
+    use super::{DockEdge, NyxRailSurface, RailCellDims, ShellModel};
+    use gtk4::prelude::*;
+
+    #[test]
+    fn rail_cell_dims_stay_within_vertical_44_48_52_budgets() {
+        for rail_w in [44, 48, 52] {
+            let dims = RailCellDims::for_rail(rail_w);
+            assert!(dims.cell_dim + 10 <= rail_w);
+            assert!(dims.compact_record_dim + 12 <= rail_w);
+            assert!(dims.pod_btn_dim + 14 <= rail_w);
+        }
+    }
+
+    #[test]
+    fn four_edge_and_width_presets_reflow_clock_recording_workspaces_and_telemetry_cleanly() {
+        crate::run_on_gtk_test_thread(|| {
+            if gtk4::init().is_err() {
+                return;
+            }
+            let app = gtk4::Application::builder()
+                .application_id("com.selandianyx.Shell.RailEdgeUnit")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let store = StateStore::open_in_memory().unwrap();
+            let mut model = ShellModel::new(true, store, UserDesktopState::default());
+            model.snapshot.recording_active = true;
+            model.recording_elapsed_ms = 75_000;
+            model.snapshot.unread_notifications = 12;
+
+            let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+            let mut rail = NyxRailSurface::new(&app, &model, ui_tx);
+
+            for rail_w in [44_u16, 48, 52] {
+                model.theme.geometry.rail_width_px = rail_w;
+                for (edge, expect_horiz) in [
+                    (DockEdge::Left, false),
+                    (DockEdge::Top, true),
+                    (DockEdge::Right, false),
+                    (DockEdge::Bottom, true),
+                ] {
+                    model.snapshot.rail_edge = edge;
+                    rail.apply_geometry_and_edge(&model, false);
+                    assert_eq!(rail.is_inline_clock_visible(), expect_horiz);
+                    assert_eq!(
+                        rail.root_orientation(),
+                        if expect_horiz {
+                            gtk4::Orientation::Horizontal
+                        } else {
+                            gtk4::Orientation::Vertical
+                        }
+                    );
+
+                    // Recording pill must immediately swap between `"● 录制 01:15"` label and compact icon.
+                    let rec_child = rail.record_pill_btn.child().expect("record pill child");
+                    assert_eq!(rec_child.downcast::<gtk4::Label>().is_ok(), expect_horiz);
+
+                    // Horizontal workspace pills must retain inner margins and horizontal pill_box orientation.
+                    let first_ws = rail
+                        .workspaces_box
+                        .first_child()
+                        .expect("at least fallback workspace");
+                    let ws_pill = first_ws
+                        .downcast::<gtk4::Button>()
+                        .unwrap()
+                        .child()
+                        .unwrap()
+                        .downcast::<gtk4::Box>()
+                        .unwrap();
+                    assert_eq!(
+                        ws_pill.orientation(),
+                        if expect_horiz {
+                            gtk4::Orientation::Horizontal
+                        } else {
+                            gtk4::Orientation::Vertical
+                        }
+                    );
+                    assert_eq!(ws_pill.margin_start(), if expect_horiz { 6 } else { 0 });
+
+                    // Telemetry cells stay within compact `44px` horizontal rail budget (`<= 28px` + pod/rail chrome).
+                    let (_req_w, req_h) = rail.monitor_cells[0].btn.size_request();
+                    if expect_horiz {
+                        assert!(req_h <= 28 && req_h + 15 <= i32::from(rail_w));
+                    } else {
+                        assert_eq!(req_h, -1);
+                    }
+                }
+            }
+        });
     }
 }

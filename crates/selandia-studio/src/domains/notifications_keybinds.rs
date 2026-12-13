@@ -5,13 +5,14 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gtk4::prelude::*;
 use selandia_design::{
     UiLocale as DesignLocale, contains_cjk, tr, validate_single_language_copy,
 };
-use selandia_ipc::{DaemonRequest, UiLocale};
+use selandia_ipc::{DaemonRequest, IpcClient, UiLocale};
 use selandia_sys::{
     NiriKeybind, NotificationRule, NotificationRuleAction, NotificationRuleEngine, StateStore,
     default_state_db_path, search_keybinds,
@@ -139,19 +140,73 @@ fn localize_rule_title_and_pattern(
     (title, safe_summary)
 }
 
-fn persist_notification_rules(runtime: &StudioRuntime, rules: &[NotificationRule]) {
+fn validate_notification_regex(pattern: &str) -> Result<(), ()> {
+    if pattern.is_empty() {
+        return Ok(());
+    }
+    glib::Regex::new(
+        pattern,
+        glib::RegexCompileFlags::MULTILINE,
+        glib::RegexMatchFlags::DEFAULT,
+    )
+    .map(|_| ())
+    .map_err(|_| ())
+}
+
+fn persist_notification_rules_with_feedback(
+    runtime: &StudioRuntime,
+    rules: &[NotificationRule],
+    coord: &DomainCoordinator,
+    status_lbl: &gtk4::Label,
+    success_msg: Option<&'static str>,
+    loc: UiLocale,
+) {
     if runtime.read_only_mode {
         return;
     }
     let snapshot = rules.to_vec();
-    runtime.tokio_rt.spawn(async move {
-        let mut store = StateStore::open_wal(default_state_db_path()).ok();
-        let json_path = NotificationRuleEngine::default_json_path();
-        let engine = NotificationRuleEngine::new(snapshot);
-        if let Err(err) = engine.save(store.as_mut(), Some(&json_path)) {
-            tracing::warn!(?err, "failed saving notification rules");
-        }
-    });
+    let lock = Arc::clone(&runtime.notif_write_lock);
+    let sock = runtime.socket_path.clone();
+    let reload_req = runtime.theme_state.borrow().build_reload_theme_request();
+    let coord_c = coord.clone();
+    let status_c = status_lbl.clone();
+    runtime.spawn_on_main(
+        async move {
+            let _guard = lock.lock().await;
+            let mut store = StateStore::open_wal(default_state_db_path()).ok();
+            let json_path = NotificationRuleEngine::default_json_path();
+            let engine = NotificationRuleEngine::new(snapshot);
+            if let Err(err) = engine.save(store.as_mut(), Some(&json_path)) {
+                tracing::warn!(?err, "failed saving notification rules");
+                return Err(());
+            }
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                IpcClient::send_oneshot(&sock, reload_req),
+            )
+            .await;
+            Ok(())
+        },
+        move |res| match res {
+            Ok(()) => {
+                status_c.remove_css_class("error");
+                if let Some(msg) = success_msg {
+                    status_c.set_text(msg);
+                    coord_c.toast(msg);
+                }
+            }
+            Err(()) => {
+                let err_msg = tr(
+                    loc,
+                    "保存通知规则失败，请检查本地存储权限。",
+                    "Failed saving notification rules to local store.",
+                );
+                status_c.add_css_class("error");
+                status_c.set_text(err_msg);
+                coord_c.toast(err_msg);
+            }
+        },
+    );
 }
 
 pub fn build_notifications_keybinds_domain(
@@ -192,18 +247,37 @@ pub fn build_notifications_keybinds_domain(
     );
     coord.register_card("notif-rules", &scroller, &rules_card);
 
+    let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
     let btn_dnd = make_pill_button(tr(loc, "切换勿扰模式", "Toggle Do Not Disturb"), false);
+    if runtime.read_only_mode {
+        btn_dnd.set_sensitive(false);
+        btn_dnd.set_tooltip_text(Some(ro_tip));
+    }
     {
         let rt = runtime.clone();
+        let coord_c = coord.clone();
         btn_dnd.connect_clicked(move |_| {
+            if rt.read_only_mode {
+                return;
+            }
             rt.send_daemon_ipc(DaemonRequest::DoNotDisturbToggle);
+            coord_c.toast(tr(loc, "已发送勿扰模式切换指令。", "Toggled Do Not Disturb mode."));
         });
     }
     let btn_clear = make_pill_button(tr(loc, "清空通知历史", "Clear Notifications"), false);
+    if runtime.read_only_mode {
+        btn_clear.set_sensitive(false);
+        btn_clear.set_tooltip_text(Some(ro_tip));
+    }
     {
         let rt = runtime.clone();
+        let coord_c = coord.clone();
         btn_clear.connect_clicked(move |_| {
+            if rt.read_only_mode {
+                return;
+            }
             rt.send_daemon_ipc(DaemonRequest::NotificationsClear);
+            coord_c.toast(tr(loc, "已清空通知历史记录。", "Cleared notification history."));
         });
     }
     rules_hdr.append(&btn_dnd);
@@ -219,21 +293,53 @@ pub fn build_notifications_keybinds_domain(
         .placeholder_text(tr(loc, "规则名称（可选）", "Rule name (optional)"))
         .hexpand(true)
         .build();
+    name_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "规则名称",
+        "Rule name",
+    ))]);
     let app_entry = gtk4::Entry::builder()
         .placeholder_text(tr(loc, "应用匹配正则（如：Steam）", "App regex (e.g. Steam)"))
         .hexpand(true)
         .build();
+    app_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "应用匹配正则",
+        "Application regex",
+    ))]);
     let summary_entry = gtk4::Entry::builder()
         .placeholder_text(tr(loc, "标题匹配正则（可选）", "Summary regex (optional)"))
         .hexpand(true)
         .build();
+    summary_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "标题匹配正则",
+        "Summary regex",
+    ))]);
 
     let action_list = gtk4::StringList::new(&action_choices(loc));
     let action_dd = gtk4::DropDown::new(Some(action_list), gtk4::Expression::NONE);
     action_dd.set_selected(0);
+    action_dd.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "匹配后执行动作",
+        "Rule action",
+    ))]);
     set_pointer(&action_dd);
 
     let btn_add_rule = make_pill_button(tr(loc, "添加规则", "Add Rule"), true);
+    if runtime.read_only_mode {
+        name_entry.set_sensitive(false);
+        app_entry.set_sensitive(false);
+        summary_entry.set_sensitive(false);
+        action_dd.set_sensitive(false);
+        btn_add_rule.set_sensitive(false);
+        name_entry.set_tooltip_text(Some(ro_tip));
+        app_entry.set_tooltip_text(Some(ro_tip));
+        summary_entry.set_tooltip_text(Some(ro_tip));
+        action_dd.set_tooltip_text(Some(ro_tip));
+        btn_add_rule.set_tooltip_text(Some(ro_tip));
+    }
 
     form_row.append(&name_entry);
     form_row.append(&app_entry);
@@ -242,11 +348,12 @@ pub fn build_notifications_keybinds_domain(
     form_row.append(&btn_add_rule);
     rules_body.append(&form_row);
 
-    let rules_status_lbl = gtk4::Label::new(Some(tr(
+    let default_rules_hint = tr(
         loc,
         "规则按顺序自上而下匹配，首条命中的启用规则立即生效。",
         "Rules evaluate top-to-bottom; the first matching enabled rule takes effect.",
-    )));
+    );
+    let rules_status_lbl = gtk4::Label::new(Some(default_rules_hint));
     rules_status_lbl.add_css_class("nyx-caption");
     rules_status_lbl.set_halign(gtk4::Align::Start);
     rules_body.append(&rules_status_lbl);
@@ -263,6 +370,8 @@ pub fn build_notifications_keybinds_domain(
         let state_ref = Rc::clone(&rules_state);
         let rt_base = runtime.clone();
         let slot_ref = Rc::clone(&rebuild_slot);
+        let coord_base = coord.clone();
+        let status_base = rules_status_lbl.clone();
 
         Rc::new(move || {
             clear_box_children(&list_container);
@@ -279,6 +388,8 @@ pub fn build_notifications_keybinds_domain(
                 return;
             }
 
+            let total = snapshot.len();
+            let ro = rt_base.read_only_mode;
             for (idx, rule) in snapshot.iter().enumerate() {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
                 row.add_css_class("nyx-stream-row");
@@ -287,7 +398,16 @@ pub fn build_notifications_keybinds_domain(
                 let sw = gtk4::Switch::new();
                 sw.set_active(rule.enabled);
                 sw.set_valign(gtk4::Align::Center);
+                sw.update_property(&[gtk4::accessible::Property::Label(tr(
+                    loc,
+                    "启用通知规则",
+                    "Enable notification rule",
+                ))]);
                 set_pointer(&sw);
+                if ro {
+                    sw.set_sensitive(false);
+                    sw.set_tooltip_text(Some(ro_tip));
+                }
 
                 let (disp_title, disp_pattern) = localize_rule_title_and_pattern(rule, idx, loc);
 
@@ -312,16 +432,47 @@ pub fn build_notifications_keybinds_domain(
                 act_badge.add_css_class("nyx-badge-accent");
                 act_badge.set_valign(gtk4::Align::Center);
 
+                let up_tip = tr(loc, "上移规则优先级", "Move rule up");
+                let up_btn = gtk4::Button::from_icon_name("go-up-symbolic");
+                up_btn.add_css_class("nyx-icon-btn");
+                up_btn.set_valign(gtk4::Align::Center);
+                up_btn.set_tooltip_text(Some(if ro { ro_tip } else { up_tip }));
+                up_btn.update_property(&[gtk4::accessible::Property::Label(up_tip)]);
+                up_btn.set_sensitive(!ro && idx > 0);
+                set_pointer(&up_btn);
+
+                let down_tip = tr(loc, "下移规则优先级", "Move rule down");
+                let down_btn = gtk4::Button::from_icon_name("go-down-symbolic");
+                down_btn.add_css_class("nyx-icon-btn");
+                down_btn.set_valign(gtk4::Align::Center);
+                down_btn.set_tooltip_text(Some(if ro { ro_tip } else { down_tip }));
+                down_btn.update_property(&[gtk4::accessible::Property::Label(down_tip)]);
+                down_btn.set_sensitive(!ro && idx + 1 < total);
+                set_pointer(&down_btn);
+
                 let del_btn = gtk4::Button::with_label(tr(loc, "删除", "Delete"));
-                del_btn.add_css_class("nyx-pill-btn");
                 del_btn.add_css_class("nyx-action-danger");
                 del_btn.set_valign(gtk4::Align::Center);
+                del_btn.update_property(&[gtk4::accessible::Property::Label(tr(
+                    loc,
+                    "删除通知规则",
+                    "Delete notification rule",
+                ))]);
                 set_pointer(&del_btn);
+                if ro {
+                    del_btn.set_sensitive(false);
+                    del_btn.set_tooltip_text(Some(ro_tip));
+                }
 
                 let rule_id_toggle = rule.id.clone();
                 let st_toggle = Rc::clone(&state_ref);
                 let rt_toggle = rt_base.clone();
+                let coord_toggle = coord_base.clone();
+                let status_toggle = status_base.clone();
                 sw.connect_state_set(move |_, enabled| {
+                    if rt_toggle.read_only_mode {
+                        return glib::Propagation::Stop;
+                    }
                     {
                         let mut list = st_toggle.borrow_mut();
                         if let Some(target) = list.iter_mut().find(|r| r.id == rule_id_toggle) {
@@ -329,22 +480,131 @@ pub fn build_notifications_keybinds_domain(
                         }
                     }
                     let current = st_toggle.borrow();
-                    persist_notification_rules(&rt_toggle, &current);
+                    persist_notification_rules_with_feedback(
+                        &rt_toggle,
+                        &current,
+                        &coord_toggle,
+                        &status_toggle,
+                        None,
+                        loc,
+                    );
                     glib::Propagation::Proceed
+                });
+
+                let rule_id_up = rule.id.clone();
+                let st_up = Rc::clone(&state_ref);
+                let rt_up = rt_base.clone();
+                let slot_up = Rc::clone(&slot_ref);
+                let coord_up = coord_base.clone();
+                let status_up = status_base.clone();
+                up_btn.connect_clicked(move |_| {
+                    if rt_up.read_only_mode {
+                        return;
+                    }
+                    let moved = {
+                        let mut list = st_up.borrow_mut();
+                        if let Some(pos) = list.iter().position(|r| r.id == rule_id_up)
+                            && pos > 0
+                        {
+                            list.swap(pos, pos - 1);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if moved {
+                        {
+                            let current = st_up.borrow();
+                            persist_notification_rules_with_feedback(
+                                &rt_up,
+                                &current,
+                                &coord_up,
+                                &status_up,
+                                Some(tr(
+                                    loc,
+                                    "已上移通知规则优先级。",
+                                    "Moved notification rule higher in priority.",
+                                )),
+                                loc,
+                            );
+                        }
+                        if let Some(ref cb) = *slot_up.borrow() {
+                            cb();
+                        }
+                    }
+                });
+
+                let rule_id_down = rule.id.clone();
+                let st_down = Rc::clone(&state_ref);
+                let rt_down = rt_base.clone();
+                let slot_down = Rc::clone(&slot_ref);
+                let coord_down = coord_base.clone();
+                let status_down = status_base.clone();
+                down_btn.connect_clicked(move |_| {
+                    if rt_down.read_only_mode {
+                        return;
+                    }
+                    let moved = {
+                        let mut list = st_down.borrow_mut();
+                        if let Some(pos) = list.iter().position(|r| r.id == rule_id_down)
+                            && pos + 1 < list.len()
+                        {
+                            list.swap(pos, pos + 1);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if moved {
+                        {
+                            let current = st_down.borrow();
+                            persist_notification_rules_with_feedback(
+                                &rt_down,
+                                &current,
+                                &coord_down,
+                                &status_down,
+                                Some(tr(
+                                    loc,
+                                    "已下移通知规则优先级。",
+                                    "Moved notification rule lower in priority.",
+                                )),
+                                loc,
+                            );
+                        }
+                        if let Some(ref cb) = *slot_down.borrow() {
+                            cb();
+                        }
+                    }
                 });
 
                 let rule_id_del = rule.id.clone();
                 let st_del = Rc::clone(&state_ref);
                 let rt_del = rt_base.clone();
                 let slot_del = Rc::clone(&slot_ref);
+                let coord_del = coord_base.clone();
+                let status_del = status_base.clone();
                 del_btn.connect_clicked(move |_| {
+                    if rt_del.read_only_mode {
+                        return;
+                    }
                     {
                         let mut list = st_del.borrow_mut();
                         list.retain(|r| r.id != rule_id_del);
                     }
                     {
                         let current = st_del.borrow();
-                        persist_notification_rules(&rt_del, &current);
+                        persist_notification_rules_with_feedback(
+                            &rt_del,
+                            &current,
+                            &coord_del,
+                            &status_del,
+                            Some(tr(
+                                loc,
+                                "已删除通知过滤规则。",
+                                "Deleted notification rule.",
+                            )),
+                            loc,
+                        );
                     }
                     if let Some(ref cb) = *slot_del.borrow() {
                         cb();
@@ -354,6 +614,8 @@ pub fn build_notifications_keybinds_domain(
                 row.append(&sw);
                 row.append(&text_col);
                 row.append(&act_badge);
+                row.append(&up_btn);
+                row.append(&down_btn);
                 row.append(&del_btn);
                 list_container.append(&row);
             }
@@ -361,6 +623,65 @@ pub fn build_notifications_keybinds_domain(
     };
     *rebuild_slot.borrow_mut() = Some(Rc::clone(&rebuild_rules_fn));
     rebuild_rules_fn();
+
+    {
+        let ae_v = app_entry.clone();
+        let se_v = summary_entry.clone();
+        let btn_v = btn_add_rule.clone();
+        let status_v = rules_status_lbl.clone();
+        let ro_v = runtime.read_only_mode;
+        let validate_inputs: Rc<dyn Fn()> = Rc::new(move || {
+            let app_txt = ae_v.text();
+            let sum_txt = se_v.text();
+            let app_pat = app_txt.trim();
+            let sum_pat = sum_txt.trim();
+            let app_ok = validate_notification_regex(app_pat).is_ok();
+            let sum_ok = validate_notification_regex(sum_pat).is_ok();
+
+            if app_ok {
+                ae_v.remove_css_class("error");
+            } else {
+                ae_v.add_css_class("error");
+            }
+            if sum_ok {
+                se_v.remove_css_class("error");
+            } else {
+                se_v.add_css_class("error");
+            }
+
+            if !app_ok || !sum_ok {
+                status_v.add_css_class("error");
+                status_v.set_text(tr(
+                    loc,
+                    "正则表达式语法无效，请检查括号与转义符后重试。",
+                    "Invalid regular expression syntax; check brackets and escapes.",
+                ));
+                btn_v.set_sensitive(false);
+            } else {
+                status_v.remove_css_class("error");
+                status_v.set_text(default_rules_hint);
+                btn_v.set_sensitive(!ro_v && (!app_pat.is_empty() || !sum_pat.is_empty()));
+            }
+        });
+        validate_inputs();
+        {
+            let v = Rc::clone(&validate_inputs);
+            app_entry.connect_changed(move |_| v());
+        }
+        {
+            let v = Rc::clone(&validate_inputs);
+            summary_entry.connect_changed(move |_| v());
+        }
+    }
+
+    for entry in [&name_entry, &app_entry, &summary_entry] {
+        let btn_act = btn_add_rule.clone();
+        entry.connect_activate(move |_| {
+            if btn_act.is_sensitive() {
+                btn_act.emit_clicked();
+            }
+        });
+    }
 
     {
         let st_add = Rc::clone(&rules_state);
@@ -371,15 +692,31 @@ pub fn build_notifications_keybinds_domain(
         let se = summary_entry;
         let dd = action_dd;
         let status_c = rules_status_lbl;
+        let coord_add = coord.clone();
 
         btn_add_rule.connect_clicked(move |_| {
+            if rt_add.read_only_mode {
+                return;
+            }
             let app_pat = ae.text().trim().to_string();
             let sum_pat = se.text().trim().to_string();
             if app_pat.is_empty() && sum_pat.is_empty() {
+                status_c.add_css_class("error");
                 status_c.set_text(tr(
                     loc,
                     "请至少填写应用匹配正则或标题匹配正则中的一项。",
                     "Please enter at least an application regex or summary regex.",
+                ));
+                return;
+            }
+            if validate_notification_regex(&app_pat).is_err()
+                || validate_notification_regex(&sum_pat).is_err()
+            {
+                status_c.add_css_class("error");
+                status_c.set_text(tr(
+                    loc,
+                    "正则表达式语法无效，请检查括号与转义符后重试。",
+                    "Invalid regular expression syntax; check brackets and escapes.",
                 ));
                 return;
             }
@@ -412,16 +749,22 @@ pub fn build_notifications_keybinds_domain(
             {
                 let mut list = st_add.borrow_mut();
                 list.push(new_rule);
-                persist_notification_rules(&rt_add, &list);
+                persist_notification_rules_with_feedback(
+                    &rt_add,
+                    &list,
+                    &coord_add,
+                    &status_c,
+                    Some(tr(
+                        loc,
+                        "已保存新通知过滤规则并写入本地数据库。",
+                        "Saved notification rule to persistent store.",
+                    )),
+                    loc,
+                );
             }
             ne.set_text("");
             ae.set_text("");
             se.set_text("");
-            status_c.set_text(tr(
-                loc,
-                "已保存新通知过滤规则并写入本地数据库。",
-                "Saved notification rule to persistent store.",
-            ));
             rebuild_c();
         });
     }
@@ -454,6 +797,12 @@ pub fn build_notifications_keybinds_domain(
         ))
         .hexpand(true)
         .build();
+    kb_search.set_search_delay(160);
+    kb_search.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "搜索全局快捷键",
+        "Search global keybinds",
+    ))]);
     kb_body.append(&kb_search);
 
     // Build deduplicated localized category filter pills
@@ -483,6 +832,11 @@ pub fn build_notifications_keybinds_domain(
         let b = make_pill_button(cat_lbl, false);
         cat_pills_flow.insert(&b, -1);
         cat_buttons.push((Some(cat_lbl.clone()), b));
+    }
+    let mut flow_child = cat_pills_flow.first_child();
+    while let Some(child) = flow_child {
+        child.set_focusable(false);
+        flow_child = child.next_sibling();
     }
     kb_body.append(&cat_pills_flow);
 
@@ -655,4 +1009,78 @@ pub fn build_notifications_keybinds_domain(
 
     page.append(&kb_card);
     scroller
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_regex_validation_rejects_malformed_patterns() {
+        assert!(validate_notification_regex("").is_ok());
+        assert!(validate_notification_regex("^Steam$").is_ok());
+        assert!(validate_notification_regex("(foo|bar).*baz").is_ok());
+        assert!(validate_notification_regex("[unclosed").is_err());
+        assert!(validate_notification_regex("(unclosed").is_err());
+        assert!(validate_notification_regex("(foo|bar)+").is_ok());
+    }
+
+    #[test]
+    fn notification_rule_matching_and_keybind_category_localization_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "selandia-notif-domain-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let rules_path = dir.join("rules.json");
+        let _ = std::fs::remove_file(&rules_path);
+        assert!(
+            selandia_sys::NotificationRuleEngine::load(None, Some(&rules_path))
+                .rules()
+                .is_empty()
+        );
+
+        let rule = selandia_sys::NotificationRule {
+            id: "steam-silent".into(),
+            name: "steam-silent".into(),
+            enabled: true,
+            app_name_regex: Some("^Steam$".into()),
+            summary_regex: Some("Friend.*online".into()),
+            body_regex: None,
+            category_regex: None,
+            desktop_entry_regex: None,
+            urgency_regex: None,
+            action: selandia_sys::NotificationRuleAction::MuteToDrawer,
+        };
+        let engine = selandia_sys::NotificationRuleEngine::new(vec![rule]);
+        engine
+            .save(None, Some(&rules_path))
+            .expect("save rule json");
+        let reloaded = selandia_sys::NotificationRuleEngine::load(None, Some(&rules_path));
+        assert_eq!(reloaded.rules().len(), 1);
+        let hit = reloaded.evaluate(&selandia_sys::NotificationEvalInput {
+            app_name: "Steam",
+            summary: "Friend Nyx is now online",
+            body: "",
+            category: "",
+            desktop_entry: "",
+            urgency: 1,
+        });
+        assert!(!hit.show_popup && hit.archive_to_drawer);
+        assert_eq!(hit.matched_rule_id.as_deref(), Some("steam-silent"));
+
+        let miss = reloaded.evaluate(&selandia_sys::NotificationEvalInput {
+            app_name: "Firefox",
+            summary: "Friend Nyx is now online",
+            body: "",
+            category: "",
+            desktop_entry: "",
+            urgency: 1,
+        });
+        assert!(miss.show_popup && miss.archive_to_drawer && miss.matched_rule_id.is_none());
+
+        assert!(!localize_keybind_category("Windows", UiLocale::ZhCn).is_empty());
+        assert!(!localize_keybind_category("Windows", UiLocale::EnUs).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

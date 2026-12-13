@@ -464,6 +464,7 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "PgUp",
     "PgDn",
     "CapsLock",
+    "NumLock",
     "PrtSc",
     "Print",
 ];
@@ -479,14 +480,24 @@ fn is_numeric_unit_or_version(token: &str) -> bool {
     // Screen resolutions like `3840x2160` or scale factors like `1.25x`.
     if let Some((lhs, rhs)) = token.split_once('x').or_else(|| token.split_once('X'))
         && !lhs.is_empty()
+        && lhs.chars().any(|c| c.is_ascii_digit())
         && lhs.chars().all(|c| c.is_ascii_digit() || c == '.')
         && rhs.chars().all(|c| c.is_ascii_digit())
     {
         return true;
     }
 
-    // Output connector IDs like `DP-6`, `HDMI-A-1`, `eDP-1`, `card0`, `F1`..`F12`.
-    for prefix in ["DP-", "HDMI-", "eDP-", "DVI-", "USB-", "card", "renderD", "nvme", "F"] {
+    // Function keys `F1`..`F24` (require strict numeric suffix so `Fn`/`FA`/`FB` are rejected).
+    if let Some(rest) = token.strip_prefix('F')
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit())
+        && matches!(rest.parse::<u8>(), Ok(1..=24))
+    {
+        return true;
+    }
+
+    // Output connector IDs & Linux device nodes like `DP-6`, `HDMI-A-1`, `eDP-1`, `card0`.
+    for prefix in ["DP-", "HDMI-", "eDP-", "DVI-", "USB-", "card", "renderD", "nvme"] {
         if let Some(rest) = token.strip_prefix(prefix)
             && !rest.is_empty()
             && rest
@@ -497,11 +508,23 @@ fn is_numeric_unit_or_version(token: &str) -> bool {
         }
     }
 
+    // Standard 6-byte colon-separated MAC addresses (`6C:2F:80:90:A3:7A`).
+    if token.contains(':') {
+        let octets: Vec<&str> = token.split(':').collect();
+        if octets.len() == 6
+            && octets
+                .iter()
+                .all(|o| o.len() == 2 && o.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            return true;
+        }
+    }
+
     // Numeric measurements with technical units (`160Hz`, `48kHz`, `512MiB`, `14ms`, `65°C`, `4K`, `1080p`).
     let num_end = token
         .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+'))
         .unwrap_or(token.len());
-    if num_end == 0 {
+    if num_end == 0 || !token[..num_end].chars().any(|c| c.is_ascii_digit()) {
         return false;
     }
     let unit = token[num_end..].trim_start_matches('°');
@@ -777,7 +800,7 @@ pub fn validate_single_language_copy(
             let mut token = String::new();
             for ch in text.chars() {
                 if ch.is_ascii_alphanumeric()
-                    || matches!(ch, '_' | '+' | '-' | '/' | '.' | '@' | '#' | '°')
+                    || matches!(ch, '_' | '+' | '-' | '/' | '.' | '@' | '#' | ':' | '°')
                 {
                     token.push(ch);
                 } else if !token.is_empty() {
@@ -842,6 +865,8 @@ mod tests {
             "旧版设置迁移",
             "DOMAIN 01 // 外观",
             "SELANDIA NYX // EXT-SESSION-LOCK-V1",
+            "按下 Fn 键",
+            "状态 FA 异常",
         ];
 
         for bad in forbidden_zh {
@@ -890,6 +915,7 @@ mod tests {
             "Pacman 软件源配置",
             "D-Bus 会话总线与 XDG Portal",
             "Firewalld 与 niri/easyeffects 状态正常",
+            "按下 F1 或 F24 查看帮助",
         ];
 
         for good in valid_zh {
@@ -917,5 +943,55 @@ mod tests {
                 "expected EnUs validator to accept: {good:?}"
             );
         }
+    }
+
+    #[test]
+    fn validator_accepts_all_f1_to_f24_and_rejects_fn_or_fa() {
+        for n in 1..=24 {
+            let zh = format!("按下 F{n} 查看快捷键");
+            assert_eq!(
+                validate_single_language_copy(UiLocale::ZhCn, &zh),
+                Ok(()),
+                "expected ZhCn validator to accept F{n}: {zh:?}"
+            );
+            let en = format!("Press F{n} for help");
+            assert_eq!(
+                validate_single_language_copy(UiLocale::EnUs, &en),
+                Ok(())
+            );
+        }
+
+        for bad_zh in ["按下 Fn 键", "状态 FA 异常", "按下 F0 键", "按下 F25 键"] {
+            assert!(
+                validate_single_language_copy(UiLocale::ZhCn, bad_zh).is_err(),
+                "expected ZhCn validator to reject {bad_zh:?}"
+            );
+        }
+
+        for hw_zh in [
+            "桌面会话启动时自动开启 NumLock",
+            "蓝牙适配器 6C:2F:80:90:A3:7A 已就绪",
+        ] {
+            assert_eq!(
+                validate_single_language_copy(UiLocale::ZhCn, hw_zh),
+                Ok(()),
+                "expected ZhCn validator to accept {hw_zh:?}"
+            );
+        }
+        assert!(
+            validate_single_language_copy(UiLocale::ZhCn, "无效地址 6C:2F:80").is_err(),
+            "truncated MAC-like string must still be rejected"
+        );
+
+        for malformed_unit in ["参数 -ms 无效", "标志 +s 异常", "缩放 .x 未设置", "单位 -C 缺失数字"] {
+            assert!(
+                validate_single_language_copy(UiLocale::ZhCn, malformed_unit).is_err(),
+                "digitless sign/dot unit prefix must be rejected: {malformed_unit:?}"
+            );
+        }
+        assert_eq!(
+            validate_single_language_copy(UiLocale::ZhCn, "温度 -5°C · 缩放 1.25x · 偏移 +12V"),
+            Ok(())
+        );
     }
 }

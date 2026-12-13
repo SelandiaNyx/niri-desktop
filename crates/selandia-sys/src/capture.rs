@@ -7,6 +7,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -46,13 +47,57 @@ fn command_in_path(bin: &str) -> bool {
     let Some(path_var) = env::var_os("PATH") else {
         return false;
     };
-    env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+    env::split_paths(&path_var).any(|dir| {
+        let p = dir.join(bin);
+        fs::metadata(&p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+    })
 }
 
 fn current_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+static CAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_capture_path(dir: &Path, prefix: &str, ext: &str) -> PathBuf {
+    let ts_ms = current_unix_ms();
+    loop {
+        let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = if seq == 0 {
+            format!("{prefix}_{ts_ms}.{ext}")
+        } else {
+            format!("{prefix}_{ts_ms}_{seq}.{ext}")
+        };
+        let candidate = dir.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+}
+
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), CaptureError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("capture.tmp");
+    let tmp = parent.join(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
+    if let Err(err) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(CaptureError::Io(err));
+    }
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(CaptureError::Io(err));
+    }
+    Ok(())
 }
 
 /// Default screenshot directory (`~/Pictures/Screenshots`).
@@ -163,8 +208,7 @@ pub async fn capture_region_screenshot(
         .unwrap_or_else(default_screenshots_dir);
     fs::create_dir_all(&target_dir)?;
 
-    let ts_ms = current_unix_ms();
-    let saved_path = target_dir.join(format!("Screenshot_{ts_ms}.png"));
+    let saved_path = unique_capture_path(&target_dir, "Screenshot", "png");
 
     if open_in_satty && command_in_path("satty") {
         let grim_out = Command::new("grim")
@@ -198,8 +242,12 @@ pub async fn capture_region_screenshot(
             stdin.write_all(&grim_out.stdout).await?;
             let _ = stdin.shutdown().await;
         }
-        // Also persist the raw capture so the file exists even if the user closes Satty without re-saving.
-        let _ = fs::write(&saved_path, &grim_out.stdout);
+        // Reap satty asynchronously when the user closes the annotation window.
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+        // Also persist the raw capture atomically so the file exists cleanly even if Satty closes unsaved.
+        let _ = write_bytes_atomic(&saved_path, &grim_out.stdout);
 
         return Ok(RegionScreenshotOutcome {
             geometry,
@@ -216,6 +264,9 @@ pub async fn capture_region_screenshot(
         .output()
         .await?;
     if !grim_out.status.success() {
+        if saved_path.exists() && fs::metadata(&saved_path).is_ok_and(|m| m.len() == 0) {
+            let _ = fs::remove_file(&saved_path);
+        }
         return Err(CaptureError::CommandFailed(
             String::from_utf8_lossy(&grim_out.stderr).trim().to_string(),
         ));
@@ -236,12 +287,12 @@ pub async fn capture_region_screenshot(
     })
 }
 
-/// Open an existing image file in `satty -f <path>` detached.
+/// Open an existing image file in `satty -f <path>` detached (safe outside Tokio runtime, reaps child).
 pub fn open_image_in_satty(image_path: &Path, output_path: Option<&Path>) -> Result<u32, CaptureError> {
     if !command_in_path("satty") {
         return Err(CaptureError::MissingTool("satty".into()));
     }
-    let mut cmd = Command::new("satty");
+    let mut cmd = std::process::Command::new("satty");
     cmd.arg("-f").arg(image_path);
     if let Some(out) = output_path {
         cmd.arg("--output-filename").arg(out);
@@ -252,8 +303,14 @@ pub fn open_image_in_satty(image_path: &Path, output_path: Option<&Path>) -> Res
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let child = cmd.spawn()?;
-    Ok(child.id().unwrap_or(0))
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let _ = std::thread::Builder::new()
+        .name("selandia-satty-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(pid)
 }
 
 async fn copy_bytes_to_wl_clipboard(mime_type: &str, bytes: &[u8]) -> Result<(), CaptureError> {
@@ -499,8 +556,7 @@ impl ScreenRecorderController {
         }
 
         fs::create_dir_all(&cfg.output_dir)?;
-        let ts_ms = current_unix_ms();
-        let output_path = cfg.output_dir.join(format!("Recording_{ts_ms}.mp4"));
+        let output_path = unique_capture_path(&cfg.output_dir, "Recording", "mp4");
         let args = build_gpu_screen_recorder_args(cfg, &output_path);
 
         let child = Command::new("gpu-screen-recorder")
@@ -508,7 +564,6 @@ impl ScreenRecorderController {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
             .spawn()?;
         let pid = child.id().unwrap_or(0);
 
@@ -561,6 +616,32 @@ impl ScreenRecorderController {
             duration_ms,
             file_size_bytes,
         }))
+    }
+}
+
+impl Drop for ScreenRecorderController {
+    fn drop(&mut self) {
+        let Some(mut rec) = self.active.take() else {
+            return;
+        };
+        if rec.pid > 1 {
+            // Send SIGINT so `gpu-screen-recorder` can finalize MP4 headers rather than instant SIGKILL.
+            // SAFETY: `rec.pid` is our own child PID (`> 1`).
+            unsafe {
+                let _ = libc::kill(rec.pid as i32, libc::SIGINT);
+            }
+            for _ in 0..50 {
+                if matches!(rec.child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // SAFETY: Fallback SIGTERM + reap if child ignored SIGINT during Drop.
+            unsafe {
+                let _ = libc::kill(rec.pid as i32, libc::SIGTERM);
+            }
+            let _ = rec.child.start_kill();
+        }
     }
 }
 
@@ -923,5 +1004,31 @@ mod tests {
         assert_eq!(json_loaded[0].info.hex, "#1DC5BB");
 
         let _ = fs::remove_file(&tmp_json);
+    }
+
+    #[test]
+    fn unique_capture_path_avoids_collisions_and_atomic_write_leaves_zero_tmp_residue() {
+        let dir = env::temp_dir().join(format!(
+            "selandia-cap-unique-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let p1 = unique_capture_path(&dir, "Screenshot", "png");
+        write_bytes_atomic(&p1, b"png-1").unwrap();
+        let p2 = unique_capture_path(&dir, "Screenshot", "png");
+        write_bytes_atomic(&p2, b"png-2").unwrap();
+        assert_ne!(p1, p2);
+        assert_eq!(fs::read(&p1).unwrap(), b"png-1");
+        assert_eq!(fs::read(&p2).unwrap(), b"png-2");
+
+        let leftover_tmps = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .count();
+        assert_eq!(leftover_tmps, 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

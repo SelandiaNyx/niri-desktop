@@ -320,10 +320,14 @@ pub fn localize_audio_stream_name(app_name: &str, media_name: Option<&str>, pid:
             format!("音频应用流 (PID {})", pid.unwrap_or(0))
         }
         UiLocale::EnUs => {
-            if !app_name.trim().is_empty() && !contains_cjk(app_name) {
+            if !app_name.trim().is_empty()
+                && !contains_cjk(app_name)
+                && validate_single_language_copy(DesignLocale::EnUs, app_name.trim()).is_ok()
+            {
                 if let Some(m) = media_name
                     && !m.trim().is_empty()
                     && !contains_cjk(m)
+                    && validate_single_language_copy(DesignLocale::EnUs, m.trim()).is_ok()
                 {
                     return format!("{} — {}", app_name.trim(), m.trim());
                 }
@@ -408,7 +412,7 @@ pub fn localize_keychord_badge(chord: &str, locale: UiLocale) -> String {
             if validate_single_language_copy(DesignLocale::ZhCn, trimmed).is_ok() {
                 return trimmed.to_string();
             }
-            // Localize standalone XF86 multimedia or directional keys without `Mod+` prefix.
+            // Localize standalone XF86 multimedia or directional keys without inventing a `Mod+` prefix.
             match trimmed {
                 "XF86AudioRaiseVolume" => "音量增加键".to_string(),
                 "XF86AudioLowerVolume" => "音量减小键".to_string(),
@@ -420,8 +424,15 @@ pub fn localize_keychord_badge(chord: &str, locale: UiLocale) -> String {
                 "XF86AudioNext" => "下一曲键".to_string(),
                 "XF86AudioPrev" => "上一曲键".to_string(),
                 "XF86AudioStop" => "停止播放键".to_string(),
+                "XF86Calculator" => "计算器键".to_string(),
+                "Print" => "截屏键".to_string(),
+                "Escape" => "退出键".to_string(),
+                "Return" => "回车键".to_string(),
+                "Space" => "空格键".to_string(),
+                "Tab" => "制表键".to_string(),
                 _ if trimmed.starts_with("XF86") => "多媒体功能键".to_string(),
-                _ => format!("Mod+{trimmed}"),
+                _ if trimmed.contains('+') => "组合快捷键".to_string(),
+                _ => "功能快捷键".to_string(),
             }
         }
     }
@@ -915,5 +926,75 @@ fn walk_widget_copy_recursive(
     while let Some(child) = child_opt {
         walk_widget_copy_recursive(&child, locale, checked, violations);
         child_opt = child.next_sibling();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_and_perf_mode_copy_stay_strictly_single_language() {
+        assert_eq!(format_bytes_compact(512), "512B");
+        assert_eq!(format_bytes_compact(2048), "2KiB");
+        assert_eq!(format_bytes_compact(512 * 1024 * 1024), "512.0MiB");
+
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let d_loc = match loc {
+                UiLocale::ZhCn => DesignLocale::ZhCn,
+                UiLocale::EnUs => DesignLocale::EnUs,
+            };
+            for mode in [
+                PerfMode::Eco,
+                PerfMode::Balanced,
+                PerfMode::Performance,
+                PerfMode::Gaming,
+            ] {
+                let (title, sub, _slug) = perf_mode_copy(mode, loc);
+                assert_eq!(validate_single_language_copy(d_loc, title), Ok(()));
+                assert_eq!(validate_single_language_copy(d_loc, sub), Ok(()));
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_localizers_sanitize_foreign_prose_and_pass_copy_audit() {
+        let tags = vec![
+            "Cyberpunk".into(),
+            "Anime".into(),
+            "UnknownEnglishPhrase".into(),
+            "像素".into(),
+        ];
+        let zh_tags = localize_wallpaper_tags(&tags, UiLocale::ZhCn);
+        assert_eq!(zh_tags, "赛博朋克 / 动漫 / 像素");
+        assert_eq!(validate_single_language_copy(DesignLocale::ZhCn, &zh_tags), Ok(()));
+
+        let en_tags = localize_wallpaper_tags(&tags, UiLocale::EnUs);
+        assert_eq!(en_tags, "Cyberpunk / Anime / UnknownEnglishPhrase");
+        assert_eq!(validate_single_language_copy(DesignLocale::EnUs, &en_tags), Ok(()));
+
+        let zh_dev = localize_audio_device_name("USB Audio Device Sink", false, 0, UiLocale::ZhCn);
+        assert_eq!(zh_dev, "USB 音频输出 #1");
+        assert_eq!(validate_single_language_copy(DesignLocale::ZhCn, &zh_dev), Ok(()));
+
+        let en_dev = localize_audio_device_name("未知中文设备", true, 1, UiLocale::EnUs);
+        assert_eq!(en_dev, "Audio Input #2");
+        assert_eq!(validate_single_language_copy(DesignLocale::EnUs, &en_dev), Ok(()));
+
+        let zh_stream = localize_audio_stream_name("Some Random Player", Some("Track"), Some(42), UiLocale::ZhCn);
+        assert_eq!(zh_stream, "音频应用流 (PID 42)");
+        assert_eq!(validate_single_language_copy(DesignLocale::ZhCn, &zh_stream), Ok(()));
+
+        let en_stream = localize_audio_stream_name("本地音乐", None, Some(7), UiLocale::EnUs);
+        assert_eq!(en_stream, "Audio Stream (PID 7)");
+        assert_eq!(validate_single_language_copy(DesignLocale::EnUs, &en_stream), Ok(()));
+
+        let zh_ssid = sanitize_external_device_label("MyHomeNetwork", "无线网络", "Wi-Fi", 2, UiLocale::ZhCn);
+        assert_eq!(zh_ssid, "无线网络 #3");
+        assert_eq!(validate_single_language_copy(DesignLocale::ZhCn, &zh_ssid), Ok(()));
+
+        assert_eq!(localize_keychord_badge("XF86AudioMute", UiLocale::ZhCn), "静音键");
+        assert_eq!(localize_keybind_category("workspaces", UiLocale::ZhCn), "工作区导航");
+        assert_eq!(localize_keybind_category("workspaces", UiLocale::EnUs), "Workspaces");
     }
 }

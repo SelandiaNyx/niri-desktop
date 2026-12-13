@@ -11,6 +11,9 @@ use thiserror::Error;
 /// (unpinned oldest entries are pruned automatically once exceeded).
 pub const MAX_CLIPBOARD_ENTRIES: usize = 500;
 
+/// Default maximum number of notifications retained in the SQLite archive.
+pub const MAX_NOTIFICATION_ENTRIES: usize = 500;
+
 /// Default maximum number of picked color swatches retained in the ring buffer.
 pub const MAX_COLOR_SWATCHES: usize = 24;
 
@@ -45,30 +48,47 @@ pub fn state_root_dir() -> PathBuf {
     PathBuf::from("/tmp/selandia-niri-state")
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 digest returning 32 raw bytes.
-pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
+/// Streaming FIPS 180-4 SHA-256 hasher so large files can be fingerprinted with a fixed stack buffer.
+pub struct Sha256Hasher {
+    state: [u32; 8],
+    total_len: u64,
+    buf: [u8; 64],
+    buf_len: usize,
+}
 
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let full_chunks = data.len() / 64;
+impl Sha256Hasher {
+    pub const fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+                0x1f83d9ab, 0x5be0cd19,
+            ],
+            total_len: 0,
+            buf: [0_u8; 64],
+            buf_len: 0,
+        }
+    }
 
-    let compress = |state: &mut [u32; 8], block: &[u8; 64]| {
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+            0xc67178f2,
+        ];
+
         let mut w = [0_u32; 64];
         for (i, word) in w.iter_mut().take(16).enumerate() {
             let off = i * 4;
@@ -114,52 +134,90 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         state[5] = state[5].wrapping_add(f);
         state[6] = state[6].wrapping_add(g);
         state[7] = state[7].wrapping_add(hh);
-    };
-
-    for idx in 0..full_chunks {
-        let slice = &data[idx * 64..(idx + 1) * 64];
-        let mut block = [0_u8; 64];
-        block.copy_from_slice(slice);
-        compress(&mut h, &block);
     }
 
-    let rem = &data[full_chunks * 64..];
-    let mut tail = [0_u8; 128];
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
-
-    if rem.len() < 56 {
-        tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let mut b0 = [0_u8; 64];
-        b0.copy_from_slice(&tail[..64]);
-        compress(&mut h, &b0);
-    } else {
-        tail[120..128].copy_from_slice(&bit_len.to_be_bytes());
-        let mut b0 = [0_u8; 64];
-        let mut b1 = [0_u8; 64];
-        b0.copy_from_slice(&tail[..64]);
-        b1.copy_from_slice(&tail[64..128]);
-        compress(&mut h, &b0);
-        compress(&mut h, &b1);
+    pub fn update(&mut self, data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        let mut offset = 0;
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            if data.len() < need {
+                self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
+                self.buf_len += data.len();
+                return;
+            }
+            self.buf[self.buf_len..64].copy_from_slice(&data[..need]);
+            let block = self.buf;
+            Self::compress(&mut self.state, &block);
+            self.buf_len = 0;
+            offset = need;
+        }
+        while offset + 64 <= data.len() {
+            let mut block = [0_u8; 64];
+            block.copy_from_slice(&data[offset..offset + 64]);
+            Self::compress(&mut self.state, &block);
+            offset += 64;
+        }
+        if offset < data.len() {
+            let rem = data.len() - offset;
+            self.buf[..rem].copy_from_slice(&data[offset..]);
+            self.buf_len = rem;
+        }
     }
 
-    let mut out = [0_u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    pub fn finalize_bytes(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        let rem_len = self.buf_len;
+        let mut tail = [0_u8; 128];
+        tail[..rem_len].copy_from_slice(&self.buf[..rem_len]);
+        tail[rem_len] = 0x80;
+
+        if rem_len < 56 {
+            tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
+            let mut b0 = [0_u8; 64];
+            b0.copy_from_slice(&tail[..64]);
+            Self::compress(&mut self.state, &b0);
+        } else {
+            tail[120..128].copy_from_slice(&bit_len.to_be_bytes());
+            let mut b0 = [0_u8; 64];
+            let mut b1 = [0_u8; 64];
+            b0.copy_from_slice(&tail[..64]);
+            b1.copy_from_slice(&tail[64..128]);
+            Self::compress(&mut self.state, &b0);
+            Self::compress(&mut self.state, &b1);
+        }
+
+        let mut out = [0_u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
     }
-    out
+
+    pub fn finalize_hex(self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = self.finalize_bytes();
+        let mut out = String::with_capacity(64);
+        for byte in digest {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        out
+    }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 digest returning 32 raw bytes.
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(data);
+    hasher.finalize_bytes()
 }
 
 /// Lowercase 64-char hex SHA-256 digest.
 pub fn sha256_hex(data: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = sha256_bytes(data);
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(data);
+    hasher.finalize_hex()
 }
 
 /// Sniff `(width, height)` pixel dimensions from PNG, WebP, or JPEG headers without pixel decode.
@@ -277,6 +335,14 @@ pub struct StateStore {
     max_clipboard_entries: usize,
 }
 
+impl Drop for StateStore {
+    fn drop(&mut self) {
+        let _ = self
+            .conn
+            .execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);");
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardRow {
     pub id: i64,
@@ -291,6 +357,27 @@ pub struct ClipboardRow {
 }
 
 impl ClipboardRow {
+    /// Return `(width, height)` when the clipboard entry is an image with parsed dimensions.
+    pub fn dimensions(&self) -> Option<(u32, u32)> {
+        self.width.zip(self.height)
+    }
+}
+
+/// Lightweight clipboard row summary excluding the binary `payload` BLOB for fast UI lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardSummary {
+    pub id: i64,
+    pub mime_type: String,
+    pub content_hash: String,
+    pub payload_len: usize,
+    pub text_preview: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub pinned: bool,
+    pub updated_at_ms: i64,
+}
+
+impl ClipboardSummary {
     /// Return `(width, height)` when the clipboard entry is an image with parsed dimensions.
     pub fn dimensions(&self) -> Option<(u32, u32)> {
         self.width.zip(self.height)
@@ -387,6 +474,14 @@ impl AppFrecency {
 }
 
 impl StateStore {
+    fn begin_immediate(&self) -> Result<ImmediateTxGuard<'_>, StoreError> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(ImmediateTxGuard {
+            conn: &self.conn,
+            committed: false,
+        })
+    }
+
     /// Open or create a WAL-mode SQLite database at `path` (creating parent directories if needed).
     pub fn open_wal(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
@@ -426,6 +521,9 @@ impl StateStore {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
+             PRAGMA cache_size = -4096;
+             PRAGMA wal_autocheckpoint = 1000;
+             PRAGMA temp_store = MEMORY;
 
              CREATE TABLE IF NOT EXISTS kv_meta (
                  key TEXT PRIMARY KEY,
@@ -445,6 +543,8 @@ impl StateStore {
              );
              CREATE INDEX IF NOT EXISTS idx_clipboard_recent
                  ON clipboard_entries(pinned DESC, updated_at_ms DESC);
+             CREATE INDEX IF NOT EXISTS idx_clipboard_recent_v2
+                 ON clipboard_entries(pinned DESC, updated_at_ms DESC, id DESC);
 
              CREATE TABLE IF NOT EXISTS notifications (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -463,6 +563,8 @@ impl StateStore {
                  ON notifications(timestamp_ms DESC, id DESC);
              CREATE INDEX IF NOT EXISTS idx_notifications_unread
                  ON notifications(is_read, timestamp_ms DESC);
+             CREATE INDEX IF NOT EXISTS idx_notifications_unread_v2
+                 ON notifications(is_read, timestamp_ms DESC, id DESC);
 
              CREATE TABLE IF NOT EXISTS notification_history (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -608,6 +710,7 @@ impl StateStore {
         let width = dims.map(|(w, _)| i64::from(w));
         let height = dims.map(|(_, h)| i64::from(h));
 
+        let tx = self.begin_immediate()?;
         self.conn.execute(
             "INSERT INTO clipboard_entries
                  (mime_type, content_hash, payload, text_preview, width, height, pinned, updated_at_ms)
@@ -637,6 +740,7 @@ impl StateStore {
             params![content_hash],
             |r| r.get(0),
         )?;
+        tx.commit()?;
         Ok(id)
     }
 
@@ -704,6 +808,13 @@ impl StateStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
     }
 
+    fn clipboard_like_pattern(trimmed_query: &str) -> String {
+        format!(
+            "%{}%",
+            trimmed_query.replace('%', "\\%").replace('_', "\\_")
+        )
+    }
+
     /// Search clipboard entries by substring query across `text_preview` and `mime_type`.
     pub fn search_clipboard(
         &self,
@@ -714,7 +825,7 @@ impl StateStore {
         if trimmed.is_empty() {
             return self.recent_clipboard(limit);
         }
-        let pattern = format!("%{}%", trimmed.replace('%', "\\%").replace('_', "\\_"));
+        let pattern = Self::clipboard_like_pattern(trimmed);
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, mime_type, content_hash, payload, text_preview, width, height, pinned, updated_at_ms
              FROM clipboard_entries
@@ -725,6 +836,82 @@ impl StateStore {
         )?;
         let rows = stmt.query_map(params![pattern, limit as i64], Self::map_clipboard_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+    }
+
+    /// Fetch lightweight clipboard summaries (metadata + `LENGTH(payload)`) without loading BLOBs.
+    pub fn recent_clipboard_summaries(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ClipboardSummary>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, mime_type, content_hash, LENGTH(payload), text_preview, width, height, pinned, updated_at_ms
+             FROM clipboard_entries
+             ORDER BY pinned DESC, updated_at_ms DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], Self::map_clipboard_summary)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+    }
+
+    /// Search lightweight clipboard summaries without loading binary `payload` BLOBs.
+    pub fn search_clipboard_summaries(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<ClipboardSummary>, StoreError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return self.recent_clipboard_summaries(limit);
+        }
+        let pattern = Self::clipboard_like_pattern(trimmed);
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, mime_type, content_hash, LENGTH(payload), text_preview, width, height, pinned, updated_at_ms
+             FROM clipboard_entries
+             WHERE (text_preview IS NOT NULL AND text_preview LIKE ?1 ESCAPE '\\')
+                OR mime_type LIKE ?1 ESCAPE '\\'
+             ORDER BY pinned DESC, updated_at_ms DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![pattern, limit as i64], Self::map_clipboard_summary)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+    }
+
+    /// Run a best-effort non-blocking passive WAL checkpoint and planner statistics update.
+    pub fn checkpoint_wal_passive(&self) -> Result<(), StoreError> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;")?;
+        Ok(())
+    }
+
+    /// Lazy-load the raw binary `payload` BLOB for a specific clipboard row ID.
+    pub fn get_clipboard_payload(&self, id: i64) -> Result<Option<Vec<u8>>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT payload FROM clipboard_entries WHERE id = ?1")?;
+        let mut rows = stmt.query(params![id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn map_clipboard_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardSummary> {
+        let payload_len = row
+            .get::<_, i64>(3)?
+            .try_into()
+            .unwrap_or(0);
+        Ok(ClipboardSummary {
+            id: row.get(0)?,
+            mime_type: row.get(1)?,
+            content_hash: row.get(2)?,
+            payload_len,
+            text_preview: row.get(4)?,
+            width: row.get::<_, Option<i64>>(5)?.and_then(|v| u32::try_from(v).ok()),
+            height: row.get::<_, Option<i64>>(6)?.and_then(|v| u32::try_from(v).ok()),
+            pinned: row.get::<_, i64>(7)? != 0,
+            updated_at_ms: row.get(8)?,
+        })
     }
 
     fn map_clipboard_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardRow> {
@@ -761,7 +948,30 @@ impl StateStore {
                 i64::from(notif.read),
             ],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        let id = self.conn.last_insert_rowid();
+        let _ = self.prune_notifications(MAX_NOTIFICATION_ENTRIES);
+        Ok(id)
+    }
+
+    /// Prune oldest notifications so total row count stays `<= max_entries`.
+    pub fn prune_notifications(&self, max_entries: usize) -> Result<usize, StoreError> {
+        let total: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM notifications", [], |r| r.get(0))?;
+        let excess = total - (max_entries as i64);
+        if excess <= 0 {
+            return Ok(0);
+        }
+        let deleted = self.conn.execute(
+            "DELETE FROM notifications
+             WHERE id IN (
+                 SELECT id FROM notifications
+                 ORDER BY timestamp_ms ASC, id ASC
+                 LIMIT ?1
+             )",
+            params![excess],
+        )?;
+        Ok(deleted)
     }
 
     /// List recent notifications ordered newest-first, optionally filtering to unread items only.
@@ -994,6 +1204,7 @@ impl StateStore {
         content: &str,
         now_ms: i64,
     ) -> Result<i64, StoreError> {
+        let tx = self.begin_immediate()?;
         self.conn.execute(
             "INSERT INTO ai_messages (conversation_id, role, content, created_at_ms)
              VALUES (?1, ?2, ?3, ?4)",
@@ -1004,6 +1215,7 @@ impl StateStore {
             "UPDATE ai_conversations SET updated_at_ms = ?1 WHERE id = ?2",
             params![now_ms, conversation_id],
         )?;
+        tx.commit()?;
         Ok(msg_id)
     }
 
@@ -1056,6 +1268,7 @@ impl StateStore {
         } else {
             format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
         };
+        let tx = self.begin_immediate()?;
         let next_seq: i64 = self.conn.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM color_swatches",
             [],
@@ -1097,6 +1310,7 @@ impl StateStore {
                 params![excess],
             )?;
         }
+        tx.commit()?;
         Ok(hex)
     }
 
@@ -1144,12 +1358,14 @@ impl StateStore {
     // Notification Rules Persistence (`notification_rules` ordered table)
     // ========================================================================
 
-    /// Atomically replace the ordered list of `(rule_id, rule_json)` entries.
+    /// Atomically replace the ordered list of `(rule_id, rule_json)` entries using `BEGIN IMMEDIATE`.
     pub fn save_notification_rule_rows(
         &mut self,
         rows: &[(String, String)],
     ) -> Result<(), StoreError> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM notification_rules", [])?;
         for (idx, (id, json_str)) in rows.iter().enumerate() {
             tx.execute(
@@ -1168,6 +1384,27 @@ impl StateStore {
         )?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+    }
+}
+
+struct ImmediateTxGuard<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+
+impl ImmediateTxGuard<'_> {
+    fn commit(mut self) -> Result<(), StoreError> {
+        self.conn.execute_batch("COMMIT")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for ImmediateTxGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
     }
 }
 
@@ -1293,9 +1530,124 @@ mod tests {
         let frec = store.app_frecencies().unwrap();
         assert_eq!(frec["Alacritty.desktop"].launch_count, 2);
 
+        // Concurrent WAL writers on shared file DB must serialize cleanly with BEGIN IMMEDIATE
+        let store_b = StateStore::open_wal(&path).expect("open second WAL handle");
+        let t1 = std::thread::spawn({
+            let p = path.clone();
+            move || {
+                let s = StateStore::open_wal(&p).unwrap();
+                for i in 0..20 {
+                    s.record_color_swatch((i * 10) as u8, 100, 200, 255, 1000 + i).unwrap();
+                }
+            }
+        });
+        for i in 0..20 {
+            store_b.record_clipboard("text/plain", format!("concurrent-{i}").as_bytes(), 2000 + i).unwrap();
+        }
+        t1.join().unwrap();
+        drop(store_b);
+
         drop(store);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn clipboard_summaries_avoid_blobs_and_lazy_payload_loads() {
+        let store = StateStore::open_in_memory().unwrap();
+        let big_blob = vec![0xAB_u8; 4096];
+        let id_text = store
+            .record_clipboard("text/plain", b"100% ready_check", 100)
+            .unwrap();
+        let id_blob = store
+            .record_clipboard("application/octet-stream", &big_blob, 200)
+            .unwrap();
+
+        let summaries = store.recent_clipboard_summaries(10).unwrap();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].id, id_blob);
+        assert_eq!(summaries[0].payload_len, 4096);
+        assert_eq!(summaries[1].id, id_text);
+        assert_eq!(summaries[1].payload_len, b"100% ready_check".len());
+
+        // Search escapes `%` and `_` literally rather than matching wildcards
+        let pct = store.search_clipboard_summaries("100%", 10).unwrap();
+        assert_eq!(pct.len(), 1);
+        assert_eq!(pct[0].id, id_text);
+
+        let wildcard_miss = store.search_clipboard_summaries("100__", 10).unwrap();
+        assert!(wildcard_miss.is_empty());
+
+        // Blank search delegates to recent summaries
+        assert_eq!(store.search_clipboard_summaries("   ", 10).unwrap().len(), 2);
+
+        // Lazy payload lookup returns exact bytes and `None` when absent
+        assert_eq!(store.get_clipboard_payload(id_blob).unwrap(), Some(big_blob));
+        assert_eq!(store.get_clipboard_payload(999_999).unwrap(), None);
+
+        // Hot queries use covering indexes with zero TEMP B-TREE ORDER BY sorts
+        for sql in [
+            "EXPLAIN QUERY PLAN SELECT id, mime_type, content_hash, LENGTH(payload), text_preview, width, height, pinned, updated_at_ms FROM clipboard_entries ORDER BY pinned DESC, updated_at_ms DESC, id DESC LIMIT 10",
+            "EXPLAIN QUERY PLAN SELECT id, external_id, app_name, app_icon, summary, body, category, urgency, actions_json, timestamp_ms, is_read FROM notifications ORDER BY timestamp_ms DESC, id DESC LIMIT 10",
+            "EXPLAIN QUERY PLAN SELECT id, external_id, app_name, app_icon, summary, body, category, urgency, actions_json, timestamp_ms, is_read FROM notifications WHERE is_read = 0 ORDER BY timestamp_ms DESC, id DESC LIMIT 10",
+            "EXPLAIN QUERY PLAN SELECT id, conversation_id, role, content, created_at_ms FROM ai_messages WHERE conversation_id = 'c1' ORDER BY id ASC",
+        ] {
+            let mut stmt = store.conn.prepare(sql).unwrap();
+            let details: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let joined = details.join(" | ");
+            assert!(
+                joined.contains("USING INDEX") || joined.contains("USING COVERING INDEX"),
+                "expected index scan for `{sql}`, got: {joined}"
+            );
+            assert!(
+                !joined.contains("TEMP B-TREE"),
+                "unexpected TEMP B-TREE sort for `{sql}`: {joined}"
+            );
+        }
+        store.checkpoint_wal_passive().unwrap();
+    }
+
+    #[test]
+    fn db_notification_pruning_and_wal_pragmas_stay_bounded() {
+        let store = StateStore::open_in_memory().unwrap();
+        let cache_size: i64 = store
+            .conn
+            .query_row("PRAGMA cache_size;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cache_size, -4096);
+        let wal_auto: i64 = store
+            .conn
+            .query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(wal_auto, 1000);
+
+        for i in 0..520_i64 {
+            store
+                .insert_notification(&NewNotification {
+                    external_id: Some(i as u32),
+                    app_name: "notify-send".into(),
+                    app_icon: String::new(),
+                    summary: format!("s-{i}"),
+                    body: "b".into(),
+                    category: String::new(),
+                    urgency: 1,
+                    actions: Vec::new(),
+                    timestamp_ms: 1000 + i,
+                    read: false,
+                })
+                .unwrap();
+        }
+        let total: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM notifications", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, MAX_NOTIFICATION_ENTRIES as i64);
+        let latest = store.list_notifications(1, false).unwrap();
+        assert_eq!(latest[0].summary, "s-519");
     }
 }

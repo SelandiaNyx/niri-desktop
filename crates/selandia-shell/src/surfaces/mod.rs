@@ -28,6 +28,50 @@ use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use selandia_ipc::DockEdge;
 
+/// Select the preferred primary monitor index from `(valid, is_primary_or_first)` flags.
+pub(crate) fn select_preferred_monitor_index(monitors: &[(bool, bool)]) -> Option<u32> {
+    monitors
+        .iter()
+        .position(|&(valid, preferred)| valid && preferred)
+        .or_else(|| monitors.iter().position(|&(valid, _)| valid))
+        .and_then(|idx| u32::try_from(idx).ok())
+}
+
+/// Resolve the active primary valid `gdk4::Monitor` on `display`, returning `None` if headless
+/// or during a transient hotplug gap where no valid monitors remain.
+pub fn resolve_primary_gdk_monitor(display: &gdk4::Display) -> Option<gdk4::Monitor> {
+    let model = display.monitors();
+    let count = model.n_items();
+    let mut flags = Vec::with_capacity(count as usize);
+    let mut objs = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        if let Some(obj) = model.item(idx)
+            && let Ok(mon) = obj.downcast::<gdk4::Monitor>()
+        {
+            flags.push((mon.is_valid(), idx == 0));
+            objs.push(mon);
+        }
+    }
+    let idx = select_preferred_monitor_index(&flags)? as usize;
+    objs.into_iter().nth(idx)
+}
+
+/// Safely rebind a Layer-Shell surface window onto `target` when `zwlr_layer_shell_v1` is active
+/// and the monitor binding actually changed, guarding against invalid monitors during hotplug.
+pub fn sync_window_monitor(window: &impl IsA<gtk4::Window>, target: Option<&gdk4::Monitor>) {
+    if !gtk4_layer_shell::is_supported() {
+        return;
+    }
+    let Some(mon) = target.filter(|m| m.is_valid()) else {
+        return;
+    };
+    let win = window.as_ref();
+    let current = win.monitor();
+    if current.as_ref() != Some(mon) {
+        win.set_monitor(Some(mon));
+    }
+}
+
 /// Flyout drawer alignment role relative to the docked `Nyx Rail`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlyoutKind {
@@ -208,6 +252,45 @@ where
     });
 }
 
+/// Reveal a flyout/overlay `GtkRevealer` with a generation-guarded idle frame so a rapid
+/// `animate_close` interrupts any stale pending open reveal.
+pub fn animate_revealer_open(
+    revealer: &gtk4::Revealer,
+    duration_ms: u32,
+    reduced_motion: bool,
+    anim_gen: &Rc<Cell<u64>>,
+) {
+    let token = anim_gen.get().wrapping_add(1);
+    anim_gen.set(token);
+    if reduced_motion {
+        revealer.set_transition_duration(0);
+        revealer.set_reveal_child(true);
+    } else {
+        revealer.set_transition_duration(0);
+        revealer.set_reveal_child(false);
+        let rev = revealer.clone();
+        let gen_ref = Rc::clone(anim_gen);
+        glib::idle_add_local_once(move || {
+            if gen_ref.get() == token {
+                rev.set_transition_duration(duration_ms);
+                rev.set_reveal_child(true);
+            }
+        });
+    }
+}
+
+/// Hide a flyout/overlay `GtkRevealer`, invalidating any pending `animate_revealer_open` idle callback.
+pub fn animate_revealer_close(
+    revealer: &gtk4::Revealer,
+    duration_ms: u32,
+    reduced_motion: bool,
+    anim_gen: &Rc<Cell<u64>>,
+) {
+    anim_gen.set(anim_gen.get().wrapping_add(1));
+    revealer.set_transition_duration(if reduced_motion { 0 } else { duration_ms });
+    revealer.set_reveal_child(false);
+}
+
 /// Recursively count live `gtk4::Widget` nodes inside `root` for `MonkeyAction::InspectTree`.
 pub fn count_real_widgets(root: &impl IsA<gtk4::Widget>) -> u32 {
     fn walk(w: &gtk4::Widget) -> u32 {
@@ -384,4 +467,23 @@ pub fn notification_bell_icon_name(dnd_enabled: bool) -> &'static str {
         ]
     };
     resolve_first_available_icon(candidates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_preferred_monitor_index;
+
+    #[test]
+    fn preferred_monitor_selection_handles_empty_and_multi_monitor() {
+        assert_eq!(select_preferred_monitor_index(&[]), None);
+        assert_eq!(select_preferred_monitor_index(&[(false, true), (false, false)]), None);
+        assert_eq!(
+            select_preferred_monitor_index(&[(false, true), (true, false), (true, true)]),
+            Some(2)
+        );
+        assert_eq!(
+            select_preferred_monitor_index(&[(false, true), (true, false)]),
+            Some(1)
+        );
+    }
 }

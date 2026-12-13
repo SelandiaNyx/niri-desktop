@@ -3,7 +3,7 @@
 //! - Bluetooth adapter power, discovery scan & peripheral battery cards (`org.bluez.Battery1`)
 //! - Remote & Sharing (`probe_remote_and_security`: `SSH`, `Tailscale`, Wayland Remote Desktop Portal)
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -17,8 +17,9 @@ use selandia_sys::{
 };
 
 use crate::domains::{
-    DomainCoordinator, build_domain_hero, build_section_card, clear_box_children,
-    configure_ellipsize, create_domain_scroller, safe_icon, set_pointer,
+    BadgeKind, DomainCoordinator, build_domain_hero, build_section_card, clear_box_children,
+    configure_ellipsize, confirm_destructive, create_domain_scroller, safe_icon, set_badge_state,
+    set_pointer,
 };
 use crate::i18n_helpers::sanitize_external_device_label;
 use crate::runtime::{StudioInitialData, StudioRuntime};
@@ -34,7 +35,7 @@ pub fn build_network_remote_domain(
     let init_net_summary = match initial.network_status {
         Some(ref st) if st.connected => tr(loc, "网络已连通", "Connected").to_string(),
         Some(_) => tr(loc, "未连接网络", "Disconnected").to_string(),
-        None => tr(loc, "系统网络就绪", "Network Ready").to_string(),
+        None => tr(loc, "网络服务未连接", "NetworkManager Unavailable").to_string(),
     };
 
     let (hero, hero_badge) = build_domain_hero(
@@ -42,11 +43,16 @@ pub fn build_network_remote_domain(
         tr(loc, "网络与远程", "Network & Remote"),
         tr(
             loc,
-            "管理以太网与 Wi-Fi 无线网络、VPN 隧道、Bluetooth 蓝牙外设电量以及 SSH、Tailscale 与屏幕共享状态。",
+            "管理以太网与 Wi-Fi 无线网络、VPN 隧道、蓝牙外设电量以及 SSH、Tailscale 与屏幕共享状态。",
             "Manage Wi-Fi and Ethernet connections, VPN tunnels, Bluetooth peripherals, SSH, Tailscale, and remote desktop portals.",
         ),
         &init_net_summary,
     );
+    if initial.network_status.is_none() {
+        set_badge_state(&hero_badge, BadgeKind::Warn, &init_net_summary);
+    } else if initial.network_status.as_ref().is_some_and(|s| s.connected) {
+        set_badge_state(&hero_badge, BadgeKind::Ok, &init_net_summary);
+    }
     page.append(&hero);
 
     let suppress_nm_switch = Rc::new(Cell::new(false));
@@ -68,14 +74,21 @@ pub fn build_network_remote_domain(
     let wifi_init_on = initial
         .network_status
         .as_ref()
-        .is_none_or(|s| s.wifi_enabled);
+        .is_some_and(|s| s.wifi_enabled);
     let wifi_switch_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let wifi_sw_lbl = gtk4::Label::new(Some(tr(loc, "Wi-Fi 开关", "Wi-Fi Radio")));
     wifi_sw_lbl.add_css_class("nyx-caption");
     let wifi_switch = gtk4::Switch::builder()
         .active(wifi_init_on)
+        .sensitive(initial.network_status.is_some() && !runtime.read_only_mode)
         .valign(gtk4::Align::Center)
         .build();
+    wifi_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[wifi_sw_lbl.upcast_ref()])]);
+    if runtime.read_only_mode {
+        wifi_switch.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+    } else {
+        wifi_switch.set_tooltip_text(Some(tr(loc, "启用或关闭 Wi-Fi 无线开关", "Toggle Wi-Fi radio power")));
+    }
     set_pointer(&wifi_switch);
 
     let scan_wifi_btn = gtk4::Button::with_label(tr(loc, "扫描热点", "Scan Wi-Fi"));
@@ -83,7 +96,23 @@ pub fn build_network_remote_domain(
     set_pointer(&scan_wifi_btn);
 
     let disconnect_wifi_btn = gtk4::Button::with_label(tr(loc, "断开无线", "Disconnect"));
-    disconnect_wifi_btn.add_css_class("nyx-pill-btn");
+    disconnect_wifi_btn.add_css_class("nyx-action-danger");
+    disconnect_wifi_btn.set_sensitive(
+        !runtime.read_only_mode
+            && initial
+                .network_status
+                .as_ref()
+                .is_some_and(|s| s.connected && s.wifi_enabled),
+    );
+    if runtime.read_only_mode {
+        disconnect_wifi_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+    } else {
+        disconnect_wifi_btn.set_tooltip_text(Some(tr(
+            loc,
+            "断开当前连接的 Wi-Fi 无线网络",
+            "Disconnect the active Wi-Fi connection",
+        )));
+    }
     set_pointer(&disconnect_wifi_btn);
 
     wifi_switch_box.append(&wifi_sw_lbl);
@@ -141,7 +170,7 @@ pub fn build_network_remote_domain(
     // Card 2: Bluetooth Adapter & Paired Peripherals
     // ========================================================================
     let (bt_card, bt_actions, bt_body) = build_section_card(
-        tr(loc, "Bluetooth 蓝牙设备与电量", "Bluetooth Devices & Battery"),
+        tr(loc, "蓝牙设备与电量", "Bluetooth Devices & Battery"),
         Some(tr(
             loc,
             "控制蓝牙适配器电源、搜索周边设备并查看已连接无线外设的实时电量。",
@@ -150,12 +179,13 @@ pub fn build_network_remote_domain(
     );
     coord.register_card("net-bluetooth", &scroller, &bt_card);
 
+    let bt_has_adapter = initial.bluetooth.adapter.is_some();
     let bt_init_on = initial
         .bluetooth
         .adapter
         .as_ref()
         .is_some_and(|a| a.powered);
-    let bt_adapter_badge = gtk4::Label::new(Some(tr(loc, "Bluetooth 适配器", "Bluetooth Adapter")));
+    let bt_adapter_badge = gtk4::Label::new(Some(tr(loc, "蓝牙适配器", "Bluetooth Adapter")));
     bt_adapter_badge.add_css_class("nyx-badge");
 
     let bt_sw_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -163,8 +193,15 @@ pub fn build_network_remote_domain(
     bt_sw_lbl.add_css_class("nyx-caption");
     let bt_switch = gtk4::Switch::builder()
         .active(bt_init_on)
+        .sensitive(bt_has_adapter && !runtime.read_only_mode)
         .valign(gtk4::Align::Center)
         .build();
+    bt_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[bt_sw_lbl.upcast_ref()])]);
+    if runtime.read_only_mode {
+        bt_switch.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+    } else {
+        bt_switch.set_tooltip_text(Some(tr(loc, "开关蓝牙适配器电源", "Toggle Bluetooth adapter power")));
+    }
     set_pointer(&bt_switch);
     bt_sw_box.append(&bt_sw_lbl);
     bt_sw_box.append(&bt_switch);
@@ -178,6 +215,12 @@ pub fn build_network_remote_domain(
             .as_ref()
             .is_some_and(|a| a.discovering),
     );
+    bt_scan_btn.set_sensitive(bt_init_on && !runtime.read_only_mode);
+    bt_scan_btn.set_tooltip_text(Some(tr(
+        loc,
+        "开启或停止周边蓝牙外设广播扫描",
+        "Start or stop Bluetooth peripheral discovery scan",
+    )));
     set_pointer(&bt_scan_btn);
 
     bt_actions.append(&bt_adapter_badge);
@@ -210,14 +253,34 @@ pub fn build_network_remote_domain(
     rem_body.append(&rem_cards_box);
     page.append(&rem_card);
 
-    populate_remote_cards(&rem_cards_box, &initial.remote_security, true, loc);
+    populate_remote_cards(&rem_cards_box, &initial.remote_security, None, loc);
+    {
+        let rt_init = runtime.clone();
+        let box_init = rem_cards_box.clone();
+        coord.spawn_scoped(
+            &rt_init,
+            async move {
+                tokio::join!(
+                    probe_remote_and_security(),
+                    systemctl_is_active("xdg-desktop-portal.service", true)
+                )
+            },
+            move |(rep, portal_ok)| {
+                populate_remote_cards(&box_init, &rep, Some(portal_ok), loc);
+            },
+        );
+    }
 
     {
         let rt = runtime.clone();
         let box_c = rem_cards_box;
-        refresh_rem_btn.connect_clicked(move |_| {
+        let coord_c = coord.clone();
+        refresh_rem_btn.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
+            let btn_done = btn.clone();
             let box_done = box_c.clone();
-            rt.spawn_on_main(
+            coord_c.spawn_scoped(
+                &rt,
                 async move {
                     let (rep, portal_ok) = tokio::join!(
                         probe_remote_and_security(),
@@ -226,7 +289,8 @@ pub fn build_network_remote_domain(
                     (rep, portal_ok)
                 },
                 move |(rep, portal_ok)| {
-                    populate_remote_cards(&box_done, &rep, portal_ok, loc);
+                    btn_done.set_sensitive(true);
+                    populate_remote_cards(&box_done, &rep, Some(portal_ok), loc);
                 },
             );
         });
@@ -234,22 +298,28 @@ pub fn build_network_remote_domain(
 
     // UI populators for NetworkManager & BlueZ
     type NetUiRenderer = Rc<dyn Fn(Option<&NetworkStatus>, &[WifiAccessPoint])>;
+    let render_net_slot: Rc<RefCell<Option<NetUiRenderer>>> = Rc::new(RefCell::new(None));
     let render_net_ui: NetUiRenderer = {
         let rt = runtime.clone();
+        let coord_c = coord.clone();
         let hero_badge = hero_badge;
         let net_primary_lbl = net_primary_lbl;
         let net_sub_lbl = net_sub_lbl;
         let vpn_badge = vpn_badge;
         let wifi_switch = wifi_switch.clone();
+        let disconnect_btn = disconnect_wifi_btn.clone();
         let suppress_nm = Rc::clone(&suppress_nm_switch);
         let ssid_list_box = ssid_list_box;
         let feedback_lbl = net_feedback_lbl.clone();
+        let net_slot = Rc::clone(&render_net_slot);
 
         Rc::new(move |status_opt, aps| {
             if let Some(st) = status_opt {
                 suppress_nm.set(true);
+                wifi_switch.set_sensitive(!rt.read_only_mode);
                 wifi_switch.set_active(st.wifi_enabled);
                 suppress_nm.set(false);
+                disconnect_btn.set_sensitive(!rt.read_only_mode && st.connected && st.wifi_enabled);
 
                 if st.connected {
                     net_primary_lbl.set_text(tr(
@@ -257,10 +327,10 @@ pub fn build_network_remote_domain(
                         "主干互联网连接正常",
                         "Internet Connection Active",
                     ));
-                    hero_badge.set_text(tr(loc, "网络已连通", "Connected"));
+                    set_badge_state(&hero_badge, BadgeKind::Ok, tr(loc, "网络已连通", "Connected"));
                 } else {
                     net_primary_lbl.set_text(tr(loc, "当前未连接网络", "Network Disconnected"));
-                    hero_badge.set_text(tr(loc, "离线", "Offline"));
+                    set_badge_state(&hero_badge, BadgeKind::Warn, tr(loc, "离线", "Offline"));
                 }
 
                 net_sub_lbl.set_text(&match loc {
@@ -277,54 +347,110 @@ pub fn build_network_remote_domain(
                 });
 
                 if st.vpn_active {
-                    vpn_badge.set_text(tr(loc, "VPN：已连接", "VPN: Active"));
-                    vpn_badge.add_css_class("nyx-badge-ok");
+                    set_badge_state(&vpn_badge, BadgeKind::Ok, tr(loc, "VPN：已连接", "VPN: Active"));
                 } else {
-                    vpn_badge.set_text(tr(loc, "VPN：待命", "VPN: Standby"));
-                    vpn_badge.remove_css_class("nyx-badge-ok");
+                    set_badge_state(
+                        &vpn_badge,
+                        BadgeKind::Neutral,
+                        tr(loc, "VPN：待命", "VPN: Standby"),
+                    );
                 }
             } else {
-                net_primary_lbl.set_text(tr(loc, "系统网络服务", "System Network Service"));
+                suppress_nm.set(true);
+                wifi_switch.set_active(false);
+                wifi_switch.set_sensitive(false);
+                suppress_nm.set(false);
+                disconnect_btn.set_sensitive(false);
+                set_badge_state(
+                    &hero_badge,
+                    BadgeKind::Warn,
+                    tr(loc, "网络服务未连接", "NetworkManager Unavailable"),
+                );
+                net_primary_lbl.set_text(tr(
+                    loc,
+                    "未检测到 NetworkManager 服务",
+                    "NetworkManager Unavailable",
+                ));
                 net_sub_lbl.set_text(tr(
                     loc,
-                    "当前通过本地或有线接口通信。",
-                    "Operating on local or wired network interfaces.",
+                    "未连接到系统 NetworkManager D-Bus 服务，无法管理在线网络。",
+                    "Not connected to NetworkManager system bus.",
                 ));
             }
 
-            rebuild_wifi_list(&ssid_list_box, aps, &rt, &feedback_lbl, loc);
+            rebuild_wifi_list(
+                &ssid_list_box,
+                aps,
+                &rt,
+                &feedback_lbl,
+                &coord_c,
+                &net_slot,
+                loc,
+            );
         })
     };
+    *render_net_slot.borrow_mut() = Some(Rc::clone(&render_net_ui));
 
-    let render_bt_ui: Rc<dyn Fn(&BluetoothSnapshot)> = {
+    type BtUiRenderer = Rc<dyn Fn(&BluetoothSnapshot)>;
+    let render_bt_slot: Rc<RefCell<Option<BtUiRenderer>>> = Rc::new(RefCell::new(None));
+    let render_bt_ui: BtUiRenderer = {
         let rt = runtime.clone();
+        let coord_c = coord.clone();
         let bt_badge = bt_adapter_badge;
         let bt_sw = bt_switch.clone();
         let bt_scan = bt_scan_btn.clone();
         let suppress_bt = Rc::clone(&suppress_bt_switch);
         let devs_box = bt_devices_box;
+        let bt_slot = Rc::clone(&render_bt_slot);
 
         Rc::new(move |snap| {
             suppress_bt.set(true);
+            let adapter_powered = snap.adapter.as_ref().is_some_and(|a| a.powered);
             if let Some(ref ad) = snap.adapter {
-                match loc {
-                    UiLocale::ZhCn => bt_badge.set_text(if ad.powered {
-                        "蓝牙适配器已就绪"
-                    } else {
-                        "蓝牙适配器已关闭"
-                    }),
-                    UiLocale::EnUs => bt_badge.set_text(&ad.address),
+                if ad.powered {
+                    set_badge_state(
+                        &bt_badge,
+                        BadgeKind::Ok,
+                        tr(loc, "蓝牙适配器已就绪", "Adapter Powered On"),
+                    );
+                } else {
+                    set_badge_state(
+                        &bt_badge,
+                        BadgeKind::Neutral,
+                        tr(loc, "蓝牙适配器已关闭", "Adapter Off"),
+                    );
                 }
+                bt_badge.set_tooltip_text(Some(&ad.address));
+                bt_sw.set_sensitive(!rt.read_only_mode);
                 bt_sw.set_active(ad.powered);
+                bt_scan.set_sensitive(ad.powered && !rt.read_only_mode);
                 bt_scan.set_active(ad.discovering);
             } else {
-                bt_badge.set_text(tr(loc, "未检测到蓝牙硬件", "No Adapter"));
+                set_badge_state(
+                    &bt_badge,
+                    BadgeKind::Warn,
+                    tr(loc, "未检测到蓝牙硬件", "No Adapter"),
+                );
+                bt_badge.set_tooltip_text(None);
+                bt_sw.set_sensitive(false);
                 bt_sw.set_active(false);
+                bt_scan.set_sensitive(false);
+                bt_scan.set_active(false);
             }
             suppress_bt.set(false);
-            rebuild_bt_devices(&devs_box, &snap.devices, &rt, &bt_badge, loc);
+            rebuild_bt_devices(
+                &devs_box,
+                &snap.devices,
+                adapter_powered,
+                &rt,
+                &bt_badge,
+                &coord_c,
+                &bt_slot,
+                loc,
+            );
         })
     };
+    *render_bt_slot.borrow_mut() = Some(Rc::clone(&render_bt_ui));
 
     render_net_ui(initial.network_status.as_ref(), &initial.wifi_aps);
     render_bt_ui(&initial.bluetooth);
@@ -334,15 +460,24 @@ pub fn build_network_remote_domain(
         let rt = runtime.clone();
         let sup = Rc::clone(&suppress_nm_switch);
         let render_n = Rc::clone(&render_net_ui);
-        wifi_switch.connect_state_set(move |_, enabled| {
+        let coord_c = coord.clone();
+        wifi_switch.connect_state_set(move |sw, enabled| {
             if sup.get() || rt.read_only_mode {
                 return glib::Propagation::Proceed;
             }
+            sw.set_sensitive(false);
+            let sw_done = sw.clone();
+            let sup_done = Rc::clone(&sup);
             let render_done = Rc::clone(&render_n);
+            let coord_done = coord_c.clone();
             rt.spawn_on_main(
                 async move {
-                    let nm = NetworkManagerClient::connect_system().await.ok()?;
-                    let _ = nm.set_wifi_enabled(enabled).await;
+                    let nm = NetworkManagerClient::connect_system()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    nm.set_wifi_enabled(enabled)
+                        .await
+                        .map_err(|e| e.to_string())?;
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     let st = nm.status().await.ok();
                     let aps = if enabled {
@@ -350,11 +485,23 @@ pub fn build_network_remote_domain(
                     } else {
                         Vec::new()
                     };
-                    Some((st, aps))
+                    Ok::<_, String>((st, aps))
                 },
                 move |res| {
-                    if let Some((st, aps)) = res {
-                        render_done(st.as_ref(), &aps);
+                    sw_done.set_sensitive(true);
+                    match res {
+                        Ok((st, aps)) => {
+                            render_done(st.as_ref(), &aps);
+                        }
+                        Err(err) => {
+                            sup_done.set(true);
+                            sw_done.set_active(!enabled);
+                            sup_done.set(false);
+                            coord_done.toast(&match loc {
+                                UiLocale::ZhCn => format!("切换 Wi-Fi 开关失败：{err}"),
+                                UiLocale::EnUs => format!("Failed toggling Wi-Fi radio: {err}"),
+                            });
+                        }
                     }
                 },
             );
@@ -365,29 +512,50 @@ pub fn build_network_remote_domain(
         let rt = runtime.clone();
         let render_n = Rc::clone(&render_net_ui);
         let fb_lbl = net_feedback_lbl.clone();
-        scan_wifi_btn.connect_clicked(move |_| {
+        let coord_c = coord.clone();
+        scan_wifi_btn.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
             fb_lbl.set_text(tr(loc, "正在扫描周边无线热点…", "Scanning wireless channels..."));
             let read_only = rt.read_only_mode;
             let render_done = Rc::clone(&render_n);
             let fb_done = fb_lbl.clone();
+            let btn_done = btn.clone();
+            let coord_done = coord_c.clone();
             rt.spawn_on_main(
                 async move {
-                    let nm = NetworkManagerClient::connect_system().await.ok()?;
+                    let nm = NetworkManagerClient::connect_system()
+                        .await
+                        .map_err(|e| e.to_string())?;
                     if !read_only {
                         let _ = nm.request_wifi_scan().await;
                         tokio::time::sleep(Duration::from_millis(380)).await;
                     }
                     let st = nm.status().await.ok();
                     let aps = nm.list_access_points().await.unwrap_or_default();
-                    Some((st, aps))
+                    Ok::<_, String>((st, aps))
                 },
                 move |res| {
-                    if let Some((st, aps)) = res {
-                        fb_done.set_text(&match loc {
-                            UiLocale::ZhCn => format!("扫描完成，发现 {} 个无线网络。", aps.len()),
-                            UiLocale::EnUs => format!("Scan complete: {} wireless networks found.", aps.len()),
-                        });
-                        render_done(st.as_ref(), &aps);
+                    btn_done.set_sensitive(true);
+                    match res {
+                        Ok((st, aps)) => {
+                            fb_done.set_text(&match loc {
+                                UiLocale::ZhCn => {
+                                    format!("扫描完成，发现 {} 个无线网络。", aps.len())
+                                }
+                                UiLocale::EnUs => {
+                                    format!("Scan complete: {} wireless networks found.", aps.len())
+                                }
+                            });
+                            render_done(st.as_ref(), &aps);
+                        }
+                        Err(err) => {
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("扫描无线热点失败：{err}"),
+                                UiLocale::EnUs => format!("Wi-Fi scan failed: {err}"),
+                            };
+                            fb_done.set_text(&msg);
+                            coord_done.toast(&msg);
+                        }
                     }
                 },
             );
@@ -397,24 +565,43 @@ pub fn build_network_remote_domain(
         let rt = runtime.clone();
         let render_n = Rc::clone(&render_net_ui);
         let fb_lbl = net_feedback_lbl;
-        disconnect_wifi_btn.connect_clicked(move |_| {
+        let coord_c = coord.clone();
+        disconnect_wifi_btn.connect_clicked(move |btn| {
             if rt.read_only_mode {
                 return;
             }
+            btn.set_sensitive(false);
+            let btn_done = btn.clone();
             let render_done = Rc::clone(&render_n);
             let fb_done = fb_lbl.clone();
+            let coord_done = coord_c.clone();
             rt.spawn_on_main(
                 async move {
-                    let nm = NetworkManagerClient::connect_system().await.ok()?;
-                    let _ = nm.disconnect_wifi().await;
+                    let nm = NetworkManagerClient::connect_system()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    nm.disconnect_wifi().await.map_err(|e| e.to_string())?;
                     let st = nm.status().await.ok();
                     let aps = nm.list_access_points().await.unwrap_or_default();
-                    Some((st, aps))
+                    Ok::<_, String>((st, aps))
                 },
                 move |res| {
-                    if let Some((st, aps)) = res {
-                        fb_done.set_text(tr(loc, "已断开无线连接。", "Disconnected wireless network."));
-                        render_done(st.as_ref(), &aps);
+                    btn_done.set_sensitive(true);
+                    match res {
+                        Ok((st, aps)) => {
+                            let msg = tr(loc, "已断开无线连接。", "Disconnected wireless network.");
+                            fb_done.set_text(msg);
+                            coord_done.toast(msg);
+                            render_done(st.as_ref(), &aps);
+                        }
+                        Err(err) => {
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("断开无线网络失败：{err}"),
+                                UiLocale::EnUs => format!("Failed disconnecting Wi-Fi: {err}"),
+                            };
+                            fb_done.set_text(&msg);
+                            coord_done.toast(&msg);
+                        }
                     }
                 },
             );
@@ -424,21 +611,38 @@ pub fn build_network_remote_domain(
         let rt = runtime.clone();
         let sup = Rc::clone(&suppress_bt_switch);
         let render_b = Rc::clone(&render_bt_ui);
-        bt_switch.connect_state_set(move |_, powered| {
+        let coord_c = coord.clone();
+        bt_switch.connect_state_set(move |sw, powered| {
             if sup.get() || rt.read_only_mode {
                 return glib::Propagation::Proceed;
             }
+            sw.set_sensitive(false);
+            let sw_done = sw.clone();
+            let sup_done = Rc::clone(&sup);
             let render_done = Rc::clone(&render_b);
+            let coord_done = coord_c.clone();
             rt.spawn_on_main(
                 async move {
-                    let bz = BluezClient::connect_system().await.ok()?;
-                    let _ = bz.set_powered(powered).await;
+                    let bz = BluezClient::connect_system()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    bz.set_powered(powered).await.map_err(|e| e.to_string())?;
                     tokio::time::sleep(Duration::from_millis(200)).await;
-                    bz.snapshot().await.ok()
+                    bz.snapshot().await.map_err(|e| e.to_string())
                 },
-                move |snap_opt| {
-                    if let Some(ref s) = snap_opt {
-                        render_done(s);
+                move |res| {
+                    sw_done.set_sensitive(true);
+                    match res {
+                        Ok(s) => render_done(&s),
+                        Err(err) => {
+                            sup_done.set(true);
+                            sw_done.set_active(!powered);
+                            sup_done.set(false);
+                            coord_done.toast(&match loc {
+                                UiLocale::ZhCn => format!("切换蓝牙开关失败：{err}"),
+                                UiLocale::EnUs => format!("Failed toggling Bluetooth power: {err}"),
+                            });
+                        }
                     }
                 },
             );
@@ -447,23 +651,41 @@ pub fn build_network_remote_domain(
     }
     {
         let rt = runtime.clone();
+        let sup = Rc::clone(&suppress_bt_switch);
         let render_b = Rc::clone(&render_bt_ui);
+        let coord_c = coord.clone();
         bt_scan_btn.connect_toggled(move |btn| {
-            if rt.read_only_mode {
+            if sup.get() || rt.read_only_mode {
                 return;
             }
             let active = btn.is_active();
+            btn.set_sensitive(false);
+            let btn_done = btn.clone();
+            let sup_done = Rc::clone(&sup);
             let render_done = Rc::clone(&render_b);
+            let coord_done = coord_c.clone();
             rt.spawn_on_main(
                 async move {
-                    let bz = BluezClient::connect_system().await.ok()?;
-                    let _ = bz.set_discovery(active).await;
+                    let bz = BluezClient::connect_system()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    bz.set_discovery(active).await.map_err(|e| e.to_string())?;
                     tokio::time::sleep(Duration::from_millis(320)).await;
-                    bz.snapshot().await.ok()
+                    bz.snapshot().await.map_err(|e| e.to_string())
                 },
-                move |snap_opt| {
-                    if let Some(ref s) = snap_opt {
-                        render_done(s);
+                move |res| {
+                    btn_done.set_sensitive(true);
+                    match res {
+                        Ok(s) => render_done(&s),
+                        Err(err) => {
+                            sup_done.set(true);
+                            btn_done.set_active(!active);
+                            sup_done.set(false);
+                            coord_done.toast(&match loc {
+                                UiLocale::ZhCn => format!("蓝牙扫描操作失败：{err}"),
+                                UiLocale::EnUs => format!("Bluetooth scan failed: {err}"),
+                            });
+                        }
                     }
                 },
             );
@@ -476,10 +698,32 @@ pub fn build_network_remote_domain(
 fn populate_remote_cards(
     container: &gtk4::Box,
     rep: &RemoteSecurityReport,
-    portal_ok: bool,
+    portal_ok: Option<bool>,
     locale: UiLocale,
 ) {
     clear_box_children(container);
+
+    let ssh_badge = if rep.sshd_active {
+        (BadgeKind::Ok, tr(locale, "运行中", "Active"))
+    } else if rep.ssh_agent_socket_present {
+        (BadgeKind::Neutral, tr(locale, "仅密钥代理", "Agent Only"))
+    } else {
+        (BadgeKind::Neutral, tr(locale, "待机", "Standby"))
+    };
+
+    let ts_badge = if rep.tailscale_active {
+        (BadgeKind::Ok, tr(locale, "已在线", "Active"))
+    } else if !rep.tailscale_installed {
+        (BadgeKind::Warn, tr(locale, "未安装", "Not installed"))
+    } else {
+        (BadgeKind::Neutral, tr(locale, "待机", "Standby"))
+    };
+
+    let portal_badge = match portal_ok {
+        Some(true) => (BadgeKind::Ok, tr(locale, "运行中", "Active")),
+        Some(false) => (BadgeKind::Warn, tr(locale, "未激活", "Inactive")),
+        None => (BadgeKind::Neutral, tr(locale, "检测中…", "Checking…")),
+    };
 
     let items = [
         (
@@ -497,7 +741,7 @@ fn populate_remote_cards(
                     if rep.ssh_agent_socket_present { "Present" } else { "Inactive" }
                 ),
             },
-            rep.sshd_active || rep.ssh_agent_socket_present,
+            ssh_badge,
         ),
         (
             "network-vpn-symbolic",
@@ -514,7 +758,7 @@ fn populate_remote_cards(
                     if rep.tailscale_active { "Online" } else { "Standby" }
                 ),
             },
-            rep.tailscale_active,
+            ts_badge,
         ),
         (
             "video-display-symbolic",
@@ -529,11 +773,11 @@ fn populate_remote_cards(
                 "Provides per-window Wayland screen sharing via PipeWire and xdg-desktop-portal.",
             )
             .to_string(),
-            portal_ok,
+            portal_badge,
         ),
     ];
 
-    for (icon_name, title_txt, sub_txt, is_active) in items {
+    for (icon_name, title_txt, sub_txt, (badge_kind, badge_text)) in items {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         row.add_css_class("nyx-subcard");
         let icon = safe_icon(Some(icon_name), "network-wired-activated-symbolic");
@@ -551,15 +795,8 @@ fn populate_remote_cards(
         col.append(&t);
         col.append(&s);
 
-        let badge = gtk4::Label::new(Some(if is_active {
-            tr(locale, "就绪", "Active")
-        } else {
-            tr(locale, "待机", "Standby")
-        }));
-        badge.add_css_class("nyx-badge");
-        if is_active {
-            badge.add_css_class("nyx-badge-ok");
-        }
+        let badge = gtk4::Label::new(None);
+        set_badge_state(&badge, badge_kind, badge_text);
 
         row.append(&icon);
         row.append(&col);
@@ -583,11 +820,16 @@ fn security_badge_str(sec: WifiSecurity, locale: UiLocale) -> &'static str {
     }
 }
 
+type NetUiRendererSlot = Rc<RefCell<Option<Rc<dyn Fn(Option<&NetworkStatus>, &[WifiAccessPoint])>>>>;
+type BtUiRendererSlot = Rc<RefCell<Option<Rc<dyn Fn(&BluetoothSnapshot)>>>>;
+
 fn rebuild_wifi_list(
     container: &gtk4::Box,
     aps: &[WifiAccessPoint],
     rt: &StudioRuntime,
     feedback_lbl: &gtk4::Label,
+    coord: &DomainCoordinator,
+    net_slot: &NetUiRendererSlot,
     locale: UiLocale,
 ) {
     clear_box_children(container);
@@ -650,9 +892,14 @@ fn rebuild_wifi_list(
         } else {
             tr(locale, "连接", "Connect")
         });
-        action_btn.add_css_class("nyx-pill-btn");
         if ap.active {
-            action_btn.add_css_class("active");
+            action_btn.add_css_class("nyx-action-danger");
+        } else {
+            action_btn.add_css_class("nyx-pill-btn");
+        }
+        if rt.read_only_mode {
+            action_btn.set_sensitive(false);
+            action_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
         }
         set_pointer(&action_btn);
 
@@ -679,6 +926,10 @@ fn rebuild_wifi_list(
             .build();
         let confirm_conn_btn = gtk4::Button::with_label(tr(locale, "确认连接", "Connect Now"));
         confirm_conn_btn.add_css_class("nyx-action-primary");
+        if rt.read_only_mode {
+            confirm_conn_btn.set_sensitive(false);
+            confirm_conn_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
+        }
         set_pointer(&confirm_conn_btn);
         pass_row.append(&pass_entry);
         pass_row.append(&confirm_conn_btn);
@@ -691,34 +942,93 @@ fn rebuild_wifi_list(
         let rt_c = rt.clone();
         let fb_c = feedback_lbl.clone();
         let rev_c = pass_revealer.clone();
+        let coord_c = coord.clone();
+        let slot_c = Rc::clone(net_slot);
 
-        action_btn.connect_clicked(move |_| {
+        action_btn.connect_clicked(move |btn| {
             if is_active {
                 if rt_c.read_only_mode {
                     return;
                 }
+                btn.set_sensitive(false);
+                let btn_done = btn.clone();
                 let fb_done = fb_c.clone();
+                let coord_done = coord_c.clone();
+                let slot_done = Rc::clone(&slot_c);
                 rt_c.spawn_on_main(
                     async move {
-                        let nm = NetworkManagerClient::connect_system().await.ok()?;
-                        nm.disconnect_wifi().await.ok()
+                        let nm = NetworkManagerClient::connect_system()
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        nm.disconnect_wifi().await.map_err(|e| e.to_string())?;
+                        let st = nm.status().await.ok();
+                        let aps = nm.list_access_points().await.unwrap_or_default();
+                        Ok::<_, String>((st, aps))
                     },
-                    move |_| fb_done.set_text(tr(locale, "已断开无线网络。", "Disconnected Wi-Fi.")),
+                    move |res| {
+                        btn_done.set_sensitive(true);
+                        match res {
+                            Ok((st, aps)) => {
+                                let msg = tr(locale, "已断开无线网络。", "Disconnected Wi-Fi.");
+                                fb_done.set_text(msg);
+                                coord_done.toast(msg);
+                                if let Some(ref f) = *slot_done.borrow() {
+                                    f(st.as_ref(), &aps);
+                                }
+                            }
+                            Err(err) => {
+                                let msg = match locale {
+                                    UiLocale::ZhCn => format!("断开无线网络失败：{err}"),
+                                    UiLocale::EnUs => format!("Failed disconnecting Wi-Fi: {err}"),
+                                };
+                                fb_done.set_text(&msg);
+                                coord_done.toast(&msg);
+                            }
+                        }
+                    },
                 );
             } else if is_open {
                 if rt_c.read_only_mode {
                     return;
                 }
+                btn.set_sensitive(false);
                 let target = ssid_owned.clone();
+                let btn_done = btn.clone();
                 let fb_done = fb_c.clone();
+                let coord_done = coord_c.clone();
+                let slot_done = Rc::clone(&slot_c);
                 rt_c.spawn_on_main(
                     async move {
-                        let nm = NetworkManagerClient::connect_system().await.ok()?;
-                        nm.connect_wifi(&target, None).await.ok()
+                        let nm = NetworkManagerClient::connect_system()
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        nm.connect_wifi(&target, None)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let st = nm.status().await.ok();
+                        let aps = nm.list_access_points().await.unwrap_or_default();
+                        Ok::<_, String>((st, aps))
                     },
-                    move |res| match res {
-                        Some(_) => fb_done.set_text(tr(locale, "已连接开放网络。", "Connected.")),
-                        None => fb_done.set_text(tr(locale, "连接未成功。", "Connection failed.")),
+                    move |res| {
+                        btn_done.set_sensitive(true);
+                        match res {
+                            Ok((st, aps)) => {
+                                let msg = tr(locale, "已连接开放网络。", "Connected.");
+                                fb_done.set_text(msg);
+                                coord_done.toast(msg);
+                                if let Some(ref f) = *slot_done.borrow() {
+                                    f(st.as_ref(), &aps);
+                                }
+                            }
+                            Err(err) => {
+                                let msg = match locale {
+                                    UiLocale::ZhCn => format!("连接失败：{err}"),
+                                    UiLocale::EnUs => format!("Connection failed: {err}"),
+                                };
+                                fb_done.set_text(&msg);
+                                coord_done.toast(&msg);
+                            }
+                        }
                     },
                 );
             } else {
@@ -731,24 +1041,60 @@ fn rebuild_wifi_list(
         let fb_psk = feedback_lbl.clone();
         let entry_psk = pass_entry;
         let rev_psk = pass_revealer;
-        confirm_conn_btn.connect_clicked(move |_| {
+        let coord_psk = coord.clone();
+        let slot_psk = Rc::clone(net_slot);
+        confirm_conn_btn.connect_clicked(move |btn| {
             if rt_psk.read_only_mode {
                 return;
             }
+            btn.set_sensitive(false);
+            entry_psk.remove_css_class("error");
             let pwd = entry_psk.text().to_string();
             let pwd_opt = if pwd.trim().is_empty() { None } else { Some(pwd) };
             let target = ssid_for_psk.clone();
             let fb_done = fb_psk.clone();
-            rev_psk.set_reveal_child(false);
+            let entry_done = entry_psk.clone();
+            let rev_done = rev_psk.clone();
+            let btn_done = btn.clone();
+            let coord_done = coord_psk.clone();
+            let slot_done = Rc::clone(&slot_psk);
             fb_done.set_text(tr(locale, "正在验证并连接无线网络…", "Authenticating Wi-Fi..."));
             rt_psk.spawn_on_main(
                 async move {
-                    let nm = NetworkManagerClient::connect_system().await?;
-                    nm.connect_wifi(&target, pwd_opt.as_deref()).await
+                    let nm = NetworkManagerClient::connect_system()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    nm.connect_wifi(&target, pwd_opt.as_deref())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let st = nm.status().await.ok();
+                    let aps = nm.list_access_points().await.unwrap_or_default();
+                    Ok::<_, String>((st, aps))
                 },
-                move |res| match res {
-                    Ok(_) => fb_done.set_text(tr(locale, "已成功激活无线连接。", "Wi-Fi connected.")),
-                    Err(_) => fb_done.set_text(tr(locale, "认证失败，请检查密码。", "Authentication failed.")),
+                move |res| {
+                    btn_done.set_sensitive(true);
+                    match res {
+                        Ok((st, aps)) => {
+                            rev_done.set_reveal_child(false);
+                            entry_done.remove_css_class("error");
+                            let msg = tr(locale, "已成功激活无线连接。", "Wi-Fi connected.");
+                            fb_done.set_text(msg);
+                            coord_done.toast(msg);
+                            if let Some(ref f) = *slot_done.borrow() {
+                                f(st.as_ref(), &aps);
+                            }
+                        }
+                        Err(err) => {
+                            entry_done.add_css_class("error");
+                            entry_done.grab_focus();
+                            let msg = match locale {
+                                UiLocale::ZhCn => format!("无线认证失败：{err}"),
+                                UiLocale::EnUs => format!("Authentication failed: {err}"),
+                            };
+                            fb_done.set_text(&msg);
+                            coord_done.toast(&msg);
+                        }
+                    }
                 },
             );
         });
@@ -757,11 +1103,15 @@ fn rebuild_wifi_list(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rebuild_bt_devices(
     container: &gtk4::Box,
     devices: &[BluetoothDeviceInfo],
+    adapter_powered: bool,
     rt: &StudioRuntime,
     status_badge: &gtk4::Label,
+    coord: &DomainCoordinator,
+    bt_slot: &BtUiRendererSlot,
     locale: UiLocale,
 ) {
     clear_box_children(container);
@@ -813,7 +1163,7 @@ fn rebuild_bt_devices(
             ),
             UiLocale::EnUs => format!(
                 "{} · {}",
-                dev.address,
+                if dev.connected { "Connected" } else { "Disconnected" },
                 if dev.paired { "Paired" } else { "Discovered" }
             ),
         };
@@ -821,6 +1171,9 @@ fn rebuild_bt_devices(
         sub_lbl.add_css_class("nyx-caption");
         sub_lbl.add_css_class("nyx-tabular");
         sub_lbl.set_halign(gtk4::Align::Start);
+        configure_ellipsize(&sub_lbl, 36);
+        sub_lbl.set_tooltip_text(Some(&dev.address));
+        name_lbl.set_tooltip_text(Some(&dev.address));
 
         text_col.append(&name_lbl);
         text_col.append(&sub_lbl);
@@ -857,42 +1210,271 @@ fn rebuild_bt_devices(
         } else {
             tr(locale, "连接", "Connect")
         });
-        conn_btn.add_css_class("nyx-pill-btn");
+        if dev.connected {
+            conn_btn.add_css_class("nyx-action-danger");
+        } else {
+            conn_btn.add_css_class("nyx-pill-btn");
+        }
+        conn_btn.set_sensitive(adapter_powered && !rt.read_only_mode);
+        if rt.read_only_mode {
+            conn_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
+        } else if !adapter_powered {
+            conn_btn.set_tooltip_text(Some(tr(
+                locale,
+                "请先开启蓝牙适配器电源",
+                "Power on Bluetooth adapter first",
+            )));
+        }
         set_pointer(&conn_btn);
 
         let dev_path = dev.object_path.clone();
         let was_connected = dev.connected;
         let rt_c = rt.clone();
         let badge_c = status_badge.clone();
+        let coord_c = coord.clone();
+        let slot_c = Rc::clone(bt_slot);
 
-        conn_btn.connect_clicked(move |_| {
+        conn_btn.connect_clicked(move |btn| {
             if rt_c.read_only_mode {
                 return;
             }
+            btn.set_sensitive(false);
             let path = dev_path.clone();
             let badge_done = badge_c.clone();
+            let btn_done = btn.clone();
+            let coord_done = coord_c.clone();
+            let slot_done = Rc::clone(&slot_c);
             rt_c.spawn_on_main(
                 async move {
-                    let bz = BluezClient::connect_system().await.ok()?;
+                    let bz = BluezClient::connect_system()
+                        .await
+                        .map_err(|e| e.to_string())?;
                     if was_connected {
-                        bz.disconnect_device(&path).await.ok()
+                        bz.disconnect_device(&path)
+                            .await
+                            .map_err(|e| e.to_string())?;
                     } else {
-                        bz.connect_device(&path).await.ok()
+                        bz.connect_device(&path).await.map_err(|e| e.to_string())?;
                     }
+                    bz.snapshot().await.map_err(|e| e.to_string())
                 },
                 move |res| {
-                    if res.is_some() {
-                        badge_done.set_text(if was_connected {
-                            tr(locale, "已断开外设", "Disconnected")
-                        } else {
-                            tr(locale, "已连接外设", "Connected")
-                        });
+                    btn_done.set_sensitive(true);
+                    match res {
+                        Ok(snap) => {
+                            let msg = if was_connected {
+                                tr(locale, "已断开外设", "Disconnected")
+                            } else {
+                                tr(locale, "已连接外设", "Connected")
+                            };
+                            set_badge_state(&badge_done, BadgeKind::Ok, msg);
+                            coord_done.toast(msg);
+                            if let Some(ref f) = *slot_done.borrow() {
+                                f(&snap);
+                            }
+                        }
+                        Err(err) => {
+                            let msg = match locale {
+                                UiLocale::ZhCn => format!("蓝牙设备连接操作失败：{err}"),
+                                UiLocale::EnUs => format!("Bluetooth operation failed: {err}"),
+                            };
+                            set_badge_state(
+                                &badge_done,
+                                BadgeKind::Err,
+                                tr(locale, "操作失败", "Failed"),
+                            );
+                            badge_done.set_tooltip_text(Some(&err));
+                            coord_done.toast(&msg);
+                        }
                     }
                 },
             );
         });
 
         row.append(&conn_btn);
+
+        if !dev.paired {
+            let pair_btn = gtk4::Button::with_label(tr(locale, "配对", "Pair"));
+            pair_btn.add_css_class("nyx-pill-btn");
+            pair_btn.set_sensitive(adapter_powered && !rt.read_only_mode);
+            if rt.read_only_mode {
+                pair_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
+            } else if !adapter_powered {
+                pair_btn.set_tooltip_text(Some(tr(
+                    locale,
+                    "请先开启蓝牙适配器电源",
+                    "Power on Bluetooth adapter first",
+                )));
+            }
+            set_pointer(&pair_btn);
+
+            let pair_path = dev.object_path.clone();
+            let rt_p = rt.clone();
+            let badge_p = status_badge.clone();
+            let coord_p = coord.clone();
+            let slot_p = Rc::clone(bt_slot);
+            pair_btn.connect_clicked(move |btn| {
+                if rt_p.read_only_mode {
+                    return;
+                }
+                btn.set_sensitive(false);
+                btn.set_label(tr(locale, "配对中…", "Pairing…"));
+                let path = pair_path.clone();
+                let badge_done = badge_p.clone();
+                let btn_done = btn.clone();
+                let coord_done = coord_p.clone();
+                let slot_done = Rc::clone(&slot_p);
+                rt_p.spawn_on_main(
+                    async move {
+                        let bz = BluezClient::connect_system()
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        bz.pair_device(&path).await.map_err(|e| e.to_string())?;
+                        let _ = bz.set_device_trusted(&path, true).await;
+                        bz.snapshot().await.map_err(|e| e.to_string())
+                    },
+                    move |res| {
+                        btn_done.set_label(tr(locale, "配对", "Pair"));
+                        btn_done.set_sensitive(true);
+                        match res {
+                            Ok(snap) => {
+                                let msg = tr(locale, "蓝牙设备已配对", "Bluetooth device paired");
+                                set_badge_state(&badge_done, BadgeKind::Ok, msg);
+                                coord_done.toast(msg);
+                                if let Some(ref f) = *slot_done.borrow() {
+                                    f(&snap);
+                                }
+                            }
+                            Err(err) => {
+                                let msg = match locale {
+                                    UiLocale::ZhCn => format!("蓝牙配对失败：{err}"),
+                                    UiLocale::EnUs => format!("Bluetooth pairing failed: {err}"),
+                                };
+                                set_badge_state(
+                                    &badge_done,
+                                    BadgeKind::Err,
+                                    tr(locale, "操作失败", "Failed"),
+                                );
+                                badge_done.set_tooltip_text(Some(&err));
+                                coord_done.toast(&msg);
+                            }
+                        }
+                    },
+                );
+            });
+            row.append(&pair_btn);
+        } else {
+            let forget_btn = gtk4::Button::with_label(tr(locale, "忘记", "Forget"));
+            forget_btn.add_css_class("nyx-action-danger");
+            forget_btn.set_sensitive(!rt.read_only_mode);
+            if rt.read_only_mode {
+                forget_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
+            }
+            set_pointer(&forget_btn);
+
+            let rem_path = dev.object_path.clone();
+            let rem_name = disp_name.clone();
+            let rt_f = rt.clone();
+            let badge_f = status_badge.clone();
+            let coord_f = coord.clone();
+            let slot_f = Rc::clone(bt_slot);
+            forget_btn.connect_clicked(move |btn| {
+                if rt_f.read_only_mode {
+                    return;
+                }
+                let heading = match locale {
+                    UiLocale::ZhCn => format!("忘记蓝牙设备 {rem_name}？"),
+                    UiLocale::EnUs => format!("Forget Bluetooth Device {rem_name}?"),
+                };
+                let body = tr(
+                    locale,
+                    "移除配对后将清除已保存的配对密钥，下次连接需重新配对。是否继续？",
+                    "Removing this paired device clears its pairing keys; you will need to pair again to reconnect. Continue?",
+                );
+                let btn_c = btn.clone();
+                let path = rem_path.clone();
+                let rt_bg = rt_f.clone();
+                let badge_bg = badge_f.clone();
+                let coord_bg = coord_f.clone();
+                let slot_bg = Rc::clone(&slot_f);
+                confirm_destructive(
+                    Some(btn),
+                    &heading,
+                    body,
+                    tr(locale, "忘记设备", "Forget Device"),
+                    move || {
+                        btn_c.set_sensitive(false);
+                        let badge_done = badge_bg.clone();
+                        let btn_done = btn_c.clone();
+                        let coord_done = coord_bg.clone();
+                        let slot_done = Rc::clone(&slot_bg);
+                        rt_bg.spawn_on_main(
+                            async move {
+                                let bz = BluezClient::connect_system()
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                bz.remove_device(&path).await.map_err(|e| e.to_string())?;
+                                bz.snapshot().await.map_err(|e| e.to_string())
+                            },
+                            move |res| {
+                                btn_done.set_sensitive(true);
+                                match res {
+                                    Ok(snap) => {
+                                        let msg = tr(
+                                            locale,
+                                            "已移除蓝牙设备",
+                                            "Bluetooth device removed",
+                                        );
+                                        set_badge_state(&badge_done, BadgeKind::Neutral, msg);
+                                        coord_done.toast(msg);
+                                        if let Some(ref f) = *slot_done.borrow() {
+                                            f(&snap);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let msg = match locale {
+                                            UiLocale::ZhCn => {
+                                                format!("移除蓝牙设备失败：{err}")
+                                            }
+                                            UiLocale::EnUs => {
+                                                format!("Failed to remove Bluetooth device: {err}")
+                                            }
+                                        };
+                                        set_badge_state(
+                                            &badge_done,
+                                            BadgeKind::Err,
+                                            tr(locale, "操作失败", "Failed"),
+                                        );
+                                        badge_done.set_tooltip_text(Some(&err));
+                                        coord_done.toast(&msg);
+                                    }
+                                }
+                            },
+                        );
+                    },
+                );
+            });
+            row.append(&forget_btn);
+        }
         container.append(&row);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wifi_security_badge_formats_all_variants_in_both_locales() {
+        assert_eq!(security_badge_str(WifiSecurity::Open, UiLocale::ZhCn), "开放网络");
+        assert_eq!(security_badge_str(WifiSecurity::Open, UiLocale::EnUs), "Open");
+        assert_eq!(security_badge_str(WifiSecurity::Wep, UiLocale::ZhCn), "基础加密");
+        assert_eq!(security_badge_str(WifiSecurity::Wep, UiLocale::EnUs), "WEP");
+        assert_eq!(security_badge_str(WifiSecurity::Wpa2, UiLocale::ZhCn), "个人加密");
+        assert_eq!(security_badge_str(WifiSecurity::Wpa2, UiLocale::EnUs), "WPA2");
+        assert_eq!(security_badge_str(WifiSecurity::Wpa3, UiLocale::ZhCn), "增强加密");
+        assert_eq!(security_badge_str(WifiSecurity::Wpa3, UiLocale::EnUs), "WPA3-SAE");
+        assert_eq!(security_badge_str(WifiSecurity::Enterprise, UiLocale::ZhCn), "企业认证");
+        assert_eq!(security_badge_str(WifiSecurity::Enterprise, UiLocale::EnUs), "802.1X");
     }
 }

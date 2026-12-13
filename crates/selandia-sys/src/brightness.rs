@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -273,7 +274,121 @@ fn resolve_ddc_dref(i2c_bus: Option<i32>) -> Result<DdcaDisplayRef, BrightnessEr
     Ok(first)
 }
 
-fn ddc_get_brightness_vcp10(i2c_bus: Option<i32>) -> Result<u8, BrightnessError> {
+fn ddc_vcp10_max_cache() -> &'static Mutex<HashMap<Option<i32>, u32>> {
+    static CACHE: OnceLock<Mutex<HashMap<Option<i32>, u32>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_ddc_vcp10_max(i2c_bus: Option<i32>, max_raw: u32) {
+    if let Ok(mut guard) = ddc_vcp10_max_cache().lock() {
+        guard.insert(i2c_bus, max_raw.max(100));
+    }
+}
+
+fn cached_ddc_vcp10_max(i2c_bus: Option<i32>) -> Option<u32> {
+    ddc_vcp10_max_cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&i2c_bus).copied())
+}
+
+fn scale_percent_to_vcp(percent: u8, max_raw: u32) -> (u8, u8) {
+    let clamped_pct = u32::from(percent.min(100));
+    let effective_max = max_raw.max(100).min(u32::from(u16::MAX));
+    let raw = ((clamped_pct * effective_max + 50) / 100).min(effective_max) as u16;
+    ((raw >> 8) as u8, (raw & 0xFF) as u8)
+}
+
+struct CachedDdcSlot {
+    dh: DdcaDisplayHandle,
+}
+
+// SAFETY: Every `CachedDdcSlot` lives behind a per-bus `Mutex` and its `DdcaDisplayHandle`
+// is exclusively passed to `libddcutil` while that mutex is held.
+unsafe impl Send for CachedDdcSlot {}
+
+#[derive(Default)]
+struct CachedDdcState {
+    slot: Option<CachedDdcSlot>,
+    last_used: Option<std::time::Instant>,
+    reaper_armed: bool,
+}
+
+type DdcBusSlot = Arc<Mutex<CachedDdcState>>;
+type DdcHandleMap = Mutex<HashMap<Option<i32>, DdcBusSlot>>;
+
+fn ddc_handle_cache() -> &'static DdcHandleMap {
+    static HANDLE_CACHE: OnceLock<DdcHandleMap> = OnceLock::new();
+    HANDLE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ddc_slot_mutex(i2c_bus: Option<i32>) -> Result<DdcBusSlot, BrightnessError> {
+    let mut map = ddc_handle_cache().lock().map_err(|_| BrightnessError::Ddc {
+        status: -1,
+        target: "ddc_handle_cache mutex poisoned".into(),
+    })?;
+    Ok(Arc::clone(
+        map.entry(i2c_bus)
+            .or_insert_with(|| Arc::new(Mutex::new(CachedDdcState::default()))),
+    ))
+}
+
+static DDC_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static DDC_EXIT_HOOK_ONCE: std::sync::Once = std::sync::Once::new();
+
+extern "C" fn flush_all_ddc_handles_on_exit() {
+    DDC_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    let slots: Vec<DdcBusSlot> = {
+        let Ok(map) = ddc_handle_cache().lock() else {
+            return;
+        };
+        map.values().map(Arc::clone).collect()
+    };
+    // Lock each per-bus slot so any in-flight `libddcutil` C call (`tuned_sleep_with_trace`)
+    // exits cleanly and all open handles close BEFORE glibc runs `libddcutil`'s `.fini` destructor.
+    for slot_lock in slots {
+        if let Ok(mut state) = slot_lock.lock()
+            && let Some(slot) = state.slot.take()
+        {
+            state.reaper_armed = false;
+            close_ddc_slot(slot);
+        }
+    }
+}
+
+fn ensure_ddc_exit_hook() {
+    DDC_EXIT_HOOK_ONCE.call_once(|| {
+        // SAFETY: `flush_all_ddc_handles_on_exit` is a static `extern "C" fn()` registered once via `atexit`.
+        unsafe {
+            let _ = libc::atexit(flush_all_ddc_handles_on_exit);
+        }
+    });
+}
+
+fn flush_ddc_bus_slot(i2c_bus: Option<i32>) {
+    let slot_lock = {
+        let Ok(map) = ddc_handle_cache().lock() else {
+            return;
+        };
+        map.get(&i2c_bus).map(Arc::clone)
+    };
+    if let Some(lock) = slot_lock
+        && let Ok(mut state) = lock.lock()
+        && let Some(slot) = state.slot.take()
+    {
+        state.reaper_armed = false;
+        close_ddc_slot(slot);
+    }
+}
+
+fn open_ddc_slot(i2c_bus: Option<i32>) -> Result<CachedDdcSlot, BrightnessError> {
+    if DDC_SHUTTING_DOWN.load(Ordering::Acquire) {
+        return Err(BrightnessError::Ddc {
+            status: -1,
+            target: "ddcutil shutting down".into(),
+        });
+    }
+    ensure_ddc_exit_hook();
     let dref = resolve_ddc_dref(i2c_bus)?;
     let mut dh: DdcaDisplayHandle = ptr::null_mut();
     // SAFETY: `dref` is a valid `DDCA_Display_Ref`; `wait = true` serializes across threads safely.
@@ -284,57 +399,275 @@ fn ddc_get_brightness_vcp10(i2c_bus: Option<i32>) -> Result<u8, BrightnessError>
             target: format!("ddca_open_display2(bus={i2c_bus:?})"),
         });
     }
+    Ok(CachedDdcSlot { dh })
+}
 
-    let mut val = DdcaNonTableVcpValue::default();
-    // SAFETY: `dh` is an open `DDCA_Display_Handle` and `val` is a valid `DDCA_Non_Table_Vcp_Value`.
-    let rc_get =
-        unsafe { ddca_get_non_table_vcp_value(dh, VCP_FEATURE_LUMINANCE, &raw mut val) };
-    // SAFETY: Always close `dh` before returning.
+fn close_ddc_slot(slot: CachedDdcSlot) {
+    // SAFETY: `slot.dh` is an open `DDCA_Display_Handle` owned uniquely by the slot mutex.
     unsafe {
-        let _ = ddca_close_display(dh);
+        let _ = ddca_close_display(slot.dh);
     }
+}
 
-    if rc_get != 0 {
+const DDC_HANDLE_IDLE_TTL: Duration = Duration::from_secs(2);
+
+fn pop_expired_ddc_slot(slot_lock: &Mutex<CachedDdcState>) -> Result<Option<CachedDdcSlot>, Duration> {
+    let Ok(mut state) = slot_lock.lock() else {
+        return Ok(None);
+    };
+    if DDC_SHUTTING_DOWN.load(Ordering::Acquire) {
+        state.reaper_armed = false;
+        return Ok(state.slot.take());
+    }
+    let Some(last_used) = state.last_used else {
+        state.reaper_armed = false;
+        return Ok(None);
+    };
+    if state.slot.is_none() {
+        state.reaper_armed = false;
+        return Ok(None);
+    }
+    let elapsed = last_used.elapsed();
+    if elapsed >= DDC_HANDLE_IDLE_TTL {
+        state.reaper_armed = false;
+        return Ok(state.slot.take());
+    }
+    Err(DDC_HANDLE_IDLE_TTL - elapsed)
+}
+
+fn arm_ddc_idle_reaper(slot_lock: &Arc<Mutex<CachedDdcState>>) {
+    let lock_ref = Arc::clone(slot_lock);
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(async move {
+            let mut wait_for = DDC_HANDLE_IDLE_TTL;
+            loop {
+                tokio::time::sleep(wait_for).await;
+                let check_ref = Arc::clone(&lock_ref);
+                match tokio::task::spawn_blocking(move || pop_expired_ddc_slot(&check_ref)).await {
+                    Ok(Ok(Some(slot))) => {
+                        let _ = tokio::task::spawn_blocking(move || close_ddc_slot(slot)).await;
+                        break;
+                    }
+                    Ok(Ok(None)) | Err(_) => break,
+                    Ok(Err(remaining)) => wait_for = remaining,
+                }
+            }
+        });
+    } else {
+        let _ = std::thread::Builder::new()
+            .name("selandia-ddc-idle".into())
+            .spawn(move || {
+                let mut wait_for = DDC_HANDLE_IDLE_TTL;
+                loop {
+                    std::thread::sleep(wait_for);
+                    match pop_expired_ddc_slot(&lock_ref) {
+                        Ok(Some(slot)) => {
+                            close_ddc_slot(slot);
+                            break;
+                        }
+                        Ok(None) => break,
+                        Err(remaining) => wait_for = remaining,
+                    }
+                }
+            });
+    }
+}
+
+fn with_cached_slot_mode<H, T, OpenFn, CloseFn, OpFn>(
+    slot: &mut Option<H>,
+    keep_cached: bool,
+    mut open: OpenFn,
+    mut close: CloseFn,
+    mut op: OpFn,
+) -> Result<T, BrightnessError>
+where
+    OpenFn: FnMut() -> Result<H, BrightnessError>,
+    CloseFn: FnMut(H),
+    OpFn: FnMut(&H) -> Result<T, BrightnessError>,
+{
+    let was_cached = slot.is_some();
+    let res = {
+        let handle = match slot.as_ref() {
+            Some(existing) => existing,
+            None => slot.insert(open()?),
+        };
+        op(handle)
+    };
+    match res {
+        Ok(val) => {
+            if !keep_cached && !was_cached && let Some(temp) = slot.take() {
+                close(temp);
+            }
+            Ok(val)
+        }
+        Err(first_err) => {
+            if let Some(old) = slot.take() {
+                close(old);
+            }
+            if !was_cached {
+                return Err(first_err);
+            }
+            // Cached handle may have gone stale after monitor sleep / hotplug: reopen once and retry.
+            let fresh = open()?;
+            match op(&fresh) {
+                Ok(val) => {
+                    if keep_cached {
+                        *slot = Some(fresh);
+                    } else {
+                        close(fresh);
+                    }
+                    Ok(val)
+                }
+                Err(retry_err) => {
+                    close(fresh);
+                    Err(retry_err)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn with_cached_slot<H, T, OpenFn, CloseFn, OpFn>(
+    slot: &mut Option<H>,
+    open: OpenFn,
+    close: CloseFn,
+    op: OpFn,
+) -> Result<T, BrightnessError>
+where
+    OpenFn: FnMut() -> Result<H, BrightnessError>,
+    CloseFn: FnMut(H),
+    OpFn: FnMut(&H) -> Result<T, BrightnessError>,
+{
+    with_cached_slot_mode(slot, true, open, close, op)
+}
+
+fn with_cached_ddc_handle<T>(
+    i2c_bus: Option<i32>,
+    keep_cached: bool,
+    mut op: impl FnMut(DdcaDisplayHandle) -> Result<T, BrightnessError>,
+) -> Result<T, BrightnessError> {
+    if DDC_SHUTTING_DOWN.load(Ordering::Acquire) {
         return Err(BrightnessError::Ddc {
-            status: rc_get,
-            target: "ddca_get_non_table_vcp_value(0x10)".into(),
+            status: -1,
+            target: "ddcutil shutting down".into(),
         });
     }
+    let slot_lock = ddc_slot_mutex(i2c_bus)?;
+    let (res, should_arm_reaper) = {
+        let mut state = slot_lock.lock().map_err(|_| BrightnessError::Ddc {
+            status: -1,
+            target: format!("ddc_slot_mutex(bus={i2c_bus:?}) poisoned"),
+        })?;
+        if DDC_SHUTTING_DOWN.load(Ordering::Acquire) {
+            if let Some(old) = state.slot.take() {
+                close_ddc_slot(old);
+            }
+            return Err(BrightnessError::Ddc {
+                status: -1,
+                target: "ddcutil shutting down".into(),
+            });
+        }
+        let res = with_cached_slot_mode(
+            &mut state.slot,
+            keep_cached,
+            || open_ddc_slot(i2c_bus),
+            close_ddc_slot,
+            |s| op(s.dh),
+        );
+        let should_arm = if state.slot.is_some() {
+            state.last_used = Some(std::time::Instant::now());
+            if !state.reaper_armed {
+                state.reaper_armed = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        (res, should_arm)
+    };
+    if should_arm_reaper {
+        arm_ddc_idle_reaper(&slot_lock);
+    }
+    res
+}
 
-    let cur = (u32::from(val.sh) << 8) | u32::from(val.sl);
-    let max = ((u32::from(val.mh) << 8) | u32::from(val.ml)).max(100);
+fn ddc_get_brightness_vcp10(i2c_bus: Option<i32>) -> Result<u8, BrightnessError> {
+    // One-shot reads must not keep `/dev/i2c-N` open unless a rapid write drag already owns it.
+    let val = with_cached_ddc_handle(i2c_bus, false, |dh| {
+        let mut val = DdcaNonTableVcpValue::default();
+        // SAFETY: `dh` is an open `DDCA_Display_Handle` and `val` is a valid `DDCA_Non_Table_Vcp_Value`.
+        let rc_get =
+            unsafe { ddca_get_non_table_vcp_value(dh, VCP_FEATURE_LUMINANCE, &raw mut val) };
+        if rc_get != 0 {
+            return Err(BrightnessError::Ddc {
+                status: rc_get,
+                target: "ddca_get_non_table_vcp_value(0x10)".into(),
+            });
+        }
+        Ok(val)
+    })?;
+
+    let cur = (u64::from(val.sh) << 8) | u64::from(val.sl);
+    let max_u32 = ((u32::from(val.mh) << 8) | u32::from(val.ml)).max(100);
+    let max = u64::from(max_u32);
+    cache_ddc_vcp10_max(i2c_bus, max_u32);
     let pct = ((cur * 100 + max / 2) / max).min(100) as u8;
     Ok(pct)
 }
 
 fn ddc_set_brightness_vcp10(i2c_bus: Option<i32>, percent: u8) -> Result<(), BrightnessError> {
-    let dref = resolve_ddc_dref(i2c_bus)?;
-    let mut dh: DdcaDisplayHandle = ptr::null_mut();
-    // SAFETY: `dref` is a valid `DDCA_Display_Ref`.
-    let rc_open = unsafe { ddca_open_display2(dref, true, &raw mut dh) };
-    if rc_open != 0 || dh.is_null() {
-        return Err(BrightnessError::Ddc {
-            status: rc_open,
-            target: format!("ddca_open_display2(bus={i2c_bus:?})"),
-        });
-    }
+    let cached_max = cached_ddc_vcp10_max(i2c_bus);
+    with_cached_ddc_handle(i2c_bus, true, |dh| {
+        let max_raw = if let Some(cached) = cached_max {
+            cached
+        } else {
+            let mut val = DdcaNonTableVcpValue::default();
+            // SAFETY: `dh` is an open `DDCA_Display_Handle` and `val` is a valid `DDCA_Non_Table_Vcp_Value`.
+            let rc_get =
+                unsafe { ddca_get_non_table_vcp_value(dh, VCP_FEATURE_LUMINANCE, &raw mut val) };
+            if rc_get == 0 {
+                let max = ((u32::from(val.mh) << 8) | u32::from(val.ml)).max(100);
+                cache_ddc_vcp10_max(i2c_bus, max);
+                max
+            } else {
+                100
+            }
+        };
+        let (sh, sl) = scale_percent_to_vcp(percent, max_raw);
 
-    // `ddca_set_non_table_vcp_value2` skips slow post-write verification (`--noverify`).
-    // SAFETY: `dh` is an open `DDCA_Display_Handle`.
-    let rc_set =
-        unsafe { ddca_set_non_table_vcp_value2(dh, VCP_FEATURE_LUMINANCE, 0, percent.min(100)) };
-    // SAFETY: Always close `dh`.
-    unsafe {
-        let _ = ddca_close_display(dh);
-    }
+        // `ddca_set_non_table_vcp_value2` skips slow post-write verification (`--noverify`).
+        // SAFETY: `dh` is an open `DDCA_Display_Handle`.
+        let rc_set =
+            unsafe { ddca_set_non_table_vcp_value2(dh, VCP_FEATURE_LUMINANCE, sh, sl) };
+        if rc_set != 0 {
+            return Err(BrightnessError::Ddc {
+                status: rc_set,
+                target: format!("ddca_set_non_table_vcp_value2(0x10, {percent})"),
+            });
+        }
+        Ok(())
+    })
+}
 
-    if rc_set != 0 {
-        return Err(BrightnessError::Ddc {
-            status: rc_set,
-            target: format!("ddca_set_non_table_vcp_value2(0x10, {percent})"),
-        });
+struct BrightnessShutdownGuard {
+    backend: Arc<BrightnessBackend>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Drop for BrightnessShutdownGuard {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        if let BrightnessBackend::DdcCi { i2c_bus, .. } = *self.backend {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(move || flush_ddc_bus_slot(i2c_bus));
+            } else {
+                flush_ddc_bus_slot(i2c_bus);
+            }
+        }
     }
-    Ok(())
 }
 
 /// Non-blocking brightness controller with `<1ms` (`AtomicU8`) state cache and single-slot
@@ -344,19 +677,44 @@ pub struct BrightnessController {
     backend: Arc<BrightnessBackend>,
     cached_percent: Arc<AtomicU8>,
     initialized: Arc<AtomicBool>,
+    pending_delta: Arc<AtomicI16>,
     write_tx: watch::Sender<Option<u8>>,
+    _shutdown_guard: Arc<BrightnessShutdownGuard>,
 }
 
 impl BrightnessController {
+    /// Return a no-op unavailable controller (safe for read-only / self-test runs without I2C probes).
+    pub fn unavailable() -> Self {
+        let backend_arc = Arc::new(BrightnessBackend::Unavailable);
+        let stopped = Arc::new(AtomicBool::new(true));
+        let (write_tx, _write_rx) = watch::channel::<Option<u8>>(None);
+        Self {
+            backend: Arc::clone(&backend_arc),
+            cached_percent: Arc::new(AtomicU8::new(100)),
+            initialized: Arc::new(AtomicBool::new(true)),
+            pending_delta: Arc::new(AtomicI16::new(0)),
+            write_tx,
+            _shutdown_guard: Arc::new(BrightnessShutdownGuard {
+                backend: backend_arc,
+                stopped,
+            }),
+        }
+    }
+
     /// Create and spawn the background hardware probe + coalesced write worker.
     pub fn spawn_auto() -> Self {
         Self::spawn_with_backend(detect_brightness_backend(), Duration::from_millis(85))
     }
 
     pub fn spawn_with_backend(backend: BrightnessBackend, coalesce_window: Duration) -> Self {
+        if matches!(backend, BrightnessBackend::Unavailable) {
+            return Self::unavailable();
+        }
         let backend_arc = Arc::new(backend);
         let cached_percent = Arc::new(AtomicU8::new(100));
         let initialized = Arc::new(AtomicBool::new(false));
+        let pending_delta = Arc::new(AtomicI16::new(0));
+        let stopped = Arc::new(AtomicBool::new(false));
         let (write_tx, mut write_rx) = watch::channel::<Option<u8>>(None);
 
         // Background initial read (never blocks caller or UI thread!)
@@ -364,14 +722,30 @@ impl BrightnessController {
             let b = Arc::clone(&backend_arc);
             let cache = Arc::clone(&cached_percent);
             let init_flag = Arc::clone(&initialized);
+            let pending = Arc::clone(&pending_delta);
+            let stopped_probe = Arc::clone(&stopped);
+            let tx = write_tx.clone();
             tokio::spawn(async move {
+                if stopped_probe.load(Ordering::Acquire) || DDC_SHUTTING_DOWN.load(Ordering::Acquire) {
+                    return;
+                }
                 let res =
                     tokio::task::spawn_blocking(move || read_hardware_brightness_blocking(&b))
                         .await;
-                if let Ok(Ok(actual)) = res {
-                    // Only seed cache if user hasn't already moved the slider before initial probe completed.
-                    if !init_flag.swap(true, Ordering::AcqRel) {
-                        cache.store(actual, Ordering::Release);
+                if stopped_probe.load(Ordering::Acquire) {
+                    return;
+                }
+                let base_pct = match res {
+                    Ok(Ok(actual)) => actual,
+                    _ => 100,
+                };
+                // Only seed cache if user hasn't already sent an absolute `set_percent()` before probe completed.
+                if !init_flag.swap(true, Ordering::AcqRel) {
+                    let queued_delta = pending.swap(0, Ordering::AcqRel);
+                    let resolved = (i16::from(base_pct) + queued_delta).clamp(0, 100) as u8;
+                    cache.store(resolved, Ordering::Release);
+                    if queued_delta != 0 {
+                        let _ = tx.send(Some(resolved));
                     }
                 }
             });
@@ -380,10 +754,21 @@ impl BrightnessController {
         // Dedicated coalescing hardware writer task
         {
             let b = Arc::clone(&backend_arc);
+            let stopped_writer = Arc::clone(&stopped);
             tokio::spawn(async move {
                 while write_rx.changed().await.is_ok() {
+                    if stopped_writer.load(Ordering::Acquire)
+                        || DDC_SHUTTING_DOWN.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
                     if !coalesce_window.is_zero() {
                         tokio::time::sleep(coalesce_window).await;
+                    }
+                    if stopped_writer.load(Ordering::Acquire)
+                        || DDC_SHUTTING_DOWN.load(Ordering::Acquire)
+                    {
+                        break;
                     }
                     // Consume the newest settled target value (discarding all intermediate drag ticks!).
                     let target = *write_rx.borrow_and_update();
@@ -403,10 +788,15 @@ impl BrightnessController {
         }
 
         Self {
-            backend: backend_arc,
+            backend: Arc::clone(&backend_arc),
             cached_percent,
             initialized,
+            pending_delta,
             write_tx,
+            _shutdown_guard: Arc::new(BrightnessShutdownGuard {
+                backend: backend_arc,
+                stopped,
+            }),
         }
     }
 
@@ -426,6 +816,7 @@ impl BrightnessController {
     /// Update the `<1ms` atomic cache immediately and enqueue a coalesced async hardware write.
     pub fn set_percent(&self, percent: u8) -> u8 {
         let clamped = percent.min(100);
+        self.pending_delta.store(0, Ordering::Release);
         self.initialized.store(true, Ordering::Release);
         self.cached_percent.store(clamped, Ordering::Release);
         let _ = self.write_tx.send(Some(clamped));
@@ -433,10 +824,56 @@ impl BrightnessController {
     }
 
     /// Step brightness by `delta` percentage points (`-100..=+100`), returning the new percentage in `<1ms`.
+    /// If the initial hardware probe has not finished yet, queues the relative delta until the
+    /// real hardware luminance is known instead of clobbering it relative to `100%`.
     pub fn step(&self, delta: i16) -> u8 {
-        let cur = i16::from(self.get_percent());
-        let next = (cur + delta).clamp(0, 100) as u8;
-        self.set_percent(next)
+        if !self.initialized.load(Ordering::Acquire) {
+            let next_pending;
+            let mut cur = self.pending_delta.load(Ordering::Acquire);
+            loop {
+                let clamped = cur.saturating_add(delta).clamp(-100, 100);
+                match self.pending_delta.compare_exchange_weak(
+                    cur,
+                    clamped,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        next_pending = clamped;
+                        break;
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+            // Re-check in case initial read finished concurrently with `fetch_update`.
+            if !self.initialized.load(Ordering::Acquire) {
+                let base = i16::from(self.get_percent());
+                return (base + next_pending).clamp(0, 100) as u8;
+            }
+            let remaining = self.pending_delta.swap(0, Ordering::AcqRel);
+            if remaining == 0 {
+                return self.get_percent();
+            }
+            let cur = i16::from(self.get_percent());
+            let next = (cur + remaining).clamp(0, 100) as u8;
+            return self.set_percent(next);
+        }
+        let mut cur = self.cached_percent.load(Ordering::Acquire);
+        let next = loop {
+            let target = i16::from(cur).saturating_add(delta).clamp(0, 100) as u8;
+            match self.cached_percent.compare_exchange_weak(
+                cur,
+                target,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break target,
+                Err(actual) => cur = actual,
+            }
+        };
+        self.pending_delta.store(0, Ordering::Release);
+        let _ = self.write_tx.send(Some(next));
+        next
     }
 
     /// Force an explicit async hardware read and update the atomic cache.
@@ -445,6 +882,7 @@ impl BrightnessController {
         let pct = tokio::task::spawn_blocking(move || read_hardware_brightness_blocking(&b))
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))??;
+        self.pending_delta.store(0, Ordering::Release);
         self.initialized.store(true, Ordering::Release);
         self.cached_percent.store(pct, Ordering::Release);
         Ok(pct)
@@ -507,5 +945,181 @@ mod tests {
         if let Ok(pct) = read_hardware_brightness_blocking(&backend) {
             assert!(pct <= 100, "unexpected brightness percent {pct}");
         }
+    }
+
+    #[test]
+    fn ddc_vcp10_scaling_handles_100_255_1000_and_65535_maxima() {
+        assert_eq!(scale_percent_to_vcp(0, 100), (0, 0));
+        assert_eq!(scale_percent_to_vcp(100, 100), (0, 100));
+        assert_eq!(scale_percent_to_vcp(100, 255), (0, 255));
+        assert_eq!(scale_percent_to_vcp(50, 1000), (0x01, 0xF4)); // 500 = 0x01F4
+        assert_eq!(scale_percent_to_vcp(100, 1000), (0x03, 0xE8)); // 1000 = 0x03E8
+        assert_eq!(scale_percent_to_vcp(100, 65535), (0xFF, 0xFF));
+        assert_eq!(scale_percent_to_vcp(250, 255), (0, 255));
+    }
+
+    #[tokio::test]
+    async fn brightness_step_before_initial_probe_does_not_clobber_hardware_to_95() {
+        let tmp = std::env::temp_dir().join(format!(
+            "selandia-backlight-step-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("max_brightness"), "1000\n").unwrap();
+        fs::write(tmp.join("brightness"), "400\n").unwrap(); // 40%
+
+        let backend = BrightnessBackend::SysfsBacklight {
+            device_name: "intel_backlight".into(),
+            sysfs_dir: tmp.clone(),
+            max_raw: 1000,
+        };
+        let ctrl = BrightnessController::spawn_with_backend(backend, Duration::from_millis(15));
+        let _ = ctrl.step(-5);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(ctrl.get_percent(), 35);
+        assert_eq!(fs::read_to_string(tmp.join("brightness")).unwrap().trim(), "350");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ddc_cached_slot_reuses_handle_and_reopens_once_on_transient_error() {
+        let mut slot: Option<u32> = None;
+        let mut opens = 0_u32;
+        let mut closes = 0_u32;
+        let mut fail_handle_1 = true;
+
+        // 1. Initial call opens handle #1; subsequent rapid call reuses handle #1 (0 extra opens)
+        for _ in 0..3 {
+            let h = with_cached_slot(
+                &mut slot,
+                || {
+                    opens += 1;
+                    Ok(opens)
+                },
+                |_| closes += 1,
+                |h| Ok(*h),
+            )
+            .unwrap();
+            assert_eq!(h, 1);
+        }
+        assert_eq!(opens, 1);
+        assert_eq!(closes, 0);
+
+        // 2. Transient error on cached handle #1 closes it, opens #2 once, and succeeds on retry
+        let h2 = with_cached_slot(
+            &mut slot,
+            || {
+                opens += 1;
+                Ok(opens)
+            },
+            |_| closes += 1,
+            |h| {
+                if *h == 1 && fail_handle_1 {
+                    fail_handle_1 = false;
+                    Err(BrightnessError::Ddc {
+                        status: -3030,
+                        target: "stale-test".into(),
+                    })
+                } else {
+                    Ok(*h)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(h2, 2);
+        assert_eq!(opens, 2);
+        assert_eq!(closes, 1);
+        assert_eq!(slot, Some(2));
+
+        // 3. Failure on uncached slot does not double-open and clears cache
+        let mut fresh_slot: Option<u32> = None;
+        let mut fresh_opens = 0_u32;
+        let mut fresh_closes = 0_u32;
+        let err = with_cached_slot(
+            &mut fresh_slot,
+            || {
+                fresh_opens += 1;
+                Ok(fresh_opens)
+            },
+            |_| fresh_closes += 1,
+            |_| -> Result<(), BrightnessError> { Err(BrightnessError::NoDisplayAvailable) },
+        )
+        .unwrap_err();
+        assert!(matches!(err, BrightnessError::NoDisplayAvailable));
+        assert_eq!(fresh_opens, 1);
+        assert_eq!(fresh_closes, 1);
+        assert!(fresh_slot.is_none());
+
+        // 4. One-shot probe (`keep_cached == false`) closes freshly opened handle immediately
+        let mut oneshot_slot: Option<u32> = None;
+        let mut os_opens = 0_u32;
+        let mut os_closes = 0_u32;
+        let val = with_cached_slot_mode(
+            &mut oneshot_slot,
+            false,
+            || {
+                os_opens += 1;
+                Ok(os_opens)
+            },
+            |_| os_closes += 1,
+            |h| Ok(*h),
+        )
+        .unwrap();
+        assert_eq!(val, 1);
+        assert_eq!(os_opens, 1);
+        assert_eq!(os_closes, 1);
+        assert!(oneshot_slot.is_none());
+
+        // 5. `BrightnessController::unavailable()` works safely outside Tokio runtime
+        let unavail = BrightnessController::unavailable();
+        assert!(matches!(unavail.backend(), BrightnessBackend::Unavailable));
+        assert_eq!(unavail.get_percent(), 100);
+
+        // 6. Concurrent rapid wheel-scroll bursts serialize atomically without lost steps or overflow
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let tmp = std::env::temp_dir().join(format!("selandia-bright-burst-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(&tmp).unwrap();
+            std::fs::write(tmp.join("max_brightness"), "1000\n").unwrap();
+            std::fs::write(tmp.join("brightness"), "500\n").unwrap();
+
+            let ctrl = Arc::new(BrightnessController::spawn_with_backend(
+                BrightnessBackend::SysfsBacklight {
+                    device_name: "intel_backlight".into(),
+                    sysfs_dir: tmp.clone(),
+                    max_raw: 1000,
+                },
+                Duration::from_millis(5),
+            ));
+            ctrl.set_percent(20);
+
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let c = Arc::clone(&ctrl);
+                handles.push(std::thread::spawn(move || {
+                    for _ in 0..5 {
+                        c.step(1);
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(ctrl.get_percent(), 60, "40 concurrent +1 steps from 20 must equal 60");
+            assert_eq!(ctrl.step(i16::MAX), 100);
+            assert_eq!(ctrl.step(i16::MIN), 0);
+
+            drop(ctrl);
+            let _ = std::fs::remove_dir_all(&tmp);
+        });
     }
 }

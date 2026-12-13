@@ -6,9 +6,9 @@ Selandia Nyx 采用多层确定性验证门禁，所有检查均可在不干扰�
 
 | 验证命令 | 覆盖范围与门禁标准 |
 | :--- | :--- |
-| `./check.sh --config` | 1. `niri validate -c niri/config.kdl` & `niri validate -c niri/preview.kdl` (`exit 0`，0 快捷键冲突)<br/>2. 全仓 `*.py` 扫描（强制 **0 个 Python 文件**）<br/>3. 主题、systemd 单元模板、XDG Portal 与 `packages.txt` 完整性检查<br/>4. 全量 `.sh` 与 `niri/scripts/*` 可执行权限、`bash -n` 语法与 `shellcheck --severity=warning`（**0 警告**）<br/>5. `tools/niri-render-guard.sh --dry-run` 与 `niri/scripts/gpu-run --env dgpu` 硬件拓扑探测自检 |
-| `./check.sh --tests` | 1. `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --offline -- -D warnings`（**0 错误，0 警告**）<br/>2. `RUSTFLAGS="-D warnings" cargo test --workspace --offline`（全 8 个工作区 Crate 单元、IPC 协议、`ZhCn`/`EnUs` 单语文案校验、GTK4 CSS 18 套预设 36 态解析与 5 阶段模拟守护进程集成测试）<br/>3. `selandia-lock --self-test`（验证 `ext_session_lock_manager_v1` 协议能力、`PAM_SERVICE_CANDIDATES` 服务可用性、双语单语文案与 `PR_SET_DUMPABLE=0` 进程加固） |
-| `./check.sh` (`all`) | 串联 `--config` + `--tests` + 官方 Arch 运行时包完整性 (`pacman -Q`) + 活跃 Niri 会话实时健康探测（`niri msg outputs`、`selandia-niri.target`、`selandia-shell.service` 与 `<0.5ms` `selandia-ctl ping`） |
+| `./check.sh --config` | 1. `niri validate -c niri/config.kdl` & `niri validate -c niri/preview.kdl` (`exit 0`)，必选 `include` 完整性校验与 `binds/*.kdl` 零重复键位校验（147 条绑定）<br/>2. 全仓 `*.py` 扫描（强制 **0 个 Python 文件**）<br/>3. 主题、systemd 单元模板、XDG Portal 与 `packages.txt` 完整性检查，并在隔离临时 `XDG_CONFIG_HOME` 中运行 **`systemd-analyze --user verify`** 校验渲染后的 `selandia-shell.service`、`selandia-niri.target` 与 `10-gpu-render-guard.conf`（含单引号路径转义）<br/>4. 全量 8 个 `.sh` 与 `niri/scripts/*` 可执行权限、`bash -n` 语法与 `shellcheck --severity=warning`（**0 警告**）<br/>5. 无损脚本自检矩阵：`niri-render-guard.sh --dry-run`、`gpu-run --env dgpu/igpu/pci-*`、`system_optimize.sh --dry-run/--porcelain-cleanup`、`control.sh --dry-run install/update/repair/uninstall/print-sudo-cleanup/status` |
+| `./check.sh --tests` | 1. `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --offline -- -D warnings`（**0 错误，0 警告**）<br/>2. `RUSTFLAGS="-D warnings" cargo test --workspace --offline`（全 8 个工作区 Crate 单元、IPC 协议、`ZhCn`/`EnUs` 单语文案校验、GTK4 CSS 18 套预设 36 态解析与 5 阶段模拟守护进程集成测试）<br/>3. **全三端 `--self-test` 门禁**：`selandia-lock --self-test`（`ext_session_lock_manager_v1` + PAM + `PR_SET_DUMPABLE=0`）、`selandia-shell --self-test`（36 态主题 CSS + 表面契约）与 `selandia-studio --self-test`（活跃显示环境下校验 10 大控制域全控件纯单语文案与样式） |
+| `./check.sh` (`all`) | 串联 `--config` + `--tests` + 28 项核心运行 CLI 工具与官方 Arch 运行时包完整性 (`pacman -Q`) + 活跃 Niri 会话实时健康探测（`niri msg outputs`、`selandia-niri.target`、`selandia-shell.service` 与 `<0.5ms` `selandia-ctl ping`） |
 
 ---
 
@@ -48,16 +48,17 @@ selandia-ctl --socket "$MONKEY_SOCK" monkey \
    - 执行 `SetLocale` (`en_US -> zh_CN`) 实时语言切换校验；
    - 遍历 `selandia-design` 全部 **18 套 WCAG AAA 预设 × 深/浅模式（36 次热切换）**，强制门禁：
      - **崩溃/Panic 数 = `0`**，守护进程 PID 全程不变；
-     - **GTK 4.24.2 CSS 解析错误/警告数 = `0`**；
-     - **稳定态物理内存增量 `RSS delta <= +24,576 KiB`**；
-     - **文件描述符增量 `FD delta <= +4`**。
+     - **GTK 4.24.2 CSS 解析错误/警告数 = `0`**，`stderr = 0 bytes`；
+     - **全部 5 阶段操作最大响应延迟 `max < 50 ms`**（3 轮隔离实测 `p50 ≈ 66 us`、`p99 ≈ 2.44 ms`、全局 **`max = 9.95 ms < 10 ms`**）；
+     - **稳定态物理内存增量 `RSS delta <= +24,576 KiB`**（3 轮实测 **`+748 KiB` / `+0.7 MiB`**）；
+     - **文件描述符增量 `FD delta <= +4`**（3 轮实测 `-3`）。
 
 ---
 
 ## 3. 硬件与系统基线实测记录 (`Linux 7.3.6-zen1-2-zen`, Niri `26.04`)
 
-- **显示器与缩放网格**：`DP-6` (`P275MV PLUS`, `3840×2160 @ 160.000Hz`, `1.25×` 逻辑视口 `3072×1728`, `/dev/i2c-29` `libddcutil` VCP `0x10` 硬件调光约 `50ms` 响应)。
+- **显示器与缩放网格**：`DP-6` (`P275MV PLUS`, `3840×2160 @ 160.000Hz`, `1.25×` 逻辑视口 `3072×1728`, `/dev/i2c-29` `libddcutil` VCP `0x10` 硬件调光约 `50ms` 响应)；4K 全局毛玻璃核为 `passes 3; offset 3.5; noise 0.018; saturation 1.16`（搭配 `xray true` 缓存与视频播放器/OBS 防闪烁 VRR 规则）。
 - **双显卡拓扑**：
-  - `card0` / `renderD129` (`0000:03:00.0`, `8086:e20b` **Intel Arc B580**, `xe` 驱动)：`DRM_IOCTL_XE_DEVICE_QUERY` 单次 ioctl 实测总显存 `12,809,404,416 B` (`11.93 GiB`)；`niri-render-guard.sh` 自动守护主合成渲染节点 `/dev/dri/by-path/pci-0000:03:00.0-render`。
-  - `card1` / `renderD128` (`0000:00:02.0`, `8086:7d67` **Intel Core Ultra 7 270K Plus iGPU**, `i915` 驱动)：`gpu-run --env igpu` 输出 `DRI_PRIME=pci-0000_00_02_0`。
-- **锁屏安全自检**：`selandia-lock --self-test --locale zh_CN` 与 `--locale en_US` 实测通过 `ext_session_lock_manager_v1` v1、非特权 PAM 鉴权链路、单语文案合规校验与 `dumpable=false` 内存保护。
+  - `card0` / `renderD129` (`0000:03:00.0`, `8086:e20b` **Intel Arc B580**, `xe` 驱动)：`DRM_IOCTL_XE_DEVICE_QUERY` 单次 ioctl 实测总显存 `12,809,404,416 B` (`11.93 GiB`)；`hwmon` 传感器扩展支持 `temp1..=20`（覆盖 `pkg`/`vram`/`vram_ch_0..11`），`niri-render-guard.sh` 自动守护主合成渲染节点 `/dev/dri/by-path/pci-0000:03:00.0-render`。
+  - `card1` / `renderD128` (`0000:00:02.0`, `8086:7d67` **Intel Core Ultra 7 270K Plus iGPU**, `i915` 驱动)：`gpu-run --env igpu` 输出 `DRI_PRIME=pci-0000_00_02_0`；`niri msg -j {outputs,workspaces,windows}` 实测全部 Niri 26.04 JSON 负载无损反序列化。
+- **锁屏安全自检**：`selandia-lock --self-test --locale zh_CN` 与 `--locale en_US` 实测通过 `ext_session_lock_manager_v1` v1、非特权 PAM 鉴权链路、单语文案合规校验与 `dumpable=false` 内存保护，支持 `--corner-profile` 与 `--render-preview` 4K 离线预览。

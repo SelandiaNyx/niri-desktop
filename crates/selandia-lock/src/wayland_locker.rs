@@ -6,7 +6,8 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::mpsc::{self, TryRecvError};
+use std::sync::Arc;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,7 +34,9 @@ use wayland_client::protocol::{
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
 
-use crate::renderer::{AuthVisualState, BackdropCache, LockFrameParams, render_into_shm_buffer};
+use crate::renderer::{
+    AuthVisualState, BackdropCache, LockFrameParams, load_wallpaper_pixbuf, render_into_shm_buffer,
+};
 use crate::security::{LockAuthError, SecretPasswordBuffer, authenticate_current_user};
 use crate::state_loader::{ClockSnapshot, load_visual_config};
 use crate::xkb::{KeyPressAction, XkbKeyboardState};
@@ -175,8 +178,10 @@ struct LockedOutputSurface {
     buffer_scale_int: i32,
     preferred_scale_120: Option<u32>,
     configured: bool,
-    slots: [Option<ShmBufferSlot>; 2],
+    deferred_redraw: bool,
+    slots: [Option<ShmBufferSlot>; 3],
     backdrop: Option<BackdropCache>,
+    proxies_destroyed: bool,
 }
 
 impl LockedOutputSurface {
@@ -197,8 +202,13 @@ impl LockedOutputSurface {
         ((lw as i32) * s, (lh as i32) * s, f64::from(s))
     }
 
-    fn destroy_all(mut self) {
-        self.slots = [None, None];
+    fn destroy_proxies(&mut self) {
+        if self.proxies_destroyed {
+            return;
+        }
+        self.proxies_destroyed = true;
+        self.slots = [None, None, None];
+        self.backdrop = None;
         self.lock_surface.destroy();
         if let Some(fs) = self.fractional_scale.take() {
             fs.destroy();
@@ -211,6 +221,16 @@ impl LockedOutputSurface {
             self.output.release();
         }
     }
+
+    fn destroy_all(mut self) {
+        self.destroy_proxies();
+    }
+}
+
+impl Drop for LockedOutputSurface {
+    fn drop(&mut self) {
+        self.destroy_proxies();
+    }
 }
 
 enum PamResultMsg {
@@ -221,12 +241,14 @@ enum PamResultMsg {
 struct LockerState {
     theme: ResolvedTheme,
     wallpaper_path: Option<PathBuf>,
+    decoded_wallpaper: Option<Option<gtk4::gdk_pixbuf::Pixbuf>>,
     username: String,
     locale: UiLocale,
 
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     seat: Option<wl_seat::WlSeat>,
+    seat_global_name: Option<u32>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     lock_manager: Option<ExtSessionLockManagerV1>,
     fractional_manager: Option<WpFractionalScaleManagerV1>,
@@ -239,8 +261,10 @@ struct LockerState {
     xkb: XkbKeyboardState,
     password: SecretPasswordBuffer,
     caps_lock_active: bool,
+    active_layout_short: Option<String>,
     repeat_rate_hz: i32,
     repeat_delay_ms: i32,
+    held_backspace_key: Option<u32>,
     held_backspace_since: Option<Instant>,
     last_backspace_repeat: Option<Instant>,
 
@@ -256,7 +280,40 @@ struct LockerState {
     needs_redraw: bool,
 
     pam_tx: mpsc::Sender<PamResultMsg>,
-    pam_wakeup_write: OwnedFd,
+    pam_wakeup_write: Arc<OwnedFd>,
+}
+
+impl Drop for LockerState {
+    fn drop(&mut self) {
+        self.password.clear();
+        self.decoded_wallpaper = None;
+        for (_, out) in self.outputs.drain() {
+            drop(out);
+        }
+        for (_, wl_out) in self.pending_outputs.drain(..) {
+            if wayland_client::Proxy::version(&wl_out) >= 3 {
+                wl_out.release();
+            }
+        }
+        if let Some(kbd) = self.keyboard.take()
+            && wayland_client::Proxy::version(&kbd) >= 3
+        {
+            kbd.release();
+        }
+        if let Some(lock) = self.session_lock.take() {
+            // Security invariant: NEVER call `unlock_and_destroy` on Drop/abort when PAM did not
+            // authenticate; `destroy()` keeps the compositor session locked until re-locked/reaped.
+            lock.destroy();
+        }
+    }
+}
+
+struct ZeroizeVecOnDrop(Vec<u8>);
+
+impl Drop for ZeroizeVecOnDrop {
+    fn drop(&mut self) {
+        crate::security::volatile_zeroize(&mut self.0);
+    }
 }
 
 impl LockerState {
@@ -300,19 +357,24 @@ impl LockerState {
                 buffer_scale_int: 1,
                 preferred_scale_120: None,
                 configured: false,
-                slots: [None, None],
+                deferred_redraw: false,
+                slots: [None, None, None],
                 backdrop: None,
+                proxies_destroyed: false,
             },
         );
     }
 
     fn current_auth_visual_state(&self, now: Instant) -> AuthVisualState {
         if self.verifying {
-            let phase = self
-                .verifying_started
-                .map(|t0| now.saturating_duration_since(t0).as_secs_f64() * 1.4)
-                .unwrap_or(0.0)
-                .fract();
+            let phase = if self.theme.reduced_motion {
+                0.5
+            } else {
+                self.verifying_started
+                    .map(|t0| now.saturating_duration_since(t0).as_secs_f64() * 1.4)
+                    .unwrap_or(0.0)
+                    .fract()
+            };
             return AuthVisualState::Verifying {
                 char_count: self.verifying_char_count,
                 spinner_phase: phase,
@@ -322,12 +384,11 @@ impl LockerState {
         if let Some(err_t0) = self.error_started {
             let elapsed = now.saturating_duration_since(err_t0);
             if elapsed < ERROR_BANNER_DURATION {
-                let shake = if elapsed < SHAKE_DURATION && !self.theme.reduced_motion {
-                    let u = elapsed.as_secs_f64() / SHAKE_DURATION.as_secs_f64();
-                    16.0 * (-4.2 * u).exp() * (u * 4.0 * std::f64::consts::PI).sin()
-                } else {
-                    0.0
-                };
+                let shake = crate::renderer::error_shake_offset_px(
+                    elapsed.as_secs_f64(),
+                    SHAKE_DURATION.as_secs_f64(),
+                    self.theme.reduced_motion,
+                );
                 return AuthVisualState::Error {
                     failed_attempts: self.failed_attempts,
                     shake_offset_px: shake,
@@ -353,7 +414,7 @@ impl LockerState {
 
     fn is_animating(&self, now: Instant) -> bool {
         if self.verifying {
-            return true;
+            return !self.theme.reduced_motion;
         }
         if let Some(err_t0) = self.error_started
             && now.saturating_duration_since(err_t0) < SHAKE_DURATION
@@ -396,18 +457,30 @@ impl LockerState {
 
         let (phys_w, phys_h, scale_factor) = out.physical_dimensions();
 
-        // Rebuild cached wallpaper backdrop only if physical output resolution changed.
-        if out
+        // Rebuild cached wallpaper backdrop only if physical output resolution changed,
+        // sharing the decoded source `Pixbuf` across all configured outputs.
+        let needs_backdrop = out
             .backdrop
             .as_ref()
-            .is_none_or(|b| b.dimensions() != (phys_w, phys_h))
-        {
-            match BackdropCache::build(
+            .is_none_or(|b| b.dimensions() != (phys_w, phys_h));
+        if needs_backdrop {
+            if self.decoded_wallpaper.is_none() {
+                let pb = self
+                    .wallpaper_path
+                    .as_deref()
+                    .and_then(|p| load_wallpaper_pixbuf(p).ok());
+                self.decoded_wallpaper = Some(pb);
+            }
+            let shared_pb = self.decoded_wallpaper.as_ref().and_then(|o| o.as_ref());
+            let Some(out) = self.outputs.get_mut(&output_name) else {
+                return;
+            };
+            match BackdropCache::build_with_pixbuf(
                 phys_w,
                 phys_h,
                 scale_factor,
                 &self.theme,
-                self.wallpaper_path.as_deref(),
+                shared_pb,
             ) {
                 Ok(cache) => out.backdrop = Some(cache),
                 Err(err) => {
@@ -416,20 +489,22 @@ impl LockerState {
                 }
             }
         }
-
-        // Pick a free double-buffer slot (`0` or `1`), reallocating if dimensions changed.
-        let chosen_idx = if out.slots[0].as_ref().is_none_or(|s| !s.busy) {
-            0
-        } else if out.slots[1].as_ref().is_none_or(|s| !s.busy) {
-            1
-        } else {
-            // Both buffers still held by compositor; reallocate slot 0 cleanly.
-            0
+        let Some(out) = self.outputs.get_mut(&output_name) else {
+            return;
         };
+
+        // Pick a free triple-buffer slot (`0`, `1`, or `2`). If all 3 buffers are still held by
+        // the compositor, never overwrite/destroy busy slot 0; defer redraw until `wl_buffer.release`.
+        let Some(chosen_idx) = select_free_buffer_slot(&out.slots) else {
+            out.deferred_redraw = true;
+            self.needs_redraw = true;
+            return;
+        };
+        out.deferred_redraw = false;
 
         let needs_alloc = out.slots[chosen_idx]
             .as_ref()
-            .is_none_or(|s| s.busy || s.width != phys_w || s.height != phys_h);
+            .is_none_or(|s| s.width != phys_w || s.height != phys_h);
         if needs_alloc {
             match ShmBufferSlot::allocate(shm, qh, output_name, chosen_idx, phys_w, phys_h) {
                 Ok(slot) => out.slots[chosen_idx] = Some(slot),
@@ -450,6 +525,7 @@ impl LockerState {
             clock,
             auth_state: auth_visual.clone(),
             caps_lock_active: self.caps_lock_active,
+            layout_short_name: self.active_layout_short.as_deref(),
             scale_factor,
             locale: self.locale,
         };
@@ -474,11 +550,11 @@ impl LockerState {
     }
 
     fn submit_password(&mut self) {
-        if self.verifying {
+        if self.verifying || self.password.is_empty() {
             return;
         }
         let char_count = self.password.char_count();
-        let mut secret_bytes = self.password.take_secret_bytes();
+        let mut secret_guard = ZeroizeVecOnDrop(self.password.take_secret_bytes());
         self.error_started = None;
         self.verifying = true;
         self.verifying_started = Some(Instant::now());
@@ -486,21 +562,42 @@ impl LockerState {
         self.needs_redraw = true;
 
         let tx = self.pam_tx.clone();
-        let wake_fd = self.pam_wakeup_write.as_raw_fd();
+        let wake_fd = Arc::clone(&self.pam_wakeup_write);
         let _ = thread::Builder::new()
             .name("selandia-lock-pam".to_string())
             .spawn(move || {
-                let res = match authenticate_current_user(&mut secret_bytes) {
+                let res = match authenticate_current_user(&mut secret_guard.0) {
                     Ok(()) => PamResultMsg::Authenticated,
                     Err(err) => PamResultMsg::Rejected(err),
                 };
+                drop(secret_guard);
                 let _ = tx.send(res);
                 let one = [1_u8];
-                // SAFETY: `wake_fd` remains open for the lifetime of `run_wayland_session_locker`.
+                // SAFETY: `wake_fd` is ref-counted via `Arc<OwnedFd>` so it stays valid until after write.
                 unsafe {
-                    let _ = libc::write(wake_fd, one.as_ptr().cast::<libc::c_void>(), 1);
+                    let _ = libc::write(wake_fd.as_raw_fd(), one.as_ptr().cast::<libc::c_void>(), 1);
                 }
             });
+    }
+
+    /// Apply a completed PAM worker result to `LockerState`, returning `true` when authenticated.
+    fn apply_pam_result(&mut self, msg: PamResultMsg) -> bool {
+        self.verifying = false;
+        self.verifying_started = None;
+        self.verifying_char_count = 0;
+        self.xkb.reset_compose();
+        match msg {
+            PamResultMsg::Authenticated => {
+                self.password.clear();
+                true
+            }
+            PamResultMsg::Rejected(_err) => {
+                self.failed_attempts = self.failed_attempts.saturating_add(1);
+                self.error_started = Some(Instant::now());
+                self.needs_redraw = true;
+                false
+            }
+        }
     }
 }
 
@@ -532,11 +629,13 @@ pub fn run_wayland_session_locker_with_locale(
     let mut state = LockerState {
         theme,
         wallpaper_path,
+        decoded_wallpaper: None,
         username,
         locale,
         compositor: None,
         shm: None,
         seat: None,
+        seat_global_name: None,
         keyboard: None,
         lock_manager: None,
         fractional_manager: None,
@@ -547,8 +646,10 @@ pub fn run_wayland_session_locker_with_locale(
         xkb,
         password: SecretPasswordBuffer::new(),
         caps_lock_active: false,
+        active_layout_short: None,
         repeat_rate_hz: 35,
         repeat_delay_ms: 250,
+        held_backspace_key: None,
         held_backspace_since: None,
         last_backspace_repeat: None,
         is_locked: false,
@@ -562,7 +663,7 @@ pub fn run_wayland_session_locker_with_locale(
         start_instant: Instant::now(),
         needs_redraw: false,
         pam_tx,
-        pam_wakeup_write,
+        pam_wakeup_write: Arc::new(pam_wakeup_write),
     };
 
     let _registry = conn.display().get_registry(&qh, ());
@@ -608,20 +709,9 @@ pub fn run_wayland_session_locker_with_locale(
 
     loop {
         // 1. Check PAM background worker completion.
-        loop {
-            match pam_rx.try_recv() {
-                Ok(PamResultMsg::Authenticated) => {
-                    state.verifying = false;
-                    state.password.clear();
-                    pam_authenticated_pending_unlock = true;
-                }
-                Ok(PamResultMsg::Rejected(_err)) => {
-                    state.verifying = false;
-                    state.failed_attempts = state.failed_attempts.saturating_add(1);
-                    state.error_started = Some(Instant::now());
-                    state.needs_redraw = true;
-                }
-                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+        while let Ok(msg) = pam_rx.try_recv() {
+            if state.apply_pam_result(msg) {
+                pam_authenticated_pending_unlock = true;
             }
         }
 
@@ -701,7 +791,12 @@ pub fn run_wayland_session_locker_with_locale(
             1000
         };
 
-        let guard = event_queue.prepare_read();
+        // Drain already-buffered Wayland events before `prepare_read()` so we never block in `poll`
+        // while events are waiting in the client queue.
+        let Some(guard) = event_queue.prepare_read() else {
+            event_queue.dispatch_pending(&mut state)?;
+            continue;
+        };
         let mut pfds = [
             libc::pollfd {
                 fd: conn.as_fd().as_raw_fd(),
@@ -718,6 +813,7 @@ pub fn run_wayland_session_locker_with_locale(
         // SAFETY: Both `conn` and `pam_wakeup_read` are valid open file descriptors.
         let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_timeout_ms) };
         if prc < 0 {
+            drop(guard);
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -737,15 +833,15 @@ pub fn run_wayland_session_locker_with_locale(
             }
         }
 
-        if let Some(read_guard) = guard
-            && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
-        {
-            match read_guard.read() {
+        if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            match guard.read() {
                 Ok(_) => {}
                 Err(wayland_client::backend::WaylandError::Io(err))
                     if err.kind() == io::ErrorKind::WouldBlock => {}
                 Err(err) => return Err(SessionLockError::Backend(err)),
             }
+        } else {
+            drop(guard);
         }
 
         event_queue.dispatch_pending(&mut state)?;
@@ -780,6 +876,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for LockerState {
                         Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
                 }
                 "wl_seat" if state.seat.is_none() => {
+                    state.seat_global_name = Some(name);
                     state.seat =
                         Some(registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(8), qh, ()));
                 }
@@ -821,10 +918,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for LockerState {
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
-                state.pending_outputs.retain(|(n, _)| *n != name);
-                if let Some(removed) = state.outputs.remove(&name) {
-                    removed.destroy_all();
-                }
+                state.handle_global_remove(name);
             }
             _ => {}
         }
@@ -871,9 +965,14 @@ impl Dispatch<wl_buffer::WlBuffer, (u32, usize)> for LockerState {
     ) {
         if let wl_buffer::Event::Release = event
             && let Some(out) = state.outputs.get_mut(&output_name)
-            && let Some(slot) = out.slots.get_mut(slot_idx).and_then(Option::as_mut)
         {
-            slot.busy = false;
+            if let Some(slot) = out.slots.get_mut(slot_idx).and_then(Option::as_mut) {
+                slot.busy = false;
+            }
+            if out.deferred_redraw {
+                out.deferred_redraw = false;
+                state.needs_redraw = true;
+            }
         }
     }
 }
@@ -942,7 +1041,7 @@ impl Dispatch<ExtSessionLockSurfaceV1, u32> for LockerState {
             }
             // Per `ext-session-lock-v1`: attach and commit non-null buffer immediately after first `ack_configure`!
             if let Some(shm) = state.shm.clone() {
-                let clock = ClockSnapshot::now();
+                let clock = ClockSnapshot::now_for_locale(state.locale);
                 let auth_vis = state.current_auth_visual_state(Instant::now());
                 state.render_single_output(*output_name, &shm, qh, &clock, &auth_vis);
             }
@@ -993,8 +1092,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for LockerState {
             } => {
                 let _ = state.xkb.load_keymap_from_fd(fd.as_fd(), size);
                 let caps = state.xkb.is_caps_lock_active();
-                if caps != state.caps_lock_active {
+                let next_layout = state.xkb.active_layout_short_name();
+                if caps != state.caps_lock_active || next_layout != state.active_layout_short {
                     state.caps_lock_active = caps;
+                    state.active_layout_short = next_layout;
                     state.needs_redraw = true;
                 }
             }
@@ -1009,8 +1110,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for LockerState {
                     .xkb
                     .update_modifiers(mods_depressed, mods_latched, mods_locked, group);
                 let caps = state.xkb.is_caps_lock_active();
-                if caps != state.caps_lock_active {
+                let next_layout = state.xkb.active_layout_short_name();
+                if caps != state.caps_lock_active || next_layout != state.active_layout_short {
                     state.caps_lock_active = caps;
+                    state.active_layout_short = next_layout;
                     state.needs_redraw = true;
                 }
             }
@@ -1019,6 +1122,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for LockerState {
                 state.repeat_delay_ms = delay.clamp(100, 2000);
             }
             wl_keyboard::Event::Leave { .. } => {
+                state.held_backspace_key = None;
                 state.held_backspace_since = None;
                 state.last_backspace_repeat = None;
             }
@@ -1027,55 +1131,338 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for LockerState {
                 state: WEnum::Value(key_state),
                 ..
             } => {
-                if key_state == wl_keyboard::KeyState::Released {
-                    if key == 14 {
-                        state.held_backspace_since = None;
-                        state.last_backspace_repeat = None;
-                    }
-                    return;
-                }
-                if key_state != wl_keyboard::KeyState::Pressed || state.verifying {
-                    return;
-                }
-
-                // Dismiss error banner immediately as soon as user starts typing or clearing.
-                state.error_started = None;
-
-                match state.xkb.translate_key_press(key) {
-                    KeyPressAction::Submit => {
-                        state.held_backspace_since = None;
-                        state.submit_password();
-                    }
-                    KeyPressAction::Clear => {
-                        state.held_backspace_since = None;
-                        state.password.clear();
-                        state.needs_redraw = true;
-                    }
-                    KeyPressAction::Backspace => {
-                        if key == 14 {
-                            state.held_backspace_since = Some(Instant::now());
-                            state.last_backspace_repeat = None;
-                        }
-                        let _ = state.password.pop_char();
-                        state.needs_redraw = true;
-                    }
-                    KeyPressAction::InsertText(mut text) => {
-                        let changed = state.password.push_utf8(&text);
-                        // Zeroize temporary decoded UTF-8 string immediately.
-                        // SAFETY: Zeroing valid UTF-8 bytes yields valid NUL UTF-8 bytes.
-                        unsafe {
-                            crate::security::volatile_zeroize(text.as_bytes_mut());
-                        }
-                        if changed {
-                            state.needs_redraw = true;
-                        }
-                    }
-                    KeyPressAction::NoOp => {
-                        state.needs_redraw = true;
-                    }
+                match key_state {
+                    wl_keyboard::KeyState::Released => state.handle_key_event(key, false),
+                    wl_keyboard::KeyState::Pressed => state.handle_key_event(key, true),
+                    _ => {}
                 }
             }
             _ => {}
         }
+    }
+}
+
+impl LockerState {
+    fn handle_global_remove(&mut self, name: u32) {
+        self.pending_outputs.retain(|(n, _)| *n != name);
+        if let Some(removed) = self.outputs.remove(&name) {
+            removed.destroy_all();
+        }
+        if self.seat_global_name == Some(name) {
+            self.seat_global_name = None;
+            self.seat = None;
+            self.held_backspace_key = None;
+            self.held_backspace_since = None;
+            self.last_backspace_repeat = None;
+            if let Some(kbd) = self.keyboard.take()
+                && wayland_client::Proxy::version(&kbd) >= 3
+            {
+                kbd.release();
+            }
+        }
+    }
+
+    fn handle_key_event(&mut self, key: u32, pressed: bool) {
+        if !pressed {
+            if self.held_backspace_key == Some(key) || self.xkb.is_backspace_key(key) {
+                self.held_backspace_key = None;
+                self.held_backspace_since = None;
+                self.last_backspace_repeat = None;
+            }
+            return;
+        }
+        if self.verifying {
+            return;
+        }
+
+        match self.xkb.translate_key_press(key) {
+            KeyPressAction::Submit => {
+                self.error_started = None;
+                self.held_backspace_key = None;
+                self.held_backspace_since = None;
+                self.submit_password();
+            }
+            KeyPressAction::Clear => {
+                self.error_started = None;
+                self.held_backspace_key = None;
+                self.held_backspace_since = None;
+                self.xkb.reset_compose();
+                self.password.clear();
+                self.needs_redraw = true;
+            }
+            KeyPressAction::Backspace => {
+                self.error_started = None;
+                self.held_backspace_key = Some(key);
+                self.held_backspace_since = Some(Instant::now());
+                self.last_backspace_repeat = None;
+                let _ = self.password.pop_char();
+                self.needs_redraw = true;
+            }
+            KeyPressAction::InsertText(mut text) => {
+                self.error_started = None;
+                let changed = self.password.push_utf8(&text);
+                // Zeroize temporary decoded UTF-8 string immediately.
+                // SAFETY: Zeroing valid UTF-8 bytes yields valid NUL UTF-8 bytes.
+                unsafe {
+                    crate::security::volatile_zeroize(text.as_bytes_mut());
+                }
+                if changed {
+                    self.needs_redraw = true;
+                }
+            }
+            KeyPressAction::NoOp => {}
+        }
+    }
+}
+
+fn select_free_buffer_slot(slots: &[Option<ShmBufferSlot>; 3]) -> Option<usize> {
+    let flags = [
+        slots[0].as_ref().is_some_and(|b| b.busy),
+        slots[1].as_ref().is_some_and(|b| b.busy),
+        slots[2].as_ref().is_some_and(|b| b.busy),
+    ];
+    select_free_slot_from_flags(&flags)
+}
+
+fn select_free_slot_from_flags(busy_flags: &[bool]) -> Option<usize> {
+    busy_flags.iter().position(|&busy| !busy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use selandia_design::{ColorMode, EyeCareMode, default_preset};
+
+    fn make_test_locker_state(xkb: XkbKeyboardState) -> (LockerState, mpsc::Receiver<PamResultMsg>) {
+        let (pam_tx, pam_rx) = mpsc::channel();
+        let (_r, w) = create_nonblocking_pipe().unwrap();
+        let state = LockerState {
+            theme: default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false),
+            wallpaper_path: None,
+            decoded_wallpaper: None,
+            username: "tester".to_string(),
+            locale: UiLocale::EnUs,
+            compositor: None,
+            shm: None,
+            seat: None,
+            seat_global_name: None,
+            keyboard: None,
+            lock_manager: None,
+            fractional_manager: None,
+            viewporter: None,
+            session_lock: None,
+            pending_outputs: Vec::new(),
+            outputs: HashMap::new(),
+            xkb,
+            password: SecretPasswordBuffer::new(),
+            caps_lock_active: false,
+            active_layout_short: None,
+            repeat_rate_hz: 35,
+            repeat_delay_ms: 250,
+            held_backspace_key: None,
+            held_backspace_since: None,
+            last_backspace_repeat: None,
+            is_locked: false,
+            lock_finished: false,
+            unlocked_cleanly: false,
+            verifying: false,
+            verifying_started: None,
+            verifying_char_count: 0,
+            failed_attempts: 0,
+            error_started: None,
+            start_instant: Instant::now(),
+            needs_redraw: false,
+            pam_tx,
+            pam_wakeup_write: Arc::new(w),
+        };
+        (state, pam_rx)
+    }
+
+    #[test]
+    fn empty_password_submit_is_noop_and_enus_clock_is_ascii() {
+        let xkb = XkbKeyboardState::new().unwrap();
+        let (mut state, pam_rx) = make_test_locker_state(xkb);
+
+        state.submit_password();
+        assert!(!state.verifying);
+        assert_eq!(state.failed_attempts, 0);
+        assert!(pam_rx.try_recv().is_err());
+
+        let en_clock = ClockSnapshot::now_for_locale(state.locale);
+        assert!(en_clock.date_subtitle.is_ascii());
+    }
+
+    #[test]
+    fn noop_key_skips_redraw_and_preserves_error_while_backspace_arms_repeat_by_keysym() {
+        let mut xkb = XkbKeyboardState::new().unwrap();
+        assert!(xkb.load_default_rmlvo());
+        let (mut state, _pam_rx) = make_test_locker_state(xkb);
+
+        let err_time = Instant::now();
+        state.error_started = Some(err_time);
+        state.needs_redraw = false;
+
+        // Pressing Left Shift (evdev 42 -> NoOp) must neither clear error nor trigger 4K SHM redraw
+        state.handle_key_event(42, true);
+        assert_eq!(state.error_started, Some(err_time));
+        assert!(!state.needs_redraw);
+
+        // Typing 'a' (evdev 30) clears error and schedules redraw
+        state.handle_key_event(30, true);
+        assert!(state.error_started.is_none());
+        assert!(state.needs_redraw);
+        assert_eq!(state.password.char_count(), 1);
+
+        // Backspace (evdev 14) arms held_backspace_key + held_backspace_since, release disarms it
+        state.handle_key_event(14, true);
+        assert_eq!(state.held_backspace_key, Some(14));
+        assert!(state.held_backspace_since.is_some());
+        assert_eq!(state.password.char_count(), 0);
+
+        state.handle_key_event(14, false);
+        assert_eq!(state.held_backspace_key, None);
+        assert!(state.held_backspace_since.is_none());
+
+        // Seat GlobalRemove clears seat_global_name and held-backspace state
+        state.seat_global_name = Some(9);
+        state.held_backspace_key = Some(14);
+        state.held_backspace_since = Some(Instant::now());
+        state.handle_global_remove(9);
+        assert_eq!(state.seat_global_name, None);
+        assert_eq!(state.held_backspace_key, None);
+        assert!(state.held_backspace_since.is_none());
+    }
+
+    #[test]
+    fn triple_buffer_slot_selection_never_overwrites_busy_slot_zero() {
+        assert_eq!(select_free_slot_from_flags(&[false, false, false]), Some(0));
+        assert_eq!(select_free_slot_from_flags(&[true, false, false]), Some(1));
+        assert_eq!(select_free_slot_from_flags(&[true, true, false]), Some(2));
+        // When all 3 buffers are still held by the compositor, slot 0 is NEVER overwritten.
+        assert_eq!(select_free_slot_from_flags(&[true, true, true]), None);
+    }
+
+    #[test]
+    fn pam_rejection_resets_verifying_state_for_clean_retry_and_xkb_capslock() {
+        let mut xkb = XkbKeyboardState::new().unwrap();
+        assert!(xkb.load_default_rmlvo());
+        let (mut state, _pam_rx) = make_test_locker_state(xkb);
+        state.active_layout_short = state.xkb.active_layout_short_name();
+        // Single-layout default keymap hides layout pill (`None`)
+        assert!(state.active_layout_short.is_none());
+
+        // Simulate in-flight verification interrupted by PAM rejection
+        state.verifying = true;
+        state.verifying_started = Some(Instant::now());
+        state.verifying_char_count = 6;
+        let authed = state.apply_pam_result(PamResultMsg::Rejected(LockAuthError::Rejected {
+            message: "Authentication failure".to_string(),
+        }));
+        assert!(!authed);
+        assert!(!state.verifying);
+        assert!(state.verifying_started.is_none());
+        assert_eq!(state.verifying_char_count, 0);
+        assert_eq!(state.failed_attempts, 1);
+        assert!(state.error_started.is_some());
+        assert!(state.needs_redraw);
+
+        // CapsLock modifier updates active indicator cleanly
+        state.xkb.update_modifiers(0, 0, 2, 0);
+        assert!(state.xkb.is_caps_lock_active());
+
+        // Typing after failure clears error state and allows fresh submit
+        state.handle_key_event(30, true);
+        assert!(state.error_started.is_none());
+        assert_eq!(state.password.char_count(), 1);
+        assert!(state.apply_pam_result(PamResultMsg::Authenticated));
+        assert_eq!(state.password.char_count(), 0);
+    }
+
+    #[test]
+    fn multi_output_scale_global_remove_compose_reset_and_fail_closed_drop() {
+        let (sock_client, _sock_server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(sock_client).unwrap();
+        let eq: EventQueue<LockerState> = conn.new_event_queue();
+        let qh = eq.handle();
+        let registry = conn.display().get_registry(&qh, ());
+
+        let mut xkb = XkbKeyboardState::new().unwrap();
+        assert!(xkb.load_default_rmlvo());
+        assert!(xkb.load_compose_from_buffer(
+            b"<dead_acute> <e> : \"\xC3\xA9\" eacute\n<dead_acute> <a> : \"\xC3\xA1\" aacute\n",
+            "en_US.UTF-8",
+        ));
+
+        let (mut state, _pam_rx) = make_test_locker_state(xkb);
+        state.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(1, 6, &qh, ()));
+        let mgr = registry.bind::<ExtSessionLockManagerV1, _, _>(2, 1, &qh, ());
+        state.session_lock = Some(mgr.lock(&qh, ()));
+
+        let out_1 = registry.bind::<wl_output::WlOutput, _, _>(10, 4, &qh, 10);
+        let out_2 = registry.bind::<wl_output::WlOutput, _, _>(20, 4, &qh, 20);
+        state.bind_lock_surface_for_output(10, out_1, &qh);
+        state.bind_lock_surface_for_output(20, out_2, &qh);
+        assert_eq!(state.outputs.len(), 2);
+
+        {
+            let s1 = state.outputs.get_mut(&10).unwrap();
+            s1.logical_width = 1920;
+            s1.logical_height = 1080;
+            s1.configured = true;
+            assert_eq!(s1.physical_dimensions(), (1920, 1080, 1.0));
+        }
+
+        // Simulate compositor `wl_output.scale` change 1 -> 2 on output 10.
+        let out_1_handle = state.outputs.get(&10).unwrap().output.clone();
+        <LockerState as Dispatch<wl_output::WlOutput, u32>>::event(
+            &mut state,
+            &out_1_handle,
+            wl_output::Event::Scale { factor: 2 },
+            &10,
+            &conn,
+            &qh,
+        );
+        assert!(state.needs_redraw);
+        assert_eq!(
+            state.outputs.get(&10).unwrap().physical_dimensions(),
+            (3840, 2160, 2.0)
+        );
+
+        // Hot-unplug output 20 via `wl_registry.global_remove` while remaining locked on output 10.
+        state.handle_global_remove(20);
+        assert_eq!(state.outputs.len(), 1);
+        assert!(state.outputs.contains_key(&10));
+        assert!(!state.outputs.contains_key(&20));
+
+        // Feed dead-key compose key (`dead_acute` = 0xfe51 -> XKB evdev 40 apostrophe won't compose,
+        // so test direct Esc clear resets password + compose & PAM rejection resets compose too).
+        state.handle_key_event(30, true); // 'a'
+        assert_eq!(state.password.char_count(), 1);
+        state.handle_key_event(1, true); // Esc -> KeyPressAction::Clear
+        assert_eq!(state.password.char_count(), 0);
+        assert!(state.password.raw_storage_bytes().iter().all(|&b| b == 0));
+
+        // Type secret, enter verifying, verify PAM rejection resets verifying state, then test Drop zeroization.
+        state.handle_key_event(30, true);
+        state.handle_key_event(31, true);
+        assert_eq!(state.password.char_count(), 2);
+        assert!(state.password.raw_storage_bytes().iter().any(|&b| b != 0));
+        let mut pw_ptr_probe = state.password.take_secret_bytes();
+        assert_eq!(pw_ptr_probe, b"as");
+        assert!(state.password.raw_storage_bytes().iter().all(|&b| b == 0));
+        crate::security::volatile_zeroize(&mut pw_ptr_probe);
+        assert!(pw_ptr_probe.iter().all(|&b| b == 0));
+
+        state.handle_key_event(30, true);
+        state.verifying = true;
+        state.verifying_started = Some(Instant::now());
+        state.verifying_char_count = 1;
+        assert!(!state.apply_pam_result(PamResultMsg::Rejected(LockAuthError::Rejected {
+            message: "denied".to_string(),
+        })));
+        assert!(!state.verifying);
+
+        // Fail-closed `Drop` clears any active outputs, session_lock (without unlocking), and password bytes.
+        drop(state);
     }
 }

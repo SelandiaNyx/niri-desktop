@@ -16,7 +16,7 @@
 1. **只读依赖核查 (`packages.txt`)**：使用 `pacman -Q` 检查官方仓库依赖。若存在未安装的包，脚本仅打印精确的 `sudo pacman -Syu --needed -- ...` 命令并安全退出（严格遵循 Arch 防部分升级铁律，绝不使用 `pacman -Sy`，也绝不擅自自动运行 `sudo`）。
 2. **Niri KDL 预校验**：执行 `niri validate -c niri/config.kdl` 与 `niri validate -c niri/preview.kdl`。
 3. **编译并原子链接二进制 (`./control.sh build`)**：执行 `cargo build --workspace --release`（LTO + 符号裁剪），并以 POSIX 原子 `mv -Tf` 将以下 4 个原生二进制软链接至 `${XDG_BIN_HOME:-~/.local/bin}/`：
-   - `selandia-shell`（常驻空间桌面守护进程）
+   - `selandia-shell`（常驻空间桌面守护进程，运行于 `Slice=session.slice`；通过 `systemd-run --user --scope --slice=app.slice` 隔离启动的用户应用进程树）
    - `selandia-studio`（10 大控制域系统设置工作台）
    - `selandia-ctl`（`<0.5ms` CLI 控制器与 Chaos Monkey 压测器）
    - `selandia-lock`（原生 `ext-session-lock-v1` + `libpam` 4K 会话锁）
@@ -45,10 +45,10 @@ Selandia Nyx 已原生集成状态栏、启动器、系统托盘、D-Bus 通知�
 ./tools/system_optimize.sh --dry-run
 ```
 
-在标准环境下，可直接在终端手动执行以下命令移除冗余包（**务必使用 `pacman -Rn`，禁止使用 `-Rns`**，以免级联卸载曾以 `--asdeps` 安装的核心系统守护进程）：
+在标准环境下，可直接在终端手动执行以下命令移除冗余包（**务必使用 `pacman -Rn`，禁止使用 `-Rns`**，以免级联卸载曾以 `--asdeps` 安装的核心系统守护进程；`grim`、`slurp` 为 OCR/截图所需运行依赖，`swaylock` 默认保留为应急锁屏回退）：
 
 ```bash
-sudo pacman -Rn -- eww gtk-layer-shell anyrun swaync swaybg swayidle swaylock cliphist wlsunset
+sudo pacman -Rn -- eww gtk-layer-shell anyrun swaync swaybg swayidle cliphist wlsunset
 ```
 
 > **关于 PAM 锁屏兼容性**：卸载 `swaylock` 会一并移除 `/etc/pam.d/swaylock`。`selandia-lock` 与 `selandia-sys::pam` 内置了三级无特权回退探测（`/etc/pam.d/selandia-lock` $\rightarrow$ `/etc/pam.d/swaylock` $\rightarrow$ `util-linux` 自带的 `/etc/pam.d/login`），因此卸载 `swaylock` 后锁屏与解锁依然 100% 正常工作。
@@ -59,10 +59,10 @@ sudo pacman -Rn -- eww gtk-layer-shell anyrun swaync swaybg swayidle swaylock cl
 
 静态高清壁纸（PNG/JPEG/WebP/SVG）及 Steam Workshop 预览帧均由 `selandia-shell` 内置的原生 GTK4 `Layer::Background` GPU 交叉淡入层直接渲染。
 
-如需开启硬件屏幕录制 (`Mod+Shift+R`)、离线屏幕识字 (`Mod+Shift+O`)、截图交互标注或动态视频/创意工坊场景壁纸，可按需选装（也可在 `selandia-studio` 第 8 域 **软件与安全** 中一键调起终端安装）：
+`grim`、`slurp`、`tesseract`、`tesseract-data-eng` 与 `xdg-desktop-portal-gnome`（支持逐窗口共享与 Niri 动态投屏目标；未安装时自动回退 `wlr`）已纳入 `packages.txt` 核心清单。如需额外开启硬件屏幕录制 (`Mod+Shift+R`)、中文 OCR 字库、截图交互标注或动态视频/创意工坊场景壁纸，可按需选装（也可在 `selandia-studio` 第 8 域 **软件与安全** 中一键调起终端安装）：
 - **官方仓库增强包**：
   ```bash
-  sudo pacman -Syu --needed -- power-profiles-daemon scx-scheds satty grim slurp tesseract tesseract-data-chi_sim tesseract-data-eng gpu-screen-recorder ffmpeg btop nvtop cava mpv
+  sudo pacman -Syu --needed -- power-profiles-daemon scx-scheds satty tesseract-data-chi_sim gpu-screen-recorder ffmpeg btop nvtop cava mpv lsp-plugins-lv2
   ```
 - **可选 AUR 动态壁纸与指针主题**：
   ```bash

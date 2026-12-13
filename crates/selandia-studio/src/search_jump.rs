@@ -99,11 +99,11 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::Appearance,
             card_id: "appearance-presets",
-            zh: "十八款主题预设、护眼与四向停靠",
-            en: "18 WCAG AAA Theme Presets, Eye-Care & 4-Edge Dock",
-            sub_zh: "切换深浅色、护眼色温、四向侧栏停靠、界面语言、透明度与字号缩放",
-            sub_en: "Configure dark/light polarity, eye comfort, 4-way dock edge, language, opacity, and font scale",
-            kw: "theme palette dark light eye care dock edge left right top bottom language locale opacity font scale 主题 配色 深色 浅色 护眼 停靠 语言 透明度 字体",
+            zh: "十八款主题预设、护眼、实时排版预览与四向停靠",
+            en: "18 WCAG AAA Presets, Live Typography Preview & 4-Edge Dock",
+            sub_zh: "切换深浅色、护眼色温、四向侧栏停靠、顶栏快捷切换、界面语言、透明度、字号缩放与实时层级预览",
+            sub_en: "Configure dark/light polarity, eye comfort, 4-way dock, header toggles, language, opacity, font scale, and typography preview",
+            kw: "theme palette dark light eye care dock edge left right top bottom language locale opacity font scale typography elevation preview header toggle 主题 配色 深色 浅色 护眼 停靠 语言 透明度 字体 实时排版 层级预览",
         },
         StaticCardSpec {
             tab: StudioTab::Appearance,
@@ -127,11 +127,20 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::Wallpapers,
             card_id: "wallpapers-gallery",
-            zh: "壁纸画廊与 Steam 创意工坊",
-            en: "Wallpaper Gallery & Steam Workshop 431960",
-            sub_zh: "浏览静态图片、mpvpaper 视频与 linux-wallpaperengine 动态场景及收藏筛选",
-            sub_en: "Browse static backdrops, mpvpaper videos, and Steam Workshop dynamic scenes",
-            kw: "wallpaper workshop 431960 mpvpaper scene video favorite 壁纸 创意工坊 动态 视频 收藏",
+            zh: "壁纸画廊、播放列表队列与 Steam 创意工坊",
+            en: "Wallpaper Gallery, Playlist Queue & Steam Workshop 431960",
+            sub_zh: "浏览静态图片、mpvpaper 视频与动态场景，加入播放列表队列或按收藏与队列筛选",
+            sub_en: "Browse static backdrops, mpvpaper videos, and dynamic scenes; filter or curate the playlist queue",
+            kw: "wallpaper workshop 431960 mpvpaper scene video favorite playlist queue add remove 壁纸 创意工坊 动态 视频 收藏 播放列表 加入播放列表 队列",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Wallpapers,
+            card_id: "wallpapers-display-fit",
+            zh: "多屏壁纸适配与裁切模式",
+            en: "Multi-Display Fit, Position & Zoom",
+            sub_zh: "配置智能适配、完整包含、铺满裁切及横竖屏居中缩放偏移",
+            sub_en: "Configure Auto, Fit, Fill scaling modes plus X/Y alignment and zoom",
+            kw: "fit cover contain auto zoom offset crop display wallpaper 适配 裁切 缩放 居中 对齐",
         },
         StaticCardSpec {
             tab: StudioTab::Wallpapers,
@@ -145,11 +154,11 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::Wallpapers,
             card_id: "wallpapers-playlist",
-            zh: "壁纸轮播、全屏暂停与智能静音",
-            en: "Wallpaper Playlist, Fullscreen Auto-Pause & Smart Mute",
-            sub_zh: "配置播完切换、定时轮播、随机顺序、全屏自动暂停与音频播放时自动静音",
-            sub_en: "Configure switch-on-finish, rotation intervals, shuffle, fullscreen auto-pause, and smart audio mute",
-            kw: "playlist shuffle timer finish finished eof pause fullscreen mute 轮播 播完切换 随机 全屏暂停 自动静音",
+            zh: "壁纸轮播、壁纸音量、全屏暂停与智能静音",
+            en: "Wallpaper Playlist, Audio Volume/Mute & Smart Power",
+            sub_zh: "配置播完切换、定时轮播、随机顺序、清空播放列表、壁纸音频音量与静音、全屏暂停及媒体发声自动静音",
+            sub_en: "Configure switch-on-finish, rotation intervals, shuffle, clear playlist, wallpaper audio volume and mute, fullscreen pause, and smart mute",
+            kw: "playlist clear playlist shuffle timer finish finished eof pause fullscreen mute volume audio queue 轮播 播完切换 随机 清空播放列表 全屏暂停 自动静音 壁纸音量 静音 队列",
         },
         // Domain 3: Display & Input
         StaticCardSpec {
@@ -182,11 +191,11 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::DisplayInput,
             card_id: "input-devices",
-            zh: "键盘连发、XKB 布局、鼠标触控板与 Fcitx5",
-            en: "Keyboard Repeat, XKB Layout, Mouse, Touchpad & Fcitx5",
-            sub_zh: "配置按键延迟与速率、鼠标加速曲线、触控板轻点手势及 Fcitx5 输入法",
-            sub_en: "Configure key repeat delay/rate, XKB layout, pointer acceleration, touchpad, and Fcitx5",
-            kw: "keyboard xkb repeat mouse touchpad tap dwt fcitx5 cursor 键盘 鼠标 触控板 输入法 光标",
+            zh: "键盘连发、XKB 布局、聚焦跟随光标、鼠标触控板与 Fcitx5",
+            en: "Keyboard, XKB, Warp Mouse to Focus, Touchpad & Fcitx5",
+            sub_zh: "配置按键延迟速率、鼠标加速与聚焦跟随、静止隐藏光标、触控板轻点映射及 Fcitx5",
+            sub_en: "Configure key repeat, pointer accel, warp-mouse-to-focus, cursor auto-hide, touchpad tap map, and Fcitx5",
+            kw: "keyboard xkb repeat mouse touchpad tap map dwt fcitx5 cursor hide warp focus center-xy 键盘 鼠标 触控板 输入法 光标 聚焦跟随 轻点映射",
         },
         StaticCardSpec {
             tab: StudioTab::DisplayInput,
@@ -247,11 +256,11 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::NetworkRemote,
             card_id: "net-bluetooth",
-            zh: "Bluetooth 蓝牙适配器与外设电量",
-            en: "Bluetooth Adapter, Pairing & Peripheral Battery",
-            sub_zh: "开关蓝牙电源、发现周边外设并查看无线耳机与手柄实时电量",
-            sub_en: "Toggle Bluetooth power, scan peripherals, and monitor wireless device battery levels",
-            kw: "bluetooth bluez pair headphone controller battery 蓝牙 配对 耳机 手柄 电量",
+            zh: "Bluetooth 蓝牙配对、设备管理与外设电量",
+            en: "Bluetooth Adapter, Pair/Forget & Peripheral Battery",
+            sub_zh: "开关蓝牙电源、发现并配对或取消配对移除周边外设，查看无线耳机与手柄实时电量",
+            sub_en: "Toggle Bluetooth power, scan, pair, connect, unpair, or forget peripherals and monitor battery levels",
+            kw: "bluetooth bluez pair unpair forget trust connect disconnect headphone controller battery 蓝牙 配对 取消配对 移除 耳机 手柄 电量",
         },
         StaticCardSpec {
             tab: StudioTab::NetworkRemote,
@@ -377,11 +386,11 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::NotificationsKeybinds,
             card_id: "notif-rules",
-            zh: "应用级通知过滤与紧急度规则",
-            en: "Per-App Notification Regex & Urgency Rules",
-            sub_zh: "添加、启用或删除按应用与标题匹配的通知静默收纳、忽略及紧急度覆盖规则",
-            sub_en: "Create, toggle, and delete regex rules to mute, ignore, or override notification urgency",
-            kw: "notifications rules dnd mute ignore urgency regex 通知 勿扰 规则 过滤 紧急度",
+            zh: "应用级通知过滤、搜索与紧急度规则",
+            en: "Per-App Notification Search, Regex & Urgency Rules",
+            sub_zh: "添加、启用或删除按应用与标题匹配的通知规则，并在通知抽屉按 Ctrl+F 实时搜索筛选",
+            sub_en: "Create, toggle, and delete regex notification rules and filter drawer notifications live with Ctrl+F",
+            kw: "notifications rules dnd mute ignore urgency regex search filter ctrl+f 通知 勿扰 规则 过滤 紧急度 搜索 筛选",
         },
         StaticCardSpec {
             tab: StudioTab::NotificationsKeybinds,
@@ -544,6 +553,7 @@ fn best_token_score(item: &JumpItem, tok: &str) -> i64 {
     let fields = [
         (&item.title_zh, 150_i64),
         (&item.title_en, 145),
+        (&item.badge_zh, 140),
         (&item.badge_en, 140),
         (&item.keywords, 115),
         (&item.subtitle_zh, 95),
@@ -583,4 +593,60 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jump_catalog_scores_wallpapers_display_fit_and_badge_zh() {
+        let catalog = build_jump_catalog(&[]);
+
+        let fit_hits = search_jump_catalog(&catalog, "壁纸适配", 8);
+        assert!(
+            fit_hits.iter().any(|h| matches!(
+                h.item.action,
+                JumpAction::NavigateCard {
+                    card_id: "wallpapers-display-fit",
+                    ..
+                }
+            )),
+            "expected wallpapers-display-fit in ZhCn query results"
+        );
+
+        let badge_hits = search_jump_catalog(&catalog, "主题预设", 10);
+        assert!(!badge_hits.is_empty(), "expected badge_zh match for 主题预设");
+        assert!(
+            badge_hits
+                .iter()
+                .all(|h| h.item.badge_zh == "主题预设" || h.score > 0),
+            "unexpected non-positive score in badge_zh hits"
+        );
+    }
+
+    #[test]
+    fn jump_catalog_covers_wave9_and_10_controls_cleanly() {
+        let catalog = build_jump_catalog(&[]);
+        for (query, expected_card) in [
+            ("播完切换", "wallpapers-playlist"),
+            ("清空播放列表", "wallpapers-playlist"),
+            ("clear playlist", "wallpapers-playlist"),
+            ("wallpaper audio volume", "wallpapers-playlist"),
+            ("加入播放列表", "wallpapers-gallery"),
+            ("warp mouse focus", "input-devices"),
+            ("实时排版", "appearance-presets"),
+            ("bluetooth forget", "net-bluetooth"),
+            ("notification search ctrl+f", "notif-rules"),
+        ] {
+            let hits = search_jump_catalog(&catalog, query, 5);
+            assert!(
+                hits.iter().any(|h| matches!(
+                    h.item.action,
+                    JumpAction::NavigateCard { card_id, .. } if card_id == expected_card
+                )),
+                "expected '{expected_card}' for query '{query}'"
+            );
+        }
+    }
 }

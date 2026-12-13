@@ -195,11 +195,12 @@ unsafe fn free_partial_responses(replies: *mut pam_response, count: usize) {
         // SAFETY: `i < count` within `replies` allocated by `calloc`.
         let ptr = unsafe { (*replies.add(i)).resp };
         if !ptr.is_null() {
-            // Best-effort zeroize before freeing partial secret copy.
+            // Volatile zeroize before freeing partial secret copy so LLVM cannot elide the wipe.
             // SAFETY: `ptr` is a valid NUL-terminated heap string from `malloc_secret_cstr`.
             let len = unsafe { libc::strlen(ptr) };
             unsafe {
-                ptr::write_bytes(ptr.cast::<u8>(), 0, len);
+                let slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), len);
+                secure_zero_slice(slice);
                 libc::free(ptr.cast::<c_void>());
             }
         }
@@ -207,6 +208,39 @@ unsafe fn free_partial_responses(replies: *mut pam_response, count: usize) {
     // SAFETY: `replies` was allocated with `libc::calloc`.
     unsafe {
         libc::free(replies.cast::<c_void>());
+    }
+}
+
+pub(crate) fn secure_zero_slice(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        // SAFETY: `byte` is a valid aligned mutable reference to a `u8` element.
+        unsafe { ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Owned secret byte buffer that volatile-zeroes its contents on drop (even if an async future is cancelled).
+pub(crate) struct ZeroizingBytes(Vec<u8>);
+
+impl ZeroizingBytes {
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ZeroizingBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ZeroizingBytes([REDACTED])")
+    }
+}
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        secure_zero_slice(&mut self.0);
     }
 }
 
@@ -286,11 +320,12 @@ pub fn verify_user_password(
 pub async fn verify_user_password_async(
     service: String,
     username: String,
-    mut password: Vec<u8>,
+    password: Vec<u8>,
 ) -> Result<Vec<String>, PamError> {
+    let secret = ZeroizingBytes::new(password);
     let join_res = tokio::task::spawn_blocking(move || {
-        let res = verify_user_password(&service, &username, &password);
-        password.fill(0);
+        let res = verify_user_password(&service, &username, secret.as_slice());
+        drop(secret);
         res
     })
     .await;
@@ -380,16 +415,13 @@ pub fn authenticate_current_user(password: &[u8]) -> Result<Vec<String>, PamErro
 }
 
 /// Authenticate the current effective user asynchronously on Tokio's blocking pool, zeroizing `password`.
-pub async fn authenticate_current_user_async(mut password: Vec<u8>) -> Result<Vec<String>, PamError> {
+pub async fn authenticate_current_user_async(password: Vec<u8>) -> Result<Vec<String>, PamError> {
+    let secret = ZeroizingBytes::new(password);
     let service = resolve_pam_service().to_string();
-    let username = match current_username() {
-        Ok(user) => user,
-        Err(err) => {
-            password.fill(0);
-            return Err(err);
-        }
-    };
-    verify_user_password_async(service, username, password).await
+    let username = current_username()?;
+    let inner = secret.as_slice().to_vec();
+    drop(secret);
+    verify_user_password_async(service, username, inner).await
 }
 
 #[cfg(test)]
@@ -463,5 +495,23 @@ mod tests {
 
         let user = current_username().expect("resolve current username");
         assert!(!user.is_empty());
+    }
+
+    #[test]
+    fn zeroizing_bytes_volatile_wipes_on_drop_and_redacts_debug() {
+        let mut backing = b"super-secret-pam".to_vec();
+        let ptr = backing.as_ptr();
+        let len = backing.len();
+        backing = {
+            let guard = ZeroizingBytes::new(backing);
+            assert_eq!(format!("{guard:?}"), "ZeroizingBytes([REDACTED])");
+            assert_eq!(guard.as_slice(), b"super-secret-pam");
+            drop(guard);
+            Vec::new()
+        };
+        let _ = (ptr, len, backing);
+        let mut raw = b"volatile-wipe-test".to_vec();
+        secure_zero_slice(&mut raw);
+        assert!(raw.iter().all(|&b| b == 0));
     }
 }

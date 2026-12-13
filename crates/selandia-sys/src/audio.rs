@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, c_char};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{Mutex, RwLock, watch};
 
 // Direct FFI against installed `libpulse.so` (`-lpulse` via build.rs).
 unsafe extern "C" {
@@ -123,6 +123,9 @@ impl AudioSnapshot {
 pub struct AudioController {
     overamp_enabled: Arc<AtomicBool>,
     cache: Arc<RwLock<AudioSnapshot>>,
+    volume_step_lock: Arc<Mutex<()>>,
+    next_sub_epoch: Arc<AtomicU64>,
+    sub_epoch_tx: watch::Sender<u64>,
 }
 
 impl Default for AudioController {
@@ -133,12 +136,16 @@ impl Default for AudioController {
 
 impl AudioController {
     pub fn new(overamp_enabled: bool) -> Self {
+        let (sub_epoch_tx, _) = watch::channel(0_u64);
         Self {
             overamp_enabled: Arc::new(AtomicBool::new(overamp_enabled)),
             cache: Arc::new(RwLock::new(AudioSnapshot {
                 overamp_enabled,
                 ..AudioSnapshot::default()
             })),
+            volume_step_lock: Arc::new(Mutex::new(())),
+            next_sub_epoch: Arc::new(AtomicU64::new(0)),
+            sub_epoch_tx,
         }
     }
 
@@ -217,14 +224,41 @@ impl AudioController {
     }
 
     /// Step default output sink volume by `delta` percentage points, clamped to `0..=100%` (or `150%` over-amp).
-    /// Returns `(new_percent, muted, device_description)` ready for `OsdPayload::Volume`.
+    /// Serializes concurrent steps and queries only the default sink when available to avoid 5x subprocess spam.
     pub async fn step_default_volume(
         &self,
         delta: i16,
     ) -> Result<(u16, bool, Option<String>), AudioError> {
+        let _step_guard = self.volume_step_lock.lock().await;
+
+        let limit = i32::from(self.max_volume_percent());
+        let (vol_res, mute_res) = tokio::join!(
+            run_pactl_text(&["get-sink-volume", "@DEFAULT_SINK@"]),
+            run_pactl_text(&["get-sink-mute", "@DEFAULT_SINK@"]),
+        );
+
+        if let (Ok(vol_txt), Ok(mute_txt)) = (vol_res, mute_res)
+            && let Some(current_pct) = parse_pactl_percent(&vol_txt)
+        {
+            let target = (i32::from(current_pct) + i32::from(delta)).clamp(0, limit) as u16;
+            self.set_sink_volume(None, target).await?;
+            let muted = mute_txt.to_ascii_lowercase().contains("yes");
+            let mut guard = self.cache.write().await;
+            if let Some(idx) = guard
+                .sinks
+                .iter()
+                .position(|s| s.is_default)
+                .or_else(|| (!guard.sinks.is_empty()).then_some(0))
+            {
+                guard.sinks[idx].volume_percent = target;
+                guard.sinks[idx].muted = muted;
+            }
+            let label = guard.active_sink().map(|s| s.description.clone());
+            return Ok((target, muted, label));
+        }
+
         let snap = self.refresh_snapshot().await?;
         let current = snap.active_sink().map_or(65_i32, |s| i32::from(s.volume_percent));
-        let limit = i32::from(self.max_volume_percent());
         let target = (current + i32::from(delta)).clamp(0, limit) as u16;
         self.set_sink_volume(None, target).await?;
 
@@ -358,24 +392,72 @@ impl AudioController {
     }
 
     /// Start a zero-polling event-driven `pactl subscribe` task (`LC_MESSAGES=C`).
+    /// Calling `subscribe()` again on the same controller supersedes any earlier subscriber task
+    /// and immediately kills + reaps its `pactl subscribe` child so duplicates never accumulate.
     /// Ignores `client` connect/disconnect events to eliminate refresh feedback loops,
     /// coalesces rapid bursts over `50ms`, and broadcasts updated `AudioSnapshot`s.
     pub fn subscribe(&self) -> (watch::Receiver<AudioSnapshot>, tokio::task::JoinHandle<()>) {
+        self.subscribe_with_program("pactl")
+    }
+
+    fn subscribe_with_program(
+        &self,
+        program: &str,
+    ) -> (watch::Receiver<AudioSnapshot>, tokio::task::JoinHandle<()>) {
         let (tx, rx) = watch::channel(AudioSnapshot::default());
         let controller = self.clone();
+        let my_epoch = self.next_sub_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        // Subscribe BEFORE broadcasting `my_epoch` so `sub_epoch_tx` always has >=1 active
+        // receiver even on the very first call (preventing `send` from skipping when 0 receivers exist).
+        let mut epoch_rx = self.sub_epoch_tx.subscribe();
+        let _ = self.sub_epoch_tx.send(my_epoch);
+        let _ = *epoch_rx.borrow_and_update();
+        let program_name = program.to_string();
+
+        async fn stop_requested(
+            tx: &watch::Sender<AudioSnapshot>,
+            epoch_rx: &mut watch::Receiver<u64>,
+            my_epoch: u64,
+        ) {
+            if tx.is_closed() || *epoch_rx.borrow() != my_epoch {
+                return;
+            }
+            let wait_epoch = async {
+                loop {
+                    if *epoch_rx.borrow() != my_epoch || epoch_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = tx.closed() => {}
+                _ = wait_epoch => {}
+            }
+        }
+
+        async fn terminate_and_reap(child: &mut tokio::process::Child) {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+        }
 
         let handle = tokio::spawn(async move {
-            if let Ok(initial) = controller.refresh_snapshot().await {
-                let _ = tx.send(initial);
+            tokio::select! {
+                biased;
+                _ = stop_requested(&tx, &mut epoch_rx, my_epoch) => return,
+                res = controller.refresh_snapshot() => {
+                    if let Ok(initial) = res {
+                        let _ = tx.send(initial);
+                    }
+                }
             }
 
             let mut backoff = Duration::from_millis(500);
             loop {
-                if tx.is_closed() {
+                if tx.is_closed() || *epoch_rx.borrow() != my_epoch {
                     break;
                 }
 
-                let child_res = Command::new("pactl")
+                let child_res = Command::new(&program_name)
                     .arg("subscribe")
                     .env("LC_MESSAGES", "C")
                     .stdin(Stdio::null())
@@ -385,42 +467,82 @@ impl AudioController {
                     .spawn();
 
                 let Ok(mut child) = child_res else {
-                    tokio::time::sleep(backoff).await;
+                    tokio::select! {
+                        biased;
+                        _ = stop_requested(&tx, &mut epoch_rx, my_epoch) => break,
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
                     backoff = (backoff * 2).min(Duration::from_secs(8));
                     continue;
                 };
 
-                backoff = Duration::from_millis(500);
                 let Some(stdout) = child.stdout.take() else {
+                    terminate_and_reap(&mut child).await;
+                    tokio::select! {
+                        biased;
+                        _ = stop_requested(&tx, &mut epoch_rx, my_epoch) => break,
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(8));
                     continue;
                 };
                 let mut reader = BufReader::new(stdout);
                 let mut line = String::new();
+                let mut pending_partial = false;
+                let mut saw_line = false;
 
                 loop {
-                    if tx.is_closed() {
+                    if tx.is_closed() || *epoch_rx.borrow() != my_epoch {
                         break;
                     }
-                    line.clear();
-                    match reader.read_line(&mut line).await {
+                    if !pending_partial {
+                        line.clear();
+                    }
+                    let read_res = tokio::select! {
+                        biased;
+                        _ = stop_requested(&tx, &mut epoch_rx, my_epoch) => {
+                            terminate_and_reap(&mut child).await;
+                            return;
+                        }
+                        res = reader.read_line(&mut line) => res,
+                    };
+                    match read_res {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
+                            if !saw_line {
+                                saw_line = true;
+                                backoff = Duration::from_millis(500);
+                            }
+                            pending_partial = false;
                             if !is_relevant_pactl_event(&line) {
                                 continue;
                             }
                             // Coalesce rapid volume-wheel / stream burst events over 50ms.
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                            // Drain any buffered lines already queued during the 50ms coalesce window.
-                            while let Ok(Ok(n)) = tokio::time::timeout(
-                                Duration::from_millis(1),
-                                reader.read_line(&mut line),
-                            )
-                            .await
-                            {
-                                if n == 0 {
-                                    break;
+                            tokio::select! {
+                                biased;
+                                _ = stop_requested(&tx, &mut epoch_rx, my_epoch) => {
+                                    terminate_and_reap(&mut child).await;
+                                    return;
                                 }
+                                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                            }
+                            // Drain complete buffered lines without discarding partial lines on timeout.
+                            loop {
                                 line.clear();
+                                match tokio::time::timeout(
+                                    Duration::from_millis(1),
+                                    reader.read_line(&mut line),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(0)) | Ok(Err(_)) => break,
+                                    Ok(Ok(_)) => continue,
+                                    Err(_) => {
+                                        // Preserve any partial bytes accumulated before timeout for the next read.
+                                        pending_partial = !line.is_empty();
+                                        break;
+                                    }
+                                }
                             }
 
                             if let Ok(snap) = controller.refresh_snapshot().await {
@@ -430,14 +552,44 @@ impl AudioController {
                     }
                 }
 
-                let _ = child.kill().await;
-                tokio::time::sleep(backoff).await;
+                terminate_and_reap(&mut child).await;
+                tokio::select! {
+                    biased;
+                    _ = stop_requested(&tx, &mut epoch_rx, my_epoch) => break,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
                 backoff = (backoff * 2).min(Duration::from_secs(8));
             }
         });
 
         (rx, handle)
     }
+}
+
+async fn run_pactl_text(args: &[&str]) -> Result<String, AudioError> {
+    let out = Command::new("pactl")
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+    if !out.status.success() {
+        return Err(AudioError::CommandFailed(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn parse_pactl_percent(text: &str) -> Option<u16> {
+    for tok in text.split_whitespace() {
+        if let Some(num) = tok.strip_suffix('%')
+            && let Ok(val) = num.parse::<u16>()
+        {
+            return Some(val);
+        }
+    }
+    None
 }
 
 /// Return `true` only for state-bearing audio topology events (`sink`, `source`, `sink-input`, `server`, `card`),
@@ -561,19 +713,19 @@ fn parse_average_volume_percent(vol_obj: Option<&Value>) -> u16 {
     let Some(map) = vol_obj.and_then(Value::as_object) else {
         return 0;
     };
-    let mut sum = 0_u32;
-    let mut count = 0_u32;
+    let mut sum = 0_u64;
+    let mut count = 0_u64;
     for ch in map.values() {
         if let Some(pct_str) = ch.get("value_percent").and_then(Value::as_str)
-            && let Ok(pct) = pct_str.trim().trim_end_matches('%').parse::<u32>()
+            && let Ok(pct) = pct_str.trim().trim_end_matches('%').parse::<u64>()
         {
-            sum += pct;
+            sum = sum.saturating_add(pct);
             count += 1;
         }
     }
-    (sum + count / 2)
+    sum.saturating_add(count / 2)
         .checked_div(count)
-        .map_or(0, |avg| avg.min(u32::from(u16::MAX)) as u16)
+        .map_or(0, |avg| avg.min(u64::from(u16::MAX)) as u16)
 }
 
 fn parse_sinks_json(val: &Value, default_sink: Option<&str>) -> Vec<SinkInfo> {
@@ -780,5 +932,130 @@ mod tests {
         assert!(!snap.sinks.is_empty(), "expected at least 1 PipeWire output sink");
         let cached = ctrl.cached_snapshot().await;
         assert_eq!(cached.sinks.len(), snap.sinks.len());
+    }
+
+    #[tokio::test]
+    async fn subscribe_kills_and_reaps_child_on_drop_or_supersede() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let unique_dir = std::env::temp_dir().join(format!(
+            "selandia-pactl-leak-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&unique_dir);
+        std::fs::create_dir_all(&unique_dir).unwrap();
+
+        let pid_log = unique_dir.join("pids.log");
+        let mock_pactl = unique_dir.join("mock-pactl");
+        std::fs::write(
+            &mock_pactl,
+            format!(
+                "#!/bin/sh\necho \"$$\" >> \"{}\"\nexec sleep 30\n",
+                pid_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_pactl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ctrl = AudioController::new(false);
+        let prog = mock_pactl.to_string_lossy().into_owned();
+
+        // 1. Start first subscription and wait for mock child PID (after initial refresh_snapshot)
+        let (_rx1, handle1) = ctrl.subscribe_with_program(&prog);
+        let read_pids = || -> Vec<u32> {
+            std::fs::read_to_string(&pid_log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.trim().parse::<u32>().ok())
+                .collect()
+        };
+        for _ in 0..300 {
+            if !read_pids().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let pids1 = read_pids();
+        assert_eq!(pids1.len(), 1);
+        let first_pid = pids1[0];
+
+        // 2. Calling subscribe() again supersedes & reaps the first subscription immediately
+        let (rx2, handle2) = ctrl.subscribe_with_program(&prog);
+        tokio::time::timeout(Duration::from_millis(500), handle1)
+            .await
+            .expect("first subscribe task did not stop when superseded")
+            .expect("first subscribe panicked");
+        assert!(
+            !std::path::Path::new(&format!("/proc/{first_pid}")).exists(),
+            "first pactl subscribe pid {first_pid} lingered after supersede"
+        );
+
+        for _ in 0..300 {
+            if read_pids().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let pids2 = read_pids();
+        assert_eq!(pids2.len(), 2);
+        let second_pid = pids2[1];
+
+        // 3. Dropping rx2 kills & reaps second child immediately (<500ms)
+        drop(rx2);
+        tokio::time::timeout(Duration::from_millis(500), handle2)
+            .await
+            .expect("second subscribe task did not stop when receiver dropped")
+            .expect("second subscribe panicked");
+        assert!(
+            !std::path::Path::new(&format!("/proc/{second_pid}")).exists(),
+            "second pactl subscribe pid {second_pid} lingered after rx drop"
+        );
+
+        let _ = std::fs::remove_dir_all(&unique_dir);
+    }
+
+    #[test]
+    fn audio_parsers_handle_malformed_volumes_and_unicode_descriptions() {
+        assert_eq!(parse_pactl_percent("Volume: front-left: 65536 /  84% / -4.5 dB"), Some(84));
+        assert_eq!(parse_pactl_percent("--% -inf dB bad"), None);
+        assert_eq!(parse_pactl_percent(""), None);
+
+        // Extreme channel percentage strings saturate cleanly instead of overflowing u32
+        let extreme = serde_json::json!({
+            "front-left": { "value_percent": "18446744073709551615%" },
+            "front-right": { "value_percent": "50%" }
+        });
+        assert_eq!(parse_average_volume_percent(Some(&extreme)), u16::MAX);
+
+        // Unicode device description & missing optional fields parse cleanly
+        let sinks_json = serde_json::json!([
+            {
+                "index": 42,
+                "name": "alsa_output.usb-dac",
+                "description": "🎧 猫猫耳机 (USB-C DAC)",
+                "mute": false,
+                "state": "RUNNING",
+                "volume": {
+                    "front-left": { "value_percent": "72%" },
+                    "front-right": { "value_percent": "74%" }
+                }
+            },
+            {
+                "index": 99,
+                "name": "",
+                "description": "should skip empty name"
+            }
+        ]);
+        let sinks = parse_sinks_json(&sinks_json, Some("alsa_output.usb-dac"));
+        assert_eq!(sinks.len(), 1);
+        assert_eq!(sinks[0].description, "🎧 猫猫耳机 (USB-C DAC)");
+        assert_eq!(sinks[0].volume_percent, 73);
+        assert!(sinks[0].is_default);
+
+        let pw = parse_pw_metadata_settings(
+            "update: id:0 key:'clock.quantum' value:'1024' type:''\nupdate: id:0 key:'clock.rate' value:'48000' type:''\n",
+        );
+        assert_eq!(pw.quantum, Some(1024));
+        assert_eq!(pw.rate, Some(48000));
     }
 }

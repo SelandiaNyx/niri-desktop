@@ -22,7 +22,8 @@ pub use security::{
 };
 pub use state_loader::{
     ClockSnapshot, LockVisualConfig, load_visual_config, load_visual_config_from_dir,
-    load_visual_config_with_locale,
+    load_visual_config_from_dir_with_corner_profile, load_visual_config_with_locale,
+    load_visual_config_with_overrides,
 };
 pub use wayland_locker::{
     SessionLockError, run_wayland_session_locker, run_wayland_session_locker_with_locale,

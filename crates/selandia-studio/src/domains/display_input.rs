@@ -15,13 +15,14 @@ use selandia_design::tr;
 use selandia_ipc::UiLocale;
 use selandia_sys::{
     BrightnessBackend, DefaultAppRole, DesktopAppEntry, DesktopSettingsKdl, DisplayOutputConfig,
-    InputSettingsKdl, NiriAction, NiriLogicalOutput, NiriOutput, NiriOutputAction, NiriOutputMode,
-    atomic_write_kdl_validated, render_display_settings_kdl, set_default_app, state_root_dir,
+    InputSettingsKdl, NiriAction, NiriClient, NiriLogicalOutput, NiriOutput, NiriOutputAction,
+    NiriOutputMode, atomic_write_kdl_validated, render_display_settings_kdl, set_default_app,
+    state_root_dir,
 };
 
 use crate::domains::{
-    DomainCoordinator, build_domain_hero, build_section_card, create_domain_scroller,
-    labeled_field, make_pill_button, safe_icon, set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, build_domain_hero, build_section_card, create_domain_scroller,
+    labeled_field, make_pill_button, safe_icon, set_badge_state, set_pill_active, set_pointer,
 };
 use crate::i18n_helpers::{default_app_role_copy, format_desktop_app_label};
 use crate::runtime::{StudioInitialData, StudioRuntime, write_json_atomic};
@@ -58,7 +59,7 @@ impl EditableMonitor {
             transform,
             pos_x,
             pos_y,
-            vrr_enabled: out.vrr_enabled || out.vrr_supported,
+            vrr_enabled: out.vrr_enabled,
             vrr_on_demand: true,
             raw: out,
         }
@@ -72,9 +73,15 @@ impl EditableMonitor {
         if let Some(m) = self.active_mode() {
             let lw = (f64::from(m.width) / self.scale.max(0.5)).round() as u32;
             let lh = (f64::from(m.height) / self.scale.max(0.5)).round() as u32;
-            (lw, lh)
+            if is_quarter_turn_transform(&self.transform) {
+                (lh, lw)
+            } else {
+                (lw, lh)
+            }
         } else if let Some(ref l) = self.raw.logical {
             (l.width, l.height)
+        } else if is_quarter_turn_transform(&self.transform) {
+            (1728, 3072)
         } else {
             (3072, 1728)
         }
@@ -95,6 +102,13 @@ impl EditableMonitor {
             vrr_on_demand: self.vrr_on_demand,
         }
     }
+}
+
+fn is_quarter_turn_transform(transform: &str) -> bool {
+    matches!(
+        transform.trim().to_ascii_lowercase().as_str(),
+        "90" | "270" | "flipped-90" | "flipped-270"
+    )
 }
 
 fn fallback_dp6_output() -> NiriOutput {
@@ -256,12 +270,24 @@ pub fn build_display_input_domain(
     let out_refs: Vec<&str> = out_labels.iter().map(String::as_str).collect();
     let out_dropdown = gtk4::DropDown::from_strings(&out_refs);
     out_dropdown.set_selected(0);
+    out_dropdown.set_tooltip_text(Some(tr(
+        loc,
+        "选择要配置的物理显示器接口",
+        "Select physical monitor output to configure",
+    )));
+    set_pointer(&out_dropdown);
 
     let mode_model = gtk4::StringList::new(&[]);
     populate_mode_string_list(&mode_model, &monitors.borrow()[0]);
     let mode_dropdown = gtk4::DropDown::new(Some(mode_model.clone()), gtk4::Expression::NONE);
     mode_dropdown.set_selected(monitors.borrow()[0].selected_mode_idx as u32);
     mode_dropdown.set_hexpand(true);
+    mode_dropdown.set_tooltip_text(Some(tr(
+        loc,
+        "选择分辨率与最高支持刷新率模式",
+        "Select resolution and refresh rate mode",
+    )));
+    set_pointer(&mode_dropdown);
 
     let tf_labels = [
         tr(loc, "标准横向", "Normal"),
@@ -275,6 +301,12 @@ pub fn build_display_input_domain(
         .position(|t| *t == monitors.borrow()[0].transform)
         .unwrap_or(0);
     tf_dropdown.set_selected(init_tf_idx as u32);
+    tf_dropdown.set_tooltip_text(Some(tr(
+        loc,
+        "设置屏幕旋转方向",
+        "Set display rotation orientation",
+    )));
+    set_pointer(&tf_dropdown);
 
     row_top.append(&labeled_field(tr(loc, "显示器接口", "Output"), &out_dropdown));
     row_top.append(&labeled_field(
@@ -322,7 +354,24 @@ pub fn build_display_input_domain(
     let apply_display_btn =
         gtk4::Button::with_label(tr(loc, "应用显示设置", "Apply Display Mode"));
     apply_display_btn.add_css_class("nyx-action-primary");
+    apply_display_btn.set_sensitive(false);
+    if runtime.read_only_mode {
+        apply_display_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+    } else {
+        apply_display_btn.set_tooltip_text(Some(tr(
+            loc,
+            "修改显示器参数后点击应用，将在 10 秒内要求确认以防黑屏",
+            "Modify display parameters, then apply with 10s safety auto-revert",
+        )));
+    }
     set_pointer(&apply_display_btn);
+
+    vrr_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[vrr_lbl.upcast_ref()])]);
+    vrr_switch.set_tooltip_text(Some(tr(
+        loc,
+        "启用或关闭显示器可变刷新率 (VRR)",
+        "Enable or disable Variable Refresh Rate (VRR)",
+    )));
 
     let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
@@ -344,13 +393,20 @@ pub fn build_display_input_domain(
 
     page.append(&canvas_card);
 
+    let baseline_monitors: Rc<RefCell<Vec<EditableMonitor>>> =
+        Rc::new(RefCell::new(monitors.borrow().clone()));
+
     let refresh_canvas_readouts: Rc<dyn Fn()> = {
+        let rt_r = runtime.clone();
         let mons = Rc::clone(&monitors);
+        let base_r = Rc::clone(&baseline_monitors);
         let sel = Rc::clone(&selected_idx);
         let canvas_ref = canvas.clone();
         let hero_badge = hero_badge.clone();
         let status_lbl = display_status_lbl.clone();
         let scale_btns = Rc::clone(&scale_btns);
+        let apply_btn_r = apply_display_btn.clone();
+        let active_rev_r = Rc::clone(&coord.active_revert_dialog);
 
         Rc::new(move || {
             let guard = mons.borrow();
@@ -385,6 +441,8 @@ pub fn build_display_input_domain(
             for (sc, btn) in scale_btns.borrow().iter() {
                 set_pill_active(btn, (*sc - m.scale).abs() < 0.02);
             }
+            let dirty = monitors_differ(&guard, &base_r.borrow());
+            apply_btn_r.set_sensitive(!rt_r.read_only_mode && !active_rev_r.get() && dirty);
             canvas_ref.queue_draw();
         })
     };
@@ -435,8 +493,8 @@ pub fn build_display_input_domain(
                 return;
             }
             let (sx, sy) = start_u.get();
-            let nx = (((f64::from(sx) + dx / scale_f) / 4.0).round() as i32) * 4;
-            let ny = (((f64::from(sy) + dy / scale_f) / 4.0).round() as i32) * 4;
+            let nx = snap_drag_coordinate(sx, dx, scale_f);
+            let ny = snap_drag_coordinate(sy, dy, scale_f);
             if let Some(m) = mons_u.borrow_mut().get_mut(sel_u.get()) {
                 m.pos_x = nx;
                 m.pos_y = ny;
@@ -446,44 +504,61 @@ pub fn build_display_input_domain(
         canvas.add_controller(drag);
     }
 
-    // Wire monitor controls
-    {
+    // Wire monitor controls with re-entrancy & signal suppression guard
+    let suppress_monitor_ui = Rc::new(Cell::new(false));
+    let sync_controls_from_selected: Rc<dyn Fn()> = {
         let mons = Rc::clone(&monitors);
         let sel = Rc::clone(&selected_idx);
-        let mode_model = mode_model.clone();
-        let mode_dd = mode_dropdown.clone();
-        let tf_dd = tf_dropdown.clone();
-        let vrr_sw = vrr_switch.clone();
-        let vrr_od = vrr_ondemand_btn.clone();
-        let refresh = Rc::clone(&refresh_canvas_readouts);
+        let sup = Rc::clone(&suppress_monitor_ui);
+        let mode_model_c = mode_model.clone();
+        let mode_dd_c = mode_dropdown.clone();
+        let tf_dd_c = tf_dropdown.clone();
+        let vrr_sw_c = vrr_switch.clone();
+        let vrr_od_c = vrr_ondemand_btn.clone();
+        let refresh_c = Rc::clone(&refresh_canvas_readouts);
+
+        Rc::new(move || {
+            let mon_opt = mons.borrow().get(sel.get()).cloned();
+            let Some(m) = mon_opt else {
+                return;
+            };
+            let tf_idx = TRANSFORM_SLUGS
+                .iter()
+                .position(|t| *t == m.transform)
+                .unwrap_or(0);
+            sup.set(true);
+            populate_mode_string_list(&mode_model_c, &m);
+            mode_dd_c.set_selected(m.selected_mode_idx as u32);
+            tf_dd_c.set_selected(tf_idx as u32);
+            vrr_sw_c.set_active(m.vrr_enabled);
+            vrr_od_c.set_active(m.vrr_on_demand);
+            sup.set(false);
+            refresh_c();
+        })
+    };
+
+    {
+        let sel = Rc::clone(&selected_idx);
+        let sync_ctrls = Rc::clone(&sync_controls_from_selected);
+        let sup = Rc::clone(&suppress_monitor_ui);
 
         out_dropdown.connect_selected_notify(move |dd| {
-            let idx = dd.selected() as usize;
-            sel.set(idx);
-            let (m_idx, tf_idx, v_en, v_od) = {
-                let guard = mons.borrow();
-                let Some(m) = guard.get(idx) else {
-                    return;
-                };
-                populate_mode_string_list(&mode_model, m);
-                let t_i = TRANSFORM_SLUGS
-                    .iter()
-                    .position(|t| *t == m.transform)
-                    .unwrap_or(0);
-                (m.selected_mode_idx, t_i, m.vrr_enabled, m.vrr_on_demand)
-            };
-            mode_dd.set_selected(m_idx as u32);
-            tf_dd.set_selected(tf_idx as u32);
-            vrr_sw.set_active(v_en);
-            vrr_od.set_active(v_od);
-            refresh();
+            if sup.get() {
+                return;
+            }
+            sel.set(dd.selected() as usize);
+            sync_ctrls();
         });
     }
     {
         let mons = Rc::clone(&monitors);
         let sel = Rc::clone(&selected_idx);
+        let sup = Rc::clone(&suppress_monitor_ui);
         let refresh = Rc::clone(&refresh_canvas_readouts);
         mode_dropdown.connect_selected_notify(move |dd| {
+            if sup.get() {
+                return;
+            }
             if let Some(m) = mons.borrow_mut().get_mut(sel.get()) {
                 let idx = dd.selected() as usize;
                 if idx < m.raw.modes.len() {
@@ -496,8 +571,12 @@ pub fn build_display_input_domain(
     {
         let mons = Rc::clone(&monitors);
         let sel = Rc::clone(&selected_idx);
+        let sup = Rc::clone(&suppress_monitor_ui);
         let refresh = Rc::clone(&refresh_canvas_readouts);
         tf_dropdown.connect_selected_notify(move |dd| {
+            if sup.get() {
+                return;
+            }
             let idx = (dd.selected() as usize).min(TRANSFORM_SLUGS.len() - 1);
             if let Some(m) = mons.borrow_mut().get_mut(sel.get()) {
                 m.transform = TRANSFORM_SLUGS[idx].to_string();
@@ -520,8 +599,12 @@ pub fn build_display_input_domain(
     {
         let mons = Rc::clone(&monitors);
         let sel = Rc::clone(&selected_idx);
+        let sup = Rc::clone(&suppress_monitor_ui);
         let refresh = Rc::clone(&refresh_canvas_readouts);
         vrr_switch.connect_state_set(move |_, active| {
+            if sup.get() {
+                return glib::Propagation::Proceed;
+            }
             if let Some(m) = mons.borrow_mut().get_mut(sel.get()) {
                 m.vrr_enabled = active;
             }
@@ -532,8 +615,12 @@ pub fn build_display_input_domain(
     {
         let mons = Rc::clone(&monitors);
         let sel = Rc::clone(&selected_idx);
+        let sup = Rc::clone(&suppress_monitor_ui);
         let refresh = Rc::clone(&refresh_canvas_readouts);
         vrr_ondemand_btn.connect_toggled(move |btn| {
+            if sup.get() {
+                return;
+            }
             if let Some(m) = mons.borrow_mut().get_mut(sel.get()) {
                 m.vrr_on_demand = btn.is_active();
             }
@@ -541,30 +628,75 @@ pub fn build_display_input_domain(
         });
     }
 
-    let baseline_monitors: Rc<RefCell<Vec<EditableMonitor>>> =
-        Rc::new(RefCell::new(monitors.borrow().clone()));
     {
         let rt = runtime.clone();
         let mons = Rc::clone(&monitors);
         let baseline = Rc::clone(&baseline_monitors);
         let overlay = coord.overlay_host.clone();
+        let coord_c = coord.clone();
         let status_lbl = display_status_lbl;
-        let refresh = Rc::clone(&refresh_canvas_readouts);
+        let sync_ctrls = Rc::clone(&sync_controls_from_selected);
+        let active_revert = Rc::clone(&coord.active_revert_dialog);
+        let apply_btn_c = apply_display_btn.clone();
 
         apply_display_btn.connect_clicked(move |_| {
+            if rt.read_only_mode {
+                let msg = tr(loc, "只读预览模式：无法应用显示设置。", "Read-only preview mode.");
+                status_lbl.set_text(msg);
+                coord_c.toast(msg);
+                return;
+            }
+            if active_revert.replace(true) {
+                return;
+            }
+            apply_btn_c.set_sensitive(false);
             let proposed = mons.borrow().clone();
             let previous = baseline.borrow().clone();
-            dispatch_niri_output_configs(&rt, &proposed);
-            show_10s_auto_revert_dialog(
-                &overlay,
-                &rt,
-                loc,
-                proposed,
-                previous,
-                Rc::clone(&mons),
-                Rc::clone(&baseline),
-                status_lbl.clone(),
-                Rc::clone(&refresh),
+            let rt_done = rt.clone();
+            let overlay_done = overlay.clone();
+            let mons_done = Rc::clone(&mons);
+            let base_done = Rc::clone(&baseline);
+            let status_done = status_lbl.clone();
+            let sync_done = Rc::clone(&sync_ctrls);
+            let active_done = Rc::clone(&active_revert);
+            let apply_done = apply_btn_c.clone();
+            let coord_done = coord_c.clone();
+            let prop_arg = proposed.clone();
+
+            let ro_bg = rt.read_only_mode;
+            let niri_bg = rt.niri.clone();
+            rt.spawn_on_main(
+                async move { dispatch_niri_output_configs(ro_bg, niri_bg, prop_arg).await },
+                move |res| match res {
+                    Ok(()) => {
+                        show_10s_auto_revert_dialog(
+                            &overlay_done,
+                            &rt_done,
+                            loc,
+                            proposed,
+                            previous,
+                            mons_done,
+                            base_done,
+                            status_done,
+                            sync_done,
+                            active_done,
+                            apply_done,
+                        );
+                    }
+                    Err(err) => {
+                        active_done.set(false);
+                        apply_done.set_sensitive(monitors_differ(
+                            &mons_done.borrow(),
+                            &base_done.borrow(),
+                        ));
+                        let msg = match loc {
+                            UiLocale::ZhCn => format!("应用显示设置失败：{err}"),
+                            UiLocale::EnUs => format!("Failed to apply display settings: {err}"),
+                        };
+                        status_done.set_text(&msg);
+                        coord_done.toast(&msg);
+                    }
+                },
             );
         });
     }
@@ -582,22 +714,30 @@ pub fn build_display_input_domain(
     );
     coord.register_card("display-luminance", &scroller, &lum_card);
 
+    let brightness_available = !matches!(runtime.brightness.backend(), BrightnessBackend::Unavailable);
     let backend_text = match (runtime.brightness.backend(), loc) {
-        (BrightnessBackend::DdcCi { output_name, .. }, UiLocale::ZhCn) => {
+        (BrightnessBackend::DdcCi { output_name, .. }, _) => {
             format!("DDC/CI · {output_name}")
         }
-        (BrightnessBackend::DdcCi { output_name, .. }, UiLocale::EnUs) => {
-            format!("DDC/CI · {output_name}")
+        (BrightnessBackend::SysfsBacklight { device_name, .. }, UiLocale::ZhCn) => {
+            format!("内置背光 · {device_name}")
         }
-        (BrightnessBackend::SysfsBacklight { .. }, UiLocale::ZhCn) => "内置背光控制".into(),
         (BrightnessBackend::SysfsBacklight { device_name, .. }, UiLocale::EnUs) => {
             format!("Backlight · {device_name}")
         }
-        (BrightnessBackend::Unavailable, UiLocale::ZhCn) => "DDC/CI 就绪".into(),
-        (BrightnessBackend::Unavailable, UiLocale::EnUs) => "DDC/CI Ready".into(),
+        (BrightnessBackend::Unavailable, UiLocale::ZhCn) => "亮度控制不可用".into(),
+        (BrightnessBackend::Unavailable, UiLocale::EnUs) => "Brightness Unavailable".into(),
     };
-    let backend_badge = gtk4::Label::new(Some(&backend_text));
-    backend_badge.add_css_class("nyx-badge");
+    let backend_badge = gtk4::Label::new(None);
+    set_badge_state(
+        &backend_badge,
+        if brightness_available {
+            BadgeKind::Ok
+        } else {
+            BadgeKind::Warn
+        },
+        &backend_text,
+    );
     lum_actions.append(&backend_badge);
 
     let bright_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
@@ -617,6 +757,29 @@ pub fn build_display_input_domain(
     bright_scale.add_css_class("nyx-tactile-slider");
     bright_scale.set_draw_value(false);
     bright_scale.set_hexpand(true);
+    set_pointer(&bright_scale);
+    bright_scale.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "屏幕亮度",
+        "Screen Brightness",
+    ))]);
+    if !brightness_available {
+        bright_scale.set_sensitive(false);
+        bright_scale.set_tooltip_text(Some(tr(
+            loc,
+            "未检测到 DDC/CI 或内置背光设备（请检查显示器亮度接口与内核模块）",
+            "No DDC/CI or sysfs backlight detected (check ddcutil and i2c-dev)",
+        )));
+    } else if runtime.read_only_mode {
+        bright_scale.set_sensitive(false);
+        bright_scale.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+    } else {
+        bright_scale.set_tooltip_text(Some(tr(
+            loc,
+            "拖动调整显示器硬件背光亮度",
+            "Adjust hardware display backlight brightness",
+        )));
+    }
 
     let bright_val_lbl = gtk4::Label::new(Some(&format!("{}%", initial.brightness_percent)));
     bright_val_lbl.add_css_class("nyx-metric-sm");
@@ -626,12 +789,22 @@ pub fn build_display_input_domain(
     {
         let rt = runtime.clone();
         let val_lbl = bright_val_lbl.clone();
+        let bright_seq = Rc::new(Cell::new(0_u64));
         bright_scale.connect_value_changed(move |sc| {
             let pct = sc.value().round().clamp(5.0, 100.0) as u8;
             val_lbl.set_text(&format!("{pct}%"));
-            if !rt.read_only_mode {
-                rt.brightness.set_percent(pct);
+            if rt.read_only_mode {
+                return;
             }
+            let seq = bright_seq.get().wrapping_add(1);
+            bright_seq.set(seq);
+            let seq_check = Rc::clone(&bright_seq);
+            let rt_c = rt.clone();
+            glib::timeout_add_local_once(Duration::from_millis(150), move || {
+                if seq_check.get() == seq {
+                    rt_c.brightness.set_percent(pct);
+                }
+            });
         });
     }
 
@@ -650,6 +823,12 @@ pub fn build_display_input_domain(
         .active(initial.user_state.night_light.enabled)
         .valign(gtk4::Align::Center)
         .build();
+    nl_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[nl_lbl.upcast_ref()])]);
+    nl_switch.set_tooltip_text(Some(tr(
+        loc,
+        "开启或关闭护眼色温滤镜",
+        "Toggle Kelvin warm night light filter",
+    )));
     set_pointer(&nl_switch);
 
     let kelvin_adj = gtk4::Adjustment::new(
@@ -664,6 +843,18 @@ pub fn build_display_input_domain(
     kelvin_scale.add_css_class("nyx-tactile-slider");
     kelvin_scale.set_draw_value(false);
     kelvin_scale.set_hexpand(true);
+    set_pointer(&kelvin_scale);
+    kelvin_scale.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "夜灯色温",
+        "Night Light Kelvin",
+    ))]);
+    if runtime.read_only_mode {
+        nl_switch.set_sensitive(false);
+        kelvin_scale.set_sensitive(false);
+        nl_switch.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+        kelvin_scale.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+    }
 
     let kelvin_val_lbl =
         gtk4::Label::new(Some(&format!("{}K", initial.user_state.night_light.kelvin)));
@@ -687,17 +878,37 @@ pub fn build_display_input_domain(
     nl_top.append(&nl_pills);
     lum_body.append(&nl_top);
 
-    let persist_nl: Rc<dyn Fn()> = {
+    let nl_seq = Rc::new(Cell::new(0_u64));
+    let persist_nl: Rc<dyn Fn(u64)> = {
         let rt = runtime.clone();
         let nl_ref = Rc::clone(&nl_state);
-        Rc::new(move || {
+        let seq_ref = Rc::clone(&nl_seq);
+        Rc::new(move |debounce_ms: u64| {
             if rt.read_only_mode {
                 return;
             }
-            let snap = *nl_ref.borrow();
-            rt.tokio_rt.spawn(async move {
-                let _ = write_json_atomic(&state_root_dir().join("night-light.json"), &snap);
-            });
+            let seq = seq_ref.get().wrapping_add(1);
+            seq_ref.set(seq);
+            let dispatch = {
+                let rt_c = rt.clone();
+                let nl_c = Rc::clone(&nl_ref);
+                move || {
+                    let snap = *nl_c.borrow();
+                    rt_c.tokio_rt.spawn(async move {
+                        let _ = write_json_atomic(&state_root_dir().join("night-light.json"), &snap);
+                    });
+                }
+            };
+            if debounce_ms == 0 {
+                dispatch();
+            } else {
+                let seq_check = Rc::clone(&seq_ref);
+                glib::timeout_add_local_once(Duration::from_millis(debounce_ms), move || {
+                    if seq_check.get() == seq {
+                        dispatch();
+                    }
+                });
+            }
         })
     };
     {
@@ -705,7 +916,7 @@ pub fn build_display_input_domain(
         let save = Rc::clone(&persist_nl);
         nl_switch.connect_state_set(move |_, active| {
             nl_ref.borrow_mut().enabled = active;
-            save();
+            save(0);
             glib::Propagation::Proceed
         });
     }
@@ -717,7 +928,7 @@ pub fn build_display_input_domain(
             let clamped = ((sc.value() / 50.0).round() as u16 * 50).clamp(2500, 6500);
             val_lbl.set_text(&format!("{clamped}K"));
             nl_ref.borrow_mut().kelvin = clamped;
-            save();
+            save(150);
         });
     }
     page.append(&lum_card);
@@ -746,9 +957,18 @@ pub fn build_display_input_domain(
     desktop_badge.add_css_class("nyx-badge");
     tile_actions.append(&desktop_badge);
 
+    let desktop_status_badge = gtk4::Label::new(None);
+    desktop_status_badge.add_css_class("nyx-badge");
+    desktop_status_badge.set_visible(false);
+    tile_actions.append(&desktop_status_badge);
+
     let save_desktop_btn =
         gtk4::Button::with_label(tr(loc, "保存布局设置", "Save Layout Settings"));
     save_desktop_btn.add_css_class("nyx-action-primary");
+    if runtime.read_only_mode {
+        save_desktop_btn.set_sensitive(false);
+        save_desktop_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+    }
     set_pointer(&save_desktop_btn);
     tile_actions.append(&save_desktop_btn);
 
@@ -794,6 +1014,15 @@ pub fn build_display_input_domain(
     gaps_scale.add_css_class("nyx-tactile-slider");
     gaps_scale.set_draw_value(false);
     gaps_scale.set_hexpand(true);
+    gaps_scale.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        gaps_lbl.upcast_ref(),
+    ])]);
+    gaps_scale.set_tooltip_text(Some(tr(
+        loc,
+        "调整平铺窗口之间的像素间距 (4px–32px)",
+        "Adjust tiling window gaps in pixels (4px-32px)",
+    )));
+    set_pointer(&gaps_scale);
     let gaps_ro = gtk4::Label::new(Some(&format!("{init_gaps}px")));
     gaps_ro.add_css_class("nyx-metric-sm");
     gaps_ro.set_width_chars(5);
@@ -844,6 +1073,14 @@ pub fn build_display_input_domain(
         .active(desktop_cfg.borrow().focus_follows_mouse)
         .valign(gtk4::Align::Center)
         .build();
+    ffm_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        ffm_lbl.upcast_ref(),
+    ])]);
+    ffm_sw.set_tooltip_text(Some(tr(
+        loc,
+        "鼠标指针悬停在窗口上方时自动切换焦点",
+        "Focus windows automatically when the pointer enters them",
+    )));
     set_pointer(&ffm_sw);
 
     let anim_lbl = gtk4::Label::new(Some(tr(loc, "启用过渡动画", "Enable Animations")));
@@ -852,6 +1089,14 @@ pub fn build_display_input_domain(
         .active(desktop_cfg.borrow().animations_enabled)
         .valign(gtk4::Align::Center)
         .build();
+    anim_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        anim_lbl.upcast_ref(),
+    ])]);
+    anim_sw.set_tooltip_text(Some(tr(
+        loc,
+        "开启或关闭 Niri 窗口与工作区切换动画",
+        "Enable or disable Niri window and workspace transitions",
+    )));
     set_pointer(&anim_sw);
 
     let speed_lbl = gtk4::Label::new(Some(tr(loc, "动画时长倍率：", "Slowdown:")));
@@ -862,6 +1107,15 @@ pub fn build_display_input_domain(
     speed_scale.add_css_class("nyx-tactile-slider");
     speed_scale.set_draw_value(false);
     speed_scale.set_hexpand(true);
+    speed_scale.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        speed_lbl.upcast_ref(),
+    ])]);
+    speed_scale.set_tooltip_text(Some(tr(
+        loc,
+        "调整合成器动画播放时长倍率 (0.5x–2.0x)",
+        "Adjust compositor animation slowdown multiplier (0.5x-2.0x)",
+    )));
+    set_pointer(&speed_scale);
     let speed_ro = gtk4::Label::new(Some(&format!("{init_slow:.2}x")));
     speed_ro.add_css_class("nyx-metric-sm");
 
@@ -901,13 +1155,17 @@ pub fn build_display_input_domain(
     {
         let rt = runtime.clone();
         let cfg_ref = Rc::clone(&desktop_cfg);
-        let badge = desktop_badge;
-        save_desktop_btn.connect_clicked(move |_| {
+        let badge = desktop_status_badge;
+        let coord_c = coord.clone();
+        save_desktop_btn.connect_clicked(move |btn| {
             let snap = cfg_ref.borrow().clone();
             if rt.read_only_mode {
-                badge.set_text(tr(loc, "预览已校验", "Validated"));
                 return;
             }
+            btn.set_sensitive(false);
+            btn.set_label(tr(loc, "保存中…", "Saving…"));
+            badge.set_visible(true);
+            set_badge_state(&badge, BadgeKind::Neutral, tr(loc, "校验中…", "Validating…"));
             let root = rt.niri_root_config.clone();
             let target = root
                 .parent()
@@ -915,6 +1173,8 @@ pub fn build_display_input_domain(
                 .join("conf/desktop-settings.kdl");
             let niri_c = rt.niri.clone();
             let badge_done = badge.clone();
+            let btn_done = btn.clone();
+            let coord_done = coord_c.clone();
             rt.spawn_on_main(
                 async move {
                     let res = snap.save_validated(&root, &target).await;
@@ -923,16 +1183,31 @@ pub fn build_display_input_domain(
                     {
                         let _ = c.action(NiriAction::LoadConfigFile { path: None }).await;
                     }
-                    res
+                    res.map_err(|e| e.to_string())
                 },
-                move |res| match res {
-                    Ok(()) => {
-                        badge_done.set_text(tr(loc, "已保存并校验", "Saved & Validated"));
-                        badge_done.add_css_class("nyx-badge-ok");
-                    }
-                    Err(_) => {
-                        badge_done.set_text(tr(loc, "校验未通过已回滚", "Validation Rolled Back"));
-                        badge_done.add_css_class("nyx-badge-err");
+                move |res| {
+                    btn_done.set_label(tr(loc, "保存布局设置", "Save Layout Settings"));
+                    btn_done.set_sensitive(true);
+                    match res {
+                        Ok(()) => {
+                            let msg = tr(loc, "已保存并校验", "Saved & Validated");
+                            set_badge_state(&badge_done, BadgeKind::Ok, msg);
+                            badge_done.set_tooltip_text(Some("conf/desktop-settings.kdl"));
+                            coord_done.toast(tr(
+                                loc,
+                                "Niri 布局配置已保存并通过校验。",
+                                "Niri layout settings saved and validated.",
+                            ));
+                        }
+                        Err(err) => {
+                            let msg = tr(loc, "校验未通过已回滚", "Validation Rolled Back");
+                            set_badge_state(&badge_done, BadgeKind::Err, msg);
+                            badge_done.set_tooltip_text(Some(&err));
+                            coord_done.toast(&match loc {
+                                UiLocale::ZhCn => format!("保存布局设置失败：{err}"),
+                                UiLocale::EnUs => format!("Failed saving layout settings: {err}"),
+                            });
+                        }
                     }
                 },
             );
@@ -965,21 +1240,44 @@ pub fn build_display_input_domain(
     input_badge.add_css_class("nyx-badge");
     in_actions.append(&input_badge);
 
+    let input_status_badge = gtk4::Label::new(None);
+    input_status_badge.add_css_class("nyx-badge");
+    input_status_badge.set_visible(false);
+    in_actions.append(&input_status_badge);
+
     let fcitx_btn =
         gtk4::Button::with_label(tr(loc, "Fcitx5 输入法配置", "Fcitx5 Preferences"));
     fcitx_btn.add_css_class("nyx-pill-btn");
+    if runtime.read_only_mode {
+        fcitx_btn.set_sensitive(false);
+        fcitx_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+    }
     set_pointer(&fcitx_btn);
     {
         let rt = runtime.clone();
+        let coord_c = coord.clone();
         fcitx_btn.connect_clicked(move |_| {
             if rt.read_only_mode {
                 return;
             }
-            let _ = std::process::Command::new("fcitx5-configtool")
+            match std::process::Command::new("fcitx5-configtool")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn();
+                .spawn()
+            {
+                Ok(mut child) => {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                }
+                Err(err) => {
+                    coord_c.toast(&match loc {
+                        UiLocale::ZhCn => format!("无法启动 fcitx5-configtool：{err}"),
+                        UiLocale::EnUs => format!("Failed to launch fcitx5-configtool: {err}"),
+                    });
+                }
+            }
         });
     }
     in_actions.append(&fcitx_btn);
@@ -987,6 +1285,10 @@ pub fn build_display_input_domain(
     let save_input_btn =
         gtk4::Button::with_label(tr(loc, "保存输入设置", "Save Input Settings"));
     save_input_btn.add_css_class("nyx-action-primary");
+    if runtime.read_only_mode {
+        save_input_btn.set_sensitive(false);
+        save_input_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+    }
     set_pointer(&save_input_btn);
     in_actions.append(&save_input_btn);
 
@@ -1005,6 +1307,12 @@ pub fn build_display_input_domain(
         .position(|c| *c == input_cfg.borrow().xkb_layout)
         .unwrap_or(0);
     xkb_dd.set_selected(init_xkb_idx as u32);
+    xkb_dd.set_tooltip_text(Some(tr(
+        loc,
+        "选择全局 XKB 键盘布局映射",
+        "Select global XKB keyboard layout",
+    )));
+    set_pointer(&xkb_dd);
 
     let init_delay = input_cfg.borrow().repeat_delay_ms.clamp(150, 800);
     let delay_adj = gtk4::Adjustment::new(f64::from(init_delay), 150.0, 800.0, 25.0, 50.0, 0.0);
@@ -1012,6 +1320,12 @@ pub fn build_display_input_domain(
     delay_scale.add_css_class("nyx-tactile-slider");
     delay_scale.set_draw_value(false);
     delay_scale.set_hexpand(true);
+    delay_scale.set_tooltip_text(Some(tr(
+        loc,
+        "长按按键触发连发前的等待延迟",
+        "Delay before held keys begin repeating",
+    )));
+    set_pointer(&delay_scale);
     let delay_ro = gtk4::Label::new(Some(&format!("{init_delay}ms")));
     delay_ro.add_css_class("nyx-metric-sm");
 
@@ -1021,6 +1335,12 @@ pub fn build_display_input_domain(
     rate_scale.add_css_class("nyx-tactile-slider");
     rate_scale.set_draw_value(false);
     rate_scale.set_hexpand(true);
+    rate_scale.set_tooltip_text(Some(tr(
+        loc,
+        "长按按键的每秒字符连发速率",
+        "Key repeat frequency in characters per second",
+    )));
+    set_pointer(&rate_scale);
     let rate_ro = gtk4::Label::new(Some(&format!("{init_rate}Hz")));
     rate_ro.add_css_class("nyx-metric-sm");
 
@@ -1030,6 +1350,12 @@ pub fn build_display_input_domain(
         .active(input_cfg.borrow().numlock)
         .valign(gtk4::Align::Center)
         .build();
+    numlock_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[numlock_lbl.upcast_ref()])]);
+    numlock_sw.set_tooltip_text(Some(tr(
+        loc,
+        "桌面会话启动时自动开启 NumLock",
+        "Enable NumLock automatically at session startup",
+    )));
     set_pointer(&numlock_sw);
 
     kb_row.append(&labeled_field(tr(loc, "XKB 键盘布局", "XKB Layout"), &xkb_dd));
@@ -1065,6 +1391,15 @@ pub fn build_display_input_domain(
     m_speed_scale.add_css_class("nyx-tactile-slider");
     m_speed_scale.set_draw_value(false);
     m_speed_scale.set_hexpand(true);
+    m_speed_scale.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        m_speed_lbl.upcast_ref(),
+    ])]);
+    m_speed_scale.set_tooltip_text(Some(tr(
+        loc,
+        "调节外接鼠标指针移动灵敏度",
+        "Adjust external mouse pointer sensitivity",
+    )));
+    set_pointer(&m_speed_scale);
     let m_speed_ro = gtk4::Label::new(Some(&format!("{init_ms:+.2}")));
     m_speed_ro.add_css_class("nyx-metric-sm");
     m_speed_row.append(&m_speed_lbl);
@@ -1081,15 +1416,78 @@ pub fn build_display_input_domain(
         .active(input_cfg.borrow().mouse_natural_scroll)
         .valign(gtk4::Align::Center)
         .build();
+    m_nat_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[m_nat_lbl.upcast_ref()])]);
+    m_nat_sw.set_tooltip_text(Some(tr(
+        loc,
+        "反转外接鼠标滚轮方向",
+        "Reverse physical mouse wheel scroll direction",
+    )));
     set_pointer(&m_nat_sw);
     m_opts_row.append(&m_flat_btn);
     m_opts_row.append(&m_adap_btn);
     m_opts_row.append(&m_nat_lbl);
     m_opts_row.append(&m_nat_sw);
 
+    let cur_hide_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let cur_hide_lbl = gtk4::Label::new(Some(tr(loc, "静止隐藏光标：", "Hide Cursor:")));
+    cur_hide_lbl.add_css_class("nyx-caption");
+    let cur_hide_choices = [
+        tr(loc, "从不隐藏", "Never"),
+        tr(loc, "3 秒后隐藏", "After 3 Seconds"),
+        tr(loc, "5 秒后隐藏", "After 5 Seconds"),
+        tr(loc, "10 秒后隐藏", "After 10 Seconds"),
+    ];
+    let cur_hide_dd = gtk4::DropDown::from_strings(&cur_hide_choices);
+    let init_cur_idx = match input_cfg.borrow().cursor_hide_after_inactive_ms {
+        None => 0,
+        Some(ms) if ms <= 3500 => 1,
+        Some(ms) if ms <= 6000 => 2,
+        Some(_) => 3,
+    };
+    cur_hide_dd.set_selected(init_cur_idx);
+    cur_hide_dd.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "静止隐藏光标延迟",
+        "Hide inactive cursor delay",
+    ))]);
+    set_pointer(&cur_hide_dd);
+    cur_hide_row.append(&cur_hide_lbl);
+    cur_hide_row.append(&cur_hide_dd);
+
+    let warp_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let warp_lbl = gtk4::Label::new(Some(tr(loc, "聚焦跟随光标：", "Warp to Focus:")));
+    warp_lbl.add_css_class("nyx-caption");
+    let warp_choices = [
+        tr(loc, "关闭", "Off"),
+        tr(loc, "标准", "Standard"),
+        tr(loc, "居中", "Center"),
+    ];
+    let warp_dd = gtk4::DropDown::from_strings(&warp_choices);
+    let init_warp_idx = match input_cfg.borrow().warp_mouse_to_focus.as_deref() {
+        None => 0,
+        Some("center-xy") => 2,
+        Some(_) => 1,
+    };
+    warp_dd.set_selected(init_warp_idx);
+    warp_dd.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "窗口聚焦时自动移动鼠标指针策略",
+        "Warp mouse cursor when window focus changes",
+    ))]);
+    warp_dd.set_tooltip_text(Some(tr(
+        loc,
+        "切换焦点窗口时自动将指针移至窗口边缘或中心",
+        "Automatically warp pointer into newly focused windows",
+    )));
+    set_pointer(&warp_dd);
+    warp_row.append(&warp_lbl);
+    warp_row.append(&warp_dd);
+
     mouse_box.append(&mouse_title);
     mouse_box.append(&m_speed_row);
     mouse_box.append(&m_opts_row);
+    mouse_box.append(&cur_hide_row);
+    mouse_box.append(&warp_row);
 
     // Touchpad subcard
     let tp_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -1107,6 +1505,15 @@ pub fn build_display_input_domain(
     tp_speed_scale.add_css_class("nyx-tactile-slider");
     tp_speed_scale.set_draw_value(false);
     tp_speed_scale.set_hexpand(true);
+    tp_speed_scale.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        tp_speed_lbl.upcast_ref(),
+    ])]);
+    tp_speed_scale.set_tooltip_text(Some(tr(
+        loc,
+        "调节笔记本触控板指针灵敏度",
+        "Adjust touchpad pointer sensitivity",
+    )));
+    set_pointer(&tp_speed_scale);
     let tp_speed_ro = gtk4::Label::new(Some(&format!("{init_ts:+.2}")));
     tp_speed_ro.add_css_class("nyx-metric-sm");
     tp_speed_row.append(&tp_speed_lbl);
@@ -1120,6 +1527,8 @@ pub fn build_display_input_domain(
         .active(input_cfg.borrow().touchpad_tap)
         .valign(gtk4::Align::Center)
         .build();
+    tp_tap_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[tp_tap_lbl.upcast_ref()])]);
+    tp_tap_sw.set_tooltip_text(Some(tr(loc, "轻点触控板实现鼠标左键点击", "Tap touchpad to left-click")));
     set_pointer(&tp_tap_sw);
 
     let tp_dwt_lbl = gtk4::Label::new(Some(tr(loc, "打字防误触", "Disable While Typing")));
@@ -1128,6 +1537,8 @@ pub fn build_display_input_domain(
         .active(input_cfg.borrow().touchpad_dwt)
         .valign(gtk4::Align::Center)
         .build();
+    tp_dwt_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[tp_dwt_lbl.upcast_ref()])]);
+    tp_dwt_sw.set_tooltip_text(Some(tr(loc, "键盘输入期间暂时禁用触控板", "Disable touchpad while typing")));
     set_pointer(&tp_dwt_sw);
 
     let tp_nat_lbl = gtk4::Label::new(Some(tr(loc, "自然滚动", "Natural")));
@@ -1136,6 +1547,14 @@ pub fn build_display_input_domain(
         .active(input_cfg.borrow().touchpad_natural_scroll)
         .valign(gtk4::Align::Center)
         .build();
+    tp_nat_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        tp_nat_lbl.upcast_ref(),
+    ])]);
+    tp_nat_sw.set_tooltip_text(Some(tr(
+        loc,
+        "启用触控板双指自然滚动方向",
+        "Invert touchpad scrolling to natural content direction",
+    )));
     set_pointer(&tp_nat_sw);
 
     tp_opts_row.append(&tp_tap_lbl);
@@ -1145,9 +1564,34 @@ pub fn build_display_input_domain(
     tp_opts_row.append(&tp_nat_lbl);
     tp_opts_row.append(&tp_nat_sw);
 
+    let tp_map_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let tp_map_lbl = gtk4::Label::new(Some(tr(loc, "多指轻点映射：", "Tap Map:")));
+    tp_map_lbl.add_css_class("nyx-caption");
+    let tp_map_choices = [
+        tr(loc, "默认映射", "Default Mapping"),
+        tr(loc, "双指右键·三指中键", "2-Finger Right · 3-Finger Middle"),
+        tr(loc, "双指中键·三指右键", "2-Finger Middle · 3-Finger Right"),
+    ];
+    let tp_map_dd = gtk4::DropDown::from_strings(&tp_map_choices);
+    let init_tp_map_idx = match input_cfg.borrow().touchpad_tap_button_map.as_deref() {
+        Some("left-right-middle") => 1,
+        Some("left-middle-right") => 2,
+        _ => 0,
+    };
+    tp_map_dd.set_selected(init_tp_map_idx);
+    tp_map_dd.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "触控板多指轻点按键映射",
+        "Touchpad multi-finger tap button map",
+    ))]);
+    set_pointer(&tp_map_dd);
+    tp_map_row.append(&tp_map_lbl);
+    tp_map_row.append(&tp_map_dd);
+
     tp_box.append(&tp_title);
     tp_box.append(&tp_speed_row);
     tp_box.append(&tp_opts_row);
+    tp_box.append(&tp_map_row);
 
     ptr_grid.attach(&mouse_box, 0, 0, 1, 1);
     ptr_grid.attach(&tp_box, 1, 0, 1, 1);
@@ -1260,15 +1704,50 @@ pub fn build_display_input_domain(
         });
     }
     {
+        let cfg = Rc::clone(&input_cfg);
+        cur_hide_dd.connect_selected_notify(move |dd| {
+            cfg.borrow_mut().cursor_hide_after_inactive_ms = match dd.selected() {
+                1 => Some(3000),
+                2 => Some(5000),
+                3 => Some(10000),
+                _ => None,
+            };
+        });
+    }
+    {
+        let cfg = Rc::clone(&input_cfg);
+        warp_dd.connect_selected_notify(move |dd| {
+            cfg.borrow_mut().warp_mouse_to_focus = match dd.selected() {
+                1 => Some(String::new()),
+                2 => Some("center-xy".to_string()),
+                _ => None,
+            };
+        });
+    }
+    {
+        let cfg = Rc::clone(&input_cfg);
+        tp_map_dd.connect_selected_notify(move |dd| {
+            cfg.borrow_mut().touchpad_tap_button_map = match dd.selected() {
+                1 => Some("left-right-middle".to_string()),
+                2 => Some("left-middle-right".to_string()),
+                _ => None,
+            };
+        });
+    }
+    {
         let rt = runtime.clone();
         let cfg = Rc::clone(&input_cfg);
-        let badge = input_badge;
-        save_input_btn.connect_clicked(move |_| {
+        let badge = input_status_badge;
+        let coord_c = coord.clone();
+        save_input_btn.connect_clicked(move |btn| {
             let snap = cfg.borrow().clone();
             if rt.read_only_mode {
-                badge.set_text(tr(loc, "预览已校验", "Validated"));
                 return;
             }
+            btn.set_sensitive(false);
+            btn.set_label(tr(loc, "保存中…", "Saving…"));
+            badge.set_visible(true);
+            set_badge_state(&badge, BadgeKind::Neutral, tr(loc, "校验中…", "Validating…"));
             let root = rt.niri_root_config.clone();
             let target = root
                 .parent()
@@ -1276,6 +1755,8 @@ pub fn build_display_input_domain(
                 .join("conf/input.kdl");
             let niri_c = rt.niri.clone();
             let badge_done = badge.clone();
+            let btn_done = btn.clone();
+            let coord_done = coord_c.clone();
             rt.spawn_on_main(
                 async move {
                     let res = snap.save_validated(&root, &target).await;
@@ -1284,16 +1765,31 @@ pub fn build_display_input_domain(
                     {
                         let _ = c.action(NiriAction::LoadConfigFile { path: None }).await;
                     }
-                    res
+                    res.map_err(|e| e.to_string())
                 },
-                move |res| match res {
-                    Ok(()) => {
-                        badge_done.set_text(tr(loc, "已保存并校验", "Saved & Validated"));
-                        badge_done.add_css_class("nyx-badge-ok");
-                    }
-                    Err(_) => {
-                        badge_done.set_text(tr(loc, "校验未通过已回滚", "Validation Rolled Back"));
-                        badge_done.add_css_class("nyx-badge-err");
+                move |res| {
+                    btn_done.set_label(tr(loc, "保存输入设置", "Save Input Settings"));
+                    btn_done.set_sensitive(true);
+                    match res {
+                        Ok(()) => {
+                            let msg = tr(loc, "已保存并校验", "Saved & Validated");
+                            set_badge_state(&badge_done, BadgeKind::Ok, msg);
+                            badge_done.set_tooltip_text(Some("conf/input.kdl"));
+                            coord_done.toast(tr(
+                                loc,
+                                "输入设备配置已保存并通过校验。",
+                                "Input device settings saved and validated.",
+                            ));
+                        }
+                        Err(err) => {
+                            let msg = tr(loc, "校验未通过已回滚", "Validation Rolled Back");
+                            set_badge_state(&badge_done, BadgeKind::Err, msg);
+                            badge_done.set_tooltip_text(Some(&err));
+                            coord_done.toast(&match loc {
+                                UiLocale::ZhCn => format!("保存输入设置失败：{err}"),
+                                UiLocale::EnUs => format!("Failed saving input settings: {err}"),
+                            });
+                        }
                     }
                 },
             );
@@ -1329,7 +1825,7 @@ pub fn build_display_input_domain(
     for (r_idx, role) in DefaultAppRole::ALL.into_iter().enumerate() {
         let (role_title, icon_name) = default_app_role_copy(role, loc);
         let current_id = initial.default_apps.get(&role).and_then(Clone::clone);
-        let candidates = filter_apps_for_role(&initial.desktop_apps, role, current_id.as_deref());
+        let candidates = filter_apps_for_role(&initial.desktop_apps, role, current_id.as_deref(), loc);
 
         let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         row_box.add_css_class("nyx-subcard");
@@ -1340,12 +1836,44 @@ pub fn build_display_input_domain(
         lbl.set_halign(gtk4::Align::Start);
         lbl.set_hexpand(true);
 
+        if candidates.is_empty() {
+            let empty_dd =
+                gtk4::DropDown::from_strings(&[tr(loc, "未找到候选应用", "No candidates found")]);
+            empty_dd.set_sensitive(false);
+            empty_dd.set_tooltip_text(Some(tr(
+                loc,
+                "系统中未检测到匹配此角色的桌面应用 (.desktop)",
+                "No desktop application candidates detected for this role",
+            )));
+            row_box.append(&icon);
+            row_box.append(&lbl);
+            row_box.append(&empty_dd);
+            apps_grid.attach(&row_box, (r_idx % 2) as i32, (r_idx / 2) as i32, 1, 1);
+            continue;
+        }
+
         let display_names: Vec<String> = candidates
             .iter()
             .map(|(_, disp)| disp.clone())
             .collect();
         let display_refs: Vec<&str> = display_names.iter().map(String::as_str).collect();
-        let dd = gtk4::DropDown::from_strings(&display_refs);
+        let model = gtk4::StringList::new(&display_refs);
+        let expr = gtk4::PropertyExpression::new(
+            gtk4::StringObject::static_type(),
+            gtk4::Expression::NONE,
+            "string",
+        );
+        let dd = gtk4::DropDown::new(Some(model), Some(expr));
+        dd.set_enable_search(true);
+        dd.set_search_match_mode(gtk4::StringFilterMatchMode::Substring);
+        dd.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+            lbl.upcast_ref(),
+        ])]);
+        set_pointer(&dd);
+        if runtime.read_only_mode {
+            dd.set_sensitive(false);
+            dd.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+        }
         if let Some(ref cur) = current_id
             && let Some(pos) = candidates.iter().position(|(id, _)| id == cur)
         {
@@ -1355,6 +1883,7 @@ pub fn build_display_input_domain(
         let ids_owned: Vec<String> = candidates.into_iter().map(|(id, _)| id).collect();
         let rt_c = runtime.clone();
         let badge_c = apps_status_badge.clone();
+        let coord_c = coord.clone();
         dd.connect_selected_notify(move |dropdown| {
             if rt_c.read_only_mode {
                 return;
@@ -1364,15 +1893,34 @@ pub fn build_display_input_domain(
                 return;
             };
             let badge_done = badge_c.clone();
+            let coord_done = coord_c.clone();
             rt_c.spawn_on_main(
-                async move { set_default_app(role, &desktop_id).await.map(|()| desktop_id) },
+                async move {
+                    set_default_app(role, &desktop_id)
+                        .await
+                        .map(|()| desktop_id)
+                        .map_err(|e| e.to_string())
+                },
                 move |res| match res {
                     Ok(id) => {
-                        badge_done.set_text(&id);
-                        badge_done.add_css_class("nyx-badge-ok");
+                        set_badge_state(&badge_done, BadgeKind::Ok, &id);
+                        badge_done.set_tooltip_text(Some(&id));
+                        coord_done.toast(&match loc {
+                            UiLocale::ZhCn => format!("已更新默认应用：{id}"),
+                            UiLocale::EnUs => format!("Default app updated: {id}"),
+                        });
                     }
-                    Err(_) => {
-                        badge_done.set_text(tr(loc, "更新失败", "Update Failed"));
+                    Err(err) => {
+                        set_badge_state(
+                            &badge_done,
+                            BadgeKind::Err,
+                            tr(loc, "更新失败", "Update Failed"),
+                        );
+                        badge_done.set_tooltip_text(Some(&err));
+                        coord_done.toast(&match loc {
+                            UiLocale::ZhCn => format!("更新默认应用失败：{err}"),
+                            UiLocale::EnUs => format!("Failed updating default app: {err}"),
+                        });
                     }
                 },
             );
@@ -1394,6 +1942,7 @@ fn filter_apps_for_role(
     all_apps: &[DesktopAppEntry],
     role: DefaultAppRole,
     current_id: Option<&str>,
+    locale: UiLocale,
 ) -> Vec<(String, String)> {
     let cat_needle = match role {
         DefaultAppRole::Browser => "WebBrowser",
@@ -1404,43 +1953,52 @@ fn filter_apps_for_role(
         DefaultAppRole::VideoPlayer => "Video",
     };
 
-    let mut out: Vec<(String, String)> = Vec::new();
-    let locale = UiLocale::ZhCn; // Note: we format with `desktop_id` which passes both locales, or use clean desktop_id!
-    let _ = locale;
+    let label_for_id = |id: &str| -> String {
+        if let Some(entry) = all_apps.iter().find(|a| a.desktop_id == id) {
+            format_desktop_app_label(entry, locale)
+        } else {
+            id.to_string()
+        }
+    };
 
+    let mut out: Vec<(String, String)> = Vec::new();
     if let Some(cur) = current_id
         && !cur.is_empty()
         && cur.ends_with(".desktop")
     {
-        out.push((cur.to_string(), cur.to_string()));
+        out.push((cur.to_string(), label_for_id(cur)));
     }
 
     for app in all_apps {
         if app.categories.iter().any(|c| c.contains(cat_needle))
             && !out.iter().any(|(id, _)| id == &app.desktop_id)
         {
-            out.push((app.desktop_id.clone(), app.desktop_id.clone()));
+            out.push((
+                app.desktop_id.clone(),
+                format_desktop_app_label(app, locale),
+            ));
             if out.len() >= 12 {
                 break;
             }
         }
     }
-
-    if out.is_empty() {
-        let fallback = match role {
-            DefaultAppRole::Browser => "firefox.desktop",
-            DefaultAppRole::FileManager => "org.kde.dolphin.desktop",
-            DefaultAppRole::Terminal => "Alacritty.desktop",
-            DefaultAppRole::Editor => "nvim.desktop",
-            DefaultAppRole::ImageViewer => "imv.desktop",
-            DefaultAppRole::VideoPlayer => "mpv.desktop",
-        };
-        if let Some(found) = all_apps.iter().find(|a| a.desktop_id == fallback) {
-            let _ = format_desktop_app_label(found, UiLocale::EnUs);
-        }
-        out.push((fallback.to_string(), fallback.to_string()));
-    }
     out
+}
+
+fn monitors_differ(a: &[EditableMonitor], b: &[EditableMonitor]) -> bool {
+    if a.len() != b.len() {
+        return true;
+    }
+    a.iter().zip(b.iter()).any(|(x, y)| {
+        x.raw.name != y.raw.name
+            || x.selected_mode_idx != y.selected_mode_idx
+            || (x.scale - y.scale).abs() > 0.005
+            || x.transform != y.transform
+            || x.pos_x != y.pos_x
+            || x.pos_y != y.pos_y
+            || x.vrr_enabled != y.vrr_enabled
+            || x.vrr_on_demand != y.vrr_on_demand
+    })
 }
 
 fn populate_mode_string_list(list: &gtk4::StringList, mon: &EditableMonitor) {
@@ -1458,51 +2016,57 @@ fn populate_mode_string_list(list: &gtk4::StringList, mon: &EditableMonitor) {
     }
 }
 
-fn dispatch_niri_output_configs(rt: &StudioRuntime, configs: &[EditableMonitor]) {
-    if rt.read_only_mode {
-        return;
+async fn dispatch_niri_output_configs(
+    read_only_mode: bool,
+    niri: Option<NiriClient>,
+    configs: Vec<EditableMonitor>,
+) -> Result<(), String> {
+    if read_only_mode {
+        return Err("read-only mode".to_string());
     }
-    let Some(ref client) = rt.niri else {
-        return;
+    let Some(client_c) = niri else {
+        return Err("niri compositor IPC unavailable".to_string());
     };
-    let client_c = client.clone();
-    let owned: Vec<EditableMonitor> = configs.to_vec();
-    rt.tokio_rt.spawn(async move {
-        for m in owned {
-            if let Some(mode) = m.active_mode() {
-                let _ = client_c
-                    .output_action(
-                        &m.raw.name,
-                        NiriOutputAction::Mode {
-                            width: mode.width,
-                            height: mode.height,
-                            refresh: Some(mode.refresh_hz()),
-                        },
-                    )
-                    .await;
-            }
-            let _ = client_c
-                .output_action(&m.raw.name, NiriOutputAction::Scale(m.scale))
-                .await;
-            let _ = client_c
-                .output_action(&m.raw.name, NiriOutputAction::Transform(m.transform.clone()))
-                .await;
-            let _ = client_c
+    for m in configs {
+        if let Some(mode) = m.active_mode() {
+            client_c
                 .output_action(
                     &m.raw.name,
-                    NiriOutputAction::Position {
-                        x: m.pos_x,
-                        y: m.pos_y,
+                    NiriOutputAction::Mode {
+                        width: mode.width,
+                        height: mode.height,
+                        refresh: Some(mode.refresh_hz()),
                     },
                 )
-                .await;
-            if m.raw.vrr_supported {
-                let _ = client_c
-                    .set_output_vrr(&m.raw.name, m.vrr_enabled, m.vrr_on_demand)
-                    .await;
-            }
+                .await
+                .map_err(|e| e.to_string())?;
         }
-    });
+        client_c
+            .output_action(&m.raw.name, NiriOutputAction::Scale(m.scale))
+            .await
+            .map_err(|e| e.to_string())?;
+        client_c
+            .output_action(&m.raw.name, NiriOutputAction::Transform(m.transform.clone()))
+            .await
+            .map_err(|e| e.to_string())?;
+        client_c
+            .output_action(
+                &m.raw.name,
+                NiriOutputAction::Position {
+                    x: m.pos_x,
+                    y: m.pos_y,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if m.raw.vrr_supported {
+            client_c
+                .set_output_vrr(&m.raw.name, m.vrr_enabled, m.vrr_on_demand)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1515,7 +2079,9 @@ fn show_10s_auto_revert_dialog(
     live_monitors: Rc<RefCell<Vec<EditableMonitor>>>,
     baseline_monitors: Rc<RefCell<Vec<EditableMonitor>>>,
     status_lbl: gtk4::Label,
-    refresh_ui: Rc<dyn Fn()>,
+    sync_controls_ui: Rc<dyn Fn()>,
+    active_revert_dialog: Rc<Cell<bool>>,
+    apply_btn: gtk4::Button,
 ) {
     let scrim = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     scrim.add_css_class("nyx-revert-scrim");
@@ -1589,16 +2155,25 @@ fn show_10s_auto_revert_dialog(
         let prev_c = previous;
         let mons_c = Rc::clone(&live_monitors);
         let status_c = status_lbl.clone();
-        let refresh_c = Rc::clone(&refresh_ui);
+        let sync_c = Rc::clone(&sync_controls_ui);
+        let active_c = Rc::clone(&active_revert_dialog);
+        let apply_c = apply_btn.clone();
 
         Rc::new(move || {
             if flag.replace(true) {
                 return;
             }
             overlay_c.remove_overlay(&scrim_c);
+            active_c.set(false);
+            apply_c.set_sensitive(false);
             *mons_c.borrow_mut() = prev_c.clone();
-            dispatch_niri_output_configs(&rt_c, &prev_c);
-            refresh_c();
+            let ro_bg = rt_c.read_only_mode;
+            let niri_bg = rt_c.niri.clone();
+            let prev_bg = prev_c.clone();
+            rt_c.tokio_rt.spawn(async move {
+                let _ = dispatch_niri_output_configs(ro_bg, niri_bg, prev_bg).await;
+            });
+            sync_c();
             status_c.set_text(tr(
                 loc,
                 "已安全还原先前的显示器分辨率、缩放与刷新率设置。",
@@ -1620,19 +2195,23 @@ fn show_10s_auto_revert_dialog(
         let prop_c = proposed;
         let base_c = Rc::clone(&baseline_monitors);
         let status_c = status_lbl;
+        let active_c = Rc::clone(&active_revert_dialog);
+        let apply_c = apply_btn;
 
         keep_btn.connect_clicked(move |_| {
             if flag.replace(true) {
                 return;
             }
             overlay_c.remove_overlay(&scrim_c);
-            *base_c.borrow_mut() = prop_c.clone();
+            active_c.set(false);
+            apply_c.set_sensitive(true);
 
             let typed_cfgs: Vec<DisplayOutputConfig> =
                 prop_c.iter().map(EditableMonitor::to_display_config).collect();
             let kdl_text = render_display_settings_kdl(&typed_cfgs);
 
             if rt_c.read_only_mode {
+                *base_c.borrow_mut() = prop_c.clone();
                 status_c.set_text(tr(loc, "预览模式：已确认显示配置。", "Preview mode: confirmed."));
                 return;
             }
@@ -1643,14 +2222,19 @@ fn show_10s_auto_revert_dialog(
                 .unwrap_or_else(|| std::path::Path::new("."))
                 .join("conf/display-settings.kdl");
             let status_done = status_c.clone();
+            let base_done = Rc::clone(&base_c);
+            let prop_done = prop_c.clone();
             rt_c.spawn_on_main(
                 async move { atomic_write_kdl_validated(&root_cfg, &target_kdl, &kdl_text).await },
                 move |res| match res {
-                    Ok(()) => status_done.set_text(tr(
-                        loc,
-                        "已通过语法校验并保存至 display-settings.kdl。",
-                        "Validated and saved to display-settings.kdl.",
-                    )),
+                    Ok(()) => {
+                        *base_done.borrow_mut() = prop_done;
+                        status_done.set_text(tr(
+                            loc,
+                            "已通过语法校验并保存至 display-settings.kdl。",
+                            "Validated and saved to display-settings.kdl.",
+                        ));
+                    }
                     Err(_) => status_done.set_text(tr(
                         loc,
                         "语法校验未通过，已自动回滚原文件。",
@@ -1681,6 +2265,13 @@ fn show_10s_auto_revert_dialog(
         }
         glib::ControlFlow::Continue
     });
+}
+
+fn snap_drag_coordinate(start: i32, delta_px: f64, scale_f: f64) -> i32 {
+    if !delta_px.is_finite() || !scale_f.is_finite() || scale_f <= 0.0001 {
+        return start;
+    }
+    (((f64::from(start) + delta_px / scale_f) / 4.0).round() as i32) * 4
 }
 
 fn draw_monitors_canvas(
@@ -1744,12 +2335,57 @@ fn draw_monitors_canvas(
     let origin_x = (w - span_w * scale_f) * 0.5 - f64::from(min_x) * scale_f;
     let origin_y = (h - span_h * scale_f) * 0.5 - f64::from(min_y) * scale_f;
 
+    let bezel_r = f64::from(theme.geometry.card_radius_px.max(6));
+    let rounded_monitor_path = |cr: &cairo::Context, x: f64, y: f64, width: f64, height: f64, rad: f64| {
+        let rr = rad.min(width * 0.25).min(height * 0.25).max(2.0);
+        cr.new_sub_path();
+        cr.arc(x + width - rr, y + rr, rr, -std::f64::consts::FRAC_PI_2, 0.0);
+        cr.arc(x + width - rr, y + height - rr, rr, 0.0, std::f64::consts::FRAC_PI_2);
+        cr.arc(x + rr, y + height - rr, rr, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+        cr.arc(x + rr, y + rr, rr, std::f64::consts::PI, 3.0 * std::f64::consts::FRAC_PI_2);
+        cr.close_path();
+    };
+
+    // Subtle grid snap guidelines aligned with the currently selected monitor
+    if let Some(sel_m) = monitors.get(selected_idx) {
+        let (slw, slh) = sel_m.logical_size();
+        let sx = origin_x + f64::from(sel_m.pos_x) * scale_f;
+        let sy = origin_y + f64::from(sel_m.pos_y) * scale_f;
+        let sw = f64::from(slw) * scale_f;
+        let sh = f64::from(slh) * scale_f;
+
+        let _ = cr.save();
+        cr.set_source_rgba(
+            f64::from(r.accent.r) / 255.0,
+            f64::from(r.accent.g) / 255.0,
+            f64::from(r.accent.b) / 255.0,
+            if dark { 0.22 } else { 0.26 },
+        );
+        cr.set_line_width(1.0);
+        cr.set_dash(&[4.0, 4.0], 0.0);
+        for gx_snap in [sx, sx + sw] {
+            cr.move_to(gx_snap, 0.0);
+            cr.line_to(gx_snap, h);
+        }
+        for gy_snap in [sy, sy + sh] {
+            cr.move_to(0.0, gy_snap);
+            cr.line_to(w, gy_snap);
+        }
+        let _ = cr.stroke();
+        let _ = cr.restore();
+    }
+
     for (idx, m) in monitors.iter().enumerate() {
         let (lw, lh) = m.logical_size();
         let rx = origin_x + f64::from(m.pos_x) * scale_f;
         let ry = origin_y + f64::from(m.pos_y) * scale_f;
         let rw = f64::from(lw) * scale_f;
         let rh = f64::from(lh) * scale_f;
+
+        // Crisp rounded monitor bezel clipped cleanly
+        let _ = cr.save();
+        rounded_monitor_path(cr, rx, ry, rw, rh, bezel_r);
+        cr.clip();
 
         cr.set_source_rgba(
             f64::from(r.surface_card.r) / 255.0,
@@ -1779,16 +2415,31 @@ fn draw_monitors_canvas(
             f64::from(r.surface_high.b) / 255.0,
             0.85,
         );
-        cr.rectangle(inner_x, ry + 5.0, col_w, (rh - 10.0).max(12.0));
-        cr.rectangle(
+        rounded_monitor_path(cr, inner_x, ry + 5.0, col_w, (rh - 10.0).max(12.0), (bezel_r - 2.0).max(2.0));
+        let _ = cr.fill();
+        rounded_monitor_path(
+            cr,
             inner_x + col_w + 4.0,
             ry + 5.0,
             col_w,
             (rh - 10.0).max(12.0),
+            (bezel_r - 2.0).max(2.0),
         );
         let _ = cr.fill();
+        let _ = cr.restore();
 
         if idx == selected_idx {
+            // Soft outer accent glow halo + sharp accent selection bezel
+            cr.set_source_rgba(
+                f64::from(r.accent.r) / 255.0,
+                f64::from(r.accent.g) / 255.0,
+                f64::from(r.accent.b) / 255.0,
+                0.28,
+            );
+            cr.set_line_width(5.0);
+            rounded_monitor_path(cr, rx, ry, rw, rh, bezel_r);
+            let _ = cr.stroke();
+
             cr.set_source_rgba(
                 f64::from(r.accent.r) / 255.0,
                 f64::from(r.accent.g) / 255.0,
@@ -1797,14 +2448,33 @@ fn draw_monitors_canvas(
             );
             cr.set_line_width(2.2);
         } else {
-            cr.set_source_rgba(0.6, 0.7, 0.8, 0.45);
+            cr.set_source_rgba(
+                f64::from(r.hairline_strong.r) / 255.0,
+                f64::from(r.hairline_strong.g) / 255.0,
+                f64::from(r.hairline_strong.b) / 255.0,
+                0.85,
+            );
             cr.set_line_width(1.2);
         }
-        cr.rectangle(rx, ry, rw, rh);
+        rounded_monitor_path(cr, rx, ry, rw, rh, bezel_r);
         let _ = cr.stroke();
 
+        let _ = cr.save();
+        let inset = 4.0;
+        let clip_w = (rw - inset * 2.0).max(8.0);
+        let clip_h = (rh - inset * 2.0).max(8.0);
+        rounded_monitor_path(
+            cr,
+            rx + inset,
+            ry + inset,
+            clip_w,
+            clip_h,
+            (bezel_r - 2.0).max(2.0),
+        );
+        cr.clip();
+
         cr.select_font_face(
-            "JetBrainsMono Nerd Font",
+            &theme.mono_family,
             cairo::FontSlant::Normal,
             cairo::FontWeight::Bold,
         );
@@ -1820,7 +2490,7 @@ fn draw_monitors_canvas(
 
         if let Some(mode) = m.active_mode() {
             cr.select_font_face(
-                "JetBrainsMono Nerd Font",
+                &theme.mono_family,
                 cairo::FontSlant::Normal,
                 cairo::FontWeight::Normal,
             );
@@ -1831,17 +2501,140 @@ fn draw_monitors_canvas(
                 f64::from(r.ink_secondary.b) / 255.0,
                 1.0,
             );
-            let line2 = format!(
-                "{}x{} @ {:.0}Hz · {:.2}x ({lw}x{lh})",
-                mode.width,
-                mode.height,
-                mode.refresh_hz(),
-                m.scale
-            );
-            cr.move_to(inner_x + 8.0, ry + 42.0);
+            let line2 = format!("{}x{} @ {:.0}Hz", mode.width, mode.height, mode.refresh_hz());
+            cr.move_to(inner_x + 8.0, ry + 41.0);
             let _ = cr.show_text(&line2);
+
+            let rot_tag = match m.transform.as_str() {
+                "normal" => "0°",
+                "90" => "90°",
+                "180" => "180°",
+                "270" => "270°",
+                other => other,
+            };
+            let badge_txt = format!("{:.2}x · {} · {lw}x{lh}", m.scale, rot_tag);
+            if let Ok(ext) = cr.text_extents(&badge_txt) {
+                let bw = (ext.width() + 14.0).min((inner_w - 12.0).max(40.0));
+                let bh = 18.0;
+                let bx = inner_x + 8.0;
+                let by = (ry + rh - bh - 7.0).max(ry + 48.0);
+                if by + bh <= ry + rh - 2.0 {
+                    cr.set_source_rgba(
+                        f64::from(r.accent_container.r) / 255.0,
+                        f64::from(r.accent_container.g) / 255.0,
+                        f64::from(r.accent_container.b) / 255.0,
+                        0.95,
+                    );
+                    rounded_monitor_path(cr, bx, by, bw, bh, 4.0);
+                    let _ = cr.fill();
+
+                    cr.set_source_rgba(
+                        f64::from(r.on_accent_container.r) / 255.0,
+                        f64::from(r.on_accent_container.g) / 255.0,
+                        f64::from(r.on_accent_container.b) / 255.0,
+                        1.0,
+                    );
+                    cr.set_font_size(9.5);
+                    cr.move_to(bx + 7.0, by + 12.5);
+                    let _ = cr.show_text(&badge_txt);
+                }
+            }
         }
+        let _ = cr.restore();
     }
 
     (scale_f, origin_x, origin_y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editable_monitor_respects_vrr_enabled_and_swaps_rotated_logical_dimensions() {
+        let mut out = fallback_dp6_output();
+        out.vrr_supported = true;
+        out.vrr_enabled = false;
+        let mut mon = EditableMonitor::from_niri(out);
+        assert!(!mon.vrr_enabled);
+        assert_eq!(mon.logical_size(), (3072, 1728));
+
+        mon.transform = "90".to_string();
+        assert_eq!(mon.logical_size(), (1728, 3072));
+
+        mon.transform = "flipped-270".to_string();
+        assert_eq!(mon.logical_size(), (1728, 3072));
+
+        mon.transform = "180".to_string();
+        assert_eq!(mon.logical_size(), (3072, 1728));
+    }
+
+    #[test]
+    fn input_settings_preserve_advanced_touchpad_and_cursor_fields() {
+        let src = r#"
+input {
+    keyboard {
+        xkb { layout "us"; }
+        repeat-delay 300
+        repeat-rate 35
+    }
+    touchpad {
+        tap
+        tap-button-map "left-right-middle"
+        dwt
+        natural-scroll
+    }
+    cursor {
+        hide-after-inactive-ms 3000
+    }
+    warp-mouse-to-focus mode="center-xy"
+}
+"#;
+        let mut parsed = InputSettingsKdl::parse_kdl(src);
+        assert_eq!(
+            parsed.touchpad_tap_button_map.as_deref(),
+            Some("left-right-middle")
+        );
+        assert_eq!(parsed.cursor_hide_after_inactive_ms, Some(3000));
+        assert_eq!(parsed.warp_mouse_to_focus.as_deref(), Some("center-xy"));
+
+        // Simulate Studio widget edits
+        parsed.repeat_delay_ms = 240;
+        parsed.mouse_accel_speed = 0.25;
+        let rendered = parsed.render_kdl().expect("render valid input.kdl");
+        let reparsed = InputSettingsKdl::parse_kdl(&rendered);
+        assert_eq!(reparsed.repeat_delay_ms, 240);
+        assert_eq!(
+            reparsed.touchpad_tap_button_map.as_deref(),
+            Some("left-right-middle")
+        );
+        assert_eq!(reparsed.cursor_hide_after_inactive_ms, Some(3000));
+        assert_eq!(reparsed.warp_mouse_to_focus.as_deref(), Some("center-xy"));
+    }
+
+    #[test]
+    fn snap_drag_coordinate_monitors_differ_and_to_display_config_work() {
+        assert_eq!(snap_drag_coordinate(0, 10.0, 0.05), 200);
+        assert_eq!(snap_drag_coordinate(120, -5.0, 0.05), 20);
+        assert_eq!(snap_drag_coordinate(3072, 10.0, 0.0), 3072);
+        assert_eq!(snap_drag_coordinate(100, f64::NAN, 0.05), 100);
+
+        let a = EditableMonitor::from_niri(fallback_dp6_output());
+        let mut b = a.clone();
+        assert!(!monitors_differ(std::slice::from_ref(&a), std::slice::from_ref(&b)));
+
+        b.pos_x = 3072;
+        b.scale = 1.5;
+        b.transform = "90".into();
+        b.vrr_enabled = true;
+        b.vrr_on_demand = true;
+        assert!(monitors_differ(std::slice::from_ref(&a), std::slice::from_ref(&b)));
+
+        let cfg = b.to_display_config();
+        assert_eq!(cfg.name, b.raw.name);
+        assert_eq!(cfg.position, Some((3072, b.pos_y)));
+        assert!((cfg.scale - 1.5).abs() < 1e-6);
+        assert_eq!(cfg.transform, "90");
+        assert!(cfg.vrr_enabled && cfg.vrr_on_demand);
+    }
 }

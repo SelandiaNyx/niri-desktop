@@ -26,9 +26,15 @@ libpulse
 ddcutil
 polkit
 
-# Wayland Utilities & XDG Portals
+# Wayland Utilities, Networking & XDG Portals
+curl
 wl-clipboard
 libnotify
+grim
+slurp
+tesseract
+tesseract-data-eng
+xdg-desktop-portal-gnome
 xdg-desktop-portal-wlr
 xdg-desktop-portal-gtk
 xdg-utils
@@ -69,6 +75,11 @@ ttf-jetbrains-mono-nerd
 # optional repo btop | terminal resource monitor
 # optional repo satty | screenshot annotation editor for Niri native captures
 # optional repo gpu-screen-recorder | VA-API/NVENC hardware screen recorder
+# optional repo tesseract-data-chi_sim | Simplified Chinese offline OCR language pack
+# optional repo easyeffects | PipeWire DSP & parametric audio effects
+# optional repo lsp-plugins-lv2 | LV2 audio plugin suite for EasyEffects
+# optional repo pacman-contrib | read-only `checkupdates` repository update checker
+# optional repo gamemode | automatic CPU/GPU game performance daemon (`gamemoded`)
 # optional repo ffmpeg | video wallpaper thumbnails
 # optional aur mpvpaper | video wallpaper playback
 # optional aur bibata-cursor-theme-bin | default Bibata-Modern-Classic pointer theme

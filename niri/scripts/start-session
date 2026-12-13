@@ -34,11 +34,12 @@ if [[ -z "${SSH_AUTH_SOCK:-}" && -n "${XDG_RUNTIME_DIR:-}" && -S "${XDG_RUNTIME_
     export SSH_AUTH_SOCK="${XDG_RUNTIME_DIR}/gcr/ssh"
 fi
 
-import_vars=(
+candidate_vars=(
     NIRI_SOCKET
     WAYLAND_DISPLAY
     DISPLAY
     XDG_CURRENT_DESKTOP
+    XDG_SESSION_DESKTOP
     XDG_SESSION_TYPE
     XDG_SESSION_ID
     QT_QPA_PLATFORM
@@ -46,30 +47,29 @@ import_vars=(
     XMODIFIERS
     QT_IM_MODULES
     ELECTRON_OZONE_PLATFORM_HINT
+    SSH_AUTH_SOCK
 )
-dbus_vars=(
-    NIRI_SOCKET
-    WAYLAND_DISPLAY
-    DISPLAY
-    XDG_CURRENT_DESKTOP
-    XDG_SESSION_TYPE
-    XDG_SESSION_ID
-    QT_QPA_PLATFORM
-    QT_QPA_PLATFORMTHEME
-    XMODIFIERS
-    QT_IM_MODULES
-    ELECTRON_OZONE_PLATFORM_HINT
-)
-if [[ -n "${SSH_AUTH_SOCK:-}" ]]; then
-    import_vars+=(SSH_AUTH_SOCK)
-    dbus_vars+=(SSH_AUTH_SOCK)
-fi
 
-systemctl --user import-environment "${import_vars[@]}"
-if command -v dbus-update-activation-environment >/dev/null 2>&1; then
-    dbus-update-activation-environment "${dbus_vars[@]}" QT_IM_MODULE= GTK_IM_MODULE= XDG_MENU_PREFIX=
+sync_vars=()
+for var_name in "${candidate_vars[@]}"; do
+    if [[ -n "${!var_name:-}" ]]; then
+        sync_vars+=("${var_name}")
+    fi
+done
+
+if (( ${#sync_vars[@]} > 0 )); then
+    timeout --kill-after=2s 5s systemctl --user import-environment "${sync_vars[@]}"
+    if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+        dbus_unset=()
+        for legacy_var in QT_IM_MODULE GTK_IM_MODULE XDG_MENU_PREFIX; do
+            if [[ -n "${!legacy_var:-}" ]]; then
+                dbus_unset+=("${legacy_var}=")
+            fi
+        done
+        timeout --kill-after=2s 5s dbus-update-activation-environment "${sync_vars[@]}" "${dbus_unset[@]}"
+    fi
 fi
-systemctl --user unset-environment XDG_MENU_PREFIX QT_IM_MODULE GTK_IM_MODULE
+timeout --kill-after=2s 5s systemctl --user unset-environment XDG_MENU_PREFIX QT_IM_MODULE GTK_IM_MODULE
 
 mkdir -p -- "${XDG_PICTURES_DIR:-$HOME/Pictures}/Screenshots"
 
@@ -85,7 +85,15 @@ legacy_units=(
     selandia-niri@clipboard-image.service
     selandia-niri@polkit.service
 )
-systemctl --user stop "${legacy_units[@]}" >/dev/null 2>&1 || true
-systemctl --user reset-failed "${legacy_units[@]}" >/dev/null 2>&1 || true
+timeout --kill-after=2s 5s systemctl --user stop "${legacy_units[@]}" >/dev/null 2>&1 || true
+timeout --kill-after=2s 5s systemctl --user reset-failed "${legacy_units[@]}" >/dev/null 2>&1 || true
+
+# Avoid Requisite/graphical-session.target boot race when spawn-sh-at-startup runs before READY=1 completes.
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if timeout --kill-after=2s 2s systemctl --user is-active --quiet graphical-session.target; then
+        break
+    fi
+    sleep 0.1
+done
 
 exec systemctl --user start selandia-niri.target

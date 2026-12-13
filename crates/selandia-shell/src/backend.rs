@@ -2,7 +2,7 @@
 //! subsystems without ever blocking the GTK4 main loop, with clean graceful degradation
 //! inside isolated/nested test environments.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -15,14 +15,15 @@ use selandia_ipc::{PerfMode, StudioTab};
 use selandia_sys::{
     AiStreamEvent, AspectCategory, AudioController, AudioSnapshot, BluezClient, BrightnessBackend,
     BrightnessController, HardwareMonitor, InhibitGuard, LogindManager, MprisController,
-    NetworkManagerClient, NiriAction, NiriClient, NiriLiveState, NiriOutput, PerfOrchestrator,
+    NetworkManagerClient, NiriAction, NiriClient, NiriEvent, NiriLiveState, NiriOutput,
+    PerfOrchestrator,
     PerfPolicyConfig, PolkitAgentEvent, PolkitAgentRegistration, PowerProfilesClient,
     ScreenRecorderConfig, ScreenRecorderController, ScreenRecordingResult, SniItemClient,
     StatusNotifierWatcherHandle, UserDesktopState, WallpaperBackendController, WallpaperItem,
     WallpaperKind, WallpaperLibraryFilter, WallpaperLibrarySnapshot, WallpaperRenderAction,
     WallpaperResolution, WallpaperSource, WallpaperStateFile, WorkspaceReference,
     authenticate_polkit_cookie, compute_output_occlusion, load_user_desktop_state,
-    parse_workshop_project_dir, run_screen_ocr, scan_wallpaper_library, sha256_hex,
+    parse_workshop_project_dir, run_screen_ocr, scan_desktop_apps, scan_wallpaper_library, sha256_hex,
     state_root_dir, stream_chat_completion,
 };
 use selandia_wayland::{
@@ -113,8 +114,9 @@ async fn run_backend_worker(
                 a.contains("/tmp/") || a.contains("selandia-") || a.contains("private")
             });
 
+    let mut bg_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::with_capacity(8);
     let (dbus_notif_tx, mut dbus_notif_rx) = mpsc::unbounded_channel::<DbusNotificationCommand>();
-    let _dbus_notif_conn = if host_safe_dbus {
+    let mut dbus_notif_conn = if host_safe_dbus {
         spawn_notifications_dbus_server(dbus_notif_tx, notif_sig_rx).await
     } else {
         None
@@ -123,33 +125,53 @@ async fn run_backend_worker(
     {
         let ui_tx_notif = ui_tx.clone();
         let mut next_id: u32 = 1;
-        tokio::spawn(async move {
+        let mut sync_tag_ids: HashMap<String, u32> = HashMap::new();
+        let mut active_ids: HashSet<u32> = HashSet::new();
+        bg_tasks.push(tokio::spawn(async move {
             while let Some(cmd) = dbus_notif_rx.recv().await {
                 match cmd {
                     DbusNotificationCommand::Notify { payload, reply_tx } => {
                         let assigned = if payload.replaces_id != 0 {
                             payload.replaces_id
+                        } else if let Some(ref tag) = payload.sync_tag
+                            && let Some(&prev) = sync_tag_ids.get(tag)
+                        {
+                            prev
                         } else {
                             let id = next_id;
                             next_id = next_id.wrapping_add(1).max(1);
+                            if let Some(ref tag) = payload.sync_tag {
+                                if sync_tag_ids.len() >= 256 {
+                                    sync_tag_ids.clear();
+                                }
+                                sync_tag_ids.insert(tag.clone(), id);
+                            }
                             id
                         };
+                        if active_ids.len() >= 1024 {
+                            active_ids.clear();
+                        }
+                        active_ids.insert(assigned);
                         let _ = reply_tx.send(assigned);
                         let _ = ui_tx_notif.send(UiEvent::DbusNotificationArrived {
                             notif: payload,
                             assigned_id: assigned,
                         });
                     }
-                    DbusNotificationCommand::Close { id } => {
-                        let _ = ui_tx_notif.send(UiEvent::DbusNotificationCloseRequested(id));
+                    DbusNotificationCommand::Close { id, reply_tx } => {
+                        let existed = active_ids.remove(&id);
+                        let _ = reply_tx.send(existed);
+                        if existed {
+                            let _ = ui_tx_notif.send(UiEvent::DbusNotificationCloseRequested(id));
+                        }
                     }
                 }
             }
-        });
+        }));
     }
 
     // 1B. Native Freedesktop & KDE `StatusNotifierWatcher` + `StatusNotifierHost` on Session D-Bus
-    let sni_conn: Option<zbus::Connection> =
+    let mut sni_conn: Option<zbus::Connection> =
         if host_safe_dbus && env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
             match StatusNotifierWatcherHandle::start_session().await {
                 Ok(watcher) => {
@@ -157,7 +179,7 @@ async fn run_backend_worker(
                     let mut items_rx = watcher.watch_items();
                     let mut updates_rx = watcher.watch_item_updates();
                     let ui_tx_tray = ui_tx.clone();
-                    tokio::spawn(async move {
+                    bg_tasks.push(tokio::spawn(async move {
                         let initial = watcher.snapshot_all_items(24).await;
                         if !initial.is_empty() {
                             let _ = ui_tx_tray.send(UiEvent::TrayItemsUpdated(initial));
@@ -184,7 +206,7 @@ async fn run_backend_worker(
                             let snaps = watcher.snapshot_all_items(24).await;
                             let _ = ui_tx_tray.send(UiEvent::TrayItemsUpdated(snaps));
                         }
-                    });
+                    }));
                     Some(conn)
                 }
                 Err(err) => {
@@ -214,20 +236,22 @@ async fn run_backend_worker(
     // 3. PipeWire / PulseAudio Controller & Event-Driven Subscriber
     let audio = AudioController::new(false);
     let (audio_internal_tx, mut audio_internal_rx) = mpsc::unbounded_channel::<AudioSnapshot>();
+    let mut audio_sub_task: Option<tokio::task::JoinHandle<()>> = None;
     if !ephemeral {
-        let (mut audio_rx, _audio_task) = audio.subscribe();
+        let (mut audio_rx, audio_task) = audio.subscribe();
+        audio_sub_task = Some(audio_task);
         let ui_tx_audio = ui_tx.clone();
-        tokio::spawn(async move {
+        bg_tasks.push(tokio::spawn(async move {
             while audio_rx.changed().await.is_ok() {
                 let snap = audio_rx.borrow_and_update().clone();
                 let _ = audio_internal_tx.send(snap.clone());
                 let _ = ui_tx_audio.send(UiEvent::AudioUpdated(snap));
             }
-        });
+        }));
     }
 
     // 4. System D-Bus Clients (`NetworkManager`, `BlueZ`, `PowerProfiles`, `Logind`, `PolkitAgent`)
-    let (nm_client, bluez_client, ppd_client, logind_mgr, polkit_reg) = if !ephemeral {
+    let (nm_client, bluez_client, ppd_client, logind_mgr, mut polkit_reg) = if !ephemeral {
         let nm = NetworkManagerClient::connect_system().await.ok();
         let bz = BluezClient::connect_system().await.ok();
         let ppd = PowerProfilesClient::connect_system().await.ok();
@@ -239,7 +263,7 @@ async fn run_backend_worker(
             {
                 Ok((reg, mut polkit_rx)) => {
                     let ui_tx_pk = ui_tx.clone();
-                    tokio::spawn(async move {
+                    bg_tasks.push(tokio::spawn(async move {
                         while let Some(ev) = polkit_rx.recv().await {
                             match ev {
                                 PolkitAgentEvent::BeginAuthentication(prompt) => {
@@ -250,7 +274,7 @@ async fn run_backend_worker(
                                 }
                             }
                         }
-                    });
+                    }));
                     Some(Arc::new(reg))
                 }
                 Err(err) => {
@@ -267,16 +291,19 @@ async fn run_backend_worker(
         (None, None, None, None, None)
     };
 
+    let active_locker_pid = Arc::new(AtomicU32::new(0));
     if let Some(ref logind) = logind_mgr
-        && let Ok((mut sleep_rx, _sleep_task)) = logind.subscribe_prepare_for_sleep().await
+        && let Ok((mut sleep_rx, sleep_task)) = logind.subscribe_prepare_for_sleep().await
     {
-        tokio::spawn(async move {
+        bg_tasks.push(sleep_task);
+        let locker_slot = Arc::clone(&active_locker_pid);
+        bg_tasks.push(tokio::spawn(async move {
             while let Some(going_to_sleep) = sleep_rx.recv().await {
                 if going_to_sleep {
-                    spawn_session_locker_detached();
+                    spawn_session_locker_detached(&locker_slot);
                 }
             }
-        });
+        }));
     }
 
     // 5. 4-Stage `PerfOrchestrator` + Niri Window-Focus & Occlusion Watcher
@@ -302,10 +329,12 @@ async fn run_backend_worker(
     );
 
     let (niri_live_tx, mut niri_live_rx) = mpsc::unbounded_channel::<(NiriLiveState, bool)>();
+    let (niri_outputs_tx, mut niri_outputs_rx) = mpsc::unbounded_channel::<()>();
     if let Some(ref niri) = niri_client {
-        let (mut niri_state_rx, _niri_ev_rx, _niri_task) = niri.subscribe_events();
+        let (mut niri_state_rx, mut niri_ev_rx, niri_task) = niri.subscribe_events();
+        bg_tasks.push(niri_task);
         let ui_tx_niri = ui_tx.clone();
-        tokio::spawn(async move {
+        bg_tasks.push(tokio::spawn(async move {
             let mut last_focused_id = None;
             while niri_state_rx.changed().await.is_ok() {
                 let live = niri_state_rx.borrow_and_update().clone();
@@ -316,7 +345,22 @@ async fn run_backend_worker(
                 let _ = niri_live_tx.send((live.clone(), focus_changed));
                 let _ = ui_tx_niri.send(UiEvent::NiriUpdated(live));
             }
-        });
+        }));
+        let out_tx = niri_outputs_tx;
+        bg_tasks.push(tokio::spawn(async move {
+            while let Some(ev) = niri_ev_rx.recv().await {
+                if matches!(
+                    ev,
+                    NiriEvent::OutputsChanged
+                        | NiriEvent::ConfigLoaded { failed: false }
+                        | NiriEvent::WorkspacesChanged { .. }
+                ) {
+                    let _ = out_tx.send(());
+                }
+            }
+        }));
+    } else {
+        drop(niri_outputs_tx);
     }
 
     // 6. MPRIS Session Client
@@ -358,11 +402,11 @@ async fn run_backend_worker(
     }
 
     // 7. Native Wayland Clipboard Daemon (`ext-data-control-v1` / `zwlr-data-control-v1`)
-    let clipboard_daemon = if allow_compositor_connect && env::var_os("WAYLAND_DISPLAY").is_some() {
+    let mut clipboard_daemon = if allow_compositor_connect && env::var_os("WAYLAND_DISPLAY").is_some() {
         match ClipboardDaemonHandle::spawn() {
             Ok((handle, mut clip_rx)) => {
                 let ui_tx_clip = ui_tx.clone();
-                tokio::spawn(async move {
+                bg_tasks.push(tokio::spawn(async move {
                     while let Some(ev) = clip_rx.recv().await {
                         if let ClipboardEvent::SelectionCaptured {
                             mime_type, bytes, ..
@@ -372,7 +416,7 @@ async fn run_backend_worker(
                                 .send(UiEvent::WaylandClipboardCaptured { mime_type, bytes });
                         }
                     }
-                });
+                }));
                 Some(handle)
             }
             Err(err) => {
@@ -387,7 +431,7 @@ async fn run_backend_worker(
     // 8. Native Wayland `ext-idle-notify-v1` Idle Watcher
     let (inh_tx, mut inh_rx) = tokio::sync::watch::channel(false);
     let mut logind_inhibit_guard: Option<InhibitGuard> = None;
-    let _idle_watcher = if !ephemeral && env::var_os("WAYLAND_DISPLAY").is_some() {
+    let mut idle_watcher = if !ephemeral && env::var_os("WAYLAND_DISPLAY").is_some() {
         let schedule = IdlePowerSchedule {
             lock_timeout: (user_state.power.lock_minutes > 0)
                 .then(|| Duration::from_secs(u64::from(user_state.power.lock_minutes) * 60)),
@@ -401,24 +445,26 @@ async fn run_backend_worker(
             Ok((handle, mut idle_rx)) => {
                 let niri_idle = niri_client.clone();
                 let logind_idle = logind_mgr.clone();
-                tokio::spawn(async move {
+                let locker_slot = Arc::clone(&active_locker_pid);
+                bg_tasks.push(tokio::spawn(async move {
                     while let Some(ev) = idle_rx.recv().await {
+                        if matches!(ev, IdleEvent::Resumed(IdleStage::DpmsOff)) {
+                            if let Some(ref niri) = niri_idle {
+                                let _ = niri.set_monitors_powered(true).await;
+                            }
+                            continue;
+                        }
                         let currently_inhibited = *inh_rx.borrow_and_update();
                         if currently_inhibited {
                             continue;
                         }
                         match ev {
                             IdleEvent::Idled(IdleStage::Lock) => {
-                                spawn_session_locker_detached();
+                                spawn_session_locker_detached(&locker_slot);
                             }
                             IdleEvent::Idled(IdleStage::DpmsOff) => {
                                 if let Some(ref niri) = niri_idle {
                                     let _ = niri.set_monitors_powered(false).await;
-                                }
-                            }
-                            IdleEvent::Resumed(IdleStage::DpmsOff) => {
-                                if let Some(ref niri) = niri_idle {
-                                    let _ = niri.set_monitors_powered(true).await;
                                 }
                             }
                             IdleEvent::Idled(IdleStage::Suspend) => {
@@ -429,7 +475,7 @@ async fn run_backend_worker(
                             _ => {}
                         }
                     }
-                });
+                }));
                 Some(handle)
             }
             Err(err) => {
@@ -449,7 +495,7 @@ async fn run_backend_worker(
     let mut studio_kill_tx: Option<oneshot::Sender<()>> = None;
 
     // 11. Persistent Night Light gamma LUT worker
-    let night_light_tx = spawn_persistent_night_light_worker();
+    let mut night_light_tx = spawn_persistent_night_light_worker();
     if !ephemeral
         && user_state.night_light.enabled
         && let Some(ref tx) = night_light_tx
@@ -486,8 +532,12 @@ async fn run_backend_worker(
     let mut wp_boot_done = ephemeral;
 
     let mut latest_niri_state = NiriLiveState::default();
+    let mut last_primary_dims =
+        primary_output_dims(primary_output_name(&latest_niri_state, &niri_outputs).as_deref(), &niri_outputs);
     let mut latest_audio_snap = AudioSnapshot::default();
     let mut last_occluded = false;
+    let mut last_perf_mtime: Option<SystemTime> = None;
+    let mut last_wp_mtime: Option<SystemTime> = None;
 
     // 13. Hardware Screen Recorder (`gpu-screen-recorder`) + 1s pulsing status ticker
     let mut screen_recorder = ScreenRecorderController::new();
@@ -498,10 +548,22 @@ async fn run_backend_worker(
     let mut playlist_ticker = tokio::time::interval(Duration::from_secs(30));
     playlist_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut desktop_apps_ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(20),
+        Duration::from_secs(20),
+    );
+    desktop_apps_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_desktop_dir_mtimes = if ephemeral {
+        Vec::new()
+    } else {
+        desktop_dir_mtimes()
+    };
+
     let mut wp_health_ticker = tokio::time::interval(Duration::from_millis(1000));
     wp_health_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut wp_boot_retry_left: u8 = if ephemeral { 0 } else { 2 };
 
+    let mut clean_shutdown_done = false;
     loop {
         tokio::select! {
             Ok(()) = &mut wp_boot_rx, if !wp_boot_done => {
@@ -683,7 +745,7 @@ async fn run_backend_worker(
             }
             _ = playlist_ticker.tick(), if !ephemeral => {
                 let prev_finite = wp_controller.state().playlist.is_finite_playback();
-                sync_wp_controller_prefs_from_disk(&mut wp_controller);
+                sync_wp_controller_prefs_from_disk_if_changed(&mut wp_controller, &mut last_wp_mtime).await;
                 if wp_controller.state().playlist.is_finite_playback() != prev_finite {
                     let primary_out = primary_output_name(&latest_niri_state, &niri_outputs);
                     let primary_dims = primary_output_dims(primary_out.as_deref(), &niri_outputs);
@@ -729,20 +791,57 @@ async fn run_backend_worker(
                     }
                 }
             }
+            _ = desktop_apps_ticker.tick(), if !ephemeral => {
+                let next_mtimes = desktop_dir_mtimes();
+                if next_mtimes != last_desktop_dir_mtimes {
+                    last_desktop_dir_mtimes = next_mtimes;
+                    if let Ok(apps) = tokio::task::spawn_blocking(scan_desktop_apps).await {
+                        let _ = ui_tx.send(UiEvent::DesktopAppsUpdated(apps));
+                    }
+                }
+            }
+            Some(()) = niri_outputs_rx.recv() => {
+                while niri_outputs_rx.try_recv().is_ok() {}
+                if let Some(ref niri) = niri_client
+                    && let Ok(outs) = niri.outputs().await
+                    && !outs.is_empty()
+                {
+                    niri_outputs = outs;
+                    let primary_out = primary_output_name(&latest_niri_state, &niri_outputs);
+                    let next_dims = primary_output_dims(primary_out.as_deref(), &niri_outputs);
+                    if next_dims != last_primary_dims {
+                        last_primary_dims = next_dims;
+                        if !ephemeral && wp_controller.has_external_renderer() {
+                            let _ = wp_controller.apply_display_live(next_dims).await;
+                        }
+                    }
+                    let occluded = compute_output_occlusion(&latest_niri_state, &niri_outputs, None);
+                    last_occluded = occluded;
+                    if !ephemeral {
+                        let _ = wp_controller
+                            .sync_smart_pause(occluded, current_perf_mode, gaming_pause_wallpaper)
+                            .await;
+                    }
+                }
+            }
             Some((live, focus_changed)) = niri_live_rx.recv() => {
                 if niri_outputs.is_empty()
                     && let Some(ref niri) = niri_client
                     && let Ok(outs) = niri.outputs().await
                 {
                     niri_outputs = outs;
+                    let primary_out = primary_output_name(&live, &niri_outputs);
+                    last_primary_dims = primary_output_dims(primary_out.as_deref(), &niri_outputs);
                 }
                 if focus_changed {
                     if !ephemeral {
-                        sync_perf_policy_from_disk(
+                        sync_perf_policy_from_disk_if_changed(
                             &mut perf_orchestrator,
                             &mut gaming_mute_wallpaper,
                             &mut gaming_pause_wallpaper,
-                        );
+                            &mut last_perf_mtime,
+                        )
+                        .await;
                     }
                     if let Some(outcome) = perf_orchestrator
                         .on_focused_window_changed(live.focused_window())
@@ -769,7 +868,7 @@ async fn run_backend_worker(
                 last_occluded = occluded;
                 latest_niri_state = live;
                 if !ephemeral {
-                    sync_wp_controller_prefs_from_disk(&mut wp_controller);
+                    sync_wp_controller_prefs_from_disk_if_changed(&mut wp_controller, &mut last_wp_mtime).await;
                     let _ = wp_controller
                         .sync_smart_pause(occluded, current_perf_mode, gaming_pause_wallpaper)
                         .await;
@@ -778,7 +877,7 @@ async fn run_backend_worker(
             Some(audio_snap) = audio_internal_rx.recv() => {
                 latest_audio_snap = audio_snap;
                 if !ephemeral {
-                    sync_wp_controller_prefs_from_disk(&mut wp_controller);
+                    sync_wp_controller_prefs_from_disk_if_changed(&mut wp_controller, &mut last_wp_mtime).await;
                     let _ = wp_controller
                         .sync_smart_mute(
                             &audio,
@@ -1090,8 +1189,21 @@ async fn run_backend_worker(
                                         tokio::select! {
                                             _ = ch.wait() => {}
                                             _ = kill_rx => {
-                                                let _ = ch.kill().await;
-                                                let _ = ch.wait().await;
+                                                if pid > 0 {
+                                                    // SAFETY: `pid` is our live child process and has not been reaped yet.
+                                                    unsafe {
+                                                        let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                                                    }
+                                                }
+                                                let exited = tokio::time::timeout(
+                                                    Duration::from_millis(800),
+                                                    ch.wait(),
+                                                )
+                                                .await;
+                                                if exited.is_err() {
+                                                    let _ = ch.kill().await;
+                                                    let _ = ch.wait().await;
+                                                }
                                             }
                                         }
                                         let _ = pid_slot.compare_exchange(
@@ -1124,7 +1236,7 @@ async fn run_backend_worker(
                     }
                     BackendCommand::WallpaperCycleNext => {
                         if !ephemeral {
-                            sync_wp_controller_prefs_from_disk(&mut wp_controller);
+                            sync_wp_controller_prefs_from_disk_if_changed(&mut wp_controller, &mut last_wp_mtime).await;
                             let next_opt = {
                                 let lib = wp_library.read().await;
                                 wp_controller
@@ -1179,7 +1291,7 @@ async fn run_backend_worker(
                     }
                     BackendCommand::WallpaperApplyPath(path) => {
                         if !ephemeral {
-                            sync_wp_controller_prefs_from_disk(&mut wp_controller);
+                            sync_wp_controller_prefs_from_disk_if_changed(&mut wp_controller, &mut last_wp_mtime).await;
                             let (item_opt, assets) = {
                                 let lib = wp_library.read().await;
                                 (
@@ -1235,7 +1347,7 @@ async fn run_backend_worker(
                     }
                     BackendCommand::WallpaperReloadDisplay => {
                         if !ephemeral {
-                            sync_wp_controller_prefs_from_disk(&mut wp_controller);
+                            sync_wp_controller_prefs_from_disk_if_changed(&mut wp_controller, &mut last_wp_mtime).await;
                             let sel_key = wp_controller
                                 .state()
                                 .selection
@@ -1256,6 +1368,14 @@ async fn run_backend_worker(
                             let primary_dims =
                                 primary_output_dims(primary_out.as_deref(), &niri_outputs);
                             let _ = wp_controller.apply_display_live(primary_dims).await;
+                            let _ = wp_controller
+                                .sync_smart_mute(
+                                    &audio,
+                                    &latest_audio_snap,
+                                    current_perf_mode,
+                                    gaming_mute_wallpaper,
+                                )
+                                .await;
                         }
                     }
                     BackendCommand::ToggleScreenRecord => {
@@ -1476,14 +1596,18 @@ async fn run_backend_worker(
                         }
                         match kind {
                             PowerActionKind::Lock => {
-                                spawn_session_locker_detached();
+                                spawn_session_locker_detached(&active_locker_pid);
                             }
                             PowerActionKind::Suspend => {
-                                spawn_session_locker_detached();
-                                tokio::time::sleep(Duration::from_millis(120)).await;
-                                if let Some(ref lg) = logind_mgr {
-                                    let _ = lg.suspend().await;
-                                }
+                                let locker_slot = Arc::clone(&active_locker_pid);
+                                let lg_opt = logind_mgr.clone();
+                                tokio::spawn(async move {
+                                    spawn_session_locker_detached(&locker_slot);
+                                    tokio::time::sleep(Duration::from_millis(120)).await;
+                                    if let Some(ref lg) = lg_opt {
+                                        let _ = lg.suspend().await;
+                                    }
+                                });
                             }
                             PowerActionKind::Logout => {
                                 if let Some(ref lg) = logind_mgr {
@@ -1511,7 +1635,7 @@ async fn run_backend_worker(
                         let reg_opt = polkit_reg.clone();
                         tokio::spawn(async move {
                             let cookie_clone = cookie.clone();
-                            match authenticate_polkit_cookie(&username, &cookie, password).await {
+                            match authenticate_polkit_cookie(&username, &cookie, password.into_vec()).await {
                                 Ok(outcome) => {
                                     if outcome.authorized
                                         && let Some(ref reg) = reg_opt
@@ -1547,18 +1671,98 @@ async fn run_backend_worker(
                             });
                         }
                     }
+                    BackendCommand::Shutdown(ack_tx) => {
+                        shutdown_backend_resources(
+                            ephemeral,
+                            &mut studio_kill_tx,
+                            &mut screen_recorder,
+                            &mut wp_controller,
+                            &mut bg_tasks,
+                            &mut audio_sub_task,
+                            &mut idle_watcher,
+                            &mut clipboard_daemon,
+                            &mut night_light_tx,
+                            &mut logind_inhibit_guard,
+                            &mut polkit_reg,
+                            &mut sni_conn,
+                            &mut dbus_notif_conn,
+                        )
+                        .await;
+                        clean_shutdown_done = true;
+                        let _ = ack_tx.send(());
+                        break;
+                    }
                 }
             }
         }
     }
 
+    if !clean_shutdown_done {
+        shutdown_backend_resources(
+            ephemeral,
+            &mut studio_kill_tx,
+            &mut screen_recorder,
+            &mut wp_controller,
+            &mut bg_tasks,
+            &mut audio_sub_task,
+            &mut idle_watcher,
+            &mut clipboard_daemon,
+            &mut night_light_tx,
+            &mut logind_inhibit_guard,
+            &mut polkit_reg,
+            &mut sni_conn,
+            &mut dbus_notif_conn,
+        )
+        .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn shutdown_backend_resources(
+    ephemeral: bool,
+    studio_kill_tx: &mut Option<oneshot::Sender<()>>,
+    screen_recorder: &mut ScreenRecorderController,
+    wp_controller: &mut WallpaperBackendController,
+    bg_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+    audio_sub_task: &mut Option<tokio::task::JoinHandle<()>>,
+    idle_watcher: &mut Option<IdleWatcherHandle>,
+    clipboard_daemon: &mut Option<ClipboardDaemonHandle>,
+    night_light_tx: &mut Option<std::sync::mpsc::Sender<(bool, u32)>>,
+    logind_inhibit_guard: &mut Option<InhibitGuard>,
+    polkit_reg: &mut Option<Arc<PolkitAgentRegistration>>,
+    sni_conn: &mut Option<zbus::Connection>,
+    dbus_notif_conn: &mut Option<zbus::Connection>,
+) {
     if let Some(ktx) = studio_kill_tx.take() {
         let _ = ktx.send(());
     }
     if !ephemeral {
-        let _ = screen_recorder.stop().await;
-        wp_controller.stop_external_renderer().await;
+        let _ = tokio::time::timeout(Duration::from_millis(450), screen_recorder.stop()).await;
+        let _ = tokio::time::timeout(
+            Duration::from_millis(450),
+            wp_controller.stop_external_renderer(),
+        )
+        .await;
     }
+    for task in bg_tasks.drain(..) {
+        task.abort();
+    }
+    if let Some(mut audio_task) = audio_sub_task.take() {
+        // Dropping the audio relay receiver triggers `pactl subscribe` kill+reap inside `audio_task`.
+        if tokio::time::timeout(Duration::from_millis(250), &mut audio_task)
+            .await
+            .is_err()
+        {
+            audio_task.abort();
+        }
+    }
+    drop(idle_watcher.take());
+    drop(clipboard_daemon.take());
+    drop(night_light_tx.take());
+    drop(logind_inhibit_guard.take());
+    drop(polkit_reg.take());
+    drop(sni_conn.take());
+    drop(dbus_notif_conn.take());
 }
 
 trait PipeOk: Sized {
@@ -1615,12 +1819,33 @@ fn persist_performance_json<T: serde::Serialize>(perf: &T) {
     }
 }
 
-fn sync_perf_policy_from_disk(
+async fn file_mtime_if_changed(path: &Path, last_mtime: &mut Option<SystemTime>) -> bool {
+    let Ok(meta) = tokio::fs::metadata(path).await else {
+        return false;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return true;
+    };
+    if *last_mtime == Some(mtime) {
+        return false;
+    }
+    *last_mtime = Some(mtime);
+    true
+}
+
+async fn sync_perf_policy_from_disk_if_changed(
     orch: &mut PerfOrchestrator,
     gaming_mute_wallpaper: &mut bool,
     gaming_pause_wallpaper: &mut bool,
+    last_mtime: &mut Option<SystemTime>,
 ) {
-    let perf = load_user_desktop_state().performance;
+    let perf_path = state_root_dir().join("performance.json");
+    if !file_mtime_if_changed(&perf_path, last_mtime).await {
+        return;
+    }
+    let perf = tokio::task::spawn_blocking(|| load_user_desktop_state().performance)
+        .await
+        .unwrap_or_default();
     orch.set_auto_enabled(perf.auto_dynamic);
     orch.policy.work_mode = perf.resolved_work_mode();
     orch.policy.gaming_vrr = perf.gaming_vrr;
@@ -1632,29 +1857,39 @@ fn sync_perf_policy_from_disk(
     *gaming_pause_wallpaper = perf.gaming_pause_wallpaper;
 }
 
-fn sync_wp_controller_prefs_from_disk(ctrl: &mut WallpaperBackendController) {
+async fn sync_wp_controller_prefs_from_disk_if_changed(
+    ctrl: &mut WallpaperBackendController,
+    last_mtime: &mut Option<SystemTime>,
+) {
     let disk_path = WallpaperStateFile::default_path();
-    if let Ok(fresh) = WallpaperStateFile::load_from(&disk_path) {
-        let st = ctrl.state_mut();
-        st.roots = fresh.roots;
-        st.display = fresh.display;
-        st.engine = fresh.engine;
-        st.audio = fresh.audio;
-        st.playlist = fresh.playlist;
-        st.favorites = fresh.favorites;
-        st.rating_filter = fresh.rating_filter;
-        if let Some(wp_props) = fresh.extra.get("wallpaper_properties") {
-            st.extra
-                .insert("wallpaper_properties".to_string(), wp_props.clone());
-        } else {
-            st.extra.remove("wallpaper_properties");
-        }
-        if let Some(scene_props) = fresh.extra.get("scene_properties") {
-            st.extra
-                .insert("scene_properties".to_string(), scene_props.clone());
-        } else {
-            st.extra.remove("scene_properties");
-        }
+    if !file_mtime_if_changed(&disk_path, last_mtime).await {
+        return;
+    }
+    let Ok(fresh) = tokio::task::spawn_blocking(move || WallpaperStateFile::load_from(&disk_path))
+        .await
+        .unwrap_or_else(|_| Err(selandia_sys::WallpaperError::Io(std::io::Error::other("join error"))))
+    else {
+        return;
+    };
+    let st = ctrl.state_mut();
+    st.roots = fresh.roots;
+    st.display = fresh.display;
+    st.engine = fresh.engine;
+    st.audio = fresh.audio;
+    st.playlist = fresh.playlist;
+    st.favorites = fresh.favorites;
+    st.rating_filter = fresh.rating_filter;
+    if let Some(wp_props) = fresh.extra.get("wallpaper_properties") {
+        st.extra
+            .insert("wallpaper_properties".to_string(), wp_props.clone());
+    } else {
+        st.extra.remove("wallpaper_properties");
+    }
+    if let Some(scene_props) = fresh.extra.get("scene_properties") {
+        st.extra
+            .insert("scene_properties".to_string(), scene_props.clone());
+    } else {
+        st.extra.remove("scene_properties");
     }
 }
 
@@ -1827,8 +2062,15 @@ fn resolve_sibling_or_path_binary(name: &str) -> Option<PathBuf> {
         .find(|p| Path::is_file(p))
 }
 
-fn spawn_session_locker_detached() {
+fn spawn_session_locker_detached(active_locker_pid: &Arc<AtomicU32>) {
+    if active_locker_pid
+        .compare_exchange(0, u32::MAX, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
     let Some(bin) = resolve_sibling_or_path_binary("selandia-lock") else {
+        active_locker_pid.store(0, Ordering::SeqCst);
         tracing::warn!("selandia-lock binary not found in sibling dir or $PATH");
         return;
     };
@@ -1839,10 +2081,19 @@ fn spawn_session_locker_detached() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Ok(mut child) = cmd.spawn() {
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let pid = child.id().max(1);
+            active_locker_pid.store(pid, Ordering::SeqCst);
+            let slot = Arc::clone(active_locker_pid);
+            std::thread::spawn(move || {
+                let _ = child.wait();
+                slot.store(0, Ordering::SeqCst);
+            });
+        }
+        Err(_) => {
+            active_locker_pid.store(0, Ordering::SeqCst);
+        }
     }
 }
 
@@ -1857,4 +2108,127 @@ fn spawn_studio_child(tab: Option<StudioTab>) -> Option<Child> {
         .stderr(Stdio::null())
         .kill_on_drop(true);
     cmd.spawn().ok()
+}
+
+fn desktop_dir_mtimes() -> Vec<(PathBuf, Option<SystemTime>)> {
+    let mut dirs = Vec::new();
+    if let Some(data_home) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(data_home);
+        dirs.push(base.join("applications"));
+        dirs.push(base.join("flatpak/exports/share/applications"));
+    } else if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(home).join(".local/share");
+        dirs.push(base.join("applications"));
+        dirs.push(base.join("flatpak/exports/share/applications"));
+    }
+    dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+    if let Some(data_dirs) = env::var_os("XDG_DATA_DIRS").filter(|v| !v.is_empty()) {
+        for raw in env::split_paths(&data_dirs) {
+            let candidate = raw.join("applications");
+            if !dirs.contains(&candidate) {
+                dirs.push(candidate);
+            }
+        }
+    } else {
+        for fallback in [
+            "/usr/local/share/applications",
+            "/usr/share/applications",
+        ] {
+            let p = PathBuf::from(fallback);
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs.into_iter()
+        .map(|dir| {
+            let mtime = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+            (dir, mtime)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use selandia_sys::{NiriLogicalOutput, NiriOutputMode};
+
+    use super::*;
+
+    #[test]
+    fn primary_output_dims_handles_rotation_logical_fallback_and_missing_output() {
+        let mut outputs = HashMap::new();
+        assert_eq!(primary_output_dims(Some("DP-6"), &outputs), None);
+
+        outputs.insert(
+            "DP-6".to_string(),
+            NiriOutput {
+                name: "DP-6".to_string(),
+                make: String::new(),
+                model: String::new(),
+                serial: None,
+                physical_size: None,
+                modes: vec![NiriOutputMode {
+                    width: 3840,
+                    height: 2160,
+                    refresh_rate: 160_000,
+                    is_preferred: true,
+                }],
+                current_mode: Some(0),
+                is_custom_mode: false,
+                vrr_supported: true,
+                vrr_enabled: true,
+                logical: Some(NiriLogicalOutput {
+                    x: 0,
+                    y: 0,
+                    width: 3072,
+                    height: 1728,
+                    scale: 1.25,
+                    transform: "Normal".to_string(),
+                }),
+            },
+        );
+        assert_eq!(primary_output_dims(Some("DP-6"), &outputs), Some((3840, 2160)));
+
+        // Rotated 90° flips mode dimensions cleanly.
+        outputs.get_mut("DP-6").unwrap().logical.as_mut().unwrap().transform = "90".to_string();
+        assert_eq!(primary_output_dims(Some("DP-6"), &outputs), Some((2160, 3840)));
+
+        // When `current_mode` is missing, falls back to logical dimensions.
+        let dp = outputs.get_mut("DP-6").unwrap();
+        dp.current_mode = None;
+        assert_eq!(primary_output_dims(Some("DP-6"), &outputs), Some((3072, 1728)));
+    }
+
+    #[test]
+    fn ephemeral_backend_shutdown_unwinds_and_acknowledges_cleanly() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let (_notif_tx, notif_rx) = mpsc::unbounded_channel();
+            let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+            let brightness = BrightnessController::unavailable();
+            let worker = tokio::spawn(run_backend_worker(
+                true,
+                UserDesktopState::default(),
+                brightness,
+                cmd_rx,
+                notif_rx,
+                ui_tx,
+            ));
+
+            let (ack_tx, ack_rx) = oneshot::channel();
+            cmd_tx.send(BackendCommand::Shutdown(ack_tx)).unwrap();
+            tokio::time::timeout(Duration::from_millis(800), ack_rx)
+                .await
+                .expect("shutdown ack within 800ms")
+                .expect("shutdown ack channel");
+            tokio::time::timeout(Duration::from_millis(800), worker)
+                .await
+                .expect("worker task exit within 800ms")
+                .expect("worker join");
+        });
+    }
 }

@@ -5,7 +5,9 @@
 `~/.config/niri` 以符号链接指向本仓库的 `niri/` 目录。Niri 26.04 会在 KDL 文件保存后自动热加载合成器配置，但为防止语法错误影响运行会话，任何手动编辑后均应运行：
 
 ```bash
-./check.sh --config   # <1s 完成 config.kdl + preview.kdl 校验与全部脚本 shellcheck 检查
+./check.sh --config   # <2s 完成 config.kdl + preview.kdl 校验、include 与 147 键位去重、shellcheck、systemd-analyze 及无损脚本自检矩阵
+./check.sh --tests    # clippy -D warnings + 全工作区测试 + selandia-lock / selandia-shell / selandia-studio --self-test
+./control.sh status   # 检查 ~/.local/bin 软链接与 crate 源码过期状态、systemd 单元模板漂移、实时内存/子进程与可选工具
 ```
 
 ### 热重载、停靠边、语言与守护进程管理
@@ -45,7 +47,7 @@
 
 `selandia-studio` 的第 10 域 **配置与系统诊断 (`ConfigsAudit`)** 内置 `ConfigFilesManager` 与 `run_seven_layer_health_audit`：
 - 修改任意模块化 `niri/conf/*.kdl` 或桌面配置前均展示统一 Diff 预览，并对 Niri 配置强制通过 `niri validate -c` 门禁校验，保存时自动写入时间戳备份至 `${XDG_STATE_HOME:-~/.local/state}/selandia-niri/config-backups/`，支持一键撤销最近一次变更。
-- 支持一键执行 7 层桌面健康体检（合成器与显示输出、显卡与驱动、音频与多媒体、D-Bus 会话与 XDG 桌面门户、网络与安全、存储与内核参数、Niri 配置完整性）及事务级恢复默认设置。
+- 支持一键执行 7 层桌面健康体检（合成器与显示输出、Intel Arc B580 `xe` `temp1..=20` 显卡与驱动、音频与多媒体、D-Bus 会话与 XDG 桌面门户、网络与安全、存储与内核参数、Niri 配置完整性）及事务级恢复默认设置。
 
 ---
 
@@ -54,7 +56,7 @@
 开发调试或执行压测时，**严禁直接对正式宿主会话注入虚拟键鼠或高频洪水通知**。请始终使用 `niri/preview.kdl`（该配置刻意不加载 `conf/01-startup.kdl`，不会污染宿主 `systemd --user` 或正式 D-Bus 环境）：
 
 ```bash
-# 1. 启动独立嵌套 Niri 预览窗口（内部 Mod 键自动映射为 Alt，按 Mod+Alt+Escape 退出）
+# 1. 启动独立嵌套 Niri 预览窗口（内部 Mod 键自动映射为 Alt，按 Ctrl+Alt+Escape 退出）
 niri --config niri/preview.kdl
 
 # 2. 在嵌套 Niri 的 WAYLAND_DISPLAY、私有 D-Bus 与临时 Socket (--ephemeral 不写宿主 ~/.config) 下运行完整 5 阶段压测
@@ -79,7 +81,7 @@ dbus-run-session -- bash -c '
      ```bash
      selandia-lock --self-test --locale zh_CN
      selandia-lock --self-test --locale en_US
-     selandia-lock --render-preview /tmp/lock-preview.png
+     selandia-lock --render-preview /tmp/lock-preview.png --corner-profile crisp
      ```
 2. **屏幕休眠后主动亮屏**：
    - 按 **`Super+Ctrl+F12`** 可在锁屏或未锁屏状态下直接触发 Niri 26.04 原生 `power-on-monitors` 重新点亮 DPMS 输出。

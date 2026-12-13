@@ -10,8 +10,11 @@ binds {
     Mod+Alt+Shift+Down hotkey-overlay-title=null { move-window-to-monitor-down; }
     Mod+Page_Up hotkey-overlay-title=null { focus-workspace-up; }
     Mod+Shift+Page_Up hotkey-overlay-title=null { move-window-to-workspace-up; }
+    Mod+Ctrl+Shift+Page_Up hotkey-overlay-title="将整列移至上一工作区" repeat=false { move-column-to-workspace-up; }
     Mod+Page_Down hotkey-overlay-title=null { focus-workspace-down; }
     Mod+Shift+Page_Down hotkey-overlay-title=null { move-window-to-workspace-down; }
+    Mod+Ctrl+Shift+Page_Down hotkey-overlay-title="将整列移至下一工作区" repeat=false { move-column-to-workspace-down; }
+    Mod+grave hotkey-overlay-title="切换至上一工作区" repeat=false { focus-workspace-previous; }
     Mod+Ctrl+Up hotkey-overlay-title=null { focus-workspace-up; }
     Mod+Ctrl+Down hotkey-overlay-title=null { focus-workspace-down; }
     Mod+WheelScrollUp cooldown-ms=180 hotkey-overlay-title=null { focus-workspace-up; }
@@ -22,37 +25,39 @@ binds {
     Mod+Ctrl+WheelScrollDown cooldown-ms=150 hotkey-overlay-title=null { move-column-right; }
     Mod+WheelScrollLeft cooldown-ms=150 hotkey-overlay-title=null { focus-column-left; }
     Mod+WheelScrollRight cooldown-ms=150 hotkey-overlay-title=null { focus-column-right; }
+    Mod+Ctrl+WheelScrollLeft cooldown-ms=150 hotkey-overlay-title=null { move-column-left; }
+    Mod+Ctrl+WheelScrollRight cooldown-ms=150 hotkey-overlay-title=null { move-column-right; }
     Mod+MouseBack repeat=false hotkey-overlay-title=null { focus-column-left; }
     Mod+MouseForward repeat=false hotkey-overlay-title=null { focus-column-right; }
     Mod+MouseMiddle repeat=false hotkey-overlay-title=null { toggle-overview; }
-    Mod+1 hotkey-overlay-title=null { focus-workspace 1; }
-    Mod+Alt+1 hotkey-overlay-title=null { move-window-to-workspace focus=false 1; }
-    Mod+Shift+1 hotkey-overlay-title=null { move-window-to-workspace 1; }
-    Mod+2 hotkey-overlay-title=null { focus-workspace 2; }
-    Mod+Alt+2 hotkey-overlay-title=null { move-window-to-workspace focus=false 2; }
-    Mod+Shift+2 hotkey-overlay-title=null { move-window-to-workspace 2; }
-    Mod+3 hotkey-overlay-title=null { focus-workspace 3; }
-    Mod+Alt+3 hotkey-overlay-title=null { move-window-to-workspace focus=false 3; }
-    Mod+Shift+3 hotkey-overlay-title=null { move-window-to-workspace 3; }
-    Mod+4 hotkey-overlay-title=null { focus-workspace 4; }
-    Mod+Alt+4 hotkey-overlay-title=null { move-window-to-workspace focus=false 4; }
-    Mod+Shift+4 hotkey-overlay-title=null { move-window-to-workspace 4; }
-    Mod+5 hotkey-overlay-title=null { focus-workspace 5; }
-    Mod+Alt+5 hotkey-overlay-title=null { move-window-to-workspace focus=false 5; }
-    Mod+Shift+5 hotkey-overlay-title=null { move-window-to-workspace 5; }
-    Mod+6 hotkey-overlay-title=null { focus-workspace 6; }
-    Mod+Alt+6 hotkey-overlay-title=null { move-window-to-workspace focus=false 6; }
-    Mod+Shift+6 hotkey-overlay-title=null { move-window-to-workspace 6; }
-    Mod+7 hotkey-overlay-title=null { focus-workspace 7; }
-    Mod+Alt+7 hotkey-overlay-title=null { move-window-to-workspace focus=false 7; }
-    Mod+Shift+7 hotkey-overlay-title=null { move-window-to-workspace 7; }
-    Mod+8 hotkey-overlay-title=null { focus-workspace 8; }
-    Mod+Alt+8 hotkey-overlay-title=null { move-window-to-workspace focus=false 8; }
-    Mod+Shift+8 hotkey-overlay-title=null { move-window-to-workspace 8; }
-    Mod+9 hotkey-overlay-title=null { focus-workspace 9; }
-    Mod+Alt+9 hotkey-overlay-title=null { move-window-to-workspace focus=false 9; }
-    Mod+Shift+9 hotkey-overlay-title=null { move-window-to-workspace 9; }
-    Mod+0 hotkey-overlay-title=null { focus-workspace 10; }
-    Mod+Alt+0 hotkey-overlay-title=null { move-window-to-workspace focus=false 10; }
-    Mod+Shift+0 hotkey-overlay-title=null { move-window-to-workspace 10; }
+    Mod+1 repeat=false hotkey-overlay-title=null { focus-workspace 1; }
+    Mod+Alt+1 repeat=false hotkey-overlay-title=null { move-window-to-workspace focus=false 1; }
+    Mod+Shift+1 repeat=false hotkey-overlay-title=null { move-window-to-workspace 1; }
+    Mod+2 repeat=false hotkey-overlay-title=null { focus-workspace 2; }
+    Mod+Alt+2 repeat=false hotkey-overlay-title=null { move-window-to-workspace focus=false 2; }
+    Mod+Shift+2 repeat=false hotkey-overlay-title=null { move-window-to-workspace 2; }
+    Mod+3 repeat=false hotkey-overlay-title=null { focus-workspace 3; }
+    Mod+Alt+3 repeat=false hotkey-overlay-title=null { move-window-to-workspace focus=false 3; }
+    Mod+Shift+3 repeat=false hotkey-overlay-title=null { move-window-to-workspace 3; }
+    Mod+4 repeat=false hotkey-overlay-title=null { focus-workspace 4; }
+    Mod+Alt+4 repeat=false hotkey-overlay-title=null { move-window-to-workspace focus=false 4; }
+    Mod+Shift+4 repeat=false hotkey-overlay-title=null { move-window-to-workspace 4; }
+    Mod+5 repeat=false hotkey-overlay-title=null { focus-workspace 5; }
+    Mod+Alt+5 repeat=false hotkey-overlay-title=null { move-window-to-workspace focus=false 5; }
+    Mod+Shift+5 repeat=false hotkey-overlay-title=null { move-window-to-workspace 5; }
+    Mod+6 repeat=false hotkey-overlay-title=null { focus-workspace 6; }
+    Mod+Alt+6 repeat=false hotkey-overlay-title=null { move-window-to-workspace focus=false 6; }
+    Mod+Shift+6 repeat=false hotkey-overlay-title=null { move-window-to-workspace 6; }
+    Mod+7 repeat=false hotkey-overlay-title=null { focus-workspace 7; }
+    Mod+Alt+7 repeat=false hotkey-overlay-title=null { move-window-to-workspace focus=false 7; }
+    Mod+Shift+7 repeat=false hotkey-overlay-title=null { move-window-to-workspace 7; }
+    Mod+8 repeat=false hotkey-overlay-title=null { focus-workspace 8; }
+    Mod+Alt+8 repeat=false hotkey-overlay-title=null { move-window-to-workspace focus=false 8; }
+    Mod+Shift+8 repeat=false hotkey-overlay-title=null { move-window-to-workspace 8; }
+    Mod+9 repeat=false hotkey-overlay-title=null { focus-workspace 9; }
+    Mod+Alt+9 repeat=false hotkey-overlay-title=null { move-window-to-workspace focus=false 9; }
+    Mod+Shift+9 repeat=false hotkey-overlay-title=null { move-window-to-workspace 9; }
+    Mod+0 repeat=false hotkey-overlay-title=null { focus-workspace 10; }
+    Mod+Alt+0 repeat=false hotkey-overlay-title=null { move-window-to-workspace focus=false 10; }
+    Mod+Shift+0 repeat=false hotkey-overlay-title=null { move-window-to-workspace 10; }
 }

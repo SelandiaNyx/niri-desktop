@@ -170,8 +170,11 @@ impl LatencyTracker {
 }
 
 fn percentile_nearest_rank(sorted: &[u64], pct: usize) -> u64 {
-    debug_assert!(!sorted.is_empty());
-    let rank = (sorted.len() * pct).div_ceil(100);
+    if sorted.is_empty() {
+        return 0;
+    }
+    let pct_clamped = pct.clamp(1, 100);
+    let rank = ((sorted.len() as u128 * pct_clamped as u128).div_ceil(100)) as usize;
     let idx = rank.saturating_sub(1).min(sorted.len() - 1);
     sorted[idx]
 }
@@ -2642,16 +2645,32 @@ async fn close_all_interactive_surfaces(
     Ok(())
 }
 
-fn write_report_atomic(path: &Path, report: &MonkeySuiteReport) -> Result<(), MonkeyHarnessError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|source| MonkeyHarnessError::ReportIo {
+pub(crate) fn write_report_atomic(
+    path: &Path,
+    report: &MonkeySuiteReport,
+) -> Result<(), MonkeyHarnessError> {
+    let Some(file_name) = path.file_name().filter(|n| !n.is_empty()) else {
+        return Err(MonkeyHarnessError::ReportIo {
             path: path.to_path_buf(),
-            source,
-        })?;
-    }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "report path must end with a valid file name",
+            ),
+        });
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|source| MonkeyHarnessError::ReportIo {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let tmp = parent.join(format!(
+        ".{}.tmp.{}",
+        file_name.to_string_lossy(),
+        std::process::id()
+    ));
     let bytes = serde_json::to_vec_pretty(report).map_err(|e| MonkeyHarnessError::ReportIo {
         path: path.to_path_buf(),
         source: std::io::Error::other(e),

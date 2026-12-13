@@ -2,14 +2,14 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use selandia_design::ColorMode;
+use selandia_design::{ColorMode, CornerProfile};
 use selandia_ipc::UiLocale;
 use selandia_lock::{
     AuthVisualState, BackdropCache, ClockSnapshot, KeyPressAction, LockFrameParams,
     SecretPasswordBuffer, XkbKeyboardState, current_unix_username, harden_locker_process,
-    is_process_dumpable, load_visual_config_with_locale, pam_ready_banner, render_into_shm_buffer,
-    render_offscreen_preview_png, resolve_pam_service, run_wayland_session_locker_with_locale,
-    session_lock_protocol_name,
+    is_process_dumpable, load_visual_config_with_overrides, pam_ready_banner,
+    render_into_shm_buffer, render_offscreen_preview_png, resolve_pam_service,
+    run_wayland_session_locker_with_locale, session_lock_protocol_name,
 };
 
 #[derive(Debug, Default)]
@@ -22,6 +22,7 @@ struct CliOptions {
     height: Option<i32>,
     scale: Option<f64>,
     preset: Option<String>,
+    corner_profile: Option<CornerProfile>,
     mode: Option<ColorMode>,
     locale: Option<UiLocale>,
     wallpaper: Option<PathBuf>,
@@ -29,9 +30,28 @@ struct CliOptions {
     caps_lock: bool,
 }
 
+fn take_opt_value<I: Iterator<Item = String>>(
+    args: &mut I,
+    flag: &str,
+    expected: &str,
+) -> Result<String, String> {
+    match args.next() {
+        Some(v) if !v.is_empty() && !v.starts_with('-') => Ok(v),
+        _ => Err(format!("{flag} requires {expected}")),
+    }
+}
+
 fn parse_args() -> Result<CliOptions, String> {
+    parse_args_from(env::args().skip(1))
+}
+
+fn parse_args_from<I, S>(args: I) -> Result<CliOptions, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
     let mut opts = CliOptions::default();
-    let mut args = env::args().skip(1);
+    let mut args = args.into_iter().map(Into::into);
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -42,64 +62,73 @@ fn parse_args() -> Result<CliOptions, String> {
             "--dark" => opts.mode = Some(ColorMode::Dark),
             "--light" => opts.mode = Some(ColorMode::Light),
             "--render-preview" => {
-                let path = args
-                    .next()
-                    .ok_or_else(|| "--render-preview requires <output.png>".to_string())?;
+                let path = take_opt_value(&mut args, "--render-preview", "<output.png>")?;
                 opts.render_preview = Some(PathBuf::from(path));
             }
             "--width" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "--width requires an integer pixel width".to_string())?;
-                opts.width = Some(
-                    raw.parse::<i32>()
-                        .map_err(|_| format!("invalid --width '{raw}'"))?,
-                );
+                let raw = take_opt_value(&mut args, "--width", "an integer pixel width")?;
+                let w = raw
+                    .parse::<i32>()
+                    .map_err(|_| format!("invalid --width '{raw}'"))?;
+                if !(1..=16384).contains(&w) {
+                    return Err(format!("invalid --width '{raw}' (expected 1..=16384)"));
+                }
+                opts.width = Some(w);
             }
             "--height" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "--height requires an integer pixel height".to_string())?;
-                opts.height = Some(
-                    raw.parse::<i32>()
-                        .map_err(|_| format!("invalid --height '{raw}'"))?,
-                );
+                let raw = take_opt_value(&mut args, "--height", "an integer pixel height")?;
+                let h = raw
+                    .parse::<i32>()
+                    .map_err(|_| format!("invalid --height '{raw}'"))?;
+                if !(1..=16384).contains(&h) {
+                    return Err(format!("invalid --height '{raw}' (expected 1..=16384)"));
+                }
+                opts.height = Some(h);
             }
             "--scale" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "--scale requires a float scale factor".to_string())?;
-                opts.scale = Some(
-                    raw.parse::<f64>()
-                        .map_err(|_| format!("invalid --scale '{raw}'"))?,
-                );
+                let raw = take_opt_value(&mut args, "--scale", "a float scale factor")?;
+                let s = raw
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --scale '{raw}'"))?;
+                if !s.is_finite() || !(0.25..=8.0).contains(&s) {
+                    return Err(format!("invalid --scale '{raw}' (expected 0.25..=8.0)"));
+                }
+                opts.scale = Some(s);
             }
             "--preset" => {
-                opts.preset = Some(
-                    args.next()
-                        .ok_or_else(|| "--preset requires a preset id".to_string())?,
-                );
+                opts.preset = Some(take_opt_value(&mut args, "--preset", "a preset id")?);
+            }
+            "--corner-profile" => {
+                let raw =
+                    take_opt_value(&mut args, "--corner-profile", "<soft|crisp|chamfer>")?;
+                opts.corner_profile = Some(CornerProfile::from_slug(&raw).ok_or_else(|| {
+                    format!("invalid --corner-profile '{raw}' (expected soft, crisp, or chamfer)")
+                })?);
             }
             "--locale" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "--locale requires <zh_CN|en_US>".to_string())?;
+                let raw = take_opt_value(&mut args, "--locale", "<zh_CN|en_US>")?;
                 opts.locale = Some(
                     UiLocale::try_from_code(&raw)
                         .ok_or_else(|| format!("invalid --locale '{raw}' (expected zh_CN or en_US)"))?,
                 );
             }
             "--wallpaper" => {
-                opts.wallpaper = Some(PathBuf::from(
-                    args.next()
-                        .ok_or_else(|| "--wallpaper requires an image path".to_string())?,
-                ));
+                opts.wallpaper = Some(PathBuf::from(take_opt_value(
+                    &mut args,
+                    "--wallpaper",
+                    "an image path",
+                )?));
             }
             "--state" => {
-                opts.demo_state = Some(
-                    args.next()
-                        .ok_or_else(|| "--state requires <idle|typing|verifying|error>".to_string())?,
-                );
+                let raw =
+                    take_opt_value(&mut args, "--state", "<idle|typing|verifying|error>")?;
+                let norm = raw.trim().to_ascii_lowercase();
+                if !matches!(norm.as_str(), "idle" | "typing" | "verifying" | "error") {
+                    return Err(format!(
+                        "invalid --state '{raw}' (expected idle, typing, verifying, or error)"
+                    ));
+                }
+                opts.demo_state = Some(norm);
             }
             unknown => return Err(format!("unrecognized option '{unknown}' (try --help)")),
         }
@@ -123,6 +152,7 @@ OPTIONS:
     --height <PX>             Preview physical pixel height (default: 2160)
     --scale <FACTOR>          Preview fractional scale factor (default: 1.25)
     --preset <ID>             Override design preset (e.g. miku_blueprint, nyx_architectural)
+    --corner-profile <KIND>   Override corner profile (soft | crisp | chamfer)
     --locale <zh_CN|en_US>    Override UI language (default: read language.json / appearance.json)
     --dark / --light          Override luminance polarity
     --wallpaper <PATH>        Override wallpaper image file for preview
@@ -165,11 +195,12 @@ fn run_self_test(opts: &CliOptions) -> Result<(), String> {
         return Err("SecretPasswordBuffer clear failed".to_string());
     }
 
-    let visual = load_visual_config_with_locale(
+    let visual = load_visual_config_with_overrides(
         opts.preset.as_deref(),
         opts.mode,
         opts.wallpaper.as_deref(),
         opts.locale,
+        opts.corner_profile,
     );
     let backdrop = BackdropCache::build(
         960,
@@ -188,6 +219,7 @@ fn run_self_test(opts: &CliOptions) -> Result<(), String> {
         clock: &clock,
         auth_state: AuthVisualState::Typing { char_count: 6 },
         caps_lock_active: true,
+        layout_short_name: None,
         scale_factor: 1.25,
         locale: visual.locale,
     };
@@ -239,11 +271,12 @@ fn main() -> ExitCode {
         };
     }
 
-    let visual = load_visual_config_with_locale(
+    let visual = load_visual_config_with_overrides(
         opts.preset.as_deref(),
         opts.mode,
         opts.wallpaper.as_deref(),
         opts.locale,
+        opts.corner_profile,
     );
     let username = current_unix_username().unwrap_or_else(|| "user".to_string());
 
@@ -279,6 +312,7 @@ fn main() -> ExitCode {
             clock: &clock,
             auth_state,
             caps_lock_active: opts.caps_lock,
+            layout_short_name: None,
             scale_factor: scale,
             locale: visual.locale,
         };
@@ -320,5 +354,67 @@ fn main() -> ExitCode {
             eprintln!("selandia-lock: session lock failed: {err}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parser_rejects_missing_values_flag_swallowing_and_invalid_ranges() {
+        for bad in [
+            vec!["--preset"],
+            vec!["--preset", "--dark"],
+            vec!["--corner-profile"],
+            vec!["--corner-profile", "--light"],
+            vec!["--corner-profile", "bogus"],
+            vec!["--render-preview"],
+            vec!["--render-preview", "--self-test"],
+            vec!["--locale", "fr_FR"],
+            vec!["--width", "0"],
+            vec!["--height", "99999"],
+            vec!["--scale", "NaN"],
+            vec!["--scale", "0.0"],
+            vec!["--state", "bogus"],
+            vec!["--bogus-flag"],
+        ] {
+            assert!(
+                parse_args_from(bad.clone()).is_err(),
+                "expected CLI error for {bad:?}"
+            );
+        }
+
+        let valid = parse_args_from([
+            "--render-preview",
+            "/tmp/lock.png",
+            "--preset",
+            "nyx_architectural",
+            "--corner-profile",
+            "chamfer",
+            "--width",
+            "3840",
+            "--height",
+            "2160",
+            "--scale",
+            "1.25",
+            "--locale",
+            "zh_CN",
+            "--state",
+            "verifying",
+            "--caps-lock",
+            "--dark",
+        ])
+        .expect("valid CLI flags");
+        assert_eq!(valid.render_preview, Some(PathBuf::from("/tmp/lock.png")));
+        assert_eq!(valid.preset.as_deref(), Some("nyx_architectural"));
+        assert_eq!(valid.corner_profile, CornerProfile::from_slug("chamfer"));
+        assert_eq!(valid.width, Some(3840));
+        assert_eq!(valid.height, Some(2160));
+        assert_eq!(valid.scale, Some(1.25));
+        assert_eq!(valid.locale, Some(UiLocale::ZhCn));
+        assert_eq!(valid.demo_state.as_deref(), Some("verifying"));
+        assert!(valid.caps_lock);
+        assert_eq!(valid.mode, Some(ColorMode::Dark));
     }
 }

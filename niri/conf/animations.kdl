@@ -1,23 +1,12 @@
-// Selandia Niri · Compositor Blur, Spring Animations & Overview
-// 原生背景模糊；xray 复用壁纸缓存，保持文字清晰并降低 Arc 显卡渲染开销。
-blur {
-    passes 2
-    offset 3.0
-    noise 0.02
-    saturation 1.18
-}
-
+// Selandia Niri · 160Hz Spring Curves & Transition Motion
 animations {
-    workspace-switch { spring damping-ratio=1.0 stiffness=950 epsilon=0.001; }
-    horizontal-view-movement { spring damping-ratio=1.0 stiffness=950 epsilon=0.001; }
-    window-movement { spring damping-ratio=1.0 stiffness=950 epsilon=0.001; }
-    window-resize { spring damping-ratio=1.0 stiffness=950 epsilon=0.001; }
-    overview-open-close { spring damping-ratio=1.0 stiffness=950 epsilon=0.001; }
-    window-open { duration-ms 180; curve "ease-out-expo"; }
-    window-close { duration-ms 140; curve "ease-out-quad"; }
-}
-
-overview {
-    zoom 0.5
-    backdrop-color "#080c0f"
+    workspace-switch { spring damping-ratio=1.0 stiffness=820 epsilon=0.0003; }
+    horizontal-view-movement { spring damping-ratio=1.0 stiffness=950 epsilon=0.0003; }
+    window-movement { spring damping-ratio=1.0 stiffness=950 epsilon=0.0003; }
+    window-resize { spring damping-ratio=1.0 stiffness=1100 epsilon=0.0003; }
+    overview-open-close { spring damping-ratio=1.0 stiffness=900 epsilon=0.0003; }
+    config-notification-open-close { spring damping-ratio=1.0 stiffness=820 epsilon=0.0003; }
+    screenshot-ui-open { duration-ms 150; curve "ease-out-expo"; }
+    window-open { duration-ms 160; curve "ease-out-expo"; }
+    window-close { duration-ms 120; curve "ease-out-cubic"; }
 }

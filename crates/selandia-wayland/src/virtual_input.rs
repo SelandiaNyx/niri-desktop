@@ -481,13 +481,14 @@ impl VirtualKeyboard {
         if mods_depressed != 0 {
             self.keyboard.modifiers(0, 0, 0, 0);
         }
-        self.conn.flush()?;
+        self.event_queue.roundtrip(&mut self.state)?;
         Ok(())
     }
 }
 
 impl Drop for VirtualKeyboard {
     fn drop(&mut self) {
+        let _ = self.event_queue.roundtrip(&mut self.state);
         self.keyboard.destroy();
         let _ = self.conn.flush();
     }

@@ -3,6 +3,8 @@
 window-rule {
     match app-id=r#"^steam_app_"#
     open-fullscreen true
+    geometry-corner-radius 0
+    clip-to-geometry false
     variable-refresh-rate true
 }
 
@@ -23,6 +25,8 @@ window-rule {
 window-rule {
     match app-id=r#"^(steam_app_0|steam_app_default)$"# title="^AzurPromilia$"
     open-fullscreen true
+    geometry-corner-radius 0
+    clip-to-geometry false
     variable-refresh-rate false
 }
 
@@ -44,6 +48,8 @@ window-rule {
 window-rule {
     match app-id=r#"^NTEGame\.exe$"#
     open-fullscreen true
+    geometry-corner-radius 0
+    clip-to-geometry false
     variable-refresh-rate false
 }
 
@@ -51,6 +57,8 @@ window-rule {
 window-rule {
     match app-id=r#"^steam_app_431960$"#
     open-fullscreen false
+    geometry-corner-radius 12
+    clip-to-geometry true
     variable-refresh-rate false
 }
 
@@ -58,6 +66,8 @@ window-rule {
 window-rule {
     match app-id=r#"^(cs2|gamescope)$"#
     open-fullscreen true
+    geometry-corner-radius 0
+    clip-to-geometry false
     variable-refresh-rate false
 }
 
@@ -65,5 +75,23 @@ window-rule {
 window-rule {
     match app-id=r#"^skyrimse\.exe$"# title=r#"^Skyrim Special Edition$"#
     open-fullscreen true
+    geometry-corner-radius 0
+    clip-to-geometry false
     variable-refresh-rate false
+}
+
+// Steam Big Picture 模式自动全屏并关闭圆角裁剪与 VRR（避免 Arc B580 xe EBUSY）
+window-rule {
+    match app-id=r#"^steam$"# title=r#"^(Steam Big Picture Mode|Steam 大屏幕模式)$"#
+    open-fullscreen true
+    geometry-corner-radius 0
+    clip-to-geometry false
+    variable-refresh-rate false
+}
+
+// Waydroid Android 容器窗口保留直角无裁剪，防止底部导航栏或画面边缘被截断
+window-rule {
+    match app-id=r#"^(Waydroid|waydroid\..*)$"#
+    geometry-corner-radius 0
+    clip-to-geometry false
 }

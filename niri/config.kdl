@@ -13,10 +13,9 @@ include optional=true "monitor.kdl"
 // 3. Spatial appearance (layout + spring animations + native layer-shell rules)
 include "conf/appearance.kdl"
 
-// 4. Workspaces, native Studio/app window rules, selandia-design theme, and Arc B580 game VRR rules
+// 4. Workspaces, native Studio/app window rules, and Arc B580 game VRR rules
 include "conf/workspaces.kdl"
 include "conf/windows.kdl"
-include optional=true "theme/theme.kdl"
 include "conf/window-rules-games.kdl"
 
 // 5. Modular keybindings routed via <0.5ms selandia-ctl IPC
@@ -25,6 +24,7 @@ include "conf/binds.kdl"
 // 6. Machine-local GPU render-drm-device guard & personal overrides
 include optional=true "conf/local.kdl"
 
-// 7. Studio-managed desktop & locale overrides (evaluated last)
+// 7. Studio-managed desktop settings, authoritative selandia-design theme, & locale overrides (theme after desktop-settings so focus-ring tokens are not clobbered)
 include optional=true "conf/desktop-settings.kdl"
+include optional=true "theme/theme.kdl"
 include optional=true "conf/language.kdl"

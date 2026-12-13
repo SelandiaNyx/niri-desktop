@@ -1,9 +1,9 @@
 // Selandia Niri · Keybindings — Capture, Media, Performance & System
 binds {
-    // Niri 原生截图与取色（无需 grim / slurp / hyprpicker）
-    Print repeat=false hotkey-overlay-title=null { screenshot-screen write-to-disk=false show-pointer=false; }
-    Ctrl+Print repeat=false hotkey-overlay-title=null { screenshot-screen show-pointer=false; }
-    Alt+Print repeat=false hotkey-overlay-title=null { screenshot-window; }
+    // Niri 原生截图与取色（OCR 识字使用 grim + slurp + tesseract）
+    Print repeat=false hotkey-overlay-title="全屏截图（复制到剪贴板）" { screenshot-screen write-to-disk=false show-pointer=false; }
+    Ctrl+Print repeat=false hotkey-overlay-title="全屏截图并保存" { screenshot-screen show-pointer=false; }
+    Alt+Print repeat=false hotkey-overlay-title="当前窗口截图并保存" { screenshot-window; }
     Mod+Shift+S hotkey-overlay-title="交互截图（选区 / 窗口 / 屏幕）" repeat=false { screenshot; }
     Mod+Shift+C hotkey-overlay-title="原生屏幕取色" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" color-pick"; }
     Mod+Shift+O hotkey-overlay-title="屏幕识字" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" ocr"; }
@@ -17,7 +17,7 @@ binds {
     Mod+Ctrl+P hotkey-overlay-title="切换性能模式" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" perf-cycle"; }
     Mod+Ctrl+Shift+P hotkey-overlay-title="切换自动场景性能调度" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" perf-toggle-auto"; }
     Mod+Ctrl+R hotkey-overlay-title="重载桌面组件" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" reload"; }
-    Mod+J repeat=false hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" bar-toggle"; }
+    Mod+J repeat=false hotkey-overlay-title="显示 / 隐藏状态栏" { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" bar-toggle"; }
     Mod+Ctrl+I hotkey-overlay-title="保持唤醒" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" idle-toggle"; }
     Mod+L hotkey-overlay-title="锁屏" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" lock"; }
     Ctrl+Alt+Delete hotkey-overlay-title="电源菜单" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" power"; }
@@ -28,20 +28,20 @@ binds {
     // 音频、亮度与媒体键
     XF86AudioRaiseVolume allow-when-locked=true hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" volume up"; }
     XF86AudioLowerVolume allow-when-locked=true hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" volume down"; }
-    XF86AudioMute allow-when-locked=true hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" volume mute"; }
-    XF86AudioMicMute allow-when-locked=true hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" volume mic"; }
+    XF86AudioMute allow-when-locked=true repeat=false hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" volume mute"; }
+    XF86AudioMicMute allow-when-locked=true repeat=false hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" volume mic"; }
     XF86MonBrightnessUp allow-when-locked=true hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" brightness up"; }
     XF86MonBrightnessDown allow-when-locked=true hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" brightness down"; }
-    XF86AudioPlay allow-when-locked=true hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" media play-pause"; }
-    XF86AudioPause allow-when-locked=true hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" media play-pause"; }
-    XF86AudioNext allow-when-locked=true hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" media next"; }
-    XF86AudioPrev allow-when-locked=true hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" media previous"; }
-    XF86AudioStop allow-when-locked=true hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" media stop"; }
-    Mod+Shift+N hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" media next"; }
-    Mod+Shift+B hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" media previous"; }
-    Mod+Shift+P hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" media play-pause"; }
+    XF86AudioPlay allow-when-locked=true repeat=false hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" media play-pause"; }
+    XF86AudioPause allow-when-locked=true repeat=false hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" media play-pause"; }
+    XF86AudioNext allow-when-locked=true repeat=false hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" media next"; }
+    XF86AudioPrev allow-when-locked=true repeat=false hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" media previous"; }
+    XF86AudioStop allow-when-locked=true repeat=false hotkey-overlay-title=null { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" media stop"; }
+    Mod+Shift+N allow-when-locked=true repeat=false hotkey-overlay-title="媒体：下一曲" { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" media next"; }
+    Mod+Shift+B allow-when-locked=true repeat=false hotkey-overlay-title="媒体：上一曲" { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" media previous"; }
+    Mod+Shift+P allow-when-locked=true repeat=false hotkey-overlay-title="媒体：播放 / 暂停" { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" media play-pause"; }
 
     // 会话安全快捷键
-    Mod+Escape allow-inhibiting=false hotkey-overlay-title=null { toggle-keyboard-shortcuts-inhibit; }
+    Mod+Escape allow-inhibiting=false repeat=false hotkey-overlay-title="切换快捷键独占抑制" { toggle-keyboard-shortcuts-inhibit; }
     Mod+Shift+Escape hotkey-overlay-title="退出 Niri（确认对话框）" repeat=false { quit; }
 }

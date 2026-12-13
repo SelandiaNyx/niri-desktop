@@ -40,6 +40,10 @@ if "${explicit_packages}" && { "${skip_packages}" || "${is_uninstall}"; }; then
     exit 2
 fi
 
+if "${explicit_packages}"; then
+    printf 'Note: ./control.sh install audits packages.txt automatically before building.\n'
+fi
+
 if ! "${has_action}"; then
     forward_args=("install" "${forward_args[@]}")
 fi

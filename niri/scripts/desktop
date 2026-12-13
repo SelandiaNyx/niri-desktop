@@ -1,18 +1,18 @@
-#!/usr/bin/env bash
-set -euo pipefail
-# Ultra-thin zero-Python exec wrapper (<0.2ms fast path, zero subshells when installed).
+#!/bin/sh
+set -eu
+# Ultra-thin POSIX exec wrapper (<0.2ms fast path, zero bash startup overhead).
 bin_home="${XDG_BIN_HOME:-$HOME/.local/bin}"
-if [[ -n "${SELANDIA_CTL_BIN:-}" && -x "${SELANDIA_CTL_BIN}" ]]; then
-    exec -- "${SELANDIA_CTL_BIN}" "$@"
+if [ -n "${SELANDIA_CTL_BIN:-}" ] && [ -x "${SELANDIA_CTL_BIN}" ]; then
+    exec "${SELANDIA_CTL_BIN}" "$@"
 fi
-if [[ -x "${bin_home}/selandia-ctl" ]]; then
-    exec -- "${bin_home}/selandia-ctl" "$@"
+if [ -x "${bin_home}/selandia-ctl" ]; then
+    exec "${bin_home}/selandia-ctl" "$@"
 fi
-script_path="$(readlink -f -- "${BASH_SOURCE[0]}")"
+script_path="$(readlink -f -- "$0")"
 repo_root="${script_path%/niri/scripts/desktop}"
 for candidate in "${repo_root}/target/release/selandia-ctl" "${repo_root}/target/debug/selandia-ctl"; do
-    if [[ -x "${candidate}" ]]; then
-        exec -- "${candidate}" "$@"
+    if [ -x "${candidate}" ]; then
+        exec "${candidate}" "$@"
     fi
 done
 exec selandia-ctl "$@"

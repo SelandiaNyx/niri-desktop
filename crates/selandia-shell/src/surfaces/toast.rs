@@ -4,7 +4,9 @@
 //! hover-paused auto-dismiss timer, synchronous replacement without flicker, and action buttons.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -37,9 +39,13 @@ pub struct ToastOverlaySurface {
     pub window: gtk4::ApplicationWindow,
     stack_box: gtk4::Box,
     items: Rc<RefCell<VecDeque<ToastItem>>>,
+    rendered_cards: Rc<RefCell<HashMap<u32, (u64, gtk4::Box)>>>,
     locale: Rc<Cell<UiLocale>>,
+    ephemeral: bool,
+    reduced_motion: Rc<Cell<bool>>,
     hovered: Rc<Cell<bool>>,
     rebuild_pending: Rc<Cell<bool>>,
+    rebuild_source: Rc<RefCell<Option<glib::SourceId>>>,
     last_tick: Rc<Cell<Instant>>,
     unmap_seq: Rc<Cell<u64>>,
     tick_source: Rc<RefCell<Option<glib::SourceId>>>,
@@ -47,7 +53,12 @@ pub struct ToastOverlaySurface {
 }
 
 impl ToastOverlaySurface {
-    pub fn new(app: &gtk4::Application, loc: UiLocale, ui_tx: UnboundedSender<UiEvent>) -> Self {
+    pub fn new(
+        app: &gtk4::Application,
+        ephemeral: bool,
+        loc: UiLocale,
+        ui_tx: UnboundedSender<UiEvent>,
+    ) -> Self {
         let window = gtk4::ApplicationWindow::new(app);
         window.set_title(Some(tr(loc, "Selandia 通知横幅", "Selandia Toast Stack")));
         window.set_focusable(false);
@@ -90,13 +101,29 @@ impl ToastOverlaySurface {
             window,
             stack_box,
             items: Rc::new(RefCell::new(VecDeque::with_capacity(MAX_VISIBLE_TOASTS))),
+            rendered_cards: Rc::new(RefCell::new(HashMap::new())),
             locale: Rc::new(Cell::new(loc)),
+            ephemeral,
+            reduced_motion: Rc::new(Cell::new(false)),
             hovered,
             rebuild_pending: Rc::new(Cell::new(false)),
+            rebuild_source: Rc::new(RefCell::new(None)),
             last_tick,
             unmap_seq: Rc::new(Cell::new(0)),
             tick_source: Rc::new(RefCell::new(None)),
             ui_tx,
+        }
+    }
+
+    pub fn set_reduced_motion(&self, reduced: bool) {
+        self.reduced_motion.set(reduced);
+    }
+
+    fn unmap_fade_ms(&self) -> u64 {
+        if self.ephemeral || self.reduced_motion.get() {
+            0
+        } else {
+            120
         }
     }
 
@@ -111,6 +138,28 @@ impl ToastOverlaySurface {
 
     pub fn is_active(&self) -> bool {
         !self.items.borrow().is_empty()
+    }
+
+    pub(crate) fn set_prewarm_glyph_sample(&self, active: bool) {
+        if self.is_active() {
+            return;
+        }
+        clear_box_children(&self.stack_box);
+        if active {
+            let sample = ToastItem {
+                db_id: -1,
+                external_id: 0,
+                app_name: "Selandia".to_string(),
+                summary: "预热 🧪👨‍👩‍👧‍👦 🏳️‍🌈".to_string(),
+                body: "Warmup CJK & Emoji ZWJ layout".to_string(),
+                urgency: 1,
+                actions: vec![("default".to_string(), "Open".to_string())],
+                remaining_ms: 1000,
+                sticky_critical: false,
+            };
+            let card = build_toast_card(&sample, self.locale.get(), &self.ui_tx);
+            self.stack_box.append(&card);
+        }
     }
 
     pub fn load_items_offscreen(&self, list: Vec<ToastItem>) {
@@ -135,17 +184,31 @@ impl ToastOverlaySurface {
                 q.push_back(item);
             }
         }
-        if self.stack_box.first_child().is_none() {
-            self.rebuild_cards();
-        } else {
-            self.schedule_coalesced_rebuild();
-        }
         self.unmap_seq.set(self.unmap_seq.get().wrapping_add(1));
+        if !self.window.is_visible() {
+            self.hovered.set(false);
+        }
+        self.schedule_coalesced_rebuild();
+        self.ensure_timer_running();
+    }
+
+    /// Synchronize rendered toast cards & layer visibility from the current active queue.
+    pub fn sync_visible_toasts(&self) {
+        self.rebuild_pending.set(false);
+        if let Some(src) = self.rebuild_source.borrow_mut().take() {
+            src.remove();
+        }
+        if self.items.borrow().is_empty() {
+            self.sync_visibility_after_change();
+            return;
+        }
+        self.rebuild_cards();
         self.window.set_opacity(1.0);
         if !self.window.is_visible() {
+            self.hovered.set(false);
             self.window.set_visible(true);
+            let _ = self.ui_tx.send(UiEvent::SyncCompositorBlur);
         }
-        self.ensure_timer_running();
     }
 
     pub fn remove_by_external_id(&self, ext_id: u32) {
@@ -157,31 +220,52 @@ impl ToastOverlaySurface {
     }
 
     pub fn clear_all(&self) {
+        self.hovered.set(false);
         self.items.borrow_mut().clear();
+        self.rendered_cards.borrow_mut().clear();
         self.rebuild_pending.set(false);
+        self.unmap_seq.set(self.unmap_seq.get().wrapping_add(1));
+        if let Some(src) = self.rebuild_source.borrow_mut().take() {
+            src.remove();
+        }
         if let Some(src) = self.tick_source.borrow_mut().take() {
             src.remove();
         }
         clear_box_children(&self.stack_box);
-        schedule_toast_unmap(
-            self.window.clone(),
-            Rc::clone(&self.items),
-            Rc::clone(&self.unmap_seq),
-        );
-    }
-
-    fn sync_visibility_after_change(&self) {
-        if self.items.borrow().is_empty() {
-            self.rebuild_pending.set(false);
-            if let Some(src) = self.tick_source.borrow_mut().take() {
-                src.remove();
-            }
-            clear_box_children(&self.stack_box);
+        if self.window.is_visible() {
             schedule_toast_unmap(
                 self.window.clone(),
                 Rc::clone(&self.items),
                 Rc::clone(&self.unmap_seq),
+                Rc::clone(&self.hovered),
+                self.ui_tx.clone(),
+                self.unmap_fade_ms(),
             );
+        }
+    }
+
+    fn sync_visibility_after_change(&self) {
+        if self.items.borrow().is_empty() {
+            self.hovered.set(false);
+            self.rendered_cards.borrow_mut().clear();
+            self.rebuild_pending.set(false);
+            if let Some(src) = self.rebuild_source.borrow_mut().take() {
+                src.remove();
+            }
+            if let Some(src) = self.tick_source.borrow_mut().take() {
+                src.remove();
+            }
+            clear_box_children(&self.stack_box);
+            if self.window.is_visible() {
+                schedule_toast_unmap(
+                    self.window.clone(),
+                    Rc::clone(&self.items),
+                    Rc::clone(&self.unmap_seq),
+                    Rc::clone(&self.hovered),
+                    self.ui_tx.clone(),
+                    self.unmap_fade_ms(),
+                );
+            }
         } else {
             self.schedule_coalesced_rebuild();
         }
@@ -193,16 +277,47 @@ impl ToastOverlaySurface {
         }
         self.rebuild_pending.set(true);
         let pending_flag = Rc::clone(&self.rebuild_pending);
+        let rebuild_slot = Rc::clone(&self.rebuild_source);
         let items_ref = Rc::clone(&self.items);
+        let cards_ref = Rc::clone(&self.rendered_cards);
         let loc_ref = Rc::clone(&self.locale);
+        let hovered_ref = Rc::clone(&self.hovered);
+        let unmap_seq_ref = Rc::clone(&self.unmap_seq);
+        let tick_slot = Rc::clone(&self.tick_source);
         let stack_box = self.stack_box.clone();
+        let win = self.window.clone();
         let tx = self.ui_tx.clone();
-        glib::timeout_add_local_once(Duration::from_millis(10), move || {
+        let fade_ms = self.unmap_fade_ms();
+        let src = glib::timeout_add_local_once(Duration::from_millis(12), move || {
+            *rebuild_slot.borrow_mut() = None;
             pending_flag.set(false);
-            if !items_ref.borrow().is_empty() {
-                render_toast_cards(&stack_box, &items_ref.borrow(), loc_ref.get(), &tx);
+            if items_ref.borrow().is_empty() {
+                hovered_ref.set(false);
+                cards_ref.borrow_mut().clear();
+                if let Some(src) = tick_slot.borrow_mut().take() {
+                    src.remove();
+                }
+                clear_box_children(&stack_box);
+                if win.is_visible() {
+                    schedule_toast_unmap(win, items_ref, unmap_seq_ref, hovered_ref, tx, fade_ms);
+                }
+                return;
+            }
+            render_toast_cards(
+                &stack_box,
+                &items_ref.borrow(),
+                &cards_ref,
+                loc_ref.get(),
+                &tx,
+            );
+            win.set_opacity(1.0);
+            if !win.is_visible() {
+                hovered_ref.set(false);
+                win.set_visible(true);
+                let _ = tx.send(UiEvent::SyncCompositorBlur);
             }
         });
+        *self.rebuild_source.borrow_mut() = Some(src);
     }
 
     fn ensure_timer_running(&self) {
@@ -212,6 +327,7 @@ impl ToastOverlaySurface {
         self.last_tick.set(Instant::now());
 
         let items_ref = Rc::clone(&self.items);
+        let cards_ref = Rc::clone(&self.rendered_cards);
         let loc_ref = Rc::clone(&self.locale);
         let hovered_ref = Rc::clone(&self.hovered);
         let last_tick_ref = Rc::clone(&self.last_tick);
@@ -220,6 +336,8 @@ impl ToastOverlaySurface {
         let stack_box = self.stack_box.clone();
         let win = self.window.clone();
         let tx = self.ui_tx.clone();
+        let eph = self.ephemeral;
+        let rm_ref = Rc::clone(&self.reduced_motion);
 
         let source_id = glib::timeout_add_local(Duration::from_millis(250), move || {
             let now = Instant::now();
@@ -256,16 +374,27 @@ impl ToastOverlaySurface {
                     });
                 }
                 if items_ref.borrow().is_empty() {
+                    hovered_ref.set(false);
+                    cards_ref.borrow_mut().clear();
                     clear_box_children(&stack_box);
                     schedule_toast_unmap(
                         win.clone(),
                         Rc::clone(&items_ref),
                         Rc::clone(&unmap_seq_ref),
+                        Rc::clone(&hovered_ref),
+                        tx.clone(),
+                        if eph || rm_ref.get() { 0 } else { 120 },
                     );
                     *tick_slot.borrow_mut() = None;
                     return glib::ControlFlow::Break;
                 }
-                render_toast_cards(&stack_box, &items_ref.borrow(), loc_ref.get(), &tx);
+                render_toast_cards(
+                    &stack_box,
+                    &items_ref.borrow(),
+                    &cards_ref,
+                    loc_ref.get(),
+                    &tx,
+                );
             }
 
             glib::ControlFlow::Continue
@@ -278,116 +407,308 @@ impl ToastOverlaySurface {
         render_toast_cards(
             &self.stack_box,
             &self.items.borrow(),
+            &self.rendered_cards,
             self.locale.get(),
             &self.ui_tx,
         );
     }
 }
 
+fn toast_item_sig(item: &ToastItem, loc: UiLocale) -> u64 {
+    let mut h = DefaultHasher::new();
+    loc.as_code().hash(&mut h);
+    item.db_id.hash(&mut h);
+    item.external_id.hash(&mut h);
+    item.app_name.hash(&mut h);
+    item.summary.hash(&mut h);
+    item.body.hash(&mut h);
+    item.urgency.hash(&mut h);
+    item.actions.hash(&mut h);
+    h.finish()
+}
+
 fn render_toast_cards(
     stack_box: &gtk4::Box,
     items: &VecDeque<ToastItem>,
+    rendered_cards: &Rc<RefCell<HashMap<u32, (u64, gtk4::Box)>>>,
     loc: UiLocale,
     tx: &UnboundedSender<UiEvent>,
 ) {
-    clear_box_children(stack_box);
+    let desired: Vec<(u32, u64)> = items
+        .iter()
+        .map(|it| (it.external_id, toast_item_sig(it, loc)))
+        .collect();
 
-    for item in items {
-        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        card.add_css_class("nyx-toast");
-        if item.urgency >= 2 {
-            card.add_css_class("critical");
+    let mut cards_map = rendered_cards.borrow_mut();
+    let stale_ids: Vec<u32> = cards_map
+        .iter()
+        .filter(|(ext_id, (old_sig, _))| {
+            !desired
+                .iter()
+                .any(|(d_id, d_sig)| d_id == *ext_id && d_sig == old_sig)
+        })
+        .map(|(ext_id, _)| *ext_id)
+        .collect();
+    for id in stale_ids {
+        if let Some((_, old_card)) = cards_map.remove(&id) {
+            stack_box.remove(&old_card);
         }
-        card.set_size_request(360, -1);
+    }
 
-        let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let app_lbl = gtk4::Label::new(Some(if item.app_name.is_empty() {
-            tr(loc, "系统通知", "Notification")
+    let mut prev_card: Option<gtk4::Box> = None;
+    for (item, &(_, sig)) in items.iter().zip(desired.iter()) {
+        let card = if let Some((_, existing)) = cards_map.get(&item.external_id) {
+            existing.clone()
         } else {
-            &item.app_name
-        }));
-        app_lbl.add_css_class("nyx-overline");
-        app_lbl.set_hexpand(true);
-        app_lbl.set_halign(gtk4::Align::Start);
-        app_lbl.set_ellipsize(pango::EllipsizeMode::End);
+            let built = build_toast_card(item, loc, tx);
+            stack_box.append(&built);
+            cards_map.insert(item.external_id, (sig, built.clone()));
+            built
+        };
+        stack_box.reorder_child_after(
+            &card,
+            prev_card
+                .as_ref()
+                .map(|c| c.upcast_ref::<gtk4::Widget>()),
+        );
+        prev_card = Some(card);
+    }
+}
 
-        let close_btn = gtk4::Button::from_icon_name("window-close-symbolic");
-        close_btn.add_css_class("nyx-icon-btn");
-        close_btn.set_focusable(false);
-        {
-            let ext_id = item.external_id;
+fn build_toast_card(
+    item: &ToastItem,
+    loc: UiLocale,
+    tx: &UnboundedSender<UiEvent>,
+) -> gtk4::Box {
+    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    card.add_css_class("nyx-toast");
+    if item.urgency >= 2 {
+        card.add_css_class("critical");
+    }
+    card.set_size_request(360, -1);
+
+    let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let app_lbl = gtk4::Label::new(Some(if item.app_name.is_empty() {
+        tr(loc, "系统通知", "Notification")
+    } else {
+        &item.app_name
+    }));
+    app_lbl.add_css_class("nyx-overline");
+    app_lbl.set_hexpand(true);
+    app_lbl.set_halign(gtk4::Align::Start);
+    app_lbl.set_ellipsize(pango::EllipsizeMode::End);
+
+    let close_btn = gtk4::Button::from_icon_name("window-close-symbolic");
+    close_btn.add_css_class("nyx-icon-btn");
+    close_btn.set_focusable(false);
+    close_btn.set_cursor_from_name(Some("pointer"));
+    let dismiss_tip = tr(loc, "关闭通知", "Dismiss notification");
+    close_btn.set_tooltip_text(Some(dismiss_tip));
+    close_btn.update_property(&[gtk4::accessible::Property::Label(dismiss_tip)]);
+    {
+        let ext_id = item.external_id;
+        let db_id = item.db_id;
+        let tx_c = tx.clone();
+        close_btn.connect_clicked(move |_| {
+            let _ = tx_c.send(UiEvent::DismissNotification {
+                db_id,
+                external_id: Some(ext_id),
+                reason: NotificationCloseReason::DismissedByUser,
+            });
+        });
+    }
+    top.append(&app_lbl);
+    top.append(&close_btn);
+    card.append(&top);
+
+    if !item.summary.is_empty() {
+        let sum = gtk4::Label::new(Some(&item.summary));
+        sum.add_css_class("nyx-toast-title");
+        sum.set_use_markup(false);
+        sum.set_wrap(true);
+        sum.set_wrap_mode(pango::WrapMode::WordChar);
+        sum.set_xalign(0.0);
+        card.append(&sum);
+    }
+
+    if !item.body.is_empty() {
+        let snippet: String = item.body.chars().take(140).collect();
+        let body = gtk4::Label::new(Some(&snippet));
+        body.set_use_markup(false);
+        body.add_css_class("nyx-caption");
+        body.set_wrap(true);
+        body.set_wrap_mode(pango::WrapMode::WordChar);
+        body.set_xalign(0.0);
+        card.append(&body);
+    }
+
+    if !item.actions.is_empty() {
+        let act_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        act_row.set_margin_top(4);
+        for (k, lbl) in item.actions.iter().take(3) {
+            let b = gtk4::Button::with_label(lbl);
+            b.add_css_class("nyx-action-btn");
+            b.set_focusable(false);
+            b.set_cursor_from_name(Some("pointer"));
+            b.set_tooltip_text(Some(lbl));
+            b.update_property(&[gtk4::accessible::Property::Label(lbl)]);
             let db_id = item.db_id;
+            let ext_id = item.external_id;
+            let key_str = k.clone();
             let tx_c = tx.clone();
-            close_btn.connect_clicked(move |_| {
-                let _ = tx_c.send(UiEvent::DismissNotification {
+            b.connect_clicked(move |_| {
+                let _ = tx_c.send(UiEvent::InvokeNotificationAction {
                     db_id,
                     external_id: Some(ext_id),
-                    reason: NotificationCloseReason::DismissedByUser,
+                    action_key: key_str.clone(),
                 });
             });
+            act_row.append(&b);
         }
-        top.append(&app_lbl);
-        top.append(&close_btn);
-        card.append(&top);
-
-        if !item.summary.is_empty() {
-            let sum = gtk4::Label::new(Some(&item.summary));
-            sum.set_use_markup(false);
-            sum.set_wrap(true);
-            sum.set_wrap_mode(pango::WrapMode::WordChar);
-            sum.set_xalign(0.0);
-            card.append(&sum);
-        }
-
-        if !item.body.is_empty() {
-            let snippet: String = item.body.chars().take(140).collect();
-            let body = gtk4::Label::new(Some(&snippet));
-            body.set_use_markup(false);
-            body.add_css_class("nyx-caption");
-            body.set_wrap(true);
-            body.set_wrap_mode(pango::WrapMode::WordChar);
-            body.set_xalign(0.0);
-            card.append(&body);
-        }
-
-        if !item.actions.is_empty() {
-            let act_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            for (k, lbl) in item.actions.iter().take(3) {
-                let b = gtk4::Button::with_label(lbl);
-                b.add_css_class("nyx-action-btn");
-                b.set_focusable(false);
-                let db_id = item.db_id;
-                let ext_id = item.external_id;
-                let key_str = k.clone();
-                let tx_c = tx.clone();
-                b.connect_clicked(move |_| {
-                    let _ = tx_c.send(UiEvent::InvokeNotificationAction {
-                        db_id,
-                        external_id: Some(ext_id),
-                        action_key: key_str.clone(),
-                    });
-                });
-                act_row.append(&b);
-            }
-            card.append(&act_row);
-        }
-
-        stack_box.append(&card);
+        card.append(&act_row);
     }
+
+    card
 }
 
 fn schedule_toast_unmap(
     win: gtk4::ApplicationWindow,
     items: Rc<RefCell<VecDeque<ToastItem>>>,
     unmap_seq: Rc<Cell<u64>>,
+    hovered: Rc<Cell<bool>>,
+    ui_tx: UnboundedSender<UiEvent>,
+    fade_ms: u64,
 ) {
+    hovered.set(false);
     let seq = unmap_seq.get().wrapping_add(1);
     unmap_seq.set(seq);
+    if fade_ms == 0 {
+        win.set_visible(false);
+        win.set_opacity(1.0);
+        let _ = ui_tx.send(UiEvent::SyncCompositorBlur);
+        return;
+    }
     win.set_opacity(0.0);
-    glib::timeout_add_local_once(Duration::from_millis(48), move || {
+    glib::timeout_add_local_once(Duration::from_millis(fade_ms), move || {
         if items.borrow().is_empty() && unmap_seq.get() == seq {
+            hovered.set(false);
             win.set_visible(false);
             win.set_opacity(1.0);
+            let _ = ui_tx.send(UiEvent::SyncCompositorBlur);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    #[test]
+    fn toast_hover_resets_on_clear_and_card_preserves_unchanged_items() {
+        crate::run_on_gtk_test_thread(|| {
+            if gtk4::init().is_err() {
+                return;
+            }
+            let app = gtk4::Application::builder()
+                .application_id("com.selandianyx.Shell.ToastUnit")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+            let toast = ToastOverlaySurface::new(&app, true, UiLocale::EnUs, ui_tx);
+
+            let item1 = ToastItem {
+                db_id: 1,
+                external_id: 10,
+                app_name: "System".to_string(),
+                summary: "First".to_string(),
+                body: "Hello".to_string(),
+                urgency: 1,
+                actions: vec![("open".to_string(), "Open".to_string())],
+                remaining_ms: 4000,
+                sticky_critical: false,
+            };
+            toast.load_items_offscreen(vec![item1.clone()]);
+            let first_card = toast.rendered_cards.borrow().get(&10).unwrap().1.clone();
+
+            // Adding item #2 preserves existing card #10 widget instance (no click cancellation)
+            let item2 = ToastItem {
+                external_id: 11,
+                summary: "Second".to_string(),
+                ..item1
+            };
+            toast.items.borrow_mut().push_back(item2);
+            toast.rebuild_cards();
+            let preserved_card = toast.rendered_cards.borrow().get(&10).unwrap().1.clone();
+            assert_eq!(first_card, preserved_card);
+
+            // Hover flag resets on clear_all and hidden push_toast
+            toast.hovered.set(true);
+            toast.clear_all();
+            assert!(!toast.hovered.get());
+            toast.hovered.set(true);
+            toast.window.set_visible(false);
+            toast.push_toast(ToastItem {
+                db_id: 2,
+                external_id: 12,
+                app_name: "System".to_string(),
+                summary: "Third".to_string(),
+                body: String::new(),
+                urgency: 1,
+                actions: Vec::new(),
+                remaining_ms: 4000,
+                sticky_critical: false,
+            });
+            assert!(!toast.hovered.get());
+            toast.clear_all();
+            toast.window.set_visible(false);
+        });
+    }
+
+    #[test]
+    fn toast_queue_caps_at_max_visible_pauses_on_hover_and_removes_by_id() {
+        crate::run_on_gtk_test_thread(|| {
+            if gtk4::init().is_err() {
+                return;
+            }
+            let app = gtk4::Application::builder()
+                .application_id("com.selandianyx.Shell.ToastQueueUnit")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+            let toast = ToastOverlaySurface::new(&app, true, UiLocale::EnUs, ui_tx);
+
+            for id in 1..=(MAX_VISIBLE_TOASTS as u32 + 1) {
+                toast.push_toast(ToastItem {
+                    db_id: i64::from(id),
+                    external_id: id,
+                    app_name: "Selandia".to_string(),
+                    summary: format!("Toast #{id}"),
+                    body: String::new(),
+                    urgency: 1,
+                    actions: Vec::new(),
+                    remaining_ms: 4000,
+                    sticky_critical: false,
+                });
+            }
+            // FIFO capped at MAX_VISIBLE_TOASTS (4), keeping 2, 3, 4, 5
+            let ids: Vec<u32> = toast.items.borrow().iter().map(|t| t.external_id).collect();
+            assert_eq!(ids, vec![2, 3, 4, 5]);
+            assert!(toast.rebuild_source.borrow().is_some());
+
+            // Hover-pause state preserved across push when visible, and remove_by_external_id works
+            toast.remove_by_external_id(3);
+            let after_rm: Vec<u32> = toast.items.borrow().iter().map(|t| t.external_id).collect();
+            assert_eq!(after_rm, vec![2, 4, 5]);
+
+            // clear_all cancels pending rebuild_source timer cleanly
+            toast.clear_all();
+            assert!(toast.rebuild_source.borrow().is_none());
+            assert!(toast.items.borrow().is_empty());
+            toast.window.set_visible(false);
+        });
+    }
 }

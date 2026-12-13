@@ -1,6 +1,7 @@
 [Unit]
 Description=Selandia Nyx Spatial Desktop (Niri)
-Requisite=niri.service graphical-session.target
+Requisite=niri.service
+Requires=graphical-session.target
 After=niri.service graphical-session.target
 PartOf=niri.service graphical-session.target
 Wants=selandia-shell.service

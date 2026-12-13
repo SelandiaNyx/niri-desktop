@@ -147,6 +147,7 @@ pub fn scan_desktop_apps() -> Vec<DesktopAppEntry> {
 
 pub fn scan_desktop_apps_in(search_dirs: &[PathBuf]) -> Vec<DesktopAppEntry> {
     let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     let mut apps = Vec::new();
 
     for root in search_dirs {
@@ -154,12 +155,12 @@ pub fn scan_desktop_apps_in(search_dirs: &[PathBuf]) -> Vec<DesktopAppEntry> {
             continue;
         }
         let mut files = Vec::new();
-        collect_desktop_files(root, root, &mut files);
+        collect_desktop_files(root, root, 0, &mut visited_dirs, &mut files);
         for (desktop_id, path) in files {
             if !seen_ids.insert(desktop_id.clone()) {
                 continue;
             }
-            if let Ok(content) = fs::read_to_string(&path)
+            if let Some(content) = read_bounded_desktop_file(&path)
                 && let Some(entry) = parse_desktop_entry_str(&desktop_id, &path, &content)
             {
                 apps.push(entry);
@@ -167,18 +168,58 @@ pub fn scan_desktop_apps_in(search_dirs: &[PathBuf]) -> Vec<DesktopAppEntry> {
         }
     }
 
-    apps.sort_by_key(|a| a.name_en.to_lowercase());
+    apps.sort_by_cached_key(|a| a.name_en.to_lowercase());
     apps
 }
 
-fn collect_desktop_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+const MAX_DESKTOP_SCAN_DEPTH: usize = 4;
+const MAX_DESKTOP_FILE_BYTES: usize = 256 * 1024;
+
+fn read_bounded_desktop_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_DESKTOP_FILE_BYTES as u64 {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_DESKTOP_FILE_BYTES));
+    file.take((MAX_DESKTOP_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_DESKTOP_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn collect_desktop_files(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    visited_dirs: &mut HashSet<PathBuf>,
+    out: &mut Vec<(String, PathBuf)>,
+) {
+    if depth > MAX_DESKTOP_SCAN_DEPTH {
+        return;
+    }
+    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited_dirs.insert(canonical) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        if let Ok(ft) = entry.file_type()
+            && ft.is_symlink()
+            && fs::metadata(&path).is_err()
+        {
+            continue;
+        }
         if path.is_dir() {
-            collect_desktop_files(root, &path, out);
+            collect_desktop_files(root, &path, depth + 1, visited_dirs, out);
         } else if path.extension().and_then(|e| e.to_str()) == Some("desktop")
             && let Ok(rel) = path.strip_prefix(root)
         {
@@ -189,11 +230,23 @@ fn collect_desktop_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf
     }
 }
 
-/// Parse a Freedesktop `[Desktop Entry]` INI file with `zh_CN` / `zh` localization & Exec field-code stripping.
+/// Parse a Freedesktop `[Desktop Entry]` INI file with `zh_CN` / `zh` localization,
+/// `TryExec`, `OnlyShowIn` (`Niri`/`wlroots`), `NotShowIn`, and Exec field-code stripping.
 pub fn parse_desktop_entry_str(
     desktop_id: &str,
     path: &Path,
     content: &str,
+) -> Option<DesktopAppEntry> {
+    let env_path = env::var_os("PATH");
+    let search_path = env_path.as_ref().and_then(|p| p.to_str());
+    parse_desktop_entry_with_path(desktop_id, path, content, search_path)
+}
+
+fn parse_desktop_entry_with_path(
+    desktop_id: &str,
+    path: &Path,
+    content: &str,
+    search_path: Option<&str>,
 ) -> Option<DesktopAppEntry> {
     let mut in_desktop_entry = false;
     let mut fields: HashMap<String, String> = HashMap::new();
@@ -228,11 +281,15 @@ pub fn parse_desktop_entry_str(
         return None;
     }
     if let Some(only_in) = fields.get("OnlyShowIn") {
-        let allowed: Vec<&str> = only_in.split(';').filter(|s| !s.is_empty()).collect();
+        let allowed: Vec<&str> = only_in
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
         if !allowed.is_empty()
             && !allowed
                 .iter()
-                .any(|d| d.eq_ignore_ascii_case("niri") || d.eq_ignore_ascii_case("gnome"))
+                .any(|d| d.eq_ignore_ascii_case("niri") || d.eq_ignore_ascii_case("wlroots"))
         {
             return None;
         }
@@ -240,9 +297,25 @@ pub fn parse_desktop_entry_str(
     if let Some(not_in) = fields.get("NotShowIn")
         && not_in
             .split(';')
-            .any(|d| d.eq_ignore_ascii_case("niri"))
+            .map(str::trim)
+            .any(|d| d.eq_ignore_ascii_case("niri") || d.eq_ignore_ascii_case("wlroots"))
     {
         return None;
+    }
+    if let Some(try_exec) = fields
+        .get("TryExec")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let ok = if Path::new(try_exec).is_absolute() {
+            is_executable_regular_file(Path::new(try_exec))
+        } else {
+            executable_in_path(try_exec, search_path)
+        };
+        if !ok {
+            return None;
+        }
     }
 
     let name_en = fields.get("Name")?.clone();
@@ -514,18 +587,32 @@ fn fuzzy_field_score(haystack: &str, needle_lower: &str) -> f64 {
     }
 }
 
-/// Spawn a `.desktop` application detached from the daemon session (wrapping `Terminal=true`
-/// apps in the user's installed terminal emulator and applying iGPU/Arc B580 dGPU routing).
-pub fn launch_desktop_app(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppLaunchSpec {
+    program: String,
+    args: Vec<String>,
+    env_overrides: Vec<(&'static str, &'static str)>,
+    use_systemd_scope: bool,
+}
+
+fn user_systemd_is_active() -> bool {
+    env::var_os("XDG_RUNTIME_DIR")
+        .filter(|s| !s.is_empty())
+        .is_some_and(|dir| Path::new(&dir).join("systemd/private").exists())
+}
+
+fn build_app_launch_spec(
     app: &DesktopAppEntry,
     gpu_override: GpuLaunchMode,
-) -> Result<u32, AppsStoreError> {
+    search_path: Option<&str>,
+    user_systemd_active: bool,
+) -> Result<AppLaunchSpec, AppsStoreError> {
     if app.exec_argv.is_empty() {
         return Err(AppsStoreError::InvalidExec(app.desktop_id.clone()));
     }
 
-    let (program, args): (String, Vec<String>) = if app.terminal {
-        let (term_bin, term_flag) = detect_terminal_emulator();
+    let (target_prog, target_args): (String, Vec<String>) = if app.terminal {
+        let (term_bin, term_flag) = detect_terminal_emulator_in(search_path);
         let mut wrapped = vec![term_flag.to_string()];
         wrapped.extend(app.exec_argv.iter().cloned());
         (term_bin.to_string(), wrapped)
@@ -533,8 +620,64 @@ pub fn launch_desktop_app(
         (app.exec_argv[0].clone(), app.exec_argv[1..].to_vec())
     };
 
-    let mut cmd = Command::new(&program);
-    cmd.args(&args)
+    let effective_gpu = match gpu_override {
+        GpuLaunchMode::Auto if app.prefers_dgpu => GpuLaunchMode::Dgpu,
+        other => other,
+    };
+    let mut env_overrides = Vec::new();
+    match effective_gpu {
+        GpuLaunchMode::Dgpu => {
+            // Route to discrete Intel Arc B580 (`0000:03:00.0`) or primary discrete GPU
+            env_overrides.push(("DRI_PRIME", "1"));
+        }
+        GpuLaunchMode::Igpu => {
+            // Route to integrated Arrow Lake iGPU (`0000:00:02.0`) when present
+            env_overrides.push(("DRI_PRIME", "pci-0000_00_02_0"));
+        }
+        GpuLaunchMode::Auto => {}
+    }
+
+    let use_systemd_scope =
+        user_systemd_active && executable_in_path("systemd-run", search_path);
+    let (program, args) = if use_systemd_scope {
+        // Launch inside a transient `app.slice` user scope so spawned desktop apps do not inherit
+        // `selandia-shell.service`'s cgroup memory accounting or get killed on shell restart.
+        let mut s_args = vec![
+            "--user".to_string(),
+            "--scope".to_string(),
+            "--slice=app.slice".to_string(),
+            "--quiet".to_string(),
+            "--collect".to_string(),
+            "--".to_string(),
+            target_prog,
+        ];
+        s_args.extend(target_args);
+        ("systemd-run".to_string(), s_args)
+    } else {
+        (target_prog, target_args)
+    };
+
+    Ok(AppLaunchSpec {
+        program,
+        args,
+        env_overrides,
+        use_systemd_scope,
+    })
+}
+
+/// Spawn a `.desktop` application isolated from `selandia-shell.service`'s cgroup (`systemd-run
+/// --user --scope --slice=app.slice` when user systemd is active, with `setsid` fallback),
+/// wrapping `Terminal=true` apps in the user's installed terminal emulator and applying iGPU/dGPU routing.
+pub fn launch_desktop_app(
+    app: &DesktopAppEntry,
+    gpu_override: GpuLaunchMode,
+) -> Result<u32, AppsStoreError> {
+    let env_path = env::var_os("PATH");
+    let path_str = env_path.as_ref().and_then(|p| p.to_str());
+    let spec = build_app_launch_spec(app, gpu_override, path_str, user_systemd_is_active())?;
+
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -545,20 +688,8 @@ pub fn launch_desktop_app(
         cmd.current_dir(cwd);
     }
 
-    let effective_gpu = match gpu_override {
-        GpuLaunchMode::Auto if app.prefers_dgpu => GpuLaunchMode::Dgpu,
-        other => other,
-    };
-    match effective_gpu {
-        GpuLaunchMode::Dgpu => {
-            // Route to discrete Intel Arc B580 (`0000:03:00.0`) or primary discrete GPU
-            cmd.env("DRI_PRIME", "1");
-        }
-        GpuLaunchMode::Igpu => {
-            // Route to integrated Arrow Lake iGPU (`0000:00:02.0`) when present
-            cmd.env("DRI_PRIME", "pci-0000_00_02_0");
-        }
-        GpuLaunchMode::Auto => {}
+    for (k, v) in spec.env_overrides {
+        cmd.env(k, v);
     }
 
     // SAFETY: `setsid()` is async-signal-safe in POSIX post-fork `pre_exec`.
@@ -582,7 +713,7 @@ pub fn launch_desktop_app(
     Ok(pid)
 }
 
-fn detect_terminal_emulator() -> (&'static str, &'static str) {
+fn detect_terminal_emulator_in(search_path: Option<&str>) -> (&'static str, &'static str) {
     for (bin, exec_flag) in [
         ("alacritty", "-e"),
         ("kitty", "--"),
@@ -590,18 +721,25 @@ fn detect_terminal_emulator() -> (&'static str, &'static str) {
         ("ghostty", "-e"),
         ("wezterm", "start"),
     ] {
-        if command_exists_in_path(bin) {
+        if executable_in_path(bin, search_path) {
             return (bin, exec_flag);
         }
     }
     ("alacritty", "-e")
 }
 
-fn command_exists_in_path(bin: &str) -> bool {
-    let Some(path_var) = env::var_os("PATH") else {
+fn is_executable_regular_file(candidate: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::metadata(candidate)
+        .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+fn executable_in_path(bin: &str, search_path: Option<&str>) -> bool {
+    let Some(path_var) = search_path else {
         return false;
     };
-    env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+    env::split_paths(path_var).any(|dir| is_executable_regular_file(&dir.join(bin)))
 }
 
 // ============================================================================
@@ -636,9 +774,11 @@ pub fn eval_omni_expression(input: &str) -> Option<OmniEvalResult> {
         return None;
     }
 
-    // 1. Direct CSS hex color `#RGB`, `#RRGGBB`, `#RRGGBBAA`
-    if let Some(hex_body) = trimmed.strip_prefix('#')
-        && let Some(swatch) = parse_hex_color(hex_body)
+    // 1. Direct CSS colors: `#RGB`, `#RRGGBB`, `#RRGGBBAA`, `rgb(...)`, `rgba(...)`, `hsl(...)`, `hsla(...)`
+    if let Some(swatch) = trimmed
+        .strip_prefix('#')
+        .and_then(parse_hex_color)
+        .or_else(|| parse_css_color_func(trimmed))
     {
         let dec = (u32::from(swatch.r) << 16) | (u32::from(swatch.g) << 8) | u32::from(swatch.b);
         return Some(OmniEvalResult {
@@ -674,22 +814,26 @@ pub fn eval_omni_expression(input: &str) -> Option<OmniEvalResult> {
     }
 
     // 4. Arithmetic / bitwise / scientific recursive-descent expression evaluator
+    let lower_trimmed = trimmed.to_ascii_lowercase();
     let has_math_signal = trimmed.chars().any(|c| {
         matches!(
             c,
-            '+' | '-' | '*' | '/' | '%' | '^' | '(' | ')' | '×' | '÷'
+            '+' | '-' | '*' | '/' | '%' | '^' | '(' | ')' | '×' | '÷' | 'π'
         )
-    }) || trimmed.starts_with("0x")
-        || trimmed.starts_with("0X")
-        || trimmed.starts_with("0b")
-        || trimmed.starts_with("0B")
-        || trimmed.starts_with("0o")
-        || trimmed.starts_with("sqrt(")
-        || trimmed.starts_with("sin(")
-        || trimmed.starts_with("cos(")
-        || trimmed.starts_with("log")
-        || trimmed.starts_with("ln(")
-        || trimmed.starts_with("abs(");
+    }) || matches!(lower_trimmed.as_str(), "pi" | "e" | "tau")
+        || lower_trimmed.starts_with("0x")
+        || lower_trimmed.starts_with("0b")
+        || lower_trimmed.starts_with("0o")
+        || lower_trimmed.starts_with("sqrt(")
+        || lower_trimmed.starts_with("sin(")
+        || lower_trimmed.starts_with("cos(")
+        || lower_trimmed.starts_with("tan(")
+        || lower_trimmed.starts_with("log")
+        || lower_trimmed.starts_with("ln(")
+        || lower_trimmed.starts_with("abs(")
+        || lower_trimmed.starts_with("round(")
+        || lower_trimmed.starts_with("floor(")
+        || lower_trimmed.starts_with("ceil(");
 
     if !has_math_signal {
         return None;
@@ -717,6 +861,9 @@ pub fn eval_omni_expression(input: &str) -> Option<OmniEvalResult> {
 
 fn parse_hex_color(hex: &str) -> Option<ColorSwatchInfo> {
     let clean: String = hex.chars().filter(|&c| c != '_').collect();
+    if !clean.is_ascii() {
+        return None;
+    }
     let (r, g, b, a) = match clean.len() {
         3 => {
             let r = u8::from_str_radix(&clean[0..1], 16).ok()? * 17;
@@ -740,6 +887,10 @@ fn parse_hex_color(hex: &str) -> Option<ColorSwatchInfo> {
         _ => return None,
     };
 
+    Some(build_color_swatch(r, g, b, a))
+}
+
+fn build_color_swatch(r: u8, g: u8, b: u8, a: u8) -> ColorSwatchInfo {
     let formatted_hex = if a == 255 {
         format!("#{r:02X}{g:02X}{b:02X}")
     } else {
@@ -748,7 +899,7 @@ fn parse_hex_color(hex: &str) -> Option<ColorSwatchInfo> {
     let (h, s, l) = rgb_to_hsl(r, g, b);
     let (ok_l, ok_c, ok_h) = rgb_to_oklch(r, g, b);
 
-    Some(ColorSwatchInfo {
+    ColorSwatchInfo {
         hex: formatted_hex,
         r,
         g,
@@ -756,7 +907,138 @@ fn parse_hex_color(hex: &str) -> Option<ColorSwatchInfo> {
         a,
         hsl_summary: format!("HSL({:.0}°, {:.0}%, {:.0}%)", h, s * 100.0, l * 100.0),
         oklch_summary: format!("OKLCH({:.1}%, {:.3}, {:.1}°)", ok_l * 100.0, ok_c, ok_h),
-    })
+    }
+}
+
+fn parse_css_alpha(raw: &str) -> Option<u8> {
+    let t = raw.trim();
+    let ratio = if let Some(pct) = t.strip_suffix('%') {
+        pct.trim().parse::<f64>().ok()? / 100.0
+    } else {
+        t.parse::<f64>().ok()?
+    };
+    if !ratio.is_finite() || !(0.0..=1.0).contains(&ratio) {
+        return None;
+    }
+    Some((ratio * 255.0).round() as u8)
+}
+
+fn split_css_color_args(inner: &str) -> Vec<&str> {
+    let inner = inner.trim();
+    if inner.contains(',') {
+        inner.split(',').map(str::trim).collect()
+    } else {
+        inner
+            .split(|c: char| c.is_ascii_whitespace() || c == '/')
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+}
+
+fn parse_css_color_func(trimmed: &str) -> Option<ColorSwatchInfo> {
+    let open = trimmed.find('(')?;
+    if !trimmed.ends_with(')') {
+        return None;
+    }
+    let name = trimmed[..open].trim().to_ascii_lowercase();
+    let args = split_css_color_args(&trimmed[open + 1..trimmed.len() - 1]);
+    match name.as_str() {
+        "rgb" | "rgba" => {
+            if args.len() != 3 && args.len() != 4 {
+                return None;
+            }
+            let mut ch = [0_u8; 3];
+            for (slot, raw) in ch.iter_mut().zip(args.iter().take(3)) {
+                let v = if let Some(pct) = raw.strip_suffix('%') {
+                    pct.trim().parse::<f64>().ok()? * 2.55
+                } else {
+                    raw.parse::<f64>().ok()?
+                };
+                if !v.is_finite() || !(0.0..=255.0).contains(&v) {
+                    return None;
+                }
+                *slot = v.round() as u8;
+            }
+            let alpha = if args.len() == 4 {
+                parse_css_alpha(args[3])?
+            } else {
+                255
+            };
+            Some(build_color_swatch(ch[0], ch[1], ch[2], alpha))
+        }
+        "hsl" | "hsla" => {
+            if args.len() != 3 && args.len() != 4 {
+                return None;
+            }
+            let h_raw = args[0]
+                .strip_suffix("deg")
+                .unwrap_or(args[0])
+                .trim()
+                .parse::<f64>()
+                .ok()?;
+            let s_pct = args[1]
+                .strip_suffix('%')
+                .unwrap_or(args[1])
+                .trim()
+                .parse::<f64>()
+                .ok()?;
+            let l_pct = args[2]
+                .strip_suffix('%')
+                .unwrap_or(args[2])
+                .trim()
+                .parse::<f64>()
+                .ok()?;
+            if !h_raw.is_finite()
+                || !s_pct.is_finite()
+                || !l_pct.is_finite()
+                || !(0.0..=100.0).contains(&s_pct)
+                || !(0.0..=100.0).contains(&l_pct)
+            {
+                return None;
+            }
+            let alpha = if args.len() == 4 {
+                parse_css_alpha(args[3])?
+            } else {
+                255
+            };
+            let (r, g, b) = hsl_to_rgb(h_raw, s_pct / 100.0, l_pct / 100.0);
+            Some(build_color_swatch(r, g, b, alpha))
+        }
+        _ => None,
+    }
+}
+
+fn hsl_to_rgb(h_deg: f64, s: f64, l: f64) -> (u8, u8, u8) {
+    let h = h_deg.rem_euclid(360.0) / 360.0;
+    let s = s.clamp(0.0, 1.0);
+    let l = l.clamp(0.0, 1.0);
+    if s <= 1e-9 {
+        let v = (l * 255.0).round() as u8;
+        return (v, v, v);
+    }
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    let hue2rgb = |mut t: f64| -> f64 {
+        t = t.rem_euclid(1.0);
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    (
+        (hue2rgb(h + 1.0 / 3.0) * 255.0).round() as u8,
+        (hue2rgb(h) * 255.0).round() as u8,
+        (hue2rgb(h - 1.0 / 3.0) * 255.0).round() as u8,
+    )
 }
 
 fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
@@ -864,6 +1146,9 @@ fn try_eval_conversion(input: &str) -> Option<OmniEvalResult> {
 
     // Temperature (`C`, `F`, `K`)
     if let Some((converted, canonical_dst)) = convert_temperature(val, src_unit, dst_unit) {
+        if !converted.is_finite() {
+            return None;
+        }
         let formatted = format!("{} {}", format_clean_f64_prec(converted, 2), canonical_dst);
         return Some(OmniEvalResult {
             primary_output: formatted.clone(),
@@ -872,19 +1157,59 @@ fn try_eval_conversion(input: &str) -> Option<OmniEvalResult> {
         });
     }
 
-    // Linear factor units (bytes, length, mass, duration)
+    // Reciprocal frame rate <-> frame time (`160hz in ms` -> `6.25 ms`, `6.25ms in hz` -> `160 Hz`)
+    if let Some((converted, canonical_dst)) = convert_frequency_period(val, src_unit, dst_unit) {
+        let formatted = format!("{} {}", format_clean_f64_prec(converted, 4), canonical_dst);
+        return Some(OmniEvalResult {
+            primary_output: formatted.clone(),
+            subtitle: format!("{lhs} = {formatted}"),
+            color: None,
+        });
+    }
+
+    // Linear factor units (bytes, CSS px/rem, length, mass, duration, frequency)
     let (src_cat, src_factor, _) = unit_factor(src_unit)?;
     let (dst_cat, dst_factor, dst_label) = unit_factor(dst_unit)?;
     if src_cat != dst_cat {
         return None;
     }
     let converted = (val * src_factor) / dst_factor;
+    if !converted.is_finite() {
+        return None;
+    }
     let formatted = format!("{} {}", format_clean_f64_prec(converted, 4), dst_label);
     Some(OmniEvalResult {
         primary_output: formatted.clone(),
         subtitle: format!("{lhs} = {formatted}"),
         color: None,
     })
+}
+
+fn convert_frequency_period(val: f64, from: &str, to: &str) -> Option<(f64, &'static str)> {
+    if val <= 0.0 || !val.is_finite() {
+        return None;
+    }
+    let freq_scale = |u: &str| match u.to_ascii_lowercase().as_str() {
+        "hz" => Some((1.0, "Hz")),
+        "khz" => Some((1_000.0, "kHz")),
+        "mhz" => Some((1_000_000.0, "MHz")),
+        _ => None,
+    };
+    let time_scale = |u: &str| match u.to_ascii_lowercase().as_str() {
+        "us" => Some((1e-6, "us")),
+        "ms" => Some((1e-3, "ms")),
+        "s" | "sec" => Some((1.0, "s")),
+        _ => None,
+    };
+    if let (Some((f_hz, _)), Some((t_s, label))) = (freq_scale(from), time_scale(to)) {
+        let out = 1.0 / (val * f_hz * t_s);
+        return out.is_finite().then_some((out, label));
+    }
+    if let (Some((t_s, _)), Some((f_hz, label))) = (time_scale(from), freq_scale(to)) {
+        let out = 1.0 / (val * t_s * f_hz);
+        return out.is_finite().then_some((out, label));
+    }
+    None
 }
 
 fn convert_temperature(val: f64, from: &str, to: &str) -> Option<(f64, &'static str)> {
@@ -933,6 +1258,13 @@ fn unit_factor(u: &str) -> Option<(&'static str, f64, &'static str)> {
             "min" => Some(("time", 60.0, "min")),
             "h" | "hr" | "hours" => Some(("time", 3600.0, "h")),
             "d" | "day" | "days" => Some(("time", 86_400.0, "d")),
+            "hz" => Some(("freq", 1.0, "Hz")),
+            "khz" => Some(("freq", 1_000.0, "kHz")),
+            "mhz" => Some(("freq", 1_000_000.0, "MHz")),
+            "px" => Some(("css_len", 1.0, "px")),
+            "rem" => Some(("css_len", 16.0, "rem")),
+            "em" => Some(("css_len", 16.0, "em")),
+            "pt" => Some(("css_len", 96.0 / 72.0, "pt")),
             _ => None,
         },
     }
@@ -955,6 +1287,8 @@ struct MathParser<'a> {
     pos: usize,
 }
 
+const MAX_MATH_DEPTH: usize = 64;
+
 impl<'a> MathParser<'a> {
     fn evaluate(expr: &'a str) -> Option<f64> {
         let normalized = expr.replace('×', "*").replace('÷', "/").replace("π", "pi");
@@ -962,9 +1296,9 @@ impl<'a> MathParser<'a> {
             src: &normalized,
             pos: 0,
         };
-        let val = p.parse_bitwise_or()?;
+        let val = p.parse_bitwise_or(0)?;
         p.skip_ws();
-        if p.pos == p.src.len() {
+        if p.pos == p.src.len() && val.is_finite() {
             Some(val)
         } else {
             None
@@ -995,32 +1329,35 @@ impl<'a> MathParser<'a> {
         }
     }
 
-    fn parse_bitwise_or(&mut self) -> Option<f64> {
-        let mut lhs = self.parse_bitwise_and()?;
+    fn parse_bitwise_or(&mut self, depth: usize) -> Option<f64> {
+        if depth > MAX_MATH_DEPTH {
+            return None;
+        }
+        let mut lhs = self.parse_bitwise_and(depth)?;
         while self.eat_str("|") {
-            let rhs = self.parse_bitwise_and()?;
+            let rhs = self.parse_bitwise_and(depth)?;
             lhs = ((lhs as i64) | (rhs as i64)) as f64;
         }
         Some(lhs)
     }
 
-    fn parse_bitwise_and(&mut self) -> Option<f64> {
-        let mut lhs = self.parse_shift()?;
+    fn parse_bitwise_and(&mut self, depth: usize) -> Option<f64> {
+        let mut lhs = self.parse_shift(depth)?;
         while self.eat_str("&") {
-            let rhs = self.parse_shift()?;
+            let rhs = self.parse_shift(depth)?;
             lhs = ((lhs as i64) & (rhs as i64)) as f64;
         }
         Some(lhs)
     }
 
-    fn parse_shift(&mut self) -> Option<f64> {
-        let mut lhs = self.parse_add_sub()?;
+    fn parse_shift(&mut self, depth: usize) -> Option<f64> {
+        let mut lhs = self.parse_add_sub(depth)?;
         loop {
             if self.eat_str("<<") {
-                let rhs = self.parse_add_sub()?;
+                let rhs = self.parse_add_sub(depth)?;
                 lhs = ((lhs as i64).wrapping_shl(rhs as u32)) as f64;
             } else if self.eat_str(">>") {
-                let rhs = self.parse_add_sub()?;
+                let rhs = self.parse_add_sub(depth)?;
                 lhs = ((lhs as i64).wrapping_shr(rhs as u32)) as f64;
             } else {
                 break;
@@ -1029,14 +1366,14 @@ impl<'a> MathParser<'a> {
         Some(lhs)
     }
 
-    fn parse_add_sub(&mut self) -> Option<f64> {
-        let mut lhs = self.parse_mul_div()?;
+    fn parse_add_sub(&mut self, depth: usize) -> Option<f64> {
+        let mut lhs = self.parse_mul_div(depth)?;
         loop {
             if self.eat_str("+") {
-                let rhs = self.parse_mul_div()?;
+                let rhs = self.parse_mul_div(depth)?;
                 lhs += rhs;
             } else if self.eat_str("-") {
-                let rhs = self.parse_mul_div()?;
+                let rhs = self.parse_mul_div(depth)?;
                 lhs -= rhs;
             } else {
                 break;
@@ -1045,23 +1382,23 @@ impl<'a> MathParser<'a> {
         Some(lhs)
     }
 
-    fn parse_mul_div(&mut self) -> Option<f64> {
-        let mut lhs = self.parse_power()?;
+    fn parse_mul_div(&mut self, depth: usize) -> Option<f64> {
+        let mut lhs = self.parse_power(depth)?;
         loop {
             if self.src[self.pos..].trim_start().starts_with("**") {
                 break;
             }
             if self.eat_str("*") {
-                let rhs = self.parse_power()?;
+                let rhs = self.parse_power(depth)?;
                 lhs *= rhs;
             } else if self.eat_str("/") {
-                let rhs = self.parse_power()?;
+                let rhs = self.parse_power(depth)?;
                 if rhs == 0.0 {
                     return None;
                 }
                 lhs /= rhs;
             } else if self.eat_str("%") {
-                let rhs = self.parse_power()?;
+                let rhs = self.parse_power(depth)?;
                 if rhs == 0.0 {
                     return None;
                 }
@@ -1073,30 +1410,39 @@ impl<'a> MathParser<'a> {
         Some(lhs)
     }
 
-    fn parse_power(&mut self) -> Option<f64> {
-        let base = self.parse_unary()?;
+    fn parse_power(&mut self, depth: usize) -> Option<f64> {
+        if depth > MAX_MATH_DEPTH {
+            return None;
+        }
+        let base = self.parse_unary(depth)?;
         if self.eat_str("**") || self.eat_str("^") {
-            let exp = self.parse_power()?;
+            let exp = self.parse_power(depth + 1)?;
             Some(base.powf(exp))
         } else {
             Some(base)
         }
     }
 
-    fn parse_unary(&mut self) -> Option<f64> {
+    fn parse_unary(&mut self, depth: usize) -> Option<f64> {
+        if depth > MAX_MATH_DEPTH {
+            return None;
+        }
         if self.eat_str("+") {
-            return self.parse_unary();
+            return self.parse_unary(depth + 1);
         }
         if self.eat_str("-") {
-            return self.parse_unary().map(|v| -v);
+            return self.parse_unary(depth + 1).map(|v| -v);
         }
-        self.parse_primary()
+        self.parse_primary(depth)
     }
 
-    fn parse_primary(&mut self) -> Option<f64> {
+    fn parse_primary(&mut self, depth: usize) -> Option<f64> {
+        if depth > MAX_MATH_DEPTH {
+            return None;
+        }
         self.skip_ws();
         if self.eat_str("(") {
-            let inner = self.parse_bitwise_or()?;
+            let inner = self.parse_bitwise_or(depth + 1)?;
             if !self.eat_str(")") {
                 return None;
             }
@@ -1141,7 +1487,7 @@ impl<'a> MathParser<'a> {
         }
 
         // Identifiers: constants (`pi`, `e`, `tau`) & functions (`sqrt`, `sin`, `cos`, `tan`, `abs`, `ln`, `log2`, `log10`, `round`, `floor`, `ceil`)
-        if rest.chars().next().is_some_and(char::is_alphabetic) {
+        if rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
             let start = self.pos;
             while let Some(c) = self.peek_char() {
                 if c.is_ascii_alphanumeric() || c == '_' {
@@ -1160,9 +1506,9 @@ impl<'a> MathParser<'a> {
             if !self.eat_str("(") {
                 return None;
             }
-            let arg1 = self.parse_bitwise_or()?;
+            let arg1 = self.parse_bitwise_or(depth + 1)?;
             let val = if self.eat_str(",") {
-                let arg2 = self.parse_bitwise_or()?;
+                let arg2 = self.parse_bitwise_or(depth + 1)?;
                 match ident.as_str() {
                     "min" => arg1.min(arg2),
                     "max" => arg1.max(arg2),
@@ -1755,5 +2101,391 @@ Exec=alacritty msg create-window
             .expect("must not panic without a Tokio reactor")
             .expect("spawning /usr/bin/true should succeed");
         assert!(pid > 0);
+    }
+
+    #[test]
+    fn untrusted_hex_colors_and_deep_math_do_not_panic_or_overflow() {
+        // Multi-byte UTF-8 payloads of byte length 3/6/8 must return None, never panic on slice.
+        assert!(parse_hex_color("12🦀").is_none());
+        assert!(parse_hex_color("1é2345").is_none());
+        assert!(parse_hex_color("🦀").is_none());
+        assert!(eval_omni_expression("#12🦀").is_none());
+        assert!(eval_omni_expression("#1é2345").is_none());
+
+        // Deeply nested parentheses / unary / exponentiation must abort cleanly at MAX_MATH_DEPTH.
+        let deep_parens = format!("{}1{}", "(".repeat(200), ")".repeat(200));
+        assert!(eval_omni_expression(&deep_parens).is_none());
+
+        let deep_unary = format!("{}1", "-".repeat(200));
+        assert!(eval_omni_expression(&deep_unary).is_none());
+    }
+
+    #[test]
+    fn launch_plan_uses_systemd_user_scope_when_active_and_falls_back_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = env::temp_dir().join(format!("selandia-launch-plan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let systemd_run = tmp.join("systemd-run");
+        fs::write(&systemd_run, "#!/bin/sh\nexit 0\n").unwrap();
+        // Non-executable `systemd-run` must be ignored
+        fs::set_permissions(&systemd_run, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let path_str = tmp.to_string_lossy().into_owned();
+        let entry = parse_desktop_entry_str(
+            "steam.desktop",
+            Path::new("/usr/share/applications/steam.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Steam\nExec=/usr/bin/steam -silent\nTerminal=false\n",
+        )
+        .unwrap();
+
+        let fallback =
+            build_app_launch_spec(&entry, GpuLaunchMode::Dgpu, Some(&path_str), true).unwrap();
+        assert!(!fallback.use_systemd_scope);
+        assert_eq!(fallback.program, "/usr/bin/steam");
+        assert_eq!(fallback.args, vec!["-silent"]);
+        assert_eq!(fallback.env_overrides, vec![("DRI_PRIME", "1")]);
+
+        // Make `systemd-run` executable -> uses `--user --scope --slice=app.slice --quiet --collect --`
+        fs::set_permissions(&systemd_run, fs::Permissions::from_mode(0o755)).unwrap();
+        let scoped =
+            build_app_launch_spec(&entry, GpuLaunchMode::Igpu, Some(&path_str), true).unwrap();
+        assert!(scoped.use_systemd_scope);
+        assert_eq!(scoped.program, "systemd-run");
+        assert_eq!(
+            scoped.args,
+            vec![
+                "--user",
+                "--scope",
+                "--slice=app.slice",
+                "--quiet",
+                "--collect",
+                "--",
+                "/usr/bin/steam",
+                "-silent",
+            ]
+        );
+        assert_eq!(
+            scoped.env_overrides,
+            vec![("DRI_PRIME", "pci-0000_00_02_0")]
+        );
+
+        // If user systemd is inactive, even executable `systemd-run` falls back cleanly
+        let no_systemd =
+            build_app_launch_spec(&entry, GpuLaunchMode::Auto, Some(&path_str), false).unwrap();
+        assert!(!no_systemd.use_systemd_scope);
+        assert_eq!(no_systemd.program, "/usr/bin/steam");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn desktop_parser_enforces_try_exec_only_show_in_and_not_show_in() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = env::temp_dir().join(format!("selandia-desktop-filter-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let helper_bin = tmp.join("my-existing-helper");
+        fs::write(&helper_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&helper_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let search = tmp.to_string_lossy().into_owned();
+        let p = Path::new("/usr/share/applications/test.desktop");
+
+        // 1. TryExec missing or non-executable -> rejected; existing executable -> accepted
+        let missing_try = "[Desktop Entry]\nType=Application\nName=Foo\nTryExec=does-not-exist-xyz\nExec=foo\n";
+        assert!(parse_desktop_entry_with_path("foo.desktop", p, missing_try, Some(&search)).is_none());
+
+        let ok_try = "[Desktop Entry]\nType=Application\nName=Foo\nTryExec=my-existing-helper\nExec=foo\n";
+        assert!(parse_desktop_entry_with_path("foo.desktop", p, ok_try, Some(&search)).is_some());
+
+        // 2. OnlyShowIn filters out GNOME/KDE/XFCE-only tools, keeps Niri/wlroots/universal
+        for desktop in ["GNOME;", "KDE;", "XFCE;"] {
+            let content = format!(
+                "[Desktop Entry]\nType=Application\nName=Tool\nOnlyShowIn={desktop}\nExec=tool\n"
+            );
+            assert!(
+                parse_desktop_entry_with_path("tool.desktop", p, &content, Some(&search)).is_none(),
+                "expected OnlyShowIn={desktop} to be filtered"
+            );
+        }
+        for desktop in ["Niri;", "wlroots;", "GNOME;Niri;"] {
+            let content = format!(
+                "[Desktop Entry]\nType=Application\nName=Tool\nOnlyShowIn={desktop}\nExec=tool\n"
+            );
+            assert!(
+                parse_desktop_entry_with_path("tool.desktop", p, &content, Some(&search)).is_some(),
+                "expected OnlyShowIn={desktop} to be kept"
+            );
+        }
+
+        // 3. NotShowIn rejects Niri/wlroots while keeping KDE-excluded tools
+        for desktop in ["Niri;", "wlroots;"] {
+            let content = format!(
+                "[Desktop Entry]\nType=Application\nName=Hidden\nNotShowIn={desktop}\nExec=hid\n"
+            );
+            assert!(
+                parse_desktop_entry_with_path("hid.desktop", p, &content, Some(&search)).is_none(),
+                "expected NotShowIn={desktop} to be filtered"
+            );
+        }
+        let kde_excl = "[Desktop Entry]\nType=Application\nName=Ok\nNotShowIn=KDE;\nExec=ok\n";
+        assert!(parse_desktop_entry_with_path("ok.desktop", p, kde_excl, Some(&search)).is_some());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn omni_eval_supports_math_funcs_css_colors_and_desktop_units() {
+        // Constants & math functions (including depth limit & domain errors returning None)
+        let pi_res = eval_omni_expression("pi").unwrap();
+        assert!(pi_res.primary_output.starts_with("3.14159"));
+        assert!(eval_omni_expression("e").unwrap().primary_output.starts_with("2.71828"));
+        assert_eq!(eval_omni_expression("sqrt(144)").unwrap().primary_output, "12");
+        assert_eq!(eval_omni_expression("abs(-42.5)").unwrap().primary_output, "42.5");
+        assert_eq!(eval_omni_expression("round(3.6)").unwrap().primary_output, "4");
+        assert_eq!(eval_omni_expression("floor(3.9)").unwrap().primary_output, "3");
+        assert_eq!(eval_omni_expression("ceil(3.1)").unwrap().primary_output, "4");
+        assert_eq!(eval_omni_expression("sin(0)").unwrap().primary_output, "0");
+        assert_eq!(eval_omni_expression("cos(0)").unwrap().primary_output, "1");
+        assert_eq!(eval_omni_expression("log2(1024)").unwrap().primary_output, "10");
+        assert_eq!(eval_omni_expression("log10(1000)").unwrap().primary_output, "3");
+        assert!(eval_omni_expression("sqrt(-1)").is_none());
+        assert!(eval_omni_expression("log2(0)").is_none());
+
+        // Colors: #rgb, #rrggbb, rgb(...), hsl(...)
+        let short_hex = eval_omni_expression("#0af").unwrap();
+        assert_eq!(short_hex.primary_output, "#00AAFF");
+        assert!(short_hex.color.is_some());
+
+        let full_hex = eval_omni_expression("#39C5BB").unwrap();
+        let sw = full_hex.color.unwrap();
+        assert_eq!((sw.r, sw.g, sw.b), (57, 197, 187));
+        assert!(sw.hsl_summary.starts_with("HSL("));
+        assert!(sw.oklch_summary.starts_with("OKLCH("));
+
+        let rgb_res = eval_omni_expression("rgb(57, 197, 187)").unwrap();
+        assert_eq!(rgb_res.primary_output, "#39C5BB");
+        assert_eq!(rgb_res.color.as_ref().unwrap().hex, "#39C5BB");
+
+        let hsl_cyan = eval_omni_expression("hsl(180, 100%, 50%)").unwrap();
+        assert_eq!(hsl_cyan.primary_output, "#00FFFF");
+        let hsl_swatch = hsl_cyan.color.unwrap();
+        assert_eq!((hsl_swatch.r, hsl_swatch.g, hsl_swatch.b), (0, 255, 255));
+        assert!(hsl_swatch.hsl_summary.contains("180°"));
+        assert!(hsl_swatch.oklch_summary.starts_with("OKLCH("));
+        assert!(eval_omni_expression("rgb(999, 0, 0)").is_none());
+        assert!(eval_omni_expression("hsl(120, 150%, 50%)").is_none());
+
+        // Developer & desktop unit conversions
+        assert_eq!(eval_omni_expression("160hz in ms").unwrap().primary_output, "6.25 ms");
+        assert_eq!(eval_omni_expression("6.25ms to hz").unwrap().primary_output, "160 Hz");
+        assert_eq!(eval_omni_expression("24px in rem").unwrap().primary_output, "1.5 rem");
+        assert_eq!(eval_omni_expression("2rem to px").unwrap().primary_output, "32 px");
+        assert_eq!(eval_omni_expression("2 GiB in MiB").unwrap().primary_output, "2048 MiB");
+        assert_eq!(eval_omni_expression("1024 KiB in MiB").unwrap().primary_output, "1 MiB");
+        assert_eq!(eval_omni_expression("1 TiB in GiB").unwrap().primary_output, "1024 GiB");
+        assert_eq!(eval_omni_expression("100°C in °F").unwrap().primary_output, "212 °F");
+        assert_eq!(eval_omni_expression("10 km in mi").unwrap().primary_output, "6.2137 mi");
+        assert_eq!(eval_omni_expression("100 kg in lb").unwrap().primary_output, "220.4623 lb");
+        assert_eq!(eval_omni_expression("10 inch in cm").unwrap().primary_output, "25.4 cm");
+    }
+
+    #[test]
+    fn fuzz_eval_omni_expression_never_panics_over_1200_inputs() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let edge_cases = [
+            "",
+            "=",
+            "#",
+            "#zzzzzz",
+            "rgb(",
+            "rgb(,,)",
+            "hsl(NaN, NaN%, NaN%)",
+            "160hz in",
+            "0hz in ms",
+            "0ms in hz",
+            "1 / 0",
+            "2 ** 100000",
+            &format!("{}1{}", "(".repeat(128), ")".repeat(128)),
+            "pi * sqrt(-1)",
+            "é()",
+            "1<<999999999",
+            "9999999999999999999999999999 in hex",
+        ];
+        for s in edge_cases {
+            let _ = eval_omni_expression(s);
+        }
+
+        let tokens = [
+            "0", "1", "9", ".", "_", "+", "-", "*", "/", "^", "(", ")", ",", "#", "x", "rgb(",
+            "hsl(", "sqrt(", "log2(", "pi", "hz", "ms", "px", "rem", "GiB", " in ", " to ", "°C",
+            "°F", "\u{3C0}", "\u{1F431}", "\0", "NaN", "Inf", "%", " ",
+        ];
+        for _ in 0..1200 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let len = ((seed >> 24) as usize % 20) + 1;
+            let mut q = String::new();
+            for _ in 0..len {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                q.push_str(tokens[(seed >> 40) as usize % tokens.len()]);
+            }
+            let _ = eval_omni_expression(&q);
+        }
+    }
+
+    #[test]
+    fn desktop_scanner_survives_symlink_cycles_broken_links_and_oversized_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = env::temp_dir().join(format!(
+            "selandia-desktop-cycle-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(
+            dir.join("valid.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Valid App\nExec=sh\n",
+        )
+        .unwrap();
+        // Cyclic directory symlink pointing back to root
+        symlink(&dir, dir.join("loop")).unwrap();
+        // Broken symlink `.desktop`
+        symlink(dir.join("missing.desktop"), dir.join("broken.desktop")).unwrap();
+        // Oversized > 256 KiB `.desktop`
+        let giant = vec![b'#'; MAX_DESKTOP_FILE_BYTES + 1024];
+        fs::write(dir.join("giant.desktop"), giant).unwrap();
+
+        let apps = scan_desktop_apps_in(std::slice::from_ref(&dir));
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].desktop_id, "valid.desktop");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn omni_ray_sqlite_clipboard_and_notification_pruning_roundtrip() {
+        use crate::db::MAX_NOTIFICATION_ENTRIES;
+
+        let dir = env::temp_dir().join(format!(
+            "selandia-omni-sqlite-roundtrip-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+
+        let store = StateStore::open_wal(&db_path).expect("open WAL store");
+
+        // 1. Insert pinned + unpinned clipboard rows (UTF-8 text + PNG header payloads)
+        let mut png_a = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png_a.extend_from_slice(&13_u32.to_be_bytes());
+        png_a.extend_from_slice(b"IHDR");
+        png_a.extend_from_slice(&3840_u32.to_be_bytes());
+        png_a.extend_from_slice(&2160_u32.to_be_bytes());
+        png_a.extend_from_slice(b"pinned-frame");
+
+        let mut png_b = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png_b.extend_from_slice(&13_u32.to_be_bytes());
+        png_b.extend_from_slice(b"IHDR");
+        png_b.extend_from_slice(&1920_u32.to_be_bytes());
+        png_b.extend_from_slice(&1080_u32.to_be_bytes());
+        png_b.extend_from_slice(b"transient-frame");
+
+        let id_pinned_text = store
+            .record_clipboard("text/plain;charset=utf-8", b"pinned-secret-note", 100)
+            .unwrap();
+        assert!(store.set_clipboard_pinned(id_pinned_text, true).unwrap());
+
+        let id_pinned_png = store.record_clipboard("image/png", &png_a, 200).unwrap();
+        assert!(store.set_clipboard_pinned(id_pinned_png, true).unwrap());
+
+        let id_unpinned_text = store
+            .record_clipboard("text/plain;charset=utf-8", b"transient-scratch-100%", 300)
+            .unwrap();
+        let id_unpinned_png = store.record_clipboard("image/png", &png_b, 400).unwrap();
+
+        let summaries = store.recent_clipboard_summaries(10).unwrap();
+        assert_eq!(summaries.len(), 4);
+        assert_eq!(
+            store.search_clipboard_summaries("100%", 10).unwrap()[0].id,
+            id_unpinned_text
+        );
+        let pinned_png_summary = summaries.iter().find(|s| s.id == id_pinned_png).unwrap();
+        assert_eq!(pinned_png_summary.dimensions(), Some((3840, 2160)));
+        assert_eq!(pinned_png_summary.payload_len, png_a.len());
+
+        // 2. Lazy payload fetch returns exact bytes without inflating summary scans
+        assert_eq!(
+            store.get_clipboard_payload(id_pinned_png).unwrap().as_deref(),
+            Some(png_a.as_slice())
+        );
+        assert_eq!(
+            store
+                .get_clipboard_payload(id_unpinned_text)
+                .unwrap()
+                .as_deref(),
+            Some(b"transient-scratch-100%".as_slice())
+        );
+
+        // 3. Clearing unpinned preserves pinned text + pinned PNG while purging transient rows
+        assert_eq!(store.clear_unpinned_clipboard().unwrap(), 2);
+        let remaining = store.recent_clipboard_summaries(10).unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|s| s.pinned));
+        assert!(remaining.iter().any(|s| s.id == id_pinned_text));
+        assert!(remaining.iter().any(|s| s.id == id_pinned_png));
+        assert!(store.get_clipboard_payload(id_unpinned_png).unwrap().is_none());
+
+        // 4. Evaluate chained math + unit + CSS-color Omni-Ray expressions
+        let chained_px = eval_omni_expression("((24 * 2) + 12) px in rem").unwrap();
+        assert_eq!(chained_px.primary_output, "3.75 rem");
+        let chained_vram = eval_omni_expression("(1024 * 2 + 512) MiB in GiB").unwrap();
+        assert_eq!(chained_vram.primary_output, "2.5 GiB");
+        let chained_hz = eval_omni_expression("sqrt(144) * 20 hz in ms").unwrap();
+        assert_eq!(chained_hz.primary_output, "4.1667 ms");
+        let pow_mem = eval_omni_expression("2 ** 10 KiB in MiB").unwrap();
+        assert_eq!(pow_mem.primary_output, "1 MiB");
+
+        let css_hex = eval_omni_expression("#39c5bb").unwrap();
+        assert_eq!(css_hex.primary_output, "#39C5BB");
+        assert!(css_hex.subtitle.contains("RGB(57, 197, 187)"));
+        assert!(css_hex.subtitle.contains("OKLCH("));
+        let css_rgb = eval_omni_expression("rgb(57, 197, 187)").unwrap();
+        assert_eq!(css_rgb.primary_output, "#39C5BB");
+        let css_hsl = eval_omni_expression("hsl(180, 100%, 50%)").unwrap();
+        assert_eq!(css_hsl.primary_output, "#00FFFF");
+
+        // 5. Burst-insert 600 notifications -> exact 500-entry retention cap + clean WAL checkpoint
+        for i in 0..600_i64 {
+            store
+                .insert_notification(&NewNotification {
+                    external_id: Some(i as u32),
+                    app_name: "selandia-test".into(),
+                    app_icon: "dialog-information".into(),
+                    summary: format!("notif-{i}"),
+                    body: "roundtrip".into(),
+                    category: "system".into(),
+                    urgency: 1,
+                    actions: Vec::new(),
+                    timestamp_ms: 10_000 + i,
+                    read: i % 2 == 0,
+                })
+                .unwrap();
+        }
+        let stored_notifs = store.list_notifications(1_000, false).unwrap();
+        assert_eq!(stored_notifs.len(), MAX_NOTIFICATION_ENTRIES);
+        assert_eq!(stored_notifs[0].summary, "notif-599");
+        assert_eq!(stored_notifs[MAX_NOTIFICATION_ENTRIES - 1].summary, "notif-100");
+        assert_eq!(store.unread_notification_count().unwrap(), 250);
+
+        store.checkpoint_wal_passive().expect("clean passive WAL checkpoint");
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

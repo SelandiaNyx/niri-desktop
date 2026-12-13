@@ -6,23 +6,26 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use selandia_ipc::DockEdge;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 use tokio::process::Command;
+use tokio::task::JoinSet;
 use zbus::{Connection, Proxy, Variant};
 
 use crate::apps_and_store::GpuLaunchMode;
 use crate::audio::pulse_library_version;
 use crate::db::{StateStore, StoreError, sha256_hex, state_root_dir};
 use crate::hardware::{
-    DiskTelemetry, ThermalSensor, discover_gpus, sample_disk_statvfs,
+    DiskTelemetry, ThermalSensor, discover_gpus, sample_disk_statvfs, sample_nvme_thermals_only,
 };
 use crate::niri::{
     NiriError, atomic_write_kdl_validated, default_niri_config_path, validate_niri_config,
@@ -59,7 +62,10 @@ fn command_in_path(bin: &str) -> bool {
     let Some(path_var) = env::var_os("PATH") else {
         return false;
     };
-    env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+    env::split_paths(&path_var).any(|dir| {
+        let p = dir.join(bin);
+        fs::metadata(&p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+    })
 }
 
 fn current_unix_ms() -> u64 {
@@ -69,24 +75,72 @@ fn current_unix_ms() -> u64 {
 }
 
 fn atomic_write_file(target: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(
-        ".{}.selandia-ops-tmp-{}-{}",
-        target
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file"),
-        std::process::id(),
-        current_unix_ms()
-    ));
-    fs::write(&tmp, bytes)?;
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
-    if let Err(err) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
+    let pid = std::process::id();
+    let ts_ms = current_unix_ms();
+    let base_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+
+    for _ in 0..16 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{base_name}.selandia-ops-tmp-{pid}-{ts_ms}-{seq}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                if let Err(err) = fs::rename(&tmp, target) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
     }
-    Ok(())
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to create unique atomic temp file",
+    ))
+}
+
+struct TempStageDir(PathBuf);
+
+impl Drop for TempStageDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_unique_stage_dir(prefix: &str) -> std::io::Result<TempStageDir> {
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let base = env::temp_dir();
+    let pid = std::process::id();
+    let ts_ms = current_unix_ms();
+    for _ in 0..32 {
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = base.join(format!("{prefix}-{pid}-{ts_ms}-{seq}"));
+        match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => return Ok(TempStageDir(candidate)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "exhausted unique stage dir attempts",
+    ))
 }
 
 fn escape_kdl_str(s: &str) -> String {
@@ -123,6 +177,20 @@ pub struct InputSettingsKdl {
     pub xcursor_theme: String,
     pub xcursor_size: u32,
     pub cursor_hide_when_typing: bool,
+    #[serde(default = "default_tap_button_map")]
+    pub touchpad_tap_button_map: Option<String>,
+    #[serde(default = "default_cursor_hide_after_inactive_ms")]
+    pub cursor_hide_after_inactive_ms: Option<u32>,
+    #[serde(default)]
+    pub warp_mouse_to_focus: Option<String>,
+}
+
+fn default_tap_button_map() -> Option<String> {
+    Some("left-right-middle".to_string())
+}
+
+fn default_cursor_hide_after_inactive_ms() -> Option<u32> {
+    Some(3000)
 }
 
 impl Default for InputSettingsKdl {
@@ -152,6 +220,9 @@ impl Default for InputSettingsKdl {
             xcursor_theme: "Bibata-Modern-Classic".to_string(),
             xcursor_size: 24,
             cursor_hide_when_typing: true,
+            touchpad_tap_button_map: default_tap_button_map(),
+            cursor_hide_after_inactive_ms: default_cursor_hide_after_inactive_ms(),
+            warp_mouse_to_focus: None,
         }
     }
 }
@@ -198,6 +269,28 @@ impl InputSettingsKdl {
                 "invalid touchpad scroll-method".into(),
             ));
         }
+        if let Some(ref map) = self.touchpad_tap_button_map
+            && !matches!(map.as_str(), "left-right-middle" | "left-middle-right")
+        {
+            return Err(SystemOpsError::Validation(
+                "touchpad tap-button-map must be left-right-middle or left-middle-right".into(),
+            ));
+        }
+        if let Some(ms) = self.cursor_hide_after_inactive_ms
+            && !(1..=600_000).contains(&ms)
+        {
+            return Err(SystemOpsError::Validation(
+                "cursor hide-after-inactive-ms must be in 1..=600000".into(),
+            ));
+        }
+        if let Some(ref mode) = self.warp_mouse_to_focus
+            && !mode.is_empty()
+            && !matches!(mode.as_str(), "center-xy" | "center-xy-always")
+        {
+            return Err(SystemOpsError::Validation(
+                "warp-mouse-to-focus mode must be empty, center-xy, or center-xy-always".into(),
+            ));
+        }
         if !(16..=96).contains(&self.xcursor_size) {
             return Err(SystemOpsError::Validation(
                 "xcursor-size must be in 16..=96".into(),
@@ -209,24 +302,46 @@ impl InputSettingsKdl {
     /// Parse `niri/conf/input.kdl` into structured `InputSettingsKdl`.
     pub fn parse_kdl(src: &str) -> Self {
         let mut cfg = Self::default();
-        let mut section = "";
+        let mut depth: usize = 0;
+        let mut section_stack: Vec<(usize, &'static str)> = Vec::new();
 
         for raw in src.lines() {
-            let line = raw.split("//").next().unwrap_or("").trim();
+            let line = strip_kdl_line_comment(raw);
             if line.is_empty() {
                 continue;
             }
-            if line.starts_with("keyboard") && line.contains('{') {
-                section = "keyboard";
-            } else if line.starts_with("touchpad") && line.contains('{') {
-                section = "touchpad";
-            } else if line.starts_with("mouse") && line.contains('{') {
-                section = "mouse";
-            } else if line.starts_with("cursor") && line.contains('{') {
-                section = "cursor";
-                cfg.cursor_hide_when_typing = false;
+            let (opens, closes) = count_kdl_braces_outside_quotes(line);
+            if opens > 0 {
+                let target_depth = depth + 1;
+                if kdl_line_opens_block(line, "input") {
+                    section_stack.push((target_depth, "input"));
+                    cfg.workspace_auto_back_and_forth = false;
+                    cfg.warp_mouse_to_focus = None;
+                } else if kdl_line_opens_block(line, "keyboard") {
+                    section_stack.push((target_depth, "keyboard"));
+                    cfg.numlock = false;
+                    cfg.xkb_variant.clear();
+                    cfg.xkb_options.clear();
+                } else if kdl_line_opens_block(line, "touchpad") {
+                    section_stack.push((target_depth, "touchpad"));
+                    cfg.touchpad_tap = false;
+                    cfg.touchpad_dwt = false;
+                    cfg.touchpad_natural_scroll = false;
+                    cfg.touchpad_left_handed = false;
+                    cfg.touchpad_disabled_on_external_mouse = false;
+                    cfg.touchpad_tap_button_map = None;
+                } else if kdl_line_opens_block(line, "mouse") {
+                    section_stack.push((target_depth, "mouse"));
+                    cfg.mouse_natural_scroll = false;
+                    cfg.mouse_left_handed = false;
+                } else if kdl_line_opens_block(line, "cursor") {
+                    section_stack.push((target_depth, "cursor"));
+                    cfg.cursor_hide_when_typing = false;
+                    cfg.cursor_hide_after_inactive_ms = None;
+                }
             }
 
+            let section = section_stack.last().map(|&(_, s)| s).unwrap_or("");
             if section == "keyboard" {
                 if let Some(val) = extract_kdl_quoted_after(line, "layout") {
                     cfg.xkb_layout = val;
@@ -246,20 +361,31 @@ impl InputSettingsKdl {
                 if let Some(val) = extract_kdl_quoted_after(line, "track-layout") {
                     cfg.track_layout = val;
                 }
+                if find_kdl_token(line, "numlock").is_some()
+                    && find_kdl_token(line, "off").is_none()
+                {
+                    cfg.numlock = true;
+                }
             } else if section == "touchpad" {
-                if line == "tap" || line.starts_with("tap ") || line.starts_with("tap;") {
+                if find_kdl_token(line, "tap").is_some() && find_kdl_token(line, "off").is_none() {
                     cfg.touchpad_tap = true;
                 }
-                if line == "dwt" || line.starts_with("dwt ") || line.starts_with("dwt;") {
+                if find_kdl_token(line, "dwt").is_some() && find_kdl_token(line, "off").is_none() {
                     cfg.touchpad_dwt = true;
                 }
-                if line.contains("natural-scroll") {
+                if find_kdl_token(line, "natural-scroll").is_some()
+                    && find_kdl_token(line, "off").is_none()
+                {
                     cfg.touchpad_natural_scroll = true;
                 }
-                if line.contains("left-handed") {
+                if find_kdl_token(line, "left-handed").is_some()
+                    && find_kdl_token(line, "off").is_none()
+                {
                     cfg.touchpad_left_handed = true;
                 }
-                if line.contains("disabled-on-external-mouse") {
+                if find_kdl_token(line, "disabled-on-external-mouse").is_some()
+                    && find_kdl_token(line, "off").is_none()
+                {
                     cfg.touchpad_disabled_on_external_mouse = true;
                 }
                 if let Some(n) = extract_kdl_number_after::<f64>(line, "accel-speed") {
@@ -271,11 +397,18 @@ impl InputSettingsKdl {
                 if let Some(val) = extract_kdl_quoted_after(line, "scroll-method") {
                     cfg.touchpad_scroll_method = val;
                 }
+                if let Some(val) = extract_kdl_quoted_after(line, "tap-button-map") {
+                    cfg.touchpad_tap_button_map = Some(val);
+                }
             } else if section == "mouse" {
-                if line.contains("natural-scroll") {
+                if find_kdl_token(line, "natural-scroll").is_some()
+                    && find_kdl_token(line, "off").is_none()
+                {
                     cfg.mouse_natural_scroll = true;
                 }
-                if line.contains("left-handed") {
+                if find_kdl_token(line, "left-handed").is_some()
+                    && find_kdl_token(line, "off").is_none()
+                {
                     cfg.mouse_left_handed = true;
                 }
                 if let Some(n) = extract_kdl_number_after::<f64>(line, "accel-speed") {
@@ -294,14 +427,32 @@ impl InputSettingsKdl {
                 if let Some(n) = extract_kdl_number_after::<u32>(line, "xcursor-size") {
                     cfg.xcursor_size = n;
                 }
-                if line.contains("hide-when-typing") {
+                if find_kdl_token(line, "hide-when-typing").is_some()
+                    && find_kdl_token(line, "off").is_none()
+                {
                     cfg.cursor_hide_when_typing = true;
+                }
+                if let Some(ms) = extract_kdl_number_after::<u32>(line, "hide-after-inactive-ms") {
+                    cfg.cursor_hide_after_inactive_ms = Some(ms);
                 }
             }
 
-            if line == "workspace-auto-back-and-forth" {
-                cfg.workspace_auto_back_and_forth = true;
+            if section == "input" || section.is_empty() {
+                if find_kdl_token(line, "workspace-auto-back-and-forth").is_some()
+                    && find_kdl_token(line, "off").is_none()
+                {
+                    cfg.workspace_auto_back_and_forth = true;
+                }
+                if find_kdl_token(line, "warp-mouse-to-focus").is_some()
+                    && find_kdl_token(line, "off").is_none()
+                {
+                    cfg.warp_mouse_to_focus =
+                        Some(extract_kdl_quoted_after(line, "mode").unwrap_or_default());
+                }
             }
+
+            depth = (depth + opens).saturating_sub(closes);
+            section_stack.retain(|&(d, _)| d <= depth);
         }
 
         cfg
@@ -371,6 +522,12 @@ impl InputSettingsKdl {
             "        scroll-method \"{}\"\n",
             escape_kdl_str(&self.touchpad_scroll_method)
         ));
+        if let Some(ref map) = self.touchpad_tap_button_map {
+            out.push_str(&format!(
+                "        tap-button-map \"{}\"\n",
+                escape_kdl_str(map)
+            ));
+        }
         out.push_str("    }\n    mouse {\n");
         if self.mouse_natural_scroll {
             out.push_str("        natural-scroll\n");
@@ -398,6 +555,16 @@ impl InputSettingsKdl {
         if self.workspace_auto_back_and_forth {
             out.push_str("    workspace-auto-back-and-forth\n");
         }
+        if let Some(ref mode) = self.warp_mouse_to_focus {
+            if mode.is_empty() {
+                out.push_str("    warp-mouse-to-focus\n");
+            } else {
+                out.push_str(&format!(
+                    "    warp-mouse-to-focus mode=\"{}\"\n",
+                    escape_kdl_str(mode)
+                ));
+            }
+        }
         out.push_str("}\n\ncursor {\n");
         if !self.xcursor_theme.trim().is_empty() {
             out.push_str(&format!(
@@ -408,6 +575,9 @@ impl InputSettingsKdl {
         out.push_str(&format!("    xcursor-size {}\n", self.xcursor_size));
         if self.cursor_hide_when_typing {
             out.push_str("    hide-when-typing\n");
+        }
+        if let Some(ms) = self.cursor_hide_after_inactive_ms {
+            out.push_str(&format!("    hide-after-inactive-ms {ms}\n"));
         }
         out.push_str("}\n\ngestures {\n    hot-corners { off; }\n}\n");
         Ok(out)
@@ -434,6 +604,8 @@ pub struct DesktopSettingsKdl {
     pub struts_bottom: i32,
     pub focus_ring_enabled: bool,
     pub focus_ring_width: u32,
+    #[serde(default)]
+    pub focus_ring_explicit: bool,
     pub border_enabled: bool,
     pub border_width: u32,
     pub default_column_width: f64,
@@ -456,6 +628,7 @@ impl Default for DesktopSettingsKdl {
             struts_bottom: 0,
             focus_ring_enabled: true,
             focus_ring_width: 3,
+            focus_ring_explicit: false,
             border_enabled: false,
             border_width: 2,
             default_column_width: 0.5,
@@ -516,42 +689,51 @@ impl DesktopSettingsKdl {
     pub fn parse_kdl(src: &str) -> Self {
         let mut cfg = Self {
             focus_follows_mouse: false,
+            focus_ring_explicit: false,
             ..Self::default()
         };
-        let mut block = "";
+        let mut depth: usize = 0;
+        let mut block_stack: Vec<(usize, &'static str)> = Vec::new();
         let mut parsed_presets = Vec::new();
 
         for raw in src.lines() {
-            let line = raw.split("//").next().unwrap_or("").trim();
+            let line = strip_kdl_line_comment(raw);
             if line.is_empty() {
                 continue;
             }
 
-            if line.starts_with("struts") && line.contains('{') {
-                block = "struts";
-            } else if line.starts_with("focus-ring") && line.contains('{') {
-                block = "focus-ring";
-                if line.contains("off") {
-                    cfg.focus_ring_enabled = false;
-                }
-            } else if line.starts_with("border") && line.contains('{') {
-                block = "border";
-                cfg.border_enabled = !line.contains("off");
-            } else if line.starts_with("preset-column-widths") && line.contains('{') {
-                block = "presets";
-            } else if line.starts_with("default-column-width") && line.contains('{') {
-                block = "default-col";
-                if let Some(p) = extract_kdl_number_after::<f64>(line, "proportion") {
-                    cfg.default_column_width = p;
-                }
-            } else if line.starts_with("animations") && line.contains('{') {
-                block = "animations";
-                if line.contains("off") {
-                    cfg.animations_enabled = false;
+            let (opens, closes) = count_kdl_braces_outside_quotes(line);
+            if opens > 0 {
+                let target_depth = depth + 1;
+                if kdl_line_opens_block(line, "layout") {
+                    block_stack.push((target_depth, "layout"));
+                    cfg.always_center_single_column = false;
+                } else if kdl_line_opens_block(line, "struts") {
+                    block_stack.push((target_depth, "struts"));
+                } else if kdl_line_opens_block(line, "focus-ring") {
+                    block_stack.push((target_depth, "focus-ring"));
+                    cfg.focus_ring_explicit = true;
+                    if find_kdl_token(line, "off").is_some() {
+                        cfg.focus_ring_enabled = false;
+                    }
+                } else if kdl_line_opens_block(line, "border") {
+                    block_stack.push((target_depth, "border"));
+                    cfg.border_enabled = find_kdl_token(line, "off").is_none();
+                } else if kdl_line_opens_block(line, "preset-column-widths") {
+                    block_stack.push((target_depth, "presets"));
+                } else if kdl_line_opens_block(line, "default-column-width") {
+                    block_stack.push((target_depth, "default-col"));
+                } else if kdl_line_opens_block(line, "animations") {
+                    block_stack.push((target_depth, "animations"));
+                    if find_kdl_token(line, "off").is_some() {
+                        cfg.animations_enabled = false;
+                    }
                 }
             }
 
-            if line.contains("focus-follows-mouse") {
+            if find_kdl_token(line, "focus-follows-mouse").is_some()
+                && find_kdl_token(line, "off").is_none()
+            {
                 cfg.focus_follows_mouse = true;
             }
             if let Some(g) = extract_kdl_number_after::<u32>(line, "gaps") {
@@ -560,10 +742,13 @@ impl DesktopSettingsKdl {
             if let Some(c) = extract_kdl_quoted_after(line, "center-focused-column") {
                 cfg.center_focused_column = c;
             }
-            if line == "always-center-single-column" {
+            if find_kdl_token(line, "always-center-single-column").is_some()
+                && find_kdl_token(line, "off").is_none()
+            {
                 cfg.always_center_single_column = true;
             }
 
+            let block = block_stack.last().map(|&(_, b)| b).unwrap_or("");
             match block {
                 "struts" => {
                     if let Some(v) = extract_kdl_number_after::<i32>(line, "left") {
@@ -580,7 +765,7 @@ impl DesktopSettingsKdl {
                     }
                 }
                 "focus-ring" => {
-                    if line == "off" || line == "off;" {
+                    if find_kdl_token(line, "off").is_some() {
                         cfg.focus_ring_enabled = false;
                     }
                     if let Some(w) = extract_kdl_number_after::<u32>(line, "width") {
@@ -588,9 +773,9 @@ impl DesktopSettingsKdl {
                     }
                 }
                 "border" => {
-                    if line == "off" || line == "off;" {
+                    if find_kdl_token(line, "off").is_some() {
                         cfg.border_enabled = false;
-                    } else if line == "on" || line == "on;" {
+                    } else if find_kdl_token(line, "on").is_some() {
                         cfg.border_enabled = true;
                     }
                     if let Some(w) = extract_kdl_number_after::<u32>(line, "width") {
@@ -608,7 +793,7 @@ impl DesktopSettingsKdl {
                     }
                 }
                 "animations" => {
-                    if line == "off" || line == "off;" {
+                    if find_kdl_token(line, "off").is_some() {
                         cfg.animations_enabled = false;
                     }
                     if let Some(s) = extract_kdl_number_after::<f64>(line, "slowdown") {
@@ -625,9 +810,8 @@ impl DesktopSettingsKdl {
                 }
             }
 
-            if line == "}" {
-                block = "";
-            }
+            depth = (depth + opens).saturating_sub(closes);
+            block_stack.retain(|&(d, _)| d <= depth);
         }
 
         if !parsed_presets.is_empty() {
@@ -687,13 +871,15 @@ impl DesktopSettingsKdl {
             }
             out.push_str("    }\n");
         }
-        if self.focus_ring_enabled {
+        if !self.focus_ring_enabled {
+            out.push_str("    focus-ring { off; }\n");
+        } else if self.focus_ring_explicit
+            || self.focus_ring_width != Self::default().focus_ring_width
+        {
             out.push_str(&format!(
                 "    focus-ring {{\n        width {}\n    }}\n",
                 self.focus_ring_width
             ));
-        } else {
-            out.push_str("    focus-ring { off; }\n");
         }
         if self.border_enabled {
             out.push_str(&format!(
@@ -739,7 +925,68 @@ impl DesktopSettingsKdl {
     }
 }
 
+fn strip_kdl_line_comment(raw: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let bytes = raw.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'/' {
+            return raw[..idx].trim();
+        }
+        idx += 1;
+    }
+    raw.trim()
+}
+
+fn count_kdl_braces_outside_quotes(line: &str) -> (usize, usize) {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut opens = 0_usize;
+    let mut closes = 0_usize;
+    for b in line.bytes() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else {
+            match b {
+                b'"' => in_quotes = true,
+                b'{' => opens += 1,
+                b'}' => closes += 1,
+                _ => {}
+            }
+        }
+    }
+    (opens, closes)
+}
+
+fn kdl_line_opens_block(line: &str, keyword: &str) -> bool {
+    let Some(idx) = find_kdl_token(line, keyword) else {
+        return false;
+    };
+    line[idx + keyword.len()..].contains('{')
+}
+
 fn find_kdl_token(line: &str, keyword: &str) -> Option<usize> {
+    if keyword.is_empty() {
+        return None;
+    }
     let bytes = line.as_bytes();
     let mut search_from = 0;
     while let Some(rel) = line[search_from..].find(keyword) {
@@ -750,11 +997,11 @@ fn find_kdl_token(line: &str, keyword: &str) -> Option<usize> {
         let after_idx = idx + keyword.len();
         let right_ok = after_idx >= bytes.len()
             || bytes[after_idx].is_ascii_whitespace()
-            || matches!(bytes[after_idx], b'{' | b';' | b'"');
+            || matches!(bytes[after_idx], b'{' | b';' | b'"' | b'=');
         if left_ok && right_ok {
             return Some(idx);
         }
-        search_from = idx + 1;
+        search_from = idx + keyword.len();
     }
     None
 }
@@ -853,25 +1100,40 @@ impl DefaultAppRole {
     }
 }
 
-/// Query current default `.desktop` IDs for all 6 `DefaultAppRole`s via `xdg-mime`.
+/// Query current default `.desktop` IDs for all 6 `DefaultAppRole`s concurrently via `xdg-mime`.
 pub async fn query_default_apps() -> HashMap<DefaultAppRole, Option<String>> {
     let mut out = HashMap::new();
+    if !command_in_path("xdg-mime") {
+        for role in DefaultAppRole::ALL {
+            out.insert(role, None);
+        }
+        return out;
+    }
+
+    let mut set = JoinSet::new();
     for role in DefaultAppRole::ALL {
         let primary_mime = role.mime_types()[0];
-        let val = if command_in_path("xdg-mime") {
-            Command::new("xdg-mime")
-                .args(["query", "default", primary_mime])
-                .stdin(Stdio::null())
-                .output()
-                .await
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .filter(|s| !s.is_empty())
-        } else {
-            None
-        };
-        out.insert(role, val);
+        set.spawn(async move {
+            let val = tokio::time::timeout(
+                Duration::from_secs(2),
+                Command::new("xdg-mime")
+                    .args(["query", "default", primary_mime])
+                    .stdin(Stdio::null())
+                    .output(),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+            (role, val)
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok((role, val)) = res {
+            out.insert(role, val);
+        }
     }
     out
 }
@@ -1202,7 +1464,8 @@ pub async fn set_system_timezone(tz: &str) -> Result<(), SystemOpsError> {
 // 2. Per-App Notification Rules (`NotificationRuleEngine` — SwayNC-Compatible)
 // ============================================================================
 
-const MAX_REGEX_STEPS: usize = 32_768;
+const MAX_REGEX_STEPS: usize = 65_536;
+const MAX_REGEX_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1256,13 +1519,19 @@ pub struct NotificationRuleDecision {
     pub matched_rule_id: Option<String>,
 }
 
-/// Pure-Rust bounded regex engine supporting SwayNC patterns (`(?i)`, `^`, `$`, `.`, `*`, `+`, `?`,
+/// Pure-Rust bounded regex engine supporting SwayNC patterns (`(?i)`, `(?m)`, `(?s)`, `^`, `$`, `.`, `*`, `+`, `?`,
 /// `[a-z0-9]`, `[^...]`, `(a|b)`, `(?:...)`, `\d`, `\w`, `\s`, escapes, and `NOTEMPTY` non-empty match).
+#[derive(Debug, Clone, Copy)]
+struct RegexFlags {
+    ci: bool,
+    multiline: bool,
+    dotall: bool,
+}
+
 #[derive(Debug, Clone)]
 struct CompiledPattern {
     node: RegexAst,
-    case_insensitive: bool,
-    multiline: bool,
+    flags: RegexFlags,
 }
 
 #[derive(Debug, Clone)]
@@ -1277,7 +1546,12 @@ enum RegexAst {
         negated: bool,
         ranges: Vec<(char, char)>,
     },
-    CaseInsensitive(Box<RegexAst>),
+    ScopedFlags {
+        ci: Option<bool>,
+        multiline: Option<bool>,
+        dotall: Option<bool>,
+        inner: Box<RegexAst>,
+    },
     Repeat {
         inner: Box<RegexAst>,
         min: usize,
@@ -1289,17 +1563,19 @@ enum RegexAst {
 
 impl CompiledPattern {
     fn compile(pattern: &str, multiline: bool) -> Result<Self, String> {
-        let mut case_insensitive = false;
         let chars: Vec<char> = pattern.chars().collect();
         let mut pos = 0;
-        let node = parse_regex_alt(&chars, &mut pos, false, &mut case_insensitive)?;
+        let node = parse_regex_alt(&chars, &mut pos, false, 0)?;
         if pos != chars.len() {
             return Err("unexpected unmatched ')' in regex".into());
         }
         Ok(Self {
             node,
-            case_insensitive,
-            multiline,
+            flags: RegexFlags {
+                ci: false,
+                multiline,
+                dotall: false,
+            },
         })
     }
 
@@ -1309,16 +1585,12 @@ impl CompiledPattern {
             return false;
         }
         let chars: Vec<char> = haystack.chars().collect();
+        let mut total_steps = 0_usize;
         for start in 0..=chars.len() {
-            let mut steps = 0_usize;
-            let ends = eval_regex_node(
-                &self.node,
-                &chars,
-                start,
-                self.case_insensitive,
-                self.multiline,
-                &mut steps,
-            );
+            if total_steps > MAX_REGEX_STEPS {
+                break;
+            }
+            let ends = eval_regex_node(&self.node, &chars, start, self.flags, &mut total_steps);
             if ends.into_iter().any(|end| end > start) {
                 return true;
             }
@@ -1331,15 +1603,20 @@ fn parse_regex_alt(
     chars: &[char],
     pos: &mut usize,
     in_group: bool,
-    global_ci: &mut bool,
+    depth: usize,
 ) -> Result<RegexAst, String> {
-    let mut branches = vec![parse_regex_seq(chars, pos, in_group, global_ci)?];
+    if depth > MAX_REGEX_DEPTH {
+        return Err("regex nesting depth exceeded".into());
+    }
+    let mut branches = vec![parse_regex_seq(chars, pos, in_group, depth)?];
     while *pos < chars.len() && chars[*pos] == '|' {
         *pos += 1;
-        branches.push(parse_regex_seq(chars, pos, in_group, global_ci)?);
+        branches.push(parse_regex_seq(chars, pos, in_group, depth)?);
     }
-    if branches.len() == 1 {
-        Ok(branches.pop().unwrap())
+    if branches.len() == 1
+        && let Some(single) = branches.pop()
+    {
+        Ok(single)
     } else {
         Ok(RegexAst::Alt(branches))
     }
@@ -1349,7 +1626,7 @@ fn parse_regex_seq(
     chars: &[char],
     pos: &mut usize,
     in_group: bool,
-    global_ci: &mut bool,
+    depth: usize,
 ) -> Result<RegexAst, String> {
     let mut items = Vec::new();
     while *pos < chars.len() {
@@ -1360,7 +1637,36 @@ fn parse_regex_seq(
         if ch == ')' {
             return Err("unmatched ')'".into());
         }
-        let atom = parse_regex_atom(chars, pos, global_ci)?;
+        // Handle inline flag modifiers like `(?i)`, `(?m)`, `(?s)` scoped to the remainder of THIS group/sequence.
+        if ch == '(' && *pos + 2 < chars.len() && chars[*pos + 1] == '?' {
+            let mut scan = *pos + 2;
+            let mut set_ci = None;
+            let mut set_ml = None;
+            let mut set_dotall = None;
+            let mut saw_flag = false;
+            while scan < chars.len() && matches!(chars[scan], 'i' | 'm' | 's') {
+                saw_flag = true;
+                match chars[scan] {
+                    'i' => set_ci = Some(true),
+                    'm' => set_ml = Some(true),
+                    's' => set_dotall = Some(true),
+                    _ => {}
+                }
+                scan += 1;
+            }
+            if saw_flag && scan < chars.len() && chars[scan] == ')' {
+                *pos = scan + 1;
+                let rest = parse_regex_seq(chars, pos, in_group, depth)?;
+                items.push(RegexAst::ScopedFlags {
+                    ci: set_ci,
+                    multiline: set_ml,
+                    dotall: set_dotall,
+                    inner: Box::new(rest),
+                });
+                break;
+            }
+        }
+        let atom = parse_regex_atom(chars, pos, depth)?;
         let quantified = if *pos < chars.len() {
             match chars[*pos] {
                 '*' => {
@@ -1398,7 +1704,7 @@ fn parse_regex_seq(
     }
     match items.len() {
         0 => Ok(RegexAst::Empty),
-        1 => Ok(items.pop().unwrap()),
+        1 => Ok(items.pop().unwrap_or(RegexAst::Empty)),
         _ => Ok(RegexAst::Seq(items)),
     }
 }
@@ -1406,7 +1712,7 @@ fn parse_regex_seq(
 fn parse_regex_atom(
     chars: &[char],
     pos: &mut usize,
-    global_ci: &mut bool,
+    depth: usize,
 ) -> Result<RegexAst, String> {
     let ch = chars[*pos];
     *pos += 1;
@@ -1416,40 +1722,49 @@ fn parse_regex_atom(
         '.' => Ok(RegexAst::AnyChar),
         '*' | '+' | '?' => Err("dangling quantifier".into()),
         '(' => {
+            if depth >= MAX_REGEX_DEPTH {
+                return Err("regex nesting depth exceeded".into());
+            }
             if *pos < chars.len() && chars[*pos] == '?' {
                 *pos += 1;
-                let mut local_ci = false;
+                let mut set_ci = None;
+                let mut set_ml = None;
+                let mut set_dotall = None;
                 while *pos < chars.len() && matches!(chars[*pos], 'i' | 'm' | 's') {
-                    if chars[*pos] == 'i' {
-                        local_ci = true;
+                    match chars[*pos] {
+                        'i' => set_ci = Some(true),
+                        'm' => set_ml = Some(true),
+                        's' => set_dotall = Some(true),
+                        _ => {}
                     }
                     *pos += 1;
                 }
                 if *pos < chars.len() && chars[*pos] == ')' {
-                    // Inline flag modifier e.g. `(?i)` anywhere in expression
                     *pos += 1;
-                    if local_ci {
-                        *global_ci = true;
-                    }
                     return Ok(RegexAst::Empty);
                 }
                 if *pos < chars.len() && chars[*pos] == ':' {
-                    // Non-capturing or scoped-flag group `(?:...)` / `(?i:...)`
+                    // Non-capturing or scoped-flag group `(?:...)` / `(?ims:...)`
                     *pos += 1;
-                    let inner = parse_regex_alt(chars, pos, true, global_ci)?;
+                    let inner = parse_regex_alt(chars, pos, true, depth + 1)?;
                     if *pos >= chars.len() || chars[*pos] != ')' {
                         return Err("unclosed '(?:' group".into());
                     }
                     *pos += 1;
-                    return if local_ci {
-                        Ok(RegexAst::CaseInsensitive(Box::new(inner)))
+                    return if set_ci.is_some() || set_ml.is_some() || set_dotall.is_some() {
+                        Ok(RegexAst::ScopedFlags {
+                            ci: set_ci,
+                            multiline: set_ml,
+                            dotall: set_dotall,
+                            inner: Box::new(inner),
+                        })
                     } else {
                         Ok(inner)
                     };
                 }
                 return Err("unsupported '(?' regex extension".into());
             }
-            let inner = parse_regex_alt(chars, pos, true, global_ci)?;
+            let inner = parse_regex_alt(chars, pos, true, depth + 1)?;
             if *pos >= chars.len() || chars[*pos] != ')' {
                 return Err("unclosed '(' group".into());
             }
@@ -1540,8 +1855,7 @@ fn eval_regex_node(
     node: &RegexAst,
     chars: &[char],
     idx: usize,
-    ci: bool,
-    multiline: bool,
+    flags: RegexFlags,
     steps: &mut usize,
 ) -> Vec<usize> {
     *steps += 1;
@@ -1552,28 +1866,28 @@ fn eval_regex_node(
     match node {
         RegexAst::Empty => vec![idx],
         RegexAst::AnchorStart => {
-            if idx == 0 || (multiline && idx > 0 && chars[idx - 1] == '\n') {
+            if idx == 0 || (flags.multiline && idx > 0 && chars[idx - 1] == '\n') {
                 vec![idx]
             } else {
                 Vec::new()
             }
         }
         RegexAst::AnchorEnd => {
-            if idx == chars.len() || (multiline && idx < chars.len() && chars[idx] == '\n') {
+            if idx == chars.len() || (flags.multiline && idx < chars.len() && chars[idx] == '\n') {
                 vec![idx]
             } else {
                 Vec::new()
             }
         }
         RegexAst::AnyChar => {
-            if idx < chars.len() && chars[idx] != '\n' {
+            if idx < chars.len() && (flags.dotall || chars[idx] != '\n') {
                 vec![idx + 1]
             } else {
                 Vec::new()
             }
         }
         RegexAst::Literal(expected) => {
-            if idx < chars.len() && chars_match(chars[idx], *expected, ci) {
+            if idx < chars.len() && chars_match(chars[idx], *expected, flags.ci) {
                 vec![idx + 1]
             } else {
                 Vec::new()
@@ -1602,7 +1916,7 @@ fn eval_regex_node(
             let c = chars[idx];
             let mut in_range = false;
             for &(lo, hi) in ranges {
-                if ci {
+                if flags.ci {
                     let c_lo = c.to_ascii_lowercase();
                     if c_lo >= lo.to_ascii_lowercase() && c_lo <= hi.to_ascii_lowercase() {
                         in_range = true;
@@ -1619,15 +1933,25 @@ fn eval_regex_node(
                 Vec::new()
             }
         }
-        RegexAst::CaseInsensitive(inner) => {
-            eval_regex_node(inner, chars, idx, true, multiline, steps)
+        RegexAst::ScopedFlags {
+            ci,
+            multiline,
+            dotall,
+            inner,
+        } => {
+            let scoped = RegexFlags {
+                ci: ci.unwrap_or(flags.ci),
+                multiline: multiline.unwrap_or(flags.multiline),
+                dotall: dotall.unwrap_or(flags.dotall),
+            };
+            eval_regex_node(inner, chars, idx, scoped, steps)
         }
         RegexAst::Seq(items) => {
             let mut positions = vec![idx];
             for item in items {
                 let mut next = Vec::new();
                 for p in positions {
-                    for np in eval_regex_node(item, chars, p, ci, multiline, steps) {
+                    for np in eval_regex_node(item, chars, p, flags, steps) {
                         if !next.contains(&np) {
                             next.push(np);
                         }
@@ -1643,7 +1967,7 @@ fn eval_regex_node(
         RegexAst::Alt(branches) => {
             let mut out = Vec::new();
             for br in branches {
-                for np in eval_regex_node(br, chars, idx, ci, multiline, steps) {
+                for np in eval_regex_node(br, chars, idx, flags, steps) {
                     if !out.contains(&np) {
                         out.push(np);
                     }
@@ -1665,7 +1989,7 @@ fn eval_regex_node(
                 count += 1;
                 let mut next_frontier = Vec::new();
                 for p in frontier {
-                    for np in eval_regex_node(inner, chars, p, ci, multiline, steps) {
+                    for np in eval_regex_node(inner, chars, p, flags, steps) {
                         // Prevent zero-width infinite repetition loops
                         if np > p && !next_frontier.contains(&np) {
                             next_frontier.push(np);
@@ -1951,9 +2275,10 @@ pub struct ProcessEntry {
     pub uses_drm_gpu: bool,
 }
 
-/// Zero-spawn `/proc/<pid>/{stat,status,cmdline,fd}` top CPU & RSS process sampler.
+/// Zero-spawn `/proc/<pid>/{stat,status,cmdline,fd}` top CPU & RSS process sampler
+/// with `(start_time_ticks, cpu_ticks)` PID-reuse protection and reusable scratch buffers.
 pub struct ProcessSampler {
-    prev_proc_ticks: HashMap<i32, u64>,
+    prev_proc_ticks: HashMap<i32, (u64, u64)>,
     prev_sampled_at: Option<Instant>,
     clk_tck: f64,
 }
@@ -1988,8 +2313,12 @@ impl ProcessSampler {
             .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
             .unwrap_or(0.0);
 
-        let mut next_ticks = HashMap::new();
-        let mut entries = Vec::new();
+        let mut next_ticks = HashMap::with_capacity(self.prev_proc_ticks.len().max(64));
+        let mut entries = Vec::with_capacity(128);
+        let mut stat_buf = String::with_capacity(512);
+        let mut status_buf = String::with_capacity(1536);
+        let mut cmd_buf = Vec::with_capacity(512);
+        let mut scratch_path = PathBuf::with_capacity(64);
 
         if let Ok(dir) = fs::read_dir("/proc") {
             for item in dir.flatten() {
@@ -2004,16 +2333,29 @@ impl ProcessSampler {
                     continue;
                 }
                 let proc_dir = item.path();
-                let Some((comm, proc_ticks)) = read_proc_stat_comm_and_ticks(&proc_dir) else {
-                    continue;
-                };
-                let Some((uid, rss_kib)) = read_proc_status_uid_and_rss(&proc_dir) else {
+
+                scratch_path.clear();
+                scratch_path.push(&proc_dir);
+                scratch_path.push("stat");
+                let Some((comm, proc_ticks, start_ticks)) =
+                    read_proc_stat_with_buf(&scratch_path, &mut stat_buf)
+                else {
                     continue;
                 };
 
-                next_ticks.insert(pid, proc_ticks);
+                scratch_path.clear();
+                scratch_path.push(&proc_dir);
+                scratch_path.push("status");
+                let Some((uid, rss_kib)) =
+                    read_proc_status_with_buf(&scratch_path, &mut status_buf)
+                else {
+                    continue;
+                };
+
+                next_ticks.insert(pid, (start_ticks, proc_ticks));
                 let cpu_percent = if dt_secs >= 0.02
-                    && let Some(&prev_t) = self.prev_proc_ticks.get(&pid)
+                    && let Some(&(prev_start, prev_t)) = self.prev_proc_ticks.get(&pid)
+                    && prev_start == start_ticks
                     && proc_ticks >= prev_t
                 {
                     let delta_cpu_secs = ((proc_ticks - prev_t) as f64) / self.clk_tck;
@@ -2022,9 +2364,20 @@ impl ProcessSampler {
                     0.0
                 };
 
-                let cmdline = read_proc_cmdline(&proc_dir).unwrap_or_else(|| comm.clone());
-                let uses_drm_gpu =
-                    uid == current_uid && check_proc_uses_drm(&proc_dir.join("fd"));
+                scratch_path.clear();
+                scratch_path.push(&proc_dir);
+                scratch_path.push("cmdline");
+                let cmdline = read_proc_cmdline_with_buf(&scratch_path, &mut cmd_buf)
+                    .unwrap_or_else(|| comm.clone());
+
+                let uses_drm_gpu = if uid == current_uid {
+                    scratch_path.clear();
+                    scratch_path.push(&proc_dir);
+                    scratch_path.push("fd");
+                    check_proc_uses_drm(&scratch_path)
+                } else {
+                    false
+                };
 
                 entries.push(ProcessEntry {
                     pid,
@@ -2042,40 +2395,56 @@ impl ProcessSampler {
         self.prev_proc_ticks = next_ticks;
         self.prev_sampled_at = Some(now);
 
-        let mut by_cpu = entries.clone();
-        by_cpu.sort_by(|a, b| {
-            b.cpu_percent
-                .partial_cmp(&a.cpu_percent)
+        let mut cpu_order: Vec<usize> = (0..entries.len()).collect();
+        cpu_order.sort_unstable_by(|&a, &b| {
+            entries[b]
+                .cpu_percent
+                .partial_cmp(&entries[a].cpu_percent)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.rss_kib.cmp(&a.rss_kib))
+                .then_with(|| entries[b].rss_kib.cmp(&entries[a].rss_kib))
         });
-        by_cpu.truncate(limit);
+        let by_cpu: Vec<ProcessEntry> = cpu_order
+            .into_iter()
+            .take(limit)
+            .map(|idx| entries[idx].clone())
+            .collect();
 
-        let mut by_rss = entries;
-        by_rss.sort_by(|a, b| b.rss_kib.cmp(&a.rss_kib).then_with(|| a.pid.cmp(&b.pid)));
-        by_rss.truncate(limit);
+        entries.sort_unstable_by(|a, b| b.rss_kib.cmp(&a.rss_kib).then_with(|| a.pid.cmp(&b.pid)));
+        entries.truncate(limit);
 
-        (by_cpu, by_rss)
+        (by_cpu, entries)
     }
 }
 
-fn read_proc_stat_comm_and_ticks(proc_dir: &Path) -> Option<(String, u64)> {
-    let raw = fs::read_to_string(proc_dir.join("stat")).ok()?;
+fn read_proc_stat_with_buf(stat_path: &Path, buf: &mut String) -> Option<(String, u64, u64)> {
+    use std::io::Read;
+
+    buf.clear();
+    fs::File::open(stat_path).ok()?.read_to_string(buf).ok()?;
+    parse_proc_stat_fields(buf)
+}
+
+fn parse_proc_stat_fields(raw: &str) -> Option<(String, u64, u64)> {
     let open = raw.find('(')?;
     let (comm_and_before, after_paren) = raw.rsplit_once(") ")?;
     let comm = comm_and_before[open + 1..].to_string();
     let mut fields = after_paren.split_whitespace();
-    // Fields after `) `: 0=state, ..., 11=utime (field 14), 12=stime (field 15)
+    // Fields after `) `: 0=state, ..., 11=utime (14), 12=stime (15), ..., 19=starttime (22)
     let utime: u64 = fields.nth(11)?.parse().ok()?;
     let stime: u64 = fields.next()?.parse().ok()?;
-    Some((comm, utime.saturating_add(stime)))
+    let starttime: u64 = fields.nth(6)?.parse().ok()?;
+    Some((comm, utime.saturating_add(stime), starttime))
 }
 
-fn read_proc_status_uid_and_rss(proc_dir: &Path) -> Option<(u32, u64)> {
-    let raw = fs::read_to_string(proc_dir.join("status")).ok()?;
+fn read_proc_status_with_buf(status_path: &Path, buf: &mut String) -> Option<(u32, u64)> {
+    use std::io::Read;
+
+    buf.clear();
+    fs::File::open(status_path).ok()?.read_to_string(buf).ok()?;
     let mut uid = None;
     let mut rss_kib = 0_u64;
-    for line in raw.lines() {
+    let mut saw_rss = false;
+    for line in buf.lines() {
         if let Some(rest) = line.strip_prefix("Uid:") {
             uid = rest.split_whitespace().next()?.parse::<u32>().ok();
         } else if let Some(rest) = line.strip_prefix("VmRSS:") {
@@ -2084,17 +2453,33 @@ fn read_proc_status_uid_and_rss(proc_dir: &Path) -> Option<(u32, u64)> {
                 .next()
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
+            saw_rss = true;
+        }
+        if uid.is_some() && saw_rss {
+            break;
         }
     }
     Some((uid?, rss_kib))
 }
 
-fn read_proc_cmdline(proc_dir: &Path) -> Option<String> {
-    let bytes = fs::read(proc_dir.join("cmdline")).ok()?;
-    if bytes.is_empty() {
+fn read_proc_status_uid_and_rss(proc_dir: &Path) -> Option<(u32, u64)> {
+    let mut buf = String::with_capacity(1024);
+    read_proc_status_with_buf(&proc_dir.join("status"), &mut buf)
+}
+
+fn read_proc_cmdline_with_buf(cmdline_path: &Path, buf: &mut Vec<u8>) -> Option<String> {
+    use std::io::Read;
+
+    buf.clear();
+    fs::File::open(cmdline_path)
+        .ok()?
+        .take(4096)
+        .read_to_end(buf)
+        .ok()?;
+    if buf.is_empty() {
         return None;
     }
-    let parts: Vec<String> = bytes
+    let parts: Vec<String> = buf
         .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
         .take(8)
@@ -2302,12 +2687,14 @@ pub async fn systemctl_is_active(unit: &str, user_scope: bool) -> bool {
     if user_scope {
         cmd.arg("--user");
     }
-    let Ok(out) = cmd
-        .args(["is-active", unit])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .output()
-        .await
+    let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(4),
+        cmd.args(["is-active", unit])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await
     else {
         return false;
     };
@@ -2576,56 +2963,87 @@ const PROTECTED_SYSTEM_MOUNTPOINTS: &[&str] = &[
     "/.snapshots",
 ];
 
-/// Probe filesystem mounts (`statvfs`), NVMe thermals, and removable USB/NVMe drives (`lsblk -J -b`).
-pub async fn probe_storage_overview() -> StorageOverview {
-    let mut mounts = Vec::new();
-    let mut seen_mps = HashSet::new();
-    if let Ok(proc_mounts) = fs::read_to_string("/proc/mounts") {
-        for line in proc_mounts.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 3 {
-                continue;
-            }
-            let dev = parts[0];
-            let mp = parts[1];
-            let fstype = parts[2];
-            if !dev.starts_with("/dev/")
-                || matches!(fstype, "squashfs" | "tmpfs" | "devtmpfs" | "overlay")
-            {
-                continue;
-            }
-            let mp_path = PathBuf::from(mp);
-            if seen_mps.insert(mp_path.clone())
-                && let Ok(stat) = sample_disk_statvfs(&mp_path)
-            {
-                mounts.push(stat);
-            }
+/// Decode Linux `/proc/mounts` octal escape sequences (`\040` space, `\011` tab, `\012` newline, `\134` `\`).
+pub fn unescape_proc_mounts_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4].iter().all(|b| matches!(b, b'0'..=b'7'))
+        {
+            let val = ((bytes[i + 1] - b'0') << 6)
+                | ((bytes[i + 2] - b'0') << 3)
+                | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
     }
+    String::from_utf8_lossy(&out).into_owned()
+}
 
-    let nvme_thermals = crate::hardware::HardwareMonitor::new()
-        .sample()
-        .map(|s| s.nvme_temps)
-        .unwrap_or_default();
+/// Probe filesystem mounts (`statvfs`), NVMe thermals, and removable USB/NVMe drives (`lsblk -J -b`) concurrently.
+pub async fn probe_storage_overview() -> StorageOverview {
+    let sys_fut = tokio::task::spawn_blocking(|| {
+        let mut mounts = Vec::new();
+        let mut seen_mps = HashSet::new();
+        if let Ok(proc_mounts) = fs::read_to_string("/proc/mounts") {
+            for line in proc_mounts.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() < 3 {
+                    continue;
+                }
+                let dev = unescape_proc_mounts_field(parts[0]);
+                let mp = unescape_proc_mounts_field(parts[1]);
+                let fstype = parts[2];
+                if !dev.starts_with("/dev/")
+                    || matches!(fstype, "squashfs" | "tmpfs" | "devtmpfs" | "overlay")
+                {
+                    continue;
+                }
+                let mp_path = PathBuf::from(&mp);
+                if seen_mps.insert(mp_path.clone())
+                    && let Ok(stat) = sample_disk_statvfs(&mp_path)
+                {
+                    mounts.push(stat);
+                }
+            }
+        }
+        let nvme_thermals = sample_nvme_thermals_only();
+        (mounts, nvme_thermals)
+    });
 
-    let mut removable_drives = Vec::new();
-    if command_in_path("lsblk")
-        && let Ok(out) = Command::new("lsblk")
-            .args([
-                "-J",
-                "-b",
-                "-o",
-                "PATH,LABEL,FSTYPE,SIZE,MOUNTPOINT,RM,HOTPLUG,TYPE",
-            ])
-            .stdin(Stdio::null())
-            .output()
+    let lsblk_fut = async {
+        let mut removable_drives = Vec::new();
+        if command_in_path("lsblk")
+            && let Ok(Ok(out)) = tokio::time::timeout(
+                Duration::from_secs(3),
+                Command::new("lsblk")
+                    .args([
+                        "-J",
+                        "-b",
+                        "-o",
+                        "PATH,LABEL,FSTYPE,SIZE,MOUNTPOINT,RM,HOTPLUG,TYPE",
+                    ])
+                    .stdin(Stdio::null())
+                    .output(),
+            )
             .await
-        && out.status.success()
-        && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout)
-        && let Some(devs) = val.get("blockdevices").and_then(Value::as_array)
-    {
-        collect_lsblk_removable(devs, &mut removable_drives);
-    }
+            && out.status.success()
+            && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout)
+            && let Some(devs) = val.get("blockdevices").and_then(Value::as_array)
+        {
+            collect_lsblk_removable(devs, &mut removable_drives);
+        }
+        removable_drives
+    };
+
+    let (sys_res, removable_drives) = tokio::join!(sys_fut, lsblk_fut);
+    let (mounts, nvme_thermals) = sys_res.unwrap_or_default();
 
     StorageOverview {
         mounts,
@@ -2732,12 +3150,12 @@ pub async fn udisks2_mount_removable(block_dev: &str) -> Result<String, SystemOp
 /// refusing protected OS partitions (`/`, `/boot`, `/home`, `/usr`, `/var`).
 pub async fn udisks2_unmount_removable(block_dev: &str) -> Result<(), SystemOpsError> {
     let dev_name = validate_removable_block_dev(block_dev)?;
-    if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+    if let Ok(mounts) = tokio::fs::read_to_string("/proc/mounts").await {
         for line in mounts.lines() {
             let mut parts = line.split_whitespace();
-            let dev = parts.next().unwrap_or("");
-            let mp = parts.next().unwrap_or("");
-            if dev == block_dev && PROTECTED_SYSTEM_MOUNTPOINTS.contains(&mp) {
+            let dev = unescape_proc_mounts_field(parts.next().unwrap_or(""));
+            let mp = unescape_proc_mounts_field(parts.next().unwrap_or(""));
+            if dev == block_dev && PROTECTED_SYSTEM_MOUNTPOINTS.contains(&mp.as_str()) {
                 return Err(SystemOpsError::PermissionDenied(format!(
                     "refusing to unmount protected system partition {mp}"
                 )));
@@ -3063,62 +3481,81 @@ pub fn build_terminal_install_command(
     Ok(argv)
 }
 
-/// Read-only Arch Linux package inventory (`pacman -Q` / `/var/lib/pacman/local`, `pacman -Qtdq`, `checkupdates`).
+/// Read-only Arch Linux package inventory (`pacman -Q` / `/var/lib/pacman/local`, `pacman -Qtdq`, `checkupdates`)
+/// executed concurrently with bounded timeouts.
 pub async fn probe_arch_packages(run_checkupdates: bool) -> ArchPackageReport {
-    let installed_count = fs::read_dir("/var/lib/pacman/local")
-        .map(|it| {
-            it.flatten()
-                .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
-                .count()
-        })
-        .unwrap_or(0);
+    let local_fut = tokio::task::spawn_blocking(|| {
+        let installed_count = fs::read_dir("/var/lib/pacman/local")
+            .map(|it| {
+                it.flatten()
+                    .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+                    .count()
+            })
+            .unwrap_or(0);
+        let (pacman_cache_bytes, _) = measure_dir_non_symlink(Path::new("/var/cache/pacman/pkg"));
+        let aur_helper = if command_in_path("paru") {
+            Some("paru".to_string())
+        } else if command_in_path("yay") {
+            Some("yay".to_string())
+        } else {
+            None
+        };
+        let optional_tools = detect_optional_tools();
+        (installed_count, pacman_cache_bytes, aur_helper, optional_tools)
+    });
 
-    let orphan_packages = if command_in_path("pacman")
-        && let Ok(out) = Command::new("pacman")
-            .arg("-Qtdq")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
+    let orphan_fut = async {
+        if command_in_path("pacman")
+            && let Ok(Ok(out)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                Command::new("pacman")
+                    .arg("-Qtdq")
+                    .env("LC_ALL", "C")
+                    .stdin(Stdio::null())
+                    .output(),
+            )
             .await
-        && out.status.success()
-    {
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect()
-    } else {
-        Vec::new()
+            && out.status.success()
+        {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        }
     };
 
-    let (pacman_cache_bytes, _) = measure_dir_non_symlink(Path::new("/var/cache/pacman/pkg"));
-
-    let pending_repo_updates = if run_checkupdates && command_in_path("checkupdates")
-        && let Ok(out) = Command::new("checkupdates")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
+    let updates_fut = async {
+        if run_checkupdates
+            && command_in_path("checkupdates")
+            && let Ok(Ok(out)) = tokio::time::timeout(
+                Duration::from_secs(10),
+                Command::new("checkupdates")
+                    .env("LC_ALL", "C")
+                    .stdin(Stdio::null())
+                    .output(),
+            )
             .await
-        && out.status.success()
-    {
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect()
-    } else {
-        Vec::new()
+            && out.status.success()
+        {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        }
     };
 
-    let aur_helper = if command_in_path("paru") {
-        Some("paru".to_string())
-    } else if command_in_path("yay") {
-        Some("yay".to_string())
-    } else {
-        None
-    };
+    let (local_res, orphan_packages, pending_repo_updates) =
+        tokio::join!(local_fut, orphan_fut, updates_fut);
+    let (installed_count, pacman_cache_bytes, aur_helper, optional_tools) =
+        local_res.unwrap_or_default();
 
     ArchPackageReport {
         installed_count,
@@ -3126,7 +3563,7 @@ pub async fn probe_arch_packages(run_checkupdates: bool) -> ArchPackageReport {
         pacman_cache_bytes,
         pending_repo_updates,
         aur_helper,
-        optional_tools: detect_optional_tools(),
+        optional_tools,
     }
 }
 
@@ -3389,15 +3826,24 @@ pub fn generate_unified_diff(old_text: &str, new_text: &str, label: &str) -> Str
             j += 1;
         }
     } else {
-        for line in a {
+        const MAX_DIFF_FALLBACK_LINES: usize = 2_000;
+        let cap_a = a.len().min(MAX_DIFF_FALLBACK_LINES);
+        for line in &a[..cap_a] {
             out.push('-');
             out.push_str(line);
             out.push('\n');
         }
-        for line in b {
+        if a.len() > cap_a {
+            out.push_str(&format!("-... ({} more removed lines truncated)\n", a.len() - cap_a));
+        }
+        let cap_b = b.len().min(MAX_DIFF_FALLBACK_LINES);
+        for line in &b[..cap_b] {
             out.push('+');
             out.push_str(line);
             out.push('\n');
+        }
+        if b.len() > cap_b {
+            out.push_str(&format!("+... ({} more added lines truncated)\n", b.len() - cap_b));
         }
     }
 
@@ -3707,41 +4153,40 @@ impl ConfigFilesManager {
                 serde_json::from_str::<Value>(proposed_text)?;
             }
             ConfigSyntaxKind::IniOrConf | ConfigSyntaxKind::Toml => {
-                for (idx, raw) in proposed_text.lines().enumerate() {
-                    let trimmed = raw.trim();
-                    if trimmed.starts_with('[') && !trimmed.contains(']') {
-                        return Err(SystemOpsError::Validation(format!(
-                            "unclosed section header on line {}",
-                            idx + 1
-                        )));
-                    }
-                }
+                validate_toml_or_ini(
+                    proposed_text,
+                    matches!(entry.syntax, ConfigSyntaxKind::Toml),
+                )?;
             }
             ConfigSyntaxKind::Kdl => {
-                // Stage a temporary copy of `niri_dir`, substitute the proposed file, and run `niri validate -c`!
+                // Stage a `0o700` temporary copy of `niri_dir`, substitute the proposed file, and run `niri validate -c`!
                 if command_in_path("niri") {
-                    let stage_dir = env::temp_dir().join(format!(
-                        "selandia-kdl-stage-{}-{}",
-                        std::process::id(),
-                        current_unix_ms()
-                    ));
-                    copy_kdl_tree(&self.niri_dir, &stage_dir)?;
-                    let rel = entry
-                        .path
-                        .strip_prefix(&self.niri_dir)
-                        .unwrap_or_else(|_| Path::new("staged.kdl"));
-                    let staged_target = stage_dir.join(rel);
-                    if let Some(p) = staged_target.parent() {
-                        fs::create_dir_all(p)?;
-                    }
-                    fs::write(&staged_target, proposed_text.as_bytes())?;
-                    let check_root = if stage_dir.join("config.kdl").is_file() {
-                        stage_dir.join("config.kdl")
-                    } else {
-                        staged_target
-                    };
+                    let niri_dir = self.niri_dir.clone();
+                    let entry_path = entry.path.clone();
+                    let proposed_bytes = proposed_text.as_bytes().to_vec();
+                    let (stage_guard, check_root) = tokio::task::spawn_blocking(move || {
+                        let stage = create_unique_stage_dir("selandia-kdl-stage")?;
+                        copy_kdl_tree(&niri_dir, &stage.0)?;
+                        let rel = entry_path
+                            .strip_prefix(&niri_dir)
+                            .unwrap_or_else(|_| Path::new("staged.kdl"));
+                        let staged_target = stage.0.join(rel);
+                        if let Some(p) = staged_target.parent() {
+                            fs::create_dir_all(p)?;
+                        }
+                        fs::write(&staged_target, &proposed_bytes)?;
+                        let check_root = if stage.0.join("config.kdl").is_file() {
+                            stage.0.join("config.kdl")
+                        } else {
+                            staged_target
+                        };
+                        Ok::<_, std::io::Error>((stage, check_root))
+                    })
+                    .await
+                    .map_err(|e| SystemOpsError::Io(std::io::Error::other(e.to_string())))??;
+
                     let res = validate_niri_config(&check_root).await;
-                    let _ = fs::remove_dir_all(&stage_dir);
+                    drop(stage_guard);
                     res?;
                 }
             }
@@ -3761,17 +4206,20 @@ impl ConfigFilesManager {
 
         let backup_meta = if entry.path.is_file() {
             let old_bytes = fs::read(&entry.path)?;
-            let ts_ms = current_unix_ms();
             let spec_dir = self.backups_root.join(sanitize_backup_dir_name(spec_id));
             fs::create_dir_all(&spec_dir)?;
-            let backup_id = format!("{ts_ms}.bak");
+            let mut backup_ts = current_unix_ms();
+            while spec_dir.join(format!("{backup_ts}.bak")).exists() {
+                backup_ts = backup_ts.saturating_add(1);
+            }
+            let backup_id = format!("{backup_ts}.bak");
             let backup_path = spec_dir.join(&backup_id);
             atomic_write_file(&backup_path, &old_bytes, 0o600)?;
             prune_old_backups(&spec_dir, MAX_CONFIG_BACKUPS_PER_SPEC);
             Some(ConfigBackupMeta {
                 backup_id,
                 spec_id: spec_id.to_string(),
-                created_at_ms: ts_ms,
+                created_at_ms: backup_ts,
                 backup_path,
                 byte_len: old_bytes.len() as u64,
             })
@@ -3830,9 +4278,197 @@ impl ConfigFilesManager {
         let text = fs::read_to_string(&latest.backup_path)?;
         self.validate_proposed_content(spec_id, &text).await?;
         atomic_write_file(&entry.path, text.as_bytes(), 0o644)?;
-        let _ = fs::remove_file(&latest.backup_path);
         Ok(latest)
     }
+}
+
+fn strip_toml_ini_comment(raw: &str, allow_semicolon_comment: bool) -> &str {
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut escaped = false;
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_dq {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_dq = false;
+            }
+        } else if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+        } else if b == b'"' {
+            in_dq = true;
+        } else if b == b'\'' {
+            in_sq = true;
+        } else if b == b'#' || (allow_semicolon_comment && b == b';') {
+            return raw[..i].trim();
+        }
+        i += 1;
+    }
+    raw.trim()
+}
+
+fn validate_toml_or_ini(text: &str, strict_toml: bool) -> Result<(), SystemOpsError> {
+    let mut bracket_depth: i32 = 0;
+    let mut brace_depth: i32 = 0;
+    let mut in_multiline_dq = false;
+    let mut in_multiline_sq = false;
+
+    for (idx, raw) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        if in_multiline_dq {
+            if raw.contains("\"\"\"") {
+                in_multiline_dq = false;
+            }
+            continue;
+        }
+        if in_multiline_sq {
+            if raw.contains("'''") {
+                in_multiline_sq = false;
+            }
+            continue;
+        }
+
+        let line = strip_toml_ini_comment(raw, !strict_toml);
+        if line.is_empty() {
+            continue;
+        }
+
+        // Check multiline string openings before single-line syntax rules
+        if strict_toml && (line.contains("\"\"\"") || line.contains("'''")) {
+            let dq_cnt = line.matches("\"\"\"").count();
+            let sq_cnt = line.matches("'''").count();
+            if dq_cnt % 2 == 1 {
+                in_multiline_dq = true;
+            }
+            if sq_cnt % 2 == 1 {
+                in_multiline_sq = true;
+            }
+        } else {
+            // Verify single-line quote balance outside multiline strings
+            let mut in_dq = false;
+            let mut in_sq = false;
+            let mut escaped = false;
+            for b in line.bytes() {
+                if in_dq {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_dq = false;
+                    }
+                } else if in_sq {
+                    if b == b'\'' {
+                        in_sq = false;
+                    }
+                } else if b == b'"' {
+                    in_dq = true;
+                } else if b == b'\'' {
+                    in_sq = true;
+                }
+            }
+            if in_dq || in_sq {
+                return Err(SystemOpsError::Validation(format!(
+                    "unclosed string literal on line {line_no}"
+                )));
+            }
+        }
+
+        if bracket_depth == 0 && brace_depth == 0 && line.starts_with('[') {
+            if strict_toml && line.starts_with("[[") {
+                if !line.ends_with("]]") || line.len() <= 4 {
+                    return Err(SystemOpsError::Validation(format!(
+                        "invalid TOML array-of-tables header on line {line_no}"
+                    )));
+                }
+            } else if !line.ends_with(']') || line.len() <= 2 {
+                return Err(SystemOpsError::Validation(format!(
+                    "unclosed or empty section header on line {line_no}"
+                )));
+            }
+            continue;
+        }
+
+        if bracket_depth == 0 && brace_depth == 0 {
+            if let Some((lhs, _rhs)) = line.split_once('=') {
+                if lhs.trim().is_empty() {
+                    return Err(SystemOpsError::Validation(format!(
+                        "missing key before '=' on line {line_no}"
+                    )));
+                }
+            } else if strict_toml {
+                return Err(SystemOpsError::Validation(format!(
+                    "expected key = value assignment on line {line_no}"
+                )));
+            }
+        }
+
+        if strict_toml {
+            let mut in_dq = false;
+            let mut in_sq = false;
+            let mut escaped = false;
+            for b in line.bytes() {
+                if in_dq {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_dq = false;
+                    }
+                    continue;
+                }
+                if in_sq {
+                    if b == b'\'' {
+                        in_sq = false;
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' => in_dq = true,
+                    b'\'' => in_sq = true,
+                    b'[' => bracket_depth += 1,
+                    b']' => {
+                        bracket_depth -= 1;
+                        if bracket_depth < 0 {
+                            return Err(SystemOpsError::Validation(format!(
+                                "unexpected ']' on line {line_no}"
+                            )));
+                        }
+                    }
+                    b'{' => brace_depth += 1,
+                    b'}' => {
+                        brace_depth -= 1;
+                        if brace_depth < 0 {
+                            return Err(SystemOpsError::Validation(format!(
+                                "unexpected '}}' on line {line_no}"
+                            )));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if in_multiline_dq || in_multiline_sq {
+        return Err(SystemOpsError::Validation(
+            "unclosed multiline string literal".into(),
+        ));
+    }
+    if bracket_depth != 0 || brace_depth != 0 {
+        return Err(SystemOpsError::Validation(
+            "unbalanced '[' or '{' container in configuration".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn sanitize_backup_dir_name(spec_id: &str) -> String {
@@ -3852,14 +4488,22 @@ fn prune_old_backups(spec_dir: &Path, keep: usize) {
     let Ok(entries) = fs::read_dir(spec_dir) else {
         return;
     };
-    let mut files: Vec<PathBuf> = entries
+    let mut files: Vec<(u64, PathBuf)> = entries
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bak"))
+        .map(|p| {
+            let ts = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            (ts, p)
+        })
         .collect();
-    files.sort();
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     if files.len() > keep {
-        for old in &files[..files.len() - keep] {
+        for (_, old) in &files[..files.len() - keep] {
             let _ = fs::remove_file(old);
         }
     }
@@ -3875,6 +4519,9 @@ fn copy_kdl_tree(src_root: &Path, dst_root: &Path) -> std::io::Result<()> {
         let path = entry.path();
         let dst = dst_root.join(entry.file_name());
         let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
         if ft.is_dir() {
             copy_kdl_tree(&path, &dst)?;
         } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("kdl") {
@@ -3948,35 +4595,104 @@ pub struct SystemHealthAuditReport {
 /// 7. Security & Polkit
 pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditReport {
     let mut items = Vec::with_capacity(14);
+    let niri_dir_owned = niri_dir.to_path_buf();
 
-    // --- Layer 1: Compositor & KDL ---
-    let root_kdl = niri_dir.join("config.kdl");
-    let (kdl_sev, kdl_zh, kdl_en) = if !root_kdl.is_file() {
-        (
-            AuditSeverity::Warn,
-            "未检测到 config.kdl 主配置文件".to_string(),
-            "config.kdl main file not found".to_string(),
-        )
-    } else if !command_in_path("niri") {
-        (
-            AuditSeverity::Warn,
-            "未检测到 niri 可执行程序".to_string(),
-            "niri binary not found in PATH".to_string(),
-        )
-    } else {
-        match validate_niri_config(&root_kdl).await {
-            Ok(()) => (
-                AuditSeverity::Ok,
-                "config.kdl 及所有子模块通过语法校验".to_string(),
-                "config.kdl and all included KDL modules passed validation".to_string(),
-            ),
-            Err(err) => (
-                AuditSeverity::Error,
-                format!("KDL 语法校验失败：{err}"),
-                format!("KDL validation failed: {err}"),
-            ),
+    // Run independent layer probes concurrently so total audit latency tracks the slowest check, not their sum.
+    let layer1_fut = async {
+        let root_kdl = niri_dir_owned.join("config.kdl");
+        if !root_kdl.is_file() {
+            (
+                AuditSeverity::Warn,
+                "未检测到 config.kdl 主配置文件".to_string(),
+                "config.kdl main file not found".to_string(),
+            )
+        } else if !command_in_path("niri") {
+            (
+                AuditSeverity::Warn,
+                "未检测到 niri 可执行程序".to_string(),
+                "niri binary not found in PATH".to_string(),
+            )
+        } else {
+            match tokio::time::timeout(Duration::from_secs(4), validate_niri_config(&root_kdl)).await {
+                Ok(Ok(())) => (
+                    AuditSeverity::Ok,
+                    "config.kdl 及所有子模块通过语法校验".to_string(),
+                    "config.kdl and all included KDL modules passed validation".to_string(),
+                ),
+                Ok(Err(err)) => (
+                    AuditSeverity::Error,
+                    format!("KDL 语法校验失败：{err}"),
+                    format!("KDL validation failed: {err}"),
+                ),
+                Err(_) => (
+                    AuditSeverity::Warn,
+                    "KDL 语法校验超时".to_string(),
+                    "KDL validation timed out".to_string(),
+                ),
+            }
         }
     };
+
+    let sync_probes_fut = tokio::task::spawn_blocking(|| {
+        let gpus = discover_gpus();
+        let has_vaapi_ihd = Path::new("/usr/lib/dri/iHD_drv_video.so").is_file();
+        let has_xe_psr_guard = has_active_xe_psr_guard();
+        let pulse_ver = pulse_library_version();
+        let fcitx_installed = command_in_path("fcitx5");
+        let fonts_present =
+            Path::new("/usr/share/fonts").is_dir() || Path::new("/usr/local/share/fonts").is_dir();
+        let swaps = fs::read_to_string("/proc/swaps").unwrap_or_default();
+        let zram_active = swaps.contains("/dev/zram");
+        let swappiness = fs::read_to_string("/proc/sys/vm/swappiness")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(60);
+        let btrfs_async_discard = fs::read_to_string("/proc/mounts")
+            .map(|m| {
+                m.lines()
+                    .any(|l| l.contains(" btrfs ") && l.contains("discard=async"))
+            })
+            .unwrap_or(false);
+        (
+            gpus,
+            has_vaapi_ihd,
+            has_xe_psr_guard,
+            pulse_ver,
+            fcitx_installed,
+            fonts_present,
+            zram_active,
+            swappiness,
+            btrfs_async_discard,
+        )
+    });
+
+    let (
+        (kdl_sev, kdl_zh, kdl_en),
+        sync_res,
+        (pw_ok, wp_ok, portal_ok, sec, polkitd_ok),
+    ) = tokio::join!(layer1_fut, sync_probes_fut, async {
+        tokio::join!(
+            systemctl_is_active("pipewire.service", true),
+            systemctl_is_active("wireplumber.service", true),
+            systemctl_is_active("xdg-desktop-portal.service", true),
+            probe_remote_and_security(),
+            systemctl_is_active("polkit.service", false),
+        )
+    });
+
+    let (
+        gpus,
+        has_vaapi_ihd,
+        has_xe_psr_guard,
+        pulse_ver,
+        fcitx_installed,
+        fonts_present,
+        zram_active,
+        swappiness,
+        btrfs_async_discard,
+    ) = sync_res.unwrap_or_else(|_| (Vec::new(), false, false, "unknown".into(), false, false, false, 60, false));
+
+    // --- Layer 1: Compositor & KDL ---
     items.push(HealthAuditItem {
         layer_index: 1,
         layer_zh: "合成器与 KDL 配置".to_string(),
@@ -3991,9 +4707,6 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
     });
 
     // --- Layer 2: GPU `xe` & VA-API ---
-    let gpus = discover_gpus();
-    let has_vaapi_ihd = Path::new("/usr/lib/dri/iHD_drv_video.so").is_file();
-    let has_xe_psr_guard = has_active_xe_psr_guard();
     let (gpu_sev, gpu_zh, gpu_en) = if let Some(primary) = gpus.first() {
         let render_ok = primary.render_node.is_some();
         let sev = if render_ok && (primary.driver != "xe" || has_vaapi_ihd) {
@@ -4047,11 +4760,6 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
     });
 
     // --- Layer 3: Audio PipeWire ---
-    let (pw_ok, wp_ok) = tokio::join!(
-        systemctl_is_active("pipewire.service", true),
-        systemctl_is_active("wireplumber.service", true),
-    );
-    let pulse_ver = pulse_library_version();
     let audio_ok = pw_ok && wp_ok && pulse_ver != "unknown";
     items.push(HealthAuditItem {
         layer_index: 3,
@@ -4082,7 +4790,6 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
 
     // --- Layer 4: Portal & D-Bus ---
     let dbus_ok = env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty());
-    let portal_ok = systemctl_is_active("xdg-desktop-portal.service", true).await;
     items.push(HealthAuditItem {
         layer_index: 4,
         layer_zh: "桌面门户与会话总线".to_string(),
@@ -4109,9 +4816,6 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
     });
 
     // --- Layer 5: Fonts & Fcitx5 ---
-    let fcitx_installed = command_in_path("fcitx5");
-    let fonts_present =
-        Path::new("/usr/share/fonts").is_dir() || Path::new("/usr/local/share/fonts").is_dir();
     items.push(HealthAuditItem {
         layer_index: 5,
         layer_zh: "字体渲染与输入法".to_string(),
@@ -4138,18 +4842,6 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
     });
 
     // --- Layer 6: Storage & Swap/ZRAM ---
-    let swaps = fs::read_to_string("/proc/swaps").unwrap_or_default();
-    let zram_active = swaps.contains("/dev/zram");
-    let swappiness = fs::read_to_string("/proc/sys/vm/swappiness")
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(60);
-    let btrfs_async_discard = fs::read_to_string("/proc/mounts")
-        .map(|m| {
-            m.lines()
-                .any(|l| l.contains(" btrfs ") && l.contains("discard=async"))
-        })
-        .unwrap_or(false);
     items.push(HealthAuditItem {
         layer_index: 6,
         layer_zh: "存储与压缩交换内存".to_string(),
@@ -4178,8 +4870,6 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
     });
 
     // --- Layer 7: Security & Polkit ---
-    let sec = probe_remote_and_security().await;
-    let polkitd_ok = systemctl_is_active("polkit.service", false).await;
     let firewall_ok = (sec.ufw_service_active && sec.ufw_conf_enabled == Some(true))
         || sec.firewalld_active;
     items.push(HealthAuditItem {
@@ -4283,129 +4973,148 @@ pub async fn restore_factory_defaults_transactional(
     niri_dir: &Path,
     state_dir: &Path,
 ) -> Result<FactoryResetOutcome, SystemOpsError> {
+    static SNAP_SEQ: AtomicU64 = AtomicU64::new(1);
     let ts_ms = current_unix_ms();
-    let snap_dir = state_dir
-        .join("recovery-snapshots")
-        .join(format!("factory-{ts_ms}"));
-    fs::create_dir_all(&snap_dir)?;
+    let seq = SNAP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let snap_id = format!("factory-{ts_ms}-{seq}");
+    let snap_dir = state_dir.join("recovery-snapshots").join(&snap_id);
+    let snap_dir_clone = snap_dir.clone();
+    let niri_dir_owned = niri_dir.to_path_buf();
+    let state_dir_owned = state_dir.to_path_buf();
 
-    let desktop_kdl_path = niri_dir.join("conf/desktop-settings.kdl");
-    let appearance_path = state_dir.join("appearance.json");
-    let perf_path = state_dir.join("performance.json");
-    let power_path = state_dir.join("power.json");
-    let night_path = state_dir.join("night-light.json");
+    let (previous_contents, preserved_guards, reset_files) =
+        tokio::task::spawn_blocking(move || -> Result<_, SystemOpsError> {
+            fs::create_dir_all(snap_dir_clone.parent().unwrap_or(Path::new(".")))?;
+            fs::DirBuilder::new().mode(0o700).create(&snap_dir_clone)?;
 
-    let managed_targets = [
-        ("desktop-settings.kdl", &desktop_kdl_path),
-        ("appearance.json", &appearance_path),
-        ("performance.json", &perf_path),
-        ("power.json", &power_path),
-        ("night-light.json", &night_path),
-    ];
+            let desktop_kdl_path = niri_dir_owned.join("conf/desktop-settings.kdl");
+            let appearance_path = state_dir_owned.join("appearance.json");
+            let perf_path = state_dir_owned.join("performance.json");
+            let power_path = state_dir_owned.join("power.json");
+            let night_path = state_dir_owned.join("night-light.json");
 
-    // 1. Capture pre-reset snapshot & in-memory rollback buffers
-    let mut previous_contents: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
-    for (name, path) in &managed_targets {
-        if path.is_file() {
-            let bytes = fs::read(path)?;
-            atomic_write_file(&snap_dir.join(name), &bytes, 0o600)?;
-            previous_contents.push(((*path).clone(), Some(bytes)));
-        } else {
-            previous_contents.push(((*path).clone(), None));
-        }
-    }
+            let managed_targets: [(&str, &PathBuf, u32); 5] = [
+                ("desktop-settings.kdl", &desktop_kdl_path, 0o644),
+                ("appearance.json", &appearance_path, 0o644),
+                ("performance.json", &perf_path, 0o600),
+                ("power.json", &power_path, 0o600),
+                ("night-light.json", &night_path, 0o600),
+            ];
 
-    let manifest = json!({
-        "id": format!("factory-{ts_ms}"),
-        "created_at_ms": ts_ms,
-        "reason": "before-factory-defaults",
-        "sha256": sha256_hex(ts_ms.to_string().as_bytes()),
-    });
-    atomic_write_file(
-        &snap_dir.join("manifest.json"),
-        &serde_json::to_vec_pretty(&manifest)?,
-        0o600,
-    )?;
-
-    // 2. Record preserved monitor & hardware render guard files (untouched!)
-    let mut preserved_guards = Vec::new();
-    for guard_rel in [
-        "conf/display-settings.kdl",
-        "monitor.kdl",
-        "conf/00-environment.kdl",
-        "conf/local.kdl",
-    ] {
-        let p = niri_dir.join(guard_rel);
-        if p.is_file() {
-            preserved_guards.push(p);
-        }
-    }
-
-    // 3. Apply clean factory defaults
-    let default_desktop_kdl =
-        "// Managed by Selandia native desktop settings.\n\ninput {\n    focus-follows-mouse max-scroll-amount=\"0%\"\n}\n";
-    let default_appearance = AppearanceConfigFile::default();
-    let default_perf = json!({
-        "mode": "balanced",
-        "work_mode": "balanced",
-        "auto_dynamic": true,
-        "gaming_vrr": true,
-        "gaming_low_latency_audio": true,
-        "gaming_auto_dnd": true,
-        "gaming_mute_wallpaper": true,
-        "gaming_pause_wallpaper": true
-    });
-    let default_power = json!({
-        "lock_minutes": 10,
-        "screen_minutes": 15,
-        "suspend_minutes": 30
-    });
-    let default_night = json!({
-        "enabled": false,
-        "kelvin": 4200,
-        "schedule": false,
-        "start_hour": 21,
-        "end_hour": 7
-    });
-
-    let apply_res: Result<(), SystemOpsError> = async {
-        atomic_write_file(&desktop_kdl_path, default_desktop_kdl.as_bytes(), 0o644)?;
-        default_appearance.save_to(&appearance_path)?;
-        atomic_write_file(&perf_path, &serde_json::to_vec_pretty(&default_perf)?, 0o600)?;
-        atomic_write_file(&power_path, &serde_json::to_vec_pretty(&default_power)?, 0o600)?;
-        atomic_write_file(&night_path, &serde_json::to_vec_pretty(&default_night)?, 0o600)?;
-
-        let root_cfg = niri_dir.join("config.kdl");
-        let validate_target = if root_cfg.is_file() {
-            &root_cfg
-        } else {
-            &desktop_kdl_path
-        };
-        if command_in_path("niri") {
-            validate_niri_config(validate_target).await?;
-        }
-        Ok(())
-    }
-    .await;
-
-    if let Err(err) = apply_res {
-        // Atomic rollback of all touched files!
-        for (path, prev) in previous_contents {
-            match prev {
-                Some(bytes) => {
-                    let _ = atomic_write_file(&path, &bytes, 0o644);
-                }
-                None => {
-                    let _ = fs::remove_file(&path);
+            // 1. Capture pre-reset snapshot & in-memory rollback buffers with original modes
+            let mut previous_contents: Vec<(PathBuf, u32, Option<Vec<u8>>)> = Vec::new();
+            for (name, path, fallback_mode) in &managed_targets {
+                if path.is_file() {
+                    let existing_mode = fs::metadata(path)
+                        .map(|m| m.permissions().mode() & 0o777)
+                        .unwrap_or(*fallback_mode);
+                    let bytes = fs::read(path)?;
+                    atomic_write_file(&snap_dir_clone.join(name), &bytes, 0o600)?;
+                    previous_contents.push(((*path).clone(), existing_mode, Some(bytes)));
+                } else {
+                    previous_contents.push(((*path).clone(), *fallback_mode, None));
                 }
             }
-        }
+
+            let manifest = json!({
+                "id": snap_id,
+                "created_at_ms": ts_ms,
+                "reason": "before-factory-defaults",
+                "sha256": sha256_hex(ts_ms.to_string().as_bytes()),
+            });
+            atomic_write_file(
+                &snap_dir_clone.join("manifest.json"),
+                &serde_json::to_vec_pretty(&manifest)?,
+                0o600,
+            )?;
+
+            // 2. Record preserved monitor & hardware render guard files (untouched!)
+            let mut preserved_guards = Vec::new();
+            for guard_rel in [
+                "conf/display-settings.kdl",
+                "monitor.kdl",
+                "conf/00-environment.kdl",
+                "conf/local.kdl",
+            ] {
+                let p = niri_dir_owned.join(guard_rel);
+                if p.is_file() {
+                    preserved_guards.push(p);
+                }
+            }
+
+            // 3. Apply clean factory defaults
+            let default_desktop_kdl =
+                "// Managed by Selandia native desktop settings.\n\ninput {\n    focus-follows-mouse max-scroll-amount=\"0%\"\n}\n";
+            let default_appearance = AppearanceConfigFile::default();
+            let default_perf = json!({
+                "mode": "balanced",
+                "work_mode": "balanced",
+                "auto_dynamic": true,
+                "gaming_vrr": true,
+                "gaming_low_latency_audio": true,
+                "gaming_auto_dnd": true,
+                "gaming_mute_wallpaper": true,
+                "gaming_pause_wallpaper": true
+            });
+            let default_power = json!({
+                "lock_minutes": 10,
+                "screen_minutes": 15,
+                "suspend_minutes": 30
+            });
+            let default_night = json!({
+                "enabled": false,
+                "kelvin": 4200,
+                "schedule": false,
+                "start_hour": 21,
+                "end_hour": 7
+            });
+
+            atomic_write_file(&desktop_kdl_path, default_desktop_kdl.as_bytes(), 0o644)?;
+            default_appearance.save_to(&appearance_path)?;
+            atomic_write_file(&perf_path, &serde_json::to_vec_pretty(&default_perf)?, 0o600)?;
+            atomic_write_file(&power_path, &serde_json::to_vec_pretty(&default_power)?, 0o600)?;
+            atomic_write_file(&night_path, &serde_json::to_vec_pretty(&default_night)?, 0o600)?;
+
+            let reset_files = managed_targets.iter().map(|(_, p, _)| (*p).clone()).collect();
+            Ok((previous_contents, preserved_guards, reset_files))
+        })
+        .await
+        .map_err(|e| SystemOpsError::Io(std::io::Error::other(e.to_string())))??;
+
+    let root_cfg = niri_dir.join("config.kdl");
+    let desktop_kdl_path = niri_dir.join("conf/desktop-settings.kdl");
+    let validate_target = if root_cfg.is_file() {
+        &root_cfg
+    } else {
+        &desktop_kdl_path
+    };
+    let validation_res = if command_in_path("niri") {
+        validate_niri_config(validate_target).await.map_err(SystemOpsError::from)
+    } else {
+        Ok(())
+    };
+
+    if let Err(err) = validation_res {
+        // Atomic rollback of all touched files with their original permissions!
+        let _ = tokio::task::spawn_blocking(move || {
+            for (path, orig_mode, prev) in previous_contents {
+                match prev {
+                    Some(bytes) => {
+                        let _ = atomic_write_file(&path, &bytes, orig_mode);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        })
+        .await;
         return Err(err);
     }
 
     Ok(FactoryResetOutcome {
         snapshot_dir: snap_dir,
-        reset_files: managed_targets.iter().map(|(_, p)| (*p).clone()).collect(),
+        reset_files,
         preserved_guards,
     })
 }
@@ -4715,6 +5424,249 @@ mod tests {
             env_guard,
             "hardware render environment guard must be 100% preserved"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn kdl_roundtrip_false_booleans_urls_theme_focus_ring_and_regex_depth_limit_work() {
+        // 1. InputSettingsKdl: disabling numlock / touchpad_* / workspace-auto-back-and-forth must survive roundtrip!
+        let custom_in = InputSettingsKdl {
+            numlock: false,
+            touchpad_tap: false,
+            touchpad_dwt: false,
+            touchpad_natural_scroll: false,
+            workspace_auto_back_and_forth: false,
+            cursor_hide_when_typing: false,
+            ..InputSettingsKdl::default()
+        };
+        let rendered_in = custom_in.render_kdl().unwrap();
+        let reparsed_in = InputSettingsKdl::parse_kdl(&rendered_in);
+        assert!(!reparsed_in.numlock);
+        assert!(!reparsed_in.touchpad_tap);
+        assert!(!reparsed_in.touchpad_dwt);
+        assert!(!reparsed_in.touchpad_natural_scroll);
+        assert!(!reparsed_in.workspace_auto_back_and_forth);
+        assert!(!reparsed_in.cursor_hide_when_typing);
+
+        // 2. DesktopSettingsKdl: quote-aware `//` comment stripping preserves URLs, `always_center_single_column=false`
+        // survives roundtrip, and default focus-ring does NOT emit `width 3` over theme.kdl.
+        let custom_desk = DesktopSettingsKdl {
+            always_center_single_column: false,
+            focus_ring_enabled: true,
+            focus_ring_width: 3,
+            focus_ring_explicit: false,
+            startup_commands: vec![vec![
+                "xdg-open".to_string(),
+                "https://example.com/a//b".to_string(),
+            ]],
+            ..DesktopSettingsKdl::default()
+        };
+        let rendered_desk = custom_desk.render_kdl().unwrap();
+        assert!(
+            !rendered_desk.contains("focus-ring"),
+            "must not override theme-owned focus-ring width unless explicitly configured"
+        );
+        let reparsed_desk = DesktopSettingsKdl::parse_kdl(&rendered_desk);
+        assert!(!reparsed_desk.always_center_single_column);
+        assert_eq!(
+            reparsed_desk.startup_commands,
+            vec![vec![
+                "xdg-open".to_string(),
+                "https://example.com/a//b".to_string(),
+            ]]
+        );
+
+        // 3. Deeply nested regex must fail cleanly without stack overflow
+        let deep_re = format!("{}a{}", "(".repeat(200), ")".repeat(200));
+        assert!(CompiledPattern::compile(&deep_re, true).is_err());
+
+        // 4. Scoped regex flags `(?i)`, `(?m)`, `(?s)` do NOT leak across group boundaries
+        let scoped_ci = CompiledPattern::compile("^((?i)foo)bar$", false).unwrap();
+        assert!(scoped_ci.is_match_notempty("FOObar"));
+        assert!(!scoped_ci.is_match_notempty("FOOBAR"));
+
+        let ml_pat = CompiledPattern::compile("(?m)^second$", false).unwrap();
+        assert!(ml_pat.is_match_notempty("first\nsecond\nthird"));
+
+        let dotall_pat = CompiledPattern::compile("(?s)a.b", false).unwrap();
+        assert!(dotall_pat.is_match_notempty("a\nb"));
+
+        // 5. `/proc/mounts` octal escape decoding
+        assert_eq!(
+            unescape_proc_mounts_field("/run/media/nyx/My\\040USB\\011Drive"),
+            "/run/media/nyx/My USB\tDrive"
+        );
+        assert_eq!(
+            unescape_proc_mounts_field("/mnt/back\\134slash"),
+            "/mnt/back\\slash"
+        );
+
+        // 6. Strict TOML/INI validation catches malformed syntax
+        assert!(validate_toml_or_ini("[window]\nopacity = 0.95\n", true).is_ok());
+        assert!(validate_toml_or_ini("[window]\nopacity = \"0.95\n", true).is_err());
+        assert!(validate_toml_or_ini("===\n", true).is_err());
+        assert!(validate_toml_or_ini("[unclosed\n", false).is_err());
+    }
+
+    #[tokio::test]
+    async fn input_kdl_preserves_tap_button_map_hide_after_inactive_and_warp_mouse() {
+        // 1. Live `niri/conf/input.kdl` lossless parse -> render -> re-parse round-trip
+        let live_input = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../niri/conf/input.kdl");
+        let parsed_live = InputSettingsKdl::load_from(&live_input).unwrap();
+        assert_eq!(
+            parsed_live.touchpad_tap_button_map.as_deref(),
+            Some("left-right-middle")
+        );
+        assert_eq!(parsed_live.cursor_hide_after_inactive_ms, Some(3000));
+        assert_eq!(parsed_live.warp_mouse_to_focus, None);
+
+        let rerendered = parsed_live.render_kdl().unwrap();
+        assert!(rerendered.contains("tap-button-map \"left-right-middle\""));
+        assert!(rerendered.contains("hide-after-inactive-ms 3000"));
+        assert_eq!(InputSettingsKdl::parse_kdl(&rerendered), parsed_live);
+
+        // 2. Custom `warp-mouse-to-focus` + `left-middle-right` + disabled `hide-after-inactive-ms`
+        let custom = InputSettingsKdl {
+            touchpad_tap_button_map: Some("left-middle-right".into()),
+            cursor_hide_after_inactive_ms: None,
+            warp_mouse_to_focus: Some("center-xy".into()),
+            ..InputSettingsKdl::default()
+        };
+        let rendered_custom = custom.render_kdl().unwrap();
+        assert!(rendered_custom.contains("tap-button-map \"left-middle-right\""));
+        assert!(rendered_custom.contains("warp-mouse-to-focus mode=\"center-xy\""));
+        assert!(!rendered_custom.contains("hide-after-inactive-ms"));
+        assert_eq!(InputSettingsKdl::parse_kdl(&rendered_custom), custom);
+
+        // 3. Bare `warp-mouse-to-focus` without `mode` attribute + real `niri validate -c` check
+        let bare = InputSettingsKdl {
+            warp_mouse_to_focus: Some(String::new()),
+            ..InputSettingsKdl::default()
+        };
+        let rendered_bare = bare.render_kdl().unwrap();
+        assert!(rendered_bare.contains("    warp-mouse-to-focus\n"));
+        assert_eq!(InputSettingsKdl::parse_kdl(&rendered_bare), bare);
+
+        if command_in_path("niri") {
+            let tmp_dir = env::temp_dir().join(format!(
+                "selandia-input-kdl-val-{}-{}",
+                std::process::id(),
+                current_unix_ms()
+            ));
+            fs::create_dir_all(&tmp_dir).unwrap();
+            let tmp_kdl = tmp_dir.join("input.kdl");
+            bare.save_validated(&tmp_kdl, &tmp_kdl)
+                .await
+                .expect("bare warp-mouse-to-focus + tap-button-map must pass niri validate");
+            custom
+                .save_validated(&tmp_kdl, &tmp_kdl)
+                .await
+                .expect("mode=\"center-xy\" must pass niri validate");
+            let _ = fs::remove_dir_all(&tmp_dir);
+        }
+    }
+
+    #[test]
+    fn fuzz_notification_rules_and_kdl_parsers_never_panics() {
+        let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+        let regex_tokens = [
+            "(", ")", "[", "]", "{", "}", "?", "*", "+", "|", "^", "$", ".", "\\", "(?i)",
+            "(?m)", "(?s)", "a", "Z", "\u{4E2D}", "\u{1F431}", "\0", "\\d", "0-9",
+        ];
+        let kdl_tokens = [
+            "input {", "binds {", "touchpad {", "mouse {", "cursor {", "focus-ring {", "layout {",
+            "spawn-at-startup", "tap-button-map", "hide-after-inactive-ms", "warp-mouse-to-focus",
+            "mode=\"center-xy\"", "numlock", "off", "true", "false", "//", "/*", "*/", "{", "}",
+            "\"", "#\"", "\"#", "\n", " ", "\\", "999999999999", "-999", "\u{65e5}", "\0",
+        ];
+
+        for i in 0..650 {
+            let mut pat = String::new();
+            let mut kdl = String::new();
+            for _ in 0..((i % 24) + 1) {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                pat.push_str(regex_tokens[(seed >> 32) as usize % regex_tokens.len()]);
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                kdl.push_str(kdl_tokens[(seed >> 32) as usize % kdl_tokens.len()]);
+            }
+
+            let engine = NotificationRuleEngine::new(vec![NotificationRule {
+                id: format!("fuzz-{i}"),
+                name: "fuzz".into(),
+                enabled: true,
+                app_name_regex: Some(pat.clone()),
+                summary_regex: Some(pat.clone()),
+                body_regex: Some(pat.clone()),
+                category_regex: None,
+                desktop_entry_regex: None,
+                urgency_regex: None,
+                action: NotificationRuleAction::MuteToDrawer,
+            }]);
+            let _ = engine.evaluate(&NotificationEvalInput {
+                app_name: &pat,
+                summary: "line1\n\u{1F431}line2",
+                body: &kdl,
+                category: "im.received",
+                desktop_entry: "discord",
+                urgency: (i % 4) as u8,
+            });
+            let _ = InputSettingsKdl::parse_kdl(&kdl);
+            let _ = DesktopSettingsKdl::parse_kdl(&kdl);
+        }
+    }
+
+    #[tokio::test]
+    async fn same_ms_config_backups_never_collide_and_large_diff_bounds_output() {
+        let tmp = env::temp_dir().join(format!("selandia-backup-seq-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let niri_dir = tmp.join("niri");
+        let xdg_dir = tmp.join("xdg");
+        let bak_dir = tmp.join("backups");
+        fs::create_dir_all(&niri_dir).unwrap();
+        fs::create_dir_all(&xdg_dir).unwrap();
+        let mgr = ConfigFilesManager::new(&niri_dir, &xdg_dir, &bak_dir);
+
+        let pac = xdg_dir.join("alacritty/alacritty.toml");
+        fs::create_dir_all(pac.parent().unwrap()).unwrap();
+        fs::write(&pac, "[window]\nopacity = 0.8\n").unwrap();
+
+        // Two consecutive saves inside the same millisecond must keep distinct backup IDs
+        let b1 = mgr
+            .save_config_with_backup("app.alacritty", "[window]\nopacity = 0.9\n")
+            .await
+            .unwrap()
+            .unwrap();
+        let b2 = mgr
+            .save_config_with_backup("app.alacritty", "[window]\nopacity = 1.0\n")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(b1.backup_id, b2.backup_id);
+        assert!(b2.created_at_ms > b1.created_at_ms);
+        assert_eq!(mgr.list_backups("app.alacritty").len(), 2);
+
+        mgr.undo_last_change("app.alacritty").await.unwrap();
+        assert_eq!(fs::read_to_string(&pac).unwrap(), "[window]\nopacity = 0.9\n");
+
+        // Large diff (> 2500 lines) triggers bounded fallback without huge allocation
+        let big_a: String = (0..2500).map(|i| format!("old-{i}\n")).collect();
+        let big_b: String = (0..2500).map(|i| format!("new-{i}\n")).collect();
+        let diff = generate_unified_diff(&big_a, &big_b, "big.conf");
+        assert!(diff.contains("500 more removed lines truncated"));
+        assert!(diff.contains("500 more added lines truncated"));
+
+        // Numerical backup pruning across digit boundaries (e.g. 999 vs 1000) keeps newest
+        let prune_dir = tmp.join("prune-digits");
+        fs::create_dir_all(&prune_dir).unwrap();
+        for name in ["999.bak", "1000.bak", "1001.bak"] {
+            fs::write(prune_dir.join(name), b"x").unwrap();
+        }
+        prune_old_backups(&prune_dir, 2);
+        assert!(!prune_dir.join("999.bak").exists());
+        assert!(prune_dir.join("1000.bak").exists());
+        assert!(prune_dir.join("1001.bak").exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

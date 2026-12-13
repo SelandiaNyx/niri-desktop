@@ -3,6 +3,15 @@ use serde::{Deserialize, Serialize};
 use crate::contrast::{AnsiPalette, AnsiSeed, Rgb, WCAG_AA_NORMAL, WCAG_AAA_NORMAL};
 use crate::i18n::{IntoUiLocale, UiLocale};
 
+/// Architectural spacing rhythm scale shared across Shell surfaces & Studio panels.
+pub mod spacing {
+    pub const XS: i32 = 4;
+    pub const S: i32 = 8;
+    pub const M: i32 = 12;
+    pub const L: i32 = 16;
+    pub const XL: i32 = 24;
+}
+
 /// Active luminance polarity.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -431,14 +440,26 @@ impl DesignPreset {
         );
 
         let dark = mode.is_dark();
-        let high_pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
+        let ink_pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
+        let lift_pole = Rgb::WHITE;
 
         let background = raw.background;
         let surface_sunken = raw.surface_sunken;
         let surface_low = background.mix(raw.surface, 0.55);
         let surface_card = raw.surface;
-        let surface_high = raw.surface_raised;
-        let surface_highest = surface_high.mix(high_pole, if dark { 0.06 } else { 0.04 });
+        let surface_high = if dark
+            || raw.surface_raised.relative_luminance() > surface_card.relative_luminance()
+        {
+            raw.surface_raised
+        } else {
+            // Keep Light-mode elevated surfaces lighter than card surfaces toward paper-white.
+            surface_card.mix(lift_pole, 0.42)
+        };
+        let surface_highest = if dark {
+            surface_high.mix(lift_pole, 0.06)
+        } else {
+            surface_high.mix(lift_pole, 0.45)
+        };
 
         // Primary ink MUST achieve >= 7.0:1 WCAG AAA against EVERY surface elevation (sunken -> highest).
         let mut ink = raw.ink;
@@ -450,55 +471,67 @@ impl DesignPreset {
             surface_high,
             surface_highest,
         ] {
-            ink = ink.enforce_contrast(high_pole, surf, WCAG_AAA_NORMAL);
+            ink = ink.enforce_contrast(ink_pole, surf, WCAG_AAA_NORMAL);
         }
 
         // Secondary ink achieves >= 7.0:1 on background/card; muted ink achieves >= 4.5:1 across surfaces.
         let mut ink_secondary = raw.muted.mix(ink, 0.35);
         for surf in [background, surface_card, surface_high] {
-            ink_secondary = ink_secondary.enforce_contrast(high_pole, surf, WCAG_AAA_NORMAL);
+            ink_secondary = ink_secondary.enforce_contrast(ink_pole, surf, WCAG_AAA_NORMAL);
         }
 
         let mut ink_muted = raw.muted;
         for surf in [background, surface_card, surface_high, surface_highest] {
-            ink_muted = ink_muted.enforce_contrast(high_pole, surf, WCAG_AA_NORMAL);
+            ink_muted = ink_muted.enforce_contrast(ink_pole, surf, WCAG_AA_NORMAL);
         }
 
         // Accent & semantic colors are contrast-guarded on surfaces and carry AAA `on_*` ink.
         let accent = raw
             .accent
-            .enforce_contrast(high_pole, surface_card, WCAG_AA_NORMAL);
+            .enforce_contrast(ink_pole, surface_card, WCAG_AA_NORMAL);
         let accent_hover = accent
-            .mix(high_pole, 0.16)
-            .enforce_contrast(high_pole, surface_card, WCAG_AA_NORMAL);
+            .mix(ink_pole, 0.16)
+            .enforce_contrast(ink_pole, surface_card, WCAG_AA_NORMAL);
         let on_accent = accent.ideal_on_color(if dark { Rgb::hex("#051316") } else { Rgb::WHITE });
 
         let accent_container = surface_card.mix(accent, if dark { 0.22 } else { 0.16 });
         let on_accent_container =
-            ink.enforce_contrast(high_pole, accent_container, WCAG_AAA_NORMAL);
+            ink.enforce_contrast(ink_pole, accent_container, WCAG_AAA_NORMAL);
 
         let secondary = raw
             .secondary
-            .enforce_contrast(high_pole, surface_card, WCAG_AA_NORMAL);
+            .enforce_contrast(ink_pole, surface_card, WCAG_AA_NORMAL);
         let on_secondary =
             secondary.ideal_on_color(if dark { Rgb::hex("#180610") } else { Rgb::WHITE });
         let secondary_container = surface_card.mix(secondary, if dark { 0.22 } else { 0.15 });
         let on_secondary_container =
-            ink.enforce_contrast(high_pole, secondary_container, WCAG_AAA_NORMAL);
+            ink.enforce_contrast(ink_pole, secondary_container, WCAG_AAA_NORMAL);
 
-        let success = raw
-            .success
-            .enforce_contrast(high_pole, surface_card, WCAG_AA_NORMAL);
+        // Guard semantic statuses across base surfaces plus tinted danger/badge containers.
+        let guard_semantic = |seed: Rgb| -> Rgb {
+            let danger_t = if dark { 0.18 } else { 0.10 };
+            let badge_t = if dark { 0.16 } else { 0.10 };
+            let mut c = seed;
+            for surf in [surface_sunken, background, surface_card, surface_high] {
+                c = c.enforce_contrast(ink_pole, surf, WCAG_AA_NORMAL);
+            }
+            for _ in 0..2 {
+                let danger_bg = surface_high.mix(c, danger_t);
+                let badge_bg = surface_sunken.mix(c, badge_t);
+                c = c
+                    .enforce_contrast(ink_pole, danger_bg, 4.6)
+                    .enforce_contrast(ink_pole, badge_bg, 4.6);
+            }
+            c
+        };
+
+        let success = guard_semantic(raw.success);
         let on_success = success.ideal_on_color(if dark { Rgb::BLACK } else { Rgb::WHITE });
 
-        let warning = raw
-            .warning
-            .enforce_contrast(high_pole, surface_card, WCAG_AA_NORMAL);
+        let warning = guard_semantic(raw.warning);
         let on_warning = warning.ideal_on_color(if dark { Rgb::BLACK } else { Rgb::WHITE });
 
-        let error = raw
-            .error
-            .enforce_contrast(high_pole, surface_card, WCAG_AA_NORMAL);
+        let error = guard_semantic(raw.error);
         let on_error = error.ideal_on_color(if dark { Rgb::BLACK } else { Rgb::WHITE });
 
         let hairline = ink.composite_over(f64::from(self.elevation.hairline_alpha), surface_card);

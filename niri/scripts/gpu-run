@@ -33,16 +33,24 @@ GPU_DEVICES=()
 GPU_BYPATHS=()
 
 discover_gpus() {
+    GPU_SLOTS=()
+    GPU_TAGS=()
+    GPU_DRIVERS=()
+    GPU_KINDS=()
+    GPU_VENDORS=()
+    GPU_DEVICES=()
+    GPU_BYPATHS=()
     local entry base slot sys_dev pci_class vendor device driver_link driver kind vram_total
     [[ -d /dev/dri/by-path ]] || return 0
     for entry in /dev/dri/by-path/pci-*-render; do
-        [[ -e "${entry}" ]] || continue
+        [[ -c "${entry}" ]] || continue
         base="${entry##*/}"
         slot="${base#pci-}"
         slot="${slot%-render}"
         [[ "${slot}" =~ ^[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$ ]] || continue
 
         sys_dev="/sys/bus/pci/devices/${slot}"
+        [[ -d "${sys_dev}" ]] || continue
         pci_class="$(read_sysfs_line "${sys_dev}/class")"
         if [[ -n "${pci_class}" && "${pci_class}" != 0x03* ]]; then
             continue
@@ -129,6 +137,8 @@ resolve_gpu_target() {
             ;;
         pci-*)
             normalized="pci-${mode#pci-}"
+            normalized="${normalized%-render}"
+            normalized="${normalized%-card}"
             normalized="${normalized//[:.]/_}"
             if [[ ! "${normalized}" =~ ^pci-[0-9a-fA-F]{4,8}_[0-9a-fA-F]{2}_[0-9a-fA-F]{2}_[0-7]$ ]]; then
                 printf 'gpu-run: invalid PCI selector: %s\n' "${mode}" >&2

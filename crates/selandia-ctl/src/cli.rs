@@ -409,6 +409,16 @@ fn wrap_surface_or_default(
     }
 }
 
+fn ensure_no_extra_args(cmd: &str, trailing: &[String]) -> Result<(), CliParseError> {
+    if let Some(extra) = trailing.first() {
+        return Err(CliParseError::InvalidArgument {
+            command: cmd.to_string(),
+            reason: format!("unexpected trailing argument '{extra}'"),
+        });
+    }
+    Ok(())
+}
+
 fn parse_step_i16(cmd: &str, raw: Option<&String>, default: i16) -> Result<i16, CliParseError> {
     let Some(token) = raw else {
         return Ok(default);
@@ -906,9 +916,9 @@ fn parse_theme_reload(cmd: &str, rest: &[String]) -> Result<DaemonRequest, CliPa
             }
             pos => {
                 if positional_idx == 0 {
-                    if pos == "dark" && preset.is_some() {
+                    if pos == "dark" {
                         dark = Some(true);
-                    } else if pos == "light" && preset.is_some() {
+                    } else if pos == "light" {
                         dark = Some(false);
                     } else {
                         preset = Some(normalize_preset_id(pos));
@@ -1313,14 +1323,17 @@ fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseEr
         // Hardware, Wallpaper, Theme & Media
         "volume" => match rest.first().map(String::as_str) {
             Some("up") => {
+                ensure_no_extra_args(cmd, rest.get(2..).unwrap_or(&[]))?;
                 let step = parse_step_i16(cmd, rest.get(1), 5)?;
                 Ok(CliCommand::Rpc(DaemonRequest::VolumeStep { delta: step }))
             }
             Some("down") => {
+                ensure_no_extra_args(cmd, rest.get(2..).unwrap_or(&[]))?;
                 let step = parse_step_i16(cmd, rest.get(1), 5)?;
                 Ok(CliCommand::Rpc(DaemonRequest::VolumeStep { delta: -step }))
             }
             Some("set") => {
+                ensure_no_extra_args(cmd, rest.get(2..).unwrap_or(&[]))?;
                 let Some(raw) = rest.get(1) else {
                     return Err(CliParseError::InvalidArgument {
                         command: cmd.to_string(),
@@ -1344,9 +1357,13 @@ fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseEr
                 Ok(CliCommand::VolumeSet { percent: pct })
             }
             Some("mute") | Some("toggle-mute") => {
+                ensure_no_extra_args(cmd, rest.get(1..).unwrap_or(&[]))?;
                 Ok(CliCommand::Rpc(DaemonRequest::VolumeMuteToggle))
             }
-            Some("mic") | Some("mic-mute") => Ok(CliCommand::Rpc(DaemonRequest::MicMuteToggle)),
+            Some("mic") | Some("mic-mute") => {
+                ensure_no_extra_args(cmd, rest.get(1..).unwrap_or(&[]))?;
+                Ok(CliCommand::Rpc(DaemonRequest::MicMuteToggle))
+            }
             other => Err(CliParseError::InvalidArgument {
                 command: cmd.to_string(),
                 reason: format!("expected up|down|set|mute|mic, got {other:?}"),
@@ -1354,18 +1371,21 @@ fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseEr
         },
         "brightness" => match rest.first().map(String::as_str) {
             Some("up") => {
+                ensure_no_extra_args(cmd, rest.get(2..).unwrap_or(&[]))?;
                 let step = parse_step_i16(cmd, rest.get(1), 5)?;
                 Ok(CliCommand::Rpc(DaemonRequest::BrightnessStep {
                     delta: step,
                 }))
             }
             Some("down") => {
+                ensure_no_extra_args(cmd, rest.get(2..).unwrap_or(&[]))?;
                 let step = parse_step_i16(cmd, rest.get(1), 5)?;
                 Ok(CliCommand::Rpc(DaemonRequest::BrightnessStep {
                     delta: -step,
                 }))
             }
             Some("set") => {
+                ensure_no_extra_args(cmd, rest.get(2..).unwrap_or(&[]))?;
                 let Some(raw) = rest.get(1) else {
                     return Err(CliParseError::InvalidArgument {
                         command: cmd.to_string(),

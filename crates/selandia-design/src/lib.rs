@@ -22,7 +22,7 @@ pub use presets::{PRESETS, all_presets, default_preset, find_preset};
 pub use tokens::{
     ColorMode, CornerGeometry, CornerProfile, DesignPreset, ElevationTokens, EyeCareMode,
     MAX_FONT_SCALE, MAX_OPACITY_OVERRIDE, MIN_FONT_SCALE, MIN_OPACITY_OVERRIDE, RawPalette,
-    ResolvedTheme, SemanticRoles, TypographyPairing,
+    ResolvedTheme, SemanticRoles, TypographyPairing, spacing,
 };
 pub use writers::{
     DesignWriteError, Fcitx5ThemeBundle, ThemeTargetPaths, render_alacritty_toml,
@@ -37,8 +37,12 @@ mod tests {
     use std::collections::BTreeSet;
     use std::process::Command;
     use std::rc::Rc;
+    use std::sync::Mutex;
 
     use super::*;
+
+    /// GTK4 CSS property tables initialize lazily and are not thread-safe across parallel test threads.
+    static GTK_CSS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn wcag_luminance_and_contrast_reference_identities() {
@@ -132,6 +136,22 @@ mod tests {
             for mode in [ColorMode::Dark, ColorMode::Light] {
                 for eye_care in EyeCareMode::ALL {
                     let theme = preset.resolve(mode, eye_care, false);
+                    assert_eq!(
+                        validate_single_language_copy(UiLocale::ZhCn, theme.label(UiLocale::ZhCn)),
+                        Ok(()),
+                        "resolved theme={} mode={:?} eye={:?} ZhCn label failed",
+                        preset.id,
+                        mode,
+                        eye_care
+                    );
+                    assert_eq!(
+                        validate_single_language_copy(UiLocale::EnUs, theme.label(UiLocale::EnUs)),
+                        Ok(()),
+                        "resolved theme={} mode={:?} eye={:?} EnUs label failed",
+                        preset.id,
+                        mode,
+                        eye_care
+                    );
                     let r = &theme.roles;
 
                     // Primary ink MUST meet >= 7.0:1 WCAG AAA on every surface elevation.
@@ -218,6 +238,23 @@ mod tests {
                 ] {
                     assert!(css.contains(":root"));
                     if kind == "shell" {
+                        assert!(
+                            css.contains("--nyx-on-error:"),
+                            "missing '--nyx-on-error:' in shell CSS for {}",
+                            preset.id
+                        );
+                        if preset.corner_profile == CornerProfile::SoftTactile {
+                            let active_block = css
+                                .split(".nyx-rail-workspace.active")
+                                .nth(1)
+                                .and_then(|s| s.split('}').next())
+                                .expect("missing .nyx-rail-workspace.active block");
+                            assert!(
+                                !active_block.contains("hairline-strong"),
+                                "SoftTactile preset {} must not override active border-left with hairline-strong",
+                                preset.id
+                            );
+                        }
                         for required_selector in [
                             "font-feature-settings: \"tnum\" 1;",
                             ".nyx-rail.edge-left",
@@ -233,6 +270,12 @@ mod tests {
                             ".nyx-app-dock-btn.focused",
                             ".nyx-ai-drawer",
                             ".nyx-record-pill",
+                            ".nyx-osd-pill.overamp",
+                            ".nyx-osd-pill.muted",
+                            "button.nyx-power-card.confirming.nyx-action-danger",
+                            ".nyx-rail-workspace.disconnected",
+                            ".dim",
+                            ".nyx-badge-warn",
                         ] {
                             assert!(
                                 css.contains(required_selector),
@@ -242,30 +285,150 @@ mod tests {
                         }
                     }
 
-                    let provider = gtk4::glib::Object::new::<gtk4::CssProvider>();
-                    let errors: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-                    let errors_clone = Rc::clone(&errors);
-                    provider.connect_parsing_error(move |_prov, section, err| {
-                        errors_clone.borrow_mut().push(format!(
-                            "lines {}..{}: {}",
-                            section.start_location().lines() + 1,
-                            section.end_location().lines() + 1,
-                            err
-                        ));
-                    });
-                    provider.load_from_string(&css);
-
-                    let collected = errors.borrow();
+                    let collected = {
+                        let _guard = GTK_CSS_TEST_LOCK.lock().unwrap();
+                        let provider = gtk4::glib::Object::new::<gtk4::CssProvider>();
+                        let errors: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+                        let errors_clone = Rc::clone(&errors);
+                        provider.connect_parsing_error(move |_prov, section, err| {
+                            errors_clone.borrow_mut().push(format!(
+                                "lines {}..{}: {}",
+                                section.start_location().lines() + 1,
+                                section.end_location().lines() + 1,
+                                err
+                            ));
+                        });
+                        provider.load_from_string(&css);
+                        errors.borrow().clone()
+                    };
                     assert!(
                         collected.is_empty(),
                         "GTK 4.24 CssProvider reported errors/warnings in preset={} mode={:?} ({kind}): {:?}",
                         preset.id,
                         mode,
-                        *collected
+                        collected
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn all_108_preset_mode_eyecare_combinations_pass_wcag_and_parse_gtk4_css() {
+        let mut count = 0usize;
+        for preset in all_presets() {
+            for mode in ColorMode::ALL {
+                for eye_care in EyeCareMode::ALL {
+                    count += 1;
+                    let theme = preset.resolve(mode, eye_care, false);
+                    assert_eq!(
+                        validate_single_language_copy(UiLocale::ZhCn, theme.label(UiLocale::ZhCn)),
+                        Ok(()),
+                        "resolved theme={} mode={:?} eye={:?} ZhCn label failed",
+                        preset.id,
+                        mode,
+                        eye_care
+                    );
+                    assert_eq!(
+                        validate_single_language_copy(UiLocale::EnUs, theme.label(UiLocale::EnUs)),
+                        Ok(()),
+                        "resolved theme={} mode={:?} eye={:?} EnUs label failed",
+                        preset.id,
+                        mode,
+                        eye_care
+                    );
+                    let r = &theme.roles;
+                    for surf in [r.background, r.surface_card, r.surface_high] {
+                        assert!(
+                            r.ink.contrast_ratio(surf) >= WCAG_AAA_NORMAL,
+                            "ink AAA failed for {} {:?} {:?}",
+                            preset.id,
+                            mode,
+                            eye_care
+                        );
+                    }
+                    assert!(r.ink_muted.contrast_ratio(r.surface_card) >= 4.5);
+                    assert!(r.accent.contrast_ratio(r.surface_card) >= 4.5);
+                    assert!(r.error.contrast_ratio(r.surface_card) >= 4.5);
+
+                    if !mode.is_dark() {
+                        assert!(
+                            r.surface_sunken.relative_luminance() < r.background.relative_luminance()
+                                && r.background.relative_luminance() < r.surface_low.relative_luminance()
+                                && r.surface_low.relative_luminance() < r.surface_card.relative_luminance()
+                                && r.surface_card.relative_luminance() < r.surface_high.relative_luminance()
+                                && r.surface_high.relative_luminance() < r.surface_highest.relative_luminance(),
+                            "Light elevation ladder not strictly ascending for {} {:?}: sunken={:.4} bg={:.4} low={:.4} card={:.4} high={:.4} highest={:.4}",
+                            preset.id,
+                            eye_care,
+                            r.surface_sunken.relative_luminance(),
+                            r.background.relative_luminance(),
+                            r.surface_low.relative_luminance(),
+                            r.surface_card.relative_luminance(),
+                            r.surface_high.relative_luminance(),
+                            r.surface_highest.relative_luminance()
+                        );
+                    }
+
+                    let danger_t = if mode.is_dark() { 0.18 } else { 0.10 };
+                    let badge_t = if mode.is_dark() { 0.16 } else { 0.10 };
+                    let danger_bg = r.surface_high.mix(r.error, danger_t);
+                    assert!(
+                        r.error.contrast_ratio(danger_bg) >= 4.5,
+                        "danger button contrast ({:.2}) < 4.5 for {} {:?} {:?}",
+                        r.error.contrast_ratio(danger_bg),
+                        preset.id,
+                        mode,
+                        eye_care
+                    );
+                    for (slot, col) in [
+                        ("ok", r.success),
+                        ("warn", r.warning),
+                        ("err", r.error),
+                    ] {
+                        let badge_bg = r.surface_sunken.mix(col, badge_t);
+                        assert!(
+                            col.contrast_ratio(badge_bg) >= 4.5,
+                            "badge-{slot} contrast ({:.2}) < 4.5 for {} {:?} {:?}",
+                            col.contrast_ratio(badge_bg),
+                            preset.id,
+                            mode,
+                            eye_care
+                        );
+                    }
+
+                    let css = generate_shell_gtk4_css(&theme);
+                    assert!(css.contains("140ms ease"));
+                    let reduced = preset.resolve(mode, eye_care, true);
+                    assert!(generate_shell_gtk4_css(&reduced).contains("transition: none;"));
+
+                    let errors = {
+                        let _guard = GTK_CSS_TEST_LOCK.lock().unwrap();
+                        let provider = gtk4::glib::Object::new::<gtk4::CssProvider>();
+                        let errors: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+                        let errors_clone = Rc::clone(&errors);
+                        provider.connect_parsing_error(move |_prov, section, err| {
+                            errors_clone.borrow_mut().push(format!(
+                                "line {}: {}",
+                                section.start_location().lines() + 1,
+                                err
+                            ));
+                        });
+                        provider.load_from_string(&css);
+                        errors.borrow().clone()
+                    };
+                    assert!(
+                        errors.is_empty(),
+                        "GTK4 CSS error in {} {:?} {:?}: {:?}",
+                        preset.id,
+                        mode,
+                        eye_care,
+                        errors
+                    );
+                }
+            }
+        }
+        assert_eq!(count, 108);
     }
 
     #[test]
@@ -286,15 +449,24 @@ mod tests {
         std::fs::create_dir_all(targets.btop_conf.parent().unwrap()).unwrap();
         std::fs::write(&targets.btop_conf, "update_ms = 500\ncolor_theme = \"Default\"\n").unwrap();
 
+        let std_cfg = targets.fcitx5_classicui_conf.clone();
+        std::fs::create_dir_all(std_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&std_cfg, "CustomUserOption=42\nTheme=OldTheme\n").unwrap();
+
         let theme = find_preset("miku_blueprint")
             .unwrap()
             .resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
 
         let written = write_cross_app_themes(&theme, &targets, 1.25).expect("atomic write ok");
-        assert_eq!(written.len(), 22);
+        assert_eq!(written.len(), 23);
         for path in &written {
             assert!(path.is_file(), "expected written file {}", path.display());
         }
+
+        let classicui = std::fs::read_to_string(&targets.fcitx5_classicui_conf).unwrap();
+        assert!(classicui.contains("CustomUserOption=42"));
+        assert!(classicui.contains("Theme=selandia-nyx"));
+        assert!(!classicui.contains("Theme=OldTheme"));
 
         let kdl = std::fs::read_to_string(&targets.niri_theme_kdl).unwrap();
         assert!(kdl.contains("focus-ring {"));

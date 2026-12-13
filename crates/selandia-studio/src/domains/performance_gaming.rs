@@ -13,15 +13,16 @@ use std::time::Duration;
 
 use gtk4::prelude::*;
 use selandia_design::{Rgb, tr};
-use selandia_ipc::{DaemonRequest, PerfMode, StudioTab, UiLocale};
+use selandia_ipc::{DaemonRequest, IpcClient, PerfMode, StudioTab, UiLocale};
 use selandia_sys::{
     DesktopAppEntry, GpuLaunchMode, ProcessEntry, SystemTelemetrySnapshot, set_gpu_app_routing_pref,
     state_root_dir, terminate_user_process,
 };
 
 use crate::domains::{
-    DomainCoordinator, build_domain_hero, build_section_card, clear_box_children,
-    configure_ellipsize, create_domain_scroller, make_pill_button, set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, build_domain_hero, build_section_card, clear_box_children,
+    confirm_destructive, configure_ellipsize, create_domain_scroller, make_pill_button,
+    set_badge_state, set_pill_active, set_pointer,
 };
 use crate::i18n_helpers::{
     format_bytes_compact, format_desktop_app_label, gpu_launch_mode_label, localize_process_label,
@@ -103,6 +104,14 @@ pub fn build_performance_gaming_domain(
         .active(initial.shell_snapshot.perf_auto)
         .valign(gtk4::Align::Center)
         .build();
+    auto_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        auto_lbl.upcast_ref(),
+    ])]);
+    auto_switch.set_tooltip_text(Some(tr(
+        loc,
+        "检测到全屏游戏或 Steam 进程时自动切换性能调度与低延迟策略",
+        "Automatically boost performance & low-latency policy when fullscreen games run",
+    )));
     set_pointer(&auto_switch);
     auto_box.append(&auto_lbl);
     auto_box.append(&auto_switch);
@@ -152,9 +161,72 @@ pub fn build_performance_gaming_domain(
         vbox.append(&d_lbl);
         btn.set_child(Some(&vbox));
 
+        if runtime.read_only_mode {
+            btn.set_sensitive(false);
+            btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+        }
         mode_grid.attach(&btn, idx as i32, 0, 1, 1);
         mode_buttons.borrow_mut().push((mode, btn));
     }
+    if runtime.read_only_mode {
+        auto_switch.set_sensitive(false);
+        auto_switch.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+    }
+
+    let perf_state = Rc::new(RefCell::new(initial.user_state.performance.clone()));
+    let persist_perf: Rc<dyn Fn(Option<PerfMode>, Option<bool>)> = {
+        let rt = runtime.clone();
+        let perf_ref = Rc::clone(&perf_state);
+        Rc::new(move |mode_opt, auto_opt| {
+            if rt.read_only_mode {
+                return;
+            }
+            let snap = {
+                let mut g = perf_ref.borrow_mut();
+                if let Some(m) = mode_opt {
+                    g.mode = m.as_slug().to_string();
+                    if m != PerfMode::Gaming {
+                        g.work_mode = m.as_slug().to_string();
+                    }
+                }
+                if let Some(a) = auto_opt {
+                    g.auto_dynamic = a;
+                }
+                g.clone()
+            };
+            let lock = Arc::clone(&rt.perf_write_lock);
+            let sock = rt.socket_path.clone();
+            let orch = Arc::clone(&rt.perf_orchestrator);
+            rt.tokio_rt.spawn(async move {
+                let _guard = lock.lock().await;
+                let _ = write_json_atomic(&state_root_dir().join("performance.json"), &snap);
+
+                if let Some(target_mode) = mode_opt {
+                    let ipc_ok = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        IpcClient::send_oneshot(&sock, DaemonRequest::PerfSet { mode: target_mode }),
+                    )
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+                    if !ipc_ok {
+                        let mut og = orch.lock().await;
+                        let _ = og.apply_mode(target_mode, false).await;
+                    }
+                }
+                if let Some(enabled) = auto_opt {
+                    let ipc_ok = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        IpcClient::send_oneshot(&sock, DaemonRequest::PerfSetAuto { enabled }),
+                    )
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+                    if !ipc_ok {
+                        orch.lock().await.set_auto_enabled(enabled);
+                    }
+                }
+            });
+        })
+    };
 
     for (mode, btn) in mode_buttons.borrow().iter() {
         let target_mode = *mode;
@@ -162,6 +234,7 @@ pub fn build_performance_gaming_domain(
         let all_m = Rc::clone(&mode_buttons);
         let h_badge = hero_badge.clone();
         let auto_sw = auto_switch.clone();
+        let save_perf = Rc::clone(&persist_perf);
 
         btn.connect_clicked(move |_| {
             for (m, b) in all_m.borrow().iter() {
@@ -177,18 +250,7 @@ pub fn build_performance_gaming_domain(
             if rt.read_only_mode {
                 return;
             }
-            rt.send_daemon_ipc(DaemonRequest::PerfSet { mode: target_mode });
-            let orch = Arc::clone(&rt.perf_orchestrator);
-            rt.tokio_rt.spawn(async move {
-                let mut perf_json = selandia_sys::load_user_desktop_state().performance;
-                perf_json.mode = target_mode.as_slug().to_string();
-                if target_mode != PerfMode::Gaming {
-                    perf_json.work_mode = target_mode.as_slug().to_string();
-                }
-                let mut guard = orch.lock().await;
-                let _ = guard.apply_mode(target_mode, false).await;
-                let _ = write_json_atomic(&state_root_dir().join("performance.json"), &perf_json);
-            });
+            save_perf(Some(target_mode), None);
         });
     }
 
@@ -196,6 +258,7 @@ pub fn build_performance_gaming_domain(
         let rt = runtime.clone();
         let h_badge = hero_badge;
         let all_m = Rc::clone(&mode_buttons);
+        let save_perf = Rc::clone(&persist_perf);
         auto_switch.connect_state_set(move |_, active| {
             let cur_mode = all_m
                 .borrow()
@@ -206,14 +269,7 @@ pub fn build_performance_gaming_domain(
             h_badge.set_text(&format_perf_hero_badge(m_title, active, loc));
 
             if !rt.read_only_mode {
-                rt.send_daemon_ipc(DaemonRequest::PerfSetAuto { enabled: active });
-                let orch = Arc::clone(&rt.perf_orchestrator);
-                rt.tokio_rt.spawn(async move {
-                    orch.lock().await.set_auto_enabled(active);
-                    let mut st = selandia_sys::load_user_desktop_state().performance;
-                    st.auto_dynamic = active;
-                    let _ = write_json_atomic(&state_root_dir().join("performance.json"), &st);
-                });
+                save_perf(None, Some(active));
             }
             glib::Propagation::Proceed
         });
@@ -223,21 +279,38 @@ pub fn build_performance_gaming_domain(
     page.append(&perf_card);
 
     // ========================================================================
-    // Card 2: Dual Cairo Sparkline Cockpit (CPU + Intel Arc B580 `xe`) + RAM/Swap
+    // Card 2: Dual Cairo Sparkline Cockpit (CPU + GPU) + RAM/VRAM
     // ========================================================================
     let (cockpit_card, cockpit_actions, cockpit_body) = build_section_card(
         tr(loc, "处理器与显卡实时监控", "Processor & GPU Live Telemetry"),
         Some(tr(
             loc,
-            "实时展示 CPU、Intel Arc B580 独立显卡以及 DDR5 内存与 ZRAM 交换空间曲线。",
-            "Real-time CPU, Intel Arc B580 discrete GPU, DDR5 memory, and ZRAM swap telemetry.",
+            "实时展示 CPU、独立显卡以及系统内存与显存占用曲线。",
+            "Real-time CPU, GPU, system memory, and VRAM telemetry.",
         )),
     );
     coord.register_card("perf-cockpit", &scroller, &cockpit_card);
 
-    let sampler_badge = gtk4::Label::new(Some(tr(loc, "实时监控中", "Live Telemetry")));
-    sampler_badge.add_css_class("nyx-badge");
-    sampler_badge.add_css_class("nyx-badge-ok");
+    let has_init_telemetry = initial.telemetry.is_some();
+    let has_init_gpu = initial
+        .telemetry
+        .as_ref()
+        .and_then(|t| t.primary_gpu())
+        .is_some();
+    let sampler_badge = gtk4::Label::new(None);
+    if has_init_telemetry {
+        set_badge_state(
+            &sampler_badge,
+            BadgeKind::Ok,
+            tr(loc, "实时监控中", "Live Telemetry"),
+        );
+    } else {
+        set_badge_state(
+            &sampler_badge,
+            BadgeKind::Warn,
+            tr(loc, "遥测不可用", "Telemetry Unavailable"),
+        );
+    }
     cockpit_actions.append(&sampler_badge);
 
     let dual_grid = gtk4::Grid::builder()
@@ -247,35 +320,20 @@ pub fn build_performance_gaming_domain(
         .hexpand(true)
         .build();
 
-    let init_cpu_pct = initial
-        .telemetry
-        .as_ref()
-        .map_or(6.5, |t| t.cpu.usage_percent);
-    let init_gpu_pct = initial
-        .telemetry
-        .as_ref()
-        .and_then(|t| t.primary_gpu())
-        .map_or(4.0, |g| g.busy_percent);
-
-    let cpu_history: Rc<RefCell<VecDeque<f32>>> =
-        Rc::new(RefCell::new(seed_sparkline(init_cpu_pct, 3.2)));
-    let gpu_history: Rc<RefCell<VecDeque<f32>>> =
-        Rc::new(RefCell::new(seed_sparkline(init_gpu_pct, 2.4)));
+    let cpu_history: Rc<RefCell<VecDeque<f32>>> = Rc::new(RefCell::new(VecDeque::new()));
+    let gpu_history: Rc<RefCell<VecDeque<f32>>> = Rc::new(RefCell::new(VecDeque::new()));
 
     // Left Pane: CPU
     let cpu_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     cpu_pane.add_css_class("nyx-subcard");
     let cpu_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let cpu_name_lbl = gtk4::Label::new(Some(tr(
-        loc,
-        "Intel 酷睿多核处理器",
-        "Intel Core Ultra 7 270K Plus",
-    )));
+    let cpu_name_lbl = gtk4::Label::new(Some(tr(loc, "处理器", "Processor")));
     cpu_name_lbl.add_css_class("nyx-nav-title");
     cpu_name_lbl.set_halign(gtk4::Align::Start);
     cpu_name_lbl.set_hexpand(true);
+    configure_ellipsize(&cpu_name_lbl, 34);
 
-    let cpu_big_lbl = gtk4::Label::new(Some(&format!("{init_cpu_pct:04.1}%")));
+    let cpu_big_lbl = gtk4::Label::new(Some("—"));
     cpu_big_lbl.add_css_class("nyx-metric-big");
     cpu_header.append(&cpu_name_lbl);
     cpu_header.append(&cpu_big_lbl);
@@ -302,23 +360,23 @@ pub fn build_performance_gaming_domain(
     }
 
     let cpu_metrics_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let cpu_temp_badge = gtk4::Label::new(Some("45°C"));
+    let cpu_temp_badge = gtk4::Label::new(Some("—"));
     cpu_temp_badge.add_css_class("nyx-badge");
-    let cpu_freq_badge = gtk4::Label::new(Some("3600MHz"));
+    let cpu_freq_badge = gtk4::Label::new(Some("—"));
     cpu_freq_badge.add_css_class("nyx-badge");
-    let cpu_cores_badge = gtk4::Label::new(Some(tr(loc, "多核并行", "Multi-Core")));
+    let cpu_cores_badge = gtk4::Label::new(Some("—"));
     cpu_cores_badge.add_css_class("nyx-badge");
     cpu_metrics_row.append(&cpu_temp_badge);
     cpu_metrics_row.append(&cpu_freq_badge);
     cpu_metrics_row.append(&cpu_cores_badge);
 
-    // RAM & ZRAM bars inside CPU/Memory side
+    // RAM bar inside CPU/Memory side
     let ram_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let ram_title = gtk4::Label::new(Some(tr(loc, "DDR5 物理内存：", "DDR5 Memory:")));
+    let ram_title = gtk4::Label::new(Some(tr(loc, "系统物理内存：", "System Memory:")));
     ram_title.add_css_class("nyx-caption");
     ram_title.set_halign(gtk4::Align::Start);
     ram_title.set_hexpand(true);
-    let ram_val_lbl = gtk4::Label::new(Some("8.00GiB / 32.00GiB"));
+    let ram_val_lbl = gtk4::Label::new(Some("—"));
     ram_val_lbl.add_css_class("nyx-metric-sm");
     ram_hdr.append(&ram_title);
     ram_hdr.append(&ram_val_lbl);
@@ -331,16 +389,25 @@ pub fn build_performance_gaming_domain(
     cpu_pane.append(&ram_bar);
     cpu_pane.append(&cpu_metrics_row);
 
-    // Right Pane: Intel Arc B580 (`xe`)
+    // Right Pane: GPU
     let gpu_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     gpu_pane.add_css_class("nyx-subcard");
     let gpu_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let gpu_name_lbl = gtk4::Label::new(Some("Intel Arc B580 (xe)"));
+    let gpu_name_lbl = gtk4::Label::new(Some(
+        initial
+            .telemetry
+            .as_ref()
+            .and_then(|t| t.primary_gpu())
+            .map(|g| g.info.model_name.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| tr(loc, "显卡设备", "Graphics Processor")),
+    ));
     gpu_name_lbl.add_css_class("nyx-nav-title");
     gpu_name_lbl.set_halign(gtk4::Align::Start);
     gpu_name_lbl.set_hexpand(true);
+    configure_ellipsize(&gpu_name_lbl, 34);
 
-    let gpu_big_lbl = gtk4::Label::new(Some(&format!("{init_gpu_pct:04.1}%")));
+    let gpu_big_lbl = gtk4::Label::new(Some("—"));
     gpu_big_lbl.add_css_class("nyx-metric-big");
     gpu_header.append(&gpu_name_lbl);
     gpu_header.append(&gpu_big_lbl);
@@ -371,7 +438,7 @@ pub fn build_performance_gaming_domain(
     vram_title.add_css_class("nyx-caption");
     vram_title.set_halign(gtk4::Align::Start);
     vram_title.set_hexpand(true);
-    let vram_val_lbl = gtk4::Label::new(Some("1.40GiB / 11.93GiB"));
+    let vram_val_lbl = gtk4::Label::new(Some("—"));
     vram_val_lbl.add_css_class("nyx-metric-sm");
     vram_hdr.append(&vram_title);
     vram_hdr.append(&vram_val_lbl);
@@ -380,14 +447,21 @@ pub fn build_performance_gaming_domain(
     vram_bar.add_css_class("secondary");
 
     let gpu_metrics_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let gpu_clock_badge = gtk4::Label::new(Some("2850MHz"));
+    let gpu_clock_badge = gtk4::Label::new(Some("—"));
     gpu_clock_badge.add_css_class("nyx-badge");
-    let gpu_watts_badge = gtk4::Label::new(Some("35.0W"));
+    let gpu_watts_badge = gtk4::Label::new(Some("—"));
     gpu_watts_badge.add_css_class("nyx-badge");
-    let gpu_temps_badge = gtk4::Label::new(Some("46°C"));
+    let gpu_temps_badge = gtk4::Label::new(Some("—"));
     gpu_temps_badge.add_css_class("nyx-badge");
-    let gpu_fan_badge = gtk4::Label::new(Some(tr(loc, "0 转/分", "0 RPM")));
+    let gpu_fan_badge = gtk4::Label::new(Some(if has_init_gpu {
+        tr(loc, "0 转/分", "0 RPM")
+    } else {
+        tr(loc, "未检测到显卡", "No GPU")
+    }));
     gpu_fan_badge.add_css_class("nyx-badge");
+    if !has_init_gpu {
+        gpu_fan_badge.add_css_class("nyx-badge-warn");
+    }
 
     gpu_metrics_row.append(&gpu_clock_badge);
     gpu_metrics_row.append(&gpu_watts_badge);
@@ -412,8 +486,8 @@ pub fn build_performance_gaming_domain(
         tr(loc, "应用级显卡渲染分配", "Per-Application GPU Routing"),
         Some(tr(
             loc,
-            "为桌面应用程序指定启动时使用 Intel Arc B580 独立显卡 (dGPU) 或集成显卡 (iGPU)。",
-            "Assign discrete Intel Arc B580 (dGPU) or integrated graphics (iGPU) launch preferences per app.",
+            "为桌面应用程序指定启动时使用独立显卡 (dGPU) 或集成显卡 (iGPU)。",
+            "Assign discrete (dGPU) or integrated graphics (iGPU) launch preferences per desktop application.",
         )),
     );
     coord.register_card("perf-gpu-routing", &scroller, &route_card);
@@ -441,6 +515,7 @@ pub fn build_performance_gaming_domain(
     let apps_catalog_rc: Rc<Vec<DesktopAppEntry>> = Rc::new(initial.desktop_apps.clone());
     let rebuild_gpu_routing: Rc<dyn Fn()> = {
         let rt = runtime.clone();
+        let coord_c = coord.clone();
         let apps_ref = Rc::clone(&apps_catalog_rc);
         let prefs_ref = Rc::clone(&gpu_prefs_rc);
         let search_w = route_search.clone();
@@ -451,6 +526,7 @@ pub fn build_performance_gaming_domain(
             clear_box_children(&list_w);
             let q = search_w.text().trim().to_lowercase();
 
+            let mut total_matched = 0_usize;
             let mut rows_data: Vec<(String, String)> = Vec::new();
             for app in apps_ref.iter() {
                 if !q.is_empty()
@@ -463,23 +539,36 @@ pub fn build_performance_gaming_domain(
                 {
                     continue;
                 }
-                rows_data.push((app.desktop_id.clone(), format_desktop_app_label(app, loc)));
-                if rows_data.len() >= 6 {
-                    break;
+                total_matched += 1;
+                if rows_data.len() < 6 {
+                    rows_data.push((app.desktop_id.clone(), format_desktop_app_label(app, loc)));
                 }
             }
 
             if rows_data.is_empty() {
-                for fallback_id in [
-                    "steam.desktop",
-                    "mpv.desktop",
-                    "Alacritty.desktop",
-                    "firefox.desktop",
-                ] {
-                    if q.is_empty() || fallback_id.to_lowercase().contains(&q) {
-                        rows_data.push((fallback_id.to_string(), fallback_id.to_string()));
+                let empty = gtk4::Label::new(Some(tr(
+                    loc,
+                    "未找到匹配的已安装桌面应用。",
+                    "No matching installed desktop applications found.",
+                )));
+                empty.add_css_class("nyx-caption");
+                empty.set_halign(gtk4::Align::Start);
+                list_w.append(&empty);
+                return;
+            }
+
+            if total_matched > rows_data.len() {
+                let cap_lbl = gtk4::Label::new(Some(&match loc {
+                    UiLocale::ZhCn => {
+                        format!("已显示前 {} / {} 项匹配应用（输入关键词精简列表）", rows_data.len(), total_matched)
                     }
-                }
+                    UiLocale::EnUs => {
+                        format!("Showing {} of {} matching apps (type to filter)", rows_data.len(), total_matched)
+                    }
+                }));
+                cap_lbl.add_css_class("nyx-caption");
+                cap_lbl.set_halign(gtk4::Align::Start);
+                list_w.append(&cap_lbl);
             }
 
             for (desktop_id, disp_label) in rows_data {
@@ -503,6 +592,10 @@ pub fn build_performance_gaming_domain(
                     Rc::new(RefCell::new(Vec::new()));
                 for m in [GpuLaunchMode::Auto, GpuLaunchMode::Dgpu, GpuLaunchMode::Igpu] {
                     let b = make_pill_button(gpu_launch_mode_label(m, loc), m == cur_mode);
+                    if rt.read_only_mode {
+                        b.set_sensitive(false);
+                        b.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+                    }
                     row.append(&b);
                     mode_btns.borrow_mut().push((m, b));
                 }
@@ -514,16 +607,49 @@ pub fn build_performance_gaming_domain(
                     let all_b = Rc::clone(&mode_btns);
                     let rt_c = rt.clone();
                     let badge_c = badge_w.clone();
+                    let coord_done = coord_c.clone();
 
                     btn.connect_clicked(move |_| {
+                        if rt_c.read_only_mode {
+                            return;
+                        }
                         for (mv, bv) in all_b.borrow().iter() {
                             set_pill_active(bv, *mv == target_m);
                         }
                         prefs_c.borrow_mut().insert(id_c.clone(), target_m);
-                        if !rt_c.read_only_mode {
-                            let _ = set_gpu_app_routing_pref(&state_root_dir(), &id_c, target_m);
-                        }
-                        badge_c.set_text(&id_c);
+                        let id_bg = id_c.clone();
+                        let badge_fin = badge_c.clone();
+                        let coord_fin = coord_done.clone();
+                        rt_c.spawn_on_main(
+                            async move {
+                                let id_inner = id_bg.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    set_gpu_app_routing_pref(&state_root_dir(), &id_inner, target_m)
+                                        .map_err(|e| e.to_string())
+                                })
+                                .await
+                                .map_err(|e| e.to_string())?
+                                .map(|()| id_bg)
+                            },
+                            move |res| match res {
+                                Ok(id) => {
+                                    set_badge_state(&badge_fin, BadgeKind::Ok, &id);
+                                    badge_fin.set_tooltip_text(Some(&id));
+                                }
+                                Err(err) => {
+                                    set_badge_state(
+                                        &badge_fin,
+                                        BadgeKind::Err,
+                                        tr(loc, "保存失败", "Save Failed"),
+                                    );
+                                    badge_fin.set_tooltip_text(Some(&err));
+                                    coord_fin.toast(&match loc {
+                                        UiLocale::ZhCn => format!("保存显卡分配失败：{err}"),
+                                        UiLocale::EnUs => format!("Failed saving GPU routing: {err}"),
+                                    });
+                                }
+                            },
+                        );
                     });
                 }
 
@@ -574,19 +700,24 @@ pub fn build_performance_gaming_domain(
     proc_body.append(&proc_status_lbl);
     page.append(&proc_card);
 
+    let refresh_procs_slot: ProcRefreshSlot = Rc::new(RefCell::new(None));
     populate_process_rows(
         &proc_list_box,
         &initial.top_cpu_procs,
         runtime,
         &proc_status_lbl,
+        coord,
+        &refresh_procs_slot,
         loc,
     );
 
     let refresh_procs: Rc<dyn Fn()> = {
         let rt = runtime.clone();
+        let coord_c = coord.clone();
         let sort_ram = Rc::clone(&sort_by_ram);
         let list_w = proc_list_box;
         let st_lbl = proc_status_lbl;
+        let slot_r = Rc::clone(&refresh_procs_slot);
 
         Rc::new(move || {
             let sampler = Arc::clone(&rt.process_sampler);
@@ -594,6 +725,8 @@ pub fn build_performance_gaming_domain(
             let list_done = list_w.clone();
             let st_done = st_lbl.clone();
             let rt_done = rt.clone();
+            let coord_done = coord_c.clone();
+            let slot_done = Rc::clone(&slot_r);
             rt.spawn_on_main(
                 async move {
                     tokio::task::spawn_blocking(move || {
@@ -601,7 +734,9 @@ pub fn build_performance_gaming_domain(
                             .lock()
                             .ok()
                             .map(|mut s| {
-                                let (by_cpu, by_rss) = s.sample_top_processes(10);
+                                let (by_cpu, by_rss) = s
+                                    .get_or_insert_with(selandia_sys::ProcessSampler::new)
+                                    .sample_top_processes(10);
                                 if use_ram { by_rss } else { by_cpu }
                             })
                             .unwrap_or_default()
@@ -610,11 +745,20 @@ pub fn build_performance_gaming_domain(
                     .unwrap_or_default()
                 },
                 move |procs| {
-                    populate_process_rows(&list_done, &procs, &rt_done, &st_done, loc);
+                    populate_process_rows(
+                        &list_done,
+                        &procs,
+                        &rt_done,
+                        &st_done,
+                        &coord_done,
+                        &slot_done,
+                        loc,
+                    );
                 },
             );
         })
     };
+    *refresh_procs_slot.borrow_mut() = Some(Rc::clone(&refresh_procs));
 
     {
         let sort_ram = Rc::clone(&sort_by_ram);
@@ -672,10 +816,37 @@ pub fn build_performance_gaming_domain(
                 return;
             }
             let snap = *p_ref.borrow();
-            badge.set_text(tr(loc, "已保存", "Saved"));
-            rt.tokio_rt.spawn(async move {
-                let _ = write_json_atomic(&state_root_dir().join("power.json"), &snap);
-            });
+            let lock = Arc::clone(&rt.perf_write_lock);
+            let sock = rt.socket_path.clone();
+            let reload_req = rt.theme_state.borrow().build_reload_theme_request();
+            badge.set_text(tr(loc, "保存中…", "Saving..."));
+            let badge_done = badge.clone();
+            rt.spawn_on_main(
+                async move {
+                    let _guard = lock.lock().await;
+                    let res = write_json_atomic(&state_root_dir().join("power.json"), &snap);
+                    if res.is_ok() {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(400),
+                            IpcClient::send_oneshot(&sock, reload_req),
+                        )
+                        .await;
+                    }
+                    res.map_err(|e| e.to_string())
+                },
+                move |res| match res {
+                    Ok(()) => {
+                        badge_done.set_text(tr(loc, "已保存", "Saved"));
+                        badge_done.remove_css_class("nyx-badge-err");
+                        badge_done.add_css_class("nyx-badge-ok");
+                    }
+                    Err(_) => {
+                        badge_done.set_text(tr(loc, "保存失败", "Save Failed"));
+                        badge_done.remove_css_class("nyx-badge-ok");
+                        badge_done.add_css_class("nyx-badge-err");
+                    }
+                },
+            );
         })
     };
 
@@ -689,6 +860,7 @@ pub fn build_performance_gaming_domain(
             (30, "30分钟", "30 min"),
         ],
         initial.user_state.power.lock_minutes,
+        runtime.read_only_mode,
         loc,
         {
             let p_ref = Rc::clone(&power_state);
@@ -710,6 +882,7 @@ pub fn build_performance_gaming_domain(
             (60, "60分钟", "60 min"),
         ],
         initial.user_state.power.screen_minutes,
+        runtime.read_only_mode,
         loc,
         {
             let p_ref = Rc::clone(&power_state);
@@ -731,6 +904,7 @@ pub fn build_performance_gaming_domain(
             (0, "从不休眠", "Never"),
         ],
         initial.user_state.power.suspend_minutes,
+        runtime.read_only_mode,
         loc,
         {
             let p_ref = Rc::clone(&power_state);
@@ -762,11 +936,14 @@ pub fn build_performance_gaming_domain(
     let apply_telemetry_ui: Rc<dyn Fn(&SystemTelemetrySnapshot)> = {
         let cpu_hist = Rc::clone(&cpu_history);
         let gpu_hist = Rc::clone(&gpu_history);
+        let s_badge = sampler_badge.clone();
+        let cpu_name = cpu_name_lbl;
         let cpu_big = cpu_big_lbl;
         let cpu_temp = cpu_temp_badge;
         let cpu_freq = cpu_freq_badge;
         let cpu_cores = cpu_cores_badge;
         let cpu_sp = cpu_spark;
+        let gpu_name = gpu_name_lbl;
         let gpu_big = gpu_big_lbl;
         let vram_val = vram_val_lbl;
         let vram_b = vram_bar;
@@ -778,7 +955,13 @@ pub fn build_performance_gaming_domain(
         let ram_val = ram_val_lbl;
         let ram_b = ram_bar;
 
+        let _ = &cpu_name;
         Rc::new(move |snap: &SystemTelemetrySnapshot| {
+            set_badge_state(
+                &s_badge,
+                BadgeKind::Ok,
+                tr(loc, "实时监控中", "Live Telemetry"),
+            );
             push_sample(&mut cpu_hist.borrow_mut(), snap.cpu.usage_percent);
             cpu_big.set_text(&format!("{:04.1}%", snap.cpu.usage_percent));
             if let Some(c) = snap.cpu.package_temp_c {
@@ -792,6 +975,9 @@ pub fn build_performance_gaming_domain(
             cpu_sp.queue_draw();
 
             if let Some(gpu) = snap.primary_gpu() {
+                if !gpu.info.model_name.trim().is_empty() {
+                    gpu_name.set_text(gpu.info.model_name.trim());
+                }
                 push_sample(&mut gpu_hist.borrow_mut(), gpu.busy_percent);
                 gpu_big.set_text(&format!("{:04.1}%", gpu.busy_percent));
                 let frac = if gpu.vram_total_bytes > 0 {
@@ -812,12 +998,25 @@ pub fn build_performance_gaming_domain(
                 if let Some(t) = gpu.pkg_temp_c {
                     gpu_t.set_text(&format!("{t:.0}°C"));
                 }
-                let rpm = gpu.fan_rpm.unwrap_or(0);
-                gpu_f.set_text(&match loc {
-                    UiLocale::ZhCn => format!("{rpm} 转/分"),
-                    UiLocale::EnUs => format!("{rpm} RPM"),
-                });
+                if let Some(rpm) = gpu.fan_rpm {
+                    set_badge_state(
+                        &gpu_f,
+                        BadgeKind::Neutral,
+                        &match loc {
+                            UiLocale::ZhCn => format!("{rpm} 转/分"),
+                            UiLocale::EnUs => format!("{rpm} RPM"),
+                        },
+                    );
+                } else {
+                    set_badge_state(&gpu_f, BadgeKind::Neutral, "—");
+                }
                 gpu_sp.queue_draw();
+            } else {
+                set_badge_state(
+                    &gpu_f,
+                    BadgeKind::Warn,
+                    tr(loc, "未检测到显卡", "No GPU"),
+                );
             }
 
             ram_val.set_text(&format!(
@@ -856,7 +1055,11 @@ pub fn build_performance_gaming_domain(
             rt_timer.spawn_on_main(
                 async move {
                     tokio::task::spawn_blocking(move || {
-                        hw.lock().ok().and_then(|mut g| g.sample().ok())
+                        hw.lock().ok().and_then(|mut g| {
+                            g.get_or_insert_with(selandia_sys::HardwareMonitor::new)
+                                .sample()
+                                .ok()
+                        })
                     })
                     .await
                     .ok()
@@ -892,6 +1095,7 @@ fn build_timer_pill_row(
     label: &str,
     options: &[(u32, &'static str, &'static str)],
     current_val: u32,
+    read_only_mode: bool,
     locale: UiLocale,
     on_select: impl Fn(u32) + 'static,
 ) -> gtk4::Box {
@@ -904,6 +1108,10 @@ fn build_timer_pill_row(
     let btns: Rc<RefCell<Vec<(u32, gtk4::Button)>>> = Rc::new(RefCell::new(Vec::new()));
     for &(mins, zh_t, en_t) in options {
         let b = make_pill_button(tr(locale, zh_t, en_t), mins == current_val);
+        if read_only_mode {
+            b.set_sensitive(false);
+            b.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
+        }
         row.append(&b);
         btns.borrow_mut().push((mins, b));
     }
@@ -923,11 +1131,15 @@ fn build_timer_pill_row(
     row
 }
 
+type ProcRefreshSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+
 fn populate_process_rows(
     container: &gtk4::Box,
     procs: &[ProcessEntry],
     rt: &StudioRuntime,
     status_lbl: &gtk4::Label,
+    coord: &DomainCoordinator,
+    refresh_slot: &ProcRefreshSlot,
     locale: UiLocale,
 ) {
     clear_box_children(container);
@@ -979,52 +1191,88 @@ fn populate_process_rows(
         row.append(&cpu_pill);
         row.append(&rss_pill);
 
-        let can_kill = proc.owned_by_current_user && proc.pid > 1 && proc.pid != self_pid;
+        let can_kill =
+            !rt.read_only_mode && proc.owned_by_current_user && proc.pid > 1 && proc.pid != self_pid;
         let kill_btn = gtk4::Button::with_label(tr(locale, "结束进程", "Terminate"));
         kill_btn.add_css_class("nyx-action-danger");
         kill_btn.set_sensitive(can_kill);
-        if can_kill {
+        if rt.read_only_mode {
+            kill_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
+        } else if can_kill {
             set_pointer(&kill_btn);
             let target_pid = proc.pid;
+            let disp_name = localize_process_label(&proc.name, &proc.cmdline, target_pid, locale);
             let rt_c = rt.clone();
             let st_c = status_lbl.clone();
+            let coord_c = coord.clone();
+            let slot_c = Rc::clone(refresh_slot);
             kill_btn.connect_clicked(move |btn| {
                 if rt_c.read_only_mode {
                     return;
                 }
-                match terminate_user_process(target_pid, false) {
-                    Ok(()) => {
-                        btn.set_sensitive(false);
-                        st_c.set_text(&match locale {
-                            UiLocale::ZhCn => format!("已向进程 PID {target_pid} 发送退出信号。"),
-                            UiLocale::EnUs => format!("Sent termination signal to PID {target_pid}."),
-                        });
-                    }
-                    Err(_) => {
-                        st_c.set_text(tr(locale, "目标进程已退出或权限受限。", "Process exited or protected."));
-                    }
-                }
+                let heading = match locale {
+                    UiLocale::ZhCn => format!("结束进程 {disp_name} (PID {target_pid})？"),
+                    UiLocale::EnUs => format!("Terminate {disp_name} (PID {target_pid})?"),
+                };
+                let body = tr(
+                    locale,
+                    "将向该用户进程发送终止信号 (SIGTERM)，未保存的数据可能会丢失。",
+                    "This sends SIGTERM to terminate the user process; unsaved work may be lost.",
+                );
+                let accept = tr(locale, "结束进程", "Terminate");
+                let btn_confirm = btn.clone();
+                let rt_bg = rt_c.clone();
+                let st_done = st_c.clone();
+                let coord_done = coord_c.clone();
+                let slot_done = Rc::clone(&slot_c);
+                confirm_destructive(Some(btn), &heading, body, accept, move || {
+                    btn_confirm.set_sensitive(false);
+                    let btn_fin = btn_confirm.clone();
+                    let st_fin = st_done.clone();
+                    let coord_fin = coord_done.clone();
+                    let slot_fin = Rc::clone(&slot_done);
+                    rt_bg.spawn_on_main(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                terminate_user_process(target_pid, false).map_err(|e| e.to_string())
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?
+                        },
+                        move |res| match res {
+                            Ok(()) => {
+                                let msg = match locale {
+                                    UiLocale::ZhCn => {
+                                        format!("已向进程 PID {target_pid} 发送退出信号。")
+                                    }
+                                    UiLocale::EnUs => {
+                                        format!("Sent termination signal to PID {target_pid}.")
+                                    }
+                                };
+                                st_fin.set_text(&msg);
+                                coord_fin.toast(&msg);
+                                if let Some(ref f) = *slot_fin.borrow() {
+                                    f();
+                                }
+                            }
+                            Err(err) => {
+                                btn_fin.set_sensitive(true);
+                                let msg = match locale {
+                                    UiLocale::ZhCn => format!("结束进程失败：{err}"),
+                                    UiLocale::EnUs => format!("Failed terminating process: {err}"),
+                                };
+                                st_fin.set_text(&msg);
+                                coord_fin.toast(&msg);
+                            }
+                        },
+                    );
+                });
             });
         }
         row.append(&kill_btn);
 
         container.append(&row);
     }
-}
-
-fn seed_sparkline(anchor: f32, wave_amp: f32) -> VecDeque<f32> {
-    let mut buf = VecDeque::with_capacity(SPARKLINE_LEN);
-    for i in 0..SPARKLINE_LEN {
-        let phase = (i as f32) * 0.34;
-        let jitter = phase.sin() * wave_amp + (phase * 0.5).cos() * (wave_amp * 0.5);
-        let val = if i + 1 == SPARKLINE_LEN {
-            anchor
-        } else {
-            (anchor + jitter).clamp(0.8, 99.0)
-        };
-        buf.push_back(val);
-    }
-    buf
 }
 
 fn push_sample(buf: &mut VecDeque<f32>, val: f32) {
@@ -1126,5 +1374,23 @@ fn draw_smooth_sparkline(
         cr.arc(lx - 2.0, ly, 3.2, 0.0, std::f64::consts::TAU);
         cr.set_source_rgba(sr, sg, sb, 1.0);
         let _ = cr.fill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_perf_hero_badge_reflects_mode_and_auto_state_in_both_locales() {
+        let zh_on = format_perf_hero_badge("游戏性能", true, UiLocale::ZhCn);
+        assert_eq!(zh_on, "游戏性能 · 自动游戏：开启");
+        let zh_off = format_perf_hero_badge("均衡模式", false, UiLocale::ZhCn);
+        assert_eq!(zh_off, "均衡模式 · 自动游戏：关闭");
+
+        let en_on = format_perf_hero_badge("Gaming", true, UiLocale::EnUs);
+        assert_eq!(en_on, "Gaming · Auto-Gaming: On");
+        let en_off = format_perf_hero_badge("Balanced", false, UiLocale::EnUs);
+        assert_eq!(en_off, "Balanced · Auto-Gaming: Off");
     }
 }

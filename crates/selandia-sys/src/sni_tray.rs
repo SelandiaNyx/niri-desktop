@@ -4,11 +4,12 @@
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{RwLock, broadcast, watch};
+use tokio::task::JoinSet;
 use zbus::export::futures_core::Stream;
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
@@ -24,7 +25,9 @@ pub const SNI_DEFAULT_ITEM_OBJECT_PATH: &str = "/StatusNotifierItem";
 pub const DBUSMENU_INTERFACE: &str = "com.canonical.dbusmenu";
 
 const MAX_MENU_RECURSION_DEPTH: usize = 16;
-const MAX_PIXMAP_DIMENSION: i32 = 1024;
+const MAX_MENU_TOTAL_NODES: usize = 512;
+const MAX_PIXMAP_DIMENSION: i32 = 512;
+const MAX_PIXMAP_CANDIDATES: usize = 16;
 
 /// Requested `com.canonical.dbusmenu.GetLayout` property names.
 pub const DBUSMENU_LAYOUT_PROPERTIES: &[&str] = &[
@@ -133,7 +136,7 @@ pub fn select_best_sni_pixmap(
     let mut best_ge: Option<(i32, SniIconPixmap)> = None;
     let mut best_lt: Option<(i32, SniIconPixmap)> = None;
 
-    for (w, h, bytes) in candidates {
+    for (w, h, bytes) in candidates.iter().take(MAX_PIXMAP_CANDIDATES) {
         let Some(decoded) = SniIconPixmap::from_argb32_network_order(*w, *h, bytes) else {
             continue;
         };
@@ -286,6 +289,17 @@ impl WatcherSharedState {
             .iter()
             .map(|item| item.registered_id.clone())
             .collect()
+    }
+
+    async fn is_registered_sender(&self, sender: &str) -> bool {
+        if sender.is_empty() {
+            return false;
+        }
+        let guard = self.registry.read().await;
+        guard
+            .items
+            .iter()
+            .any(|it| it.bus_name == sender || it.unique_owner.as_deref() == Some(sender))
     }
 
     async fn register_item(
@@ -727,12 +741,11 @@ impl StatusNotifierWatcherHandle {
                         | "NewTitle"
                         | "NewToolTip"
                         | "XAyatanaNewLabel"
-                ) {
-                    let sender_matches = header.sender().map(|s| s.as_str()).is_some_and(|s| !s.is_empty());
-                    if sender_matches && !sig_shared.registered_ids().await.is_empty() {
-                        let next = sig_changes_tx.borrow().wrapping_add(1);
-                        let _ = sig_changes_tx.send(next);
-                    }
+                ) && let Some(sender) = header.sender().map(|s| s.as_str())
+                    && sig_shared.is_registered_sender(sender).await
+                {
+                    let next = sig_changes_tx.borrow().wrapping_add(1);
+                    let _ = sig_changes_tx.send(next);
                 }
             }
         });
@@ -773,25 +786,35 @@ impl StatusNotifierWatcherHandle {
     }
 
     /// Fetch full metadata (`Id`, `Title`, `IconName`, `IconPixmap`, `ToolTip`, `Menu`, etc.)
-    /// for all currently registered tray items concurrently.
+    /// for all currently registered tray items concurrently with bounded per-item timeouts.
     pub async fn snapshot_all_items(&self, preferred_icon_px: u32) -> Vec<SniItemSnapshot> {
         let ids = self.registered_items().await;
-        let mut futures = Vec::with_capacity(ids.len());
-        for reg_id in ids {
+        let total = ids.len();
+        let mut set = JoinSet::new();
+        for (idx, reg_id) in ids.into_iter().enumerate() {
             let conn = self.conn.clone();
-            futures.push(async move {
+            set.spawn(async move {
                 let client = SniItemClient::from_registered_id(conn, &reg_id).ok()?;
-                client.query_snapshot(preferred_icon_px).await.ok()
+                let res = tokio::time::timeout(
+                    Duration::from_millis(800),
+                    client.query_snapshot(preferred_icon_px),
+                )
+                .await
+                .ok()?
+                .ok()?;
+                Some((idx, res))
             });
         }
 
-        let mut results = Vec::with_capacity(futures.len());
-        for fut in futures {
-            if let Some(item) = fut.await {
-                results.push(item);
+        let mut ordered = vec![None; total];
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some((idx, snap))) = res
+                && idx < ordered.len()
+            {
+                ordered[idx] = Some(snap);
             }
         }
-        results
+        ordered.into_iter().flatten().collect()
     }
 }
 
@@ -799,6 +822,24 @@ impl Drop for StatusNotifierWatcherHandle {
     fn drop(&mut self) {
         self.monitor_task.abort();
         self.signal_task.abort();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let conn = self.conn.clone();
+            handle.spawn(async move {
+                if let Ok(dbus_proxy) = Proxy::new(
+                    &conn,
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                )
+                .await
+                {
+                    for iface in [SNI_ITEM_KDE_INTERFACE, SNI_ITEM_FDO_INTERFACE] {
+                        let rule = format!("type='signal',interface='{iface}'");
+                        let _ = dbus_proxy.call::<_, _, ()>("RemoveMatch", &(rule,)).await;
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -996,10 +1037,15 @@ impl SniItemClient {
             }
         }
 
-        // Per-property fallback for tray items whose D-Bus toolkit rejects `GetAll`.
+        // Concurrent per-property fallback for tray items whose D-Bus toolkit rejects `GetAll`.
+        let fallback_target = std::sync::Arc::new((
+            self.conn.clone(),
+            self.bus_name.clone(),
+            self.object_path.clone(),
+        ));
         for iface in [SNI_ITEM_KDE_INTERFACE, SNI_ITEM_FDO_INTERFACE] {
-            let mut map = HashMap::new();
-            for key in [
+            let mut set = JoinSet::new();
+            for &key in &[
                 "Id",
                 "Title",
                 "Status",
@@ -1014,10 +1060,29 @@ impl SniItemClient {
                 "ItemIsMenu",
                 "Menu",
             ] {
-                if let Ok(val) = props_proxy
-                    .call::<_, _, OwnedVariant>("Get", &(iface, key))
+                let target = fallback_target.clone();
+                set.spawn(async move {
+                    let proxy = Proxy::new(
+                        &target.0,
+                        target.1.as_str(),
+                        target.2.as_str(),
+                        "org.freedesktop.DBus.Properties",
+                    )
                     .await
-                {
+                    .ok()?;
+                    let val = tokio::time::timeout(
+                        Duration::from_millis(400),
+                        proxy.call::<_, _, OwnedVariant>("Get", &(iface, key)),
+                    )
+                    .await
+                    .ok()?
+                    .ok()?;
+                    Some((key, val))
+                });
+            }
+            let mut map = HashMap::new();
+            while let Some(res) = set.join_next().await {
+                if let Ok(Some((key, val))) = res {
                     map.insert(key.to_string(), val);
                 }
             }
@@ -1228,7 +1293,8 @@ pub fn strip_dbusmenu_mnemonic(raw: &str) -> String {
 /// Recursively parse a `com.canonical.dbusmenu.GetLayout` `(ia{sv}av)` `Variant` or `OwnedVariant`
 /// into a strongly typed `TrayMenuNode` tree.
 pub fn parse_dbusmenu_layout_variant(val: &Variant<'_>) -> Result<TrayMenuNode, SniError> {
-    parse_dbusmenu_node_inner(val, 0).ok_or_else(|| {
+    let mut remaining_nodes = MAX_MENU_TOTAL_NODES;
+    parse_dbusmenu_node_inner(val, 0, &mut remaining_nodes).ok_or_else(|| {
         SniError::MalformedMenuLayout("expected (ia{sv}av) DBusMenu structure".into())
     })
 }
@@ -1238,25 +1304,41 @@ pub fn parse_dbusmenu_layout_owned(val: &OwnedVariant) -> Result<TrayMenuNode, S
 }
 
 fn unwrap_variant<'a>(mut v: &'a Variant<'a>) -> &'a Variant<'a> {
-    while let Variant::Variant(inner) = v {
-        v = inner.as_ref();
+    for _ in 0..8 {
+        match v {
+            Variant::Variant(inner) => v = inner.as_ref(),
+            _ => break,
+        }
     }
     v
 }
 
-fn parse_dbusmenu_node_inner(raw: &Variant<'_>, depth: usize) -> Option<TrayMenuNode> {
-    if depth > MAX_MENU_RECURSION_DEPTH {
+fn parse_dbusmenu_node_inner(
+    raw: &Variant<'_>,
+    depth: usize,
+    remaining_nodes: &mut usize,
+) -> Option<TrayMenuNode> {
+    if depth > MAX_MENU_RECURSION_DEPTH || *remaining_nodes == 0 {
         return None;
     }
     let unwrapped = unwrap_variant(raw);
     let Variant::Structure(structure) = unwrapped else {
         return None;
     };
-    parse_dbusmenu_structure(structure, depth)
+    parse_dbusmenu_structure_bounded(structure, depth, remaining_nodes)
 }
 
 pub fn parse_dbusmenu_structure(structure: &Structure<'_>, depth: usize) -> Option<TrayMenuNode> {
-    if depth > MAX_MENU_RECURSION_DEPTH {
+    let mut remaining_nodes = MAX_MENU_TOTAL_NODES;
+    parse_dbusmenu_structure_bounded(structure, depth, &mut remaining_nodes)
+}
+
+fn parse_dbusmenu_structure_bounded(
+    structure: &Structure<'_>,
+    depth: usize,
+    remaining_nodes: &mut usize,
+) -> Option<TrayMenuNode> {
+    if depth > MAX_MENU_RECURSION_DEPTH || *remaining_nodes == 0 {
         return None;
     }
     let fields = structure.fields();
@@ -1265,13 +1347,17 @@ pub fn parse_dbusmenu_structure(structure: &Structure<'_>, depth: usize) -> Opti
     }
 
     let id = variant_to_i32(&fields[0])?;
+    *remaining_nodes -= 1;
     let props = extract_string_variant_map(&fields[1]);
 
     let mut children = Vec::new();
     let child_field = unwrap_variant(&fields[2]);
     if let Variant::Array(arr) = child_field {
         for elem in arr.inner() {
-            if let Some(child_node) = parse_dbusmenu_node_inner(elem, depth + 1) {
+            if *remaining_nodes == 0 {
+                break;
+            }
+            if let Some(child_node) = parse_dbusmenu_node_inner(elem, depth + 1, remaining_nodes) {
                 children.push(child_node);
             }
         }
@@ -1289,9 +1375,13 @@ fn parse_dbusmenu_top_tuple(
     for (k, v) in raw_props {
         props.insert(k.clone(), unwrap_variant(v));
     }
+    let mut remaining_nodes = MAX_MENU_TOTAL_NODES.saturating_sub(1);
     let mut children = Vec::new();
     for elem in raw_children {
-        if let Some(child_node) = parse_dbusmenu_node_inner(elem, 1) {
+        if remaining_nodes == 0 {
+            break;
+        }
+        if let Some(child_node) = parse_dbusmenu_node_inner(elem, 1, &mut remaining_nodes) {
             children.push(child_node);
         }
     }
@@ -1976,5 +2066,56 @@ mod tests {
         assert!(watcher.registered_items().await.is_empty());
 
         let _ = daemon.kill().await;
+    }
+
+    #[test]
+    fn sni_pixmap_bounds_and_dbusmenu_depth_node_caps_work() {
+        // 1. Overflowing, negative, zero, oversized (>512), and truncated pixmaps must be rejected cleanly
+        assert!(SniIconPixmap::from_argb32_network_order(0, 16, &[0; 64]).is_none());
+        assert!(SniIconPixmap::from_argb32_network_order(-4, 16, &[0; 256]).is_none());
+        assert!(SniIconPixmap::from_argb32_network_order(i32::MAX, i32::MAX, &[]).is_none());
+        assert!(SniIconPixmap::from_argb32_network_order(513, 16, &vec![0; 513 * 16 * 4]).is_none());
+        assert!(SniIconPixmap::from_argb32_network_order(16, 16, &[0; 100]).is_none());
+
+        let valid_24 = SniIconPixmap::from_argb32_network_order(24, 24, &vec![255; 24 * 24 * 4]);
+        assert!(valid_24.is_some());
+
+        // 2. DBusMenu recursion depth cap (>16) and total node count cap (512)
+        fn make_nested_menu(depth: usize) -> OwnedVariant {
+            let children: Vec<OwnedVariant> = if depth == 0 {
+                Vec::new()
+            } else {
+                vec![make_nested_menu(depth - 1)]
+            };
+            let props: HashMap<String, OwnedVariant> = HashMap::new();
+            OwnedVariant::try_from(zbus::Variant::from((
+                depth as i32,
+                props,
+                children,
+            )))
+            .unwrap()
+        }
+        let deep_tree = make_nested_menu(24);
+        let parsed = parse_dbusmenu_layout_owned(&deep_tree).unwrap();
+        let mut cursor = &parsed;
+        let mut actual_depth = 0usize;
+        while let Some(next) = cursor.children.first() {
+            actual_depth += 1;
+            cursor = next;
+        }
+        assert_eq!(actual_depth, MAX_MENU_RECURSION_DEPTH);
+
+        // Wide menu exceeding MAX_MENU_TOTAL_NODES (512) is capped cleanly
+        let wide_children: Vec<OwnedVariant> = (1..=600)
+            .map(|id| {
+                let props: HashMap<String, OwnedVariant> = HashMap::new();
+                let empty_children: Vec<OwnedVariant> = Vec::new();
+                OwnedVariant::try_from(zbus::Variant::from((id, props, empty_children)))
+                    .unwrap()
+            })
+            .collect();
+        let root_props: HashMap<String, OwnedVariant> = HashMap::new();
+        let top = parse_dbusmenu_top_tuple(0, &root_props, &wide_children);
+        assert_eq!(top.children.len(), MAX_MENU_TOTAL_NODES - 1);
     }
 }

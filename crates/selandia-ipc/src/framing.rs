@@ -187,14 +187,17 @@ where
         return Err(IpcError::FrameTooLarge { size: len });
     }
 
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).await.map_err(|err| {
-        if err.kind() == io::ErrorKind::UnexpectedEof {
-            IpcError::UnexpectedEof
-        } else {
-            IpcError::Io(err)
+    // Grow incrementally from at most 64 KiB so a corrupt/rogue header claiming ~8 MiB followed by
+    // immediate EOF cannot force an eager 8 MiB allocation.
+    const INITIAL_PAYLOAD_CAP: usize = 64 * 1024;
+    let mut payload = Vec::with_capacity(len.min(INITIAL_PAYLOAD_CAP));
+    if len > 0 {
+        let mut limited = reader.take(len as u64);
+        let bytes_read = limited.read_to_end(&mut payload).await?;
+        if bytes_read < len {
+            return Err(IpcError::UnexpectedEof);
         }
-    })?;
+    }
 
     let value = decode_payload(codec, &payload)?;
     Ok(Some((value, codec)))

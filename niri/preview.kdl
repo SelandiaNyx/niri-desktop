@@ -5,9 +5,11 @@ include "conf/input.kdl"
 include "conf/appearance.kdl"
 include "conf/workspaces.kdl"
 include "conf/windows.kdl"
-include optional=true "theme/theme.kdl"
 include "conf/window-rules-games.kdl"
 include "conf/binds.kdl"
+include optional=true "conf/desktop-settings.kdl"
+include optional=true "theme/theme.kdl"
+include optional=true "conf/language.kdl"
 
 prefer-no-csd
 hotkey-overlay { skip-at-startup; }
@@ -16,5 +18,5 @@ hotkey-overlay { skip-at-startup; }
 output "winit" { scale 1.25; }
 
 binds {
-    Mod+Alt+Escape repeat=false hotkey-overlay-title="退出嵌套预览" { quit skip-confirmation=true; }
+    Ctrl+Alt+Escape repeat=false hotkey-overlay-title="退出嵌套预览" { quit skip-confirmation=true; }
 }

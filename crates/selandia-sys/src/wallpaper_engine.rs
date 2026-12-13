@@ -4,9 +4,11 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use selandia_ipc::PerfMode;
@@ -18,7 +20,7 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 
 use crate::audio::{AudioController, AudioSnapshot, SinkInputInfo};
-use crate::db::{sha256_hex, sniff_image_dimensions, state_root_dir};
+use crate::db::{Sha256Hasher, sha256_hex, sniff_image_dimensions, state_root_dir};
 use crate::niri::{NiriLiveState, NiriOutput};
 
 pub const STEAM_WORKSHOP_WALLPAPER_ENGINE_APP_ID: &str = "431960";
@@ -559,6 +561,36 @@ impl WallpaperStateFile {
         }
     }
 
+    /// Return `true` when `canonical_key` is present in the curated `playlist.items` queue.
+    pub fn is_in_playlist(&self, canonical_key: &str) -> bool {
+        self.playlist
+            .items
+            .iter()
+            .any(|entry| entry.path == canonical_key)
+    }
+
+    /// Add or remove `canonical_key` from the curated `playlist.items` queue (deduplicated).
+    /// Returns `true` when added and `false` when removed.
+    pub fn toggle_playlist_item(&mut self, canonical_key: &str, mode: &str) -> bool {
+        if self
+            .playlist
+            .items
+            .iter()
+            .any(|entry| entry.path == canonical_key)
+        {
+            self.playlist
+                .items
+                .retain(|entry| entry.path != canonical_key);
+            false
+        } else {
+            self.playlist.items.push(WallpaperPlaylistEntry {
+                path: canonical_key.to_string(),
+                mode: mode.to_string(),
+            });
+            true
+        }
+    }
+
     /// Add a local wallpaper folder or media file path to `roots` (deduplicated).
     pub fn add_root_path(&mut self, raw_path: &Path) -> bool {
         let canonical = fs::canonicalize(raw_path).unwrap_or_else(|_| raw_path.to_path_buf());
@@ -806,27 +838,46 @@ impl WallpaperStateFile {
 }
 
 fn atomic_write_private(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static WP_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp = parent.join(format!(
-        ".{}.selandia-wp-tmp-{}-{}",
-        target
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("wallpaper.json"),
-        std::process::id(),
-        nonce
-    ));
-    fs::write(&tmp, bytes)?;
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    if let Err(err) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
+    fs::create_dir_all(parent)?;
+    let pid = std::process::id();
+    let base_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("wallpaper.json");
+    for _ in 0..16 {
+        let seq = WP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = parent.join(format!(".{base_name}.selandia-wp-tmp-{pid}-{nonce}-{seq}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                if let Err(err) = fs::rename(&tmp, target) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
     }
-    Ok(())
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to create unique atomic temp file",
+    ))
 }
 
 // ============================================================================
@@ -1021,29 +1072,53 @@ fn is_supported_media_extension(path: &Path) -> bool {
     IMAGE_EXTENSIONS.contains(&lower.as_str()) || VIDEO_EXTENSIONS.contains(&lower.as_str())
 }
 
-/// Compute a content SHA-256 fingerprint for deduplication (full SHA-256 for files `<= 64 MiB`;
-/// length + head 1 MiB + tail 1 MiB SHA-256 for huge videos `> 64 MiB`).
+/// Compute a content SHA-256 fingerprint for deduplication using a fixed 64 KiB streaming buffer
+/// (full SHA-256 for files `<= 64 MiB`; length + head 1 MiB + tail 1 MiB SHA-256 for huge videos `> 64 MiB`).
 fn file_content_fingerprint_sha256(path: &Path) -> std::io::Result<(u64, String, bool)> {
     use std::io::{Read, Seek, SeekFrom};
     let meta = fs::metadata(path)?;
     let len = meta.len();
-    if len <= FULL_SHA256_MAX_BYTES {
-        let bytes = fs::read(path)?;
-        return Ok((len, sha256_hex(&bytes), true));
-    }
     let mut f = fs::File::open(path)?;
-    let mut buf = Vec::with_capacity(8 + LARGE_SAMPLE_BYTES * 2);
-    buf.extend_from_slice(&len.to_le_bytes());
-    let mut head = vec![0_u8; LARGE_SAMPLE_BYTES];
-    let n_head = f.read(&mut head)?;
-    buf.extend_from_slice(&head[..n_head]);
+    let mut chunk = [0_u8; 64 * 1024];
+
+    if len <= FULL_SHA256_MAX_BYTES {
+        let mut hasher = Sha256Hasher::new();
+        loop {
+            let n = f.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&chunk[..n]);
+        }
+        return Ok((len, hasher.finalize_hex(), true));
+    }
+
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(&len.to_le_bytes());
+    let mut remain_head = LARGE_SAMPLE_BYTES;
+    while remain_head > 0 {
+        let want = remain_head.min(chunk.len());
+        let n = f.read(&mut chunk[..want])?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&chunk[..n]);
+        remain_head -= n;
+    }
     if len > LARGE_SAMPLE_BYTES as u64 {
         f.seek(SeekFrom::End(-(LARGE_SAMPLE_BYTES as i64)))?;
-        let mut tail = vec![0_u8; LARGE_SAMPLE_BYTES];
-        let n_tail = f.read(&mut tail)?;
-        buf.extend_from_slice(&tail[..n_tail]);
+        let mut remain_tail = LARGE_SAMPLE_BYTES;
+        while remain_tail > 0 {
+            let want = remain_tail.min(chunk.len());
+            let n = f.read(&mut chunk[..want])?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&chunk[..n]);
+            remain_tail -= n;
+        }
     }
-    Ok((len, format!("large:{}", sha256_hex(&buf)), false))
+    Ok((len, format!("large:{}", hasher.finalize_hex()), false))
 }
 
 fn files_byte_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
@@ -1102,18 +1177,16 @@ fn collect_local_media_files_sorted(dir: &Path, depth: usize, out: &mut Vec<Path
     }
 }
 
-/// Remove exact duplicate media files inside `dir` using SHA-256 content hashes (keeping the
-/// lexicographically first file for every identical payload). Returns the number removed.
-pub fn deduplicate_local_wallpapers_dir(dir: &Path) -> Result<usize, WallpaperError> {
+fn scan_local_wallpaper_duplicates(dir: &Path) -> Vec<(PathBuf, u64)> {
     if !dir.is_dir() {
-        return Ok(0);
+        return Vec::new();
     }
     let mut files = Vec::new();
     collect_local_media_files_sorted(dir, 0, &mut files);
     files.sort();
 
     let mut seen: HashMap<(u64, String), Vec<PathBuf>> = HashMap::new();
-    let mut removed = 0_usize;
+    let mut duplicates = Vec::new();
     for path in files {
         let Ok((len, fp, exact_hash)) = file_content_fingerprint_sha256(&path) else {
             continue;
@@ -1131,11 +1204,28 @@ pub fn deduplicate_local_wallpapers_dir(dir: &Path) -> Result<usize, WallpaperEr
             false
         };
         if is_dup {
-            fs::remove_file(&path)?;
-            removed += 1;
+            duplicates.push((path, len));
         } else {
             seen.entry(key).or_default().push(path);
         }
+    }
+    duplicates
+}
+
+/// Preview exact duplicate media files inside `dir` using SHA-256 content hashes (keeping the
+/// lexicographically first file for every identical payload) without modifying any files.
+pub fn find_local_wallpaper_duplicates(dir: &Path) -> Result<Vec<(PathBuf, u64)>, WallpaperError> {
+    Ok(scan_local_wallpaper_duplicates(dir))
+}
+
+/// Remove exact duplicate media files inside `dir` using SHA-256 content hashes (keeping the
+/// lexicographically first file for every identical payload). Returns the number removed.
+pub fn deduplicate_local_wallpapers_dir(dir: &Path) -> Result<usize, WallpaperError> {
+    let duplicates = scan_local_wallpaper_duplicates(dir);
+    let mut removed = 0_usize;
+    for (path, _size) in duplicates {
+        fs::remove_file(&path)?;
+        removed += 1;
     }
     Ok(removed)
 }
@@ -1272,18 +1362,32 @@ pub struct ScenePropertyDef {
     pub kind: ScenePropertyKind,
 }
 
+fn read_bounded_project_json(project_json_path: &Path) -> Option<(fs::Metadata, String)> {
+    use std::io::Read;
+
+    const MAX_PROJECT_JSON_BYTES: u64 = 2_000_000;
+    let meta = fs::symlink_metadata(project_json_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PROJECT_JSON_BYTES {
+        return None;
+    }
+    let file = fs::File::open(project_json_path).ok()?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(MAX_PROJECT_JSON_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_PROJECT_JSON_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    Some((meta, text))
+}
+
 /// Parse editable `general.properties` (`bool`, `combo`, `slider`, `color`, `textinput`) from a
 /// Wallpaper Engine `project.json` directory (UTF-8 BOM safe, resolves localization keys, strips
 /// inline HTML markup, and drops non-editable decorative image banners).
 pub fn parse_scene_properties(project_dir: &Path) -> Vec<ScenePropertyDef> {
     let pj = project_dir.join("project.json");
-    let Ok(meta) = fs::metadata(&pj) else {
-        return Vec::new();
-    };
-    if meta.len() > 2_000_000 {
-        return Vec::new();
-    }
-    let Ok(raw) = fs::read_to_string(&pj) else {
+    let Some((_, raw)) = read_bounded_project_json(&pj) else {
         return Vec::new();
     };
     let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
@@ -1591,13 +1695,25 @@ pub fn scan_wallpaper_library(
     let truncated =
         items_by_key.len() >= MAX_LIBRARY_ITEMS || visited_dirs.len() >= MAX_SCAN_VISITED_DIRS;
     let mut raw_items: Vec<WallpaperItem> = items_by_key.into_values().collect();
-    // Deduplicate local standalone files by SHA-256 content hash in deterministic path order.
+    // Deduplicate local standalone files by SHA-256 content hash in deterministic path order;
+    // skip disk reads & hashing for files whose exact `file_size_bytes` appears only once.
     raw_items.sort_by(|a, b| a.canonical_key.cmp(&b.canonical_key));
+    let mut local_size_counts: HashMap<u64, usize> = HashMap::new();
+    for item in &raw_items {
+        if item.source == WallpaperSource::Local && item.project_dir.is_none() {
+            *local_size_counts.entry(item.file_size_bytes).or_insert(0) += 1;
+        }
+    }
     let mut seen_local_hashes: HashSet<(u64, String)> = HashSet::new();
     let mut items = Vec::with_capacity(raw_items.len());
     for item in raw_items {
         if item.source == WallpaperSource::Local
             && item.project_dir.is_none()
+            && local_size_counts
+                .get(&item.file_size_bytes)
+                .copied()
+                .unwrap_or(0)
+                > 1
             && let Ok((len, fp, _)) = file_content_fingerprint_sha256(&item.media_path)
             && !seen_local_hashes.insert((len, fp))
         {
@@ -1606,12 +1722,7 @@ pub fn scan_wallpaper_library(
         items.push(item);
     }
 
-    items.sort_by(|a, b| {
-        b.favorite
-            .cmp(&a.favorite)
-            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-            .then_with(|| a.canonical_key.cmp(&b.canonical_key))
-    });
+    sort_wallpaper_items(&mut items);
 
     WallpaperLibrarySnapshot {
         items,
@@ -1620,6 +1731,16 @@ pub fn scan_wallpaper_library(
         scanned_roots,
         truncated,
     }
+}
+
+fn sort_wallpaper_items(items: &mut [WallpaperItem]) {
+    items.sort_by_cached_key(|item| {
+        (
+            !item.favorite,
+            item.title.to_lowercase(),
+            item.canonical_key.clone(),
+        )
+    });
 }
 
 /// Scan ONLY the explicitly supplied `explicit_roots` without auto-adding host Steam or `~/Pictures` folders.
@@ -1646,12 +1767,7 @@ pub fn scan_wallpaper_roots_isolated(
     }
 
     let mut items: Vec<WallpaperItem> = items_by_key.into_values().collect();
-    items.sort_by(|a, b| {
-        b.favorite
-            .cmp(&a.favorite)
-            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-            .then_with(|| a.canonical_key.cmp(&b.canonical_key))
-    });
+    sort_wallpaper_items(&mut items);
 
     WallpaperLibrarySnapshot {
         items,
@@ -1672,7 +1788,14 @@ fn scan_dir_recursive(
     if depth > 3 || out.len() >= MAX_LIBRARY_ITEMS || visited.len() >= MAX_SCAN_VISITED_DIRS {
         return;
     }
-    let resolved = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) && depth > 0 {
+        return;
+    }
+    let resolved = if depth == 0 {
+        fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+    } else {
+        dir.to_path_buf()
+    };
     if !visited.insert(resolved.clone()) {
         return;
     }
@@ -1725,11 +1848,7 @@ pub fn parse_workshop_project_dir(
     project_json_path: &Path,
     state: &WallpaperStateFile,
 ) -> Option<WallpaperItem> {
-    let meta_stat = fs::metadata(project_json_path).ok()?;
-    if meta_stat.len() > 2_000_000 {
-        return None;
-    }
-    let raw = fs::read_to_string(project_json_path).ok()?;
+    let (meta_stat, raw) = read_bounded_project_json(project_json_path)?;
     let clean_raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     let json: Value = serde_json::from_str(clean_raw).ok()?;
     let obj = json.as_object()?;
@@ -1780,8 +1899,9 @@ pub fn parse_workshop_project_dir(
         .unwrap_or(folder_name)
         .to_string();
 
+    let base_resolved = fs::canonicalize(project_dir).ok()?;
     let file_rel = obj.get("file").and_then(Value::as_str).unwrap_or("");
-    let media_path = resolve_safe_child_file(project_dir, file_rel)
+    let media_path = resolve_safe_child_file_canonical(&base_resolved, project_dir, file_rel)
         .unwrap_or_else(|| project_dir.to_path_buf());
 
     // If `type` was omitted/generic but `file` is clearly a video or image, refine `kind`.
@@ -1799,15 +1919,17 @@ pub fn parse_workshop_project_dir(
     };
 
     let preview_rel = obj.get("preview").and_then(Value::as_str).unwrap_or("");
-    let preview_path = resolve_safe_child_file(project_dir, preview_rel).or_else(|| {
-        for fallback_name in ["preview.jpg", "preview.png", "preview.webp", "preview.gif"] {
-            let candidate = project_dir.join(fallback_name);
-            if candidate.is_file() {
-                return Some(candidate);
+    let preview_path = resolve_safe_child_file_canonical(&base_resolved, project_dir, preview_rel)
+        .or_else(|| {
+            for fallback_name in ["preview.jpg", "preview.png", "preview.webp", "preview.gif"] {
+                if let Some(safe) =
+                    resolve_safe_child_file_canonical(&base_resolved, project_dir, fallback_name)
+                {
+                    return Some(safe);
+                }
             }
-        }
-        None
-    });
+            None
+        });
 
     let mut tags = Vec::new();
     if let Some(arr) = obj.get("tags").and_then(Value::as_array) {
@@ -1882,19 +2004,28 @@ pub fn parse_workshop_project_dir(
     })
 }
 
-fn resolve_safe_child_file(base_dir: &Path, rel_raw: &str) -> Option<PathBuf> {
+fn resolve_safe_child_file_canonical(
+    base_resolved: &Path,
+    base_dir: &Path,
+    rel_raw: &str,
+) -> Option<PathBuf> {
     let cleaned = rel_raw.trim().replace('\\', "/");
     if cleaned.is_empty() || cleaned.starts_with('/') {
         return None;
     }
     let joined = base_dir.join(&cleaned);
     let resolved = fs::canonicalize(&joined).ok()?;
-    let base_resolved = fs::canonicalize(base_dir).ok()?;
-    if resolved.starts_with(&base_resolved) && resolved.is_file() {
+    if resolved.starts_with(base_resolved) && resolved.is_file() {
         Some(resolved)
     } else {
         None
     }
+}
+
+#[allow(dead_code)]
+fn resolve_safe_child_file(base_dir: &Path, rel_raw: &str) -> Option<PathBuf> {
+    let base_resolved = fs::canonicalize(base_dir).ok()?;
+    resolve_safe_child_file_canonical(&base_resolved, base_dir, rel_raw)
 }
 
 pub fn describe_standalone_media_file(
@@ -2415,9 +2546,11 @@ pub struct WallpaperBackendController {
     state: WallpaperStateFile,
     active_renderer: Option<ManagedExternalRenderer>,
     effective_muted: bool,
+    smart_auto_muted: bool,
     playlist_cursor: usize,
     last_playlist_step_ms: u64,
     rng_state: u64,
+    recent_history: std::collections::VecDeque<String>,
 }
 
 impl WallpaperBackendController {
@@ -2432,9 +2565,11 @@ impl WallpaperBackendController {
             state,
             active_renderer: None,
             effective_muted,
+            smart_auto_muted: false,
             playlist_cursor: 0,
             last_playlist_step_ms: 0,
             rng_state: seed,
+            recent_history: std::collections::VecDeque::with_capacity(8),
         }
     }
 
@@ -2531,10 +2666,17 @@ impl WallpaperBackendController {
         Some((old.backdrop_fallback, clean_video_eof))
     }
 
+    pub fn is_effectively_paused(&self) -> bool {
+        self.state.paused
+            || self.state.manual_paused
+            || !self.state.auto_pause_reasons.is_empty()
+            || self.is_renderer_paused()
+    }
+
     /// Query `mpvpaper` JSON IPC for `eof-reached` when `PlaylistTrigger::Finished` is enabled.
     /// Returns `true` once the active video has finished playing (with a retry cooldown if advance fails).
     pub async fn poll_video_playback_finished(&mut self) -> bool {
-        if !self.state.playlist.is_finite_playback() || self.state.paused {
+        if !self.state.playlist.is_finite_playback() || self.is_effectively_paused() {
             return false;
         }
         let sock = {
@@ -2690,8 +2832,11 @@ impl WallpaperBackendController {
         if (prefs.speed - 1.0).abs() > 0.01 && (0.25..=4.0).contains(&prefs.speed) {
             mpv_opts.push_str(&format!(" speed={:.2}", prefs.speed));
         }
-        if let Some(sock) = ipc_socket {
-            mpv_opts.push_str(&format!(" input-ipc-server={}", sock.display()));
+        if let Some(sock) = ipc_socket
+            && let Some(opt) = format_mpv_ipc_server_opt(sock)
+        {
+            mpv_opts.push(' ');
+            mpv_opts.push_str(&opt);
         }
 
         vec![
@@ -2881,12 +3026,11 @@ impl WallpaperBackendController {
         output_dims: Option<(u32, u32)>,
         assets_dir: Option<&Path>,
     ) -> Result<WallpaperRenderAction, WallpaperError> {
-        self.stop_external_renderer().await;
-
         let effective_display = self.state.effective_display_for(Some(&item.canonical_key));
         let preview = item.effective_preview_image().map(Path::to_path_buf);
         match item.kind {
             WallpaperKind::Image => {
+                self.stop_external_renderer().await;
                 self.state.selection = Some(WallpaperSelectionEntry {
                     path: item.media_path.to_string_lossy().into_owned(),
                     mode: "preview".to_string(),
@@ -2901,6 +3045,7 @@ impl WallpaperBackendController {
             }
             WallpaperKind::Video => {
                 if !command_in_path("mpvpaper") {
+                    self.stop_external_renderer().await;
                     self.state.selection = Some(WallpaperSelectionEntry {
                         path: item.canonical_key.clone(),
                         mode: "preview".to_string(),
@@ -2917,6 +3062,26 @@ impl WallpaperBackendController {
                             .to_string(),
                         install_hint_command: Self::backend_install_hint("mpvpaper").to_string(),
                     });
+                }
+
+                if !item.media_path.is_file() {
+                    return Err(WallpaperError::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("video wallpaper not found: {}", item.media_path.display()),
+                    )));
+                }
+
+                if let Some(action) = self
+                    .try_hotswap_mpvpaper_video(
+                        item,
+                        output_name,
+                        output_dims,
+                        &effective_display,
+                        preview.clone(),
+                    )
+                    .await
+                {
+                    return Ok(action);
                 }
 
                 // Workshop preview.jpg is often square-cropped; probe real video dimensions via mpv IPC for `Auto`.
@@ -2945,6 +3110,7 @@ impl WallpaperBackendController {
                     Some(&ipc_sock),
                     finite_playback,
                 );
+                // Spawn replacement BEFORE stopping the active renderer so a spawn failure never blanks the desktop.
                 let child = Command::new("mpvpaper")
                     .args(&args)
                     .stdin(Stdio::null())
@@ -2952,6 +3118,7 @@ impl WallpaperBackendController {
                     .stderr(Stdio::null())
                     .kill_on_drop(true)
                     .spawn()?;
+                self.stop_external_renderer().await;
                 let pid = child.id().unwrap_or(0);
                 write_runtime_renderer_pid(pid);
 
@@ -2992,6 +3159,7 @@ impl WallpaperBackendController {
             }
             WallpaperKind::Scene | WallpaperKind::Web => {
                 if !command_in_path("linux-wallpaperengine") {
+                    self.stop_external_renderer().await;
                     self.state.selection = Some(WallpaperSelectionEntry {
                         path: item.canonical_key.clone(),
                         mode: "preview".to_string(),
@@ -3019,6 +3187,12 @@ impl WallpaperBackendController {
                     .project_dir
                     .clone()
                     .unwrap_or_else(|| item.media_path.clone());
+                if !project_dir.exists() {
+                    return Err(WallpaperError::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("scene wallpaper directory not found: {}", project_dir.display()),
+                    )));
+                }
                 let resolved_assets = assets_dir.map(Path::to_path_buf).or_else(|| {
                     self.state
                         .assets
@@ -3056,7 +3230,9 @@ impl WallpaperBackendController {
                     self.effective_muted,
                     &scene_props,
                 );
+                // Spawn replacement BEFORE stopping active renderer so failed spawns leave the desktop intact.
                 let child = spawn_scene_engine_process(&args, item.kind)?;
+                self.stop_external_renderer().await;
                 let pid = child.id().unwrap_or(0);
                 write_runtime_renderer_pid(pid);
 
@@ -3098,6 +3274,114 @@ impl WallpaperBackendController {
         }
     }
 
+    /// Hot-swap a new video onto an already-running `mpvpaper` instance on the same output via
+    /// JSON IPC (`loadfile ... replace` + live `set_property` updates), avoiding GPU teardown/flash.
+    /// Returns `None` if no matching live renderer exists or any IPC call fails so caller falls back
+    /// cleanly to spawning a replacement `mpvpaper`.
+    async fn try_hotswap_mpvpaper_video(
+        &mut self,
+        item: &WallpaperItem,
+        output_name: Option<&str>,
+        output_dims: Option<(u32, u32)>,
+        effective_display: &WallpaperDisplayPrefs,
+        preview: Option<PathBuf>,
+    ) -> Option<WallpaperRenderAction> {
+        let sock = {
+            let r = self.active_renderer.as_mut()?;
+            if r.kind != ActiveExternalKind::Mpvpaper
+                || r.sigstopped
+                || r.output_name.as_deref() != output_name
+                || r.child.try_wait().ok().flatten().is_some()
+            {
+                return None;
+            }
+            let sock = r.mpv_ipc_socket.as_ref()?;
+            if !sock.exists() {
+                return None;
+            }
+            sock.clone()
+        };
+
+        let loadfile_cmd = serde_json::json!({
+            "command": [
+                "loadfile",
+                item.media_path.to_string_lossy().as_ref(),
+                "replace",
+            ]
+        })
+        .to_string();
+        if !send_mpv_ipc_command(&sock, &loadfile_cmd)
+            .await
+            .unwrap_or(false)
+        {
+            return None;
+        }
+
+        let initial_video_dims = if item.source == WallpaperSource::Local {
+            item.dimensions
+        } else {
+            None
+        };
+        let finite_playback = self.state.playlist.is_finite_playback();
+        let (props_ok, effective_mode) = send_mpv_display_properties(
+            &sock,
+            effective_display,
+            initial_video_dims,
+            output_dims,
+            finite_playback,
+        )
+        .await;
+        if !props_ok {
+            return None;
+        }
+
+        if !send_mpv_audio_and_speed_properties(
+            &sock,
+            self.state.audio.volume,
+            self.effective_muted,
+            self.state.engine.speed,
+        )
+        .await
+        {
+            return None;
+        }
+        let target_paused = self.state.paused;
+        let pause_cmd = format!(r#"{{"command":["set_property","pause",{target_paused}]}}"#);
+        if !send_mpv_ipc_command(&sock, &pause_cmd)
+            .await
+            .unwrap_or(false)
+        {
+            return None;
+        }
+
+        let pid = {
+            let r = self.active_renderer.as_mut()?;
+            r.item_key = item.canonical_key.clone();
+            r.media_dims = initial_video_dims;
+            r.effective_mode = effective_mode;
+            r.auto_probed_via_ipc = false;
+            r.backdrop_fallback = preview.clone();
+            r.spawned_at = std::time::Instant::now();
+            r.last_eof_advance_attempt = None;
+            r.paused_via_ipc = target_paused;
+            r.pid
+        };
+        self.state.selection = Some(WallpaperSelectionEntry {
+            path: item.canonical_key.clone(),
+            mode: "live".to_string(),
+            fallback: preview
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+        });
+        let _ = self.save_state();
+
+        Some(WallpaperRenderAction::ExternalMpvpaper {
+            pid,
+            video_path: item.media_path.clone(),
+            backdrop_fallback: preview,
+        })
+    }
+
     /// Push updated display scaling, alignment, zoom, background color, and scene engine/property
     /// overrides to the live renderer (`mpvpaper` updates smoothly via JSON IPC with zero flicker;
     /// `linux-wallpaperengine` restarts whenever its effective CLI arguments change).
@@ -3127,36 +3411,26 @@ impl WallpaperBackendController {
                 {
                     dims = Some(probed);
                 }
-                let effective =
-                    resolve_effective_fit_mode(display.fit_mode(), dims, output_dims);
-                let (panscan, keepaspect, unscaled) = mpv_scale_params(effective);
-                let align_x = display.clamped_align_x();
-                let align_y = display.clamped_align_y();
-                let video_zoom = display.clamped_zoom().log2();
-                let bg_hex = display.sanitized_bg_hex();
-
-                let keepaspect_bool = keepaspect == "yes";
                 let finite_playback = self.state.playlist.is_finite_playback();
-                let loop_flag = if finite_playback { "no" } else { "inf" };
-                let cmds = [
-                    r#"{"command":["set_property","background","color"]}"#.to_string(),
-                    format!(r#"{{"command":["set_property","background-color","{bg_hex}"]}}"#),
-                    format!(r#"{{"command":["set_property","panscan",{panscan:.3}]}}"#),
-                    format!(r#"{{"command":["set_property","keepaspect",{keepaspect_bool}]}}"#),
-                    format!(r#"{{"command":["set_property","video-unscaled","{unscaled}"]}}"#),
-                    format!(r#"{{"command":["set_property","video-align-x",{align_x:.3}]}}"#),
-                    format!(r#"{{"command":["set_property","video-align-y",{align_y:.3}]}}"#),
-                    format!(r#"{{"command":["set_property","video-zoom",{video_zoom:.4}]}}"#),
-                    format!(r#"{{"command":["set_property","loop-file","{loop_flag}"]}}"#),
-                    format!(r#"{{"command":["set_property","keep-open",{finite_playback}]}}"#),
-                ];
-                let mut ok = true;
-                for cmd in &cmds {
-                    if !send_mpv_ipc_command(&sock, cmd).await.unwrap_or(false) {
-                        ok = false;
-                        break;
-                    }
-                }
+                let (display_ok, effective) = send_mpv_display_properties(
+                    &sock,
+                    &display,
+                    dims,
+                    output_dims,
+                    finite_playback,
+                )
+                .await;
+                let effective_mute =
+                    self.state.audio.muted || (self.state.engine.auto_mute && self.smart_auto_muted);
+                self.effective_muted = effective_mute;
+                let audio_ok = send_mpv_audio_and_speed_properties(
+                    &sock,
+                    self.state.audio.volume,
+                    effective_mute,
+                    self.state.engine.speed,
+                )
+                .await;
+                let ok = display_ok && audio_ok;
                 // If user switched back to looping while video was parked at EOF, resume cleanly.
                 if ok
                     && !finite_playback
@@ -3208,10 +3482,14 @@ impl WallpaperBackendController {
                 if args == old_args {
                     return true;
                 }
-                self.stop_external_renderer().await;
+                if !command_in_path("linux-wallpaperengine") || !proj_dir.exists() {
+                    return false;
+                }
+                // Spawn replacement BEFORE stopping active renderer so failed respawn preserves active wallpaper.
                 let Ok(child) = spawn_scene_engine_process(&args, scene_kind) else {
                     return false;
                 };
+                self.stop_external_renderer().await;
                 let pid = child.id().unwrap_or(0);
                 write_runtime_renderer_pid(pid);
                 self.active_renderer = Some(ManagedExternalRenderer {
@@ -3376,14 +3654,16 @@ impl WallpaperBackendController {
         gaming_mute_wallpaper: bool,
     ) -> bool {
         let wp_pid = self.active_renderer_pid();
-        let mute_now = should_auto_mute_wallpaper(
-            self.state.audio.muted,
+        let auto_triggered = should_auto_mute_wallpaper(
+            false,
             self.state.engine.auto_mute,
             perf_mode,
             gaming_mute_wallpaper,
             &snapshot.sink_inputs,
             wp_pid,
         );
+        self.smart_auto_muted = auto_triggered;
+        let mute_now = self.state.audio.muted || auto_triggered;
         self.effective_muted = mute_now;
 
         // 1. Update mpv IPC mute state if `mpvpaper` is running and not SIGSTOPped
@@ -3441,7 +3721,28 @@ impl WallpaperBackendController {
         library: &'a [WallpaperItem],
         filter: &WallpaperLibraryFilter,
     ) -> Option<&'a WallpaperItem> {
-        let candidates = filter_wallpaper_items(library, filter, &self.state.rating_filter);
+        let filtered = filter_wallpaper_items(library, filter, &self.state.rating_filter);
+        let candidates = if self.state.playlist.items.is_empty() {
+            filtered
+        } else {
+            let mut curated = Vec::with_capacity(self.state.playlist.items.len());
+            let mut seen_keys =
+                std::collections::HashSet::with_capacity(self.state.playlist.items.len());
+            for entry in &self.state.playlist.items {
+                if let Some(item) = filtered.iter().copied().find(|c| {
+                    c.canonical_key == entry.path
+                        || c.media_path.to_string_lossy() == entry.path
+                }) && seen_keys.insert(item.canonical_key.as_str())
+                {
+                    curated.push(item);
+                }
+            }
+            if curated.is_empty() {
+                filtered
+            } else {
+                curated
+            }
+        };
         if candidates.is_empty() {
             return None;
         }
@@ -3476,16 +3777,43 @@ impl WallpaperBackendController {
                     c.canonical_key == current_path
                         || c.media_path.to_string_lossy() == current_path
                 });
-                let mut pick = (self.next_u64() as usize) % candidates.len();
-                if Some(pick) == cur_pos {
-                    pick = (pick + 1) % candidates.len();
+                let history_window = (candidates.len() / 2).min(8);
+                let recent_slice_start = self.recent_history.len().saturating_sub(history_window);
+                let is_recent = |key: &str| {
+                    self.recent_history
+                        .iter()
+                        .skip(recent_slice_start)
+                        .any(|prev| prev == key)
+                };
+                let mut pool: Vec<usize> = (0..candidates.len())
+                    .filter(|&i| {
+                        Some(i) != cur_pos && !is_recent(&candidates[i].canonical_key)
+                    })
+                    .collect();
+                if pool.is_empty() {
+                    pool = (0..candidates.len())
+                        .filter(|&i| Some(i) != cur_pos)
+                        .collect();
                 }
-                pick
+                if pool.is_empty() {
+                    0
+                } else {
+                    let slot = (self.next_u64() as usize) % pool.len();
+                    pool[slot]
+                }
             }
         };
 
         self.playlist_cursor = next_idx;
-        Some(candidates[next_idx])
+        let chosen = candidates[next_idx];
+        let max_hist = (candidates.len() / 2).clamp(1, 8);
+        if self.recent_history.back().map(String::as_str) != Some(chosen.canonical_key.as_str()) {
+            self.recent_history.push_back(chosen.canonical_key.clone());
+        }
+        while self.recent_history.len() > max_hist {
+            self.recent_history.pop_front();
+        }
+        Some(chosen)
     }
 
     /// Check whether the playlist timer has elapsed at `now_ms`; if due, returns the next `WallpaperItem`.
@@ -3500,7 +3828,7 @@ impl WallpaperBackendController {
         library: &'a [WallpaperItem],
         filter: &WallpaperLibraryFilter,
     ) -> Option<&'a WallpaperItem> {
-        if !self.state.playlist.enabled || self.state.paused {
+        if !self.state.playlist.enabled || self.is_effectively_paused() {
             return None;
         }
         if self.state.playlist.trigger_mode() == PlaylistTrigger::Finished
@@ -3535,31 +3863,66 @@ fn command_in_path(bin: &str) -> bool {
     let Some(path_var) = env::var_os("PATH") else {
         return false;
     };
-    env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+    env::split_paths(&path_var).any(|dir| {
+        let p = dir.join(bin);
+        fs::metadata(&p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+    })
+}
+
+fn format_mpv_ipc_server_opt(sock: &Path) -> Option<String> {
+    let raw = sock.to_str()?;
+    if raw.is_empty() || raw.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0)) {
+        return None;
+    }
+    if raw
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'\\'))
+    {
+        let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
+        Some(format!("input-ipc-server=\"{escaped}\""))
+    } else {
+        Some(format!("input-ipc-server={raw}"))
+    }
+}
+
+fn secure_runtime_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        return dir;
+    }
+    // SAFETY: `geteuid()` is infallible and thread-safe.
+    let euid = unsafe { libc::geteuid() };
+    let candidate = env::temp_dir().join(format!("selandia-runtime-{euid}"));
+    if let Ok(meta) = fs::symlink_metadata(&candidate) {
+        if !meta.file_type().is_symlink()
+            && meta.is_dir()
+            && meta.uid() == euid
+            && (meta.permissions().mode() & 0o077) == 0
+        {
+            return candidate;
+        }
+    } else if fs::DirBuilder::new().mode(0o700).create(&candidate).is_ok() {
+        return candidate;
+    }
+    let fallback = env::temp_dir().join(format!("selandia-runtime-{euid}-{}", std::process::id()));
+    let _ = fs::DirBuilder::new().mode(0o700).create(&fallback);
+    fallback
 }
 
 fn runtime_mpv_socket_path() -> PathBuf {
-    let base = env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-    base.join(format!("selandia-mpvpaper-{}.sock", std::process::id()))
+    static SOCK_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+    secure_runtime_dir().join(format!("selandia-mpvpaper-{}-{seq}.sock", std::process::id()))
 }
 
 fn runtime_renderer_pid_path() -> PathBuf {
-    let base = env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-    base.join("selandia-wallpaper-renderer.pid")
+    secure_runtime_dir().join("selandia-wallpaper-renderer.pid")
 }
 
 fn runtime_scene_engine_log_path() -> PathBuf {
-    let base = env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-    base.join("selandia-wallpaper-engine.log")
+    secure_runtime_dir().join("selandia-wallpaper-engine.log")
 }
 
 /// Spawn `linux-wallpaperengine` with PulseAudio SDL driver (avoids blocking ALSA probing),
@@ -3595,12 +3958,11 @@ fn spawn_scene_engine_process(args: &[String], kind: WallpaperKind) -> std::io::
         .create(true)
         .write(true)
         .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&log_path)
     {
-        Ok(file) => {
-            let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
-            Stdio::from(file)
-        }
+        Ok(file) => Stdio::from(file),
         Err(_) => Stdio::null(),
     };
     cmd.stderr(stderr_io);
@@ -3609,7 +3971,7 @@ fn spawn_scene_engine_process(args: &[String], kind: WallpaperKind) -> std::io::
 
 fn write_runtime_renderer_pid(pid: u32) {
     if pid > 1 {
-        let _ = fs::write(runtime_renderer_pid_path(), format!("{pid}\n"));
+        let _ = atomic_write_private(&runtime_renderer_pid_path(), format!("{pid}\n").as_bytes());
     }
 }
 
@@ -3622,13 +3984,96 @@ fn mpv_scale_params(mode: WallpaperFitMode) -> (f64, &'static str, &'static str)
     }
 }
 
+async fn send_mpv_display_properties(
+    sock: &Path,
+    display: &WallpaperDisplayPrefs,
+    dims: Option<(u32, u32)>,
+    output_dims: Option<(u32, u32)>,
+    finite_playback: bool,
+) -> (bool, WallpaperFitMode) {
+    let effective = resolve_effective_fit_mode(display.fit_mode(), dims, output_dims);
+    let (panscan, keepaspect, unscaled) = mpv_scale_params(effective);
+    let align_x = display.clamped_align_x();
+    let align_y = display.clamped_align_y();
+    let video_zoom = display.clamped_zoom().log2();
+    let bg_hex = display.sanitized_bg_hex();
+    let keepaspect_bool = keepaspect == "yes";
+    let loop_flag = if finite_playback { "no" } else { "inf" };
+    let cmds = [
+        r#"{"command":["set_property","background","color"]}"#.to_string(),
+        format!(r#"{{"command":["set_property","background-color","{bg_hex}"]}}"#),
+        format!(r#"{{"command":["set_property","panscan",{panscan:.3}]}}"#),
+        format!(r#"{{"command":["set_property","keepaspect",{keepaspect_bool}]}}"#),
+        format!(r#"{{"command":["set_property","video-unscaled","{unscaled}"]}}"#),
+        format!(r#"{{"command":["set_property","video-align-x",{align_x:.3}]}}"#),
+        format!(r#"{{"command":["set_property","video-align-y",{align_y:.3}]}}"#),
+        format!(r#"{{"command":["set_property","video-zoom",{video_zoom:.4}]}}"#),
+        format!(r#"{{"command":["set_property","loop-file","{loop_flag}"]}}"#),
+        format!(r#"{{"command":["set_property","keep-open",{finite_playback}]}}"#),
+    ];
+    for cmd in &cmds {
+        if !send_mpv_ipc_command(sock, cmd).await.unwrap_or(false) {
+            return (false, effective);
+        }
+    }
+    (true, effective)
+}
+
+async fn send_mpv_audio_and_speed_properties(
+    sock: &Path,
+    volume: u8,
+    mute: bool,
+    speed: f64,
+) -> bool {
+    let vol = volume.min(100);
+    let clamped_speed = if speed.is_finite() {
+        speed.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    for cmd in [
+        format!(r#"{{"command":["set_property","volume",{vol}]}}"#),
+        format!(r#"{{"command":["set_property","mute",{mute}]}}"#),
+        format!(r#"{{"command":["set_property","speed",{clamped_speed:.2}]}}"#),
+    ] {
+        if !send_mpv_ipc_command(sock, &cmd).await.unwrap_or(false) {
+            return false;
+        }
+    }
+    true
+}
+
+async fn connect_mpv_ipc_stream(socket_path: &Path) -> Option<UnixStream> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
+    loop {
+        let now = std::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return None;
+        }
+        match tokio::time::timeout(remaining, UnixStream::connect(socket_path)).await {
+            Ok(Ok(stream)) => return Some(stream),
+            Ok(Err(err))
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                let nap = remaining.min(std::time::Duration::from_millis(12));
+                if nap.is_zero() {
+                    return None;
+                }
+                tokio::time::sleep(nap).await;
+            }
+            _ => return None,
+        }
+    }
+}
+
 async fn send_mpv_ipc_command(socket_path: &Path, json_line: &str) -> std::io::Result<bool> {
-    let Ok(Ok(mut stream)) = tokio::time::timeout(
-        std::time::Duration::from_millis(80),
-        UnixStream::connect(socket_path),
-    )
-    .await
-    else {
+    let Some(mut stream) = connect_mpv_ipc_stream(socket_path).await else {
         return Ok(false);
     };
     let mut payload = Vec::with_capacity(json_line.len() + 1);
@@ -3659,13 +4104,7 @@ async fn query_mpv_ipc_property_bool(socket_path: &Path, prop: &str) -> Option<b
 }
 
 async fn query_mpv_ipc_property_value(socket_path: &Path, prop: &str) -> Option<Value> {
-    let stream = tokio::time::timeout(
-        std::time::Duration::from_millis(90),
-        UnixStream::connect(socket_path),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let stream = connect_mpv_ipc_stream(socket_path).await?;
     let (reader, mut writer) = stream.into_split();
     let req = format!(r#"{{"command":["get_property","{prop}"]}}"#);
     let mut payload = req.into_bytes();
@@ -4362,5 +4801,1227 @@ mod tests {
             !snap.scanned_roots.is_empty() || !snap.items.is_empty(),
             "expected live wallpaper scan to inspect configured roots"
         );
+    }
+
+    #[test]
+    fn mpvpaper_ipc_option_quotes_spaces_and_preflight_keeps_active_renderer() {
+        let spaced = Path::new("/tmp/selandia space dir/mpv.sock");
+        let args = WallpaperBackendController::build_mpvpaper_args(
+            Some("DP-6"),
+            Path::new("/wallpapers/nyx.mp4"),
+            &WallpaperEnginePrefs::default(),
+            &WallpaperAudioConfig::default(),
+            false,
+            Some(spaced),
+        );
+        assert_eq!(args[0], "-l");
+        assert_eq!(args[1], "background");
+        assert!(args[3].contains("input-ipc-server=\"/tmp/selandia space dir/mpv.sock\""));
+
+        let ctl_injected = Path::new("/tmp/bad\nline.sock");
+        assert!(format_mpv_ipc_server_opt(ctl_injected).is_none());
+
+        // Streaming 64 KiB SHA-256 fingerprint across multi-chunk payload matches in-memory sha256_hex.
+        let tmp_hash_file = env::temp_dir().join(format!(
+            "selandia-stream-sha256-{}.bin",
+            std::process::id()
+        ));
+        let payload = vec![0x5A_u8; 200 * 1024 + 137];
+        fs::write(&tmp_hash_file, &payload).unwrap();
+        let (len, digest, exact) = file_content_fingerprint_sha256(&tmp_hash_file).unwrap();
+        assert!(exact);
+        assert_eq!(len, payload.len() as u64);
+        assert_eq!(digest, sha256_hex(&payload));
+        let _ = fs::remove_file(&tmp_hash_file);
+    }
+
+    #[test]
+    fn corrupt_wallpaper_json_dry_run_duplicates_and_apply_display_live_ipc_work() {
+        let unique_dir = env::temp_dir().join(format!(
+            "selandia-wp-fault-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&unique_dir).unwrap();
+
+        // 1. Corrupt / truncated wallpaper.json returns explicit JSON error
+        let corrupt_path = unique_dir.join("wallpaper.json");
+        fs::write(&corrupt_path, b"{\"active_wallpaper\": ").unwrap();
+        assert!(WallpaperStateFile::load_from(&corrupt_path).is_err());
+
+        // 2. Dry-run `find_local_wallpaper_duplicates` previews exact duplicate & bytes without deleting
+        let wp_dir = unique_dir.join("local");
+        fs::create_dir_all(&wp_dir).unwrap();
+        let orig = wp_dir.join("01-nyx.png");
+        let dup = wp_dir.join("02-nyx-copy.png");
+        let dup_bytes = b"DUP_PAYLOAD_123456789";
+        fs::write(&orig, dup_bytes).unwrap();
+        fs::write(&dup, dup_bytes).unwrap();
+
+        let preview = find_local_wallpaper_duplicates(&wp_dir).unwrap();
+        assert_eq!(preview, vec![(dup.clone(), dup_bytes.len() as u64)]);
+        assert!(dup.is_file(), "dry-run must not delete duplicates");
+
+        assert_eq!(deduplicate_local_wallpapers_dir(&wp_dir).unwrap(), 1);
+        assert!(!dup.exists());
+        assert!(find_local_wallpaper_duplicates(&wp_dir).unwrap().is_empty());
+
+        // 3. `apply_display_live` mock mpv IPC: finite loop-file/keep-open toggle + EOF resume
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let sock_path = unique_dir.join("mock-mpv.sock");
+            let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+            let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let rec_srv = std::sync::Arc::clone(&received);
+
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let rec = std::sync::Arc::clone(&rec_srv);
+                    tokio::spawn(async move {
+                        let (r, mut w) = stream.into_split();
+                        let mut lines = BufReader::new(r).lines();
+                        while let Ok(Some(req)) = lines.next_line().await {
+                            rec.lock().unwrap().push(req.clone());
+                            let reply = if req.contains("eof-reached") {
+                                "{\"data\":true,\"request_id\":0,\"error\":\"success\"}\n"
+                            } else {
+                                "{\"data\":null,\"request_id\":0,\"error\":\"success\"}\n"
+                            };
+                            if w.write_all(reply.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            let _ = w.flush().await;
+                        }
+                    });
+                }
+            });
+
+            let child = tokio::process::Command::new("true")
+                .spawn()
+                .expect("spawn dummy exited child");
+            let mut ctrl = WallpaperBackendController {
+                state_path: unique_dir.join("ctrl-state.json"),
+                state: WallpaperStateFile::default(),
+                active_renderer: Some(ManagedExternalRenderer {
+                    kind: ActiveExternalKind::Mpvpaper,
+                    child,
+                    pid: 0,
+                    item_key: "test-video".to_string(),
+                    scene_kind: WallpaperKind::Video,
+                    scene_args_fingerprint: Vec::new(),
+                    media_dims: Some((1920, 1080)),
+                    effective_mode: WallpaperFitMode::Cover,
+                    auto_probed_via_ipc: false,
+                    output_name: Some("DP-6".to_string()),
+                    project_dir: None,
+                    assets_dir: None,
+                    mpv_ipc_socket: Some(sock_path.clone()),
+                    backdrop_fallback: None,
+                    spawned_at: std::time::Instant::now(),
+                    last_eof_advance_attempt: None,
+                    paused_via_ipc: false,
+                    sigstopped: false,
+                }),
+                effective_muted: false,
+                smart_auto_muted: false,
+                playlist_cursor: 0,
+                last_playlist_step_ms: 0,
+                rng_state: 1,
+                recent_history: std::collections::VecDeque::with_capacity(8),
+            };
+
+            // Finite playback: `loop-file` = "no", `keep-open` = true
+            ctrl.state.playlist.enabled = true;
+            ctrl.state.playlist.trigger = "finished".to_string();
+            assert!(ctrl.apply_display_live(Some((1920, 1080))).await);
+
+            let wait_for_cmd = |needle: &str| {
+                let rec = std::sync::Arc::clone(&received);
+                let needle = needle.to_string();
+                async move {
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+                    loop {
+                        if rec.lock().unwrap().iter().any(|c| c.contains(&needle)) {
+                            return;
+                        }
+                        assert!(
+                            tokio::time::Instant::now() < deadline,
+                            "timed out waiting for mock mpv IPC command containing {needle}"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                }
+            };
+
+            wait_for_cmd(r#""loop-file","no""#).await;
+            wait_for_cmd(r#""keep-open",true"#).await;
+            received.lock().unwrap().clear();
+
+            // Toggle back to infinite loop while paused/parked at EOF -> resumes cleanly
+            ctrl.state.playlist.trigger = "timer".to_string();
+            ctrl.state.paused = false;
+            assert!(ctrl.apply_display_live(Some((1920, 1080))).await);
+
+            wait_for_cmd(r#""loop-file","inf""#).await;
+            wait_for_cmd(r#""keep-open",false"#).await;
+            wait_for_cmd(r#"["seek",0,"absolute"]"#).await;
+            wait_for_cmd(r#""pause",false"#).await;
+
+            server.abort();
+        });
+
+        let _ = fs::remove_dir_all(&unique_dir);
+    }
+
+    #[test]
+    fn oversized_project_json_and_symlink_cycles_are_safely_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let unique = env::temp_dir().join(format!(
+            "selandia-wp-symlinks-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&unique);
+
+        // 1. Oversized (> 2_000_000 bytes) project.json rejected safely
+        let big_dir = unique.join("big_proj");
+        fs::create_dir_all(&big_dir).unwrap();
+        let big_json = big_dir.join("project.json");
+        let padding = " ".repeat(2_050_000);
+        fs::write(&big_json, format!("{{\"title\":\"Huge\",{padding}\"type\":\"scene\"}}")).unwrap();
+        let state = WallpaperStateFile::default();
+        assert!(parse_workshop_project_dir(&big_dir, &big_json, &state).is_none());
+        assert!(parse_scene_properties(&big_dir).is_empty());
+
+        // 2. Symlinked project.json (pointing outside) rejected safely
+        let outside_secret = unique.join("outside.json");
+        fs::write(&outside_secret, r#"{"title":"Escape","type":"scene"}"#).unwrap();
+        let sym_dir = unique.join("sym_proj");
+        fs::create_dir_all(&sym_dir).unwrap();
+        let sym_json = sym_dir.join("project.json");
+        symlink(&outside_secret, &sym_json).unwrap();
+        assert!(parse_workshop_project_dir(&sym_dir, &sym_json, &state).is_none());
+        assert!(parse_scene_properties(&sym_dir).is_empty());
+
+        // 3. Symlink directory cycle does not hang or loop in `scan_dir_recursive`
+        let root = unique.join("scan_root");
+        let sub_a = root.join("sub_a");
+        fs::create_dir_all(&sub_a).unwrap();
+        fs::write(sub_a.join("safe.png"), b"PNG_DATA").unwrap();
+        symlink(&root, sub_a.join("cycle_back")).unwrap();
+
+        let mut visited = HashSet::new();
+        let mut out = HashMap::new();
+        scan_dir_recursive(&root, 0, &state, &mut visited, &mut out);
+        assert_eq!(out.len(), 1);
+
+        let _ = fs::remove_dir_all(&unique);
+    }
+
+    #[test]
+    fn hotswap_mpvpaper_video_sends_loadfile_and_updates_renderer_without_respawn() {
+        let unique_dir = env::temp_dir().join(format!(
+            "selandia-wp-hotswap-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&unique_dir);
+        fs::create_dir_all(&unique_dir).unwrap();
+
+        let video_a = unique_dir.join("a.mp4");
+        let video_b = unique_dir.join("b \"spaced\".mp4");
+        fs::write(&video_a, b"vid-a").unwrap();
+        fs::write(&video_b, b"vid-b").unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let sock_path = unique_dir.join("mock-mpv-hotswap.sock");
+            let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+            let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let rec_srv = std::sync::Arc::clone(&received);
+
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    // Read each short single-command connection inline in FIFO accept order.
+                    let (r, mut w) = stream.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    while let Ok(Some(req)) = lines.next_line().await {
+                        rec_srv.lock().unwrap().push(req);
+                        if w.write_all(b"{\"data\":null,\"request_id\":0,\"error\":\"success\"}\n")
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let _ = w.flush().await;
+                    }
+                }
+            });
+
+            // Long-lived dummy child so `child.try_wait()` sees a running process
+            let child = tokio::process::Command::new("sleep")
+                .arg("30")
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn dummy running child");
+            let original_pid = child.id().unwrap();
+
+            let mut ctrl = WallpaperBackendController {
+                state_path: unique_dir.join("ctrl-state.json"),
+                state: WallpaperStateFile::default(),
+                active_renderer: Some(ManagedExternalRenderer {
+                    kind: ActiveExternalKind::Mpvpaper,
+                    child,
+                    pid: original_pid,
+                    item_key: video_a.to_string_lossy().into_owned(),
+                    scene_kind: WallpaperKind::Video,
+                    scene_args_fingerprint: Vec::new(),
+                    media_dims: Some((1920, 1080)),
+                    effective_mode: WallpaperFitMode::Cover,
+                    auto_probed_via_ipc: false,
+                    output_name: Some("DP-6".to_string()),
+                    project_dir: None,
+                    assets_dir: None,
+                    mpv_ipc_socket: Some(sock_path.clone()),
+                    backdrop_fallback: None,
+                    spawned_at: std::time::Instant::now(),
+                    last_eof_advance_attempt: Some(std::time::Instant::now()),
+                    paused_via_ipc: false,
+                    sigstopped: false,
+                }),
+                effective_muted: false,
+                smart_auto_muted: false,
+                playlist_cursor: 0,
+                last_playlist_step_ms: 0,
+                rng_state: 1,
+                recent_history: std::collections::VecDeque::with_capacity(8),
+            };
+
+            let item_b = WallpaperItem {
+                id: "vid-b".into(),
+                workshop_id: None,
+                title: "Video B".into(),
+                kind: WallpaperKind::Video,
+                source: WallpaperSource::Local,
+                canonical_key: video_b.to_string_lossy().into_owned(),
+                project_dir: None,
+                media_path: video_b.clone(),
+                preview_path: None,
+                tags: Vec::new(),
+                resolution: WallpaperResolution::Uhd4K,
+                dimensions: Some((3840, 2160)),
+                aspect: AspectCategory::Standard16x9,
+                content_rating: "Everyone".into(),
+                favorite: false,
+                file_size_bytes: 5,
+                modified_unix_secs: 0,
+            };
+
+            let action = ctrl
+                .try_hotswap_mpvpaper_video(
+                    &item_b,
+                    Some("DP-6"),
+                    Some((3840, 2160)),
+                    &WallpaperDisplayPrefs::default(),
+                    None,
+                )
+                .await
+                .expect("video-to-video hot-swap must succeed via mock mpv IPC");
+            assert_eq!(
+                action,
+                WallpaperRenderAction::ExternalMpvpaper {
+                    pid: original_pid,
+                    video_path: video_b.clone(),
+                    backdrop_fallback: None,
+                }
+            );
+            assert_eq!(ctrl.active_renderer_pid(), Some(original_pid));
+            assert_eq!(
+                ctrl.state().selection.as_ref().map(|s| s.path.as_str()),
+                Some(item_b.canonical_key.as_str())
+            );
+
+            let wait_for_cmd = |needle: &str| {
+                let rec = std::sync::Arc::clone(&received);
+                let needle = needle.to_string();
+                async move {
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+                    loop {
+                        if rec.lock().unwrap().iter().any(|c| c.contains(&needle)) {
+                            return;
+                        }
+                        assert!(
+                            tokio::time::Instant::now() < deadline,
+                            "timed out waiting for mock mpv command containing {needle}"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                }
+            };
+            wait_for_cmd("\"loadfile\"").await;
+            wait_for_cmd("b \\\"spaced\\\".mp4").await;
+            wait_for_cmd("\"set_property\",\"volume\"").await;
+            wait_for_cmd("\"set_property\",\"pause\",false").await;
+
+            // Verify strict EOF ordering: `loadfile` first, display/audio props next, `pause:false` last
+            {
+                let cmds = received.lock().unwrap();
+                let load_pos = cmds.iter().position(|c| c.contains("\"loadfile\"")).unwrap();
+                let keep_open_pos = cmds.iter().position(|c| c.contains("\"keep-open\"")).unwrap();
+                let pause_pos = cmds
+                    .iter()
+                    .rposition(|c| c.contains("\"set_property\",\"pause\",false"))
+                    .unwrap();
+                assert_eq!(load_pos, 0, "loadfile must be sent FIRST on EOF hot-swap");
+                assert!(keep_open_pos > load_pos && keep_open_pos < pause_pos);
+                assert_eq!(
+                    pause_pos,
+                    cmds.len() - 1,
+                    "pause:false must be sent LAST after loop-file/keep-open updates"
+                );
+            }
+            received.lock().unwrap().clear();
+
+            // Manual paused state sends `pause:true` rather than force-unpausing
+            ctrl.state.paused = true;
+            assert!(
+                ctrl.try_hotswap_mpvpaper_video(
+                    &item_b,
+                    Some("DP-6"),
+                    Some((3840, 2160)),
+                    &WallpaperDisplayPrefs::default(),
+                    None,
+                )
+                .await
+                .is_some()
+            );
+            wait_for_cmd("\"set_property\",\"pause\",true").await;
+            ctrl.state.paused = false;
+
+            // Output mismatch falls back (`None`) instead of hijacking another display's mpvpaper
+            assert!(
+                ctrl.try_hotswap_mpvpaper_video(
+                    &item_b,
+                    Some("HDMI-A-1"),
+                    Some((1920, 1080)),
+                    &WallpaperDisplayPrefs::default(),
+                    None,
+                )
+                .await
+                .is_none()
+            );
+
+        ctrl.stop_external_renderer().await;
+        server.abort();
+    });
+
+    let _ = fs::remove_dir_all(&unique_dir);
+    }
+
+    #[test]
+    fn shuffle_avoids_back_to_back_repeats_via_recent_history() {
+        let items: Vec<WallpaperItem> = (0..6)
+            .map(|i| WallpaperItem {
+                id: format!("id-{i}"),
+                workshop_id: None,
+                title: format!("Item {i}"),
+                kind: WallpaperKind::Image,
+                source: WallpaperSource::Local,
+                canonical_key: format!("/tmp/wp-{i}.png"),
+                project_dir: None,
+                media_path: PathBuf::from(format!("/tmp/wp-{i}.png")),
+                preview_path: None,
+                tags: Vec::new(),
+                resolution: WallpaperResolution::Uhd4K,
+                dimensions: Some((3840, 2160)),
+                aspect: AspectCategory::Standard16x9,
+                content_rating: "Everyone".into(),
+                favorite: false,
+                file_size_bytes: 100,
+                modified_unix_secs: 0,
+            })
+            .collect();
+
+        let mut state = WallpaperStateFile::default();
+        state.playlist.enabled = true;
+        state.playlist.order = "shuffle".to_string();
+        let mut ctrl = WallpaperBackendController::new(PathBuf::from("/tmp/none.json"), state);
+        ctrl.rng_state = 0x1234_5678_9ABC_DEF1;
+
+        let filter = WallpaperLibraryFilter::default();
+        let mut drawn: Vec<String> = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let next = ctrl.select_next_wallpaper(&items, &filter).unwrap();
+            ctrl.state.selection = Some(WallpaperSelectionEntry {
+                path: next.canonical_key.clone(),
+                mode: "preview".into(),
+                fallback: None,
+            });
+            drawn.push(next.canonical_key.clone());
+        }
+
+        // With 6 items and window=min(8, 6/2)=3, no item may repeat within 3 steps (zero A->B->A loops!)
+        for i in 1..drawn.len() {
+            assert_ne!(drawn[i], drawn[i - 1], "consecutive repeat at {i}");
+            if i >= 2 {
+                assert_ne!(drawn[i], drawn[i - 2], "A->B->A repeat at {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn curated_playlist_queue_toggle_order_anti_repeat_and_fallback() {
+        let items: Vec<WallpaperItem> = (0..5)
+            .map(|i| WallpaperItem {
+                id: format!("id-{i}"),
+                workshop_id: None,
+                title: format!("Item {i}"),
+                kind: WallpaperKind::Image,
+                source: WallpaperSource::Local,
+                canonical_key: format!("/tmp/curated-{i}.png"),
+                project_dir: None,
+                media_path: PathBuf::from(format!("/tmp/curated-{i}.png")),
+                preview_path: None,
+                tags: Vec::new(),
+                resolution: WallpaperResolution::Uhd4K,
+                dimensions: Some((3840, 2160)),
+                aspect: AspectCategory::Standard16x9,
+                content_rating: "Everyone".into(),
+                favorite: false,
+                file_size_bytes: 100,
+                modified_unix_secs: 0,
+            })
+            .collect();
+
+        let mut state = WallpaperStateFile::default();
+        assert!(!state.is_in_playlist("/tmp/curated-3.png"));
+        assert!(state.toggle_playlist_item("/tmp/curated-3.png", "preview"));
+        assert!(state.is_in_playlist("/tmp/curated-3.png"));
+        // Seed a legacy duplicate entry and confirm removal deduplicates all occurrences cleanly
+        state.playlist.items.push(WallpaperPlaylistEntry {
+            path: "/tmp/curated-3.png".into(),
+            mode: "live".into(),
+        });
+        assert!(!state.toggle_playlist_item("/tmp/curated-3.png", "preview"));
+        assert!(!state.is_in_playlist("/tmp/curated-3.png"));
+
+        // Curated queue in reverse/custom order [3, 1, 4]
+        assert!(state.toggle_playlist_item("/tmp/curated-3.png", "preview"));
+        assert!(state.toggle_playlist_item("/tmp/curated-1.png", "live"));
+        assert!(state.toggle_playlist_item("/tmp/curated-4.png", "preview"));
+        state.playlist.enabled = true;
+        state.playlist.order = "sequential".to_string();
+        let mut ctrl = WallpaperBackendController::new(PathBuf::from("/tmp/none.json"), state);
+        let filter = WallpaperLibraryFilter::default();
+
+        let mut seq_order = Vec::new();
+        for _ in 0..4 {
+            let next = ctrl.select_next_wallpaper(&items, &filter).unwrap();
+            ctrl.state.selection = Some(WallpaperSelectionEntry {
+                path: next.canonical_key.clone(),
+                mode: "preview".into(),
+                fallback: None,
+            });
+            seq_order.push(next.canonical_key.clone());
+        }
+        assert_eq!(
+            seq_order,
+            vec![
+                "/tmp/curated-3.png",
+                "/tmp/curated-1.png",
+                "/tmp/curated-4.png",
+                "/tmp/curated-3.png",
+            ]
+        );
+
+        // Shuffle over curated queue never picks unqueued items (0 or 2) and avoids back-to-back repeats
+        ctrl.state.playlist.order = "shuffle".to_string();
+        ctrl.rng_state = 0xCAFE_BABE_1337_0001;
+        for step in 0..15 {
+            let prev = ctrl
+                .state
+                .selection
+                .as_ref()
+                .map(|s| s.path.clone())
+                .unwrap();
+            let next = ctrl.select_next_wallpaper(&items, &filter).unwrap();
+            assert!(
+                ctrl.state.is_in_playlist(&next.canonical_key),
+                "shuffle step {step} selected unqueued item {}",
+                next.canonical_key
+            );
+            assert_ne!(next.canonical_key, prev, "back-to-back repeat at step {step}");
+            ctrl.state.selection = Some(WallpaperSelectionEntry {
+                path: next.canonical_key.clone(),
+                mode: "preview".into(),
+                fallback: None,
+            });
+        }
+
+        // If playlist.items references only missing/filtered-out paths, falls back cleanly to filtered library
+        ctrl.state.playlist.order = "sequential".to_string();
+        ctrl.state.selection = None;
+        ctrl.playlist_cursor = 0;
+        ctrl.state.playlist.items = vec![WallpaperPlaylistEntry {
+            path: "/tmp/nonexistent-item.png".into(),
+            mode: "preview".into(),
+        }];
+        let fallback = ctrl.select_next_wallpaper(&items, &filter).unwrap();
+        assert_eq!(fallback.canonical_key, "/tmp/curated-0.png");
+    }
+
+    #[test]
+    fn apply_display_live_pushes_volume_mute_and_speed_over_mpv_ipc() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let unique_dir = env::temp_dir().join(format!(
+            "selandia-mpv-live-audio-speed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&unique_dir);
+        fs::create_dir_all(&unique_dir).unwrap();
+        let sock_path = unique_dir.join("mpv.sock");
+
+        rt.block_on(async {
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let rec_srv = received.clone();
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let rec = rec_srv.clone();
+                    tokio::spawn(async move {
+                        let mut lines = BufReader::new(stream).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            rec.lock().unwrap().push(line);
+                        }
+                    });
+                }
+            });
+
+            let child = tokio::process::Command::new("true").spawn().unwrap();
+            let pid = child.id().unwrap_or(0);
+            let mut state = WallpaperStateFile::default();
+            state.audio.volume = 42;
+            state.audio.muted = true;
+            state.engine.speed = 1.75;
+            let mut ctrl = WallpaperBackendController::new(unique_dir.join("state.json"), state);
+            ctrl.active_renderer = Some(ManagedExternalRenderer {
+                kind: ActiveExternalKind::Mpvpaper,
+                child,
+                pid,
+                item_key: "/tmp/a.mp4".into(),
+                scene_kind: WallpaperKind::Video,
+                scene_args_fingerprint: Vec::new(),
+                media_dims: Some((1920, 1080)),
+                effective_mode: WallpaperFitMode::Cover,
+                auto_probed_via_ipc: true,
+                output_name: Some("DP-6".into()),
+                project_dir: None,
+                assets_dir: None,
+                mpv_ipc_socket: Some(sock_path.clone()),
+                backdrop_fallback: None,
+                spawned_at: std::time::Instant::now(),
+                last_eof_advance_attempt: None,
+                paused_via_ipc: false,
+                sigstopped: false,
+            });
+
+            assert!(ctrl.apply_display_live(Some((3840, 2160))).await);
+            for _ in 0..40 {
+                let ready = {
+                    let cmds = received.lock().unwrap();
+                    cmds.iter().any(|c| c.contains("\"set_property\",\"volume\",42"))
+                        && cmds.iter().any(|c| c.contains("\"set_property\",\"mute\",true"))
+                        && cmds.iter().any(|c| c.contains("\"set_property\",\"speed\",1.75"))
+                };
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let cmds = received.lock().unwrap().clone();
+            assert!(
+                cmds.iter()
+                    .any(|c| c.contains("\"set_property\",\"volume\",42")),
+                "missing live volume IPC: {cmds:?}"
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| c.contains("\"set_property\",\"mute\",true")),
+                "missing live mute IPC: {cmds:?}"
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| c.contains("\"set_property\",\"speed\",1.75")),
+                "missing live speed IPC: {cmds:?}"
+            );
+
+            // Reset speed to 1.0 & unmute cleanly
+            received.lock().unwrap().clear();
+            ctrl.state.audio.volume = 85;
+            ctrl.state.audio.muted = false;
+            ctrl.state.engine.speed = 1.0;
+            assert!(ctrl.apply_display_live(Some((3840, 2160))).await);
+            for _ in 0..40 {
+                let ready = {
+                    let cmds2 = received.lock().unwrap();
+                    cmds2.iter().any(|c| c.contains("\"set_property\",\"volume\",85"))
+                        && cmds2.iter().any(|c| c.contains("\"set_property\",\"mute\",false"))
+                        && cmds2.iter().any(|c| c.contains("\"set_property\",\"speed\",1.00"))
+                };
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let cmds2 = received.lock().unwrap().clone();
+            assert!(cmds2
+                .iter()
+                .any(|c| c.contains("\"set_property\",\"volume\",85")));
+            assert!(cmds2
+                .iter()
+                .any(|c| c.contains("\"set_property\",\"mute\",false")));
+            assert!(cmds2
+                .iter()
+                .any(|c| c.contains("\"set_property\",\"speed\",1.00")));
+
+            ctrl.stop_external_renderer().await;
+            server.abort();
+        });
+        let _ = fs::remove_dir_all(&unique_dir);
+    }
+
+    #[test]
+    fn fuzz_parse_vdf_library_paths_never_panics() {
+        let mut seed: u64 = 0x5E1A_D1A9_0001_0001;
+        let corpus = [
+            "\"path\"\t\t\"/mnt/Games\"\n\"invalid\\",
+            "\"path\" \"\"\"\" \"unclosed",
+            "\"path\"   \"C:\\\\SteamLibrary\"\r\n\0\u{1F431}",
+            "{{{{}}}}\"\"\"\n\t\"path\" \"/a/b/\u{3042}\"",
+        ];
+        for sample in corpus {
+            let _ = parse_vdf_library_paths(sample);
+        }
+        let tokens = [
+            "\"path\"", " ", "\t", "\n", "\"", "\\", "{", "}", "/", "libraryfolders",
+            "\"mounted\"", "\u{65e5}", "\u{1F600}", "0", "\"/mnt/data\"",
+        ];
+        for _ in 0..600 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let len = ((seed >> 32) as usize % 24) + 1;
+            let mut s = String::new();
+            for _ in 0..len {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let idx = (seed >> 40) as usize % tokens.len();
+                s.push_str(tokens[idx]);
+            }
+            let _ = parse_vdf_library_paths(&s);
+        }
+    }
+
+    #[test]
+    fn mixed_media_finished_trigger_and_broken_symlink_scan_resilience_work() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let dir = env::temp_dir().join(format!(
+            "selandia-wp-resilience-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Valid image + broken symlink + non-UTF8 filename in isolated scan root
+        let good_png = dir.join("alpha.png");
+        fs::write(&good_png, b"\x89PNG\r\n\x1a\n").unwrap();
+        let non_utf8 = dir.join(std::ffi::OsStr::from_bytes(b"bad_\xff_name.png"));
+        fs::write(&non_utf8, b"\x89PNG\r\n\x1a\n").unwrap();
+        let broken_link = dir.join("broken.png");
+        let _ = symlink(dir.join("does-not-exist.png"), &broken_link);
+
+        let mut state = WallpaperStateFile::default();
+        state.playlist.enabled = true;
+        state.playlist.trigger = "finished".to_string();
+        state.playlist.minutes = 5;
+        state.playlist.order = "sequential".to_string();
+        state.playlist.items = vec![
+            WallpaperPlaylistEntry {
+                path: "/deleted/missing-entry.png".into(),
+                mode: "preview".into(),
+            },
+            WallpaperPlaylistEntry {
+                path: good_png.to_string_lossy().into_owned(),
+                mode: "preview".into(),
+            },
+        ];
+
+        let snap = scan_wallpaper_roots_isolated(&state, std::slice::from_ref(&dir));
+        assert!(snap.items.iter().any(|i| i.media_path == good_png));
+        assert!(!snap.items.iter().any(|i| i.media_path == broken_link));
+
+        let mut ctrl = WallpaperBackendController::new(dir.join("state.json"), state);
+        let filter = WallpaperLibraryFilter::default();
+        // Deleted playlist entry is skipped cleanly -> resolves valid curated item
+        let next = ctrl.select_next_wallpaper(&snap.items, &filter).unwrap();
+        assert_eq!(next.media_path, good_png);
+
+        // In `PlaylistTrigger::Finished`: static image / non-video advances via interval timer fallback
+        assert!(ctrl.poll_playlist_due(1_000, &snap.items, &filter).is_none());
+        let stepped = ctrl
+            .poll_playlist_due(1_000 + 5 * 60_000 + 1, &snap.items, &filter)
+            .unwrap();
+        assert_eq!(stepped.media_path, good_png);
+
+        // When an active Mpvpaper video renderer is running, timer does NOT cut off the video
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let child = tokio::process::Command::new("true").spawn().unwrap();
+            let pid = child.id().unwrap_or(0);
+            ctrl.active_renderer = Some(ManagedExternalRenderer {
+                kind: ActiveExternalKind::Mpvpaper,
+                child,
+                pid,
+                item_key: "vid.mp4".into(),
+                scene_kind: WallpaperKind::Video,
+                scene_args_fingerprint: Vec::new(),
+                media_dims: None,
+                effective_mode: WallpaperFitMode::Cover,
+                auto_probed_via_ipc: false,
+                output_name: Some("DP-6".into()),
+                project_dir: None,
+                assets_dir: None,
+                mpv_ipc_socket: None,
+                backdrop_fallback: None,
+                spawned_at: std::time::Instant::now(),
+                last_eof_advance_attempt: None,
+                paused_via_ipc: false,
+                sigstopped: false,
+            });
+            assert!(
+                ctrl.poll_playlist_due(1_000 + 20 * 60_000, &snap.items, &filter)
+                    .is_none()
+            );
+            ctrl.stop_external_renderer().await;
+        });
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fullscreen_pause_suppresses_finished_playlist_and_mpv_ipc_recovers_from_startup_enoent() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let unique = env::temp_dir().join(format!(
+            "selandia-wp-wave15c-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&unique);
+        fs::create_dir_all(&unique).unwrap();
+        let sock_path = unique.join("late-mpv.sock");
+
+        rt.block_on(async {
+            // 1. Fullscreen auto-pause suppresses both `poll_playlist_due` and `poll_video_playback_finished`
+            let mut state = WallpaperStateFile::default();
+            state.playlist.enabled = true;
+            state.playlist.trigger = "finished".to_string();
+            state.playlist.minutes = 1;
+            state.engine.pause_fullscreen = true;
+            state.audio.volume = 68;
+            let mut ctrl = WallpaperBackendController::new(unique.join("state.json"), state);
+
+            let items = vec![WallpaperItem {
+                id: "v1".into(),
+                workshop_id: None,
+                title: "Video 1".into(),
+                kind: WallpaperKind::Video,
+                source: WallpaperSource::Local,
+                canonical_key: "/tmp/v1.mp4".into(),
+                project_dir: None,
+                media_path: PathBuf::from("/tmp/v1.mp4"),
+                preview_path: None,
+                tags: Vec::new(),
+                resolution: WallpaperResolution::Uhd4K,
+                dimensions: Some((3840, 2160)),
+                aspect: AspectCategory::Standard16x9,
+                content_rating: "Everyone".into(),
+                favorite: false,
+                file_size_bytes: 100,
+                modified_unix_secs: 0,
+            }];
+            let filter = WallpaperLibraryFilter::default();
+
+            let pause_st = ctrl.sync_smart_pause(true, PerfMode::Balanced, false).await;
+            assert!(pause_st.paused);
+            assert!(ctrl.is_effectively_paused());
+            assert!(ctrl.poll_playlist_due(1_000, &items, &filter).is_none());
+            assert!(
+                ctrl.poll_playlist_due(1_000 + 120_000, &items, &filter)
+                    .is_none()
+            );
+            assert!(!ctrl.poll_video_playback_finished().await);
+
+            // Even if `state.paused` lags behind `auto_pause_reasons`, `is_effectively_paused()` still protects
+            ctrl.state.paused = false;
+            assert!(ctrl.is_effectively_paused());
+            assert!(!ctrl.poll_video_playback_finished().await);
+            ctrl.sync_smart_pause(false, PerfMode::Balanced, false).await;
+
+            // 2. Transient `ENOENT` on freshly spawned `mpvpaper` socket recovers when bound within 120ms
+            let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let rec_srv = received.clone();
+            let delayed_sock = sock_path.clone();
+            let delayed_srv = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                let listener = UnixListener::bind(&delayed_sock).unwrap();
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let rec = rec_srv.clone();
+                    tokio::spawn(async move {
+                        let mut lines = BufReader::new(stream).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            rec.lock().unwrap().push(line);
+                        }
+                    });
+                }
+            });
+
+            let ok = send_mpv_audio_and_speed_properties(&sock_path, 68, false, 1.25).await;
+            assert!(ok, "transient startup ENOENT must retry and deliver live audio/speed IPC");
+            for _ in 0..25 {
+                let ready = {
+                    let cmds = received.lock().unwrap();
+                    cmds.iter().any(|c| c.contains("\"set_property\",\"speed\",1.25"))
+                };
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(
+                received
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.contains("\"set_property\",\"volume\",68"))
+            );
+            delayed_srv.abort();
+        });
+
+        let _ = fs::remove_dir_all(&unique);
+    }
+
+    #[test]
+    fn finished_trigger_curated_playlist_mpv_ipc_hotswap_and_live_ordering_work_end_to_end() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let unique = env::temp_dir().join(format!(
+            "selandia-wp-wave18a-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&unique);
+        fs::create_dir_all(&unique).unwrap();
+
+        let state_path = unique.join("wallpaper.json");
+        let video_a = unique.join("video_a.mp4");
+        let video_b = unique.join("video_b.mp4");
+        fs::write(&video_a, b"dummy-mp4-a").unwrap();
+        fs::write(&video_b, b"dummy-mp4-b").unwrap();
+
+        let make_video_item = |id: &str, path: &Path| WallpaperItem {
+            id: id.into(),
+            workshop_id: None,
+            title: id.into(),
+            kind: WallpaperKind::Video,
+            source: WallpaperSource::Local,
+            canonical_key: path.to_string_lossy().into_owned(),
+            project_dir: None,
+            media_path: path.to_path_buf(),
+            preview_path: None,
+            tags: Vec::new(),
+            resolution: WallpaperResolution::Uhd4K,
+            dimensions: Some((3840, 2160)),
+            aspect: AspectCategory::Standard16x9,
+            content_rating: "Everyone".into(),
+            favorite: false,
+            file_size_bytes: 11,
+            modified_unix_secs: 0,
+        };
+        let item_a = make_video_item("video_a", &video_a);
+        let item_b = make_video_item("video_b", &video_b);
+        let library = vec![item_a.clone(), item_b.clone()];
+        let filter = WallpaperLibraryFilter::default();
+
+        // 1. Configure & persist `wallpaper.json` with curated playlist (`Finished` + `Sequential`), then reload.
+        let mut init_state = WallpaperStateFile::default();
+        init_state.playlist.items = vec![
+            WallpaperPlaylistEntry {
+                path: item_a.canonical_key.clone(),
+                mode: "live".into(),
+            },
+            WallpaperPlaylistEntry {
+                path: item_b.canonical_key.clone(),
+                mode: "live".into(),
+            },
+        ];
+        init_state.selection = Some(WallpaperSelectionEntry {
+            path: item_a.canonical_key.clone(),
+            mode: "live".into(),
+            fallback: None,
+        });
+        init_state.audio.volume = 64;
+        init_state.audio.muted = false;
+        init_state.engine.speed = 1.35;
+        init_state.display.mode = "auto".into();
+
+        let mut writer_ctrl = WallpaperBackendController::new(&state_path, init_state);
+        writer_ctrl
+            .configure_playlist_with_trigger(
+                true,
+                PlaylistTrigger::Finished,
+                PlaylistInterval::Min5,
+                PlaylistOrder::Sequential,
+            )
+            .unwrap();
+
+        let reloaded = WallpaperStateFile::load_from(&state_path).unwrap();
+        assert!(reloaded.playlist.enabled);
+        assert_eq!(reloaded.playlist.trigger_mode(), PlaylistTrigger::Finished);
+        assert_eq!(reloaded.playlist.items.len(), 2);
+        assert_eq!(reloaded.audio.volume, 64);
+        assert!(!reloaded.audio.muted);
+        assert!((reloaded.engine.speed - 1.35).abs() < 1e-6);
+
+        let sock_path = unique.join("mpv-lifecycle.sock");
+
+        rt.block_on(async {
+            // Bind Unix socket before spawning so there is zero startup race.
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let eof_reached = std::sync::Arc::new(AtomicBool::new(false));
+            let recorded_cmds = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let eof_srv = eof_reached.clone();
+            let rec_srv = recorded_cmds.clone();
+
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if line.contains("\"get_property\"") && line.contains("\"eof-reached\"") {
+                            let val = eof_srv.load(AtomicOrdering::SeqCst);
+                            let resp = format!("{{\"data\":{val},\"error\":\"success\"}}\n");
+                            let _ = writer.write_all(resp.as_bytes()).await;
+                            let _ = writer.flush().await;
+                        } else if line.contains("\"get_property\"") && line.contains("\"width\"") {
+                            let _ = writer
+                                .write_all(br#"{"data":3840,"error":"success"}"#.iter().chain(b"\n").copied().collect::<Vec<u8>>().as_slice())
+                                .await;
+                            let _ = writer.flush().await;
+                        } else if line.contains("\"get_property\"") && line.contains("\"height\"") {
+                            let _ = writer
+                                .write_all(br#"{"data":2160,"error":"success"}"#.iter().chain(b"\n").copied().collect::<Vec<u8>>().as_slice())
+                                .await;
+                            let _ = writer.flush().await;
+                        } else {
+                            rec_srv.lock().unwrap().push(line);
+                        }
+                    }
+                }
+            });
+
+            let child = tokio::process::Command::new("sleep")
+                .arg("30")
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let initial_pid = child.id().unwrap();
+            let mut ctrl = WallpaperBackendController::new(&state_path, reloaded);
+            ctrl.active_renderer = Some(ManagedExternalRenderer {
+                kind: ActiveExternalKind::Mpvpaper,
+                child,
+                pid: initial_pid,
+                item_key: item_a.canonical_key.clone(),
+                scene_kind: WallpaperKind::Video,
+                scene_args_fingerprint: Vec::new(),
+                media_dims: Some((3840, 2160)),
+                effective_mode: WallpaperFitMode::Cover,
+                auto_probed_via_ipc: true,
+                output_name: Some("DP-6".into()),
+                project_dir: None,
+                assets_dir: None,
+                mpv_ipc_socket: Some(sock_path.clone()),
+                backdrop_fallback: None,
+                spawned_at: std::time::Instant::now() - std::time::Duration::from_millis(650),
+                last_eof_advance_attempt: None,
+                paused_via_ipc: false,
+                sigstopped: false,
+            });
+
+            // 2. While `Mpvpaper` plays in `Finished` mode, timer never preempts the video, and `eof=false` does not advance.
+            assert!(ctrl.poll_playlist_due(5_000_000, &library, &filter).is_none());
+            assert!(!ctrl.poll_video_playback_finished().await);
+
+            // 3. Mock `eof-reached=true` -> `poll_video_playback_finished` triggers advance once (with cooldown guard).
+            eof_reached.store(true, AtomicOrdering::SeqCst);
+            assert!(ctrl.poll_video_playback_finished().await);
+            assert!(
+                !ctrl.poll_video_playback_finished().await,
+                "cooldown must prevent duplicate advance before swap completes"
+            );
+
+            // 4. Advance curated playlist to `video_b` and hot-swap via `loadfile replace` + live properties.
+            let next = ctrl.select_next_wallpaper(&library, &filter).unwrap().clone();
+            assert_eq!(next.media_path, video_b);
+
+            let action = if command_in_path("mpvpaper") {
+                ctrl.apply_wallpaper_for_output(&next, Some("DP-6"), Some((3840, 2160)), None)
+                    .await
+                    .unwrap()
+            } else {
+                let eff = ctrl.state().effective_display_for(Some(&next.canonical_key));
+                ctrl.try_hotswap_mpvpaper_video(
+                    &next,
+                    Some("DP-6"),
+                    Some((3840, 2160)),
+                    &eff,
+                    None,
+                )
+                .await
+                .unwrap()
+            };
+            match action {
+                WallpaperRenderAction::ExternalMpvpaper {
+                    pid, video_path, ..
+                } => {
+                    assert_eq!(pid, initial_pid, "hot-swap must reuse live mpvpaper PID");
+                    assert_eq!(video_path, video_b);
+                }
+                other => panic!("expected ExternalMpvpaper hotswap, got {other:?}"),
+            }
+
+            let persisted_after = WallpaperStateFile::load_from(&state_path).unwrap();
+            assert_eq!(
+                persisted_after.selection.as_ref().map(|s| s.path.as_str()),
+                Some(item_b.canonical_key.as_str())
+            );
+
+            // Wait briefly for the async mock server to accept & read the final `pause` IPC connection.
+            for _ in 0..40 {
+                let ready = recorded_cmds
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.contains(r#""set_property","pause",false"#));
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+
+            // Verify strict IPC command ordering: `loadfile replace` -> display -> volume/mute/speed -> pause.
+            let cmds = recorded_cmds.lock().unwrap().clone();
+            let pos = |needle: &str| {
+                cmds.iter()
+                    .position(|c| c.contains(needle))
+                    .unwrap_or_else(|| panic!("missing IPC cmd matching `{needle}` in {cmds:?}"))
+            };
+            let idx_load = pos("\"loadfile\"");
+            assert!(cmds[idx_load].contains("video_b.mp4") && cmds[idx_load].contains("\"replace\""));
+            let idx_loop = pos(r#""set_property","loop-file","no""#);
+            let idx_keep = pos(r#""set_property","keep-open",true"#);
+            let idx_vol = pos(r#""set_property","volume",64"#);
+            let idx_mute = pos(r#""set_property","mute",false"#);
+            let idx_speed = pos(r#""set_property","speed",1.35"#);
+            let idx_pause = pos(r#""set_property","pause",false"#);
+            assert!(
+                idx_load < idx_loop
+                    && idx_loop < idx_keep
+                    && idx_keep < idx_vol
+                    && idx_vol < idx_mute
+                    && idx_mute < idx_speed
+                    && idx_speed < idx_pause,
+                "unexpected IPC command order: {cmds:?}"
+            );
+
+            // 5. Subsequent live audio/speed update reaches mock IPC server in order.
+            recorded_cmds.lock().unwrap().clear();
+            ctrl.state_mut().audio.volume = 35;
+            ctrl.state_mut().audio.muted = true;
+            ctrl.state_mut().engine.speed = 1.75;
+            assert!(ctrl.apply_display_live(Some((2560, 1440))).await);
+            for _ in 0..40 {
+                let ready = recorded_cmds
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.contains(r#""set_property","speed",1.75"#));
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let live_cmds = recorded_cmds.lock().unwrap().clone();
+            let pos_live = |needle: &str| {
+                live_cmds
+                    .iter()
+                    .position(|c| c.contains(needle))
+                    .unwrap_or_else(|| {
+                        panic!("missing live IPC cmd `{needle}` in {live_cmds:?}")
+                    })
+            };
+            let v2 = pos_live(r#""set_property","volume",35"#);
+            let m2 = pos_live(r#""set_property","mute",true"#);
+            let s2 = pos_live(r#""set_property","speed",1.75"#);
+            assert!(v2 < m2 && m2 < s2, "unexpected live order: {live_cmds:?}");
+
+            ctrl.stop_external_renderer().await;
+            server.abort();
+        });
+
+        let _ = fs::remove_dir_all(&unique);
     }
 }

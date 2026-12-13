@@ -5,48 +5,91 @@ window-rule {
     draw-border-with-background false
 }
 
-// 6-Domain Spatial Studio (selandia-studio) — standard floating toplevel so native GTK4 file/font dialogs stack cleanly
+// 10-Domain Spatial Studio (selandia-studio) — floating toplevel so native GTK4 file/font dialogs stack cleanly; radius & shadow owned by theme/theme.kdl
 window-rule {
     match app-id=r#"^(com\.selandianyx\.Studio|org\.selandia\.Studio)$"#
     open-floating true
     default-column-width { fixed 1120; }
     default-window-height { fixed 760; }
-    geometry-corner-radius 12
     border { off; }
     focus-ring { off; }
-    shadow { on; softness 26; spread 1; offset x=0 y=10; color "#0000006b"; }
     background-effect {
         blur true
         xray true
-        saturation 1.18
-        noise 0.015
+        saturation 1.16
+        noise 0.018
     }
 }
 
-// Terminal emulators & maintenance consoles with native compositor xray frosted glass
+// Terminal emulators & maintenance consoles with lightweight xray frosted glass (writers.rs uses 0.93-0.98 opacity across translucent/eye-care modes)
 window-rule {
     match app-id=r#"^(Alacritty|alacritty|selandia-terminal|selandia-settings|selandia-monitor)$"#
     background-effect {
         blur true
         xray true
-        saturation 1.18
-        noise 0.02
+        saturation 1.16
+        noise 0.018
     }
 }
 
-// Floating standalone hardware/IME utilities
+// Floating XDG Portal file choosers & screenshot annotation (satty)
 window-rule {
-    match app-id=r#"^(org\.fcitx\.fcitx5-config-qt|org\.gnome\.DiskUtility|com\.github\.wwmm\.easyeffects)$"#
+    match app-id=r#"^(xdg-desktop-portal-(gtk|gnome|kde)|org\.freedesktop\.impl\.portal\.desktop\.(gtk|gnome|kde))$"#
+    open-floating true
+    default-column-width { fixed 960; }
+    default-window-height { fixed 680; }
+}
+
+window-rule {
+    match app-id=r#"^(com\.gabm\.satty|satty)$"#
+    open-floating true
+}
+
+// Floating standalone hardware, network, audio, Qt & IME utilities
+window-rule {
+    match app-id=r#"^(org\.fcitx\.fcitx5-config-qt|org\.gnome\.DiskUtility|com\.github\.wwmm\.easyeffects|nm-connection-editor|org\.pulseaudio\.pavucontrol|pavucontrol(-qt)?|com\.saivert\.pwvucontrol|blueman-manager|qt[56]ct|nwg-look)$"#
     open-floating true
     default-column-width { fixed 920; }
     default-window-height { fixed 660; }
 }
 
-// Browser Picture-in-Picture pinned floating at bottom-right
+// Video players & OBS Studio: disable VRR to avoid 160Hz LFC flicker on 24/60fps media, and avoid clipping subtitles/OSC edges
 window-rule {
-    match app-id=r#"(?i)^(firefox|org\.mozilla\.firefox|firefox-.*|zen(-browser)?|google-chrome.*|chromium.*|brave-browser|vivaldi.*|microsoft-edge.*)$"# title=r#"(?i)(picture[- ]in[- ]picture|画中画)"#
+    match app-id=r#"^(mpv|vlc|io\.github\.celluloid_player\.Celluloid|org\.kde\.haruna)$"#
+    geometry-corner-radius 0
+    clip-to-geometry false
+    variable-refresh-rate false
+}
+
+window-rule {
+    match app-id=r#"^com\.obsproject\.Studio$"#
+    variable-refresh-rate false
+}
+
+// Steam Friends, Settings & Sign-in sub-windows float cleanly without affecting main Steam library or Big Picture Mode
+window-rule {
+    match app-id=r#"^steam$"# title=r#"^(Friends List|好友列表|Steam Settings|设置|Steam - .*|Special Offers|Sign in to Steam|登录 Steam)$"#
+    open-floating true
+}
+
+// Discord small updater splash floats instead of opening as a full-height column
+window-rule {
+    match app-id=r#"^(discord|vesktop|dev\.vencord\.Vesktop)$"# title=r#"^Discord Updater$"#
+    open-floating true
+}
+
+// Browser Picture-in-Picture pinned floating at bottom-right (anchored title avoids matching normal tabs)
+window-rule {
+    match app-id=r#"(?i)^(firefox|org\.mozilla\.firefox|firefox-.*|zen(-browser)?|app\.zen_browser\.zen|librewolf|floorp|google-chrome.*|com\.google\.Chrome|chromium.*|org\.chromium\.Chromium|brave-browser|com\.brave\.Browser|vivaldi.*|microsoft-edge.*)$"# title=r#"(?i)^(picture[- ]in[- ]picture|画中画)$"#
     open-floating true
     default-floating-position x=24 y=24 relative-to="bottom-right"
+}
+
+// Auth/keyring/pinentry/polkit prompts: float cleanly & block out from all screen captures & screencasts
+window-rule {
+    match app-id=r#"(?i)^(gcr-prompter|pinentry.*|polkit-.*|org\.kde\.polkit-kde-authentication-agent-1)$"#
+    open-floating true
+    block-out-from "screen-capture"
 }
 
 // Password managers & keyrings blocked out from all screen captures & screencasts

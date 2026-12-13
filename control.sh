@@ -28,7 +28,7 @@ detect_ui_language() {
 }
 
 ui_lang="$(detect_ui_language)"
-tr() {
+msg_tr() {
     if [[ "${ui_lang}" == "zh_CN" ]]; then
         printf '%s' "$2"
     else
@@ -39,6 +39,16 @@ tr() {
 fail() {
     printf 'Error: %s\n' "$*" >&2
     exit 1
+}
+
+run_with_timeout() {
+    local secs="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout --kill-after=2s "${secs}s" "$@"
+    else
+        "$@"
+    fi
 }
 
 usage() {
@@ -93,16 +103,16 @@ choose_action_interactive() {
     local choice
     while true; do
         printf '\n%s\n' \
-            "$(tr 'Selandia Nyx · Spatial Desktop Controller' 'Selandia Nyx · 原生空间桌面管理')" \
-            "$(tr '  1) Install (build + link + deploy)' '  1) 安装（编译 + 链接 + 部署）')" \
-            "$(tr '  2) Build release binaries only' '  2) 仅编译并链接 Rust 组件')" \
-            "$(tr '  3) Update configuration & binaries' '  3) 更新编译产物与本地配置')" \
-            "$(tr '  4) Status' '  4) 查看部署状态')" \
-            "$(tr '  5) Check (validate + clippy + tests)' '  5) 完整自检（check.sh）')" \
-            "$(tr '  6) Print obsolete package cleanup (no sudo)' '  6) 打印旧包清理命令（不自动执行 sudo）')" \
-            "$(tr '  7) Uninstall configuration' '  7) 卸载托管配置并恢复备份')" \
-            "$(tr '  0) Exit' '  0) 退出')"
-        if ! read -r -p "$(tr 'Choose [0-7]: ' '请选择 [0-7]：')" choice; then
+            "$(msg_tr 'Selandia Nyx · Spatial Desktop Controller' 'Selandia Nyx · 原生空间桌面管理')" \
+            "$(msg_tr '  1) Install (build + link + deploy)' '  1) 安装（编译 + 链接 + 部署）')" \
+            "$(msg_tr '  2) Build release binaries only' '  2) 仅编译并链接 Rust 组件')" \
+            "$(msg_tr '  3) Update configuration & binaries' '  3) 更新编译产物与本地配置')" \
+            "$(msg_tr '  4) Status' '  4) 查看部署状态')" \
+            "$(msg_tr '  5) Check (validate + clippy + tests)' '  5) 完整自检（check.sh）')" \
+            "$(msg_tr '  6) Print obsolete package cleanup (no sudo)' '  6) 打印旧包清理命令（不自动执行 sudo）')" \
+            "$(msg_tr '  7) Uninstall configuration' '  7) 卸载托管配置并恢复备份')" \
+            "$(msg_tr '  0) Exit' '  0) 退出')"
+        if ! read -r -p "$(msg_tr 'Choose [0-7]: ' '请选择 [0-7]：')" choice; then
             exit 0
         fi
         case "${choice}" in
@@ -114,7 +124,7 @@ choose_action_interactive() {
             6) action="print-sudo-cleanup"; return 0 ;;
             7) action="uninstall"; return 0 ;;
             0|"") exit 0 ;;
-            *) printf '%s\n' "$(tr 'Enter a number from 0 to 7.' '请输入 0 到 7 之间的数字。')" ;;
+            *) printf '%s\n' "$(msg_tr 'Enter a number from 0 to 7.' '请输入 0 到 7 之间的数字。')" ;;
         esac
     done
 }
@@ -128,27 +138,15 @@ systemd_escape_dq() {
     printf '"%s"' "${s}"
 }
 
-systemd_escape_path_prefix() {
-    local s="$1"
-    s="${s//\\/\\\\}"
-    s="${s//\"/\\\"}"
-    s="${s//%/%%}"
-    s="${s//\$/\$\$}"
-    printf '%s' "${s}"
-}
-
 render_shell_service() {
-    local tpl
+    local tpl exec_path quoted_exec
     tpl="$(<"${root}/systemd/selandia-shell.service.in")"
-    if [[ "${bin_home}" == *[[:space:]]* ]]; then
-        local quoted_exec
-        quoted_exec="$(systemd_escape_dq "${bin_home}/selandia-shell")"
-        printf '%s\n' "${tpl//@BIN_DIR@\/selandia-shell/${quoted_exec}}"
-    else
-        local clean_bin
-        clean_bin="$(systemd_escape_path_prefix "${bin_home}")"
-        printf '%s\n' "${tpl//@BIN_DIR@/${clean_bin}}"
+    exec_path="${bin_home}/selandia-shell"
+    quoted_exec="$(systemd_escape_dq "${exec_path}")"
+    if [[ "${exec_path}" == *"'"* ]]; then
+        quoted_exec="/usr/bin/env -- ${quoted_exec}"
     fi
+    printf '%s\n' "${tpl//@BIN_DIR@\/selandia-shell/${quoted_exec}}"
 }
 
 render_gpu_guard_dropin() {
@@ -189,7 +187,7 @@ record_original_backup() {
     local backup_path="$2"
     mkdir -p -- "${state_dir}"
     if [[ -f "${originals_manifest}" ]]; then
-        if awk -F'\t' -v k="${rel_key}" '$1 == k { found=1 } END { exit(found ? 0 : 1) }' "${originals_manifest}"; then
+        if LC_ALL=C awk -F'\t' -v k="${rel_key}" '$1 == k { found=1 } END { exit(found ? 0 : 1) }' "${originals_manifest}"; then
             return 0
         fi
     fi
@@ -199,7 +197,7 @@ record_original_backup() {
 lookup_original_backup() {
     local rel_key="$1"
     if [[ -f "${originals_manifest}" ]]; then
-        awk -F'\t' -v k="${rel_key}" '$1 == k { print $2; exit }' "${originals_manifest}"
+        LC_ALL=C awk -F'\t' -v k="${rel_key}" '$1 == k { print $2; exit }' "${originals_manifest}"
     fi
 }
 
@@ -231,77 +229,53 @@ inspect_packages() {
 
 print_sudo_cleanup() {
     if ! command -v pacman >/dev/null 2>&1; then
-        printf '%s\n' "$(tr 'pacman not found; skipping obsolete package scan.' '未检测到 pacman，跳过旧包扫描。')"
+        printf '%s\n' "$(msg_tr 'pacman not found; skipping obsolete package scan.' '未检测到 pacman，跳过旧包扫描。')"
         return 0
     fi
 
-    local candidates=(
-        eww
-        gtk-layer-shell
-        anyrun
-        swaync
-        swaybg
-        swayidle
-        swaylock
-        cliphist
-        wlsunset
-        python-gobject
-        python-cairo
-        gtk3
-    )
+    local helper="${root}/tools/system_optimize.sh"
+    [[ -x "${helper}" ]] || fail "Missing executable helper: ${helper}"
 
-    declare -A cand_set=()
-    local pkg
-    for pkg in "${candidates[@]}"; do
-        if pacman -Q -- "${pkg}" >/dev/null 2>&1; then
-            cand_set["${pkg}"]=1
-        fi
-    done
-
-    local retained_notes=()
-    local changed=true
-    while "${changed}"; do
-        changed=false
-        for pkg in "${!cand_set[@]}"; do
-            local req_line
-            req_line="$(LC_ALL=C pacman -Qi -- "${pkg}" | awk -F': ' '/^Required By/{print $2}')"
-            if [[ -z "${req_line}" || "${req_line}" == "None" ]]; then
-                continue
-            fi
-            local reqs=()
-            read -r -a reqs <<< "${req_line}"
-            local ext=()
-            local dep
-            for dep in "${reqs[@]}"; do
-                if [[ -z "${cand_set[${dep}]+present}" ]]; then
-                    ext+=("${dep}")
-                fi
-            done
-            if (( ${#ext[@]} > 0 )); then
-                retained_notes+=("${pkg} (required by: ${ext[*]})")
-                unset "cand_set[${pkg}]"
-                changed=true
-            fi
-        done
-    done
+    local cleanup_raw=""
+    if ! cleanup_raw="$("${helper}" --porcelain-cleanup 2>/dev/null)"; then
+        printf '  [warn] %s\n' "$(msg_tr 'Obsolete package scan failed; run ./tools/system_optimize.sh --dry-run' '旧包扫描失败；请手动运行 ./tools/system_optimize.sh --dry-run')"
+        return 0
+    fi
 
     local removable=()
-    for pkg in "${candidates[@]}"; do
-        if [[ -n "${cand_set[${pkg}]+present}" ]]; then
-            removable+=("${pkg}")
-        fi
-    done
+    local retained_notes=()
+    local fallback_notes=()
+    local kind col1 col2
+    while IFS=$'\t' read -r kind col1 col2; do
+        case "${kind}" in
+            REMOVE)
+                [[ -n "${col1}" ]] && removable+=("${col1}")
+                ;;
+            RETAIN)
+                [[ -n "${col1}" ]] && retained_notes+=("${col1} (required by: ${col2})")
+                ;;
+            FALLBACK)
+                [[ -n "${col1}" ]] && fallback_notes+=("${col1}")
+                ;;
+        esac
+    done <<< "${cleanup_raw}"
 
-    printf '%s\n' "$(tr '==> Obsolete Legacy Package Cleanup Guide (no sudo executed):' '==> 旧版组件清理指引（不会自动执行 sudo）：')"
+    printf '%s\n' "$(msg_tr '==> Obsolete Legacy Package Cleanup Guide (no sudo executed):' '==> 旧版组件清理指引（不会自动执行 sudo）：')"
     if (( ${#removable[@]} > 0 )); then
         printf '  sudo pacman -Rn -- %s\n' "${removable[*]}"
     else
-        printf '  %s\n' "$(tr 'No removable obsolete shell packages are currently installed.' '当前未安装需要清理的旧版桌面组件包。')"
+        printf '  %s\n' "$(msg_tr 'No removable obsolete shell packages are currently installed.' '当前未安装需要清理的旧版桌面组件包。')"
     fi
     if (( ${#retained_notes[@]} > 0 )); then
         local note
         for note in "${retained_notes[@]}"; do
             printf '  [retained] %s\n' "${note}"
+        done
+    fi
+    if (( ${#fallback_notes[@]} > 0 )); then
+        local fb
+        for fb in "${fallback_notes[@]}"; do
+            printf '  [fallback] %s — %s\n' "${fb}" "$(msg_tr 'kept as emergency lock fallback for selandia-ctl (remove manually only after verifying selandia-lock)' '保留为 selandia-ctl 应急锁屏回退（确认 selandia-lock 可用后再手动移除）')"
         done
     fi
 }
@@ -323,12 +297,11 @@ build_and_link_binaries() {
         return 0
     fi
 
-    printf '%s\n' "$(tr '==> Building native Rust release binaries...' '==> 正在编译原生 Rust release 工作区...')"
-    if ! "${offline_mode}" && ( cd -- "${root}" && cargo build --workspace --release --offline ); then
-        :
-    else
-        ( cd -- "${root}" && cargo "${cargo_args[@]}" )
+    printf '%s\n' "$(msg_tr '==> Building native Rust release binaries...' '==> 正在编译原生 Rust release 工作区...')"
+    if ! "${offline_mode}" && ( cd -- "${root}" && cargo metadata --offline >/dev/null 2>&1 ); then
+        cargo_args+=(--offline)
     fi
+    ( cd -- "${root}" && cargo "${cargo_args[@]}" )
 
     mkdir -p -- "${bin_home}"
     local b src_bin dst_bin
@@ -347,19 +320,19 @@ reload_user_systemd() {
         return 0
     fi
     if command -v systemctl >/dev/null 2>&1; then
-        if timeout --kill-after=2s 10s systemctl --user daemon-reload >/dev/null 2>&1; then
-            printf '%s\n' "$(tr '==> Reloaded systemd --user daemon.' '==> 已重载 systemd --user 守护进程。')"
+        if run_with_timeout 10 systemctl --user daemon-reload >/dev/null 2>&1; then
+            printf '%s\n' "$(msg_tr '==> Reloaded systemd --user daemon.' '==> 已重载 systemd --user 守护进程。')"
         else
-            printf '%s\n' "$(tr 'Note: systemd --user bus unavailable in current environment; run `systemctl --user daemon-reload` inside your desktop session.' '提示：当前环境未连接用户态 systemd 总线；进入桌面会话后可执行 `systemctl --user daemon-reload`。')"
+            printf '%s\n' "$(msg_tr 'Note: systemd --user bus unavailable in current environment; run `systemctl --user daemon-reload` inside your desktop session.' '提示：当前环境未连接用户态 systemd 总线；进入桌面会话后可执行 `systemctl --user daemon-reload`。')"
         fi
     fi
 }
 
 deploy_configs() {
-    command -v niri >/dev/null 2>&1 && {
-        timeout --kill-after=2s 10s niri validate -c "${root}/niri/config.kdl"
-        timeout --kill-after=2s 10s niri validate -c "${root}/niri/preview.kdl"
-    }
+    if command -v niri >/dev/null 2>&1; then
+        run_with_timeout 10 niri validate -c "${root}/niri/config.kdl"
+        run_with_timeout 10 niri validate -c "${root}/niri/preview.kdl"
+    fi
 
     local ts backup_root
     ts="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -421,7 +394,7 @@ deploy_configs() {
         rel="${text_keys[$i]}"
         expected="${text_Payloads[$i]}"
         dest="${config_home}/${rel}"
-        if [[ -f "${dest}" && ! -L "${dest}" ]] && [[ "$(<"${dest}")" == "${expected}" ]]; then
+        if [[ -f "${dest}" && -r "${dest}" && ! -L "${dest}" ]] && [[ "$(<"${dest}")" == "${expected}" ]]; then
             printf '  up-to-date: %s\n' "${dest}"
             continue
         fi
@@ -450,10 +423,14 @@ deploy_configs() {
     )
     for rel in "${obsolete_units[@]}"; do
         dest="${config_home}/${rel}"
+        local unit_base="${rel##*/}"
         if [[ -e "${dest}" || -L "${dest}" ]]; then
             if "${dry_run}"; then
                 printf '[dry-run] retire legacy unit %s\n' "${dest}"
             else
+                if command -v systemctl >/dev/null 2>&1; then
+                    run_with_timeout 10 systemctl --user disable --now "${unit_base}" >/dev/null 2>&1 || true
+                fi
                 backup_dest="${backup_root}/retired/${rel}"
                 mkdir -p -- "$(dirname -- "${backup_dest}")"
                 mv -f -- "${dest}" "${backup_dest}"
@@ -461,12 +438,71 @@ deploy_configs() {
                 printf '  retired legacy unit %s -> %s\n' "${dest}" "${backup_dest}"
             fi
         fi
+        local wants_link
+        for wants_link in "${config_home}/systemd/user"/*.wants/"${unit_base}" "${config_home}/systemd/user"/*.wants/*"${unit_base}"*; do
+            [[ -L "${wants_link}" ]] || continue
+            if "${dry_run}"; then
+                printf '[dry-run] remove stale wants symlink %s\n' "${wants_link}"
+            else
+                rm -f -- "${wants_link}"
+                rmdir --ignore-fail-on-non-empty -- "$(dirname -- "${wants_link}")" 2>/dev/null || true
+            fi
+        done
     done
+}
+
+is_release_binary_stale() {
+    local bin_name="$1"
+    local bin_path="$2"
+    [[ -e "${bin_path}" ]] || return 1
+    local probe_paths=("${root}/Cargo.toml")
+    [[ -f "${root}/Cargo.lock" ]] && probe_paths+=("${root}/Cargo.lock")
+    local c
+    case "${bin_name}" in
+        selandia-ctl)
+            for c in selandia-ctl selandia-design selandia-ipc; do
+                [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
+            done
+            ;;
+        selandia-studio)
+            for c in selandia-studio selandia-design selandia-ipc selandia-sys; do
+                [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
+            done
+            ;;
+        selandia-lock|selandia-shell)
+            for c in "${bin_name}" selandia-design selandia-ipc selandia-sys selandia-wayland; do
+                [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
+            done
+            ;;
+        *)
+            [[ -d "${root}/crates" ]] && probe_paths+=("${root}/crates")
+            ;;
+    esac
+    local newer_src=""
+    newer_src="$(find "${probe_paths[@]}" -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' \) -newer "${bin_path}" -print -quit 2>/dev/null || true)"
+    [[ -n "${newer_src}" ]]
+}
+
+check_rendered_unit_status() {
+    local unit_path="$1"
+    local rendered_text="$2"
+    if [[ ! -e "${unit_path}" && ! -L "${unit_path}" ]]; then
+        printf '  [missing] %s (run `./control.sh install`)\n' "${unit_path}"
+        healthy=1
+    elif [[ -L "${unit_path}" ]]; then
+        printf '  [drift] %s is a symlink (expected regular rendered unit; run `./control.sh update`)\n' "${unit_path}"
+        healthy=1
+    elif [[ ! -r "${unit_path}" || "$(<"${unit_path}")" != "${rendered_text}" ]]; then
+        printf '  [drift] %s differs from rendered template (run `./control.sh update`)\n' "${unit_path}"
+        healthy=1
+    else
+        printf '  [ok] %s\n' "${unit_path}"
+    fi
 }
 
 run_status() {
     local healthy=0
-    printf '%s\n' "$(tr '==> 1. Required Official Arch Packages' '==> 1. 必需 Arch 官方仓库依赖')"
+    printf '%s\n' "$(msg_tr '==> 1. Required Official Arch Packages' '==> 1. 必需 Arch 官方仓库依赖')"
     if ! "${skip_packages}"; then
         inspect_packages
         if ! command -v pacman >/dev/null 2>&1; then
@@ -483,19 +519,35 @@ run_status() {
         printf '  [skipped] --no-packages\n'
     fi
 
-    printf '%s\n' "$(tr '==> 2. Native Rust Binaries (~/.local/bin)' '==> 2. 原生 Rust 组件链接 (~/.local/bin)')"
-    local b dst_bin
+    printf '%s\n' "$(msg_tr '==> 2. Native Rust Binaries (~/.local/bin)' '==> 2. 原生 Rust 组件链接 (~/.local/bin)')"
+    local b dst_bin expected_bin actual_target resolved_target
     for b in "${BINARIES[@]}"; do
         dst_bin="${bin_home}/${b}"
-        if [[ -x "${dst_bin}" ]]; then
-            printf '  [ok] %s -> %s\n' "${dst_bin}" "$(readlink -f -- "${dst_bin}")"
+        expected_bin="${root}/target/release/${b}"
+        if [[ -L "${dst_bin}" ]]; then
+            actual_target="$(readlink -- "${dst_bin}")"
+            resolved_target="$(readlink -f -- "${dst_bin}" 2>/dev/null || true)"
+            if [[ ! -x "${dst_bin}" ]]; then
+                printf '  [broken] %s -> %s (target missing or not executable; run `./control.sh build`)\n' "${dst_bin}" "${actual_target}"
+                healthy=1
+            elif [[ "${actual_target}" != "${expected_bin}" && "${resolved_target}" != "${expected_bin}" ]]; then
+                printf '  [drift] %s -> %s (expected symlink -> %s; run `./control.sh build`)\n' "${dst_bin}" "${actual_target}" "${expected_bin}"
+                healthy=1
+            elif is_release_binary_stale "${b}" "${expected_bin}"; then
+                printf '  [stale] %s -> %s (source newer than release binary; run `./control.sh build`)\n' "${dst_bin}" "${expected_bin}"
+            else
+                printf '  [ok] %s -> %s\n' "${dst_bin}" "${expected_bin}"
+            fi
+        elif [[ -e "${dst_bin}" ]]; then
+            printf '  [drift] %s is a regular file, not symlinked to %s (run `./control.sh build`)\n' "${dst_bin}" "${expected_bin}"
+            healthy=1
         else
             printf '  [missing] %s (run `./control.sh build` or `./control.sh install`)\n' "${dst_bin}"
             healthy=1
         fi
     done
 
-    printf '%s\n' "$(tr '==> 3. Configuration & systemd User Units' '==> 3. 配置文件与 systemd 用户单元')"
+    printf '%s\n' "$(msg_tr '==> 3. Configuration & systemd User Units' '==> 3. 配置文件与 systemd 用户单元')"
     local check_links=(
         "${config_home}/niri|${root}/niri"
         "${config_home}/systemd/user/selandia-niri.target|${root}/systemd/selandia-niri.target"
@@ -508,25 +560,95 @@ run_status() {
         target="${pair#*|}"
         if [[ -L "${path}" ]] && [[ "$(readlink -- "${path}")" == "${target}" ]]; then
             printf '  [ok] %s -> %s\n' "${path}" "${target}"
+        elif [[ ! -e "${path}" && ! -L "${path}" ]]; then
+            printf '  [missing] %s (expected symlink -> %s)\n' "${path}" "${target}"
+            healthy=1
         else
-            printf '  [drift/missing] %s (expected symlink -> %s)\n' "${path}" "${target}"
+            printf '  [drift] %s (expected symlink -> %s)\n' "${path}" "${target}"
             healthy=1
         fi
     done
 
     local shell_unit="${config_home}/systemd/user/selandia-shell.service"
     local guard_unit="${config_home}/systemd/user/niri.service.d/10-gpu-render-guard.conf"
-    if [[ -f "${shell_unit}" && ! -L "${shell_unit}" ]] && [[ "$(<"${shell_unit}")" == "$(render_shell_service)" ]]; then
-        printf '  [ok] %s\n' "${shell_unit}"
+    check_rendered_unit_status "${shell_unit}" "$(render_shell_service)"
+    check_rendered_unit_status "${guard_unit}" "$(render_gpu_guard_dropin)"
+
+    printf '%s\n' "$(msg_tr '==> 4. Live Shell Service, XDG Portals & Optional Tools' '==> 4. 守护进程、XDG 桌面门户与可选工具状态')"
+    local has_systemctl=false
+    command -v systemctl >/dev/null 2>&1 && has_systemctl=true
+    if "${has_systemctl}"; then
+        local active_state main_pid mem_bytes rss_kib child_count
+        active_state="$(run_with_timeout 5 systemctl --user show selandia-shell.service -p ActiveState --value 2>/dev/null || printf 'unavailable')"
+        if [[ "${active_state}" == "active" ]]; then
+            main_pid="$(run_with_timeout 5 systemctl --user show selandia-shell.service -p MainPID --value 2>/dev/null || printf '0')"
+            rss_kib=""
+            child_count="0"
+            if [[ "${main_pid}" =~ ^[1-9][0-9]*$ ]] && [[ -r "/proc/${main_pid}/status" ]]; then
+                rss_kib="$(LC_ALL=C awk '/^VmRSS:/{print $2; exit}' "/proc/${main_pid}/status" 2>/dev/null || true)"
+                if command -v pgrep >/dev/null 2>&1; then
+                    child_count="$( (pgrep -P "${main_pid}" 2>/dev/null || true) | wc -l)"
+                    child_count="${child_count//[[:space:]]/}"
+                fi
+            fi
+            if [[ "${rss_kib}" =~ ^[0-9]+$ ]]; then
+                printf '  [ok] selandia-shell.service: active (PID=%s, RSS=%s MiB, children=%s)\n' \
+                    "${main_pid}" "$(( (rss_kib + 512) / 1024 ))" "${child_count}"
+            else
+                mem_bytes="$(run_with_timeout 5 systemctl --user show selandia-shell.service -p MemoryCurrent --value 2>/dev/null || printf '')"
+                printf '  [ok] selandia-shell.service: active (PID=%s, cgroup_mem=%s)\n' "${main_pid}" "${mem_bytes:-unknown}"
+            fi
+        else
+            printf '  [info] selandia-shell.service: %s\n' "${active_state}"
+        fi
     else
-        printf '  [drift/missing] %s\n' "${shell_unit}"
-        healthy=1
+        printf '  [info] %s\n' "$(msg_tr 'systemctl unavailable; skipped live systemd service checks' '未检测到 systemctl，已跳过用户态服务状态探测')"
     fi
-    if [[ -f "${guard_unit}" && ! -L "${guard_unit}" ]] && [[ "$(<"${guard_unit}")" == "$(render_gpu_guard_dropin)" ]]; then
-        printf '  [ok] %s\n' "${guard_unit}"
+
+    local portal_backends=()
+    local portal_unit
+    for portal_unit in gnome wlr gtk; do
+        if { "${has_systemctl}" && run_with_timeout 5 systemctl --user is-active --quiet "xdg-desktop-portal-${portal_unit}.service" 2>/dev/null; } \
+            || { command -v pgrep >/dev/null 2>&1 && pgrep -u "${UID}" -f "xdg-desktop-portal-${portal_unit}" >/dev/null 2>&1; }; then
+            portal_backends+=("${portal_unit}")
+        fi
+    done
+    local portal_core="unavailable"
+    if "${has_systemctl}"; then
+        if run_with_timeout 5 systemctl --user is-active --quiet xdg-desktop-portal.service 2>/dev/null; then
+            portal_core="active"
+        else
+            portal_core="inactive"
+        fi
+    fi
+    local gnome_pkg="no"
+    if command -v pacman >/dev/null 2>&1 && pacman -Q -- xdg-desktop-portal-gnome >/dev/null 2>&1; then
+        gnome_pkg="yes"
+    fi
+    if (( ${#portal_backends[@]} > 0 )); then
+        printf '  [ok] xdg-desktop-portal (%s), backends active: %s (gnome_installed=%s)\n' "${portal_core}" "${portal_backends[*]}" "${gnome_pkg}"
     else
-        printf '  [drift/missing] %s\n' "${guard_unit}"
-        healthy=1
+        printf '  [info] xdg-desktop-portal (%s), %s (gnome_installed=%s)\n' \
+            "${portal_core}" \
+            "$(msg_tr 'no backend running on-demand yet' '当前尚无按需唤醒的门户后端进程')" \
+            "${gnome_pkg}"
+    fi
+
+    local opt_tool opt_present=() opt_missing=()
+    for opt_tool in mpvpaper linux-wallpaperengine gpu-screen-recorder satty btop easyeffects; do
+        if command -v "${opt_tool}" >/dev/null 2>&1; then
+            opt_present+=("${opt_tool}")
+        else
+            opt_missing+=("${opt_tool}")
+        fi
+    done
+    printf '  [info] %s: %s\n' \
+        "$(msg_tr 'Optional tools present' '已安装可选工具')" \
+        "${opt_present[*]:-none}"
+    if (( ${#opt_missing[@]} > 0 )); then
+        printf '  [info] %s: %s\n' \
+            "$(msg_tr 'Optional tools not installed' '未安装可选工具')" \
+            "${opt_missing[*]}"
     fi
 
     printf '\n'
@@ -544,7 +666,7 @@ run_uninstall() {
         "xdg-desktop-portal-wlr/config"
     )
 
-    printf '%s\n' "$(tr '==> Planned uninstall actions:' '==> 计划执行的卸载与回退操作：')"
+    printf '%s\n' "$(msg_tr '==> Planned uninstall actions:' '==> 计划执行的卸载与回退操作：')"
     local rel dest orig
     for rel in "${managed_rels[@]}"; do
         dest="${config_home}/${rel}"
@@ -572,15 +694,16 @@ run_uninstall() {
     if ! "${confirmed}"; then
         [[ -t 0 ]] || fail "Pass --yes to confirm non-interactive uninstall."
         local answer=""
-        read -r -p "$(tr 'Stop selandia-shell and restore previous configuration? [y/N] ' '停止 selandia-shell 并恢复原配置？ [y/N] ')" answer || exit 0
+        read -r -p "$(msg_tr 'Stop selandia-shell and restore previous configuration? [y/N] ' '停止 selandia-shell 并恢复原配置？ [y/N] ')" answer || exit 0
         case "${answer}" in
             y|Y|yes|YES) ;;
-            *) printf '%s\n' "$(tr 'Cancelled.' '已取消。')"; exit 0 ;;
+            *) printf '%s\n' "$(msg_tr 'Cancelled.' '已取消。')"; exit 0 ;;
         esac
     fi
 
     if command -v systemctl >/dev/null 2>&1; then
-        timeout --kill-after=2s 10s systemctl --user stop selandia-niri.target selandia-shell.service >/dev/null 2>&1 || true
+        run_with_timeout 10 systemctl --user stop selandia-niri.target selandia-shell.service >/dev/null 2>&1 || true
+        run_with_timeout 10 systemctl --user disable selandia-shell.service selandia-niri.target >/dev/null 2>&1 || true
     fi
 
     local ts archive_dir
@@ -598,6 +721,8 @@ run_uninstall() {
             mkdir -p -- "$(dirname -- "${dest}")"
             mv -f -- "${orig}" "${dest}"
             printf '  restored %s\n' "${dest}"
+        elif [[ ! -e "${dest}" && ! -L "${dest}" ]]; then
+            rmdir --ignore-fail-on-non-empty -- "$(dirname -- "${dest}")" 2>/dev/null || true
         fi
     done
 
@@ -615,7 +740,7 @@ run_uninstall() {
     done
 
     reload_user_systemd
-    printf '%s\n' "$(tr 'Uninstall complete. Packages and user data in ~/.local/state/selandia-niri were preserved.' '卸载完成。已保留系统软件包及 ~/.local/state/selandia-niri 中的用户数据。')"
+    printf '%s\n' "$(msg_tr 'Uninstall complete. Packages and user data in ~/.local/state/selandia-niri were preserved.' '卸载完成。已保留系统软件包及 ~/.local/state/selandia-niri 中的用户数据。')"
 }
 
 action=""
@@ -711,13 +836,13 @@ case "${action}" in
         if ! "${skip_packages}"; then
             inspect_packages
             if (( ${#MISSING_PACKAGES[@]} > 0 )); then
-                printf '%s\n' "$(tr '==> Missing required official Arch packages (run manually in terminal before installing):' '==> 检测到缺少必需的 Arch 官方软件包（请先在终端手动执行以下命令安装）：')"
+                printf '%s\n' "$(msg_tr '==> Missing required official Arch packages (run manually in terminal before installing):' '==> 检测到缺少必需的 Arch 官方软件包（请先在终端手动执行以下命令安装）：')"
                 printf '  sudo pacman -Syu --needed -- %s\n' "${MISSING_PACKAGES[*]}"
                 if ! "${dry_run}"; then
                     fail "Install missing official packages first, or pass --no-packages if already provided manually."
                 fi
             elif [[ "${action}" == "update" ]]; then
-                printf '%s\n' "$(tr '==> Optional full Arch package sync command (not executed automatically):' '==> 可选完整 Arch 软件包同步命令（不会擅自自动执行 sudo）：')"
+                printf '%s\n' "$(msg_tr '==> Optional full Arch package sync command (not executed automatically):' '==> 可选完整 Arch 软件包同步命令（不会擅自自动执行 sudo）：')"
                 printf '  sudo pacman -Syu --needed -- %s\n' "${REQUIRED_PACKAGES[*]}"
             fi
         fi
@@ -727,7 +852,7 @@ case "${action}" in
         printf '\n'
         print_sudo_cleanup
         if ! "${dry_run}"; then
-            printf '\n%s\n' "$(tr 'Done. Start or reload with `systemctl --user restart selandia-shell.service` (or press Super+Ctrl+R in Niri).' '部署完成。在 Niri 会话中可执行 `systemctl --user restart selandia-shell.service` 或按 Super+Ctrl+R 热重载。')"
+            printf '\n%s\n' "$(msg_tr 'Done. Start or reload with `systemctl --user restart selandia-shell.service` (or press Super+Ctrl+R in Niri).' '部署完成。在 Niri 会话中可执行 `systemctl --user restart selandia-shell.service` 或按 Super+Ctrl+R 热重载。')"
         fi
         ;;
     uninstall)

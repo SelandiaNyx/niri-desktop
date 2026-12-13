@@ -4,7 +4,6 @@
 
 use std::env;
 use std::fs;
-use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -239,12 +238,7 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
                     socket: sock.clone(),
                     source,
                 })?;
-            let rtt = started.elapsed();
-            if let DaemonResponse::Error { code, message } = resp {
-                return Err(CtlError::Daemon { code, message });
-            }
-            print_response(&resp, format, target_locale, rtt);
-            Ok(())
+            handle_daemon_response(&resp, format, target_locale, started.elapsed())
         }
         CliCommand::LocaleToggle => {
             let started = Instant::now();
@@ -264,7 +258,11 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
                 })? {
                 DaemonResponse::StateSnapshot(snap) => snap.locale,
                 DaemonResponse::Error { code, message } => {
-                    return Err(CtlError::Daemon { code, message });
+                    let err_resp = DaemonResponse::Error {
+                        code,
+                        message: message.clone(),
+                    };
+                    return handle_daemon_response(&err_resp, format, locale, started.elapsed());
                 }
                 _ => locale,
             };
@@ -278,83 +276,29 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
                     socket: sock.clone(),
                     source,
                 })?;
-            if let DaemonResponse::Error { code, message } = resp {
-                return Err(CtlError::Daemon { code, message });
-            }
-            print_response(&resp, format, next_locale, started.elapsed());
-            Ok(())
+            handle_daemon_response(&resp, format, next_locale, started.elapsed())
         }
         CliCommand::VolumeSet { percent } => {
-            let started = Instant::now();
-            let mut client =
-                IpcClient::connect(&sock)
-                    .await
-                    .map_err(|source| CtlError::Ipc {
-                        socket: sock.clone(),
-                        source,
-                    })?;
-            let (current, active_loc) = match client
-                .call(DaemonRequest::GetStateSnapshot)
-                .await
-                .map_err(|source| CtlError::Ipc {
-                    socket: sock.clone(),
-                    source,
-                })? {
-                DaemonResponse::StateSnapshot(snap) => (snap.audio_volume_percent, snap.locale),
-                DaemonResponse::Error { code, message } => {
-                    return Err(CtlError::Daemon { code, message });
-                }
-                _ => (percent, locale),
-            };
-            let delta = (percent as i16).saturating_sub(current as i16);
-            let resp = client
-                .call(DaemonRequest::VolumeStep { delta })
-                .await
-                .map_err(|source| CtlError::Ipc {
-                    socket: sock.clone(),
-                    source,
-                })?;
-            if let DaemonResponse::Error { code, message } = resp {
-                return Err(CtlError::Daemon { code, message });
-            }
-            print_response(&resp, format, active_loc, started.elapsed());
-            Ok(())
+            execute_stepped_set(
+                &sock,
+                format,
+                locale,
+                percent,
+                |snap| snap.audio_volume_percent,
+                |delta| DaemonRequest::VolumeStep { delta },
+            )
+            .await
         }
         CliCommand::BrightnessSet { percent } => {
-            let started = Instant::now();
-            let mut client =
-                IpcClient::connect(&sock)
-                    .await
-                    .map_err(|source| CtlError::Ipc {
-                        socket: sock.clone(),
-                        source,
-                    })?;
-            let (current, active_loc) = match client
-                .call(DaemonRequest::GetStateSnapshot)
-                .await
-                .map_err(|source| CtlError::Ipc {
-                    socket: sock.clone(),
-                    source,
-                })? {
-                DaemonResponse::StateSnapshot(snap) => (snap.brightness_percent, snap.locale),
-                DaemonResponse::Error { code, message } => {
-                    return Err(CtlError::Daemon { code, message });
-                }
-                _ => (percent, locale),
-            };
-            let delta = i16::from(percent) - i16::from(current);
-            let resp = client
-                .call(DaemonRequest::BrightnessStep { delta })
-                .await
-                .map_err(|source| CtlError::Ipc {
-                    socket: sock.clone(),
-                    source,
-                })?;
-            if let DaemonResponse::Error { code, message } = resp {
-                return Err(CtlError::Daemon { code, message });
-            }
-            print_response(&resp, format, active_loc, started.elapsed());
-            Ok(())
+            execute_stepped_set(
+                &sock,
+                format,
+                locale,
+                u16::from(percent),
+                |snap| u16::from(snap.brightness_percent),
+                |delta| DaemonRequest::BrightnessStep { delta },
+            )
+            .await
         }
         CliCommand::PerfStatus => {
             let resp = IpcClient::send_oneshot(&sock, DaemonRequest::GetStateSnapshot)
@@ -382,7 +326,11 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
                     Ok(())
                 }
                 DaemonResponse::Error { code, message } => {
-                    Err(CtlError::Daemon { code, message })
+                    let err_resp = DaemonResponse::Error {
+                        code,
+                        message: message.clone(),
+                    };
+                    handle_daemon_response(&err_resp, format, locale, Duration::ZERO)
                 }
                 other => {
                     print_response(&other, format, locale, Duration::ZERO);
@@ -413,7 +361,11 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
                     Ok(())
                 }
                 DaemonResponse::Error { code, message } => {
-                    Err(CtlError::Daemon { code, message })
+                    let err_resp = DaemonResponse::Error {
+                        code,
+                        message: message.clone(),
+                    };
+                    handle_daemon_response(&err_resp, format, locale, Duration::ZERO)
                 }
                 other => {
                     print_response(&other, format, locale, Duration::ZERO);
@@ -471,6 +423,80 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
             Ok(())
         }
     }
+}
+
+fn handle_daemon_response(
+    resp: &DaemonResponse,
+    format: OutputFormat,
+    locale: UiLocale,
+    rtt: Duration,
+) -> Result<(), CtlError> {
+    if let DaemonResponse::Error { code, message } = resp {
+        if format == OutputFormat::Json {
+            print_response(resp, format, locale, rtt);
+        }
+        return Err(CtlError::Daemon {
+            code: *code,
+            message: message.clone(),
+        });
+    }
+    print_response(resp, format, locale, rtt);
+    Ok(())
+}
+
+async fn execute_stepped_set(
+    sock: &Path,
+    format: OutputFormat,
+    fallback_locale: UiLocale,
+    target_percent: u16,
+    read_current: fn(&ShellStateSnapshot) -> u16,
+    build_req: fn(i16) -> DaemonRequest,
+) -> Result<(), CtlError> {
+    let started = Instant::now();
+    let mut client = IpcClient::connect(sock)
+        .await
+        .map_err(|source| CtlError::Ipc {
+            socket: sock.to_path_buf(),
+            source,
+        })?;
+    let snap_resp = client
+        .call(DaemonRequest::GetStateSnapshot)
+        .await
+        .map_err(|source| CtlError::Ipc {
+            socket: sock.to_path_buf(),
+            source,
+        })?;
+    let (current, active_loc) = match snap_resp {
+        DaemonResponse::StateSnapshot(ref snap) => (read_current(snap), snap.locale),
+        DaemonResponse::Error { code, message } => {
+            let err_resp = DaemonResponse::Error { code, message };
+            return handle_daemon_response(
+                &err_resp,
+                format,
+                fallback_locale,
+                started.elapsed(),
+            );
+        }
+        other => {
+            return Err(CtlError::Ipc {
+                socket: sock.to_path_buf(),
+                source: selandia_ipc::IpcError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("expected StateSnapshot before stepped set, got {other:?}"),
+                )),
+            });
+        }
+    };
+    let delta = (i32::from(target_percent) - i32::from(current))
+        .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    let resp = client
+        .call(build_req(delta))
+        .await
+        .map_err(|source| CtlError::Ipc {
+            socket: sock.to_path_buf(),
+            source,
+        })?;
+    handle_daemon_response(&resp, format, active_loc, started.elapsed())
 }
 
 /// Attempt `DaemonRequest::LockSession` over `sock` with a bounded 400ms timeout;
@@ -828,18 +854,26 @@ async fn execute_color_pick(
 
     dispatch_picked_color_to_shell(sock, color, &formatted).await;
 
-    // Best-effort `wl-copy` sync if installed and daemon is not yet owning Wayland data-control.
+    // Best-effort `wl-copy` sync offloaded to async process with timeout so Tokio reactor stays unblocked.
     if let Some(wl_copy) = find_executable_in_path("wl-copy", None)
-        && let Ok(mut child) = Command::new(wl_copy)
+        && let Ok(mut child) = tokio::process::Command::new(wl_copy)
+            .args(["--type", "text/plain;charset=utf-8"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()
     {
+        use tokio::io::AsyncWriteExt;
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(formatted.as_bytes());
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                stdin.write_all(formatted.as_bytes()),
+            )
+            .await;
+            let _ = stdin.shutdown().await;
         }
-        let _ = child.wait();
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     }
 
     if output_format == OutputFormat::Json {

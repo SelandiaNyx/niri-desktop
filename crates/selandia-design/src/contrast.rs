@@ -101,18 +101,62 @@ impl Rgb {
         }
     }
 
-    /// Linearly interpolate in sRGB channel space (`weight = 0.0` -> `self`, `1.0` -> `other`).
+    /// Perceptually interpolate two sRGB colors in OKLab space (`weight = 0.0` -> `self`, `1.0` -> `other`).
     pub fn mix(self, other: Self, weight: f64) -> Self {
+        if weight.is_nan() {
+            return self;
+        }
         let w = weight.clamp(0.0, 1.0);
-        let lerp = |a: u8, b: u8| -> u8 {
-            (f64::from(a) + (f64::from(b) - f64::from(a)) * w)
-                .round()
-                .clamp(0.0, 255.0) as u8
-        };
+        if w <= 0.0 {
+            return self;
+        }
+        if w >= 1.0 {
+            return other;
+        }
+        let (l1, a1, b1) = self.to_oklab();
+        let (l2, a2, b2) = other.to_oklab();
+        Self::from_oklab(l1 + (l2 - l1) * w, a1 + (a2 - a1) * w, b1 + (b2 - b1) * w)
+    }
+
+    fn to_oklab(self) -> (f64, f64, f64) {
+        let r = channel_to_linear(self.r);
+        let g = channel_to_linear(self.g);
+        let b = channel_to_linear(self.b);
+
+        let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+            .max(0.0)
+            .cbrt();
+        let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+            .max(0.0)
+            .cbrt();
+        let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+            .max(0.0)
+            .cbrt();
+
+        (
+            0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+        )
+    }
+
+    fn from_oklab(ok_l: f64, ok_a: f64, ok_b: f64) -> Self {
+        let l_ = ok_l + 0.3963377774 * ok_a + 0.2158037573 * ok_b;
+        let m_ = ok_l - 0.1055613458 * ok_a - 0.0638541728 * ok_b;
+        let s_ = ok_l - 0.0894841775 * ok_a - 1.2914855480 * ok_b;
+
+        let l = l_ * l_ * l_;
+        let m = m_ * m_ * m_;
+        let s = s_ * s_ * s_;
+
+        let r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+        let g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+        let b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+
         Self {
-            r: lerp(self.r, other.r),
-            g: lerp(self.g, other.g),
-            b: lerp(self.b, other.b),
+            r: linear_to_channel(r),
+            g: linear_to_channel(g),
+            b: linear_to_channel(b),
         }
     }
 
@@ -189,6 +233,16 @@ fn channel_to_linear(channel: u8) -> f64 {
     } else {
         ((c + 0.055) / 1.055).powf(2.4)
     }
+}
+
+fn linear_to_channel(linear: f64) -> u8 {
+    let c = linear.clamp(0.0, 1.0);
+    let srgb = if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 /// 16-color terminal ANSI palette with WCAG AAA >= 7:1 contrast on terminal `background`.
@@ -287,5 +341,67 @@ impl AnsiPalette {
             bright_cyan: boost(normal_cyan),
             bright_white: if dark_mode { Rgb::WHITE } else { Rgb::BLACK },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oklab_mix_preserves_endpoints_clamps_t_and_interpolates_perceptually() {
+        assert_eq!(Rgb::BLACK.mix(Rgb::WHITE, 0.0), Rgb::BLACK);
+        assert_eq!(Rgb::BLACK.mix(Rgb::WHITE, 1.0), Rgb::WHITE);
+        assert_eq!(Rgb::BLACK.mix(Rgb::WHITE, -0.5), Rgb::BLACK);
+        assert_eq!(Rgb::BLACK.mix(Rgb::WHITE, 1.8), Rgb::WHITE);
+
+        // OKLab midpoint between black and white has perceptual L*=0.5 (~#636363),
+        // strictly darker and perceptually more uniform than naive sRGB 50% (#808080).
+        let mid_gray = Rgb::BLACK.mix(Rgb::WHITE, 0.5);
+        assert_eq!(mid_gray.r, mid_gray.g);
+        assert_eq!(mid_gray.g, mid_gray.b);
+        assert!(
+            (85..=112).contains(&mid_gray.r),
+            "expected OKLab mid-gray around ~99, got {:?}",
+            mid_gray
+        );
+
+        // Mixing vibrant cyan and magenta preserves perceptual chroma instead of graying out.
+        let cyan = Rgb::hex("#00d8ff");
+        let magenta = Rgb::hex("#ff44cc");
+        let blend = cyan.mix(magenta, 0.5);
+        let spread = blend.r.max(blend.g).max(blend.b) - blend.r.min(blend.g).min(blend.b);
+        assert!(spread >= 45, "expected non-muddy chromatic OKLab mix: {blend:?}");
+    }
+
+    #[test]
+    fn oklab_mix_handles_nan_infinities_monotonic_luminance_and_gamut_clamping() {
+        let red = Rgb::hex("#ff0000");
+        let blue = Rgb::hex("#0000ff");
+        let green = Rgb::hex("#00ff00");
+
+        // Non-finite weights must never produce NaN -> #000000 black artifacts.
+        assert_eq!(red.mix(blue, f64::NAN), red);
+        assert_eq!(red.mix(blue, f64::NEG_INFINITY), red);
+        assert_eq!(red.mix(blue, f64::INFINITY), blue);
+        assert_eq!(red.composite_over(f64::NAN, blue), blue);
+
+        // Luminance progresses monotonically along the BLACK -> WHITE ramp.
+        let mut prev_l = -1.0;
+        for step in 0..=10 {
+            let mixed = Rgb::BLACK.mix(Rgb::WHITE, f64::from(step) / 10.0);
+            let lum = mixed.relative_luminance();
+            assert!(
+                lum >= prev_l,
+                "expected monotonic luminance at step {step}: {lum} < {prev_l}"
+            );
+            prev_l = lum;
+        }
+
+        // Saturated corner mixes remain finite & smoothly bounded in sRGB gamut.
+        let rb = red.mix(blue, 0.5);
+        let rg = red.mix(green, 0.5);
+        assert!(rb.r > 0 && rb.b > 0);
+        assert!(rg.r > 0 && rg.g > 0);
     }
 }

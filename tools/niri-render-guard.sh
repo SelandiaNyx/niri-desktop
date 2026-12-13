@@ -11,6 +11,14 @@ END_MARKER="// END SELANDIA-RENDER-GUARD"
 
 dry_run=false
 config_path="${XDG_CONFIG_HOME:-$HOME/.config}/niri/conf/local.kdl"
+guard_tmp_file=""
+
+cleanup_guard_tmp() {
+    if [[ -n "${guard_tmp_file}" && -e "${guard_tmp_file}" ]]; then
+        rm -f -- "${guard_tmp_file}" 2>/dev/null || true
+    fi
+}
+trap cleanup_guard_tmp EXIT INT TERM
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -21,7 +29,7 @@ while [[ $# -gt 0 ]]; do
         --config)
             if [[ $# -lt 2 ]]; then
                 printf 'niri-render-guard: missing path after --config\n' >&2
-                exit 0
+                exit 2
             fi
             config_path="$2"
             shift 2
@@ -35,7 +43,8 @@ while [[ $# -gt 0 ]]; do
             exit 0
             ;;
         *)
-            shift
+            printf 'niri-render-guard: unknown option: %s\n' "$1" >&2
+            exit 2
             ;;
     esac
 done
@@ -61,20 +70,28 @@ guard_main() {
     real_path="$(readlink -f -- "${config_path}")" || return 0
     [[ -f "${real_path}" && -r "${real_path}" ]] || return 0
 
+    local original
+    original="$(<"${real_path}")"
+
     local by_paths=()
     local discrete_flags=()
     local connected_flags=()
-    local entry base slot sys_dev pci_class vendor is_igpu vram_raw connected status_file
 
-    if [[ -d /dev/dri/by-path ]]; then
+    scan_drm_nodes() {
+        by_paths=()
+        discrete_flags=()
+        connected_flags=()
+        local entry base slot sys_dev pci_class vendor is_igpu vram_raw connected status_file
+        [[ -d /dev/dri/by-path ]] || return 0
         for entry in /dev/dri/by-path/pci-*-render; do
-            [[ -e "${entry}" ]] || continue
+            [[ -c "${entry}" ]] || continue
             base="${entry##*/}"
             slot="${base#pci-}"
             slot="${slot%-render}"
             [[ "${slot}" =~ ^[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$ ]] || continue
 
             sys_dev="/sys/bus/pci/devices/${slot}"
+            [[ -d "${sys_dev}" ]] || continue
             pci_class="$(read_first_line "${sys_dev}/class")"
             if [[ -n "${pci_class}" && "${pci_class}" != 0x03* ]]; then
                 continue
@@ -105,6 +122,22 @@ guard_main() {
             by_paths+=("${entry}")
             discrete_flags+=("$((1 - is_igpu))")
             connected_flags+=("${connected}")
+        done
+    }
+
+    scan_drm_nodes
+
+    # Guard against early-boot udev/module-probe race where dGPU (e.g. xe) has not finished probing yet.
+    if (( ${#by_paths[@]} <= 1 )) && [[ "${original}" == *"render-drm-device"* || -n "${SELANDIA_PREFERRED_RENDER_BY_PATH:-}" ]]; then
+        if command -v udevadm >/dev/null 2>&1; then
+            udevadm settle --timeout=2 >/dev/null 2>&1 || true
+        fi
+        for _ in 1 2 3 4 5; do
+            scan_drm_nodes
+            if (( ${#by_paths[@]} > 1 )); then
+                break
+            fi
+            sleep 0.2
         done
     fi
 
@@ -178,11 +211,8 @@ ${END_MARKER}"
         printf '[dry-run] Discovered %d GPU render node(s); selected=%s\n' "${#by_paths[@]}" "${selected:-<auto>}"
     fi
 
-    local original
-    original="$(<"${real_path}")"
-
     local updated=""
-    if [[ "${original}" == *"${BEGIN_MARKER}"* && "${original}" == *"${END_MARKER}"* ]]; then
+    if [[ "${original}" == *"${BEGIN_MARKER}"*"${END_MARKER}"* ]]; then
         local prefix="${original%%"${BEGIN_MARKER}"*}"
         local suffix="${original#*"${END_MARKER}"}"
         updated="${prefix}${new_block}${suffix}"
@@ -207,15 +237,16 @@ ${END_MARKER}"
         return 0
     fi
 
-    local dir_path tmp_file orig_mode
+    local dir_path orig_mode
     dir_path="$(dirname -- "${real_path}")"
-    orig_mode="$(stat -c '%a' -- "${real_path}" 2>/dev/null || printf '644')"
-    tmp_file="$(mktemp "${dir_path}/.local.kdl.XXXXXX")" || return 0
-    if printf '%s\n' "${updated}" > "${tmp_file}" && chmod "${orig_mode}" -- "${tmp_file}"; then
-        mv -f -- "${tmp_file}" "${real_path}" || rm -f -- "${tmp_file}"
+    orig_mode="$(LC_ALL=C stat -c '%a' -- "${real_path}" 2>/dev/null || printf '644')"
+    guard_tmp_file="$(mktemp "${dir_path}/.local.kdl.XXXXXX")" || return 0
+    if printf '%s\n' "${updated}" > "${guard_tmp_file}" && chmod "${orig_mode}" -- "${guard_tmp_file}"; then
+        mv -f -- "${guard_tmp_file}" "${real_path}" || rm -f -- "${guard_tmp_file}"
     else
-        rm -f -- "${tmp_file}"
+        rm -f -- "${guard_tmp_file}"
     fi
+    guard_tmp_file=""
     return 0
 }
 

@@ -1,2 +1,2 @@
 [Service]
-ExecStartPre=-@RENDERGUARD@
+ExecStartPre=-/usr/bin/bash @RENDERGUARD@

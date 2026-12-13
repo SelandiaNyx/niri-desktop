@@ -1,13 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
@@ -505,7 +508,9 @@ pub fn parse_niri_event(line: &str) -> Result<NiriEvent, serde_json::Error> {
     if obj.len() != 1 {
         return Ok(NiriEvent::Unknown(val));
     }
-    let (variant, payload) = obj.iter().next().expect("checked len == 1");
+    let Some((variant, payload)) = obj.iter().next() else {
+        return Ok(NiriEvent::Unknown(val));
+    };
 
     let parsed = match variant.as_str() {
         "WorkspacesChanged" => {
@@ -909,20 +914,38 @@ impl NiriClient {
         &self.socket_path
     }
 
-    /// Send a raw JSON request value and return the unwrapped `"Ok"` payload.
+    /// Send a raw JSON request value and return the unwrapped `"Ok"` payload (bounded by 3s I/O timeout).
     pub async fn request_raw(&self, request: &Value) -> Result<Value, NiriError> {
-        let mut stream = UnixStream::connect(&self.socket_path).await?;
+        const NIRI_RPC_TIMEOUT: Duration = Duration::from_secs(3);
+        const MAX_NIRI_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+        let mut stream = tokio::time::timeout(NIRI_RPC_TIMEOUT, UnixStream::connect(&self.socket_path))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "NIRI_SOCKET connect timed out"))??;
         let mut payload = serde_json::to_vec(request)?;
         payload.push(b'\n');
-        stream.write_all(&payload).await?;
-        stream.flush().await?;
+        tokio::time::timeout(NIRI_RPC_TIMEOUT, async {
+            stream.write_all(&payload).await?;
+            stream.flush().await
+        })
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "NIRI_SOCKET write timed out"))??;
 
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).await?;
+        let mut reader = BufReader::new(stream).take((MAX_NIRI_RESPONSE_BYTES + 1) as u64);
+        let mut raw_line = Vec::new();
+        let n = tokio::time::timeout(NIRI_RPC_TIMEOUT, reader.read_until(b'\n', &mut raw_line))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "NIRI_SOCKET read timed out"))??;
         if n == 0 {
             return Err(NiriError::UnexpectedResponse("EOF on NIRI_SOCKET".into()));
         }
+        if raw_line.len() > MAX_NIRI_RESPONSE_BYTES {
+            return Err(NiriError::UnexpectedResponse(format!(
+                "NIRI_SOCKET response exceeded {MAX_NIRI_RESPONSE_BYTES} bytes"
+            )));
+        }
+        let line = String::from_utf8(raw_line).map_err(|_| {
+            NiriError::UnexpectedResponse("non-UTF-8 response on NIRI_SOCKET".into())
+        })?;
         unwrap_niri_envelope(&line)
     }
 
@@ -1087,17 +1110,26 @@ impl NiriClient {
         .await
     }
 
-    /// Open a dedicated `"EventStream"` socket, consume `"Handled"`, and return a line reader.
+    /// Open a dedicated `"EventStream"` socket, consume `"Handled"` (with 3s timeout), and return a line reader.
     pub async fn open_raw_event_stream(
         &self,
     ) -> Result<BufReader<UnixStream>, NiriError> {
-        let mut stream = UnixStream::connect(&self.socket_path).await?;
-        stream.write_all(b"\"EventStream\"\n").await?;
-        stream.flush().await?;
+        const NIRI_RPC_TIMEOUT: Duration = Duration::from_secs(3);
+        let mut stream = tokio::time::timeout(NIRI_RPC_TIMEOUT, UnixStream::connect(&self.socket_path))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "NIRI_SOCKET connect timed out"))??;
+        tokio::time::timeout(NIRI_RPC_TIMEOUT, async {
+            stream.write_all(b"\"EventStream\"\n").await?;
+            stream.flush().await
+        })
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "NIRI_SOCKET EventStream write timed out"))??;
 
         let mut reader = BufReader::new(stream);
         let mut ack = String::new();
-        let n = reader.read_line(&mut ack).await?;
+        let n = tokio::time::timeout(NIRI_RPC_TIMEOUT, reader.read_line(&mut ack))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "NIRI_SOCKET EventStream ack timed out"))??;
         if n == 0 {
             return Err(NiriError::UnexpectedResponse(
                 "EOF waiting for EventStream Handled".into(),
@@ -1114,7 +1146,8 @@ impl NiriClient {
 
     /// Spawn an auto-reconnecting background `"EventStream"` task that maintains a live
     /// `NiriLiveState` watch channel and forwards individual `NiriEvent` deltas.
-    /// Wipes cached state clean on socket EOF and backs off exponentially (`0.5s` -> `8s`).
+    /// Wipes cached state and line buffers clean on socket EOF, backs off exponentially
+    /// (`0.5s` -> `8s`), and exits immediately once all receivers are dropped.
     pub fn subscribe_events(
         &self,
     ) -> (
@@ -1125,6 +1158,13 @@ impl NiriClient {
         let (state_tx, state_rx) = watch::channel(NiriLiveState::default());
         let (event_tx, event_rx) = mpsc::channel(256);
         let client = self.clone();
+
+        async fn both_receivers_closed(
+            state_tx: &watch::Sender<NiriLiveState>,
+            event_tx: &mpsc::Sender<NiriEvent>,
+        ) {
+            tokio::join!(state_tx.closed(), event_tx.closed());
+        }
 
         let handle = tokio::spawn(async move {
             let mut backoff = Duration::from_millis(500);
@@ -1142,30 +1182,56 @@ impl NiriClient {
                     client.clone()
                 };
 
-                match active_client.open_raw_event_stream().await {
+                let open_res = tokio::select! {
+                    biased;
+                    _ = both_receivers_closed(&state_tx, &event_tx) => break,
+                    res = active_client.open_raw_event_stream() => res,
+                };
+
+                match open_res {
                     Ok(mut reader) => {
-                        backoff = Duration::from_millis(500);
                         let mut live = NiriLiveState {
                             connected: true,
                             ..NiriLiveState::default()
                         };
                         let _ = state_tx.send(live.clone());
 
+                        let mut saw_valid_event = false;
                         let mut line = String::new();
                         loop {
                             line.clear();
-                            match reader.read_line(&mut line).await {
+                            if line.capacity() > 64 * 1024 {
+                                line = String::new();
+                            }
+                            let read_res = tokio::select! {
+                                biased;
+                                _ = both_receivers_closed(&state_tx, &event_tx) => {
+                                    return;
+                                }
+                                res = reader.read_line(&mut line) => res,
+                            };
+                            match read_res {
                                 Ok(0) => {
                                     tracing::warn!("Niri EventStream reached EOF; resetting state and reconnecting");
                                     break;
                                 }
                                 Ok(_) => {
+                                    // Drop incomplete trailing EOF lines that lack a newline terminator so partial
+                                    // frames are never mistakenly parsed as complete JSON objects.
+                                    if !line.ends_with('\n') {
+                                        tracing::debug!("ignoring incomplete trailing EventStream fragment before EOF");
+                                        continue;
+                                    }
                                     let trimmed = line.trim();
                                     if trimmed.is_empty() {
                                         continue;
                                     }
                                     match parse_niri_event(trimmed) {
                                         Ok(ev) => {
+                                            if !saw_valid_event {
+                                                saw_valid_event = true;
+                                                backoff = Duration::from_millis(500);
+                                            }
                                             live.apply_event(&ev);
                                             let _ = state_tx.send(live.clone());
                                             let _ = event_tx.try_send(ev);
@@ -1184,13 +1250,18 @@ impl NiriClient {
 
                         live.reset();
                         let _ = state_tx.send(live);
+                        drop(reader);
                     }
                     Err(err) => {
                         tracing::debug!(?err, "waiting for NIRI_SOCKET EventStream availability");
                     }
                 }
 
-                tokio::time::sleep(backoff).await;
+                tokio::select! {
+                    biased;
+                    _ = both_receivers_closed(&state_tx, &event_tx) => break,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
                 backoff = (backoff * 2).min(Duration::from_secs(8));
             }
         });
@@ -1452,7 +1523,36 @@ fn extract_first_kdl_string(s: &str) -> Option<String> {
             }
             return None;
         }
-        i += 1;
+        let step = s[i..].chars().next().map_or(1, char::len_utf8);
+        i += step;
+    }
+    None
+}
+
+fn skip_kdl_string_at(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) == Some(&b'#') && bytes.get(start + 1) == Some(&b'"') {
+        let mut i = start + 2;
+        while i + 1 < bytes.len() {
+            if bytes[i] == b'"' && bytes[i + 1] == b'#' {
+                return Some(i + 2);
+            }
+            i += 1;
+        }
+        return Some(bytes.len());
+    }
+    if bytes.get(start) == Some(&b'"') {
+        let mut i = start + 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                return Some(i + 1);
+            }
+            i += 1;
+        }
+        return Some(bytes.len());
     }
     None
 }
@@ -1465,30 +1565,8 @@ fn find_matching_brace(s: &str, open_idx: usize) -> Option<usize> {
     let mut depth = 0_usize;
     let mut i = open_idx;
     while i < bytes.len() {
-        if bytes[i] == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-            i += 2;
-            while i + 1 < bytes.len() {
-                if bytes[i] == b'"' && bytes[i + 1] == b'#' {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'"' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
+        if let Some(next_i) = skip_kdl_string_at(bytes, i) {
+            i = next_i;
             continue;
         }
         if bytes[i] == b'{' {
@@ -1499,13 +1577,18 @@ fn find_matching_brace(s: &str, open_idx: usize) -> Option<usize> {
                 return Some(i);
             }
         }
-        i += 1;
+        let step = s[i..].chars().next().map_or(1, char::len_utf8);
+        i += step;
     }
     None
 }
 
 fn line_number_at(s: &str, byte_offset: usize) -> usize {
-    s[..byte_offset.min(s.len())]
+    let mut end = byte_offset.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end]
         .bytes()
         .filter(|&b| b == b'\n')
         .count()
@@ -1522,20 +1605,8 @@ fn extract_binds_from_kdl(
     let mut idx = 0;
 
     while idx < bytes.len() {
-        // Skip strings
-        if bytes[idx] == b'"' {
-            idx += 1;
-            while idx < bytes.len() {
-                if bytes[idx] == b'\\' {
-                    idx += 2;
-                    continue;
-                }
-                if bytes[idx] == b'"' {
-                    idx += 1;
-                    break;
-                }
-                idx += 1;
-            }
+        if let Some(next_idx) = skip_kdl_string_at(bytes, idx) {
+            idx = next_idx;
             continue;
         }
 
@@ -1615,19 +1686,8 @@ fn parse_binds_block_inner(
         let mut scan = pos;
         let mut open_brace = None;
         while scan < bytes.len() {
-            if bytes[scan] == b'"' {
-                scan += 1;
-                while scan < bytes.len() {
-                    if bytes[scan] == b'\\' {
-                        scan += 2;
-                        continue;
-                    }
-                    if bytes[scan] == b'"' {
-                        scan += 1;
-                        break;
-                    }
-                    scan += 1;
-                }
+            if let Some(next_scan) = skip_kdl_string_at(bytes, scan) {
+                scan = next_scan;
                 continue;
             }
             if bytes[scan] == b'{' {
@@ -1755,66 +1815,164 @@ pub async fn validate_niri_config(config_path: impl AsRef<Path>) -> Result<(), N
     Err(NiriError::ValidationFailed(detail))
 }
 
-/// Atomically write `new_content` to `target_file` and verify the full `root_config`
-/// passes `niri validate -c`. Automatically rolls back `target_file` on validation failure!
+struct TempStageDir(PathBuf);
+
+impl Drop for TempStageDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_unique_stage_dir() -> std::io::Result<TempStageDir> {
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let base = env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let candidate = base.join(format!("selandia-niri-stage-{pid}-{nonce}-{seq}"));
+        match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => return Ok(TempStageDir(candidate)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "exhausted unique stage dir attempts",
+    ))
+}
+
+fn copy_kdl_tree_nosymlink(src_root: &Path, dst_root: &Path) -> std::io::Result<()> {
+    if !src_root.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(src_root)?.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let dst = dst_root.join(entry.file_name());
+        if ft.is_dir() {
+            fs::DirBuilder::new().mode(0o700).create(&dst)?;
+            copy_kdl_tree_nosymlink(&path, &dst)?;
+        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("kdl") {
+            fs::copy(&path, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+/// Stage `new_content` into a `0o700` temporary tree, validate the full `root_config` via
+/// `niri validate -c` BEFORE touching the live `target_file`, and only then commit atomically.
 pub async fn atomic_write_kdl_validated(
     root_config: impl AsRef<Path>,
     target_file: impl AsRef<Path>,
     new_content: &str,
 ) -> Result<(), NiriError> {
-    let root = root_config.as_ref();
-    let target = target_file.as_ref();
+    let root = root_config.as_ref().to_path_buf();
+    let target = target_file.as_ref().to_path_buf();
+    let target_for_stage = target.clone();
+    let content_bytes = new_content.as_bytes().to_vec();
 
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let (stage_guard, check_target) = tokio::task::spawn_blocking(move || -> Result<(TempStageDir, PathBuf), NiriError> {
+        let stage = create_unique_stage_dir()?;
+        let staged_root_dir = stage.0.clone();
 
-    let previous = if target.exists() {
-        Some(fs::read(target)?)
-    } else {
-        None
-    };
+        let (staged_target, check_target) = if root.is_file()
+            && let Some(root_dir) = root.parent()
+            && let Ok(rel_target) = target_for_stage.strip_prefix(root_dir)
+        {
+            copy_kdl_tree_nosymlink(root_dir, &staged_root_dir)?;
+            let st = staged_root_dir.join(rel_target);
+            let root_name = root.file_name().unwrap_or_else(|| std::ffi::OsStr::new("config.kdl"));
+            (st, staged_root_dir.join(root_name))
+        } else {
+            let fname = target_for_stage
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new("staged.kdl"));
+            let st = staged_root_dir.join(fname);
+            (st.clone(), st)
+        };
 
-    atomic_write_bytes(target, new_content.as_bytes())?;
-
-    let check_target = if root.exists() { root } else { target };
-    if let Err(err) = validate_niri_config(check_target).await {
-        // Roll back immediately so invalid KDL never persists!
-        match previous {
-            Some(old_bytes) => {
-                let _ = atomic_write_bytes(target, &old_bytes);
-            }
-            None => {
-                let _ = fs::remove_file(target);
-            }
+        if let Some(p) = staged_target.parent() {
+            fs::create_dir_all(p)?;
         }
-        return Err(err);
-    }
+        fs::write(&staged_target, &content_bytes)?;
+        Ok((stage, check_target))
+    })
+    .await
+    .map_err(|e| NiriError::Io(std::io::Error::other(e.to_string())))??;
+
+    let validation_res = validate_niri_config(&check_target).await;
+    drop(stage_guard);
+    validation_res?;
+
+    let final_bytes = new_content.as_bytes().to_vec();
+    tokio::task::spawn_blocking(move || -> Result<(), NiriError> {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        atomic_write_bytes(&target, &final_bytes)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| NiriError::Io(std::io::Error::other(e.to_string())))??;
 
     Ok(())
 }
 
 fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp = parent.join(format!(
-        ".{}.selandia-tmp-{}-{}",
-        target
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("config.kdl"),
-        std::process::id(),
-        nonce
-    ));
-    fs::write(&tmp, bytes)?;
-    if let Err(err) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = parent.join(format!(
+            ".{}.selandia-tmp-{}-{}-{}",
+            target
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("config.kdl"),
+            pid,
+            nonce,
+            seq
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&tmp)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                if let Err(err) = fs::rename(&tmp, target) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
     }
-    Ok(())
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to create unique atomic temp file",
+    ))
 }
 
 /// Transactional Niri KDL configuration snapshot manager (`recovery-snapshots/`).
@@ -1908,28 +2066,51 @@ impl NiriSnapshotManager {
 
     /// Validate a snapshot with `niri validate -c` and atomically restore its `.kdl` files.
     pub async fn restore_snapshot(&self, snapshot_id: &str) -> Result<usize, NiriError> {
-        let snap_dir = self.snapshots_root.join(snapshot_id);
-        let files_dir = snap_dir.join("files");
-        if !files_dir.is_dir() {
+        let is_single_normal = {
+            let mut comps = Path::new(snapshot_id).components();
+            matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+        };
+        if snapshot_id.is_empty()
+            || snapshot_id.contains(['/', '\\', '\0'])
+            || !is_single_normal
+        {
             return Err(NiriError::SnapshotNotFound(snapshot_id.to_string()));
         }
 
-        let snap_root_cfg = files_dir.join("config.kdl");
-        if snap_root_cfg.is_file() {
-            validate_niri_config(&snap_root_cfg).await?;
+        let snap_dir = self.snapshots_root.join(snapshot_id);
+        let files_dir = snap_dir.join("files");
+        let files_dir_check = files_dir.clone();
+        let snap_root_cfg = tokio::task::spawn_blocking(move || {
+            if !files_dir_check.is_dir() {
+                return None;
+            }
+            let cfg = files_dir_check.join("config.kdl");
+            Some(cfg.is_file().then_some(cfg))
+        })
+        .await
+        .map_err(|e| NiriError::Io(std::io::Error::other(e.to_string())))?
+        .ok_or_else(|| NiriError::SnapshotNotFound(snapshot_id.to_string()))?;
+
+        if let Some(root_cfg) = snap_root_cfg {
+            validate_niri_config(&root_cfg).await?;
         }
 
-        let mut rel_files = Vec::new();
-        collect_kdl_files(&files_dir, &files_dir, &mut rel_files)?;
-        for rel in &rel_files {
-            let bytes = fs::read(files_dir.join(rel))?;
-            let dst = self.niri_dir.join(rel);
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
+        let niri_dir = self.niri_dir.clone();
+        tokio::task::spawn_blocking(move || -> Result<usize, NiriError> {
+            let mut rel_files = Vec::new();
+            collect_kdl_files(&files_dir, &files_dir, &mut rel_files)?;
+            for rel in &rel_files {
+                let bytes = fs::read(files_dir.join(rel))?;
+                let dst = niri_dir.join(rel);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                atomic_write_bytes(&dst, &bytes)?;
             }
-            atomic_write_bytes(&dst, &bytes)?;
-        }
-        Ok(rel_files.len())
+            Ok(rel_files.len())
+        })
+        .await
+        .map_err(|e| NiriError::Io(std::io::Error::other(e.to_string())))?
     }
 }
 
@@ -2096,5 +2277,315 @@ mod tests {
             state.apply_event(&ev);
         }
         assert!(!state.workspaces.is_empty());
+    }
+
+    #[tokio::test]
+    async fn atomic_kdl_staged_validation_never_touches_live_file_and_snapshot_blocks_traversal() {
+        let tmp_dir = env::temp_dir().join(format!(
+            "selandia-kdl-stage-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let niri_dir = tmp_dir.join("niri");
+        let snaps_dir = tmp_dir.join("snaps");
+        fs::create_dir_all(&niri_dir).unwrap();
+        let target = niri_dir.join("config.kdl");
+        fs::write(&target, "layout { gaps 12; }\n").unwrap();
+
+        // Validation failure must leave live file untouched (same mtime/content)
+        let broken = "layout { unknown-niri-directive 123\n";
+        let res = atomic_write_kdl_validated(&target, &target, broken).await;
+        assert!(res.is_err(), "broken KDL must fail staged validation");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "layout { gaps 12; }\n");
+
+        // Snapshot path traversal must be rejected
+        fs::create_dir_all(tmp_dir.join("outside/files")).unwrap();
+        fs::write(tmp_dir.join("outside/files/pwn.kdl"), "layout { }\n").unwrap();
+        let mgr = NiriSnapshotManager::new(&niri_dir, &snaps_dir);
+        assert!(matches!(
+            mgr.restore_snapshot("../outside").await,
+            Err(NiriError::SnapshotNotFound(_))
+        ));
+        assert!(matches!(
+            mgr.restore_snapshot("foo/bar").await,
+            Err(NiriError::SnapshotNotFound(_))
+        ));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn subscribe_events_reconnects_wipes_partial_buffers_and_stops_on_receiver_drop() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let tmp_dir = env::temp_dir().join(format!(
+            "selandia-niri-es-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let sock_path = tmp_dir.join("niri.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = tokio::spawn(async move {
+            // Connection 1: send Handled + 1 workspace + truncated trailing fragment (no `\n`), then EOF
+            let (s1, _) = listener.accept().await.unwrap();
+            let (r1, mut w1) = s1.into_split();
+            let mut l1 = BufReader::new(r1).lines();
+            let _ = l1.next_line().await;
+            w1.write_all(b"{\"Ok\":\"Handled\"}\n").await.unwrap();
+            w1.write_all(
+                b"{\"WorkspacesChanged\":{\"workspaces\":[{\"id\":1,\"idx\":1,\"name\":\"main\",\"output\":\"DP-6\",\"is_urgent\":false,\"is_active\":true,\"is_focused\":true,\"active_window_id\":null}]}}\n",
+            )
+            .await
+            .unwrap();
+            // Truncated line without trailing newline must be dropped cleanly
+            w1.write_all(b"{\"WorkspacesChanged\":{\"truncated\"").await.unwrap();
+            w1.shutdown().await.unwrap();
+
+            // Connection 2: fresh stream after reconnect with updated workspace ID 99
+            let (s2, _) = listener.accept().await.unwrap();
+            let (r2, mut w2) = s2.into_split();
+            let mut l2 = BufReader::new(r2).lines();
+            let _ = l2.next_line().await;
+            w2.write_all(b"{\"Ok\":\"Handled\"}\n").await.unwrap();
+            w2.write_all(
+                b"{\"WorkspacesChanged\":{\"workspaces\":[{\"id\":99,\"idx\":2,\"name\":\"reconnected\",\"output\":\"DP-6\",\"is_urgent\":false,\"is_active\":true,\"is_focused\":true,\"active_window_id\":null}]}}\n",
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let client = NiriClient::new(&sock_path);
+        let (mut state_rx, mut event_rx, handle) = client.subscribe_events();
+
+        // Wait for connection #2 state (id == 99)
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if state_rx.borrow().workspaces.iter().any(|w| w.id == 99) {
+                break;
+            }
+            tokio::time::timeout_at(deadline, state_rx.changed())
+                .await
+                .expect("timed out waiting for EventStream reconnect")
+                .expect("state channel stayed open");
+        }
+        assert!(event_rx.recv().await.is_some());
+
+        // Dropping both receivers shuts down the background task immediately (<250ms)
+        drop(state_rx);
+        drop(event_rx);
+        tokio::time::timeout(Duration::from_millis(250), handle)
+            .await
+            .expect("subscribe_events task did not exit after receiver drop")
+            .expect("subscribe_events task panicked");
+
+        server.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn fuzz_niri_keybinds_and_events_never_panics_over_650_inputs() {
+        let mut seed: u64 = 0xA24B_AEAD_4809_F001;
+        let kdl_tokens = [
+            "binds {",
+            "recent-windows {",
+            "include \"missing.kdl\"",
+            "include optional=true \"sub/\u{3042}.kdl\"",
+            "Mod+Return hotkey-overlay-title=\"\u{65e5}\u{672c}\" { spawn \"kitty\"; }",
+            "Mod+Q repeat=false cooldown-ms=9999999999 { close-window; }",
+            "// comment\n",
+            "/* /* nested */",
+            "#\"raw \"# ",
+            "\"",
+            "\\",
+            "{",
+            "}",
+            "\n",
+            ";",
+            " ",
+            "\u{1F431}",
+            "\0",
+        ];
+        let json_tokens = [
+            "{",
+            "}",
+            "[",
+            "]",
+            "\"",
+            ":",
+            ",",
+            "\"WorkspacesChanged\"",
+            "\"WindowsChanged\"",
+            "\"WindowFocusChanged\"",
+            "\"workspaces\"",
+            "\"id\"",
+            "-1",
+            "18446744073709551615",
+            "null",
+            "true",
+            "\\",
+            "\u{1F600}",
+            "\0",
+        ];
+
+        for i in 0..650 {
+            let mut kdl = String::new();
+            let mut json = String::new();
+            for _ in 0..((i % 24) + 1) {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                kdl.push_str(kdl_tokens[(seed >> 32) as usize % kdl_tokens.len()]);
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                json.push_str(json_tokens[(seed >> 32) as usize % json_tokens.len()]);
+            }
+            let stripped = strip_kdl_comments(&kdl);
+            let mut out = Vec::new();
+            extract_binds_from_kdl(&stripped, Path::new("fuzz.kdl"), "fuzz", &mut out);
+            let _ = parse_niri_event(&json);
+        }
+    }
+
+    #[tokio::test]
+    async fn niri_client_rejects_oversized_or_eof_socket_and_handles_future_json() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        // 1. Future Niri 26.x unknown fields + null logical output + unknown EventStream variant
+        let future_outputs: HashMap<String, NiriOutput> = serde_json::from_str(
+            r#"{
+                "DP-6": {
+                    "name": "DP-6",
+                    "make": "ROG",
+                    "model": "PG27UCDM",
+                    "modes": [{"width": 3840, "height": 2160, "refresh_rate": 160000, "is_preferred": true, "future_flag": 42}],
+                    "current_mode": 0,
+                    "logical": {"x": 0, "y": 0, "width": 3072, "height": 1728, "scale": 1.25, "transform": "Normal", "extra_obj": {}},
+                    "new_compositor_field": "ok"
+                },
+                "HDMI-A-1": {
+                    "name": "HDMI-A-1",
+                    "logical": null
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(future_outputs["DP-6"].modes[0].refresh_hz(), 160.0);
+        assert!(future_outputs["HDMI-A-1"].logical.is_none());
+        assert!(matches!(
+            parse_niri_event(r#"{"FutureNiri27Event":{"foo":123}}"#).unwrap(),
+            NiriEvent::Unknown(_)
+        ));
+
+        // 2. NiriClient rejects immediate EOF and oversized > 8 MiB responses cleanly
+        let unique = env::temp_dir().join(format!("selandia-niri-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&unique);
+        fs::create_dir_all(&unique).unwrap();
+        let sock_path = unique.join("niri.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let srv = tokio::spawn(async move {
+            // Connection 1: immediate EOF
+            if let Ok((s1, _)) = listener.accept().await {
+                let (r1, mut w1) = s1.into_split();
+                let _ = BufReader::new(r1).lines().next_line().await;
+                let _ = w1.shutdown().await;
+            }
+            // Connection 2: > 8 MiB response without newline
+            if let Ok((s2, _)) = listener.accept().await {
+                let (r2, mut w2) = s2.into_split();
+                let _ = BufReader::new(r2).lines().next_line().await;
+                let huge = vec![b'x'; 8 * 1024 * 1024 + 128];
+                let _ = w2.write_all(&huge).await;
+                let _ = w2.shutdown().await;
+            }
+        });
+
+        let client = NiriClient::new(&sock_path);
+        assert!(matches!(
+            client.version().await,
+            Err(NiriError::UnexpectedResponse(_))
+        ));
+        assert!(matches!(
+            client.version().await,
+            Err(NiriError::UnexpectedResponse(_))
+        ));
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&unique);
+    }
+
+    #[test]
+    fn utf8_kdl_line_numbers_and_malformed_niri_events_never_panic() {
+        let s = "第一行\n第二行 \"猫猫\"";
+        for offset in 0..=s.len() + 4 {
+            assert!(line_number_at(s, offset) >= 1);
+        }
+        assert_eq!(extract_first_kdl_string("中文 \"路径.kdl\"").as_deref(), Some("路径.kdl"));
+        assert_eq!(extract_first_kdl_string("未闭合 \"abc").as_deref(), None);
+        assert!(matches!(parse_niri_event("{}").unwrap(), NiriEvent::Unknown(_)));
+        assert!(matches!(parse_niri_event("null").unwrap(), NiriEvent::Unknown(_)));
+    }
+
+    #[test]
+    fn live_niri_26_04_outputs_workspaces_and_windows_json_deserialize_losslessly() {
+        let outputs_json = r#"{
+            "DP-6": {
+                "name": "DP-6",
+                "make": "Hubei Century Joint Innovation Technology Co.Ltd",
+                "model": "P275MV PLUS",
+                "serial": "0000000000000",
+                "physical_size": [600, 340],
+                "modes": [
+                    {"width": 3840, "height": 2160, "refresh_rate": 60000, "is_preferred": true},
+                    {"width": 3840, "height": 2160, "refresh_rate": 160000, "is_preferred": false}
+                ],
+                "current_mode": 1,
+                "is_custom_mode": false,
+                "vrr_supported": true,
+                "vrr_enabled": true,
+                "logical": {"x": 0, "y": 0, "width": 3072, "height": 1728, "scale": 1.25, "transform": "Normal"}
+            }
+        }"#;
+        let outputs: HashMap<String, NiriOutput> = serde_json::from_str(outputs_json).unwrap();
+        let dp6 = &outputs["DP-6"];
+        assert_eq!(dp6.current_mode, Some(1));
+        assert!(dp6.vrr_supported && dp6.vrr_enabled);
+        assert_eq!(dp6.modes[1].refresh_hz(), 160.0);
+        let logical = dp6.logical.as_ref().unwrap();
+        assert_eq!((logical.width, logical.height), (3072, 1728));
+        assert_eq!(logical.scale, 1.25);
+        assert_eq!(logical.transform, "Normal");
+
+        let ws_json = r#"[
+            {"id":1,"idx":1,"name":null,"output":"DP-6","is_urgent":false,"is_active":true,"is_focused":true,"active_window_id":65},
+            {"id":2,"idx":2,"name":null,"output":"DP-6","is_urgent":false,"is_active":false,"is_focused":false,"active_window_id":null}
+        ]"#;
+        let workspaces: Vec<NiriWorkspace> = serde_json::from_str(ws_json).unwrap();
+        assert_eq!(workspaces.len(), 2);
+        assert_eq!(workspaces[0].active_window_id, Some(65));
+
+        let win_json = r#"[
+            {"id":19,"title":"Selandia's Niri","app_id":"antigravity","pid":61578,"workspace_id":1,"is_focused":false,"is_floating":false,"is_urgent":false,"layout":{"pos_in_scrolling_layout":[1,1],"tile_size":[1512.0,1640.8],"window_size":[1512,1641],"tile_pos_in_workspace_view":null,"window_offset_in_tile":[0.0,0.0]},"focus_timestamp":{"secs":62965,"nanos":190882848}},
+            {"id":65,"title":"Chrome","app_id":"google-chrome","pid":50614,"workspace_id":1,"is_focused":true,"is_floating":false,"is_urgent":false,"layout":{"pos_in_scrolling_layout":[2,1],"tile_size":[3072.0,1728.0],"window_size":[3072,1728],"tile_pos_in_workspace_view":null,"window_offset_in_tile":[0.0,0.0]},"focus_timestamp":{"secs":66674,"nanos":649053951}},
+            {"id":6,"title":"Waydroid","app_id":"Waydroid","pid":53266,"workspace_id":1,"is_focused":false,"is_floating":false,"is_urgent":false,"layout":{"pos_in_scrolling_layout":[3,1],"tile_size":[1024.0,576.0],"window_size":[1024,576],"tile_pos_in_workspace_view":null,"window_offset_in_tile":[0.0,0.0]},"focus_timestamp":{"secs":59274,"nanos":975151446}}
+        ]"#;
+        let windows: Vec<NiriWindow> = serde_json::from_str(win_json).unwrap();
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[1].focus_timestamp.unwrap().secs, 66674);
+
+        let mut live = NiriLiveState::default();
+        live.apply_event(&NiriEvent::WorkspacesChanged { workspaces });
+        live.apply_event(&NiriEvent::WindowsChanged { windows });
+        let pips = live.workspace_column_pips(1);
+        assert_eq!(pips.total_columns, 3);
+        assert_eq!(pips.focused_column, Some(2));
     }
 }

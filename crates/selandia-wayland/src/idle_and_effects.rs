@@ -12,7 +12,10 @@ use std::time::Duration;
 
 use thiserror::Error;
 use tokio::sync::mpsc;
-use wayland_client::protocol::{wl_compositor, wl_output, wl_region, wl_registry, wl_seat, wl_surface};
+use wayland_client::protocol::{
+    wl_buffer, wl_compositor, wl_output, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_surface,
+};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 
 use crate::clipboard::create_nonblocking_pipe;
@@ -149,6 +152,7 @@ pub enum IdleEvent {
 struct IdleWaylandState {
     seat: Option<wl_seat::WlSeat>,
     compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
     idle_notifier: Option<ExtIdleNotifierV1>,
     inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
     active_notifications: Vec<ExtIdleNotificationV1>,
@@ -160,6 +164,7 @@ impl IdleWaylandState {
         Self {
             seat: None,
             compositor: None,
+            shm: None,
             idle_notifier: None,
             inhibit_manager: None,
             active_notifications: Vec::new(),
@@ -200,6 +205,14 @@ impl Dispatch<wl_registry::WlRegistry, ()> for IdleWaylandState {
                         (),
                     ));
                 }
+                "wl_shm" if state.shm.is_none() => {
+                    state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(
+                        name,
+                        version.min(1),
+                        qh,
+                        (),
+                    ));
+                }
                 "ext_idle_notifier_v1" if state.idle_notifier.is_none() => {
                     state.idle_notifier = Some(registry.bind::<ExtIdleNotifierV1, _, _>(
                         name,
@@ -224,6 +237,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for IdleWaylandState {
 
 delegate_noop!(IdleWaylandState: ignore wl_seat::WlSeat);
 delegate_noop!(IdleWaylandState: wl_compositor::WlCompositor);
+delegate_noop!(IdleWaylandState: ignore wl_shm::WlShm);
+delegate_noop!(IdleWaylandState: wl_shm_pool::WlShmPool);
+delegate_noop!(IdleWaylandState: ignore wl_buffer::WlBuffer);
 delegate_noop!(IdleWaylandState: ignore wl_surface::WlSurface);
 delegate_noop!(IdleWaylandState: ExtIdleNotifierV1);
 delegate_noop!(IdleWaylandState: ZwpIdleInhibitManagerV1);
@@ -286,6 +302,8 @@ pub struct IdleWatcher {
     state: IdleWaylandState,
     notifier_version: u32,
     inhibitor_surface: Option<wl_surface::WlSurface>,
+    inhibitor_shm_pool: Option<wl_shm_pool::WlShmPool>,
+    inhibitor_buffer: Option<wl_buffer::WlBuffer>,
     inhibitor: Option<SurfaceIdleInhibitor>,
 }
 
@@ -324,6 +342,8 @@ impl IdleWatcher {
             state,
             notifier_version,
             inhibitor_surface: None,
+            inhibitor_shm_pool: None,
+            inhibitor_buffer: None,
             inhibitor: None,
         };
         watcher.set_timeouts(configs)?;
@@ -394,6 +414,12 @@ impl IdleWatcher {
     ) -> Result<bool, EffectsError> {
         if !active {
             self.inhibitor = None;
+            if let Some(buf) = self.inhibitor_buffer.take() {
+                buf.destroy();
+            }
+            if let Some(pool) = self.inhibitor_shm_pool.take() {
+                pool.destroy();
+            }
             if let Some(surf) = self.inhibitor_surface.take() {
                 surf.destroy();
             }
@@ -420,6 +446,16 @@ impl IdleWatcher {
                 .as_ref()
                 .ok_or(EffectsError::MissingGlobal("wl_compositor"))?;
             let surf = comp.create_surface(&self.qh, ());
+            if let Some(shm) = self.state.shm.as_ref()
+                && let Ok(memfd) = create_memfd_with_bytes(c"selandia-idle-1x1", &[0, 0, 0, 0])
+            {
+                let pool = shm.create_pool(memfd.as_fd(), 4, &self.qh, ());
+                let buf = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &self.qh, ());
+                surf.attach(Some(&buf), 0, 0);
+                surf.damage_buffer(0, 0, 1, 1);
+                self.inhibitor_buffer = Some(buf);
+                self.inhibitor_shm_pool = Some(pool);
+            }
             surf.commit();
             self.inhibitor_surface = Some(surf.clone());
             surf
@@ -465,6 +501,12 @@ impl IdleWatcher {
 impl Drop for IdleWatcher {
     fn drop(&mut self) {
         self.inhibitor = None;
+        if let Some(buf) = self.inhibitor_buffer.take() {
+            buf.destroy();
+        }
+        if let Some(pool) = self.inhibitor_shm_pool.take() {
+            pool.destroy();
+        }
         if let Some(surf) = self.inhibitor_surface.take() {
             surf.destroy();
         }
@@ -524,8 +566,24 @@ impl IdleWatcherHandle {
                         }
                     }
 
+                    // Drain buffered Wayland events before `prepare_read()`, and only `poll()` when `Some(guard)`.
+                    if watcher
+                        .event_queue
+                        .dispatch_pending(&mut watcher.state)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    for ev in std::mem::take(&mut watcher.state.events) {
+                        if evt_tx.send(ev).is_err() {
+                            return;
+                        }
+                    }
+
                     let _ = watcher.conn.flush();
-                    let guard = watcher.event_queue.prepare_read();
+                    let Some(read_guard) = watcher.event_queue.prepare_read() else {
+                        continue;
+                    };
                     let mut pfds = [
                         libc::pollfd {
                             fd: watcher.as_fd().as_raw_fd(),
@@ -561,9 +619,7 @@ impl IdleWatcherHandle {
                         }
                     }
 
-                    if let Some(read_guard) = guard
-                        && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
-                    {
+                    if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
                         match read_guard.read() {
                             Ok(_) => {}
                             Err(wayland_client::backend::WaylandError::Io(err))
@@ -734,7 +790,11 @@ pub fn compute_kelvin_gamma_ramps(
     brightness: f64,
 ) -> GammaRampTable {
     let n = gamma_size.max(2);
-    let lum = brightness.clamp(0.10, 1.0);
+    let lum = if brightness.is_finite() {
+        brightness.clamp(0.10, 1.0)
+    } else {
+        1.0
+    };
     let (r_mult, g_mult, b_mult) = kelvin_to_srgb_multipliers(kelvin);
 
     // Apply multipliers in linear-light space and convert back through sRGB transfer curve so
@@ -948,7 +1008,9 @@ impl NightLightController {
 
         let mut need_size_roundtrip = false;
         for (&name, slot) in &mut self.state.outputs {
-            if slot.control.is_none() && !slot.failed {
+            if slot.control.is_none() {
+                // Clear any previous transient failure so an explicit `apply_kelvin` can recover.
+                slot.failed = false;
                 let ctrl = mgr.get_gamma_control(&slot.output, &self.qh, name);
                 slot.control = Some(ctrl);
                 need_size_roundtrip = true;
@@ -1226,5 +1288,17 @@ mod tests {
             // On Niri 26.04 (#6), ext_background_effect_manager_v1 advertises blur capability.
             assert!(supported);
         }
+    }
+
+    #[test]
+    fn kelvin_gamma_ramps_sanitize_non_finite_brightness() {
+        let baseline = compute_kelvin_gamma_ramps(4200, 256, 1.0);
+        let nan_ramps = compute_kelvin_gamma_ramps(4200, 256, f64::NAN);
+        let inf_ramps = compute_kelvin_gamma_ramps(4200, 256, f64::INFINITY);
+        assert_eq!(nan_ramps.red, baseline.red);
+        assert_eq!(nan_ramps.green, baseline.green);
+        assert_eq!(nan_ramps.blue, baseline.blue);
+        assert_eq!(inf_ramps.red, baseline.red);
+        assert_ne!(nan_ramps.red[255], 0);
     }
 }

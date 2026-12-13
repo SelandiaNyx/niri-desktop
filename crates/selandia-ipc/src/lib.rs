@@ -15,7 +15,10 @@ pub use protocol::{
     RpcRequestEnvelope, RpcResponseEnvelope, ShellStateSnapshot, ShellSurface, StudioTab,
     SurfaceAction, UiLocale, default_socket_path,
 };
-pub use transport::{IpcClient, IpcEventStream, bind_unix_listener, spawn_ipc_server};
+pub use transport::{
+    IpcClient, IpcEventStream, IpcServerHandle, bind_unix_listener, spawn_ipc_server,
+    spawn_ipc_server_with_shutdown,
+};
 
 #[cfg(test)]
 mod tests {
@@ -472,6 +475,424 @@ mod tests {
         assert!(matches!(ev, DaemonEvent::PerfModeChanged { .. }));
 
         server_handle.abort();
+        let _ = std::fs::remove_dir_all(&unique_dir);
+    }
+
+    #[tokio::test]
+    async fn bind_unix_listener_preserves_socket_on_non_refused_errors_and_cleans_stale() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let unique_dir = std::env::temp_dir().join(format!(
+            "selandia-ipc-bind-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sock_dir = unique_dir.join("sockdir");
+        let sock_path = sock_dir.join("test.sock");
+
+        // 1. Live listener protects socket with AddrInUse
+        let live_listener = bind_unix_listener(&sock_path).await.expect("initial bind");
+        assert_eq!(
+            std::fs::metadata(&sock_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let second_err = bind_unix_listener(&sock_path)
+            .await
+            .expect_err("live socket must return AddrInUse");
+        assert!(matches!(
+            second_err,
+            IpcError::Io(ref e) if e.kind() == std::io::ErrorKind::AddrInUse
+        ));
+
+        // 2. Non-refused error (EACCES via 0o000 mode when non-root) must NOT unlink socket!
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let perm_res = bind_unix_listener(&sock_path).await;
+        if let Err(IpcError::Io(e)) = perm_res {
+            assert!(
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AddrInUse
+                ),
+                "unexpected bind error: {e}"
+            );
+            assert!(
+                std::fs::symlink_metadata(&sock_path).is_ok(),
+                "socket file must not be unlinked on non-ConnectionRefused errors"
+            );
+        }
+
+        // 3. Genuinely stale socket (ConnectionRefused after listener dropped) IS cleaned and rebound
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        drop(live_listener);
+        let rebound = bind_unix_listener(&sock_path)
+            .await
+            .expect("stale socket with ConnectionRefused must rebind cleanly");
+        drop(rebound);
+        let _ = std::fs::remove_dir_all(&unique_dir);
+    }
+
+    #[tokio::test]
+    async fn read_frame_handles_partial_chunks_and_capped_large_header_eof() {
+        use tokio::io::AsyncWriteExt;
+
+        // 1. Valid frame written in 1-byte / partial chunks decodes cleanly
+        let frame = encode_frame_to_vec(WireCodec::Json, &DaemonRequest::Ping).unwrap();
+        let (mut w, mut r) = tokio::io::duplex(256);
+        let split_at = frame.len() / 2;
+        tokio::spawn(async move {
+            w.write_all(&frame[..split_at]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            w.write_all(&frame[split_at..]).await.unwrap();
+        });
+        let (decoded, codec) = read_frame::<_, DaemonRequest>(&mut r)
+            .await
+            .unwrap()
+            .expect("frame present");
+        assert_eq!(codec, WireCodec::Json);
+        assert_eq!(decoded, DaemonRequest::Ping);
+
+        // 2. Claimed 8 MiB header followed by immediate EOF returns UnexpectedEof without OOM
+        let mut fake_hdr = [0_u8; FRAME_HEADER_LEN];
+        fake_hdr[..2].copy_from_slice(&FRAME_MAGIC);
+        fake_hdr[2] = PROTOCOL_VERSION;
+        fake_hdr[3] = WireCodec::Bincode as u8;
+        fake_hdr[4..8].copy_from_slice(&(MAX_FRAME_BYTES as u32).to_le_bytes());
+
+        let (mut w2, mut r2) = tokio::io::duplex(64);
+        tokio::spawn(async move {
+            w2.write_all(&fake_hdr).await.unwrap();
+            w2.write_all(b"partial").await.unwrap();
+            let _ = w2.shutdown().await;
+        });
+        let err = read_frame::<_, DaemonRequest>(&mut r2).await.unwrap_err();
+        assert!(matches!(err, IpcError::UnexpectedEof));
+    }
+
+    #[tokio::test]
+    async fn server_recovers_from_lagged_event_stream_and_replies_to_malformed_frames() {
+        use tokio::io::AsyncWriteExt;
+
+        let unique_dir = std::env::temp_dir().join(format!(
+            "selandia-ipc-fault-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&unique_dir).unwrap();
+        let sock_path = unique_dir.join("daemon.sock");
+
+        // Intentionally tiny broadcast capacity (4) to force `RecvError::Lagged`
+        let (event_tx, _) = tokio::sync::broadcast::channel::<DaemonEvent>(4);
+        let listener = bind_unix_listener(&sock_path).await.unwrap();
+        let server_handle = spawn_ipc_server(listener, event_tx.clone(), |req| async move {
+            match req {
+                DaemonRequest::Ping => DaemonResponse::Pong {
+                    pid: 1,
+                    protocol_version: PROTOCOL_VERSION,
+                    timestamp_ns: 1,
+                },
+                _ => DaemonResponse::Ack {
+                    message: "ok".into(),
+                },
+            }
+        });
+
+        // 1. Subscribe, flood >4 events so subscriber lags, verify subscriber recovers cleanly
+        let mut subscriber = IpcClient::connect_with_codec(&sock_path, WireCodec::Bincode)
+            .await
+            .unwrap()
+            .subscribe_events()
+            .await
+            .unwrap();
+
+        for i in 0..16i64 {
+            let _ = event_tx.send(DaemonEvent::ClipboardUpdated {
+                entry_id: i,
+                mime_type: "text/plain".into(),
+                preview: format!("item-{i}"),
+            });
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let _ = event_tx.send(DaemonEvent::ClipboardUpdated {
+            entry_id: 99,
+            mime_type: "text/plain".into(),
+            preview: "latest".into(),
+        });
+
+        let mut saw_99 = false;
+        for _ in 0..8 {
+            let ev = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                subscriber.next_event(),
+            )
+            .await
+            .expect("lagged subscriber did not hang")
+            .expect("event decode ok")
+            .expect("lagged subscriber did not disconnect");
+            if matches!(ev, DaemonEvent::ClipboardUpdated { entry_id: 99, .. }) {
+                saw_99 = true;
+                break;
+            }
+        }
+        assert!(saw_99, "subscriber must survive RecvError::Lagged and receive latest event");
+        drop(subscriber);
+
+        // 2. Malformed magic bytes + oversized frame header receive `DaemonResponse::Error`
+        let mut bad_stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        bad_stream.write_all(b"BADMAGIC").await.unwrap();
+        let (resp1, _) = read_frame::<_, RpcResponseEnvelope>(&mut bad_stream)
+            .await
+            .unwrap()
+            .expect("malformed frame must receive Error envelope");
+        assert!(matches!(
+            resp1.response,
+            DaemonResponse::Error {
+                code: ErrorCode::InvalidArgument,
+                ..
+            }
+        ));
+
+        let mut oversized_stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        let mut oversized_hdr = [0_u8; FRAME_HEADER_LEN];
+        oversized_hdr[..2].copy_from_slice(&FRAME_MAGIC);
+        oversized_hdr[2] = PROTOCOL_VERSION;
+        oversized_hdr[3] = WireCodec::Json as u8;
+        oversized_hdr[4..8].copy_from_slice(&((MAX_FRAME_BYTES as u32) + 1024).to_le_bytes());
+        oversized_stream.write_all(&oversized_hdr).await.unwrap();
+        let (resp2, _) = read_frame::<_, RpcResponseEnvelope>(&mut oversized_stream)
+            .await
+            .unwrap()
+            .expect("oversized frame must receive Error envelope");
+        assert!(matches!(
+            resp2.response,
+            DaemonResponse::Error {
+                code: ErrorCode::InvalidArgument,
+                ..
+            }
+        ));
+
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&unique_dir);
+    }
+
+    #[tokio::test]
+    async fn client_timeout_and_graceful_server_shutdown_preserve_replaced_socket() {
+        use std::time::Duration;
+
+        let unique_dir = std::env::temp_dir().join(format!(
+            "selandia-ipc-shutdown-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&unique_dir);
+        std::fs::create_dir_all(&unique_dir).unwrap();
+
+        // 1. Wedged server that accepts but never replies triggers TimedOut on `send_oneshot_with_timeout`
+        let wedged_sock = unique_dir.join("wedged.sock");
+        let wedged_listener = bind_unix_listener(&wedged_sock).await.unwrap();
+        let wedged_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = wedged_listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let err = IpcClient::send_oneshot_with_timeout(
+            &wedged_sock,
+            DaemonRequest::Ping,
+            Duration::from_millis(80),
+        )
+        .await
+        .expect_err("wedged IPC server must time out cleanly");
+        assert!(matches!(
+            err,
+            IpcError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut
+        ));
+        wedged_task.abort();
+
+        // 2. Managed `IpcServerHandle::shutdown` stops active subscribers and unlinks owned socket
+        let live_sock = unique_dir.join("live.sock");
+        let (event_tx, _) = broadcast::channel::<DaemonEvent>(8);
+        let live_listener = bind_unix_listener(&live_sock).await.unwrap();
+        let srv_handle =
+            spawn_ipc_server_with_shutdown(live_listener, Some(&live_sock), event_tx, |_| async {
+                DaemonResponse::Ack {
+                    message: "ok".into(),
+                }
+            });
+        let mut sub = IpcClient::connect(&live_sock)
+            .await
+            .unwrap()
+            .subscribe_events()
+            .await
+            .unwrap();
+        srv_handle.shutdown().await;
+        assert!(!live_sock.exists(), "owned socket must be removed on clean shutdown");
+        // Subscriber observes clean EOF without server panic
+        assert!(matches!(sub.next_event().await, Ok(None) | Err(_)));
+
+        // 3. Shutdown must NOT unlink a newer socket path whose `(dev, ino)` changed!
+        let replaced_sock = unique_dir.join("replaced.sock");
+        let (ev_tx2, _) = broadcast::channel::<DaemonEvent>(8);
+        let l1 = bind_unix_listener(&replaced_sock).await.unwrap();
+        let h1 = spawn_ipc_server_with_shutdown(l1, Some(&replaced_sock), ev_tx2, |_| async {
+            DaemonResponse::Ack {
+                message: "v1".into(),
+            }
+        });
+        std::fs::remove_file(&replaced_sock).unwrap();
+        let _l2 = tokio::net::UnixListener::bind(&replaced_sock).unwrap();
+        h1.shutdown().await;
+        assert!(
+            replaced_sock.exists(),
+            "shutdown must never unlink a newer daemon socket with different inode"
+        );
+
+        let _ = std::fs::remove_dir_all(&unique_dir);
+    }
+
+    #[test]
+    fn fuzz_decode_frame_from_slice_never_panics_over_1200_inputs() {
+        let mut seed: u64 = 0x369D_EA0F_31A5_3F85;
+
+        // Valid baseline frames for header mutation + truncation
+        let baseline_req = encode_frame_to_vec(
+            WireCodec::Json,
+            &RpcRequestEnvelope {
+                request_id: 1,
+                request: DaemonRequest::Ping,
+            },
+        )
+        .unwrap();
+        let baseline_bin = encode_frame_to_vec(
+            WireCodec::Bincode,
+            &DaemonEvent::ClipboardUpdated {
+                entry_id: 7,
+                mime_type: "text/plain".into(),
+                preview: "hello".into(),
+            },
+        )
+        .unwrap();
+
+        for cut in 0..=baseline_req.len() {
+            let _ = decode_frame_from_slice::<RpcRequestEnvelope>(&baseline_req[..cut]);
+        }
+        for cut in 0..=baseline_bin.len() {
+            let _ = decode_frame_from_slice::<DaemonEvent>(&baseline_bin[..cut]);
+        }
+
+        // 1,200 corrupted headers (invalid magic, versions, codecs, oversized lengths, truncated/garbled payloads)
+        for i in 0..1200 {
+            let mut buf = if i % 3 == 0 {
+                baseline_req.clone()
+            } else if i % 3 == 1 {
+                baseline_bin.clone()
+            } else {
+                vec![FRAME_MAGIC[0], FRAME_MAGIC[1], PROTOCOL_VERSION, WireCodec::Bincode as u8, 8, 0, 0, 0]
+            };
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let extra = ((seed >> 40) as usize) % 64;
+            for _ in 0..extra {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                buf.push((seed >> 56) as u8);
+            }
+            if !buf.is_empty() {
+                let flips = (i % 5) + 1;
+                for _ in 0..flips {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let pos = ((seed >> 32) as usize) % buf.len();
+                    buf[pos] ^= (seed >> 24) as u8;
+                }
+            }
+            let _ = decode_frame_from_slice::<RpcRequestEnvelope>(&buf);
+            let _ = decode_frame_from_slice::<DaemonEvent>(&buf);
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_stalled_ipc_clients_timeout_without_starving_healthy_pings() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::watch;
+
+        let unique_dir = std::env::temp_dir().join(format!(
+            "selandia-ipc-slow-dos-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&unique_dir);
+        std::fs::create_dir_all(&unique_dir).unwrap();
+        let sock_path = unique_dir.join("slow.sock");
+
+        let listener = bind_unix_listener(&sock_path).await.unwrap();
+        let (event_tx, _) = broadcast::channel::<DaemonEvent>(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // Cap at 4 concurrent clients with a short 80ms read timeout to verify slot reclamation
+        let srv = transport::spawn_ipc_server_loop_with_limits(
+            listener,
+            event_tx,
+            |req| async move {
+                match req {
+                    DaemonRequest::Ping => DaemonResponse::Pong {
+                        pid: 1,
+                        protocol_version: PROTOCOL_VERSION,
+                        timestamp_ns: 1,
+                    },
+                    _ => DaemonResponse::Ack {
+                        message: "ok".into(),
+                    },
+                }
+            },
+            shutdown_rx,
+            4,
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+        );
+
+        // 1. Open 3 half-frame stalled clients (never finish 8-byte header)
+        let mut stalled = Vec::new();
+        for _ in 0..3 {
+            let mut s = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+            s.write_all(&FRAME_MAGIC).await.unwrap();
+            stalled.push(s);
+        }
+
+        // 2. Healthy concurrent Ping must succeed immediately (<100ms) despite stalled peers
+        let ping_res = tokio::time::timeout(
+            Duration::from_millis(100),
+            IpcClient::send_oneshot(&sock_path, DaemonRequest::Ping),
+        )
+        .await
+        .expect("healthy Ping starved by stalled clients")
+        .unwrap();
+        assert!(matches!(ping_res, DaemonResponse::Pong { .. }));
+
+        // 3. Stalled clients are dropped once read_timeout (80ms) elapses, freeing all slots for fresh clients
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        for s in &mut stalled {
+            let mut tmp = [0_u8; 8];
+            let n = tokio::time::timeout(Duration::from_millis(100), s.read(&mut tmp))
+                .await
+                .expect("stalled socket should close on server timeout")
+                .unwrap_or(0);
+            assert_eq!(n, 0, "server must close stalled client connection on read timeout");
+        }
+        for _ in 0..4 {
+            let r = IpcClient::send_oneshot(&sock_path, DaemonRequest::Ping)
+                .await
+                .unwrap();
+            assert!(matches!(r, DaemonResponse::Pong { .. }));
+        }
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_millis(350), srv).await;
         let _ = std::fs::remove_dir_all(&unique_dir);
     }
 }

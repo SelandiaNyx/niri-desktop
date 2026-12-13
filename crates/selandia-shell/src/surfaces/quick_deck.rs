@@ -5,28 +5,37 @@
 //! across sliders & bento buttons, 100% single-language `ZhCn`/`EnUs` copy).
 
 use std::cell::Cell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, Layer};
 use selandia_design::tr;
 use selandia_ipc::{
-    DockEdge, MediaCommand, PerfMode, ShellSurface, StudioTab, SurfaceAction, UiLocale,
+    MediaCommand, PerfMode, ShellSurface, StudioTab, SurfaceAction, UiLocale,
 };
-use selandia_sys::MprisPlaybackStatus;
+use selandia_sys::{BluetoothDeviceInfo, MprisPlaybackStatus, NetworkStatus};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::state::{PowerActionKind, ShellModel, UiEvent};
+use crate::state::{PowerActionKind, QuickDeckSection, ShellModel, UiEvent};
 use crate::surfaces::{
-    FlyoutKind, anchor_flyout_for_kind, clear_box_children, init_layer_window,
-    install_reliable_focus_grab, trigger_reliable_focus_grab,
+    FlyoutKind, anchor_flyout_for_kind, animate_revealer_close, animate_revealer_open,
+    clear_box_children, init_layer_window, install_reliable_focus_grab,
+    trigger_reliable_focus_grab, wallpaper_icon_name,
 };
 
 pub struct QuickDeckSurface {
     pub window: gtk4::ApplicationWindow,
     revealer: gtk4::Revealer,
+    anim_gen: Rc<Cell<u64>>,
+    card: gtk4::Box,
+    sliders_card: gtk4::Box,
+    bento_grid: gtk4::Grid,
+    perf_strip: gtk4::Box,
     brand_label: gtk4::Label,
     uptime_label: gtk4::Label,
+    next_wp_btn: gtk4::Button,
     studio_btn: gtk4::Button,
     lock_btn: gtk4::Button,
     pwr_btn: gtk4::Button,
@@ -41,12 +50,14 @@ pub struct QuickDeckSurface {
     bright_value_label: gtk4::Label,
     night_light_btn: gtk4::Button,
     wifi_card: gtk4::Box,
+    wifi_toggle_btn: gtk4::Button,
     wifi_title: gtk4::Label,
     wifi_subtitle: gtk4::Label,
     wifi_expand_btn: gtk4::Button,
     wifi_revealer: gtk4::Revealer,
     wifi_list_box: gtk4::Box,
     bt_card: gtk4::Box,
+    bt_toggle_btn: gtk4::Button,
     bt_title: gtk4::Label,
     bt_subtitle: gtk4::Label,
     bt_expand_btn: gtk4::Button,
@@ -73,11 +84,17 @@ pub struct QuickDeckSurface {
     mpris_prev_btn: gtk4::Button,
     mpris_play_btn: gtk4::Button,
     mpris_next_btn: gtk4::Button,
-    telemetry_cpu_label: gtk4::Label,
-    telemetry_gpu_label: gtk4::Label,
-    telemetry_mem_label: gtk4::Label,
+    tele_cpu_key: gtk4::Label,
+    tele_cpu_val: gtk4::Label,
+    tele_gpu_key: gtk4::Label,
+    tele_gpu_val: gtk4::Label,
+    tele_mem_key: gtk4::Label,
+    tele_mem_val: gtk4::Label,
     suppress_slider_signals: Rc<Cell<bool>>,
     pending_focus: Rc<Cell<bool>>,
+    sink_sig: Cell<u64>,
+    wifi_sig: Cell<u64>,
+    bt_sig: Cell<u64>,
     ui_tx: UnboundedSender<UiEvent>,
 }
 
@@ -105,17 +122,23 @@ impl QuickDeckSurface {
         let pending_focus = Rc::new(Cell::new(false));
 
         let revealer = gtk4::Revealer::new();
-        revealer.set_transition_type(transition_for_edge(model.snapshot.rail_edge));
-        revealer.set_transition_duration(150);
+        // Crossfade keeps the Wayland surface dimensions constant during open/close instead of
+        // morphing width/height across intermediate Slide steps (which forces Mesa EGL `/dmabuf`
+        // backbuffer reallocations and ~36ms frame stalls).
+        revealer.set_transition_type(gtk4::RevealerTransitionType::Crossfade);
+        revealer.set_transition_duration(if model.theme.reduced_motion { 0 } else { 150 });
         revealer.set_reveal_child(true);
 
-        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        let gap = i32::from(model.theme.geometry.layout_gap_px).max(4);
+        let sub_gap = (gap / 2).max(4);
+
+        let card = gtk4::Box::new(gtk4::Orientation::Vertical, gap);
         card.add_css_class("nyx-quick-deck");
         card.set_size_request(384, -1);
-        card.set_margin_top(16);
-        card.set_margin_bottom(16);
-        card.set_margin_start(16);
-        card.set_margin_end(16);
+        card.set_margin_top(0);
+        card.set_margin_bottom(0);
+        card.set_margin_start(0);
+        card.set_margin_end(0);
 
         let suppress_slider_signals = Rc::new(Cell::new(false));
 
@@ -139,6 +162,16 @@ impl QuickDeckSurface {
         title_col.append(&brand_label);
         title_col.append(&uptime_label);
         header_row.append(&title_col);
+
+        let next_wp_btn = gtk4::Button::from_icon_name(wallpaper_icon_name());
+        next_wp_btn.add_css_class("nyx-action-btn");
+        next_wp_btn.set_cursor_from_name(Some("pointer"));
+        {
+            let tx = ui_tx.clone();
+            next_wp_btn.connect_clicked(move |_| {
+                let _ = tx.send(UiEvent::CycleWallpaper);
+            });
+        }
 
         let studio_btn = gtk4::Button::from_icon_name("emblem-system-symbolic");
         studio_btn.add_css_class("nyx-action-btn");
@@ -185,6 +218,7 @@ impl QuickDeckSurface {
             });
         }
 
+        header_row.append(&next_wp_btn);
         header_row.append(&studio_btn);
         header_row.append(&lock_btn);
         header_row.append(&pwr_btn);
@@ -193,10 +227,10 @@ impl QuickDeckSurface {
         // ---------------------------------------------------------------------
         // 2. Tactile Volume & Brightness Sliders + Inline Expanders
         // ---------------------------------------------------------------------
-        let sliders_card = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        let sliders_card = gtk4::Box::new(gtk4::Orientation::Vertical, gap.min(10));
         sliders_card.add_css_class("nyx-bento-card");
 
-        let vol_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let vol_row = gtk4::Box::new(gtk4::Orientation::Horizontal, sub_gap);
         let vol_mute_btn = gtk4::Button::from_icon_name("audio-volume-high-symbolic");
         vol_mute_btn.add_css_class("nyx-icon-btn");
         {
@@ -229,7 +263,11 @@ impl QuickDeckSurface {
         {
             let tx = ui_tx.clone();
             let scale_ref = vol_scale.clone();
+            let sup = Rc::clone(&suppress_slider_signals);
             overamp_btn.connect_clicked(move |btn| {
+                if sup.get() {
+                    return;
+                }
                 let next = !btn.has_css_class("active");
                 scale_ref.set_range(0.0, if next { 150.0 } else { 100.0 });
                 let _ = tx.send(UiEvent::SetOveramp(next));
@@ -240,15 +278,10 @@ impl QuickDeckSurface {
         sink_expand_btn.add_css_class("nyx-icon-btn");
         let sink_revealer = gtk4::Revealer::new();
         sink_revealer.set_transition_type(gtk4::RevealerTransitionType::SlideDown);
+        sink_revealer.set_transition_duration(if model.theme.reduced_motion { 0 } else { 150 });
         sink_revealer.set_reveal_child(false);
         let sink_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         sink_revealer.set_child(Some(&sink_list_box));
-        {
-            let rev = sink_revealer.clone();
-            sink_expand_btn.connect_clicked(move |_| {
-                rev.set_reveal_child(!rev.reveals_child());
-            });
-        }
 
         vol_row.append(&vol_mute_btn);
         vol_row.append(&vol_scale);
@@ -258,7 +291,7 @@ impl QuickDeckSurface {
         sliders_card.append(&vol_row);
         sliders_card.append(&sink_revealer);
 
-        let bright_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let bright_row = gtk4::Box::new(gtk4::Orientation::Horizontal, sub_gap);
         let bright_icon = gtk4::Image::from_icon_name("display-brightness-symbolic");
         bright_icon.set_pixel_size(16);
         bright_icon.set_margin_start(6);
@@ -304,8 +337,8 @@ impl QuickDeckSurface {
         // 3. 2×3 Interactive Bento Grid
         // ---------------------------------------------------------------------
         let bento_grid = gtk4::Grid::new();
-        bento_grid.set_column_spacing(8);
-        bento_grid.set_row_spacing(8);
+        bento_grid.set_column_spacing(gap.min(10) as u32);
+        bento_grid.set_row_spacing(gap.min(10) as u32);
         bento_grid.set_column_homogeneous(true);
 
         // Tile (0,0): Wi-Fi
@@ -335,20 +368,10 @@ impl QuickDeckSurface {
         wifi_expand_btn.add_css_class("nyx-icon-btn");
         let wifi_revealer = gtk4::Revealer::new();
         wifi_revealer.set_transition_type(gtk4::RevealerTransitionType::SlideDown);
+        wifi_revealer.set_transition_duration(if model.theme.reduced_motion { 0 } else { 150 });
         let wifi_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         wifi_list_box.add_css_class("nyx-bento-card");
         wifi_revealer.set_child(Some(&wifi_list_box));
-        {
-            let rev = wifi_revealer.clone();
-            let tx = ui_tx.clone();
-            wifi_expand_btn.connect_clicked(move |_| {
-                let next = !rev.reveals_child();
-                rev.set_reveal_child(next);
-                if next {
-                    let _ = tx.send(UiEvent::RefreshWifiScan);
-                }
-            });
-        }
         wifi_card.append(&wifi_toggle_btn);
         wifi_card.append(&wifi_expand_btn);
         bento_grid.attach(&wifi_card, 0, 0, 1, 1);
@@ -380,23 +403,67 @@ impl QuickDeckSurface {
         bt_expand_btn.add_css_class("nyx-icon-btn");
         let bt_revealer = gtk4::Revealer::new();
         bt_revealer.set_transition_type(gtk4::RevealerTransitionType::SlideDown);
+        bt_revealer.set_transition_duration(if model.theme.reduced_motion { 0 } else { 150 });
         let bt_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         bt_list_box.add_css_class("nyx-bento-card");
         bt_revealer.set_child(Some(&bt_list_box));
+        bt_card.append(&bt_toggle_btn);
+        bt_card.append(&bt_expand_btn);
+        bento_grid.attach(&bt_card, 1, 0, 1, 1);
+
+        // Wire accordion behavior: opening one expander closes the others and updates chevron state
         {
-            let rev = bt_revealer.clone();
+            let s_rev = sink_revealer.clone();
+            let s_btn = sink_expand_btn.clone();
+            let w_rev = wifi_revealer.clone();
+            let w_btn = wifi_expand_btn.clone();
+            let b_rev = bt_revealer.clone();
+            let b_btn = bt_expand_btn.clone();
+            sink_expand_btn.connect_clicked(move |_| {
+                let next = !s_rev.reveals_child();
+                apply_expander_pair(&s_rev, &s_btn, next);
+                if next {
+                    apply_expander_pair(&w_rev, &w_btn, false);
+                    apply_expander_pair(&b_rev, &b_btn, false);
+                }
+            });
+        }
+        {
+            let s_rev = sink_revealer.clone();
+            let s_btn = sink_expand_btn.clone();
+            let w_rev = wifi_revealer.clone();
+            let w_btn = wifi_expand_btn.clone();
+            let b_rev = bt_revealer.clone();
+            let b_btn = bt_expand_btn.clone();
+            let tx = ui_tx.clone();
+            wifi_expand_btn.connect_clicked(move |_| {
+                let next = !w_rev.reveals_child();
+                apply_expander_pair(&w_rev, &w_btn, next);
+                if next {
+                    apply_expander_pair(&s_rev, &s_btn, false);
+                    apply_expander_pair(&b_rev, &b_btn, false);
+                    let _ = tx.send(UiEvent::RefreshWifiScan);
+                }
+            });
+        }
+        {
+            let s_rev = sink_revealer.clone();
+            let s_btn = sink_expand_btn.clone();
+            let w_rev = wifi_revealer.clone();
+            let w_btn = wifi_expand_btn.clone();
+            let b_rev = bt_revealer.clone();
+            let b_btn = bt_expand_btn.clone();
             let tx = ui_tx.clone();
             bt_expand_btn.connect_clicked(move |_| {
-                let next = !rev.reveals_child();
-                rev.set_reveal_child(next);
+                let next = !b_rev.reveals_child();
+                apply_expander_pair(&b_rev, &b_btn, next);
                 if next {
+                    apply_expander_pair(&s_rev, &s_btn, false);
+                    apply_expander_pair(&w_rev, &w_btn, false);
                     let _ = tx.send(UiEvent::RefreshBluetooth);
                 }
             });
         }
-        bt_card.append(&bt_toggle_btn);
-        bt_card.append(&bt_expand_btn);
-        bento_grid.attach(&bt_card, 1, 0, 1, 1);
 
         // Tile (0,1): Do Not Disturb
         let (dnd_card, dnd_title, dnd_subtitle) = build_simple_bento_button(
@@ -493,11 +560,12 @@ impl QuickDeckSurface {
         // ---------------------------------------------------------------------
         // 4. 4-Stage `PerfMode` Segmented Pills Strip
         // ---------------------------------------------------------------------
-        let perf_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        perf_strip.set_homogeneous(true);
+        let perf_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, sub_gap);
+        perf_strip.set_homogeneous(false);
         let perf_stage_btns = PerfMode::ALL.map(|mode| {
             let b = gtk4::Button::with_label(mode.label(loc));
             b.add_css_class("nyx-perf-pill");
+            b.set_hexpand(true);
             b.set_cursor_from_name(Some("pointer"));
             let tx = ui_tx.clone();
             b.connect_clicked(move |_| {
@@ -511,7 +579,7 @@ impl QuickDeckSurface {
         // ---------------------------------------------------------------------
         // 5. MPRIS Media Player Card
         // ---------------------------------------------------------------------
-        let mpris_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let mpris_card = gtk4::Box::new(gtk4::Orientation::Horizontal, gap.min(10));
         mpris_card.add_css_class("nyx-bento-card");
         let mpris_icon = gtk4::Image::from_icon_name("audio-x-generic-symbolic");
         mpris_icon.set_pixel_size(24);
@@ -560,28 +628,26 @@ impl QuickDeckSurface {
         card.append(&mpris_card);
 
         // ---------------------------------------------------------------------
-        // 6. Live CPU + Intel Arc B580 Telemetry Footer
+        // 6. Live Hardware Telemetry 2-Column Footer Grid
         // ---------------------------------------------------------------------
         let tele_card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         tele_card.add_css_class("nyx-preview-pane");
-        let telemetry_cpu_label = gtk4::Label::new(None);
-        telemetry_cpu_label.add_css_class("nyx-telemetry-value");
-        telemetry_cpu_label.add_css_class("nyx-caption");
-        telemetry_cpu_label.set_halign(gtk4::Align::Start);
+        let tele_grid = gtk4::Grid::new();
+        tele_grid.set_column_spacing(8);
+        tele_grid.set_row_spacing(3);
 
-        let telemetry_gpu_label = gtk4::Label::new(None);
-        telemetry_gpu_label.add_css_class("nyx-telemetry-value");
-        telemetry_gpu_label.add_css_class("nyx-caption");
-        telemetry_gpu_label.set_halign(gtk4::Align::Start);
+        let (tele_cpu_key, tele_cpu_val) = build_telemetry_row("CPU");
+        let (tele_gpu_key, tele_gpu_val) = build_telemetry_row("GPU");
+        let (tele_mem_key, tele_mem_val) = build_telemetry_row(tr(loc, "内存", "RAM"));
 
-        let telemetry_mem_label = gtk4::Label::new(None);
-        telemetry_mem_label.add_css_class("nyx-telemetry-value");
-        telemetry_mem_label.add_css_class("nyx-caption");
-        telemetry_mem_label.set_halign(gtk4::Align::Start);
+        tele_grid.attach(&tele_cpu_key, 0, 0, 1, 1);
+        tele_grid.attach(&tele_cpu_val, 1, 0, 1, 1);
+        tele_grid.attach(&tele_gpu_key, 0, 1, 1, 1);
+        tele_grid.attach(&tele_gpu_val, 1, 1, 1, 1);
+        tele_grid.attach(&tele_mem_key, 0, 2, 1, 1);
+        tele_grid.attach(&tele_mem_val, 1, 2, 1, 1);
 
-        tele_card.append(&telemetry_cpu_label);
-        tele_card.append(&telemetry_gpu_label);
-        tele_card.append(&telemetry_mem_label);
+        tele_card.append(&tele_grid);
         card.append(&tele_card);
 
         revealer.set_child(Some(&card));
@@ -589,39 +655,52 @@ impl QuickDeckSurface {
 
         install_reliable_focus_grab(&window, &vol_scale, &pending_focus);
 
-        // Capture-phase keyboard navigation across sliders & bento buttons + Escape to close
-        let focus_ring: Vec<gtk4::Widget> = vec![
-            vol_scale.clone().upcast(),
-            vol_mute_btn.clone().upcast(),
-            overamp_btn.clone().upcast(),
-            sink_expand_btn.clone().upcast(),
-            bright_scale.clone().upcast(),
-            night_light_btn.clone().upcast(),
-            wifi_toggle_btn.upcast(),
-            wifi_expand_btn.clone().upcast(),
-            bt_toggle_btn.upcast(),
-            bt_expand_btn.clone().upcast(),
-            dnd_card.clone().upcast(),
-            awake_card.clone().upcast(),
-            perf_auto_btn.clone().upcast(),
-            arch_cycle_btn.clone().upcast(),
-            polarity_btn.clone().upcast(),
-            perf_stage_btns[0].clone().upcast(),
-            perf_stage_btns[1].clone().upcast(),
-            perf_stage_btns[2].clone().upcast(),
-            perf_stage_btns[3].clone().upcast(),
-            mpris_prev_btn.clone().upcast(),
-            mpris_play_btn.clone().upcast(),
-            mpris_next_btn.clone().upcast(),
-            studio_btn.clone().upcast(),
-            lock_btn.clone().upcast(),
-            pwr_btn.clone().upcast(),
-        ];
-
+        // Dynamic capture-phase keyboard navigation across visible, sensitive, mapped focusable widgets
         {
             let win_ref = window.clone();
+            let card_ref = card.clone();
             let vs = vol_scale.clone();
             let bs = bright_scale.clone();
+            let horizontal_rows: Vec<Vec<gtk4::Widget>> = vec![
+                vec![
+                    next_wp_btn.clone().upcast(),
+                    studio_btn.clone().upcast(),
+                    lock_btn.clone().upcast(),
+                    pwr_btn.clone().upcast(),
+                ],
+                // Bento row 0: Wi-Fi & Bluetooth
+                vec![
+                    wifi_toggle_btn.clone().upcast(),
+                    wifi_expand_btn.clone().upcast(),
+                    bt_toggle_btn.clone().upcast(),
+                    bt_expand_btn.clone().upcast(),
+                ],
+                // Bento row 1: Do Not Disturb & Stay Awake
+                vec![dnd_card.clone().upcast(), awake_card.clone().upcast()],
+                // Bento row 2: Performance Auto & Archetype/Polarity
+                vec![
+                    perf_auto_btn.clone().upcast(),
+                    arch_cycle_btn.clone().upcast(),
+                    polarity_btn.clone().upcast(),
+                ],
+                vec![
+                    perf_stage_btns[0].clone().upcast(),
+                    perf_stage_btns[1].clone().upcast(),
+                    perf_stage_btns[2].clone().upcast(),
+                    perf_stage_btns[3].clone().upcast(),
+                ],
+                vec![
+                    mpris_prev_btn.clone().upcast(),
+                    mpris_play_btn.clone().upcast(),
+                    mpris_next_btn.clone().upcast(),
+                ],
+            ];
+            let sink_rev = sink_revealer.clone();
+            let sink_btn = sink_expand_btn.clone();
+            let wifi_rev = wifi_revealer.clone();
+            let wifi_btn = wifi_expand_btn.clone();
+            let bt_rev = bt_revealer.clone();
+            let bt_btn = bt_expand_btn.clone();
             let tx = ui_tx.clone();
             let key_ctrl = gtk4::EventControllerKey::new();
             key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -629,6 +708,22 @@ impl QuickDeckSurface {
                 let shift = state.contains(gdk4::ModifierType::SHIFT_MASK);
 
                 if keyval == gdk4::Key::Escape {
+                    let collapsed_anchor = if sink_rev.reveals_child() {
+                        apply_expander_pair(&sink_rev, &sink_btn, false);
+                        Some(sink_btn.clone())
+                    } else if wifi_rev.reveals_child() {
+                        apply_expander_pair(&wifi_rev, &wifi_btn, false);
+                        Some(wifi_btn.clone())
+                    } else if bt_rev.reveals_child() {
+                        apply_expander_pair(&bt_rev, &bt_btn, false);
+                        Some(bt_btn.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(anchor) = collapsed_anchor {
+                        let _ = anchor.grab_focus();
+                        return glib::Propagation::Stop;
+                    }
                     let _ = tx.send(UiEvent::Surface {
                         surface: ShellSurface::QuickDeck,
                         action: SurfaceAction::Close,
@@ -644,7 +739,7 @@ impl QuickDeckSurface {
                     let backward = shift
                         || keyval == gdk4::Key::ISO_Left_Tab
                         || keyval == gdk4::Key::Up;
-                    step_focus_ring(&win_ref, &focus_ring, if backward { -1 } else { 1 });
+                    step_dynamic_focus_ring(&win_ref, &card_ref, if backward { -1 } else { 1 });
                     return glib::Propagation::Stop;
                 }
 
@@ -656,11 +751,16 @@ impl QuickDeckSurface {
                             return glib::Propagation::Stop;
                         }
                         if focused == bs || focused.is_ancestor(&bs) || bs.is_ancestor(&focused) {
-                            let _ = tx.send(UiEvent::StepBrightness(delta));
+                            if bs.is_sensitive() {
+                                let _ = tx.send(UiEvent::StepBrightness(delta));
+                            }
                             return glib::Propagation::Stop;
                         }
                     }
-                    step_focus_ring(&win_ref, &focus_ring, if delta > 0 { 1 } else { -1 });
+                    let step = if delta > 0 { 1 } else { -1 };
+                    if !try_step_horizontal_row(&win_ref, &horizontal_rows, step as isize) {
+                        step_dynamic_focus_ring(&win_ref, &card_ref, step);
+                    }
                     return glib::Propagation::Stop;
                 }
 
@@ -672,8 +772,14 @@ impl QuickDeckSurface {
         let surface = Self {
             window,
             revealer,
+            anim_gen: Rc::new(Cell::new(0)),
+            card,
+            sliders_card,
+            bento_grid,
+            perf_strip,
             brand_label,
             uptime_label,
+            next_wp_btn,
             studio_btn,
             lock_btn,
             pwr_btn,
@@ -688,12 +794,14 @@ impl QuickDeckSurface {
             bright_value_label,
             night_light_btn,
             wifi_card,
+            wifi_toggle_btn,
             wifi_title,
             wifi_subtitle,
             wifi_expand_btn,
             wifi_revealer,
             wifi_list_box,
             bt_card,
+            bt_toggle_btn,
             bt_title,
             bt_subtitle,
             bt_expand_btn,
@@ -720,11 +828,17 @@ impl QuickDeckSurface {
             mpris_prev_btn,
             mpris_play_btn,
             mpris_next_btn,
-            telemetry_cpu_label,
-            telemetry_gpu_label,
-            telemetry_mem_label,
+            tele_cpu_key,
+            tele_cpu_val,
+            tele_gpu_key,
+            tele_gpu_val,
+            tele_mem_key,
+            tele_mem_val,
             suppress_slider_signals,
             pending_focus,
+            sink_sig: Cell::new(0),
+            wifi_sig: Cell::new(0),
+            bt_sig: Cell::new(0),
             ui_tx,
         };
         surface.sync_from_model(model);
@@ -735,14 +849,163 @@ impl QuickDeckSurface {
         trigger_reliable_focus_grab(&self.vol_scale, &self.pending_focus);
     }
 
+    pub fn animate_open(&self, reduced_motion: bool) {
+        animate_revealer_open(&self.revealer, 150, reduced_motion, &self.anim_gen);
+    }
+
+    pub fn animate_close(&self, reduced_motion: bool) {
+        animate_revealer_close(&self.revealer, 150, reduced_motion, &self.anim_gen);
+    }
+
+    pub fn expanded_section(&self) -> QuickDeckSection {
+        if self.sink_revealer.reveals_child() {
+            QuickDeckSection::Audio
+        } else if self.wifi_revealer.reveals_child() {
+            QuickDeckSection::Wifi
+        } else if self.bt_revealer.reveals_child() {
+            QuickDeckSection::Bluetooth
+        } else {
+            QuickDeckSection::None
+        }
+    }
+
+    pub fn expand_section(&self, section: QuickDeckSection) {
+        apply_expander_pair(
+            &self.sink_revealer,
+            &self.sink_expand_btn,
+            section == QuickDeckSection::Audio,
+        );
+        apply_expander_pair(
+            &self.wifi_revealer,
+            &self.wifi_expand_btn,
+            section == QuickDeckSection::Wifi,
+        );
+        apply_expander_pair(
+            &self.bt_revealer,
+            &self.bt_expand_btn,
+            section == QuickDeckSection::Bluetooth,
+        );
+    }
+
+    /// Lightweight slider/mute/overamp update during rapid drag or key step events without tearing down lists.
+    pub fn sync_sliders_only(&self, model: &ShellModel) {
+        let loc = model.locale();
+        self.suppress_slider_signals.set(true);
+        let max_vol = if model.audio.overamp_enabled || model.snapshot.audio_volume_percent > 100 {
+            150.0
+        } else {
+            100.0
+        };
+        self.vol_scale.set_range(0.0, max_vol);
+        self.vol_scale
+            .set_value(f64::from(model.snapshot.audio_volume_percent));
+        self.bright_scale
+            .set_value(f64::from(model.snapshot.brightness_percent));
+        set_active_class(&self.overamp_btn, model.audio.overamp_enabled);
+        self.suppress_slider_signals.set(false);
+
+        self.vol_value_label
+            .set_text(&format!("{}%", model.snapshot.audio_volume_percent));
+        let mute_tip = tr(loc, "静音切换", "Toggle Mute");
+        self.vol_mute_btn
+            .set_icon_name(if model.snapshot.audio_muted {
+                "audio-volume-muted-symbolic"
+            } else {
+                "audio-volume-high-symbolic"
+            });
+        self.vol_mute_btn.set_tooltip_text(Some(mute_tip));
+        self.vol_mute_btn
+            .update_property(&[gtk4::accessible::Property::Label(mute_tip)]);
+
+        let vol_tip = tr(loc, "系统音量", "System Volume");
+        self.vol_scale.set_tooltip_text(Some(vol_tip));
+        self.vol_scale
+            .update_property(&[gtk4::accessible::Property::Label(vol_tip)]);
+
+        self.bright_scale.set_sensitive(model.brightness_available);
+        if model.brightness_available {
+            self.bright_value_label
+                .set_text(&format!("{}%", model.snapshot.brightness_percent));
+            let btip = tr(loc, "调节屏幕亮度", "Display Brightness");
+            self.bright_scale.set_tooltip_text(Some(btip));
+            self.bright_scale
+                .update_property(&[gtk4::accessible::Property::Label(btip)]);
+        } else {
+            self.bright_value_label.set_text("--%");
+            let btip = tr(loc, "无可调背光设备", "No adjustable backlight");
+            self.bright_scale.set_tooltip_text(Some(btip));
+            self.bright_scale
+                .update_property(&[gtk4::accessible::Property::Label(btip)]);
+        }
+    }
+
     pub fn update_anchor(&self, model: &ShellModel) {
         self.revealer
-            .set_transition_type(transition_for_edge(model.snapshot.rail_edge));
+            .set_transition_type(gtk4::RevealerTransitionType::Crossfade);
+        let rev_dur = if model.theme.reduced_motion { 0 } else { 150 };
+        self.revealer.set_transition_duration(rev_dur);
+        self.sink_revealer.set_transition_duration(rev_dur);
+        self.wifi_revealer.set_transition_duration(rev_dur);
+        self.bt_revealer.set_transition_duration(rev_dur);
         anchor_flyout_for_kind(&self.window, model.snapshot.rail_edge, FlyoutKind::QuickDeck);
+    }
+
+    /// Fast `O(1)` update for live theme, corner-profile, or spacing changes while `QuickDeck`
+    /// is open without clearing/rebuilding device list boxes or resetting accessible labels.
+    pub fn sync_theme_only(&self, model: &ShellModel) {
+        let loc = model.locale();
+        let gap = i32::from(model.theme.geometry.layout_gap_px).max(4);
+        let sub_gap = (gap / 2).max(4);
+        self.card.set_spacing(gap);
+        self.card.set_margin_top(0);
+        self.card.set_margin_bottom(0);
+        self.card.set_margin_start(0);
+        self.card.set_margin_end(0);
+        self.sliders_card.set_spacing(gap.min(10));
+        self.bento_grid.set_column_spacing(gap.min(10) as u32);
+        self.bento_grid.set_row_spacing(gap.min(10) as u32);
+        self.perf_strip.set_spacing(sub_gap);
+
+        let rev_dur = if model.theme.reduced_motion { 0 } else { 150 };
+        self.revealer.set_transition_duration(rev_dur);
+        self.sink_revealer.set_transition_duration(rev_dur);
+        self.wifi_revealer.set_transition_duration(rev_dur);
+        self.bt_revealer.set_transition_duration(rev_dur);
+
+        let up_secs = model.started_at.elapsed().as_secs();
+        let up_h = up_secs / 3600;
+        let up_m = (up_secs % 3600) / 60;
+        let up_txt = match loc {
+            UiLocale::ZhCn => format!("会话 {up_h:02}:{up_m:02} · {}", model.theme.label(loc)),
+            UiLocale::EnUs => format!("Session {up_h:02}:{up_m:02} · {}", model.theme.label(loc)),
+        };
+        self.uptime_label.set_text(&up_txt);
+        self.archetype_subtitle
+            .set_text(model.theme.corner_profile.label(loc));
+        self.polarity_btn.set_label(model.theme.mode.label(loc));
+        set_active_class(&self.polarity_btn, !model.snapshot.dark_mode);
     }
 
     pub fn sync_from_model(&self, model: &ShellModel) {
         let loc = model.locale();
+        let gap = i32::from(model.theme.geometry.layout_gap_px).max(4);
+        let sub_gap = (gap / 2).max(4);
+        self.card.set_spacing(gap);
+        self.card.set_margin_top(0);
+        self.card.set_margin_bottom(0);
+        self.card.set_margin_start(0);
+        self.card.set_margin_end(0);
+        self.sliders_card.set_spacing(gap.min(10));
+        self.bento_grid.set_column_spacing(gap.min(10) as u32);
+        self.bento_grid.set_row_spacing(gap.min(10) as u32);
+        self.perf_strip.set_spacing(sub_gap);
+
+        let rev_dur = if model.theme.reduced_motion { 0 } else { 150 };
+        self.revealer.set_transition_duration(rev_dur);
+        self.sink_revealer.set_transition_duration(rev_dur);
+        self.wifi_revealer.set_transition_duration(rev_dur);
+        self.bt_revealer.set_transition_duration(rev_dur);
+
         self.window.set_title(Some(tr(
             loc,
             "Selandia 快捷控制舱",
@@ -763,46 +1026,64 @@ impl QuickDeckSurface {
         };
         self.uptime_label.set_text(&up_txt);
 
-        // Tooltips & static titles
-        self.studio_btn.set_tooltip_text(Some(tr(
-            loc,
-            "打开 Selandia Studio 设置 (Mod+I)",
-            "Open Selandia Studio (Mod+I)",
-        )));
-        self.lock_btn.set_tooltip_text(Some(tr(
-            loc,
-            "立即锁定屏幕 (Mod+L)",
-            "Lock Screen (Mod+L)",
-        )));
+        // Tooltips, accessible labels & static titles
+        let wp_tip = tr(loc, "切换下一张壁纸", "Next Wallpaper");
+        self.next_wp_btn.set_tooltip_text(Some(wp_tip));
+        self.next_wp_btn
+            .update_property(&[gtk4::accessible::Property::Label(wp_tip)]);
+
+        let studio_tip = tr(loc, "打开 Selandia Studio 设置 (Mod+I)", "Open Selandia Studio (Mod+I)");
+        self.studio_btn.set_tooltip_text(Some(studio_tip));
+        self.studio_btn
+            .update_property(&[gtk4::accessible::Property::Label(studio_tip)]);
+
+        let lock_tip = tr(loc, "立即锁定屏幕 (Mod+L)", "Lock Screen (Mod+L)");
+        self.lock_btn.set_tooltip_text(Some(lock_tip));
+        self.lock_btn
+            .update_property(&[gtk4::accessible::Property::Label(lock_tip)]);
+
+        let pwr_tip = tr(loc, "电源控制面板", "Power Menu");
+        self.pwr_btn.set_tooltip_text(Some(pwr_tip));
         self.pwr_btn
-            .set_tooltip_text(Some(tr(loc, "电源控制面板", "Power Menu")));
-        self.overamp_btn.set_tooltip_text(Some(tr(
-            loc,
-            "切换 150% 超幅音量上限",
-            "Toggle 150% Overamp Limit",
-        )));
-        self.sink_expand_btn.set_tooltip_text(Some(tr(
-            loc,
-            "展开音频输出设备",
-            "Audio Output Devices",
-        )));
-        self.night_light_btn.set_tooltip_text(Some(tr(
-            loc,
-            "切换 4200K 硬件护眼夜览",
-            "Toggle 4200K Night Light",
-        )));
+            .update_property(&[gtk4::accessible::Property::Label(pwr_tip)]);
+
+        let overamp_tip = tr(loc, "切换 150% 超幅音量上限", "Toggle 150% Overamp Limit");
+        self.overamp_btn.set_tooltip_text(Some(overamp_tip));
+        self.overamp_btn
+            .update_property(&[gtk4::accessible::Property::Label(overamp_tip)]);
+
+        let sink_tip = tr(loc, "展开音频输出设备", "Audio Output Devices");
+        self.sink_expand_btn.set_tooltip_text(Some(sink_tip));
+        self.sink_expand_btn
+            .update_property(&[gtk4::accessible::Property::Label(sink_tip)]);
+
+        let nl_tip = tr(loc, "切换 4200K 硬件护眼夜览", "Toggle 4200K Night Light");
+        self.night_light_btn.set_tooltip_text(Some(nl_tip));
+        self.night_light_btn
+            .update_property(&[gtk4::accessible::Property::Label(nl_tip)]);
+
         self.wifi_title.set_text(tr(loc, "无线网络", "Wi-Fi"));
-        self.wifi_expand_btn.set_tooltip_text(Some(tr(
-            loc,
-            "扫描并选择 Wi-Fi 热点",
-            "Scan Wi-Fi Networks",
-        )));
+        let wifi_toggle_tip = tr(loc, "点击切换无线开关", "Click to toggle Wi-Fi");
+        self.wifi_toggle_btn.set_tooltip_text(Some(wifi_toggle_tip));
+        self.wifi_toggle_btn
+            .update_property(&[gtk4::accessible::Property::Label(wifi_toggle_tip)]);
+
+        let wifi_exp_tip = tr(loc, "扫描并选择 Wi-Fi 热点", "Scan Wi-Fi Networks");
+        self.wifi_expand_btn.set_tooltip_text(Some(wifi_exp_tip));
+        self.wifi_expand_btn
+            .update_property(&[gtk4::accessible::Property::Label(wifi_exp_tip)]);
+
         self.bt_title.set_text(tr(loc, "蓝牙设备", "Bluetooth"));
-        self.bt_expand_btn.set_tooltip_text(Some(tr(
-            loc,
-            "查看已配对蓝牙外设",
-            "Paired Bluetooth Devices",
-        )));
+        let bt_toggle_tip = tr(loc, "点击切换蓝牙开关", "Click to toggle Bluetooth");
+        self.bt_toggle_btn.set_tooltip_text(Some(bt_toggle_tip));
+        self.bt_toggle_btn
+            .update_property(&[gtk4::accessible::Property::Label(bt_toggle_tip)]);
+
+        let bt_exp_tip = tr(loc, "查看已配对蓝牙外设", "Paired Bluetooth Devices");
+        self.bt_expand_btn.set_tooltip_text(Some(bt_exp_tip));
+        self.bt_expand_btn
+            .update_property(&[gtk4::accessible::Property::Label(bt_exp_tip)]);
+
         self.dnd_title
             .set_text(tr(loc, "勿扰模式", "Do Not Disturb"));
         self.awake_title
@@ -827,38 +1108,20 @@ impl QuickDeckSurface {
             "切换深色与浅色模式",
             "Toggle Dark / Light Mode",
         )));
+        let prev_tip = tr(loc, "上一曲", "Previous Track");
+        self.mpris_prev_btn.set_tooltip_text(Some(prev_tip));
         self.mpris_prev_btn
-            .set_tooltip_text(Some(tr(loc, "上一曲", "Previous Track")));
+            .update_property(&[gtk4::accessible::Property::Label(prev_tip)]);
+        let play_tip = tr(loc, "播放或暂停", "Play / Pause");
+        self.mpris_play_btn.set_tooltip_text(Some(play_tip));
         self.mpris_play_btn
-            .set_tooltip_text(Some(tr(loc, "播放或暂停", "Play / Pause")));
+            .update_property(&[gtk4::accessible::Property::Label(play_tip)]);
+        let next_tip = tr(loc, "下一曲", "Next Track");
+        self.mpris_next_btn.set_tooltip_text(Some(next_tip));
         self.mpris_next_btn
-            .set_tooltip_text(Some(tr(loc, "下一曲", "Next Track")));
+            .update_property(&[gtk4::accessible::Property::Label(next_tip)]);
 
-        self.suppress_slider_signals.set(true);
-        let max_vol = if model.audio.overamp_enabled || model.snapshot.audio_volume_percent > 100 {
-            150.0
-        } else {
-            100.0
-        };
-        self.vol_scale.set_range(0.0, max_vol);
-        self.vol_scale
-            .set_value(f64::from(model.snapshot.audio_volume_percent));
-        self.bright_scale
-            .set_value(f64::from(model.snapshot.brightness_percent));
-        self.suppress_slider_signals.set(false);
-
-        self.vol_value_label
-            .set_text(&format!("{}%", model.snapshot.audio_volume_percent));
-        self.vol_mute_btn
-            .set_icon_name(if model.snapshot.audio_muted {
-                "audio-volume-muted-symbolic"
-            } else {
-                "audio-volume-high-symbolic"
-            });
-        set_active_class(&self.overamp_btn, model.audio.overamp_enabled);
-
-        self.bright_value_label
-            .set_text(&format!("{}%", model.snapshot.brightness_percent));
+        self.sync_sliders_only(model);
         set_active_class(&self.night_light_btn, model.night_light_enabled);
         let nl_lbl = match loc {
             UiLocale::ZhCn => format!("{}K 夜览", model.night_light_kelvin),
@@ -866,33 +1129,48 @@ impl QuickDeckSurface {
         };
         self.night_light_btn.set_label(&nl_lbl);
 
-        // Rebuild inline PipeWire sink picker
-        clear_box_children(&self.sink_list_box);
-        if model.audio.sinks.is_empty() {
-            let empty = gtk4::Label::new(Some(tr(
-                loc,
-                "默认音频输出通道",
-                "Default Audio Output",
-            )));
-            empty.add_css_class("nyx-caption");
-            empty.set_halign(gtk4::Align::Start);
-            self.sink_list_box.append(&empty);
-        } else {
+        // Rebuild inline PipeWire sink picker only when sink list/locale changes
+        let sink_sig = {
+            let mut h = DefaultHasher::new();
+            loc.as_code().hash(&mut h);
+            model.audio.sinks.len().hash(&mut h);
             for sink in &model.audio.sinks {
-                let row_btn = gtk4::Button::with_label(&format!(
-                    "{}{} ({}%)",
-                    if sink.is_default { "● " } else { "○ " },
-                    sink.description,
-                    sink.volume_percent
-                ));
-                row_btn.add_css_class("nyx-action-btn");
-                set_active_class(&row_btn, sink.is_default);
-                let name = sink.name.clone();
-                let tx = self.ui_tx.clone();
-                row_btn.connect_clicked(move |_| {
-                    let _ = tx.send(UiEvent::SelectSink(name.clone()));
-                });
-                self.sink_list_box.append(&row_btn);
+                sink.name.hash(&mut h);
+                sink.description.hash(&mut h);
+                sink.is_default.hash(&mut h);
+                sink.volume_percent.hash(&mut h);
+            }
+            h.finish()
+        };
+        if self.sink_sig.get() != sink_sig {
+            self.sink_sig.set(sink_sig);
+            clear_box_children(&self.sink_list_box);
+            if model.audio.sinks.is_empty() {
+                let empty = gtk4::Label::new(Some(tr(
+                    loc,
+                    "默认音频输出通道",
+                    "Default Audio Output",
+                )));
+                empty.add_css_class("nyx-caption");
+                empty.set_halign(gtk4::Align::Start);
+                self.sink_list_box.append(&empty);
+            } else {
+                for sink in &model.audio.sinks {
+                    let row_text = format!(
+                        "{}{} ({}%)",
+                        if sink.is_default { "● " } else { "○ " },
+                        sink.description,
+                        sink.volume_percent
+                    );
+                    let row_btn = make_ellipsized_list_row(&row_text);
+                    set_active_class(&row_btn, sink.is_default);
+                    let name = sink.name.clone();
+                    let tx = self.ui_tx.clone();
+                    row_btn.connect_clicked(move |_| {
+                        let _ = tx.send(UiEvent::SelectSink(name.clone()));
+                    });
+                    self.sink_list_box.append(&row_btn);
+                }
             }
         }
 
@@ -900,52 +1178,78 @@ impl QuickDeckSurface {
         let wifi_on = model
             .network_status
             .as_ref()
-            .is_none_or(|s| s.wifi_enabled);
+            .is_some_and(|s| s.wifi_enabled);
         set_active_class(&self.wifi_card, wifi_on);
-        let wifi_sub = match &model.network_status {
-            Some(st) if !st.wifi_enabled => tr(loc, "无线已关闭", "Wi-Fi Off").to_string(),
-            Some(st) => st.active_ssid.clone().unwrap_or_else(|| {
-                if st.connected {
-                    tr(loc, "有线网络在线", "Wired Connected").into()
-                } else {
-                    tr(loc, "未连接", "Disconnected").into()
-                }
-            }),
-            None => tr(loc, "有线网络就绪", "Ethernet Ready").to_string(),
-        };
+        let wifi_sub = format_wifi_tile_subtitle(model.network_status.as_ref(), loc);
         self.wifi_subtitle.set_text(&wifi_sub);
 
-        clear_box_children(&self.wifi_list_box);
-        if model.wifi_aps.is_empty() {
-            let lbl = gtk4::Label::new(Some(tr(
-                loc,
-                "暂无扫描热点 · 点击展开重新扫描",
-                "No access points found",
-            )));
-            lbl.add_css_class("nyx-caption");
-            self.wifi_list_box.append(&lbl);
-        } else {
+        let wifi_sig = {
+            let mut h = DefaultHasher::new();
+            loc.as_code().hash(&mut h);
+            wifi_on.hash(&mut h);
+            model.wifi_scanning.hash(&mut h);
+            model.wifi_aps.len().hash(&mut h);
             for ap in model.wifi_aps.iter().take(6) {
-                let b = gtk4::Button::with_label(&format!(
-                    "{}{} · {}%",
-                    if ap.active { "● " } else { "" },
-                    ap.ssid,
-                    ap.signal_percent
-                ));
-                b.add_css_class("nyx-action-btn");
-                set_active_class(&b, ap.active);
-                let ssid = ap.ssid.clone();
-                let is_active = ap.active;
-                let tx = self.ui_tx.clone();
-                b.connect_clicked(move |_| {
-                    if is_active {
-                        let _ = tx.send(UiEvent::DisconnectWifi);
-                    } else {
-                        let _ = tx.send(UiEvent::ConnectWifiSsid(ssid.clone()));
-                    }
-                });
-                self.wifi_list_box.append(&b);
+                ap.ssid.hash(&mut h);
+                ap.active.hash(&mut h);
+                ap.signal_percent.hash(&mut h);
             }
+            h.finish()
+        };
+        if self.wifi_sig.get() != wifi_sig {
+            self.wifi_sig.set(wifi_sig);
+            clear_box_children(&self.wifi_list_box);
+            if model.wifi_scanning {
+                let lbl = gtk4::Label::new(Some(tr(loc, "正在扫描…", "Scanning…")));
+                lbl.add_css_class("nyx-caption");
+                lbl.set_halign(gtk4::Align::Start);
+                self.wifi_list_box.append(&lbl);
+            } else if model.wifi_aps.is_empty() {
+                let lbl = gtk4::Label::new(Some(tr(
+                    loc,
+                    "未发现无线热点",
+                    "No access points found",
+                )));
+                lbl.add_css_class("nyx-caption");
+                lbl.set_halign(gtk4::Align::Start);
+                self.wifi_list_box.append(&lbl);
+            } else {
+                for ap in model.wifi_aps.iter().take(6) {
+                    let row_text = format!(
+                        "{}{} · {}%",
+                        if ap.active { "● " } else { "" },
+                        ap.ssid,
+                        ap.signal_percent
+                    );
+                    let b = make_ellipsized_list_row(&row_text);
+                    set_active_class(&b, ap.active);
+                    let ssid = ap.ssid.clone();
+                    let is_active = ap.active;
+                    let tx = self.ui_tx.clone();
+                    b.connect_clicked(move |_| {
+                        if is_active {
+                            let _ = tx.send(UiEvent::DisconnectWifi);
+                        } else {
+                            let _ = tx.send(UiEvent::ConnectWifiSsid(ssid.clone()));
+                        }
+                    });
+                    self.wifi_list_box.append(&b);
+                }
+            }
+            let rescan_btn = gtk4::Button::with_label(if model.wifi_scanning {
+                tr(loc, "正在扫描…", "Scanning…")
+            } else {
+                tr(loc, "重新扫描", "Scan Again")
+            });
+            rescan_btn.add_css_class("nyx-menu-row");
+            rescan_btn.set_sensitive(wifi_on && !model.wifi_scanning);
+            {
+                let tx = self.ui_tx.clone();
+                rescan_btn.connect_clicked(move |_| {
+                    let _ = tx.send(UiEvent::RefreshWifiScan);
+                });
+            }
+            self.wifi_list_box.append(&rescan_btn);
         }
 
         // Bluetooth card & inline paired device list
@@ -955,54 +1259,49 @@ impl QuickDeckSurface {
             .as_ref()
             .is_some_and(|a| a.powered);
         set_active_class(&self.bt_card, bt_on);
-        let bt_sub = if let Some(dev) = model.bluetooth.devices.iter().find(|d| d.connected) {
-            match dev.battery_percent {
-                Some(bat) => format!("{} · {bat}%", dev.name),
-                None => dev.name.clone(),
-            }
-        } else if bt_on {
-            tr(loc, "已开启 · 未连接", "On · Idle").to_string()
-        } else {
-            tr(loc, "已关闭", "Off").to_string()
-        };
+        let bt_sub = format_bluetooth_tile_subtitle(bt_on, &model.bluetooth.devices, loc);
         self.bt_subtitle.set_text(&bt_sub);
 
-        clear_box_children(&self.bt_list_box);
-        if model.bluetooth.devices.is_empty() {
-            let lbl = gtk4::Label::new(Some(tr(
-                loc,
-                "无已配对蓝牙外设",
-                "No paired Bluetooth devices",
-            )));
-            lbl.add_css_class("nyx-caption");
-            self.bt_list_box.append(&lbl);
-        } else {
+        let bt_sig = {
+            let mut h = DefaultHasher::new();
+            loc.as_code().hash(&mut h);
+            model.bluetooth.devices.len().hash(&mut h);
             for dev in model.bluetooth.devices.iter().take(6) {
-                let bat_suffix = dev
-                    .battery_percent
-                    .map(|p| match loc {
-                        UiLocale::ZhCn => format!(" · 电量 {p}%"),
-                        UiLocale::EnUs => format!(" · {p}%"),
-                    })
-                    .unwrap_or_default();
-                let b = gtk4::Button::with_label(&format!(
-                    "{}{}{}",
-                    if dev.connected { "● " } else { "○ " },
-                    dev.name,
-                    bat_suffix
-                ));
-                b.add_css_class("nyx-action-btn");
-                set_active_class(&b, dev.connected);
-                let path = dev.object_path.clone();
-                let next_conn = !dev.connected;
-                let tx = self.ui_tx.clone();
-                b.connect_clicked(move |_| {
-                    let _ = tx.send(UiEvent::ToggleBluetoothDevice {
-                        object_path: path.clone(),
-                        connect: next_conn,
+                dev.object_path.hash(&mut h);
+                dev.name.hash(&mut h);
+                dev.connected.hash(&mut h);
+                dev.battery_percent.hash(&mut h);
+            }
+            h.finish()
+        };
+        if self.bt_sig.get() != bt_sig {
+            self.bt_sig.set(bt_sig);
+            clear_box_children(&self.bt_list_box);
+            if model.bluetooth.devices.is_empty() {
+                let lbl = gtk4::Label::new(Some(tr(
+                    loc,
+                    "无已配对蓝牙外设",
+                    "No paired Bluetooth devices",
+                )));
+                lbl.add_css_class("nyx-caption");
+                lbl.set_halign(gtk4::Align::Start);
+                self.bt_list_box.append(&lbl);
+            } else {
+                for dev in model.bluetooth.devices.iter().take(6) {
+                    let row_text = format_bluetooth_device_row(dev, loc);
+                    let b = make_ellipsized_list_row(&row_text);
+                    set_active_class(&b, dev.connected);
+                    let path = dev.object_path.clone();
+                    let next_conn = !dev.connected;
+                    let tx = self.ui_tx.clone();
+                    b.connect_clicked(move |_| {
+                        let _ = tx.send(UiEvent::ToggleBluetoothDevice {
+                            object_path: path.clone(),
+                            connect: next_conn,
+                        });
                     });
-                });
-                self.bt_list_box.append(&b);
+                    self.bt_list_box.append(&b);
+                }
             }
         }
 
@@ -1044,16 +1343,17 @@ impl QuickDeckSurface {
 
         // Structural Archetype & Polarity tile
         let _ = &self.archetype_card;
-        self.archetype_subtitle.set_text(&format!(
-            "{} · {}px",
-            model.theme.corner_profile.label(loc),
-            model.theme.geometry.rail_width_px
-        ));
+        self.archetype_subtitle
+            .set_text(model.theme.corner_profile.label(loc));
         self.polarity_btn.set_label(model.theme.mode.label(loc));
         set_active_class(&self.polarity_btn, !model.snapshot.dark_mode);
 
         // MPRIS card
         let _ = &self.mpris_card;
+        let has_track = model.mpris.is_some();
+        self.mpris_prev_btn.set_sensitive(has_track);
+        self.mpris_play_btn.set_sensitive(has_track);
+        self.mpris_next_btn.set_sensitive(has_track);
         if let Some(ref track) = model.mpris {
             self.mpris_title.set_text(if track.title.is_empty() {
                 &track.player_identity
@@ -1075,24 +1375,37 @@ impl QuickDeckSurface {
             self.mpris_title
                 .set_text(tr(loc, "暂无活跃媒体播放", "No Active Media"));
             self.mpris_artist
-                .set_text(tr(loc, "MPRIS 媒体总线就绪", "MPRIS Bus Ready"));
+                .set_text(tr(loc, "启动播放器以控制媒体", "Start a player to control media"));
             self.mpris_play_btn
                 .set_icon_name("media-playback-start-symbolic");
         }
 
-        // Hardware Telemetry footer (compact attached units so `ZhCn` & `EnUs` pass strict validation!)
+        // Hardware Telemetry 2-column grid (real detected model or `--`, never hardcoded models!)
+        self.tele_cpu_key.set_text("CPU");
+        self.tele_mem_key.set_text(tr(loc, "内存", "RAM"));
         if let Some(ref tele) = model.telemetry {
             let cpu_temp = tele
                 .cpu
                 .package_temp_c
                 .map(|t| format!("{t:.0}°C"))
                 .unwrap_or_else(|| "--°C".into());
-            self.telemetry_cpu_label.set_text(&format!(
-                "CPU {:02.0}% · {} · {}MHz",
+            let cpu_val = format!(
+                "{:>3.0}% · {} · {}MHz",
                 tele.cpu.usage_percent, cpu_temp, tele.cpu.cur_freq_mhz
-            ));
+            );
+            self.tele_cpu_val.set_text(&cpu_val);
+            self.tele_cpu_val.set_tooltip_text(Some(&cpu_val));
 
             if let Some(gpu) = tele.primary_gpu() {
+                let model_clean = gpu.info.model_name.trim();
+                let gpu_key = if model_clean.is_empty() {
+                    "GPU".to_string()
+                } else {
+                    format!("GPU {model_clean}")
+                };
+                self.tele_gpu_key.set_text(&gpu_key);
+                self.tele_gpu_key.set_tooltip_text(Some(&gpu_key));
+
                 let vram_used_gib = (gpu.vram_used_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
                 let vram_tot_gib = (gpu.vram_total_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
                 let watts = gpu
@@ -1103,66 +1416,51 @@ impl QuickDeckSurface {
                     .pkg_temp_c
                     .map(|t| format!("{t:.0}°C"))
                     .unwrap_or_else(|| "--°C".into());
-                let gpu_txt = match loc {
+                let gpu_val = match loc {
                     UiLocale::ZhCn => format!(
-                        "GPU {:02.0}% · 显存 {:.1}GiB / {:.1}GiB · {} · {}",
+                        "{:>3.0}% · 显存 {:.1}GiB / {:.1}GiB · {} · {}",
                         gpu.busy_percent, vram_used_gib, vram_tot_gib, watts, gtemp
                     ),
                     UiLocale::EnUs => format!(
-                        "{} {:02.0}% · VRAM {:.1}GiB / {:.1}GiB · {} · {}",
-                        gpu.info.model_name,
-                        gpu.busy_percent,
-                        vram_used_gib,
-                        vram_tot_gib,
-                        watts,
-                        gtemp
+                        "{:>3.0}% · VRAM {:.1}GiB / {:.1}GiB · {} · {}",
+                        gpu.busy_percent, vram_used_gib, vram_tot_gib, watts, gtemp
                     ),
                 };
-                self.telemetry_gpu_label.set_text(&gpu_txt);
+                let gpu_full = format!("{gpu_key}: {gpu_val}");
+                self.tele_gpu_val.set_text(&gpu_val);
+                self.tele_gpu_val.set_tooltip_text(Some(&gpu_full));
             } else {
-                self.telemetry_gpu_label.set_text(tr(
-                    loc,
-                    "Intel Arc B580 · --% · 显存 --GiB / --GiB · --W",
-                    "Intel Arc B580 · --% · VRAM --GiB / --GiB · --W",
-                ));
+                self.tele_gpu_key.set_text("GPU");
+                self.tele_gpu_val.set_text("--");
+                let tip = tr(loc, "未检测到显卡设备", "No GPU detected");
+                self.tele_gpu_key.set_tooltip_text(Some(tip));
+                self.tele_gpu_val.set_tooltip_text(Some(tip));
             }
 
             let ram_used_gib = (tele.memory.used_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
             let ram_tot_gib = (tele.memory.total_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
-            let mem_txt = match loc {
-                UiLocale::ZhCn => format!(
-                    "DDR5 内存 {:02.0}% · {:.1}GiB / {:.1}GiB",
-                    tele.memory.usage_percent, ram_used_gib, ram_tot_gib
-                ),
-                UiLocale::EnUs => format!(
-                    "DDR5 RAM {:02.0}% · {:.1}GiB / {:.1}GiB",
-                    tele.memory.usage_percent, ram_used_gib, ram_tot_gib
-                ),
-            };
-            self.telemetry_mem_label.set_text(&mem_txt);
+            let mem_val = format!(
+                "{:>3.0}% · {:.1}GiB / {:.1}GiB",
+                tele.memory.usage_percent, ram_used_gib, ram_tot_gib
+            );
+            self.tele_mem_val.set_text(&mem_val);
+            self.tele_mem_val.set_tooltip_text(Some(&mem_val));
         } else {
-            self.telemetry_cpu_label.set_text(tr(
-                loc,
-                "CPU 负载 · --% · --°C · --MHz",
-                "CPU Load · --% · --°C · --MHz",
-            ));
-            self.telemetry_gpu_label.set_text(tr(
-                loc,
-                "Intel Arc B580 · --% · 显存 --GiB / --GiB · --W",
-                "Intel Arc B580 · --% · VRAM --GiB / --GiB · --W",
-            ));
-            self.telemetry_mem_label.set_text(tr(
-                loc,
-                "DDR5 内存 · --% · --GiB / --GiB",
-                "DDR5 RAM · --% · --GiB / --GiB",
-            ));
+            self.tele_cpu_val.set_text("--");
+            self.tele_cpu_val.set_tooltip_text(None);
+            self.tele_gpu_key.set_text("GPU");
+            self.tele_gpu_key.set_tooltip_text(None);
+            self.tele_gpu_val.set_text("--");
+            self.tele_gpu_val.set_tooltip_text(None);
+            self.tele_mem_val.set_text("--");
+            self.tele_mem_val.set_tooltip_text(None);
         }
     }
 
     pub fn collapse_expanders(&self) {
-        self.sink_revealer.set_reveal_child(false);
-        self.wifi_revealer.set_reveal_child(false);
-        self.bt_revealer.set_reveal_child(false);
+        apply_expander_pair(&self.sink_revealer, &self.sink_expand_btn, false);
+        apply_expander_pair(&self.wifi_revealer, &self.wifi_expand_btn, false);
+        apply_expander_pair(&self.bt_revealer, &self.bt_expand_btn, false);
     }
 
     pub fn handle_synthetic_key(&self, keyval: u32) -> bool {
@@ -1170,33 +1468,123 @@ impl QuickDeckSurface {
     }
 }
 
-const fn transition_for_edge(edge: DockEdge) -> gtk4::RevealerTransitionType {
-    match edge {
-        DockEdge::Left => gtk4::RevealerTransitionType::SlideRight,
-        DockEdge::Right => gtk4::RevealerTransitionType::SlideLeft,
-        DockEdge::Top => gtk4::RevealerTransitionType::SlideDown,
-        DockEdge::Bottom => gtk4::RevealerTransitionType::SlideUp,
+fn apply_expander_pair(revealer: &gtk4::Revealer, btn: &gtk4::Button, open: bool) {
+    revealer.set_reveal_child(open);
+    btn.set_icon_name(if open {
+        "pan-up-symbolic"
+    } else {
+        "pan-down-symbolic"
+    });
+    set_active_class(btn, open);
+}
+
+fn make_ellipsized_list_row(text: &str) -> gtk4::Button {
+    let btn = gtk4::Button::new();
+    btn.add_css_class("nyx-action-btn");
+    let lbl = gtk4::Label::new(Some(text));
+    lbl.set_halign(gtk4::Align::Start);
+    lbl.set_xalign(0.0);
+    lbl.set_hexpand(true);
+    lbl.set_ellipsize(pango::EllipsizeMode::End);
+    lbl.set_max_width_chars(34);
+    btn.set_child(Some(&lbl));
+    btn.set_tooltip_text(Some(text));
+    btn.update_property(&[gtk4::accessible::Property::Label(text)]);
+    btn
+}
+
+fn build_telemetry_row(key: &str) -> (gtk4::Label, gtk4::Label) {
+    let k = gtk4::Label::new(Some(key));
+    k.add_css_class("nyx-telemetry-value");
+    k.add_css_class("nyx-caption");
+    k.set_halign(gtk4::Align::Start);
+    k.set_xalign(0.0);
+    k.set_ellipsize(pango::EllipsizeMode::End);
+    k.set_max_width_chars(18);
+
+    let v = gtk4::Label::new(Some("--"));
+    v.add_css_class("nyx-telemetry-value");
+    v.add_css_class("nyx-caption");
+    v.set_halign(gtk4::Align::Start);
+    v.set_xalign(0.0);
+    v.set_hexpand(true);
+    v.set_ellipsize(pango::EllipsizeMode::End);
+    (k, v)
+}
+
+fn collect_focusable_widgets(node: &gtk4::Widget, out: &mut Vec<gtk4::Widget>) {
+    if !node.is_visible() || !node.is_sensitive() || !node.is_mapped() {
+        return;
+    }
+    if let Some(rev) = node.downcast_ref::<gtk4::Revealer>()
+        && !rev.reveals_child()
+    {
+        return;
+    }
+    if node.is_focusable() {
+        out.push(node.clone());
+        return;
+    }
+    let mut child = node.first_child();
+    while let Some(c) = child {
+        collect_focusable_widgets(&c, out);
+        child = c.next_sibling();
     }
 }
 
-fn step_focus_ring(window: &gtk4::ApplicationWindow, ring: &[gtk4::Widget], delta: i32) {
-    let visible: Vec<&gtk4::Widget> = ring
-        .iter()
-        .filter(|w| w.is_visible() && w.is_sensitive())
-        .collect();
+fn step_ring_index(cur_pos: Option<usize>, len: usize, delta: isize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match cur_pos {
+        Some(i) => (i as isize + delta).rem_euclid(len as isize) as usize,
+        None => 0,
+    })
+}
+
+fn try_step_horizontal_row(
+    window: &gtk4::ApplicationWindow,
+    rows: &[Vec<gtk4::Widget>],
+    delta: isize,
+) -> bool {
+    let Some(cur) = GtkWindowExt::focus(window) else {
+        return false;
+    };
+    for row in rows {
+        let active: Vec<&gtk4::Widget> = row
+            .iter()
+            .filter(|w| w.is_visible() && w.is_sensitive() && w.is_mapped() && w.is_focusable())
+            .collect();
+        if let Some(pos) = active
+            .iter()
+            .position(|w| **w == cur || cur.is_ancestor(*w) || w.is_ancestor(&cur))
+            && let Some(next_idx) = step_ring_index(Some(pos), active.len(), delta)
+        {
+            let _ = active[next_idx].grab_focus();
+            return true;
+        }
+    }
+    false
+}
+
+fn step_dynamic_focus_ring(
+    window: &gtk4::ApplicationWindow,
+    root: &gtk4::Box,
+    delta: i32,
+) {
+    let mut visible: Vec<gtk4::Widget> = Vec::with_capacity(32);
+    collect_focusable_widgets(root.upcast_ref(), &mut visible);
     if visible.is_empty() {
         return;
     }
     let cur_pos = GtkWindowExt::focus(window).and_then(|cur| {
         visible
             .iter()
-            .position(|w| **w == cur || cur.is_ancestor(*w) || w.is_ancestor(&cur))
+            .position(|w| *w == cur || cur.is_ancestor(w) || w.is_ancestor(&cur))
     });
-    let next_idx = match cur_pos {
-        Some(i) => (i as i32 + delta).rem_euclid(visible.len() as i32) as usize,
-        None => 0,
-    };
-    let _ = visible[next_idx].grab_focus();
+    if let Some(next_idx) = step_ring_index(cur_pos, visible.len(), delta as isize) {
+        let _ = visible[next_idx].grab_focus();
+    }
 }
 
 fn build_simple_bento_button(title: &str, subtitle: &str) -> (gtk4::Button, gtk4::Label, gtk4::Label) {
@@ -1216,10 +1604,147 @@ fn build_simple_bento_button(title: &str, subtitle: &str) -> (gtk4::Button, gtk4
     (btn, t, sub)
 }
 
+fn format_wifi_tile_subtitle(status: Option<&NetworkStatus>, loc: UiLocale) -> String {
+    match status {
+        Some(st) if !st.wifi_enabled => tr(loc, "无线已关闭", "Wi-Fi Off").to_string(),
+        Some(st) => st.active_ssid.clone().unwrap_or_else(|| {
+            if st.connected {
+                tr(loc, "有线网络在线", "Wired Connected").into()
+            } else {
+                tr(loc, "未连接", "Disconnected").into()
+            }
+        }),
+        None => tr(loc, "正在检测…", "Detecting…").to_string(),
+    }
+}
+
+fn format_bluetooth_tile_subtitle(
+    powered: bool,
+    devices: &[BluetoothDeviceInfo],
+    loc: UiLocale,
+) -> String {
+    if let Some(dev) = devices.iter().find(|d| d.connected) {
+        match dev.battery_percent {
+            Some(bat) => format!("{} · {bat}%", dev.name),
+            None => dev.name.clone(),
+        }
+    } else if powered {
+        tr(loc, "已开启 · 未连接", "On · Idle").to_string()
+    } else {
+        tr(loc, "已关闭", "Off").to_string()
+    }
+}
+
+fn format_bluetooth_device_row(dev: &BluetoothDeviceInfo, loc: UiLocale) -> String {
+    let bat_suffix = dev
+        .battery_percent
+        .map(|p| match loc {
+            UiLocale::ZhCn => format!(" · 电量 {p}%"),
+            UiLocale::EnUs => format!(" · {p}%"),
+        })
+        .unwrap_or_default();
+    format!(
+        "{}{}{}",
+        if dev.connected { "● " } else { "○ " },
+        dev.name,
+        bat_suffix
+    )
+}
+
 fn set_active_class(widget: &impl IsA<gtk4::Widget>, active: bool) {
     if active {
         widget.as_ref().add_css_class("active");
     } else {
         widget.as_ref().remove_css_class("active");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use selandia_design::validate_single_language_copy;
+    use selandia_ipc::UiLocale;
+    use selandia_sys::{BluetoothDeviceInfo, NetworkStatus};
+
+    use super::{
+        format_bluetooth_device_row, format_bluetooth_tile_subtitle, format_wifi_tile_subtitle,
+        step_ring_index,
+    };
+
+    #[test]
+    fn quick_deck_horizontal_bento_stepping_wraps_two_column_rows() {
+        assert_eq!(step_ring_index(None, 0, 1), None);
+        assert_eq!(step_ring_index(Some(0), 2, 1), Some(1));
+        assert_eq!(step_ring_index(Some(1), 2, 1), Some(0));
+        assert_eq!(step_ring_index(Some(0), 2, -1), Some(1));
+        assert_eq!(step_ring_index(Some(3), 4, 1), Some(0));
+    }
+
+    #[test]
+    fn quick_deck_toggle_tile_and_device_row_formatting_obeys_locale() {
+        assert_eq!(
+            format_wifi_tile_subtitle(None, UiLocale::ZhCn),
+            "正在检测…"
+        );
+        assert_eq!(
+            format_wifi_tile_subtitle(None, UiLocale::EnUs),
+            "Detecting…"
+        );
+        let wired = NetworkStatus {
+            nm_state: 70,
+            connected: true,
+            connectivity: 4,
+            primary_connection_type: "802-3-ethernet".to_string(),
+            wifi_enabled: true,
+            wifi_hardware_enabled: true,
+            active_ssid: None,
+            vpn_active: false,
+            active_vpn_names: Vec::new(),
+        };
+        assert_eq!(
+            format_wifi_tile_subtitle(Some(&wired), UiLocale::ZhCn),
+            "有线网络在线"
+        );
+        assert_eq!(
+            format_wifi_tile_subtitle(Some(&wired), UiLocale::EnUs),
+            "Wired Connected"
+        );
+
+        let dev = BluetoothDeviceInfo {
+            object_path: "/org/bluez/hci0/dev_AA".to_string(),
+            address: "AA:BB:CC:DD:EE:FF".to_string(),
+            name: "WH-1000XM5".to_string(),
+            icon: "audio-headphones".to_string(),
+            paired: true,
+            trusted: true,
+            connected: true,
+            battery_percent: Some(85),
+        };
+        assert_eq!(
+            format_bluetooth_tile_subtitle(true, std::slice::from_ref(&dev), UiLocale::ZhCn),
+            "WH-1000XM5 · 85%"
+        );
+        assert_eq!(
+            format_bluetooth_tile_subtitle(false, &[], UiLocale::ZhCn),
+            "已关闭"
+        );
+        let zh_row = format_bluetooth_device_row(&dev, UiLocale::ZhCn);
+        let en_row = format_bluetooth_device_row(&dev, UiLocale::EnUs);
+        assert_eq!(zh_row, "● WH-1000XM5 · 电量 85%");
+        assert_eq!(en_row, "● WH-1000XM5 · 85%");
+        assert_eq!(
+            validate_single_language_copy(
+                UiLocale::ZhCn,
+                &format_wifi_tile_subtitle(None, UiLocale::ZhCn)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_single_language_copy(
+                UiLocale::ZhCn,
+                &format_bluetooth_tile_subtitle(false, &[], UiLocale::ZhCn)
+            ),
+            Ok(())
+        );
+        assert_eq!(validate_single_language_copy(UiLocale::EnUs, &en_row), Ok(()));
     }
 }

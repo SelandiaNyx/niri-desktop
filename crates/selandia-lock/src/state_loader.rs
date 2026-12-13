@@ -125,13 +125,31 @@ pub fn load_visual_config_with_locale(
     wallpaper_override: Option<&Path>,
     locale_override: Option<UiLocale>,
 ) -> LockVisualConfig {
+    load_visual_config_with_overrides(
+        preset_override,
+        mode_override,
+        wallpaper_override,
+        locale_override,
+        None,
+    )
+}
+
+/// Load visual & locale configuration with optional explicit `UiLocale` and `CornerProfile` overrides.
+pub fn load_visual_config_with_overrides(
+    preset_override: Option<&str>,
+    mode_override: Option<ColorMode>,
+    wallpaper_override: Option<&Path>,
+    locale_override: Option<UiLocale>,
+    corner_profile_override: Option<CornerProfile>,
+) -> LockVisualConfig {
     let dir = state_dir();
-    load_visual_config_from_dir(
+    load_visual_config_from_dir_with_corner_profile(
         &dir,
         preset_override,
         mode_override,
         wallpaper_override,
         locale_override,
+        corner_profile_override,
     )
 }
 
@@ -143,6 +161,26 @@ pub fn load_visual_config_from_dir(
     mode_override: Option<ColorMode>,
     wallpaper_override: Option<&Path>,
     locale_override: Option<UiLocale>,
+) -> LockVisualConfig {
+    load_visual_config_from_dir_with_corner_profile(
+        dir,
+        preset_override,
+        mode_override,
+        wallpaper_override,
+        locale_override,
+        None,
+    )
+}
+
+/// Load visual & locale configuration from a specific state directory with an optional explicit
+/// `CornerProfile` override.
+pub fn load_visual_config_from_dir_with_corner_profile(
+    dir: &Path,
+    preset_override: Option<&str>,
+    mode_override: Option<ColorMode>,
+    wallpaper_override: Option<&Path>,
+    locale_override: Option<UiLocale>,
+    corner_profile_override: Option<CornerProfile>,
 ) -> LockVisualConfig {
     let lang_json: LanguageJson = fs::read_to_string(dir.join("language.json"))
         .ok()
@@ -181,11 +219,16 @@ pub fn load_visual_config_from_dir(
         .or_else(|| app_json.font_size.map(|px| px / 14.0));
     let mut theme =
         preset.resolve_with_overrides(mode, eye_care, reduced_motion, app_json.opacity, font_scale);
-    if let Some(profile) = app_json
-        .corner_profile
-        .as_deref()
-        .and_then(CornerProfile::from_slug)
-    {
+    if let Some(profile) = corner_profile_override.or_else(|| {
+        if preset_override.is_none() {
+            app_json
+                .corner_profile
+                .as_deref()
+                .and_then(CornerProfile::from_slug)
+        } else {
+            None
+        }
+    }) {
         theme = theme.with_corner_profile(profile);
     }
 
@@ -370,6 +413,56 @@ mod tests {
         assert_eq!(cfg.theme.preset_id, "miku_blueprint");
         assert_eq!(cfg.theme.mode, ColorMode::Light);
         assert!((cfg.theme.elevation.rail_opacity - 0.88).abs() < 1e-4);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn preset_override_preserves_preset_corner_profile_over_saved_appearance() {
+        let tmp = std::env::temp_dir().join(format!(
+            "selandia-lock-preset-corner-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            tmp.join("appearance.json"),
+            r#"{"preset":"miku_blueprint","corner_profile":"soft_tactile","color_mode":"dark"}"#,
+        )
+        .unwrap();
+
+        // Without --preset, saved appearance.json corner_profile applies.
+        let saved_cfg = load_visual_config_from_dir(&tmp, None, None, None, None);
+        assert_eq!(saved_cfg.theme.preset_id, "miku_blueprint");
+        assert_eq!(saved_cfg.theme.corner_profile, CornerProfile::SoftTactile);
+
+        // With --preset, the overridden preset retains its own canonical CornerProfile.
+        let preset_cfg =
+            load_visual_config_from_dir(&tmp, Some("nyx_architectural"), None, None, None);
+        let expected_nyx_profile = find_preset("nyx_architectural")
+            .unwrap()
+            .resolve(ColorMode::Dark, EyeCareMode::Comfort, false)
+            .corner_profile;
+        assert_eq!(preset_cfg.theme.preset_id, "nyx_architectural");
+        assert_eq!(preset_cfg.theme.corner_profile, expected_nyx_profile);
+        assert_ne!(expected_nyx_profile, CornerProfile::SoftTactile);
+
+        // Explicit --corner-profile override still takes precedence even alongside --preset.
+        let forced_cfg = load_visual_config_from_dir_with_corner_profile(
+            &tmp,
+            Some("nyx_architectural"),
+            None,
+            None,
+            None,
+            Some(CornerProfile::TechnicalChamfer),
+        );
+        assert_eq!(
+            forced_cfg.theme.corner_profile,
+            CornerProfile::TechnicalChamfer
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

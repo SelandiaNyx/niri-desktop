@@ -936,6 +936,10 @@ mod tests {
         let decoded: MonkeySuiteReport =
             serde_json::from_str(&disk_json).expect("deserialize monkey-report.json");
         assert_eq!(decoded, report);
+
+        assert!(monkey::write_report_atomic(Path::new(""), &report).is_err());
+        assert!(monkey::write_report_atomic(Path::new("/"), &report).is_err());
+        assert!(monkey::write_report_atomic(Path::new(".."), &report).is_err());
     }
 
     #[tokio::test]
@@ -1044,5 +1048,266 @@ mod tests {
                 .any(|(m, b)| m == "image/png" && b.starts_with(b"\x89PNG\r\n\x1a\n") && b.len() > 50),
             "corpus must include valid miniature PNG"
         );
+    }
+
+    #[test]
+    fn theme_reload_positional_dark_and_light_parse_polarity_without_preset() {
+        let dark_req = parse_cli_request(["theme-reload", "dark"]).unwrap();
+        assert_eq!(
+            dark_req,
+            DaemonRequest::reload_theme_simple(None, Some(true))
+        );
+
+        let light_req = parse_cli_request(["theme-reload", "light"]).unwrap();
+        assert_eq!(
+            light_req,
+            DaemonRequest::reload_theme_simple(None, Some(false))
+        );
+
+        let both_req = parse_cli_request(["theme-reload", "nyx-architectural", "light"]).unwrap();
+        assert_eq!(
+            both_req,
+            DaemonRequest::reload_theme_simple(Some("nyx_architectural".into()), Some(false))
+        );
+    }
+
+    #[tokio::test]
+    async fn actions_offline_and_error_paths_fail_gracefully() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let unique = std::env::temp_dir().join(format!(
+            "selandia-ctl-offline-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&unique);
+        let empty_bin = unique.join("empty-bin");
+        let missing_sock = unique.join("missing-daemon.sock");
+        std::fs::create_dir_all(&empty_bin).unwrap();
+        let empty_path = empty_bin.to_string_lossy().into_owned();
+
+        // 1. Missing socket + empty search path returns explicit LockFallbackUnavailable
+        let lock_err = prepare_lock_with_fallback(&missing_sock, Some(&empty_path))
+            .await
+            .expect_err("lock without daemon or fallback binary must error");
+        assert!(matches!(lock_err, CtlError::LockFallbackUnavailable { .. }));
+
+        // 2. Daemon returning Error falls back to `selandia-lock` when present in PATH
+        let err_sock = unique.join("err-daemon.sock");
+        let (ev_tx, _) = tokio::sync::broadcast::channel::<selandia_ipc::DaemonEvent>(4);
+        let listener = selandia_ipc::bind_unix_listener(&err_sock).await.unwrap();
+        let err_srv = selandia_ipc::spawn_ipc_server(listener, ev_tx, |_req| async {
+            selandia_ipc::DaemonResponse::Error {
+                code: selandia_ipc::ErrorCode::SubsystemUnavailable,
+                message: "lock unavailable in test".into(),
+            }
+        });
+        let fake_lock = empty_bin.join("selandia-lock");
+        std::fs::write(&fake_lock, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_lock, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let outcome = prepare_lock_with_fallback(&err_sock, Some(&empty_path))
+            .await
+            .unwrap();
+        assert_eq!(outcome, LockOutcome::ExecFallback(fake_lock));
+        err_srv.abort();
+
+        // 3. `parse_niri_picked_color` rejects malformed/missing/short/non-numeric JSON
+        assert!(parse_niri_picked_color("{bad").is_err());
+        assert!(parse_niri_picked_color(r#"{"foo":[1,2,3]}"#).is_err());
+        assert!(parse_niri_picked_color(r#"{"rgb":[0.5,0.5]}"#).is_err());
+        assert!(parse_niri_picked_color(r#"{"rgb":["bad",0,0]}"#).is_err());
+
+        // 4. `resolve_launch_plan` errors when no launcher exists in PATH
+        assert!(resolve_launch_plan(LaunchCategory::Browser, &[], Some(&empty_path), false).is_err());
+
+        let _ = std::fs::remove_dir_all(&unique);
+    }
+
+    #[tokio::test]
+    async fn volume_and_brightness_cli_parsing_and_set_execution_are_consistent() {
+        // 1. CLI parser rejects trailing extra tokens, out-of-range percents, and invalid steps
+        assert!(parse_cli(["volume", "up", "5", "extra"]).is_err());
+        assert!(parse_cli(["volume", "set", "151"]).is_err());
+        assert!(parse_cli(["volume", "mute", "extra"]).is_err());
+        assert!(parse_cli(["brightness", "down", "0"]).is_err());
+        assert!(parse_cli(["brightness", "set", "101"]).is_err());
+        assert!(parse_cli(["brightness", "set", "50", "extra"]).is_err());
+
+        // 2. Stepped `volume set` & `brightness set` converge accurately in both Human & Json modes
+        let harness = MockShellHarness::spawn(false, FaultInjection::default()).await;
+        for (args, expected_vol, expected_bright) in [
+            (["--json", "volume", "set", "85"].as_slice(), 85, 100),
+            (["brightness", "set", "42"].as_slice(), 85, 42),
+            (["volume", "down", "10"].as_slice(), 75, 42),
+            (["--json", "brightness", "up", "8%"].as_slice(), 75, 50),
+        ] {
+            let mut inv = parse_cli(args.iter().copied()).unwrap();
+            inv.socket_path = Some(harness.socket_path.clone());
+            execute_invocation(inv).await.unwrap();
+            let snap = harness.state.lock().await;
+            assert_eq!(snap.snapshot.audio_volume_percent, expected_vol);
+            assert_eq!(snap.snapshot.brightness_percent, expected_bright);
+        }
+
+        // 3. Protocol mismatch / daemon Error in `volume set` fails closed (never silently delta=0)
+        let unique = std::env::temp_dir().join(format!(
+            "selandia-ctl-set-err-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&unique);
+        std::fs::create_dir_all(&unique).unwrap();
+        let bad_sock = unique.join("bad-daemon.sock");
+        let (ev_tx, _) = tokio::sync::broadcast::channel::<selandia_ipc::DaemonEvent>(4);
+        let listener = selandia_ipc::bind_unix_listener(&bad_sock).await.unwrap();
+        let bad_srv = selandia_ipc::spawn_ipc_server(listener, ev_tx, |_req| async {
+            selandia_ipc::DaemonResponse::Ack {
+                message: "wrong variant".into(),
+            }
+        });
+        let mut bad_inv = parse_cli(["--json", "volume", "set", "60"]).unwrap();
+        bad_inv.socket_path = Some(bad_sock);
+        let err = execute_invocation(bad_inv)
+            .await
+            .expect_err("non-StateSnapshot response must fail closed");
+        assert!(matches!(err, CtlError::Ipc { .. }));
+
+        bad_srv.abort();
+        let _ = std::fs::remove_dir_all(&unique);
+    }
+
+    #[test]
+    fn cli_command_builders_monkey_percentiles_and_report_validation_work() {
+        use monkey::{LatencyTracker, MonkeySuiteReport, write_report_atomic};
+
+        // 1. LatencyTracker exact percentile / edge-case aggregation
+        let empty = LatencyTracker::default().summarize();
+        assert_eq!(empty.count, 0);
+        assert_eq!(empty.p95_us, 0);
+        assert_eq!(empty.p99_us, 0);
+
+        let mut single = LatencyTracker::with_capacity(1);
+        single.record_us(420);
+        let s1 = single.summarize();
+        assert_eq!((s1.count, s1.min_us, s1.p50_us, s1.p95_us, s1.p99_us, s1.max_us), (1, 420, 420, 420, 420, 420));
+
+        let mut tracker = LatencyTracker::with_capacity(100);
+        for v in 1..=100_u64 {
+            tracker.record_us(v * 10);
+        }
+        let summary = tracker.summarize();
+        assert_eq!(summary.count, 100);
+        assert_eq!(summary.min_us, 10);
+        assert_eq!(summary.mean_us, 505);
+        assert_eq!(summary.p50_us, 500);
+        assert_eq!(summary.p95_us, 950);
+        assert_eq!(summary.p99_us, 990);
+        assert_eq!(summary.max_us, 1000);
+
+        // 2. CLI parser builders for events, dock-edge, osd, and studio tabs + invalid paths
+        assert_eq!(
+            parse_cli(["events", "--count", "25"]).unwrap().command,
+            CliCommand::Events { limit: Some(25) }
+        );
+        assert!(parse_cli(["events", "--count", "bad"]).is_err());
+        assert_eq!(
+            parse_cli_request(["dock-edge", "bottom"]).unwrap(),
+            DaemonRequest::SetDockEdge {
+                edge: DockEdge::Bottom
+            }
+        );
+        assert_eq!(
+            parse_cli_request(["osd", "volume", "72"]).unwrap(),
+            DaemonRequest::Osd(OsdPayload::Volume {
+                percent: 72,
+                muted: false,
+                device_label: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_request(["record"]).unwrap(),
+            DaemonRequest::ScreenRecordToggle
+        );
+        assert_eq!(
+            parse_cli_request(["ocr"]).unwrap(),
+            DaemonRequest::OcrCapture
+        );
+
+        // 3. write_report_atomic rejects empty/root filename cleanly
+        let dummy_rep = MonkeySuiteReport {
+            passed: true,
+            seed: 1,
+            rounds: 1,
+            daemon_pid_initial: 1,
+            daemon_pid_final: 1,
+            baseline_rss_kib: 0,
+            final_rss_kib: 0,
+            rss_delta_kib: 0,
+            baseline_open_fds: 0,
+            final_open_fds: 0,
+            fd_delta: 0,
+            total_operations: 0,
+            total_duration_ms: 0,
+            overall_latency: summary,
+            dbus_notifications_sent: 0,
+            dbus_notifications_closed: 0,
+            sni_tray_items_tested: 0,
+            wayland_keyboard_gate_verified: false,
+            dock_edges_exercised: Vec::new(),
+            locales_exercised: Vec::new(),
+            presets_exercised: Vec::new(),
+            corner_profiles_exercised: Vec::new(),
+            gtk_warnings: Vec::new(),
+            thresholds: monkey::MonkeyThresholds::default(),
+            stages: Vec::new(),
+            failures: Vec::new(),
+        };
+        assert!(write_report_atomic(std::path::Path::new(""), &dummy_rep).is_err());
+        assert!(write_report_atomic(std::path::Path::new("/"), &dummy_rep).is_err());
+    }
+
+    #[tokio::test]
+    async fn offline_socket_diagnostics_and_json_status_errors_propagate_cleanly() {
+        let missing_sock = std::path::PathBuf::from("/tmp/selandia-nonexistent-ctl-test.sock");
+        let mut offline_inv = parse_cli(["--json", "ping"]).unwrap();
+        offline_inv.socket_path = Some(missing_sock.clone());
+        let err = execute_invocation(offline_inv)
+            .await
+            .expect_err("offline socket must return Ipc error");
+        let err_msg = err.to_string();
+        assert!(err_msg.contains("selandia-nonexistent-ctl-test.sock"));
+
+        // JSON perf-status / record-status consistently propagate DaemonResponse::Error
+        let unique = std::env::temp_dir().join(format!(
+            "selandia-ctl-json-status-err-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&unique);
+        std::fs::create_dir_all(&unique).unwrap();
+        let sock = unique.join("daemon.sock");
+        let (ev_tx, _) = tokio::sync::broadcast::channel::<selandia_ipc::DaemonEvent>(4);
+        let listener = selandia_ipc::bind_unix_listener(&sock).await.unwrap();
+        let srv = selandia_ipc::spawn_ipc_server(listener, ev_tx, |_req| async {
+            selandia_ipc::DaemonResponse::Error {
+                code: selandia_ipc::ErrorCode::SubsystemUnavailable,
+                message: "status unavailable".into(),
+            }
+        });
+
+        for args in [vec!["--json", "perf-status"], vec!["--json", "record", "status"]] {
+            let mut inv = parse_cli(args).unwrap();
+            inv.socket_path = Some(sock.clone());
+            let err = execute_invocation(inv)
+                .await
+                .expect_err("DaemonResponse::Error must return CtlError::Daemon");
+            assert!(matches!(
+                err,
+                CtlError::Daemon {
+                    code: selandia_ipc::ErrorCode::SubsystemUnavailable,
+                    ..
+                }
+            ));
+        }
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&unique);
     }
 }

@@ -7,16 +7,18 @@ set -euo pipefail
 
 mode="dry-run"
 execute=false
+porcelain_cleanup=false
 
 usage() {
     cat <<'HELP'
-Usage: ./tools/system_optimize.sh [--dry-run|--cleanup|--install|--all] [--execute]
+Usage: ./tools/system_optimize.sh [--dry-run|--cleanup|--install|--all|--porcelain-cleanup] [--execute]
 
-  --dry-run   Inspect and print exact sudo pacman commands without executing sudo (default)
-  --cleanup   Target obsolete packages superseded by Native Rust Nyx Spatial Architecture
-  --install   Target curated optional official Arch experience packages
-  --all       Target both cleanup and optional experience packages
-  --execute   Interactively invoke sudo pacman (never run unprompted without --execute)
+  --dry-run            Inspect and print exact sudo pacman commands without executing sudo (default)
+  --cleanup            Target obsolete packages superseded by Native Rust Nyx Spatial Architecture
+  --install            Target curated optional official Arch experience packages
+  --all                Target both cleanup and optional experience packages
+  --porcelain-cleanup  Print machine-readable TSV cleanup records (REMOVE/RETAIN/FALLBACK) without sudo
+  --execute            Interactively invoke sudo pacman (never run unprompted without --execute)
 HELP
 }
 
@@ -25,18 +27,43 @@ for arg in "$@"; do
         --all) mode="all" ;;
         --cleanup) mode="cleanup" ;;
         --install) mode="install" ;;
+        --porcelain-cleanup)
+            mode="cleanup"
+            porcelain_cleanup=true
+            ;;
         --dry-run) execute=false ;;
-        --execute) execute=true ;;
+        --execute)
+            execute=true
+            ;;
         -h|--help) usage; exit 0 ;;
         *) printf 'Unknown option: %s\n' "$arg" >&2; usage >&2; exit 2 ;;
     esac
 done
 
+if "${porcelain_cleanup}"; then
+    if "${execute}"; then
+        printf 'Conflicting options: --porcelain-cleanup cannot be combined with --execute.\n' >&2
+        exit 2
+    fi
+    if [[ "${mode}" != "cleanup" ]]; then
+        printf 'Conflicting options: --porcelain-cleanup cannot be combined with --install or --all.\n' >&2
+        exit 2
+    fi
+fi
+
 if [[ "${mode}" == "dry-run" ]]; then
     mode="all"
 fi
 
+if ! command -v pacman >/dev/null 2>&1; then
+    if ! "${porcelain_cleanup}"; then
+        printf 'pacman not found; skipping Arch package inspection.\n'
+    fi
+    exit 0
+fi
+
 # Superseded by selandia-shell, selandia-studio, selandia-ctl, selandia-lock, and selandia-wayland
+# Note: grim/slurp are actively required for OCR & region capture; swaylock is tracked separately as an emergency fallback.
 OBSOLETE_CANDIDATES=(
     eww
     gtk-layer-shell
@@ -44,7 +71,6 @@ OBSOLETE_CANDIDATES=(
     swaync
     swaybg
     swayidle
-    swaylock
     cliphist
     wlsunset
     python-gobject
@@ -59,10 +85,12 @@ OBSOLETE_CANDIDATES=(
     playerctl
     bluez-utils
     brightnessctl
-    grim
-    slurp
     hyprpicker
     nwg-displays
+)
+
+FALLBACK_CANDIDATES=(
+    swaylock
 )
 
 BOOST_PACKAGES=(
@@ -72,7 +100,10 @@ BOOST_PACKAGES=(
     btop
     nvtop
     gpu-screen-recorder
+    tesseract
+    tesseract-data-eng
     tesseract-data-chi_sim
+    xdg-desktop-portal-gnome
     lsp-plugins-lv2
 )
 
@@ -83,12 +114,16 @@ for pkg in "${OBSOLETE_CANDIDATES[@]}"; do
     fi
 done
 
+retained_notes=()
 # Iteratively prune candidates still required by any installed package outside candidate_set.
 changed=true
 while "${changed}"; do
     changed=false
+    (( ${#candidate_set[@]} > 0 )) || break
     for pkg in "${!candidate_set[@]}"; do
-        req_line="$(LC_ALL=C pacman -Qi -- "${pkg}" | awk -F': ' '/^Required By/{print $2}')"
+        pkg_info="$(LC_ALL=C pacman -Qi -- "${pkg}" 2>/dev/null || true)"
+        [[ -n "${pkg_info}" ]] || continue
+        req_line="$(LC_ALL=C awk -F': ' '/^Required By/{print $2; exit}' <<< "${pkg_info}")"
         if [[ -z "${req_line}" || "${req_line}" == "None" ]]; then
             continue
         fi
@@ -100,7 +135,7 @@ while "${changed}"; do
             fi
         done
         if (( ${#external_deps[@]} > 0 )); then
-            printf '[retain] %s is still required by user applications: %s\n' "${pkg}" "${external_deps[*]}"
+            retained_notes+=("${pkg}"$'\t'"${external_deps[*]}")
             unset "candidate_set[${pkg}]"
             changed=true
         fi
@@ -112,6 +147,35 @@ for pkg in "${OBSOLETE_CANDIDATES[@]}"; do
     if [[ -n "${candidate_set[${pkg}]+present}" ]]; then
         to_remove+=("${pkg}")
     fi
+done
+
+fallback_installed=()
+for pkg in "${FALLBACK_CANDIDATES[@]}"; do
+    if pacman -Q -- "${pkg}" >/dev/null 2>&1; then
+        fallback_installed+=("${pkg}")
+    fi
+done
+
+if "${porcelain_cleanup}"; then
+    for pkg in "${to_remove[@]}"; do
+        printf 'REMOVE\t%s\n' "${pkg}"
+    done
+    for note in "${retained_notes[@]}"; do
+        printf 'RETAIN\t%s\n' "${note}"
+    done
+    for pkg in "${fallback_installed[@]}"; do
+        printf 'FALLBACK\t%s\n' "${pkg}"
+    done
+    exit 0
+fi
+
+for note in "${retained_notes[@]}"; do
+    pkg="${note%%$'\t'*}"
+    deps="${note#*$'\t'}"
+    printf '[retain] %s is still required by user applications: %s\n' "${pkg}" "${deps}"
+done
+for pkg in "${fallback_installed[@]}"; do
+    printf '[fallback] %s is kept as emergency lock fallback for selandia-ctl (remove manually only after verifying selandia-lock)\n' "${pkg}"
 done
 
 to_install=()

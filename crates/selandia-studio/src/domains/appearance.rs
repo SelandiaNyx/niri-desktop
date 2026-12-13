@@ -8,6 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gtk4::prelude::*;
 use selandia_design::{ColorMode, CornerProfile, EyeCareMode, Rgb, all_presets, tr};
@@ -15,10 +16,10 @@ use selandia_ipc::{DockEdge, UiLocale};
 use selandia_sys::{LanguageConfigFile, read_system_timezone};
 
 use crate::domains::{
-    DomainCoordinator, build_domain_hero, build_section_card, configure_ellipsize,
-    create_domain_scroller, make_pill_button, set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, build_domain_hero, build_section_card, configure_ellipsize,
+    create_domain_scroller, make_pill_button, set_badge_state, set_pill_active, set_pointer,
 };
-use crate::runtime::{StudioInitialData, StudioRuntime};
+use crate::runtime::{EcoSyncState, StudioInitialData, StudioRuntime};
 use crate::style::archetype_labels;
 
 pub fn build_appearance_domain(
@@ -156,12 +157,19 @@ pub fn build_appearance_domain(
     wcag_badge.add_css_class("nyx-badge-ok");
     preset_actions.append(&wcag_badge);
 
-    // Row A: UI Language + Dark/Light Polarity + Eye-Care
-    let row_lang_mode = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-    row_lang_mode.set_hexpand(true);
+    // Row A: UI Language + Dark/Light Polarity + Eye-Care (wrapping FlowBox avoids horizontal overflow)
+    let row_lang_mode = gtk4::FlowBox::builder()
+        .min_children_per_line(1)
+        .max_children_per_line(3)
+        .selection_mode(gtk4::SelectionMode::None)
+        .column_spacing(12)
+        .row_spacing(8)
+        .homogeneous(false)
+        .hexpand(true)
+        .build();
 
     let lang_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    let lang_lbl = gtk4::Label::new(Some(tr(loc, "界面语言：", "Language:")));
+    let lang_lbl = gtk4::Label::new(Some(tr(loc, "界面语言", "Language")));
     lang_lbl.add_css_class("nyx-caption");
     let btn_lang_zh = make_pill_button(
         tr(loc, "简体中文", "Simplified Chinese"),
@@ -173,7 +181,7 @@ pub fn build_appearance_domain(
     lang_box.append(&btn_lang_en);
 
     let mode_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    let mode_lbl = gtk4::Label::new(Some(tr(loc, "明暗模式：", "Mode:")));
+    let mode_lbl = gtk4::Label::new(Some(tr(loc, "明暗模式", "Mode")));
     mode_lbl.add_css_class("nyx-caption");
     let btn_dark = make_pill_button(ColorMode::Dark.label(loc), init_cfg.mode == ColorMode::Dark);
     let btn_light =
@@ -183,7 +191,7 @@ pub fn build_appearance_domain(
     mode_box.append(&btn_light);
 
     let eye_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    let eye_lbl = gtk4::Label::new(Some(tr(loc, "护眼色调：", "Eye Care:")));
+    let eye_lbl = gtk4::Label::new(Some(tr(loc, "护眼色调", "Eye Care")));
     eye_lbl.add_css_class("nyx-caption");
     let btn_eye_std = make_pill_button(
         EyeCareMode::Standard.label(loc),
@@ -202,17 +210,29 @@ pub fn build_appearance_domain(
     eye_box.append(&btn_eye_com);
     eye_box.append(&btn_eye_warm);
 
-    row_lang_mode.append(&lang_box);
-    row_lang_mode.append(&mode_box);
-    row_lang_mode.append(&eye_box);
+    for item in [&lang_box, &mode_box, &eye_box] {
+        row_lang_mode.insert(item, -1);
+    }
+    let mut flow_idx = 0;
+    while let Some(child) = row_lang_mode.child_at_index(flow_idx) {
+        child.set_focusable(false);
+        flow_idx += 1;
+    }
     preset_body.append(&row_lang_mode);
 
     // Row B: 4-Way Nyx Rail DockEdge (`Left` / `Right` / `Top` / `Bottom`) + Reduced Motion Switch
-    let row_edge_motion = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-    row_edge_motion.set_hexpand(true);
+    let row_edge_motion = gtk4::FlowBox::builder()
+        .min_children_per_line(1)
+        .max_children_per_line(2)
+        .selection_mode(gtk4::SelectionMode::None)
+        .column_spacing(12)
+        .row_spacing(8)
+        .homogeneous(false)
+        .hexpand(true)
+        .build();
 
     let edge_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    let edge_lbl = gtk4::Label::new(Some(tr(loc, "侧栏停靠方向：", "Dock Position:")));
+    let edge_lbl = gtk4::Label::new(Some(tr(loc, "侧栏停靠方向", "Dock Position")));
     edge_lbl.add_css_class("nyx-caption");
     edge_box.append(&edge_lbl);
 
@@ -224,9 +244,6 @@ pub fn build_appearance_domain(
         edge_buttons.borrow_mut().push((edge, btn));
     }
 
-    let motion_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    motion_spacer.set_hexpand(true);
-
     let motion_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let motion_lbl = gtk4::Label::new(Some(tr(loc, "减弱动态效果", "Reduced Motion")));
     motion_lbl.add_css_class("nyx-caption");
@@ -234,13 +251,25 @@ pub fn build_appearance_domain(
         .active(init_cfg.reduced_motion)
         .valign(gtk4::Align::Center)
         .build();
+    motion_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        motion_lbl.upcast_ref(),
+    ])]);
+    motion_switch.set_tooltip_text(Some(tr(
+        loc,
+        "关闭界面平滑过渡动画并缩短提示展示延迟",
+        "Disable smooth CSS/revealer transitions across Studio and Shell",
+    )));
     set_pointer(&motion_switch);
     motion_box.append(&motion_lbl);
     motion_box.append(&motion_switch);
 
-    row_edge_motion.append(&edge_box);
-    row_edge_motion.append(&motion_spacer);
-    row_edge_motion.append(&motion_box);
+    row_edge_motion.insert(&edge_box, -1);
+    row_edge_motion.insert(&motion_box, -1);
+    let mut edge_flow_idx = 0;
+    while let Some(child) = row_edge_motion.child_at_index(edge_flow_idx) {
+        child.set_focusable(false);
+        edge_flow_idx += 1;
+    }
     preset_body.append(&row_edge_motion);
 
     // Row C: Surface Opacity (`65%..100%`) & Font Scale (`85%..135%`) Sliders
@@ -260,6 +289,17 @@ pub fn build_appearance_domain(
     op_scale.add_css_class("nyx-tactile-slider");
     op_scale.set_draw_value(false);
     op_scale.set_hexpand(true);
+    op_scale.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "面板不透明度",
+        "Surface Opacity",
+    ))]);
+    op_scale.set_tooltip_text(Some(tr(
+        loc,
+        "调节 Studio、侧栏与悬浮面板背景不透明度 (65%–100%)",
+        "Adjust Studio, Rail, and Deck surface opacity (65%–100%)",
+    )));
+    set_pointer(&op_scale);
     let op_val_lbl = gtk4::Label::new(Some(&format!("{init_op_pct:.0}%")));
     op_val_lbl.add_css_class("nyx-metric-sm");
     op_val_lbl.set_width_chars(5);
@@ -276,6 +316,17 @@ pub fn build_appearance_domain(
     fs_scale.add_css_class("nyx-tactile-slider");
     fs_scale.set_draw_value(false);
     fs_scale.set_hexpand(true);
+    fs_scale.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "界面字号缩放",
+        "Font Scale",
+    ))]);
+    fs_scale.set_tooltip_text(Some(tr(
+        loc,
+        "按比例缩放界面基准字体大小 (85%–135%)",
+        "Scale base UI typography proportionally (85%–135%)",
+    )));
+    set_pointer(&fs_scale);
     let fs_val_lbl = gtk4::Label::new(Some(&format!("{init_fs_pct:.0}%")));
     fs_val_lbl.add_css_class("nyx-metric-sm");
     fs_val_lbl.set_width_chars(5);
@@ -287,6 +338,133 @@ pub fn build_appearance_domain(
     sliders_grid.attach(&fs_box, 1, 0, 1, 1);
     preset_body.append(&sliders_grid);
 
+    // Live Typography, Action & Surface Elevation Preview Strip
+    let preview_outer = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    preview_outer.add_css_class("nyx-rail-footer-card");
+    let prev_hdr_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let prev_title = gtk4::Label::new(Some(tr(
+        loc,
+        "实时排版与层级预览",
+        "LIVE TYPOGRAPHY & ELEVATION PREVIEW",
+    )));
+    prev_title.add_css_class("nyx-overline");
+    prev_title.set_halign(gtk4::Align::Start);
+    prev_title.set_hexpand(true);
+    let prev_meta = gtk4::Label::new(Some(&match loc {
+        UiLocale::ZhCn => format!(
+            "字号 {:.0}% · 不透明度 {:.0}%",
+            init_cfg.font_scale * 100.0,
+            init_cfg
+                .opacity_override
+                .unwrap_or(init_cfg.resolved.elevation.studio_opacity)
+                * 100.0
+        ),
+        UiLocale::EnUs => format!(
+            "Scale {:.0}% · Opacity {:.0}%",
+            init_cfg.font_scale * 100.0,
+            init_cfg
+                .opacity_override
+                .unwrap_or(init_cfg.resolved.elevation.studio_opacity)
+                * 100.0
+        ),
+    }));
+    prev_meta.add_css_class("nyx-badge");
+    prev_meta.add_css_class("nyx-tabular");
+    prev_hdr_row.append(&prev_title);
+    prev_hdr_row.append(&prev_meta);
+
+    {
+        let meta_weak = prev_meta.downgrade();
+        coord.on_theme_changed(move |new_cfg| {
+            if let Some(lbl) = meta_weak.upgrade() {
+                lbl.set_text(&match new_cfg.locale {
+                    UiLocale::ZhCn => format!(
+                        "字号 {:.0}% · 不透明度 {:.0}%",
+                        new_cfg.font_scale * 100.0,
+                        new_cfg
+                            .opacity_override
+                            .unwrap_or(new_cfg.resolved.elevation.studio_opacity)
+                            * 100.0
+                    ),
+                    UiLocale::EnUs => format!(
+                        "Scale {:.0}% · Opacity {:.0}%",
+                        new_cfg.font_scale * 100.0,
+                        new_cfg
+                            .opacity_override
+                            .unwrap_or(new_cfg.resolved.elevation.studio_opacity)
+                            * 100.0
+                    ),
+                });
+            }
+        });
+    }
+
+    let prev_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    prev_card.add_css_class("nyx-subcard");
+    let prev_text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+    prev_text_col.set_hexpand(true);
+    let prev_headline = gtk4::Label::new(Some(tr(
+        loc,
+        "桌面空间设计系统与等宽数字样本",
+        "Spatial Surface Design & Tabular Readout",
+    )));
+    prev_headline.add_css_class("nyx-section-title");
+    prev_headline.set_halign(gtk4::Align::Start);
+    let prev_body = gtk4::Label::new(Some(tr(
+        loc,
+        "正文层级在低、卡片、高浮层三阶表面保持清晰对比度。",
+        "Body copy maintains crisp readability across low, card, and elevated surfaces.",
+    )));
+    prev_body.add_css_class("nyx-caption");
+    prev_body.set_halign(gtk4::Align::Start);
+    prev_body.set_wrap(true);
+    prev_body.set_xalign(0.0);
+    let prev_mono = gtk4::Label::new(Some("3840x2160 @ 160Hz · 01:23:45 · WCAG AAA"));
+    prev_mono.add_css_class("nyx-metric-sm");
+    prev_mono.set_halign(gtk4::Align::Start);
+    prev_text_col.append(&prev_headline);
+    prev_text_col.append(&prev_body);
+    prev_text_col.append(&prev_mono);
+
+    let prev_samples_col = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    prev_samples_col.set_valign(gtk4::Align::Center);
+    let prev_btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    prev_btn_row.set_halign(gtk4::Align::End);
+    let prev_primary = gtk4::Label::new(Some(tr(loc, "主操作", "Primary")));
+    prev_primary.add_css_class("nyx-action-primary");
+    prev_primary.set_can_target(false);
+    let prev_danger = gtk4::Label::new(Some(tr(loc, "危险操作", "Danger")));
+    prev_danger.add_css_class("nyx-action-danger");
+    prev_danger.set_can_target(false);
+    prev_btn_row.append(&prev_primary);
+    prev_btn_row.append(&prev_danger);
+
+    let prev_badge_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    prev_badge_row.set_halign(gtk4::Align::End);
+    let prev_ok = gtk4::Label::new(Some(tr(loc, "正常", "Healthy")));
+    prev_ok.add_css_class("nyx-badge");
+    prev_ok.add_css_class("nyx-badge-ok");
+    prev_ok.set_can_target(false);
+    let prev_warn = gtk4::Label::new(Some(tr(loc, "警告", "Warning")));
+    prev_warn.add_css_class("nyx-badge");
+    prev_warn.add_css_class("nyx-badge-warn");
+    prev_warn.set_can_target(false);
+    let prev_err = gtk4::Label::new(Some(tr(loc, "异常", "Error")));
+    prev_err.add_css_class("nyx-badge");
+    prev_err.add_css_class("nyx-badge-err");
+    prev_err.set_can_target(false);
+    prev_badge_row.append(&prev_ok);
+    prev_badge_row.append(&prev_warn);
+    prev_badge_row.append(&prev_err);
+
+    prev_samples_col.append(&prev_btn_row);
+    prev_samples_col.append(&prev_badge_row);
+    prev_card.append(&prev_text_col);
+    prev_card.append(&prev_samples_col);
+    preview_outer.append(&prev_hdr_row);
+    preview_outer.append(&prev_card);
+    preset_body.append(&preview_outer);
+
     // 3x6 Grid of ALL 18 Curated WCAG AAA Presets
     let preset_grid = gtk4::Grid::builder()
         .column_spacing(10)
@@ -295,7 +473,12 @@ pub fn build_appearance_domain(
         .hexpand(true)
         .build();
 
-    type PresetButtonItem = (&'static str, gtk4::Button, gtk4::DrawingArea);
+    type PresetButtonItem = (
+        &'static str,
+        gtk4::Button,
+        gtk4::DrawingArea,
+        Rc<RefCell<selandia_design::ResolvedTheme>>,
+    );
     let preset_buttons: Rc<RefCell<Vec<PresetButtonItem>>> = Rc::new(RefCell::new(Vec::new()));
 
     for (idx, preset) in all_presets().iter().enumerate() {
@@ -314,7 +497,7 @@ pub fn build_appearance_domain(
         p_title.add_css_class("nyx-nav-title");
         p_title.set_halign(gtk4::Align::Start);
         p_title.set_hexpand(true);
-        configure_ellipsize(&p_title, 20);
+        configure_ellipsize(&p_title, 16);
 
         let p_tag = gtk4::Label::new(Some(preset.corner_profile.label(loc)));
         p_tag.add_css_class("nyx-badge");
@@ -324,18 +507,21 @@ pub fn build_appearance_domain(
         let p_tagline = gtk4::Label::new(Some(preset.tagline(loc)));
         p_tagline.add_css_class("nyx-caption");
         p_tagline.set_halign(gtk4::Align::Start);
-        configure_ellipsize(&p_tagline, 32);
+        configure_ellipsize(&p_tagline, 24);
 
         let swatch_bar = gtk4::DrawingArea::builder()
-            .content_width(180)
-            .content_height(18)
+            .content_width(136)
+            .content_height(38)
             .hexpand(true)
             .build();
-        let rt_swatch = runtime.clone();
-        let preset_copy = *preset;
+        let cached_resolved = Rc::new(RefCell::new(preset.resolve(
+            init_cfg.mode,
+            init_cfg.eye_care,
+            false,
+        )));
+        let cached_draw = Rc::clone(&cached_resolved);
         swatch_bar.set_draw_func(move |_area, cr, w, h| {
-            let cfg = rt_swatch.theme_state.borrow();
-            let resolved = preset_copy.resolve(cfg.mode, cfg.eye_care, false);
+            let resolved = cached_draw.borrow();
             draw_palette_strip(cr, f64::from(w), f64::from(h), &resolved);
         });
 
@@ -347,7 +533,7 @@ pub fn build_appearance_domain(
         preset_grid.attach(&p_btn, (idx % 3) as i32, (idx / 3) as i32, 1, 1);
         preset_buttons
             .borrow_mut()
-            .push((preset.id, p_btn, swatch_bar));
+            .push((preset.id, p_btn, swatch_bar, cached_resolved));
     }
 
     preset_body.append(&preset_grid);
@@ -398,6 +584,8 @@ pub fn build_appearance_domain(
         .hexpand(true)
         .build();
 
+    let eco_chip_labels: Rc<RefCell<Vec<(&'static str, gtk4::Label)>>> =
+        Rc::new(RefCell::new(Vec::new()));
     for target_name in eco_targets {
         let chip = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         chip.add_css_class("nyx-subcard");
@@ -405,12 +593,14 @@ pub fn build_appearance_domain(
         name_lbl.add_css_class("nyx-nav-title");
         name_lbl.set_halign(gtk4::Align::Start);
         name_lbl.set_hexpand(true);
-        let ok_lbl = gtk4::Label::new(Some(tr(loc, "已同步", "Synced")));
-        ok_lbl.add_css_class("nyx-badge");
-        ok_lbl.add_css_class("nyx-badge-ok");
+        let status_lbl = gtk4::Label::new(Some(tr(loc, "检测中…", "Checking…")));
+        status_lbl.add_css_class("nyx-badge");
         chip.append(&name_lbl);
-        chip.append(&ok_lbl);
+        chip.append(&status_lbl);
         eco_flow.insert(&chip, -1);
+        eco_chip_labels
+            .borrow_mut()
+            .push((target_name, status_lbl));
     }
 
     let sync_status_lbl = gtk4::Label::new(Some(tr(
@@ -426,8 +616,61 @@ pub fn build_appearance_domain(
     eco_body.append(&sync_status_lbl);
     page.append(&eco_card);
 
+    type EcoStatusApplier = Rc<dyn Fn(Vec<(&'static str, EcoSyncState)>, UiLocale)>;
+    let apply_eco_statuses: EcoStatusApplier = {
+        let chips_ref = Rc::clone(&eco_chip_labels);
+        Rc::new(move |statuses: Vec<(&'static str, EcoSyncState)>, cur_loc: UiLocale| {
+            let chips = chips_ref.borrow();
+            for (target_name, st) in statuses {
+                if let Some((_, lbl)) = chips.iter().find(|(n, _)| *n == target_name) {
+                    match st {
+                        EcoSyncState::Synced(path) => {
+                            set_badge_state(
+                                lbl,
+                                BadgeKind::Ok,
+                                tr(cur_loc, "已同步", "Synced"),
+                            );
+                            lbl.set_tooltip_text(Some(&path));
+                        }
+                        EcoSyncState::NotInstalled(path) => {
+                            set_badge_state(
+                                lbl,
+                                BadgeKind::Warn,
+                                tr(cur_loc, "未安装", "Not installed"),
+                            );
+                            let tip = match cur_loc {
+                                UiLocale::ZhCn => {
+                                    format!("未检测到可执行文件，配置已写入：{path}")
+                                }
+                                UiLocale::EnUs => {
+                                    format!("Application binary not found; config staged at {path}")
+                                }
+                            };
+                            lbl.set_tooltip_text(Some(&tip));
+                        }
+                        EcoSyncState::Failed(err) => {
+                            set_badge_state(
+                                lbl,
+                                BadgeKind::Err,
+                                tr(cur_loc, "失败", "Failed"),
+                            );
+                            lbl.set_tooltip_text(Some(&err));
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    {
+        let apply_fn = Rc::clone(&apply_eco_statuses);
+        runtime.probe_eco_target_statuses(move |statuses| {
+            apply_fn(statuses, loc);
+        });
+    }
+
     // Central theme state mutator + UI synchronizer
-    let suppress_sliders = Rc::new(Cell::new(false));
+    let last_cached_palette = Rc::new(Cell::new((init_cfg.mode, init_cfg.eye_care)));
     let sync_visual_ui: Rc<dyn Fn(bool)> = {
         let rt = runtime.clone();
         let coord = coord.clone();
@@ -435,9 +678,11 @@ pub fn build_appearance_domain(
         let arch_readout = arch_readout.clone();
         let wcag_badge = wcag_badge.clone();
         let sync_status_lbl = sync_status_lbl.clone();
+        let prev_meta_lbl = prev_meta;
         let arch_buttons = Rc::clone(&arch_buttons);
         let preset_buttons = Rc::clone(&preset_buttons);
         let edge_buttons = Rc::clone(&edge_buttons);
+        let last_pal = Rc::clone(&last_cached_palette);
         let btn_dark = btn_dark.clone();
         let btn_light = btn_light.clone();
         let btn_eye_std = btn_eye_std.clone();
@@ -463,6 +708,22 @@ pub fn build_appearance_domain(
             ));
             wcag_badge.set_text(&format!("WCAG AAA {:.1}:1", ratio));
             arch_readout.set_text(&format_geometry_badge(&cfg.resolved, cur_loc));
+            prev_meta_lbl.set_text(&match cur_loc {
+                UiLocale::ZhCn => format!(
+                    "字号 {:.0}% · 不透明度 {:.0}%",
+                    cfg.font_scale * 100.0,
+                    cfg.opacity_override
+                        .unwrap_or(cfg.resolved.elevation.studio_opacity)
+                        * 100.0
+                ),
+                UiLocale::EnUs => format!(
+                    "Scale {:.0}% · Opacity {:.0}%",
+                    cfg.font_scale * 100.0,
+                    cfg.opacity_override
+                        .unwrap_or(cfg.resolved.elevation.studio_opacity)
+                        * 100.0
+                ),
+            });
 
             set_pill_active(&btn_dark, cfg.mode == ColorMode::Dark);
             set_pill_active(&btn_light, cfg.mode == ColorMode::Light);
@@ -483,13 +744,21 @@ pub fn build_appearance_domain(
                 diag.queue_draw();
             }
 
-            for (pid, btn, swatch) in preset_buttons.borrow().iter() {
+            let palette_key = (cfg.mode, cfg.eye_care);
+            let palette_dirty = last_pal.get() != palette_key;
+            last_pal.set(palette_key);
+            for (pid, btn, swatch, cached) in preset_buttons.borrow().iter() {
                 if *pid == cfg.preset_id {
                     btn.add_css_class("selected");
                 } else {
                     btn.remove_css_class("selected");
                 }
-                swatch.queue_draw();
+                if palette_dirty
+                    && let Some(preset) = selandia_design::find_preset(pid)
+                {
+                    *cached.borrow_mut() = preset.resolve(cfg.mode, cfg.eye_care, false);
+                    swatch.queue_draw();
+                }
             }
 
             sync_status_lbl.set_text(&match cur_loc {
@@ -544,7 +813,7 @@ pub fn build_appearance_domain(
     }
 
     // Wire 18 Preset buttons
-    for (pid, btn, _) in preset_buttons.borrow().iter() {
+    for (pid, btn, _, _) in preset_buttons.borrow().iter() {
         let preset_id = *pid;
         let rt = runtime.clone();
         let sync = Rc::clone(&sync_visual_ui);
@@ -619,40 +888,123 @@ pub fn build_appearance_domain(
             glib::Propagation::Proceed
         });
     }
+    let slider_sync_seq = Rc::new(Cell::new(0_u64));
     {
         let rt = runtime.clone();
         let sync = Rc::clone(&sync_visual_ui);
-        let sup = Rc::clone(&suppress_sliders);
+        let seq_ref = Rc::clone(&slider_sync_seq);
         let val_lbl = op_val_lbl;
         op_scale.connect_value_changed(move |sc| {
             let pct = sc.value().round().clamp(65.0, 100.0);
             val_lbl.set_text(&format!("{pct:.0}%"));
-            if sup.get() {
-                return;
-            }
             rt.theme_state.borrow_mut().opacity_override = Some((pct as f32) / 100.0);
-            sync(false);
+            let seq = seq_ref.get().wrapping_add(1);
+            seq_ref.set(seq);
+            let seq_check = Rc::clone(&seq_ref);
+            let sync_c = Rc::clone(&sync);
+            glib::timeout_add_local_once(Duration::from_millis(150), move || {
+                if seq_check.get() == seq {
+                    sync_c(false);
+                }
+            });
         });
     }
     {
         let rt = runtime.clone();
         let sync = Rc::clone(&sync_visual_ui);
-        let sup = Rc::clone(&suppress_sliders);
+        let seq_ref = Rc::clone(&slider_sync_seq);
         let val_lbl = fs_val_lbl;
         fs_scale.connect_value_changed(move |sc| {
             let pct = sc.value().round().clamp(85.0, 135.0);
             val_lbl.set_text(&format!("{pct:.0}%"));
-            if sup.get() {
-                return;
-            }
             rt.theme_state.borrow_mut().font_scale = (pct as f32) / 100.0;
-            sync(false);
+            let seq = seq_ref.get().wrapping_add(1);
+            seq_ref.set(seq);
+            let seq_check = Rc::clone(&seq_ref);
+            let sync_c = Rc::clone(&sync);
+            glib::timeout_add_local_once(Duration::from_millis(150), move || {
+                if seq_check.get() == seq {
+                    sync_c(false);
+                }
+            });
         });
     }
     {
-        let sync = Rc::clone(&sync_visual_ui);
-        sync_now_btn.connect_clicked(move |_| {
-            sync(false);
+        let rt = runtime.clone();
+        let coord_c = coord.clone();
+        let apply_fn = Rc::clone(&apply_eco_statuses);
+        let st_lbl = sync_status_lbl.clone();
+        sync_now_btn.connect_clicked(move |btn| {
+            let cfg = {
+                let mut guard = rt.theme_state.borrow_mut();
+                guard.recompute();
+                guard.clone()
+            };
+            let cur_loc = cfg.locale;
+            if rt.read_only_mode {
+                let msg = tr(
+                    cur_loc,
+                    "预览模式：已跳过写入跨生态主题配置。",
+                    "Preview mode: skipped writing cross-ecosystem target files.",
+                );
+                st_lbl.set_text(msg);
+                coord_c.toast(msg);
+                return;
+            }
+            btn.set_sensitive(false);
+            let busy_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            let spinner = gtk4::Spinner::new();
+            spinner.start();
+            let busy_lbl = gtk4::Label::new(Some(tr(cur_loc, "正在同步…", "Syncing…")));
+            busy_box.append(&spinner);
+            busy_box.append(&busy_lbl);
+            btn.set_child(Some(&busy_box));
+
+            let btn_done = btn.clone();
+            let apply_done = Rc::clone(&apply_fn);
+            let st_done = st_lbl.clone();
+            let coord_done = coord_c.clone();
+            rt.sync_cross_app_themes_with_status(&cfg, move |statuses| {
+                btn_done.set_label(tr(cur_loc, "立即重新同步", "Sync All Targets"));
+                btn_done.set_sensitive(true);
+                let failed_cnt = statuses
+                    .iter()
+                    .filter(|(_, s)| matches!(s, EcoSyncState::Failed(_)))
+                    .count();
+                let not_installed_cnt = statuses
+                    .iter()
+                    .filter(|(_, s)| matches!(s, EcoSyncState::NotInstalled(_)))
+                    .count();
+                apply_done(statuses, cur_loc);
+                let msg = if failed_cnt > 0 {
+                    match cur_loc {
+                        UiLocale::ZhCn => {
+                            format!("跨生态主题同步完成，其中 {failed_cnt} 项写入失败。")
+                        }
+                        UiLocale::EnUs => {
+                            format!("Theme sync finished with {failed_cnt} failed target(s).")
+                        }
+                    }
+                } else if not_installed_cnt > 0 {
+                    match cur_loc {
+                        UiLocale::ZhCn => {
+                            format!("主题配置已写入（{not_installed_cnt} 项可选组件未安装）。")
+                        }
+                        UiLocale::EnUs => {
+                            format!("Theme configs synced ({not_installed_cnt} optional app(s) not installed).")
+                        }
+                    }
+                } else {
+                    tr(
+                        cur_loc,
+                        "已完成全部 9 项跨应用主题原子同步。",
+                        "Synchronized all 9 cross-ecosystem theme targets.",
+                    )
+                    .to_string()
+                };
+                st_done.set_text(&msg);
+                coord_done.toast(&msg);
+            });
         });
     }
 
@@ -689,20 +1041,62 @@ fn draw_palette_strip(
     theme: &selandia_design::ResolvedTheme,
 ) {
     let r = &theme.roles;
-    let swatches = [
-        r.surface_sunken,
-        r.background,
-        r.surface_high,
-        r.accent,
-        r.secondary,
-        r.success,
-    ];
-    let seg_w = (width - 10.0) / (swatches.len() as f64);
-    for (i, color) in swatches.iter().enumerate() {
-        let x = (i as f64) * (seg_w + 2.0);
-        set_rgb(cr, color, 1.0);
-        cr.rectangle(x, 2.0, seg_w, (height - 4.0).max(8.0));
-        let _ = cr.fill();
+    let w = width.max(64.0);
+    let h = height.max(24.0);
+    let rad = f64::from(theme.geometry.control_radius_px.clamp(2, 8));
+
+    // Rounded backdrop window (`surface_sunken`)
+    rounded_rect(cr, 0.5, 0.5, w - 1.0, h - 1.0, rad);
+    set_rgb(cr, &r.surface_sunken, 1.0);
+    let _ = cr.fill_preserve();
+    set_rgb(cr, &r.hairline_strong, 0.85);
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+
+    // Left rail (`surface_low`)
+    let rail_w = (w * 0.19).clamp(16.0, 26.0);
+    rounded_rect(cr, 3.0, 3.0, rail_w, h - 6.0, (rad - 1.5).max(1.5));
+    set_rgb(cr, &r.surface_low, 1.0);
+    let _ = cr.fill();
+
+    // Active rail pip (`accent`)
+    rounded_rect(cr, 6.0, 7.0, (rail_w - 6.0).max(6.0), 4.0, 2.0);
+    set_rgb(cr, &r.accent, 1.0);
+    let _ = cr.fill();
+
+    // Main elevated preview card (`surface_card`)
+    let card_x = rail_w + 6.0;
+    let card_w = (w - card_x - 3.0).max(24.0);
+    rounded_rect(cr, card_x, 3.0, card_w, h - 6.0, (rad - 1.5).max(1.5));
+    set_rgb(cr, &r.surface_card, 1.0);
+    let _ = cr.fill();
+
+    // Accent structural spine along card left edge
+    let spine_w = f64::from(theme.geometry.accent_spine_px.max(2));
+    rounded_rect(cr, card_x, 5.0, spine_w, h - 10.0, 1.0);
+    set_rgb(cr, &r.accent, 0.95);
+    let _ = cr.fill();
+
+    // Typographic bars (`ink` headline + `ink_muted` subtitle)
+    let text_x = card_x + spine_w + 5.0;
+    let bar_max_w = (card_w - spine_w - 10.0).max(12.0);
+    rounded_rect(cr, text_x, 7.5, bar_max_w * 0.56, 3.5, 1.5);
+    set_rgb(cr, &r.ink, 0.92);
+    let _ = cr.fill();
+    rounded_rect(cr, text_x, 14.0, bar_max_w * 0.78, 2.5, 1.2);
+    set_rgb(cr, &r.ink_muted, 0.75);
+    let _ = cr.fill();
+
+    // Bottom semantic chips (`accent`, `secondary`, `success`)
+    let chip_y = (h - 11.0).max(18.0);
+    let chip_w = (bar_max_w * 0.24).clamp(10.0, 22.0);
+    for (idx, col) in [&r.accent, &r.secondary, &r.success].into_iter().enumerate() {
+        let cx = text_x + (idx as f64) * (chip_w + 4.0);
+        if cx + chip_w <= w - 5.0 {
+            rounded_rect(cr, cx, chip_y, chip_w, 5.5, 2.5);
+            set_rgb(cr, col, 1.0);
+            let _ = cr.fill();
+        }
     }
 }
 
@@ -927,7 +1321,7 @@ fn build_timezone_card(
     } else if !initial.clock_timezone.trim().is_empty() {
         initial.clock_timezone.trim().to_string()
     } else {
-        "Asia/Shanghai".to_string()
+        init_sys_tz.clone()
     };
 
     let all_zones: Rc<Vec<String>> = Rc::new(if initial.available_timezones.is_empty() {
@@ -1060,9 +1454,24 @@ fn build_timezone_card(
     sys_drop_lbl.add_css_class("nyx-caption");
     let zone_strs: Vec<&str> = all_zones.iter().map(String::as_str).collect();
     let sys_model = gtk4::StringList::new(&zone_strs);
-    let sys_dropdown = gtk4::DropDown::new(Some(sys_model), gtk4::Expression::NONE);
+    let sys_expr = gtk4::PropertyExpression::new(
+        gtk4::StringObject::static_type(),
+        gtk4::Expression::NONE,
+        "string",
+    );
+    let sys_dropdown = gtk4::DropDown::new(Some(sys_model), Some(sys_expr));
     sys_dropdown.set_enable_search(true);
+    sys_dropdown.set_search_match_mode(gtk4::StringFilterMatchMode::Substring);
     sys_dropdown.set_hexpand(true);
+    sys_dropdown.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        sys_drop_lbl.upcast_ref(),
+    ])]);
+    sys_dropdown.set_tooltip_text(Some(tr(
+        loc,
+        "选择全局系统时区 (需要 Polkit 鉴权)",
+        "Select OS system timezone (requires Polkit authentication)",
+    )));
+    set_pointer(&sys_dropdown);
     if let Some(pos) = all_zones.iter().position(|z| z == &init_sys_tz) {
         sys_dropdown.set_selected(pos as u32);
     }
@@ -1100,6 +1509,14 @@ fn build_timezone_card(
         .active(init_sync)
         .valign(gtk4::Align::Center)
         .build();
+    sync_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        bar_lbl.upcast_ref(),
+    ])]);
+    sync_switch.set_tooltip_text(Some(tr(
+        loc,
+        "开启时状态栏与锁屏时钟自动跟随系统时区",
+        "Sync status bar and lockscreen clock with system timezone",
+    )));
     set_pointer(&sync_switch);
     bar_hdr.append(&bar_hdr_col);
     bar_hdr.append(&sync_switch);
@@ -1133,9 +1550,24 @@ fn build_timezone_card(
     )));
     bar_drop_lbl.add_css_class("nyx-caption");
     let bar_model = gtk4::StringList::new(&zone_strs);
-    let bar_dropdown = gtk4::DropDown::new(Some(bar_model), gtk4::Expression::NONE);
+    let bar_expr = gtk4::PropertyExpression::new(
+        gtk4::StringObject::static_type(),
+        gtk4::Expression::NONE,
+        "string",
+    );
+    let bar_dropdown = gtk4::DropDown::new(Some(bar_model), Some(bar_expr));
     bar_dropdown.set_enable_search(true);
+    bar_dropdown.set_search_match_mode(gtk4::StringFilterMatchMode::Substring);
     bar_dropdown.set_hexpand(true);
+    bar_dropdown.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        bar_drop_lbl.upcast_ref(),
+    ])]);
+    bar_dropdown.set_tooltip_text(Some(tr(
+        loc,
+        "手动指定状态栏与锁屏显示时区",
+        "Manually choose display timezone for status bar and lockscreen",
+    )));
+    set_pointer(&bar_dropdown);
     if let Some(pos) = all_zones.iter().position(|z| z == &init_clock_tz) {
         bar_dropdown.set_selected(pos as u32);
     }
@@ -1194,15 +1626,17 @@ fn build_timezone_card(
         })
     };
 
-    // 1-second live clock preview timer (auto-stops when card is dropped)
+    // 1-second live clock preview timer (auto-stops when card is dropped, skips when unmapped)
     {
         let card_weak = tz_card.downgrade();
         let refresh = Rc::clone(&refresh_previews);
         gtk4::glib::timeout_add_seconds_local(1, move || {
-            if card_weak.upgrade().is_none() {
+            let Some(card) = card_weak.upgrade() else {
                 return gtk4::glib::ControlFlow::Break;
+            };
+            if card.is_mapped() {
+                refresh();
             }
-            refresh();
             gtk4::glib::ControlFlow::Continue
         });
     }
@@ -1265,6 +1699,14 @@ fn build_timezone_card(
         let refresh = Rc::clone(&refresh_previews);
         let apply_btn_ref = apply_sys_btn.clone();
         apply_sys_btn.connect_clicked(move |_| {
+            if rt.read_only_mode {
+                st_lbl.set_text(tr(
+                    loc,
+                    "预览模式：已跳过系统时区变更。",
+                    "Preview mode: skipped system timezone change.",
+                ));
+                return;
+            }
             let target = sel_sys.borrow().clone();
             let synced = sync_ref.get();
             let clk = if synced {
@@ -1419,4 +1861,26 @@ fn build_timezone_card(
     }
 
     tz_card
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use selandia_design::{ColorMode, EyeCareMode, find_preset};
+
+    #[test]
+    fn format_geometry_badge_and_live_clock_preview_work_cleanly() {
+        let resolved = find_preset("nyx_architectural")
+            .unwrap()
+            .resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let badge_zh = format_geometry_badge(&resolved, UiLocale::ZhCn);
+        let badge_en = format_geometry_badge(&resolved, UiLocale::EnUs);
+        assert_eq!(badge_zh, "侧栏 48px · 窗口 12px · 卡片 6px");
+        assert_eq!(badge_en, "Rail 48px · Window 12px · Card 6px");
+
+        let clk_zh = format_live_clock_preview("Asia/Shanghai", UiLocale::ZhCn);
+        let clk_en = format_live_clock_preview("UTC", UiLocale::EnUs);
+        assert!(!clk_zh.trim().is_empty());
+        assert!(!clk_en.trim().is_empty());
+    }
 }

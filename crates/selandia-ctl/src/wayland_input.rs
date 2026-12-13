@@ -199,19 +199,64 @@ xkb_symbols "minimal" {
 };
 "#;
 
+fn is_probe_authorized_with(
+    allow_wayland: Option<&str>,
+    private_probe: Option<&str>,
+    is_nested: impl FnOnce() -> bool,
+) -> bool {
+    if allow_wayland == Some("1") || private_probe == Some("1") {
+        return true;
+    }
+    is_nested()
+}
+
 /// Check whether live Wayland virtual input injection is safely authorized in the current environment.
 pub fn is_isolated_wayland_probe_authorized() -> bool {
-    if std::env::var("SELANDIA_MONKEY_ALLOW_WAYLAND_INPUT")
-        .ok()
-        .as_deref()
-        == Some("1")
-    {
-        return true;
+    let allow = std::env::var("SELANDIA_MONKEY_ALLOW_WAYLAND_INPUT").ok();
+    let priv_probe = std::env::var("SELANDIA_PRIVATE_PROBE").ok();
+    is_probe_authorized_with(
+        allow.as_deref(),
+        priv_probe.as_deref(),
+        is_active_wayland_display_nested_niri,
+    )
+}
+
+fn verify_nested_niri_outputs_json(line: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+        return false;
+    };
+    let Some(outputs_obj) = val
+        .get("Ok")
+        .and_then(|ok| ok.get("Outputs"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+
+    !outputs_obj.is_empty()
+        && outputs_obj.keys().all(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.starts_with("winit") || lower.starts_with("headless")
+        })
+}
+
+fn verify_nested_niri_outputs_on_socket(niri_sock: &Path) -> bool {
+    let Ok(mut stream) = StdUnixStream::connect(niri_sock) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+    if stream.write_all(b"\"Outputs\"\n").is_err() || stream.flush().is_err() {
+        return false;
     }
-    if std::env::var("SELANDIA_PRIVATE_PROBE").ok().as_deref() == Some("1") {
-        return true;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        return false;
     }
-    is_active_wayland_display_nested_niri()
+
+    verify_nested_niri_outputs_json(&line)
 }
 
 /// Inspect the Niri IPC socket corresponding to `$WAYLAND_DISPLAY` to verify whether all outputs
@@ -229,37 +274,7 @@ pub fn is_active_wayland_display_nested_niri() -> bool {
         return false;
     };
 
-    let Ok(mut stream) = StdUnixStream::connect(&niri_sock) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
-    if stream.write_all(b"\"Outputs\"\n").is_err() || stream.flush().is_err() {
-        return false;
-    }
-
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    if reader.read_line(&mut line).unwrap_or(0) == 0 {
-        return false;
-    }
-
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
-        return false;
-    };
-    let Some(outputs_obj) = val
-        .get("Ok")
-        .and_then(|ok| ok.get("Outputs"))
-        .and_then(serde_json::Value::as_object)
-    else {
-        return false;
-    };
-
-    !outputs_obj.is_empty()
-        && outputs_obj.keys().all(|name| {
-            let lower = name.to_ascii_lowercase();
-            lower.starts_with("winit") || lower.starts_with("headless")
-        })
+    verify_nested_niri_outputs_on_socket(&niri_sock)
 }
 
 fn find_niri_socket_for_wayland_display(wl_display: &str) -> Option<PathBuf> {
@@ -647,4 +662,81 @@ fn now_ms() -> u32 {
         .duration_since(UNIX_EPOCH)
         .map(|d| (d.as_millis() & 0xffff_ffff) as u32)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Seek};
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn safety_gate_authorizes_explicit_env_and_nested_outputs_but_blocks_physical_outputs() {
+        assert!(is_probe_authorized_with(Some("1"), None, || false));
+        assert!(is_probe_authorized_with(None, Some("1"), || false));
+        assert!(is_probe_authorized_with(None, None, || true));
+        assert!(!is_probe_authorized_with(Some("0"), Some("false"), || false));
+
+        // Direct JSON output validation
+        assert!(verify_nested_niri_outputs_json(
+            r#"{"Ok":{"Outputs":{"winit-1":{},"headless-0":{}}}}"#
+        ));
+        assert!(!verify_nested_niri_outputs_json(
+            r#"{"Ok":{"Outputs":{"DP-6":{}}}}"#
+        ));
+        assert!(!verify_nested_niri_outputs_json(
+            r#"{"Ok":{"Outputs":{"winit-1":{},"HDMI-A-1":{}}}}"#
+        ));
+        assert!(!verify_nested_niri_outputs_json(r#"{"Ok":{"Outputs":{}}}"#));
+        assert!(!verify_nested_niri_outputs_json(r#"{"Err":"nope"}"#));
+
+        // Live Unix socket handshake verification
+        let sock_dir = std::env::temp_dir().join(format!(
+            "selandia-ctl-wli-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&sock_dir).unwrap();
+        let sock_path = sock_dir.join("niri-mock.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            for reply in [
+                "{\"Ok\":{\"Outputs\":{\"headless-1\":{}}}}\n",
+                "{\"Ok\":{\"Outputs\":{\"DP-6\":{}}}}\n",
+            ] {
+                if let Ok((stream, _)) = listener.accept() {
+                    let mut reader = BufReader::new(&stream);
+                    let mut req = String::new();
+                    let _ = reader.read_line(&mut req);
+                    assert_eq!(req.trim(), "\"Outputs\"");
+                    let mut w = &stream;
+                    let _ = w.write_all(reply.as_bytes());
+                }
+            }
+        });
+
+        assert!(verify_nested_niri_outputs_on_socket(&sock_path));
+        assert!(!verify_nested_niri_outputs_on_socket(&sock_path));
+        let _ = srv.join();
+        assert!(!verify_nested_niri_outputs_on_socket(&sock_dir.join("missing.sock")));
+        let _ = fs::remove_dir_all(&sock_dir);
+    }
+
+    #[test]
+    fn keymap_memfd_and_evdev_table_cover_control_and_fallback_keys() {
+        let (fd, size) = create_keymap_memfd().expect("create keymap memfd");
+        assert_eq!(size as usize, MINIMAL_XKB_KEYMAP.len() + 1);
+        let mut file = fs::File::from(fd);
+        file.rewind().unwrap();
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf.last(), Some(&0), "Wayland keymap memfd must end with NUL byte");
+        assert_eq!(&buf[..buf.len() - 1], MINIMAL_XKB_KEYMAP.as_bytes());
+
+        assert_eq!(gdk_keyval_to_evdev(0xff1b), EVDEV_KEY_ESC);
+        assert_eq!(gdk_keyval_to_evdev(0xff0d), EVDEV_KEY_ENTER);
+        assert_eq!(gdk_keyval_to_evdev(0x0020), EVDEV_KEY_SPACE);
+        assert_eq!(gdk_keyval_to_evdev(0x9999_9999), EVDEV_KEY_A);
+    }
 }

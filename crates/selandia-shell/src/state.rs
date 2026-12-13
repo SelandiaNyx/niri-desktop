@@ -1,7 +1,7 @@
 //! Central shell domain types, UI action bus, calendar math, wallpaper catalog,
 //! single-language localization helpers, and live desktop state snapshot management.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,6 +26,56 @@ use selandia_sys::{
 };
 
 use crate::notifications_dbus::{IncomingDbusNotification, NotificationCloseReason};
+
+/// Redacted, volatile-zeroized-on-drop byte buffer for sensitive credentials (e.g. Polkit passwords).
+#[derive(Clone, Default)]
+pub struct SecretBytes(Vec<u8>);
+
+impl SecretBytes {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Extract the inner `Vec<u8>`, leaving `self` empty without double-freeing.
+    pub fn into_vec(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl std::fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SecretBytes([REDACTED; {} bytes])", self.0.len())
+    }
+}
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        for slot in self.0.iter_mut() {
+            // SAFETY: `slot` is a valid mutable byte reference.
+            unsafe {
+                std::ptr::write_volatile(slot, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Quick Control Deck expandable section targeted when opening from Nyx Rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickDeckSection {
+    None,
+    Audio,
+    Wifi,
+    Bluetooth,
+}
 
 /// Omni-Ray active interactive mode (`Mod+Space` / `Mod+V`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -153,6 +203,9 @@ pub enum UiEvent {
         action: SurfaceAction,
     },
     OpenOmni(OmniMode),
+    SetOmniMode(OmniMode),
+    OpenQuickDeck(QuickDeckSection),
+    SyncCompositorBlur,
     BarToggle,
     SetDockEdge(DockEdge),
     SetLocale(UiLocale),
@@ -215,9 +268,9 @@ pub enum UiEvent {
     ActivateClipboardRow {
         row_id: i64,
         mime_type: String,
-        payload: Vec<u8>,
         auto_paste: bool,
     },
+    LoadClipboardPreview(i64),
     TogglePinClipboard {
         row_id: i64,
         pinned: bool,
@@ -301,7 +354,7 @@ pub enum UiEvent {
     SubmitPolkitAuth {
         username: String,
         cookie: String,
-        password: Vec<u8>,
+        password: SecretBytes,
     },
     CancelPolkitPrompt {
         cookie: String,
@@ -370,6 +423,8 @@ pub enum UiEvent {
     },
     WallpaperReloadDisplay,
     WallpaperDisplayUpdated(WallpaperDisplayPrefs),
+    DesktopAppsUpdated(Vec<DesktopAppEntry>),
+    MonitorsChanged,
 }
 
 /// Commands dispatched from the GTK4 main loop to the background Tokio `BackendWorker`.
@@ -433,7 +488,7 @@ pub enum BackendCommand {
     AuthenticatePolkit {
         username: String,
         cookie: String,
-        password: Vec<u8>,
+        password: SecretBytes,
     },
     CancelPolkit {
         cookie: String,
@@ -483,6 +538,7 @@ pub enum BackendCommand {
         settings: Box<AiConnectionSettings>,
         messages: Vec<AiChatMessage>,
     },
+    Shutdown(tokio::sync::oneshot::Sender<()>),
 }
 
 /// Current UNIX epoch timestamp in milliseconds.
@@ -852,10 +908,13 @@ pub struct ShellModel {
     pub wallpaper_idx: usize,
     pub wallpaper_display: WallpaperDisplayPrefs,
     pub desktop_apps: Vec<DesktopAppEntry>,
+    pub desktop_apps_gen: u64,
     pub niri: NiriLiveState,
     pub audio: AudioSnapshot,
     pub network_status: Option<NetworkStatus>,
     pub wifi_aps: Vec<WifiAccessPoint>,
+    pub wifi_scanning: bool,
+    pub brightness_available: bool,
     pub bluetooth: BluetoothSnapshot,
     pub mpris: Option<MprisTrackInfo>,
     pub telemetry: Option<SystemTelemetrySnapshot>,
@@ -866,6 +925,7 @@ pub struct ShellModel {
     pub next_notif_external_id: u32,
     pub sync_tag_to_ext_id: HashMap<String, u32>,
     pub ext_id_to_db_id: HashMap<u32, i64>,
+    pub active_dbus_ext_ids: HashSet<u32>,
     pub omni_data_gen: u64,
     pub gtk_warnings: Vec<String>,
     pub last_dispatch_latency_us: u64,
@@ -961,10 +1021,13 @@ impl ShellModel {
             wallpaper_idx,
             wallpaper_display,
             desktop_apps: Vec::new(),
+            desktop_apps_gen: 0,
             niri: NiriLiveState::default(),
             audio: AudioSnapshot::default(),
             network_status: None,
             wifi_aps: Vec::new(),
+            wifi_scanning: false,
+            brightness_available: true,
             bluetooth: BluetoothSnapshot::default(),
             mpris: None,
             telemetry: None,
@@ -975,6 +1038,7 @@ impl ShellModel {
             next_notif_external_id: 1,
             sync_tag_to_ext_id: HashMap::new(),
             ext_id_to_db_id: HashMap::new(),
+            active_dbus_ext_ids: HashSet::new(),
             omni_data_gen: 1,
             gtk_warnings: Vec::new(),
             last_dispatch_latency_us: 0,
@@ -1049,5 +1113,26 @@ mod tests {
         let p3 = next_archetype_preset_id(prof2);
         let prof3 = find_preset(p3).unwrap().corner_profile;
         assert_eq!(prof3, CornerProfile::ArchitecturalCrisp);
+    }
+
+    #[test]
+    fn secret_bytes_redacts_debug_output_and_extracts_cleanly() {
+        let secret = SecretBytes::new(b"hunter2-super-secret".to_vec());
+        let dbg_str = format!("{secret:?}");
+        assert!(!dbg_str.contains("hunter2"));
+        assert!(dbg_str.contains("REDACTED"));
+        assert!(dbg_str.contains("20 bytes"));
+
+        let cmd = BackendCommand::AuthenticatePolkit {
+            username: "nyx".to_string(),
+            cookie: "cookie-1".to_string(),
+            password: secret.clone(),
+        };
+        let cmd_dbg = format!("{cmd:?}");
+        assert!(!cmd_dbg.contains("hunter2"));
+        assert!(cmd_dbg.contains("REDACTED"));
+
+        let extracted = secret.into_vec();
+        assert_eq!(extracted, b"hunter2-super-secret");
     }
 }

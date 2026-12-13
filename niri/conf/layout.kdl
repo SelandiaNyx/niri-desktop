@@ -16,20 +16,28 @@ layout {
         proportion 0.75
         proportion 1.0
     }
+    // Leave outer struts at 0: selandia-rail reserves panel margin cleanly via layer-shell exclusive zone.
     focus-ring {
-        width 3
+        width 2
     }
     border { off; }
     shadow {
         on
-        softness 40
-        spread 3
-        offset x=0 y=12
-        color "#00000072"
+        softness 26
+        spread 1
+        offset x=0 y=10
+        color "#0000006b"
+    }
+    insert-hint {
+        gradient from="#39c5bb54" to="#ff4d9745" angle=135
     }
     tab-indicator {
+        place-within-column
         position "top"
+        width 4
+        gap 6
+        length total-proportion=0.5
         gaps-between-tabs 6
-        corner-radius 4
+        corner-radius 2
     }
 }

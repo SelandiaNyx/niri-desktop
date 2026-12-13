@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::env;
-use std::fs;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
@@ -14,6 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use zbus::export::futures_core::Stream;
 use zbus::{Connection, ObjectPath, OwnedFd, OwnedObjectPath, OwnedVariant, Proxy, Variant};
 
@@ -143,10 +143,7 @@ impl NetworkManagerClient {
             .unwrap_or(true);
 
         let active_ssid = if wifi_enabled {
-            self.list_access_points()
-                .await
-                .ok()
-                .and_then(|aps| aps.into_iter().find(|ap| ap.active).map(|ap| ap.ssid))
+            self.active_wifi_ssid().await
         } else {
             None
         };
@@ -167,6 +164,46 @@ impl NetworkManagerClient {
         })
     }
 
+    /// Lightweight query of only the currently associated Wi-Fi SSID (avoids full AP scan).
+    async fn active_wifi_ssid(&self) -> Option<String> {
+        let wifi_devs = self.wifi_device_paths().await.ok()?;
+        for dev_path in wifi_devs {
+            let Ok(wireless) = Proxy::new(
+                &self.conn,
+                "org.freedesktop.NetworkManager",
+                dev_path.as_str(),
+                "org.freedesktop.NetworkManager.Device.Wireless",
+            )
+            .await
+            else {
+                continue;
+            };
+            let Ok(ap_path) = wireless.get_property::<OwnedObjectPath>("ActiveAccessPoint").await else {
+                continue;
+            };
+            if ap_path.as_str() == "/" {
+                continue;
+            }
+            let Ok(ap_proxy) = Proxy::new(
+                &self.conn,
+                "org.freedesktop.NetworkManager",
+                ap_path.as_str(),
+                "org.freedesktop.NetworkManager.AccessPoint",
+            )
+            .await
+            else {
+                continue;
+            };
+            if let Ok(raw_ssid) = ap_proxy.get_property::<Vec<u8>>("Ssid").await {
+                let ssid = String::from_utf8_lossy(&raw_ssid).trim().to_string();
+                if !ssid.is_empty() {
+                    return Some(ssid);
+                }
+            }
+        }
+        None
+    }
+
     /// Toggle Wi-Fi radio (`WirelessEnabled` property on `org.freedesktop.NetworkManager`).
     pub async fn set_wifi_enabled(&self, enabled: bool) -> Result<(), DbusServiceError> {
         let proxy = self.nm_proxy().await?;
@@ -177,21 +214,31 @@ impl NetworkManagerClient {
     async fn wifi_device_paths(&self) -> Result<Vec<OwnedObjectPath>, DbusServiceError> {
         let proxy = self.nm_proxy().await?;
         let devices: Vec<OwnedObjectPath> = proxy.call("GetDevices", &()).await?;
-        let mut wifi_devs = Vec::new();
-        for dev_path in devices {
-            let dev_proxy = Proxy::new(
-                &self.conn,
-                "org.freedesktop.NetworkManager",
-                dev_path.as_str(),
-                "org.freedesktop.NetworkManager.Device",
-            )
-            .await?;
-            // `NM_DEVICE_TYPE_WIFI = 2`
-            if dev_proxy.get_property::<u32>("DeviceType").await.ok() == Some(2) {
-                wifi_devs.push(dev_path);
+        let mut set = JoinSet::new();
+        for (idx, dev_path) in devices.into_iter().enumerate() {
+            let conn = self.conn.clone();
+            set.spawn(async move {
+                let dev_proxy = Proxy::new(
+                    &conn,
+                    "org.freedesktop.NetworkManager",
+                    dev_path.as_str(),
+                    "org.freedesktop.NetworkManager.Device",
+                )
+                .await
+                .ok()?;
+                // `NM_DEVICE_TYPE_WIFI = 2`
+                (dev_proxy.get_property::<u32>("DeviceType").await.ok() == Some(2))
+                    .then_some((idx, dev_path))
+            });
+        }
+        let mut indexed = Vec::new();
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some(item)) = res {
+                indexed.push(item);
             }
         }
-        Ok(wifi_devs)
+        indexed.sort_by_key(|(idx, _)| *idx);
+        Ok(indexed.into_iter().map(|(_, p)| p).collect())
     }
 
     /// Trigger an asynchronous background Wi-Fi AP scan across all wireless adapters.
@@ -222,52 +269,91 @@ impl NetworkManagerClient {
                 "org.freedesktop.NetworkManager.Device.Wireless",
             )
             .await?;
-            let active_ap: Option<OwnedObjectPath> =
-                wireless.get_property("ActiveAccessPoint").await.ok();
-            let aps: Vec<OwnedObjectPath> = wireless
-                .call("GetAllAccessPoints", &())
-                .await
-                .unwrap_or_default();
+            let (active_ap_res, aps_res) = tokio::join!(
+                wireless.get_property::<OwnedObjectPath>("ActiveAccessPoint"),
+                wireless.call::<_, _, Vec<OwnedObjectPath>>("GetAllAccessPoints", &()),
+            );
+            let active_ap = active_ap_res.ok();
+            let aps = aps_res.unwrap_or_default();
 
+            let mut set = JoinSet::new();
             for ap_path in aps {
-                let ap_proxy = Proxy::new(
-                    &self.conn,
-                    "org.freedesktop.NetworkManager",
-                    ap_path.as_str(),
-                    "org.freedesktop.NetworkManager.AccessPoint",
-                )
-                .await?;
-                let Ok(raw_ssid) = ap_proxy.get_property::<Vec<u8>>("Ssid").await else {
+                let conn = self.conn.clone();
+                let dev_str = dev_path.to_string();
+                let active_ap_str = active_ap.as_ref().map(|a| a.to_string());
+                set.spawn(async move {
+                    let props_proxy = Proxy::new(
+                        &conn,
+                        "org.freedesktop.NetworkManager",
+                        ap_path.as_str(),
+                        "org.freedesktop.DBus.Properties",
+                    )
+                    .await
+                    .ok()?;
+                    let mut map = tokio::time::timeout(
+                        Duration::from_millis(600),
+                        props_proxy.call::<_, _, HashMap<String, OwnedVariant>>(
+                            "GetAll",
+                            &("org.freedesktop.NetworkManager.AccessPoint",),
+                        ),
+                    )
+                    .await
+                    .ok()?
+                    .ok()?;
+
+                    let raw_ssid: Vec<u8> = map
+                        .remove("Ssid")
+                        .and_then(|v| Vec::<u8>::try_from(v).ok())?;
+                    let ssid = String::from_utf8_lossy(&raw_ssid).trim().to_string();
+                    if ssid.is_empty() {
+                        return None;
+                    }
+                    let signal_percent = map
+                        .get("Strength")
+                        .and_then(|v| u8::try_from(v).ok())
+                        .unwrap_or(0);
+                    let flags = map
+                        .get("Flags")
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(0);
+                    let wpa_flags = map
+                        .get("WpaFlags")
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(0);
+                    let rsn_flags = map
+                        .get("RsnFlags")
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(0);
+                    let frequency_mhz = map
+                        .get("Frequency")
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(0);
+
+                    let security = classify_nm_wifi_security(flags, wpa_flags, rsn_flags);
+                    let is_active = active_ap_str.as_deref() == Some(ap_path.as_str());
+
+                    Some(WifiAccessPoint {
+                        ap_path: ap_path.to_string(),
+                        device_path: dev_str,
+                        ssid,
+                        signal_percent,
+                        security,
+                        frequency_mhz,
+                        active: is_active,
+                    })
+                });
+            }
+
+            while let Some(res) = set.join_next().await {
+                let Ok(Some(candidate)) = res else {
                     continue;
                 };
-                let ssid = String::from_utf8_lossy(&raw_ssid).trim().to_string();
-                if ssid.is_empty() {
-                    continue;
-                }
-                let signal_percent: u8 = ap_proxy.get_property("Strength").await.unwrap_or(0);
-                let flags: u32 = ap_proxy.get_property("Flags").await.unwrap_or(0);
-                let wpa_flags: u32 = ap_proxy.get_property("WpaFlags").await.unwrap_or(0);
-                let rsn_flags: u32 = ap_proxy.get_property("RsnFlags").await.unwrap_or(0);
-                let frequency_mhz: u32 = ap_proxy.get_property("Frequency").await.unwrap_or(0);
-
-                let security = classify_nm_wifi_security(flags, wpa_flags, rsn_flags);
-                let is_active = active_ap.as_ref().is_some_and(|act| act == &ap_path);
-
-                let candidate = WifiAccessPoint {
-                    ap_path: ap_path.to_string(),
-                    device_path: dev_path.to_string(),
-                    ssid: ssid.clone(),
-                    signal_percent,
-                    security,
-                    frequency_mhz,
-                    active: is_active,
-                };
-
-                let key = (ssid, security);
+                let key = (candidate.ssid.clone(), candidate.security);
                 match best_by_ssid.get(&key) {
                     Some(existing)
                         if existing.active
-                            || (!is_active && existing.signal_percent >= signal_percent) => {}
+                            || (!candidate.active
+                                && existing.signal_percent >= candidate.signal_percent) => {}
                     _ => {
                         best_by_ssid.insert(key, candidate);
                     }
@@ -421,9 +507,8 @@ impl NetworkManagerClient {
         }
 
         // Also detect kernel Tailscale interface (`tailscale0`) when managed outside NetworkManager.
-        if Path::new("/sys/class/net/tailscale0/operstate").is_file()
-            && !vpns.iter().any(|n| n.eq_ignore_ascii_case("tailscale0"))
-            && let Ok(state) = fs::read_to_string("/sys/class/net/tailscale0/operstate")
+        if !vpns.iter().any(|n| n.eq_ignore_ascii_case("tailscale0"))
+            && let Ok(state) = tokio::fs::read_to_string("/sys/class/net/tailscale0/operstate").await
             && state.trim() != "down"
         {
             vpns.push("Tailscale".into());
@@ -625,19 +710,57 @@ impl BluezClient {
             })
     }
 
-    pub async fn connect_device(&self, path_or_addr: &str) -> Result<(), DbusServiceError> {
+    async fn device_proxy(&self, path_or_addr: &str) -> Result<Proxy<'_>, DbusServiceError> {
         let obj_path = self.resolve_device_path(path_or_addr).await?;
-        let proxy =
-            Proxy::new(&self.conn, "org.bluez", obj_path.as_str(), "org.bluez.Device1").await?;
+        Ok(Proxy::new(&self.conn, "org.bluez", obj_path, "org.bluez.Device1").await?)
+    }
+
+    pub async fn connect_device(&self, path_or_addr: &str) -> Result<(), DbusServiceError> {
+        let proxy = self.device_proxy(path_or_addr).await?;
         proxy.call::<_, _, ()>("Connect", &()).await?;
         Ok(())
     }
 
     pub async fn disconnect_device(&self, path_or_addr: &str) -> Result<(), DbusServiceError> {
-        let obj_path = self.resolve_device_path(path_or_addr).await?;
-        let proxy =
-            Proxy::new(&self.conn, "org.bluez", obj_path.as_str(), "org.bluez.Device1").await?;
+        let proxy = self.device_proxy(path_or_addr).await?;
         proxy.call::<_, _, ()>("Disconnect", &()).await?;
+        Ok(())
+    }
+
+    /// Initiate BlueZ pairing (`org.bluez.Device1.Pair`) for a device object path or MAC address.
+    pub async fn pair_device(&self, object_path: &str) -> Result<(), DbusServiceError> {
+        let proxy = self.device_proxy(object_path).await?;
+        proxy.call::<_, _, ()>("Pair", &()).await?;
+        Ok(())
+    }
+
+    /// Update `org.bluez.Device1.Trusted` for a Bluetooth peripheral.
+    pub async fn set_device_trusted(
+        &self,
+        object_path: &str,
+        trusted: bool,
+    ) -> Result<(), DbusServiceError> {
+        let proxy = self.device_proxy(object_path).await?;
+        proxy.set_property("Trusted", trusted).await?;
+        Ok(())
+    }
+
+    /// Remove/unpair a Bluetooth peripheral via `org.bluez.Adapter1.RemoveDevice`.
+    pub async fn remove_device(&self, object_path: &str) -> Result<(), DbusServiceError> {
+        let dev_path = self.resolve_device_path(object_path).await?;
+        let adapter_path = dev_path
+            .rsplit_once("/dev_")
+            .map(|(prefix, _)| prefix.to_string())
+            .filter(|p| p.starts_with("/org/bluez/"))
+            .unwrap_or_else(|| "/org/bluez/hci0".to_string());
+        let dev_obj = OwnedObjectPath::try_from(dev_path.as_str()).map_err(|err| {
+            DbusServiceError::Rejected(format!("invalid BlueZ device path {dev_path}: {err}"))
+        })?;
+        let adapter_proxy =
+            Proxy::new(&self.conn, "org.bluez", adapter_path, "org.bluez.Adapter1").await?;
+        adapter_proxy
+            .call::<_, _, ()>("RemoveDevice", &(dev_obj,))
+            .await?;
         Ok(())
     }
 }
@@ -799,6 +922,7 @@ pub struct PerfOrchestrator {
     audio: AudioController,
     current_mode: PerfMode,
     auto_game_active: bool,
+    pre_gaming_vrr: HashMap<String, bool>,
     pub policy: PerfPolicyConfig,
 }
 
@@ -816,6 +940,7 @@ impl PerfOrchestrator {
             audio,
             current_mode: initial_mode,
             auto_game_active: false,
+            pre_gaming_vrr: HashMap::new(),
             policy,
         }
     }
@@ -865,23 +990,34 @@ impl PerfOrchestrator {
         };
         let _ = self.audio.set_pipewire_force_quantum(force_quantum).await;
 
-        // 3. Niri VRR on VRR-capable outputs (respecting per-window `window-rules-games.kdl` overrides)
+        // 3. Niri VRR on VRR-capable outputs (save & restore prior per-output VRR instead of forcing on)
         let mut vrr_touched_outputs = Vec::new();
         if let Some(ref niri) = self.niri
             && let Ok(outputs) = niri.outputs().await
         {
-            for (name, out) in outputs {
-                if !out.vrr_supported {
-                    continue;
+            if mode == PerfMode::Gaming && self.policy.gaming_vrr {
+                for (name, out) in outputs {
+                    if !out.vrr_supported {
+                        continue;
+                    }
+                    self.pre_gaming_vrr
+                        .entry(name.clone())
+                        .or_insert(out.vrr_enabled);
+                    if niri.set_output_vrr(&name, true, false).await.is_ok() {
+                        vrr_touched_outputs.push(name);
+                    }
                 }
-                let (enable_vrr, on_demand) = if mode == PerfMode::Gaming && self.policy.gaming_vrr
-                {
-                    (true, false)
-                } else {
-                    (true, true)
-                };
-                if niri.set_output_vrr(&name, enable_vrr, on_demand).await.is_ok() {
-                    vrr_touched_outputs.push(name);
+            } else if !self.pre_gaming_vrr.is_empty() {
+                let saved = std::mem::take(&mut self.pre_gaming_vrr);
+                for (name, prev_en) in saved {
+                    if outputs.get(&name).is_some_and(|o| o.vrr_supported)
+                        && niri
+                            .set_output_vrr(&name, prev_en, false)
+                            .await
+                            .is_ok()
+                    {
+                        vrr_touched_outputs.push(name);
+                    }
                 }
             }
         }
@@ -1369,6 +1505,33 @@ impl PolkitAgentDbusObject {
             .or_else(|| candidate_users.first().cloned())
             .unwrap_or(current_user);
 
+        type PolkitPendingMap = Arc<
+            tokio::sync::Mutex<
+                HashMap<String, tokio::sync::oneshot::Sender<Result<(), PolkitAgentDbusError>>>,
+            >,
+        >;
+        struct PendingCookieGuard {
+            pending: PolkitPendingMap,
+            cookie: String,
+            armed: bool,
+        }
+        impl Drop for PendingCookieGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if let Ok(mut map) = self.pending.try_lock() {
+                    map.remove(&self.cookie);
+                } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let pending = Arc::clone(&self.pending);
+                    let cookie = std::mem::take(&mut self.cookie);
+                    handle.spawn(async move {
+                        pending.lock().await.remove(&cookie);
+                    });
+                }
+            }
+        }
+
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         {
             let mut map = self.pending.lock().await;
@@ -1378,6 +1541,11 @@ impl PolkitAgentDbusObject {
                 )));
             }
         }
+        let mut guard = PendingCookieGuard {
+            pending: Arc::clone(&self.pending),
+            cookie: cookie.clone(),
+            armed: true,
+        };
 
         let prompt = PolkitAuthPrompt {
             action_id,
@@ -1396,6 +1564,7 @@ impl PolkitAgentDbusObject {
             .is_err()
         {
             self.pending.lock().await.remove(&cookie);
+            guard.armed = false;
             return Err(PolkitAgentDbusError::Failed(
                 "Polkit UI channel closed".into(),
             ));
@@ -1410,6 +1579,7 @@ impl PolkitAgentDbusObject {
             )),
         };
         self.pending.lock().await.remove(&cookie);
+        guard.armed = false;
         outcome
     }
 
@@ -1535,7 +1705,7 @@ impl PolkitAgentRegistration {
                 )
                 .await?;
         } else {
-            let start_time = read_self_start_time_ticks().unwrap_or(1);
+            let start_time = read_self_start_time_ticks().await.unwrap_or(1);
             let mut subj_details: HashMap<&str, Variant<'_>> = HashMap::new();
             subj_details.insert("pid", Variant::from(std::process::id()));
             subj_details.insert("start-time", Variant::from(start_time));
@@ -1629,8 +1799,8 @@ async fn resolve_session_id(conn: &Connection) -> Option<String> {
     proxy.get_property::<String>("Id").await.ok()
 }
 
-fn read_self_start_time_ticks() -> Option<u64> {
-    let stat = fs::read_to_string("/proc/self/stat").ok()?;
+async fn read_self_start_time_ticks() -> Option<u64> {
+    let stat = tokio::fs::read_to_string("/proc/self/stat").await.ok()?;
     let after_comm = stat.rsplit_once(") ")?.1;
     // Field 22 of `/proc/pid/stat` is index 19 after `(comm) `
     after_comm.split_whitespace().nth(19)?.parse().ok()
@@ -1642,26 +1812,33 @@ fn read_self_start_time_ticks() -> Option<u64> {
 pub async fn authenticate_polkit_cookie(
     username: &str,
     cookie: &str,
-    mut password: Vec<u8>,
+    password: Vec<u8>,
 ) -> Result<PolkitHelperOutcome, DbusServiceError> {
-    if username.contains('\n') || cookie.contains('\n') || username.is_empty() || cookie.is_empty()
+    let secret = crate::pam::ZeroizingBytes::new(password);
+    if username.is_empty()
+        || cookie.is_empty()
+        || username.contains(['\n', '\r', '\0'])
+        || cookie.contains(['\n', '\r', '\0'])
+        || secret.as_slice().iter().any(|&b| matches!(b, b'\n' | b'\r' | 0))
     {
-        password.fill(0);
         return Err(DbusServiceError::Rejected(
-            "invalid Polkit username or cookie".into(),
+            "invalid Polkit username, cookie, or password control characters".into(),
         ));
     }
 
     let socket_path = Path::new("/run/polkit/agent-helper.socket");
-    let res = if socket_path.exists() {
-        run_polkit_socket_helper(socket_path, username, cookie, &password).await
+    if socket_path.exists() {
+        run_polkit_socket_helper(socket_path, username, cookie, secret.as_slice()).await
     } else if Path::new("/usr/lib/polkit-1/polkit-agent-helper-1").is_file() {
-        run_polkit_spawn_helper(username, cookie, &password).await
+        run_polkit_spawn_helper(username, cookie, secret.as_slice()).await
     } else {
         // Fallback PAM verification when polkit helper is absent
-        let pam_res =
-            crate::pam::verify_user_password_async("polkit-1".into(), username.into(), password.clone())
-                .await;
+        let pam_res = crate::pam::verify_user_password_async(
+            "polkit-1".into(),
+            username.into(),
+            secret.as_slice().to_vec(),
+        )
+        .await;
         match pam_res {
             Ok(info) => Ok(PolkitHelperOutcome {
                 authorized: true,
@@ -1674,10 +1851,7 @@ pub async fn authenticate_polkit_cookie(
                 error_messages: vec![err.to_string()],
             }),
         }
-    };
-
-    password.fill(0);
-    res
+    }
 }
 
 async fn run_polkit_socket_helper(
@@ -1821,9 +1995,11 @@ mod tests {
 
     #[tokio::test]
     async fn perf_orchestrator_respects_auto_dynamic_toggle() {
-        let mut policy = PerfPolicyConfig::default();
-        policy.work_mode = PerfMode::Performance;
-        policy.auto_dynamic = false;
+        let policy = PerfPolicyConfig {
+            work_mode: PerfMode::Performance,
+            auto_dynamic: false,
+            ..PerfPolicyConfig::default()
+        };
         let mut orch = PerfOrchestrator::new(None, None, AudioController::new(false), policy);
 
         let game = dummy_window("cs2", "Counter-Strike 2");
@@ -1912,5 +2088,13 @@ mod tests {
         if let Ok(mpris) = MprisController::connect_session().await {
             let _ = mpris.list_tracks().await;
         }
+    }
+
+    #[tokio::test]
+    async fn authenticate_polkit_cookie_rejects_cr_nl_and_nul_bytes() {
+        assert!(authenticate_polkit_cookie("alice\r", "cookie", b"pw".to_vec()).await.is_err());
+        assert!(authenticate_polkit_cookie("alice", "cookie\0x", b"pw".to_vec()).await.is_err());
+        assert!(authenticate_polkit_cookie("alice", "cookie", b"pw\r\n".to_vec()).await.is_err());
+        assert!(authenticate_polkit_cookie("alice", "cookie", b"pw\0".to_vec()).await.is_err());
     }
 }

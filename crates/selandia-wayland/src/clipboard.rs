@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self as std_mpsc, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -36,6 +37,33 @@ const PIPE_READ_TIMEOUT: Duration = Duration::from_millis(2500);
 
 /// Maximum wall-clock time spent writing a selection payload to a pasting client.
 const PIPE_WRITE_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// Maximum concurrent pipe-writer threads serving paste requests.
+const MAX_CONCURRENT_PIPE_SENDERS: usize = 8;
+static ACTIVE_PIPE_SENDERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Caps on incoming `DataOffer` MIME metadata so rogue Wayland clients cannot exhaust heap.
+const MAX_TRACKED_OFFERS: usize = 64;
+const MAX_MIMES_PER_OFFER: usize = 128;
+const MAX_MIME_TYPE_BYTES: usize = 256;
+
+#[allow(clippy::mutable_key_type)] // Wayland `ObjectId` hashes by immutable wire ID; only liveness flag is atomic.
+fn record_offer_mime(
+    offer_mimes: &mut HashMap<ObjectId, Vec<String>>,
+    offer_id: ObjectId,
+    mime_type: String,
+) {
+    if mime_type.len() > MAX_MIME_TYPE_BYTES {
+        return;
+    }
+    if !offer_mimes.contains_key(&offer_id) && offer_mimes.len() >= MAX_TRACKED_OFFERS {
+        return;
+    }
+    let list = offer_mimes.entry(offer_id).or_default();
+    if list.len() < MAX_MIMES_PER_OFFER {
+        list.push(mime_type);
+    }
+}
 
 /// KDE / KeePassXC / Bitwarden / 1Password secret selection marker MIME type.
 pub const PASSWORD_MANAGER_HINT_MIME: &str = "x-kde-passwordManagerHint";
@@ -150,6 +178,25 @@ pub fn is_secret_selection(mime_types: &[String], hint_payload: Option<&[u8]>) -
     }
 }
 
+fn normalize_mime_for_match(mime: &str) -> String {
+    let trimmed = mime.trim();
+    if let Some((media, params)) = trimmed.split_once(';') {
+        let mut out = media.trim().to_ascii_lowercase();
+        for param in params.split(';') {
+            let p = param.trim();
+            if !p.is_empty() {
+                out.push(';');
+                out.push_str(&p.to_ascii_lowercase());
+            }
+        }
+        out
+    } else if trimmed.eq_ignore_ascii_case("text/plain") {
+        "text/plain".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Select the highest-fidelity MIME type supported by Selandia Nyx from an offer's MIME list.
 ///
 /// Prefers lossless/modern image formats when an image is copied alongside fallback text paths,
@@ -161,7 +208,10 @@ pub fn select_preferred_mime(mime_types: &[String]) -> Option<(ClipboardContentK
         }
     }
     for &txt_mime in TEXT_MIME_PRIORITY {
-        if let Some(found) = mime_types.iter().find(|m| m.as_str() == txt_mime) {
+        if let Some(found) = mime_types
+            .iter()
+            .find(|m| normalize_mime_for_match(m) == txt_mime)
+        {
             return Some((ClipboardContentKind::Text, found.clone()));
         }
     }
@@ -171,7 +221,8 @@ pub fn select_preferred_mime(mime_types: &[String]) -> Option<(ClipboardContentK
 /// Build the full list of MIME aliases to advertise when publishing `primary_mime`.
 pub fn expand_published_mimes(primary_mime: &str) -> Vec<String> {
     let trimmed = primary_mime.trim();
-    if trimmed.starts_with("text/plain") || trimmed == "UTF8_STRING" || trimmed == "STRING" || trimmed == "TEXT" {
+    let norm = normalize_mime_for_match(trimmed);
+    if norm.starts_with("text/plain") || trimmed == "UTF8_STRING" || trimmed == "STRING" || trimmed == "TEXT" {
         vec![
             "text/plain;charset=utf-8".to_string(),
             "UTF8_STRING".to_string(),
@@ -341,6 +392,11 @@ fn write_nonblocking_pipe_all(fd: OwnedFd, payload: &[u8], timeout: Duration) ->
                         "timed out waiting for clipboard receiver POLLOUT",
                     ));
                 }
+                if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0
+                    || ((pfd.revents & libc::POLLHUP) != 0 && (pfd.revents & libc::POLLOUT) == 0)
+                {
+                    return Ok(());
+                }
             }
             _ => return Err(err),
         }
@@ -369,6 +425,36 @@ struct PendingReceive {
     kind: ClipboardContentKind,
     mime_type: String,
     read_fd: OwnedFd,
+    buf: Vec<u8>,
+    deadline: Instant,
+}
+
+fn push_pending_receive(
+    state: &mut ClipboardWaylandState,
+    kind: ClipboardContentKind,
+    mime_type: String,
+    read_fd: OwnedFd,
+) {
+    state.pending_receives.push(PendingReceive {
+        kind,
+        mime_type,
+        read_fd,
+        buf: Vec::with_capacity(4096),
+        deadline: Instant::now() + PIPE_READ_TIMEOUT,
+    });
+}
+
+fn mimes_match_published(offer_mimes: &[String], published_mimes: &[String]) -> bool {
+    if published_mimes.is_empty() {
+        return false;
+    }
+    let pub_norm: Vec<String> = published_mimes
+        .iter()
+        .map(|m| normalize_mime_for_match(m))
+        .collect();
+    offer_mimes
+        .iter()
+        .any(|m| pub_norm.contains(&normalize_mime_for_match(m)))
 }
 
 struct ClipboardWaylandState {
@@ -383,7 +469,7 @@ struct ClipboardWaylandState {
     pending_receives: Vec<PendingReceive>,
     events: Vec<ClipboardEvent>,
     suppress_self_selection_reads: bool,
-    awaiting_own_selection_echo: bool,
+    pending_own_echoes: u32,
 }
 
 impl ClipboardWaylandState {
@@ -400,7 +486,7 @@ impl ClipboardWaylandState {
             pending_receives: Vec::new(),
             events: Vec::new(),
             suppress_self_selection_reads: true,
-            awaiting_own_selection_echo: false,
+            pending_own_echoes: 0,
         }
     }
 }
@@ -492,7 +578,7 @@ impl ClipboardEngine {
             mimes: mimes.clone(),
             bytes: std::sync::Arc::from(bytes),
         };
-        self.state.awaiting_own_selection_echo = true;
+        self.state.pending_own_echoes = self.state.pending_own_echoes.saturating_add(1);
 
         match (&self.state.active_device, &self.state.ext_manager, &self.state.zwlr_manager) {
             (Some(ActiveDevice::Ext(dev)), Some(mgr), _) => {
@@ -569,6 +655,81 @@ impl ClipboardEngine {
         Ok(std::mem::take(&mut self.state.events))
     }
 
+    fn drain_ready_pipes_nonblocking(&mut self) {
+        if self.state.pending_receives.is_empty() {
+            return;
+        }
+        // Flush queued `offer.receive(mime, write_fd)` requests before reading `read_fd`.
+        let _ = self.conn.flush();
+
+        let now = Instant::now();
+        let mut scratch = [0_u8; 32 * 1024];
+        let mut still_pending = Vec::with_capacity(self.state.pending_receives.len());
+
+        for mut item in std::mem::take(&mut self.state.pending_receives) {
+            if now >= item.deadline {
+                tracing::debug!(mime = %item.mime_type, "clipboard pipe read timed out");
+                continue;
+            }
+            let mut finished = false;
+            loop {
+                // SAFETY: `item.read_fd` is a valid non-blocking FD and `scratch` is stack memory.
+                let n = unsafe {
+                    libc::read(
+                        item.read_fd.as_raw_fd(),
+                        scratch.as_mut_ptr().cast::<libc::c_void>(),
+                        scratch.len(),
+                    )
+                };
+                if n > 0 {
+                    let chunk_len = n as usize;
+                    if item.buf.len().saturating_add(chunk_len) > MAX_CLIPBOARD_BYTES {
+                        tracing::warn!(
+                            mime = %item.mime_type,
+                            limit = MAX_CLIPBOARD_BYTES,
+                            "ignoring clipboard selection exceeding 16 MiB cap"
+                        );
+                        self.state.events.push(ClipboardEvent::OversizeRejected {
+                            mime_type: item.mime_type.clone(),
+                            limit_bytes: MAX_CLIPBOARD_BYTES,
+                        });
+                        finished = true;
+                        break;
+                    }
+                    item.buf.extend_from_slice(&scratch[..chunk_len]);
+                    continue;
+                }
+                if n == 0 {
+                    if !item.buf.is_empty() {
+                        self.state.events.push(ClipboardEvent::SelectionCaptured {
+                            kind: item.kind,
+                            mime_type: item.mime_type.clone(),
+                            bytes: std::mem::take(&mut item.buf),
+                        });
+                    }
+                    finished = true;
+                    break;
+                }
+
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    break;
+                }
+                tracing::debug!(mime = %item.mime_type, error = %err, "clipboard pipe read aborted");
+                finished = true;
+                break;
+            }
+
+            if !finished {
+                still_pending.push(item);
+            }
+        }
+        self.state.pending_receives = still_pending;
+    }
+
     fn drain_pending_pipes(&mut self) {
         if self.state.pending_receives.is_empty() {
             return;
@@ -578,7 +739,8 @@ impl ClipboardEngine {
 
         let receives = std::mem::take(&mut self.state.pending_receives);
         for item in receives {
-            match read_nonblocking_pipe_bounded(item.read_fd, MAX_CLIPBOARD_BYTES, PIPE_READ_TIMEOUT) {
+            let timeout = item.deadline.saturating_duration_since(Instant::now());
+            match read_nonblocking_pipe_bounded(item.read_fd, MAX_CLIPBOARD_BYTES, timeout) {
                 Ok(BoundedReadOutcome::Complete(bytes)) => {
                     if !bytes.is_empty() {
                         self.state.events.push(ClipboardEvent::SelectionCaptured {
@@ -669,24 +831,52 @@ impl ClipboardDaemonHandle {
                         }
                     }
 
-                    let _ = engine.conn.flush();
-                    let guard = engine.event_queue.prepare_read();
-                    let wl_fd = engine.as_fd().as_raw_fd();
-                    let mut pfds = [
-                        libc::pollfd {
-                            fd: wl_fd,
-                            events: libc::POLLIN,
-                            revents: 0,
-                        },
-                        libc::pollfd {
-                            fd: wakeup_read.as_raw_fd(),
-                            events: libc::POLLIN,
-                            revents: 0,
-                        },
-                    ];
+                    // Dispatch any buffered Wayland events & ready pipes before `prepare_read()`.
+                    if let Err(err) = engine.event_queue.dispatch_pending(&mut engine.state) {
+                        tracing::warn!(error = %err, "Wayland clipboard dispatch error");
+                        break;
+                    }
+                    engine.drain_ready_pipes_nonblocking();
+                    for ev in std::mem::take(&mut engine.state.events) {
+                        if evt_tx.send(ev).is_err() {
+                            return;
+                        }
+                    }
 
-                    // SAFETY: `pfds` has 2 valid open FDs (`wl_fd` and `wakeup_read`).
-                    let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                    let _ = engine.conn.flush();
+                    let Some(read_guard) = engine.event_queue.prepare_read() else {
+                        continue;
+                    };
+                    let wl_fd = engine.as_fd().as_raw_fd();
+                    let mut pfds = Vec::with_capacity(2 + engine.state.pending_receives.len());
+                    pfds.push(libc::pollfd {
+                        fd: wl_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                    pfds.push(libc::pollfd {
+                        fd: wakeup_read.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                    let now = Instant::now();
+                    let mut timeout_ms: i32 = -1;
+                    for pending in &engine.state.pending_receives {
+                        pfds.push(libc::pollfd {
+                            fd: pending.read_fd.as_raw_fd(),
+                            events: libc::POLLIN | libc::POLLHUP,
+                            revents: 0,
+                        });
+                        let rem = pending
+                            .deadline
+                            .saturating_duration_since(now)
+                            .as_millis()
+                            .clamp(1, i32::MAX as u128) as i32;
+                        timeout_ms = if timeout_ms < 0 { rem } else { timeout_ms.min(rem) };
+                    }
+
+                    // SAFETY: All `pfds` descriptors (`wl_fd`, `wakeup_read`, `pending_receives`) are valid open FDs.
+                    let prc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, timeout_ms) };
                     if prc < 0 {
                         let err = io::Error::last_os_error();
                         if err.kind() == io::ErrorKind::Interrupted {
@@ -708,9 +898,7 @@ impl ClipboardDaemonHandle {
                         }
                     }
 
-                    if let Some(read_guard) = guard
-                        && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
-                    {
+                    if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
                         match read_guard.read() {
                             Ok(_) => {}
                             Err(wayland_client::backend::WaylandError::Io(err))
@@ -720,13 +908,15 @@ impl ClipboardDaemonHandle {
                                 break;
                             }
                         }
+                    } else {
+                        drop(read_guard);
                     }
 
                     if let Err(err) = engine.event_queue.dispatch_pending(&mut engine.state) {
                         tracing::warn!(error = %err, "Wayland clipboard dispatch error");
                         break;
                     }
-                    engine.drain_pending_pipes();
+                    engine.drain_ready_pipes_nonblocking();
                     for ev in std::mem::take(&mut engine.state.events) {
                         if evt_tx.send(ev).is_err() {
                             return;
@@ -810,17 +1000,60 @@ impl Drop for ClipboardDaemonHandle {
     }
 }
 
+struct PipeSenderSlot;
+
+impl Drop for PipeSenderSlot {
+    fn drop(&mut self) {
+        ACTIVE_PIPE_SENDERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_pipe_sender_slot() -> Option<PipeSenderSlot> {
+    let mut cur = ACTIVE_PIPE_SENDERS.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_CONCURRENT_PIPE_SENDERS {
+            return None;
+        }
+        match ACTIVE_PIPE_SENDERS.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(PipeSenderSlot),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 fn spawn_async_pipe_sender(fd: OwnedFd, mime_type: String, pub_sel: PublishedSelection) {
-    if !pub_sel.mimes.iter().any(|m| m == &mime_type) {
+    let req_norm = normalize_mime_for_match(&mime_type);
+    if !pub_sel
+        .mimes
+        .iter()
+        .any(|m| normalize_mime_for_match(m) == req_norm)
+    {
         // Recipient asked for an unadvertised MIME; dropping `fd` closes it immediately.
         return;
     }
+    let Some(slot) = try_acquire_pipe_sender_slot() else {
+        tracing::warn!(
+            cap = MAX_CONCURRENT_PIPE_SENDERS,
+            "dropping excess clipboard Send request"
+        );
+        return;
+    };
     let bytes = std::sync::Arc::clone(&pub_sel.bytes);
-    let _ = thread::Builder::new()
+    if thread::Builder::new()
         .name("selandia-clip-send".to_string())
         .spawn(move || {
+            let _slot = slot;
             let _ = write_nonblocking_pipe_all(fd, &bytes, PIPE_WRITE_TIMEOUT);
-        });
+        })
+        .is_err()
+    {
+        // `slot` drops cleanly here if spawn fails.
+    }
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for ClipboardWaylandState {
@@ -892,7 +1125,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for ClipboardWaylandState {
                     prev.destroy();
                 }
                 let Some(offer) = id else {
-                    state.awaiting_own_selection_echo = false;
+                    state.pending_own_echoes = 0;
                     state.events.push(ClipboardEvent::Cleared);
                     return;
                 };
@@ -902,8 +1135,14 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for ClipboardWaylandState {
                     .remove(&offer.id())
                     .unwrap_or_default();
 
-                if state.suppress_self_selection_reads && state.awaiting_own_selection_echo {
-                    state.awaiting_own_selection_echo = false;
+                if state.suppress_self_selection_reads
+                    && state.pending_own_echoes > 0
+                    && state
+                        .active_source
+                        .as_ref()
+                        .is_some_and(|(_, pub_sel)| mimes_match_published(&mimes, &pub_sel.mimes))
+                {
+                    state.pending_own_echoes -= 1;
                     state.current_ext_offer = Some(offer);
                     return;
                 }
@@ -920,11 +1159,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for ClipboardWaylandState {
                 {
                     offer.receive(chosen_mime.clone(), write_fd.as_fd());
                     drop(write_fd);
-                    state.pending_receives.push(PendingReceive {
-                        kind,
-                        mime_type: chosen_mime,
-                        read_fd,
-                    });
+                    push_pending_receive(state, kind, chosen_mime, read_fd);
                 }
                 state.current_ext_offer = Some(offer);
             }
@@ -954,7 +1189,7 @@ impl Dispatch<ExtDataControlOfferV1, ()> for ClipboardWaylandState {
         _: &QueueHandle<Self>,
     ) {
         if let ext_data_control_offer_v1::Event::Offer { mime_type } = event {
-            state.offer_mimes.entry(offer.id()).or_default().push(mime_type);
+            record_offer_mime(&mut state.offer_mimes, offer.id(), mime_type);
         }
     }
 }
@@ -1008,7 +1243,7 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for ClipboardWaylandState {
                     prev.destroy();
                 }
                 let Some(offer) = id else {
-                    state.awaiting_own_selection_echo = false;
+                    state.pending_own_echoes = 0;
                     state.events.push(ClipboardEvent::Cleared);
                     return;
                 };
@@ -1018,8 +1253,14 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for ClipboardWaylandState {
                     .remove(&offer.id())
                     .unwrap_or_default();
 
-                if state.suppress_self_selection_reads && state.awaiting_own_selection_echo {
-                    state.awaiting_own_selection_echo = false;
+                if state.suppress_self_selection_reads
+                    && state.pending_own_echoes > 0
+                    && state
+                        .active_source
+                        .as_ref()
+                        .is_some_and(|(_, pub_sel)| mimes_match_published(&mimes, &pub_sel.mimes))
+                {
+                    state.pending_own_echoes -= 1;
                     state.current_zwlr_offer = Some(offer);
                     return;
                 }
@@ -1036,11 +1277,7 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for ClipboardWaylandState {
                 {
                     offer.receive(chosen_mime.clone(), write_fd.as_fd());
                     drop(write_fd);
-                    state.pending_receives.push(PendingReceive {
-                        kind,
-                        mime_type: chosen_mime,
-                        read_fd,
-                    });
+                    push_pending_receive(state, kind, chosen_mime, read_fd);
                 }
                 state.current_zwlr_offer = Some(offer);
             }
@@ -1070,7 +1307,7 @@ impl Dispatch<ZwlrDataControlOfferV1, ()> for ClipboardWaylandState {
         _: &QueueHandle<Self>,
     ) {
         if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event {
-            state.offer_mimes.entry(offer.id()).or_default().push(mime_type);
+            record_offer_mime(&mut state.offer_mimes, offer.id(), mime_type);
         }
     }
 }
@@ -1147,6 +1384,19 @@ mod tests {
                 "text/plain;charset=utf-8".to_string()
             ))
         );
+
+        // Space after semicolon & uppercase parameter tokens (common in GTK/Chromium) must match priority 0.
+        let spaced_mimes = vec![
+            "text/plain".to_string(),
+            "text/plain; charset=UTF-8".to_string(),
+        ];
+        assert_eq!(
+            select_preferred_mime(&spaced_mimes),
+            Some((
+                ClipboardContentKind::Text,
+                "text/plain; charset=UTF-8".to_string()
+            ))
+        );
     }
 
     #[test]
@@ -1165,5 +1415,20 @@ mod tests {
         let over_outcome =
             read_nonblocking_pipe_bounded(read_over, 1024, Duration::from_secs(1)).unwrap();
         assert_eq!(over_outcome, BoundedReadOutcome::Oversize);
+    }
+
+    #[test]
+    fn write_broken_pipe_epipe_and_empty_pipe_eof_exit_cleanly() {
+        // Recipient drops read end before writer writes -> EPIPE returns Ok(()) cleanly without panic.
+        let (read_fd, write_fd) = create_nonblocking_pipe().unwrap();
+        drop(read_fd);
+        let payload = vec![0x42_u8; 4096];
+        write_nonblocking_pipe_all(write_fd, &payload, Duration::from_millis(200)).unwrap();
+
+        // Empty selection where writer closes immediately -> Complete(empty)
+        let (empty_read, empty_write) = create_nonblocking_pipe().unwrap();
+        drop(empty_write);
+        let empty = read_nonblocking_pipe_bounded(empty_read, 1024, Duration::from_millis(200)).unwrap();
+        assert_eq!(empty, BoundedReadOutcome::Complete(Vec::new()));
     }
 }

@@ -422,7 +422,19 @@ pub fn run_self_test() -> Result<(), String> {
                 .map_err(|e| format!("JumpItem badge copy violation ({loc}): {e}"))?;
         }
     }
-    for query in ["显存", "护眼", "混音", "创意工坊", "体检", "vrr", "quantum", "snapshot", "audit"] {
+    for query in [
+        "显存",
+        "护眼",
+        "混音",
+        "创意工坊",
+        "清空播放列表",
+        "体检",
+        "vrr",
+        "quantum",
+        "snapshot",
+        "audit",
+        "clear playlist",
+    ] {
         let hits = search_jump_catalog(&catalog, query, 5);
         if hits.is_empty() {
             return Err(format!("Ctrl+K jump search returned 0 results for '{query}'"));
@@ -672,5 +684,35 @@ mod tests {
                 });
             }
         }
+
+        // Verify `wallpapers-display-fit` is indexed and `badge_zh` participates in search scoring.
+        assert!(
+            catalog.iter().any(|item| matches!(
+                item.action,
+                search_jump::JumpAction::NavigateCard {
+                    card_id: "wallpapers-display-fit",
+                    ..
+                }
+            )),
+            "missing wallpapers-display-fit in JumpCatalog"
+        );
+        let badge_hits = search_jump::search_jump_catalog(&catalog, "主题预设", 10);
+        assert!(
+            !badge_hits.is_empty(),
+            "expected badge_zh match for 主题预设"
+        );
+        assert_eq!(
+            i18n_helpers::localize_keychord_badge("Print", UiLocale::ZhCn),
+            "Print"
+        );
+        assert_eq!(
+            i18n_helpers::localize_keychord_badge("XF86Calculator", UiLocale::ZhCn),
+            "计算器键"
+        );
+        assert!(
+            !i18n_helpers::localize_keychord_badge("PauseBreak", UiLocale::ZhCn)
+                .starts_with("Mod+"),
+            "standalone keys must never fabricate a Mod+ prefix"
+        );
     }
 }

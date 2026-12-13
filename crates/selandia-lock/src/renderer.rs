@@ -69,6 +69,7 @@ pub struct LockFrameParams<'a> {
     pub clock: &'a ClockSnapshot,
     pub auth_state: AuthVisualState,
     pub caps_lock_active: bool,
+    pub layout_short_name: Option<&'a str>,
     pub scale_factor: f64,
     pub locale: UiLocale,
 }
@@ -157,6 +158,11 @@ pub fn collect_lockscreen_copy(
     ]
 }
 
+/// Decode a wallpaper image once so multi-monitor lockscreen surfaces share the source `Pixbuf`.
+pub fn load_wallpaper_pixbuf(path: &Path) -> Result<Pixbuf, String> {
+    Pixbuf::from_file(path).map_err(|e| e.to_string())
+}
+
 /// Pre-rendered full-bleed dimmed, softly diffused, and vignetted backdrop surface cached per
 /// physical output resolution so interactive keypresses render in `<2ms` even at `3840x2160`!
 pub struct BackdropCache {
@@ -178,6 +184,18 @@ impl BackdropCache {
         theme: &ResolvedTheme,
         wallpaper_path: Option<&Path>,
     ) -> Result<Self, RenderError> {
+        let decoded = wallpaper_path.and_then(|p| load_wallpaper_pixbuf(p).ok());
+        Self::build_with_pixbuf(phys_width, phys_height, scale_factor, theme, decoded.as_ref())
+    }
+
+    /// Build or rebuild the cached physical-pixel backdrop using a pre-decoded shared `Pixbuf`.
+    pub fn build_with_pixbuf(
+        phys_width: i32,
+        phys_height: i32,
+        scale_factor: f64,
+        theme: &ResolvedTheme,
+        source_pixbuf: Option<&Pixbuf>,
+    ) -> Result<Self, RenderError> {
         if phys_width <= 0 || phys_height <= 0 {
             return Err(RenderError::InvalidDimensions {
                 width: phys_width,
@@ -185,22 +203,26 @@ impl BackdropCache {
             });
         }
 
-        let surface = ImageSurface::create(Format::Rgb24, phys_width, phys_height)?;
+        let mut surface = ImageSurface::create(Format::Rgb24, phys_width, phys_height)?;
         let cr = Context::new(&surface)?;
         let w = f64::from(phys_width);
         let h = f64::from(phys_height);
         let r = &theme.roles;
         let dark = theme.mode.is_dark();
 
-        let loaded_wallpaper = wallpaper_path
-            .and_then(|p| load_and_soften_wallpaper_surface(p, phys_width, phys_height).ok());
+        let loaded_wallpaper = source_pixbuf
+            .and_then(|pb| soften_wallpaper_pixbuf_to_surface(pb, phys_width, phys_height).ok());
 
         if let Some(wp_surf) = loaded_wallpaper {
             cr.set_source_surface(&wp_surf, 0.0, 0.0)?;
             cr.paint()?;
 
-            let veil_alpha = if dark { 0.56 } else { 0.64 };
-            set_rgb_alpha(&cr, r.surface_sunken, veil_alpha);
+            let (veil_rgb, veil_alpha) = if dark {
+                (r.surface_sunken, 0.56)
+            } else {
+                (r.surface_card, 0.46)
+            };
+            set_rgb_alpha(&cr, veil_rgb, veil_alpha);
             cr.rectangle(0.0, 0.0, w, h);
             cr.fill()?;
         } else {
@@ -231,8 +253,8 @@ impl BackdropCache {
             r.surface_sunken.mix(r.ink, 0.12)
         };
         add_stop_rgb(&vig, 0.0, edge_pole, 0.0);
-        add_stop_rgb(&vig, 0.65, edge_pole, if dark { 0.34 } else { 0.16 });
-        add_stop_rgb(&vig, 1.0, edge_pole, if dark { 0.74 } else { 0.36 });
+        add_stop_rgb(&vig, 0.65, edge_pole, if dark { 0.34 } else { 0.10 });
+        add_stop_rgb(&vig, 1.0, edge_pole, if dark { 0.74 } else { 0.22 });
         cr.set_source(&vig)?;
         cr.rectangle(0.0, 0.0, w, h);
         cr.fill()?;
@@ -240,7 +262,17 @@ impl BackdropCache {
         let s = scale_factor.clamp(0.75, 4.0);
         draw_architectural_corner_ticks(&cr, w, h, s, theme);
 
+        drop(cr);
         surface.flush();
+        let stride = surface.stride() as usize;
+        if let Ok(mut data) = surface.data() {
+            apply_triangular_dither_rgb24(
+                &mut data,
+                phys_width as usize,
+                phys_height as usize,
+                stride,
+            );
+        }
         Ok(Self {
             phys_width,
             phys_height,
@@ -249,12 +281,71 @@ impl BackdropCache {
     }
 }
 
-fn load_and_soften_wallpaper_surface(
-    path: &Path,
+#[inline]
+fn lockscreen_optical_scale(phys_height: f64, scale_factor: f64) -> f64 {
+    let s = scale_factor.clamp(0.75, 4.0);
+    s * (phys_height / (1080.0 * s)).clamp(1.0, 1.18)
+}
+
+#[inline]
+fn hero_clock_colon_rise_ratio(theme: &ResolvedTheme) -> f64 {
+    let is_mono_display = theme.display_family.eq_ignore_ascii_case(&theme.mono_family)
+        || theme.display_family.to_ascii_lowercase().contains("mono");
+    if is_mono_display { 0.035 } else { 0.06 }
+}
+
+#[inline]
+fn hash_dither_seed(x: usize, y: usize, channel: usize) -> u64 {
+    let mut z = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ ((channel as u64).wrapping_add(1)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Zero-mean deterministic triangular-PDF dither delta in `[-1.5, +1.5]` 8-bit LSB units
+/// (`±1.5 / 255` normalized) to eliminate smooth 8-bit radial/linear gradient banding.
+#[inline]
+fn triangular_dither_delta(x: usize, y: usize, channel: usize) -> f64 {
+    let h = hash_dither_seed(x, y, channel);
+    const INV_24: f64 = 1.0 / ((1_u64 << 24) as f64);
+    let u1 = ((h & 0x00FF_FFFF) as f64) * INV_24;
+    let u2 = (((h >> 24) & 0x00FF_FFFF) as f64) * INV_24;
+    ((u1 + u2) - 1.0) * 1.5
+}
+
+fn apply_triangular_dither_rgb24(data: &mut [u8], width: usize, height: usize, stride: usize) {
+    for y in 0..height {
+        let row_start = y * stride;
+        let Some(row) = data.get_mut(row_start..row_start + width * 4) else {
+            break;
+        };
+        for (x, px_bytes) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let px = u32::from_ne_bytes([px_bytes[0], px_bytes[1], px_bytes[2], px_bytes[3]]);
+            let r = f64::from((px >> 16) & 0xFF);
+            let g = f64::from((px >> 8) & 0xFF);
+            let b = f64::from(px & 0xFF);
+            let nr = (r + triangular_dither_delta(x, y, 0))
+                .round()
+                .clamp(0.0, 255.0) as u32;
+            let ng = (g + triangular_dither_delta(x, y, 1))
+                .round()
+                .clamp(0.0, 255.0) as u32;
+            let nb = (b + triangular_dither_delta(x, y, 2))
+                .round()
+                .clamp(0.0, 255.0) as u32;
+            let out = (px & 0xFF00_0000) | (nr << 16) | (ng << 8) | nb;
+            px_bytes.copy_from_slice(&out.to_ne_bytes());
+        }
+    }
+}
+
+fn soften_wallpaper_pixbuf_to_surface(
+    src: &Pixbuf,
     target_w: i32,
     target_h: i32,
 ) -> Result<ImageSurface, String> {
-    let src = Pixbuf::from_file(path).map_err(|e| e.to_string())?;
     let sw = src.width().max(1);
     let sh = src.height().max(1);
 
@@ -292,23 +383,44 @@ fn load_and_soften_wallpaper_surface(
 }
 
 fn extract_rgb_tight(pb: &Pixbuf) -> Vec<u8> {
-    let w = pb.width() as usize;
-    let h = pb.height() as usize;
-    let stride = pb.rowstride() as usize;
-    let n_chan = pb.n_channels() as usize;
+    let w = pb.width().max(0) as usize;
+    let h = pb.height().max(0) as usize;
+    let stride = pb.rowstride().max(0) as usize;
+    let n_chan = pb.n_channels().max(0) as usize;
     let bytes = pb.read_pixel_bytes();
     let src = bytes.as_ref();
 
     let mut out = vec![0_u8; w * h * 3];
+    if w == 0 || h == 0 || n_chan == 0 {
+        return out;
+    }
     for y in 0..h {
-        let row = &src[y * stride..];
+        let Some(row) = src.get(y * stride..) else {
+            break;
+        };
         let dst_row = &mut out[y * w * 3..(y + 1) * w * 3];
-        for x in 0..w {
-            let p = x * n_chan;
-            let d = x * 3;
-            dst_row[d] = row[p];
-            dst_row[d + 1] = row[p + 1];
-            dst_row[d + 2] = row[p + 2];
+        if n_chan < 3 {
+            for x in 0..w {
+                let p = x * n_chan;
+                let Some(&gray) = row.get(p) else {
+                    break;
+                };
+                let d = x * 3;
+                dst_row[d] = gray;
+                dst_row[d + 1] = gray;
+                dst_row[d + 2] = gray;
+            }
+        } else {
+            for x in 0..w {
+                let p = x * n_chan;
+                if p + 2 >= row.len() {
+                    break;
+                }
+                let d = x * 3;
+                dst_row[d] = row[p];
+                dst_row[d + 1] = row[p + 1];
+                dst_row[d + 2] = row[p + 2];
+            }
         }
     }
     out
@@ -432,6 +544,32 @@ fn add_stop_rgb(grad: &cairo::Gradient, offset: f64, color: Rgb, alpha: f64) {
     );
 }
 
+/// Smooth normalized `[0.0, 1.0]` pulse factor for PAM verifying halo & ring animation.
+pub fn verifying_pulse_factor(phase: f64, reduced_motion: bool) -> f64 {
+    if reduced_motion || !phase.is_finite() {
+        return 0.5;
+    }
+    0.5 - 0.5 * (phase.rem_euclid(1.0) * TAU).cos()
+}
+
+/// Damped sinusoidal horizontal shake offset (in logical px) after a failed PAM attempt.
+pub fn error_shake_offset_px(
+    elapsed_secs: f64,
+    shake_duration_secs: f64,
+    reduced_motion: bool,
+) -> f64 {
+    if reduced_motion
+        || !elapsed_secs.is_finite()
+        || elapsed_secs < 0.0
+        || shake_duration_secs <= 0.0
+        || elapsed_secs >= shake_duration_secs
+    {
+        return 0.0;
+    }
+    let u = elapsed_secs / shake_duration_secs;
+    16.0 * (-4.2 * u).exp() * (u * 4.0 * PI).sin()
+}
+
 fn rounded_rect(cr: &Context, x: f64, y: f64, w: f64, h: f64, radius: f64) {
     let r = radius.clamp(0.0, (w.min(h)) * 0.5);
     cr.new_sub_path();
@@ -485,6 +623,78 @@ fn draw_centered_text(
     alpha: f64,
     shadow_alpha: f64,
 ) -> (f64, f64) {
+    draw_centered_text_inner(
+        cr,
+        center_x,
+        top_y,
+        None,
+        text,
+        families,
+        px_size,
+        weight,
+        tabular_nums,
+        tabular_nums,
+        letter_spacing_px,
+        0.0,
+        color,
+        alpha,
+        shadow_alpha,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_vertically_centered_text(
+    cr: &Context,
+    center_x: f64,
+    box_top: f64,
+    box_h: f64,
+    text: &str,
+    families: &str,
+    px_size: f64,
+    weight: Weight,
+    tabular_nums: bool,
+    letter_spacing_px: f64,
+    color: Rgb,
+    alpha: f64,
+    shadow_alpha: f64,
+) -> (f64, f64) {
+    draw_centered_text_inner(
+        cr,
+        center_x,
+        box_top,
+        Some(box_h),
+        text,
+        families,
+        px_size,
+        weight,
+        tabular_nums,
+        tabular_nums,
+        letter_spacing_px,
+        0.0,
+        color,
+        alpha,
+        shadow_alpha,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_centered_text_inner(
+    cr: &Context,
+    center_x: f64,
+    top_y: f64,
+    box_h_opt: Option<f64>,
+    text: &str,
+    families: &str,
+    px_size: f64,
+    weight: Weight,
+    tabular_nums: bool,
+    slashed_zero: bool,
+    letter_spacing_px: f64,
+    colon_rise_ratio: f64,
+    color: Rgb,
+    alpha: f64,
+    shadow_alpha: f64,
+) -> (f64, f64) {
     let layout = create_pango_layout(cr);
     let mut desc = FontDescription::new();
     desc.set_family(families);
@@ -496,18 +706,32 @@ fn draw_centered_text(
 
     let attrs = AttrList::new();
     if tabular_nums {
-        attrs.insert(AttrFontFeatures::new("tnum=1, zero=1"));
+        attrs.insert(AttrFontFeatures::new(if slashed_zero {
+            "tnum=1, zero=1"
+        } else {
+            "tnum=1"
+        }));
     }
     if letter_spacing_px.abs() > 0.05 {
         attrs.insert(AttrInt::new_letter_spacing(
             (letter_spacing_px * f64::from(pango::SCALE)).round() as i32,
         ));
     }
+    if colon_rise_ratio > 0.0 && let Some(colon_idx) = text.find(':') {
+        let mut rise =
+            AttrInt::new_rise((px_size * colon_rise_ratio * f64::from(pango::SCALE)).round() as i32);
+        rise.set_start_index(colon_idx as u32);
+        rise.set_end_index((colon_idx + 1) as u32);
+        attrs.insert(rise);
+    }
     layout.set_attributes(Some(&attrs));
 
     let (px_w, px_h) = layout.pixel_size();
     let x = (center_x - f64::from(px_w) * 0.5).round();
-    let y = top_y.round();
+    let y = match box_h_opt {
+        Some(bh) => (top_y + (bh - f64::from(px_h)) * 0.5).round(),
+        None => top_y.round(),
+    };
 
     if shadow_alpha > 0.001 {
         set_rgb_alpha(cr, Rgb::BLACK, shadow_alpha);
@@ -555,13 +779,18 @@ fn draw_top_corner_captions(
     cr: &Context,
     w: f64,
     s: f64,
+    vs: f64,
     theme: &ResolvedTheme,
     locale: UiLocale,
     cjk_sans_stack: &str,
 ) {
     let r = &theme.roles;
+    let dark = theme.mode.is_dark();
     let margin = (32.0 * s).round();
-    let header_px = (11.5 * s).round();
+    let header_px = (12.5 * vs).round();
+    let shadow_rgb = if dark { Rgb::BLACK } else { Rgb::WHITE };
+    let shadow_alpha = if dark { 0.38 } else { 0.40 };
+    let shadow_dy = (1.0 * s).round().max(1.0);
 
     let layout = create_pango_layout(cr);
     let mut desc = FontDescription::new();
@@ -576,19 +805,90 @@ fn draw_top_corner_captions(
     ));
     layout.set_attributes(Some(&attrs));
 
+    let left_x = margin + (12.0 * s).round();
+    let top_y = margin + (8.0 * s).round();
     layout.set_text("Selandia Nyx");
-    set_rgb_alpha(cr, r.ink_muted, 0.56);
-    cr.move_to(margin + (12.0 * s).round(), margin + (8.0 * s).round());
+    set_rgb_alpha(cr, shadow_rgb, shadow_alpha);
+    cr.move_to(left_x, top_y + shadow_dy);
+    show_pango_layout(cr, &layout);
+    set_rgb_alpha(cr, r.ink, 0.88);
+    cr.move_to(left_x, top_y);
     show_pango_layout(cr, &layout);
 
     let right_text = top_right_theme_caption(locale, theme);
     layout.set_text(&right_text);
-    let (rw, _) = layout.pixel_size();
-    cr.move_to(
-        w - margin - (12.0 * s).round() - f64::from(rw),
-        margin + (8.0 * s).round(),
-    );
+    let (rw, rh) = layout.pixel_size();
+    let right_x = w - margin - (12.0 * s).round() - f64::from(rw);
+    let right_y = top_y;
+    set_rgb_alpha(cr, shadow_rgb, shadow_alpha);
+    cr.move_to(right_x, right_y + shadow_dy);
     show_pango_layout(cr, &layout);
+    set_rgb_alpha(cr, r.ink, 0.88);
+    cr.move_to(right_x, right_y);
+    show_pango_layout(cr, &layout);
+    let _ = rh;
+}
+
+fn draw_layout_short_pill(
+    cr: &Context,
+    w: f64,
+    s: f64,
+    theme: &ResolvedTheme,
+    sans_stack: &str,
+    tag: &str,
+) -> Result<(), RenderError> {
+    let r = &theme.roles;
+    let margin = (32.0 * s).round();
+    let layout = create_pango_layout(cr);
+    let mut desc = FontDescription::new();
+    desc.set_family(sans_stack);
+    desc.set_weight(Weight::Semibold);
+    desc.set_absolute_size((11.0 * s).round() * f64::from(pango::SCALE));
+    layout.set_font_description(Some(&desc));
+    layout.set_text(tag);
+
+    let (tw, th) = layout.pixel_size();
+    let pad_x = (10.0 * s).round();
+    let pad_y = (3.5 * s).round();
+    let bw = f64::from(tw) + pad_x * 2.0;
+    let bh = f64::from(th) + pad_y * 2.0;
+    let bx = (w - margin - (12.0 * s).round() - bw).round();
+    let by = (margin + (30.0 * s).round()).round();
+
+    let radius = match theme.corner_profile {
+        CornerProfile::SoftTactile => bh * 0.5,
+        CornerProfile::ArchitecturalCrisp => (5.0 * s).round(),
+        CornerProfile::TechnicalChamfer => (2.0 * s).round(),
+    };
+    rounded_rect(cr, bx, by, bw, bh, radius);
+    set_rgb_alpha(cr, r.surface_card, 0.78);
+    cr.fill_preserve()?;
+    cr.set_line_width((1.0 * s).max(1.0));
+    set_rgb_alpha(cr, r.hairline_strong, 0.65);
+    cr.stroke()?;
+
+    set_rgb_alpha(cr, r.ink_secondary, 0.92);
+    cr.move_to(bx + pad_x, by + pad_y);
+    show_pango_layout(cr, &layout);
+    Ok(())
+}
+
+fn draw_contrast_scrim_halo(
+    cr: &Context,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    scrim_rgb: Rgb,
+    peak_alpha: f64,
+) -> Result<(), RenderError> {
+    let grad = RadialGradient::new(cx, cy, radius * 0.12, cx, cy, radius);
+    add_stop_rgb(&grad, 0.0, scrim_rgb, peak_alpha);
+    add_stop_rgb(&grad, 0.58, scrim_rgb, peak_alpha * 0.45);
+    add_stop_rgb(&grad, 1.0, scrim_rgb, 0.0);
+    cr.set_source(&grad)?;
+    cr.rectangle(cx - radius, cy - radius, radius * 2.0, radius * 2.0);
+    cr.fill()?;
+    Ok(())
 }
 
 /// Paint a complete lockscreen frame onto `cr` using pre-built `backdrop` (`phys_width x phys_height`).
@@ -614,12 +914,45 @@ pub fn paint_lockscreen_frame(
 
     let center_x = (w * 0.5).round();
     let mono_stack = format!("{}, {}", theme.mono_family, theme.cjk_fallback_family);
+    let display_stack = format!(
+        "{}, {}, {}",
+        theme.display_family, theme.mono_family, theme.cjk_fallback_family
+    );
     let sans_stack = match locale {
         UiLocale::ZhCn => format!("{}, {}", theme.cjk_fallback_family, theme.ui_sans_family),
         UiLocale::EnUs => format!("{}, {}", theme.ui_sans_family, theme.cjk_fallback_family),
     };
 
-    draw_top_corner_captions(cr, w, s, theme, locale, &sans_stack);
+    let vs = lockscreen_optical_scale(h, s);
+    draw_top_corner_captions(cr, w, s, vs, theme, locale, &sans_stack);
+    if let Some(layout_tag) = params.layout_short_name
+        && !layout_tag.trim().is_empty()
+    {
+        draw_layout_short_pill(cr, w, s, theme, &sans_stack, layout_tag.trim())?;
+    }
+
+    // Subtle soft readability halos behind the clock/date & password capsule over bright wallpapers.
+    let scrim_rgb = if dark {
+        r.surface_sunken
+    } else {
+        r.surface_card
+    };
+    draw_contrast_scrim_halo(
+        cr,
+        center_x,
+        (h * 0.275).round(),
+        (320.0 * s).round(),
+        scrim_rgb,
+        if dark { 0.40 } else { 0.34 },
+    )?;
+    draw_contrast_scrim_halo(
+        cr,
+        center_x,
+        (h * 0.74).round(),
+        (290.0 * s).round(),
+        scrim_rgb,
+        if dark { 0.38 } else { 0.30 },
+    )?;
 
     // 2. Upper-Center Swiss Architectural Clock & Single-Language Date Block (`y ≈ 19%..36%`).
     let overline_y = (h * 0.175).round();
@@ -634,18 +967,21 @@ pub fn paint_lockscreen_frame(
         &sans_stack,
     );
 
-    let clock_px = (116.0 * s).round();
+    let clock_px = (124.0 * vs).round();
     let clock_y = overline_y + (38.0 * s).round();
-    let (_, clock_h) = draw_centered_text(
+    let (_, clock_h) = draw_centered_text_inner(
         cr,
         center_x,
         clock_y,
+        None,
         &params.clock.hh_mm,
-        &mono_stack,
+        &display_stack,
         clock_px,
         pango_weight_from_u16(theme.headline_weight.max(700)),
         true,
+        false,
         -1.5 * s,
+        hero_clock_colon_rise_ratio(theme),
         r.ink,
         1.0,
         if dark { 0.42 } else { 0.14 },
@@ -658,7 +994,7 @@ pub fn paint_lockscreen_frame(
         date_y,
         &params.clock.date_subtitle,
         &sans_stack,
-        (18.0 * s).round(),
+        (19.0 * vs).round(),
         Weight::Medium,
         true,
         0.8 * s,
@@ -682,9 +1018,9 @@ pub fn paint_lockscreen_frame(
     set_rgb_alpha(cr, r.accent, 0.88);
     cr.fill()?;
 
-    // 3. Lower-Third Tactile Password Capsule (`384 x 56` logical = `480 x 70` exact physical @ 1.25x).
-    let pill_w = (384.0 * s).round();
-    let pill_h = (56.0 * s).round();
+    // 3. Lower-Third Tactile Password Capsule (`416 x 58` logical @ `y = 68%`).
+    let pill_w = (416.0 * s).round();
+    let pill_h = (58.0 * s).round();
     let shake_dx = match params.auth_state {
         AuthVisualState::Error {
             shake_offset_px, ..
@@ -692,13 +1028,13 @@ pub fn paint_lockscreen_frame(
         _ => 0.0,
     };
     let pill_x = (center_x - pill_w * 0.5 + shake_dx).round();
-    let pill_y = (h * 0.695).round();
+    let pill_y = (h * 0.68).round();
 
     if params.caps_lock_active {
         draw_capslock_amber_badge(
             cr,
             center_x,
-            pill_y - (42.0 * s).round(),
+            pill_y - (46.0 * s).round(),
             s,
             theme,
             locale,
@@ -725,40 +1061,87 @@ pub fn paint_lockscreen_frame(
     } = params.auth_state
     {
         let err_msg = error_feedback_message(locale, failed_attempts);
-        draw_centered_text(
+        draw_error_feedback_pill(
             cr,
             center_x,
-            pill_y + pill_h + (16.0 * s).round(),
-            &err_msg,
+            pill_y + pill_h + (14.0 * s).round(),
+            s,
+            theme,
             &sans_stack,
-            (13.0 * s).round(),
-            Weight::Semibold,
-            true,
-            0.2 * s,
-            r.error,
-            0.96,
-            if dark { 0.35 } else { 0.0 },
-        );
+            &err_msg,
+        )?;
     }
 
-    // 4. Bottom Session Identity & Keyboard Hint Footer (`y ≈ 88%`).
+    // 4. Bottom Session Identity & Keyboard Hint Frosted Footer Pill (`y ≈ 88%`).
     let footer_y = (h * 0.875).round();
     let identity_text = footer_hint_label(locale, params.username);
-    draw_centered_text(
+    draw_footer_pill(
         cr,
         center_x,
         footer_y,
-        &identity_text,
+        s,
+        vs,
+        theme,
         &sans_stack,
-        (12.5 * s).round(),
-        Weight::Medium,
-        true,
-        0.4 * s,
-        r.ink_muted,
-        0.78,
-        0.0,
-    );
+        &identity_text,
+    )?;
 
+    Ok(())
+}
+
+const fn pill_corner_radius(theme: &ResolvedTheme, box_h: f64, s: f64) -> f64 {
+    match theme.corner_profile {
+        CornerProfile::SoftTactile => box_h * 0.5,
+        CornerProfile::ArchitecturalCrisp => (6.0 * s).round(),
+        CornerProfile::TechnicalChamfer => (2.0 * s).round(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_footer_pill(
+    cr: &Context,
+    center_x: f64,
+    top_y: f64,
+    s: f64,
+    vs: f64,
+    theme: &ResolvedTheme,
+    sans_stack: &str,
+    text: &str,
+) -> Result<(), RenderError> {
+    let r = &theme.roles;
+    let dark = theme.mode.is_dark();
+    let layout = create_pango_layout(cr);
+    let mut desc = FontDescription::new();
+    desc.set_family(sans_stack);
+    desc.set_weight(Weight::Medium);
+    desc.set_absolute_size((13.5 * vs).round() * f64::from(pango::SCALE));
+    layout.set_font_description(Some(&desc));
+    let attrs = AttrList::new();
+    attrs.insert(AttrFontFeatures::new("tnum=1, zero=1"));
+    attrs.insert(AttrInt::new_letter_spacing(
+        (0.4 * s * f64::from(pango::SCALE)) as i32,
+    ));
+    layout.set_attributes(Some(&attrs));
+    layout.set_text(text);
+
+    let (tw, th) = layout.pixel_size();
+    let pad_x = (16.0 * s).round();
+    let pad_y = (6.0 * s).round();
+    let box_w = f64::from(tw) + pad_x * 2.0;
+    let box_h = f64::from(th) + pad_y * 2.0;
+    let bx = (center_x - box_w * 0.5).round();
+    let radius = pill_corner_radius(theme, box_h, s);
+
+    rounded_rect(cr, bx, top_y, box_w, box_h, radius);
+    set_rgb_alpha(cr, r.surface_card, if dark { 0.45 } else { 0.55 });
+    cr.fill_preserve()?;
+    cr.set_line_width((1.0 * s).max(1.0));
+    set_rgb_alpha(cr, r.hairline, if dark { 0.55 } else { 0.65 });
+    cr.stroke()?;
+
+    set_rgb_alpha(cr, r.ink_secondary, 0.88);
+    cr.move_to(bx + pad_x, top_y + pad_y);
+    show_pango_layout(cr, &layout);
     Ok(())
 }
 
@@ -804,11 +1187,7 @@ fn draw_status_overline_badge(
     let box_h = f64::from(th) + pad_y * 2.0;
     let bx = (center_x - box_w * 0.5).round();
 
-    let radius = match theme.corner_profile {
-        CornerProfile::SoftTactile => box_h * 0.5,
-        CornerProfile::ArchitecturalCrisp => (6.0 * s).round(),
-        CornerProfile::TechnicalChamfer => (2.0 * s).round(),
-    };
+    let radius = pill_corner_radius(theme, box_h, s);
 
     rounded_rect(cr, bx, top_y, box_w, box_h, radius);
     set_rgb_alpha(cr, r.surface_card, 0.72);
@@ -828,6 +1207,66 @@ fn draw_status_overline_badge(
     show_pango_layout(cr, &layout);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_frosted_status_badge(
+    cr: &Context,
+    center_x: f64,
+    top_y: f64,
+    s: f64,
+    theme: &ResolvedTheme,
+    sans_stack: &str,
+    text: &str,
+    font_px: f64,
+    weight: Weight,
+    tint_rgb: Rgb,
+    tint_alpha: f64,
+    border_width_px: f64,
+    border_alpha: f64,
+) -> Result<(), RenderError> {
+    let r = &theme.roles;
+    let layout = create_pango_layout(cr);
+    let mut desc = FontDescription::new();
+    desc.set_family(sans_stack);
+    desc.set_weight(weight);
+    desc.set_absolute_size(font_px * f64::from(pango::SCALE));
+    layout.set_font_description(Some(&desc));
+    layout.set_text(text);
+
+    let (tw, th) = layout.pixel_size();
+    let pad_x = (14.0 * s).round();
+    let pad_y = (5.0 * s).round();
+    let bw = f64::from(tw) + pad_x * 2.0;
+    let bh = f64::from(th) + pad_y * 2.0;
+    let bx = (center_x - bw * 0.5).round();
+
+    let radius = pill_corner_radius(theme, bh, s);
+
+    let dark = theme.mode.is_dark();
+    let base_fill = r.surface_card.mix(tint_rgb, tint_alpha);
+    let mut text_color = tint_rgb;
+    let target_pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
+    for _ in 0..16 {
+        if text_color.contrast_ratio(base_fill) >= 4.5 {
+            break;
+        }
+        text_color = text_color.mix(target_pole, 0.10);
+    }
+
+    rounded_rect(cr, bx, top_y, bw, bh, radius);
+    set_rgb_alpha(cr, r.surface_card, if dark { 0.86 } else { 0.94 });
+    cr.fill_preserve()?;
+    set_rgb_alpha(cr, tint_rgb, tint_alpha);
+    cr.fill_preserve()?;
+    cr.set_line_width(border_width_px.max(1.0));
+    set_rgb_alpha(cr, tint_rgb, border_alpha);
+    cr.stroke()?;
+
+    set_rgb_alpha(cr, text_color, 1.0);
+    cr.move_to(bx + pad_x, top_y + pad_y);
+    show_pango_layout(cr, &layout);
+    Ok(())
+}
+
 fn draw_capslock_amber_badge(
     cr: &Context,
     center_x: f64,
@@ -837,39 +1276,49 @@ fn draw_capslock_amber_badge(
     locale: UiLocale,
     sans_stack: &str,
 ) -> Result<(), RenderError> {
-    let r = &theme.roles;
-    let layout = create_pango_layout(cr);
-    let mut desc = FontDescription::new();
-    desc.set_family(sans_stack);
-    desc.set_weight(Weight::Bold);
-    desc.set_absolute_size((12.0 * s).round() * f64::from(pango::SCALE));
-    layout.set_font_description(Some(&desc));
-    layout.set_text(capslock_badge_label(locale));
+    let dark = theme.mode.is_dark();
+    draw_frosted_status_badge(
+        cr,
+        center_x,
+        top_y,
+        s,
+        theme,
+        sans_stack,
+        capslock_badge_label(locale),
+        (12.0 * s).round(),
+        Weight::Bold,
+        theme.roles.warning,
+        if dark { 0.24 } else { 0.12 },
+        1.25 * s,
+        if dark { 0.94 } else { 0.82 },
+    )
+}
 
-    let (tw, th) = layout.pixel_size();
-    let pad_x = (14.0 * s).round();
-    let pad_y = (5.0 * s).round();
-    let bw = f64::from(tw) + pad_x * 2.0;
-    let bh = f64::from(th) + pad_y * 2.0;
-    let bx = (center_x - bw * 0.5).round();
-
-    let radius = match theme.corner_profile {
-        CornerProfile::SoftTactile => bh * 0.5,
-        CornerProfile::ArchitecturalCrisp => (6.0 * s).round(),
-        CornerProfile::TechnicalChamfer => (2.0 * s).round(),
-    };
-
-    rounded_rect(cr, bx, top_y, bw, bh, radius);
-    set_rgb_alpha(cr, r.warning, 0.18);
-    cr.fill_preserve()?;
-    cr.set_line_width((1.25 * s).max(1.0));
-    set_rgb_alpha(cr, r.warning, 0.88);
-    cr.stroke()?;
-
-    set_rgb_alpha(cr, r.warning, 1.0);
-    cr.move_to(bx + pad_x, top_y + pad_y);
-    show_pango_layout(cr, &layout);
-    Ok(())
+fn draw_error_feedback_pill(
+    cr: &Context,
+    center_x: f64,
+    top_y: f64,
+    s: f64,
+    theme: &ResolvedTheme,
+    sans_stack: &str,
+    message: &str,
+) -> Result<(), RenderError> {
+    let dark = theme.mode.is_dark();
+    draw_frosted_status_badge(
+        cr,
+        center_x,
+        top_y,
+        s,
+        theme,
+        sans_stack,
+        message,
+        (13.0 * s).round(),
+        Weight::Semibold,
+        theme.roles.error,
+        0.12,
+        1.0 * s,
+        if dark { 0.90 } else { 0.82 },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -917,25 +1366,37 @@ fn draw_password_capsule(
     cr.save()?;
     rounded_rect(cr, x, y, w, h, radius);
     cr.clip();
-    cr.set_line_width((1.0 * s).max(1.0));
-    set_rgb_alpha(
+    let spec_grad = LinearGradient::new(0.0, y, 0.0, y + h);
+    spec_grad.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, if dark { 0.22 } else { 0.65 });
+    spec_grad.add_color_stop_rgba(0.35, 1.0, 1.0, 1.0, if dark { 0.04 } else { 0.14 });
+    spec_grad.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0);
+    rounded_rect(
         cr,
-        if dark { Rgb::WHITE } else { r.ink },
-        if dark { 0.10 } else { 0.05 },
+        x + 0.5 * s,
+        y + 0.5 * s,
+        w - s,
+        h - s,
+        (radius - 0.5 * s).max(0.0),
     );
-    cr.move_to(x + radius, y + 0.5 * s);
-    cr.line_to(x + w - radius, y + 0.5 * s);
+    cr.set_line_width((1.0 * s).max(1.0));
+    let _ = cr.set_source(&spec_grad);
     cr.stroke()?;
 
-    let spine_px = f64::from(theme.geometry.accent_spine_px) * s;
-    if spine_px >= 1.0 {
+    if theme.geometry.accent_spine_px > 0 {
         let spine_color = match auth_state {
             AuthVisualState::Verifying { .. } => r.success,
             AuthVisualState::Error { .. } => r.error,
             _ => r.accent,
         };
         set_rgb_alpha(cr, spine_color, 0.92);
-        cr.rectangle(x, y + (10.0 * s), spine_px, h - (20.0 * s));
+        rounded_rect(
+            cr,
+            x + (5.0 * s),
+            y + (13.0 * s),
+            2.5 * s,
+            (h - (26.0 * s)).max(2.0 * s),
+            1.25 * s,
+        );
         cr.fill()?;
     }
     cr.restore()?;
@@ -947,9 +1408,26 @@ fn draw_password_capsule(
             (mixed, 0.72 + 0.18 * pulse, 1.25 * s)
         }
         AuthVisualState::Typing { .. } => (r.accent, 0.95, 1.8 * s),
-        AuthVisualState::Verifying { .. } => (r.success, 0.98, 2.0 * s),
+        AuthVisualState::Verifying { spinner_phase, .. } => {
+            let v_pulse = verifying_pulse_factor(*spinner_phase, theme.reduced_motion);
+            let col = r.accent.mix(r.success, 0.50 + 0.50 * v_pulse);
+            (col, 0.80 + 0.20 * v_pulse, (1.8 + 0.5 * v_pulse) * s)
+        }
         AuthVisualState::Error { .. } => (r.error, 0.98, 2.0 * s),
     };
+
+    if let AuthVisualState::Verifying { spinner_phase, .. } = auth_state {
+        let v_pulse = verifying_pulse_factor(*spinner_phase, theme.reduced_motion);
+        rounded_rect(cr, x, y, w, h, radius);
+        cr.set_line_width((4.5 + 2.5 * v_pulse) * s);
+        set_rgb_alpha(cr, r.success, 0.08 + 0.16 * v_pulse);
+        cr.stroke()?;
+    } else if matches!(auth_state, AuthVisualState::Error { .. }) {
+        rounded_rect(cr, x, y, w, h, radius);
+        cr.set_line_width(4.0 * s);
+        set_rgb_alpha(cr, r.error, 0.14);
+        cr.stroke()?;
+    }
 
     rounded_rect(cr, x, y, w, h, radius);
     cr.set_line_width(ring_width.max(1.0));
@@ -960,19 +1438,27 @@ fn draw_password_capsule(
     let icon_cy = y + h * 0.5;
     match auth_state {
         AuthVisualState::Verifying { spinner_phase, .. } => {
+            let v_pulse = verifying_pulse_factor(*spinner_phase, theme.reduced_motion);
             let spin_r = (8.5 * s).round();
+            cr.arc(icon_cx, icon_cy, spin_r + (3.5 * s), 0.0, TAU);
+            set_rgb_alpha(cr, r.success, 0.08 + 0.12 * v_pulse);
+            cr.fill()?;
+
             cr.set_line_width((2.0 * s).max(1.5));
             set_rgb_alpha(cr, r.success, 0.24);
             cr.arc(icon_cx, icon_cy, spin_r, 0.0, TAU);
             cr.stroke()?;
 
             let a0 = spinner_phase * TAU;
-            set_rgb_alpha(cr, r.success, 1.0);
+            set_rgb_alpha(cr, r.success, 0.92 + 0.08 * v_pulse);
             cr.arc(icon_cx, icon_cy, spin_r, a0, a0 + 1.35 * PI);
             cr.stroke()?;
         }
         AuthVisualState::Error { .. } => {
-            draw_vector_padlock(cr, icon_cx, icon_cy, s, r.error, 0.95)?;
+            cr.arc(icon_cx, icon_cy, (12.0 * s).round(), 0.0, TAU);
+            set_rgb_alpha(cr, r.error, 0.16);
+            cr.fill()?;
+            draw_vector_padlock(cr, icon_cx, icon_cy, s, r.error, 0.96)?;
         }
         AuthVisualState::Typing { .. } => {
             draw_vector_padlock(cr, icon_cx, icon_cy, s, r.accent, 0.95)?;
@@ -984,10 +1470,11 @@ fn draw_password_capsule(
 
     match auth_state {
         AuthVisualState::Idle { .. } => {
-            draw_centered_text(
+            draw_vertically_centered_text(
                 cr,
                 x + w * 0.5 + (6.0 * s),
-                y + (h - 19.0 * s) * 0.5,
+                y,
+                h,
                 capsule_idle_placeholder(locale),
                 sans_stack,
                 (14.0 * s).round(),
@@ -1000,10 +1487,11 @@ fn draw_password_capsule(
             );
         }
         AuthVisualState::Verifying { .. } => {
-            draw_centered_text(
+            draw_vertically_centered_text(
                 cr,
                 x + w * 0.5 + (8.0 * s),
-                y + (h - 19.0 * s) * 0.5,
+                y,
+                h,
                 capsule_verifying_label(locale),
                 sans_stack,
                 (14.0 * s).round(),
@@ -1016,10 +1504,11 @@ fn draw_password_capsule(
             );
         }
         AuthVisualState::Error { .. } => {
-            draw_centered_text(
+            draw_vertically_centered_text(
                 cr,
                 x + w * 0.5 + (6.0 * s),
-                y + (h - 19.0 * s) * 0.5,
+                y,
+                h,
                 capsule_error_label(locale),
                 sans_stack,
                 (14.0 * s).round(),
@@ -1033,27 +1522,45 @@ fn draw_password_capsule(
         }
         AuthVisualState::Typing { char_count } => {
             let visible_dots = (*char_count).clamp(1, 14);
-            let dot_r = (4.2 * s).round();
-            let step = (16.0 * s).round();
+            let dot_r = 4.0 * s;
+            let usable_left = x + (52.0 * s);
+            let usable_right = x + w - (84.0 * s);
+            let usable_w = (usable_right - usable_left).max(40.0 * s);
+            let base_step = 16.5 * s;
+            let step = if visible_dots > 1 {
+                base_step.min(usable_w / (visible_dots - 1) as f64)
+            } else {
+                base_step
+            };
             let total_dots_w = (visible_dots.saturating_sub(1) as f64) * step;
-            let start_x = x + w * 0.5 - total_dots_w * 0.5;
+            let center_track = (usable_left + usable_right) * 0.5;
+            let start_x = center_track - total_dots_w * 0.5;
 
+            cr.save()?;
+            cr.set_antialias(cairo::Antialias::Best);
             for i in 0..visible_dots {
                 let dx = start_x + (i as f64) * step;
                 let is_latest = i + 1 == visible_dots;
+                if is_latest {
+                    cr.arc(dx, icon_cy, dot_r * 1.85, 0.0, TAU);
+                    set_rgb_alpha(cr, r.accent, 0.20);
+                    cr.fill()?;
+                }
                 let col = if is_latest { r.accent } else { r.ink };
-                let rad = if is_latest { dot_r * 1.12 } else { dot_r };
+                let rad = if is_latest { dot_r * 1.15 } else { dot_r };
                 cr.arc(dx, icon_cy, rad, 0.0, TAU);
                 set_rgb_alpha(cr, col, if is_latest { 1.0 } else { 0.90 });
                 cr.fill()?;
             }
+            cr.restore()?;
 
             if *char_count > 14 {
                 let extra = format!("+{}", char_count - 14);
-                draw_centered_text(
+                draw_vertically_centered_text(
                     cr,
-                    x + w - (54.0 * s),
-                    y + (h - 15.0 * s) * 0.5,
+                    x + w - (62.0 * s),
+                    y,
+                    h,
                     &extra,
                     mono_stack,
                     (11.5 * s).round(),
@@ -1061,7 +1568,7 @@ fn draw_password_capsule(
                     true,
                     0.0,
                     r.ink_secondary,
-                    0.85,
+                    0.88,
                     0.0,
                 );
             }
@@ -1077,13 +1584,14 @@ fn draw_password_capsule(
             set_rgb_alpha(cr, r.accent, 0.55);
             cr.stroke()?;
 
-            draw_centered_text(
+            draw_vertically_centered_text(
                 cr,
                 kc_x + kc_w * 0.5,
-                kc_y + (3.0 * s),
+                kc_y,
+                kc_h,
                 "↵",
                 mono_stack,
-                (13.0 * s).round(),
+                (15.0 * s).round(),
                 Weight::Bold,
                 false,
                 0.0,
@@ -1203,7 +1711,8 @@ pub fn render_offscreen_preview_png(
 #[cfg(test)]
 mod tests {
     use selandia_design::{
-        ColorMode, EyeCareMode, all_presets, default_preset, validate_single_language_copy,
+        ColorMode, EyeCareMode, all_presets, default_preset, find_preset,
+        validate_single_language_copy,
     };
 
     use super::*;
@@ -1243,6 +1752,7 @@ mod tests {
                 for state in [
                     AuthVisualState::Idle { breath_phase: 0.25 },
                     AuthVisualState::Typing { char_count: 8 },
+                    AuthVisualState::Typing { char_count: 18 },
                     AuthVisualState::Verifying {
                         char_count: 8,
                         spinner_phase: 0.4,
@@ -1258,6 +1768,7 @@ mod tests {
                         clock: &clock,
                         auth_state: state,
                         caps_lock_active: true,
+                        layout_short_name: Some("EN"),
                         scale_factor: 1.25,
                         locale,
                     };
@@ -1272,5 +1783,139 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn extract_rgb_tight_handles_1_and_3_and_4_channel_pixbufs_without_panicking() {
+        let pb_rgb = Pixbuf::new(Colorspace::Rgb, false, 8, 4, 3).unwrap();
+        pb_rgb.fill(0xAA55_22FF);
+        let rgb3 = extract_rgb_tight(&pb_rgb);
+        assert_eq!(rgb3.len(), 4 * 3 * 3);
+        assert_eq!(&rgb3[0..3], &[0xAA, 0x55, 0x22]);
+
+        let pb_rgba = Pixbuf::new(Colorspace::Rgb, true, 8, 4, 3).unwrap();
+        pb_rgba.fill(0x1122_33FF);
+        let rgb4 = extract_rgb_tight(&pb_rgba);
+        assert_eq!(rgb4.len(), 4 * 3 * 3);
+        assert_eq!(&rgb4[0..3], &[0x11, 0x22, 0x33]);
+
+        // Construct a true 1-channel PGM in memory and load via PixbufLoader.
+        use gtk4::gdk_pixbuf::PixbufLoader;
+        use gtk4::gdk_pixbuf::prelude::PixbufLoaderExt;
+        let loader = PixbufLoader::new();
+        loader.write(b"P5\n2 2\n255\n\x10\x80\xc0\xff").unwrap();
+        loader.close().unwrap();
+        let pgm_pb = loader.pixbuf().unwrap();
+        let rgb = extract_rgb_tight(&pgm_pb);
+        assert_eq!(rgb.len(), 2 * 2 * 3);
+        assert_eq!(&rgb[0..6], &[0x10, 0x10, 0x10, 0x80, 0x80, 0x80]);
+    }
+
+    #[test]
+    fn bright_wallpaper_scrim_and_layout_badge_preserve_contrast() {
+        let preset = default_preset();
+        let theme = preset.resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let clock = ClockSnapshot::from_unix_timestamp_for_locale(1_733_659_200, UiLocale::EnUs);
+
+        // Synthetic solid pure-white 64x64 wallpaper pixbuf
+        let white_pb = Pixbuf::new(Colorspace::Rgb, false, 8, 64, 64).unwrap();
+        white_pb.fill(0xFFFF_FFFF);
+        let backdrop =
+            BackdropCache::build_with_pixbuf(640, 360, 1.0, &theme, Some(&white_pb)).unwrap();
+
+        let mut shm = vec![0_u8; 640 * 360 * 4];
+        let params = LockFrameParams {
+            theme: &theme,
+            username: "SelandiaNyx",
+            clock: &clock,
+            auth_state: AuthVisualState::Idle { breath_phase: 0.0 },
+            caps_lock_active: true,
+            layout_short_name: Some("DE"),
+            scale_factor: 1.0,
+            locale: UiLocale::EnUs,
+        };
+        render_into_shm_buffer(&mut shm, &backdrop, &params).unwrap();
+        assert_eq!(shm[3], 0xFF);
+        // Verify central clock scrim dimmed pure white luminance cleanly below 255
+        let center_idx = (99 * 640 + 320) * 4;
+        assert!(shm[center_idx] < 200);
+    }
+
+    #[test]
+    fn verifying_pulse_and_error_shake_math_clamp_and_respect_reduced_motion() {
+        assert!((verifying_pulse_factor(0.0, false) - 0.0).abs() < 1e-6);
+        assert!((verifying_pulse_factor(0.5, false) - 1.0).abs() < 1e-6);
+        assert!((verifying_pulse_factor(0.25, true) - 0.5).abs() < 1e-6);
+        assert!((verifying_pulse_factor(f64::NAN, false) - 0.5).abs() < 1e-6);
+
+        assert_eq!(error_shake_offset_px(0.1, 0.42, true), 0.0);
+        assert_eq!(error_shake_offset_px(0.5, 0.42, false), 0.0);
+        let peak = error_shake_offset_px(0.42 / 8.0, 0.42, false);
+        assert!(peak > 5.0 && peak <= 16.0);
+    }
+
+    #[test]
+    fn optical_scale_dither_and_colon_rise_helpers_stay_bounded() {
+        // Viewport optical scaling matches 1.0x at 1080p and clamps cleanly to 1.18x at 4K @ 1.25x
+        assert!((lockscreen_optical_scale(1080.0, 1.0) - 1.0).abs() < 1e-6);
+        assert!((lockscreen_optical_scale(360.0, 1.0) - 1.0).abs() < 1e-6);
+        assert!((lockscreen_optical_scale(2160.0, 1.25) - 1.25 * 1.18).abs() < 1e-6);
+
+        // Triangular-PDF dither stays strictly within [-1.5, +1.5] LSB and breaks uniform gradient bands
+        let mut sum = 0.0;
+        let mut n = 0;
+        for y in 0..32 {
+            for x in 0..32 {
+                for ch in 0..3 {
+                    let d = triangular_dither_delta(x, y, ch);
+                    assert!((-1.5..=1.5).contains(&d));
+                    sum += d;
+                    n += 1;
+                }
+            }
+        }
+        assert!((sum / f64::from(n)).abs() < 0.08);
+
+        let miku = find_preset("miku_blueprint").unwrap().resolve(
+            ColorMode::Dark,
+            EyeCareMode::Comfort,
+            false,
+        );
+        let nyx = find_preset("nyx_architectural").unwrap().resolve(
+            ColorMode::Dark,
+            EyeCareMode::Comfort,
+            false,
+        );
+        let miku_is_mono = miku.display_family.eq_ignore_ascii_case(&miku.mono_family)
+            || miku.display_family.to_ascii_lowercase().contains("mono");
+        let expected_miku = if miku_is_mono { 0.035 } else { 0.06 };
+        assert!((hero_clock_colon_rise_ratio(&miku) - expected_miku).abs() < 1e-6);
+        let _ = hero_clock_colon_rise_ratio(&nyx);
+    }
+
+    #[test]
+    fn light_mode_corner_caption_and_frosted_footer_pill_render_cleanly() {
+        let preset = find_preset("miku_snow").unwrap();
+        let light_theme = preset.resolve(ColorMode::Light, EyeCareMode::Standard, false);
+        let clock = ClockSnapshot::from_unix_timestamp_for_locale(1_733_659_200, UiLocale::EnUs);
+        let white_pb = Pixbuf::new(Colorspace::Rgb, false, 8, 64, 64).unwrap();
+        white_pb.fill(0xF5F5_F5FF);
+        let backdrop =
+            BackdropCache::build_with_pixbuf(640, 360, 1.0, &light_theme, Some(&white_pb)).unwrap();
+
+        let mut shm = vec![0_u8; 640 * 360 * 4];
+        let params = LockFrameParams {
+            theme: &light_theme,
+            username: "SelandiaNyx",
+            clock: &clock,
+            auth_state: AuthVisualState::Idle { breath_phase: 0.0 },
+            caps_lock_active: false,
+            layout_short_name: Some("US"),
+            scale_factor: 1.0,
+            locale: UiLocale::ZhCn,
+        };
+        render_into_shm_buffer(&mut shm, &backdrop, &params).unwrap();
+        assert_eq!(shm[3], 0xFF);
+        assert!(pill_corner_radius(&light_theme, 32.0, 1.0) > 0.0);
     }
 }

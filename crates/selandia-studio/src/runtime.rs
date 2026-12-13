@@ -8,8 +8,11 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+static JSON_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use selandia_design::{
     ColorMode, CornerProfile, EyeCareMode, MAX_FONT_SCALE, MAX_OPACITY_OVERRIDE, MIN_FONT_SCALE,
@@ -163,6 +166,7 @@ pub struct StudioInitialData {
     pub shell_snapshot: ShellStateSnapshot,
     pub niri_version: Option<String>,
     pub niri_outputs: Vec<NiriOutput>,
+    pub primary_output_name: Option<String>,
     pub brightness_percent: u8,
     pub desktop_kdl: DesktopSettingsKdl,
     pub input_kdl: InputSettingsKdl,
@@ -210,13 +214,100 @@ pub struct StudioRuntime {
     pub niri: Option<NiriClient>,
     pub snapshot_mgr: NiriSnapshotManager,
     pub config_mgr: Arc<ConfigFilesManager>,
-    pub hw_monitor: Arc<Mutex<HardwareMonitor>>,
-    pub process_sampler: Arc<Mutex<ProcessSampler>>,
+    pub hw_monitor: Arc<Mutex<Option<HardwareMonitor>>>,
+    pub process_sampler: Arc<Mutex<Option<ProcessSampler>>>,
     pub screen_recorder: Arc<tokio::sync::Mutex<ScreenRecorderController>>,
     pub wallpaper_ctrl: Arc<tokio::sync::Mutex<WallpaperBackendController>>,
     pub perf_orchestrator: Arc<tokio::sync::Mutex<PerfOrchestrator>>,
     pub theme_state: Rc<RefCell<ActiveThemeConfig>>,
     pub niri_root_config: PathBuf,
+    pub theme_write_lock: Arc<tokio::sync::Mutex<()>>,
+    pub perf_write_lock: Arc<tokio::sync::Mutex<()>>,
+    pub notif_write_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Debug, Clone)]
+pub enum EcoSyncState {
+    Synced(String),
+    NotInstalled(String),
+    Failed(String),
+}
+
+fn command_exists_in_path(bin: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(path_var) = env::var_os("PATH") else {
+        return false;
+    };
+    env::split_paths(&path_var).any(|dir| {
+        let candidate = dir.join(bin);
+        candidate
+            .metadata()
+            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+    })
+}
+
+fn evaluate_eco_targets(
+    targets: &ThemeTargetPaths,
+    write_err: Option<&str>,
+) -> Vec<(&'static str, EcoSyncState)> {
+    let items: [(&'static str, &std::path::Path, bool); 9] = [
+        ("Niri", &targets.niri_theme_kdl, command_exists_in_path("niri")),
+        ("GTK3/GTK4", &targets.gtk4_css, true),
+        (
+            "Qt6/KDE",
+            &targets.qt6ct_conf,
+            command_exists_in_path("qt6ct")
+                || command_exists_in_path("kbuildsycoca6")
+                || command_exists_in_path("dolphin"),
+        ),
+        (
+            "Alacritty",
+            &targets.alacritty_toml,
+            command_exists_in_path("alacritty"),
+        ),
+        (
+            "Fcitx5",
+            &targets.fcitx5_classicui_conf,
+            command_exists_in_path("fcitx5"),
+        ),
+        ("btop", &targets.btop_theme, command_exists_in_path("btop")),
+        ("cava", &targets.cava_theme, command_exists_in_path("cava")),
+        ("mpv", &targets.mpv_conf, command_exists_in_path("mpv")),
+        ("Fish", &targets.fish_theme, command_exists_in_path("fish")),
+    ];
+    items
+        .into_iter()
+        .map(|(name, path, installed)| {
+            let p_str = path.display().to_string();
+            if let Some(err) = write_err {
+                (name, EcoSyncState::Failed(format!("{p_str}: {err}")))
+            } else if !installed {
+                (name, EcoSyncState::NotInstalled(p_str))
+            } else if path.is_file() {
+                (name, EcoSyncState::Synced(p_str))
+            } else {
+                (
+                    name,
+                    EcoSyncState::Failed(format!("missing target file: {p_str}")),
+                )
+            }
+        })
+        .collect()
+}
+
+fn resolve_xdg_theme_targets() -> Option<ThemeTargetPaths> {
+    let config_home = env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+    let data_home = env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+    match (config_home, data_home) {
+        (Some(cfg_root), Some(data_root)) => Some(ThemeTargetPaths::under_roots(cfg_root, data_root)),
+        _ => None,
+    }
 }
 
 impl StudioRuntime {
@@ -244,7 +335,11 @@ impl StudioRuntime {
 
         let brightness = {
             let _guard = tokio_rt.enter();
-            BrightnessController::spawn_auto()
+            if read_only_mode {
+                BrightnessController::unavailable()
+            } else {
+                BrightnessController::spawn_auto()
+            }
         };
 
         let niri_root_config = resolve_best_niri_config_path();
@@ -266,8 +361,8 @@ impl StudioRuntime {
             state_dir.join("config-backups"),
         ));
 
-        let hw_monitor = Arc::new(Mutex::new(HardwareMonitor::new()));
-        let process_sampler = Arc::new(Mutex::new(ProcessSampler::new()));
+        let hw_monitor = Arc::new(Mutex::new(None));
+        let process_sampler = Arc::new(Mutex::new(None));
         let screen_recorder = Arc::new(tokio::sync::Mutex::new(ScreenRecorderController::new()));
         let wallpaper_ctrl = Arc::new(tokio::sync::Mutex::new(WallpaperBackendController::new(
             WallpaperStateFile::default_path(),
@@ -300,11 +395,13 @@ impl StudioRuntime {
         let input_kdl =
             InputSettingsKdl::load_from(&niri_dir.join("conf/input.kdl")).unwrap_or_default();
         let keybinds = parse_niri_keybinds(&niri_root_config).unwrap_or_default();
-        let snapshots = snapshot_mgr.list_snapshots().unwrap_or_default();
-        let color_swatches = load_swatches_json(&default_color_swatches_json_path());
-        let notification_rules = NotificationRuleEngine::load(None, None).rules();
+        // Defer snapshot dir walks, JSON swatch loads, SQLite rule reads, $PATH scans,
+        // and zone1970.tab parsing to `build_hydration_future` for sub-30ms cold start.
+        let snapshots = Vec::new();
+        let color_swatches = Vec::new();
+        let notification_rules = Vec::new();
         let gpu_app_prefs = load_gpu_app_routing_prefs(&state_dir);
-        let optional_tools = detect_optional_tools();
+        let optional_tools = Vec::new();
 
         let system_timezone = read_system_timezone();
         let clock_sync_system_tz = lang_file.clock_sync_system_tz;
@@ -313,7 +410,17 @@ impl StudioRuntime {
         } else {
             "Asia/Shanghai".to_string()
         };
-        let available_timezones = list_available_timezones();
+        let mut available_timezones = Vec::with_capacity(4);
+        for tz in [
+            system_timezone.as_str(),
+            clock_timezone.as_str(),
+            "Asia/Shanghai",
+            "UTC",
+        ] {
+            if !tz.is_empty() && !available_timezones.iter().any(|existing| existing == tz) {
+                available_timezones.push(tz.to_string());
+            }
+        }
 
         let shell_snapshot = ShellStateSnapshot {
             perf_mode: user_state.performance.resolved_perf_mode(),
@@ -344,6 +451,7 @@ impl StudioRuntime {
             shell_snapshot,
             niri_version: None,
             niri_outputs: Vec::new(),
+            primary_output_name: None,
             brightness_percent: brightness.get_percent(),
             desktop_kdl,
             input_kdl,
@@ -421,6 +529,9 @@ impl StudioRuntime {
             perf_orchestrator,
             theme_state: Rc::new(RefCell::new(theme_cfg)),
             niri_root_config,
+            theme_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            perf_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            notif_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
 
         (runtime, initial)
@@ -433,15 +544,24 @@ impl StudioRuntime {
         let fut = runtime.build_hydration_future(fast);
         let hydrated = runtime.tokio_rt.block_on(fut);
 
-        if let Some(scale) = hydrated
-            .niri_outputs
-            .first()
-            .and_then(|o| o.logical.as_ref().map(|l| l.scale))
-            .filter(|s| s.is_finite() && (0.5..=4.0).contains(s))
+        if let Some(scale) = primary_niri_output(
+            &hydrated.niri_outputs,
+            hydrated.primary_output_name.as_deref(),
+        )
+        .and_then(|o| o.logical.as_ref().map(|l| l.scale))
+        .filter(|s| s.is_finite() && (0.5..=4.0).contains(s))
         {
             runtime.theme_state.borrow_mut().output_scale = scale;
         }
         (runtime, hydrated)
+    }
+
+    /// Resolve the focused/active primary output before falling back to alphabetical `first()`.
+    pub fn resolve_primary_output<'a>(
+        outputs: &'a [NiriOutput],
+        preferred_name: Option<&str>,
+    ) -> Option<&'a NiriOutput> {
+        primary_niri_output(outputs, preferred_name)
     }
 
     /// Build a `Send + 'static` future that probes all async D-Bus, IPC, PipeWire, `/proc`,
@@ -527,22 +647,14 @@ impl StudioRuntime {
         let scale = cfg.output_scale;
         let reload_req = cfg.build_reload_theme_request();
         let sock = self.socket_path.clone();
+        let write_lock = Arc::clone(&self.theme_write_lock);
 
         self.tokio_rt.spawn(async move {
-            let config_home = env::var_os("XDG_CONFIG_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
-            let data_home = env::var_os("XDG_DATA_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
-
-            if let (Some(cfg_root), Some(data_root)) = (config_home, data_home) {
-                let targets = ThemeTargetPaths::under_roots(cfg_root, data_root);
-                if let Err(err) = write_cross_app_themes(&resolved, &targets, scale) {
-                    tracing::warn!(?err, "failed writing 9-app cross-ecosystem themes");
-                }
+            let _guard = write_lock.lock().await;
+            if let Some(targets) = resolve_xdg_theme_targets()
+                && let Err(err) = write_cross_app_themes(&resolved, &targets, scale)
+            {
+                tracing::warn!(?err, "failed writing 9-app cross-ecosystem themes");
             }
 
             let app_path = AppearanceConfigFile::default_path();
@@ -565,6 +677,89 @@ impl StudioRuntime {
         });
     }
 
+    /// Probe existing 9-ecosystem target status asynchronously without mutating files.
+    pub fn probe_eco_target_statuses<F>(&self, on_done: F)
+    where
+        F: FnOnce(Vec<(&'static str, EcoSyncState)>) + 'static,
+    {
+        self.spawn_on_main(
+            async move {
+                tokio::task::spawn_blocking(|| {
+                    resolve_xdg_theme_targets()
+                        .map(|t| evaluate_eco_targets(&t, None))
+                        .unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default()
+            },
+            on_done,
+        );
+    }
+
+    /// Explicitly write all 9-ecosystem theme targets, save `appearance.json`, notify shell,
+    /// and return per-target sync status for interactive feedback.
+    pub fn sync_cross_app_themes_with_status<F>(&self, cfg: &ActiveThemeConfig, on_done: F)
+    where
+        F: FnOnce(Vec<(&'static str, EcoSyncState)>) + 'static,
+    {
+        if self.read_only_mode {
+            self.probe_eco_target_statuses(on_done);
+            return;
+        }
+        let resolved = cfg.resolved.clone();
+        let preset_id = cfg.preset_id.clone();
+        let dark = cfg.mode.is_dark();
+        let eye_care = cfg.eye_care.as_str().to_string();
+        let corner_profile = cfg.corner_override.map(|p| p.as_str().to_string());
+        let reduced_motion = cfg.reduced_motion;
+        let rail_edge = cfg.rail_edge;
+        let opacity = cfg.opacity_override.unwrap_or(0.95);
+        let font_scale = cfg.font_scale;
+        let scale = cfg.output_scale;
+        let reload_req = cfg.build_reload_theme_request();
+        let sock = self.socket_path.clone();
+        let write_lock = Arc::clone(&self.theme_write_lock);
+
+        self.spawn_on_main(
+            async move {
+                let _guard = write_lock.lock().await;
+                let results = tokio::task::spawn_blocking(move || {
+                    let Some(targets) = resolve_xdg_theme_targets() else {
+                        return Vec::new();
+                    };
+                    let write_err = write_cross_app_themes(&resolved, &targets, scale)
+                        .err()
+                        .map(|e| e.to_string());
+
+                    let app_path = AppearanceConfigFile::default_path();
+                    let mut app_cfg = AppearanceConfigFile::load_from(&app_path);
+                    app_cfg.preset = preset_id;
+                    app_cfg.color_mode = if dark { "dark".into() } else { "light".into() };
+                    app_cfg.eye_care = eye_care;
+                    app_cfg.corner_profile = corner_profile;
+                    app_cfg.reduced_motion = reduced_motion;
+                    app_cfg.rail_edge = rail_edge;
+                    app_cfg.opacity = f64::from(opacity);
+                    app_cfg.font_scale = font_scale;
+                    let _ = app_cfg.save_to(&app_path);
+
+                    evaluate_eco_targets(&targets, write_err.as_deref())
+                })
+                .await
+                .unwrap_or_default();
+
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(600),
+                    IpcClient::send_oneshot(&sock, reload_req),
+                )
+                .await;
+
+                results
+            },
+            on_done,
+        );
+    }
+
     /// Persist 4-way `DockEdge`, send `DaemonRequest::SetDockEdge`, AND send full `DaemonRequest::ReloadTheme`.
     pub fn persist_and_broadcast_dock_edge(&self, cfg: &ActiveThemeConfig) {
         if self.read_only_mode {
@@ -583,7 +778,9 @@ impl StudioRuntime {
         }
         let locale = cfg.locale;
         let sock = self.socket_path.clone();
+        let write_lock = Arc::clone(&self.theme_write_lock);
         self.tokio_rt.spawn(async move {
+            let _guard = write_lock.lock().await;
             let lang_path = LanguageConfigFile::default_path();
             let mut lang_cfg = LanguageConfigFile::load_from(&lang_path);
             lang_cfg.ui_language = locale.as_code().to_string();
@@ -609,7 +806,9 @@ impl StudioRuntime {
             return;
         }
         let sock = self.socket_path.clone();
+        let write_lock = Arc::clone(&self.theme_write_lock);
         self.tokio_rt.spawn(async move {
+            let _guard = write_lock.lock().await;
             let lang_path = LanguageConfigFile::default_path();
             let mut lang_cfg = LanguageConfigFile::load_from(&lang_path);
             lang_cfg.clock_sync_system_tz = sync_with_system;
@@ -646,7 +845,12 @@ impl StudioRuntime {
         F: FnOnce(Result<String, String>) + 'static,
     {
         if self.read_only_mode {
-            on_done(Err("read-only mode".to_string()));
+            let loc = self.theme_state.borrow().locale;
+            let msg = match loc {
+                UiLocale::ZhCn => "预览模式：已跳过系统时区变更。",
+                UiLocale::EnUs => "Preview mode: skipped system timezone change.",
+            };
+            on_done(Err(msg.to_string()));
             return;
         }
         let sock = self.socket_path.clone();
@@ -675,13 +879,25 @@ impl StudioRuntime {
 }
 
 pub fn write_json_atomic<T: serde::Serialize>(path: &Path, val: &T) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")
+    })?;
+    fs::create_dir_all(parent)?;
+    let seq = JSON_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state.json");
+    let tmp = parent.join(format!(".{fname}.tmp-{}-{seq}", std::process::id()));
     let bytes = serde_json::to_vec_pretty(val).map_err(std::io::Error::other)?;
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
+    if let Err(err) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -702,19 +918,9 @@ fn build_fast_seed_wallpaper_library(
     user_state: &UserDesktopState,
 ) -> WallpaperLibrarySnapshot {
     let mut items = Vec::new();
-    let mut candidates = Vec::new();
+    let mut candidates = Vec::with_capacity(1);
     if let Some(active) = user_state.wallpaper.resolved_static_backdrop() {
         candidates.push(active);
-    }
-    let local_dir = selandia_sys::default_local_wallpapers_dir();
-    if local_dir.is_dir()
-        && let Ok(rd) = fs::read_dir(&local_dir)
-    {
-        let mut list: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        list.sort();
-        for p in list.into_iter().take(6) {
-            candidates.push(p);
-        }
     }
 
     let mut seen = std::collections::HashSet::new();
@@ -763,7 +969,7 @@ fn build_fast_seed_wallpaper_library(
     WallpaperLibrarySnapshot {
         items,
         assets_dir: None,
-        backends: selandia_sys::WallpaperBackendsInstalled::detect(),
+        backends: selandia_sys::WallpaperBackendsInstalled::default(),
         scanned_roots: Vec::new(),
         truncated: false,
     }
@@ -776,8 +982,8 @@ async fn hydrate_all_domains_async(
     niri: Option<&NiriClient>,
     audio: &AudioController,
     brightness: &BrightnessController,
-    hw_monitor: &Arc<Mutex<HardwareMonitor>>,
-    proc_sampler: &Arc<Mutex<ProcessSampler>>,
+    hw_monitor: &Arc<Mutex<Option<HardwareMonitor>>>,
+    proc_sampler: &Arc<Mutex<Option<ProcessSampler>>>,
     niri_root_config: &Path,
     snapshot_mgr: &NiriSnapshotManager,
 ) -> StudioInitialData {
@@ -816,25 +1022,43 @@ async fn hydrate_all_domains_async(
 
     let niri_fut = async {
         let Some(client) = niri else {
-            return (None, Vec::new());
+            return (None, Vec::new(), None);
         };
-        let ver = tokio::time::timeout(Duration::from_millis(220), client.version())
+        let ver = tokio::time::timeout(Duration::from_millis(450), client.version())
             .await
             .ok()
             .and_then(Result::ok);
         let outputs_map: HashMap<String, NiriOutput> =
-            tokio::time::timeout(Duration::from_millis(220), client.outputs())
+            tokio::time::timeout(Duration::from_millis(450), client.outputs())
                 .await
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or_default();
+        let workspaces =
+            tokio::time::timeout(Duration::from_millis(450), client.workspaces())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+        let focused_name = workspaces
+            .iter()
+            .find(|ws| ws.is_focused)
+            .or_else(|| workspaces.iter().find(|ws| ws.is_active))
+            .and_then(|ws| ws.output.clone());
         let mut outputs: Vec<NiriOutput> = outputs_map.into_values().collect();
-        outputs.sort_by(|a, b| a.name.cmp(&b.name));
-        (ver, outputs)
+        outputs.sort_by(|a, b| {
+            let af = focused_name.as_deref() == Some(a.name.as_str());
+            let bf = focused_name.as_deref() == Some(b.name.as_str());
+            bf.cmp(&af)
+                .then_with(|| b.logical.is_some().cmp(&a.logical.is_some()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        let primary_name = focused_name.or_else(|| outputs.first().map(|o| o.name.clone()));
+        (ver, outputs, primary_name)
     };
 
     let audio_fut = async {
-        tokio::time::timeout(Duration::from_millis(400), audio.refresh_snapshot())
+        tokio::time::timeout(Duration::from_millis(600), audio.refresh_snapshot())
             .await
             .ok()
             .and_then(Result::ok)
@@ -843,19 +1067,19 @@ async fn hydrate_all_domains_async(
 
     let net_fut = async {
         let Ok(Ok(nm)) = tokio::time::timeout(
-            Duration::from_millis(320),
+            Duration::from_millis(600),
             NetworkManagerClient::connect_system(),
         )
         .await
         else {
             return (None, Vec::new());
         };
-        let status = tokio::time::timeout(Duration::from_millis(320), nm.status())
+        let status = tokio::time::timeout(Duration::from_millis(600), nm.status())
             .await
             .ok()
             .and_then(Result::ok);
         let aps = if status.as_ref().is_some_and(|s| s.wifi_enabled) {
-            tokio::time::timeout(Duration::from_millis(320), nm.list_access_points())
+            tokio::time::timeout(Duration::from_millis(600), nm.list_access_points())
                 .await
                 .ok()
                 .and_then(Result::ok)
@@ -868,11 +1092,11 @@ async fn hydrate_all_domains_async(
 
     let bt_fut = async {
         let Ok(Ok(bz)) =
-            tokio::time::timeout(Duration::from_millis(320), BluezClient::connect_system()).await
+            tokio::time::timeout(Duration::from_millis(600), BluezClient::connect_system()).await
         else {
             return BluetoothSnapshot::default();
         };
-        tokio::time::timeout(Duration::from_millis(320), bz.snapshot())
+        tokio::time::timeout(Duration::from_millis(600), bz.snapshot())
             .await
             .ok()
             .and_then(Result::ok)
@@ -881,14 +1105,14 @@ async fn hydrate_all_domains_async(
 
     let ppd_fut = async {
         let Ok(Ok(ppd)) = tokio::time::timeout(
-            Duration::from_millis(220),
+            Duration::from_millis(450),
             PowerProfilesClient::connect_system(),
         )
         .await
         else {
             return None;
         };
-        tokio::time::timeout(Duration::from_millis(220), ppd.active_profile())
+        tokio::time::timeout(Duration::from_millis(450), ppd.active_profile())
             .await
             .ok()
             .and_then(Result::ok)
@@ -899,14 +1123,20 @@ async fn hydrate_all_domains_async(
     let hw_proc_fut = async move {
         tokio::time::sleep(Duration::from_millis(55)).await;
         tokio::task::spawn_blocking(move || {
-            let telem = hw_clone
-                .lock()
-                .ok()
-                .and_then(|mut guard| guard.sample().ok());
+            let telem = hw_clone.lock().ok().and_then(|mut guard| {
+                guard
+                    .get_or_insert_with(HardwareMonitor::new)
+                    .sample()
+                    .ok()
+            });
             let top_cpu = proc_clone
                 .lock()
                 .ok()
-                .map(|mut s| s.sample_top_processes(10).0)
+                .map(|mut s| {
+                    s.get_or_insert_with(ProcessSampler::new)
+                        .sample_top_processes(10)
+                        .0
+                })
                 .unwrap_or_default();
             (telem, top_cpu)
         })
@@ -915,18 +1145,18 @@ async fn hydrate_all_domains_async(
     };
 
     let sysops_fut = async {
-        let storage_f = tokio::time::timeout(Duration::from_millis(450), probe_storage_overview());
+        let storage_f = tokio::time::timeout(Duration::from_millis(1200), probe_storage_overview());
         let remote_f =
-            tokio::time::timeout(Duration::from_millis(400), probe_remote_and_security());
-        let scx_f = tokio::time::timeout(Duration::from_millis(300), probe_scx_and_gamemode());
+            tokio::time::timeout(Duration::from_millis(1000), probe_remote_and_security());
+        let scx_f = tokio::time::timeout(Duration::from_millis(900), probe_scx_and_gamemode());
         let pkgs_f =
-            tokio::time::timeout(Duration::from_millis(450), probe_arch_packages(false));
+            tokio::time::timeout(Duration::from_millis(2500), probe_arch_packages(false));
         let virt_f =
-            tokio::time::timeout(Duration::from_millis(400), probe_containers_and_virt());
+            tokio::time::timeout(Duration::from_millis(1000), probe_containers_and_virt());
         let def_apps_f =
-            tokio::time::timeout(Duration::from_millis(400), query_default_apps());
+            tokio::time::timeout(Duration::from_millis(1000), query_default_apps());
         let svcs_f =
-            tokio::time::timeout(Duration::from_millis(450), list_systemd_services(true, None));
+            tokio::time::timeout(Duration::from_millis(1200), list_systemd_services(true, None));
         let log_filter = selandia_sys::JournalLogFilter {
             user_scope: true,
             unit: None,
@@ -935,11 +1165,11 @@ async fn hydrate_all_domains_async(
             limit: 60,
         };
         let logs_f = tokio::time::timeout(
-            Duration::from_millis(450),
+            Duration::from_millis(1200),
             query_journalctl_logs(&log_filter),
         );
         let tess_f = tokio::time::timeout(
-            Duration::from_millis(300),
+            Duration::from_millis(900),
             selandia_sys::list_installed_tesseract_langs(),
         );
 
@@ -955,7 +1185,7 @@ async fn hydrate_all_domains_async(
     let audit_dir = niri_dir.clone();
     let audit_fut = async move {
         tokio::time::timeout(
-            Duration::from_millis(600),
+            Duration::from_millis(2500),
             run_seven_layer_health_audit(&audit_dir),
         )
         .await
@@ -970,17 +1200,32 @@ async fn hydrate_all_domains_async(
         // Steam Workshop `431960` libraries are discovered alongside automatically.
         let mut wp_lib = scan_wallpaper_library(&wp_state_clone, &[]);
         if wp_lib.items.is_empty() {
+            let backends = wp_lib.backends;
             wp_lib = seed_wp;
+            wp_lib.backends = backends;
         }
         let desktop_apps = scan_desktop_apps();
         let caches = inspect_user_caches();
         let snaps = snap_mgr_c.list_snapshots().unwrap_or_default();
-        (wp_lib, desktop_apps, caches, snaps)
+        let swatches = load_swatches_json(&default_color_swatches_json_path());
+        let notif_rules = NotificationRuleEngine::load(None, None).rules();
+        let opt_tools = detect_optional_tools();
+        let avail_tz = list_available_timezones();
+        (
+            wp_lib,
+            desktop_apps,
+            caches,
+            snaps,
+            swatches,
+            notif_rules,
+            opt_tools,
+            avail_tz,
+        )
     });
 
     let (
         (daemon_online, daemon_pid, shell_snapshot),
-        (niri_version, niri_outputs),
+        (niri_version, niri_outputs, primary_output_name),
         audio_snapshot,
         (network_status, wifi_aps),
         bluetooth,
@@ -1007,6 +1252,7 @@ async fn hydrate_all_domains_async(
     data.shell_snapshot = shell_snapshot;
     data.niri_version = niri_version;
     data.niri_outputs = niri_outputs;
+    data.primary_output_name = primary_output_name;
     data.brightness_percent = brightness.get_percent();
     data.audio_snapshot = audio_snapshot;
     data.network_status = network_status;
@@ -1025,6 +1271,7 @@ async fn hydrate_all_domains_async(
     if let Ok(scx) = scx_r {
         data.gaming_sched = scx;
     }
+    let pkgs_failed = pkgs_r.is_err();
     if let Ok(pkgs) = pkgs_r {
         data.arch_packages = pkgs;
     }
@@ -1047,12 +1294,180 @@ async fn hydrate_all_domains_async(
     }
     data.health_audit = health_audit;
 
-    if let Ok((wp_lib, apps, caches, snaps)) = fs_res {
+    if let Ok((wp_lib, apps, caches, snaps, swatches, notif_rules, opt_tools, avail_tz)) = fs_res
+    {
         data.wallpaper_library = wp_lib;
         data.desktop_apps = apps;
         data.cache_inspection = caches;
         data.snapshots = snaps;
+        data.color_swatches = swatches;
+        data.notification_rules = notif_rules;
+        if pkgs_failed || data.arch_packages.optional_tools.is_empty() {
+            data.arch_packages.optional_tools = opt_tools;
+        }
+        if !avail_tz.is_empty() {
+            data.available_timezones = avail_tz;
+        }
     }
 
     data
+}
+
+/// Resolve the focused/active output from `outputs` before falling back to logical or first.
+pub fn primary_niri_output<'a>(
+    outputs: &'a [NiriOutput],
+    preferred_name: Option<&str>,
+) -> Option<&'a NiriOutput> {
+    if let Some(name) = preferred_name
+        && let Some(found) = outputs.iter().find(|o| o.name == name)
+    {
+        return Some(found);
+    }
+    outputs
+        .iter()
+        .find(|o| o.logical.is_some())
+        .or_else(|| outputs.first())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_json_atomic_handles_concurrent_threads_without_tmp_collision() {
+        let sandbox = std::env::temp_dir().join(format!(
+            "selandia-studio-json-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let target = sandbox.join("concurrent.json");
+        std::thread::scope(|s| {
+            for i in 0..8_u32 {
+                let p = target.clone();
+                s.spawn(move || {
+                    write_json_atomic(&p, &serde_json::json!({ "iter": i }))
+                        .expect("concurrent write_json_atomic ok");
+                });
+            }
+        });
+        assert!(target.is_file());
+        let raw = std::fs::read_to_string(&target).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(parsed.get("iter").is_some());
+        let leftovers: Vec<_> = std::fs::read_dir(&sandbox)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files found: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn initialize_fast_populates_defaults_and_resolves_focused_primary_output() {
+        let (rt, init) = StudioRuntime::initialize_fast(true);
+        assert!(rt.read_only_mode);
+        assert!(!rt.theme_state.borrow().preset_id.is_empty());
+        assert!((0.5..=4.0).contains(&rt.theme_state.borrow().output_scale));
+        assert!(init.primary_output_name.is_none());
+
+        let mk_out = |name: &str, scale: Option<f64>| NiriOutput {
+            name: name.to_string(),
+            make: String::new(),
+            model: String::new(),
+            serial: None,
+            physical_size: None,
+            modes: Vec::new(),
+            current_mode: None,
+            is_custom_mode: false,
+            vrr_supported: false,
+            vrr_enabled: false,
+            logical: scale.map(|s| selandia_sys::NiriLogicalOutput {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale: s,
+                transform: "normal".to_string(),
+            }),
+        };
+
+        let outs = vec![mk_out("DP-1", Some(1.0)), mk_out("HDMI-A-1", Some(1.5))];
+        assert_eq!(
+            primary_niri_output(&outs, Some("HDMI-A-1")).map(|o| o.name.as_str()),
+            Some("HDMI-A-1")
+        );
+        let outs_disabled_first = vec![mk_out("DP-1", None), mk_out("eDP-1", Some(1.25))];
+        assert_eq!(
+            primary_niri_output(&outs_disabled_first, None).map(|o| o.name.as_str()),
+            Some("eDP-1")
+        );
+    }
+
+    #[test]
+    fn active_theme_config_clamps_bounds_and_builds_reload_request() {
+        let mut user_state = UserDesktopState::default();
+        user_state.appearance.preset = "also-nonexistent".into();
+        let app_file = AppearanceConfigFile {
+            preset: "nonexistent-preset-id".into(),
+            color_mode: "light".into(),
+            eye_care: EyeCareMode::NightWarm.as_str().into(),
+            corner_profile: Some(CornerProfile::ArchitecturalCrisp.as_str().into()),
+            reduced_motion: true,
+            opacity: 9.9,
+            font_scale: 0.1,
+            rail_edge: DockEdge::Right,
+            ..AppearanceConfigFile::default()
+        };
+        let lang_file = LanguageConfigFile {
+            ui_language: "en_US".into(),
+            ..LanguageConfigFile::default()
+        };
+
+        let mut cfg = ActiveThemeConfig::from_files(&user_state, &app_file, &lang_file, f64::NAN);
+        assert_eq!(cfg.preset_id, default_preset().id);
+        assert_eq!(cfg.mode, ColorMode::Light);
+        assert_eq!(cfg.eye_care, EyeCareMode::NightWarm);
+        assert_eq!(cfg.corner_override, Some(CornerProfile::ArchitecturalCrisp));
+        assert_eq!(cfg.rail_edge, DockEdge::Right);
+        assert_eq!(cfg.locale, UiLocale::EnUs);
+        assert!((cfg.output_scale - 1.25).abs() < f64::EPSILON);
+        assert_eq!(cfg.opacity_override, Some(MAX_OPACITY_OVERRIDE));
+        assert_eq!(cfg.font_scale, MIN_FONT_SCALE);
+
+        cfg.opacity_override = Some(0.01);
+        cfg.font_scale = 8.0;
+        cfg.recompute();
+        assert_eq!(cfg.opacity_override, Some(MIN_OPACITY_OVERRIDE));
+        assert_eq!(cfg.font_scale, MAX_FONT_SCALE);
+
+        match cfg.build_reload_theme_request() {
+            DaemonRequest::ReloadTheme {
+                preset,
+                dark,
+                eye_care,
+                corner_profile,
+                rail_edge,
+                locale,
+                opacity_override,
+                font_scale,
+            } => {
+                assert_eq!(preset.as_deref(), Some(default_preset().id));
+                assert_eq!(dark, Some(false));
+                assert_eq!(eye_care.as_deref(), Some(EyeCareMode::NightWarm.as_str()));
+                assert_eq!(
+                    corner_profile.as_deref(),
+                    Some(CornerProfile::ArchitecturalCrisp.as_str())
+                );
+                assert_eq!(rail_edge, Some(DockEdge::Right));
+                assert_eq!(locale, Some(UiLocale::EnUs));
+                assert_eq!(opacity_override, Some(MIN_OPACITY_OVERRIDE));
+                assert_eq!(font_scale, Some(MAX_FONT_SCALE));
+            }
+            other => panic!("unexpected daemon request: {other:?}"),
+        }
+    }
 }

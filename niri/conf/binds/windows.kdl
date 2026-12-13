@@ -7,10 +7,11 @@ binds {
     Mod+Shift+D hotkey-overlay-title="窗口贴边最大化" repeat=false { maximize-window-to-edges; }
     Mod+Ctrl+F hotkey-overlay-title="铺满剩余可用宽度" repeat=false { expand-column-to-available-width; }
     Mod+Alt+Space hotkey-overlay-title="平铺 / 浮动" repeat=false { toggle-window-floating; }
-    Mod+Shift+Space hotkey-overlay-title=null { switch-focus-between-floating-and-tiling; }
-    Mod+R hotkey-overlay-title="切换列宽 1/4、1/3、1/2、2/3、3/4、整屏" { switch-preset-column-width; }
-    Mod+Alt+R hotkey-overlay-title=null { switch-preset-column-width-back; }
-    Mod+Ctrl+Shift+R hotkey-overlay-title=null { switch-preset-window-height; }
+    Mod+Shift+Space hotkey-overlay-title="在平铺与浮动窗口间切换焦点" repeat=false { switch-focus-between-floating-and-tiling; }
+    Mod+R hotkey-overlay-title="切换列宽 1/4、1/3、1/2、2/3、3/4、整屏" repeat=false { switch-preset-column-width; }
+    Mod+Alt+R hotkey-overlay-title=null repeat=false { switch-preset-column-width-back; }
+    Mod+Ctrl+Shift+R hotkey-overlay-title="切换预设窗口高度" repeat=false { switch-preset-window-height; }
+    Mod+Alt+Shift+R hotkey-overlay-title="重置窗口高度" repeat=false { reset-window-height; }
     Mod+Minus hotkey-overlay-title=null { set-column-width "-10%"; }
     Mod+Equal hotkey-overlay-title=null { set-column-width "+10%"; }
     Mod+Semicolon hotkey-overlay-title=null { set-column-width "-5%"; }
@@ -19,9 +20,14 @@ binds {
     Mod+Shift+Apostrophe hotkey-overlay-title=null { set-window-height "+5%"; }
     Mod+Home hotkey-overlay-title="跳至首列" repeat=false { focus-column-first; }
     Mod+End hotkey-overlay-title="跳至末列" repeat=false { focus-column-last; }
-    Mod+Ctrl+C hotkey-overlay-title=null { center-column; }
-    Mod+BracketLeft hotkey-overlay-title="向左合并 / 拆出窗口" { consume-or-expel-window-left; }
-    Mod+BracketRight hotkey-overlay-title="向右合并 / 拆出窗口" { consume-or-expel-window-right; }
+    Mod+Ctrl+Home hotkey-overlay-title="移至首列" repeat=false { move-column-to-first; }
+    Mod+Ctrl+End hotkey-overlay-title="移至末列" repeat=false { move-column-to-last; }
+    Mod+Ctrl+C hotkey-overlay-title="居中当前列" repeat=false { center-column; }
+    Mod+Alt+C hotkey-overlay-title="居中所有可见列" repeat=false { center-visible-columns; }
+    Mod+BracketLeft hotkey-overlay-title="向左合并 / 拆出窗口" repeat=false { consume-or-expel-window-left; }
+    Mod+BracketRight hotkey-overlay-title="向右合并 / 拆出窗口" repeat=false { consume-or-expel-window-right; }
+    Mod+Comma hotkey-overlay-title="将右侧窗口收入当前列" repeat=false { consume-window-into-column; }
+    Mod+Period hotkey-overlay-title="将底部窗口移出当前列" repeat=false { expel-window-from-column; }
     Mod+Ctrl+Tab hotkey-overlay-title="列的堆叠 / 标签页模式" repeat=false { toggle-column-tabbed-display; }
     // Alt+Tab / Alt+Shift+Tab 交由 Niri 26.04 原生 recent-windows 窗口切换器接管。
     Mod+Left hotkey-overlay-title=null { focus-column-left; }

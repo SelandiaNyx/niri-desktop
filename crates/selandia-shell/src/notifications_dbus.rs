@@ -50,6 +50,7 @@ pub enum DbusNotificationCommand {
     },
     Close {
         id: u32,
+        reply_tx: oneshot::Sender<bool>,
     },
 }
 
@@ -407,13 +408,16 @@ impl NotificationsDbusObject {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         id: u32,
     ) -> zbus::fdo::Result<()> {
-        let _ = self.cmd_tx.send(DbusNotificationCommand::Close { id });
-        let _ = Self::notification_closed(
-            &emitter,
-            id,
-            NotificationCloseReason::ClosedByCall as u32,
-        )
-        .await;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(DbusNotificationCommand::Close { id, reply_tx });
+        if reply_rx.await.unwrap_or(false) {
+            let _ = Self::notification_closed(
+                &emitter,
+                id,
+                NotificationCloseReason::ClosedByCall as u32,
+            )
+            .await;
+        }
         Ok(())
     }
 

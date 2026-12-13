@@ -19,6 +19,8 @@ impl ProcessHealth {
         let status = fs::read_to_string("/proc/self/status")?;
         let mut rss_kib = 0_u64;
         let mut threads = 1_u32;
+        let mut saw_rss = false;
+        let mut saw_threads = false;
 
         for line in status.lines() {
             if let Some(rest) = line.strip_prefix("VmRSS:") {
@@ -27,11 +29,13 @@ impl ProcessHealth {
                     .next()
                     .and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or(0);
+                saw_rss = true;
             } else if let Some(rest) = line.strip_prefix("Threads:") {
-                threads = rest
-                    .trim()
-                    .parse::<u32>()
-                    .unwrap_or(1);
+                threads = rest.trim().parse::<u32>().unwrap_or(1);
+                saw_threads = true;
+            }
+            if saw_rss && saw_threads {
+                break;
             }
         }
 

@@ -59,7 +59,7 @@ pub use capture::{
     run_png_bytes_ocr, run_screen_ocr, select_region_slurp, trigger_niri_screenshot,
 };
 pub use db::{
-    AiConversationRow, AiMessageRow, AppFrecency, ClipboardRow, ColorSwatchRow,
+    AiConversationRow, AiMessageRow, AppFrecency, ClipboardRow, ClipboardSummary, ColorSwatchRow,
     MAX_CLIPBOARD_ENTRIES, MAX_COLOR_SWATCHES, NewNotification, NotificationRow, StateStore,
     StoreError, default_state_db_path, sha256_bytes, sha256_hex, sniff_image_dimensions,
     state_root_dir,
@@ -135,7 +135,8 @@ pub use wallpaper_engine::{
     WallpaperSelectionEntry, WallpaperSource, WallpaperStateFile, compute_output_occlusion,
     compute_wallpaper_draw_rect, deduplicate_local_wallpapers_dir, default_local_wallpapers_dir,
     describe_standalone_media_file, discover_steam_libraries, filter_wallpaper_items,
-    import_file_to_local_wallpapers_dir, is_wallpaper_sink_input, parse_scene_properties,
-    parse_vdf_library_paths, parse_workshop_project_dir, resolve_effective_fit_mode,
-    scan_wallpaper_library, scan_wallpaper_roots_isolated, should_auto_mute_wallpaper,
+    find_local_wallpaper_duplicates, import_file_to_local_wallpapers_dir, is_wallpaper_sink_input,
+    parse_scene_properties, parse_vdf_library_paths, parse_workshop_project_dir,
+    resolve_effective_fit_mode, scan_wallpaper_library, scan_wallpaper_roots_isolated,
+    should_auto_mute_wallpaper,
 };

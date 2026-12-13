@@ -106,14 +106,59 @@ pub fn generate_studio_css(theme: &ResolvedTheme) -> String {
     let motion = if theme.reduced_motion {
         "transition: none;"
     } else {
-        "transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 120ms ease-out;"
+        "transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;"
     };
+    let hero_shadow = if theme.mode.is_dark() {
+        "inset 0 1px 0 rgba(255, 255, 255, 0.06)"
+    } else {
+        "0 2px 6px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.72)"
+    };
+    let card_shadow = if theme.mode.is_dark() {
+        "inset 0 1px 0 rgba(255, 255, 255, 0.045)"
+    } else {
+        "0 1px 3px rgba(0, 0, 0, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.68)"
+    };
+    let subcard_shadow = if theme.mode.is_dark() {
+        "inset 0 1px 0 rgba(255, 255, 255, 0.03)"
+    } else {
+        "0 1px 2px rgba(0, 0, 0, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.56)"
+    };
+    let modal_scrim = if theme.mode.is_dark() {
+        "rgba(4, 7, 11, 0.62)"
+    } else {
+        "rgba(15, 23, 32, 0.34)"
+    };
+    let revert_scrim = if theme.mode.is_dark() {
+        "rgba(5, 8, 13, 0.72)"
+    } else {
+        "rgba(15, 23, 32, 0.38)"
+    };
+    let modal_shadow = if theme.mode.is_dark() {
+        "0 18px 46px 2px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.08)"
+    } else {
+        "0 18px 42px 2px rgba(15, 23, 32, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.72)"
+    };
+    let revert_shadow = if theme.mode.is_dark() {
+        "0 20px 52px 4px rgba(0, 0, 0, 0.64), inset 0 1px 0 rgba(255, 255, 255, 0.08)"
+    } else {
+        "0 20px 46px 4px rgba(15, 23, 32, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.72)"
+    };
+    let danger_tint = if theme.mode.is_dark() { 18 } else { 10 };
+    let badge_tint = if theme.mode.is_dark() { 16 } else { 10 };
+
+    let nav_index_px = ((theme.base_size_px * 0.75).max(9.5) * 10.0).round() / 10.0;
+    let nav_title_px = ((theme.base_size_px * 0.89).max(11.0) * 10.0).round() / 10.0;
+    let nav_sub_px = ((theme.base_size_px * 0.75).max(9.5) * 10.0).round() / 10.0;
+    let badge_px = ((theme.base_size_px * 0.75).max(9.5) * 10.0).round() / 10.0;
+    let kbd_px = ((theme.base_size_px * 0.79).max(10.0) * 10.0).round() / 10.0;
+    let metric_big_px = ((theme.base_size_px * 1.43).max(16.0) * 10.0).round() / 10.0;
+    let metric_sm_px = ((theme.base_size_px * 0.86).max(10.5) * 10.0).round() / 10.0;
+    let code_px = ((theme.base_size_px * 0.86).max(10.5) * 10.0).round() / 10.0;
 
     let studio_extra = format!(
         r#"
 /* === Selandia Studio (`com.selandianyx.Studio`) === */
 window.nyx-studio-window {{
-  background-color: var(--nyx-bg);
   color: var(--nyx-ink);
 }}
 
@@ -166,6 +211,11 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   border-color: var(--nyx-accent);
 }}
 
+.nyx-jump-trigger:focus-visible {{
+  outline: 2px solid var(--nyx-accent);
+  outline-offset: 1px;
+}}
+
 .nyx-nav-list {{
   background-color: transparent;
 }}
@@ -192,6 +242,11 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   border-color: var(--nyx-hairline);
 }}
 
+.nyx-nav-list > row:focus-visible .nyx-nav-row {{
+  outline: 2px solid var(--nyx-accent);
+  outline-offset: -2px;
+}}
+
 .nyx-nav-list > row:selected .nyx-nav-row,
 .nyx-nav-row.active {{
   background-color: var(--nyx-accent-container);
@@ -202,7 +257,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 
 .nyx-nav-index {{
   font-family: "{mono}", "{cjk}", monospace;
-  font-size: 10.5px;
+  font-size: {nav_index_px}px;
   font-weight: 700;
   font-feature-settings: "tnum" 1, "zero" 1;
   color: var(--nyx-ink-muted);
@@ -220,13 +275,13 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 }}
 
 .nyx-nav-title {{
-  font-size: 12.5px;
+  font-size: {nav_title_px}px;
   font-weight: 700;
   color: var(--nyx-ink);
 }}
 
 .nyx-nav-subtitle {{
-  font-size: 10.5px;
+  font-size: {nav_sub_px}px;
   color: var(--nyx-ink-muted);
 }}
 
@@ -239,7 +294,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 
 /* Editorial Asymmetric Content Viewport */
 .nyx-studio-viewport {{
-  background-color: var(--nyx-bg);
+  background-color: transparent;
 }}
 
 .nyx-domain-page {{
@@ -252,7 +307,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   border-left: {spine_w}px solid var(--nyx-accent);
   border-radius: {card_r}px;
   padding: 14px 18px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  box-shadow: {hero_shadow};
 }}
 
 .nyx-domain-card {{
@@ -261,7 +316,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   border: {border_w}px solid var(--nyx-hairline);
   border-radius: {card_r}px;
   padding: {card_pad}px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  box-shadow: {card_shadow};
   {motion}
 }}
 
@@ -275,19 +330,48 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   outline-offset: 1px;
 }}
 
-.nyx-subcard {{
+.nyx-subcard,
+button.nyx-subcard {{
+  background-image: none;
   background-color: var(--nyx-surface-high);
+  color: var(--nyx-ink);
   border: 1px solid var(--nyx-hairline);
   border-radius: {ctrl_r}px;
+  box-shadow: {subcard_shadow};
   padding: 9px 11px;
   {motion}
 }}
 
-.nyx-subcard.selected {{
+button.nyx-subcard:hover,
+.nyx-subcard:hover {{
+  border-color: var(--nyx-accent);
+}}
+
+button.nyx-subcard:focus-visible,
+.nyx-subcard:focus-visible {{
+  outline: 2px solid var(--nyx-accent);
+  outline-offset: -2px;
+}}
+
+.nyx-subcard.selected,
+button.nyx-subcard.selected {{
   background-color: var(--nyx-accent-container);
   color: var(--nyx-on-accent-container);
   border-color: var(--nyx-accent);
   border-left: {spine_w}px solid var(--nyx-accent);
+}}
+
+.nyx-stream-row {{
+  background-color: var(--nyx-surface-high);
+  color: var(--nyx-ink);
+  border: 1px solid var(--nyx-hairline);
+  border-radius: {ctrl_r}px;
+  padding: 8px 11px;
+  {motion}
+}}
+
+.nyx-stream-row:hover {{
+  border-color: var(--nyx-hairline-strong);
 }}
 
 /* Archetype, Preset & Wallpaper Studio Cards */
@@ -326,6 +410,11 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 
 .nyx-wallpaper-tile:hover {{
   border-color: var(--nyx-accent);
+}}
+
+.nyx-wallpaper-tile.active {{
+  border-color: var(--nyx-accent);
+  background-color: var(--nyx-surface-high);
 }}
 
 .nyx-wallpaper-tile.selected {{
@@ -376,7 +465,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 }}
 
 .nyx-action-danger {{
-  background-color: color-mix(in oklab, var(--nyx-error) 20%, var(--nyx-surface-high));
+  background-color: color-mix(in oklab, var(--nyx-error) {danger_tint}%, var(--nyx-surface-high));
   color: var(--nyx-error);
   border: 1px solid var(--nyx-error);
   border-radius: {ctrl_r}px;
@@ -389,6 +478,44 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 .nyx-action-danger:hover {{
   background-color: var(--nyx-error);
   color: var(--nyx-on-error);
+}}
+
+.nyx-pill-btn:active,
+.nyx-swatch-chip:active,
+.nyx-preset-card:active,
+.nyx-archetype-card:active,
+.nyx-wallpaper-tile:active {{
+  background-color: var(--nyx-surface-highest);
+}}
+
+.nyx-action-primary:active,
+.nyx-pill-btn.active:active,
+.nyx-pill-btn:checked:active {{
+  background-color: color-mix(in oklab, var(--nyx-accent) 82%, black);
+  color: var(--nyx-on-accent);
+}}
+
+.nyx-action-danger:active {{
+  background-color: var(--nyx-error);
+  color: var(--nyx-on-error);
+}}
+
+.nyx-pill-btn:focus-visible,
+.nyx-action-primary:focus-visible,
+.nyx-action-danger:focus-visible,
+.nyx-swatch-chip:focus-visible,
+.nyx-preset-card:focus-visible,
+.nyx-archetype-card:focus-visible,
+.nyx-wallpaper-tile:focus-visible {{
+  outline: 2px solid var(--nyx-accent);
+  outline-offset: 1px;
+}}
+
+.nyx-pill-btn:disabled,
+.nyx-action-primary:disabled,
+.nyx-action-danger:disabled,
+.nyx-swatch-chip:disabled {{
+  opacity: 0.45;
 }}
 
 .nyx-swatch-chip {{
@@ -406,7 +533,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 
 .nyx-badge {{
   font-family: "{mono}", "{cjk}", monospace;
-  font-size: 10.5px;
+  font-size: {badge_px}px;
   font-weight: 700;
   font-feature-settings: "tnum" 1, "zero" 1;
   background-color: var(--nyx-sunken);
@@ -423,26 +550,26 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 }}
 
 .nyx-badge-ok {{
-  background-color: color-mix(in oklab, var(--nyx-success) 18%, var(--nyx-sunken));
+  background-color: color-mix(in oklab, var(--nyx-success) {badge_tint}%, var(--nyx-sunken));
   color: var(--nyx-success);
   border-color: var(--nyx-success);
 }}
 
 .nyx-badge-warn {{
-  background-color: color-mix(in oklab, var(--nyx-warning) 18%, var(--nyx-sunken));
+  background-color: color-mix(in oklab, var(--nyx-warning) {badge_tint}%, var(--nyx-sunken));
   color: var(--nyx-warning);
   border-color: var(--nyx-warning);
 }}
 
 .nyx-badge-err {{
-  background-color: color-mix(in oklab, var(--nyx-error) 18%, var(--nyx-sunken));
+  background-color: color-mix(in oklab, var(--nyx-error) {badge_tint}%, var(--nyx-sunken));
   color: var(--nyx-error);
   border-color: var(--nyx-error);
 }}
 
 .nyx-kbd {{
   font-family: "{mono}", "{cjk}", monospace;
-  font-size: 11px;
+  font-size: {kbd_px}px;
   font-weight: 700;
   font-feature-settings: "tnum" 1, "zero" 1;
   background-color: var(--nyx-sunken);
@@ -457,7 +584,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 /* Telemetry Metric Readouts & Progress Bars */
 .nyx-metric-big {{
   font-family: "{mono}", "{cjk}", monospace;
-  font-size: 20px;
+  font-size: {metric_big_px}px;
   font-weight: 700;
   font-feature-settings: "tnum" 1, "zero" 1;
   font-variant-numeric: tabular-nums slashed-zero;
@@ -466,7 +593,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 
 .nyx-metric-sm {{
   font-family: "{mono}", "{cjk}", monospace;
-  font-size: 12px;
+  font-size: {metric_sm_px}px;
   font-weight: 600;
   font-feature-settings: "tnum" 1, "zero" 1;
   font-variant-numeric: tabular-nums slashed-zero;
@@ -494,6 +621,10 @@ progressbar.nyx-meter.warn progress {{
   background-color: var(--nyx-warning);
 }}
 
+progressbar.nyx-meter.err progress {{
+  background-color: var(--nyx-error);
+}}
+
 /* Canvas & Monospace Code / Log Inspector */
 .nyx-canvas-frame {{
   background-color: var(--nyx-sunken);
@@ -505,7 +636,7 @@ progressbar.nyx-meter.warn progress {{
 textview.nyx-code-editor,
 textview.nyx-code-editor text {{
   font-family: "{mono}", "{cjk}", monospace;
-  font-size: 12px;
+  font-size: {code_px}px;
   font-feature-settings: "tnum" 1, "zero" 1;
   background-color: {sunken};
   color: {ink};
@@ -520,7 +651,7 @@ textview.nyx-code-editor text {{
 
 /* Ctrl+K Command & Setting Jump Overlay */
 .nyx-jump-scrim {{
-  background-color: rgba(4, 7, 11, 0.62);
+  background-color: {modal_scrim};
 }}
 
 .nyx-jump-dialog {{
@@ -528,7 +659,7 @@ textview.nyx-code-editor text {{
   color: var(--nyx-ink);
   border: 1px solid var(--nyx-accent);
   border-radius: {win_r}px;
-  box-shadow: 0 18px 46px 2px rgba(0, 0, 0, 0.56);
+  box-shadow: {modal_shadow};
   padding: 14px;
   margin: 44px 24px 24px 24px;
 }}
@@ -542,6 +673,12 @@ textview.nyx-code-editor text {{
   border-radius: {ctrl_r}px;
   padding: 6px 10px;
   margin: 2px 0;
+  {motion}
+}}
+
+.nyx-jump-list > row:hover {{
+  background-color: var(--nyx-surface-high);
+  color: var(--nyx-ink);
 }}
 
 .nyx-jump-list > row:selected {{
@@ -552,7 +689,7 @@ textview.nyx-code-editor text {{
 
 /* 10-Second Auto-Revert Display Safety Banner / Modal */
 .nyx-revert-scrim {{
-  background-color: rgba(5, 8, 13, 0.72);
+  background-color: {revert_scrim};
 }}
 
 .nyx-revert-dialog {{
@@ -560,11 +697,25 @@ textview.nyx-code-editor text {{
   color: var(--nyx-ink);
   border: 2px solid var(--nyx-warning);
   border-radius: {win_r}px;
-  box-shadow: 0 20px 52px 4px rgba(0, 0, 0, 0.64);
+  box-shadow: {revert_shadow};
   padding: 20px 24px;
   margin: 32px;
 }}
 "#,
+        nav_index_px = nav_index_px,
+        nav_title_px = nav_title_px,
+        nav_sub_px = nav_sub_px,
+        badge_px = badge_px,
+        kbd_px = kbd_px,
+        metric_big_px = metric_big_px,
+        metric_sm_px = metric_sm_px,
+        code_px = code_px,
+        danger_tint = danger_tint,
+        badge_tint = badge_tint,
+        modal_scrim = modal_scrim,
+        revert_scrim = revert_scrim,
+        modal_shadow = modal_shadow,
+        revert_shadow = revert_shadow,
         spine_w = spine_w,
         card_r = card_r,
         ctrl_r = ctrl_r,
@@ -599,4 +750,26 @@ pub fn check_css_blacklist(css: &str) -> Vec<String> {
         violations.push("missing tabular numeral OpenType feature '\"tnum\"'".into());
     }
     violations
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use selandia_design::{ColorMode, EyeCareMode, find_preset};
+
+    #[test]
+    fn studio_css_defines_on_error_and_preserves_soft_tactile_accent_border() {
+        let soft = find_preset("miku_snow")
+            .unwrap()
+            .resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let css = generate_studio_css(&soft);
+        assert!(css.contains("--nyx-on-error:"));
+        assert!(css.contains("color: var(--nyx-on-error);"));
+        let active_block = css
+            .split(".nyx-rail-workspace.active")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("missing .nyx-rail-workspace.active block");
+        assert!(!active_block.contains("hairline-strong"));
+    }
 }

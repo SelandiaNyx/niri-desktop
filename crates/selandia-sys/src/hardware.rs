@@ -224,6 +224,12 @@ pub struct HardwareMonitor {
     prev_gpu_fdinfo: HashMap<String, DrmFdinfoSnapshot>,
     prev_net: Option<NetBytesReading>,
     tracked_mounts: Vec<PathBuf>,
+    cpu_freq_paths: Vec<PathBuf>,
+    cpu_temp_path: Option<PathBuf>,
+    cpu_min_freq_mhz: u32,
+    cpu_max_freq_mhz: u32,
+    cpu_scaling_driver: String,
+    cpu_available_epp: Vec<String>,
 }
 
 impl Default for HardwareMonitor {
@@ -242,6 +248,24 @@ impl HardwareMonitor {
                 tracked_mounts.push(p.to_path_buf());
             }
         }
+        let cpu_freq_paths = discover_cpu_freq_paths();
+        let cpu_temp_path = discover_cpu_package_temp_path();
+        let cpu_min_freq_mhz =
+            read_u64_sysfs(Path::new("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_min_freq"))
+                .map(|khz| (khz / 1000) as u32)
+                .unwrap_or(0);
+        let cpu_max_freq_mhz =
+            read_u64_sysfs(Path::new("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq"))
+                .map(|khz| (khz / 1000) as u32)
+                .unwrap_or(0);
+        let cpu_scaling_driver =
+            read_trimmed_sysfs(Path::new("/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver"))
+                .unwrap_or_default();
+        let cpu_available_epp = read_trimmed_sysfs(Path::new(
+            "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_available_preferences",
+        ))
+        .map(|s| s.split_whitespace().map(ToOwned::to_owned).collect())
+        .unwrap_or_default();
 
         let mut monitor = Self {
             prev_cpu_agg: None,
@@ -251,6 +275,12 @@ impl HardwareMonitor {
             prev_gpu_fdinfo: HashMap::new(),
             prev_net: None,
             tracked_mounts,
+            cpu_freq_paths,
+            cpu_temp_path,
+            cpu_min_freq_mhz,
+            cpu_max_freq_mhz,
+            cpu_scaling_driver,
+            cpu_available_epp,
         };
         // Prime baseline counters (`t0`) so the very next `sample()` yields real deltas.
         let _ = monitor.prime_baselines();
@@ -378,41 +408,38 @@ impl HardwareMonitor {
         }
         self.prev_cpu_cores = cores;
 
-        let cpufreq_base = Path::new("/sys/devices/system/cpu/cpu0/cpufreq");
-        let min_freq_mhz = read_u64_sysfs(&cpufreq_base.join("cpuinfo_min_freq"))
+        let cur_freq_mhz = sample_average_cpu_freq_from_paths(&self.cpu_freq_paths).unwrap_or_else(|| {
+            read_u64_sysfs(Path::new(
+                "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
+            ))
             .map(|khz| (khz / 1000) as u32)
-            .unwrap_or(0);
-        let max_freq_mhz = read_u64_sysfs(&cpufreq_base.join("cpuinfo_max_freq"))
-            .map(|khz| (khz / 1000) as u32)
-            .unwrap_or(0);
-        let cur_freq_mhz = sample_average_cpu_freq_mhz().unwrap_or_else(|| {
-            read_u64_sysfs(&cpufreq_base.join("scaling_cur_freq"))
-                .map(|khz| (khz / 1000) as u32)
-                .unwrap_or(0)
+            .unwrap_or(0)
         });
-        let scaling_driver =
-            read_trimmed_sysfs(&cpufreq_base.join("scaling_driver")).unwrap_or_default();
-        let scaling_governor =
-            read_trimmed_sysfs(&cpufreq_base.join("scaling_governor")).unwrap_or_default();
-        let epp = read_trimmed_sysfs(&cpufreq_base.join("energy_performance_preference"));
-        let available_epp = read_trimmed_sysfs(
-            &cpufreq_base.join("energy_performance_available_preferences"),
-        )
-        .map(|s| s.split_whitespace().map(ToOwned::to_owned).collect())
+        let scaling_governor = read_trimmed_sysfs(Path::new(
+            "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
+        ))
         .unwrap_or_default();
+        let epp = read_trimmed_sysfs(Path::new(
+            "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference",
+        ));
 
-        let package_temp_c = sample_cpu_package_temp_c();
+        let package_temp_c = self
+            .cpu_temp_path
+            .as_deref()
+            .and_then(read_i64_sysfs)
+            .map(|mc| mc as f32 / 1000.0)
+            .or_else(sample_cpu_package_temp_c);
 
         Ok(CpuTelemetry {
             usage_percent,
             per_core_percent,
             cur_freq_mhz,
-            min_freq_mhz,
-            max_freq_mhz,
-            scaling_driver,
+            min_freq_mhz: self.cpu_min_freq_mhz,
+            max_freq_mhz: self.cpu_max_freq_mhz,
+            scaling_driver: self.cpu_scaling_driver.clone(),
             scaling_governor,
             epp,
-            available_epp,
+            available_epp: self.cpu_available_epp.clone(),
             package_temp_c,
         })
     }
@@ -511,14 +538,18 @@ impl HardwareMonitor {
                 vram_temp_c = vram;
                 fan_rpm = read_gpu_max_fan_rpm(&hwmon);
                 power_cap_watts = read_u64_sysfs(&hwmon.join("power1_cap"))
-                    .map(|uw| (uw as f64 / 1_000_000.0) as f32);
+                    .map(|uw| uw as f64 / 1_000_000.0)
+                    .filter(|w| w.is_finite())
+                    .map(|w| w as f32);
 
                 if let Some(cur_uj) = read_u64_sysfs(&hwmon.join("energy1_input")) {
                     if let Some(prev) = self.prev_gpu_energy.get(&gpu.pci_bdf) {
                         let dt = now.saturating_duration_since(prev.at).as_secs_f64();
                         if dt >= 0.005 && cur_uj >= prev.energy_uj {
                             let watts = ((cur_uj - prev.energy_uj) as f64 / 1_000_000.0) / dt;
-                            power_watts = Some(watts as f32);
+                            if watts.is_finite() {
+                                power_watts = Some(watts as f32);
+                            }
                         }
                     }
                     self.prev_gpu_energy.insert(
@@ -531,7 +562,10 @@ impl HardwareMonitor {
                 } else if let Some(uw) = read_u64_sysfs(&hwmon.join("power1_average"))
                     .or_else(|| read_u64_sysfs(&hwmon.join("power1_input")))
                 {
-                    power_watts = Some((uw as f64 / 1_000_000.0) as f32);
+                    let watts = uw as f64 / 1_000_000.0;
+                    if watts.is_finite() {
+                        power_watts = Some(watts as f32);
+                    }
                 }
             }
 
@@ -782,22 +816,28 @@ pub fn is_device_runtime_suspended(sysfs_device_path: &Path) -> bool {
     matches!(status.as_str(), "suspended" | "suspending")
 }
 
+fn parse_xe_power_profile(raw: &str) -> String {
+    // `xe` formats active profile in brackets: `"[base]    power_saving"`
+    raw.split_whitespace()
+        .find(|tok| tok.starts_with('[') && tok.ends_with(']') && tok.len() >= 2)
+        .map(|tok| tok[1..tok.len() - 1].to_string())
+        .unwrap_or_else(|| raw.trim().to_string())
+}
+
 fn read_gpu_clocks_and_profile(gpu: &GpuDeviceInfo) -> (u32, u32, u32, Option<String>) {
     match gpu.driver.as_str() {
         "xe" => {
             let freq_dir = gpu.sysfs_device_path.join("tile0/gt0/freq0");
-            let act = read_u64_sysfs(&freq_dir.join("act_freq")).unwrap_or(0) as u32;
-            let cur = read_u64_sysfs(&freq_dir.join("cur_freq")).unwrap_or(0) as u32;
+            let act = read_u64_sysfs(&freq_dir.join("act_freq"))
+                .map_or(0, |v| u32::try_from(v).unwrap_or(u32::MAX));
+            let cur = read_u64_sysfs(&freq_dir.join("cur_freq"))
+                .map_or(0, |v| u32::try_from(v).unwrap_or(u32::MAX));
             let max = read_u64_sysfs(&freq_dir.join("rp0_freq"))
                 .or_else(|| read_u64_sysfs(&freq_dir.join("max_freq")))
-                .unwrap_or(0) as u32;
-            let profile = read_trimmed_sysfs(&freq_dir.join("power_profile")).map(|raw| {
-                // `xe` formats active profile in brackets: `"[base]    power_saving"`
-                raw.split_whitespace()
-                    .find(|tok| tok.starts_with('[') && tok.ends_with(']'))
-                    .map(|tok| tok.trim_matches(['[', ']']).to_string())
-                    .unwrap_or(raw)
-            });
+                .map_or(0, |v| u32::try_from(v).unwrap_or(u32::MAX));
+            let profile = read_trimmed_sysfs(&freq_dir.join("power_profile"))
+                .filter(|s| !s.is_empty())
+                .map(|raw| parse_xe_power_profile(&raw));
             (act, cur, max, profile)
         }
         "i915" => {
@@ -836,17 +876,23 @@ fn read_gpu_hwmon_temps(hwmon: &Path) -> (Option<f32>, Option<f32>) {
     let mut pkg_temp = None;
     let mut vram_temp = None;
 
-    for idx in 1..=8 {
+    for idx in 1..=20 {
         let Some(mc) = read_i64_sysfs(&hwmon.join(format!("temp{idx}_input"))) else {
             continue;
         };
         let celsius = mc as f32 / 1000.0;
+        if !celsius.is_finite() || !(-50.0..=250.0).contains(&celsius) {
+            continue;
+        }
         let label = read_trimmed_sysfs(&hwmon.join(format!("temp{idx}_label")))
             .unwrap_or_default()
             .to_ascii_lowercase();
         match label.as_str() {
-            "pkg" | "edge" | "junction" => pkg_temp = Some(celsius),
+            "pkg" | "edge" | "junction" | "gt" => pkg_temp = Some(celsius),
             "vram" | "mem" => vram_temp = Some(celsius),
+            l if l.starts_with("vram_ch_") => {
+                vram_temp.get_or_insert(celsius);
+            }
             _ => {
                 if (idx == 2 || idx == 1) && pkg_temp.is_none() {
                     pkg_temp = Some(celsius);
@@ -872,8 +918,10 @@ fn read_gpu_max_fan_rpm(hwmon: &Path) -> Option<u32> {
 }
 
 /// Fast `/proc/<pid>/fdinfo/*` DRM cycle scanner using `read_link("/proc/<pid>/fd/<fd>")`
-/// to touch ONLY `/dev/dri/*` descriptors and deduplicating per `(drm-pdev, drm-client-id)`.
+/// to touch ONLY `/dev/dri/*` descriptors, skipping kernel threads and reusing scratch buffers.
 fn scan_drm_fdinfo_by_pdev(active_gpus: &[GpuDeviceInfo]) -> HashMap<String, DrmFdinfoSnapshot> {
+    use std::io::Read;
+
     let mut target_nodes: HashSet<PathBuf> = HashSet::new();
     let mut target_pdevs: HashSet<String> = HashSet::new();
     for gpu in active_gpus {
@@ -889,6 +937,10 @@ fn scan_drm_fdinfo_by_pdev(active_gpus: &[GpuDeviceInfo]) -> HashMap<String, Drm
         return out;
     };
 
+    let mut cmdline_probe = [0_u8; 1];
+    let mut fdinfo_buf = String::with_capacity(1024);
+    let mut scratch_path = PathBuf::with_capacity(64);
+
     for proc_entry in proc_entries.flatten() {
         let pid_os = proc_entry.file_name();
         let Some(pid_str) = pid_os.to_str() else {
@@ -898,11 +950,24 @@ fn scan_drm_fdinfo_by_pdev(active_gpus: &[GpuDeviceInfo]) -> HashMap<String, Drm
             continue;
         }
 
-        let fd_dir = proc_entry.path().join("fd");
-        let Ok(fds) = fs::read_dir(&fd_dir) else {
+        let proc_path = proc_entry.path();
+        // Skip kernel threads / zombies (0-byte `/proc/<pid>/cmdline` or unreadable exe) early.
+        scratch_path.clear();
+        scratch_path.push(&proc_path);
+        scratch_path.push("cmdline");
+        let is_user_proc = fs::File::open(&scratch_path)
+            .and_then(|mut f| f.read(&mut cmdline_probe))
+            .is_ok_and(|n| n > 0);
+        if !is_user_proc {
+            continue;
+        }
+
+        scratch_path.clear();
+        scratch_path.push(&proc_path);
+        scratch_path.push("fd");
+        let Ok(fds) = fs::read_dir(&scratch_path) else {
             continue;
         };
-        let fdinfo_dir = proc_entry.path().join("fdinfo");
 
         for fd_entry in fds.flatten() {
             let Ok(link_target) = fs::read_link(fd_entry.path()) else {
@@ -912,11 +977,16 @@ fn scan_drm_fdinfo_by_pdev(active_gpus: &[GpuDeviceInfo]) -> HashMap<String, Drm
                 continue;
             }
 
-            let fdinfo_path = fdinfo_dir.join(fd_entry.file_name());
-            let Ok(content) = fs::read_to_string(&fdinfo_path) else {
-                continue;
-            };
-            parse_single_drm_fdinfo(&content, &target_pdevs, &mut out);
+            scratch_path.clear();
+            scratch_path.push(&proc_path);
+            scratch_path.push("fdinfo");
+            scratch_path.push(fd_entry.file_name());
+            fdinfo_buf.clear();
+            if let Ok(mut f) = fs::File::open(&scratch_path)
+                && f.read_to_string(&mut fdinfo_buf).is_ok()
+            {
+                parse_single_drm_fdinfo(&fdinfo_buf, &target_pdevs, &mut out);
+            }
         }
     }
 
@@ -1055,10 +1125,11 @@ fn compute_cpu_delta_pct(prev: CpuTicks, cur: CpuTicks) -> f32 {
     ((d_active as f64 / d_total as f64) * 100.0).clamp(0.0, 100.0) as f32
 }
 
-fn sample_average_cpu_freq_mhz() -> Option<u32> {
-    let entries = fs::read_dir("/sys/devices/system/cpu").ok()?;
-    let mut sum_khz = 0_u64;
-    let mut count = 0_u64;
+fn discover_cpu_freq_paths() -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(s) = name.to_str() else {
@@ -1067,8 +1138,21 @@ fn sample_average_cpu_freq_mhz() -> Option<u32> {
         if let Some(rest) = s.strip_prefix("cpu")
             && !rest.is_empty()
             && rest.bytes().all(|b| b.is_ascii_digit())
-            && let Some(khz) = read_u64_sysfs(&entry.path().join("cpufreq/scaling_cur_freq"))
         {
+            let p = entry.path().join("cpufreq/scaling_cur_freq");
+            if p.is_file() {
+                paths.push(p);
+            }
+        }
+    }
+    paths
+}
+
+fn sample_average_cpu_freq_from_paths(paths: &[PathBuf]) -> Option<u32> {
+    let mut sum_khz = 0_u64;
+    let mut count = 0_u64;
+    for path in paths {
+        if let Some(khz) = read_u64_sysfs(path) {
             sum_khz += khz;
             count += 1;
         }
@@ -1078,27 +1162,42 @@ fn sample_average_cpu_freq_mhz() -> Option<u32> {
         .map(|avg_khz| (avg_khz / 1000) as u32)
 }
 
-fn sample_cpu_package_temp_c() -> Option<f32> {
+fn discover_cpu_package_temp_path() -> Option<PathBuf> {
     let entries = fs::read_dir("/sys/class/hwmon").ok()?;
+    let mut best: Option<(u8, PathBuf)> = None;
     for entry in entries.flatten() {
         let dir = entry.path();
         let Some(name) = read_trimmed_sysfs(&dir.join("name")) else {
             continue;
         };
-        if matches!(
-            name.as_str(),
-            "coretemp" | "k10temp" | "zenpower" | "cpu_thermal" | "acpitz"
-        ) && let Some(mc) = read_i64_sysfs(&dir.join("temp1_input"))
+        let rank = match name.as_str() {
+            "coretemp" | "k10temp" | "zenpower" => 0,
+            "cpu_thermal" => 1,
+            "acpitz" => 2,
+            _ => continue,
+        };
+        let input = dir.join("temp1_input");
+        if input.is_file()
+            && best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank)
         {
-            return Some(mc as f32 / 1000.0);
+            best = Some((rank, input));
+            if rank == 0 {
+                break;
+            }
         }
     }
-    None
+    best.map(|(_, p)| p)
 }
 
-/// Sample `/proc/meminfo` RAM and Swap usage without spawning subprocesses.
-pub fn sample_memory() -> io::Result<MemoryTelemetry> {
-    let text = fs::read_to_string("/proc/meminfo")?;
+fn sample_cpu_package_temp_c() -> Option<f32> {
+    discover_cpu_package_temp_path()
+        .as_deref()
+        .and_then(read_i64_sysfs)
+        .map(|mc| mc as f32 / 1000.0)
+}
+
+/// Parse `/proc/meminfo` text safely with saturated byte conversions and zero-division guards.
+pub fn parse_meminfo_str(text: &str) -> MemoryTelemetry {
     let mut mem_total_kib = 0_u64;
     let mut mem_avail_kib = 0_u64;
     let mut swap_total_kib = 0_u64;
@@ -1121,8 +1220,8 @@ pub fn sample_memory() -> io::Result<MemoryTelemetry> {
         }
     }
 
-    let total_bytes = mem_total_kib * 1024;
-    let available_bytes = mem_avail_kib.min(mem_total_kib) * 1024;
+    let total_bytes = mem_total_kib.saturating_mul(1024);
+    let available_bytes = mem_avail_kib.min(mem_total_kib).saturating_mul(1024);
     let used_bytes = total_bytes.saturating_sub(available_bytes);
     let usage_percent = if total_bytes > 0 {
         ((used_bytes as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
@@ -1130,8 +1229,8 @@ pub fn sample_memory() -> io::Result<MemoryTelemetry> {
         0.0
     };
 
-    let swap_total_bytes = swap_total_kib * 1024;
-    let swap_free_bytes = swap_free_kib.min(swap_total_kib) * 1024;
+    let swap_total_bytes = swap_total_kib.saturating_mul(1024);
+    let swap_free_bytes = swap_free_kib.min(swap_total_kib).saturating_mul(1024);
     let swap_used_bytes = swap_total_bytes.saturating_sub(swap_free_bytes);
     let swap_usage_percent = if swap_total_bytes > 0 {
         ((swap_used_bytes as f64 / swap_total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
@@ -1139,7 +1238,7 @@ pub fn sample_memory() -> io::Result<MemoryTelemetry> {
         0.0
     };
 
-    Ok(MemoryTelemetry {
+    MemoryTelemetry {
         total_bytes,
         available_bytes,
         used_bytes,
@@ -1148,7 +1247,13 @@ pub fn sample_memory() -> io::Result<MemoryTelemetry> {
         swap_free_bytes,
         swap_used_bytes,
         swap_usage_percent,
-    })
+    }
+}
+
+/// Sample `/proc/meminfo` RAM and Swap usage without spawning subprocesses.
+pub fn sample_memory() -> io::Result<MemoryTelemetry> {
+    let text = fs::read_to_string("/proc/meminfo")?;
+    Ok(parse_meminfo_str(&text))
 }
 
 /// Query filesystem capacity via direct POSIX `libc::statvfs`.
@@ -1196,7 +1301,16 @@ fn is_distinct_mount(a: &Path, b: &Path) -> bool {
     ma.dev() != mb.dev()
 }
 
+/// Sample only NVMe hwmon temperature sensors without running a full `/proc/<pid>/fd` GPU scan.
+pub(crate) fn sample_nvme_thermals_only() -> Vec<ThermalSensor> {
+    sample_hwmon_thermals_matching(&["nvme"])
+}
+
 fn sample_nvme_and_dimm_thermals() -> Vec<ThermalSensor> {
+    sample_hwmon_thermals_matching(&["nvme", "spd5118", "jc42"])
+}
+
+fn sample_hwmon_thermals_matching(subsystems: &[&str]) -> Vec<ThermalSensor> {
     let Ok(entries) = fs::read_dir("/sys/class/hwmon") else {
         return Vec::new();
     };
@@ -1206,7 +1320,7 @@ fn sample_nvme_and_dimm_thermals() -> Vec<ThermalSensor> {
         let Some(name) = read_trimmed_sysfs(&dir.join("name")) else {
             continue;
         };
-        if !matches!(name.as_str(), "nvme" | "spd5118" | "jc42") {
+        if !subsystems.contains(&name.as_str()) {
             continue;
         }
         if let Some(mc) = read_i64_sysfs(&dir.join("temp1_input")) {
@@ -1397,5 +1511,161 @@ mod tests {
             assert!(xe_gpu.pkg_temp_c.is_some_and(|t| t > 10.0 && t < 110.0));
             assert!(xe_gpu.power_watts.is_some_and(|w| (0.0..450.0).contains(&w)));
         }
+    }
+
+    #[test]
+    fn xe_sysfs_fdinfo_and_proc_meminfo_edge_cases_work() {
+        let tmp = std::env::temp_dir().join(format!("selandia-hw-edge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let freq_dir = tmp.join("tile0/gt0/freq0");
+        let hwmon_dir = tmp.join("hwmon/hwmon9");
+        fs::create_dir_all(&freq_dir).unwrap();
+        fs::create_dir_all(&hwmon_dir).unwrap();
+
+        fs::write(freq_dir.join("act_freq"), "2650\n").unwrap();
+        fs::write(freq_dir.join("cur_freq"), "2400\n").unwrap();
+        fs::write(freq_dir.join("rp0_freq"), "2850\n").unwrap();
+        fs::write(freq_dir.join("power_profile"), "base  [compute]  power_saving\n").unwrap();
+
+        // Populate valid pkg/vram temps + corrupt/bogus temp sensors
+        fs::write(hwmon_dir.join("temp1_label"), "pkg\n").unwrap();
+        fs::write(hwmon_dir.join("temp1_input"), "54000\n").unwrap();
+        fs::write(hwmon_dir.join("temp2_label"), "vram\n").unwrap();
+        fs::write(hwmon_dir.join("temp2_input"), "62000\n").unwrap();
+        fs::write(hwmon_dir.join("temp3_label"), "bogus\n").unwrap();
+        fs::write(hwmon_dir.join("temp3_input"), "999999999\n").unwrap();
+        fs::write(hwmon_dir.join("fan1_input"), "1350\n").unwrap();
+
+        let gpu = GpuDeviceInfo {
+            card_name: "card1".into(),
+            driver: "xe".into(),
+            pci_bdf: "0000:03:00.0".into(),
+            vendor_id: "0x8086".into(),
+            device_id: "0xe20b".into(),
+            model_name: "Intel Arc B580".into(),
+            has_connected_display: true,
+            sysfs_device_path: tmp.clone(),
+            sysfs_card_path: tmp.clone(),
+            render_node: None,
+        };
+        let (act, cur, max, profile) = read_gpu_clocks_and_profile(&gpu);
+        assert_eq!((act, cur, max), (2650, 2400, 2850));
+        assert_eq!(profile.as_deref(), Some("compute"));
+
+        let (pkg_t, vram_t) = read_gpu_hwmon_temps(&hwmon_dir);
+        assert_eq!(pkg_t, Some(54.0));
+        assert_eq!(vram_t, Some(62.0));
+        assert_eq!(read_gpu_max_fan_rpm(&hwmon_dir), Some(1350));
+
+        // `/proc/<pid>/fdinfo` wraparound + engine clamping
+        let mut pdevs = HashSet::new();
+        pdevs.insert("0000:03:00.0".to_string());
+        let mut prev_map = HashMap::new();
+        let mut cur_map = HashMap::new();
+        parse_single_drm_fdinfo(
+            "drm-driver:\txe\ndrm-pdev:\t0000:03:00.0\ndrm-client-id:\t7\ndrm-cycles-rcs:\t1000\ndrm-total-cycles-rcs:\t2000\n",
+            &pdevs,
+            &mut prev_map,
+        );
+        parse_single_drm_fdinfo(
+            "drm-driver:\txe\ndrm-pdev:\t0000:03:00.0\ndrm-client-id:\t7\ndrm-cycles-rcs:\t5000\ndrm-total-cycles-rcs:\t3000\n",
+            &pdevs,
+            &mut cur_map,
+        );
+        let util = compute_fdinfo_engine_utilization(&prev_map["0000:03:00.0"], &cur_map["0000:03:00.0"]);
+        assert_eq!(util.render_3d_percent, 100.0);
+
+        // `/proc/meminfo` edge cases: empty, MemAvailable > MemTotal, u64 saturation
+        let empty_mem = parse_meminfo_str("");
+        assert_eq!(empty_mem.total_bytes, 0);
+        assert_eq!(empty_mem.usage_percent, 0.0);
+
+        let clamped_mem = parse_meminfo_str(
+            "MemTotal: 1000 kB\nMemAvailable: 2000 kB\nSwapTotal: 18446744073709551615 kB\nSwapFree: 0 kB\n",
+        );
+        assert_eq!(clamped_mem.used_bytes, 0);
+        assert_eq!(clamped_mem.swap_total_bytes, u64::MAX);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn live_host_arc_b580_xe_hwmon_and_i915_sysfs_layout_match_parser() {
+        let tmp = std::env::temp_dir().join(format!(
+            "selandia-hw-live-xe-i915-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // Exact captured Intel Arc B580 (`xe`, 0x8086:0xe20b) sysfs hierarchy on linux-zen
+        let xe_dev = tmp.join("card0/device");
+        let xe_freq = xe_dev.join("tile0/gt0/freq0");
+        let xe_hwmon = xe_dev.join("hwmon/hwmon5");
+        fs::create_dir_all(&xe_freq).unwrap();
+        fs::create_dir_all(&xe_hwmon).unwrap();
+
+        fs::write(xe_freq.join("act_freq"), "0\n").unwrap();
+        fs::write(xe_freq.join("cur_freq"), "1200\n").unwrap();
+        fs::write(xe_freq.join("rp0_freq"), "2850\n").unwrap();
+        fs::write(xe_freq.join("power_profile"), "[base]    power_saving\n").unwrap();
+        fs::write(xe_hwmon.join("name"), "xe\n").unwrap();
+        fs::write(xe_hwmon.join("power1_cap"), "190000000\n").unwrap();
+        fs::write(xe_hwmon.join("fan1_input"), "0\n").unwrap();
+        fs::write(xe_hwmon.join("fan2_input"), "0\n").unwrap();
+        fs::write(xe_hwmon.join("temp2_label"), "pkg\n").unwrap();
+        fs::write(xe_hwmon.join("temp2_input"), "36000\n").unwrap();
+        fs::write(xe_hwmon.join("temp3_label"), "vram\n").unwrap();
+        fs::write(xe_hwmon.join("temp3_input"), "38000\n").unwrap();
+        fs::write(xe_hwmon.join("temp4_label"), "mctrl\n").unwrap();
+        fs::write(xe_hwmon.join("temp4_input"), "37000\n").unwrap();
+        fs::write(xe_hwmon.join("temp5_label"), "pcie\n").unwrap();
+        fs::write(xe_hwmon.join("temp5_input"), "40000\n").unwrap();
+        fs::write(xe_hwmon.join("temp17_label"), "vram_ch_11\n").unwrap();
+        fs::write(xe_hwmon.join("temp17_input"), "36000\n").unwrap();
+
+        let xe_gpu = GpuDeviceInfo {
+            card_name: "card0".into(),
+            sysfs_card_path: tmp.join("card0"),
+            sysfs_device_path: xe_dev,
+            render_node: None,
+            pci_bdf: "0000:03:00.0".into(),
+            vendor_id: "8086".into(),
+            device_id: "e20b".into(),
+            driver: "xe".into(),
+            model_name: identify_gpu_model("8086", "e20b", "xe"),
+            has_connected_display: true,
+        };
+        assert_eq!(xe_gpu.model_name, "Intel Arc B580");
+        let (act, cur, max, profile) = read_gpu_clocks_and_profile(&xe_gpu);
+        assert_eq!((act, cur, max), (0, 1200, 2850));
+        assert_eq!(profile.as_deref(), Some("base"));
+        let (pkg_c, vram_c) = read_gpu_hwmon_temps(&xe_hwmon);
+        assert_eq!(pkg_c, Some(36.0));
+        assert_eq!(vram_c, Some(38.0));
+        assert_eq!(read_gpu_max_fan_rpm(&xe_hwmon), Some(0));
+
+        // Exact captured Arrow Lake iGPU (`i915`, 0x8086:0x7d67) sysfs hierarchy
+        let i915_card = tmp.join("card1");
+        let i915_gt = i915_card.join("gt/gt0");
+        fs::create_dir_all(&i915_gt).unwrap();
+        fs::write(i915_gt.join("rps_act_freq_mhz"), "0\n").unwrap();
+        fs::write(i915_gt.join("rps_cur_freq_mhz"), "550\n").unwrap();
+        fs::write(i915_gt.join("rps_RP0_freq_mhz"), "2000\n").unwrap();
+        let i915_gpu = GpuDeviceInfo {
+            card_name: "card1".into(),
+            sysfs_card_path: i915_card,
+            sysfs_device_path: tmp.join("card1/device"),
+            render_node: None,
+            pci_bdf: "0000:00:02.0".into(),
+            vendor_id: "8086".into(),
+            device_id: "7d67".into(),
+            driver: "i915".into(),
+            model_name: identify_gpu_model("8086", "7d67", "i915"),
+            has_connected_display: false,
+        };
+        assert_eq!(i915_gpu.model_name, "Intel Arrow Lake Graphics");
+        assert_eq!(read_gpu_clocks_and_profile(&i915_gpu), (0, 550, 2000, None));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -117,6 +117,13 @@ impl IsolatedDaemonFixture {
         let socket_path = temp_dir.join("selandia-shell.sock");
         let bin = env!("CARGO_BIN_EXE_selandia-shell");
 
+        let cfg_dir = temp_dir.join("config");
+        let data_dir = temp_dir.join("data");
+        let state_dir = temp_dir.join("state");
+        let _ = fs::create_dir_all(&cfg_dir);
+        let _ = fs::create_dir_all(&data_dir);
+        let _ = fs::create_dir_all(&state_dir);
+
         let mut cmd = Command::new(bin);
         cmd.args([
             "--ephemeral",
@@ -124,6 +131,10 @@ impl IsolatedDaemonFixture {
             socket_path.to_str().unwrap(),
         ])
         .env("GSETTINGS_BACKEND", "memory")
+        .env("SELANDIA_TEST_ISOLATE", "1")
+        .env("XDG_CONFIG_HOME", &cfg_dir)
+        .env("XDG_DATA_HOME", &data_dir)
+        .env("XDG_STATE_HOME", &state_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -423,6 +434,48 @@ async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm(
         assert_eq!(snap.locale, locale);
     }
 
+    let wp_reload_ack = json_client
+        .call(DaemonRequest::WallpaperReloadDisplay)
+        .await
+        .unwrap();
+    assert!(
+        matches!(wp_reload_ack, DaemonResponse::Ack { .. }),
+        "WallpaperReloadDisplay failed: {wp_reload_ack:?}"
+    );
+
+    // ReloadTheme (`SetTheme` equivalent) -> GetStateSnapshot (`QuerySnapshot` equivalent)
+    let alt_preset = all_presets()
+        .iter()
+        .find(|p| p.id == "miku_blueprint")
+        .unwrap_or(&all_presets()[0])
+        .id
+        .to_string();
+    let reload_light = json_client
+        .call(DaemonRequest::ReloadTheme {
+            preset: Some(alt_preset.clone()),
+            dark: Some(false),
+            eye_care: Some("comfort".to_string()),
+            corner_profile: Some("crisp".to_string()),
+            rail_edge: Some(DockEdge::Top),
+            locale: Some(UiLocale::EnUs),
+            opacity_override: Some(0.95),
+            font_scale: Some(1.0),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(reload_light, DaemonResponse::Ack { .. }),
+        "ReloadTheme light error: {reload_light:?}"
+    );
+    let snap_light = match json_client.call(DaemonRequest::GetStateSnapshot).await.unwrap() {
+        DaemonResponse::StateSnapshot(s) => *s,
+        other => panic!("expected StateSnapshot, got {other:?}"),
+    };
+    assert_eq!(snap_light.active_theme_preset, alt_preset);
+    assert!(!snap_light.dark_mode);
+    assert_eq!(snap_light.rail_edge, DockEdge::Top);
+    assert_eq!(snap_light.locale, UiLocale::EnUs);
+
     let reload_ack = json_client
         .call(DaemonRequest::ReloadTheme {
             preset: Some(all_presets()[0].id.to_string()),
@@ -440,6 +493,14 @@ async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm(
         !matches!(reload_ack, DaemonResponse::Error { .. }),
         "ReloadTheme error: {reload_ack:?}"
     );
+    let snap_dark = match json_client.call(DaemonRequest::GetStateSnapshot).await.unwrap() {
+        DaemonResponse::StateSnapshot(s) => *s,
+        other => panic!("expected StateSnapshot, got {other:?}"),
+    };
+    assert_eq!(snap_dark.active_theme_preset, all_presets()[0].id);
+    assert!(snap_dark.dark_mode);
+    assert_eq!(snap_dark.rail_edge, DockEdge::Left);
+    assert_eq!(snap_dark.locale, UiLocale::ZhCn);
 
     // ScreenRecordToggle (`true` -> `false`)
     let _ = bincode_client
@@ -607,6 +668,16 @@ async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm(
         other => panic!("expected StateSnapshot, got {other:?}"),
     };
     assert!(snap.open_surfaces.is_empty(), "open={:?}", snap.open_surfaces);
+
+    let health = match bincode_client
+        .call(DaemonRequest::MonkeyProbe(MonkeyAction::HealthMetrics))
+        .await
+        .unwrap()
+    {
+        DaemonResponse::MonkeyReport(r) => r,
+        other => panic!("expected MonkeyReport HealthMetrics, got {other:?}"),
+    };
+    assert!(health.ok && health.warnings.is_empty(), "health warnings={:?}", health.warnings);
 
     drop(bincode_client);
     drop(json_client);

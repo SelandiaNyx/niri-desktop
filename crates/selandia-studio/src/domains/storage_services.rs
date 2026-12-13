@@ -4,8 +4,9 @@
 //! - Systemd User & System Service Manager (`list_systemd_services` / `control_systemd_user_unit`)
 //! - Live `journalctl` Structured Log Viewer (unit / severity / keyword filter)
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gtk4::prelude::*;
 use selandia_design::tr;
@@ -18,8 +19,9 @@ use selandia_sys::{
 };
 
 use crate::domains::{
-    DomainCoordinator, build_domain_hero, build_section_card, clear_box_children,
-    configure_ellipsize, create_domain_scroller, make_pill_button, set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, build_domain_hero, build_section_card, clear_box_children,
+    confirm_destructive, configure_ellipsize, create_domain_scroller, make_pill_button,
+    set_badge_state, set_pill_active, set_pointer,
 };
 use crate::i18n_helpers::{
     format_bytes_compact, localize_systemd_description, localize_systemd_unit_label,
@@ -89,6 +91,7 @@ pub fn build_storage_services_domain(
     disk_body.append(&storage_status);
     page.append(&disk_card);
 
+    let refresh_storage_slot: RefreshSlot = Rc::new(RefCell::new(None));
     populate_storage_ui(
         &mounts_box,
         &thermals_box,
@@ -96,31 +99,52 @@ pub fn build_storage_services_domain(
         &initial.storage_overview,
         runtime,
         &storage_status,
+        coord,
+        &refresh_storage_slot,
         loc,
     );
 
-    {
+    let refresh_storage: Rc<dyn Fn()> = {
         let rt = runtime.clone();
+        let coord_c = coord.clone();
         let m_box = mounts_box;
         let t_box = thermals_box;
         let r_box = removable_box;
         let st_lbl = storage_status;
         let h_badge = hero_badge.clone();
-        refresh_storage_btn.connect_clicked(move |_| {
+        let slot_r = Rc::clone(&refresh_storage_slot);
+        Rc::new(move || {
             let rt_c = rt.clone();
+            let coord_done = coord_c.clone();
             let m_done = m_box.clone();
             let t_done = t_box.clone();
             let r_done = r_box.clone();
             let st_done = st_lbl.clone();
             let h_done = h_badge.clone();
-            rt.spawn_on_main(probe_storage_overview(), move |ov| {
+            let slot_done = Rc::clone(&slot_r);
+            coord_c.spawn_scoped(&rt, probe_storage_overview(), move |ov| {
                 h_done.set_text(&match loc {
                     UiLocale::ZhCn => format!("{} 个挂载分区", ov.mounts.len()),
                     UiLocale::EnUs => format!("{} Active Mounts", ov.mounts.len()),
                 });
-                populate_storage_ui(&m_done, &t_done, &r_done, &ov, &rt_c, &st_done, loc);
+                populate_storage_ui(
+                    &m_done,
+                    &t_done,
+                    &r_done,
+                    &ov,
+                    &rt_c,
+                    &st_done,
+                    &coord_done,
+                    &slot_done,
+                    loc,
+                );
             });
-        });
+        })
+    };
+    *refresh_storage_slot.borrow_mut() = Some(Rc::clone(&refresh_storage));
+    {
+        let ref_fn = Rc::clone(&refresh_storage);
+        refresh_storage_btn.connect_clicked(move |_| ref_fn());
     }
 
     // ========================================================================
@@ -200,34 +224,67 @@ pub fn build_storage_services_domain(
     clean_body.append(&clean_grid);
     page.append(&clean_card);
 
+    if runtime.read_only_mode {
+        btn_clean_thumb.set_sensitive(false);
+        btn_clean_thumb.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+        btn_clean_trash.set_sensitive(false);
+        btn_clean_trash.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+    }
+
     {
         let rt = runtime.clone();
         let sub_lbl = thumb_sub;
         let badge = clean_status_badge.clone();
-        btn_clean_thumb.connect_clicked(move |_| {
+        let coord_c = coord.clone();
+        btn_clean_thumb.connect_clicked(move |btn| {
             if rt.read_only_mode {
                 return;
             }
+            btn.set_sensitive(false);
+            let btn_done = btn.clone();
             let sub_done = sub_lbl.clone();
             let badge_done = badge.clone();
+            let coord_done = coord_c.clone();
             rt.spawn_on_main(
                 async move {
                     tokio::task::spawn_blocking(|| {
-                        let freed = clean_user_cache(SafeCacheTarget::Thumbnails).unwrap_or(0);
+                        let freed =
+                            clean_user_cache(SafeCacheTarget::Thumbnails).map_err(|e| e.to_string())?;
                         let after = inspect_user_caches();
-                        (freed, after)
+                        Ok::<_, String>((freed, after))
                     })
                     .await
-                    .ok()
+                    .map_err(|e| e.to_string())?
                 },
                 move |res| {
-                    if let Some((freed, after)) = res {
-                        sub_done.set_text(&format_cache_stat(
-                            after.thumbnails_bytes,
-                            after.thumbnails_files,
-                            loc,
-                        ));
-                        badge_done.set_text(&format_bytes_compact(freed));
+                    btn_done.set_sensitive(true);
+                    match res {
+                        Ok((freed, after)) => {
+                            sub_done.set_text(&format_cache_stat(
+                                after.thumbnails_bytes,
+                                after.thumbnails_files,
+                                loc,
+                            ));
+                            let freed_str = format_bytes_compact(freed);
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("已释放 {freed_str}"),
+                                UiLocale::EnUs => format!("Freed {freed_str}"),
+                            };
+                            set_badge_state(&badge_done, BadgeKind::Ok, &msg);
+                            coord_done.toast(&msg);
+                        }
+                        Err(err) => {
+                            set_badge_state(
+                                &badge_done,
+                                BadgeKind::Err,
+                                tr(loc, "清理失败", "Clean Failed"),
+                            );
+                            badge_done.set_tooltip_text(Some(&err));
+                            coord_done.toast(&match loc {
+                                UiLocale::ZhCn => format!("清理缩略图缓存失败：{err}"),
+                                UiLocale::EnUs => format!("Failed cleaning thumbnails: {err}"),
+                            });
+                        }
                     }
                 },
             );
@@ -237,31 +294,74 @@ pub fn build_storage_services_domain(
         let rt = runtime.clone();
         let sub_lbl = trash_sub;
         let badge = clean_status_badge;
-        btn_clean_trash.connect_clicked(move |_| {
+        let coord_c = coord.clone();
+        btn_clean_trash.connect_clicked(move |btn| {
             if rt.read_only_mode {
                 return;
             }
+            let rt_bg = rt.clone();
             let sub_done = sub_lbl.clone();
             let badge_done = badge.clone();
-            rt.spawn_on_main(
-                async move {
-                    tokio::task::spawn_blocking(|| {
-                        let freed = clean_user_cache(SafeCacheTarget::Trash).unwrap_or(0);
-                        let after = inspect_user_caches();
-                        (freed, after)
-                    })
-                    .await
-                    .ok()
-                },
-                move |res| {
-                    if let Some((freed, after)) = res {
-                        sub_done.set_text(&format_cache_stat(
-                            after.trash_bytes,
-                            after.trash_files,
-                            loc,
-                        ));
-                        badge_done.set_text(&format_bytes_compact(freed));
-                    }
+            let coord_done = coord_c.clone();
+            let btn_confirm = btn.clone();
+            confirm_destructive(
+                Some(btn),
+                tr(loc, "永久清空用户回收站？", "Empty User Trash Permanently?"),
+                tr(
+                    loc,
+                    "回收站中的所有文件将被永久删除且无法恢复。",
+                    "All files currently in user Trash will be permanently deleted and cannot be recovered.",
+                ),
+                tr(loc, "清空回收站", "Empty Trash"),
+                move || {
+                    btn_confirm.set_sensitive(false);
+                    let btn_fin = btn_confirm.clone();
+                    let sub_fin = sub_done.clone();
+                    let badge_fin = badge_done.clone();
+                    let coord_fin = coord_done.clone();
+                    rt_bg.spawn_on_main(
+                        async move {
+                            tokio::task::spawn_blocking(|| {
+                                let freed = clean_user_cache(SafeCacheTarget::Trash)
+                                    .map_err(|e| e.to_string())?;
+                                let after = inspect_user_caches();
+                                Ok::<_, String>((freed, after))
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?
+                        },
+                        move |res| {
+                            btn_fin.set_sensitive(true);
+                            match res {
+                                Ok((freed, after)) => {
+                                    sub_fin.set_text(&format_cache_stat(
+                                        after.trash_bytes,
+                                        after.trash_files,
+                                        loc,
+                                    ));
+                                    let freed_str = format_bytes_compact(freed);
+                                    let msg = match loc {
+                                        UiLocale::ZhCn => format!("已释放 {freed_str}"),
+                                        UiLocale::EnUs => format!("Freed {freed_str}"),
+                                    };
+                                    set_badge_state(&badge_fin, BadgeKind::Ok, &msg);
+                                    coord_fin.toast(&msg);
+                                }
+                                Err(err) => {
+                                    set_badge_state(
+                                        &badge_fin,
+                                        BadgeKind::Err,
+                                        tr(loc, "清空失败", "Failed"),
+                                    );
+                                    badge_fin.set_tooltip_text(Some(&err));
+                                    coord_fin.toast(&match loc {
+                                        UiLocale::ZhCn => format!("清空回收站失败：{err}"),
+                                        UiLocale::EnUs => format!("Failed emptying trash: {err}"),
+                                    });
+                                }
+                            }
+                        },
+                    );
                 },
             );
         });
@@ -318,19 +418,36 @@ pub fn build_storage_services_domain(
     svc_body.append(&svc_scroll);
     page.append(&svc_card);
 
-    populate_systemd_rows(&svc_list_box, &initial.systemd_services, runtime, loc);
+    let svc_reload_slot: RefreshSlot = Rc::new(RefCell::new(None));
+    populate_systemd_rows(
+        &svc_list_box,
+        &initial.systemd_services,
+        runtime,
+        coord,
+        &svc_reload_slot,
+        loc,
+    );
 
+    let svc_search_seq = Rc::new(Cell::new(0_u64));
     let reload_services: Rc<dyn Fn()> = {
         let rt = runtime.clone();
+        let coord_c = coord.clone();
         let scope_ref = Rc::clone(&user_scope_flag);
         let search_w = svc_search.clone();
         let list_w = svc_list_box;
+        let seq_ref = Rc::clone(&svc_search_seq);
+        let slot_r = Rc::clone(&svc_reload_slot);
 
         Rc::new(move || {
             let user_scope = scope_ref.get();
             let kw = search_w.text().to_string();
+            let seq = seq_ref.get().wrapping_add(1);
+            seq_ref.set(seq);
+            let seq_check = Rc::clone(&seq_ref);
             let list_done = list_w.clone();
             let rt_done = rt.clone();
+            let coord_done = coord_c.clone();
+            let slot_done = Rc::clone(&slot_r);
             rt.spawn_on_main(
                 async move {
                     let filt = if kw.trim().is_empty() {
@@ -341,11 +458,15 @@ pub fn build_storage_services_domain(
                     list_systemd_services(user_scope, filt).await.unwrap_or_default()
                 },
                 move |units| {
-                    populate_systemd_rows(&list_done, &units, &rt_done, loc);
+                    if seq_check.get() != seq {
+                        return;
+                    }
+                    populate_systemd_rows(&list_done, &units, &rt_done, &coord_done, &slot_done, loc);
                 },
             );
         })
     };
+    *svc_reload_slot.borrow_mut() = Some(Rc::clone(&reload_services));
 
     {
         let scope_ref = Rc::clone(&user_scope_flag);
@@ -377,7 +498,18 @@ pub fn build_storage_services_domain(
     }
     {
         let rel = Rc::clone(&reload_services);
-        svc_search.connect_search_changed(move |_| rel());
+        let seq_ref = Rc::clone(&svc_search_seq);
+        svc_search.connect_search_changed(move |_| {
+            let seq = seq_ref.get().wrapping_add(1);
+            seq_ref.set(seq);
+            let seq_check = Rc::clone(&seq_ref);
+            let rel_c = Rc::clone(&rel);
+            glib::timeout_add_local_once(Duration::from_millis(180), move || {
+                if seq_check.get() == seq {
+                    rel_c();
+                }
+            });
+        });
     }
 
     // ========================================================================
@@ -392,6 +524,15 @@ pub fn build_storage_services_domain(
         )),
     );
     coord.register_card("services-journal", &scroller, &log_card);
+
+    let log_user_scope = Rc::new(Cell::new(true));
+    let log_scope_btn = make_pill_button(tr(loc, "当前：会话日志", "Scope: Session"), true);
+    log_scope_btn.set_tooltip_text(Some(tr(
+        loc,
+        "切换仅查看当前用户会话日志或全系统 journalctl 日志",
+        "Toggle between user session logs and system-wide journalctl logs",
+    )));
+    log_actions.append(&log_scope_btn);
 
     let log_count_badge = gtk4::Label::new(Some(&match loc {
         UiLocale::ZhCn => format!("{} 条日志", initial.journal_logs.len()),
@@ -417,6 +558,17 @@ pub fn build_storage_services_domain(
     ];
     let log_sev_dd = gtk4::DropDown::from_strings(&sev_labels);
     log_sev_dd.set_selected(0);
+    log_sev_dd.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "日志严重级别",
+        "Log Severity Filter",
+    ))]);
+    log_sev_dd.set_tooltip_text(Some(tr(
+        loc,
+        "按日志严重级别筛选系统日志",
+        "Filter journal logs by severity level",
+    )));
+    set_pointer(&log_sev_dd);
 
     let log_kw_entry = gtk4::SearchEntry::builder()
         .placeholder_text(tr(loc, "输入日志关键词过滤…", "Filter log messages by keyword..."))
@@ -436,7 +588,7 @@ pub fn build_storage_services_domain(
     let log_scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Automatic)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .min_content_height(170)
+        .min_content_height(220)
         .hexpand(true)
         .build();
     log_scroll.add_css_class("nyx-code-scroll");
@@ -452,7 +604,7 @@ pub fn build_storage_services_domain(
     log_view.add_css_class("nyx-code-editor");
     log_view
         .buffer()
-        .set_text(&format_journal_entries(&initial.journal_logs));
+        .set_text(&format_journal_entries(&initial.journal_logs, loc));
     log_scroll.set_child(Some(&log_view));
     log_body.append(&log_scroll);
 
@@ -460,8 +612,8 @@ pub fn build_storage_services_domain(
 
     let run_log_query: Rc<dyn Fn()> = {
         let rt = runtime.clone();
-        let scope_ref = Rc::clone(&user_scope_flag);
-        let unit_w = log_unit_entry;
+        let scope_ref = Rc::clone(&log_user_scope);
+        let unit_w = log_unit_entry.clone();
         let sev_w = log_sev_dd.clone();
         let kw_w = log_kw_entry.clone();
         let buf = log_view.buffer();
@@ -495,15 +647,34 @@ pub fn build_storage_services_domain(
                         UiLocale::ZhCn => format!("{} 条日志", entries.len()),
                         UiLocale::EnUs => format!("{} Entries", entries.len()),
                     });
-                    buf_done.set_text(&format_journal_entries(&entries));
+                    buf_done.set_text(&format_journal_entries(&entries, loc));
                 },
             );
         })
     };
 
     {
+        let scope_ref = Rc::clone(&log_user_scope);
+        let rq = Rc::clone(&run_log_query);
+        log_scope_btn.connect_clicked(move |btn| {
+            let next_user = !scope_ref.get();
+            scope_ref.set(next_user);
+            set_pill_active(btn, next_user);
+            btn.set_label(if next_user {
+                tr(loc, "当前：会话日志", "Scope: Session")
+            } else {
+                tr(loc, "当前：系统日志", "Scope: System")
+            });
+            rq();
+        });
+    }
+    {
         let q = Rc::clone(&run_log_query);
         log_query_btn.connect_clicked(move |_| q());
+    }
+    {
+        let q = Rc::clone(&run_log_query);
+        log_unit_entry.connect_activate(move |_| q());
     }
     {
         let q = Rc::clone(&run_log_query);
@@ -525,6 +696,7 @@ fn format_cache_stat(bytes: u64, files: usize, locale: UiLocale) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn populate_storage_ui(
     mounts_box: &gtk4::Box,
     thermals_box: &gtk4::Box,
@@ -532,6 +704,8 @@ fn populate_storage_ui(
     ov: &StorageOverview,
     rt: &StudioRuntime,
     status_lbl: &gtk4::Label,
+    coord: &DomainCoordinator,
+    storage_refresh_slot: &RefreshSlot,
     locale: UiLocale,
 ) {
     clear_box_children(mounts_box);
@@ -548,11 +722,12 @@ fn populate_storage_ui(
     if ov.mounts.is_empty() {
         let empty = gtk4::Label::new(Some(tr(
             locale,
-            "正在读取本地文件系统分区信息…",
-            "Loading local filesystem mount points...",
+            "暂无已挂载的本地文件系统分区（可点击右上角刷新重试）。",
+            "No active local filesystem mount points detected (click Refresh to retry).",
         )));
         empty.add_css_class("nyx-caption");
         empty.set_halign(gtk4::Align::Start);
+        empty.set_wrap(true);
         mounts_box.append(&empty);
     } else {
         for d in &ov.mounts {
@@ -577,6 +752,11 @@ fn populate_storage_ui(
 
             let pb = gtk4::ProgressBar::new();
             pb.add_css_class("nyx-meter");
+            if d.usage_percent >= 96.0 {
+                pb.add_css_class("err");
+            } else if d.usage_percent >= 90.0 {
+                pb.add_css_class("warn");
+            }
             pb.set_fraction(f64::from(d.usage_percent / 100.0).clamp(0.0, 1.0));
             d_row.append(&d_hdr);
             d_row.append(&pb);
@@ -612,34 +792,95 @@ fn populate_storage_ui(
 
             let is_mounted = rem.mountpoint.is_some();
             let act_btn = gtk4::Button::with_label(if is_mounted {
-                tr(locale, "安全弹出", "Unmount")
+                tr(locale, "安全弹出", "Eject")
             } else {
                 tr(locale, "挂载设备", "Mount")
             });
             act_btn.add_css_class("nyx-pill-btn");
+            if rt.read_only_mode {
+                act_btn.set_sensitive(false);
+                act_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
+            } else {
+                act_btn.set_tooltip_text(Some(if is_mounted {
+                    tr(
+                        locale,
+                        "安全卸载并弹出此可移动存储设备",
+                        "Safely unmount and eject this removable drive",
+                    )
+                } else {
+                    tr(
+                        locale,
+                        "挂载此可移动存储设备以供文件访问",
+                        "Mount this removable drive for file access",
+                    )
+                }));
+            }
             set_pointer(&act_btn);
 
             let dev_path = rem.block_device.clone();
             let rt_c = rt.clone();
             let st_c = status_lbl.clone();
-            act_btn.connect_clicked(move |_| {
+            let coord_c = coord.clone();
+            let slot_c = Rc::clone(storage_refresh_slot);
+            act_btn.connect_clicked(move |btn| {
                 if rt_c.read_only_mode {
                     return;
                 }
+                btn.set_sensitive(false);
+                let btn_done = btn.clone();
                 let dev = dev_path.clone();
                 let st_done = st_c.clone();
+                let coord_done = coord_c.clone();
+                let slot_done = Rc::clone(&slot_c);
                 rt_c.spawn_on_main(
                     async move {
                         if is_mounted {
-                            udisks2_unmount_removable(&dev).await.map(|()| None)
+                            udisks2_unmount_removable(&dev)
+                                .await
+                                .map(|()| None)
+                                .map_err(|e| e.to_string())
                         } else {
-                            udisks2_mount_removable(&dev).await.map(Some)
+                            udisks2_mount_removable(&dev)
+                                .await
+                                .map(Some)
+                                .map_err(|e| e.to_string())
                         }
                     },
-                    move |res| match res {
-                        Ok(Some(mp)) => st_done.set_text(&mp),
-                        Ok(None) => st_done.set_text(tr(locale, "已安全卸载移动设备。", "Device unmounted safely.")),
-                        Err(_) => st_done.set_text(tr(locale, "操作被拒绝或设备正忙。", "Device busy or protected.")),
+                    move |res| {
+                        btn_done.set_sensitive(true);
+                        match res {
+                            Ok(Some(mp)) => {
+                                let msg = match locale {
+                                    UiLocale::ZhCn => format!("已挂载到 {mp}"),
+                                    UiLocale::EnUs => format!("Mounted at {mp}"),
+                                };
+                                st_done.set_text(&msg);
+                                coord_done.toast(&msg);
+                                if let Some(ref f) = *slot_done.borrow() {
+                                    f();
+                                }
+                            }
+                            Ok(None) => {
+                                let msg = tr(
+                                    locale,
+                                    "已安全卸载移动设备。",
+                                    "Device ejected safely.",
+                                );
+                                st_done.set_text(msg);
+                                coord_done.toast(msg);
+                                if let Some(ref f) = *slot_done.borrow() {
+                                    f();
+                                }
+                            }
+                            Err(err) => {
+                                let msg = match locale {
+                                    UiLocale::ZhCn => format!("移动设备操作失败：{err}"),
+                                    UiLocale::EnUs => format!("Removable drive action failed: {err}"),
+                                };
+                                st_done.set_text(&msg);
+                                coord_done.toast(&msg);
+                            }
+                        }
                     },
                 );
             });
@@ -652,10 +893,14 @@ fn populate_storage_ui(
     }
 }
 
+type RefreshSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+
 fn populate_systemd_rows(
     container: &gtk4::Box,
     services: &[SystemdServiceInfo],
     rt: &StudioRuntime,
+    coord: &DomainCoordinator,
+    reload_slot: &RefreshSlot,
     locale: UiLocale,
 ) {
     clear_box_children(container);
@@ -694,46 +939,155 @@ fn populate_systemd_rows(
         row.append(&col);
 
         let is_active = svc.active_state == "active";
-        let state_badge = gtk4::Label::new(Some(if is_active {
-            tr(locale, "运行中", "Active")
-        } else {
-            tr(locale, "未运行", "Inactive")
-        }));
-        state_badge.add_css_class("nyx-badge");
+        let state_badge = gtk4::Label::new(None);
         if is_active {
-            state_badge.add_css_class("nyx-badge-ok");
+            set_badge_state(&state_badge, BadgeKind::Ok, tr(locale, "运行中", "Active"));
+        } else {
+            set_badge_state(
+                &state_badge,
+                BadgeKind::Neutral,
+                tr(locale, "未运行", "Inactive"),
+            );
         }
         row.append(&state_badge);
 
         if svc.user_scope {
-            for (action, zh_t, en_t) in [
-                (SystemdUnitAction::Start, "启动", "Start"),
-                (SystemdUnitAction::Restart, "重启", "Restart"),
-                (SystemdUnitAction::Stop, "停止", "Stop"),
-            ] {
+            let valid_actions: &[SystemdUnitAction] = if is_active {
+                &[SystemdUnitAction::Restart, SystemdUnitAction::Stop]
+            } else {
+                &[SystemdUnitAction::Start]
+            };
+            for &action in valid_actions {
+                let (zh_t, en_t) = match action {
+                    SystemdUnitAction::Start => ("启动", "Start"),
+                    SystemdUnitAction::Restart => ("重启", "Restart"),
+                    SystemdUnitAction::Stop => ("停止", "Stop"),
+                    SystemdUnitAction::Enable => ("启用", "Enable"),
+                    SystemdUnitAction::Disable => ("禁用", "Disable"),
+                };
                 let b = gtk4::Button::with_label(tr(locale, zh_t, en_t));
-                b.add_css_class("nyx-pill-btn");
+                if action == SystemdUnitAction::Stop {
+                    b.add_css_class("nyx-action-danger");
+                } else {
+                    b.add_css_class("nyx-pill-btn");
+                }
+                if rt.read_only_mode {
+                    b.set_sensitive(false);
+                    b.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
+                }
                 set_pointer(&b);
                 let unit_name = svc.unit.clone();
+                let unit_label = unit_disp.clone();
+                let unit_for_confirm = unit_disp.clone();
                 let rt_c = rt.clone();
+                let rt_click = rt.clone();
                 let badge_c = state_badge.clone();
-                b.connect_clicked(move |_| {
-                    if rt_c.read_only_mode {
-                        return;
-                    }
+                let coord_c = coord.clone();
+                let slot_c = Rc::clone(reload_slot);
+
+                let run_unit_action: Rc<dyn Fn(gtk4::Button)> = Rc::new(move |btn_w: gtk4::Button| {
+                    btn_w.set_sensitive(false);
                     let u = unit_name.clone();
+                    let ul = unit_label.clone();
                     let badge_done = badge_c.clone();
+                    let btn_done = btn_w.clone();
+                    let coord_done = coord_c.clone();
+                    let slot_done = Rc::clone(&slot_c);
                     rt_c.spawn_on_main(
-                        async move { control_systemd_user_unit(&u, action).await },
+                        async move {
+                            control_systemd_user_unit(&u, action)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
                         move |res| {
-                            if res.is_ok() {
-                                badge_done.set_text(match action {
-                                    SystemdUnitAction::Stop => tr(locale, "已停止", "Stopped"),
-                                    _ => tr(locale, "运行中", "Active"),
-                                });
+                            btn_done.set_sensitive(true);
+                            match res {
+                                Ok(()) => {
+                                    match action {
+                                        SystemdUnitAction::Stop => set_badge_state(
+                                            &badge_done,
+                                            BadgeKind::Neutral,
+                                            tr(locale, "已停止", "Stopped"),
+                                        ),
+                                        _ => set_badge_state(
+                                            &badge_done,
+                                            BadgeKind::Ok,
+                                            tr(locale, "运行中", "Active"),
+                                        ),
+                                    }
+                                    coord_done.toast(&match (action, locale) {
+                                        (SystemdUnitAction::Start, UiLocale::ZhCn) => {
+                                            format!("已启动服务：{ul}")
+                                        }
+                                        (SystemdUnitAction::Restart, UiLocale::ZhCn) => {
+                                            format!("已重启服务：{ul}")
+                                        }
+                                        (SystemdUnitAction::Stop, UiLocale::ZhCn) => {
+                                            format!("已停止服务：{ul}")
+                                        }
+                                        (_, UiLocale::ZhCn) => format!("已更新服务：{ul}"),
+                                        (SystemdUnitAction::Start, UiLocale::EnUs) => {
+                                            format!("Started {ul}")
+                                        }
+                                        (SystemdUnitAction::Restart, UiLocale::EnUs) => {
+                                            format!("Restarted {ul}")
+                                        }
+                                        (SystemdUnitAction::Stop, UiLocale::EnUs) => {
+                                            format!("Stopped {ul}")
+                                        }
+                                        (_, UiLocale::EnUs) => format!("Updated {ul}"),
+                                    });
+                                    if let Some(ref f) = *slot_done.borrow() {
+                                        f();
+                                    }
+                                }
+                                Err(err) => {
+                                    set_badge_state(
+                                        &badge_done,
+                                        BadgeKind::Err,
+                                        tr(locale, "失败", "Failed"),
+                                    );
+                                    badge_done.set_tooltip_text(Some(&err));
+                                    coord_done.toast(&match locale {
+                                        UiLocale::ZhCn => {
+                                            format!("服务控制失败 ({ul})：{err}")
+                                        }
+                                        UiLocale::EnUs => {
+                                            format!("Service control failed ({ul}): {err}")
+                                        }
+                                    });
+                                }
                             }
                         },
                     );
+                });
+
+                b.connect_clicked(move |btn| {
+                    if rt_click.read_only_mode {
+                        return;
+                    }
+                    if action == SystemdUnitAction::Stop {
+                        let btn_c = btn.clone();
+                        let run_c = Rc::clone(&run_unit_action);
+                        let heading = match locale {
+                            UiLocale::ZhCn => format!("停止用户服务 {unit_for_confirm}？"),
+                            UiLocale::EnUs => format!("Stop User Service {unit_for_confirm}?"),
+                        };
+                        let body = tr(
+                            locale,
+                            "停止关键会话或音频守护进程可能中断当前桌面功能。",
+                            "Stopping core session or audio services may interrupt active desktop features.",
+                        );
+                        confirm_destructive(
+                            Some(btn),
+                            &heading,
+                            body,
+                            tr(locale, "停止服务", "Stop Service"),
+                            move || run_c(btn_c),
+                        );
+                    } else {
+                        run_unit_action(btn.clone());
+                    }
                 });
                 row.append(&b);
             }
@@ -743,9 +1097,14 @@ fn populate_systemd_rows(
     }
 }
 
-fn format_journal_entries(entries: &[JournalLogEntry]) -> String {
+fn format_journal_entries(entries: &[JournalLogEntry], locale: UiLocale) -> String {
     if entries.is_empty() {
-        return String::from("-- no journal entries matched current filter --");
+        return tr(
+            locale,
+            "-- 当前筛选条件下没有匹配的日志 --",
+            "-- no journal entries matched current filter --",
+        )
+        .to_string();
     }
     let mut out = String::new();
     for e in entries {
@@ -764,4 +1123,42 @@ fn format_journal_entries(entries: &[JournalLogEntry]) -> String {
         out.push_str(&format!("[{ts}] [{prio_tag}] {}: {}\n", e.unit, e.message));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_cache_stat_and_journal_formatting_work_in_both_locales() {
+        let zero_zh = format_cache_stat(0, 0, UiLocale::ZhCn);
+        let zero_en = format_cache_stat(0, 0, UiLocale::EnUs);
+        assert!(zero_zh.contains("0") && zero_zh.contains("个文件"));
+        assert!(zero_en.contains("0") && zero_en.contains("files"));
+
+        let empty_zh = format_journal_entries(&[], UiLocale::ZhCn);
+        let empty_en = format_journal_entries(&[], UiLocale::EnUs);
+        assert!(empty_zh.contains("没有匹配的日志"));
+        assert!(empty_en.contains("no journal entries matched"));
+
+        let logs = vec![
+            JournalLogEntry {
+                timestamp_usec: 1_700_000_000_000_000,
+                unit: "selandia-shell.service".into(),
+                priority: 3,
+                pid: Some(1234),
+                message: "GPU probe recovered".into(),
+            },
+            JournalLogEntry {
+                timestamp_usec: 1_700_000_005_000_000,
+                unit: "pipewire.service".into(),
+                priority: 4,
+                pid: None,
+                message: "XRUN avoided".into(),
+            },
+        ];
+        let rendered = format_journal_entries(&logs, UiLocale::EnUs);
+        assert!(rendered.contains("[ERR ] selandia-shell.service: GPU probe recovered"));
+        assert!(rendered.contains("[WARN] pipewire.service: XRUN avoided"));
+    }
 }
