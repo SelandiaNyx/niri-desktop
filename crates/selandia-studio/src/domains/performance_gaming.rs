@@ -22,7 +22,8 @@ use selandia_sys::{
 use crate::domains::{
     BadgeKind, DesktopAppIndex, DomainCoordinator, app_icon_widget, build_domain_hero,
     build_section_card, clear_box_children, confirm_destructive, configure_ellipsize,
-    create_domain_scroller, make_pill_button, set_badge_state, set_pill_active, set_pointer,
+    create_domain_scroller, make_pill_button, score_search_match, set_badge_state,
+    set_pill_active, set_pointer,
 };
 use crate::i18n_helpers::{
     format_bytes_compact, gpu_launch_mode_label, localize_process_label, perf_mode_copy,
@@ -542,20 +543,39 @@ pub fn build_performance_gaming_domain(
             let q = search_w.text().trim().to_lowercase();
 
             let total_all = apps_ref.len();
-            let mut matched_apps: Vec<&DesktopAppEntry> = Vec::new();
-            for app in apps_ref.iter() {
-                if !q.is_empty()
-                    && !app.desktop_id.to_lowercase().contains(&q)
-                    && !app.name_en.to_lowercase().contains(&q)
-                    && !app
-                        .name_zh
-                        .as_deref()
-                        .is_some_and(|z| z.to_lowercase().contains(&q))
-                {
-                    continue;
-                }
-                matched_apps.push(app);
+            let mut scored_apps: Vec<(u32, &DesktopAppEntry)> = apps_ref
+                .iter()
+                .filter_map(|app| {
+                    let kw_joined = app.keywords.join(" ");
+                    let score = score_search_match(
+                        &q,
+                        &[
+                            &app.name_en,
+                            app.name_zh.as_deref().unwrap_or(""),
+                            &app.desktop_id,
+                        ],
+                        &[
+                            app.generic_name.as_deref().unwrap_or(""),
+                            app.comment_en.as_deref().unwrap_or(""),
+                            app.comment_zh.as_deref().unwrap_or(""),
+                            &app.exec_raw,
+                            &kw_joined,
+                        ],
+                    )?;
+                    Some((score, app))
+                })
+                .collect();
+            if !q.is_empty() {
+                scored_apps.sort_by(|a, b| {
+                    b.0.cmp(&a.0).then_with(|| {
+                        a.1.localized_name(loc.as_code())
+                            .to_lowercase()
+                            .cmp(&b.1.localized_name(loc.as_code()).to_lowercase())
+                    })
+                });
             }
+            let matched_apps: Vec<&DesktopAppEntry> =
+                scored_apps.into_iter().map(|(_, app)| app).collect();
 
             count_w.set_text(&match loc {
                 UiLocale::ZhCn => {
@@ -1362,7 +1382,7 @@ fn populate_process_rows(
         return;
     }
 
-    let mut filtered: Vec<(&ProcessEntry, Option<String>, Option<String>)> = procs
+    let mut filtered: Vec<(u32, &ProcessEntry, Option<String>, Option<String>)> = procs
         .iter()
         .filter(|p| match opts.scope {
             ProcScopeFilter::User => p.owned_by_current_user,
@@ -1371,51 +1391,92 @@ fn populate_process_rows(
         })
         .filter_map(|p| {
             let (icon_spec, friendly) = app_index.resolve_for_process(p, locale);
-            if !opts.query.is_empty() {
-                let pid_str = p.pid.to_string();
-                let matches_q = p.name.to_lowercase().contains(opts.query)
-                    || p.cmdline.to_lowercase().contains(opts.query)
-                    || pid_str.contains(opts.query)
-                    || friendly
-                        .as_deref()
-                        .is_some_and(|f| f.to_lowercase().contains(opts.query));
-                if !matches_q {
-                    return None;
-                }
-            }
-            Some((p, icon_spec, friendly))
+            let pid_str = p.pid.to_string();
+            let score = score_search_match(
+                opts.query,
+                &[
+                    friendly.as_deref().unwrap_or(""),
+                    &p.name,
+                    &pid_str,
+                ],
+                &[&p.cmdline],
+            )?;
+            Some((score, p, icon_spec, friendly))
         })
         .collect();
 
+    let searching = !opts.query.trim().is_empty();
     match opts.sort {
         ProcSortMode::Cpu => {
             filtered.sort_unstable_by(|a, b| {
-                b.0.cpu_percent
-                    .partial_cmp(&a.0.cpu_percent)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| b.0.rss_kib.cmp(&a.0.rss_kib))
-                    .then_with(|| a.0.pid.cmp(&b.0.pid))
+                let rel = if searching {
+                    b.0.cmp(&a.0)
+                } else {
+                    std::cmp::Ordering::Equal
+                };
+                rel.then_with(|| {
+                    b.1.cpu_percent
+                        .partial_cmp(&a.1.cpu_percent)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| b.1.rss_kib.cmp(&a.1.rss_kib))
+                .then_with(|| a.1.pid.cmp(&b.1.pid))
             });
         }
         ProcSortMode::Ram => {
             filtered.sort_unstable_by(|a, b| {
-                b.0.rss_kib
-                    .cmp(&a.0.rss_kib)
-                    .then_with(|| a.0.pid.cmp(&b.0.pid))
+                let rel = if searching {
+                    b.0.cmp(&a.0)
+                } else {
+                    std::cmp::Ordering::Equal
+                };
+                rel.then_with(|| b.1.rss_kib.cmp(&a.1.rss_kib))
+                    .then_with(|| a.1.pid.cmp(&b.1.pid))
             });
         }
         ProcSortMode::Name => {
             filtered.sort_unstable_by(|a, b| {
-                let an = a.2.as_deref().unwrap_or(&a.0.name).to_ascii_lowercase();
-                let bn = b.2.as_deref().unwrap_or(&b.0.name).to_ascii_lowercase();
-                an.cmp(&bn).then_with(|| a.0.pid.cmp(&b.0.pid))
+                let rel = if searching {
+                    b.0.cmp(&a.0)
+                } else {
+                    std::cmp::Ordering::Equal
+                };
+                rel.then_with(|| {
+                    let an = a.3.as_deref().unwrap_or(&a.1.name).to_ascii_lowercase();
+                    let bn = b.3.as_deref().unwrap_or(&b.1.name).to_ascii_lowercase();
+                    an.cmp(&bn)
+                })
+                .then_with(|| a.1.pid.cmp(&b.1.pid))
             });
         }
     }
 
+    let hidden_other_scope = if searching && opts.scope != ProcScopeFilter::All {
+        procs
+            .iter()
+            .filter(|p| match opts.scope {
+                ProcScopeFilter::User => !p.owned_by_current_user,
+                ProcScopeFilter::GpuOnly => !p.uses_drm_gpu,
+                ProcScopeFilter::All => false,
+            })
+            .filter(|p| {
+                let (_, friendly) = app_index.resolve_for_process(p, locale);
+                let pid_str = p.pid.to_string();
+                score_search_match(
+                    opts.query,
+                    &[friendly.as_deref().unwrap_or(""), &p.name, &pid_str],
+                    &[&p.cmdline],
+                )
+                .is_some()
+            })
+            .count()
+    } else {
+        0
+    };
+
     let total_matched = filtered.len();
     let total_all = procs.len();
-    let limit = if opts.show_all || !opts.query.is_empty() {
+    let limit = if opts.show_all || searching {
         total_matched
     } else {
         total_matched.min(DEFAULT_PROCESS_DISPLAY_CAP)
@@ -1424,14 +1485,22 @@ fn populate_process_rows(
 
     count_lbl.set_text(&match locale {
         UiLocale::ZhCn => {
-            if limit < total_matched {
+            if hidden_other_scope > 0 {
+                format!(
+                    "共显示 {total_matched} 个进程（另有 {hidden_other_scope} 个匹配项在「全部进程」中）"
+                )
+            } else if limit < total_matched {
                 format!("显示前 {limit} / {total_matched} 个匹配进程（系统总计 {total_all} 个）")
             } else {
                 format!("共显示 {total_matched} 个进程（系统总计 {total_all} 个）")
             }
         }
         UiLocale::EnUs => {
-            if limit < total_matched {
+            if hidden_other_scope > 0 {
+                format!(
+                    "Showing {total_matched} processes ({hidden_other_scope} more matches under All)"
+                )
+            } else if limit < total_matched {
                 format!("Showing {limit} of {total_matched} matching processes ({total_all} total)")
             } else {
                 format!("Showing {total_matched} processes ({total_all} total)")
@@ -1440,11 +1509,24 @@ fn populate_process_rows(
     });
 
     if filtered.is_empty() {
-        let empty = gtk4::Label::new(Some(tr(
-            locale,
-            "未找到符合筛选条件的进程。",
-            "No processes match the current filter.",
-        )));
+        let empty_msg = if hidden_other_scope > 0 {
+            match locale {
+                UiLocale::ZhCn => format!(
+                    "当前筛选范围无匹配进程，但系统进程中另有 {hidden_other_scope} 个匹配项，点击「全部进程」即可查看。"
+                ),
+                UiLocale::EnUs => format!(
+                    "No matches in this filter, but {hidden_other_scope} matching processes exist under All."
+                ),
+            }
+        } else {
+            tr(
+                locale,
+                "未找到符合筛选条件的进程。",
+                "No processes match the current filter.",
+            )
+            .to_string()
+        };
+        let empty = gtk4::Label::new(Some(&empty_msg));
         empty.add_css_class("nyx-caption");
         empty.set_halign(gtk4::Align::Start);
         container.append(&empty);
@@ -1452,7 +1534,7 @@ fn populate_process_rows(
     }
 
     let self_pid = std::process::id() as i32;
-    for (proc, icon_spec, friendly) in filtered.into_iter().take(limit) {
+    for (_, proc, icon_spec, friendly) in filtered.into_iter().take(limit) {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         row.add_css_class("nyx-subcard");
 

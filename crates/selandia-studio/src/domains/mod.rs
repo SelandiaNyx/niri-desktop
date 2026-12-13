@@ -321,55 +321,176 @@ pub fn app_icon_widget(preferred: Option<&str>, fallback: &str, pixel_size: i32)
     img
 }
 
-/// Fast O(1) lookup index mapping running processes and Arch packages to their installed
-/// `.desktop` application icons and localized display names.
+/// Score a multi-token search query against primary (title/name/ID) and secondary
+/// (description/command/keywords) fields. Returns `None` if any whitespace-separated token
+/// fails to match, or `Some(score)` ranked higher for exact / prefix / primary matches.
+pub fn score_search_match(
+    query: &str,
+    primary_fields: &[&str],
+    secondary_fields: &[&str],
+) -> Option<u32> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    let primary_lower: Vec<String> = primary_fields
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase())
+        .collect();
+    let secondary_lower: Vec<String> = secondary_fields
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase())
+        .collect();
+
+    let mut total: u32 = 0;
+    for tok in trimmed.split_whitespace() {
+        let tok_l = tok.to_lowercase();
+        let mut best: u32 = 0;
+
+        for field in &primary_lower {
+            if *field == tok_l {
+                best = best.max(120);
+            } else if field.starts_with(&tok_l) {
+                best = best.max(85);
+            } else if contains_at_token_boundary(field, &tok_l) {
+                best = best.max(65);
+            } else if field.contains(&tok_l) {
+                best = best.max(45);
+            }
+        }
+        if best == 0 {
+            for field in &secondary_lower {
+                if *field == tok_l {
+                    best = best.max(35);
+                } else if contains_at_token_boundary(field, &tok_l) {
+                    best = best.max(25);
+                } else if field.contains(&tok_l) {
+                    best = best.max(15);
+                }
+            }
+        }
+        if best == 0 {
+            return None;
+        }
+        total = total.saturating_add(best);
+    }
+    Some(total)
+}
+
+fn contains_at_token_boundary(haystack: &str, needle: &str) -> bool {
+    for (idx, _) in haystack.match_indices(needle) {
+        if idx == 0 {
+            return true;
+        }
+        if let Some(prev) = haystack[..idx].chars().next_back()
+            && matches!(prev, ' ' | '-' | '_' | '.' | '/' | ':' | '(' | '[')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fast O(1) priority-ranked lookup index mapping running processes and Arch packages
+/// to their installed `.desktop` application icons and localized display names.
+///
+/// Enforces strict isolation for container/wrapper `.desktop` entries (e.g. Waydroid Android
+/// sub-apps `waydroid.<pkg>.desktop` or `portable`/`gpu-run` wrappers) so sub-apps never
+/// hijack the host runtime (`waydroid`) or native host apps (`google-chrome`).
 #[derive(Debug, Clone, Default)]
 pub struct DesktopAppIndex {
-    by_key: HashMap<String, (Option<String>, String, Option<String>)>,
+    by_key: HashMap<String, (u8, Option<String>, String, Option<String>)>,
 }
 
 impl DesktopAppIndex {
     pub fn from_apps(apps: &[DesktopAppEntry]) -> Self {
-        let mut by_key: HashMap<String, (Option<String>, String, Option<String>)> =
+        let mut by_key: HashMap<String, (u8, Option<String>, String, Option<String>)> =
             HashMap::with_capacity(apps.len() * 4);
+
+        let mut insert_key = |key: String,
+                              prio: u8,
+                              val: &(Option<String>, String, Option<String>)| {
+            if key.is_empty() {
+                return;
+            }
+            by_key
+                .entry(key)
+                .and_modify(|existing| {
+                    let better_prio = prio > existing.0;
+                    let same_prio_gains_icon =
+                        prio == existing.0 && existing.1.is_none() && val.0.is_some();
+                    if better_prio || same_prio_gains_icon {
+                        *existing = (prio, val.0.clone(), val.1.clone(), val.2.clone());
+                    }
+                })
+                .or_insert_with(|| (prio, val.0.clone(), val.1.clone(), val.2.clone()));
+        };
+
         for app in apps {
             let val = (app.icon.clone(), app.name_en.clone(), app.name_zh.clone());
-            let mut keys: Vec<String> = Vec::with_capacity(6);
             let stem = app
                 .desktop_id
                 .strip_suffix(".desktop")
                 .unwrap_or(&app.desktop_id)
                 .to_ascii_lowercase();
-            keys.push(stem.clone());
+
+            // Waydroid-exported Android sub-apps (`Exec=waydroid app launch <android.pkg>` or
+            // `desktop_id` = `waydroid.<pkg>.desktop`) must ONLY index their own desktop_id
+            // and exact Android package ID — never hijack `"waydroid"` or host app names like `"chrome"`.
+            if let Some(android_pkg) = extract_waydroid_subapp_package(app, &stem) {
+                insert_key(stem, 90, &val);
+                if !android_pkg.is_empty() {
+                    insert_key(android_pkg, 95, &val);
+                }
+                continue;
+            }
+
+            // 1. Exact desktop_id stem (highest precedence, e.g. `waydroid`, `google-chrome`, `alacritty`)
+            insert_key(stem.clone(), 100, &val);
+
+            // 2. StartupWMClass (non-generic)
+            if let Some(ref wm) = app.startup_wm_class {
+                let wm_l = wm.trim().to_ascii_lowercase();
+                if !wm_l.is_empty() && !is_generic_app_token(&wm_l) {
+                    insert_key(wm_l, 85, &val);
+                }
+            }
+
+            // 3. Primary executable basename (skips wrappers like `env`, `gpu-run`, `portable`, `sh`)
+            if let Some((bin, is_subcommand)) = extract_desktop_exec_binary(&app.exec_argv) {
+                let prio = if bin == stem {
+                    95
+                } else if is_subcommand {
+                    45
+                } else {
+                    80
+                };
+                insert_key(bin.clone(), prio, &val);
+                if let Some(stripped) = strip_common_bin_suffix(&bin)
+                    && !is_generic_app_token(stripped)
+                {
+                    insert_key(stripped.to_string(), prio.saturating_sub(5), &val);
+                }
+            }
+
+            // 4. Reverse-DNS last segment (e.g. `org.gnome.Nautilus` -> `nautilus`, skipping generic `desktop`/`app`)
             if let Some(last_seg) = stem.rsplit('.').next()
                 && last_seg != stem
                 && last_seg.len() >= 2
+                && !is_generic_app_token(last_seg)
             {
-                keys.push(last_seg.to_string());
+                insert_key(last_seg.to_string(), 70, &val);
             }
-            if let Some(ref wm) = app.startup_wm_class
-                && !wm.trim().is_empty()
-            {
-                keys.push(wm.trim().to_ascii_lowercase());
-            }
-            if let Some(bin) = extract_primary_exec_basename(&app.exec_argv) {
-                keys.push(bin);
-            }
+
+            // 5. Single-word English name (lowest precedence, skipping generic words)
             let lower_en = app.name_en.trim().to_ascii_lowercase();
-            if !lower_en.is_empty() && !lower_en.contains(' ') {
-                keys.push(lower_en);
-            }
-            for k in keys {
-                if !k.is_empty() {
-                    by_key
-                        .entry(k)
-                        .and_modify(|existing| {
-                            if existing.0.is_none() && val.0.is_some() {
-                                *existing = val.clone();
-                            }
-                        })
-                        .or_insert_with(|| val.clone());
-                }
+            if !lower_en.is_empty()
+                && !lower_en.contains(' ')
+                && !is_generic_app_token(&lower_en)
+            {
+                insert_key(lower_en, 60, &val);
             }
         }
         Self { by_key }
@@ -381,49 +502,102 @@ impl DesktopAppIndex {
         proc: &ProcessEntry,
         locale: UiLocale,
     ) -> (Option<String>, Option<String>) {
-        let mut candidates: Vec<String> = Vec::with_capacity(6);
+        let mut candidates: Vec<String> = Vec::with_capacity(8);
         let cmd_tokens: Vec<String> = proc
             .cmdline
             .split_whitespace()
             .map(ToOwned::to_owned)
             .collect();
-        if let Some(bin) = extract_primary_exec_basename(&cmd_tokens) {
-            candidates.push(bin.clone());
-            if let Some(stripped) = strip_common_bin_suffix(&bin) {
-                candidates.push(stripped.to_string());
+        let comm_lower = proc.name.trim().to_ascii_lowercase();
+        let cmd_lower = proc.cmdline.to_ascii_lowercase();
+
+        // 1. Explicit `--desktop_file_hint=<id>` (e.g. Waydroid graphics composer)
+        for tok in &cmd_tokens {
+            if let Some(hint) = tok.strip_prefix("--desktop_file_hint=") {
+                let stem = hint
+                    .trim()
+                    .strip_suffix(".desktop")
+                    .unwrap_or(hint.trim())
+                    .to_ascii_lowercase();
+                if !stem.is_empty() {
+                    candidates.push(stem);
+                }
             }
         }
-        let comm_lower = proc.name.trim().to_ascii_lowercase();
-        if !comm_lower.is_empty() {
+
+        // 2. Direct Android package process name inside Waydroid (e.g. `com.bilibili.azurlane`)
+        if let Some(first_tok) = cmd_tokens.first() {
+            let t = first_tok.trim().to_ascii_lowercase();
+            if t.contains('.') && !t.contains('/') {
+                candidates.push(t);
+            }
+        }
+
+        // 3. Primary executable (and launched script basename for interpreters like `python3 /usr/bin/waydroid`)
+        let mut primary_bin: Option<String> = None;
+        if let Some((bin, script_opt)) = extract_process_exec_and_script(&cmd_tokens) {
+            if let Some(script) = script_opt {
+                candidates.push(script);
+            }
+            primary_bin = Some(bin.clone());
+            if !is_interpreter_or_shell(&bin) {
+                candidates.push(bin.clone());
+                if let Some(stripped) = strip_common_bin_suffix(&bin) {
+                    candidates.push(stripped.to_string());
+                }
+            }
+        }
+
+        // 4. Process `comm` (kernel `/proc/<pid>/comm`)
+        if !comm_lower.is_empty() && !is_interpreter_or_shell(&comm_lower) {
             candidates.push(comm_lower.clone());
             if let Some(stripped) = strip_common_bin_suffix(&comm_lower) {
                 candidates.push(stripped.to_string());
             }
         }
-        // Check cmdline fragments for well-known multi-process apps (Chrome, Antigravity, Zed, Steam, Waydroid)
-        let cmd_lower = proc.cmdline.to_ascii_lowercase();
-        for (needle, alias) in [
-            ("/opt/google/chrome/", "google-chrome"),
-            ("antigravity", "antigravity"),
-            ("zed-editor", "zed"),
-            ("zeditor", "zed"),
-            ("steamwebhelper", "steam"),
-            ("steamapps", "steam"),
-            ("waydroid", "waydroid"),
-            ("wechat", "wechat"),
-            ("linuxqq", "qq"),
-            ("discord", "discord"),
-            ("obs-studio", "com.obsproject.studio"),
-            ("lutris", "net.lutris.lutris"),
-            ("fcitx5", "fcitx5"),
-        ] {
-            if cmd_lower.contains(needle) || comm_lower.contains(needle) {
-                candidates.push(alias.to_string());
+
+        // 5. Well-known multi-process / container path heuristics — strictly skipped for shells
+        //    and generic CLI tools (so `rg waydroid` or `nvim chrome.conf` is never mislabeled!)
+        let is_cli_util = is_cli_or_shell_utility(&comm_lower)
+            || primary_bin
+                .as_deref()
+                .is_some_and(is_cli_or_shell_utility);
+        if !is_cli_util {
+            let first_exec_lower = cmd_tokens
+                .first()
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            for (needle, alias) in [
+                ("/opt/google/chrome/", "google-chrome"),
+                ("/opt/antigravity/", "antigravity"),
+                ("antigravity", "antigravity"),
+                ("zed-editor", "zed"),
+                ("zeditor", "zed"),
+                ("steamwebhelper", "steam"),
+                ("steamapps", "steam"),
+                ("vendor.waydroid", "waydroid"),
+                ("service.waydroid", "waydroid"),
+                ("/usr/bin/waydroid", "waydroid"),
+                ("/var/lib/waydroid", "waydroid"),
+                ("waydroid0", "waydroid"),
+                ("wechat", "wechat"),
+                ("linuxqq", "qq"),
+                ("discord", "discord"),
+                ("obs-studio", "com.obsproject.studio"),
+                ("lutris", "net.lutris.lutris"),
+                ("fcitx5", "fcitx5"),
+            ] {
+                if first_exec_lower.contains(needle)
+                    || comm_lower.contains(needle)
+                    || cmd_lower.contains(needle)
+                {
+                    candidates.push(alias.to_string());
+                }
             }
         }
 
         for key in &candidates {
-            if let Some((icon, name_en, name_zh)) = self.by_key.get(key) {
+            if let Some((_, icon, name_en, name_zh)) = self.by_key.get(key) {
                 let friendly = if locale.is_zh() {
                     name_zh
                         .as_deref()
@@ -448,7 +622,7 @@ impl DesktopAppIndex {
         let stripped = strip_common_pkg_suffix(&lower);
 
         for candidate in [lower.as_str(), stripped] {
-            if let Some((Some(icon), _, _)) = self.by_key.get(candidate) {
+            if let Some((_, Some(icon), _, _)) = self.by_key.get(candidate) {
                 return icon.clone();
             }
         }
@@ -495,7 +669,7 @@ impl DesktopAppIndex {
             _ => None,
         };
         if let Some(a) = alias {
-            if let Some((Some(icon), _, _)) = self.by_key.get(&a.to_ascii_lowercase()) {
+            if let Some((_, Some(icon), _, _)) = self.by_key.get(&a.to_ascii_lowercase()) {
                 return icon.clone();
             }
             return a.to_string();
@@ -540,10 +714,208 @@ impl DesktopAppIndex {
     }
 }
 
-fn extract_primary_exec_basename(argv: &[String]) -> Option<String> {
-    for tok in argv {
-        let t = tok.trim();
+fn extract_waydroid_subapp_package(app: &DesktopAppEntry, stem_lower: &str) -> Option<String> {
+    if let Some(rest) = stem_lower.strip_prefix("waydroid.")
+        && !rest.is_empty()
+    {
+        return Some(rest.to_string());
+    }
+    let first_base = app
+        .exec_argv
+        .first()
+        .and_then(|s| Path::new(s).file_name())
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    if first_base.as_deref() == Some("waydroid")
+        && app
+            .exec_argv
+            .get(1)
+            .is_some_and(|a| a.eq_ignore_ascii_case("app"))
+    {
+        if app
+            .exec_argv
+            .get(2)
+            .is_some_and(|a| a.eq_ignore_ascii_case("launch"))
+            && let Some(pkg) = app.exec_argv.get(3)
+        {
+            return Some(pkg.trim().to_ascii_lowercase());
+        }
+        return Some(String::new());
+    }
+    None
+}
+
+fn is_generic_app_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "desktop"
+            | "app"
+            | "application"
+            | "gui"
+            | "bin"
+            | "client"
+            | "server"
+            | "helper"
+            | "service"
+            | "settings"
+            | "config"
+            | "launcher"
+            | "player"
+            | "viewer"
+            | "editor"
+            | "browser"
+            | "terminal"
+            | "manager"
+            | "studio"
+            | "plus"
+            | "api"
+            | "main"
+            | "portable"
+            | "flatpak"
+            | "snap"
+            | "python"
+            | "python3"
+    )
+}
+
+fn is_interpreter_or_shell(bin: &str) -> bool {
+    matches!(
+        bin,
+        "sh" | "bash"
+            | "fish"
+            | "zsh"
+            | "dash"
+            | "python"
+            | "python3"
+            | "perl"
+            | "ruby"
+            | "node"
+            | "lua"
+            | "env"
+    )
+}
+
+fn is_cli_or_shell_utility(bin: &str) -> bool {
+    is_interpreter_or_shell(bin)
+        || matches!(
+            bin,
+            "rg" | "grep"
+                | "egrep"
+                | "fgrep"
+                | "find"
+                | "fd"
+                | "cat"
+                | "less"
+                | "more"
+                | "tail"
+                | "head"
+                | "nvim"
+                | "vim"
+                | "vi"
+                | "git"
+                | "cargo"
+                | "rustc"
+                | "sed"
+                | "awk"
+                | "ps"
+                | "pgrep"
+                | "pkill"
+                | "kill"
+                | "sudo"
+                | "doas"
+                | "man"
+                | "ls"
+                | "cp"
+                | "mv"
+                | "rm"
+                | "tar"
+                | "curl"
+                | "wget"
+                | "ssh"
+                | "systemctl"
+                | "journalctl"
+                | "top"
+                | "btop"
+                | "htop"
+                | "nvtop"
+                | "bat"
+                | "eza"
+        )
+}
+
+/// Extract `(binary_basename, is_subcommand_variant)` from a `.desktop` `Exec` argv,
+/// skipping launcher wrappers (`env`, `gpu-run igpu --`, `portable`, `gamemoderun`, etc.).
+fn extract_desktop_exec_binary(argv: &[String]) -> Option<(String, bool)> {
+    let mut i = 0;
+    while i < argv.len() {
+        let t = argv[i].trim();
+        if t.is_empty() || t.starts_with('-') || t.contains('=') || t.starts_with('%') {
+            i += 1;
+            continue;
+        }
+        let base = Path::new(t)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(t)
+            .to_ascii_lowercase();
+        if base == "gpu-run" {
+            // `gpu-run <mode> -- <real-bin> ...`
+            if let Some(sep_pos) = argv[i + 1..].iter().position(|a| a == "--") {
+                i = i + 1 + sep_pos + 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(
+            base.as_str(),
+            "env"
+                | "sh"
+                | "bash"
+                | "fish"
+                | "zsh"
+                | "setsid"
+                | "dbus-run-session"
+                | "gamemoderun"
+                | "mangohud"
+                | "prime-run"
+                | "gamescope"
+                | "portable"
+                | "flatpak"
+                | "snap"
+                | "firejail"
+                | "bwrap"
+                | "xdg-open"
+                | "wine"
+                | "proton"
+                | "python"
+                | "python3"
+                | "perl"
+                | "ruby"
+                | "node"
+                | "java"
+        ) {
+            i += 1;
+            continue;
+        }
+        let is_subcmd = argv[i + 1..].iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--base" | "--calc" | "--draw" | "--impress" | "--math" | "--writer"
+            )
+        });
+        return Some((base, is_subcmd));
+    }
+    None
+}
+
+/// Extract `(exec_basename, optional_script_basename)` from a live `/proc/<pid>/cmdline`.
+fn extract_process_exec_and_script(argv: &[String]) -> Option<(String, Option<String>)> {
+    let mut i = 0;
+    while i < argv.len() {
+        let t = argv[i].trim();
         if t.is_empty() || t.starts_with('-') || t.contains('=') {
+            i += 1;
             continue;
         }
         let base = Path::new(t)
@@ -553,11 +925,32 @@ fn extract_primary_exec_basename(argv: &[String]) -> Option<String> {
             .to_ascii_lowercase();
         if matches!(
             base.as_str(),
-            "env" | "sh" | "bash" | "fish" | "zsh" | "setsid" | "dbus-run-session" | "gamemoderun"
+            "env" | "setsid" | "dbus-run-session" | "gamemoderun"
         ) {
+            i += 1;
             continue;
         }
-        return Some(base);
+        let script = if matches!(base.as_str(), "python" | "python3" | "perl" | "ruby" | "node") {
+            argv[i + 1..].iter().find_map(|arg| {
+                let a = arg.trim();
+                if a.is_empty() || a.starts_with('-') {
+                    return None;
+                }
+                let sb = Path::new(a)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(a)
+                    .to_ascii_lowercase();
+                if sb.is_empty() || is_generic_app_token(&sb) {
+                    None
+                } else {
+                    Some(sb)
+                }
+            })
+        } else {
+            None
+        };
+        return Some((base, script));
     }
     None
 }

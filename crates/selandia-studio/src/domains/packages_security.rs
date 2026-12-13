@@ -23,7 +23,7 @@ use selandia_sys::{
 use crate::domains::{
     DesktopAppIndex, DomainCoordinator, app_icon_widget, build_domain_hero, build_section_card,
     clear_box_children, confirm_destructive, configure_ellipsize, create_domain_scroller,
-    make_pill_button, safe_icon, set_pill_active, set_pointer,
+    make_pill_button, safe_icon, score_search_match, set_pill_active, set_pointer,
 };
 use crate::i18n_helpers::format_bytes_compact;
 use crate::runtime::{StudioInitialData, StudioRuntime};
@@ -608,35 +608,41 @@ fn populate_software_browser(
     clear_box_children(container);
 
     if state.tab == PkgBrowserTab::DesktopApps {
-        let mut matched: Vec<&DesktopAppEntry> = desktop_apps
+        let searching = !state.query.trim().is_empty();
+        let mut matched: Vec<(u32, &DesktopAppEntry)> = desktop_apps
             .iter()
-            .filter(|app| {
-                if state.query.is_empty() {
-                    return true;
-                }
-                let q = state.query;
-                app.name_en.to_ascii_lowercase().contains(q)
-                    || app
-                        .name_zh
-                        .as_deref()
-                        .is_some_and(|z| z.to_lowercase().contains(q))
-                    || app.desktop_id.to_ascii_lowercase().contains(q)
-                    || app
-                        .comment_en
-                        .as_deref()
-                        .is_some_and(|c| c.to_ascii_lowercase().contains(q))
-                    || app
-                        .comment_zh
-                        .as_deref()
-                        .is_some_and(|c| c.to_lowercase().contains(q))
-                    || app.exec_raw.to_ascii_lowercase().contains(q)
+            .filter_map(|app| {
+                let kw_joined = app.keywords.join(" ");
+                let score = score_search_match(
+                    state.query,
+                    &[
+                        &app.name_en,
+                        app.name_zh.as_deref().unwrap_or(""),
+                        &app.desktop_id,
+                    ],
+                    &[
+                        app.generic_name.as_deref().unwrap_or(""),
+                        app.comment_en.as_deref().unwrap_or(""),
+                        app.comment_zh.as_deref().unwrap_or(""),
+                        &app.exec_raw,
+                        &kw_joined,
+                    ],
+                )?;
+                Some((score, app))
             })
             .collect();
 
         matched.sort_by(|a, b| {
-            a.localized_name(locale.as_code())
-                .to_lowercase()
-                .cmp(&b.localized_name(locale.as_code()).to_lowercase())
+            let rel = if searching {
+                b.0.cmp(&a.0)
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            rel.then_with(|| {
+                a.1.localized_name(locale.as_code())
+                    .to_lowercase()
+                    .cmp(&b.1.localized_name(locale.as_code()).to_lowercase())
+            })
         });
 
         let total = matched.len();
@@ -671,7 +677,7 @@ fn populate_software_browser(
             return;
         }
 
-        for app in matched.into_iter().take(display_cap) {
+        for (_, app) in matched.into_iter().take(display_cap) {
             let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
             row.add_css_class("nyx-subcard");
 
@@ -780,7 +786,8 @@ fn populate_software_browser(
     }
 
     // Arch Linux pacman package tabs (Explicit / Foreign / Orphans / AllPackages)
-    let mut matched: Vec<&InstalledPackageInfo> = installed_packages
+    let searching = !state.query.trim().is_empty();
+    let mut matched: Vec<(u32, &InstalledPackageInfo)> = installed_packages
         .iter()
         .filter(|pkg| match state.tab {
             PkgBrowserTab::DesktopApps => false,
@@ -789,23 +796,33 @@ fn populate_software_browser(
             PkgBrowserTab::Orphans => pkg.orphan,
             PkgBrowserTab::AllPackages => true,
         })
-        .filter(|pkg| {
-            if state.query.is_empty() {
-                return true;
-            }
-            let q = state.query;
-            pkg.name.to_ascii_lowercase().contains(q)
-                || pkg.description.to_lowercase().contains(q)
-                || pkg.version.to_ascii_lowercase().contains(q)
+        .filter_map(|pkg| {
+            let score = score_search_match(
+                state.query,
+                &[&pkg.name],
+                &[&pkg.description, &pkg.version],
+            )?;
+            Some((score, pkg))
         })
         .collect();
 
     match state.sort {
-        PkgSortMode::Name => matched.sort_by(|a, b| a.name.cmp(&b.name)),
+        PkgSortMode::Name => matched.sort_by(|a, b| {
+            let rel = if searching {
+                b.0.cmp(&a.0)
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            rel.then_with(|| a.1.name.cmp(&b.1.name))
+        }),
         PkgSortMode::Size => matched.sort_by(|a, b| {
-            b.installed_size_bytes
-                .cmp(&a.installed_size_bytes)
-                .then_with(|| a.name.cmp(&b.name))
+            let rel = if searching {
+                b.0.cmp(&a.0)
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            rel.then_with(|| b.1.installed_size_bytes.cmp(&a.1.installed_size_bytes))
+                .then_with(|| a.1.name.cmp(&b.1.name))
         }),
     }
 
@@ -850,7 +867,7 @@ fn populate_software_browser(
         return;
     }
 
-    for pkg in matched.into_iter().take(display_cap) {
+    for (_, pkg) in matched.into_iter().take(display_cap) {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         row.add_css_class("nyx-subcard");
 
@@ -1517,8 +1534,78 @@ mod tests {
     }
 
     #[test]
-    fn desktop_app_index_resolves_icons_for_processes_and_packages() {
+    fn desktop_app_index_isolates_waydroid_subapps_and_ranks_search_accurately() {
         let apps = vec![
+            // Deliberately listed BEFORE Waydroid.desktop & google-chrome.desktop to prove
+            // Waydroid Android sub-apps can never hijack `"waydroid"` or `"chrome"`!
+            DesktopAppEntry {
+                desktop_id: "waydroid.com.android.chrome.desktop".into(),
+                desktop_path: PathBuf::from(
+                    "/home/user/.local/share/applications/waydroid.com.android.chrome.desktop",
+                ),
+                name_en: "Chrome".into(),
+                name_zh: None,
+                generic_name: None,
+                comment_en: None,
+                comment_zh: None,
+                icon: Some("/home/user/.local/share/waydroid/data/icons/com.android.chrome.png".into()),
+                exec_raw: "waydroid app launch com.android.chrome".into(),
+                exec_argv: vec![
+                    "waydroid".into(),
+                    "app".into(),
+                    "launch".into(),
+                    "com.android.chrome".into(),
+                ],
+                working_dir: None,
+                terminal: false,
+                categories: vec!["X-WayDroid-App".into()],
+                keywords: vec![],
+                startup_wm_class: None,
+                prefers_dgpu: false,
+            },
+            DesktopAppEntry {
+                desktop_id: "waydroid.com.bilibili.azurlane.desktop".into(),
+                desktop_path: PathBuf::from(
+                    "/home/user/.local/share/applications/waydroid.com.bilibili.azurlane.desktop",
+                ),
+                name_en: "碧蓝航线".into(),
+                name_zh: Some("碧蓝航线".into()),
+                generic_name: None,
+                comment_en: None,
+                comment_zh: None,
+                icon: Some("/home/user/.local/share/waydroid/data/icons/com.bilibili.azurlane.png".into()),
+                exec_raw: "waydroid app launch com.bilibili.azurlane".into(),
+                exec_argv: vec![
+                    "waydroid".into(),
+                    "app".into(),
+                    "launch".into(),
+                    "com.bilibili.azurlane".into(),
+                ],
+                working_dir: None,
+                terminal: false,
+                categories: vec!["X-WayDroid-App".into()],
+                keywords: vec![],
+                startup_wm_class: None,
+                prefers_dgpu: false,
+            },
+            DesktopAppEntry {
+                desktop_id: "Waydroid.desktop".into(),
+                desktop_path: PathBuf::from("/usr/share/applications/Waydroid.desktop"),
+                name_en: "Waydroid".into(),
+                name_zh: None,
+                generic_name: None,
+                comment_en: None,
+                comment_zh: None,
+                icon: Some("waydroid".into()),
+                exec_raw: "waydroid".into(),
+                exec_argv: vec!["waydroid".into()],
+                working_dir: None,
+                terminal: false,
+                categories: vec![],
+                keywords: vec![],
+                startup_wm_class: None,
+                prefers_dgpu: false,
+            },
             DesktopAppEntry {
                 desktop_id: "google-chrome.desktop".into(),
                 desktop_path: PathBuf::from("/usr/share/applications/google-chrome.desktop"),
@@ -1558,6 +1645,86 @@ mod tests {
         ];
 
         let idx = DesktopAppIndex::from_apps(&apps);
+
+        // 1. Host Waydroid python daemon & Android HAL services must resolve to Waydroid, NEVER Chrome!
+        let waydroid_py = ProcessEntry {
+            pid: 2082,
+            name: "python3".into(),
+            cmdline: "python3 /usr/bin/waydroid".into(),
+            uid: 1000,
+            owned_by_current_user: true,
+            cpu_percent: 0.0,
+            rss_kib: 39_500,
+            uses_drm_gpu: false,
+        };
+        assert_eq!(
+            idx.resolve_for_process(&waydroid_py, UiLocale::ZhCn),
+            (Some("waydroid".into()), Some("Waydroid".into()))
+        );
+
+        let waydroid_hal = ProcessEntry {
+            pid: 2306,
+            name: "health@2.0-serv".into(),
+            cmdline: "/vendor/bin/hw/android.hardware.health@2.0-service.waydroid".into(),
+            uid: 1000,
+            owned_by_current_user: true,
+            cpu_percent: 0.0,
+            rss_kib: 5_600,
+            uses_drm_gpu: false,
+        };
+        assert_eq!(
+            idx.resolve_for_process(&waydroid_hal, UiLocale::ZhCn),
+            (Some("waydroid".into()), Some("Waydroid".into()))
+        );
+
+        let waydroid_composer = ProcessEntry {
+            pid: 25375,
+            name: "composer@2.1-se".into(),
+            cmdline: "/vendor/bin/hw/android.hardware.graphics.composer@2.1-service --desktop_file_hint=Waydroid.desktop".into(),
+            uid: 1000,
+            owned_by_current_user: true,
+            cpu_percent: 0.0,
+            rss_kib: 8_000,
+            uses_drm_gpu: true,
+        };
+        assert_eq!(
+            idx.resolve_for_process(&waydroid_composer, UiLocale::ZhCn),
+            (Some("waydroid".into()), Some("Waydroid".into()))
+        );
+
+        // 2. Android app process inside Waydroid resolves to its exact Android app icon & name!
+        let azurlane_proc = ProcessEntry {
+            pid: 9999,
+            name: "azurlane".into(),
+            cmdline: "com.bilibili.azurlane".into(),
+            uid: 1000,
+            owned_by_current_user: true,
+            cpu_percent: 12.0,
+            rss_kib: 900_000,
+            uses_drm_gpu: true,
+        };
+        assert_eq!(
+            idx.resolve_for_process(&azurlane_proc, UiLocale::ZhCn),
+            (
+                Some("/home/user/.local/share/waydroid/data/icons/com.bilibili.azurlane.png".into()),
+                Some("碧蓝航线".into())
+            )
+        );
+
+        // 3. CLI tools whose arguments happen to contain "waydroid" must NOT be mislabeled as Waydroid!
+        let rg_proc = ProcessEntry {
+            pid: 48176,
+            name: "rg".into(),
+            cmdline: "rg -i waydroid".into(),
+            uid: 1000,
+            owned_by_current_user: true,
+            cpu_percent: 0.1,
+            rss_kib: 4_000,
+            uses_drm_gpu: false,
+        };
+        assert_eq!(idx.resolve_for_process(&rg_proc, UiLocale::ZhCn).1, None);
+
+        // 4. Host Google Chrome & package icons remain 100% accurate
         let chrome_proc = ProcessEntry {
             pid: 1234,
             name: "chrome".into(),
@@ -1568,15 +1735,26 @@ mod tests {
             rss_kib: 512_000,
             uses_drm_gpu: true,
         };
-        let (icon, friendly) = idx.resolve_for_process(&chrome_proc, UiLocale::ZhCn);
-        assert_eq!(icon.as_deref(), Some("google-chrome"));
-        assert_eq!(friendly.as_deref(), Some("谷歌浏览器"));
+        assert_eq!(
+            idx.resolve_for_process(&chrome_proc, UiLocale::ZhCn),
+            (Some("google-chrome".into()), Some("谷歌浏览器".into()))
+        );
 
+        assert_eq!(idx.resolve_icon_for_package("waydroid"), "waydroid");
         assert_eq!(idx.resolve_icon_for_package("google-chrome"), "google-chrome");
         assert_eq!(idx.resolve_icon_for_package("alacritty"), "Alacritty");
         assert_eq!(
             idx.resolve_icon_for_package("libdrm"),
             "application-x-sharedlib-symbolic"
         );
+
+        // 5. Relevance scoring ranks exact > prefix > substring > description-only & supports multi-token queries
+        let s_exact = score_search_match("git", &["git"], &["fast version control"]).unwrap();
+        let s_prefix = score_search_match("git", &["git-lfs"], &["large file storage"]).unwrap();
+        let s_sub = score_search_match("git", &["lazygit"], &["terminal UI"]).unwrap();
+        let s_desc = score_search_match("git", &["delta"], &["syntax-highlighting pager for git"]).unwrap();
+        assert!(s_exact > s_prefix && s_prefix > s_sub && s_sub > s_desc);
+        assert!(score_search_match("waydroid health", &["Waydroid", "health@2.0-serv"], &["/vendor/bin/hw/android.hardware.health@2.0-service.waydroid"]).is_some());
+        assert!(score_search_match("waydroid firefox", &["Waydroid"], &["/usr/bin/waydroid"]).is_none());
     }
 }
