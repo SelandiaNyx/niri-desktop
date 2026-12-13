@@ -15,12 +15,14 @@ pub mod wallpapers;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gtk4::prelude::*;
 use libadwaita::prelude::*;
 use selandia_ipc::{StudioTab, UiLocale};
+use selandia_sys::{DesktopAppEntry, ProcessEntry};
 
 use crate::runtime::{ActiveThemeConfig, StudioRuntime};
 
@@ -273,6 +275,358 @@ pub fn safe_icon(preferred: Option<&str>, fallback: &str) -> gtk4::Image {
         }
     }
     gtk4::Image::from_icon_name("emblem-system-symbolic")
+}
+
+/// Create a crisp pixel-sized `gtk4::Image` supporting BOTH absolute icon file paths
+/// (e.g. `/usr/share/pixmaps/*.png`, Steam/WeChat/Chrome assets) AND `GtkIconTheme` icon names
+/// (exact, lowercase, or extension-stripped), with guaranteed clean fallback.
+pub fn app_icon_widget(preferred: Option<&str>, fallback: &str, pixel_size: i32) -> gtk4::Image {
+    let size = pixel_size.clamp(16, 64);
+    let img = (|| -> Option<gtk4::Image> {
+        let raw = preferred?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if raw.contains('/') {
+            let path = Path::new(raw);
+            if path.is_file() {
+                return Some(gtk4::Image::from_file(path));
+            }
+        }
+        let display = gdk4::Display::default()?;
+        let theme = gtk4::IconTheme::for_display(&display);
+        if theme.has_icon(raw) {
+            return Some(gtk4::Image::from_icon_name(raw));
+        }
+        let lower = raw.to_ascii_lowercase();
+        if lower != raw && theme.has_icon(&lower) {
+            return Some(gtk4::Image::from_icon_name(&lower));
+        }
+        for ext in [".png", ".svg", ".xpm", ".ico", ".webp"] {
+            if let Some(stem) = raw.strip_suffix(ext) {
+                if theme.has_icon(stem) {
+                    return Some(gtk4::Image::from_icon_name(stem));
+                }
+                let stem_lower = stem.to_ascii_lowercase();
+                if theme.has_icon(&stem_lower) {
+                    return Some(gtk4::Image::from_icon_name(&stem_lower));
+                }
+            }
+        }
+        None
+    })()
+    .unwrap_or_else(|| safe_icon(None, fallback));
+    img.set_pixel_size(size);
+    img.set_valign(gtk4::Align::Center);
+    img
+}
+
+/// Fast O(1) lookup index mapping running processes and Arch packages to their installed
+/// `.desktop` application icons and localized display names.
+#[derive(Debug, Clone, Default)]
+pub struct DesktopAppIndex {
+    by_key: HashMap<String, (Option<String>, String, Option<String>)>,
+}
+
+impl DesktopAppIndex {
+    pub fn from_apps(apps: &[DesktopAppEntry]) -> Self {
+        let mut by_key: HashMap<String, (Option<String>, String, Option<String>)> =
+            HashMap::with_capacity(apps.len() * 4);
+        for app in apps {
+            let val = (app.icon.clone(), app.name_en.clone(), app.name_zh.clone());
+            let mut keys: Vec<String> = Vec::with_capacity(6);
+            let stem = app
+                .desktop_id
+                .strip_suffix(".desktop")
+                .unwrap_or(&app.desktop_id)
+                .to_ascii_lowercase();
+            keys.push(stem.clone());
+            if let Some(last_seg) = stem.rsplit('.').next()
+                && last_seg != stem
+                && last_seg.len() >= 2
+            {
+                keys.push(last_seg.to_string());
+            }
+            if let Some(ref wm) = app.startup_wm_class
+                && !wm.trim().is_empty()
+            {
+                keys.push(wm.trim().to_ascii_lowercase());
+            }
+            if let Some(bin) = extract_primary_exec_basename(&app.exec_argv) {
+                keys.push(bin);
+            }
+            let lower_en = app.name_en.trim().to_ascii_lowercase();
+            if !lower_en.is_empty() && !lower_en.contains(' ') {
+                keys.push(lower_en);
+            }
+            for k in keys {
+                if !k.is_empty() {
+                    by_key
+                        .entry(k)
+                        .and_modify(|existing| {
+                            if existing.0.is_none() && val.0.is_some() {
+                                *existing = val.clone();
+                            }
+                        })
+                        .or_insert_with(|| val.clone());
+                }
+            }
+        }
+        Self { by_key }
+    }
+
+    /// Resolve `(icon_spec, friendly_display_name)` for a live `/proc` process entry.
+    pub fn resolve_for_process(
+        &self,
+        proc: &ProcessEntry,
+        locale: UiLocale,
+    ) -> (Option<String>, Option<String>) {
+        let mut candidates: Vec<String> = Vec::with_capacity(6);
+        let cmd_tokens: Vec<String> = proc
+            .cmdline
+            .split_whitespace()
+            .map(ToOwned::to_owned)
+            .collect();
+        if let Some(bin) = extract_primary_exec_basename(&cmd_tokens) {
+            candidates.push(bin.clone());
+            if let Some(stripped) = strip_common_bin_suffix(&bin) {
+                candidates.push(stripped.to_string());
+            }
+        }
+        let comm_lower = proc.name.trim().to_ascii_lowercase();
+        if !comm_lower.is_empty() {
+            candidates.push(comm_lower.clone());
+            if let Some(stripped) = strip_common_bin_suffix(&comm_lower) {
+                candidates.push(stripped.to_string());
+            }
+        }
+        // Check cmdline fragments for well-known multi-process apps (Chrome, Antigravity, Zed, Steam, Waydroid)
+        let cmd_lower = proc.cmdline.to_ascii_lowercase();
+        for (needle, alias) in [
+            ("/opt/google/chrome/", "google-chrome"),
+            ("antigravity", "antigravity"),
+            ("zed-editor", "zed"),
+            ("zeditor", "zed"),
+            ("steamwebhelper", "steam"),
+            ("steamapps", "steam"),
+            ("waydroid", "waydroid"),
+            ("wechat", "wechat"),
+            ("linuxqq", "qq"),
+            ("discord", "discord"),
+            ("obs-studio", "com.obsproject.studio"),
+            ("lutris", "net.lutris.lutris"),
+            ("fcitx5", "fcitx5"),
+        ] {
+            if cmd_lower.contains(needle) || comm_lower.contains(needle) {
+                candidates.push(alias.to_string());
+            }
+        }
+
+        for key in &candidates {
+            if let Some((icon, name_en, name_zh)) = self.by_key.get(key) {
+                let friendly = if locale.is_zh() {
+                    name_zh
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(name_en.as_str())
+                        .to_string()
+                } else {
+                    name_en.clone()
+                };
+                return (icon.clone(), Some(friendly));
+            }
+        }
+
+        // Semantic fallback icon for CLI/system/daemon processes with no `.desktop` file
+        let fallback_icon = semantic_process_icon(&comm_lower, &cmd_lower);
+        (fallback_icon.map(ToOwned::to_owned), None)
+    }
+
+    /// Resolve an icon name/path for an installed Arch Linux package (`pacman`).
+    pub fn resolve_icon_for_package(&self, pkg_name: &str) -> String {
+        let lower = pkg_name.trim().to_ascii_lowercase();
+        let stripped = strip_common_pkg_suffix(&lower);
+
+        for candidate in [lower.as_str(), stripped] {
+            if let Some((Some(icon), _, _)) = self.by_key.get(candidate) {
+                return icon.clone();
+            }
+        }
+
+        // Known package -> desktop/icon aliases
+        let alias = match lower.as_str() {
+            "google-chrome" | "google-chrome-stable" => Some("google-chrome"),
+            "antigravity-latest-bin" | "antigravity-cli" => Some("antigravity"),
+            "wechat" | "wechat-bin" => Some("wechat"),
+            "linuxqq" => Some("qq"),
+            "neovim" => Some("nvim"),
+            "zed" => Some("zed"),
+            "yazi" => Some("yazi"),
+            "nautilus" => Some("org.gnome.Nautilus"),
+            "alacritty" => Some("Alacritty"),
+            "steam" => Some("steam"),
+            "lutris" => Some("lutris"),
+            "obs-studio" => Some("com.obsproject.Studio"),
+            "mpv" => Some("mpv"),
+            "firefox" => Some("firefox"),
+            "telegram-desktop" => Some("telegram"),
+            "discord" => Some("discord"),
+            "docker" | "docker-compose" | "docker-buildx" => Some("drive-multidisk-symbolic"),
+            "waydroid" => Some("waydroid"),
+            "niri" => Some("video-display-symbolic"),
+            "btop" | "nvtop" | "htop" | "lazygit" | "fzf" | "fd" | "ripgrep" | "fish" | "bash" => {
+                Some("utilities-terminal-symbolic")
+            }
+            "fcitx5" | "fcitx5-rime" | "fcitx5-gtk" | "fcitx5-qt" | "fcitx5-configtool" => {
+                Some("input-keyboard-symbolic")
+            }
+            "pipewire" | "pipewire-pulse" | "pipewire-alsa" | "wireplumber" => {
+                Some("audio-speakers-symbolic")
+            }
+            "networkmanager" | "doggo" | "curl" | "openssh" => Some("network-wireless-symbolic"),
+            "bluez" | "blueman" => Some("bluetooth-symbolic"),
+            "rust" | "rust-analyzer" | "rust-src" | "lua-language-server" | "stylua"
+            | "tree-sitter-cli" | "git" | "gcc" | "clang" | "nodejs" | "npm" => {
+                Some("applications-development-symbolic")
+            }
+            "greetd" | "polkit" | "gnome-keyring" | "gcr-4" | "ufw" | "restic" | "snapper" => {
+                Some("security-high-symbolic")
+            }
+            _ => None,
+        };
+        if let Some(a) = alias {
+            if let Some((Some(icon), _, _)) = self.by_key.get(&a.to_ascii_lowercase()) {
+                return icon.clone();
+            }
+            return a.to_string();
+        }
+
+        // Check active GtkIconTheme directly by package name (Papirus ships icons for hundreds of packages)
+        if let Some(display) = gdk4::Display::default() {
+            let theme = gtk4::IconTheme::for_display(&display);
+            if theme.has_icon(&lower) {
+                return lower;
+            }
+            if stripped != lower && theme.has_icon(stripped) {
+                return stripped.to_string();
+            }
+        }
+
+        // Semantic package-category symbolic fallback
+        if lower.starts_with("lib") || lower.ends_with("-libs") {
+            "application-x-sharedlib-symbolic".to_string()
+        } else if lower.contains("font") || lower.starts_with("ttf-") || lower.starts_with("otf-") {
+            "font-x-generic-symbolic".to_string()
+        } else if lower.starts_with("linux")
+            || lower.contains("mesa")
+            || lower.contains("vulkan")
+            || lower.contains("intel-")
+            || lower.contains("amd-")
+            || lower.contains("nvidia")
+        {
+            "computer-symbolic".to_string()
+        } else if lower.starts_with("python-")
+            || lower.starts_with("perl-")
+            || lower.starts_with("rust")
+            || lower.contains("-devel")
+        {
+            "applications-development-symbolic".to_string()
+        } else if lower.contains("icon-theme") || lower.contains("cursor") || lower.contains("gtk")
+        {
+            "preferences-desktop-appearance-symbolic".to_string()
+        } else {
+            "package-x-generic-symbolic".to_string()
+        }
+    }
+}
+
+fn extract_primary_exec_basename(argv: &[String]) -> Option<String> {
+    for tok in argv {
+        let t = tok.trim();
+        if t.is_empty() || t.starts_with('-') || t.contains('=') {
+            continue;
+        }
+        let base = Path::new(t)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(t)
+            .to_ascii_lowercase();
+        if matches!(
+            base.as_str(),
+            "env" | "sh" | "bash" | "fish" | "zsh" | "setsid" | "dbus-run-session" | "gamemoderun"
+        ) {
+            continue;
+        }
+        return Some(base);
+    }
+    None
+}
+
+fn strip_common_bin_suffix(name: &str) -> Option<&str> {
+    for suffix in ["-stable", "-bin", "-git", "-desktop", "-editor"] {
+        if let Some(s) = name.strip_suffix(suffix)
+            && !s.is_empty()
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn strip_common_pkg_suffix(name: &str) -> &str {
+    for suffix in ["-latest-bin", "-bin", "-git", "-stable", "-desktop"] {
+        if let Some(s) = name.strip_suffix(suffix)
+            && !s.is_empty()
+        {
+            return s;
+        }
+    }
+    name
+}
+
+fn semantic_process_icon(comm: &str, cmdline: &str) -> Option<&'static str> {
+    if comm.starts_with("selandia-") || cmdline.contains("selandia-") {
+        Some("preferences-system-symbolic")
+    } else if comm.contains("chrome") || comm.contains("chromium") {
+        Some("google-chrome")
+    } else if comm.contains("firefox") {
+        Some("firefox")
+    } else if comm.contains("niri") || comm.contains("xwayland") {
+        Some("video-display-symbolic")
+    } else if comm.contains("pipewire") || comm.contains("wireplumber") || comm.contains("pulse") {
+        Some("audio-speakers-symbolic")
+    } else if comm.contains("fcitx") {
+        Some("input-keyboard-symbolic")
+    } else if comm.contains("network") || comm.contains("wpa_") || comm.contains("ssh") {
+        Some("network-wireless-symbolic")
+    } else if comm.contains("bluetooth") {
+        Some("bluetooth-symbolic")
+    } else if comm.contains("docker") || comm.contains("containerd") {
+        Some("drive-multidisk-symbolic")
+    } else if matches!(
+        comm,
+        "fish" | "bash" | "zsh" | "sh" | "yazi" | "btop" | "nvtop" | "lazygit" | "tmux"
+    ) || comm.contains("alacritty")
+    {
+        Some("utilities-terminal-symbolic")
+    } else if matches!(
+        comm,
+        "nvim" | "vim" | "rustc" | "cargo" | "rust-analyzer" | "lua-language-se" | "node"
+            | "python" | "python3" | "gcc" | "cc1plus" | "ld" | "mold" | "clangd"
+    ) {
+        Some("applications-development-symbolic")
+    } else if comm.contains("systemd")
+        || comm.contains("dbus")
+        || comm.contains("portal")
+        || comm.contains("polkit")
+        || comm.contains("udev")
+    {
+        Some("emblem-system-symbolic")
+    } else if comm.contains("mpv") || comm.contains("ffmpeg") || comm.contains("obs") {
+        Some("multimedia-player-symbolic")
+    } else {
+        Some("application-x-executable-symbolic")
+    }
 }
 
 /// Configure single-line end-ellipsized label via Pango (never forbidden CSS `text-overflow:`).

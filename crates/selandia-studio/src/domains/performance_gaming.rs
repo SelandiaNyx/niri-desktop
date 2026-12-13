@@ -20,13 +20,12 @@ use selandia_sys::{
 };
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_domain_hero, build_section_card, clear_box_children,
-    confirm_destructive, configure_ellipsize, create_domain_scroller, make_pill_button,
-    set_badge_state, set_pill_active, set_pointer,
+    BadgeKind, DesktopAppIndex, DomainCoordinator, app_icon_widget, build_domain_hero,
+    build_section_card, clear_box_children, confirm_destructive, configure_ellipsize,
+    create_domain_scroller, make_pill_button, set_badge_state, set_pill_active, set_pointer,
 };
 use crate::i18n_helpers::{
-    format_bytes_compact, format_desktop_app_label, gpu_launch_mode_label, localize_process_label,
-    perf_mode_copy,
+    format_bytes_compact, gpu_launch_mode_label, localize_process_label, perf_mode_copy,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime, write_json_atomic};
 
@@ -508,11 +507,26 @@ pub fn build_performance_gaming_domain(
         .build();
     route_body.append(&route_search);
 
+    let route_count_lbl = gtk4::Label::new(None);
+    route_count_lbl.add_css_class("nyx-caption");
+    route_count_lbl.set_halign(gtk4::Align::Start);
+    route_body.append(&route_count_lbl);
+
     let route_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    route_body.append(&route_list_box);
+    let route_scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .min_content_height(220)
+        .max_content_height(380)
+        .propagate_natural_height(true)
+        .hexpand(true)
+        .child(&route_list_box)
+        .build();
+    route_body.append(&route_scroller);
     page.append(&route_card);
 
     let apps_catalog_rc: Rc<Vec<DesktopAppEntry>> = Rc::new(initial.desktop_apps.clone());
+    let app_index_rc: Rc<DesktopAppIndex> = Rc::new(DesktopAppIndex::from_apps(&initial.desktop_apps));
     let rebuild_gpu_routing: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let coord_c = coord.clone();
@@ -520,14 +534,15 @@ pub fn build_performance_gaming_domain(
         let prefs_ref = Rc::clone(&gpu_prefs_rc);
         let search_w = route_search.clone();
         let list_w = route_list_box;
+        let count_w = route_count_lbl;
         let badge_w = route_badge;
 
         Rc::new(move || {
             clear_box_children(&list_w);
             let q = search_w.text().trim().to_lowercase();
 
-            let mut total_matched = 0_usize;
-            let mut rows_data: Vec<(String, String)> = Vec::new();
+            let total_all = apps_ref.len();
+            let mut matched_apps: Vec<&DesktopAppEntry> = Vec::new();
             for app in apps_ref.iter() {
                 if !q.is_empty()
                     && !app.desktop_id.to_lowercase().contains(&q)
@@ -539,13 +554,27 @@ pub fn build_performance_gaming_domain(
                 {
                     continue;
                 }
-                total_matched += 1;
-                if rows_data.len() < 6 {
-                    rows_data.push((app.desktop_id.clone(), format_desktop_app_label(app, loc)));
-                }
+                matched_apps.push(app);
             }
 
-            if rows_data.is_empty() {
+            count_w.set_text(&match loc {
+                UiLocale::ZhCn => {
+                    if q.is_empty() {
+                        format!("共显示全部 {total_all} 项已安装桌面应用")
+                    } else {
+                        format!("已筛选 {} / {total_all} 项匹配应用", matched_apps.len())
+                    }
+                }
+                UiLocale::EnUs => {
+                    if q.is_empty() {
+                        format!("Showing all {total_all} installed desktop applications")
+                    } else {
+                        format!("Showing {} of {total_all} matching apps", matched_apps.len())
+                    }
+                }
+            });
+
+            if matched_apps.is_empty() {
                 let empty = gtk4::Label::new(Some(tr(
                     loc,
                     "未找到匹配的已安装桌面应用。",
@@ -557,30 +586,36 @@ pub fn build_performance_gaming_domain(
                 return;
             }
 
-            if total_matched > rows_data.len() {
-                let cap_lbl = gtk4::Label::new(Some(&match loc {
-                    UiLocale::ZhCn => {
-                        format!("已显示前 {} / {} 项匹配应用（输入关键词精简列表）", rows_data.len(), total_matched)
-                    }
-                    UiLocale::EnUs => {
-                        format!("Showing {} of {} matching apps (type to filter)", rows_data.len(), total_matched)
-                    }
-                }));
-                cap_lbl.add_css_class("nyx-caption");
-                cap_lbl.set_halign(gtk4::Align::Start);
-                list_w.append(&cap_lbl);
-            }
-
-            for (desktop_id, disp_label) in rows_data {
-                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            for app in matched_apps {
+                let desktop_id = app.desktop_id.clone();
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
                 row.add_css_class("nyx-subcard");
 
-                let lbl = gtk4::Label::new(Some(&disp_label));
+                let icon_w = app_icon_widget(
+                    app.icon.as_deref(),
+                    "application-x-executable-symbolic",
+                    24,
+                );
+                row.append(&icon_w);
+
+                let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+                text_col.set_hexpand(true);
+                let disp_title = app.localized_name(loc.as_code());
+                let lbl = gtk4::Label::new(Some(disp_title));
                 lbl.add_css_class("nyx-nav-title");
+                lbl.add_css_class("nyx-user-content");
                 lbl.set_halign(gtk4::Align::Start);
-                lbl.set_hexpand(true);
-                configure_ellipsize(&lbl, 40);
-                row.append(&lbl);
+                configure_ellipsize(&lbl, 36);
+
+                let id_lbl = gtk4::Label::new(Some(&desktop_id));
+                id_lbl.add_css_class("nyx-caption");
+                id_lbl.add_css_class("nyx-user-content");
+                id_lbl.set_halign(gtk4::Align::Start);
+                configure_ellipsize(&id_lbl, 40);
+
+                text_col.append(&lbl);
+                text_col.append(&id_lbl);
+                row.append(&text_col);
 
                 let cur_mode = prefs_ref
                     .borrow()
@@ -664,30 +699,77 @@ pub fn build_performance_gaming_domain(
     }
 
     // ========================================================================
-    // Card 4: Live Process & GPU Task Manager (`ProcessSampler` + Safe Terminate)
+    // Card 4: Live Process & GPU Task Manager (Full Scrollable List + Icons)
     // ========================================================================
     let (proc_card, proc_actions, proc_body) = build_section_card(
         tr(loc, "实时进程与显卡任务管理器", "Live Process & GPU Task Manager"),
         Some(tr(
             loc,
-            "查看占用 CPU、内存与 DRM 显卡设备的活跃进程，支持安全结束当前用户所属进程。",
-            "Inspect top CPU, memory, and DRM GPU client processes and safely terminate user tasks.",
+            "完整浏览并搜索当前用户与系统进程（含对应应用图标、CPU、内存与 DRM 显卡占用），支持安全结束用户进程。",
+            "Browse and filter all user or system processes with app icons, CPU, RAM, and DRM GPU usage, and safely terminate user tasks.",
         )),
     );
     coord.register_card("perf-processes", &scroller, &proc_card);
 
-    let sort_by_ram = Rc::new(Cell::new(false));
-    let btn_sort_cpu = make_pill_button(tr(loc, "按 CPU 排序", "Top CPU"), true);
-    let btn_sort_ram = make_pill_button(tr(loc, "按内存排序", "Top Memory"), false);
+    let proc_sort = Rc::new(Cell::new(ProcSortMode::Cpu));
+    let proc_scope = Rc::new(Cell::new(ProcScopeFilter::User));
+    let proc_show_all = Rc::new(Cell::new(false));
+    let all_procs_rc: Rc<RefCell<Vec<ProcessEntry>>> = Rc::new(RefCell::new(initial.top_cpu_procs.clone()));
+
+    let btn_sort_cpu = make_pill_button(tr(loc, "按 CPU", "CPU"), true);
+    let btn_sort_ram = make_pill_button(tr(loc, "按内存", "Memory"), false);
+    let btn_sort_name = make_pill_button(tr(loc, "按名称", "Name"), false);
     let btn_proc_refresh = gtk4::Button::with_label(tr(loc, "刷新进程", "Refresh"));
     btn_proc_refresh.add_css_class("nyx-pill-btn");
     set_pointer(&btn_proc_refresh);
 
     proc_actions.append(&btn_sort_cpu);
     proc_actions.append(&btn_sort_ram);
+    proc_actions.append(&btn_sort_name);
     proc_actions.append(&btn_proc_refresh);
 
+    // Search + Scope filter bar
+    let proc_toolbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let proc_search = gtk4::SearchEntry::builder()
+        .placeholder_text(tr(
+            loc,
+            "按应用名、进程名、命令行或 PID 搜索进程…",
+            "Search processes by app name, binary, cmdline, or PID...",
+        ))
+        .hexpand(true)
+        .build();
+    let btn_scope_user = make_pill_button(tr(loc, "用户进程", "User"), true);
+    let btn_scope_all = make_pill_button(tr(loc, "全部进程", "All"), false);
+    let btn_scope_gpu = make_pill_button(tr(loc, "仅显卡", "GPU Only"), false);
+    proc_toolbar.append(&proc_search);
+    proc_toolbar.append(&btn_scope_user);
+    proc_toolbar.append(&btn_scope_all);
+    proc_toolbar.append(&btn_scope_gpu);
+    proc_body.append(&proc_toolbar);
+
+    let proc_count_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let proc_count_lbl = gtk4::Label::new(None);
+    proc_count_lbl.add_css_class("nyx-caption");
+    proc_count_lbl.add_css_class("nyx-tabular");
+    proc_count_lbl.set_halign(gtk4::Align::Start);
+    proc_count_lbl.set_hexpand(true);
+    let btn_proc_expand = make_pill_button(tr(loc, "展开全部", "Show All"), false);
+    btn_proc_expand.set_visible(false);
+    proc_count_bar.append(&proc_count_lbl);
+    proc_count_bar.append(&btn_proc_expand);
+    proc_body.append(&proc_count_bar);
+
     let proc_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
+    let proc_scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .min_content_height(340)
+        .max_content_height(500)
+        .propagate_natural_height(true)
+        .hexpand(true)
+        .child(&proc_list_box)
+        .build();
+
     let proc_status_lbl = gtk4::Label::new(Some(tr(
         loc,
         "仅允许向当前登录用户所属进程发送安全退出信号。",
@@ -696,37 +778,63 @@ pub fn build_performance_gaming_domain(
     proc_status_lbl.add_css_class("nyx-caption");
     proc_status_lbl.set_halign(gtk4::Align::Start);
 
-    proc_body.append(&proc_list_box);
+    proc_body.append(&proc_scroller);
     proc_body.append(&proc_status_lbl);
     page.append(&proc_card);
 
     let refresh_procs_slot: ProcRefreshSlot = Rc::new(RefCell::new(None));
-    populate_process_rows(
-        &proc_list_box,
-        &initial.top_cpu_procs,
-        runtime,
-        &proc_status_lbl,
-        coord,
-        &refresh_procs_slot,
-        loc,
-    );
 
-    let refresh_procs: Rc<dyn Fn()> = {
+    let render_procs: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let coord_c = coord.clone();
-        let sort_ram = Rc::clone(&sort_by_ram);
+        let procs_ref = Rc::clone(&all_procs_rc);
+        let idx_ref = Rc::clone(&app_index_rc);
+        let sort_c = Rc::clone(&proc_sort);
+        let scope_c = Rc::clone(&proc_scope);
+        let show_all_c = Rc::clone(&proc_show_all);
+        let search_w = proc_search.clone();
         let list_w = proc_list_box;
+        let count_w = proc_count_lbl;
+        let expand_w = btn_proc_expand.clone();
         let st_lbl = proc_status_lbl;
         let slot_r = Rc::clone(&refresh_procs_slot);
 
         Rc::new(move || {
+            let procs_guard = procs_ref.borrow();
+            let q = search_w.text().trim().to_lowercase();
+            let opts = ProcessViewOptions {
+                scope: scope_c.get(),
+                sort: sort_c.get(),
+                query: &q,
+                show_all: show_all_c.get(),
+            };
+            populate_process_rows(
+                &list_w,
+                &count_w,
+                &expand_w,
+                &procs_guard,
+                &idx_ref,
+                &opts,
+                &rt,
+                &st_lbl,
+                &coord_c,
+                &slot_r,
+                loc,
+            );
+        })
+    };
+
+    render_procs();
+
+    let refresh_procs: Rc<dyn Fn()> = {
+        let rt = runtime.clone();
+        let procs_ref = Rc::clone(&all_procs_rc);
+        let render_fn = Rc::clone(&render_procs);
+
+        Rc::new(move || {
             let sampler = Arc::clone(&rt.process_sampler);
-            let use_ram = sort_ram.get();
-            let list_done = list_w.clone();
-            let st_done = st_lbl.clone();
-            let rt_done = rt.clone();
-            let coord_done = coord_c.clone();
-            let slot_done = Rc::clone(&slot_r);
+            let procs_done = Rc::clone(&procs_ref);
+            let render_done = Rc::clone(&render_fn);
             rt.spawn_on_main(
                 async move {
                     tokio::task::spawn_blocking(move || {
@@ -734,10 +842,8 @@ pub fn build_performance_gaming_domain(
                             .lock()
                             .ok()
                             .map(|mut s| {
-                                let (by_cpu, by_rss) = s
-                                    .get_or_insert_with(selandia_sys::ProcessSampler::new)
-                                    .sample_top_processes(10);
-                                if use_ram { by_rss } else { by_cpu }
+                                s.get_or_insert_with(selandia_sys::ProcessSampler::new)
+                                    .sample_all_processes()
                             })
                             .unwrap_or_default()
                     })
@@ -745,15 +851,8 @@ pub fn build_performance_gaming_domain(
                     .unwrap_or_default()
                 },
                 move |procs| {
-                    populate_process_rows(
-                        &list_done,
-                        &procs,
-                        &rt_done,
-                        &st_done,
-                        &coord_done,
-                        &slot_done,
-                        loc,
-                    );
+                    *procs_done.borrow_mut() = procs;
+                    render_done();
                 },
             );
         })
@@ -761,27 +860,105 @@ pub fn build_performance_gaming_domain(
     *refresh_procs_slot.borrow_mut() = Some(Rc::clone(&refresh_procs));
 
     {
-        let sort_ram = Rc::clone(&sort_by_ram);
+        let render_fn = Rc::clone(&render_procs);
+        proc_search.connect_search_changed(move |_| render_fn());
+    }
+    {
+        let sort_c = Rc::clone(&proc_sort);
         let b_cpu = btn_sort_cpu.clone();
         let b_ram = btn_sort_ram.clone();
-        let ref_fn = Rc::clone(&refresh_procs);
+        let b_name = btn_sort_name.clone();
+        let render_fn = Rc::clone(&render_procs);
         btn_sort_cpu.connect_clicked(move |_| {
-            sort_ram.set(false);
+            sort_c.set(ProcSortMode::Cpu);
             set_pill_active(&b_cpu, true);
             set_pill_active(&b_ram, false);
-            ref_fn();
+            set_pill_active(&b_name, false);
+            render_fn();
         });
     }
     {
-        let sort_ram = Rc::clone(&sort_by_ram);
-        let b_cpu = btn_sort_cpu;
+        let sort_c = Rc::clone(&proc_sort);
+        let b_cpu = btn_sort_cpu.clone();
         let b_ram = btn_sort_ram.clone();
-        let ref_fn = Rc::clone(&refresh_procs);
+        let b_name = btn_sort_name.clone();
+        let render_fn = Rc::clone(&render_procs);
         btn_sort_ram.connect_clicked(move |_| {
-            sort_ram.set(true);
+            sort_c.set(ProcSortMode::Ram);
             set_pill_active(&b_cpu, false);
             set_pill_active(&b_ram, true);
-            ref_fn();
+            set_pill_active(&b_name, false);
+            render_fn();
+        });
+    }
+    {
+        let sort_c = Rc::clone(&proc_sort);
+        let b_cpu = btn_sort_cpu;
+        let b_ram = btn_sort_ram;
+        let b_name = btn_sort_name.clone();
+        let render_fn = Rc::clone(&render_procs);
+        btn_sort_name.connect_clicked(move |_| {
+            sort_c.set(ProcSortMode::Name);
+            set_pill_active(&b_cpu, false);
+            set_pill_active(&b_ram, false);
+            set_pill_active(&b_name, true);
+            render_fn();
+        });
+    }
+    {
+        let scope_c = Rc::clone(&proc_scope);
+        let show_all_c = Rc::clone(&proc_show_all);
+        let b_u = btn_scope_user.clone();
+        let b_a = btn_scope_all.clone();
+        let b_g = btn_scope_gpu.clone();
+        let render_fn = Rc::clone(&render_procs);
+        btn_scope_user.connect_clicked(move |_| {
+            scope_c.set(ProcScopeFilter::User);
+            show_all_c.set(false);
+            set_pill_active(&b_u, true);
+            set_pill_active(&b_a, false);
+            set_pill_active(&b_g, false);
+            render_fn();
+        });
+    }
+    {
+        let scope_c = Rc::clone(&proc_scope);
+        let show_all_c = Rc::clone(&proc_show_all);
+        let b_u = btn_scope_user.clone();
+        let b_a = btn_scope_all.clone();
+        let b_g = btn_scope_gpu.clone();
+        let render_fn = Rc::clone(&render_procs);
+        btn_scope_all.connect_clicked(move |_| {
+            scope_c.set(ProcScopeFilter::All);
+            show_all_c.set(false);
+            set_pill_active(&b_u, false);
+            set_pill_active(&b_a, true);
+            set_pill_active(&b_g, false);
+            render_fn();
+        });
+    }
+    {
+        let scope_c = Rc::clone(&proc_scope);
+        let show_all_c = Rc::clone(&proc_show_all);
+        let b_u = btn_scope_user;
+        let b_a = btn_scope_all;
+        let b_g = btn_scope_gpu.clone();
+        let render_fn = Rc::clone(&render_procs);
+        btn_scope_gpu.connect_clicked(move |_| {
+            scope_c.set(ProcScopeFilter::GpuOnly);
+            show_all_c.set(false);
+            set_pill_active(&b_u, false);
+            set_pill_active(&b_a, false);
+            set_pill_active(&b_g, true);
+            render_fn();
+        });
+    }
+    {
+        let show_all_c = Rc::clone(&proc_show_all);
+        let render_fn = Rc::clone(&render_procs);
+        btn_proc_expand.connect_clicked(move |_| {
+            show_all_c.set(true);
+            render_fn();
         });
     }
     {
@@ -1133,9 +1310,37 @@ fn build_timer_pill_row(
 
 type ProcRefreshSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcSortMode {
+    Cpu,
+    Ram,
+    Name,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcScopeFilter {
+    User,
+    All,
+    GpuOnly,
+}
+
+struct ProcessViewOptions<'a> {
+    scope: ProcScopeFilter,
+    sort: ProcSortMode,
+    query: &'a str,
+    show_all: bool,
+}
+
+const DEFAULT_PROCESS_DISPLAY_CAP: usize = 160;
+
+#[allow(clippy::too_many_arguments)]
 fn populate_process_rows(
     container: &gtk4::Box,
+    count_lbl: &gtk4::Label,
+    expand_btn: &gtk4::Button,
     procs: &[ProcessEntry],
+    app_index: &DesktopAppIndex,
+    opts: &ProcessViewOptions<'_>,
     rt: &StudioRuntime,
     status_lbl: &gtk4::Label,
     coord: &DomainCoordinator,
@@ -1144,6 +1349,8 @@ fn populate_process_rows(
 ) {
     clear_box_children(container);
     if procs.is_empty() {
+        count_lbl.set_text(tr(loc_or(locale), "当前暂无进程数据", "No process data"));
+        expand_btn.set_visible(false);
         let empty = gtk4::Label::new(Some(tr(
             locale,
             "点击刷新进程加载实时系统任务列表。",
@@ -1155,18 +1362,141 @@ fn populate_process_rows(
         return;
     }
 
+    let mut filtered: Vec<(&ProcessEntry, Option<String>, Option<String>)> = procs
+        .iter()
+        .filter(|p| match opts.scope {
+            ProcScopeFilter::User => p.owned_by_current_user,
+            ProcScopeFilter::All => true,
+            ProcScopeFilter::GpuOnly => p.uses_drm_gpu,
+        })
+        .filter_map(|p| {
+            let (icon_spec, friendly) = app_index.resolve_for_process(p, locale);
+            if !opts.query.is_empty() {
+                let pid_str = p.pid.to_string();
+                let matches_q = p.name.to_lowercase().contains(opts.query)
+                    || p.cmdline.to_lowercase().contains(opts.query)
+                    || pid_str.contains(opts.query)
+                    || friendly
+                        .as_deref()
+                        .is_some_and(|f| f.to_lowercase().contains(opts.query));
+                if !matches_q {
+                    return None;
+                }
+            }
+            Some((p, icon_spec, friendly))
+        })
+        .collect();
+
+    match opts.sort {
+        ProcSortMode::Cpu => {
+            filtered.sort_unstable_by(|a, b| {
+                b.0.cpu_percent
+                    .partial_cmp(&a.0.cpu_percent)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.0.rss_kib.cmp(&a.0.rss_kib))
+                    .then_with(|| a.0.pid.cmp(&b.0.pid))
+            });
+        }
+        ProcSortMode::Ram => {
+            filtered.sort_unstable_by(|a, b| {
+                b.0.rss_kib
+                    .cmp(&a.0.rss_kib)
+                    .then_with(|| a.0.pid.cmp(&b.0.pid))
+            });
+        }
+        ProcSortMode::Name => {
+            filtered.sort_unstable_by(|a, b| {
+                let an = a.2.as_deref().unwrap_or(&a.0.name).to_ascii_lowercase();
+                let bn = b.2.as_deref().unwrap_or(&b.0.name).to_ascii_lowercase();
+                an.cmp(&bn).then_with(|| a.0.pid.cmp(&b.0.pid))
+            });
+        }
+    }
+
+    let total_matched = filtered.len();
+    let total_all = procs.len();
+    let limit = if opts.show_all || !opts.query.is_empty() {
+        total_matched
+    } else {
+        total_matched.min(DEFAULT_PROCESS_DISPLAY_CAP)
+    };
+    expand_btn.set_visible(total_matched > limit);
+
+    count_lbl.set_text(&match locale {
+        UiLocale::ZhCn => {
+            if limit < total_matched {
+                format!("显示前 {limit} / {total_matched} 个匹配进程（系统总计 {total_all} 个）")
+            } else {
+                format!("共显示 {total_matched} 个进程（系统总计 {total_all} 个）")
+            }
+        }
+        UiLocale::EnUs => {
+            if limit < total_matched {
+                format!("Showing {limit} of {total_matched} matching processes ({total_all} total)")
+            } else {
+                format!("Showing {total_matched} processes ({total_all} total)")
+            }
+        }
+    });
+
+    if filtered.is_empty() {
+        let empty = gtk4::Label::new(Some(tr(
+            locale,
+            "未找到符合筛选条件的进程。",
+            "No processes match the current filter.",
+        )));
+        empty.add_css_class("nyx-caption");
+        empty.set_halign(gtk4::Align::Start);
+        container.append(&empty);
+        return;
+    }
+
     let self_pid = std::process::id() as i32;
-    for proc in procs.iter().take(8) {
-        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    for (proc, icon_spec, friendly) in filtered.into_iter().take(limit) {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         row.add_css_class("nyx-subcard");
 
-        let disp_name = localize_process_label(&proc.name, &proc.cmdline, proc.pid, locale);
-        let name_lbl = gtk4::Label::new(Some(&disp_name));
+        let icon_w = app_icon_widget(
+            icon_spec.as_deref(),
+            "application-x-executable-symbolic",
+            24,
+        );
+        row.append(&icon_w);
+
+        let title_text = match friendly {
+            Some(ref app_title)
+                if !app_title.eq_ignore_ascii_case(proc.name.trim()) =>
+            {
+                format!("{app_title} ({})", proc.name.trim())
+            }
+            Some(app_title) => app_title,
+            None => localize_process_label(&proc.name, &proc.cmdline, proc.pid, locale),
+        };
+
+        let info_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+        info_col.add_css_class("nyx-user-content");
+        info_col.set_hexpand(true);
+
+        let name_lbl = gtk4::Label::new(Some(&title_text));
         name_lbl.add_css_class("nyx-nav-title");
+        name_lbl.add_css_class("nyx-user-content");
         name_lbl.set_halign(gtk4::Align::Start);
-        name_lbl.set_hexpand(true);
         configure_ellipsize(&name_lbl, 34);
-        row.append(&name_lbl);
+        info_col.append(&name_lbl);
+
+        let cmd_clean = proc.cmdline.trim();
+        if !cmd_clean.is_empty() && cmd_clean != title_text {
+            let cmd_lbl = gtk4::Label::new(Some(cmd_clean));
+            cmd_lbl.add_css_class("nyx-caption");
+            cmd_lbl.add_css_class("nyx-user-content");
+            cmd_lbl.set_halign(gtk4::Align::Start);
+            configure_ellipsize(&cmd_lbl, 46);
+            info_col.append(&cmd_lbl);
+        }
+        if !cmd_clean.is_empty() {
+            info_col.set_tooltip_text(Some(cmd_clean));
+        }
+        row.append(&info_col);
 
         if proc.uses_drm_gpu {
             let gpu_pill = gtk4::Label::new(Some("DRM GPU"));
@@ -1273,6 +1603,11 @@ fn populate_process_rows(
 
         container.append(&row);
     }
+}
+
+#[inline]
+fn loc_or(locale: UiLocale) -> UiLocale {
+    locale
 }
 
 fn push_sample(buf: &mut VecDeque<f32>, val: f32) {

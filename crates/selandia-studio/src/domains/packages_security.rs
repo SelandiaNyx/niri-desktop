@@ -1,25 +1,56 @@
 //! Domain 8 — Packages, Containers & System Security (`StudioTab::PackagesSecurity`):
 //! - Read-only Arch Linux `pacman` inventory (`probe_arch_packages`, zero `pacman -Sy`!)
+//! - Full searchable Installed Applications & Arch Packages Browser with real app/package icons,
+//!   direct desktop app launching, and safe interactive `pacman -Rn` terminal uninstallation
 //! - One-click Optional Desktop Tool Terminal Installer (`detect_optional_tools` -> `build_terminal_install_command`)
 //! - Containers & Virtualization status (`Docker`, `Podman`, `Waydroid`, `Libvirt` / `KVM`)
 //! - Security & Privacy (`UFW` / `firewalld` Firewall, `Polkit`, Keyring, Screencast Privacy Shield)
 
+use std::cell::{Cell, RefCell};
 use std::process::Stdio;
+use std::rc::Rc;
 
 use gtk4::prelude::*;
 use selandia_design::tr;
 use selandia_ipc::UiLocale;
 use selandia_sys::{
-    ArchPackageReport, ContainerVirtReport, RemoteSecurityReport, build_terminal_install_command,
-    probe_arch_packages, probe_containers_and_virt, probe_remote_and_security,
+    ArchPackageReport, ContainerVirtReport, DesktopAppEntry, GpuLaunchMode, InstalledPackageInfo,
+    RemoteSecurityReport, build_terminal_install_command, build_terminal_uninstall_command,
+    launch_desktop_app, probe_arch_packages, probe_containers_and_virt, probe_remote_and_security,
+    scan_desktop_apps,
 };
 
 use crate::domains::{
-    DomainCoordinator, build_domain_hero, build_section_card, clear_box_children,
-    create_domain_scroller, make_pill_button, safe_icon, set_pointer,
+    DesktopAppIndex, DomainCoordinator, app_icon_widget, build_domain_hero, build_section_card,
+    clear_box_children, confirm_destructive, configure_ellipsize, create_domain_scroller,
+    make_pill_button, safe_icon, set_pill_active, set_pointer,
 };
 use crate::i18n_helpers::format_bytes_compact;
 use crate::runtime::{StudioInitialData, StudioRuntime};
+
+const PKG_BROWSER_DEFAULT_LIMIT: usize = 160;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PkgBrowserTab {
+    DesktopApps,
+    Explicit,
+    Foreign,
+    Orphans,
+    AllPackages,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PkgSortMode {
+    Name,
+    Size,
+}
+
+struct BrowserRenderState<'a> {
+    tab: PkgBrowserTab,
+    sort: PkgSortMode,
+    query: &'a str,
+    show_all: bool,
+}
 
 pub fn build_packages_security_domain(
     runtime: &StudioRuntime,
@@ -28,6 +59,14 @@ pub fn build_packages_security_domain(
 ) -> gtk4::ScrolledWindow {
     let (scroller, page) = create_domain_scroller();
     let loc = runtime.theme_state.borrow().locale;
+
+    let desktop_apps_rc: Rc<RefCell<Vec<DesktopAppEntry>>> =
+        Rc::new(RefCell::new(initial.desktop_apps.clone()));
+    let app_index_rc: Rc<RefCell<DesktopAppIndex>> =
+        Rc::new(RefCell::new(DesktopAppIndex::from_apps(&initial.desktop_apps)));
+    let installed_pkgs_rc: Rc<RefCell<Vec<InstalledPackageInfo>>> = Rc::new(RefCell::new(
+        initial.arch_packages.installed_packages.clone(),
+    ));
 
     let pkg_cnt = initial.arch_packages.installed_count;
     let hero_badge_txt = match loc {
@@ -40,8 +79,8 @@ pub fn build_packages_security_domain(
         tr(loc, "软件与安全", "Packages & Security"),
         tr(
             loc,
-            "查看 Arch 软件包库存与可选桌面工具，检测容器与虚拟化引擎，并管理防火墙、Polkit 与录屏隐私保护。",
-            "Inspect Arch package inventory, install optional desktop tools in terminal, check container engines, and verify security guards.",
+            "完整浏览带图标的桌面应用与 Arch 软件包，查看库存与可选增强组件，检测容器虚拟化并核验安全防护。",
+            "Browse all desktop apps and Arch packages with icons, inspect package inventory and optional tools, check containers, and verify security.",
         ),
         &hero_badge_txt,
     );
@@ -85,32 +124,250 @@ pub fn build_packages_security_domain(
     let tools_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     let pkg_cmd_lbl = gtk4::Label::new(Some(tr(
         loc,
-        "所有安装操作均在用户终端窗口中透明执行，严格遵循完整系统同步规范。",
-        "All package installations open interactively in your terminal emulator.",
+        "所有安装与卸载操作均在用户终端窗口中透明执行，严格遵循完整系统同步与安全卸载规范。",
+        "All package installs and removals open interactively in your terminal emulator.",
     )));
     pkg_cmd_lbl.add_css_class("nyx-caption");
     pkg_cmd_lbl.set_halign(gtk4::Align::Start);
 
-    populate_optional_tools(
-        &tools_box,
-        &initial.arch_packages,
-        runtime,
-        &pkg_cmd_lbl,
-        coord,
-        loc,
-    );
+    {
+        let idx = app_index_rc.borrow();
+        populate_optional_tools(
+            &tools_box,
+            &initial.arch_packages,
+            &idx,
+            runtime,
+            &pkg_cmd_lbl,
+            coord,
+            loc,
+        );
+    }
 
     pkg_body.append(&tools_box);
     pkg_body.append(&pkg_cmd_lbl);
+
+    // ========================================================================
+    // Card 2: Full Installed Applications & Arch Packages Browser (with Icons)
+    // ========================================================================
+    let (browser_card, browser_actions, browser_body) = build_section_card(
+        tr(loc, "已安装软件与软件包浏览", "Installed Applications & Packages"),
+        Some(tr(
+            loc,
+            "完整展示全部桌面应用与 Arch 软件包并匹配对应图标，支持实时搜索、按类别筛选、一键启动应用或在终端安全卸载。",
+            "Browse all desktop apps and Arch packages with icons, live search, category filters, direct launch, and safe terminal uninstall.",
+        )),
+    );
+    coord.register_card("pkg-browser", &scroller, &browser_card);
+
+    let browser_count_badge = gtk4::Label::new(None);
+    browser_count_badge.add_css_class("nyx-badge");
+    browser_count_badge.add_css_class("nyx-badge-accent");
+    browser_count_badge.add_css_class("nyx-tabular");
+
+    let browser_refresh_btn = make_pill_button(tr(loc, "刷新列表", "Refresh"), false);
+    browser_refresh_btn.set_tooltip_text(Some(tr(
+        loc,
+        "重新扫描桌面应用与 pacman 本地软件包数据库",
+        "Rescan desktop applications and local pacman package database",
+    )));
+
+    browser_actions.append(&browser_count_badge);
+    browser_actions.append(&browser_refresh_btn);
+
+    let browser_tab = Rc::new(Cell::new(PkgBrowserTab::DesktopApps));
+    let browser_sort = Rc::new(Cell::new(PkgSortMode::Name));
+    let browser_show_all = Rc::new(Cell::new(false));
+
+    let browser_search = gtk4::SearchEntry::builder()
+        .placeholder_text(tr(
+            loc,
+            "搜索应用名称、桌面标识、软件包名或功能说明…",
+            "Search apps, desktop IDs, package names, or descriptions...",
+        ))
+        .hexpand(true)
+        .build();
+    browser_body.append(&browser_search);
+
+    let tab_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let btn_tab_apps = make_pill_button(tr(loc, "桌面应用", "Desktop Apps"), true);
+    let btn_tab_explicit = make_pill_button(tr(loc, "显式安装", "Explicit"), false);
+    let btn_tab_foreign = make_pill_button(tr(loc, "AUR / 外部", "AUR / Foreign"), false);
+    let btn_tab_orphans = make_pill_button(tr(loc, "孤立依赖", "Orphans"), false);
+    let btn_tab_all = make_pill_button(tr(loc, "全部软件包", "All Packages"), false);
+    tab_bar.append(&btn_tab_apps);
+    tab_bar.append(&btn_tab_explicit);
+    tab_bar.append(&btn_tab_foreign);
+    tab_bar.append(&btn_tab_orphans);
+    tab_bar.append(&btn_tab_all);
+    browser_body.append(&tab_bar);
+
+    let browser_meta_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let browser_summary_lbl = gtk4::Label::new(None);
+    browser_summary_lbl.add_css_class("nyx-caption");
+    browser_summary_lbl.add_css_class("nyx-tabular");
+    browser_summary_lbl.set_halign(gtk4::Align::Start);
+    browser_summary_lbl.set_hexpand(true);
+
+    let btn_sort_name = make_pill_button(tr(loc, "按名称", "By Name"), true);
+    let btn_sort_size = make_pill_button(tr(loc, "按体积", "By Size"), false);
+    btn_sort_name.set_visible(false);
+    btn_sort_size.set_visible(false);
+
+    let btn_browser_expand = make_pill_button(tr(loc, "展开全部", "Show All"), false);
+    btn_browser_expand.set_visible(false);
+
+    browser_meta_bar.append(&browser_summary_lbl);
+    browser_meta_bar.append(&btn_sort_name);
+    browser_meta_bar.append(&btn_sort_size);
+    browser_meta_bar.append(&btn_browser_expand);
+    browser_body.append(&browser_meta_bar);
+
+    let browser_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
+    let browser_scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .min_content_height(360)
+        .max_content_height(520)
+        .propagate_natural_height(true)
+        .hexpand(true)
+        .child(&browser_list_box)
+        .build();
+    browser_body.append(&browser_scroller);
+    // Present the daily Software & Packages Browser right below the Hero banner,
+    // followed by the Arch Package Summary & Optional Tools card.
+    page.append(&browser_card);
     page.append(&pkg_card);
 
+    let render_browser: Rc<dyn Fn()> = {
+        let rt = runtime.clone();
+        let coord_c = coord.clone();
+        let apps_ref = Rc::clone(&desktop_apps_rc);
+        let idx_ref = Rc::clone(&app_index_rc);
+        let pkgs_ref = Rc::clone(&installed_pkgs_rc);
+        let tab_c = Rc::clone(&browser_tab);
+        let sort_c = Rc::clone(&browser_sort);
+        let show_all_c = Rc::clone(&browser_show_all);
+        let search_w = browser_search.clone();
+        let list_w = browser_list_box;
+        let badge_w = browser_count_badge;
+        let sum_w = browser_summary_lbl;
+        let expand_w = btn_browser_expand.clone();
+        let sort_n_w = btn_sort_name.clone();
+        let sort_s_w = btn_sort_size.clone();
+        let cmd_lbl_c = pkg_cmd_lbl.clone();
+
+        Rc::new(move || {
+            let active_tab = tab_c.get();
+            let is_pkg_tab = active_tab != PkgBrowserTab::DesktopApps;
+            sort_n_w.set_visible(is_pkg_tab);
+            sort_s_w.set_visible(is_pkg_tab);
+
+            let q = search_w.text().trim().to_lowercase();
+            let state = BrowserRenderState {
+                tab: active_tab,
+                sort: sort_c.get(),
+                query: &q,
+                show_all: show_all_c.get(),
+            };
+            let apps = apps_ref.borrow();
+            let idx = idx_ref.borrow();
+            let pkgs = pkgs_ref.borrow();
+            populate_software_browser(
+                &list_w,
+                &badge_w,
+                &sum_w,
+                &expand_w,
+                &apps,
+                &pkgs,
+                &idx,
+                &state,
+                &rt,
+                &cmd_lbl_c,
+                &coord_c,
+                loc,
+            );
+        })
+    };
+
+    render_browser();
+
+    {
+        let render_fn = Rc::clone(&render_browser);
+        let show_all_c = Rc::clone(&browser_show_all);
+        browser_search.connect_search_changed(move |_| {
+            show_all_c.set(false);
+            render_fn();
+        });
+    }
+
+    let tab_buttons = [
+        (PkgBrowserTab::DesktopApps, btn_tab_apps),
+        (PkgBrowserTab::Explicit, btn_tab_explicit),
+        (PkgBrowserTab::Foreign, btn_tab_foreign),
+        (PkgBrowserTab::Orphans, btn_tab_orphans),
+        (PkgBrowserTab::AllPackages, btn_tab_all),
+    ];
+    let tab_buttons_rc = Rc::new(tab_buttons);
+    for (target_tab, btn) in tab_buttons_rc.iter() {
+        let t_tab = *target_tab;
+        let tab_c = Rc::clone(&browser_tab);
+        let show_all_c = Rc::clone(&browser_show_all);
+        let all_btns = Rc::clone(&tab_buttons_rc);
+        let render_fn = Rc::clone(&render_browser);
+        btn.connect_clicked(move |_| {
+            tab_c.set(t_tab);
+            show_all_c.set(false);
+            for (tb, b) in all_btns.iter() {
+                set_pill_active(b, *tb == t_tab);
+            }
+            render_fn();
+        });
+    }
+
+    {
+        let sort_c = Rc::clone(&browser_sort);
+        let b_name = btn_sort_name.clone();
+        let b_size = btn_sort_size.clone();
+        let render_fn = Rc::clone(&render_browser);
+        btn_sort_name.connect_clicked(move |_| {
+            sort_c.set(PkgSortMode::Name);
+            set_pill_active(&b_name, true);
+            set_pill_active(&b_size, false);
+            render_fn();
+        });
+    }
+    {
+        let sort_c = Rc::clone(&browser_sort);
+        let b_name = btn_sort_name;
+        let b_size = btn_sort_size.clone();
+        let render_fn = Rc::clone(&render_browser);
+        btn_sort_size.connect_clicked(move |_| {
+            sort_c.set(PkgSortMode::Size);
+            set_pill_active(&b_name, false);
+            set_pill_active(&b_size, true);
+            render_fn();
+        });
+    }
+    {
+        let show_all_c = Rc::clone(&browser_show_all);
+        let render_fn = Rc::clone(&render_browser);
+        btn_browser_expand.connect_clicked(move |_| {
+            show_all_c.set(true);
+            render_fn();
+        });
+    }
+
+    // Wire Card 1 Check Updates button (also syncs Card 2 installed packages!)
     {
         let rt = runtime.clone();
-        let sum_grid = pkg_summary_grid;
-        let exp_upd = upd_expander;
-        let t_box = tools_box;
-        let cmd_lbl = pkg_cmd_lbl;
-        let h_badge = hero_badge;
+        let sum_grid = pkg_summary_grid.clone();
+        let exp_upd = upd_expander.clone();
+        let t_box = tools_box.clone();
+        let cmd_lbl = pkg_cmd_lbl.clone();
+        let h_badge = hero_badge.clone();
+        let idx_ref = Rc::clone(&app_index_rc);
+        let pkgs_ref = Rc::clone(&installed_pkgs_rc);
+        let render_fn = Rc::clone(&render_browser);
         let coord_c = coord.clone();
 
         check_upd_btn.connect_clicked(move |btn| {
@@ -122,6 +379,9 @@ pub fn build_packages_security_domain(
             let t_done = t_box.clone();
             let cmd_done = cmd_lbl.clone();
             let h_done = h_badge.clone();
+            let idx_done = Rc::clone(&idx_ref);
+            let pkgs_done = Rc::clone(&pkgs_ref);
+            let render_done = Rc::clone(&render_fn);
             let rt_done = rt.clone();
             let coord_done = coord_c.clone();
             coord_c.spawn_scoped(&rt, probe_arch_packages(true), move |rep| {
@@ -132,7 +392,13 @@ pub fn build_packages_security_domain(
                 });
                 populate_pkg_summary_grid(&grid_done, &rep, loc);
                 populate_pending_updates_expander(&exp_done, &rep.pending_repo_updates, loc);
-                populate_optional_tools(&t_done, &rep, &rt_done, &cmd_done, &coord_done, loc);
+                {
+                    let idx = idx_done.borrow();
+                    populate_optional_tools(&t_done, &rep, &idx, &rt_done, &cmd_done, &coord_done, loc);
+                }
+                *pkgs_done.borrow_mut() = rep.installed_packages;
+                render_done();
+
                 let msg = match loc {
                     UiLocale::ZhCn => format!(
                         "查询完成：当前共有 {} 个待更新软件包。",
@@ -149,8 +415,71 @@ pub fn build_packages_security_domain(
         });
     }
 
+    // Wire Card 2 Refresh button (rescans both `.desktop` apps and local pacman database!)
+    {
+        let rt = runtime.clone();
+        let sum_grid = pkg_summary_grid;
+        let t_box = tools_box;
+        let cmd_lbl = pkg_cmd_lbl;
+        let h_badge = hero_badge;
+        let apps_ref = Rc::clone(&desktop_apps_rc);
+        let idx_ref = Rc::clone(&app_index_rc);
+        let pkgs_ref = Rc::clone(&installed_pkgs_rc);
+        let render_fn = Rc::clone(&render_browser);
+        let coord_c = coord.clone();
+
+        browser_refresh_btn.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
+            let btn_done = btn.clone();
+            let grid_done = sum_grid.clone();
+            let t_done = t_box.clone();
+            let cmd_done = cmd_lbl.clone();
+            let h_done = h_badge.clone();
+            let apps_done = Rc::clone(&apps_ref);
+            let idx_done = Rc::clone(&idx_ref);
+            let pkgs_done = Rc::clone(&pkgs_ref);
+            let render_done = Rc::clone(&render_fn);
+            let rt_done = rt.clone();
+            let coord_done = coord_c.clone();
+
+            coord_c.spawn_scoped(
+                &rt,
+                async move {
+                    let (apps_res, pkg_rep) = tokio::join!(
+                        tokio::task::spawn_blocking(scan_desktop_apps),
+                        probe_arch_packages(false),
+                    );
+                    (apps_res.unwrap_or_default(), pkg_rep)
+                },
+                move |(apps, rep)| {
+                    btn_done.set_sensitive(true);
+                    let new_idx = DesktopAppIndex::from_apps(&apps);
+                    *apps_done.borrow_mut() = apps;
+                    *idx_done.borrow_mut() = new_idx;
+                    *pkgs_done.borrow_mut() = rep.installed_packages.clone();
+
+                    h_done.set_text(&match loc {
+                        UiLocale::ZhCn => format!("pacman 已安装 {} 项", rep.installed_count),
+                        UiLocale::EnUs => format!("{} Packages Installed", rep.installed_count),
+                    });
+                    populate_pkg_summary_grid(&grid_done, &rep, loc);
+                    {
+                        let idx = idx_done.borrow();
+                        populate_optional_tools(&t_done, &rep, &idx, &rt_done, &cmd_done, &coord_done, loc);
+                    }
+                    render_done();
+                    coord_done.toast(tr(
+                        loc,
+                        "已刷新桌面应用与软件包列表。",
+                        "Refreshed desktop applications and package inventory.",
+                    ));
+                },
+            );
+        });
+    }
+
     // ========================================================================
-    // Card 2: Containers & Virtualization (`Docker / Podman / Waydroid / Libvirt`)
+    // Card 3: Containers & Virtualization (`Docker / Podman / Waydroid / Libvirt`)
     // ========================================================================
     let (virt_card, virt_actions, virt_body) = build_section_card(
         tr(loc, "容器与虚拟化引擎", "Containers & Virtualization"),
@@ -176,19 +505,25 @@ pub fn build_packages_security_domain(
         .column_homogeneous(true)
         .hexpand(true)
         .build();
-    populate_virt_grid(&virt_grid, &initial.containers_virt, loc);
+    {
+        let idx = app_index_rc.borrow();
+        populate_virt_grid(&virt_grid, &initial.containers_virt, &idx, loc);
+    }
     {
         let rt = runtime.clone();
         let vg = virt_grid.clone();
+        let idx_ref = Rc::clone(&app_index_rc);
         let coord_c = coord.clone();
         virt_refresh_btn.connect_clicked(move |btn| {
             btn.set_sensitive(false);
             let btn_done = btn.clone();
             let vg_done = vg.clone();
+            let idx_done = Rc::clone(&idx_ref);
             let coord_done = coord_c.clone();
             coord_c.spawn_scoped(&rt, probe_containers_and_virt(), move |cv| {
                 btn_done.set_sensitive(true);
-                populate_virt_grid(&vg_done, &cv, loc);
+                let idx = idx_done.borrow();
+                populate_virt_grid(&vg_done, &cv, &idx, loc);
                 coord_done.toast(tr(
                     loc,
                     "已刷新容器与虚拟化引擎状态。",
@@ -202,7 +537,7 @@ pub fn build_packages_security_domain(
     page.append(&virt_card);
 
     // ========================================================================
-    // Card 3: Security & Privacy (Firewall, Polkit, Keyring, Screencast Protection)
+    // Card 4: Security & Privacy (Firewall, Polkit, Keyring, Screencast Protection)
     // ========================================================================
     let (sec_card, sec_actions, sec_body) = build_section_card(
         tr(loc, "系统安全与隐私保护", "System Security & Privacy"),
@@ -255,6 +590,460 @@ pub fn build_packages_security_domain(
     scroller
 }
 
+#[allow(clippy::too_many_arguments)]
+fn populate_software_browser(
+    container: &gtk4::Box,
+    count_badge: &gtk4::Label,
+    summary_lbl: &gtk4::Label,
+    expand_btn: &gtk4::Button,
+    desktop_apps: &[DesktopAppEntry],
+    installed_packages: &[InstalledPackageInfo],
+    app_index: &DesktopAppIndex,
+    state: &BrowserRenderState<'_>,
+    rt: &StudioRuntime,
+    cmd_lbl: &gtk4::Label,
+    coord: &DomainCoordinator,
+    locale: UiLocale,
+) {
+    clear_box_children(container);
+
+    if state.tab == PkgBrowserTab::DesktopApps {
+        let mut matched: Vec<&DesktopAppEntry> = desktop_apps
+            .iter()
+            .filter(|app| {
+                if state.query.is_empty() {
+                    return true;
+                }
+                let q = state.query;
+                app.name_en.to_ascii_lowercase().contains(q)
+                    || app
+                        .name_zh
+                        .as_deref()
+                        .is_some_and(|z| z.to_lowercase().contains(q))
+                    || app.desktop_id.to_ascii_lowercase().contains(q)
+                    || app
+                        .comment_en
+                        .as_deref()
+                        .is_some_and(|c| c.to_ascii_lowercase().contains(q))
+                    || app
+                        .comment_zh
+                        .as_deref()
+                        .is_some_and(|c| c.to_lowercase().contains(q))
+                    || app.exec_raw.to_ascii_lowercase().contains(q)
+            })
+            .collect();
+
+        matched.sort_by(|a, b| {
+            a.localized_name(locale.as_code())
+                .to_lowercase()
+                .cmp(&b.localized_name(locale.as_code()).to_lowercase())
+        });
+
+        let total = matched.len();
+        let display_cap = if state.show_all || !state.query.is_empty() {
+            total
+        } else {
+            total.min(PKG_BROWSER_DEFAULT_LIMIT)
+        };
+
+        count_badge.set_text(&match locale {
+            UiLocale::ZhCn => format!("{total} 款应用"),
+            UiLocale::EnUs => format!("{total} Apps"),
+        });
+        summary_lbl.set_text(&format_browser_summary(
+            display_cap,
+            total,
+            desktop_apps.len(),
+            true,
+            locale,
+        ));
+        expand_btn.set_visible(display_cap < total);
+
+        if matched.is_empty() {
+            let empty = gtk4::Label::new(Some(tr(
+                locale,
+                "未找到匹配的桌面应用程序。",
+                "No matching desktop applications found.",
+            )));
+            empty.add_css_class("nyx-caption");
+            empty.set_halign(gtk4::Align::Start);
+            container.append(&empty);
+            return;
+        }
+
+        for app in matched.into_iter().take(display_cap) {
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+            row.add_css_class("nyx-subcard");
+
+            let icon_w = app_icon_widget(
+                app.icon.as_deref(),
+                "application-x-executable-symbolic",
+                28,
+            );
+            row.append(&icon_w);
+
+            let title_text = app.localized_name(locale.as_code());
+            let comment_opt = app.localized_comment(locale.as_code());
+            let sub_text = match comment_opt {
+                Some(c) if !c.trim().is_empty() => format!("{c} · {}", app.desktop_id),
+                _ => app.desktop_id.clone(),
+            };
+
+            let col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+            col.add_css_class("nyx-user-content");
+            col.set_hexpand(true);
+
+            let title_lbl = gtk4::Label::new(Some(title_text));
+            title_lbl.add_css_class("nyx-nav-title");
+            title_lbl.add_css_class("nyx-user-content");
+            title_lbl.set_halign(gtk4::Align::Start);
+            configure_ellipsize(&title_lbl, 44);
+
+            let sub_lbl = gtk4::Label::new(Some(&sub_text));
+            sub_lbl.add_css_class("nyx-caption");
+            sub_lbl.add_css_class("nyx-user-content");
+            sub_lbl.set_halign(gtk4::Align::Start);
+            configure_ellipsize(&sub_lbl, 64);
+
+            let tip = match comment_opt {
+                Some(c) if !c.trim().is_empty() => {
+                    format!("{title_text}\n{c}\n{} — {}", app.desktop_id, app.exec_raw)
+                }
+                _ => format!("{title_text}\n{} — {}", app.desktop_id, app.exec_raw),
+            };
+            col.set_tooltip_text(Some(&tip));
+            col.append(&title_lbl);
+            col.append(&sub_lbl);
+            row.append(&col);
+
+            if app.prefers_dgpu {
+                let dgpu_badge = gtk4::Label::new(Some(tr(locale, "首选独显", "Prefers dGPU")));
+                dgpu_badge.add_css_class("nyx-badge");
+                dgpu_badge.add_css_class("nyx-badge-accent");
+                row.append(&dgpu_badge);
+            }
+
+            let launch_btn = make_pill_button(tr(locale, "启动", "Launch"), false);
+            if rt.read_only_mode {
+                launch_btn.set_sensitive(false);
+                launch_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
+            } else {
+                launch_btn.set_tooltip_text(Some(tr(
+                    locale,
+                    "直接启动此桌面应用程序",
+                    "Launch this desktop application",
+                )));
+            }
+
+            let entry_owned = app.clone();
+            let app_label = title_text.to_string();
+            let rt_c = rt.clone();
+            let coord_c = coord.clone();
+            launch_btn.connect_clicked(move |_| {
+                if rt_c.read_only_mode {
+                    return;
+                }
+                let entry_bg = entry_owned.clone();
+                let app_name_done = app_label.clone();
+                let coord_done = coord_c.clone();
+                rt_c.spawn_on_main(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            launch_desktop_app(&entry_bg, GpuLaunchMode::Auto)
+                                .map_err(|e| e.to_string())
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    },
+                    move |res| match res {
+                        Ok(_pid) => {
+                            let msg = match locale {
+                                UiLocale::ZhCn => format!("已启动应用：{app_name_done}"),
+                                UiLocale::EnUs => format!("Launched {app_name_done}"),
+                            };
+                            coord_done.toast(&msg);
+                        }
+                        Err(err) => {
+                            let msg = match locale {
+                                UiLocale::ZhCn => format!("启动 {app_name_done} 失败：{err}"),
+                                UiLocale::EnUs => format!("Failed launching {app_name_done}: {err}"),
+                            };
+                            coord_done.toast(&msg);
+                        }
+                    },
+                );
+            });
+            row.append(&launch_btn);
+            container.append(&row);
+        }
+        return;
+    }
+
+    // Arch Linux pacman package tabs (Explicit / Foreign / Orphans / AllPackages)
+    let mut matched: Vec<&InstalledPackageInfo> = installed_packages
+        .iter()
+        .filter(|pkg| match state.tab {
+            PkgBrowserTab::DesktopApps => false,
+            PkgBrowserTab::Explicit => pkg.explicit,
+            PkgBrowserTab::Foreign => pkg.foreign,
+            PkgBrowserTab::Orphans => pkg.orphan,
+            PkgBrowserTab::AllPackages => true,
+        })
+        .filter(|pkg| {
+            if state.query.is_empty() {
+                return true;
+            }
+            let q = state.query;
+            pkg.name.to_ascii_lowercase().contains(q)
+                || pkg.description.to_lowercase().contains(q)
+                || pkg.version.to_ascii_lowercase().contains(q)
+        })
+        .collect();
+
+    match state.sort {
+        PkgSortMode::Name => matched.sort_by(|a, b| a.name.cmp(&b.name)),
+        PkgSortMode::Size => matched.sort_by(|a, b| {
+            b.installed_size_bytes
+                .cmp(&a.installed_size_bytes)
+                .then_with(|| a.name.cmp(&b.name))
+        }),
+    }
+
+    let total = matched.len();
+    let display_cap = if state.show_all || !state.query.is_empty() {
+        total
+    } else {
+        total.min(PKG_BROWSER_DEFAULT_LIMIT)
+    };
+
+    count_badge.set_text(&match locale {
+        UiLocale::ZhCn => format!("{total} 个包"),
+        UiLocale::EnUs => format!("{total} Pkgs"),
+    });
+    summary_lbl.set_text(&format_browser_summary(
+        display_cap,
+        total,
+        installed_packages.len(),
+        false,
+        locale,
+    ));
+    expand_btn.set_visible(display_cap < total);
+
+    if matched.is_empty() {
+        let empty_msg = if state.tab == PkgBrowserTab::Orphans && state.query.is_empty() {
+            tr(
+                locale,
+                "当前系统没有孤立依赖包，非常干净。",
+                "No orphan packages detected; your system is clean.",
+            )
+        } else {
+            tr(
+                locale,
+                "未找到匹配的已安装软件包。",
+                "No matching installed packages found.",
+            )
+        };
+        let empty = gtk4::Label::new(Some(empty_msg));
+        empty.add_css_class("nyx-caption");
+        empty.set_halign(gtk4::Align::Start);
+        container.append(&empty);
+        return;
+    }
+
+    for pkg in matched.into_iter().take(display_cap) {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        row.add_css_class("nyx-subcard");
+
+        let resolved_icon = app_index.resolve_icon_for_package(&pkg.name);
+        let icon_w = app_icon_widget(Some(&resolved_icon), "package-x-generic-symbolic", 24);
+        row.append(&icon_w);
+
+        let col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+        col.add_css_class("nyx-user-content");
+        col.set_hexpand(true);
+
+        let head_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let name_lbl = gtk4::Label::new(Some(&pkg.name));
+        name_lbl.add_css_class("nyx-nav-title");
+        name_lbl.add_css_class("nyx-user-content");
+        name_lbl.set_halign(gtk4::Align::Start);
+        configure_ellipsize(&name_lbl, 34);
+
+        let ver_lbl = gtk4::Label::new(Some(&pkg.version));
+        ver_lbl.add_css_class("nyx-caption");
+        ver_lbl.add_css_class("nyx-tabular");
+        ver_lbl.add_css_class("nyx-user-content");
+        ver_lbl.set_halign(gtk4::Align::Start);
+        configure_ellipsize(&ver_lbl, 22);
+
+        head_line.append(&name_lbl);
+        head_line.append(&ver_lbl);
+        col.append(&head_line);
+
+        if !pkg.description.is_empty() {
+            let desc_lbl = gtk4::Label::new(Some(&pkg.description));
+            desc_lbl.add_css_class("nyx-caption");
+            desc_lbl.add_css_class("nyx-user-content");
+            desc_lbl.set_halign(gtk4::Align::Start);
+            configure_ellipsize(&desc_lbl, 66);
+            col.append(&desc_lbl);
+        }
+
+        let tip = if pkg.description.is_empty() {
+            format!("{} {}", pkg.name, pkg.version)
+        } else {
+            format!("{} {}\n{}", pkg.name, pkg.version, pkg.description)
+        };
+        col.set_tooltip_text(Some(&tip));
+        row.append(&col);
+
+        let origin_badge = if pkg.foreign {
+            let b = gtk4::Label::new(Some("AUR"));
+            b.add_css_class("nyx-badge");
+            b.add_css_class("nyx-badge-accent");
+            b
+        } else if pkg.orphan {
+            let b = gtk4::Label::new(Some(tr(locale, "孤立", "Orphan")));
+            b.add_css_class("nyx-badge");
+            b.add_css_class("nyx-badge-warn");
+            b
+        } else if pkg.explicit {
+            let b = gtk4::Label::new(Some(tr(locale, "显式", "Explicit")));
+            b.add_css_class("nyx-badge");
+            b.add_css_class("nyx-badge-ok");
+            b
+        } else {
+            let b = gtk4::Label::new(Some(tr(locale, "依赖", "Dep")));
+            b.add_css_class("nyx-badge");
+            b
+        };
+        row.append(&origin_badge);
+
+        if pkg.installed_size_bytes > 0 {
+            let sz_txt = format_bytes_compact(pkg.installed_size_bytes);
+            let sz_badge = gtk4::Label::new(Some(&sz_txt));
+            sz_badge.add_css_class("nyx-badge");
+            sz_badge.add_css_class("nyx-tabular");
+            row.append(&sz_badge);
+        }
+
+        let uninstall_btn = make_pill_button(tr(locale, "卸载", "Uninstall"), false);
+        if rt.read_only_mode {
+            uninstall_btn.set_sensitive(false);
+            uninstall_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
+        } else {
+            uninstall_btn.set_tooltip_text(Some(tr(
+                locale,
+                "在交互式终端中以 pacman -Rn 安全卸载此软件包",
+                "Safely remove this package in an interactive terminal via pacman -Rn",
+            )));
+        }
+
+        let pkg_owned = pkg.name.clone();
+        let rt_c = rt.clone();
+        let cmd_c = cmd_lbl.clone();
+        let coord_c = coord.clone();
+        uninstall_btn.connect_clicked(move |btn| {
+            if rt_c.read_only_mode {
+                return;
+            }
+            let heading = match locale {
+                UiLocale::ZhCn => format!("在终端安全卸载 {}？", pkg_owned),
+                UiLocale::EnUs => format!("Uninstall {} in terminal?", pkg_owned),
+            };
+            let body = match locale {
+                UiLocale::ZhCn => format!(
+                    "将打开外部终端执行 sudo pacman -Rn -- {}（不会自动级联删除其他软件依赖），请在终端内核对后输入密码确认。",
+                    pkg_owned
+                ),
+                UiLocale::EnUs => format!(
+                    "Opens an interactive terminal running sudo pacman -Rn -- {} so you can review and confirm removal safely.",
+                    pkg_owned
+                ),
+            };
+            let pkg_run = pkg_owned.clone();
+            let cmd_run = cmd_c.clone();
+            let coord_run = coord_c.clone();
+            confirm_destructive(
+                Some(btn),
+                &heading,
+                &body,
+                tr(locale, "打开终端卸载", "Open Terminal"),
+                move || {
+                    let Ok(argv) = build_terminal_uninstall_command(&[pkg_run.as_str()]) else {
+                        let msg = tr(
+                            locale,
+                            "未检测到可用终端模拟器或软件包名称非法。",
+                            "No supported terminal emulator found or invalid package name.",
+                        );
+                        cmd_run.set_text(msg);
+                        coord_run.toast(msg);
+                        return;
+                    };
+                    if argv.is_empty() {
+                        return;
+                    }
+                    match std::process::Command::new(&argv[0])
+                        .args(&argv[1..])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        Ok(mut child) => {
+                            std::thread::spawn(move || {
+                                let _ = child.wait();
+                            });
+                            let msg = tr(
+                                locale,
+                                "已启动终端卸载会话，请在终端内确认操作。",
+                                "Launched interactive terminal uninstall session.",
+                            );
+                            cmd_run.set_text(msg);
+                            coord_run.toast(msg);
+                        }
+                        Err(err) => {
+                            let msg = match locale {
+                                UiLocale::ZhCn => format!("启动终端卸载失败：{err}"),
+                                UiLocale::EnUs => {
+                                    format!("Failed launching terminal uninstaller: {err}")
+                                }
+                            };
+                            cmd_run.set_text(&msg);
+                            coord_run.toast(&msg);
+                        }
+                    }
+                },
+            );
+        });
+        row.append(&uninstall_btn);
+        container.append(&row);
+    }
+}
+
+fn format_browser_summary(
+    shown: usize,
+    matched: usize,
+    total_pool: usize,
+    is_desktop_apps: bool,
+    locale: UiLocale,
+) -> String {
+    match (is_desktop_apps, locale) {
+        (true, UiLocale::ZhCn) => {
+            format!("当前显示 {shown} / {matched} 款桌面应用（系统共扫描到 {total_pool} 款）")
+        }
+        (true, UiLocale::EnUs) => {
+            format!("Showing {shown} of {matched} desktop apps ({total_pool} scanned)")
+        }
+        (false, UiLocale::ZhCn) => {
+            format!("当前显示 {shown} / {matched} 个软件包（系统总计 {total_pool} 个）")
+        }
+        (false, UiLocale::EnUs) => {
+            format!("Showing {shown} of {matched} packages ({total_pool} total installed)")
+        }
+    }
+}
+
 fn populate_pending_updates_expander(
     exp: &gtk4::Expander,
     updates: &[String],
@@ -296,42 +1085,53 @@ fn populate_pending_updates_expander(
     exp.set_visible(true);
 }
 
-fn populate_virt_grid(grid: &gtk4::Grid, cv: &ContainerVirtReport, loc: UiLocale) {
+fn populate_virt_grid(
+    grid: &gtk4::Grid,
+    cv: &ContainerVirtReport,
+    app_index: &DesktopAppIndex,
+    loc: UiLocale,
+) {
     while let Some(c) = grid.first_child() {
         grid.remove(&c);
     }
+    let waydroid_icon = app_index.resolve_icon_for_package("waydroid");
     let virt_items = [
         (
             "Docker",
+            "drive-multidisk-symbolic",
             cv.docker_installed,
             cv.docker_active,
             tr(loc, "容器编排与镜像构建守护服务", "Container runtime and image builder"),
         ),
         (
             "Podman",
+            "drive-multidisk-symbolic",
             cv.podman_installed,
             cv.podman_installed,
             tr(loc, "无守护进程根隔离容器引擎", "Daemonless rootless container engine"),
         ),
         (
             "Waydroid",
+            waydroid_icon.as_str(),
             cv.waydroid_installed,
             cv.waydroid_active,
             tr(loc, "Wayland 原生移动应用容器环境", "Wayland native mobile container"),
         ),
         (
             "Libvirt / KVM",
+            "computer-symbolic",
             cv.libvirt_installed,
             cv.libvirt_active,
             tr(loc, "QEMU/KVM 硬件虚拟化管理器", "QEMU/KVM hardware virtualization"),
         ),
     ];
 
-    for (idx, (name, installed, active, desc)) in virt_items.into_iter().enumerate() {
+    for (idx, (name, icon_name, installed, active, desc)) in virt_items.into_iter().enumerate() {
         let cell = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         cell.add_css_class("nyx-subcard");
 
         let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let icon_w = app_icon_widget(Some(icon_name), "computer-symbolic", 20);
         let t_lbl = gtk4::Label::new(Some(name));
         t_lbl.add_css_class("nyx-nav-title");
         t_lbl.set_halign(gtk4::Align::Start);
@@ -349,6 +1149,7 @@ fn populate_virt_grid(grid: &gtk4::Grid, cv: &ContainerVirtReport, loc: UiLocale
         if active {
             badge.add_css_class("nyx-badge-ok");
         }
+        top.append(&icon_w);
         top.append(&t_lbl);
         top.append(&badge);
 
@@ -544,6 +1345,7 @@ fn populate_pkg_summary_grid(grid: &gtk4::Grid, rep: &ArchPackageReport, locale:
 fn populate_optional_tools(
     container: &gtk4::Box,
     rep: &ArchPackageReport,
+    app_index: &DesktopAppIndex,
     rt: &StudioRuntime,
     cmd_lbl: &gtk4::Label,
     coord: &DomainCoordinator,
@@ -554,6 +1356,10 @@ fn populate_optional_tools(
     for tool in &rep.optional_tools {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         row.add_css_class("nyx-subcard");
+
+        let resolved_icon = app_index.resolve_icon_for_package(&tool.package_name);
+        let icon_w = app_icon_widget(Some(&resolved_icon), "package-x-generic-symbolic", 22);
+        row.append(&icon_w);
 
         let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         col.set_hexpand(true);
@@ -570,6 +1376,7 @@ fn populate_optional_tools(
         };
         let sub = gtk4::Label::new(Some(pkg_disp));
         sub.add_css_class("nyx-caption");
+        sub.add_css_class("nyx-user-content");
         sub.set_halign(gtk4::Align::Start);
 
         col.append(&title);
@@ -675,6 +1482,11 @@ fn format_aur_badge_text(aur_helper: Option<&str>, locale: UiLocale) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use selandia_design::validate_single_language_copy;
+    use selandia_sys::ProcessEntry;
+
     use super::*;
 
     #[test]
@@ -685,5 +1497,86 @@ mod tests {
         assert_eq!(format_aur_badge_text(None, UiLocale::EnUs), "Official pacman");
 
         assert!(build_terminal_install_command(&[], false).is_err());
+        assert!(build_terminal_uninstall_command(&[]).is_err());
+    }
+
+    #[test]
+    fn browser_summary_copy_passes_strict_single_language_validation() {
+        for is_apps in [true, false] {
+            let zh = format_browser_summary(42, 42, 120, is_apps, UiLocale::ZhCn);
+            let en = format_browser_summary(42, 42, 120, is_apps, UiLocale::EnUs);
+            assert!(
+                validate_single_language_copy(UiLocale::ZhCn, &zh).is_ok(),
+                "invalid zh copy: {zh}"
+            );
+            assert!(
+                validate_single_language_copy(UiLocale::EnUs, &en).is_ok(),
+                "invalid en copy: {en}"
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_app_index_resolves_icons_for_processes_and_packages() {
+        let apps = vec![
+            DesktopAppEntry {
+                desktop_id: "google-chrome.desktop".into(),
+                desktop_path: PathBuf::from("/usr/share/applications/google-chrome.desktop"),
+                name_en: "Google Chrome".into(),
+                name_zh: Some("谷歌浏览器".into()),
+                generic_name: None,
+                comment_en: None,
+                comment_zh: None,
+                icon: Some("google-chrome".into()),
+                exec_raw: "/usr/bin/google-chrome-stable %U".into(),
+                exec_argv: vec!["/usr/bin/google-chrome-stable".into()],
+                working_dir: None,
+                terminal: false,
+                categories: vec![],
+                keywords: vec![],
+                startup_wm_class: Some("Google-chrome".into()),
+                prefers_dgpu: false,
+            },
+            DesktopAppEntry {
+                desktop_id: "Alacritty.desktop".into(),
+                desktop_path: PathBuf::from("/usr/share/applications/Alacritty.desktop"),
+                name_en: "Alacritty".into(),
+                name_zh: None,
+                generic_name: None,
+                comment_en: None,
+                comment_zh: None,
+                icon: Some("Alacritty".into()),
+                exec_raw: "alacritty".into(),
+                exec_argv: vec!["alacritty".into()],
+                working_dir: None,
+                terminal: false,
+                categories: vec![],
+                keywords: vec![],
+                startup_wm_class: Some("Alacritty".into()),
+                prefers_dgpu: false,
+            },
+        ];
+
+        let idx = DesktopAppIndex::from_apps(&apps);
+        let chrome_proc = ProcessEntry {
+            pid: 1234,
+            name: "chrome".into(),
+            cmdline: "/opt/google/chrome/chrome --type=renderer".into(),
+            uid: 1000,
+            owned_by_current_user: true,
+            cpu_percent: 3.2,
+            rss_kib: 512_000,
+            uses_drm_gpu: true,
+        };
+        let (icon, friendly) = idx.resolve_for_process(&chrome_proc, UiLocale::ZhCn);
+        assert_eq!(icon.as_deref(), Some("google-chrome"));
+        assert_eq!(friendly.as_deref(), Some("谷歌浏览器"));
+
+        assert_eq!(idx.resolve_icon_for_package("google-chrome"), "google-chrome");
+        assert_eq!(idx.resolve_icon_for_package("alacritty"), "Alacritty");
+        assert_eq!(
+            idx.resolve_icon_for_package("libdrm"),
+            "application-x-sharedlib-symbolic"
+        );
     }
 }

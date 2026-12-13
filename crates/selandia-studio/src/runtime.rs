@@ -500,6 +500,7 @@ impl StudioRuntime {
                 pending_repo_updates: Vec::new(),
                 aur_helper: Some("paru".into()),
                 optional_tools,
+                installed_packages: Vec::new(),
             },
             containers_virt: ContainerVirtReport::default(),
             notification_rules,
@@ -1131,16 +1132,15 @@ async fn hydrate_all_domains_async(
                     .sample()
                     .ok()
             });
-            let top_cpu = proc_clone
+            let all_procs = proc_clone
                 .lock()
                 .ok()
                 .map(|mut s| {
                     s.get_or_insert_with(ProcessSampler::new)
-                        .sample_top_processes(10)
-                        .0
+                        .sample_all_processes()
                 })
                 .unwrap_or_default();
-            (telem, top_cpu)
+            (telem, all_procs)
         })
         .await
         .unwrap_or((None, Vec::new()))

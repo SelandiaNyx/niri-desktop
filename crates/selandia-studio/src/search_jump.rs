@@ -375,6 +375,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::PackagesSecurity,
+            card_id: "pkg-browser",
+            zh: "已安装桌面应用与软件包完整浏览",
+            en: "Installed Applications & Packages Browser",
+            sub_zh: "搜索全部带图标的桌面应用、显式安装、AUR 与孤立包，一键启动应用或在终端卸载",
+            sub_en: "Search all installed desktop apps and Arch packages with icons, launch apps, or uninstall in terminal",
+            kw: "apps software applications packages icon icons launch uninstall explicit foreign aur orphans 软件 应用 图标 软件包 卸载 启动 显式 列表",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PackagesSecurity,
             card_id: "pkg-containers",
             zh: "容器与虚拟化环境状态",
             en: "Containers & Virtualization Engines",

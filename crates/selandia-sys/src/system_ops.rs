@@ -2303,8 +2303,45 @@ impl ProcessSampler {
         s
     }
 
+    /// Sample ALL live processes directly from `/proc`, sorted by `cpu_percent DESC`,
+    /// then `rss_kib DESC`, then `pid ASC`.
+    pub fn sample_all_processes(&mut self) -> Vec<ProcessEntry> {
+        let mut entries = self.collect_all_processes();
+        entries.sort_unstable_by(|a, b| {
+            b.cpu_percent
+                .partial_cmp(&a.cpu_percent)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.rss_kib.cmp(&a.rss_kib))
+                .then_with(|| a.pid.cmp(&b.pid))
+        });
+        entries
+    }
+
     /// Sample live processes directly from `/proc`, returning `(top_by_cpu, top_by_rss)`.
     pub fn sample_top_processes(&mut self, limit: usize) -> (Vec<ProcessEntry>, Vec<ProcessEntry>) {
+        let mut entries = self.collect_all_processes();
+
+        let mut cpu_order: Vec<usize> = (0..entries.len()).collect();
+        cpu_order.sort_unstable_by(|&a, &b| {
+            entries[b]
+                .cpu_percent
+                .partial_cmp(&entries[a].cpu_percent)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| entries[b].rss_kib.cmp(&entries[a].rss_kib))
+        });
+        let by_cpu: Vec<ProcessEntry> = cpu_order
+            .into_iter()
+            .take(limit)
+            .map(|idx| entries[idx].clone())
+            .collect();
+
+        entries.sort_unstable_by(|a, b| b.rss_kib.cmp(&a.rss_kib).then_with(|| a.pid.cmp(&b.pid)));
+        entries.truncate(limit);
+
+        (by_cpu, entries)
+    }
+
+    fn collect_all_processes(&mut self) -> Vec<ProcessEntry> {
         // SAFETY: `getuid()` is thread-safe and infallible.
         let current_uid = unsafe { libc::getuid() };
         let now = Instant::now();
@@ -2314,7 +2351,7 @@ impl ProcessSampler {
             .unwrap_or(0.0);
 
         let mut next_ticks = HashMap::with_capacity(self.prev_proc_ticks.len().max(64));
-        let mut entries = Vec::with_capacity(128);
+        let mut entries = Vec::with_capacity(256);
         let mut stat_buf = String::with_capacity(512);
         let mut status_buf = String::with_capacity(1536);
         let mut cmd_buf = Vec::with_capacity(512);
@@ -2394,25 +2431,7 @@ impl ProcessSampler {
 
         self.prev_proc_ticks = next_ticks;
         self.prev_sampled_at = Some(now);
-
-        let mut cpu_order: Vec<usize> = (0..entries.len()).collect();
-        cpu_order.sort_unstable_by(|&a, &b| {
-            entries[b]
-                .cpu_percent
-                .partial_cmp(&entries[a].cpu_percent)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| entries[b].rss_kib.cmp(&entries[a].rss_kib))
-        });
-        let by_cpu: Vec<ProcessEntry> = cpu_order
-            .into_iter()
-            .take(limit)
-            .map(|idx| entries[idx].clone())
-            .collect();
-
-        entries.sort_unstable_by(|a, b| b.rss_kib.cmp(&a.rss_kib).then_with(|| a.pid.cmp(&b.pid)));
-        entries.truncate(limit);
-
-        (by_cpu, entries)
+        entries
     }
 }
 
@@ -3322,6 +3341,17 @@ impl OptionalToolInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledPackageInfo {
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub installed_size_bytes: u64,
+    pub explicit: bool,
+    pub foreign: bool,
+    pub orphan: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchPackageReport {
     pub installed_count: usize,
     pub orphan_packages: Vec<String>,
@@ -3329,10 +3359,94 @@ pub struct ArchPackageReport {
     pub pending_repo_updates: Vec<String>,
     pub aur_helper: Option<String>,
     pub optional_tools: Vec<OptionalToolInfo>,
+    #[serde(default)]
+    pub installed_packages: Vec<InstalledPackageInfo>,
 }
 
-/// Detect optional desktop tools (`satty`, `btop`, `scx-scheds`, `gpu-screen-recorder`, `tesseract`,
-/// `tesseract-data-chi_sim`, `mpvpaper`, `easyeffects`) read-only without modifying system state.
+/// Parse a single `/var/lib/pacman/local/<pkg>/desc` file cleanly without spawning `pacman`.
+pub fn parse_pacman_desc_entry(
+    raw: &str,
+    foreign: &std::collections::HashSet<String>,
+    orphans: &std::collections::HashSet<String>,
+) -> Option<InstalledPackageInfo> {
+    let mut name = String::new();
+    let mut version = String::new();
+    let mut description = String::new();
+    let mut installed_size_bytes = 0_u64;
+    let mut explicit = true;
+
+    let mut current_section: Option<&str> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            current_section = None;
+            continue;
+        }
+        if trimmed.starts_with('%') && trimmed.ends_with('%') {
+            current_section = Some(trimmed);
+            continue;
+        }
+        match current_section {
+            Some("%NAME%") if name.is_empty() => name = trimmed.to_string(),
+            Some("%VERSION%") if version.is_empty() => version = trimmed.to_string(),
+            Some("%DESC%") if description.is_empty() => description = trimmed.to_string(),
+            Some("%SIZE%") => {
+                if let Ok(sz) = trimmed.parse::<u64>() {
+                    installed_size_bytes = sz;
+                }
+            }
+            Some("%REASON%") if trimmed == "1" => {
+                explicit = false;
+            }
+            _ => {}
+        }
+    }
+    if name.is_empty() {
+        return None;
+    }
+    let is_foreign = foreign.contains(&name);
+    let is_orphan = orphans.contains(&name);
+    Some(InstalledPackageInfo {
+        name,
+        version,
+        description,
+        installed_size_bytes,
+        explicit,
+        foreign: is_foreign,
+        orphan: is_orphan,
+    })
+}
+
+fn scan_installed_pacman_packages(
+    local_db_root: &Path,
+    foreign: &std::collections::HashSet<String>,
+    orphans: &std::collections::HashSet<String>,
+) -> Vec<InstalledPackageInfo> {
+    let Ok(entries) = fs::read_dir(local_db_root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(1400);
+    for item in entries.flatten() {
+        if !item.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let desc_path = item.path().join("desc");
+        if let Ok(raw) = fs::read_to_string(&desc_path)
+            && let Some(pkg) = parse_pacman_desc_entry(&raw, foreign, orphans)
+        {
+            out.push(pkg);
+        }
+    }
+    out.sort_unstable_by(|a, b| {
+        b.explicit
+            .cmp(&a.explicit)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
+}
+
+/// Detect optional desktop tools (`btop`, `nvtop`, `yazi`, `zed`, `lazygit`, `doggo`, `scx-scheds`,
+/// `gpu-screen-recorder`, `tesseract`, `tesseract-data-chi_sim`) read-only without modifying system state.
 pub fn detect_optional_tools() -> Vec<OptionalToolInfo> {
     let has_chi_sim = Path::new("/usr/share/tessdata/chi_sim.traineddata").is_file();
     let has_scx = command_in_path("scx_lavd")
@@ -3349,12 +3463,20 @@ pub fn detect_optional_tools() -> Vec<OptionalToolInfo> {
 
     vec![
         OptionalToolInfo {
-            package_name: "satty".to_string(),
-            binary_or_asset: "satty".to_string(),
-            installed: command_in_path("satty"),
+            package_name: "yazi".to_string(),
+            binary_or_asset: "yazi".to_string(),
+            installed: command_in_path("yazi"),
             is_aur: false,
-            label_zh: "截图矢量标注编辑器".to_string(),
-            label_en: "Screenshot Annotation Editor".to_string(),
+            label_zh: "极速终端文件管理器".to_string(),
+            label_en: "Fast Terminal File Manager".to_string(),
+        },
+        OptionalToolInfo {
+            package_name: "zed".to_string(),
+            binary_or_asset: "zeditor".to_string(),
+            installed: command_in_path("zeditor") || command_in_path("zed"),
+            is_aur: false,
+            label_zh: "GPU 加速原生代码编辑器".to_string(),
+            label_en: "GPU-Accelerated Code Editor".to_string(),
         },
         OptionalToolInfo {
             package_name: "btop".to_string(),
@@ -3363,6 +3485,22 @@ pub fn detect_optional_tools() -> Vec<OptionalToolInfo> {
             is_aur: false,
             label_zh: "终端硬件资源监视器".to_string(),
             label_en: "Terminal Hardware Monitor".to_string(),
+        },
+        OptionalToolInfo {
+            package_name: "nvtop".to_string(),
+            binary_or_asset: "nvtop".to_string(),
+            installed: command_in_path("nvtop"),
+            is_aur: false,
+            label_zh: "统一显卡进程与显存监控".to_string(),
+            label_en: "Unified GPU Process Monitor".to_string(),
+        },
+        OptionalToolInfo {
+            package_name: "lazygit".to_string(),
+            binary_or_asset: "lazygit".to_string(),
+            installed: command_in_path("lazygit"),
+            is_aur: false,
+            label_zh: "终端交互式代码仓库工作台".to_string(),
+            label_en: "Interactive Terminal Git UI".to_string(),
         },
         OptionalToolInfo {
             package_name: "scx-scheds".to_string(),
@@ -3397,31 +3535,17 @@ pub fn detect_optional_tools() -> Vec<OptionalToolInfo> {
             label_en: "Simplified Chinese OCR Language Data".to_string(),
         },
         OptionalToolInfo {
-            package_name: "mpvpaper".to_string(),
-            binary_or_asset: "mpvpaper".to_string(),
-            installed: command_in_path("mpvpaper"),
-            is_aur: true,
-            label_zh: "动态视频壁纸硬件解码器".to_string(),
-            label_en: "Hardware Video Wallpaper Renderer".to_string(),
-        },
-        OptionalToolInfo {
-            package_name: "easyeffects".to_string(),
-            binary_or_asset: "easyeffects".to_string(),
-            installed: command_in_path("easyeffects"),
+            package_name: "doggo".to_string(),
+            binary_or_asset: "doggo".to_string(),
+            installed: command_in_path("doggo"),
             is_aur: false,
-            label_zh: "PipeWire 音频均衡与降噪工作台".to_string(),
-            label_en: "PipeWire Audio DSP Effects Suite".to_string(),
+            label_zh: "现代彩色 DNS 诊断客户端".to_string(),
+            label_en: "Modern DNS Lookup Client".to_string(),
         },
     ]
 }
 
-/// Build an interactive user-terminal installation argv (`alacritty -e sudo pacman -S --needed ...`
-/// or `alacritty -e paru -S --needed ...`).
-/// Strictly refuses `pacman -Sy` partial upgrades and never executes `sudo` silently in the background!
-pub fn build_terminal_install_command(
-    packages: &[&str],
-    use_aur_helper: bool,
-) -> Result<Vec<String>, SystemOpsError> {
+fn validate_arch_package_list(packages: &[&str]) -> Result<Vec<String>, SystemOpsError> {
     let mut clean_pkgs = Vec::new();
     for pkg in packages {
         let p = pkg.trim();
@@ -3444,8 +3568,11 @@ pub fn build_terminal_install_command(
             "at least one package must be specified".into(),
         ));
     }
+    Ok(clean_pkgs)
+}
 
-    let (term, flag) = if command_in_path("alacritty") {
+fn resolve_terminal_exec_prefix() -> (&'static str, &'static str) {
+    if command_in_path("alacritty") {
         ("alacritty", "-e")
     } else if command_in_path("kitty") {
         ("kitty", "--")
@@ -3453,7 +3580,18 @@ pub fn build_terminal_install_command(
         ("foot", "--")
     } else {
         ("alacritty", "-e")
-    };
+    }
+}
+
+/// Build an interactive user-terminal installation argv (`alacritty -e sudo pacman -S --needed ...`
+/// or `alacritty -e paru -S --needed ...`).
+/// Strictly refuses `pacman -Sy` partial upgrades and never executes `sudo` silently in the background!
+pub fn build_terminal_install_command(
+    packages: &[&str],
+    use_aur_helper: bool,
+) -> Result<Vec<String>, SystemOpsError> {
+    let clean_pkgs = validate_arch_package_list(packages)?;
+    let (term, flag) = resolve_terminal_exec_prefix();
 
     let mut argv = vec![term.to_string(), flag.to_string()];
     if use_aur_helper {
@@ -3481,29 +3619,26 @@ pub fn build_terminal_install_command(
     Ok(argv)
 }
 
-/// Read-only Arch Linux package inventory (`pacman -Q` / `/var/lib/pacman/local`, `pacman -Qtdq`, `checkupdates`)
-/// executed concurrently with bounded timeouts.
-pub async fn probe_arch_packages(run_checkupdates: bool) -> ArchPackageReport {
-    let local_fut = tokio::task::spawn_blocking(|| {
-        let installed_count = fs::read_dir("/var/lib/pacman/local")
-            .map(|it| {
-                it.flatten()
-                    .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
-                    .count()
-            })
-            .unwrap_or(0);
-        let (pacman_cache_bytes, _) = measure_dir_non_symlink(Path::new("/var/cache/pacman/pkg"));
-        let aur_helper = if command_in_path("paru") {
-            Some("paru".to_string())
-        } else if command_in_path("yay") {
-            Some("yay".to_string())
-        } else {
-            None
-        };
-        let optional_tools = detect_optional_tools();
-        (installed_count, pacman_cache_bytes, aur_helper, optional_tools)
-    });
+/// Build an interactive user-terminal uninstallation argv (`alacritty -e sudo pacman -Rn -- ...`).
+/// Strictly uses `-Rn` (never blind `-Rns`) and always requires interactive user confirmation in terminal.
+pub fn build_terminal_uninstall_command(packages: &[&str]) -> Result<Vec<String>, SystemOpsError> {
+    let clean_pkgs = validate_arch_package_list(packages)?;
+    let (term, flag) = resolve_terminal_exec_prefix();
+    let mut argv = vec![
+        term.to_string(),
+        flag.to_string(),
+        "sudo".to_string(),
+        "pacman".to_string(),
+        "-Rn".to_string(),
+        "--".to_string(),
+    ];
+    argv.extend(clean_pkgs);
+    Ok(argv)
+}
 
+/// Read-only Arch Linux package inventory (`/var/lib/pacman/local/*/desc`, `pacman -Qmq`, `pacman -Qtdq`,
+/// `checkupdates`) executed concurrently with bounded timeouts.
+pub async fn probe_arch_packages(run_checkupdates: bool) -> ArchPackageReport {
     let orphan_fut = async {
         if command_in_path("pacman")
             && let Ok(Ok(out)) = tokio::time::timeout(
@@ -3522,9 +3657,33 @@ pub async fn probe_arch_packages(run_checkupdates: bool) -> ArchPackageReport {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
-                .collect()
+                .collect::<Vec<_>>()
         } else {
             Vec::new()
+        }
+    };
+
+    let foreign_fut = async {
+        if command_in_path("pacman")
+            && let Ok(Ok(out)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                Command::new("pacman")
+                    .arg("-Qmq")
+                    .env("LC_ALL", "C")
+                    .stdin(Stdio::null())
+                    .output(),
+            )
+            .await
+            && out.status.success()
+        {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect::<std::collections::HashSet<_>>()
+        } else {
+            std::collections::HashSet::new()
         }
     };
 
@@ -3552,9 +3711,37 @@ pub async fn probe_arch_packages(run_checkupdates: bool) -> ArchPackageReport {
         }
     };
 
-    let (local_res, orphan_packages, pending_repo_updates) =
-        tokio::join!(local_fut, orphan_fut, updates_fut);
-    let (installed_count, pacman_cache_bytes, aur_helper, optional_tools) =
+    let (orphan_packages, foreign_set, pending_repo_updates) =
+        tokio::join!(orphan_fut, foreign_fut, updates_fut);
+
+    let orphan_set: std::collections::HashSet<String> = orphan_packages.iter().cloned().collect();
+    let local_res = tokio::task::spawn_blocking(move || {
+        let installed_packages = scan_installed_pacman_packages(
+            Path::new("/var/lib/pacman/local"),
+            &foreign_set,
+            &orphan_set,
+        );
+        let installed_count = installed_packages.len();
+        let (pacman_cache_bytes, _) = measure_dir_non_symlink(Path::new("/var/cache/pacman/pkg"));
+        let aur_helper = if command_in_path("paru") {
+            Some("paru".to_string())
+        } else if command_in_path("yay") {
+            Some("yay".to_string())
+        } else {
+            None
+        };
+        let optional_tools = detect_optional_tools();
+        (
+            installed_count,
+            pacman_cache_bytes,
+            aur_helper,
+            optional_tools,
+            installed_packages,
+        )
+    })
+    .await;
+
+    let (installed_count, pacman_cache_bytes, aur_helper, optional_tools, installed_packages) =
         local_res.unwrap_or_default();
 
     ArchPackageReport {
@@ -3564,6 +3751,7 @@ pub async fn probe_arch_packages(run_checkupdates: bool) -> ArchPackageReport {
         pending_repo_updates,
         aur_helper,
         optional_tools,
+        installed_packages,
     }
 }
 
@@ -5307,12 +5495,31 @@ mod tests {
         assert!(terminate_user_process(1, false).is_err());
         assert!(terminate_user_process(std::process::id() as i32, false).is_err());
 
-        // Pacman terminal install command uses `-S --needed` (NEVER `-Sy`)
-        let cmd = build_terminal_install_command(&["satty", "tesseract"], false).unwrap();
+        let all_procs = sampler.sample_all_processes();
+        assert!(all_procs.len() >= top_cpu.len());
+
+        // Pacman terminal install/uninstall commands use `-S --needed` and `-Rn` (NEVER `-Sy` / `-Rns`)
+        let cmd = build_terminal_install_command(&["yazi", "tesseract"], false).unwrap();
         assert!(cmd.contains(&"pacman".to_string()));
         assert!(cmd.contains(&"-S".to_string()));
         assert!(cmd.contains(&"--needed".to_string()));
         assert!(!cmd.iter().any(|a| a.contains("-Sy")));
+
+        let rm_cmd = build_terminal_uninstall_command(&["yazi"]).unwrap();
+        assert!(rm_cmd.contains(&"-Rn".to_string()));
+        assert!(!rm_cmd.iter().any(|a| a.contains("-Rns")));
+        assert!(build_terminal_uninstall_command(&["--noconfirm"]).is_err());
+
+        // Pacman local desc parser
+        let sample_desc = "%NAME%\nyazi\n\n%VERSION%\n26.9.1-2\n\n%DESC%\nBlazing fast terminal file manager\n\n%SIZE%\n35798210\n";
+        let foreign = std::collections::HashSet::from(["google-chrome".to_string()]);
+        let orphans = std::collections::HashSet::new();
+        let parsed = parse_pacman_desc_entry(sample_desc, &foreign, &orphans).unwrap();
+        assert_eq!(parsed.name, "yazi");
+        assert_eq!(parsed.version, "26.9.1-2");
+        assert!(parsed.explicit);
+        assert!(!parsed.foreign);
+        assert_eq!(parsed.installed_size_bytes, 35_798_210);
 
         // Flag injection rejected
         assert!(build_terminal_install_command(&["--noconfirm"], false).is_err());
