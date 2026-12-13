@@ -12,8 +12,12 @@ static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static PORTAL_SYNC_LOCK: Mutex<()> = Mutex::new(());
 
 use crate::contrast::Rgb;
-use crate::gtk_css::{GtkVersion, generate_app_gtk_css, generate_shell_gtk4_css};
-use crate::tokens::ResolvedTheme;
+use crate::gtk_css::{
+    GtkVersion, generate_adaptive_gtk4_user_css, generate_clean_gtk3_user_css,
+    generate_named_gtk3_theme_css, generate_named_gtk4_theme_css, generate_shell_gtk4_css,
+};
+use crate::presets::{default_preset, find_preset};
+use crate::tokens::{ColorMode, ResolvedTheme};
 
 const MANAGED_BEGIN: &str = "# >>> selandia-design (managed appearance block) >>>";
 const MANAGED_END: &str = "# <<< selandia-design <<<";
@@ -1699,11 +1703,20 @@ pub fn map_accent_to_gnome_portal_name(accent: Rgb) -> &'static str {
 }
 
 /// Resolve the `org.gnome.desktop.interface` settings corresponding to `theme`.
+///
+/// Uses the generated switchable GTK themes `Selandia-Dark` / `Selandia-Light` (backed by
+/// `$XDG_DATA_HOME/themes/Selandia-{Dark,Light}/gtk-{3,4}.0/gtk.css`) so running GTK3 apps
+/// and Chromium's `GtkUi` receive `notify::gtk-theme-name` and immediately reload Dark/Light
+/// colors from disk without needing a browser restart.
 pub fn resolve_gnome_portal_settings(theme: &ResolvedTheme) -> GnomePortalSettings {
     let dark = theme.mode.is_dark();
     GnomePortalSettings {
         color_scheme: if dark { "prefer-dark" } else { "prefer-light" },
-        gtk_theme: if dark { "Adwaita-dark" } else { "Adwaita" },
+        gtk_theme: if dark {
+            "Selandia-Dark"
+        } else {
+            "Selandia-Light"
+        },
         icon_theme: if dark {
             "Papirus-Dark"
         } else {
@@ -1715,23 +1728,20 @@ pub fn resolve_gnome_portal_settings(theme: &ResolvedTheme) -> GnomePortalSettin
 }
 
 /// Non-destructively update `gtk-3.0/settings.ini` or `gtk-4.0/settings.ini` `[Settings]`
-/// keys for Dark/Light polarity and Papirus icons while preserving all custom user entries.
+/// keys for live-switchable Selandia GTK themes and Papirus icons while preserving all custom
+/// user entries.
+///
+/// Deliberately strips `gtk-application-prefer-dark-theme` from `settings.ini` because GTK3/GTK4
+/// pins that key permanently at startup (never reloading `settings.ini` on disk changes), which
+/// would otherwise block running apps like Chrome from switching back to Light mode.
 pub fn sync_gtk_settings_ini(
     existing: Option<&str>,
     theme: &ResolvedTheme,
     version: GtkVersion,
 ) -> String {
     let portal = resolve_gnome_portal_settings(theme);
-    let prefer_dark = if theme.mode.is_dark() {
-        "true"
-    } else {
-        "false"
-    };
 
-    let mut managed: Vec<(&str, &str)> = vec![
-        ("gtk-application-prefer-dark-theme", prefer_dark),
-        ("gtk-icon-theme-name", portal.icon_theme),
-    ];
+    let mut managed: Vec<(&str, &str)> = vec![("gtk-icon-theme-name", portal.icon_theme)];
     if version == GtkVersion::Gtk3 {
         managed.push(("gtk-theme-name", portal.gtk_theme));
     }
@@ -1782,6 +1792,9 @@ pub fn sync_gtk_settings_ini(
             && let Some((raw_k, raw_v)) = line.split_once('=')
         {
             let key = raw_k.trim();
+            if key == "gtk-application-prefer-dark-theme" {
+                continue;
+            }
             if let Some(pos) = managed.iter().position(|(mk, _)| *mk == key) {
                 if !emitted[pos] {
                     out.push(format!("{}={}", managed[pos].0, managed[pos].1));
@@ -1789,13 +1802,16 @@ pub fn sync_gtk_settings_ini(
                 }
                 continue;
             }
-            // Strip stale uninstalled Breeze theme references from GTK4 `settings.ini` so
-            // GTK4/Libadwaita uses native color-scheme preference cleanly without warnings.
-            if version == GtkVersion::Gtk4
-                && key == "gtk-theme-name"
-                && raw_v.trim().to_ascii_lowercase().starts_with("breeze")
-            {
-                continue;
+            // Strip stale Breeze/Adwaita/Selandia theme pins from GTK4 `settings.ini` so
+            // GTK4/Libadwaita follows `org.freedesktop.appearance.color-scheme` cleanly.
+            if version == GtkVersion::Gtk4 && key == "gtk-theme-name" {
+                let lower = raw_v.trim().to_ascii_lowercase();
+                if lower.starts_with("breeze")
+                    || lower.starts_with("adwaita")
+                    || lower.starts_with("selandia")
+                {
+                    continue;
+                }
             }
         }
 
@@ -1912,6 +1928,10 @@ pub struct ThemeTargetPaths {
     pub alacritty_toml: PathBuf,
     pub gtk3_css: PathBuf,
     pub gtk4_css: PathBuf,
+    pub gtk3_dark_theme_css: PathBuf,
+    pub gtk3_light_theme_css: PathBuf,
+    pub gtk4_dark_theme_css: PathBuf,
+    pub gtk4_light_theme_css: PathBuf,
     pub gtk3_settings_ini: PathBuf,
     pub gtk4_settings_ini: PathBuf,
     pub fcitx5_theme_dir: PathBuf,
@@ -1940,6 +1960,10 @@ impl ThemeTargetPaths {
             alacritty_toml: cfg.join("niri/theme/alacritty.toml"),
             gtk3_css: cfg.join("gtk-3.0/gtk.css"),
             gtk4_css: cfg.join("gtk-4.0/gtk.css"),
+            gtk3_dark_theme_css: data.join("themes/Selandia-Dark/gtk-3.0/gtk.css"),
+            gtk3_light_theme_css: data.join("themes/Selandia-Light/gtk-3.0/gtk.css"),
+            gtk4_dark_theme_css: data.join("themes/Selandia-Dark/gtk-4.0/gtk.css"),
+            gtk4_light_theme_css: data.join("themes/Selandia-Light/gtk-4.0/gtk.css"),
             gtk3_settings_ini: cfg.join("gtk-3.0/settings.ini"),
             gtk4_settings_ini: cfg.join("gtk-4.0/settings.ini"),
             fcitx5_theme_dir: data.join("fcitx5/themes/selandia-nyx"),
@@ -2094,18 +2118,59 @@ pub fn write_cross_app_themes(
     let gtk4_ini_merged =
         sync_gtk_settings_ini(existing_gtk4_ini.as_deref(), theme, GtkVersion::Gtk4);
 
-    let mut pairs: Vec<(PathBuf, String)> = Vec::with_capacity(27);
+    let preset_ref = find_preset(&theme.preset_id).unwrap_or_else(default_preset);
+    let (dark_theme, light_theme) = if theme.mode.is_dark() {
+        (
+            theme.clone(),
+            preset_ref.resolve_with_overrides(
+                ColorMode::Light,
+                theme.eye_care,
+                theme.reduced_motion,
+                None,
+                Some(theme.font_scale),
+            ),
+        )
+    } else {
+        (
+            preset_ref.resolve_with_overrides(
+                ColorMode::Dark,
+                theme.eye_care,
+                theme.reduced_motion,
+                None,
+                Some(theme.font_scale),
+            ),
+            theme.clone(),
+        )
+    };
+
+    let mut pairs: Vec<(PathBuf, String)> = Vec::with_capacity(31);
     pairs.extend([
         (targets.shell_gtk4_css.clone(), generate_shell_gtk4_css(theme)),
         (targets.niri_theme_kdl.clone(), render_niri_kdl(theme)),
         (targets.alacritty_toml.clone(), render_alacritty_toml(theme)),
         (
             targets.gtk3_css.clone(),
-            generate_app_gtk_css(theme, GtkVersion::Gtk3),
+            generate_clean_gtk3_user_css(theme),
         ),
         (
             targets.gtk4_css.clone(),
-            generate_app_gtk_css(theme, GtkVersion::Gtk4),
+            generate_adaptive_gtk4_user_css(&dark_theme, &light_theme),
+        ),
+        (
+            targets.gtk3_dark_theme_css.clone(),
+            generate_named_gtk3_theme_css(&dark_theme),
+        ),
+        (
+            targets.gtk3_light_theme_css.clone(),
+            generate_named_gtk3_theme_css(&light_theme),
+        ),
+        (
+            targets.gtk4_dark_theme_css.clone(),
+            generate_named_gtk4_theme_css(&dark_theme),
+        ),
+        (
+            targets.gtk4_light_theme_css.clone(),
+            generate_named_gtk4_theme_css(&light_theme),
         ),
         (targets.gtk3_settings_ini.clone(), gtk3_ini_merged),
         (targets.gtk4_settings_ini.clone(), gtk4_ini_merged),
@@ -2548,7 +2613,7 @@ UserFlag=42
             .unwrap();
 
             let first_paths = write_cross_app_themes(&theme, &targets, 1.25).expect("first write");
-            assert_eq!(first_paths.len(), 27, "expected 27 managed files");
+            assert_eq!(first_paths.len(), 31, "expected 31 managed files");
             let first_bytes: Vec<(PathBuf, Vec<u8>)> = first_paths
                 .iter()
                 .map(|p| (p.clone(), fs::read(p).expect("read first run")))
@@ -2731,7 +2796,7 @@ UserFlag=42
                     Some(font_scale),
                 );
                 let first = write_cross_app_themes(&theme, &targets, 1.25).expect("first write");
-                assert_eq!(first.len(), 27);
+                assert_eq!(first.len(), 31);
                 let first_bytes: Vec<Vec<u8>> =
                     first.iter().map(|p| fs::read(p).expect("read first")).collect();
 
@@ -3125,20 +3190,20 @@ for path in sys.argv[1:]:
         let dark = crate::presets::default_preset().resolve(ColorMode::Dark, EyeCareMode::Standard, false);
 
         let gtk3_light = sync_gtk_settings_ini(Some(seed), &light, GtkVersion::Gtk3);
-        assert!(gtk3_light.contains("gtk-application-prefer-dark-theme=false\n"));
+        assert!(!gtk3_light.contains("gtk-application-prefer-dark-theme"));
         assert!(gtk3_light.contains("gtk-icon-theme-name=Papirus-Light\n"));
-        assert!(gtk3_light.contains("gtk-theme-name=Adwaita\n"));
+        assert!(gtk3_light.contains("gtk-theme-name=Selandia-Light\n"));
         assert!(gtk3_light.contains("gtk-cursor-theme-name=Bibata-Modern-Classic\n"));
         assert!(!gtk3_light.contains("Breeze"));
 
         let gtk3_dark = sync_gtk_settings_ini(Some(&gtk3_light), &dark, GtkVersion::Gtk3);
-        assert!(gtk3_dark.contains("gtk-application-prefer-dark-theme=true\n"));
+        assert!(!gtk3_dark.contains("gtk-application-prefer-dark-theme"));
         assert!(gtk3_dark.contains("gtk-icon-theme-name=Papirus-Dark\n"));
-        assert!(gtk3_dark.contains("gtk-theme-name=Adwaita-dark\n"));
+        assert!(gtk3_dark.contains("gtk-theme-name=Selandia-Dark\n"));
         assert!(gtk3_dark.contains("gtk-font-name=Adwaita Sans 10\n"));
 
         let gtk4_light = sync_gtk_settings_ini(Some(seed), &light, GtkVersion::Gtk4);
-        assert!(gtk4_light.contains("gtk-application-prefer-dark-theme=false\n"));
+        assert!(!gtk4_light.contains("gtk-application-prefer-dark-theme"));
         assert!(gtk4_light.contains("gtk-icon-theme-name=Papirus-Light\n"));
         assert!(!gtk4_light.contains("Breeze-Dark"));
         assert!(gtk4_light.contains("gtk-cursor-theme-size=24\n"));
@@ -3164,9 +3229,9 @@ for path in sys.argv[1:]:
                 assert_eq!(
                     s.gtk_theme,
                     if mode.is_dark() {
-                        "Adwaita-dark"
+                        "Selandia-Dark"
                     } else {
-                        "Adwaita"
+                        "Selandia-Light"
                     }
                 );
                 assert_eq!(

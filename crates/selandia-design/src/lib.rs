@@ -14,7 +14,11 @@ pub mod writers;
 pub use contrast::{
     AnsiPalette, ColorParseError, Rgb, WCAG_AA_NORMAL, WCAG_AAA_NORMAL, WCAG_UI_COMPONENT,
 };
-pub use gtk_css::{GtkVersion, generate_app_gtk_css, generate_shell_gtk4_css};
+pub use gtk_css::{
+    GtkVersion, generate_adaptive_gtk4_user_css, generate_app_gtk_css,
+    generate_clean_gtk3_user_css, generate_named_gtk3_theme_css, generate_named_gtk4_theme_css,
+    generate_shell_gtk4_css,
+};
 pub use i18n::{
     CopyViolation, IntoUiLocale, UiLocale, contains_cjk, is_cjk_char, tr, tr_const, tr_str,
     validate_single_language_copy,
@@ -462,18 +466,18 @@ mod tests {
             .resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
 
         let written = write_cross_app_themes(&theme, &targets, 1.25).expect("atomic write ok");
-        assert_eq!(written.len(), 27);
+        assert_eq!(written.len(), 31);
         for path in &written {
             assert!(path.is_file(), "expected written file {}", path.display());
         }
 
         let gtk3_ini = std::fs::read_to_string(&targets.gtk3_settings_ini).unwrap();
-        assert!(gtk3_ini.contains("gtk-application-prefer-dark-theme=true"));
-        assert!(gtk3_ini.contains("gtk-theme-name=Adwaita-dark"));
+        assert!(!gtk3_ini.contains("gtk-application-prefer-dark-theme"));
+        assert!(gtk3_ini.contains("gtk-theme-name=Selandia-Dark"));
         assert!(gtk3_ini.contains("gtk-icon-theme-name=Papirus-Dark"));
 
         let gtk4_ini = std::fs::read_to_string(&targets.gtk4_settings_ini).unwrap();
-        assert!(gtk4_ini.contains("gtk-application-prefer-dark-theme=true"));
+        assert!(!gtk4_ini.contains("gtk-application-prefer-dark-theme"));
         assert!(gtk4_ini.contains("gtk-icon-theme-name=Papirus-Dark"));
 
         let classicui = std::fs::read_to_string(&targets.fcitx5_classicui_conf).unwrap();
@@ -489,8 +493,17 @@ mod tests {
         assert!(alacritty.contains("[colors.normal]"));
         assert!(alacritty.contains("[colors.bright]"));
 
-        let gtk3 = std::fs::read_to_string(&targets.gtk3_css).unwrap();
-        assert!(gtk3.contains("@define-color theme_bg_color"));
+        let gtk3_dark = std::fs::read_to_string(&targets.gtk3_dark_theme_css).unwrap();
+        assert!(gtk3_dark.contains("@define-color theme_bg_color"));
+        assert!(gtk3_dark.contains("gtk-contained-dark.css"));
+        let gtk3_light = std::fs::read_to_string(&targets.gtk3_light_theme_css).unwrap();
+        assert!(gtk3_light.contains("@define-color theme_bg_color"));
+        assert!(gtk3_light.contains("gtk-contained.css"));
+        let gtk3_user = std::fs::read_to_string(&targets.gtk3_css).unwrap();
+        assert!(!gtk3_user.contains("@define-color theme_bg_color"));
+        let gtk4_user = std::fs::read_to_string(&targets.gtk4_css).unwrap();
+        assert!(gtk4_user.contains("@media (prefers-color-scheme: dark)"));
+        assert!(gtk4_user.contains("@media (prefers-color-scheme: light)"));
 
         let kde = std::fs::read_to_string(&targets.kdeglobals).unwrap();
         assert!(kde.contains("[Colors:Selection]"));
