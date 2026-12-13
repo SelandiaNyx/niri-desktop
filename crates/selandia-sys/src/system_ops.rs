@@ -3102,6 +3102,238 @@ pub fn apply_cpu_affinity_to_pids(pids: &[i32], cpus: &[u32]) -> (usize, usize) 
     (procs_ok, threads_ok)
 }
 
+/// Return `true` if `desktop_id` is the top-level Waydroid container entry (`Waydroid.desktop`).
+pub fn is_waydroid_container_desktop_id(desktop_id: &str) -> bool {
+    desktop_id.trim().eq_ignore_ascii_case("waydroid.desktop")
+}
+
+/// If `desktop_id` is a Waydroid-exported Android sub-app (`waydroid.<android.pkg>.desktop`),
+/// return its lowercase Android package identifier (e.g. `"com.bilibili.azurlane"`).
+pub fn waydroid_subapp_android_package(desktop_id: &str) -> Option<String> {
+    let stem = desktop_id
+        .trim()
+        .strip_suffix(".desktop")
+        .unwrap_or(desktop_id.trim())
+        .to_ascii_lowercase();
+    let rest = stem.strip_prefix("waydroid.")?;
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
+/// Pure helper updating `lxc.cgroup2.cpuset.cpus` inside a Waydroid LXC config string.
+pub fn update_waydroid_lxc_cpuset_text(existing: &str, cpulist: &str) -> String {
+    let mut lines: Vec<&str> = existing
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("lxc.cgroup2.cpuset.cpus") {
+                !rest.trim_start().starts_with('=')
+            } else {
+                true
+            }
+        })
+        .collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    let clean = cpulist.trim();
+    if !clean.is_empty() {
+        out.push_str(&format!("lxc.cgroup2.cpuset.cpus = {clean}\n"));
+    }
+    out
+}
+
+/// Kernel-verified outcome of updating Waydroid LXC container cgroup v2 `cpuset.cpus`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaydroidAffinityOutcome {
+    pub effective_cpuset: Option<String>,
+    pub container_procs: usize,
+    pub lxc_config_updated: bool,
+}
+
+/// Read the active kernel-enforced `cpuset.cpus.effective` of the running Waydroid container (if active).
+pub fn read_waydroid_effective_cpuset() -> Option<String> {
+    fs::read_to_string("/sys/fs/cgroup/lxc.payload.waydroid/cpuset.cpus.effective")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn validate_strict_cpulist(cpus: Option<&[u32]>) -> Result<String, SystemOpsError> {
+    let Some(list) = cpus.filter(|v| !v.is_empty()) else {
+        return Ok(String::new());
+    };
+    if list.iter().any(|&id| (id as usize) >= libc::CPU_SETSIZE as usize) {
+        return Err(SystemOpsError::Validation(
+            "CPU ID exceeds libc::CPU_SETSIZE".into(),
+        ));
+    }
+    let formatted = format_linux_cpulist(list);
+    if !formatted
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, ',' | '-'))
+    {
+        return Err(SystemOpsError::Validation(format!(
+            "invalid cpulist string: {formatted}"
+        )));
+    }
+    Ok(formatted)
+}
+
+const WAYDROID_CPUSET_PKEXEC_SCRIPT: &str = r#"
+cpulist="$1"
+for cg in /sys/fs/cgroup/lxc.payload.waydroid /sys/fs/cgroup/lxc.monitor.waydroid; do
+    if [ -w "$cg/cpuset.cpus" ]; then
+        printf '%s\n' "$cpulist" > "$cg/cpuset.cpus"
+    fi
+done
+if [ -z "$cpulist" ]; then
+    all_cpus="$(cat /sys/devices/system/cpu/online 2>/dev/null || true)"
+    if [ -n "$all_cpus" ] && [ -r /sys/fs/cgroup/lxc.payload.waydroid/cgroup.procs ] && command -v taskset >/dev/null 2>&1; then
+        while IFS= read -r p; do
+            [ -n "$p" ] && taskset -apc "$all_cpus" "$p" >/dev/null 2>&1 || true
+        done < /sys/fs/cgroup/lxc.payload.waydroid/cgroup.procs
+    fi
+fi
+lxc_cfg="/var/lib/waydroid/lxc/waydroid/config"
+if [ -f "$lxc_cfg" ]; then
+    tmp="${lxc_cfg}.selandia-tmp.$$"
+    grep -v -E '^[[:space:]]*lxc\.cgroup2\.cpuset\.cpus[[:space:]]*=' "$lxc_cfg" > "$tmp" || true
+    if [ -n "$cpulist" ]; then
+        printf 'lxc.cgroup2.cpuset.cpus = %s\n' "$cpulist" >> "$tmp"
+    fi
+    chmod 0644 "$tmp"
+    mv -f "$tmp" "$lxc_cfg"
+fi
+if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files waydroid-container.service >/dev/null 2>&1; then
+    systemctl set-property waydroid-container.service "AllowedCPUs=$cpulist" 2>/dev/null || true
+fi
+"#;
+
+/// Apply CPU core affinity to the ENTIRE Waydroid LXC container via Polkit (`pkexec`):
+/// 1. Live-writes `/sys/fs/cgroup/lxc.{payload,monitor}.waydroid/cpuset.cpus` so every running
+///    container daemon (`zygote64`, `system_server`, `surfaceflinger`, `composer`) and every
+///    Android app inside Waydroid moves immediately onto the target cores (and all future
+///    Android apps forked by `zygote` inherit the exact same cpuset!).
+/// 2. Persists `lxc.cgroup2.cpuset.cpus = <cpulist>` in `/var/lib/waydroid/lxc/waydroid/config`
+///    and updates `waydroid-container.service` `AllowedCPUs=` so the binding survives restarts/reboots.
+pub fn apply_waydroid_container_cpu_affinity(
+    cpus: Option<&[u32]>,
+) -> Result<WaydroidAffinityOutcome, SystemOpsError> {
+    if !command_in_path("pkexec") {
+        return Err(SystemOpsError::CommandFailed(
+            "pkexec is not installed for privileged Waydroid cgroup cpuset update".into(),
+        ));
+    }
+    let cpulist = validate_strict_cpulist(cpus)?;
+    let output = std::process::Command::new("pkexec")
+        .args([
+            "/usr/bin/sh",
+            "-euc",
+            WAYDROID_CPUSET_PKEXEC_SCRIPT,
+            "selandia-waydroid-cpuset",
+            &cpulist,
+        ])
+        .stdin(Stdio::null())
+        .output()?;
+
+    if !output.status.success() {
+        let code = output.status.code().unwrap_or(-1);
+        if code == 126 || code == 127 {
+            return Err(SystemOpsError::PermissionDenied(
+                "Polkit authentication cancelled".into(),
+            ));
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(SystemOpsError::CommandFailed(if stderr.is_empty() {
+            format!("pkexec exited with status {code}")
+        } else {
+            stderr
+        }));
+    }
+
+    let effective_cpuset = read_waydroid_effective_cpuset();
+    let container_procs = fs::read_to_string("/sys/fs/cgroup/lxc.payload.waydroid/cgroup.procs")
+        .map(|raw| raw.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0);
+    let lxc_config_updated = Path::new("/var/lib/waydroid/lxc/waydroid/config").is_file();
+
+    Ok(WaydroidAffinityOutcome {
+        effective_cpuset,
+        container_procs,
+        lxc_config_updated,
+    })
+}
+
+const PRIVILEGED_PIDS_TASKSET_SCRIPT: &str = r#"
+cpulist="$1"
+shift
+ok=0
+for p in "$@"; do
+    if taskset -apc "$cpulist" "$p" >/dev/null 2>&1; then
+        ok=$((ok + 1))
+    fi
+done
+printf '%d\n' "$ok"
+"#;
+
+/// Apply CPU affinity via Polkit (`pkexec` + `taskset -apc`) to running processes belonging to
+/// another UID or holding elevated capabilities (e.g. an individual Android app inside Waydroid).
+pub fn apply_privileged_pids_cpu_affinity(
+    pids: &[i32],
+    cpus: &[u32],
+) -> Result<usize, SystemOpsError> {
+    let clean_pids: Vec<String> = pids
+        .iter()
+        .copied()
+        .filter(|&p| p > 1)
+        .map(|p| p.to_string())
+        .collect();
+    if clean_pids.is_empty() {
+        return Ok(0);
+    }
+    if !command_in_path("pkexec") || !command_in_path("taskset") {
+        return Err(SystemOpsError::CommandFailed(
+            "pkexec or taskset is unavailable for privileged PID pinning".into(),
+        ));
+    }
+    let cpulist = validate_strict_cpulist(Some(cpus))?;
+    if cpulist.is_empty() {
+        return Err(SystemOpsError::Validation("empty CPU list".into()));
+    }
+
+    let mut cmd = std::process::Command::new("pkexec");
+    cmd.args([
+        "/usr/bin/sh",
+        "-euc",
+        PRIVILEGED_PIDS_TASKSET_SCRIPT,
+        "selandia-pin-pids",
+        &cpulist,
+    ])
+    .args(&clean_pids)
+    .stdin(Stdio::null());
+
+    let output = cmd.output()?;
+    if !output.status.success() {
+        let code = output.status.code().unwrap_or(-1);
+        if code == 126 || code == 127 {
+            return Err(SystemOpsError::PermissionDenied(
+                "Polkit authentication cancelled".into(),
+            ));
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(SystemOpsError::CommandFailed(stderr));
+    }
+    let count = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(0);
+    Ok(count)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GamingSchedulerStatus {
     pub scx_kernel_supported: bool,
@@ -7056,5 +7288,25 @@ toggle_hud=Shift_R+F12
         set_cpu_affinity_pref(&tmp, "steam.desktop", None).unwrap();
         assert!(!load_cpu_affinity_prefs(&tmp).contains_key("steam.desktop"));
         let _ = fs::remove_dir_all(&tmp);
+
+        // 5. Waydroid container & Android sub-app classifiers + LXC cpuset config editor
+        assert!(is_waydroid_container_desktop_id("Waydroid.desktop"));
+        assert!(is_waydroid_container_desktop_id("waydroid.desktop"));
+        assert!(!is_waydroid_container_desktop_id("waydroid.com.bilibili.azurlane.desktop"));
+        assert_eq!(
+            waydroid_subapp_android_package("waydroid.com.bilibili.azurlane.desktop").as_deref(),
+            Some("com.bilibili.azurlane")
+        );
+        assert_eq!(waydroid_subapp_android_package("Waydroid.desktop"), None);
+
+        let base_lxc = "lxc.uts.name = waydroid\nlxc.init.cmd = /init\n";
+        let pinned = update_waydroid_lxc_cpuset_text(base_lxc, "8-23");
+        assert!(pinned.contains("lxc.cgroup2.cpuset.cpus = 8-23\n"));
+        let updated = update_waydroid_lxc_cpuset_text(&pinned, "0-7");
+        assert!(!updated.contains("8-23"));
+        assert!(updated.contains("lxc.cgroup2.cpuset.cpus = 0-7\n"));
+        let cleared = update_waydroid_lxc_cpuset_text(&updated, "");
+        assert!(!cleared.contains("lxc.cgroup2.cpuset.cpus"));
+        assert!(cleared.contains("lxc.init.cmd = /init"));
     }
 }

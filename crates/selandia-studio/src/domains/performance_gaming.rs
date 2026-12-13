@@ -17,8 +17,11 @@ use selandia_ipc::{DaemonRequest, IpcClient, PerfMode, StudioTab, UiLocale};
 use selandia_sys::{
     CpuCoreClass, CpuTopologyInfo, DesktopAppEntry, GpuLaunchMode, LogicalCpuInfo,
     MangoHudPosition, MangoHudPreset, ProcessEntry, SystemTelemetrySnapshot,
-    apply_cpu_affinity_to_pids, apply_mangohud_preset, format_linux_cpulist, set_cpu_affinity_pref,
-    set_gpu_app_routing_pref, state_root_dir, terminate_user_process,
+    WaydroidAffinityOutcome, apply_cpu_affinity_to_pids, apply_mangohud_preset,
+    apply_privileged_pids_cpu_affinity, apply_waydroid_container_cpu_affinity,
+    format_linux_cpulist, is_waydroid_container_desktop_id, read_waydroid_effective_cpuset,
+    set_cpu_affinity_pref, set_gpu_app_routing_pref, state_root_dir, terminate_user_process,
+    waydroid_subapp_android_package,
 };
 
 use crate::domains::{
@@ -2319,6 +2322,45 @@ fn build_cpu_affinity_popover(
     head.append(&sel_badge);
     root.append(&head);
 
+    let is_waydroid_container = is_waydroid_container_desktop_id(&app.desktop_id);
+    let waydroid_subapp_pkg = waydroid_subapp_android_package(&app.desktop_id);
+    if is_waydroid_container {
+        let live_eff = read_waydroid_effective_cpuset();
+        let note_txt = match (loc, live_eff.as_deref()) {
+            (UiLocale::ZhCn, Some(eff)) => format!(
+                "Waydroid 容器通过 Polkit 实时写入 cgroup cpuset（当前内核生效：{eff}）并持久化到 LXC 配置，覆盖容器内全部安卓进程。"
+            ),
+            (UiLocale::ZhCn, None) => {
+                "Waydroid 容器通过 Polkit 写入 LXC cpuset 配置，启动后对容器内全部安卓进程生效。"
+                    .to_string()
+            }
+            (UiLocale::EnUs, Some(eff)) => format!(
+                "Waydroid container updates live cgroup cpuset (currently {eff}) and LXC config via Polkit for all Android processes."
+            ),
+            (UiLocale::EnUs, None) => {
+                "Waydroid container persists LXC cpuset via Polkit for all Android processes on next start."
+                    .to_string()
+            }
+        };
+        let note_lbl = gtk4::Label::new(Some(&note_txt));
+        note_lbl.add_css_class("nyx-caption");
+        note_lbl.set_halign(gtk4::Align::Start);
+        note_lbl.set_xalign(0.0);
+        note_lbl.set_wrap(true);
+        root.append(&note_lbl);
+    } else if waydroid_subapp_pkg.is_some() {
+        let note_lbl = gtk4::Label::new(Some(tr(
+            loc,
+            "Waydroid 安卓子应用：保存将通过 Polkit 实时绑定当前运行中的安卓进程；若需所有安卓应用持久运行于指定核心，请直接为 Waydroid 容器绑核。",
+            "Waydroid Android app: pins live processes via Polkit; to persist across all Android launches, pin the main Waydroid container entry.",
+        )));
+        note_lbl.add_css_class("nyx-caption");
+        note_lbl.set_halign(gtk4::Align::Start);
+        note_lbl.set_xalign(0.0);
+        note_lbl.set_wrap(true);
+        root.append(&note_lbl);
+    }
+
     // Initial selection set: saved binding or all online CPUs (Auto)
     let initial_selected: HashSet<u32> = cpu_prefs
         .borrow()
@@ -2661,6 +2703,23 @@ fn build_cpu_affinity_popover(
     footer.append(&apply_btn);
     root.append(&footer);
 
+    enum CpuCommitReport {
+        Native {
+            saved: Option<Vec<u32>>,
+            procs_ok: usize,
+            threads_ok: usize,
+        },
+        WaydroidContainer {
+            saved: Option<Vec<u32>>,
+            outcome: WaydroidAffinityOutcome,
+            host_procs_ok: usize,
+        },
+        WaydroidSubapp {
+            saved: Option<Vec<u32>>,
+            pinned_procs: usize,
+        },
+    }
+
     let commit_binding: Rc<dyn Fn(Option<Vec<u32>>)> = {
         let mb_w = menu_btn.clone();
         let pop_w = popover.clone();
@@ -2672,6 +2731,7 @@ fn build_cpu_affinity_popover(
         let rt_c = rt.clone();
         let badge_c = card_badge.clone();
         let coord_c = coord.clone();
+        let subapp_pkg_c = waydroid_subapp_pkg;
 
         Rc::new(move |new_cpus_opt: Option<Vec<u32>>| {
             if rt_c.read_only_mode {
@@ -2689,23 +2749,14 @@ fn build_cpu_affinity_popover(
                 }
             });
 
-            // Update local map + MenuButton appearance immediately
-            match effective_opt {
-                Some(ref list) => {
-                    prefs_r.borrow_mut().insert(desktop_id.clone(), list.clone());
-                    mb_w.add_css_class("active");
-                }
-                None => {
-                    prefs_r.borrow_mut().remove(&desktop_id);
-                    mb_w.remove_css_class("active");
-                }
-            }
-            let new_lbl =
-                format_cpu_binding_button_label(effective_opt.as_deref(), &topo_r, loc);
-            mb_w.set_label(&new_lbl);
             pop_w.popdown();
+            set_badge_state(
+                &badge_c,
+                BadgeKind::Neutral,
+                tr(loc, "应用中…", "Applying..."),
+            );
 
-            // Persist `cpu_affinity_prefs.json` + live-apply to any matching running user processes
+            // Persist `cpu_affinity_prefs.json` + live-apply (Polkit cgroup v2 cpuset for Waydroid!)
             let id_bg = desktop_id.clone();
             let app_bg = app_name.clone();
             let idx_bg = (*idx_r).clone();
@@ -2713,6 +2764,11 @@ fn build_cpu_affinity_popover(
                 .clone()
                 .unwrap_or_else(|| topo_r.all_online_ids.clone());
             let save_opt = effective_opt;
+            let subapp_bg = subapp_pkg_c.clone();
+            let mb_fin = mb_w.clone();
+            let prefs_fin = Rc::clone(&prefs_r);
+            let topo_fin = Rc::clone(&topo_r);
+            let id_fin = desktop_id.clone();
             let badge_fin = badge_c.clone();
             let coord_fin = coord_c.clone();
             let lock = Arc::clone(&rt_c.perf_write_lock);
@@ -2720,7 +2776,72 @@ fn build_cpu_affinity_popover(
             rt_c.spawn_on_main(
                 async move {
                     let _guard = lock.lock().await;
-                    tokio::task::spawn_blocking(move || -> Result<(Option<Vec<u32>>, usize, usize), String> {
+                    tokio::task::spawn_blocking(move || -> Result<CpuCommitReport, String> {
+                        if is_waydroid_container {
+                            let outcome =
+                                apply_waydroid_container_cpu_affinity(save_opt.as_deref())
+                                    .map_err(|e| e.to_string())?;
+                            set_cpu_affinity_pref(&state_root_dir(), &id_bg, save_opt.as_deref())
+                                .map_err(|e| e.to_string())?;
+
+                            let mut sampler = selandia_sys::ProcessSampler::new();
+                            let running = sampler.sample_all_processes();
+                            let host_pids: Vec<i32> = running
+                                .iter()
+                                .filter(|p| {
+                                    p.owned_by_current_user
+                                        && idx_bg.resolve_desktop_id_for_process(p)
+                                            == Some(id_bg.as_str())
+                                })
+                                .map(|p| p.pid)
+                                .collect();
+                            let (host_procs_ok, _) =
+                                if !host_pids.is_empty() && !live_target_cpus.is_empty() {
+                                    apply_cpu_affinity_to_pids(&host_pids, &live_target_cpus)
+                                } else {
+                                    (0, 0)
+                                };
+                            return Ok(CpuCommitReport::WaydroidContainer {
+                                saved: save_opt,
+                                outcome,
+                                host_procs_ok,
+                            });
+                        }
+
+                        if let Some(ref android_pkg) = subapp_bg {
+                            let mut sampler = selandia_sys::ProcessSampler::new();
+                            let running = sampler.sample_all_processes();
+                            let pkg_lower = android_pkg.to_ascii_lowercase();
+                            let matched_pids: Vec<i32> = running
+                                .iter()
+                                .filter(|p| {
+                                    let first = p
+                                        .cmdline
+                                        .split_whitespace()
+                                        .next()
+                                        .unwrap_or("")
+                                        .to_ascii_lowercase();
+                                    first == pkg_lower
+                                        || first.starts_with(&format!("{pkg_lower}:"))
+                                        || idx_bg.resolve_desktop_id_for_process(p)
+                                            == Some(id_bg.as_str())
+                                })
+                                .map(|p| p.pid)
+                                .collect();
+                            let pinned_procs = if !matched_pids.is_empty() && !live_target_cpus.is_empty() {
+                                apply_privileged_pids_cpu_affinity(&matched_pids, &live_target_cpus)
+                                    .map_err(|e| e.to_string())?
+                            } else {
+                                0
+                            };
+                            set_cpu_affinity_pref(&state_root_dir(), &id_bg, save_opt.as_deref())
+                                .map_err(|e| e.to_string())?;
+                            return Ok(CpuCommitReport::WaydroidSubapp {
+                                saved: save_opt,
+                                pinned_procs,
+                            });
+                        }
+
                         set_cpu_affinity_pref(&state_root_dir(), &id_bg, save_opt.as_deref())
                             .map_err(|e| e.to_string())?;
 
@@ -2739,47 +2860,123 @@ fn build_cpu_affinity_popover(
                         } else {
                             (0, 0)
                         };
-                        Ok((save_opt, procs_ok, threads_ok))
+                        Ok(CpuCommitReport::Native {
+                            saved: save_opt,
+                            procs_ok,
+                            threads_ok,
+                        })
                     })
                     .await
                     .map_err(|e| e.to_string())?
                 },
                 move |res| match res {
-                    Ok((saved, procs_ok, threads_ok)) => {
-                        set_badge_state(
-                            &badge_fin,
-                            BadgeKind::Ok,
-                            "cpu_affinity_prefs.json",
-                        );
-                        let msg = match (saved, procs_ok, loc) {
-                            (Some(list), n, UiLocale::ZhCn) if n > 0 => format!(
-                                "已为 {app_bg} 绑定核心 {}（已实时作用于 {n} 个运行中进程 / {threads_ok} 线程）",
-                                format_linux_cpulist(&list)
-                            ),
-                            (Some(list), _, UiLocale::ZhCn) => format!(
-                                "已为 {app_bg} 绑定核心 {}（下次启动生效）",
-                                format_linux_cpulist(&list)
-                            ),
-                            (None, n, UiLocale::ZhCn) if n > 0 => format!(
-                                "已恢复 {app_bg} 为自动调度（已解除 {n} 个运行中进程的绑核）"
-                            ),
-                            (None, _, UiLocale::ZhCn) => {
-                                format!("已恢复 {app_bg} 为自动调度全部 CPU 核心")
+                    Ok(report) => {
+                        let saved_ref = match &report {
+                            CpuCommitReport::Native { saved, .. }
+                            | CpuCommitReport::WaydroidContainer { saved, .. }
+                            | CpuCommitReport::WaydroidSubapp { saved, .. } => saved.as_deref(),
+                        };
+                        match saved_ref {
+                            Some(list) => {
+                                prefs_fin.borrow_mut().insert(id_fin.clone(), list.to_vec());
+                                mb_fin.add_css_class("active");
                             }
-                            (Some(list), n, UiLocale::EnUs) if n > 0 => format!(
-                                "Pinned {app_bg} to CPUs {} (applied live to {n} processes / {threads_ok} threads)",
-                                format_linux_cpulist(&list)
-                            ),
-                            (Some(list), _, UiLocale::EnUs) => format!(
-                                "Pinned {app_bg} to CPUs {} (applies on next launch)",
-                                format_linux_cpulist(&list)
-                            ),
-                            (None, n, UiLocale::EnUs) if n > 0 => format!(
-                                "Reset {app_bg} to automatic CPU scheduling ({n} live processes restored)"
-                            ),
-                            (None, _, UiLocale::EnUs) => {
-                                format!("Reset {app_bg} to automatic CPU scheduling")
+                            None => {
+                                prefs_fin.borrow_mut().remove(&id_fin);
+                                mb_fin.remove_css_class("active");
                             }
+                        }
+                        let new_lbl = format_cpu_binding_button_label(saved_ref, &topo_fin, loc);
+                        mb_fin.set_label(&new_lbl);
+
+                        set_badge_state(&badge_fin, BadgeKind::Ok, "cpu_affinity_prefs.json");
+
+                        let msg = match report {
+                            CpuCommitReport::WaydroidContainer {
+                                saved,
+                                outcome,
+                                host_procs_ok,
+                            } => {
+                                let eff = outcome.effective_cpuset.as_deref().unwrap_or("LXC");
+                                let total_p = outcome.container_procs + host_procs_ok;
+                                match (saved, loc) {
+                                    (Some(list), UiLocale::ZhCn) => format!(
+                                        "Waydroid 容器已切至核心 {}（cgroup 实效：{eff}，覆盖 {total_p} 个容器与会话进程并已持久化）",
+                                        format_linux_cpulist(&list)
+                                    ),
+                                    (None, UiLocale::ZhCn) => format!(
+                                        "Waydroid 容器已恢复自动调度（cgroup 实效：{eff}，共 {total_p} 个进程）"
+                                    ),
+                                    (Some(list), UiLocale::EnUs) => format!(
+                                        "Waydroid container pinned to CPUs {} (cgroup effective: {eff}, {total_p} processes persisted)",
+                                        format_linux_cpulist(&list)
+                                    ),
+                                    (None, UiLocale::EnUs) => format!(
+                                        "Waydroid container reset to automatic scheduling (cgroup effective: {eff})"
+                                    ),
+                                }
+                            }
+                            CpuCommitReport::WaydroidSubapp {
+                                saved,
+                                pinned_procs,
+                            } => match (saved, pinned_procs, loc) {
+                                (Some(list), n, UiLocale::ZhCn) if n > 0 => format!(
+                                    "已通过 Polkit 将运行中的 {app_bg}（{n} 个安卓进程）绑定到核心 {}",
+                                    format_linux_cpulist(&list)
+                                ),
+                                (Some(list), _, UiLocale::ZhCn) => format!(
+                                    "已保存 {app_bg} 核心 {}（当前未运行；建议为 Waydroid 容器统一绑核以覆盖所有安卓应用）",
+                                    format_linux_cpulist(&list)
+                                ),
+                                (None, _, UiLocale::ZhCn) => {
+                                    format!("已恢复 {app_bg} 为自动核心调度")
+                                }
+                                (Some(list), n, UiLocale::EnUs) if n > 0 => format!(
+                                    "Pinned live {app_bg} ({n} Android processes) to CPUs {} via Polkit",
+                                    format_linux_cpulist(&list)
+                                ),
+                                (Some(list), _, UiLocale::EnUs) => format!(
+                                    "Saved CPU binding {} for {app_bg} (not currently running; pin Waydroid container for persistent Android defaults)",
+                                    format_linux_cpulist(&list)
+                                ),
+                                (None, _, UiLocale::EnUs) => {
+                                    format!("Reset {app_bg} to automatic CPU scheduling")
+                                }
+                            },
+                            CpuCommitReport::Native {
+                                saved,
+                                procs_ok,
+                                threads_ok,
+                            } => match (saved, procs_ok, loc) {
+                                (Some(list), n, UiLocale::ZhCn) if n > 0 => format!(
+                                    "已为 {app_bg} 绑定核心 {}（已实时作用于 {n} 个运行中进程 / {threads_ok} 线程）",
+                                    format_linux_cpulist(&list)
+                                ),
+                                (Some(list), _, UiLocale::ZhCn) => format!(
+                                    "已为 {app_bg} 绑定核心 {}（下次启动生效）",
+                                    format_linux_cpulist(&list)
+                                ),
+                                (None, n, UiLocale::ZhCn) if n > 0 => format!(
+                                    "已恢复 {app_bg} 为自动调度（已解除 {n} 个运行中进程的绑核）"
+                                ),
+                                (None, _, UiLocale::ZhCn) => {
+                                    format!("已恢复 {app_bg} 为自动调度全部 CPU 核心")
+                                }
+                                (Some(list), n, UiLocale::EnUs) if n > 0 => format!(
+                                    "Pinned {app_bg} to CPUs {} (applied live to {n} processes / {threads_ok} threads)",
+                                    format_linux_cpulist(&list)
+                                ),
+                                (Some(list), _, UiLocale::EnUs) => format!(
+                                    "Pinned {app_bg} to CPUs {} (applies on next launch)",
+                                    format_linux_cpulist(&list)
+                                ),
+                                (None, n, UiLocale::EnUs) if n > 0 => format!(
+                                    "Reset {app_bg} to automatic CPU scheduling ({n} live processes restored)"
+                                ),
+                                (None, _, UiLocale::EnUs) => {
+                                    format!("Reset {app_bg} to automatic CPU scheduling")
+                                }
+                            },
                         };
                         coord_fin.toast(&msg);
                     }
@@ -2787,12 +2984,23 @@ fn build_cpu_affinity_popover(
                         set_badge_state(
                             &badge_fin,
                             BadgeKind::Err,
-                            tr(loc, "保存失败", "Save Failed"),
+                            tr(loc, "未生效", "Not Applied"),
                         );
-                        coord_fin.toast(&match loc {
-                            UiLocale::ZhCn => format!("保存 CPU 绑核配置失败：{err}"),
-                            UiLocale::EnUs => format!("Failed saving CPU affinity: {err}"),
-                        });
+                        let is_cancel = err.contains("cancelled");
+                        let msg = if is_cancel {
+                            tr(
+                                loc,
+                                "已取消 Polkit 授权，容器核心绑定未变更。",
+                                "Polkit authentication cancelled; CPU binding unchanged.",
+                            )
+                            .to_string()
+                        } else {
+                            match loc {
+                                UiLocale::ZhCn => format!("保存 CPU 绑核配置失败：{err}"),
+                                UiLocale::EnUs => format!("Failed saving CPU affinity: {err}"),
+                            }
+                        };
+                        coord_fin.toast(&msg);
                     }
                 },
             );
