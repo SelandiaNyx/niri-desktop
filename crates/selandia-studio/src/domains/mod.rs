@@ -393,6 +393,15 @@ fn contains_at_token_boundary(haystack: &str, needle: &str) -> bool {
     false
 }
 
+#[derive(Debug, Clone)]
+struct IndexedAppMeta {
+    prio: u8,
+    desktop_id: String,
+    icon: Option<String>,
+    name_en: String,
+    name_zh: Option<String>,
+}
+
 /// Fast O(1) priority-ranked lookup index mapping running processes and Arch packages
 /// to their installed `.desktop` application icons and localized display names.
 ///
@@ -401,16 +410,16 @@ fn contains_at_token_boundary(haystack: &str, needle: &str) -> bool {
 /// hijack the host runtime (`waydroid`) or native host apps (`google-chrome`).
 #[derive(Debug, Clone, Default)]
 pub struct DesktopAppIndex {
-    by_key: HashMap<String, (u8, Option<String>, String, Option<String>)>,
+    by_key: HashMap<String, IndexedAppMeta>,
 }
 
 impl DesktopAppIndex {
     pub fn from_apps(apps: &[DesktopAppEntry]) -> Self {
-        let mut by_key: HashMap<String, (u8, Option<String>, String, Option<String>)> =
-            HashMap::with_capacity(apps.len() * 4);
+        let mut by_key: HashMap<String, IndexedAppMeta> = HashMap::with_capacity(apps.len() * 4);
 
         let mut insert_key = |key: String,
                               prio: u8,
+                              desktop_id: &str,
                               val: &(Option<String>, String, Option<String>)| {
             if key.is_empty() {
                 return;
@@ -418,43 +427,55 @@ impl DesktopAppIndex {
             by_key
                 .entry(key)
                 .and_modify(|existing| {
-                    let better_prio = prio > existing.0;
+                    let better_prio = prio > existing.prio;
                     let same_prio_gains_icon =
-                        prio == existing.0 && existing.1.is_none() && val.0.is_some();
+                        prio == existing.prio && existing.icon.is_none() && val.0.is_some();
                     if better_prio || same_prio_gains_icon {
-                        *existing = (prio, val.0.clone(), val.1.clone(), val.2.clone());
+                        *existing = IndexedAppMeta {
+                            prio,
+                            desktop_id: desktop_id.to_string(),
+                            icon: val.0.clone(),
+                            name_en: val.1.clone(),
+                            name_zh: val.2.clone(),
+                        };
                     }
                 })
-                .or_insert_with(|| (prio, val.0.clone(), val.1.clone(), val.2.clone()));
+                .or_insert_with(|| IndexedAppMeta {
+                    prio,
+                    desktop_id: desktop_id.to_string(),
+                    icon: val.0.clone(),
+                    name_en: val.1.clone(),
+                    name_zh: val.2.clone(),
+                });
         };
 
         for app in apps {
             let val = (app.icon.clone(), app.name_en.clone(), app.name_zh.clone());
-            let stem = app
-                .desktop_id
+            let did = app.desktop_id.as_str();
+            let stem = did
                 .strip_suffix(".desktop")
-                .unwrap_or(&app.desktop_id)
+                .unwrap_or(did)
                 .to_ascii_lowercase();
 
             // Waydroid-exported Android sub-apps (`Exec=waydroid app launch <android.pkg>` or
             // `desktop_id` = `waydroid.<pkg>.desktop`) must ONLY index their own desktop_id
             // and exact Android package ID — never hijack `"waydroid"` or host app names like `"chrome"`.
             if let Some(android_pkg) = extract_waydroid_subapp_package(app, &stem) {
-                insert_key(stem, 90, &val);
+                insert_key(stem, 90, did, &val);
                 if !android_pkg.is_empty() {
-                    insert_key(android_pkg, 95, &val);
+                    insert_key(android_pkg, 95, did, &val);
                 }
                 continue;
             }
 
             // 1. Exact desktop_id stem (highest precedence, e.g. `waydroid`, `google-chrome`, `alacritty`)
-            insert_key(stem.clone(), 100, &val);
+            insert_key(stem.clone(), 100, did, &val);
 
             // 2. StartupWMClass (non-generic)
             if let Some(ref wm) = app.startup_wm_class {
                 let wm_l = wm.trim().to_ascii_lowercase();
                 if !wm_l.is_empty() && !is_generic_app_token(&wm_l) {
-                    insert_key(wm_l, 85, &val);
+                    insert_key(wm_l, 85, did, &val);
                 }
             }
 
@@ -467,11 +488,11 @@ impl DesktopAppIndex {
                 } else {
                     80
                 };
-                insert_key(bin.clone(), prio, &val);
+                insert_key(bin.clone(), prio, did, &val);
                 if let Some(stripped) = strip_common_bin_suffix(&bin)
                     && !is_generic_app_token(stripped)
                 {
-                    insert_key(stripped.to_string(), prio.saturating_sub(5), &val);
+                    insert_key(stripped.to_string(), prio.saturating_sub(5), did, &val);
                 }
             }
 
@@ -481,7 +502,7 @@ impl DesktopAppIndex {
                 && last_seg.len() >= 2
                 && !is_generic_app_token(last_seg)
             {
-                insert_key(last_seg.to_string(), 70, &val);
+                insert_key(last_seg.to_string(), 70, did, &val);
             }
 
             // 5. Single-word English name (lowest precedence, skipping generic words)
@@ -490,18 +511,13 @@ impl DesktopAppIndex {
                 && !lower_en.contains(' ')
                 && !is_generic_app_token(&lower_en)
             {
-                insert_key(lower_en, 60, &val);
+                insert_key(lower_en, 60, did, &val);
             }
         }
         Self { by_key }
     }
 
-    /// Resolve `(icon_spec, friendly_display_name)` for a live `/proc` process entry.
-    pub fn resolve_for_process(
-        &self,
-        proc: &ProcessEntry,
-        locale: UiLocale,
-    ) -> (Option<String>, Option<String>) {
+    fn resolve_meta_for_process(&self, proc: &ProcessEntry) -> Option<&IndexedAppMeta> {
         let mut candidates: Vec<String> = Vec::with_capacity(8);
         let cmd_tokens: Vec<String> = proc
             .cmdline
@@ -597,21 +613,40 @@ impl DesktopAppIndex {
         }
 
         for key in &candidates {
-            if let Some((_, icon, name_en, name_zh)) = self.by_key.get(key) {
-                let friendly = if locale.is_zh() {
-                    name_zh
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or(name_en.as_str())
-                        .to_string()
-                } else {
-                    name_en.clone()
-                };
-                return (icon.clone(), Some(friendly));
+            if let Some(meta) = self.by_key.get(key) {
+                return Some(meta);
             }
         }
+        None
+    }
 
-        // Semantic fallback icon for CLI/system/daemon processes with no `.desktop` file
+    /// Resolve the matched `.desktop` ID for a running `/proc` process entry (used for live CPU re-pinning).
+    pub fn resolve_desktop_id_for_process(&self, proc: &ProcessEntry) -> Option<&str> {
+        self.resolve_meta_for_process(proc)
+            .map(|m| m.desktop_id.as_str())
+    }
+
+    /// Resolve `(icon_spec, friendly_display_name)` for a live `/proc` process entry.
+    pub fn resolve_for_process(
+        &self,
+        proc: &ProcessEntry,
+        locale: UiLocale,
+    ) -> (Option<String>, Option<String>) {
+        if let Some(meta) = self.resolve_meta_for_process(proc) {
+            let friendly = if locale.is_zh() {
+                meta.name_zh
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(meta.name_en.as_str())
+                    .to_string()
+            } else {
+                meta.name_en.clone()
+            };
+            return (meta.icon.clone(), Some(friendly));
+        }
+
+        let comm_lower = proc.name.trim().to_ascii_lowercase();
+        let cmd_lower = proc.cmdline.to_ascii_lowercase();
         let fallback_icon = semantic_process_icon(&comm_lower, &cmd_lower);
         (fallback_icon.map(ToOwned::to_owned), None)
     }
@@ -622,7 +657,9 @@ impl DesktopAppIndex {
         let stripped = strip_common_pkg_suffix(&lower);
 
         for candidate in [lower.as_str(), stripped] {
-            if let Some((_, Some(icon), _, _)) = self.by_key.get(candidate) {
+            if let Some(meta) = self.by_key.get(candidate)
+                && let Some(ref icon) = meta.icon
+            {
                 return icon.clone();
             }
         }
@@ -669,7 +706,9 @@ impl DesktopAppIndex {
             _ => None,
         };
         if let Some(a) = alias {
-            if let Some((_, Some(icon), _, _)) = self.by_key.get(&a.to_ascii_lowercase()) {
+            if let Some(meta) = self.by_key.get(&a.to_ascii_lowercase())
+                && let Some(ref icon) = meta.icon
+            {
                 return icon.clone();
             }
             return a.to_string();

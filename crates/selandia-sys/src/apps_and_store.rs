@@ -667,14 +667,31 @@ fn build_app_launch_spec(
 
 /// Spawn a `.desktop` application isolated from `selandia-shell.service`'s cgroup (`systemd-run
 /// --user --scope --slice=app.slice` when user systemd is active, with `setsid` fallback),
-/// wrapping `Terminal=true` apps in the user's installed terminal emulator and applying iGPU/dGPU routing.
+/// wrapping `Terminal=true` apps in the user's installed terminal emulator, applying iGPU/dGPU
+/// routing, and honoring any per-app CPU core binding saved in `cpu_affinity_prefs.json`.
 pub fn launch_desktop_app(
     app: &DesktopAppEntry,
     gpu_override: GpuLaunchMode,
 ) -> Result<u32, AppsStoreError> {
+    let saved_cpus = crate::system_ops::load_cpu_affinity_prefs(&state_root_dir())
+        .remove(&app.desktop_id);
+    launch_desktop_app_with_affinity(app, gpu_override, saved_cpus.as_deref())
+}
+
+/// Spawn a `.desktop` application with explicit optional CPU affinity (`sched_setaffinity`
+/// applied safely inside post-fork `pre_exec`, inherited cleanly across `systemd-run --scope`).
+pub fn launch_desktop_app_with_affinity(
+    app: &DesktopAppEntry,
+    gpu_override: GpuLaunchMode,
+    cpu_affinity: Option<&[u32]>,
+) -> Result<u32, AppsStoreError> {
     let env_path = env::var_os("PATH");
     let path_str = env_path.as_ref().and_then(|p| p.to_str());
     let spec = build_app_launch_spec(app, gpu_override, path_str, user_systemd_is_active())?;
+
+    let cpu_mask: Option<libc::cpu_set_t> = cpu_affinity
+        .filter(|list| !list.is_empty())
+        .and_then(|list| crate::system_ops::build_libc_cpu_set(list).ok());
 
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
@@ -692,10 +709,18 @@ pub fn launch_desktop_app(
         cmd.env(k, v);
     }
 
-    // SAFETY: `setsid()` is async-signal-safe in POSIX post-fork `pre_exec`.
+    // SAFETY: `setsid()` and `sched_setaffinity()` with a pre-built stack `cpu_set_t`
+    // are async-signal-safe with zero heap allocation in post-fork `pre_exec`.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             let _ = libc::setsid();
+            if let Some(ref mask) = cpu_mask {
+                let _ = libc::sched_setaffinity(
+                    0,
+                    std::mem::size_of::<libc::cpu_set_t>(),
+                    mask,
+                );
+            }
             Ok(())
         });
     }
@@ -2101,6 +2126,66 @@ Exec=alacritty msg create-window
             .expect("must not panic without a Tokio reactor")
             .expect("spawning /usr/bin/true should succeed");
         assert!(pid > 0);
+    }
+
+    #[test]
+    fn launch_desktop_app_with_affinity_pins_child_cpus_allowed_list() {
+        let out_file = env::temp_dir().join(format!(
+            "selandia-launch-affinity-{}.txt",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&out_file);
+
+        let entry = DesktopAppEntry {
+            desktop_id: "test-affinity.desktop".into(),
+            desktop_path: PathBuf::from("/usr/share/applications/test-affinity.desktop"),
+            name_en: "Affinity Probe".into(),
+            name_zh: None,
+            generic_name: None,
+            comment_en: None,
+            comment_zh: None,
+            icon: None,
+            exec_raw: format!("/bin/sh -c \"grep Cpus_allowed_list /proc/self/status > {}\"", out_file.display()),
+            exec_argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!(
+                    "grep Cpus_allowed_list /proc/self/status > '{}'",
+                    out_file.display()
+                ),
+            ],
+            working_dir: None,
+            terminal: false,
+            categories: vec![],
+            keywords: vec![],
+            startup_wm_class: None,
+            prefers_dgpu: false,
+        };
+
+        let pid = launch_desktop_app_with_affinity(&entry, GpuLaunchMode::Auto, Some(&[0]))
+            .expect("launch with CPU 0 affinity");
+        assert!(pid > 0);
+
+        let mut content = String::new();
+        for _ in 0..40 {
+            if let Ok(raw) = fs::read_to_string(&out_file)
+                && !raw.trim().is_empty()
+            {
+                content = raw;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let _ = fs::remove_file(&out_file);
+
+        let allowed = content
+            .split_once(':')
+            .map(|(_, v)| v.trim())
+            .unwrap_or("");
+        assert_eq!(
+            allowed, "0",
+            "expected child Cpus_allowed_list to be pinned to CPU 0, got: {content:?}"
+        );
     }
 
     #[test]

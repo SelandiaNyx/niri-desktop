@@ -518,6 +518,33 @@ button.nyx-subcard.selected {{
   opacity: 0.45;
 }}
 
+menubutton.nyx-cpu-menu > button {{
+  background-color: var(--nyx-surface-high);
+  color: var(--nyx-ink);
+  border: 1px solid var(--nyx-hairline-strong);
+  border-radius: {pill_r}px;
+  padding: 4px 10px;
+  min-height: 28px;
+  font-weight: 600;
+  {motion}
+}}
+
+menubutton.nyx-cpu-menu > button:hover {{
+  border-color: var(--nyx-accent);
+  color: var(--nyx-ink);
+}}
+
+menubutton.nyx-cpu-menu.active > button {{
+  background-color: var(--nyx-accent);
+  color: var(--nyx-on-accent);
+  border-color: var(--nyx-accent);
+  font-weight: 700;
+}}
+
+.nyx-cpu-popover-body {{
+  padding: 6px;
+}}
+
 .nyx-swatch-chip {{
   background-color: var(--nyx-sunken);
   border: 1px solid var(--nyx-hairline-strong);

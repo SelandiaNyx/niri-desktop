@@ -2622,6 +2622,486 @@ pub fn set_gpu_app_routing_pref(
     Ok(())
 }
 
+/// Classification of a Linux logical CPU thread in hybrid and/or SMT architectures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CpuCoreClass {
+    /// Primary hardware thread on a Performance core (or primary physical core on homogeneous CPUs).
+    Performance,
+    /// Primary hardware thread on an Efficiency / Low-Power Efficiency core.
+    Efficiency,
+    /// Secondary Hyper-Threading / SMT sibling thread (`cpu_id != min(thread_siblings_list)`).
+    HyperThread,
+}
+
+/// Metadata for a single logical Linux CPU thread discovered from sysfs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogicalCpuInfo {
+    pub cpu_id: u32,
+    pub physical_core_id: u32,
+    pub sibling_primary_cpu: u32,
+    pub class: CpuCoreClass,
+    pub parent_is_efficiency: bool,
+    pub max_freq_khz: Option<u32>,
+    pub online: bool,
+}
+
+/// Complete host CPU topology categorized into P-Cores, E-Cores, and Hyper-Threading (SMT) threads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuTopologyInfo {
+    pub model_name: String,
+    pub cpus: Vec<LogicalCpuInfo>,
+    pub p_core_ids: Vec<u32>,
+    pub e_core_ids: Vec<u32>,
+    pub ht_thread_ids: Vec<u32>,
+    pub all_online_ids: Vec<u32>,
+    pub is_hybrid: bool,
+    pub has_smt: bool,
+}
+
+impl CpuTopologyInfo {
+    /// All online primary physical threads (P-Cores + E-Cores, excluding SMT/HT siblings).
+    pub fn physical_core_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self
+            .p_core_ids
+            .iter()
+            .chain(self.e_core_ids.iter())
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// All online P-Core primary threads plus any Hyper-Threading siblings belonging to P-Cores.
+    pub fn p_cores_with_ht_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self
+            .cpus
+            .iter()
+            .filter(|c| {
+                c.online
+                    && (c.class == CpuCoreClass::Performance
+                        || (c.class == CpuCoreClass::HyperThread && !c.parent_is_efficiency))
+            })
+            .map(|c| c.cpu_id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+}
+
+/// Parse a Linux kernel cpulist string (e.g. `"0-7,12,14-15"`) into sorted unique CPU IDs.
+pub fn parse_linux_cpulist(spec: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for part in spec.trim().split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = p.split_once('-') {
+            if let (Ok(start), Ok(end)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>())
+                && start <= end
+                && end.saturating_sub(start) <= 4096
+            {
+                for id in start..=end {
+                    out.push(id);
+                }
+            }
+        } else if let Ok(single) = p.parse::<u32>() {
+            out.push(single);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Format CPU IDs into compact Linux cpulist notation (e.g. `&[0,1,2,3,8,9]` -> `"0-3,8-9"`).
+pub fn format_linux_cpulist(cpus: &[u32]) -> String {
+    if cpus.is_empty() {
+        return String::new();
+    }
+    let mut sorted = cpus.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut ranges: Vec<String> = Vec::new();
+    let mut start = sorted[0];
+    let mut prev = sorted[0];
+    for &id in &sorted[1..] {
+        if id == prev.saturating_add(1) {
+            prev = id;
+        } else {
+            if start == prev {
+                ranges.push(start.to_string());
+            } else {
+                ranges.push(format!("{start}-{prev}"));
+            }
+            start = id;
+            prev = id;
+        }
+    }
+    if start == prev {
+        ranges.push(start.to_string());
+    } else {
+        ranges.push(format!("{start}-{prev}"));
+    }
+    ranges.join(",")
+}
+
+/// Raw sysfs snapshot for one logical CPU passed to [`classify_cpu_topology_entries`].
+#[derive(Debug, Clone)]
+pub struct RawCpuTopologySample {
+    pub cpu_id: u32,
+    pub physical_core_id: u32,
+    pub thread_siblings: Vec<u32>,
+    pub max_freq_khz: Option<u32>,
+    pub online: bool,
+}
+
+/// Pure deterministic classifier turning raw sysfs CPU samples + optional Intel hybrid PMU masks
+/// (`cpu_core/cpus` & `cpu_atom/cpus`) into a [`CpuTopologyInfo`].
+pub fn classify_cpu_topology_entries(
+    model_name: String,
+    mut samples: Vec<RawCpuTopologySample>,
+    pmu_p_cpus: &[u32],
+    pmu_e_cpus: &[u32],
+) -> CpuTopologyInfo {
+    samples.sort_unstable_by_key(|s| s.cpu_id);
+
+    let pmu_p_set: HashSet<u32> = pmu_p_cpus.iter().copied().collect();
+    let pmu_e_set: HashSet<u32> = pmu_e_cpus.iter().copied().collect();
+    let has_pmu_hybrid = !pmu_p_set.is_empty() && !pmu_e_set.is_empty();
+
+    // Fallback hybrid detection via max frequency spread (>= 200 MHz) when hybrid PMU sysfs is absent
+    let freq_cutoff_khz: Option<u32> = if !has_pmu_hybrid {
+        let freqs: Vec<u32> = samples
+            .iter()
+            .filter(|s| s.online)
+            .filter_map(|s| s.max_freq_khz)
+            .collect();
+        match (freqs.iter().copied().max(), freqs.iter().copied().min()) {
+            (Some(hi), Some(lo)) if hi.saturating_sub(lo) >= 200_000 => Some(hi.saturating_sub(150_000)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let mut cpus = Vec::with_capacity(samples.len());
+    let mut p_core_ids = Vec::new();
+    let mut e_core_ids = Vec::new();
+    let mut ht_thread_ids = Vec::new();
+    let mut all_online_ids = Vec::new();
+
+    for s in samples {
+        let mut sibs = s.thread_siblings;
+        if sibs.is_empty() {
+            sibs.push(s.cpu_id);
+        } else {
+            sibs.sort_unstable();
+            sibs.dedup();
+        }
+        let primary_sib = sibs[0];
+        let is_smt_sibling = sibs.len() >= 2 && s.cpu_id != primary_sib;
+
+        let is_eff = if has_pmu_hybrid {
+            pmu_e_set.contains(&s.cpu_id)
+                || (is_smt_sibling && pmu_e_set.contains(&primary_sib))
+        } else if !pmu_e_set.is_empty() {
+            pmu_e_set.contains(&s.cpu_id)
+        } else if let Some(cutoff) = freq_cutoff_khz {
+            s.max_freq_khz.is_some_and(|f| f < cutoff)
+        } else {
+            false
+        };
+
+        let class = if is_smt_sibling {
+            CpuCoreClass::HyperThread
+        } else if is_eff {
+            CpuCoreClass::Efficiency
+        } else {
+            CpuCoreClass::Performance
+        };
+
+        if s.online {
+            all_online_ids.push(s.cpu_id);
+            match class {
+                CpuCoreClass::Performance => p_core_ids.push(s.cpu_id),
+                CpuCoreClass::Efficiency => e_core_ids.push(s.cpu_id),
+                CpuCoreClass::HyperThread => ht_thread_ids.push(s.cpu_id),
+            }
+        }
+
+        cpus.push(LogicalCpuInfo {
+            cpu_id: s.cpu_id,
+            physical_core_id: s.physical_core_id,
+            sibling_primary_cpu: primary_sib,
+            class,
+            parent_is_efficiency: is_eff,
+            max_freq_khz: s.max_freq_khz,
+            online: s.online,
+        });
+    }
+
+    let is_hybrid = !p_core_ids.is_empty() && !e_core_ids.is_empty();
+    let has_smt = !ht_thread_ids.is_empty();
+
+    CpuTopologyInfo {
+        model_name,
+        cpus,
+        p_core_ids,
+        e_core_ids,
+        ht_thread_ids,
+        all_online_ids,
+        is_hybrid,
+        has_smt,
+    }
+}
+
+/// Zero-spawn Linux sysfs detector for host CPU P-Cores, E-Cores, and Hyper-Threading (SMT) threads.
+pub fn detect_cpu_topology() -> CpuTopologyInfo {
+    let model_name = fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|raw| {
+            raw.lines().find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("model name") {
+                    let val = v.trim();
+                    (!val.is_empty()).then(|| val.to_string())
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_else(|| "Linux CPU".to_string());
+
+    let pmu_p = fs::read_to_string("/sys/devices/cpu_core/cpus")
+        .map(|s| parse_linux_cpulist(&s))
+        .unwrap_or_default();
+    let mut pmu_e = fs::read_to_string("/sys/devices/cpu_atom/cpus")
+        .map(|s| parse_linux_cpulist(&s))
+        .unwrap_or_default();
+    if let Ok(lp) = fs::read_to_string("/sys/devices/cpu_lowpower/cpus") {
+        pmu_e.extend(parse_linux_cpulist(&lp));
+        pmu_e.sort_unstable();
+        pmu_e.dedup();
+    }
+
+    let mut samples = Vec::new();
+    if let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(id_str) = name_str.strip_prefix("cpu") else {
+                continue;
+            };
+            if id_str.is_empty() || !id_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(cpu_id) = id_str.parse::<u32>() else {
+                continue;
+            };
+            let dir = entry.path();
+            let online = fs::read_to_string(dir.join("online"))
+                .map(|s| s.trim() != "0")
+                .unwrap_or(true);
+            let physical_core_id = fs::read_to_string(dir.join("topology/core_id"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(cpu_id);
+            let thread_siblings = fs::read_to_string(dir.join("topology/thread_siblings_list"))
+                .or_else(|_| fs::read_to_string(dir.join("topology/core_cpus_list")))
+                .map(|s| parse_linux_cpulist(&s))
+                .unwrap_or_else(|_| vec![cpu_id]);
+            let max_freq_khz = fs::read_to_string(dir.join("cpufreq/cpuinfo_max_freq"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok());
+
+            samples.push(RawCpuTopologySample {
+                cpu_id,
+                physical_core_id,
+                thread_siblings,
+                max_freq_khz,
+                online,
+            });
+        }
+    }
+
+    classify_cpu_topology_entries(model_name, samples, &pmu_p, &pmu_e)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CpuAffinityJsonRecord {
+    cpus: Vec<u32>,
+    updated_at_ms: u64,
+}
+
+/// Load per-application CPU core affinity rules (`desktop_id -> sorted logical CPU IDs`)
+/// from `cpu_affinity_prefs.json`.
+pub fn load_cpu_affinity_prefs(state_dir: &Path) -> HashMap<String, Vec<u32>> {
+    let path = state_dir.join("cpu_affinity_prefs.json");
+    let Ok(bytes) = fs::read(path) else {
+        return HashMap::new();
+    };
+    let Ok(raw) = serde_json::from_slice::<HashMap<String, CpuAffinityJsonRecord>>(&bytes) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::with_capacity(raw.len());
+    for (desktop_id, rec) in raw {
+        let mut cpus = rec.cpus;
+        cpus.sort_unstable();
+        cpus.dedup();
+        if !cpus.is_empty() {
+            map.insert(desktop_id, cpus);
+        }
+    }
+    map
+}
+
+/// Update or remove (`cpus = None` or empty) a per-application CPU core binding rule
+/// in `cpu_affinity_prefs.json`.
+pub fn set_cpu_affinity_pref(
+    state_dir: &Path,
+    desktop_id: &str,
+    cpus: Option<&[u32]>,
+) -> Result<(), SystemOpsError> {
+    let mut current = load_cpu_affinity_prefs(state_dir);
+    match cpus {
+        Some(list) if !list.is_empty() => {
+            let mut clean = list.to_vec();
+            clean.sort_unstable();
+            clean.dedup();
+            if clean.iter().any(|&id| (id as usize) >= libc::CPU_SETSIZE as usize) {
+                return Err(SystemOpsError::Validation(
+                    "CPU ID exceeds libc::CPU_SETSIZE".into(),
+                ));
+            }
+            current.insert(desktop_id.to_string(), clean);
+        }
+        _ => {
+            current.remove(desktop_id);
+        }
+    }
+
+    let now_ms = current_unix_ms();
+    let mut serialized: HashMap<String, CpuAffinityJsonRecord> = HashMap::with_capacity(current.len());
+    for (k, v) in current {
+        serialized.insert(
+            k,
+            CpuAffinityJsonRecord {
+                cpus: v,
+                updated_at_ms: now_ms,
+            },
+        );
+    }
+    let mut bytes = serde_json::to_vec_pretty(&serialized)?;
+    bytes.push(b'\n');
+    atomic_write_file(&state_dir.join("cpu_affinity_prefs.json"), &bytes, 0o600)?;
+    Ok(())
+}
+
+/// Build a validated `libc::cpu_set_t` bitmask from logical CPU IDs.
+pub fn build_libc_cpu_set(cpus: &[u32]) -> Result<libc::cpu_set_t, SystemOpsError> {
+    if cpus.is_empty() {
+        return Err(SystemOpsError::Validation(
+            "CPU affinity mask must include at least one CPU".into(),
+        ));
+    }
+    // SAFETY: `cpu_set_t` is a plain bitfield struct zero-initialized by `CPU_ZERO`.
+    let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    unsafe { libc::CPU_ZERO(&mut mask) };
+    let mut added = 0_usize;
+    for &id in cpus {
+        if (id as usize) < libc::CPU_SETSIZE as usize {
+            unsafe { libc::CPU_SET(id as usize, &mut mask) };
+            added += 1;
+        }
+    }
+    if added == 0 {
+        return Err(SystemOpsError::Validation(
+            "no valid CPU IDs within libc::CPU_SETSIZE".into(),
+        ));
+    }
+    Ok(mask)
+}
+
+fn read_proc_uid(pid: i32) -> Option<u32> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_whitespace().next()?.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+/// Apply CPU affinity to a running user-owned process and ALL of its threads (`/proc/<pid>/task/*`).
+/// Returns the number of threads updated. Refuses processes owned by other UIDs.
+pub fn apply_cpu_affinity_to_pid(pid: i32, cpus: &[u32]) -> Result<usize, SystemOpsError> {
+    if pid <= 1 {
+        return Err(SystemOpsError::PermissionDenied(format!(
+            "refusing to modify affinity of system PID {pid}"
+        )));
+    }
+    // SAFETY: `geteuid` has no preconditions.
+    let my_uid = unsafe { libc::geteuid() };
+    let target_uid = read_proc_uid(pid).ok_or_else(|| {
+        SystemOpsError::Validation(format!("process {pid} is no longer running"))
+    })?;
+    if target_uid != my_uid {
+        return Err(SystemOpsError::PermissionDenied(format!(
+            "PID {pid} belongs to UID {target_uid}, not active user UID {my_uid}"
+        )));
+    }
+
+    let mask = build_libc_cpu_set(cpus)?;
+    let mut tids: Vec<i32> = Vec::new();
+    if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/task")) {
+        for e in entries.flatten() {
+            if let Ok(tid) = e.file_name().to_string_lossy().parse::<i32>()
+                && tid > 1
+            {
+                tids.push(tid);
+            }
+        }
+    }
+    if tids.is_empty() {
+        tids.push(pid);
+    }
+
+    let mut updated = 0_usize;
+    for tid in tids {
+        // SAFETY: `mask` is initialized via `CPU_ZERO`/`CPU_SET` with matching `size_of`.
+        let rc = unsafe {
+            libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mask)
+        };
+        if rc == 0 {
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
+/// Best-effort live CPU affinity update across multiple user-owned PIDs.
+/// Returns `(processes_updated, threads_updated)`.
+pub fn apply_cpu_affinity_to_pids(pids: &[i32], cpus: &[u32]) -> (usize, usize) {
+    let mut procs_ok = 0_usize;
+    let mut threads_ok = 0_usize;
+    for &pid in pids {
+        if let Ok(t_cnt) = apply_cpu_affinity_to_pid(pid, cpus)
+            && t_cnt > 0
+        {
+            procs_ok += 1;
+            threads_ok += t_cnt;
+        }
+    }
+    (procs_ok, threads_ok)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GamingSchedulerStatus {
     pub scx_kernel_supported: bool,
@@ -6454,6 +6934,127 @@ toggle_hud=Shift_R+F12
             assert_eq!(re_probed.pci_dev.as_deref(), Some("0000:03:00.0"));
         }
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cpu_topology_classifies_p_e_and_hyperthreads_across_architectures() {
+        assert_eq!(parse_linux_cpulist("0-3,8,10-12"), vec![0, 1, 2, 3, 8, 10, 11, 12]);
+        assert_eq!(format_linux_cpulist(&[0, 1, 2, 3, 8, 10, 11, 12]), "0-3,8,10-12");
+
+        // 1. Arrow Lake (8 P-Cores + 16 E-Cores, no HT)
+        let mut arrow_samples = Vec::new();
+        for id in 0..8 {
+            arrow_samples.push(RawCpuTopologySample {
+                cpu_id: id,
+                physical_core_id: id * 4,
+                thread_siblings: vec![id],
+                max_freq_khz: Some(5_600_000),
+                online: true,
+            });
+        }
+        for id in 8..24 {
+            arrow_samples.push(RawCpuTopologySample {
+                cpu_id: id,
+                physical_core_id: id,
+                thread_siblings: vec![id],
+                max_freq_khz: Some(5_000_000),
+                online: true,
+            });
+        }
+        let arrow = classify_cpu_topology_entries(
+            "Intel Core Ultra 7 270K Plus".into(),
+            arrow_samples,
+            &(0..8).collect::<Vec<_>>(),
+            &(8..24).collect::<Vec<_>>(),
+        );
+        assert!(arrow.is_hybrid);
+        assert!(!arrow.has_smt);
+        assert_eq!(arrow.p_core_ids, (0..8).collect::<Vec<_>>());
+        assert_eq!(arrow.e_core_ids, (8..24).collect::<Vec<_>>());
+        assert!(arrow.ht_thread_ids.is_empty());
+
+        // 2. Raptor Lake (4P/8T with P-core Hyper-Threading + 4E)
+        let mut raptor_samples = Vec::new();
+        for p in 0..4_u32 {
+            let primary = p * 2;
+            let ht = primary + 1;
+            raptor_samples.push(RawCpuTopologySample {
+                cpu_id: primary,
+                physical_core_id: p,
+                thread_siblings: vec![primary, ht],
+                max_freq_khz: Some(5_800_000),
+                online: true,
+            });
+            raptor_samples.push(RawCpuTopologySample {
+                cpu_id: ht,
+                physical_core_id: p,
+                thread_siblings: vec![primary, ht],
+                max_freq_khz: Some(5_800_000),
+                online: true,
+            });
+        }
+        for e in 8..12_u32 {
+            raptor_samples.push(RawCpuTopologySample {
+                cpu_id: e,
+                physical_core_id: e,
+                thread_siblings: vec![e],
+                max_freq_khz: Some(4_300_000),
+                online: true,
+            });
+        }
+        let raptor = classify_cpu_topology_entries(
+            "Intel Core i7-14700K".into(),
+            raptor_samples,
+            &(0..8).collect::<Vec<_>>(),
+            &(8..12).collect::<Vec<_>>(),
+        );
+        assert!(raptor.is_hybrid);
+        assert!(raptor.has_smt);
+        assert_eq!(raptor.p_core_ids, vec![0, 2, 4, 6]);
+        assert_eq!(raptor.ht_thread_ids, vec![1, 3, 5, 7]);
+        assert_eq!(raptor.e_core_ids, vec![8, 9, 10, 11]);
+        assert_eq!(raptor.physical_core_ids(), vec![0, 2, 4, 6, 8, 9, 10, 11]);
+        assert_eq!(raptor.p_cores_with_ht_ids(), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+        // 3. Homogeneous SMT CPU (e.g. Ryzen 4C/8T)
+        let mut ryzen_samples = Vec::new();
+        for c in 0..4_u32 {
+            ryzen_samples.push(RawCpuTopologySample {
+                cpu_id: c,
+                physical_core_id: c,
+                thread_siblings: vec![c, c + 4],
+                max_freq_khz: Some(5_050_000),
+                online: true,
+            });
+            ryzen_samples.push(RawCpuTopologySample {
+                cpu_id: c + 4,
+                physical_core_id: c,
+                thread_siblings: vec![c, c + 4],
+                max_freq_khz: Some(5_050_000),
+                online: true,
+            });
+        }
+        let ryzen = classify_cpu_topology_entries("AMD Ryzen".into(), ryzen_samples, &[], &[]);
+        assert!(!ryzen.is_hybrid);
+        assert!(ryzen.has_smt);
+        assert_eq!(ryzen.p_core_ids, vec![0, 1, 2, 3]);
+        assert!(ryzen.e_core_ids.is_empty());
+        assert_eq!(ryzen.ht_thread_ids, vec![4, 5, 6, 7]);
+
+        // 4. Live host detection + cpu_affinity_prefs.json persistence roundtrip
+        let host = detect_cpu_topology();
+        assert!(!host.all_online_ids.is_empty());
+        assert!(!host.p_core_ids.is_empty());
+
+        let tmp = env::temp_dir().join(format!("selandia-cpu-aff-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        set_cpu_affinity_pref(&tmp, "steam.desktop", Some(&[0, 1, 2, 3])).unwrap();
+        let loaded = load_cpu_affinity_prefs(&tmp);
+        assert_eq!(loaded.get("steam.desktop"), Some(&vec![0, 1, 2, 3]));
+        set_cpu_affinity_pref(&tmp, "steam.desktop", None).unwrap();
+        assert!(!load_cpu_affinity_prefs(&tmp).contains_key("steam.desktop"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

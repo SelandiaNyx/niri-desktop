@@ -26,7 +26,7 @@ use selandia_ipc::{
 use selandia_sys::{
     AppearanceConfigFile, ArchPackageReport, AspectCategory, AudioController, AudioSnapshot,
     BluetoothSnapshot, BluezClient, BrightnessController, ConfigFilesManager, ConfigSnapshotMeta,
-    ContainerVirtReport, DefaultAppRole, DesktopAppEntry, DesktopSettingsKdl,
+    ContainerVirtReport, CpuTopologyInfo, DefaultAppRole, DesktopAppEntry, DesktopSettingsKdl,
     GamingSchedulerStatus, GpuLaunchMode, HardwareMonitor, InputSettingsKdl, JournalLogEntry,
     LanguageConfigFile, MangoHudPosition, MangoHudPreset, MangoHudStatus, NetworkManagerClient,
     NetworkStatus, NiriClient, NiriKeybind, NiriOutput, NiriSnapshotManager, NotificationRule,
@@ -36,13 +36,14 @@ use selandia_sys::{
     SystemdServiceInfo, UserCacheInspection, UserDesktopState, WallpaperBackendController,
     WallpaperItem, WallpaperKind, WallpaperLibrarySnapshot, WallpaperResolution, WallpaperSource,
     WallpaperStateFile, WifiAccessPoint, default_color_swatches_json_path,
-    default_mangohud_config_path, default_niri_config_path, detect_optional_tools,
-    inspect_user_caches, list_available_timezones, list_systemd_services,
-    load_gpu_app_routing_prefs, load_swatches_json, load_user_desktop_state, parse_niri_keybinds,
-    probe_arch_packages, probe_containers_and_virt, probe_mangohud_status,
-    probe_remote_and_security, probe_scx_and_gamemode, probe_storage_overview, query_default_apps,
-    query_journalctl_logs, read_system_timezone, run_seven_layer_health_audit, scan_desktop_apps,
-    scan_wallpaper_library, set_system_timezone, state_root_dir,
+    default_mangohud_config_path, default_niri_config_path, detect_cpu_topology,
+    detect_optional_tools, inspect_user_caches, list_available_timezones, list_systemd_services,
+    load_cpu_affinity_prefs, load_gpu_app_routing_prefs, load_swatches_json,
+    load_user_desktop_state, parse_niri_keybinds, probe_arch_packages, probe_containers_and_virt,
+    probe_mangohud_status, probe_remote_and_security, probe_scx_and_gamemode,
+    probe_storage_overview, query_default_apps, query_journalctl_logs, read_system_timezone,
+    run_seven_layer_health_audit, scan_desktop_apps, scan_wallpaper_library, set_system_timezone,
+    state_root_dir,
 };
 
 /// Active visual, structural, and single-language locale state inside Studio.
@@ -187,6 +188,8 @@ pub struct StudioInitialData {
     pub telemetry: Option<SystemTelemetrySnapshot>,
     pub top_cpu_procs: Vec<ProcessEntry>,
     pub gpu_app_prefs: HashMap<String, GpuLaunchMode>,
+    pub cpu_topology: CpuTopologyInfo,
+    pub cpu_affinity_prefs: HashMap<String, Vec<u32>>,
     pub storage_overview: StorageOverview,
     pub cache_inspection: UserCacheInspection,
     pub systemd_services: Vec<SystemdServiceInfo>,
@@ -404,6 +407,7 @@ impl StudioRuntime {
         let color_swatches = Vec::new();
         let notification_rules = Vec::new();
         let gpu_app_prefs = load_gpu_app_routing_prefs(&state_dir);
+        let cpu_affinity_prefs = load_cpu_affinity_prefs(&state_dir);
         let optional_tools = Vec::new();
 
         let system_timezone = read_system_timezone();
@@ -488,6 +492,8 @@ impl StudioRuntime {
             telemetry: None,
             top_cpu_procs: Vec::new(),
             gpu_app_prefs,
+            cpu_topology: CpuTopologyInfo::default(),
+            cpu_affinity_prefs,
             storage_overview: StorageOverview {
                 mounts: Vec::new(),
                 nvme_thermals: Vec::new(),
@@ -1225,6 +1231,7 @@ async fn hydrate_all_domains_async(
         let avail_tz = list_available_timezones();
         let hidraw_devs = selandia_rgb::probe_hidraw_devices().unwrap_or_default();
         let mangohud = probe_mangohud_status();
+        let cpu_topology = detect_cpu_topology();
         (
             wp_lib,
             desktop_apps,
@@ -1236,6 +1243,7 @@ async fn hydrate_all_domains_async(
             avail_tz,
             hidraw_devs,
             mangohud,
+            cpu_topology,
         )
     });
 
@@ -1321,6 +1329,7 @@ async fn hydrate_all_domains_async(
         avail_tz,
         hidraw_devs,
         mangohud,
+        cpu_topology,
     )) = fs_res
     {
         data.wallpaper_library = wp_lib;
@@ -1331,6 +1340,7 @@ async fn hydrate_all_domains_async(
         data.notification_rules = notif_rules;
         data.hidraw_devices = Some(hidraw_devs);
         data.mangohud = mangohud;
+        data.cpu_topology = cpu_topology;
         if pkgs_failed || data.arch_packages.optional_tools.is_empty() {
             data.arch_packages.optional_tools = opt_tools;
         }

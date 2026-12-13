@@ -311,11 +311,11 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::PerformanceGaming,
             card_id: "perf-gpu-routing",
-            zh: "应用级独显与核显渲染分配",
-            en: "Per-Application Discrete / Integrated GPU Routing",
-            sub_zh: "为指定桌面应用分配 Intel Arc B580 独显 dGPU 或核显 iGPU 启动策略",
-            sub_en: "Assign per-application discrete dGPU or integrated iGPU launch preferences",
-            kw: "gpu routing dgpu igpu discrete integrated 独显 核显 显卡分配",
+            zh: "应用级显卡路由与 CPU 核心绑定",
+            en: "Per-Application GPU Routing & CPU Core Affinity",
+            sub_zh: "为已安装软件分配独显/核显策略，并按 P 核、E 核、超线程分类绑定运行 CPU 核心",
+            sub_en: "Assign dGPU/iGPU launch policy and pin apps to P-Cores, E-Cores, or Hyper-Threading CPUs",
+            kw: "gpu routing dgpu igpu discrete integrated cpu affinity core pin p-core e-core ht smt hyperthread taskset 独显 核显 显卡分配 核心绑定 绑核 P核 E核 超线程",
         },
         StaticCardSpec {
             tab: StudioTab::PerformanceGaming,

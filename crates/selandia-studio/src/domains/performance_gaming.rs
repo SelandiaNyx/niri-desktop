@@ -6,7 +6,7 @@
 //! - Idle / Lock / Screen-Off / Suspend Power Timers (`power.json`)
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,9 +15,10 @@ use gtk4::prelude::*;
 use selandia_design::{Rgb, tr};
 use selandia_ipc::{DaemonRequest, IpcClient, PerfMode, StudioTab, UiLocale};
 use selandia_sys::{
-    DesktopAppEntry, GpuLaunchMode, MangoHudPosition, MangoHudPreset, ProcessEntry,
-    SystemTelemetrySnapshot, apply_mangohud_preset, set_gpu_app_routing_pref, state_root_dir,
-    terminate_user_process,
+    CpuCoreClass, CpuTopologyInfo, DesktopAppEntry, GpuLaunchMode, LogicalCpuInfo,
+    MangoHudPosition, MangoHudPreset, ProcessEntry, SystemTelemetrySnapshot,
+    apply_cpu_affinity_to_pids, apply_mangohud_preset, format_linux_cpulist, set_cpu_affinity_pref,
+    set_gpu_app_routing_pref, state_root_dir, terminate_user_process,
 };
 
 use crate::domains::{
@@ -729,29 +730,45 @@ pub fn build_performance_gaming_domain(
     page.append(&cockpit_card);
 
     // ========================================================================
-    // Card 3: Per-Application GPU Routing (`gpu_app_prefs.json` 独显/核显分配)
+    // Card 4: Per-Application GPU Routing & CPU Core Affinity (P / E / Hyper-Threading)
     // ========================================================================
     let (route_card, route_actions, route_body) = build_section_card(
-        tr(loc, "应用级显卡渲染分配", "Per-Application GPU Routing"),
+        tr(
+            loc,
+            "应用级显卡路由与 CPU 核心绑定",
+            "Per-Application GPU Routing & CPU Core Affinity",
+        ),
         Some(tr(
             loc,
-            "为桌面应用程序指定启动时使用独立显卡 (dGPU) 或集成显卡 (iGPU)。",
-            "Assign discrete (dGPU) or integrated graphics (iGPU) launch preferences per desktop application.",
+            "为已安装软件分配独显 (dGPU) / 核显 (iGPU) 并绑定运行 CPU 核心（子菜单自动识别分类 P 核、E 核与超线程），保存后自动作用于后续启动并实时同步到运行中进程。",
+            "Assign dGPU/iGPU preferences and pin installed apps to specific CPU cores grouped by P-Cores, E-Cores, and Hyper-Threading; applies on launch and live to running processes.",
         )),
     );
     coord.register_card("perf-gpu-routing", &scroller, &route_card);
 
     let gpu_prefs_rc: Rc<RefCell<HashMap<String, GpuLaunchMode>>> =
         Rc::new(RefCell::new(initial.gpu_app_prefs.clone()));
+    let cpu_prefs_rc: Rc<RefCell<HashMap<String, Vec<u32>>>> =
+        Rc::new(RefCell::new(initial.cpu_affinity_prefs.clone()));
+    let cpu_topo_rc: Rc<CpuTopologyInfo> = Rc::new(initial.cpu_topology.clone());
+
+    let topo_badge_txt = format_cpu_topology_badge(&cpu_topo_rc, loc);
+    let topo_badge = gtk4::Label::new(Some(&topo_badge_txt));
+    topo_badge.add_css_class("nyx-badge");
+    topo_badge.add_css_class("nyx-badge-accent");
+    topo_badge.add_css_class("nyx-tabular");
+    topo_badge.set_visible(!cpu_topo_rc.all_online_ids.is_empty());
+
     let route_badge = gtk4::Label::new(Some("gpu_app_prefs.json"));
     route_badge.add_css_class("nyx-badge");
+    route_actions.append(&topo_badge);
     route_actions.append(&route_badge);
 
     let route_search = gtk4::SearchEntry::builder()
         .placeholder_text(tr(
             loc,
-            "搜索桌面应用程序名称以设置独显或核显…",
-            "Filter desktop applications to assign dGPU or iGPU...",
+            "搜索桌面应用程序名称以设置显卡路由或绑定 CPU 核心…",
+            "Filter desktop applications to assign GPU routing or bind CPU cores...",
         ))
         .hexpand(true)
         .build();
@@ -766,8 +783,8 @@ pub fn build_performance_gaming_domain(
     let route_scroller = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .min_content_height(220)
-        .max_content_height(380)
+        .min_content_height(240)
+        .max_content_height(400)
         .propagate_natural_height(true)
         .hexpand(true)
         .child(&route_list_box)
@@ -781,7 +798,10 @@ pub fn build_performance_gaming_domain(
         let rt = runtime.clone();
         let coord_c = coord.clone();
         let apps_ref = Rc::clone(&apps_catalog_rc);
+        let idx_ref = Rc::clone(&app_index_rc);
         let prefs_ref = Rc::clone(&gpu_prefs_rc);
+        let cpu_prefs_ref = Rc::clone(&cpu_prefs_rc);
+        let topo_ref = Rc::clone(&cpu_topo_rc);
         let search_w = route_search.clone();
         let list_w = route_list_box;
         let count_w = route_count_lbl;
@@ -857,7 +877,7 @@ pub fn build_performance_gaming_domain(
 
             for app in matched_apps {
                 let desktop_id = app.desktop_id.clone();
-                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                 row.add_css_class("nyx-subcard");
 
                 let icon_w = app_icon_widget(
@@ -874,13 +894,13 @@ pub fn build_performance_gaming_domain(
                 lbl.add_css_class("nyx-nav-title");
                 lbl.add_css_class("nyx-user-content");
                 lbl.set_halign(gtk4::Align::Start);
-                configure_ellipsize(&lbl, 36);
+                configure_ellipsize(&lbl, 30);
 
                 let id_lbl = gtk4::Label::new(Some(&desktop_id));
                 id_lbl.add_css_class("nyx-caption");
                 id_lbl.add_css_class("nyx-user-content");
                 id_lbl.set_halign(gtk4::Align::Start);
-                configure_ellipsize(&id_lbl, 40);
+                configure_ellipsize(&id_lbl, 34);
 
                 text_col.append(&lbl);
                 text_col.append(&id_lbl);
@@ -957,6 +977,59 @@ pub fn build_performance_gaming_domain(
                     });
                 }
 
+                // Per-App CPU Core Affinity Popover Submenu Button (P-Cores / E-Cores / Hyper-Threading)
+                let cur_cpus = cpu_prefs_ref.borrow().get(&desktop_id).cloned();
+                let cpu_btn_label = format_cpu_binding_button_label(
+                    cur_cpus.as_deref(),
+                    &topo_ref,
+                    loc,
+                );
+                let cpu_menu_btn = gtk4::MenuButton::builder()
+                    .label(&cpu_btn_label)
+                    .valign(gtk4::Align::Center)
+                    .build();
+                cpu_menu_btn.add_css_class("nyx-cpu-menu");
+                if cur_cpus.as_ref().is_some_and(|v| !v.is_empty()) {
+                    cpu_menu_btn.add_css_class("active");
+                }
+                set_pointer(&cpu_menu_btn);
+                if rt.read_only_mode {
+                    cpu_menu_btn.set_sensitive(false);
+                    cpu_menu_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+                } else {
+                    cpu_menu_btn.set_tooltip_text(Some(tr(
+                        loc,
+                        "打开 CPU 核心选择子菜单（按 P 核、E 核与超线程分类绑定）",
+                        "Open CPU core selector submenu grouped by P-Cores, E-Cores, and Hyper-Threading",
+                    )));
+                }
+
+                {
+                    let app_owned = app.clone();
+                    let cpu_prefs_c = Rc::clone(&cpu_prefs_ref);
+                    let topo_c = Rc::clone(&topo_ref);
+                    let idx_c = Rc::clone(&idx_ref);
+                    let rt_c = rt.clone();
+                    let badge_c = badge_w.clone();
+                    let coord_done = coord_c.clone();
+
+                    cpu_menu_btn.set_create_popup_func(move |mb| {
+                        let pop = build_cpu_affinity_popover(
+                            mb,
+                            &app_owned,
+                            &topo_c,
+                            &cpu_prefs_c,
+                            &idx_c,
+                            &rt_c,
+                            &badge_c,
+                            &coord_done,
+                            loc,
+                        );
+                        mb.set_popover(Some(&pop));
+                    });
+                }
+
+                row.append(&cpu_menu_btn);
                 list_w.append(&row);
             }
         })
@@ -2096,6 +2169,662 @@ fn mangohud_position_label(pos: MangoHudPosition, locale: UiLocale) -> &'static 
     }
 }
 
+fn format_cpu_topology_badge(topo: &CpuTopologyInfo, locale: UiLocale) -> String {
+    let p = topo.p_core_ids.len();
+    let e = topo.e_core_ids.len();
+    let ht = topo.ht_thread_ids.len();
+    match locale {
+        UiLocale::ZhCn => {
+            if topo.is_hybrid && topo.has_smt {
+                format!("{p} P 核 · {e} E 核 · {ht} 超线程")
+            } else if topo.is_hybrid {
+                format!("{p} P 核 · {e} E 核")
+            } else if topo.has_smt {
+                format!("{p} 物理核 · {ht} 超线程")
+            } else {
+                format!("{} 物理核", topo.all_online_ids.len())
+            }
+        }
+        UiLocale::EnUs => {
+            if topo.is_hybrid && topo.has_smt {
+                format!("{p} P · {e} E · {ht} HT")
+            } else if topo.is_hybrid {
+                format!("{p} P-Cores · {e} E-Cores")
+            } else if topo.has_smt {
+                format!("{p} Physical · {ht} HT")
+            } else {
+                format!("{} Cores", topo.all_online_ids.len())
+            }
+        }
+    }
+}
+
+fn format_cpu_binding_button_label(
+    bound: Option<&[u32]>,
+    topo: &CpuTopologyInfo,
+    locale: UiLocale,
+) -> String {
+    let Some(cpus) = bound.filter(|v| !v.is_empty()) else {
+        return tr(locale, "CPU：自动", "CPU: Auto").to_string();
+    };
+    let mut sorted = cpus.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    if !topo.all_online_ids.is_empty() && sorted == topo.all_online_ids {
+        return tr(locale, "CPU：自动", "CPU: Auto").to_string();
+    }
+    let compact = format_linux_cpulist(&sorted);
+
+    if !topo.p_core_ids.is_empty() && sorted == topo.p_core_ids {
+        return match locale {
+            UiLocale::ZhCn => format!("P 核 ({compact})"),
+            UiLocale::EnUs => format!("P-Cores ({compact})"),
+        };
+    }
+    if !topo.e_core_ids.is_empty() && sorted == topo.e_core_ids {
+        return match locale {
+            UiLocale::ZhCn => format!("E 核 ({compact})"),
+            UiLocale::EnUs => format!("E-Cores ({compact})"),
+        };
+    }
+    if topo.has_smt && !topo.ht_thread_ids.is_empty() && sorted == topo.ht_thread_ids {
+        return match locale {
+            UiLocale::ZhCn => format!("超线程 ({compact})"),
+            UiLocale::EnUs => format!("HT ({compact})"),
+        };
+    }
+    if topo.has_smt && !topo.p_core_ids.is_empty() && sorted == topo.p_cores_with_ht_ids() {
+        return format!("P+HT ({compact})");
+    }
+    if topo.has_smt && sorted == topo.physical_core_ids() {
+        return match locale {
+            UiLocale::ZhCn => format!("物理核 ({})", sorted.len()),
+            UiLocale::EnUs => format!("Physical ({})", sorted.len()),
+        };
+    }
+    if compact.len() <= 11 {
+        match locale {
+            UiLocale::ZhCn => format!("CPU：{compact}"),
+            UiLocale::EnUs => format!("CPU: {compact}"),
+        }
+    } else {
+        match locale {
+            UiLocale::ZhCn => format!("CPU：{} 核", sorted.len()),
+            UiLocale::EnUs => format!("CPU: {} cores", sorted.len()),
+        }
+    }
+}
+
+fn format_freq_ghz(khz_opt: Option<u32>) -> Option<String> {
+    let khz = khz_opt?;
+    if khz == 0 {
+        return None;
+    }
+    Some(format!("{:.1} GHz", f64::from(khz) / 1_000_000.0))
+}
+
+type CpuSelectionFn = Rc<dyn Fn(&[u32])>;
+
+#[allow(clippy::too_many_arguments)]
+fn build_cpu_affinity_popover(
+    menu_btn: &gtk4::MenuButton,
+    app: &DesktopAppEntry,
+    topo: &Rc<CpuTopologyInfo>,
+    cpu_prefs: &Rc<RefCell<HashMap<String, Vec<u32>>>>,
+    app_index: &Rc<DesktopAppIndex>,
+    rt: &StudioRuntime,
+    card_badge: &gtk4::Label,
+    coord: &DomainCoordinator,
+    loc: UiLocale,
+) -> gtk4::Popover {
+    let popover = gtk4::Popover::builder()
+        .has_arrow(true)
+        .autohide(true)
+        .build();
+
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    root.add_css_class("nyx-cpu-popover-body");
+    root.set_size_request(470, -1);
+
+    // 1. Header: App icon, title, CPU model & live selected counter
+    let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let icon_w = app_icon_widget(app.icon.as_deref(), "application-x-executable-symbolic", 24);
+    head.append(&icon_w);
+
+    let title_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+    title_col.add_css_class("nyx-user-content");
+    title_col.set_hexpand(true);
+    let app_title = app.localized_name(loc.as_code()).to_string();
+    let app_lbl = gtk4::Label::new(Some(&app_title));
+    app_lbl.add_css_class("nyx-nav-title");
+    app_lbl.add_css_class("nyx-user-content");
+    app_lbl.set_halign(gtk4::Align::Start);
+    configure_ellipsize(&app_lbl, 28);
+
+    let model_lbl = gtk4::Label::new(Some(&topo.model_name));
+    model_lbl.add_css_class("nyx-caption");
+    model_lbl.add_css_class("nyx-user-content");
+    model_lbl.set_halign(gtk4::Align::Start);
+    configure_ellipsize(&model_lbl, 38);
+    title_col.append(&app_lbl);
+    title_col.append(&model_lbl);
+    head.append(&title_col);
+
+    let sel_badge = gtk4::Label::new(None);
+    sel_badge.add_css_class("nyx-badge");
+    sel_badge.add_css_class("nyx-badge-accent");
+    sel_badge.add_css_class("nyx-tabular");
+    sel_badge.set_valign(gtk4::Align::Center);
+    head.append(&sel_badge);
+    root.append(&head);
+
+    // Initial selection set: saved binding or all online CPUs (Auto)
+    let initial_selected: HashSet<u32> = cpu_prefs
+        .borrow()
+        .get(&app.desktop_id)
+        .filter(|v| !v.is_empty())
+        .map(|v| v.iter().copied().collect())
+        .unwrap_or_else(|| topo.all_online_ids.iter().copied().collect());
+    let selected_rc: Rc<RefCell<HashSet<u32>>> = Rc::new(RefCell::new(initial_selected));
+    let toggles_rc: Rc<RefCell<Vec<(u32, gtk4::ToggleButton)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let syncing = Rc::new(Cell::new(false));
+
+    let total_online = topo.all_online_ids.len();
+    let update_sel_badge: Rc<dyn Fn()> = {
+        let sel_r = Rc::clone(&selected_rc);
+        let badge_w = sel_badge.clone();
+        Rc::new(move || {
+            let cnt = sel_r.borrow().len();
+            badge_w.set_text(&match loc {
+                UiLocale::ZhCn => format!("已选 {cnt} / {total_online} 核"),
+                UiLocale::EnUs => format!("{cnt} / {total_online} CPUs"),
+            });
+        })
+    };
+
+    let apply_selection_set: CpuSelectionFn = {
+        let sel_r = Rc::clone(&selected_rc);
+        let togs_r = Rc::clone(&toggles_rc);
+        let sync_flag = Rc::clone(&syncing);
+        let upd_badge = Rc::clone(&update_sel_badge);
+        Rc::new(move |ids: &[u32]| {
+            let new_set: HashSet<u32> = ids.iter().copied().collect();
+            *sel_r.borrow_mut() = new_set.clone();
+            sync_flag.set(true);
+            for (cpu_id, tb) in togs_r.borrow().iter() {
+                tb.set_active(new_set.contains(cpu_id));
+            }
+            sync_flag.set(false);
+            upd_badge();
+        })
+    };
+
+    // 2. Quick Preset Row
+    let quick_flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .row_spacing(6)
+        .column_spacing(6)
+        .max_children_per_line(6)
+        .hexpand(true)
+        .build();
+
+    let add_quick_btn = |label: &str, ids: Vec<u32>| {
+        let b = make_pill_button(label, false);
+        let apply_fn = Rc::clone(&apply_selection_set);
+        b.connect_clicked(move |_| apply_fn(&ids));
+        quick_flow.insert(&b, -1);
+    };
+
+    add_quick_btn(
+        tr(loc, "全选（自动）", "All (Auto)"),
+        topo.all_online_ids.clone(),
+    );
+    if !topo.p_core_ids.is_empty() {
+        add_quick_btn(tr(loc, "仅 P 核", "P-Cores Only"), topo.p_core_ids.clone());
+    }
+    if !topo.e_core_ids.is_empty() {
+        add_quick_btn(tr(loc, "仅 E 核", "E-Cores Only"), topo.e_core_ids.clone());
+    }
+    if topo.has_smt && !topo.p_core_ids.is_empty() {
+        add_quick_btn(
+            tr(loc, "P 核 + 超线程", "P + HT"),
+            topo.p_cores_with_ht_ids(),
+        );
+    }
+    if topo.has_smt {
+        add_quick_btn(
+            tr(loc, "仅物理核", "Physical Only"),
+            topo.physical_core_ids(),
+        );
+        add_quick_btn(
+            tr(loc, "仅超线程", "HT Only"),
+            topo.ht_thread_ids.clone(),
+        );
+    }
+    add_quick_btn(tr(loc, "清空勾选", "Clear"), Vec::new());
+    root.append(&quick_flow);
+
+    // 3. Categorized Core Sections: P-Cores, E-Cores, Hyper-Threading (SMT)
+    let sections_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+
+    let p_cpus: Vec<&LogicalCpuInfo> = topo
+        .cpus
+        .iter()
+        .filter(|c| c.online && c.class == CpuCoreClass::Performance)
+        .collect();
+    let e_cpus: Vec<&LogicalCpuInfo> = topo
+        .cpus
+        .iter()
+        .filter(|c| c.online && c.class == CpuCoreClass::Efficiency)
+        .collect();
+    let ht_cpus: Vec<&LogicalCpuInfo> = topo
+        .cpus
+        .iter()
+        .filter(|c| c.online && c.class == CpuCoreClass::HyperThread)
+        .collect();
+
+    let p_freq = p_cpus
+        .iter()
+        .filter_map(|c| c.max_freq_khz)
+        .max()
+        .and_then(|f| format_freq_ghz(Some(f)));
+    let e_freq = e_cpus
+        .iter()
+        .filter_map(|c| c.max_freq_khz)
+        .max()
+        .and_then(|f| format_freq_ghz(Some(f)));
+
+    let p_badge = match (loc, p_freq.as_deref()) {
+        (UiLocale::ZhCn, Some(f)) => format!("{} 核 · {f}", p_cpus.len()),
+        (UiLocale::ZhCn, None) => format!("{} 核", p_cpus.len()),
+        (UiLocale::EnUs, Some(f)) => format!("{} Cores · {f}", p_cpus.len()),
+        (UiLocale::EnUs, None) => format!("{} Cores", p_cpus.len()),
+    };
+    let e_badge = match (loc, e_freq.as_deref()) {
+        (UiLocale::ZhCn, Some(f)) => format!("{} 核 · {f}", e_cpus.len()),
+        (UiLocale::ZhCn, None) => format!("{} 核", e_cpus.len()),
+        (UiLocale::EnUs, Some(f)) => format!("{} Cores · {f}", e_cpus.len()),
+        (UiLocale::EnUs, None) => format!("{} Cores", e_cpus.len()),
+    };
+    let ht_badge = match loc {
+        UiLocale::ZhCn => format!("{} 逻辑核", ht_cpus.len()),
+        UiLocale::EnUs => format!("{} Threads", ht_cpus.len()),
+    };
+
+    let build_core_group = |title: &str,
+                            badge_txt: &str,
+                            badge_kind: BadgeKind,
+                            group_cpus: &[&LogicalCpuInfo],
+                            empty_msg: &str| {
+        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        card.add_css_class("nyx-subcard");
+
+        let g_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let g_title = gtk4::Label::new(Some(title));
+        g_title.add_css_class("nyx-nav-title");
+        g_title.set_halign(gtk4::Align::Start);
+        g_title.set_hexpand(true);
+
+        let g_badge = gtk4::Label::new(None);
+        set_badge_state(&g_badge, badge_kind, badge_txt);
+        g_badge.add_css_class("nyx-tabular");
+        g_head.append(&g_title);
+        g_head.append(&g_badge);
+
+        if !group_cpus.is_empty() {
+            let group_ids: Vec<u32> = group_cpus.iter().map(|c| c.cpu_id).collect();
+            let toggle_group_btn = make_pill_button(tr(loc, "全选/取消", "Toggle All"), false);
+            let sel_r = Rc::clone(&selected_rc);
+            let togs_r = Rc::clone(&toggles_rc);
+            let sync_flag = Rc::clone(&syncing);
+            let upd_badge = Rc::clone(&update_sel_badge);
+            toggle_group_btn.connect_clicked(move |_| {
+                let all_checked = {
+                    let s = sel_r.borrow();
+                    group_ids.iter().all(|id| s.contains(id))
+                };
+                {
+                    let mut s = sel_r.borrow_mut();
+                    for &id in &group_ids {
+                        if all_checked {
+                            s.remove(&id);
+                        } else {
+                            s.insert(id);
+                        }
+                    }
+                }
+                let snap = sel_r.borrow().clone();
+                sync_flag.set(true);
+                for (cid, tb) in togs_r.borrow().iter() {
+                    if group_ids.contains(cid) {
+                        tb.set_active(snap.contains(cid));
+                    }
+                }
+                sync_flag.set(false);
+                upd_badge();
+            });
+            g_head.append(&toggle_group_btn);
+        }
+        card.append(&g_head);
+
+        if group_cpus.is_empty() {
+            let empty = gtk4::Label::new(Some(empty_msg));
+            empty.add_css_class("nyx-caption");
+            empty.set_halign(gtk4::Align::Start);
+            empty.set_wrap(true);
+            card.append(&empty);
+            return card;
+        }
+
+        let grid = gtk4::Grid::builder()
+            .column_spacing(6)
+            .row_spacing(6)
+            .column_homogeneous(true)
+            .hexpand(true)
+            .build();
+        let cols: usize = 4;
+        for (idx, info) in group_cpus.iter().enumerate() {
+            let chip_lbl = match info.class {
+                CpuCoreClass::Performance | CpuCoreClass::Efficiency => {
+                    format!("CPU {}", info.cpu_id)
+                }
+                CpuCoreClass::HyperThread => {
+                    let parent_tag = if info.parent_is_efficiency { "E" } else { "P" };
+                    format!("CPU {} ({}{})", info.cpu_id, parent_tag, info.sibling_primary_cpu)
+                }
+            };
+            let tb = gtk4::ToggleButton::with_label(&chip_lbl);
+            tb.add_css_class("nyx-pill-btn");
+            tb.add_css_class("nyx-tabular");
+            tb.set_active(selected_rc.borrow().contains(&info.cpu_id));
+            set_pointer(&tb);
+
+            let freq_tip = format_freq_ghz(info.max_freq_khz).unwrap_or_default();
+            let tip = match (info.class, loc) {
+                (CpuCoreClass::Performance, UiLocale::ZhCn) => format!(
+                    "P 核主线程 · 逻辑核 CPU {} · 物理核 #{} {}",
+                    info.cpu_id, info.physical_core_id, freq_tip
+                ),
+                (CpuCoreClass::Performance, UiLocale::EnUs) => format!(
+                    "P-Core primary · Logical CPU {} · Core #{} {}",
+                    info.cpu_id, info.physical_core_id, freq_tip
+                ),
+                (CpuCoreClass::Efficiency, UiLocale::ZhCn) => format!(
+                    "E 核主线程 · 逻辑核 CPU {} · 物理核 #{} {}",
+                    info.cpu_id, info.physical_core_id, freq_tip
+                ),
+                (CpuCoreClass::Efficiency, UiLocale::EnUs) => format!(
+                    "E-Core primary · Logical CPU {} · Core #{} {}",
+                    info.cpu_id, info.physical_core_id, freq_tip
+                ),
+                (CpuCoreClass::HyperThread, UiLocale::ZhCn) => format!(
+                    "超线程 SMT 逻辑核 · CPU {}（共享 CPU {} 物理核）{}",
+                    info.cpu_id, info.sibling_primary_cpu, freq_tip
+                ),
+                (CpuCoreClass::HyperThread, UiLocale::EnUs) => format!(
+                    "Hyper-Threading SMT · CPU {} (sibling of CPU {}) {}",
+                    info.cpu_id, info.sibling_primary_cpu, freq_tip
+                ),
+            };
+            tb.set_tooltip_text(Some(tip.trim()));
+
+            let cpu_id = info.cpu_id;
+            let sel_r = Rc::clone(&selected_rc);
+            let sync_flag = Rc::clone(&syncing);
+            let upd_badge = Rc::clone(&update_sel_badge);
+            tb.connect_toggled(move |b| {
+                if sync_flag.get() {
+                    return;
+                }
+                if b.is_active() {
+                    sel_r.borrow_mut().insert(cpu_id);
+                } else {
+                    sel_r.borrow_mut().remove(&cpu_id);
+                }
+                upd_badge();
+            });
+
+            toggles_rc.borrow_mut().push((cpu_id, tb.clone()));
+            grid.attach(&tb, (idx % cols) as i32, (idx / cols) as i32, 1, 1);
+        }
+        card.append(&grid);
+        card
+    };
+
+    sections_box.append(&build_core_group(
+        if topo.is_hybrid {
+            tr(loc, "P 核（性能核心）", "P-Cores (Performance)")
+        } else {
+            tr(loc, "P 核 / 物理主核", "P-Cores / Primary Physical")
+        },
+        &p_badge,
+        BadgeKind::Accent,
+        &p_cpus,
+        tr(loc, "未检测到在线性能核心。", "No online performance cores detected."),
+    ));
+    sections_box.append(&build_core_group(
+        tr(loc, "E 核（能效核心）", "E-Cores (Efficiency)"),
+        &e_badge,
+        if e_cpus.is_empty() {
+            BadgeKind::Neutral
+        } else {
+            BadgeKind::Ok
+        },
+        &e_cpus,
+        tr(
+            loc,
+            "当前处理器无独立 E 核（非混合大小核架构）。",
+            "No separate E-Cores on this processor (homogeneous architecture).",
+        ),
+    ));
+    sections_box.append(&build_core_group(
+        tr(loc, "超线程（SMT 逻辑核）", "Hyper-Threading (SMT)"),
+        &ht_badge,
+        if ht_cpus.is_empty() {
+            BadgeKind::Neutral
+        } else {
+            BadgeKind::Warn
+        },
+        &ht_cpus,
+        tr(
+            loc,
+            "当前处理器未启用超线程（全部为独立物理核心）。",
+            "Hyper-Threading / SMT is not present or disabled on this processor.",
+        ),
+    ));
+
+    update_sel_badge();
+
+    let core_scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .max_content_height(330)
+        .propagate_natural_height(true)
+        .hexpand(true)
+        .child(&sections_box)
+        .build();
+    root.append(&core_scroller);
+
+    // 4. Footer actions: Reset to Auto + Apply & Save
+    let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let reset_btn = make_pill_button(tr(loc, "恢复自动", "Reset to Auto"), false);
+    let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    let apply_btn = gtk4::Button::with_label(tr(loc, "应用并保存", "Apply & Save"));
+    apply_btn.add_css_class("nyx-action-primary");
+    set_pointer(&apply_btn);
+
+    footer.append(&reset_btn);
+    footer.append(&spacer);
+    footer.append(&apply_btn);
+    root.append(&footer);
+
+    let commit_binding: Rc<dyn Fn(Option<Vec<u32>>)> = {
+        let mb_w = menu_btn.clone();
+        let pop_w = popover.clone();
+        let desktop_id = app.desktop_id.clone();
+        let app_name = app_title.clone();
+        let prefs_r = Rc::clone(cpu_prefs);
+        let topo_r = Rc::clone(topo);
+        let idx_r = Rc::clone(app_index);
+        let rt_c = rt.clone();
+        let badge_c = card_badge.clone();
+        let coord_c = coord.clone();
+
+        Rc::new(move |new_cpus_opt: Option<Vec<u32>>| {
+            if rt_c.read_only_mode {
+                return;
+            }
+            let effective_opt = new_cpus_opt.and_then(|mut list| {
+                list.sort_unstable();
+                list.dedup();
+                if list.is_empty()
+                    || (!topo_r.all_online_ids.is_empty() && list == topo_r.all_online_ids)
+                {
+                    None
+                } else {
+                    Some(list)
+                }
+            });
+
+            // Update local map + MenuButton appearance immediately
+            match effective_opt {
+                Some(ref list) => {
+                    prefs_r.borrow_mut().insert(desktop_id.clone(), list.clone());
+                    mb_w.add_css_class("active");
+                }
+                None => {
+                    prefs_r.borrow_mut().remove(&desktop_id);
+                    mb_w.remove_css_class("active");
+                }
+            }
+            let new_lbl =
+                format_cpu_binding_button_label(effective_opt.as_deref(), &topo_r, loc);
+            mb_w.set_label(&new_lbl);
+            pop_w.popdown();
+
+            // Persist `cpu_affinity_prefs.json` + live-apply to any matching running user processes
+            let id_bg = desktop_id.clone();
+            let app_bg = app_name.clone();
+            let idx_bg = (*idx_r).clone();
+            let live_target_cpus = effective_opt
+                .clone()
+                .unwrap_or_else(|| topo_r.all_online_ids.clone());
+            let save_opt = effective_opt;
+            let badge_fin = badge_c.clone();
+            let coord_fin = coord_c.clone();
+            let lock = Arc::clone(&rt_c.perf_write_lock);
+
+            rt_c.spawn_on_main(
+                async move {
+                    let _guard = lock.lock().await;
+                    tokio::task::spawn_blocking(move || -> Result<(Option<Vec<u32>>, usize, usize), String> {
+                        set_cpu_affinity_pref(&state_root_dir(), &id_bg, save_opt.as_deref())
+                            .map_err(|e| e.to_string())?;
+
+                        let mut sampler = selandia_sys::ProcessSampler::new();
+                        let running = sampler.sample_all_processes();
+                        let matched_pids: Vec<i32> = running
+                            .iter()
+                            .filter(|p| {
+                                p.owned_by_current_user
+                                    && idx_bg.resolve_desktop_id_for_process(p) == Some(id_bg.as_str())
+                            })
+                            .map(|p| p.pid)
+                            .collect();
+                        let (procs_ok, threads_ok) = if !matched_pids.is_empty() && !live_target_cpus.is_empty() {
+                            apply_cpu_affinity_to_pids(&matched_pids, &live_target_cpus)
+                        } else {
+                            (0, 0)
+                        };
+                        Ok((save_opt, procs_ok, threads_ok))
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                },
+                move |res| match res {
+                    Ok((saved, procs_ok, threads_ok)) => {
+                        set_badge_state(
+                            &badge_fin,
+                            BadgeKind::Ok,
+                            "cpu_affinity_prefs.json",
+                        );
+                        let msg = match (saved, procs_ok, loc) {
+                            (Some(list), n, UiLocale::ZhCn) if n > 0 => format!(
+                                "已为 {app_bg} 绑定核心 {}（已实时作用于 {n} 个运行中进程 / {threads_ok} 线程）",
+                                format_linux_cpulist(&list)
+                            ),
+                            (Some(list), _, UiLocale::ZhCn) => format!(
+                                "已为 {app_bg} 绑定核心 {}（下次启动生效）",
+                                format_linux_cpulist(&list)
+                            ),
+                            (None, n, UiLocale::ZhCn) if n > 0 => format!(
+                                "已恢复 {app_bg} 为自动调度（已解除 {n} 个运行中进程的绑核）"
+                            ),
+                            (None, _, UiLocale::ZhCn) => {
+                                format!("已恢复 {app_bg} 为自动调度全部 CPU 核心")
+                            }
+                            (Some(list), n, UiLocale::EnUs) if n > 0 => format!(
+                                "Pinned {app_bg} to CPUs {} (applied live to {n} processes / {threads_ok} threads)",
+                                format_linux_cpulist(&list)
+                            ),
+                            (Some(list), _, UiLocale::EnUs) => format!(
+                                "Pinned {app_bg} to CPUs {} (applies on next launch)",
+                                format_linux_cpulist(&list)
+                            ),
+                            (None, n, UiLocale::EnUs) if n > 0 => format!(
+                                "Reset {app_bg} to automatic CPU scheduling ({n} live processes restored)"
+                            ),
+                            (None, _, UiLocale::EnUs) => {
+                                format!("Reset {app_bg} to automatic CPU scheduling")
+                            }
+                        };
+                        coord_fin.toast(&msg);
+                    }
+                    Err(err) => {
+                        set_badge_state(
+                            &badge_fin,
+                            BadgeKind::Err,
+                            tr(loc, "保存失败", "Save Failed"),
+                        );
+                        coord_fin.toast(&match loc {
+                            UiLocale::ZhCn => format!("保存 CPU 绑核配置失败：{err}"),
+                            UiLocale::EnUs => format!("Failed saving CPU affinity: {err}"),
+                        });
+                    }
+                },
+            );
+        })
+    };
+
+    {
+        let commit_fn = Rc::clone(&commit_binding);
+        reset_btn.connect_clicked(move |_| commit_fn(None));
+    }
+    {
+        let sel_r = Rc::clone(&selected_rc);
+        let commit_fn = Rc::clone(&commit_binding);
+        let coord_c = coord.clone();
+        apply_btn.connect_clicked(move |_| {
+            let chosen: Vec<u32> = sel_r.borrow().iter().copied().collect();
+            if chosen.is_empty() {
+                coord_c.toast(tr(
+                    loc,
+                    "请至少勾选 1 个 CPU 核心，或点击「恢复自动」。",
+                    "Select at least 1 CPU core, or click Reset to Auto.",
+                ));
+                return;
+            }
+            commit_fn(Some(chosen));
+        });
+    }
+
+    popover.set_child(Some(&root));
+    popover
+}
+
 #[cfg(test)]
 mod tests {
     use selandia_design::validate_single_language_copy;
@@ -2138,6 +2867,41 @@ mod tests {
                 assert!(
                     validate_single_language_copy(loc, lbl).is_ok(),
                     "invalid pos for {pos:?} ({loc:?}): {lbl}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_topology_and_affinity_badges_obey_strict_single_language_rules() {
+        let hybrid_ht = CpuTopologyInfo {
+            model_name: "Intel Core".into(),
+            cpus: Vec::new(),
+            p_core_ids: vec![0, 2, 4, 6],
+            e_core_ids: vec![8, 9, 10, 11],
+            ht_thread_ids: vec![1, 3, 5, 7],
+            all_online_ids: (0..12).collect(),
+            is_hybrid: true,
+            has_smt: true,
+        };
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let topo_lbl = format_cpu_topology_badge(&hybrid_ht, loc);
+            assert!(
+                validate_single_language_copy(loc, &topo_lbl).is_ok(),
+                "invalid topo badge ({loc:?}): {topo_lbl}"
+            );
+            for sample in [
+                None,
+                Some(&[0, 2, 4, 6][..]),
+                Some(&[8, 9, 10, 11][..]),
+                Some(&[1, 3, 5, 7][..]),
+                Some(&[0, 1, 2, 3, 4, 5, 6, 7][..]),
+                Some(&[0, 1, 8][..]),
+            ] {
+                let lbl = format_cpu_binding_button_label(sample, &hybrid_ht, loc);
+                assert!(
+                    validate_single_language_copy(loc, &lbl).is_ok(),
+                    "invalid cpu binding label ({loc:?}): {lbl}"
                 );
             }
         }
