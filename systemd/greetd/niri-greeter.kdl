@@ -1,0 +1,69 @@
+// Selandia Nyx · Minimal Niri 26.04 Compositor Config for greetd
+// Install target: /etc/greetd/niri-greeter.kdl
+
+output "DP-6" {
+    mode "3840x2160@160"
+    scale 1.25
+    transform "normal"
+    position x=0 y=0
+}
+
+environment {
+    XCURSOR_THEME "Bibata-Modern-Classic"
+    XCURSOR_SIZE "24"
+    QT_QPA_PLATFORM "wayland"
+}
+
+input {
+    keyboard {
+        xkb { layout "us"; }
+        repeat-delay 250
+        repeat-rate 40
+        numlock
+    }
+    touchpad {
+        tap
+        dwt
+        natural-scroll
+    }
+    mouse {
+        accel-profile "flat"
+    }
+}
+
+cursor {
+    xcursor-theme "Bibata-Modern-Classic"
+    xcursor-size 24
+}
+
+prefer-no-csd
+screenshot-path null
+
+hotkey-overlay {
+    skip-at-startup
+}
+
+animations {
+    off
+}
+
+layout {
+    background-color "#070b0e"
+    gaps 0
+    focus-ring { off; }
+    border { off; }
+    shadow { off; }
+}
+
+window-rule {
+    match app-id=r#"^(selandia-greeter|org\.selandia\.Greeter|com\.selandianyx\.Greeter)$"#
+    open-fullscreen true
+    geometry-corner-radius 0
+}
+
+// Launch the native Wayland greeter and cleanly exit Niri as soon as it completes or closes.
+spawn-sh-at-startup "/usr/local/bin/selandia-greeter; niri msg action quit --skip-confirmation"
+
+// Lock down keybindings inside the unauthenticated greeter session.
+binds {
+}

@@ -1,0 +1,9 @@
+# Selandia Nyx · greetd Display Manager Configuration
+# Install target: /etc/greetd/config.toml
+
+[terminal]
+vt = 1
+
+[default_session]
+command = "niri -c /etc/greetd/niri-greeter.kdl"
+user = "greeter"

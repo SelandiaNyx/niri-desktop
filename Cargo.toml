@@ -9,6 +9,10 @@ members = [
     "crates/selandia-studio",
     "crates/selandia-ctl",
     "crates/selandia-lock",
+    "crates/selandia-wallpaperd",
+    "crates/selandia-greeter",
+    "crates/selandia-capture",
+    "crates/selandia-rgb",
 ]
 
 [workspace.package]
@@ -28,6 +32,9 @@ selandia-ipc = { path = "crates/selandia-ipc" }
 selandia-design = { path = "crates/selandia-design" }
 selandia-sys = { path = "crates/selandia-sys" }
 selandia-wayland = { path = "crates/selandia-wayland" }
+selandia-wallpaperd = { path = "crates/selandia-wallpaperd" }
+selandia-capture = { path = "crates/selandia-capture" }
+selandia-rgb = { path = "crates/selandia-rgb" }
 
 # Serialization & RPC
 serde = { version = "1.0.229", features = ["derive"] }

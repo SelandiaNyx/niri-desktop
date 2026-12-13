@@ -4,6 +4,8 @@
 //! - [`virtual_input`]: Native `zwp-virtual-keyboard-v1` auto-paste injector & `zwlr-virtual-pointer-v1` driver
 //! - [`idle_and_effects`]: Native `ext-idle-notify-v1` v2 watcher, `zwp-idle-inhibit-v1` handle,
 //!   `zwlr-gamma-control-v1` Kelvin Night Light controller, and `ext-background-effect-v1` blur helper.
+//! - [`screencopy`]: Native `zwlr_screencopy_manager_v1` + `zxdg_output_manager_v1` `memfd` + `wl_shm`
+//!   screen capture engine (replaces `grim`).
 //!
 //! All protocol bindings are compiled from embedded XML inside `wayland-protocols`,
 //! `wayland-protocols-wlr`, and `wayland-protocols-misc` without requiring
@@ -14,6 +16,7 @@ pub use wayland_client::Proxy;
 
 pub mod clipboard;
 pub mod idle_and_effects;
+pub mod screencopy;
 pub mod virtual_input;
 
 pub use clipboard::{
@@ -27,6 +30,12 @@ pub use idle_and_effects::{
     NEUTRAL_DAYLIGHT_KELVIN, NightLightController, SurfaceBlurEffect, SurfaceIdleInhibitor,
     compute_kelvin_gamma_ramps, kelvin_to_srgb_multipliers, probe_compositor_blur_support,
 };
+pub use screencopy::{
+    CaptureRegion, CapturedFrame, MAX_SCREENCOPY_BYTES, OutputInfo, OutputTransform,
+    ScreencopyClient, ScreencopyError, ShmPixelFormat, apply_output_transform_rgba,
+    cairo_argb32_to_rgba, convert_shm_to_bgra, convert_shm_to_rgba, crop_rgba,
+    logical_rect_to_physical_crop, rgba_to_bgra, rgba_to_cairo_argb32,
+};
 pub use virtual_input::{
     PasteChord, ScrollAxis, TERMINAL_APP_IDS, VirtualInputError, VirtualKeyboard, VirtualPointer,
     is_terminal_app_id, paste_chord_for_app,
@@ -34,7 +43,7 @@ pub use virtual_input::{
 
 /// Official staging & unstable Wayland protocols (`ext-session-lock-v1`, `ext-idle-notify-v1`,
 /// `ext-data-control-v1`, `ext-foreign-toplevel-list-v1`, `ext-workspace-v1`, `ext-background-effect-v1`,
-/// `idle-inhibit`, `fractional-scale`, `viewporter`).
+/// `idle-inhibit`, `fractional-scale`, `viewporter`, `xdg-output`).
 pub mod official {
     pub use wayland_protocols::ext::background_effect::v1::client as ext_background_effect_v1;
     pub use wayland_protocols::ext::data_control::v1::client as ext_data_control_v1;
@@ -45,6 +54,7 @@ pub mod official {
     pub use wayland_protocols::wp::fractional_scale::v1::client as wp_fractional_scale_v1;
     pub use wayland_protocols::wp::idle_inhibit::zv1::client as zwp_idle_inhibit_v1;
     pub use wayland_protocols::wp::viewporter::client as wp_viewporter;
+    pub use wayland_protocols::xdg::xdg_output::zv1::client as zxdg_output_v1;
 }
 
 /// wlroots Wayland protocols (`zwlr_layer_shell_v1`, `zwlr_data_control_manager_v1`,

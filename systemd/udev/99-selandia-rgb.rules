@@ -1,0 +1,15 @@
+# Selandia Nyx · Unprivileged active-seat access (`uaccess`) for motherboard ARGB,
+# Maxsun USB HID, and Razer DeathAdder V3 HyperSpeed (`selandia-rgb`).
+# Install target: /etc/udev/rules.d/99-selandia-rgb.rules
+
+# ENE Technology, Inc. MS-ARGB (motherboard ARGB USB HID controller)
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0cf2", ATTRS{idProduct}=="7750", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0cf2", ATTR{idProduct}=="7750", MODE="0660", TAG+="uaccess"
+
+# Winbond Electronics Corp. / Maxsun USB_HID
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0416", ATTRS{idProduct}=="5021", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0416", ATTR{idProduct}=="5021", MODE="0660", TAG+="uaccess"
+
+# Razer USA, Ltd. DeathAdder V3 HyperSpeed
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="00c5", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1532", ATTR{idProduct}=="00c5", MODE="0660", TAG+="uaccess"
