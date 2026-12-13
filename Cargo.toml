@@ -33,7 +33,6 @@ selandia-design = { path = "crates/selandia-design" }
 selandia-sys = { path = "crates/selandia-sys" }
 selandia-wayland = { path = "crates/selandia-wayland" }
 selandia-wallpaperd = { path = "crates/selandia-wallpaperd" }
-selandia-capture = { path = "crates/selandia-capture" }
 selandia-rgb = { path = "crates/selandia-rgb" }
 
 # Serialization & RPC
