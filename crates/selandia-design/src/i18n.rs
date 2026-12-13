@@ -1033,7 +1033,7 @@ mod tests {
             "编辑器 Zed 与 Neovim 主题实时同步至 selandia_palette.lua",
             "图标主题 Papirus / Papirus-Dark / Papirus-Light 与 Fusion 控件样式",
             "显卡监控工具 nvtop 与网络诊断工具 doggo",
-            "设备权限规则 99-selandia-rgb.rules 已应用",
+            "设备权限规则 65-selandia-rgb.rules 已应用",
         ];
 
         for copy in valid_zh {

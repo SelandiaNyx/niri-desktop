@@ -204,7 +204,7 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
             en: "Hardware Lighting & Peripherals",
             sub_zh: "通过 selandia-rgb 控制主板 ARGB 灯效与主题色同步，配置 Razer 鼠标 DPI、回报率、无线休眠与电量",
             sub_en: "Control motherboard ENE MS-ARGB lighting with Selandia theme sync and Razer DeathAdder V3 HyperSpeed DPI, polling rate, sleep, and battery",
-            kw: "argb rgb led ene ms-argb 0cf2:7750 razer deathadder v3 hyperspeed 1532:00c5 mouse dpi polling hz sleep battery 99-selandia-rgb.rules selandia-rgb 灯效 主板 鼠标 电量 回报率 休眠 同步主题",
+            kw: "argb rgb led ene ms-argb 0cf2:7750 razer deathadder v3 hyperspeed 1532:00c5 mouse dpi polling hz sleep battery 65-selandia-rgb.rules selandia-rgb 灯效 主板 鼠标 电量 回报率 休眠 同步主题",
         },
         StaticCardSpec {
             tab: StudioTab::DisplayInput,

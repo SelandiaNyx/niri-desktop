@@ -105,7 +105,7 @@ dbus-run-session -- bash -c '
 
 受管控的可选系统路径与仓库模板对照（脚本**绝不自动执行 `sudo`**，所有写入均需手动核对后执行）：
 - `/usr/local/bin/selandia-greeter` $\leftarrow$ `target/release/selandia-greeter`
-- `/etc/udev/rules.d/99-selandia-rgb.rules` $\leftarrow$ `systemd/udev/99-selandia-rgb.rules`
+- `/etc/udev/rules.d/65-selandia-rgb.rules` $\leftarrow$ `systemd/udev/65-selandia-rgb.rules`
 - `/etc/greetd/config.toml` & `/etc/greetd/niri-greeter.kdl` $\leftarrow$ `systemd/greetd/{config.toml,niri-greeter.kdl}`
 - `/etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf` $\leftarrow$ `systemd/system/snapper-cleanup-retry.conf`
 

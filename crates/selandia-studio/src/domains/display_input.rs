@@ -2031,16 +2031,16 @@ fn format_ene_status_badge(
             let path = d.dev_path.display().to_string();
             let text = tr(
                 locale,
-                "需要权限 · 99-selandia-rgb.rules",
-                "Needs udev · 99-selandia-rgb.rules",
+                "需要权限 · 65-selandia-rgb.rules",
+                "Needs udev · 65-selandia-rgb.rules",
             )
             .to_string();
             let tip = match locale {
                 UiLocale::ZhCn => format!(
-                    "已检测到主板 ARGB 控制器 ({path})，请安装 /etc/udev/rules.d/99-selandia-rgb.rules 以授予写入权限。"
+                    "已检测到主板 ARGB 控制器 ({path})，请安装 /etc/udev/rules.d/65-selandia-rgb.rules 以授予写入权限。"
                 ),
                 UiLocale::EnUs => format!(
-                    "ENE MS-ARGB (0cf2:7750) detected at {path}; install /etc/udev/rules.d/99-selandia-rgb.rules for write access."
+                    "ENE MS-ARGB (0cf2:7750) detected at {path}; install /etc/udev/rules.d/65-selandia-rgb.rules for write access."
                 ),
             };
             (BadgeKind::Warn, text, tip)
@@ -2081,16 +2081,16 @@ fn format_razer_status_badge(
             let path = d.dev_path.display().to_string();
             let text = tr(
                 locale,
-                "需配置权限 · 99-selandia-rgb.rules",
-                "Needs udev · 99-selandia-rgb.rules",
+                "需配置权限 · 65-selandia-rgb.rules",
+                "Needs udev · 65-selandia-rgb.rules",
             )
             .to_string();
             let tip = match locale {
                 UiLocale::ZhCn => format!(
-                    "已检测到 Razer 鼠标 ({path})，当前节点受限，请安装 /etc/udev/rules.d/99-selandia-rgb.rules 后重载规则。"
+                    "已检测到 Razer 鼠标 ({path})，当前节点受限，请安装 /etc/udev/rules.d/65-selandia-rgb.rules 后重载规则。"
                 ),
                 UiLocale::EnUs => format!(
-                    "Razer mouse detected at {path} (root-only); install /etc/udev/rules.d/99-selandia-rgb.rules for user access."
+                    "Razer mouse detected at {path} (root-only); install /etc/udev/rules.d/65-selandia-rgb.rules for user access."
                 ),
             };
             (BadgeKind::Warn, text, tip)
@@ -2099,16 +2099,16 @@ fn format_razer_status_badge(
             let path = d.dev_path.display().to_string();
             let text = tr(
                 locale,
-                "仅只读 · 99-selandia-rgb.rules",
-                "Read-Only · 99-selandia-rgb.rules",
+                "仅只读 · 65-selandia-rgb.rules",
+                "Read-Only · 65-selandia-rgb.rules",
             )
             .to_string();
             let tip = match locale {
                 UiLocale::ZhCn => format!(
-                    "当前对 {path} 仅有只读权限，请安装 /etc/udev/rules.d/99-selandia-rgb.rules 以启用配置写入。"
+                    "当前对 {path} 仅有只读权限，请安装 /etc/udev/rules.d/65-selandia-rgb.rules 以启用配置写入。"
                 ),
                 UiLocale::EnUs => format!(
-                    "Read-only access on {path}; install /etc/udev/rules.d/99-selandia-rgb.rules for write access."
+                    "Read-only access on {path}; install /etc/udev/rules.d/65-selandia-rgb.rules for write access."
                 ),
             };
             (BadgeKind::Warn, text, tip)
@@ -2166,8 +2166,8 @@ fn format_razer_battery_badge(
 fn razer_udev_permission_hint(locale: UiLocale) -> &'static str {
     tr(
         locale,
-        "设备节点当前仅限管理员访问，安装 /etc/udev/rules.d/99-selandia-rgb.rules 并重新加载规则后即可查看实时电量并应用 DPI、回报率与休眠设置。",
-        "Device node is root-only (0600). Install /etc/udev/rules.d/99-selandia-rgb.rules and reload udev to read live battery and apply DPI, polling rate, and sleep settings.",
+        "设备节点当前仅限管理员访问，安装 /etc/udev/rules.d/65-selandia-rgb.rules 并重新加载规则后即可查看实时电量并应用 DPI、回报率与休眠设置。",
+        "Device node is root-only (0600). Install /etc/udev/rules.d/65-selandia-rgb.rules and reload udev to read live battery and apply DPI, polling rate, and sleep settings.",
     )
 }
 
@@ -2201,11 +2201,11 @@ fn format_rgb_error_copy(err: &RgbError, locale: UiLocale) -> String {
     match err {
         RgbError::PermissionDenied { path } => match locale {
             UiLocale::ZhCn => format!(
-                "权限不足，无法访问 {}：请安装 /etc/udev/rules.d/99-selandia-rgb.rules 规则。",
+                "权限不足，无法访问 {}：请安装 /etc/udev/rules.d/65-selandia-rgb.rules 规则。",
                 path.display()
             ),
             UiLocale::EnUs => format!(
-                "Permission denied on {}: install /etc/udev/rules.d/99-selandia-rgb.rules and reload udev.",
+                "Permission denied on {}: install /etc/udev/rules.d/65-selandia-rgb.rules and reload udev.",
                 path.display()
             ),
         },
@@ -2233,7 +2233,7 @@ fn format_rgb_error_copy(err: &RgbError, locale: UiLocale) -> String {
         },
         _ => match locale {
             UiLocale::ZhCn => {
-                "硬件操作失败，请检查设备连接与权限规则 99-selandia-rgb.rules。".to_string()
+                "硬件操作失败，请检查设备连接与权限规则 65-selandia-rgb.rules。".to_string()
             }
             UiLocale::EnUs => format!("Hardware operation failed: {err}"),
         },
@@ -4202,7 +4202,7 @@ input {
                     Some(AccessStatus::RootOnlyNeedsUdev)
                 ) {
                     assert_eq!(k, BadgeKind::Warn);
-                    assert!(txt.contains("99-selandia-rgb.rules"));
+                    assert!(txt.contains("65-selandia-rgb.rules"));
                 }
                 assert_eq!(selandia_design::validate_single_language_copy(d_loc, &txt), Ok(()));
                 assert_eq!(selandia_design::validate_single_language_copy(d_loc, &tip), Ok(()));

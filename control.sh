@@ -288,7 +288,7 @@ print_system_cutover() {
     printf '%s\n' "$(msg_tr '==> Optional System-Level Cutover Status (read-only; never runs sudo):' '==> 可选系统级部署状态（只读检查，绝不自动执行 sudo）：')"
     local entries=(
         "/usr/local/bin/selandia-greeter|${root}/target/release/selandia-greeter|0755|greeter-bin"
-        "/etc/udev/rules.d/99-selandia-rgb.rules|${root}/systemd/udev/99-selandia-rgb.rules|0644|udev-rgb"
+        "/etc/udev/rules.d/65-selandia-rgb.rules|${root}/systemd/udev/65-selandia-rgb.rules|0644|udev-rgb"
         "/etc/greetd/config.toml|${root}/systemd/greetd/config.toml|0644|greetd-cfg"
         "/etc/greetd/niri-greeter.kdl|${root}/systemd/greetd/niri-greeter.kdl|0644|greetd-kdl"
         "/etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf|${root}/systemd/system/snapper-cleanup-retry.conf|0644|snapper-dropin"

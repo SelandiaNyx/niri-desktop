@@ -23,7 +23,7 @@
        - **壁纸引擎 (`selandia-wallpaperd`)**：原生 `zwlr_layer_shell_v1` (`namespace="selandia-wallpaper"`) + 直连 `libmpv` FFI（`vo=libmpv` + Intel Arc VA-API 零拷贝）+ `EGL 1.5` / `GLES 3.2` 300ms 三次缓出 GPU 交叉淡入，经 `$XDG_RUNTIME_DIR/selandia-wallpaperd.sock` NDJSON IPC 控制并原生推送 `video_eof` 播完切换事件（零外部子进程）；`niri/conf/layer-rules.kdl` 将 `selandia-wallpaper` 与 `selandia-wallpaper-crossfade` 嵌入 Niri Overview 背景层。
        - **原生截图与识字 (`selandia-capture`)**：基于 `selandia-wayland` 纯 Rust `zwlr_screencopy_manager_v1` 引擎与 `namespace="selandia-capture"` 全屏冻结浮层（在 `layer-rules.kdl` 中禁用模糊/圆角/阴影/隐私遮罩以保证像素级精准预览），内置 Niri 窗口边缘 12px 磁吸、8× 放大镜取色、10 种矢量标注与马赛克/模糊隐私脱敏、以及一键离线 Tesseract OCR（彻底取代 `grim` + `slurp` + `satty`）。
        - **登录界面 (`selandia-greeter`)**：面向 `greetd` 的原生 Wayland 登录器（`greetd_ipc` + `/usr/local/bin/selandia-greeter`），复用 `selandia-lock` 的 4K 三角抖动磨砂玻璃渲染、PAM 交互与单语文案。
-       - **硬件灯效与无线鼠标 (`selandia-rgb`)**：零常驻进程的纯 Rust Linux `hidraw` 控制器，原生接管主板 ENE MS-ARGB (`0cf2:7750`) 主题同步与 Razer DeathAdder V3 HyperSpeed (`1532:00c5`) 电量/DPI/回报率/休眠配置（配合 `systemd/udev/99-selandia-rgb.rules` `uaccess` 规则实现非特权访问）。
+       - **硬件灯效与无线鼠标 (`selandia-rgb`)**：零常驻进程的纯 Rust Linux `hidraw` 控制器，原生接管主板 ENE MS-ARGB (`0cf2:7750`) 主题同步与 Razer DeathAdder V3 HyperSpeed (`1532:00c5`) 电量/DPI/回报率/休眠配置（配合 `systemd/udev/65-selandia-rgb.rules` `uaccess` 规则实现非特权访问）。
      - **门户路由与 4K 合成调优**：`portals/niri-portals.conf` 优先路由 `xdg-desktop-portal-gnome`（并保留 `wlr` 回退）；`appearance.kdl` 与 `theme.kdl` 同步 18 预设配色 `insert-hint` 渐变、4K 160Hz 毛玻璃核（`passes 3; offset 3.5; noise 0.018; saturation 1.16`）与默认 `alacritty.toml` `0.95` 透明度，`windows.kdl` 与 `window-rules-games.kdl` 精细区分 `selandia-capture` 独立编辑窗、Steam 子窗口、锚定式浏览器画中画与 Arc B580 VRR 规则。
 
 ---

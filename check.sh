@@ -86,7 +86,7 @@ run_config_checks() {
         "systemd/selandia-niri.target"
         "systemd/selandia-shell.service.in"
         "systemd/niri.service.d/10-gpu-render-guard.conf.in"
-        "systemd/udev/99-selandia-rgb.rules"
+        "systemd/udev/65-selandia-rgb.rules"
         "systemd/greetd/config.toml"
         "systemd/greetd/niri-greeter.kdl"
         "systemd/system/snapper-cleanup-retry.conf"

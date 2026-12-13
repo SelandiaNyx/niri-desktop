@@ -66,7 +66,7 @@ sudo pacman -Rn -- eww gtk-layer-shell anyrun swaync swaybg swayidle cliphist wl
   ```bash
   sudo pacman -Syu --needed -- greetd nautilus yazi zed neovim fd fzf lazygit rust-analyzer lua-language-server doggo power-profiles-daemon scx-scheds tesseract-data-chi_sim gpu-screen-recorder ffmpeg btop nvtop
   ```
-- **可选系统级切换检查（`selandia-greeter` / `99-selandia-rgb.rules` / `greetd` / `snapper-cleanup`）**：
+- **可选系统级切换检查（`selandia-greeter` / `65-selandia-rgb.rules` / `greetd` / `snapper-cleanup`）**：
   ```bash
   ./control.sh print-cutover   # 只读检查系统文件状态并打印精确的手动 sudo install 指引（绝不自动执行 sudo）
   ```
