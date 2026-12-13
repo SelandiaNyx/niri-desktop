@@ -566,6 +566,11 @@ async fn run_backend_worker(
     let mut wp_health_ticker = tokio::time::interval(Duration::from_millis(1000));
     wp_health_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut wp_boot_retry_left: u8 = if ephemeral { 0 } else { 2 };
+    let theme_writer_tx = if ephemeral {
+        None
+    } else {
+        Some(spawn_persistent_theme_writer_worker())
+    };
 
     let mut clean_shutdown_done = false;
     loop {
@@ -1162,12 +1167,8 @@ async fn run_backend_worker(
                         }
                     }
                     BackendCommand::WriteCrossAppTheme(theme) => {
-                        if !ephemeral {
-                            drop(tokio::task::spawn_blocking(move || {
-                                if let Some(targets) = resolve_host_theme_targets() {
-                                    let _ = write_cross_app_themes(&theme, &targets, 1.25);
-                                }
-                            }));
+                        if let Some(ref tx) = theme_writer_tx {
+                            let _ = tx.send(*theme);
                         }
                     }
                     BackendCommand::OpenStudio(tab_opt) => {
@@ -2085,6 +2086,26 @@ fn resolve_host_theme_targets() -> Option<ThemeTargetPaths> {
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
     Some(ThemeTargetPaths::under_roots(config_home, data_home))
+}
+
+fn spawn_persistent_theme_writer_worker() -> std::sync::mpsc::Sender<selandia_design::ResolvedTheme> {
+    let (tx, rx) = std::sync::mpsc::channel::<selandia_design::ResolvedTheme>();
+    let _ = std::thread::Builder::new()
+        .name("selandia-theme-sync".to_string())
+        .spawn(move || {
+            while let Ok(first) = rx.recv() {
+                // Drain burst polarity/preset clicks so the final selected theme always wins
+                // strictly in order across files and XDG Desktop Portal / GSettings.
+                let mut latest = first;
+                while let Ok(next) = rx.try_recv() {
+                    latest = next;
+                }
+                if let Some(targets) = resolve_host_theme_targets() {
+                    let _ = write_cross_app_themes(&latest, &targets, 1.25);
+                }
+            }
+        });
+    tx
 }
 
 fn spawn_persistent_night_light_worker() -> Option<std::sync::mpsc::Sender<(bool, u32)>> {

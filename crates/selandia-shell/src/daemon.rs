@@ -337,9 +337,16 @@ impl ShellCoordinator {
             });
         }
 
-        if !rc.borrow().model.ephemeral && rc.borrow().is_rail_open() {
-            rc.borrow().backend.send(BackendCommand::SampleHardwareOnce);
-            Self::sync_deck_telemetry_timer(&rc, true);
+        if !rc.borrow().model.ephemeral {
+            // Sync GTK/Portal/Browser/Neovim/Yazi themes with persisted `appearance.json` on boot.
+            let boot_theme = rc.borrow().model.theme.clone();
+            rc.borrow()
+                .backend
+                .send(BackendCommand::WriteCrossAppTheme(Box::new(boot_theme)));
+            if rc.borrow().is_rail_open() {
+                rc.borrow().backend.send(BackendCommand::SampleHardwareOnce);
+                Self::sync_deck_telemetry_timer(&rc, true);
+            }
         }
 
         if let Some(display) = gdk4::Display::default() {
@@ -1513,7 +1520,15 @@ impl ShellCoordinator {
                 lang_cfg.ui_language = target_locale.as_code().to_string();
                 let _ = lang_cfg.save_to(&lang_path);
             }
-            if theme_changed {
+            let explicit_empty_reload = params.preset.is_none()
+                && params.dark.is_none()
+                && params.eye_care.is_none()
+                && params.corner_profile.is_none()
+                && params.rail_edge.is_none()
+                && params.locale.is_none()
+                && params.opacity_override.is_none()
+                && params.font_scale.is_none();
+            if theme_changed || explicit_empty_reload {
                 self.backend
                     .send(BackendCommand::WriteCrossAppTheme(Box::new(resolved)));
             }

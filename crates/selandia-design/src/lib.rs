@@ -26,11 +26,13 @@ pub use tokens::{
     ResolvedTheme, SemanticRoles, TypographyPairing, spacing,
 };
 pub use writers::{
-    DesignWriteError, Fcitx5ThemeBundle, ThemeTargetPaths, render_alacritty_toml,
-    render_btop_theme, render_cava_theme, render_fcitx5_theme, render_fish_theme,
-    render_kdeglobals, render_mpv_conf, render_mpv_osc_conf, render_niri_kdl,
-    render_nvim_palette_lua, render_qt6ct_color_scheme, render_qt6ct_conf,
-    render_yazi_theme_toml, signal_nvim_theme_reload, write_cross_app_themes,
+    DesignWriteError, Fcitx5ThemeBundle, GnomePortalSettings, ThemeTargetPaths,
+    map_accent_to_gnome_portal_name, render_alacritty_toml, render_btop_theme, render_cava_theme,
+    render_fcitx5_theme, render_fish_theme, render_kdeglobals, render_mpv_conf,
+    render_mpv_osc_conf, render_niri_kdl, render_nvim_palette_lua, render_qt6ct_color_scheme,
+    render_qt6ct_conf, render_yazi_theme_toml, resolve_gnome_portal_settings,
+    signal_nvim_theme_reload, sync_gnome_desktop_portal_settings, sync_gtk_settings_ini,
+    write_cross_app_themes,
 };
 
 #[cfg(test)]
@@ -460,10 +462,19 @@ mod tests {
             .resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
 
         let written = write_cross_app_themes(&theme, &targets, 1.25).expect("atomic write ok");
-        assert_eq!(written.len(), 25);
+        assert_eq!(written.len(), 27);
         for path in &written {
             assert!(path.is_file(), "expected written file {}", path.display());
         }
+
+        let gtk3_ini = std::fs::read_to_string(&targets.gtk3_settings_ini).unwrap();
+        assert!(gtk3_ini.contains("gtk-application-prefer-dark-theme=true"));
+        assert!(gtk3_ini.contains("gtk-theme-name=Adwaita-dark"));
+        assert!(gtk3_ini.contains("gtk-icon-theme-name=Papirus-Dark"));
+
+        let gtk4_ini = std::fs::read_to_string(&targets.gtk4_settings_ini).unwrap();
+        assert!(gtk4_ini.contains("gtk-application-prefer-dark-theme=true"));
+        assert!(gtk4_ini.contains("gtk-icon-theme-name=Papirus-Dark"));
 
         let classicui = std::fs::read_to_string(&targets.fcitx5_classicui_conf).unwrap();
         assert!(classicui.contains("CustomUserOption=42"));

@@ -3,11 +3,13 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static PORTAL_SYNC_LOCK: Mutex<()> = Mutex::new(());
 
 use crate::contrast::Rgb;
 use crate::gtk_css::{GtkVersion, generate_app_gtk_css, generate_shell_gtk4_css};
@@ -1640,6 +1642,219 @@ fn has_running_nvim_for_uid(uid: u32) -> bool {
     false
 }
 
+/// Canonical `org.gnome.desktop.interface` values synchronized with `xdg-desktop-portal`
+/// (`org.freedesktop.appearance` `color-scheme` / `accent-color`) so Wayland browsers
+/// (Chrome, Chromium, Firefox), Electron apps, Zed, Nautilus, and GTK3/GTK4 follow global
+/// Dark/Light polarity and preset accent changes immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GnomePortalSettings {
+    pub color_scheme: &'static str,
+    pub gtk_theme: &'static str,
+    pub icon_theme: &'static str,
+    pub accent_color: &'static str,
+    pub enable_animations: bool,
+}
+
+/// Map an arbitrary theme accent color to the closest GNOME 47+ / XDG Desktop Portal
+/// `org.gnome.desktop.interface accent-color` enum token.
+pub fn map_accent_to_gnome_portal_name(accent: Rgb) -> &'static str {
+    let max_c = accent.r.max(accent.g).max(accent.b);
+    let min_c = accent.r.min(accent.g).min(accent.b);
+    let chroma = max_c.saturating_sub(min_c);
+    if chroma <= 28 {
+        return "slate";
+    }
+
+    // GNOME 47 Adwaita canonical accent palette (sRGB).
+    const GNOME_ACCENTS: [(&str, Rgb); 9] = [
+        ("blue", Rgb::new(0x35, 0x84, 0xe4)),
+        ("teal", Rgb::new(0x21, 0x90, 0xa4)),
+        ("green", Rgb::new(0x3a, 0x94, 0x4a)),
+        ("yellow", Rgb::new(0xc8, 0x88, 0x00)),
+        ("orange", Rgb::new(0xed, 0x5b, 0x00)),
+        ("red", Rgb::new(0xe6, 0x2d, 0x42)),
+        ("pink", Rgb::new(0xd5, 0x61, 0x99)),
+        ("purple", Rgb::new(0x91, 0x41, 0xac)),
+        ("slate", Rgb::new(0x6f, 0x83, 0x96)),
+    ];
+
+    let mut best_name = "blue";
+    let mut best_dist = f64::INFINITY;
+    for (name, ref_rgb) in GNOME_ACCENTS {
+        // Redmean perceptual sRGB distance weights green/red sensitivity accurately without
+        // requiring external color crates.
+        let r_mean = (f64::from(accent.r) + f64::from(ref_rgb.r)) * 0.5;
+        let dr = f64::from(accent.r) - f64::from(ref_rgb.r);
+        let dg = f64::from(accent.g) - f64::from(ref_rgb.g);
+        let db = f64::from(accent.b) - f64::from(ref_rgb.b);
+        let dist = ((2.0 + r_mean / 256.0) * dr * dr)
+            + (4.0 * dg * dg)
+            + ((2.0 + (255.0 - r_mean) / 256.0) * db * db);
+        if dist < best_dist {
+            best_dist = dist;
+            best_name = name;
+        }
+    }
+    best_name
+}
+
+/// Resolve the `org.gnome.desktop.interface` settings corresponding to `theme`.
+pub fn resolve_gnome_portal_settings(theme: &ResolvedTheme) -> GnomePortalSettings {
+    let dark = theme.mode.is_dark();
+    GnomePortalSettings {
+        color_scheme: if dark { "prefer-dark" } else { "prefer-light" },
+        gtk_theme: if dark { "Adwaita-dark" } else { "Adwaita" },
+        icon_theme: if dark {
+            "Papirus-Dark"
+        } else {
+            "Papirus-Light"
+        },
+        accent_color: map_accent_to_gnome_portal_name(theme.roles.accent),
+        enable_animations: !theme.reduced_motion,
+    }
+}
+
+/// Non-destructively update `gtk-3.0/settings.ini` or `gtk-4.0/settings.ini` `[Settings]`
+/// keys for Dark/Light polarity and Papirus icons while preserving all custom user entries.
+pub fn sync_gtk_settings_ini(
+    existing: Option<&str>,
+    theme: &ResolvedTheme,
+    version: GtkVersion,
+) -> String {
+    let portal = resolve_gnome_portal_settings(theme);
+    let prefer_dark = if theme.mode.is_dark() {
+        "true"
+    } else {
+        "false"
+    };
+
+    let mut managed: Vec<(&str, &str)> = vec![
+        ("gtk-application-prefer-dark-theme", prefer_dark),
+        ("gtk-icon-theme-name", portal.icon_theme),
+    ];
+    if version == GtkVersion::Gtk3 {
+        managed.push(("gtk-theme-name", portal.gtk_theme));
+    }
+
+    let Some(src) = existing else {
+        let mut out = String::from("[Settings]\n");
+        for (k, v) in managed {
+            out.push_str(k);
+            out.push('=');
+            out.push_str(v);
+            out.push('\n');
+        }
+        return out;
+    };
+
+    let mut out: Vec<String> = Vec::new();
+    let mut in_settings = false;
+    let mut seen_settings_section = false;
+    let mut emitted = vec![false; managed.len()];
+
+    let flush_missing = |out: &mut Vec<String>, emitted: &mut [bool]| {
+        for (idx, (k, v)) in managed.iter().enumerate() {
+            if !emitted[idx] {
+                out.push(format!("{k}={v}"));
+                emitted[idx] = true;
+            }
+        }
+    };
+
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_settings {
+                flush_missing(&mut out, &mut emitted);
+            }
+            in_settings = trimmed.eq_ignore_ascii_case("[Settings]");
+            if in_settings {
+                seen_settings_section = true;
+            }
+            out.push(line.to_string());
+            continue;
+        }
+
+        if in_settings
+            && !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && !trimmed.starts_with(';')
+            && let Some((raw_k, raw_v)) = line.split_once('=')
+        {
+            let key = raw_k.trim();
+            if let Some(pos) = managed.iter().position(|(mk, _)| *mk == key) {
+                if !emitted[pos] {
+                    out.push(format!("{}={}", managed[pos].0, managed[pos].1));
+                    emitted[pos] = true;
+                }
+                continue;
+            }
+            // Strip stale uninstalled Breeze theme references from GTK4 `settings.ini` so
+            // GTK4/Libadwaita uses native color-scheme preference cleanly without warnings.
+            if version == GtkVersion::Gtk4
+                && key == "gtk-theme-name"
+                && raw_v.trim().to_ascii_lowercase().starts_with("breeze")
+            {
+                continue;
+            }
+        }
+
+        out.push(line.to_string());
+    }
+
+    if in_settings {
+        flush_missing(&mut out, &mut emitted);
+    } else if !seen_settings_section {
+        if !out.is_empty() && !out.last().is_some_and(String::is_empty) {
+            out.push(String::new());
+        }
+        out.push("[Settings]".to_string());
+        flush_missing(&mut out, &mut emitted);
+    }
+
+    let mut joined = out.join("\n");
+    if !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+/// Synchronize live `org.gnome.desktop.interface` GSettings keys so `xdg-desktop-portal-gnome` /
+/// `xdg-desktop-portal-gtk` immediately emit `org.freedesktop.portal.Settings::SettingChanged`
+/// (`color-scheme`, `accent-color`) and GTK3/GTK4/Chrome/Firefox/Electron follow Dark/Light live.
+///
+/// Serialized by a process-wide mutex and never fails if `gsettings` or an optional key is absent.
+pub fn sync_gnome_desktop_portal_settings(theme: &ResolvedTheme) {
+    let settings = resolve_gnome_portal_settings(theme);
+    let anim = if settings.enable_animations {
+        "true"
+    } else {
+        "false"
+    };
+    let _guard = PORTAL_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (key, val) in [
+        ("color-scheme", settings.color_scheme),
+        ("gtk-theme", settings.gtk_theme),
+        ("icon-theme", settings.icon_theme),
+        ("accent-color", settings.accent_color),
+        ("enable-animations", anim),
+    ] {
+        let _ = std::process::Command::new("gsettings")
+            .args(["set", "org.gnome.desktop.interface", key, val])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+fn live_user_config_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+}
+
 fn matches_live_nvim_palette_path(nvim_palette_path: &Path, live_config_home: Option<&Path>) -> bool {
     let Some(cfg_dir) = live_config_home else {
         return false;
@@ -1651,11 +1866,17 @@ fn is_live_nvim_palette_target(nvim_palette_path: &Path) -> bool {
     if cfg!(test) {
         return false;
     }
-    let live_cfg = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
-    matches_live_nvim_palette_path(nvim_palette_path, live_cfg.as_deref())
+    matches_live_nvim_palette_path(nvim_palette_path, live_user_config_home().as_deref())
+}
+
+fn is_live_gtk4_settings_target(gtk4_settings_path: &Path) -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    let Some(cfg_dir) = live_user_config_home() else {
+        return false;
+    };
+    gtk4_settings_path == cfg_dir.join("gtk-4.0/settings.ini")
 }
 
 /// Non-blockingly send `SIGUSR1` to running `nvim` processes owned by the current UID so they
@@ -1691,6 +1912,8 @@ pub struct ThemeTargetPaths {
     pub alacritty_toml: PathBuf,
     pub gtk3_css: PathBuf,
     pub gtk4_css: PathBuf,
+    pub gtk3_settings_ini: PathBuf,
+    pub gtk4_settings_ini: PathBuf,
     pub fcitx5_theme_dir: PathBuf,
     pub fcitx5_classicui_conf: PathBuf,
     pub kdeglobals: PathBuf,
@@ -1717,6 +1940,8 @@ impl ThemeTargetPaths {
             alacritty_toml: cfg.join("niri/theme/alacritty.toml"),
             gtk3_css: cfg.join("gtk-3.0/gtk.css"),
             gtk4_css: cfg.join("gtk-4.0/gtk.css"),
+            gtk3_settings_ini: cfg.join("gtk-3.0/settings.ini"),
+            gtk4_settings_ini: cfg.join("gtk-4.0/settings.ini"),
             fcitx5_theme_dir: data.join("fcitx5/themes/selandia-nyx"),
             fcitx5_classicui_conf: cfg.join("fcitx5/conf/classicui.conf"),
             kdeglobals: cfg.join("kdeglobals"),
@@ -1854,6 +2079,8 @@ pub fn write_cross_app_themes(
     let existing_classicui_conf = read_existing_non_symlink(&targets.fcitx5_classicui_conf)?;
     let existing_mpv_conf = read_existing_non_symlink(&targets.mpv_conf)?;
     let existing_osc_conf = read_existing_non_symlink(&targets.mpv_osc_conf)?;
+    let existing_gtk3_ini = read_existing_non_symlink(&targets.gtk3_settings_ini)?;
+    let existing_gtk4_ini = read_existing_non_symlink(&targets.gtk4_settings_ini)?;
 
     let btop_conf_merged = sync_btop_conf(existing_btop_conf.as_deref());
     let classicui_conf_merged =
@@ -1862,8 +2089,12 @@ pub fn write_cross_app_themes(
         upsert_managed_block(existing_mpv_conf.as_deref(), &render_mpv_conf(theme));
     let osc_conf_merged =
         upsert_managed_block(existing_osc_conf.as_deref(), &render_mpv_osc_conf(theme));
+    let gtk3_ini_merged =
+        sync_gtk_settings_ini(existing_gtk3_ini.as_deref(), theme, GtkVersion::Gtk3);
+    let gtk4_ini_merged =
+        sync_gtk_settings_ini(existing_gtk4_ini.as_deref(), theme, GtkVersion::Gtk4);
 
-    let mut pairs: Vec<(PathBuf, String)> = Vec::with_capacity(25);
+    let mut pairs: Vec<(PathBuf, String)> = Vec::with_capacity(27);
     pairs.extend([
         (targets.shell_gtk4_css.clone(), generate_shell_gtk4_css(theme)),
         (targets.niri_theme_kdl.clone(), render_niri_kdl(theme)),
@@ -1876,6 +2107,8 @@ pub fn write_cross_app_themes(
             targets.gtk4_css.clone(),
             generate_app_gtk_css(theme, GtkVersion::Gtk4),
         ),
+        (targets.gtk3_settings_ini.clone(), gtk3_ini_merged),
+        (targets.gtk4_settings_ini.clone(), gtk4_ini_merged),
         (targets.kdeglobals.clone(), render_kdeglobals(theme)),
         (
             targets.qt6ct_colors_conf.clone(),
@@ -1913,6 +2146,10 @@ pub fn write_cross_app_themes(
     for (path, content) in pairs {
         atomic_write_text(&path, &content)?;
         written.push(path);
+    }
+
+    if is_live_gtk4_settings_target(&targets.gtk4_settings_ini) {
+        sync_gnome_desktop_portal_settings(theme);
     }
 
     if is_live_nvim_palette_target(&targets.nvim_palette_lua) {
@@ -2311,7 +2548,7 @@ UserFlag=42
             .unwrap();
 
             let first_paths = write_cross_app_themes(&theme, &targets, 1.25).expect("first write");
-            assert_eq!(first_paths.len(), 25, "expected 25 managed files");
+            assert_eq!(first_paths.len(), 27, "expected 27 managed files");
             let first_bytes: Vec<(PathBuf, Vec<u8>)> = first_paths
                 .iter()
                 .map(|p| (p.clone(), fs::read(p).expect("read first run")))
@@ -2494,7 +2731,7 @@ UserFlag=42
                     Some(font_scale),
                 );
                 let first = write_cross_app_themes(&theme, &targets, 1.25).expect("first write");
-                assert_eq!(first.len(), 25);
+                assert_eq!(first.len(), 27);
                 let first_bytes: Vec<Vec<u8>> =
                     first.iter().map(|p| fs::read(p).expect("read first")).collect();
 
@@ -2879,5 +3116,76 @@ for path in sys.argv[1:]:
         }
 
         let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn gtk_settings_ini_sync_updates_polarity_preserves_user_keys_and_cleans_breeze() {
+        let seed = "[Settings]\ngtk-application-prefer-dark-theme=true\ngtk-cursor-theme-name=Bibata-Modern-Classic\ngtk-cursor-theme-size=24\ngtk-font-name=Adwaita Sans 10\ngtk-icon-theme-name=breeze-dark\ngtk-theme-name=Breeze-Dark\n";
+        let light = crate::presets::default_preset().resolve(ColorMode::Light, EyeCareMode::Standard, false);
+        let dark = crate::presets::default_preset().resolve(ColorMode::Dark, EyeCareMode::Standard, false);
+
+        let gtk3_light = sync_gtk_settings_ini(Some(seed), &light, GtkVersion::Gtk3);
+        assert!(gtk3_light.contains("gtk-application-prefer-dark-theme=false\n"));
+        assert!(gtk3_light.contains("gtk-icon-theme-name=Papirus-Light\n"));
+        assert!(gtk3_light.contains("gtk-theme-name=Adwaita\n"));
+        assert!(gtk3_light.contains("gtk-cursor-theme-name=Bibata-Modern-Classic\n"));
+        assert!(!gtk3_light.contains("Breeze"));
+
+        let gtk3_dark = sync_gtk_settings_ini(Some(&gtk3_light), &dark, GtkVersion::Gtk3);
+        assert!(gtk3_dark.contains("gtk-application-prefer-dark-theme=true\n"));
+        assert!(gtk3_dark.contains("gtk-icon-theme-name=Papirus-Dark\n"));
+        assert!(gtk3_dark.contains("gtk-theme-name=Adwaita-dark\n"));
+        assert!(gtk3_dark.contains("gtk-font-name=Adwaita Sans 10\n"));
+
+        let gtk4_light = sync_gtk_settings_ini(Some(seed), &light, GtkVersion::Gtk4);
+        assert!(gtk4_light.contains("gtk-application-prefer-dark-theme=false\n"));
+        assert!(gtk4_light.contains("gtk-icon-theme-name=Papirus-Light\n"));
+        assert!(!gtk4_light.contains("Breeze-Dark"));
+        assert!(gtk4_light.contains("gtk-cursor-theme-size=24\n"));
+    }
+
+    #[test]
+    fn gnome_portal_settings_maps_dark_light_and_all_18_presets_to_valid_enums() {
+        let valid_accents = [
+            "blue", "teal", "green", "yellow", "orange", "red", "pink", "purple", "slate",
+        ];
+        for preset in all_presets() {
+            for mode in [ColorMode::Dark, ColorMode::Light] {
+                let theme = preset.resolve(mode, EyeCareMode::Standard, false);
+                let s = resolve_gnome_portal_settings(&theme);
+                assert_eq!(
+                    s.color_scheme,
+                    if mode.is_dark() {
+                        "prefer-dark"
+                    } else {
+                        "prefer-light"
+                    }
+                );
+                assert_eq!(
+                    s.gtk_theme,
+                    if mode.is_dark() {
+                        "Adwaita-dark"
+                    } else {
+                        "Adwaita"
+                    }
+                );
+                assert_eq!(
+                    s.icon_theme,
+                    if mode.is_dark() {
+                        "Papirus-Dark"
+                    } else {
+                        "Papirus-Light"
+                    }
+                );
+                assert!(
+                    valid_accents.contains(&s.accent_color),
+                    "invalid portal accent {} for {}",
+                    s.accent_color,
+                    preset.id
+                );
+                assert!(s.enable_animations);
+            }
+        }
+        assert_eq!(map_accent_to_gnome_portal_name(Rgb::new(128, 128, 130)), "slate");
     }
 }
