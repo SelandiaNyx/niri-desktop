@@ -51,11 +51,14 @@ pub use brightness::{
 pub use capture::{
     CaptureError, OcrOutcome, PickedColorSwatch, RecordCodec, RecordFps, RecordTarget,
     RegionScreenshotOutcome, ScreenRecorderConfig, ScreenRecorderController, ScreenRecorderStatus,
-    ScreenRecordingResult, ScreenshotTarget, build_gpu_screen_recorder_args,
+    ScreenRecordingResult, ScreenshotTarget, SelandiaCaptureDimensions, SelandiaCaptureGeometry,
+    SelandiaCaptureJson, build_gpu_screen_recorder_args, build_selandia_capture_edit_args,
+    build_selandia_capture_ocr_args, build_selandia_capture_region_args, capture_region_ocr,
     capture_region_screenshot, default_color_swatches_json_path, default_recordings_dir,
-    default_screenshots_dir, list_installed_tesseract_langs, list_picked_color_swatches,
-    load_swatches_json, open_image_in_satty, parse_tesseract_list_langs,
-    pick_screen_color_and_store, record_picked_color_swatch, resolve_ocr_language_spec,
+    default_screenshots_dir, is_selandia_capture_available, list_installed_tesseract_langs,
+    list_picked_color_swatches, load_swatches_json, open_image_in_satty, open_in_satty,
+    parse_selandia_capture_json, parse_tesseract_list_langs, pick_screen_color_and_store,
+    record_picked_color_swatch, resolve_ocr_language_spec, resolve_selandia_capture_binary,
     run_png_bytes_ocr, run_screen_ocr, select_region_slurp, trigger_niri_screenshot,
 };
 pub use db::{
@@ -70,7 +73,7 @@ pub use dbus_services::{
     NetworkManagerClient, NetworkStatus, POLKIT_AGENT_OBJECT_PATH, PerfOrchestrator,
     PerfPolicyConfig, PerfTransitionOutcome, PolkitAgentEvent, PolkitAgentRegistration,
     PolkitAuthPrompt, PolkitHelperOutcome, PowerProfilesClient, WifiAccessPoint, WifiSecurity,
-    authenticate_polkit_cookie, matches_gaming_window,
+    authenticate_polkit_cookie, is_excluded_mpris_bus_name, matches_gaming_window,
 };
 pub use hardware::{
     CpuTelemetry, DRM_IOCTL_XE_DEVICE_QUERY, DiskTelemetry, GpuDeviceInfo, GpuEngineUtilization,
@@ -126,17 +129,18 @@ pub use system_ops::{
 pub use telemetry::{ProcessHealth, dbus_names, parse_well_known_bus_name};
 pub use wallpaper_engine::{
     AspectCategory, PlaylistInterval, PlaylistOrder, PlaylistTrigger,
-    STEAM_WORKSHOP_WALLPAPER_ENGINE_APP_ID,
-    ScenePropertyDef, ScenePropertyKind, ScenePropertyOption, WallpaperAudioConfig,
-    WallpaperBackendController, WallpaperBackendsInstalled, WallpaperDisplayPrefs,
-    WallpaperEnginePrefs, WallpaperError, WallpaperFitMode, WallpaperItem, WallpaperKind,
-    WallpaperLibraryFilter, WallpaperLibrarySnapshot, WallpaperPauseState, WallpaperPlaylistConfig,
-    WallpaperPlaylistEntry, WallpaperRatingFilter, WallpaperRenderAction, WallpaperResolution,
-    WallpaperSelectionEntry, WallpaperSource, WallpaperStateFile, compute_output_occlusion,
-    compute_wallpaper_draw_rect, deduplicate_local_wallpapers_dir, default_local_wallpapers_dir,
+    STEAM_WORKSHOP_WALLPAPER_ENGINE_APP_ID, ScenePropertyDef, ScenePropertyKind,
+    ScenePropertyOption, WallpaperAudioConfig, WallpaperBackendController,
+    WallpaperBackendsInstalled, WallpaperDisplayPrefs, WallpaperEnginePrefs, WallpaperError,
+    WallpaperFitMode, WallpaperItem, WallpaperKind, WallpaperLibraryFilter,
+    WallpaperLibrarySnapshot, WallpaperPauseState, WallpaperPlaylistConfig, WallpaperPlaylistEntry,
+    WallpaperRatingFilter, WallpaperRenderAction, WallpaperResolution, WallpaperSelectionEntry,
+    WallpaperSource, WallpaperStateFile, WallpaperToolchain, WallpaperdClient, WallpaperdEvent,
+    WallpaperdLayer, WallpaperdSubscriber, compute_output_occlusion, compute_wallpaper_draw_rect,
+    deduplicate_local_wallpapers_dir, default_local_wallpapers_dir,
     describe_standalone_media_file, discover_steam_libraries, filter_wallpaper_items,
     find_local_wallpaper_duplicates, import_file_to_local_wallpapers_dir, is_wallpaper_sink_input,
     parse_scene_properties, parse_vdf_library_paths, parse_workshop_project_dir,
-    resolve_effective_fit_mode, scan_wallpaper_library, scan_wallpaper_roots_isolated,
-    should_auto_mute_wallpaper,
+    resolve_effective_fit_mode, resolve_suite_binary, scan_wallpaper_library,
+    scan_wallpaper_roots_isolated, should_auto_mute_wallpaper,
 };

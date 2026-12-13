@@ -248,7 +248,8 @@ impl WallpaperSurface {
     }
 
     /// Release retained static wallpaper textures and cancel in-flight decodes once an external
-    /// `Layer::Background` renderer (`mpvpaper` / `linux-wallpaperengine`) owns the screen.
+    /// `Layer::Background` renderer (`selandia-wallpaperd` / `mpvpaper` / `linux-wallpaperengine`)
+    /// owns the screen.
     pub fn suspend_for_external(&mut self) {
         self.load_seq.set(self.load_seq.get().wrapping_add(1));
         self.pic_a.set_paintable(gdk4::Paintable::NONE);

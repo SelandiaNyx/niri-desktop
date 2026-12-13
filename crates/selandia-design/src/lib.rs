@@ -1,7 +1,8 @@
 //! Shared architectural design system, strict single-language i18n copy validator,
 //! 18 WCAG AAA (`>= 7.0:1`) contrast-verified presets, GTK 4.24 CSS generator,
-//! and atomic 9-application cross-ecosystem theme writers (`theme.kdl`, `alacritty.toml`,
-//! `gtk-3.0/4.0`, `fcitx5`, `kdeglobals`/`qt6ct`, `btop`, `cava`, `mpv`, `fish`).
+//! and atomic 11-application cross-ecosystem theme writers (`theme.kdl`, `alacritty.toml`,
+//! `gtk-3.0/4.0`, `fcitx5`, `kdeglobals`/`qt6ct`, `btop`, `cava`, `mpv`, `fish`,
+//! `nvim/lua/selandia_palette.lua`, `yazi/theme.toml`).
 
 pub mod contrast;
 pub mod gtk_css;
@@ -28,7 +29,8 @@ pub use writers::{
     DesignWriteError, Fcitx5ThemeBundle, ThemeTargetPaths, render_alacritty_toml,
     render_btop_theme, render_cava_theme, render_fcitx5_theme, render_fish_theme,
     render_kdeglobals, render_mpv_conf, render_mpv_osc_conf, render_niri_kdl,
-    render_qt6ct_color_scheme, render_qt6ct_conf, write_cross_app_themes,
+    render_nvim_palette_lua, render_qt6ct_color_scheme, render_qt6ct_conf,
+    render_yazi_theme_toml, signal_nvim_theme_reload, write_cross_app_themes,
 };
 
 #[cfg(test)]
@@ -458,7 +460,7 @@ mod tests {
             .resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
 
         let written = write_cross_app_themes(&theme, &targets, 1.25).expect("atomic write ok");
-        assert_eq!(written.len(), 23);
+        assert_eq!(written.len(), 25);
         for path in &written {
             assert!(path.is_file(), "expected written file {}", path.display());
         }
@@ -482,6 +484,23 @@ mod tests {
         let kde = std::fs::read_to_string(&targets.kdeglobals).unwrap();
         assert!(kde.contains("[Colors:Selection]"));
         assert!(kde.contains("AccentColor="));
+        assert!(kde.contains("widgetStyle=Fusion"));
+        assert!(kde.contains("Theme=Papirus-Dark"));
+
+        let qt_conf = std::fs::read_to_string(&targets.qt6ct_conf).unwrap();
+        assert!(qt_conf.contains("style=Fusion"));
+        assert!(qt_conf.contains("icon_theme=Papirus-Dark"));
+
+        let nvim_lua = std::fs::read_to_string(&targets.nvim_palette_lua).unwrap();
+        assert!(nvim_lua.contains("return {"));
+        assert!(nvim_lua.contains("preset_id = \"miku_blueprint\""));
+        assert!(nvim_lua.contains("transparent = true"));
+
+        let yazi_toml = std::fs::read_to_string(&targets.yazi_theme_toml).unwrap();
+        assert!(yazi_toml.contains("[flavor]"));
+        assert!(yazi_toml.contains("[indicator]"));
+        assert!(yazi_toml.contains("[filetype]"));
+        assert!(!yazi_toml.contains("[icon]"));
 
         let qt_scheme = std::fs::read_to_string(&targets.qt6ct_colors_conf).unwrap();
         assert!(qt_scheme.contains("[ColorScheme]"));

@@ -712,6 +712,132 @@ mod tests {
         let _ = fs::remove_dir_all(&sandbox);
     }
 
+    #[test]
+    fn files_and_editor_launch_candidates_follow_updated_priority_and_drop_removed_apps() {
+        let sandbox = std::env::temp_dir().join(format!(
+            "selandia-launch-priority-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&sandbox).unwrap();
+
+        let make_exec = |dir: &Path, name: &str| -> std::path::PathBuf {
+            let p = dir.join(name);
+            fs::write(&p, b"#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        // 1. Removed apps (`dolphin`, `code`, `codium`, `kate`) MUST NOT match.
+        let removed_dir = sandbox.join("removed-only");
+        fs::create_dir_all(&removed_dir).unwrap();
+        for removed in ["dolphin", "code", "codium", "kate"] {
+            make_exec(&removed_dir, removed);
+        }
+        let removed_path = removed_dir.to_str().unwrap();
+
+        match resolve_launch_plan(LaunchCategory::Files, &[], Some(removed_path), false) {
+            Err(CtlError::AppNotFound {
+                category,
+                candidates,
+            }) => {
+                assert_eq!(category, "files");
+                assert_eq!(candidates, "nautilus, yazi, thunar");
+            }
+            other => panic!("expected AppNotFound for removed dolphin, got {other:?}"),
+        }
+
+        match resolve_launch_plan(LaunchCategory::Editor, &[], Some(removed_path), false) {
+            Err(CtlError::AppNotFound {
+                category,
+                candidates,
+            }) => {
+                assert_eq!(category, "editor");
+                assert_eq!(candidates, "antigravity, zeditor, zed, nvim");
+            }
+            other => panic!("expected AppNotFound for removed code/codium/kate, got {other:?}"),
+        }
+
+        // 2. Files priority: nautilus > yazi > thunar.
+        let files_dir = sandbox.join("files-prio");
+        fs::create_dir_all(&files_dir).unwrap();
+        let files_path = files_dir.to_str().unwrap();
+        let term = make_exec(&files_dir, "alacritty");
+        let thunar = make_exec(&files_dir, "thunar");
+        assert_eq!(
+            resolve_launch_plan(LaunchCategory::Files, &[], Some(files_path), false)
+                .unwrap()
+                .program,
+            thunar
+        );
+
+        let yazi = make_exec(&files_dir, "yazi");
+        let yazi_headless =
+            resolve_launch_plan(LaunchCategory::Files, &[], Some(files_path), false).unwrap();
+        assert_eq!(yazi_headless.program, term);
+        assert_eq!(
+            yazi_headless.args,
+            vec!["-e".to_string(), yazi.display().to_string()]
+        );
+        assert_eq!(
+            resolve_launch_plan(LaunchCategory::Files, &[], Some(files_path), true)
+                .unwrap()
+                .program,
+            yazi
+        );
+
+        let nautilus = make_exec(&files_dir, "nautilus");
+        assert_eq!(
+            resolve_launch_plan(LaunchCategory::Files, &[], Some(files_path), false)
+                .unwrap()
+                .program,
+            nautilus
+        );
+
+        // 3. Editor priority: antigravity > zeditor > zed > nvim.
+        let editor_dir = sandbox.join("editor-prio");
+        fs::create_dir_all(&editor_dir).unwrap();
+        let editor_path = editor_dir.to_str().unwrap();
+        let ed_term = make_exec(&editor_dir, "alacritty");
+        let nvim = make_exec(&editor_dir, "nvim");
+        let nvim_headless =
+            resolve_launch_plan(LaunchCategory::Editor, &[], Some(editor_path), false).unwrap();
+        assert_eq!(nvim_headless.program, ed_term);
+        assert_eq!(
+            nvim_headless.args,
+            vec!["-e".to_string(), nvim.display().to_string()]
+        );
+
+        let zed = make_exec(&editor_dir, "zed");
+        assert_eq!(
+            resolve_launch_plan(LaunchCategory::Editor, &[], Some(editor_path), false)
+                .unwrap()
+                .program,
+            zed
+        );
+
+        let zeditor = make_exec(&editor_dir, "zeditor");
+        assert_eq!(
+            resolve_launch_plan(LaunchCategory::Editor, &[], Some(editor_path), false)
+                .unwrap()
+                .program,
+            zeditor
+        );
+
+        let antigravity = make_exec(&editor_dir, "antigravity");
+        assert_eq!(
+            resolve_launch_plan(LaunchCategory::Editor, &[], Some(editor_path), false)
+                .unwrap()
+                .program,
+            antigravity
+        );
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
     #[tokio::test]
     async fn lock_uses_daemon_when_online_and_falls_back_to_selandia_lock_when_unreachable() {
         let harness = MockShellHarness::spawn(false, FaultInjection::default()).await;

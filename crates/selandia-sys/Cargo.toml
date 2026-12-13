@@ -15,6 +15,7 @@ workspace = true
 libc = { workspace = true }
 rusqlite = { workspace = true }
 selandia-ipc = { workspace = true }
+selandia-wallpaperd = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

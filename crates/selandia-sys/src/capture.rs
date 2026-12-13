@@ -1,6 +1,7 @@
-//! Native screenshot (`NiriAction` + `grim`/`slurp` + `satty` annotation), Intel Arc B580 VA-API
-//! hardware screen recorder (`gpu-screen-recorder`), offline Tesseract OCR (`chi_sim+eng` / `eng`),
-//! and 24-color picked swatch ring buffer.
+//! Native screenshot (`selandia-capture` pure-Rust `zwlr_screencopy_manager_v1` primary, with
+//! automatic `NiriAction` + `grim`/`slurp` + `satty` fallback), Intel Arc B580 VA-API hardware
+//! screen recorder (`gpu-screen-recorder`), offline Tesseract OCR (`chi_sim+eng` / `eng`), and
+//! 24-color picked swatch ring buffer.
 
 use std::env;
 use std::fs;
@@ -123,8 +124,212 @@ pub fn default_recordings_dir() -> PathBuf {
 }
 
 // ============================================================================
-// 1. Screenshot & `satty` Annotation Helpers
+// 1. Screenshot & Annotation Helpers (`selandia-capture` primary, legacy fallback)
 // ============================================================================
+
+/// Resolve the native `selandia-capture` binary (sibling to `current_exe()` first, then `$PATH`).
+pub fn resolve_selandia_capture_binary() -> Option<PathBuf> {
+    crate::wallpaper_engine::resolve_suite_binary("selandia-capture")
+}
+
+/// Return `true` when the native `selandia-capture` binary is installed or built alongside `current_exe()`.
+pub fn is_selandia_capture_available() -> bool {
+    resolve_selandia_capture_binary().is_some()
+}
+
+/// Logical geometry payload emitted by `selandia-capture --json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelandiaCaptureGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl SelandiaCaptureGeometry {
+    pub fn to_slurp_string(self) -> String {
+        format!("{},{} {}x{}", self.x, self.y, self.width, self.height)
+    }
+}
+
+/// Physical pixel dimensions payload emitted by `selandia-capture --json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelandiaCaptureDimensions {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Structured JSON output emitted by `selandia-capture ... --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelandiaCaptureJson {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub geometry: Option<SelandiaCaptureGeometry>,
+    #[serde(default)]
+    pub physical_size: Option<SelandiaCaptureDimensions>,
+    #[serde(default)]
+    pub saved_path: Option<PathBuf>,
+    #[serde(default)]
+    pub copied_image: bool,
+    #[serde(default)]
+    pub ocr_text: Option<String>,
+    #[serde(default)]
+    pub ocr_language: Option<String>,
+    #[serde(default)]
+    pub copied_ocr_text: bool,
+    #[serde(default)]
+    pub annotations_count: usize,
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+/// Build CLI arguments for `selandia-capture region` screenshot capture.
+pub fn build_selandia_capture_region_args(saved_path: &Path, annotate: bool) -> Vec<String> {
+    let mut args = vec![
+        "region".to_string(),
+        "--save".to_string(),
+        saved_path.to_string_lossy().into_owned(),
+        "--copy".to_string(),
+    ];
+    if annotate {
+        args.push("--annotate".to_string());
+    }
+    args.push("--json".to_string());
+    args
+}
+
+/// Build CLI arguments for `selandia-capture edit <path>`.
+pub fn build_selandia_capture_edit_args(
+    image_path: &Path,
+    output_path: Option<&Path>,
+) -> Vec<String> {
+    let mut args = vec!["edit".to_string(), image_path.to_string_lossy().into_owned()];
+    if let Some(out) = output_path {
+        args.push("--output".to_string());
+        args.push(out.to_string_lossy().into_owned());
+    }
+    args.push("--copy".to_string());
+    args
+}
+
+/// Build CLI arguments for `selandia-capture region --ocr --json`.
+///
+/// NOTE: `selandia-capture region --ocr` copies recognized OCR text to the Wayland clipboard
+/// automatically without `--copy` (passing `--copy` alongside `--ocr` would copy the cropped PNG
+/// afterward and overwrite the OCR text on the clipboard).
+pub fn build_selandia_capture_ocr_args(preferred_lang: Option<&str>) -> Vec<String> {
+    let mut args = vec!["region".to_string(), "--ocr".to_string()];
+    if let Some(lang) = preferred_lang.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--lang".to_string());
+        args.push(lang.to_string());
+    }
+    args.push("--json".to_string());
+    args
+}
+
+/// Parse `selandia-capture --json` stdout into [`SelandiaCaptureJson`].
+pub fn parse_selandia_capture_json(stdout: &[u8]) -> Result<SelandiaCaptureJson, serde_json::Error> {
+    let text = String::from_utf8_lossy(stdout);
+    let trimmed = text.trim();
+    if let Ok(parsed) = serde_json::from_str::<SelandiaCaptureJson>(trimmed) {
+        return Ok(parsed);
+    }
+    if let Some(start) = trimmed.find('{') {
+        return serde_json::from_str::<SelandiaCaptureJson>(&trimmed[start..]);
+    }
+    serde_json::from_str::<SelandiaCaptureJson>(trimmed)
+}
+
+fn parse_selandia_capture_region_output(
+    stdout: &[u8],
+    stderr: &[u8],
+    status_ok: bool,
+    planned_path: &Path,
+    annotate: bool,
+) -> Result<RegionScreenshotOutcome, CaptureError> {
+    match parse_selandia_capture_json(stdout) {
+        Ok(parsed) => {
+            if parsed.cancelled {
+                return Err(CaptureError::Cancelled);
+            }
+            if !status_ok {
+                let err_msg = String::from_utf8_lossy(stderr).trim().to_string();
+                return Err(CaptureError::CommandFailed(if err_msg.is_empty() {
+                    "selandia-capture region exited non-zero".to_string()
+                } else {
+                    err_msg
+                }));
+            }
+            let geometry = parsed
+                .geometry
+                .map(SelandiaCaptureGeometry::to_slurp_string)
+                .unwrap_or_default();
+            let saved_path = parsed.saved_path.unwrap_or_else(|| planned_path.to_path_buf());
+            Ok(RegionScreenshotOutcome {
+                geometry,
+                saved_path,
+                opened_in_satty: annotate || parsed.annotations_count > 0,
+                copied_to_clipboard: parsed.copied_image,
+            })
+        }
+        Err(json_err) => {
+            if !status_ok {
+                let err_msg = String::from_utf8_lossy(stderr).trim().to_string();
+                return Err(CaptureError::CommandFailed(if err_msg.is_empty() {
+                    "selandia-capture region failed".to_string()
+                } else {
+                    err_msg
+                }));
+            }
+            Err(CaptureError::Json(json_err))
+        }
+    }
+}
+
+fn parse_selandia_capture_ocr_output(
+    stdout: &[u8],
+    stderr: &[u8],
+    status_ok: bool,
+    preferred_lang: Option<&str>,
+) -> Result<OcrOutcome, CaptureError> {
+    match parse_selandia_capture_json(stdout) {
+        Ok(parsed) => {
+            if parsed.cancelled {
+                return Err(CaptureError::Cancelled);
+            }
+            if !status_ok {
+                let err_msg = String::from_utf8_lossy(stderr).trim().to_string();
+                return Err(CaptureError::CommandFailed(if err_msg.is_empty() {
+                    "selandia-capture region --ocr exited non-zero".to_string()
+                } else {
+                    err_msg
+                }));
+            }
+            let text = parsed.ocr_text.unwrap_or_default().trim().to_string();
+            let language_used = parsed
+                .ocr_language
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| preferred_lang.unwrap_or("eng").to_string());
+            Ok(OcrOutcome {
+                text,
+                language_used,
+                copied_to_clipboard: parsed.copied_ocr_text,
+            })
+        }
+        Err(json_err) => {
+            if !status_ok {
+                let err_msg = String::from_utf8_lossy(stderr).trim().to_string();
+                return Err(CaptureError::CommandFailed(if err_msg.is_empty() {
+                    "selandia-capture region --ocr failed".to_string()
+                } else {
+                    err_msg
+                }));
+            }
+            Err(CaptureError::Json(json_err))
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -193,19 +398,40 @@ pub async fn select_region_slurp() -> Result<String, CaptureError> {
     Ok(geom)
 }
 
-/// Capture a Wayland screen region via `slurp` + `grim`, saving PNG to `save_dir`
-/// and optionally opening `satty -f -` for vector annotation.
+/// Capture a Wayland screen region using native `selandia-capture` as primary backend
+/// (with automatic fallback to `slurp` + `grim` + optional `satty` when `selandia-capture` is absent).
 pub async fn capture_region_screenshot(
     save_dir: Option<&Path>,
     open_in_satty: bool,
 ) -> Result<RegionScreenshotOutcome, CaptureError> {
+    let target_dir = save_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_screenshots_dir);
+
+    if let Some(bin) = resolve_selandia_capture_binary() {
+        fs::create_dir_all(&target_dir)?;
+        let planned_path = unique_capture_path(&target_dir, "Screenshot", "png");
+        let args = build_selandia_capture_region_args(&planned_path, open_in_satty);
+        let out = Command::new(&bin)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await?;
+        return parse_selandia_capture_region_output(
+            &out.stdout,
+            &out.stderr,
+            out.status.success(),
+            &planned_path,
+            open_in_satty,
+        );
+    }
+
     if !command_in_path("grim") {
         return Err(CaptureError::MissingTool("grim".into()));
     }
     let geometry = select_region_slurp().await?;
-    let target_dir = save_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(default_screenshots_dir);
     fs::create_dir_all(&target_dir)?;
 
     let saved_path = unique_capture_path(&target_dir, "Screenshot", "png");
@@ -287,8 +513,26 @@ pub async fn capture_region_screenshot(
     })
 }
 
-/// Open an existing image file in `satty -f <path>` detached (safe outside Tokio runtime, reaps child).
+/// Open an existing image file in native `selandia-capture edit <path>` (preferred primary),
+/// falling back to `satty -f <path>` only if `selandia-capture` is absent (detached, reaps child).
 pub fn open_image_in_satty(image_path: &Path, output_path: Option<&Path>) -> Result<u32, CaptureError> {
+    if let Some(bin) = resolve_selandia_capture_binary() {
+        let args = build_selandia_capture_edit_args(image_path, output_path);
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn()?;
+        let pid = child.id();
+        let _ = std::thread::Builder::new()
+            .name("selandia-capture-reap".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        return Ok(pid);
+    }
+
     if !command_in_path("satty") {
         return Err(CaptureError::MissingTool("satty".into()));
     }
@@ -311,6 +555,11 @@ pub fn open_image_in_satty(image_path: &Path, output_path: Option<&Path>) -> Res
             let _ = child.wait();
         });
     Ok(pid)
+}
+
+/// Alias for [`open_image_in_satty`]: prefers `selandia-capture edit <path>`, falling back to `satty`.
+pub fn open_in_satty(image_path: &Path, output_path: Option<&Path>) -> Result<u32, CaptureError> {
+    open_image_in_satty(image_path, output_path)
 }
 
 async fn copy_bytes_to_wl_clipboard(mime_type: &str, bytes: &[u8]) -> Result<(), CaptureError> {
@@ -760,12 +1009,36 @@ pub async fn run_png_bytes_ocr(
     })
 }
 
-/// Interactive screen OCR: `slurp` region -> `grim -g <geom> -` PNG pipe ->
-/// `tesseract stdin stdout -l chi_sim+eng` (with automatic `eng` fallback) -> optional `wl-copy`.
+/// Interactive screen OCR: prefers native `selandia-capture region --ocr --json`
+/// (with automatic fallback to `slurp` + `grim` + `tesseract` + `wl-copy` only if `selandia-capture` is absent).
 pub async fn run_screen_ocr(
     preferred_lang: Option<&str>,
     copy_to_clipboard: bool,
 ) -> Result<OcrOutcome, CaptureError> {
+    if let Some(bin) = resolve_selandia_capture_binary() {
+        let args = build_selandia_capture_ocr_args(preferred_lang);
+        let out = Command::new(&bin)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await?;
+        let mut outcome = parse_selandia_capture_ocr_output(
+            &out.stdout,
+            &out.stderr,
+            out.status.success(),
+            preferred_lang,
+        )?;
+        if copy_to_clipboard && !outcome.copied_to_clipboard && !outcome.text.is_empty() {
+            outcome.copied_to_clipboard =
+                copy_bytes_to_wl_clipboard("text/plain;charset=utf-8", outcome.text.as_bytes())
+                    .await
+                    .is_ok();
+        }
+        return Ok(outcome);
+    }
+
     if !command_in_path("grim") {
         return Err(CaptureError::MissingTool("grim".into()));
     }
@@ -793,6 +1066,14 @@ pub async fn run_screen_ocr(
                 .is_ok();
     }
     Ok(outcome)
+}
+
+/// Alias for [`run_screen_ocr`]: interactive region OCR preferring native `selandia-capture`.
+pub async fn capture_region_ocr(
+    preferred_lang: Option<&str>,
+    copy_to_clipboard: bool,
+) -> Result<OcrOutcome, CaptureError> {
+    run_screen_ocr(preferred_lang, copy_to_clipboard).await
 }
 
 // ============================================================================
@@ -1030,5 +1311,99 @@ mod tests {
             .count();
         assert_eq!(leftover_tmps, 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selandia_capture_cli_args_and_json_contract_handle_region_edit_ocr_and_cancel() {
+        let planned = Path::new("/tmp/Shots/Screenshot_1.png");
+        assert_eq!(
+            build_selandia_capture_region_args(planned, false),
+            vec!["region", "--save", "/tmp/Shots/Screenshot_1.png", "--copy", "--json"]
+        );
+        assert_eq!(
+            build_selandia_capture_region_args(planned, true),
+            vec![
+                "region",
+                "--save",
+                "/tmp/Shots/Screenshot_1.png",
+                "--copy",
+                "--annotate",
+                "--json"
+            ]
+        );
+        assert_eq!(
+            build_selandia_capture_edit_args(Path::new("/tmp/in.png"), None),
+            vec!["edit", "/tmp/in.png", "--copy"]
+        );
+        assert_eq!(
+            build_selandia_capture_edit_args(
+                Path::new("/tmp/in.png"),
+                Some(Path::new("/tmp/out.png"))
+            ),
+            vec!["edit", "/tmp/in.png", "--output", "/tmp/out.png", "--copy"]
+        );
+        assert_eq!(
+            build_selandia_capture_ocr_args(Some("chi_sim+eng")),
+            vec!["region", "--ocr", "--lang", "chi_sim+eng", "--json"]
+        );
+        assert_eq!(
+            build_selandia_capture_ocr_args(None),
+            vec!["region", "--ocr", "--json"]
+        );
+
+        let region_json = br#"{
+            "mode": "region",
+            "geometry": { "x": 120, "y": 240, "width": 800, "height": 450 },
+            "physical_size": { "width": 1000, "height": 563 },
+            "saved_path": "/tmp/Shots/Screenshot_1.png",
+            "copied_image": true,
+            "ocr_text": null,
+            "ocr_language": null,
+            "copied_ocr_text": false,
+            "annotations_count": 2,
+            "cancelled": false
+        }"#;
+        let outcome = parse_selandia_capture_region_output(region_json, b"", true, planned, true)
+            .expect("parse region capture outcome");
+        assert_eq!(outcome.geometry, "120,240 800x450");
+        assert_eq!(outcome.saved_path, PathBuf::from("/tmp/Shots/Screenshot_1.png"));
+        assert!(outcome.opened_in_satty);
+        assert!(outcome.copied_to_clipboard);
+
+        // Cancelled JSON with non-zero exit code MUST map to `CaptureError::Cancelled`!
+        let cancelled_json = br#"{"mode":"region","cancelled":true}"#;
+        assert!(matches!(
+            parse_selandia_capture_region_output(cancelled_json, b"", false, planned, false),
+            Err(CaptureError::Cancelled)
+        ));
+        assert!(matches!(
+            parse_selandia_capture_ocr_output(cancelled_json, b"", false, Some("chi_sim+eng")),
+            Err(CaptureError::Cancelled)
+        ));
+
+        // OCR JSON with leading noise line parses cleanly
+        let ocr_json = br#"warning: benign log
+{
+            "mode": "region",
+            "geometry": { "x": 0, "y": 0, "width": 400, "height": 100 },
+            "saved_path": null,
+            "copied_image": false,
+            "ocr_text": "  Selandia Nyx 2026  ",
+            "ocr_language": "chi_sim+eng",
+            "copied_ocr_text": true,
+            "annotations_count": 0,
+            "cancelled": false
+        }"#;
+        let ocr = parse_selandia_capture_ocr_output(ocr_json, b"", true, Some("chi_sim+eng"))
+            .expect("parse OCR JSON");
+        assert_eq!(ocr.text, "Selandia Nyx 2026");
+        assert_eq!(ocr.language_used, "chi_sim+eng");
+        assert!(ocr.copied_to_clipboard);
+
+        // Hard error with non-JSON stdout and stderr returns `CommandFailed`
+        assert!(matches!(
+            parse_selandia_capture_region_output(b"", b"Wayland display closed", false, planned, false),
+            Err(CaptureError::CommandFailed(msg)) if msg.contains("Wayland display closed")
+        ));
     }
 }

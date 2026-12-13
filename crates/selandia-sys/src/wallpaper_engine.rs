@@ -1,23 +1,36 @@
-//! Native Wallpaper Engine (`431960`), video (`mpvpaper`), and static GPU backdrop library,
-//! playlist scheduler, fullscreen occlusion `SIGSTOP`/`SIGCONT` auto-pauser, and PipeWire smart muter.
+//! Native Wallpaper Engine (`431960`), native Wayland video daemon (`selandia-wallpaperd`,
+//! with automatic legacy `mpvpaper` fallback), and static GPU backdrop library, playlist scheduler,
+//! fullscreen/gaming/lock auto-pauser, and PipeWire smart muter.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use selandia_ipc::PerfMode;
+pub use selandia_wallpaperd::{
+    WallpaperEvent as WallpaperdEvent, WallpaperLayer as WallpaperdLayer, WallpaperdClient,
+    WallpaperdSubscriber,
+};
+use selandia_wallpaperd::{
+    DEFAULT_CROSSFADE_MS as WALLPAPERD_DEFAULT_CROSSFADE_MS, LoadRequest as WallpaperdLoadRequest,
+    SetFitModeRequest as WallpaperdSetFitModeRequest, WallpaperFitMode as WallpaperdFitMode,
+    default_socket_path as default_wallpaperd_socket_path, normalize_output_target,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
+use tokio::sync::Notify;
 
 use crate::audio::{AudioController, AudioSnapshot, SinkInputInfo};
 use crate::db::{Sha256Hasher, sha256_hex, sniff_image_dimensions, state_root_dir};
@@ -960,18 +973,33 @@ impl WallpaperItem {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WallpaperBackendsInstalled {
+    #[serde(default)]
+    pub selandia_wallpaperd: bool,
+    #[serde(default)]
+    pub selandia_capture: bool,
     pub mpvpaper: bool,
     pub linux_wallpaperengine: bool,
     pub ffmpeg: bool,
 }
 
+/// Forward- and backward-compatible alias for [`WallpaperBackendsInstalled`].
+pub type WallpaperToolchain = WallpaperBackendsInstalled;
+
 impl WallpaperBackendsInstalled {
     pub fn detect() -> Self {
         Self {
+            selandia_wallpaperd: resolve_suite_binary("selandia-wallpaperd").is_some(),
+            selandia_capture: resolve_suite_binary("selandia-capture").is_some(),
             mpvpaper: command_in_path("mpvpaper"),
             linux_wallpaperengine: command_in_path("linux-wallpaperengine"),
             ffmpeg: command_in_path("ffmpeg"),
         }
+    }
+
+    /// Return `true` when any live video wallpaper renderer (`selandia-wallpaperd` or `mpvpaper`)
+    /// is available on this system.
+    pub const fn has_video_backend(&self) -> bool {
+        self.selandia_wallpaperd || self.mpvpaper
     }
 }
 
@@ -2444,8 +2472,11 @@ pub fn is_wallpaper_sink_input(stream: &SinkInputInfo, wallpaper_pid: Option<u32
         .to_ascii_lowercase();
     app.contains("mpvpaper")
         || app.contains("wallpaperengine")
+        || app.contains("selandia-wallpaperd")
+        || app.contains("wallpaperd")
         || bin.contains("mpvpaper")
         || bin.contains("linux-wallpaperengine")
+        || bin.contains("selandia-wallpaperd")
 }
 
 /// Pure smart-mute decision: returns `true` if wallpaper audio should be muted right now.
@@ -2475,26 +2506,48 @@ pub fn should_auto_mute_wallpaper(
 }
 
 // ============================================================================
-// 5. `WallpaperBackendController` (`GTK4` / `mpvpaper` / `linux-wallpaperengine`)
+// 5. `WallpaperBackendController` (`selandia-wallpaperd` / `GTK4` / `mpvpaper` fallback)
 // ============================================================================
+
+const MAX_WALLPAPERD_RECENT_EVENTS: usize = 64;
+
+fn to_wallpaperd_fit_mode(mode: WallpaperFitMode) -> WallpaperdFitMode {
+    match mode {
+        WallpaperFitMode::Auto => WallpaperdFitMode::Auto,
+        WallpaperFitMode::Cover => WallpaperdFitMode::Cover,
+        WallpaperFitMode::Contain => WallpaperdFitMode::Contain,
+        WallpaperFitMode::Stretch => WallpaperdFitMode::Stretch,
+        WallpaperFitMode::Center => WallpaperdFitMode::Center,
+    }
+}
+
+fn to_wallpaperd_layer(prefs: &WallpaperEnginePrefs) -> WallpaperdLayer {
+    WallpaperdLayer::parse_lossy(&prefs.layer)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WallpaperRenderAction {
     /// Static image handled natively by `selandia-shell` GTK4 GPU crossfade surface (`0` child procs).
     NativeGtkCrossfade { image_path: PathBuf },
-    /// Live video rendered by managed `mpvpaper` process (with optional static backdrop underneath).
+    /// Live video rendered natively by `selandia-wallpaperd` (libmpv + EGL/GLES 3.2 GPU crossfade).
+    NativeWallpaperd {
+        pid: u32,
+        video_path: PathBuf,
+        backdrop_fallback: Option<PathBuf>,
+    },
+    /// Live video rendered by legacy fallback `mpvpaper` process (with optional static backdrop underneath).
     ExternalMpvpaper {
         pid: u32,
         video_path: PathBuf,
         backdrop_fallback: Option<PathBuf>,
     },
-    /// Live 3D/2D scene rendered by managed `linux-wallpaperengine` process.
+    /// Live 3D/2D scene rendered by optional `linux-wallpaperengine` process.
     ExternalSceneEngine {
         pid: u32,
         project_dir: PathBuf,
         backdrop_fallback: Option<PathBuf>,
     },
-    /// Clean fallback to preview image when `mpvpaper` or `linux-wallpaperengine` is not installed.
+    /// Clean fallback to preview image when no live video backend is installed or a preview is missing.
     FallbackPreview {
         preview_path: Option<PathBuf>,
         missing_backend: String,
@@ -2518,6 +2571,18 @@ enum ActiveExternalKind {
     LinuxWallpaperEngine,
 }
 
+struct ActiveWallpaperdState {
+    pid: u32,
+    item_key: String,
+    video_path: PathBuf,
+    output_name: Option<String>,
+    effective_mode: WallpaperFitMode,
+    layer: WallpaperdLayer,
+    backdrop_fallback: Option<PathBuf>,
+    last_eof_advance_attempt: Option<Instant>,
+    paused: bool,
+}
+
 struct ManagedExternalRenderer {
     kind: ActiveExternalKind,
     child: Child,
@@ -2533,24 +2598,35 @@ struct ManagedExternalRenderer {
     assets_dir: Option<PathBuf>,
     mpv_ipc_socket: Option<PathBuf>,
     backdrop_fallback: Option<PathBuf>,
-    spawned_at: std::time::Instant,
-    last_eof_advance_attempt: Option<std::time::Instant>,
+    spawned_at: Instant,
+    last_eof_advance_attempt: Option<Instant>,
     paused_via_ipc: bool,
     sigstopped: bool,
 }
 
-/// Stateful controller managing wallpaper state, external video/scene child processes,
-/// `SIGSTOP`/`SIGCONT` zero-CPU fullscreen/gaming pause, smart audio mute, and playlist rotation.
+/// Stateful controller managing wallpaper state, native `selandia-wallpaperd` NDJSON IPC
+/// (with automatic `mpvpaper` fallback), native pause/resume on fullscreen/gaming/lock,
+/// smart audio mute, and playlist rotation.
 pub struct WallpaperBackendController {
     state_path: PathBuf,
     state: WallpaperStateFile,
+    wallpaperd_socket: PathBuf,
+    wallpaperd_binary_override: Option<Option<PathBuf>>,
+    wallpaperd_spawned_by_self: bool,
+    wallpaperd_spawned_pid: Option<u32>,
+    wallpaperd_active: Option<ActiveWallpaperdState>,
+    wallpaperd_pending_eof: Arc<Mutex<Option<String>>>,
+    wallpaperd_eof_notify: Arc<Notify>,
+    wallpaperd_recent_events: Arc<Mutex<VecDeque<WallpaperdEvent>>>,
+    wallpaperd_sub_task: Option<tokio::task::JoinHandle<()>>,
     active_renderer: Option<ManagedExternalRenderer>,
+    screen_locked: bool,
     effective_muted: bool,
     smart_auto_muted: bool,
     playlist_cursor: usize,
     last_playlist_step_ms: u64,
     rng_state: u64,
-    recent_history: std::collections::VecDeque<String>,
+    recent_history: VecDeque<String>,
 }
 
 impl WallpaperBackendController {
@@ -2563,13 +2639,25 @@ impl WallpaperBackendController {
         Self {
             state_path: state_path.into(),
             state,
+            wallpaperd_socket: default_wallpaperd_socket_path(),
+            wallpaperd_binary_override: None,
+            wallpaperd_spawned_by_self: false,
+            wallpaperd_spawned_pid: None,
+            wallpaperd_active: None,
+            wallpaperd_pending_eof: Arc::new(Mutex::new(None)),
+            wallpaperd_eof_notify: Arc::new(Notify::new()),
+            wallpaperd_recent_events: Arc::new(Mutex::new(VecDeque::with_capacity(
+                MAX_WALLPAPERD_RECENT_EVENTS,
+            ))),
+            wallpaperd_sub_task: None,
             active_renderer: None,
+            screen_locked: false,
             effective_muted,
             smart_auto_muted: false,
             playlist_cursor: 0,
             last_playlist_step_ms: 0,
             rng_state: seed,
-            recent_history: std::collections::VecDeque::with_capacity(8),
+            recent_history: VecDeque::with_capacity(8),
         }
     }
 
@@ -2591,24 +2679,82 @@ impl WallpaperBackendController {
         self.state.save_to(&self.state_path)
     }
 
+    /// Return the configured `selandia-wallpaperd` NDJSON IPC socket path.
+    pub fn wallpaperd_socket_path(&self) -> &Path {
+        &self.wallpaperd_socket
+    }
+
+    /// Override the `selandia-wallpaperd` NDJSON IPC socket path (defaults to `$XDG_RUNTIME_DIR/selandia-wallpaperd.sock`).
+    pub fn set_wallpaperd_socket_path(&mut self, socket_path: impl Into<PathBuf>) {
+        self.wallpaperd_socket = socket_path.into();
+    }
+
+    /// Return an ergonomic async [`WallpaperdClient`] pointing at this controller's socket path.
+    pub fn wallpaperd_client(&self) -> WallpaperdClient {
+        WallpaperdClient::new(&self.wallpaperd_socket)
+    }
+
+    /// Return a shared [`Notify`] woken immediately whenever `selandia-wallpaperd` pushes
+    /// `WallpaperdEvent::VideoEof` on exact `MPV_END_FILE_REASON_EOF`.
+    pub fn wallpaperd_eof_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.wallpaperd_eof_notify)
+    }
+
+    /// Drain buffered events pushed by `selandia-wallpaperd` (`VideoEof`, `MediaLoaded`, `PausedChanged`, etc.).
+    pub fn drain_wallpaperd_events(&mut self) -> Vec<WallpaperdEvent> {
+        self.wallpaperd_recent_events
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    /// Return `true` when the active live video wallpaper is driven by native `selandia-wallpaperd`.
+    pub fn is_using_wallpaperd(&self) -> bool {
+        self.wallpaperd_active.is_some()
+    }
+
+    /// Return `true` when this controller itself auto-started the running `selandia-wallpaperd` process.
+    pub fn wallpaperd_spawned_by_self(&self) -> bool {
+        self.wallpaperd_spawned_by_self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_wallpaperd_binary_override(&mut self, override_bin: Option<Option<PathBuf>>) {
+        self.wallpaperd_binary_override = override_bin;
+    }
+
+    fn resolve_wallpaperd_binary(&self) -> Option<PathBuf> {
+        match &self.wallpaperd_binary_override {
+            Some(overridden) => overridden.clone(),
+            None => resolve_suite_binary("selandia-wallpaperd"),
+        }
+    }
+
     pub fn active_renderer_pid(&self) -> Option<u32> {
-        self.active_renderer.as_ref().map(|r| r.pid)
+        self.wallpaperd_active
+            .as_ref()
+            .map(|w| w.pid)
+            .or_else(|| self.active_renderer.as_ref().map(|r| r.pid))
     }
 
     pub fn is_renderer_paused(&self) -> bool {
-        self.active_renderer
-            .as_ref()
-            .is_some_and(|r| r.sigstopped || r.paused_via_ipc)
+        self.wallpaperd_active.as_ref().is_some_and(|w| w.paused)
+            || self
+                .active_renderer
+                .as_ref()
+                .is_some_and(|r| r.sigstopped || r.paused_via_ipc)
     }
 
     pub fn has_external_renderer(&self) -> bool {
-        self.active_renderer.is_some()
+        self.wallpaperd_active.is_some() || self.active_renderer.is_some()
     }
 
     pub fn is_playing_video_renderer(&self) -> bool {
-        self.active_renderer
-            .as_ref()
-            .is_some_and(|r| r.kind == ActiveExternalKind::Mpvpaper)
+        self.wallpaperd_active.is_some()
+            || self
+                .active_renderer
+                .as_ref()
+                .is_some_and(|r| r.kind == ActiveExternalKind::Mpvpaper)
     }
 
     /// Record that a playlist step just occurred at `now_ms`, resetting the timer baseline.
@@ -2616,8 +2762,8 @@ impl WallpaperBackendController {
         self.last_playlist_step_ms = now_ms;
     }
 
-    /// Reap any stale `mpvpaper` or `linux-wallpaperengine` process left behind by a previous
-    /// crashed shell instance (verified by `/proc/<pid>/cmdline` before signaling).
+    /// Reap any stale managed `selandia-wallpaperd`, `mpvpaper`, or `linux-wallpaperengine`
+    /// process left behind by a previous crashed shell instance (verified via `/proc/<pid>/cmdline`).
     pub fn reap_stale_managed_renderer() {
         let pid_file = runtime_renderer_pid_path();
         let Ok(raw) = fs::read_to_string(&pid_file) else {
@@ -2634,7 +2780,13 @@ impl WallpaperBackendController {
             return;
         };
         let cmdline = String::from_utf8_lossy(&cmdline_bytes);
-        if cmdline.contains("mpvpaper") || cmdline.contains("linux-wallpaperengine") {
+        if cmdline.contains("selandia-wallpaperd") {
+            // Never SIGSTOP `selandia-wallpaperd`; SIGTERM triggers clean Wayland/EGL teardown & socket unlink.
+            // SAFETY: Validated PID owns an orphaned managed `selandia-wallpaperd` process.
+            unsafe {
+                let _ = libc::kill(pid as i32, libc::SIGTERM);
+            }
+        } else if cmdline.contains("mpvpaper") || cmdline.contains("linux-wallpaperengine") {
             // SAFETY: Validated PID owns an orphaned managed wallpaper renderer process.
             unsafe {
                 let _ = libc::kill(pid as i32, libc::SIGCONT);
@@ -2650,8 +2802,24 @@ impl WallpaperBackendController {
     }
 
     /// Check whether the active external renderer exited; returns `(backdrop_fallback, clean_video_eof)`
-    /// where `clean_video_eof` is `true` when `mpvpaper` exited cleanly (`rc == 0`) in finite playback mode.
+    /// where `clean_video_eof` is `true` when legacy `mpvpaper` exited cleanly (`rc == 0`) in finite playback mode.
     pub fn poll_external_renderer_exited_with_status(&mut self) -> Option<(Option<PathBuf>, bool)> {
+        if let Some(ref wd) = self.wallpaperd_active {
+            let dead = wd.pid > 1 && !is_process_alive(wd.pid);
+            if dead {
+                let old = self.wallpaperd_active.take()?;
+                if let Some(task) = self.wallpaperd_sub_task.take() {
+                    task.abort();
+                }
+                if self.wallpaperd_spawned_pid == Some(old.pid) {
+                    self.wallpaperd_spawned_by_self = false;
+                    self.wallpaperd_spawned_pid = None;
+                    let _ = fs::remove_file(runtime_renderer_pid_path());
+                }
+                return Some((old.backdrop_fallback, false));
+            }
+        }
+
         let status = self
             .active_renderer
             .as_mut()
@@ -2673,12 +2841,40 @@ impl WallpaperBackendController {
             || self.is_renderer_paused()
     }
 
-    /// Query `mpvpaper` JSON IPC for `eof-reached` when `PlaylistTrigger::Finished` is enabled.
+    /// Check whether the active finite video reached exact EOF (`WallpaperdEvent::VideoEof` on
+    /// `selandia-wallpaperd`, or `eof-reached` over mpv IPC for legacy `mpvpaper`).
     /// Returns `true` once the active video has finished playing (with a retry cooldown if advance fails).
     pub async fn poll_video_playback_finished(&mut self) -> bool {
         if !self.state.playlist.is_finite_playback() || self.is_effectively_paused() {
             return false;
         }
+
+        if let Some(ref mut wd) = self.wallpaperd_active {
+            if wd.paused {
+                return false;
+            }
+            if let Some(last_attempt) = wd.last_eof_advance_attempt
+                && last_attempt.elapsed() < Duration::from_secs(5)
+            {
+                return false;
+            }
+            let pending_path = self
+                .wallpaperd_pending_eof
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some(eof_path) = pending_path {
+                let matches_active = eof_path.is_empty()
+                    || Path::new(&eof_path) == wd.video_path
+                    || eof_path == wd.video_path.to_string_lossy();
+                if matches_active {
+                    wd.last_eof_advance_attempt = Some(Instant::now());
+                    return true;
+                }
+            }
+            return false;
+        }
+
         let sock = {
             let Some(ref r) = self.active_renderer else {
                 return false;
@@ -2686,12 +2882,12 @@ impl WallpaperBackendController {
             if r.kind != ActiveExternalKind::Mpvpaper
                 || r.paused_via_ipc
                 || r.sigstopped
-                || r.spawned_at.elapsed() < std::time::Duration::from_millis(500)
+                || r.spawned_at.elapsed() < Duration::from_millis(500)
             {
                 return false;
             }
             if let Some(last_attempt) = r.last_eof_advance_attempt
-                && last_attempt.elapsed() < std::time::Duration::from_secs(5)
+                && last_attempt.elapsed() < Duration::from_secs(5)
             {
                 return false;
             }
@@ -2703,7 +2899,7 @@ impl WallpaperBackendController {
 
         if query_mpv_ipc_property_bool(&sock, "eof-reached").await == Some(true) {
             if let Some(ref mut r) = self.active_renderer {
-                r.last_eof_advance_attempt = Some(std::time::Instant::now());
+                r.last_eof_advance_attempt = Some(Instant::now());
             }
             return true;
         }
@@ -2711,11 +2907,11 @@ impl WallpaperBackendController {
     }
 
     /// Build terminal installation hint command for an optional dynamic wallpaper backend
-    /// (never runs `sudo` or `pacman -Sy`).
+    /// (never runs `sudo` or `pacman -Sy`, and never tells users to install `linux-wallpaperengine-git`).
     pub fn backend_install_hint(backend_bin: &str) -> &'static str {
         match backend_bin {
+            "selandia-wallpaperd" | "linux-wallpaperengine" => "",
             "mpvpaper" => "paru -S --needed mpvpaper",
-            "linux-wallpaperengine" => "paru -S --needed linux-wallpaperengine-git",
             _ => "sudo pacman -S --needed ffmpeg",
         }
     }
@@ -2974,8 +3170,7 @@ impl WallpaperBackendController {
         args
     }
 
-    /// Terminate any active external `mpvpaper` or `linux-wallpaperengine` child cleanly.
-    pub async fn stop_external_renderer(&mut self) {
+    async fn stop_legacy_child_renderer(&mut self) {
         let Some(mut renderer) = self.active_renderer.take() else {
             return;
         };
@@ -2993,7 +3188,7 @@ impl WallpaperBackendController {
             }
         }
         let waited = tokio::time::timeout(
-            std::time::Duration::from_millis(600),
+            Duration::from_millis(600),
             renderer.child.wait(),
         )
         .await;
@@ -3006,8 +3201,311 @@ impl WallpaperBackendController {
         let _ = fs::remove_file(runtime_renderer_pid_path());
     }
 
-    /// Activate `item` (delegating static images to GTK4 crossfade, spawning `mpvpaper` /
-    /// `linux-wallpaperengine` when installed, or falling back cleanly to `preview.jpg`/`preview.png`).
+    async fn shutdown_wallpaperd_daemon(&mut self, include_external_active: bool) {
+        if let Some(task) = self.wallpaperd_sub_task.take() {
+            task.abort();
+        }
+        if let Ok(mut slot) = self.wallpaperd_pending_eof.lock() {
+            *slot = None;
+        }
+        let spawned_by_self = self.wallpaperd_spawned_by_self;
+        let spawned_pid = self.wallpaperd_spawned_pid;
+        let active = self.wallpaperd_active.take();
+        let should_send_shutdown =
+            spawned_by_self || (include_external_active && active.is_some());
+
+        if should_send_shutdown {
+            let client = self.wallpaperd_client().with_timeout(Duration::from_millis(450));
+            let _ = client.shutdown().await;
+
+            if spawned_by_self {
+                if let Some(pid) = spawned_pid
+                    && pid > 1
+                    && pid != std::process::id()
+                {
+                    let deadline = Instant::now() + Duration::from_millis(350);
+                    while Instant::now() < deadline && is_process_alive(pid) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    if is_process_alive(pid) {
+                        // Never SIGSTOP `selandia-wallpaperd`; SIGTERM triggers clean teardown.
+                        // SAFETY: `pid` is our own self-spawned `selandia-wallpaperd` process (`> 1`, != self).
+                        unsafe {
+                            let _ = libc::kill(pid as i32, libc::SIGTERM);
+                        }
+                        let term_deadline = Instant::now() + Duration::from_millis(200);
+                        while Instant::now() < term_deadline && is_process_alive(pid) {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    }
+                    if !is_process_alive(pid) {
+                        remove_stale_non_symlink_socket(&self.wallpaperd_socket);
+                    }
+                }
+                let _ = fs::remove_file(runtime_renderer_pid_path());
+            }
+        }
+
+        if spawned_by_self {
+            self.wallpaperd_spawned_by_self = false;
+            self.wallpaperd_spawned_pid = None;
+        }
+    }
+
+    /// Terminate any active live wallpaper renderer (`selandia-wallpaperd`, `mpvpaper`, or
+    /// `linux-wallpaperengine`) cleanly so a static backdrop or replacement renderer can take over.
+    pub async fn stop_external_renderer(&mut self) {
+        self.stop_legacy_child_renderer().await;
+        self.shutdown_wallpaperd_daemon(true).await;
+    }
+
+    /// Graceful teardown intended for `selandia-shell` daemon exit: stops any managed legacy child
+    /// renderer, aborts the `selandia-wallpaperd` event subscriber, and sends `Shutdown` to
+    /// `selandia-wallpaperd` if this controller spawned it (leaving zero orphan sockets).
+    pub async fn shutdown_on_exit(&mut self) {
+        self.stop_legacy_child_renderer().await;
+        self.shutdown_wallpaperd_daemon(false).await;
+    }
+
+    async fn ensure_wallpaperd_running(
+        &mut self,
+        target_layer: WallpaperdLayer,
+        hwdec: &str,
+        crossfade_ms: u64,
+    ) -> Result<u32, WallpaperError> {
+        let probe_client = self
+            .wallpaperd_client()
+            .with_timeout(Duration::from_millis(350));
+        if let Ok((pid, _ver)) = probe_client.ping().await {
+            return Ok(pid);
+        }
+
+        let Some(bin) = self.resolve_wallpaperd_binary() else {
+            return Err(WallpaperError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "selandia-wallpaperd binary not found in sibling dir or $PATH",
+            )));
+        };
+
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.arg("--socket")
+            .arg(&self.wallpaperd_socket)
+            .arg("--layer")
+            .arg(target_layer.as_str())
+            .arg("--hwdec")
+            .arg(hwdec)
+            .arg("--crossfade-ms")
+            .arg(crossfade_ms.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `setsid()` is async-signal-safe and detaches `selandia-wallpaperd` into its own
+        // session so clean IPC `Shutdown` controls its lifecycle without terminal signal hazards.
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
+
+        let mut child = cmd.spawn()?;
+        let spawned_pid = child.id();
+        let exited_early = Arc::new(AtomicBool::new(false));
+        let exited_flag = Arc::clone(&exited_early);
+        let _ = std::thread::Builder::new()
+            .name("selandia-wallpaperd-reap".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+                exited_flag.store(true, Ordering::SeqCst);
+            });
+
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        let ready_client = self
+            .wallpaperd_client()
+            .with_timeout(Duration::from_millis(200));
+        while Instant::now() < deadline {
+            if let Ok((pid, _ver)) = ready_client.ping().await {
+                self.wallpaperd_spawned_by_self = true;
+                self.wallpaperd_spawned_pid = Some(pid);
+                write_runtime_renderer_pid(pid);
+                return Ok(pid);
+            }
+            if exited_early.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        if !exited_early.load(Ordering::SeqCst) && spawned_pid > 1 {
+            // SAFETY: Terminate unresponsive self-spawned `selandia-wallpaperd` cleanly.
+            unsafe {
+                let _ = libc::kill(spawned_pid as i32, libc::SIGTERM);
+            }
+        }
+        Err(WallpaperError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "selandia-wallpaperd did not answer Ping at {}",
+                self.wallpaperd_socket.display()
+            ),
+        )))
+    }
+
+    async fn ensure_wallpaperd_subscriber(&mut self) {
+        if self
+            .wallpaperd_sub_task
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+        {
+            return;
+        }
+        let client = self
+            .wallpaperd_client()
+            .with_timeout(Duration::from_secs(2));
+        let Ok(mut subscriber) = client.subscribe().await else {
+            return;
+        };
+
+        let pending_eof = Arc::clone(&self.wallpaperd_pending_eof);
+        let eof_notify = Arc::clone(&self.wallpaperd_eof_notify);
+        let recent_events = Arc::clone(&self.wallpaperd_recent_events);
+
+        self.wallpaperd_sub_task = Some(tokio::spawn(async move {
+            while let Ok(Some(event)) = subscriber.next_event().await {
+                let is_shutdown = matches!(event, WallpaperdEvent::ShuttingDown);
+                if let WallpaperdEvent::VideoEof { ref path, .. } = event {
+                    if let Ok(mut slot) = pending_eof.lock() {
+                        *slot = Some(path.clone());
+                    }
+                    eof_notify.notify_one();
+                }
+                if let Ok(mut q) = recent_events.lock() {
+                    if q.len() >= MAX_WALLPAPERD_RECENT_EVENTS {
+                        q.pop_front();
+                    }
+                    q.push_back(event);
+                }
+                if is_shutdown {
+                    break;
+                }
+            }
+        }));
+    }
+
+    async fn apply_video_via_wallpaperd(
+        &mut self,
+        item: &WallpaperItem,
+        output_name: Option<&str>,
+        output_dims: Option<(u32, u32)>,
+        effective_display: &WallpaperDisplayPrefs,
+        preview: Option<PathBuf>,
+    ) -> Result<WallpaperRenderAction, WallpaperError> {
+        let target_layer = to_wallpaperd_layer(&self.state.engine);
+        let hwdec = {
+            let raw = self.state.engine.hwdec.trim();
+            if raw.is_empty() {
+                "vaapi".to_string()
+            } else {
+                self.state.engine.sanitized_hwdec().to_string()
+            }
+        };
+        let crossfade_ms = if effective_display
+            .transition
+            .trim()
+            .eq_ignore_ascii_case("none")
+        {
+            0
+        } else {
+            WALLPAPERD_DEFAULT_CROSSFADE_MS
+        };
+
+        let pid = self
+            .ensure_wallpaperd_running(target_layer, &hwdec, crossfade_ms)
+            .await?;
+
+        // Subscribe BEFORE `Load` so zero fast `VideoEof` or `MediaLoaded` events can race past.
+        self.ensure_wallpaperd_subscriber().await;
+        if let Ok(mut slot) = self.wallpaperd_pending_eof.lock() {
+            *slot = None;
+        }
+
+        let target_output = normalize_output_target(output_name);
+        let target_paused = self.state.manual_paused || !self.state.auto_pause_reasons.is_empty();
+        self.state.paused = target_paused;
+        let finite_playback = self.state.playlist.is_finite_playback();
+        let speed = if self.state.engine.speed.is_finite() {
+            self.state.engine.speed.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let effective_mode = resolve_effective_fit_mode(
+            effective_display.fit_mode(),
+            item.dimensions,
+            output_dims,
+        );
+
+        let load_req = WallpaperdLoadRequest {
+            path: item.media_path.to_string_lossy().into_owned(),
+            output: target_output.clone(),
+            fit_mode: Some(to_wallpaperd_fit_mode(effective_display.fit_mode())),
+            align_x: Some(effective_display.clamped_align_x()),
+            align_y: Some(effective_display.clamped_align_y()),
+            zoom: Some(effective_display.clamped_zoom()),
+            bg_color: Some(effective_display.sanitized_bg_hex()),
+            blur_backdrop: Some(effective_display.blur_backdrop),
+            finite_playback: Some(finite_playback),
+            paused: Some(target_paused),
+            volume: Some(self.state.audio.volume.min(100)),
+            muted: Some(self.effective_muted),
+            speed: Some(speed),
+            hwdec: Some(hwdec),
+            crossfade_ms: Some(crossfade_ms),
+            layer: Some(target_layer),
+            fallback_image: preview.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        };
+
+        self.wallpaperd_client()
+            .load(load_req)
+            .await
+            .map_err(|err| {
+                WallpaperError::Io(std::io::Error::other(format!(
+                    "selandia-wallpaperd Load failed: {err}"
+                )))
+            })?;
+
+        // Tear down any legacy `mpvpaper`/`linux-wallpaperengine` child AFTER `Load` succeeds.
+        self.stop_legacy_child_renderer().await;
+
+        self.wallpaperd_active = Some(ActiveWallpaperdState {
+            pid,
+            item_key: item.canonical_key.clone(),
+            video_path: item.media_path.clone(),
+            output_name: target_output,
+            effective_mode,
+            layer: target_layer,
+            backdrop_fallback: preview.clone(),
+            last_eof_advance_attempt: None,
+            paused: target_paused,
+        });
+        self.state.selection = Some(WallpaperSelectionEntry {
+            path: item.canonical_key.clone(),
+            mode: "live".to_string(),
+            fallback: preview
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+        });
+        let _ = self.save_state();
+
+        Ok(WallpaperRenderAction::NativeWallpaperd {
+            pid,
+            video_path: item.media_path.clone(),
+            backdrop_fallback: preview,
+        })
+    }
+
+    /// Activate `item` (delegating static images to GTK4 crossfade, live videos primarily to
+    /// `selandia-wallpaperd` with automatic `mpvpaper` fallback, and Steam Workshop scenes cleanly
+    /// to their static preview image when `linux-wallpaperengine` is not installed).
     pub async fn apply_wallpaper(
         &mut self,
         item: &WallpaperItem,
@@ -3044,6 +3542,42 @@ impl WallpaperBackendController {
                 })
             }
             WallpaperKind::Video => {
+                let wallpaperd_alive = self
+                    .wallpaperd_client()
+                    .with_timeout(Duration::from_millis(200))
+                    .ping()
+                    .await
+                    .is_ok();
+                let has_wallpaperd = wallpaperd_alive || self.resolve_wallpaperd_binary().is_some();
+
+                if has_wallpaperd {
+                    if !item.media_path.is_file() {
+                        return Err(WallpaperError::Io(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!("video wallpaper not found: {}", item.media_path.display()),
+                        )));
+                    }
+                    match self
+                        .apply_video_via_wallpaperd(
+                            item,
+                            output_name,
+                            output_dims,
+                            &effective_display,
+                            preview.clone(),
+                        )
+                        .await
+                    {
+                        Ok(action) => return Ok(action),
+                        Err(err) => {
+                            tracing::warn!(
+                                ?err,
+                                "selandia-wallpaperd failed; attempting automatic mpvpaper fallback"
+                            );
+                        }
+                    }
+                }
+
+                // Automatic fallback to legacy `mpvpaper` ONLY when `selandia-wallpaperd` is absent/unavailable.
                 if !command_in_path("mpvpaper") {
                     self.stop_external_renderer().await;
                     self.state.selection = Some(WallpaperSelectionEntry {
@@ -3056,11 +3590,12 @@ impl WallpaperBackendController {
                     let _ = self.save_state();
                     return Ok(WallpaperRenderAction::FallbackPreview {
                         preview_path: preview,
-                        missing_backend: "mpvpaper".to_string(),
-                        status_zh: "未安装 mpvpaper，已自动回退至高清静态预览图".to_string(),
-                        status_en: "mpvpaper is not installed; displaying static preview backdrop"
+                        missing_backend: "selandia-wallpaperd".to_string(),
+                        status_zh: "未找到 selandia-wallpaperd 或 mpvpaper，已自动回退至高清静态预览图"
                             .to_string(),
-                        install_hint_command: Self::backend_install_hint("mpvpaper").to_string(),
+                        status_en: "Neither selandia-wallpaperd nor mpvpaper is available; displaying static preview backdrop"
+                            .to_string(),
+                        install_hint_command: String::new(),
                     });
                 }
 
@@ -3137,7 +3672,7 @@ impl WallpaperBackendController {
                     assets_dir: None,
                     mpv_ipc_socket: Some(ipc_sock),
                     backdrop_fallback: preview.clone(),
-                    spawned_at: std::time::Instant::now(),
+                    spawned_at: Instant::now(),
                     last_eof_advance_attempt: None,
                     paused_via_ipc: false,
                     sigstopped: false,
@@ -3168,18 +3703,18 @@ impl WallpaperBackendController {
                             .map(|p| p.to_string_lossy().into_owned()),
                     });
                     let _ = self.save_state();
+                    if let Some(preview_img) = preview.filter(|p| p.is_file()) {
+                        return Ok(WallpaperRenderAction::NativeGtkCrossfade {
+                            image_path: preview_img,
+                        });
+                    }
                     return Ok(WallpaperRenderAction::FallbackPreview {
-                        preview_path: preview,
-                        missing_backend: "linux-wallpaperengine".to_string(),
-                        status_zh: "未安装 linux-wallpaperengine，已自动回退至工坊静态预览图"
+                        preview_path: None,
+                        missing_backend: String::new(),
+                        status_zh: "工坊场景壁纸未包含静态预览图，已回退默认背景".to_string(),
+                        status_en: "Workshop scene wallpaper has no static preview image"
                             .to_string(),
-                        status_en:
-                            "linux-wallpaperengine is not installed; displaying Workshop preview"
-                                .to_string(),
-                        install_hint_command: Self::backend_install_hint(
-                            "linux-wallpaperengine",
-                        )
-                        .to_string(),
+                        install_hint_command: String::new(),
                     });
                 }
 
@@ -3382,10 +3917,77 @@ impl WallpaperBackendController {
         })
     }
 
-    /// Push updated display scaling, alignment, zoom, background color, and scene engine/property
-    /// overrides to the live renderer (`mpvpaper` updates smoothly via JSON IPC with zero flicker;
+    /// Push updated display scaling, alignment, zoom, background color, audio, speed, layer,
+    /// finite-playback mode, and scene overrides to the live renderer (`selandia-wallpaperd`
+    /// updates instantaneously over NDJSON IPC; `mpvpaper` updates via JSON IPC;
     /// `linux-wallpaperengine` restarts whenever its effective CLI arguments change).
     pub async fn apply_display_live(&mut self, output_dims: Option<(u32, u32)>) -> bool {
+        if let Some((item_key, output_name)) = self
+            .wallpaperd_active
+            .as_ref()
+            .map(|w| (w.item_key.clone(), w.output_name.clone()))
+        {
+            let display = self.state.effective_display_for(Some(&item_key));
+            let finite_playback = self.state.playlist.is_finite_playback();
+            let effective_mute = self.state.audio.muted
+                || (self.state.engine.auto_mute && self.smart_auto_muted);
+            self.effective_muted = effective_mute;
+            let speed = if self.state.engine.speed.is_finite() {
+                self.state.engine.speed.clamp(0.25, 4.0)
+            } else {
+                1.0
+            };
+            let target_layer = to_wallpaperd_layer(&self.state.engine);
+            let client = self.wallpaperd_client();
+
+            let fit_ok = client
+                .set_fit_mode(WallpaperdSetFitModeRequest {
+                    fit_mode: to_wallpaperd_fit_mode(display.fit_mode()),
+                    align_x: Some(display.clamped_align_x()),
+                    align_y: Some(display.clamped_align_y()),
+                    zoom: Some(display.clamped_zoom()),
+                    bg_color: Some(display.sanitized_bg_hex()),
+                    blur_backdrop: Some(display.blur_backdrop),
+                    finite_playback: Some(finite_playback),
+                    output: output_name.clone(),
+                })
+                .await
+                .is_ok();
+            let audio_ok = client
+                .set_audio(
+                    Some(effective_mute),
+                    Some(self.state.audio.volume.min(100)),
+                    output_name.clone(),
+                )
+                .await
+                .is_ok();
+            let speed_ok = client
+                .set_speed(speed, output_name.clone())
+                .await
+                .is_ok();
+            let layer_ok = client
+                .set_layer(target_layer, output_name)
+                .await
+                .is_ok();
+
+            let ok = fit_ok && audio_ok && speed_ok && layer_ok;
+            if ok && let Some(ref mut wd) = self.wallpaperd_active {
+                wd.effective_mode = resolve_effective_fit_mode(
+                    display.fit_mode(),
+                    None,
+                    output_dims,
+                );
+                wd.layer = target_layer;
+                wd.last_eof_advance_attempt = None;
+                if !finite_playback
+                    && let Ok(mut slot) = self.wallpaperd_pending_eof.lock()
+                {
+                    *slot = None;
+                }
+            }
+            return ok;
+        }
+
         let Some((kind, item_key, cached_dims, sock_opt)) =
             self.active_renderer.as_ref().map(|r| {
                 (
@@ -3542,12 +4144,26 @@ impl WallpaperBackendController {
         let _ = self.apply_display_live(output_dims).await;
     }
 
-    /// Toggle or explicitly set manual wallpaper pause, immediately engaging `SIGSTOP`/`SIGCONT`.
+    /// Toggle or explicitly set manual wallpaper pause (uses native `SetPaused` on `selandia-wallpaperd`).
     pub async fn set_manual_paused(
         &mut self,
         manual_paused: bool,
     ) -> WallpaperPauseState {
         self.state.manual_paused = manual_paused;
+        self.apply_effective_pause_state().await
+    }
+
+    /// Update screen-lock pause state (`"lock"` reason) so `selandia-wallpaperd` immediately
+    /// freezes at ~0% CPU/GPU while the session lockscreen is active and resumes upon unlock.
+    pub async fn set_screen_locked(&mut self, locked: bool) -> WallpaperPauseState {
+        self.screen_locked = locked;
+        if locked {
+            if !self.state.auto_pause_reasons.iter().any(|r| r == "lock") {
+                self.state.auto_pause_reasons.push("lock".to_string());
+            }
+        } else {
+            self.state.auto_pause_reasons.retain(|r| r != "lock");
+        }
         self.apply_effective_pause_state().await
     }
 
@@ -3569,6 +4185,9 @@ impl WallpaperBackendController {
         if output_occluded && perf_mode == PerfMode::Gaming && gaming_pause_wallpaper {
             reasons.push("gaming".to_string());
         }
+        if self.screen_locked {
+            reasons.push("lock".to_string());
+        }
         self.state.auto_pause_reasons = reasons;
         self.apply_effective_pause_state().await
     }
@@ -3576,6 +4195,31 @@ impl WallpaperBackendController {
     async fn apply_effective_pause_state(&mut self) -> WallpaperPauseState {
         let should_pause = self.state.manual_paused || !self.state.auto_pause_reasons.is_empty();
         self.state.paused = should_pause;
+
+        // Native `selandia-wallpaperd` zero-CPU/GPU freeze via `SetPaused` (NEVER `SIGSTOP`!).
+        if let Some((was_paused, output_name)) = self
+            .wallpaperd_active
+            .as_ref()
+            .map(|w| (w.paused, w.output_name.clone()))
+            && was_paused != should_pause
+        {
+            let client = self
+                .wallpaperd_client()
+                .with_timeout(Duration::from_millis(600));
+            if client.set_paused(should_pause, output_name).await.is_ok() {
+                if let Some(ref mut wd) = self.wallpaperd_active {
+                    wd.paused = should_pause;
+                }
+                if !should_pause
+                    && self
+                        .wallpaperd_pending_eof
+                        .lock()
+                        .is_ok_and(|slot| slot.is_some())
+                {
+                    self.wallpaperd_eof_notify.notify_one();
+                }
+            }
+        }
 
         if let Some(ref mut renderer) = self.active_renderer
             && renderer.pid > 1
@@ -3666,7 +4310,25 @@ impl WallpaperBackendController {
         let mute_now = self.state.audio.muted || auto_triggered;
         self.effective_muted = mute_now;
 
-        // 1. Update mpv IPC mute state if `mpvpaper` is running and not SIGSTOPped
+        // 1. Update native `selandia-wallpaperd` audio mute over NDJSON IPC
+        if let Some(output_name) = self
+            .wallpaperd_active
+            .as_ref()
+            .map(|w| w.output_name.clone())
+        {
+            let client = self
+                .wallpaperd_client()
+                .with_timeout(Duration::from_millis(600));
+            let _ = client
+                .set_audio(
+                    Some(mute_now),
+                    Some(self.state.audio.volume.min(100)),
+                    output_name,
+                )
+                .await;
+        }
+
+        // 2. Update mpv IPC mute state if legacy `mpvpaper` is running and not SIGSTOPped
         if let Some(ref renderer) = self.active_renderer
             && renderer.kind == ActiveExternalKind::Mpvpaper
             && !renderer.sigstopped
@@ -3680,7 +4342,7 @@ impl WallpaperBackendController {
             let _ = send_mpv_ipc_command(sock, cmd).await;
         }
 
-        // 2. Sync PipeWire `SinkInput` mute on any wallpaper audio stream
+        // 3. Sync PipeWire `SinkInput` mute on any wallpaper audio stream
         for stream in &snapshot.sink_inputs {
             if is_wallpaper_sink_input(stream, wp_pid) && stream.muted != mute_now {
                 let _ = audio.set_sink_input_mute(stream.index, mute_now).await;
@@ -3859,14 +4521,52 @@ impl WallpaperBackendController {
     }
 }
 
+/// Resolve a Selandia suite binary (e.g. `selandia-wallpaperd`, `selandia-capture`) by checking
+/// sibling to `current_exe()` first (so dev/release `target/` builds work seamlessly), then `$PATH`.
+pub fn resolve_suite_binary(bin: &str) -> Option<PathBuf> {
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(bin);
+        if is_executable_file(&sibling) {
+            return Some(sibling);
+        }
+    }
+    let path_var = env::var_os("PATH")?;
+    env::split_paths(&path_var)
+        .map(|dir| dir.join(bin))
+        .find(|p| is_executable_file(p))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+}
+
+fn is_process_alive(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` performs a side-effect-free existence check.
+    let rc = unsafe { libc::kill(pid as i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+fn remove_stale_non_symlink_socket(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.file_type().is_symlink()
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
 fn command_in_path(bin: &str) -> bool {
     let Some(path_var) = env::var_os("PATH") else {
         return false;
     };
-    env::split_paths(&path_var).any(|dir| {
-        let p = dir.join(bin);
-        fs::metadata(&p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-    })
+    env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(bin)))
 }
 
 fn format_mpv_ipc_server_opt(sock: &Path) -> Option<String> {
@@ -4907,36 +5607,31 @@ mod tests {
             let child = tokio::process::Command::new("true")
                 .spawn()
                 .expect("spawn dummy exited child");
-            let mut ctrl = WallpaperBackendController {
-                state_path: unique_dir.join("ctrl-state.json"),
-                state: WallpaperStateFile::default(),
-                active_renderer: Some(ManagedExternalRenderer {
-                    kind: ActiveExternalKind::Mpvpaper,
-                    child,
-                    pid: 0,
-                    item_key: "test-video".to_string(),
-                    scene_kind: WallpaperKind::Video,
-                    scene_args_fingerprint: Vec::new(),
-                    media_dims: Some((1920, 1080)),
-                    effective_mode: WallpaperFitMode::Cover,
-                    auto_probed_via_ipc: false,
-                    output_name: Some("DP-6".to_string()),
-                    project_dir: None,
-                    assets_dir: None,
-                    mpv_ipc_socket: Some(sock_path.clone()),
-                    backdrop_fallback: None,
-                    spawned_at: std::time::Instant::now(),
-                    last_eof_advance_attempt: None,
-                    paused_via_ipc: false,
-                    sigstopped: false,
-                }),
-                effective_muted: false,
-                smart_auto_muted: false,
-                playlist_cursor: 0,
-                last_playlist_step_ms: 0,
-                rng_state: 1,
-                recent_history: std::collections::VecDeque::with_capacity(8),
-            };
+            let mut ctrl = WallpaperBackendController::new(
+                unique_dir.join("ctrl-state.json"),
+                WallpaperStateFile::default(),
+            );
+            ctrl.set_wallpaperd_binary_override(Some(None));
+            ctrl.active_renderer = Some(ManagedExternalRenderer {
+                kind: ActiveExternalKind::Mpvpaper,
+                child,
+                pid: 0,
+                item_key: "test-video".to_string(),
+                scene_kind: WallpaperKind::Video,
+                scene_args_fingerprint: Vec::new(),
+                media_dims: Some((1920, 1080)),
+                effective_mode: WallpaperFitMode::Cover,
+                auto_probed_via_ipc: false,
+                output_name: Some("DP-6".to_string()),
+                project_dir: None,
+                assets_dir: None,
+                mpv_ipc_socket: Some(sock_path.clone()),
+                backdrop_fallback: None,
+                spawned_at: Instant::now(),
+                last_eof_advance_attempt: None,
+                paused_via_ipc: false,
+                sigstopped: false,
+            });
 
             // Finite playback: `loop-file` = "no", `keep-open` = true
             ctrl.state.playlist.enabled = true;
@@ -5079,36 +5774,31 @@ mod tests {
                 .expect("spawn dummy running child");
             let original_pid = child.id().unwrap();
 
-            let mut ctrl = WallpaperBackendController {
-                state_path: unique_dir.join("ctrl-state.json"),
-                state: WallpaperStateFile::default(),
-                active_renderer: Some(ManagedExternalRenderer {
-                    kind: ActiveExternalKind::Mpvpaper,
-                    child,
-                    pid: original_pid,
-                    item_key: video_a.to_string_lossy().into_owned(),
-                    scene_kind: WallpaperKind::Video,
-                    scene_args_fingerprint: Vec::new(),
-                    media_dims: Some((1920, 1080)),
-                    effective_mode: WallpaperFitMode::Cover,
-                    auto_probed_via_ipc: false,
-                    output_name: Some("DP-6".to_string()),
-                    project_dir: None,
-                    assets_dir: None,
-                    mpv_ipc_socket: Some(sock_path.clone()),
-                    backdrop_fallback: None,
-                    spawned_at: std::time::Instant::now(),
-                    last_eof_advance_attempt: Some(std::time::Instant::now()),
-                    paused_via_ipc: false,
-                    sigstopped: false,
-                }),
-                effective_muted: false,
-                smart_auto_muted: false,
-                playlist_cursor: 0,
-                last_playlist_step_ms: 0,
-                rng_state: 1,
-                recent_history: std::collections::VecDeque::with_capacity(8),
-            };
+            let mut ctrl = WallpaperBackendController::new(
+                unique_dir.join("ctrl-state.json"),
+                WallpaperStateFile::default(),
+            );
+            ctrl.set_wallpaperd_binary_override(Some(None));
+            ctrl.active_renderer = Some(ManagedExternalRenderer {
+                kind: ActiveExternalKind::Mpvpaper,
+                child,
+                pid: original_pid,
+                item_key: video_a.to_string_lossy().into_owned(),
+                scene_kind: WallpaperKind::Video,
+                scene_args_fingerprint: Vec::new(),
+                media_dims: Some((1920, 1080)),
+                effective_mode: WallpaperFitMode::Cover,
+                auto_probed_via_ipc: false,
+                output_name: Some("DP-6".to_string()),
+                project_dir: None,
+                assets_dir: None,
+                mpv_ipc_socket: Some(sock_path.clone()),
+                backdrop_fallback: None,
+                spawned_at: Instant::now(),
+                last_eof_advance_attempt: Some(Instant::now()),
+                paused_via_ipc: false,
+                sigstopped: false,
+            });
 
             let item_b = WallpaperItem {
                 id: "vid-b".into(),
@@ -5880,6 +6570,9 @@ mod tests {
                 .unwrap();
             let initial_pid = child.id().unwrap();
             let mut ctrl = WallpaperBackendController::new(&state_path, reloaded);
+            // Isolate this legacy mpvpaper fallback test from any host `selandia-wallpaperd` socket/binary.
+            ctrl.set_wallpaperd_socket_path(unique.join("absent-wallpaperd.sock"));
+            ctrl.set_wallpaperd_binary_override(Some(None));
             ctrl.active_renderer = Some(ManagedExternalRenderer {
                 kind: ActiveExternalKind::Mpvpaper,
                 child,
@@ -6020,6 +6713,351 @@ mod tests {
 
             ctrl.stop_external_renderer().await;
             server.abort();
+        });
+
+        let _ = fs::remove_dir_all(&unique);
+    }
+
+    #[test]
+    fn selandia_wallpaperd_primary_load_pause_live_updates_eof_and_teardown_work_end_to_end() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let unique = env::temp_dir().join(format!(
+            "selandia-wallpaperd-wire-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&unique);
+        fs::create_dir_all(&unique).unwrap();
+
+        let sock_path = unique.join("selandia-wallpaperd.sock");
+        let state_path = unique.join("wallpaper.json");
+        let video_a = unique.join("clip_a.mp4");
+        let video_b = unique.join("clip_b.mp4");
+        let preview_png = unique.join("preview.png");
+        fs::write(&video_a, b"mp4-a").unwrap();
+        fs::write(&video_b, b"mp4-b").unwrap();
+        fs::write(&preview_png, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let make_video = |id: &str, path: &Path| WallpaperItem {
+            id: id.into(),
+            workshop_id: None,
+            title: id.into(),
+            kind: WallpaperKind::Video,
+            source: WallpaperSource::Local,
+            canonical_key: path.to_string_lossy().into_owned(),
+            project_dir: None,
+            media_path: path.to_path_buf(),
+            preview_path: Some(preview_png.clone()),
+            tags: Vec::new(),
+            resolution: WallpaperResolution::Uhd4K,
+            dimensions: Some((3840, 2160)),
+            aspect: AspectCategory::Standard16x9,
+            content_rating: "Everyone".into(),
+            favorite: false,
+            file_size_bytes: 5,
+            modified_unix_secs: 0,
+        };
+        let item_a = make_video("clip-a", &video_a);
+        let item_b = make_video("clip-b", &video_b);
+        let library = vec![item_a.clone(), item_b.clone()];
+        let filter = WallpaperLibraryFilter::default();
+
+        rt.block_on(async {
+            let harness = selandia_wallpaperd::HeadlessDaemonHarness::start(sock_path.clone())
+                .await
+                .expect("start headless selandia-wallpaperd harness");
+
+            let mut init_state = WallpaperStateFile::default();
+            init_state.playlist.enabled = true;
+            init_state.playlist.trigger = "finished".to_string();
+            init_state.playlist.order = "sequential".to_string();
+            init_state.playlist.items = vec![
+                WallpaperPlaylistEntry {
+                    path: item_a.canonical_key.clone(),
+                    mode: "live".into(),
+                },
+                WallpaperPlaylistEntry {
+                    path: item_b.canonical_key.clone(),
+                    mode: "live".into(),
+                },
+            ];
+            init_state.audio.volume = 72;
+            init_state.audio.muted = false;
+            init_state.engine.speed = 1.25;
+            init_state.engine.layer = "background".to_string();
+
+            let mut ctrl = WallpaperBackendController::new(&state_path, init_state);
+            ctrl.set_wallpaperd_socket_path(&sock_path);
+            let eof_notify = ctrl.wallpaperd_eof_notifier();
+
+            // 1. Primary video apply uses `selandia-wallpaperd` (`NativeWallpaperd`, not `mpvpaper`)
+            let action = ctrl
+                .apply_wallpaper_for_output(&item_a, Some("DP-6"), Some((3840, 2160)), None)
+                .await
+                .expect("apply video_a via selandia-wallpaperd");
+            match action {
+                WallpaperRenderAction::NativeWallpaperd {
+                    pid,
+                    video_path,
+                    backdrop_fallback,
+                } => {
+                    assert_eq!(pid, std::process::id());
+                    assert_eq!(video_path, video_a);
+                    assert_eq!(backdrop_fallback.as_deref(), Some(preview_png.as_path()));
+                }
+                other => panic!("expected NativeWallpaperd, got {other:?}"),
+            }
+            assert!(ctrl.is_using_wallpaperd());
+            assert!(ctrl.has_external_renderer());
+            assert!(ctrl.is_playing_video_renderer());
+
+            let st0 = ctrl.wallpaperd_client().status().await.unwrap();
+            assert_eq!(st0.outputs[0].active_path.as_deref(), Some(video_a.to_string_lossy().as_ref()));
+            assert!(st0.outputs[0].finite_playback);
+            assert_eq!(st0.outputs[0].volume, 72);
+            assert!(!st0.outputs[0].muted);
+            assert!((st0.outputs[0].speed - 1.25).abs() < 1e-6);
+            assert_eq!(st0.outputs[0].layer, WallpaperdLayer::Background);
+            assert!(!st0.outputs[0].paused);
+            assert!(st0.outputs[0].frame_callbacks_active);
+
+            // 2. Native `SetPaused` on fullscreen occlusion AND screen lock (zero SIGSTOP!)
+            let paused_fs = ctrl.sync_smart_pause(true, PerfMode::Balanced, true).await;
+            assert!(paused_fs.paused);
+            assert!(ctrl.is_renderer_paused());
+            let st_fs = ctrl.wallpaperd_client().status().await.unwrap();
+            assert!(st_fs.outputs[0].paused);
+            assert!(!st_fs.outputs[0].frame_callbacks_active);
+
+            // Lock while fullscreen -> both reasons tracked; un-occluding fullscreen stays paused until unlock!
+            let paused_lock = ctrl.set_screen_locked(true).await;
+            assert!(paused_lock.paused);
+            assert!(paused_lock.auto_pause_reasons.iter().any(|r| r == "lock"));
+            let still_locked = ctrl.sync_smart_pause(false, PerfMode::Balanced, true).await;
+            assert!(still_locked.paused);
+            assert_eq!(still_locked.auto_pause_reasons, vec!["lock".to_string()]);
+
+            let resumed = ctrl.set_screen_locked(false).await;
+            assert!(!resumed.paused);
+            assert!(!ctrl.is_renderer_paused());
+            let st_resumed = ctrl.wallpaperd_client().status().await.unwrap();
+            assert!(!st_resumed.outputs[0].paused);
+            assert!(st_resumed.outputs[0].frame_callbacks_active);
+
+            // 3. Live `SetFitMode` + `SetAudio` + `SetSpeed` + `SetLayer` via `apply_display_live`
+            ctrl.state_mut().display.mode = "contain".to_string();
+            ctrl.state_mut().audio.volume = 40;
+            ctrl.state_mut().audio.muted = true;
+            ctrl.state_mut().engine.speed = 1.5;
+            ctrl.state_mut().engine.layer = "bottom".to_string();
+            assert!(ctrl.apply_display_live(Some((3840, 2160))).await);
+
+            let st_live = ctrl.wallpaperd_client().status().await.unwrap();
+            assert_eq!(st_live.outputs[0].requested_fit_mode, WallpaperdFitMode::Contain);
+            assert_eq!(st_live.outputs[0].volume, 40);
+            assert!(st_live.outputs[0].muted);
+            assert!((st_live.outputs[0].speed - 1.5).abs() < 1e-6);
+            assert_eq!(st_live.outputs[0].layer, WallpaperdLayer::Bottom);
+
+            // 4. Smart mute updates `selandia-wallpaperd` audio stream cleanly & recognizes `selandia-wallpaperd` sink input
+            let wd_stream = SinkInputInfo {
+                index: 10,
+                sink_index: 0,
+                app_name: "selandia-wallpaperd".to_string(),
+                binary_name: Some("selandia-wallpaperd".to_string()),
+                media_name: None,
+                icon_name: None,
+                pid: Some(std::process::id()),
+                volume_percent: 40,
+                muted: false,
+                corked: false,
+            };
+            assert!(is_wallpaper_sink_input(&wd_stream, Some(std::process::id())));
+            assert!(is_wallpaper_sink_input(&wd_stream, None));
+
+            // 5. Instant `VideoEof` event wakes `wallpaperd_eof_notifier` and advances playlist to `video_b`!
+            assert!(ctrl.poll_playlist_due(9_999_999, &library, &filter).is_none());
+            let notified = eof_notify.notified();
+            harness.emit_video_eof("DP-6", video_a.to_string_lossy().as_ref());
+            tokio::time::timeout(Duration::from_secs(2), notified)
+                .await
+                .expect("VideoEof must wake notifier instantaneously");
+            assert!(ctrl.poll_video_playback_finished().await);
+            assert!(
+                !ctrl.poll_video_playback_finished().await,
+                "cooldown must prevent duplicate advance before Load completes"
+            );
+
+            let next = ctrl.select_next_wallpaper(&library, &filter).unwrap().clone();
+            assert_eq!(next.media_path, video_b);
+            let act_b = ctrl
+                .apply_wallpaper_for_output(&next, Some("DP-6"), Some((3840, 2160)), None)
+                .await
+                .expect("load video_b via selandia-wallpaperd");
+            assert!(matches!(act_b, WallpaperRenderAction::NativeWallpaperd { ref video_path, .. } if video_path == &video_b));
+
+            let st_b = ctrl.wallpaperd_client().status().await.unwrap();
+            assert_eq!(st_b.outputs[0].active_path.as_deref(), Some(video_b.to_string_lossy().as_ref()));
+
+            // Stale `VideoEof` carrying `video_a` path must NOT advance `video_b`!
+            harness.emit_video_eof("DP-6", video_a.to_string_lossy().as_ref());
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert!(!ctrl.poll_video_playback_finished().await);
+
+            // 6. Externally-owned daemon survives `shutdown_on_exit` (since `spawned_by_self == false`),
+            // while switching to a static image calls `stop_external_renderer` -> `Shutdown`.
+            assert!(!ctrl.wallpaperd_spawned_by_self());
+            ctrl.shutdown_on_exit().await;
+            assert!(
+                ctrl.wallpaperd_client().ping().await.is_ok(),
+                "externally owned daemon must not be terminated on shell exit"
+            );
+
+            // Re-attach and verify `stop_external_renderer()` sends `Shutdown` cleanly.
+            let _ = ctrl
+                .apply_wallpaper_for_output(&item_b, Some("DP-6"), Some((3840, 2160)), None)
+                .await
+                .unwrap();
+            let img_item = WallpaperItem {
+                id: "img1".into(),
+                workshop_id: None,
+                title: "Static".into(),
+                kind: WallpaperKind::Image,
+                source: WallpaperSource::Local,
+                canonical_key: preview_png.to_string_lossy().into_owned(),
+                project_dir: None,
+                media_path: preview_png.clone(),
+                preview_path: Some(preview_png.clone()),
+                tags: Vec::new(),
+                resolution: WallpaperResolution::Uhd4K,
+                dimensions: Some((3840, 2160)),
+                aspect: AspectCategory::Standard16x9,
+                content_rating: "Everyone".into(),
+                favorite: false,
+                file_size_bytes: 8,
+                modified_unix_secs: 0,
+            };
+            let img_act = ctrl
+                .apply_wallpaper_for_output(&img_item, Some("DP-6"), Some((3840, 2160)), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                img_act,
+                WallpaperRenderAction::NativeGtkCrossfade {
+                    image_path: preview_png.clone(),
+                }
+            );
+            assert!(!ctrl.is_using_wallpaperd());
+            harness.stop().await;
+
+            // 7. When `wallpaperd_spawned_by_self == true`, `shutdown_on_exit()` sends `Shutdown`
+            // and leaves zero orphan socket behind.
+            let owned_sock = unique.join("owned-wallpaperd.sock");
+            let owned_harness =
+                selandia_wallpaperd::HeadlessDaemonHarness::start(owned_sock.clone())
+                    .await
+                    .expect("start second headless harness");
+            ctrl.set_wallpaperd_socket_path(&owned_sock);
+            let _ = ctrl
+                .apply_wallpaper_for_output(&item_a, Some("DP-6"), Some((3840, 2160)), None)
+                .await
+                .unwrap();
+            ctrl.wallpaperd_spawned_by_self = true;
+            ctrl.wallpaperd_spawned_pid = None;
+            ctrl.shutdown_on_exit().await;
+            assert!(!ctrl.wallpaperd_spawned_by_self());
+            assert!(!ctrl.is_using_wallpaperd());
+            for _ in 0..30 {
+                if !owned_sock.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(
+                !owned_sock.exists(),
+                "self-spawned selandia-wallpaperd shutdown must unlink socket cleanly"
+            );
+            owned_harness.stop().await;
+        });
+
+        let _ = fs::remove_dir_all(&unique);
+    }
+
+    #[test]
+    fn workshop_scene_fallback_uses_static_preview_without_aur_install_nag_and_toolchain_is_backcompat() {
+        // Legacy JSON missing new `selandia_wallpaperd` / `selandia_capture` fields deserializes cleanly!
+        let legacy: WallpaperToolchain =
+            serde_json::from_str(r#"{"mpvpaper":true,"linux_wallpaperengine":false,"ffmpeg":true}"#)
+                .unwrap();
+        assert!(!legacy.selandia_wallpaperd);
+        assert!(!legacy.selandia_capture);
+        assert!(legacy.mpvpaper);
+        assert!(legacy.has_video_backend());
+        assert_eq!(WallpaperBackendController::backend_install_hint("linux-wallpaperengine"), "");
+        assert_eq!(WallpaperBackendController::backend_install_hint("selandia-wallpaperd"), "");
+
+        if command_in_path("linux-wallpaperengine") {
+            return;
+        }
+        let unique = env::temp_dir().join(format!(
+            "selandia-scene-preview-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&unique);
+        fs::create_dir_all(&unique).unwrap();
+        let preview_png = unique.join("preview.png");
+        fs::write(&preview_png, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let scene_item = WallpaperItem {
+            id: "scene-1".into(),
+            workshop_id: Some("3031680243".into()),
+            title: "Miku 3D Scene".into(),
+            kind: WallpaperKind::Scene,
+            source: WallpaperSource::SteamWorkshop,
+            canonical_key: unique.to_string_lossy().into_owned(),
+            project_dir: Some(unique.clone()),
+            media_path: unique.join("scene.pkg"),
+            preview_path: Some(preview_png.clone()),
+            tags: Vec::new(),
+            resolution: WallpaperResolution::Uhd4K,
+            dimensions: Some((3840, 2160)),
+            aspect: AspectCategory::Standard16x9,
+            content_rating: "Everyone".into(),
+            favorite: false,
+            file_size_bytes: 10,
+            modified_unix_secs: 0,
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut ctrl = WallpaperBackendController::new(
+                unique.join("wallpaper.json"),
+                WallpaperStateFile::default(),
+            );
+            let act = ctrl
+                .apply_wallpaper_for_output(&scene_item, Some("DP-6"), Some((3840, 2160)), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                act,
+                WallpaperRenderAction::NativeGtkCrossfade {
+                    image_path: preview_png.clone(),
+                }
+            );
+            assert_eq!(
+                ctrl.state().selection.as_ref().map(|s| s.mode.as_str()),
+                Some("preview")
+            );
         });
 
         let _ = fs::remove_dir_all(&unique);

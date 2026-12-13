@@ -292,15 +292,17 @@ async fn run_backend_worker(
     };
 
     let active_locker_pid = Arc::new(AtomicU32::new(0));
+    let (locker_state_tx, mut locker_state_rx) = mpsc::unbounded_channel::<bool>();
     if let Some(ref logind) = logind_mgr
         && let Ok((mut sleep_rx, sleep_task)) = logind.subscribe_prepare_for_sleep().await
     {
         bg_tasks.push(sleep_task);
         let locker_slot = Arc::clone(&active_locker_pid);
+        let locker_tx = locker_state_tx.clone();
         bg_tasks.push(tokio::spawn(async move {
             while let Some(going_to_sleep) = sleep_rx.recv().await {
                 if going_to_sleep {
-                    spawn_session_locker_detached(&locker_slot);
+                    spawn_session_locker_detached(&locker_slot, &locker_tx);
                 }
             }
         }));
@@ -446,6 +448,7 @@ async fn run_backend_worker(
                 let niri_idle = niri_client.clone();
                 let logind_idle = logind_mgr.clone();
                 let locker_slot = Arc::clone(&active_locker_pid);
+                let locker_tx = locker_state_tx.clone();
                 bg_tasks.push(tokio::spawn(async move {
                     while let Some(ev) = idle_rx.recv().await {
                         if matches!(ev, IdleEvent::Resumed(IdleStage::DpmsOff)) {
@@ -460,7 +463,7 @@ async fn run_backend_worker(
                         }
                         match ev {
                             IdleEvent::Idled(IdleStage::Lock) => {
-                                spawn_session_locker_detached(&locker_slot);
+                                spawn_session_locker_detached(&locker_slot, &locker_tx);
                             }
                             IdleEvent::Idled(IdleStage::DpmsOff) => {
                                 if let Some(ref niri) = niri_idle {
@@ -503,7 +506,7 @@ async fn run_backend_worker(
         let _ = tx.send((true, u32::from(user_state.night_light.kelvin)));
     }
 
-    // 12. Native Wallpaper Engine (`431960` / `mpvpaper` / static crossfade + smart pause & mute + playlist)
+    // 12. Native Wallpaper Engine (`selandia-wallpaperd` primary / `mpvpaper` fallback / static crossfade + smart pause & mute + playlist)
     if !ephemeral {
         WallpaperBackendController::reap_stale_managed_renderer();
     }
@@ -512,6 +515,7 @@ async fn run_backend_worker(
     } else {
         WallpaperBackendController::from_default_state()
     };
+    let wp_eof_notify = wp_controller.wallpaperd_eof_notifier();
     let wp_library: Arc<RwLock<WallpaperLibrarySnapshot>> =
         Arc::new(RwLock::new(WallpaperLibrarySnapshot::default()));
     let (wp_boot_tx, mut wp_boot_rx) = oneshot::channel::<()>();
@@ -566,6 +570,30 @@ async fn run_backend_worker(
     let mut clean_shutdown_done = false;
     loop {
         tokio::select! {
+            _ = wp_eof_notify.notified(), if !ephemeral => {
+                // Instant zero-latency playlist advancement when `selandia-wallpaperd` pushes
+                // `WallpaperdEvent::VideoEof` on exact `MPV_END_FILE_REASON_EOF`.
+                sync_wp_controller_prefs_from_disk_if_changed(&mut wp_controller, &mut last_wp_mtime).await;
+                if wp_controller.poll_video_playback_finished().await {
+                    advance_wallpaper_playlist_once(
+                        &mut wp_controller,
+                        &wp_library,
+                        &latest_niri_state,
+                        &niri_outputs,
+                        &audio,
+                        &latest_audio_snap,
+                        last_occluded,
+                        current_perf_mode,
+                        gaming_pause_wallpaper,
+                        gaming_mute_wallpaper,
+                        &ui_tx,
+                    )
+                    .await;
+                }
+            }
+            Some(locked) = locker_state_rx.recv(), if !ephemeral => {
+                let _ = wp_controller.set_screen_locked(locked).await;
+            }
             Ok(()) = &mut wp_boot_rx, if !wp_boot_done => {
                 wp_boot_done = true;
                 if let Some(sel) = wp_controller.state().selection.clone()
@@ -645,7 +673,7 @@ async fn run_backend_worker(
                     }
                 }
 
-                // Check whether mpvpaper/linux-wallpaperengine exited or finished video playback.
+                // Check whether selandia-wallpaperd/mpvpaper/linux-wallpaperengine exited or finished video playback.
                 let mut advance_on_video_finish = false;
                 if let Some((fallback, clean_video_eof)) =
                     wp_controller.poll_external_renderer_exited_with_status()
@@ -674,51 +702,20 @@ async fn run_backend_worker(
                 }
 
                 if advance_on_video_finish {
-                    let next_item_opt = {
-                        let lib = wp_library.read().await;
-                        wp_controller
-                            .select_next_wallpaper(&lib.items, &WallpaperLibraryFilter::default())
-                            .cloned()
-                    };
-                    if let Some(next_item) = next_item_opt {
-                        let now_ms = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map_or(0, |d| d.as_millis() as u64);
-                        wp_controller.note_playlist_step(now_ms);
-                        let assets = wp_library.read().await.assets_dir.clone();
-                        let primary_out = primary_output_name(&latest_niri_state, &niri_outputs);
-                        let primary_dims = primary_output_dims(primary_out.as_deref(), &niri_outputs);
-                        let eff_disp = wp_controller
-                            .state()
-                            .effective_display_for(Some(&next_item.canonical_key));
-                        let _ = ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
-                        if let Ok(act) = wp_controller
-                            .apply_wallpaper_for_output(
-                                &next_item,
-                                primary_out.as_deref(),
-                                primary_dims,
-                                assets.as_deref(),
-                            )
-                            .await
-                        {
-                            dispatch_wallpaper_render_action(act, &ui_tx);
-                            let _ = wp_controller
-                                .sync_smart_pause(
-                                    last_occluded,
-                                    current_perf_mode,
-                                    gaming_pause_wallpaper,
-                                )
-                                .await;
-                            let _ = wp_controller
-                                .sync_smart_mute(
-                                    &audio,
-                                    &latest_audio_snap,
-                                    current_perf_mode,
-                                    gaming_mute_wallpaper,
-                                )
-                                .await;
-                        }
-                    }
+                    advance_wallpaper_playlist_once(
+                        &mut wp_controller,
+                        &wp_library,
+                        &latest_niri_state,
+                        &niri_outputs,
+                        &audio,
+                        &latest_audio_snap,
+                        last_occluded,
+                        current_perf_mode,
+                        gaming_pause_wallpaper,
+                        gaming_mute_wallpaper,
+                        &ui_tx,
+                    )
+                    .await;
                 }
             }
             _ = record_ticker.tick() => {
@@ -1369,6 +1366,13 @@ async fn run_backend_worker(
                                 primary_output_dims(primary_out.as_deref(), &niri_outputs);
                             let _ = wp_controller.apply_display_live(primary_dims).await;
                             let _ = wp_controller
+                                .sync_smart_pause(
+                                    last_occluded,
+                                    current_perf_mode,
+                                    gaming_pause_wallpaper,
+                                )
+                                .await;
+                            let _ = wp_controller
                                 .sync_smart_mute(
                                     &audio,
                                     &latest_audio_snap,
@@ -1596,13 +1600,14 @@ async fn run_backend_worker(
                         }
                         match kind {
                             PowerActionKind::Lock => {
-                                spawn_session_locker_detached(&active_locker_pid);
+                                spawn_session_locker_detached(&active_locker_pid, &locker_state_tx);
                             }
                             PowerActionKind::Suspend => {
                                 let locker_slot = Arc::clone(&active_locker_pid);
+                                let locker_tx = locker_state_tx.clone();
                                 let lg_opt = logind_mgr.clone();
                                 tokio::spawn(async move {
-                                    spawn_session_locker_detached(&locker_slot);
+                                    spawn_session_locker_detached(&locker_slot, &locker_tx);
                                     tokio::time::sleep(Duration::from_millis(120)).await;
                                     if let Some(ref lg) = lg_opt {
                                         let _ = lg.suspend().await;
@@ -1737,10 +1742,10 @@ async fn shutdown_backend_resources(
         let _ = ktx.send(());
     }
     if !ephemeral {
-        let _ = tokio::time::timeout(Duration::from_millis(450), screen_recorder.stop()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(350), screen_recorder.stop()).await;
         let _ = tokio::time::timeout(
-            Duration::from_millis(450),
-            wp_controller.stop_external_renderer(),
+            Duration::from_millis(650),
+            wp_controller.shutdown_on_exit(),
         )
         .await;
     }
@@ -1879,6 +1884,7 @@ async fn sync_wp_controller_prefs_from_disk_if_changed(
     st.playlist = fresh.playlist;
     st.favorites = fresh.favorites;
     st.rating_filter = fresh.rating_filter;
+    st.manual_paused = fresh.manual_paused;
     if let Some(wp_props) = fresh.extra.get("wallpaper_properties") {
         st.extra
             .insert("wallpaper_properties".to_string(), wp_props.clone());
@@ -1967,6 +1973,66 @@ fn resolve_wallpaper_item_for_path(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn advance_wallpaper_playlist_once(
+    wp_controller: &mut WallpaperBackendController,
+    wp_library: &Arc<RwLock<WallpaperLibrarySnapshot>>,
+    latest_niri_state: &NiriLiveState,
+    niri_outputs: &HashMap<String, NiriOutput>,
+    audio: &AudioController,
+    latest_audio_snap: &AudioSnapshot,
+    last_occluded: bool,
+    current_perf_mode: PerfMode,
+    gaming_pause_wallpaper: bool,
+    gaming_mute_wallpaper: bool,
+    ui_tx: &mpsc::UnboundedSender<UiEvent>,
+) -> bool {
+    let next_item_opt = {
+        let lib = wp_library.read().await;
+        wp_controller
+            .select_next_wallpaper(&lib.items, &WallpaperLibraryFilter::default())
+            .cloned()
+    };
+    let Some(next_item) = next_item_opt else {
+        return false;
+    };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    wp_controller.note_playlist_step(now_ms);
+    let assets = wp_library.read().await.assets_dir.clone();
+    let primary_out = primary_output_name(latest_niri_state, niri_outputs);
+    let primary_dims = primary_output_dims(primary_out.as_deref(), niri_outputs);
+    let eff_disp = wp_controller
+        .state()
+        .effective_display_for(Some(&next_item.canonical_key));
+    let _ = ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
+    if let Ok(act) = wp_controller
+        .apply_wallpaper_for_output(
+            &next_item,
+            primary_out.as_deref(),
+            primary_dims,
+            assets.as_deref(),
+        )
+        .await
+    {
+        dispatch_wallpaper_render_action(act, ui_tx);
+        let _ = wp_controller
+            .sync_smart_pause(last_occluded, current_perf_mode, gaming_pause_wallpaper)
+            .await;
+        let _ = wp_controller
+            .sync_smart_mute(
+                audio,
+                latest_audio_snap,
+                current_perf_mode,
+                gaming_mute_wallpaper,
+            )
+            .await;
+        return true;
+    }
+    false
+}
+
 fn dispatch_wallpaper_render_action(
     action: WallpaperRenderAction,
     ui_tx: &mpsc::UnboundedSender<UiEvent>,
@@ -1979,7 +2045,10 @@ fn dispatch_wallpaper_render_action(
                 fallback_notice: None,
             });
         }
-        WallpaperRenderAction::ExternalMpvpaper {
+        WallpaperRenderAction::NativeWallpaperd {
+            backdrop_fallback, ..
+        }
+        | WallpaperRenderAction::ExternalMpvpaper {
             backdrop_fallback, ..
         }
         | WallpaperRenderAction::ExternalSceneEngine {
@@ -2062,7 +2131,10 @@ fn resolve_sibling_or_path_binary(name: &str) -> Option<PathBuf> {
         .find(|p| Path::is_file(p))
 }
 
-fn spawn_session_locker_detached(active_locker_pid: &Arc<AtomicU32>) {
+fn spawn_session_locker_detached(
+    active_locker_pid: &Arc<AtomicU32>,
+    locker_state_tx: &mpsc::UnboundedSender<bool>,
+) {
     if active_locker_pid
         .compare_exchange(0, u32::MAX, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -2085,10 +2157,13 @@ fn spawn_session_locker_detached(active_locker_pid: &Arc<AtomicU32>) {
         Ok(mut child) => {
             let pid = child.id().max(1);
             active_locker_pid.store(pid, Ordering::SeqCst);
+            let _ = locker_state_tx.send(true);
             let slot = Arc::clone(active_locker_pid);
+            let state_tx = locker_state_tx.clone();
             std::thread::spawn(move || {
                 let _ = child.wait();
                 slot.store(0, Ordering::SeqCst);
+                let _ = state_tx.send(false);
             });
         }
         Err(_) => {
@@ -2230,5 +2305,30 @@ mod tests {
                 .expect("worker task exit within 800ms")
                 .expect("worker join");
         });
+    }
+
+    #[test]
+    fn dispatch_wallpaper_render_action_handles_native_wallpaperd_cleanly() {
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        dispatch_wallpaper_render_action(
+            WallpaperRenderAction::NativeWallpaperd {
+                pid: 4242,
+                video_path: PathBuf::from("/wallpapers/miku.mp4"),
+                backdrop_fallback: Some(PathBuf::from("/wallpapers/preview.png")),
+            },
+            &ui_tx,
+        );
+        match ui_rx.try_recv().expect("expected WallpaperBackdropUpdated") {
+            UiEvent::WallpaperBackdropUpdated {
+                image_path,
+                external_active,
+                fallback_notice,
+            } => {
+                assert_eq!(image_path, Some(PathBuf::from("/wallpapers/preview.png")));
+                assert!(external_active);
+                assert!(fallback_notice.is_none());
+            }
+            _ => panic!("expected UiEvent::WallpaperBackdropUpdated"),
+        }
     }
 }

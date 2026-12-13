@@ -644,9 +644,9 @@ fn candidate_apps_for_category(category: LaunchCategory, honor_env_and_state: bo
 
     let defaults: &[&str] = match category {
         LaunchCategory::Terminal => &["alacritty", "kitty", "foot", "ghostty", "wezterm"],
-        LaunchCategory::Files => &["nautilus", "thunar", "dolphin", "yazi"],
+        LaunchCategory::Files => &["nautilus", "yazi", "thunar"],
         LaunchCategory::Browser => &["firefox", "chromium", "google-chrome-stable", "brave"],
-        LaunchCategory::Editor => &["antigravity", "code", "codium", "nvim", "kate"],
+        LaunchCategory::Editor => &["antigravity", "zeditor", "zed", "nvim"],
         LaunchCategory::Input => &["fcitx5-config-qt", "fcitx5-configtool"],
     };
 

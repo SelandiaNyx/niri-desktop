@@ -256,6 +256,15 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "Fish",
     "Bash",
     "Zsh",
+    "Yazi",
+    "Zed",
+    "zeditor",
+    "Neovim",
+    "nvim",
+    "Nautilus",
+    "nvtop",
+    "doggo",
+    "greetd",
     "btop",
     "cava",
     "mpv",
@@ -337,6 +346,8 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "sRGB",
     "RGB",
     "RGBA",
+    "ARGB",
+    "Razer",
     "HEX",
     "ANSI",
     "WCAG",
@@ -344,6 +355,7 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "AAA",
     "DPI",
     "HiDPI",
+    "Hz",
     "FPS",
     "AI",
     "LLM",
@@ -375,6 +387,14 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "Ollama",
     // Suite & Brand Proper Nouns
     "Selandia",
+    "selandia-wallpaperd",
+    "selandia-capture",
+    "selandia-greeter",
+    "selandia-rgb",
+    "selandia-lock",
+    "selandia-ctl",
+    "selandia-shell",
+    "selandia-studio",
     "Nyx",
     "Miku",
     "Studio",
@@ -418,6 +438,10 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "wl-paste",
     "Kvantum",
     "Breeze",
+    "Fusion",
+    "Papirus",
+    "Papirus-Dark",
+    "Papirus-Light",
     "Dolphin",
     "H264",
     "H.264",
@@ -620,6 +644,8 @@ fn is_technical_filename_or_sysctl(token: &str) -> bool {
         ".ini",
         ".theme",
         ".fish",
+        ".lua",
+        ".rules",
         ".service",
         ".target",
         ".timer",
@@ -993,5 +1019,42 @@ mod tests {
             validate_single_language_copy(UiLocale::ZhCn, "温度 -5°C · 缩放 1.25x · 偏移 +12V"),
             Ok(())
         );
+    }
+
+    #[test]
+    fn validator_accepts_wave2_studio_modern_technical_allowlist_terms() {
+        let valid_zh = [
+            "动态壁纸引擎 selandia-wallpaperd 运行正常",
+            "截图与录屏服务 selandia-capture 已就绪",
+            "登录界面 selandia-greeter 与 greetd 配置同步",
+            "灯效控制器 selandia-rgb 已接管 ARGB 与 Razer 设备",
+            "回报率调节 (Hz) 与鼠标 DPI 档位",
+            "终端文件管理器 Yazi 与图形文件管理器 Nautilus",
+            "编辑器 Zed 与 Neovim 主题实时同步至 selandia_palette.lua",
+            "图标主题 Papirus / Papirus-Dark / Papirus-Light 与 Fusion 控件样式",
+            "显卡监控工具 nvtop 与网络诊断工具 doggo",
+            "设备权限规则 99-selandia-rgb.rules 已应用",
+        ];
+
+        for copy in valid_zh {
+            assert_eq!(
+                validate_single_language_copy(UiLocale::ZhCn, copy),
+                Ok(()),
+                "expected ZhCn validator to accept Wave 2 technical copy: {copy:?}"
+            );
+        }
+
+        let valid_en = [
+            "selandia-wallpaperd, selandia-capture, selandia-greeter, selandia-rgb",
+            "Yazi, Zed, Neovim, Nautilus, nvtop, doggo, greetd",
+            "Fusion style with Papirus icons, Razer DPI / Hz and ARGB zones",
+        ];
+        for copy in valid_en {
+            assert_eq!(
+                validate_single_language_copy(UiLocale::EnUs, copy),
+                Ok(()),
+                "expected EnUs validator to accept Wave 2 technical copy: {copy:?}"
+            );
+        }
     }
 }

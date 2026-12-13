@@ -878,10 +878,14 @@ pub fn matches_gaming_window(window: &NiriWindow, custom_app_ids: &[String]) -> 
     }
 
     let app_lower = app_id.to_ascii_lowercase();
-    // Never classify Wallpaper Engine (`steam_app_431960` / `linux-wallpaperengine`) or Steam client UI as an active game!
+    // Never classify Wallpaper Engine (`steam_app_431960` / `linux-wallpaperengine`),
+    // native `selandia-wallpaperd`, `mpvpaper`, or Steam client UI as an active game!
     if app_lower == "steam"
         || app_lower == "steam_app_431960"
         || app_lower.contains("wallpaperengine")
+        || app_lower.contains("selandia-wallpaperd")
+        || app_lower == "selandia-wallpaper"
+        || app_lower.contains("mpvpaper")
     {
         return false;
     }
@@ -1121,7 +1125,9 @@ impl MprisController {
         let mut players: Vec<String> = names
             .into_iter()
             .map(|n| n.to_string())
-            .filter(|n| n.starts_with("org.mpris.MediaPlayer2.") && !n.contains("mpvpaper"))
+            .filter(|n| {
+                n.starts_with("org.mpris.MediaPlayer2.") && !is_excluded_mpris_bus_name(n)
+            })
             .collect();
         players.sort();
         Ok(players)
@@ -1161,6 +1167,9 @@ impl MprisController {
                         .trim_start_matches("org.mpris.MediaPlayer2.")
                         .to_string()
                 });
+            if is_excluded_mpris_bus_name(&player_identity) {
+                continue;
+            }
             let status_raw = player_proxy
                 .get_property::<String>("PlaybackStatus")
                 .await
@@ -1249,6 +1258,16 @@ impl MprisController {
         player_proxy.call::<_, _, ()>(method, &()).await?;
         Ok(())
     }
+}
+
+/// Return `true` when an MPRIS D-Bus name or player identity belongs to a desktop wallpaper
+/// renderer (`selandia-wallpaperd`, `mpvpaper`, `linux-wallpaperengine`) rather than a media app.
+pub fn is_excluded_mpris_bus_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("mpvpaper")
+        || lower.contains("selandia-wallpaperd")
+        || lower.contains("wallpaperd")
+        || lower.contains("wallpaperengine")
 }
 
 fn extract_mpris_artist(val: Option<&OwnedVariant>) -> String {
@@ -1982,14 +2001,38 @@ mod tests {
             &dummy_window("AzurPromilia.exe", "蓝色星原：旅谣"),
             &[]
         ));
-        // Wallpaper Engine (`steam_app_431960`) MUST NOT trigger Gaming mode!
+        // Wallpaper Engine (`steam_app_431960`), `selandia-wallpaperd`, and `mpvpaper` MUST NOT trigger Gaming mode!
         assert!(!matches_gaming_window(
             &dummy_window("steam_app_431960", "Wallpaper Engine"),
             &[]
         ));
         assert!(!matches_gaming_window(
+            &dummy_window("selandia-wallpaperd", "Selandia Wallpaper"),
+            &[]
+        ));
+        assert!(!matches_gaming_window(
+            &dummy_window("selandia-wallpaper", "Wallpaper"),
+            &[]
+        ));
+        assert!(!matches_gaming_window(
+            &dummy_window("mpvpaper", "mpvpaper"),
+            &[]
+        ));
+        assert!(!matches_gaming_window(
             &dummy_window("antigravity", "Rust Workspace"),
             &[]
+        ));
+        assert!(is_excluded_mpris_bus_name(
+            "org.mpris.MediaPlayer2.selandia-wallpaperd"
+        ));
+        assert!(is_excluded_mpris_bus_name(
+            "org.mpris.MediaPlayer2.mpvpaper.instance123"
+        ));
+        assert!(!is_excluded_mpris_bus_name(
+            "org.mpris.MediaPlayer2.spotify"
+        ));
+        assert!(!is_excluded_mpris_bus_name(
+            "org.mpris.MediaPlayer2.firefox.instance_1_42"
         ));
     }
 
