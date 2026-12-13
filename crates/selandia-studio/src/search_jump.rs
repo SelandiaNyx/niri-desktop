@@ -292,6 +292,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::PerformanceGaming,
+            card_id: "perf-mangohud",
+            zh: "MangoHud 游戏性能浮层四档预设",
+            en: "MangoHud 4-Preset Gaming HUD Overlay",
+            sub_zh: "一键切换极简帧率、横条基础信息、详细监控与完整信息四种 MangoHud 样式与角落位置",
+            sub_en: "Switch between Minimal FPS, Horizontal Bar, Detailed, and Full MangoHud presets and corner positions",
+            kw: "mangohud hud fps overlay minimal horizontal detailed full frametime 帧率 浮层 监控 极简 横条 详细 完整",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PerformanceGaming,
             card_id: "perf-cockpit",
             zh: "处理器与 Intel Arc B580 实时监控图表",
             en: "Processor & Intel Arc B580 Live Telemetry Curves",

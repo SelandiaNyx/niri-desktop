@@ -28,20 +28,21 @@ use selandia_sys::{
     BluetoothSnapshot, BluezClient, BrightnessController, ConfigFilesManager, ConfigSnapshotMeta,
     ContainerVirtReport, DefaultAppRole, DesktopAppEntry, DesktopSettingsKdl,
     GamingSchedulerStatus, GpuLaunchMode, HardwareMonitor, InputSettingsKdl, JournalLogEntry,
-    LanguageConfigFile, NetworkManagerClient, NetworkStatus, NiriClient, NiriKeybind, NiriOutput,
-    NiriSnapshotManager, NotificationRule, NotificationRuleEngine, PerfOrchestrator,
-    PerfPolicyConfig, PickedColorSwatch, PowerProfilesClient, ProcessEntry, ProcessSampler,
-    RemoteSecurityReport, ScreenRecorderController, StorageOverview, SystemHealthAuditReport,
-    SystemTelemetrySnapshot, SystemdServiceInfo, UserCacheInspection, UserDesktopState,
-    WallpaperBackendController, WallpaperItem, WallpaperKind, WallpaperLibrarySnapshot,
-    WallpaperResolution, WallpaperSource, WallpaperStateFile, WifiAccessPoint,
-    default_color_swatches_json_path, default_niri_config_path, detect_optional_tools,
+    LanguageConfigFile, MangoHudPosition, MangoHudPreset, MangoHudStatus, NetworkManagerClient,
+    NetworkStatus, NiriClient, NiriKeybind, NiriOutput, NiriSnapshotManager, NotificationRule,
+    NotificationRuleEngine, PerfOrchestrator, PerfPolicyConfig, PickedColorSwatch,
+    PowerProfilesClient, ProcessEntry, ProcessSampler, RemoteSecurityReport,
+    ScreenRecorderController, StorageOverview, SystemHealthAuditReport, SystemTelemetrySnapshot,
+    SystemdServiceInfo, UserCacheInspection, UserDesktopState, WallpaperBackendController,
+    WallpaperItem, WallpaperKind, WallpaperLibrarySnapshot, WallpaperResolution, WallpaperSource,
+    WallpaperStateFile, WifiAccessPoint, default_color_swatches_json_path,
+    default_mangohud_config_path, default_niri_config_path, detect_optional_tools,
     inspect_user_caches, list_available_timezones, list_systemd_services,
     load_gpu_app_routing_prefs, load_swatches_json, load_user_desktop_state, parse_niri_keybinds,
-    probe_arch_packages, probe_containers_and_virt, probe_remote_and_security,
-    probe_scx_and_gamemode, probe_storage_overview, query_default_apps, query_journalctl_logs,
-    read_system_timezone, run_seven_layer_health_audit, scan_desktop_apps, scan_wallpaper_library,
-    set_system_timezone, state_root_dir,
+    probe_arch_packages, probe_containers_and_virt, probe_mangohud_status,
+    probe_remote_and_security, probe_scx_and_gamemode, probe_storage_overview, query_default_apps,
+    query_journalctl_logs, read_system_timezone, run_seven_layer_health_audit, scan_desktop_apps,
+    scan_wallpaper_library, set_system_timezone, state_root_dir,
 };
 
 /// Active visual, structural, and single-language locale state inside Studio.
@@ -182,6 +183,7 @@ pub struct StudioInitialData {
     pub remote_security: RemoteSecurityReport,
     pub ppd_profile: Option<String>,
     pub gaming_sched: GamingSchedulerStatus,
+    pub mangohud: MangoHudStatus,
     pub telemetry: Option<SystemTelemetrySnapshot>,
     pub top_cpu_procs: Vec<ProcessEntry>,
     pub gpu_app_prefs: HashMap<String, GpuLaunchMode>,
@@ -474,6 +476,14 @@ impl StudioRuntime {
                 scx_scheds_installed: false,
                 gamemoded_installed: false,
                 gamemoded_active: false,
+            },
+            mangohud: MangoHudStatus {
+                installed: false,
+                config_path: default_mangohud_config_path(),
+                config_exists: false,
+                active_preset: MangoHudPreset::Horizontal,
+                position: MangoHudPosition::TopLeft,
+                pci_dev: None,
             },
             telemetry: None,
             top_cpu_procs: Vec::new(),
@@ -1214,6 +1224,7 @@ async fn hydrate_all_domains_async(
         let opt_tools = detect_optional_tools();
         let avail_tz = list_available_timezones();
         let hidraw_devs = selandia_rgb::probe_hidraw_devices().unwrap_or_default();
+        let mangohud = probe_mangohud_status();
         (
             wp_lib,
             desktop_apps,
@@ -1224,6 +1235,7 @@ async fn hydrate_all_domains_async(
             opt_tools,
             avail_tz,
             hidraw_devs,
+            mangohud,
         )
     });
 
@@ -1308,6 +1320,7 @@ async fn hydrate_all_domains_async(
         opt_tools,
         avail_tz,
         hidraw_devs,
+        mangohud,
     )) = fs_res
     {
         data.wallpaper_library = wp_lib;
@@ -1317,6 +1330,7 @@ async fn hydrate_all_domains_async(
         data.color_swatches = swatches;
         data.notification_rules = notif_rules;
         data.hidraw_devices = Some(hidraw_devs);
+        data.mangohud = mangohud;
         if pkgs_failed || data.arch_packages.optional_tools.is_empty() {
             data.arch_packages.optional_tools = opt_tools;
         }

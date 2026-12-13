@@ -295,6 +295,12 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "scx-scheds",
     "GameMode",
     "gamemoded",
+    "MangoHud",
+    "mangohud",
+    "MangoHud.conf",
+    "Proton",
+    "Wine",
+    "Lutris",
     // Display, Storage & Silicon Hardware
     "VRR",
     "HDR",

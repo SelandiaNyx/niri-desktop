@@ -15,8 +15,9 @@ use gtk4::prelude::*;
 use selandia_design::{Rgb, tr};
 use selandia_ipc::{DaemonRequest, IpcClient, PerfMode, StudioTab, UiLocale};
 use selandia_sys::{
-    DesktopAppEntry, GpuLaunchMode, ProcessEntry, SystemTelemetrySnapshot, set_gpu_app_routing_pref,
-    state_root_dir, terminate_user_process,
+    DesktopAppEntry, GpuLaunchMode, MangoHudPosition, MangoHudPreset, ProcessEntry,
+    SystemTelemetrySnapshot, apply_mangohud_preset, set_gpu_app_routing_pref, state_root_dir,
+    terminate_user_process,
 };
 
 use crate::domains::{
@@ -279,7 +280,255 @@ pub fn build_performance_gaming_domain(
     page.append(&perf_card);
 
     // ========================================================================
-    // Card 2: Dual Cairo Sparkline Cockpit (CPU + GPU) + RAM/VRAM
+    // Card 2: MangoHud 4-Preset Gaming HUD Switcher (`~/.config/MangoHud/MangoHud.conf`)
+    // ========================================================================
+    let (mh_card, mh_actions, mh_body) = build_section_card(
+        tr(loc, "MangoHud 游戏性能浮层预设", "MangoHud Gaming Overlay Presets"),
+        Some(tr(
+            loc,
+            "一键切换游戏内性能监控信息密度并原子写入 MangoHud.conf，保留自定义限帧与快捷键；运行中游戏按 Shift+F4 热重载、Shift+F12 开关显隐。",
+            "Switch in-game overlay density and atomically save MangoHud.conf while preserving custom FPS limits and hotkeys (Shift+F4 reloads, Shift+F12 toggles).",
+        )),
+    );
+    coord.register_card("perf-mangohud", &scroller, &mh_card);
+
+    let mh_install_badge = gtk4::Label::new(None);
+    if initial.mangohud.installed {
+        set_badge_state(
+            &mh_install_badge,
+            BadgeKind::Ok,
+            tr(loc, "MangoHud 已就绪", "MangoHud Ready"),
+        );
+    } else {
+        set_badge_state(
+            &mh_install_badge,
+            BadgeKind::Warn,
+            tr(loc, "未安装 MangoHud", "MangoHud Missing"),
+        );
+    }
+
+    let mh_status_badge = gtk4::Label::new(None);
+    set_badge_state(&mh_status_badge, BadgeKind::Neutral, "MangoHud.conf");
+    mh_actions.append(&mh_install_badge);
+    mh_actions.append(&mh_status_badge);
+
+    let active_mh_preset = Rc::new(Cell::new(initial.mangohud.active_preset));
+    let active_mh_pos = Rc::new(Cell::new(initial.mangohud.position));
+    let preferred_pci_bdf: Option<String> = initial
+        .mangohud
+        .pci_dev
+        .clone()
+        .or_else(|| initial.telemetry.as_ref().and_then(|t| t.primary_gpu()).map(|g| g.info.pci_bdf.clone()));
+
+    let mh_grid = gtk4::Grid::builder()
+        .column_spacing(10)
+        .row_spacing(10)
+        .column_homogeneous(true)
+        .hexpand(true)
+        .build();
+
+    let mh_buttons: Rc<RefCell<Vec<(MangoHudPreset, gtk4::Button)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+
+    for (idx, preset) in MangoHudPreset::ALL.into_iter().enumerate() {
+        let (title, tag, desc) = mangohud_preset_copy(preset, loc);
+        let btn = gtk4::Button::new();
+        btn.add_css_class("nyx-archetype-card");
+        if preset == initial.mangohud.active_preset {
+            btn.add_css_class("selected");
+        }
+        set_pointer(&btn);
+
+        let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let t_lbl = gtk4::Label::new(Some(title));
+        t_lbl.add_css_class("nyx-nav-title");
+        t_lbl.set_halign(gtk4::Align::Start);
+        t_lbl.set_hexpand(true);
+
+        let tag_lbl = gtk4::Label::new(Some(tag));
+        tag_lbl.add_css_class("nyx-badge");
+        tag_lbl.add_css_class("nyx-badge-accent");
+        top.append(&t_lbl);
+        top.append(&tag_lbl);
+
+        let d_lbl = gtk4::Label::new(Some(desc));
+        d_lbl.add_css_class("nyx-caption");
+        d_lbl.set_halign(gtk4::Align::Start);
+        d_lbl.set_xalign(0.0);
+        d_lbl.set_wrap(true);
+
+        vbox.append(&top);
+        vbox.append(&d_lbl);
+        btn.set_child(Some(&vbox));
+
+        if runtime.read_only_mode {
+            btn.set_sensitive(false);
+            btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+        }
+
+        mh_grid.attach(&btn, idx as i32, 0, 1, 1);
+        mh_buttons.borrow_mut().push((preset, btn));
+    }
+    mh_body.append(&mh_grid);
+
+    // Compact corner position selector + active GPU PCI target indicator
+    let mh_footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let pos_lbl = gtk4::Label::new(Some(tr(loc, "浮层角落位置：", "HUD Corner:")));
+    pos_lbl.add_css_class("nyx-caption");
+    pos_lbl.set_halign(gtk4::Align::Start);
+    mh_footer.append(&pos_lbl);
+
+    let mh_pos_buttons: Rc<RefCell<Vec<(MangoHudPosition, gtk4::Button)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    for pos in MangoHudPosition::ALL {
+        let b = make_pill_button(
+            mangohud_position_label(pos, loc),
+            pos == initial.mangohud.position,
+        );
+        if runtime.read_only_mode {
+            b.set_sensitive(false);
+            b.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+        }
+        mh_footer.append(&b);
+        mh_pos_buttons.borrow_mut().push((pos, b));
+    }
+
+    let mh_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    mh_spacer.set_hexpand(true);
+    mh_footer.append(&mh_spacer);
+
+    let pci_caption_txt = preferred_pci_bdf
+        .as_deref()
+        .map(|bdf| format!("pci_dev={bdf}"))
+        .unwrap_or_default();
+    let mh_pci_lbl = gtk4::Label::new(Some(&pci_caption_txt));
+    mh_pci_lbl.add_css_class("nyx-caption");
+    mh_pci_lbl.add_css_class("nyx-tabular");
+    mh_pci_lbl.add_css_class("nyx-user-content");
+    mh_pci_lbl.set_visible(!pci_caption_txt.is_empty());
+    mh_footer.append(&mh_pci_lbl);
+    mh_body.append(&mh_footer);
+
+    let persist_mangohud: Rc<dyn Fn(MangoHudPreset, MangoHudPosition)> = {
+        let rt = runtime.clone();
+        let badge = mh_status_badge;
+        let pci_lbl = mh_pci_lbl;
+        let coord_c = coord.clone();
+        let pref_pci = preferred_pci_bdf;
+        Rc::new(move |preset, pos| {
+            if rt.read_only_mode {
+                return;
+            }
+            let lock = Arc::clone(&rt.perf_write_lock);
+            let badge_done = badge.clone();
+            let pci_done = pci_lbl.clone();
+            let coord_done = coord_c.clone();
+            let pci_bg = pref_pci.clone();
+            set_badge_state(
+                &badge,
+                BadgeKind::Neutral,
+                tr(loc, "写入中…", "Saving..."),
+            );
+            rt.spawn_on_main(
+                async move {
+                    let _guard = lock.lock().await;
+                    tokio::task::spawn_blocking(move || {
+                        apply_mangohud_preset(preset, pos, pci_bg.as_deref())
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                },
+                move |res| match res {
+                    Ok(status) => {
+                        let (title, _, _) = mangohud_preset_copy(status.active_preset, loc);
+                        set_badge_state(
+                            &badge_done,
+                            BadgeKind::Ok,
+                            tr(loc, "已应用", "Applied"),
+                        );
+                        if let Some(bdf) = status.pci_dev {
+                            pci_done.set_text(&format!("pci_dev={bdf}"));
+                            pci_done.set_visible(true);
+                        }
+                        let msg = match loc {
+                            UiLocale::ZhCn => format!(
+                                "已切换 MangoHud 预设：{title}（{}）",
+                                mangohud_position_label(status.position, loc)
+                            ),
+                            UiLocale::EnUs => format!(
+                                "Applied MangoHud preset: {title} ({})",
+                                mangohud_position_label(status.position, loc)
+                            ),
+                        };
+                        coord_done.toast(&msg);
+                    }
+                    Err(err) => {
+                        set_badge_state(
+                            &badge_done,
+                            BadgeKind::Err,
+                            tr(loc, "写入失败", "Save Failed"),
+                        );
+                        let msg = match loc {
+                            UiLocale::ZhCn => format!("保存 MangoHud 配置失败：{err}"),
+                            UiLocale::EnUs => format!("Failed saving MangoHud config: {err}"),
+                        };
+                        coord_done.toast(&msg);
+                    }
+                },
+            );
+        })
+    };
+
+    for (preset, btn) in mh_buttons.borrow().iter() {
+        let target_preset = *preset;
+        let all_mh = Rc::clone(&mh_buttons);
+        let cur_preset = Rc::clone(&active_mh_preset);
+        let cur_pos = Rc::clone(&active_mh_pos);
+        let save_mh = Rc::clone(&persist_mangohud);
+        let read_only = runtime.read_only_mode;
+
+        btn.connect_clicked(move |_| {
+            if read_only {
+                return;
+            }
+            cur_preset.set(target_preset);
+            for (p, b) in all_mh.borrow().iter() {
+                if *p == target_preset {
+                    b.add_css_class("selected");
+                } else {
+                    b.remove_css_class("selected");
+                }
+            }
+            save_mh(target_preset, cur_pos.get());
+        });
+    }
+
+    for (pos, btn) in mh_pos_buttons.borrow().iter() {
+        let target_pos = *pos;
+        let all_pos = Rc::clone(&mh_pos_buttons);
+        let cur_preset = Rc::clone(&active_mh_preset);
+        let cur_pos = Rc::clone(&active_mh_pos);
+        let save_mh = Rc::clone(&persist_mangohud);
+        let read_only = runtime.read_only_mode;
+
+        btn.connect_clicked(move |_| {
+            if read_only {
+                return;
+            }
+            cur_pos.set(target_pos);
+            for (p, b) in all_pos.borrow().iter() {
+                set_pill_active(b, *p == target_pos);
+            }
+            save_mh(cur_preset.get(), target_pos);
+        });
+    }
+
+    page.append(&mh_card);
+
+    // ========================================================================
+    // Card 3: Dual Cairo Sparkline Cockpit (CPU + GPU) + RAM/VRAM
     // ========================================================================
     let (cockpit_card, cockpit_actions, cockpit_body) = build_section_card(
         tr(loc, "处理器与显卡实时监控", "Processor & GPU Live Telemetry"),
@@ -1794,8 +2043,63 @@ fn draw_smooth_sparkline(
     }
 }
 
+fn mangohud_preset_copy(
+    preset: MangoHudPreset,
+    locale: UiLocale,
+) -> (&'static str, &'static str, &'static str) {
+    match preset {
+        MangoHudPreset::Minimal => (
+            tr(locale, "极简", "Minimal"),
+            tr(locale, "仅帧率", "FPS Only"),
+            tr(
+                locale,
+                "仅显示实时 FPS 数值，透明无底框，完全不遮挡画面。",
+                "Real-time FPS counter only with transparent outline and zero clutter.",
+            ),
+        ),
+        MangoHudPreset::Horizontal => (
+            tr(locale, "横条", "Horizontal"),
+            tr(locale, "基础信息", "Basic Bar"),
+            tr(
+                locale,
+                "顶部单行横条展示帧率、帧时间、CPU/GPU 与显存内存占用。",
+                "Compact single-row bar with FPS, frametime, CPU/GPU, VRAM & RAM.",
+            ),
+        ),
+        MangoHudPreset::Detailed => (
+            tr(locale, "详细", "Detailed"),
+            tr(locale, "常用监控", "Detailed"),
+            tr(
+                locale,
+                "纵向面板含 1% 低帧、帧时间曲线、温度频率功耗、驱动与 Wine/GameMode。",
+                "Vertical HUD with 1% lows, frametime graph, temps, clocks, power & Wine/GameMode.",
+            ),
+        ),
+        MangoHudPreset::Full => (
+            tr(locale, "完整", "Full"),
+            tr(locale, "全部信息", "All Metrics"),
+            tr(
+                locale,
+                "完整诊断视图，启用全核心负载柱、直方图、进程内存、磁盘网络与版本时钟。",
+                "Full diagnostic suite with per-core bars, histogram, process memory, IO, network & clock.",
+            ),
+        ),
+    }
+}
+
+fn mangohud_position_label(pos: MangoHudPosition, locale: UiLocale) -> &'static str {
+    match pos {
+        MangoHudPosition::TopLeft => tr(locale, "左上", "Top Left"),
+        MangoHudPosition::TopRight => tr(locale, "右上", "Top Right"),
+        MangoHudPosition::BottomLeft => tr(locale, "左下", "Bottom Left"),
+        MangoHudPosition::BottomRight => tr(locale, "右下", "Bottom Right"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use selandia_design::validate_single_language_copy;
+
     use super::*;
 
     #[test]
@@ -1809,5 +2113,33 @@ mod tests {
         assert_eq!(en_on, "Gaming · Auto-Gaming: On");
         let en_off = format_perf_hero_badge("Balanced", false, UiLocale::EnUs);
         assert_eq!(en_off, "Balanced · Auto-Gaming: Off");
+    }
+
+    #[test]
+    fn mangohud_preset_and_position_copy_obeys_strict_single_language_rules() {
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            for preset in MangoHudPreset::ALL {
+                let (title, tag, desc) = mangohud_preset_copy(preset, loc);
+                assert!(
+                    validate_single_language_copy(loc, title).is_ok(),
+                    "invalid title for {preset:?} ({loc:?}): {title}"
+                );
+                assert!(
+                    validate_single_language_copy(loc, tag).is_ok(),
+                    "invalid tag for {preset:?} ({loc:?}): {tag}"
+                );
+                assert!(
+                    validate_single_language_copy(loc, desc).is_ok(),
+                    "invalid desc for {preset:?} ({loc:?}): {desc}"
+                );
+            }
+            for pos in MangoHudPosition::ALL {
+                let lbl = mangohud_position_label(pos, loc);
+                assert!(
+                    validate_single_language_copy(loc, lbl).is_ok(),
+                    "invalid pos for {pos:?} ({loc:?}): {lbl}"
+                );
+            }
+        }
     }
 }
