@@ -22,6 +22,7 @@ pub mod capture;
 pub mod db;
 pub mod dbus_services;
 pub mod hardware;
+pub mod kernel_tunables;
 pub mod niri;
 pub mod pam;
 pub mod sni_tray;
@@ -82,6 +83,15 @@ pub use hardware::{
     GpuTelemetry, HardwareError, HardwareMonitor, MemoryTelemetry, NetworkTelemetry,
     SystemTelemetrySnapshot, ThermalSensor, discover_gpus, query_xe_vram_ioctl,
     sample_disk_statvfs, sample_memory,
+};
+pub use kernel_tunables::{
+    KernelTunablesSnapshot, PACMAN_CONF_PATH, SYSCTL_STUDIO_PATH, THP_TMPFILES_PATH,
+    apply_pacman_options_via_polkit, apply_thp_mode_via_polkit, apply_vm_tunables_via_polkit,
+    build_pacman_polkit_args, build_sysctl_polkit_args, build_thp_polkit_args,
+    parse_pacman_conf_options, parse_thp_active_token, patch_pacman_conf_options,
+    probe_kernel_tunables, probe_kernel_tunables_at, render_sysctl_studio_conf,
+    render_thp_tmpfiles_conf, validate_pacman_parallel_downloads, validate_thp_mode,
+    validate_vm_tunables,
 };
 pub use niri::{
     ConfigSnapshotMeta, DisplayOutputConfig, LayoutSwitchTarget, NiriAction, NiriClient, NiriError,

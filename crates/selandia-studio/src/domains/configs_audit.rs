@@ -1,6 +1,7 @@
 //! Domain 10: Configs & System Audit (`配置管理与体检` / `Configs & Audit`):
-//! - 3-Category Config Editor (`ConfigFilesManager`: Niri Modules / Desktop Configs / Read-Only `/etc`)
-//!   with unified diff preview, `niri validate` syntax check, atomic backup save, and one-click undo
+//! - Quick Kernel & System Tunables (`probe_kernel_tunables`, THP `madvise`, VM sysctl presets, Pacman options)
+//! - Full-OS Categorized Config Editor (`ConfigFilesManager`: Niri Modules / Desktop Configs / System `/etc` Configs)
+//!   with cross-category search, unified diff preview, syntax validation, atomic backup save, Polkit elevation, and undo
 //! - 7-Layer Read-Only System Health Audit (`run_seven_layer_health_audit`)
 //! - Transactional Snapshots (`NiriSnapshotManager`) & Two-Step Factory Defaults (`restore_factory_defaults_transactional`)
 
@@ -17,14 +18,16 @@ use selandia_design::{
 use selandia_ipc::UiLocale;
 use selandia_sys::{
     AppearanceConfigFile, AuditSeverity, ConfigCatalogEntry, ConfigCategory, ConfigSnapshotMeta,
-    LanguageConfigFile, NiriAction, SystemHealthAuditReport, load_user_desktop_state,
+    KernelTunablesSnapshot, LanguageConfigFile, NiriAction, SystemHealthAuditReport,
+    SystemOpsError, apply_pacman_options_via_polkit, apply_thp_mode_via_polkit,
+    apply_vm_tunables_via_polkit, load_user_desktop_state, probe_kernel_tunables,
     restore_factory_defaults_transactional, run_seven_layer_health_audit, state_root_dir,
 };
 
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_domain_hero, build_section_card, clear_box_children,
-    configure_ellipsize, create_domain_scroller, make_pill_button, set_badge_state, set_pill_active,
-    set_pointer, confirm_destructive,
+    configure_ellipsize, confirm_destructive, create_domain_scroller, make_pill_button,
+    score_search_match, set_badge_state, set_pill_active, set_pointer,
 };
 use crate::runtime::{ActiveThemeConfig, StudioInitialData, StudioRuntime};
 
@@ -32,10 +35,49 @@ fn category_label(cat: ConfigCategory, loc: UiLocale) -> &'static str {
     match (cat, loc) {
         (ConfigCategory::NiriModules, UiLocale::ZhCn) => "Niri 模块配置",
         (ConfigCategory::DesktopApps, UiLocale::ZhCn) => "桌面应用配置",
-        (ConfigCategory::ReadOnlySystemEtc, UiLocale::ZhCn) => "系统只读配置 /etc",
+        (ConfigCategory::ReadOnlySystemEtc, UiLocale::ZhCn) => "系统底层配置 /etc",
         (ConfigCategory::NiriModules, UiLocale::EnUs) => "Niri Modules",
         (ConfigCategory::DesktopApps, UiLocale::EnUs) => "Desktop Configs",
-        (ConfigCategory::ReadOnlySystemEtc, UiLocale::EnUs) => "Read-Only /etc",
+        (ConfigCategory::ReadOnlySystemEtc, UiLocale::EnUs) => "System /etc Configs",
+    }
+}
+
+fn thp_badge_copy(mode: &str, loc: UiLocale) -> (&'static str, BadgeKind) {
+    match mode {
+        "madvise" => (tr(loc, "透明大页：按需推荐", "THP: madvise"), BadgeKind::Ok),
+        "always" => (tr(loc, "透明大页：全局常开", "THP: always"), BadgeKind::Warn),
+        "never" => (tr(loc, "透明大页：已关闭", "THP: never"), BadgeKind::Neutral),
+        _ => (tr(loc, "透明大页：未启用", "THP: unavailable"), BadgeKind::Neutral),
+    }
+}
+
+fn format_vm_readout(snap: &KernelTunablesSnapshot, loc: UiLocale) -> String {
+    let unknown = tr(loc, "未知", "unknown");
+    let sw = snap
+        .vm_swappiness
+        .map_or_else(|| unknown.to_string(), |v| v.to_string());
+    let mm = snap
+        .vm_max_map_count
+        .map_or_else(|| unknown.to_string(), |v| v.to_string());
+    let vfs = snap
+        .vm_vfs_cache_pressure
+        .map_or_else(|| unknown.to_string(), |v| v.to_string());
+    if loc.is_zh() {
+        format!(
+            "当前生效：vm.swappiness {sw}，vm.max_map_count {mm}，vm.vfs_cache_pressure {vfs}"
+        )
+    } else {
+        format!(
+            "Active: vm.swappiness={sw} · vm.max_map_count={mm} · vm.vfs_cache_pressure={vfs}"
+        )
+    }
+}
+
+fn format_count_badge(count: usize, loc: UiLocale) -> String {
+    if loc.is_zh() {
+        format!("{count} 项")
+    } else {
+        format!("{count} Items")
     }
 }
 
@@ -50,8 +92,8 @@ fn severity_badge_copy(sev: AuditSeverity, loc: UiLocale) -> (&'static str, Badg
     }
 }
 
-/// Guarantee every dynamic audit string (which may embed raw PCI ID database strings such as
-/// `"Intel Corporation Battlemage G21"` or `"unknown"`) passes `validate_single_language_copy`.
+/// Guarantee every dynamic audit string (which may embed raw PCI ID database strings or
+/// `"unknown"`) passes `validate_single_language_copy`.
 fn sanitize_audit_text(raw: &str, fallback_zh: &str, fallback_en: &str, loc: UiLocale) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -73,7 +115,6 @@ fn sanitize_audit_text(raw: &str, fallback_zh: &str, fallback_en: &str, loc: UiL
             }
             let normalized = trimmed
                 .replace("Intel Corporation", "Intel")
-                .replace("Battlemage", "Arc B580")
                 .replace("Graphics", "图形核心")
                 .replace("Device", "设备")
                 .replace("Corporation", "")
@@ -134,35 +175,328 @@ pub fn build_configs_audit_domain(
     };
 
     let (hero, hero_badge) = build_domain_hero(
-        tr(loc, "结构化配置编辑与系统诊断", "Configuration & System Diagnostics"),
+        tr(loc, "全系统配置治理与内核调优", "Full-OS Configuration & Kernel Governance"),
         tr(loc, "配置管理与体检", "Configs & Audit"),
         tr(
             loc,
-            "安全编辑 Niri 模块与桌面配置、预览差异与一键撤销，执行七层系统健康诊断及事务级恢复出厂默认。",
-            "Edit Niri modules and desktop configs with unified diff preview, syntax validation, and undo; run 7-layer diagnostics and transactional factory restore.",
+            "一键调优透明大页、内核内存映射与 Pacman 并发；安全编辑全系统用户与底层配置、预览差异与撤销，执行七层健康诊断及事务级恢复默认。",
+            "Tune THP, kernel memory limits, and Pacman options; edit user and /etc configs via Polkit with diff preview and undo; run 7-layer diagnostics and factory restore.",
         ),
         &hero_badge_init,
     );
     page.append(&hero);
 
+    let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
+
     // ========================================================================
-    // Card 1: 3-Category Config Editor (Diff Preview, Validate, Backup Save, Undo)
+    // Card 0: Quick Kernel & System Tunables (THP / VM Presets / Pacman)
     // ========================================================================
-    let (ed_card, ed_hdr, ed_body) = build_section_card(
-        tr(loc, "三分类配置文件编辑器", "3-Category Configuration Editor"),
+    let initial_tunables = probe_kernel_tunables();
+    let (tune_card, tune_hdr, tune_body) = build_section_card(
+        tr(loc, "内核与系统核心调优", "Kernel & System Tunables"),
         Some(tr(
             loc,
-            "保存前自动通过 Niri 语法校验并创建原子备份，支持差异对比与一键撤销。",
-            "Validates syntax via niri validate and writes an atomic backup before saving, with unified diff preview and one-click undo.",
+            "一键调控透明大页、虚拟内存映射上限与 Pacman 并行下载，所有底层写入自动备份并经过管理员鉴权。",
+            "One-click controls for Transparent Huge Pages, VM mapping limits, and Pacman downloads with local backups and Polkit elevation.",
+        )),
+    );
+    coord.register_card("kernel-tunables", &scroller, &tune_card);
+
+    let (init_thp_txt, init_thp_kind) = thp_badge_copy(&initial_tunables.thp_enabled, loc);
+    let thp_header_badge = gtk4::Label::new(Some(init_thp_txt));
+    thp_header_badge.add_css_class("nyx-badge");
+    set_badge_state(&thp_header_badge, init_thp_kind, init_thp_txt);
+    tune_hdr.append(&thp_header_badge);
+
+    let tunables_status_lbl = gtk4::Label::new(Some(tr(
+        loc,
+        "已实时读取当前内核参数与 Pacman 配置，所有改动支持在下方编辑器随时撤销。",
+        "Live kernel parameters and /etc/pacman.conf loaded. All changes create local backups for undo.",
+    )));
+    tunables_status_lbl.add_css_class("nyx-caption");
+    tunables_status_lbl.set_halign(gtk4::Align::Start);
+    tunables_status_lbl.set_wrap(true);
+    tunables_status_lbl.set_xalign(0.0);
+
+    // Row 1: Transparent Huge Pages (THP)
+    let thp_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    thp_row.add_css_class("nyx-stream-row");
+    thp_row.set_hexpand(true);
+
+    let thp_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    thp_col.set_hexpand(true);
+    let thp_title = gtk4::Label::new(Some(tr(loc, "透明大页模式", "Transparent Huge Pages")));
+    thp_title.add_css_class("nyx-nav-title");
+    thp_title.set_halign(gtk4::Align::Start);
+    let thp_desc = gtk4::Label::new(Some(tr(
+        loc,
+        "适合游戏与日常兼顾，避免跨核页表抖动。",
+        "Recommended madvise mode balances gaming frame pacing and memory throughput, avoiding TLB stalls.",
+    )));
+    thp_desc.add_css_class("nyx-caption");
+    thp_desc.set_halign(gtk4::Align::Start);
+    thp_desc.set_wrap(true);
+    thp_desc.set_xalign(0.0);
+    thp_col.append(&thp_title);
+    thp_col.append(&thp_desc);
+
+    let thp_btn_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    thp_btn_box.set_valign(gtk4::Align::Center);
+    let btn_thp_madvise = make_pill_button(
+        tr(loc, "按需推荐", "On-Demand (madvise)"),
+        initial_tunables.thp_enabled == "madvise",
+    );
+    let btn_thp_always = make_pill_button(
+        tr(loc, "全局常开", "Always"),
+        initial_tunables.thp_enabled == "always",
+    );
+    let btn_thp_never = make_pill_button(
+        tr(loc, "已关闭", "Disabled"),
+        initial_tunables.thp_enabled == "never",
+    );
+    for b in [&btn_thp_madvise, &btn_thp_always, &btn_thp_never] {
+        if runtime.read_only_mode {
+            b.set_sensitive(false);
+            b.set_tooltip_text(Some(ro_tip));
+        }
+        thp_btn_box.append(b);
+    }
+    thp_row.append(&thp_col);
+    thp_row.append(&thp_btn_box);
+    tune_body.append(&thp_row);
+
+    // Row 2: Memory & Game Mapping Presets (`vm.swappiness` & `vm.max_map_count`)
+    let vm_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    vm_row.add_css_class("nyx-stream-row");
+    vm_row.set_hexpand(true);
+
+    let vm_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    vm_col.set_hexpand(true);
+    let vm_title = gtk4::Label::new(Some(tr(
+        loc,
+        "内存与游戏映射预设",
+        "Memory & Game Mapping Presets",
+    )));
+    vm_title.add_css_class("nyx-nav-title");
+    vm_title.set_halign(gtk4::Align::Start);
+    let vm_readout_lbl = gtk4::Label::new(Some(&format_vm_readout(&initial_tunables, loc)));
+    vm_readout_lbl.add_css_class("nyx-caption");
+    vm_readout_lbl.add_css_class("nyx-tabular");
+    vm_readout_lbl.set_halign(gtk4::Align::Start);
+    vm_readout_lbl.set_wrap(true);
+    vm_readout_lbl.set_xalign(0.0);
+    vm_col.append(&vm_title);
+    vm_col.append(&vm_readout_lbl);
+
+    let is_gaming_vm = initial_tunables.vm_max_map_count.is_some_and(|v| v >= 1_048_576)
+        && initial_tunables.vm_swappiness == Some(60)
+        && initial_tunables
+            .vm_vfs_cache_pressure
+            .is_some_and(|v| v <= 50);
+    let is_balanced_vm = initial_tunables.vm_swappiness == Some(60)
+        && initial_tunables.vm_max_map_count == Some(262_144);
+
+    let vm_btn_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    vm_btn_box.set_valign(gtk4::Align::Center);
+    let btn_vm_balanced = make_pill_button(tr(loc, "均衡默认", "Balanced Default"), is_balanced_vm);
+    let btn_vm_gaming = make_pill_button(tr(loc, "游戏高映射", "Gaming High-Map"), is_gaming_vm);
+    btn_vm_balanced.set_tooltip_text(Some(tr(
+        loc,
+        "vm.swappiness=60，vm.max_map_count=262144，vm.vfs_cache_pressure=100",
+        "vm.swappiness=60, vm.max_map_count=262144, vm.vfs_cache_pressure=100",
+    )));
+    btn_vm_gaming.set_tooltip_text(Some(tr(
+        loc,
+        "vm.swappiness=60，vm.max_map_count=1048576，vm.vfs_cache_pressure=50",
+        "vm.swappiness=60, vm.max_map_count=1048576, vm.vfs_cache_pressure=50",
+    )));
+    for b in [&btn_vm_balanced, &btn_vm_gaming] {
+        if runtime.read_only_mode {
+            b.set_sensitive(false);
+            b.set_tooltip_text(Some(ro_tip));
+        }
+        vm_btn_box.append(b);
+    }
+    vm_row.append(&vm_col);
+    vm_row.append(&vm_btn_box);
+    tune_body.append(&vm_row);
+
+    // Row 3: Pacman ParallelDownloads & Color
+    let pac_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    pac_row.add_css_class("nyx-stream-row");
+    pac_row.set_hexpand(true);
+
+    let pac_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    pac_col.set_hexpand(true);
+    let pac_title = gtk4::Label::new(Some(tr(
+        loc,
+        "Pacman 并行下载与彩色输出",
+        "Pacman Parallel Downloads & Color",
+    )));
+    pac_title.add_css_class("nyx-nav-title");
+    pac_title.set_halign(gtk4::Align::Start);
+    let pac_desc = gtk4::Label::new(Some(tr(
+        loc,
+        "完整保留全部软件源、仓库签名与注释，仅调整并行连接数与彩色输出。",
+        "Preserves all repositories, SigLevel, and comments; updates ParallelDownloads and Color in /etc/pacman.conf.",
+    )));
+    pac_desc.add_css_class("nyx-caption");
+    pac_desc.set_halign(gtk4::Align::Start);
+    pac_desc.set_wrap(true);
+    pac_desc.set_xalign(0.0);
+    pac_col.append(&pac_title);
+    pac_col.append(&pac_desc);
+
+    let pac_ctrl_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    pac_ctrl_box.set_valign(gtk4::Align::Center);
+    let init_pd = initial_tunables.pacman_parallel_downloads.unwrap_or(5).clamp(1, 32);
+    let btn_pd_5 = make_pill_button("5", init_pd == 5);
+    let btn_pd_8 = make_pill_button("8", init_pd == 8);
+    let btn_pd_10 = make_pill_button("10", init_pd == 10);
+    let pd_spin = gtk4::SpinButton::with_range(1.0, 32.0, 1.0);
+    pd_spin.set_value(f64::from(init_pd));
+    pd_spin.set_digits(0);
+    pd_spin.add_css_class("nyx-tabular");
+    pd_spin.set_width_chars(3);
+    pd_spin.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "Pacman 并行下载线程数",
+        "Pacman parallel downloads",
+    ))]);
+
+    let pac_color_lbl = gtk4::Label::new(Some(tr(loc, "彩色输出", "Color")));
+    pac_color_lbl.add_css_class("nyx-caption");
+    let pac_color_switch = gtk4::Switch::new();
+    pac_color_switch.set_active(initial_tunables.pacman_color_enabled);
+    pac_color_switch.set_valign(gtk4::Align::Center);
+    pac_color_switch.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "开启 Pacman 彩色输出",
+        "Enable Pacman color output",
+    ))]);
+    set_pointer(&pac_color_switch);
+
+    let btn_apply_pac = make_pill_button(tr(loc, "应用设置", "Apply"), true);
+    if runtime.read_only_mode {
+        for b in [&btn_pd_5, &btn_pd_8, &btn_pd_10, &btn_apply_pac] {
+            b.set_sensitive(false);
+            b.set_tooltip_text(Some(ro_tip));
+        }
+        pd_spin.set_sensitive(false);
+        pac_color_switch.set_sensitive(false);
+    }
+
+    pac_ctrl_box.append(&btn_pd_5);
+    pac_ctrl_box.append(&btn_pd_8);
+    pac_ctrl_box.append(&btn_pd_10);
+    pac_ctrl_box.append(&pd_spin);
+    pac_ctrl_box.append(&pac_color_lbl);
+    pac_ctrl_box.append(&pac_color_switch);
+    pac_ctrl_box.append(&btn_apply_pac);
+
+    pac_row.append(&pac_col);
+    pac_row.append(&pac_ctrl_box);
+    tune_body.append(&pac_row);
+    tune_body.append(&tunables_status_lbl);
+
+    let sync_tunables_ui: Rc<dyn Fn(&KernelTunablesSnapshot)> = {
+        let thp_b = thp_header_badge.clone();
+        let b_mad = btn_thp_madvise.clone();
+        let b_alw = btn_thp_always.clone();
+        let b_nev = btn_thp_never.clone();
+        let vm_lbl = vm_readout_lbl.clone();
+        let b_bal = btn_vm_balanced.clone();
+        let b_gam = btn_vm_gaming.clone();
+        let b5 = btn_pd_5.clone();
+        let b8 = btn_pd_8.clone();
+        let b10 = btn_pd_10.clone();
+        let sp = pd_spin.clone();
+        let sw = pac_color_switch.clone();
+
+        Rc::new(move |snap: &KernelTunablesSnapshot| {
+            let (txt, kind) = thp_badge_copy(&snap.thp_enabled, loc);
+            set_badge_state(&thp_b, kind, txt);
+            set_pill_active(&b_mad, snap.thp_enabled == "madvise");
+            set_pill_active(&b_alw, snap.thp_enabled == "always");
+            set_pill_active(&b_nev, snap.thp_enabled == "never");
+
+            vm_lbl.set_text(&format_vm_readout(snap, loc));
+            let is_g = snap.vm_max_map_count.is_some_and(|v| v >= 1_048_576)
+                && snap.vm_swappiness == Some(60)
+                && snap.vm_vfs_cache_pressure.is_some_and(|v| v <= 50);
+            let is_b = snap.vm_swappiness == Some(60) && snap.vm_max_map_count == Some(262_144);
+            set_pill_active(&b_bal, is_b);
+            set_pill_active(&b_gam, is_g);
+
+            let pd = snap.pacman_parallel_downloads.unwrap_or(5).clamp(1, 32);
+            sp.set_value(f64::from(pd));
+            set_pill_active(&b5, pd == 5);
+            set_pill_active(&b8, pd == 8);
+            set_pill_active(&b10, pd == 10);
+            sw.set_active(snap.pacman_color_enabled);
+        })
+    };
+
+    for (target_pd, btn) in [(5_u32, &btn_pd_5), (8_u32, &btn_pd_8), (10_u32, &btn_pd_10)] {
+        let sp = pd_spin.clone();
+        btn.connect_clicked(move |_| {
+            sp.set_value(f64::from(target_pd));
+        });
+    }
+    {
+        let b5 = btn_pd_5.clone();
+        let b8 = btn_pd_8.clone();
+        let b10 = btn_pd_10.clone();
+        pd_spin.connect_value_changed(move |sp| {
+            let val = sp.value().round() as u32;
+            set_pill_active(&b5, val == 5);
+            set_pill_active(&b8, val == 8);
+            set_pill_active(&b10, val == 10);
+        });
+    }
+
+    page.append(&tune_card);
+
+    // ========================================================================
+    // Card 1: Full-OS Config Editor (Search, Diff Preview, Validate, Backup Save, Undo)
+    // ========================================================================
+    let (ed_card, ed_hdr, ed_body) = build_section_card(
+        tr(loc, "全系统配置文件编辑器", "Full-OS Configuration Editor"),
+        Some(tr(
+            loc,
+            "保存前自动校验语法并创建本地备份，支持统一差异预览与一键撤销；系统底层文件按需请求管理员鉴权。",
+            "Validates syntax and writes a local backup before saving, with diff preview and undo; /etc files elevate safely via Polkit.",
         )),
     );
     coord.register_card("configs-editor", &scroller, &ed_card);
 
-    let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
     let ro_badge = gtk4::Label::new(Some(tr(loc, "可编辑配置", "Editable")));
     ro_badge.add_css_class("nyx-badge");
     ro_badge.add_css_class("nyx-badge-accent");
     ed_hdr.append(&ro_badge);
+
+    // Cross-category real-time SearchEntry
+    let search_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    search_row.set_hexpand(true);
+    let config_search = gtk4::SearchEntry::builder()
+        .placeholder_text(tr(
+            loc,
+            "跨分类搜索配置文件名称、路径或说明（如 pacman、nvim、greetd、/etc）…",
+            "Search configs across all categories by name, path, or description...",
+        ))
+        .hexpand(true)
+        .build();
+    config_search.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "搜索配置文件",
+        "Search configuration files",
+    ))]);
+    let match_count_badge = gtk4::Label::new(Some(&format_count_badge(0, loc)));
+    match_count_badge.add_css_class("nyx-badge");
+    match_count_badge.add_css_class("nyx-tabular");
+    search_row.append(&config_search);
+    search_row.append(&match_count_badge);
+    ed_body.append(&search_row);
 
     // Category selector pills
     let cat_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -336,6 +670,316 @@ pub fn build_configs_audit_domain(
     let loaded_text: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
     let suppress_dirty = Rc::new(Cell::new(false));
     let current_file_idx = Rc::new(Cell::new(0_u32));
+    let current_spec_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+
+    // Wire Quick Kernel & System Tunables actions now that `loaded_text` / `current_spec_id` exist.
+    {
+        let thp_buttons = [
+            ("madvise", btn_thp_madvise),
+            ("always", btn_thp_always),
+            ("never", btn_thp_never),
+        ];
+        for (mode, btn) in thp_buttons {
+            let rt = runtime.clone();
+            let coord_t = coord.clone();
+            let sync_fn = Rc::clone(&sync_tunables_ui);
+            let st_lbl = tunables_status_lbl.clone();
+            let hdr_b = thp_header_badge.clone();
+            btn.connect_clicked(move |b| {
+                if rt.read_only_mode {
+                    return;
+                }
+                let mode_owned = mode.to_string();
+                let rt_c = rt.clone();
+                let coord_c = coord_t.clone();
+                let sync_c = Rc::clone(&sync_fn);
+                let st_c = st_lbl.clone();
+                let hdr_c = hdr_b.clone();
+                let b_w = b.clone();
+                let body = tr(
+                    loc,
+                    "将写入 /etc/tmpfiles.d/99-selandia-thp-madvise.conf 并立即刷新内核透明大页模式，系统会先自动备份原有配置。是否继续？",
+                    "Write /etc/tmpfiles.d/99-selandia-thp-madvise.conf and apply Transparent Huge Pages policy immediately via Polkit? A backup will be saved first.",
+                );
+                confirm_destructive(
+                    Some(b),
+                    tr(loc, "应用透明大页策略", "Apply THP Policy"),
+                    body,
+                    tr(loc, "鉴权并应用", "Authorize & Apply"),
+                    move || {
+                        b_w.set_sensitive(false);
+                        st_c.remove_css_class("error");
+                        st_c.set_text(tr(
+                            loc,
+                            "正在请求管理员鉴权并更新透明大页配置…",
+                            "Requesting Polkit authorization to apply THP policy...",
+                        ));
+                        let b_done = b_w.clone();
+                        let st_done = st_c.clone();
+                        let coord_done = coord_c.clone();
+                        let sync_done = Rc::clone(&sync_c);
+                        let hdr_done = hdr_c.clone();
+                        coord_c.spawn_scoped(
+                            &rt_c,
+                            async move {
+                                let res = apply_thp_mode_via_polkit(&mode_owned)
+                                    .await
+                                    .map_err(|e| matches!(e, SystemOpsError::PermissionDenied(_)));
+                                let snap = tokio::task::spawn_blocking(probe_kernel_tunables)
+                                    .await
+                                    .unwrap_or_default();
+                                (res, snap)
+                            },
+                            move |(res, snap)| {
+                                b_done.set_sensitive(!rt_c.read_only_mode);
+                                sync_done(&snap);
+                                let (bt, bk) = thp_badge_copy(&snap.thp_enabled, loc);
+                                set_badge_state(&hdr_done, bk, bt);
+                                match res {
+                                    Ok(()) => {
+                                        st_done.remove_css_class("error");
+                                        let msg = tr(
+                                            loc,
+                                            "透明大页策略已更新并即时生效。",
+                                            "Transparent Huge Pages policy updated and applied live.",
+                                        );
+                                        st_done.set_text(msg);
+                                        coord_done.toast(msg);
+                                    }
+                                    Err(true) => {
+                                        let msg = tr(
+                                            loc,
+                                            "已取消管理员鉴权，透明大页配置保持不变。",
+                                            "Polkit authorization cancelled; THP configuration unchanged.",
+                                        );
+                                        st_done.set_text(msg);
+                                        coord_done.toast(msg);
+                                    }
+                                    Err(false) => {
+                                        st_done.add_css_class("error");
+                                        let msg = tr(
+                                            loc,
+                                            "应用透明大页策略失败，请检查系统日志或鉴权状态。",
+                                            "Failed applying Transparent Huge Pages policy.",
+                                        );
+                                        st_done.set_text(msg);
+                                        coord_done.toast(msg);
+                                    }
+                                }
+                            },
+                        );
+                    },
+                );
+            });
+        }
+
+        let vm_presets = [
+            (
+                btn_vm_balanced,
+                60_u32,
+                262_144_u64,
+                100_u32,
+                tr(
+                    loc,
+                    "将写入 /etc/sysctl.d/99-selandia-studio.conf（vm.swappiness=60，vm.max_map_count=262144，vm.vfs_cache_pressure=100）并立即加载生效。是否继续？",
+                    "Write /etc/sysctl.d/99-selandia-studio.conf (vm.swappiness=60, vm.max_map_count=262144, vm.vfs_cache_pressure=100) and apply live via Polkit?",
+                ),
+            ),
+            (
+                btn_vm_gaming,
+                60_u32,
+                1_048_576_u64,
+                50_u32,
+                tr(
+                    loc,
+                    "将写入 /etc/sysctl.d/99-selandia-studio.conf（vm.swappiness=60，vm.max_map_count=1048576，vm.vfs_cache_pressure=50）并立即加载生效。是否继续？",
+                    "Write /etc/sysctl.d/99-selandia-studio.conf (vm.swappiness=60, vm.max_map_count=1048576, vm.vfs_cache_pressure=50) and apply live via Polkit?",
+                ),
+            ),
+        ];
+        for (btn, swappiness, max_map_count, vfs_pressure, body) in vm_presets {
+            let rt = runtime.clone();
+            let coord_v = coord.clone();
+            let sync_fn = Rc::clone(&sync_tunables_ui);
+            let st_lbl = tunables_status_lbl.clone();
+            btn.connect_clicked(move |b| {
+                if rt.read_only_mode {
+                    return;
+                }
+                let rt_c = rt.clone();
+                let coord_c = coord_v.clone();
+                let sync_c = Rc::clone(&sync_fn);
+                let st_c = st_lbl.clone();
+                let b_w = b.clone();
+                confirm_destructive(
+                    Some(b),
+                    tr(loc, "应用虚拟内存预设", "Apply VM Preset"),
+                    body,
+                    tr(loc, "鉴权并应用", "Authorize & Apply"),
+                    move || {
+                        b_w.set_sensitive(false);
+                        st_c.remove_css_class("error");
+                        st_c.set_text(tr(
+                            loc,
+                            "正在请求管理员鉴权并加载内核内存参数…",
+                            "Requesting Polkit authorization to load kernel VM tunables...",
+                        ));
+                        let b_done = b_w.clone();
+                        let st_done = st_c.clone();
+                        let coord_done = coord_c.clone();
+                        let sync_done = Rc::clone(&sync_c);
+                        coord_c.spawn_scoped(
+                            &rt_c,
+                            async move {
+                                let res = apply_vm_tunables_via_polkit(
+                                    swappiness,
+                                    max_map_count,
+                                    vfs_pressure,
+                                )
+                                .await
+                                .map_err(|e| matches!(e, SystemOpsError::PermissionDenied(_)));
+                                let snap = tokio::task::spawn_blocking(probe_kernel_tunables)
+                                    .await
+                                    .unwrap_or_default();
+                                (res, snap)
+                            },
+                            move |(res, snap)| {
+                                b_done.set_sensitive(!rt_c.read_only_mode);
+                                sync_done(&snap);
+                                match res {
+                                    Ok(()) => {
+                                        st_done.remove_css_class("error");
+                                        let msg = tr(
+                                            loc,
+                                            "内存与游戏映射预设已持久化并即时生效。",
+                                            "VM and game mapping preset persisted and applied live.",
+                                        );
+                                        st_done.set_text(msg);
+                                        coord_done.toast(msg);
+                                    }
+                                    Err(true) => {
+                                        let msg = tr(
+                                            loc,
+                                            "已取消管理员鉴权，内核内存参数保持不变。",
+                                            "Polkit authorization cancelled; VM tunables unchanged.",
+                                        );
+                                        st_done.set_text(msg);
+                                        coord_done.toast(msg);
+                                    }
+                                    Err(false) => {
+                                        st_done.add_css_class("error");
+                                        let msg = tr(
+                                            loc,
+                                            "应用虚拟内存预设失败，请检查鉴权或参数范围。",
+                                            "Failed applying VM preset.",
+                                        );
+                                        st_done.set_text(msg);
+                                        coord_done.toast(msg);
+                                    }
+                                }
+                            },
+                        );
+                    },
+                );
+            });
+        }
+
+        let rt = runtime.clone();
+        let coord_p = coord.clone();
+        let sync_fn = Rc::clone(&sync_tunables_ui);
+        let st_lbl = tunables_status_lbl;
+        let sp_ref = pd_spin;
+        let sw_ref = pac_color_switch;
+        btn_apply_pac.connect_clicked(move |b| {
+            if rt.read_only_mode {
+                return;
+            }
+            let pd = (sp_ref.value().round() as i64).clamp(1, 32) as u32;
+            let color = sw_ref.is_active();
+            let rt_c = rt.clone();
+            let coord_c = coord_p.clone();
+            let sync_c = Rc::clone(&sync_fn);
+            let st_c = st_lbl.clone();
+            let b_w = b.clone();
+            let body = if loc.is_zh() {
+                format!(
+                    "将修改 /etc/pacman.conf（并行下载设为 {pd}，彩色输出设为{}），原有文件会自动备份并保留全部软件源与注释。是否继续？",
+                    if color { "开启" } else { "关闭" }
+                )
+            } else {
+                format!(
+                    "Update /etc/pacman.conf (ParallelDownloads={pd}, Color={}) via Polkit? A local backup is saved first and all repositories/comments are preserved.",
+                    if color { "on" } else { "off" }
+                )
+            };
+            confirm_destructive(
+                Some(b),
+                tr(loc, "应用 Pacman 配置", "Apply Pacman Options"),
+                &body,
+                tr(loc, "鉴权并保存", "Authorize & Save"),
+                move || {
+                    b_w.set_sensitive(false);
+                    st_c.remove_css_class("error");
+                    st_c.set_text(tr(
+                        loc,
+                        "正在备份 /etc/pacman.conf 并请求管理员鉴权写入…",
+                        "Backing up /etc/pacman.conf and requesting Polkit authorization...",
+                    ));
+                    let b_done = b_w.clone();
+                    let st_done = st_c.clone();
+                    let coord_done = coord_c.clone();
+                    let sync_done = Rc::clone(&sync_c);
+                    coord_c.spawn_scoped(
+                        &rt_c,
+                        async move {
+                            let res = apply_pacman_options_via_polkit(pd, color)
+                                .await
+                                .map_err(|e| matches!(e, SystemOpsError::PermissionDenied(_)));
+                            let snap = tokio::task::spawn_blocking(probe_kernel_tunables)
+                                .await
+                                .unwrap_or_default();
+                            (res, snap)
+                        },
+                        move |(res, snap)| {
+                            b_done.set_sensitive(!rt_c.read_only_mode);
+                            sync_done(&snap);
+                            match res {
+                                Ok(()) => {
+                                    st_done.remove_css_class("error");
+                                    let msg = tr(
+                                        loc,
+                                        "已保存 Pacman 并行下载与彩色输出设置。",
+                                        "Saved Pacman parallel downloads and color settings.",
+                                    );
+                                    st_done.set_text(msg);
+                                    coord_done.toast(msg);
+                                }
+                                Err(true) => {
+                                    let msg = tr(
+                                        loc,
+                                        "已取消管理员鉴权，/etc/pacman.conf 未改动。",
+                                        "Polkit authorization cancelled; /etc/pacman.conf untouched.",
+                                    );
+                                    st_done.set_text(msg);
+                                    coord_done.toast(msg);
+                                }
+                                Err(false) => {
+                                    st_done.add_css_class("error");
+                                    let msg = tr(
+                                        loc,
+                                        "更新 /etc/pacman.conf 失败，请检查文件权限或鉴权。",
+                                        "Failed updating /etc/pacman.conf.",
+                                    );
+                                    st_done.set_text(msg);
+                                    coord_done.toast(msg);
+                                }
+                            }
+                        },
+                    );
+                },
+            );
+        });
+    }
 
     {
         let buf_c = editor_buffer.clone();
@@ -373,12 +1017,14 @@ pub fn build_configs_audit_domain(
         let sup_d = Rc::clone(&suppress_dirty);
         let dirty_flag = Rc::clone(&coord.editor_dirty);
         let cur_idx_ref = Rc::clone(&current_file_idx);
+        let cur_spec_ref = Rc::clone(&current_spec_id);
         let global_ro = runtime.read_only_mode;
 
         Rc::new(move |idx: usize| {
             let entry_opt = entries_ref.borrow().get(idx).cloned();
             let Some(entry) = entry_opt else {
                 cur_idx_ref.set(0);
+                *cur_spec_ref.borrow_mut() = None;
                 diff_sc.set_visible(false);
                 sup_d.set(true);
                 buf.set_text("");
@@ -399,12 +1045,13 @@ pub fn build_configs_audit_domain(
                 status_w.remove_css_class("error");
                 status_w.set_text(tr(
                     loc,
-                    "当前分类下暂无可检视的配置文件。",
-                    "No configuration files found in this category.",
+                    "当前分类或搜索条件下暂无匹配的配置文件。",
+                    "No matching configuration files found.",
                 ));
                 return;
             };
             cur_idx_ref.set(idx as u32);
+            *cur_spec_ref.borrow_mut() = Some(entry.id.clone());
             diff_sc.set_visible(false);
 
             let content = mgr.read_config_text(&entry.id).unwrap_or_default();
@@ -444,8 +1091,8 @@ pub fn build_configs_audit_domain(
                 set_badge_state(&bak_w, BadgeKind::Neutral, tr(loc, "只读文件", "Read-Only"));
                 status_w.set_text(tr(
                     loc,
-                    "当前为 /etc 系统级只读检视文件，禁止无授权静默改写。",
-                    "Read-only /etc system configuration view; unprivileged background edits are disabled.",
+                    "当前为关键系统只读保护文件，禁止直接改写以防系统无法启动。",
+                    "Protected critical system configuration; read-only view only.",
                 ));
             } else if global_ro {
                 set_badge_state(&ro_w, BadgeKind::Warn, tr(loc, "只读预览", "Preview Mode"));
@@ -466,6 +1113,49 @@ pub fn build_configs_audit_domain(
                     "当前处于只读预览模式，仅允许只读检视、对比差异与校验语法。",
                     "Read-only preview mode active; inspection, diff, and syntax validation remain enabled.",
                 ));
+            } else if entry.requires_polkit {
+                set_badge_state(&ro_w, BadgeKind::Warn, tr(loc, "管理员鉴权", "Polkit Admin"));
+                btn_save_w.set_sensitive(true);
+                btn_val_w.set_sensitive(true);
+                btn_save_w.set_tooltip_text(Some(tr(
+                    loc,
+                    "校验语法并请求管理员鉴权保存到 /etc（Ctrl+S）",
+                    "Validate syntax, backup locally, and save to /etc via Polkit (Ctrl+S)",
+                )));
+                let backups = mgr.list_backups(&entry.id);
+                btn_undo_w.set_sensitive(!backups.is_empty());
+                btn_undo_w.set_tooltip_text(Some(tr(
+                    loc,
+                    "请求管理员鉴权并恢复最近一次备份",
+                    "Restore most recent backup via Polkit",
+                )));
+                let bak_txt = if loc.is_zh() {
+                    format!("{} 份备份", backups.len())
+                } else {
+                    format!("{} Backups", backups.len())
+                };
+                set_badge_state(
+                    &bak_w,
+                    if backups.is_empty() {
+                        BadgeKind::Neutral
+                    } else {
+                        BadgeKind::Ok
+                    },
+                    &bak_txt,
+                );
+                status_w.set_text(if entry.exists {
+                    tr(
+                        loc,
+                        "系统底层配置文件：保存或撤销前将自动备份并请求管理员鉴权。",
+                        "Editable /etc system file: creates local backup and requests Polkit authorization on save or undo.",
+                    )
+                } else {
+                    tr(
+                        loc,
+                        "该 /etc 配置文件尚未创建，鉴权保存后将按规范权限自动新建。",
+                        "Target /etc file does not exist yet; saving via Polkit will create it with 0644 permissions.",
+                    )
+                });
             } else {
                 set_badge_state(&ro_w, BadgeKind::Accent, tr(loc, "可编辑配置", "Editable"));
                 btn_save_w.set_sensitive(true);
@@ -492,41 +1182,104 @@ pub fn build_configs_audit_domain(
                     },
                     &bak_txt,
                 );
-                status_w.set_text(tr(
-                    loc,
-                    "已加载配置文件内容，可预览差异或执行语法校验。",
-                    "Configuration loaded. Ready to preview diff or validate syntax.",
-                ));
+                status_w.set_text(if entry.exists {
+                    tr(
+                        loc,
+                        "已加载配置文件内容，可预览差异或执行语法校验。",
+                        "Configuration loaded. Ready to preview diff or validate syntax.",
+                    )
+                } else {
+                    tr(
+                        loc,
+                        "该配置文件尚未存在于磁盘，填写内容并保存后将自动新建。",
+                        "Configuration file does not exist on disk yet; saving will create it.",
+                    )
+                });
             }
         })
     };
 
-    let populate_category_fn: Rc<dyn Fn(ConfigCategory)> = {
+    type PopulateEntriesFn = Rc<dyn Fn(ConfigCategory, &str)>;
+    let populate_entries_fn: PopulateEntriesFn = {
         let mgr = Arc::clone(&runtime.config_mgr);
         let list_model = file_str_list;
         let dd_w = file_dd.clone();
         let entries_ref = Rc::clone(&visible_entries);
         let sup = Rc::clone(&suppress_dd);
         let load_fn = Rc::clone(&load_selected_entry);
+        let count_b = match_count_badge;
+        let dirty_ref = Rc::clone(&coord.editor_dirty);
+        let cur_spec_ref = Rc::clone(&current_spec_id);
+        let cur_idx_ref = Rc::clone(&current_file_idx);
 
-        Rc::new(move |cat: ConfigCategory| {
+        Rc::new(move |cat: ConfigCategory, query: &str| {
             sup.set(true);
             let old_len = list_model.n_items();
-            let matching: Vec<ConfigCatalogEntry> = mgr
-                .catalog()
-                .into_iter()
-                .filter(|e| e.category == cat)
-                .collect();
+            let q_trimmed = query.trim();
+            let all = mgr.catalog();
+            let matching: Vec<ConfigCatalogEntry> = if q_trimmed.is_empty() {
+                all.into_iter().filter(|e| e.category == cat).collect()
+            } else {
+                let mut scored: Vec<(u32, usize, ConfigCatalogEntry)> = all
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(ord, entry)| {
+                        let p_str = entry.path.display().to_string();
+                        score_search_match(
+                            q_trimmed,
+                            &[
+                                entry.title(loc.is_zh()),
+                                entry.title(!loc.is_zh()),
+                                &entry.id,
+                                &p_str,
+                            ],
+                            &[
+                                entry.description(loc.is_zh()),
+                                entry.description(!loc.is_zh()),
+                            ],
+                        )
+                        .map(|score| (score, ord, entry))
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                scored.into_iter().map(|(_, _, e)| e).collect()
+            };
+
             let titles: Vec<&str> = matching.iter().map(|e| e.title(loc.is_zh())).collect();
+            count_b.set_text(&format_count_badge(matching.len(), loc));
             list_model.splice(0, old_len, &titles);
+
+            let prev_id = cur_spec_ref.borrow().clone();
+            let preserved_pos = prev_id
+                .as_deref()
+                .and_then(|id| matching.iter().position(|e| e.id == id));
+
             *entries_ref.borrow_mut() = matching;
-            dd_w.set_selected(0);
-            sup.set(false);
-            load_fn(0);
+
+            if let Some(pos) = preserved_pos {
+                cur_idx_ref.set(pos as u32);
+                dd_w.set_selected(pos as u32);
+                sup.set(false);
+            } else if dirty_ref.get() {
+                dd_w.set_selected(gtk4::INVALID_LIST_POSITION);
+                sup.set(false);
+            } else {
+                dd_w.set_selected(0);
+                sup.set(false);
+                load_fn(0);
+            }
         })
     };
 
-    populate_category_fn(ConfigCategory::NiriModules);
+    populate_entries_fn(ConfigCategory::NiriModules, "");
+
+    {
+        let pop_s = Rc::clone(&populate_entries_fn);
+        let active_c = Rc::clone(&active_cat);
+        config_search.connect_search_changed(move |se| {
+            pop_s(active_c.get(), &se.text());
+        });
+    }
 
     {
         let sup = Rc::clone(&suppress_dd);
@@ -567,22 +1320,29 @@ pub fn build_configs_audit_domain(
         let target_cat = *cat_val;
         let active_c = Rc::clone(&active_cat);
         let all_b = Rc::clone(&cat_btns_rc);
-        let pop_c = Rc::clone(&populate_category_fn);
+        let pop_c = Rc::clone(&populate_entries_fn);
+        let search_c = config_search.clone();
         let dirty_flag = Rc::clone(&coord.editor_dirty);
         btn.connect_clicked(move |b| {
-            if active_c.get() == target_cat {
+            let had_search = !search_c.text().trim().is_empty();
+            if active_c.get() == target_cat && !had_search {
                 return;
             }
             let apply_cat = {
                 let active_c2 = Rc::clone(&active_c);
                 let all_b2 = Rc::clone(&all_b);
                 let pop_c2 = Rc::clone(&pop_c);
+                let search_c2 = search_c.clone();
                 move || {
                     active_c2.set(target_cat);
                     for (c, btn_item) in all_b2.iter() {
                         set_pill_active(btn_item, *c == target_cat);
                     }
-                    pop_c2(target_cat);
+                    if !search_c2.text().is_empty() {
+                        search_c2.set_text("");
+                    } else {
+                        pop_c2(target_cat, "");
+                    }
                 }
             };
             if !dirty_flag.get() {
@@ -720,7 +1480,7 @@ pub fn build_configs_audit_domain(
         });
     }
 
-    // Save with Atomic Backup button
+    // Save with Atomic Backup button (prompts Polkit confirmation for `/etc` targets)
     {
         let entries_ref = Rc::clone(&visible_entries);
         let dd_w = file_dd.clone();
@@ -737,35 +1497,40 @@ pub fn build_configs_audit_domain(
         let loaded_ref = Rc::clone(&loaded_text);
         let dirty_ref = Rc::clone(&coord.editor_dirty);
         let coord_s = coord.clone();
+        let sync_tunables = Rc::clone(&sync_tunables_ui);
 
-        btn_save.connect_clicked(move |_| {
-            if rt.read_only_mode {
-                return;
-            }
-            let entry_opt = entries_ref.borrow().get(dd_w.selected() as usize).cloned();
-            let Some(entry) = entry_opt else {
-                return;
-            };
-            if entry.read_only {
-                return;
-            }
+        let rt_exec = rt.clone();
+        let execute_save: Rc<dyn Fn(ConfigCatalogEntry)> = Rc::new(move |entry: ConfigCatalogEntry| {
             let proposed = ed_buf
                 .text(&ed_buf.start_iter(), &ed_buf.end_iter(), false)
                 .to_string();
             let spec_id = entry.id.clone();
             let is_niri = entry.category == ConfigCategory::NiriModules;
+            let needs_tunable_sync = matches!(
+                entry.id.as_str(),
+                "etc.pacman" | "etc.thp_madvise" | "etc.sysctl_studio"
+            );
             let mgr_bg = Arc::clone(&mgr);
-            let niri_client = rt.niri.clone();
+            let niri_client = rt_exec.niri.clone();
 
             btn_save_self.set_sensitive(false);
             btn_save_self.set_label(tr(loc, "保存中…", "Saving…"));
             btn_val_w.set_sensitive(false);
             status_w.remove_css_class("error");
-            status_w.set_text(tr(
-                loc,
-                "正在校验语法并写入原子备份…",
-                "Validating syntax and writing atomic backup...",
-            ));
+            status_w.set_text(if entry.requires_polkit {
+                tr(
+                    loc,
+                    "正在校验语法、保存本地备份并请求管理员鉴权写入…",
+                    "Validating syntax, writing local backup, and requesting Polkit authorization...",
+                )
+            } else {
+                tr(
+                    loc,
+                    "正在校验语法并写入原子备份…",
+                    "Validating syntax and writing atomic backup...",
+                )
+            });
+
             let status_done = status_w.clone();
             let bak_done = bak_w.clone();
             let save_done = btn_save_self.clone();
@@ -779,25 +1544,42 @@ pub fn build_configs_audit_domain(
             let dirty_done = Rc::clone(&dirty_ref);
             let saved_text = proposed.clone();
             let coord_done = coord_s.clone();
+            let sync_done = Rc::clone(&sync_tunables);
+            let is_polkit = entry.requires_polkit;
 
-            rt.spawn_on_main(
+            rt_exec.spawn_on_main(
                 async move {
                     let res = mgr_bg
                         .save_config_with_backup(&spec_id, &proposed)
                         .await
-                        .map_err(|e| e.to_string());
+                        .map_err(|e| {
+                            let kind = match e {
+                                SystemOpsError::PermissionDenied(_) => 1_u8,
+                                SystemOpsError::CommandFailed(_) | SystemOpsError::Io(_) => 2_u8,
+                                _ => 0_u8,
+                            };
+                            (kind, e.to_string())
+                        });
                     if res.is_ok()
                         && is_niri
                         && let Some(client) = niri_client
                     {
                         let _ = client.action(NiriAction::LoadConfigFile { path: None }).await;
                     }
-                    res
+                    let tunables_snap = if res.is_ok() && needs_tunable_sync {
+                        tokio::task::spawn_blocking(probe_kernel_tunables).await.ok()
+                    } else {
+                        None
+                    };
+                    (res, tunables_snap)
                 },
-                move |res| {
+                move |(res, tunables_snap)| {
                     save_done.set_label(tr(loc, "原子备份保存", "Save with Backup"));
                     save_done.set_sensitive(true);
                     val_done.set_sensitive(true);
+                    if let Some(ref snap) = tunables_snap {
+                        sync_done(snap);
+                    }
                     match res {
                         Ok(_) => {
                             *loaded_done.borrow_mut() = saved_text;
@@ -812,25 +1594,55 @@ pub fn build_configs_audit_domain(
                                 format!("{count} Backups")
                             };
                             set_badge_state(&bak_done, BadgeKind::Ok, &bak_txt);
-                            let msg = tr(
-                                loc,
-                                "已创建备份并原子保存配置，实时重载已生效。",
-                                "Saved configuration with atomic backup and reloaded active session.",
-                            );
+                            let msg = if is_polkit {
+                                tr(
+                                    loc,
+                                    "已保存本地备份并通过管理员鉴权写入系统配置。",
+                                    "Saved local backup and committed system configuration via Polkit.",
+                                )
+                            } else {
+                                tr(
+                                    loc,
+                                    "已创建备份并原子保存配置，实时重载已生效。",
+                                    "Saved configuration with atomic backup and reloaded active session.",
+                                )
+                            };
                             status_done.set_text(msg);
                             coord_done.toast(msg);
                         }
-                        Err(err_detail) => {
-                            if !err_detail.trim().is_empty() {
+                        Err((err_kind, err_detail)) => {
+                            if !err_detail.trim().is_empty() && err_kind != 1 {
                                 df_buf_done.set_text(&err_detail);
                                 df_done.set_visible(true);
                             }
-                            status_done.add_css_class("error");
-                            let msg = tr(
-                                loc,
-                                "保存已拦截：语法校验未通过，原文件未改动（详见下方输出）。",
-                                "Save blocked: validation failed; original file untouched (details below).",
-                            );
+                            let count = mgr_after.list_backups(&spec_after).len();
+                            undo_done.set_sensitive(count > 0);
+                            let msg = match err_kind {
+                                1 => {
+                                    status_done.remove_css_class("error");
+                                    tr(
+                                        loc,
+                                        "已取消管理员鉴权，系统配置文件未改动。",
+                                        "Polkit authorization cancelled; system file untouched.",
+                                    )
+                                }
+                                2 => {
+                                    status_done.add_css_class("error");
+                                    tr(
+                                        loc,
+                                        "写入配置文件失败，原文件未改动（详见下方输出）。",
+                                        "Write failed; original file untouched (details below).",
+                                    )
+                                }
+                                _ => {
+                                    status_done.add_css_class("error");
+                                    tr(
+                                        loc,
+                                        "保存已拦截：语法校验未通过，原文件未改动（详见下方输出）。",
+                                        "Save blocked: validation failed; original file untouched (details below).",
+                                    )
+                                }
+                            };
                             status_done.set_text(msg);
                             coord_done.toast(msg);
                         }
@@ -838,13 +1650,49 @@ pub fn build_configs_audit_domain(
                 },
             );
         });
+
+        btn_save.connect_clicked(move |btn_clicked| {
+            if rt.read_only_mode {
+                return;
+            }
+            let entry_opt = entries_ref.borrow().get(dd_w.selected() as usize).cloned();
+            let Some(entry) = entry_opt else {
+                return;
+            };
+            if entry.read_only {
+                return;
+            }
+            if entry.requires_polkit {
+                let exec = Rc::clone(&execute_save);
+                let body = if loc.is_zh() {
+                    format!(
+                        "即将通过管理员权限修改系统文件 {}，操作前会自动备份原内容。是否继续？",
+                        entry.path.display()
+                    )
+                } else {
+                    format!(
+                        "Save changes to system file {} via Polkit administrator authentication? A local backup will be created first.",
+                        entry.path.display()
+                    )
+                };
+                confirm_destructive(
+                    Some(btn_clicked),
+                    tr(loc, "管理员鉴权保存系统配置", "Polkit Save System Config"),
+                    &body,
+                    tr(loc, "鉴权并保存", "Authorize & Save"),
+                    move || exec(entry),
+                );
+            } else {
+                execute_save(entry);
+            }
+        });
     }
 
     let dd_sc = file_dd.clone();
     let df_sc_key = diff_scroll.clone();
     let status_sc_key = editor_status_lbl.clone();
 
-    // One-Click Undo Last Change button
+    // One-Click Undo Last Change button (prompts Polkit confirmation for `/etc` targets)
     {
         let entries_ref = Rc::clone(&visible_entries);
         let dd_w = file_dd;
@@ -859,19 +1707,18 @@ pub fn build_configs_audit_domain(
         let sup_d = Rc::clone(&suppress_dirty);
         let dirty_ref = Rc::clone(&coord.editor_dirty);
         let coord_u = coord.clone();
+        let sync_tunables = Rc::clone(&sync_tunables_ui);
 
-        btn_undo.connect_clicked(move |_| {
-            if rt.read_only_mode {
-                return;
-            }
-            let entry_opt = entries_ref.borrow().get(dd_w.selected() as usize).cloned();
-            let Some(entry) = entry_opt else {
-                return;
-            };
+        let rt_exec = rt.clone();
+        let execute_undo: Rc<dyn Fn(ConfigCatalogEntry)> = Rc::new(move |entry: ConfigCatalogEntry| {
             let spec_id = entry.id.clone();
             let is_niri = entry.category == ConfigCategory::NiriModules;
+            let needs_tunable_sync = matches!(
+                entry.id.as_str(),
+                "etc.pacman" | "etc.thp_madvise" | "etc.sysctl_studio"
+            );
             let mgr_bg = Arc::clone(&mgr);
-            let niri_client = rt.niri.clone();
+            let niri_client = rt_exec.niri.clone();
 
             undo_btn_self.set_sensitive(false);
             undo_btn_self.set_label(tr(loc, "撤销中…", "Undoing…"));
@@ -888,10 +1735,13 @@ pub fn build_configs_audit_domain(
             let sup_done = Rc::clone(&sup_d);
             let dirty_done = Rc::clone(&dirty_ref);
             let coord_done = coord_u.clone();
+            let sync_done = Rc::clone(&sync_tunables);
 
-            rt.spawn_on_main(
+            rt_exec.spawn_on_main(
                 async move {
-                    let res = mgr_bg.undo_last_change(&spec_id).await;
+                    let res = mgr_bg.undo_last_change(&spec_id).await.map_err(|e| {
+                        matches!(e, SystemOpsError::PermissionDenied(_))
+                    });
                     if res.is_ok()
                         && is_niri
                         && let Some(client) = niri_client
@@ -899,10 +1749,18 @@ pub fn build_configs_audit_domain(
                         let _ = client.action(NiriAction::LoadConfigFile { path: None }).await;
                     }
                     let restored_txt = mgr_bg.read_config_text(&spec_id).unwrap_or_default();
-                    (res, restored_txt)
+                    let tunables_snap = if res.is_ok() && needs_tunable_sync {
+                        tokio::task::spawn_blocking(probe_kernel_tunables).await.ok()
+                    } else {
+                        None
+                    };
+                    (res, restored_txt, tunables_snap)
                 },
-                move |(res, restored_txt)| {
+                move |(res, restored_txt, tunables_snap)| {
                     undo_done.set_label(tr(loc, "一键撤销修改", "Undo Last Change"));
+                    if let Some(ref snap) = tunables_snap {
+                        sync_done(snap);
+                    }
                     match res {
                         Ok(_) => {
                             sup_done.set(true);
@@ -936,21 +1794,66 @@ pub fn build_configs_audit_domain(
                             status_done.set_text(msg);
                             coord_done.toast(msg);
                         }
-                        Err(_) => {
+                        Err(cancelled) => {
                             let count = mgr_after.list_backups(&spec_after).len();
                             undo_done.set_sensitive(count > 0);
-                            status_done.add_css_class("error");
-                            let msg = tr(
-                                loc,
-                                "当前文件没有可撤销的历史备份记录。",
-                                "No previous backup found to undo for this file.",
-                            );
+                            let msg = if cancelled {
+                                status_done.remove_css_class("error");
+                                tr(
+                                    loc,
+                                    "已取消管理员鉴权，未能恢复历史备份。",
+                                    "Polkit authorization cancelled; backup was not restored.",
+                                )
+                            } else {
+                                status_done.add_css_class("error");
+                                tr(
+                                    loc,
+                                    "当前文件没有可撤销的历史备份记录。",
+                                    "No previous backup found to undo for this file.",
+                                )
+                            };
                             status_done.set_text(msg);
                             coord_done.toast(msg);
                         }
                     }
                 },
             );
+        });
+
+        btn_undo.connect_clicked(move |btn_clicked| {
+            if rt.read_only_mode {
+                return;
+            }
+            let entry_opt = entries_ref.borrow().get(dd_w.selected() as usize).cloned();
+            let Some(entry) = entry_opt else {
+                return;
+            };
+            if entry.read_only {
+                return;
+            }
+            if entry.requires_polkit {
+                let exec = Rc::clone(&execute_undo);
+                let body = if loc.is_zh() {
+                    format!(
+                        "即将通过管理员权限将系统文件 {} 还原到最近一次备份内容。是否继续？",
+                        entry.path.display()
+                    )
+                } else {
+                    format!(
+                        "Restore system file {} to its most recent local backup via Polkit administrator authentication?",
+                        entry.path.display()
+                    )
+                };
+                confirm_destructive(
+                    Some(btn_clicked),
+                    tr(loc, "管理员鉴权恢复备份", "Polkit Restore Backup"),
+                    &body,
+                    tr(loc, "鉴权并恢复", "Authorize & Restore"),
+                    move || exec(entry),
+                );
+            } else {
+                execute_undo(entry);
+            }
         });
     }
 
@@ -1858,8 +2761,71 @@ mod tests {
             ConfigCategory::DesktopApps,
             ConfigCategory::ReadOnlySystemEtc,
         ] {
-            assert!(!category_label(cat, UiLocale::ZhCn).is_empty());
-            assert!(!category_label(cat, UiLocale::EnUs).is_empty());
+            for (loc, d_loc) in [
+                (UiLocale::ZhCn, DesignLocale::ZhCn),
+                (UiLocale::EnUs, DesignLocale::EnUs),
+            ] {
+                let lbl = category_label(cat, loc);
+                assert!(!lbl.is_empty());
+                assert_eq!(validate_single_language_copy(d_loc, lbl), Ok(()));
+            }
+        }
+
+        // Verify ALL catalog entry titles and descriptions obey single-language UI copy!
+        let mgr = selandia_sys::ConfigFilesManager::from_default_paths();
+        for entry in mgr.catalog() {
+            assert_eq!(
+                validate_single_language_copy(DesignLocale::ZhCn, &entry.title_zh),
+                Ok(()),
+                "invalid title_zh for {}: {:?}",
+                entry.id,
+                entry.title_zh
+            );
+            assert_eq!(
+                validate_single_language_copy(DesignLocale::EnUs, &entry.title_en),
+                Ok(()),
+                "invalid title_en for {}: {:?}",
+                entry.id,
+                entry.title_en
+            );
+            assert_eq!(
+                validate_single_language_copy(DesignLocale::ZhCn, &entry.description_zh),
+                Ok(()),
+                "invalid description_zh for {}: {:?}",
+                entry.id,
+                entry.description_zh
+            );
+            assert_eq!(
+                validate_single_language_copy(DesignLocale::EnUs, &entry.description_en),
+                Ok(()),
+                "invalid description_en for {}: {:?}",
+                entry.id,
+                entry.description_en
+            );
+        }
+
+        // Verify kernel tunables badges & readouts obey single-language UI copy!
+        let snap = KernelTunablesSnapshot {
+            thp_enabled: "madvise".into(),
+            thp_defrag: "defer+madvise".into(),
+            vm_swappiness: Some(60),
+            vm_max_map_count: Some(1_048_576),
+            vm_vfs_cache_pressure: Some(50),
+            pacman_parallel_downloads: Some(10),
+            pacman_color_enabled: true,
+        };
+        for (loc, d_loc) in [
+            (UiLocale::ZhCn, DesignLocale::ZhCn),
+            (UiLocale::EnUs, DesignLocale::EnUs),
+        ] {
+            for mode in ["madvise", "always", "never", "unavailable"] {
+                let (txt, _) = thp_badge_copy(mode, loc);
+                assert_eq!(validate_single_language_copy(d_loc, txt), Ok(()));
+            }
+            let vm_line = format_vm_readout(&snap, loc);
+            assert_eq!(validate_single_language_copy(d_loc, &vm_line), Ok(()));
+            let cnt = format_count_badge(12, loc);
+            assert_eq!(validate_single_language_copy(d_loc, &cnt), Ok(()));
         }
 
         let (ok_zh, kind_ok) = severity_badge_copy(AuditSeverity::Ok, UiLocale::ZhCn);
