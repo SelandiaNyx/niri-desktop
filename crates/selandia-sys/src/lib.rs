@@ -17,6 +17,7 @@
 pub mod ai;
 pub mod apps_and_store;
 pub mod audio;
+pub mod autostart;
 pub mod brightness;
 pub mod capture;
 pub mod db;
@@ -46,6 +47,15 @@ pub use apps_and_store::{
 pub use audio::{
     AudioController, AudioError, AudioSnapshot, PipeWireClockSettings, SinkInfo, SinkInputInfo,
     SourceInfo, pulse_library_version,
+};
+pub use autostart::{
+    ALLOWED_CONTAINER_RUNTIME_UNITS, AutostartEntry, HostFirewallBackend,
+    build_host_firewall_toggle_command, build_terminal_cache_clean_command,
+    build_terminal_orphan_cleanup_command, control_container_runtime_via_polkit,
+    default_system_autostart_dir, default_user_autostart_dir, detect_installed_host_firewall,
+    probe_podman_socket_active, scan_autostart_entries, scan_autostart_entries_for_locale,
+    scan_autostart_entries_for_locale_in, scan_autostart_entries_in, set_app_autostart,
+    set_app_autostart_in, toggle_host_firewall_via_polkit, validate_desktop_id,
 };
 pub use brightness::{
     BrightnessBackend, BrightnessController, BrightnessError, ddcutil_library_version,
