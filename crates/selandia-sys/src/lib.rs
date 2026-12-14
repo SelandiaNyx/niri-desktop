@@ -26,6 +26,7 @@ pub mod niri;
 pub mod pam;
 pub mod sni_tray;
 pub mod system_ops;
+pub mod systemd_ctrl;
 pub mod telemetry;
 pub mod wallpaper_engine;
 
@@ -137,6 +138,7 @@ pub use system_ops::{
     systemctl_is_active, terminate_user_process, udisks2_mount_removable,
     udisks2_unmount_removable, update_waydroid_lxc_cpuset_text, waydroid_subapp_android_package,
 };
+pub use systemd_ctrl::*;
 pub use telemetry::{ProcessHealth, dbus_names, parse_well_known_bus_name};
 pub use wallpaper_engine::{
     AspectCategory, PlaylistInterval, PlaylistOrder, PlaylistTrigger,
