@@ -3,7 +3,8 @@
 //! - Quick Do-Not-Disturb & Clear History IPC controls
 //! - Searchable `137+` Visual `<kbd>` Global Keybind Matrix with category filter pills
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,8 +15,10 @@ use selandia_design::{
 };
 use selandia_ipc::{DaemonRequest, IpcClient, UiLocale};
 use selandia_sys::{
-    NiriKeybind, NotificationRule, NotificationRuleAction, NotificationRuleEngine, StateStore,
-    default_state_db_path, search_keybinds,
+    CustomKeybindEntry, NiriAction, NiriKeybind, NotificationRule, NotificationRuleAction,
+    NotificationRuleEngine, StateStore, default_state_db_path, load_custom_keybinds,
+    parse_niri_keybinds, save_custom_keybinds_validated, search_keybinds, split_command_args,
+    validate_custom_keybind_chord,
 };
 
 use crate::domains::{
@@ -789,6 +792,125 @@ pub fn build_notifications_keybinds_domain(
     kb_count_badge.add_css_class("nyx-tabular");
     kb_hdr.append(&kb_count_badge);
 
+    // Collapsible Custom Keybind Manager (`conf/local.kdl`)
+    let niri_root_cfg = runtime.niri_root_config.clone();
+    let niri_dir = niri_root_cfg
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let custom_binds_state: Rc<RefCell<Vec<CustomKeybindEntry>>> =
+        Rc::new(RefCell::new(load_custom_keybinds(&niri_dir)));
+    let custom_save_busy = Rc::new(Cell::new(false));
+
+    let custom_expander = gtk4::Expander::builder()
+        .label(tr(loc, "管理自定义快捷键", "Manage Custom Keybinds"))
+        .expanded(false)
+        .hexpand(true)
+        .build();
+    set_pointer(&custom_expander);
+
+    let custom_panel = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    custom_panel.add_css_class("nyx-subcard");
+
+    let custom_form_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    custom_form_row.set_hexpand(true);
+
+    let custom_chord_entry = gtk4::Entry::builder()
+        .placeholder_text(tr(
+            loc,
+            "按键组合（如：Mod+Shift+T）",
+            "Chord (e.g. Mod+Shift+T)",
+        ))
+        .width_chars(18)
+        .build();
+    custom_chord_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "自定义按键组合",
+        "Custom key chord",
+    ))]);
+
+    let custom_cmd_entry = gtk4::Entry::builder()
+        .placeholder_text(tr(
+            loc,
+            "启动命令（如：alacritty）",
+            "Command (e.g. alacritty)",
+        ))
+        .hexpand(true)
+        .build();
+    custom_cmd_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "自定义启动命令",
+        "Custom launch command",
+    ))]);
+
+    let custom_title_entry = gtk4::Entry::builder()
+        .placeholder_text(tr(loc, "快捷键说明（可选）", "Title (optional)"))
+        .hexpand(true)
+        .build();
+    custom_title_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "自定义快捷键说明",
+        "Custom shortcut title",
+    ))]);
+
+    let custom_lock_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let custom_lock_lbl = gtk4::Label::new(Some(tr(loc, "锁屏可用", "Allow Locked")));
+    custom_lock_lbl.add_css_class("nyx-caption");
+    let custom_lock_switch = gtk4::Switch::builder()
+        .active(false)
+        .valign(gtk4::Align::Center)
+        .build();
+    custom_lock_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        custom_lock_lbl.upcast_ref(),
+    ])]);
+    custom_lock_switch.set_tooltip_text(Some(tr(
+        loc,
+        "允许在锁屏状态下触发此自定义快捷键",
+        "Allow triggering this custom keybind while the screen is locked",
+    )));
+    set_pointer(&custom_lock_switch);
+    custom_lock_box.append(&custom_lock_lbl);
+    custom_lock_box.append(&custom_lock_switch);
+
+    let btn_save_custom = make_pill_button(tr(loc, "校验并保存", "Validate & Save"), true);
+    if runtime.read_only_mode {
+        custom_chord_entry.set_sensitive(false);
+        custom_cmd_entry.set_sensitive(false);
+        custom_title_entry.set_sensitive(false);
+        custom_lock_switch.set_sensitive(false);
+        btn_save_custom.set_sensitive(false);
+        custom_chord_entry.set_tooltip_text(Some(ro_tip));
+        custom_cmd_entry.set_tooltip_text(Some(ro_tip));
+        custom_title_entry.set_tooltip_text(Some(ro_tip));
+        custom_lock_switch.set_tooltip_text(Some(ro_tip));
+        btn_save_custom.set_tooltip_text(Some(ro_tip));
+    }
+
+    custom_form_row.append(&custom_chord_entry);
+    custom_form_row.append(&custom_cmd_entry);
+    custom_form_row.append(&custom_title_entry);
+    custom_form_row.append(&custom_lock_box);
+    custom_form_row.append(&btn_save_custom);
+    custom_panel.append(&custom_form_row);
+
+    let default_custom_hint = tr(
+        loc,
+        "写入 local.kdl 前将自动执行 Niri 配置语法校验，不会影响既有快捷键。",
+        "Validated against Niri config syntax before saving to local.kdl; existing shortcuts stay intact.",
+    );
+    let custom_status_lbl = gtk4::Label::new(Some(default_custom_hint));
+    custom_status_lbl.add_css_class("nyx-caption");
+    custom_status_lbl.set_halign(gtk4::Align::Start);
+    custom_status_lbl.set_wrap(true);
+    custom_panel.append(&custom_status_lbl);
+
+    let custom_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    custom_list_box.set_hexpand(true);
+    custom_panel.append(&custom_list_box);
+
+    custom_expander.set_child(Some(&custom_panel));
+    kb_body.append(&custom_expander);
+
     let kb_search = gtk4::SearchEntry::builder()
         .placeholder_text(tr(
             loc,
@@ -805,40 +927,17 @@ pub fn build_notifications_keybinds_domain(
     ))]);
     kb_body.append(&kb_search);
 
-    // Build deduplicated localized category filter pills
     let cat_pills_flow = gtk4::FlowBox::builder()
         .selection_mode(gtk4::SelectionMode::None)
         .max_children_per_line(8)
         .column_spacing(6)
         .row_spacing(6)
         .build();
-
-    let mut cat_labels: Vec<String> = Vec::new();
-    for kb in &initial.keybinds {
-        let lbl = localize_keybind_category(&kb.category, loc);
-        if !cat_labels.contains(&lbl) {
-            cat_labels.push(lbl);
-        }
-    }
-
-    let selected_cat: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-    let mut cat_buttons: Vec<(Option<String>, gtk4::Button)> = Vec::new();
-
-    let all_cat_btn = make_pill_button(tr(loc, "全部分类", "All Categories"), true);
-    cat_pills_flow.insert(&all_cat_btn, -1);
-    cat_buttons.push((None, all_cat_btn));
-
-    for cat_lbl in &cat_labels {
-        let b = make_pill_button(cat_lbl, false);
-        cat_pills_flow.insert(&b, -1);
-        cat_buttons.push((Some(cat_lbl.clone()), b));
-    }
-    let mut flow_child = cat_pills_flow.first_child();
-    while let Some(child) = flow_child {
-        child.set_focusable(false);
-        flow_child = child.next_sibling();
-    }
     kb_body.append(&cat_pills_flow);
+
+    type CatButtonsState = Rc<RefCell<Vec<(Option<String>, gtk4::Button)>>>;
+    let selected_cat: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let cat_buttons_state: CatButtonsState = Rc::new(RefCell::new(Vec::new()));
 
     let kb_scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -852,10 +951,11 @@ pub fn build_notifications_keybinds_domain(
     kb_scroll.set_child(Some(&kb_rows_box));
     kb_body.append(&kb_scroll);
 
-    let all_binds_rc: Rc<Vec<NiriKeybind>> = Rc::new(initial.keybinds.clone());
+    let all_binds_state: Rc<RefCell<Vec<NiriKeybind>>> =
+        Rc::new(RefCell::new(initial.keybinds.clone()));
 
     let refresh_keybinds_fn: Rc<dyn Fn()> = {
-        let binds_ref = Rc::clone(&all_binds_rc);
+        let binds_ref = Rc::clone(&all_binds_state);
         let search_w = kb_search.clone();
         let cat_ref = Rc::clone(&selected_cat);
         let rows_container = kb_rows_box;
@@ -864,6 +964,7 @@ pub fn build_notifications_keybinds_domain(
 
         Rc::new(move || {
             clear_box_children(&rows_container);
+            let binds_guard = binds_ref.borrow();
             let q = search_w.text();
             let q_trim = q.trim();
             let active_cat = cat_ref.borrow().clone();
@@ -871,10 +972,10 @@ pub fn build_notifications_keybinds_domain(
             // Match against both raw NiriKeybind fields and localized title/category
             let q_lower = q_trim.to_lowercase();
             let base_hits: Vec<&NiriKeybind> = if q_trim.is_empty() {
-                binds_ref.iter().collect()
+                binds_guard.iter().collect()
             } else {
-                let raw_matched = search_keybinds(&binds_ref, q_trim);
-                binds_ref
+                let raw_matched = search_keybinds(&binds_guard, q_trim);
+                binds_guard
                     .iter()
                     .filter(|kb| {
                         raw_matched.iter().any(|m| std::ptr::eq(*m, *kb))
@@ -897,9 +998,9 @@ pub fn build_notifications_keybinds_domain(
                 .collect();
 
             let badge_str = if loc.is_zh() {
-                format!("{} / {} 项快捷键", filtered.len(), binds_ref.len())
+                format!("{} / {} 项快捷键", filtered.len(), binds_guard.len())
             } else {
-                format!("{} / {} Shortcuts", filtered.len(), binds_ref.len())
+                format!("{} / {} Shortcuts", filtered.len(), binds_guard.len())
             };
             count_lbl.set_text(&badge_str);
             hero_lbl.set_text(&badge_str);
@@ -969,37 +1070,487 @@ pub fn build_notifications_keybinds_domain(
         })
     };
 
+    let rebuild_cat_pills_fn: Rc<dyn Fn()> = {
+        let binds_ref = Rc::clone(&all_binds_state);
+        let flow_w = cat_pills_flow.clone();
+        let sel_ref = Rc::clone(&selected_cat);
+        let btns_ref = Rc::clone(&cat_buttons_state);
+        let rf_ref = Rc::clone(&refresh_keybinds_fn);
+
+        Rc::new(move || {
+            while let Some(child) = flow_w.first_child() {
+                flow_w.remove(&child);
+            }
+            btns_ref.borrow_mut().clear();
+
+            let mut cat_labels: Vec<String> = Vec::new();
+            for kb in binds_ref.borrow().iter() {
+                let lbl = localize_keybind_category(&kb.category, loc);
+                if !cat_labels.contains(&lbl) {
+                    cat_labels.push(lbl);
+                }
+            }
+
+            {
+                let mut cur_sel = sel_ref.borrow_mut();
+                if let Some(ref active) = *cur_sel
+                    && !cat_labels.contains(active)
+                {
+                    *cur_sel = None;
+                }
+            }
+
+            let cur_active = sel_ref.borrow().clone();
+            let all_cat_btn =
+                make_pill_button(tr(loc, "全部分类", "All Categories"), cur_active.is_none());
+            flow_w.insert(&all_cat_btn, -1);
+            btns_ref.borrow_mut().push((None, all_cat_btn));
+
+            for cat_lbl in &cat_labels {
+                let active = cur_active.as_deref() == Some(cat_lbl.as_str());
+                let b = make_pill_button(cat_lbl, active);
+                flow_w.insert(&b, -1);
+                btns_ref.borrow_mut().push((Some(cat_lbl.clone()), b));
+            }
+
+            let mut flow_child = flow_w.first_child();
+            while let Some(child) = flow_child {
+                child.set_focusable(false);
+                flow_child = child.next_sibling();
+            }
+
+            let snapshot_btns = btns_ref.borrow().clone();
+            for (cat_opt, btn) in snapshot_btns {
+                let chosen = cat_opt;
+                let sel_c = Rc::clone(&sel_ref);
+                let btns_c = Rc::clone(&btns_ref);
+                let rf_c = Rc::clone(&rf_ref);
+                btn.connect_clicked(move |_| {
+                    *sel_c.borrow_mut() = chosen.clone();
+                    for (opt_k, b) in btns_c.borrow().iter() {
+                        set_pill_active(b, *opt_k == chosen);
+                    }
+                    rf_c();
+                });
+            }
+        })
+    };
+
+    rebuild_cat_pills_fn();
     refresh_keybinds_fn();
+
+    type RebuildCustomRowsFn = Rc<dyn Fn()>;
+    let custom_rows_slot: Rc<RefCell<Option<RebuildCustomRowsFn>>> = Rc::new(RefCell::new(None));
+
+    let rebuild_custom_rows_fn: RebuildCustomRowsFn = {
+        let list_w = custom_list_box.clone();
+        let custom_ref = Rc::clone(&custom_binds_state);
+        let rt_base = runtime.clone();
+        let coord_base = coord.clone();
+        let status_base = custom_status_lbl.clone();
+        let busy_base = Rc::clone(&custom_save_busy);
+        let save_btn_base = btn_save_custom.clone();
+        let all_binds_base = Rc::clone(&all_binds_state);
+        let pills_base = Rc::clone(&rebuild_cat_pills_fn);
+        let refresh_base = Rc::clone(&refresh_keybinds_fn);
+        let slot_base = Rc::clone(&custom_rows_slot);
+        let niri_dir_base = niri_dir.clone();
+        let niri_root_base = niri_root_cfg.clone();
+
+        Rc::new(move || {
+            clear_box_children(&list_w);
+            let snapshot = custom_ref.borrow().clone();
+            if snapshot.is_empty() {
+                let empty_lbl = gtk4::Label::new(Some(tr(
+                    loc,
+                    "当前尚未保存自定义快捷键，可在上方输入组合键与命令后点击校验并保存。",
+                    "No custom keybinds saved yet. Enter a chord and command above, then click Validate & Save.",
+                )));
+                empty_lbl.add_css_class("nyx-caption");
+                empty_lbl.set_halign(gtk4::Align::Start);
+                list_w.append(&empty_lbl);
+                return;
+            }
+
+            let ro = rt_base.read_only_mode;
+            let is_busy = busy_base.get();
+            for entry in snapshot {
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                row.add_css_class("nyx-stream-row");
+                row.set_hexpand(true);
+
+                let kbd_lbl = gtk4::Label::new(Some(&entry.chord));
+                kbd_lbl.add_css_class("nyx-kbd");
+                kbd_lbl.add_css_class("nyx-tabular");
+                kbd_lbl.add_css_class("nyx-user-content");
+                kbd_lbl.set_valign(gtk4::Align::Center);
+                row.append(&kbd_lbl);
+
+                let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                text_col.set_hexpand(true);
+
+                if !entry.title.trim().is_empty() {
+                    let t_lbl = gtk4::Label::new(Some(entry.title.trim()));
+                    t_lbl.add_css_class("nyx-nav-title");
+                    t_lbl.add_css_class("nyx-user-content");
+                    t_lbl.set_halign(gtk4::Align::Start);
+                    configure_ellipsize(&t_lbl, 36);
+                    text_col.append(&t_lbl);
+                }
+
+                let cmd_text = entry.command.join(" ");
+                let cmd_lbl = gtk4::Label::new(Some(&cmd_text));
+                cmd_lbl.add_css_class("nyx-caption");
+                cmd_lbl.add_css_class("nyx-tabular");
+                cmd_lbl.add_css_class("nyx-user-content");
+                cmd_lbl.set_halign(gtk4::Align::Start);
+                configure_ellipsize(&cmd_lbl, 52);
+                text_col.append(&cmd_lbl);
+                row.append(&text_col);
+
+                if entry.allow_when_locked {
+                    let lock_badge =
+                        gtk4::Label::new(Some(tr(loc, "锁屏可用", "Allowed Locked")));
+                    lock_badge.add_css_class("nyx-badge");
+                    lock_badge.add_css_class("nyx-badge-ok");
+                    lock_badge.set_valign(gtk4::Align::Center);
+                    row.append(&lock_badge);
+                }
+
+                let del_btn = gtk4::Button::with_label(tr(loc, "删除", "Delete"));
+                del_btn.add_css_class("nyx-action-danger");
+                del_btn.set_valign(gtk4::Align::Center);
+                del_btn.update_property(&[gtk4::accessible::Property::Label(tr(
+                    loc,
+                    "删除自定义快捷键",
+                    "Delete custom keybind",
+                ))]);
+                set_pointer(&del_btn);
+                if ro || is_busy {
+                    del_btn.set_sensitive(false);
+                    if ro {
+                        del_btn.set_tooltip_text(Some(ro_tip));
+                    }
+                }
+
+                let chord_del = entry.chord.clone();
+                let rt_del = rt_base.clone();
+                let coord_del = coord_base.clone();
+                let custom_del = Rc::clone(&custom_ref);
+                let busy_del = Rc::clone(&busy_base);
+                let save_del = save_btn_base.clone();
+                let status_del = status_base.clone();
+                let all_binds_del = Rc::clone(&all_binds_base);
+                let pills_del = Rc::clone(&pills_base);
+                let refresh_del = Rc::clone(&refresh_base);
+                let slot_del = Rc::clone(&slot_base);
+                let dir_del = niri_dir_base.clone();
+                let root_del = niri_root_base.clone();
+
+                del_btn.connect_clicked(move |_| {
+                    if rt_del.read_only_mode || busy_del.get() {
+                        return;
+                    }
+                    let mut next_entries = custom_del.borrow().clone();
+                    next_entries.retain(|item| item.chord != chord_del);
+                    busy_del.set(true);
+                    save_del.set_sensitive(false);
+                    if let Some(ref cb) = *slot_del.borrow() {
+                        cb();
+                    }
+                    status_del.remove_css_class("error");
+                    status_del.set_text(tr(
+                        loc,
+                        "正在校验并更新 local.kdl…",
+                        "Validating and updating local.kdl…",
+                    ));
+
+                    let next_bg = next_entries.clone();
+                    let dir_bg = dir_del.clone();
+                    let root_bg = root_del.clone();
+                    let niri_client = rt_del.niri.clone();
+
+                    let coord_done = coord_del.clone();
+                    let custom_done = Rc::clone(&custom_del);
+                    let busy_done = Rc::clone(&busy_del);
+                    let save_done = save_del.clone();
+                    let status_done = status_del.clone();
+                    let all_binds_done = Rc::clone(&all_binds_del);
+                    let pills_done = Rc::clone(&pills_del);
+                    let refresh_done = Rc::clone(&refresh_del);
+                    let slot_done = Rc::clone(&slot_del);
+                    let rt_done = rt_del.clone();
+
+                    coord_del.spawn_scoped(
+                        &rt_del,
+                        async move {
+                            save_custom_keybinds_validated(&dir_bg, &next_bg)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            let reloaded = tokio::task::spawn_blocking(move || {
+                                parse_niri_keybinds(&root_bg).ok()
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some(client) = niri_client {
+                                let _ = client
+                                    .action(NiriAction::LoadConfigFile { path: None })
+                                    .await;
+                            }
+                            Ok::<(Vec<CustomKeybindEntry>, Option<Vec<NiriKeybind>>), String>((
+                                next_bg, reloaded,
+                            ))
+                        },
+                        move |res| {
+                            busy_done.set(false);
+                            save_done.set_sensitive(!rt_done.read_only_mode);
+                            match res {
+                                Ok((saved_entries, reloaded_opt)) => {
+                                    *custom_done.borrow_mut() = saved_entries;
+                                    if let Some(reloaded) = reloaded_opt {
+                                        *all_binds_done.borrow_mut() = reloaded;
+                                    }
+                                    status_done.remove_css_class("error");
+                                    let msg = tr(
+                                        loc,
+                                        "已删除自定义快捷键并更新 Niri 配置。",
+                                        "Deleted custom keybind and updated Niri config.",
+                                    );
+                                    status_done.set_text(msg);
+                                    coord_done.toast(msg);
+                                    if let Some(ref cb) = *slot_done.borrow() {
+                                        cb();
+                                    }
+                                    pills_done();
+                                    refresh_done();
+                                }
+                                Err(err) => {
+                                    status_done.add_css_class("error");
+                                    let err_msg = match loc {
+                                        UiLocale::ZhCn => {
+                                            "删除自定义快捷键失败，已保留原有 local.kdl。"
+                                        }
+                                        UiLocale::EnUs => {
+                                            "Failed to remove custom keybind; local.kdl unchanged."
+                                        }
+                                    };
+                                    status_done.set_text(err_msg);
+                                    coord_done.toast(&match loc {
+                                        UiLocale::ZhCn => err_msg.to_string(),
+                                        UiLocale::EnUs => format!("{err_msg} ({err})"),
+                                    });
+                                    if let Some(ref cb) = *slot_done.borrow() {
+                                        cb();
+                                    }
+                                }
+                            }
+                        },
+                    );
+                });
+
+                row.append(&del_btn);
+                list_w.append(&row);
+            }
+        })
+    };
+    *custom_rows_slot.borrow_mut() = Some(Rc::clone(&rebuild_custom_rows_fn));
+    rebuild_custom_rows_fn();
+
+    for entry in [&custom_chord_entry, &custom_cmd_entry, &custom_title_entry] {
+        let save_act = btn_save_custom.clone();
+        entry.connect_activate(move |_| {
+            if save_act.is_sensitive() {
+                save_act.emit_clicked();
+            }
+        });
+    }
+
+    {
+        let rt_save = runtime.clone();
+        let coord_save = coord.clone();
+        let custom_ref = Rc::clone(&custom_binds_state);
+        let busy_ref = Rc::clone(&custom_save_busy);
+        let ce = custom_chord_entry;
+        let cmde = custom_cmd_entry;
+        let te = custom_title_entry;
+        let lsw = custom_lock_switch;
+        let status_s = custom_status_lbl;
+        let btn_s = btn_save_custom.clone();
+        let all_binds_s = Rc::clone(&all_binds_state);
+        let pills_s = Rc::clone(&rebuild_cat_pills_fn);
+        let refresh_s = Rc::clone(&refresh_keybinds_fn);
+        let rows_s = Rc::clone(&rebuild_custom_rows_fn);
+        let dir_s = niri_dir;
+        let root_s = niri_root_cfg;
+
+        btn_save_custom.connect_clicked(move |_| {
+            if rt_save.read_only_mode || busy_ref.get() {
+                return;
+            }
+            ce.remove_css_class("error");
+            cmde.remove_css_class("error");
+
+            let raw_chord = ce.text().trim().to_string();
+            let chord = match validate_custom_keybind_chord(&raw_chord) {
+                Ok(c) => c,
+                Err(_) => {
+                    ce.add_css_class("error");
+                    status_s.add_css_class("error");
+                    let msg = tr(
+                        loc,
+                        "按键组合格式无效，请使用如 Mod+Shift+T 的按键组合且勿包含空格或引号。",
+                        "Invalid key chord; use '+'-separated key tokens (e.g. Mod+Shift+T) without spaces or quotes.",
+                    );
+                    status_s.set_text(msg);
+                    coord_save.toast(msg);
+                    return;
+                }
+            };
+
+            let raw_cmd = cmde.text().trim().to_string();
+            let command = match split_command_args(&raw_cmd) {
+                Ok(argv) => argv,
+                Err(_) => {
+                    cmde.add_css_class("error");
+                    status_s.add_css_class("error");
+                    let msg = tr(
+                        loc,
+                        "启动命令不能为空，且引号须成对闭合。",
+                        "Command cannot be empty and any quotes must be properly closed.",
+                    );
+                    status_s.set_text(msg);
+                    coord_save.toast(msg);
+                    return;
+                }
+            };
+
+            let title = te.text().trim().to_string();
+            let allow_when_locked = lsw.is_active();
+            let new_entry = CustomKeybindEntry {
+                chord: chord.clone(),
+                command,
+                allow_when_locked,
+                title,
+            };
+
+            let mut next_entries = custom_ref.borrow().clone();
+            if let Some(existing) = next_entries.iter_mut().find(|e| e.chord == chord) {
+                *existing = new_entry;
+            } else {
+                next_entries.push(new_entry);
+            }
+
+            busy_ref.set(true);
+            btn_s.set_sensitive(false);
+            rows_s();
+            status_s.remove_css_class("error");
+            status_s.set_text(tr(
+                loc,
+                "正在执行 Niri 配置语法校验并写入 local.kdl…",
+                "Validating Niri configuration and writing local.kdl…",
+            ));
+
+            let next_bg = next_entries.clone();
+            let dir_bg = dir_s.clone();
+            let root_bg = root_s.clone();
+            let niri_client = rt_save.niri.clone();
+
+            let coord_done = coord_save.clone();
+            let custom_done = Rc::clone(&custom_ref);
+            let busy_done = Rc::clone(&busy_ref);
+            let btn_done = btn_s.clone();
+            let status_done = status_s.clone();
+            let all_binds_done = Rc::clone(&all_binds_s);
+            let pills_done = Rc::clone(&pills_s);
+            let refresh_done = Rc::clone(&refresh_s);
+            let rows_done = Rc::clone(&rows_s);
+            let ce_done = ce.clone();
+            let cmde_done = cmde.clone();
+            let te_done = te.clone();
+            let lsw_done = lsw.clone();
+            let rt_done = rt_save.clone();
+
+            coord_save.spawn_scoped(
+                &rt_save,
+                async move {
+                    save_custom_keybinds_validated(&dir_bg, &next_bg)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let reloaded = tokio::task::spawn_blocking(move || {
+                        parse_niri_keybinds(&root_bg).ok()
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(client) = niri_client {
+                        let _ = client
+                            .action(NiriAction::LoadConfigFile { path: None })
+                            .await;
+                    }
+                    Ok::<(Vec<CustomKeybindEntry>, Option<Vec<NiriKeybind>>), String>((
+                        next_bg, reloaded,
+                    ))
+                },
+                move |res| {
+                    busy_done.set(false);
+                    btn_done.set_sensitive(!rt_done.read_only_mode);
+                    match res {
+                        Ok((saved_entries, reloaded_opt)) => {
+                            *custom_done.borrow_mut() = saved_entries;
+                            if let Some(reloaded) = reloaded_opt {
+                                *all_binds_done.borrow_mut() = reloaded;
+                            }
+                            ce_done.set_text("");
+                            cmde_done.set_text("");
+                            te_done.set_text("");
+                            lsw_done.set_active(false);
+                            status_done.remove_css_class("error");
+                            let msg = tr(
+                                loc,
+                                "自定义快捷键已通过 Niri 配置校验并保存至 local.kdl。",
+                                "Custom keybind validated and saved to local.kdl.",
+                            );
+                            status_done.set_text(msg);
+                            coord_done.toast(msg);
+                            rows_done();
+                            pills_done();
+                            refresh_done();
+                        }
+                        Err(err) => {
+                            status_done.add_css_class("error");
+                            let err_msg = tr(
+                                loc,
+                                "Niri 配置校验失败，已拦截写入并保留原有 local.kdl。",
+                                "Niri config validation failed; local.kdl left unchanged.",
+                            );
+                            status_done.set_text(err_msg);
+                            coord_done.toast(&match loc {
+                                UiLocale::ZhCn => err_msg.to_string(),
+                                UiLocale::EnUs => format!("{err_msg} ({err})"),
+                            });
+                            rows_done();
+                        }
+                    }
+                },
+            );
+        });
+    }
 
     {
         let rf = Rc::clone(&refresh_keybinds_fn);
         kb_search.connect_search_changed(move |_| rf());
     }
 
-    let cat_buttons_rc = Rc::new(cat_buttons);
-    for (cat_opt, btn) in cat_buttons_rc.iter() {
-        let chosen = cat_opt.clone();
-        let sel_ref = Rc::clone(&selected_cat);
-        let all_btns = Rc::clone(&cat_buttons_rc);
-        let rf = Rc::clone(&refresh_keybinds_fn);
-        btn.connect_clicked(move |_| {
-            *sel_ref.borrow_mut() = chosen.clone();
-            for (opt_k, b) in all_btns.iter() {
-                set_pill_active(b, *opt_k == chosen);
-            }
-            rf();
-        });
-    }
-
     // Hook for `Ctrl+K` JumpAction::InspectKeybind
     {
         let search_hook_entry = kb_search;
         let sel_ref = Rc::clone(&selected_cat);
-        let all_btns = Rc::clone(&cat_buttons_rc);
+        let all_btns = Rc::clone(&cat_buttons_state);
         let coord_c = coord.clone();
         *coord.inspect_keybind_hook.borrow_mut() = Some(Box::new(move |chord: &str| {
             *sel_ref.borrow_mut() = None;
-            for (opt_k, b) in all_btns.iter() {
+            for (opt_k, b) in all_btns.borrow().iter() {
                 set_pill_active(b, opt_k.is_none());
             }
             search_hook_entry.set_text(chord);
@@ -1082,5 +1633,60 @@ mod tests {
         assert!(!localize_keybind_category("Windows", UiLocale::ZhCn).is_empty());
         assert!(!localize_keybind_category("Windows", UiLocale::EnUs).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_keybind_ui_copy_passes_strict_single_language_audit() {
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let d_loc = match loc {
+                UiLocale::ZhCn => DesignLocale::ZhCn,
+                UiLocale::EnUs => DesignLocale::EnUs,
+            };
+            for s in [
+                tr(loc, "管理自定义快捷键", "Manage Custom Keybinds"),
+                tr(loc, "按键组合（如：Mod+Shift+T）", "Chord (e.g. Mod+Shift+T)"),
+                tr(loc, "启动命令（如：alacritty）", "Command (e.g. alacritty)"),
+                tr(loc, "快捷键说明（可选）", "Title (optional)"),
+                tr(loc, "锁屏可用", "Allow Locked"),
+                tr(loc, "校验并保存", "Validate & Save"),
+                tr(loc, "删除", "Delete"),
+                tr(
+                    loc,
+                    "写入 local.kdl 前将自动执行 Niri 配置语法校验，不会影响既有快捷键。",
+                    "Validated against Niri config syntax before saving to local.kdl; existing shortcuts stay intact.",
+                ),
+                tr(
+                    loc,
+                    "当前尚未保存自定义快捷键，可在上方输入组合键与命令后点击校验并保存。",
+                    "No custom keybinds saved yet. Enter a chord and command above, then click Validate & Save.",
+                ),
+                tr(
+                    loc,
+                    "按键组合格式无效，请使用如 Mod+Shift+T 的按键组合且勿包含空格或引号。",
+                    "Invalid key chord; use '+'-separated key tokens (e.g. Mod+Shift+T) without spaces or quotes.",
+                ),
+                tr(
+                    loc,
+                    "启动命令不能为空，且引号须成对闭合。",
+                    "Command cannot be empty and any quotes must be properly closed.",
+                ),
+                tr(
+                    loc,
+                    "自定义快捷键已通过 Niri 配置校验并保存至 local.kdl。",
+                    "Custom keybind validated and saved to local.kdl.",
+                ),
+                tr(
+                    loc,
+                    "Niri 配置校验失败，已拦截写入并保留原有 local.kdl。",
+                    "Niri config validation failed; local.kdl left unchanged.",
+                ),
+            ] {
+                assert_eq!(
+                    validate_single_language_copy(d_loc, s),
+                    Ok(()),
+                    "copy violation for {loc:?}: {s:?}"
+                );
+            }
+        }
     }
 }
