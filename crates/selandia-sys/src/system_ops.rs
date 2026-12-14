@@ -5991,13 +5991,35 @@ pub struct SystemHealthAuditReport {
     pub items: Vec<HealthAuditItem>,
 }
 
+/// Parse `/sys/kernel/mm/transparent_hugepage/enabled` (e.g. `always [madvise] never`)
+/// into a canonical active mode token.
+fn parse_transparent_hugepage_mode(raw: &str) -> &'static str {
+    for token in raw.split_whitespace() {
+        if let Some(active) = token.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            return match active {
+                "always" => "always",
+                "madvise" => "madvise",
+                "never" => "never",
+                _ => "unknown",
+            };
+        }
+    }
+    "unavailable"
+}
+
+fn read_transparent_hugepage_mode() -> &'static str {
+    fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+        .map(|s| parse_transparent_hugepage_mode(&s))
+        .unwrap_or("unavailable")
+}
+
 /// Run the complete 7-Layer read-only System Health Audit:
 /// 1. Compositor & KDL
-/// 2. GPU `xe` & VA-API
+/// 2. GPU & VA-API
 /// 3. Audio PipeWire
 /// 4. Portal & D-Bus
 /// 5. Fonts & Fcitx5
-/// 6. Storage & Swap/ZRAM
+/// 6. Storage, Swap/ZRAM & THP
 /// 7. Security & Polkit
 pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditReport {
     let mut items = Vec::with_capacity(14);
@@ -6059,6 +6081,7 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
                     .any(|l| l.contains(" btrfs ") && l.contains("discard=async"))
             })
             .unwrap_or(false);
+        let thp_mode = read_transparent_hugepage_mode();
         (
             gpus,
             has_vaapi_ihd,
@@ -6069,6 +6092,7 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
             zram_active,
             swappiness,
             btrfs_async_discard,
+            thp_mode,
         )
     });
 
@@ -6096,7 +6120,21 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
         zram_active,
         swappiness,
         btrfs_async_discard,
-    ) = sync_res.unwrap_or_else(|_| (Vec::new(), false, false, "unknown".into(), false, false, false, 60, false));
+        thp_mode,
+    ) = sync_res.unwrap_or_else(|_| {
+        (
+            Vec::new(),
+            false,
+            false,
+            "unknown".into(),
+            false,
+            false,
+            false,
+            60,
+            false,
+            "unavailable",
+        )
+    });
 
     // --- Layer 1: Compositor & KDL ---
     items.push(HealthAuditItem {
@@ -6112,7 +6150,10 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
         hint_en: String::new(),
     });
 
-    // --- Layer 2: GPU `xe` & VA-API ---
+    // --- Layer 2: GPU & VA-API (vendor-agnostic across Intel / AMD / NVIDIA) ---
+    let primary_is_intel = gpus
+        .first()
+        .is_some_and(|primary| primary.driver == "xe" || primary.driver == "i915");
     let (gpu_sev, gpu_zh, gpu_en) = if let Some(primary) = gpus.first() {
         let render_ok = primary.render_node.is_some();
         let sev = if render_ok && (primary.driver != "xe" || has_vaapi_ihd) {
@@ -6120,23 +6161,41 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
         } else {
             AuditSeverity::Warn
         };
-        (
-            sev,
-            format!(
-                "{}（驱动 {}），VA-API iHD：{}，PSR 防闪烁：{}",
-                primary.model_name,
-                primary.driver,
-                if has_vaapi_ihd { "已就绪" } else { "未安装" },
-                if has_xe_psr_guard { "已启用" } else { "默认" }
-            ),
-            format!(
-                "{} (driver {}), VA-API iHD: {}, PSR guard: {}",
-                primary.model_name,
-                primary.driver,
-                if has_vaapi_ihd { "ready" } else { "missing" },
-                if has_xe_psr_guard { "active" } else { "default" }
-            ),
-        )
+        if primary_is_intel {
+            (
+                sev,
+                format!(
+                    "{}（驱动 {}），VA-API iHD：{}，PSR 防闪烁：{}",
+                    primary.model_name,
+                    primary.driver,
+                    if has_vaapi_ihd { "已就绪" } else { "未安装" },
+                    if has_xe_psr_guard { "已启用" } else { "默认" }
+                ),
+                format!(
+                    "{} (driver {}), VA-API iHD: {}, PSR guard: {}",
+                    primary.model_name,
+                    primary.driver,
+                    if has_vaapi_ihd { "ready" } else { "missing" },
+                    if has_xe_psr_guard { "active" } else { "default" }
+                ),
+            )
+        } else {
+            (
+                sev,
+                format!(
+                    "{}（驱动 {}），渲染节点：{}",
+                    primary.model_name,
+                    primary.driver,
+                    if render_ok { "已就绪" } else { "缺失" }
+                ),
+                format!(
+                    "{} (driver {}), render node: {}",
+                    primary.model_name,
+                    primary.driver,
+                    if render_ok { "ready" } else { "missing" }
+                ),
+            )
+        }
     } else {
         (
             AuditSeverity::Warn,
@@ -6153,12 +6212,12 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
         severity: gpu_sev,
         detail_zh: gpu_zh,
         detail_en: gpu_en,
-        hint_zh: if has_vaapi_ihd {
+        hint_zh: if !primary_is_intel || has_vaapi_ihd {
             String::new()
         } else {
             "安装 intel-media-driver 以启用硬件视频编解码".to_string()
         },
-        hint_en: if has_vaapi_ihd {
+        hint_en: if !primary_is_intel || has_vaapi_ihd {
             String::new()
         } else {
             "Install intel-media-driver for hardware video acceleration".to_string()
@@ -6247,32 +6306,54 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
         hint_en: String::new(),
     });
 
-    // --- Layer 6: Storage & Swap/ZRAM ---
+    // --- Layer 6: Storage, Swap/ZRAM & THP ---
+    let thp_zh = match thp_mode {
+        "always" => "全局常开",
+        "madvise" => "按需模式",
+        "never" => "已关闭",
+        _ => "未启用",
+    };
+    let layer6_ok = zram_active && thp_mode != "always";
+    let (layer6_hint_zh, layer6_hint_en) = if thp_mode == "always" {
+        (
+            "检测到内核透明大页处于全局常开模式，部分游戏运行时可能出现跨核页表抖动；建议按指引部署按需透明大页配置".to_string(),
+            "Kernel THP is set to always (common on linux-zen), which can cause Wine/Unity TLB shootdown stalls; deploy systemd/tmpfiles/99-selandia-thp-madvise.conf".to_string(),
+        )
+    } else if !zram_active {
+        (
+            "未检测到已激活的 ZRAM 压缩交换设备".to_string(),
+            "No active ZRAM compressed swap device detected".to_string(),
+        )
+    } else {
+        (String::new(), String::new())
+    };
     items.push(HealthAuditItem {
         layer_index: 6,
         layer_zh: "存储与压缩交换内存".to_string(),
         layer_en: "Storage and ZRAM Swap".to_string(),
-        title_zh: "ZRAM 交换盘与文件系统状态".to_string(),
-        title_en: "ZRAM Swap and Filesystem Health".to_string(),
-        severity: if zram_active {
+        title_zh: "ZRAM 交换盘、文件系统与透明大页".to_string(),
+        title_en: "ZRAM Swap, Filesystem and THP Health".to_string(),
+        severity: if layer6_ok {
             AuditSeverity::Ok
         } else {
             AuditSeverity::Warn
         },
         detail_zh: format!(
-            "ZRAM：{}，vm.swappiness={}，Btrfs 异步 TRIM：{}",
+            "ZRAM：{}，vm.swappiness={}，Btrfs 异步 TRIM：{}，透明大页：{}",
             if zram_active { "已激活" } else { "未激活" },
             swappiness,
-            if btrfs_async_discard { "已启用" } else { "未检测" }
+            if btrfs_async_discard { "已启用" } else { "未检测" },
+            thp_zh
         ),
         detail_en: format!(
-            "ZRAM: {}, vm.swappiness={}, Btrfs async discard: {}",
+            "ZRAM: {}, vm.swappiness={}, Btrfs async discard: {}, THP: {}",
             if zram_active { "active" } else { "inactive" },
             swappiness,
-            if btrfs_async_discard { "enabled" } else { "not detected" }
+            if btrfs_async_discard { "enabled" } else { "not detected" },
+            thp_mode
         ),
-        hint_zh: String::new(),
-        hint_en: String::new(),
+        hint_zh: layer6_hint_zh,
+        hint_en: layer6_hint_en,
     });
 
     // --- Layer 7: Security & Polkit ---
@@ -6851,6 +6932,24 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn transparent_hugepage_mode_parser_handles_all_kernel_states() {
+        assert_eq!(
+            parse_transparent_hugepage_mode("[always] madvise never\n"),
+            "always"
+        );
+        assert_eq!(
+            parse_transparent_hugepage_mode("always [madvise] never\n"),
+            "madvise"
+        );
+        assert_eq!(
+            parse_transparent_hugepage_mode("always madvise [never]\n"),
+            "never"
+        );
+        assert_eq!(parse_transparent_hugepage_mode(""), "unavailable");
+        assert_eq!(parse_transparent_hugepage_mode("unexpected"), "unavailable");
     }
 
     #[test]

@@ -994,7 +994,8 @@ impl PerfOrchestrator {
         };
         let _ = self.audio.set_pipewire_force_quantum(force_quantum).await;
 
-        // 3. Niri VRR on VRR-capable outputs (save & restore prior per-output VRR instead of forcing on)
+        // 3. Niri VRR on VRR-capable outputs (use on-demand mode so per-window
+        // `variable-refresh-rate false` rules are respected instead of forcing global VRR)
         let mut vrr_touched_outputs = Vec::new();
         if let Some(ref niri) = self.niri
             && let Ok(outputs) = niri.outputs().await
@@ -1007,7 +1008,7 @@ impl PerfOrchestrator {
                     self.pre_gaming_vrr
                         .entry(name.clone())
                         .or_insert(out.vrr_enabled);
-                    if niri.set_output_vrr(&name, true, false).await.is_ok() {
+                    if niri.set_output_vrr(&name, true, true).await.is_ok() {
                         vrr_touched_outputs.push(name);
                     }
                 }
@@ -1016,7 +1017,7 @@ impl PerfOrchestrator {
                 for (name, prev_en) in saved {
                     if outputs.get(&name).is_some_and(|o| o.vrr_supported)
                         && niri
-                            .set_output_vrr(&name, prev_en, false)
+                            .set_output_vrr(&name, prev_en, prev_en)
                             .await
                             .is_ok()
                     {

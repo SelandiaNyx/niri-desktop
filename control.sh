@@ -292,12 +292,14 @@ print_system_cutover() {
         "/etc/greetd/config.toml|${root}/systemd/greetd/config.toml|0644|greetd-cfg"
         "/etc/greetd/niri-greeter.kdl|${root}/systemd/greetd/niri-greeter.kdl|0644|greetd-kdl"
         "/etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf|${root}/systemd/system/snapper-cleanup-retry.conf|0644|snapper-dropin"
+        "/etc/tmpfiles.d/99-selandia-thp-madvise.conf|${root}/systemd/tmpfiles/99-selandia-thp-madvise.conf|0644|thp-tmpfiles"
     )
 
     local manual_cmds=()
     local needs_udev_reload=false
     local needs_systemd_reload=false
     local needs_greetd_enable=false
+    local needs_tmpfiles_apply=false
     local entry dest src mode tag rest quoted_src quoted_dest
     for entry in "${entries[@]}"; do
         dest="${entry%%|*}"
@@ -317,6 +319,7 @@ print_system_cutover() {
                 udev-rgb) needs_udev_reload=true ;;
                 snapper-dropin) needs_systemd_reload=true ;;
                 greetd-cfg|greetd-kdl) needs_greetd_enable=true ;;
+                thp-tmpfiles) needs_tmpfiles_apply=true ;;
             esac
         elif [[ -r "${dest}" ]]; then
             if [[ -r "${src}" ]]; then
@@ -329,6 +332,7 @@ print_system_cutover() {
                         udev-rgb) needs_udev_reload=true ;;
                         snapper-dropin) needs_systemd_reload=true ;;
                         greetd-cfg|greetd-kdl) needs_greetd_enable=true ;;
+                        thp-tmpfiles) needs_tmpfiles_apply=true ;;
                     esac
                 fi
             else
@@ -350,6 +354,9 @@ print_system_cutover() {
         fi
         if "${needs_systemd_reload}"; then
             printf '    sudo systemctl daemon-reload\n'
+        fi
+        if "${needs_tmpfiles_apply}"; then
+            printf '    sudo systemd-tmpfiles --create /etc/tmpfiles.d/99-selandia-thp-madvise.conf\n'
         fi
         if "${needs_greetd_enable}"; then
             printf '    # Optional (switch display manager to greetd + selandia-greeter): sudo systemctl enable greetd.service\n'
@@ -408,6 +415,14 @@ reload_user_systemd() {
 }
 
 deploy_configs() {
+    if [[ -x "${root}/tools/niri-render-guard.sh" ]]; then
+        if "${dry_run}"; then
+            run_with_timeout 10 "${root}/tools/niri-render-guard.sh" --dry-run --config "${root}/niri/conf/local.kdl"
+        else
+            run_with_timeout 10 "${root}/tools/niri-render-guard.sh" --config "${root}/niri/conf/local.kdl"
+        fi
+    fi
+
     if command -v niri >/dev/null 2>&1; then
         run_with_timeout 10 niri validate -c "${root}/niri/config.kdl"
         run_with_timeout 10 niri validate -c "${root}/niri/preview.kdl"

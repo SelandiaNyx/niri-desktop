@@ -1,7 +1,34 @@
-// Selandia Niri · Dedicated Gaming & Launcher Window Rules
-// Steam / 原生全屏游戏自动开启全屏与 VRR（具体是否启用由实时性能模式联动控制）。
+// Selandia Niri · Universal GPU-Agnostic Gaming & Launcher Window Rules
+// 面向所有 x86_64 Arch 系系统与显卡（AMD / NVIDIA / Intel）：
+// - 通用全屏游戏默认启用按需 VRR（由 PerfOrchestrator on-demand=true 联动）；
+// - 特定显卡驱动的 VRR 规避（如 Intel xe DRM EBUSY）由 tools/niri-render-guard.sh
+//   在探测到对应驱动时动态注入 conf/local.kdl，避免误伤其他显卡。
+
+// Steam 游戏默认全屏、无圆角裁剪并开启按需 VRR。
 window-rule {
     match app-id=r#"^steam_app_"#
+    open-fullscreen true
+    geometry-corner-radius 0
+    clip-to-geometry false
+    variable-refresh-rate true
+}
+
+// Gamescope、CS2、Skyrim SE 与 Steam Big Picture 通用全屏游戏规则（支持按需 VRR）。
+window-rule {
+    match app-id=r#"^(cs2|gamescope)$"#
+    match app-id=r#"^skyrimse\.exe$"# title=r#"^Skyrim Special Edition$"#
+    match app-id=r#"^steam$"# title=r#"^(Steam Big Picture Mode|Steam 大屏幕模式)$"#
+    open-fullscreen true
+    geometry-corner-radius 0
+    clip-to-geometry false
+    variable-refresh-rate true
+}
+
+// 《蓝色星原：旅谣》与《异环》游戏本体通用原生全屏规则（非 xe 显卡正常支持按需 VRR）。
+window-rule {
+    match app-id=r#"^(steam_app_0|steam_app_default)$"# title="^AzurPromilia$"
+    match app-id=r#"^azurpromilia\.exe$"#
+    match app-id=r#"^NTEGame\.exe$"#
     open-fullscreen true
     geometry-corner-radius 0
     clip-to-geometry false
@@ -21,15 +48,6 @@ window-rule {
     variable-refresh-rate false
 }
 
-// 《蓝色星原：旅谣》游戏本体保留原生 Wayland 全屏，关闭 VRR 以规避 Intel Arc B580 (xe) DRM Page flip busy (EBUSY)。
-window-rule {
-    match app-id=r#"^(steam_app_0|steam_app_default)$"# title="^AzurPromilia$"
-    open-fullscreen true
-    geometry-corner-radius 0
-    clip-to-geometry false
-    variable-refresh-rate false
-}
-
 // 《异环》/《鸣潮》无边框透明启动器规则（仅匹配启动器，避免误伤游戏本体）。
 window-rule {
     match app-id=r#"^(launcher_main\.exe|NTELauncher\.exe)$"#
@@ -44,15 +62,6 @@ window-rule {
     variable-refresh-rate false
 }
 
-// 《异环》游戏本体保留原生全屏，关闭 VRR 以规避 Intel Arc B580 (xe) DRM Page flip busy (EBUSY)。
-window-rule {
-    match app-id=r#"^NTEGame\.exe$"#
-    open-fullscreen true
-    geometry-corner-radius 0
-    clip-to-geometry false
-    variable-refresh-rate false
-}
-
 // Wallpaper Engine (Steam AppID 431960) 为工具/编辑器应用，避免被通用 steam_app_ 规则强行全屏与开 VRR。
 window-rule {
     match app-id=r#"^steam_app_431960$"#
@@ -62,34 +71,7 @@ window-rule {
     variable-refresh-rate false
 }
 
-// Counter-Strike 2 与 Gamescope 保留全屏，关闭 VRR 以规避 Intel Arc B580 (xe) DRM Page flip busy (EBUSY) 周期性卡顿。
-window-rule {
-    match app-id=r#"^(cs2|gamescope)$"#
-    open-fullscreen true
-    geometry-corner-radius 0
-    clip-to-geometry false
-    variable-refresh-rate false
-}
-
-// Skyrim Special Edition 仅匹配主游戏窗口全屏并关闭 VRR（规避 Arc B580 xe EBUSY，同时避免报错弹窗被强行全屏遮挡）。
-window-rule {
-    match app-id=r#"^skyrimse\.exe$"# title=r#"^Skyrim Special Edition$"#
-    open-fullscreen true
-    geometry-corner-radius 0
-    clip-to-geometry false
-    variable-refresh-rate false
-}
-
-// Steam Big Picture 模式自动全屏并关闭圆角裁剪与 VRR（避免 Arc B580 xe EBUSY）
-window-rule {
-    match app-id=r#"^steam$"# title=r#"^(Steam Big Picture Mode|Steam 大屏幕模式)$"#
-    open-fullscreen true
-    geometry-corner-radius 0
-    clip-to-geometry false
-    variable-refresh-rate false
-}
-
-// Waydroid Android 容器窗口保留直角无裁剪，防止底部导航栏或画面边缘被截断
+// Waydroid Android 容器窗口保留直角无裁剪，防止底部导航栏或画面边缘被截断。
 window-rule {
     match app-id=r#"^(Waydroid|waydroid\..*)$"#
     geometry-corner-radius 0

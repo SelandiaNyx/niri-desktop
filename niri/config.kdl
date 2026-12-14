@@ -13,7 +13,7 @@ include optional=true "monitor.kdl"
 // 3. Spatial appearance (layout + spring animations + native layer-shell rules)
 include "conf/appearance.kdl"
 
-// 4. Workspaces, native Studio/app window rules, and Arc B580 game VRR rules
+// 4. Workspaces, native Studio/app window rules, and universal game window rules
 include "conf/workspaces.kdl"
 include "conf/windows.kdl"
 include "conf/window-rules-games.kdl"

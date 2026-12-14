@@ -7,4 +7,14 @@
 debug {
     render-drm-device "/dev/dri/by-path/pci-0000:03:00.0-render"
 }
+// 仅在检测到主显示显卡使用 Intel xe 驱动时注入：规避 DRM Page flip busy (EBUSY) 卡顿。
+window-rule {
+    match app-id=r#"^(steam_app_0|steam_app_default)$"# title="^AzurPromilia$"
+    match app-id=r#"^azurpromilia\.exe$"#
+    match app-id=r#"^NTEGame\.exe$"#
+    match app-id=r#"^(cs2|gamescope)$"#
+    match app-id=r#"^skyrimse\.exe$"# title=r#"^Skyrim Special Edition$"#
+    match app-id=r#"^steam$"# title=r#"^(Steam Big Picture Mode|Steam 大屏幕模式)$"#
+    variable-refresh-rate false
+}
 // END SELANDIA-RENDER-GUARD

@@ -108,6 +108,7 @@ dbus-run-session -- bash -c '
 - `/etc/udev/rules.d/65-selandia-rgb.rules` $\leftarrow$ `systemd/udev/65-selandia-rgb.rules`
 - `/etc/greetd/config.toml` & `/etc/greetd/niri-greeter.kdl` $\leftarrow$ `systemd/greetd/{config.toml,niri-greeter.kdl}`
 - `/etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf` $\leftarrow$ `systemd/system/snapper-cleanup-retry.conf`
+- `/etc/tmpfiles.d/99-selandia-thp-madvise.conf` $\leftarrow$ `systemd/tmpfiles/99-selandia-thp-madvise.conf`（在 `linux-zen` 等默认开启 `THP=always` 的内核上切回 `madvise`，避免 Wine/Proton/Unity 游戏发生跨核 TLB shootdown 抖动）
 
 4 个 Phase 4 原生组件均支持零副作用无头 `--self-test` 独立回归：
 ```bash

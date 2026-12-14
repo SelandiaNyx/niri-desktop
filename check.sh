@@ -90,6 +90,7 @@ run_config_checks() {
         "systemd/greetd/config.toml"
         "systemd/greetd/niri-greeter.kdl"
         "systemd/system/snapper-cleanup-retry.conf"
+        "systemd/tmpfiles/99-selandia-thp-madvise.conf"
         "portals/niri-portals.conf"
         "portals/xdg-desktop-portal-wlr.conf"
         "packages.txt"

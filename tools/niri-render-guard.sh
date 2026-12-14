@@ -76,12 +76,14 @@ guard_main() {
     local by_paths=()
     local discrete_flags=()
     local connected_flags=()
+    local driver_names=()
 
     scan_drm_nodes() {
         by_paths=()
         discrete_flags=()
         connected_flags=()
-        local entry base slot sys_dev pci_class vendor is_igpu vram_raw connected status_file
+        driver_names=()
+        local entry base slot sys_dev pci_class vendor is_igpu vram_raw connected status_file drv_link drv_name
         [[ -d /dev/dri/by-path ]] || return 0
         for entry in /dev/dri/by-path/pci-*-render; do
             [[ -c "${entry}" ]] || continue
@@ -97,6 +99,12 @@ guard_main() {
                 continue
             fi
             vendor="$(read_first_line "${sys_dev}/vendor")"
+
+            drv_name=""
+            if [[ -L "${sys_dev}/driver" ]]; then
+                drv_link="$(readlink -f -- "${sys_dev}/driver" 2>/dev/null || true)"
+                drv_name="${drv_link##*/}"
+            fi
 
             connected=0
             for status_file in "${sys_dev}"/drm/card*/card*-*/status; do
@@ -122,6 +130,7 @@ guard_main() {
             by_paths+=("${entry}")
             discrete_flags+=("$((1 - is_igpu))")
             connected_flags+=("${connected}")
+            driver_names+=("${drv_name}")
         done
     }
 
@@ -142,8 +151,28 @@ guard_main() {
     fi
 
     local selected=""
+    local display_driver=""
     local preferred="${SELANDIA_PREFERRED_RENDER_BY_PATH:-}"
     local i
+
+    # Identify active primary display GPU driver (works on both single-GPU and multi-GPU machines).
+    for i in "${!by_paths[@]}"; do
+        if (( discrete_flags[i] == 1 && connected_flags[i] == 1 )); then
+            display_driver="${driver_names[$i]}"
+            break
+        fi
+    done
+    if [[ -z "${display_driver}" ]]; then
+        for i in "${!by_paths[@]}"; do
+            if (( connected_flags[i] == 1 )); then
+                display_driver="${driver_names[$i]}"
+                break
+            fi
+        done
+    fi
+    if [[ -z "${display_driver}" ]] && (( ${#driver_names[@]} > 0 )); then
+        display_driver="${driver_names[0]}"
+    fi
 
     if (( ${#by_paths[@]} > 1 )); then
         # 1. Discrete + connected (preferring SELANDIA_PREFERRED_RENDER_BY_PATH if matched)
@@ -151,6 +180,7 @@ guard_main() {
             for i in "${!by_paths[@]}"; do
                 if (( discrete_flags[i] == 1 && connected_flags[i] == 1 )) && [[ "${by_paths[$i]}" == "${preferred}" ]]; then
                     selected="${by_paths[$i]}"
+                    display_driver="${driver_names[$i]}"
                     break
                 fi
             done
@@ -159,6 +189,7 @@ guard_main() {
             for i in "${!by_paths[@]}"; do
                 if (( discrete_flags[i] == 1 && connected_flags[i] == 1 )); then
                     selected="${by_paths[$i]}"
+                    display_driver="${driver_names[$i]}"
                     break
                 fi
             done
@@ -168,6 +199,7 @@ guard_main() {
             for i in "${!by_paths[@]}"; do
                 if [[ "${by_paths[$i]}" == "${preferred}" ]]; then
                     selected="${by_paths[$i]}"
+                    display_driver="${driver_names[$i]}"
                     break
                 fi
             done
@@ -177,6 +209,7 @@ guard_main() {
             for i in "${!by_paths[@]}"; do
                 if (( connected_flags[i] == 1 )); then
                     selected="${by_paths[$i]}"
+                    display_driver="${driver_names[$i]}"
                     break
                 fi
             done
@@ -186,10 +219,28 @@ guard_main() {
             for i in "${!by_paths[@]}"; do
                 if (( discrete_flags[i] == 1 )); then
                     selected="${by_paths[$i]}"
+                    display_driver="${driver_names[$i]}"
                     break
                 fi
             done
         fi
+    fi
+
+    # Optional driver-scoped Intel `xe` VRR workaround (DRM Page flip busy / EBUSY).
+    # Automatically omitted on AMD (`amdgpu`), NVIDIA (`nvidia`/`nouveau`), Intel `i915`, etc.
+    # Can be explicitly opted out once upstream fixes xe VRR via SELANDIA_DISABLE_XE_VRR_QUIRK=1.
+    local xe_quirk_block=""
+    if [[ "${display_driver}" == "xe" && "${SELANDIA_DISABLE_XE_VRR_QUIRK:-0}" != "1" ]]; then
+        xe_quirk_block=$'\n'"// 仅在检测到主显示显卡使用 Intel xe 驱动时注入：规避 DRM Page flip busy (EBUSY) 卡顿。
+window-rule {
+    match app-id=r#\"^(steam_app_0|steam_app_default)\$\"# title=\"^AzurPromilia\$\"
+    match app-id=r#\"^azurpromilia\\.exe\$\"#
+    match app-id=r#\"^NTEGame\\.exe\$\"#
+    match app-id=r#\"^(cs2|gamescope)\$\"#
+    match app-id=r#\"^skyrimse\\.exe\$\"# title=r#\"^Skyrim Special Edition\$\"#
+    match app-id=r#\"^steam\$\"# title=r#\"^(Steam Big Picture Mode|Steam 大屏幕模式)\$\"#
+    variable-refresh-rate false
+}"
     fi
 
     local new_block
@@ -199,16 +250,16 @@ guard_main() {
 // 更换显卡、PCIe 插槽或退回单显卡时会自动重选或解除锁定，避免 Niri 黑屏。
 debug {
     render-drm-device \"${selected}\"
-}
+}${xe_quirk_block}
 ${END_MARKER}"
     else
         new_block="${BEGIN_MARKER}
-// 单显卡或未检测到多卡环境：由 Niri 原生自动选择渲染节点。
+// 单显卡或未检测到多卡环境：由 Niri 原生自动选择渲染节点。${xe_quirk_block}
 ${END_MARKER}"
     fi
 
     if "${dry_run}"; then
-        printf '[dry-run] Discovered %d GPU render node(s); selected=%s\n' "${#by_paths[@]}" "${selected:-<auto>}"
+        printf '[dry-run] Discovered %d GPU render node(s); selected=%s; display_driver=%s\n' "${#by_paths[@]}" "${selected:-<auto>}" "${display_driver:-<unknown>}"
     fi
 
     local updated=""
