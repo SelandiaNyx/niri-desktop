@@ -166,9 +166,9 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
             card_id: "display-canvas",
             zh: "多显示器画布、高刷缩放与防黑屏保护",
             en: "Multi-Monitor Spatial Canvas, Scale & VRR",
-            sub_zh: "调整 DP-6 4K 160Hz 分辨率、1.25x 缩放、VRR 可变刷新率与 10s 安全回退",
-            sub_en: "Configure monitor layout, refresh rate, fractional scale, VRR, and 10s safety revert",
-            kw: "display monitor resolution 160hz 4k scale 1.25 vrr revert 显示器 分辨率 刷新率 缩放 可变刷新率",
+            sub_zh: "调整多屏分辨率、刷新率、缩放比例、VRR 可变刷新率与 10s 安全回退",
+            sub_en: "Configure multi-monitor resolution, refresh rate, fractional scale, VRR, and 10s safety revert",
+            kw: "display monitor resolution refresh rate scale vrr revert 显示器 分辨率 刷新率 缩放 可变刷新率",
         },
         StaticCardSpec {
             tab: StudioTab::DisplayInput,
@@ -302,11 +302,11 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::PerformanceGaming,
             card_id: "perf-cockpit",
-            zh: "处理器与 Intel Arc B580 实时监控图表",
-            en: "Processor & Intel Arc B580 Live Telemetry Curves",
-            sub_zh: "实时查看 CPU 负载、温度频率及 Intel Arc B580 显存占用、功耗与风扇转速",
-            sub_en: "Monitor live CPU load, clocks, and Intel Arc B580 VRAM usage, board power, and thermals",
-            kw: "cpu gpu intel core ultra arc b580 xe vram watts temp fan 处理器 显卡 锐炫 显存 温度 功耗 风扇",
+            zh: "处理器与显卡实时监控图表",
+            en: "Processor & GPU Live Telemetry Curves",
+            sub_zh: "实时查看 CPU 负载、温度频率及显卡显存占用、功耗与风扇转速",
+            sub_en: "Monitor live CPU load, clocks, and GPU VRAM usage, board power, and thermals",
+            kw: "cpu gpu processor graphics vram watts temp fan 处理器 显卡 显存 温度 功耗 风扇",
         },
         StaticCardSpec {
             tab: StudioTab::PerformanceGaming,
@@ -365,6 +365,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::StorageServices,
+            card_id: "services-systemd",
+            zh: "系统服务管理与启动分析",
+            en: "System Service Manager & Boot Analysis",
+            sub_zh: "统一启停管理用户与系统级 systemd 服务，并分析开机各阶段启动耗时",
+            sub_en: "Manage user and system systemd units alongside systemd-analyze boot timing breakdown",
+            kw: "systemd-analyze boot blame startup analyze service unit enable disable 系统服务 服务管理 启动分析 开机耗时",
+        },
+        StaticCardSpec {
+            tab: StudioTab::StorageServices,
             card_id: "services-journal",
             zh: "journalctl 实时系统日志检视器",
             en: "Live journalctl Structured Log Viewer",
@@ -390,6 +399,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
             sub_zh: "搜索全部带图标的桌面应用、显式安装、AUR 与孤立包，一键启动应用或在终端卸载",
             sub_en: "Search all installed desktop apps and Arch packages with icons, launch apps, or uninstall in terminal",
             kw: "apps software applications packages icon icons launch uninstall explicit foreign aur orphans 软件 应用 图标 软件包 卸载 启动 显式 列表",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PackagesSecurity,
+            card_id: "pkg-browser",
+            zh: "开机自启管理与软件统一控制",
+            en: "Startup Autostart Manager & Unified Software Control",
+            sub_zh: "管理桌面会话开机自启项、应用启动策略与已安装软件统一控制",
+            sub_en: "Manage desktop session autostart entries, launch policies, and unified software control",
+            kw: "autostart startup login xdg desktop software control 开机自启 自启管理 登录启动 软件控制",
         },
         StaticCardSpec {
             tab: StudioTab::PackagesSecurity,
@@ -437,6 +455,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
             sub_zh: "编辑 Niri 模块与桌面配置、只读查看 /etc 文件、预览差异并通过语法校验保存",
             sub_en: "Edit Niri and desktop configs, inspect /etc files, preview unified diffs, validate, and undo",
             kw: "kdl config editor diff preview validate undo backup 配置 编辑器 差异 校验 撤销",
+        },
+        StaticCardSpec {
+            tab: StudioTab::ConfigsAudit,
+            card_id: "configs-editor",
+            zh: "透明大页、内核调优与系统配置文件",
+            en: "Transparent Hugepages, Kernel Tuning & System Configs",
+            sub_zh: "图形化调节内核参数、透明大页按需模式与系统底层配置文件",
+            sub_en: "Configure sysctl kernel parameters, THP madvise mode, and system configuration files",
+            kw: "thp transparent hugepage madvise sysctl kernel tuning tmpfiles udev 透明大页 内核调优 内核参数 系统配置",
         },
         StaticCardSpec {
             tab: StudioTab::ConfigsAudit,
@@ -665,6 +692,9 @@ mod tests {
             ("实时排版", "appearance-presets"),
             ("bluetooth forget", "net-bluetooth"),
             ("notification search ctrl+f", "notif-rules"),
+            ("透明大页 内核调优", "configs-editor"),
+            ("开机自启", "pkg-browser"),
+            ("系统服务管理 启动分析", "services-systemd"),
         ] {
             let hits = search_jump_catalog(&catalog, query, 5);
             assert!(

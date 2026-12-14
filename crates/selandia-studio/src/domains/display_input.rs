@@ -1,5 +1,5 @@
 //! Domain 3 — Display & Input Devices (`StudioTab::DisplayInput`):
-//! - Interactive Cairo Multi-Monitor Spatial Canvas (`DP-6` `4K@160Hz`, scale, VRR, 10s safety revert)
+//! - Interactive Cairo Multi-Monitor Spatial Canvas (resolution, refresh rate, scale, VRR, 10s safety revert)
 //! - Hardware Brightness (`BrightnessController` `DDC/CI` / `sysfs`) & Kelvin Night Light (`2500K..6500K`)
 //! - Niri Scrolling Layout & Animations (`DesktopSettingsKdl` validated via `niri validate -c`)
 //! - Keyboard Repeat, XKB Layout, Mouse, Touchpad (`InputSettingsKdl`) & `Fcitx5` preferences launcher
@@ -92,9 +92,9 @@ impl EditableMonitor {
         } else if let Some(ref l) = self.raw.logical {
             (l.width, l.height)
         } else if is_quarter_turn_transform(&self.transform) {
-            (1728, 3072)
+            (1080, 1920)
         } else {
-            (3072, 1728)
+            (1920, 1080)
         }
     }
 
@@ -122,43 +122,31 @@ fn is_quarter_turn_transform(transform: &str) -> bool {
     )
 }
 
-fn fallback_dp6_output() -> NiriOutput {
+fn fallback_preview_output() -> NiriOutput {
     NiriOutput {
-        name: "DP-6".into(),
+        name: "Display-1".into(),
         make: String::new(),
         model: String::new(),
         serial: None,
-        physical_size: Some([600, 340]),
+        physical_size: Some([530, 300]),
         modes: vec![
             NiriOutputMode {
-                width: 3840,
-                height: 2160,
-                refresh_rate: 160_000,
+                width: 1920,
+                height: 1080,
+                refresh_rate: 60_000,
                 is_preferred: true,
-            },
-            NiriOutputMode {
-                width: 3840,
-                height: 2160,
-                refresh_rate: 120_000,
-                is_preferred: false,
-            },
-            NiriOutputMode {
-                width: 2560,
-                height: 1440,
-                refresh_rate: 160_000,
-                is_preferred: false,
             },
         ],
         current_mode: Some(0),
         is_custom_mode: false,
-        vrr_supported: true,
-        vrr_enabled: true,
+        vrr_supported: false,
+        vrr_enabled: false,
         logical: Some(NiriLogicalOutput {
             x: 0,
             y: 0,
-            width: 3072,
-            height: 1728,
-            scale: 1.25,
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
             transform: "normal".into(),
         }),
     }
@@ -173,7 +161,7 @@ pub fn build_display_input_domain(
     let loc = runtime.theme_state.borrow().locale;
 
     let raw_outputs = if initial.niri_outputs.is_empty() {
-        vec![fallback_dp6_output()]
+        vec![fallback_preview_output()]
     } else {
         initial.niri_outputs.clone()
     };
@@ -189,7 +177,7 @@ pub fn build_display_input_domain(
         let guard = monitors.borrow();
         let m = &guard[0];
         let (lw, lh) = m.logical_size();
-        let hz = m.active_mode().map_or(160.0, NiriOutputMode::refresh_hz);
+        let hz = m.active_mode().map_or(60.0, NiriOutputMode::refresh_hz);
         format!("{} · {:.0}Hz · {:.2}x ({lw}x{lh})", m.raw.name, hz, m.scale)
     };
 
@@ -3991,9 +3979,42 @@ fn draw_monitors_canvas(
 mod tests {
     use super::*;
 
+    fn test_hidpi_output() -> NiriOutput {
+        NiriOutput {
+            name: "DP-1".into(),
+            make: String::new(),
+            model: String::new(),
+            serial: None,
+            physical_size: Some([600, 340]),
+            modes: vec![NiriOutputMode {
+                width: 3840,
+                height: 2160,
+                refresh_rate: 160_000,
+                is_preferred: true,
+            }],
+            current_mode: Some(0),
+            is_custom_mode: false,
+            vrr_supported: true,
+            vrr_enabled: true,
+            logical: Some(NiriLogicalOutput {
+                x: 0,
+                y: 0,
+                width: 3072,
+                height: 1728,
+                scale: 1.25,
+                transform: "normal".into(),
+            }),
+        }
+    }
+
     #[test]
     fn editable_monitor_respects_vrr_enabled_and_swaps_rotated_logical_dimensions() {
-        let mut out = fallback_dp6_output();
+        let fallback = fallback_preview_output();
+        assert_eq!(fallback.name, "Display-1");
+        assert_eq!(fallback.modes[0].width, 1920);
+        assert_eq!(fallback.modes[0].height, 1080);
+
+        let mut out = test_hidpi_output();
         out.vrr_supported = true;
         out.vrr_enabled = false;
         let mut mon = EditableMonitor::from_niri(out);
@@ -4060,7 +4081,7 @@ input {
         assert_eq!(snap_drag_coordinate(3072, 10.0, 0.0), 3072);
         assert_eq!(snap_drag_coordinate(100, f64::NAN, 0.05), 100);
 
-        let a = EditableMonitor::from_niri(fallback_dp6_output());
+        let a = EditableMonitor::from_niri(test_hidpi_output());
         let mut b = a.clone();
         assert!(!monitors_differ(std::slice::from_ref(&a), std::slice::from_ref(&b)));
 

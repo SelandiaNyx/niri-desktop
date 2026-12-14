@@ -436,8 +436,8 @@ impl AudioController {
         }
 
         async fn terminate_and_reap(child: &mut tokio::process::Child) {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+            let _ = child.kill().await;
+            let _ = child.wait().await;
         }
 
         let handle = tokio::spawn(async move {
@@ -545,7 +545,15 @@ impl AudioController {
                                 }
                             }
 
-                            if let Ok(snap) = controller.refresh_snapshot().await {
+                            let snap_res = tokio::select! {
+                                biased;
+                                _ = stop_requested(&tx, &mut epoch_rx, my_epoch) => {
+                                    terminate_and_reap(&mut child).await;
+                                    return;
+                                }
+                                res = controller.refresh_snapshot() => res,
+                            };
+                            if let Ok(snap) = snap_res {
                                 let _ = tx.send(snap);
                             }
                         }
@@ -1009,6 +1017,80 @@ mod tests {
         assert!(
             !std::path::Path::new(&format!("/proc/{second_pid}")).exists(),
             "second pactl subscribe pid {second_pid} lingered after rx drop"
+        );
+
+        let _ = std::fs::remove_dir_all(&unique_dir);
+    }
+
+    #[tokio::test]
+    async fn subscribe_reaps_children_across_eof_reconnect_loops_and_abort() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let unique_dir = std::env::temp_dir().join(format!(
+            "selandia-pactl-eof-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&unique_dir);
+        std::fs::create_dir_all(&unique_dir).unwrap();
+
+        let pid_log = unique_dir.join("pids.log");
+        let mock_pactl = unique_dir.join("mock-pactl-eof");
+        // Simulate PipeWire restart: emit one irrelevant line and exit immediately (EOF) on spawn #1,
+        // then block on spawn #2 until killed/aborted.
+        let count_file = unique_dir.join("count");
+        std::fs::write(&count_file, "0").unwrap();
+        std::fs::write(
+            &mock_pactl,
+            format!(
+                "#!/bin/sh\necho \"$$\" >> \"{}\"\nc=$(cat \"{}\" 2>/dev/null || echo 0)\nn=$((c + 1))\necho \"$n\" > \"{}\"\nif [ \"$n\" -eq 1 ]; then\n  echo \"Event 'new' on client #1\"\n  exit 0\nfi\nexec sleep 30\n",
+                pid_log.display(),
+                count_file.display(),
+                count_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_pactl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ctrl = AudioController::new(false);
+        let prog = mock_pactl.to_string_lossy().into_owned();
+        let (_rx, handle) = ctrl.subscribe_with_program(&prog);
+
+        let read_pids = || -> Vec<u32> {
+            std::fs::read_to_string(&pid_log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.trim().parse::<u32>().ok())
+                .collect()
+        };
+        for _ in 0..400 {
+            if read_pids().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let pids = read_pids();
+        assert_eq!(pids.len(), 2, "expected initial EOF + reconnect spawn");
+
+        // First child must already be completely reaped (zero zombie) before/during reconnect!
+        let pid1 = pids[0];
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid1}")).exists(),
+            "EOF pactl subscribe pid {pid1} lingered as zombie or orphan"
+        );
+
+        // Aborting the task handle must kill + reap the second child via kill_on_drop + reaper.
+        handle.abort();
+        let _ = handle.await;
+        let pid2 = pids[1];
+        for _ in 0..100 {
+            if !std::path::Path::new(&format!("/proc/{pid2}")).exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid2}")).exists(),
+            "aborted pactl subscribe pid {pid2} lingered"
         );
 
         let _ = std::fs::remove_dir_all(&unique_dir);

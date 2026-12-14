@@ -3159,8 +3159,15 @@ impl WallpaperBackendController {
                 args.push(format!("{k}={prop_val}"));
             }
         }
-        args.push("--screen-root".to_string());
-        args.push(output_name.unwrap_or("DP-6").to_string());
+        if let Some(screen) = output_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(detect_first_connected_drm_output)
+        {
+            args.push("--screen-root".to_string());
+            args.push(screen);
+        }
         args.push("--bg".to_string());
         args.push(project_dir.to_string_lossy().into_owned());
         args.push("--scaling".to_string());
@@ -3753,9 +3760,14 @@ impl WallpaperBackendController {
                     scene_aspect_dims,
                     output_dims,
                 );
+                let resolved_output = output_name
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(detect_first_connected_drm_output);
                 let scene_props = self.state.scene_properties_for(&item.canonical_key);
                 let args = Self::build_scene_engine_args_full(
-                    output_name,
+                    resolved_output.as_deref(),
                     &project_dir,
                     item.kind,
                     resolved_assets.as_deref(),
@@ -3781,7 +3793,7 @@ impl WallpaperBackendController {
                     media_dims: scene_aspect_dims,
                     effective_mode,
                     auto_probed_via_ipc: true,
-                    output_name: output_name.map(ToOwned::to_owned),
+                    output_name: resolved_output,
                     project_dir: Some(project_dir.clone()),
                     assets_dir: resolved_assets,
                     mpv_ipc_socket: None,
@@ -4623,6 +4635,41 @@ fn runtime_renderer_pid_path() -> PathBuf {
 
 fn runtime_scene_engine_log_path() -> PathBuf {
     secure_runtime_dir().join("selandia-wallpaper-engine.log")
+}
+
+/// Probe `/sys/class/drm/card*-*/status` for the first connected output connector name
+/// (e.g. `eDP-1`, `DP-1`, `HDMI-A-1`) so `linux-wallpaperengine` never falls back to a hardcoded connector.
+fn first_connected_drm_output_in(drm_dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(drm_dir).ok()?;
+    let mut candidates: Vec<(String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rest = name.strip_prefix("card")?;
+            let (card_digits, connector) = rest.split_once('-')?;
+            if card_digits.is_empty()
+                || !card_digits.chars().all(|c| c.is_ascii_digit())
+                || connector.is_empty()
+            {
+                return None;
+            }
+            Some((connector.to_string(), entry.path().join("status")))
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (connector, status_path) in candidates {
+        if let Ok(status) = fs::read_to_string(&status_path)
+            && status.trim().eq_ignore_ascii_case("connected")
+        {
+            return Some(connector);
+        }
+    }
+    None
+}
+
+fn detect_first_connected_drm_output() -> Option<String> {
+    first_connected_drm_output_in(Path::new("/sys/class/drm"))
 }
 
 /// Spawn `linux-wallpaperengine` with PulseAudio SDL driver (avoids blocking ALSA probing),
@@ -7061,5 +7108,34 @@ mod tests {
         });
 
         let _ = fs::remove_dir_all(&unique);
+    }
+
+    #[test]
+    fn scene_engine_output_resolution_never_hardcodes_dp6() {
+        let drm_dir = std::env::temp_dir().join(format!("selandia-drm-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&drm_dir);
+        fs::create_dir_all(drm_dir.join("card0-HDMI-A-1")).unwrap();
+        fs::create_dir_all(drm_dir.join("card0-eDP-1")).unwrap();
+        fs::write(drm_dir.join("card0-HDMI-A-1/status"), "disconnected\n").unwrap();
+        fs::write(drm_dir.join("card0-eDP-1/status"), "connected\n").unwrap();
+        assert_eq!(
+            first_connected_drm_output_in(&drm_dir).as_deref(),
+            Some("eDP-1")
+        );
+        let _ = fs::remove_dir_all(&drm_dir);
+
+        // Passing an explicit output name always uses that output directly.
+        let args = WallpaperBackendController::build_scene_engine_args_full(
+            Some("eDP-1"),
+            Path::new("/wp/scene"),
+            WallpaperKind::Scene,
+            None,
+            &WallpaperEnginePrefs::default(),
+            &WallpaperAudioConfig::default(),
+            WallpaperFitMode::Cover,
+            false,
+            &[],
+        );
+        assert!(args.windows(2).any(|w| w == ["--screen-root", "eDP-1"]));
     }
 }

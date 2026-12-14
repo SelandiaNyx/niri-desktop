@@ -115,8 +115,8 @@ pub const STUDIO_DOMAINS: [StudioDomainDescriptor; 10] = [
         icon_name: "speedometer-symbolic",
         title_zh: "性能、游戏与进程",
         title_en: "Performance & Gaming",
-        subtitle_zh: "四档调度、Arc B580 与任务管理",
-        subtitle_en: "Profiles, Arc B580, and task manager",
+        subtitle_zh: "四档调度、显卡监控与任务管理",
+        subtitle_en: "Profiles, GPU telemetry, and task manager",
     },
     StudioDomainDescriptor {
         tab: StudioTab::StorageServices,
@@ -131,8 +131,8 @@ pub const STUDIO_DOMAINS: [StudioDomainDescriptor; 10] = [
         icon_name: "security-high-symbolic",
         title_zh: "软件、容器与安全",
         title_en: "Packages & Security",
-        subtitle_zh: "pacman 组件、容器与防火墙隐私",
-        subtitle_en: "Packages, containers, and firewall",
+        subtitle_zh: "软件控制、自启管理、容器与安全",
+        subtitle_en: "Software control, autostart, containers, and security",
     },
     StudioDomainDescriptor {
         tab: StudioTab::NotificationsKeybinds,
@@ -147,8 +147,8 @@ pub const STUDIO_DOMAINS: [StudioDomainDescriptor; 10] = [
         icon_name: "document-properties-symbolic",
         title_zh: "配置管理与体检",
         title_en: "Configs & Audit",
-        subtitle_zh: "三分类配置编辑、七层体检与快照",
-        subtitle_en: "Config editor, 7-layer audit, and reset",
+        subtitle_zh: "全系统配置、内核调优与七层体检",
+        subtitle_en: "Full-OS configs, kernel tuning, and audit",
     },
 ];
 

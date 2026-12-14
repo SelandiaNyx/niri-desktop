@@ -1,6 +1,6 @@
 //! Domain 6 — Performance, Gaming & Processes (`StudioTab::PerformanceGaming`):
 //! - 4-Stage `PerfMode` + Auto-Gaming + `scx-scheds` / `GameMode` status
-//! - CPU + Intel Arc B580 (`xe`) Cairo Smooth Sparklines + DDR5 RAM & ZRAM Swap meters
+//! - CPU + GPU Cairo Smooth Sparklines + System RAM & ZRAM Swap meters
 //! - Per-Application GPU Routing (`gpu_app_prefs.json` `Auto` / `dGPU` / `iGPU`)
 //! - Live `/proc` Process & GPU Task Manager (`ProcessSampler` + UID-guarded `terminate_user_process`)
 //! - Idle / Lock / Screen-Off / Suspend Power Timers (`power.json`)
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gtk4::prelude::*;
-use selandia_design::{Rgb, tr};
+use selandia_design::{Rgb, contains_cjk, tr, validate_single_language_copy};
 use selandia_ipc::{DaemonRequest, IpcClient, PerfMode, StudioTab, UiLocale};
 use selandia_sys::{
     CpuCoreClass, CpuTopologyInfo, DesktopAppEntry, GpuLaunchMode, LogicalCpuInfo,
@@ -49,14 +49,18 @@ pub fn build_performance_gaming_domain(
     let (mode_title, _, _) = perf_mode_copy(init_mode, loc);
     let init_hero_badge = format_perf_hero_badge(mode_title, initial.shell_snapshot.perf_auto, loc);
 
+    let primary_gpu_name = initial
+        .telemetry
+        .as_ref()
+        .and_then(|t| t.primary_gpu())
+        .map(|g| g.info.model_name.trim())
+        .filter(|s| !s.is_empty());
+    let hero_desc = format_perf_hero_desc(primary_gpu_name, loc);
+
     let (hero, hero_badge) = build_domain_hero(
         tr(loc, "硬件调度、游戏与进程", "PERFORMANCE, GAMING & TASKS"),
         tr(loc, "性能与游戏", "Performance & Gaming"),
-        tr(
-            loc,
-            "管理四档硬件性能策略、处理器与 Intel Arc B580 实时监控图表、应用独显分配、活跃进程与空闲电源策略。",
-            "Orchestrate 4-stage performance profiles, live CPU & Intel Arc B580 telemetry, per-app GPU routing, tasks, and idle timers.",
-        ),
+        &hero_desc,
         &init_hero_badge,
     );
     page.append(&hero);
@@ -3033,6 +3037,30 @@ fn build_cpu_affinity_popover(
     popover
 }
 
+fn format_perf_hero_desc(gpu_model: Option<&str>, loc: UiLocale) -> String {
+    let trimmed = gpu_model.map(str::trim).filter(|s| !s.is_empty());
+    match loc {
+        UiLocale::ZhCn => {
+            let gpu_label = trimmed
+                .filter(|name| validate_single_language_copy(UiLocale::ZhCn, name).is_ok())
+                .unwrap_or("独立显卡");
+            format!(
+                "管理四档硬件性能策略、处理器与 {gpu_label} 实时监控图表、应用显卡分配、活跃进程与空闲电源策略。"
+            )
+        }
+        UiLocale::EnUs => {
+            let gpu_label = trimmed
+                .filter(|name| {
+                    !contains_cjk(name) && validate_single_language_copy(UiLocale::EnUs, name).is_ok()
+                })
+                .unwrap_or("GPU");
+            format!(
+                "Orchestrate 4-stage performance profiles, live CPU & {gpu_label} telemetry, per-app GPU routing, tasks, and idle timers."
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use selandia_design::validate_single_language_copy;
@@ -3113,5 +3141,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn perf_hero_desc_uses_dynamic_or_universal_gpu_label_and_passes_i18n() {
+        for sample in [None, Some(""), Some("AMD Radeon RX 7900 XTX"), Some("Intel Arc B580")] {
+            for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+                let desc = format_perf_hero_desc(sample, loc);
+                assert!(
+                    validate_single_language_copy(loc, &desc).is_ok(),
+                    "invalid hero desc for {sample:?} ({loc:?}): {desc}"
+                );
+            }
+        }
+        assert!(format_perf_hero_desc(None, UiLocale::ZhCn).contains("独立显卡"));
+        assert!(format_perf_hero_desc(None, UiLocale::EnUs).contains("GPU"));
+        assert!(
+            format_perf_hero_desc(Some("AMD Radeon RX 7900 XTX"), UiLocale::EnUs)
+                .contains("AMD Radeon RX 7900 XTX")
+        );
     }
 }
