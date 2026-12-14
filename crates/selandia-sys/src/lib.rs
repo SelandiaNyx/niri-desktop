@@ -26,6 +26,7 @@ pub mod hardware;
 pub mod kernel_tunables;
 pub mod niri;
 pub mod pam;
+pub mod process_ctrl;
 pub mod sni_tray;
 pub mod system_ops;
 pub mod systemd_ctrl;
@@ -116,6 +117,11 @@ pub use pam::{
     PAM_SERVICE_CANDIDATES, PamError, authenticate_current_user, authenticate_current_user_async,
     current_username, resolve_pam_service, strerror as pam_strerror, verify_user_password,
     verify_user_password_async,
+};
+pub use process_ctrl::{
+    ProcStatusFields, ProcessDetailInfo, build_pkexec_renice_args, inspect_process_detail,
+    parse_proc_cgroup_path, parse_proc_stat_nice, parse_proc_status_fields, set_process_nice,
+    suspend_or_resume_process, verify_user_controllable_pid,
 };
 pub use sni_tray::{
     DBUSMENU_INTERFACE, DBUSMENU_LAYOUT_PROPERTIES, DbusMenuClient,
