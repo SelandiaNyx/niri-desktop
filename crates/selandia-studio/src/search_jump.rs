@@ -108,11 +108,11 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::Appearance,
             card_id: "appearance-timezone",
-            zh: "系统时区与状态栏时钟",
-            en: "System & Status Bar Timezone",
-            sub_zh: "独立设置操作系统全局时区（浏览器与应用）与状态栏、日历、锁屏时钟显示时区",
-            sub_en: "Independently configure OS system timezone and status bar, calendar, and lockscreen clock timezone",
-            kw: "timezone time clock utc shanghai new york tokyo sync system bar 时区 时钟 时间 北京 上海 纽约 东京 同步 状态栏",
+            zh: "系统身份、主机名、时区与网络校时",
+            en: "System Identity, Hostname, Timezone & NTP Sync",
+            sub_zh: "查看发行版与内核信息、修改主机名、开关网络自动校时并独立设置系统与状态栏时区",
+            sub_en: "Inspect OS and kernel identity, change hostname, toggle NTP sync, and configure system and bar timezones",
+            kw: "timezone time clock ntp hostname hostnamectl timedatectl os kernel utc sync 时区 时钟 主机名 网络校时 自动校时 同步 状态栏",
         },
         StaticCardSpec {
             tab: StudioTab::Appearance,
@@ -256,11 +256,11 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::NetworkRemote,
             card_id: "net-wifi",
-            zh: "Wi-Fi 无线网络扫描、以太网与 VPN",
-            en: "Wi-Fi Radio, SSID Scanner, Ethernet & VPN",
-            sub_zh: "管理无线射频开关、扫描周围热点、连接加密网络与查看 VPN 隧道",
-            sub_en: "Manage Wi-Fi radio, scan nearby access points, connect networks, and inspect VPN status",
-            kw: "network wifi wireless ssid scan ethernet vpn wireguard 网络 无线 热点 扫描",
+            zh: "Wi-Fi、活跃网卡 IP、DNS 预设与 VPN",
+            en: "Wi-Fi, Active NIC IPs, Quick DNS Presets & VPN",
+            sub_zh: "管理无线网络、查看网卡 IPv4 与网关、一键切换公共 DNS 预设与查看 VPN 状态",
+            sub_en: "Manage Wi-Fi, inspect active interface IPv4 and gateway, switch DNS presets, and view VPN state",
+            kw: "network wifi wireless ssid scan ethernet vpn wireguard ip ipv4 ipv6 gateway dns dhcp 1.1.1.1 8.8.8.8 网络 无线 热点 扫描 网卡 网关 解析 预设",
         },
         StaticCardSpec {
             tab: StudioTab::NetworkRemote,
@@ -274,11 +274,11 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::NetworkRemote,
             card_id: "net-remote",
-            zh: "SSH、Tailscale 组网与远程桌面共享",
-            en: "SSH, Tailscale Mesh & Remote Desktop Portal",
-            sub_zh: "查看 SSH 服务与密钥代理、Tailscale 虚拟组网及 Wayland 屏幕共享门户状态",
-            sub_en: "Inspect SSH daemon and agent, Tailscale mesh connectivity, and Wayland screencast portal",
-            kw: "remote ssh tailscale portal screencast sharing 远程 组网 屏幕共享",
+            zh: "SSH、Tailscale 组网与桌面门户控制",
+            en: "SSH, Tailscale Mesh & Desktop Portal Control",
+            sub_zh: "一键启停 SSH 与 Tailscale 系统服务，并快速重启 Wayland 屏幕共享门户",
+            sub_en: "Start or stop SSH and Tailscale system services via Polkit and restart the Wayland portal",
+            kw: "remote ssh sshd tailscale portal screencast sharing enable disable restart 远程 组网 屏幕共享 启停 重启门户",
         },
         // Domain 6: Performance & Gaming
         StaticCardSpec {
@@ -320,11 +320,11 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::PerformanceGaming,
             card_id: "perf-processes",
-            zh: "实时进程与 GPU 任务管理器",
-            en: "Live Process & GPU Task Manager",
-            sub_zh: "按 CPU 或内存排序查看活跃进程、DRM 显卡占用并安全结束用户进程",
-            sub_en: "Inspect top CPU and memory processes, DRM GPU clients, and safely terminate user tasks",
-            kw: "process task manager pid cpu ram kill terminate 进程 任务管理器 内存 结束进程",
+            zh: "实时进程、优先级、绑核与 GPU 任务管理器",
+            en: "Live Process, Priority, Affinity & GPU Task Manager",
+            sub_zh: "支持实时刷新、进程优先级调节、即时 CPU 绑核、暂停恢复、cgroup 详情与安全结束进程",
+            sub_en: "Live auto-refresh task manager with nice priority, CPU affinity, suspend/resume, cgroup inspection, and kill",
+            kw: "process task manager pid cpu ram kill terminate sigkill sigstop suspend resume nice renice priority affinity cgroup live 进程 任务管理器 内存 结束进程 优先级 绑核 暂停 恢复 实时刷新",
         },
         StaticCardSpec {
             tab: StudioTab::PerformanceGaming,
@@ -449,11 +449,11 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::NotificationsKeybinds,
             card_id: "keybinds-table",
-            zh: "全局快捷键可视化速查矩阵",
-            en: "Searchable Visual Keybind Matrix",
-            sub_zh: "检索全部 Niri 快捷键组合、分类筛选与锁屏可用标识",
-            sub_en: "Search all Niri keyboard shortcuts with visual keycaps and category filters",
-            kw: "keybinds shortcuts hotkeys kbd mod bindings 快捷键 热键 键位 绑定",
+            zh: "全局快捷键矩阵与自定义快捷键管理",
+            en: "Global Keybind Matrix & Custom Shortcut Manager",
+            sub_zh: "检索全部 Niri 快捷键组合，并可视化新增或删除经语法校验的自定义快捷键",
+            sub_en: "Search all Niri shortcuts and visually add or remove validated custom keybinds",
+            kw: "keybinds shortcuts hotkeys kbd mod bindings custom add edit delete 快捷键 热键 键位 绑定 自定义快捷键 新增",
         },
         // Domain 10: Configs & System Audit
         StaticCardSpec {
@@ -706,6 +706,10 @@ mod tests {
             ("开机自启", "pkg-browser"),
             ("开机耗时 启动分析", "services-boot-profile"),
             ("系统快照", "storage-snapper"),
+            ("主机名 网络校时", "appearance-timezone"),
+            ("DNS 预设", "net-wifi"),
+            ("进程 优先级 暂停", "perf-processes"),
+            ("自定义快捷键", "keybinds-table"),
         ] {
             let hits = search_jump_catalog(&catalog, query, 5);
             assert!(
