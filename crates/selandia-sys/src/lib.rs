@@ -24,6 +24,7 @@ pub mod db;
 pub mod dbus_services;
 pub mod hardware;
 pub mod kernel_tunables;
+pub mod net_control;
 pub mod niri;
 pub mod pam;
 pub mod process_ctrl;
@@ -104,6 +105,13 @@ pub use kernel_tunables::{
     probe_kernel_tunables, probe_kernel_tunables_at, render_sysctl_studio_conf,
     render_thp_tmpfiles_conf, validate_pacman_parallel_downloads, validate_thp_mode,
     validate_vm_tunables,
+};
+pub use net_control::{
+    ALLOWED_REMOTE_SERVICE_UNITS, DnsPreset, NetworkInterfaceSummary, RemoteServiceKind,
+    apply_nm_connection_dns, build_nmcli_dns_modify_args, build_remote_service_polkit_args,
+    control_remote_service_via_polkit, detect_matching_dns_preset, is_remote_service_installed,
+    parse_nmcli_device_show, parse_resolv_conf_nameservers, primary_active_nm_connection,
+    probe_network_interfaces, restart_xdg_portal_user, select_display_interfaces,
 };
 pub use niri::{
     ConfigSnapshotMeta, DisplayOutputConfig, LayoutSwitchTarget, NiriAction, NiriClient, NiriError,

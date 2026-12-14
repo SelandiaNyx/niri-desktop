@@ -11,15 +11,18 @@ use gtk4::prelude::*;
 use selandia_design::tr;
 use selandia_ipc::UiLocale;
 use selandia_sys::{
-    BluetoothDeviceInfo, BluetoothSnapshot, BluezClient, NetworkManagerClient, NetworkStatus,
-    RemoteSecurityReport, WifiAccessPoint, WifiSecurity, probe_remote_and_security,
-    systemctl_is_active,
+    BluetoothDeviceInfo, BluetoothSnapshot, BluezClient, DnsPreset, NetworkInterfaceSummary,
+    NetworkManagerClient, NetworkStatus, RemoteSecurityReport, RemoteServiceKind, SystemOpsError,
+    WifiAccessPoint, WifiSecurity, apply_nm_connection_dns, control_remote_service_via_polkit,
+    detect_matching_dns_preset, is_remote_service_installed, primary_active_nm_connection,
+    probe_network_interfaces, probe_remote_and_security, restart_xdg_portal_user,
+    select_display_interfaces, systemctl_is_active,
 };
 
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_domain_hero, build_section_card, clear_box_children,
-    configure_ellipsize, confirm_destructive, create_domain_scroller, safe_icon, set_badge_state,
-    set_pointer,
+    configure_ellipsize, confirm_destructive, create_domain_scroller, make_pill_button, safe_icon,
+    set_badge_state, set_pill_active, set_pointer,
 };
 use crate::i18n_helpers::sanitize_external_device_label;
 use crate::runtime::{StudioInitialData, StudioRuntime};
@@ -164,6 +167,96 @@ pub fn build_network_remote_domain(
     configure_ellipsize(&net_feedback_lbl, 92);
     net_body.append(&net_feedback_lbl);
 
+    let iface_sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+    iface_sep.set_margin_top(4);
+    iface_sep.set_margin_bottom(2);
+    net_body.append(&iface_sep);
+
+    let iface_hdr_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let iface_hdr_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    iface_hdr_col.set_hexpand(true);
+
+    let iface_hdr_title = gtk4::Label::new(Some(tr(
+        loc,
+        "活跃网络接口与 DNS 控制",
+        "Active Interfaces & Quick DNS",
+    )));
+    iface_hdr_title.add_css_class("nyx-nav-title");
+    iface_hdr_title.set_halign(gtk4::Align::Start);
+
+    let target_conn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let target_conn_prefix = gtk4::Label::new(Some(tr(loc, "当前配置：", "Active Profile:")));
+    target_conn_prefix.add_css_class("nyx-caption");
+    let target_conn_lbl = gtk4::Label::new(Some(tr(loc, "正在探测…", "Probing…")));
+    target_conn_lbl.add_css_class("nyx-caption");
+    target_conn_lbl.add_css_class("nyx-tabular");
+    target_conn_lbl.set_halign(gtk4::Align::Start);
+    configure_ellipsize(&target_conn_lbl, 42);
+    target_conn_row.append(&target_conn_prefix);
+    target_conn_row.append(&target_conn_lbl);
+
+    iface_hdr_col.append(&iface_hdr_title);
+    iface_hdr_col.append(&target_conn_row);
+
+    let refresh_ifaces_tip = tr(loc, "刷新活跃网络接口与 DNS 状态", "Refresh interfaces and DNS state");
+    let refresh_ifaces_btn = gtk4::Button::from_icon_name("view-refresh-symbolic");
+    refresh_ifaces_btn.add_css_class("nyx-icon-btn");
+    refresh_ifaces_btn.set_valign(gtk4::Align::Center);
+    refresh_ifaces_btn.set_tooltip_text(Some(refresh_ifaces_tip));
+    refresh_ifaces_btn.update_property(&[gtk4::accessible::Property::Label(refresh_ifaces_tip)]);
+    set_pointer(&refresh_ifaces_btn);
+
+    iface_hdr_row.append(&iface_hdr_col);
+    iface_hdr_row.append(&refresh_ifaces_btn);
+    net_body.append(&iface_hdr_row);
+
+    let iface_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    {
+        let loading_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        loading_card.add_css_class("nyx-subcard");
+        let loading_lbl = gtk4::Label::new(Some(tr(
+            loc,
+            "正在探测活跃网络接口、网关与 DNS 配置…",
+            "Inspecting active network interfaces, gateways, and DNS servers...",
+        )));
+        loading_lbl.add_css_class("nyx-caption");
+        loading_lbl.set_xalign(0.0);
+        loading_lbl.set_wrap(true);
+        loading_card.append(&loading_lbl);
+        iface_list_box.append(&loading_card);
+    }
+    net_body.append(&iface_list_box);
+
+    let dns_section_lbl = gtk4::Label::new(Some(tr(loc, "一键 DNS 解析切换", "Quick DNS Presets")));
+    dns_section_lbl.add_css_class("nyx-caption");
+    dns_section_lbl.set_halign(gtk4::Align::Start);
+    net_body.append(&dns_section_lbl);
+
+    let dns_pills_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let mut dns_buttons: Vec<(DnsPreset, gtk4::Button)> = Vec::with_capacity(DnsPreset::ALL.len());
+    for preset in DnsPreset::ALL {
+        let btn = make_pill_button(dns_preset_button_label(preset, loc), false);
+        btn.set_sensitive(false);
+        btn.set_tooltip_text(Some(if runtime.read_only_mode {
+            tr(loc, "只读预览模式", "Read-only preview")
+        } else {
+            dns_preset_tooltip(preset, loc)
+        }));
+        dns_pills_row.append(&btn);
+        dns_buttons.push((preset, btn));
+    }
+    net_body.append(&dns_pills_row);
+
+    let dns_feedback_lbl = gtk4::Label::new(Some(tr(
+        loc,
+        "选择上方预设即可更新当前活跃连接的 DNS 解析服务器。",
+        "Select a preset above to update DNS servers on the active NetworkManager connection.",
+    )));
+    dns_feedback_lbl.add_css_class("nyx-caption");
+    dns_feedback_lbl.set_halign(gtk4::Align::Start);
+    configure_ellipsize(&dns_feedback_lbl, 92);
+    net_body.append(&dns_feedback_lbl);
+
     page.append(&net_card);
 
     // ========================================================================
@@ -253,20 +346,33 @@ pub fn build_network_remote_domain(
     rem_body.append(&rem_cards_box);
     page.append(&rem_card);
 
-    populate_remote_cards(&rem_cards_box, &initial.remote_security, None, loc);
+    let init_sshd_installed = is_remote_service_installed(RemoteServiceKind::Sshd);
+    populate_remote_cards(
+        &rem_cards_box,
+        &initial.remote_security,
+        init_sshd_installed,
+        None,
+        runtime,
+        coord,
+        loc,
+    );
     {
         let rt_init = runtime.clone();
+        let coord_init = coord.clone();
         let box_init = rem_cards_box.clone();
         coord.spawn_scoped(
-            &rt_init,
-            async move {
-                tokio::join!(
-                    probe_remote_and_security(),
-                    systemctl_is_active("xdg-desktop-portal.service", true)
-                )
-            },
-            move |(rep, portal_ok)| {
-                populate_remote_cards(&box_init, &rep, Some(portal_ok), loc);
+            &rt_init.clone(),
+            probe_remote_panel_state(),
+            move |(rep, sshd_inst, portal_ok)| {
+                populate_remote_cards(
+                    &box_init,
+                    &rep,
+                    sshd_inst,
+                    Some(portal_ok),
+                    &rt_init,
+                    &coord_init,
+                    loc,
+                );
             },
         );
     }
@@ -279,20 +385,227 @@ pub fn build_network_remote_domain(
             btn.set_sensitive(false);
             let btn_done = btn.clone();
             let box_done = box_c.clone();
+            let rt_done = rt.clone();
+            let coord_done = coord_c.clone();
             coord_c.spawn_scoped(
                 &rt,
-                async move {
-                    let (rep, portal_ok) = tokio::join!(
-                        probe_remote_and_security(),
-                        systemctl_is_active("xdg-desktop-portal.service", true)
-                    );
-                    (rep, portal_ok)
-                },
-                move |(rep, portal_ok)| {
+                probe_remote_panel_state(),
+                move |(rep, sshd_inst, portal_ok)| {
                     btn_done.set_sensitive(true);
-                    populate_remote_cards(&box_done, &rep, Some(portal_ok), loc);
+                    populate_remote_cards(
+                        &box_done,
+                        &rep,
+                        sshd_inst,
+                        Some(portal_ok),
+                        &rt_done,
+                        &coord_done,
+                        loc,
+                    );
                 },
             );
+        });
+    }
+
+    // Active interface & DNS inspector state + async loader
+    type InterfaceUiRenderer = Rc<dyn Fn(&[NetworkInterfaceSummary])>;
+    let active_nm_conn: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let dns_busy = Rc::new(Cell::new(false));
+    let dns_buttons_rc = Rc::new(dns_buttons);
+    let render_interfaces_ui: InterfaceUiRenderer = {
+        let list_box = iface_list_box;
+        let conn_lbl = target_conn_lbl;
+        let conn_slot = Rc::clone(&active_nm_conn);
+        let busy_flag = Rc::clone(&dns_busy);
+        let btns = Rc::clone(&dns_buttons_rc);
+        let coord_c = coord.clone();
+        let read_only = runtime.read_only_mode;
+        Rc::new(move |ifaces| {
+            rebuild_interface_list(&list_box, ifaces, &coord_c, loc);
+            let primary = primary_active_nm_connection(ifaces);
+            *conn_slot.borrow_mut() = primary.map(|i| i.connection.clone());
+
+            if let Some(p) = primary {
+                conn_lbl.add_css_class("nyx-user-content");
+                conn_lbl.set_text(&p.connection);
+            } else {
+                conn_lbl.remove_css_class("nyx-user-content");
+                conn_lbl.set_text(tr(
+                    loc,
+                    "未检测到活跃网络配置（仅只读展示）",
+                    "No active NetworkManager profile",
+                ));
+            }
+
+            let matched_preset = primary.and_then(|p| {
+                detect_matching_dns_preset(&p.dns_servers).or_else(|| {
+                    let is_router_dhcp = p.gateway.is_some()
+                        && p.dns_servers.first() == p.gateway.as_ref();
+                    is_router_dhcp.then_some(DnsPreset::AutomaticDhcp)
+                })
+            });
+
+            let can_modify = !read_only && primary.is_some() && !busy_flag.get();
+            for (preset, btn) in btns.iter() {
+                set_pill_active(btn, matched_preset == Some(*preset));
+                btn.set_sensitive(can_modify);
+                if read_only {
+                    btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+                } else if primary.is_none() {
+                    btn.set_tooltip_text(Some(tr(
+                        loc,
+                        "当前无活跃网络连接可修改 DNS",
+                        "No active NetworkManager connection available",
+                    )));
+                } else {
+                    btn.set_tooltip_text(Some(dns_preset_tooltip(*preset, loc)));
+                }
+            }
+        })
+    };
+
+    let refresh_interfaces: Rc<dyn Fn()> = {
+        let rt_r = runtime.clone();
+        let coord_r = coord.clone();
+        let render_fn = Rc::clone(&render_interfaces_ui);
+        let refresh_btn = refresh_ifaces_btn.clone();
+        Rc::new(move || {
+            refresh_btn.set_sensitive(false);
+            let btn_done = refresh_btn.clone();
+            let render_done = Rc::clone(&render_fn);
+            coord_r.spawn_scoped(
+                &rt_r,
+                async move { probe_network_interfaces().await },
+                move |ifaces| {
+                    btn_done.set_sensitive(true);
+                    render_done(&ifaces);
+                },
+            );
+        })
+    };
+
+    refresh_interfaces();
+    {
+        let rf = Rc::clone(&refresh_interfaces);
+        refresh_ifaces_btn.connect_clicked(move |_| rf());
+    }
+
+    for &(preset, ref btn) in dns_buttons_rc.iter() {
+        let rt_d = runtime.clone();
+        let coord_d = coord.clone();
+        let conn_d = Rc::clone(&active_nm_conn);
+        let busy_d = Rc::clone(&dns_busy);
+        let btns_d = Rc::clone(&dns_buttons_rc);
+        let render_d = Rc::clone(&render_interfaces_ui);
+        let fb_d = dns_feedback_lbl.clone();
+        btn.connect_clicked(move |clicked_btn| {
+            if rt_d.read_only_mode || busy_d.get() {
+                return;
+            }
+            let Some(conn_name) = conn_d.borrow().clone() else {
+                return;
+            };
+            let heading = tr(loc, "切换网络 DNS 解析预设？", "Switch Network DNS Preset?");
+            let servers = preset.ipv4_servers();
+            let body = match loc {
+                UiLocale::ZhCn => {
+                    if servers.is_empty() {
+                        format!(
+                            "将连接“{conn_name}”恢复为 DHCP 自动分配 DNS 并立即重载网络连接，期间网络可能短时重连。是否继续？"
+                        )
+                    } else {
+                        format!(
+                            "将连接“{conn_name}”的 IPv4 DNS 切换为 {} 并立即重载网络连接，期间网络可能短时重连。是否继续？",
+                            servers.join("、")
+                        )
+                    }
+                }
+                UiLocale::EnUs => {
+                    if servers.is_empty() {
+                        format!(
+                            "Restore automatic DHCP DNS servers on \"{conn_name}\" and reactivate the connection? Connectivity may briefly reconnect."
+                        )
+                    } else {
+                        format!(
+                            "Switch IPv4 DNS on \"{conn_name}\" to {} and reactivate the connection? Connectivity may briefly reconnect.",
+                            servers.join(", ")
+                        )
+                    }
+                }
+            };
+            let accept = tr(loc, "应用切换", "Apply DNS");
+
+            let rt_bg = rt_d.clone();
+            let coord_bg = coord_d.clone();
+            let busy_bg = Rc::clone(&busy_d);
+            let btns_bg = Rc::clone(&btns_d);
+            let render_bg = Rc::clone(&render_d);
+            let fb_bg = fb_d.clone();
+
+            confirm_destructive(Some(clicked_btn), heading, &body, accept, move || {
+                busy_bg.set(true);
+                for (_, b) in btns_bg.iter() {
+                    b.set_sensitive(false);
+                }
+                fb_bg.set_text(tr(
+                    loc,
+                    "正在应用 DNS 预设并刷新网络连接…",
+                    "Applying DNS preset and reactivating connection...",
+                ));
+
+                let conn_run = conn_name.clone();
+                let busy_done = Rc::clone(&busy_bg);
+                let btns_done = Rc::clone(&btns_bg);
+                let render_done = Rc::clone(&render_bg);
+                let fb_done = fb_bg.clone();
+                let coord_done = coord_bg.clone();
+
+                coord_bg.spawn_scoped(
+                    &rt_bg,
+                    async move {
+                        apply_nm_connection_dns(&conn_run, preset).await?;
+                        let ifaces = probe_network_interfaces().await;
+                        Ok::<Vec<NetworkInterfaceSummary>, SystemOpsError>(ifaces)
+                    },
+                    move |res| {
+                        busy_done.set(false);
+                        match res {
+                            Ok(ifaces) => {
+                                render_done(&ifaces);
+                                let msg = tr(
+                                    loc,
+                                    "DNS 预设已应用并刷新网络连接。",
+                                    "DNS preset applied and connection refreshed.",
+                                );
+                                fb_done.set_text(msg);
+                                coord_done.toast(msg);
+                            }
+                            Err(SystemOpsError::PermissionDenied(_)) => {
+                                for (_, b) in btns_done.iter() {
+                                    b.set_sensitive(true);
+                                }
+                                let msg = tr(
+                                    loc,
+                                    "已取消授权，DNS 配置未变更。",
+                                    "Authorization cancelled; DNS settings unchanged.",
+                                );
+                                fb_done.set_text(msg);
+                                coord_done.toast(msg);
+                            }
+                            Err(err) => {
+                                for (_, b) in btns_done.iter() {
+                                    b.set_sensitive(true);
+                                }
+                                let msg = match loc {
+                                    UiLocale::ZhCn => format!("DNS 切换失败：{err}"),
+                                    UiLocale::EnUs => format!("Failed switching DNS: {err}"),
+                                };
+                                fb_done.set_text(&msg);
+                                coord_done.toast(&msg);
+                            }
+                        }
+                    },
+                );
+            });
         });
     }
 
@@ -312,6 +625,7 @@ pub fn build_network_remote_domain(
         let ssid_list_box = ssid_list_box;
         let feedback_lbl = net_feedback_lbl.clone();
         let net_slot = Rc::clone(&render_net_slot);
+        let refresh_if = Rc::clone(&refresh_interfaces);
 
         Rc::new(move |status_opt, aps| {
             if let Some(st) = status_opt {
@@ -385,6 +699,7 @@ pub fn build_network_remote_domain(
                 &feedback_lbl,
                 &coord_c,
                 &net_slot,
+                &refresh_if,
                 loc,
             );
         })
@@ -460,6 +775,7 @@ pub fn build_network_remote_domain(
         let rt = runtime.clone();
         let sup = Rc::clone(&suppress_nm_switch);
         let render_n = Rc::clone(&render_net_ui);
+        let refresh_if = Rc::clone(&refresh_interfaces);
         let coord_c = coord.clone();
         wifi_switch.connect_state_set(move |sw, enabled| {
             if sup.get() || rt.read_only_mode {
@@ -469,6 +785,7 @@ pub fn build_network_remote_domain(
             let sw_done = sw.clone();
             let sup_done = Rc::clone(&sup);
             let render_done = Rc::clone(&render_n);
+            let refresh_done = Rc::clone(&refresh_if);
             let coord_done = coord_c.clone();
             rt.spawn_on_main(
                 async move {
@@ -492,6 +809,7 @@ pub fn build_network_remote_domain(
                     match res {
                         Ok((st, aps)) => {
                             render_done(st.as_ref(), &aps);
+                            refresh_done();
                         }
                         Err(err) => {
                             sup_done.set(true);
@@ -511,6 +829,7 @@ pub fn build_network_remote_domain(
     {
         let rt = runtime.clone();
         let render_n = Rc::clone(&render_net_ui);
+        let refresh_if = Rc::clone(&refresh_interfaces);
         let fb_lbl = net_feedback_lbl.clone();
         let coord_c = coord.clone();
         scan_wifi_btn.connect_clicked(move |btn| {
@@ -518,6 +837,7 @@ pub fn build_network_remote_domain(
             fb_lbl.set_text(tr(loc, "正在扫描周边无线热点…", "Scanning wireless channels..."));
             let read_only = rt.read_only_mode;
             let render_done = Rc::clone(&render_n);
+            let refresh_done = Rc::clone(&refresh_if);
             let fb_done = fb_lbl.clone();
             let btn_done = btn.clone();
             let coord_done = coord_c.clone();
@@ -547,6 +867,7 @@ pub fn build_network_remote_domain(
                                 }
                             });
                             render_done(st.as_ref(), &aps);
+                            refresh_done();
                         }
                         Err(err) => {
                             let msg = match loc {
@@ -564,6 +885,7 @@ pub fn build_network_remote_domain(
     {
         let rt = runtime.clone();
         let render_n = Rc::clone(&render_net_ui);
+        let refresh_if = Rc::clone(&refresh_interfaces);
         let fb_lbl = net_feedback_lbl;
         let coord_c = coord.clone();
         disconnect_wifi_btn.connect_clicked(move |btn| {
@@ -573,6 +895,7 @@ pub fn build_network_remote_domain(
             btn.set_sensitive(false);
             let btn_done = btn.clone();
             let render_done = Rc::clone(&render_n);
+            let refresh_done = Rc::clone(&refresh_if);
             let fb_done = fb_lbl.clone();
             let coord_done = coord_c.clone();
             rt.spawn_on_main(
@@ -593,6 +916,7 @@ pub fn build_network_remote_domain(
                             fb_done.set_text(msg);
                             coord_done.toast(msg);
                             render_done(st.as_ref(), &aps);
+                            refresh_done();
                         }
                         Err(err) => {
                             let msg = match loc {
@@ -695,15 +1019,444 @@ pub fn build_network_remote_domain(
     scroller
 }
 
+fn dns_preset_button_label(preset: DnsPreset, locale: UiLocale) -> &'static str {
+    match (preset, locale) {
+        (DnsPreset::AutomaticDhcp, UiLocale::ZhCn) => "自动获取",
+        (DnsPreset::Cloudflare, UiLocale::ZhCn) => "快速解析 1.1.1.1",
+        (DnsPreset::Quad9, UiLocale::ZhCn) => "安全解析 9.9.9.9",
+        (DnsPreset::Google, UiLocale::ZhCn) => "通用解析 8.8.8.8",
+        (DnsPreset::AliDns, UiLocale::ZhCn) => "国内解析 223.5.5.5",
+        (DnsPreset::AutomaticDhcp, UiLocale::EnUs) => "Automatic DHCP",
+        (DnsPreset::Cloudflare, UiLocale::EnUs) => "Cloudflare 1.1.1.1",
+        (DnsPreset::Quad9, UiLocale::EnUs) => "Quad9 9.9.9.9",
+        (DnsPreset::Google, UiLocale::EnUs) => "Google 8.8.8.8",
+        (DnsPreset::AliDns, UiLocale::EnUs) => "AliDNS 223.5.5.5",
+    }
+}
+
+fn dns_preset_tooltip(preset: DnsPreset, locale: UiLocale) -> &'static str {
+    match (preset, locale) {
+        (DnsPreset::AutomaticDhcp, UiLocale::ZhCn) => {
+            "恢复使用路由器或 DHCP 自动分配的 DNS 服务器"
+        }
+        (DnsPreset::Cloudflare, UiLocale::ZhCn) => {
+            "将当前网络连接切换为 1.1.1.1 / 1.0.0.1 公共 DNS 解析"
+        }
+        (DnsPreset::Quad9, UiLocale::ZhCn) => {
+            "将当前网络连接切换为 9.9.9.9 / 149.112.112.112 安全防护 DNS"
+        }
+        (DnsPreset::Google, UiLocale::ZhCn) => {
+            "将当前网络连接切换为 8.8.8.8 / 8.8.4.4 公共 DNS 解析"
+        }
+        (DnsPreset::AliDns, UiLocale::ZhCn) => {
+            "将当前网络连接切换为 223.5.5.5 / 223.6.6.6 低延迟国内 DNS"
+        }
+        (DnsPreset::AutomaticDhcp, UiLocale::EnUs) => {
+            "Restore automatic DHCP-provided DNS servers"
+        }
+        (DnsPreset::Cloudflare, UiLocale::EnUs) => {
+            "Switch active connection to Cloudflare DNS (1.1.1.1 / 1.0.0.1)"
+        }
+        (DnsPreset::Quad9, UiLocale::EnUs) => {
+            "Switch active connection to Quad9 security DNS (9.9.9.9 / 149.112.112.112)"
+        }
+        (DnsPreset::Google, UiLocale::EnUs) => {
+            "Switch active connection to Google Public DNS (8.8.8.8 / 8.8.4.4)"
+        }
+        (DnsPreset::AliDns, UiLocale::EnUs) => {
+            "Switch active connection to AliDNS (223.5.5.5 / 223.6.6.6)"
+        }
+    }
+}
+
+fn interface_kind_label(kind: &str, locale: UiLocale) -> &'static str {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "ethernet" => tr(locale, "有线网卡", "Ethernet"),
+        "wifi" => tr(locale, "无线网卡", "Wi-Fi"),
+        "bridge" => tr(locale, "网桥", "Bridge"),
+        "wireguard" | "vpn" | "tun" => tr(locale, "虚拟隧道", "Tunnel"),
+        "dns" => tr(locale, "系统解析", "System DNS"),
+        _ => tr(locale, "网络接口", "Interface"),
+    }
+}
+
+fn rebuild_interface_list(
+    container: &gtk4::Box,
+    interfaces: &[NetworkInterfaceSummary],
+    coord: &DomainCoordinator,
+    locale: UiLocale,
+) {
+    clear_box_children(container);
+    let visible = select_display_interfaces(interfaces);
+    if visible.is_empty() {
+        let empty = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        empty.add_css_class("nyx-subcard");
+        let lbl = gtk4::Label::new(Some(tr(
+            locale,
+            "当前未检测到活跃的网络接口或地址分配。",
+            "No active network interfaces or IP assignments detected.",
+        )));
+        lbl.add_css_class("nyx-caption");
+        lbl.set_xalign(0.0);
+        lbl.set_wrap(true);
+        empty.append(&lbl);
+        container.append(&empty);
+        return;
+    }
+
+    for iface in visible {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        row.add_css_class("nyx-subcard");
+
+        let preferred_icon = match iface.kind.as_str() {
+            "wifi" => "network-wireless-symbolic",
+            "wireguard" | "vpn" | "tun" => "network-vpn-symbolic",
+            _ => "network-wired-activated-symbolic",
+        };
+        let icon = safe_icon(Some(preferred_icon), "network-wired-activated-symbolic");
+
+        let info_col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+        info_col.set_hexpand(true);
+
+        let top_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let dev_lbl = gtk4::Label::new(Some(&iface.device));
+        dev_lbl.add_css_class("nyx-nav-title");
+        dev_lbl.add_css_class("nyx-tabular");
+        dev_lbl.add_css_class("nyx-user-content");
+        dev_lbl.set_halign(gtk4::Align::Start);
+        if let Some(ref mac) = iface.mac {
+            dev_lbl.set_tooltip_text(Some(mac));
+        }
+
+        let kind_badge = gtk4::Label::new(Some(interface_kind_label(&iface.kind, locale)));
+        kind_badge.add_css_class("nyx-badge");
+
+        top_line.append(&dev_lbl);
+        top_line.append(&kind_badge);
+
+        if !iface.connection.is_empty() && iface.connection != iface.device {
+            let conn_badge = gtk4::Label::new(Some(&iface.connection));
+            conn_badge.add_css_class("nyx-badge");
+            conn_badge.add_css_class("nyx-badge-accent");
+            conn_badge.add_css_class("nyx-user-content");
+            configure_ellipsize(&conn_badge, 26);
+            top_line.append(&conn_badge);
+        }
+        info_col.append(&top_line);
+
+        let net_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        let v4_key = gtk4::Label::new(Some("IPv4："));
+        v4_key.add_css_class("nyx-caption");
+        net_line.append(&v4_key);
+
+        if iface.ipv4_addrs.is_empty() {
+            let none_lbl = gtk4::Label::new(Some(tr(locale, "未分配", "Unassigned")));
+            none_lbl.add_css_class("nyx-caption");
+            net_line.append(&none_lbl);
+        } else {
+            let v4_val = gtk4::Label::new(Some(&iface.ipv4_addrs.join(", ")));
+            v4_val.add_css_class("nyx-caption");
+            v4_val.add_css_class("nyx-tabular");
+            v4_val.add_css_class("nyx-user-content");
+            configure_ellipsize(&v4_val, 36);
+            net_line.append(&v4_val);
+        }
+
+        if let Some(ref gw) = iface.gateway {
+            let gw_key = gtk4::Label::new(Some(tr(locale, "网关：", "Gateway:")));
+            gw_key.add_css_class("nyx-caption");
+            let gw_val = gtk4::Label::new(Some(gw));
+            gw_val.add_css_class("nyx-caption");
+            gw_val.add_css_class("nyx-tabular");
+            gw_val.add_css_class("nyx-user-content");
+            net_line.append(&gw_key);
+            net_line.append(&gw_val);
+        }
+        info_col.append(&net_line);
+
+        let dns_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let dns_key = gtk4::Label::new(Some("DNS："));
+        dns_key.add_css_class("nyx-caption");
+        dns_line.append(&dns_key);
+
+        if iface.dns_servers.is_empty() {
+            let dns_none = gtk4::Label::new(Some(tr(locale, "自动 / 未公布", "Auto / Unspecified")));
+            dns_none.add_css_class("nyx-caption");
+            dns_line.append(&dns_none);
+        } else {
+            let dns_val = gtk4::Label::new(Some(&iface.dns_servers.join(", ")));
+            dns_val.add_css_class("nyx-caption");
+            dns_val.add_css_class("nyx-tabular");
+            dns_val.add_css_class("nyx-user-content");
+            configure_ellipsize(&dns_val, 44);
+            dns_line.append(&dns_val);
+        }
+
+        if let Some(first_v6) = iface.ipv6_addrs.first() {
+            let v6_key = gtk4::Label::new(Some("IPv6："));
+            v6_key.add_css_class("nyx-caption");
+            let v6_val = gtk4::Label::new(Some(first_v6));
+            v6_val.add_css_class("nyx-caption");
+            v6_val.add_css_class("nyx-tabular");
+            v6_val.add_css_class("nyx-user-content");
+            configure_ellipsize(&v6_val, 30);
+            dns_line.append(&v6_key);
+            dns_line.append(&v6_val);
+        }
+        info_col.append(&dns_line);
+
+        row.append(&icon);
+        row.append(&info_col);
+
+        if let Some(primary_ip) = iface.ipv4_addrs.first() {
+            let clean_ip = primary_ip
+                .split('/')
+                .next()
+                .unwrap_or(primary_ip)
+                .trim()
+                .to_string();
+            let copy_tip = tr(locale, "复制 IPv4 地址", "Copy IPv4 Address");
+            let copy_btn = gtk4::Button::from_icon_name("edit-copy-symbolic");
+            copy_btn.add_css_class("nyx-icon-btn");
+            copy_btn.set_valign(gtk4::Align::Center);
+            copy_btn.set_tooltip_text(Some(copy_tip));
+            copy_btn.update_property(&[gtk4::accessible::Property::Label(copy_tip)]);
+            set_pointer(&copy_btn);
+            let coord_cp = coord.clone();
+            copy_btn.connect_clicked(move |btn| {
+                btn.display().clipboard().set_text(&clean_ip);
+                coord_cp.toast(&match locale {
+                    UiLocale::ZhCn => format!("已复制 IPv4 地址：{clean_ip}"),
+                    UiLocale::EnUs => format!("Copied IPv4 address: {clean_ip}"),
+                });
+            });
+            row.append(&copy_btn);
+        }
+
+        container.append(&row);
+    }
+}
+
+async fn probe_remote_panel_state() -> (RemoteSecurityReport, bool, bool) {
+    let (rep, sshd_inst, portal_ok) = tokio::join!(
+        probe_remote_and_security(),
+        tokio::task::spawn_blocking(|| is_remote_service_installed(RemoteServiceKind::Sshd)),
+        systemctl_is_active("xdg-desktop-portal.service", true)
+    );
+    (rep, sshd_inst.unwrap_or(false), portal_ok)
+}
+
+fn remote_service_tooltip(service: RemoteServiceKind, enable: bool, locale: UiLocale) -> &'static str {
+    match (service, enable, locale) {
+        (RemoteServiceKind::Sshd, true, UiLocale::ZhCn) => {
+            "通过 Polkit 授权启用并立即启动 sshd.service"
+        }
+        (RemoteServiceKind::Sshd, false, UiLocale::ZhCn) => {
+            "通过 Polkit 授权停用并关闭 sshd.service"
+        }
+        (RemoteServiceKind::Tailscaled, true, UiLocale::ZhCn) => {
+            "通过 Polkit 授权启用并立即启动 tailscaled.service"
+        }
+        (RemoteServiceKind::Tailscaled, false, UiLocale::ZhCn) => {
+            "通过 Polkit 授权停用并关闭 tailscaled.service"
+        }
+        (RemoteServiceKind::Sshd, true, UiLocale::EnUs) => {
+            "Enable and start sshd.service via Polkit"
+        }
+        (RemoteServiceKind::Sshd, false, UiLocale::EnUs) => {
+            "Disable and stop sshd.service via Polkit"
+        }
+        (RemoteServiceKind::Tailscaled, true, UiLocale::EnUs) => {
+            "Enable and start tailscaled.service via Polkit"
+        }
+        (RemoteServiceKind::Tailscaled, false, UiLocale::EnUs) => {
+            "Disable and stop tailscaled.service via Polkit"
+        }
+    }
+}
+
+fn remote_service_confirm_copy(
+    service: RemoteServiceKind,
+    enable: bool,
+    locale: UiLocale,
+) -> (&'static str, &'static str, &'static str) {
+    match (service, enable, locale) {
+        (RemoteServiceKind::Sshd, true, UiLocale::ZhCn) => (
+            "启用 SSH 远程登录服务？",
+            "将通过 Polkit 授权执行启用 sshd.service，允许远程通过 SSH 访问本机。是否继续？",
+            "授权启用",
+        ),
+        (RemoteServiceKind::Sshd, false, UiLocale::ZhCn) => (
+            "停用 SSH 远程登录服务？",
+            "将通过 Polkit 授权停用 sshd.service 并关闭入站 SSH 监听。是否继续？",
+            "授权停用",
+        ),
+        (RemoteServiceKind::Tailscaled, true, UiLocale::ZhCn) => (
+            "启用 Tailscale 组网守护？",
+            "将通过 Polkit 授权启用并立即启动 tailscaled.service 守护进程。是否继续？",
+            "授权启用",
+        ),
+        (RemoteServiceKind::Tailscaled, false, UiLocale::ZhCn) => (
+            "停用 Tailscale 组网守护？",
+            "将通过 Polkit 授权停用 tailscaled.service 并断开虚拟组网隧道。是否继续？",
+            "授权停用",
+        ),
+        (RemoteServiceKind::Sshd, true, UiLocale::EnUs) => (
+            "Enable SSH Server?",
+            "Requests Polkit authorization to enable and start sshd.service for remote SSH login. Continue?",
+            "Authorize & Enable",
+        ),
+        (RemoteServiceKind::Sshd, false, UiLocale::EnUs) => (
+            "Disable SSH Server?",
+            "Requests Polkit authorization to disable and stop sshd.service. Continue?",
+            "Authorize & Disable",
+        ),
+        (RemoteServiceKind::Tailscaled, true, UiLocale::EnUs) => (
+            "Enable Tailscale Daemon?",
+            "Requests Polkit authorization to enable and start tailscaled.service. Continue?",
+            "Authorize & Enable",
+        ),
+        (RemoteServiceKind::Tailscaled, false, UiLocale::EnUs) => (
+            "Disable Tailscale Daemon?",
+            "Requests Polkit authorization to disable and stop tailscaled.service. Continue?",
+            "Authorize & Disable",
+        ),
+    }
+}
+
+fn build_remote_service_action_button(
+    service: RemoteServiceKind,
+    active: bool,
+    container: &gtk4::Box,
+    rt: &StudioRuntime,
+    coord: &DomainCoordinator,
+    locale: UiLocale,
+) -> gtk4::Button {
+    let want_enable = !active;
+    let btn = gtk4::Button::with_label(if active {
+        tr(locale, "停用服务", "Disable")
+    } else {
+        tr(locale, "启用服务", "Enable")
+    });
+    if active {
+        btn.add_css_class("nyx-action-danger");
+    } else {
+        btn.add_css_class("nyx-pill-btn");
+    }
+    btn.set_valign(gtk4::Align::Center);
+    btn.set_sensitive(!rt.read_only_mode);
+    if rt.read_only_mode {
+        btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
+    } else {
+        btn.set_tooltip_text(Some(remote_service_tooltip(service, want_enable, locale)));
+    }
+    set_pointer(&btn);
+
+    let box_c = container.clone();
+    let rt_c = rt.clone();
+    let coord_c = coord.clone();
+    btn.connect_clicked(move |clicked| {
+        if rt_c.read_only_mode {
+            return;
+        }
+        let (heading, body, accept) = remote_service_confirm_copy(service, want_enable, locale);
+
+        let btn_run = clicked.clone();
+        let box_run = box_c.clone();
+        let rt_run = rt_c.clone();
+        let coord_run = coord_c.clone();
+
+        confirm_destructive(Some(clicked), heading, body, accept, move || {
+            btn_run.set_sensitive(false);
+            let btn_done = btn_run.clone();
+            let box_done = box_run.clone();
+            let rt_done = rt_run.clone();
+            let coord_done = coord_run.clone();
+
+            coord_run.spawn_scoped(
+                &rt_run,
+                async move {
+                    control_remote_service_via_polkit(service, want_enable).await?;
+                    Ok::<_, SystemOpsError>(probe_remote_panel_state().await)
+                },
+                move |res| {
+                    btn_done.set_sensitive(true);
+                    match res {
+                        Ok((rep, sshd_inst, portal_ok)) => {
+                            populate_remote_cards(
+                                &box_done,
+                                &rep,
+                                sshd_inst,
+                                Some(portal_ok),
+                                &rt_done,
+                                &coord_done,
+                                locale,
+                            );
+                            let msg = match (service, want_enable, locale) {
+                                (RemoteServiceKind::Sshd, true, UiLocale::ZhCn) => {
+                                    "已启用并启动 SSH 服务。"
+                                }
+                                (RemoteServiceKind::Sshd, false, UiLocale::ZhCn) => {
+                                    "已停用 SSH 服务。"
+                                }
+                                (RemoteServiceKind::Tailscaled, true, UiLocale::ZhCn) => {
+                                    "已启用并启动 Tailscale 服务。"
+                                }
+                                (RemoteServiceKind::Tailscaled, false, UiLocale::ZhCn) => {
+                                    "已停用 Tailscale 服务。"
+                                }
+                                (RemoteServiceKind::Sshd, true, UiLocale::EnUs) => {
+                                    "SSH service enabled and started."
+                                }
+                                (RemoteServiceKind::Sshd, false, UiLocale::EnUs) => {
+                                    "SSH service disabled."
+                                }
+                                (RemoteServiceKind::Tailscaled, true, UiLocale::EnUs) => {
+                                    "Tailscale service enabled and started."
+                                }
+                                (RemoteServiceKind::Tailscaled, false, UiLocale::EnUs) => {
+                                    "Tailscale service disabled."
+                                }
+                            };
+                            coord_done.toast(msg);
+                        }
+                        Err(SystemOpsError::PermissionDenied(_)) => {
+                            coord_done.toast(tr(
+                                locale,
+                                "已取消 Polkit 授权，远程服务状态未变更。",
+                                "Polkit authentication cancelled; service state unchanged.",
+                            ));
+                        }
+                        Err(err) => {
+                            let msg = match locale {
+                                UiLocale::ZhCn => format!("切换远程服务失败：{err}"),
+                                UiLocale::EnUs => format!("Failed toggling remote service: {err}"),
+                            };
+                            coord_done.toast(&msg);
+                        }
+                    }
+                },
+            );
+        });
+    });
+
+    btn
+}
+
 fn populate_remote_cards(
     container: &gtk4::Box,
     rep: &RemoteSecurityReport,
+    sshd_installed: bool,
     portal_ok: Option<bool>,
+    rt: &StudioRuntime,
+    coord: &DomainCoordinator,
     locale: UiLocale,
 ) {
     clear_box_children(container);
 
-    let ssh_badge = if rep.sshd_active {
+    let ssh_badge = if !sshd_installed {
+        (BadgeKind::Warn, tr(locale, "未安装", "Not installed"))
+    } else if rep.sshd_active {
         (BadgeKind::Ok, tr(locale, "运行中", "Active"))
     } else if rep.ssh_agent_socket_present {
         (BadgeKind::Neutral, tr(locale, "仅密钥代理", "Agent Only"))
@@ -725,23 +1478,126 @@ fn populate_remote_cards(
         None => (BadgeKind::Neutral, tr(locale, "检测中…", "Checking…")),
     };
 
+    let ssh_sub = if !sshd_installed {
+        tr(
+            locale,
+            "未安装 SSH 服务端 (sshd.service)，安装后可在此直接启停管理。",
+            "SSH server (sshd.service) is not installed on this system.",
+        )
+        .to_string()
+    } else {
+        match locale {
+            UiLocale::ZhCn => format!(
+                "sshd.service：{} · 密钥代理套接字：{}",
+                if rep.sshd_active { "运行中" } else { "未启用" },
+                if rep.ssh_agent_socket_present { "已挂载" } else { "未激活" }
+            ),
+            UiLocale::EnUs => format!(
+                "sshd.service: {} · SSH Agent Socket: {}",
+                if rep.sshd_active { "Active" } else { "Inactive" },
+                if rep.ssh_agent_socket_present { "Present" } else { "Inactive" }
+            ),
+        }
+    };
+
+    let ssh_action = if sshd_installed {
+        Some(build_remote_service_action_button(
+            RemoteServiceKind::Sshd,
+            rep.sshd_active,
+            container,
+            rt,
+            coord,
+            locale,
+        ))
+    } else {
+        None
+    };
+
+    let ts_action = if rep.tailscale_installed {
+        Some(build_remote_service_action_button(
+            RemoteServiceKind::Tailscaled,
+            rep.tailscale_active,
+            container,
+            rt,
+            coord,
+            locale,
+        ))
+    } else {
+        None
+    };
+
+    let portal_btn = gtk4::Button::with_label(tr(locale, "重启门户", "Restart Portal"));
+    portal_btn.add_css_class("nyx-pill-btn");
+    portal_btn.set_valign(gtk4::Align::Center);
+    portal_btn.set_sensitive(!rt.read_only_mode);
+    if rt.read_only_mode {
+        portal_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
+    } else {
+        portal_btn.set_tooltip_text(Some(tr(
+            locale,
+            "重启用户态 xdg-desktop-portal.service 以恢复屏幕共享",
+            "Restart user xdg-desktop-portal.service to recover screen sharing",
+        )));
+    }
+    set_pointer(&portal_btn);
+    {
+        let box_c = container.clone();
+        let rt_c = rt.clone();
+        let coord_c = coord.clone();
+        portal_btn.connect_clicked(move |btn| {
+            if rt_c.read_only_mode {
+                return;
+            }
+            btn.set_sensitive(false);
+            let btn_done = btn.clone();
+            let box_done = box_c.clone();
+            let rt_done = rt_c.clone();
+            let coord_done = coord_c.clone();
+            coord_c.spawn_scoped(
+                &rt_c,
+                async move {
+                    restart_xdg_portal_user().await?;
+                    Ok::<_, SystemOpsError>(probe_remote_panel_state().await)
+                },
+                move |res| {
+                    btn_done.set_sensitive(true);
+                    match res {
+                        Ok((rep, sshd_inst, portal_ok)) => {
+                            populate_remote_cards(
+                                &box_done,
+                                &rep,
+                                sshd_inst,
+                                Some(portal_ok),
+                                &rt_done,
+                                &coord_done,
+                                locale,
+                            );
+                            coord_done.toast(tr(
+                                locale,
+                                "桌面共享门户已重启。",
+                                "Desktop sharing portal restarted.",
+                            ));
+                        }
+                        Err(err) => {
+                            let msg = match locale {
+                                UiLocale::ZhCn => format!("重启桌面共享门户失败：{err}"),
+                                UiLocale::EnUs => format!("Failed restarting desktop portal: {err}"),
+                            };
+                            coord_done.toast(&msg);
+                        }
+                    }
+                },
+            );
+        });
+    }
+
     let items = [
         (
             "network-server-symbolic",
             tr(locale, "SSH 安全远程服务与密钥代理", "SSH Daemon & Key Agent"),
-            match locale {
-                UiLocale::ZhCn => format!(
-                    "sshd.service：{} · 密钥代理套接字：{}",
-                    if rep.sshd_active { "运行中" } else { "未启用" },
-                    if rep.ssh_agent_socket_present { "已挂载" } else { "未激活" }
-                ),
-                UiLocale::EnUs => format!(
-                    "sshd.service: {} · SSH Agent Socket: {}",
-                    if rep.sshd_active { "Active" } else { "Inactive" },
-                    if rep.ssh_agent_socket_present { "Present" } else { "Inactive" }
-                ),
-            },
+            ssh_sub,
             ssh_badge,
+            ssh_action,
         ),
         (
             "network-vpn-symbolic",
@@ -759,6 +1615,7 @@ fn populate_remote_cards(
                 ),
             },
             ts_badge,
+            ts_action,
         ),
         (
             "video-display-symbolic",
@@ -774,10 +1631,11 @@ fn populate_remote_cards(
             )
             .to_string(),
             portal_badge,
+            Some(portal_btn),
         ),
     ];
 
-    for (icon_name, title_txt, sub_txt, (badge_kind, badge_text)) in items {
+    for (icon_name, title_txt, sub_txt, (badge_kind, badge_text), action_btn) in items {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         row.add_css_class("nyx-subcard");
         let icon = safe_icon(Some(icon_name), "network-wired-activated-symbolic");
@@ -796,11 +1654,15 @@ fn populate_remote_cards(
         col.append(&s);
 
         let badge = gtk4::Label::new(None);
+        badge.set_valign(gtk4::Align::Center);
         set_badge_state(&badge, badge_kind, badge_text);
 
         row.append(&icon);
         row.append(&col);
         row.append(&badge);
+        if let Some(btn) = action_btn {
+            row.append(&btn);
+        }
         container.append(&row);
     }
 }
@@ -823,6 +1685,7 @@ fn security_badge_str(sec: WifiSecurity, locale: UiLocale) -> &'static str {
 type NetUiRendererSlot = Rc<RefCell<Option<Rc<dyn Fn(Option<&NetworkStatus>, &[WifiAccessPoint])>>>>;
 type BtUiRendererSlot = Rc<RefCell<Option<Rc<dyn Fn(&BluetoothSnapshot)>>>>;
 
+#[allow(clippy::too_many_arguments)]
 fn rebuild_wifi_list(
     container: &gtk4::Box,
     aps: &[WifiAccessPoint],
@@ -830,6 +1693,7 @@ fn rebuild_wifi_list(
     feedback_lbl: &gtk4::Label,
     coord: &DomainCoordinator,
     net_slot: &NetUiRendererSlot,
+    refresh_ifaces: &Rc<dyn Fn()>,
     locale: UiLocale,
 ) {
     clear_box_children(container);
@@ -944,6 +1808,7 @@ fn rebuild_wifi_list(
         let rev_c = pass_revealer.clone();
         let coord_c = coord.clone();
         let slot_c = Rc::clone(net_slot);
+        let refresh_c = Rc::clone(refresh_ifaces);
 
         action_btn.connect_clicked(move |btn| {
             if is_active {
@@ -955,6 +1820,7 @@ fn rebuild_wifi_list(
                 let fb_done = fb_c.clone();
                 let coord_done = coord_c.clone();
                 let slot_done = Rc::clone(&slot_c);
+                let refresh_done = Rc::clone(&refresh_c);
                 rt_c.spawn_on_main(
                     async move {
                         let nm = NetworkManagerClient::connect_system()
@@ -975,6 +1841,7 @@ fn rebuild_wifi_list(
                                 if let Some(ref f) = *slot_done.borrow() {
                                     f(st.as_ref(), &aps);
                                 }
+                                refresh_done();
                             }
                             Err(err) => {
                                 let msg = match locale {
@@ -997,6 +1864,7 @@ fn rebuild_wifi_list(
                 let fb_done = fb_c.clone();
                 let coord_done = coord_c.clone();
                 let slot_done = Rc::clone(&slot_c);
+                let refresh_done = Rc::clone(&refresh_c);
                 rt_c.spawn_on_main(
                     async move {
                         let nm = NetworkManagerClient::connect_system()
@@ -1019,6 +1887,7 @@ fn rebuild_wifi_list(
                                 if let Some(ref f) = *slot_done.borrow() {
                                     f(st.as_ref(), &aps);
                                 }
+                                refresh_done();
                             }
                             Err(err) => {
                                 let msg = match locale {
@@ -1043,6 +1912,7 @@ fn rebuild_wifi_list(
         let rev_psk = pass_revealer;
         let coord_psk = coord.clone();
         let slot_psk = Rc::clone(net_slot);
+        let refresh_psk = Rc::clone(refresh_ifaces);
         confirm_conn_btn.connect_clicked(move |btn| {
             if rt_psk.read_only_mode {
                 return;
@@ -1058,6 +1928,7 @@ fn rebuild_wifi_list(
             let btn_done = btn.clone();
             let coord_done = coord_psk.clone();
             let slot_done = Rc::clone(&slot_psk);
+            let refresh_done = Rc::clone(&refresh_psk);
             fb_done.set_text(tr(locale, "正在验证并连接无线网络…", "Authenticating Wi-Fi..."));
             rt_psk.spawn_on_main(
                 async move {
@@ -1083,6 +1954,7 @@ fn rebuild_wifi_list(
                             if let Some(ref f) = *slot_done.borrow() {
                                 f(st.as_ref(), &aps);
                             }
+                            refresh_done();
                         }
                         Err(err) => {
                             entry_done.add_css_class("error");
@@ -1476,5 +2348,56 @@ mod tests {
         assert_eq!(security_badge_str(WifiSecurity::Wpa3, UiLocale::EnUs), "WPA3-SAE");
         assert_eq!(security_badge_str(WifiSecurity::Enterprise, UiLocale::ZhCn), "企业认证");
         assert_eq!(security_badge_str(WifiSecurity::Enterprise, UiLocale::EnUs), "802.1X");
+    }
+
+    #[test]
+    fn dns_presets_and_interface_kinds_pass_single_language_copy_audit() {
+        use selandia_design::{UiLocale as DesignLocale, validate_single_language_copy};
+
+        for (ipc_loc, des_loc) in [
+            (UiLocale::ZhCn, DesignLocale::ZhCn),
+            (UiLocale::EnUs, DesignLocale::EnUs),
+        ] {
+            for preset in DnsPreset::ALL {
+                assert_eq!(
+                    validate_single_language_copy(des_loc, dns_preset_button_label(preset, ipc_loc)),
+                    Ok(())
+                );
+                assert_eq!(
+                    validate_single_language_copy(des_loc, dns_preset_tooltip(preset, ipc_loc)),
+                    Ok(())
+                );
+            }
+            for kind in ["ethernet", "wifi", "bridge", "wireguard", "vpn", "tun", "dns", "other"] {
+                assert_eq!(
+                    validate_single_language_copy(des_loc, interface_kind_label(kind, ipc_loc)),
+                    Ok(())
+                );
+            }
+            for svc in RemoteServiceKind::ALL {
+                for enable in [true, false] {
+                    assert_eq!(
+                        validate_single_language_copy(
+                            des_loc,
+                            remote_service_tooltip(svc, enable, ipc_loc)
+                        ),
+                        Ok(())
+                    );
+                    let (h, b, a) = remote_service_confirm_copy(svc, enable, ipc_loc);
+                    for s in [h, b, a] {
+                        assert_eq!(validate_single_language_copy(des_loc, s), Ok(()));
+                    }
+                }
+            }
+            for extra in [
+                tr(ipc_loc, "当前无活跃网络连接可修改 DNS", "No active NetworkManager connection available"),
+                tr(ipc_loc, "未安装 SSH 服务端 (sshd.service)，安装后可在此直接启停管理。", "SSH server (sshd.service) is not installed on this system."),
+                tr(ipc_loc, "重启门户", "Restart Portal"),
+                tr(ipc_loc, "重启用户态 xdg-desktop-portal.service 以恢复屏幕共享", "Restart user xdg-desktop-portal.service to recover screen sharing"),
+                tr(ipc_loc, "桌面共享门户已重启。", "Desktop sharing portal restarted."),
+            ] {
+                assert_eq!(validate_single_language_copy(des_loc, extra), Ok(()));
+            }
+        }
     }
 }
