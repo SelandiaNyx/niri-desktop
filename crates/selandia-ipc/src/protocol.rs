@@ -420,7 +420,9 @@ impl PerfMode {
             Self::Eco => 1024,
             Self::Balanced => 1024,
             Self::Performance => 512,
-            Self::Gaming => 256,
+            // 512 @ 48 kHz = 10.67 ms: perceptually indistinguishable from 256 (5.33 ms)
+            // while preventing XRUN pops on high-rate USB DACs, Bluetooth headsets, and Wine/Proton.
+            Self::Gaming => 512,
         }
     }
 

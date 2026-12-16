@@ -228,11 +228,11 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::AudioCapture,
             card_id: "audio-input-quantum",
-            zh: "麦克风输入与 PipeWire 低延迟采样帧",
-            en: "Input Microphones & PipeWire Low-Latency Quantum",
-            sub_zh: "管理录音输入设备并切换 256 / 512 / 1024 采样缓冲帧",
-            sub_en: "Select microphone input sources and lock PipeWire 256 / 512 / 1024 clock quantum",
-            kw: "microphone mic input source pipewire quantum latency 256 512 1024 麦克风 录音 延迟 采样帧",
+            zh: "麦克风输入、PipeWire 采样帧与 USB 防爆音保护",
+            en: "Input Microphones, PipeWire Quantum & USB Anti-Crackle Guard",
+            sub_zh: "管理录音输入设备、切换采样缓冲帧并开启高采样率 USB 与游戏防爆音保护",
+            sub_en: "Select microphones, set PipeWire clock quantum, and toggle high-rate USB/game anti-crackle guard",
+            kw: "microphone mic input source pipewire quantum latency 256 512 1024 usb 192khz headroom xrun crackle pop wine 麦克风 录音 延迟 采样帧 爆音 杂音 断流 缓冲 防爆音",
         },
         StaticCardSpec {
             tab: StudioTab::AudioCapture,

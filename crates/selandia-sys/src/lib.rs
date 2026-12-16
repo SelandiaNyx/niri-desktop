@@ -17,6 +17,7 @@
 pub mod ai;
 pub mod apps_and_store;
 pub mod audio;
+pub mod audio_guard;
 pub mod autostart;
 pub mod brightness;
 pub mod capture;
@@ -50,6 +51,15 @@ pub use apps_and_store::{
 pub use audio::{
     AudioController, AudioError, AudioSnapshot, PipeWireClockSettings, SinkInfo, SinkInputInfo,
     SourceInfo, pulse_library_version,
+};
+pub use audio_guard::{
+    AudioGuardApplyOutcome, AudioGuardStatus, PIPEWIRE_PULSE_WINE_GUARD_REL,
+    UsbAudioSinkGuardInfo, WIREPLUMBER_USB_GUARD_REL, apply_audio_xrun_guard,
+    compute_usb_headroom_for_rate, default_pipewire_pulse_wine_guard_path,
+    default_wireplumber_usb_guard_path, parse_pw_dump_high_rate_usb_sinks,
+    parse_pw_top_xrun_errors, probe_audio_xrun_guard_status,
+    render_pipewire_pulse_wine_guard_conf, render_wireplumber_usb_guard_conf,
+    write_audio_xrun_guard_files_in,
 };
 pub use autostart::{
     ALLOWED_CONTAINER_RUNTIME_UNITS, AutostartEntry, HostFirewallBackend,

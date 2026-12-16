@@ -16,12 +16,12 @@ use gtk4::prelude::*;
 use selandia_design::tr;
 use selandia_ipc::{DaemonRequest, UiLocale};
 use selandia_sys::{
-    AudioSnapshot, CaptureError, PickedColorSwatch, RecordCodec, RecordFps, RecordTarget,
-    ScreenRecorderConfig, ScreenRecorderController, ScreenshotTarget, SinkInfo, SinkInputInfo,
-    SourceInfo, StateStore, capture_region_screenshot, default_color_swatches_json_path,
-    default_recordings_dir, default_state_db_path, is_selandia_capture_available,
-    load_swatches_json, pulse_library_version, record_picked_color_swatch, run_screen_ocr,
-    trigger_niri_screenshot,
+    AudioGuardStatus, AudioSnapshot, CaptureError, PickedColorSwatch, RecordCodec, RecordFps,
+    RecordTarget, ScreenRecorderConfig, ScreenRecorderController, ScreenshotTarget, SinkInfo,
+    SinkInputInfo, SourceInfo, StateStore, apply_audio_xrun_guard, capture_region_screenshot,
+    default_color_swatches_json_path, default_recordings_dir, default_state_db_path,
+    is_selandia_capture_available, load_swatches_json, probe_audio_xrun_guard_status,
+    pulse_library_version, record_picked_color_swatch, run_screen_ocr, trigger_niri_screenshot,
 };
 
 use crate::domains::{
@@ -285,6 +285,170 @@ pub fn build_audio_capture_domain(
     }
 
     in_body.append(&quantum_row);
+
+    // Universal High-Rate USB & Gaming Anti-Crackle Guard (Rule 1 + Rule 2)
+    let guard_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    guard_row.add_css_class("nyx-subcard");
+    guard_row.set_hexpand(true);
+
+    let guard_text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+    guard_text_col.set_hexpand(true);
+
+    let guard_title_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let guard_title = gtk4::Label::new(Some(tr(
+        loc,
+        "高采样率 USB 与游戏防爆音保护",
+        "High-Rate USB & Gaming Anti-Crackle Guard",
+    )));
+    guard_title.add_css_class("nyx-nav-title");
+    guard_title.set_halign(gtk4::Align::Start);
+
+    let guard_badge = gtk4::Label::new(Some(tr(loc, "检测中", "Probing")));
+    guard_badge.add_css_class("nyx-badge");
+    guard_badge.add_css_class("nyx-tabular");
+    guard_title_row.append(&guard_title);
+    guard_title_row.append(&guard_badge);
+
+    let guard_desc = gtk4::Label::new(Some(tr(
+        loc,
+        "自动按 USB 硬件采样率等比扩展 ALSA 缓冲余量，并为 Wine 游戏设置 10.7ms 安全底线。",
+        "Proportionally scales ALSA headroom for >= 96 kHz USB sinks (~10.7 ms) and sets a 512/48000 floor for Wine/games.",
+    )));
+    guard_desc.add_css_class("nyx-caption");
+    guard_desc.set_halign(gtk4::Align::Start);
+    guard_desc.set_wrap(true);
+    guard_desc.set_xalign(0.0);
+
+    let guard_hw_lbl = gtk4::Label::new(None);
+    guard_hw_lbl.add_css_class("nyx-caption");
+    guard_hw_lbl.add_css_class("nyx-tabular");
+    guard_hw_lbl.add_css_class("nyx-user-content");
+    guard_hw_lbl.set_halign(gtk4::Align::Start);
+    guard_hw_lbl.set_wrap(true);
+    guard_hw_lbl.set_xalign(0.0);
+    guard_hw_lbl.set_visible(false);
+
+    guard_text_col.append(&guard_title_row);
+    guard_text_col.append(&guard_desc);
+    guard_text_col.append(&guard_hw_lbl);
+
+    let guard_switch = gtk4::Switch::new();
+    guard_switch.set_valign(gtk4::Align::Center);
+    guard_switch.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "高采样率 USB 与游戏防爆音保护开关",
+        "High-rate USB and gaming anti-crackle guard switch",
+    ))]);
+    set_pointer(&guard_switch);
+    if runtime.read_only_mode {
+        guard_switch.set_sensitive(false);
+        guard_switch.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+    }
+
+    guard_row.append(&guard_text_col);
+    guard_row.append(&guard_switch);
+    in_body.append(&guard_row);
+
+    let guard_suppress = Rc::new(Cell::new(false));
+    let render_guard_status = {
+        let badge_w = guard_badge.clone();
+        let hw_w = guard_hw_lbl.clone();
+        let sw_w = guard_switch.clone();
+        let sup = Rc::clone(&guard_suppress);
+        Rc::new(move |st: &AudioGuardStatus| {
+            sup.set(true);
+            sw_w.set_active(st.is_enabled());
+            sup.set(false);
+            let (kind, badge_txt) = format_audio_guard_badge(st, loc);
+            set_badge_state(&badge_w, kind, badge_txt);
+            if let Some(hw_summary) = format_audio_guard_hw_summary(st, loc) {
+                hw_w.set_text(&hw_summary);
+                hw_w.set_visible(true);
+            } else {
+                hw_w.set_visible(false);
+            }
+        })
+    };
+
+    if !runtime.read_only_mode {
+        let rt_init = runtime.clone();
+        let render_init = Rc::clone(&render_guard_status);
+        coord.spawn_scoped(&rt_init, probe_audio_xrun_guard_status(), move |st| {
+            render_init(&st);
+        });
+    } else {
+        set_badge_state(&guard_badge, BadgeKind::Neutral, tr(loc, "预览模式", "Preview"));
+    }
+
+    {
+        let rt = runtime.clone();
+        let coord_c = coord.clone();
+        let sup = Rc::clone(&guard_suppress);
+        let render_fn = Rc::clone(&render_guard_status);
+        let c_badge = clock_badge.clone();
+        let all_q = Rc::clone(&quantum_btns_rc);
+        guard_switch.connect_state_set(move |sw, active| {
+            if sup.get() || rt.read_only_mode {
+                return glib::Propagation::Proceed;
+            }
+            sw.set_sensitive(false);
+            let sw_done = sw.clone();
+            let render_done = Rc::clone(&render_fn);
+            let coord_done = coord_c.clone();
+            let audio_c = rt.audio.clone();
+            let c_badge_done = c_badge.clone();
+            let all_q_done = Rc::clone(&all_q);
+            rt.spawn_on_main(
+                async move {
+                    let res = apply_audio_xrun_guard(active)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let st = probe_audio_xrun_guard_status().await;
+                    let snap = audio_c.refresh_snapshot().await.ok();
+                    (res, st, snap)
+                },
+                move |(res, st, snap_opt)| {
+                    sw_done.set_sensitive(true);
+                    render_done(&st);
+                    if let Some(s) = snap_opt {
+                        let q = s.clock.force_quantum.or(s.clock.quantum).unwrap_or(1024);
+                        let r = s.clock.rate.unwrap_or(48_000);
+                        c_badge_done.set_text(&format!("{q} · {r}Hz"));
+                        for (opt, b) in all_q_done.iter() {
+                            b.set_label(&format_quantum_choice_label(*opt, r, loc));
+                            set_pill_active(b, *opt == s.clock.force_quantum);
+                        }
+                    }
+                    match res {
+                        Ok(outcome) => {
+                            let msg = if outcome.enabled {
+                                tr(
+                                    loc,
+                                    "已开启防爆音保护并重载 PipeWire 音频服务。",
+                                    "Enabled anti-crackle guard and reloaded PipeWire audio services.",
+                                )
+                            } else {
+                                tr(
+                                    loc,
+                                    "已关闭防爆音保护并恢复默认音频配置。",
+                                    "Disabled anti-crackle guard and restored default audio configuration.",
+                                )
+                            };
+                            coord_done.toast(msg);
+                        }
+                        Err(err) => {
+                            coord_done.toast(&match loc {
+                                UiLocale::ZhCn => format!("更新音频防爆音保护失败：{err}"),
+                                UiLocale::EnUs => format!("Failed updating audio guard: {err}"),
+                            });
+                        }
+                    }
+                },
+            );
+            glib::Propagation::Proceed
+        });
+    }
+
     page.append(&in_card);
 
     // ========================================================================
@@ -2040,6 +2204,41 @@ fn clamp_volume_percent(raw: f64) -> u16 {
     raw.round().clamp(0.0, 150.0) as u16
 }
 
+fn format_audio_guard_badge(st: &AudioGuardStatus, loc: UiLocale) -> (BadgeKind, &'static str) {
+    if st.has_underbuffered_high_rate_usb() {
+        (BadgeKind::Warn, tr(loc, "建议开启", "Recommended"))
+    } else if st.is_enabled() {
+        (BadgeKind::Ok, tr(loc, "已保护", "Protected"))
+    } else {
+        (BadgeKind::Neutral, tr(loc, "默认缓冲", "Default"))
+    }
+}
+
+fn format_audio_guard_hw_summary(st: &AudioGuardStatus, loc: UiLocale) -> Option<String> {
+    if st.high_rate_usb_sinks.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = st
+        .high_rate_usb_sinks
+        .iter()
+        .map(|s| {
+            let khz = f64::from(s.hardware_rate_hz) / 1000.0;
+            let ms = s.current_headroom_ms();
+            match loc {
+                UiLocale::ZhCn => format!(
+                    "{} ({:.0} kHz · 余量 {:.1} ms · 断流 {})",
+                    s.display_name, khz, ms, s.xrun_errors
+                ),
+                UiLocale::EnUs => format!(
+                    "{} ({:.0} kHz · headroom {:.1} ms · ERR {})",
+                    s.display_name, khz, ms, s.xrun_errors
+                ),
+            }
+        })
+        .collect();
+    Some(parts.join(" · "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2118,6 +2317,35 @@ mod tests {
                 (false, false, false),
             ] {
                 let (_kind, txt) = format_ocr_engine_badge(native, tess, chi, loc);
+                assert_eq!(selandia_design::validate_single_language_copy(d_loc, txt), Ok(()));
+            }
+            for (wp, pulse, underbuf) in [
+                (false, false, false),
+                (true, true, false),
+                (false, false, true),
+            ] {
+                let st = AudioGuardStatus {
+                    wireplumber_guard_installed: wp,
+                    pulse_wine_guard_installed: pulse,
+                    wireplumber_conf_path: std::path::PathBuf::from("/tmp/wp.conf"),
+                    pipewire_pulse_conf_path: std::path::PathBuf::from("/tmp/pw.conf"),
+                    high_rate_usb_sinks: if underbuf {
+                        vec![selandia_sys::UsbAudioSinkGuardInfo {
+                            node_name: "alsa_output.usb-Test-00.analog-stereo".into(),
+                            display_name: "Test USB DAC".into(),
+                            hardware_rate_hz: 192_000,
+                            current_headroom: 512,
+                            current_period_size: 512,
+                            recommended_headroom: 2048,
+                            recommended_period_size: 1024,
+                            xrun_errors: 10,
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    total_usb_xruns: if underbuf { 10 } else { 0 },
+                };
+                let (_kind, txt) = format_audio_guard_badge(&st, loc);
                 assert_eq!(selandia_design::validate_single_language_copy(d_loc, txt), Ok(()));
             }
         }

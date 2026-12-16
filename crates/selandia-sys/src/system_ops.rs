@@ -5820,6 +5820,32 @@ impl ConfigFilesManager {
                 "文件选择器、屏幕共享与密钥环后端路由",
                 "File chooser, screencast, and secret keyring portal routing",
             ),
+            mk(
+                "app.wireplumber_usb_guard",
+                ConfigCategory::DesktopApps,
+                ConfigSyntaxKind::PlainText,
+                self.xdg_config_dir
+                    .join(crate::audio_guard::WIREPLUMBER_USB_GUARD_REL),
+                false,
+                false,
+                "WirePlumber 高采样率 USB 防爆音规则",
+                "WirePlumber High-Rate USB Audio Guard",
+                "按 USB 硬件采样率等比扩展 ALSA 缓冲余量的受管规则",
+                "Rate-proportional ALSA headroom rules for >= 96 kHz USB audio sinks",
+            ),
+            mk(
+                "app.pipewire_pulse_wine_guard",
+                ConfigCategory::DesktopApps,
+                ConfigSyntaxKind::PlainText,
+                self.xdg_config_dir
+                    .join(crate::audio_guard::PIPEWIRE_PULSE_WINE_GUARD_REL),
+                false,
+                false,
+                "PipeWire 游戏音频缓冲底线",
+                "PipeWire-Pulse Wine/Game Audio Floor",
+                "为 Wine 与游戏音频流设定 512/48000 安全缓冲下限",
+                "Minimum 512/48000 (10.67 ms) PipeWire-Pulse buffer floor for Wine and games",
+            ),
             // 3. System /etc Configurations (Polkit Admin-Authorized or Read-Only Guard)
             mk(
                 "etc.pacman",
@@ -6764,7 +6790,7 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
     let (
         (kdl_sev, kdl_zh, kdl_en),
         sync_res,
-        (pw_ok, wp_ok, portal_ok, sec, polkitd_ok),
+        (pw_ok, wp_ok, portal_ok, sec, polkitd_ok, audio_guard),
     ) = tokio::join!(layer1_fut, sync_probes_fut, async {
         tokio::join!(
             systemctl_is_active("pipewire.service", true),
@@ -6772,6 +6798,7 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
             systemctl_is_active("xdg-desktop-portal.service", true),
             probe_remote_and_security(),
             systemctl_is_active("polkit.service", false),
+            crate::audio_guard::probe_audio_xrun_guard_status(),
         )
     });
 
@@ -6890,7 +6917,22 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
     });
 
     // --- Layer 3: Audio PipeWire ---
-    let audio_ok = pw_ok && wp_ok && pulse_ver != "unknown";
+    let usb_audio_underbuffered = audio_guard.has_underbuffered_high_rate_usb();
+    let audio_ok = pw_ok && wp_ok && pulse_ver != "unknown" && !usb_audio_underbuffered;
+    let audio_usb_suffix_zh = if usb_audio_underbuffered {
+        "，高采样率 USB 缓冲：偏低"
+    } else if !audio_guard.high_rate_usb_sinks.is_empty() {
+        "，高采样率 USB 缓冲：已保护"
+    } else {
+        ""
+    };
+    let audio_usb_suffix_en = if usb_audio_underbuffered {
+        ", high-rate USB headroom: low"
+    } else if !audio_guard.high_rate_usb_sinks.is_empty() {
+        ", high-rate USB headroom: protected"
+    } else {
+        ""
+    };
     items.push(HealthAuditItem {
         layer_index: 3,
         layer_zh: "PipeWire 音频管线".to_string(),
@@ -6903,19 +6945,29 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
             AuditSeverity::Warn
         },
         detail_zh: format!(
-            "PipeWire：{}，WirePlumber：{}，libpulse {}",
+            "PipeWire：{}，WirePlumber：{}，libpulse {}{}",
             if pw_ok { "运行中" } else { "未运行" },
             if wp_ok { "运行中" } else { "未运行" },
-            pulse_ver
+            pulse_ver,
+            audio_usb_suffix_zh
         ),
         detail_en: format!(
-            "PipeWire: {}, WirePlumber: {}, libpulse {}",
+            "PipeWire: {}, WirePlumber: {}, libpulse {}{}",
             if pw_ok { "active" } else { "inactive" },
             if wp_ok { "active" } else { "inactive" },
-            pulse_ver
+            pulse_ver,
+            audio_usb_suffix_en
         ),
-        hint_zh: String::new(),
-        hint_en: String::new(),
+        hint_zh: if usb_audio_underbuffered {
+            "检测到高采样率 USB 音频设备缓冲余量偏低，建议在音频页面开启防爆音保护".to_string()
+        } else {
+            String::new()
+        },
+        hint_en: if usb_audio_underbuffered {
+            "High-sample-rate USB audio sink has <8ms ALSA headroom; enable the Anti-Crackle Guard in Audio & Capture".to_string()
+        } else {
+            String::new()
+        },
     });
 
     // --- Layer 4: Portal & D-Bus ---

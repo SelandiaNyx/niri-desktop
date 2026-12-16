@@ -39,11 +39,11 @@ pub fn perf_mode_copy(mode: PerfMode, locale: UiLocale) -> (&'static str, &'stat
         (PerfMode::Eco, UiLocale::ZhCn) => ("节能", "低温静音与长续航优先", "eco"),
         (PerfMode::Balanced, UiLocale::ZhCn) => ("均衡", "日常办公与能效动态平衡", "balanced"),
         (PerfMode::Performance, UiLocale::ZhCn) => ("性能", "高频响应与 512 采样帧低延迟", "performance"),
-        (PerfMode::Gaming, UiLocale::ZhCn) => ("游戏", "满血释放、VRR 与 256 采样帧", "gaming"),
+        (PerfMode::Gaming, UiLocale::ZhCn) => ("游戏", "满血释放、按需 VRR 与 512 采样帧", "gaming"),
         (PerfMode::Eco, UiLocale::EnUs) => ("Eco", "Cool acoustics and power efficiency", "eco"),
         (PerfMode::Balanced, UiLocale::EnUs) => ("Balanced", "Adaptive everyday responsiveness", "balanced"),
         (PerfMode::Performance, UiLocale::EnUs) => ("Performance", "Sustained boost and 512-frame audio", "performance"),
-        (PerfMode::Gaming, UiLocale::EnUs) => ("Gaming", "Maximum clocks, VRR, and 256-frame audio", "gaming"),
+        (PerfMode::Gaming, UiLocale::EnUs) => ("Gaming", "Maximum clocks, VRR, and 512-frame audio", "gaming"),
     }
 }
 
