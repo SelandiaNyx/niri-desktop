@@ -1,3 +1,12 @@
+//! Direct C ABI bindings and safe sync/async wrappers for Linux-PAM (`libpam.so`).
+//!
+//! Exposes `PAM_SERVICE_CANDIDATES` (`["selandia-lock", "swaylock", "login"]`), `resolve_pam_service`,
+//! `current_username`, `verify_user_password` / `verify_user_password_async`, and `authenticate_current_user`
+//! for `selandia-lock` and the Polkit agent.
+//! Does NOT own Wayland lock surfaces (`selandia-lock`) or D-Bus Polkit agent registration (`dbus_services.rs`).
+//! Security invariants: `ZeroizingBytes` and `secure_zero_slice` wipe secret buffers with volatile writes
+//! + `SeqCst` fences on drop/error, strip embedded NULs, and redact `Debug` output.
+
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::path::Path;
 use std::ptr;

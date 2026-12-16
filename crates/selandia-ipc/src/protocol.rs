@@ -1,3 +1,11 @@
+//! Canonical IPC wire schema (`PROTOCOL_VERSION = 1`) shared by `selandia-shell`, `selandia-ctl`, and `selandia-studio`.
+//!
+//! Defines `default_socket_path` (`$XDG_RUNTIME_DIR/selandia-shell.sock`), `UiLocale`, `DockEdge`,
+//! `StudioTab` (all 10 Studio domains), `PerfMode`, `MediaCommand`, `OsdPayload`, `ShellSurface`,
+//! `MonkeyAction`, `ShellStateSnapshot`, `DaemonRequest`, `DaemonResponse`, `DaemonEvent`, and RPC envelopes.
+//! Does NOT own wire byte framing (`framing.rs`), Unix socket transport (`transport.rs`), or daemon handlers.
+//! Invariant: pure serializable types and slug/locale parsers with backward-compatible serde aliases.
+
 use std::env;
 use std::fmt;
 use std::path::PathBuf;

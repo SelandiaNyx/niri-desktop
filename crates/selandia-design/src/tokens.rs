@@ -1,3 +1,11 @@
+//! Core design-system token schema and contrast-verified `ResolvedTheme` solver.
+//!
+//! Defines `ColorMode`, `EyeCareMode`, `CornerProfile` / `CornerGeometry`, `ElevationTokens`,
+//! `TypographyPairing`, `RawPalette`, `DesignPreset`, `SemanticRoles`, and `spacing` constants.
+//! `DesignPreset::resolve_with_overrides` enforces WCAG AAA/AA ink contrast across all surface
+//! elevations while clamping opacity (`0.65..=1.00`) and font scale (`0.85..=1.35`).
+//! Does NOT own the preset catalog (`presets.rs`), CSS emission (`gtk_css.rs`), or file I/O (`writers.rs`).
+
 use serde::{Deserialize, Serialize};
 
 use crate::contrast::{AnsiPalette, AnsiSeed, Rgb, WCAG_AA_NORMAL, WCAG_AAA_NORMAL};

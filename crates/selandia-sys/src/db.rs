@@ -1,3 +1,11 @@
+//! SQLite WAL persistence (`StateStore`), pure-Rust FIPS 180-4 `Sha256Hasher`, and image header sniffer.
+//!
+//! Stores bounded ring buffers and history under `$XDG_STATE_HOME/selandia-niri/shell.db`:
+//! `clipboard_entries` (500), `notifications` (500), `app_frecency`, `ai_conversations` / `ai_messages`,
+//! `color_swatches` (24), and `notification_rules`, plus header-only `sniff_image_dimensions` (PNG/WebP/JPEG).
+//! Does NOT own XDG `.desktop` scanning (`apps_and_store.rs`) or AI HTTP streaming (`ai.rs`).
+//! Safety invariants: bounds `text_preview` to 512 chars and streams SHA-256 over fixed stack buffers.
+
 use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};

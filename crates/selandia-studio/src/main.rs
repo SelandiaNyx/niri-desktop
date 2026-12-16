@@ -1,3 +1,9 @@
+//! Binary entrypoint for `selandia-studio`, the All-in-One GTK4 OS configuration and runtime hub.
+//!
+//! Parses CLI options via `selandia_studio::parse_studio_cli` and launches the GTK4 application
+//! via `selandia_studio::run_studio`, mapping bad CLI arguments to exit code `2` and runtime errors to `1`.
+//! Does NOT own the 10 Studio UI domains (`domains/`), styling (`style.rs`), or `selandia-sys` backends.
+
 use std::env;
 use std::process;
 

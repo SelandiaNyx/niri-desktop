@@ -1,3 +1,10 @@
+//! Static catalog of 18 curated dual-polarity (`dark` / `light`) `DesignPreset` definitions.
+//!
+//! Exposes `PRESETS`, `default_preset`, `all_presets`, and `find_preset` (supporting legacy aliases),
+//! pairing `CornerProfile`, `ElevationTokens`, `TypographyPairing`, and `RawPalette` seeds.
+//! Does NOT own contrast enforcement (`tokens.rs`), CSS generation (`gtk_css.rs`), or theme file writes
+//! (`writers.rs`). Unknown preset IDs safely fall back via `default_preset()` without panicking.
+
 use crate::contrast::Rgb;
 use crate::tokens::{
     CornerProfile, DesignPreset, ElevationTokens, RawPalette, TypographyPairing,

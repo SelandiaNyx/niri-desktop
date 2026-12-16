@@ -1,3 +1,11 @@
+//! Asynchronous Tokio Unix-domain socket client and multi-client server transport.
+//!
+//! Provides `IpcClient` (request-ID-correlated RPC and oneshot CLI helpers with bounded timeouts),
+//! `IpcEventStream`, `bind_unix_listener`, `spawn_ipc_server`, and `spawn_ipc_server_with_shutdown`.
+//! Does NOT own frame serialization (`framing.rs`) or RPC message enums (`protocol.rs`).
+//! Safety invariants: creates sockets with `0o600` permissions inside `0o700` dirs, refuses to
+//! overwrite non-socket files or active daemons, caps concurrency (`128`), and checks `(dev, ino)` on unlink.
+
 use std::fs;
 use std::future::Future;
 use std::io;

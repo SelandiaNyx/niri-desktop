@@ -1,3 +1,11 @@
+//! Event-driven PipeWire / PulseAudio mixer and clock controller (`AudioController`, `AudioSnapshot`).
+//!
+//! Links `libpulse.so` (`pulse_library_version`) and orchestrates `pactl --format=json`,
+//! `pactl subscribe` event streams, and `pw-metadata` clock queries for sinks, sources, per-app
+//! `sink-inputs`, and quantum/rate controls with serialized volume steps and `100%`/`150%` over-amp caps.
+//! Does NOT own persistent WirePlumber/PipeWire-Pulse anti-XRUN configs (`audio_guard.rs`) or MPRIS (`dbus_services.rs`).
+//! Degradation invariant: failed queries return `AudioError` without panicking or corrupting cached snapshots.
+
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char};
 use std::process::Stdio;

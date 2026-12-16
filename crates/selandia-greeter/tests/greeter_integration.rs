@@ -1,3 +1,10 @@
+//! Integration test suite for `selandia-greeter` using isolated temp sockets and synthetic XDG dirs.
+//!
+//! Verifies `MockGreetdServer` Unix-socket auth/retry/OTP-challenge/cancellation and secret zeroization,
+//! `.desktop` `Exec` quoting & Wayland/X11 session discovery, fallback config loading with WCAG AAA
+//! contrast checks, and 4K offscreen PNG rendering.
+//! Does NOT connect to any live system `greetd` socket or modify host configuration directories.
+
 use std::env;
 use std::fs;
 use std::path::PathBuf;

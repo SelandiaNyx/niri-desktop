@@ -1,3 +1,12 @@
+//! Zero-subprocess Linux hardware telemetry sampler (`HardwareMonitor`, `SystemTelemetrySnapshot`).
+//!
+//! Dynamically probes `/proc/stat`, `/proc/meminfo`, `/proc/net/dev`, `statvfs`, `hwmon` thermal sensors,
+//! and PCI DRM GPUs under `/sys/class/drm` (`xe` via `DRM_IOCTL_XE_DEVICE_QUERY`, `i915`, `amdgpu`,
+//! `nouveau`, `nvidia`) plus per-client `fdinfo` engines without hardcoding CPU topology or PCI addresses.
+//! Does NOT own process affinity/nice control (`process_ctrl.rs`) or display brightness (`brightness.rs`).
+//! Safety invariant: checks `power/runtime_status` (`is_device_runtime_suspended`) before probing GPUs so
+//! runtime-suspended discrete GPUs are never woken by telemetry polling.
+
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;

@@ -1,3 +1,12 @@
+//! Pure `zbus` async D-Bus clients and desktop agents for system & session orchestration.
+//!
+//! Manages `NetworkManagerClient` (Wi-Fi/VPN), `BluezClient` (adapters/devices/pairing),
+//! `PowerProfilesClient` & `PerfOrchestrator`, `MprisController`, `LogindManager` / `InhibitGuard`,
+//! and `PolkitAgentRegistration` (`POLKIT_AGENT_OBJECT_PATH`) for interactive privilege elevation.
+//! Does NOT own `/proc`/DRM hardware telemetry (`hardware.rs`), `systemd` unit files (`systemd_ctrl.rs`),
+//! or raw Linux-PAM FFI (`pam.rs`).
+//! Degradation invariant: unavailable optional daemons surface typed `DbusServiceError` values cleanly.
+
 use std::collections::HashMap;
 use std::env;
 use std::path::Path;

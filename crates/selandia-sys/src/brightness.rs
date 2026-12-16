@@ -1,3 +1,12 @@
+//! Universal display brightness engine (`BrightnessController`, `BrightnessBackend`) for internal panels & DDC/CI monitors.
+//!
+//! Dynamically probes `/sys/class/backlight/*` first, then connected `/sys/class/drm/card*-*/ddc` (`i2c-N`)
+//! links or `/dev/i2c-*` buses via direct `libddcutil.so.5` FFI (`VCP_FEATURE_LUMINANCE = 0x10`) without
+//! hardcoding connector names (`eDP-*`/`DP-*`), coalescing rapid writes on a background worker.
+//! Does NOT own Niri display layouts (`niri.rs`) or gamma/power profiles (`dbus_services.rs`).
+//! Degradation invariant: missing backlights or unreadable I2C buses cleanly resolve to `Unavailable` /
+//! `NoDisplayAvailable`, while laptop panels clamp raw writes to `>= 1` when `percent > 0`.
+
 use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::fs;

@@ -1,3 +1,12 @@
+//! Binary/JSON wire framing codec for `selandia-shell` Unix domain socket IPC.
+//!
+//! Defines the 8-byte `"SN"` frame header (`FRAME_MAGIC`, `PROTOCOL_VERSION`, `WireCodec` tag,
+//! little-endian payload length), `IpcError`, and sync/async encode/decode helpers (`write_frame`,
+//! `read_frame`, `encode_frame_to_vec`, `decode_frame_from_slice`).
+//! Does NOT own RPC message schemas (`protocol.rs`) or socket lifecycle/accept loops (`transport.rs`).
+//! Safety invariants: enforces `MAX_FRAME_BYTES` (8 MiB), rejects unknown magic/version/codec bytes,
+//! and grows async read buffers incrementally from 64 KiB to prevent rogue-header OOM allocations.
+
 use std::io;
 
 use bincode::Options;

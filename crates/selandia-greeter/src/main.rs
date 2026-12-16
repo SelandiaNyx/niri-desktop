@@ -1,3 +1,12 @@
+//! Binary entrypoint for `selandia-greeter`, the native Wayland `greetd` login greeter.
+//!
+//! Parses CLI flags (`--user`, `--session`, `--config-dir`, `--preview-png`, `--self-test`, theme/locale
+//! overrides) and dispatches self-verification, offscreen PNG preview rendering, or `run_wayland_greeter`.
+//! Owns only CLI parsing and process exit mapping; delegates greetd IPC, PAM auth flow, XKB input,
+//! user/session discovery, and Wayland rendering to `selandia_greeter`.
+//! Portability & safety: dynamically discovers users/sessions across any `x86_64` Arch system and
+//! disables process core dumps (`harden_locker_process`) before handling login secrets.
+
 use std::env;
 use std::fs;
 use std::path::PathBuf;

@@ -1,3 +1,9 @@
+//! In-process RSS/FD self-health sampler (`ProcessHealth`) and canonical D-Bus name registry.
+//!
+//! Samples `/proc/self/status` (`VmRSS`, `Threads`) and `/proc/self/fd` open file descriptor counts
+//! with zero subprocess spawning, and validates D-Bus well-known names in `dbus_names`.
+//! Does NOT own system-wide CPU/GPU/memory telemetry (`hardware.rs`) or arbitrary PID control (`process_ctrl.rs`).
+
 use std::fs;
 use std::io;
 

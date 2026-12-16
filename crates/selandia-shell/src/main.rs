@@ -1,3 +1,10 @@
+//! Binary entrypoint for `selandia-shell`, the unified GTK4 + `gtk4-layer-shell` desktop daemon.
+//!
+//! Parses CLI run modes (`Help`, `Version`, `SelfTest`, `RenderShowcase`, `Daemon`) and configures
+//! single-threaded pre-GTK environment invariants (`GSK_RENDERER=gl` to share one EGL context across
+//! surfaces; `GTK_A11Y=none` when the AT-SPI socket is unreachable or `--ephemeral` is active).
+//! Does NOT own surface widgets (`surfaces/`), IPC daemon loops (`daemon.rs`), or Wayland bridges.
+
 use std::env;
 use std::fs;
 use std::os::unix::net::UnixStream;

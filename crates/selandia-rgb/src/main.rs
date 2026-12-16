@@ -1,3 +1,10 @@
+//! Binary entrypoint for `selandia-rgb`, the hardware ARGB/RGB controller CLI.
+//!
+//! Delegates CLI parsing (`parse_cli`) and execution (`execute_cli`) to `selandia_rgb`, handling
+//! broken stdout pipes cleanly and mapping `RgbError::Cli` to exit code `2` and runtime errors to `1`.
+//! Does NOT own hidraw probing or vendor protocols (`selandia_rgb`); missing hardware or udev
+//! permissions degrade gracefully inside `selandia_rgb` without breaking the desktop session.
+
 use std::io::{ErrorKind, Write};
 use std::process::ExitCode;
 

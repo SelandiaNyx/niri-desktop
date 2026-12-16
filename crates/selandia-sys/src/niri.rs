@@ -1,3 +1,11 @@
+//! Async Niri `>= 26.04` `$NIRI_SOCKET` client (`NiriClient`), event stream, and KDL config manager.
+//!
+//! Dynamically resolves `niri.*.sock` in `$XDG_RUNTIME_DIR` and `$XDG_CONFIG_HOME/niri/config.kdl`,
+//! maintains `NiriLiveState` via auto-reconnecting `NiriEvent` streams, parses/searches `NiriKeybind`
+//! trees, renders `DisplayOutputConfig`, and manages transactional `NiriSnapshotManager` rollbacks.
+//! Does NOT own `/etc` OS tunables (`system_ops`/`kernel_tunables`) or custom keybind files (`system_identity.rs`).
+//! Safety invariant: `atomic_write_kdl_validated` validates configs via `niri validate` before swapping.
+
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;

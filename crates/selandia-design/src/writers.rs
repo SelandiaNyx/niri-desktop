@@ -1,3 +1,12 @@
+//! Cross-ecosystem theme renderer and transactional disk writer (`ThemeTargetPaths`, `write_cross_app_themes`).
+//!
+//! Renders and writes themes for 11 desktop ecosystems under `$XDG_CONFIG_HOME` / `$XDG_DATA_HOME`:
+//! `selandia-shell` CSS, Niri `theme.kdl`, Alacritty, GTK3/4 CSS & `settings.ini`, Fcitx5, `kdeglobals`/`qt6ct`,
+//! `btop`, `cava`, `mpv`, `fish`, `nvim` (plus non-blocking `SIGUSR1` reload), `yazi`, and GNOME portal settings.
+//! Does NOT own token math (`tokens.rs`, `contrast.rs`) or Niri layout/display configs (`selandia-sys`).
+//! Safety invariants: pre-flight validation rejects symlinks (`DesignWriteError::SymlinkRejected`) and
+//! invalid scales (`0.5..=4.0`), preserves user rules via managed blocks, and atomically `fsync` + `rename`s.
+
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};

@@ -1,3 +1,11 @@
+//! Unified XDG `.desktop` application indexer, Omni-Ray evaluator, and user desktop state loader.
+//!
+//! Scans XDG + Flatpak `.desktop` dirs (`scan_desktop_apps`), ranks results with frecency (`StateStore`),
+//! launches detached apps with optional `GpuLaunchMode` / CPU affinity (`launch_desktop_app_with_affinity`),
+//! evaluates math/unit/color expressions (`eval_omni_expression`), and loads/migrates `$XDG_STATE_HOME` JSON state.
+//! Does NOT own SQLite storage (`db.rs`) or `/proc`/DRM hardware discovery (`hardware.rs`, `system_ops`).
+//! Safety invariants: bounds `.desktop` file reads (`256 KiB`), guards directory symlink loops, and honors XDG paths.
+
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;

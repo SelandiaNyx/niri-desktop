@@ -1,3 +1,11 @@
+//! Binary entrypoint for `selandia-lock`, the native `ext-session-lock-v1` + Linux-PAM Wayland locker.
+//!
+//! Parses CLI flags (`--render-preview`, `--self-test`, resolution/scale, theme/locale overrides),
+//! applies `PR_SET_DUMPABLE=0` hardening (`harden_locker_process`), and dispatches self-verification,
+//! offscreen PNG preview rendering, or `run_wayland_session_locker_with_locale`.
+//! Owns only CLI parsing, process entry hardening, and exit-code mapping; delegates PAM auth,
+//! XKB keymap handling, backdrop caching, and Wayland locking to `selandia_lock`.
+
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;

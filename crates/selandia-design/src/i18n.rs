@@ -1,3 +1,11 @@
+//! Strict single-language UI localization (`UiLocale::ZhCn` / `UiLocale::EnUs`) and copy validator.
+//!
+//! Provides `IntoUiLocale`, `tr` / `tr_str` / `tr_const` selectors, POSIX env fallback
+//! (`LC_ALL`, `LC_MESSAGES`, `LANG`), CJK detection, and `validate_single_language_copy`
+//! (`CopyViolation`) enforcing zero CJK in `en_US` and zero unallowlisted Latin/bilingual mixing in `zh_CN`.
+//! Does NOT own domain UI string tables (`selandia-studio::i18n_helpers`, shell/greeter copy)
+//! or IPC wire definitions (`selandia-ipc`).
+
 use std::env;
 use std::fmt;
 

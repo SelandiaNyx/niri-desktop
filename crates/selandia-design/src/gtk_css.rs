@@ -1,3 +1,11 @@
+//! Pure GTK3 and GTK4.24 stylesheet generator driven by a contrast-verified `ResolvedTheme`.
+//!
+//! Emits `generate_shell_gtk4_css` for `selandia-shell` layer-shell surfaces and `selandia-studio`
+//! (using `:root` `--nyx-*` custom properties and Pango `"tnum"` numerals), plus `GtkVersion`-scoped
+//! application CSS (`generate_app_gtk_css`, named dark/light themes, and user overrides).
+//! Does NOT own design tokens (`tokens.rs`), WCAG math (`contrast.rs`), or disk writes (`writers.rs`).
+//! Invariant: emits only valid GTK CSS with zero unsupported Web-only properties and zero I/O.
+
 use crate::contrast::Rgb;
 use crate::tokens::ResolvedTheme;
 
