@@ -1,55 +1,62 @@
-# Selandia Nyx · Intel Arc B580 (`xe`) 硬件遥测与双显卡路由指南
+# Selandia Nyx · 通用多显卡遥测、渲染守护与路由指南 (GPU Telemetry & Routing)
 
-Selandia Nyx (`crates/selandia-sys/src/hardware.rs`、`tools/niri-render-guard.sh` 与 `niri/scripts/gpu-run`) 针对 **Linux 7.x `xe` + `i915` 双显卡架构**（例如 **Intel Core Ultra 7 270K Plus 核显 `0000:00:02.0` + Intel Arc B580 独显 `0000:03:00.0`**，以及 AMD `amdgpu` / NVIDIA 平台）进行了底层实机校准。
+> 关联文档：[../AGENTS.md](../AGENTS.md) · [FILE_MAP.md](FILE_MAP.md) · [ARCHITECTURE.md](ARCHITECTURE.md)
+
+Selandia Nyx（`crates/selandia-sys/src/hardware.rs`、`tools/niri-render-guard.sh`、`niri/scripts/gpu-run` 与 `selandia-studio` 第 6/8 域）面向 **所有 `x86_64` Arch Linux 平台** 设计，通过 `/sys/bus/pci/devices` 与 `/dev/dri/by-path` 动态枚举并自适应支持 **AMD (`amdgpu`)、Intel (`xe` / `i915`)、NVIDIA (`nvidia` / `nouveau`)** 的**单核显、单独显及多显卡混合拓扑**，并针对各驱动特性（含校准参考平台 Intel `xe` + `i915` 等）做精确无特权适配。
 
 ---
 
-## 1. 无特权 `xe` 驱动遥测技术细节 (`selandia-sys`)
+## 1. 无特权多厂商显卡遥测架构 (`selandia-sys::hardware`)
 
-全部硬件采样均以普通桌面用户权限直接通过内核 ioctl 与 `/sys`、`/proc` 完成，**无需 root 提权或后台监控守护进程**：
+全部硬件采样均以普通桌面用户权限通过内核 ioctl、`/sys` 与 `/proc` 完成，**无需 root 提权或额外后台常驻采集守护进程**：
 
-1. **整卡精确 VRAM 总量与实时占用 (`DRM_IOCTL_XE_DEVICE_QUERY`)**：
-   - 传统 sysfs 在 Intel `xe` 驱动下不暴露 `mem_info_vram_total`，而逐进程累加 `fdinfo` 会因共享 DMA-BUF 缓冲区造成严重重复计数。
-   - `selandia-sys::hardware::query_xe_vram_ioctl` 直接对 `/dev/dri/renderD129` 发起单次无特权 ioctl（`DRM_IOCTL_XE_DEVICE_QUERY = 0xc0286440`, `DRM_XE_DEVICE_QUERY_MEM_REGIONS = 1`），一次系统调用即可读取 `DRM_XE_MEM_REGION_CLASS_VRAM` 的精确整卡 `total_size`（Arc B580 实测 `12,809,404,416 B = 11.93 GiB`）与实时 `used` 字节数。
-2. **真实引擎利用率（规避 160Hz `gtidle` 假满载陷阱）**：
-   - 在 `3840×2160 @ 160Hz` 高刷合成输出下，Arc B580 的 `gtidle/idle_residency_ms` 持续驻留在 `gt-c0` 状态，若按驻留反比计算会错误报告 `99.8%` 满载。
-   - `selandia-sys` 直接采样 `/proc/<pid>/fdinfo/*` 中 `drm-cycles-{rcs,vcs,vecs,bcs,ccs}` 与 `drm-total-cycles-*` 的两次采样增量比值（对共享 `drm-client-id` 自动去重），报告真实渲染/编解码/计算引擎负载（空闲桌面实测 `0–2%`）。
-3. **频率、板载功耗、双温度与风扇转速**：
-   - 核心频率：读取 `device/tile0/gt0/freq0/{act_freq,cur_freq,rp0_freq,power_profile}`（Arc B580 `rp0 = 2850 MHz`）。
-   - 实时功耗：读取 `hwmon` 下 `energy1_input` 微焦耳累计值，按 `Δenergy1_input / 1e6 / Δt` 计算精确板载瓦数。
-   - 温度与风扇：分别读取 `temp2_input` (`pkg` 核心温度)、`temp3_input` (`vram` 显存温度) 与 `fan1..3_input` (RPM)。
+1. **动态 PCI DRM 自动发现 (`discover_gpus`)**：
+   - 自动扫描 `/sys/bus/pci/devices` 中 `0x03*` 显卡设备与 `/dev/dri/by-path/pci-*-render` 节点，结合 DRM 连接器 `connected` 状态、驱动类型（`xe`、`amdgpu`、`i915`、`nvidia`、`nouveau`）与设备定位，自动排序并识别 `iGPU` 与 `dGPU`（彻底避免写死 `0000:03:00.0` 或单一厂商）。
+2. **分驱动精确 VRAM 与引擎利用率采样**：
+   - **Intel `xe`（如 Arc B580 参考平台）**：直接对渲染节点（如 `/dev/dri/renderD129`）发起单次无特权 ioctl（`DRM_IOCTL_XE_DEVICE_QUERY = 0xc0286440`, `DRM_XE_DEVICE_QUERY_MEM_REGIONS = 1`），读取 `DRM_XE_MEM_REGION_CLASS_VRAM` 整卡真实显存容量与占用（避免共享 DMA-BUF `fdinfo` 重复计数）。
+   - **AMD `amdgpu`**：直接读取 sysfs `mem_info_vram_total`、`mem_info_vram_used` 与 `mem_info_gtt_used`。
+   - **真实引擎利用率 (`fdinfo`)**：对 `/proc/<pid>/fdinfo/*` 中的 `drm-cycles-{rcs,vcs,vecs,bcs,ccs}` 与 `drm-total-cycles-*` 做两次采样增量比值（按 `drm-client-id` 去重），规避高刷输出（如 `160Hz`）下 `gtidle` 常驻 `gt-c0` 造成的假满载误报。
+3. **频率、功耗、温度与风扇传感器**：
+   - **核心频率**：按驱动读取 `xe`（`tile0/gt0/freq0/{act_freq,cur_freq,rp0_freq,power_profile}`）或 `i915`（`gt/gt0/rps_{act,cur,RP0}_freq_mhz`）等对应 sysfs 路径。
+   - **实时功耗**：优先按 `hwmon` `energy1_input` 微焦耳差分 `Δenergy1_input / 1e6 / Δt` 计算板载功耗，缺失时平滑回退至 `power1_average` / `power1_input` 与 `power1_cap`。
+   - **温度与风扇**：动态解析 `hwmon` 核心/显存温度传感器（如 `temp2_input` / `temp3_input` 及扩展通道）与风扇转速 `fan*_input`。
+   - **NVIDIA 兼容降级**：开源 `nouveau` 纳入 DRM 发现；专有 `nvidia` 驱动环境下在检测到可选 `nvidia-utils` (`nvidia-smi`) 时补充指标，缺失时不阻塞系统其他监控。
 4. **运行时电源管理保护 (`runtime_status` 守卫 & 按需采样)**：
-   - 探测前必先检查 `/sys/bus/pci/devices/<slot>/power/runtime_status != "suspended"`，绝不因读取传感器强行唤醒休眠显卡。
-   - 硬件轮询**仅在 `Quick Control Deck` 展开或 `selandia-studio` 性能与游戏域 (`PerformanceGaming`) 可见时激活**；面板关闭时采样定时器彻底停摆（**0% 空闲 CPU 开销**）。
+   - 采样前先检查 `/sys/bus/pci/devices/<slot>/power/runtime_status != "suspended"`，**绝不因读取遥测数据唤醒正在 `D3cold` 休眠的独显**。
+   - 轮询仅在 `Quick Control Deck` 展开或 `selandia-studio` 第 6 域 (`PerformanceGaming`) 可见时激活；面板收起后 **0% 空闲采样开销**。
 
 ---
 
-## 2. 合成器主渲染卡拓扑守护 (`tools/niri-render-guard.sh`)
+## 2. 合成器主渲染卡与驱动规避守护 (`tools/niri-render-guard.sh`)
 
-通过 `~/.config/systemd/user/niri.service.d/10-gpu-render-guard.conf` 在 `niri.service` 启动前（`ExecStartPre`）运行纯 Bash 的 `tools/niri-render-guard.sh`：
-- 扫描 `/dev/dri/by-path/pci-*-render` 及各卡 DRM 接口的 `connected` 状态；
-- 在多显卡主机上自动锁定已连接显示器的独立显卡（如 `/dev/dri/by-path/pci-0000:03:00.0-render`）至 `niri/conf/local.kdl` 的受管标记块；
-- 常规开机标记块一致时执行 **0 次磁盘写入**；若更换主板插槽或拔除独显退回单卡环境，自动改写或解除 `render-drm-device` 锁定，彻底杜绝 Niri 启动黑屏。
+通过 `~/.config/systemd/user/niri.service.d/10-gpu-render-guard.conf` 在 `niri.service` 启动前（`ExecStartPre`）运行纯 Bash 的 `tools/niri-render-guard.sh`，并将受管输出**物理隔离至独立边缘文件 `niri/conf/render-guard.kdl`**（与 `conf/custom-binds.kdl` 和 `conf/local.kdl` 完全解耦）：
+
+- 动态扫描 `/dev/dri/by-path/pci-*-render` 及各卡 DRM 接口的 `connected` 状态；
+- 在多显卡主机上自动锁定已连接显示器的独立显卡至 `niri/conf/render-guard.kdl` 的 `// BEGIN SELANDIA-RENDER-GUARD` .. `// END SELANDIA-RENDER-GUARD` 标记块；
+- **精确限定特定驱动规避**：仅在检测到主显示显卡实际使用 Intel `xe` 驱动时按需注入针对个别已知游戏的 VRR `EBUSY` 规避规则；**AMD (`amdgpu`)、Intel `i915` 与 NVIDIA 平台均保持原生按需 VRR 不受任何误伤**；
+- 常规开机标记块一致时执行 **0 次磁盘写入**；若更换 PCIe 插槽、拔除独显退回单卡环境，自动重选或解除 `render-drm-device` 锁定，并自动剥离旧版 `conf/local.kdl` 遗留的 `SELANDIA-RENDER-GUARD` 块，避免 Niri 黑屏或规则重复。
 
 ```bash
-./tools/niri-render-guard.sh --dry-run --config niri/conf/local.kdl
+./tools/niri-render-guard.sh --dry-run --config niri/conf/render-guard.kdl
 ```
 
 ---
 
-## 3. 单应用显卡定向启动 (`niri/scripts/gpu-run` & `gpu_app_prefs.json`)
+## 3. 单应用显卡定向启动与 Studio 集成 (`gpu-run` & `MangoHud`)
 
-可在 `selandia-studio` 性能与游戏域中配置单应用显卡偏好（持久化至 `gpu_app_prefs.json`），或通过纯 Bash 的 `niri/scripts/gpu-run` 在核显与独显之间按应用精确分流（可直接用于命令行、`.desktop` 覆盖或 Steam 启动项 `~/.config/niri/scripts/gpu-run dgpu -- %command%`）：
+在 `selandia-studio` 第 6 域（性能与游戏）或第 8 域（统一应用控制内联 `管理` 弹出层）中，可直接为任意应用配置 **自动 / 独显 (`dgpu`) / 核显 (`igpu`)** 路由（持久化至 `$XDG_STATE_HOME/selandia-niri/gpu_app_prefs.json`），Studio 与 `Omni-Ray` 启动应用时自动注入对应环境变量；同时也可使用纯 Bash 的 `niri/scripts/gpu-run` 直接启动命令行程序或作为 Steam 启动项（`~/.config/niri/scripts/gpu-run dgpu -- %command%`）：
 
 ```bash
 # 列出当前主机检测到的全部 PCI 渲染节点与对应 DRI_PRIME 标签
 ~/.config/niri/scripts/gpu-run --list
 
-# 查看独显/核显注入环境变量（如 DRI_PRIME=pci-0000_03_00_0）
+# 查看独显/核显动态解析出的环境变量（如 DRI_PRIME=pci-xxxx_xx_xx_x）
 ~/.config/niri/scripts/gpu-run --env dgpu
 ~/.config/niri/scripts/gpu-run --env igpu
 
-# 指定在核显运行轻量播放器（降低独显高负载或显存占用），或在 Arc B580 独显运行 3D 程序
+# 按需将轻量媒体播放器路由至核显，或将 3D 应用路由至独显
 ~/.config/niri/scripts/gpu-run igpu -- mpv video.mkv
 ~/.config/niri/scripts/gpu-run dgpu -- vkcube
 ```
+
+此外，Studio 第 6 域提供 **MangoHud 4 预设一键切换**（`Minimal` 极简 / `Horizontal` 横向 / `Detailed` 详细 / `Full` 完整诊断）与四角定位控制，原子写入 `~/.config/MangoHud/MangoHud.conf`（与核心桌面完全隔离，无 `mangohud` 时优雅降级）。

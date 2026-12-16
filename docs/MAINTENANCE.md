@@ -1,14 +1,18 @@
 # Selandia Nyx · 日常维护、隔离测试与故障排查 (Maintenance)
 
+> 关联治理与仓库地图：[../AGENTS.md](../AGENTS.md) · [FILE_MAP.md](FILE_MAP.md) · [ARCHITECTURE.md](ARCHITECTURE.md)
+
+---
+
 ## 1. 日常配置修改与自检流程
 
 `~/.config/niri` 以符号链接指向本仓库的 `niri/` 目录。Niri 26.04 会在 KDL 文件保存后自动热加载合成器配置，但为防止语法错误影响运行会话，任何手动编辑后均应运行：
 
 ```bash
-./check.sh --config         # <2s 完成 config.kdl + preview.kdl + niri-greeter.kdl 校验、include 与键位去重、shellcheck、systemd-analyze 及无损脚本自检矩阵
-./check.sh --tests          # clippy -D warnings + 12-crate 全工作区测试 + 全部原生组件 --self-test（lock / shell / wallpaperd / greeter / capture / rgb / studio）
-./control.sh status         # 检查全部 8 个 ~/.local/bin 软链接与源码过期状态、systemd 单元模板漂移、可选工具及系统级部署状态
-./control.sh print-cutover  # 仅只读核查可选系统级文件（/usr/local/bin/selandia-greeter、udev 规则、greetd、snapper drop-in）并打印手动 sudo 指引
+./check.sh --config         # <2s 完成 config.kdl + preview.kdl + niri-greeter.kdl 校验、include 与键位去重、0 Python、shellcheck、systemd-analyze 及无损脚本自检矩阵
+./check.sh --tests          # clippy -D warnings + 12-crate 全工作区测试 + 全部 7 个原生组件 --self-test（lock / shell / wallpaperd / greeter / capture / rgb / studio）
+./control.sh status         # 检查全部 8 个 ~/.local/bin 软链接与源码过期状态、systemd 单元模板漂移、可选工具及系统级 cutover 状态
+./control.sh print-cutover  # 仅只读核查可选系统级文件（greeter、udev 规则、greetd、snapper drop-in、THP tmpfiles）并打印手动 sudo 指引
 ```
 
 ### 热重载、停靠边、语言与守护进程管理
@@ -19,13 +23,14 @@
   selandia-ctl dock-edge top          # 即时切换侧栏至 left | right | top | bottom
   selandia-ctl locale toggle          # 即时在 zh_CN（纯中文）与 en_US（纯英文）间切换
   ```
-- **AI 侧栏、原生截图/识字、动态壁纸、硬件灯效与录屏**：
+- **AI 侧栏、原生截图/识字、渲染守护、硬件外设与录屏**：
   ```bash
   selandia-ctl ai                                       # 切换 AI 助手侧栏 (Super+A)
-  selandia-ctl ocr                                      # 原生选区识字并写入剪贴板 (Super+Shift+O，调用 selandia-capture + tesseract)
+  selandia-ctl ocr                                      # 原生选区识字并写入剪贴板 (Super+Shift+O)
   selandia-capture region --annotate --copy --save      # 原生磁吸选区截图 + 10 工具矢量标注与脱敏
   selandia-capture edit /path/to/image.png --copy       # 独立打开原生截图编辑器
-  selandia-rgb probe --json                             # 只读枚举主板 ENE MS-ARGB 与 Razer HyperSpeed hidraw 设备
+  ./tools/niri-render-guard.sh --dry-run --config niri/conf/render-guard.kdl  # 只读预演多卡渲染节点守护
+  selandia-rgb probe --json                             # 只读枚举主板 ARGB 与 Razer HyperSpeed hidraw 设备
   selandia-rgb rgb sync-theme --dry-run                 # 预览将当前 Selandia 主题色同步至主板 ARGB
   selandia-ctl record toggle                            # 启停 GPU 硬件屏幕录制 (Super+Shift+R)
   selandia-ctl record status                            # 查询当前屏幕录制状态
@@ -37,28 +42,34 @@
   systemctl --user status selandia-shell.service
   journalctl --user -u selandia-shell.service -f
   ```
-- **监听实时 IPC 事件广播流**：
+- **监听实时 IPC 事件广播流与安全重启守护进程**：
   ```bash
   selandia-ctl events --count 20
-  ```
-- **重启空间守护进程（不中断 Niri 会话与应用）**：
-  ```bash
-  systemctl --user restart selandia-shell.service
+  systemctl --user restart selandia-shell.service       # 绝不中断 Niri 会话或 app.slice 用户应用
   ```
 
 ---
 
-## 2. 配置文件编辑、Diff 备份与 7 层健康体检
+## 2. All-in-One Studio 运维、Polkit 提权与故障隔离
 
-`selandia-studio` 的第 10 域 **配置与系统诊断 (`ConfigsAudit`)** 内置 `ConfigFilesManager` 与 `run_seven_layer_health_audit`：
-- 修改任意模块化 `niri/conf/*.kdl` 或桌面配置前均展示统一 Diff 预览，并对 Niri 配置强制通过 `niri validate -c` 门禁校验，保存时自动写入时间戳备份至 `${XDG_STATE_HOME:-~/.local/state}/selandia-niri/config-backups/`，支持一键撤销最近一次变更。
-- 支持一键执行 7 层桌面健康体检（合成器与显示输出、Intel Arc B580 `xe` `temp1..=20` 显卡与驱动、音频与多媒体、D-Bus 会话与 XDG 桌面门户、网络与安全、存储与内核参数、Niri 配置完整性）及事务级恢复默认设置。
+`selandia-studio` 已将常见日常排障与系统级调优统一收束在 10 大控制域内（后端模块化拆分与完整隔离矩阵见 [FILE_MAP.md](FILE_MAP.md)）：
+
+- **全系统配置文件与 `/etc` 事务编辑（Domain 10 `ConfigsAudit`）**：
+  - `ConfigFilesManager`（位于 `crates/selandia-sys/src/system_ops/config_manager.rs`）统一管理 **Niri 模块**（含独立隔离的 `conf/render-guard.kdl` 与 `conf/custom-binds.kdl`）、**桌面应用配置**（含 `MangoHud.conf`、WirePlumber/PipeWire 护盾 drop-in）与 **系统 `/etc` 配置**（`pacman.conf`、`makepkg.conf`、`mkinitcpio.conf`、`zram-generator.conf`、`99-selandia-thp-madvise.conf`、`99-selandia-studio.conf`、`greetd`、`hosts`、`environment` 及动态发现的 `sysctl.d`/`tmpfiles.d`/`modprobe.d`/`udev/rules.d`，`/etc/fstab` 始终只读保护）。
+  - 保存前必经统一 Diff 预览与语法校验（KDL 调用 `niri validate -c`）；系统文件经标准 `pkexec` Polkit 鉴权写回；每次写入自动备份至 `${XDG_STATE_HOME:-~/.local/state}/selandia-niri/config-backups/` 支持一键撤销。
+  - **7 层健康体检 (`health_audit.rs`)**：覆盖合成器与显示输出、通用多厂商 GPU 与传感器（`xe`/`i915`/`amdgpu`/`nvidia`）、音频与多媒体、D-Bus 与 XDG 门户、网络与安全、存储与内核参数、Niri 配置完整性；**恢复出厂默认 (`restore_factory_defaults_transactional`)** 会刻意保留 `conf/render-guard.kdl`、`conf/custom-binds.kdl`、`conf/local.kdl` 与 `monitor.kdl`。
+- **高采样率 USB 与游戏音频防爆音护盾（Domain 4 `AudioCapture`）**：
+  - `crates/selandia-sys/src/audio_guard.rs` 动态探测 `>= 96 kHz` USB ALSA 播放节点，生成独立用户 drop-in `~/.config/wireplumber/wireplumber.conf.d/51-selandia-usb-audio-guard.conf` 等比放大 `api.alsa.headroom` / `period-size`（保持 `~10.67 ms` 余量而不触碰 `48 kHz` 设备），并在 `~/.config/pipewire/pipewire-pulse.conf.d/51-selandia-wine-audio.conf` 为 Wine/游戏设置 `512/48000` 安全缓冲地板。
+  - 若需临时排查，可在 Studio 一键关闭或直接移除这两个独立 drop-in，完全不影响 PipeWire 主进程与其他音频配置。
+- **Systemd 服务、启动耗时与任务管理器（Domain 6 & Domain 7）**：
+  - Domain 7 支持 User (`--user`) 与 System (`Polkit`) 服务启停/自启切换（内置 PID1/D-Bus/udev/Polkit/logind/NetworkManager 防误停护盾）、`systemctl cat` 定义 Popover、`systemd-analyze` 启动耗时定位、一键跳转 `journalctl` 与 Btrfs Snapper 只读快照查看。
+  - Domain 6 内置 2 秒实时刷新任务管理器（`/proc/<pid>` 详情、线程/cgroup、非特权/`pkexec` `nice` 调优、`SIGSTOP`/`SIGCONT` 挂起恢复）与 Waydroid LXC cgroup v2 `cpuset.cpus` 绑核。
 
 ---
 
 ## 3. 隔离嵌套预览与 5 阶段 Chaos Monkey 测试
 
-开发调试或执行压测时，**严禁直接对正式宿主会话注入虚拟键鼠或高频洪水通知**。请始终使用 `niri/preview.kdl`（该配置刻意不加载 `conf/01-startup.kdl`，不会污染宿主 `systemd --user` 或正式 D-Bus 环境）：
+开发调试或执行压测时，**严禁直接对正式宿主会话注入虚拟键鼠或高频洪水通知**。请始终使用 `niri/preview.kdl`（该配置刻意不加载 `conf/01-startup.kdl` 与本机边缘硬件覆盖，不会污染宿主 `systemd --user` 或正式 D-Bus 环境）：
 
 ```bash
 # 1. 启动独立嵌套 Niri 预览窗口（内部 Mod 键自动映射为 Alt，按 Ctrl+Alt+Escape 退出）
@@ -95,25 +106,16 @@ dbus-run-session -- bash -c '
 
 ---
 
-## 5. Phase 4 可选系统级切换与组件自检
+## 5. 全原生组件无头 `--self-test` 独立回归
 
-项目日常运行全部位于用户态（`~/.local/bin`、`~/.config`），无需 root 权限。如需启用原生 `greetd` 登录界面、非特权主板/鼠标 `hidraw` 权限或 `snapper-cleanup` 锁冲突重试，可先运行只读检查：
+全部 7 个面向界面/图形/硬件的原生二进制均支持零副作用无头 `--self-test` 独立验证：
 
 ```bash
-./control.sh print-cutover
-```
-
-受管控的可选系统路径与仓库模板对照（脚本**绝不自动执行 `sudo`**，所有写入均需手动核对后执行）：
-- `/usr/local/bin/selandia-greeter` $\leftarrow$ `target/release/selandia-greeter`
-- `/etc/udev/rules.d/65-selandia-rgb.rules` $\leftarrow$ `systemd/udev/65-selandia-rgb.rules`
-- `/etc/greetd/config.toml` & `/etc/greetd/niri-greeter.kdl` $\leftarrow$ `systemd/greetd/{config.toml,niri-greeter.kdl}`
-- `/etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf` $\leftarrow$ `systemd/system/snapper-cleanup-retry.conf`
-- `/etc/tmpfiles.d/99-selandia-thp-madvise.conf` $\leftarrow$ `systemd/tmpfiles/99-selandia-thp-madvise.conf`（在 `linux-zen` 等默认开启 `THP=always` 的内核上切回 `madvise`，避免 Wine/Proton/Unity 游戏发生跨核 TLB shootdown 抖动）
-
-4 个 Phase 4 原生组件均支持零副作用无头 `--self-test` 独立回归：
-```bash
+env -u WAYLAND_DISPLAY -u DISPLAY selandia-lock --self-test
 env -u WAYLAND_DISPLAY -u DISPLAY selandia-wallpaperd --self-test
 env -u WAYLAND_DISPLAY -u DISPLAY selandia-greeter --self-test
 env -u WAYLAND_DISPLAY -u DISPLAY selandia-capture --self-test
 env -u WAYLAND_DISPLAY -u DISPLAY selandia-rgb --self-test
+selandia-shell --self-test
+selandia-studio --self-test
 ```
