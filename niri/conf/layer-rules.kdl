@@ -1,5 +1,6 @@
 // Selandia Nyx Spatial Architecture · Static Structural Layer-Shell Rules
-// Dynamic radii, shadows, and blur/xray/noise flags are owned exclusively by generated theme/theme.kdl.
+// Responsibility: Screencast privacy block-out, wallpaper/capture overlay stacking, and surface placement.
+// Isolation boundary: Dynamic radii, shadows, and blur/xray/noise flags are owned exclusively by generated theme/theme.kdl.
 
 // Screencast & screen-share privacy block-out for sensitive overlays (Quick Deck, OSD, Toast, Notifications, Omni-Ray, Polkit, AI)
 layer-rule {

@@ -1,8 +1,9 @@
 // Selandia Niri · Universal GPU-Agnostic Gaming & Launcher Window Rules
-// 面向所有 x86_64 Arch 系系统与显卡（AMD / NVIDIA / Intel）：
-// - 通用全屏游戏默认启用按需 VRR（由 PerfOrchestrator on-demand=true 联动）；
-// - 特定显卡驱动的 VRR 规避（如 Intel xe DRM EBUSY）由 tools/niri-render-guard.sh
-//   在探测到对应驱动时动态注入 conf/local.kdl，避免误伤其他显卡。
+// Responsibility: Universal fullscreen/VRR matching rules for Steam, Wine/Proton, launchers, and Waydroid.
+// Isolation boundary:
+//   - General fullscreen games default to on-demand VRR across AMD / NVIDIA / Intel.
+//   - Driver-specific VRR workarounds (e.g., Intel `xe` DRM EBUSY) are dynamically injected into
+//     `conf/render-guard.kdl` by `tools/niri-render-guard.sh`, never hardcoded here or in `conf/local.kdl`.
 
 // Steam 游戏默认全屏、无圆角裁剪并开启按需 VRR。
 window-rule {

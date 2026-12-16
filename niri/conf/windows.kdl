@@ -1,4 +1,7 @@
 // Selandia Nyx · Native Studio, Application & Privacy Window Rules
+// Responsibility: General desktop app, Studio dialog, and privacy window-rules.
+// Isolation boundary: Game/launcher rules live in `conf/window-rules-games.kdl`; driver-scoped
+//   workarounds live in `conf/render-guard.kdl`; user overrides live in `conf/local.kdl`.
 window-rule {
     geometry-corner-radius 12
     clip-to-geometry true

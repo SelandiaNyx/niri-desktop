@@ -1,1 +1,5 @@
+// Selandia Niri · Studio-Managed Locale & Input Language Overrides
+// Responsibility: Stores language/locale overrides written by Selandia Studio.
+// Isolation boundary: Included last as optional; modifying or clearing this file only affects
+//   language overrides and never impacts core compositor startup, binds, or hardware guards.
 // Managed settings are written here by the control center.

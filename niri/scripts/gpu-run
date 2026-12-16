@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
-# Selandia Nyx · Zero-Python Per-Application GPU Launcher (Intel Arc B580 xe / iGPU / AMD / NVIDIA)
+# Selandia Nyx · Universal Zero-Python Per-Application GPU Launcher
+# Responsibility: Dynamically probes /dev/dri/by-path/pci-*-render and sysfs to route
+#   individual applications onto iGPU, dGPU, or an explicit PCI render node across
+#   Intel (xe/i915), AMD (amdgpu), and NVIDIA (nvidia/nouveau) on any x86_64 Arch host.
+# Boundary: Per-process env injection only; never mutates Niri config or global system state.
 # Usage:
 #   gpu-run <igpu|dgpu|auto|pci-0000:xx:xx.x|pci-0000_xx_xx_x> [--] <command> [args...]
 #   gpu-run --list
@@ -108,13 +112,14 @@ resolve_gpu_target() {
                     return 0
                 fi
             done
-            # Fallback to primary discrete PCIe slot (Intel Arc B580 0000:03:00.0) or first render node
+            # Fall back to the first discovered render node on single-GPU systems;
+            # leave empty (native default) if no DRM render nodes are present.
             if (( ${#GPU_TAGS[@]} > 0 )); then
                 SELECTED_TAG="${GPU_TAGS[0]}"
                 SELECTED_DRIVER="${GPU_DRIVERS[0]}"
             else
-                SELECTED_TAG="pci-0000_03_00_0"
-                SELECTED_DRIVER="xe"
+                SELECTED_TAG=""
+                SELECTED_DRIVER="auto"
             fi
             return 0
             ;;
@@ -126,12 +131,14 @@ resolve_gpu_target() {
                     return 0
                 fi
             done
+            # Fall back to the last discovered render node on single-GPU systems;
+            # leave empty (native default) if no DRM render nodes are present.
             if (( ${#GPU_TAGS[@]} > 0 )); then
                 SELECTED_TAG="${GPU_TAGS[$((${#GPU_TAGS[@]} - 1))]}"
                 SELECTED_DRIVER="${GPU_DRIVERS[$((${#GPU_DRIVERS[@]} - 1))]}"
             else
-                SELECTED_TAG="pci-0000_00_02_0"
-                SELECTED_DRIVER="i915"
+                SELECTED_TAG=""
+                SELECTED_DRIVER="auto"
             fi
             return 0
             ;;

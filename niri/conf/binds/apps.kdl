@@ -1,4 +1,6 @@
 // Selandia Nyx · Keybindings — Applications, Spatial Surfaces & Studio
+// Responsibility: Built-in app launchers, Omni-Ray, Quick Deck, Clipboard, and Studio shortcuts.
+// Isolation boundary: Core domain slice under `conf/binds/`; user custom binds live in `conf/custom-binds.kdl`.
 // Mod maps to Super in bare-metal sessions and Alt in nested winit previews.
 binds {
     Mod+Return hotkey-overlay-title="终端" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" launch terminal"; }

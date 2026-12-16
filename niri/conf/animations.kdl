@@ -1,4 +1,6 @@
-// Selandia Niri · 160Hz Spring Curves & Transition Motion
+// Selandia Niri · High-Refresh Spring Curves & Transition Motion
+// Responsibility: Defines compositor animation timings and spring physics for windows and workspaces.
+// Isolation boundary: Motion curves only; layout geometry, layer rules, and theme colors live separately.
 animations {
     workspace-switch { spring damping-ratio=1.0 stiffness=820 epsilon=0.0003; }
     horizontal-view-movement { spring damping-ratio=1.0 stiffness=950 epsilon=0.0003; }

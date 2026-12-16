@@ -1,5 +1,6 @@
 //! Universal `x86_64` Arch Linux system identity probing, RFC-1123 hostname / NTP sync
-//! controls, and validated custom Niri keybind management inside `conf/local.kdl`.
+//! controls, and validated custom Niri keybind management inside `conf/custom-binds.kdl`
+//! (with seamless legacy read/migration from `conf/local.kdl`).
 //!
 //! Designed to work across all Arch Linux derivatives (Arch, EndeavourOS, CachyOS, Garuda,
 //! Manjaro) and hardware setups with graceful fallback when optional system services
@@ -20,10 +21,23 @@ use tokio::process::Command;
 use crate::niri::validate_niri_config;
 use crate::system_ops::SystemOpsError;
 
-/// Beginning delimiter for Studio-managed custom Niri keybinds inside `conf/local.kdl`.
+/// Beginning delimiter for Studio-managed custom Niri keybinds inside `conf/custom-binds.kdl`
+/// (and legacy `conf/local.kdl` blocks prior to migration).
 pub const CUSTOM_BINDS_BEGIN_MARKER: &str = "// BEGIN SELANDIA-CUSTOM-BINDS";
-/// Ending delimiter for Studio-managed custom Niri keybinds inside `conf/local.kdl`.
+/// Ending delimiter for Studio-managed custom Niri keybinds inside `conf/custom-binds.kdl`
+/// (and legacy `conf/local.kdl` blocks prior to migration).
 pub const CUSTOM_BINDS_END_MARKER: &str = "// END SELANDIA-CUSTOM-BINDS";
+
+const CUSTOM_BINDS_REL_PATH: &str = "conf/custom-binds.kdl";
+const LEGACY_LOCAL_REL_PATH: &str = "conf/local.kdl";
+const CUSTOM_BINDS_FILE_HEADER: &str = "\
+// Selandia Niri · Studio-Managed Custom Keybinds\n\
+// Responsibility: Exclusively stores custom keybinds created, validated (`niri validate`), and\n\
+//   persisted by Selandia Studio (`crates/selandia-sys/src/system_identity.rs`).\n\
+// Does NOT touch: Core modular keybinds (`conf/binds/*.kdl`), GPU render guard\n\
+//   (`conf/render-guard.kdl`), or user manual overrides (`conf/local.kdl`).\n\
+// Fault-isolation boundary: Safe to delete, clear, or reset independently without affecting\n\
+//   GPU render-guard rules, user overrides, or built-in desktop shortcuts.\n";
 
 const IDENTITY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const IDENTITY_MUTATE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -41,7 +55,7 @@ pub struct SystemIdentityInfo {
     pub system_locale: String,
 }
 
-/// Studio-managed custom Niri keybind entry stored inside `conf/local.kdl`.
+/// Studio-managed custom Niri keybind entry stored inside `conf/custom-binds.kdl`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomKeybindEntry {
     pub chord: String,
@@ -573,14 +587,14 @@ fn find_marker_line_span(raw: &str) -> Result<Option<(usize, usize)>, SystemOpsE
         if line_no_nl == CUSTOM_BINDS_BEGIN_MARKER {
             if begin_byte.is_some() {
                 return Err(SystemOpsError::Validation(
-                    "duplicate BEGIN SELANDIA-CUSTOM-BINDS markers in conf/local.kdl".into(),
+                    "duplicate BEGIN SELANDIA-CUSTOM-BINDS markers in custom keybinds KDL".into(),
                 ));
             }
             begin_byte = Some(offset);
         } else if line_no_nl == CUSTOM_BINDS_END_MARKER {
             if begin_byte.is_none() || end_byte.is_some() {
                 return Err(SystemOpsError::Validation(
-                    "unmatched END SELANDIA-CUSTOM-BINDS marker in conf/local.kdl".into(),
+                    "unmatched END SELANDIA-CUSTOM-BINDS marker in custom keybinds KDL".into(),
                 ));
             }
             end_byte = Some(offset + segment.len());
@@ -592,10 +606,10 @@ fn find_marker_line_span(raw: &str) -> Result<Option<(usize, usize)>, SystemOpsE
         (None, None) => Ok(None),
         (Some(b), Some(e)) => Ok(Some((b, e))),
         (Some(_), None) => Err(SystemOpsError::Validation(
-            "unclosed BEGIN SELANDIA-CUSTOM-BINDS marker in conf/local.kdl".into(),
+            "unclosed BEGIN SELANDIA-CUSTOM-BINDS marker in custom keybinds KDL".into(),
         )),
         (None, Some(_)) => Err(SystemOpsError::Validation(
-            "unmatched END SELANDIA-CUSTOM-BINDS marker in conf/local.kdl".into(),
+            "unmatched END SELANDIA-CUSTOM-BINDS marker in custom keybinds KDL".into(),
         )),
     }
 }
@@ -738,7 +752,8 @@ fn parse_spawn_args(action_body: &str) -> Vec<String> {
 }
 
 /// Parse Studio-managed custom keybind entries exclusively from the
-/// `// BEGIN SELANDIA-CUSTOM-BINDS` .. `// END SELANDIA-CUSTOM-BINDS` block in `conf/local.kdl`.
+/// `// BEGIN SELANDIA-CUSTOM-BINDS` .. `// END SELANDIA-CUSTOM-BINDS` block in
+/// `conf/custom-binds.kdl` (or legacy `conf/local.kdl`).
 pub fn parse_custom_keybinds_from_local_kdl(raw: &str) -> Vec<CustomKeybindEntry> {
     let Ok(Some((begin_idx, end_idx))) = find_marker_line_span(raw) else {
         return Vec::new();
@@ -829,8 +844,8 @@ pub fn parse_custom_keybinds_from_local_kdl(raw: &str) -> Vec<CustomKeybindEntry
 }
 
 /// Upsert or remove the `// BEGIN SELANDIA-CUSTOM-BINDS` .. `// END SELANDIA-CUSTOM-BINDS` block
-/// inside `conf/local.kdl`, strictly preserving every line outside those markers (including
-/// `SELANDIA-RENDER-GUARD` and manual user overrides).
+/// inside a KDL text buffer (`conf/custom-binds.kdl` or legacy `conf/local.kdl`), strictly
+/// preserving every line outside those markers.
 pub fn upsert_custom_keybinds_in_local_kdl(
     existing: &str,
     entries: &[CustomKeybindEntry],
@@ -899,10 +914,20 @@ pub fn upsert_custom_keybinds_in_local_kdl(
     Ok(out)
 }
 
-/// Load Studio-managed custom keybinds from `niri_dir/conf/local.kdl`.
+/// Load Studio-managed custom keybinds from `niri_dir/conf/custom-binds.kdl`.
+/// If `conf/custom-binds.kdl` is absent or empty, falls back seamlessly to reading any legacy
+/// `SELANDIA-CUSTOM-BINDS` block from `niri_dir/conf/local.kdl`.
 pub fn load_custom_keybinds(niri_dir: &Path) -> Vec<CustomKeybindEntry> {
-    let local_kdl = niri_dir.join("conf/local.kdl");
-    let Ok(raw) = fs::read_to_string(local_kdl) else {
+    let custom_binds_kdl = niri_dir.join(CUSTOM_BINDS_REL_PATH);
+    if let Ok(raw) = fs::read_to_string(&custom_binds_kdl) {
+        let parsed = parse_custom_keybinds_from_local_kdl(&raw);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+
+    let legacy_local_kdl = niri_dir.join(LEGACY_LOCAL_REL_PATH);
+    let Ok(raw) = fs::read_to_string(legacy_local_kdl) else {
         return Vec::new();
     };
     parse_custom_keybinds_from_local_kdl(&raw)
@@ -1010,76 +1035,156 @@ fn atomic_write_file(target: &Path, bytes: &[u8], mode: u32) -> std::io::Result<
     ))
 }
 
-/// Update `niri_dir/conf/local.kdl` with `entries`, stage the full KDL tree in a `0o700`
+struct ValidatedKeybindPlan {
+    write_custom: Option<(String, u32)>,
+    strip_legacy_local: Option<(String, u32)>,
+    stage_guard: Option<TempStageDir>,
+    check_target: PathBuf,
+}
+
+fn read_existing_file_and_mode(path: &Path) -> Result<(bool, String, u32), SystemOpsError> {
+    match fs::read_to_string(path) {
+        Ok(content) => {
+            let mode = fs::metadata(path)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0o644);
+            Ok((true, content, mode))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok((false, String::new(), 0o644))
+        }
+        Err(err) => Err(SystemOpsError::Io(err)),
+    }
+}
+
+/// Update `niri_dir/conf/custom-binds.kdl` with `entries`, stage the full KDL tree in a `0o700`
 /// temporary directory, run `niri validate` when `niri` is in `PATH`, and atomically write
-/// `conf/local.kdl` ONLY if validation succeeds.
+/// `conf/custom-binds.kdl` ONLY if validation succeeds.
+///
+/// If `niri_dir/conf/local.kdl` still contains a legacy `// BEGIN SELANDIA-CUSTOM-BINDS` ..
+/// `// END SELANDIA-CUSTOM-BINDS` block, strips ONLY that block atomically during the same
+/// validated transaction while preserving all other lines in `conf/local.kdl`.
 pub async fn save_custom_keybinds_validated(
     niri_dir: &Path,
     entries: &[CustomKeybindEntry],
 ) -> Result<(), SystemOpsError> {
     let niri_dir_owned = niri_dir.to_path_buf();
     let entries_owned = entries.to_vec();
-    let target_file = niri_dir_owned.join("conf/local.kdl");
+    let target_file = niri_dir_owned.join(CUSTOM_BINDS_REL_PATH);
+    let legacy_local_file = niri_dir_owned.join(LEGACY_LOCAL_REL_PATH);
 
-    let (new_content, stage_guard, check_target, skipped_empty_missing) =
-        tokio::task::spawn_blocking(move || -> Result<(String, Option<TempStageDir>, PathBuf, bool), SystemOpsError> {
-            let existed = target_file.exists();
-            let existing = match fs::read_to_string(&target_file) {
-                Ok(s) => s,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(err) => return Err(SystemOpsError::Io(err)),
-            };
+    let plan = tokio::task::spawn_blocking(move || -> Result<ValidatedKeybindPlan, SystemOpsError> {
+        let (existed_custom, existing_custom, custom_mode) =
+            read_existing_file_and_mode(&target_file)?;
 
-            let new_content = upsert_custom_keybinds_in_local_kdl(&existing, &entries_owned)?;
-            if !existed && entries_owned.is_empty() && new_content.is_empty() {
-                return Ok((new_content, None, target_file, true));
+        let base_custom = if !entries_owned.is_empty() && existing_custom.trim().is_empty() {
+            CUSTOM_BINDS_FILE_HEADER.to_string()
+        } else {
+            existing_custom.clone()
+        };
+        let new_custom = upsert_custom_keybinds_in_local_kdl(&base_custom, &entries_owned)?;
+
+        let write_custom = if (!existed_custom && entries_owned.is_empty() && new_custom.is_empty())
+            || (existed_custom && new_custom == existing_custom)
+        {
+            None
+        } else {
+            Some((new_custom, custom_mode))
+        };
+
+        let (existed_local, existing_local, local_mode) =
+            read_existing_file_and_mode(&legacy_local_file)?;
+        let strip_legacy_local = if existed_local
+            && matches!(find_marker_line_span(&existing_local), Ok(Some(_)))
+        {
+            let cleaned_local = upsert_custom_keybinds_in_local_kdl(&existing_local, &[])?;
+            if cleaned_local != existing_local {
+                Some((cleaned_local, local_mode))
+            } else {
+                None
             }
+        } else {
+            None
+        };
 
-            let stage = create_unique_stage_dir()?;
-            let stage_root = stage.0.clone();
-            copy_kdl_tree_nosymlink(&niri_dir_owned, &stage_root)?;
+        if write_custom.is_none() && strip_legacy_local.is_none() {
+            return Ok(ValidatedKeybindPlan {
+                write_custom: None,
+                strip_legacy_local: None,
+                stage_guard: None,
+                check_target: target_file,
+            });
+        }
 
-            let staged_local = stage_root.join("conf/local.kdl");
+        let stage = create_unique_stage_dir()?;
+        let stage_root = stage.0.clone();
+        copy_kdl_tree_nosymlink(&niri_dir_owned, &stage_root)?;
+
+        let staged_custom = stage_root.join(CUSTOM_BINDS_REL_PATH);
+        if let Some((ref content, _)) = write_custom {
+            if let Some(parent) = staged_custom.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&staged_custom, content.as_bytes())?;
+        }
+
+        let staged_local = stage_root.join(LEGACY_LOCAL_REL_PATH);
+        if let Some((ref local_content, _)) = strip_legacy_local {
             if let Some(parent) = staged_local.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(&staged_local, new_content.as_bytes())?;
+            fs::write(&staged_local, local_content.as_bytes())?;
+        }
 
-            let staged_root_cfg = stage_root.join("config.kdl");
-            let check_target = if staged_root_cfg.is_file() {
-                staged_root_cfg
-            } else {
-                staged_local
-            };
+        let staged_root_cfg = stage_root.join("config.kdl");
+        let check_target = if staged_root_cfg.is_file() {
+            staged_root_cfg
+        } else if staged_custom.is_file() {
+            staged_custom
+        } else {
+            staged_local
+        };
 
-            Ok((new_content, Some(stage), check_target, false))
+        Ok(ValidatedKeybindPlan {
+            write_custom,
+            strip_legacy_local,
+            stage_guard: Some(stage),
+            check_target,
         })
-        .await
-        .map_err(|e| SystemOpsError::Io(std::io::Error::other(e.to_string())))??;
+    })
+    .await
+    .map_err(|e| SystemOpsError::Io(std::io::Error::other(e.to_string())))??;
 
-    if skipped_empty_missing {
+    if plan.write_custom.is_none() && plan.strip_legacy_local.is_none() {
         return Ok(());
     }
 
     if command_in_path("niri") {
         let validation_res = tokio::time::timeout(
             NIRI_VALIDATE_TIMEOUT,
-            validate_niri_config(&check_target),
+            validate_niri_config(&plan.check_target),
         )
         .await
         .map_err(|_| {
             SystemOpsError::CommandFailed("timed out running niri validate".into())
         })?;
-        drop(stage_guard);
+        drop(plan.stage_guard);
         validation_res?;
     } else {
-        drop(stage_guard);
+        drop(plan.stage_guard);
     }
 
-    let final_target = niri_dir.join("conf/local.kdl");
-    let final_bytes = new_content.into_bytes();
+    let final_custom = niri_dir.join(CUSTOM_BINDS_REL_PATH);
+    let final_local = niri_dir.join(LEGACY_LOCAL_REL_PATH);
+    let write_custom = plan.write_custom;
+    let strip_legacy_local = plan.strip_legacy_local;
     tokio::task::spawn_blocking(move || -> Result<(), SystemOpsError> {
-        atomic_write_file(&final_target, &final_bytes, 0o644)?;
+        if let Some((content, mode)) = write_custom {
+            atomic_write_file(&final_custom, content.as_bytes(), mode)?;
+        }
+        if let Some((local_content, mode)) = strip_legacy_local {
+            atomic_write_file(&final_local, local_content.as_bytes(), mode)?;
+        }
         Ok(())
     })
     .await
@@ -1284,21 +1389,32 @@ window-rule {
     }
 
     #[tokio::test]
-    async fn save_custom_keybinds_validated_writes_and_reloads_in_isolated_temp_dir() {
+    async fn save_custom_keybinds_validated_isolates_custom_binds_from_render_guard_and_local() {
         let dir = unique_test_dir("selandia-custom-binds-io");
         let niri_dir = dir.join("niri");
         let conf_dir = niri_dir.join("conf");
         fs::create_dir_all(&conf_dir).unwrap();
 
-        let root_kdl = "include optional=true \"conf/local.kdl\"\n";
+        let root_kdl = concat!(
+            "include optional=true \"conf/render-guard.kdl\"\n",
+            "include optional=true \"conf/custom-binds.kdl\"\n",
+            "include optional=true \"conf/local.kdl\"\n",
+        );
         fs::write(niri_dir.join("config.kdl"), root_kdl).unwrap();
 
-        let initial_local = r#"// BEGIN SELANDIA-RENDER-GUARD
+        let initial_guard = r#"// BEGIN SELANDIA-RENDER-GUARD
 debug {
     render-drm-device "/dev/dri/by-path/pci-0000:03:00.0-render"
 }
 // END SELANDIA-RENDER-GUARD
 "#;
+        let initial_local = r#"// Pure user manual overrides
+window-rule {
+    match app-id="^firefox$"
+    open-maximized true
+}
+"#;
+        fs::write(conf_dir.join("render-guard.kdl"), initial_guard).unwrap();
         fs::write(conf_dir.join("local.kdl"), initial_local).unwrap();
 
         let entries = vec![CustomKeybindEntry {
@@ -1314,6 +1430,18 @@ debug {
 
         let loaded = load_custom_keybinds(&niri_dir);
         assert_eq!(loaded, entries);
+
+        let custom_raw = fs::read_to_string(conf_dir.join("custom-binds.kdl")).unwrap();
+        assert!(custom_raw.contains(CUSTOM_BINDS_BEGIN_MARKER));
+        assert!(custom_raw.contains("Mod+Shift+Y"));
+        assert_eq!(
+            fs::read_to_string(conf_dir.join("render-guard.kdl")).unwrap(),
+            initial_guard
+        );
+        assert_eq!(
+            fs::read_to_string(conf_dir.join("local.kdl")).unwrap(),
+            initial_local
+        );
 
         let all_binds = parse_niri_keybinds(niri_dir.join("config.kdl")).unwrap();
         assert!(all_binds.iter().any(|b| {
@@ -1332,13 +1460,100 @@ debug {
         assert!(save_custom_keybinds_validated(&niri_dir, &bad).await.is_err());
         assert_eq!(load_custom_keybinds(&niri_dir), entries);
 
-        // Cleaning up removes marker block and keeps RENDER-GUARD intact
+        // Cleaning up removes marker block from custom-binds.kdl and keeps render-guard & local intact
         save_custom_keybinds_validated(&niri_dir, &[])
             .await
             .expect("cleanup save succeeds");
         assert!(load_custom_keybinds(&niri_dir).is_empty());
-        let final_raw = fs::read_to_string(conf_dir.join("local.kdl")).unwrap();
-        assert_eq!(final_raw, initial_local);
+        let final_custom_raw = fs::read_to_string(conf_dir.join("custom-binds.kdl")).unwrap();
+        assert!(!final_custom_raw.contains(CUSTOM_BINDS_BEGIN_MARKER));
+        assert!(!final_custom_raw.contains(CUSTOM_BINDS_END_MARKER));
+        assert_eq!(
+            fs::read_to_string(conf_dir.join("render-guard.kdl")).unwrap(),
+            initial_guard
+        );
+        assert_eq!(
+            fs::read_to_string(conf_dir.join("local.kdl")).unwrap(),
+            initial_local
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn legacy_local_kdl_custom_binds_fallback_and_migration_strips_only_custom_block() {
+        let dir = unique_test_dir("selandia-custom-binds-migrate");
+        let niri_dir = dir.join("niri");
+        let conf_dir = niri_dir.join("conf");
+        fs::create_dir_all(&conf_dir).unwrap();
+
+        let root_kdl = concat!(
+            "include optional=true \"conf/render-guard.kdl\"\n",
+            "include optional=true \"conf/custom-binds.kdl\"\n",
+            "include optional=true \"conf/local.kdl\"\n",
+        );
+        fs::write(niri_dir.join("config.kdl"), root_kdl).unwrap();
+
+        let legacy_local = r#"// Selandia Niri · Machine-Local Overrides
+
+// BEGIN SELANDIA-RENDER-GUARD
+debug {
+    render-drm-device "/dev/dri/by-path/pci-0000:03:00.0-render"
+}
+// END SELANDIA-RENDER-GUARD
+
+// BEGIN SELANDIA-CUSTOM-BINDS
+binds {
+    Mod+Shift+Y allow-when-locked=true hotkey-overlay-title="Legacy Yazi" { spawn "alacritty" "-e" "yazi"; }
+}
+// END SELANDIA-CUSTOM-BINDS
+
+window-rule {
+    match app-id="^firefox$"
+    open-maximized true
+}
+"#;
+        fs::write(conf_dir.join("local.kdl"), legacy_local).unwrap();
+        // Also verify fallback works when custom-binds.kdl exists as header-only template.
+        fs::write(conf_dir.join("custom-binds.kdl"), CUSTOM_BINDS_FILE_HEADER).unwrap();
+
+        let fallback_loaded = load_custom_keybinds(&niri_dir);
+        assert_eq!(fallback_loaded.len(), 1);
+        assert_eq!(fallback_loaded[0].chord, "Mod+Shift+Y");
+        assert_eq!(fallback_loaded[0].title, "Legacy Yazi");
+
+        let migrated_entries = vec![CustomKeybindEntry {
+            chord: "Mod+Shift+U".into(),
+            command: vec!["alacritty".into()],
+            allow_when_locked: false,
+            title: "Migrated Term".into(),
+        }];
+        save_custom_keybinds_validated(&niri_dir, &migrated_entries)
+            .await
+            .expect("migration save succeeds");
+
+        assert_eq!(load_custom_keybinds(&niri_dir), migrated_entries);
+        let custom_raw = fs::read_to_string(conf_dir.join("custom-binds.kdl")).unwrap();
+        assert!(custom_raw.contains("Mod+Shift+U"));
+
+        // Legacy SELANDIA-CUSTOM-BINDS block must be stripped from conf/local.kdl,
+        // while SELANDIA-RENDER-GUARD and user window-rule stay 100% preserved.
+        let local_after = fs::read_to_string(conf_dir.join("local.kdl")).unwrap();
+        assert!(!local_after.contains(CUSTOM_BINDS_BEGIN_MARKER));
+        assert!(!local_after.contains(CUSTOM_BINDS_END_MARKER));
+        assert!(local_after.contains("// BEGIN SELANDIA-RENDER-GUARD"));
+        assert!(local_after.contains("match app-id=\"^firefox$\""));
+
+        // Deleting all custom binds when only legacy local.kdl has a block also strips it cleanly.
+        fs::remove_file(conf_dir.join("custom-binds.kdl")).unwrap();
+        fs::write(conf_dir.join("local.kdl"), legacy_local).unwrap();
+        save_custom_keybinds_validated(&niri_dir, &[])
+            .await
+            .expect("empty save strips legacy block from local.kdl");
+        assert!(!conf_dir.join("custom-binds.kdl").exists());
+        let local_cleaned = fs::read_to_string(conf_dir.join("local.kdl")).unwrap();
+        assert!(!local_cleaned.contains(CUSTOM_BINDS_BEGIN_MARKER));
+        assert!(local_cleaned.contains("match app-id=\"^firefox$\""));
 
         let _ = fs::remove_dir_all(&dir);
     }

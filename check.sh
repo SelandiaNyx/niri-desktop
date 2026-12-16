@@ -286,27 +286,46 @@ run_config_checks() {
     fi
 
     # Non-destructive script self-test matrix (dry-run & hardware selector probes)
-    if timeout --kill-after=2s 5s "${root}/tools/niri-render-guard.sh" --dry-run --config "${root}/niri/conf/local.kdl" >/dev/null; then
+    if timeout --kill-after=2s 5s "${root}/tools/niri-render-guard.sh" --dry-run --config "${root}/niri/conf/render-guard.kdl" >/dev/null; then
         step_ok "tools/niri-render-guard.sh --dry-run"
     else
         step_fail "tools/niri-render-guard.sh --dry-run"
     fi
 
-    local gpu_out=""
-    if gpu_out="$(timeout --kill-after=2s 5s "${root}/niri/scripts/gpu-run" --env dgpu)" && [[ "${gpu_out}" == DRI_PRIME=pci-* ]]; then
-        step_ok "niri/scripts/gpu-run --env dgpu (${gpu_out})"
-    else
-        step_fail "niri/scripts/gpu-run --env dgpu"
+    local render_nodes=()
+    local node
+    if [[ -d /dev/dri/by-path ]]; then
+        for node in /dev/dri/by-path/pci-*-render; do
+            [[ -c "${node}" ]] || continue
+            render_nodes+=("${node}")
+        done
     fi
-    if gpu_out="$(timeout --kill-after=2s 5s "${root}/niri/scripts/gpu-run" --env igpu)" && [[ "${gpu_out}" == DRI_PRIME=pci-* ]]; then
-        step_ok "niri/scripts/gpu-run --env igpu (${gpu_out})"
+    if (( ${#render_nodes[@]} == 0 )); then
+        printf '  [INFO] No /dev/dri/by-path/pci-*-render nodes detected (headless/VM); skipped gpu-run --env hardware checks.\n'
     else
-        step_fail "niri/scripts/gpu-run --env igpu"
-    fi
-    if gpu_out="$(timeout --kill-after=2s 5s "${root}/niri/scripts/gpu-run" --env pci-0000:03:00.0-render)" && [[ "${gpu_out}" == "DRI_PRIME=pci-0000_03_00_0" ]]; then
-        step_ok "niri/scripts/gpu-run --env pci-0000:03:00.0-render (${gpu_out})"
-    else
-        step_fail "niri/scripts/gpu-run --env pci-0000:03:00.0-render"
+        local first_node_base expected_slot expected_prime gpu_out="" gpu_first_line=""
+        first_node_base="${render_nodes[0]##*/}"
+        expected_slot="${first_node_base#pci-}"
+        expected_slot="${expected_slot%-render}"
+        expected_prime="DRI_PRIME=pci-${expected_slot//[:.]/_}"
+
+        if gpu_out="$(timeout --kill-after=2s 5s "${root}/niri/scripts/gpu-run" --env dgpu)" && [[ "${gpu_out}" == DRI_PRIME=pci-* ]]; then
+            gpu_first_line="${gpu_out%%$'\n'*}"
+            step_ok "niri/scripts/gpu-run --env dgpu (${gpu_first_line})"
+        else
+            step_fail "niri/scripts/gpu-run --env dgpu"
+        fi
+        if gpu_out="$(timeout --kill-after=2s 5s "${root}/niri/scripts/gpu-run" --env igpu)" && [[ "${gpu_out}" == DRI_PRIME=pci-* ]]; then
+            gpu_first_line="${gpu_out%%$'\n'*}"
+            step_ok "niri/scripts/gpu-run --env igpu (${gpu_first_line})"
+        else
+            step_fail "niri/scripts/gpu-run --env igpu"
+        fi
+        if gpu_out="$(timeout --kill-after=2s 5s "${root}/niri/scripts/gpu-run" --env "${first_node_base}")" && [[ "${gpu_out%%$'\n'*}" == "${expected_prime}" ]]; then
+            step_ok "niri/scripts/gpu-run --env ${first_node_base} (${expected_prime})"
+        else
+            step_fail "niri/scripts/gpu-run --env ${first_node_base} (expected ${expected_prime})"
+        fi
     fi
 
     if timeout --kill-after=2s 10s "${root}/tools/system_optimize.sh" --dry-run >/dev/null; then

@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
-# Selandia Nyx · Zero-Python Niri render-drm-device Topology Guard
-# Executed via systemd/niri.service.d/10-gpu-render-guard.conf (ExecStartPre) before Niri reads config.kdl.
-# - Zero disk writes on normal boots when the managed marker block already matches.
-# - Re-pins to the connected discrete GPU (e.g. Intel Arc B580) if PCIe topology shifts.
-# - Unpins automatically on single-GPU setups so Niri never fails to start.
+# Selandia Nyx · Universal Zero-Python Niri render-drm-device Topology Guard
+# Responsibility:
+#   - Executed via systemd/niri.service.d/10-gpu-render-guard.conf (ExecStartPre) before Niri reads config.kdl.
+#   - Manages ONLY the `// BEGIN SELANDIA-RENDER-GUARD` .. `// END SELANDIA-RENDER-GUARD` block in conf/render-guard.kdl
+#     (initializes parent dir and file cleanly on fresh hosts when absent).
+#   - Re-pins to the connected discrete GPU on multi-GPU hosts if PCIe topology shifts, and unpins on single-GPU hosts.
+#   - Performs zero-duplication migration: strips any legacy SELANDIA-RENDER-GUARD block from sibling conf/local.kdl.
+# Boundaries & Fault Isolation:
+#   - Never touches user overrides in conf/local.kdl (outside legacy guard markers) or Studio binds in conf/custom-binds.kdl.
+#   - Zero disk writes on normal boots when the managed marker block already matches.
+#   - Non-fatal exit 0 with stderr warning on unexpected failure so Niri never fails to launch.
 set -uo pipefail
 
 BEGIN_MARKER="// BEGIN SELANDIA-RENDER-GUARD"
 END_MARKER="// END SELANDIA-RENDER-GUARD"
 
 dry_run=false
-config_path="${XDG_CONFIG_HOME:-$HOME/.config}/niri/conf/local.kdl"
+config_path="${XDG_CONFIG_HOME:-$HOME/.config}/niri/conf/render-guard.kdl"
 guard_tmp_file=""
 
 cleanup_guard_tmp() {
@@ -39,7 +45,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            printf 'Usage: niri-render-guard.sh [--dry-run] [--config <path/to/local.kdl>]\n'
+            printf 'Usage: niri-render-guard.sh [--dry-run] [--config <path/to/render-guard.kdl>]\n'
             exit 0
             ;;
         *)
@@ -58,20 +64,78 @@ read_first_line() {
     printf '%s' "${v}"
 }
 
-guard_main() {
-    if [[ ! -e "${config_path}" ]]; then
-        if "${dry_run}"; then
-            printf '[dry-run] %s does not exist; skipping.\n' "${config_path}"
-        fi
+strip_legacy_guard_from_sibling_local() {
+    local target_real="$1"
+    local sibling_local sibling_real local_raw prefix suffix local_updated local_dir local_mode
+    sibling_local="$(dirname -- "${target_real}")/local.kdl"
+    [[ -f "${sibling_local}" && -r "${sibling_local}" ]] || return 0
+    sibling_real="$(readlink -f -- "${sibling_local}" 2>/dev/null || true)"
+    [[ -n "${sibling_real}" && "${sibling_real}" != "${target_real}" ]] || return 0
+    [[ -f "${sibling_real}" && -r "${sibling_real}" ]] || return 0
+
+    local_raw="$(<"${sibling_real}")"
+    if [[ "${local_raw}" != *"${BEGIN_MARKER}"*"${END_MARKER}"* ]]; then
         return 0
     fi
 
-    local real_path
-    real_path="$(readlink -f -- "${config_path}")" || return 0
-    [[ -f "${real_path}" && -r "${real_path}" ]] || return 0
+    if "${dry_run}"; then
+        printf '[dry-run] Would strip legacy SELANDIA-RENDER-GUARD block from %s.\n' "${sibling_real}"
+        return 0
+    fi
 
-    local original
-    original="$(<"${real_path}")"
+    prefix="${local_raw%%"${BEGIN_MARKER}"*}"
+    suffix="${local_raw#*"${END_MARKER}"}"
+    suffix="${suffix#$'\r'}"
+    suffix="${suffix#$'\n'}"
+
+    if [[ -z "${suffix}" ]]; then
+        local_updated="${prefix%"${prefix##*[![:space:]]}"}"
+    else
+        if [[ "${prefix}" == *$'\n\n' && "${suffix}" == $'\n'* ]]; then
+            suffix="${suffix#$'\n'}"
+        elif [[ -z "${prefix}" ]]; then
+            while [[ "${suffix}" == $'\n'* ]]; do
+                suffix="${suffix#$'\n'}"
+            done
+        fi
+        local_updated="${prefix}${suffix}"
+    fi
+
+    local_dir="$(dirname -- "${sibling_real}")"
+    local_mode="$(LC_ALL=C stat -c '%a' -- "${sibling_real}" 2>/dev/null || printf '644')"
+    guard_tmp_file="$(mktemp "${local_dir}/.local.kdl.XXXXXX")" || return 0
+    local write_ok=0
+    if [[ -n "${local_updated}" ]]; then
+        printf '%s\n' "${local_updated}" > "${guard_tmp_file}" && write_ok=1
+    else
+        : > "${guard_tmp_file}" && write_ok=1
+    fi
+    if (( write_ok == 1 )) && chmod "${local_mode}" -- "${guard_tmp_file}"; then
+        mv -f -- "${guard_tmp_file}" "${sibling_real}" || rm -f -- "${guard_tmp_file}"
+    else
+        rm -f -- "${guard_tmp_file}"
+    fi
+    guard_tmp_file=""
+}
+
+guard_main() {
+    local target_exists=true
+    local real_path=""
+    local original=""
+    if [[ ! -e "${config_path}" ]]; then
+        if [[ -L "${config_path}" ]]; then
+            return 0
+        fi
+        target_exists=false
+        if ! "${dry_run}"; then
+            mkdir -p -- "$(dirname -- "${config_path}")" || return 0
+        fi
+        real_path="$(readlink -f -- "${config_path}" 2>/dev/null || printf '%s' "${config_path}")"
+    else
+        real_path="$(readlink -f -- "${config_path}")" || return 0
+        [[ -f "${real_path}" && -r "${real_path}" ]] || return 0
+        original="$(<"${real_path}")"
+    fi
 
     local by_paths=()
     local discrete_flags=()
@@ -262,6 +326,9 @@ ${END_MARKER}"
         printf '[dry-run] Discovered %d GPU render node(s); selected=%s; display_driver=%s\n' "${#by_paths[@]}" "${selected:-<auto>}" "${display_driver:-<unknown>}"
     fi
 
+    local default_header
+    default_header=$'// Selandia Niri · Auto-Managed GPU Render Guard & Driver Quirk Isolation\n// Responsibility: Holds the machine-local primary `render-drm-device` pin and driver-scoped VRR workarounds.\n// Isolation boundary: Managed exclusively by tools/niri-render-guard.sh; never touches conf/local.kdl or conf/custom-binds.kdl.'
+
     local updated=""
     if [[ "${original}" == *"${BEGIN_MARKER}"*"${END_MARKER}"* ]]; then
         local prefix="${original%%"${BEGIN_MARKER}"*}"
@@ -272,32 +339,39 @@ ${END_MARKER}"
         if [[ -n "${trimmed}" ]]; then
             updated="${trimmed}"$'\n\n'"${new_block}"
         else
-            updated="${new_block}"
+            updated="${default_header}"$'\n\n'"${new_block}"
         fi
     fi
 
-    if [[ "${updated}" == "${original}" ]]; then
+    if "${target_exists}" && [[ "${updated}" == "${original}" ]]; then
         if "${dry_run}"; then
             printf '[dry-run] No changes needed in %s.\n' "${real_path}"
         fi
+        strip_legacy_guard_from_sibling_local "${real_path}"
         return 0
     fi
 
     if "${dry_run}"; then
-        printf '[dry-run] Would update %s with:\n%s\n' "${real_path}" "${new_block}"
+        if "${target_exists}"; then
+            printf '[dry-run] Would update %s with:\n%s\n' "${real_path}" "${new_block}"
+        else
+            printf '[dry-run] Would initialize %s with:\n%s\n' "${real_path}" "${updated}"
+        fi
+        strip_legacy_guard_from_sibling_local "${real_path}"
         return 0
     fi
 
     local dir_path orig_mode
     dir_path="$(dirname -- "${real_path}")"
     orig_mode="$(LC_ALL=C stat -c '%a' -- "${real_path}" 2>/dev/null || printf '644')"
-    guard_tmp_file="$(mktemp "${dir_path}/.local.kdl.XXXXXX")" || return 0
+    guard_tmp_file="$(mktemp "${dir_path}/.render-guard.kdl.XXXXXX")" || return 0
     if printf '%s\n' "${updated}" > "${guard_tmp_file}" && chmod "${orig_mode}" -- "${guard_tmp_file}"; then
         mv -f -- "${guard_tmp_file}" "${real_path}" || rm -f -- "${guard_tmp_file}"
     else
         rm -f -- "${guard_tmp_file}"
     fi
     guard_tmp_file=""
+    strip_legacy_guard_from_sibling_local "${real_path}"
     return 0
 }
 

@@ -1,3 +1,7 @@
+// Selandia Niri · Universal Input, Cursor & Gesture Defaults
+// Responsibility: Configures hardware-agnostic keyboard, touchpad, mouse, and hot-corner defaults.
+// Isolation boundary: `focus-follows-mouse` is delegated to `conf/desktop-settings.kdl` so Studio
+//   can toggle it safely without clobbering base input settings.
 input {
     keyboard {
         xkb { layout "us"; }

@@ -1,4 +1,6 @@
 // Selandia Niri · Keybindings — Capture, Media, Performance & System
+// Responsibility: Built-in screenshot/OCR/record, audio/brightness, power/lock, and performance shortcuts.
+// Isolation boundary: Core domain slice under `conf/binds/`; user custom binds live in `conf/custom-binds.kdl`.
 binds {
     // 原生截图、取色与离线识字（Niri 截图 + selandia-capture 原生区域/标注 + tesseract 识字）
     Print repeat=false hotkey-overlay-title="全屏截图（复制到剪贴板）" { screenshot-screen write-to-disk=false show-pointer=false; }

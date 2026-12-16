@@ -1,20 +1,7 @@
-// Selandia Niri · Machine-Local Overrides
-// 仅存放本机硬件/个人覆盖项；通用游戏规则已归档至 conf/window-rules-games.kdl。
-
-// BEGIN SELANDIA-RENDER-GUARD
-// 自动守护主渲染节点（由 niri-render-guard 在会话启动前校验）；
-// 更换显卡、PCIe 插槽或退回单显卡时会自动重选或解除锁定，避免 Niri 黑屏。
-debug {
-    render-drm-device "/dev/dri/by-path/pci-0000:03:00.0-render"
-}
-// 仅在检测到主显示显卡使用 Intel xe 驱动时注入：规避 DRM Page flip busy (EBUSY) 卡顿。
-window-rule {
-    match app-id=r#"^(steam_app_0|steam_app_default)$"# title="^AzurPromilia$"
-    match app-id=r#"^azurpromilia\.exe$"#
-    match app-id=r#"^NTEGame\.exe$"#
-    match app-id=r#"^(cs2|gamescope)$"#
-    match app-id=r#"^skyrimse\.exe$"# title=r#"^Skyrim Special Edition$"#
-    match app-id=r#"^steam$"# title=r#"^(Steam Big Picture Mode|Steam 大屏幕模式)$"#
-    variable-refresh-rate false
-}
-// END SELANDIA-RENDER-GUARD
+// Selandia Niri · Pure User Manual Overrides
+// Responsibility: Reserved solely for hand-authored machine-local Niri overrides (custom window
+//   rules, personal compositor tweaks, or one-off workarounds written directly by the user).
+// Does NOT contain: Auto-managed GPU render guard (`conf/render-guard.kdl`), Studio-managed
+//   custom keybinds (`conf/custom-binds.kdl`), or universal game rules (`conf/window-rules-games.kdl`).
+// Fault-isolation boundary: Never overwritten by `niri-render-guard.sh` or Studio keybind writes;
+//   misconfigurations here remain isolated from automated desktop and hardware configs.

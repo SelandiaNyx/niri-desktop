@@ -1,4 +1,8 @@
-// Manual fallback monitor defaults (kept aligned with conf/display-settings.kdl).
+// Selandia Niri · Machine-Local Manual Fallback Monitor Defaults
+// Responsibility: Provides hand-authored fallback `output` rules when `conf/display-settings.kdl`
+//   has no override for a monitor (Niri adopts the first matching `output` rule).
+// Isolation boundary: Machine-local only; preserved across Studio factory resets and never
+//   overwritten by `niri-render-guard.sh`, `custom-binds.kdl`, or `desktop-settings.kdl`.
 
 output "DP-6" {
     mode "3840x2160@160"

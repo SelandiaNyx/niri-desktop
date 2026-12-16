@@ -1,4 +1,8 @@
-// Managed by the native display panel. Edit monitor.kdl for manual defaults.
+// Selandia Niri · Studio Display Panel Machine-Local Outputs
+// Responsibility: Managed by the native Studio display panel; placed first in `config.kdl`
+//   because Niri adopts the first matching `output` rule (edit `monitor.kdl` for manual defaults).
+// Isolation boundary: Machine-local display geometry only; preserved across factory resets and
+//   isolated from `conf/render-guard.kdl`, `conf/desktop-settings.kdl`, and `conf/local.kdl`.
 // 原生屏幕面板管理；手动默认配置保留在 monitor.kdl。
 
 

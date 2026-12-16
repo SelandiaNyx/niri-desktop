@@ -1,4 +1,7 @@
 // Selandia Niri · Session Startup & Global Compositor Defaults
+// Responsibility: Launches `scripts/start-session` and configures screenshot path & CSD defaults.
+// Isolation boundary: Excluded by `preview.kdl` so nested previews never touch host systemd/D-Bus
+//   activation state; contains no hardware-specific or per-app rules.
 spawn-sh-at-startup "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/start-session\""
 screenshot-path "~/Pictures/Screenshots/Screenshot from %Y-%m-%d %H-%M-%S.png"
 prefer-no-csd

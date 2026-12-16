@@ -1,6 +1,7 @@
 // Selandia Niri · Scrollable-Tiling Layout & Borders
-// Focus-ring & tab-indicator colors are owned by generated theme/theme.kdl;
-// gaps / column-width / center rules are overridden by conf/desktop-settings.kdl.
+// Responsibility: Defines column geometry, gaps, struts, and default border/shadow structure.
+// Isolation boundary: Focus-ring & tab-indicator colors are owned by generated theme/theme.kdl;
+//   gaps / column-width / center rules are overridden by conf/desktop-settings.kdl.
 layout {
     // 16px divides cleanly at 1.0/1.25/1.5/2.0 fractional scales (avoids niri#1402 14->14.4px float overflow on two 0.5 columns).
     gaps 16

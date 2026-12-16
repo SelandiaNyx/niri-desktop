@@ -417,9 +417,9 @@ reload_user_systemd() {
 deploy_configs() {
     if [[ -x "${root}/tools/niri-render-guard.sh" ]]; then
         if "${dry_run}"; then
-            run_with_timeout 10 "${root}/tools/niri-render-guard.sh" --dry-run --config "${root}/niri/conf/local.kdl"
+            run_with_timeout 10 "${root}/tools/niri-render-guard.sh" --dry-run --config "${root}/niri/conf/render-guard.kdl"
         else
-            run_with_timeout 10 "${root}/tools/niri-render-guard.sh" --config "${root}/niri/conf/local.kdl"
+            run_with_timeout 10 "${root}/tools/niri-render-guard.sh" --config "${root}/niri/conf/render-guard.kdl"
         fi
     fi
 

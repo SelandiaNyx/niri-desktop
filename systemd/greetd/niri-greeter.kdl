@@ -1,12 +1,16 @@
 // Selandia Nyx · Minimal Niri 26.04 Compositor Config for greetd
+// Responsibility: Isolated unauthenticated Wayland greeter session launching `selandia-greeter`.
+// Boundary: Hardware-agnostic across all x86_64 Arch machines; shares no state with user Niri configs.
 // Install target: /etc/greetd/niri-greeter.kdl
 
-output "DP-6" {
-    mode "3840x2160@160"
-    scale 1.25
-    transform "normal"
-    position x=0 y=0
-}
+// Optional machine-local monitor override (omitted by default so any x86_64 Arch host
+// auto-negotiates native resolution, refresh rate, and scale out of the box):
+// output "DP-1" {
+//     mode "2560x1440@144"
+//     scale 1.0
+//     transform "normal"
+//     position x=0 y=0
+// }
 
 environment {
     XCURSOR_THEME "Bibata-Modern-Classic"
