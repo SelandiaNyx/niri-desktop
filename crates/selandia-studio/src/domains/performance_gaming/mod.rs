@@ -19,6 +19,8 @@
 //!   4. Sub-tab `"tasks"` (`任务管理器` / `Task Manager`):
 //!      - `"perf-processes"` (`task_manager`): Live `/proc` & DRM GPU task manager.
 //!   5. Sub-tab `"power-usb"` (`外设与电源` / `USB & Power`):
+//!      - `"perf-wireless-battery"` (`wireless_battery`): Unified wireless peripheral battery hub
+//!        (`UPower`, `sysfs`, `BlueZ`, Razer `hidraw`), BlueZ experimental toggle & udev permission fix.
 //!      - `"perf-power-timers"`: Idle Auto-Lock, Screen-Off & Suspend timers (`power.json`).
 //!      - `"perf-usb-power"` (`hwmon_usb_power`): USB peripheral anti-autosuspend (`udev`),
 //!        laptop battery charge limits (`tmpfiles.d`), and `logind` power/lid policy.
@@ -32,6 +34,7 @@ pub mod gaming_affinity;
 pub mod hwmon_usb_power;
 pub mod silicon_scx;
 pub mod task_manager;
+pub mod wireless_battery;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -301,8 +304,18 @@ pub fn build_performance_gaming_domain(
     tasks_page.append(&proc_card);
 
     // ========================================================================
-    // Sub-tab 5 ("power-usb"): "perf-power-timers" + "perf-usb-power"
+    // Sub-tab 5 ("power-usb"): "perf-wireless-battery" + "perf-power-timers" + "perf-usb-power"
     // ========================================================================
+    let wireless_bat_card = wireless_battery::build_wireless_battery_card(runtime, coord);
+    coord.register_card_in_subtab(
+        "perf-wireless-battery",
+        &pane.switch_to,
+        "power-usb",
+        &power_usb_scroller,
+        &wireless_bat_card,
+    );
+    power_usb_page.append(&wireless_bat_card);
+
     let pwr_card = build_power_timers_card(runtime, initial, coord, loc);
     coord.register_card_in_subtab(
         "perf-power-timers",

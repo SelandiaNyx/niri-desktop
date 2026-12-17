@@ -1,7 +1,19 @@
 //! Domain 5 — Network, Bluetooth & Remote Access (`StudioTab::NetworkRemote`):
-//! - Wi-Fi radio switch, Ethernet/VPN telemetry, signal-sorted SSID scan & inline connect
-//! - Bluetooth adapter power, discovery scan & peripheral battery cards (`org.bluez.Battery1`)
-//! - Remote & Sharing (`probe_remote_and_security`: `SSH`, `Tailscale`, Wayland Remote Desktop Portal)
+//!
+//! - **What this file owns**:
+//!   1. Card `"net-wifi"`: Wi-Fi radio switch, Ethernet/VPN telemetry, signal-sorted SSID scan &
+//!      inline connect, active network interfaces, and quick DNS presets.
+//!   2. Card `"net-bluetooth"`: Bluetooth adapter power, discovery scan, paired/discovered device
+//!      cards (`org.bluez.Battery1`), plus a compact 1-line **BlueZ Experimental Battery Reporting**
+//!      Polkit toggle (`set_bluez_experimental_via_polkit`) and quick jump to `"perf-wireless-battery"`.
+//!   3. Card `"net-remote"`: Remote & Sharing (`probe_remote_and_security`: `SSH`, `Tailscale`,
+//!      Wayland Remote Desktop Portal).
+//! - **Explicitly does NOT touch**: Never invokes `pkexec` or modifies `/etc` in tests or
+//!   `read_only_mode`; never runs blocking probes on the GTK main thread; never manages non-BlueZ
+//!   wireless HID/`UPower`/`Razer` batteries (`wireless_battery.rs`).
+//! - **Fault-isolation & safety boundaries**: Async D-Bus and Polkit operations run via
+//!   `coord.spawn_scoped` / `spawn_on_main`; dynamic SSIDs, device names, and interfaces carry
+//!   `"nyx-user-content"`; switches revert cleanly when Polkit or D-Bus operations fail/cancel.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -9,15 +21,18 @@ use std::time::Duration;
 
 use gtk4::prelude::*;
 use selandia_design::tr;
-use selandia_ipc::UiLocale;
+use selandia_ipc::{StudioTab, UiLocale};
 use selandia_sys::{
     BluetoothDeviceInfo, BluetoothSnapshot, BluezClient, DnsPreset, NetworkInterfaceSummary,
     NetworkManagerClient, NetworkStatus, RemoteSecurityReport, RemoteServiceKind, SystemOpsError,
     WifiAccessPoint, WifiSecurity, apply_nm_connection_dns, control_remote_service_via_polkit,
     detect_matching_dns_preset, is_remote_service_installed, primary_active_nm_connection,
-    probe_network_interfaces, probe_remote_and_security, restart_xdg_portal_user,
-    select_display_interfaces, systemctl_is_active,
+    probe_bluez_experimental, probe_network_interfaces, probe_remote_and_security,
+    restart_xdg_portal_user, select_display_interfaces, set_bluez_experimental_via_polkit,
+    systemctl_is_active,
 };
+
+use super::performance_gaming::wireless_battery::bluez_experimental_status_copy;
 
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_domain_hero, build_section_card, clear_box_children,
@@ -319,6 +334,56 @@ pub fn build_network_remote_domain(
     bt_actions.append(&bt_adapter_badge);
     bt_actions.append(&bt_sw_box);
     bt_actions.append(&bt_scan_btn);
+
+    // Compact 1-line BlueZ Experimental battery reporting toggle + jump to Wireless Battery Hub
+    let bluez_exp_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    bluez_exp_row.add_css_class("nyx-subcard");
+    let bluez_exp_icon = safe_icon(Some("battery-good-symbolic"), "network-bluetooth-symbolic");
+    let bluez_exp_lbl = gtk4::Label::new(Some(tr(
+        loc,
+        "蓝牙电量报告 (BlueZ 实验协议)",
+        "Bluetooth Battery Reporting (BlueZ Experimental)",
+    )));
+    bluez_exp_lbl.add_css_class("nyx-nav-title");
+    bluez_exp_lbl.set_halign(gtk4::Align::Start);
+    bluez_exp_lbl.set_hexpand(true);
+    configure_ellipsize(&bluez_exp_lbl, 44);
+
+    let bluez_exp_badge = gtk4::Label::new(Some(tr(loc, "探测中…", "Probing...")));
+    bluez_exp_badge.add_css_class("nyx-badge");
+    bluez_exp_badge.set_valign(gtk4::Align::Center);
+
+    let bluez_exp_switch = gtk4::Switch::builder()
+        .active(false)
+        .sensitive(false)
+        .visible(false)
+        .valign(gtk4::Align::Center)
+        .build();
+    bluez_exp_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        bluez_exp_lbl.upcast_ref(),
+    ])]);
+    set_pointer(&bluez_exp_switch);
+
+    let wireless_hub_btn = make_pill_button(tr(loc, "无线电量中心", "Battery Hub"), false);
+    wireless_hub_btn.set_valign(gtk4::Align::Center);
+    wireless_hub_btn.set_tooltip_text(Some(tr(
+        loc,
+        "前往性能与硬件工作台查看全部无线外设电量",
+        "Open Wireless Device Batteries in Performance & Hardware",
+    )));
+    {
+        let coord_jump = coord.clone();
+        wireless_hub_btn.connect_clicked(move |_| {
+            coord_jump.navigate_to(StudioTab::PerformanceGaming, "perf-wireless-battery");
+        });
+    }
+
+    bluez_exp_row.append(&bluez_exp_icon);
+    bluez_exp_row.append(&bluez_exp_lbl);
+    bluez_exp_row.append(&bluez_exp_badge);
+    bluez_exp_row.append(&bluez_exp_switch);
+    bluez_exp_row.append(&wireless_hub_btn);
+    bt_body.append(&bluez_exp_row);
 
     let bt_devices_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     bt_body.append(&bt_devices_box);
@@ -769,6 +834,154 @@ pub fn build_network_remote_domain(
 
     render_net_ui(initial.network_status.as_ref(), &initial.wifi_aps);
     render_bt_ui(&initial.bluetooth);
+
+    // Hydrate & wire BlueZ Experimental battery reporting row
+    let syncing_bluez_exp = Rc::new(Cell::new(false));
+    let busy_bluez_exp = Rc::new(Cell::new(false));
+    let apply_bluez_exp_ui: Rc<dyn Fn(Option<bool>)> = {
+        let rt_c = runtime.clone();
+        let badge_c = bluez_exp_badge.clone();
+        let sw_c = bluez_exp_switch.clone();
+        let sync_c = Rc::clone(&syncing_bluez_exp);
+        let busy_c = Rc::clone(&busy_bluez_exp);
+        Rc::new(move |state: Option<bool>| {
+            let (kind, txt, tip) = bluez_experimental_status_copy(state, loc);
+            set_badge_state(&badge_c, kind, txt);
+            badge_c.set_tooltip_text(Some(tip));
+
+            sync_c.set(true);
+            let on = state == Some(true);
+            sw_c.set_active(on);
+            sw_c.set_state(on);
+            sync_c.set(false);
+
+            sw_c.set_visible(state.is_some());
+            sw_c.set_sensitive(!rt_c.read_only_mode && state.is_some() && !busy_c.get());
+            if rt_c.read_only_mode {
+                sw_c.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+            } else {
+                sw_c.set_tooltip_text(Some(tip));
+            }
+        })
+    };
+    {
+        let apply_init = Rc::clone(&apply_bluez_exp_ui);
+        coord.spawn_scoped(
+            runtime,
+            async move {
+                tokio::task::spawn_blocking(probe_bluez_experimental)
+                    .await
+                    .ok()
+                    .flatten()
+            },
+            move |state| apply_init(state),
+        );
+    }
+    {
+        let rt_run = runtime.clone();
+        let coord_run = coord.clone();
+        let sync_c = Rc::clone(&syncing_bluez_exp);
+        let busy_c = Rc::clone(&busy_bluez_exp);
+        let apply_c = Rc::clone(&apply_bluez_exp_ui);
+        let bt_slot_c = Rc::clone(&render_bt_slot);
+
+        bluez_exp_switch.connect_state_set(move |sw, desired| {
+            if sync_c.get() {
+                return glib::Propagation::Proceed;
+            }
+            if rt_run.read_only_mode || busy_c.get() {
+                return glib::Propagation::Stop;
+            }
+            busy_c.set(true);
+            sw.set_sensitive(false);
+
+            let sync_done = Rc::clone(&sync_c);
+            let busy_done = Rc::clone(&busy_c);
+            let coord_done = coord_run.clone();
+            let apply_done = Rc::clone(&apply_c);
+            let bt_slot_done = Rc::clone(&bt_slot_c);
+            let sw_done = sw.clone();
+
+            coord_run.spawn_scoped(
+                &rt_run,
+                async move {
+                    let op_res = tokio::task::spawn_blocking(move || {
+                        set_bluez_experimental_via_polkit(desired)
+                    })
+                    .await
+                    .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))
+                    .and_then(|r| r);
+
+                    let fresh_exp = tokio::task::spawn_blocking(probe_bluez_experimental)
+                        .await
+                        .ok()
+                        .flatten();
+                    let fresh_bt = if op_res.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        match BluezClient::connect_system().await {
+                            Ok(bz) => bz.snapshot().await.ok(),
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    };
+                    (op_res, fresh_exp, fresh_bt)
+                },
+                move |(op_res, fresh_exp, fresh_bt)| {
+                    busy_done.set(false);
+                    match op_res {
+                        Ok(()) => {
+                            let msg = if desired {
+                                tr(
+                                    loc,
+                                    "已开启蓝牙电量报告 (BlueZ 实验协议) 并重启蓝牙服务。",
+                                    "Enabled Bluetooth battery reporting (BlueZ Experimental).",
+                                )
+                            } else {
+                                tr(
+                                    loc,
+                                    "已关闭蓝牙电量报告 (BlueZ 实验协议)。",
+                                    "Disabled Bluetooth battery reporting (BlueZ Experimental).",
+                                )
+                            };
+                            coord_done.toast(msg);
+                        }
+                        Err(SystemOpsError::PermissionDenied(_)) => {
+                            sync_done.set(true);
+                            sw_done.set_active(!desired);
+                            sw_done.set_state(!desired);
+                            sync_done.set(false);
+                            coord_done.toast(tr(
+                                loc,
+                                "已取消 Polkit 授权，蓝牙电量配置未变更。",
+                                "Polkit authentication cancelled; BlueZ setting unchanged.",
+                            ));
+                        }
+                        Err(err) => {
+                            sync_done.set(true);
+                            sw_done.set_active(!desired);
+                            sw_done.set_state(!desired);
+                            sync_done.set(false);
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("更新蓝牙电量协议失败：{err}"),
+                                UiLocale::EnUs => {
+                                    format!("Failed updating BlueZ experimental setting: {err}")
+                                }
+                            };
+                            coord_done.toast(&msg);
+                        }
+                    }
+                    apply_done(fresh_exp);
+                    if let Some(bt_snap) = fresh_bt
+                        && let Some(ref render_bt) = *bt_slot_done.borrow()
+                    {
+                        render_bt(&bt_snap);
+                    }
+                },
+            );
+            glib::Propagation::Stop
+        });
+    }
 
     // Wire Wi-Fi & Bluetooth switches
     {
@@ -2395,6 +2608,12 @@ mod tests {
                 tr(ipc_loc, "重启门户", "Restart Portal"),
                 tr(ipc_loc, "重启用户态 xdg-desktop-portal.service 以恢复屏幕共享", "Restart user xdg-desktop-portal.service to recover screen sharing"),
                 tr(ipc_loc, "桌面共享门户已重启。", "Desktop sharing portal restarted."),
+                tr(ipc_loc, "蓝牙电量报告 (BlueZ 实验协议)", "Bluetooth Battery Reporting (BlueZ Experimental)"),
+                tr(ipc_loc, "无线电量中心", "Battery Hub"),
+                tr(ipc_loc, "前往性能与硬件工作台查看全部无线外设电量", "Open Wireless Device Batteries in Performance & Hardware"),
+                tr(ipc_loc, "已开启蓝牙电量报告 (BlueZ 实验协议) 并重启蓝牙服务。", "Enabled Bluetooth battery reporting (BlueZ Experimental)."),
+                tr(ipc_loc, "已关闭蓝牙电量报告 (BlueZ 实验协议)。", "Disabled Bluetooth battery reporting (BlueZ Experimental)."),
+                tr(ipc_loc, "已取消 Polkit 授权，蓝牙电量配置未变更。", "Polkit authentication cancelled; BlueZ setting unchanged."),
             ] {
                 assert_eq!(validate_single_language_copy(des_loc, extra), Ok(()));
             }

@@ -15,10 +15,12 @@
 //!        (`apply_logind_power_policy_via_polkit`).
 //! - **Explicitly does NOT touch**: Never writes `/etc` or invokes `pkexec` inside unit tests or
 //!   `read_only_mode`, never runs blocking `systemctl` probes on the GTK main thread, and never
-//!   modifies RGB HID rules (`65-selandia-rgb.rules`).
+//!   handles wireless peripheral battery telemetry, BlueZ experimental config, or
+//!   `65-selandia-rgb.rules` (`wireless_battery.rs`).
 //! - **Fault-isolation & safety boundaries**: Every probe and Polkit invocation runs asynchronously
 //!   via `coord.spawn_scoped`; raw device/chip/sensor strings carry `"nyx-user-content"`; switches
-//!   revert atomically when Polkit is cancelled or rejected.
+//!   revert atomically when Polkit is cancelled or rejected. (`format_polkit_err` is shared with
+//!   sibling Domain 6 submodules via `pub(super)`.)
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -123,7 +125,7 @@ fn probe_usb_power_snapshot() -> UsbPowerSnapshot {
     }
 }
 
-fn format_polkit_err(
+pub(super) fn format_polkit_err(
     err: &SystemOpsError,
     cancel_zh: &'static str,
     cancel_en: &'static str,

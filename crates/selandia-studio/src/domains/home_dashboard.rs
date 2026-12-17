@@ -7,13 +7,18 @@
 //! - **Card 1 · Machine Overview & Health** (`home-overview` / `home-autofix`): live OS name,
 //!   kernel, CPU model + topology, primary GPU (+ multi-GPU count), RAM and root-disk usage
 //!   meters, session status and uptime, plus an actionable health strip built from the 7-layer
-//!   audit (`StudioInitialData::health_audit`). Known fixable warnings get an inline
+//!   audit (`StudioInitialData::health_audit`) and live off-thread wireless peripheral battery probe
+//!   (`probe_wireless_battery_snapshot(None)`). Known fixable warnings get an inline
 //!   **One-Click Fix** button:
 //!   - `THP=always` -> `apply_thp_mode_via_polkit("madvise")` (Polkit, confirmed first)
 //!   - under-buffered high-rate USB audio -> `apply_audio_xrun_guard(true)` (confirmed first)
 //!   - host firewall inactive -> `toggle_host_firewall_via_polkit(true)` (Polkit, confirmed first)
+//!   - wireless peripheral udev permission needed -> `install_peripheral_udev_rules_via_polkit()` (Polkit, confirmed first)
+//!   - BlueZ battery reporting disabled on Bluetooth-equipped machine -> `set_bluez_experimental_via_polkit(true)` (Polkit, confirmed first)
 //! - **Card 2 · Quick Controls** (`home-quick`): 8 tactile tiles (dark/light, night light,
-//!   gaming/balanced, Wi-Fi, Bluetooth, anti-crackle guard, Do Not Disturb, health & backup).
+//!   gaming/balanced, Wi-Fi, Bluetooth, anti-crackle guard, Do Not Disturb, health & backup) plus
+//!   a live wireless battery status chip when readable wireless batteries are detected (clicks to
+//!   `"perf-wireless-battery"`).
 //! - **Card 3 · Launchpad** (`home-launchpad`): 4 plain-language shortcuts into the domains.
 //!
 //! **Reads**: `/etc/os-release`, `/proc/sys/kernel/osrelease`, `/proc/meminfo`, `/proc/uptime`,
@@ -40,9 +45,15 @@ use selandia_design::{ColorMode, tr, validate_single_language_copy};
 use selandia_ipc::{DaemonRequest, IpcClient, PerfMode, StudioTab, UiLocale};
 use selandia_sys::{
     AudioGuardStatus, AuditSeverity, GpuDeviceInfo, HealthAuditItem, SystemHealthAuditReport,
-    SystemOpsError, apply_audio_xrun_guard, apply_thp_mode_via_polkit,
-    detect_installed_host_firewall, discover_gpus, probe_audio_xrun_guard_status,
-    run_seven_layer_health_audit, state_root_dir, toggle_host_firewall_via_polkit,
+    SystemOpsError, WirelessBatteryDevice, WirelessBatterySnapshot, apply_audio_xrun_guard,
+    apply_thp_mode_via_polkit, detect_installed_host_firewall, discover_gpus,
+    install_peripheral_udev_rules_via_polkit, probe_audio_xrun_guard_status,
+    probe_wireless_battery_snapshot, run_seven_layer_health_audit, set_bluez_experimental_via_polkit,
+    state_root_dir, toggle_host_firewall_via_polkit,
+};
+
+use super::performance_gaming::wireless_battery::{
+    battery_percent_badge_kind, device_kind_fallback_name,
 };
 
 use crate::domains::{
@@ -222,6 +233,103 @@ pub const fn fix_copy(
             "Authorize & Enable",
             "Host firewall enabled.",
         ),
+    }
+}
+
+/// One-click wireless battery readiness fixes surfaced in the Home health area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WirelessHomeFix {
+    /// Install universal `/etc/udev/rules.d/65-selandia-rgb.rules` `uaccess` rule via Polkit.
+    PeripheralUdevAccess,
+    /// Enable `[General] Experimental = true` in `/etc/bluetooth/main.conf` via Polkit.
+    BluezBatteryReporting,
+}
+
+/// Pure single-language copy for wireless battery readiness fixes:
+/// `(confirm heading, confirm body, accept label, success toast)`.
+pub const fn wireless_fix_copy(
+    fix: WirelessHomeFix,
+    loc: UiLocale,
+) -> (&'static str, &'static str, &'static str, &'static str) {
+    match (fix, loc) {
+        (WirelessHomeFix::PeripheralUdevAccess, UiLocale::ZhCn) => (
+            "一键修复外设电量读取权限",
+            "将通过 Polkit 安装通用规则 /etc/udev/rules.d/65-selandia-rgb.rules 并刷新外设权限（修改前会自动备份原有规则），使当前桌面会话可只读读取无线外设电量。",
+            "授权并修复",
+            "已修复外设电量权限，正在刷新电池读数。",
+        ),
+        (WirelessHomeFix::PeripheralUdevAccess, UiLocale::EnUs) => (
+            "Fix Peripheral Battery Read Access",
+            "Installs universal /etc/udev/rules.d/65-selandia-rgb.rules via Polkit (backing up any existing file first) and reloads udev rules so your session can read wireless device batteries.",
+            "Authorize & Fix",
+            "Peripheral battery permissions fixed; refreshing readings.",
+        ),
+        (WirelessHomeFix::BluezBatteryReporting, UiLocale::ZhCn) => (
+            "一键开启蓝牙电量报告",
+            "将通过 Polkit 备份并更新 /etc/bluetooth/main.conf 以开启 BlueZ 实验协议并重启 bluetooth.service，期间已连接的蓝牙外设可能短时重连。",
+            "授权并开启",
+            "已开启蓝牙电量报告，正在刷新外设状态。",
+        ),
+        (WirelessHomeFix::BluezBatteryReporting, UiLocale::EnUs) => (
+            "Enable Bluetooth Battery Reporting",
+            "Backs up and updates /etc/bluetooth/main.conf via Polkit to enable BlueZ Experimental battery reporting and restarts bluetooth.service. Active Bluetooth devices may briefly reconnect.",
+            "Authorize & Enable",
+            "Bluetooth battery reporting enabled; refreshing status.",
+        ),
+    }
+}
+
+/// Compact summary descriptor for the Home Quick-Controls wireless battery status chip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WirelessChipView {
+    pub icon_name: &'static str,
+    pub raw_device_name: Option<String>,
+    pub localized_label: Option<String>,
+    pub pct: u8,
+    pub badge_kind: BadgeKind,
+}
+
+/// Compute the wireless battery status chip view from detected devices, or `None` when none report `%`.
+pub fn build_wireless_chip_view(
+    devices: &[WirelessBatteryDevice],
+    loc: UiLocale,
+) -> Option<WirelessChipView> {
+    let readable: Vec<&WirelessBatteryDevice> =
+        devices.iter().filter(|d| d.percent.is_some()).collect();
+    let min_dev = readable.iter().copied().min_by_key(|d| d.percent)?;
+    let min_pct = min_dev.percent?;
+    let badge_kind = battery_percent_badge_kind(min_pct);
+
+    if readable.len() == 1 {
+        let trimmed = min_dev.name.trim();
+        let (raw_device_name, localized_label) = if trimmed.is_empty() {
+            (
+                None,
+                Some(device_kind_fallback_name(min_dev.kind, loc).to_string()),
+            )
+        } else {
+            (Some(trimmed.to_string()), None)
+        };
+        Some(WirelessChipView {
+            icon_name: min_dev.kind.icon_name(),
+            raw_device_name,
+            localized_label,
+            pct: min_pct,
+            badge_kind,
+        })
+    } else {
+        let count = readable.len();
+        let summary = match loc {
+            UiLocale::ZhCn => format!("{count} 台无线外设 · 最低"),
+            UiLocale::EnUs => format!("{count} Wireless · Min"),
+        };
+        Some(WirelessChipView {
+            icon_name: "battery-good-symbolic",
+            raw_device_name: None,
+            localized_label: Some(summary),
+            pct: min_pct,
+            badge_kind,
+        })
     }
 }
 
@@ -1201,12 +1309,49 @@ pub fn build_home_dashboard_domain(
     banner.append(&issues_box);
     ov_body.append(&banner);
     coord.register_card("home-autofix", &scroller, &banner);
+
+    // Compact wireless battery readiness strip directly below the health banner (hidden unless needed)
+    let wireless_strip = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    wireless_strip.add_css_class("nyx-autofix-banner");
+    wireless_strip.add_css_class("warn");
+    wireless_strip.set_visible(false);
+
+    let wireless_strip_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    let wireless_strip_icon =
+        safe_icon(Some("battery-good-symbolic"), "dialog-warning-symbolic");
+    wireless_strip_icon.set_pixel_size(18);
+    wireless_strip_icon.add_css_class("nyx-autofix-icon");
+    let wireless_strip_title = gtk4::Label::new(Some(tr(
+        loc,
+        "无线外设电量就绪提示",
+        "Wireless Peripheral Battery Readiness",
+    )));
+    wireless_strip_title.add_css_class("nyx-nav-title");
+    wireless_strip_title.set_halign(gtk4::Align::Start);
+    wireless_strip_title.set_hexpand(true);
+    let wireless_hub_btn = make_pill_button(tr(loc, "无线电量中心", "Battery Hub"), false);
+    wireless_hub_btn.set_valign(gtk4::Align::Center);
+    {
+        let coord_jump = coord.clone();
+        wireless_hub_btn.connect_clicked(move |_| {
+            coord_jump.navigate_to(StudioTab::PerformanceGaming, "perf-wireless-battery");
+        });
+    }
+    wireless_strip_hdr.append(&wireless_strip_icon);
+    wireless_strip_hdr.append(&wireless_strip_title);
+    wireless_strip_hdr.append(&wireless_hub_btn);
+
+    let wireless_rows_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    wireless_strip.append(&wireless_strip_hdr);
+    wireless_strip.append(&wireless_rows_box);
+    ov_body.append(&wireless_strip);
+
     page.append(&ov_card);
 
     // ------------------------------------------------------------------------
     // Card 2: 2×4 Tactile Quick Control Grid
     // ------------------------------------------------------------------------
-    let (qc_card, _qc_actions, qc_body) = build_section_card(
+    let (qc_card, qc_actions, qc_body) = build_section_card(
         tr(loc, "常用快捷控制", "Quick Controls"),
         Some(tr(
             loc,
@@ -1215,6 +1360,24 @@ pub fn build_home_dashboard_domain(
         )),
     );
     coord.register_card("home-quick", &scroller, &qc_card);
+
+    let wireless_chip_btn = gtk4::Button::new();
+    wireless_chip_btn.add_css_class("nyx-pill-btn");
+    wireless_chip_btn.set_valign(gtk4::Align::Center);
+    wireless_chip_btn.set_visible(false);
+    wireless_chip_btn.set_tooltip_text(Some(tr(
+        loc,
+        "前往无线外设电量中心查看全部无线设备电量",
+        "Open Wireless Device Batteries",
+    )));
+    set_pointer(&wireless_chip_btn);
+    {
+        let coord_jump = coord.clone();
+        wireless_chip_btn.connect_clicked(move |_| {
+            coord_jump.navigate_to(StudioTab::PerformanceGaming, "perf-wireless-battery");
+        });
+    }
+    qc_actions.append(&wireless_chip_btn);
     let qc_grid = gtk4::Grid::builder()
         .column_spacing(10)
         .row_spacing(10)
@@ -1663,6 +1826,272 @@ pub fn build_home_dashboard_domain(
         rerun_btn.connect_clicked(move |_| rerun_health_audit(&ctx_c, true));
     }
 
+    // Off-thread Wireless Battery Awareness Probe + One-Click Fixes + Quick Status Chip
+    type RefreshSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+    let bt_adapter_present = initial.bluetooth.adapter.is_some();
+    let wireless_busy = Rc::new(Cell::new(false));
+    let wireless_refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
+
+    let run_wireless_fix: Rc<dyn Fn(WirelessHomeFix, gtk4::Button)> = {
+        let rt_f = runtime.clone();
+        let coord_f = coord.clone();
+        let busy_f = Rc::clone(&wireless_busy);
+        let slot_f = Rc::clone(&wireless_refresh_slot);
+        Rc::new(move |fix: WirelessHomeFix, btn: gtk4::Button| {
+            if rt_f.read_only_mode || busy_f.get() {
+                return;
+            }
+            let (heading, body, accept, success) = wireless_fix_copy(fix, loc);
+            let rt_bg = rt_f.clone();
+            let coord_bg = coord_f.clone();
+            let busy_bg = Rc::clone(&busy_f);
+            let slot_bg = Rc::clone(&slot_f);
+            let btn_bg = btn.clone();
+
+            confirm_destructive(Some(&btn), heading, body, accept, move || {
+                busy_bg.set(true);
+                btn_bg.set_sensitive(false);
+
+                let coord_done = coord_bg.clone();
+                let busy_done = Rc::clone(&busy_bg);
+                let slot_done = Rc::clone(&slot_bg);
+                let btn_done = btn_bg.clone();
+
+                coord_bg.spawn_scoped(
+                    &rt_bg,
+                    async move {
+                        tokio::task::spawn_blocking(move || match fix {
+                            WirelessHomeFix::PeripheralUdevAccess => {
+                                install_peripheral_udev_rules_via_polkit()
+                            }
+                            WirelessHomeFix::BluezBatteryReporting => {
+                                set_bluez_experimental_via_polkit(true)
+                            }
+                        })
+                        .await
+                        .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
+                    },
+                    move |res| {
+                        busy_done.set(false);
+                        btn_done.set_sensitive(true);
+                        match res {
+                            Ok(()) => {
+                                coord_done.toast(success);
+                                if let Some(ref rf) = *slot_done.borrow() {
+                                    rf();
+                                }
+                            }
+                            Err(SystemOpsError::PermissionDenied(_)) => coord_done.toast(tr(
+                                loc,
+                                "已取消系统授权，设置保持不变。",
+                                "Authorization cancelled; nothing was changed.",
+                            )),
+                            Err(_) => coord_done.toast(tr(
+                                loc,
+                                "修复未能完成，可前往无线外设电量中心查看详情。",
+                                "The fix did not complete. Open Wireless Device Batteries to inspect details.",
+                            )),
+                        }
+                    },
+                );
+            });
+        })
+    };
+
+    let apply_wireless_home: Rc<dyn Fn(&WirelessBatterySnapshot)> = {
+        let rt_w = runtime.clone();
+        let strip_w = wireless_strip.clone();
+        let rows_w = wireless_rows_box.clone();
+        let chip_w = wireless_chip_btn.clone();
+        let fix_fn = Rc::clone(&run_wireless_fix);
+
+        Rc::new(move |snap: &WirelessBatterySnapshot| {
+            // 1. Update Quick Controls header wireless battery summary chip
+            if let Some(view) = build_wireless_chip_view(&snap.devices, loc) {
+                let chip_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                let icon = safe_icon(Some(view.icon_name), "battery-good-symbolic");
+                icon.set_pixel_size(14);
+                chip_box.append(&icon);
+
+                if let Some(ref raw_name) = view.raw_device_name {
+                    let name_lbl = gtk4::Label::new(Some(raw_name));
+                    name_lbl.add_css_class("nyx-caption");
+                    name_lbl.add_css_class("nyx-user-content");
+                    configure_ellipsize(&name_lbl, 20);
+                    chip_box.append(&name_lbl);
+                } else if let Some(ref loc_lbl) = view.localized_label {
+                    let sum_lbl = gtk4::Label::new(Some(loc_lbl));
+                    sum_lbl.add_css_class("nyx-caption");
+                    chip_box.append(&sum_lbl);
+                }
+
+                let pct_badge = gtk4::Label::new(None);
+                set_badge_state(&pct_badge, view.badge_kind, &format!("{}%", view.pct));
+                pct_badge.add_css_class("nyx-tabular");
+                chip_box.append(&pct_badge);
+
+                chip_w.set_child(Some(&chip_box));
+                chip_w.set_visible(true);
+            } else {
+                chip_w.set_visible(false);
+            }
+
+            // 2. Update actionable wireless readiness rows
+            clear_box_children(&rows_w);
+            let perm_devices: Vec<&str> = snap
+                .devices
+                .iter()
+                .filter(|d| d.needs_udev_permission)
+                .map(|d| d.name.trim())
+                .filter(|n| !n.is_empty())
+                .collect();
+            let needs_udev = snap.devices.iter().any(|d| d.needs_udev_permission);
+            let needs_bluez =
+                snap.bluez_experimental_enabled == Some(false) && bt_adapter_present;
+
+            if !needs_udev && !needs_bluez {
+                strip_w.set_visible(false);
+                return;
+            }
+            strip_w.set_visible(true);
+
+            if needs_udev {
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                row.add_css_class("nyx-autofix-row");
+
+                let badge = gtk4::Label::new(None);
+                set_badge_state(
+                    &badge,
+                    BadgeKind::Warn,
+                    tr(loc, "外设权限", "Permissions"),
+                );
+                badge.set_valign(gtk4::Align::Center);
+
+                let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                col.set_hexpand(true);
+                let title = gtk4::Label::new(Some(tr(
+                    loc,
+                    "检测到无线外设电量节点缺少当前会话读取权限",
+                    "Wireless peripheral battery node lacks desktop session read access",
+                )));
+                title.add_css_class("nyx-nav-title");
+                title.set_halign(gtk4::Align::Start);
+                configure_ellipsize(&title, 48);
+
+                let desc = gtk4::Label::new(Some(tr(
+                    loc,
+                    "安装通用 udev uaccess 规则后即可实时查看 Razer 等无线外设电量。",
+                    "Install universal udev uaccess rules to read live battery levels for Razer and compatible peripherals.",
+                )));
+                desc.add_css_class("nyx-caption");
+                desc.set_halign(gtk4::Align::Start);
+                desc.set_xalign(0.0);
+                desc.set_wrap(true);
+
+                col.append(&title);
+                col.append(&desc);
+
+                if !perm_devices.is_empty() {
+                    let devs_lbl = gtk4::Label::new(Some(&perm_devices.join(", ")));
+                    devs_lbl.add_css_class("nyx-caption");
+                    devs_lbl.add_css_class("nyx-user-content");
+                    devs_lbl.set_halign(gtk4::Align::Start);
+                    configure_ellipsize(&devs_lbl, 48);
+                    col.append(&devs_lbl);
+                }
+
+                let btn =
+                    gtk4::Button::with_label(tr(loc, "一键修复外设电量权限", "Fix Peripheral Battery Access"));
+                btn.add_css_class("nyx-action-primary");
+                btn.set_valign(gtk4::Align::Center);
+                set_pointer(&btn);
+                if rt_w.read_only_mode {
+                    btn.set_sensitive(false);
+                    btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+                } else {
+                    let fx = Rc::clone(&fix_fn);
+                    btn.connect_clicked(move |b| {
+                        fx(WirelessHomeFix::PeripheralUdevAccess, b.clone());
+                    });
+                }
+
+                row.append(&badge);
+                row.append(&col);
+                row.append(&btn);
+                rows_w.append(&row);
+            }
+
+            if needs_bluez {
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                row.add_css_class("nyx-autofix-row");
+
+                let badge = gtk4::Label::new(None);
+                set_badge_state(&badge, BadgeKind::Warn, tr(loc, "蓝牙电量", "BlueZ"));
+                badge.set_valign(gtk4::Align::Center);
+
+                let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                col.set_hexpand(true);
+                let title = gtk4::Label::new(Some(tr(
+                    loc,
+                    "未开启 BlueZ 蓝牙外设电量报告",
+                    "Bluetooth Battery Reporting (BlueZ) is Disabled",
+                )));
+                title.add_css_class("nyx-nav-title");
+                title.set_halign(gtk4::Align::Start);
+                configure_ellipsize(&title, 48);
+
+                let desc = gtk4::Label::new(Some(tr(
+                    loc,
+                    "启用 /etc/bluetooth/main.conf 实验电量接口后，可上报更多蓝牙耳机、鼠标与手柄电量。",
+                    "Enable Experimental mode in /etc/bluetooth/main.conf to report battery levels for more Bluetooth peripherals.",
+                )));
+                desc.add_css_class("nyx-caption");
+                desc.set_halign(gtk4::Align::Start);
+                desc.set_xalign(0.0);
+                desc.set_wrap(true);
+
+                col.append(&title);
+                col.append(&desc);
+
+                let btn =
+                    gtk4::Button::with_label(tr(loc, "一键开启蓝牙电量报告", "Enable Bluetooth Battery Reporting"));
+                btn.add_css_class("nyx-action-primary");
+                btn.set_valign(gtk4::Align::Center);
+                set_pointer(&btn);
+                if rt_w.read_only_mode {
+                    btn.set_sensitive(false);
+                    btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+                } else {
+                    let fx = Rc::clone(&fix_fn);
+                    btn.connect_clicked(move |b| {
+                        fx(WirelessHomeFix::BluezBatteryReporting, b.clone());
+                    });
+                }
+
+                row.append(&badge);
+                row.append(&col);
+                row.append(&btn);
+                rows_w.append(&row);
+            }
+        })
+    };
+
+    let refresh_wireless: Rc<dyn Fn()> = {
+        let rt_p = runtime.clone();
+        let coord_p = coord.clone();
+        let apply_fn = Rc::clone(&apply_wireless_home);
+        Rc::new(move || {
+            let apply_done = Rc::clone(&apply_fn);
+            coord_p.spawn_scoped(
+                &rt_p,
+                async move { probe_wireless_battery_snapshot(None).await },
+                move |snap| apply_done(&snap),
+            );
+        })
+    };
+    *wireless_refresh_slot.borrow_mut() = Some(Rc::clone(&refresh_wireless));
+    refresh_wireless();
+
     // ------------------------------------------------------------------------
     // Card 3: 2×2 Plain-Language Launchpad
     // ------------------------------------------------------------------------
@@ -1843,6 +2272,49 @@ mod tests {
                 let (a, b, c, d) = fix_copy(fix, loc);
                 samples.extend([a, b, c, d].map(String::from));
             }
+            for fix in [
+                WirelessHomeFix::PeripheralUdevAccess,
+                WirelessHomeFix::BluezBatteryReporting,
+            ] {
+                let (a, b, c, d) = wireless_fix_copy(fix, loc);
+                samples.extend([a, b, c, d].map(String::from));
+            }
+            samples.extend([
+                tr(loc, "无线外设电量就绪提示", "Wireless Peripheral Battery Readiness").into(),
+                tr(loc, "一键修复外设电量权限", "Fix Peripheral Battery Access").into(),
+                tr(loc, "一键开启蓝牙电量报告", "Enable Bluetooth Battery Reporting").into(),
+                tr(loc, "无线电量中心", "Battery Hub").into(),
+                tr(
+                    loc,
+                    "前往无线外设电量中心查看全部无线设备电量",
+                    "Open Wireless Device Batteries",
+                )
+                .into(),
+                tr(
+                    loc,
+                    "检测到无线外设电量节点缺少当前会话读取权限",
+                    "Wireless peripheral battery node lacks desktop session read access",
+                )
+                .into(),
+                tr(
+                    loc,
+                    "未开启 BlueZ 蓝牙外设电量报告",
+                    "Bluetooth Battery Reporting (BlueZ) is Disabled",
+                )
+                .into(),
+                tr(
+                    loc,
+                    "安装通用 udev uaccess 规则后即可实时查看 Razer 等无线外设电量。",
+                    "Install universal udev uaccess rules to read live battery levels for Razer and compatible peripherals.",
+                )
+                .into(),
+                tr(
+                    loc,
+                    "启用 /etc/bluetooth/main.conf 实验电量接口后，可上报更多蓝牙耳机、鼠标与手柄电量。",
+                    "Enable Experimental mode in /etc/bluetooth/main.conf to report battery levels for more Bluetooth peripherals.",
+                )
+                .into(),
+            ]);
             for spec in LAUNCHPAD {
                 match loc {
                     UiLocale::ZhCn => samples.extend([spec.title_zh.into(), spec.desc_zh.into()]),
@@ -1871,5 +2343,63 @@ mod tests {
         for layer in 1..=7 {
             assert_ne!(deep_link_for_layer(layer).0, StudioTab::Home);
         }
+    }
+
+    #[test]
+    fn wireless_chip_view_handles_single_multiple_and_empty_devices() {
+        use selandia_sys::{WirelessBatterySource, WirelessChargingState, WirelessDeviceKind};
+
+        assert!(build_wireless_chip_view(&[], UiLocale::ZhCn).is_none());
+
+        let mk = |name: &str, kind: WirelessDeviceKind, pct: Option<u8>| WirelessBatteryDevice {
+            id: name.into(),
+            name: name.into(),
+            kind,
+            source: WirelessBatterySource::UPower,
+            percent: pct,
+            charging_state: WirelessChargingState::Discharging,
+            needs_udev_permission: pct.is_none(),
+            dev_path: None,
+            vid_pid: None,
+            mac_address: None,
+        };
+
+        let single = build_wireless_chip_view(
+            &[mk("Razer Viper", WirelessDeviceKind::Mouse, Some(64))],
+            UiLocale::ZhCn,
+        )
+        .unwrap();
+        assert_eq!(single.raw_device_name.as_deref(), Some("Razer Viper"));
+        assert_eq!(single.pct, 64);
+        assert_eq!(single.badge_kind, BadgeKind::Ok);
+
+        let multi = build_wireless_chip_view(
+            &[
+                mk("Mouse", WirelessDeviceKind::Mouse, Some(80)),
+                mk("Headset", WirelessDeviceKind::Headset, Some(9)),
+                mk("Locked", WirelessDeviceKind::Mouse, None),
+            ],
+            UiLocale::ZhCn,
+        )
+        .unwrap();
+        assert_eq!(multi.pct, 9);
+        assert_eq!(multi.badge_kind, BadgeKind::Err);
+        let lbl = multi.localized_label.unwrap();
+        assert_eq!(validate_single_language_copy(UiLocale::ZhCn, &lbl), Ok(()));
+
+        let multi_en = build_wireless_chip_view(
+            &[
+                mk("Mouse", WirelessDeviceKind::Mouse, Some(80)),
+                mk("Keyboard", WirelessDeviceKind::Keyboard, Some(22)),
+            ],
+            UiLocale::EnUs,
+        )
+        .unwrap();
+        assert_eq!(multi_en.pct, 22);
+        assert_eq!(multi_en.badge_kind, BadgeKind::Warn);
+        assert_eq!(
+            validate_single_language_copy(UiLocale::EnUs, multi_en.localized_label.as_deref().unwrap()),
+            Ok(())
+        );
     }
 }
