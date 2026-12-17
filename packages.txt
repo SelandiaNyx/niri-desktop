@@ -92,3 +92,47 @@ ttf-jetbrains-mono-nerd
 # hardware-optional repo intel-media-driver | Intel iHD VA-API hardware video acceleration
 # hardware-optional repo mesa | Intel/AMD Mesa Vulkan & VA-API drivers
 # hardware-optional repo nvidia-utils | nvidia-smi metrics (NVIDIA GPUs only)
+
+# ==============================================================================
+# Zero-to-Desktop Bootstrap Installer Suites (`./bootstrap.sh --profile <suite>` / `./control.sh bootstrap`)
+# Documented under `#` comments so `./control.sh status` and `./control.sh install` continue checking
+# only the strict core required manifest above without breaking backwards compatibility.
+#
+# bootstrap core greetd | native Wayland display manager hosting `selandia-greeter`
+# bootstrap core zram-generator | compressed ZRAM swap (/etc/systemd/zram-generator.conf)
+# bootstrap core ufw | host firewall (enabled only when neither ufw nor firewalld is active)
+# bootstrap core power-profiles-daemon | hardware CPU EPP & power profiles
+# bootstrap core pacman-contrib | read-only `checkupdates` repository update checker
+# bootstrap core lm_sensors | motherboard CPU/fan thermal telemetry
+# bootstrap core tesseract-data-chi_sim | Simplified Chinese offline OCR language pack
+# bootstrap core bluez-utils | Bluetooth pairing & diagnostic CLI (`bluetoothctl`)
+# bootstrap core fish | modern interactive shell with live Selandia theme sync
+# bootstrap core base-devel | native Arch compiler toolchain & pkgconf
+# bootstrap core git | Git version control
+#
+# bootstrap gui firefox | modern Wayland-ready web browser
+# bootstrap gui nautilus | GTK4 graphical file manager (`Mod+E` primary)
+# bootstrap gui loupe | GTK4 image viewer
+# bootstrap gui evince | GTK PDF & document viewer
+# bootstrap gui file-roller | archive manager
+# bootstrap gui btop | terminal resource monitor with live Selandia theme sync
+# bootstrap gui nvtop | unified GPU monitor (Intel Arc / AMD / NVIDIA)
+# bootstrap gui zed | GPU-accelerated native code editor (`zeditor`)
+# bootstrap gui neovim | flagship terminal editor with `SIGUSR1` live Selandia theme sync
+# bootstrap gui yazi | fast terminal file manager with live Selandia theme sync
+# bootstrap gui ffmpeg | multimedia & video wallpaper thumbnail engine
+# bootstrap gui xdg-user-dirs | standard XDG home directories (Documents/Pictures/Downloads)
+#
+# bootstrap gaming steam | Steam client (auto-enables [multilib] with backup)
+# bootstrap gaming lutris | open gaming platform & Wine runner manager
+# bootstrap gaming mangohud | Vulkan/OpenGL performance HUD overlay
+# bootstrap gaming lib32-mangohud | 32-bit Vulkan/OpenGL HUD overlay (multilib)
+# bootstrap gaming gamemode | automatic CPU/GPU game performance daemon (`gamemoded`)
+# bootstrap gaming lib32-gamemode | 32-bit GameMode preload library (multilib)
+# bootstrap gaming scx-scheds | sched_ext low-latency BPF schedulers
+# bootstrap gaming wine-staging | Wine Staging Windows compatibility layer
+# bootstrap gaming gpu-screen-recorder | VA-API/NVENC hardware screen recorder
+#
+# bootstrap creator obs-studio | live streaming & studio video recording
+# bootstrap creator gimp | GNU Image Manipulation Program
+# bootstrap creator libreoffice-fresh | full office suite (Writer/Calc/Impress)

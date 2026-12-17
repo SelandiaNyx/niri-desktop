@@ -94,6 +94,7 @@ run_config_checks() {
         "portals/niri-portals.conf"
         "portals/xdg-desktop-portal-wlr.conf"
         "packages.txt"
+        "bootstrap.sh"
     )
     local rel
     for rel in "${required_files[@]}"; do
@@ -347,6 +348,20 @@ run_config_checks() {
             step_fail "control.sh --dry-run ${ctl_action}: ${ctl_out}"
         fi
     done
+
+    local boot_profile boot_out=""
+    for boot_profile in desktop gaming; do
+        if boot_out="$(timeout --kill-after=2s 15s "${root}/bootstrap.sh" --dry-run --yes --profile "${boot_profile}" 2>&1)"; then
+            step_ok "bootstrap.sh --dry-run --yes --profile ${boot_profile}"
+        else
+            step_fail "bootstrap.sh --dry-run --yes --profile ${boot_profile}: ${boot_out}"
+        fi
+    done
+    if boot_out="$(timeout --kill-after=2s 15s "${root}/control.sh" --dry-run bootstrap --yes --profile desktop 2>&1)"; then
+        step_ok "control.sh --dry-run bootstrap --yes --profile desktop"
+    else
+        step_fail "control.sh --dry-run bootstrap --yes --profile desktop: ${boot_out}"
+    fi
 
     if command -v systemd-analyze >/dev/null 2>&1; then
         local unit_tmp=""

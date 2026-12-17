@@ -55,7 +55,7 @@ usage() {
     if [[ "${ui_lang}" == "zh_CN" ]]; then
         cat <<'HELP'
 Selandia Nyx · 原生 Rust 空间桌面控制脚本（零 Python）
-用法: ./control.sh [install|build|update|status|doctor|check|uninstall|print-sudo-cleanup|print-cutover] [选项]
+用法: ./control.sh [install|build|update|status|doctor|check|bootstrap|uninstall|print-sudo-cleanup|print-cutover] [选项]
 无参数且在交互终端运行时显示菜单。
 
 操作命令:
@@ -64,6 +64,7 @@ Selandia Nyx · 原生 Rust 空间桌面控制脚本（零 Python）
   update              重新构建并同步本地配置，同时打印完整 Arch 包更新命令（绝不擅自自动执行 sudo）
   status / doctor     只读检查 Arch 依赖包、全部 8 个原生组件链接、配置文件、systemd 用户单元与可选系统级部署状态
   check               调用 ./check.sh 运行完整配置、Clippy、测试与全部原生组件自检
+  bootstrap           调用 ./bootstrap.sh 执行从零到完整桌面的全自动引导安装（硬件驱动、软件套件、构建与系统服务）
   uninstall           停止用户服务、移除托管链接并安全恢复安装前备份（保留软件包与用户数据）
   print-sudo-cleanup  检查已被原生 Rust 替代的旧包逆向依赖，输出精确的 sudo pacman -Rn 清理命令
   print-cutover       只读检查可选系统级文件（greetd、udev 规则、snapper 重试 drop-in）部署状态并打印手动 sudo 安装指引
@@ -78,7 +79,7 @@ HELP
     else
         cat <<'HELP'
 Selandia Nyx · Zero-Python Native Rust Spatial Desktop Controller
-Usage: ./control.sh [install|build|update|status|doctor|check|uninstall|print-sudo-cleanup|print-cutover] [OPTIONS]
+Usage: ./control.sh [install|build|update|status|doctor|check|bootstrap|uninstall|print-sudo-cleanup|print-cutover] [OPTIONS]
 No arguments in an interactive terminal opens the action menu.
 
 COMMANDS:
@@ -87,6 +88,7 @@ COMMANDS:
   update              Rebuild & redeploy local configuration and print full Arch upgrade command (never runs sudo unprompted)
   status / doctor     Read-only audit of Arch packages, all 8 native binaries, Niri symlinks, systemd user units & optional system cutover
   check               Delegate to ./check.sh ([--config|--tests|all])
+  bootstrap           Delegate to ./bootstrap.sh for zero-to-desktop Arch setup (auto hardware drivers, suites, build & system cutover)
   uninstall           Stop user units, remove managed links, and restore pre-install backups (retains packages & user state)
   print-sudo-cleanup  Inspect reverse dependencies of obsolete packages and print exact sudo pacman -Rn command
   print-cutover       Read-only audit of optional system-level files (greetd, RGB udev rules, snapper drop-in) & manual sudo guide
@@ -114,8 +116,9 @@ choose_action_interactive() {
             "$(msg_tr '  6) Print obsolete package cleanup (no sudo)' '  6) 打印旧包清理命令（不自动执行 sudo）')" \
             "$(msg_tr '  7) Print optional system cutover status (no sudo)' '  7) 查看可选系统级部署状态与手动命令（不执行 sudo）')" \
             "$(msg_tr '  8) Uninstall configuration' '  8) 卸载托管配置并恢复备份')" \
+            "$(msg_tr '  9) Zero-to-Desktop Arch Bootstrap (./bootstrap.sh)' '  9) 零基础一键引导部署完整桌面（bootstrap.sh）')" \
             "$(msg_tr '  0) Exit' '  0) 退出')"
-        if ! read -r -p "$(msg_tr 'Choose [0-8]: ' '请选择 [0-8]：')" choice; then
+        if ! read -r -p "$(msg_tr 'Choose [0-9]: ' '请选择 [0-9]：')" choice; then
             exit 0
         fi
         case "${choice}" in
@@ -127,8 +130,9 @@ choose_action_interactive() {
             6) action="print-sudo-cleanup"; return 0 ;;
             7) action="print-cutover"; return 0 ;;
             8) action="uninstall"; return 0 ;;
+            9) action="bootstrap"; return 0 ;;
             0|"") exit 0 ;;
-            *) printf '%s\n' "$(msg_tr 'Enter a number from 0 to 8.' '请输入 0 到 8 之间的数字。')" ;;
+            *) printf '%s\n' "$(msg_tr 'Enter a number from 0 to 9.' '请输入 0 到 9 之间的数字。')" ;;
         esac
     done
 }
@@ -865,9 +869,29 @@ skip_packages=false
 offline_mode=false
 confirmed=false
 check_forward_args=()
+bootstrap_forward_args=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        bootstrap)
+            [[ -z "${action}" ]] || fail "Specify only one action command."
+            action="bootstrap"
+            shift
+            if "${dry_run}"; then
+                bootstrap_forward_args+=(--dry-run)
+            fi
+            if "${skip_packages}"; then
+                bootstrap_forward_args+=(--no-packages)
+            fi
+            if "${offline_mode}"; then
+                bootstrap_forward_args+=(--offline)
+            fi
+            if "${confirmed}"; then
+                bootstrap_forward_args+=(--yes)
+            fi
+            bootstrap_forward_args+=("$@")
+            break
+            ;;
         install|build|update|status|doctor|check|uninstall|print-sudo-cleanup|print-cutover|repair)
             [[ -z "${action}" ]] || fail "Specify only one action command."
             action="$1"
@@ -921,7 +945,12 @@ fi
 [[ "${config_home}" == /* && "${state_home}" == /* && "${bin_home}" == /* ]] || fail "XDG paths must be absolute."
 
 if [[ "${action}" == "check" ]]; then
-    exec "${root}/check.sh" "${check_forward_args[@]}"
+    exec "${root}/check.sh" "${check_forward_args[@]+"${check_forward_args[@]}"}"
+fi
+
+if [[ "${action}" == "bootstrap" ]]; then
+    [[ -x "${root}/bootstrap.sh" ]] || fail "Missing executable bootstrap script: ${root}/bootstrap.sh"
+    exec "${root}/bootstrap.sh" "${bootstrap_forward_args[@]+"${bootstrap_forward_args[@]}"}"
 fi
 
 if [[ "${action}" == "print-sudo-cleanup" ]]; then
