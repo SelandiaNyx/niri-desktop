@@ -1,6 +1,7 @@
 //! Non-blocking single-process GTK4 (`com.selandianyx.Shell`) + Tokio daemon coordinator,
 //! Unix domain socket IPC server (`Bincode` + `Json` + `SubscribeEvents`), CSS hot-swap engine,
-//! 4-way `DockEdge` & live `UiLocale` manager, and real GTK4 `MonkeyProbe` executor.
+//! 4-way `DockEdge` & live `UiLocale` manager, wireless peripheral battery HUD synchronization,
+//! and real GTK4 `MonkeyProbe` executor.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -122,6 +123,7 @@ pub struct ShellCoordinator {
     pub studio_seen_on_niri: bool,
     pub deck_telemetry_timer: Option<glib::SourceId>,
     pub last_deck_hw_sample: Option<Instant>,
+    pub last_wireless_refresh: Option<Instant>,
     pub last_surface_transition: Option<Instant>,
     pub surface_burst_active: bool,
     pub surface_unmap_seq: HashMap<&'static str, u64>,
@@ -277,6 +279,7 @@ impl ShellCoordinator {
             studio_seen_on_niri: false,
             deck_telemetry_timer: None,
             last_deck_hw_sample: None,
+            last_wireless_refresh: None,
             last_surface_transition: None,
             surface_burst_active: false,
             surface_unmap_seq: HashMap::with_capacity(10),
@@ -451,6 +454,17 @@ impl ShellCoordinator {
             "selandia-power" => self.is_power_open(),
             "selandia-polkit" => self.is_polkit_open(),
             _ => false,
+        }
+    }
+
+    fn maybe_refresh_wireless_batteries(&mut self, min_interval: Duration) {
+        if !self.model.ephemeral
+            && self
+                .last_wireless_refresh
+                .is_none_or(|t| t.elapsed() >= min_interval)
+        {
+            self.last_wireless_refresh = Some(Instant::now());
+            self.backend.send(BackendCommand::RefreshWirelessBatteries);
         }
     }
 
@@ -1115,6 +1129,7 @@ impl ShellCoordinator {
                         this.backend.send(BackendCommand::SampleHardwareOnce);
                         this.backend.send(BackendCommand::RefreshMpris);
                     }
+                    this.maybe_refresh_wireless_batteries(Duration::from_millis(500));
                     this.present_layer_surface("selandia-deck", &win, KeyboardMode::Exclusive);
                     this.quick_deck.animate_open(reduced);
                     this.quick_deck.grab_initial_focus();
@@ -1902,6 +1917,7 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
                     }
                     QuickDeckSection::Audio | QuickDeckSection::None => {}
                 }
+                guard.maybe_refresh_wireless_batteries(Duration::from_millis(500));
                 guard.quick_deck.expand_section(section);
                 guard.quick_deck.grab_initial_focus();
             } else {
@@ -1937,6 +1953,7 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
                         guard.backend.send(BackendCommand::SampleHardwareOnce);
                         guard.backend.send(BackendCommand::RefreshMpris);
                     }
+                    guard.maybe_refresh_wireless_batteries(Duration::from_millis(500));
                     guard.present_layer_surface("selandia-deck", &win, KeyboardMode::Exclusive);
                     guard.quick_deck.animate_open(reduced);
                     if section != QuickDeckSection::None {
@@ -2214,6 +2231,11 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
                     object_path,
                     connect,
                 });
+        }
+        UiEvent::RefreshWirelessBatteries => {
+            rc_coord
+                .borrow_mut()
+                .maybe_refresh_wireless_batteries(Duration::from_millis(150));
         }
         UiEvent::CyclePerfMode => {
             let mut guard = rc_coord.borrow_mut();
@@ -3334,6 +3356,16 @@ fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
             if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
             }
+            if !guard.model.ephemeral {
+                guard.last_wireless_refresh = Some(Instant::now());
+                guard.backend.send(BackendCommand::RefreshWirelessBatteries);
+            }
+        }
+        UiEvent::WirelessBatteriesUpdated(wb_snap) => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.wireless_batteries = wb_snap;
+            guard.rail.sync_from_model(&guard.model);
+            guard.quick_deck.sync_from_model(&guard.model);
         }
         UiEvent::MprisUpdated(track_opt) => {
             let mut guard = rc_coord.borrow_mut();
@@ -4722,6 +4754,8 @@ mod tests {
         NiriWindowLayout, NiriWorkspace, NotificationRule, NotificationRuleAction,
         NotificationRuleEngine, SinkInfo, SniIconPixmap, SniItemCategory, SniItemSnapshot,
         SniItemStatus, SniToolTip, SystemTelemetrySnapshot, WifiAccessPoint, WifiSecurity,
+        WirelessBatteryDevice, WirelessBatterySnapshot, WirelessBatterySource,
+        WirelessChargingState, WirelessDeviceKind,
     };
 
     use super::*;
@@ -4899,6 +4933,50 @@ mod tests {
             connected: true,
             battery_percent: Some(88),
         }];
+        model.wireless_batteries = WirelessBatterySnapshot {
+            devices: vec![
+                WirelessBatteryDevice {
+                    id: "fixture-low-headset".to_string(),
+                    name: tr(locale, "BlueZ 无线耳机", "BlueZ Wireless Headset").to_string(),
+                    kind: WirelessDeviceKind::Headset,
+                    source: WirelessBatterySource::BluezBattery1,
+                    percent: Some(18),
+                    charging_state: WirelessChargingState::Discharging,
+                    needs_udev_permission: false,
+                    dev_path: None,
+                    vid_pid: None,
+                    mac_address: Some("AA:BB:CC:DD:EE:FF".to_string()),
+                },
+                WirelessBatteryDevice {
+                    id: "fixture-charging-mouse".to_string(),
+                    name: tr(locale, "Razer 无线鼠标", "Razer Wireless Mouse").to_string(),
+                    kind: WirelessDeviceKind::Mouse,
+                    source: WirelessBatterySource::RazerHidraw,
+                    percent: Some(82),
+                    charging_state: WirelessChargingState::Charging,
+                    needs_udev_permission: false,
+                    dev_path: Some("/dev/hidraw3".to_string()),
+                    vid_pid: Some("1532:00b2".to_string()),
+                    mac_address: None,
+                },
+                WirelessBatteryDevice {
+                    id: "fixture-perm-kbd".to_string(),
+                    name: tr(locale, "HID 无线键盘", "HID Wireless Keyboard").to_string(),
+                    kind: WirelessDeviceKind::Keyboard,
+                    source: WirelessBatterySource::RazerHidraw,
+                    percent: None,
+                    charging_state: WirelessChargingState::Unknown,
+                    needs_udev_permission: true,
+                    dev_path: Some("/dev/hidraw4".to_string()),
+                    vid_pid: Some("1532:0200".to_string()),
+                    mac_address: None,
+                },
+            ],
+            unreported_peripherals: Vec::new(),
+            bluez_experimental_enabled: Some(true),
+            peripheral_udev_rule_installed: true,
+            upower_available: true,
+        };
         model.mpris = Some(MprisTrackInfo {
             bus_name: "org.mpris.MediaPlayer2.mpv".to_string(),
             player_identity: "mpv".to_string(),
@@ -5813,6 +5891,35 @@ mod tests {
                 assert_eq!(guard.model.desktop_apps_gen, prev_app_gen + 1);
                 assert_eq!(guard.model.omni_data_gen, prev_omni_gen + 1);
             }
+
+            // 6. Verify `UiEvent::WirelessBatteriesUpdated` updates model, rail, and QuickDeck!
+            let wb_snap = WirelessBatterySnapshot {
+                devices: vec![WirelessBatteryDevice {
+                    id: "razer-da".to_string(),
+                    name: "Razer 无线鼠标".to_string(),
+                    kind: WirelessDeviceKind::Mouse,
+                    source: WirelessBatterySource::RazerHidraw,
+                    percent: Some(45),
+                    charging_state: WirelessChargingState::Discharging,
+                    needs_udev_permission: false,
+                    dev_path: Some("/dev/hidraw2".to_string()),
+                    vid_pid: Some("1532:00b2".to_string()),
+                    mac_address: None,
+                }],
+                unreported_peripherals: Vec::new(),
+                bluez_experimental_enabled: Some(true),
+                peripheral_udev_rule_installed: true,
+                upower_available: true,
+            };
+            handle_ui_event(&coord, UiEvent::WirelessBatteriesUpdated(wb_snap.clone()));
+            assert_eq!(coord.borrow().model.wireless_batteries, wb_snap);
+            handle_ui_event(&coord, UiEvent::RefreshWirelessBatteries);
+
+            handle_ui_event(
+                &coord,
+                UiEvent::WirelessBatteriesUpdated(WirelessBatterySnapshot::default()),
+            );
+            assert!(coord.borrow().model.wireless_batteries.devices.is_empty());
         });
     }
 }

@@ -1,5 +1,6 @@
 //! Central shell domain types, UI action bus, calendar math, wallpaper catalog,
-//! single-language localization helpers, and live desktop state snapshot management.
+//! single-language localization helpers, and live desktop state snapshot management
+//! (including multi-source wireless peripheral battery snapshots).
 
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -21,8 +22,8 @@ use selandia_sys::{
     MprisTrackInfo, NetworkStatus, NiriLiveState, NotificationRuleEngine, OcrOutcome,
     PolkitAuthPrompt, ScreenRecordingResult, SniItemSnapshot, SniScrollOrientation, StateStore,
     SystemTelemetrySnapshot, TrayMenuNode, UserDesktopState, WallpaperDisplayPrefs,
-    WallpaperStateFile, WifiAccessPoint, is_valid_iana_timezone, load_and_migrate_ai_workspace,
-    read_system_timezone, state_root_dir,
+    WallpaperStateFile, WifiAccessPoint, WirelessBatterySnapshot, is_valid_iana_timezone,
+    load_and_migrate_ai_workspace, read_system_timezone, state_root_dir,
 };
 
 use crate::notifications_dbus::{IncomingDbusNotification, NotificationCloseReason};
@@ -240,6 +241,7 @@ pub enum UiEvent {
         object_path: String,
         connect: bool,
     },
+    RefreshWirelessBatteries,
 
     // Performance, Focus, Idle, Theme, Wallpaper, Capture
     CyclePerfMode,
@@ -368,6 +370,7 @@ pub enum UiEvent {
         access_points: Vec<WifiAccessPoint>,
     },
     BluetoothUpdated(BluetoothSnapshot),
+    WirelessBatteriesUpdated(WirelessBatterySnapshot),
     MprisUpdated(Option<MprisTrackInfo>),
     HardwareSampled(SystemTelemetrySnapshot),
     WaylandClipboardCaptured {
@@ -464,6 +467,7 @@ pub enum BackendCommand {
         object_path: String,
         connect: bool,
     },
+    RefreshWirelessBatteries,
 
     ApplyPerfMode {
         mode: PerfMode,
@@ -916,6 +920,7 @@ pub struct ShellModel {
     pub wifi_scanning: bool,
     pub brightness_available: bool,
     pub bluetooth: BluetoothSnapshot,
+    pub wireless_batteries: WirelessBatterySnapshot,
     pub mpris: Option<MprisTrackInfo>,
     pub telemetry: Option<SystemTelemetrySnapshot>,
     pub tray_items: Vec<SniItemSnapshot>,
@@ -1029,6 +1034,7 @@ impl ShellModel {
             wifi_scanning: false,
             brightness_available: true,
             bluetooth: BluetoothSnapshot::default(),
+            wireless_batteries: WirelessBatterySnapshot::default(),
             mpris: None,
             telemetry: None,
             tray_items: Vec::new(),

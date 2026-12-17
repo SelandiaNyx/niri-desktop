@@ -316,6 +316,11 @@ pub fn collect_widget_copy_strings(root: &impl IsA<gtk4::Widget>) -> Vec<(String
     }
 
     fn walk(w: &gtk4::Widget, path: &str, out: &mut Vec<(String, String)>) {
+        // Dynamic user/hardware labels (e.g. peripheral names) carry `.nyx-user-content` so raw
+        // vendor product strings display verbatim without triggering static copy-locale audits.
+        if w.has_css_class("nyx-user-content") {
+            return;
+        }
         let cur_path = format!("{path}/{}", w.type_().name());
 
         if let Some(tip) = w.tooltip_text() {

@@ -2,7 +2,7 @@
 //!
 //! `384px` wide edge-anchored bento control deck next to Nyx Rail (`8px` margin, `16px` inner
 //! `GtkRevealer` shadow margin, `PropagationPhase::Capture` `Esc` to close + `Tab`/arrow navigation
-//! across sliders & bento buttons, 100% single-language `ZhCn`/`EnUs` copy).
+//! across sliders, bento buttons & wireless peripheral battery card, 100% single-language `ZhCn`/`EnUs` copy).
 
 use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
@@ -15,14 +15,17 @@ use selandia_design::tr;
 use selandia_ipc::{
     MediaCommand, PerfMode, ShellSurface, StudioTab, SurfaceAction, UiLocale,
 };
-use selandia_sys::{BluetoothDeviceInfo, MprisPlaybackStatus, NetworkStatus};
+use selandia_sys::{
+    BluetoothDeviceInfo, MprisPlaybackStatus, NetworkStatus, WirelessBatteryDevice,
+    WirelessChargingState,
+};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::state::{PowerActionKind, QuickDeckSection, ShellModel, UiEvent};
 use crate::surfaces::{
     FlyoutKind, anchor_flyout_for_kind, animate_revealer_close, animate_revealer_open,
     clear_box_children, init_layer_window, install_reliable_focus_grab,
-    trigger_reliable_focus_grab, wallpaper_icon_name,
+    resolve_first_available_icon, trigger_reliable_focus_grab, wallpaper_icon_name,
 };
 
 pub struct QuickDeckSurface {
@@ -63,6 +66,11 @@ pub struct QuickDeckSurface {
     bt_expand_btn: gtk4::Button,
     bt_revealer: gtk4::Revealer,
     bt_list_box: gtk4::Box,
+    wireless_card: gtk4::Box,
+    wireless_title: gtk4::Label,
+    wireless_refresh_btn: gtk4::Button,
+    wireless_manage_btn: gtk4::Button,
+    wireless_list_box: gtk4::Box,
     perf_hdr: gtk4::Label,
     perf_subtitle: gtk4::Label,
     perf_auto_btn: gtk4::Button,
@@ -95,6 +103,7 @@ pub struct QuickDeckSurface {
     sink_sig: Cell<u64>,
     wifi_sig: Cell<u64>,
     bt_sig: Cell<u64>,
+    wireless_sig: Cell<u64>,
     ui_tx: UnboundedSender<UiEvent>,
 }
 
@@ -558,6 +567,62 @@ impl QuickDeckSurface {
         card.append(&bt_revealer);
 
         // ---------------------------------------------------------------------
+        // 3B. Glanceable Wireless Peripheral Batteries Card (auto-visible when non-empty)
+        // ---------------------------------------------------------------------
+        let wireless_card = gtk4::Box::new(gtk4::Orientation::Vertical, sub_gap);
+        wireless_card.add_css_class("nyx-bento-card");
+        wireless_card.set_visible(false);
+
+        let wireless_hdr_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let wireless_title = gtk4::Label::new(Some(tr(
+            loc,
+            "无线外设电量",
+            "Wireless Batteries",
+        )));
+        wireless_title.set_halign(gtk4::Align::Start);
+        wireless_title.set_xalign(0.0);
+        wireless_title.set_hexpand(true);
+
+        let wireless_refresh_btn = gtk4::Button::from_icon_name(resolve_first_available_icon(&[
+            "view-refresh-symbolic",
+            "system-reboot-symbolic",
+        ]));
+        wireless_refresh_btn.add_css_class("nyx-icon-btn");
+        wireless_refresh_btn.set_cursor_from_name(Some("pointer"));
+        {
+            let tx = ui_tx.clone();
+            wireless_refresh_btn.connect_clicked(move |_| {
+                let _ = tx.send(UiEvent::RefreshWirelessBatteries);
+            });
+        }
+
+        let wireless_manage_btn = gtk4::Button::with_label(tr(loc, "管理", "Manage"));
+        wireless_manage_btn.add_css_class("nyx-chip");
+        wireless_manage_btn.set_cursor_from_name(Some("pointer"));
+        {
+            let tx = ui_tx.clone();
+            wireless_manage_btn.connect_clicked(move |_| {
+                let _ = tx.send(UiEvent::Surface {
+                    surface: ShellSurface::QuickDeck,
+                    action: SurfaceAction::Close,
+                });
+                let _ = tx.send(UiEvent::Surface {
+                    surface: ShellSurface::Studio(Some(StudioTab::PerformanceGaming)),
+                    action: SurfaceAction::Open,
+                });
+            });
+        }
+
+        wireless_hdr_row.append(&wireless_title);
+        wireless_hdr_row.append(&wireless_refresh_btn);
+        wireless_hdr_row.append(&wireless_manage_btn);
+        wireless_card.append(&wireless_hdr_row);
+
+        let wireless_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        wireless_card.append(&wireless_list_box);
+        card.append(&wireless_card);
+
+        // ---------------------------------------------------------------------
         // 4. 4-Stage `PerfMode` Segmented Pills Strip
         // ---------------------------------------------------------------------
         let perf_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, sub_gap);
@@ -684,6 +749,10 @@ impl QuickDeckSurface {
                     polarity_btn.clone().upcast(),
                 ],
                 vec![
+                    wireless_refresh_btn.clone().upcast(),
+                    wireless_manage_btn.clone().upcast(),
+                ],
+                vec![
                     perf_stage_btns[0].clone().upcast(),
                     perf_stage_btns[1].clone().upcast(),
                     perf_stage_btns[2].clone().upcast(),
@@ -807,6 +876,11 @@ impl QuickDeckSurface {
             bt_expand_btn,
             bt_revealer,
             bt_list_box,
+            wireless_card,
+            wireless_title,
+            wireless_refresh_btn,
+            wireless_manage_btn,
+            wireless_list_box,
             perf_hdr,
             perf_subtitle,
             perf_auto_btn,
@@ -839,6 +913,7 @@ impl QuickDeckSurface {
             sink_sig: Cell::new(0),
             wifi_sig: Cell::new(0),
             bt_sig: Cell::new(0),
+            wireless_sig: Cell::new(0),
             ui_tx,
         };
         surface.sync_from_model(model);
@@ -964,6 +1039,7 @@ impl QuickDeckSurface {
         self.sliders_card.set_spacing(gap.min(10));
         self.bento_grid.set_column_spacing(gap.min(10) as u32);
         self.bento_grid.set_row_spacing(gap.min(10) as u32);
+        self.wireless_card.set_spacing(sub_gap);
         self.perf_strip.set_spacing(sub_gap);
 
         let rev_dur = if model.theme.reduced_motion { 0 } else { 150 };
@@ -998,6 +1074,7 @@ impl QuickDeckSurface {
         self.sliders_card.set_spacing(gap.min(10));
         self.bento_grid.set_column_spacing(gap.min(10) as u32);
         self.bento_grid.set_row_spacing(gap.min(10) as u32);
+        self.wireless_card.set_spacing(sub_gap);
         self.perf_strip.set_spacing(sub_gap);
 
         let rev_dur = if model.theme.reduced_motion { 0 } else { 150 };
@@ -1083,6 +1160,26 @@ impl QuickDeckSurface {
         self.bt_expand_btn.set_tooltip_text(Some(bt_exp_tip));
         self.bt_expand_btn
             .update_property(&[gtk4::accessible::Property::Label(bt_exp_tip)]);
+
+        self.wireless_title
+            .set_text(tr(loc, "无线外设电量", "Wireless Batteries"));
+        let wb_refresh_tip = tr(loc, "刷新无线外设电量", "Refresh Wireless Batteries");
+        self.wireless_refresh_btn
+            .set_tooltip_text(Some(wb_refresh_tip));
+        self.wireless_refresh_btn
+            .update_property(&[gtk4::accessible::Property::Label(wb_refresh_tip)]);
+
+        let wb_manage_lbl = tr(loc, "管理", "Manage");
+        self.wireless_manage_btn.set_label(wb_manage_lbl);
+        let wb_manage_tip = tr(
+            loc,
+            "前往 Studio 外设与电源管理",
+            "Open Studio Peripherals & Power",
+        );
+        self.wireless_manage_btn
+            .set_tooltip_text(Some(wb_manage_tip));
+        self.wireless_manage_btn
+            .update_property(&[gtk4::accessible::Property::Label(wb_manage_tip)]);
 
         self.dnd_title
             .set_text(tr(loc, "勿扰模式", "Do Not Disturb"));
@@ -1305,6 +1402,9 @@ impl QuickDeckSurface {
             }
         }
 
+        // Wireless Peripheral Batteries Card (auto-visible when non-empty, signature-hashed)
+        self.sync_wireless_batteries(model);
+
         // Focus DND & Awake tiles
         set_active_class(&self.dnd_card, model.snapshot.dnd_enabled);
         self.dnd_subtitle.set_text(if model.snapshot.dnd_enabled {
@@ -1461,6 +1561,29 @@ impl QuickDeckSurface {
         apply_expander_pair(&self.sink_revealer, &self.sink_expand_btn, false);
         apply_expander_pair(&self.wifi_revealer, &self.wifi_expand_btn, false);
         apply_expander_pair(&self.bt_revealer, &self.bt_expand_btn, false);
+    }
+
+    fn sync_wireless_batteries(&self, model: &ShellModel) {
+        let loc = model.locale();
+        let devices = &model.wireless_batteries.devices;
+        self.wireless_card.set_visible(!devices.is_empty());
+        if devices.is_empty() {
+            if self.wireless_sig.get() != 0 {
+                self.wireless_sig.set(0);
+                clear_box_children(&self.wireless_list_box);
+            }
+            return;
+        }
+
+        let wireless_sig = compute_wireless_batteries_signature(devices, loc);
+        if self.wireless_sig.get() != wireless_sig {
+            self.wireless_sig.set(wireless_sig);
+            clear_box_children(&self.wireless_list_box);
+            for dev in devices {
+                self.wireless_list_box
+                    .append(&build_wireless_battery_device_row(dev, loc, &self.ui_tx));
+            }
+        }
     }
 
     pub fn handle_synthetic_key(&self, keyval: u32) -> bool {
@@ -1659,15 +1782,149 @@ fn set_active_class(widget: &impl IsA<gtk4::Widget>, active: bool) {
     }
 }
 
+fn compute_wireless_batteries_signature(
+    devices: &[WirelessBatteryDevice],
+    loc: UiLocale,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    loc.as_code().hash(&mut h);
+    devices.len().hash(&mut h);
+    for dev in devices {
+        dev.id.hash(&mut h);
+        dev.name.hash(&mut h);
+        dev.kind.hash(&mut h);
+        dev.source.hash(&mut h);
+        dev.percent.hash(&mut h);
+        dev.charging_state.hash(&mut h);
+        dev.needs_udev_permission.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn wireless_charging_badge_label(
+    state: WirelessChargingState,
+    loc: UiLocale,
+) -> Option<&'static str> {
+    match state {
+        WirelessChargingState::Charging => Some(tr(loc, "充电中", "Charging")),
+        WirelessChargingState::Full => Some(tr(loc, "已充满", "Full")),
+        WirelessChargingState::Discharging
+        | WirelessChargingState::NotCharging
+        | WirelessChargingState::Unknown => None,
+    }
+}
+
+fn build_wireless_battery_device_row(
+    dev: &WirelessBatteryDevice,
+    loc: UiLocale,
+    ui_tx: &UnboundedSender<UiEvent>,
+) -> gtk4::Box {
+    let row = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+
+    let icon = gtk4::Image::from_icon_name(resolve_first_available_icon(&[
+        dev.kind.icon_name(),
+        "battery-good-symbolic",
+    ]));
+    icon.set_pixel_size(16);
+    icon.set_valign(gtk4::Align::Center);
+    top.append(&icon);
+
+    let name_lbl = gtk4::Label::new(Some(&dev.name));
+    name_lbl.add_css_class("nyx-user-content");
+    name_lbl.set_halign(gtk4::Align::Start);
+    name_lbl.set_xalign(0.0);
+    name_lbl.set_hexpand(true);
+    name_lbl.set_ellipsize(pango::EllipsizeMode::End);
+    name_lbl.set_max_width_chars(24);
+    name_lbl.set_tooltip_text(Some(&dev.name));
+    top.append(&name_lbl);
+
+    if let Some(pct) = dev.percent {
+        if let Some(badge_txt) = wireless_charging_badge_label(dev.charging_state, loc) {
+            let badge = gtk4::Label::new(Some(badge_txt));
+            badge.add_css_class("nyx-keycap");
+            badge.set_valign(gtk4::Align::Center);
+            top.append(&badge);
+        }
+
+        let pct_lbl = gtk4::Label::new(Some(&format!("{pct}%")));
+        pct_lbl.add_css_class("nyx-tabular");
+        pct_lbl.add_css_class("nyx-telemetry-value");
+        pct_lbl.set_valign(gtk4::Align::Center);
+        if pct <= 10 {
+            pct_lbl.add_css_class("nyx-caption");
+            pct_lbl.add_css_class("error");
+        } else if pct <= 20 {
+            pct_lbl.add_css_class("nyx-badge-warn");
+        }
+        top.append(&pct_lbl);
+        row.append(&top);
+
+        let bar = gtk4::ProgressBar::new();
+        bar.set_fraction(f64::from(pct.min(100)) / 100.0);
+        bar.set_hexpand(true);
+        row.append(&bar);
+    } else if dev.needs_udev_permission {
+        let perm_btn = gtk4::Button::with_label(tr(
+            loc,
+            "需要权限 · 一键授权",
+            "Needs Access · Fix",
+        ));
+        perm_btn.add_css_class("nyx-action-btn");
+        perm_btn.add_css_class("nyx-caps-banner");
+        perm_btn.set_cursor_from_name(Some("pointer"));
+        perm_btn.set_valign(gtk4::Align::Center);
+        let perm_tip = tr(
+            loc,
+            "前往 Studio 一键安装外设读取权限规则",
+            "Open Studio to grant peripheral access",
+        );
+        perm_btn.set_tooltip_text(Some(perm_tip));
+        perm_btn.update_property(&[gtk4::accessible::Property::Label(perm_tip)]);
+        {
+            let tx = ui_tx.clone();
+            perm_btn.connect_clicked(move |_| {
+                let _ = tx.send(UiEvent::Surface {
+                    surface: ShellSurface::QuickDeck,
+                    action: SurfaceAction::Close,
+                });
+                let _ = tx.send(UiEvent::Surface {
+                    surface: ShellSurface::Studio(Some(StudioTab::PerformanceGaming)),
+                    action: SurfaceAction::Open,
+                });
+            });
+        }
+        top.append(&perm_btn);
+        row.append(&top);
+    } else {
+        let unk_lbl = gtk4::Label::new(Some("--%"));
+        unk_lbl.add_css_class("nyx-caption");
+        unk_lbl.add_css_class("nyx-tabular");
+        unk_lbl.set_valign(gtk4::Align::Center);
+        top.append(&unk_lbl);
+        row.append(&top);
+    }
+
+    row
+}
+
 #[cfg(test)]
 mod tests {
+    use gtk4::prelude::*;
     use selandia_design::validate_single_language_copy;
     use selandia_ipc::UiLocale;
-    use selandia_sys::{BluetoothDeviceInfo, NetworkStatus};
+    use selandia_sys::{
+        BluetoothDeviceInfo, NetworkStatus, StateStore, UserDesktopState, WirelessBatteryDevice,
+        WirelessBatterySource, WirelessChargingState, WirelessDeviceKind,
+    };
+    use tokio::sync::mpsc;
+
+    use crate::state::ShellModel;
 
     use super::{
-        format_bluetooth_device_row, format_bluetooth_tile_subtitle, format_wifi_tile_subtitle,
-        step_ring_index,
+        QuickDeckSurface, compute_wireless_batteries_signature, format_bluetooth_device_row,
+        format_bluetooth_tile_subtitle, format_wifi_tile_subtitle, step_ring_index,
     };
 
     #[test]
@@ -1746,5 +2003,106 @@ mod tests {
             Ok(())
         );
         assert_eq!(validate_single_language_copy(UiLocale::EnUs, &en_row), Ok(()));
+    }
+
+    #[test]
+    fn wireless_batteries_card_visibility_sig_locale_and_copy_purity() {
+        let charging = WirelessBatteryDevice {
+            id: "dev-1".to_string(),
+            name: "Razer DeathAdder V3 HyperSpeed".to_string(),
+            kind: WirelessDeviceKind::Mouse,
+            source: WirelessBatterySource::RazerHidraw,
+            percent: Some(82),
+            charging_state: WirelessChargingState::Charging,
+            needs_udev_permission: false,
+            dev_path: Some("/dev/hidraw2".to_string()),
+            vid_pid: Some("1532:00b2".to_string()),
+            mac_address: None,
+        };
+        let perm_needed = WirelessBatteryDevice {
+            id: "dev-2".to_string(),
+            name: "Razer Viper V3 Pro".to_string(),
+            kind: WirelessDeviceKind::Mouse,
+            source: WirelessBatterySource::RazerHidraw,
+            percent: None,
+            charging_state: WirelessChargingState::Unknown,
+            needs_udev_permission: true,
+            dev_path: Some("/dev/hidraw3".to_string()),
+            vid_pid: Some("1532:00c1".to_string()),
+            mac_address: None,
+        };
+
+        let s1 = compute_wireless_batteries_signature(
+            &[charging.clone(), perm_needed.clone()],
+            UiLocale::ZhCn,
+        );
+        let s2 = compute_wireless_batteries_signature(
+            &[charging.clone(), perm_needed.clone()],
+            UiLocale::ZhCn,
+        );
+        let s3 = compute_wireless_batteries_signature(
+            &[charging.clone(), perm_needed.clone()],
+            UiLocale::EnUs,
+        );
+        assert_eq!(s1, s2);
+        assert_ne!(s1, s3);
+
+        crate::run_on_gtk_test_thread(|| {
+            if gtk4::init().is_err() {
+                return;
+            }
+            let app = gtk4::Application::builder()
+                .application_id("com.selandianyx.Shell.QuickDeckWirelessUnit")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let store = StateStore::open_in_memory().unwrap();
+            let mut model = ShellModel::new(true, store, UserDesktopState::default());
+            let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+            let deck = QuickDeckSurface::new(&app, &model, ui_tx);
+
+            // Hidden when empty.
+            assert!(!deck.wireless_card.property::<bool>("visible"));
+
+            // Visible and renders rows when populated.
+            model.wireless_batteries.devices = vec![charging, perm_needed];
+            deck.sync_from_model(&model);
+            assert!(deck.wireless_card.property::<bool>("visible"));
+            assert_eq!(deck.wireless_title.text().as_str(), "无线外设电量");
+            assert_eq!(deck.wireless_manage_btn.label().as_deref(), Some("管理"));
+
+            let first_row_before = deck.wireless_list_box.first_child().unwrap();
+            // Unchanged sync must NOT churn child widgets!
+            deck.sync_from_model(&model);
+            let first_row_after = deck.wireless_list_box.first_child().unwrap();
+            assert_eq!(first_row_before, first_row_after);
+
+            // Dynamic names carry `nyx-user-content`, and switching locale refreshes all labels.
+            model.snapshot.locale = UiLocale::EnUs;
+            deck.sync_from_model(&model);
+            assert_eq!(deck.wireless_title.text().as_str(), "Wireless Batteries");
+            assert_eq!(deck.wireless_manage_btn.label().as_deref(), Some("Manage"));
+            let en_pairs = crate::surfaces::collect_widget_copy_strings(&deck.wireless_card);
+            assert!(!en_pairs.is_empty());
+            for (ctx, txt) in en_pairs {
+                assert_eq!(
+                    validate_single_language_copy(UiLocale::EnUs, &txt),
+                    Ok(()),
+                    "invalid EnUs copy at {ctx}: {txt:?}"
+                );
+            }
+
+            model.snapshot.locale = UiLocale::ZhCn;
+            deck.sync_from_model(&model);
+            let zh_pairs = crate::surfaces::collect_widget_copy_strings(&deck.wireless_card);
+            assert!(!zh_pairs.is_empty());
+            for (ctx, txt) in zh_pairs {
+                assert_eq!(
+                    validate_single_language_copy(UiLocale::ZhCn, &txt),
+                    Ok(()),
+                    "invalid ZhCn copy at {ctx}: {txt:?}"
+                );
+            }
+        });
     }
 }

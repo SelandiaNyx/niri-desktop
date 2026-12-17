@@ -3,7 +3,7 @@
 //! Architectural 4-way edge spine (`Left` / `Right` / `Top` / `Bottom`) aligned to the `1.25×` physical grid:
 //! - Start Zone: Brand/Omni-Ray sigil trigger + Niri Workspace & 2D Column Pips strip + Live Running Applications Bar (`.nyx-app-dock-btn`)
 //! - Center Zone: Tabular Clock (stacked `HH` / `MM` / `周二` when vertical vs single-line `16:12 · 周二` when horizontal) + Activity Capsule + Pulsing `.nyx-record-pill`
-//! - End Zone: Grouped 4-pod architecture — Live Telemetry Pod (CPU / GPU / MEM / NET with click-to-toggle & right-click Studio), Native SNI System Tray Pod, Quick Controls Pod (Volume, Net, BT, Perf, Notifications), and System Actions Pod (AI Drawer, Quick Deck, Power).
+//! - End Zone: Grouped 4-pod architecture — Live Telemetry Pod (CPU / GPU / MEM / NET with click-to-toggle & right-click Studio), Native SNI System Tray Pod, Quick Controls Pod (Volume, Net, BT, Wireless Battery Pill, Perf, Notifications), and System Actions Pod (AI Drawer, Quick Deck, Power).
 
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
@@ -22,6 +22,7 @@ use selandia_ipc::{
 use selandia_sys::{
     DesktopAppEntry, MprisPlaybackStatus, NiriWindow, NiriWorkspace, SniItemSnapshot,
     SniItemStatus, SniScrollOrientation, SystemTelemetrySnapshot, TrayMenuNode, TrayMenuToggleType,
+    WirelessBatteryDevice, WirelessChargingState,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -132,6 +133,10 @@ pub struct NyxRailSurface {
     net_icon: gtk4::Image,
     bt_btn: gtk4::Button,
     bt_icon: gtk4::Image,
+    wireless_batt_btn: gtk4::Button,
+    wireless_batt_box: gtk4::Box,
+    wireless_batt_icon: gtk4::Image,
+    wireless_batt_label: gtk4::Label,
     perf_btn: gtk4::Button,
     perf_icon: gtk4::Image,
     notif_btn: gtk4::Button,
@@ -506,6 +511,44 @@ impl NyxRailSurface {
         }
         controls_pod.append(&bt_btn);
 
+        // Glanceable wireless peripheral battery pill (auto-visible only when devices exist)
+        let wireless_batt_btn = gtk4::Button::new();
+        wireless_batt_btn.add_css_class("nyx-icon-btn");
+        wireless_batt_btn.add_css_class("nyx-telemetry-cell");
+        wireless_batt_btn.set_cursor_from_name(Some("pointer"));
+        wireless_batt_btn.set_visible(false);
+        let wireless_batt_box = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+        wireless_batt_box.set_halign(gtk4::Align::Center);
+        wireless_batt_box.set_valign(gtk4::Align::Center);
+        let wireless_batt_icon = gtk4::Image::from_icon_name("input-mouse-symbolic");
+        wireless_batt_icon.set_pixel_size(16);
+        let wireless_batt_label = gtk4::Label::new(None);
+        wireless_batt_label.add_css_class("nyx-tabular");
+        wireless_batt_label.add_css_class("nyx-telemetry-val");
+        wireless_batt_box.append(&wireless_batt_icon);
+        wireless_batt_box.append(&wireless_batt_label);
+        wireless_batt_btn.set_child(Some(&wireless_batt_box));
+        {
+            let tx = ui_tx.clone();
+            wireless_batt_btn.connect_clicked(move |_| {
+                let _ = tx.send(UiEvent::OpenQuickDeck(QuickDeckSection::None));
+                let _ = tx.send(UiEvent::RefreshWirelessBatteries);
+            });
+        }
+        {
+            let tx = ui_tx.clone();
+            let right = gtk4::GestureClick::new();
+            right.set_button(3);
+            right.connect_released(move |_, _, _, _| {
+                let _ = tx.send(UiEvent::Surface {
+                    surface: ShellSurface::Studio(Some(StudioTab::PerformanceGaming)),
+                    action: SurfaceAction::Open,
+                });
+            });
+            wireless_batt_btn.add_controller(right);
+        }
+        controls_pod.append(&wireless_batt_btn);
+
         // Perf mode quick cycle button (symbolic icon: leaf / gauge / rocket / gamepad)
         let perf_btn = gtk4::Button::new();
         perf_btn.add_css_class("nyx-icon-btn");
@@ -655,6 +698,10 @@ impl NyxRailSurface {
             net_icon,
             bt_btn,
             bt_icon,
+            wireless_batt_btn,
+            wireless_batt_box,
+            wireless_batt_icon,
+            wireless_batt_label,
             perf_btn,
             perf_icon,
             notif_btn,
@@ -754,6 +801,9 @@ impl NyxRailSurface {
                 ],
                 &self.notif_btn,
                 &self.notif_box,
+                &self.wireless_batt_btn,
+                &self.wireless_batt_box,
+                &self.wireless_batt_icon,
                 &self.end_box,
                 edge,
                 rail_w,
@@ -809,6 +859,9 @@ impl NyxRailSurface {
         ];
         let notif_btn_r = self.notif_btn.clone();
         let notif_b = self.notif_box.clone();
+        let wb_btn_r = self.wireless_batt_btn.clone();
+        let wb_box_r = self.wireless_batt_box.clone();
+        let wb_icon_r = self.wireless_batt_icon.clone();
         let end_b = self.end_box.clone();
 
         let src = glib::timeout_add_local(Duration::from_millis(25), move || {
@@ -858,6 +911,9 @@ impl NyxRailSurface {
                     &pod_btn_refs,
                     &notif_btn_r,
                     &notif_b,
+                    &wb_btn_r,
+                    &wb_box_r,
+                    &wb_icon_r,
                     &end_b,
                     edge,
                     rail_w,
@@ -1184,6 +1240,9 @@ impl NyxRailSurface {
         self.bt_btn
             .update_property(&[gtk4::accessible::Property::Label(&bt_tip)]);
 
+        // Glanceable wireless peripheral battery pill (hidden when zero wireless battery devices exist)
+        self.sync_wireless_batteries(model);
+
         // Perf mode symbolic icon & localized live tooltip (leaf / gauge / rocket / gamepad)
         self.perf_icon
             .set_icon_name(Some(perf_mode_icon_name(model.snapshot.perf_mode)));
@@ -1249,6 +1308,50 @@ impl NyxRailSurface {
         );
 
         self.sync_telemetry(model);
+    }
+
+    /// Update the glanceable `Nyx Rail` wireless peripheral battery pill from `model`.
+    pub fn sync_wireless_batteries(&self, model: &ShellModel) {
+        let loc = model.locale();
+        for cls in ["warn", "hot", "destructive"] {
+            self.wireless_batt_btn.remove_css_class(cls);
+        }
+        for cls in ["nyx-badge-warn", "error"] {
+            self.wireless_batt_icon.remove_css_class(cls);
+            self.wireless_batt_label.remove_css_class(cls);
+        }
+
+        let Some(summary) =
+            summarize_rail_wireless_battery(&model.wireless_batteries.devices, loc)
+        else {
+            self.wireless_batt_btn.set_visible(false);
+            self.wireless_batt_btn.set_tooltip_text(None);
+            return;
+        };
+
+        let icon_name =
+            resolve_first_available_icon(&[summary.icon_name, "battery-good-symbolic"]);
+        self.wireless_batt_icon.set_icon_name(Some(icon_name));
+        self.wireless_batt_label.set_text(&summary.label_text);
+        match summary.severity {
+            WirelessPillSeverity::Normal => {}
+            WirelessPillSeverity::Warning | WirelessPillSeverity::PermissionNeeded => {
+                self.wireless_batt_btn.add_css_class("warn");
+                self.wireless_batt_icon.add_css_class("nyx-badge-warn");
+                self.wireless_batt_label.add_css_class("nyx-badge-warn");
+            }
+            WirelessPillSeverity::Critical => {
+                self.wireless_batt_btn.add_css_class("hot");
+                self.wireless_batt_btn.add_css_class("destructive");
+                self.wireless_batt_icon.add_css_class("error");
+                self.wireless_batt_label.add_css_class("error");
+            }
+        }
+        self.wireless_batt_btn
+            .set_tooltip_text(Some(&summary.tooltip));
+        self.wireless_batt_btn
+            .update_property(&[gtk4::accessible::Property::Label(&summary.tooltip)]);
+        self.wireless_batt_btn.set_visible(true);
     }
 
     /// Fast `O(1)` update of the 4 live telemetry monitor cells (CPU / GPU / MEM / NET).
@@ -2698,6 +2801,9 @@ fn commit_rail_geometry(
     pod_buttons: &[&gtk4::Button],
     notif_btn: &gtk4::Button,
     notif_box: &gtk4::Box,
+    wireless_batt_btn: &gtk4::Button,
+    wireless_batt_box: &gtk4::Box,
+    wireless_batt_icon: &gtk4::Image,
     end_box: &gtk4::Box,
     edge: DockEdge,
     rail_w: i32,
@@ -2748,6 +2854,13 @@ fn commit_rail_geometry(
         if horizontal { -1 } else { dims.pod_btn_dim },
         if horizontal { dims.pod_btn_dim } else { -1 },
     );
+    wireless_batt_btn.set_size_request(
+        if horizontal { -1 } else { dims.pod_btn_dim },
+        if horizontal { dims.pod_btn_dim } else { -1 },
+    );
+    wireless_batt_box.set_orientation(orient);
+    wireless_batt_box.set_spacing(if horizontal { 4 } else { 1 });
+    wireless_batt_icon.set_pixel_size(if rail_w <= 46 { 14 } else { 16 });
 
     let zone_gap = gap.max(4);
     let item_gap = (zone_gap / 2).max(2);
@@ -2839,6 +2952,105 @@ fn commit_rail_geometry(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WirelessPillSeverity {
+    Normal,
+    Warning,
+    Critical,
+    PermissionNeeded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RailWirelessBatterySummary {
+    icon_name: &'static str,
+    label_text: String,
+    severity: WirelessPillSeverity,
+    tooltip: String,
+}
+
+fn format_wireless_device_tooltip_line(dev: &WirelessBatteryDevice, loc: UiLocale) -> String {
+    match dev.percent {
+        Some(pct) => match dev.charging_state {
+            WirelessChargingState::Charging => match loc {
+                UiLocale::ZhCn => format!("{} · {pct}%（充电中）", dev.name),
+                UiLocale::EnUs => format!("{} · {pct}% (Charging)", dev.name),
+            },
+            WirelessChargingState::Full => match loc {
+                UiLocale::ZhCn => format!("{} · {pct}%（已充满）", dev.name),
+                UiLocale::EnUs => format!("{} · {pct}% (Full)", dev.name),
+            },
+            WirelessChargingState::Discharging
+            | WirelessChargingState::NotCharging
+            | WirelessChargingState::Unknown => format!("{} · {pct}%", dev.name),
+        },
+        None if dev.needs_udev_permission => match loc {
+            UiLocale::ZhCn => {
+                format!("{} · 需要外设读取权限（右键前往一键授权）", dev.name)
+            }
+            UiLocale::EnUs => format!(
+                "{} · Needs peripheral permission (Right-click to fix)",
+                dev.name
+            ),
+        },
+        None => match loc {
+            UiLocale::ZhCn => format!("{} · 电量暂不可用", dev.name),
+            UiLocale::EnUs => format!("{} · Battery unavailable", dev.name),
+        },
+    }
+}
+
+fn summarize_rail_wireless_battery(
+    devices: &[WirelessBatteryDevice],
+    loc: UiLocale,
+) -> Option<RailWirelessBatterySummary> {
+    if devices.is_empty() {
+        return None;
+    }
+
+    let tooltip = devices
+        .iter()
+        .map(|dev| format_wireless_device_tooltip_line(dev, loc))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    if let Some((dev, pct)) = devices
+        .iter()
+        .filter_map(|d| d.percent.map(|p| (d, p)))
+        .min_by_key(|(_, p)| *p)
+    {
+        let severity = if pct <= 10 {
+            WirelessPillSeverity::Critical
+        } else if pct <= 20 {
+            WirelessPillSeverity::Warning
+        } else {
+            WirelessPillSeverity::Normal
+        };
+        return Some(RailWirelessBatterySummary {
+            icon_name: dev.kind.icon_name(),
+            label_text: format!("{pct}%"),
+            severity,
+            tooltip,
+        });
+    }
+
+    let perm_dev = devices.iter().find(|d| d.needs_udev_permission);
+    let target = perm_dev.unwrap_or(&devices[0]);
+    Some(RailWirelessBatterySummary {
+        icon_name: target.kind.icon_name(),
+        label_text: if perm_dev.is_some() {
+            "!".to_string()
+        } else {
+            "--".to_string()
+        },
+        severity: if perm_dev.is_some() {
+            WirelessPillSeverity::PermissionNeeded
+        } else {
+            WirelessPillSeverity::Normal
+        },
+        tooltip,
+    })
+}
+
 fn tray_anchor_coords(btn: &gtk4::Button, local_xy: Option<(f64, f64)>) -> (i32, i32) {
     if let Some(native) = btn.native() {
         let (tx, ty) = native.surface_transform();
@@ -2866,10 +3078,18 @@ fn tray_anchor_coords(btn: &gtk4::Button, local_xy: Option<(f64, f64)>) -> (i32,
 
 #[cfg(test)]
 mod tests {
-    use selandia_sys::{StateStore, UserDesktopState};
+    use selandia_design::validate_single_language_copy;
+    use selandia_ipc::UiLocale;
+    use selandia_sys::{
+        StateStore, UserDesktopState, WirelessBatteryDevice, WirelessBatterySource,
+        WirelessChargingState, WirelessDeviceKind,
+    };
     use tokio::sync::mpsc;
 
-    use super::{DockEdge, NyxRailSurface, RailCellDims, ShellModel};
+    use super::{
+        DockEdge, NyxRailSurface, RailCellDims, ShellModel, WirelessPillSeverity,
+        summarize_rail_wireless_battery,
+    };
     use gtk4::prelude::*;
 
     #[test]
@@ -2954,6 +3174,175 @@ mod tests {
                         assert!(req_h <= 28 && req_h + 15 <= i32::from(rail_w));
                     } else {
                         assert_eq!(req_h, -1);
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn wireless_battery_pill_visibility_severity_tooltip_and_4edge_reflow() {
+        assert!(summarize_rail_wireless_battery(&[], UiLocale::ZhCn).is_none());
+
+        let charging_mouse = WirelessBatteryDevice {
+            id: "razer-mouse".to_string(),
+            name: "Razer 无线鼠标".to_string(),
+            kind: WirelessDeviceKind::Mouse,
+            source: WirelessBatterySource::RazerHidraw,
+            percent: Some(82),
+            charging_state: WirelessChargingState::Charging,
+            needs_udev_permission: false,
+            dev_path: Some("/dev/hidraw3".to_string()),
+            vid_pid: Some("1532:00b2".to_string()),
+            mac_address: None,
+        };
+        let warn_headset = WirelessBatteryDevice {
+            id: "bt-headset".to_string(),
+            name: "BlueZ 无线耳机".to_string(),
+            kind: WirelessDeviceKind::Headset,
+            source: WirelessBatterySource::BluezBattery1,
+            percent: Some(18),
+            charging_state: WirelessChargingState::Discharging,
+            needs_udev_permission: false,
+            dev_path: None,
+            vid_pid: None,
+            mac_address: Some("AA:BB:CC:DD:EE:FF".to_string()),
+        };
+        let crit_kbd = WirelessBatteryDevice {
+            id: "upower-kbd".to_string(),
+            name: "USB 无线键盘".to_string(),
+            kind: WirelessDeviceKind::Keyboard,
+            source: WirelessBatterySource::UPower,
+            percent: Some(9),
+            charging_state: WirelessChargingState::Discharging,
+            needs_udev_permission: false,
+            dev_path: None,
+            vid_pid: None,
+            mac_address: None,
+        };
+        let perm_mouse = WirelessBatteryDevice {
+            id: "razer-perm".to_string(),
+            name: "Razer 无线鼠标".to_string(),
+            kind: WirelessDeviceKind::Mouse,
+            source: WirelessBatterySource::RazerHidraw,
+            percent: None,
+            charging_state: WirelessChargingState::Unknown,
+            needs_udev_permission: true,
+            dev_path: Some("/dev/hidraw4".to_string()),
+            vid_pid: Some("1532:00b3".to_string()),
+            mac_address: None,
+        };
+
+        let warn_summary = summarize_rail_wireless_battery(
+            &[charging_mouse.clone(), warn_headset.clone()],
+            UiLocale::ZhCn,
+        )
+        .unwrap();
+        assert_eq!(warn_summary.label_text, "18%");
+        assert_eq!(warn_summary.icon_name, "audio-headset-symbolic");
+        assert_eq!(warn_summary.severity, WirelessPillSeverity::Warning);
+        assert!(warn_summary.tooltip.contains("Razer 无线鼠标 · 82%（充电中）"));
+        assert!(warn_summary.tooltip.contains("BlueZ 无线耳机 · 18%"));
+        assert_eq!(
+            validate_single_language_copy(UiLocale::ZhCn, &warn_summary.tooltip),
+            Ok(())
+        );
+
+        let en_headset = WirelessBatteryDevice {
+            name: "BlueZ Wireless Headset".to_string(),
+            ..warn_headset
+        };
+        let en_kbd = WirelessBatteryDevice {
+            name: "USB Wireless Keyboard".to_string(),
+            ..crit_kbd
+        };
+        let crit_summary =
+            summarize_rail_wireless_battery(&[en_headset, en_kbd], UiLocale::EnUs).unwrap();
+        assert_eq!(crit_summary.label_text, "9%");
+        assert_eq!(crit_summary.severity, WirelessPillSeverity::Critical);
+        assert_eq!(
+            validate_single_language_copy(UiLocale::EnUs, &crit_summary.tooltip),
+            Ok(())
+        );
+
+        let perm_zh = summarize_rail_wireless_battery(std::slice::from_ref(&perm_mouse), UiLocale::ZhCn).unwrap();
+        assert_eq!(perm_zh.label_text, "!");
+        assert_eq!(perm_zh.severity, WirelessPillSeverity::PermissionNeeded);
+        assert!(perm_zh.tooltip.contains("需要外设读取权限（右键前往一键授权）"));
+        assert_eq!(
+            validate_single_language_copy(UiLocale::ZhCn, &perm_zh.tooltip),
+            Ok(())
+        );
+
+        crate::run_on_gtk_test_thread(|| {
+            if gtk4::init().is_err() {
+                return;
+            }
+            let app = gtk4::Application::builder()
+                .application_id("com.selandianyx.Shell.RailWirelessUnit")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let store = StateStore::open_in_memory().unwrap();
+            let mut model = ShellModel::new(true, store, UserDesktopState::default());
+            let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+            let mut rail = NyxRailSurface::new(&app, &model, ui_tx);
+
+            // Empty snapshot hides the pill completely.
+            assert!(!rail.wireless_batt_btn.property::<bool>("visible"));
+
+            // Permission-only snapshot reveals pill with warning styling.
+            model.wireless_batteries.devices = vec![perm_mouse];
+            rail.sync_from_model(&model);
+            assert!(rail.wireless_batt_btn.property::<bool>("visible"));
+            assert!(rail.wireless_batt_btn.has_css_class("warn"));
+            assert_eq!(rail.wireless_batt_label.text().as_str(), "!");
+
+            // Lowest readable battery <= 10% applies critical styling and adapts across all 4 edges.
+            model.wireless_batteries.devices = vec![
+                charging_mouse,
+                WirelessBatteryDevice {
+                    id: "low".to_string(),
+                    name: "USB 无线键盘".to_string(),
+                    kind: WirelessDeviceKind::Keyboard,
+                    source: WirelessBatterySource::UPower,
+                    percent: Some(10),
+                    charging_state: WirelessChargingState::Discharging,
+                    needs_udev_permission: false,
+                    dev_path: None,
+                    vid_pid: None,
+                    mac_address: None,
+                },
+            ];
+            rail.sync_from_model(&model);
+            assert!(rail.wireless_batt_btn.has_css_class("hot"));
+            assert!(rail.wireless_batt_btn.has_css_class("destructive"));
+            assert_eq!(rail.wireless_batt_label.text().as_str(), "10%");
+
+            for rail_w in [44_u16, 48, 52] {
+                model.theme.geometry.rail_width_px = rail_w;
+                let dims = RailCellDims::for_rail(i32::from(rail_w));
+                for (edge, expect_horiz) in [
+                    (DockEdge::Left, false),
+                    (DockEdge::Top, true),
+                    (DockEdge::Right, false),
+                    (DockEdge::Bottom, true),
+                ] {
+                    model.snapshot.rail_edge = edge;
+                    rail.apply_geometry_and_edge(&model, false);
+                    assert_eq!(
+                        rail.wireless_batt_box.orientation(),
+                        if expect_horiz {
+                            gtk4::Orientation::Horizontal
+                        } else {
+                            gtk4::Orientation::Vertical
+                        }
+                    );
+                    let (req_w, req_h) = rail.wireless_batt_btn.size_request();
+                    if expect_horiz {
+                        assert_eq!(req_h, dims.pod_btn_dim);
+                    } else {
+                        assert_eq!(req_w, dims.pod_btn_dim);
                     }
                 }
             }

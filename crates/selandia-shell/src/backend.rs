@@ -1,30 +1,31 @@
 //! Asynchronous Tokio backend hub connecting `selandia_sys` and `selandia_wayland`
-//! subsystems without ever blocking the GTK4 main loop, with clean graceful degradation
-//! inside isolated/nested test environments.
+//! subsystems (including non-blocking multi-source wireless peripheral battery probing)
+//! without ever blocking the GTK4 main loop, with clean graceful degradation inside
+//! isolated/nested test environments.
 
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use selandia_design::{ThemeTargetPaths, write_cross_app_themes};
 use selandia_ipc::{PerfMode, StudioTab};
 use selandia_sys::{
-    AiStreamEvent, AspectCategory, AudioController, AudioSnapshot, BluezClient, BrightnessBackend,
-    BrightnessController, HardwareMonitor, InhibitGuard, LogindManager, MprisController,
-    NetworkManagerClient, NiriAction, NiriClient, NiriEvent, NiriLiveState, NiriOutput,
-    PerfOrchestrator,
-    PerfPolicyConfig, PolkitAgentEvent, PolkitAgentRegistration, PowerProfilesClient,
-    ScreenRecorderConfig, ScreenRecorderController, ScreenRecordingResult, SniItemClient,
-    StatusNotifierWatcherHandle, UserDesktopState, WallpaperBackendController, WallpaperItem,
-    WallpaperKind, WallpaperLibraryFilter, WallpaperLibrarySnapshot, WallpaperRenderAction,
-    WallpaperResolution, WallpaperSource, WallpaperStateFile, WorkspaceReference,
-    authenticate_polkit_cookie, compute_output_occlusion, load_user_desktop_state,
-    parse_workshop_project_dir, run_screen_ocr, scan_desktop_apps, scan_wallpaper_library, sha256_hex,
-    state_root_dir, stream_chat_completion,
+    AiStreamEvent, AspectCategory, AudioController, AudioSnapshot, BluetoothSnapshot, BluezClient,
+    BrightnessBackend, BrightnessController, HardwareMonitor, InhibitGuard, LogindManager,
+    MprisController, NetworkManagerClient, NiriAction, NiriClient, NiriEvent, NiriLiveState,
+    NiriOutput, PerfOrchestrator, PerfPolicyConfig, PolkitAgentEvent, PolkitAgentRegistration,
+    PowerProfilesClient, ScreenRecorderConfig, ScreenRecorderController, ScreenRecordingResult,
+    SniItemClient, StatusNotifierWatcherHandle, UserDesktopState, WallpaperBackendController,
+    WallpaperItem, WallpaperKind, WallpaperLibraryFilter, WallpaperLibrarySnapshot,
+    WallpaperRenderAction, WallpaperResolution, WallpaperSource, WallpaperStateFile,
+    WorkspaceReference, authenticate_polkit_cookie, compute_output_occlusion,
+    load_user_desktop_state, parse_workshop_project_dir, probe_wireless_battery_snapshot,
+    run_screen_ocr, scan_desktop_apps, scan_wallpaper_library, sha256_hex, state_root_dir,
+    stream_chat_completion,
 };
 use selandia_wayland::{
     ClipboardDaemonHandle, ClipboardEvent, IdleEvent, IdlePowerSchedule, IdleStage,
@@ -384,14 +385,37 @@ async fn run_backend_worker(
             });
         });
     }
+    let (latest_bt_tx, latest_bt_rx) =
+        tokio::sync::watch::channel::<Option<BluetoothSnapshot>>(None);
+    let wireless_probe_inflight = Arc::new(AtomicBool::new(false));
+    let wireless_probe_queued = Arc::new(AtomicBool::new(false));
+
     if let Some(ref bz) = bluez_client {
         let bz_c = bz.clone();
         let ui_c = ui_tx.clone();
+        let bt_watch_tx = latest_bt_tx.clone();
+        let bt_watch_rx = latest_bt_rx.clone();
+        let wb_inflight = Arc::clone(&wireless_probe_inflight);
+        let wb_queued = Arc::clone(&wireless_probe_queued);
         tokio::spawn(async move {
-            if let Ok(snap) = bz_c.snapshot().await {
-                let _ = ui_c.send(UiEvent::BluetoothUpdated(snap));
+            match bz_c.snapshot().await {
+                Ok(snap) => {
+                    bt_watch_tx.send_replace(Some(snap.clone()));
+                    let _ = ui_c.send(UiEvent::BluetoothUpdated(snap));
+                }
+                Err(_) => {
+                    // BlueZ unavailable at startup: still probe UPower, sysfs, and Razer hidraw.
+                    trigger_wireless_battery_probe(&wb_inflight, &wb_queued, &bt_watch_rx, &ui_c);
+                }
             }
         });
+    } else if !ephemeral {
+        trigger_wireless_battery_probe(
+            &wireless_probe_inflight,
+            &wireless_probe_queued,
+            &latest_bt_rx,
+            &ui_tx,
+        );
     }
     if let Some(ref mp) = mpris_client {
         let mp_c = mp.clone();
@@ -557,6 +581,12 @@ async fn run_backend_worker(
         Duration::from_secs(20),
     );
     desktop_apps_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut wireless_battery_ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(30),
+        Duration::from_secs(30),
+    );
+    wireless_battery_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_desktop_dir_mtimes = if ephemeral {
         Vec::new()
     } else {
@@ -802,6 +832,14 @@ async fn run_backend_worker(
                     }
                 }
             }
+            _ = wireless_battery_ticker.tick(), if !ephemeral => {
+                trigger_wireless_battery_probe(
+                    &wireless_probe_inflight,
+                    &wireless_probe_queued,
+                    &latest_bt_rx,
+                    &ui_tx,
+                );
+            }
             Some(()) = niri_outputs_rx.recv() => {
                 while niri_outputs_rx.try_recv().is_ok() {}
                 if let Some(ref niri) = niri_client
@@ -1043,6 +1081,7 @@ async fn run_backend_worker(
                         if let Some(ref bz) = bluez_client {
                             let _ = bz.set_powered(powered).await;
                             if let Ok(snap) = bz.snapshot().await {
+                                latest_bt_tx.send_replace(Some(snap.clone()));
                                 let _ = ui_tx.send(UiEvent::BluetoothUpdated(snap));
                             }
                         }
@@ -1051,6 +1090,7 @@ async fn run_backend_worker(
                         if let Some(ref bz) = bluez_client
                             && let Ok(snap) = bz.snapshot().await
                         {
+                            latest_bt_tx.send_replace(Some(snap.clone()));
                             let _ = ui_tx.send(UiEvent::BluetoothUpdated(snap));
                         }
                     }
@@ -1065,8 +1105,19 @@ async fn run_backend_worker(
                                 let _ = bz.disconnect_device(&object_path).await;
                             }
                             if let Ok(snap) = bz.snapshot().await {
+                                latest_bt_tx.send_replace(Some(snap.clone()));
                                 let _ = ui_tx.send(UiEvent::BluetoothUpdated(snap));
                             }
+                        }
+                    }
+                    BackendCommand::RefreshWirelessBatteries => {
+                        if !ephemeral {
+                            trigger_wireless_battery_probe(
+                                &wireless_probe_inflight,
+                                &wireless_probe_queued,
+                                &latest_bt_rx,
+                                &ui_tx,
+                            );
                         }
                     }
                     BackendCommand::ApplyPerfMode { mode, auto_enabled } => {
@@ -1723,6 +1774,48 @@ async fn run_backend_worker(
     }
 }
 
+/// Spawn a coalesced, non-blocking wireless battery snapshot probe onto Tokio without overlapping
+/// concurrent `hidraw` / D-Bus sweeps. If a probe is already active, sets `queued` so one trailing
+/// refresh runs immediately with the latest `BluetoothSnapshot` once the active sweep finishes.
+fn trigger_wireless_battery_probe(
+    inflight: &Arc<AtomicBool>,
+    queued: &Arc<AtomicBool>,
+    bt_watch_rx: &tokio::sync::watch::Receiver<Option<BluetoothSnapshot>>,
+    ui_tx: &mpsc::UnboundedSender<UiEvent>,
+) {
+    if inflight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        queued.store(true, Ordering::Release);
+        return;
+    }
+
+    let inflight_c = Arc::clone(inflight);
+    let queued_c = Arc::clone(queued);
+    let bt_rx = bt_watch_rx.clone();
+    let ui_c = ui_tx.clone();
+    tokio::spawn(async move {
+        loop {
+            queued_c.store(false, Ordering::Release);
+            let bt_snap = bt_rx.borrow().clone();
+            let snap = probe_wireless_battery_snapshot(bt_snap.as_ref()).await;
+            let _ = ui_c.send(UiEvent::WirelessBatteriesUpdated(snap));
+            if !queued_c.swap(false, Ordering::AcqRel) {
+                inflight_c.store(false, Ordering::Release);
+                if queued_c.swap(false, Ordering::AcqRel)
+                    && inflight_c
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    continue;
+                }
+                break;
+            }
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn shutdown_backend_resources(
     ephemeral: bool,
@@ -2316,6 +2409,7 @@ mod tests {
             ));
 
             let (ack_tx, ack_rx) = oneshot::channel();
+            cmd_tx.send(BackendCommand::RefreshWirelessBatteries).unwrap();
             cmd_tx.send(BackendCommand::Shutdown(ack_tx)).unwrap();
             tokio::time::timeout(Duration::from_millis(800), ack_rx)
                 .await
