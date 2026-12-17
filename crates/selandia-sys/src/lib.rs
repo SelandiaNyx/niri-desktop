@@ -24,7 +24,9 @@ pub mod brightness;
 pub mod capture;
 pub mod db;
 pub mod dbus_services;
+pub mod deep_kernel;
 pub mod hardware;
+pub mod hardware_control;
 pub mod kernel_tunables;
 pub mod net_control;
 pub mod niri;
@@ -120,11 +122,38 @@ pub use dbus_services::{
     PolkitAuthPrompt, PolkitHelperOutcome, PowerProfilesClient, WifiAccessPoint, WifiSecurity,
     authenticate_polkit_cookie, is_excluded_mpris_bus_name, matches_gaming_window,
 };
+pub use deep_kernel::{
+    BootKernelStatus, BootProbePaths, BootloaderKind, CpuSiliconStatus, GpuHardwareDepthInfo,
+    InstalledKernelEntry, ScxRuntimeStatus, ScxSchedulerChoice, build_cpu_epp_polkit_args,
+    build_cpu_governor_polkit_args, build_cpu_turbo_polkit_args_for,
+    build_scx_switch_polkit_args, build_snapper_create_polkit_args,
+    create_snapper_snapshot_via_polkit, parse_pci_resource_rebar, parse_scx_active_choice,
+    patch_grub_default_line, probe_boot_and_kernels, probe_boot_and_kernels_in,
+    probe_cpu_silicon, probe_cpu_silicon_in, probe_gpu_hardware_depth,
+    probe_gpu_hardware_depth_from, probe_scx_runtime, probe_scx_runtime_in,
+    render_etc_default_scx, scan_vaapi_drivers_in, scan_vulkan_icds_in,
+    set_cpu_epp_via_polkit, set_cpu_governor_via_polkit, set_cpu_turbo_via_polkit,
+    set_default_kernel_via_polkit, switch_scx_scheduler_via_polkit, validate_cpu_policy_token,
+};
 pub use hardware::{
     CpuTelemetry, DRM_IOCTL_XE_DEVICE_QUERY, DiskTelemetry, GpuDeviceInfo, GpuEngineUtilization,
     GpuTelemetry, HardwareError, HardwareMonitor, MemoryTelemetry, NetworkTelemetry,
     SystemTelemetrySnapshot, ThermalSensor, discover_gpus, query_xe_vram_ioctl,
     sample_disk_statvfs, sample_memory,
+};
+pub use hardware_control::{
+    ALLOWED_MAINTENANCE_UNITS, BATTERY_THRESHOLD_TMPFILES_PATH, HwmonSensorReading,
+    LOGIND_POWER_DROPIN_PATH, PowerHardwareStatus, PowerKeyAction, PowerProbePaths,
+    SensorCategory, USB_NO_AUTOSUSPEND_RULES_PATH, UsbPeripheralInfo, ZRAM_GENERATOR_CONF_PATH,
+    apply_logind_power_policy_via_polkit, apply_zram_config_via_polkit,
+    build_battery_threshold_polkit_args, build_logind_power_polkit_args,
+    build_maintenance_unit_polkit_args, build_usb_autosuspend_polkit_args, build_zram_polkit_args,
+    classify_hwmon_chip, parse_usb_no_autosuspend_rules, probe_all_hwmon_sensors,
+    probe_all_hwmon_sensors_in, probe_power_hardware_status, probe_power_hardware_status_in,
+    probe_usb_peripherals, probe_usb_peripherals_in, render_battery_threshold_tmpfiles_conf,
+    render_logind_power_dropin, render_usb_no_autosuspend_rules, render_zram_generator_conf,
+    set_battery_charge_threshold_via_polkit, set_usb_no_autosuspend_via_polkit,
+    toggle_system_maintenance_unit_via_polkit, validate_battery_name, validate_usb_hex_id,
 };
 pub use kernel_tunables::{
     KernelTunablesSnapshot, PACMAN_CONF_PATH, SYSCTL_STUDIO_PATH, THP_TMPFILES_PATH,
