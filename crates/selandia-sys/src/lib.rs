@@ -6,6 +6,7 @@
 //! - `dbus_services`: Pure `zbus 6.6` async clients & agents for `NetworkManager`, `BlueZ`, `PowerProfiles`/`PerfOrchestrator`, `MPRIS`, `Logind`, and `PolkitAgent`.
 //! - `sni_tray`: Native `StatusNotifierWatcher` (`org.kde.*` & `org.freedesktop.*`), `StatusNotifierHost`, `SniItemClient` (`ARGB32` -> `RGBA8`/`BGRA8`), and recursive `com.canonical.dbusmenu` engine.
 //! - `wallpaper_engine`: Lossless `wallpaper.json` state, Steam Workshop `431960` (`Wallpaper Engine`) + local scanner, `mpvpaper`/`linux-wallpaperengine` controller, fullscreen/gaming `SIGSTOP`/`SIGCONT` auto-pauser, PipeWire smart muter, and playlist scheduler.
+//! - `wireless_battery`: Universal multi-source wireless device battery engine (UPower D-Bus, Linux `power_supply` sysfs, BlueZ `Battery1`, read-only Razer `hidraw`, unreported 2.4GHz USB receiver detection, and Polkit remediation helpers).
 //! - `ai`: Native async AI assistant (`ai-workspace.json` migrator, SQLite WAL multi-turn session store, SSRF guard, and `curl` SSE/NDJSON token streamer with cancellation handle).
 //! - `capture`: Screenshot (`NiriAction` + `grim`/`slurp` + `satty`), Arc B580 VA-API hardware screen recorder (`gpu-screen-recorder`), offline Tesseract OCR (`chi_sim+eng` / `eng`), and 24-item color swatch ring buffer.
 //! - `system_ops`: Input/Desktop KDL configurator, `xdg-mime`, SwayNC-compatible `NotificationRuleEngine`, `/proc` task & GPU routing inspector, systemd/journalctl/UDisks2/pacman/container/security probes, categorized config editor with unified diff & undo, 7-Layer Health Audit, and transactional Factory Defaults.
@@ -38,6 +39,7 @@ pub mod system_ops;
 pub mod systemd_ctrl;
 pub mod telemetry;
 pub mod wallpaper_engine;
+pub mod wireless_battery;
 
 pub use ai::{
     AiCancelHandle, AiChatMessage, AiConnectionSettings, AiError, AiProfile, AiProviderPreset,
@@ -257,4 +259,24 @@ pub use wallpaper_engine::{
     parse_scene_properties, parse_vdf_library_paths, parse_workshop_project_dir,
     resolve_effective_fit_mode, resolve_suite_binary, scan_wallpaper_library,
     scan_wallpaper_roots_isolated, should_auto_mute_wallpaper,
+};
+pub use wireless_battery::{
+    BLUEZ_MAIN_CONF_PATH, PERIPHERAL_UDEV_RULES_PATH, RAZER_HIDRAW_BUF_LEN, RAZER_REPORT_LEN,
+    RAZER_TX_ID_CANDIDATES, RAZER_VID, RazerHidrawCandidate, UnreportedWirelessPeripheral,
+    WirelessBatteryDevice, WirelessBatterySnapshot, WirelessBatterySource, WirelessChargingState,
+    WirelessDeviceKind, build_bluez_experimental_polkit_args, build_peripheral_udev_polkit_args,
+    build_razer_readonly_report, collect_bluez_battery_devices, deduplicate_battery_devices,
+    extract_embedded_mac, has_razer_90b_feature_report, infer_bluez_device_kind,
+    infer_device_kind_from_text, install_peripheral_udev_rules_via_polkit,
+    map_upower_charging_state, map_upower_device_kind, normalize_device_name, normalize_mac_key,
+    parse_sysfs_capacity_level, parse_sysfs_charging_status, probe_bluez_battery_devices,
+    probe_bluez_experimental, probe_bluez_experimental_in, probe_peripheral_udev_rule_installed,
+    probe_peripheral_udev_rule_installed_in, probe_razer_hidraw_devices,
+    probe_razer_hidraw_devices_in, probe_sysfs_peripheral_batteries,
+    probe_sysfs_peripheral_batteries_in, probe_upower_peripheral_batteries,
+    probe_wireless_battery_snapshot, razer_raw_battery_to_percent, razer_report_crc8,
+    render_bluez_main_conf_experimental, render_universal_peripheral_udev_rules,
+    scan_razer_hidraw_candidates_in, scan_unreported_wireless_usb,
+    scan_unreported_wireless_usb_in, set_bluez_experimental_via_polkit, sort_battery_devices,
+    upower_properties_to_device,
 };
