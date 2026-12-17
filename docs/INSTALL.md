@@ -6,7 +6,30 @@
 
 ---
 
-## 1. 首次安装与日常更新
+## 0. 从最小化 Arch Linux 一键开箱即用 (`bootstrap.sh`)
+
+如果你刚装完一台只有命令行终端的**最小化 `x86_64` Arch Linux（或 EndeavourOS / CachyOS / Garuda 等衍生版）**，不需要背命令、不需要查显卡驱动、也不需要逐个折腾输入法、防火墙和常用软件——以普通用户运行一条命令即可从零直达完整桌面与控制中心：
+
+```bash
+./bootstrap.sh                   # 交互式选择套装（极简 / 日常桌面 / 游戏影音 / 全能创作）
+./bootstrap.sh --profile desktop # 一键部署完整桌面 + 浏览器/文件管理/看图/文档/编辑器等常用软件
+./bootstrap.sh --profile gaming  # 在日常桌面基础上自动启用 [multilib]、Steam、MangoHud、GameMode、scx-scheds
+./bootstrap.sh --dry-run --yes --profile desktop  # 零副作用预演本机硬件探测与完整安装计划
+# 或通过统一入口调用：
+./control.sh bootstrap
+```
+
+`bootstrap.sh` 自动完成的全部底层工作（严格遵守 `AGENTS.md` 规则 1–3）：
+1. **全硬件动态探测（零写死）**：识别 CPU 厂商自动匹配 `intel-ucode` / `amd-ucode`，遍历 PCI 显卡自动匹配 Intel (`mesa` + `vulkan-intel` + `intel-media-driver`) / AMD (`mesa` + `vulkan-radeon`) / NVIDIA (`nvidia-open` 或 `nvidia-dkms` + `nvidia-utils`) 驱动，自动识别笔记本电源/背光、蓝牙及 `>= 96 kHz` 高采样率 USB 声卡。
+2. **安全官方仓同步（严禁 `pacman -Sy`）**：统一使用 `pacman -Syu --needed` 安装 Niri、中文输入法（Fcitx5 + Rime）、字体、PipeWire 音频、greetd 登录器、UFW 防火墙、ZRAM、桌面门户与选定套装的常用 GUI 软件。
+3. **编译并部署全套原生 Rust 桌面与控制中心**：自动调用 `./control.sh install --no-packages` 构建 12 个 Rust Crate、链接全部 8 个原生二进制、同步用户态配置与高采样率 USB/Wine 防爆音护盾。
+4. **安全系统级配置（保护宿主既有设定）**：部署 `/usr/local/bin/selandia-greeter`、`/etc/greetd/`、`65-selandia-rgb.rules`、`99-selandia-thp-madvise.conf`、`99-selandia-studio.conf`、`zram-generator.conf`（已有配置不覆盖）、`UFW` 默认入站拒绝（已启用防火墙不覆盖既有规则）与 `NetworkManager`/`bluetooth`/`greetd` 等服务。
+
+重启进入图形登录界面后，按 **`Super+I`** 打开 **All-in-One Studio (`selandia-studio`)**——所有后续系统设置、软件安装、内核切换、防火墙端口、硬件调优与整机体检都可直接在图形界面内完成。
+
+---
+
+## 1. 已有桌面的增量安装与日常更新
 
 将仓库克隆或放置于长期保留的目录（如 `~/Selandia's Niri`），以**普通桌面用户**执行（切勿使用 `sudo` 运行脚本本身）：
 

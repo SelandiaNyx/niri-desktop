@@ -2,7 +2,7 @@
 
 **Selandia Nyx** 是面向 **所有 `x86_64` Arch Linux 系发行版（Arch Linux、EndeavourOS、CachyOS、Garuda、Manjaro 等）与任意 CPU / GPU / 显示器硬件** 构建的纯原生 **Rust 2024 + GTK 4.24 + `gtk4-layer-shell` 1.3 + `libadwaita` 1.10** 空间桌面环境（全仓无 Python 运行时依赖，0 必需 AUR 包，无需额外第三方状态栏、通知、锁屏、截图或剪贴板后台服务）。
 
-整套桌面由 **12 个原生 Rust Crate** 协同构成：常驻空间守护进程 `selandia-shell`、**All-in-One 全系统控制中枢 `selandia-studio`**（10 大控制域，深入 Linux 底层又直观易用）、`<0.5ms` CLI 控制器 `selandia-ctl`、原生 `ext-session-lock-v1` + `libpam` 会话锁 `selandia-lock`、GPU 交叉淡入动态壁纸守护进程 `selandia-wallpaperd`、原生 `greetd` 登录界面 `selandia-greeter`、纯 Rust 截图标注与 OCR 套件 `selandia-capture`，以及零常驻 `hidraw` 硬件灯效/外设控制器 `selandia-rgb`。
+整套桌面由 **12 个原生 Rust Crate** 与 **一键从零部署引导器 `bootstrap.sh`** 协同构成：常驻空间守护进程 `selandia-shell`、**All-in-One 全系统控制中枢 `selandia-studio`**（`Home` 系统总览 + 10 大控制域 + 页内分段子标签，深入 Linux 内核与硬件底层又像现代控制台般简单直观）、`<0.5ms` CLI 控制器 `selandia-ctl`、原生 `ext-session-lock-v1` + `libpam` 会话锁 `selandia-lock`、GPU 交叉淡入动态壁纸守护进程 `selandia-wallpaperd`、原生 `greetd` 登录界面 `selandia-greeter`、纯 Rust 截图标注与 OCR 套件 `selandia-capture`，以及零常驻 `hidraw` 硬件灯效/外设控制器 `selandia-rgb`。
 
 > **工程治理与仓库地图**：任何开发者或 AI 代理在修改代码或配置前，请先阅读 [AGENTS.md](AGENTS.md)（三大最高工程准则）与 [docs/FILE_MAP.md](docs/FILE_MAP.md)（全仓 12-Crate、模块化子系统、分布式 KDL 与故障隔离地图）。
 
@@ -34,7 +34,7 @@
 | 空闲调度、唤醒抑制与硬件色温夜览 | `selandia-wayland` | `ext-idle-notify-v1` v2、`zwp-idle-inhibit-v1`、`zwlr-gamma-control-v1` (`2500K–6500K`) |
 | 原生会话锁与 `greetd` 登录界面 | `selandia-lock` & `selandia-greeter` | `ext-session-lock-v1`、`wp-fractional-scale-v1`、三缓冲 SHM、三角抖动磨砂玻璃、`libpam` 与 `PR_SET_DUMPABLE=0` |
 | 主板 ARGB 与 Razer 无线鼠标外设控制 | `selandia-rgb` | 零常驻纯 Rust Linux `hidraw`（主板 ARGB 主题同步 + Razer HyperSpeed 电量/DPI/回报率/休眠；无对应硬件安全隐藏降级） |
-| All-in-One 系统设置工作台 (`Super+I`) | `selandia-studio` | `libadwaita` 1.10、`<60ms` 瞬时呈现、10 大控制域、Polkit `/etc` 与系统服务治理、`Ctrl+K` 全局跳转 |
+| All-in-One 全系统控制中枢 (`Super+I`) | `selandia-studio` | `libadwaita` 1.10、`<60ms` 瞬时呈现、图标分组侧栏、`Home` 总览与一键修复、10 大控制域分段子标签、精选软件商店、`scx`/CPU/GPU/USB/ZRAM/GRUB/防火墙/Polkit 全栈控制、`Ctrl+K` 子标签感知跳转 |
 | `<0.5ms` IPC 控制器与 5 阶段混沌压测 | `selandia-ctl` | 8 字节帧头 `Bincode`/`Json` Unix Socket RPC、Wayland 虚拟键鼠门禁与 D-Bus/SNI 压测套件 |
 
 ---
@@ -51,6 +51,9 @@ Selandia's Niri/
 │   ├── selandia-sys/      # 全系统后端中枢：
 │   │   └── src/
 │   │       ├── system_ops/       # 模块化 6 子模块：kdl_and_prefs / notification_rules / gaming_and_affinity / storage_and_packages / config_manager / health_audit
+│   │       ├── app_store_and_netsec.rs # 32 款精选 GUI 软件商店、实时仓/AUR 搜索、快照安全滚更、监听端口/UFW 规则与账户/登录壁纸
+│   │       ├── deep_kernel.rs    # 实时 sched_ext/scx 调度切换、CPU 调速/EPP/睿频、GPU PCIe/ReBAR/Vulkan/VA-API、GRUB/systemd-boot 默认内核与快照
+│   │       ├── hardware_control.rs # 全系统 hwmon 温度/风扇矩阵、USB 防休眠断连 udev、电池充电上限、logind 电源策略与 ZRAM/oomd/fstrim
 │   │       ├── audio_guard.rs    # 通用 >= 96 kHz USB 等比 ALSA 余量 & Wine/游戏 512/48000 防爆音底线
 │   │       ├── autostart.rs      # XDG 自启管理、动态 UFW/firewalld、容器服务 Polkit 控制、安全包维护命令
 │   │       ├── kernel_tunables.rs# THP madvise、sysctl VM/游戏预设、/etc/pacman.conf 无损修补与 Polkit 写回
@@ -60,7 +63,7 @@ Selandia's Niri/
 │   │       ├── systemd_ctrl.rs   # User+System Polkit 单元启停/自启、systemctl cat、启动耗时分析、Snapper 概览
 │   │       └── hardware.rs / niri.rs / audio.rs / brightness.rs / dbus_services.rs / sni_tray.rs / wallpaper_engine.rs / apps_and_store.rs / ai.rs / capture.rs / db.rs / pam.rs / telemetry.rs
 │   ├── selandia-shell/    # 常驻空间守护进程（src/surfaces/ 11 个原生图层模块）
-│   ├── selandia-studio/   # All-in-One 系统设置工作台（src/domains/ 10 大控制域）
+│   ├── selandia-studio/   # All-in-One 系统控制中枢（Home 总览 + 10 大控制域模块化分段子标签工作区）
 │   ├── selandia-ctl/      # <0.5ms CLI 控制器与 5 阶段 Chaos Monkey 压测套件
 │   ├── selandia-lock/     # 原生 ext-session-lock-v1 + libpam 会话锁引擎
 │   ├── selandia-wallpaperd/# 原生 zwlr_layer_shell_v1 + libmpv FFI + EGL/GLES 3.2 动态壁纸引擎
@@ -77,7 +80,8 @@ Selandia's Niri/
 ├── portals/               # xdg-desktop-portal-gnome 优先并回退 wlr + gtk 的门户路由配置
 ├── tools/                 # niri-render-guard.sh (通用 PCI 拓扑守护) 与 system_optimize.sh (包清理审计)
 ├── packages.txt           # 纯 Arch 官方仓库依赖清单（0 必需 AUR 包）
-├── control.sh             # 桌面生命周期管理脚本 (install/build/update/status/check/uninstall/print-sudo-cleanup/print-cutover)
+├── bootstrap.sh           # 一键从零部署引导器（最小 Arch -> 自动探测驱动 + 完整桌面 + Studio + 常用 GUI 软件）
+├── control.sh             # 桌面生命周期管理脚本 (bootstrap/install/build/update/status/check/uninstall/print-sudo-cleanup/print-cutover)
 ├── install.sh             # 兼容安装入口（转发至 control.sh）
 └── check.sh               # 全量校验门禁 (--config / --tests / all)
 ```
@@ -88,9 +92,16 @@ Selandia's Niri/
 
 ## 3. 快速部署与生命周期管理
 
-请以**普通桌面用户**运行（切勿 `sudo ./control.sh`；所有脚本均**不会擅自自动执行 `sudo`**）：
+### 零基础从最小化 Arch Linux 一键直达完整桌面（推荐新装机）
+```bash
+./bootstrap.sh                   # 交互选择套装（极简 / 日常桌面 / 游戏影音 / 全能创作），自动识别 CPU/GPU 驱动并一站装齐
+./bootstrap.sh --dry-run --yes --profile desktop  # 零修改预演本机探测与安装计划
+```
+
+### 已有桌面的增量构建与日常运维（切勿 `sudo ./control.sh`）
 
 ```bash
+./control.sh bootstrap            # 等价调用 ./bootstrap.sh（一键零基础安装）
 ./control.sh install              # 编译 12-crate release、原子链接 ~/.local/bin 全部 8 个二进制并部署 Niri 与 systemd 用户服务
 ./control.sh build                # 仅编译 cargo build --workspace --release 并更新 ~/.local/bin 软链接
 ./control.sh status               # 只读审计 Arch 依赖包、全部 8 个原生二进制、配置软链接、systemd 与系统级 cutover 状态

@@ -16,18 +16,19 @@
    - **Tier 1 (`AI Assistant Drawer` `selandia-ai` & `Quick Control Deck` `selandia-deck`)**：
      - `selandia-ai` (`Mod+A`, `420px`)：跟随 `Nyx Rail` 停靠边锚定的原生 AI 助手抽屉，连接 SQLite 多轮对话历史与 OpenAI/Gemini/DeepSeek/Ollama 流式接口，支持附带剪贴板与系统状态上下文。
      - `selandia-deck` (`Mod+Shift+A`, `384px`)：提供 `100%/150%` 音量与声卡展开、DDC/CI 或内建背光亮度与夜览、Wi-Fi / 蓝牙内联展开、四档性能模式、主题深浅切换、MPRIS 媒体控制及按需激活的 CPU/GPU 实时波形。
-   - **Tier 2 (`All-in-One Selandia Studio` · `selandia-studio`)**：`1120×760` 独立浮动窗口（`com.selandianyx.Studio`），确保 GTK4 原生文件/字体对话框层级正常堆叠。通过统一图形界面覆盖全 OS 用户态与 `/etc` 系统级控制：
-     - **Domain 1 (`Appearance`)**：18 套 WCAG AAA 预设、3 原型、4 向侧栏、纯净中英切换、9+ 应用生态同步、系统身份 / RFC-1123 主机名 / NTP 校时与 IANA 时区。
+   - **Tier 2 (`All-in-One Selandia Studio` · `selandia-studio`)**：`1120×760` 独立浮动窗口（`com.selandianyx.Studio`），左侧采用**图标分组导航栏**（系统总览 / 个性化与外设 / 网络与性能 / 系统治理），长控制域通过可复用的 **`build_subtab_workspace` 页内分段子标签工作区**消除冗长纵向滚动，全面覆盖全 OS 用户态与 `/etc` 系统级底层控制：
+     - **Home (`Home` · 系统总览，默认落地页)**：整机状态总览（OS/内核/CPU 拓扑/主显卡/内存与磁盘/在线状态）、基于 7 层体检的**一键自动修复条**（THP `madvise`、防爆音护盾、主机防火墙，均经二次确认 + Polkit）、2×4 常用快捷控制磁贴与 2×2 场景化快速直达工作台。
+     - **Domain 1 (`Appearance`)**：18 套 WCAG AAA 预设、3 原型、4 向侧栏、纯净中英切换、9+ 应用生态同步、系统身份 / RFC-1123 主机名 / NTP 校时与 IANA 时区、**用户账户 / 登录终端 (`chsh`) 与一键同步登录界面 (`greetd`) 壁纸**。
      - **Domain 2 (`Wallpapers`)**：本地 + Steam Workshop `431960` 画廊（96 缩略图 LRU、动态场景交互参数、播完/定时/随机播放列表、全屏 `SIGSTOP` 暂停与智能静音）。
      - **Domain 3 (`DisplayInput`)**：交互式多显示器空间画布（10s 安全回退）、DDC/CI 与内建背光/夜览、Niri 平铺与动效、输入与默认应用、主板 ARGB / Razer 无线鼠标外设控制。
      - **Domain 4 (`AudioCapture`)**：PipeWire 路由、`150%` 增益、安全 `512` 游戏均衡量子、高采样率 USB (`>= 96 kHz`) 等比 ALSA 余量与 Wine/游戏 `512/48000` 防爆音护盾、混音器、原生截图/录屏/离线 OCR 中心。
      - **Domain 5 (`NetworkRemote`)**：Wi-Fi、活跃网络接口与 5 档一键 DNS 预设、蓝牙与电量、`sshd`/`tailscaled` Polkit 启停与 `XDG Portal` 重启。
-     - **Domain 6 (`PerformanceGaming`)**：4 档性能模式、MangoHud 4 预设切换、通用多厂商 CPU+GPU 实时波形、单应用 GPU 路由与动态 CPU 绑核（含 Waydroid LXC cgroup v2 `cpuset.cpus`）、专业任务管理器（2s 实时刷新、`/proc` 详情、`nice`、`SIGSTOP`/`SIGCONT`）。
-     - **Domain 7 (`StorageServices`)**：磁盘与 UDisks2、安全缓存清理、User + System (`Polkit`) 全功能 systemd 管理（自启徽章与切换、关键单元保护、`systemctl cat`、`journalctl` 跳转）、`systemd-analyze` 启动耗时分析、Btrfs Snapper 只读概览。
-     - **Domain 8 (`PackagesSecurity`)**：统一桌面应用控制（启动遵循 GPU/CPU 策略 + 内联 `管理` 弹出层控制自启/GPU/CPU）、完整 XDG 自启管理标签页、pacman 库存与安全维护命令、容器服务与动态 `UFW`/`firewalld` 防火墙开关。
+     - **Domain 6 (`PerformanceGaming`，5 分段子标签)**：4 档性能模式 + **实时 `sched_ext`/`scx` 内核调度器热切换 + CPU 调速器/EPP/睿频控制**；CPU+GPU 实时波形 + **GPU PCIe/ReBAR/Vulkan/VA-API 硬件深度 + 全系统 `hwmon` 温度与风扇 RPM 矩阵**；MangoHud 4 预设 + 单应用 GPU 路由与 P/E/HT/Waydroid 绑核；专业任务管理器（2s 实时刷新/`nice`/`SIGSTOP`/cgroup）；**USB 防休眠断连 + 笔记本电池充电上限 + `logind` 电源键/合盖策略**。
+     - **Domain 7 (`StorageServices`，4 分段子标签)**：磁盘/NVMe/UDisks2 + **可视化 ZRAM 内存压缩配置器 + `systemd-oomd`/`fstrim.timer` 维护开关** + 缓存清理；**GRUB/`systemd-boot` 内核清单与默认启动内核切换 + Snapper 一键创建快照**；User+System Polkit Systemd 管理 + `systemd-analyze` 启动耗时分析；`journalctl` 实时日志。
+     - **Domain 8 (`PackagesSecurity`，5 分段子标签)**：**6 大类 32 款精选 GUI 软件商店（一键 Polkit 安装/卸载）**；**更新前自动 Snapper 快照安全全系统滚更 + 实时 Arch 仓库/AUR 搜索**；已装桌面应用统一控制与 XDG 开机自启；主机防火墙 + **实时监听端口与进程归属表 + 可视化 UFW/firewalld 端口规则增删**；容器与虚拟化 Polkit 控制。
      - **Domain 9 (`NotificationsKeybinds`)**：单应用通知规则 CRUD、可视化自定义 Niri 快捷键管理器（校验并隔离写入 `conf/custom-binds.kdl`）、可搜索全局快捷键矩阵。
      - **Domain 10 (`ConfigsAudit`)**：THP `madvise` / `sysctl` / `pacman.conf` 快速调优、全 OS 三分类配置编辑器（含 Polkit 编辑 `/etc`、统一 Diff、校验、备份与撤销）、7 层健康体检、事务快照与两步恢复出厂默认。
-     - 后台异步探测统一经由 `DomainCoordinator::spawn_scoped` 执行代际防陈旧与弱引用自动取消。
+     - 后台异步探测统一经由 `DomainCoordinator::spawn_scoped` 执行代际防陈旧与弱引用自动取消；`Ctrl+K` 全局搜索通过 `register_card_in_subtab` 自动切换目标子标签后再滚动并高亮目标卡片。
    - **瞬时交互与状态浮层 (`Omni-Ray` / `Notifications` / `Toast` / `Micro-OSD` / `Power` / `Polkit`)**：
      - 所有快捷键唤起的交互浮层统一使用 `KeyboardMode::Exclusive` + `present()` + 初始焦点锁定，关闭时立即切回 `KeyboardMode::None`；`QuickDeck`、`AiDrawer` 与 `Notifications` 抽屉外层 `GtkRevealer` 统一采用 `Crossfade` 过渡以避免动画期 Wayland dmabuf 重分配抖动。
      - `selandia-osd`：`Layer::Overlay` + `KeyboardMode::None` + **`0×0` 空 `cairo::Region` 输入区域**（配合启动期 `MicroOsdSurface` 样本预热及 `20×20` 取色对比环），鼠标点击 100% 穿透、键盘焦点永不丢失。
@@ -49,10 +50,10 @@
 | :--- | :--- | :--- |
 | 核心库 (4) | `selandia-ipc` | `SNYX` 8 字节帧头双编码（Bincode / JSON）Unix Socket 协议 |
 | 核心库 (4) | `selandia-design` | 18 预设 × 深浅（36 态）WCAG AAA 令牌、GTK 4.24 CSS 与跨应用同步器 |
-| 核心库 (4) | `selandia-sys` | Niri IPC、模块化 `system_ops/`、全系统控制后端（AudioGuard/Autostart/KernelTunables/NetControl/ProcessCtrl/SystemIdentity/SystemdCtrl）、多厂商硬件遥测、D-Bus/SNI、壁纸/截图编排与 7 层健康体检 |
+| 核心库 (4) | `selandia-sys` | Niri IPC、模块化 `system_ops/`、全系统深度控制后端（`deep_kernel`/`hardware_control`/`app_store_and_netsec`/`audio_guard`/`autostart`/`kernel_tunables`/`net_control`/`process_ctrl`/`system_identity`/`systemd_ctrl`）、多厂商硬件遥测、D-Bus/SNI、壁纸/截图编排与 7 层健康体检 |
 | 核心库 (4) | `selandia-wayland` | 纯 Rust Wayland 协议层（剪贴板、虚拟键鼠、空闲抑制、Gamma 色温、背景模糊与 `zwlr_screencopy_manager_v1`） |
 | 原生组件 (8) | `selandia-shell` | 常驻空间桌面守护进程（11 个 Layer-Shell 表面模块与单进程状态中枢） |
-| 原生组件 (8) | `selandia-studio` | All-in-One 10 大控制域 GTK4/Libadwaita 系统设置工作台（`com.selandianyx.Studio`） |
+| 原生组件 (8) | `selandia-studio` | All-in-One 11 页（系统总览 + 10 大控制域 + 分段子标签工作区）GTK4/Libadwaita 全系统控制中枢（`com.selandianyx.Studio`） |
 | 原生组件 (8) | `selandia-ctl` | `<0.5ms` Unix Socket CLI 控制器与 5 阶段 Chaos Monkey 压测器 |
 | 原生组件 (8) | `selandia-lock` | 原生 `ext-session-lock-v1` + `libpam` 会话锁屏 |
 | 原生组件 (8) | `selandia-wallpaperd` | 原生 `zwlr_layer_shell_v1` + `libmpv` FFI + `EGL/GLES 3.2` 动态壁纸守护进程 |

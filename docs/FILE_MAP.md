@@ -11,7 +11,8 @@
 | :--- | :--- | :--- |
 | `AGENTS.md` | 项目最高工程准则（规则 1：全 `x86_64` Arch 系与任意硬件通用适配；规则 2：All-in-One Studio 统一控制中枢；规则 3：高内聚模块化、分布式配置隔离与完备注释文档） | 所有改动提交前必查三项自检 |
 | `Cargo.toml` / `Cargo.lock` | 12-Crate Rust 2024 Workspace 定义与离线锁文件 | 禁止引入需要 `bindgen`/`cmake` 的重型构建依赖 |
-| `control.sh` | 零 Python 生命周期管理器（`install`/`build`/`update`/`status`/`doctor`/`check`/`uninstall`/`print-sudo-cleanup`/`print-cutover`） | **绝不自动执行 `sudo`**，不破坏用户 `~/.local/state/selandia-niri/` |
+| `bootstrap.sh` | **从最小化 Arch Linux 一键直达完整桌面引导安装器**（支持交互 4 档套装选择及 `--profile minimal\|desktop\|gaming\|creator`、`--yes`、`--dry-run`、`--no-greeter`、`--no-reboot`、`--no-packages`、`--offline`）：动态探测 CPU 微码与 Intel/AMD/NVIDIA 显卡驱动、自动启用 `[multilib]`、完整 `pacman -Syu --needed` 安装桌面/中文输入法/常用 GUI 软件、编译安装全套 Rust 二进制与用户态配置、自动检测 `>= 96 kHz` USB 声卡生成防爆音护盾、并安全部署 `greetd`/udev/THP/ZRAM/`sysctl`/`UFW` 与系统服务 | 严禁 `pacman -Sy <pkg>`；完整保留宿主既有 ZRAM/UFW 配置；支持 `--dry-run` 零副作用预演 |
+| `control.sh` | 零 Python 生命周期管理器（`bootstrap`/`install`/`build`/`update`/`status`/`doctor`/`check`/`uninstall`/`print-sudo-cleanup`/`print-cutover`） | 仅 `bootstrap` 经用户确认后执行特权安装；日常命令绝不自动执行 `sudo`，不破坏 `~/.local/state/selandia-niri/` |
 | `install.sh` | 兼容旧习惯的极薄入口脚本，直接转发至 `control.sh` | 仅转发参数，不持有独立安装逻辑 |
 | `check.sh` | 零 Python 确定性验证门禁（`--config` / `--tests` / `all`）：Niri KDL 校验、0 `.py` 扫描、`shellcheck`、`systemd-analyze`、Clippy `-D warnings`、Workspace 单测、7 组件 `--self-test`、动态 PCI GPU 枚举检查 | 严禁写死特定宿主机 PCI 地址或显示器名称 |
 | `packages.txt` | 纯 Arch 官方仓库核心依赖清单（0 必需 AUR 包，0 Python/GTK3）与可选 `extra`/硬件增强包注释清单 | 与 `control.sh` / `tools/system_optimize.sh` 联动检查 |
@@ -28,7 +29,7 @@
 
 1. **`crates/selandia-ipc/`** — `$XDG_RUNTIME_DIR/selandia-shell.sock` 双编码 Unix Socket IPC 协议
    - `src/framing.rs`：8 字节帧头（`b"SNYX"` + 版本/编码标志 + 大端长度上限校验）。
-   - `src/protocol.rs`：`DaemonRequest` / `DaemonResponse`、`ShellStateSnapshot`、`StudioTab`（10 域及历史别名）、`DockEdge`、`UiLocale`、`SubscribeEvents` 事件流。
+   - `src/protocol.rs`：`DaemonRequest` / `DaemonResponse`、`ShellStateSnapshot`、`StudioTab`（`Home` 系统总览 + 10 大控制域共 11 页及历史别名）、`DockEdge`、`UiLocale`、`SubscribeEvents` 事件流。
    - `src/transport.rs`：异步 Unix Socket 服务端监听（`0600` 权限与陈旧套接字安全重绑）与 `<0.5ms` 客户端。
    - `src/lib.rs`：协议公开导出入口。
 2. **`crates/selandia-design/`** — 设计令牌、WCAG AAA 对比度求解、GTK4 CSS 与跨应用同步器
@@ -58,6 +59,9 @@
 | `system_ops/storage_and_packages.rs` | 分区挂载/NVMe 温度、`UDisks2` 挂载弹出、缓存/回收站安全清理、`systemd` 只读服务列表与用户态单元启停、`journalctl` 结构化日志查询、只读 `pacman` 清单、容器/虚拟化与安全状态探测 | `/proc/mounts`、`/var/lib/pacman/local`、`UDisks2` D-Bus、`journalctl` | 系统级 systemd 启用/禁用/Boot 分析/Snapper 归 `systemd_ctrl.rs`；Polkit 防火墙/容器控制归 `autostart.rs` |
 | `system_ops/config_manager.rs` | 全 OS 三分类配置编辑器 `ConfigFilesManager`（Niri 模块含 `niri.render_guard` 与 `niri.custom_binds` / 桌面应用配置 / 系统 `/etc` via Polkit）、统一 Diff、`niri validate`/TOML/JSON 门禁、时间戳备份与一键撤销 | `niri/conf/*.kdl`、`$XDG_CONFIG_HOME/*`、`/etc/*`、`$XDG_STATE_HOME/selandia-niri/config-backups/` | 不修改 `/etc/fstab`（仅只读保护） |
 | `system_ops/health_audit.rs` | 7 层只读系统健康体检 `run_seven_layer_health_audit` 与事务级恢复出厂默认 `restore_factory_defaults_transactional` | 检查全栈；出厂恢复刻意保留 `conf/render-guard.kdl`、`conf/custom-binds.kdl`、`conf/local.kdl`、`monitor.kdl` | 不在体检中自动修改系统或触发 `sudo` |
+| `app_store_and_netsec.rs` | 6 大类 32 款精选官方 GUI 软件商店（零子进程 `/var/lib/pacman/local` 安装探测）、实时 Arch 仓库/AUR 搜索 (`pacman`/`paru`/`yay -Ss`)、Polkit 官方软件一键安装与安全卸载（保护 18 个核心包、严禁 `-Rns`）、支持更新前自动 Snapper 快照的安全全系统滚更、`ss -tulpn` 实时监听端口与进程归属探测、UFW/firewalld 端口规则读写与增删、用户账户/登录 Shell (`chsh`) 与 `greetd` 登录壁纸同步 | `/var/lib/pacman/local`、`/etc/ufw/*`、`/etc/shells`、`/usr/share/backgrounds/selandia-greeter-bg.jpg` | 绝不使用 `pacman -Sy <pkg>` 或 `-Rns`；仅官方仓库包直走 Polkit，AUR 提供清晰辅助 |
+| `deep_kernel.rs` | 实时 `sched_ext` (`scx_lavd`/`scx_bpfland`/`scx_rusty`/`scx_flash`/EEVDF) 内核调度器探测与 Polkit 热切换（无损写入 `/etc/default/scx` + 服务切换）、CPU 调速器 / EPP / Intel & AMD 睿频实时控制、GPU PCIe 链路速度与带宽 / ReBAR / Vulkan ICD / VA-API 驱动深度探测、GRUB 与 `systemd-boot` 引导器及已装内核清单 + 默认启动内核切换 + 一键创建 Snapper 快照 | `/etc/default/scx`、`/sys/devices/system/cpu/cpufreq/*`、`/sys/bus/pci/devices/*`、`/etc/default/grub`、`/boot/loader/loader.conf` | 所有写操作仅限白名单键值并经 Polkit 鉴权；不支持的硬件/引导器优雅降级为只读 |
+| `hardware_control.rs` | 全系统 `hwmon` 温度与风扇 RPM 传感器矩阵（跳过休眠设备与异常值）、USB 外设防自动休眠断连管理器（写独立 `/etc/udev/rules.d/66-selandia-usb-no-autosuspend.rules` + `udevadm` 重载）、笔记本电池充电上限控制（含 `tmpfiles.d` 开机持久化）、`logind` 电源键/合盖策略 drop-in、可视化 `zram-generator.conf` 配置器与 `systemd-oomd`/`fstrim.timer` 维护单元开关 | `/sys/class/hwmon/*`、`/sys/bus/usb/devices/*`、`/etc/udev/rules.d/66-selandia-usb-no-autosuspend.rules`、`/etc/systemd/logind.conf.d/60-selandia-power.conf`、`/etc/systemd/zram-generator.conf` | 无电池的台式机自动降级提示；独立 udev/logind drop-in 绝不覆盖发行版默认配置 |
 | `audio_guard.rs` | 通用高采样率（`>= 96 kHz`）USB ALSA 等比缓冲护盾（按采样率保持 `~10.67 ms` 余量，不伤 `48 kHz` 设备）与 Wine/游戏 `pipewire-pulse` `512/48000` 防爆音下限 | `~/.config/wireplumber/wireplumber.conf.d/51-selandia-usb-audio-guard.conf`、`~/.config/pipewire/pipewire-pulse.conf.d/51-selandia-wine-audio.conf` | 不修改系统 `/etc/pipewire` |
 | `autostart.rs` | 合并 XDG 自启扫描与开关、动态主机防火墙检测与 Polkit 启停（`ufw`/`firewalld`）、白名单容器服务控制（`docker`/`podman`/`waydroid-container`/`libvirtd`）、安全终端清理命令构造 | `/etc/xdg/autostart`、`$XDG_CONFIG_HOME/autostart` | 不自动执行高危 `pacman -Rns` |
 | `kernel_tunables.rs` | 只读 sysfs/procfs 探测、`THP madvise`、`sysctl` VM/游戏参数、`pacman.conf` (`ParallelDownloads`/`Color`) 无损修补与备份 + Polkit 写回 | `/etc/tmpfiles.d/99-selandia-thp-madvise.conf`、`/etc/sysctl.d/99-selandia-studio.conf`、`/etc/pacman.conf` | 严格白名单键值校验，不整文件盲写 `/etc/pacman.conf` |
@@ -98,14 +102,14 @@
    - **`src/domains/` 系统总览首页 + 全部 10 大控制域 + 协调器**：
      - `mod.rs`：`DomainCoordinator`（代际取消 `spawn_scoped`、卡片滚动闪烁锚点、**子标签感知跳转 `register_card_in_subtab`**、主题/语言/跳转钩子），以及可复用的**页内分段子标签工作区 `build_subtab_bar` / `build_subtab_workspace`**（消除超长纵向滚动）。
      - `home_dashboard.rs` (**Home，默认落地页**)：整机概览（系统/内核/CPU 拓扑/主显卡/内存与系统盘/会话/运行时长）、基于 7 层体检的**一键修复条**（THP `madvise`、高采样率 USB 防爆音护盾、主机防火墙，均二次确认 + Polkit）、2×4 快捷控制磁贴与 2×2 快速直达工作台；任一探测缺失只置灰自身磁贴。
-     - `appearance.rs` (**Domain 1**)：3 结构原型、18 套 WCAG AAA 预设、护眼模式、4 向侧栏、纯净中英切换、透明度/字号/动效、9 应用同步、**系统身份/主机名/NTP 校时与 IANA 时区**。
+     - `appearance.rs` (**Domain 1**)：3 结构原型、18 套 WCAG AAA 预设、护眼模式、4 向侧栏、纯净中英切换、透明度/字号/动效、9 应用同步、**系统身份/主机名/NTP 校时与 IANA 时区**、**账户/登录终端 (`chsh`) 与一键同步登录界面 (`greetd`) 壁纸**。
      - `wallpapers.rs` (**Domain 2**)：本地 + Steam Workshop `431960` 画廊、96 缩略图 LRU、动态场景 `project.json` 参数、多分辨率填充与焦点对齐、播完/定时/随机播放列表、全屏静音联动。
      - `display_input.rs` (**Domain 3**)：交互式多显示器 Cairo 画布（10s 自动回退）、DDC/CI 与内建背光、硬件夜览、Niri 平铺与动效、键鼠触控板与 `Fcitx5`、默认应用 (`xdg-mime`)、**主板 ARGB & Razer 无线鼠标外设控制**。
      - `audio_capture.rs` (**Domain 4**)：PipeWire 设备与 `150%` 增益、低延迟量子（含 **安全 `512` 游戏量子**）、**高采样率 USB (`>= 96 kHz`) 与 Wine/游戏防爆音护盾**、单应用混音流、**截图/录屏/离线 OCR/取色中心**。
      - `network_remote.rs` (**Domain 5**)：Wi-Fi 扫描连接、**活跃网络接口与 5 档一键 DNS 预设**、BlueZ 蓝牙与电量卡片、**`SSH` / `Tailscale` 实时 Polkit 启停与 `XDG Portal` 重启**。
-     - `performance_gaming.rs` (**Domain 6**)：4 档性能模式与自动游戏识别、`scx-scheds`/`GameMode` 状态、**MangoHud 4 预设切换**、CPU+GPU 多厂商 Cairo 实时波形与 RAM/ZRAM 仪表、**单应用 GPU 路由 + 动态 CPU 亲和力 + Waydroid cgroup v2 绑核**、**专业任务管理器（2s 实时刷新 / 进程详情 / `nice` 调优 / `SIGSTOP`/`SIGCONT` 挂起恢复 / cgroup 与线程检视）**、空闲电源定时器。
-     - `storage_services.rs` (**Domain 7**)：磁盘挂载与 NVMe 温度、`UDisks2` 移动存储、缓存/回收站清理、**User + System (`Polkit`) 全功能 Systemd 服务管理器（自启徽章与开关、关键单元保护、`systemctl cat` 定义 Popover、一键跳转日志）**、**启动耗时分析器 (`systemd-analyze`)**、`journalctl` 日志检视器、**Snapper 只读快照概览**。
-     - `packages_security.rs` (**Domain 8**)：**桌面应用统一控制行（启动遵循 GPU/CPU 策略 + 内联 `管理` 弹出层一键控自启/GPU/CPU）**、**XDG 开机自启总览标签页**、只读 `pacman` 清单与安全终端清理命令、容器/虚拟化服务（Docker/Podman/Waydroid/Libvirt Polkit 启停）、**动态主机防火墙（`UFW`/`firewalld` Polkit 开关）** 与密钥环/录屏隐私检查。
+     - `performance_gaming/{mod,silicon_scx,hwmon_usb_power,gaming_affinity,task_manager}.rs` (**Domain 6，5 分段子标签工作区**)：**性能与调度**（4 档性能模式 + **实时 `sched_ext`/`scx` 内核调度器热切换 + CPU 调速器/EPP/睿频开关**）、**监控与传感器**（CPU+GPU 波形 + **GPU PCIe/ReBAR/Vulkan/VA-API 硬件深度条 + 全系统 `hwmon` 温度与风扇 RPM 矩阵**）、**游戏与绑核**（MangoHud 4 预设 + 单应用 GPU 路由 + P/E/HT/Waydroid 绑核）、**任务管理器**（2s 实时刷新/`nice`/`SIGSTOP`/cgroup）、**外设与电源**（空闲电源 + **USB 防休眠断连 + 笔记本电池充电上限 + `logind` 电源键/合盖策略**）。
+     - `storage_services.rs` + `storage_services/{zram_maint,boot_kernels}.rs` (**Domain 7，4 分段子标签工作区**)：**磁盘与内存优化**（磁盘挂载/NVMe/UDisks2 + **可视化 ZRAM 压缩配置器 + `systemd-oomd`/`fstrim.timer` 维护开关** + 缓存清理）、**内核引导与快照**（**GRUB/`systemd-boot` 已装内核与默认启动内核切换** + **Snapper 快照概览与一键立即创建快照**）、**系统服务与启动**（User+System Polkit Systemd 管理器 + `systemd-analyze` 启动耗时分析）、**实时系统日志**（`journalctl` 检视器）。
+     - `packages_security/{mod,shared,app_store,repo_upgrade,installed_autostart,firewall_ports,containers}.rs` (**Domain 8，5 分段子标签工作区**)：**精选软件商店**（6 大类 32 款常用 GUI 软件一键 Polkit 安装/卸载）、**仓库与滚更**（**更新前自动 Snapper 快照安全全系统滚更 + 实时 Arch 仓库/AUR 搜索** + 包统计与清理）、**已装软件与自启**（桌面应用统一控制行 + XDG 自启 + pacman 浏览器）、**防火墙与端口**（主机防火墙开关 + **实时监听端口与进程归属表 + 可视化 UFW/firewalld 端口规则增删** + 隐私/密钥环）、**容器与虚拟化**（Docker/Podman/Waydroid/Libvirt Polkit 控制）。
      - `notifications_keybinds.rs` (**Domain 9**)：单应用通知正则/紧急度规则 CRUD、快捷勿扰/清空控制、**可视化自定义 Niri 快捷键管理器（校验后写回 `conf/custom-binds.kdl`）**、可搜索全局快捷键矩阵。
      - `configs_audit.rs` (**Domain 10**)：**快速内核与系统调优（THP `madvise`、`sysctl` VM/游戏预设、`pacman.conf` 并行下载与彩色开关）**、**全 OS 三分类配置编辑器（含 Polkit 提权编辑 `/etc`、统一 Diff、语法校验、备份与撤销）**、7 层健康体检、配置快照与两步恢复出厂默认。
 3. **`crates/selandia-ctl/`** — `<0.5ms` CLI 控制器与 5 阶段 `Xoshiro256**` Chaos Monkey 压测器（`main.rs`、`lib.rs`、`cli.rs`、`actions.rs`、`monkey.rs`、`mock_daemon.rs`、`wayland_input.rs`）。
@@ -181,3 +185,5 @@
 | `~/.config/MangoHud/MangoHud.conf` | `system_ops::gaming_and_affinity` | 仅游戏内 MangoHud HUD 样式恢复默认 | **否**（无 `mangohud` 时仅提示未安装，零影响其他性能设置） | Studio Domain 6 一键切换 4 档预设或删改单文件 |
 | `selandia-wallpaperd` / `selandia-capture` | 独立进程二进制 | 各自崩溃仅影响壁纸/截图，由 IPC 降级或重启 | **否**（独立进程边界，绝不拖垮 `selandia-shell`、`niri` 或应用进程树） | 直接重触发快捷键或自动回退备用后端 |
 | `snapper-cleanup-retry.conf` | 系统可选 drop-in | 仅取消 Snapper 锁冲突自动重试 | **否**（非 Btrfs/无 Snapper 系统自动跳过，Domain 7 优雅降级） | 移除 `/etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf` |
+| `66-selandia-usb-no-autosuspend.rules` & `60-selandia-power.conf` | `selandia_sys::hardware_control` | 仅恢复 USB 自动挂起或 `logind` 默认按键/合盖策略 | **否**（独立 drop-in 文件，绝不触碰发行版 `/usr/lib` 规则或其他外设） | Studio Domain 6 子标签页一键还原或删除单个文件 |
+| `/etc/default/scx` & `scx.service` | `selandia_sys::deep_kernel` | 仅回退 Linux 内核默认 `EEVDF` 调度器 | **否**（内核原生保障安全回退；无 `scx-scheds` 时界面自动降级置灰） | Studio Domain 6 切回 `EEVDF` 即可零风险还原 |

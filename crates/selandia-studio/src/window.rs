@@ -667,8 +667,10 @@ pub fn build_studio_window(
                             row.add_css_class("nyx-nav-group-row");
                             let hdr = gtk4::Label::new(Some(group.title(loc)));
                             hdr.add_css_class("nyx-nav-group-hdr");
-                            hdr.set_halign(gtk4::Align::Start);
-                            configure_ellipsize(&hdr, 22);
+                            hdr.set_halign(gtk4::Align::Fill);
+                            hdr.set_hexpand(true);
+                            hdr.set_xalign(0.0);
+                            configure_ellipsize(&hdr, 24);
                             row.set_child(Some(&hdr));
                             nl.append(&row);
                         }

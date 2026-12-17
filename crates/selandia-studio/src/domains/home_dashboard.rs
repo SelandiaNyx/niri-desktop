@@ -1182,7 +1182,7 @@ pub fn build_home_dashboard_domain(
     summary_icon.add_css_class("nyx-autofix-icon");
     let summary_lbl = gtk4::Label::new(None);
     summary_lbl.add_css_class("nyx-nav-title");
-    summary_lbl.set_halign(gtk4::Align::Start);
+    summary_lbl.set_halign(gtk4::Align::Fill);
     summary_lbl.set_hexpand(true);
     summary_lbl.set_wrap(true);
     summary_lbl.set_xalign(0.0);

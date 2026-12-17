@@ -347,6 +347,16 @@ pub fn run_self_test() -> Result<(), String> {
             return Err(format!("Home dashboard card anchor '{card_id}' is not registered"));
         }
     }
+    for item in build_jump_catalog(&initial.keybinds) {
+        if let crate::search_jump::JumpAction::NavigateCard { card_id, .. } = item.action
+            && !shell.coord.has_card(card_id)
+        {
+            return Err(format!(
+                "Ctrl+K jump catalog references unregistered card anchor '{card_id}' in {:?}",
+                item.tab
+            ));
+        }
+    }
 
     // 3. Audit EVERY widget across all 11 pages in `UiLocale::ZhCn` (100% pure Chinese)
     shell.set_locale(UiLocale::ZhCn);
