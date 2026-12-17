@@ -15,6 +15,7 @@
 //! - `telemetry`: `/proc/self` RSS/FD monitoring and `zbus` 6.6 D-Bus names.
 
 pub mod ai;
+pub mod app_store_and_netsec;
 pub mod apps_and_store;
 pub mod audio;
 pub mod audio_guard;
@@ -41,6 +42,24 @@ pub use ai::{
     AiSessionManager, AiStreamEvent, AiWorkspaceConfig, LegacyAiConversation, ParsedStreamChunk,
     built_in_ai_profiles, load_and_migrate_ai_workspace, parse_sse_or_ndjson_line,
     redact_ai_secrets, stream_chat_completion, validate_and_classify_endpoint,
+};
+pub use app_store_and_netsec::{
+    CuratedAppCategory, CuratedAppEntry, FirewallBackendKind, FirewallPortRule,
+    FirewallRulesSnapshot, GREETD_CONFIG_PATH, GREETER_BG_TARGET_PATH, ListeningPortInfo,
+    PROTECTED_CORE_PACKAGES, PackageOpOutcome, RepoSearchResult, UserAccountInfo,
+    apply_firewall_port_rule_via_polkit, build_apply_firewall_port_rule_args,
+    build_chsh_args_with_shells, build_delete_ufw_rule_args,
+    build_greeter_wallpaper_install_args, build_polkit_install_packages_args,
+    build_polkit_snapper_pre_upgrade_args, build_polkit_system_upgrade_args,
+    build_polkit_uninstall_packages_args, curated_app_store_catalog, delete_ufw_rule_via_polkit,
+    install_official_packages_via_polkit, is_protected_core_package, parse_etc_passwd_for_uid,
+    parse_etc_shells, parse_firewalld_list_ports, parse_pacman_ss_output, parse_ss_tulpn_output,
+    parse_ufw_status_numbered, parse_ufw_user_rules, probe_curated_app_store,
+    probe_curated_app_store_in, probe_firewall_rules, probe_installed_package_names_in,
+    probe_listening_ports, probe_user_account_info, run_safe_system_upgrade_via_polkit,
+    search_arch_packages, set_user_login_shell_via_polkit, sync_wallpaper_to_greeter_via_polkit,
+    uninstall_packages_via_polkit, validate_arch_package_name, validate_arch_search_query,
+    validate_greeter_wallpaper_source, validate_posix_username,
 };
 pub use apps_and_store::{
     AppsStoreError, ColorSwatchInfo, DesktopAppEntry, GpuLaunchMode, OmniEvalResult,
