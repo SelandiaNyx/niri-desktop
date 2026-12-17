@@ -1,0 +1,641 @@
+//! Sub-tab 1 (`"store"`) — Flagship Everyday GUI App Store (`"pkg-app-store"`).
+//!
+//! - **Owns**: Category filter bar (`全部` + all 6 `CuratedAppCategory` values), live search,
+//!   2-column responsive `gtk4::FlowBox` curated app grid, one-click official Polkit installs
+//!   (`install_official_packages_via_polkit`), confirmed non-core removals
+//!   (`uninstall_packages_via_polkit`), and local pacman DB refresh (`probe_curated_app_store`).
+//! - **Does NOT own**: Live Arch repo / AUR search (`repo_upgrade.rs`), full installed browser
+//!   (`installed_autostart.rs`), or host firewall rules (`firewall_ports.rs`).
+//! - **Safety & degradation**: Never runs `pacman -Sy` partial upgrades; disables uninstall for
+//!   `is_protected_core_package` entries; disables mutations in `read_only_mode`; serializes
+//!   transactions with `shared.pkg_op_busy` to avoid `/var/lib/pacman/db.lck` races.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gtk4::prelude::*;
+use selandia_design::tr;
+use selandia_ipc::UiLocale;
+use selandia_sys::{
+    CuratedAppCategory, CuratedAppEntry, build_terminal_install_command,
+    install_official_packages_via_polkit, is_protected_core_package, probe_curated_app_store,
+    uninstall_packages_via_polkit,
+};
+
+use super::shared::{
+    AppControlShared, DomainSyncHooks, set_flow_children_unfocusable, spawn_terminal_command,
+    sync_after_package_mutation, toast_polkit_package_error,
+};
+use crate::domains::{
+    DomainCoordinator, build_section_card, confirm_destructive, configure_ellipsize,
+    make_pill_button, safe_icon, score_search_match, set_pill_active, set_pointer,
+};
+use crate::runtime::StudioRuntime;
+
+pub(super) fn filter_curated_apps<'a>(
+    entries: &'a [CuratedAppEntry],
+    category: Option<CuratedAppCategory>,
+    query: &str,
+    loc: UiLocale,
+) -> Vec<&'a CuratedAppEntry> {
+    let trimmed = query.trim();
+    let is_zh = loc.is_zh();
+    let mut scored: Vec<(u32, usize, &'a CuratedAppEntry)> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| category.is_none_or(|c| entry.category == c))
+        .filter_map(|(idx, entry)| {
+            let primary_title = entry.title(is_zh);
+            let score = score_search_match(
+                trimmed,
+                &[
+                    primary_title,
+                    &entry.package_name,
+                    &entry.title_en,
+                    &entry.title_zh,
+                ],
+                &[entry.desc(is_zh), &entry.desc_en, &entry.desc_zh],
+            )?;
+            Some((score, idx, entry))
+        })
+        .collect();
+
+    if !trimmed.is_empty() {
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    scored.into_iter().map(|(_, _, e)| e).collect()
+}
+
+pub(super) fn format_store_installed_badge(
+    installed: usize,
+    total: usize,
+    loc: UiLocale,
+) -> String {
+    match loc {
+        UiLocale::ZhCn => format!("已装 {installed} / {total} 款"),
+        UiLocale::EnUs => format!("{installed} / {total} Installed"),
+    }
+}
+
+pub(super) fn format_store_filter_summary(
+    shown: usize,
+    total: usize,
+    loc: UiLocale,
+) -> String {
+    match loc {
+        UiLocale::ZhCn => format!("当前展示 {shown} 款精选软件（目录共 {total} 款）"),
+        UiLocale::EnUs => format!("Showing {shown} curated apps ({total} in catalog)"),
+    }
+}
+
+pub(super) fn build_app_store_card(
+    runtime: &StudioRuntime,
+    coord: &DomainCoordinator,
+    shared: &AppControlShared,
+    hooks: &DomainSyncHooks,
+    loc: UiLocale,
+) -> gtk4::Box {
+    let (store_card, store_actions, store_body) = build_section_card(
+        tr(loc, "精选软件商店", "Curated App Store"),
+        Some(tr(
+            loc,
+            "严选日常高频开源软件，按分类浏览、即时搜索并一键通过 Polkit 安全安装或卸载。",
+            "Hand-picked everyday software with instant category filtering, live search, and one-click Polkit install or removal.",
+        )),
+    );
+
+    let installed_badge = gtk4::Label::new(None);
+    installed_badge.add_css_class("nyx-badge");
+    installed_badge.add_css_class("nyx-badge-accent");
+    installed_badge.add_css_class("nyx-tabular");
+
+    let refresh_btn = make_pill_button(tr(loc, "刷新", "Refresh"), false);
+    refresh_btn.set_tooltip_text(Some(tr(
+        loc,
+        "重新扫描本地 pacman 软件包安装状态",
+        "Rescan local pacman package installation status",
+    )));
+
+    store_actions.append(&installed_badge);
+    store_actions.append(&refresh_btn);
+
+    // Top filter bar: category pills + instant search entry
+    let active_cat: Rc<RefCell<Option<CuratedAppCategory>>> = Rc::new(RefCell::new(None));
+    let cat_flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .min_children_per_line(1)
+        .max_children_per_line(8)
+        .column_spacing(6)
+        .row_spacing(6)
+        .homogeneous(false)
+        .hexpand(true)
+        .build();
+
+    type CategoryFilterButtons = Rc<RefCell<Vec<(Option<CuratedAppCategory>, gtk4::Button)>>>;
+    let cat_btns: CategoryFilterButtons = Rc::new(RefCell::new(Vec::new()));
+    let all_btn = make_pill_button(tr(loc, "全部", "All"), true);
+    cat_flow.insert(&all_btn, -1);
+    cat_btns.borrow_mut().push((None, all_btn));
+
+    for cat in CuratedAppCategory::ALL {
+        let btn = make_pill_button(cat.label(loc.is_zh()), false);
+        cat_flow.insert(&btn, -1);
+        cat_btns.borrow_mut().push((Some(cat), btn));
+    }
+    set_flow_children_unfocusable(&cat_flow);
+    store_body.append(&cat_flow);
+
+    let search_entry = gtk4::SearchEntry::builder()
+        .placeholder_text(tr(
+            loc,
+            "搜索精选软件名称、软件包名或功能说明…",
+            "Search curated apps by title, package name, or description...",
+        ))
+        .hexpand(true)
+        .build();
+    store_body.append(&search_entry);
+
+    let summary_lbl = gtk4::Label::new(None);
+    summary_lbl.add_css_class("nyx-caption");
+    summary_lbl.add_css_class("nyx-tabular");
+    summary_lbl.set_halign(gtk4::Align::Start);
+    store_body.append(&summary_lbl);
+
+    let tiles_flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .min_children_per_line(2)
+        .max_children_per_line(2)
+        .column_spacing(10)
+        .row_spacing(10)
+        .homogeneous(true)
+        .hexpand(true)
+        .valign(gtk4::Align::Start)
+        .build();
+    store_body.append(&tiles_flow);
+
+    let render_store: Rc<dyn Fn()> = {
+        let rt_c = runtime.clone();
+        let coord_c = coord.clone();
+        let shared_c = shared.clone();
+        let hooks_c = hooks.clone();
+        let cat_c = Rc::clone(&active_cat);
+        let search_w = search_entry.clone();
+        let badge_w = installed_badge;
+        let sum_w = summary_lbl;
+        let flow_w = tiles_flow;
+
+        Rc::new(move || {
+            while let Some(child) = flow_w.first_child() {
+                flow_w.remove(&child);
+            }
+
+            let entries = shared_c.curated_entries.borrow();
+            let total_all = entries.len();
+            let installed_all = entries.iter().filter(|e| e.installed).count();
+            badge_w.set_text(&format_store_installed_badge(installed_all, total_all, loc));
+
+            let selected_cat = *cat_c.borrow();
+            let q = search_w.text();
+            let filtered = filter_curated_apps(&entries, selected_cat, &q, loc);
+            sum_w.set_text(&format_store_filter_summary(
+                filtered.len(),
+                total_all,
+                loc,
+            ));
+
+            if filtered.is_empty() {
+                let empty_tile = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+                empty_tile.add_css_class("nyx-subcard");
+                let empty_lbl = gtk4::Label::new(Some(tr(
+                    loc,
+                    "未找到匹配的精选软件，请尝试切换分类或清空关键词。",
+                    "No curated apps match your filter; try another category or search term.",
+                )));
+                empty_lbl.add_css_class("nyx-caption");
+                empty_lbl.set_halign(gtk4::Align::Start);
+                empty_lbl.set_wrap(true);
+                empty_lbl.set_xalign(0.0);
+                empty_tile.append(&empty_lbl);
+                flow_w.insert(&empty_tile, -1);
+                set_flow_children_unfocusable(&flow_w);
+                return;
+            }
+
+            for entry in filtered {
+                let tile = build_curated_app_tile(
+                    entry,
+                    &rt_c,
+                    &coord_c,
+                    &shared_c,
+                    &hooks_c,
+                    loc,
+                );
+                flow_w.insert(&tile, -1);
+            }
+            set_flow_children_unfocusable(&flow_w);
+        })
+    };
+
+    *hooks.refresh_store_ui.borrow_mut() = Some(Rc::clone(&render_store));
+    render_store();
+
+    for (cat_opt, btn) in cat_btns.borrow().iter() {
+        let target_cat = *cat_opt;
+        let cat_ref = Rc::clone(&active_cat);
+        let btns_ref = Rc::clone(&cat_btns);
+        let render_fn = Rc::clone(&render_store);
+        btn.connect_clicked(move |_| {
+            *cat_ref.borrow_mut() = target_cat;
+            for (c, b) in btns_ref.borrow().iter() {
+                set_pill_active(b, *c == target_cat);
+            }
+            render_fn();
+        });
+    }
+
+    {
+        let render_fn = Rc::clone(&render_store);
+        search_entry.connect_search_changed(move |_| {
+            render_fn();
+        });
+    }
+
+    {
+        let rt_c = runtime.clone();
+        let coord_c = coord.clone();
+        let shared_c = shared.clone();
+        let render_fn = Rc::clone(&render_store);
+        refresh_btn.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
+            let btn_done = btn.clone();
+            let shared_done = shared_c.clone();
+            let render_done = Rc::clone(&render_fn);
+            let coord_done = coord_c.clone();
+            coord_c.spawn_scoped(
+                &rt_c,
+                async move {
+                    tokio::task::spawn_blocking(probe_curated_app_store)
+                        .await
+                        .unwrap_or_default()
+                },
+                move |entries| {
+                    btn_done.set_sensitive(true);
+                    *shared_done.curated_entries.borrow_mut() = entries;
+                    render_done();
+                    coord_done.toast(tr(
+                        loc,
+                        "已刷新精选软件安装状态。",
+                        "Refreshed curated app store status.",
+                    ));
+                },
+            );
+        });
+    }
+
+    store_card
+}
+
+fn build_curated_app_tile(
+    entry: &CuratedAppEntry,
+    runtime: &StudioRuntime,
+    coord: &DomainCoordinator,
+    shared: &AppControlShared,
+    hooks: &DomainSyncHooks,
+    loc: UiLocale,
+) -> gtk4::Box {
+    let tile = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    tile.add_css_class("nyx-subcard");
+    tile.set_hexpand(true);
+
+    let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    let icon = safe_icon(
+        Some(&entry.icon_name),
+        "application-x-executable-symbolic",
+    );
+    icon.set_pixel_size(32);
+    icon.set_valign(gtk4::Align::Center);
+    top.append(&icon);
+
+    let title_col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+    title_col.set_hexpand(true);
+
+    let title_lbl = gtk4::Label::new(Some(entry.title(loc.is_zh())));
+    title_lbl.add_css_class("nyx-nav-title");
+    title_lbl.set_halign(gtk4::Align::Start);
+    configure_ellipsize(&title_lbl, 28);
+    title_col.append(&title_lbl);
+
+    let badges_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let pkg_badge = gtk4::Label::new(Some(&entry.package_name));
+    pkg_badge.add_css_class("nyx-badge");
+    pkg_badge.add_css_class("nyx-user-content");
+    configure_ellipsize(&pkg_badge, 24);
+    badges_row.append(&pkg_badge);
+
+    let status_badge = gtk4::Label::new(Some(if entry.installed {
+        tr(loc, "已安装", "Installed")
+    } else if entry.is_aur {
+        "AUR"
+    } else {
+        tr(loc, "未安装", "Available")
+    }));
+    status_badge.add_css_class("nyx-badge");
+    if entry.installed {
+        status_badge.add_css_class("nyx-badge-ok");
+    } else if entry.is_aur {
+        status_badge.add_css_class("nyx-badge-accent");
+    }
+    badges_row.append(&status_badge);
+
+    title_col.append(&badges_row);
+    top.append(&title_col);
+    tile.append(&top);
+
+    let desc_lbl = gtk4::Label::new(Some(entry.desc(loc.is_zh())));
+    desc_lbl.add_css_class("nyx-caption");
+    desc_lbl.set_halign(gtk4::Align::Start);
+    desc_lbl.set_wrap(true);
+    desc_lbl.set_xalign(0.0);
+    desc_lbl.set_vexpand(true);
+    tile.append(&desc_lbl);
+
+    let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    footer.set_halign(gtk4::Align::End);
+
+    if entry.installed {
+        let protected = is_protected_core_package(&entry.package_name);
+        let uninstall_btn = gtk4::Button::with_label(tr(loc, "卸载", "Uninstall"));
+        uninstall_btn.add_css_class("nyx-action-danger");
+        set_pointer(&uninstall_btn);
+
+        if runtime.read_only_mode {
+            uninstall_btn.set_sensitive(false);
+            uninstall_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+        } else if protected {
+            uninstall_btn.set_sensitive(false);
+            uninstall_btn.set_tooltip_text(Some(tr(
+                loc,
+                "核心系统软件包已受保护，不可在此卸载。",
+                "Protected core system package cannot be uninstalled here.",
+            )));
+        } else {
+            uninstall_btn.set_tooltip_text(Some(tr(
+                loc,
+                "通过 Polkit 授权安全卸载此软件包",
+                "Safely uninstall this package via Polkit",
+            )));
+            let pkg_owned = entry.package_name.clone();
+            let title_owned = entry.title(loc.is_zh()).to_string();
+            let rt_c = runtime.clone();
+            let coord_c = coord.clone();
+            let shared_c = shared.clone();
+            let hooks_c = hooks.clone();
+
+            uninstall_btn.connect_clicked(move |btn| {
+                if rt_c.read_only_mode {
+                    return;
+                }
+                if shared_c.pkg_op_busy.get() {
+                    coord_c.toast(tr(
+                        loc,
+                        "当前已有软件包维护任务正在执行，请稍候完成。",
+                        "Another package operation is already running; please wait.",
+                    ));
+                    return;
+                }
+
+                let heading = match loc {
+                    UiLocale::ZhCn => format!("卸载 {title_owned}？"),
+                    UiLocale::EnUs => format!("Uninstall {title_owned}?"),
+                };
+                let body = match loc {
+                    UiLocale::ZhCn => format!(
+                        "将通过 Polkit 弹窗请求管理员权限安全移除软件包 {pkg_owned}（不会级联删除其他无关软件）。"
+                    ),
+                    UiLocale::EnUs => format!(
+                        "Requests Polkit authorization to cleanly remove package {pkg_owned} without cascade removals."
+                    ),
+                };
+
+                let btn_run = btn.clone();
+                let pkg_run = pkg_owned.clone();
+                let title_run = title_owned.clone();
+                let rt_run = rt_c.clone();
+                let coord_run = coord_c.clone();
+                let shared_run = shared_c.clone();
+                let hooks_run = hooks_c.clone();
+
+                confirm_destructive(
+                    Some(btn),
+                    &heading,
+                    &body,
+                    tr(loc, "授权卸载", "Uninstall"),
+                    move || {
+                        if shared_run.pkg_op_busy.replace(true) {
+                            coord_run.toast(tr(
+                                loc,
+                                "当前已有软件包维护任务正在执行，请稍候完成。",
+                                "Another package operation is already running; please wait.",
+                            ));
+                            return;
+                        }
+                        btn_run.set_sensitive(false);
+                        btn_run.set_label(tr(loc, "卸载中…", "Removing…"));
+
+                        let btn_done = btn_run.clone();
+                        let pkg_arg = vec![pkg_run.clone()];
+                        let rt_done = rt_run.clone();
+                        let coord_done = coord_run.clone();
+                        let shared_done = shared_run.clone();
+                        let hooks_done = hooks_run.clone();
+
+                        coord_run.spawn_scoped(
+                            &rt_run,
+                            async move { uninstall_packages_via_polkit(&pkg_arg).await },
+                            move |res| {
+                                shared_done.pkg_op_busy.set(false);
+                                btn_done.set_sensitive(true);
+                                btn_done.set_label(tr(loc, "卸载", "Uninstall"));
+                                match res {
+                                    Ok(outcome) if outcome.success => {
+                                        let msg = match loc {
+                                            UiLocale::ZhCn => {
+                                                format!("已卸载：{title_run} ({pkg_run})")
+                                            }
+                                            UiLocale::EnUs => {
+                                                format!("Uninstalled {title_run} ({pkg_run})")
+                                            }
+                                        };
+                                        coord_done.toast(&msg);
+                                        sync_after_package_mutation(
+                                            &rt_done,
+                                            &coord_done,
+                                            &shared_done,
+                                            &hooks_done,
+                                            loc,
+                                        );
+                                    }
+                                    Ok(outcome) => {
+                                        let msg = match loc {
+                                            UiLocale::ZhCn => format!(
+                                                "卸载 {pkg_run} 未成功：{}",
+                                                outcome.summary
+                                            ),
+                                            UiLocale::EnUs => format!(
+                                                "Uninstall failed for {pkg_run}: {}",
+                                                outcome.summary
+                                            ),
+                                        };
+                                        coord_done.toast(&msg);
+                                    }
+                                    Err(err) => toast_polkit_package_error(
+                                        &coord_done,
+                                        &err,
+                                        "卸载软件包",
+                                        "uninstall package",
+                                        loc,
+                                    ),
+                                }
+                            },
+                        );
+                    },
+                );
+            });
+        }
+        footer.append(&uninstall_btn);
+    } else if entry.is_aur {
+        let has_helper = shared.aur_helper.borrow().is_some();
+        let install_btn = gtk4::Button::with_label(tr(loc, "终端安装", "Install in Terminal"));
+        install_btn.add_css_class("nyx-pill-btn");
+        set_pointer(&install_btn);
+
+        if runtime.read_only_mode {
+            install_btn.set_sensitive(false);
+            install_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+        } else if !has_helper {
+            install_btn.set_sensitive(false);
+            install_btn.set_tooltip_text(Some(tr(
+                loc,
+                "未检测到 paru 或 yay，请先安装 AUR 助手。",
+                "No paru or yay helper detected.",
+            )));
+        } else {
+            let pkg_owned = entry.package_name.clone();
+            let coord_c = coord.clone();
+            install_btn.connect_clicked(move |_| {
+                spawn_terminal_command(
+                    build_terminal_install_command(&[pkg_owned.as_str()], true),
+                    tr(
+                        loc,
+                        "已启动终端 AUR 安装会话，请在终端中确认。",
+                        "Launched interactive AUR terminal installation.",
+                    ),
+                    tr(loc, "启动终端安装失败", "Failed launching terminal installer"),
+                    tr(
+                        loc,
+                        "未检测到可用终端模拟器或软件包名非法。",
+                        "No supported terminal emulator found or invalid package name.",
+                    ),
+                    None,
+                    &coord_c,
+                    loc,
+                );
+            });
+        }
+        footer.append(&install_btn);
+    } else {
+        let install_btn = gtk4::Button::with_label(tr(loc, "一键安装", "Install"));
+        install_btn.add_css_class("nyx-action-primary");
+        set_pointer(&install_btn);
+
+        if runtime.read_only_mode {
+            install_btn.set_sensitive(false);
+            install_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+        } else {
+            install_btn.set_tooltip_text(Some(tr(
+                loc,
+                "通过 Polkit 授权同步安装此官方仓库软件",
+                "Install this official package safely via Polkit",
+            )));
+            let pkg_owned = entry.package_name.clone();
+            let title_owned = entry.title(loc.is_zh()).to_string();
+            let rt_c = runtime.clone();
+            let coord_c = coord.clone();
+            let shared_c = shared.clone();
+            let hooks_c = hooks.clone();
+
+            install_btn.connect_clicked(move |btn| {
+                if rt_c.read_only_mode {
+                    return;
+                }
+                if shared_c.pkg_op_busy.replace(true) {
+                    coord_c.toast(tr(
+                        loc,
+                        "当前已有软件包维护任务正在执行，请稍候完成。",
+                        "Another package operation is already running; please wait.",
+                    ));
+                    return;
+                }
+                btn.set_sensitive(false);
+                btn.set_label(tr(loc, "安装中…", "Installing…"));
+
+                let btn_done = btn.clone();
+                let pkg_run = pkg_owned.clone();
+                let title_run = title_owned.clone();
+                let pkg_arg = vec![pkg_owned.clone()];
+                let rt_done = rt_c.clone();
+                let coord_done = coord_c.clone();
+                let shared_done = shared_c.clone();
+                let hooks_done = hooks_c.clone();
+
+                coord_c.spawn_scoped(
+                    &rt_c,
+                    async move { install_official_packages_via_polkit(&pkg_arg).await },
+                    move |res| {
+                        shared_done.pkg_op_busy.set(false);
+                        btn_done.set_sensitive(true);
+                        btn_done.set_label(tr(loc, "一键安装", "Install"));
+                        match res {
+                            Ok(outcome) if outcome.success => {
+                                let msg = match loc {
+                                    UiLocale::ZhCn => format!("已安装：{title_run} ({pkg_run})"),
+                                    UiLocale::EnUs => format!("Installed {title_run} ({pkg_run})"),
+                                };
+                                coord_done.toast(&msg);
+                                sync_after_package_mutation(
+                                    &rt_done,
+                                    &coord_done,
+                                    &shared_done,
+                                    &hooks_done,
+                                    loc,
+                                );
+                            }
+                            Ok(outcome) => {
+                                let msg = match loc {
+                                    UiLocale::ZhCn => {
+                                        format!("安装 {pkg_run} 未成功：{}", outcome.summary)
+                                    }
+                                    UiLocale::EnUs => {
+                                        format!("Install failed for {pkg_run}: {}", outcome.summary)
+                                    }
+                                };
+                                coord_done.toast(&msg);
+                            }
+                            Err(err) => toast_polkit_package_error(
+                                &coord_done,
+                                &err,
+                                "安装软件包",
+                                "install package",
+                                loc,
+                            ),
+                        }
+                    },
+                );
+            });
+        }
+        footer.append(&install_btn);
+    }
+
+    tile.append(&footer);
+    tile
+}
