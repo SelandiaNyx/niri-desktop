@@ -662,7 +662,7 @@ load_packages_manifest() {
 
     # Defensive fallback defaults if suite comments were ever trimmed externally.
     (( ${#SUITE_CORE_EXTRAS[@]} > 0 )) || SUITE_CORE_EXTRAS=(
-        greetd zram-generator ufw power-profiles-daemon pacman-contrib
+        greetd zram-generator ufw power-profiles-daemon upower pacman-contrib
         lm_sensors tesseract-data-chi_sim bluez-utils fish base-devel git
     )
     (( ${#SUITE_GUI_PACKAGES[@]} > 0 )) || SUITE_GUI_PACKAGES=(
@@ -1281,6 +1281,18 @@ run_live_bootstrap() {
     fi
 
     if "${HAS_BLUETOOTH}"; then
+        if [[ -f /etc/bluetooth/main.conf ]] && ! grep -Eq '^[[:space:]]*Experimental[[:space:]]*=[[:space:]]*true' /etc/bluetooth/main.conf; then
+            local bt_tmp
+            bt_tmp="$(make_temp_file "selandia-bt-main")"
+            if grep -Eq '^[[:space:]]*#[[:space:]]*Experimental[[:space:]]*=' /etc/bluetooth/main.conf; then
+                sed -E '0,/^[[:space:]]*#[[:space:]]*Experimental[[:space:]]*=.*/s//Experimental = true/' /etc/bluetooth/main.conf > "${bt_tmp}"
+            elif grep -Eq '^\[General\]' /etc/bluetooth/main.conf; then
+                awk '/^\[General\]/{print; print "Experimental = true"; next} {print}' /etc/bluetooth/main.conf > "${bt_tmp}"
+            else
+                { cat /etc/bluetooth/main.conf; printf '\n[General]\nExperimental = true\n'; } > "${bt_tmp}"
+            fi
+            install_system_template "${bt_tmp}" /etc/bluetooth/main.conf 0644 false || true
+        fi
         enable_unit_safely bluetooth.service true "${is_booted}"
     fi
 
