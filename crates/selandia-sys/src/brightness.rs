@@ -40,6 +40,12 @@ struct DdcaNonTableVcpValue {
 // Direct FFI against installed `libddcutil.so.5` (`-lddcutil` via build.rs).
 unsafe extern "C" {
     fn ddca_ddcutil_version_string() -> *const std::ffi::c_char;
+    fn ddca_init2(
+        libopts: *const std::ffi::c_char,
+        syslog_level_arg: c_int,
+        opts: c_int,
+        infomsg_loc: *mut *mut *mut std::ffi::c_char,
+    ) -> DdcaStatus;
     fn ddca_create_busno_display_identifier(
         busno: c_int,
         did_loc: *mut DdcaDisplayIdentifier,
@@ -243,7 +249,28 @@ pub fn write_hardware_brightness_blocking(
     }
 }
 
+/// Initialize `libddcutil` once with `DDCA_SYSLOG_ERROR` (`3`) and
+/// `DDCA_INIT_OPTIONS_DISABLE_CONFIG_FILE` (`1`) before any display lookup so `libddcutil 3.x`
+/// never spams `ddca_get_display_ref called before ddca_init2()` warnings into `journald`.
+fn ensure_ddcutil_initialized() {
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| {
+        const DDCA_SYSLOG_ERROR: c_int = 3;
+        const DDCA_INIT_OPTIONS_DISABLE_CONFIG_FILE: c_int = 1;
+        // SAFETY: `ddca_init2` accepts NULL `libopts` and NULL `infomsg_loc` per `ddcutil_c_api.h`.
+        unsafe {
+            let _ = ddca_init2(
+                ptr::null(),
+                DDCA_SYSLOG_ERROR,
+                DDCA_INIT_OPTIONS_DISABLE_CONFIG_FILE,
+                ptr::null_mut(),
+            );
+        }
+    });
+}
+
 fn resolve_ddc_dref(i2c_bus: Option<i32>) -> Result<DdcaDisplayRef, BrightnessError> {
+    ensure_ddcutil_initialized();
     if let Some(busno) = i2c_bus {
         let mut did: DdcaDisplayIdentifier = ptr::null_mut();
         // SAFETY: `did` is a valid stack out-pointer for `ddca_create_busno_display_identifier`.

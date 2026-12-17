@@ -2551,8 +2551,8 @@ fn build_user_account_card(
 
     let greeter_sub = gtk4::Label::new(Some(tr(
         loc,
-        "将当前桌面静态壁纸（或工坊静态预览图）或自选 PNG / JPG / WEBP 图片复制到 /usr/share/backgrounds/selandia-greeter-bg.jpg，供登录器开机读取。",
-        "Copy your active desktop wallpaper (or static preview) or a chosen PNG / JPG / WEBP image to /usr/share/backgrounds/selandia-greeter-bg.jpg for greetd.",
+        "将当前桌面静态壁纸（或工坊静态预览图）或自选 PNG / JPG / WEBP 图片复制到 /usr/share/backgrounds/selandia-greeter.jpg，供登录器开机读取。",
+        "Copy your active desktop wallpaper (or static preview) or a chosen PNG / JPG / WEBP image to /usr/share/backgrounds/selandia-greeter.jpg for greetd.",
     )));
     greeter_sub.add_css_class("nyx-caption");
     greeter_sub.set_halign(gtk4::Align::Start);
@@ -2729,7 +2729,7 @@ fn build_user_account_card(
                     BadgeKind::Ok,
                     tr(loc, "已同步登录壁纸", "Greeter Wallpaper Synced"),
                 );
-                bg_badge.set_tooltip_text(Some("/usr/share/backgrounds/selandia-greeter-bg.jpg"));
+                bg_badge.set_tooltip_text(Some("/usr/share/backgrounds/selandia-greeter.jpg"));
             } else {
                 set_badge_state(
                     &bg_badge,
@@ -2738,8 +2738,8 @@ fn build_user_account_card(
                 );
                 bg_badge.set_tooltip_text(Some(tr(
                     loc,
-                    "尚未创建 /usr/share/backgrounds/selandia-greeter-bg.jpg",
-                    "/usr/share/backgrounds/selandia-greeter-bg.jpg has not been created yet",
+                    "尚未创建 /usr/share/backgrounds/selandia-greeter.jpg",
+                    "/usr/share/backgrounds/selandia-greeter.jpg has not been created yet",
                 )));
             }
         })
@@ -3107,8 +3107,8 @@ mod tests {
                 ),
                 tr(
                     loc,
-                    "将当前桌面静态壁纸（或工坊静态预览图）或自选 PNG / JPG / WEBP 图片复制到 /usr/share/backgrounds/selandia-greeter-bg.jpg，供登录器开机读取。",
-                    "Copy your active desktop wallpaper (or static preview) or a chosen PNG / JPG / WEBP image to /usr/share/backgrounds/selandia-greeter-bg.jpg for greetd.",
+                    "将当前桌面静态壁纸（或工坊静态预览图）或自选 PNG / JPG / WEBP 图片复制到 /usr/share/backgrounds/selandia-greeter.jpg，供登录器开机读取。",
+                    "Copy your active desktop wallpaper (or static preview) or a chosen PNG / JPG / WEBP image to /usr/share/backgrounds/selandia-greeter.jpg for greetd.",
                 ),
                 tr(
                     loc,

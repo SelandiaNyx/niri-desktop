@@ -83,11 +83,14 @@ pub fn scx_pill_label(choice: ScxSchedulerChoice, loc: UiLocale) -> &'static str
 }
 
 /// Pure single-language display label for common Linux `cpufreq` governors.
+/// When `has_epp` is true (modern Intel/AMD HWP/EPP active scaling), `powersave` is actually full
+/// dynamic frequency scaling governed by EPP, so we label it `"动态调频"` / `"Dynamic (Powersave)"`.
 /// Unknown driver-specific governor strings return `None` so the caller renders the raw token
 /// tagged with `.nyx-user-content`.
-pub fn localized_governor_label(raw: &str, loc: UiLocale) -> Option<&'static str> {
+pub fn localized_governor_label_for(raw: &str, has_epp: bool, loc: UiLocale) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "performance" => Some(tr(loc, "性能优先", "Performance")),
+        "powersave" if has_epp => Some(tr(loc, "动态调频", "Dynamic (Powersave)")),
         "powersave" => Some(tr(loc, "节能模式", "Powersave")),
         "schedutil" => Some(tr(loc, "调度跟随", "Schedutil")),
         "ondemand" => Some(tr(loc, "按需变频", "Ondemand")),
@@ -95,6 +98,26 @@ pub fn localized_governor_label(raw: &str, loc: UiLocale) -> Option<&'static str
         "userspace" => Some(tr(loc, "手动定频", "Userspace")),
         _ => None,
     }
+}
+
+/// Backward-compatible governor label helper.
+pub fn localized_governor_label(raw: &str, loc: UiLocale) -> Option<&'static str> {
+    localized_governor_label_for(raw, false, loc)
+}
+
+/// Resolve the effective highlighted EPP token for UI display.
+/// On `intel_pstate` active mode in `performance` governor, hardware locks EPP to peak performance
+/// (`0x00`), which sysfs often reads back as `"default"` on Arrow Lake / Core Ultra CPUs where
+/// `epp_default == 0`. Highlighting `"performance"` avoids misleading users into thinking clicking
+/// peak performance had no effect.
+pub fn effective_epp_for_ui(cpu: &CpuSiliconStatus) -> Option<&str> {
+    if cpu.epp_locked_by_performance_governor
+        && matches!(cpu.epp.as_deref(), Some("default") | Some("performance") | None)
+        && cpu.available_epps.iter().any(|e| e == "performance")
+    {
+        return Some("performance");
+    }
+    cpu.epp.as_deref()
 }
 
 /// Pure single-language display label for common x86/ACPI Energy Performance Preferences (EPP).
@@ -391,6 +414,19 @@ pub fn build_scx_silicon_card(
     epp_row.set_visible(false);
     cpu_box.append(&epp_row);
 
+    let epp_hint_lbl = gtk4::Label::new(Some(tr(
+        loc,
+        "当前性能优先调速器已自动锁定硬件最高性能；点选均衡或节能 EPP 档位将自动切回动态调频并生效。",
+        "Performance governor locks hardware to peak EPP; picking a balanced or power-saving EPP switches to dynamic scaling automatically.",
+    )));
+    epp_hint_lbl.add_css_class("nyx-caption");
+    epp_hint_lbl.set_halign(gtk4::Align::Fill);
+    epp_hint_lbl.set_hexpand(true);
+    epp_hint_lbl.set_xalign(0.0);
+    epp_hint_lbl.set_wrap(true);
+    epp_hint_lbl.set_visible(false);
+    cpu_box.append(&epp_hint_lbl);
+
     // Turbo Boost row
     let turbo_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let turbo_key = gtk4::Label::new(Some(tr(loc, "睿频加速：", "Turbo Boost:")));
@@ -440,6 +476,7 @@ pub fn build_scx_silicon_card(
     // ------------------------------------------------------------------------
     let busy_scx = Rc::new(Cell::new(false));
     let busy_cpu = Rc::new(Cell::new(false));
+    let current_scx_choice = Rc::new(Cell::new(ScxSchedulerChoice::DefaultEevdf));
     let turbo_syncing = Rc::new(Cell::new(false));
     let refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
     let init_cpu_model = initial.cpu_topology.model_name.trim().to_string();
@@ -454,6 +491,7 @@ pub fn build_scx_silicon_card(
         let scx_desc = scx_desc_lbl;
         let scx_hint = scx_hint_lbl;
         let busy_s = Rc::clone(&busy_scx);
+        let cur_scx = Rc::clone(&current_scx_choice);
 
         let freq_b = cpu_freq_badge;
         let drv_b = cpu_driver_badge;
@@ -462,6 +500,7 @@ pub fn build_scx_silicon_card(
         let g_flow = gov_flow;
         let e_row = epp_row;
         let e_flow = epp_flow;
+        let e_hint = epp_hint_lbl;
         let t_lbl = turbo_state_lbl;
         let t_sw = turbo_switch.clone();
         let t_sync = Rc::clone(&turbo_syncing);
@@ -472,6 +511,7 @@ pub fn build_scx_silicon_card(
         Rc::new(move |snap: &SiliconSnapshot| {
             // 1. Update `sched_ext` section
             let scx = &snap.scx;
+            cur_scx.set(scx.active_choice);
             if !scx.kernel_supported {
                 set_badge_state(
                     &scx_b,
@@ -606,13 +646,14 @@ pub fn build_scx_silicon_card(
             while let Some(child) = g_flow.first_child() {
                 g_flow.remove(&child);
             }
+            let has_epp = !cpu.available_epps.is_empty();
             if cpu.available_governors.is_empty() {
                 g_row.set_visible(false);
             } else {
                 g_row.set_visible(true);
                 for gov in &cpu.available_governors {
                     let is_active = gov == &cpu.governor;
-                    let btn = match localized_governor_label(gov, loc) {
+                    let btn = match localized_governor_label_for(gov, has_epp, loc) {
                         Some(lbl) => make_pill_button(lbl, is_active),
                         None => {
                             let b = make_pill_button(gov, is_active);
@@ -631,11 +672,25 @@ pub fn build_scx_silicon_card(
                         let coord_run = coord_c.clone();
                         let busy_flag = Rc::clone(&busy_cp);
                         let slot_c = Rc::clone(&ref_slot);
+                        let g_flow_lock = g_flow.clone();
                         btn.connect_clicked(move |_| {
                             if rt_run.read_only_mode || busy_flag.get() {
                                 return;
                             }
+                            if is_active {
+                                coord_run.toast(tr(
+                                    loc,
+                                    "当前已处于该调频策略。",
+                                    "Already using this governor.",
+                                ));
+                                return;
+                            }
                             busy_flag.set(true);
+                            let mut child = g_flow_lock.first_child();
+                            while let Some(c) = child {
+                                c.set_sensitive(false);
+                                child = c.next_sibling();
+                            }
                             let gov_bg = gov_owned.clone();
                             let gov_msg = gov_owned.clone();
                             let coord_fin = coord_run.clone();
@@ -654,8 +709,10 @@ pub fn build_scx_silicon_card(
                                     busy_fin.set(false);
                                     match res {
                                         Ok(()) => {
-                                            let disp = localized_governor_label(&gov_msg, loc)
-                                                .unwrap_or(&gov_msg);
+                                            let disp = localized_governor_label_for(
+                                                &gov_msg, has_epp, loc,
+                                            )
+                                            .unwrap_or(&gov_msg);
                                             let msg = match loc {
                                                 UiLocale::ZhCn => {
                                                     format!("已应用 CPU 调频策略：{disp}")
@@ -693,12 +750,16 @@ pub fn build_scx_silicon_card(
             while let Some(child) = e_flow.first_child() {
                 e_flow.remove(&child);
             }
+            let effective_epp = effective_epp_for_ui(cpu).map(ToString::to_string);
+            let epp_locked_perf = cpu.epp_locked_by_performance_governor;
+            e_hint.set_visible(epp_locked_perf && has_epp);
             if cpu.available_epps.is_empty() {
                 e_row.set_visible(false);
             } else {
                 e_row.set_visible(true);
                 for epp in &cpu.available_epps {
-                    let is_active = cpu.epp.as_deref() == Some(epp.as_str());
+                    let is_active = effective_epp.as_deref() == Some(epp.as_str());
+                    let will_switch_gov = epp_locked_perf && epp != "performance";
                     let btn = match localized_epp_label(epp, loc) {
                         Some(lbl) => make_pill_button(lbl, is_active),
                         None => {
@@ -718,11 +779,25 @@ pub fn build_scx_silicon_card(
                         let coord_run = coord_c.clone();
                         let busy_flag = Rc::clone(&busy_cp);
                         let slot_c = Rc::clone(&ref_slot);
+                        let e_flow_lock = e_flow.clone();
                         btn.connect_clicked(move |_| {
                             if rt_run.read_only_mode || busy_flag.get() {
                                 return;
                             }
+                            if is_active {
+                                coord_run.toast(tr(
+                                    loc,
+                                    "当前已处于该 EPP 档位。",
+                                    "Already using this EPP policy.",
+                                ));
+                                return;
+                            }
                             busy_flag.set(true);
+                            let mut child = e_flow_lock.first_child();
+                            while let Some(c) = child {
+                                c.set_sensitive(false);
+                                child = c.next_sibling();
+                            }
                             let epp_bg = epp_owned.clone();
                             let epp_msg = epp_owned.clone();
                             let coord_fin = coord_run.clone();
@@ -743,11 +818,17 @@ pub fn build_scx_silicon_card(
                                         Ok(()) => {
                                             let disp = localized_epp_label(&epp_msg, loc)
                                                 .unwrap_or(&epp_msg);
-                                            let msg = match loc {
-                                                UiLocale::ZhCn => {
+                                            let msg = match (loc, will_switch_gov) {
+                                                (UiLocale::ZhCn, true) => {
+                                                    format!("已切换 EPP 能效偏好：{disp}（已自动切换为动态调频）")
+                                                }
+                                                (UiLocale::ZhCn, false) => {
                                                     format!("已切换 EPP 能效偏好：{disp}")
                                                 }
-                                                UiLocale::EnUs => {
+                                                (UiLocale::EnUs, true) => {
+                                                    format!("Applied CPU EPP: {disp} (switched to dynamic scaling)")
+                                                }
+                                                (UiLocale::EnUs, false) => {
                                                     format!("Applied CPU EPP: {disp}")
                                                 }
                                             };
@@ -858,6 +939,8 @@ pub fn build_scx_silicon_card(
         let rt_run = runtime.clone();
         let coord_run = coord.clone();
         let busy_s = Rc::clone(&busy_scx);
+        let cur_scx = Rc::clone(&current_scx_choice);
+        let btns_lock = Rc::clone(&scx_buttons);
         let badge_w = scx_badge.clone();
         let slot_c = Rc::clone(&refresh_slot);
 
@@ -865,8 +948,23 @@ pub fn build_scx_silicon_card(
             if rt_run.read_only_mode || busy_s.get() {
                 return;
             }
+            if cur_scx.get() == target {
+                coord_run.toast(tr(
+                    loc,
+                    "当前已处于该调度器。",
+                    "Already running this scheduler.",
+                ));
+                return;
+            }
             busy_s.set(true);
-            set_badge_state(&badge_w, BadgeKind::Neutral, tr(loc, "切换中…", "Switching..."));
+            for (_, sibling_btn) in btns_lock.borrow().iter() {
+                sibling_btn.set_sensitive(false);
+            }
+            set_badge_state(
+                &badge_w,
+                BadgeKind::Neutral,
+                tr(loc, "正在挂载调度器…", "Attaching scheduler..."),
+            );
             let badge_fin = badge_w.clone();
             let busy_fin = Rc::clone(&busy_s);
             let coord_fin = coord_run.clone();

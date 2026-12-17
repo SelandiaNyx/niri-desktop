@@ -20,10 +20,11 @@ pub const SYSTEM_GREETER_CONFIG_DIRS: [&str; 2] =
     ["/etc/selandia-greeter", "/var/lib/selandia-greeter"];
 
 /// Default system-wide wallpaper probe paths readable by the `greeter` user.
-const SYSTEM_WALLPAPER_BASES: [&str; 3] = [
+const SYSTEM_WALLPAPER_BASES: [&str; 4] = [
     "/etc/selandia-greeter/wallpaper",
     "/usr/share/selandia-greeter/wallpaper",
     "/usr/share/backgrounds/selandia-greeter",
+    "/usr/share/backgrounds/selandia-greeter-bg",
 ];
 
 const SUPPORTED_IMAGE_EXTS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "bmp"];

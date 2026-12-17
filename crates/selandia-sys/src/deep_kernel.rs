@@ -65,6 +65,8 @@ const CPU_GOVERNOR_PKEXEC_SCRIPT: &str =
     "for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do if [ -w \"$f\" ]; then printf \"%s\" \"$1\" > \"$f\"; fi; done";
 const CPU_EPP_PKEXEC_SCRIPT: &str =
     "for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do if [ -w \"$f\" ]; then printf \"%s\" \"$1\" > \"$f\"; fi; done";
+const CPU_POWERSAVE_THEN_EPP_PKEXEC_SCRIPT: &str =
+    "for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do if [ -w \"$f\" ]; then printf \"powersave\" > \"$f\"; fi; done; for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do if [ -w \"$f\" ]; then printf \"%s\" \"$1\" > \"$f\"; fi; done";
 const CPU_TURBO_PKEXEC_SCRIPT: &str = "printf \"%s\" \"$1\" > \"$2\"";
 const SCX_SWITCH_PKEXEC_SCRIPT: &str =
     "install -Dm0644 \"$1\" /etc/default/scx && systemctl enable \"$2\" && systemctl restart \"$2\"";
@@ -521,6 +523,38 @@ pub fn build_scx_switch_polkit_args(
     ])
 }
 
+/// Poll `/sys/kernel/sched_ext/{state,root/ops}` until `choice` is attached (or detached for
+/// `DefaultEevdf`) because `scx.service` uses `Type=simple` and `systemctl restart` returns
+/// immediately while BPF schedulers like `scx_lavd` take ~1–2s to verify and attach.
+pub fn wait_for_scx_transition_in(
+    scx_root: &Path,
+    choice: ScxSchedulerChoice,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let state = read_trimmed_file(&scx_root.join("state")).unwrap_or_default();
+        let active_ops = read_trimmed_file(&scx_root.join("root/ops"));
+        let reached = match choice {
+            ScxSchedulerChoice::DefaultEevdf => state != "enabled",
+            target => {
+                state == "enabled"
+                    && active_ops
+                        .as_deref()
+                        .map(parse_scx_active_choice)
+                        == Some(target)
+            }
+        };
+        if reached {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Switch the live Linux scheduler between built-in EEVDF and `scx_*` BPF schedulers via Polkit.
 pub fn switch_scx_scheduler_via_polkit(choice: ScxSchedulerChoice) -> Result<(), SystemOpsError> {
     if !ensure_command_available("systemctl") {
@@ -559,9 +593,24 @@ pub fn switch_scx_scheduler_via_polkit(choice: ScxSchedulerChoice) -> Result<(),
         let staged = write_staged_polkit_file(rendered.as_bytes())?;
         let args = build_scx_switch_polkit_args(Some(&staged.file_path), choice, service_unit)?;
         let _ = run_pkexec_sync(&args)?;
+
+        if !wait_for_scx_transition_in(Path::new(SCX_ROOT_DIR), choice, Duration::from_secs(6)) {
+            let active = run_command_timeout(
+                "systemctl",
+                &["is-active", service_unit],
+                Duration::from_secs(2),
+            )
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+            return Err(SystemOpsError::CommandFailed(format!(
+                "{bin} did not attach to /sys/kernel/sched_ext within 6s ({service_unit} status: {active})"
+            )));
+        }
     } else {
         let args = build_scx_switch_polkit_args(None, choice, service_unit)?;
         let _ = run_pkexec_sync(&args)?;
+        let _ = wait_for_scx_transition_in(Path::new(SCX_ROOT_DIR), choice, Duration::from_secs(4));
     }
 
     Ok(())
@@ -574,10 +623,15 @@ pub fn switch_scx_scheduler_via_polkit(choice: ScxSchedulerChoice) -> Result<(),
 /// Live CPU frequency scaling, governor, Energy Performance Preference (EPP), and turbo/boost state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CpuSiliconStatus {
+    pub scaling_driver: Option<String>,
     pub governor: String,
     pub available_governors: Vec<String>,
     pub epp: Option<String>,
     pub available_epps: Vec<String>,
+    /// `true` when `intel_pstate` active mode is in the `performance` governor, which locks
+    /// hardware HWP EPP to peak performance (returning `-EBUSY` on non-`performance` EPP writes
+    /// and often reading back `"default"` on Arrow Lake/Core Ultra when `epp_default == 0`).
+    pub epp_locked_by_performance_governor: bool,
     pub turbo_supported: bool,
     pub turbo_enabled: Option<bool>,
     pub turbo_backend: String,
@@ -589,10 +643,12 @@ pub struct CpuSiliconStatus {
 impl Default for CpuSiliconStatus {
     fn default() -> Self {
         Self {
+            scaling_driver: None,
             governor: "unknown".to_string(),
             available_governors: Vec::new(),
             epp: None,
             available_epps: Vec::new(),
+            epp_locked_by_performance_governor: false,
             turbo_supported: false,
             turbo_enabled: None,
             turbo_backend: "none".to_string(),
@@ -664,6 +720,7 @@ pub fn probe_cpu_silicon_in(cpu_root: &Path) -> CpuSiliconStatus {
     let cpufreq_dirs = collect_sorted_cpufreq_dirs(cpu_root);
     let primary = cpufreq_dirs.first();
 
+    let scaling_driver = primary.and_then(|p| read_trimmed_file(&p.join("scaling_driver")));
     let governor = primary
         .and_then(|p| read_trimmed_file(&p.join("scaling_governor")))
         .unwrap_or_else(|| "unknown".to_string());
@@ -677,6 +734,11 @@ pub fn probe_cpu_silicon_in(cpu_root: &Path) -> CpuSiliconStatus {
         .and_then(|p| read_trimmed_file(&p.join("energy_performance_available_preferences")))
         .map(|s| parse_whitespace_unique_tokens(&s))
         .unwrap_or_default();
+
+    let intel_pstate_active = scaling_driver.as_deref() == Some("intel_pstate")
+        && read_trimmed_file(&cpu_root.join("intel_pstate/status")).as_deref() != Some("passive");
+    let epp_locked_by_performance_governor =
+        intel_pstate_active && governor == "performance" && !available_epps.is_empty();
 
     let mut min_khz: Option<u64> = None;
     let mut max_khz: Option<u64> = None;
@@ -728,10 +790,12 @@ pub fn probe_cpu_silicon_in(cpu_root: &Path) -> CpuSiliconStatus {
         };
 
     CpuSiliconStatus {
+        scaling_driver,
         governor,
         available_governors,
         epp,
         available_epps,
+        epp_locked_by_performance_governor,
         turbo_supported,
         turbo_enabled,
         turbo_backend,
@@ -814,10 +878,43 @@ pub fn build_cpu_epp_polkit_args(
     ])
 }
 
+/// Build validated `pkexec` argv for setting CPU EPP with `intel_pstate` active-mode safety:
+/// when `intel_pstate` is in `performance` governor and the user chooses a non-`performance` EPP,
+/// switches `scaling_governor` to `powersave` first inside the same `pkexec` invocation so the
+/// kernel accepts the EPP write instead of failing with `-EBUSY`.
+/// Returns `(argv, switched_governor_to_powersave)`.
+pub fn build_cpu_epp_polkit_args_for_status(
+    epp: &str,
+    status: &CpuSiliconStatus,
+) -> Result<(Vec<String>, bool), SystemOpsError> {
+    let clean = validate_cpu_policy_token(epp, &status.available_epps, "CPU EPP")?;
+    let need_powersave = status.epp_locked_by_performance_governor
+        && clean != "performance"
+        && status.available_governors.iter().any(|g| g == "powersave");
+    let script = if need_powersave {
+        CPU_POWERSAVE_THEN_EPP_PKEXEC_SCRIPT
+    } else {
+        CPU_EPP_PKEXEC_SCRIPT
+    };
+    Ok((
+        vec![
+            "/usr/bin/sh".to_string(),
+            "-euc".to_string(),
+            script.to_string(),
+            "selandia-cpu-epp".to_string(),
+            clean,
+        ],
+        need_powersave,
+    ))
+}
+
 /// Switch the CPU Energy Performance Preference (EPP) across all CPUs via Polkit.
+/// On `intel_pstate` active mode in `performance` governor, automatically transitions governor to
+/// `powersave` in the same Polkit action when selecting any non-`performance` EPP so the kernel
+/// never fails with `-EBUSY`.
 pub fn set_cpu_epp_via_polkit(epp: &str) -> Result<(), SystemOpsError> {
     let status = probe_cpu_silicon();
-    let args = build_cpu_epp_polkit_args(epp, &status.available_epps)?;
+    let (args, _) = build_cpu_epp_polkit_args_for_status(epp, &status)?;
     let _ = run_pkexec_sync(&args)?;
     Ok(())
 }
@@ -1958,6 +2055,39 @@ SCX_FLAGS='-s 700 -S'
         assert!(
             build_cpu_epp_polkit_args("balance_performance", &intel_status.available_epps).is_ok()
         );
+
+        // On `intel_pstate` active mode + `performance` governor, selecting a non-`performance` EPP
+        // must automatically switch governor to `powersave` first to prevent kernel `-EBUSY`.
+        fs::write(intel_cpu.join("cpu0/cpufreq/scaling_driver"), "intel_pstate\n").unwrap();
+        fs::write(intel_cpu.join("cpu0/cpufreq/scaling_governor"), "performance\n").unwrap();
+        fs::write(intel_cpu.join("cpu0/cpufreq/energy_performance_preference"), "default\n")
+            .unwrap();
+        fs::write(intel_cpu.join("intel_pstate/status"), "active\n").unwrap();
+        let locked_status = probe_cpu_silicon_in(&intel_cpu);
+        assert!(locked_status.epp_locked_by_performance_governor);
+        let (bp_args, switched_gov) =
+            build_cpu_epp_polkit_args_for_status("balance_performance", &locked_status).unwrap();
+        assert!(switched_gov);
+        assert!(bp_args[2].contains("scaling_governor"));
+        let (_, switched_perf) =
+            build_cpu_epp_polkit_args_for_status("performance", &locked_status).unwrap();
+        assert!(!switched_perf);
+
+        // `wait_for_scx_transition_in` verifies immediate match for both enabled and EEVDF states.
+        let scx_sim = tmp.join("scx_wait");
+        fs::create_dir_all(scx_sim.join("root")).unwrap();
+        fs::write(scx_sim.join("state"), "enabled\n").unwrap();
+        fs::write(scx_sim.join("root/ops"), "lavd_1.1.5_x86_64\n").unwrap();
+        assert!(wait_for_scx_transition_in(
+            &scx_sim,
+            ScxSchedulerChoice::ScxLavd,
+            Duration::from_millis(200),
+        ));
+        assert!(!wait_for_scx_transition_in(
+            &scx_sim,
+            ScxSchedulerChoice::ScxBpfland,
+            Duration::from_millis(50),
+        ));
         assert!(build_cpu_epp_polkit_args("bad-epp", &intel_status.available_epps).is_err());
 
         let _ = fs::remove_dir_all(&tmp);

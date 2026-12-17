@@ -10,7 +10,7 @@
 //!   - Live socket inspection (`ss -H -tulpn`), unprivileged `/etc/ufw/{ufw.conf,user.rules,user6.rules}`
 //!     & `firewall-cmd --list-ports` rule parsing, plus Polkit UFW/firewalld port mutations.
 //!   - User account & greeter status (`/etc/passwd`, `/etc/shells`, `id -Gn`, `/etc/greetd/config.toml`,
-//!     `/usr/share/backgrounds/selandia-greeter-bg.jpg`), Polkit `chsh`, and `install -Dm0644`.
+//!     `/usr/share/backgrounds/selandia-greeter.jpg`), Polkit `chsh`, and `install -Dm0644`.
 //! - **Explicitly does NOT touch**: GTK4/Libadwaita Studio UI files (`crates/selandia-studio/`),
 //!   `crates/selandia-sys/src/system_ops/`, Niri KDL files, `/etc/sudoers`, or `/etc/shadow`.
 //! - **Safety & fault-isolation boundaries**:
@@ -50,7 +50,11 @@ const SNAPPER_ROOT_CONFIG_PATH: &str = "/etc/snapper/configs/root";
 /// Default `greetd` configuration file checked to detect whether `greetd` is configured.
 pub const GREETD_CONFIG_PATH: &str = "/etc/greetd/config.toml";
 /// Shared world-readable destination path for the synced login greeter wallpaper.
-pub const GREETER_BG_TARGET_PATH: &str = "/usr/share/backgrounds/selandia-greeter-bg.jpg";
+/// System-wide greeter backdrop destination readable by the unprivileged `greeter` user.
+/// Matches `crates/selandia-greeter/src/config.rs::SYSTEM_WALLPAPER_BASES`
+/// (`"/usr/share/backgrounds/selandia-greeter"` + `.jpg`).
+pub const GREETER_BG_TARGET_PATH: &str = "/usr/share/backgrounds/selandia-greeter.jpg";
+const LEGACY_GREETER_BG_TARGET_PATH: &str = "/usr/share/backgrounds/selandia-greeter-bg.jpg";
 
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(6);
 const SS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1919,8 +1923,9 @@ pub async fn probe_user_account_info() -> UserAccountInfo {
 
         let greetd_installed =
             Path::new(GREETD_CONFIG_PATH).is_file() || command_in_path("greetd");
-        let greeter_bg_synced =
-            fs::metadata(GREETER_BG_TARGET_PATH).is_ok_and(|m| m.is_file() && m.len() > 0);
+        let greeter_bg_synced = [GREETER_BG_TARGET_PATH, LEGACY_GREETER_BG_TARGET_PATH]
+            .iter()
+            .any(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0));
 
         (
             uid,
