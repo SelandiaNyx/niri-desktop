@@ -162,7 +162,8 @@ mod tests {
         );
         assert!(parse_cli_request(["locale", "invalid_lang"]).is_err());
 
-        // All 10 canonical `StudioTab` domains
+        // `home` overview + all 10 canonical `StudioTab` domains (11 pages)
+        assert_eq!(StudioTab::ALL.len(), 11);
         for tab in StudioTab::ALL {
             assert_eq!(
                 parse_cli_request([tab.as_slug()]).unwrap(),
@@ -178,8 +179,11 @@ mod tests {
             );
         }
 
-        // All 25+ legacy subcommand aliases mapped to the 10 StudioTab domains
+        // All 25+ legacy subcommand aliases mapped to the 10 StudioTab domains + `home` overview
         let direct_legacy_aliases = [
+            ("home", StudioTab::Home),
+            ("overview", StudioTab::Home),
+            ("dashboard", StudioTab::Home),
             ("appearance", StudioTab::Appearance),
             ("wallpapers", StudioTab::Wallpapers),
             ("displays", StudioTab::DisplayInput),
@@ -231,6 +235,17 @@ mod tests {
         assert_eq!(
             parse_cli_request(["studio", "ai"]).unwrap(),
             DaemonRequest::Studio(Some(StudioTab::ConfigsAudit))
+        );
+        // `start` is too generic as a top-level verb, but resolves to Home as a Studio argument.
+        assert!(parse_cli_request(["start"]).is_err());
+        assert_eq!(
+            parse_cli_request(["studio", "start"]).unwrap(),
+            DaemonRequest::Studio(Some(StudioTab::Home))
+        );
+        // Bare `studio` keeps opening Studio with no explicit page (Studio lands on Home).
+        assert_eq!(
+            parse_cli_request(["studio"]).unwrap(),
+            DaemonRequest::Studio(None)
         );
 
         // Notifications, DND, Power, Bar, OSD

@@ -3,6 +3,11 @@
 //! Enforces the GTK4 4.24.2 CSS blacklist (zero Web-only properties) and layers
 //! structural archetype geometry (`ArchitecturalCrisp` / `SoftTactile` / `TechnicalChamfer`)
 //! and tabular OpenType numerals (`"tnum" 1`) onto `selandia_design::generate_shell_gtk4_css`.
+//!
+//! Also styles the grouped navigation rail (`.nyx-nav-group-hdr`, `.nyx-nav-icon`), the Home
+//! overview (`.nyx-quick-tile`, `.nyx-launch-card`, `.nyx-autofix-banner`, `.nyx-home-stat`) and
+//! the reusable segmented sub-tab bar (`.nyx-subtab-bar` / `.nyx-subtab-btn`). Layout spacing is
+//! always done with widget `spacing`/`margin`/`padding`, never the forbidden Web `gap:` property.
 
 use selandia_design::{CornerProfile, ResolvedTheme, generate_shell_gtk4_css};
 use selandia_ipc::UiLocale;
@@ -227,12 +232,42 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   margin: 1px 0;
 }}
 
+/* Grouped rail section headers: non-selectable rows with no hover/selection chrome */
+.nyx-nav-list > row.nyx-nav-group-row,
+.nyx-nav-list > row.nyx-nav-group-row:hover,
+.nyx-nav-list > row.nyx-nav-group-row:selected {{
+  background-color: transparent;
+  margin: 12px 0 3px 0;
+  padding: 0;
+}}
+
+.nyx-nav-group-hdr {{
+  font-size: {nav_sub_px}px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--nyx-ink-muted);
+  padding: 0 10px;
+}}
+
+.nyx-nav-icon {{
+  color: var(--nyx-ink-muted);
+  {motion}
+}}
+
+.nyx-nav-list > row:hover .nyx-nav-icon {{
+  color: var(--nyx-ink);
+}}
+
+.nyx-nav-list > row:selected .nyx-nav-icon {{
+  color: var(--nyx-accent);
+}}
+
 .nyx-nav-row {{
   background-color: transparent;
   color: var(--nyx-ink-secondary);
   border: 1px solid transparent;
   border-radius: {nav_radius}px;
-  padding: {nav_pad_v}px 9px;
+  padding: {nav_row_pad_v}px 10px;
   {motion}
 }}
 
@@ -728,6 +763,161 @@ textview.nyx-code-editor text {{
   padding: 20px 24px;
   margin: 32px;
 }}
+
+/* Home Overview: machine stat tiles */
+.nyx-home-stat {{
+  padding: 10px 12px;
+}}
+
+.nyx-home-stat-icon,
+.nyx-launch-icon {{
+  color: var(--nyx-accent);
+}}
+
+/* Home Overview: actionable health / one-click auto-fix strip */
+.nyx-autofix-banner {{
+  background-color: var(--nyx-sunken);
+  color: var(--nyx-ink);
+  border: 1px solid var(--nyx-hairline-strong);
+  border-left: {spine_w}px solid var(--nyx-hairline-strong);
+  border-radius: {card_r}px;
+  padding: 12px 14px;
+  {motion}
+}}
+
+.nyx-autofix-banner.ok {{
+  background-color: color-mix(in oklab, var(--nyx-success) {badge_tint}%, var(--nyx-surface-high));
+  border-color: var(--nyx-success);
+  border-left: {spine_w}px solid var(--nyx-success);
+}}
+
+.nyx-autofix-banner.warn {{
+  background-color: color-mix(in oklab, var(--nyx-warning) {badge_tint}%, var(--nyx-surface-high));
+  border-color: var(--nyx-warning);
+  border-left: {spine_w}px solid var(--nyx-warning);
+}}
+
+.nyx-autofix-banner.jump-flash {{
+  outline: 2px solid var(--nyx-accent);
+  outline-offset: 1px;
+}}
+
+.nyx-autofix-icon {{
+  color: var(--nyx-ink-muted);
+}}
+
+.nyx-autofix-banner.ok .nyx-autofix-icon {{
+  color: var(--nyx-success);
+}}
+
+.nyx-autofix-banner.warn .nyx-autofix-icon {{
+  color: var(--nyx-warning);
+}}
+
+.nyx-autofix-row {{
+  background-color: var(--nyx-surface-card);
+  border: 1px solid var(--nyx-hairline);
+  border-radius: {ctrl_r}px;
+  padding: 8px 10px;
+}}
+
+/* Home Overview: tactile quick-control tiles & launchpad cards */
+button.nyx-quick-tile,
+button.nyx-launch-card {{
+  background-image: none;
+  background-color: var(--nyx-surface-high);
+  color: var(--nyx-ink);
+  border: 1px solid var(--nyx-hairline);
+  border-radius: {card_r}px;
+  box-shadow: {subcard_shadow};
+  {motion}
+}}
+
+button.nyx-quick-tile {{
+  padding: 12px 12px 11px 12px;
+  min-height: 72px;
+}}
+
+button.nyx-launch-card {{
+  padding: 14px 16px;
+  min-height: 64px;
+}}
+
+button.nyx-quick-tile:hover,
+button.nyx-launch-card:hover {{
+  background-color: var(--nyx-surface-highest);
+  border-color: var(--nyx-accent);
+}}
+
+button.nyx-quick-tile:active,
+button.nyx-launch-card:active {{
+  background-color: var(--nyx-sunken);
+}}
+
+button.nyx-quick-tile.active {{
+  background-color: var(--nyx-accent-container);
+  color: var(--nyx-on-accent-container);
+  border-color: var(--nyx-accent);
+  border-left: {spine_w}px solid var(--nyx-accent);
+}}
+
+button.nyx-quick-tile:focus-visible,
+button.nyx-launch-card:focus-visible {{
+  outline: 2px solid var(--nyx-accent);
+  outline-offset: 1px;
+}}
+
+button.nyx-quick-tile:disabled,
+button.nyx-launch-card:disabled {{
+  opacity: 0.5;
+}}
+
+.nyx-quick-tile-icon,
+.nyx-quick-tile-arrow {{
+  color: var(--nyx-ink-muted);
+}}
+
+button.nyx-quick-tile.active .nyx-quick-tile-icon {{
+  color: var(--nyx-accent);
+}}
+
+/* Reusable in-page segmented sub-tab bar (`build_subtab_bar`) */
+.nyx-subtab-bar {{
+  background-color: var(--nyx-sunken);
+  border: 1px solid var(--nyx-hairline-strong);
+  border-radius: {pill_r}px;
+  padding: 3px;
+}}
+
+button.nyx-subtab-btn {{
+  background-image: none;
+  background-color: transparent;
+  color: var(--nyx-ink-secondary);
+  border: 1px solid transparent;
+  border-radius: {pill_r}px;
+  box-shadow: none;
+  padding: 4px 14px;
+  min-height: 28px;
+  font-weight: 600;
+  {motion}
+}}
+
+button.nyx-subtab-btn:hover {{
+  background-color: var(--nyx-surface-high);
+  color: var(--nyx-ink);
+}}
+
+button.nyx-subtab-btn.active {{
+  background-color: var(--nyx-accent);
+  color: var(--nyx-on-accent);
+  border-color: var(--nyx-accent);
+  font-weight: 700;
+}}
+
+button.nyx-subtab-btn:focus-visible {{
+  outline: 2px solid var(--nyx-accent);
+  outline-offset: 1px;
+}}
 "#,
         nav_index_px = nav_index_px,
         nav_title_px = nav_title_px,
@@ -747,7 +937,7 @@ textview.nyx-code-editor text {{
         card_r = card_r,
         ctrl_r = ctrl_r,
         nav_radius = nav_radius,
-        nav_pad_v = nav_pad_v,
+        nav_row_pad_v = nav_pad_v + 2,
         card_pad = card_pad,
         pill_r = pill_r,
         win_r = win_r,
@@ -798,5 +988,38 @@ mod tests {
             .and_then(|s| s.split('}').next())
             .expect("missing .nyx-rail-workspace.active block");
         assert!(!active_block.contains("hairline-strong"));
+    }
+
+    #[test]
+    fn home_rail_and_subtab_styles_exist_and_pass_blacklist_for_all_presets() {
+        for preset in selandia_design::all_presets() {
+            for mode in [ColorMode::Dark, ColorMode::Light] {
+                for profile in [
+                    CornerProfile::ArchitecturalCrisp,
+                    CornerProfile::SoftTactile,
+                    CornerProfile::TechnicalChamfer,
+                ] {
+                    let theme = preset
+                        .resolve(mode, EyeCareMode::Comfort, false)
+                        .with_corner_profile(profile);
+                    let css = generate_studio_css(&theme);
+                    let hits = check_css_blacklist(&css);
+                    assert!(hits.is_empty(), "{} {mode:?} {profile:?}: {hits:?}", preset.id);
+                    for cls in [
+                        ".nyx-quick-tile",
+                        ".nyx-launch-card",
+                        ".nyx-autofix-banner",
+                        ".nyx-autofix-banner.ok",
+                        ".nyx-autofix-banner.warn",
+                        ".nyx-nav-group-hdr",
+                        ".nyx-nav-icon",
+                        ".nyx-subtab-bar",
+                        ".nyx-subtab-btn.active",
+                    ] {
+                        assert!(css.contains(cls), "missing {cls} in {}", preset.id);
+                    }
+                }
+            }
+        }
     }
 }

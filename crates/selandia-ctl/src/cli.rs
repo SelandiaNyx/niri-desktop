@@ -1,5 +1,5 @@
 //! Command-line parser for `selandia-ctl` supporting all v2 protocol commands,
-//! 10 `StudioTab` domains, and 100% drop-in compatibility aliases from `niri/scripts/desktop` and `binds/*.kdl`.
+//! the `home` overview + 10 `StudioTab` domains, and 100% drop-in compatibility aliases from `niri/scripts/desktop` and `binds/*.kdl`.
 
 use std::path::PathBuf;
 
@@ -141,8 +141,8 @@ pub struct CliInvocation {
     pub command: CliCommand,
 }
 
-/// Map canonical 10-domain Studio slugs, Wave 3 6-domain aliases, and all 25+ legacy
-/// `niri/scripts/desktop` page slugs to one of the 10 [`StudioTab`] domains.
+/// Map the `home` overview slug, canonical 10-domain Studio slugs, Wave 3 6-domain aliases, and all
+/// 25+ legacy `niri/scripts/desktop` page slugs to one of the 11 [`StudioTab`] pages.
 pub fn resolve_studio_tab_alias(raw: &str) -> Option<StudioTab> {
     let normalized = raw.trim().to_ascii_lowercase();
     if let Some(tab) = StudioTab::from_slug(&normalized) {
@@ -164,8 +164,13 @@ pub fn resolve_studio_tab_alias(raw: &str) -> Option<StudioTab> {
 /// passed as arguments to `selandia-ctl studio <tab>`.
 fn parse_direct_studio_subcommand(cmd: &str) -> Option<StudioTab> {
     match cmd {
+        // Studio `Home` overview dashboard (`start` is deliberately NOT a top-level alias here
+        // because it is too generic as a shell verb; it still resolves via `studio start`).
+        "home"
+        | "overview"
+        | "dashboard"
         // Canonical 10-domain Studio slugs
-        "appearance"
+        | "appearance"
         | "wallpapers"
         | "display-input"
         | "display_input"
@@ -1631,8 +1636,8 @@ SURFACES & 10 STUDIO DOMAINS:
   clipboard-clear                       Clear unpinned clipboard history (Mod+Shift+V)
   ai [open|close|toggle]                Toggle AI Assistant Drawer (Mod+A)
   quick [open|close|toggle]             Toggle Quick Control Deck (Mod+Shift+A)
-  control | studio [tab]                Toggle 10-Domain Selandia Studio (Mod+I)
-    Domains: appearance, wallpapers, display-input, audio-capture, network-remote,
+  control | studio [tab]                Toggle Selandia Studio (Mod+I), landing on the Overview
+    Pages:   home (overview), appearance, wallpapers, display-input, audio-capture, network-remote,
              performance-gaming, storage-services, packages-security,
              notifications-keybinds, configs-audit
   notifications | notification-toggle   Toggle Notification & Calendar Drawer (Mod+N)

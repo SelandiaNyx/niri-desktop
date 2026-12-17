@@ -1,6 +1,6 @@
 //! Instant `Ctrl+K` Command & Setting Jump Bar catalog and fuzzy ranker.
 //!
-//! Indexes all 10 Studio Domains, every setting card (`zh_CN` + `en_US`),
+//! Indexes the `Home` overview, all 10 Studio Domains, every setting card (`zh_CN` + `en_US`),
 //! all 18 curated WCAG AAA `DesignPreset`s, and all live-parsed `NiriKeybind` chords,
 //! while rendering strictly pure single-language UI copy in the active `UiLocale`.
 
@@ -81,11 +81,57 @@ struct StaticCardSpec {
     kw: &'static str,
 }
 
-/// Build the full searchable catalog for `Ctrl+K` across all 10 domains and 18 presets.
+/// Build the full searchable catalog for `Ctrl+K` across Home, all 10 domains, and 18 presets.
 pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
     let mut catalog = Vec::with_capacity(96 + keybinds.len());
 
     let static_cards: &[StaticCardSpec] = &[
+        // Home: Overview dashboard (listed first so an empty query surfaces it on top)
+        StaticCardSpec {
+            tab: StudioTab::Home,
+            card_id: "home-overview",
+            zh: "系统总览",
+            en: "System Overview",
+            sub_zh: "一眼看懂本机系统版本、内核、处理器、显卡、内存与系统盘占用",
+            sub_en: "See your OS, kernel, CPU, GPU, memory, and system disk usage at a glance",
+            kw: "home overview dashboard start summary welcome 系统总览 总览 首页 主页 概览",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Home,
+            card_id: "home-autofix",
+            zh: "一键修复与整机体检",
+            en: "One-Click Fix & Health Check",
+            sub_zh: "自动发现透明大页、防爆音缓冲与防火墙等问题，并在总览页直接修复",
+            sub_en: "Spot THP, audio crackle, and firewall issues and fix them right from the overview",
+            kw: "fix autofix repair one click health check problem thp firewall crackle xrun 一键修复 修复 体检 问题 防火墙 透明大页 爆音",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Home,
+            card_id: "home-quick",
+            zh: "快捷开关",
+            en: "Quick Controls",
+            sub_zh: "深色外观、护眼夜灯、游戏性能、无线网络、蓝牙、防爆音与勿扰模式一键切换",
+            sub_en: "Toggle dark mode, night light, gaming mode, Wi-Fi, Bluetooth, anti-crackle, and Do Not Disturb",
+            kw: "quick toggle switch controls dark light night gaming wifi bluetooth dnd 快捷开关 快捷控制 开关 深色 浅色 夜灯 游戏模式 勿扰",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Home,
+            card_id: "home-overview",
+            zh: "整机状态",
+            en: "Machine Status",
+            sub_zh: "查看内存与磁盘占用、运行时长和桌面会话是否在线",
+            sub_en: "Check memory and disk usage, uptime, and whether the desktop session is online",
+            kw: "machine status hardware memory ram disk uptime session 整机状态 硬件信息 内存 磁盘 运行时长",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Home,
+            card_id: "home-launchpad",
+            zh: "快速直达工作台",
+            en: "Launchpad",
+            sub_zh: "按用途直接进入软件、显示、性能与系统配置工作台",
+            sub_en: "Jump straight to apps, displays, performance, or system configuration by purpose",
+            kw: "launchpad shortcuts where find 快速直达 工作台 入口 导航",
+        },
         // Domain 1: Appearance
         StaticCardSpec {
             tab: StudioTab::Appearance,
@@ -710,6 +756,12 @@ mod tests {
             ("DNS 预设", "net-wifi"),
             ("进程 优先级 暂停", "perf-processes"),
             ("自定义快捷键", "keybinds-table"),
+            ("系统总览", "home-overview"),
+            ("一键修复", "home-autofix"),
+            ("快捷开关", "home-quick"),
+            ("整机状态", "home-overview"),
+            ("overview", "home-overview"),
+            ("one click fix", "home-autofix"),
         ] {
             let hits = search_jump_catalog(&catalog, query, 5);
             assert!(

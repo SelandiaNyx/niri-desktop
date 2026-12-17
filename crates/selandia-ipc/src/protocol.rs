@@ -1,7 +1,7 @@
 //! Canonical IPC wire schema (`PROTOCOL_VERSION = 1`) shared by `selandia-shell`, `selandia-ctl`, and `selandia-studio`.
 //!
 //! Defines `default_socket_path` (`$XDG_RUNTIME_DIR/selandia-shell.sock`), `UiLocale`, `DockEdge`,
-//! `StudioTab` (all 10 Studio domains), `PerfMode`, `MediaCommand`, `OsdPayload`, `ShellSurface`,
+//! `StudioTab` (`Home` overview + all 10 Studio domains), `PerfMode`, `MediaCommand`, `OsdPayload`, `ShellSurface`,
 //! `MonkeyAction`, `ShellStateSnapshot`, `DaemonRequest`, `DaemonResponse`, `DaemonEvent`, and RPC envelopes.
 //! Does NOT own wire byte framing (`framing.rs`), Unix socket transport (`transport.rs`), or daemon handlers.
 //! Invariant: pure serializable types and slug/locale parsers with backward-compatible serde aliases.
@@ -201,11 +201,20 @@ impl DockEdge {
     }
 }
 
-/// The 10 comprehensive domains of `selandia-studio` (`Mod+I`).
+/// The 11 pages of `selandia-studio` (`Mod+I`): the `Home` overview dashboard (default landing
+/// page) followed by the 10 comprehensive control domains.
+///
+/// Wire compatibility: variants serialize BY NAME as `snake_case` (`"home"`, `"appearance"`, ...),
+/// never by ordinal, so inserting `Home` at index 0 keeps every pre-existing serialized tab name and
+/// legacy alias deserializing to exactly the same domain as before. `index()` is a UI ordering helper
+/// only and must never be persisted or sent over the wire.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StudioTab {
+    /// Overview dashboard: machine identity, health + one-click auto-fix, quick toggles.
     #[default]
+    #[serde(alias = "overview", alias = "dashboard")]
+    Home,
     #[serde(alias = "visual_themes", alias = "visual-themes")]
     Appearance,
     Wallpapers,
@@ -262,7 +271,8 @@ impl StudioTab {
     /// Legacy alias mapping `KeybindsConfig` -> `StudioTab::ConfigsAudit`.
     pub const KeybindsConfig: Self = Self::ConfigsAudit;
 
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
+        Self::Home,
         Self::Appearance,
         Self::Wallpapers,
         Self::DisplayInput,
@@ -277,21 +287,23 @@ impl StudioTab {
 
     pub const fn index(self) -> usize {
         match self {
-            Self::Appearance => 0,
-            Self::Wallpapers => 1,
-            Self::DisplayInput => 2,
-            Self::AudioCapture => 3,
-            Self::NetworkRemote => 4,
-            Self::PerformanceGaming => 5,
-            Self::StorageServices => 6,
-            Self::PackagesSecurity => 7,
-            Self::NotificationsKeybinds => 8,
-            Self::ConfigsAudit => 9,
+            Self::Home => 0,
+            Self::Appearance => 1,
+            Self::Wallpapers => 2,
+            Self::DisplayInput => 3,
+            Self::AudioCapture => 4,
+            Self::NetworkRemote => 5,
+            Self::PerformanceGaming => 6,
+            Self::StorageServices => 7,
+            Self::PackagesSecurity => 8,
+            Self::NotificationsKeybinds => 9,
+            Self::ConfigsAudit => 10,
         }
     }
 
     pub const fn as_slug(self) -> &'static str {
         match self {
+            Self::Home => "home",
             Self::Appearance => "appearance",
             Self::Wallpapers => "wallpapers",
             Self::DisplayInput => "display-input",
@@ -307,6 +319,7 @@ impl StudioTab {
 
     pub fn from_slug(slug: &str) -> Option<Self> {
         match slug.trim().to_ascii_lowercase().as_str() {
+            "home" | "overview" | "dashboard" | "start" => Some(Self::Home),
             "appearance" | "visual-themes" | "visual_themes" | "visual" | "themes" | "theme"
             | "language" | "locale" | "i18n" | "fonts" => Some(Self::Appearance),
             "wallpapers" | "wallpaper" | "workshop" | "mpvpaper" | "backdrop" => {
@@ -349,6 +362,8 @@ impl StudioTab {
 
     pub const fn label(self, locale: UiLocale) -> &'static str {
         match (self, locale) {
+            (Self::Home, UiLocale::ZhCn) => "系统总览",
+            (Self::Home, UiLocale::EnUs) => "Overview",
             (Self::Appearance, UiLocale::ZhCn) => "外观与主题",
             (Self::Wallpapers, UiLocale::ZhCn) => "壁纸与创意工坊",
             (Self::DisplayInput, UiLocale::ZhCn) => "显示与输入",

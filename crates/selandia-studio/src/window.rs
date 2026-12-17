@@ -1,11 +1,19 @@
 //! `1120×760` Editorial Asymmetric `AdwApplicationWindow` (`com.selandianyx.Studio`):
-//! - `240px` Left Architectural Navigation Rail with all 10 Complete Domains + live Footer Card
+//! - `240px` Left Navigation Rail grouped into human sections (Overview / Everyday / Connectivity &
+//!   Performance / System & Internals) with crisp symbolic icons + live Footer Card
 //! - Strict single-language UI (`UiLocale::ZhCn` pure Chinese vs `UiLocale::EnUs` pure English)
 //!   with instant live in-place language re-rendering and async system hydration
 //! - Instant `Ctrl+K` Command & Setting Jump Bar overlay
 //! - `WidgetPaintable` + GSK `render_texture` + `gdk4::Texture::save_to_png` pixel-exact capture
+//!
+//! **Rail invariant**: group header rows are real `gtk4::ListBoxRow`s that are non-selectable,
+//! non-activatable and non-focusable. Row index <-> `StudioTab` resolution therefore NEVER uses
+//! arithmetic on `StudioTab::ALL`; it always goes through the `row_index -> StudioTab` and
+//! `StudioTab -> ListBoxRow` maps rebuilt together with the rows, so a header row can never be
+//! mistaken for a page or cause an out-of-bounds lookup.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -17,11 +25,13 @@ use selandia_design::{CornerProfile, tr, validate_single_language_copy};
 use selandia_ipc::{DaemonRequest, DaemonResponse, IpcClient, StudioTab, UiLocale};
 
 use crate::STUDIO_DOMAINS;
+use crate::StudioDomainDescriptor;
 use crate::domains::DomainCoordinator;
 use crate::domains::appearance::build_appearance_domain;
 use crate::domains::audio_capture::build_audio_capture_domain;
 use crate::domains::configs_audit::build_configs_audit_domain;
 use crate::domains::display_input::build_display_input_domain;
+use crate::domains::home_dashboard::build_home_dashboard_domain;
 use crate::domains::network_remote::build_network_remote_domain;
 use crate::domains::notifications_keybinds::build_notifications_keybinds_domain;
 use crate::domains::packages_security::build_packages_security_domain;
@@ -43,7 +53,86 @@ pub const LEFT_RAIL_WIDTH: i32 = 240;
 pub type ToggleJumpFn = Rc<dyn Fn(Option<&str>)>;
 type ScreenshotStep = (&'static str, Box<dyn Fn(&StudioShell, &StudioRuntime)>);
 
-/// Live handle to the constructed Studio window, 10-domain switcher, locale switcher,
+/// Human section groups of the navigation rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavGroup {
+    /// Personalize & media: appearance, wallpapers, displays/input, audio/capture.
+    Everyday,
+    /// Network & performance.
+    ConnectPerf,
+    /// Storage, software, notifications, configs — the deeper system layers.
+    System,
+}
+
+impl NavGroup {
+    pub const fn title(self, loc: UiLocale) -> &'static str {
+        match (self, loc) {
+            (Self::Everyday, UiLocale::ZhCn) => "日常体验",
+            (Self::ConnectPerf, UiLocale::ZhCn) => "连接与性能",
+            (Self::System, UiLocale::ZhCn) => "系统与底层",
+            (Self::Everyday, UiLocale::EnUs) => "Personalize & Media",
+            (Self::ConnectPerf, UiLocale::EnUs) => "Network & Performance",
+            (Self::System, UiLocale::EnUs) => "System & Internals",
+        }
+    }
+}
+
+/// One row of the grouped navigation rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavEntry {
+    /// Non-selectable, non-activatable section header row.
+    Header(NavGroup),
+    /// Selectable page row.
+    Page(StudioTab),
+}
+
+/// Rail layout, top to bottom. `Home` sits alone at the top without a header.
+pub const NAV_LAYOUT: [NavEntry; 14] = [
+    NavEntry::Page(StudioTab::Home),
+    NavEntry::Header(NavGroup::Everyday),
+    NavEntry::Page(StudioTab::Appearance),
+    NavEntry::Page(StudioTab::Wallpapers),
+    NavEntry::Page(StudioTab::DisplayInput),
+    NavEntry::Page(StudioTab::AudioCapture),
+    NavEntry::Header(NavGroup::ConnectPerf),
+    NavEntry::Page(StudioTab::NetworkRemote),
+    NavEntry::Page(StudioTab::PerformanceGaming),
+    NavEntry::Header(NavGroup::System),
+    NavEntry::Page(StudioTab::StorageServices),
+    NavEntry::Page(StudioTab::PackagesSecurity),
+    NavEntry::Page(StudioTab::NotificationsKeybinds),
+    NavEntry::Page(StudioTab::ConfigsAudit),
+];
+
+/// Descriptor lookup by tab (never by positional arithmetic).
+pub fn domain_descriptor(tab: StudioTab) -> &'static StudioDomainDescriptor {
+    STUDIO_DOMAINS
+        .iter()
+        .find(|d| d.tab == tab)
+        .unwrap_or(&STUDIO_DOMAINS[0])
+}
+
+/// Keyboard shortcut shown in each rail row tooltip.
+pub const fn tab_shortcut_label(tab: StudioTab) -> &'static str {
+    match tab {
+        StudioTab::Home => "Alt+Home",
+        StudioTab::Appearance => "Ctrl+1",
+        StudioTab::Wallpapers => "Ctrl+2",
+        StudioTab::DisplayInput => "Ctrl+3",
+        StudioTab::AudioCapture => "Ctrl+4",
+        StudioTab::NetworkRemote => "Ctrl+5",
+        StudioTab::PerformanceGaming => "Ctrl+6",
+        StudioTab::StorageServices => "Ctrl+7",
+        StudioTab::PackagesSecurity => "Ctrl+8",
+        StudioTab::NotificationsKeybinds => "Ctrl+9",
+        StudioTab::ConfigsAudit => "Ctrl+0",
+    }
+}
+
+type RowTabMap = Rc<RefCell<HashMap<i32, StudioTab>>>;
+type TabRowMap = Rc<RefCell<HashMap<StudioTab, gtk4::ListBoxRow>>>;
+
+/// Live handle to the constructed Studio window, 11-page switcher, locale switcher,
 /// async hydration applier, and `Ctrl+K` Jump Bar.
 #[derive(Clone)]
 pub struct StudioShell {
@@ -67,13 +156,13 @@ impl StudioShell {
         (self.toggle_jump_fn)(query);
     }
 
-    /// Immediately switch Studio's active `UiLocale`, re-render all 10 domains + navigation rail
+    /// Immediately switch Studio's active `UiLocale`, re-render all 11 pages + navigation rail
     /// + headerbar + `Ctrl+K` overlay in-place, and broadcast `SetLocale` / `ReloadTheme` over IPC.
     pub fn set_locale(&self, locale: UiLocale) {
         (self.set_locale_fn)(locale);
     }
 
-    /// Hydrate all 10 domains in-place once background async system probes complete after `<60ms` cold start.
+    /// Hydrate all 11 pages in-place once background async system probes complete after `<60ms` cold start.
     pub fn apply_hydrated_data(&self, hydrated: StudioInitialData) {
         (self.apply_hydrated_fn)(hydrated);
     }
@@ -128,7 +217,7 @@ fn format_ipc_status_badge(online: bool, pid: Option<u32>, loc: UiLocale) -> Str
     }
 }
 
-/// Build the complete `1120×760` 10-Domain `AdwApplicationWindow`.
+/// Build the complete `1120×760` 11-page (`Home` + 10 domains) `AdwApplicationWindow`.
 pub fn build_studio_window(
     app: Option<&libadwaita::Application>,
     runtime: &StudioRuntime,
@@ -195,7 +284,7 @@ pub fn build_studio_window(
     hdr_brand.add_css_class("nyx-overline");
     let hdr_sep = gtk4::Label::new(Some("/"));
     hdr_sep.add_css_class("nyx-caption");
-    let hdr_active_domain = gtk4::Label::new(Some(STUDIO_DOMAINS[0].title(init_loc)));
+    let hdr_active_domain = gtk4::Label::new(Some(domain_descriptor(initial_tab).title(init_loc)));
     hdr_active_domain.add_css_class("nyx-nav-title");
     header_title_box.append(&hdr_brand);
     header_title_box.append(&hdr_sep);
@@ -317,7 +406,7 @@ pub fn build_studio_window(
     rail_jump_btn.set_child(Some(&rj_row));
     left_rail.append(&rail_jump_btn);
 
-    // Scrollable 10-Domain Navigation List inside Left Rail
+    // Scrollable grouped Navigation List inside Left Rail (`Home` + 3 human sections)
     let nav_scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
@@ -385,8 +474,10 @@ pub fn build_studio_window(
     overlay_host.set_child(Some(&toolbar_view));
     window.set_content(Some(&toast_overlay));
 
-    // Tab navigation synchronizer
+    // Tab navigation synchronizer (row <-> tab resolution strictly via the maps below)
     let suppress_nav_signal = Rc::new(Cell::new(false));
+    let row_tab_map: RowTabMap = Rc::new(RefCell::new(HashMap::new()));
+    let tab_row_map: TabRowMap = Rc::new(RefCell::new(HashMap::new()));
     let switch_tab_fn: Rc<dyn Fn(StudioTab)> = {
         let st = stack.clone();
         let nl = nav_list.clone();
@@ -394,6 +485,7 @@ pub fn build_studio_window(
         let hdr_lbl = hdr_active_domain.clone();
         let sup = Rc::clone(&suppress_nav_signal);
         let theme_ref = Rc::clone(&runtime.theme_state);
+        let rows_ref = Rc::clone(&tab_row_map);
 
         Rc::new(move |tab: StudioTab| {
             {
@@ -403,13 +495,11 @@ pub fn build_studio_window(
                 st.set_visible_child_name(tab.as_slug());
             }
             let loc = theme_ref.borrow().locale;
-            if let Some(pos) = StudioTab::ALL.iter().position(|t| *t == tab) {
-                let desc = &STUDIO_DOMAINS[pos];
-                hdr_lbl.set_text(desc.title(loc));
+            hdr_lbl.set_text(domain_descriptor(tab).title(loc));
+            let row_opt = rows_ref.borrow().get(&tab).cloned();
+            if let Some(row) = row_opt {
                 sup.set(true);
-                if let Some(row) = nl.row_at_index(pos as i32) {
-                    nl.select_row(Some(&row));
-                }
+                nl.select_row(Some(&row));
                 sup.set(false);
             }
         })
@@ -427,17 +517,30 @@ pub fn build_studio_window(
     {
         let sw = Rc::clone(&switch_tab_fn);
         let sup = Rc::clone(&suppress_nav_signal);
+        let map = Rc::clone(&row_tab_map);
         nav_list.connect_row_selected(move |_, row_opt| {
             if sup.get() {
                 return;
             }
-            if let Some(row) = row_opt {
-                let idx = row.index();
-                if let Ok(u_idx) = usize::try_from(idx)
-                    && let Some(&tab) = StudioTab::ALL.get(u_idx)
-                {
-                    sw(tab);
-                }
+            let tab_opt = row_opt.and_then(|row| map.borrow().get(&row.index()).copied());
+            if let Some(tab) = tab_opt {
+                sw(tab);
+            }
+        });
+    }
+    {
+        // Keyboard activation (Enter/Space) on an already-selected row re-asserts the page;
+        // header rows are non-activatable and absent from `map`, so they are ignored twice over.
+        let sw = Rc::clone(&switch_tab_fn);
+        let sup = Rc::clone(&suppress_nav_signal);
+        let map = Rc::clone(&row_tab_map);
+        nav_list.connect_row_activated(move |_, row| {
+            if sup.get() {
+                return;
+            }
+            let tab_opt = map.borrow().get(&row.index()).copied();
+            if let Some(tab) = tab_opt {
+                sw(tab);
             }
         });
     }
@@ -474,6 +577,8 @@ pub fn build_studio_window(
         let st = stack.clone();
         let nl = nav_list.clone();
         let sup = Rc::clone(&suppress_nav_signal);
+        let row_tab_r = Rc::clone(&row_tab_map);
+        let tab_row_r = Rc::clone(&tab_row_map);
         let coord_r = coord.clone();
         let rt_r = runtime.clone();
         let data_r = Rc::clone(&data_state);
@@ -542,57 +647,93 @@ pub fn build_studio_window(
                 footer_ipc_val_w.remove_css_class("nyx-badge-ok");
             }
 
-            // 2. Rebuild 10-Domain Left Navigation Rail rows
+            // 2. Rebuild the grouped Left Navigation Rail rows + both lookup maps atomically
             sup.set(true);
             while let Some(child) = nl.first_child() {
                 nl.remove(&child);
             }
-            for (idx, desc) in STUDIO_DOMAINS.iter().enumerate() {
-                let row = gtk4::ListBoxRow::new();
-                row.set_selectable(true);
-                let key_digit = if idx == 9 { 0 } else { idx + 1 };
-                let row_tip = match loc {
-                    UiLocale::ZhCn => format!("{}（快捷键 Ctrl+{key_digit}）", desc.title(loc)),
-                    UiLocale::EnUs => format!("{} (Ctrl+{key_digit})", desc.title(loc)),
-                };
-                row.set_tooltip_text(Some(&row_tip));
-                set_pointer(&row);
+            {
+                let mut row_tabs = row_tab_r.borrow_mut();
+                let mut tab_rows = tab_row_r.borrow_mut();
+                row_tabs.clear();
+                tab_rows.clear();
+                for entry in NAV_LAYOUT {
+                    let row = gtk4::ListBoxRow::new();
+                    match entry {
+                        NavEntry::Header(group) => {
+                            row.set_selectable(false);
+                            row.set_activatable(false);
+                            row.set_focusable(false);
+                            row.add_css_class("nyx-nav-group-row");
+                            let hdr = gtk4::Label::new(Some(group.title(loc)));
+                            hdr.add_css_class("nyx-nav-group-hdr");
+                            hdr.set_halign(gtk4::Align::Start);
+                            configure_ellipsize(&hdr, 22);
+                            row.set_child(Some(&hdr));
+                            nl.append(&row);
+                        }
+                        NavEntry::Page(tab) => {
+                            let desc = domain_descriptor(tab);
+                            row.set_selectable(true);
+                            row.set_activatable(true);
+                            let row_tip = match loc {
+                                UiLocale::ZhCn => format!(
+                                    "{}（快捷键 {}）",
+                                    desc.title(loc),
+                                    tab_shortcut_label(tab)
+                                ),
+                                UiLocale::EnUs => {
+                                    format!("{} ({})", desc.title(loc), tab_shortcut_label(tab))
+                                }
+                            };
+                            row.set_tooltip_text(Some(&row_tip));
+                            row.update_property(&[gtk4::accessible::Property::Label(
+                                desc.title(loc),
+                            )]);
+                            set_pointer(&row);
 
-                let item_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 9);
-                item_box.add_css_class("nyx-nav-row");
+                            let item_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                            item_box.add_css_class("nyx-nav-row");
+                            if tab == StudioTab::Home {
+                                item_box.add_css_class("nyx-nav-row-home");
+                            }
 
-                let idx_lbl = gtk4::Label::new(Some(&format!("{:02}", idx + 1)));
-                idx_lbl.add_css_class("nyx-nav-index");
-                idx_lbl.set_valign(gtk4::Align::Center);
+                            let icon =
+                                safe_icon(Some(desc.icon_name), "applications-system-symbolic");
+                            icon.set_pixel_size(16);
+                            icon.add_css_class("nyx-nav-icon");
+                            icon.set_valign(gtk4::Align::Center);
 
-                let icon = safe_icon(Some(desc.icon_name), "applications-system-symbolic");
-                icon.set_valign(gtk4::Align::Center);
+                            let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+                            text_col.set_hexpand(true);
+                            text_col.set_valign(gtk4::Align::Center);
 
-                let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
-                text_col.set_hexpand(true);
+                            let title = gtk4::Label::new(Some(desc.title(loc)));
+                            title.add_css_class("nyx-nav-title");
+                            title.set_halign(gtk4::Align::Start);
+                            configure_ellipsize(&title, 18);
 
-                let title = gtk4::Label::new(Some(desc.title(loc)));
-                title.add_css_class("nyx-nav-title");
-                title.set_halign(gtk4::Align::Start);
-                configure_ellipsize(&title, 18);
+                            let sub = gtk4::Label::new(Some(desc.subtitle(loc)));
+                            sub.add_css_class("nyx-nav-subtitle");
+                            sub.set_halign(gtk4::Align::Start);
+                            configure_ellipsize(&sub, 22);
 
-                let sub = gtk4::Label::new(Some(desc.subtitle(loc)));
-                sub.add_css_class("nyx-nav-subtitle");
-                sub.set_halign(gtk4::Align::Start);
-                configure_ellipsize(&sub, 22);
+                            text_col.append(&title);
+                            text_col.append(&sub);
 
-                text_col.append(&title);
-                text_col.append(&sub);
-
-                item_box.append(&idx_lbl);
-                item_box.append(&icon);
-                item_box.append(&text_col);
-                row.set_child(Some(&item_box));
-                nl.append(&row);
+                            item_box.append(&icon);
+                            item_box.append(&text_col);
+                            row.set_child(Some(&item_box));
+                            nl.append(&row);
+                            row_tabs.insert(row.index(), tab);
+                            tab_rows.insert(tab, row);
+                        }
+                    }
+                }
             }
             sup.set(false);
 
-            // 3. Clear coordinator hooks & rebuild all 10 domain pages cleanly inside `stack`
+            // 3. Clear coordinator hooks & rebuild all 11 pages cleanly inside `stack`
             let prev_transition = st.transition_type();
             st.set_transition_type(gtk4::StackTransitionType::None);
             coord_r.clear_for_rebuild();
@@ -600,6 +741,7 @@ pub fn build_studio_window(
                 st.remove(&child);
             }
 
+            let p0 = build_home_dashboard_domain(&rt_r, &data, &coord_r);
             let p1 = build_appearance_domain(&rt_r, &data, &coord_r);
             let p2 = build_wallpapers_domain(&rt_r, &data, &coord_r);
             let p3 = build_display_input_domain(&rt_r, &data, &coord_r);
@@ -611,6 +753,7 @@ pub fn build_studio_window(
             let p9 = build_notifications_keybinds_domain(&rt_r, &data, &coord_r);
             let p10 = build_configs_audit_domain(&rt_r, &data, &coord_r);
 
+            st.add_named(&p0, Some(StudioTab::Home.as_slug()));
             st.add_named(&p1, Some(StudioTab::Appearance.as_slug()));
             st.add_named(&p2, Some(StudioTab::Wallpapers.as_slug()));
             st.add_named(&p3, Some(StudioTab::DisplayInput.as_slug()));
@@ -688,7 +831,7 @@ pub fn build_studio_window(
         })
     };
 
-    // Populate initial 10 domains & rail immediately
+    // Populate initial 11 pages & grouped rail immediately
     rebuild_all_fn();
 
     // Direct synchronous `set_locale_fn` (for external callers, self-test, and screenshot runner)
@@ -829,6 +972,7 @@ pub fn build_studio_window(
                     stack_h.remove(&old_child);
                 }
                 let new_child = match tab {
+                    StudioTab::Home => build_home_dashboard_domain(&rt_h, &data_snap, &coord_h),
                     StudioTab::Appearance => build_appearance_domain(&rt_h, &data_snap, &coord_h),
                     StudioTab::Wallpapers => build_wallpapers_domain(&rt_h, &data_snap, &coord_h),
                     StudioTab::DisplayInput => {
@@ -1324,6 +1468,16 @@ fn install_ctrl_k_jump_overlay(
                 sw(t);
                 return glib::Propagation::Stop;
             }
+            // `Alt+Home` -> Overview. Deliberately NOT `Ctrl+Home`, which text editors (config
+            // editor `TextView`) need for "jump to document start".
+            if alt
+                && !ctrl
+                && !scrim_w.is_visible()
+                && (keyval == gdk4::Key::Home || keyval == gdk4::Key::KP_Home)
+            {
+                sw(StudioTab::Home);
+                return glib::Propagation::Stop;
+            }
             glib::Propagation::Proceed
         });
         window.add_controller(win_keys);
@@ -1374,8 +1528,9 @@ pub fn try_capture_window_to_png(
     Ok(Some((texture.width(), texture.height())))
 }
 
-/// Run the automated `--render-screenshots <dir>` showcase pipeline across all 10 domains
-/// in both `UiLocale::ZhCn` (pure Chinese) and `UiLocale::EnUs` (pure English), then quit cleanly.
+/// Run the automated `--render-screenshots <dir>` showcase pipeline across the Home overview and
+/// all 10 domains in both `UiLocale::ZhCn` (pure Chinese) and `UiLocale::EnUs` (pure English),
+/// then quit cleanly.
 pub fn schedule_screenshot_capture_sequence(
     app: &libadwaita::Application,
     shell: &StudioShell,
@@ -1393,6 +1548,13 @@ pub fn schedule_screenshot_capture_sequence(
     let paintable = gtk4::WidgetPaintable::new(Some(&shell.window));
 
     let steps: Vec<ScreenshotStep> = vec![
+        (
+            "studio-00-home-zh.png",
+            Box::new(|s, _| {
+                s.set_locale(UiLocale::ZhCn);
+                s.switch_tab(StudioTab::Home);
+            }),
+        ),
         (
             "studio-01-appearance-zh.png",
             Box::new(|s, _| {
@@ -1542,5 +1704,55 @@ mod tests {
         assert_eq!(tab_for_digit_shortcut(gdk4::Key::_0), Some(StudioTab::ConfigsAudit));
         assert_eq!(tab_for_digit_shortcut(gdk4::Key::KP_0), Some(StudioTab::ConfigsAudit));
         assert_eq!(tab_for_digit_shortcut(gdk4::Key::a), None);
+    }
+
+    #[test]
+    fn grouped_nav_layout_lists_every_page_exactly_once_with_home_first() {
+        assert_eq!(NAV_LAYOUT[0], NavEntry::Page(StudioTab::Home));
+        for tab in StudioTab::ALL {
+            let hits = NAV_LAYOUT
+                .iter()
+                .filter(|e| **e == NavEntry::Page(tab))
+                .count();
+            assert_eq!(hits, 1, "{tab:?} must appear exactly once in the rail");
+            assert_eq!(domain_descriptor(tab).tab, tab);
+            for loc in UiLocale::ALL {
+                let tip = match loc {
+                    UiLocale::ZhCn => format!(
+                        "{}（快捷键 {}）",
+                        domain_descriptor(tab).title(loc),
+                        tab_shortcut_label(tab)
+                    ),
+                    UiLocale::EnUs => format!(
+                        "{} ({})",
+                        domain_descriptor(tab).title(loc),
+                        tab_shortcut_label(tab)
+                    ),
+                };
+                validate_single_language_copy(loc, &tip)
+                    .unwrap_or_else(|e| panic!("rail tooltip {tip:?} ({loc}) -> {e}"));
+            }
+        }
+        let headers: Vec<NavGroup> = NAV_LAYOUT
+            .iter()
+            .filter_map(|e| match e {
+                NavEntry::Header(g) => Some(*g),
+                NavEntry::Page(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            headers,
+            vec![NavGroup::Everyday, NavGroup::ConnectPerf, NavGroup::System]
+        );
+        for g in headers {
+            for loc in UiLocale::ALL {
+                validate_single_language_copy(loc, g.title(loc)).unwrap();
+            }
+        }
+        // No header may sit directly after another header or at the very end.
+        for pair in NAV_LAYOUT.windows(2) {
+            assert!(!matches!(pair, [NavEntry::Header(_), NavEntry::Header(_)]));
+        }
+        assert!(matches!(NAV_LAYOUT[NAV_LAYOUT.len() - 1], NavEntry::Page(_)));
     }
 }

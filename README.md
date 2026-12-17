@@ -138,6 +138,8 @@ Selandia's Niri/
 
 ## 5. All-in-One Studio 10 大控制域 (`selandia-studio`)
 
+0. **系统总览首页 (`Home`，默认落地页)**：整机硬件与系统概览、基于 7 层体检的**一键修复**（透明大页、USB 防爆音护盾、主机防火墙，均二次确认并经 Polkit 鉴权）、2×4 快捷控制磁贴与 2×2 快速直达工作台；左侧导航按「日常体验 / 连接与性能 / 系统与底层」分组呈现。
+
 1. **外观与主题 (`Appearance`)**：三大几何原型、18 套 WCAG AAA 深浅预设、护眼模式、四向侧栏停靠边（`Left`/`Right`/`Top`/`Bottom`）、界面语言（简体中文 / English）、透明度与字号缩放、跨生态主题同步，以及 **系统身份、RFC-1123 主机名、`NTP` 网络自动校时与 IANA 时区管理**。
 2. **壁纸与创意工坊 (`Wallpapers`)**：本地 `~/Pictures/Wallpapers` + Steam Workshop `431960` 资源库扫描、动态场景 `project.json` 交互参数、多分辨率智能适配与焦点对齐、`playlist.items` 队列管理与二次确认清空、`BoundedLruCache` 96 张缩略图缓存、定时与**播完切换**、全屏 `SIGSTOP` 自动暂停及智能静音。
 3. **显示与输入 (`DisplayInput`)**：Cairo 交互式多显示器空间画布（支持任意分辨率/刷新率/缩放/VRR 与 10 秒安全回退）、DDC/CI 与笔记本内建背光、硬件色温夜览、Niri 滚动布局与动效、键鼠触控板/XKB/`Fcitx5`、`xdg-mime` 默认应用，以及 **主板 ARGB 与 Razer 无线鼠标外设控制**（无硬件时安全隐藏降级）。

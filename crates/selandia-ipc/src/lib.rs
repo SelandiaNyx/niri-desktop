@@ -137,11 +137,13 @@ mod tests {
     }
 
     #[test]
-    fn studio_tab_10_domains_and_legacy_slugs_resolve_cleanly() {
-        assert_eq!(StudioTab::ALL.len(), 10);
+    fn studio_tab_home_plus_10_domains_and_legacy_slugs_resolve_cleanly() {
+        assert_eq!(StudioTab::ALL.len(), 11);
+        assert_eq!(StudioTab::ALL[0], StudioTab::Home);
+        assert_eq!(StudioTab::default(), StudioTab::Home);
         assert_eq!(ShellSurface::AiDrawer.namespace(), "selandia-ai");
 
-        // Canonical roundtrip for all 10 domains.
+        // Canonical roundtrip for Home + all 10 domains.
         for (idx, tab) in StudioTab::ALL.into_iter().enumerate() {
             assert_eq!(tab.index(), idx);
             assert_eq!(StudioTab::from_slug(tab.as_slug()), Some(tab));
@@ -159,6 +161,10 @@ mod tests {
 
         // Backward-compatible legacy page aliases across all 25+ legacy names.
         let expected_aliases = [
+            ("home", StudioTab::Home),
+            ("overview", StudioTab::Home),
+            ("dashboard", StudioTab::Home),
+            ("start", StudioTab::Home),
             ("visual-themes", StudioTab::Appearance),
             ("appearance", StudioTab::Appearance),
             ("wallpapers", StudioTab::Wallpapers),
@@ -201,6 +207,26 @@ mod tests {
                 "legacy slug '{slug}' must map to {expected:?}"
             );
         }
+
+        // Serde wire names stay by-name (never ordinal) so inserting `Home` breaks no peer.
+        for (json, expected) in [
+            ("\"home\"", StudioTab::Home),
+            ("\"overview\"", StudioTab::Home),
+            ("\"appearance\"", StudioTab::Appearance),
+            ("\"visual_themes\"", StudioTab::Appearance),
+            ("\"configs_audit\"", StudioTab::ConfigsAudit),
+            ("\"keybinds-config\"", StudioTab::ConfigsAudit),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<StudioTab>(json).unwrap(),
+                expected,
+                "serde tab name {json} must map to {expected:?}"
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&StudioTab::Home).unwrap(),
+            "\"home\""
+        );
     }
 
     #[test]

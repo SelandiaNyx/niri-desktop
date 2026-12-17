@@ -95,8 +95,9 @@
      - `polkit.rs`：原生 Wayland Polkit 鉴权提示表面。
      - `wallpaper.rs`：GTK4 壁纸交叉淡入与后端桥接层。
 2. **`crates/selandia-studio/`** — All-in-One 系统设置工作台 (`com.selandianyx.Studio`，核心：`main.rs`、`lib.rs`、`window.rs`、`runtime.rs`、`search_jump.rs`、`style.rs`、`i18n_helpers.rs`)
-   - **`src/domains/` 全部 10 大控制域 + 协调器**：
-     - `mod.rs`：`DomainCoordinator`（代际取消 `spawn_scoped`、卡片滚动闪烁锚点、主题/语言/跳转钩子）。
+   - **`src/domains/` 系统总览首页 + 全部 10 大控制域 + 协调器**：
+     - `mod.rs`：`DomainCoordinator`（代际取消 `spawn_scoped`、卡片滚动闪烁锚点、**子标签感知跳转 `register_card_in_subtab`**、主题/语言/跳转钩子），以及可复用的**页内分段子标签工作区 `build_subtab_bar` / `build_subtab_workspace`**（消除超长纵向滚动）。
+     - `home_dashboard.rs` (**Home，默认落地页**)：整机概览（系统/内核/CPU 拓扑/主显卡/内存与系统盘/会话/运行时长）、基于 7 层体检的**一键修复条**（THP `madvise`、高采样率 USB 防爆音护盾、主机防火墙，均二次确认 + Polkit）、2×4 快捷控制磁贴与 2×2 快速直达工作台；任一探测缺失只置灰自身磁贴。
      - `appearance.rs` (**Domain 1**)：3 结构原型、18 套 WCAG AAA 预设、护眼模式、4 向侧栏、纯净中英切换、透明度/字号/动效、9 应用同步、**系统身份/主机名/NTP 校时与 IANA 时区**。
      - `wallpapers.rs` (**Domain 2**)：本地 + Steam Workshop `431960` 画廊、96 缩略图 LRU、动态场景 `project.json` 参数、多分辨率填充与焦点对齐、播完/定时/随机播放列表、全屏静音联动。
      - `display_input.rs` (**Domain 3**)：交互式多显示器 Cairo 画布（10s 自动回退）、DDC/CI 与内建背光、硬件夜览、Niri 平铺与动效、键鼠触控板与 `Fcitx5`、默认应用 (`xdg-mime`)、**主板 ARGB & Razer 无线鼠标外设控制**。

@@ -1,8 +1,13 @@
-//! 10-Domain Selandia Studio (`com.selandianyx.Studio`) built on GTK4 4.24 & Libadwaita 1.10.
+//! 11-page Selandia Studio (`com.selandianyx.Studio`) built on GTK4 4.24 & Libadwaita 1.10.
 //!
 //! Delivers instant `<60ms` single-press window presentation with async system hydration,
 //! strict single-language UI copy (`UiLocale::ZhCn` pure Chinese vs `UiLocale::EnUs` pure English),
-//! and full feature coverage across all 10 desktop control domains.
+//! a flagship `Home` overview dashboard (default landing page when no tab slug is passed), and full
+//! feature coverage across all 10 desktop control domains.
+//!
+//! - **Owns**: CLI parsing (`parse_studio_cli`), the 11-entry page catalog (`STUDIO_DOMAINS`, kept
+//!   index-aligned with `StudioTab::ALL`), `--self-test`, and `AdwApplication` lifecycle.
+//! - **Does NOT own**: page UIs (`domains/*`), the window shell (`window.rs`), or system I/O.
 
 pub mod domains;
 pub mod i18n_helpers;
@@ -42,7 +47,7 @@ pub mod deps {
 
 pub const APP_ID: &str = "com.selandianyx.Studio";
 
-/// Metadata descriptor for each of the 10 Studio domains.
+/// Metadata descriptor for each of the 11 Studio pages (`Home` + 10 domains).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StudioDomainDescriptor {
     pub tab: StudioTab,
@@ -69,7 +74,16 @@ impl StudioDomainDescriptor {
     }
 }
 
-pub const STUDIO_DOMAINS: [StudioDomainDescriptor; 10] = [
+/// Page catalog, index-aligned with `StudioTab::ALL` (asserted by unit tests).
+pub const STUDIO_DOMAINS: [StudioDomainDescriptor; 11] = [
+    StudioDomainDescriptor {
+        tab: StudioTab::Home,
+        icon_name: "go-home-symbolic",
+        title_zh: "系统总览",
+        title_en: "Overview",
+        subtitle_zh: "整机状态、一键修复与快捷开关",
+        subtitle_en: "Health, one-click fixes, and quick switches",
+    },
     StudioDomainDescriptor {
         tab: StudioTab::Appearance,
         icon_name: "applications-graphics-symbolic",
@@ -230,7 +244,7 @@ pub fn resolve_tab_slug(slug: &str) -> Result<StudioTab, String> {
         "notifications" | "shortcuts" | "binds" | "keybinds" => Ok(StudioTab::NotificationsKeybinds),
         "configs" | "backup" | "system" | "audit" | "snapshots" => Ok(StudioTab::ConfigsAudit),
         other => Err(format!(
-            "unknown Studio domain slug '{other}' (expected appearance, wallpapers, display-input, audio-capture, network-remote, performance-gaming, storage-services, packages-security, notifications-keybinds, or configs-audit)"
+            "unknown Studio domain slug '{other}' (expected home, appearance, wallpapers, display-input, audio-capture, network-remote, performance-gaming, storage-services, packages-security, notifications-keybinds, or configs-audit)"
         )),
     }
 }
@@ -322,11 +336,19 @@ pub fn run_self_test() -> Result<(), String> {
     let (_fast_rt, _fast_init) = StudioRuntime::initialize_fast(true);
     let fast_ms = t_fast.elapsed().as_millis();
 
-    // 2. Construct hydrated 10-domain Studio window
+    // 2. Construct hydrated 11-page Studio window (lands on `Home`, exactly like a real launch)
     let (runtime, initial) = StudioRuntime::initialize(true);
-    let shell = build_studio_window(None, &runtime, &initial, StudioTab::Appearance);
+    let shell = build_studio_window(None, &runtime, &initial, StudioTab::Home);
+    if *shell.coord.active_tab.borrow() != StudioTab::Home {
+        return Err("Studio did not land on the Home overview".into());
+    }
+    for card_id in ["home-overview", "home-autofix", "home-quick", "home-launchpad"] {
+        if !shell.coord.has_card(card_id) {
+            return Err(format!("Home dashboard card anchor '{card_id}' is not registered"));
+        }
+    }
 
-    // 3. Audit EVERY widget across all 10 domains in `UiLocale::ZhCn` (100% pure Chinese)
+    // 3. Audit EVERY widget across all 11 pages in `UiLocale::ZhCn` (100% pure Chinese)
     shell.set_locale(UiLocale::ZhCn);
     for tab in StudioTab::ALL {
         if shell.stack.child_by_name(tab.as_slug()).is_none() {
@@ -357,7 +379,7 @@ pub fn run_self_test() -> Result<(), String> {
         ));
     }
 
-    // 4. Switch live to `UiLocale::EnUs` and audit EVERY widget across all 10 domains (0 CJK!)
+    // 4. Switch live to `UiLocale::EnUs` and audit EVERY widget across all 11 pages (0 CJK!)
     shell.set_locale(UiLocale::EnUs);
     for tab in StudioTab::ALL {
         if shell.stack.child_by_name(tab.as_slug()).is_none() {
@@ -406,7 +428,7 @@ pub fn run_self_test() -> Result<(), String> {
     let widget_count = shell.total_widget_count();
     if widget_count < 350 {
         return Err(format!(
-            "Unexpectedly low 10-domain Studio widget count ({widget_count} < 350)"
+            "Unexpectedly low 11-page Studio widget count ({widget_count} < 350)"
         ));
     }
 
@@ -423,6 +445,11 @@ pub fn run_self_test() -> Result<(), String> {
         }
     }
     for query in [
+        "系统总览",
+        "一键修复",
+        "快捷开关",
+        "整机状态",
+        "overview",
         "显存",
         "护眼",
         "混音",
@@ -488,7 +515,7 @@ fn spawn_or_present_interactive_shell(
     }
     *active_shell_slot.borrow_mut() = Some(shell.clone());
 
-    // Hydrate async system probes off the UI thread and refresh all 10 domains smoothly
+    // Hydrate async system probes off the UI thread and refresh all 11 pages smoothly
     let shell_hydrate = shell;
     let fut = runtime.build_hydration_future(fast_initial);
     runtime.spawn_on_main(fut, move |hydrated| {
@@ -501,7 +528,7 @@ pub fn run_studio(args: StudioCliArgs) -> Result<(), String> {
     if args.help {
         println!(
             "Usage: selandia-studio [tab-slug] [--self-test] [--render-screenshots <dir>]\n\
-             Domains: appearance | wallpapers | display-input | audio-capture | network-remote | performance-gaming | storage-services | packages-security | notifications-keybinds | configs-audit"
+             Pages: home (default) | appearance | wallpapers | display-input | audio-capture | network-remote | performance-gaming | storage-services | packages-security | notifications-keybinds | configs-audit"
         );
         return Ok(());
     }
@@ -510,7 +537,8 @@ pub fn run_studio(args: StudioCliArgs) -> Result<(), String> {
         return run_self_test();
     }
 
-    let default_tab = args.initial_tab.unwrap_or(StudioTab::Appearance);
+    // No slug -> land on the flagship `Home` overview so beginners never start inside a deep domain.
+    let default_tab = args.initial_tab.unwrap_or(StudioTab::Home);
 
     // Screenshot mode runs non-uniquely with pre-hydrated data for deterministic 12-frame capture.
     if let Some(out_dir) = args.render_screenshots {
@@ -589,14 +617,16 @@ mod tests {
     use selandia_sys::NiriKeybind;
 
     #[test]
-    fn verifies_libadwaita_1_10_app_id_and_ten_domain_single_language_catalog() {
+    fn verifies_libadwaita_1_10_app_id_and_home_plus_ten_domain_single_language_catalog() {
         let (maj, min, _mic) = linked_adwaita_version();
         assert_eq!(maj, 1);
         assert!(min >= 10, "expected libadwaita >= 1.10, found 1.{min}");
         assert_eq!(APP_ID, "com.selandianyx.Studio");
-        assert_eq!(STUDIO_DOMAINS.len(), 10);
-        for (desc, expected_tab) in STUDIO_DOMAINS.iter().zip(StudioTab::ALL) {
+        assert_eq!(STUDIO_DOMAINS.len(), 11);
+        assert_eq!(STUDIO_DOMAINS[0].tab, StudioTab::Home);
+        for (idx, (desc, expected_tab)) in STUDIO_DOMAINS.iter().zip(StudioTab::ALL).enumerate() {
             assert_eq!(desc.tab, expected_tab);
+            assert_eq!(expected_tab.index(), idx, "STUDIO_DOMAINS must stay index-aligned");
             validate_single_language_copy(UiLocale::ZhCn, desc.title_zh)
                 .expect("domain title_zh must be pure ZhCn");
             validate_single_language_copy(UiLocale::ZhCn, desc.subtitle_zh)
@@ -609,10 +639,20 @@ mod tests {
     }
 
     #[test]
-    fn parses_cli_all_ten_tab_slugs_legacy_aliases_and_flags() {
+    fn parses_cli_home_plus_all_ten_tab_slugs_legacy_aliases_and_flags() {
         for tab in StudioTab::ALL {
             let parsed = parse_studio_cli([tab.as_slug()]).unwrap();
             assert_eq!(parsed.initial_tab, Some(tab));
+        }
+
+        // No slug -> no explicit tab (run_studio then lands on `Home`).
+        assert_eq!(parse_studio_cli(Vec::<String>::new()).unwrap().initial_tab, None);
+        for slug in ["home", "overview", "dashboard", "start", "--tab=home"] {
+            assert_eq!(
+                parse_studio_cli([slug]).unwrap().initial_tab,
+                Some(StudioTab::Home),
+                "slug '{slug}' must open Home"
+            );
         }
 
         // Legacy 6-domain aliases remain 100% compatible

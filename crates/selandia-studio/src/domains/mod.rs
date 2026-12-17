@@ -1,10 +1,20 @@
 //! Shared domain UI primitives, scroll-and-flash card anchor registry, and cross-domain hooks
-//! across all 10 complete Selandia Studio domains.
+//! across the `Home` overview dashboard and all 10 complete Selandia Studio domains.
+//!
+//! - **Owns**: `DomainCoordinator` (card anchor registry, sub-tab-aware `Ctrl+K` jump routing,
+//!   theme listeners, generation-scoped async callbacks), shared card/hero/pill builders, the
+//!   reusable segmented in-page sub-tab workspace (`build_subtab_bar` / `build_subtab_workspace`),
+//!   and the desktop-app icon index.
+//! - **Does NOT own**: any domain's business logic (each lives in its own `domains/<name>.rs`) or
+//!   any system write path (always delegated to `selandia-sys`).
+//! - **Fault isolation**: every registry is cleared atomically in `clear_for_rebuild()` so a stale
+//!   sub-tab switcher or card anchor from a previous locale/hydration rebuild can never be invoked.
 
 pub mod appearance;
 pub mod audio_capture;
 pub mod configs_audit;
 pub mod display_input;
+pub mod home_dashboard;
 pub mod network_remote;
 pub mod notifications_keybinds;
 pub mod packages_security;
@@ -30,11 +40,19 @@ type ThemeListener = Box<dyn Fn(&ActiveThemeConfig)>;
 pub type StrHook = Rc<RefCell<Option<Box<dyn Fn(&str)>>>>;
 pub type LocaleHook = Rc<RefCell<Option<Box<dyn Fn(UiLocale)>>>>;
 pub type NavigateCardHook = Rc<RefCell<Option<Box<dyn Fn(StudioTab, &'static str)>>>>;
+/// Shared sub-tab switcher returned by [`build_subtab_bar`] / [`build_subtab_workspace`].
+pub type SubtabSwitchFn = Rc<dyn Fn(&str)>;
 
-/// Shared coordinator connecting the shell window, `Ctrl+K` jump bar, locale switcher, and all 10 domains.
+/// Shared coordinator connecting the shell window, `Ctrl+K` jump bar, locale switcher, the `Home`
+/// overview, and all 10 domains.
 #[derive(Clone)]
 pub struct DomainCoordinator {
     cards: Rc<RefCell<HashMap<&'static str, (gtk4::ScrolledWindow, gtk4::Widget)>>>,
+    /// `card_id -> (sub-tab switcher, sub-tab slug)` for cards that live inside an in-page
+    /// segmented sub-tab `gtk4::Stack`. Consulted by `scroll_and_flash_card` so a jump ALWAYS
+    /// reveals the owning sub-tab BEFORE computing scroll bounds (a hidden stack child has no
+    /// valid allocation, so scrolling first would silently target `y = 0`).
+    subtab_routes: Rc<RefCell<HashMap<&'static str, (SubtabSwitchFn, &'static str)>>>,
     flash_seq: Rc<RefCell<HashMap<String, u64>>>,
     theme_listeners: Rc<RefCell<Vec<ThemeListener>>>,
     pub apply_preset_hook: StrHook,
@@ -57,6 +75,7 @@ impl DomainCoordinator {
     ) -> Self {
         Self {
             cards: Rc::new(RefCell::new(HashMap::new())),
+            subtab_routes: Rc::new(RefCell::new(HashMap::new())),
             flash_seq: Rc::new(RefCell::new(HashMap::new())),
             theme_listeners: Rc::new(RefCell::new(Vec::new())),
             apply_preset_hook: Rc::new(RefCell::new(None)),
@@ -83,6 +102,7 @@ impl DomainCoordinator {
     pub fn clear_for_rebuild(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
         self.cards.borrow_mut().clear();
+        self.subtab_routes.borrow_mut().clear();
         self.flash_seq.borrow_mut().clear();
         self.theme_listeners.borrow_mut().clear();
         *self.apply_preset_hook.borrow_mut() = None;
@@ -124,6 +144,28 @@ impl DomainCoordinator {
         );
     }
 
+    /// Register `card` (scrolled by `scroller`) that lives inside the sub-tab `subtab_slug` of an
+    /// in-page segmented workspace. `Ctrl+K` / `navigate_to` jumps first call
+    /// `subtab_switch(subtab_slug)` and only THEN scroll + flash the card.
+    pub fn register_card_in_subtab(
+        &self,
+        card_id: &'static str,
+        subtab_switch: &SubtabSwitchFn,
+        subtab_slug: &'static str,
+        scroller: &gtk4::ScrolledWindow,
+        card: &impl IsA<gtk4::Widget>,
+    ) {
+        self.register_card(card_id, scroller, card);
+        self.subtab_routes
+            .borrow_mut()
+            .insert(card_id, (Rc::clone(subtab_switch), subtab_slug));
+    }
+
+    /// Whether `card_id` is currently registered (used by self-tests and jump-catalog audits).
+    pub fn has_card(&self, card_id: &str) -> bool {
+        self.cards.borrow().contains_key(card_id)
+    }
+
     pub fn on_theme_changed(&self, listener: impl Fn(&ActiveThemeConfig) + 'static) {
         self.theme_listeners.borrow_mut().push(Box::new(listener));
     }
@@ -150,6 +192,18 @@ impl DomainCoordinator {
 
     /// Scroll `card_id`'s parent `ScrolledWindow` to bring `card_id` into focus and flash its border.
     pub fn scroll_and_flash_card(&self, card_id: &str) {
+        // Reveal the owning in-page sub-tab first. The switcher is cloned out of the registry
+        // BEFORE invocation so a switcher that (re)registers routes can never hit a `RefCell`
+        // double-borrow panic.
+        let route = self
+            .subtab_routes
+            .borrow()
+            .get(card_id)
+            .map(|(sw, slug)| (Rc::clone(sw), *slug));
+        if let Some((switch_fn, slug)) = route {
+            switch_fn(slug);
+        }
+
         let entry = self.cards.borrow().get(card_id).cloned();
         let Some((scroller, card)) = entry else {
             return;
@@ -1213,4 +1267,120 @@ pub fn labeled_field(label: &str, widget: &impl IsA<gtk4::Widget>) -> gtk4::Box 
     col.append(&lbl);
     col.append(widget);
     col
+}
+
+// ============================================================================
+// Reusable In-Page Segmented Sub-Tab Workspace
+// ============================================================================
+//
+// WHY: long domains used to stack 6-10 cards in one endless vertical scroll. A segmented pill
+// bar + `gtk4::Stack` lets a domain split into a few focused sub-pages while each sub-page keeps
+// its own `ScrolledWindow` (so `register_card_in_subtab` can scroll the correct viewport).
+
+/// One sub-tab descriptor: `(slug, localized label, symbolic icon name, page widget)`.
+pub type SubtabSpec<'a> = (&'static str, &'a str, &'a str, gtk4::Widget);
+
+/// Handle to a constructed sub-tab workspace.
+pub struct SubtabPane {
+    /// Vertical container: segmented bar on top, `stack` below (append this to the domain page).
+    pub container: gtk4::Box,
+    /// The page stack; children are named by sub-tab slug.
+    pub stack: gtk4::Stack,
+    /// Switch to a sub-tab by slug (unknown slugs are ignored safely, never panic).
+    pub switch_to: SubtabSwitchFn,
+}
+
+/// Build a segmented pill-tab bar (`.nyx-subtab-bar` / `.nyx-subtab-btn`) driving `stack`.
+///
+/// Every `(slug, ..)` in `tabs` must already be a named child of `stack` (or be added by the
+/// caller before the switcher is invoked); missing children are skipped without warnings so a
+/// partially-built domain degrades instead of emitting `GtkStack` criticals.
+pub fn build_subtab_bar(
+    stack: &gtk4::Stack,
+    tabs: &[(&'static str, &str, &str)],
+) -> (gtk4::Box, SubtabSwitchFn) {
+    let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    bar.add_css_class("nyx-subtab-bar");
+    bar.set_halign(gtk4::Align::Start);
+
+    let buttons: Rc<RefCell<Vec<(&'static str, gtk4::Button)>>> =
+        Rc::new(RefCell::new(Vec::with_capacity(tabs.len())));
+    for (slug, label, icon_name) in tabs {
+        let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let icon = safe_icon(Some(icon_name), "view-grid-symbolic");
+        icon.set_pixel_size(16);
+        let lbl = gtk4::Label::new(Some(label));
+        inner.append(&icon);
+        inner.append(&lbl);
+        let btn = gtk4::Button::builder().child(&inner).build();
+        btn.add_css_class("nyx-subtab-btn");
+        btn.update_property(&[gtk4::accessible::Property::Label(label)]);
+        set_pointer(&btn);
+        bar.append(&btn);
+        buttons.borrow_mut().push((slug, btn));
+    }
+
+    let switch_to: SubtabSwitchFn = {
+        let st = stack.clone();
+        let btns = Rc::clone(&buttons);
+        Rc::new(move |slug: &str| {
+            if st.child_by_name(slug).is_none() {
+                return;
+            }
+            st.set_visible_child_name(slug);
+            for (s, b) in btns.borrow().iter() {
+                let active = *s == slug;
+                if active {
+                    b.add_css_class("active");
+                } else {
+                    b.remove_css_class("active");
+                }
+            }
+        })
+    };
+
+    for (slug, btn) in buttons.borrow().iter() {
+        let sw = Rc::clone(&switch_to);
+        let target: &'static str = slug;
+        btn.connect_clicked(move |_| sw(target));
+    }
+
+    (bar, switch_to)
+}
+
+/// Build a complete segmented sub-tab workspace from `(slug, label, icon_name, widget)` tuples.
+/// The first tab is shown initially.
+pub fn build_subtab_workspace(tabs: &[SubtabSpec<'_>]) -> SubtabPane {
+    let stack = gtk4::Stack::builder()
+        .transition_type(gtk4::StackTransitionType::Crossfade)
+        .transition_duration(110)
+        .hhomogeneous(false)
+        .vhomogeneous(false)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    for (slug, _, _, widget) in tabs {
+        stack.add_named(widget, Some(slug));
+    }
+    let bar_specs: Vec<(&'static str, &str, &str)> = tabs
+        .iter()
+        .map(|(slug, label, icon, _)| (*slug, *label, *icon))
+        .collect();
+    let (bar, switch_to) = build_subtab_bar(&stack, &bar_specs);
+
+    let container = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    container.add_css_class("nyx-subtab-workspace");
+    container.set_hexpand(true);
+    container.set_vexpand(true);
+    container.append(&bar);
+    container.append(&stack);
+
+    if let Some((first, _, _, _)) = tabs.first() {
+        switch_to(first);
+    }
+    SubtabPane {
+        container,
+        stack,
+        switch_to,
+    }
 }
