@@ -1,8 +1,13 @@
 //! Instant `Ctrl+K` Command & Setting Jump Bar catalog and fuzzy ranker.
 //!
-//! Indexes the `Home` overview, all 10 Studio Domains, every setting card (`zh_CN` + `en_US`),
-//! all 18 curated WCAG AAA `DesignPreset`s, and all live-parsed `NiriKeybind` chords,
-//! while rendering strictly pure single-language UI copy in the active `UiLocale`.
+//! - **Owns**: `build_jump_catalog` and `search_jump_catalog`, indexing the `Home` overview,
+//!   all 10 Studio Domains (every setting card including Wave B deep hardware, ZRAM/boot,
+//!   App Store/ports, and user account cards across `zh_CN` + `en_US`), all 18 WCAG AAA
+//!   `DesignPreset`s, and all live-parsed `NiriKeybind` chords.
+//! - **Does NOT own**: UI overlay rendering (`window.rs`) or sub-tab card scroll routing
+//!   (`DomainCoordinator::register_card_in_subtab` in `domains/mod.rs`).
+//! - **Purity invariant**: All `title`, `subtitle`, and `badge` strings MUST pass
+//!   `selandia_design::validate_single_language_copy` for both `UiLocale::ZhCn` and `UiLocale::EnUs`.
 
 use selandia_design::all_presets;
 use selandia_ipc::{StudioTab, UiLocale};
@@ -159,6 +164,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
             sub_zh: "查看发行版与内核信息、修改主机名、开关网络自动校时并独立设置系统与状态栏时区",
             sub_en: "Inspect OS and kernel identity, change hostname, toggle NTP sync, and configure system and bar timezones",
             kw: "timezone time clock ntp hostname hostnamectl timedatectl os kernel utc sync 时区 时钟 主机名 网络校时 自动校时 同步 状态栏",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Appearance,
+            card_id: "appearance-user-account",
+            zh: "账户、登录终端与登录界面壁纸",
+            en: "User Account, Login Shell & Greeter Wallpaper",
+            sub_zh: "查看当前账户 UID 与用户组，切换 Fish/Bash/Zsh 默认登录终端并同步 greetd 登录界面壁纸",
+            sub_en: "Inspect account UID and groups, switch login shell (chsh), and sync wallpaper to greetd login screen",
+            kw: "account user uid groups login shell chsh fish bash zsh greetd greeter wallpaper 账户 用户 登录终端 登录壁纸 同步壁纸",
         },
         StaticCardSpec {
             tab: StudioTab::Appearance,
@@ -338,6 +352,33 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::PerformanceGaming,
+            card_id: "perf-scx-silicon",
+            zh: "sched_ext 内核调度器与 CPU 睿频调速",
+            en: "sched_ext Kernel Scheduler & CPU Silicon Control",
+            sub_zh: "切换 EEVDF 与 scx_lavd / scx_bpfland / scx_rusty / scx_flash 调度器，调节 CPU 调速器、EPP 与睿频",
+            sub_en: "Switch EEVDF and sched_ext (scx) BPF schedulers, CPU governor, EPP, and Turbo Boost",
+            kw: "sched_ext scx eevdf scx_lavd scx_bpfland scx_rusty scx_flash cpu governor epp turbo boost 内核调度 睿频 调速器 调度器",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PerformanceGaming,
+            card_id: "perf-hwmon-matrix",
+            zh: "全系统 hwmon 温度与风扇转速矩阵",
+            en: "Full-System hwmon Thermal & Fan RPM Matrix",
+            sub_zh: "按处理器、显卡、存储与主板分类监控全机传感器温度与风扇 RPM 转速",
+            sub_en: "Monitor full-system hwmon temperatures and fan RPM sensors across CPU, GPU, storage, and motherboard",
+            kw: "hwmon temperature thermal fan rpm sensors cpu gpu nvme motherboard 温度 风扇 转速 传感器 散热",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PerformanceGaming,
+            card_id: "perf-usb-power",
+            zh: "USB 外设防断连、充电上限与电源键策略",
+            en: "USB Anti-Autosuspend, Battery Limit & Power/Lid Policy",
+            sub_zh: "防止 USB 鼠标键盘与声卡自动休眠断连，设置笔记本充电上限并配置 logind 电源键与合盖动作",
+            sub_en: "Prevent USB peripheral autosuspend disconnects, set laptop battery charge limit, and configure logind power/lid actions",
+            kw: "usb autosuspend udev battery charge threshold limit power button lid logind USB防断连 防休眠 电池充电上限 合盖 电源键",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PerformanceGaming,
             card_id: "perf-mangohud",
             zh: "MangoHud 游戏性能浮层四档预设",
             en: "MangoHud 4-Preset Gaming HUD Overlay",
@@ -393,6 +434,24 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::StorageServices,
+            card_id: "storage-zram-maint",
+            zh: "ZRAM 内存压缩与后台维护保护",
+            en: "ZRAM Memory Compression & Maintenance Guards",
+            sub_zh: "可视化配置 ZRAM 容量与 zstd / lz4 压缩算法，开关 systemd-oomd 防卡死与每周 fstrim TRIM",
+            sub_en: "Configure ZRAM swap size and zstd/lz4/lzo-rle compression plus systemd-oomd and weekly fstrim.timer TRIM",
+            kw: "zram zstd lz4 lzo-rle swap compression systemd-oomd fstrim trim 内存压缩 防卡死 交换空间",
+        },
+        StaticCardSpec {
+            tab: StudioTab::StorageServices,
+            card_id: "boot-kernels",
+            zh: "内核引导器与默认启动内核切换",
+            en: "Bootloader & Default Boot Kernel Switcher",
+            sub_zh: "识别 GRUB 或 systemd-boot 引导器并列出全部已安装 Arch 内核，安全切换默认启动项",
+            sub_en: "Detect GRUB or systemd-boot, list all installed Arch kernels, and switch the default boot kernel",
+            kw: "grub systemd-boot kernel vmlinuz default boot linux linux-zen linux-lts linux-cachyos 内核 引导 启动项 默认内核",
+        },
+        StaticCardSpec {
+            tab: StudioTab::StorageServices,
             card_id: "storage-cleaner",
             zh: "缩略图缓存与回收站安全清理",
             en: "Thumbnail Cache & Trash Cleaner",
@@ -437,6 +496,33 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
             kw: "journalctl logs error warning syslog 日志 报错 排查",
         },
         // Domain 8: Packages & Security
+        StaticCardSpec {
+            tab: StudioTab::PackagesSecurity,
+            card_id: "pkg-app-store",
+            zh: "精选软件商店与一键安装",
+            en: "Curated App Store & One-Click Install",
+            sub_zh: "按分类浏览常用浏览器、办公、媒体、游戏与开发 GUI 软件，一键通过 Polkit 安装",
+            sub_en: "Browse curated Arch GUI apps by category and install with one click via Polkit",
+            kw: "app store curated apps install gui software 软件商店 精选软件 一键安装 应用商店",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PackagesSecurity,
+            card_id: "pkg-repo-search",
+            zh: "Arch 仓库与 AUR 实时搜索及安全系统更新",
+            en: "Arch Repo / AUR Live Search & Safe System Upgrade",
+            sub_zh: "实时检索官方仓库与 AUR 软件包，并在创建 Snapper 系统快照后安全执行全系统更新",
+            sub_en: "Search official Arch repos and AUR packages via paru/pacman and run Snapper-guarded safe system upgrades",
+            kw: "arch repo aur search paru pacman system upgrade snapper 安全更新 仓库搜索 滚更 系统更新 软件包搜索",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PackagesSecurity,
+            card_id: "pkg-ports-rules",
+            zh: "监听端口审计与防火墙规则管理",
+            en: "Listening Ports & Firewall Rules Manager",
+            sub_zh: "实时查看本机 TCP 与 UDP 监听端口及对应进程，直接添加或删除 UFW 与 firewalld 放行规则",
+            sub_en: "Inspect live TCP and UDP listening ports with owning processes and manage UFW or firewalld rules",
+            kw: "listening ports ss tcp udp firewall rules ufw firewalld allow deny 监听端口 端口审计 防火墙规则",
+        },
         StaticCardSpec {
             tab: StudioTab::PackagesSecurity,
             card_id: "pkg-inventory",
@@ -762,6 +848,25 @@ mod tests {
             ("整机状态", "home-overview"),
             ("overview", "home-overview"),
             ("one click fix", "home-autofix"),
+            // Wave B cards
+            ("登录终端 登录壁纸", "appearance-user-account"),
+            ("greeter wallpaper", "appearance-user-account"),
+            ("内核调度 睿频", "perf-scx-silicon"),
+            ("sched_ext eevdf", "perf-scx-silicon"),
+            ("温度 风扇 传感器", "perf-hwmon-matrix"),
+            ("hwmon rpm", "perf-hwmon-matrix"),
+            ("USB防断连 电池充电上限", "perf-usb-power"),
+            ("usb autosuspend logind", "perf-usb-power"),
+            ("内存压缩 防卡死", "storage-zram-maint"),
+            ("zram zstd systemd-oomd", "storage-zram-maint"),
+            ("引导 启动项", "boot-kernels"),
+            ("grub systemd-boot", "boot-kernels"),
+            ("软件商店 精选软件", "pkg-app-store"),
+            ("curated apps", "pkg-app-store"),
+            ("仓库搜索 系统更新", "pkg-repo-search"),
+            ("aur search", "pkg-repo-search"),
+            ("监听端口 防火墙规则", "pkg-ports-rules"),
+            ("listening ports tcp udp", "pkg-ports-rules"),
         ] {
             let hits = search_jump_catalog(&catalog, query, 5);
             assert!(
@@ -771,6 +876,33 @@ mod tests {
                 )),
                 "expected '{expected_card}' for query '{query}'"
             );
+        }
+    }
+
+    #[test]
+    fn jump_catalog_all_entries_pass_strict_single_language_copy() {
+        let catalog = build_jump_catalog(&[]);
+        for item in &catalog {
+            for loc in UiLocale::ALL {
+                assert_eq!(
+                    selandia_design::validate_single_language_copy(loc, item.title(loc)),
+                    Ok(()),
+                    "title violation ({loc}): {:?}",
+                    item.title(loc)
+                );
+                assert_eq!(
+                    selandia_design::validate_single_language_copy(loc, item.subtitle(loc)),
+                    Ok(()),
+                    "subtitle violation ({loc}): {:?}",
+                    item.subtitle(loc)
+                );
+                assert_eq!(
+                    selandia_design::validate_single_language_copy(loc, item.badge(loc)),
+                    Ok(()),
+                    "badge violation ({loc}): {:?}",
+                    item.badge(loc)
+                );
+            }
         }
     }
 }

@@ -4,9 +4,12 @@
 //! - 4-Way `DockEdge` (`Left` / `Right` / `Top` / `Bottom`) sending full `DaemonRequest::ReloadTheme` + `SetDockEdge`
 //! - Live UI Language Switcher (`简体中文` / `English`) immediately re-rendering Studio & sending `SetLocale` + `ReloadTheme`
 //! - Surface Opacity (`65%..100%`) & Font Scale (`85%..135%`) sliders + Reduced Motion toggle
+//! - System Identity, Hostname, NTP Sync & Dual Timezone (`appearance-timezone`)
+//! - User Account, Login Shell (`chsh`) & `greetd` Greeter Wallpaper Sync (`appearance-user-account`)
 //! - 9-App Cross-Ecosystem Theme Sync (`Niri`, `GTK3/GTK4`, `Qt6/KDE`, `Alacritty`, `Fcitx5`, `btop`, `cava`, `mpv`, `Fish`)
 
 use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -18,8 +21,10 @@ use selandia_design::{
 use selandia_design::{UiLocale as DesignLocale, validate_single_language_copy};
 use selandia_ipc::{DockEdge, UiLocale};
 use selandia_sys::{
-    LanguageConfigFile, SystemOpsError, probe_system_identity, read_system_timezone, set_ntp_sync,
-    set_system_hostname, validate_rfc1123_hostname,
+    LanguageConfigFile, SystemOpsError, UserAccountInfo, WallpaperItem, WallpaperStateFile,
+    probe_system_identity, probe_user_account_info, read_system_timezone, set_ntp_sync,
+    set_system_hostname, set_user_login_shell_via_polkit, sync_wallpaper_to_greeter_via_polkit,
+    validate_rfc1123_hostname,
 };
 
 use crate::domains::{
@@ -552,6 +557,12 @@ pub fn build_appearance_domain(
     // ========================================================================
     let tz_card = build_timezone_card(runtime, initial, &scroller, coord, loc);
     page.append(&tz_card);
+
+    // ========================================================================
+    // Card 4: User Account, Login Shell & Greeter Wallpaper
+    // ========================================================================
+    let account_card = build_user_account_card(runtime, initial, &scroller, coord, loc);
+    page.append(&account_card);
 
     // ========================================================================
     // Card 4: 9-App Cross-Ecosystem Theme Synchronization
@@ -2292,6 +2303,713 @@ fn build_timezone_card(
     tz_card
 }
 
+fn is_supported_greeter_image_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp"
+            )
+        })
+}
+
+fn resolve_active_greeter_wallpaper_image(
+    state: &WallpaperStateFile,
+    library_items: &[WallpaperItem],
+) -> Option<PathBuf> {
+    let sel = state.selection.as_ref()?;
+    let raw_path = sel.path.trim();
+    if !raw_path.is_empty() {
+        let direct = Path::new(raw_path);
+        if is_supported_greeter_image_file(direct) {
+            return Some(direct.to_path_buf());
+        }
+    }
+
+    if let Some(item) = library_items.iter().find(|item| {
+        (!raw_path.is_empty() && item.canonical_key == raw_path)
+            || (!raw_path.is_empty() && item.media_path == Path::new(raw_path))
+    }) && let Some(preview) = item.effective_preview_image()
+        && is_supported_greeter_image_file(preview)
+    {
+        return Some(preview.to_path_buf());
+    }
+
+    if let Some(ref fb) = sel.fallback {
+        let fb_path = Path::new(fb.trim());
+        if is_supported_greeter_image_file(fb_path) {
+            return Some(fb_path.to_path_buf());
+        }
+    }
+
+    if !raw_path.is_empty() {
+        let dir = Path::new(raw_path);
+        if dir.is_dir() {
+            let project_json = dir.join("project.json");
+            if let Ok(raw_json) = std::fs::read_to_string(&project_json)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(
+                    raw_json.strip_prefix('\u{feff}').unwrap_or(&raw_json),
+                )
+                && let Some(prev_rel) = val.get("preview").and_then(|v| v.as_str())
+            {
+                let rel = Path::new(prev_rel.trim());
+                if !rel.is_absolute()
+                    && !rel
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    let cand = dir.join(rel);
+                    if is_supported_greeter_image_file(&cand) {
+                        return Some(cand);
+                    }
+                }
+            }
+            for fallback_name in ["preview.jpg", "preview.png", "preview.webp", "preview.jpeg"] {
+                let cand = dir.join(fallback_name);
+                if is_supported_greeter_image_file(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn format_shell_display_label(shell_path: &str) -> String {
+    let base = Path::new(shell_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(shell_path);
+    match base {
+        "fish" => format!("Fish ({shell_path})"),
+        "bash" => format!("Bash ({shell_path})"),
+        "zsh" => format!("Zsh ({shell_path})"),
+        _ => shell_path.to_string(),
+    }
+}
+
+fn build_user_account_card(
+    runtime: &StudioRuntime,
+    initial: &StudioInitialData,
+    scroller: &gtk4::ScrolledWindow,
+    coord: &DomainCoordinator,
+    loc: UiLocale,
+) -> gtk4::Box {
+    let (card, actions, body) = build_section_card(
+        tr(
+            loc,
+            "账户、登录终端与登录界面壁纸",
+            "User Account, Login Shell & Greeter Wallpaper",
+        ),
+        Some(tr(
+            loc,
+            "查看当前账户身份与用户组权限，切换默认登录终端，并将桌面壁纸或本地图片一键同步至 greetd 登录界面。",
+            "Inspect current user identity and group memberships, switch your default login shell, and sync wallpaper to the greetd login screen.",
+        )),
+    );
+    coord.register_card("appearance-user-account", scroller, &card);
+
+    let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
+    let role_badge = gtk4::Label::new(Some(tr(loc, "读取中…", "Loading...")));
+    role_badge.add_css_class("nyx-badge");
+    actions.append(&role_badge);
+
+    // 1. Account identity & groups subcard
+    let id_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    id_pane.add_css_class("nyx-subcard");
+
+    let id_grid = gtk4::Grid::builder()
+        .column_spacing(12)
+        .row_spacing(6)
+        .column_homogeneous(true)
+        .hexpand(true)
+        .build();
+
+    let make_cell = |cap_txt: &str| -> (gtk4::Box, gtk4::Label) {
+        let cell = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        let cap = gtk4::Label::new(Some(cap_txt));
+        cap.add_css_class("nyx-caption");
+        cap.set_halign(gtk4::Align::Start);
+        let val = gtk4::Label::new(Some("…"));
+        val.add_css_class("nyx-metric-sm");
+        val.add_css_class("nyx-user-content");
+        val.set_halign(gtk4::Align::Start);
+        configure_ellipsize(&val, 28);
+        cell.append(&cap);
+        cell.append(&val);
+        (cell, val)
+    };
+
+    let (user_cell, user_val_lbl) = make_cell(tr(loc, "当前账户", "Username"));
+    let (uid_cell, uid_val_lbl) = make_cell(tr(loc, "用户 UID", "User UID"));
+    let (shell_cell, shell_val_lbl) = make_cell(tr(loc, "当前登录终端", "Current Login Shell"));
+    id_grid.attach(&user_cell, 0, 0, 1, 1);
+    id_grid.attach(&uid_cell, 1, 0, 1, 1);
+    id_grid.attach(&shell_cell, 2, 0, 1, 1);
+    id_pane.append(&id_grid);
+
+    let groups_hdr = gtk4::Label::new(Some(tr(loc, "所属用户组：", "Group Memberships:")));
+    groups_hdr.add_css_class("nyx-caption");
+    groups_hdr.set_halign(gtk4::Align::Start);
+
+    let groups_flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .min_children_per_line(2)
+        .max_children_per_line(10)
+        .column_spacing(6)
+        .row_spacing(6)
+        .homogeneous(false)
+        .hexpand(true)
+        .build();
+
+    let groups_row = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    groups_row.append(&groups_hdr);
+    groups_row.append(&groups_flow);
+    id_pane.append(&groups_row);
+    body.append(&id_pane);
+
+    // 2. Login Shell Switcher subcard
+    let shell_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    shell_pane.add_css_class("nyx-subcard");
+
+    let shell_title = gtk4::Label::new(Some(tr(loc, "默认登录终端切换", "Default Login Shell")));
+    shell_title.add_css_class("nyx-nav-title");
+    shell_title.set_halign(gtk4::Align::Start);
+    let shell_sub = gtk4::Label::new(Some(tr(
+        loc,
+        "从 /etc/shells 已注册的合法终端中选择 Fish、Bash 或 Zsh，修改后将在下次登录会话生效。",
+        "Choose Fish, Bash, Zsh, or any shell listed in /etc/shells; takes effect on your next login session.",
+    )));
+    shell_sub.add_css_class("nyx-caption");
+    shell_sub.set_halign(gtk4::Align::Start);
+    shell_sub.set_xalign(0.0);
+    shell_sub.set_wrap(true);
+    shell_pane.append(&shell_title);
+    shell_pane.append(&shell_sub);
+
+    let shell_ctrl_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    shell_ctrl_row.set_hexpand(true);
+
+    let shell_dropdown = gtk4::DropDown::from_strings(&["/bin/bash"]);
+    shell_dropdown.add_css_class("nyx-user-content");
+    shell_dropdown.set_hexpand(true);
+    shell_dropdown.set_sensitive(false);
+    set_pointer(&shell_dropdown);
+    shell_dropdown.set_tooltip_text(Some(tr(
+        loc,
+        "选择目标登录终端路径",
+        "Select target login shell executable",
+    )));
+
+    let apply_shell_btn =
+        gtk4::Button::with_label(tr(loc, "应用登录终端", "Apply Login Shell"));
+    apply_shell_btn.add_css_class("nyx-action-primary");
+    apply_shell_btn.set_sensitive(false);
+    set_pointer(&apply_shell_btn);
+    if runtime.read_only_mode {
+        apply_shell_btn.set_tooltip_text(Some(ro_tip));
+    } else {
+        apply_shell_btn.set_tooltip_text(Some(tr(
+            loc,
+            "通过 Polkit 鉴权更新用户默认登录终端",
+            "Update your login shell via Polkit authentication",
+        )));
+    }
+
+    shell_ctrl_row.append(&shell_dropdown);
+    shell_ctrl_row.append(&apply_shell_btn);
+    shell_pane.append(&shell_ctrl_row);
+    body.append(&shell_pane);
+
+    // 3. One-Click `greetd` Greeter Wallpaper Sync subcard
+    let greeter_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    greeter_pane.add_css_class("nyx-subcard");
+
+    let greeter_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let greeter_title = gtk4::Label::new(Some(tr(
+        loc,
+        "greetd 登录界面壁纸同步",
+        "greetd Login Screen Wallpaper Sync",
+    )));
+    greeter_title.add_css_class("nyx-nav-title");
+    greeter_title.set_halign(gtk4::Align::Start);
+    greeter_title.set_hexpand(true);
+
+    let greetd_badge = gtk4::Label::new(Some(tr(loc, "检测中…", "Checking...")));
+    greetd_badge.add_css_class("nyx-badge");
+    let greeter_bg_badge = gtk4::Label::new(Some(tr(loc, "检测中…", "Checking...")));
+    greeter_bg_badge.add_css_class("nyx-badge");
+
+    greeter_hdr.append(&greeter_title);
+    greeter_hdr.append(&greetd_badge);
+    greeter_hdr.append(&greeter_bg_badge);
+
+    let greeter_sub = gtk4::Label::new(Some(tr(
+        loc,
+        "将当前桌面静态壁纸（或工坊静态预览图）或自选 PNG / JPG / WEBP 图片复制到 /usr/share/backgrounds/selandia-greeter-bg.jpg，供登录器开机读取。",
+        "Copy your active desktop wallpaper (or static preview) or a chosen PNG / JPG / WEBP image to /usr/share/backgrounds/selandia-greeter-bg.jpg for greetd.",
+    )));
+    greeter_sub.add_css_class("nyx-caption");
+    greeter_sub.set_halign(gtk4::Align::Start);
+    greeter_sub.set_xalign(0.0);
+    greeter_sub.set_wrap(true);
+
+    let greeter_btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let sync_wp_btn = gtk4::Button::with_label(tr(
+        loc,
+        "同步当前壁纸到登录界面",
+        "Sync Current Wallpaper to Login Screen",
+    ));
+    sync_wp_btn.add_css_class("nyx-action-primary");
+    set_pointer(&sync_wp_btn);
+
+    let pick_wp_btn = gtk4::Button::with_label(tr(
+        loc,
+        "选择图片作为登录壁纸",
+        "Choose Image for Login Screen",
+    ));
+    pick_wp_btn.add_css_class("nyx-pill-btn");
+    set_pointer(&pick_wp_btn);
+
+    if runtime.read_only_mode {
+        sync_wp_btn.set_sensitive(false);
+        pick_wp_btn.set_sensitive(false);
+        sync_wp_btn.set_tooltip_text(Some(ro_tip));
+        pick_wp_btn.set_tooltip_text(Some(ro_tip));
+    } else {
+        sync_wp_btn.set_tooltip_text(Some(tr(
+            loc,
+            "自动读取当前桌面壁纸或工坊静态预览图并同步至登录界面",
+            "Resolve active wallpaper image or static preview and sync to greetd",
+        )));
+        pick_wp_btn.set_tooltip_text(Some(tr(
+            loc,
+            "从本地文件选择 PNG / JPG / WEBP 图片作为登录壁纸",
+            "Pick a PNG, JPG, or WEBP image file for the login screen",
+        )));
+    }
+
+    greeter_btn_row.append(&sync_wp_btn);
+    greeter_btn_row.append(&pick_wp_btn);
+    greeter_pane.append(&greeter_hdr);
+    greeter_pane.append(&greeter_sub);
+    greeter_pane.append(&greeter_btn_row);
+    body.append(&greeter_pane);
+
+    let status_lbl = gtk4::Label::new(Some(tr(
+        loc,
+        "修改登录终端或同步登录界面壁纸将弹出 Polkit 管理员鉴权窗口。",
+        "Changing your login shell or syncing greeter wallpaper requests Polkit authentication.",
+    )));
+    status_lbl.add_css_class("nyx-caption");
+    status_lbl.set_halign(gtk4::Align::Start);
+    status_lbl.set_xalign(0.0);
+    status_lbl.set_wrap(true);
+    body.append(&status_lbl);
+
+    let account_username: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+    let available_shell_paths: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+
+    let apply_account_info: Rc<dyn Fn(&UserAccountInfo)> = {
+        let r_badge = role_badge;
+        let u_lbl = user_val_lbl;
+        let uid_lbl = uid_val_lbl;
+        let sh_lbl = shell_val_lbl;
+        let g_flow = groups_flow;
+        let sh_dd = shell_dropdown.clone();
+        let sh_btn = apply_shell_btn.clone();
+        let gd_badge = greetd_badge;
+        let bg_badge = greeter_bg_badge;
+        let uname_ref = Rc::clone(&account_username);
+        let shells_ref = Rc::clone(&available_shell_paths);
+        let ro = runtime.read_only_mode;
+
+        Rc::new(move |info: &UserAccountInfo| {
+            *uname_ref.borrow_mut() = info.username.clone();
+            *shells_ref.borrow_mut() = info.available_shells.clone();
+
+            if info.is_admin_wheel {
+                set_badge_state(
+                    &r_badge,
+                    BadgeKind::Accent,
+                    tr(loc, "管理员权限", "Administrator"),
+                );
+            } else {
+                set_badge_state(
+                    &r_badge,
+                    BadgeKind::Neutral,
+                    tr(loc, "标准账户", "Standard User"),
+                );
+            }
+
+            let user_disp = if !info.real_name.trim().is_empty() && info.real_name != info.username
+            {
+                format!("{} ({})", info.username, info.real_name)
+            } else {
+                info.username.clone()
+            };
+            u_lbl.set_text(&user_disp);
+            u_lbl.set_tooltip_text(Some(&user_disp));
+            uid_lbl.set_text(&info.uid.to_string());
+            sh_lbl.set_text(&info.login_shell);
+            sh_lbl.set_tooltip_text(Some(&info.login_shell));
+
+            clear_box_children_flow(&g_flow);
+            if info.groups.is_empty() {
+                let empty_g = gtk4::Label::new(Some(tr(loc, "无附加组信息", "No groups")));
+                empty_g.add_css_class("nyx-caption");
+                g_flow.insert(&empty_g, -1);
+            } else {
+                for g in &info.groups {
+                    let chip = gtk4::Label::new(Some(g));
+                    chip.add_css_class("nyx-badge");
+                    if g == "wheel" || g == "sudo" {
+                        chip.add_css_class("nyx-badge-accent");
+                    }
+                    chip.add_css_class("nyx-user-content");
+                    g_flow.insert(&chip, -1);
+                }
+            }
+            let mut f_idx = 0;
+            while let Some(child) = g_flow.child_at_index(f_idx) {
+                child.set_focusable(false);
+                f_idx += 1;
+            }
+
+            if info.available_shells.is_empty() {
+                let empty_model = gtk4::StringList::new(&[info.login_shell.as_str()]);
+                sh_dd.set_model(Some(&empty_model));
+                sh_dd.set_selected(0);
+                sh_dd.set_sensitive(false);
+                sh_btn.set_sensitive(false);
+            } else {
+                let labels: Vec<String> = info
+                    .available_shells
+                    .iter()
+                    .map(|p| format_shell_display_label(p))
+                    .collect();
+                let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                let model = gtk4::StringList::new(&label_refs);
+                sh_dd.set_model(Some(&model));
+                if let Some(pos) = info
+                    .available_shells
+                    .iter()
+                    .position(|s| s == &info.login_shell)
+                {
+                    sh_dd.set_selected(pos as u32);
+                } else {
+                    sh_dd.set_selected(0);
+                }
+                sh_dd.set_sensitive(!ro);
+                sh_btn.set_sensitive(!ro && !info.username.trim().is_empty());
+            }
+
+            if info.greetd_installed {
+                set_badge_state(
+                    &gd_badge,
+                    BadgeKind::Ok,
+                    tr(loc, "greetd 已配置", "greetd Configured"),
+                );
+            } else {
+                set_badge_state(
+                    &gd_badge,
+                    BadgeKind::Neutral,
+                    tr(loc, "未检测到 greetd", "greetd Not Found"),
+                );
+            }
+
+            if info.greeter_bg_synced {
+                set_badge_state(
+                    &bg_badge,
+                    BadgeKind::Ok,
+                    tr(loc, "已同步登录壁纸", "Greeter Wallpaper Synced"),
+                );
+                bg_badge.set_tooltip_text(Some("/usr/share/backgrounds/selandia-greeter-bg.jpg"));
+            } else {
+                set_badge_state(
+                    &bg_badge,
+                    BadgeKind::Neutral,
+                    tr(loc, "未同步登录壁纸", "No Greeter Wallpaper"),
+                );
+                bg_badge.set_tooltip_text(Some(tr(
+                    loc,
+                    "尚未创建 /usr/share/backgrounds/selandia-greeter-bg.jpg",
+                    "/usr/share/backgrounds/selandia-greeter-bg.jpg has not been created yet",
+                )));
+            }
+        })
+    };
+
+    let refresh_account: Rc<dyn Fn()> = {
+        let rt = runtime.clone();
+        let coord_c = coord.clone();
+        let applier = Rc::clone(&apply_account_info);
+        Rc::new(move || {
+            let applier_done = Rc::clone(&applier);
+            coord_c.spawn_scoped(&rt, probe_user_account_info(), move |info| {
+                applier_done(&info);
+            });
+        })
+    };
+    refresh_account();
+
+    // Wire Apply Login Shell button
+    {
+        let rt = runtime.clone();
+        let coord_c = coord.clone();
+        let uname_ref = Rc::clone(&account_username);
+        let shells_ref = Rc::clone(&available_shell_paths);
+        let dd_w = shell_dropdown;
+        let st_lbl = status_lbl.clone();
+        let applier = Rc::clone(&apply_account_info);
+
+        apply_shell_btn.connect_clicked(move |btn| {
+            if rt.read_only_mode {
+                return;
+            }
+            let username = uname_ref.borrow().clone();
+            let shell_path = {
+                let list = shells_ref.borrow();
+                list.get(dd_w.selected() as usize).cloned()
+            };
+            let Some(target_shell) = shell_path else {
+                return;
+            };
+            if username.trim().is_empty() {
+                return;
+            }
+
+            btn.set_sensitive(false);
+            st_lbl.remove_css_class("error");
+            st_lbl.set_text(tr(
+                loc,
+                "正在请求 Polkit 鉴权并更改默认登录终端…",
+                "Requesting Polkit authentication to update login shell...",
+            ));
+
+            let btn_done = btn.clone();
+            let rt_done = rt.clone();
+            let coord_done = coord_c.clone();
+            let st_done = st_lbl.clone();
+            let applier_done = Rc::clone(&applier);
+            let shell_disp = target_shell.clone();
+
+            coord_c.spawn_scoped(
+                &rt,
+                async move {
+                    let res = set_user_login_shell_via_polkit(&username, &target_shell)
+                        .await
+                        .map_err(|e| (matches!(e, SystemOpsError::PermissionDenied(_)), e.to_string()));
+                    let info = probe_user_account_info().await;
+                    (res, info)
+                },
+                move |(res, info)| {
+                    btn_done.set_sensitive(!rt_done.read_only_mode);
+                    applier_done(&info);
+                    match res {
+                        Ok(()) => {
+                            st_done.remove_css_class("error");
+                            let msg = match loc {
+                                UiLocale::ZhCn => {
+                                    format!("已将登录终端更改为 {shell_disp}，下次登录生效。")
+                                }
+                                UiLocale::EnUs => {
+                                    format!("Login shell changed to {shell_disp}; takes effect on next login.")
+                                }
+                            };
+                            st_done.set_text(&msg);
+                            coord_done.toast(&msg);
+                        }
+                        Err((true, _)) => {
+                            st_done.remove_css_class("error");
+                            let msg = tr(
+                                loc,
+                                "已取消管理员鉴权，登录终端保持不变。",
+                                "Polkit authorization cancelled; login shell unchanged.",
+                            );
+                            st_done.set_text(msg);
+                            coord_done.toast(msg);
+                        }
+                        Err((false, err)) => {
+                            st_done.add_css_class("error");
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("更改登录终端失败：{err}"),
+                                UiLocale::EnUs => format!("Failed updating login shell: {err}"),
+                            };
+                            st_done.set_text(&msg);
+                            coord_done.toast(&msg);
+                        }
+                    }
+                },
+            );
+        });
+    }
+
+    // Shared greeter wallpaper sync dispatcher
+    let dispatch_greeter_sync: Rc<dyn Fn(PathBuf, gtk4::Button)> = {
+        let rt = runtime.clone();
+        let coord_c = coord.clone();
+        let st_lbl = status_lbl.clone();
+        let applier = Rc::clone(&apply_account_info);
+
+        Rc::new(move |img_path: PathBuf, btn: gtk4::Button| {
+            if rt.read_only_mode {
+                return;
+            }
+            btn.set_sensitive(false);
+            st_lbl.remove_css_class("error");
+            st_lbl.set_text(tr(
+                loc,
+                "正在请求 Polkit 鉴权并同步登录界面壁纸…",
+                "Requesting Polkit authentication to sync greeter wallpaper...",
+            ));
+
+            let btn_done = btn.clone();
+            let rt_done = rt.clone();
+            let coord_done = coord_c.clone();
+            let st_done = st_lbl.clone();
+            let applier_done = Rc::clone(&applier);
+
+            coord_c.spawn_scoped(
+                &rt,
+                async move {
+                    let res = sync_wallpaper_to_greeter_via_polkit(&img_path)
+                        .await
+                        .map_err(|e| (matches!(e, SystemOpsError::PermissionDenied(_)), e.to_string()));
+                    let info = probe_user_account_info().await;
+                    (res, info)
+                },
+                move |(res, info)| {
+                    btn_done.set_sensitive(!rt_done.read_only_mode);
+                    applier_done(&info);
+                    match res {
+                        Ok(target) => {
+                            st_done.remove_css_class("error");
+                            let target_str = target.display();
+                            let msg = match loc {
+                                UiLocale::ZhCn => {
+                                    format!("已成功将壁纸同步至 {target_str}")
+                                }
+                                UiLocale::EnUs => {
+                                    format!("Synced greeter wallpaper to {target_str}")
+                                }
+                            };
+                            st_done.set_text(&msg);
+                            coord_done.toast(&msg);
+                        }
+                        Err((true, _)) => {
+                            st_done.remove_css_class("error");
+                            let msg = tr(
+                                loc,
+                                "已取消管理员鉴权，登录界面壁纸未更改。",
+                                "Polkit authorization cancelled; greeter wallpaper unchanged.",
+                            );
+                            st_done.set_text(msg);
+                            coord_done.toast(msg);
+                        }
+                        Err((false, err)) => {
+                            st_done.add_css_class("error");
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("同步登录壁纸失败：{err}"),
+                                UiLocale::EnUs => format!("Failed syncing greeter wallpaper: {err}"),
+                            };
+                            st_done.set_text(&msg);
+                            coord_done.toast(&msg);
+                        }
+                    }
+                },
+            );
+        })
+    };
+
+    // Button 1: Sync Current Wallpaper to Login Screen
+    {
+        let lib_items = initial.wallpaper_library.items.clone();
+        let coord_c = coord.clone();
+        let st_lbl = status_lbl.clone();
+        let sync_fn = Rc::clone(&dispatch_greeter_sync);
+        let ro = runtime.read_only_mode;
+
+        sync_wp_btn.connect_clicked(move |btn| {
+            if ro {
+                return;
+            }
+            let live_wp_state = WallpaperStateFile::load_default();
+            if let Some(img_path) = resolve_active_greeter_wallpaper_image(&live_wp_state, &lib_items) {
+                sync_fn(img_path, btn.clone());
+            } else {
+                st_lbl.remove_css_class("error");
+                let msg = tr(
+                    loc,
+                    "当前壁纸没有可用的 PNG / JPG / WEBP 静态图片或预览图，请点击右侧“选择图片作为登录壁纸”。",
+                    "Active wallpaper has no static PNG / JPG / WEBP image or preview; please choose an image manually.",
+                );
+                st_lbl.set_text(msg);
+                coord_c.toast(msg);
+            }
+        });
+    }
+
+    // Button 2: Choose Image for Login Screen (`gtk4::FileDialog`)
+    {
+        let sync_fn = Rc::clone(&dispatch_greeter_sync);
+        let ro = runtime.read_only_mode;
+
+        pick_wp_btn.connect_clicked(move |btn| {
+            if ro {
+                return;
+            }
+            let filter = gtk4::FileFilter::new();
+            filter.set_name(Some(tr(
+                loc,
+                "登录壁纸图片 (PNG / JPG / WEBP)",
+                "Greeter Wallpaper Images (PNG / JPG / WEBP)",
+            )));
+            for pat in [
+                "*.png", "*.PNG", "*.jpg", "*.JPG", "*.jpeg", "*.JPEG", "*.webp", "*.WEBP",
+            ] {
+                filter.add_pattern(pat);
+            }
+            let filters = gtk4::gio::ListStore::new::<gtk4::FileFilter>();
+            filters.append(&filter);
+
+            let dialog = gtk4::FileDialog::builder()
+                .title(tr(
+                    loc,
+                    "选择图片作为登录壁纸",
+                    "Choose Image for Login Screen",
+                ))
+                .modal(true)
+                .filters(&filters)
+                .default_filter(&filter)
+                .build();
+            let parent_win = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
+            let btn_c = btn.clone();
+            let sync_done = Rc::clone(&sync_fn);
+            dialog.open(parent_win.as_ref(), gtk4::gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res
+                    && let Some(path) = file.path()
+                {
+                    sync_done(path, btn_c);
+                }
+            });
+        });
+    }
+
+    card
+}
+
+fn clear_box_children_flow(flow: &gtk4::FlowBox) {
+    while let Some(child) = flow.first_child() {
+        flow.remove(&child);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2361,6 +3079,52 @@ mod tests {
                     "已关闭系统网络自动校时。",
                     "Disabled system network time synchronization.",
                 ),
+                tr(
+                    loc,
+                    "账户、登录终端与登录界面壁纸",
+                    "User Account, Login Shell & Greeter Wallpaper",
+                ),
+                tr(
+                    loc,
+                    "查看当前账户身份与用户组权限，切换默认登录终端，并将桌面壁纸或本地图片一键同步至 greetd 登录界面。",
+                    "Inspect current user identity and group memberships, switch your default login shell, and sync wallpaper to the greetd login screen.",
+                ),
+                tr(loc, "当前账户", "Username"),
+                tr(loc, "用户 UID", "User UID"),
+                tr(loc, "当前登录终端", "Current Login Shell"),
+                tr(loc, "所属用户组：", "Group Memberships:"),
+                tr(loc, "默认登录终端切换", "Default Login Shell"),
+                tr(
+                    loc,
+                    "从 /etc/shells 已注册的合法终端中选择 Fish、Bash 或 Zsh，修改后将在下次登录会话生效。",
+                    "Choose Fish, Bash, Zsh, or any shell listed in /etc/shells; takes effect on your next login session.",
+                ),
+                tr(loc, "应用登录终端", "Apply Login Shell"),
+                tr(
+                    loc,
+                    "greetd 登录界面壁纸同步",
+                    "greetd Login Screen Wallpaper Sync",
+                ),
+                tr(
+                    loc,
+                    "将当前桌面静态壁纸（或工坊静态预览图）或自选 PNG / JPG / WEBP 图片复制到 /usr/share/backgrounds/selandia-greeter-bg.jpg，供登录器开机读取。",
+                    "Copy your active desktop wallpaper (or static preview) or a chosen PNG / JPG / WEBP image to /usr/share/backgrounds/selandia-greeter-bg.jpg for greetd.",
+                ),
+                tr(
+                    loc,
+                    "同步当前壁纸到登录界面",
+                    "Sync Current Wallpaper to Login Screen",
+                ),
+                tr(
+                    loc,
+                    "选择图片作为登录壁纸",
+                    "Choose Image for Login Screen",
+                ),
+                tr(
+                    loc,
+                    "当前壁纸没有可用的 PNG / JPG / WEBP 静态图片或预览图，请点击右侧“选择图片作为登录壁纸”。",
+                    "Active wallpaper has no static PNG / JPG / WEBP image or preview; please choose an image manually.",
+                ),
             ] {
                 assert_eq!(
                     validate_single_language_copy(d_loc, s),
@@ -2369,5 +3133,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn resolve_active_greeter_wallpaper_image_handles_static_preview_and_missing_cases() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = std::env::temp_dir().join(format!(
+            "selandia-greeter-wp-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(tmp.join("workshop/123")).unwrap();
+
+        let direct_png = tmp.join("backdrop.png");
+        std::fs::write(&direct_png, b"png").unwrap();
+        let preview_jpg = tmp.join("workshop/123/preview.jpg");
+        std::fs::write(&preview_jpg, b"jpg").unwrap();
+        let video_mp4 = tmp.join("workshop/123/scene.mp4");
+        std::fs::write(&video_mp4, b"mp4").unwrap();
+        std::fs::write(
+            tmp.join("workshop/123/project.json"),
+            r#"{"title":"Test","type":"video","file":"scene.mp4","preview":"preview.jpg"}"#,
+        )
+        .unwrap();
+
+        let st_direct = WallpaperStateFile {
+            selection: Some(selandia_sys::WallpaperSelectionEntry {
+                path: direct_png.display().to_string(),
+                mode: "static".into(),
+                fallback: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_active_greeter_wallpaper_image(&st_direct, &[]),
+            Some(direct_png)
+        );
+
+        let st_workshop = WallpaperStateFile {
+            selection: Some(selandia_sys::WallpaperSelectionEntry {
+                path: tmp.join("workshop/123").display().to_string(),
+                mode: "video".into(),
+                fallback: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_active_greeter_wallpaper_image(&st_workshop, &[]),
+            Some(preview_jpg.clone())
+        );
+
+        let st_video_with_fb = WallpaperStateFile {
+            selection: Some(selandia_sys::WallpaperSelectionEntry {
+                path: video_mp4.display().to_string(),
+                mode: "video".into(),
+                fallback: Some(preview_jpg.display().to_string()),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_active_greeter_wallpaper_image(&st_video_with_fb, &[]),
+            Some(preview_jpg)
+        );
+
+        let st_missing = WallpaperStateFile {
+            selection: Some(selandia_sys::WallpaperSelectionEntry {
+                path: video_mp4.display().to_string(),
+                mode: "video".into(),
+                fallback: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(resolve_active_greeter_wallpaper_image(&st_missing, &[]), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

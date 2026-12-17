@@ -1,12 +1,27 @@
-//! Domain 7 — Storage, Full Systemd Control Center & Logs (`StudioTab::StorageServices`):
-//! - Disk partition mounts & NVMe thermals + `UDisks2` removable drive mount/eject
-//! - Symlink-safe Thumbnail Cache & Trash Cleaner (`inspect_user_caches` / `clean_user_cache`)
-//! - Full Systemd Control Center: User (`--user`) & System (`Polkit`) unit lifecycle,
-//!   boot enablement badges & toggles, critical-unit safety guards, unit definition inspector
-//!   Popover (`systemctl cat`), and one-click journal log jump
-//! - Boot Speed & Startup Impact Profiler (`systemd-analyze time` + `blame` top 10 breakdown)
-//! - Live `journalctl` Structured Log Viewer (unit / severity / keyword filter)
-//! - Read-only Btrfs Snapper Snapshot Overview (gracefully hidden/skipped on non-Btrfs setups)
+//! Domain 7 — Storage, ZRAM, Boot/Kernel, Full Systemd Control Center & Logs (`StudioTab::StorageServices`):
+//!
+//! Organized into a 4-sub-tab workspace via `build_subtab_workspace` where every sub-tab owns
+//! its own `gtk4::ScrolledWindow` (`register_card_in_subtab`) so `Ctrl+K` and cross-card jumps
+//! switch tabs and scroll the exact active viewport:
+//! - `"disks-zram"`: Disk partition mounts & NVMe thermals + `UDisks2` removable drive mount/eject
+//!   (`storage-mounts`), visual ZRAM compression & `systemd-oomd`/`fstrim.timer` maintenance guards
+//!   (`storage-zram-maint` in `storage_services/zram_maint.rs`), and symlink-safe Thumbnail/Trash
+//!   Cleaner (`storage-cleaner`).
+//! - `"boot-snap"`: Bootloader (`GRUB`/`systemd-boot`), installed Arch kernel inventory & default
+//!   boot selector (`boot-kernels` in `storage_services/boot_kernels.rs`), plus Btrfs Snapper
+//!   snapshot timeline with 1-click Polkit snapshot creation (`storage-snapper`).
+//! - `"services"`: Full Systemd Control Center (`services-systemd`) + Boot Speed Profiler
+//!   (`services-boot-profile`).
+//! - `"logs"`: Live `journalctl` Structured Log Viewer (`services-journal`).
+//!
+//! - **Does NOT own**: kernel sysctl/THP tunables (`configs_audit.rs`), CPU/GPU silicon & USB/battery
+//!   power (`performance_gaming.rs`), or any privileged write logic (delegated to `selandia-sys`).
+//! - **Fault-isolation & safety boundaries**: Each card probes asynchronously via `coord.spawn_scoped`
+//!   and degrades independently when optional tools (`zram-generator`, `snapper`, `systemd-analyze`)
+//!   are absent; `build_storage_services_domain` preserves its public signature 100%.
+
+mod boot_kernels;
+mod zram_maint;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -17,19 +32,20 @@ use gtk4::prelude::*;
 use selandia_design::tr;
 use selandia_ipc::UiLocale;
 use selandia_sys::{
-    BootBlameEntry, BootPerformanceReport, JournalLogEntry, JournalLogFilter, SafeCacheTarget,
-    SnapperSnapshotEntry, StorageOverview, SystemdServiceInfo, SystemdUnitAction,
-    clean_user_cache, control_systemd_unit, inspect_systemd_unit_definition, inspect_user_caches,
-    is_protected_critical_system_unit, is_restart_fatal_system_unit, list_systemd_services,
-    list_systemd_unit_enablement, lookup_unit_enablement, probe_boot_performance,
-    probe_snapper_snapshots, probe_storage_overview, query_journalctl_logs,
-    udisks2_mount_removable, udisks2_unmount_removable,
+    BootBlameEntry, BootKernelStatus, BootPerformanceReport, JournalLogEntry, JournalLogFilter,
+    SafeCacheTarget, SnapperSnapshotEntry, StorageOverview, SystemOpsError, SystemdServiceInfo,
+    SystemdUnitAction, clean_user_cache, control_systemd_unit, create_snapper_snapshot_via_polkit,
+    inspect_systemd_unit_definition, inspect_user_caches, is_protected_critical_system_unit,
+    is_restart_fatal_system_unit, list_systemd_services, list_systemd_unit_enablement,
+    lookup_unit_enablement, probe_boot_performance, probe_snapper_snapshots,
+    probe_storage_overview, query_journalctl_logs, udisks2_mount_removable,
+    udisks2_unmount_removable,
 };
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_domain_hero, build_section_card, clear_box_children,
-    confirm_destructive, configure_ellipsize, create_domain_scroller, make_pill_button,
-    set_badge_state, set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, SubtabSpec, build_domain_hero, build_section_card,
+    build_subtab_workspace, clear_box_children, confirm_destructive, configure_ellipsize,
+    make_pill_button, set_badge_state, set_pill_active, set_pointer,
 };
 use crate::i18n_helpers::{
     format_bytes_compact, localize_systemd_description, localize_systemd_unit_label,
@@ -39,12 +55,61 @@ use crate::runtime::{StudioInitialData, StudioRuntime};
 type RefreshSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type LogJumpFn = Rc<dyn Fn(&str, bool)>;
 
+fn create_subtab_scroller() -> (gtk4::ScrolledWindow, gtk4::Box) {
+    let scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    scroller.add_css_class("nyx-studio-viewport");
+
+    let page_box = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+    page_box.set_hexpand(true);
+    page_box.set_margin_top(4);
+    page_box.set_margin_bottom(26);
+    page_box.set_margin_start(4);
+    page_box.set_margin_end(4);
+    scroller.set_child(Some(&page_box));
+    (scroller, page_box)
+}
+
 pub fn build_storage_services_domain(
     runtime: &StudioRuntime,
     initial: &StudioInitialData,
     coord: &DomainCoordinator,
 ) -> gtk4::ScrolledWindow {
-    let (scroller, page) = create_domain_scroller();
+    // Outer non-scrolling shell keeps `hero` + segmented sub-tab bar fixed above the active
+    // sub-tab `ScrolledWindow` viewport while preserving the `-> gtk4::ScrolledWindow` signature.
+    let outer_scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Never)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    outer_scroller.add_css_class("nyx-studio-viewport");
+
+    let outer_page = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    outer_page.set_hexpand(true);
+    outer_page.set_vexpand(true);
+    outer_page.set_margin_top(16);
+    outer_page.set_margin_start(16);
+    outer_page.set_margin_end(16);
+
+    let outer_clamp = libadwaita::Clamp::builder()
+        .maximum_size(1180)
+        .tightening_threshold(880)
+        .hexpand(true)
+        .vexpand(true)
+        .child(&outer_page)
+        .build();
+    outer_scroller.set_child(Some(&outer_clamp));
+
+    let (disks_scroller, disks_page) = create_subtab_scroller();
+    let (boot_scroller, boot_page) = create_subtab_scroller();
+    let (services_scroller, services_page) = create_subtab_scroller();
+    let (logs_scroller, logs_page) = create_subtab_scroller();
+
     let loc = runtime.theme_state.borrow().locale;
 
     let mount_cnt = initial.storage_overview.mounts.len();
@@ -55,19 +120,19 @@ pub fn build_storage_services_domain(
     };
 
     let (hero, hero_badge) = build_domain_hero(
-        tr(loc, "存储、服务与系统日志", "STORAGE, SERVICES & JOURNAL"),
+        tr(loc, "存储、引导、服务与日志", "STORAGE, BOOT, SERVICES & LOGS"),
         tr(loc, "存储与服务", "Storage & Services"),
         tr(
             loc,
-            "监控磁盘空间、NVMe 温度、移动存储与系统快照，统一控制用户与系统级 systemd 服务、开机自启、启动耗时及实时日志。",
-            "Monitor disk usage, NVMe thermals, removable drives, and snapshots; control user and system systemd units, boot enablement, startup impact, and live logs.",
+            "监控磁盘空间、NVMe 温度、ZRAM 压缩、内核引导与系统快照，统一控制 systemd 服务、启动耗时及实时日志。",
+            "Monitor disk usage, NVMe thermals, ZRAM compression, boot kernels, and snapshots; control systemd units, boot profile, and live logs.",
         ),
         &hero_badge_txt,
     );
-    page.append(&hero);
+    outer_page.append(&hero);
 
     // ========================================================================
-    // Card 1: Disk Mounts, NVMe Thermals & UDisks2 Removable Drives
+    // Sub-tab 1 ("disks-zram"): Card 1 — Disk Mounts, NVMe Thermals & UDisks2
     // ========================================================================
     let (disk_card, disk_actions, disk_body) = build_section_card(
         tr(
@@ -81,7 +146,6 @@ pub fn build_storage_services_domain(
             "Track partition capacity and NVMe temperatures, and mount or eject removable USB/NVMe media via UDisks2.",
         )),
     );
-    coord.register_card("storage-mounts", &scroller, &disk_card);
 
     let thermals_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     disk_actions.append(&thermals_box);
@@ -104,7 +168,7 @@ pub fn build_storage_services_domain(
     disk_body.append(&mounts_box);
     disk_body.append(&removable_box);
     disk_body.append(&storage_status);
-    page.append(&disk_card);
+    disks_page.append(&disk_card);
 
     let refresh_storage_slot: RefreshSlot = Rc::new(RefCell::new(None));
     populate_storage_ui(
@@ -163,7 +227,13 @@ pub fn build_storage_services_domain(
     }
 
     // ========================================================================
-    // Card 2: Safe Thumbnail Cache & Trash Cleaner
+    // Sub-tab 1 ("disks-zram"): Card 2 — ZRAM Memory Compression & Maintenance Guards
+    // ========================================================================
+    let zram_card = zram_maint::build_zram_maint_card(runtime, coord, loc);
+    disks_page.append(&zram_card);
+
+    // ========================================================================
+    // Sub-tab 1 ("disks-zram"): Card 3 — Safe Thumbnail Cache & Trash Cleaner
     // ========================================================================
     let (clean_card, clean_actions, clean_body) = build_section_card(
         tr(loc, "缓存与回收站清理", "Cache & Trash Cleaner"),
@@ -173,7 +243,6 @@ pub fn build_storage_services_domain(
             "Safely measure and reclaim space from user thumbnail cache and trash directories.",
         )),
     );
-    coord.register_card("storage-cleaner", &scroller, &clean_card);
 
     let clean_status_badge = gtk4::Label::new(Some(tr(loc, "安全保护已启用", "Symlink-Safe")));
     clean_status_badge.add_css_class("nyx-badge");
@@ -239,7 +308,7 @@ pub fn build_storage_services_domain(
     clean_grid.attach(&thumb_pane, 0, 0, 1, 1);
     clean_grid.attach(&trash_pane, 1, 0, 1, 1);
     clean_body.append(&clean_grid);
-    page.append(&clean_card);
+    disks_page.append(&clean_card);
 
     if runtime.read_only_mode {
         btn_clean_thumb.set_sensitive(false);
@@ -385,7 +454,7 @@ pub fn build_storage_services_domain(
     }
 
     // ========================================================================
-    // Card 3: Full Systemd Service & Unit Control Center (User + Polkit System)
+    // Sub-tab 3 ("services"): Card 1 — Full Systemd Service & Unit Control Center
     // ========================================================================
     let (svc_card, svc_actions, svc_body) = build_section_card(
         tr(
@@ -399,7 +468,6 @@ pub fn build_storage_services_domain(
             "Control user session and system-wide systemd units with Polkit elevation, boot enablement toggles, unit file inspection, and instant log jumping.",
         )),
     );
-    coord.register_card("services-systemd", &scroller, &svc_card);
 
     let user_scope_flag = Rc::new(Cell::new(true));
     let btn_user_svcs = make_pill_button(tr(loc, "用户会话服务", "User Services"), true);
@@ -444,10 +512,10 @@ pub fn build_storage_services_domain(
     svc_list_box.set_margin_end(6);
     svc_scroll.set_child(Some(&svc_list_box));
     svc_body.append(&svc_scroll);
-    page.append(&svc_card);
+    services_page.append(&svc_card);
 
     // ========================================================================
-    // Card 4: Boot Speed & Startup Impact Profiler (`systemd-analyze`)
+    // Sub-tab 3 ("services"): Card 2 — Boot Speed & Startup Impact Profiler
     // ========================================================================
     let (boot_card, boot_actions, boot_body) = build_section_card(
         tr(loc, "启动耗时与服务影响分析", "Boot Speed & Startup Impact"),
@@ -457,7 +525,6 @@ pub fn build_storage_services_domain(
             "Analyze firmware, bootloader, kernel, initrd, and userspace boot stages and rank the slowest startup units.",
         )),
     );
-    coord.register_card("services-boot-profile", &scroller, &boot_card);
 
     let boot_total_badge = gtk4::Label::new(Some(tr(loc, "分析中…", "Profiling...")));
     boot_total_badge.add_css_class("nyx-badge");
@@ -479,10 +546,10 @@ pub fn build_storage_services_domain(
     boot_loading_lbl.set_halign(gtk4::Align::Start);
     boot_content_box.append(&boot_loading_lbl);
     boot_body.append(&boot_content_box);
-    page.append(&boot_card);
+    services_page.append(&boot_card);
 
     // ========================================================================
-    // Card 5: Live `journalctl` Structured Log Viewer
+    // Sub-tab 4 ("logs"): Card 1 — Live `journalctl` Structured Log Viewer
     // ========================================================================
     let (log_card, log_actions, log_body) = build_section_card(
         tr(loc, "journalctl 系统与会话日志", "Live journalctl Log Viewer"),
@@ -492,7 +559,6 @@ pub fn build_storage_services_domain(
             "Filter live structured journalctl entries by unit name, severity priority, and keyword.",
         )),
     );
-    coord.register_card("services-journal", &scroller, &log_card);
 
     let log_user_scope = Rc::new(Cell::new(true));
     let log_scope_btn = make_pill_button(tr(loc, "当前：会话日志", "Scope: Session"), true);
@@ -583,20 +649,20 @@ pub fn build_storage_services_domain(
     log_scroll.set_child(Some(&log_view));
     log_body.append(&log_scroll);
 
-    page.append(&log_card);
+    logs_page.append(&log_card);
 
     // ========================================================================
-    // Card 6: Read-Only Btrfs Snapshot Overview
+    // Sub-tab 2 ("boot-snap"): Card 2 — Btrfs Snapper Overview + 1-Click Create
+    // (Built before Card 1 so `boot-kernels` probe updates Snapper create bar)
     // ========================================================================
     let (snap_card, snap_actions, snap_body) = build_section_card(
-        tr(loc, "Btrfs 系统快照概览", "Btrfs Snapshot Overview"),
+        tr(loc, "Btrfs 系统快照与一键创建", "Btrfs Snapper Snapshots"),
         Some(tr(
             loc,
-            "以只读方式检索最近的系统与主目录 Btrfs 快照记录，方便在配置变更前核对恢复点。",
-            "Read-only overview of recent Snapper Btrfs restore points across root and home subvolumes.",
+            "检索最近的系统与主目录 Btrfs 快照记录，并在变更前一键创建带描述的新快照恢复点。",
+            "Browse recent Snapper Btrfs restore points across root and home subvolumes and create snapshots with one click.",
         )),
     );
-    coord.register_card("storage-snapper", &scroller, &snap_card);
 
     let snap_badge = gtk4::Label::new(Some(tr(loc, "检测中…", "Probing...")));
     snap_badge.add_css_class("nyx-badge");
@@ -606,6 +672,55 @@ pub fn build_storage_services_domain(
     set_pointer(&btn_snap_refresh);
     snap_actions.append(&snap_badge);
     snap_actions.append(&btn_snap_refresh);
+
+    // 1-Click Create Snapshot bar
+    let snap_create_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    snap_create_pane.add_css_class("nyx-subcard");
+    let snap_create_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    snap_create_row.set_hexpand(true);
+
+    let snap_cfg_dd = gtk4::DropDown::from_strings(&["root"]);
+    snap_cfg_dd.add_css_class("nyx-user-content");
+    snap_cfg_dd.set_visible(false);
+    set_pointer(&snap_cfg_dd);
+    snap_cfg_dd.set_tooltip_text(Some(tr(
+        loc,
+        "选择要创建快照的 Snapper 子卷配置",
+        "Select the Snapper subvolume configuration",
+    )));
+
+    let snap_desc_entry = gtk4::Entry::builder()
+        .placeholder_text(tr(
+            loc,
+            "输入本次快照说明（留空则使用默认说明）",
+            "Snapshot description (optional)",
+        ))
+        .hexpand(true)
+        .sensitive(false)
+        .build();
+
+    let btn_snap_create =
+        gtk4::Button::with_label(tr(loc, "立即创建系统快照", "Create Snapshot Now"));
+    btn_snap_create.add_css_class("nyx-action-primary");
+    btn_snap_create.set_sensitive(false);
+    set_pointer(&btn_snap_create);
+
+    let snap_create_status = gtk4::Label::new(Some(tr(
+        loc,
+        "正在检测 Snapper 配置可用性…",
+        "Checking Snapper configuration availability...",
+    )));
+    snap_create_status.add_css_class("nyx-caption");
+    snap_create_status.set_halign(gtk4::Align::Start);
+    snap_create_status.set_xalign(0.0);
+    snap_create_status.set_wrap(true);
+
+    snap_create_row.append(&snap_cfg_dd);
+    snap_create_row.append(&snap_desc_entry);
+    snap_create_row.append(&btn_snap_create);
+    snap_create_pane.append(&snap_create_row);
+    snap_create_pane.append(&snap_create_status);
+    snap_body.append(&snap_create_pane);
 
     let snap_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     let snap_init_lbl = gtk4::Label::new(Some(tr(
@@ -617,7 +732,152 @@ pub fn build_storage_services_domain(
     snap_init_lbl.set_halign(gtk4::Align::Start);
     snap_list_box.append(&snap_init_lbl);
     snap_body.append(&snap_list_box);
-    page.append(&snap_card);
+
+    let snapper_configs_state: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let on_boot_status_for_snapper: Rc<dyn Fn(&BootKernelStatus)> = {
+        let cfgs_ref = Rc::clone(&snapper_configs_state);
+        let dd_w = snap_cfg_dd.clone();
+        let entry_w = snap_desc_entry.clone();
+        let btn_w = btn_snap_create.clone();
+        let st_w = snap_create_status.clone();
+        let ro = runtime.read_only_mode;
+
+        Rc::new(move |boot: &BootKernelStatus| {
+            *cfgs_ref.borrow_mut() = boot.snapper_configs.clone();
+            if boot.snapper_configs.is_empty() {
+                dd_w.set_visible(false);
+                entry_w.set_sensitive(false);
+                btn_w.set_sensitive(false);
+                let tip = tr(
+                    loc,
+                    "未检测到可用的 Snapper 配置，已安全禁用快照创建。",
+                    "Snapper is not configured on this system; snapshot creation is disabled.",
+                );
+                btn_w.set_tooltip_text(Some(tip));
+                st_w.set_text(tip);
+            } else {
+                let items: Vec<&str> = boot.snapper_configs.iter().map(String::as_str).collect();
+                let model = gtk4::StringList::new(&items);
+                dd_w.set_model(Some(&model));
+                dd_w.set_selected(0);
+                dd_w.set_visible(boot.snapper_configs.len() > 1);
+                if ro {
+                    entry_w.set_sensitive(false);
+                    btn_w.set_sensitive(false);
+                    btn_w.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+                    st_w.set_text(tr(loc, "只读预览模式", "Read-only preview"));
+                } else {
+                    entry_w.set_sensitive(true);
+                    btn_w.set_sensitive(true);
+                    btn_w.set_tooltip_text(Some(tr(
+                        loc,
+                        "通过 Polkit 鉴权立即创建一份新的 Snapper 系统快照",
+                        "Create a new Snapper snapshot via Polkit authentication",
+                    )));
+                    st_w.set_text(tr(
+                        loc,
+                        "创建快照将弹出 Polkit 管理员鉴权窗口，完成后自动刷新下方快照列表。",
+                        "Creating a snapshot requests Polkit authentication and refreshes the timeline below.",
+                    ));
+                }
+            }
+        })
+    };
+
+    // ========================================================================
+    // Sub-tab 2 ("boot-snap"): Card 1 — Bootloader & Installed Kernels
+    // ========================================================================
+    let (boot_kernels_card, _) =
+        boot_kernels::build_boot_kernels_card(runtime, coord, loc, on_boot_status_for_snapper);
+    boot_page.append(&boot_kernels_card);
+    boot_page.append(&snap_card);
+
+    // Build 4-Sub-Tab Workspace and register every card with its sub-tab viewport
+    let subtabs: [SubtabSpec<'_>; 4] = [
+        (
+            "disks-zram",
+            tr(loc, "磁盘与内存优化", "Disks & ZRAM"),
+            "drive-harddisk-symbolic",
+            disks_scroller.clone().upcast::<gtk4::Widget>(),
+        ),
+        (
+            "boot-snap",
+            tr(loc, "内核引导与快照", "Boot & Snapshots"),
+            "system-reboot-symbolic",
+            boot_scroller.clone().upcast::<gtk4::Widget>(),
+        ),
+        (
+            "services",
+            tr(loc, "系统服务与启动", "Services & Boot"),
+            "system-run-symbolic",
+            services_scroller.clone().upcast::<gtk4::Widget>(),
+        ),
+        (
+            "logs",
+            tr(loc, "实时系统日志", "System Logs"),
+            "text-x-generic-symbolic",
+            logs_scroller.clone().upcast::<gtk4::Widget>(),
+        ),
+    ];
+    let pane = build_subtab_workspace(&subtabs);
+    outer_page.append(&pane.container);
+
+    coord.register_card_in_subtab(
+        "storage-mounts",
+        &pane.switch_to,
+        "disks-zram",
+        &disks_scroller,
+        &disk_card,
+    );
+    coord.register_card_in_subtab(
+        "storage-zram-maint",
+        &pane.switch_to,
+        "disks-zram",
+        &disks_scroller,
+        &zram_card,
+    );
+    coord.register_card_in_subtab(
+        "storage-cleaner",
+        &pane.switch_to,
+        "disks-zram",
+        &disks_scroller,
+        &clean_card,
+    );
+    coord.register_card_in_subtab(
+        "boot-kernels",
+        &pane.switch_to,
+        "boot-snap",
+        &boot_scroller,
+        &boot_kernels_card,
+    );
+    coord.register_card_in_subtab(
+        "storage-snapper",
+        &pane.switch_to,
+        "boot-snap",
+        &boot_scroller,
+        &snap_card,
+    );
+    coord.register_card_in_subtab(
+        "services-systemd",
+        &pane.switch_to,
+        "services",
+        &services_scroller,
+        &svc_card,
+    );
+    coord.register_card_in_subtab(
+        "services-boot-profile",
+        &pane.switch_to,
+        "services",
+        &services_scroller,
+        &boot_card,
+    );
+    coord.register_card_in_subtab(
+        "services-journal",
+        &pane.switch_to,
+        "logs",
+        &logs_scroller,
+        &log_card,
+    );
 
     // ========================================================================
     // Shared Journal Query & Cross-Card Log Jump Hook
@@ -957,7 +1217,7 @@ pub fn build_storage_services_domain(
     }
 
     // ========================================================================
-    // Card 6 Wiring: Non-blocking Read-Only Btrfs Snapshot Overview
+    // Card 6 Wiring: Non-blocking Btrfs Snapshot Overview + 1-Click Create
     // ========================================================================
     let refresh_snapper: Rc<dyn Fn()> = {
         let rt = runtime.clone();
@@ -977,8 +1237,116 @@ pub fn build_storage_services_domain(
         let ref_snap = Rc::clone(&refresh_snapper);
         btn_snap_refresh.connect_clicked(move |_| ref_snap());
     }
+    {
+        let btn_act = btn_snap_create.clone();
+        snap_desc_entry.connect_activate(move |_| {
+            if btn_act.is_sensitive() {
+                btn_act.emit_clicked();
+            }
+        });
+    }
+    {
+        let rt = runtime.clone();
+        let coord_c = coord.clone();
+        let cfgs_ref = Rc::clone(&snapper_configs_state);
+        let dd_w = snap_cfg_dd;
+        let entry_w = snap_desc_entry;
+        let st_w = snap_create_status;
+        let ref_snap = Rc::clone(&refresh_snapper);
 
-    scroller
+        btn_snap_create.connect_clicked(move |btn| {
+            if rt.read_only_mode {
+                return;
+            }
+            let cfg_name = {
+                let cfgs = cfgs_ref.borrow();
+                if cfgs.is_empty() {
+                    return;
+                }
+                let sel_idx = dd_w.selected() as usize;
+                cfgs.get(sel_idx)
+                    .or_else(|| cfgs.first())
+                    .cloned()
+                    .unwrap_or_else(|| "root".to_string())
+            };
+            let raw_desc = entry_w.text().trim().to_string();
+            let desc = if raw_desc.is_empty() {
+                "Selandia Studio Snapshot".to_string()
+            } else {
+                raw_desc
+            };
+
+            btn.set_sensitive(false);
+            entry_w.set_sensitive(false);
+            st_w.remove_css_class("error");
+            st_w.set_text(tr(
+                loc,
+                "正在请求 Polkit 鉴权并创建系统快照…",
+                "Requesting Polkit authentication to create snapshot...",
+            ));
+
+            let btn_done = btn.clone();
+            let entry_done = entry_w.clone();
+            let st_done = st_w.clone();
+            let rt_done = rt.clone();
+            let coord_done = coord_c.clone();
+            let ref_done = Rc::clone(&ref_snap);
+
+            coord_c.spawn_scoped(
+                &rt,
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        create_snapper_snapshot_via_polkit(&cfg_name, &desc).map_err(|e| {
+                            (
+                                matches!(e, SystemOpsError::PermissionDenied(_)),
+                                e.to_string(),
+                            )
+                        })
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err((false, e.to_string())))
+                },
+                move |res| {
+                    btn_done.set_sensitive(!rt_done.read_only_mode);
+                    entry_done.set_sensitive(!rt_done.read_only_mode);
+                    match res {
+                        Ok(num) => {
+                            st_done.remove_css_class("error");
+                            entry_done.set_text("");
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("已成功创建 Snapper 快照 #{num}"),
+                                UiLocale::EnUs => format!("Created Snapper snapshot #{num}"),
+                            };
+                            st_done.set_text(&msg);
+                            coord_done.toast(&msg);
+                            ref_done();
+                        }
+                        Err((true, _)) => {
+                            st_done.remove_css_class("error");
+                            let msg = tr(
+                                loc,
+                                "已取消管理员鉴权，未创建系统快照。",
+                                "Polkit authorization cancelled; no snapshot created.",
+                            );
+                            st_done.set_text(msg);
+                            coord_done.toast(msg);
+                        }
+                        Err((false, err)) => {
+                            st_done.add_css_class("error");
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("创建系统快照失败：{err}"),
+                                UiLocale::EnUs => format!("Failed creating snapshot: {err}"),
+                            };
+                            st_done.set_text(&msg);
+                            coord_done.toast(&msg);
+                        }
+                    }
+                },
+            );
+        });
+    }
+
+    outer_scroller
 }
 
 fn format_unit_count_badge(count: usize, locale: UiLocale) -> String {
@@ -2289,12 +2657,27 @@ mod tests {
                     "Boot timing breakdown is unavailable in this environment (common inside containers or while boot is in progress).",
                 ),
                 tr(loc, "启动耗时前十服务单元", "Top 10 Slowest Startup Units"),
-                tr(loc, "Btrfs 系统快照概览", "Btrfs Snapshot Overview"),
+                tr(loc, "Btrfs 系统快照与一键创建", "Btrfs Snapper Snapshots"),
                 tr(
                     loc,
-                    "以只读方式检索最近的系统与主目录 Btrfs 快照记录，方便在配置变更前核对恢复点。",
-                    "Read-only overview of recent Snapper Btrfs restore points across root and home subvolumes.",
+                    "检索最近的系统与主目录 Btrfs 快照记录，并在变更前一键创建带描述的新快照恢复点。",
+                    "Browse recent Snapper Btrfs restore points across root and home subvolumes and create snapshots with one click.",
                 ),
+                tr(loc, "立即创建系统快照", "Create Snapshot Now"),
+                tr(
+                    loc,
+                    "输入本次快照说明（留空则使用默认说明）",
+                    "Snapshot description (optional)",
+                ),
+                tr(
+                    loc,
+                    "未检测到可用的 Snapper 配置，已安全禁用快照创建。",
+                    "Snapper is not configured on this system; snapshot creation is disabled.",
+                ),
+                tr(loc, "磁盘与内存优化", "Disks & ZRAM"),
+                tr(loc, "内核引导与快照", "Boot & Snapshots"),
+                tr(loc, "系统服务与启动", "Services & Boot"),
+                tr(loc, "实时系统日志", "System Logs"),
                 tr(
                     loc,
                     "当前未检测到可读的系统快照（非 Btrfs 分区或权限受限时将自动跳过）。",
