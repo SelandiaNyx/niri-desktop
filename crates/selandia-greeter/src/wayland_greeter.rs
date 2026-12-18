@@ -1336,6 +1336,11 @@ pub fn run_wayland_greeter(cfg: GreeterRunConfig) -> Result<(), WaylandGreeterEr
     };
     let active_user_idx = cfg.initial_user_idx.min(users.len() - 1);
     let initial_username = users[active_user_idx].username.clone();
+    let initial_focus = if initial_username.trim().is_empty() {
+        GreeterFocus::Username
+    } else {
+        GreeterFocus::Password
+    };
 
     let sessions = if cfg.sessions.is_empty() {
         vec![DesktopSession::default_niri()]
@@ -1370,7 +1375,7 @@ pub fn run_wayland_greeter(cfg: GreeterRunConfig) -> Result<(), WaylandGreeterEr
         outputs: HashMap::new(),
         xkb,
         password: SecretPasswordBuffer::new(),
-        focus: GreeterFocus::Password,
+        focus: initial_focus,
         active_challenge: None,
         caps_lock_active: false,
         active_layout_short: None,

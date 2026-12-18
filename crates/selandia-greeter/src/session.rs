@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-/// Default username pre-selected by `selandia-greeter` unless overridden by `--user` or config.
-pub const DEFAULT_GREETER_USER: &str = "SelandiaNyx";
+/// Universal prompt-only fallback username when `/etc/passwd` contains no regular users (`1000..65534`)
+/// and neither `--user` nor greeter `default_user` config specifies an account.
+pub const DEFAULT_GREETER_USER: &str = "";
 
 /// Default system Wayland sessions directory.
 pub const WAYLAND_SESSIONS_DIR: &str = "/usr/share/wayland-sessions";
@@ -537,7 +538,8 @@ pub fn discover_login_users(preferred_user: Option<&str>) -> (Vec<LoginUser>, us
 }
 
 /// Parse regular human login accounts (`1000 <= uid < 65534` with interactive shell) from
-/// `/etc/passwd` content, preferring `preferred_user`, then `SelandiaNyx`, then the first user.
+/// `/etc/passwd` content, preferring `preferred_user`, then the first discovered regular account,
+/// or an empty prompt-only fallback (`DEFAULT_GREETER_USER`) when none exist.
 pub fn parse_login_users_from_passwd(
     passwd_content: &str,
     preferred_user: Option<&str>,
@@ -588,9 +590,10 @@ pub fn parse_login_users_from_passwd(
         return (users, 0);
     }
 
-    if let Some(idx) = users
-        .iter()
-        .position(|u| u.username == DEFAULT_GREETER_USER)
+    if !DEFAULT_GREETER_USER.is_empty()
+        && let Some(idx) = users
+            .iter()
+            .position(|u| u.username == DEFAULT_GREETER_USER)
     {
         return (users, idx);
     }
@@ -753,23 +756,23 @@ mod tests {
     }
 
     #[test]
-    fn passwd_parser_filters_system_users_and_defaults_to_selandianyx_or_override() {
+    fn passwd_parser_filters_system_users_and_defaults_to_first_user_or_override() {
         let passwd = "\
 root:x:0:0:root:/root:/usr/bin/bash
 greeter:x:969:969:greetd greeter:/var/lib/greeter:/usr/bin/nologin
 nobody:x:65534:65534:Nobody:/:/usr/bin/nologin
 alice:x:1001:1001:Alice Doe,,,:/home/alice:/usr/bin/zsh
-SelandiaNyx:x:1000:1000:Selandia Nyx:/home/SelandiaNyx:/usr/bin/bash
+bob:x:1000:1000:Bob Example:/home/bob:/usr/bin/bash
 servicebot:x:1002:1002:Bot:/srv/bot:/bin/false
 ";
 
         let (users, idx) = parse_login_users_from_passwd(passwd, None);
         assert_eq!(users.len(), 2);
-        assert_eq!(users[idx].username, "SelandiaNyx");
+        assert_eq!(users[idx].username, "alice");
 
-        let (users_alice, idx_alice) = parse_login_users_from_passwd(passwd, Some("alice"));
-        assert_eq!(users_alice.len(), 2);
-        assert_eq!(users_alice[idx_alice].username, "alice");
+        let (users_bob, idx_bob) = parse_login_users_from_passwd(passwd, Some("bob"));
+        assert_eq!(users_bob.len(), 2);
+        assert_eq!(users_bob[idx_bob].username, "bob");
 
         let (users_custom, idx_custom) = parse_login_users_from_passwd(passwd, Some("guest"));
         assert_eq!(users_custom.len(), 3);
@@ -779,5 +782,17 @@ servicebot:x:1002:1002:Bot:/srv/bot:/bin/false
         let (fallback, fb_idx) = parse_login_users_from_passwd("", None);
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[fb_idx].username, DEFAULT_GREETER_USER);
+        assert!(fallback[fb_idx].username.is_empty());
+        assert_eq!(fallback[fb_idx].uid, None);
+
+        let system_only = "\
+root:x:0:0:root:/root:/usr/bin/bash
+greeter:x:969:969:greetd greeter:/var/lib/greeter:/usr/bin/nologin
+nobody:x:65534:65534:Nobody:/:/usr/bin/nologin
+";
+        let (sys_fb, sys_idx) = parse_login_users_from_passwd(system_only, None);
+        assert_eq!(sys_fb.len(), 1);
+        assert_eq!(sys_fb[sys_idx].username, "");
+        assert_eq!(sys_fb[sys_idx].uid, None);
     }
 }

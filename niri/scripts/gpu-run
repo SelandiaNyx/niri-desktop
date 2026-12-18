@@ -36,6 +36,121 @@ GPU_VENDORS=()
 GPU_DEVICES=()
 GPU_BYPATHS=()
 
+# Sets CLASSIFIED_GPU_KIND to "igpu" or "dgpu" without waking runtime-suspended GPUs.
+CLASSIFIED_GPU_KIND="dgpu"
+classify_pci_gpu_kind() {
+    local slot="$1"
+    local sys_dev="$2"
+    local vendor_lower="$3"
+    local device_lower="$4"
+    local drv_name="$5"
+    local pci_root="$6"
+
+    CLASSIFIED_GPU_KIND="dgpu"
+
+    if [[ "${vendor_lower}" == "0x10de" || "${drv_name}" == "nvidia" || "${drv_name}" == "nouveau" ]]; then
+        return 0
+    fi
+
+    local bdf_rest domain bus bus_lower dev_fn dev bdf_prefix slot_lower
+    bdf_rest="${slot#*:}"
+    domain="${slot%%:*}"
+    bus="${bdf_rest%%:*}"
+    bus_lower="${bus,,}"
+    dev_fn="${bdf_rest#*:}"
+    dev="${dev_fn%%.*}"
+    bdf_prefix="${domain}:${bus}:${dev}."
+    slot_lower="${slot,,}"
+
+    local real_dev parent_dir parent_name parent_class parent_vendor on_root_bus
+    real_dev="$(readlink -f -- "${sys_dev}" 2>/dev/null || printf '%s' "${sys_dev}")"
+    parent_dir="${real_dev%/*}"
+    parent_name="${parent_dir##*/}"
+    parent_class="$(read_sysfs_line "${parent_dir}/class")"
+    parent_vendor="$(read_sysfs_line "${parent_dir}/vendor")"
+    parent_vendor="${parent_vendor,,}"
+    on_root_bus=0
+    if [[ -z "${parent_class}" && "${parent_name}" == pci* ]]; then
+        on_root_bus=1
+    fi
+
+    local max_link_width max_link_speed cur_link_speed integrated_link
+    max_link_width="$(read_sysfs_line "${real_dev}/max_link_width")"
+    max_link_speed="$(read_sysfs_line "${real_dev}/max_link_speed")"
+    cur_link_speed="$(read_sysfs_line "${real_dev}/current_link_speed")"
+    integrated_link=0
+    if [[ "${max_link_width}" == "0" || "${max_link_width}" == "255" ]]; then
+        integrated_link=1
+    elif [[ "${max_link_speed,,}" == "unknown" && "${cur_link_speed,,}" == "unknown" ]]; then
+        integrated_link=1
+    fi
+
+    if [[ "${vendor_lower}" == "0x8086" ]]; then
+        if [[ "${bus_lower}" == "00" ]] || (( on_root_bus == 1 || integrated_link == 1 )); then
+            CLASSIFIED_GPU_KIND="igpu"
+        fi
+        return 0
+    fi
+
+    if [[ "${vendor_lower}" == "0x1002" || "${drv_name}" == "amdgpu" || "${drv_name}" == "radeon" ]]; then
+        if [[ "${bus_lower}" == "00" ]] || (( on_root_bus == 1 )); then
+            CLASSIFIED_GPU_KIND="igpu"
+            return 0
+        fi
+
+        local sib sib_base sib_vendor
+        for sib in "${parent_dir}/${bdf_prefix}"* "${pci_root}/${bdf_prefix}"*; do
+            [[ -d "${sib}" ]] || continue
+            sib_base="${sib##*/}"
+            [[ "${sib_base,,}" == "${slot_lower}" ]] && continue
+            sib_vendor="$(read_sysfs_line "${sib}/vendor")"
+            if [[ "${sib_vendor,,}" == "0x1022" ]]; then
+                CLASSIFIED_GPU_KIND="igpu"
+                return 0
+            fi
+        done
+
+        if [[ "${parent_vendor}" == "0x1022" && "${parent_name,,}" =~ ^[0-9a-f]{4,8}:00:0[78]\.[0-7]$ ]]; then
+            CLASSIFIED_GPU_KIND="igpu"
+            return 0
+        fi
+
+        if (( integrated_link == 1 )); then
+            CLASSIFIED_GPU_KIND="igpu"
+            return 0
+        fi
+
+        local vram_vendor
+        vram_vendor="$(read_sysfs_line "${real_dev}/mem_info_vram_vendor")"
+        if [[ "${parent_vendor}" == "0x1002" ]] || [[ -n "${vram_vendor}" && "${vram_vendor,,}" != "unknown" ]] || [[ -e "${real_dev}/pcie_bw" || -e "${real_dev}/pp_dpm_pcie" ]]; then
+            return 0
+        fi
+
+        case "${device_lower}" in
+            0x15dd|0x15d8|0x1636|0x1638|0x164c|0x163f|0x1435|0x1681|0x1506|0x15bf|0x15c8|0x164e|0x13c0|0x150e|0x1114|0x1586)
+                CLASSIFIED_GPU_KIND="igpu"
+                return 0
+                ;;
+        esac
+
+        local vram_total gtt_total
+        vram_total="$(read_sysfs_line "${real_dev}/mem_info_vram_total")"
+        gtt_total="$(read_sysfs_line "${real_dev}/mem_info_gtt_total")"
+        if [[ "${vram_total}" =~ ^[0-9]+$ ]] && (( vram_total > 0 )); then
+            if (( vram_total <= 2147483648 )); then
+                CLASSIFIED_GPU_KIND="igpu"
+            elif [[ "${gtt_total}" =~ ^[0-9]+$ ]] && (( gtt_total > 0 && vram_total <= gtt_total )) && [[ -z "${parent_vendor}" || "${parent_vendor}" == "0x1022" ]]; then
+                CLASSIFIED_GPU_KIND="igpu"
+            fi
+        fi
+        return 0
+    fi
+
+    if [[ "${bus_lower}" == "00" ]]; then
+        CLASSIFIED_GPU_KIND="igpu"
+    fi
+}
+
 discover_gpus() {
     GPU_SLOTS=()
     GPU_TAGS=()
@@ -44,16 +159,22 @@ discover_gpus() {
     GPU_VENDORS=()
     GPU_DEVICES=()
     GPU_BYPATHS=()
-    local entry base slot sys_dev pci_class vendor device driver_link driver kind vram_total
-    [[ -d /dev/dri/by-path ]] || return 0
-    for entry in /dev/dri/by-path/pci-*-render; do
-        [[ -c "${entry}" ]] || continue
+    local dri_by_path_dir="${SELANDIA_DRI_BY_PATH_DIR:-/dev/dri/by-path}"
+    local pci_sysfs_dir="${SELANDIA_PCI_SYSFS_DIR:-/sys/bus/pci/devices}"
+    local entry base slot sys_dev pci_class vendor device driver_link driver kind
+    [[ -d "${dri_by_path_dir}" ]] || return 0
+    for entry in "${dri_by_path_dir}"/pci-*-render; do
+        if [[ -n "${SELANDIA_DRI_BY_PATH_DIR:-}" ]]; then
+            [[ -e "${entry}" ]] || continue
+        else
+            [[ -c "${entry}" ]] || continue
+        fi
         base="${entry##*/}"
         slot="${base#pci-}"
         slot="${slot%-render}"
         [[ "${slot}" =~ ^[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$ ]] || continue
 
-        sys_dev="/sys/bus/pci/devices/${slot}"
+        sys_dev="${pci_sysfs_dir}/${slot}"
         [[ -d "${sys_dev}" ]] || continue
         pci_class="$(read_sysfs_line "${sys_dev}/class")"
         if [[ -n "${pci_class}" && "${pci_class}" != 0x03* ]]; then
@@ -67,17 +188,8 @@ discover_gpus() {
             [[ -z "${driver_link}" ]] || driver="${driver_link##*/}"
         fi
 
-        kind="dgpu"
-        if [[ "${slot}" == "0000:00:02.0" && "${vendor,,}" == "0x8086" ]]; then
-            kind="igpu"
-        elif [[ "${slot}" == 0000:00:* && ( "${vendor,,}" == "0x8086" || "${vendor,,}" == "0x1002" ) ]]; then
-            kind="igpu"
-        elif [[ "${vendor,,}" == "0x1002" ]]; then
-            vram_total="$(read_sysfs_line "${sys_dev}/mem_info_vram_total")"
-            if [[ "${vram_total}" =~ ^[0-9]+$ ]] && (( vram_total > 0 && vram_total <= 2147483648 )); then
-                kind="igpu"
-            fi
-        fi
+        classify_pci_gpu_kind "${slot}" "${sys_dev}" "${vendor,,}" "${device,,}" "${driver}" "${pci_sysfs_dir}"
+        kind="${CLASSIFIED_GPU_KIND}"
 
         local tag="pci-${slot//[:.]/_}"
         GPU_SLOTS+=("${slot}")
@@ -92,10 +204,38 @@ discover_gpus() {
 
 SELECTED_TAG=""
 SELECTED_DRIVER=""
+SELECTED_VK_DEV=""
+
+set_vk_device_select_for_index() {
+    local target_idx="$1"
+    SELECTED_VK_DEV=""
+    (( target_idx >= 0 && ${#GPU_SLOTS[@]} > 1 )) || return 0
+    local vid did j match_count=0
+    vid="${GPU_VENDORS[$target_idx]#0x}"
+    did="${GPU_DEVICES[$target_idx]#0x}"
+    vid="${vid,,}"
+    did="${did,,}"
+    [[ "${vid}" =~ ^[0-9a-f]{4}$ && "${did}" =~ ^[0-9a-f]{4}$ ]] || return 0
+    [[ "${vid}" != "0000" && "${did}" != "0000" ]] || return 0
+    for j in "${!GPU_SLOTS[@]}"; do
+        local j_vid j_did
+        j_vid="${GPU_VENDORS[$j]#0x}"
+        j_did="${GPU_DEVICES[$j]#0x}"
+        if [[ "${j_vid,,}" == "${vid}" && "${j_did,,}" == "${did}" ]]; then
+            match_count=$((match_count + 1))
+        fi
+    done
+    if (( match_count == 1 )); then
+        SELECTED_VK_DEV="${vid}:${did}"
+    fi
+}
 
 resolve_gpu_target() {
     local mode="$1"
-    local i normalized
+    local i normalized last_idx
+    SELECTED_TAG=""
+    SELECTED_DRIVER="auto"
+    SELECTED_VK_DEV=""
     discover_gpus
 
     case "${mode}" in
@@ -109,6 +249,7 @@ resolve_gpu_target() {
                 if [[ "${GPU_KINDS[$i]}" == "dgpu" ]]; then
                     SELECTED_TAG="${GPU_TAGS[$i]}"
                     SELECTED_DRIVER="${GPU_DRIVERS[$i]}"
+                    set_vk_device_select_for_index "${i}"
                     return 0
                 fi
             done
@@ -117,9 +258,7 @@ resolve_gpu_target() {
             if (( ${#GPU_TAGS[@]} > 0 )); then
                 SELECTED_TAG="${GPU_TAGS[0]}"
                 SELECTED_DRIVER="${GPU_DRIVERS[0]}"
-            else
-                SELECTED_TAG=""
-                SELECTED_DRIVER="auto"
+                set_vk_device_select_for_index 0
             fi
             return 0
             ;;
@@ -128,17 +267,17 @@ resolve_gpu_target() {
                 if [[ "${GPU_KINDS[$i]}" == "igpu" ]]; then
                     SELECTED_TAG="${GPU_TAGS[$i]}"
                     SELECTED_DRIVER="${GPU_DRIVERS[$i]}"
+                    set_vk_device_select_for_index "${i}"
                     return 0
                 fi
             done
             # Fall back to the last discovered render node on single-GPU systems;
             # leave empty (native default) if no DRM render nodes are present.
             if (( ${#GPU_TAGS[@]} > 0 )); then
-                SELECTED_TAG="${GPU_TAGS[$((${#GPU_TAGS[@]} - 1))]}"
-                SELECTED_DRIVER="${GPU_DRIVERS[$((${#GPU_DRIVERS[@]} - 1))]}"
-            else
-                SELECTED_TAG=""
-                SELECTED_DRIVER="auto"
+                last_idx=$((${#GPU_TAGS[@]} - 1))
+                SELECTED_TAG="${GPU_TAGS[$last_idx]}"
+                SELECTED_DRIVER="${GPU_DRIVERS[$last_idx]}"
+                set_vk_device_select_for_index "${last_idx}"
             fi
             return 0
             ;;
@@ -157,6 +296,7 @@ resolve_gpu_target() {
                 if [[ "${GPU_TAGS[$i],,}" == "${normalized,,}" ]]; then
                     SELECTED_TAG="${GPU_TAGS[$i]}"
                     SELECTED_DRIVER="${GPU_DRIVERS[$i]}"
+                    set_vk_device_select_for_index "${i}"
                     break
                 fi
             done
@@ -208,6 +348,8 @@ case "$1" in
             exit 0
         elif [[ "${SELECTED_DRIVER}" == "nvidia" ]]; then
             printf 'DRI_PRIME=%s\n__NV_PRIME_RENDER_OFFLOAD=1\n__GLX_VENDOR_LIBRARY_NAME=nvidia\n__VK_LAYER_NV_optimus=NVIDIA_only\n' "${SELECTED_TAG}"
+        elif [[ -n "${SELECTED_VK_DEV}" ]]; then
+            printf 'DRI_PRIME=%s\nMESA_VK_DEVICE_SELECT=%s\n' "${SELECTED_TAG}" "${SELECTED_VK_DEV}"
         else
             printf 'DRI_PRIME=%s\n' "${SELECTED_TAG}"
         fi
@@ -237,8 +379,14 @@ if [[ "${SELECTED_DRIVER}" == "nvidia" ]]; then
     export __NV_PRIME_RENDER_OFFLOAD=1
     export __GLX_VENDOR_LIBRARY_NAME=nvidia
     export __VK_LAYER_NV_optimus=NVIDIA_only
+    unset MESA_VK_DEVICE_SELECT
 else
     export DRI_PRIME="${SELECTED_TAG}"
+    if [[ -n "${SELECTED_VK_DEV}" ]]; then
+        export MESA_VK_DEVICE_SELECT="${SELECTED_VK_DEV}"
+    else
+        unset MESA_VK_DEVICE_SELECT
+    fi
     unset __NV_PRIME_RENDER_OFFLOAD __GLX_VENDOR_LIBRARY_NAME __VK_LAYER_NV_optimus
 fi
 

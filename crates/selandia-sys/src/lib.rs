@@ -172,8 +172,9 @@ pub use deep_kernel::{
 };
 pub use hardware::{
     CpuTelemetry, DRM_IOCTL_XE_DEVICE_QUERY, DiskTelemetry, GpuDeviceInfo, GpuEngineUtilization,
-    GpuTelemetry, HardwareError, HardwareMonitor, MemoryTelemetry, NetworkTelemetry,
-    SystemTelemetrySnapshot, ThermalSensor, discover_gpus, query_xe_vram_ioctl,
+    GpuKind, GpuTelemetry, HardwareError, HardwareMonitor, MemoryTelemetry, NetworkTelemetry,
+    SystemTelemetrySnapshot, ThermalSensor, classify_gpu_kind, discover_gpus,
+    format_dri_prime_pci_tag, is_discrete_gpu, parse_pci_bdf, query_xe_vram_ioctl,
     sample_disk_statvfs, sample_memory,
 };
 pub use hardware_control::{

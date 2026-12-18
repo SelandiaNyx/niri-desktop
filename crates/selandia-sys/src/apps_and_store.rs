@@ -18,6 +18,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::db::{AppFrecency, NewNotification, StateStore, StoreError, state_root_dir};
+use crate::hardware::{
+    GpuDeviceInfo, GpuKind, classify_gpu_kind, discover_gpus, format_dri_prime_pci_tag,
+};
 
 #[derive(Debug, Error)]
 pub enum AppsStoreError {
@@ -599,7 +602,8 @@ fn fuzzy_field_score(haystack: &str, needle_lower: &str) -> f64 {
 struct AppLaunchSpec {
     program: String,
     args: Vec<String>,
-    env_overrides: Vec<(&'static str, &'static str)>,
+    env_overrides: Vec<(&'static str, String)>,
+    env_removals: Vec<&'static str>,
     use_systemd_scope: bool,
 }
 
@@ -609,11 +613,110 @@ fn user_systemd_is_active() -> bool {
         .is_some_and(|dir| Path::new(&dir).join("systemd/private").exists())
 }
 
+fn normalize_pci_id_4hex(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
+    if trimmed.len() == 4
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && trimmed != "0000"
+    {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn format_mesa_vk_device_select(
+    target: &GpuDeviceInfo,
+    all_gpus: &[GpuDeviceInfo],
+) -> Option<String> {
+    let vendor = normalize_pci_id_4hex(&target.vendor_id)?;
+    let device = normalize_pci_id_4hex(&target.device_id)?;
+    // Only set `MESA_VK_DEVICE_SELECT=vendor:device` when the pair uniquely identifies the target;
+    // identical multi-GPU setups rely on `DRI_PRIME=pci-...` instead.
+    let match_count = all_gpus
+        .iter()
+        .filter(|g| {
+            normalize_pci_id_4hex(&g.vendor_id).as_deref() == Some(vendor.as_str())
+                && normalize_pci_id_4hex(&g.device_id).as_deref() == Some(device.as_str())
+        })
+        .count();
+    if match_count == 1 {
+        Some(format!("{vendor}:{device}"))
+    } else {
+        None
+    }
+}
+
+/// Resolve vendor-accurate PRIME / Vulkan device-selection environment overrides from discovered
+/// DRM GPUs, degrading to no-op on `Auto`, single-GPU, or unmatched topologies.
+fn resolve_gpu_env_overrides(
+    effective_gpu: GpuLaunchMode,
+    gpus: &[GpuDeviceInfo],
+) -> (Vec<(&'static str, String)>, Vec<&'static str>) {
+    if effective_gpu == GpuLaunchMode::Auto || gpus.len() <= 1 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let target_kind = match effective_gpu {
+        GpuLaunchMode::Dgpu => GpuKind::Discrete,
+        GpuLaunchMode::Igpu => GpuKind::Integrated,
+        GpuLaunchMode::Auto => return (Vec::new(), Vec::new()),
+    };
+
+    let Some(target) = gpus
+        .iter()
+        .find(|gpu| classify_gpu_kind(gpu) == target_kind)
+    else {
+        return (Vec::new(), Vec::new());
+    };
+
+    if target.driver.trim().eq_ignore_ascii_case("nvidia") {
+        let overrides = vec![
+            ("__NV_PRIME_RENDER_OFFLOAD", "1".to_string()),
+            ("__GLX_VENDOR_LIBRARY_NAME", "nvidia".to_string()),
+            ("__VK_LAYER_NV_optimus", "NVIDIA_only".to_string()),
+            ("DRI_PRIME", "1".to_string()),
+        ];
+        let removals = vec!["MESA_VK_DEVICE_SELECT"];
+        return (overrides, removals);
+    }
+
+    let mut overrides = Vec::new();
+    if let Some(pci_tag) = format_dri_prime_pci_tag(&target.pci_bdf) {
+        overrides.push(("DRI_PRIME", pci_tag));
+    } else if effective_gpu == GpuLaunchMode::Dgpu {
+        overrides.push(("DRI_PRIME", "1".to_string()));
+    }
+    if let Some(vk_select) = format_mesa_vk_device_select(target, gpus) {
+        overrides.push(("MESA_VK_DEVICE_SELECT", vk_select));
+    }
+    let removals = vec![
+        "__NV_PRIME_RENDER_OFFLOAD",
+        "__GLX_VENDOR_LIBRARY_NAME",
+        "__VK_LAYER_NV_optimus",
+    ];
+    (overrides, removals)
+}
+
 fn build_app_launch_spec(
     app: &DesktopAppEntry,
     gpu_override: GpuLaunchMode,
     search_path: Option<&str>,
     user_systemd_active: bool,
+) -> Result<AppLaunchSpec, AppsStoreError> {
+    let gpus = discover_gpus();
+    build_app_launch_spec_with_gpus(app, gpu_override, search_path, user_systemd_active, &gpus)
+}
+
+fn build_app_launch_spec_with_gpus(
+    app: &DesktopAppEntry,
+    gpu_override: GpuLaunchMode,
+    search_path: Option<&str>,
+    user_systemd_active: bool,
+    gpus: &[GpuDeviceInfo],
 ) -> Result<AppLaunchSpec, AppsStoreError> {
     if app.exec_argv.is_empty() {
         return Err(AppsStoreError::InvalidExec(app.desktop_id.clone()));
@@ -632,18 +735,7 @@ fn build_app_launch_spec(
         GpuLaunchMode::Auto if app.prefers_dgpu => GpuLaunchMode::Dgpu,
         other => other,
     };
-    let mut env_overrides = Vec::new();
-    match effective_gpu {
-        GpuLaunchMode::Dgpu => {
-            // Route to discrete Intel Arc B580 (`0000:03:00.0`) or primary discrete GPU
-            env_overrides.push(("DRI_PRIME", "1"));
-        }
-        GpuLaunchMode::Igpu => {
-            // Route to integrated Arrow Lake iGPU (`0000:00:02.0`) when present
-            env_overrides.push(("DRI_PRIME", "pci-0000_00_02_0"));
-        }
-        GpuLaunchMode::Auto => {}
-    }
+    let (env_overrides, env_removals) = resolve_gpu_env_overrides(effective_gpu, gpus);
 
     let use_systemd_scope =
         user_systemd_active && executable_in_path("systemd-run", search_path);
@@ -669,6 +761,7 @@ fn build_app_launch_spec(
         program,
         args,
         env_overrides,
+        env_removals,
         use_systemd_scope,
     })
 }
@@ -713,6 +806,9 @@ pub fn launch_desktop_app_with_affinity(
         cmd.current_dir(cwd);
     }
 
+    for k in spec.env_removals {
+        cmd.env_remove(k);
+    }
     for (k, v) in spec.env_overrides {
         cmd.env(k, v);
     }
@@ -2234,17 +2330,62 @@ Exec=alacritty msg create-window
         )
         .unwrap();
 
-        let fallback =
-            build_app_launch_spec(&entry, GpuLaunchMode::Dgpu, Some(&path_str), true).unwrap();
+        let sample_gpus = vec![
+            GpuDeviceInfo {
+                card_name: "card0".into(),
+                sysfs_card_path: tmp.join("missing0"),
+                sysfs_device_path: tmp.join("missing0/device"),
+                render_node: None,
+                pci_bdf: "0000:03:00.0".into(),
+                vendor_id: "8086".into(),
+                device_id: "e20b".into(),
+                driver: "xe".into(),
+                model_name: "Intel Arc B580".into(),
+                has_connected_display: true,
+            },
+            GpuDeviceInfo {
+                card_name: "card1".into(),
+                sysfs_card_path: tmp.join("missing1"),
+                sysfs_device_path: tmp.join("missing1/device"),
+                render_node: None,
+                pci_bdf: "0000:00:02.0".into(),
+                vendor_id: "8086".into(),
+                device_id: "7d67".into(),
+                driver: "i915".into(),
+                model_name: "Intel Arrow Lake Graphics".into(),
+                has_connected_display: false,
+            },
+        ];
+
+        let fallback = build_app_launch_spec_with_gpus(
+            &entry,
+            GpuLaunchMode::Dgpu,
+            Some(&path_str),
+            true,
+            &sample_gpus,
+        )
+        .unwrap();
         assert!(!fallback.use_systemd_scope);
         assert_eq!(fallback.program, "/usr/bin/steam");
         assert_eq!(fallback.args, vec!["-silent"]);
-        assert_eq!(fallback.env_overrides, vec![("DRI_PRIME", "1")]);
+        assert_eq!(
+            fallback.env_overrides,
+            vec![
+                ("DRI_PRIME", "pci-0000_03_00_0".to_string()),
+                ("MESA_VK_DEVICE_SELECT", "8086:e20b".to_string()),
+            ]
+        );
 
         // Make `systemd-run` executable -> uses `--user --scope --slice=app.slice --quiet --collect --`
         fs::set_permissions(&systemd_run, fs::Permissions::from_mode(0o755)).unwrap();
-        let scoped =
-            build_app_launch_spec(&entry, GpuLaunchMode::Igpu, Some(&path_str), true).unwrap();
+        let scoped = build_app_launch_spec_with_gpus(
+            &entry,
+            GpuLaunchMode::Igpu,
+            Some(&path_str),
+            true,
+            &sample_gpus,
+        )
+        .unwrap();
         assert!(scoped.use_systemd_scope);
         assert_eq!(scoped.program, "systemd-run");
         assert_eq!(
@@ -2262,7 +2403,10 @@ Exec=alacritty msg create-window
         );
         assert_eq!(
             scoped.env_overrides,
-            vec![("DRI_PRIME", "pci-0000_00_02_0")]
+            vec![
+                ("DRI_PRIME", "pci-0000_00_02_0".to_string()),
+                ("MESA_VK_DEVICE_SELECT", "8086:7d67".to_string()),
+            ]
         );
 
         // If user systemd is inactive, even executable `systemd-run` falls back cleanly
@@ -2270,6 +2414,342 @@ Exec=alacritty msg create-window
             build_app_launch_spec(&entry, GpuLaunchMode::Auto, Some(&path_str), false).unwrap();
         assert!(!no_systemd.use_systemd_scope);
         assert_eq!(no_systemd.program, "/usr/bin/steam");
+        assert!(no_systemd.env_overrides.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gpu_offload_env_handles_all_multi_vendor_and_single_gpu_topologies() {
+        let tmp = env::temp_dir().join(format!("selandia-gpu-offload-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // Realistic AMD Ryzen APU sysfs on non-`00` PCI bus (`0000:c4:00.0`) behind `0000:00:08.1`
+        // with 4 GiB UMA carveout + `0x1022` SoC sibling function.
+        let nbio_dir = tmp.join("devices/pci0000:00/0000:00:08.1");
+        let amd_apu_dev = nbio_dir.join("0000:c4:00.0");
+        let amd_soc_sib = nbio_dir.join("0000:c4:00.2");
+        fs::create_dir_all(&amd_apu_dev).unwrap();
+        fs::create_dir_all(&amd_soc_sib).unwrap();
+        fs::write(nbio_dir.join("vendor"), "0x1022\n").unwrap();
+        fs::write(nbio_dir.join("class"), "0x060400\n").unwrap();
+        fs::write(amd_apu_dev.join("vendor"), "0x1002\n").unwrap();
+        fs::write(
+            amd_apu_dev.join("mem_info_vram_total"),
+            format!("{}\n", 4_u64 * 1024 * 1024 * 1024),
+        )
+        .unwrap();
+        fs::write(
+            amd_apu_dev.join("mem_info_gtt_total"),
+            format!("{}\n", 16_u64 * 1024 * 1024 * 1024),
+        )
+        .unwrap();
+        fs::write(amd_soc_sib.join("vendor"), "0x1022\n").unwrap();
+
+        // Realistic AMD discrete Radeon RX sysfs (`0000:03:00.0`) with Navi switch + `pcie_bw`
+        let navi_sw = tmp.join("devices/pci0000:00/0000:00:01.1/0000:01:00.0/0000:02:00.0");
+        let amd_dgpu_dev = navi_sw.join("0000:03:00.0");
+        fs::create_dir_all(&amd_dgpu_dev).unwrap();
+        fs::write(navi_sw.join("vendor"), "0x1002\n").unwrap();
+        fs::write(navi_sw.join("class"), "0x060400\n").unwrap();
+        fs::write(amd_dgpu_dev.join("mem_info_vram_vendor"), "hynix\n").unwrap();
+        fs::write(amd_dgpu_dev.join("pcie_bw"), "0 0 512\n").unwrap();
+
+        let mk_gpu = |card: &str, dev_dir: PathBuf, bdf: &str, vid: &str, did: &str, drv: &str| {
+            GpuDeviceInfo {
+                card_name: card.into(),
+                sysfs_card_path: tmp.join(card),
+                sysfs_device_path: dev_dir,
+                render_node: None,
+                pci_bdf: bdf.into(),
+                vendor_id: vid.into(),
+                device_id: did.into(),
+                driver: drv.into(),
+                model_name: format!("{vid}:{did}"),
+                has_connected_display: card == "card0",
+            }
+        };
+
+        let intel_igpu = mk_gpu(
+            "card0",
+            tmp.join("missing/intel_igpu"),
+            "0000:00:02.0",
+            "8086",
+            "7d67",
+            "i915",
+        );
+        let intel_arc = mk_gpu(
+            "card1",
+            tmp.join("missing/intel_arc"),
+            "0000:03:00.0",
+            "8086",
+            "e20b",
+            "xe",
+        );
+        let amd_igpu = mk_gpu(
+            "card0",
+            amd_apu_dev,
+            "0000:c4:00.0",
+            "1002",
+            "15bf",
+            "amdgpu",
+        );
+        let amd_dgpu = mk_gpu(
+            "card1",
+            amd_dgpu_dev,
+            "0000:03:00.0",
+            "1002",
+            "744c",
+            "amdgpu",
+        );
+        let nvidia_prop = mk_gpu(
+            "card1",
+            tmp.join("missing/nvidia"),
+            "0000:01:00.0",
+            "10de",
+            "2786",
+            "nvidia",
+        );
+        let nvidia_nouveau = mk_gpu(
+            "card1",
+            tmp.join("missing/nouveau"),
+            "0000:01:00.0",
+            "10de",
+            "2786",
+            "nouveau",
+        );
+
+        let app_default = DesktopAppEntry {
+            desktop_id: "vkcube.desktop".into(),
+            desktop_path: PathBuf::from("/usr/share/applications/vkcube.desktop"),
+            name_en: "VkCube".into(),
+            name_zh: None,
+            generic_name: None,
+            comment_en: None,
+            comment_zh: None,
+            icon: None,
+            exec_raw: "vkcube".into(),
+            exec_argv: vec!["vkcube".into()],
+            working_dir: None,
+            terminal: false,
+            categories: vec![],
+            keywords: vec![],
+            startup_wm_class: None,
+            prefers_dgpu: false,
+        };
+        let mut app_prefers_dgpu = app_default.clone();
+        app_prefers_dgpu.prefers_dgpu = true;
+
+        // 1. Intel iGPU + Intel Arc dGPU
+        let intel_pair = vec![intel_igpu.clone(), intel_arc.clone()];
+        let spec_dgpu = build_app_launch_spec_with_gpus(
+            &app_default,
+            GpuLaunchMode::Dgpu,
+            None,
+            false,
+            &intel_pair,
+        )
+        .unwrap();
+        assert_eq!(
+            spec_dgpu.env_overrides,
+            vec![
+                ("DRI_PRIME", "pci-0000_03_00_0".to_string()),
+                ("MESA_VK_DEVICE_SELECT", "8086:e20b".to_string()),
+            ]
+        );
+        let spec_igpu = build_app_launch_spec_with_gpus(
+            &app_prefers_dgpu,
+            GpuLaunchMode::Igpu,
+            None,
+            false,
+            &intel_pair,
+        )
+        .unwrap();
+        assert_eq!(
+            spec_igpu.env_overrides,
+            vec![
+                ("DRI_PRIME", "pci-0000_00_02_0".to_string()),
+                ("MESA_VK_DEVICE_SELECT", "8086:7d67".to_string()),
+            ]
+        );
+
+        // 2. AMD Ryzen APU (4 GiB UMA on bus c4) + AMD Radeon dGPU
+        let amd_pair = vec![amd_igpu.clone(), amd_dgpu.clone()];
+        let spec_amd_dgpu = build_app_launch_spec_with_gpus(
+            &app_prefers_dgpu,
+            GpuLaunchMode::Auto,
+            None,
+            false,
+            &amd_pair,
+        )
+        .unwrap();
+        assert_eq!(
+            spec_amd_dgpu.env_overrides,
+            vec![
+                ("DRI_PRIME", "pci-0000_03_00_0".to_string()),
+                ("MESA_VK_DEVICE_SELECT", "1002:744c".to_string()),
+            ]
+        );
+        let spec_amd_igpu = build_app_launch_spec_with_gpus(
+            &app_default,
+            GpuLaunchMode::Igpu,
+            None,
+            false,
+            &amd_pair,
+        )
+        .unwrap();
+        assert_eq!(
+            spec_amd_igpu.env_overrides,
+            vec![
+                ("DRI_PRIME", "pci-0000_c4_00_0".to_string()),
+                ("MESA_VK_DEVICE_SELECT", "1002:15bf".to_string()),
+            ]
+        );
+
+        // 3. Intel iGPU + NVIDIA proprietary dGPU (and nouveau Mesa dGPU)
+        let intel_nv_pair = vec![intel_igpu.clone(), nvidia_prop.clone()];
+        let spec_intel_nv = build_app_launch_spec_with_gpus(
+            &app_default,
+            GpuLaunchMode::Dgpu,
+            None,
+            false,
+            &intel_nv_pair,
+        )
+        .unwrap();
+        assert_eq!(
+            spec_intel_nv.env_overrides,
+            vec![
+                ("__NV_PRIME_RENDER_OFFLOAD", "1".to_string()),
+                ("__GLX_VENDOR_LIBRARY_NAME", "nvidia".to_string()),
+                ("__VK_LAYER_NV_optimus", "NVIDIA_only".to_string()),
+                ("DRI_PRIME", "1".to_string()),
+            ]
+        );
+        assert_eq!(spec_intel_nv.env_removals, vec!["MESA_VK_DEVICE_SELECT"]);
+
+        let spec_intel_nv_igpu = build_app_launch_spec_with_gpus(
+            &app_default,
+            GpuLaunchMode::Igpu,
+            None,
+            false,
+            &intel_nv_pair,
+        )
+        .unwrap();
+        assert_eq!(
+            spec_intel_nv_igpu.env_overrides,
+            vec![
+                ("DRI_PRIME", "pci-0000_00_02_0".to_string()),
+                ("MESA_VK_DEVICE_SELECT", "8086:7d67".to_string()),
+            ]
+        );
+        assert_eq!(
+            spec_intel_nv_igpu.env_removals,
+            vec![
+                "__NV_PRIME_RENDER_OFFLOAD",
+                "__GLX_VENDOR_LIBRARY_NAME",
+                "__VK_LAYER_NV_optimus",
+            ]
+        );
+
+        let intel_nouveau_pair = vec![intel_igpu.clone(), nvidia_nouveau];
+        let spec_nouveau = build_app_launch_spec_with_gpus(
+            &app_default,
+            GpuLaunchMode::Dgpu,
+            None,
+            false,
+            &intel_nouveau_pair,
+        )
+        .unwrap();
+        assert_eq!(
+            spec_nouveau.env_overrides,
+            vec![
+                ("DRI_PRIME", "pci-0000_01_00_0".to_string()),
+                ("MESA_VK_DEVICE_SELECT", "10de:2786".to_string()),
+            ]
+        );
+
+        // 4. AMD Ryzen APU + NVIDIA proprietary dGPU
+        let amd_nv_pair = vec![amd_igpu.clone(), nvidia_prop.clone()];
+        let spec_amd_nv_dgpu = build_app_launch_spec_with_gpus(
+            &app_default,
+            GpuLaunchMode::Dgpu,
+            None,
+            false,
+            &amd_nv_pair,
+        )
+        .unwrap();
+        assert_eq!(
+            spec_amd_nv_dgpu.env_overrides,
+            vec![
+                ("__NV_PRIME_RENDER_OFFLOAD", "1".to_string()),
+                ("__GLX_VENDOR_LIBRARY_NAME", "nvidia".to_string()),
+                ("__VK_LAYER_NV_optimus", "NVIDIA_only".to_string()),
+                ("DRI_PRIME", "1".to_string()),
+            ]
+        );
+        let spec_amd_nv_igpu = build_app_launch_spec_with_gpus(
+            &app_default,
+            GpuLaunchMode::Igpu,
+            None,
+            false,
+            &amd_nv_pair,
+        )
+        .unwrap();
+        assert_eq!(
+            spec_amd_nv_igpu.env_overrides,
+            vec![
+                ("DRI_PRIME", "pci-0000_c4_00_0".to_string()),
+                ("MESA_VK_DEVICE_SELECT", "1002:15bf".to_string()),
+            ]
+        );
+
+        // 5. Single-GPU and zero-GPU systems must never force an invalid PCI address or `DRI_PRIME=1`
+        for single in [
+            vec![intel_igpu],
+            vec![amd_igpu],
+            vec![amd_dgpu.clone()],
+            vec![nvidia_prop],
+            Vec::new(),
+        ] {
+            for mode in [GpuLaunchMode::Auto, GpuLaunchMode::Igpu, GpuLaunchMode::Dgpu] {
+                let s = build_app_launch_spec_with_gpus(&app_prefers_dgpu, mode, None, false, &single)
+                    .unwrap();
+                assert!(
+                    s.env_overrides.is_empty(),
+                    "single/empty GPU topology must not force offload overrides: {:?} -> {:?}",
+                    single,
+                    s.env_overrides
+                );
+            }
+        }
+
+        // 6. Dual identical discrete GPUs: `DRI_PRIME=pci-...` still targets exact slot,
+        //    `MESA_VK_DEVICE_SELECT` is omitted (non-unique vendor:device), and `Igpu` degrades cleanly.
+        let mut amd_dgpu_2 = amd_dgpu.clone();
+        amd_dgpu_2.card_name = "card2".into();
+        amd_dgpu_2.pci_bdf = "0000:05:00.0".into();
+        let identical_dual = vec![amd_dgpu, amd_dgpu_2];
+        let spec_dup_dgpu = build_app_launch_spec_with_gpus(
+            &app_default,
+            GpuLaunchMode::Dgpu,
+            None,
+            false,
+            &identical_dual,
+        )
+        .unwrap();
+        assert_eq!(
+            spec_dup_dgpu.env_overrides,
+            vec![("DRI_PRIME", "pci-0000_03_00_0".to_string())]
+        );
+        let spec_no_igpu = build_app_launch_spec_with_gpus(
+            &app_default,
+            GpuLaunchMode::Igpu,
+            None,
+            false,
+            &identical_dual,
+        )
+        .unwrap();
+        assert!(spec_no_igpu.env_overrides.is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }

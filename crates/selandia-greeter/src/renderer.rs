@@ -389,7 +389,11 @@ pub fn collect_greeter_copy(
         "Selandia Nyx".to_string(),
         top_right_theme_caption(locale, theme),
         clock.date_subtitle.clone(),
-        format!("@{username}"),
+        if username.trim().is_empty() {
+            tr(locale, "输入用户名", "Enter Username").to_string()
+        } else {
+            format!("@{username}")
+        },
         session_name.to_string(),
         status_badge_label(
             locale,
@@ -2147,6 +2151,8 @@ pub fn paint_greeter_frame(
 
     let user_label = if params.focus == GreeterFocus::Username {
         params.username.to_string()
+    } else if params.username.trim().is_empty() {
+        tr(locale, "输入用户名", "Enter Username").to_string()
     } else {
         format!("@{}", params.username)
     };
@@ -2455,6 +2461,15 @@ mod tests {
                             preset.id
                         );
                     }
+                    let empty_user_strings =
+                        collect_greeter_copy(locale, &theme, &clock, "", "Niri", 0);
+                    for s in &empty_user_strings {
+                        assert_eq!(
+                            validate_single_language_copy(locale, s),
+                            Ok(()),
+                            "empty-user greeter copy {s:?} violated {locale:?} single-language rule"
+                        );
+                    }
                 }
             }
         }
@@ -2594,5 +2609,16 @@ mod tests {
         assert!(bytes.len() > 1024);
         assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
         let _ = std::fs::remove_file(&png_path);
+
+        // Prompt-only fallback (`username = ""`) renders cleanly without panics.
+        let empty_user_params = GreeterFrameParams {
+            username: "",
+            focus: GreeterFocus::Username,
+            auth_state: GreeterAuthVisualState::Idle { breath_phase: 0.0 },
+            ..params
+        };
+        let empty_hit =
+            render_greeter_into_shm_buffer(&mut shm, &backdrop, &empty_user_params).unwrap();
+        assert!(empty_hit.user_pill.w > 40.0);
     }
 }

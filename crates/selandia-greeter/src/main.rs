@@ -189,7 +189,7 @@ USAGE:
     selandia-greeter [OPTIONS]
 
 OPTIONS:
-    --user <NAME>             Pre-select login username (default: SelandiaNyx)
+    --user <NAME>             Pre-select login username (default: first regular account)
     --session <CMD>           Default session command or desktop name (default: Niri / niri-session)
     --config-dir <PATH>       Directory containing appearance.json / language.json / wallpaper.json
     --preview-png <PATH>      Render crisp offscreen 3840x2160 PNG preview without Wayland/greetd
