@@ -2,7 +2,7 @@
 //! with automatic legacy `mpvpaper` fallback), static GPU backdrop library, playlist scheduler,
 //! fullscreen/gaming/lock auto-pauser, and PipeWire smart muter facade for `selandia-sys`.
 //!
-//! Decomposed into five fault-isolated submodules under `crates/selandia-sys/src/wallpaper_engine/`:
+//! Decomposed into cohesive, fault-isolated submodules under `crates/selandia-sys/src/wallpaper_engine/`:
 //! - `state`: Lossless `~/.local/state/selandia-niri/wallpaper.json` schema, per-output connector
 //!   overrides (`outputs.<connector>`), playlist queue operations, and `WallpaperFitMode` geometry.
 //! - `scanner`: Strictly fixed `~/Pictures/Wallpapers` SHA-256 deduplicated import/scan, Steam
@@ -11,31 +11,40 @@
 //!   interactive `bool`/`slider`/`combo`/`color`/`textinput` scene controls.
 //! - `policies`: Library filtering, Niri logical occlusion detector, PipeWire stream smart-mute
 //!   decisions, and `PlaylistInterval`/`PlaylistOrder`/`PlaylistTrigger` scheduling & shuffle.
-//! - `controller`: `WallpaperBackendController` orchestrating `selandia-wallpaperd` NDJSON IPC,
-//!   `mpvpaper` JSON IPC hot-swap, `linux-wallpaperengine` launches, and dynamic DRM output lookup.
+//! - `wallpaperd_client`: Native `selandia-wallpaperd` NDJSON IPC client, auto-spawn/reap lifecycle,
+//!   background event subscription, and instantaneous `VideoEof` notification.
+//! - `external_backends`: Legacy `mpvpaper` fallback (CLI builder, lifecycle) and
+//!   `linux-wallpaperengine` Scene/Web launchers with dynamic DRM output detection.
+//! - `mpv_ipc`: `mpvpaper` JSON IPC socket wire helpers (property updates, probes, EOF check).
+//! - `controller`: Slim `WallpaperBackendController` core orchestration & per-output dispatch.
 //!
-//! This `mod.rs` owns ONLY `WallpaperError`, shared suite binary/file/atomic helpers, and full
-//! backward-compatible `pub use` re-exports so `selandia-shell`, `selandia-studio`, `selandia-ctl`,
-//! and external callers require zero import changes.
+//! This `mod.rs` owns ONLY `WallpaperError`, shared suite binary/file/runtime/atomic helpers, and
+//! full backward-compatible `pub use` re-exports so `selandia-shell`, `selandia-studio`,
+//! `selandia-ctl`, and external callers require zero import changes.
 
 pub mod controller;
+pub mod external_backends;
+pub mod mpv_ipc;
 pub mod policies;
 pub mod scanner;
 pub mod scene_props;
 pub mod state;
+pub mod wallpaperd_client;
+
+#[cfg(test)]
+mod tests;
 
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub use selandia_wallpaperd::{
-    LoadRequest as WallpaperdLoadRequest, SetFitModeRequest as WallpaperdSetFitModeRequest,
-    WallpaperEvent as WallpaperdEvent, WallpaperFitMode as WallpaperdFitMode,
-    WallpaperLayer as WallpaperdLayer, WallpaperdClient, WallpaperdSubscriber,
+pub use wallpaperd_client::{
+    WallpaperdClient, WallpaperdEvent, WallpaperdFitMode, WallpaperdLayer,
+    WallpaperdLoadRequest, WallpaperdSetFitModeRequest, WallpaperdSubscriber,
 };
 use thiserror::Error;
 
@@ -145,6 +154,101 @@ pub(crate) fn read_bounded_project_json(
     }
     let text = String::from_utf8(bytes).ok()?;
     Some((meta, text))
+}
+
+pub(crate) fn clamp_playback_speed(speed: f64) -> f64 {
+    if speed.is_finite() {
+        speed.clamp(0.25, 4.0)
+    } else {
+        1.0
+    }
+}
+
+pub(crate) fn is_process_alive(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` performs a side-effect-free existence check.
+    let rc = unsafe { libc::kill(pid as i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+pub(crate) fn remove_stale_non_symlink_socket(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.file_type().is_symlink()
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
+pub(crate) fn secure_runtime_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        return dir;
+    }
+    // SAFETY: `geteuid()` is infallible and thread-safe.
+    let euid = unsafe { libc::geteuid() };
+    let candidate = env::temp_dir().join(format!("selandia-runtime-{euid}"));
+    if let Ok(meta) = fs::symlink_metadata(&candidate) {
+        if !meta.file_type().is_symlink()
+            && meta.is_dir()
+            && meta.uid() == euid
+            && (meta.permissions().mode() & 0o077) == 0
+        {
+            return candidate;
+        }
+    } else if fs::DirBuilder::new().mode(0o700).create(&candidate).is_ok() {
+        return candidate;
+    }
+    let fallback = env::temp_dir().join(format!("selandia-runtime-{euid}-{}", std::process::id()));
+    let _ = fs::DirBuilder::new().mode(0o700).create(&fallback);
+    fallback
+}
+
+pub(crate) fn runtime_renderer_pid_path() -> PathBuf {
+    secure_runtime_dir().join("selandia-wallpaper-renderer.pid")
+}
+
+pub(crate) fn write_runtime_renderer_pid(pid: u32) {
+    if pid > 1 {
+        let _ = atomic_write_private(&runtime_renderer_pid_path(), format!("{pid}\n").as_bytes());
+    }
+}
+
+pub(crate) fn reap_stale_managed_renderer_pid() {
+    let pid_file = runtime_renderer_pid_path();
+    let Ok(raw) = fs::read_to_string(&pid_file) else {
+        return;
+    };
+    let _ = fs::remove_file(&pid_file);
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        return;
+    };
+    if pid <= 1 || pid == std::process::id() {
+        return;
+    }
+    let Ok(cmdline_bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return;
+    };
+    let cmdline = String::from_utf8_lossy(&cmdline_bytes);
+    if cmdline.contains("selandia-wallpaperd") {
+        // Never SIGSTOP `selandia-wallpaperd`; SIGTERM triggers clean Wayland/EGL teardown & socket unlink.
+        // SAFETY: Validated PID owns an orphaned managed `selandia-wallpaperd` process.
+        unsafe {
+            let _ = libc::kill(pid as i32, libc::SIGTERM);
+        }
+    } else if cmdline.contains("mpvpaper") || cmdline.contains("linux-wallpaperengine") {
+        // SAFETY: Validated PID owns an orphaned managed wallpaper renderer process.
+        unsafe {
+            let _ = libc::kill(pid as i32, libc::SIGCONT);
+            let _ = libc::kill(pid as i32, libc::SIGTERM);
+        }
+    }
 }
 
 pub use controller::{WallpaperBackendController, WallpaperPauseState, WallpaperRenderAction};
