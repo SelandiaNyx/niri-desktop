@@ -43,6 +43,451 @@ step_fail() {
     failed=1
 }
 
+# Rule 1 & Rule 3 Permanent Regression Gate:
+# Scans crates/*/src/**/*.rs to ensure zero 0-byte stub files, zero todo!()/unimplemented!()
+# macros in production code, and zero hardcoded machine/user paths (pci-0000_00_02_0 or
+# /home/SelandiaNyx) outside test modules, comments, and test fixture files.
+check_rust_production_guards() {
+    local src_dirs=()
+    local d=""
+    for d in "${root}"/crates/*/src; do
+        [[ -d "${d}" ]] && src_dirs+=("${d}")
+    done
+    if (( ${#src_dirs[@]} == 0 )); then
+        step_fail "No crates/*/src directories discovered for Rust production guards"
+        return 0
+    fi
+
+    local rs_files=()
+    local prod_rs=()
+    local empty_rs=()
+    local rs_file="" rel_rs=""
+    while IFS= read -r -d '' rs_file; do
+        rs_files+=("${rs_file}")
+        rel_rs="${rs_file#"${root}/"}"
+        if [[ ! -s "${rs_file}" ]]; then
+            empty_rs+=("${rel_rs}")
+        fi
+        # External test modules (`tests.rs`, `tests/**`, and `#[cfg(test)] mod mock_daemon`)
+        # are allowed to contain mock hardware IDs or fixture passwd lines.
+        case "${rel_rs}" in
+            */tests.rs|*/tests/*|*/mock_daemon.rs) ;;
+            *) prod_rs+=("${rs_file}") ;;
+        esac
+    done < <(find "${src_dirs[@]}" -type f -name '*.rs' -print0 | LC_ALL=C sort -z)
+
+    if (( ${#rs_files[@]} == 0 )); then
+        step_fail "Zero Rust source files discovered under crates/*/src"
+        return 0
+    fi
+
+    if (( ${#empty_rs[@]} == 0 )); then
+        step_ok "Zero empty (0-byte) Rust files under crates/*/src (${#rs_files[@]} files)"
+    else
+        step_fail "Empty (0-byte) Rust file(s) found: ${empty_rs[*]}"
+    fi
+
+    if (( ${#prod_rs[@]} == 0 )); then
+        step_fail "No non-test production Rust files discovered under crates/*/src"
+        return 0
+    fi
+
+    # Pre-filter candidate production files before running the full Rust lexical + #[cfg(test)]
+    # parser in awk so normal --config runs finish in milliseconds with zero false positives.
+    local candidate_rs=()
+    local cand_file=""
+    while IFS= read -r -d '' cand_file; do
+        [[ -n "${cand_file}" ]] && candidate_rs+=("${cand_file}")
+    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE 'todo|unimplemented|pci-0000_00_02_0|/home/SelandiaNyx' 2>/dev/null || true; })
+
+    local stub_hits=()
+    local hardcode_hits=()
+    if (( ${#candidate_rs[@]} > 0 )) && command -v awk >/dev/null 2>&1; then
+        local tag="" hit_file="" hit_line="" hit_text=""
+        while IFS=$'\t' read -r tag hit_file hit_line hit_text; do
+            [[ -n "${tag}" ]] || continue
+            local rel_hit="${hit_file#"${root}/"}"
+            case "${tag}" in
+                STUB) stub_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                HARDCODE) hardcode_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+            esac
+        done < <(LC_ALL=C awk '
+            function reset_file_state() {
+                bc_depth = 0
+                in_dq = 0
+                in_raw = 0
+                raw_hashes = 0
+                brace_depth = 0
+                in_attr = 0
+                attr_bracket_depth = 0
+                attr_buf = ""
+                cfg_test_pending = 0
+                cfg_test_body = 0
+                cfg_test_depth = 0
+            }
+            FNR == 1 {
+                reset_file_state()
+            }
+            {
+                s = $0
+                n = length(s)
+                code_no_str = ""
+                code_with_str = ""
+                i = 1
+                while (i <= n) {
+                    c = substr(s, i, 1)
+                    c2 = (i < n) ? substr(s, i, 2) : ""
+
+                    # Rust block comments nest (`/* /* */ */`) and must be tracked across lines.
+                    if (bc_depth > 0) {
+                        if (c2 == "/*") { bc_depth++; i += 2; continue }
+                        if (c2 == "*/") { bc_depth--; i += 2; continue }
+                        i++
+                        continue
+                    }
+
+                    # Raw strings (`r#"..."#`, `br#"..."#`, `cr#"..."#`) do not process backslash escapes.
+                    if (in_raw) {
+                        if (!(cfg_test_pending || cfg_test_body)) code_with_str = code_with_str c
+                        if (c == "\"") {
+                            ok_end = 1
+                            if (i + raw_hashes <= n) {
+                                for (h = 1; h <= raw_hashes; h++) {
+                                    if (substr(s, i + h, 1) != "#") { ok_end = 0; break }
+                                }
+                            } else {
+                                ok_end = 0
+                            }
+                            if (ok_end) {
+                                if (!(cfg_test_pending || cfg_test_body) && raw_hashes > 0) {
+                                    code_with_str = code_with_str substr(s, i + 1, raw_hashes)
+                                }
+                                in_raw = 0
+                                i += 1 + raw_hashes
+                                continue
+                            }
+                        }
+                        i++
+                        continue
+                    }
+
+                    if (in_dq) {
+                        if (!(cfg_test_pending || cfg_test_body)) code_with_str = code_with_str c
+                        if (c == "\\" && i < n) {
+                            if (!(cfg_test_pending || cfg_test_body)) code_with_str = code_with_str substr(s, i + 1, 1)
+                            i += 2
+                            continue
+                        }
+                        if (c == "\"") {
+                            in_dq = 0
+                        }
+                        i++
+                        continue
+                    }
+
+                    if (c2 == "//") {
+                        break
+                    }
+                    if (c2 == "/*") {
+                        bc_depth = 1
+                        i += 2
+                        continue
+                    }
+
+                    # Detect raw string literals without misclassifying raw identifiers like `r#type`.
+                    prev_c = (i > 1) ? substr(s, i - 1, 1) : ""
+                    raw_pfx = 0
+                    if (prev_c !~ /[A-Za-z0-9_]/) {
+                        if (c == "r") raw_pfx = 1
+                        else if (c2 == "br" || c2 == "cr") raw_pfx = 2
+                    }
+                    if (raw_pfx > 0) {
+                        k = i + raw_pfx
+                        h = 0
+                        while (k + h <= n && substr(s, k + h, 1) == "#") h++
+                        if (k + h <= n && substr(s, k + h, 1) == "\"") {
+                            if (!(cfg_test_pending || cfg_test_body)) {
+                                code_no_str = code_no_str " "
+                                code_with_str = code_with_str substr(s, i, raw_pfx + h + 1)
+                            }
+                            in_raw = 1
+                            raw_hashes = h
+                            i = k + h + 1
+                            continue
+                        }
+                    }
+
+                    if (c == "\"") {
+                        if (!(cfg_test_pending || cfg_test_body)) {
+                            code_no_str = code_no_str " "
+                            code_with_str = code_with_str "\""
+                        }
+                        in_dq = 1
+                        i++
+                        continue
+                    }
+
+                    # Skip character literals while leaving Rust lifetimes intact.
+                    if (c == "\047") {
+                        if (i + 1 <= n && substr(s, i + 1, 1) == "\\") {
+                            close_pos = 0
+                            limit = (i + 14 <= n) ? i + 14 : n
+                            for (j = i + 3; j <= limit; j++) {
+                                if (substr(s, j, 1) == "\047") { close_pos = j; break }
+                            }
+                            if (close_pos > 0) {
+                                if (!(cfg_test_pending || cfg_test_body)) {
+                                    code_no_str = code_no_str " "
+                                    code_with_str = code_with_str substr(s, i, close_pos - i + 1)
+                                }
+                                i = close_pos + 1
+                                continue
+                            }
+                        } else if (i + 2 <= n && substr(s, i + 2, 1) == "\047" && substr(s, i + 1, 1) != "\047") {
+                            if (!(cfg_test_pending || cfg_test_body)) {
+                                code_no_str = code_no_str " "
+                                code_with_str = code_with_str substr(s, i, 3)
+                            }
+                            i += 3
+                            continue
+                        }
+                    }
+
+                    if (!in_attr && c2 == "#[") {
+                        in_attr = 1
+                        attr_bracket_depth = 1
+                        attr_buf = ""
+                        if (!(cfg_test_pending || cfg_test_body)) {
+                            code_no_str = code_no_str "#["
+                            code_with_str = code_with_str "#["
+                        }
+                        i += 2
+                        continue
+                    }
+
+                    if (in_attr) {
+                        if (!(cfg_test_pending || cfg_test_body)) {
+                            code_no_str = code_no_str c
+                            code_with_str = code_with_str c
+                        }
+                        if (c == "[") {
+                            attr_bracket_depth++
+                            attr_buf = attr_buf c
+                        } else if (c == "]") {
+                            attr_bracket_depth--
+                            if (attr_bracket_depth == 0) {
+                                in_attr = 0
+                                norm_attr = attr_buf
+                                gsub(/[[:space:]]+/, "", norm_attr)
+                                if (!cfg_test_pending && !cfg_test_body) {
+                                    if (norm_attr == "cfg(test)" || norm_attr ~ /^cfg\(all\(test[,)]/) {
+                                        cfg_test_pending = 1
+                                        cfg_test_depth = brace_depth
+                                    }
+                                }
+                            } else {
+                                attr_buf = attr_buf c
+                            }
+                        } else {
+                            attr_buf = attr_buf c
+                        }
+                        i++
+                        continue
+                    }
+
+                    if (!(cfg_test_pending || cfg_test_body)) {
+                        code_no_str = code_no_str c
+                        code_with_str = code_with_str c
+                    }
+
+                    if (c == "{") {
+                        brace_depth++
+                        if (cfg_test_pending && brace_depth == cfg_test_depth + 1) {
+                            cfg_test_body = 1
+                            cfg_test_pending = 0
+                        }
+                    } else if (c == "}") {
+                        if (brace_depth > 0) brace_depth--
+                        if (cfg_test_body && brace_depth <= cfg_test_depth) {
+                            cfg_test_body = 0
+                        }
+                        if (cfg_test_pending && brace_depth < cfg_test_depth) {
+                            cfg_test_pending = 0
+                        }
+                    } else if (c == ";") {
+                        # Handles #[cfg(test)] mod tests; / use ...; without skipping later prod code.
+                        if (cfg_test_pending && brace_depth == cfg_test_depth) {
+                            cfg_test_pending = 0
+                        }
+                    }
+                    i++
+                }
+
+                if (code_no_str ~ /(^|[^A-Za-z0-9_])(todo|unimplemented)[[:space:]]*![[:space:]]*([(\[{]|$)/) {
+                    printf "STUB\t%s\t%d\t%s\n", FILENAME, FNR, $0
+                }
+                if (code_with_str ~ /pci-0000_00_02_0|\/home\/SelandiaNyx/) {
+                    printf "HARDCODE\t%s\t%d\t%s\n", FILENAME, FNR, $0
+                }
+            }
+        ' "${candidate_rs[@]}")
+    fi
+
+    if (( ${#stub_hits[@]} == 0 )); then
+        step_ok "Zero todo!()/unimplemented!() stubs in production Rust code (${#prod_rs[@]} files)"
+    else
+        local sh
+        for sh in "${stub_hits[@]}"; do
+            step_fail "Stub macro in production Rust code: ${sh}"
+        done
+    fi
+
+    if (( ${#hardcode_hits[@]} == 0 )); then
+        step_ok "Zero Rule 1 hardcoding (pci-0000_00_02_0 or /home/SelandiaNyx) in production Rust code (${#prod_rs[@]} files)"
+    else
+        local hh
+        for hh in "${hardcode_hits[@]}"; do
+            step_fail "Rule 1 hardcoding in production Rust code: ${hh}"
+        done
+    fi
+}
+
+# Shared comment-stripping KDL directive extractor for edge-isolation checks.
+# Emits `INC<TAB><opt:0|1><TAB><path>` and `SPAWN<TAB><directive>` ignoring comments/strings.
+extract_kdl_directives() {
+    local kdl_path="$1"
+    LC_ALL=C awk '
+        BEGIN { bc = 0 }
+        {
+            s = $0; n = length(s); clean = ""; in_dq = 0; i = 1
+            while (i <= n) {
+                c = substr(s, i, 1)
+                c2 = (i < n) ? substr(s, i, 2) : ""
+                if (bc > 0) {
+                    if (c2 == "/*") { bc++; i += 2; continue }
+                    if (c2 == "*/") { bc--; i += 2; continue }
+                    i++; continue
+                }
+                if (in_dq) {
+                    clean = clean c
+                    if (c == "\\" && i < n) { clean = clean substr(s, i + 1, 1); i += 2; continue }
+                    if (c == "\"") in_dq = 0
+                    i++; continue
+                }
+                if (c2 == "//") break
+                if (c2 == "/*") { bc = 1; i += 2; continue }
+                if (c == "\"") in_dq = 1
+                clean = clean c
+                i++
+            }
+            if (clean ~ /^[[:space:]]*spawn(-sh)?-at-startup([[:space:]]|$)/) {
+                print "SPAWN\t0\tspawn-at-startup"
+            }
+            if (match(clean, /^[[:space:]]*include[[:space:]]+/)) {
+                rest = substr(clean, RLENGTH + 1)
+                opt = (rest ~ /(^|[[:space:]])optional=true([[:space:]]|$)/) ? "1" : "0"
+                if (match(rest, /"[^"]+"/)) {
+                    p = substr(rest, RSTART + 1, RLENGTH - 2)
+                    printf "INC\t%s\t%s\n", opt, p
+                }
+            }
+        }
+    ' "${kdl_path}"
+}
+
+# Rule 3 Edge Isolation Guard:
+# Ensures niri/conf/custom-window-rules.kdl exists, validates independently, is included in
+# niri/config.kdl with optional=true, and is never pulled into isolated niri/preview.kdl.
+check_niri_edge_isolation() {
+    local niri_bin="$1"
+    local edge_rules="${root}/niri/conf/custom-window-rules.kdl"
+    if [[ -f "${edge_rules}" ]]; then
+        step_ok "Present: niri/conf/custom-window-rules.kdl"
+        if command -v "${niri_bin}" >/dev/null 2>&1; then
+            if timeout --kill-after=2s 10s "${niri_bin}" validate -c "${edge_rules}"; then
+                step_ok "niri validate -c niri/conf/custom-window-rules.kdl"
+            else
+                step_fail "niri validate -c niri/conf/custom-window-rules.kdl"
+            fi
+        fi
+    else
+        step_fail "Missing isolated Niri edge config: niri/conf/custom-window-rules.kdl"
+    fi
+
+    if ! command -v awk >/dev/null 2>&1; then
+        return 0
+    fi
+
+    local inc_total=0 inc_opt=0 inc_non_opt=0
+    local d_kind="" d_opt="" d_val=""
+    while IFS=$'\t' read -r d_kind d_opt d_val; do
+        [[ "${d_kind}" == "INC" && "${d_val}" == "conf/custom-window-rules.kdl" ]] || continue
+        inc_total=$((inc_total + 1))
+        if [[ "${d_opt}" == "1" ]]; then
+            inc_opt=$((inc_opt + 1))
+        else
+            inc_non_opt=$((inc_non_opt + 1))
+        fi
+    done < <(extract_kdl_directives "${root}/niri/config.kdl")
+
+    if (( inc_total > 0 && inc_opt > 0 && inc_non_opt == 0 )); then
+        step_ok "niri/config.kdl includes conf/custom-window-rules.kdl with optional=true"
+    elif (( inc_non_opt > 0 )); then
+        step_fail "niri/config.kdl includes conf/custom-window-rules.kdl without optional=true"
+    else
+        step_fail "niri/config.kdl is missing include optional=true \"conf/custom-window-rules.kdl\""
+    fi
+
+    # Walk niri/preview.kdl and all files it includes to guarantee zero startup/edge bleed.
+    local preview_visited="|"
+    local preview_stack=("${root}/niri/preview.kdl")
+    local preview_breaches=()
+    local p_cur="" p_dir="" p_line="" p_rel="" p_cand="" p_res=""
+    while (( ${#preview_stack[@]} > 0 )); do
+        p_cur="${preview_stack[0]}"
+        preview_stack=("${preview_stack[@]:1}")
+        [[ "${preview_visited}" == *"|${p_cur}|"* ]] && continue
+        preview_visited+="${p_cur}|"
+        [[ -f "${p_cur}" ]] || continue
+        p_dir="$(dirname -- "${p_cur}")"
+
+        while IFS=$'\t' read -r d_kind d_opt d_val; do
+            [[ -n "${d_kind}" ]] || continue
+            if [[ "${d_kind}" == "SPAWN" ]]; then
+                preview_breaches+=("${p_cur#"${root}/"} contains ${d_val}")
+                continue
+            fi
+            p_rel="${d_val}"
+            if [[ "${p_rel}" == /* ]]; then
+                p_res="${p_rel}"
+            else
+                p_cand="${p_dir}/${p_rel}"
+                if [[ -e "${p_cand}" ]]; then
+                    p_res="${p_cand}"
+                else
+                    p_res="${root}/niri/${p_rel}"
+                fi
+            fi
+            case "${p_rel}" in
+                *00-environment.kdl|*01-startup.kdl|*display-settings.kdl|*monitor.kdl|*render-guard.kdl|*custom-binds.kdl|*custom-window-rules.kdl|*local.kdl)
+                    preview_breaches+=("${p_cur#"${root}/"} includes forbidden isolated/session config '${p_rel}'")
+                    ;;
+            esac
+            if [[ -f "${p_res}" ]]; then
+                preview_stack+=("${p_res}")
+            fi
+        done < <(extract_kdl_directives "${p_cur}")
+    done
+
+    if (( ${#preview_breaches[@]} == 0 )); then
+        step_ok "niri/preview.kdl remains cleanly isolated (no session startup or edge overrides)"
+    else
+        for p_line in "${preview_breaches[@]}"; do
+            step_fail "Niri preview isolation breach: ${p_line}"
+        done
+    fi
+}
+
 run_config_checks() {
     printf '\n==> 1. Niri KDL & Zero-Python Configuration Validation\n'
     local niri_bin="${NIRI_BIN:-niri}"
@@ -285,6 +730,9 @@ run_config_checks() {
             fi
         fi
     fi
+
+    check_niri_edge_isolation "${niri_bin}"
+    check_rust_production_guards
 
     # Non-destructive script self-test matrix (dry-run & hardware selector probes)
     if timeout --kill-after=2s 5s "${root}/tools/niri-render-guard.sh" --dry-run --config "${root}/niri/conf/render-guard.kdl" >/dev/null; then

@@ -618,6 +618,48 @@ check_rendered_unit_status() {
     fi
 }
 
+# Read-only bounded /etc scan (max depth 4, zero sudo) matching Studio Home & Domain 10.
+# `|| true` guards set -euo pipefail because unreadable root-only subdirs make `find` exit 1.
+print_pac_residuals_status() {
+    local pac_files=()
+    local pac_entry=""
+    if [[ -d /etc ]] && command -v find >/dev/null 2>&1; then
+        while IFS= read -r -d '' pac_entry; do
+            [[ -n "${pac_entry}" ]] && pac_files+=("${pac_entry}")
+        done < <({ run_with_timeout 5 find /etc -maxdepth 4 \( -name '*.pacnew' -o -name '*.pacsave' \) -print0 2>/dev/null || true; } | LC_ALL=C sort -z)
+    fi
+
+    local pac_count="${#pac_files[@]}"
+    if (( pac_count == 0 )); then
+        printf '  [info] %s\n' "$(msg_tr \
+            '/etc .pacnew/.pacsave audit: 0 pending residual files (max depth 4, read-only)' \
+            '/etc .pacnew/.pacsave 巡检: 0 个待处理更新残留文件（深度上限 4 层，只读）')"
+        return 0
+    fi
+
+    local preview=""
+    local max_preview=3
+    local idx
+    for (( idx = 0; idx < pac_count && idx < max_preview; idx++ )); do
+        if [[ -n "${preview}" ]]; then
+            preview+=", "
+        fi
+        preview+="${pac_files[$idx]}"
+    done
+    if (( pac_count > max_preview )); then
+        preview+=" ($(msg_tr "+$(( pac_count - max_preview )) more" "另有 $(( pac_count - max_preview )) 项"))"
+    fi
+
+    printf '  [info] %s %d %s (%s) — %s\n' \
+        "$(msg_tr '/etc .pacnew/.pacsave audit:' '/etc .pacnew/.pacsave 巡检:')" \
+        "${pac_count}" \
+        "$(msg_tr 'pending residual(s)' '个待处理残留')" \
+        "${preview}" \
+        "$(msg_tr \
+            'inspect/merge in Selandia Studio -> Configs & Audit (pacnew-resolver)' \
+            '可在 Selandia Studio -> 配置管理与体检 (pacnew-resolver) 中对比处理')"
+}
+
 run_status() {
     local healthy=0
     printf '%s\n' "$(msg_tr '==> 1. Required Official Arch Packages' '==> 1. 必需 Arch 官方仓库依赖')"
@@ -768,6 +810,8 @@ run_status() {
             "$(msg_tr 'Optional tools not installed' '未安装可选工具')" \
             "${opt_missing[*]}"
     fi
+
+    print_pac_residuals_status
 
     printf '\n'
     print_system_cutover
