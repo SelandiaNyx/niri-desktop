@@ -1,5 +1,6 @@
 //! Sub-tab 2 (`"repo"`) — One-Click Safe System Upgrade, Live Arch Repo & AUR Package Search
-//! (`"pkg-repo-search"`), and Arch Package Inventory & Safe Maintenance (`"pkg-inventory"`).
+//! (`"pkg-repo-search"`), Arch Package Inventory & Safe Maintenance (`"pkg-inventory"`), and
+//! Arch Mirrorlist Speed Benchmarker & Reorder Card (`"pkg-mirrorlist"`).
 //!
 //! - **Owns**:
 //!   - `"pkg-repo-search"`: Pre-upgrade Snapper `root` snapshot switch + `Safe System Upgrade`
@@ -8,22 +9,27 @@
 //!     terminal helper launch (`build_terminal_install_command`).
 //!   - `"pkg-inventory"`: Installed package stats grid, `checkupdates` probe, orphan/cache cleanup,
 //!     and optional tools checklist.
+//!   - `"pkg-mirrorlist"`: `/etc/pacman.d/mirrorlist` inspector, bounded `curl` RTT benchmarker,
+//!     fastest-first sorting, mirror toggling/reordering, backup, and Polkit save.
 //! - **Does NOT own**: Curated App Store (`app_store.rs`), Installed/Autostart browser
 //!   (`installed_autostart.rs`), or host firewall/ports (`firewall_ports.rs`).
 //! - **Safety & degradation**: Never runs partial upgrades (`pacman -Sy <pkg>`) or blind `-Rns`
-//!   cascades; degrades gracefully when `paru`/`yay` or `snapper` are absent on any Arch machine.
+//!   cascades; refuses saving a mirrorlist with zero enabled mirrors; degrades gracefully when
+//!   `paru`/`yay`, `snapper`, or network access are absent on any Arch machine.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use selandia_design::tr;
 use selandia_ipc::UiLocale;
 use selandia_sys::{
-    ArchPackageReport, PackageOpOutcome, RepoSearchResult, build_terminal_cache_clean_command,
+    ArchMirrorEntry, ArchMirrorlistDocument, ArchPackageReport, MirrorProbeStatus, PackageOpOutcome,
+    RepoSearchResult, SystemOpsError, benchmark_mirrors, build_terminal_cache_clean_command,
     build_terminal_install_command, build_terminal_orphan_cleanup_command,
     install_official_packages_via_polkit, is_protected_core_package, probe_arch_packages,
-    run_safe_system_upgrade_via_polkit, search_arch_packages, uninstall_packages_via_polkit,
+    probe_pacman_mirrorlist, run_safe_system_upgrade_via_polkit, save_mirrorlist_via_polkit,
+    search_arch_packages, sort_mirrors_fastest_first, uninstall_packages_via_polkit,
 };
 
 use super::shared::{
@@ -31,8 +37,9 @@ use super::shared::{
     spawn_terminal_command, sync_after_package_mutation, toast_polkit_package_error,
 };
 use crate::domains::{
-    DesktopAppIndex, DomainCoordinator, app_icon_widget, build_section_card, clear_box_children,
-    confirm_destructive, configure_ellipsize, make_pill_button, safe_icon, set_pointer,
+    BadgeKind, DesktopAppIndex, DomainCoordinator, app_icon_widget, build_section_card,
+    clear_box_children, confirm_destructive, configure_ellipsize, make_pill_button, safe_icon,
+    set_badge_state, set_pointer,
 };
 use crate::i18n_helpers::format_bytes_compact;
 use crate::runtime::{StudioInitialData, StudioRuntime};
@@ -1190,7 +1197,627 @@ pub(super) fn build_inventory_card(
         });
     }
 
-    pkg_card
+    let mirrorlist_card = build_mirrorlist_card(runtime, coord, loc);
+    coord.register_card_alongside("pkg-mirrorlist", "pkg-repo-search", &mirrorlist_card);
+
+    let wrapper = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+    wrapper.set_hexpand(true);
+    wrapper.append(&pkg_card);
+    wrapper.append(&mirrorlist_card);
+    wrapper
+}
+
+pub(super) fn format_mirror_enabled_badge(
+    enabled: usize,
+    total: usize,
+    loc: UiLocale,
+) -> (String, BadgeKind) {
+    let txt = if loc.is_zh() {
+        format!("{enabled}/{total} 已启用")
+    } else {
+        format!("{enabled}/{total} Enabled")
+    };
+    let kind = if total == 0 {
+        BadgeKind::Neutral
+    } else if enabled == 0 {
+        BadgeKind::Err
+    } else {
+        BadgeKind::Ok
+    };
+    (txt, kind)
+}
+
+pub(super) fn format_mirror_rtt_badge(
+    entry: &ArchMirrorEntry,
+    loc: UiLocale,
+) -> (String, BadgeKind) {
+    match (entry.probe_status, entry.rtt_ms) {
+        (MirrorProbeStatus::Reachable, Some(ms)) => {
+            let kind = if ms < 250 {
+                BadgeKind::Ok
+            } else {
+                BadgeKind::Warn
+            };
+            (format!("{ms}ms"), kind)
+        }
+        (MirrorProbeStatus::Timeout, _) => (
+            tr(loc, "超时", "Timeout").to_string(),
+            BadgeKind::Warn,
+        ),
+        (MirrorProbeStatus::Unreachable, _) => (
+            tr(loc, "不可达", "Unreachable").to_string(),
+            BadgeKind::Err,
+        ),
+        _ => (
+            tr(loc, "未测速", "Untested").to_string(),
+            BadgeKind::Neutral,
+        ),
+    }
+}
+
+pub(super) fn format_mirror_benchmark_summary(
+    reachable: usize,
+    total: usize,
+    fastest_ms: Option<u64>,
+    loc: UiLocale,
+) -> String {
+    match (loc, fastest_ms) {
+        (UiLocale::ZhCn, Some(ms)) => {
+            format!("测速完成：{reachable}/{total} 个镜像可达，最快 RTT {ms}ms。")
+        }
+        (UiLocale::ZhCn, None) => {
+            format!("测速完成：{total} 个镜像当前均不可达或超时（离线环境不影响现有配置）。")
+        }
+        (UiLocale::EnUs, Some(ms)) => {
+            format!("Benchmark finished: {reachable}/{total} mirrors reachable (fastest RTT {ms}ms).")
+        }
+        (UiLocale::EnUs, None) => {
+            format!("Benchmark finished: 0/{total} mirrors reachable (offline or timed out).")
+        }
+    }
+}
+
+/// Build Card `"pkg-mirrorlist"` (Arch Mirrorlist Speed Benchmarker & Reorder Card).
+fn build_mirrorlist_card(
+    runtime: &StudioRuntime,
+    coord: &DomainCoordinator,
+    loc: UiLocale,
+) -> gtk4::Box {
+    let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
+    let (card, actions, body) = build_section_card(
+        tr(
+            loc,
+            "Arch 软件源 Mirrorlist 测速与排序",
+            "Arch Mirrorlist Speed Benchmarker",
+        ),
+        Some(tr(
+            loc,
+            "异步检测 /etc/pacman.d/mirrorlist 镜像站 RTT 延迟，按最快优先排序并切换启停，保存前自动留存备份。",
+            "Probe live RTT latency across /etc/pacman.d/mirrorlist servers, sort fastest-first, toggle mirrors, and save via Polkit with backup.",
+        )),
+    );
+
+    let enabled_badge = gtk4::Label::new(Some(tr(loc, "读取中…", "Loading...")));
+    enabled_badge.add_css_class("nyx-badge");
+    enabled_badge.add_css_class("nyx-tabular");
+    let reload_btn = make_pill_button(tr(loc, "重新读取", "Reload"), false);
+    let bench_btn = make_pill_button(tr(loc, "测速全部镜像", "Benchmark RTT"), false);
+    let sort_btn = make_pill_button(tr(loc, "按最快排序", "Sort Fastest"), false);
+    let save_btn = make_pill_button(tr(loc, "保存 Mirrorlist", "Save Mirrorlist"), true);
+
+    if runtime.read_only_mode {
+        sort_btn.set_sensitive(false);
+        save_btn.set_sensitive(false);
+        sort_btn.set_tooltip_text(Some(ro_tip));
+        save_btn.set_tooltip_text(Some(ro_tip));
+    }
+
+    actions.append(&enabled_badge);
+    actions.append(&reload_btn);
+    actions.append(&bench_btn);
+    actions.append(&sort_btn);
+    actions.append(&save_btn);
+
+    let status_lbl = gtk4::Label::new(Some(tr(
+        loc,
+        "正在后台解析 /etc/pacman.d/mirrorlist…",
+        "Reading /etc/pacman.d/mirrorlist in the background...",
+    )));
+    status_lbl.add_css_class("nyx-caption");
+    status_lbl.set_halign(gtk4::Align::Start);
+    status_lbl.set_wrap(true);
+    status_lbl.set_xalign(0.0);
+    body.append(&status_lbl);
+
+    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .min_content_height(170)
+        .max_content_height(360)
+        .propagate_natural_height(true)
+        .hexpand(true)
+        .child(&list_box)
+        .build();
+    body.append(&scroller);
+
+    let doc_state: Rc<RefCell<ArchMirrorlistDocument>> =
+        Rc::new(RefCell::new(ArchMirrorlistDocument::default()));
+    let entries_state: Rc<RefCell<Vec<ArchMirrorEntry>>> = Rc::new(RefCell::new(Vec::new()));
+    let probed_once = Rc::new(Cell::new(false));
+    let busy_flag = Rc::new(Cell::new(false));
+    type RenderMirrorsSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+    let render_slot: RenderMirrorsSlot = Rc::new(RefCell::new(None));
+
+    let render_fn: Rc<dyn Fn()> = {
+        let lb = list_box;
+        let doc_r = Rc::clone(&doc_state);
+        let ent_r = Rc::clone(&entries_state);
+        let probed_r = Rc::clone(&probed_once);
+        let badge_w = enabled_badge;
+        let r_slot = Rc::clone(&render_slot);
+        let ro = runtime.read_only_mode;
+
+        Rc::new(move || {
+            clear_box_children(&lb);
+            if !probed_r.get() {
+                return;
+            }
+            let entries = ent_r.borrow().clone();
+            let enabled_cnt = entries.iter().filter(|e| e.enabled).count();
+            let (b_txt, b_kind) = format_mirror_enabled_badge(enabled_cnt, entries.len(), loc);
+            set_badge_state(&badge_w, b_kind, &b_txt);
+
+            if !doc_r.borrow().source_exists || entries.is_empty() {
+                let empty = gtk4::Label::new(Some(tr(
+                    loc,
+                    "未读取到 /etc/pacman.d/mirrorlist 中的有效镜像条目。",
+                    "No mirror entries found in /etc/pacman.d/mirrorlist.",
+                )));
+                empty.add_css_class("nyx-caption");
+                empty.set_halign(gtk4::Align::Start);
+                lb.append(&empty);
+                return;
+            }
+
+            let total_rows = entries.len();
+            for (idx, entry) in entries.iter().enumerate() {
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                row.add_css_class("nyx-subcard");
+                row.set_hexpand(true);
+
+                let toggle = gtk4::Switch::builder()
+                    .active(entry.enabled)
+                    .valign(gtk4::Align::Center)
+                    .build();
+                toggle.update_property(&[gtk4::accessible::Property::Label(tr(
+                    loc,
+                    "启用或停用此软件源镜像",
+                    "Toggle mirror entry",
+                ))]);
+                set_pointer(&toggle);
+                if ro {
+                    toggle.set_sensitive(false);
+                    toggle.set_tooltip_text(Some(ro_tip));
+                } else {
+                    let ent_t = Rc::clone(&ent_r);
+                    let slot_t = Rc::clone(&r_slot);
+                    toggle.connect_state_set(move |_, active| {
+                        if let Some(item) = ent_t.borrow_mut().get_mut(idx) {
+                            item.enabled = active;
+                        }
+                        if let Some(ref f) = *slot_t.borrow() {
+                            f();
+                        }
+                        glib::Propagation::Proceed
+                    });
+                }
+                row.append(&toggle);
+
+                let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                col.set_hexpand(true);
+
+                let url_lbl = gtk4::Label::new(Some(&entry.url));
+                url_lbl.add_css_class("nyx-nav-title");
+                url_lbl.add_css_class("nyx-user-content");
+                url_lbl.set_halign(gtk4::Align::Start);
+                url_lbl.set_tooltip_text(Some(&entry.url));
+                configure_ellipsize(&url_lbl, 52);
+                col.append(&url_lbl);
+
+                if entry.region_header.is_some() || entry.comment_header.is_some() {
+                    let meta_parts: Vec<&str> = [
+                        entry.region_header.as_deref(),
+                        entry.comment_header.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    let meta_lbl = gtk4::Label::new(Some(&meta_parts.join(" · ")));
+                    meta_lbl.add_css_class("nyx-caption");
+                    meta_lbl.add_css_class("nyx-user-content");
+                    meta_lbl.set_halign(gtk4::Align::Start);
+                    configure_ellipsize(&meta_lbl, 56);
+                    col.append(&meta_lbl);
+                }
+                row.append(&col);
+
+                let (rtt_txt, rtt_kind) = format_mirror_rtt_badge(entry, loc);
+                let rtt_badge = gtk4::Label::new(Some(&rtt_txt));
+                rtt_badge.add_css_class("nyx-badge");
+                rtt_badge.add_css_class("nyx-tabular");
+                set_badge_state(&rtt_badge, rtt_kind, &rtt_txt);
+                row.append(&rtt_badge);
+
+                let up_btn = make_pill_button("↑", false);
+                up_btn.set_tooltip_text(Some(tr(loc, "上移优先度", "Move up")));
+                up_btn.set_sensitive(!ro && idx > 0);
+                if !ro && idx > 0 {
+                    let ent_u = Rc::clone(&ent_r);
+                    let slot_u = Rc::clone(&r_slot);
+                    up_btn.connect_clicked(move |_| {
+                        ent_u.borrow_mut().swap(idx, idx - 1);
+                        if let Some(ref f) = *slot_u.borrow() {
+                            f();
+                        }
+                    });
+                }
+
+                let dn_btn = make_pill_button("↓", false);
+                dn_btn.set_tooltip_text(Some(tr(loc, "下移优先度", "Move down")));
+                dn_btn.set_sensitive(!ro && idx + 1 < total_rows);
+                if !ro && idx + 1 < total_rows {
+                    let ent_d = Rc::clone(&ent_r);
+                    let slot_d = Rc::clone(&r_slot);
+                    dn_btn.connect_clicked(move |_| {
+                        ent_d.borrow_mut().swap(idx, idx + 1);
+                        if let Some(ref f) = *slot_d.borrow() {
+                            f();
+                        }
+                    });
+                }
+
+                row.append(&up_btn);
+                row.append(&dn_btn);
+                lb.append(&row);
+            }
+        })
+    };
+
+    *render_slot.borrow_mut() = Some(Rc::clone(&render_fn));
+
+    let trigger_load: Rc<dyn Fn(bool)> = {
+        let rt = runtime.clone();
+        let coord_l = coord.clone();
+        let doc_r = Rc::clone(&doc_state);
+        let ent_r = Rc::clone(&entries_state);
+        let probed_r = Rc::clone(&probed_once);
+        let r_fn = Rc::clone(&render_fn);
+        let st_lbl = status_lbl.clone();
+        let rel_w = reload_btn.clone();
+
+        Rc::new(move |notify_toast: bool| {
+            rel_w.set_sensitive(false);
+            let doc_done = Rc::clone(&doc_r);
+            let ent_done = Rc::clone(&ent_r);
+            let probed_done = Rc::clone(&probed_r);
+            let r_done = Rc::clone(&r_fn);
+            let st_done = st_lbl.clone();
+            let rel_done = rel_w.clone();
+            let coord_done = coord_l.clone();
+            coord_l.spawn_scoped(
+                &rt,
+                async move {
+                    tokio::task::spawn_blocking(probe_pacman_mirrorlist)
+                        .await
+                        .unwrap_or_default()
+                },
+                move |doc| {
+                    rel_done.set_sensitive(true);
+                    probed_done.set(true);
+                    let count = doc.entries.len();
+                    let enabled = doc.entries.iter().filter(|e| e.enabled).count();
+                    *ent_done.borrow_mut() = doc.entries.clone();
+                    *doc_done.borrow_mut() = doc;
+                    r_done();
+                    st_done.remove_css_class("error");
+                    let msg = if count == 0 {
+                        tr(
+                            loc,
+                            "未检测到 /etc/pacman.d/mirrorlist 中的镜像配置。",
+                            "No mirrors found in /etc/pacman.d/mirrorlist.",
+                        )
+                        .to_string()
+                    } else if loc.is_zh() {
+                        format!("已读取 /etc/pacman.d/mirrorlist（共 {count} 条镜像，已启用 {enabled} 条）。")
+                    } else {
+                        format!("Loaded {count} mirrors from /etc/pacman.d/mirrorlist ({enabled} enabled).")
+                    };
+                    st_done.set_text(&msg);
+                    if notify_toast {
+                        coord_done.toast(&msg);
+                    }
+                },
+            );
+        })
+    };
+
+    {
+        let tl = Rc::clone(&trigger_load);
+        reload_btn.connect_clicked(move |_| tl(true));
+    }
+
+    // Benchmark all mirrors asynchronously with bounded concurrency
+    {
+        let rt = runtime.clone();
+        let coord_b = coord.clone();
+        let ent_r = Rc::clone(&entries_state);
+        let busy_r = Rc::clone(&busy_flag);
+        let r_fn = Rc::clone(&render_fn);
+        let st_lbl = status_lbl.clone();
+        let ben_w = bench_btn.clone();
+        let srt_w = sort_btn.clone();
+        let sav_w = save_btn.clone();
+        let rel_w = reload_btn;
+
+        ben_w.connect_clicked(move |btn| {
+            if busy_r.get() {
+                return;
+            }
+            let snapshot = ent_r.borrow().clone();
+            if snapshot.is_empty() {
+                coord_b.toast(tr(
+                    loc,
+                    "当前暂无可供测速的镜像条目。",
+                    "No mirrors available to benchmark.",
+                ));
+                return;
+            }
+            busy_r.set(true);
+            btn.set_sensitive(false);
+            srt_w.set_sensitive(false);
+            sav_w.set_sensitive(false);
+            rel_w.set_sensitive(false);
+            st_lbl.remove_css_class("error");
+            st_lbl.set_text(tr(
+                loc,
+                "正在并发测速所有镜像站 RTT 延迟（每站上限 3s）…",
+                "Benchmarking live mirror RTT latencies (3s max per mirror)...",
+            ));
+
+            let ent_done = Rc::clone(&ent_r);
+            let busy_done = Rc::clone(&busy_r);
+            let r_done = Rc::clone(&r_fn);
+            let st_done = st_lbl.clone();
+            let ben_done = btn.clone();
+            let srt_done = srt_w.clone();
+            let sav_done = sav_w.clone();
+            let rel_done = rel_w.clone();
+            let coord_done = coord_b.clone();
+            let ro = rt.read_only_mode;
+
+            coord_b.spawn_scoped(
+                &rt,
+                async move { benchmark_mirrors(&snapshot).await },
+                move |benchmarked| {
+                    busy_done.set(false);
+                    ben_done.set_sensitive(true);
+                    rel_done.set_sensitive(true);
+                    srt_done.set_sensitive(!ro);
+                    sav_done.set_sensitive(!ro);
+
+                    // Preserve any user enable/disable toggles made while benchmark ran
+                    let current_enabled: std::collections::HashMap<usize, bool> = ent_done
+                        .borrow()
+                        .iter()
+                        .map(|e| (e.id, e.enabled))
+                        .collect();
+                    let mut merged = benchmarked;
+                    for e in &mut merged {
+                        if let Some(&en) = current_enabled.get(&e.id) {
+                            e.enabled = en;
+                        }
+                    }
+
+                    let reachable = merged
+                        .iter()
+                        .filter(|e| e.probe_status == MirrorProbeStatus::Reachable)
+                        .count();
+                    let fastest_ms = merged
+                        .iter()
+                        .filter(|e| e.probe_status == MirrorProbeStatus::Reachable)
+                        .filter_map(|e| e.rtt_ms)
+                        .min();
+                    let total = merged.len();
+
+                    *ent_done.borrow_mut() = merged;
+                    r_done();
+
+                    let msg = format_mirror_benchmark_summary(reachable, total, fastest_ms, loc);
+                    st_done.set_text(&msg);
+                    coord_done.toast(&msg);
+                },
+            );
+        });
+    }
+
+    // Sort fastest-first
+    {
+        let rt_ro = runtime.read_only_mode;
+        let ent_r = Rc::clone(&entries_state);
+        let r_fn = Rc::clone(&render_fn);
+        let st_lbl = status_lbl.clone();
+        let coord_s = coord.clone();
+        sort_btn.connect_clicked(move |_| {
+            if rt_ro {
+                return;
+            }
+            {
+                let mut list = ent_r.borrow_mut();
+                sort_mirrors_fastest_first(&mut list);
+            }
+            r_fn();
+            let msg = tr(
+                loc,
+                "已按最快 RTT 延迟排序镜像列表，点击「保存 Mirrorlist」即可应用。",
+                "Sorted mirrors fastest-first; click Save Mirrorlist to apply.",
+            );
+            st_lbl.remove_css_class("error");
+            st_lbl.set_text(msg);
+            coord_s.toast(msg);
+        });
+    }
+
+    // Save via Polkit with backup & >= 1 enabled mirror guard
+    {
+        let rt = runtime.clone();
+        let coord_sv = coord.clone();
+        let doc_r = Rc::clone(&doc_state);
+        let ent_r = Rc::clone(&entries_state);
+        let busy_r = Rc::clone(&busy_flag);
+        let st_lbl = status_lbl;
+        let r_fn = render_fn;
+
+        save_btn.connect_clicked(move |btn| {
+            if rt.read_only_mode || busy_r.get() {
+                return;
+            }
+            let entries_snap = ent_r.borrow().clone();
+            let enabled_count = entries_snap.iter().filter(|e| e.enabled).count();
+            if enabled_count == 0 {
+                st_lbl.add_css_class("error");
+                let msg = tr(
+                    loc,
+                    "拒绝保存：至少需要保留 1 个已启用的软件源镜像。",
+                    "Refused save: at least one enabled mirror is required.",
+                );
+                st_lbl.set_text(msg);
+                coord_sv.toast(msg);
+                return;
+            }
+
+            let doc_snap = doc_r.borrow().clone();
+            let body = if loc.is_zh() {
+                format!(
+                    "将把 {enabled_count} 个已启用镜像与当前排序写入 /etc/pacman.d/mirrorlist（写入前自动创建配置备份并请求 Polkit 授权）。是否继续？"
+                )
+            } else {
+                format!(
+                    "Write {enabled_count} enabled mirrors in current order to /etc/pacman.d/mirrorlist via Polkit? Existing file will be backed up to config-backups first."
+                )
+            };
+
+            let btn_run = btn.clone();
+            let rt_run = rt.clone();
+            let coord_run = coord_sv.clone();
+            let busy_run = Rc::clone(&busy_r);
+            let st_run = st_lbl.clone();
+            let doc_out = Rc::clone(&doc_r);
+            let ent_out = Rc::clone(&ent_r);
+            let r_out = Rc::clone(&r_fn);
+
+            confirm_destructive(
+                Some(btn),
+                tr(loc, "保存 Arch Mirrorlist", "Save Arch Mirrorlist"),
+                &body,
+                tr(loc, "鉴权并保存", "Authorize & Save"),
+                move || {
+                    busy_run.set(true);
+                    btn_run.set_sensitive(false);
+                    st_run.remove_css_class("error");
+                    st_run.set_text(tr(
+                        loc,
+                        "正在备份并请求 Polkit 鉴权保存 /etc/pacman.d/mirrorlist…",
+                        "Backing up and requesting Polkit authorization to save /etc/pacman.d/mirrorlist...",
+                    ));
+
+                    let btn_done = btn_run.clone();
+                    let busy_done = Rc::clone(&busy_run);
+                    let st_done = st_run.clone();
+                    let coord_done = coord_run.clone();
+                    let doc_done = Rc::clone(&doc_out);
+                    let ent_done = Rc::clone(&ent_out);
+                    let r_done = Rc::clone(&r_out);
+                    let entries_for_bg = entries_snap.clone();
+
+                    coord_run.spawn_scoped(
+                        &rt_run,
+                        async move {
+                            let res = save_mirrorlist_via_polkit(&doc_snap, &entries_for_bg).await;
+                            let reloaded = if res.is_ok() {
+                                Some(
+                                    tokio::task::spawn_blocking(probe_pacman_mirrorlist)
+                                        .await
+                                        .unwrap_or_default(),
+                                )
+                            } else {
+                                None
+                            };
+                            (res, reloaded)
+                        },
+                        move |(res, reloaded)| {
+                            busy_done.set(false);
+                            btn_done.set_sensitive(!rt_run.read_only_mode);
+                            match res {
+                                Ok(_) => {
+                                    if let Some(new_doc) = reloaded {
+                                        // Preserve measured RTT badges across matching URLs
+                                        let rtt_map: std::collections::HashMap<
+                                            String,
+                                            (Option<u64>, MirrorProbeStatus),
+                                        > = ent_done
+                                            .borrow()
+                                            .iter()
+                                            .map(|e| (e.url.clone(), (e.rtt_ms, e.probe_status)))
+                                            .collect();
+                                        let mut updated_entries = new_doc.entries.clone();
+                                        for e in &mut updated_entries {
+                                            if let Some(&(rtt, st)) = rtt_map.get(&e.url) {
+                                                e.rtt_ms = rtt;
+                                                e.probe_status = st;
+                                            }
+                                        }
+                                        *ent_done.borrow_mut() = updated_entries;
+                                        *doc_done.borrow_mut() = new_doc;
+                                        r_done();
+                                    }
+                                    st_done.remove_css_class("error");
+                                    let msg = tr(
+                                        loc,
+                                        "已备份并成功更新 /etc/pacman.d/mirrorlist。",
+                                        "Backed up and saved /etc/pacman.d/mirrorlist.",
+                                    );
+                                    st_done.set_text(msg);
+                                    coord_done.toast(msg);
+                                }
+                                Err(SystemOpsError::PermissionDenied(_)) => {
+                                    let msg = tr(
+                                        loc,
+                                        "已取消管理员鉴权，Mirrorlist 配置保持不变。",
+                                        "Polkit authentication cancelled; mirrorlist unchanged.",
+                                    );
+                                    st_done.set_text(msg);
+                                    coord_done.toast(msg);
+                                }
+                                Err(err) => {
+                                    st_done.add_css_class("error");
+                                    let msg = match loc {
+                                        UiLocale::ZhCn => format!("保存 Mirrorlist 失败：{err}"),
+                                        UiLocale::EnUs => format!("Failed saving mirrorlist: {err}"),
+                                    };
+                                    st_done.set_text(&msg);
+                                    coord_done.toast(&msg);
+                                }
+                            }
+                        },
+                    );
+                },
+            );
+        });
+    }
+
+    trigger_load(false);
+    card
 }
 
 fn build_pkg_summary_grid(rep: &ArchPackageReport, locale: UiLocale) -> gtk4::Grid {
@@ -1405,5 +2032,68 @@ fn populate_optional_tools(
         }
 
         container.append(&row);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use selandia_design::validate_single_language_copy;
+
+    #[test]
+    fn mirrorlist_ui_copy_and_badges_pass_single_language_audit() {
+        let sample = ArchMirrorEntry {
+            id: 0,
+            url: "https://mirrors.ustc.edu.cn/archlinux/$repo/os/$arch".into(),
+            enabled: true,
+            region_header: Some("China".into()),
+            comment_header: None,
+            rtt_ms: Some(42),
+            probe_status: MirrorProbeStatus::Reachable,
+            probe_detail: None,
+        };
+        for loc in UiLocale::ALL {
+            for (en, tot) in [(0, 4), (2, 4), (0, 0)] {
+                let (txt, _) = format_mirror_enabled_badge(en, tot, loc);
+                validate_single_language_copy(loc, &txt).unwrap();
+            }
+            for status in [
+                MirrorProbeStatus::Reachable,
+                MirrorProbeStatus::Timeout,
+                MirrorProbeStatus::Unreachable,
+                MirrorProbeStatus::Untested,
+            ] {
+                let mut e = sample.clone();
+                e.probe_status = status;
+                let (txt, _) = format_mirror_rtt_badge(&e, loc);
+                validate_single_language_copy(loc, &txt).unwrap();
+            }
+            for fast in [Some(35), None] {
+                let sum = format_mirror_benchmark_summary(3, 5, fast, loc);
+                validate_single_language_copy(loc, &sum).unwrap();
+            }
+            for static_copy in [
+                tr(
+                    loc,
+                    "Arch 软件源 Mirrorlist 测速与排序",
+                    "Arch Mirrorlist Speed Benchmarker",
+                ),
+                tr(
+                    loc,
+                    "异步检测 /etc/pacman.d/mirrorlist 镜像站 RTT 延迟，按最快优先排序并切换启停，保存前自动留存备份。",
+                    "Probe live RTT latency across /etc/pacman.d/mirrorlist servers, sort fastest-first, toggle mirrors, and save via Polkit with backup.",
+                ),
+                tr(loc, "测速全部镜像", "Benchmark RTT"),
+                tr(loc, "按最快排序", "Sort Fastest"),
+                tr(loc, "保存 Mirrorlist", "Save Mirrorlist"),
+                tr(
+                    loc,
+                    "拒绝保存：至少需要保留 1 个已启用的软件源镜像。",
+                    "Refused save: at least one enabled mirror is required.",
+                ),
+            ] {
+                validate_single_language_copy(loc, static_copy).unwrap();
+            }
+        }
     }
 }

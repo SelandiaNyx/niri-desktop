@@ -161,6 +161,34 @@ impl DomainCoordinator {
             .insert(card_id, (Rc::clone(subtab_switch), subtab_slug));
     }
 
+    /// Register `card` inside the same `ScrolledWindow` and sub-tab route as an
+    /// already-registered `sibling_card_id` without altering the parent domain router.
+    pub fn register_card_alongside(
+        &self,
+        card_id: &'static str,
+        sibling_card_id: &str,
+        card: &impl IsA<gtk4::Widget>,
+    ) {
+        let scroller = self
+            .cards
+            .borrow()
+            .get(sibling_card_id)
+            .map(|(sc, _)| sc.clone());
+        let Some(scroller) = scroller else {
+            return;
+        };
+        let route = self
+            .subtab_routes
+            .borrow()
+            .get(sibling_card_id)
+            .map(|(sw, slug)| (Rc::clone(sw), *slug));
+        if let Some((ref switch_fn, slug)) = route {
+            self.register_card_in_subtab(card_id, switch_fn, slug, &scroller, card);
+        } else {
+            self.register_card(card_id, &scroller, card);
+        }
+    }
+
     /// Whether `card_id` is currently registered (used by self-tests and jump-catalog audits).
     pub fn has_card(&self, card_id: &str) -> bool {
         self.cards.borrow().contains_key(card_id)
@@ -209,7 +237,16 @@ impl DomainCoordinator {
             return;
         };
 
-        card.add_css_class("jump-flash");
+        let flash_target = if !card.has_css_class("nyx-domain-card")
+            && !card.has_css_class("nyx-autofix-banner")
+            && let Some(first) = card.first_child()
+            && first.has_css_class("nyx-domain-card")
+        {
+            first
+        } else {
+            card.clone()
+        };
+        flash_target.add_css_class("jump-flash");
         let seq_key = card_id.to_string();
         let next_seq = {
             let mut map = self.flash_seq.borrow_mut();
@@ -218,7 +255,7 @@ impl DomainCoordinator {
             val
         };
         let scroller_clone = scroller.clone();
-        let card_clone = card.clone();
+        let card_clone = card;
         glib::timeout_add_local_once(Duration::from_millis(45), move || {
             if let Some(content) = scroller_clone.child()
                 && let Some(bounds) = card_clone.compute_bounds(&content)
@@ -232,7 +269,7 @@ impl DomainCoordinator {
         let seq_map = Rc::clone(&self.flash_seq);
         glib::timeout_add_local_once(Duration::from_millis(950), move || {
             if seq_map.borrow().get(&seq_key).copied() == Some(next_seq) {
-                card.remove_css_class("jump-flash");
+                flash_target.remove_css_class("jump-flash");
             }
         });
     }

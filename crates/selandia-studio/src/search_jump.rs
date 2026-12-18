@@ -669,6 +669,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::PackagesSecurity,
+            card_id: "pkg-mirrorlist",
+            zh: "Arch 软件源 Mirrorlist 测速与排序",
+            en: "Arch Mirrorlist Speed Benchmarker",
+            sub_zh: "异步检测 /etc/pacman.d/mirrorlist 镜像站 RTT 延迟，按最快优先排序并经 Polkit 备份保存",
+            sub_en: "Benchmark live RTT latency across /etc/pacman.d/mirrorlist mirrors, sort fastest-first, and save via Polkit",
+            kw: "arch mirrorlist pacman speed latency rtt benchmark sort server 镜像源 镜像测速 测速 排序 延迟",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PackagesSecurity,
             card_id: "pkg-ports-rules",
             zh: "监听端口审计与防火墙规则管理",
             en: "Listening Ports & Firewall Rules Manager",
@@ -797,6 +806,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::ConfigsAudit,
+            card_id: "configs-user-env",
+            zh: "用户会话环境变量",
+            en: "Session Environment Variables",
+            sub_zh: "通过 ~/.config/environment.d/61-selandia-user-env.conf 独立管理会话环境变量与 Wayland 预设",
+            sub_en: "Manage isolated session environment variables (EDITOR, PROTON_ENABLE_WAYLAND, etc.) in 61-selandia-user-env.conf",
+            kw: "env environment.d 61-selandia-user-env editor proton electron wayland sdl qt 会话环境变量 环境变量 变量 预设",
+        },
+        StaticCardSpec {
+            tab: StudioTab::ConfigsAudit,
             card_id: "configs-editor",
             zh: "全系统配置文件编辑器、搜索、差异预览与撤销",
             en: "Full-OS Config Editor, Search, Diff Preview & Undo",
@@ -839,6 +857,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
             sub_zh: "查看编辑器、内核调优、模块策略与 pacnew 处理前自动留存的历史备份文件",
             sub_en: "Inspect and manage local .bak backups archived before config edits, tuning, and .pacnew actions",
             kw: "config backups history bak archive preview delete 配置备份 历史备份 归档 预览",
+        },
+        StaticCardSpec {
+            tab: StudioTab::ConfigsAudit,
+            card_id: "configs-portable-bundle",
+            zh: "跨机便携迁移包与恢复",
+            en: "Portable Machine Migration Bundle",
+            sub_zh: "导出可移植配置的 tar.gz 迁移包，支持安全防穿越预览、KDL 语法校验与事务导入",
+            sub_en: "Export portable configs into a .tar.gz migration bundle with tar-slip-safe preview and KDL-validated import",
+            kw: "portable bundle migrate export import tar.gz backup migration 迁移包 导出 导入 跨机迁移 打包",
         },
     ];
 
@@ -1132,6 +1159,13 @@ mod tests {
             ("flatpak 沙盒权限", "pkg-flatpak-sandbox"),
             ("docker podman 日志", "pkg-live-containers"),
             ("waydroid android 应用", "pkg-live-containers"),
+            // Wave 5 Track 3: Mirrorlist Benchmarker, Session Env Vars & Portable Bundle
+            ("镜像测速 mirrorlist rtt", "pkg-mirrorlist"),
+            ("mirrorlist speed benchmark", "pkg-mirrorlist"),
+            ("会话环境变量 environment.d", "configs-user-env"),
+            ("session environment proton wayland", "configs-user-env"),
+            ("便携迁移包 导出 tar.gz", "configs-portable-bundle"),
+            ("portable migration bundle", "configs-portable-bundle"),
         ] {
             let hits = search_jump_catalog(&catalog, query, 5);
             assert!(

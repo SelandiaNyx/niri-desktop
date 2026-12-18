@@ -11,6 +11,7 @@
 //! - `capture`: Screenshot (`NiriAction` + `grim`/`slurp` + `satty`), Arc B580 VA-API hardware screen recorder (`gpu-screen-recorder`), offline Tesseract OCR (`chi_sim+eng` / `eng`), and 24-item color swatch ring buffer.
 //! - `system_ops`: Input/Desktop KDL configurator, `xdg-mime`, SwayNC-compatible `NotificationRuleEngine`, `/proc` task & GPU routing inspector, systemd/journalctl/UDisks2/pacman/container/security probes, categorized config editor with unified diff & undo, 7-Layer Health Audit, and transactional Factory Defaults.
 //! - `arch_maintenance`: Bounded Arch `.pacnew`/`.pacsave` scanner & Polkit transactional resolver, zero-subprocess `/proc/modules` inspector, isolated `modules-load.d` / `modprobe.d` blacklist governance, and local `config-backups` archive reader.
+//! - `arch_mirrors_bundle`: Arch `/etc/pacman.d/mirrorlist` parser & bounded `curl` RTT benchmarker, isolated `environment.d/61-selandia-user-env.conf` session env manager, and tar-slip-proof portable `.tar.gz` migration bundle exporter/importer.
 //! - `input_devices`: Zero-subprocess `/proc/bus/input/devices` hardware inspector, `Fcitx5` live diagnostics & safe restart, and extended XDG MIME default app roles.
 //! - `desktop_appearance`: Fontconfig UI/monospace/Nerd Font enumeration, XDG icon & cursor theme discovery, lossless GTK3/GTK4 `settings.ini` management, `gsettings` portal sync, and validated `conf/input.kdl` cursor control.
 //! - `apps_and_store`: Fast XDG `.desktop` scanner with SQLite frecency & fuzzy ranking, Omni-Ray calculator/unit/color evaluator, and user state loader.
@@ -22,6 +23,7 @@ pub mod ai;
 pub mod app_store_and_netsec;
 pub mod apps_and_store;
 pub mod arch_maintenance;
+pub mod arch_mirrors_bundle;
 pub mod audio;
 pub mod audio_guard;
 pub mod audio_profiles;
@@ -97,6 +99,23 @@ pub use arch_maintenance::{
     render_modprobe_blacklist_conf, render_modules_load_conf, scan_pac_files, scan_pac_files_in,
     scan_pac_files_in_with_limits, validate_blacklist_module_name, validate_etc_pac_path,
     validate_kernel_module_name,
+};
+pub use arch_mirrors_bundle::{
+    ArchMirrorEntry, ArchMirrorlistDocument, BUNDLE_FORMAT_VERSION, BUNDLE_MANIFEST_FILENAME,
+    MirrorProbeOutcome, MirrorProbeStatus, PACMAN_MIRRORLIST_PATH, PORTABLE_BUNDLE_ALLOWLIST,
+    PortableBundleExportOutcome, PortableBundleFileMeta, PortableBundleImportOutcome,
+    PortableBundleManifest, PortableBundlePreview, PortableBundlePreviewEntry, PortableBundleRoots,
+    PortableFileCategory, USER_ENV_DROPIN_REL_PATH, UserEnvEntry, UserEnvPreset,
+    benchmark_mirrors, build_mirror_probe_urls, build_mirrorlist_polkit_args,
+    curated_user_env_presets, default_bundle_export_path, default_user_env_dropin_path,
+    default_xdg_config_dir, export_portable_bundle, export_portable_bundle_from,
+    import_portable_bundle_transactional, import_portable_bundle_transactional_in,
+    is_portable_bundle_allowlisted, load_user_env_vars, load_user_env_vars_at, parse_mirrorlist,
+    parse_user_env_conf, prepare_mirrorlist_save_in, preview_portable_bundle,
+    preview_portable_bundle_in, probe_mirror_latency, probe_pacman_mirrorlist,
+    probe_pacman_mirrorlist_at, render_mirrorlist, render_user_env_conf, save_mirrorlist_via_polkit,
+    save_user_env_vars, save_user_env_vars_at, sort_mirrors_fastest_first, validate_env_value,
+    validate_mirror_url, validate_posix_env_key, validate_tar_entry_specs,
 };
 pub use audio::{
     AudioController, AudioError, AudioSnapshot, PipeWireClockSettings, SinkInfo, SinkInputInfo,

@@ -1,5 +1,6 @@
-//! Domain 10 Sub-Tab 1 (`"kernel"`) — Kernel Tunables (`"kernel-tunables"`) & Kernel Modules
-//! Inspector / Drop-In Policy Governance (`"kernel-modules"`).
+//! Domain 10 Sub-Tab 1 (`"kernel"`) — Kernel Tunables (`"kernel-tunables"`), Kernel Modules
+//! Inspector / Drop-In Policy Governance (`"kernel-modules"`), and Isolated User Session
+//! Environment Variables (`"configs-user-env"`).
 //!
 //! - **What this file owns**:
 //!   1. Card `"kernel-tunables"`: THP (`madvise`/`always`/`never`), VM/gaming `sysctl` presets,
@@ -8,12 +9,16 @@
 //!      search + name/memory sorting, plus isolated `/etc/modules-load.d/99-selandia-studio.conf`
 //!      (boot auto-load) and `/etc/modprobe.d/99-selandia-blacklist.conf` (blacklist) drop-in
 //!      management enforcing `validate_kernel_module_name` and `CRITICAL_PROTECTED_MODULES`.
+//!   3. Card `"configs-user-env"`: Symlink-safe atomic `0600` management of
+//!      `$XDG_CONFIG_HOME/environment.d/61-selandia-user-env.conf` with strict key/value
+//!      validation, curated preset chips, and zero touch on `60-selandia-proxy.conf`.
 //! - **Explicitly does NOT touch**: Never invokes `pkexec` during build or `read_only_mode`,
 //!   never allows blacklisting critical boot/storage/input modules, and never mutates unrelated
-//!   drop-in files.
-//! - **Fault-isolation & safety boundaries**: Background `/proc/modules` probes run asynchronously
-//!   via `coord.spawn_scoped`; raw module names & holders carry `.nyx-user-content` so strict
-//!   single-language copy auditing validates all static UI copy cleanly.
+//!   drop-in files (`60-selandia-proxy.conf`, etc.).
+//! - **Fault-isolation & safety boundaries**: Background `/proc/modules` and `environment.d`
+//!   probes run asynchronously via `coord.spawn_scoped`; raw module names, holders, and env
+//!   keys/values carry `.nyx-user-content` so strict single-language copy auditing validates all
+//!   static UI copy cleanly.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -23,10 +28,12 @@ use selandia_design::tr;
 use selandia_ipc::UiLocale;
 use selandia_sys::{
     KernelModuleState, KernelModulesSnapshot, KernelTunablesSnapshot, LoadedKernelModule,
-    SystemOpsError, apply_modprobe_blacklist_via_polkit, apply_modules_load_via_polkit,
-    apply_pacman_options_via_polkit, apply_thp_mode_via_polkit, apply_vm_tunables_via_polkit,
-    is_critical_protected_module, probe_kernel_modules, probe_kernel_tunables,
-    validate_blacklist_module_name, validate_kernel_module_name,
+    SystemOpsError, UserEnvEntry, apply_modprobe_blacklist_via_polkit,
+    apply_modules_load_via_polkit, apply_pacman_options_via_polkit, apply_thp_mode_via_polkit,
+    apply_vm_tunables_via_polkit, curated_user_env_presets, is_critical_protected_module,
+    load_user_env_vars, probe_kernel_modules, probe_kernel_tunables, save_user_env_vars,
+    validate_blacklist_module_name, validate_env_value, validate_kernel_module_name,
+    validate_posix_env_key,
 };
 
 use super::{ConfigsAuditHooks, VoidSyncHook};
@@ -1712,4 +1719,505 @@ pub(super) fn build_kernel_modules_card(
     trigger_probe(false);
 
     card
+}
+
+pub(super) fn format_user_env_count_badge(count: usize, loc: UiLocale) -> String {
+    if loc.is_zh() {
+        format!("{count} 项变量")
+    } else {
+        format!("{count} Vars")
+    }
+}
+
+/// Build Card `"configs-user-env"` managing `$XDG_CONFIG_HOME/environment.d/61-selandia-user-env.conf`.
+pub(super) fn build_user_env_card(
+    runtime: &StudioRuntime,
+    coord: &DomainCoordinator,
+    hooks: &ConfigsAuditHooks,
+    loc: UiLocale,
+) -> gtk4::Box {
+    let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
+    let (card, actions, body) = build_section_card(
+        tr(loc, "用户会话环境变量", "Session Environment Variables"),
+        Some(tr(
+            loc,
+            "通过 ~/.config/environment.d/61-selandia-user-env.conf 独立管理用户会话环境变量（与代理配置完全隔离），采用 0600 权限原子写入。",
+            "Manage session variables in isolated ~/.config/environment.d/61-selandia-user-env.conf with atomic 0600 writes (isolated from 60-selandia-proxy.conf).",
+        )),
+    );
+
+    let count_badge = gtk4::Label::new(Some(&format_user_env_count_badge(0, loc)));
+    count_badge.add_css_class("nyx-badge");
+    count_badge.add_css_class("nyx-tabular");
+    let refresh_btn = make_pill_button(tr(loc, "刷新", "Refresh"), false);
+    actions.append(&count_badge);
+    actions.append(&refresh_btn);
+
+    // Quick preset hints strip
+    let preset_hdr = gtk4::Label::new(Some(tr(
+        loc,
+        "常用会话变量预设快捷填入：",
+        "Quick-fill common session environment presets:",
+    )));
+    preset_hdr.add_css_class("nyx-caption");
+    preset_hdr.set_halign(gtk4::Align::Start);
+    body.append(&preset_hdr);
+
+    let preset_flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .row_spacing(6)
+        .column_spacing(6)
+        .max_children_per_line(6)
+        .hexpand(true)
+        .build();
+    body.append(&preset_flow);
+
+    // Editor input row
+    let form_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let key_entry = gtk4::Entry::builder()
+        .placeholder_text(tr(
+            loc,
+            "输入大写变量名（仅限大写字母、数字与下划线）",
+            "Variable KEY (e.g. EDITOR)",
+        ))
+        .width_chars(24)
+        .build();
+    key_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "环境变量键名",
+        "Environment variable key",
+    ))]);
+    let val_entry = gtk4::Entry::builder()
+        .placeholder_text(tr(
+            loc,
+            "输入变量值（禁止换行与控制字符）",
+            "Variable VALUE (e.g. nvim)",
+        ))
+        .hexpand(true)
+        .build();
+    val_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "环境变量值",
+        "Environment variable value",
+    ))]);
+    let btn_save_var = make_pill_button(tr(loc, "添加或更新", "Add / Update"), true);
+    if runtime.read_only_mode {
+        key_entry.set_sensitive(false);
+        val_entry.set_sensitive(false);
+        btn_save_var.set_sensitive(false);
+        key_entry.set_tooltip_text(Some(ro_tip));
+        val_entry.set_tooltip_text(Some(ro_tip));
+        btn_save_var.set_tooltip_text(Some(ro_tip));
+    }
+    form_row.append(&key_entry);
+    form_row.append(&val_entry);
+    form_row.append(&btn_save_var);
+    body.append(&form_row);
+
+    for preset in curated_user_env_presets() {
+        let lbl = gtk4::Label::new(Some(preset.key));
+        lbl.add_css_class("nyx-user-content");
+        let p_btn = gtk4::Button::builder().child(&lbl).build();
+        p_btn.add_css_class("nyx-pill-btn");
+        p_btn.set_tooltip_text(Some(if loc.is_zh() {
+            match preset.key {
+                "EDITOR" => "终端与工具默认文本编辑器",
+                "PROTON_ENABLE_WAYLAND" => "启用 Proton 原生 Wayland 驱动",
+                "ELECTRON_OZONE_PLATFORM_HINT" => "桌面跨平台应用优先使用原生 Wayland",
+                "SDL_VIDEODRIVER" => "游戏多媒体框架优先使用 Wayland 视频后端",
+                "MOZ_ENABLE_WAYLAND" => "主流浏览器原生启用 Wayland 渲染",
+                "QT_QPA_PLATFORM" => "Qt 应用优先 Wayland 并保留兼容回退",
+                _ => preset.desc_zh,
+            }
+        } else {
+            preset.desc_en
+        }));
+        crate::domains::set_pointer(&p_btn);
+        if runtime.read_only_mode {
+            p_btn.set_sensitive(false);
+        } else {
+            let k_w = key_entry.clone();
+            let v_w = val_entry.clone();
+            let k_str = preset.key;
+            let v_str = preset.suggested_value;
+            p_btn.connect_clicked(move |_| {
+                k_w.set_text(k_str);
+                v_w.set_text(v_str);
+            });
+        }
+        preset_flow.insert(&p_btn, -1);
+    }
+
+    let status_lbl = gtk4::Label::new(Some(tr(
+        loc,
+        "修改仅作用于 ~/.config/environment.d/61-selandia-user-env.conf，新启动应用与下次登录会话生效。",
+        "Changes write solely to ~/.config/environment.d/61-selandia-user-env.conf for new launches and logins.",
+    )));
+    status_lbl.add_css_class("nyx-caption");
+    status_lbl.set_halign(gtk4::Align::Start);
+    status_lbl.set_wrap(true);
+    status_lbl.set_xalign(0.0);
+    body.append(&status_lbl);
+
+    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let list_scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .min_content_height(110)
+        .max_content_height(250)
+        .propagate_natural_height(true)
+        .hexpand(true)
+        .child(&list_box)
+        .build();
+    body.append(&list_scroller);
+
+    let vars_state: Rc<RefCell<Vec<UserEnvEntry>>> = Rc::new(RefCell::new(Vec::new()));
+    let probed_once = Rc::new(Cell::new(false));
+    let busy_flag = Rc::new(Cell::new(false));
+    let render_slot: VoidSyncHook = Rc::new(RefCell::new(None));
+
+    type PersistVarsFn = Rc<dyn Fn(Vec<UserEnvEntry>, &'static str)>;
+    let persist_vars: PersistVarsFn = {
+        let rt = runtime.clone();
+        let coord_p = coord.clone();
+        let vars_r = Rc::clone(&vars_state);
+        let busy_r = Rc::clone(&busy_flag);
+        let st_lbl = status_lbl.clone();
+        let hooks_p = hooks.clone();
+        let r_slot = Rc::clone(&render_slot);
+
+        Rc::new(move |next_vars: Vec<UserEnvEntry>, ok_toast: &'static str| {
+            if rt.read_only_mode || busy_r.get() {
+                return;
+            }
+            busy_r.set(true);
+            st_lbl.remove_css_class("error");
+            let vars_done = Rc::clone(&vars_r);
+            let busy_done = Rc::clone(&busy_r);
+            let st_done = st_lbl.clone();
+            let coord_done = coord_p.clone();
+            let hooks_done = hooks_p.clone();
+            let r_done = Rc::clone(&r_slot);
+            let vars_to_save = next_vars.clone();
+
+            coord_p.spawn_scoped(
+                &rt,
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        save_user_env_vars(&vars_to_save)?;
+                        load_user_env_vars()
+                    })
+                    .await
+                    .map_err(|e| SystemOpsError::Io(std::io::Error::other(e.to_string())))?
+                },
+                move |res| {
+                    busy_done.set(false);
+                    match res {
+                        Ok(reloaded) => {
+                            *vars_done.borrow_mut() = reloaded;
+                            if let Some(ref f) = *r_done.borrow() {
+                                f();
+                            }
+                            hooks_done.trigger_refresh_editor_catalog();
+                            st_done.remove_css_class("error");
+                            st_done.set_text(ok_toast);
+                            coord_done.toast(ok_toast);
+                        }
+                        Err(err) => {
+                            st_done.add_css_class("error");
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("保存环境变量失败：{err}"),
+                                UiLocale::EnUs => format!("Failed saving environment drop-in: {err}"),
+                            };
+                            st_done.set_text(&msg);
+                            coord_done.toast(&msg);
+                        }
+                    }
+                },
+            );
+        })
+    };
+
+    let render_fn: Rc<dyn Fn()> = {
+        let lb = list_box;
+        let vars_r = Rc::clone(&vars_state);
+        let probed_r = Rc::clone(&probed_once);
+        let badge_w = count_badge;
+        let k_w = key_entry.clone();
+        let v_w = val_entry.clone();
+        let persist_r = Rc::clone(&persist_vars);
+        let ro = runtime.read_only_mode;
+
+        Rc::new(move || {
+            clear_box_children(&lb);
+            if !probed_r.get() {
+                let lbl = gtk4::Label::new(Some(tr(
+                    loc,
+                    "正在读取 ~/.config/environment.d/61-selandia-user-env.conf…",
+                    "Reading ~/.config/environment.d/61-selandia-user-env.conf...",
+                )));
+                lbl.add_css_class("nyx-caption");
+                lbl.set_halign(gtk4::Align::Start);
+                lb.append(&lbl);
+                return;
+            }
+            let list = vars_r.borrow().clone();
+            badge_w.set_text(&format_user_env_count_badge(list.len(), loc));
+
+            if list.is_empty() {
+                let empty = gtk4::Label::new(Some(tr(
+                    loc,
+                    "当前尚未配置自定义会话环境变量，点击上方预设或直接输入键值即可添加。",
+                    "No custom session environment variables configured yet. Click a preset above or enter a KEY=VALUE pair.",
+                )));
+                empty.add_css_class("nyx-caption");
+                empty.set_halign(gtk4::Align::Start);
+                lb.append(&empty);
+                return;
+            }
+
+            for (idx, item) in list.iter().enumerate() {
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                row.add_css_class("nyx-stream-row");
+                row.set_hexpand(true);
+
+                let key_badge = gtk4::Label::new(Some(&item.key));
+                key_badge.add_css_class("nyx-badge");
+                key_badge.add_css_class("nyx-badge-accent");
+                key_badge.add_css_class("nyx-user-content");
+                row.append(&key_badge);
+
+                let eq_lbl = gtk4::Label::new(Some("="));
+                eq_lbl.add_css_class("nyx-caption");
+                row.append(&eq_lbl);
+
+                let val_lbl = gtk4::Label::new(Some(&item.value));
+                val_lbl.add_css_class("nyx-caption");
+                val_lbl.add_css_class("nyx-tabular");
+                val_lbl.add_css_class("nyx-user-content");
+                val_lbl.set_halign(gtk4::Align::Start);
+                val_lbl.set_hexpand(true);
+                val_lbl.set_tooltip_text(Some(&item.value));
+                configure_ellipsize(&val_lbl, 48);
+                row.append(&val_lbl);
+
+                let edit_btn = make_pill_button(tr(loc, "编辑", "Edit"), false);
+                let del_btn = make_pill_button(tr(loc, "删除", "Delete"), false);
+                del_btn.add_css_class("nyx-action-danger");
+
+                if ro {
+                    edit_btn.set_sensitive(false);
+                    del_btn.set_sensitive(false);
+                    edit_btn.set_tooltip_text(Some(ro_tip));
+                    del_btn.set_tooltip_text(Some(ro_tip));
+                } else {
+                    {
+                        let k_in = k_w.clone();
+                        let v_in = v_w.clone();
+                        let k_s = item.key.clone();
+                        let v_s = item.value.clone();
+                        edit_btn.connect_clicked(move |_| {
+                            k_in.set_text(&k_s);
+                            v_in.set_text(&v_s);
+                        });
+                    }
+                    {
+                        let list_snap = list.clone();
+                        let p_fn = Rc::clone(&persist_r);
+                        del_btn.connect_clicked(move |_| {
+                            let mut next = list_snap.clone();
+                            if idx < next.len() {
+                                next.remove(idx);
+                            }
+                            p_fn(
+                                next,
+                                tr(
+                                    loc,
+                                    "已删除会话环境变量并更新 61-selandia-user-env.conf。",
+                                    "Removed environment variable and updated 61-selandia-user-env.conf.",
+                                ),
+                            );
+                        });
+                    }
+                }
+
+                row.append(&edit_btn);
+                row.append(&del_btn);
+                lb.append(&row);
+            }
+        })
+    };
+
+    *render_slot.borrow_mut() = Some(Rc::clone(&render_fn));
+    render_fn();
+
+    // Wire Add / Update button
+    {
+        let rt_ro = runtime.read_only_mode;
+        let k_w = key_entry;
+        let v_w = val_entry.clone();
+        let vars_r = Rc::clone(&vars_state);
+        let st_lbl = status_lbl.clone();
+        let coord_a = coord.clone();
+        let persist_r = persist_vars;
+        let btn_sv = btn_save_var.clone();
+
+        btn_save_var.connect_clicked(move |_| {
+            if rt_ro {
+                return;
+            }
+            let raw_k = k_w.text();
+            let raw_v = v_w.text();
+            let key = match validate_posix_env_key(&raw_k) {
+                Ok(k) => k,
+                Err(_) => {
+                    st_lbl.add_css_class("error");
+                    let msg = tr(
+                        loc,
+                        "变量名无效：仅允许 1 至 64 位大写字母、数字或下划线，且不能以数字开头。",
+                        "Invalid key: must match ^[A-Z_][A-Z0-9_]{0,63}$.",
+                    );
+                    st_lbl.set_text(msg);
+                    coord_a.toast(msg);
+                    return;
+                }
+            };
+            let value = match validate_env_value(&raw_v) {
+                Ok(v) => v,
+                Err(_) => {
+                    st_lbl.add_css_class("error");
+                    let msg = tr(
+                        loc,
+                        "变量值无效：不能为空且禁止包含换行符或控制字符。",
+                        "Invalid value: must be non-empty without newlines or control chars.",
+                    );
+                    st_lbl.set_text(msg);
+                    coord_a.toast(msg);
+                    return;
+                }
+            };
+
+            let mut next = vars_r.borrow().clone();
+            if let Some(existing) = next.iter_mut().find(|e| e.key == key) {
+                existing.value = value;
+            } else {
+                next.push(UserEnvEntry { key, value });
+            }
+            k_w.set_text("");
+            v_w.set_text("");
+            persist_r(
+                next,
+                tr(
+                    loc,
+                    "已保存会话环境变量至 61-selandia-user-env.conf。",
+                    "Saved session environment variable to 61-selandia-user-env.conf.",
+                ),
+            );
+        });
+
+        val_entry.connect_activate(move |_| {
+            if btn_sv.is_sensitive() {
+                btn_sv.emit_clicked();
+            }
+        });
+    }
+
+    let trigger_load: Rc<dyn Fn(bool)> = {
+        let rt = runtime.clone();
+        let coord_l = coord.clone();
+        let vars_r = Rc::clone(&vars_state);
+        let probed_r = Rc::clone(&probed_once);
+        let r_fn = render_fn;
+        let ref_w = refresh_btn.clone();
+        let st_lbl = status_lbl;
+
+        Rc::new(move |notify_toast: bool| {
+            ref_w.set_sensitive(false);
+            let vars_done = Rc::clone(&vars_r);
+            let probed_done = Rc::clone(&probed_r);
+            let r_done = Rc::clone(&r_fn);
+            let ref_done = ref_w.clone();
+            let st_done = st_lbl.clone();
+            let coord_done = coord_l.clone();
+            coord_l.spawn_scoped(
+                &rt,
+                async move {
+                    tokio::task::spawn_blocking(load_user_env_vars)
+                        .await
+                        .map_err(|e| SystemOpsError::Io(std::io::Error::other(e.to_string())))?
+                },
+                move |res| {
+                    ref_done.set_sensitive(true);
+                    probed_done.set(true);
+                    match res {
+                        Ok(loaded) => {
+                            *vars_done.borrow_mut() = loaded;
+                            r_done();
+                            if notify_toast {
+                                coord_done.toast(tr(
+                                    loc,
+                                    "已刷新会话环境变量配置。",
+                                    "Refreshed session environment variables.",
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            r_done();
+                            st_done.add_css_class("error");
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("读取会话环境变量失败：{err}"),
+                                UiLocale::EnUs => format!("Failed loading environment drop-in: {err}"),
+                            };
+                            st_done.set_text(&msg);
+                            coord_done.toast(&msg);
+                        }
+                    }
+                },
+            );
+        })
+    };
+
+    {
+        let tl = Rc::clone(&trigger_load);
+        refresh_btn.connect_clicked(move |_| tl(true));
+    }
+    trigger_load(false);
+
+    card
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use selandia_design::validate_single_language_copy;
+
+    #[test]
+    fn user_env_card_copy_passes_strict_single_language_audit() {
+        for loc in UiLocale::ALL {
+            for count in [0, 3] {
+                validate_single_language_copy(loc, &format_user_env_count_badge(count, loc))
+                    .unwrap();
+            }
+            for s in [
+                tr(loc, "用户会话环境变量", "Session Environment Variables"),
+                tr(
+                    loc,
+                    "通过 ~/.config/environment.d/61-selandia-user-env.conf 独立管理用户会话环境变量（与代理配置完全隔离），采用 0600 权限原子写入。",
+                    "Manage session variables in isolated ~/.config/environment.d/61-selandia-user-env.conf with atomic 0600 writes (isolated from 60-selandia-proxy.conf).",
+                ),
+                tr(
+                    loc,
+                    "变量名无效：仅允许 1 至 64 位大写字母、数字或下划线，且不能以数字开头。",
+                    "Invalid key: must match ^[A-Z_][A-Z0-9_]{0,63}$.",
+                ),
+                tr(
+                    loc,
+                    "变量值无效：不能为空且禁止包含换行符或控制字符。",
+                    "Invalid value: must be non-empty without newlines or control chars.",
+                ),
+            ] {
+                validate_single_language_copy(loc, s).unwrap();
+            }
+        }
+    }
 }

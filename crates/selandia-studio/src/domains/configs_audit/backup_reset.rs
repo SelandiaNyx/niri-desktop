@@ -1,5 +1,6 @@
 //! Domain 10 Sub-Tab 4 (`"backup"`) — KDL Config Snapshots, Transactional Factory Defaults
-//! (`"kdl-snapshots"`) & Local Config Backup Archive Inspector (`"config-backups-history"`).
+//! (`"kdl-snapshots"`), Local Config Backup Archive Inspector (`"config-backups-history"`), and
+//! Portable Machine Migration Bundle (`"configs-portable-bundle"`).
 //!
 //! - **What this file owns**:
 //!   1. Card `"kdl-snapshots"`: Point-in-time KDL configuration snapshot creation, syntax-validated
@@ -8,15 +9,20 @@
 //!   2. Card `"config-backups-history"`: Read/preview/prune browser over `.bak` archives in
 //!      `$XDG_STATE_HOME/selandia-niri/config-backups/` created by the Config Editor, Kernel Tunables,
 //!      Kernel Modules Drop-In, and Arch `.pacnew` resolver.
+//!   3. Card `"configs-portable-bundle"`: Portable `.tar.gz` migration bundle export (strictly
+//!      excluding machine-specific monitor/render guards, secrets, and `/etc`), tar-slip-proof
+//!      preview (`preview_portable_bundle`), and `niri validate -c` + backup-protected import
+//!      (`import_portable_bundle_transactional`).
 //! - **Explicitly does NOT touch**: Never deletes snapshot or backup directories outside
-//!   `state_root_dir()`, never modifies monitor/hardware guard KDL files during factory reset, and
-//!   never executes blocking I/O on the GTK main thread.
-//! - **Fault-isolation & safety boundaries**: Restores update `hooks.reload_active_editor` and
-//!   broadcast theme/locale updates cleanly; all raw backup spec IDs and filenames carry
-//!   `.nyx-user-content` to keep single-language UI audits 100% pure.
+//!   `state_root_dir()`, never modifies monitor/hardware guard KDL files during factory reset or
+//!   bundle import, and never executes blocking I/O on the GTK main thread.
+//! - **Fault-isolation & safety boundaries**: Restores and imports update `hooks.reload_active_editor`
+//!   and `hooks.refresh_backup_archive` and broadcast theme/locale updates cleanly; all raw backup
+//!   spec IDs, bundle file paths, and filenames carry `.nyx-user-content` to keep single-language UI
+//!   audits 100% pure.
 
 use std::cell::{Cell, RefCell};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
@@ -26,15 +32,17 @@ use selandia_design::{
 use selandia_ipc::UiLocale;
 use selandia_sys::{
     AppearanceConfigFile, ConfigSnapshotMeta, LanguageConfigFile, NiriAction,
-    StoredConfigBackupItem, delete_stored_config_backup, list_all_config_backups,
-    load_user_desktop_state, read_stored_config_backup, restore_factory_defaults_transactional,
+    PortableBundlePreview, PortableFileCategory, StoredConfigBackupItem,
+    default_bundle_export_path, delete_stored_config_backup, export_portable_bundle,
+    import_portable_bundle_transactional, list_all_config_backups, load_user_desktop_state,
+    preview_portable_bundle, read_stored_config_backup, restore_factory_defaults_transactional,
     state_root_dir,
 };
 
 use super::{BoolTriggerSlot, ConfigsAuditHooks};
 use crate::domains::{
-    DomainCoordinator, build_section_card, clear_box_children, confirm_destructive,
-    configure_ellipsize, make_pill_button,
+    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, confirm_destructive,
+    configure_ellipsize, make_pill_button, set_badge_state,
 };
 use crate::i18n_helpers::format_bytes_compact;
 use crate::runtime::{ActiveThemeConfig, StudioInitialData, StudioRuntime};
@@ -1014,4 +1022,612 @@ pub(super) fn build_config_backups_card(
 
     let _ = &trigger_load;
     card
+}
+
+pub(super) fn format_bundle_category_badge(
+    cat: Option<PortableFileCategory>,
+    loc: UiLocale,
+) -> &'static str {
+    match cat {
+        Some(PortableFileCategory::NiriConfig) => tr(loc, "Niri 配置", "Niri KDL"),
+        Some(PortableFileCategory::DesktopConfig) => tr(loc, "桌面偏好", "Desktop Config"),
+        Some(PortableFileCategory::SelandiaState) => tr(loc, "系统状态", "Studio State"),
+        None => tr(loc, "清单文件", "Manifest"),
+    }
+}
+
+pub(super) fn format_bundle_preview_summary(
+    count: usize,
+    total_bytes: u64,
+    has_kdl: bool,
+    loc: UiLocale,
+) -> String {
+    let size_str = format_bytes_compact(total_bytes);
+    match (loc, has_kdl) {
+        (UiLocale::ZhCn, true) => {
+            format!("已校验迁移包清单：包含 {count} 份可移植配置（共 {size_str}），导入前将自动校验 Niri KDL 语法。")
+        }
+        (UiLocale::ZhCn, false) => {
+            format!("已校验迁移包清单：包含 {count} 份可移植配置（共 {size_str}）。")
+        }
+        (UiLocale::EnUs, true) => {
+            format!("Verified bundle manifest: {count} portable files ({size_str}); bundled Niri KDL will be validated before applying.")
+        }
+        (UiLocale::EnUs, false) => {
+            format!("Verified bundle manifest: {count} portable files ({size_str}).")
+        }
+    }
+}
+
+/// Build Card `"configs-portable-bundle"` for Portable Machine Migration `.tar.gz` Export,
+/// Tar-Slip-Safe Preview, and Transactional Import.
+pub(super) fn build_portable_bundle_card(
+    runtime: &StudioRuntime,
+    coord: &DomainCoordinator,
+    hooks: &ConfigsAuditHooks,
+    loc: UiLocale,
+) -> gtk4::Box {
+    let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
+    let (card, actions, body) = build_section_card(
+        tr(loc, "跨机便携迁移包与恢复", "Portable Machine Migration Bundle"),
+        Some(tr(
+            loc,
+            "将可移植的用户级 Niri 模块、环境变量与桌面偏好打包为 tar.gz 迁移包（严格排除显示器、显卡渲染守护、隐私数据库与 /etc 主机配置），支持安全预览与校验后事务导入。",
+            "Export portable user-level Niri, env, and desktop configs into a .tar.gz bundle (strictly excluding display/render guards, secrets, and /etc), with tar-slip-safe preview and KDL-validated import.",
+        )),
+    );
+
+    let mode_badge = gtk4::Label::new(Some(tr(loc, "跨机可移植", "Portable")));
+    mode_badge.add_css_class("nyx-badge");
+    mode_badge.add_css_class("nyx-badge-accent");
+    actions.append(&mode_badge);
+
+    let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let btn_export = make_pill_button(
+        tr(loc, "导出 tar.gz 迁移包", "Export .tar.gz Bundle"),
+        true,
+    );
+    let btn_preview = make_pill_button(
+        tr(loc, "选择并预览迁移包", "Choose & Preview Bundle"),
+        false,
+    );
+    let btn_import = make_pill_button(
+        tr(loc, "确认事务性导入", "Apply Transactional Import"),
+        false,
+    );
+    btn_import.add_css_class("nyx-action-primary");
+    btn_import.set_sensitive(false);
+
+    if runtime.read_only_mode {
+        btn_export.set_sensitive(false);
+        btn_export.set_tooltip_text(Some(ro_tip));
+        btn_import.set_tooltip_text(Some(ro_tip));
+    }
+
+    btn_row.append(&btn_export);
+    btn_row.append(&btn_preview);
+    btn_row.append(&btn_import);
+    body.append(&btn_row);
+
+    let status_lbl = gtk4::Label::new(Some(tr(
+        loc,
+        "导入过程严格校验压缩包内路径，自动保留本机显示器布局、显卡渲染防护与系统级配置不被覆盖。",
+        "Imports reject any unsafe tar paths and strictly preserve host display, render-guard, secret DB, and /etc configs.",
+    )));
+    status_lbl.add_css_class("nyx-caption");
+    status_lbl.set_halign(gtk4::Align::Start);
+    status_lbl.set_wrap(true);
+    status_lbl.set_xalign(0.0);
+    body.append(&status_lbl);
+
+    // Preview panel (hidden until a bundle is previewed)
+    let preview_panel = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    preview_panel.add_css_class("nyx-subcard");
+    preview_panel.set_visible(false);
+
+    let prev_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let prev_title = gtk4::Label::new(Some(tr(loc, "迁移包内容清单预览", "Bundle Manifest Preview")));
+    prev_title.add_css_class("nyx-nav-title");
+    let prev_path_lbl = gtk4::Label::new(None);
+    prev_path_lbl.add_css_class("nyx-caption");
+    prev_path_lbl.add_css_class("nyx-user-content");
+    prev_path_lbl.set_halign(gtk4::Align::Start);
+    prev_path_lbl.set_hexpand(true);
+    configure_ellipsize(&prev_path_lbl, 52);
+    let prev_count_badge = gtk4::Label::new(None);
+    prev_count_badge.add_css_class("nyx-badge");
+    prev_count_badge.add_css_class("nyx-tabular");
+    prev_hdr.append(&prev_title);
+    prev_hdr.append(&prev_path_lbl);
+    prev_hdr.append(&prev_count_badge);
+    preview_panel.append(&prev_hdr);
+
+    let prev_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    let prev_scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .min_content_height(100)
+        .max_content_height(220)
+        .propagate_natural_height(true)
+        .hexpand(true)
+        .child(&prev_list_box)
+        .build();
+    preview_panel.append(&prev_scroll);
+    body.append(&preview_panel);
+
+    let loaded_preview: Rc<RefCell<Option<PortableBundlePreview>>> = Rc::new(RefCell::new(None));
+    let busy_flag = Rc::new(Cell::new(false));
+
+    // Wire Export `.tar.gz` button via GTK FileDialog::save (defaulting to ~/Documents)
+    {
+        let rt = runtime.clone();
+        let coord_e = coord.clone();
+        let busy_r = Rc::clone(&busy_flag);
+        let st_lbl = status_lbl.clone();
+
+        btn_export.connect_clicked(move |btn| {
+            if rt.read_only_mode || busy_r.get() {
+                return;
+            }
+            let def_path = default_bundle_export_path();
+            let dialog = gtk4::FileDialog::builder()
+                .title(tr(
+                    loc,
+                    "导出 Selandia 跨机便携迁移包 (.tar.gz)",
+                    "Export Selandia Portable Bundle (.tar.gz)",
+                ))
+                .modal(true)
+                .build();
+            if let Some(parent_dir) = def_path.parent() {
+                dialog.set_initial_folder(Some(&gtk4::gio::File::for_path(parent_dir)));
+            }
+            if let Some(fname) = def_path.file_name().and_then(|s| s.to_str()) {
+                dialog.set_initial_name(Some(fname));
+            }
+            let parent_win = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
+            let btn_w = btn.clone();
+            let rt_c = rt.clone();
+            let coord_c = coord_e.clone();
+            let busy_c = Rc::clone(&busy_r);
+            let st_c = st_lbl.clone();
+
+            dialog.save(parent_win.as_ref(), gtk4::gio::Cancellable::NONE, move |res| {
+                let Ok(file) = res else {
+                    return;
+                };
+                let Some(mut dest_path) = file.path() else {
+                    return;
+                };
+                if !dest_path.to_string_lossy().ends_with(".tar.gz")
+                    && !dest_path.to_string_lossy().ends_with(".tgz")
+                {
+                    let mut os = dest_path.into_os_string();
+                    os.push(".tar.gz");
+                    dest_path = PathBuf::from(os);
+                }
+
+                busy_c.set(true);
+                btn_w.set_sensitive(false);
+                st_c.remove_css_class("error");
+                st_c.set_text(tr(
+                    loc,
+                    "正在筛选可移植配置并打包 tar.gz 迁移包…",
+                    "Collecting portable configs and building .tar.gz archive...",
+                ));
+
+                let btn_done = btn_w.clone();
+                let busy_done = Rc::clone(&busy_c);
+                let st_done = st_c.clone();
+                let coord_done = coord_c.clone();
+                let ro = rt_c.read_only_mode;
+
+                coord_c.spawn_scoped(
+                    &rt_c,
+                    async move { export_portable_bundle(&dest_path).await },
+                    move |exp_res| {
+                        busy_done.set(false);
+                        btn_done.set_sensitive(!ro);
+                        match exp_res {
+                            Ok(outcome) => {
+                                let size_txt = format_bytes_compact(outcome.archive_bytes);
+                                let fcnt = outcome.manifest.files.len();
+                                let msg = if loc.is_zh() {
+                                    format!(
+                                        "导出成功：已打包 {fcnt} 份可移植配置（归档体积 {size_txt}）。"
+                                    )
+                                } else {
+                                    format!(
+                                        "Exported {fcnt} portable configs ({size_txt}) to {}",
+                                        outcome.archive_path.display()
+                                    )
+                                };
+                                st_done.remove_css_class("error");
+                                st_done.set_text(&msg);
+                                coord_done.toast(&msg);
+                            }
+                            Err(err) => {
+                                st_done.add_css_class("error");
+                                let msg = match loc {
+                                    UiLocale::ZhCn => format!("导出迁移包失败：{err}"),
+                                    UiLocale::EnUs => format!("Failed exporting bundle: {err}"),
+                                };
+                                st_done.set_text(&msg);
+                                coord_done.toast(&msg);
+                            }
+                        }
+                    },
+                );
+            });
+        });
+    }
+
+    // Wire Select & Preview Bundle button (read-only tar-slip-safe inspection)
+    {
+        let rt = runtime.clone();
+        let coord_p = coord.clone();
+        let busy_r = Rc::clone(&busy_flag);
+        let prev_r = Rc::clone(&loaded_preview);
+        let st_lbl = status_lbl.clone();
+        let pp = preview_panel;
+        let ppl = prev_path_lbl;
+        let pcb = prev_count_badge;
+        let plb = prev_list_box;
+        let imp_w = btn_import.clone();
+
+        btn_preview.connect_clicked(move |btn| {
+            if busy_r.get() {
+                return;
+            }
+            let filter = gtk4::FileFilter::new();
+            filter.set_name(Some(tr(
+                loc,
+                "Selandia 便携迁移包 (*.tar.gz / *.tgz)",
+                "Selandia Portable Bundles (*.tar.gz, *.tgz)",
+            )));
+            filter.add_pattern("*.tar.gz");
+            filter.add_pattern("*.tgz");
+            let filters = gtk4::gio::ListStore::new::<gtk4::FileFilter>();
+            filters.append(&filter);
+
+            let dialog = gtk4::FileDialog::builder()
+                .title(tr(
+                    loc,
+                    "选择并安全预览便携迁移包",
+                    "Select & Preview Portable Migration Bundle",
+                ))
+                .modal(true)
+                .filters(&filters)
+                .default_filter(&filter)
+                .build();
+            if let Some(def_dir) = default_bundle_export_path().parent() {
+                dialog.set_initial_folder(Some(&gtk4::gio::File::for_path(def_dir)));
+            }
+            let parent_win = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
+            let btn_w = btn.clone();
+            let rt_c = rt.clone();
+            let coord_c = coord_p.clone();
+            let busy_c = Rc::clone(&busy_r);
+            let prev_c = Rc::clone(&prev_r);
+            let st_c = st_lbl.clone();
+            let pp_c = pp.clone();
+            let ppl_c = ppl.clone();
+            let pcb_c = pcb.clone();
+            let plb_c = plb.clone();
+            let imp_c = imp_w.clone();
+
+            dialog.open(parent_win.as_ref(), gtk4::gio::Cancellable::NONE, move |res| {
+                let Ok(file) = res else {
+                    return;
+                };
+                let Some(archive_path) = file.path() else {
+                    return;
+                };
+                busy_c.set(true);
+                btn_w.set_sensitive(false);
+                imp_c.set_sensitive(false);
+                st_c.remove_css_class("error");
+                st_c.set_text(tr(
+                    loc,
+                    "正在执行路径穿越防线检查并解析迁移包内容…",
+                    "Running tar-slip safety audit and inspecting bundle manifest...",
+                ));
+
+                let btn_done = btn_w.clone();
+                let busy_done = Rc::clone(&busy_c);
+                let prev_done = Rc::clone(&prev_c);
+                let st_done = st_c.clone();
+                let pp_done = pp_c.clone();
+                let ppl_done = ppl_c.clone();
+                let pcb_done = pcb_c.clone();
+                let plb_done = plb_c.clone();
+                let imp_done = imp_c.clone();
+                let coord_done = coord_c.clone();
+                let ro = rt_c.read_only_mode;
+
+                coord_c.spawn_scoped(
+                    &rt_c,
+                    async move { preview_portable_bundle(&archive_path).await },
+                    move |res| {
+                        busy_done.set(false);
+                        btn_done.set_sensitive(true);
+                        clear_box_children(&plb_done);
+
+                        match res {
+                            Ok(preview) => {
+                                let count = preview.archive_entries.len();
+                                let summary = format_bundle_preview_summary(
+                                    count,
+                                    preview.total_uncompressed_bytes,
+                                    preview.has_niri_kdl,
+                                    loc,
+                                );
+                                ppl_done.set_text(&preview.archive_path.to_string_lossy());
+                                let badge_txt = if loc.is_zh() {
+                                    format!("{count} 项文件")
+                                } else {
+                                    format!("{count} Files")
+                                };
+                                set_badge_state(&pcb_done, BadgeKind::Ok, &badge_txt);
+
+                                for entry in &preview.archive_entries {
+                                    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                                    let cat_lbl = gtk4::Label::new(Some(
+                                        format_bundle_category_badge(entry.category, loc),
+                                    ));
+                                    cat_lbl.add_css_class("nyx-badge");
+                                    row.append(&cat_lbl);
+
+                                    let path_lbl = gtk4::Label::new(Some(&entry.archive_path));
+                                    path_lbl.add_css_class("nyx-caption");
+                                    path_lbl.add_css_class("nyx-user-content");
+                                    path_lbl.set_halign(gtk4::Align::Start);
+                                    path_lbl.set_hexpand(true);
+                                    configure_ellipsize(&path_lbl, 52);
+                                    row.append(&path_lbl);
+
+                                    let sz_lbl =
+                                        gtk4::Label::new(Some(&format_bytes_compact(entry.byte_len)));
+                                    sz_lbl.add_css_class("nyx-caption");
+                                    sz_lbl.add_css_class("nyx-tabular");
+                                    row.append(&sz_lbl);
+
+                                    let ow_badge = gtk4::Label::new(Some(
+                                        if entry.existing_target_will_overwrite {
+                                            tr(loc, "覆盖本地", "Overwrite")
+                                        } else {
+                                            tr(loc, "新增配置", "New")
+                                        },
+                                    ));
+                                    ow_badge.add_css_class("nyx-badge");
+                                    if entry.existing_target_will_overwrite {
+                                        ow_badge.add_css_class("nyx-badge-warn");
+                                    } else {
+                                        ow_badge.add_css_class("nyx-badge-ok");
+                                    }
+                                    row.append(&ow_badge);
+                                    plb_done.append(&row);
+                                }
+
+                                *prev_done.borrow_mut() = Some(preview);
+                                pp_done.set_visible(true);
+                                imp_done.set_sensitive(!ro);
+                                st_done.remove_css_class("error");
+                                st_done.set_text(&summary);
+                                coord_done.toast(&summary);
+                            }
+                            Err(err) => {
+                                *prev_done.borrow_mut() = None;
+                                pp_done.set_visible(false);
+                                imp_done.set_sensitive(false);
+                                st_done.add_css_class("error");
+                                let msg = match loc {
+                                    UiLocale::ZhCn => {
+                                        format!("安全校验已拦截该压缩包：{err}")
+                                    }
+                                    UiLocale::EnUs => {
+                                        format!("Bundle rejected by safety audit: {err}")
+                                    }
+                                };
+                                st_done.set_text(&msg);
+                                coord_done.toast(&msg);
+                            }
+                        }
+                    },
+                );
+            });
+        });
+    }
+
+    // Wire Confirmed Transactional Import button
+    {
+        let rt = runtime.clone();
+        let coord_i = coord.clone();
+        let hooks_i = hooks.clone();
+        let busy_r = Rc::clone(&busy_flag);
+        let prev_r = Rc::clone(&loaded_preview);
+        let st_lbl = status_lbl;
+        let btn_exp = btn_export;
+        let btn_prv = btn_preview;
+
+        btn_import.connect_clicked(move |btn| {
+            if rt.read_only_mode || busy_r.get() {
+                return;
+            }
+            let Some(preview) = prev_r.borrow().clone() else {
+                coord_i.toast(tr(
+                    loc,
+                    "请先选择并预览有效迁移包。",
+                    "Select and preview a valid bundle first.",
+                ));
+                return;
+            };
+
+            let fcnt = preview.archive_entries.len();
+            let body = if loc.is_zh() {
+                format!(
+                    "将执行事务性导入 {fcnt} 份可移植配置：先验证 KDL 语法并将将被覆盖的本地文件自动留存至备份归档，严格保留本机显示器、渲染守护与系统级配置。是否继续？"
+                )
+            } else {
+                format!(
+                    "Transactionally import {fcnt} portable config files? Existing targets will be backed up first, bundled Niri KDL validated via niri validate -c, and local display/render-guard/etc files preserved."
+                )
+            };
+
+            let btn_w = btn.clone();
+            let rt_run = rt.clone();
+            let coord_run = coord_i.clone();
+            let hooks_run = hooks_i.clone();
+            let busy_run = Rc::clone(&busy_r);
+            let st_run = st_lbl.clone();
+            let exp_run = btn_exp.clone();
+            let prv_run = btn_prv.clone();
+            let archive_path = preview.archive_path.clone();
+
+            confirm_destructive(
+                Some(btn),
+                tr(loc, "确认事务性导入迁移包", "Confirm Transactional Bundle Import"),
+                &body,
+                tr(loc, "校验并导入", "Validate & Import"),
+                move || {
+                    busy_run.set(true);
+                    btn_w.set_sensitive(false);
+                    exp_run.set_sensitive(false);
+                    prv_run.set_sensitive(false);
+                    st_run.remove_css_class("error");
+                    st_run.set_text(tr(
+                        loc,
+                        "正在暂存校验 KDL、备份本地配置并原子导入迁移包…",
+                        "Validating KDL in 0700 stage, backing up local configs, and importing atomically...",
+                    ));
+
+                    let btn_done = btn_w.clone();
+                    let exp_done = exp_run.clone();
+                    let prv_done = prv_run.clone();
+                    let busy_done = Rc::clone(&busy_run);
+                    let st_done = st_run.clone();
+                    let coord_done = coord_run.clone();
+                    let hooks_done = hooks_run.clone();
+                    let niri_c = rt_run.niri.clone();
+                    let rt_done = rt_run.clone();
+
+                    coord_run.spawn_scoped(
+                        &rt_run,
+                        async move {
+                            let res = import_portable_bundle_transactional(&archive_path).await;
+                            if res.is_ok()
+                                && let Some(client) = niri_c
+                            {
+                                let _ = client
+                                    .action(NiriAction::LoadConfigFile { path: None })
+                                    .await;
+                            }
+                            let disk_state = load_user_desktop_state();
+                            let app_file =
+                                AppearanceConfigFile::load_from(&AppearanceConfigFile::default_path());
+                            let lang_file =
+                                LanguageConfigFile::load_from(&LanguageConfigFile::default_path());
+                            (res, disk_state, app_file, lang_file)
+                        },
+                        move |(res, disk_state, app_file, lang_file)| {
+                            busy_done.set(false);
+                            btn_done.set_sensitive(!rt_done.read_only_mode);
+                            exp_done.set_sensitive(!rt_done.read_only_mode);
+                            prv_done.set_sensitive(true);
+
+                            match res {
+                                Ok(outcome) => {
+                                    hooks_done.trigger_reload_active_editor();
+                                    hooks_done.trigger_refresh_backup_archive();
+                                    hooks_done.trigger_refresh_editor_catalog();
+
+                                    let scale = rt_done.theme_state.borrow().output_scale;
+                                    let prev_locale = rt_done.theme_state.borrow().locale;
+                                    let new_cfg = ActiveThemeConfig::from_files(
+                                        &disk_state,
+                                        &app_file,
+                                        &lang_file,
+                                        scale,
+                                    );
+                                    *rt_done.theme_state.borrow_mut() = new_cfg.clone();
+                                    coord_done.notify_theme_changed(&new_cfg);
+                                    rt_done.persist_and_broadcast_theme(&new_cfg);
+                                    if new_cfg.locale != prev_locale {
+                                        coord_done.request_locale_switch(new_cfg.locale);
+                                    }
+
+                                    let cnt = outcome.imported_files.len();
+                                    let baks = outcome.backup_count;
+                                    let msg = if loc.is_zh() {
+                                        format!(
+                                            "事务性导入成功：已恢复 {cnt} 份可移植配置，并自动备份了 {baks} 份原有文件。"
+                                        )
+                                    } else {
+                                        format!(
+                                            "Transactional import complete: restored {cnt} portable files and backed up {baks} existing files."
+                                        )
+                                    };
+                                    st_done.remove_css_class("error");
+                                    st_done.set_text(&msg);
+                                    coord_done.toast(&msg);
+                                }
+                                Err(err) => {
+                                    st_done.add_css_class("error");
+                                    let msg = match loc {
+                                        UiLocale::ZhCn => {
+                                            format!("导入未应用（已安全拦截或回滚）：{err}")
+                                        }
+                                        UiLocale::EnUs => {
+                                            format!("Import aborted cleanly (no changes applied): {err}")
+                                        }
+                                    };
+                                    st_done.set_text(&msg);
+                                    coord_done.toast(&msg);
+                                }
+                            }
+                        },
+                    );
+                },
+            );
+        });
+    }
+
+    card
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use selandia_design::validate_single_language_copy;
+
+    #[test]
+    fn portable_bundle_ui_copy_passes_strict_single_language_audit() {
+        for loc in UiLocale::ALL {
+            for cat in [
+                Some(PortableFileCategory::NiriConfig),
+                Some(PortableFileCategory::DesktopConfig),
+                Some(PortableFileCategory::SelandiaState),
+                None,
+            ] {
+                validate_single_language_copy(loc, format_bundle_category_badge(cat, loc))
+                    .unwrap();
+            }
+            for has_kdl in [true, false] {
+                let summary = format_bundle_preview_summary(12, 48_120, has_kdl, loc);
+                validate_single_language_copy(loc, &summary).unwrap();
+            }
+            for static_copy in [
+                tr(loc, "跨机便携迁移包与恢复", "Portable Machine Migration Bundle"),
+                tr(
+                    loc,
+                    "将可移植的用户级 Niri 模块、环境变量与桌面偏好打包为 tar.gz 迁移包（严格排除显示器、显卡渲染守护、隐私数据库与 /etc 主机配置），支持安全预览与校验后事务导入。",
+                    "Export portable user-level Niri, env, and desktop configs into a .tar.gz bundle (strictly excluding display/render guards, secrets, and /etc), with tar-slip-safe preview and KDL-validated import.",
+                ),
+                tr(loc, "导出 tar.gz 迁移包", "Export .tar.gz Bundle"),
+                tr(loc, "选择并预览迁移包", "Choose & Preview Bundle"),
+                tr(loc, "确认事务性导入", "Apply Transactional Import"),
+            ] {
+                validate_single_language_copy(loc, static_copy).unwrap();
+            }
+        }
+    }
 }

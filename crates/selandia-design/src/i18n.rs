@@ -313,6 +313,10 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "pacman",
     "AUR",
     "paru",
+    "Mirrorlist",
+    "RTT",
+    "environment.d",
+    "tar.gz",
     "Flatpak",
     "Polkit",
     "PAM",
@@ -738,6 +742,7 @@ fn is_technical_filename_or_sysctl(token: &str) -> bool {
         ".pacnew",
         ".pacsave",
         ".bak",
+        ".tar.gz",
     ];
     for ext in ALLOWED_FILE_EXTS {
         if let Some(stem) = lower.strip_suffix(ext)
@@ -1117,6 +1122,8 @@ mod tests {
             "图标主题 Papirus / Papirus-Dark / Papirus-Light 与 Fusion 控件样式",
             "显卡监控工具 nvtop 与网络诊断工具 doggo",
             "设备权限规则 65-selandia-rgb.rules 已应用",
+            "Arch Mirrorlist 测速与 RTT 延迟排序",
+            "独立配置 environment.d 与便携迁移包 selandia-bundle.tar.gz",
         ];
 
         for copy in valid_zh {

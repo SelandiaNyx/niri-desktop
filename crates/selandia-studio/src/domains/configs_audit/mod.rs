@@ -8,6 +8,8 @@
 //!     `/etc/modules-load.d/99-selandia-studio.conf` (boot auto-load) and
 //!     `/etc/modprobe.d/99-selandia-blacklist.conf` (blacklist) drop-in controls with strict
 //!     validation and critical boot/storage/input module protection.
+//!   - `"configs-user-env"`: Isolated `$XDG_CONFIG_HOME/environment.d/61-selandia-user-env.conf`
+//!     user session environment variable editor with preset hints and atomic `0600` persistence.
 //! - **Sub-tab `"editor"` (`config_editor.rs`)**:
 //!   - `"configs-editor"`: 3-category (`NiriModules` / `DesktopApps` / `ReadOnlySystemEtc`)
 //!     configuration editor with cross-category search, unified diff preview, syntax validation,
@@ -20,6 +22,8 @@
 //!   - `"kdl-snapshots"`: KDL point-in-time snapshot manager & transactional factory defaults.
 //!   - `"config-backups-history"`: Local `.bak` archive browser under
 //!     `$XDG_STATE_HOME/selandia-niri/config-backups/` with content preview & safe pruning.
+//!   - `"configs-portable-bundle"`: Portable `.tar.gz` migration bundle exporter, tar-slip-safe
+//!     previewer, and `niri validate -c` + backup-protected transactional importer.
 //!
 //! - **Explicitly does NOT touch**: `domains/mod.rs`, `window.rs`, Domains 1–9, or `selandia-sys`.
 //! - **Fault-isolation & safety boundaries**: Each sub-tab owns an isolated `gtk4::ScrolledWindow`
@@ -236,7 +240,7 @@ pub fn build_configs_audit_domain(
     let pane = build_subtab_workspace(&subtabs);
     outer_box.append(&pane.container);
 
-    // Sub-tab 1 ("kernel"): Quick Kernel Tunables + Kernel Modules Inspector & Drop-Ins
+    // Sub-tab 1 ("kernel"): Quick Kernel Tunables + Kernel Modules + Isolated Session Env
     let tune_card = kernel_modules::build_kernel_tunables_card(runtime, coord, &hooks, loc);
     coord.register_card_in_subtab(
         "kernel-tunables",
@@ -256,6 +260,16 @@ pub fn build_configs_audit_domain(
         &kmod_card,
     );
     kernel_page.append(&kmod_card);
+
+    let user_env_card = kernel_modules::build_user_env_card(runtime, coord, &hooks, loc);
+    coord.register_card_in_subtab(
+        "configs-user-env",
+        &pane.switch_to,
+        "kernel",
+        &kernel_scroller,
+        &user_env_card,
+    );
+    kernel_page.append(&user_env_card);
 
     // Sub-tab 2 ("editor"): Full-OS Categorized Configuration Editor
     let ed_card = config_editor::build_config_editor_card(runtime, coord, &hooks, &editor_page, loc);
@@ -289,7 +303,7 @@ pub fn build_configs_audit_domain(
     );
     audit_page.append(&pacnew_card);
 
-    // Sub-tab 4 ("backup"): KDL Snapshots + Factory Defaults + Config Backup Archive
+    // Sub-tab 4 ("backup"): KDL Snapshots + Factory Defaults + Config Backup Archive + Portable Bundle
     let snap_card =
         backup_reset::build_snapshots_and_factory_card(runtime, initial, coord, &hooks, loc);
     coord.register_card_in_subtab(
@@ -310,6 +324,16 @@ pub fn build_configs_audit_domain(
         &bak_archive_card,
     );
     backup_page.append(&bak_archive_card);
+
+    let bundle_card = backup_reset::build_portable_bundle_card(runtime, coord, &hooks, loc);
+    coord.register_card_in_subtab(
+        "configs-portable-bundle",
+        &pane.switch_to,
+        "backup",
+        &backup_scroller,
+        &bundle_card,
+    );
+    backup_page.append(&bundle_card);
 
     outer_scroller
 }
