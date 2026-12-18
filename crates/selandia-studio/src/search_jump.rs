@@ -705,12 +705,30 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::PackagesSecurity,
+            card_id: "pkg-flatpak-sandbox",
+            zh: "Flatpak 应用与沙盒权限控制",
+            en: "Flatpak Apps & Sandbox Permissions",
+            sub_zh: "可视化切换 Flatpak 应用的网络、Wayland、X11、GPU DRI、音频、蓝牙与文件系统权限覆写",
+            sub_en: "Visually toggle Flatpak network, Wayland, X11, GPU DRI, audio, Bluetooth, and filesystem sandbox overrides",
+            kw: "flatpak flatseal sandbox permissions override network wayland x11 dri gpu bluetooth home host reset update uninstall 沙盒 权限 覆写 沙盒权限 卸载 更新",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PackagesSecurity,
             card_id: "pkg-containers",
             zh: "容器与虚拟化环境控制",
             en: "Containers & Virtualization Engines",
             sub_zh: "查看并一键启停 Docker、Podman、Waydroid 与 Libvirt/KVM 服务运行状态",
             sub_en: "Monitor and start or stop Docker, Podman, Waydroid, and Libvirt/KVM services via Polkit",
             kw: "docker podman waydroid libvirt kvm containers virtualization start stop 容器 虚拟机 启停",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PackagesSecurity,
+            card_id: "pkg-live-containers",
+            zh: "实时容器管理与 Waydroid 应用启动器",
+            en: "Live Containers & Waydroid Apps Launcher",
+            sub_zh: "启停或重启 Docker 与 Podman 容器、查看最近 80 行运行日志，并快速启动 Waydroid Android 应用",
+            sub_en: "Start, stop, or restart Docker/Podman containers, inspect 80-line logs, and launch Waydroid Android apps",
+            kw: "docker podman container live logs start stop restart waydroid android apps launcher 容器 日志 启动 停止 重启 安卓 应用",
         },
         StaticCardSpec {
             tab: StudioTab::PackagesSecurity,
@@ -1110,6 +1128,10 @@ mod tests {
             ("多屏壁纸分配", "wallpapers-output-assign"),
             ("multi display assignment", "wallpapers-output-assign"),
             ("智能遮挡暂停", "wallpapers-smart-policies"),
+            // Wave 5 Track 1: Flatpak Sandbox & Live Docker/Podman + Waydroid Launcher
+            ("flatpak 沙盒权限", "pkg-flatpak-sandbox"),
+            ("docker podman 日志", "pkg-live-containers"),
+            ("waydroid android 应用", "pkg-live-containers"),
         ] {
             let hits = search_jump_catalog(&catalog, query, 5);
             assert!(

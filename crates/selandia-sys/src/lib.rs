@@ -32,6 +32,7 @@ pub mod db;
 pub mod dbus_services;
 pub mod deep_kernel;
 pub mod desktop_appearance;
+pub mod flatpak_containers;
 pub mod hardware;
 pub mod hardware_control;
 pub mod input_devices;
@@ -184,6 +185,20 @@ pub use desktop_appearance::{
     scan_icon_and_cursor_themes_in, split_gtk_font_name, validate_cursor_size,
     validate_font_family_name, validate_font_size_pt, validate_theme_id, visible_icon_themes,
     write_gtk_settings_ini_at,
+};
+pub use flatpak_containers::{
+    ContainerAction, ContainerRuntime, ContainerState, DetachedLaunchSpec, FlatpakAppInfo,
+    FlatpakAppsReport, FlatpakPermission, FlatpakPermissions, FlatpakScope, LiveContainerInfo,
+    LiveContainersReport, WaydroidAppInfo, WaydroidAppsReport, WaydroidSessionStatus,
+    build_flatpak_launch_spec, build_flatpak_override_args, build_waydroid_launch_spec,
+    control_container, default_waydroid_icons_dir, launch_flatpak_app, launch_waydroid_app,
+    parse_docker_ps_json_lines, parse_flatpak_list_output, parse_flatpak_permissions,
+    parse_podman_ps_json, parse_waydroid_app_list_output, parse_waydroid_status_output,
+    probe_flatpak_apps, probe_flatpak_permissions, probe_live_containers, probe_waydroid_apps,
+    probe_waydroid_session_status, read_container_logs, reset_flatpak_overrides,
+    sanitize_container_logs, sanitize_terminal_text, set_flatpak_permission,
+    uninstall_flatpak_app, update_all_flatpaks, validate_android_package_name,
+    validate_container_id_or_name, validate_flatpak_app_id,
 };
 pub use hardware::{
     CpuTelemetry, DRM_IOCTL_XE_DEVICE_QUERY, DiskTelemetry, GpuDeviceInfo, GpuEngineUtilization,

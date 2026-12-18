@@ -301,6 +301,7 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "Docker",
     "Podman",
     "Waydroid",
+    "Android",
     "LXC",
     "cgroup",
     "cpuset",
@@ -384,6 +385,7 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "Vulkan",
     "OpenGL",
     "DRM",
+    "DRI",
     "Mesa",
     // Color Science, Formats & AI
     "OKLCH",

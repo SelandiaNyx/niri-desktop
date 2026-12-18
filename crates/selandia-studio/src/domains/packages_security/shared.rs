@@ -73,7 +73,7 @@ pub(super) type VoidHook = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 pub(super) type ReportHook = Rc<RefCell<Option<Rc<dyn Fn(ArchPackageReport)>>>>;
 
 /// Weakly coupled cross-card refresh callbacks so a mutation in one sub-tab keeps sibling cards
-/// (Store, Repo Search, Summary, Installed Browser, Firewall/Ports) consistent without tight loops.
+/// (Store, Repo Search, Summary, Installed Browser, Firewall/Ports, Live Containers) consistent without tight loops.
 #[derive(Clone)]
 pub(super) struct DomainSyncHooks {
     pub hero_badge: gtk4::Label,
@@ -82,6 +82,7 @@ pub(super) struct DomainSyncHooks {
     pub refresh_browser_ui: VoidHook,
     pub refresh_inventory_ui: ReportHook,
     pub refresh_ports_rules: VoidHook,
+    pub refresh_live_containers_ui: VoidHook,
 }
 
 impl DomainSyncHooks {
@@ -93,6 +94,7 @@ impl DomainSyncHooks {
             refresh_browser_ui: Rc::new(RefCell::new(None)),
             refresh_inventory_ui: Rc::new(RefCell::new(None)),
             refresh_ports_rules: Rc::new(RefCell::new(None)),
+            refresh_live_containers_ui: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -126,6 +128,13 @@ impl DomainSyncHooks {
 
     pub fn trigger_ports_rules(&self) {
         let cb = self.refresh_ports_rules.borrow().clone();
+        if let Some(f) = cb {
+            f();
+        }
+    }
+
+    pub fn trigger_live_containers(&self) {
+        let cb = self.refresh_live_containers_ui.borrow().clone();
         if let Some(f) = cb {
             f();
         }

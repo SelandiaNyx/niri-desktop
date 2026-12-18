@@ -3,12 +3,14 @@
 //! - Sub-tab `"store"` (`app_store.rs`): Curated Everyday GUI App Store (`"pkg-app-store"`)
 //! - Sub-tab `"repo"` (`repo_upgrade.rs`): One-Click Snapper + `pacman -Syu` Upgrade & Live
 //!   Arch/AUR Search (`"pkg-repo-search"`) + Package Summary & Maintenance (`"pkg-inventory"`)
-//! - Sub-tab `"installed"` (`installed_autostart.rs`): Unified Desktop Apps, XDG Autostart,
-//!   Per-App GPU/CPU Controls & All Installed Arch Packages (`"pkg-browser"`)
+//! - Sub-tab `"installed"` (`installed_autostart.rs` + `flatpak_sandbox.rs`): Unified Desktop
+//!   Apps, XDG Autostart, Per-App GPU/CPU Controls & All Installed Arch Packages (`"pkg-browser"`)
+//!   + Flatseal-Style Flatpak Apps & Visual Sandbox Permissions (`"pkg-flatpak-sandbox"`)
 //! - Sub-tab `"firewall"` (`firewall_ports.rs`): Host Firewall Toggle & Security Shield
 //!   (`"pkg-security"`) + Live Listening Ports & Visual Firewall Rules (`"pkg-ports-rules"`)
 //! - Sub-tab `"containers"` (`containers.rs`): `Docker` / `Podman` / `Waydroid` / `Libvirt`
-//!   Polkit Runtime Controls (`"pkg-containers"`)
+//!   Polkit Runtime Controls (`"pkg-containers"`) + Live Containers & Waydroid Apps Launcher
+//!   (`"pkg-live-containers"`)
 //!
 //! - **Does NOT own**: `domains/mod.rs`, `search_jump.rs`, `window.rs`, or `selandia-sys`.
 //! - **Fault isolation**: Each sub-tab owns its own `gtk4::ScrolledWindow` created via
@@ -18,6 +20,7 @@
 mod app_store;
 mod containers;
 mod firewall_ports;
+mod flatpak_sandbox;
 mod installed_autostart;
 mod repo_upgrade;
 mod shared;
@@ -32,8 +35,9 @@ use selandia_sys::{
 };
 
 use self::app_store::build_app_store_card;
-use self::containers::build_containers_card;
+use self::containers::{build_containers_card, build_live_containers_card};
 use self::firewall_ports::{build_ports_rules_card, build_security_card};
+use self::flatpak_sandbox::build_flatpak_sandbox_card;
 use self::installed_autostart::build_installed_browser_card;
 use self::repo_upgrade::{build_inventory_card, build_repo_search_card};
 use self::shared::{AppControlShared, DomainSyncHooks, format_hero_pkg_badge};
@@ -191,7 +195,7 @@ pub fn build_packages_security_domain(
     );
     repo_page.append(&inv_card);
 
-    // Sub-tab 3: "installed" -> "pkg-browser"
+    // Sub-tab 3: "installed" -> "pkg-browser" + "pkg-flatpak-sandbox"
     let browser_card = build_installed_browser_card(runtime, coord, &shared, &hooks, loc);
     coord.register_card_in_subtab(
         "pkg-browser",
@@ -201,6 +205,16 @@ pub fn build_packages_security_domain(
         &browser_card,
     );
     installed_page.append(&browser_card);
+
+    let flatpak_card = build_flatpak_sandbox_card(runtime, coord, &shared, &hooks, loc);
+    coord.register_card_in_subtab(
+        "pkg-flatpak-sandbox",
+        &pane.switch_to,
+        "installed",
+        &installed_scroller,
+        &flatpak_card,
+    );
+    installed_page.append(&flatpak_card);
 
     // Sub-tab 4: "firewall" -> "pkg-security" + "pkg-ports-rules"
     let sec_card = build_security_card(runtime, initial, coord, &hooks, loc);
@@ -223,8 +237,8 @@ pub fn build_packages_security_domain(
     );
     firewall_page.append(&ports_card);
 
-    // Sub-tab 5: "containers" -> "pkg-containers"
-    let virt_card = build_containers_card(runtime, initial, coord, &shared, loc);
+    // Sub-tab 5: "containers" -> "pkg-containers" + "pkg-live-containers"
+    let virt_card = build_containers_card(runtime, initial, coord, &shared, &hooks, loc);
     coord.register_card_in_subtab(
         "pkg-containers",
         &pane.switch_to,
@@ -233,6 +247,16 @@ pub fn build_packages_security_domain(
         &virt_card,
     );
     containers_page.append(&virt_card);
+
+    let live_virt_card = build_live_containers_card(runtime, initial, coord, &shared, &hooks, loc);
+    coord.register_card_in_subtab(
+        "pkg-live-containers",
+        &pane.switch_to,
+        "containers",
+        &containers_scroller,
+        &live_virt_card,
+    );
+    containers_page.append(&live_virt_card);
 
     outer_scroller
 }
@@ -245,18 +269,28 @@ mod tests {
     use selandia_design::{tr, validate_single_language_copy};
     use selandia_ipc::UiLocale;
     use selandia_sys::{
-        AutostartEntry, CpuTopologyInfo, CuratedAppCategory, DesktopAppEntry, FirewallBackendKind,
-        ListeningPortInfo, PackageOpOutcome, ProcessEntry, build_terminal_install_command,
+        AutostartEntry, ContainerRuntime, ContainerState, CpuTopologyInfo, CuratedAppCategory,
+        DesktopAppEntry, FirewallBackendKind, FlatpakAppInfo, FlatpakAppsReport,
+        FlatpakPermission, FlatpakScope, ListeningPortInfo, LiveContainerInfo,
+        PackageOpOutcome, ProcessEntry, WaydroidAppInfo, build_terminal_install_command,
         build_terminal_uninstall_command, curated_app_store_catalog,
     };
 
     use super::app_store::{
         filter_curated_apps, format_store_filter_summary, format_store_installed_badge,
     };
+    use super::containers::{
+        filter_waydroid_apps, format_container_state_label, format_live_containers_badge,
+        format_waydroid_count_badge, short_container_id,
+    };
     use super::firewall_ports::{
         FirewallPortInputError, firewall_backend_badge_text, format_listening_endpoint,
         format_ports_exposure_badges, format_process_owner, parse_firewall_port_input,
         sort_listening_ports,
+    };
+    use super::flatpak_sandbox::{
+        filter_flatpak_apps, flatpak_permission_meta, format_flatpak_count_badge,
+        format_flatpak_scope_label,
     };
     use super::installed_autostart::{
         CpuPresetKind, autostart_status_caption, cpu_preset_label, format_autostart_summary,
@@ -782,5 +816,113 @@ mod tests {
         assert!(s_exact > s_prefix && s_prefix > s_sub && s_sub > s_desc);
         assert!(score_search_match("waydroid health", &["Waydroid", "health@2.0-serv"], &["/vendor/bin/hw/android.hardware.health@2.0-service.waydroid"]).is_some());
         assert!(score_search_match("waydroid firefox", &["Waydroid"], &["/usr/bin/waydroid"]).is_none());
+    }
+
+    #[test]
+    fn flatpak_sandbox_and_live_containers_copy_and_filters_pass_strict_single_language() {
+        let flatpak_apps = vec![
+            FlatpakAppInfo {
+                app_id: "org.mozilla.firefox".into(),
+                name: "Firefox".into(),
+                version: "134.0".into(),
+                branch: "stable".into(),
+                origin: "flathub".into(),
+                scope: FlatpakScope::System,
+                size: "280 MB".into(),
+            },
+            FlatpakAppInfo {
+                app_id: "com.obsproject.Studio".into(),
+                name: "OBS Studio".into(),
+                version: "31.0".into(),
+                branch: "stable".into(),
+                origin: "flathub".into(),
+                scope: FlatpakScope::User,
+                size: "410 MB".into(),
+            },
+        ];
+        let fp_hits = filter_flatpak_apps(&flatpak_apps, "firefox");
+        assert_eq!(fp_hits.len(), 1);
+        assert_eq!(fp_hits[0].app_id, "org.mozilla.firefox");
+
+        let containers = vec![
+            LiveContainerInfo {
+                runtime: ContainerRuntime::Docker,
+                id: "550f1bdd6967abcdef".into(),
+                name: "alas".into(),
+                image: "alas-conda".into(),
+                status: "Up 2 hours".into(),
+                state: ContainerState::Running,
+                state_raw: "running".into(),
+                ports: String::new(),
+            },
+            LiveContainerInfo {
+                runtime: ContainerRuntime::Podman,
+                id: "1234".into(),
+                name: "pg-dev".into(),
+                image: "postgres:16".into(),
+                status: "Exited (0)".into(),
+                state: ContainerState::Exited,
+                state_raw: "exited".into(),
+                ports: "127.0.0.1:5432->5432/tcp".into(),
+            },
+        ];
+        assert_eq!(short_container_id(&containers[0].id), "550f1bdd6967");
+        assert_eq!(short_container_id(&containers[1].id), "1234");
+
+        let wd_apps = vec![
+            WaydroidAppInfo {
+                name: "碧蓝航线".into(),
+                package_name: "com.bilibili.azurlane".into(),
+                categories: vec!["android.intent.category.LAUNCHER".into()],
+                icon_path: None,
+            },
+            WaydroidAppInfo {
+                name: "MT管理器".into(),
+                package_name: "bin.mt.plus".into(),
+                categories: vec!["android.intent.category.LAUNCHER".into()],
+                icon_path: None,
+            },
+        ];
+        let wd_hits = filter_waydroid_apps(&wd_apps, "azurlane");
+        assert_eq!(wd_hits.len(), 1);
+        assert_eq!(wd_hits[0].package_name, "com.bilibili.azurlane");
+
+        let absent_rep = FlatpakAppsReport::default();
+        let present_rep = FlatpakAppsReport {
+            flatpak_installed: true,
+            apps: flatpak_apps,
+            error: None,
+        };
+
+        for loc in UiLocale::ALL {
+            for perm in FlatpakPermission::ALL {
+                let (_icon, title, desc) = flatpak_permission_meta(perm, loc);
+                validate_single_language_copy(loc, title)
+                    .unwrap_or_else(|e| panic!("perm title {title:?} ({loc}) -> {e}"));
+                validate_single_language_copy(loc, desc)
+                    .unwrap_or_else(|e| panic!("perm desc {desc:?} ({loc}) -> {e}"));
+            }
+            for rep in [&absent_rep, &present_rep] {
+                let badge = format_flatpak_count_badge(rep, loc);
+                validate_single_language_copy(loc, &badge)
+                    .unwrap_or_else(|e| panic!("flatpak badge {badge:?} ({loc}) -> {e}"));
+            }
+            for sc in [FlatpakScope::User, FlatpakScope::System] {
+                validate_single_language_copy(loc, format_flatpak_scope_label(sc, loc)).unwrap();
+            }
+            for st in [
+                ContainerState::Running,
+                ContainerState::Paused,
+                ContainerState::Exited,
+                ContainerState::Other,
+            ] {
+                let (_, lbl) = format_container_state_label(st, loc);
+                validate_single_language_copy(loc, lbl).unwrap();
+            }
+            validate_single_language_copy(loc, &format_live_containers_badge(&[], loc)).unwrap();
+            validate_single_language_copy(loc, &format_live_containers_badge(&containers, loc))
+                .unwrap();
+            validate_single_language_copy(loc, &format_waydroid_count_badge(12, loc)).unwrap();
+        }
     }
 }
