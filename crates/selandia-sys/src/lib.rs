@@ -48,6 +48,7 @@ pub mod systemd_ctrl;
 pub mod telemetry;
 pub mod timers_smart;
 pub mod wallpaper_engine;
+pub mod window_rules;
 pub mod wireless_battery;
 
 pub use ai::{
@@ -344,6 +345,18 @@ pub use wallpaper_engine::{
     parse_scene_properties, parse_vdf_library_paths, parse_workshop_project_dir,
     resolve_effective_fit_mode, resolve_suite_binary, scan_wallpaper_library,
     scan_wallpaper_roots_isolated, should_auto_mute_wallpaper,
+};
+pub use window_rules::{
+    CUSTOM_WINDOW_RULES_BEGIN_MARKER, CUSTOM_WINDOW_RULES_END_MARKER,
+    CUSTOM_WINDOW_RULES_FILE_HEADER, CUSTOM_WINDOW_RULES_REL_PATH, CustomWindowRule,
+    MAX_WINDOW_RULE_COLUMN_PROPORTION, MAX_WINDOW_RULE_OPACITY,
+    MIN_WINDOW_RULE_COLUMN_PROPORTION, MIN_WINDOW_RULE_OPACITY, TestNotificationDeliveryMethod,
+    TestNotificationOutcome, build_notify_send_args, clear_notification_history_from,
+    escape_kdl_string, load_custom_window_rules, load_recent_notification_history,
+    load_recent_notification_history_from, parse_custom_window_rules_from_kdl,
+    render_custom_window_rules_block, save_custom_window_rules_validated,
+    send_test_desktop_notification, upsert_custom_window_rules_in_kdl,
+    validate_custom_window_rule, validate_window_rule_regex,
 };
 pub use wireless_battery::{
     BLUEZ_MAIN_CONF_PATH, PERIPHERAL_UDEV_RULES_PATH, RAZER_HIDRAW_BUF_LEN, RAZER_REPORT_LEN,

@@ -634,6 +634,18 @@ impl ConfigFilesManager {
                 "Studio-managed custom global keybindings isolated from core binds",
             ),
             mk(
+                "niri.custom_window_rules",
+                ConfigCategory::NiriModules,
+                ConfigSyntaxKind::Kdl,
+                self.niri_dir.join("conf/custom-window-rules.kdl"),
+                false,
+                false,
+                "Studio 自定义窗口规则",
+                "Studio Custom Window Rules",
+                "由 Studio 独立托管的桌面应用窗口行为、透明度与隐私规则",
+                "Studio-managed per-application window behavior, opacity, and privacy rules",
+            ),
+            mk(
                 "niri.local",
                 ConfigCategory::NiriModules,
                 ConfigSyntaxKind::Kdl,
@@ -1754,6 +1766,11 @@ mod tests {
 
         fs::write(niri_dir.join("conf/render-guard.kdl"), "// render guard\n").unwrap();
         fs::write(niri_dir.join("conf/custom-binds.kdl"), "// custom binds\n").unwrap();
+        fs::write(
+            niri_dir.join("conf/custom-window-rules.kdl"),
+            "// custom window rules\n",
+        )
+        .unwrap();
         fs::write(niri_dir.join("conf/local.kdl"), "// local overrides\n").unwrap();
         fs::write(
             xdg_dir.join("fish/config.fish"),
@@ -1820,6 +1837,12 @@ mod tests {
             e.id == "niri.custom_binds"
                 && e.category == ConfigCategory::NiriModules
                 && e.path == niri_dir.join("conf/custom-binds.kdl")
+                && e.exists
+        }));
+        assert!(cat.iter().any(|e| {
+            e.id == "niri.custom_window_rules"
+                && e.category == ConfigCategory::NiriModules
+                && e.path == niri_dir.join("conf/custom-window-rules.kdl")
                 && e.exists
         }));
         assert!(cat.iter().any(|e| e.id == "niri.local" && e.exists));

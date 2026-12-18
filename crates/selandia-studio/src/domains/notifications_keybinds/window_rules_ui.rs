@@ -1,0 +1,1242 @@
+//! Domain 9 Sub-Tab 3 (`"window-rules"`) — Visual Niri Custom Window Rules Builder
+//! (`"niri-window-rules"`).
+//!
+//! - **What this file owns**:
+//!   Structured visual builder and CRUD list for per-application Niri window rules persisted in
+//!   the isolated edge config `niri/conf/custom-window-rules.kdl` (`CustomWindowRule`,
+//!   `load_custom_window_rules`, `save_custom_window_rules_validated`):
+//!   - Application ID regex (`app_id_regex`) & optional window title regex (`title_regex`)
+//!   - Floating, maximized, fullscreen, and screencast privacy block-out (`block-out-from`) toggles
+//!   - Window opacity (`0.20..=1.00`) and default column width proportion (`0.20..=1.00`) sliders
+//!   - Target workspace placement (`open_on_workspace`)
+//!   - Live regex validation, edit/toggle/delete lifecycle, staged `niri validate -c` gate, and
+//!     automatic `NiriAction::LoadConfigFile` hot reload.
+//! - **Explicitly does NOT touch**: `conf/windows.kdl`, `conf/window-rules-games.kdl`,
+//!   `conf/custom-binds.kdl`, or notification rules (`notif_rules.rs`, `keybinds_matrix.rs`).
+//! - **Fault-isolation & safety boundaries**: User-entered rule names, regex patterns, and
+//!   workspace labels carry `.nyx-user-content`; `read_only_mode` disables all write controls.
+
+use std::cell::{Cell, RefCell};
+use std::path::Path;
+use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gtk4::prelude::*;
+use selandia_design::tr;
+use selandia_ipc::UiLocale;
+use selandia_sys::{
+    CustomWindowRule, MAX_WINDOW_RULE_COLUMN_PROPORTION, MAX_WINDOW_RULE_OPACITY,
+    MIN_WINDOW_RULE_COLUMN_PROPORTION, MIN_WINDOW_RULE_OPACITY, NiriAction,
+    load_custom_window_rules, save_custom_window_rules_validated, validate_custom_window_rule,
+    validate_window_rule_regex,
+};
+
+use crate::domains::{
+    DomainCoordinator, build_section_card, clear_box_children, configure_ellipsize,
+    make_pill_button, set_pointer,
+};
+use crate::runtime::StudioRuntime;
+
+fn format_rules_badge(rules: &[CustomWindowRule], loc: UiLocale) -> String {
+    let enabled_count = rules.iter().filter(|r| r.enabled).count();
+    if loc.is_zh() {
+        format!("{enabled_count} / {} 条已启用", rules.len())
+    } else {
+        format!("{enabled_count} / {} Active", rules.len())
+    }
+}
+
+fn format_opacity_badge(opacity: f32, loc: UiLocale) -> String {
+    let pct = (opacity.clamp(MIN_WINDOW_RULE_OPACITY, MAX_WINDOW_RULE_OPACITY) * 100.0).round() as u32;
+    if loc.is_zh() {
+        format!("透明度 {pct}%")
+    } else {
+        format!("Opacity {pct}%")
+    }
+}
+
+fn format_width_badge(prop: f32, loc: UiLocale) -> String {
+    let pct = (prop.clamp(
+        MIN_WINDOW_RULE_COLUMN_PROPORTION,
+        MAX_WINDOW_RULE_COLUMN_PROPORTION,
+    ) * 100.0)
+        .round() as u32;
+    if loc.is_zh() {
+        format!("列宽 {pct}%")
+    } else {
+        format!("Width {pct}%")
+    }
+}
+
+fn make_labeled_switch(
+    label_txt: &str,
+    tooltip: &str,
+    read_only: bool,
+    ro_tip: &str,
+) -> (gtk4::Box, gtk4::Switch) {
+    let box_w = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let lbl = gtk4::Label::new(Some(label_txt));
+    lbl.add_css_class("nyx-caption");
+    let sw = gtk4::Switch::builder()
+        .active(false)
+        .valign(gtk4::Align::Center)
+        .build();
+    sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[lbl.upcast_ref()])]);
+    sw.set_tooltip_text(Some(if read_only { ro_tip } else { tooltip }));
+    sw.set_sensitive(!read_only);
+    set_pointer(&sw);
+    box_w.append(&lbl);
+    box_w.append(&sw);
+    (box_w, sw)
+}
+
+/// Build Card `"niri-window-rules"` for Sub-Tab 3 (`"window-rules"`).
+pub(super) fn build_window_rules_card(
+    runtime: &StudioRuntime,
+    coord: &DomainCoordinator,
+    loc: UiLocale,
+) -> gtk4::Box {
+    let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
+    let (card, hdr, body) = build_section_card(
+        tr(loc, "Niri 应用窗口规则可视化构建", "Visual Niri Custom Window Rules"),
+        Some(tr(
+            loc,
+            "按应用标识与标题正则定制悬浮、最大化、全屏、透明度、列宽比例、目标工作区与防录屏隐私屏蔽，写入 custom-window-rules.kdl 前自动校验语法。",
+            "Customize per-app floating, maximized, fullscreen, opacity, column width, workspace placement, and screencast privacy block-out in custom-window-rules.kdl with niri validate gating.",
+        )),
+    );
+
+    let file_badge = gtk4::Label::new(Some("custom-window-rules.kdl"));
+    file_badge.add_css_class("nyx-badge");
+    hdr.append(&file_badge);
+
+    let niri_root_cfg = runtime.niri_root_config.clone();
+    let niri_dir = niri_root_cfg
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let rules_state: Rc<RefCell<Vec<CustomWindowRule>>> =
+        Rc::new(RefCell::new(load_custom_window_rules(&niri_dir)));
+    let editing_rule_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let save_busy = Rc::new(Cell::new(false));
+
+    let count_badge = gtk4::Label::new(Some(&format_rules_badge(&rules_state.borrow(), loc)));
+    count_badge.add_css_class("nyx-badge");
+    count_badge.add_css_class("nyx-badge-accent");
+    count_badge.add_css_class("nyx-tabular");
+    hdr.append(&count_badge);
+
+    // Builder Subcard
+    let builder_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    builder_box.add_css_class("nyx-subcard");
+
+    let builder_title = gtk4::Label::new(Some(tr(
+        loc,
+        "新建或编辑应用窗口规则",
+        "Create or Edit Application Window Rule",
+    )));
+    builder_title.add_css_class("nyx-nav-title");
+    builder_title.set_halign(gtk4::Align::Start);
+    builder_box.append(&builder_title);
+
+    // Row 1: Matchers & Workspace
+    let match_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    match_row.set_hexpand(true);
+
+    let name_entry = gtk4::Entry::builder()
+        .placeholder_text(tr(loc, "规则名称（可选）", "Rule name (optional)"))
+        .hexpand(true)
+        .build();
+    name_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "窗口规则名称",
+        "Window rule name",
+    ))]);
+
+    let app_id_entry = gtk4::Entry::builder()
+        .placeholder_text(tr(
+            loc,
+            "应用标识正则（必填，如：^Alacritty$）",
+            "App ID regex (required, e.g. ^firefox$)",
+        ))
+        .hexpand(true)
+        .build();
+    app_id_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "应用标识正则",
+        "Application ID regex",
+    ))]);
+
+    let title_entry = gtk4::Entry::builder()
+        .placeholder_text(tr(
+            loc,
+            "窗口标题正则（可选，如：^画中画$）",
+            "Title regex (optional, e.g. ^Picture)",
+        ))
+        .hexpand(true)
+        .build();
+    title_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "窗口标题正则",
+        "Window title regex",
+    ))]);
+
+    let workspace_entry = gtk4::Entry::builder()
+        .placeholder_text(tr(
+            loc,
+            "打开工作区（可选，如：2）",
+            "Workspace (optional, e.g. work or 2)",
+        ))
+        .width_chars(18)
+        .build();
+    workspace_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "目标工作区",
+        "Target workspace",
+    ))]);
+
+    if runtime.read_only_mode {
+        for e in [&name_entry, &app_id_entry, &title_entry, &workspace_entry] {
+            e.set_sensitive(false);
+            e.set_tooltip_text(Some(ro_tip));
+        }
+    }
+
+    match_row.append(&name_entry);
+    match_row.append(&app_id_entry);
+    match_row.append(&title_entry);
+    match_row.append(&workspace_entry);
+    builder_box.append(&match_row);
+
+    // Row 2: Behavior & Privacy Switches
+    let switches_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
+    switches_row.set_hexpand(true);
+
+    let (float_box, floating_sw) = make_labeled_switch(
+        tr(loc, "默认悬浮", "Open Floating"),
+        tr(
+            loc,
+            "新打开窗口默认以悬浮窗口模式显示",
+            "Open matching windows in floating mode by default",
+        ),
+        runtime.read_only_mode,
+        ro_tip,
+    );
+    let (max_box, maximized_sw) = make_labeled_switch(
+        tr(loc, "默认最大化", "Open Maximized"),
+        tr(
+            loc,
+            "新打开窗口自动最大化列宽",
+            "Automatically maximize matching windows on open",
+        ),
+        runtime.read_only_mode,
+        ro_tip,
+    );
+    let (full_box, fullscreen_sw) = make_labeled_switch(
+        tr(loc, "默认全屏", "Open Fullscreen"),
+        tr(
+            loc,
+            "新打开窗口自动进入全屏独占模式",
+            "Automatically open matching windows in fullscreen mode",
+        ),
+        runtime.read_only_mode,
+        ro_tip,
+    );
+    let (priv_box, privacy_sw) = make_labeled_switch(
+        tr(loc, "防录屏隐私屏蔽", "Block from Screencast"),
+        tr(
+            loc,
+            "在屏幕录制、远程共享与全局截图中自动遮蔽此应用内容",
+            "Hide matching windows from screen recordings, screencasts, and screen captures",
+        ),
+        runtime.read_only_mode,
+        ro_tip,
+    );
+
+    switches_row.append(&float_box);
+    switches_row.append(&max_box);
+    switches_row.append(&full_box);
+    switches_row.append(&priv_box);
+    builder_box.append(&switches_row);
+
+    // Row 3: Opacity & Column Width Proportion Sliders
+    let sliders_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
+    sliders_row.set_hexpand(true);
+
+    let (op_toggle_box, opacity_sw) = make_labeled_switch(
+        tr(loc, "自定义透明度", "Custom Opacity"),
+        tr(loc, "启用窗口透明度覆盖", "Override window opacity"),
+        runtime.read_only_mode,
+        ro_tip,
+    );
+    let opacity_adj = gtk4::Adjustment::new(0.90, 0.20, 1.00, 0.05, 0.10, 0.0);
+    let opacity_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&opacity_adj));
+    opacity_scale.add_css_class("nyx-tactile-slider");
+    opacity_scale.set_draw_value(false);
+    opacity_scale.set_hexpand(true);
+    opacity_scale.set_sensitive(false);
+    opacity_scale.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "窗口透明度数值",
+        "Window opacity value",
+    ))]);
+    set_pointer(&opacity_scale);
+    let opacity_ro = gtk4::Label::new(Some("0.90"));
+    opacity_ro.add_css_class("nyx-metric-sm");
+    opacity_ro.set_width_chars(5);
+
+    {
+        let sc = opacity_scale.clone();
+        let ro = runtime.read_only_mode;
+        opacity_sw.connect_state_set(move |_, active| {
+            sc.set_sensitive(!ro && active);
+            glib::Propagation::Proceed
+        });
+    }
+    {
+        let lbl = opacity_ro.clone();
+        opacity_scale.connect_value_changed(move |sc| {
+            let v = ((sc.value() * 20.0).round() / 20.0).clamp(0.20, 1.00);
+            lbl.set_text(&format!("{v:.2}"));
+        });
+    }
+
+    let (width_toggle_box, width_sw) = make_labeled_switch(
+        tr(loc, "默认列宽比例", "Column Width"),
+        tr(
+            loc,
+            "覆盖平铺列默认宽度比例",
+            "Override default tiling column width proportion",
+        ),
+        runtime.read_only_mode,
+        ro_tip,
+    );
+    let width_adj = gtk4::Adjustment::new(0.50, 0.20, 1.00, 0.05, 0.10, 0.0);
+    let width_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&width_adj));
+    width_scale.add_css_class("nyx-tactile-slider");
+    width_scale.set_draw_value(false);
+    width_scale.set_hexpand(true);
+    width_scale.set_sensitive(false);
+    width_scale.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "默认列宽比例数值",
+        "Default column width proportion",
+    ))]);
+    set_pointer(&width_scale);
+    let width_ro = gtk4::Label::new(Some("0.50"));
+    width_ro.add_css_class("nyx-metric-sm");
+    width_ro.set_width_chars(5);
+
+    {
+        let sc = width_scale.clone();
+        let ro = runtime.read_only_mode;
+        width_sw.connect_state_set(move |_, active| {
+            sc.set_sensitive(!ro && active);
+            glib::Propagation::Proceed
+        });
+    }
+    {
+        let lbl = width_ro.clone();
+        width_scale.connect_value_changed(move |sc| {
+            let v = ((sc.value() * 20.0).round() / 20.0).clamp(0.20, 1.00);
+            lbl.set_text(&format!("{v:.2}"));
+        });
+    }
+
+    sliders_row.append(&op_toggle_box);
+    sliders_row.append(&opacity_scale);
+    sliders_row.append(&opacity_ro);
+    sliders_row.append(&width_toggle_box);
+    sliders_row.append(&width_scale);
+    sliders_row.append(&width_ro);
+    builder_box.append(&sliders_row);
+
+    // Row 4: Status & Submit/Cancel
+    let action_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let default_hint = tr(
+        loc,
+        "修改仅写入独立的 custom-window-rules.kdl，并通过 Niri 语法校验后热重载生效。",
+        "Persisted exclusively in isolated custom-window-rules.kdl and hot-reloaded after niri validate passes.",
+    );
+    let status_lbl = gtk4::Label::new(Some(default_hint));
+    status_lbl.add_css_class("nyx-caption");
+    status_lbl.set_hexpand(true);
+    status_lbl.set_halign(gtk4::Align::Start);
+    status_lbl.set_xalign(0.0);
+    status_lbl.set_wrap(true);
+
+    let btn_cancel_edit = make_pill_button(tr(loc, "取消编辑", "Cancel Edit"), false);
+    btn_cancel_edit.set_visible(false);
+
+    let btn_save_rule = make_pill_button(tr(loc, "校验并添加规则", "Validate & Add Rule"), true);
+    if runtime.read_only_mode {
+        btn_save_rule.set_sensitive(false);
+        btn_save_rule.set_tooltip_text(Some(ro_tip));
+    }
+
+    action_row.append(&status_lbl);
+    action_row.append(&btn_cancel_edit);
+    action_row.append(&btn_save_rule);
+    builder_box.append(&action_row);
+
+    body.append(&builder_box);
+
+    // Rules List
+    let rules_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    rules_list_box.set_hexpand(true);
+    body.append(&rules_list_box);
+
+    let reset_form_fn: Rc<dyn Fn()> = {
+        let edit_id = Rc::clone(&editing_rule_id);
+        let ne = name_entry.clone();
+        let ae = app_id_entry.clone();
+        let te = title_entry.clone();
+        let wse = workspace_entry.clone();
+        let fl = floating_sw.clone();
+        let mx = maximized_sw.clone();
+        let fs = fullscreen_sw.clone();
+        let pr = privacy_sw.clone();
+        let op_sw = opacity_sw.clone();
+        let op_sc = opacity_scale.clone();
+        let op_r = opacity_ro.clone();
+        let wd_sw = width_sw.clone();
+        let wd_sc = width_scale.clone();
+        let wd_r = width_ro.clone();
+        let b_save = btn_save_rule.clone();
+        let b_cancel = btn_cancel_edit.clone();
+
+        Rc::new(move || {
+            *edit_id.borrow_mut() = None;
+            ne.set_text("");
+            ae.set_text("");
+            te.set_text("");
+            wse.set_text("");
+            ae.remove_css_class("error");
+            te.remove_css_class("error");
+            fl.set_active(false);
+            mx.set_active(false);
+            fs.set_active(false);
+            pr.set_active(false);
+            op_sw.set_active(false);
+            op_sc.set_value(0.90);
+            op_sc.set_sensitive(false);
+            op_r.set_text("0.90");
+            wd_sw.set_active(false);
+            wd_sc.set_value(0.50);
+            wd_sc.set_sensitive(false);
+            wd_r.set_text("0.50");
+            b_save.set_label(tr(loc, "校验并添加规则", "Validate & Add Rule"));
+            b_cancel.set_visible(false);
+        })
+    };
+
+    {
+        let rst = Rc::clone(&reset_form_fn);
+        let st = status_lbl.clone();
+        btn_cancel_edit.connect_clicked(move |_| {
+            rst();
+            st.remove_css_class("error");
+            st.set_text(default_hint);
+        });
+    }
+
+    // Live regex feedback on app_id_entry and title_entry
+    {
+        let ae_v = app_id_entry.clone();
+        let te_v = title_entry.clone();
+        let st_v = status_lbl.clone();
+        let btn_v = btn_save_rule.clone();
+        let ro_v = runtime.read_only_mode;
+        let busy_v = Rc::clone(&save_busy);
+
+        let validate_live: Rc<dyn Fn()> = Rc::new(move || {
+            let app_pat = ae_v.text().trim().to_string();
+            let title_pat = te_v.text().trim().to_string();
+            let app_ok = app_pat.is_empty() || validate_window_rule_regex(&app_pat).is_ok();
+            let title_ok = title_pat.is_empty() || validate_window_rule_regex(&title_pat).is_ok();
+
+            if app_ok {
+                ae_v.remove_css_class("error");
+            } else {
+                ae_v.add_css_class("error");
+            }
+            if title_ok {
+                te_v.remove_css_class("error");
+            } else {
+                te_v.add_css_class("error");
+            }
+
+            if !app_ok || !title_ok {
+                st_v.add_css_class("error");
+                st_v.set_text(tr(
+                    loc,
+                    "窗口正则语法无效，请检查括号、方括号或重复限定符。",
+                    "Invalid regex syntax; check brackets, parentheses, or quantifiers.",
+                ));
+                btn_v.set_sensitive(false);
+            } else {
+                st_v.remove_css_class("error");
+                if !busy_v.get() {
+                    st_v.set_text(default_hint);
+                }
+                btn_v.set_sensitive(!ro_v && !busy_v.get() && !app_pat.is_empty());
+            }
+        });
+        validate_live();
+        {
+            let v = Rc::clone(&validate_live);
+            app_id_entry.connect_changed(move |_| v());
+        }
+        {
+            let v = Rc::clone(&validate_live);
+            title_entry.connect_changed(move |_| v());
+        }
+    }
+
+    type RebuildFn = Rc<dyn Fn()>;
+    let rebuild_slot: Rc<RefCell<Option<RebuildFn>>> = Rc::new(RefCell::new(None));
+
+    let rebuild_rules_fn: RebuildFn = {
+        let list_w = rules_list_box;
+        let state_ref = Rc::clone(&rules_state);
+        let badge_w = count_badge;
+        let rt_base = runtime.clone();
+        let coord_base = coord.clone();
+        let status_base = status_lbl.clone();
+        let busy_base = Rc::clone(&save_busy);
+        let save_btn_base = btn_save_rule.clone();
+        let slot_base = Rc::clone(&rebuild_slot);
+        let dir_base = niri_dir.clone();
+
+        let edit_id_ref = Rc::clone(&editing_rule_id);
+        let ne_edit = name_entry.clone();
+        let ae_edit = app_id_entry.clone();
+        let te_edit = title_entry.clone();
+        let wse_edit = workspace_entry.clone();
+        let fl_edit = floating_sw.clone();
+        let mx_edit = maximized_sw.clone();
+        let fs_edit = fullscreen_sw.clone();
+        let pr_edit = privacy_sw.clone();
+        let op_sw_edit = opacity_sw.clone();
+        let op_sc_edit = opacity_scale.clone();
+        let op_ro_edit = opacity_ro.clone();
+        let wd_sw_edit = width_sw.clone();
+        let wd_sc_edit = width_scale.clone();
+        let wd_ro_edit = width_ro.clone();
+        let b_cancel_edit = btn_cancel_edit;
+        let rst_edit = Rc::clone(&reset_form_fn);
+
+        Rc::new(move || {
+            clear_box_children(&list_w);
+            let snapshot = state_ref.borrow().clone();
+            badge_w.set_text(&format_rules_badge(&snapshot, loc));
+
+            if snapshot.is_empty() {
+                let empty = gtk4::Label::new(Some(tr(
+                    loc,
+                    "当前暂无自定义窗口规则，可在上方填写应用正则与窗口属性后校验添加。",
+                    "No custom window rules configured yet. Fill in an app regex and properties above.",
+                )));
+                empty.add_css_class("nyx-caption");
+                empty.set_halign(gtk4::Align::Start);
+                list_w.append(&empty);
+                return;
+            }
+
+            let ro = rt_base.read_only_mode;
+            let is_busy = busy_base.get();
+
+            for rule in snapshot {
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                row.add_css_class("nyx-stream-row");
+                row.set_hexpand(true);
+
+                let sw = gtk4::Switch::new();
+                sw.set_active(rule.enabled);
+                sw.set_valign(gtk4::Align::Center);
+                sw.update_property(&[gtk4::accessible::Property::Label(tr(
+                    loc,
+                    "启用窗口规则",
+                    "Enable window rule",
+                ))]);
+                set_pointer(&sw);
+                if ro || is_busy {
+                    sw.set_sensitive(false);
+                    if ro {
+                        sw.set_tooltip_text(Some(ro_tip));
+                    }
+                }
+
+                let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+                text_col.set_hexpand(true);
+
+                let title_str = if rule.name.trim().is_empty() {
+                    rule.app_id_regex.clone()
+                } else {
+                    rule.name.trim().to_string()
+                };
+                let t_lbl = gtk4::Label::new(Some(&title_str));
+                t_lbl.add_css_class("nyx-nav-title");
+                t_lbl.add_css_class("nyx-user-content");
+                t_lbl.set_halign(gtk4::Align::Start);
+                configure_ellipsize(&t_lbl, 40);
+                text_col.append(&t_lbl);
+
+                let pat_str = match rule.title_regex.as_deref().map(str::trim) {
+                    Some(t) if !t.is_empty() => format!("{}  |  {t}", rule.app_id_regex),
+                    _ => rule.app_id_regex.clone(),
+                };
+                let p_lbl = gtk4::Label::new(Some(&pat_str));
+                p_lbl.add_css_class("nyx-caption");
+                p_lbl.add_css_class("nyx-tabular");
+                p_lbl.add_css_class("nyx-user-content");
+                p_lbl.set_halign(gtk4::Align::Start);
+                configure_ellipsize(&p_lbl, 56);
+                text_col.append(&p_lbl);
+
+                // Feature badges row
+                let badges_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                let add_badge = |txt: &str, extra_cls: Option<&str>, user_content: bool| {
+                    let b = gtk4::Label::new(Some(txt));
+                    b.add_css_class("nyx-badge");
+                    if let Some(c) = extra_cls {
+                        b.add_css_class(c);
+                    }
+                    if user_content {
+                        b.add_css_class("nyx-user-content");
+                    }
+                    badges_row.append(&b);
+                };
+                if rule.open_floating {
+                    add_badge(tr(loc, "悬浮", "Floating"), Some("nyx-badge-accent"), false);
+                }
+                if rule.open_maximized {
+                    add_badge(tr(loc, "最大化", "Maximized"), Some("nyx-badge-accent"), false);
+                }
+                if rule.open_fullscreen {
+                    add_badge(tr(loc, "全屏", "Fullscreen"), Some("nyx-badge-accent"), false);
+                }
+                if rule.block_out_from_screencast {
+                    add_badge(
+                        tr(loc, "防录屏隐私", "Screencast Block"),
+                        Some("nyx-badge-ok"),
+                        false,
+                    );
+                }
+                if let Some(op) = rule.opacity {
+                    add_badge(&format_opacity_badge(op, loc), None, false);
+                }
+                if let Some(wp) = rule.default_column_width_proportion {
+                    add_badge(&format_width_badge(wp, loc), None, false);
+                }
+                if let Some(ref ws) = rule.open_on_workspace
+                    && !ws.trim().is_empty()
+                {
+                    add_badge(tr(loc, "指定工作区：", "Workspace:"), None, false);
+                    add_badge(ws.trim(), None, true);
+                }
+                if badges_row.first_child().is_some() {
+                    text_col.append(&badges_row);
+                }
+
+                row.append(&sw);
+                row.append(&text_col);
+
+                let edit_btn = make_pill_button(tr(loc, "编辑", "Edit"), false);
+                edit_btn.set_valign(gtk4::Align::Center);
+                if ro || is_busy {
+                    edit_btn.set_sensitive(false);
+                    if ro {
+                        edit_btn.set_tooltip_text(Some(ro_tip));
+                    }
+                }
+
+                let del_btn = gtk4::Button::with_label(tr(loc, "删除", "Delete"));
+                del_btn.add_css_class("nyx-action-danger");
+                del_btn.set_valign(gtk4::Align::Center);
+                set_pointer(&del_btn);
+                if ro || is_busy {
+                    del_btn.set_sensitive(false);
+                    if ro {
+                        del_btn.set_tooltip_text(Some(ro_tip));
+                    }
+                }
+
+                // Edit handler
+                {
+                    let rule_c = rule.clone();
+                    let eid = Rc::clone(&edit_id_ref);
+                    let ne = ne_edit.clone();
+                    let ae = ae_edit.clone();
+                    let te = te_edit.clone();
+                    let wse = wse_edit.clone();
+                    let fl = fl_edit.clone();
+                    let mx = mx_edit.clone();
+                    let fs_w = fs_edit.clone();
+                    let pr = pr_edit.clone();
+                    let op_s = op_sw_edit.clone();
+                    let op_sc = op_sc_edit.clone();
+                    let op_r = op_ro_edit.clone();
+                    let wd_s = wd_sw_edit.clone();
+                    let wd_sc = wd_sc_edit.clone();
+                    let wd_r = wd_ro_edit.clone();
+                    let b_save = save_btn_base.clone();
+                    let b_cancel = b_cancel_edit.clone();
+                    let st_lbl = status_base.clone();
+                    let ro_e = ro;
+
+                    edit_btn.connect_clicked(move |_| {
+                        if ro_e {
+                            return;
+                        }
+                        *eid.borrow_mut() = Some(rule_c.id.clone());
+                        ne.set_text(&rule_c.name);
+                        ae.set_text(&rule_c.app_id_regex);
+                        te.set_text(rule_c.title_regex.as_deref().unwrap_or(""));
+                        wse.set_text(rule_c.open_on_workspace.as_deref().unwrap_or(""));
+                        fl.set_active(rule_c.open_floating);
+                        mx.set_active(rule_c.open_maximized);
+                        fs_w.set_active(rule_c.open_fullscreen);
+                        pr.set_active(rule_c.block_out_from_screencast);
+
+                        if let Some(op) = rule_c.opacity {
+                            op_s.set_active(true);
+                            op_sc.set_sensitive(true);
+                            op_sc.set_value(f64::from(op));
+                            op_r.set_text(&format!("{op:.2}"));
+                        } else {
+                            op_s.set_active(false);
+                            op_sc.set_sensitive(false);
+                        }
+                        if let Some(wp) = rule_c.default_column_width_proportion {
+                            wd_s.set_active(true);
+                            wd_sc.set_sensitive(true);
+                            wd_sc.set_value(f64::from(wp));
+                            wd_r.set_text(&format!("{wp:.2}"));
+                        } else {
+                            wd_s.set_active(false);
+                            wd_sc.set_sensitive(false);
+                        }
+
+                        b_save.set_label(tr(loc, "校验并保存修改", "Validate & Save Changes"));
+                        b_save.set_sensitive(true);
+                        b_cancel.set_visible(true);
+                        st_lbl.remove_css_class("error");
+                        st_lbl.set_text(tr(
+                            loc,
+                            "正在编辑已选窗口规则，完成后点击校验并保存修改。",
+                            "Editing selected window rule; click Validate & Save Changes when ready.",
+                        ));
+                        let _ = ae.grab_focus();
+                    });
+                }
+
+                // Toggle enabled handler
+                {
+                    let rule_id = rule.id.clone();
+                    let st_tg = Rc::clone(&state_ref);
+                    let rt_tg = rt_base.clone();
+                    let coord_tg = coord_base.clone();
+                    let status_tg = status_base.clone();
+                    let busy_tg = Rc::clone(&busy_base);
+                    let save_tg = save_btn_base.clone();
+                    let slot_tg = Rc::clone(&slot_base);
+                    let dir_tg = dir_base.clone();
+
+                    sw.connect_state_set(move |_, enabled| {
+                        if rt_tg.read_only_mode || busy_tg.get() {
+                            return glib::Propagation::Stop;
+                        }
+                        let mut next_rules = st_tg.borrow().clone();
+                        if let Some(target) = next_rules.iter_mut().find(|r| r.id == rule_id) {
+                            target.enabled = enabled;
+                        }
+                        busy_tg.set(true);
+                        save_tg.set_sensitive(false);
+                        if let Some(ref cb) = *slot_tg.borrow() {
+                            cb();
+                        }
+
+                        let next_bg = next_rules.clone();
+                        let dir_bg = dir_tg.clone();
+                        let niri_client = rt_tg.niri.clone();
+                        let st_done = Rc::clone(&st_tg);
+                        let busy_done = Rc::clone(&busy_tg);
+                        let save_done = save_tg.clone();
+                        let status_done = status_tg.clone();
+                        let coord_done = coord_tg.clone();
+                        let slot_done = Rc::clone(&slot_tg);
+                        let rt_done = rt_tg.clone();
+
+                        coord_tg.spawn_scoped(
+                            &rt_tg,
+                            async move {
+                                save_custom_window_rules_validated(&dir_bg, &next_bg)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                if let Some(client) = niri_client {
+                                    let _ = client
+                                        .action(NiriAction::LoadConfigFile { path: None })
+                                        .await;
+                                }
+                                Ok::<Vec<CustomWindowRule>, String>(next_bg)
+                            },
+                            move |res| {
+                                busy_done.set(false);
+                                save_done.set_sensitive(!rt_done.read_only_mode);
+                                match res {
+                                    Ok(saved) => {
+                                        *st_done.borrow_mut() = saved;
+                                        status_done.remove_css_class("error");
+                                        let msg = if enabled {
+                                            tr(
+                                                loc,
+                                                "已启用应用窗口规则并刷新 Niri 配置。",
+                                                "Enabled window rule and reloaded Niri config.",
+                                            )
+                                        } else {
+                                            tr(
+                                                loc,
+                                                "已停用应用窗口规则并刷新 Niri 配置。",
+                                                "Disabled window rule and reloaded Niri config.",
+                                            )
+                                        };
+                                        status_done.set_text(msg);
+                                        coord_done.toast(msg);
+                                    }
+                                    Err(_) => {
+                                        status_done.add_css_class("error");
+                                        let msg = tr(
+                                            loc,
+                                            "更新窗口规则失败，已保留原有 custom-window-rules.kdl。",
+                                            "Failed updating window rule; custom-window-rules.kdl unchanged.",
+                                        );
+                                        status_done.set_text(msg);
+                                        coord_done.toast(msg);
+                                    }
+                                }
+                                if let Some(ref cb) = *slot_done.borrow() {
+                                    cb();
+                                }
+                            },
+                        );
+                        glib::Propagation::Proceed
+                    });
+                }
+
+                // Delete handler
+                {
+                    let rule_id = rule.id.clone();
+                    let eid_del = Rc::clone(&edit_id_ref);
+                    let rst_del = Rc::clone(&rst_edit);
+                    let st_del = Rc::clone(&state_ref);
+                    let rt_del = rt_base.clone();
+                    let coord_del = coord_base.clone();
+                    let status_del = status_base.clone();
+                    let busy_del = Rc::clone(&busy_base);
+                    let save_del = save_btn_base.clone();
+                    let slot_del = Rc::clone(&slot_base);
+                    let dir_del = dir_base.clone();
+
+                    del_btn.connect_clicked(move |_| {
+                        if rt_del.read_only_mode || busy_del.get() {
+                            return;
+                        }
+                        let mut next_rules = st_del.borrow().clone();
+                        next_rules.retain(|r| r.id != rule_id);
+                        if eid_del.borrow().as_deref() == Some(rule_id.as_str()) {
+                            rst_del();
+                        }
+
+                        busy_del.set(true);
+                        save_del.set_sensitive(false);
+                        if let Some(ref cb) = *slot_del.borrow() {
+                            cb();
+                        }
+                        status_del.remove_css_class("error");
+                        status_del.set_text(tr(
+                            loc,
+                            "正在校验并更新 custom-window-rules.kdl…",
+                            "Validating and updating custom-window-rules.kdl…",
+                        ));
+
+                        let next_bg = next_rules.clone();
+                        let dir_bg = dir_del.clone();
+                        let niri_client = rt_del.niri.clone();
+                        let st_done = Rc::clone(&st_del);
+                        let busy_done = Rc::clone(&busy_del);
+                        let save_done = save_del.clone();
+                        let status_done = status_del.clone();
+                        let coord_done = coord_del.clone();
+                        let slot_done = Rc::clone(&slot_del);
+                        let rt_done = rt_del.clone();
+
+                        coord_del.spawn_scoped(
+                            &rt_del,
+                            async move {
+                                save_custom_window_rules_validated(&dir_bg, &next_bg)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                if let Some(client) = niri_client {
+                                    let _ = client
+                                        .action(NiriAction::LoadConfigFile { path: None })
+                                        .await;
+                                }
+                                Ok::<Vec<CustomWindowRule>, String>(next_bg)
+                            },
+                            move |res| {
+                                busy_done.set(false);
+                                save_done.set_sensitive(!rt_done.read_only_mode);
+                                match res {
+                                    Ok(saved) => {
+                                        *st_done.borrow_mut() = saved;
+                                        status_done.remove_css_class("error");
+                                        let msg = tr(
+                                            loc,
+                                            "已删除窗口规则并热重载 Niri 配置。",
+                                            "Deleted window rule and reloaded Niri config.",
+                                        );
+                                        status_done.set_text(msg);
+                                        coord_done.toast(msg);
+                                    }
+                                    Err(_) => {
+                                        status_done.add_css_class("error");
+                                        let msg = tr(
+                                            loc,
+                                            "删除窗口规则失败，已保留原有 custom-window-rules.kdl。",
+                                            "Failed removing window rule; custom-window-rules.kdl unchanged.",
+                                        );
+                                        status_done.set_text(msg);
+                                        coord_done.toast(msg);
+                                    }
+                                }
+                                if let Some(ref cb) = *slot_done.borrow() {
+                                    cb();
+                                }
+                            },
+                        );
+                    });
+                }
+
+                row.append(&edit_btn);
+                row.append(&del_btn);
+                list_w.append(&row);
+            }
+        })
+    };
+    *rebuild_slot.borrow_mut() = Some(Rc::clone(&rebuild_rules_fn));
+    rebuild_rules_fn();
+
+    for entry in [&name_entry, &app_id_entry, &title_entry, &workspace_entry] {
+        let b = btn_save_rule.clone();
+        entry.connect_activate(move |_| {
+            if b.is_sensitive() {
+                b.emit_clicked();
+            }
+        });
+    }
+
+    // Add / Save Rule handler
+    {
+        let rt_s = runtime.clone();
+        let coord_s = coord.clone();
+        let state_s = Rc::clone(&rules_state);
+        let edit_id_s = Rc::clone(&editing_rule_id);
+        let busy_s = Rc::clone(&save_busy);
+        let ne = name_entry;
+        let ae = app_id_entry;
+        let te = title_entry;
+        let wse = workspace_entry;
+        let fl = floating_sw;
+        let mx = maximized_sw;
+        let fs_w = fullscreen_sw;
+        let pr = privacy_sw;
+        let op_sw = opacity_sw;
+        let op_sc = opacity_scale;
+        let wd_sw = width_sw;
+        let wd_sc = width_scale;
+        let st_lbl = status_lbl;
+        let btn_s = btn_save_rule;
+        let rst_s = reset_form_fn;
+        let rows_s = rebuild_rules_fn;
+        let dir_s = niri_dir;
+
+        btn_s.clone().connect_clicked(move |_| {
+            if rt_s.read_only_mode || busy_s.get() {
+                return;
+            }
+            ae.remove_css_class("error");
+            te.remove_css_class("error");
+
+            let app_pat = ae.text().trim().to_string();
+            if app_pat.is_empty() || validate_window_rule_regex(&app_pat).is_err() {
+                ae.add_css_class("error");
+                st_lbl.add_css_class("error");
+                let msg = tr(
+                    loc,
+                    "请填写有效的应用标识正则表达式。",
+                    "Please enter a valid application ID regex.",
+                );
+                st_lbl.set_text(msg);
+                coord_s.toast(msg);
+                return;
+            }
+            let title_pat_raw = te.text().trim().to_string();
+            if !title_pat_raw.is_empty() && validate_window_rule_regex(&title_pat_raw).is_err() {
+                te.add_css_class("error");
+                st_lbl.add_css_class("error");
+                let msg = tr(
+                    loc,
+                    "窗口标题正则表达式语法无效。",
+                    "Window title regular expression is invalid.",
+                );
+                st_lbl.set_text(msg);
+                coord_s.toast(msg);
+                return;
+            }
+
+            let editing_existing_id = edit_id_s.borrow().clone();
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis());
+            let id = editing_existing_id
+                .clone()
+                .unwrap_or_else(|| format!("winrule-{ts}"));
+            let existing_enabled = editing_existing_id
+                .as_deref()
+                .and_then(|eid| {
+                    state_s
+                        .borrow()
+                        .iter()
+                        .find(|r| r.id == eid)
+                        .map(|r| r.enabled)
+                })
+                .unwrap_or(true);
+
+            let raw_name = ne.text().trim().to_string();
+            let next_idx = state_s.borrow().len() + 1;
+            let rule_name = if !raw_name.is_empty() {
+                raw_name
+            } else if loc.is_zh() {
+                format!("窗口规则 #{next_idx:02}")
+            } else {
+                format!("Window Rule #{next_idx:02}")
+            };
+
+            let opacity = if op_sw.is_active() {
+                let v = ((op_sc.value() * 20.0).round() / 20.0)
+                    .clamp(f64::from(MIN_WINDOW_RULE_OPACITY), f64::from(MAX_WINDOW_RULE_OPACITY))
+                    as f32;
+                Some(v)
+            } else {
+                None
+            };
+            let width_prop = if wd_sw.is_active() {
+                let v = ((wd_sc.value() * 20.0).round() / 20.0).clamp(
+                    f64::from(MIN_WINDOW_RULE_COLUMN_PROPORTION),
+                    f64::from(MAX_WINDOW_RULE_COLUMN_PROPORTION),
+                ) as f32;
+                Some(v)
+            } else {
+                None
+            };
+            let ws_raw = wse.text().trim().to_string();
+
+            let candidate = CustomWindowRule {
+                id: id.clone(),
+                name: rule_name,
+                app_id_regex: app_pat,
+                title_regex: (!title_pat_raw.is_empty()).then_some(title_pat_raw),
+                open_floating: fl.is_active(),
+                open_maximized: mx.is_active(),
+                open_fullscreen: fs_w.is_active(),
+                opacity,
+                block_out_from_screencast: pr.is_active(),
+                default_column_width_proportion: width_prop,
+                open_on_workspace: (!ws_raw.is_empty()).then_some(ws_raw),
+                enabled: existing_enabled,
+            };
+
+            let validated = match validate_custom_window_rule(&candidate) {
+                Ok(v) => v,
+                Err(_) => {
+                    st_lbl.add_css_class("error");
+                    let msg = tr(
+                        loc,
+                        "窗口规则参数校验失败，请检查工作区名称或输入是否包含非法换行。",
+                        "Window rule validation failed; check workspace name or remove control characters.",
+                    );
+                    st_lbl.set_text(msg);
+                    coord_s.toast(msg);
+                    return;
+                }
+            };
+
+            let mut next_rules = state_s.borrow().clone();
+            if let Some(existing) = next_rules.iter_mut().find(|r| r.id == validated.id) {
+                *existing = validated;
+            } else {
+                next_rules.push(validated);
+            }
+
+            busy_s.set(true);
+            btn_s.set_sensitive(false);
+            rows_s();
+            st_lbl.remove_css_class("error");
+            st_lbl.set_text(tr(
+                loc,
+                "正在执行 Niri 配置语法校验并写入 custom-window-rules.kdl…",
+                "Validating Niri configuration and writing custom-window-rules.kdl…",
+            ));
+
+            let next_bg = next_rules;
+            let dir_bg = dir_s.clone();
+            let niri_client = rt_s.niri.clone();
+            let state_done = Rc::clone(&state_s);
+            let busy_done = Rc::clone(&busy_s);
+            let btn_done = btn_s.clone();
+            let st_done = st_lbl.clone();
+            let coord_done = coord_s.clone();
+            let rst_done = Rc::clone(&rst_s);
+            let rows_done = Rc::clone(&rows_s);
+            let rt_done = rt_s.clone();
+            let was_edit = editing_existing_id.is_some();
+
+            coord_s.spawn_scoped(
+                &rt_s,
+                async move {
+                    save_custom_window_rules_validated(&dir_bg, &next_bg)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if let Some(client) = niri_client {
+                        let _ = client
+                            .action(NiriAction::LoadConfigFile { path: None })
+                            .await;
+                    }
+                    Ok::<Vec<CustomWindowRule>, String>(next_bg)
+                },
+                move |res| {
+                    busy_done.set(false);
+                    btn_done.set_sensitive(!rt_done.read_only_mode);
+                    match res {
+                        Ok(saved) => {
+                            *state_done.borrow_mut() = saved;
+                            rst_done();
+                            st_done.remove_css_class("error");
+                            let msg = if was_edit {
+                                tr(
+                                    loc,
+                                    "窗口规则修改已通过校验并保存至 custom-window-rules.kdl。",
+                                    "Window rule updated, validated, and saved to custom-window-rules.kdl.",
+                                )
+                            } else {
+                                tr(
+                                    loc,
+                                    "新窗口规则已通过校验并保存至 custom-window-rules.kdl。",
+                                    "Custom window rule validated and saved to custom-window-rules.kdl.",
+                                )
+                            };
+                            st_done.set_text(msg);
+                            coord_done.toast(msg);
+                            rows_done();
+                        }
+                        Err(err) => {
+                            st_done.add_css_class("error");
+                            let err_msg = tr(
+                                loc,
+                                "Niri 配置校验失败，已拦截写入并保留原有 custom-window-rules.kdl。",
+                                "Niri config validation failed; custom-window-rules.kdl left unchanged.",
+                            );
+                            st_done.set_text(err_msg);
+                            coord_done.toast(&match loc {
+                                UiLocale::ZhCn => err_msg.to_string(),
+                                UiLocale::EnUs => format!("{err_msg} ({err})"),
+                            });
+                            rows_done();
+                        }
+                    }
+                },
+            );
+        });
+    }
+
+    card
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use selandia_design::validate_single_language_copy;
+
+    #[test]
+    fn window_rules_ui_copy_and_badges_stay_strictly_single_language() {
+        for loc in UiLocale::ALL {
+            assert_eq!(
+                validate_single_language_copy(loc, &format_rules_badge(&[], loc)),
+                Ok(())
+            );
+            assert_eq!(
+                validate_single_language_copy(loc, &format_opacity_badge(0.9, loc)),
+                Ok(())
+            );
+            assert_eq!(
+                validate_single_language_copy(loc, &format_width_badge(0.67, loc)),
+                Ok(())
+            );
+
+            for s in [
+                tr(loc, "Niri 应用窗口规则可视化构建", "Visual Niri Custom Window Rules"),
+                tr(
+                    loc,
+                    "按应用标识与标题正则定制悬浮、最大化、全屏、透明度、列宽比例、目标工作区与防录屏隐私屏蔽，写入 custom-window-rules.kdl 前自动校验语法。",
+                    "Customize per-app floating, maximized, fullscreen, opacity, column width, workspace placement, and screencast privacy block-out in custom-window-rules.kdl with niri validate gating.",
+                ),
+                tr(loc, "新建或编辑应用窗口规则", "Create or Edit Application Window Rule"),
+                tr(loc, "规则名称（可选）", "Rule name (optional)"),
+                tr(
+                    loc,
+                    "应用标识正则（必填，如：^Alacritty$）",
+                    "App ID regex (required, e.g. ^firefox$)",
+                ),
+                tr(
+                    loc,
+                    "窗口标题正则（可选，如：^画中画$）",
+                    "Title regex (optional, e.g. ^Picture)",
+                ),
+                tr(
+                    loc,
+                    "打开工作区（可选，如：2）",
+                    "Workspace (optional, e.g. work or 2)",
+                ),
+                tr(loc, "默认悬浮", "Open Floating"),
+                tr(loc, "默认最大化", "Open Maximized"),
+                tr(loc, "默认全屏", "Open Fullscreen"),
+                tr(loc, "防录屏隐私屏蔽", "Block from Screencast"),
+                tr(loc, "自定义透明度", "Custom Opacity"),
+                tr(loc, "默认列宽比例", "Column Width"),
+                tr(loc, "防录屏隐私", "Screencast Block"),
+                tr(loc, "校验并添加规则", "Validate & Add Rule"),
+                tr(loc, "校验并保存修改", "Validate & Save Changes"),
+                tr(loc, "取消编辑", "Cancel Edit"),
+                tr(loc, "编辑", "Edit"),
+                tr(loc, "删除", "Delete"),
+                tr(
+                    loc,
+                    "修改仅写入独立的 custom-window-rules.kdl，并通过 Niri 语法校验后热重载生效。",
+                    "Persisted exclusively in isolated custom-window-rules.kdl and hot-reloaded after niri validate passes.",
+                ),
+                tr(
+                    loc,
+                    "Niri 配置校验失败，已拦截写入并保留原有 custom-window-rules.kdl。",
+                    "Niri config validation failed; custom-window-rules.kdl left unchanged.",
+                ),
+            ] {
+                assert_eq!(
+                    validate_single_language_copy(loc, s),
+                    Ok(()),
+                    "copy violation ({loc}): {s:?}"
+                );
+            }
+        }
+    }
+}

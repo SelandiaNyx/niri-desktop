@@ -572,9 +572,9 @@ pub struct FactoryResetOutcome {
 /// 1. Captures a complete rollback snapshot in `<state_dir>/recovery-snapshots/factory-<ts>/`.
 /// 2. Restores managed settings (`conf/desktop-settings.kdl`, `appearance.json`, `performance.json`,
 ///    `power.json`, `night-light.json`) to factory defaults.
-/// 3. Strictly preserves monitor, custom keybind & hardware render guards (`conf/display-settings.kdl`,
-///    `monitor.kdl`, `conf/00-environment.kdl`, `conf/render-guard.kdl`, `conf/custom-binds.kdl`,
-///    `conf/local.kdl`).
+/// 3. Strictly preserves monitor, custom keybind, custom window rule & hardware render guards
+///    (`conf/display-settings.kdl`, `monitor.kdl`, `conf/00-environment.kdl`, `conf/render-guard.kdl`,
+///    `conf/custom-binds.kdl`, `conf/custom-window-rules.kdl`, `conf/local.kdl`).
 /// 4. Validates `config.kdl` via `niri validate -c`; automatically rolls back all touched files if validation fails!
 pub async fn restore_factory_defaults_transactional(
     niri_dir: &Path,
@@ -643,6 +643,7 @@ pub async fn restore_factory_defaults_transactional(
                 "conf/00-environment.kdl",
                 "conf/render-guard.kdl",
                 "conf/custom-binds.kdl",
+                "conf/custom-window-rules.kdl",
                 "conf/local.kdl",
             ] {
                 let p = niri_dir_owned.join(guard_rel);
@@ -748,17 +749,19 @@ mod tests {
 
         fs::write(
             niri_dir.join("config.kdl"),
-            "include \"conf/00-environment.kdl\"\ninclude \"conf/display-settings.kdl\"\ninclude \"conf/desktop-settings.kdl\"\ninclude \"conf/render-guard.kdl\"\ninclude \"conf/custom-binds.kdl\"\n",
+            "include \"conf/00-environment.kdl\"\ninclude \"conf/display-settings.kdl\"\ninclude \"conf/desktop-settings.kdl\"\ninclude \"conf/render-guard.kdl\"\ninclude \"conf/custom-binds.kdl\"\ninclude \"conf/custom-window-rules.kdl\"\n",
         )
         .unwrap();
         let env_guard = "environment {\n    LIBVA_DRIVER_NAME \"iHD\"\n}\n";
         let display_guard = "output \"DP-6\" {\n    mode \"3840x2160@160.000\"\n    scale 1.25\n}\n";
         let render_guard = "// GPU render guard\n";
         let custom_binds_guard = "binds {\n    Mod+Shift+Return { spawn \"alacritty\"; }\n}\n";
+        let custom_rules_guard = "// BEGIN SELANDIA CUSTOM WINDOW RULES\nwindow-rule {\n    match app-id=\"^firefox$\"\n    opacity 0.95\n}\n// END SELANDIA CUSTOM WINDOW RULES\n";
         fs::write(niri_dir.join("conf/00-environment.kdl"), env_guard).unwrap();
         fs::write(niri_dir.join("conf/display-settings.kdl"), display_guard).unwrap();
         fs::write(niri_dir.join("conf/render-guard.kdl"), render_guard).unwrap();
         fs::write(niri_dir.join("conf/custom-binds.kdl"), custom_binds_guard).unwrap();
+        fs::write(niri_dir.join("conf/custom-window-rules.kdl"), custom_rules_guard).unwrap();
         fs::write(
             niri_dir.join("conf/desktop-settings.kdl"),
             "layout {\n    gaps 28\n}\n",
@@ -796,6 +799,11 @@ mod tests {
                 .preserved_guards
                 .contains(&niri_dir.join("conf/custom-binds.kdl"))
         );
+        assert!(
+            outcome
+                .preserved_guards
+                .contains(&niri_dir.join("conf/custom-window-rules.kdl"))
+        );
         assert_eq!(
             fs::read_to_string(niri_dir.join("conf/display-settings.kdl")).unwrap(),
             display_guard,
@@ -815,6 +823,11 @@ mod tests {
             fs::read_to_string(niri_dir.join("conf/custom-binds.kdl")).unwrap(),
             custom_binds_guard,
             "Studio custom keybinds must be 100% preserved"
+        );
+        assert_eq!(
+            fs::read_to_string(niri_dir.join("conf/custom-window-rules.kdl")).unwrap(),
+            custom_rules_guard,
+            "Studio custom window rules must be 100% preserved"
         );
 
         let _ = fs::remove_dir_all(&tmp);
