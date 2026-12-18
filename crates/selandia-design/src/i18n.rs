@@ -348,6 +348,8 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "USB-C",
     "Thunderbolt",
     "PCIe",
+    "IOMMU",
+    "Mbps",
     "NVMe",
     "SSD",
     "HDD",

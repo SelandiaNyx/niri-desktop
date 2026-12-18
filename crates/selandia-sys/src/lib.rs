@@ -1,6 +1,7 @@
 //! System FFI, IPC, D-Bus, hardware telemetry, persistence, and desktop backend foundation for Selandia Nyx:
 //! - `niri`: Async Niri `26.04` `$NIRI_SOCKET` client, auto-reconnecting `EventStream`, and validated KDL config/keybind/snapshot manager.
 //! - `hardware`: Linux `/proc` + `/sys` + `statvfs` + Intel Arc B580 `xe` `DRM_IOCTL_XE_DEVICE_QUERY` & `fdinfo` engine telemetry.
+//! - `device_tree`: Zero-subprocess PCIe/IOMMU & USB hardware device tree (`pci.ids`/`usb.ids`), sanitized Markdown diagnostic report generator, and unified per-app launch profiles (`app_launch_profiles.json`).
 //! - `audio`: PipeWire/PulseAudio (`libpulse` + event-driven `pactl subscribe` & JSON) sink/source/per-app stream mixer & quantum controller.
 //! - `brightness`: `/sys/class/backlight` + direct `libddcutil.so.5` (`VCP 0x10`) cached & coalesced brightness engine.
 //! - `dbus_services`: Pure `zbus 6.6` async clients & agents for `NetworkManager`, `BlueZ`, `PowerProfiles`/`PerfOrchestrator`, `MPRIS`, `Logind`, and `PolkitAgent`.
@@ -34,6 +35,7 @@ pub mod db;
 pub mod dbus_services;
 pub mod deep_kernel;
 pub mod desktop_appearance;
+pub mod device_tree;
 pub mod flatpak_containers;
 pub mod hardware;
 pub mod hardware_control;
@@ -81,8 +83,8 @@ pub use app_store_and_netsec::{
 pub use apps_and_store::{
     AppsStoreError, ColorSwatchInfo, DesktopAppEntry, GpuLaunchMode, OmniEvalResult,
     ScoredDesktopApp, UserDesktopState, eval_omni_expression, launch_desktop_app,
-    launch_desktop_app_with_affinity, load_and_migrate_legacy_state, load_user_desktop_state,
-    rank_desktop_apps, scan_desktop_apps,
+    launch_desktop_app_with_affinity, launch_desktop_app_with_profile,
+    load_and_migrate_legacy_state, load_user_desktop_state, rank_desktop_apps, scan_desktop_apps,
 };
 pub use arch_maintenance::{
     CRITICAL_PROTECTED_MODULES, ETC_ROOT_PATH, KernelModuleState, KernelModulesSnapshot,
@@ -204,6 +206,14 @@ pub use desktop_appearance::{
     scan_icon_and_cursor_themes_in, split_gtk_font_name, validate_cursor_size,
     validate_font_family_name, validate_font_size_pt, validate_theme_id, visible_icon_themes,
     write_gtk_settings_ini_at,
+};
+pub use device_tree::{
+    APP_LAUNCH_PROFILES_FILENAME, AppLaunchProfile, DiagnosticGpuSummary,
+    DiagnosticReportSnapshot, PCI_IDS_PATH, PCI_SYSFS_ROOT, PcieDeviceInfo, USB_IDS_PATH,
+    USB_SYSFS_ROOT, UsbDeviceNode, generate_sanitized_diagnostic_report, load_app_launch_profiles,
+    probe_pcie_devices, probe_pcie_devices_in, probe_usb_tree, probe_usb_tree_in,
+    render_sanitized_diagnostic_report, sanitize_diagnostic_text, set_app_launch_profile,
+    validate_app_launch_profile, validate_env_var_name, validate_env_var_value,
 };
 pub use flatpak_containers::{
     ContainerAction, ContainerRuntime, ContainerState, DetachedLaunchSpec, FlatpakAppInfo,

@@ -1,7 +1,7 @@
 //! Unified XDG `.desktop` application indexer, Omni-Ray evaluator, and user desktop state loader.
 //!
 //! Scans XDG + Flatpak `.desktop` dirs (`scan_desktop_apps`), ranks results with frecency (`StateStore`),
-//! launches detached apps with optional `GpuLaunchMode` / CPU affinity (`launch_desktop_app_with_affinity`),
+//! launches detached apps with optional `GpuLaunchMode` / CPU affinity / `AppLaunchProfile` (`launch_desktop_app_with_affinity`),
 //! evaluates math/unit/color expressions (`eval_omni_expression`), and loads/migrates `$XDG_STATE_HOME` JSON state.
 //! Does NOT own SQLite storage (`db.rs`) or `/proc`/DRM hardware discovery (`hardware.rs`, `system_ops`).
 //! Safety invariants: bounds `.desktop` file reads (`256 KiB`), guards directory symlink loops, and honors XDG paths.
@@ -18,6 +18,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::db::{AppFrecency, NewNotification, StateStore, StoreError, state_root_dir};
+use crate::device_tree::{
+    AppLaunchProfile, load_app_launch_profiles, validate_env_var_name, validate_env_var_value,
+};
 use crate::hardware::{
     GpuDeviceInfo, GpuKind, classify_gpu_kind, discover_gpus, format_dri_prime_pci_tag,
 };
@@ -603,6 +606,7 @@ struct AppLaunchSpec {
     program: String,
     args: Vec<String>,
     env_overrides: Vec<(&'static str, String)>,
+    custom_env_overrides: Vec<(String, String)>,
     env_removals: Vec<&'static str>,
     use_systemd_scope: bool,
 }
@@ -701,6 +705,7 @@ fn resolve_gpu_env_overrides(
     (overrides, removals)
 }
 
+#[cfg(test)]
 fn build_app_launch_spec(
     app: &DesktopAppEntry,
     gpu_override: GpuLaunchMode,
@@ -708,9 +713,35 @@ fn build_app_launch_spec(
     user_systemd_active: bool,
 ) -> Result<AppLaunchSpec, AppsStoreError> {
     let gpus = discover_gpus();
-    build_app_launch_spec_with_gpus(app, gpu_override, search_path, user_systemd_active, &gpus)
+    build_app_launch_spec_with_gpus_and_profile(
+        app,
+        gpu_override,
+        search_path,
+        user_systemd_active,
+        &gpus,
+        &AppLaunchProfile::default(),
+    )
 }
 
+fn build_app_launch_spec_with_profile(
+    app: &DesktopAppEntry,
+    gpu_override: GpuLaunchMode,
+    search_path: Option<&str>,
+    user_systemd_active: bool,
+    profile: &AppLaunchProfile,
+) -> Result<AppLaunchSpec, AppsStoreError> {
+    let gpus = discover_gpus();
+    build_app_launch_spec_with_gpus_and_profile(
+        app,
+        gpu_override,
+        search_path,
+        user_systemd_active,
+        &gpus,
+        profile,
+    )
+}
+
+#[cfg(test)]
 fn build_app_launch_spec_with_gpus(
     app: &DesktopAppEntry,
     gpu_override: GpuLaunchMode,
@@ -718,24 +749,75 @@ fn build_app_launch_spec_with_gpus(
     user_systemd_active: bool,
     gpus: &[GpuDeviceInfo],
 ) -> Result<AppLaunchSpec, AppsStoreError> {
+    build_app_launch_spec_with_gpus_and_profile(
+        app,
+        gpu_override,
+        search_path,
+        user_systemd_active,
+        gpus,
+        &AppLaunchProfile::default(),
+    )
+}
+
+fn exec_basename_eq(token: &str, expected: &str) -> bool {
+    Path::new(token)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name == expected)
+}
+
+fn build_app_launch_spec_with_gpus_and_profile(
+    app: &DesktopAppEntry,
+    gpu_override: GpuLaunchMode,
+    search_path: Option<&str>,
+    user_systemd_active: bool,
+    gpus: &[GpuDeviceInfo],
+    profile: &AppLaunchProfile,
+) -> Result<AppLaunchSpec, AppsStoreError> {
     if app.exec_argv.is_empty() {
         return Err(AppsStoreError::InvalidExec(app.desktop_id.clone()));
+    }
+
+    let mut cmd_chain = app.exec_argv.clone();
+    if profile.mangohud
+        && !exec_basename_eq(&cmd_chain[0], "mangohud")
+        && executable_in_path("mangohud", search_path)
+    {
+        cmd_chain.insert(0, "mangohud".to_string());
+    }
+    if profile.gamemode
+        && !exec_basename_eq(&cmd_chain[0], "gamemoderun")
+        && executable_in_path("gamemoderun", search_path)
+    {
+        cmd_chain.insert(0, "gamemoderun".to_string());
     }
 
     let (target_prog, target_args): (String, Vec<String>) = if app.terminal {
         let (term_bin, term_flag) = detect_terminal_emulator_in(search_path);
         let mut wrapped = vec![term_flag.to_string()];
-        wrapped.extend(app.exec_argv.iter().cloned());
+        wrapped.extend(cmd_chain);
         (term_bin.to_string(), wrapped)
     } else {
-        (app.exec_argv[0].clone(), app.exec_argv[1..].to_vec())
+        (cmd_chain[0].clone(), cmd_chain[1..].to_vec())
     };
 
     let effective_gpu = match gpu_override {
         GpuLaunchMode::Auto if app.prefers_dgpu => GpuLaunchMode::Dgpu,
         other => other,
     };
-    let (env_overrides, env_removals) = resolve_gpu_env_overrides(effective_gpu, gpus);
+    let (mut env_overrides, env_removals) = resolve_gpu_env_overrides(effective_gpu, gpus);
+    if profile.force_wayland {
+        env_overrides.push(("PROTON_ENABLE_WAYLAND", "1".to_string()));
+        env_overrides.push(("SDL_VIDEODRIVER", "wayland".to_string()));
+        env_overrides.push(("ELECTRON_OZONE_PLATFORM_HINT", "wayland".to_string()));
+    }
+
+    let mut custom_env_overrides = Vec::with_capacity(profile.custom_env.len());
+    for (k, v) in &profile.custom_env {
+        if validate_env_var_name(k).is_ok() && validate_env_var_value(v).is_ok() {
+            custom_env_overrides.push((k.clone(), v.clone()));
+        }
+    }
 
     let use_systemd_scope =
         user_systemd_active && executable_in_path("systemd-run", search_path);
@@ -761,6 +843,7 @@ fn build_app_launch_spec_with_gpus(
         program,
         args,
         env_overrides,
+        custom_env_overrides,
         env_removals,
         use_systemd_scope,
     })
@@ -769,26 +852,56 @@ fn build_app_launch_spec_with_gpus(
 /// Spawn a `.desktop` application isolated from `selandia-shell.service`'s cgroup (`systemd-run
 /// --user --scope --slice=app.slice` when user systemd is active, with `setsid` fallback),
 /// wrapping `Terminal=true` apps in the user's installed terminal emulator, applying iGPU/dGPU
-/// routing, and honoring any per-app CPU core binding saved in `cpu_affinity_prefs.json`.
+/// routing, and honoring any per-app CPU core binding (`cpu_affinity_prefs.json`) and launch
+/// recipe (`app_launch_profiles.json`).
 pub fn launch_desktop_app(
     app: &DesktopAppEntry,
     gpu_override: GpuLaunchMode,
 ) -> Result<u32, AppsStoreError> {
-    let saved_cpus = crate::system_ops::load_cpu_affinity_prefs(&state_root_dir())
+    let state_dir = state_root_dir();
+    let effective_gpu = if gpu_override == GpuLaunchMode::Auto {
+        crate::system_ops::load_gpu_app_routing_prefs(&state_dir)
+            .get(&app.desktop_id)
+            .copied()
+            .unwrap_or(GpuLaunchMode::Auto)
+    } else {
+        gpu_override
+    };
+    let saved_cpus = crate::system_ops::load_cpu_affinity_prefs(&state_dir)
         .remove(&app.desktop_id);
-    launch_desktop_app_with_affinity(app, gpu_override, saved_cpus.as_deref())
+    launch_desktop_app_with_affinity(app, effective_gpu, saved_cpus.as_deref())
 }
 
 /// Spawn a `.desktop` application with explicit optional CPU affinity (`sched_setaffinity`
-/// applied safely inside post-fork `pre_exec`, inherited cleanly across `systemd-run --scope`).
+/// applied safely inside post-fork `pre_exec`, inherited cleanly across `systemd-run --scope`)
+/// and automatic per-app `AppLaunchProfile` hydration from `app_launch_profiles.json`.
 pub fn launch_desktop_app_with_affinity(
     app: &DesktopAppEntry,
     gpu_override: GpuLaunchMode,
     cpu_affinity: Option<&[u32]>,
 ) -> Result<u32, AppsStoreError> {
+    let profile = load_app_launch_profiles(&state_root_dir())
+        .remove(&app.desktop_id)
+        .unwrap_or_default();
+    launch_desktop_app_with_profile(app, gpu_override, cpu_affinity, &profile)
+}
+
+/// Spawn a `.desktop` application with explicit CPU affinity and an explicit [`AppLaunchProfile`].
+pub fn launch_desktop_app_with_profile(
+    app: &DesktopAppEntry,
+    gpu_override: GpuLaunchMode,
+    cpu_affinity: Option<&[u32]>,
+    profile: &AppLaunchProfile,
+) -> Result<u32, AppsStoreError> {
     let env_path = env::var_os("PATH");
     let path_str = env_path.as_ref().and_then(|p| p.to_str());
-    let spec = build_app_launch_spec(app, gpu_override, path_str, user_systemd_is_active())?;
+    let spec = build_app_launch_spec_with_profile(
+        app,
+        gpu_override,
+        path_str,
+        user_systemd_is_active(),
+        profile,
+    )?;
 
     let cpu_mask: Option<libc::cpu_set_t> = cpu_affinity
         .filter(|list| !list.is_empty())
@@ -810,6 +923,9 @@ pub fn launch_desktop_app_with_affinity(
         cmd.env_remove(k);
     }
     for (k, v) in spec.env_overrides {
+        cmd.env(k, v);
+    }
+    for (k, v) in spec.custom_env_overrides {
         cmd.env(k, v);
     }
 
@@ -3060,5 +3176,157 @@ Exec=alacritty msg create-window
         store.checkpoint_wal_passive().expect("clean passive WAL checkpoint");
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_launch_profile_wraps_gamemode_mangohud_wayland_custom_env_and_gpu_offload() {
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = env::temp_dir().join(format!(
+            "selandia-launch-recipe-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        for bin in ["systemd-run", "gamemoderun", "mangohud", "alacritty"] {
+            let p = tmp.join(bin);
+            fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path_str = tmp.to_string_lossy().into_owned();
+
+        let entry = parse_desktop_entry_str(
+            "cyber-game.desktop",
+            Path::new("/usr/share/applications/cyber-game.desktop"),
+            "[Desktop Entry]\nType=Application\nName=CyberGame\nExec=/usr/games/cyber -dx12\nTerminal=false\n",
+        )
+        .unwrap();
+
+        let gpus = vec![
+            GpuDeviceInfo {
+                card_name: "card0".into(),
+                sysfs_card_path: tmp.join("missing0"),
+                sysfs_device_path: tmp.join("missing0/device"),
+                render_node: None,
+                pci_bdf: "0000:00:02.0".into(),
+                vendor_id: "8086".into(),
+                device_id: "7d67".into(),
+                driver: "i915".into(),
+                model_name: "Intel Integrated".into(),
+                has_connected_display: false,
+            },
+            GpuDeviceInfo {
+                card_name: "card1".into(),
+                sysfs_card_path: tmp.join("missing1"),
+                sysfs_device_path: tmp.join("missing1/device"),
+                render_node: None,
+                pci_bdf: "0000:03:00.0".into(),
+                vendor_id: "8086".into(),
+                device_id: "e20b".into(),
+                driver: "xe".into(),
+                model_name: "Intel Arc B580".into(),
+                has_connected_display: true,
+            },
+        ];
+
+        let mut custom_env = BTreeMap::new();
+        custom_env.insert("DXVK_HUD".to_string(), "fps,frametimes".to_string());
+        custom_env.insert("LD_PRELOAD".to_string(), "/tmp/bad.so".to_string());
+        custom_env.insert("BAD_VAL".to_string(), "one\ntwo".to_string());
+
+        let profile = AppLaunchProfile {
+            gamemode: true,
+            mangohud: true,
+            force_wayland: true,
+            custom_env,
+        };
+
+        let spec = build_app_launch_spec_with_gpus_and_profile(
+            &entry,
+            GpuLaunchMode::Dgpu,
+            Some(&path_str),
+            true,
+            &gpus,
+            &profile,
+        )
+        .unwrap();
+
+        assert!(spec.use_systemd_scope);
+        assert_eq!(spec.program, "systemd-run");
+        assert_eq!(
+            spec.args,
+            vec![
+                "--user",
+                "--scope",
+                "--slice=app.slice",
+                "--quiet",
+                "--collect",
+                "--",
+                "gamemoderun",
+                "mangohud",
+                "/usr/games/cyber",
+                "-dx12",
+            ]
+        );
+        assert_eq!(
+            spec.env_overrides,
+            vec![
+                ("DRI_PRIME", "pci-0000_03_00_0".to_string()),
+                ("MESA_VK_DEVICE_SELECT", "8086:e20b".to_string()),
+                ("PROTON_ENABLE_WAYLAND", "1".to_string()),
+                ("SDL_VIDEODRIVER", "wayland".to_string()),
+                ("ELECTRON_OZONE_PLATFORM_HINT", "wayland".to_string()),
+            ]
+        );
+        assert_eq!(
+            spec.custom_env_overrides,
+            vec![("DXVK_HUD".to_string(), "fps,frametimes".to_string())]
+        );
+
+        // Missing gamemoderun/mangohud in PATH degrades gracefully without failing or wrapping
+        let empty_bin_dir = tmp.join("empty_bin");
+        fs::create_dir_all(&empty_bin_dir).unwrap();
+        let empty_path = empty_bin_dir.to_string_lossy().into_owned();
+        let degraded = build_app_launch_spec_with_gpus_and_profile(
+            &entry,
+            GpuLaunchMode::Auto,
+            Some(&empty_path),
+            false,
+            &gpus,
+            &profile,
+        )
+        .unwrap();
+        assert_eq!(degraded.program, "/usr/games/cyber");
+        assert_eq!(degraded.args, vec!["-dx12"]);
+        assert_eq!(
+            degraded.env_overrides,
+            vec![
+                ("PROTON_ENABLE_WAYLAND", "1".to_string()),
+                ("SDL_VIDEODRIVER", "wayland".to_string()),
+                ("ELECTRON_OZONE_PLATFORM_HINT", "wayland".to_string()),
+            ]
+        );
+
+        // Terminal=true wraps gamemoderun/mangohud inside the terminal invocation
+        let mut term_entry = entry.clone();
+        term_entry.terminal = true;
+        let term_spec = build_app_launch_spec_with_gpus_and_profile(
+            &term_entry,
+            GpuLaunchMode::Auto,
+            Some(&path_str),
+            false,
+            &gpus,
+            &profile,
+        )
+        .unwrap();
+        assert_eq!(term_spec.program, "alacritty");
+        assert_eq!(
+            term_spec.args,
+            vec!["-e", "gamemoderun", "mangohud", "/usr/games/cyber", "-dx12"]
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

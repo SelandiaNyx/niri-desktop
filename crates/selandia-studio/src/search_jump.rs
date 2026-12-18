@@ -496,6 +496,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::PerformanceGaming,
+            card_id: "perf-device-tree",
+            zh: "PCIe / IOMMU 与 USB 设备拓扑树及脱敏诊断",
+            en: "PCIe / IOMMU & USB Device Tree and Diagnostic Export",
+            sub_zh: "查看全机 PCIe 链路、内核驱动与 IOMMU 分组，检查 USB 速率并一键复制脱敏诊断报告",
+            sub_en: "Inspect PCIe link speeds, drivers, IOMMU groups, and USB speeds with one-click sanitized diagnostics",
+            kw: "pcie pci iommu vfio usb speed mbps driver lspci lsusb diagnostic report sanitize 设备树 拓扑 诊断报告 脱敏",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PerformanceGaming,
             card_id: "perf-wireless-battery",
             zh: "无线外设电量中心",
             en: "Wireless Device Batteries",
@@ -533,11 +542,20 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::PerformanceGaming,
             card_id: "perf-gpu-routing",
-            zh: "应用级显卡路由与 CPU 核心绑定",
-            en: "Per-Application GPU Routing & CPU Core Affinity",
-            sub_zh: "为已安装软件分配独显/核显策略，并按 P 核、E 核、超线程分类绑定运行 CPU 核心",
-            sub_en: "Assign dGPU/iGPU launch policy and pin apps to P-Cores, E-Cores, or Hyper-Threading CPUs",
-            kw: "gpu routing dgpu igpu discrete integrated cpu affinity core pin p-core e-core ht smt hyperthread taskset 独显 核显 显卡分配 核心绑定 绑核 P核 E核 超线程",
+            zh: "应用级显卡路由、CPU 绑核与启动配方",
+            en: "Per-App GPU Routing, CPU Affinity & Launch Recipes",
+            sub_zh: "为软件配置独显/核显策略、CPU 核心绑定、GameMode、MangoHud、强制 Wayland 与环境变量",
+            sub_en: "Assign dGPU/iGPU policy, CPU core pinning, GameMode, MangoHud, Force Wayland, and custom env recipes",
+            kw: "gpu routing dgpu igpu discrete integrated cpu affinity core pin p-core e-core ht smt taskset gamemode mangohud wayland proton env 独显 核显 显卡分配 核心绑定 绑核 P核 E核 超线程 启动配方 环境变量",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PerformanceGaming,
+            card_id: "perf-app-profiles",
+            zh: "应用启动配方 (GameMode / MangoHud / Wayland)",
+            en: "Per-App Launch Profiles (GameMode / MangoHud / Wayland)",
+            sub_zh: "定制单个应用的 GameMode、MangoHud、强制 Wayland 与自定义环境变量启动配方",
+            sub_en: "Configure per-application GameMode, MangoHud, Force Wayland, and custom environment variables",
+            kw: "app launch profiles gamemode gamemoderun mangohud force wayland proton sdl electron custom env app_launch_profiles.json 启动配方 游戏模式 环境变量",
         },
         StaticCardSpec {
             tab: StudioTab::PerformanceGaming,
@@ -1166,6 +1184,11 @@ mod tests {
             ("session environment proton wayland", "configs-user-env"),
             ("便携迁移包 导出 tar.gz", "configs-portable-bundle"),
             ("portable migration bundle", "configs-portable-bundle"),
+            // Wave 5 Track 2: Device Tree & Per-App Launch Profiles
+            ("pcie iommu 设备树 诊断报告", "perf-device-tree"),
+            ("iommu usb mbps diagnostic", "perf-device-tree"),
+            ("应用启动配方 环境变量", "perf-app-profiles"),
+            ("gamemode mangohud force wayland", "perf-app-profiles"),
         ] {
             let hits = search_jump_catalog(&catalog, query, 5);
             assert!(

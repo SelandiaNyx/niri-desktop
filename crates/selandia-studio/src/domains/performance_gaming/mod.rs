@@ -12,10 +12,13 @@
 //!      - `"perf-cockpit"`: Dual Cairo CPU/GPU sparklines + RAM/VRAM meters + GPU Silicon & PCIe
 //!        Acceleration Depth strip (`silicon_scx`).
 //!      - `"perf-hwmon-matrix"` (`hwmon_usb_power`): Full-system `hwmon` thermal & fan RPM matrix.
+//!      - `"perf-device-tree"` (`device_tree_ui`): Searchable PCIe / IOMMU & USB topology inspector
+//!        with one-click sanitized diagnostic report export.
 //!   3. Sub-tab `"gaming"` (`游戏与绑核` / `Gaming & Affinity`):
 //!      - `"perf-mangohud"` (`gaming_affinity`): 4-preset MangoHud overlay switcher.
-//!      - `"perf-gpu-routing"` (`gaming_affinity`): Per-app dGPU/iGPU routing + categorized CPU core
-//!        affinity (`P-Core` / `E-Core` / `HT` / `Waydroid` LXC).
+//!      - `"perf-gpu-routing"` / `"perf-app-profiles"` (`gaming_affinity`): Per-app dGPU/iGPU routing,
+//!        categorized CPU core affinity (`P-Core` / `E-Core` / `HT` / `Waydroid` LXC), and unified
+//!        launch recipes (`GameMode`, `MangoHud`, `Force Wayland`, `custom_env`).
 //!   4. Sub-tab `"tasks"` (`任务管理器` / `Task Manager`):
 //!      - `"perf-processes"` (`task_manager`): Live `/proc` & DRM GPU task manager.
 //!   5. Sub-tab `"power-usb"` (`外设与电源` / `USB & Power`):
@@ -30,6 +33,7 @@
 //!   registered via `coord.register_card_in_subtab` so `Ctrl+K` jumps activate the owning sub-tab
 //!   first and scroll its exact viewport; live telemetry timers pause automatically when hidden.
 
+pub mod device_tree_ui;
 pub mod gaming_affinity;
 pub mod hwmon_usb_power;
 pub mod silicon_scx;
@@ -229,7 +233,7 @@ pub fn build_performance_gaming_domain(
     sched_page.append(&scx_silicon_card);
 
     // ========================================================================
-    // Sub-tab 2 ("sensors"): "perf-cockpit" (+ GPU Depth Strip) + "perf-hwmon-matrix"
+    // Sub-tab 2 ("sensors"): "perf-cockpit" + "perf-hwmon-matrix" + "perf-device-tree"
     // ========================================================================
     let cockpit_card =
         build_cockpit_card(runtime, initial, coord, &sensors_scroller, loc);
@@ -252,8 +256,18 @@ pub fn build_performance_gaming_domain(
     );
     sensors_page.append(&hwmon_card);
 
+    let device_tree_card = device_tree_ui::build_device_tree_card(runtime, coord, loc);
+    coord.register_card_in_subtab(
+        "perf-device-tree",
+        &pane.switch_to,
+        "sensors",
+        &sensors_scroller,
+        &device_tree_card,
+    );
+    sensors_page.append(&device_tree_card);
+
     // ========================================================================
-    // Sub-tab 3 ("gaming"): "perf-mangohud" + "perf-gpu-routing"
+    // Sub-tab 3 ("gaming"): "perf-mangohud" + "perf-gpu-routing" ("perf-app-profiles")
     // ========================================================================
     let mh_card = gaming_affinity::build_mangohud_card(runtime, initial, coord, loc);
     coord.register_card_in_subtab(
@@ -275,6 +289,13 @@ pub fn build_performance_gaming_domain(
     );
     coord.register_card_in_subtab(
         "perf-gpu-routing",
+        &pane.switch_to,
+        "gaming",
+        &gaming_scroller,
+        &route_card,
+    );
+    coord.register_card_in_subtab(
+        "perf-app-profiles",
         &pane.switch_to,
         "gaming",
         &gaming_scroller,

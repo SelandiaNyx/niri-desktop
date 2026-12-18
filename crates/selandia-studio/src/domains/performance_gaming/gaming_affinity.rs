@@ -5,17 +5,19 @@
 //!   1. Card `"perf-mangohud"` (sub-tab `"gaming"`): 4-preset MangoHud gaming HUD switcher
 //!      (`Minimal` / `Horizontal` / `Detailed` / `Full`), 4-corner HUD placement pills, and
 //!      atomic `MangoHud.conf` persistence with dynamically discovered `pci_dev`.
-//!   2. Card `"perf-gpu-routing"` (sub-tab `"gaming"`): Per-application `Auto` / `dGPU` / `iGPU`
-//!      routing (`gpu_app_prefs.json`) plus a categorized CPU core affinity popover (`P-Cores`,
-//!      `E-Cores`, `SMT` / `Hyper-Threading`, live `/proc` PID re-pinning, and Polkit-backed
-//!      `Waydroid` container/sub-app `cgroup v2 cpuset` pinning).
+//!   2. Card `"perf-gpu-routing"` (also anchored as `"perf-app-profiles"`, sub-tab `"gaming"`):
+//!      Per-application `Auto` / `dGPU` / `iGPU` routing (`gpu_app_prefs.json`), categorized CPU core
+//!      affinity popover (`P-Cores`, `E-Cores`, `SMT` / `Hyper-Threading`, live `/proc` PID
+//!      re-pinning, and Polkit-backed `Waydroid` container/sub-app `cgroup v2 cpuset` pinning),
+//!      plus inline unified launch recipe controls (`GameMode`, `MangoHud`, `Force Wayland`, and
+//!      validated `custom_env` variables synced live to `app_launch_profiles.json`).
 //! - **Explicitly does NOT touch**: Never builds the outer 5-sub-tab workspace, never hardcodes
 //!   CPU topologies or PCI BDFs (Rule 1), and never runs Polkit calls in `read_only_mode`.
 //! - **Fault-isolation & safety boundaries**: Uses `coord.spawn_scoped` for async persistence and
 //!   Polkit elevation; dynamic app names, desktop IDs, and CPU models carry `"nyx-user-content"`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -23,12 +25,13 @@ use gtk4::prelude::*;
 use selandia_design::tr;
 use selandia_ipc::UiLocale;
 use selandia_sys::{
-    CpuCoreClass, CpuTopologyInfo, DesktopAppEntry, GpuLaunchMode, LogicalCpuInfo,
-    MangoHudPosition, MangoHudPreset, WaydroidAffinityOutcome, apply_cpu_affinity_to_pids,
-    apply_mangohud_preset, apply_privileged_pids_cpu_affinity,
+    AppLaunchProfile, CpuCoreClass, CpuTopologyInfo, DesktopAppEntry, GpuLaunchMode,
+    LogicalCpuInfo, MangoHudPosition, MangoHudPreset, WaydroidAffinityOutcome,
+    apply_cpu_affinity_to_pids, apply_mangohud_preset, apply_privileged_pids_cpu_affinity,
     apply_waydroid_container_cpu_affinity, format_linux_cpulist, is_waydroid_container_desktop_id,
-    read_waydroid_effective_cpuset, set_cpu_affinity_pref, set_gpu_app_routing_pref,
-    state_root_dir, waydroid_subapp_android_package,
+    launch_desktop_app_with_profile, load_app_launch_profiles, read_waydroid_effective_cpuset,
+    set_app_launch_profile, set_cpu_affinity_pref, set_gpu_app_routing_pref, state_root_dir,
+    validate_env_var_name, validate_env_var_value, waydroid_subapp_android_package,
 };
 
 use crate::domains::{
@@ -309,13 +312,13 @@ pub fn build_gpu_routing_card(
     let (route_card, route_actions, route_body) = build_section_card(
         tr(
             loc,
-            "应用级显卡路由与 CPU 核心绑定",
-            "Per-Application GPU Routing & CPU Core Affinity",
+            "应用启动配方、显卡路由与 CPU 核心绑定",
+            "Per-App Launch Recipes, GPU Routing & CPU Affinity",
         ),
         Some(tr(
             loc,
-            "为已安装软件分配独显 (dGPU) / 核显 (iGPU) 并绑定运行 CPU 核心（子菜单自动识别分类 P 核、E 核与超线程），保存后自动作用于后续启动并实时同步到运行中进程。",
-            "Assign dGPU/iGPU preferences and pin installed apps to specific CPU cores grouped by P-Cores, E-Cores, and Hyper-Threading; applies on launch and live to running processes.",
+            "为已安装软件分配独显 (dGPU) / 核显 (iGPU)、CPU 核心绑定与启动配方（GameMode、MangoHud、强制 Wayland 与自定义环境变量），保存后对桌面与 Studio 启动自动生效。",
+            "Assign dGPU/iGPU routing, CPU core pinning, GameMode, MangoHud, Force Wayland, and custom environment recipes; applies automatically across Omni-Ray, Dock, and Studio.",
         )),
     );
 
@@ -323,6 +326,8 @@ pub fn build_gpu_routing_card(
         Rc::new(RefCell::new(initial.gpu_app_prefs.clone()));
     let cpu_prefs_rc: Rc<RefCell<HashMap<String, Vec<u32>>>> =
         Rc::new(RefCell::new(initial.cpu_affinity_prefs.clone()));
+    let launch_profiles_rc: Rc<RefCell<BTreeMap<String, AppLaunchProfile>>> =
+        Rc::new(RefCell::new(load_app_launch_profiles(&state_root_dir())));
 
     let topo_badge_txt = format_cpu_topology_badge(cpu_topo_rc, loc);
     let topo_badge = gtk4::Label::new(Some(&topo_badge_txt));
@@ -331,7 +336,7 @@ pub fn build_gpu_routing_card(
     topo_badge.add_css_class("nyx-tabular");
     topo_badge.set_visible(!cpu_topo_rc.all_online_ids.is_empty());
 
-    let route_badge = gtk4::Label::new(Some("gpu_app_prefs.json"));
+    let route_badge = gtk4::Label::new(Some("app_launch_profiles.json"));
     route_badge.add_css_class("nyx-badge");
     route_actions.append(&topo_badge);
     route_actions.append(&route_badge);
@@ -339,12 +344,20 @@ pub fn build_gpu_routing_card(
     let route_search = gtk4::SearchEntry::builder()
         .placeholder_text(tr(
             loc,
-            "搜索桌面应用程序名称以设置显卡路由或绑定 CPU 核心…",
-            "Filter desktop applications to assign GPU routing or bind CPU cores...",
+            "搜索桌面应用名称以设置显卡、CPU 绑核、GameMode、MangoHud 或环境变量…",
+            "Filter desktop apps to set GPU routing, CPU affinity, GameMode, MangoHud, or custom env...",
         ))
         .hexpand(true)
         .build();
     route_body.append(&route_search);
+
+    let customized_only = Rc::new(Cell::new(false));
+    let filter_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let btn_all_apps = make_pill_button(tr(loc, "全部应用", "All Apps"), true);
+    let btn_custom_apps = make_pill_button(tr(loc, "仅已配置配方", "Customized Only"), false);
+    filter_row.append(&btn_all_apps);
+    filter_row.append(&btn_custom_apps);
+    route_body.append(&filter_row);
 
     let route_count_lbl = gtk4::Label::new(None);
     route_count_lbl.add_css_class("nyx-caption");
@@ -355,14 +368,16 @@ pub fn build_gpu_routing_card(
     let route_scroller = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .min_content_height(240)
-        .max_content_height(400)
+        .min_content_height(260)
+        .max_content_height(460)
         .propagate_natural_height(true)
         .hexpand(true)
         .child(&route_list_box)
         .build();
     route_body.append(&route_scroller);
 
+    let gamemode_installed = initial.gaming_sched.gamemoded_installed;
+    let mangohud_installed = initial.mangohud.installed;
     let apps_catalog_rc: Rc<Vec<DesktopAppEntry>> = Rc::new(initial.desktop_apps.clone());
     let rebuild_gpu_routing: Rc<dyn Fn()> = {
         let rt = runtime.clone();
@@ -371,6 +386,8 @@ pub fn build_gpu_routing_card(
         let idx_ref = Rc::clone(app_index_rc);
         let prefs_ref = Rc::clone(&gpu_prefs_rc);
         let cpu_prefs_ref = Rc::clone(&cpu_prefs_rc);
+        let profiles_ref = Rc::clone(&launch_profiles_rc);
+        let cust_only_r = Rc::clone(&customized_only);
         let topo_ref = Rc::clone(cpu_topo_rc);
         let search_w = route_search.clone();
         let list_w = route_list_box;
@@ -380,11 +397,29 @@ pub fn build_gpu_routing_card(
         Rc::new(move || {
             clear_box_children(&list_w);
             let q = search_w.text().trim().to_lowercase();
+            let only_cust = cust_only_r.get();
 
             let total_all = apps_ref.len();
             let mut scored_apps: Vec<(u32, &DesktopAppEntry)> = apps_ref
                 .iter()
                 .filter_map(|app| {
+                    if only_cust {
+                        let has_gpu = prefs_ref
+                            .borrow()
+                            .get(&app.desktop_id)
+                            .is_some_and(|&m| m != GpuLaunchMode::Auto);
+                        let has_cpu = cpu_prefs_ref
+                            .borrow()
+                            .get(&app.desktop_id)
+                            .is_some_and(|v| !v.is_empty());
+                        let has_prof = profiles_ref
+                            .borrow()
+                            .get(&app.desktop_id)
+                            .is_some_and(|p| !p.is_default());
+                        if !has_gpu && !has_cpu && !has_prof {
+                            return None;
+                        }
+                    }
                     let kw_joined = app.keywords.join(" ");
                     let score = score_search_match(
                         &q,
@@ -418,14 +453,14 @@ pub fn build_gpu_routing_card(
 
             count_w.set_text(&match loc {
                 UiLocale::ZhCn => {
-                    if q.is_empty() {
+                    if q.is_empty() && !only_cust {
                         format!("共显示全部 {total_all} 项已安装桌面应用")
                     } else {
                         format!("已筛选 {} / {total_all} 项匹配应用", matched_apps.len())
                     }
                 }
                 UiLocale::EnUs => {
-                    if q.is_empty() {
+                    if q.is_empty() && !only_cust {
                         format!("Showing all {total_all} installed desktop applications")
                     } else {
                         format!("Showing {} of {total_all} matching apps", matched_apps.len())
@@ -447,8 +482,10 @@ pub fn build_gpu_routing_card(
 
             for app in matched_apps {
                 let desktop_id = app.desktop_id.clone();
+                let card_row = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+                card_row.add_css_class("nyx-subcard");
+
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                row.add_css_class("nyx-subcard");
 
                 let icon_w = app_icon_widget(
                     app.icon.as_deref(),
@@ -529,6 +566,7 @@ pub fn build_gpu_routing_card(
                             move |res| match res {
                                 Ok(id) => {
                                     set_badge_state(&badge_fin, BadgeKind::Ok, &id);
+                                    badge_fin.add_css_class("nyx-user-content");
                                     badge_fin.set_tooltip_text(Some(&id));
                                 }
                                 Err(err) => {
@@ -600,7 +638,229 @@ pub fn build_gpu_routing_card(
                 }
 
                 row.append(&cpu_menu_btn);
-                list_w.append(&row);
+                card_row.append(&row);
+
+                // Bottom row: Unified per-app launch recipe controls (`app_launch_profiles.json`)
+                let cur_profile = profiles_ref
+                    .borrow()
+                    .get(&desktop_id)
+                    .cloned()
+                    .unwrap_or_default();
+
+                let recipe_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                let recipe_lbl = gtk4::Label::new(Some(tr(loc, "启动配方：", "Recipe:")));
+                recipe_lbl.add_css_class("nyx-caption");
+                recipe_row.append(&recipe_lbl);
+
+                let gm_btn = make_pill_button("GameMode", cur_profile.gamemode);
+                gm_btn.set_tooltip_text(Some(if gamemode_installed {
+                    tr(
+                        loc,
+                        "启动该应用时自动启用 GameMode 游戏性能守护",
+                        "Wrap launch with gamemoderun when enabled",
+                    )
+                } else {
+                    tr(
+                        loc,
+                        "当前未检测到 gamemoded，开启后将在安装完成时自动生效",
+                        "gamemoderun not detected; applies automatically once installed",
+                    )
+                }));
+
+                let mh_btn = make_pill_button("MangoHud", cur_profile.mangohud);
+                mh_btn.set_tooltip_text(Some(if mangohud_installed {
+                    tr(
+                        loc,
+                        "启动该应用时自动注入 MangoHud 性能浮层",
+                        "Wrap launch with MangoHud overlay when enabled",
+                    )
+                } else {
+                    tr(
+                        loc,
+                        "当前未检测到 MangoHud，开启后将在安装完成时自动生效",
+                        "mangohud not detected; applies automatically once installed",
+                    )
+                }));
+
+                let wl_btn = make_pill_button(
+                    tr(loc, "强制 Wayland", "Force Wayland"),
+                    cur_profile.force_wayland,
+                );
+                wl_btn.set_tooltip_text(Some(tr(
+                    loc,
+                    "自动注入 Proton 与图形应用原生 Wayland 环境变量",
+                    "Set PROTON_ENABLE_WAYLAND=1, SDL_VIDEODRIVER=wayland, and ELECTRON_OZONE_PLATFORM_HINT=wayland",
+                )));
+
+                let env_btn_lbl =
+                    format_custom_env_button_label(cur_profile.custom_env.len(), loc);
+                let env_menu_btn = gtk4::MenuButton::builder()
+                    .label(&env_btn_lbl)
+                    .valign(gtk4::Align::Center)
+                    .build();
+                env_menu_btn.add_css_class("nyx-cpu-menu");
+                if !cur_profile.custom_env.is_empty() {
+                    env_menu_btn.add_css_class("active");
+                }
+                set_pointer(&env_menu_btn);
+                env_menu_btn.set_tooltip_text(Some(tr(
+                    loc,
+                    "管理此应用的专属自定义环境变量",
+                    "Manage validated custom environment variables for this application",
+                )));
+
+                let launch_btn = make_pill_button(tr(loc, "启动", "Launch"), false);
+                launch_btn.set_tooltip_text(Some(tr(
+                    loc,
+                    "立即按当前显卡、CPU 绑核与启动配方启动此应用",
+                    "Launch this application immediately with its GPU, CPU affinity, and launch recipe",
+                )));
+
+                if rt.read_only_mode {
+                    for w in [
+                        gm_btn.upcast_ref::<gtk4::Widget>(),
+                        mh_btn.upcast_ref::<gtk4::Widget>(),
+                        wl_btn.upcast_ref::<gtk4::Widget>(),
+                        env_menu_btn.upcast_ref::<gtk4::Widget>(),
+                        launch_btn.upcast_ref::<gtk4::Widget>(),
+                    ] {
+                        w.set_sensitive(false);
+                        w.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+                    }
+                } else {
+                    let wire_recipe_toggle =
+                        |btn: &gtk4::Button, field_selector: fn(&mut AppLaunchProfile) -> &mut bool| {
+                            let id_c = desktop_id.clone();
+                            let prof_map = Rc::clone(&profiles_ref);
+                            let rt_c = rt.clone();
+                            let badge_c = badge_w.clone();
+                            let coord_done = coord_c.clone();
+                            let btn_c = btn.clone();
+
+                            btn.connect_clicked(move |_| {
+                                if rt_c.read_only_mode {
+                                    return;
+                                }
+                                let updated = {
+                                    let mut map = prof_map.borrow_mut();
+                                    let entry = map.entry(id_c.clone()).or_default();
+                                    let flag = field_selector(entry);
+                                    *flag = !*flag;
+                                    set_pill_active(&btn_c, *flag);
+                                    let snapshot = entry.clone();
+                                    if snapshot.is_default() {
+                                        map.remove(&id_c);
+                                    }
+                                    snapshot
+                                };
+                                persist_launch_profile_async(
+                                    &rt_c,
+                                    &coord_done,
+                                    &badge_c,
+                                    &id_c,
+                                    updated,
+                                    loc,
+                                );
+                            });
+                        };
+
+                    wire_recipe_toggle(&gm_btn, |p| &mut p.gamemode);
+                    wire_recipe_toggle(&mh_btn, |p| &mut p.mangohud);
+                    wire_recipe_toggle(&wl_btn, |p| &mut p.force_wayland);
+
+                    {
+                        let app_owned = app.clone();
+                        let prof_map = Rc::clone(&profiles_ref);
+                        let rt_c = rt.clone();
+                        let badge_c = badge_w.clone();
+                        let coord_done = coord_c.clone();
+                        env_menu_btn.set_create_popup_func(move |mb| {
+                            let pop = build_custom_env_popover(
+                                mb,
+                                &app_owned,
+                                &prof_map,
+                                &rt_c,
+                                &badge_c,
+                                &coord_done,
+                                loc,
+                            );
+                            mb.set_popover(Some(&pop));
+                        });
+                    }
+
+                    {
+                        let app_owned = app.clone();
+                        let app_title = disp_title.to_string();
+                        let prefs_c = Rc::clone(&prefs_ref);
+                        let cpu_prefs_c = Rc::clone(&cpu_prefs_ref);
+                        let prof_map = Rc::clone(&profiles_ref);
+                        let rt_c = rt.clone();
+                        let coord_done = coord_c.clone();
+
+                        launch_btn.connect_clicked(move |_| {
+                            if rt_c.read_only_mode {
+                                return;
+                            }
+                            let gpu_mode = prefs_c
+                                .borrow()
+                                .get(&app_owned.desktop_id)
+                                .copied()
+                                .unwrap_or(GpuLaunchMode::Auto);
+                            let cpu_aff = cpu_prefs_c
+                                .borrow()
+                                .get(&app_owned.desktop_id)
+                                .cloned();
+                            let prof = prof_map
+                                .borrow()
+                                .get(&app_owned.desktop_id)
+                                .cloned()
+                                .unwrap_or_default();
+                            let entry_bg = app_owned.clone();
+                            let name_done = app_title.clone();
+                            let coord_fin = coord_done.clone();
+
+                            coord_done.spawn_scoped(
+                                &rt_c,
+                                async move {
+                                    tokio::task::spawn_blocking(move || {
+                                        launch_desktop_app_with_profile(
+                                            &entry_bg,
+                                            gpu_mode,
+                                            cpu_aff.as_deref(),
+                                            &prof,
+                                        )
+                                        .map_err(|e| e.to_string())
+                                    })
+                                    .await
+                                    .map_err(|e| e.to_string())?
+                                },
+                                move |res| match res {
+                                    Ok(_pid) => coord_fin.toast(&match loc {
+                                        UiLocale::ZhCn => format!("已按启动配方启动：{name_done}"),
+                                        UiLocale::EnUs => format!("Launched {name_done} with recipe"),
+                                    }),
+                                    Err(err) => coord_fin.toast(&match loc {
+                                        UiLocale::ZhCn => format!("启动 {name_done} 失败：{err}"),
+                                        UiLocale::EnUs => format!("Failed launching {name_done}: {err}"),
+                                    }),
+                                },
+                            );
+                        });
+                    }
+                }
+
+                let recipe_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+                recipe_spacer.set_hexpand(true);
+
+                recipe_row.append(&gm_btn);
+                recipe_row.append(&mh_btn);
+                recipe_row.append(&wl_btn);
+                recipe_row.append(&env_menu_btn);
+                recipe_row.append(&recipe_spacer);
+                recipe_row.append(&launch_btn);
+                card_row.append(&recipe_row);
+
+                list_w.append(&card_row);
             }
         })
     };
@@ -609,8 +869,355 @@ pub fn build_gpu_routing_card(
         let reb = Rc::clone(&rebuild_gpu_routing);
         route_search.connect_search_changed(move |_| reb());
     }
+    {
+        let cust = Rc::clone(&customized_only);
+        let b_all = btn_all_apps.clone();
+        let b_cust = btn_custom_apps.clone();
+        let reb = Rc::clone(&rebuild_gpu_routing);
+        btn_all_apps.connect_clicked(move |_| {
+            cust.set(false);
+            set_pill_active(&b_all, true);
+            set_pill_active(&b_cust, false);
+            reb();
+        });
+    }
+    {
+        let cust = Rc::clone(&customized_only);
+        let b_all = btn_all_apps;
+        let b_cust = btn_custom_apps.clone();
+        let reb = Rc::clone(&rebuild_gpu_routing);
+        btn_custom_apps.connect_clicked(move |_| {
+            cust.set(true);
+            set_pill_active(&b_all, false);
+            set_pill_active(&b_cust, true);
+            reb();
+        });
+    }
 
     route_card
+}
+
+pub(crate) fn format_custom_env_button_label(count: usize, locale: UiLocale) -> String {
+    if count == 0 {
+        tr(locale, "环境变量", "Custom Env").to_string()
+    } else {
+        match locale {
+            UiLocale::ZhCn => format!("环境变量 ({count})"),
+            UiLocale::EnUs => format!("Custom Env ({count})"),
+        }
+    }
+}
+
+fn persist_launch_profile_async(
+    rt: &StudioRuntime,
+    coord: &DomainCoordinator,
+    badge: &gtk4::Label,
+    desktop_id: &str,
+    profile: AppLaunchProfile,
+    loc: UiLocale,
+) {
+    let lock = Arc::clone(&rt.perf_write_lock);
+    let id_bg = desktop_id.to_string();
+    let badge_fin = badge.clone();
+    let coord_fin = coord.clone();
+    set_badge_state(
+        badge,
+        BadgeKind::Neutral,
+        tr(loc, "保存中…", "Saving..."),
+    );
+    coord.spawn_scoped(
+        rt,
+        async move {
+            let _guard = lock.lock().await;
+            tokio::task::spawn_blocking(move || {
+                set_app_launch_profile(&state_root_dir(), &id_bg, &profile)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        move |res| match res {
+            Ok(()) => set_badge_state(&badge_fin, BadgeKind::Ok, "app_launch_profiles.json"),
+            Err(err) => {
+                set_badge_state(
+                    &badge_fin,
+                    BadgeKind::Err,
+                    tr(loc, "保存失败", "Save Failed"),
+                );
+                badge_fin.set_tooltip_text(Some(&err));
+                coord_fin.toast(&match loc {
+                    UiLocale::ZhCn => format!("保存应用启动配方失败：{err}"),
+                    UiLocale::EnUs => format!("Failed saving app launch profile: {err}"),
+                });
+            }
+        },
+    );
+}
+
+fn build_custom_env_popover(
+    menu_btn: &gtk4::MenuButton,
+    app: &DesktopAppEntry,
+    profiles_map: &Rc<RefCell<BTreeMap<String, AppLaunchProfile>>>,
+    rt: &StudioRuntime,
+    card_badge: &gtk4::Label,
+    coord: &DomainCoordinator,
+    loc: UiLocale,
+) -> gtk4::Popover {
+    let popover = gtk4::Popover::builder()
+        .has_arrow(true)
+        .autohide(true)
+        .build();
+
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    root.add_css_class("nyx-cpu-popover-body");
+    root.set_size_request(440, -1);
+
+    let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let icon_w = app_icon_widget(app.icon.as_deref(), "application-x-executable-symbolic", 22);
+    let title_lbl = gtk4::Label::new(Some(app.localized_name(loc.as_code())));
+    title_lbl.add_css_class("nyx-nav-title");
+    title_lbl.add_css_class("nyx-user-content");
+    title_lbl.set_halign(gtk4::Align::Start);
+    title_lbl.set_hexpand(true);
+    configure_ellipsize(&title_lbl, 28);
+
+    let tag = gtk4::Label::new(Some("custom_env"));
+    tag.add_css_class("nyx-badge");
+    tag.add_css_class("nyx-user-content");
+    head.append(&icon_w);
+    head.append(&title_lbl);
+    head.append(&tag);
+    root.append(&head);
+
+    let hint_lbl = gtk4::Label::new(Some(tr(
+        loc,
+        "变量名须由大写字母、数字与下划线组成（不能以数字开头），禁止注入高危系统与链接器变量。",
+        "Variable names must match ^[A-Z_][A-Z0-9_]*$; dangerous linker and session variables are blocked.",
+    )));
+    hint_lbl.add_css_class("nyx-caption");
+    hint_lbl.set_halign(gtk4::Align::Start);
+    hint_lbl.set_xalign(0.0);
+    hint_lbl.set_wrap(true);
+    root.append(&hint_lbl);
+
+    let env_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let env_scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .max_content_height(180)
+        .propagate_natural_height(true)
+        .hexpand(true)
+        .child(&env_list_box)
+        .build();
+    root.append(&env_scroller);
+
+    let add_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let key_entry = gtk4::Entry::builder()
+        .placeholder_text(tr(loc, "变量名", "VAR_NAME"))
+        .hexpand(true)
+        .build();
+    key_entry.add_css_class("nyx-user-content");
+
+    let val_entry = gtk4::Entry::builder()
+        .placeholder_text(tr(loc, "变量值", "value"))
+        .hexpand(true)
+        .build();
+    val_entry.add_css_class("nyx-user-content");
+
+    let add_btn = gtk4::Button::with_label(tr(loc, "添加", "Add"));
+    add_btn.add_css_class("nyx-action-primary");
+    set_pointer(&add_btn);
+    add_row.append(&key_entry);
+    add_row.append(&val_entry);
+    add_row.append(&add_btn);
+    root.append(&add_row);
+
+    let err_lbl = gtk4::Label::new(None);
+    err_lbl.add_css_class("nyx-caption");
+    err_lbl.add_css_class("nyx-user-content");
+    err_lbl.set_halign(gtk4::Align::Start);
+    err_lbl.set_xalign(0.0);
+    err_lbl.set_wrap(true);
+    err_lbl.set_visible(false);
+    root.append(&err_lbl);
+
+    let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let clear_btn = make_pill_button(tr(loc, "清空环境变量", "Clear Env"), false);
+    footer.append(&clear_btn);
+    root.append(&footer);
+
+    let sync_btn_badge = move |mb: &gtk4::MenuButton, count: usize| {
+        mb.set_label(&format_custom_env_button_label(count, loc));
+        if count > 0 {
+            mb.add_css_class("active");
+        } else {
+            mb.remove_css_class("active");
+        }
+    };
+
+    type CallbackSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+    let render_env_rows: CallbackSlot = Rc::new(RefCell::new(None));
+    let render_fn: Rc<dyn Fn()> = {
+        let lb = env_list_box;
+        let mb = menu_btn.clone();
+        let did = app.desktop_id.clone();
+        let map_r = Rc::clone(profiles_map);
+        let rt_c = rt.clone();
+        let coord_c = coord.clone();
+        let badge_c = card_badge.clone();
+        let render_slot = Rc::clone(&render_env_rows);
+
+        Rc::new(move || {
+            clear_box_children(&lb);
+            let env_entries: Vec<(String, String)> = map_r
+                .borrow()
+                .get(&did)
+                .map(|p| p.custom_env.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
+            sync_btn_badge(&mb, env_entries.len());
+
+            if env_entries.is_empty() {
+                let empty = gtk4::Label::new(Some(tr(
+                    loc,
+                    "尚未配置自定义环境变量。",
+                    "No custom environment variables configured.",
+                )));
+                empty.add_css_class("nyx-caption");
+                empty.set_halign(gtk4::Align::Start);
+                lb.append(&empty);
+                return;
+            }
+
+            for (k, v) in env_entries {
+                let erow = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                erow.add_css_class("nyx-stream-row");
+                let kv_lbl = gtk4::Label::new(Some(&format!("{k}={v}")));
+                kv_lbl.add_css_class("nyx-caption");
+                kv_lbl.add_css_class("nyx-tabular");
+                kv_lbl.add_css_class("nyx-user-content");
+                kv_lbl.set_halign(gtk4::Align::Start);
+                kv_lbl.set_hexpand(true);
+                configure_ellipsize(&kv_lbl, 38);
+
+                let rm_btn = make_pill_button(tr(loc, "移除", "Remove"), false);
+                let key_del = k;
+                let id_c = did.clone();
+                let map_c = Rc::clone(&map_r);
+                let rt_inner = rt_c.clone();
+                let coord_inner = coord_c.clone();
+                let badge_inner = badge_c.clone();
+                let slot_c = Rc::clone(&render_slot);
+
+                rm_btn.connect_clicked(move |_| {
+                    if rt_inner.read_only_mode {
+                        return;
+                    }
+                    let updated = {
+                        let mut m = map_c.borrow_mut();
+                        let entry = m.entry(id_c.clone()).or_default();
+                        entry.custom_env.remove(&key_del);
+                        let snap = entry.clone();
+                        if snap.is_default() {
+                            m.remove(&id_c);
+                        }
+                        snap
+                    };
+                    persist_launch_profile_async(
+                        &rt_inner,
+                        &coord_inner,
+                        &badge_inner,
+                        &id_c,
+                        updated,
+                        loc,
+                    );
+                    if let Some(ref f) = *slot_c.borrow() {
+                        f();
+                    }
+                });
+
+                erow.append(&kv_lbl);
+                erow.append(&rm_btn);
+                lb.append(&erow);
+            }
+        })
+    };
+    *render_env_rows.borrow_mut() = Some(Rc::clone(&render_fn));
+    render_fn();
+
+    {
+        let did = app.desktop_id.clone();
+        let map_c = Rc::clone(profiles_map);
+        let rt_c = rt.clone();
+        let coord_c = coord.clone();
+        let badge_c = card_badge.clone();
+        let k_ent = key_entry;
+        let v_ent = val_entry;
+        let e_lbl = err_lbl;
+        let slot_c = Rc::clone(&render_env_rows);
+
+        add_btn.connect_clicked(move |_| {
+            if rt_c.read_only_mode {
+                return;
+            }
+            let k_raw = k_ent.text();
+            let key = k_raw.trim();
+            let val = v_ent.text().to_string();
+            if let Err(err) = validate_env_var_name(key).and_then(|()| validate_env_var_value(&val)) {
+                let msg = match loc {
+                    UiLocale::ZhCn => format!("变量校验失败：{err}"),
+                    UiLocale::EnUs => format!("Validation error: {err}"),
+                };
+                e_lbl.set_text(&msg);
+                e_lbl.set_visible(true);
+                return;
+            }
+            e_lbl.set_visible(false);
+            let updated = {
+                let mut m = map_c.borrow_mut();
+                let entry = m.entry(did.clone()).or_default();
+                entry.custom_env.insert(key.to_string(), val);
+                entry.clone()
+            };
+            k_ent.set_text("");
+            v_ent.set_text("");
+            persist_launch_profile_async(&rt_c, &coord_c, &badge_c, &did, updated, loc);
+            if let Some(ref f) = *slot_c.borrow() {
+                f();
+            }
+        });
+    }
+
+    {
+        let did = app.desktop_id.clone();
+        let map_c = Rc::clone(profiles_map);
+        let rt_c = rt.clone();
+        let coord_c = coord.clone();
+        let badge_c = card_badge.clone();
+        let slot_c = Rc::clone(&render_env_rows);
+
+        clear_btn.connect_clicked(move |_| {
+            if rt_c.read_only_mode {
+                return;
+            }
+            let updated = {
+                let mut m = map_c.borrow_mut();
+                let entry = m.entry(did.clone()).or_default();
+                entry.custom_env.clear();
+                let snap = entry.clone();
+                if snap.is_default() {
+                    m.remove(&did);
+                }
+                snap
+            };
+            persist_launch_profile_async(&rt_c, &coord_c, &badge_c, &did, updated, loc);
+            if let Some(ref f) = *slot_c.borrow() {
+                f();
+            }
+        });
+    }
+
+    popover.set_child(Some(&root));
+    popover
 }
 
 pub(crate) fn mangohud_preset_copy(
@@ -1591,6 +2198,13 @@ mod tests {
                 assert!(
                     validate_single_language_copy(loc, &lbl).is_ok(),
                     "invalid cpu binding label ({loc:?}): {lbl}"
+                );
+            }
+            for count in [0, 3] {
+                let env_lbl = format_custom_env_button_label(count, loc);
+                assert!(
+                    validate_single_language_copy(loc, &env_lbl).is_ok(),
+                    "invalid custom env button label ({loc:?}): {env_lbl}"
                 );
             }
         }
