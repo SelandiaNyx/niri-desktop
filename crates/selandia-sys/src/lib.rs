@@ -29,6 +29,7 @@ pub mod deep_kernel;
 pub mod hardware;
 pub mod hardware_control;
 pub mod kernel_tunables;
+pub mod net_advanced;
 pub mod net_control;
 pub mod niri;
 pub mod pam;
@@ -165,6 +166,22 @@ pub use kernel_tunables::{
     probe_kernel_tunables, probe_kernel_tunables_at, render_sysctl_studio_conf,
     render_thp_tmpfiles_conf, validate_pacman_parallel_downloads, validate_thp_mode,
     validate_vm_tunables,
+};
+pub use net_advanced::{
+    CustomHostEntry, ETC_HOSTS_PATH, HOSTS_BEGIN_MARKER, HOSTS_END_MARKER, HostsEntriesSnapshot,
+    NmSavedConnection, PROXY_DROPIN_REL_PATH, SystemProxyConfig, WireGuardInterfaceInfo,
+    WireGuardPeerInfo, apply_etc_hosts_entries_via_polkit, apply_system_proxy_config,
+    apply_system_proxy_config_at, build_hosts_polkit_args, build_nmcli_autoconnect_args,
+    build_nmcli_connection_toggle_args, build_nmcli_delete_args, count_external_hosts_entries,
+    default_proxy_dropin_path, delete_nm_saved_connection, merge_wireguard_probes,
+    parse_hostnames_input, parse_nmcli_connections, parse_proxy_environment_d_conf,
+    parse_selandia_hosts_block, parse_wg_show_dump, patch_etc_hosts_block,
+    probe_etc_hosts_entries, probe_etc_hosts_entries_at, probe_nm_saved_connections,
+    probe_system_proxy_config, probe_system_proxy_config_at, probe_wireguard_interfaces,
+    probe_wireguard_sysfs_in, render_proxy_environment_d_conf, set_nm_connection_active,
+    set_nm_connection_autoconnect, validate_custom_host_entry, validate_hosts_hostname,
+    validate_hosts_ip, validate_nm_profile_name, validate_nm_uuid, validate_no_proxy_list,
+    validate_proxy_url, validate_system_proxy_config,
 };
 pub use net_control::{
     ALLOWED_REMOTE_SERVICE_UNITS, DnsPreset, NetworkInterfaceSummary, RemoteServiceKind,
