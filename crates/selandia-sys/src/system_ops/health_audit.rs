@@ -1,15 +1,19 @@
 //! 7-Layer read-only OS Health Audit (`run_seven_layer_health_audit`) and transactional
 //! Factory Defaults restorer (`restore_factory_defaults_transactional`).
 //!
-//! - **Managed paths & APIs**: Inspects Niri KDL config via `niri validate -c`, GPU/DRM + VA-API
-//!   devices, PipeWire/WirePlumber + USB audio guard status, session D-Bus + XDG Portal, fonts +
-//!   Fcitx5, ZRAM/Btrfs/THP (`/sys/kernel/mm/transparent_hugepage/enabled`), and Polkit + firewall
-//!   state. Factory Reset captures snapshots under `<state_dir>/recovery-snapshots/factory-<ts>/`
-//!   and resets `conf/desktop-settings.kdl`, `appearance.json`, `performance.json`, `power.json`,
-//!   and `night-light.json`.
-//! - **Explicitly does NOT touch**: Never overwrites user hardware/monitor/custom-bind guards
-//!   (`conf/display-settings.kdl`, `monitor.kdl`, `conf/00-environment.kdl`, `conf/render-guard.kdl`,
-//!   `conf/custom-binds.kdl`, `conf/local.kdl`) and never writes to `/etc`.
+//! - **Managed paths & APIs**: Inspects Niri KDL config via `niri validate -c`, isolated Niri KDL
+//!   guards (`conf/custom-window-rules.kdl`, `conf/custom-binds.kdl`, `conf/render-guard.kdl`),
+//!   isolated session `environment.d` drop-ins (`60-selandia-proxy.conf`, `61-selandia-user-env.conf`),
+//!   GPU/DRM + VA-API devices, PipeWire/WirePlumber + USB audio guard status, session D-Bus + XDG
+//!   Portal, fonts + Fcitx5, ZRAM/Btrfs/THP (`/sys/kernel/mm/transparent_hugepage/enabled`), pending
+//!   `/etc/*.pacnew`/`.pacsave` residuals (`scan_pac_files`), and Polkit + firewall state. Factory
+//!   Reset captures snapshots under `<state_dir>/recovery-snapshots/factory-<ts>/` and resets
+//!   `conf/desktop-settings.kdl`, `appearance.json`, `performance.json`, `power.json`, and
+//!   `night-light.json`.
+//! - **Explicitly does NOT touch**: Never overwrites user hardware/monitor/custom-bind/window-rule
+//!   guards (`conf/display-settings.kdl`, `monitor.kdl`, `conf/00-environment.kdl`,
+//!   `conf/render-guard.kdl`, `conf/custom-binds.kdl`, `conf/custom-window-rules.kdl`,
+//!   `conf/local.kdl`) and never writes to `/etc`.
 //! - **Fault-isolation & rollback**: `restore_factory_defaults_transactional` validates `config.kdl`
 //!   after writing defaults and automatically restores every modified file with its original POSIX
 //!   mode if validation fails; `run_seven_layer_health_audit` degrades cleanly on missing hardware or tools.
@@ -24,11 +28,19 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::arch_maintenance::{ETC_ROOT_PATH, scan_pac_files, scan_pac_files_in};
+use crate::arch_mirrors_bundle::{USER_ENV_DROPIN_REL_PATH, default_xdg_config_dir};
 use crate::audio::pulse_library_version;
 use crate::db::sha256_hex;
 use crate::hardware::discover_gpus;
+use crate::net_advanced::PROXY_DROPIN_REL_PATH;
 use crate::niri::validate_niri_config;
+use crate::window_rules::{
+    CUSTOM_WINDOW_RULES_BEGIN_MARKER, CUSTOM_WINDOW_RULES_END_MARKER, CustomWindowRule,
+    validate_custom_window_rule,
+};
 
+use super::config_manager::{validate_proxy_env_dropin_text, validate_user_env_dropin_text};
 use super::kdl_and_prefs::AppearanceConfigFile;
 use super::storage_and_packages::{probe_remote_and_security, systemctl_is_active};
 use super::{SystemOpsError, atomic_write_file, command_in_path, current_unix_ms};
@@ -105,17 +117,353 @@ fn read_transparent_hugepage_mode() -> &'static str {
         .unwrap_or("unavailable")
 }
 
+const MAX_AUDIT_CONFIG_BYTES: u64 = 512 * 1024;
+const WINDOW_RULE_META_PREFIX: &str = "// @selandia-window-rule ";
+
+#[derive(Debug, Default)]
+struct NiriGuardsAudit {
+    missing: Vec<&'static str>,
+    invalid: Vec<&'static str>,
+}
+
+#[derive(Debug, Default)]
+struct SessionEnvAudit {
+    present_ok: Vec<&'static str>,
+    invalid: Vec<&'static str>,
+}
+
+/// Pure-Rust structural KDL check supporting `//` line comments, nested `/* ... */` block
+/// comments, standard `"..."` strings, and `r#"..."#` raw strings.
+fn validate_kdl_structural_syntax(raw: &str) -> Result<(), String> {
+    if raw.contains('\0') {
+        return Err("KDL file contains NUL bytes".into());
+    }
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0_usize;
+    let mut brace_depth = 0_i32;
+    let mut block_comment_depth = 0_usize;
+
+    while i < len {
+        if block_comment_depth > 0 {
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_comment_depth += 1;
+                i += 2;
+            } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_comment_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        match bytes[i] {
+            b'/' if i + 1 < len && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                block_comment_depth += 1;
+                i += 2;
+            }
+            b'r' if i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') =>
+            {
+                let mut hashes = 0_usize;
+                let mut j = i + 1;
+                while j < len && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'"' {
+                    j += 1;
+                    let mut closed = false;
+                    while j < len {
+                        if bytes[j] == b'"' {
+                            let mut matched = 0_usize;
+                            while matched < hashes && j + 1 + matched < len && bytes[j + 1 + matched] == b'#' {
+                                matched += 1;
+                            }
+                            if matched == hashes {
+                                j += 1 + hashes;
+                                closed = true;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    if !closed {
+                        return Err("unclosed KDL raw string literal".into());
+                    }
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                let mut escaped = false;
+                let mut closed = false;
+                while i < len {
+                    let b = bytes[i];
+                    i += 1;
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        closed = true;
+                        break;
+                    }
+                }
+                if !closed {
+                    return Err("unclosed KDL string literal".into());
+                }
+            }
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace_depth -= 1;
+                if brace_depth < 0 {
+                    return Err("unexpected '}' in KDL".into());
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    if block_comment_depth != 0 {
+        return Err("unclosed '/*' comment in KDL".into());
+    }
+    if brace_depth != 0 {
+        return Err("unclosed '{' block in KDL".into());
+    }
+    Ok(())
+}
+
+fn validate_custom_window_rules_kdl_text(raw: &str) -> Result<(), String> {
+    validate_kdl_structural_syntax(raw)?;
+
+    let mut begin_count = 0_usize;
+    let mut end_count = 0_usize;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t == CUSTOM_WINDOW_RULES_BEGIN_MARKER {
+            begin_count += 1;
+            if begin_count > 1 {
+                return Err("duplicate BEGIN marker in custom-window-rules.kdl".into());
+            }
+        } else if t == CUSTOM_WINDOW_RULES_END_MARKER {
+            if begin_count == 0 || end_count > 0 {
+                return Err("unmatched END marker in custom-window-rules.kdl".into());
+            }
+            end_count += 1;
+        } else if let Some(json_str) = t.strip_prefix(WINDOW_RULE_META_PREFIX) {
+            let parsed = serde_json::from_str::<CustomWindowRule>(json_str.trim())
+                .map_err(|e| format!("invalid window-rule metadata: {e}"))?;
+            validate_custom_window_rule(&parsed).map_err(|e| e.to_string())?;
+        }
+    }
+
+    if begin_count != end_count {
+        return Err("unclosed BEGIN marker in custom-window-rules.kdl".into());
+    }
+    Ok(())
+}
+
+async fn inspect_niri_guard_kdls(niri_dir: &Path) -> NiriGuardsAudit {
+    let specs: [(&str, &str, bool); 3] = [
+        (
+            "conf/custom-window-rules.kdl",
+            "custom-window-rules.kdl",
+            true,
+        ),
+        ("conf/custom-binds.kdl", "custom-binds.kdl", false),
+        ("conf/render-guard.kdl", "render-guard.kdl", false),
+    ];
+
+    let niri_canon = fs::canonicalize(niri_dir).ok();
+    let mut audit = NiriGuardsAudit::default();
+    let mut niri_validate_targets: Vec<(&'static str, PathBuf)> = Vec::new();
+
+    for (rel, label, is_window_rules) in specs {
+        let path = niri_dir.join(rel);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                audit.missing.push(label);
+                continue;
+            }
+            Err(_) => {
+                audit.invalid.push(label);
+                continue;
+            }
+        };
+
+        if meta.file_type().is_symlink() {
+            let (Some(root_c), Ok(target_c)) = (niri_canon.as_ref(), fs::canonicalize(&path))
+            else {
+                audit.invalid.push(label);
+                continue;
+            };
+            if !target_c.starts_with(root_c) || !target_c.is_file() {
+                audit.invalid.push(label);
+                continue;
+            }
+        } else if !meta.is_file() {
+            audit.invalid.push(label);
+            continue;
+        }
+
+        if meta.len() > MAX_AUDIT_CONFIG_BYTES {
+            audit.invalid.push(label);
+            continue;
+        }
+
+        let Ok(raw) = fs::read_to_string(&path) else {
+            audit.invalid.push(label);
+            continue;
+        };
+
+        let structural_res = if is_window_rules {
+            validate_custom_window_rules_kdl_text(&raw)
+        } else {
+            validate_kdl_structural_syntax(&raw)
+        };
+        if structural_res.is_err() {
+            audit.invalid.push(label);
+            continue;
+        }
+
+        niri_validate_targets.push((label, path));
+    }
+
+    if command_in_path("niri") && !niri_validate_targets.is_empty() {
+        let mut futs = Vec::with_capacity(niri_validate_targets.len());
+        for (label, path) in niri_validate_targets {
+            futs.push(async move {
+                let res =
+                    tokio::time::timeout(Duration::from_secs(3), validate_niri_config(&path)).await;
+                (label, matches!(res, Ok(Ok(()))))
+            });
+        }
+        let results = futures_or_join_3(futs).await;
+        for (label, ok) in results {
+            if !ok {
+                audit.invalid.push(label);
+            }
+        }
+    }
+
+    audit
+}
+
+async fn futures_or_join_3<F>(futs: Vec<F>) -> Vec<(&'static str, bool)>
+where
+    F: std::future::Future<Output = (&'static str, bool)>,
+{
+    let mut iter = futs.into_iter();
+    match (iter.next(), iter.next(), iter.next()) {
+        (Some(f1), Some(f2), Some(f3)) => {
+            let (r1, r2, r3) = tokio::join!(f1, f2, f3);
+            vec![r1, r2, r3]
+        }
+        (Some(f1), Some(f2), None) => {
+            let (r1, r2) = tokio::join!(f1, f2);
+            vec![r1, r2]
+        }
+        (Some(f1), None, None) => vec![f1.await],
+        _ => Vec::new(),
+    }
+}
+
+fn inspect_session_env_dropins(xdg_config_dir: &Path) -> SessionEnvAudit {
+    let mut audit = SessionEnvAudit::default();
+    let env_dir = xdg_config_dir.join("environment.d");
+    let env_dir_is_symlink = fs::symlink_metadata(&env_dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+
+    type EnvDropinValidator = fn(&str) -> Result<(), SystemOpsError>;
+    let checks: [(&str, &str, EnvDropinValidator); 2] = [
+        (
+            PROXY_DROPIN_REL_PATH,
+            "60-selandia-proxy.conf",
+            validate_proxy_env_dropin_text,
+        ),
+        (
+            USER_ENV_DROPIN_REL_PATH,
+            "61-selandia-user-env.conf",
+            validate_user_env_dropin_text,
+        ),
+    ];
+
+    for (rel, label, validator) in checks {
+        let path = xdg_config_dir.join(rel);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                audit.invalid.push(label);
+                continue;
+            }
+        };
+        if env_dir_is_symlink
+            || meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.len() > MAX_AUDIT_CONFIG_BYTES
+        {
+            audit.invalid.push(label);
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            audit.invalid.push(label);
+            continue;
+        };
+        if validator(&raw).is_ok() {
+            audit.present_ok.push(label);
+        } else {
+            audit.invalid.push(label);
+        }
+    }
+
+    audit
+}
+
 /// Run the complete 7-Layer read-only System Health Audit:
 /// 1. Compositor & KDL
 /// 2. GPU & VA-API
 /// 3. Audio PipeWire
 /// 4. Portal & D-Bus
 /// 5. Fonts & Fcitx5
-/// 6. Storage, Swap/ZRAM & THP
-/// 7. Security & Polkit
+/// 6. Storage, Swap/ZRAM, THP & Arch Maintenance (`.pacnew`/`.pacsave`)
+/// 7. Security, Polkit & Niri/Session Config Integrity
 pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditReport {
-    let mut items = Vec::with_capacity(14);
+    run_seven_layer_health_audit_with_roots(
+        niri_dir,
+        &default_xdg_config_dir(),
+        Path::new(ETC_ROOT_PATH),
+    )
+    .await
+}
+
+pub(crate) async fn run_seven_layer_health_audit_with_roots(
+    niri_dir: &Path,
+    xdg_config_dir: &Path,
+    etc_root: &Path,
+) -> SystemHealthAuditReport {
+    let mut items = Vec::with_capacity(7);
     let niri_dir_owned = niri_dir.to_path_buf();
+    let xdg_dir_owned = xdg_config_dir.to_path_buf();
+    let etc_root_owned = etc_root.to_path_buf();
 
     // Run independent layer probes concurrently so total audit latency tracks the slowest check, not their sum.
     let layer1_fut = async {
@@ -154,7 +502,9 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
         }
     };
 
-    let sync_probes_fut = tokio::task::spawn_blocking(|| {
+    let niri_guards_fut = inspect_niri_guard_kdls(&niri_dir_owned);
+
+    let sync_probes_fut = tokio::task::spawn_blocking(move || {
         let gpus = discover_gpus();
         let has_vaapi_ihd = Path::new("/usr/lib/dri/iHD_drv_video.so").is_file();
         let has_xe_psr_guard = has_active_xe_psr_guard();
@@ -175,6 +525,12 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
             })
             .unwrap_or(false);
         let thp_mode = read_transparent_hugepage_mode();
+        let pac_report = if etc_root_owned == Path::new(ETC_ROOT_PATH) {
+            scan_pac_files()
+        } else {
+            scan_pac_files_in(&etc_root_owned)
+        };
+        let session_env = inspect_session_env_dropins(&xdg_dir_owned);
         (
             gpus,
             has_vaapi_ihd,
@@ -186,14 +542,17 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
             swappiness,
             btrfs_async_discard,
             thp_mode,
+            pac_report.entries.len(),
+            session_env,
         )
     });
 
     let (
         (kdl_sev, kdl_zh, kdl_en),
+        niri_guards,
         sync_res,
         (pw_ok, wp_ok, portal_ok, sec, polkitd_ok, audio_guard),
-    ) = tokio::join!(layer1_fut, sync_probes_fut, async {
+    ) = tokio::join!(layer1_fut, niri_guards_fut, sync_probes_fut, async {
         tokio::join!(
             systemctl_is_active("pipewire.service", true),
             systemctl_is_active("wireplumber.service", true),
@@ -215,6 +574,8 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
         swappiness,
         btrfs_async_discard,
         thp_mode,
+        pac_pending_count,
+        session_env,
     ) = sync_res.unwrap_or_else(|_| {
         (
             Vec::new(),
@@ -227,6 +588,8 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
             60,
             false,
             "unavailable",
+            0,
+            SessionEnvAudit::default(),
         )
     });
 
@@ -425,92 +788,177 @@ pub async fn run_seven_layer_health_audit(niri_dir: &Path) -> SystemHealthAuditR
         hint_en: String::new(),
     });
 
-    // --- Layer 6: Storage, Swap/ZRAM & THP ---
+    // --- Layer 6: Storage, Swap/ZRAM, THP & Arch Maintenance ---
     let thp_zh = match thp_mode {
         "always" => "全局常开",
         "madvise" => "按需模式",
         "never" => "已关闭",
         _ => "未启用",
     };
-    let layer6_ok = zram_active && thp_mode != "always";
-    let (layer6_hint_zh, layer6_hint_en) = if thp_mode == "always" {
-        (
+    let layer6_ok = zram_active && thp_mode != "always" && pac_pending_count == 0;
+    let mut layer6_hints_zh: Vec<String> = Vec::new();
+    let mut layer6_hints_en: Vec<String> = Vec::new();
+    if thp_mode == "always" {
+        layer6_hints_zh.push(
             "检测到内核透明大页处于全局常开模式，部分游戏运行时可能出现跨核页表抖动；建议按指引部署按需透明大页配置".to_string(),
+        );
+        layer6_hints_en.push(
             "Kernel THP is set to always (common on linux-zen), which can cause Wine/Unity TLB shootdown stalls; deploy systemd/tmpfiles/99-selandia-thp-madvise.conf".to_string(),
-        )
-    } else if !zram_active {
-        (
-            "未检测到已激活的 ZRAM 压缩交换设备".to_string(),
-            "No active ZRAM compressed swap device detected".to_string(),
-        )
-    } else {
-        (String::new(), String::new())
-    };
+        );
+    }
+    if !zram_active {
+        layer6_hints_zh.push("未检测到已激活的 ZRAM 压缩交换设备".to_string());
+        layer6_hints_en.push("No active ZRAM compressed swap device detected".to_string());
+    }
+    if pac_pending_count > 0 {
+        layer6_hints_zh.push(format!(
+            "检测到 {pac_pending_count} 个待处理 pacnew/pacsave 配置残留，请前往配置与诊断页面核对差异并安全合并或清理"
+        ));
+        layer6_hints_en.push(format!(
+            "Found {pac_pending_count} pending .pacnew/.pacsave file(s); open Configs & Audit -> .pacnew & .pacsave Diff Resolver to review diffs and resolve safely"
+        ));
+    }
     items.push(HealthAuditItem {
         layer_index: 6,
-        layer_zh: "存储与压缩交换内存".to_string(),
-        layer_en: "Storage and ZRAM Swap".to_string(),
-        title_zh: "ZRAM 交换盘、文件系统与透明大页".to_string(),
-        title_en: "ZRAM Swap, Filesystem and THP Health".to_string(),
+        layer_zh: "存储、交换与系统维护".to_string(),
+        layer_en: "Storage, Swap & Maintenance".to_string(),
+        title_zh: "ZRAM、透明大页与 pacnew 巡检".to_string(),
+        title_en: "ZRAM, THP & .pacnew Maintenance".to_string(),
         severity: if layer6_ok {
             AuditSeverity::Ok
         } else {
             AuditSeverity::Warn
         },
         detail_zh: format!(
-            "ZRAM：{}，vm.swappiness={}，Btrfs 异步 TRIM：{}，透明大页：{}",
+            "ZRAM：{}，vm.swappiness={}，Btrfs 异步 TRIM：{}，透明大页：{}，待处理 pacnew/pacsave：{} 项",
             if zram_active { "已激活" } else { "未激活" },
             swappiness,
             if btrfs_async_discard { "已启用" } else { "未检测" },
-            thp_zh
+            thp_zh,
+            pac_pending_count
         ),
         detail_en: format!(
-            "ZRAM: {}, vm.swappiness={}, Btrfs async discard: {}, THP: {}",
+            "ZRAM: {}, vm.swappiness={}, Btrfs async discard: {}, THP: {}, pending .pacnew/.pacsave: {}",
             if zram_active { "active" } else { "inactive" },
             swappiness,
             if btrfs_async_discard { "enabled" } else { "not detected" },
-            thp_mode
+            thp_mode,
+            pac_pending_count
         ),
-        hint_zh: layer6_hint_zh,
-        hint_en: layer6_hint_en,
+        hint_zh: layer6_hints_zh.join("；"),
+        hint_en: layer6_hints_en.join("; "),
     });
 
-    // --- Layer 7: Security & Polkit ---
+    // --- Layer 7: Security, Polkit & Niri/Session Config Integrity ---
     let firewall_ok =
         (sec.ufw_service_active && sec.ufw_conf_enabled == Some(true)) || sec.firewalld_active;
+    let kdl_invalid = !niri_guards.invalid.is_empty();
+    let kdl_missing = !niri_guards.missing.is_empty();
+    let env_invalid = !session_env.invalid.is_empty();
+
+    let niri_guards_zh = if kdl_invalid {
+        format!("异常（{}）", niri_guards.invalid.join("、"))
+    } else if kdl_missing {
+        format!("缺失（{}）", niri_guards.missing.join("、"))
+    } else {
+        "全部就绪".to_string()
+    };
+    let niri_guards_en = if kdl_invalid {
+        format!("invalid ({})", niri_guards.invalid.join(", "))
+    } else if kdl_missing {
+        format!("missing ({})", niri_guards.missing.join(", "))
+    } else {
+        "ok".to_string()
+    };
+
+    let session_env_zh = if env_invalid {
+        format!("异常（{}）", session_env.invalid.join("、"))
+    } else if session_env.present_ok.is_empty() {
+        "未启用".to_string()
+    } else {
+        format!("已校验（{}）", session_env.present_ok.join("、"))
+    };
+    let session_env_en = if env_invalid {
+        format!("invalid ({})", session_env.invalid.join(", "))
+    } else if session_env.present_ok.is_empty() {
+        "not configured".to_string()
+    } else {
+        format!("ok ({})", session_env.present_ok.join(", "))
+    };
+
+    let layer7_sev = if kdl_invalid || env_invalid {
+        AuditSeverity::Error
+    } else if !polkitd_ok || !firewall_ok || kdl_missing {
+        AuditSeverity::Warn
+    } else {
+        AuditSeverity::Ok
+    };
+
+    let mut layer7_hints_zh: Vec<String> = Vec::new();
+    let mut layer7_hints_en: Vec<String> = Vec::new();
+    if !firewall_ok {
+        layer7_hints_zh.push("建议启用 UFW 或 firewalld 主机防火墙保护".to_string());
+        layer7_hints_en.push("Consider enabling UFW or Firewalld host firewall protection".to_string());
+    }
+    if !polkitd_ok {
+        layer7_hints_zh.push("Polkit 权限服务未运行，系统级配置鉴权将不可用".to_string());
+        layer7_hints_en.push("Polkit authority service is inactive; privileged config writes will be unavailable".to_string());
+    }
+    if kdl_invalid {
+        layer7_hints_zh.push(format!(
+            "检测到 Niri 独立规则语法或链接异常（{}），请在配置编辑器中修复",
+            niri_guards.invalid.join("、")
+        ));
+        layer7_hints_en.push(format!(
+            "Niri guard KDL syntax or symlink check failed ({}); inspect in Configs & Audit",
+            niri_guards.invalid.join(", ")
+        ));
+    } else if kdl_missing {
+        layer7_hints_zh.push(format!(
+            "部分 Niri 独立规则文件尚未创建（{}），可在配置编辑器或窗口规则页面生成",
+            niri_guards.missing.join("、")
+        ));
+        layer7_hints_en.push(format!(
+            "Optional Niri guard file(s) absent ({}); create or manage them in Studio Configs",
+            niri_guards.missing.join(", ")
+        ));
+    }
+    if env_invalid {
+        layer7_hints_zh.push(format!(
+            "检测到会话环境配置异常（{}），请在配置编辑器核对语法与权限边界",
+            session_env.invalid.join("、")
+        ));
+        layer7_hints_en.push(format!(
+            "Session environment drop-in failed sanity check ({}); verify syntax and symlink safety in Configs",
+            session_env.invalid.join(", ")
+        ));
+    }
+
     items.push(HealthAuditItem {
         layer_index: 7,
-        layer_zh: "系统安全与权限鉴权".to_string(),
-        layer_en: "Security and Polkit".to_string(),
-        title_zh: "防火墙与 Polkit 权限守护状态".to_string(),
-        title_en: "Firewall and Polkit Authority".to_string(),
-        severity: if polkitd_ok && firewall_ok {
-            AuditSeverity::Ok
-        } else {
-            AuditSeverity::Warn
-        },
+        layer_zh: "安全与配置完整性".to_string(),
+        layer_en: "Security & Config Integrity".to_string(),
+        title_zh: "防火墙、Polkit 与 Niri 会话规则".to_string(),
+        title_en: "Firewall, Polkit & Session Configs".to_string(),
+        severity: layer7_sev,
         detail_zh: format!(
-            "Polkit：{}，防火墙保护：{}，密钥环：{}",
+            "Polkit：{}，防火墙保护：{}，密钥环：{}，Niri 守护配置：{}，会话环境规则：{}",
             if polkitd_ok { "运行中" } else { "未运行" },
             if firewall_ok { "已开启" } else { "未开启" },
-            if sec.keyring_active { "已就绪" } else { "未激活" }
+            if sec.keyring_active { "已就绪" } else { "未激活" },
+            niri_guards_zh,
+            session_env_zh
         ),
         detail_en: format!(
-            "Polkit: {}, Firewall: {}, Secret Keyring: {}",
+            "Polkit: {}, Firewall: {}, Secret Keyring: {}, Niri guards: {}, Session env: {}",
             if polkitd_ok { "active" } else { "inactive" },
             if firewall_ok { "enabled" } else { "disabled" },
-            if sec.keyring_active { "ready" } else { "inactive" }
+            if sec.keyring_active { "ready" } else { "inactive" },
+            niri_guards_en,
+            session_env_en
         ),
-        hint_zh: if firewall_ok {
-            String::new()
-        } else {
-            "建议启用 UFW 或 Firewalld 主机防火墙保护".to_string()
-        },
-        hint_en: if firewall_ok {
-            String::new()
-        } else {
-            "Consider enabling UFW or Firewalld host firewall protection".to_string()
-        },
+        hint_zh: layer7_hints_zh.join("；"),
+        hint_en: layer7_hints_en.join("; "),
     });
 
     let ok_count = items
@@ -749,7 +1197,7 @@ mod tests {
 
         fs::write(
             niri_dir.join("config.kdl"),
-            "include \"conf/00-environment.kdl\"\ninclude \"conf/display-settings.kdl\"\ninclude \"conf/desktop-settings.kdl\"\ninclude \"conf/render-guard.kdl\"\ninclude \"conf/custom-binds.kdl\"\ninclude \"conf/custom-window-rules.kdl\"\n",
+            "include \"conf/00-environment.kdl\"\ninclude \"conf/display-settings.kdl\"\ninclude \"conf/desktop-settings.kdl\"\ninclude \"conf/render-guard.kdl\"\ninclude \"conf/custom-binds.kdl\"\ninclude \"conf/custom-window-rules.kdl\"\ninclude \"conf/local.kdl\"\ninclude \"monitor.kdl\"\n",
         )
         .unwrap();
         let env_guard = "environment {\n    LIBVA_DRIVER_NAME \"iHD\"\n}\n";
@@ -757,11 +1205,15 @@ mod tests {
         let render_guard = "// GPU render guard\n";
         let custom_binds_guard = "binds {\n    Mod+Shift+Return { spawn \"alacritty\"; }\n}\n";
         let custom_rules_guard = "// BEGIN SELANDIA CUSTOM WINDOW RULES\nwindow-rule {\n    match app-id=\"^firefox$\"\n    opacity 0.95\n}\n// END SELANDIA CUSTOM WINDOW RULES\n";
+        let local_guard = "// Machine-local user overrides\n";
+        let monitor_guard = "output \"eDP-1\" {\n    scale 1.0\n}\n";
         fs::write(niri_dir.join("conf/00-environment.kdl"), env_guard).unwrap();
         fs::write(niri_dir.join("conf/display-settings.kdl"), display_guard).unwrap();
         fs::write(niri_dir.join("conf/render-guard.kdl"), render_guard).unwrap();
         fs::write(niri_dir.join("conf/custom-binds.kdl"), custom_binds_guard).unwrap();
         fs::write(niri_dir.join("conf/custom-window-rules.kdl"), custom_rules_guard).unwrap();
+        fs::write(niri_dir.join("conf/local.kdl"), local_guard).unwrap();
+        fs::write(niri_dir.join("monitor.kdl"), monitor_guard).unwrap();
         fs::write(
             niri_dir.join("conf/desktop-settings.kdl"),
             "layout {\n    gaps 28\n}\n",
@@ -774,36 +1226,31 @@ mod tests {
         for (idx, item) in audit.items.iter().enumerate() {
             assert_eq!(item.layer_index, (idx as u8) + 1);
             // Verify pure English fields contain 0 CJK characters!
-            assert!(
-                !item
-                    .title_en
-                    .chars()
-                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
-                "English audit title must contain 0 CJK chars: {}",
-                item.title_en
-            );
+            for en in [&item.layer_en, &item.title_en, &item.detail_en, &item.hint_en] {
+                assert!(
+                    !en.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                    "English audit text must contain 0 CJK chars: {en}"
+                );
+            }
         }
 
-        // Transactional Factory Defaults resets desktop-settings.kdl while preserving display, env, render-guard & custom-binds guards!
+        // Transactional Factory Defaults resets desktop-settings.kdl while preserving monitor, display, env, render-guard, custom-binds, custom-window-rules & local guards!
         let outcome = restore_factory_defaults_transactional(&niri_dir, &state_dir)
             .await
             .expect("restore factory defaults");
         assert!(outcome.snapshot_dir.join("manifest.json").is_file());
-        assert!(
-            outcome
-                .preserved_guards
-                .contains(&niri_dir.join("conf/render-guard.kdl"))
-        );
-        assert!(
-            outcome
-                .preserved_guards
-                .contains(&niri_dir.join("conf/custom-binds.kdl"))
-        );
-        assert!(
-            outcome
-                .preserved_guards
-                .contains(&niri_dir.join("conf/custom-window-rules.kdl"))
-        );
+        for rel in [
+            "conf/render-guard.kdl",
+            "conf/custom-binds.kdl",
+            "conf/custom-window-rules.kdl",
+            "conf/local.kdl",
+            "monitor.kdl",
+        ] {
+            assert!(
+                outcome.preserved_guards.contains(&niri_dir.join(rel)),
+                "missing preserved guard {rel}"
+            );
+        }
         assert_eq!(
             fs::read_to_string(niri_dir.join("conf/display-settings.kdl")).unwrap(),
             display_guard,
@@ -829,8 +1276,151 @@ mod tests {
             custom_rules_guard,
             "Studio custom window rules must be 100% preserved"
         );
+        assert_eq!(
+            fs::read_to_string(niri_dir.join("conf/local.kdl")).unwrap(),
+            local_guard,
+            "machine-local overrides must be 100% preserved"
+        );
+        assert_eq!(
+            fs::read_to_string(niri_dir.join("monitor.kdl")).unwrap(),
+            monitor_guard,
+            "fallback monitor.kdl must be 100% preserved"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn deep_audit_checks_pacnew_window_rules_and_session_env_dropins() {
+        let tmp = env::temp_dir().join(format!(
+            "selandia-deep-audit-{}-{}",
+            std::process::id(),
+            current_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let niri_dir = tmp.join("niri");
+        let xdg_dir = tmp.join("xdg");
+        let etc_dir = tmp.join("etc");
+        let outside = tmp.join("outside");
+        fs::create_dir_all(niri_dir.join("conf")).unwrap();
+        fs::create_dir_all(xdg_dir.join("environment.d")).unwrap();
+        fs::create_dir_all(&etc_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        fs::write(
+            niri_dir.join("config.kdl"),
+            "include \"conf/render-guard.kdl\"\ninclude \"conf/custom-binds.kdl\"\ninclude \"conf/custom-window-rules.kdl\"\n",
+        )
+        .unwrap();
+        fs::write(
+            niri_dir.join("conf/render-guard.kdl"),
+            "window-rule {\n    match app-id=r#\"^cs2$\"#\n    variable-refresh-rate false\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            niri_dir.join("conf/custom-binds.kdl"),
+            "binds {\n    Mod+Shift+Return { spawn \"alacritty\"; }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            niri_dir.join("conf/custom-window-rules.kdl"),
+            "// BEGIN SELANDIA CUSTOM WINDOW RULES\nwindow-rule {\n    match app-id=\"^firefox$\"\n    opacity 0.95\n}\n// END SELANDIA CUSTOM WINDOW RULES\n",
+        )
+        .unwrap();
+
+        // 1. Clean baseline: 0 .pacnew/.pacsave, valid KDL guards, absent proxy/user-env drop-ins
+        let clean = run_seven_layer_health_audit_with_roots(&niri_dir, &xdg_dir, &etc_dir).await;
+        assert_eq!(clean.items.len(), 7);
+        let l6_clean = &clean.items[5];
+        assert_eq!(l6_clean.layer_index, 6);
+        assert!(l6_clean.detail_en.contains("pending .pacnew/.pacsave: 0"));
+        assert!(!l6_clean.hint_en.contains(".pacnew"));
+        let l7_clean = &clean.items[6];
+        assert_eq!(l7_clean.layer_index, 7);
+        assert!(l7_clean.detail_en.contains("Niri guards: ok"));
+        assert!(l7_clean.detail_en.contains("Session env: not configured"));
+
+        // 2. Pending .pacnew + .pacsave triggers Layer 6 Warn + Studio guidance; valid 60/61 env drop-ins pass Layer 7
+        fs::write(etc_dir.join("pacman.conf"), "[options]\n").unwrap();
+        fs::write(etc_dir.join("pacman.conf.pacnew"), "[options]\nColor\n").unwrap();
+        fs::write(etc_dir.join("old.conf.pacsave"), "x=1\n").unwrap();
+        fs::write(
+            xdg_dir.join("environment.d/60-selandia-proxy.conf"),
+            "HTTP_PROXY=http://127.0.0.1:7890\nNO_PROXY=localhost,127.0.0.1,::1\n",
+        )
+        .unwrap();
+        fs::write(
+            xdg_dir.join("environment.d/61-selandia-user-env.conf"),
+            "EDITOR=nvim\nQT_QPA_PLATFORM=\"wayland;xcb\"\n",
+        )
+        .unwrap();
+
+        let with_pac = run_seven_layer_health_audit_with_roots(&niri_dir, &xdg_dir, &etc_dir).await;
+        let l6_pac = &with_pac.items[5];
+        assert_eq!(l6_pac.severity, AuditSeverity::Warn);
+        assert!(l6_pac.detail_en.contains("pending .pacnew/.pacsave: 2"));
+        assert!(l6_pac.hint_en.contains("Configs & Audit"));
+        assert!(l6_pac.hint_zh.contains("配置与诊断"));
+        let l7_env_ok = &with_pac.items[6];
+        assert!(l7_env_ok.detail_en.contains("Niri guards: ok"));
+        assert!(
+            l7_env_ok
+                .detail_en
+                .contains("Session env: ok (60-selandia-proxy.conf, 61-selandia-user-env.conf)")
+        );
+
+        // 3. Missing custom-window-rules.kdl is reported cleanly
+        fs::remove_file(niri_dir.join("conf/custom-window-rules.kdl")).unwrap();
+        let missing_rules =
+            run_seven_layer_health_audit_with_roots(&niri_dir, &xdg_dir, &etc_dir).await;
+        let l7_missing = &missing_rules.items[6];
+        assert_ne!(l7_missing.severity, AuditSeverity::Ok);
+        assert!(
+            l7_missing
+                .detail_en
+                .contains("Niri guards: missing (custom-window-rules.kdl)")
+        );
+
+        // 4. Malformed custom-window-rules.kdl, invalid proxy URL, and symlinked user-env drop-in -> Error
+        fs::write(
+            niri_dir.join("conf/custom-window-rules.kdl"),
+            "window-rule {\n    opacity 0.5\n",
+        )
+        .unwrap();
+        fs::write(
+            xdg_dir.join("environment.d/60-selandia-proxy.conf"),
+            "HTTP_PROXY=not-a-valid-proxy\n",
+        )
+        .unwrap();
+        fs::remove_file(xdg_dir.join("environment.d/61-selandia-user-env.conf")).unwrap();
+        fs::write(outside.join("env.conf"), "FOO=bar\n").unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("env.conf"),
+            xdg_dir.join("environment.d/61-selandia-user-env.conf"),
+        )
+        .unwrap();
+
+        let broken = run_seven_layer_health_audit_with_roots(&niri_dir, &xdg_dir, &etc_dir).await;
+        let l7_broken = &broken.items[6];
+        assert_eq!(l7_broken.severity, AuditSeverity::Error);
+        assert!(l7_broken.detail_en.contains("custom-window-rules.kdl"));
+        assert!(l7_broken.detail_en.contains("60-selandia-proxy.conf"));
+        assert!(l7_broken.detail_en.contains("61-selandia-user-env.conf"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn kdl_structural_validator_handles_raw_strings_nested_comments_and_unclosed_braces() {
+        assert!(
+            validate_kdl_structural_syntax(
+                "/* outer /* inner */ outer */ window-rule {\n    match app-id=r#\"^(a|b){1}$\"#\n}\n"
+            )
+            .is_ok()
+        );
+        assert!(validate_kdl_structural_syntax("window-rule {\n    opacity 0.5\n").is_err());
+        assert!(validate_kdl_structural_syntax("window-rule }\n").is_err());
+        assert!(validate_kdl_structural_syntax("match app-id=r#\"unclosed\n").is_err());
     }
 
     #[test]

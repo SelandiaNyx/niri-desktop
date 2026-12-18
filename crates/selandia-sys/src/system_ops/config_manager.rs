@@ -3,15 +3,20 @@
 //! JSON, TOML/INI), timestamped backup/prune/one-click undo, and Polkit-staged `/etc` writes.
 //!
 //! - **Managed paths & APIs**: Niri modular KDL tree (`config.kdl`, `conf/*.kdl`, including isolated
-//!   `conf/render-guard.kdl` and `conf/custom-binds.kdl`), desktop user dotfiles (`$XDG_CONFIG_HOME/*`,
-//!   `~/.bashrc`), `/etc/{pacman,makepkg,mkinitcpio}.conf`, `/etc/sysctl.d/*.conf`, `/etc/tmpfiles.d/*.conf`,
-//!   `/etc/modprobe.d/*.conf`, `/etc/udev/rules.d/*.rules`, `/etc/fstab` (read-only guard);
+//!   `conf/render-guard.kdl`, `conf/custom-binds.kdl`, and `conf/custom-window-rules.kdl`), desktop
+//!   user dotfiles (`$XDG_CONFIG_HOME/*`, `~/.bashrc`, isolated `environment.d/60-selandia-proxy.conf`,
+//!   `environment.d/61-selandia-user-env.conf`, `pipewire/pipewire.conf.d/52-selandia-echo-cancel.conf`),
+//!   `/etc/{pacman,makepkg,mkinitcpio}.conf`, `/etc/sysctl.d/*.conf`, `/etc/tmpfiles.d/*.conf`,
+//!   `/etc/modules-load.d/99-selandia-studio.conf`, `/etc/modprobe.d/*.conf` (including isolated
+//!   `99-selandia-blacklist.conf`), `/etc/udev/rules.d/*.rules`, `/etc/fstab` (read-only guard);
 //!   backups in `$XDG_STATE_HOME/selandia-niri/config-backups/<spec_id>/`; `pkexec install -Dm0644`.
 //! - **Explicitly does NOT touch**: Sensitive credential/identity targets (`shadow`, `passwd`,
 //!   `sudoers.d`, `polkit-1`, SSH host/private keys, `wpa_supplicant`) or unapproved arbitrary paths.
-//! - **Fault-isolation & safety boundaries**: Rejects symlinks escaping `/etc`, NUL bytes, and
-//!   oversized payloads (`> 512 KiB`); stages KDL validation in isolated `0700` temp trees so invalid
-//!   edits never overwrite live configs; exposes `pub(crate)` Polkit staging primitives for sibling modules.
+//! - **Fault-isolation & safety boundaries**: Rejects symlinks escaping `/etc`, symlinked isolated
+//!   drop-ins/parent dirs, NUL bytes, and oversized payloads (`> 512 KiB`); preserves `0600` mode for
+//!   proxy/session-env drop-ins; stages KDL validation in isolated `0700` temp trees so invalid
+//!   edits never overwrite live configs; exposes `pub(crate)` Polkit & drop-in validation primitives
+//!   for sibling modules.
 
 use std::collections::HashSet;
 use std::env;
@@ -26,7 +31,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
 
+use crate::arch_maintenance::{validate_blacklist_module_name, validate_kernel_module_name};
+use crate::arch_mirrors_bundle::{
+    USER_ENV_DROPIN_REL_PATH, validate_env_value, validate_posix_env_key,
+};
+use crate::audio_profiles::PIPEWIRE_ECHO_CANCEL_REL;
 use crate::db::state_root_dir;
+use crate::net_advanced::{PROXY_DROPIN_REL_PATH, validate_no_proxy_list, validate_proxy_url};
 use crate::niri::{default_niri_config_path, validate_niri_config};
 
 use super::{
@@ -406,6 +417,284 @@ pub(crate) fn validate_staged_polkit_file(staged_path: &Path) -> Result<(), Syst
 
 pub(crate) fn validate_ini_or_conf_text(text: &str) -> Result<(), SystemOpsError> {
     validate_toml_or_ini(text, false)
+}
+
+fn unquote_environment_d_value(raw: &str) -> Result<String, SystemOpsError> {
+    let t = raw.trim();
+    if t.starts_with('"') {
+        if t.len() < 2 || !t.ends_with('"') {
+            return Err(SystemOpsError::Validation(
+                "unclosed double-quoted environment value".into(),
+            ));
+        }
+        let inner = &t[1..t.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        let mut trailing_escape = false;
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(next_ch) = chars.next() {
+                    out.push(next_ch);
+                } else {
+                    trailing_escape = true;
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        if trailing_escape {
+            return Err(SystemOpsError::Validation(
+                "unclosed double-quoted environment value (trailing backslash)".into(),
+            ));
+        }
+        return Ok(out);
+    }
+    if t.starts_with('\'') {
+        if t.len() < 2 || !t.ends_with('\'') {
+            return Err(SystemOpsError::Validation(
+                "unclosed single-quoted environment value".into(),
+            ));
+        }
+        return Ok(t[1..t.len() - 1].to_string());
+    }
+    if t.contains('"') || t.contains('\'') {
+        return Err(SystemOpsError::Validation(
+            "unexpected quote inside unquoted environment value".into(),
+        ));
+    }
+    Ok(t.to_string())
+}
+
+/// Validate `$XDG_CONFIG_HOME/environment.d/60-selandia-proxy.conf` syntax and proxy URLs.
+pub(crate) fn validate_proxy_env_dropin_text(raw: &str) -> Result<(), SystemOpsError> {
+    if raw.contains('\0') {
+        return Err(SystemOpsError::Validation(
+            "proxy config must not contain NUL bytes".into(),
+        ));
+    }
+    for (idx, line_raw) in raw.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line_raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k_raw, v_raw)) = trimmed.split_once('=') else {
+            return Err(SystemOpsError::Validation(format!(
+                "expected KEY=VALUE assignment on line {line_no}"
+            )));
+        };
+        let key = k_raw.trim();
+        if key.is_empty()
+            || key.len() > 64
+            || !(key.as_bytes()[0].is_ascii_alphabetic() || key.as_bytes()[0] == b'_')
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(SystemOpsError::Validation(format!(
+                "invalid proxy environment variable '{key}' on line {line_no}"
+            )));
+        }
+        let unquoted = unquote_environment_d_value(v_raw)?;
+        if unquoted.chars().any(char::is_control) {
+            return Err(SystemOpsError::Validation(format!(
+                "control characters are forbidden in proxy value on line {line_no}"
+            )));
+        }
+        match key {
+            "HTTP_PROXY" | "http_proxy" | "HTTPS_PROXY" | "https_proxy" | "ALL_PROXY"
+            | "all_proxy" | "FTP_PROXY" | "ftp_proxy" => {
+                validate_proxy_url(&unquoted)?;
+            }
+            "NO_PROXY" | "no_proxy" => {
+                validate_no_proxy_list(&unquoted)?;
+            }
+            _ => {
+                if unquoted.is_empty() {
+                    return Err(SystemOpsError::Validation(format!(
+                        "environment variable '{key}' has empty value on line {line_no}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate `$XDG_CONFIG_HOME/environment.d/61-selandia-user-env.conf` syntax and POSIX env vars.
+pub(crate) fn validate_user_env_dropin_text(raw: &str) -> Result<(), SystemOpsError> {
+    if raw.contains('\0') {
+        return Err(SystemOpsError::Validation(
+            "user environment config must not contain NUL bytes".into(),
+        ));
+    }
+    for (idx, line_raw) in raw.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line_raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k_raw, v_raw)) = trimmed.split_once('=') else {
+            return Err(SystemOpsError::Validation(format!(
+                "expected KEY=VALUE assignment on line {line_no}"
+            )));
+        };
+        validate_posix_env_key(k_raw)?;
+        let unquoted = unquote_environment_d_value(v_raw)?;
+        validate_env_value(&unquoted)?;
+    }
+    Ok(())
+}
+
+/// Validate PipeWire SPA-JSON syntax (balanced `{ }`, `[ ]`, and `"..."` literals outside `#` comments).
+fn validate_spa_json_text(raw: &str) -> Result<(), SystemOpsError> {
+    let mut brace_depth: i32 = 0;
+    let mut bracket_depth: i32 = 0;
+    for (idx, line) in raw.lines().enumerate() {
+        let line_no = idx + 1;
+        let mut in_dq = false;
+        let mut escaped = false;
+        for b in line.bytes() {
+            if in_dq {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_dq = false;
+                }
+                continue;
+            }
+            match b {
+                b'#' => break,
+                b'"' => in_dq = true,
+                b'{' => brace_depth += 1,
+                b'}' => {
+                    brace_depth -= 1;
+                    if brace_depth < 0 {
+                        return Err(SystemOpsError::Validation(format!(
+                            "unexpected '}}' in PipeWire SPA-JSON on line {line_no}"
+                        )));
+                    }
+                }
+                b'[' => bracket_depth += 1,
+                b']' => {
+                    bracket_depth -= 1;
+                    if bracket_depth < 0 {
+                        return Err(SystemOpsError::Validation(format!(
+                            "unexpected ']' in PipeWire SPA-JSON on line {line_no}"
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if in_dq {
+            return Err(SystemOpsError::Validation(format!(
+                "unclosed string literal in PipeWire SPA-JSON on line {line_no}"
+            )));
+        }
+    }
+    if brace_depth != 0 || bracket_depth != 0 {
+        return Err(SystemOpsError::Validation(
+            "unbalanced '{' or '[' block in PipeWire SPA-JSON configuration".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_modules_load_text(raw: &str) -> Result<(), SystemOpsError> {
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        validate_kernel_module_name(trimmed)?;
+    }
+    Ok(())
+}
+
+fn validate_modprobe_blacklist_text(raw: &str) -> Result<(), SystemOpsError> {
+    for (idx, raw_line) in raw.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(directive) = parts.next() else {
+            continue;
+        };
+        match directive {
+            "blacklist" => {
+                let Some(mod_name) = parts.next() else {
+                    return Err(SystemOpsError::Validation(format!(
+                        "missing module name after 'blacklist' on line {line_no}"
+                    )));
+                };
+                if parts.next().is_some() {
+                    return Err(SystemOpsError::Validation(format!(
+                        "unexpected extra token after 'blacklist {mod_name}' on line {line_no}"
+                    )));
+                }
+                validate_blacklist_module_name(mod_name)?;
+            }
+            "install" | "remove" => {
+                let Some(mod_name) = parts.next() else {
+                    return Err(SystemOpsError::Validation(format!(
+                        "missing module name after '{directive}' on line {line_no}"
+                    )));
+                };
+                if parts.next().is_none() {
+                    return Err(SystemOpsError::Validation(format!(
+                        "missing command after '{directive} {mod_name}' on line {line_no}"
+                    )));
+                }
+                validate_blacklist_module_name(mod_name)?;
+            }
+            "options" => {
+                let Some(mod_name) = parts.next() else {
+                    return Err(SystemOpsError::Validation(format!(
+                        "missing module name after 'options' on line {line_no}"
+                    )));
+                };
+                if parts.next().is_none() {
+                    return Err(SystemOpsError::Validation(format!(
+                        "missing module option after 'options {mod_name}' on line {line_no}"
+                    )));
+                }
+                validate_kernel_module_name(mod_name)?;
+            }
+            "alias" | "softdep" | "weakdep" => {
+                if parts.next().is_none() || parts.next().is_none() {
+                    return Err(SystemOpsError::Validation(format!(
+                        "incomplete '{directive}' directive on line {line_no}"
+                    )));
+                }
+            }
+            _ => {
+                return Err(SystemOpsError::Validation(format!(
+                    "unsupported modprobe.d directive '{directive}' on line {line_no}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_isolated_user_dropin_spec(spec_id: &str) -> bool {
+    matches!(
+        spec_id,
+        "app.selandia_proxy" | "app.selandia_user_env" | "app.pipewire_echo_cancel"
+    )
+}
+
+fn user_config_file_mode(spec_id: &str) -> u32 {
+    if matches!(spec_id, "app.selandia_proxy" | "app.selandia_user_env") {
+        0o600
+    } else {
+        0o644
+    }
 }
 
 pub struct ConfigFilesManager {
@@ -840,6 +1129,42 @@ impl ConfigFilesManager {
                 "为 Wine 与游戏音频流设定 512/48000 安全缓冲下限",
                 "Minimum 512/48000 (10.67 ms) PipeWire-Pulse buffer floor for Wine and games",
             ),
+            mk(
+                "app.pipewire_echo_cancel",
+                ConfigCategory::DesktopApps,
+                ConfigSyntaxKind::PlainText,
+                self.xdg_config_dir.join(PIPEWIRE_ECHO_CANCEL_REL),
+                false,
+                false,
+                "PipeWire 回声消除与降噪",
+                "PipeWire Echo Cancel & Denoise",
+                "基于 PipeWire 内置 WebRTC AEC 声学回声消除与语音降噪的独立音频规则，零额外守护进程",
+                "PipeWire built-in WebRTC AEC echo cancellation and noise suppression drop-in (zero external daemon)",
+            ),
+            mk(
+                "app.selandia_proxy",
+                ConfigCategory::DesktopApps,
+                ConfigSyntaxKind::IniOrConf,
+                self.xdg_config_dir.join(PROXY_DROPIN_REL_PATH),
+                false,
+                false,
+                "会话网络代理环境",
+                "Session Proxy Environment",
+                "由 Studio 独立托管的代理环境变量配置，写入 ~/.config/environment.d/60-selandia-proxy.conf 并采用 0600 权限隔离",
+                "Studio-managed HTTP/HTTPS/SOCKS5/NO_PROXY session drop-in (0600, isolated from sibling environment.d files)",
+            ),
+            mk(
+                "app.selandia_user_env",
+                ConfigCategory::DesktopApps,
+                ConfigSyntaxKind::IniOrConf,
+                self.xdg_config_dir.join(USER_ENV_DROPIN_REL_PATH),
+                false,
+                false,
+                "用户会话环境变量",
+                "User Session Environment",
+                "由 Studio 独立托管的会话级环境变量配置，写入 ~/.config/environment.d/61-selandia-user-env.conf 且与代理配置互不干扰",
+                "Studio-managed user session environment variables drop-in (0600, isolated from proxy drop-in)",
+            ),
             // 3. System /etc Configurations (Polkit Admin-Authorized or Read-Only Guard)
             mk(
                 "etc.pacman",
@@ -912,6 +1237,30 @@ impl ConfigFilesManager {
                 "Studio Managed Sysctl Tunables",
                 "由系统设置中心托管的虚拟内存与游戏映射内核参数（需管理员鉴权）",
                 "Studio-managed virtual memory and gaming sysctl parameters (Polkit auth)",
+            ),
+            mk(
+                "etc.modules_load_selandia",
+                ConfigCategory::ReadOnlySystemEtc,
+                ConfigSyntaxKind::IniOrConf,
+                self.etc_dir.join("modules-load.d/99-selandia-studio.conf"),
+                false,
+                true,
+                "开机自动加载内核模块",
+                "Boot Auto-Load Kernel Modules",
+                "由 Studio 独立托管的开机自动加载内核模块配置 /etc/modules-load.d/99-selandia-studio.conf（需管理员鉴权）",
+                "Studio-managed boot kernel module auto-load drop-in /etc/modules-load.d/99-selandia-studio.conf (Polkit auth)",
+            ),
+            mk(
+                "etc.modprobe_blacklist_selandia",
+                ConfigCategory::ReadOnlySystemEtc,
+                ConfigSyntaxKind::IniOrConf,
+                self.etc_dir.join("modprobe.d/99-selandia-blacklist.conf"),
+                false,
+                true,
+                "内核模块黑名单规则",
+                "Kernel Module Blacklist Drop-In",
+                "由 Studio 独立托管的内核驱动黑名单规则 /etc/modprobe.d/99-selandia-blacklist.conf，受关键引导模块安全保护（需管理员鉴权）",
+                "Studio-managed kernel module blacklist drop-in /etc/modprobe.d/99-selandia-blacklist.conf with critical-module protection (Polkit auth)",
             ),
             mk(
                 "etc.greetd",
@@ -1146,24 +1495,31 @@ impl ConfigFilesManager {
             )));
         }
 
-        if let Ok(meta) = fs::symlink_metadata(&entry.path)
-            && meta.file_type().is_symlink()
-        {
+        if let Ok(rel) = entry.path.strip_prefix(&self.etc_dir) {
             let Ok(etc_canon) = fs::canonicalize(&self.etc_dir) else {
                 return Err(SystemOpsError::PermissionDenied(
                     "unable to canonicalize /etc root".into(),
                 ));
             };
-            let Ok(target_canon) = fs::canonicalize(&entry.path) else {
-                return Err(SystemOpsError::PermissionDenied(
-                    "refusing write to dangling or unreadable /etc symlink".into(),
-                ));
-            };
-            if !target_canon.starts_with(&etc_canon) || is_sensitive_etc_path(&target_canon) {
-                return Err(SystemOpsError::PermissionDenied(format!(
-                    "refusing privileged write through escaping symlink: {}",
-                    entry.path.display()
-                )));
+            let mut cur = self.etc_dir.clone();
+            for comp in rel.components() {
+                cur.push(comp);
+                if let Ok(meta) = fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    let Ok(target_canon) = fs::canonicalize(&cur) else {
+                        return Err(SystemOpsError::PermissionDenied(
+                            "refusing write to dangling or unreadable /etc symlink".into(),
+                        ));
+                    };
+                    if !target_canon.starts_with(&etc_canon) || is_sensitive_etc_path(&target_canon)
+                    {
+                        return Err(SystemOpsError::PermissionDenied(format!(
+                            "refusing privileged write through escaping symlink: {}",
+                            cur.display()
+                        )));
+                    }
+                }
             }
         }
 
@@ -1177,6 +1533,88 @@ impl ConfigFilesManager {
         ])
     }
 
+    /// Enforce path-traversal, sensitive-target, and symlink containment guards before reading or
+    /// modifying `entry`.
+    fn verify_safe_entry_path(&self, entry: &ConfigCatalogEntry) -> Result<(), SystemOpsError> {
+        if has_parent_dir_traversal(&entry.path) || is_sensitive_etc_path(&entry.path) {
+            return Err(SystemOpsError::PermissionDenied(format!(
+                "refusing access to unsafe config path: {}",
+                entry.path.display()
+            )));
+        }
+
+        if entry.requires_polkit {
+            if !entry.path.is_absolute() || !entry.path.starts_with(&self.etc_dir) {
+                return Err(SystemOpsError::PermissionDenied(format!(
+                    "refusing access outside /etc root: {}",
+                    entry.path.display()
+                )));
+            }
+            if let Ok(rel) = entry.path.strip_prefix(&self.etc_dir) {
+                let etc_canon = fs::canonicalize(&self.etc_dir).ok();
+                let mut cur = self.etc_dir.clone();
+                for comp in rel.components() {
+                    cur.push(comp);
+                    if let Ok(meta) = fs::symlink_metadata(&cur)
+                        && meta.file_type().is_symlink()
+                    {
+                        let (Some(etc_c), Ok(target_c)) =
+                            (etc_canon.as_ref(), fs::canonicalize(&cur))
+                        else {
+                            return Err(SystemOpsError::PermissionDenied(format!(
+                                "refusing access through dangling /etc symlink: {}",
+                                cur.display()
+                            )));
+                        };
+                        if !target_c.starts_with(etc_c) || is_sensitive_etc_path(&target_c) {
+                            return Err(SystemOpsError::PermissionDenied(format!(
+                                "refusing access through escaping /etc symlink: {}",
+                                cur.display()
+                            )));
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        if is_isolated_user_dropin_spec(&entry.id)
+            && let Ok(rel) = entry.path.strip_prefix(&self.xdg_config_dir)
+        {
+            let mut cur = self.xdg_config_dir.clone();
+            for comp in rel.components() {
+                cur.push(comp);
+                if let Ok(meta) = fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(SystemOpsError::PermissionDenied(format!(
+                        "refusing access through symlinked isolated drop-in path: {}",
+                        cur.display()
+                    )));
+                }
+            }
+            return Ok(());
+        }
+
+        if let Ok(meta) = fs::symlink_metadata(&entry.path)
+            && meta.file_type().is_symlink()
+        {
+            let Ok(target_c) = fs::canonicalize(&entry.path) else {
+                return Err(SystemOpsError::PermissionDenied(format!(
+                    "refusing access to dangling config symlink: {}",
+                    entry.path.display()
+                )));
+            };
+            if is_sensitive_etc_path(&target_c) {
+                return Err(SystemOpsError::PermissionDenied(format!(
+                    "refusing access to symlink targeting sensitive file: {}",
+                    entry.path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn find_entry(&self, spec_id: &str) -> Result<ConfigCatalogEntry, SystemOpsError> {
         self.catalog()
             .into_iter()
@@ -1186,6 +1624,7 @@ impl ConfigFilesManager {
 
     pub fn read_config_text(&self, spec_id: &str) -> Result<String, SystemOpsError> {
         let entry = self.find_entry(spec_id)?;
+        self.verify_safe_entry_path(&entry)?;
         if !entry.path.is_file() {
             return Ok(String::new());
         }
@@ -1194,6 +1633,7 @@ impl ConfigFilesManager {
 
     pub fn preview_diff(&self, spec_id: &str, proposed_text: &str) -> Result<String, SystemOpsError> {
         let entry = self.find_entry(spec_id)?;
+        self.verify_safe_entry_path(&entry)?;
         let current = if entry.path.is_file() {
             fs::read_to_string(&entry.path)?
         } else {
@@ -1229,6 +1669,30 @@ impl ConfigFilesManager {
             return Err(SystemOpsError::Validation(format!(
                 "configuration text exceeds maximum allowed size ({MAX_CONFIG_FILE_BYTES} bytes)"
             )));
+        }
+
+        match entry.id.as_str() {
+            "app.selandia_proxy" => {
+                validate_proxy_env_dropin_text(proposed_text)?;
+                return Ok(());
+            }
+            "app.selandia_user_env" => {
+                validate_user_env_dropin_text(proposed_text)?;
+                return Ok(());
+            }
+            "app.pipewire_echo_cancel" => {
+                validate_spa_json_text(proposed_text)?;
+                return Ok(());
+            }
+            "etc.modules_load_selandia" => {
+                validate_modules_load_text(proposed_text)?;
+                return Ok(());
+            }
+            "etc.modprobe_blacklist_selandia" => {
+                validate_modprobe_blacklist_text(proposed_text)?;
+                return Ok(());
+            }
+            _ => {}
         }
 
         match entry.syntax {
@@ -1287,6 +1751,7 @@ impl ConfigFilesManager {
         proposed_text: &str,
     ) -> Result<Option<ConfigBackupMeta>, SystemOpsError> {
         let entry = self.find_entry(spec_id)?;
+        self.verify_safe_entry_path(&entry)?;
         self.validate_proposed_content(spec_id, proposed_text).await?;
 
         let backup_meta = if entry.path.is_file() {
@@ -1313,7 +1778,11 @@ impl ConfigFilesManager {
             let args = self.build_polkit_install_args(&staged.file_path, &entry)?;
             run_pkexec_args(&args).await?;
         } else {
-            atomic_write_file(&entry.path, proposed_text.as_bytes(), 0o644)?;
+            atomic_write_file(
+                &entry.path,
+                proposed_text.as_bytes(),
+                user_config_file_mode(spec_id),
+            )?;
         }
         Ok(backup_meta)
     }
@@ -1357,6 +1826,7 @@ impl ConfigFilesManager {
                 "cannot modify read-only system file".into(),
             ));
         }
+        self.verify_safe_entry_path(&entry)?;
         let mut backups = self.list_backups(spec_id);
         let Some(latest) = backups.drain(..).next() else {
             return Err(SystemOpsError::Validation(format!(
@@ -1370,7 +1840,7 @@ impl ConfigFilesManager {
             let args = self.build_polkit_install_args(&staged.file_path, &entry)?;
             run_pkexec_args(&args).await?;
         } else {
-            atomic_write_file(&entry.path, text.as_bytes(), 0o644)?;
+            atomic_write_file(&entry.path, text.as_bytes(), user_config_file_mode(spec_id))?;
         }
         Ok(latest)
     }
@@ -1957,6 +2427,256 @@ mod tests {
         assert!(meta.backup_path.is_file());
         assert_eq!(mgr.list_backups("etc.pacman").len(), 1);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn isolated_wave_dropins_discovery_parent_creation_backup_symlinks_and_validation() {
+        let tmp = env::temp_dir().join(format!(
+            "selandia-wave-dropins-{}-{}",
+            std::process::id(),
+            current_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let niri_dir = tmp.join("niri");
+        let xdg_dir = tmp.join("xdg");
+        let etc_dir = tmp.join("etc");
+        let bak_dir = tmp.join("backups");
+        let outside = tmp.join("outside");
+        fs::create_dir_all(&niri_dir).unwrap();
+        fs::create_dir_all(&xdg_dir).unwrap();
+        fs::create_dir_all(&etc_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let mgr = ConfigFilesManager::new(&niri_dir, &xdg_dir, &bak_dir).with_etc_root(&etc_dir);
+
+        // 1. All 5 Wave 1-6 isolated drop-ins are registered cleanly even before creation
+        let initial_cat = mgr.catalog();
+        for (id, cat, polkit, rel) in [
+            (
+                "app.selandia_proxy",
+                ConfigCategory::DesktopApps,
+                false,
+                xdg_dir.join("environment.d/60-selandia-proxy.conf"),
+            ),
+            (
+                "app.selandia_user_env",
+                ConfigCategory::DesktopApps,
+                false,
+                xdg_dir.join("environment.d/61-selandia-user-env.conf"),
+            ),
+            (
+                "app.pipewire_echo_cancel",
+                ConfigCategory::DesktopApps,
+                false,
+                xdg_dir.join("pipewire/pipewire.conf.d/52-selandia-echo-cancel.conf"),
+            ),
+            (
+                "etc.modules_load_selandia",
+                ConfigCategory::ReadOnlySystemEtc,
+                true,
+                etc_dir.join("modules-load.d/99-selandia-studio.conf"),
+            ),
+            (
+                "etc.modprobe_blacklist_selandia",
+                ConfigCategory::ReadOnlySystemEtc,
+                true,
+                etc_dir.join("modprobe.d/99-selandia-blacklist.conf"),
+            ),
+        ] {
+            let entry = initial_cat
+                .iter()
+                .find(|e| e.id == id)
+                .unwrap_or_else(|| panic!("missing catalog entry {id}"));
+            assert_eq!(entry.category, cat);
+            assert_eq!(entry.requires_polkit, polkit);
+            assert!(!entry.read_only);
+            assert!(!entry.exists);
+            assert_eq!(entry.path, rel);
+            assert_eq!(mgr.read_config_text(id).unwrap(), "");
+            assert!(mgr.preview_diff(id, "# test\n").unwrap().contains("+# test"));
+        }
+
+        // 2. First write creates missing parent dirs (`environment.d/`, `pipewire/pipewire.conf.d/`)
+        //    with strict 0600 permissions for proxy/user-env, and backs up before subsequent overwrite!
+        let proxy_v1 = "HTTP_PROXY=http://127.0.0.1:7890\nNO_PROXY=localhost,127.0.0.1,::1\n";
+        let proxy_v2 = "HTTP_PROXY=http://127.0.0.1:7891\nNO_PROXY=localhost,127.0.0.1,::1\n";
+        assert!(
+            mgr.save_config_with_backup("app.selandia_proxy", proxy_v1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let proxy_path = xdg_dir.join("environment.d/60-selandia-proxy.conf");
+        assert_eq!(
+            fs::metadata(&proxy_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let proxy_bak = mgr
+            .save_config_with_backup("app.selandia_proxy", proxy_v2)
+            .await
+            .unwrap();
+        assert!(proxy_bak.is_some());
+        mgr.undo_last_change("app.selandia_proxy").await.unwrap();
+        assert_eq!(fs::read_to_string(&proxy_path).unwrap(), proxy_v1);
+        assert_eq!(
+            fs::metadata(&proxy_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let user_env_v1 = "# User env\nEDITOR=nvim\nQT_QPA_PLATFORM=\"wayland;xcb\"\n";
+        assert!(
+            mgr.save_config_with_backup("app.selandia_user_env", user_env_v1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let user_env_path = xdg_dir.join("environment.d/61-selandia-user-env.conf");
+        assert_eq!(
+            fs::metadata(&user_env_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let echo_conf = crate::audio_profiles::render_echo_cancel_conf(
+            &crate::audio_profiles::EchoCancelOptions::default(),
+        );
+        assert!(
+            mgr.save_config_with_backup("app.pipewire_echo_cancel", &echo_conf)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            xdg_dir
+                .join("pipewire/pipewire.conf.d/52-selandia-echo-cancel.conf")
+                .is_file()
+        );
+
+        // 3. Domain-specific safety validators catch bad inputs while permitting valid syntax
+        assert!(
+            mgr.validate_proposed_content("app.selandia_proxy", "HTTP_PROXY=not-a-url\n")
+                .await
+                .is_err()
+        );
+        assert!(
+            mgr.validate_proposed_content("app.selandia_proxy", "BAD_LINE_WITHOUT_EQUALS\n")
+                .await
+                .is_err()
+        );
+        assert!(
+            mgr.validate_proposed_content("app.selandia_user_env", "bad_lower=1\n")
+                .await
+                .is_err()
+        );
+        assert!(
+            mgr.validate_proposed_content("app.selandia_user_env", "EMPTY=\n")
+                .await
+                .is_err()
+        );
+        assert!(
+            mgr.validate_proposed_content(
+                "app.pipewire_echo_cancel",
+                "context.modules = [\n  { name = libpipewire-module-echo-cancel\n"
+            )
+            .await
+            .is_err()
+        );
+        mgr.validate_proposed_content("etc.modules_load_selandia", "# boot\nntsync\ntcp_bbr\n")
+            .await
+            .unwrap();
+        assert!(
+            mgr.validate_proposed_content("etc.modules_load_selandia", "bad;rm -rf /\n")
+                .await
+                .is_err()
+        );
+        mgr.validate_proposed_content("etc.modprobe_blacklist_selandia", "blacklist pcspkr\n")
+            .await
+            .unwrap();
+        assert!(matches!(
+            mgr.validate_proposed_content("etc.modprobe_blacklist_selandia", "blacklist nvme_core\n")
+                .await,
+            Err(SystemOpsError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            mgr.validate_proposed_content(
+                "etc.modprobe_blacklist_selandia",
+                "install btrfs /bin/false\n"
+            )
+            .await,
+            Err(SystemOpsError::PermissionDenied(_))
+        ));
+
+        // 4. Polkit argv validation for `/etc` drop-ins & no duplication with modprobe.d scan
+        let staged = write_staged_polkit_file(b"blacklist pcspkr\n").unwrap();
+        let ml_entry = mgr.find_entry("etc.modules_load_selandia").unwrap();
+        let bl_entry = mgr.find_entry("etc.modprobe_blacklist_selandia").unwrap();
+        let ml_args = mgr
+            .build_polkit_install_args(&staged.file_path, &ml_entry)
+            .unwrap();
+        assert_eq!(ml_args[0], "install");
+        assert_eq!(ml_args[1], "-Dm0644");
+        assert_eq!(
+            ml_args[3],
+            etc_dir
+                .join("modules-load.d/99-selandia-studio.conf")
+                .to_string_lossy()
+        );
+        let bl_args = mgr
+            .build_polkit_install_args(&staged.file_path, &bl_entry)
+            .unwrap();
+        assert_eq!(
+            bl_args[3],
+            etc_dir
+                .join("modprobe.d/99-selandia-blacklist.conf")
+                .to_string_lossy()
+        );
+
+        fs::create_dir_all(etc_dir.join("modprobe.d")).unwrap();
+        fs::write(
+            etc_dir.join("modprobe.d/99-selandia-blacklist.conf"),
+            "blacklist pcspkr\n",
+        )
+        .unwrap();
+        let cat_after_etc = mgr.catalog();
+        assert_eq!(
+            cat_after_etc
+                .iter()
+                .filter(|e| e.path == etc_dir.join("modprobe.d/99-selandia-blacklist.conf"))
+                .count(),
+            1
+        );
+
+        // 5. Symlink validators block symlinked isolated user drop-ins AND escaping /etc symlinks
+        fs::write(outside.join("leak.conf"), "SECRET=1\n").unwrap();
+        let echo_path = xdg_dir.join("pipewire/pipewire.conf.d/52-selandia-echo-cancel.conf");
+        fs::remove_file(&echo_path).unwrap();
+        std::os::unix::fs::symlink(outside.join("leak.conf"), &echo_path).unwrap();
+        assert!(matches!(
+            mgr.read_config_text("app.pipewire_echo_cancel"),
+            Err(SystemOpsError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            mgr.save_config_with_backup("app.pipewire_echo_cancel", &echo_conf)
+                .await,
+            Err(SystemOpsError::PermissionDenied(_))
+        ));
+
+        fs::remove_file(etc_dir.join("modprobe.d/99-selandia-blacklist.conf")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("leak.conf"),
+            etc_dir.join("modprobe.d/99-selandia-blacklist.conf"),
+        )
+        .unwrap();
+        assert!(matches!(
+            mgr.build_polkit_install_args(&staged.file_path, &bl_entry),
+            Err(SystemOpsError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            mgr.read_config_text("etc.modprobe_blacklist_selandia"),
+            Err(SystemOpsError::PermissionDenied(_))
+        ));
+
+        drop(staged);
         let _ = fs::remove_dir_all(&tmp);
     }
 }
