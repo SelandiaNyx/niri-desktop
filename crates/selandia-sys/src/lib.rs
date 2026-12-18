@@ -12,6 +12,7 @@
 //! - `system_ops`: Input/Desktop KDL configurator, `xdg-mime`, SwayNC-compatible `NotificationRuleEngine`, `/proc` task & GPU routing inspector, systemd/journalctl/UDisks2/pacman/container/security probes, categorized config editor with unified diff & undo, 7-Layer Health Audit, and transactional Factory Defaults.
 //! - `arch_maintenance`: Bounded Arch `.pacnew`/`.pacsave` scanner & Polkit transactional resolver, zero-subprocess `/proc/modules` inspector, isolated `modules-load.d` / `modprobe.d` blacklist governance, and local `config-backups` archive reader.
 //! - `input_devices`: Zero-subprocess `/proc/bus/input/devices` hardware inspector, `Fcitx5` live diagnostics & safe restart, and extended XDG MIME default app roles.
+//! - `desktop_appearance`: Fontconfig UI/monospace/Nerd Font enumeration, XDG icon & cursor theme discovery, lossless GTK3/GTK4 `settings.ini` management, `gsettings` portal sync, and validated `conf/input.kdl` cursor control.
 //! - `apps_and_store`: Fast XDG `.desktop` scanner with SQLite frecency & fuzzy ranking, Omni-Ray calculator/unit/color evaluator, and user state loader.
 //! - `pam`: Direct FFI bindings to Linux-PAM 1.7.3 (`libpam.so`).
 //! - `db`: SQLite 3.54 WAL persistence (`clipboard_entries`, `notifications`, `app_frecency`, `ai_conversations`, `ai_messages`, `color_swatches`, `notification_rules`).
@@ -30,6 +31,7 @@ pub mod capture;
 pub mod db;
 pub mod dbus_services;
 pub mod deep_kernel;
+pub mod desktop_appearance;
 pub mod hardware;
 pub mod hardware_control;
 pub mod input_devices;
@@ -170,6 +172,17 @@ pub use deep_kernel::{
     scan_vaapi_drivers_in, scan_vulkan_icds_in, set_cpu_epp_via_polkit,
     set_cpu_governor_via_polkit, set_cpu_turbo_via_polkit, set_default_kernel_via_polkit,
     switch_scx_scheduler_via_polkit, validate_cpu_policy_token, wait_for_scx_transition_in,
+};
+pub use desktop_appearance::{
+    CursorThemeInfo, DesktopAppearanceApplyOutcome, DesktopAppearanceSnapshot, FontCatalogSnapshot,
+    GtkAppearanceSettings, IconThemeInfo, apply_cursor_theme_and_size, apply_icon_theme,
+    apply_mono_font, apply_ui_font, default_gtk_settings_paths, default_icon_search_dirs,
+    discover_icon_and_cursor_themes, format_gtk_font_name, parse_fc_list_fonts,
+    parse_gtk_settings_ini, patch_gtk_settings_ini, patch_input_kdl_cursor,
+    probe_desktop_appearance_snapshot, probe_font_catalog, read_gtk_settings_ini_at,
+    scan_icon_and_cursor_themes_in, split_gtk_font_name, validate_cursor_size,
+    validate_font_family_name, validate_font_size_pt, validate_theme_id, visible_icon_themes,
+    write_gtk_settings_ini_at,
 };
 pub use hardware::{
     CpuTelemetry, DRM_IOCTL_XE_DEVICE_QUERY, DiskTelemetry, GpuDeviceInfo, GpuEngineUtilization,

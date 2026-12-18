@@ -137,7 +137,7 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
             sub_en: "Jump straight to apps, displays, performance, or system configuration by purpose",
             kw: "launchpad shortcuts where find 快速直达 工作台 入口 导航",
         },
-        // Domain 1: Appearance
+        // Domain 1: Appearance (4 sub-tabs)
         StaticCardSpec {
             tab: StudioTab::Appearance,
             card_id: "appearance-archetypes",
@@ -150,11 +150,29 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::Appearance,
             card_id: "appearance-presets",
-            zh: "十八款主题预设、护眼、实时排版预览与四向停靠",
-            en: "18 WCAG AAA Presets, Live Typography Preview & 4-Edge Dock",
-            sub_zh: "切换深浅色、护眼色温、四向侧栏停靠、顶栏快捷切换、界面语言、透明度、字号缩放与实时层级预览",
-            sub_en: "Configure dark/light polarity, eye comfort, 4-way dock, header toggles, language, opacity, font scale, and typography preview",
-            kw: "theme palette dark light eye care dock edge left right top bottom language locale opacity font scale typography elevation preview header toggle 主题 配色 深色 浅色 护眼 停靠 语言 透明度 字体 实时排版 层级预览",
+            zh: "十八款主题预设、护眼与实时排版预览",
+            en: "18 WCAG AAA Presets, Eye Comfort & Live Typography Preview",
+            sub_zh: "切换深浅色、护眼色温、表面不透明度、字号缩放与实时层级预览",
+            sub_en: "Configure dark/light polarity, eye comfort, surface opacity, font scale, and live typography preview",
+            kw: "theme palette dark light eye care opacity font scale typography elevation preview 主题 配色 深色 浅色 护眼 透明度 字体 实时排版 层级预览",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Appearance,
+            card_id: "appearance-shell-layout",
+            zh: "侧栏停靠、语言、模糊与动效",
+            en: "Rail Dock, Language, Blur & Motion",
+            sub_zh: "设置四向侧栏停靠、纯单语切换、几何圆角骨架、Niri 窗口动画与毛玻璃半透明背景",
+            sub_en: "Configure 4-way rail dock, single-language UI switch, corner profile, Niri animations, and frosted blur",
+            kw: "dock edge left right top bottom language locale reduced motion blur animations corner profile 侧栏 停靠 方向 语言 动效 动画 模糊 圆角",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Appearance,
+            card_id: "appearance-fonts-themes",
+            zh: "系统字体、图标与指针主题",
+            en: "System Fonts, Icons & Cursor Theme",
+            sub_zh: "动态枚举 Fontconfig 界面与等宽字体（含 Nerd Font 检测）、XDG 图标包与鼠标指针主题大小",
+            sub_en: "Manage Fontconfig UI/monospace fonts (with Nerd Font detection), XDG icon themes, and cursor theme/size",
+            kw: "font fonts sans monospace nerd fontconfig fc-list icon theme cursor size xcursor settings.ini gsettings input.kdl 字体 等宽 图标 主题 指针 光标 大小",
         },
         StaticCardSpec {
             tab: StudioTab::Appearance,
@@ -1017,6 +1035,11 @@ mod tests {
             ("aur search", "pkg-repo-search"),
             ("监听端口 防火墙规则", "pkg-ports-rules"),
             ("listening ports tcp udp", "pkg-ports-rules"),
+            // Domain 1 4-subtab & font/icon/cursor cards
+            ("侧栏 停靠 模糊 动效", "appearance-shell-layout"),
+            ("rail dock language blur motion", "appearance-shell-layout"),
+            ("系统字体 图标 指针", "appearance-fonts-themes"),
+            ("fontconfig nerd font icon cursor size", "appearance-fonts-themes"),
             // Domain 5 sub-tabs & new VPN/Proxy/Hosts/Profiles cards
             ("已保存的网络配置 自动连接", "net-profiles"),
             ("saved profiles autoconnect", "net-profiles"),

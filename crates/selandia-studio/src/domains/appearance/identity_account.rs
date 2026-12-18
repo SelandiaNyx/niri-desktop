@@ -1,25 +1,27 @@
-//! Domain 1 — Appearance & Themes (`StudioTab::Appearance`):
-//! - 3 Structural Archetype Cards with custom Cairo diagrams (`ArchitecturalCrisp` / `SoftTactile` / `TechnicalChamfer`)
-//! - All 18 WCAG AAA Presets (`selandia_design::all_presets()`) × `Dark`/`Light` × `EyeCareMode`
-//! - 4-Way `DockEdge` (`Left` / `Right` / `Top` / `Bottom`) sending full `DaemonRequest::ReloadTheme` + `SetDockEdge`
-//! - Live UI Language Switcher (`简体中文` / `English`) immediately re-rendering Studio & sending `SetLocale` + `ReloadTheme`
-//! - Surface Opacity (`65%..100%`) & Font Scale (`85%..135%`) sliders + Reduced Motion toggle
-//! - System Identity, Hostname, NTP Sync & Dual Timezone (`appearance-timezone`)
-//! - User Account, Login Shell (`chsh`) & `greetd` Greeter Wallpaper Sync (`appearance-user-account`)
-//! - 9-App Cross-Ecosystem Theme Sync (`Niri`, `GTK3/GTK4`, `Qt6/KDE`, `Alacritty`, `Fcitx5`, `btop`, `cava`, `mpv`, `Fish`)
+//! Domain 1 Sub-tab 4 (`"identity"`) — System Identity, Hostname, NTP Sync & Dual Timezones
+//! (`"appearance-timezone"`) and User Account, Login Shell (`chsh`) & `greetd` Greeter Wallpaper
+//! Sync (`"appearance-user-account"`).
+//!
+//! - **Owns**:
+//!   1. Card `"appearance-timezone"`: OS `os-release`, kernel release, arch, system locale,
+//!      RFC-1123 hostname (`hostnamectl` via Polkit), NTP toggle (`timedatectl` via Polkit),
+//!      independent OS vs status-bar/lockscreen IANA timezone controls, and 1-second live dual
+//!      clock preview timer (auto-pauses when hidden/unmapped).
+//!   2. Card `"appearance-user-account"`: Current user account, UID, group membership chips,
+//!      `/etc/shells` login shell switcher (`chsh` via Polkit), and one-click `greetd` login
+//!      screen wallpaper sync (auto-resolving active static/Workshop preview or file picker).
+//! - **Does NOT own**: Theme presets (`themes_presets.rs`), rail/language/motion (`shell_layout.rs`),
+//!   or fonts/icons/cursors/ecosystem sync (`fonts_sync.rs`).
+//! - **Fault-isolation & safety boundaries**: Polkit actions confirm destructive changes where
+//!   appropriate and skip mutations cleanly when `runtime.read_only_mode` is set.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
 
 use gtk4::prelude::*;
-use selandia_design::{
-    ColorMode, CornerProfile, EyeCareMode, Rgb, all_presets, tr,
-};
-#[cfg(test)]
-use selandia_design::{UiLocale as DesignLocale, validate_single_language_copy};
-use selandia_ipc::{DockEdge, UiLocale};
+use selandia_design::tr;
+use selandia_ipc::UiLocale;
 use selandia_sys::{
     LanguageConfigFile, SystemOpsError, UserAccountInfo, WallpaperItem, WallpaperStateFile,
     probe_system_identity, probe_user_account_info, read_system_timezone, set_ntp_sync,
@@ -28,1243 +30,10 @@ use selandia_sys::{
 };
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_domain_hero, build_section_card, configure_ellipsize,
-    confirm_destructive, create_domain_scroller, make_pill_button, set_badge_state,
-    set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, build_section_card, configure_ellipsize, confirm_destructive,
+    make_pill_button, set_badge_state, set_pill_active, set_pointer,
 };
-use crate::runtime::{EcoSyncState, StudioInitialData, StudioRuntime};
-use crate::style::archetype_labels;
-
-pub fn build_appearance_domain(
-    runtime: &StudioRuntime,
-    initial: &StudioInitialData,
-    coord: &DomainCoordinator,
-) -> gtk4::ScrolledWindow {
-    let (scroller, page) = create_domain_scroller();
-    let init_cfg = runtime.theme_state.borrow().clone();
-    let loc = init_cfg.locale;
-
-    let init_contrast = init_cfg
-        .resolved
-        .roles
-        .ink
-        .contrast_ratio(init_cfg.resolved.roles.surface_card);
-    let init_hero_badge = format!("{} · WCAG AAA {:.1}:1", init_cfg.resolved.label(loc), init_contrast);
-
-    let (hero, hero_badge) = build_domain_hero(
-        tr(loc, "桌面个性化", "PERSONALIZATION"),
-        tr(loc, "外观与主题", "Appearance & Themes"),
-        tr(
-            loc,
-            "定制桌面几何圆角、高对比度主题配色、侧栏停靠方向、界面语言与跨生态应用同步。",
-            "Customize structural geometry, WCAG AAA color themes, dock orientation, UI language, and cross-app theme sync.",
-        ),
-        &init_hero_badge,
-    );
-    page.append(&hero);
-
-    // ========================================================================
-    // Card 1: 3 Structural Archetype Cards (`ArchitecturalCrisp`, `SoftTactile`, `TechnicalChamfer`)
-    // ========================================================================
-    let (arch_card, arch_actions, arch_body) = build_section_card(
-        tr(loc, "桌面几何风格", "Structural Geometry"),
-        Some(tr(
-            loc,
-            "选择侧栏形态、窗口圆角曲率与卡片布局密度，全局界面立即生效。",
-            "Select rail geometry, window corner curvature, and card spacing across the desktop.",
-        )),
-    );
-    coord.register_card("appearance-archetypes", &scroller, &arch_card);
-
-    let arch_readout = gtk4::Label::new(Some(&format_geometry_badge(&init_cfg.resolved, loc)));
-    arch_readout.add_css_class("nyx-badge");
-    arch_readout.add_css_class("nyx-tabular");
-    arch_actions.append(&arch_readout);
-
-    let arch_grid = gtk4::Grid::builder()
-        .column_spacing(10)
-        .row_spacing(10)
-        .column_homogeneous(true)
-        .hexpand(true)
-        .build();
-
-    type ArchButtonItem = (CornerProfile, gtk4::Button, gtk4::DrawingArea);
-    let arch_buttons: Rc<RefCell<Vec<ArchButtonItem>>> = Rc::new(RefCell::new(Vec::new()));
-
-    for (idx, profile) in CornerProfile::ALL.into_iter().enumerate() {
-        let (title_txt, desc_txt, badge_txt) = archetype_labels(profile, loc);
-        let btn = gtk4::Button::new();
-        btn.add_css_class("nyx-archetype-card");
-        if init_cfg.resolved.corner_profile == profile {
-            btn.add_css_class("selected");
-        }
-        set_pointer(&btn);
-
-        let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        inner.set_hexpand(true);
-
-        let diagram = gtk4::DrawingArea::builder()
-            .content_width(200)
-            .content_height(82)
-            .hexpand(true)
-            .build();
-        let rt_for_draw = runtime.clone();
-        diagram.set_draw_func(move |_area, cr, width, height| {
-            let cfg = rt_for_draw.theme_state.borrow();
-            draw_archetype_diagram(
-                cr,
-                f64::from(width),
-                f64::from(height),
-                profile,
-                &cfg.resolved.roles.accent,
-                &cfg.resolved.roles.secondary,
-                cfg.mode.is_dark(),
-            );
-        });
-
-        let title_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let lbl_title = gtk4::Label::new(Some(title_txt));
-        lbl_title.set_halign(gtk4::Align::Start);
-        lbl_title.set_hexpand(true);
-        lbl_title.add_css_class("nyx-nav-title");
-        configure_ellipsize(&lbl_title, 24);
-
-        let badge = gtk4::Label::new(Some(badge_txt));
-        badge.add_css_class("nyx-badge");
-        title_row.append(&lbl_title);
-        title_row.append(&badge);
-
-        let lbl_desc = gtk4::Label::new(Some(desc_txt));
-        lbl_desc.add_css_class("nyx-caption");
-        lbl_desc.set_halign(gtk4::Align::Start);
-        lbl_desc.set_xalign(0.0);
-        lbl_desc.set_wrap(true);
-
-        inner.append(&diagram);
-        inner.append(&title_row);
-        inner.append(&lbl_desc);
-        btn.set_child(Some(&inner));
-
-        arch_grid.attach(&btn, idx as i32, 0, 1, 1);
-        arch_buttons.borrow_mut().push((profile, btn, diagram));
-    }
-
-    arch_body.append(&arch_grid);
-    page.append(&arch_card);
-
-    // ========================================================================
-    // Card 2: Language, Polarity, Eye-Care, 4-Way DockEdge, Opacity & Font Scale + All 18 Presets
-    // ========================================================================
-    let (preset_card, preset_actions, preset_body) = build_section_card(
-        tr(loc, "配色方案、侧栏位置与界面语言", "Color Presets, Dock Edge & Language"),
-        Some(tr(
-            loc,
-            "提供 18 款高对比度预设主题，支持四向边缘停靠、表面透明度与全局字号调节。",
-            "Choose from 18 WCAG AAA theme presets with 4-way rail docking, surface opacity, and typography scaling.",
-        )),
-    );
-    coord.register_card("appearance-presets", &scroller, &preset_card);
-
-    let wcag_badge = gtk4::Label::new(Some(&format!("WCAG AAA {:.1}:1", init_contrast)));
-    wcag_badge.add_css_class("nyx-badge");
-    wcag_badge.add_css_class("nyx-badge-ok");
-    preset_actions.append(&wcag_badge);
-
-    // Row A: UI Language + Dark/Light Polarity + Eye-Care (wrapping FlowBox avoids horizontal overflow)
-    let row_lang_mode = gtk4::FlowBox::builder()
-        .min_children_per_line(1)
-        .max_children_per_line(3)
-        .selection_mode(gtk4::SelectionMode::None)
-        .column_spacing(12)
-        .row_spacing(8)
-        .homogeneous(false)
-        .hexpand(true)
-        .build();
-
-    let lang_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    let lang_lbl = gtk4::Label::new(Some(tr(loc, "界面语言", "Language")));
-    lang_lbl.add_css_class("nyx-caption");
-    let btn_lang_zh = make_pill_button(
-        tr(loc, "简体中文", "Simplified Chinese"),
-        loc == UiLocale::ZhCn,
-    );
-    let btn_lang_en = make_pill_button(tr(loc, "英文", "English"), loc == UiLocale::EnUs);
-    lang_box.append(&lang_lbl);
-    lang_box.append(&btn_lang_zh);
-    lang_box.append(&btn_lang_en);
-
-    let mode_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    let mode_lbl = gtk4::Label::new(Some(tr(loc, "明暗模式", "Mode")));
-    mode_lbl.add_css_class("nyx-caption");
-    let btn_dark = make_pill_button(ColorMode::Dark.label(loc), init_cfg.mode == ColorMode::Dark);
-    let btn_light =
-        make_pill_button(ColorMode::Light.label(loc), init_cfg.mode == ColorMode::Light);
-    mode_box.append(&mode_lbl);
-    mode_box.append(&btn_dark);
-    mode_box.append(&btn_light);
-
-    let eye_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    let eye_lbl = gtk4::Label::new(Some(tr(loc, "护眼色调", "Eye Care")));
-    eye_lbl.add_css_class("nyx-caption");
-    let btn_eye_std = make_pill_button(
-        EyeCareMode::Standard.label(loc),
-        init_cfg.eye_care == EyeCareMode::Standard,
-    );
-    let btn_eye_com = make_pill_button(
-        EyeCareMode::Comfort.label(loc),
-        init_cfg.eye_care == EyeCareMode::Comfort,
-    );
-    let btn_eye_warm = make_pill_button(
-        EyeCareMode::NightWarm.label(loc),
-        init_cfg.eye_care == EyeCareMode::NightWarm,
-    );
-    eye_box.append(&eye_lbl);
-    eye_box.append(&btn_eye_std);
-    eye_box.append(&btn_eye_com);
-    eye_box.append(&btn_eye_warm);
-
-    for item in [&lang_box, &mode_box, &eye_box] {
-        row_lang_mode.insert(item, -1);
-    }
-    let mut flow_idx = 0;
-    while let Some(child) = row_lang_mode.child_at_index(flow_idx) {
-        child.set_focusable(false);
-        flow_idx += 1;
-    }
-    preset_body.append(&row_lang_mode);
-
-    // Row B: 4-Way Nyx Rail DockEdge (`Left` / `Right` / `Top` / `Bottom`) + Reduced Motion Switch
-    let row_edge_motion = gtk4::FlowBox::builder()
-        .min_children_per_line(1)
-        .max_children_per_line(2)
-        .selection_mode(gtk4::SelectionMode::None)
-        .column_spacing(12)
-        .row_spacing(8)
-        .homogeneous(false)
-        .hexpand(true)
-        .build();
-
-    let edge_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    let edge_lbl = gtk4::Label::new(Some(tr(loc, "侧栏停靠方向", "Dock Position")));
-    edge_lbl.add_css_class("nyx-caption");
-    edge_box.append(&edge_lbl);
-
-    let edge_buttons: Rc<RefCell<Vec<(DockEdge, gtk4::Button)>>> =
-        Rc::new(RefCell::new(Vec::new()));
-    for edge in DockEdge::ALL {
-        let btn = make_pill_button(edge.label(loc), init_cfg.rail_edge == edge);
-        edge_box.append(&btn);
-        edge_buttons.borrow_mut().push((edge, btn));
-    }
-
-    let motion_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let motion_lbl = gtk4::Label::new(Some(tr(loc, "减弱动态效果", "Reduced Motion")));
-    motion_lbl.add_css_class("nyx-caption");
-    let motion_switch = gtk4::Switch::builder()
-        .active(init_cfg.reduced_motion)
-        .valign(gtk4::Align::Center)
-        .build();
-    motion_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        motion_lbl.upcast_ref(),
-    ])]);
-    motion_switch.set_tooltip_text(Some(tr(
-        loc,
-        "关闭界面平滑过渡动画并缩短提示展示延迟",
-        "Disable smooth CSS/revealer transitions across Studio and Shell",
-    )));
-    set_pointer(&motion_switch);
-    motion_box.append(&motion_lbl);
-    motion_box.append(&motion_switch);
-
-    row_edge_motion.insert(&edge_box, -1);
-    row_edge_motion.insert(&motion_box, -1);
-    let mut edge_flow_idx = 0;
-    while let Some(child) = row_edge_motion.child_at_index(edge_flow_idx) {
-        child.set_focusable(false);
-        edge_flow_idx += 1;
-    }
-    preset_body.append(&row_edge_motion);
-
-    // Row C: Surface Opacity (`65%..100%`) & Font Scale (`85%..135%`) Sliders
-    let sliders_grid = gtk4::Grid::builder()
-        .column_spacing(16)
-        .row_spacing(6)
-        .column_homogeneous(true)
-        .hexpand(true)
-        .build();
-
-    let init_op_pct = (init_cfg.opacity_override.unwrap_or(0.95) * 100.0).round();
-    let op_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let op_lbl = gtk4::Label::new(Some(tr(loc, "面板不透明度：", "Surface Opacity:")));
-    op_lbl.add_css_class("nyx-caption");
-    let op_adj = gtk4::Adjustment::new(f64::from(init_op_pct), 65.0, 100.0, 1.0, 5.0, 0.0);
-    let op_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&op_adj));
-    op_scale.add_css_class("nyx-tactile-slider");
-    op_scale.set_draw_value(false);
-    op_scale.set_hexpand(true);
-    op_scale.update_property(&[gtk4::accessible::Property::Label(tr(
-        loc,
-        "面板不透明度",
-        "Surface Opacity",
-    ))]);
-    op_scale.set_tooltip_text(Some(tr(
-        loc,
-        "调节 Studio、侧栏与悬浮面板背景不透明度 (65%–100%)",
-        "Adjust Studio, Rail, and Deck surface opacity (65%–100%)",
-    )));
-    set_pointer(&op_scale);
-    let op_val_lbl = gtk4::Label::new(Some(&format!("{init_op_pct:.0}%")));
-    op_val_lbl.add_css_class("nyx-metric-sm");
-    op_val_lbl.set_width_chars(5);
-    op_box.append(&op_lbl);
-    op_box.append(&op_scale);
-    op_box.append(&op_val_lbl);
-
-    let init_fs_pct = (init_cfg.font_scale * 100.0).round();
-    let fs_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let fs_lbl = gtk4::Label::new(Some(tr(loc, "界面字号缩放：", "Font Scale:")));
-    fs_lbl.add_css_class("nyx-caption");
-    let fs_adj = gtk4::Adjustment::new(f64::from(init_fs_pct), 85.0, 135.0, 5.0, 10.0, 0.0);
-    let fs_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&fs_adj));
-    fs_scale.add_css_class("nyx-tactile-slider");
-    fs_scale.set_draw_value(false);
-    fs_scale.set_hexpand(true);
-    fs_scale.update_property(&[gtk4::accessible::Property::Label(tr(
-        loc,
-        "界面字号缩放",
-        "Font Scale",
-    ))]);
-    fs_scale.set_tooltip_text(Some(tr(
-        loc,
-        "按比例缩放界面基准字体大小 (85%–135%)",
-        "Scale base UI typography proportionally (85%–135%)",
-    )));
-    set_pointer(&fs_scale);
-    let fs_val_lbl = gtk4::Label::new(Some(&format!("{init_fs_pct:.0}%")));
-    fs_val_lbl.add_css_class("nyx-metric-sm");
-    fs_val_lbl.set_width_chars(5);
-    fs_box.append(&fs_lbl);
-    fs_box.append(&fs_scale);
-    fs_box.append(&fs_val_lbl);
-
-    sliders_grid.attach(&op_box, 0, 0, 1, 1);
-    sliders_grid.attach(&fs_box, 1, 0, 1, 1);
-    preset_body.append(&sliders_grid);
-
-    // Live Typography, Action & Surface Elevation Preview Strip
-    let preview_outer = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    preview_outer.add_css_class("nyx-rail-footer-card");
-    let prev_hdr_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let prev_title = gtk4::Label::new(Some(tr(
-        loc,
-        "实时排版与层级预览",
-        "LIVE TYPOGRAPHY & ELEVATION PREVIEW",
-    )));
-    prev_title.add_css_class("nyx-overline");
-    prev_title.set_halign(gtk4::Align::Start);
-    prev_title.set_hexpand(true);
-    let prev_meta = gtk4::Label::new(Some(&match loc {
-        UiLocale::ZhCn => format!(
-            "字号 {:.0}% · 不透明度 {:.0}%",
-            init_cfg.font_scale * 100.0,
-            init_cfg
-                .opacity_override
-                .unwrap_or(init_cfg.resolved.elevation.studio_opacity)
-                * 100.0
-        ),
-        UiLocale::EnUs => format!(
-            "Scale {:.0}% · Opacity {:.0}%",
-            init_cfg.font_scale * 100.0,
-            init_cfg
-                .opacity_override
-                .unwrap_or(init_cfg.resolved.elevation.studio_opacity)
-                * 100.0
-        ),
-    }));
-    prev_meta.add_css_class("nyx-badge");
-    prev_meta.add_css_class("nyx-tabular");
-    prev_hdr_row.append(&prev_title);
-    prev_hdr_row.append(&prev_meta);
-
-    {
-        let meta_weak = prev_meta.downgrade();
-        coord.on_theme_changed(move |new_cfg| {
-            if let Some(lbl) = meta_weak.upgrade() {
-                lbl.set_text(&match new_cfg.locale {
-                    UiLocale::ZhCn => format!(
-                        "字号 {:.0}% · 不透明度 {:.0}%",
-                        new_cfg.font_scale * 100.0,
-                        new_cfg
-                            .opacity_override
-                            .unwrap_or(new_cfg.resolved.elevation.studio_opacity)
-                            * 100.0
-                    ),
-                    UiLocale::EnUs => format!(
-                        "Scale {:.0}% · Opacity {:.0}%",
-                        new_cfg.font_scale * 100.0,
-                        new_cfg
-                            .opacity_override
-                            .unwrap_or(new_cfg.resolved.elevation.studio_opacity)
-                            * 100.0
-                    ),
-                });
-            }
-        });
-    }
-
-    let prev_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-    prev_card.add_css_class("nyx-subcard");
-    let prev_text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
-    prev_text_col.set_hexpand(true);
-    let prev_headline = gtk4::Label::new(Some(tr(
-        loc,
-        "桌面空间设计系统与等宽数字样本",
-        "Spatial Surface Design & Tabular Readout",
-    )));
-    prev_headline.add_css_class("nyx-section-title");
-    prev_headline.set_halign(gtk4::Align::Start);
-    let prev_body = gtk4::Label::new(Some(tr(
-        loc,
-        "正文层级在低、卡片、高浮层三阶表面保持清晰对比度。",
-        "Body copy maintains crisp readability across low, card, and elevated surfaces.",
-    )));
-    prev_body.add_css_class("nyx-caption");
-    prev_body.set_halign(gtk4::Align::Start);
-    prev_body.set_wrap(true);
-    prev_body.set_xalign(0.0);
-    let prev_mono = gtk4::Label::new(Some("3840x2160 @ 160Hz · 01:23:45 · WCAG AAA"));
-    prev_mono.add_css_class("nyx-metric-sm");
-    prev_mono.set_halign(gtk4::Align::Start);
-    prev_text_col.append(&prev_headline);
-    prev_text_col.append(&prev_body);
-    prev_text_col.append(&prev_mono);
-
-    let prev_samples_col = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    prev_samples_col.set_valign(gtk4::Align::Center);
-    let prev_btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    prev_btn_row.set_halign(gtk4::Align::End);
-    let prev_primary = gtk4::Label::new(Some(tr(loc, "主操作", "Primary")));
-    prev_primary.add_css_class("nyx-action-primary");
-    prev_primary.set_can_target(false);
-    let prev_danger = gtk4::Label::new(Some(tr(loc, "危险操作", "Danger")));
-    prev_danger.add_css_class("nyx-action-danger");
-    prev_danger.set_can_target(false);
-    prev_btn_row.append(&prev_primary);
-    prev_btn_row.append(&prev_danger);
-
-    let prev_badge_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    prev_badge_row.set_halign(gtk4::Align::End);
-    let prev_ok = gtk4::Label::new(Some(tr(loc, "正常", "Healthy")));
-    prev_ok.add_css_class("nyx-badge");
-    prev_ok.add_css_class("nyx-badge-ok");
-    prev_ok.set_can_target(false);
-    let prev_warn = gtk4::Label::new(Some(tr(loc, "警告", "Warning")));
-    prev_warn.add_css_class("nyx-badge");
-    prev_warn.add_css_class("nyx-badge-warn");
-    prev_warn.set_can_target(false);
-    let prev_err = gtk4::Label::new(Some(tr(loc, "异常", "Error")));
-    prev_err.add_css_class("nyx-badge");
-    prev_err.add_css_class("nyx-badge-err");
-    prev_err.set_can_target(false);
-    prev_badge_row.append(&prev_ok);
-    prev_badge_row.append(&prev_warn);
-    prev_badge_row.append(&prev_err);
-
-    prev_samples_col.append(&prev_btn_row);
-    prev_samples_col.append(&prev_badge_row);
-    prev_card.append(&prev_text_col);
-    prev_card.append(&prev_samples_col);
-    preview_outer.append(&prev_hdr_row);
-    preview_outer.append(&prev_card);
-    preset_body.append(&preview_outer);
-
-    // 3x6 Grid of ALL 18 Curated WCAG AAA Presets
-    let preset_grid = gtk4::Grid::builder()
-        .column_spacing(10)
-        .row_spacing(10)
-        .column_homogeneous(true)
-        .hexpand(true)
-        .build();
-
-    type PresetButtonItem = (
-        &'static str,
-        gtk4::Button,
-        gtk4::DrawingArea,
-        Rc<RefCell<selandia_design::ResolvedTheme>>,
-    );
-    let preset_buttons: Rc<RefCell<Vec<PresetButtonItem>>> = Rc::new(RefCell::new(Vec::new()));
-
-    for (idx, preset) in all_presets().iter().enumerate() {
-        let p_btn = gtk4::Button::new();
-        p_btn.add_css_class("nyx-preset-card");
-        if preset.id == init_cfg.preset_id {
-            p_btn.add_css_class("selected");
-        }
-        set_pointer(&p_btn);
-
-        let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
-        vbox.set_hexpand(true);
-
-        let top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let p_title = gtk4::Label::new(Some(preset.label(loc)));
-        p_title.add_css_class("nyx-nav-title");
-        p_title.set_halign(gtk4::Align::Start);
-        p_title.set_hexpand(true);
-        configure_ellipsize(&p_title, 16);
-
-        let p_tag = gtk4::Label::new(Some(preset.corner_profile.label(loc)));
-        p_tag.add_css_class("nyx-badge");
-        top_row.append(&p_title);
-        top_row.append(&p_tag);
-
-        let p_tagline = gtk4::Label::new(Some(preset.tagline(loc)));
-        p_tagline.add_css_class("nyx-caption");
-        p_tagline.set_halign(gtk4::Align::Start);
-        configure_ellipsize(&p_tagline, 24);
-
-        let swatch_bar = gtk4::DrawingArea::builder()
-            .content_width(136)
-            .content_height(38)
-            .hexpand(true)
-            .build();
-        let cached_resolved = Rc::new(RefCell::new(preset.resolve(
-            init_cfg.mode,
-            init_cfg.eye_care,
-            false,
-        )));
-        let cached_draw = Rc::clone(&cached_resolved);
-        swatch_bar.set_draw_func(move |_area, cr, w, h| {
-            let resolved = cached_draw.borrow();
-            draw_palette_strip(cr, f64::from(w), f64::from(h), &resolved);
-        });
-
-        vbox.append(&top_row);
-        vbox.append(&p_tagline);
-        vbox.append(&swatch_bar);
-        p_btn.set_child(Some(&vbox));
-
-        preset_grid.attach(&p_btn, (idx % 3) as i32, (idx / 3) as i32, 1, 1);
-        preset_buttons
-            .borrow_mut()
-            .push((preset.id, p_btn, swatch_bar, cached_resolved));
-    }
-
-    preset_body.append(&preset_grid);
-    page.append(&preset_card);
-
-    // ========================================================================
-    // Card 3: System Timezone & Independent Status-Bar Clock Timezone
-    // ========================================================================
-    let tz_card = build_timezone_card(runtime, initial, &scroller, coord, loc);
-    page.append(&tz_card);
-
-    // ========================================================================
-    // Card 4: User Account, Login Shell & Greeter Wallpaper
-    // ========================================================================
-    let account_card = build_user_account_card(runtime, initial, &scroller, coord, loc);
-    page.append(&account_card);
-
-    // ========================================================================
-    // Card 4: 9-App Cross-Ecosystem Theme Synchronization
-    // ========================================================================
-    let (eco_card, eco_actions, eco_body) = build_section_card(
-        tr(loc, "跨生态应用主题同步", "Cross-Ecosystem Theme Sync"),
-        Some(tr(
-            loc,
-            "切换主题时自动原子更新以下 9 类桌面组件与终端应用配置，保留用户既有功能选项。",
-            "Switching themes atomically updates all 9 desktop toolkits and CLI applications while preserving user options.",
-        )),
-    );
-    coord.register_card("appearance-ecosystem", &scroller, &eco_card);
-
-    let sync_now_btn = gtk4::Button::with_label(tr(loc, "立即重新同步", "Sync All Targets"));
-    sync_now_btn.add_css_class("nyx-action-primary");
-    set_pointer(&sync_now_btn);
-    eco_actions.append(&sync_now_btn);
-
-    let eco_targets = [
-        "Niri",
-        "GTK3/GTK4",
-        "Qt6/KDE",
-        "Alacritty",
-        "Fcitx5",
-        "btop",
-        "cava",
-        "mpv",
-        "Fish",
-    ];
-    let eco_flow = gtk4::FlowBox::builder()
-        .max_children_per_line(5)
-        .min_children_per_line(3)
-        .selection_mode(gtk4::SelectionMode::None)
-        .column_spacing(8)
-        .row_spacing(8)
-        .homogeneous(true)
-        .hexpand(true)
-        .build();
-
-    let eco_chip_labels: Rc<RefCell<Vec<(&'static str, gtk4::Label)>>> =
-        Rc::new(RefCell::new(Vec::new()));
-    for target_name in eco_targets {
-        let chip = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        chip.add_css_class("nyx-subcard");
-        let name_lbl = gtk4::Label::new(Some(target_name));
-        name_lbl.add_css_class("nyx-nav-title");
-        name_lbl.set_halign(gtk4::Align::Start);
-        name_lbl.set_hexpand(true);
-        let status_lbl = gtk4::Label::new(Some(tr(loc, "检测中…", "Checking…")));
-        status_lbl.add_css_class("nyx-badge");
-        chip.append(&name_lbl);
-        chip.append(&status_lbl);
-        eco_flow.insert(&chip, -1);
-        eco_chip_labels
-            .borrow_mut()
-            .push((target_name, status_lbl));
-    }
-
-    let sync_status_lbl = gtk4::Label::new(Some(tr(
-        loc,
-        "全部 9 项跨应用主题配置均处于实时联动状态。",
-        "All 9 ecosystem targets are linked for atomic live synchronization.",
-    )));
-    sync_status_lbl.add_css_class("nyx-caption");
-    sync_status_lbl.set_halign(gtk4::Align::Start);
-    configure_ellipsize(&sync_status_lbl, 96);
-
-    eco_body.append(&eco_flow);
-    eco_body.append(&sync_status_lbl);
-    page.append(&eco_card);
-
-    type EcoStatusApplier = Rc<dyn Fn(Vec<(&'static str, EcoSyncState)>, UiLocale)>;
-    let apply_eco_statuses: EcoStatusApplier = {
-        let chips_ref = Rc::clone(&eco_chip_labels);
-        Rc::new(move |statuses: Vec<(&'static str, EcoSyncState)>, cur_loc: UiLocale| {
-            let chips = chips_ref.borrow();
-            for (target_name, st) in statuses {
-                if let Some((_, lbl)) = chips.iter().find(|(n, _)| *n == target_name) {
-                    match st {
-                        EcoSyncState::Synced(path) => {
-                            set_badge_state(
-                                lbl,
-                                BadgeKind::Ok,
-                                tr(cur_loc, "已同步", "Synced"),
-                            );
-                            lbl.set_tooltip_text(Some(&path));
-                        }
-                        EcoSyncState::NotInstalled(path) => {
-                            set_badge_state(
-                                lbl,
-                                BadgeKind::Warn,
-                                tr(cur_loc, "未安装", "Not installed"),
-                            );
-                            let tip = match cur_loc {
-                                UiLocale::ZhCn => {
-                                    format!("未检测到可执行文件，配置已写入：{path}")
-                                }
-                                UiLocale::EnUs => {
-                                    format!("Application binary not found; config staged at {path}")
-                                }
-                            };
-                            lbl.set_tooltip_text(Some(&tip));
-                        }
-                        EcoSyncState::Failed(err) => {
-                            set_badge_state(
-                                lbl,
-                                BadgeKind::Err,
-                                tr(cur_loc, "失败", "Failed"),
-                            );
-                            lbl.set_tooltip_text(Some(&err));
-                        }
-                    }
-                }
-            }
-        })
-    };
-
-    {
-        let apply_fn = Rc::clone(&apply_eco_statuses);
-        runtime.probe_eco_target_statuses(move |statuses| {
-            apply_fn(statuses, loc);
-        });
-    }
-
-    // Central theme state mutator + UI synchronizer
-    let last_cached_palette = Rc::new(Cell::new((init_cfg.mode, init_cfg.eye_care)));
-    let sync_visual_ui: Rc<dyn Fn(bool)> = {
-        let rt = runtime.clone();
-        let coord = coord.clone();
-        let hero_badge = hero_badge.clone();
-        let arch_readout = arch_readout.clone();
-        let wcag_badge = wcag_badge.clone();
-        let sync_status_lbl = sync_status_lbl.clone();
-        let prev_meta_lbl = prev_meta;
-        let arch_buttons = Rc::clone(&arch_buttons);
-        let preset_buttons = Rc::clone(&preset_buttons);
-        let edge_buttons = Rc::clone(&edge_buttons);
-        let last_pal = Rc::clone(&last_cached_palette);
-        let btn_dark = btn_dark.clone();
-        let btn_light = btn_light.clone();
-        let btn_eye_std = btn_eye_std.clone();
-        let btn_eye_com = btn_eye_com.clone();
-        let btn_eye_warm = btn_eye_warm.clone();
-
-        Rc::new(move |edge_changed: bool| {
-            let cfg = {
-                let mut guard = rt.theme_state.borrow_mut();
-                guard.recompute();
-                guard.clone()
-            };
-            let cur_loc = cfg.locale;
-            let ratio = cfg
-                .resolved
-                .roles
-                .ink
-                .contrast_ratio(cfg.resolved.roles.surface_card);
-            hero_badge.set_text(&format!(
-                "{} · WCAG AAA {:.1}:1",
-                cfg.resolved.label(cur_loc),
-                ratio
-            ));
-            wcag_badge.set_text(&format!("WCAG AAA {:.1}:1", ratio));
-            arch_readout.set_text(&format_geometry_badge(&cfg.resolved, cur_loc));
-            prev_meta_lbl.set_text(&match cur_loc {
-                UiLocale::ZhCn => format!(
-                    "字号 {:.0}% · 不透明度 {:.0}%",
-                    cfg.font_scale * 100.0,
-                    cfg.opacity_override
-                        .unwrap_or(cfg.resolved.elevation.studio_opacity)
-                        * 100.0
-                ),
-                UiLocale::EnUs => format!(
-                    "Scale {:.0}% · Opacity {:.0}%",
-                    cfg.font_scale * 100.0,
-                    cfg.opacity_override
-                        .unwrap_or(cfg.resolved.elevation.studio_opacity)
-                        * 100.0
-                ),
-            });
-
-            set_pill_active(&btn_dark, cfg.mode == ColorMode::Dark);
-            set_pill_active(&btn_light, cfg.mode == ColorMode::Light);
-            set_pill_active(&btn_eye_std, cfg.eye_care == EyeCareMode::Standard);
-            set_pill_active(&btn_eye_com, cfg.eye_care == EyeCareMode::Comfort);
-            set_pill_active(&btn_eye_warm, cfg.eye_care == EyeCareMode::NightWarm);
-
-            for (edge, btn) in edge_buttons.borrow().iter() {
-                set_pill_active(btn, *edge == cfg.rail_edge);
-            }
-
-            for (prof, btn, diag) in arch_buttons.borrow().iter() {
-                if *prof == cfg.resolved.corner_profile {
-                    btn.add_css_class("selected");
-                } else {
-                    btn.remove_css_class("selected");
-                }
-                diag.queue_draw();
-            }
-
-            let palette_key = (cfg.mode, cfg.eye_care);
-            let palette_dirty = last_pal.get() != palette_key;
-            last_pal.set(palette_key);
-            for (pid, btn, swatch, cached) in preset_buttons.borrow().iter() {
-                if *pid == cfg.preset_id {
-                    btn.add_css_class("selected");
-                } else {
-                    btn.remove_css_class("selected");
-                }
-                if palette_dirty
-                    && let Some(preset) = selandia_design::find_preset(pid)
-                {
-                    *cached.borrow_mut() = preset.resolve(cfg.mode, cfg.eye_care, false);
-                    swatch.queue_draw();
-                }
-            }
-
-            sync_status_lbl.set_text(&match cur_loc {
-                UiLocale::ZhCn => format!(
-                    "当前生效：{}（{}，{}）· 侧栏位置：{}",
-                    cfg.resolved.label(cur_loc),
-                    cfg.mode.label(cur_loc),
-                    cfg.eye_care.label(cur_loc),
-                    cfg.rail_edge.label(cur_loc),
-                ),
-                UiLocale::EnUs => format!(
-                    "Active: {} ({}, {}) · Dock: {}",
-                    cfg.resolved.label(cur_loc),
-                    cfg.mode.label(cur_loc),
-                    cfg.eye_care.label(cur_loc),
-                    cfg.rail_edge.label(cur_loc),
-                ),
-            });
-
-            coord.notify_theme_changed(&cfg);
-            if edge_changed {
-                rt.persist_and_broadcast_dock_edge(&cfg);
-            } else {
-                rt.persist_and_broadcast_theme(&cfg);
-            }
-        })
-    };
-
-    // Wire Language Switcher (`简体中文` / `English`)
-    {
-        let coord_c = coord.clone();
-        btn_lang_zh.connect_clicked(move |_| {
-            coord_c.request_locale_switch(UiLocale::ZhCn);
-        });
-    }
-    {
-        let coord_c = coord.clone();
-        btn_lang_en.connect_clicked(move |_| {
-            coord_c.request_locale_switch(UiLocale::EnUs);
-        });
-    }
-
-    // Wire Archetype buttons
-    for (profile, btn, _) in arch_buttons.borrow().iter() {
-        let prof = *profile;
-        let rt = runtime.clone();
-        let sync = Rc::clone(&sync_visual_ui);
-        btn.connect_clicked(move |_| {
-            rt.theme_state.borrow_mut().corner_override = Some(prof);
-            sync(false);
-        });
-    }
-
-    // Wire 18 Preset buttons
-    for (pid, btn, _, _) in preset_buttons.borrow().iter() {
-        let preset_id = *pid;
-        let rt = runtime.clone();
-        let sync = Rc::clone(&sync_visual_ui);
-        btn.connect_clicked(move |_| {
-            {
-                let mut guard = rt.theme_state.borrow_mut();
-                guard.preset_id = preset_id.to_string();
-                guard.corner_override = None;
-            }
-            sync(false);
-        });
-    }
-
-    // Register Ctrl+K `ApplyThemePreset` hook
-    {
-        let rt = runtime.clone();
-        let sync = Rc::clone(&sync_visual_ui);
-        *coord.apply_preset_hook.borrow_mut() = Some(Box::new(move |preset_id: &str| {
-            {
-                let mut guard = rt.theme_state.borrow_mut();
-                guard.preset_id = preset_id.to_string();
-                guard.corner_override = None;
-            }
-            sync(false);
-        }));
-    }
-
-    // Wire Polarity, EyeCare, Reduced Motion, 4-Way DockEdge, Opacity & Font Scale
-    {
-        let rt = runtime.clone();
-        let sync = Rc::clone(&sync_visual_ui);
-        btn_dark.connect_clicked(move |_| {
-            rt.theme_state.borrow_mut().mode = ColorMode::Dark;
-            sync(false);
-        });
-    }
-    {
-        let rt = runtime.clone();
-        let sync = Rc::clone(&sync_visual_ui);
-        btn_light.connect_clicked(move |_| {
-            rt.theme_state.borrow_mut().mode = ColorMode::Light;
-            sync(false);
-        });
-    }
-    for (btn, ec) in [
-        (&btn_eye_std, EyeCareMode::Standard),
-        (&btn_eye_com, EyeCareMode::Comfort),
-        (&btn_eye_warm, EyeCareMode::NightWarm),
-    ] {
-        let rt = runtime.clone();
-        let sync = Rc::clone(&sync_visual_ui);
-        btn.connect_clicked(move |_| {
-            rt.theme_state.borrow_mut().eye_care = ec;
-            sync(false);
-        });
-    }
-    for (edge, btn) in edge_buttons.borrow().iter() {
-        let target_edge = *edge;
-        let rt = runtime.clone();
-        let sync = Rc::clone(&sync_visual_ui);
-        btn.connect_clicked(move |_| {
-            rt.theme_state.borrow_mut().rail_edge = target_edge;
-            sync(true);
-        });
-    }
-    {
-        let rt = runtime.clone();
-        let sync = Rc::clone(&sync_visual_ui);
-        motion_switch.connect_state_set(move |_, active| {
-            rt.theme_state.borrow_mut().reduced_motion = active;
-            sync(false);
-            glib::Propagation::Proceed
-        });
-    }
-    let slider_sync_seq = Rc::new(Cell::new(0_u64));
-    {
-        let rt = runtime.clone();
-        let sync = Rc::clone(&sync_visual_ui);
-        let seq_ref = Rc::clone(&slider_sync_seq);
-        let val_lbl = op_val_lbl;
-        op_scale.connect_value_changed(move |sc| {
-            let pct = sc.value().round().clamp(65.0, 100.0);
-            val_lbl.set_text(&format!("{pct:.0}%"));
-            rt.theme_state.borrow_mut().opacity_override = Some((pct as f32) / 100.0);
-            let seq = seq_ref.get().wrapping_add(1);
-            seq_ref.set(seq);
-            let seq_check = Rc::clone(&seq_ref);
-            let sync_c = Rc::clone(&sync);
-            glib::timeout_add_local_once(Duration::from_millis(150), move || {
-                if seq_check.get() == seq {
-                    sync_c(false);
-                }
-            });
-        });
-    }
-    {
-        let rt = runtime.clone();
-        let sync = Rc::clone(&sync_visual_ui);
-        let seq_ref = Rc::clone(&slider_sync_seq);
-        let val_lbl = fs_val_lbl;
-        fs_scale.connect_value_changed(move |sc| {
-            let pct = sc.value().round().clamp(85.0, 135.0);
-            val_lbl.set_text(&format!("{pct:.0}%"));
-            rt.theme_state.borrow_mut().font_scale = (pct as f32) / 100.0;
-            let seq = seq_ref.get().wrapping_add(1);
-            seq_ref.set(seq);
-            let seq_check = Rc::clone(&seq_ref);
-            let sync_c = Rc::clone(&sync);
-            glib::timeout_add_local_once(Duration::from_millis(150), move || {
-                if seq_check.get() == seq {
-                    sync_c(false);
-                }
-            });
-        });
-    }
-    {
-        let rt = runtime.clone();
-        let coord_c = coord.clone();
-        let apply_fn = Rc::clone(&apply_eco_statuses);
-        let st_lbl = sync_status_lbl.clone();
-        sync_now_btn.connect_clicked(move |btn| {
-            let cfg = {
-                let mut guard = rt.theme_state.borrow_mut();
-                guard.recompute();
-                guard.clone()
-            };
-            let cur_loc = cfg.locale;
-            if rt.read_only_mode {
-                let msg = tr(
-                    cur_loc,
-                    "预览模式：已跳过写入跨生态主题配置。",
-                    "Preview mode: skipped writing cross-ecosystem target files.",
-                );
-                st_lbl.set_text(msg);
-                coord_c.toast(msg);
-                return;
-            }
-            btn.set_sensitive(false);
-            let busy_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            let spinner = gtk4::Spinner::new();
-            spinner.start();
-            let busy_lbl = gtk4::Label::new(Some(tr(cur_loc, "正在同步…", "Syncing…")));
-            busy_box.append(&spinner);
-            busy_box.append(&busy_lbl);
-            btn.set_child(Some(&busy_box));
-
-            let btn_done = btn.clone();
-            let apply_done = Rc::clone(&apply_fn);
-            let st_done = st_lbl.clone();
-            let coord_done = coord_c.clone();
-            rt.sync_cross_app_themes_with_status(&cfg, move |statuses| {
-                btn_done.set_label(tr(cur_loc, "立即重新同步", "Sync All Targets"));
-                btn_done.set_sensitive(true);
-                let failed_cnt = statuses
-                    .iter()
-                    .filter(|(_, s)| matches!(s, EcoSyncState::Failed(_)))
-                    .count();
-                let not_installed_cnt = statuses
-                    .iter()
-                    .filter(|(_, s)| matches!(s, EcoSyncState::NotInstalled(_)))
-                    .count();
-                apply_done(statuses, cur_loc);
-                let msg = if failed_cnt > 0 {
-                    match cur_loc {
-                        UiLocale::ZhCn => {
-                            format!("跨生态主题同步完成，其中 {failed_cnt} 项写入失败。")
-                        }
-                        UiLocale::EnUs => {
-                            format!("Theme sync finished with {failed_cnt} failed target(s).")
-                        }
-                    }
-                } else if not_installed_cnt > 0 {
-                    match cur_loc {
-                        UiLocale::ZhCn => {
-                            format!("主题配置已写入（{not_installed_cnt} 项可选组件未安装）。")
-                        }
-                        UiLocale::EnUs => {
-                            format!("Theme configs synced ({not_installed_cnt} optional app(s) not installed).")
-                        }
-                    }
-                } else {
-                    tr(
-                        cur_loc,
-                        "已完成全部 9 项跨应用主题原子同步。",
-                        "Synchronized all 9 cross-ecosystem theme targets.",
-                    )
-                    .to_string()
-                };
-                st_done.set_text(&msg);
-                coord_done.toast(&msg);
-            });
-        });
-    }
-
-    scroller
-}
-
-fn format_geometry_badge(resolved: &selandia_design::ResolvedTheme, locale: UiLocale) -> String {
-    let g = &resolved.geometry;
-    match locale {
-        UiLocale::ZhCn => format!(
-            "侧栏 {}px · 窗口 {}px · 卡片 {}px",
-            g.rail_width_px, g.window_radius_px, g.card_radius_px
-        ),
-        UiLocale::EnUs => format!(
-            "Rail {}px · Window {}px · Card {}px",
-            g.rail_width_px, g.window_radius_px, g.card_radius_px
-        ),
-    }
-}
-
-fn set_rgb(cr: &cairo::Context, rgb: &Rgb, alpha: f64) {
-    cr.set_source_rgba(
-        f64::from(rgb.r) / 255.0,
-        f64::from(rgb.g) / 255.0,
-        f64::from(rgb.b) / 255.0,
-        alpha,
-    );
-}
-
-fn draw_palette_strip(
-    cr: &cairo::Context,
-    width: f64,
-    height: f64,
-    theme: &selandia_design::ResolvedTheme,
-) {
-    let r = &theme.roles;
-    let w = width.max(64.0);
-    let h = height.max(24.0);
-    let rad = f64::from(theme.geometry.control_radius_px.clamp(2, 8));
-
-    // Rounded backdrop window (`surface_sunken`)
-    rounded_rect(cr, 0.5, 0.5, w - 1.0, h - 1.0, rad);
-    set_rgb(cr, &r.surface_sunken, 1.0);
-    let _ = cr.fill_preserve();
-    set_rgb(cr, &r.hairline_strong, 0.85);
-    cr.set_line_width(1.0);
-    let _ = cr.stroke();
-
-    // Left rail (`surface_low`)
-    let rail_w = (w * 0.19).clamp(16.0, 26.0);
-    rounded_rect(cr, 3.0, 3.0, rail_w, h - 6.0, (rad - 1.5).max(1.5));
-    set_rgb(cr, &r.surface_low, 1.0);
-    let _ = cr.fill();
-
-    // Active rail pip (`accent`)
-    rounded_rect(cr, 6.0, 7.0, (rail_w - 6.0).max(6.0), 4.0, 2.0);
-    set_rgb(cr, &r.accent, 1.0);
-    let _ = cr.fill();
-
-    // Main elevated preview card (`surface_card`)
-    let card_x = rail_w + 6.0;
-    let card_w = (w - card_x - 3.0).max(24.0);
-    rounded_rect(cr, card_x, 3.0, card_w, h - 6.0, (rad - 1.5).max(1.5));
-    set_rgb(cr, &r.surface_card, 1.0);
-    let _ = cr.fill();
-
-    // Accent structural spine along card left edge
-    let spine_w = f64::from(theme.geometry.accent_spine_px.max(2));
-    rounded_rect(cr, card_x, 5.0, spine_w, h - 10.0, 1.0);
-    set_rgb(cr, &r.accent, 0.95);
-    let _ = cr.fill();
-
-    // Typographic bars (`ink` headline + `ink_muted` subtitle)
-    let text_x = card_x + spine_w + 5.0;
-    let bar_max_w = (card_w - spine_w - 10.0).max(12.0);
-    rounded_rect(cr, text_x, 7.5, bar_max_w * 0.56, 3.5, 1.5);
-    set_rgb(cr, &r.ink, 0.92);
-    let _ = cr.fill();
-    rounded_rect(cr, text_x, 14.0, bar_max_w * 0.78, 2.5, 1.2);
-    set_rgb(cr, &r.ink_muted, 0.75);
-    let _ = cr.fill();
-
-    // Bottom semantic chips (`accent`, `secondary`, `success`)
-    let chip_y = (h - 11.0).max(18.0);
-    let chip_w = (bar_max_w * 0.24).clamp(10.0, 22.0);
-    for (idx, col) in [&r.accent, &r.secondary, &r.success].into_iter().enumerate() {
-        let cx = text_x + (idx as f64) * (chip_w + 4.0);
-        if cx + chip_w <= w - 5.0 {
-            rounded_rect(cr, cx, chip_y, chip_w, 5.5, 2.5);
-            set_rgb(cr, col, 1.0);
-            let _ = cr.fill();
-        }
-    }
-}
-
-fn draw_archetype_diagram(
-    cr: &cairo::Context,
-    w: f64,
-    h: f64,
-    profile: CornerProfile,
-    accent: &Rgb,
-    secondary: &Rgb,
-    dark: bool,
-) {
-    let bg = if dark {
-        (0.05, 0.08, 0.11)
-    } else {
-        (0.92, 0.95, 0.97)
-    };
-    let surf = if dark {
-        (0.11, 0.16, 0.21)
-    } else {
-        (1.0, 1.0, 1.0)
-    };
-    let line_alpha = if dark { 0.28 } else { 0.24 };
-
-    cr.set_source_rgba(bg.0, bg.1, bg.2, 1.0);
-    cr.rectangle(0.0, 0.0, w, h);
-    let _ = cr.fill();
-
-    cr.set_source_rgba(0.5, 0.6, 0.7, 0.10);
-    cr.set_line_width(1.0);
-    let mut gx = 16.0;
-    while gx < w {
-        cr.move_to(gx, 0.0);
-        cr.line_to(gx, h);
-        gx += 16.0;
-    }
-    let _ = cr.stroke();
-
-    match profile {
-        CornerProfile::ArchitecturalCrisp => {
-            cr.set_source_rgba(surf.0, surf.1, surf.2, 0.98);
-            cr.rectangle(0.0, 0.0, 26.0, h);
-            let _ = cr.fill();
-
-            set_rgb(cr, accent, 1.0);
-            cr.rectangle(0.0, 18.0, 3.0, 24.0);
-            let _ = cr.fill();
-            cr.rectangle(25.0, 0.0, 1.0, h);
-            let _ = cr.fill();
-
-            let col_w = (w - 26.0 - 24.0) / 2.0;
-            for idx in 0..2 {
-                let cx = 34.0 + (idx as f64) * (col_w + 8.0);
-                cr.set_source_rgba(surf.0, surf.1, surf.2, 0.95);
-                rounded_rect(cr, cx, 8.0, col_w, h - 16.0, 4.0);
-                let _ = cr.fill_preserve();
-                if idx == 0 {
-                    set_rgb(cr, accent, 0.9);
-                    cr.set_line_width(1.5);
-                } else {
-                    cr.set_source_rgba(0.6, 0.7, 0.8, line_alpha);
-                    cr.set_line_width(1.0);
-                }
-                let _ = cr.stroke();
-            }
-        }
-        CornerProfile::SoftTactile => {
-            cr.set_source_rgba(surf.0, surf.1, surf.2, 0.96);
-            rounded_rect(cr, 6.0, 6.0, 28.0, h - 12.0, 10.0);
-            let _ = cr.fill_preserve();
-            set_rgb(cr, accent, 0.65);
-            cr.set_line_width(1.2);
-            let _ = cr.stroke();
-
-            set_rgb(cr, accent, 0.90);
-            rounded_rect(cr, 11.0, 18.0, 18.0, 24.0, 9.0);
-            let _ = cr.fill();
-
-            let col_w = (w - 42.0 - 26.0) / 2.0;
-            for idx in 0..2 {
-                let cx = 44.0 + (idx as f64) * (col_w + 10.0);
-                cr.set_source_rgba(surf.0, surf.1, surf.2, 0.94);
-                rounded_rect(cr, cx, 10.0, col_w, h - 20.0, 11.0);
-                let _ = cr.fill_preserve();
-                if idx == 0 {
-                    set_rgb(cr, secondary, 0.85);
-                    cr.set_line_width(1.8);
-                } else {
-                    cr.set_source_rgba(0.6, 0.7, 0.8, line_alpha);
-                    cr.set_line_width(1.0);
-                }
-                let _ = cr.stroke();
-            }
-        }
-        CornerProfile::TechnicalChamfer => {
-            cr.set_source_rgba(surf.0, surf.1, surf.2, 1.0);
-            cr.rectangle(0.0, 0.0, 22.0, h);
-            let _ = cr.fill();
-
-            set_rgb(cr, accent, 1.0);
-            cr.rectangle(0.0, 14.0, 4.0, 28.0);
-            let _ = cr.fill();
-            set_rgb(cr, secondary, 0.85);
-            cr.rectangle(21.0, 0.0, 1.5, h);
-            let _ = cr.fill();
-
-            let col_w = (w - 22.0 - 18.0) / 2.0;
-            for idx in 0..2 {
-                let cx = 28.0 + (idx as f64) * (col_w + 6.0);
-                cr.set_source_rgba(surf.0, surf.1, surf.2, 0.98);
-                chamfer_rect(cr, cx, 6.0, col_w, h - 12.0, 6.0);
-                let _ = cr.fill_preserve();
-                if idx == 0 {
-                    set_rgb(cr, accent, 0.95);
-                    cr.set_line_width(1.5);
-                } else {
-                    cr.set_source_rgba(0.6, 0.7, 0.8, line_alpha + 0.12);
-                    cr.set_line_width(1.0);
-                }
-                let _ = cr.stroke();
-            }
-        }
-    }
-}
-
-fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
-    let rad = r.min(w * 0.5).min(h * 0.5);
-    let deg = std::f64::consts::PI / 180.0;
-    cr.new_sub_path();
-    cr.arc(x + w - rad, y + rad, rad, -90.0 * deg, 0.0);
-    cr.arc(x + w - rad, y + h - rad, rad, 0.0, 90.0 * deg);
-    cr.arc(x + rad, y + h - rad, rad, 90.0 * deg, 180.0 * deg);
-    cr.arc(x + rad, y + rad, rad, 180.0 * deg, 270.0 * deg);
-    cr.close_path();
-}
-
-fn chamfer_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, cut: f64) {
-    let c = cut.min(w * 0.35).min(h * 0.35);
-    cr.new_sub_path();
-    cr.move_to(x + c, y);
-    cr.line_to(x + w - c, y);
-    cr.line_to(x + w, y + c);
-    cr.line_to(x + w, y + h - c);
-    cr.line_to(x + w - c, y + h);
-    cr.line_to(x + c, y + h);
-    cr.line_to(x, y + h - c);
-    cr.line_to(x, y + c);
-    cr.close_path();
-}
+use crate::runtime::{StudioInitialData, StudioRuntime};
 
 const QUICK_TIMEZONES: &[(&str, &str, &str)] = &[
     ("Asia/Shanghai", "中国上海", "Shanghai"),
@@ -1277,7 +46,7 @@ const QUICK_TIMEZONES: &[(&str, &str, &str)] = &[
     ("UTC", "协调世界时", "UTC"),
 ];
 
-fn localized_timezone_label(tz_id: &str, loc: UiLocale) -> String {
+pub(super) fn localized_timezone_label(tz_id: &str, loc: UiLocale) -> String {
     for &(iana, zh, en) in QUICK_TIMEZONES {
         if iana == tz_id {
             return match loc {
@@ -1289,7 +58,7 @@ fn localized_timezone_label(tz_id: &str, loc: UiLocale) -> String {
     tz_id.to_string()
 }
 
-fn format_live_clock_preview(tz_id: &str, loc: UiLocale) -> String {
+pub(super) fn format_live_clock_preview(tz_id: &str, loc: UiLocale) -> String {
     let tz = gtk4::glib::TimeZone::new(Some(tz_id));
     if let Ok(dt) = gtk4::glib::DateTime::now(&tz) {
         let (_, m, d) = dt.ymd();
@@ -1314,10 +83,10 @@ fn format_live_clock_preview(tz_id: &str, loc: UiLocale) -> String {
     "--:--:--".to_string()
 }
 
-fn build_timezone_card(
+/// Build Card `"appearance-timezone"` for OS identity, hostname, NTP, and dual timezones.
+pub(super) fn build_timezone_card(
     runtime: &StudioRuntime,
     initial: &StudioInitialData,
-    scroller: &gtk4::ScrolledWindow,
     coord: &DomainCoordinator,
     loc: UiLocale,
 ) -> gtk4::Box {
@@ -1329,11 +98,9 @@ fn build_timezone_card(
             "Inspect OS and kernel identity, configure hostname and network time sync, and independently manage OS and status bar timezones.",
         )),
     );
-    coord.register_card("appearance-timezone", scroller, &tz_card);
 
     let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
 
-    // Read fresh state so locale rebuilds keep latest edits.
     let live_lang = LanguageConfigFile::load_from(&LanguageConfigFile::default_path());
     let init_sys_tz = read_system_timezone();
     let init_sync = live_lang.clock_sync_system_tz;
@@ -1368,7 +135,7 @@ fn build_timezone_card(
     }
     tz_actions.append(&mode_badge);
 
-    // Universal System Identity, Hostname & NTP Sync Section (async non-blocking probe)
+    // Universal System Identity, Hostname & NTP Sync Section
     let identity_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     identity_pane.add_css_class("nyx-subcard");
 
@@ -1733,7 +500,6 @@ fn build_timezone_card(
     tz_status_lbl.set_wrap(true);
     tz_body.append(&tz_status_lbl);
 
-    // Async System Identity & NTP Probe + Controls
     let updating_ntp_ui = Rc::new(Cell::new(false));
     let ntp_available = Rc::new(Cell::new(false));
     let apply_ntp_badge = {
@@ -2027,16 +793,15 @@ fn build_timezone_card(
         });
     }
 
-    // Helper closure: refresh preview labels and badge immediately
     let refresh_previews: Rc<dyn Fn()> = {
         let sys_tz_ref = Rc::clone(&active_sys_tz);
         let sync_ref = Rc::clone(&clock_sync_state);
         let clk_tz_ref = Rc::clone(&active_clock_tz);
-        let sys_t = sys_p_time.clone();
-        let sys_l = sys_p_tz.clone();
-        let bar_t = bar_p_time.clone();
-        let bar_l = bar_p_tz.clone();
-        let badge = mode_badge.clone();
+        let sys_t = sys_p_time;
+        let sys_l = sys_p_tz;
+        let bar_t = bar_p_time;
+        let bar_l = bar_p_tz;
+        let badge = mode_badge;
         Rc::new(move || {
             let sys = sys_tz_ref.borrow().clone();
             let synced = sync_ref.get();
@@ -2066,7 +831,6 @@ fn build_timezone_card(
         })
     };
 
-    // 1-second live clock preview timer (auto-stops when card is dropped, skips when unmapped)
     {
         let card_weak = tz_card.downgrade();
         let refresh = Rc::clone(&refresh_previews);
@@ -2081,7 +845,6 @@ fn build_timezone_card(
         });
     }
 
-    // Wire System Timezone quick pills
     for &(iana, _, _) in QUICK_TIMEZONES {
         if let Some((_, btn)) = sys_pill_buttons
             .borrow()
@@ -2108,7 +871,6 @@ fn build_timezone_card(
         }
     }
 
-    // Wire System Timezone dropdown
     {
         let sel_sys = Rc::clone(&selected_sys_tz);
         let pills = Rc::clone(&sys_pill_buttons);
@@ -2128,7 +890,6 @@ fn build_timezone_card(
         });
     }
 
-    // Wire Apply System Timezone button (Polkit-authenticated via `org.freedesktop.timedate1`)
     {
         let rt = runtime.clone();
         let sel_sys = Rc::clone(&selected_sys_tz);
@@ -2195,12 +956,11 @@ fn build_timezone_card(
         });
     }
 
-    // Wire Clock Sync Switch (instant IPC push to `selandia-shell`)
     {
         let rt = runtime.clone();
         let sync_ref = Rc::clone(&clock_sync_state);
         let clk_ref = Rc::clone(&active_clock_tz);
-        let m_box = manual_box.clone();
+        let m_box = manual_box;
         let st_lbl = tz_status_lbl.clone();
         let refresh = Rc::clone(&refresh_previews);
         sync_switch.connect_state_set(move |_sw, synced| {
@@ -2227,7 +987,6 @@ fn build_timezone_card(
         });
     }
 
-    // Wire Status-Bar Clock quick pills (instant apply)
     for &(iana, _, _) in QUICK_TIMEZONES {
         if let Some((_, btn)) = bar_pill_buttons
             .borrow()
@@ -2267,7 +1026,6 @@ fn build_timezone_card(
         }
     }
 
-    // Wire Status-Bar Clock full dropdown (instant apply)
     {
         let rt = runtime.clone();
         let sync_ref = Rc::clone(&clock_sync_state);
@@ -2275,7 +1033,7 @@ fn build_timezone_card(
         let pills = Rc::clone(&bar_pill_buttons);
         let zones = Rc::clone(&all_zones);
         let guard = Rc::clone(&updating_ui);
-        let st_lbl = tz_status_lbl.clone();
+        let st_lbl = tz_status_lbl;
         let refresh = Rc::clone(&refresh_previews);
         bar_dropdown.connect_selected_notify(move |dd| {
             if guard.get() {
@@ -2317,7 +1075,7 @@ fn is_supported_greeter_image_file(path: &Path) -> bool {
         })
 }
 
-fn resolve_active_greeter_wallpaper_image(
+pub(super) fn resolve_active_greeter_wallpaper_image(
     state: &WallpaperStateFile,
     library_items: &[WallpaperItem],
 ) -> Option<PathBuf> {
@@ -2393,10 +1151,17 @@ fn format_shell_display_label(shell_path: &str) -> String {
     }
 }
 
-fn build_user_account_card(
+fn clear_box_children_flow(flow: &gtk4::FlowBox) {
+    while let Some(child) = flow.first_child() {
+        flow.remove(&child);
+    }
+}
+
+/// Build Card `"appearance-user-account"` for user account info, login shell `chsh`, and
+/// `greetd` login screen wallpaper sync.
+pub(super) fn build_user_account_card(
     runtime: &StudioRuntime,
     initial: &StudioInitialData,
-    scroller: &gtk4::ScrolledWindow,
     coord: &DomainCoordinator,
     loc: UiLocale,
 ) -> gtk4::Box {
@@ -2412,7 +1177,6 @@ fn build_user_account_card(
             "Inspect current user identity and group memberships, switch your default login shell, and sync wallpaper to the greetd login screen.",
         )),
     );
-    coord.register_card("appearance-user-account", scroller, &card);
 
     let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
     let role_badge = gtk4::Label::new(Some(tr(loc, "读取中…", "Loading...")));
@@ -2758,7 +1522,6 @@ fn build_user_account_card(
     };
     refresh_account();
 
-    // Wire Apply Login Shell button
     {
         let rt = runtime.clone();
         let coord_c = coord.clone();
@@ -2850,7 +1613,6 @@ fn build_user_account_card(
         });
     }
 
-    // Shared greeter wallpaper sync dispatcher
     let dispatch_greeter_sync: Rc<dyn Fn(PathBuf, gtk4::Button)> = {
         let rt = runtime.clone();
         let coord_c = coord.clone();
@@ -2927,11 +1689,10 @@ fn build_user_account_card(
         })
     };
 
-    // Button 1: Sync Current Wallpaper to Login Screen
     {
         let lib_items = initial.wallpaper_library.items.clone();
         let coord_c = coord.clone();
-        let st_lbl = status_lbl.clone();
+        let st_lbl = status_lbl;
         let sync_fn = Rc::clone(&dispatch_greeter_sync);
         let ro = runtime.read_only_mode;
 
@@ -2955,7 +1716,6 @@ fn build_user_account_card(
         });
     }
 
-    // Button 2: Choose Image for Login Screen (`gtk4::FileDialog`)
     {
         let sync_fn = Rc::clone(&dispatch_greeter_sync);
         let ro = runtime.read_only_mode;
@@ -3002,213 +1762,4 @@ fn build_user_account_card(
     }
 
     card
-}
-
-fn clear_box_children_flow(flow: &gtk4::FlowBox) {
-    while let Some(child) = flow.first_child() {
-        flow.remove(&child);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use selandia_design::{ColorMode, EyeCareMode, find_preset};
-
-    #[test]
-    fn format_geometry_badge_and_live_clock_preview_work_cleanly() {
-        let resolved = find_preset("nyx_architectural")
-            .unwrap()
-            .resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
-        let badge_zh = format_geometry_badge(&resolved, UiLocale::ZhCn);
-        let badge_en = format_geometry_badge(&resolved, UiLocale::EnUs);
-        assert_eq!(badge_zh, "侧栏 48px · 窗口 12px · 卡片 6px");
-        assert_eq!(badge_en, "Rail 48px · Window 12px · Card 6px");
-
-        let clk_zh = format_live_clock_preview("Asia/Shanghai", UiLocale::ZhCn);
-        let clk_en = format_live_clock_preview("UTC", UiLocale::EnUs);
-        assert!(!clk_zh.trim().is_empty());
-        assert!(!clk_en.trim().is_empty());
-    }
-
-    #[test]
-    fn system_identity_ui_copy_passes_strict_single_language_audit() {
-        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
-            let d_loc = match loc {
-                UiLocale::ZhCn => DesignLocale::ZhCn,
-                UiLocale::EnUs => DesignLocale::EnUs,
-            };
-            for s in [
-                tr(loc, "系统身份、主机名与时间同步", "System Identity, Hostname & Time Sync"),
-                tr(
-                    loc,
-                    "查看操作系统与内核架构标识、配置系统主机名与网络自动校时，并独立控制全局与状态栏时钟时区。",
-                    "Inspect OS and kernel identity, configure hostname and network time sync, and independently manage OS and status bar timezones.",
-                ),
-                tr(loc, "操作系统", "Operating System"),
-                tr(loc, "内核版本", "Kernel Release"),
-                tr(loc, "系统架构", "Architecture"),
-                tr(loc, "系统区域设置", "System Locale"),
-                tr(loc, "系统主机名：", "System Hostname:"),
-                tr(
-                    loc,
-                    "输入主机名（仅限字母、数字与连字符）",
-                    "Enter hostname (letters, digits, hyphens)",
-                ),
-                tr(loc, "应用主机名", "Apply Hostname"),
-                tr(loc, "网络自动校时 (NTP)", "Network Time Sync (NTP)"),
-                tr(
-                    loc,
-                    "开启后系统将自动与网络时间服务器同步校准时钟",
-                    "Automatically synchronize the OS clock with network time servers",
-                ),
-                tr(loc, "已同步", "Synchronized"),
-                tr(loc, "已开启", "Enabled"),
-                tr(loc, "已关闭", "Disabled"),
-                tr(loc, "不可用", "Unavailable"),
-                tr(loc, "更改系统主机名", "Change System Hostname"),
-                tr(loc, "鉴权并应用", "Authorize & Apply"),
-                tr(loc, "系统主机名已更新生效。", "System hostname updated."),
-                tr(
-                    loc,
-                    "已开启系统网络自动校时。",
-                    "Enabled system network time synchronization.",
-                ),
-                tr(
-                    loc,
-                    "已关闭系统网络自动校时。",
-                    "Disabled system network time synchronization.",
-                ),
-                tr(
-                    loc,
-                    "账户、登录终端与登录界面壁纸",
-                    "User Account, Login Shell & Greeter Wallpaper",
-                ),
-                tr(
-                    loc,
-                    "查看当前账户身份与用户组权限，切换默认登录终端，并将桌面壁纸或本地图片一键同步至 greetd 登录界面。",
-                    "Inspect current user identity and group memberships, switch your default login shell, and sync wallpaper to the greetd login screen.",
-                ),
-                tr(loc, "当前账户", "Username"),
-                tr(loc, "用户 UID", "User UID"),
-                tr(loc, "当前登录终端", "Current Login Shell"),
-                tr(loc, "所属用户组：", "Group Memberships:"),
-                tr(loc, "默认登录终端切换", "Default Login Shell"),
-                tr(
-                    loc,
-                    "从 /etc/shells 已注册的合法终端中选择 Fish、Bash 或 Zsh，修改后将在下次登录会话生效。",
-                    "Choose Fish, Bash, Zsh, or any shell listed in /etc/shells; takes effect on your next login session.",
-                ),
-                tr(loc, "应用登录终端", "Apply Login Shell"),
-                tr(
-                    loc,
-                    "greetd 登录界面壁纸同步",
-                    "greetd Login Screen Wallpaper Sync",
-                ),
-                tr(
-                    loc,
-                    "将当前桌面静态壁纸（或工坊静态预览图）或自选 PNG / JPG / WEBP 图片复制到 /usr/share/backgrounds/selandia-greeter.jpg，供登录器开机读取。",
-                    "Copy your active desktop wallpaper (or static preview) or a chosen PNG / JPG / WEBP image to /usr/share/backgrounds/selandia-greeter.jpg for greetd.",
-                ),
-                tr(
-                    loc,
-                    "同步当前壁纸到登录界面",
-                    "Sync Current Wallpaper to Login Screen",
-                ),
-                tr(
-                    loc,
-                    "选择图片作为登录壁纸",
-                    "Choose Image for Login Screen",
-                ),
-                tr(
-                    loc,
-                    "当前壁纸没有可用的 PNG / JPG / WEBP 静态图片或预览图，请点击右侧“选择图片作为登录壁纸”。",
-                    "Active wallpaper has no static PNG / JPG / WEBP image or preview; please choose an image manually.",
-                ),
-            ] {
-                assert_eq!(
-                    validate_single_language_copy(d_loc, s),
-                    Ok(()),
-                    "copy violation for {loc:?}: {s:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn resolve_active_greeter_wallpaper_image_handles_static_preview_and_missing_cases() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let tmp = std::env::temp_dir().join(format!(
-            "selandia-greeter-wp-test-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(tmp.join("workshop/123")).unwrap();
-
-        let direct_png = tmp.join("backdrop.png");
-        std::fs::write(&direct_png, b"png").unwrap();
-        let preview_jpg = tmp.join("workshop/123/preview.jpg");
-        std::fs::write(&preview_jpg, b"jpg").unwrap();
-        let video_mp4 = tmp.join("workshop/123/scene.mp4");
-        std::fs::write(&video_mp4, b"mp4").unwrap();
-        std::fs::write(
-            tmp.join("workshop/123/project.json"),
-            r#"{"title":"Test","type":"video","file":"scene.mp4","preview":"preview.jpg"}"#,
-        )
-        .unwrap();
-
-        let st_direct = WallpaperStateFile {
-            selection: Some(selandia_sys::WallpaperSelectionEntry {
-                path: direct_png.display().to_string(),
-                mode: "static".into(),
-                fallback: None,
-            }),
-            ..Default::default()
-        };
-        assert_eq!(
-            resolve_active_greeter_wallpaper_image(&st_direct, &[]),
-            Some(direct_png)
-        );
-
-        let st_workshop = WallpaperStateFile {
-            selection: Some(selandia_sys::WallpaperSelectionEntry {
-                path: tmp.join("workshop/123").display().to_string(),
-                mode: "video".into(),
-                fallback: None,
-            }),
-            ..Default::default()
-        };
-        assert_eq!(
-            resolve_active_greeter_wallpaper_image(&st_workshop, &[]),
-            Some(preview_jpg.clone())
-        );
-
-        let st_video_with_fb = WallpaperStateFile {
-            selection: Some(selandia_sys::WallpaperSelectionEntry {
-                path: video_mp4.display().to_string(),
-                mode: "video".into(),
-                fallback: Some(preview_jpg.display().to_string()),
-            }),
-            ..Default::default()
-        };
-        assert_eq!(
-            resolve_active_greeter_wallpaper_image(&st_video_with_fb, &[]),
-            Some(preview_jpg)
-        );
-
-        let st_missing = WallpaperStateFile {
-            selection: Some(selandia_sys::WallpaperSelectionEntry {
-                path: video_mp4.display().to_string(),
-                mode: "video".into(),
-                fallback: None,
-            }),
-            ..Default::default()
-        };
-        assert_eq!(resolve_active_greeter_wallpaper_image(&st_missing, &[]), None);
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
 }

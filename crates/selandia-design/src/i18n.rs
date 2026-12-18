@@ -270,6 +270,11 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "Fcitx5",
     "XKB",
     "IME",
+    "Fontconfig",
+    "fc-list",
+    "gsettings",
+    "Nerd",
+    "Font",
     // Ecosystem Applications & System Tools
     "Alacritty",
     "Fish",
