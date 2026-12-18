@@ -28,7 +28,7 @@ use super::commands_catalog::{OS_ACTIONS, OsActionEntry, STUDIO_SETTINGS, Studio
 use crate::state::{OmniMode, ShellModel, now_epoch_ms};
 
 pub(crate) const MAX_DISPLAY_RESULTS: usize = 48;
-pub(crate) const MAX_COMMAND_PALETTE_RESULTS: usize = 96;
+pub(crate) const MAX_COMMAND_PALETTE_RESULTS: usize = 128;
 pub(crate) const TEXTURE_CACHE_CAP: usize = 4;
 pub(crate) const APP_ICON_CACHE_CAP: usize = 256;
 
@@ -546,5 +546,29 @@ mod tests {
             i,
             OmniItem::StudioSetting(s) if s.card_id == "net-vpn"
         )));
+
+        // Bare `>` surfaces all 14 OS actions + all 86 Studio settings without truncation
+        assert_eq!(all_cmds.len(), OS_ACTIONS.len() + STUDIO_SETTINGS.len());
+
+        // Wave 5-6 Studio cards resolve cleanly in `>` command palette
+        for (query, expected_card) in [
+            ("flatpak", "pkg-flatpak-sandbox"),
+            ("waydroid", "pkg-live-containers"),
+            ("mirrorlist", "pkg-mirrorlist"),
+            ("iommu", "perf-device-tree"),
+            ("app-profiles", "perf-app-profiles"),
+            ("磁盘读写", "perf-net-disk-io"),
+            ("会话环境变量", "configs-user-env"),
+            ("迁移包", "configs-portable-bundle"),
+        ] {
+            let hits = query_command_palette_only(query);
+            assert!(
+                hits.iter().any(|i| matches!(
+                    i,
+                    OmniItem::StudioSetting(s) if s.card_id == expected_card
+                )),
+                "expected '{expected_card}' for palette query '{query}'"
+            );
+        }
     }
 }

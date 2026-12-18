@@ -1,7 +1,7 @@
 //! Surface 3: `Omni-Ray` (`Mod+Space` / `Mod+V`, `namespace = "selandia-omniray"`, `Layer::Overlay`, `KeyboardMode::Exclusive`).
 //!
 //! `760 × 480` upper-third floating command palette, Studio deep-jump launcher & clipboard deck:
-//! - [`commands_catalog`]: 14 Instant OS Actions + 78 Deep Studio Settings Entries (`zh_CN` & `en_US`)
+//! - [`commands_catalog`]: 14 Instant OS Actions + 86 Deep Studio Settings Entries (`zh_CN` & `en_US`)
 //! - [`query_engine`]: `>` Command & Settings Palette + unified `.desktop` / command / calc / window / clipboard ranking & bounded caches
 //! - [`list_rendering`]: Left `296px` row list + Right `440px` Live Rich Preview Pane + OKLCH color swatches
 //! - This `mod.rs`: `OmniRaySurface` GTK4 Layer-Shell window, reliable focus grab, keyboard navigation, and item activation.

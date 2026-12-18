@@ -3,8 +3,8 @@
 //! ## What This Module Owns
 //! - Static definitions of **14 Instant OS Actions** ([`OS_ACTIONS`]) executable directly over the
 //!   existing `selandia-shell` [`UiEvent`] bus.
-//! - Static definitions of **78 Deep Studio Settings Entries** ([`STUDIO_SETTINGS`]) covering `Home`
-//!   plus all 10 Studio control domains and Wave 1–4 subtab cards (`card_id` anchors verified 1:1
+//! - Static definitions of **86 Deep Studio Settings Entries** ([`STUDIO_SETTINGS`]) covering `Home`
+//!   plus all 10 Studio control domains and Wave 1–6 subtab cards (`card_id` anchors verified 1:1
 //!   against `selandia-studio::search_jump`).
 //! - Strict single-language copy accessors (`zh_CN` pure Chinese vs `en_US` pure English) and
 //!   [`audit_command_catalog_copy`] invoked by `selandia-shell --self-test` and unit tests.
@@ -298,7 +298,7 @@ pub(crate) const OS_ACTIONS: &[OsActionEntry] = &[
     },
 ];
 
-/// 78 Deep Studio Settings Entries covering Home + all 10 domains & Wave 1–4 subtab cards.
+/// 86 Deep Studio Settings Entries covering Home + all 10 domains & Wave 1–6 subtab cards.
 /// Every `card_id` matches a real registered anchor in `selandia-studio::search_jump`.
 pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
     // Home Overview (4 cards)
@@ -707,7 +707,7 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         subtitle_en: "Control SSH and Tailscale services via Polkit and restart Wayland portal",
         keywords: "remote ssh sshd tailscale portal screencast 远程 组网 屏幕共享",
     },
-    // Domain 6: Performance & Gaming (10 cards)
+    // Domain 6: Performance & Gaming (13 cards)
     StudioSettingEntry {
         tab: StudioTab::PerformanceGaming,
         card_id: "perf-modes",
@@ -737,6 +737,16 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         subtitle_zh: "分类监控处理器、显卡、NVMe 存储与主板温度及风扇转速",
         subtitle_en: "Monitor CPU, GPU, NVMe, and motherboard hwmon thermals and fan RPM",
         keywords: "perf-sensors perf-hwmon-matrix hwmon temp thermal fan rpm sensors 温度 风扇 传感器",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::PerformanceGaming,
+        card_id: "perf-device-tree",
+        icon_name: "computer-symbolic",
+        title_zh: "PCIe/IOMMU/USB 硬件设备树",
+        title_en: "PCIe/IOMMU/USB Hardware Device Tree",
+        subtitle_zh: "查看全机 PCIe 链路、内核驱动与 IOMMU 分组，检查 USB 速率并复制脱敏诊断报告",
+        subtitle_en: "Inspect PCIe links, drivers, IOMMU groups, and USB speeds with sanitized diagnostics",
+        keywords: "perf-device-tree pcie pci iommu vfio usb speed mbps driver lspci lsusb diagnostic report sanitize 设备树 拓扑 诊断报告 脱敏",
     },
     StudioSettingEntry {
         tab: StudioTab::PerformanceGaming,
@@ -780,6 +790,16 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
     },
     StudioSettingEntry {
         tab: StudioTab::PerformanceGaming,
+        card_id: "perf-net-disk-io",
+        icon_name: "utilities-system-monitor-symbolic",
+        title_zh: "实时网络与磁盘读写波形",
+        title_en: "Live Network & Disk I/O Monitor",
+        subtitle_zh: "实时采样活跃网卡收发速率、物理硬盘读写 MB/s 与 IOPS 波形",
+        subtitle_en: "Stream real-time network RX/TX, physical disk read/write MB/s, and IOPS waveforms",
+        keywords: "perf-net-disk-io network disk io throughput waveform mb/s kb/s iops nvme nic rx tx packets 网络吞吐 磁盘读写 波形 网卡 硬盘 流量 速率",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::PerformanceGaming,
         card_id: "perf-gpu-routing",
         icon_name: "video-display-symbolic",
         title_zh: "应用级显卡路由与 CPU 核心绑定",
@@ -787,6 +807,16 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         subtitle_zh: "为软件分配独显或核显启动策略，并绑定 P 核、E 核或超线程",
         subtitle_en: "Assign dGPU/iGPU launch policy and pin apps to P-Cores, E-Cores, or SMT",
         keywords: "gpu routing dgpu igpu cpu affinity core pin p-core e-core 独显 核显 绑核",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::PerformanceGaming,
+        card_id: "perf-app-profiles",
+        icon_name: "applications-games-symbolic",
+        title_zh: "应用启动配方",
+        title_en: "Per-App Launch Profiles",
+        subtitle_zh: "为单个应用定制 GameMode、MangoHud、强制 Wayland 与自定义环境变量启动配方",
+        subtitle_en: "Configure per-app GameMode, MangoHud, Force Wayland, and custom environment recipes",
+        keywords: "perf-app-profiles app launch profiles gamemode gamemoderun mangohud force wayland proton sdl electron custom env app_launch_profiles.json 启动配方 游戏模式 环境变量",
     },
     StudioSettingEntry {
         tab: StudioTab::PerformanceGaming,
@@ -909,7 +939,7 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         subtitle_en: "Filter system and user journalctl logs by unit, priority, and keyword",
         keywords: "journalctl logs journal error warning syslog 日志 报错",
     },
-    // Domain 8: Packages & Security (7 cards)
+    // Domain 8: Packages & Security (10 cards)
     StudioSettingEntry {
         tab: StudioTab::PackagesSecurity,
         card_id: "pkg-app-store",
@@ -929,6 +959,16 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         subtitle_zh: "搜索官方仓库与 AUR 软件包，并在 Snapper 快照保护下安全更新系统",
         subtitle_en: "Search Arch repos and AUR via paru/pacman with Snapper-guarded upgrades",
         keywords: "pkg-repo-search arch repo aur paru pacman upgrade snapper 仓库搜索 系统更新",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::PackagesSecurity,
+        card_id: "pkg-mirrorlist",
+        icon_name: "emblem-synchronizing-symbolic",
+        title_zh: "Arch 镜像源测速",
+        title_en: "Arch Mirrorlist Speed Benchmarker",
+        subtitle_zh: "异步检测 /etc/pacman.d/mirrorlist 镜像站 RTT 延迟并按最快优先保存",
+        subtitle_en: "Benchmark live RTT latency across /etc/pacman.d/mirrorlist and save fastest-first",
+        keywords: "pkg-mirrorlist arch mirrorlist pacman speed latency rtt benchmark sort server 镜像源 镜像测速 测速 排序 延迟",
     },
     StudioSettingEntry {
         tab: StudioTab::PackagesSecurity,
@@ -962,6 +1002,16 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
     },
     StudioSettingEntry {
         tab: StudioTab::PackagesSecurity,
+        card_id: "pkg-flatpak-sandbox",
+        icon_name: "security-high-symbolic",
+        title_zh: "Flatpak 沙盒权限",
+        title_en: "Flatpak Sandbox Permissions",
+        subtitle_zh: "可视化切换 Flatpak 应用的网络、Wayland、X11、GPU、音频与文件系统沙盒权限覆写",
+        subtitle_en: "Visually toggle Flatpak network, Wayland, X11, GPU, audio, and filesystem sandbox overrides",
+        keywords: "pkg-flatpak-sandbox flatpak flatseal sandbox permissions override network wayland x11 dri gpu bluetooth home host reset update uninstall 沙盒 权限 覆写 沙盒权限 卸载 更新",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::PackagesSecurity,
         card_id: "pkg-containers",
         icon_name: "utilities-terminal-symbolic",
         title_zh: "容器与虚拟化引擎控制",
@@ -969,6 +1019,16 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         subtitle_zh: "查看并一键启停 Docker、Podman、Waydroid 与 Libvirt/KVM 服务",
         subtitle_en: "Monitor and start or stop Docker, Podman, Waydroid, and Libvirt/KVM",
         keywords: "docker podman waydroid libvirt kvm containers 容器 虚拟机",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::PackagesSecurity,
+        card_id: "pkg-live-containers",
+        icon_name: "utilities-terminal-symbolic",
+        title_zh: "实时容器与 Android 应用",
+        title_en: "Live Containers & Waydroid Apps",
+        subtitle_zh: "启停或重启 Docker 与 Podman 容器、查看最近运行日志，并启动 Waydroid 应用",
+        subtitle_en: "Start, stop, or restart Docker/Podman containers, read logs, and launch Waydroid apps",
+        keywords: "pkg-live-containers docker podman container live logs start stop restart waydroid android apps launcher 容器 日志 启动 停止 重启 安卓 应用",
     },
     StudioSettingEntry {
         tab: StudioTab::PackagesSecurity,
@@ -1021,7 +1081,7 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         subtitle_en: "Configure per-app floating, opacity, width, workspace, and block-out rules",
         keywords: "niri-window-rules window rules floating opacity screencast privacy 窗口规则 防录屏",
     },
-    // Domain 10: Configs & Audit (7 cards)
+    // Domain 10: Configs & Audit (9 cards)
     StudioSettingEntry {
         tab: StudioTab::ConfigsAudit,
         card_id: "kernel-tunables",
@@ -1041,6 +1101,16 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         subtitle_zh: "查看运行中内核模块并管理开机自动加载与 modprobe 黑名单独立规则",
         subtitle_en: "Inspect live kernel modules and manage boot auto-load or modprobe blacklists",
         keywords: "kernel-modules lsmod modprobe modules-load blacklist 内核模块 黑名单 模块",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::ConfigsAudit,
+        card_id: "configs-user-env",
+        icon_name: "preferences-other-symbolic",
+        title_zh: "用户会话环境变量",
+        title_en: "Session Environment Variables",
+        subtitle_zh: "通过 ~/.config/environment.d/61-selandia-user-env.conf 独立管理会话环境变量与 Wayland 预设",
+        subtitle_en: "Manage isolated session environment variables in 61-selandia-user-env.conf",
+        keywords: "configs-user-env env environment.d 61-selandia-user-env editor proton electron wayland sdl qt 会话环境变量 环境变量 变量 预设",
     },
     StudioSettingEntry {
         tab: StudioTab::ConfigsAudit,
@@ -1091,6 +1161,16 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         subtitle_zh: "浏览编辑、内核调优与配置合并前自动留存的历史备份文件",
         subtitle_en: "Inspect and manage .bak backups saved before config edits and merges",
         keywords: "config backups history archive bak 历史备份 配置备份 归档",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::ConfigsAudit,
+        card_id: "configs-portable-bundle",
+        icon_name: "package-x-generic-symbolic",
+        title_zh: "整机可移植配置迁移包",
+        title_en: "Portable Machine Migration Bundle",
+        subtitle_zh: "导出可移植配置的 tar.gz 迁移包，支持防穿越预览、KDL 语法校验与事务导入",
+        subtitle_en: "Export portable configs as a .tar.gz bundle with tar-slip-safe preview and KDL import",
+        keywords: "configs-portable-bundle portable bundle migrate export import tar.gz backup migration 迁移包 导出 导入 跨机迁移 打包",
     },
 ];
 
@@ -1165,5 +1245,65 @@ mod tests {
                 "STUDIO_SETTINGS missing coverage for {tab:?}"
             );
         }
+    }
+
+    #[test]
+    fn studio_settings_have_no_duplicate_card_ids_and_include_all_wave5_to_6_cards() {
+        use std::collections::HashSet;
+
+        let mut seen_action_ids = HashSet::new();
+        for action in OS_ACTIONS {
+            assert!(
+                seen_action_ids.insert(action.id),
+                "duplicate OS action id '{}' in OS_ACTIONS",
+                action.id
+            );
+        }
+
+        let mut seen_card_ids = HashSet::new();
+        for entry in STUDIO_SETTINGS {
+            assert!(
+                is_valid_studio_card_id(entry.card_id),
+                "card_id '{}' failed is_valid_studio_card_id",
+                entry.card_id
+            );
+            assert!(
+                seen_card_ids.insert(entry.card_id),
+                "duplicate card_id '{}' in STUDIO_SETTINGS",
+                entry.card_id
+            );
+        }
+
+        let expected_wave5_6 = [
+            ("pkg-flatpak-sandbox", StudioTab::PackagesSecurity),
+            ("pkg-live-containers", StudioTab::PackagesSecurity),
+            ("pkg-mirrorlist", StudioTab::PackagesSecurity),
+            ("perf-device-tree", StudioTab::PerformanceGaming),
+            ("perf-app-profiles", StudioTab::PerformanceGaming),
+            ("perf-net-disk-io", StudioTab::PerformanceGaming),
+            ("configs-user-env", StudioTab::ConfigsAudit),
+            ("configs-portable-bundle", StudioTab::ConfigsAudit),
+        ];
+
+        for (expected_id, expected_tab) in expected_wave5_6 {
+            assert!(
+                is_valid_studio_card_id(expected_id),
+                "new card_id '{expected_id}' must match is_valid_studio_card_id"
+            );
+            let found = STUDIO_SETTINGS
+                .iter()
+                .find(|s| s.card_id == expected_id)
+                .unwrap_or_else(|| panic!("missing Wave 5-6 card_id '{expected_id}'"));
+            assert_eq!(
+                found.tab, expected_tab,
+                "unexpected StudioTab for '{expected_id}'"
+            );
+        }
+
+        assert_eq!(
+            STUDIO_SETTINGS.len(),
+            86,
+            "expected full 100% parity (86 unique Studio cards) in STUDIO_SETTINGS"
+        );
     }
 }
