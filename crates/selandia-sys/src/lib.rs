@@ -11,6 +11,7 @@
 //! - `capture`: Screenshot (`NiriAction` + `grim`/`slurp` + `satty`), Arc B580 VA-API hardware screen recorder (`gpu-screen-recorder`), offline Tesseract OCR (`chi_sim+eng` / `eng`), and 24-item color swatch ring buffer.
 //! - `system_ops`: Input/Desktop KDL configurator, `xdg-mime`, SwayNC-compatible `NotificationRuleEngine`, `/proc` task & GPU routing inspector, systemd/journalctl/UDisks2/pacman/container/security probes, categorized config editor with unified diff & undo, 7-Layer Health Audit, and transactional Factory Defaults.
 //! - `arch_maintenance`: Bounded Arch `.pacnew`/`.pacsave` scanner & Polkit transactional resolver, zero-subprocess `/proc/modules` inspector, isolated `modules-load.d` / `modprobe.d` blacklist governance, and local `config-backups` archive reader.
+//! - `input_devices`: Zero-subprocess `/proc/bus/input/devices` hardware inspector, `Fcitx5` live diagnostics & safe restart, and extended XDG MIME default app roles.
 //! - `apps_and_store`: Fast XDG `.desktop` scanner with SQLite frecency & fuzzy ranking, Omni-Ray calculator/unit/color evaluator, and user state loader.
 //! - `pam`: Direct FFI bindings to Linux-PAM 1.7.3 (`libpam.so`).
 //! - `db`: SQLite 3.54 WAL persistence (`clipboard_entries`, `notifications`, `app_frecency`, `ai_conversations`, `ai_messages`, `color_swatches`, `notification_rules`).
@@ -31,6 +32,7 @@ pub mod dbus_services;
 pub mod deep_kernel;
 pub mod hardware;
 pub mod hardware_control;
+pub mod input_devices;
 pub mod kernel_tunables;
 pub mod net_advanced;
 pub mod net_control;
@@ -187,6 +189,17 @@ pub use hardware_control::{
     render_logind_power_dropin, render_usb_no_autosuspend_rules, render_zram_generator_conf,
     set_battery_charge_threshold_via_polkit, set_usb_no_autosuspend_via_polkit,
     toggle_system_maintenance_unit_via_polkit, validate_battery_name, validate_usb_hex_id,
+};
+pub use input_devices::{
+    ExtendedMimeRole, Fcitx5Diagnostics, Fcitx5GroupInfo, Fcitx5InputMethodItem,
+    Fcitx5ProfileSummary, InputBusType, InputDeviceCategory, InputDeviceInfo,
+    build_xdg_mime_set_args, categories_match_extended_role, collect_extended_role_candidate_ids,
+    default_fcitx5_profile_path, desktop_entry_supports_extended_role, open_fcitx5_config,
+    parse_desktop_mime_types, parse_fcitx5_profile, parse_proc_bus_input_devices,
+    probe_fcitx5_diagnostics, probe_fcitx5_diagnostics_in, probe_fcitx5_pid_in,
+    probe_input_devices, probe_input_devices_from, query_extended_default_apps,
+    resolve_fcitx5_configtool_binary, restart_fcitx5, set_extended_default_app,
+    validate_desktop_entry_id,
 };
 pub use kernel_tunables::{
     KernelTunablesSnapshot, PACMAN_CONF_PATH, SYSCTL_STUDIO_PATH, THP_TMPFILES_PATH,

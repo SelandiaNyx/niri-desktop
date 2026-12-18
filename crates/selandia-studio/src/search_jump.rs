@@ -259,6 +259,24 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::DisplayInput,
+            card_id: "input-hardware-inspector",
+            zh: "已连接输入硬件设备",
+            en: "Connected Input Hardware Devices",
+            sub_zh: "从内核总线实时识别物理及虚拟键盘、鼠标、触控板、手柄与数位板",
+            sub_en: "Inspect physical and virtual keyboards, mice, touchpads, gamepads, and drawing tablets from /proc/bus/input/devices",
+            kw: "input hardware usb bluetooth ps2 i2c keyboard mouse touchpad gamepad tablet evdev 输入设备 硬件 键盘 鼠标 触控板 手柄 数位板",
+        },
+        StaticCardSpec {
+            tab: StudioTab::DisplayInput,
+            card_id: "input-fcitx5",
+            zh: "Fcitx5 输入法实时诊断与重启",
+            en: "Fcitx5 Live Diagnostics & Safe Restart",
+            sub_zh: "检测 Fcitx5 运行进程 PID 与已配置输入方案，支持安全重启与打开配置工具",
+            sub_en: "Inspect live Fcitx5 daemon PID and ~/.config/fcitx5/profile methods with safe restart and preferences launcher",
+            kw: "fcitx5 ime rime input method restart pid profile 输入法 诊断 重启 配置",
+        },
+        StaticCardSpec {
+            tab: StudioTab::DisplayInput,
             card_id: "hardware-rgb-peripherals",
             zh: "硬件灯效与外设",
             en: "Hardware Lighting & Peripherals",
@@ -269,11 +287,20 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::DisplayInput,
             card_id: "default-apps",
-            zh: "系统默认应用程序关联",
-            en: "Default Applications (XDG MIME)",
-            sub_zh: "设置默认网页浏览器、文件管理器、终端、编辑器、图片与视频播放器",
-            sub_en: "Assign default browser, file manager, terminal, text editor, image viewer, and video player",
+            zh: "核心默认应用程序关联",
+            en: "Core Default Applications (XDG MIME)",
+            sub_zh: "设置默认网页浏览器、文件管理器、终端模拟器与文本编辑器",
+            sub_en: "Assign default browser, file manager, terminal emulator, and text editor",
             kw: "xdg-mime default browser terminal file manager editor 默认应用 浏览器 终端 文件管理器",
+        },
+        StaticCardSpec {
+            tab: StudioTab::DisplayInput,
+            card_id: "default-apps-media",
+            zh: "媒体、PDF 与压缩包默认应用",
+            en: "Media, PDF & Archive Default Applications",
+            sub_zh: "通过 xdg-mime 关联图片查看器、视频与音频播放器、PDF 阅读器及压缩归档工具",
+            sub_en: "Assign default handlers for images, videos, audio, PDF documents, and ZIP archives via xdg-mime",
+            kw: "xdg-mime mime image video audio pdf zip archive default apps 默认应用 图片 视频 音频 音乐 压缩包",
         },
         // Domain 4: Audio & Capture
         StaticCardSpec {
@@ -989,6 +1016,10 @@ mod tests {
             ("pacnew pacsave", "pacnew-resolver"),
             ("历史备份 归档", "config-backups-history"),
             ("backup history archive", "config-backups-history"),
+            // Wave 1 Track C: Domain 3 Input Hardware, Fcitx5 & Extended Default Apps
+            ("已连接输入硬件设备 手柄 数位板", "input-hardware-inspector"),
+            ("fcitx5 输入法 重启", "input-fcitx5"),
+            ("pdf 压缩包 默认应用", "default-apps-media"),
         ] {
             let hits = search_jump_catalog(&catalog, query, 5);
             assert!(
