@@ -47,10 +47,18 @@ pub(super) struct StudioLaunchSpec {
     pub(super) use_systemd_scope: bool,
 }
 
+/// Return `true` when launching Studio must create a cold primary instance inside `app.slice`
+/// rather than a short-lived warm single-instance D-Bus forwarder (`active_pid != 0` or a live
+/// Niri Studio window already exists across any workspace).
+pub(super) fn should_spawn_cold_studio(running_pid: u32, studio_window_present: bool) -> bool {
+    running_pid == 0 && !studio_window_present
+}
+
 /// Supervised lifecycle tracker for the single-instance `selandia-studio` child process.
 pub(super) struct StudioSupervisor {
     active_pid: Arc<AtomicU32>,
     kill_tx: Option<oneshot::Sender<()>>,
+    pending_forward: Option<oneshot::Receiver<()>>,
     ephemeral: bool,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
 }
@@ -60,18 +68,28 @@ impl StudioSupervisor {
         Self {
             active_pid: Arc::new(AtomicU32::new(0)),
             kill_tx: None,
+            pending_forward: None,
             ephemeral,
             ui_tx,
         }
     }
 
-    pub(super) fn open(&mut self, tab_opt: Option<StudioTab>, card_id: Option<&str>) {
+    /// Launch Studio cold in `app.slice` or send a direct warm `HANDLES_COMMAND_LINE` D-Bus
+    /// re-activation (`--tab` / `--card`), recording a completion signal when forwarding warm so
+    /// subsequent Niri `FocusWindow` calls do not focus Studio before it switches cards.
+    pub(super) fn open(
+        &mut self,
+        tab_opt: Option<StudioTab>,
+        card_id: Option<&str>,
+        studio_window_present: bool,
+    ) {
         if self.ephemeral {
             return;
         }
         let running_pid = self.active_pid.load(Ordering::SeqCst);
-        if running_pid == 0 {
-            if let Some(mut ch) = spawn_studio_child(tab_opt, card_id) {
+        if should_spawn_cold_studio(running_pid, studio_window_present) {
+            self.pending_forward = None;
+            if let Some(mut ch) = spawn_studio_child(tab_opt, card_id, false) {
                 let pid = ch.id().unwrap_or(0);
                 self.active_pid.store(pid, Ordering::SeqCst);
                 let (kill_tx, kill_rx) = oneshot::channel::<()>();
@@ -108,15 +126,29 @@ impl StudioSupervisor {
             } else {
                 let _ = self.ui_tx.send(UiEvent::StudioProcessExited { pid: None });
             }
-        } else if let Some(mut fwd) = spawn_studio_child(tab_opt, card_id) {
-            // Single-instance GApplication re-activation (switches tab / deep-jumps card & presents window).
+        } else if let Some(mut fwd) = spawn_studio_child(tab_opt, card_id, true) {
+            // Single-instance GApplication re-activation: run direct (primary Studio instance is
+            // already in `app.slice`) so D-Bus forwarding exits rapidly without transient systemd
+            // scope overhead, and signal `pending_forward` so `FocusWindow` waits for card jump.
+            let (done_tx, done_rx) = oneshot::channel();
+            self.pending_forward = Some(done_rx);
             tokio::spawn(async move {
                 let _ = fwd.wait().await;
+                let _ = done_tx.send(());
             });
         }
     }
 
+    /// Await completion of the most recent warm `--tab`/`--card` D-Bus forwarder (bounded by
+    /// `timeout`) so `NiriAction::FocusWindow` brings up Studio after the card switch completes.
+    pub(super) async fn wait_pending_forward(&mut self, timeout: Duration) {
+        if let Some(rx) = self.pending_forward.take() {
+            let _ = tokio::time::timeout(timeout, rx).await;
+        }
+    }
+
     pub(super) fn close(&mut self) {
+        self.pending_forward = None;
         if let Some(ktx) = self.kill_tx.take() {
             let _ = ktx.send(());
         }
@@ -483,11 +515,42 @@ pub(super) fn build_studio_launch_spec(
     }
 }
 
-fn spawn_studio_child(tab: Option<StudioTab>, card_id: Option<&str>) -> Option<Child> {
+/// Build [`StudioLaunchSpec`] taking `is_warm_activation` into account: cold launches stay
+/// isolated inside `systemd-run --user --scope --slice=app.slice`, whereas warm single-instance
+/// D-Bus forwarders run directly because the primary instance already lives inside `app.slice`.
+pub(super) fn build_studio_launch_spec_for_activation(
+    bin: &Path,
+    tab: Option<StudioTab>,
+    card_id: Option<&str>,
+    search_path: Option<&str>,
+    user_systemd_active: bool,
+    is_warm_activation: bool,
+) -> StudioLaunchSpec {
+    build_studio_launch_spec(
+        bin,
+        tab,
+        card_id,
+        search_path,
+        user_systemd_active && !is_warm_activation,
+    )
+}
+
+fn spawn_studio_child(
+    tab: Option<StudioTab>,
+    card_id: Option<&str>,
+    force_direct: bool,
+) -> Option<Child> {
     let bin = resolve_sibling_or_path_binary("selandia-studio")?;
     let env_path = env::var_os("PATH");
     let path_str = env_path.as_ref().and_then(|p| p.to_str());
-    let spec = build_studio_launch_spec(&bin, tab, card_id, path_str, user_systemd_is_active());
+    let spec = build_studio_launch_spec_for_activation(
+        &bin,
+        tab,
+        card_id,
+        path_str,
+        user_systemd_is_active(),
+        force_direct,
+    );
 
     let spawn_with = |program: &str, args: &[String]| -> Option<Child> {
         let mut cmd = Command::new(program);

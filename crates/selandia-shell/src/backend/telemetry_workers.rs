@@ -427,6 +427,25 @@ impl TelemetryState {
         }
     }
 
+    /// Return `true` when Niri currently tracks at least one `selandia-studio` window across
+    /// any workspace (even if `selandia-shell` restarted and lost child PID tracking).
+    pub(super) fn has_studio_window(&self) -> bool {
+        self.latest_niri_state.windows.values().any(|w| {
+            w.app_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case("com.selandianyx.Studio"))
+        })
+    }
+
+    /// Return `true` when `win_id` belongs to a `selandia-studio` window in Niri's live state.
+    pub(super) fn is_studio_window(&self, win_id: u64) -> bool {
+        self.latest_niri_state
+            .windows
+            .get(&win_id)
+            .and_then(|w| w.app_id.as_deref())
+            .is_some_and(|id| id.eq_ignore_ascii_case("com.selandianyx.Studio"))
+    }
+
     pub(super) async fn close_window(&self, win_id: u64) {
         if let Some(ref niri) = self.niri_client {
             let _ = niri

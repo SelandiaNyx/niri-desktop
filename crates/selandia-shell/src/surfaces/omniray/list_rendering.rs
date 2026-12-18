@@ -52,6 +52,7 @@ pub(crate) fn populate_omni_listbox(
     for item in items {
         let row = gtk4::ListBoxRow::new();
         row.add_css_class("nyx-omniray-row");
+        row.set_cursor_from_name(Some("pointer"));
         let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
 
         let (icon_name, primary, badge) = match item {
@@ -277,10 +278,12 @@ fn action_footer(primary: &gtk4::Button, secondary: Option<&gtk4::Button>) -> gt
     primary.add_css_class("primary");
     primary.set_hexpand(true);
     primary.set_focus_on_click(false);
+    primary.set_cursor_from_name(Some("pointer"));
     btn_row.append(primary);
     if let Some(sec) = secondary {
         sec.add_css_class("nyx-action-btn");
         sec.set_focus_on_click(false);
+        sec.set_cursor_from_name(Some("pointer"));
         btn_row.append(sec);
     }
     btn_row
@@ -728,6 +731,11 @@ pub(crate) fn render_preview_pane(
 
             let run_btn =
                 gtk4::Button::with_label(tr(locale, "立即执行 (Enter)", "Execute Action (Enter)"));
+            run_btn.set_tooltip_text(Some(tr(
+                locale,
+                "点击或按 Enter 立即执行此快捷动作",
+                "Click or press Enter to run this command action",
+            )));
             let ev = action.to_ui_event(locale);
             let tx_c = tx.clone();
             run_btn.connect_clicked(move |_| {
@@ -789,6 +797,11 @@ pub(crate) fn render_preview_pane(
                 "直达 Studio 设置卡片 (Enter)",
                 "Open in Studio (Enter)",
             ));
+            open_btn.set_tooltip_text(Some(tr(
+                locale,
+                "点击或按 Enter 打开 Studio 并高亮此设置卡片",
+                "Click or press Enter to open and highlight this Studio card",
+            )));
             let target_tab = setting.tab;
             let target_card = setting.card_id;
             let tx_c = tx.clone();

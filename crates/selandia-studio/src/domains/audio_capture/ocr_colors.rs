@@ -19,7 +19,10 @@ use selandia_sys::{
     is_selandia_capture_available, load_swatches_json, record_picked_color_swatch, run_screen_ocr,
 };
 
-use crate::domains::{BadgeKind, DomainCoordinator, build_section_card, set_badge_state, set_pointer};
+use crate::domains::{
+    BadgeKind, DomainCoordinator, build_section_card, make_pill_button, set_badge_state,
+    set_pointer,
+};
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
 pub(super) fn build_ocr_colors_card(
@@ -111,6 +114,19 @@ pub(super) fn build_ocr_colors_card(
     set_pointer(&run_ocr_btn);
 
     ocr_hdr.append(&ocr_title);
+    if !ocr_ready {
+        let ocr_install_btn = make_pill_button(tr(loc, "前往仓库安装", "Install OCR"), false);
+        ocr_install_btn.set_tooltip_text(Some(tr(
+            loc,
+            "跳转到仓库搜索安装 tesseract 与离线语言包",
+            "Open Repo Search to install tesseract and language packs",
+        )));
+        let coord_ocr = coord.clone();
+        ocr_install_btn.connect_clicked(move |_| {
+            coord_ocr.navigate_to(selandia_ipc::StudioTab::PackagesSecurity, "pkg-repo-search");
+        });
+        ocr_hdr.append(&ocr_install_btn);
+    }
     ocr_hdr.append(&copy_ocr_btn);
     ocr_hdr.append(&run_ocr_btn);
 

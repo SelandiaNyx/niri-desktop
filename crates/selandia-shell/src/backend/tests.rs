@@ -17,7 +17,10 @@ use selandia_sys::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use super::launchers::{build_studio_launch_spec, executable_in_path};
+use super::launchers::{
+    build_studio_launch_spec, build_studio_launch_spec_for_activation, executable_in_path,
+    should_spawn_cold_studio,
+};
 use super::run_backend_worker;
 use super::telemetry_workers::primary_output_dims;
 use super::wallpaper::{dispatch_wallpaper_render_action, resolve_wallpaper_item_for_path};
@@ -204,6 +207,38 @@ fn studio_launch_spec_isolates_with_systemd_run_scope_and_falls_back_gracefully(
             "audio-mixer",
         ]
     );
+
+    // Warm activation bypasses `systemd-run --scope` overhead (primary instance already lives in
+    // `app.slice`) while cold launches stay isolated in `app.slice`.
+    let cold_spec = build_studio_launch_spec_for_activation(
+        bin,
+        Some(StudioTab::PerformanceGaming),
+        Some("perf-cockpit"),
+        Some(path_str.as_ref()),
+        true,
+        false,
+    );
+    assert!(cold_spec.use_systemd_scope);
+    assert_eq!(cold_spec.program, "systemd-run");
+
+    let warm_spec = build_studio_launch_spec_for_activation(
+        bin,
+        Some(StudioTab::PerformanceGaming),
+        Some("perf-cockpit"),
+        Some(path_str.as_ref()),
+        true,
+        true,
+    );
+    assert!(!warm_spec.use_systemd_scope);
+    assert_eq!(warm_spec.program, "/usr/local/bin/selandia-studio");
+    assert_eq!(
+        warm_spec.args,
+        vec!["--tab", "performance-gaming", "--card", "perf-cockpit"]
+    );
+
+    assert!(should_spawn_cold_studio(0, false));
+    assert!(!should_spawn_cold_studio(4321, false));
+    assert!(!should_spawn_cold_studio(0, true));
 
     // Inactive user systemd falls back cleanly and rejects invalid card IDs
     let inactive = build_studio_launch_spec(

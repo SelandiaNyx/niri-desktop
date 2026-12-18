@@ -997,6 +997,7 @@ pub(super) fn build_fcitx5_diagnostics_card(
 
     let apply_diag: Rc<dyn Fn(&Fcitx5Diagnostics)> = {
         let rt_a = runtime.clone();
+        let coord_a = coord.clone();
         let st_badge = status_badge;
         let svc_v = svc_val;
         let grp_v = grp_val;
@@ -1046,7 +1047,25 @@ pub(super) fn build_fcitx5_diagnostics_card(
                 )));
                 note.add_css_class("nyx-caption");
                 note.set_wrap(true);
+                note.set_hexpand(true);
+                note.set_xalign(0.0);
+                let install_btn =
+                    make_pill_button(tr(loc, "前往仓库安装", "Open Repo Search"), false);
+                install_btn.set_valign(gtk4::Align::Center);
+                install_btn.set_tooltip_text(Some(tr(
+                    loc,
+                    "跳转到仓库搜索安装 fcitx5 及输入法引擎",
+                    "Open Repo Search to install fcitx5 and input method engines",
+                )));
+                let coord_jump = coord_a.clone();
+                install_btn.connect_clicked(move |_| {
+                    coord_jump.navigate_to(
+                        selandia_ipc::StudioTab::PackagesSecurity,
+                        "pkg-repo-search",
+                    );
+                });
                 chips.append(&note);
+                chips.append(&install_btn);
             } else if !diag.profile_exists || diag.profile.configured_ims.is_empty() {
                 let note = gtk4::Label::new(Some(tr(
                     loc,

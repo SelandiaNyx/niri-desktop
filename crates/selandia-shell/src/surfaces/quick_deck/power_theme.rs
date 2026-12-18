@@ -398,6 +398,14 @@ impl PowerThemeSection {
         } else {
             tr(loc, "允许横幅提醒", "Alerts Allowed")
         });
+        set_accessible_tooltip(
+            &self.dnd_card,
+            tr(
+                loc,
+                "开启或关闭桌面勿扰模式",
+                "Toggle desktop Do Not Disturb mode",
+            ),
+        );
 
         set_active_class(&self.awake_card, model.snapshot.idle_inhibited);
         self.awake_subtitle
@@ -406,6 +414,14 @@ impl PowerThemeSection {
             } else {
                 tr(loc, "遵循空闲策略", "Standard Idle Timer")
             });
+        set_accessible_tooltip(
+            &self.awake_card,
+            tr(
+                loc,
+                "阻止或恢复屏幕空闲熄屏与自动挂起",
+                "Inhibit or restore idle display sleep and suspend",
+            ),
+        );
 
         set_active_class(&self.perf_auto_btn, model.snapshot.perf_auto);
         self.perf_subtitle
@@ -415,6 +431,11 @@ impl PowerThemeSection {
         for (idx, &mode) in PerfMode::ALL.iter().enumerate() {
             let btn = &self.perf_stage_btns[idx];
             btn.set_label(mode.label(loc));
+            let mode_tip = match loc {
+                UiLocale::ZhCn => format!("切换到{}性能档位", mode.label(loc)),
+                UiLocale::EnUs => format!("Switch performance profile to {}", mode.label(loc)),
+            };
+            set_accessible_tooltip(btn, &mode_tip);
             for c in css_classes {
                 btn.remove_css_class(c);
             }

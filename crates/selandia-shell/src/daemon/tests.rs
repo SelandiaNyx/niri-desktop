@@ -1305,6 +1305,49 @@ fn four_way_dock_edge_reflow_studio_mod_i_and_notification_rules_are_exact() {
             cmd_rx.try_recv(),
             Ok(BackendCommand::FocusWindow(777))
         ));
+        assert!(cmd_rx.try_recv().is_err());
+
+        // QuickDeck deep-jump (plus Studio on another Niri workspace) must retire QuickDeck
+        // frame-clock-safely (`has_pending_unmap`) AND synchronously clear `pending_kb_modes`
+        // BEFORE dispatching `OpenStudioCard` -> `FocusWindow`.
+        coord
+            .borrow_mut()
+            .model
+            .niri
+            .windows
+            .get_mut(&777)
+            .unwrap()
+            .workspace_id = Some(3);
+        coord.borrow_mut().model.snapshot.active_workspace_id = Some(1);
+        assert!(ShellCoordinator::set_surface_visibility(
+            &coord,
+            &ShellSurface::QuickDeck,
+            SurfaceAction::Open,
+            false,
+        ));
+        assert!(coord.borrow().is_quick_deck_open());
+        while cmd_rx.try_recv().is_ok() {}
+        handle_ui_event(
+            &coord,
+            UiEvent::OpenStudioCard {
+                tab: StudioTab::AudioCapture,
+                card_id: "audio-master".to_string(),
+            },
+        );
+        assert!(!coord.borrow().is_quick_deck_open());
+        assert!(coord.borrow().has_pending_unmap("selandia-deck"));
+        assert!(coord.borrow().pending_kb_modes.is_empty());
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BackendCommand::OpenStudioCard {
+                tab: StudioTab::AudioCapture,
+                ref card_id
+            }) if card_id == "audio-master"
+        ));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BackendCommand::FocusWindow(777))
+        ));
 
         coord.borrow_mut().model.ephemeral = true;
 

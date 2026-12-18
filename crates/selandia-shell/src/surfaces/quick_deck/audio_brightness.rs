@@ -6,7 +6,7 @@
 //! - Hardware/DDC brightness slider (gracefully disabled when no backlight is detected) and
 //!   Hardware Night Light kelvin toggle chip.
 //! - One-click deep-jump buttons closing Quick Deck and routing directly into Studio's
-//!   `AudioCapture` (`"audio-card-profiles"`) and `DisplayInput` (`"display-luminance"`) cards.
+//!   `AudioCapture` (`"audio-master"`) and `DisplayInput` (`"display-luminance"`) cards.
 //!
 //! ## What This Module Does NOT Own
 //! - PipeWire `wpctl`/`pactl` or `ddcutil`/sysfs execution (`backend/`), or Layer-Shell surface
@@ -80,6 +80,7 @@ impl AudioBrightnessSection {
         vol_scale.add_css_class("nyx-tactile-slider");
         vol_scale.set_draw_value(false);
         vol_scale.set_hexpand(true);
+        vol_scale.set_cursor_from_name(Some("pointer"));
         {
             let tx = ui_tx.clone();
             let sup = Rc::clone(&suppress_slider_signals);
@@ -120,7 +121,7 @@ impl AudioBrightnessSection {
         let audio_studio_btn = build_studio_jump_button(
             jump_icon,
             StudioTab::AudioCapture,
-            "audio-card-profiles",
+            "audio-master",
             &ui_tx,
         );
 
@@ -151,6 +152,7 @@ impl AudioBrightnessSection {
         bright_scale.add_css_class("nyx-tactile-slider");
         bright_scale.set_draw_value(false);
         bright_scale.set_hexpand(true);
+        bright_scale.set_cursor_from_name(Some("pointer"));
         {
             let tx = ui_tx.clone();
             let sup = Rc::clone(&suppress_slider_signals);
@@ -285,8 +287,8 @@ impl AudioBrightnessSection {
             &self.audio_studio_btn,
             tr(
                 loc,
-                "前往 Studio 声卡配置与蓝牙编码器",
-                "Open Studio Audio Profiles & Codecs",
+                "前往 Studio 主音量、声道平衡与麦克风控制",
+                "Open Studio Master Volume & Device Control",
             ),
         );
         set_accessible_tooltip(

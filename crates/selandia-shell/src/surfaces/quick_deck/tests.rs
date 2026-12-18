@@ -343,7 +343,7 @@ fn quick_deck_deep_jump_buttons_close_deck_and_emit_valid_open_studio_card() {
             (
                 &deck.audio_brightness.audio_studio_btn,
                 StudioTab::AudioCapture,
-                "audio-card-profiles",
+                "audio-master",
             ),
             (
                 &deck.audio_brightness.display_studio_btn,

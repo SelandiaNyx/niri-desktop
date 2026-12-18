@@ -320,13 +320,30 @@ pub fn build_scx_silicon_card(
     scx_desc_lbl.set_wrap(true);
     scx_box.append(&scx_desc_lbl);
 
+    let scx_hint_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    scx_hint_row.set_visible(false);
     let scx_hint_lbl = gtk4::Label::new(None);
     scx_hint_lbl.add_css_class("nyx-caption");
     scx_hint_lbl.set_halign(gtk4::Align::Start);
     scx_hint_lbl.set_xalign(0.0);
+    scx_hint_lbl.set_hexpand(true);
     scx_hint_lbl.set_wrap(true);
-    scx_hint_lbl.set_visible(false);
-    scx_box.append(&scx_hint_lbl);
+    let scx_install_btn = make_pill_button(tr(loc, "前往商店安装", "Install scx-scheds"), false);
+    scx_install_btn.set_valign(gtk4::Align::Center);
+    scx_install_btn.set_tooltip_text(Some(tr(
+        loc,
+        "跳转到软件精选商店一键安装 scx-scheds 调度器合集",
+        "Open App Store to install scx-scheds with 1 click",
+    )));
+    {
+        let coord_scx = coord.clone();
+        scx_install_btn.connect_clicked(move |_| {
+            coord_scx.navigate_to(selandia_ipc::StudioTab::PackagesSecurity, "pkg-app-store");
+        });
+    }
+    scx_hint_row.append(&scx_hint_lbl);
+    scx_hint_row.append(&scx_install_btn);
+    scx_box.append(&scx_hint_row);
 
     body.append(&scx_box);
 
@@ -489,7 +506,9 @@ pub fn build_scx_silicon_card(
         let scx_ops_b = scx_ops_badge;
         let scx_btns = Rc::clone(&scx_buttons);
         let scx_desc = scx_desc_lbl;
+        let scx_hint_r = scx_hint_row;
         let scx_hint = scx_hint_lbl;
+        let scx_inst = scx_install_btn;
         let busy_s = Rc::clone(&busy_scx);
         let cur_scx = Rc::clone(&current_scx_choice);
 
@@ -599,16 +618,18 @@ pub fn build_scx_silicon_card(
                     "当前运行内核未启用 sched_ext，系统保持原生 EEVDF 调度。",
                     "Active kernel lacks sched_ext; keeping built-in EEVDF scheduler.",
                 ));
-                scx_hint.set_visible(true);
+                scx_inst.set_visible(false);
+                scx_hint_r.set_visible(true);
             } else if missing_any_scx {
                 scx_hint.set_text(tr(
                     loc,
                     "灰色选项表示对应二进制未安装；安装 Arch 官方 scx-scheds 软件包即可解锁全部调度器。",
                     "Disabled pills are not installed locally; install the Arch scx-scheds package to unlock all schedulers.",
                 ));
-                scx_hint.set_visible(true);
+                scx_inst.set_visible(true);
+                scx_hint_r.set_visible(true);
             } else {
-                scx_hint.set_visible(false);
+                scx_hint_r.set_visible(false);
             }
 
             // 2. Update CPU Silicon section

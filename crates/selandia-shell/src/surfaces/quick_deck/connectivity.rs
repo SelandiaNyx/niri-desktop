@@ -195,7 +195,11 @@ impl ConnectivitySection {
         );
         set_accessible_tooltip(
             &self.wifi_expand_btn,
-            tr(loc, "扫描并选择 Wi-Fi 热点", "Scan Wi-Fi Networks"),
+            tr(
+                loc,
+                "展开或收起 Wi-Fi 热点扫描列表",
+                "Expand or collapse Wi-Fi network drawer",
+            ),
         );
         set_accessible_tooltip(
             &self.wifi_studio_btn,
@@ -213,7 +217,11 @@ impl ConnectivitySection {
         );
         set_accessible_tooltip(
             &self.bt_expand_btn,
-            tr(loc, "查看已配对蓝牙外设", "Paired Bluetooth Devices"),
+            tr(
+                loc,
+                "展开或收起已配对蓝牙外设列表",
+                "Expand or collapse paired Bluetooth devices",
+            ),
         );
         set_accessible_tooltip(
             &self.bt_studio_btn,
@@ -276,6 +284,15 @@ impl ConnectivitySection {
 
         if model.wifi_scanning {
             append_drawer_caption(&self.wifi_list_box, tr(loc, "正在扫描…", "Scanning…"));
+        } else if !wifi_on {
+            append_drawer_caption(
+                &self.wifi_list_box,
+                tr(
+                    loc,
+                    "无线网络已关闭，开启后自动扫描周边热点",
+                    "Wi-Fi is turned off; enable it to scan networks",
+                ),
+            );
         } else if model.wifi_aps.is_empty() {
             append_drawer_caption(
                 &self.wifi_list_box,
@@ -311,7 +328,22 @@ impl ConnectivitySection {
             tr(loc, "重新扫描", "Scan Again")
         });
         rescan_btn.add_css_class("nyx-menu-row");
+        rescan_btn.set_cursor_from_name(Some("pointer"));
         rescan_btn.set_sensitive(wifi_on && !model.wifi_scanning);
+        set_accessible_tooltip(
+            &rescan_btn,
+            if !wifi_on {
+                tr(
+                    loc,
+                    "请先开启无线网络开关再扫描热点",
+                    "Turn on Wi-Fi first to scan networks",
+                )
+            } else if model.wifi_scanning {
+                tr(loc, "正在扫描周边无线热点", "Scanning nearby Wi-Fi networks")
+            } else {
+                tr(loc, "重新扫描周边无线热点", "Rescan nearby Wi-Fi networks")
+            },
+        );
         {
             let tx = self.ui_tx.clone();
             rescan_btn.connect_clicked(move |_| {
@@ -334,6 +366,7 @@ impl ConnectivitySection {
         let bt_sig = {
             let mut h = DefaultHasher::new();
             loc.as_code().hash(&mut h);
+            bt_on.hash(&mut h);
             model.bluetooth.devices.len().hash(&mut h);
             for dev in model.bluetooth.devices.iter().take(6) {
                 dev.object_path.hash(&mut h);
@@ -352,8 +385,22 @@ impl ConnectivitySection {
         if model.bluetooth.devices.is_empty() {
             append_drawer_caption(
                 &self.bt_list_box,
-                tr(loc, "无已配对蓝牙外设", "No paired Bluetooth devices"),
+                if bt_on {
+                    tr(loc, "无已配对蓝牙外设", "No paired Bluetooth devices")
+                } else {
+                    tr(loc, "蓝牙适配器已关闭", "Bluetooth is turned off")
+                },
             );
+            let pair_jump = make_ellipsized_list_row(tr(
+                loc,
+                "前往 Studio 配对与管理蓝牙设备…",
+                "Open Bluetooth Pairing in Studio…",
+            ));
+            let tx = self.ui_tx.clone();
+            pair_jump.connect_clicked(move |_| {
+                send_open_studio_card(&tx, StudioTab::NetworkRemote, "net-bluetooth");
+            });
+            self.bt_list_box.append(&pair_jump);
         } else {
             for dev in model.bluetooth.devices.iter().take(6) {
                 let row_text = format_bluetooth_device_row(dev, loc);
@@ -562,6 +609,25 @@ fn build_wireless_battery_device_row(
         unk_lbl.set_valign(gtk4::Align::Center);
         top.append(&unk_lbl);
         row.append(&top);
+    }
+
+    if !dev.needs_udev_permission {
+        row.set_cursor_from_name(Some("pointer"));
+        set_accessible_tooltip(
+            &row,
+            tr(
+                loc,
+                "点击前往 Studio 查看无线外设电量与权限设置",
+                "Click to view peripheral battery and permissions in Studio",
+            ),
+        );
+        let tx = ui_tx.clone();
+        let click = gtk4::GestureClick::new();
+        click.set_button(1);
+        click.connect_released(move |_, _, _, _| {
+            send_open_studio_card(&tx, StudioTab::PerformanceGaming, "perf-wireless-battery");
+        });
+        row.add_controller(click);
     }
 
     row

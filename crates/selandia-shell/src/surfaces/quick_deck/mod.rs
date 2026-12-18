@@ -373,6 +373,7 @@ pub(super) fn apply_expander_pair(revealer: &gtk4::Revealer, btn: &gtk4::Button,
 pub(super) fn make_ellipsized_list_row(text: &str) -> gtk4::Button {
     let btn = gtk4::Button::new();
     btn.add_css_class("nyx-action-btn");
+    btn.set_cursor_from_name(Some("pointer"));
     let lbl = gtk4::Label::new(Some(text));
     lbl.set_halign(gtk4::Align::Start);
     lbl.set_xalign(0.0);

@@ -204,6 +204,11 @@ pub(super) fn build_playlist_schedule_card(
     queue_hdr_lbl.set_halign(gtk4::Align::Start);
     queue_hdr_lbl.set_hexpand(true);
     let browse_gal_btn = make_pill_button(tr(loc, "前往壁纸画廊添加", "Add from Gallery"), false);
+    browse_gal_btn.set_tooltip_text(Some(tr(
+        loc,
+        "跳转到壁纸画廊浏览并加入轮播队列",
+        "Switch to Gallery sub-tab to add wallpapers",
+    )));
     {
         let sw = Rc::clone(&shared.switch_subtab);
         browse_gal_btn.connect_clicked(move |_| sw("gallery"));

@@ -337,6 +337,7 @@ fn append_dbusmenu_children(
 
         let row_btn = gtk4::Button::new();
         row_btn.add_css_class("nyx-menu-row");
+        row_btn.set_cursor_from_name(Some("pointer"));
         if node.disposition.as_deref() == Some("alert") {
             row_btn.add_css_class("destructive");
         }

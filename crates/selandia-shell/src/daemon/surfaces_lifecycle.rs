@@ -27,9 +27,11 @@
 //!   delayed unmap closures never hide a surface that was re-opened in the meantime.
 
 use std::cell::RefCell;
+use std::cmp::Reverse;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use gdk4::prelude::DisplayExt;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, LayerShell};
 use selandia_ipc::{DaemonEvent, ShellSurface, StudioTab, SurfaceAction};
@@ -497,6 +499,48 @@ impl ShellCoordinator {
         }
     }
 
+    /// Find an active `selandia-studio` Niri window (matching `STUDIO_APP_ID` across any workspace,
+    /// preferring an already-focused window or the lowest window id for deterministic selection).
+    fn find_studio_window(&self) -> Option<selandia_sys::NiriWindow> {
+        self.model
+            .niri
+            .windows
+            .values()
+            .filter(|w| {
+                w.app_id
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(STUDIO_APP_ID))
+            })
+            .max_by_key(|w| (w.is_focused, Reverse(w.id)))
+            .cloned()
+    }
+
+    /// Synchronously release pending Wayland keyboard grabs (`KeyboardMode::None`) and clear
+    /// pointer input masks for retired overlays right before focusing an external window like
+    /// Studio, without forcing an immediate swapchain unmap (`GDK_FRAME_PREPARING`).
+    fn flush_retired_overlays_for_external_focus(&mut self) {
+        self.flush_pending_keyboard_modes();
+        let overlay_windows: [(&'static str, gtk4::ApplicationWindow); 4] = [
+            ("selandia-omniray", self.omniray.window.clone()),
+            ("selandia-deck", self.quick_deck.window.clone()),
+            ("selandia-notifications", self.notif_drawer.window.clone()),
+            ("selandia-ai", self.ai_drawer.window.clone()),
+        ];
+        for (key, win) in overlay_windows {
+            if !self.is_surface_key_open(key)
+                && win.is_visible()
+                && self.input_region_cleared.insert(key)
+            {
+                apply_empty_input_region(&win);
+            }
+        }
+        if gtk4_layer_shell::is_supported()
+            && let Some(display) = gdk4::Display::default()
+        {
+            DisplayExt::flush(&display);
+        }
+    }
+
     /// Open or focus Selandia Studio and deep-jump directly to `(tab, card_id)`.
     pub fn open_studio_card(
         rc_self: &Rc<RefCell<Self>>,
@@ -504,29 +548,36 @@ impl ShellCoordinator {
         card_id: String,
         spawn_studio_process: bool,
     ) -> bool {
-        let mut this = rc_self.borrow_mut();
-        if spawn_studio_process {
-            this.backend.send(BackendCommand::OpenStudioCard { tab, card_id });
-        }
-        if !this.model.ephemeral
-            && this.model.niri.connected
-            && let Some(w) = this
-                .model
-                .niri
-                .windows
-                .values()
-                .find(|w| w.app_id.as_deref() == Some(STUDIO_APP_ID))
-        {
-            this.backend.send(BackendCommand::FocusWindow(w.id));
-        }
+        let sibling_unmaps = {
+            let mut this = rc_self.borrow_mut();
+            let sibling_unmaps = this.close_sibling_overlays("selandia-studio");
+            this.flush_retired_overlays_for_external_focus();
 
-        this.studio_logical_open = true;
-        this.open_interactive.insert("selandia-studio".to_string());
-        this.sync_snapshot_surfaces();
-        let _ = this.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
-            surface: "selandia-studio".to_string(),
-            visible: true,
-        });
+            // Forward `--tab <slug> --card <id>` even when Studio is already running on the
+            // current or another Niri workspace, then emit `FocusWindow` so the backend awaits
+            // D-Bus command-line handoff and brings Studio into focus on the target card.
+            if spawn_studio_process {
+                this.backend.send(BackendCommand::OpenStudioCard { tab, card_id });
+            }
+            if !this.model.ephemeral
+                && this.model.niri.connected
+                && let Some(w) = this.find_studio_window()
+            {
+                this.backend.send(BackendCommand::FocusWindow(w.id));
+            }
+
+            this.studio_logical_open = true;
+            this.open_interactive.insert("selandia-studio".to_string());
+            this.sync_snapshot_surfaces();
+            let _ = this.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
+                surface: "selandia-studio".to_string(),
+                visible: true,
+            });
+            sibling_unmaps
+        };
+        for (key, seq, win) in sibling_unmaps {
+            Self::schedule_deferred_unmap(rc_self, key, seq, win);
+        }
         true
     }
 
@@ -553,16 +604,32 @@ impl ShellCoordinator {
 
         // Special single-press Studio lifecycle handling (`Mod+I`) inspecting live `NiriLiveState`!
         if let ShellSurface::Studio(tab_opt) = surface {
+            let studio_win = this.find_studio_window();
+            let opening_or_focusing = match action {
+                SurfaceAction::Close => false,
+                SurfaceAction::Open => true,
+                SurfaceAction::Toggle => {
+                    if !this.model.ephemeral && spawn_studio_process && this.model.niri.connected {
+                        match &studio_win {
+                            None => true,
+                            Some(w) if !w.is_focused => true,
+                            Some(_) => tab_opt.is_some(),
+                        }
+                    } else {
+                        !this.open_interactive.contains("selandia-studio")
+                    }
+                }
+            };
+            let sibling_unmaps = if opening_or_focusing {
+                let unmaps = this.close_sibling_overlays("selandia-studio");
+                this.flush_retired_overlays_for_external_focus();
+                unmaps
+            } else {
+                Vec::new()
+            };
+
             let target_open =
                 if !this.model.ephemeral && spawn_studio_process && this.model.niri.connected {
-                    let studio_win = this
-                        .model
-                        .niri
-                        .windows
-                        .values()
-                        .find(|w| w.app_id.as_deref() == Some(STUDIO_APP_ID))
-                        .cloned();
-
                     match action {
                         SurfaceAction::Close => {
                             if let Some(ref w) = studio_win {
@@ -646,6 +713,10 @@ impl ShellCoordinator {
                 surface: "selandia-studio".to_string(),
                 visible: target_open,
             });
+            drop(this);
+            for (key, seq, win) in sibling_unmaps {
+                Self::schedule_deferred_unmap(rc_self, key, seq, win);
+            }
             return target_open;
         }
 

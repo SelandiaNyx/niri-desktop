@@ -189,6 +189,7 @@ pub(super) fn build_center_zone(
 
     let mpris_btn = gtk4::Button::from_icon_name("media-playback-start-symbolic");
     mpris_btn.add_css_class("nyx-icon-btn");
+    mpris_btn.set_cursor_from_name(Some("pointer"));
     mpris_btn.set_visible(false);
     {
         let tx = ui_tx.clone();
@@ -360,11 +361,9 @@ pub(super) fn build_controls_and_actions(
         let right = gtk4::GestureClick::new();
         right.set_button(3);
         right.connect_released(move |_, _, _, _| {
-            let _ = tx.send(UiEvent::Surface {
-                surface: ShellSurface::Studio(Some(
-                    selandia_ipc::StudioTab::PerformanceGaming,
-                )),
-                action: SurfaceAction::Open,
+            let _ = tx.send(UiEvent::OpenStudioCard {
+                tab: selandia_ipc::StudioTab::PerformanceGaming,
+                card_id: "perf-wireless-battery".to_string(),
             });
         });
         wireless_batt_btn.add_controller(right);
@@ -534,6 +533,11 @@ impl CenterZoneSection {
             .mpris
             .as_ref()
             .is_some_and(|t| t.status == MprisPlaybackStatus::Playing);
+        self.mpris_btn.set_icon_name(if mpris_playing {
+            "media-playback-pause-symbolic"
+        } else {
+            "media-playback-start-symbolic"
+        });
         self.mpris_btn.set_visible(mpris_playing);
         let mpris_tip = if let Some(ref track) = model.mpris {
             match loc {

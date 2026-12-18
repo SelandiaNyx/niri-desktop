@@ -280,13 +280,32 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             if !selandia_ipc::is_valid_studio_card_id(&card_id) {
                 return;
             }
-            if rc_coord.borrow().is_omniray_open() {
-                let _ = ShellCoordinator::set_surface_visibility(
-                    rc_coord,
-                    &ShellSurface::Launcher,
-                    SurfaceAction::Close,
-                    false,
-                );
+            // Retire any still-open interactive overlays smoothly (preserving frame-clock-safe
+            // close animations & deferred unmap) before focusing Studio.
+            let open_overlays = [
+                (rc_coord.borrow().is_omniray_open(), ShellSurface::Launcher),
+                (
+                    rc_coord.borrow().is_quick_deck_open(),
+                    ShellSurface::QuickDeck,
+                ),
+                (
+                    rc_coord.borrow().is_notif_drawer_open(),
+                    ShellSurface::Notifications,
+                ),
+                (
+                    rc_coord.borrow().is_ai_drawer_open(),
+                    ShellSurface::AiDrawer,
+                ),
+            ];
+            for (is_open, surf) in open_overlays {
+                if is_open {
+                    let _ = ShellCoordinator::set_surface_visibility(
+                        rc_coord,
+                        &surf,
+                        SurfaceAction::Close,
+                        false,
+                    );
+                }
             }
             let _ = ShellCoordinator::open_studio_card(rc_coord, tab, card_id, true);
         }

@@ -1064,9 +1064,17 @@ pub(super) fn build_flatpak_sandbox_card(
                 guide.append(&txt_col);
 
                 let jump_btn = make_pill_button(tr(loc, "前往搜索安装", "Open Repo Search"), false);
+                jump_btn.set_tooltip_text(Some(tr(
+                    loc,
+                    "跳转到软件仓库搜索安装 flatpak 软件包",
+                    "Switch to Repo Search to install flatpak package",
+                )));
                 let coord_j = coord_c.clone();
                 jump_btn.connect_clicked(move |_| {
-                    coord_j.scroll_and_flash_card("pkg-repo-search");
+                    coord_j.navigate_to(
+                        selandia_ipc::StudioTab::PackagesSecurity,
+                        "pkg-repo-search",
+                    );
                 });
                 guide.append(&jump_btn);
                 host.append(&guide);

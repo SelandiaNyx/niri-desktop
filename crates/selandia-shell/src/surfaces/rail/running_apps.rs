@@ -284,6 +284,7 @@ fn show_app_dock_context_popover(
                 .unwrap_or(tr(locale, "窗口", "Window"));
             let wbtn = gtk4::Button::new();
             wbtn.add_css_class("nyx-menu-row");
+            wbtn.set_cursor_from_name(Some("pointer"));
             let row_lbl = gtk4::Label::new(Some(&format!(
                 "{}{}",
                 if w.is_focused { "● " } else { "○ " },
@@ -308,6 +309,12 @@ fn show_app_dock_context_popover(
 
     let focus_btn = gtk4::Button::with_label(tr(locale, "聚焦窗口", "Focus Window"));
     focus_btn.add_css_class("nyx-menu-row");
+    focus_btn.set_cursor_from_name(Some("pointer"));
+    focus_btn.set_tooltip_text(Some(tr(
+        locale,
+        "切换工作区并聚焦此窗口",
+        "Switch workspace and focus this window",
+    )));
     {
         let pop_c = popover.clone();
         let tx_c = tx.clone();
@@ -321,6 +328,12 @@ fn show_app_dock_context_popover(
     let close_btn = gtk4::Button::with_label(tr(locale, "关闭窗口", "Close Window"));
     close_btn.add_css_class("nyx-menu-row");
     close_btn.add_css_class("destructive");
+    close_btn.set_cursor_from_name(Some("pointer"));
+    close_btn.set_tooltip_text(Some(tr(
+        locale,
+        "优雅关闭此窗口",
+        "Gracefully close this window",
+    )));
     {
         let pop_c = popover.clone();
         let tx_c = tx.clone();

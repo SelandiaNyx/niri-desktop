@@ -581,6 +581,12 @@ fn rebuild_bt_devices(
                 "请先开启蓝牙适配器电源",
                 "Power on Bluetooth adapter first",
             )));
+        } else {
+            conn_btn.set_tooltip_text(Some(if dev.connected {
+                tr(locale, "断开此蓝牙设备连接", "Disconnect this Bluetooth device")
+            } else {
+                tr(locale, "连接到此蓝牙设备", "Connect to this Bluetooth device")
+            }));
         }
         set_pointer(&conn_btn);
 
@@ -662,6 +668,12 @@ fn rebuild_bt_devices(
                     "请先开启蓝牙适配器电源",
                     "Power on Bluetooth adapter first",
                 )));
+            } else {
+                pair_btn.set_tooltip_text(Some(tr(
+                    locale,
+                    "发起蓝牙配对并自动设为受信任设备",
+                    "Pair and trust this Bluetooth device",
+                )));
             }
             set_pointer(&pair_btn);
 
@@ -726,6 +738,12 @@ fn rebuild_bt_devices(
             forget_btn.set_sensitive(!rt.read_only_mode);
             if rt.read_only_mode {
                 forget_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
+            } else {
+                forget_btn.set_tooltip_text(Some(tr(
+                    locale,
+                    "移除已配对设备并清除配对密钥",
+                    "Unpair and remove saved pairing keys",
+                )));
             }
             set_pointer(&forget_btn);
 

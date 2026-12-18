@@ -16,7 +16,7 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use selandia_design::tr;
-use selandia_ipc::{DockEdge, ShellSurface, StudioTab, SurfaceAction, UiLocale};
+use selandia_ipc::{DockEdge, StudioTab, UiLocale};
 use selandia_sys::SystemTelemetrySnapshot;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -40,10 +40,10 @@ impl MonitorKind {
         }
     }
 
-    fn studio_tab(self) -> StudioTab {
+    fn studio_target(self) -> (StudioTab, &'static str) {
         match self {
-            Self::Cpu | Self::Gpu | Self::Mem => StudioTab::PerformanceGaming,
-            Self::Net => StudioTab::NetworkRemote,
+            Self::Cpu | Self::Gpu | Self::Mem => (StudioTab::PerformanceGaming, "perf-cockpit"),
+            Self::Net => (StudioTab::NetworkRemote, "net-wifi"),
         }
     }
 }
@@ -192,16 +192,16 @@ fn build_monitor_cell(
         });
     }
 
-    // Right-click: jump straight into Studio (Performance & Hardware / Network).
+    // Right-click: deep-jump straight into Studio's Telemetry Cockpit or Wi-Fi/NIC card.
     {
         let tx = ui_tx.clone();
-        let target_tab = kind.studio_tab();
+        let (target_tab, target_card) = kind.studio_target();
         let right = gtk4::GestureClick::new();
         right.set_button(3);
         right.connect_released(move |_, _, _, _| {
-            let _ = tx.send(UiEvent::Surface {
-                surface: ShellSurface::Studio(Some(target_tab)),
-                action: SurfaceAction::Open,
+            let _ = tx.send(UiEvent::OpenStudioCard {
+                tab: target_tab,
+                card_id: target_card.to_string(),
             });
         });
         btn.add_controller(right);

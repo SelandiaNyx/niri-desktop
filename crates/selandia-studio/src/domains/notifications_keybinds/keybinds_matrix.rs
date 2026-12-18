@@ -952,7 +952,10 @@ pub(super) fn build_keybinds_matrix_card(
                 set_pill_active(b, opt_k.is_none());
             }
             search_hook_entry.set_text(chord);
-            coord_c.scroll_and_flash_card("keybinds-table");
+            coord_c.navigate_to(
+                selandia_ipc::StudioTab::NotificationsKeybinds,
+                "keybinds-table",
+            );
         }));
     }
 

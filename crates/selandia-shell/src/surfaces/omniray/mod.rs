@@ -13,7 +13,7 @@ mod query_engine;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
@@ -128,6 +128,17 @@ impl OmniRaySurface {
             btn.add_css_class("nyx-chip");
             btn.set_focus_on_click(false);
             btn.set_cursor_from_name(Some("pointer"));
+            let mode_tip = match (m, loc) {
+                (OmniMode::Apps, UiLocale::ZhCn) => "切换到应用与快捷搜索模式 (Ctrl+1)",
+                (OmniMode::Clipboard, UiLocale::ZhCn) => "切换到剪贴板历史模式 (Ctrl+2)",
+                (OmniMode::Windows, UiLocale::ZhCn) => "切换到已打开窗口跳转模式 (Ctrl+3)",
+                (OmniMode::Calc, UiLocale::ZhCn) => "切换到计算器与色彩转换模式 (Ctrl+4)",
+                (OmniMode::Apps, UiLocale::EnUs) => "Switch to Apps & Search mode (Ctrl+1)",
+                (OmniMode::Clipboard, UiLocale::EnUs) => "Switch to Clipboard History mode (Ctrl+2)",
+                (OmniMode::Windows, UiLocale::EnUs) => "Switch to Open Windows mode (Ctrl+3)",
+                (OmniMode::Calc, UiLocale::EnUs) => "Switch to Calculator & Color mode (Ctrl+4)",
+            };
+            btn.set_tooltip_text(Some(mode_tip));
             top_bar.append(&btn);
             btn
         });
@@ -319,7 +330,9 @@ impl OmniRaySurface {
             });
         }
 
-        // Wire row selection -> 40ms debounced Live Rich Preview Pane (smooth key-repeat over images!)
+        // Wire row selection -> immediate Live Preview for lightweight items (`>`, Studio settings,
+        // apps, windows, calc) so clicking a preview footer button never lags behind selection, and
+        // 40ms debounce only for clipboard history payloads/textures.
         {
             let listbox_c = listbox.clone();
             let items_ref = Rc::clone(&items);
@@ -331,9 +344,35 @@ impl OmniRaySurface {
             let icon_cache_ref = Rc::clone(&app_icon_cache);
             let timer_slot = Rc::clone(&preview_debounce_timer);
             let tx = ui_tx.clone();
-            listbox.connect_row_selected(move |_, _| {
+            listbox.connect_row_selected(move |_, row| {
                 if let Some(prev_src) = timer_slot.borrow_mut().take() {
                     prev_src.remove();
+                }
+                let idx = row.and_then(|r| usize::try_from(r.index()).ok());
+                let debounce = {
+                    let borrowed = items_ref.borrow();
+                    let selected = idx.and_then(|i| borrowed.get(i));
+                    should_debounce_preview(selected)
+                };
+                if !debounce {
+                    let borrowed = items_ref.borrow();
+                    let selected = idx.and_then(|i| borrowed.get(i));
+                    let raw_q = entry_ref.text();
+                    let trimmed_q = raw_q.trim();
+                    let eff_mode = effective_omni_mode(mode_ref.get(), trimmed_q);
+                    render_preview_pane(
+                        &prev_ref,
+                        selected,
+                        None,
+                        None,
+                        eff_mode,
+                        trimmed_q.is_empty(),
+                        loc_ref.get(),
+                        &cache_ref,
+                        &icon_cache_ref.borrow(),
+                        &tx,
+                    );
+                    return;
                 }
                 let lb = listbox_c.clone();
                 let items_c = Rc::clone(&items_ref);
@@ -388,15 +427,54 @@ impl OmniRaySurface {
             });
         }
 
-        // Double-click row activates primary action
+        // Single-click activates `>` OS commands and Studio settings immediately (matching Enter
+        // with zero keyboard-only trap), while deduplicating immediate double-clicks.
+        let recent_single_click: Rc<Cell<Option<(usize, Instant)>>> = Rc::new(Cell::new(None));
+        {
+            let lb_click = listbox.clone();
+            let items_click = Rc::clone(&items);
+            let loc_click = Rc::clone(&locale);
+            let tx_click = ui_tx.clone();
+            let recent_c = Rc::clone(&recent_single_click);
+            let click = gtk4::GestureClick::new();
+            click.set_button(1);
+            click.set_propagation_phase(gtk4::PropagationPhase::Bubble);
+            click.connect_released(move |_, n_press, _, y| {
+                if n_press != 1 {
+                    return;
+                }
+                let Some(row) = lb_click.row_at_y(y.round() as i32) else {
+                    return;
+                };
+                if let Ok(idx) = usize::try_from(row.index())
+                    && let Some(item) = items_click.borrow().get(idx).cloned()
+                    && should_activate_row_on_single_click(&item)
+                {
+                    lb_click.select_row(Some(&row));
+                    recent_c.set(Some((idx, Instant::now())));
+                    activate_omni_item(&item, false, loc_click.get(), &tx_click);
+                }
+            });
+            listbox.add_controller(click);
+        }
+
+        // Double-click (or `row.activate()`) triggers primary action on any row
         {
             let items_ref = Rc::clone(&items);
             let loc_ref = Rc::clone(&locale);
             let tx = ui_tx.clone();
+            let recent_act = Rc::clone(&recent_single_click);
             listbox.connect_row_activated(move |_, row| {
                 if let Ok(idx) = usize::try_from(row.index())
                     && let Some(item) = items_ref.borrow().get(idx)
                 {
+                    if let Some((prev_idx, ts)) = recent_act.get()
+                        && prev_idx == idx
+                        && ts.elapsed() < Duration::from_millis(350)
+                    {
+                        recent_act.set(None);
+                        return;
+                    }
                     activate_omni_item(item, false, loc_ref.get(), &tx);
                 }
             });
@@ -1139,6 +1217,14 @@ fn step_listbox_selection(
     select_listbox_index(listbox, scroller, total, next);
 }
 
+fn should_activate_row_on_single_click(item: &OmniItem) -> bool {
+    matches!(item, OmniItem::OsAction(_) | OmniItem::StudioSetting(_))
+}
+
+fn should_debounce_preview(item: Option<&OmniItem>) -> bool {
+    matches!(item, Some(OmniItem::Clipboard(_)))
+}
+
 fn activate_omni_item(
     item: &OmniItem,
     secondary_modifier: bool,
@@ -1293,6 +1379,49 @@ mod tests {
             omni.set_query(">lock", &model);
             let act_item = omni.items.borrow()[0].clone();
             activate_omni_item(&act_item, false, UiLocale::EnUs, &omni.ui_tx);
+            assert!(matches!(
+                ui_rx.try_recv(),
+                Ok(UiEvent::Surface {
+                    surface: ShellSurface::Launcher,
+                    action: SurfaceAction::Close
+                })
+            ));
+            assert!(matches!(
+                ui_rx.try_recv(),
+                Ok(UiEvent::ExecutePowerAction(PowerActionKind::Lock))
+            ));
+
+            // 3b. Verify mouse-click parity (`row.activate()` & preview footer button click &
+            // single-click activation predicates + pointer cursors) matches Enter identically!
+            omni.set_query(">net-vpn", &model);
+            let setting_item = omni.items.borrow()[0].clone();
+            assert!(should_activate_row_on_single_click(&setting_item));
+            assert!(!should_debounce_preview(Some(&setting_item)));
+            let row0 = omni.listbox.row_at_index(0).expect("row 0 exists");
+            assert_eq!(
+                row0.cursor().and_then(|c| c.name()).as_deref(),
+                Some("pointer")
+            );
+            row0.emit_activate();
+            assert!(matches!(
+                ui_rx.try_recv(),
+                Ok(UiEvent::Surface {
+                    surface: ShellSurface::Launcher,
+                    action: SurfaceAction::Close
+                })
+            ));
+            assert!(matches!(
+                ui_rx.try_recv(),
+                Ok(UiEvent::OpenStudioCard {
+                    tab: StudioTab::NetworkRemote,
+                    ref card_id
+                }) if card_id == "net-vpn"
+            ));
+            omni.set_query(">lock", &model);
+            let os_item = omni.items.borrow()[0].clone();
+            assert!(should_activate_row_on_single_click(&os_item));
+            assert!(!should_debounce_preview(Some(&os_item)));
+            omni.listbox.row_at_index(0).unwrap().emit_activate();
             assert!(matches!(
                 ui_rx.try_recv(),
                 Ok(UiEvent::Surface {

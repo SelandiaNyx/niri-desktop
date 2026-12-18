@@ -187,15 +187,15 @@ pub(super) fn build_capture_record_card(
     set_pointer(&rec_toggle_btn);
     rec_top.append(&rec_title);
     if !rec_installed {
-        let rec_install_btn = make_pill_button(tr(loc, "前往安装", "Install Tool"), false);
+        let rec_install_btn = make_pill_button(tr(loc, "前往商店安装", "Install in Store"), false);
         rec_install_btn.set_tooltip_text(Some(tr(
             loc,
-            "跳转到软件与安全页安装录屏组件",
-            "Open Packages & Security to install recorder",
+            "跳转到软件精选商店一键安装 gpu-screen-recorder 录屏组件",
+            "Open App Store to install gpu-screen-recorder with 1 click",
         )));
         let coord_jump = coord.clone();
         rec_install_btn.connect_clicked(move |_| {
-            coord_jump.navigate_to(selandia_ipc::StudioTab::PackagesSecurity, "pkg-inventory");
+            coord_jump.navigate_to(selandia_ipc::StudioTab::PackagesSecurity, "pkg-app-store");
         });
         rec_top.append(&rec_install_btn);
     }

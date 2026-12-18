@@ -780,6 +780,16 @@ impl NotificationDrawerSurface {
                 matched,
                 all.len(),
             ));
+            let empty_read_tip = tr(loc, "当前没有未读通知", "No unread notifications");
+            let active_read_tip = tr(loc, "将所有通知标记为已读", "Mark all notifications as read");
+            let read_tip = if unread > 0 {
+                active_read_tip
+            } else {
+                empty_read_tip
+            };
+            self.read_btn.set_tooltip_text(Some(read_tip));
+            self.read_btn
+                .update_property(&[gtk4::accessible::Property::Label(read_tip)]);
             self.read_btn.set_sensitive(unread > 0);
         }
 
@@ -821,6 +831,15 @@ impl NotificationDrawerSurface {
         self.clear_btn.set_sensitive(!rows.is_empty());
         if rows.is_empty() {
             self.disarm_clear_confirm(loc);
+            let empty_clear_tip = tr(loc, "通知列表已清空", "No notifications to clear");
+            self.clear_btn.set_tooltip_text(Some(empty_clear_tip));
+            self.clear_btn
+                .update_property(&[gtk4::accessible::Property::Label(empty_clear_tip)]);
+        } else if !self.clear_armed.get() {
+            let clear_tip = tr(loc, "清空所有历史通知", "Clear all notification history");
+            self.clear_btn.set_tooltip_text(Some(clear_tip));
+            self.clear_btn
+                .update_property(&[gtk4::accessible::Property::Label(clear_tip)]);
         }
 
         let total_len = rows.len();
@@ -1005,9 +1024,11 @@ fn dispatch_notification_key(
         return true;
     }
 
-    // `c`/`C`: clear all notifications
+    // `c`/`C`: clear all notifications (ignored cleanly when list is already empty)
     if keyval == gdk4::Key::c || keyval == gdk4::Key::C {
-        let _ = tx.send(UiEvent::ClearAllNotifications);
+        if !rows_ref.borrow().is_empty() {
+            let _ = tx.send(UiEvent::ClearAllNotifications);
+        }
         return true;
     }
 
@@ -1169,7 +1190,11 @@ fn populate_calendar_grid(
         if !cell.in_current_month {
             btn.add_css_class("muted");
             btn.set_focusable(false);
+            btn.set_can_target(false);
         } else {
+            btn.set_cursor_from_name(Some("pointer"));
+            let date_tip = format!("{:04}-{:02}-{:02}", cell.year, cell.month, cell.day);
+            btn.set_tooltip_text(Some(&date_tip));
             if cell.year == today_y && cell.month == today_m && i32::from(cell.day) == today_d {
                 btn.add_css_class("today");
             }

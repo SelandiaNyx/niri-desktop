@@ -6,7 +6,7 @@
 //!      unit filter entry, syslog severity dropdown (`Info`, `Warn`, `Err`, `Debug`), keyword search,
 //!      and monospace formatted log viewport.
 //!   2. Cross-card `LogJumpFn` closure allowing `systemd_units.rs` and `timers_panel.rs` to jump
-//!      straight to a specific unit's session or system logs via `coord.scroll_and_flash_card("services-journal")`.
+//!      straight to a specific unit's session or system logs via `coord.navigate_to(..., "services-journal")`.
 //! - **Does NOT own**: systemd unit/timer lifecycle (`systemd_units.rs`, `timers_panel.rs`) or
 //!   `journalctl` subprocess execution (`selandia_sys::query_journalctl_logs`).
 //! - **Fault-isolation & safety boundaries**: Unit/scope filters execute bounded read-only queries
@@ -226,7 +226,7 @@ pub(super) fn build_journal_logs_card(
             });
             unit_w.set_text(unit);
             rq();
-            coord_c.scroll_and_flash_card("services-journal");
+            coord_c.navigate_to(selandia_ipc::StudioTab::StorageServices, "services-journal");
         })
     };
 

@@ -270,6 +270,9 @@ async fn run_backend_worker(
                         telemetry.step_workspace(dir).await;
                     }
                     BackendCommand::FocusWindow(win_id) => {
+                        if telemetry.is_studio_window(win_id) {
+                            studio.wait_pending_forward(Duration::from_millis(600)).await;
+                        }
                         telemetry.focus_window(win_id).await;
                     }
                     BackendCommand::CloseWindow(win_id) => {
@@ -368,11 +371,11 @@ async fn run_backend_worker(
                         }
                     }
                     BackendCommand::OpenStudio(tab_opt) => {
-                        studio.open(tab_opt, None);
+                        studio.open(tab_opt, None, telemetry.has_studio_window());
                     }
                     BackendCommand::OpenStudioCard { tab, card_id } => {
                         if is_valid_studio_card_id(&card_id) {
-                            studio.open(Some(tab), Some(&card_id));
+                            studio.open(Some(tab), Some(&card_id), telemetry.has_studio_window());
                         }
                     }
                     BackendCommand::CloseStudio => {
