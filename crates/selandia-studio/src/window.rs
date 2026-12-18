@@ -53,6 +53,8 @@ pub const LEFT_RAIL_WIDTH: i32 = 240;
 pub type ToggleJumpFn = Rc<dyn Fn(Option<&str>)>;
 type RefreshJumpLocaleFn = Rc<dyn Fn(UiLocale)>;
 type CloseJumpFn = Rc<dyn Fn()>;
+type NavigateCardFn = Rc<dyn Fn(StudioTab, &str, bool)>;
+type RecordHistoryFn = Rc<dyn Fn(StudioTab, Option<&str>)>;
 type ScreenshotStep = (&'static str, Box<dyn Fn(&StudioShell, &StudioRuntime)>);
 
 /// Human section groups of the navigation rail.
@@ -134,6 +136,112 @@ pub const fn tab_shortcut_label(tab: StudioTab) -> &'static str {
 type RowTabMap = Rc<RefCell<HashMap<i32, StudioTab>>>;
 type TabRowMap = Rc<RefCell<HashMap<StudioTab, gtk4::ListBoxRow>>>;
 
+const MAX_NAV_HISTORY: usize = 32;
+
+/// One visited Studio navigation destination (`(StudioTab, optional card anchor)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NavLocation {
+    pub tab: StudioTab,
+    pub card_id: Option<String>,
+}
+
+/// Bounded browser-style Back/Forward navigation history (`Alt+Left` / `Alt+Right` / Mouse 8 & 9).
+#[derive(Debug, Clone)]
+pub(crate) struct NavHistory {
+    entries: Vec<NavLocation>,
+    cursor: usize,
+    replaying: bool,
+}
+
+impl NavHistory {
+    pub(crate) fn new(initial_tab: StudioTab) -> Self {
+        Self {
+            entries: vec![NavLocation {
+                tab: initial_tab,
+                card_id: None,
+            }],
+            cursor: 0,
+            replaying: false,
+        }
+    }
+
+    pub(crate) fn replace_current(&mut self, tab: StudioTab, card_id: Option<String>) {
+        if let Some(slot) = self.entries.get_mut(self.cursor) {
+            *slot = NavLocation { tab, card_id };
+        } else {
+            self.entries.push(NavLocation { tab, card_id });
+            self.cursor = self.entries.len().saturating_sub(1);
+        }
+    }
+
+    pub(crate) fn push(&mut self, tab: StudioTab, card_id: Option<String>) {
+        if self.replaying {
+            return;
+        }
+        let next = NavLocation { tab, card_id };
+        if self.entries.get(self.cursor) == Some(&next) {
+            return;
+        }
+        self.entries.truncate(self.cursor + 1);
+        self.entries.push(next);
+        if self.entries.len() > MAX_NAV_HISTORY {
+            let excess = self.entries.len() - MAX_NAV_HISTORY;
+            self.entries.drain(0..excess);
+        }
+        self.cursor = self.entries.len().saturating_sub(1);
+    }
+
+    pub(crate) fn can_go_back(&self) -> bool {
+        self.cursor > 0
+    }
+
+    pub(crate) fn can_go_forward(&self) -> bool {
+        self.cursor + 1 < self.entries.len()
+    }
+
+    pub(crate) fn back_target(&self) -> Option<&NavLocation> {
+        self.cursor.checked_sub(1).and_then(|i| self.entries.get(i))
+    }
+
+    pub(crate) fn go_back(&mut self) -> Option<NavLocation> {
+        if self.cursor == 0 {
+            return None;
+        }
+        self.cursor -= 1;
+        self.entries.get(self.cursor).cloned()
+    }
+
+    pub(crate) fn go_forward(&mut self) -> Option<NavLocation> {
+        if self.cursor + 1 >= self.entries.len() {
+            return None;
+        }
+        self.cursor += 1;
+        self.entries.get(self.cursor).cloned()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn format_back_button_tooltip(prev_tab: Option<StudioTab>, loc: UiLocale) -> String {
+    match prev_tab {
+        Some(tab) => {
+            let target_title = domain_descriptor(tab).title(loc);
+            match loc {
+                UiLocale::ZhCn => format!("返回 {target_title}（快捷键 Alt + ←）"),
+                UiLocale::EnUs => format!("Back to {target_title} (Alt+Left)"),
+            }
+        }
+        None => tr(
+            loc,
+            "暂无上一页历史（快捷键 Alt + ←）",
+            "No previous page (Alt+Left)",
+        )
+        .to_string(),
+    }
+}
+
 /// Live handle to the constructed Studio window, 11-page switcher, locale switcher,
 /// async hydration applier, and `Ctrl+K` Jump Bar.
 #[derive(Clone)]
@@ -144,12 +252,15 @@ pub struct StudioShell {
     pub coord: DomainCoordinator,
     pub css_provider: gtk4::CssProvider,
     switch_tab_fn: Rc<dyn Fn(StudioTab)>,
+    navigate_card_fn: NavigateCardFn,
+    go_back_fn: Rc<dyn Fn() -> bool>,
+    go_forward_fn: Rc<dyn Fn() -> bool>,
+    can_go_back_fn: Rc<dyn Fn() -> bool>,
+    can_go_forward_fn: Rc<dyn Fn() -> bool>,
+    history_len_fn: Rc<dyn Fn() -> usize>,
     toggle_jump_fn: ToggleJumpFn,
-    close_jump_fn: CloseJumpFn,
     set_locale_fn: Rc<dyn Fn(UiLocale)>,
     apply_hydrated_fn: Rc<dyn Fn(StudioInitialData)>,
-    hydrated_once: Rc<Cell<bool>>,
-    pending_post_hydrate_card: Rc<RefCell<Option<(StudioTab, String)>>>,
 }
 
 impl StudioShell {
@@ -157,20 +268,42 @@ impl StudioShell {
         (self.switch_tab_fn)(tab);
     }
 
-    /// Switch to `tab`, auto-reveal any owning in-page sub-tab, scroll to `card_id`, and flash
-    /// its highlight (preserving the jump across fast-init -> async hydration rebuilds).
+    /// Switch to `tab`, record navigation history, auto-reveal any owning in-page sub-tab,
+    /// scroll to `card_id`, and flash its highlight (preserving the jump across fast-init ->
+    /// async hydration rebuilds).
     pub fn navigate_to_card(&self, tab: StudioTab, card_id: &str) {
-        (self.close_jump_fn)();
-        (self.switch_tab_fn)(tab);
-        if !self.hydrated_once.get() {
-            *self.pending_post_hydrate_card.borrow_mut() = Some((tab, card_id.to_string()));
-        }
-        self.coord.scroll_and_flash_card(card_id);
+        (self.navigate_card_fn)(tab, card_id, false);
+    }
+
+    /// Cold-start variant of [`Self::navigate_to_card`] that seeds the initial history entry
+    /// with `(tab, Some(card_id))` instead of leaving an extra `(tab, None)` entry behind it.
+    pub(crate) fn navigate_to_initial_card(&self, tab: StudioTab, card_id: &str) {
+        (self.navigate_card_fn)(tab, card_id, true);
     }
 
     /// Alias for [`Self::navigate_to_card`] supporting external deep-jump command buses.
     pub fn jump_to_card(&self, tab: StudioTab, card_id: &str) {
         self.navigate_to_card(tab, card_id);
+    }
+
+    pub fn go_back(&self) -> bool {
+        (self.go_back_fn)()
+    }
+
+    pub fn go_forward(&self) -> bool {
+        (self.go_forward_fn)()
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        (self.can_go_back_fn)()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        (self.can_go_forward_fn)()
+    }
+
+    pub fn history_len(&self) -> usize {
+        (self.history_len_fn)()
     }
 
     pub fn open_jump_bar(&self, query: Option<&str>) {
@@ -293,6 +426,7 @@ pub fn build_studio_window(
     toast_overlay.set_child(Some(&overlay_host));
 
     let coord = DomainCoordinator::new(toast_overlay.clone(), overlay_host.clone(), initial_tab);
+    coord.set_locale(init_loc);
     let data_state: Rc<RefCell<StudioInitialData>> = Rc::new(RefCell::new(initial.clone()));
 
     // Top HeaderBar inside AdwToolbarView
@@ -311,6 +445,16 @@ pub fn build_studio_window(
     header_title_box.append(&hdr_sep);
     header_title_box.append(&hdr_active_domain);
     header_bar.set_title_widget(Some(&header_title_box));
+
+    let hdr_back_icon = safe_icon(Some("go-previous-symbolic"), "pan-start-symbolic");
+    hdr_back_icon.set_pixel_size(16);
+    let hdr_back_btn = gtk4::Button::builder().child(&hdr_back_icon).build();
+    hdr_back_btn.add_css_class("nyx-nav-back-btn");
+    hdr_back_btn.set_sensitive(false);
+    let init_back_tip = format_back_button_tooltip(None, init_loc);
+    hdr_back_btn.set_tooltip_text(Some(&init_back_tip));
+    hdr_back_btn.update_property(&[gtk4::accessible::Property::Label(&init_back_tip)]);
+    header_bar.pack_start(&hdr_back_btn);
 
     let niri_badge = gtk4::Label::new(Some(&format_niri_version_badge(
         initial.niri_version.as_deref(),
@@ -503,7 +647,15 @@ pub fn build_studio_window(
     let suppress_nav_signal = Rc::new(Cell::new(false));
     let row_tab_map: RowTabMap = Rc::new(RefCell::new(HashMap::new()));
     let tab_row_map: TabRowMap = Rc::new(RefCell::new(HashMap::new()));
-    let switch_tab_fn: Rc<dyn Fn(StudioTab)> = {
+    let hydrated_once = Rc::new(Cell::new(false));
+    let pending_post_hydrate_card: Rc<RefCell<Option<(StudioTab, String)>>> =
+        Rc::new(RefCell::new(None));
+    let nav_history = Rc::new(RefCell::new(NavHistory::new(initial_tab)));
+    let close_jump_slot: Rc<RefCell<Option<CloseJumpFn>>> = Rc::new(RefCell::new(None));
+
+    // Low-level tab switcher that updates visible stack page + rail selection WITHOUT pushing history
+    // (used by internal locale/hydration rebuilds and Back/Forward history replay).
+    let activate_tab_only_fn: Rc<dyn Fn(StudioTab)> = {
         let st = stack.clone();
         let nl = nav_list.clone();
         let active_ref = Rc::clone(&coord.active_tab);
@@ -530,12 +682,177 @@ pub fn build_studio_window(
         })
     };
 
-    {
-        let sw_nav = Rc::clone(&switch_tab_fn);
+    let sync_back_btn_fn: Rc<dyn Fn()> = {
+        let btn = hdr_back_btn.clone();
+        let hist_ref = Rc::clone(&nav_history);
+        let theme_ref = Rc::clone(&runtime.theme_state);
+        Rc::new(move || {
+            let loc = theme_ref.borrow().locale;
+            let (can_back, prev_tab) = {
+                let h = hist_ref.borrow();
+                (h.can_go_back(), h.back_target().map(|loc_item| loc_item.tab))
+            };
+            btn.set_sensitive(can_back);
+            if can_back {
+                set_pointer(&btn);
+            } else {
+                btn.set_cursor_from_name(None);
+            }
+            let tip = format_back_button_tooltip(prev_tab, loc);
+            btn.set_tooltip_text(Some(&tip));
+            btn.update_property(&[gtk4::accessible::Property::Label(&tip)]);
+        })
+    };
+    sync_back_btn_fn();
+
+    let record_history_fn: RecordHistoryFn = {
+        let hist_ref = Rc::clone(&nav_history);
+        let sync_btn = Rc::clone(&sync_back_btn_fn);
+        Rc::new(move |tab: StudioTab, card_id: Option<&str>| {
+            hist_ref
+                .borrow_mut()
+                .push(tab, card_id.map(ToOwned::to_owned));
+            sync_btn();
+        })
+    };
+
+    let switch_tab_fn: Rc<dyn Fn(StudioTab)> = {
+        let act = Rc::clone(&activate_tab_only_fn);
+        let rec = Rc::clone(&record_history_fn);
+        let pending_ref = Rc::clone(&pending_post_hydrate_card);
+        Rc::new(move |tab: StudioTab| {
+            *pending_ref.borrow_mut() = None;
+            rec(tab, None);
+            act(tab);
+        })
+    };
+
+    let navigate_card_fn: NavigateCardFn = {
+        let act = Rc::clone(&activate_tab_only_fn);
+        let hist_ref = Rc::clone(&nav_history);
+        let sync_btn = Rc::clone(&sync_back_btn_fn);
         let coord_nav = coord.clone();
-        *coord.navigate_card_hook.borrow_mut() = Some(Box::new(move |tab, card_id| {
-            sw_nav(tab);
+        let hydrated_ref = Rc::clone(&hydrated_once);
+        let pending_ref = Rc::clone(&pending_post_hydrate_card);
+        let close_slot = Rc::clone(&close_jump_slot);
+        Rc::new(move |tab: StudioTab, card_id: &str, replace_initial: bool| {
+            if let Some(ref close_fn) = *close_slot.borrow() {
+                close_fn();
+            }
+            {
+                let mut h = hist_ref.borrow_mut();
+                if replace_initial {
+                    h.replace_current(tab, Some(card_id.to_string()));
+                } else {
+                    h.push(tab, Some(card_id.to_string()));
+                }
+            }
+            act(tab);
+            if !hydrated_ref.get() {
+                *pending_ref.borrow_mut() = Some((tab, card_id.to_string()));
+            }
             coord_nav.scroll_and_flash_card(card_id);
+            sync_btn();
+        })
+    };
+
+    let replay_history_target = {
+        let act = Rc::clone(&activate_tab_only_fn);
+        let coord_rep = coord.clone();
+        let hydrated_ref = Rc::clone(&hydrated_once);
+        let pending_ref = Rc::clone(&pending_post_hydrate_card);
+        let close_slot = Rc::clone(&close_jump_slot);
+        Rc::new(move |target: NavLocation| {
+            if let Some(ref close_fn) = *close_slot.borrow() {
+                close_fn();
+            }
+            act(target.tab);
+            if !hydrated_ref.get() {
+                *pending_ref.borrow_mut() =
+                    target.card_id.as_ref().map(|c| (target.tab, c.clone()));
+            }
+            if let Some(ref cid) = target.card_id {
+                coord_rep.scroll_and_flash_card(cid);
+            }
+        })
+    };
+
+    let go_back_fn: Rc<dyn Fn() -> bool> = {
+        let hist_ref = Rc::clone(&nav_history);
+        let replay = Rc::clone(&replay_history_target);
+        let sync_btn = Rc::clone(&sync_back_btn_fn);
+        Rc::new(move || {
+            let target = {
+                let mut h = hist_ref.borrow_mut();
+                if h.replaying {
+                    None
+                } else if let Some(loc_entry) = h.go_back() {
+                    h.replaying = true;
+                    Some(loc_entry)
+                } else {
+                    None
+                }
+            };
+            let Some(loc_entry) = target else {
+                return false;
+            };
+            replay(loc_entry);
+            hist_ref.borrow_mut().replaying = false;
+            sync_btn();
+            true
+        })
+    };
+
+    let go_forward_fn: Rc<dyn Fn() -> bool> = {
+        let hist_ref = Rc::clone(&nav_history);
+        let replay = Rc::clone(&replay_history_target);
+        let sync_btn = Rc::clone(&sync_back_btn_fn);
+        Rc::new(move || {
+            let target = {
+                let mut h = hist_ref.borrow_mut();
+                if h.replaying {
+                    None
+                } else if let Some(loc_entry) = h.go_forward() {
+                    h.replaying = true;
+                    Some(loc_entry)
+                } else {
+                    None
+                }
+            };
+            let Some(loc_entry) = target else {
+                return false;
+            };
+            replay(loc_entry);
+            hist_ref.borrow_mut().replaying = false;
+            sync_btn();
+            true
+        })
+    };
+
+    let can_go_back_fn: Rc<dyn Fn() -> bool> = {
+        let hist_ref = Rc::clone(&nav_history);
+        Rc::new(move || hist_ref.borrow().can_go_back())
+    };
+    let can_go_forward_fn: Rc<dyn Fn() -> bool> = {
+        let hist_ref = Rc::clone(&nav_history);
+        Rc::new(move || hist_ref.borrow().can_go_forward())
+    };
+    let history_len_fn: Rc<dyn Fn() -> usize> = {
+        let hist_ref = Rc::clone(&nav_history);
+        Rc::new(move || hist_ref.borrow().len())
+    };
+
+    {
+        let gb = Rc::clone(&go_back_fn);
+        hdr_back_btn.connect_clicked(move |_| {
+            let _ = gb();
+        });
+    }
+
+    {
+        let nav_hook = Rc::clone(&navigate_card_fn);
+        *coord.navigate_card_hook.borrow_mut() = Some(Box::new(move |tab, card_id| {
+            nav_hook(tab, card_id, false);
         }));
     }
 
@@ -582,11 +899,40 @@ pub fn build_studio_window(
         &jump_catalog,
         &coord,
         &runtime.theme_state,
+        Rc::clone(&activate_tab_only_fn),
         Rc::clone(&switch_tab_fn),
+        Rc::clone(&navigate_card_fn),
+        Rc::clone(&record_history_fn),
+        Rc::clone(&go_back_fn),
+        Rc::clone(&go_forward_fn),
+        Rc::clone(&hydrated_once),
+        Rc::clone(&pending_post_hydrate_card),
     );
-    let hydrated_once = Rc::new(Cell::new(false));
-    let pending_post_hydrate_card: Rc<RefCell<Option<(StudioTab, String)>>> =
-        Rc::new(RefCell::new(None));
+    *close_jump_slot.borrow_mut() = Some(Rc::clone(&close_jump_fn));
+
+    // Mouse Back / Forward side buttons (button 8 & button 9) via Capture-phase GestureClick
+    {
+        let mouse_nav = gtk4::GestureClick::new();
+        mouse_nav.set_button(0);
+        mouse_nav.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let gb = Rc::clone(&go_back_fn);
+        let gf = Rc::clone(&go_forward_fn);
+        let close_j = Rc::clone(&close_jump_fn);
+        mouse_nav.connect_pressed(move |ctrl, _n_press, _x, _y| match ctrl.current_button() {
+            8 => {
+                ctrl.set_state(gtk4::EventSequenceState::Claimed);
+                close_j();
+                let _ = gb();
+            }
+            9 => {
+                ctrl.set_state(gtk4::EventSequenceState::Claimed);
+                close_j();
+                let _ = gf();
+            }
+            _ => {}
+        });
+        window.add_controller(mouse_nav);
+    }
 
     let niri_badge_h = niri_badge.clone();
     let footer_ipc_h = footer_ipc_val.clone();
@@ -611,7 +957,8 @@ pub fn build_studio_window(
         let rt_r = runtime.clone();
         let data_r = Rc::clone(&data_state);
         let prov = css_provider.clone();
-        let sw_fn = Rc::clone(&switch_tab_fn);
+        let sw_fn = Rc::clone(&activate_tab_only_fn);
+        let sync_back = Rc::clone(&sync_back_btn_fn);
         let jump_cat_r = Rc::clone(&jump_catalog);
         let refresh_jump_loc = Rc::clone(&refresh_jump_locale_fn);
 
@@ -633,6 +980,8 @@ pub fn build_studio_window(
         Rc::new(move || {
             let cfg = rt_r.theme_state.borrow().clone();
             let loc = cfg.locale;
+            coord_r.set_locale(loc);
+            coord_r.toast_overlay.dismiss_all();
             let data = data_r.borrow().clone();
             let preserved_tab = *coord_r.active_tab.borrow();
 
@@ -850,8 +1199,9 @@ pub fn build_studio_window(
             // 6. Synchronize GTK4 stock internal widget chrome (SearchEntry / DropDown tooltips & labels)
             localize_gtk_stock_chrome(win.upcast_ref::<gtk4::Widget>(), loc);
 
-            // 7. Restore active tab & transition setting
+            // 7. Restore active tab, Back button tooltip, and transition setting without pushing history
             sw_fn(preserved_tab);
+            sync_back();
             st.set_transition_type(if cfg.reduced_motion {
                 gtk4::StackTransitionType::None
             } else {
@@ -941,7 +1291,8 @@ pub fn build_studio_window(
         let win_h = window.clone();
         let stack_h = stack.clone();
         let jump_cat_h = Rc::clone(&jump_catalog);
-        let sw_h = Rc::clone(&switch_tab_fn);
+        let sw_h = Rc::clone(&activate_tab_only_fn);
+        let sync_back_h = Rc::clone(&sync_back_btn_fn);
         let hydrated_h = Rc::clone(&hydrated_once);
         let pending_card_h = Rc::clone(&pending_post_hydrate_card);
 
@@ -1043,7 +1394,13 @@ pub fn build_studio_window(
             }
             localize_gtk_stock_chrome(win_h.upcast_ref::<gtk4::Widget>(), loc);
             sw_h(active_tab);
+            sync_back_h();
             stack_h.set_transition_type(prev_transition);
+            if let Some((jtab, jcard)) = pending_jump
+                && *coord_h.active_tab.borrow() == jtab
+            {
+                coord_h.scroll_and_flash_card(&jcard);
+            }
         })
     };
 
@@ -1107,12 +1464,15 @@ pub fn build_studio_window(
         coord,
         css_provider,
         switch_tab_fn,
+        navigate_card_fn,
+        go_back_fn,
+        go_forward_fn,
+        can_go_back_fn,
+        can_go_forward_fn,
+        history_len_fn,
         toggle_jump_fn,
-        close_jump_fn,
         set_locale_fn,
         apply_hydrated_fn,
-        hydrated_once,
-        pending_post_hydrate_card,
     }
 }
 
@@ -1151,6 +1511,7 @@ fn find_visible_search_entry(root: &gtk4::Widget) -> Option<gtk4::SearchEntry> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_ctrl_k_jump_overlay(
     window: &libadwaita::ApplicationWindow,
     overlay_host: &gtk4::Overlay,
@@ -1158,7 +1519,14 @@ fn install_ctrl_k_jump_overlay(
     catalog: &Rc<RefCell<Vec<JumpItem>>>,
     coord: &DomainCoordinator,
     theme_state: &Rc<RefCell<crate::runtime::ActiveThemeConfig>>,
+    activate_tab_fn: Rc<dyn Fn(StudioTab)>,
     switch_tab_fn: Rc<dyn Fn(StudioTab)>,
+    navigate_card_fn: NavigateCardFn,
+    record_history_fn: RecordHistoryFn,
+    go_back_fn: Rc<dyn Fn() -> bool>,
+    go_forward_fn: Rc<dyn Fn() -> bool>,
+    hydrated_once: Rc<Cell<bool>>,
+    pending_post_hydrate_card: Rc<RefCell<Option<(StudioTab, String)>>>,
 ) -> (ToggleJumpFn, RefreshJumpLocaleFn, CloseJumpFn) {
     let init_loc = theme_state.borrow().locale;
 
@@ -1225,6 +1593,9 @@ fn install_ctrl_k_jump_overlay(
         let scrim_c = scrim.clone();
         let prev_c = Rc::clone(&prev_focus);
         Rc::new(move || {
+            if !scrim_c.is_visible() {
+                return;
+            }
             scrim_c.set_visible(false);
             if let Some(w) = prev_c.borrow_mut().take()
                 && w.is_mapped()
@@ -1257,8 +1628,13 @@ fn install_ctrl_k_jump_overlay(
     let execute_hit: Rc<dyn Fn(usize)> = {
         let hits_ref = Rc::clone(&current_hits);
         let scrim_c = scrim.clone();
-        let sw_c = Rc::clone(&switch_tab_fn);
+        let prev_c = Rc::clone(&prev_focus);
+        let act_c = Rc::clone(&activate_tab_fn);
+        let nav_c = Rc::clone(&navigate_card_fn);
+        let rec_c = Rc::clone(&record_history_fn);
         let coord_c = coord.clone();
+        let hydrated_c = Rc::clone(&hydrated_once);
+        let pending_c = Rc::clone(&pending_post_hydrate_card);
 
         Rc::new(move |idx: usize| {
             let action_opt = hits_ref.borrow().get(idx).map(|s| s.item.action.clone());
@@ -1266,23 +1642,37 @@ fn install_ctrl_k_jump_overlay(
                 return;
             };
             scrim_c.set_visible(false);
+            *prev_c.borrow_mut() = None;
 
             match action {
                 JumpAction::NavigateCard { tab, card_id } => {
-                    sw_c(tab);
-                    coord_c.scroll_and_flash_card(card_id);
+                    nav_c(tab, card_id, false);
                 }
                 JumpAction::ApplyThemePreset { preset_id } => {
-                    sw_c(StudioTab::Appearance);
+                    rec_c(StudioTab::Appearance, Some("appearance-presets"));
+                    act_c(StudioTab::Appearance);
+                    if !hydrated_c.get() {
+                        *pending_c.borrow_mut() =
+                            Some((StudioTab::Appearance, "appearance-presets".to_string()));
+                    }
                     if let Some(ref hook) = *coord_c.apply_preset_hook.borrow() {
                         hook(preset_id);
                     }
                     coord_c.scroll_and_flash_card("appearance-presets");
                 }
                 JumpAction::InspectKeybind { chord } => {
-                    sw_c(StudioTab::NotificationsKeybinds);
+                    rec_c(StudioTab::NotificationsKeybinds, Some("keybinds-table"));
+                    act_c(StudioTab::NotificationsKeybinds);
+                    if !hydrated_c.get() {
+                        *pending_c.borrow_mut() = Some((
+                            StudioTab::NotificationsKeybinds,
+                            "keybinds-table".to_string(),
+                        ));
+                    }
                     if let Some(ref hook) = *coord_c.inspect_keybind_hook.borrow() {
                         hook(&chord);
+                    } else {
+                        coord_c.scroll_and_flash_card("keybinds-table");
                     }
                 }
             }
@@ -1470,12 +1860,14 @@ fn install_ctrl_k_jump_overlay(
         })
     };
 
-    // Global window shortcut controller (`Ctrl+K`, `Ctrl+F`, `Ctrl+1..0`, `Alt+1..0`, `Escape`)
+    // Global window shortcut controller (`Ctrl+K`, `Ctrl+F`, `Ctrl+1..0`, `Alt+1..0`, `Alt+Left/Right`, `Alt+Home`, `Escape`)
     {
         let win_keys = gtk4::EventControllerKey::new();
         win_keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let tj = Rc::clone(&toggle_fn);
         let sw = switch_tab_fn;
+        let gb = go_back_fn;
+        let gf = go_forward_fn;
         let scrim_w = scrim;
         let close_w = Rc::clone(&close_jump);
         let stack_w = stack.clone();
@@ -1483,6 +1875,7 @@ fn install_ctrl_k_jump_overlay(
         win_keys.connect_key_pressed(move |_, keyval, _, state| {
             let ctrl = state.contains(gdk4::ModifierType::CONTROL_MASK);
             let alt = state.contains(gdk4::ModifierType::ALT_MASK);
+            let super_mod = state.contains(gdk4::ModifierType::SUPER_MASK);
 
             if ctrl && !alt && (keyval == gdk4::Key::k || keyval == gdk4::Key::K) {
                 tj(None);
@@ -1504,16 +1897,28 @@ fn install_ctrl_k_jump_overlay(
                 return glib::Propagation::Stop;
             }
             if ((ctrl && !alt) || (alt && !ctrl))
+                && !super_mod
                 && !scrim_w.is_visible()
                 && let Some(t) = tab_for_digit_shortcut(keyval)
             {
                 sw(t);
                 return glib::Propagation::Stop;
             }
+            if alt && !ctrl && !super_mod && !scrim_w.is_visible() {
+                if keyval == gdk4::Key::Left || keyval == gdk4::Key::KP_Left {
+                    let _ = gb();
+                    return glib::Propagation::Stop;
+                }
+                if keyval == gdk4::Key::Right || keyval == gdk4::Key::KP_Right {
+                    let _ = gf();
+                    return glib::Propagation::Stop;
+                }
+            }
             // `Alt+Home` -> Overview. Deliberately NOT `Ctrl+Home`, which text editors (config
             // editor `TextView`) need for "jump to document start".
             if alt
                 && !ctrl
+                && !super_mod
                 && !scrim_w.is_visible()
                 && (keyval == gdk4::Key::Home || keyval == gdk4::Key::KP_Home)
             {
@@ -1796,5 +2201,62 @@ mod tests {
             assert!(!matches!(pair, [NavEntry::Header(_), NavEntry::Header(_)]));
         }
         assert!(matches!(NAV_LAYOUT[NAV_LAYOUT.len() - 1], NavEntry::Page(_)));
+    }
+
+    #[test]
+    fn nav_history_tracks_back_forward_dedups_bounds_and_formats_single_language_tips() {
+        let mut h = NavHistory::new(StudioTab::Home);
+        assert!(!h.can_go_back());
+        assert!(!h.can_go_forward());
+        assert_eq!(h.len(), 1);
+
+        // Consecutive identical pushes deduplicate cleanly.
+        h.push(StudioTab::Home, None);
+        assert_eq!(h.len(), 1);
+
+        h.push(StudioTab::ConfigsAudit, Some("pacnew-resolver".into()));
+        h.push(StudioTab::ConfigsAudit, Some("pacnew-resolver".into()));
+        assert_eq!(h.len(), 2);
+        assert!(h.can_go_back());
+        assert!(!h.can_go_forward());
+
+        let prev = h.go_back().expect("must return to Home");
+        assert_eq!(prev.tab, StudioTab::Home);
+        assert_eq!(prev.card_id, None);
+        assert!(!h.can_go_back());
+        assert!(h.can_go_forward());
+
+        // Replay guard ignores pushes during Back/Forward transitions.
+        h.replaying = true;
+        h.push(StudioTab::Appearance, None);
+        h.replaying = false;
+        assert_eq!(h.len(), 2);
+
+        let fwd = h.go_forward().expect("must step forward to pacnew-resolver");
+        assert_eq!(fwd.tab, StudioTab::ConfigsAudit);
+        assert_eq!(fwd.card_id.as_deref(), Some("pacnew-resolver"));
+
+        // Navigating to a new page after going back truncates stale forward tail.
+        let _ = h.go_back();
+        h.push(StudioTab::PerformanceGaming, Some("perf-device-tree".into()));
+        assert!(!h.can_go_forward());
+        assert_eq!(h.len(), 2);
+
+        // Bounded capacity <= MAX_NAV_HISTORY (32)
+        for i in 0..48 {
+            let tab = StudioTab::ALL[i % StudioTab::ALL.len()];
+            h.push(tab, Some(format!("card-{i}")));
+        }
+        assert_eq!(h.len(), MAX_NAV_HISTORY);
+
+        // Back button tooltips pass strict single-language validation for all 11 tabs.
+        for loc in UiLocale::ALL {
+            let none_tip = format_back_button_tooltip(None, loc);
+            assert_eq!(validate_single_language_copy(loc, &none_tip), Ok(()));
+            for tab in StudioTab::ALL {
+                let tip = format_back_button_tooltip(Some(tab), loc);
+                assert_eq!(validate_single_language_copy(loc, &tip), Ok(()));
+            }
+        }
     }
 }

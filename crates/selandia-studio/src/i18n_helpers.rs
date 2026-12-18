@@ -682,6 +682,7 @@ fn translate_gtk_stock_str(text: &str, locale: UiLocale) -> Option<&'static str>
         "Show Text" | "显示文本" => Some(tr(locale, "显示文本", "Show Text")),
         "Hide Text" | "隐藏文本" => Some(tr(locale, "隐藏文本", "Hide Text")),
         "Close" | "关闭" => Some(tr(locale, "关闭", "Close")),
+        "Dismiss" | "拒绝" | "忽略" => Some(tr(locale, "忽略", "Dismiss")),
         "Minimize" | "最小化" => Some(tr(locale, "最小化", "Minimize")),
         "Maximize" | "最大化" => Some(tr(locale, "最大化", "Maximize")),
         "Restore" | "还原" => Some(tr(locale, "还原", "Restore")),

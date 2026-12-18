@@ -150,6 +150,7 @@ pub fn generate_studio_css(theme: &ResolvedTheme) -> String {
     };
     let danger_tint = if theme.mode.is_dark() { 18 } else { 10 };
     let badge_tint = if theme.mode.is_dark() { 16 } else { 10 };
+    let flash_wash_tint = if theme.mode.is_dark() { 14 } else { 9 };
 
     let nav_index_px = ((theme.base_size_px * 0.75).max(9.5) * 10.0).round() / 10.0;
     let nav_title_px = ((theme.base_size_px * 0.89).max(11.0) * 10.0).round() / 10.0;
@@ -360,9 +361,11 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 }}
 
 .nyx-domain-card.jump-flash {{
+  background-color: color-mix(in oklab, var(--nyx-accent) {flash_wash_tint}%, var(--nyx-surface-card));
   border-color: var(--nyx-accent);
   outline: 2px solid var(--nyx-accent);
-  outline-offset: 1px;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--nyx-accent) 22%, transparent);
 }}
 
 .nyx-subcard,
@@ -764,9 +767,75 @@ textview.nyx-code-editor text {{
   margin: 32px;
 }}
 
-/* Home Overview: machine stat tiles */
+/* Home Overview: machine stat tiles & header navigation back button */
 .nyx-home-stat {{
   padding: 10px 12px;
+}}
+
+.nyx-home-stat-btn,
+button.nyx-home-stat-btn {{
+  background-image: none;
+  background-color: var(--nyx-surface-high);
+  color: var(--nyx-ink);
+  border: 1px solid var(--nyx-hairline);
+  border-radius: {ctrl_r}px;
+  box-shadow: {subcard_shadow};
+  padding: 10px 12px;
+  {motion}
+}}
+
+.nyx-home-stat-btn:hover,
+button.nyx-home-stat-btn:hover {{
+  background-color: var(--nyx-surface-highest);
+  border-color: var(--nyx-accent);
+}}
+
+.nyx-home-stat-btn:active,
+button.nyx-home-stat-btn:active {{
+  background-color: var(--nyx-sunken);
+  border-color: var(--nyx-accent);
+}}
+
+.nyx-home-stat-btn:focus-visible,
+button.nyx-home-stat-btn:focus-visible {{
+  outline: 2px solid var(--nyx-accent);
+  outline-offset: 1px;
+}}
+
+button.nyx-nav-back-btn {{
+  background-image: none;
+  background-color: var(--nyx-surface-high);
+  color: var(--nyx-ink);
+  border: 1px solid var(--nyx-hairline-strong);
+  border-radius: {pill_r}px;
+  padding: 4px 8px;
+  min-width: 28px;
+  min-height: 28px;
+  {motion}
+}}
+
+button.nyx-nav-back-btn:hover {{
+  background-color: var(--nyx-surface-highest);
+  border-color: var(--nyx-accent);
+  color: var(--nyx-accent);
+}}
+
+button.nyx-nav-back-btn:active {{
+  background-color: var(--nyx-accent-container);
+  color: var(--nyx-on-accent-container);
+  border-color: var(--nyx-accent);
+}}
+
+button.nyx-nav-back-btn:focus-visible {{
+  outline: 2px solid var(--nyx-accent);
+  outline-offset: 1px;
+}}
+
+button.nyx-nav-back-btn:disabled {{
+  background-color: transparent;
+  border-color: var(--nyx-hairline);
+  color: var(--nyx-ink-muted);
+  opacity: 0.42;
 }}
 
 .nyx-home-stat-icon,
@@ -798,8 +867,11 @@ textview.nyx-code-editor text {{
 }}
 
 .nyx-autofix-banner.jump-flash {{
+  background-color: color-mix(in oklab, var(--nyx-accent) {flash_wash_tint}%, var(--nyx-surface-high));
+  border-color: var(--nyx-accent);
   outline: 2px solid var(--nyx-accent);
-  outline-offset: 1px;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--nyx-accent) 22%, transparent);
 }}
 
 .nyx-autofix-icon {{
@@ -929,6 +1001,7 @@ button.nyx-subtab-btn:focus-visible {{
         code_px = code_px,
         danger_tint = danger_tint,
         badge_tint = badge_tint,
+        flash_wash_tint = flash_wash_tint,
         modal_scrim = modal_scrim,
         revert_scrim = revert_scrim,
         modal_shadow = modal_shadow,
@@ -1008,6 +1081,9 @@ mod tests {
                     for cls in [
                         ".nyx-quick-tile",
                         ".nyx-launch-card",
+                        ".nyx-home-stat-btn",
+                        ".nyx-nav-back-btn",
+                        ".jump-flash",
                         ".nyx-autofix-banner",
                         ".nyx-autofix-banner.ok",
                         ".nyx-autofix-banner.warn",

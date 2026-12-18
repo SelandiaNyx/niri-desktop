@@ -378,21 +378,78 @@ pub fn run_self_test() -> Result<(), String> {
     if *shell.coord.active_tab.borrow() != StudioTab::Home {
         return Err("Studio did not land on the Home overview".into());
     }
+    let registered_ids = shell.coord.registered_card_ids();
     for card_id in ["home-overview", "home-autofix", "home-quick", "home-launchpad"] {
         if !shell.coord.has_card(card_id) {
             return Err(format!("Home dashboard card anchor '{card_id}' is not registered"));
         }
     }
+    let mut jump_cards_audited = 0_usize;
     for item in build_jump_catalog(&initial.keybinds) {
-        if let crate::search_jump::JumpAction::NavigateCard { card_id, .. } = item.action
-            && !shell.coord.has_card(card_id)
-        {
-            return Err(format!(
-                "Ctrl+K jump catalog references unregistered card anchor '{card_id}' in {:?}",
-                item.tab
-            ));
+        if let crate::search_jump::JumpAction::NavigateCard { tab, card_id } = item.action {
+            if item.tab != tab {
+                return Err(format!(
+                    "Ctrl+K jump catalog tab mismatch for '{card_id}': item.tab={:?} vs action.tab={tab:?}",
+                    item.tab
+                ));
+            }
+            if !shell.coord.has_card(card_id) || !registered_ids.contains(&card_id) {
+                return Err(format!(
+                    "Ctrl+K jump catalog references unregistered card anchor '{card_id}' in {tab:?}"
+                ));
+            }
+            let Some(tab_widget) = shell.stack.child_by_name(tab.as_slug()) else {
+                return Err(format!("Missing stack child for jump target tab {tab:?}"));
+            };
+            if !shell.coord.card_belongs_to_ancestor(card_id, &tab_widget) {
+                return Err(format!(
+                    "Card anchor '{card_id}' is not mounted inside stack page {tab:?}"
+                ));
+            }
+            shell.navigate_to_card(tab, card_id);
+            if *shell.coord.active_tab.borrow() != tab {
+                return Err(format!(
+                    "navigate_to_card({tab:?}, {card_id}) did not switch active_tab"
+                ));
+            }
+            jump_cards_audited += 1;
         }
     }
+    if jump_cards_audited < 75 {
+        return Err(format!(
+            "Unexpectedly low audited NavigateCard count ({jump_cards_audited} < 75)"
+        ));
+    }
+
+    // Verify Back / Forward navigation history transitions & locale-rebuild preservation
+    shell.switch_tab(StudioTab::Home);
+    shell.navigate_to_card(StudioTab::ConfigsAudit, "pacnew-resolver");
+    let len_after_first = shell.history_len();
+    shell.navigate_to_card(StudioTab::ConfigsAudit, "pacnew-resolver");
+    if shell.history_len() != len_after_first || len_after_first > 32 {
+        return Err(format!(
+            "History dedup/bound check failed: len_after_first={len_after_first}, after_dup={}",
+            shell.history_len()
+        ));
+    }
+    shell.navigate_to_card(StudioTab::PerformanceGaming, "perf-device-tree");
+    if !shell.can_go_back() || shell.can_go_forward() {
+        return Err("Unexpected Back/Forward state after forward card jumps".into());
+    }
+    if !shell.go_back() || *shell.coord.active_tab.borrow() != StudioTab::ConfigsAudit {
+        return Err("Back navigation did not return to ConfigsAudit".into());
+    }
+    if !shell.go_back() || *shell.coord.active_tab.borrow() != StudioTab::Home {
+        return Err("Second Back navigation did not return to Home".into());
+    }
+    if !shell.go_forward() || *shell.coord.active_tab.borrow() != StudioTab::ConfigsAudit {
+        return Err("Forward navigation did not restore ConfigsAudit".into());
+    }
+    shell.set_locale(UiLocale::EnUs);
+    if !shell.can_go_back() || !shell.can_go_forward() {
+        return Err("Locale rebuild unexpectedly dropped Back/Forward history".into());
+    }
+    shell.switch_tab(StudioTab::Home);
 
     // 3. Audit EVERY widget across all 11 pages in `UiLocale::ZhCn` (100% pure Chinese)
     shell.set_locale(UiLocale::ZhCn);
@@ -520,7 +577,7 @@ pub fn run_self_test() -> Result<(), String> {
     shell.window.close();
 
     println!(
-        "SELF-TEST PASSED: app_id={APP_ID} window={STUDIO_WINDOW_WIDTH}x{STUDIO_WINDOW_HEIGHT} libadwaita={maj}.{min}.{mic} domains={} presets={} css_validated={css_count} fast_init_ms={fast_ms} widgets={widget_count} zh_strings_audited={zh_checked} en_strings_audited={en_checked} keybinds={} wallpapers={}",
+        "SELF-TEST PASSED: app_id={APP_ID} window={STUDIO_WINDOW_WIDTH}x{STUDIO_WINDOW_HEIGHT} libadwaita={maj}.{min}.{mic} domains={} presets={} css_validated={css_count} fast_init_ms={fast_ms} widgets={widget_count} zh_strings_audited={zh_checked} en_strings_audited={en_checked} jump_cards_audited={jump_cards_audited} keybinds={} wallpapers={}",
         STUDIO_DOMAINS.len(),
         all_presets().len(),
         initial.keybinds.len(),
@@ -558,7 +615,7 @@ fn spawn_or_present_interactive_shell(
     let shell = build_studio_window(Some(adw_app), &runtime, &fast_initial, target_tab);
     shell.window.present();
     if let Some(card_id) = requested_card {
-        shell.navigate_to_card(target_tab, card_id);
+        shell.navigate_to_initial_card(target_tab, card_id);
     }
 
     {
@@ -792,7 +849,37 @@ mod tests {
             StudioTab::PerformanceGaming
         );
         assert!(shell.coord.has_card("perf-scx-silicon"));
+        assert!(shell.can_go_back());
+        assert!(!shell.can_go_forward());
+
+        assert!(shell.go_back());
+        assert_eq!(*shell.coord.active_tab.borrow(), StudioTab::Home);
+        assert!(shell.can_go_forward());
+
+        assert!(shell.go_forward());
+        assert_eq!(
+            *shell.coord.active_tab.borrow(),
+            StudioTab::PerformanceGaming
+        );
+
+        // Locale switch preserves Back/Forward history cleanly.
+        shell.set_locale(UiLocale::EnUs);
+        assert!(shell.can_go_back());
+
+        // Cold-start initial card replaces initial slot cleanly without creating redundant Back history.
+        let (rt2, fast2) = StudioRuntime::initialize_fast(true);
+        let cold_shell = build_studio_window(None, &rt2, &fast2, StudioTab::ConfigsAudit);
+        cold_shell.navigate_to_initial_card(StudioTab::ConfigsAudit, "pacnew-resolver");
+        assert!(!cold_shell.can_go_back());
+        // Preserve pending card jump even when `preserve_active` branch runs (`editor_dirty = true`).
+        cold_shell.coord.editor_dirty.set(true);
+        let (_, hydrated2) = StudioRuntime::initialize(true);
+        cold_shell.apply_hydrated_data(hydrated2);
+        assert_eq!(*cold_shell.coord.active_tab.borrow(), StudioTab::ConfigsAudit);
+        assert!(cold_shell.coord.has_card("pacnew-resolver"));
+
         shell.window.close();
+        cold_shell.window.close();
     }
 
     #[test]

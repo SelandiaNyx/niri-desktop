@@ -31,6 +31,7 @@ use std::time::Duration;
 
 use gtk4::prelude::*;
 use libadwaita::prelude::*;
+use selandia_design::tr;
 use selandia_ipc::{StudioTab, UiLocale};
 use selandia_sys::{DesktopAppEntry, ProcessEntry};
 
@@ -64,7 +65,9 @@ pub struct DomainCoordinator {
     pub overlay_host: gtk4::Overlay,
     pub editor_dirty: Rc<Cell<bool>>,
     pub active_revert_dialog: Rc<Cell<bool>>,
+    pub locale: Rc<Cell<UiLocale>>,
     generation: Rc<Cell<u64>>,
+    scroll_gen: Rc<Cell<u64>>,
 }
 
 impl DomainCoordinator {
@@ -87,8 +90,14 @@ impl DomainCoordinator {
             overlay_host,
             editor_dirty: Rc::new(Cell::new(false)),
             active_revert_dialog: Rc::new(Cell::new(false)),
+            locale: Rc::new(Cell::new(UiLocale::default())),
             generation: Rc::new(Cell::new(0)),
+            scroll_gen: Rc::new(Cell::new(0)),
         }
+    }
+
+    pub fn set_locale(&self, locale: UiLocale) {
+        self.locale.set(locale);
     }
 
     pub fn toast(&self, msg: &str) {
@@ -97,10 +106,15 @@ impl DomainCoordinator {
             .timeout(3)
             .build();
         self.toast_overlay.add_toast(toast);
+        crate::i18n_helpers::localize_gtk_stock_chrome(
+            self.toast_overlay.upcast_ref::<gtk4::Widget>(),
+            self.locale.get(),
+        );
     }
 
     pub fn clear_for_rebuild(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
+        self.scroll_gen.set(self.scroll_gen.get().wrapping_add(1));
         self.cards.borrow_mut().clear();
         self.subtab_routes.borrow_mut().clear();
         self.flash_seq.borrow_mut().clear();
@@ -194,6 +208,33 @@ impl DomainCoordinator {
         self.cards.borrow().contains_key(card_id)
     }
 
+    /// Return all registered card anchor IDs in sorted deterministic order.
+    pub fn registered_card_ids(&self) -> Vec<&'static str> {
+        let mut ids: Vec<&'static str> = self.cards.borrow().keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Verify that the widget registered for `card_id` is `ancestor` or a descendant of it.
+    pub fn card_belongs_to_ancestor(
+        &self,
+        card_id: &str,
+        ancestor: &impl IsA<gtk4::Widget>,
+    ) -> bool {
+        let target = ancestor.upcast_ref::<gtk4::Widget>();
+        let Some((_, card)) = self.cards.borrow().get(card_id).cloned() else {
+            return false;
+        };
+        let mut cur = Some(card);
+        while let Some(widget) = cur {
+            if widget == *target {
+                return true;
+            }
+            cur = widget.parent();
+        }
+        false
+    }
+
     pub fn on_theme_changed(&self, listener: impl Fn(&ActiveThemeConfig) + 'static) {
         self.theme_listeners.borrow_mut().push(Box::new(listener));
     }
@@ -219,6 +260,11 @@ impl DomainCoordinator {
     }
 
     /// Scroll `card_id`'s parent `ScrolledWindow` to bring `card_id` into focus and flash its border.
+    ///
+    /// Unwraps GTK4's internal `GtkViewport` before calling `compute_bounds` so coordinates are
+    /// always content-relative (never shifted by `-vadj.value()`), and executes multi-pass
+    /// settled scrolling (`idle` -> `90ms` -> `220ms`) with generation cancellation so outer-tab
+    /// and inner-subtab switches always land cleanly on the target card.
     pub fn scroll_and_flash_card(&self, card_id: &str) {
         // Reveal the owning in-page sub-tab first. The switcher is cloned out of the registry
         // BEFORE invocation so a switcher that (re)registers routes can never hit a `RefCell`
@@ -234,8 +280,24 @@ impl DomainCoordinator {
 
         let entry = self.cards.borrow().get(card_id).cloned();
         let Some((scroller, card)) = entry else {
+            let loc = self.locale.get();
+            self.toast(tr(
+                loc,
+                "当前设备未检测到对应硬件，该模块已自动隐藏",
+                "Hardware not detected on this machine; section hidden.",
+            ));
             return;
         };
+
+        if !is_card_visible_within_scroller(&card, &scroller) {
+            let loc = self.locale.get();
+            self.toast(tr(
+                loc,
+                "当前设备未检测到对应硬件，该模块已自动隐藏",
+                "Hardware not detected on this machine; section hidden.",
+            ));
+            return;
+        }
 
         let flash_target = if !card.has_css_class("nyx-domain-card")
             && !card.has_css_class("nyx-autofix-banner")
@@ -254,25 +316,139 @@ impl DomainCoordinator {
             map.insert(seq_key.clone(), val);
             val
         };
-        let scroller_clone = scroller.clone();
-        let card_clone = card;
-        glib::timeout_add_local_once(Duration::from_millis(45), move || {
-            if let Some(content) = scroller_clone.child()
-                && let Some(bounds) = card_clone.compute_bounds(&content)
-            {
-                let vadj = scroller_clone.vadjustment();
-                let target_y = f64::from(bounds.y()) - 14.0;
-                vadj.set_value(target_y.max(0.0));
+
+        let next_scroll_gen = self.scroll_gen.get().wrapping_add(1);
+        self.scroll_gen.set(next_scroll_gen);
+        let expected_coord_gen = self.generation.get();
+
+        // Multi-pass settled scroll: outer stack (120ms) + inner sub-tab stack (110ms) + async
+        // layout adjustments settle across idle -> 90ms -> 220ms; newer jumps cancel older ones.
+        let schedule_scroll_pass = |scroller_src: &gtk4::ScrolledWindow, card_src: &gtk4::Widget| {
+            let sc_weak = scroller_src.downgrade();
+            let card_weak = card_src.downgrade();
+            let sgen_ref = Rc::clone(&self.scroll_gen);
+            let cgen_ref = Rc::clone(&self.generation);
+            move || {
+                if sgen_ref.get() != next_scroll_gen || cgen_ref.get() != expected_coord_gen {
+                    return;
+                }
+                if let (Some(sc), Some(c)) = (sc_weak.upgrade(), card_weak.upgrade()) {
+                    scroll_card_into_view_once(&sc, &c);
+                }
             }
-        });
+        };
+
+        glib::idle_add_local_once(schedule_scroll_pass(&scroller, &card));
+        glib::timeout_add_local_once(
+            Duration::from_millis(90),
+            schedule_scroll_pass(&scroller, &card),
+        );
+        glib::timeout_add_local_once(
+            Duration::from_millis(220),
+            schedule_scroll_pass(&scroller, &card),
+        );
 
         let seq_map = Rc::clone(&self.flash_seq);
-        glib::timeout_add_local_once(Duration::from_millis(950), move || {
-            if seq_map.borrow().get(&seq_key).copied() == Some(next_seq) {
-                flash_target.remove_css_class("jump-flash");
+        let coord_gen_ref = Rc::clone(&self.generation);
+        let flash_weak = flash_target.downgrade();
+        glib::timeout_add_local_once(Duration::from_millis(1400), move || {
+            if coord_gen_ref.get() == expected_coord_gen
+                && seq_map.borrow().get(&seq_key).copied() == Some(next_seq)
+                && let Some(target) = flash_weak.upgrade()
+            {
+                target.remove_css_class("jump-flash");
             }
         });
     }
+}
+
+/// Unwrap GTK4's implicit `GtkViewport` wrapper so `compute_bounds` returns layout coordinates
+/// relative to the scrollable content root (invariant to current scroll adjustment values).
+fn resolve_scroll_content_root(scroller: &gtk4::ScrolledWindow) -> Option<gtk4::Widget> {
+    let child = scroller.child()?;
+    if let Ok(vp) = child.clone().downcast::<gtk4::Viewport>() {
+        vp.child().or(Some(child))
+    } else {
+        Some(child)
+    }
+}
+
+fn compute_settled_scroll_y(card_y: f64, upper: f64, page_size: f64) -> f64 {
+    let max_y = (upper - page_size).max(0.0);
+    (card_y - 16.0).clamp(0.0, max_y)
+}
+
+fn compute_centered_pill_x(pill_left: f64, pill_w: f64, upper: f64, page_size: f64) -> f64 {
+    if page_size <= 0.0 || upper <= page_size {
+        return 0.0;
+    }
+    let max_x = (upper - page_size).max(0.0);
+    if pill_w >= page_size {
+        pill_left.clamp(0.0, max_x)
+    } else {
+        (pill_left + pill_w * 0.5 - page_size * 0.5).clamp(0.0, max_x)
+    }
+}
+
+/// Check widget `:visible` flags along the parent chain up to `scroller` (`gtk_widget_get_visible`)
+/// rather than `gtk_widget_is_visible`, which returns `false` whenever the top-level window is
+/// unmapped (such as during `--self-test` or cold-start before `present()`).
+fn is_card_visible_within_scroller(card: &gtk4::Widget, scroller: &gtk4::ScrolledWindow) -> bool {
+    let scroller_w = scroller.upcast_ref::<gtk4::Widget>();
+    let mut cur = Some(card.clone());
+    while let Some(w) = cur {
+        if !w.get_visible() {
+            return false;
+        }
+        if w == *scroller_w {
+            return true;
+        }
+        cur = w.parent();
+    }
+    card.get_visible()
+}
+
+fn scroll_card_into_view_once(scroller: &gtk4::ScrolledWindow, card: &gtk4::Widget) -> bool {
+    if !is_card_visible_within_scroller(card, scroller) {
+        return false;
+    }
+    let Some(content_root) = resolve_scroll_content_root(scroller) else {
+        return false;
+    };
+    let Some(bounds) = card.compute_bounds(&content_root) else {
+        return false;
+    };
+    let vadj = scroller.vadjustment();
+    let upper = vadj.upper();
+    let page_size = vadj.page_size();
+    if bounds.height() <= 0.0 && bounds.y() == 0.0 && upper <= page_size {
+        return false;
+    }
+    let target_y = compute_settled_scroll_y(f64::from(bounds.y()), upper, page_size);
+    vadj.set_value(target_y);
+    true
+}
+
+fn scroll_pill_horizontally_into_view(
+    scroller: &gtk4::ScrolledWindow,
+    pill: &gtk4::Widget,
+    bar_root: &gtk4::Widget,
+) {
+    let hadj = scroller.hadjustment();
+    let page_size = hadj.page_size();
+    let upper = hadj.upper();
+    if page_size <= 0.0 || upper <= page_size {
+        return;
+    }
+    let Some(bounds) = pill.compute_bounds(bar_root) else {
+        return;
+    };
+    let pill_w = f64::from(bounds.width());
+    if pill_w <= 0.0 {
+        return;
+    }
+    let target_x = compute_centered_pill_x(f64::from(bounds.x()), pill_w, upper, page_size);
+    hadj.set_value(target_x);
 }
 
 /// Visual tone for domain status pill badges.
@@ -1359,21 +1535,67 @@ pub fn build_subtab_bar(
         buttons.borrow_mut().push((slug, btn));
     }
 
+    let scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Automatic)
+        .vscrollbar_policy(gtk4::PolicyType::Never)
+        .propagate_natural_width(false)
+        .propagate_natural_height(true)
+        .hexpand(true)
+        .child(&bar)
+        .build();
+
+    let pill_scroll_gen = Rc::new(Cell::new(0_u64));
     let switch_to: SubtabSwitchFn = {
         let st = stack.clone();
         let btns = Rc::clone(&buttons);
+        let sc_weak = scroller.downgrade();
+        let bar_weak = bar.downgrade();
+        let pgen = Rc::clone(&pill_scroll_gen);
         Rc::new(move |slug: &str| {
             if st.child_by_name(slug).is_none() {
                 return;
             }
             st.set_visible_child_name(slug);
+            let mut active_btn: Option<gtk4::Button> = None;
             for (s, b) in btns.borrow().iter() {
                 let active = *s == slug;
                 if active {
                     b.add_css_class("active");
+                    active_btn = Some(b.clone());
                 } else {
                     b.remove_css_class("active");
                 }
+            }
+            if let Some(btn) = active_btn {
+                let next_gen = pgen.get().wrapping_add(1);
+                pgen.set(next_gen);
+
+                let btn_weak = btn.downgrade();
+                if let (Some(sc), Some(bar_root)) = (sc_weak.upgrade(), bar_weak.upgrade()) {
+                    scroll_pill_horizontally_into_view(&sc, btn.upcast_ref(), bar_root.upcast_ref());
+                }
+                let schedule_pill_pass = || {
+                    let sc_w = sc_weak.clone();
+                    let b_w = btn_weak.clone();
+                    let root_w = bar_weak.clone();
+                    let gen_ref = Rc::clone(&pgen);
+                    move || {
+                        if gen_ref.get() != next_gen {
+                            return;
+                        }
+                        if let (Some(sc), Some(b), Some(root)) =
+                            (sc_w.upgrade(), b_w.upgrade(), root_w.upgrade())
+                        {
+                            scroll_pill_horizontally_into_view(
+                                &sc,
+                                b.upcast_ref(),
+                                root.upcast_ref(),
+                            );
+                        }
+                    }
+                };
+                glib::idle_add_local_once(schedule_pill_pass());
+                glib::timeout_add_local_once(Duration::from_millis(90), schedule_pill_pass());
             }
         })
     };
@@ -1384,14 +1606,6 @@ pub fn build_subtab_bar(
         btn.connect_clicked(move |_| sw(target));
     }
 
-    let scroller = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Automatic)
-        .vscrollbar_policy(gtk4::PolicyType::Never)
-        .propagate_natural_width(false)
-        .propagate_natural_height(true)
-        .hexpand(true)
-        .child(&bar)
-        .build();
     let wrapper = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     wrapper.set_hexpand(true);
     wrapper.append(&scroller);
@@ -1433,5 +1647,101 @@ pub fn build_subtab_workspace(tabs: &[SubtabSpec<'_>]) -> SubtabPane {
         container,
         stack,
         switch_to,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use selandia_design::validate_single_language_copy;
+
+    #[test]
+    fn settled_scroll_math_clamps_to_content_bounds_and_centers_subtab_pills() {
+        assert_eq!(compute_settled_scroll_y(0.0, 1200.0, 600.0), 0.0);
+        assert_eq!(compute_settled_scroll_y(10.0, 1200.0, 600.0), 0.0);
+        assert_eq!(compute_settled_scroll_y(420.0, 1200.0, 600.0), 404.0);
+        assert_eq!(compute_settled_scroll_y(950.0, 1200.0, 600.0), 600.0);
+        assert_eq!(compute_settled_scroll_y(250.0, 400.0, 600.0), 0.0);
+
+        // Subtab pill horizontal centering
+        assert_eq!(compute_centered_pill_x(0.0, 120.0, 600.0, 700.0), 0.0);
+        assert_eq!(compute_centered_pill_x(40.0, 120.0, 1000.0, 500.0), 0.0);
+        assert_eq!(compute_centered_pill_x(440.0, 120.0, 1000.0, 500.0), 250.0);
+        assert_eq!(compute_centered_pill_x(880.0, 120.0, 1000.0, 500.0), 500.0);
+    }
+
+    #[test]
+    fn coordinator_unwraps_viewport_handles_hidden_cards_and_audits_ancestors() {
+        if libadwaita::init().is_err() {
+            return;
+        }
+        let toast_overlay = libadwaita::ToastOverlay::new();
+        let overlay_host = gtk4::Overlay::new();
+        toast_overlay.set_child(Some(&overlay_host));
+        let win = gtk4::Window::new();
+        win.set_child(Some(&toast_overlay));
+        let coord = DomainCoordinator::new(toast_overlay, overlay_host.clone(), StudioTab::Home);
+
+        let (scroller, page) = create_domain_scroller();
+        overlay_host.set_child(Some(&scroller));
+        let content_root = resolve_scroll_content_root(&scroller)
+            .expect("ScrolledWindow must unwrap GtkViewport to its Clamp child");
+        assert!(
+            content_root.is::<libadwaita::Clamp>(),
+            "resolved root must be Clamp, not GtkViewport"
+        );
+
+        let visible_card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        visible_card.add_css_class("nyx-domain-card");
+        page.append(&visible_card);
+
+        let hidden_card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        hidden_card.add_css_class("nyx-domain-card");
+        hidden_card.set_visible(false);
+        page.append(&hidden_card);
+
+        // Even when the top-level GtkWindow has not been presented (`!visible_card.is_visible()`),
+        // `is_card_visible_within_scroller` only rejects widgets actually hidden inside `scroller`.
+        assert!(!visible_card.is_visible());
+        assert!(is_card_visible_within_scroller(
+            visible_card.upcast_ref(),
+            &scroller
+        ));
+        assert!(!is_card_visible_within_scroller(
+            hidden_card.upcast_ref(),
+            &scroller
+        ));
+
+        coord.register_card("visible-test-card", &scroller, &visible_card);
+        coord.register_card("hidden-test-card", &scroller, &hidden_card);
+
+        assert_eq!(
+            coord.registered_card_ids(),
+            vec!["hidden-test-card", "visible-test-card"]
+        );
+        assert!(coord.card_belongs_to_ancestor("visible-test-card", &scroller));
+        let unrelated = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        assert!(!coord.card_belongs_to_ancestor("visible-test-card", &unrelated));
+
+        // Hidden card emits toast cleanly without flashing or panicking.
+        for loc in UiLocale::ALL {
+            coord.set_locale(loc);
+            let msg = tr(
+                loc,
+                "当前设备未检测到对应硬件，该模块已自动隐藏",
+                "Hardware not detected on this machine; section hidden.",
+            );
+            assert_eq!(validate_single_language_copy(loc, msg), Ok(()));
+            coord.scroll_and_flash_card("hidden-test-card");
+            assert!(!hidden_card.has_css_class("jump-flash"));
+        }
+
+        // Visible card acquires jump-flash and unmounts cleanly on rebuild.
+        coord.scroll_and_flash_card("visible-test-card");
+        assert!(visible_card.has_css_class("jump-flash"));
+
+        coord.clear_for_rebuild();
+        assert!(coord.registered_card_ids().is_empty());
+        win.close();
     }
 }
