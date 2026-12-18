@@ -227,7 +227,7 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
             en: "Dynamic Scene Engine & X-Ray Properties",
             sub_zh: "切换底部交互层以启用 X-Ray 鼠标透视、视差粒子、帧率及工坊自定义属性",
             sub_en: "Configure bottom interactive layer for X-Ray pointer input, parallax, particles, FPS, and project properties",
-            kw: "scene xray x-ray layer bottom mouse parallax particles fps property 动态场景 透视 差分 眼动 属性",
+            kw: "scene xray x-ray layer bottom mouse parallax particles fps speed audio volume property 动态场景 透视 差分 眼动 倍速 音量 属性",
         },
         StaticCardSpec {
             tab: StudioTab::Wallpapers,
@@ -236,7 +236,25 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
             en: "Wallpaper Playlist, Audio Volume/Mute & Smart Power",
             sub_zh: "配置播完切换、定时轮播、随机顺序、清空播放列表、壁纸音频音量与静音、全屏暂停及媒体发声自动静音",
             sub_en: "Configure switch-on-finish, rotation intervals, shuffle, clear playlist, wallpaper audio volume and mute, fullscreen pause, and smart mute",
-            kw: "playlist clear playlist shuffle timer finish finished eof pause fullscreen mute volume audio queue 轮播 播完切换 随机 清空播放列表 全屏暂停 自动静音 壁纸音量 静音 队列",
+            kw: "playlist clear playlist shuffle reorder timer finish finished eof pause fullscreen mute volume audio queue 轮播 播完切换 随机 排序 上移 下移 清空播放列表 全屏暂停 自动静音 壁纸音量 静音 队列",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Wallpapers,
+            card_id: "wallpapers-output-assign",
+            zh: "多屏显示器独立壁纸分配",
+            en: "Per-Output Display Wallpaper Assignment",
+            sub_zh: "为每个已连接显示器单独指派壁纸与适配裁切模式，单屏环境自动保留优雅降级提示",
+            sub_en: "Assign distinct wallpapers and fit modes per connected display, with clean single-monitor fallback",
+            kw: "output monitor display assignment multi display multi-monitor per-display fit override niri 多屏 显示器 独立壁纸 多屏壁纸分配 分配 适配 覆写",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Wallpapers,
+            card_id: "wallpapers-smart-policies",
+            zh: "智能遮挡暂停与游戏自动静音策略",
+            en: "Smart Occlusion Pause & Gaming Mute Policies",
+            sub_zh: "配置手动或全屏遮挡暂停动态壁纸、媒体发声自动静音及游戏模式节能静音联动",
+            sub_en: "Configure manual or fullscreen pause, media playback smart mute, and GameMode pause/mute policies",
+            kw: "pause resume sigstop sigcont fullscreen smart mute pipewire audio game gamemode 暂停 恢复 智能遮挡暂停 全屏暂停 智能静音 游戏模式",
         },
         // Domain 3: Display & Input
         StaticCardSpec {
@@ -1088,6 +1106,10 @@ mod tests {
             ("notification history test", "notif-history"),
             ("应用窗口规则 防录屏 透明度", "niri-window-rules"),
             ("window rules screencast privacy", "niri-window-rules"),
+            // Wave 2 Track H: Domain 2 Per-Output & Smart Policies
+            ("多屏壁纸分配", "wallpapers-output-assign"),
+            ("multi display assignment", "wallpapers-output-assign"),
+            ("智能遮挡暂停", "wallpapers-smart-policies"),
         ] {
             let hits = search_jump_catalog(&catalog, query, 5);
             assert!(

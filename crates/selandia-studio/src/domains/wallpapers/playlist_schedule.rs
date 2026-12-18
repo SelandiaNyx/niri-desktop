@@ -1,0 +1,899 @@
+//! Domain 2 Submodule (Sub-tab 3 `"playlist"`) — Curated Playlist Queue, Reordering,
+//! Confirmation-Protected Clearing, Interval / Play-to-End EOF Switching & Shuffle Order
+//! (`wallpapers-playlist`).
+//!
+//! - **What this file owns**:
+//!   - Queue count badge, rotation status badge, and 2-step `confirm_destructive` Clear Playlist action.
+//!   - Rotation mode pills (`Off`, `On Finish` / EOF playback end, `5m`, `15m`, `30m`, `1h`),
+//!     `Shuffle Order` switch, and non-video EOF fallback hint.
+//!   - Curated `playlist.items` queue list with live reorder (`Move Up` / `Move Down`), `Apply Now`,
+//!     and `Remove` buttons synchronized back to the Gallery sub-tab.
+//!   - Synchronized Wallpaper Audio Volume & Mute quick strip kept bidirectionally consistent with
+//!     Sub-tab 2 (`scene_controls.rs`).
+//! - **Explicitly does NOT own**: Thumbnail grid (`gallery.rs`), fit/scene sliders (`scene_controls.rs`),
+//!   or per-output monitor assignment (`output_policies.rs`).
+//! - **Fault-isolation & safety boundaries**: Uses `confirm_destructive` before clearing the queue;
+//!   never deletes media files on disk when removing/clearing playlist entries; marks user media
+//!   titles with `.nyx-user-content` so strict single-language copy audits remain 100% pure.
+
+use std::cell::Cell;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gtk4::prelude::*;
+use selandia_design::tr;
+use selandia_ipc::{DaemonRequest, IpcClient, UiLocale};
+use selandia_sys::{PlaylistInterval, PlaylistOrder, PlaylistTrigger};
+
+use crate::domains::{
+    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, confirm_destructive,
+    configure_ellipsize, make_pill_button, safe_icon, set_badge_state, set_pill_active,
+    set_pointer,
+};
+use crate::i18n_helpers::{localize_wallpaper_title, wallpaper_kind_label};
+use crate::runtime::{StudioInitialData, StudioRuntime};
+
+use super::{WallpaperDomainShared, set_flow_children_unfocusable, sync_audio_mute_visual};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RotationOption {
+    Off,
+    OnFinish,
+    Interval(PlaylistInterval),
+}
+
+pub(super) fn build_playlist_schedule_card(
+    runtime: &StudioRuntime,
+    initial: &StudioInitialData,
+    coord: &DomainCoordinator,
+    shared: &WallpaperDomainShared,
+    loc: UiLocale,
+) -> gtk4::Box {
+    let (play_card, play_actions, play_body) = build_section_card(
+        tr(
+            loc,
+            "壁纸轮播队列与定时策略",
+            "Playlist Queue & Rotation Schedule",
+        ),
+        Some(tr(
+            loc,
+            "管理轮播壁纸队列顺序，配置播完切换、定时轮换周期与随机播放，并快捷调节壁纸音频音量。",
+            "Reorder queued wallpapers, configure switch-on-finish or timed intervals, toggle shuffle, and adjust wallpaper audio.",
+        )),
+    );
+
+    let init_pl = initial.wallpaper_state.playlist.clone();
+    let pl_queue_badge = gtk4::Label::new(None);
+    pl_queue_badge.add_css_class("nyx-tabular");
+    play_actions.append(&pl_queue_badge);
+
+    let pl_status_badge = gtk4::Label::new(None);
+    play_actions.append(&pl_status_badge);
+    sync_playlist_badges(
+        &pl_queue_badge,
+        &pl_status_badge,
+        init_pl.items.len(),
+        init_pl.enabled,
+        &init_pl.trigger,
+        init_pl.minutes,
+        &init_pl.order,
+        loc,
+    );
+
+    let pl_clear_btn = make_pill_button(tr(loc, "清空播放列表", "Clear Playlist"), false);
+    pl_clear_btn.add_css_class("nyx-action-danger");
+    pl_clear_btn.set_tooltip_text(Some(tr(
+        loc,
+        "清空当前壁纸轮播队列（仅移除队列关联，不删除磁盘文件）",
+        "Clear all queued wallpapers from rotation (does not delete files on disk)",
+    )));
+    pl_clear_btn.set_visible(!init_pl.items.is_empty());
+    pl_clear_btn.set_sensitive(!runtime.read_only_mode && !init_pl.items.is_empty());
+    play_actions.append(&pl_clear_btn);
+
+    // Rotation mode pills (`Off / On Finish / 5m / 15m / 30m / 1h`) + Shuffle switch
+    let timer_row = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .min_children_per_line(1)
+        .max_children_per_line(2)
+        .column_spacing(12)
+        .row_spacing(6)
+        .homogeneous(false)
+        .hexpand(true)
+        .build();
+    let timer_pills_flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .min_children_per_line(1)
+        .max_children_per_line(7)
+        .column_spacing(6)
+        .row_spacing(6)
+        .homogeneous(false)
+        .hexpand(true)
+        .build();
+    let timer_lbl = gtk4::Label::new(Some(tr(loc, "自动轮播方式", "Rotation Mode")));
+    timer_lbl.add_css_class("nyx-caption");
+    timer_pills_flow.insert(&timer_lbl, -1);
+
+    let timer_choices: [(RotationOption, &'static str, &'static str); 6] = [
+        (RotationOption::Off, "关闭", "Off"),
+        (RotationOption::OnFinish, "播完切换", "On Finish"),
+        (
+            RotationOption::Interval(PlaylistInterval::Min5),
+            "5分钟",
+            "5 min",
+        ),
+        (
+            RotationOption::Interval(PlaylistInterval::Min15),
+            "15分钟",
+            "15 min",
+        ),
+        (
+            RotationOption::Interval(PlaylistInterval::Min30),
+            "30分钟",
+            "30 min",
+        ),
+        (
+            RotationOption::Interval(PlaylistInterval::Hour1),
+            "1小时",
+            "1 hour",
+        ),
+    ];
+    let init_trigger = init_pl.trigger_mode();
+    type TimerButtonList = Rc<RefCell<Vec<(RotationOption, gtk4::Button)>>>;
+    let timer_btns: TimerButtonList = Rc::new(RefCell::new(Vec::new()));
+    for (opt, zh_t, en_t) in timer_choices {
+        let is_cur = match opt {
+            RotationOption::Off => !init_pl.enabled,
+            RotationOption::OnFinish => {
+                init_pl.enabled && init_trigger == PlaylistTrigger::Finished
+            }
+            RotationOption::Interval(iv) => {
+                init_pl.enabled
+                    && init_trigger == PlaylistTrigger::Timer
+                    && init_pl.minutes == iv.minutes()
+            }
+        };
+        let b = make_pill_button(tr(loc, zh_t, en_t), is_cur);
+        timer_pills_flow.insert(&b, -1);
+        timer_btns.borrow_mut().push((opt, b));
+    }
+    set_flow_children_unfocusable(&timer_pills_flow);
+
+    let shuffle_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let shuffle_lbl = gtk4::Label::new(Some(tr(loc, "随机轮播顺序", "Shuffle Order")));
+    shuffle_lbl.add_css_class("nyx-caption");
+    let shuffle_switch = gtk4::Switch::builder()
+        .active(PlaylistOrder::from_legacy(&init_pl.order) == PlaylistOrder::Shuffle)
+        .sensitive(init_pl.enabled)
+        .valign(gtk4::Align::Center)
+        .build();
+    shuffle_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        shuffle_lbl.upcast_ref(),
+    ])]);
+    shuffle_switch.set_tooltip_text(Some(tr(
+        loc,
+        "按随机顺序轮播已加入队列的壁纸",
+        "Randomize wallpaper playlist rotation order",
+    )));
+    set_pointer(&shuffle_switch);
+    shuffle_box.append(&shuffle_lbl);
+    shuffle_box.append(&shuffle_switch);
+
+    timer_row.insert(&timer_pills_flow, -1);
+    timer_row.insert(&shuffle_box, -1);
+    set_flow_children_unfocusable(&timer_row);
+    play_body.append(&timer_row);
+
+    let finish_hint_lbl = gtk4::Label::new(Some(&format_finish_fallback_hint(
+        init_pl.minutes,
+        loc,
+    )));
+    finish_hint_lbl.add_css_class("nyx-caption");
+    finish_hint_lbl.set_halign(gtk4::Align::Start);
+    finish_hint_lbl.set_wrap(true);
+    finish_hint_lbl.set_xalign(0.0);
+    finish_hint_lbl.set_visible(init_pl.is_finite_playback());
+    play_body.append(&finish_hint_lbl);
+
+    // Curated Playlist Queue container
+    let queue_hdr_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let queue_hdr_lbl = gtk4::Label::new(Some(tr(loc, "轮播播放队列", "Curated Playlist Queue")));
+    queue_hdr_lbl.add_css_class("nyx-nav-title");
+    queue_hdr_lbl.set_halign(gtk4::Align::Start);
+    queue_hdr_lbl.set_hexpand(true);
+    let browse_gal_btn = make_pill_button(tr(loc, "前往壁纸画廊添加", "Add from Gallery"), false);
+    {
+        let sw = Rc::clone(&shared.switch_subtab);
+        browse_gal_btn.connect_clicked(move |_| sw("gallery"));
+    }
+    queue_hdr_row.append(&queue_hdr_lbl);
+    queue_hdr_row.append(&browse_gal_btn);
+    play_body.append(&queue_hdr_row);
+
+    let queue_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    queue_list_box.set_hexpand(true);
+    play_body.append(&queue_list_box);
+
+    // Synchronized Wallpaper Audio Volume & Mute quick row
+    let init_audio = initial.wallpaper_state.audio.clone();
+    let audio_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    audio_row.add_css_class("nyx-subcard");
+    let audio_title = gtk4::Label::new(Some(tr(loc, "壁纸音频音量", "Wallpaper Audio Volume")));
+    audio_title.add_css_class("nyx-nav-title");
+    audio_title.set_halign(gtk4::Align::Start);
+
+    let init_vol = f64::from(init_audio.volume.min(100));
+    let audio_adj = gtk4::Adjustment::new(init_vol, 0.0, 100.0, 5.0, 10.0, 0.0);
+    let audio_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&audio_adj));
+    audio_scale.add_css_class("nyx-tactile-slider");
+    audio_scale.set_draw_value(false);
+    audio_scale.set_hexpand(true);
+    audio_scale.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "壁纸音频音量滑块",
+        "Wallpaper audio volume slider",
+    ))]);
+    set_pointer(&audio_scale);
+    let audio_vol_lbl = gtk4::Label::new(Some(&format!("{}%", init_audio.volume.min(100))));
+    audio_vol_lbl.add_css_class("nyx-metric-sm");
+    audio_vol_lbl.add_css_class("nyx-tabular");
+    audio_vol_lbl.set_width_chars(5);
+    sync_audio_mute_visual(&audio_scale, &audio_vol_lbl, init_audio.muted);
+
+    let audio_mute_lbl = gtk4::Label::new(Some(tr(loc, "壁纸静音", "Mute")));
+    audio_mute_lbl.add_css_class("nyx-caption");
+    let audio_mute_sw = gtk4::Switch::builder()
+        .active(init_audio.muted)
+        .valign(gtk4::Align::Center)
+        .build();
+    audio_mute_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        audio_mute_lbl.upcast_ref(),
+    ])]);
+    audio_mute_sw.set_tooltip_text(Some(tr(
+        loc,
+        "静音所有动态与视频壁纸音频输出",
+        "Mute audio output for all video and dynamic wallpapers",
+    )));
+    set_pointer(&audio_mute_sw);
+
+    audio_row.append(&audio_title);
+    audio_row.append(&audio_scale);
+    audio_row.append(&audio_vol_lbl);
+    audio_row.append(&audio_mute_lbl);
+    audio_row.append(&audio_mute_sw);
+    play_body.append(&audio_row);
+
+    // Persister for playlist config + items
+    let persist_playlist_state: Rc<dyn Fn()> = {
+        let rt = runtime.clone();
+        let sh = shared.clone();
+        let q_badge = pl_queue_badge.clone();
+        let s_badge = pl_status_badge.clone();
+        let finish_hint = finish_hint_lbl.clone();
+        let shuf_sw = shuffle_switch.clone();
+        let clr_btn = pl_clear_btn.clone();
+
+        Rc::new(move || {
+            let pl_snap = sh.wp_state.borrow().playlist.clone();
+            let queue_len = pl_snap.items.len();
+            shuf_sw.set_sensitive(pl_snap.enabled);
+            clr_btn.set_visible(queue_len > 0);
+            clr_btn.set_sensitive(!rt.read_only_mode && queue_len > 0);
+            sync_playlist_badges(
+                &q_badge,
+                &s_badge,
+                queue_len,
+                pl_snap.enabled,
+                &pl_snap.trigger,
+                pl_snap.minutes,
+                &pl_snap.order,
+                loc,
+            );
+            finish_hint.set_text(&format_finish_fallback_hint(pl_snap.minutes, loc));
+            finish_hint.set_visible(pl_snap.is_finite_playback());
+            if rt.read_only_mode {
+                return;
+            }
+            let ctrl = Arc::clone(&rt.wallpaper_ctrl);
+            let sock = rt.socket_path.clone();
+            rt.tokio_rt.spawn(async move {
+                {
+                    let mut guard = ctrl.lock().await;
+                    guard.state_mut().playlist = pl_snap;
+                    let _ = guard.save_state();
+                }
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(800),
+                    IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
+                )
+                .await;
+            });
+        })
+    };
+
+    // Queue list builder (uses self-reference slot so move-up/down/remove buttons rebuild cleanly)
+    use std::cell::RefCell;
+    type QueueBuilderSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+    let rebuild_slot: QueueBuilderSlot = Rc::new(RefCell::new(None));
+    let rebuild_queue_list: Rc<dyn Fn()> = {
+        let rt = runtime.clone();
+        let sh = shared.clone();
+        let coord_c = coord.clone();
+        let list_box = queue_list_box;
+        let q_badge = pl_queue_badge;
+        let s_badge = pl_status_badge;
+        let clr_btn = pl_clear_btn.clone();
+        let persist_fn = Rc::clone(&persist_playlist_state);
+        let slot_ref = Rc::clone(&rebuild_slot);
+
+        Rc::new(move || {
+            clear_box_children(&list_box);
+
+            let (pl_snap, lib_snapshot) = {
+                let g = sh.wp_state.borrow();
+                let items = sh.library_items.borrow();
+                (g.playlist.clone(), items.clone())
+            };
+
+            let queue_len = pl_snap.items.len();
+            clr_btn.set_visible(queue_len > 0);
+            clr_btn.set_sensitive(!rt.read_only_mode && queue_len > 0);
+            sync_playlist_badges(
+                &q_badge,
+                &s_badge,
+                queue_len,
+                pl_snap.enabled,
+                &pl_snap.trigger,
+                pl_snap.minutes,
+                &pl_snap.order,
+                loc,
+            );
+
+            if queue_len == 0 {
+                let empty_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                empty_row.add_css_class("nyx-subcard");
+                let icon = safe_icon(Some("view-list-symbolic"), "media-playlist-repeat-symbolic");
+                let msg = gtk4::Label::new(Some(tr(
+                    loc,
+                    "当前轮播队列为空。不指定队列时，开启轮播将按整个壁纸库自动切换；您也可以在画廊中勾选壁纸加入专属播放列表。",
+                    "Your curated playlist queue is empty. Rotation cycles the whole library when empty, or pick favorites in the Gallery.",
+                )));
+                msg.add_css_class("nyx-caption");
+                msg.set_halign(gtk4::Align::Start);
+                msg.set_wrap(true);
+                msg.set_xalign(0.0);
+                msg.set_hexpand(true);
+                empty_row.append(&icon);
+                empty_row.append(&msg);
+                list_box.append(&empty_row);
+                return;
+            }
+
+            for (idx, entry) in pl_snap.items.iter().enumerate() {
+                let matched_item = lib_snapshot.iter().enumerate().find(|(_, it)| {
+                    it.canonical_key == entry.path || it.media_path.to_string_lossy() == entry.path
+                });
+
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                row.add_css_class("nyx-subcard");
+                row.set_hexpand(true);
+
+                let idx_badge = gtk4::Label::new(Some(&format!("#{}", idx + 1)));
+                idx_badge.add_css_class("nyx-badge");
+                idx_badge.add_css_class("nyx-tabular");
+
+                let title_str = match matched_item {
+                    Some((lib_idx, it)) => localize_wallpaper_title(it, lib_idx, loc),
+                    None => Path::new(&entry.path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&entry.path)
+                        .to_string(),
+                };
+                let title_lbl = gtk4::Label::new(Some(&title_str));
+                title_lbl.add_css_class("nyx-nav-title");
+                title_lbl.add_css_class("nyx-user-content");
+                title_lbl.set_halign(gtk4::Align::Start);
+                title_lbl.set_hexpand(true);
+                title_lbl.set_tooltip_text(Some(&entry.path));
+                configure_ellipsize(&title_lbl, 34);
+
+                let kind_badge = gtk4::Label::new(Some(match matched_item {
+                    Some((_, it)) => wallpaper_kind_label(it.kind, loc),
+                    None => tr(loc, "路径记录", "Saved Path"),
+                }));
+                kind_badge.add_css_class("nyx-badge");
+
+                let up_btn = gtk4::Button::from_icon_name("go-up-symbolic");
+                up_btn.add_css_class("nyx-pill-btn");
+                up_btn.set_tooltip_text(Some(tr(loc, "上移一位", "Move up in queue")));
+                up_btn.set_sensitive(idx > 0);
+                set_pointer(&up_btn);
+
+                let down_btn = gtk4::Button::from_icon_name("go-down-symbolic");
+                down_btn.add_css_class("nyx-pill-btn");
+                down_btn.set_tooltip_text(Some(tr(loc, "下移一位", "Move down in queue")));
+                down_btn.set_sensitive(idx + 1 < queue_len);
+                set_pointer(&down_btn);
+
+                let apply_btn = gtk4::Button::with_label(tr(loc, "立即应用", "Apply"));
+                apply_btn.add_css_class("nyx-pill-btn");
+                set_pointer(&apply_btn);
+
+                let remove_btn = gtk4::Button::with_label(tr(loc, "移出", "Remove"));
+                remove_btn.add_css_class("nyx-action-danger");
+                set_pointer(&remove_btn);
+
+                // Wire Move Up
+                {
+                    let sh_u = sh.clone();
+                    let persist_u = Rc::clone(&persist_fn);
+                    let slot_u = Rc::clone(&slot_ref);
+                    up_btn.connect_clicked(move |_| {
+                        if idx == 0 {
+                            return;
+                        }
+                        let moved = sh_u.wp_state.borrow_mut().move_playlist_item(idx, idx - 1);
+                        if moved {
+                            persist_u();
+                            if let Some(ref f) = *slot_u.borrow() {
+                                f();
+                            }
+                        }
+                    });
+                }
+
+                // Wire Move Down
+                {
+                    let sh_d = sh.clone();
+                    let persist_d = Rc::clone(&persist_fn);
+                    let slot_d = Rc::clone(&slot_ref);
+                    down_btn.connect_clicked(move |_| {
+                        let moved = sh_d.wp_state.borrow_mut().move_playlist_item(idx, idx + 1);
+                        if moved {
+                            persist_d();
+                            if let Some(ref f) = *slot_d.borrow() {
+                                f();
+                            }
+                        }
+                    });
+                }
+
+                // Wire Apply Now
+                {
+                    let rt_a = rt.clone();
+                    let sh_a = sh.clone();
+                    let coord_a = coord_c.clone();
+                    let path_a = entry.path.clone();
+                    apply_btn.connect_clicked(move |btn| {
+                        if rt_a.read_only_mode {
+                            coord_a.toast(tr(
+                                loc,
+                                "预览模式：已验证播放列表应用操作。",
+                                "Preview mode: playlist apply verified.",
+                            ));
+                            return;
+                        }
+                        btn.set_sensitive(false);
+                        let btn_done = btn.clone();
+                        let sock = rt_a.socket_path.clone();
+                        let sh_done = sh_a.clone();
+                        let coord_done = coord_a.clone();
+                        let p_send = path_a.clone();
+                        let p_mark = path_a.clone();
+                        rt_a.spawn_on_main(
+                            async move {
+                                tokio::time::timeout(
+                                    Duration::from_millis(1200),
+                                    IpcClient::send_oneshot(
+                                        &sock,
+                                        DaemonRequest::WallpaperSet { path: p_send },
+                                    ),
+                                )
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                            },
+                            move |resp| {
+                                btn_done.set_sensitive(true);
+                                if resp.is_some() {
+                                    *sh_done.active_applied_key.borrow_mut() = Some(p_mark);
+                                    sh_done.trigger_gallery_refresh();
+                                    coord_done.toast(tr(
+                                        loc,
+                                        "已切换至选中的播放列表壁纸。",
+                                        "Applied queued wallpaper.",
+                                    ));
+                                } else {
+                                    coord_done.toast(tr(
+                                        loc,
+                                        "桌面守护进程未响应，请确认会话已启动。",
+                                        "Shell daemon unreachable.",
+                                    ));
+                                }
+                            },
+                        );
+                    });
+                }
+
+                // Wire Remove from Queue
+                {
+                    let sh_r = sh.clone();
+                    let persist_r = Rc::clone(&persist_fn);
+                    let slot_r = Rc::clone(&slot_ref);
+                    remove_btn.connect_clicked(move |_| {
+                        let removed = sh_r.wp_state.borrow_mut().remove_playlist_item_at(idx);
+                        if removed {
+                            persist_r();
+                            if let Some(ref f) = *slot_r.borrow() {
+                                f();
+                            }
+                            sh_r.trigger_gallery_refresh();
+                        }
+                    });
+                }
+
+                row.append(&idx_badge);
+                row.append(&title_lbl);
+                row.append(&kind_badge);
+                row.append(&up_btn);
+                row.append(&down_btn);
+                row.append(&apply_btn);
+                row.append(&remove_btn);
+                list_box.append(&row);
+            }
+        })
+    };
+    *rebuild_slot.borrow_mut() = Some(Rc::clone(&rebuild_queue_list));
+    rebuild_queue_list();
+
+    // Sync queue list when Gallery toggles playlist membership or rescans library
+    {
+        let reb_q = Rc::clone(&rebuild_queue_list);
+        shared.on_playlist_changed(Rc::new(move || {
+            reb_q();
+        }));
+    }
+
+    // Wire 2-step confirmed Clear Playlist button
+    {
+        let rt = runtime.clone();
+        let sh = shared.clone();
+        let coord_c = coord.clone();
+        let persist_fn = Rc::clone(&persist_playlist_state);
+        let reb_q = Rc::clone(&rebuild_queue_list);
+
+        pl_clear_btn.connect_clicked(move |btn| {
+            if rt.read_only_mode {
+                return;
+            }
+            let queue_len = sh.wp_state.borrow().playlist.items.len();
+            if queue_len == 0 {
+                btn.set_visible(false);
+                btn.set_sensitive(false);
+                return;
+            }
+            let (heading, body, accept) = format_clear_playlist_confirm(queue_len, loc);
+            let sh_ok = sh.clone();
+            let persist_ok = Rc::clone(&persist_fn);
+            let reb_ok = Rc::clone(&reb_q);
+            let coord_ok = coord_c.clone();
+
+            confirm_destructive(Some(btn), heading, &body, accept, move || {
+                sh_ok.wp_state.borrow_mut().clear_playlist_items();
+                persist_ok();
+                reb_ok();
+                sh_ok.trigger_gallery_refresh();
+                coord_ok.toast(tr(loc, "已清空壁纸播放列表。", "Cleared wallpaper playlist."));
+            });
+        });
+    }
+
+    // Wire Rotation Mode pills & Shuffle switch
+    for (opt, btn) in timer_btns.borrow().iter() {
+        let target_opt = *opt;
+        let all_t = Rc::clone(&timer_btns);
+        let st_ref = Rc::clone(&shared.wp_state);
+        let save = Rc::clone(&persist_playlist_state);
+
+        btn.connect_clicked(move |_| {
+            for (o, b) in all_t.borrow().iter() {
+                set_pill_active(b, *o == target_opt);
+            }
+            {
+                let mut g = st_ref.borrow_mut();
+                match target_opt {
+                    RotationOption::Off => g.playlist.enabled = false,
+                    RotationOption::OnFinish => {
+                        g.playlist.enabled = true;
+                        g.playlist.trigger = PlaylistTrigger::Finished.as_legacy_str().to_string();
+                    }
+                    RotationOption::Interval(iv) => {
+                        g.playlist.enabled = true;
+                        g.playlist.trigger = PlaylistTrigger::Timer.as_legacy_str().to_string();
+                        g.playlist.minutes = iv.minutes();
+                    }
+                }
+            }
+            save();
+        });
+    }
+    {
+        let st_ref = Rc::clone(&shared.wp_state);
+        let save = Rc::clone(&persist_playlist_state);
+        shuffle_switch.connect_state_set(move |_, active| {
+            let order = if active {
+                PlaylistOrder::Shuffle
+            } else {
+                PlaylistOrder::Sequential
+            };
+            st_ref.borrow_mut().playlist.order = order.as_legacy_str().to_string();
+            save();
+            glib::Propagation::Proceed
+        });
+    }
+
+    // Wire synchronized Audio Volume & Mute strip
+    let audio_debounce_seq = Rc::new(Cell::new(0_u64));
+    let persist_audio_debounced: Rc<dyn Fn(u64)> = {
+        let rt = runtime.clone();
+        let st_ref = Rc::clone(&shared.wp_state);
+        let seq_ref = Rc::clone(&audio_debounce_seq);
+
+        Rc::new(move |delay_ms: u64| {
+            let next_seq = seq_ref.get().wrapping_add(1);
+            seq_ref.set(next_seq);
+            let seq_check = Rc::clone(&seq_ref);
+            let rt_c = rt.clone();
+            let st_c = Rc::clone(&st_ref);
+            glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
+                if seq_check.get() != next_seq || rt_c.read_only_mode {
+                    return;
+                }
+                let audio_snap = st_c.borrow().audio.clone();
+                let ctrl = Arc::clone(&rt_c.wallpaper_ctrl);
+                let sock = rt_c.socket_path.clone();
+                rt_c.tokio_rt.spawn(async move {
+                    {
+                        let mut guard = ctrl.lock().await;
+                        guard.state_mut().audio = audio_snap;
+                        let _ = guard.save_state();
+                    }
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(800),
+                        IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
+                    )
+                    .await;
+                });
+            });
+        })
+    };
+    {
+        let sh = shared.clone();
+        let lbl = audio_vol_lbl.clone();
+        let sync_audio = Rc::clone(&persist_audio_debounced);
+        audio_scale.connect_value_changed(move |sc| {
+            let vol = sc.value().round().clamp(0.0, 100.0) as u8;
+            lbl.set_text(&format!("{vol}%"));
+            if sh.suppress_audio_feedback.get() {
+                return;
+            }
+            let muted = {
+                let mut g = sh.wp_state.borrow_mut();
+                g.audio.volume = vol;
+                g.audio.muted
+            };
+            sh.notify_audio_changed(vol, muted);
+            sync_audio(150);
+        });
+    }
+    {
+        let sh = shared.clone();
+        let sync_audio = Rc::clone(&persist_audio_debounced);
+        let scale_c = audio_scale.clone();
+        let lbl_c = audio_vol_lbl.clone();
+        audio_mute_sw.connect_state_set(move |_, active| {
+            sync_audio_mute_visual(&scale_c, &lbl_c, active);
+            if sh.suppress_audio_feedback.get() {
+                return glib::Propagation::Proceed;
+            }
+            let vol = {
+                let mut g = sh.wp_state.borrow_mut();
+                g.audio.muted = active;
+                g.audio.volume
+            };
+            sh.notify_audio_changed(vol, active);
+            sync_audio(0);
+            glib::Propagation::Proceed
+        });
+    }
+    {
+        let scale_c = audio_scale;
+        let lbl_c = audio_vol_lbl;
+        let sw_c = audio_mute_sw;
+        shared.on_audio_changed(Rc::new(move |vol: u8, muted: bool| {
+            scale_c.set_value(f64::from(vol.min(100)));
+            lbl_c.set_text(&format!("{}%", vol.min(100)));
+            sw_c.set_active(muted);
+            sync_audio_mute_visual(&scale_c, &lbl_c, muted);
+        }));
+    }
+
+    play_card
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_playlist_badges(
+    queue_badge: &gtk4::Label,
+    status_badge: &gtk4::Label,
+    count: usize,
+    enabled: bool,
+    trigger: &str,
+    minutes: u32,
+    order: &str,
+    locale: UiLocale,
+) {
+    set_badge_state(
+        queue_badge,
+        if count > 0 {
+            BadgeKind::Accent
+        } else {
+            BadgeKind::Neutral
+        },
+        &format_playlist_queue_badge(count, locale),
+    );
+    let status_kind = if !enabled {
+        BadgeKind::Neutral
+    } else if count > 0 {
+        BadgeKind::Ok
+    } else {
+        BadgeKind::Accent
+    };
+    set_badge_state(
+        status_badge,
+        status_kind,
+        &format_playlist_badge(enabled, trigger, minutes, order, locale),
+    );
+}
+
+fn format_playlist_queue_badge(count: usize, locale: UiLocale) -> String {
+    match locale {
+        UiLocale::ZhCn => format!("队列 {count} 项"),
+        UiLocale::EnUs => format!("{count} Queued"),
+    }
+}
+
+fn format_finish_fallback_hint(minutes: u32, locale: UiLocale) -> String {
+    let mins = minutes.max(1);
+    match locale {
+        UiLocale::ZhCn => format!(
+            "视频壁纸将在播放完毕后立即切换下一张；静态图片与动态场景每 {mins} 分钟自动兜底轮换。"
+        ),
+        UiLocale::EnUs => format!(
+            "Video wallpapers advance immediately on playback end; static images and dynamic scenes fall back to every {mins}m."
+        ),
+    }
+}
+
+fn format_playlist_badge(
+    enabled: bool,
+    trigger: &str,
+    minutes: u32,
+    order: &str,
+    locale: UiLocale,
+) -> String {
+    if !enabled {
+        return tr(locale, "轮播：已关闭", "Rotation: Off").to_string();
+    }
+    let is_shuffle = PlaylistOrder::from_legacy(order) == PlaylistOrder::Shuffle;
+    if PlaylistTrigger::from_legacy(trigger) == PlaylistTrigger::Finished {
+        return match locale {
+            UiLocale::ZhCn => format!(
+                "播完切换 · {}",
+                if is_shuffle { "随机顺序" } else { "顺序播放" }
+            ),
+            UiLocale::EnUs => format!(
+                "On Finish · {}",
+                if is_shuffle { "Shuffle" } else { "Sequential" }
+            ),
+        };
+    }
+    match locale {
+        UiLocale::ZhCn => format!(
+            "每 {} 分钟 · {}",
+            minutes.max(1),
+            if is_shuffle { "随机顺序" } else { "顺序播放" }
+        ),
+        UiLocale::EnUs => format!(
+            "Every {}m · {}",
+            minutes.max(1),
+            if is_shuffle { "Shuffle" } else { "Sequential" }
+        ),
+    }
+}
+
+fn format_clear_playlist_confirm(
+    count: usize,
+    locale: UiLocale,
+) -> (&'static str, String, &'static str) {
+    match locale {
+        UiLocale::ZhCn => (
+            "清空壁纸播放列表",
+            format!(
+                "确定要移除轮播队列中的全部 {count} 项壁纸吗？仅清空播放列表，不会删除磁盘上的本地壁纸文件。"
+            ),
+            "确认清空",
+        ),
+        UiLocale::EnUs => (
+            "Clear Wallpaper Playlist",
+            format!(
+                "Remove all {count} queued wallpapers from the rotation playlist? Wallpaper files on disk will not be deleted."
+            ),
+            "Clear List",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use selandia_sys::WallpaperStateFile;
+
+    use super::*;
+
+    #[test]
+    fn playlist_toggle_single_source_and_badges_work_in_both_locales() {
+        let mut st = WallpaperStateFile::default();
+        assert!(!st.is_in_playlist("/tmp/a.mp4"));
+        assert_eq!(format_playlist_queue_badge(0, UiLocale::ZhCn), "队列 0 项");
+        assert_eq!(format_playlist_queue_badge(0, UiLocale::EnUs), "0 Queued");
+
+        assert!(st.toggle_playlist_item("/tmp/a.mp4", "live"));
+        assert!(st.is_in_playlist("/tmp/a.mp4"));
+        assert_eq!(
+            format_playlist_queue_badge(st.playlist.items.len(), UiLocale::ZhCn),
+            "队列 1 项"
+        );
+        assert_eq!(
+            format_playlist_queue_badge(st.playlist.items.len(), UiLocale::EnUs),
+            "1 Queued"
+        );
+
+        assert!(!st.toggle_playlist_item("/tmp/a.mp4", "live"));
+        assert!(!st.is_in_playlist("/tmp/a.mp4"));
+        assert!(st.playlist.items.is_empty());
+
+        let off_zh = format_playlist_badge(false, "timer", 15, "sequential", UiLocale::ZhCn);
+        assert_eq!(off_zh, "轮播：已关闭");
+        let fin_en = format_playlist_badge(true, "finished", 15, "shuffle", UiLocale::EnUs);
+        assert_eq!(fin_en, "On Finish · Shuffle");
+        let min_zh = format_playlist_badge(true, "timer", 30, "sequential", UiLocale::ZhCn);
+        assert_eq!(min_zh, "每 30 分钟 · 顺序播放");
+        assert!(format_finish_fallback_hint(15, UiLocale::ZhCn).contains("15 分钟"));
+        assert!(format_finish_fallback_hint(0, UiLocale::EnUs).contains("every 1m"));
+    }
+
+    #[test]
+    fn clear_playlist_confirm_copy_is_strictly_single_language() {
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let d_loc = match loc {
+                UiLocale::ZhCn => selandia_design::UiLocale::ZhCn,
+                UiLocale::EnUs => selandia_design::UiLocale::EnUs,
+            };
+            let (heading, body, accept) = format_clear_playlist_confirm(4, loc);
+            assert_eq!(
+                selandia_design::validate_single_language_copy(d_loc, heading),
+                Ok(())
+            );
+            assert_eq!(
+                selandia_design::validate_single_language_copy(d_loc, &body),
+                Ok(())
+            );
+            assert_eq!(
+                selandia_design::validate_single_language_copy(d_loc, accept),
+                Ok(())
+            );
+        }
+    }
+}
