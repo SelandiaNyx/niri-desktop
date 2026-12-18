@@ -51,6 +51,8 @@ pub const STUDIO_WINDOW_HEIGHT: i32 = 760;
 pub const LEFT_RAIL_WIDTH: i32 = 240;
 
 pub type ToggleJumpFn = Rc<dyn Fn(Option<&str>)>;
+type RefreshJumpLocaleFn = Rc<dyn Fn(UiLocale)>;
+type CloseJumpFn = Rc<dyn Fn()>;
 type ScreenshotStep = (&'static str, Box<dyn Fn(&StudioShell, &StudioRuntime)>);
 
 /// Human section groups of the navigation rail.
@@ -143,13 +145,32 @@ pub struct StudioShell {
     pub css_provider: gtk4::CssProvider,
     switch_tab_fn: Rc<dyn Fn(StudioTab)>,
     toggle_jump_fn: ToggleJumpFn,
+    close_jump_fn: CloseJumpFn,
     set_locale_fn: Rc<dyn Fn(UiLocale)>,
     apply_hydrated_fn: Rc<dyn Fn(StudioInitialData)>,
+    hydrated_once: Rc<Cell<bool>>,
+    pending_post_hydrate_card: Rc<RefCell<Option<(StudioTab, String)>>>,
 }
 
 impl StudioShell {
     pub fn switch_tab(&self, tab: StudioTab) {
         (self.switch_tab_fn)(tab);
+    }
+
+    /// Switch to `tab`, auto-reveal any owning in-page sub-tab, scroll to `card_id`, and flash
+    /// its highlight (preserving the jump across fast-init -> async hydration rebuilds).
+    pub fn navigate_to_card(&self, tab: StudioTab, card_id: &str) {
+        (self.close_jump_fn)();
+        (self.switch_tab_fn)(tab);
+        if !self.hydrated_once.get() {
+            *self.pending_post_hydrate_card.borrow_mut() = Some((tab, card_id.to_string()));
+        }
+        self.coord.scroll_and_flash_card(card_id);
+    }
+
+    /// Alias for [`Self::navigate_to_card`] supporting external deep-jump command buses.
+    pub fn jump_to_card(&self, tab: StudioTab, card_id: &str) {
+        self.navigate_to_card(tab, card_id);
     }
 
     pub fn open_jump_bar(&self, query: Option<&str>) {
@@ -550,7 +571,7 @@ pub fn build_studio_window(
     // ========================================================================
     let jump_catalog: Rc<RefCell<Vec<JumpItem>>> =
         Rc::new(RefCell::new(build_jump_catalog(&initial.keybinds)));
-    let (toggle_jump_fn, refresh_jump_locale_fn) = install_ctrl_k_jump_overlay(
+    let (toggle_jump_fn, refresh_jump_locale_fn, close_jump_fn) = install_ctrl_k_jump_overlay(
         &window,
         &overlay_host,
         &stack,
@@ -559,6 +580,9 @@ pub fn build_studio_window(
         &runtime.theme_state,
         Rc::clone(&switch_tab_fn),
     );
+    let hydrated_once = Rc::new(Cell::new(false));
+    let pending_post_hydrate_card: Rc<RefCell<Option<(StudioTab, String)>>> =
+        Rc::new(RefCell::new(None));
 
     let niri_badge_h = niri_badge.clone();
     let footer_ipc_h = footer_ipc_val.clone();
@@ -914,8 +938,12 @@ pub fn build_studio_window(
         let stack_h = stack.clone();
         let jump_cat_h = Rc::clone(&jump_catalog);
         let sw_h = Rc::clone(&switch_tab_fn);
+        let hydrated_h = Rc::clone(&hydrated_once);
+        let pending_card_h = Rc::clone(&pending_post_hydrate_card);
 
         Rc::new(move |hydrated: StudioInitialData| {
+            hydrated_h.set(true);
+            let pending_jump = pending_card_h.borrow_mut().take();
             if let Some(scale) = crate::runtime::primary_niri_output(
                 &hydrated.niri_outputs,
                 hydrated.primary_output_name.as_deref(),
@@ -942,6 +970,11 @@ pub fn build_studio_window(
 
             if !preserve_active {
                 rb_h();
+                if let Some((jtab, jcard)) = pending_jump
+                    && *coord_h.active_tab.borrow() == jtab
+                {
+                    coord_h.scroll_and_flash_card(&jcard);
+                }
                 return;
             }
 
@@ -1071,8 +1104,11 @@ pub fn build_studio_window(
         css_provider,
         switch_tab_fn,
         toggle_jump_fn,
+        close_jump_fn,
         set_locale_fn,
         apply_hydrated_fn,
+        hydrated_once,
+        pending_post_hydrate_card,
     }
 }
 
@@ -1119,7 +1155,7 @@ fn install_ctrl_k_jump_overlay(
     coord: &DomainCoordinator,
     theme_state: &Rc<RefCell<crate::runtime::ActiveThemeConfig>>,
     switch_tab_fn: Rc<dyn Fn(StudioTab)>,
-) -> (ToggleJumpFn, Rc<dyn Fn(UiLocale)>) {
+) -> (ToggleJumpFn, RefreshJumpLocaleFn, CloseJumpFn) {
     let init_loc = theme_state.borrow().locale;
 
     let scrim = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -1437,7 +1473,7 @@ fn install_ctrl_k_jump_overlay(
         let tj = Rc::clone(&toggle_fn);
         let sw = switch_tab_fn;
         let scrim_w = scrim;
-        let close_w = close_jump;
+        let close_w = Rc::clone(&close_jump);
         let stack_w = stack.clone();
 
         win_keys.connect_key_pressed(move |_, keyval, _, state| {
@@ -1485,7 +1521,7 @@ fn install_ctrl_k_jump_overlay(
         window.add_controller(win_keys);
     }
 
-    (toggle_fn, refresh_locale_fn)
+    (toggle_fn, refresh_locale_fn, close_jump)
 }
 
 /// Capture `window` to a pixel-exact PNG via `gtk4::WidgetPaintable` + GSK `render_texture` + `gdk4::Texture::save_to_png`.

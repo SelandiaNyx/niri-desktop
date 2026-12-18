@@ -440,9 +440,26 @@ pub(super) fn handle_media_or_capture_event(
             } else {
                 Some("eng".to_string())
             };
+            let delay_ms = if guard.omniray.window.is_visible() {
+                160
+            } else {
+                0
+            };
+            guard.backend.send(BackendCommand::RunScreenOcr {
+                preferred_lang: pref,
+                delay_ms,
+            });
+        }
+        UiEvent::TriggerColorPick => {
+            let guard = rc_coord.borrow();
+            let delay_ms = if guard.omniray.window.is_visible() {
+                160
+            } else {
+                0
+            };
             guard
                 .backend
-                .send(BackendCommand::RunScreenOcr { preferred_lang: pref });
+                .send(BackendCommand::RunColorPick { delay_ms });
         }
         UiEvent::ScreenRecordingChanged {
             active,
@@ -536,6 +553,55 @@ pub(super) fn handle_media_or_capture_event(
                         }
                     }
                 }
+                Err(err) => {
+                    if !err.contains("cancelled") {
+                        guard.osd.show_payload(&OsdPayload::Custom {
+                            icon: "dialog-warning-symbolic".to_string(),
+                            label: err,
+                            progress: None,
+                        });
+                    }
+                }
+            }
+        }
+        UiEvent::ColorPickFinished(res) => {
+            let mut guard = rc_coord.borrow_mut();
+            let loc = guard.model.locale();
+            match res {
+                Ok(Some((r, g, b))) => {
+                    let hex = format!("#{:02X}{:02X}{:02X}", r, g, b);
+                    if !guard.model.ephemeral {
+                        let json_path = selandia_sys::default_color_swatches_json_path();
+                        let _ = selandia_sys::record_picked_color_swatch(
+                            &guard.model.store,
+                            Some(&json_path),
+                            r,
+                            g,
+                            b,
+                            255,
+                        );
+                    }
+                    let bytes = hex.as_bytes().to_vec();
+                    guard.ingest_clipboard_bytes(
+                        "text/plain;charset=utf-8".to_string(),
+                        bytes.clone(),
+                    );
+                    guard.backend.send(BackendCommand::PublishClipboard {
+                        mime_type: "text/plain;charset=utf-8".to_string(),
+                        bytes,
+                        auto_paste_for_app: None,
+                    });
+                    let label = match loc {
+                        UiLocale::ZhCn => format!("已复制 {hex}（RGB {r}, {g}, {b}）"),
+                        UiLocale::EnUs => format!("Copied {hex} (RGB {r}, {g}, {b})"),
+                    };
+                    guard.osd.show_payload(&OsdPayload::Custom {
+                        icon: format!("color-swatch:{hex}"),
+                        label,
+                        progress: None,
+                    });
+                }
+                Ok(None) => {}
                 Err(err) => {
                     if !err.contains("cancelled") {
                         guard.osd.show_payload(&OsdPayload::Custom {

@@ -19,7 +19,8 @@ use gio::prelude::*;
 use gtk4::prelude::*;
 use selandia_design::{tr, validate_single_language_copy};
 use selandia_ipc::{
-    DaemonEvent, DockEdge, OsdPayload, PerfMode, ShellSurface, StudioTab, SurfaceAction, UiLocale,
+    DaemonEvent, DaemonRequest, DaemonResponse, DockEdge, ErrorCode, OsdPayload, PerfMode,
+    ShellSurface, StudioTab, SurfaceAction, UiLocale,
 };
 use selandia_sys::{
     AiSessionManager, BluetoothAdapterInfo, BluetoothDeviceInfo, BrightnessBackend,
@@ -33,6 +34,7 @@ use selandia_sys::{
 };
 use tokio::sync::{broadcast, mpsc};
 
+use super::ipc_dispatch::handle_ipc_request;
 use super::ui_events::handle_ui_event;
 use super::{STUDIO_APP_ID, ShellCoordinator, ThemeUpdateParams};
 use crate::backend::BackendHandle;
@@ -442,6 +444,17 @@ fn every_surface_widget_tree_obeys_strict_single_language_copy_in_zh_and_en() {
                         );
                     }
                 }
+            }
+            // Audit Omni-Ray in `>` Command & Settings Palette mode (all OS Actions + Studio Settings!)
+            omniray.set_mode_and_reset_query(OmniMode::Apps, true);
+            for palette_q in [">", ">net-vpn", ">锁屏"] {
+                omniray.set_query(palette_q, &model);
+                audited_strings += assert_surface_single_language(
+                    &format!("OmniRay({palette_q})"),
+                    locale,
+                    &omniray.window,
+                    &mut violations,
+                );
             }
 
             // Audit Notification Drawer in BOTH empty state AND populated card state + DND
@@ -1207,5 +1220,92 @@ fn four_way_dock_edge_reflow_studio_mod_i_and_notification_rules_are_exact() {
             UiEvent::WirelessBatteriesUpdated(WirelessBatterySnapshot::default()),
         );
         assert!(coord.borrow().model.wireless_batteries.devices.is_empty());
+
+        // 7. Verify Wave 5 Track 4: `OpenStudioCard` IPC dispatch, validation, Niri focus routing,
+        //    and Omni-Ray `UiEvent::OpenStudioCard` closing Omni-Ray cleanly!
+        while cmd_rx.try_recv().is_ok() {}
+        {
+            let mut guard = coord.borrow_mut();
+            guard.model.ephemeral = false;
+            guard.model.niri.connected = true;
+            guard.model.niri.windows.clear();
+        }
+        let resp_ok = handle_ipc_request(
+            &coord,
+            DaemonRequest::OpenStudioCard {
+                tab: StudioTab::PerformanceGaming,
+                card_id: "perf-scx-silicon".to_string(),
+            },
+        );
+        assert_eq!(
+            resp_ok,
+            DaemonResponse::SurfaceState {
+                surface: "selandia-studio".to_string(),
+                visible: true,
+            }
+        );
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BackendCommand::OpenStudioCard {
+                tab: StudioTab::PerformanceGaming,
+                ref card_id
+            }) if card_id == "perf-scx-silicon"
+        ));
+
+        let resp_bad = handle_ipc_request(
+            &coord,
+            DaemonRequest::OpenStudioCard {
+                tab: StudioTab::Home,
+                card_id: "INVALID/ID".to_string(),
+            },
+        );
+        assert!(matches!(
+            resp_bad,
+            DaemonResponse::Error {
+                code: ErrorCode::InvalidArgument,
+                ..
+            }
+        ));
+        assert!(cmd_rx.try_recv().is_err());
+
+        // When Studio window is open on Niri, OpenStudioCard also emits FocusWindow
+        coord.borrow_mut().model.niri.windows.insert(
+            777,
+            NiriWindow {
+                id: 777,
+                title: Some("Selandia Studio".to_string()),
+                app_id: Some(STUDIO_APP_ID.to_string()),
+                pid: Some(9010),
+                workspace_id: Some(1),
+                is_focused: false,
+                is_floating: false,
+                is_urgent: false,
+                layout: NiriWindowLayout::default(),
+                focus_timestamp: None,
+            },
+        );
+        handle_ui_event(&coord, UiEvent::SetOmniMode(OmniMode::Apps));
+        assert!(coord.borrow().is_omniray_open());
+        handle_ui_event(
+            &coord,
+            UiEvent::OpenStudioCard {
+                tab: StudioTab::NetworkRemote,
+                card_id: "net-vpn".to_string(),
+            },
+        );
+        assert!(!coord.borrow().is_omniray_open());
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BackendCommand::OpenStudioCard {
+                tab: StudioTab::NetworkRemote,
+                ref card_id
+            }) if card_id == "net-vpn"
+        ));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BackendCommand::FocusWindow(777))
+        ));
+
+        coord.borrow_mut().model.ephemeral = true;
     });
 }

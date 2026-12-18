@@ -13,7 +13,7 @@ pub use protocol::{
     DEFAULT_SOCKET_NAME, DaemonEvent, DaemonRequest, DaemonResponse, DockEdge, ErrorCode,
     MediaCommand, MonkeyAction, MonkeyProbeReport, OsdPayload, PROTOCOL_VERSION, PerfMode,
     RpcRequestEnvelope, RpcResponseEnvelope, ShellStateSnapshot, ShellSurface, StudioTab,
-    SurfaceAction, UiLocale, default_socket_path,
+    SurfaceAction, UiLocale, default_socket_path, is_valid_studio_card_id,
 };
 pub use transport::{
     IpcClient, IpcEventStream, IpcServerHandle, bind_unix_listener, spawn_ipc_server,
@@ -126,6 +126,10 @@ mod tests {
             DaemonRequest::SetClockTimezone {
                 sync_with_system: false,
                 timezone: Some("Asia/Shanghai".to_string()),
+            },
+            DaemonRequest::OpenStudioCard {
+                tab: StudioTab::PerformanceGaming,
+                card_id: "perf-scx-silicon".to_string(),
             },
         ];
 
@@ -250,6 +254,39 @@ mod tests {
             parsed,
             DaemonRequest::reload_theme_simple(Some("nyx_architectural".to_string()), Some(true))
         );
+    }
+
+    #[test]
+    fn open_studio_card_serializes_and_validates_card_id_cleanly() {
+        assert!(is_valid_studio_card_id("perf-scx-silicon"));
+        assert!(is_valid_studio_card_id("a_1-b"));
+        assert!(is_valid_studio_card_id(&"x".repeat(64)));
+        assert!(!is_valid_studio_card_id(""));
+        assert!(!is_valid_studio_card_id(&"x".repeat(65)));
+        assert!(!is_valid_studio_card_id("Perf-Upper"));
+        assert!(!is_valid_studio_card_id("bad/slash"));
+        assert!(!is_valid_studio_card_id("has space"));
+
+        let req = DaemonRequest::OpenStudioCard {
+            tab: StudioTab::NetworkRemote,
+            card_id: "net-vpn".to_string(),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains("\"open_studio_card\""));
+        assert!(json.contains("\"network_remote\""));
+        assert!(json.contains("\"net-vpn\""));
+        assert_eq!(serde_json::from_str::<DaemonRequest>(&json).unwrap(), req);
+
+        for codec in [WireCodec::Bincode, WireCodec::Json] {
+            let env = RpcRequestEnvelope {
+                request_id: 77,
+                request: req.clone(),
+            };
+            let frame = encode_frame_to_vec(codec, &env).unwrap();
+            let (decoded, _, _): (RpcRequestEnvelope, WireCodec, usize) =
+                decode_frame_from_slice(&frame).unwrap();
+            assert_eq!(decoded, env);
+        }
     }
 
     #[test]

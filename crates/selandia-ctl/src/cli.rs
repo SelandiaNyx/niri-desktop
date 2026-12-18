@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use selandia_design::{CornerProfile, EyeCareMode, find_preset};
 use selandia_ipc::{
     DaemonRequest, DockEdge, MediaCommand, MonkeyAction, OsdPayload, PerfMode, ShellSurface,
-    StudioTab, SurfaceAction, UiLocale,
+    StudioTab, SurfaceAction, UiLocale, is_valid_studio_card_id,
 };
 use thiserror::Error;
 
@@ -411,6 +411,173 @@ fn wrap_surface_or_default(
     match parse_surface_action_flag(cmd, rest)? {
         None => Ok(CliCommand::Rpc(default_req)),
         Some(action) => Ok(CliCommand::Rpc(DaemonRequest::Surface { surface, action })),
+    }
+}
+
+fn parse_studio_command(
+    cmd: &str,
+    preset_tab: Option<StudioTab>,
+    rest: &[String],
+) -> Result<CliCommand, CliParseError> {
+    let mut tab = preset_tab;
+    let mut card_id: Option<String> = None;
+    let mut action: Option<SurfaceAction> = None;
+    let mut i = 0usize;
+
+    while i < rest.len() {
+        let tok = rest[i].as_str();
+        match tok {
+            "--card" | "-c" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err(CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: "missing card ID after --card".to_string(),
+                    });
+                };
+                if !is_valid_studio_card_id(val) {
+                    return Err(CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: format!(
+                            "invalid card ID '{val}' (expected ^[a-z0-9_-]{{1,64}}$)"
+                        ),
+                    });
+                }
+                card_id = Some(val.clone());
+                i += 2;
+            }
+            _ if tok.starts_with("--card=") => {
+                let val = &tok["--card=".len()..];
+                if !is_valid_studio_card_id(val) {
+                    return Err(CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: format!(
+                            "invalid card ID '{val}' (expected ^[a-z0-9_-]{{1,64}}$)"
+                        ),
+                    });
+                }
+                card_id = Some(val.to_string());
+                i += 1;
+            }
+            "--tab" | "-t" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err(CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: "missing tab slug after --tab".to_string(),
+                    });
+                };
+                let parsed_tab = resolve_studio_tab_alias(val).ok_or_else(|| {
+                    CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: format!("unknown studio tab '{val}'"),
+                    }
+                })?;
+                if tab.is_some() {
+                    return Err(CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: "duplicate studio tab argument".to_string(),
+                    });
+                }
+                tab = Some(parsed_tab);
+                i += 2;
+            }
+            _ if tok.starts_with("--tab=") => {
+                let val = &tok["--tab=".len()..];
+                let parsed_tab = resolve_studio_tab_alias(val).ok_or_else(|| {
+                    CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: format!("unknown studio tab '{val}'"),
+                    }
+                })?;
+                if tab.is_some() {
+                    return Err(CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: "duplicate studio tab argument".to_string(),
+                    });
+                }
+                tab = Some(parsed_tab);
+                i += 1;
+            }
+            "toggle" | "--toggle" => {
+                if action.is_some() {
+                    return Err(CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: format!("unexpected duplicate surface action '{tok}'"),
+                    });
+                }
+                action = Some(SurfaceAction::Toggle);
+                i += 1;
+            }
+            "open" | "--open" => {
+                if action.is_some() {
+                    return Err(CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: format!("unexpected duplicate surface action '{tok}'"),
+                    });
+                }
+                action = Some(SurfaceAction::Open);
+                i += 1;
+            }
+            "close" | "--close" => {
+                if action.is_some() {
+                    return Err(CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: format!("unexpected duplicate surface action '{tok}'"),
+                    });
+                }
+                action = Some(SurfaceAction::Close);
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(CliParseError::InvalidArgument {
+                    command: cmd.to_string(),
+                    reason: format!("unknown studio option '{other}'"),
+                });
+            }
+            raw => {
+                if tab.is_none() {
+                    let parsed_tab = resolve_studio_tab_alias(raw).ok_or_else(|| {
+                        CliParseError::InvalidArgument {
+                            command: cmd.to_string(),
+                            reason: format!("unknown studio tab '{raw}'"),
+                        }
+                    })?;
+                    tab = Some(parsed_tab);
+                    i += 1;
+                } else {
+                    return Err(CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: format!("unexpected trailing argument '{raw}'"),
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(cid) = card_id {
+        if matches!(action, Some(SurfaceAction::Close | SurfaceAction::Toggle)) {
+            return Err(CliParseError::InvalidArgument {
+                command: cmd.to_string(),
+                reason: "--card cannot be combined with close or toggle".to_string(),
+            });
+        }
+        let Some(target_tab) = tab else {
+            return Err(CliParseError::InvalidArgument {
+                command: cmd.to_string(),
+                reason: "--card requires a Studio <tab> (e.g. studio performance-gaming --card perf-scx-silicon)".to_string(),
+            });
+        };
+        return Ok(CliCommand::Rpc(DaemonRequest::OpenStudioCard {
+            tab: target_tab,
+            card_id: cid,
+        }));
+    }
+
+    match action {
+        None => Ok(CliCommand::Rpc(DaemonRequest::Studio(tab))),
+        Some(act) => Ok(CliCommand::Rpc(DaemonRequest::Surface {
+            surface: ShellSurface::Studio(tab),
+            action: act,
+        })),
     }
 }
 
@@ -1114,15 +1281,7 @@ fn parse_u64_flexible(cmd: &str, flag: &str, raw: &str) -> Result<u64, CliParseE
 
 fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseError> {
     if let Some(tab) = parse_direct_studio_subcommand(cmd) {
-        if !rest.is_empty() {
-            return wrap_surface_or_default(
-                cmd,
-                rest,
-                ShellSurface::Studio(Some(tab)),
-                DaemonRequest::Studio(Some(tab)),
-            );
-        }
-        return Ok(CliCommand::Rpc(DaemonRequest::Studio(Some(tab))));
+        return parse_studio_command(cmd, Some(tab), rest);
     }
 
     match cmd {
@@ -1186,25 +1345,7 @@ fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseEr
             ShellSurface::AiDrawer,
             DaemonRequest::AiDrawer,
         ),
-        "studio" | "control" => {
-            let tab = match rest.first().map(String::as_str) {
-                None | Some("open") | Some("--open") | Some("toggle") | Some("--toggle")
-                | Some("close") | Some("--close") => None,
-                Some(raw) => Some(resolve_studio_tab_alias(raw).ok_or_else(|| {
-                    CliParseError::InvalidArgument {
-                        command: cmd.to_string(),
-                        reason: format!("unknown studio tab '{raw}'"),
-                    }
-                })?),
-            };
-            let action_slice = if tab.is_some() { &rest[1..] } else { rest };
-            wrap_surface_or_default(
-                cmd,
-                action_slice,
-                ShellSurface::Studio(tab),
-                DaemonRequest::Studio(tab),
-            )
-        }
+        "studio" | "control" => parse_studio_command(cmd, None, rest),
         "notifications" | "notification-toggle" => wrap_surface_or_default(
             cmd,
             rest,
@@ -1636,7 +1777,7 @@ SURFACES & 10 STUDIO DOMAINS:
   clipboard-clear                       Clear unpinned clipboard history (Mod+Shift+V)
   ai [open|close|toggle]                Toggle AI Assistant Drawer (Mod+A)
   quick [open|close|toggle]             Toggle Quick Control Deck (Mod+Shift+A)
-  control | studio [tab]                Toggle Selandia Studio (Mod+I), landing on the Overview
+  control | studio [tab] [--card <id>] Toggle Selandia Studio (Mod+I), or jump directly to a card
     Pages:   home (overview), appearance, wallpapers, display-input, audio-capture, network-remote,
              performance-gaming, storage-services, packages-security,
              notifications-keybinds, configs-audit
@@ -1689,7 +1830,7 @@ Selandia Nyx 原生桌面命令行控制器
   clipboard-clear 清空未固定剪贴板记录 (Mod+Shift+V)
   ai              切换 AI 助手侧栏 (Mod+A)
   quick           切换快捷控制面板 (Mod+Shift+A)
-  studio          打开 Studio 系统设置工作台 (Mod+I)
+  studio          打开 Studio 系统设置工作台或直达指定设置卡片 (Mod+I)
   notifications   切换通知与日历抽屉 (Mod+N)
   dnd             切换勿扰模式
   power           打开电源会话菜单 (Ctrl+Alt+Delete)

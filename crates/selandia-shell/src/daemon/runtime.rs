@@ -291,6 +291,7 @@ pub fn run_self_test() -> Result<(), String> {
     }
 
     let _ = default_preset();
+    crate::surfaces::omniray::audit_command_catalog_copy()?;
     Ok(())
 }
 

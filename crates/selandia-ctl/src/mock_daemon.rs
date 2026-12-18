@@ -1076,5 +1076,19 @@ async fn handle_mock_request(
                 message: format!("clock_sync_system_tz={sync_with_system}"),
             }
         }
+        DaemonRequest::OpenStudioCard { tab, card_id } => {
+            if !selandia_ipc::is_valid_studio_card_id(&card_id) {
+                return DaemonResponse::Error {
+                    code: ErrorCode::InvalidArgument,
+                    message: format!("invalid Studio card_id '{card_id}'"),
+                };
+            }
+            let visible = guard
+                .set_surface_visibility(&ShellSurface::Studio(Some(tab)), SurfaceAction::Open);
+            DaemonResponse::SurfaceState {
+                surface: "selandia-studio".to_string(),
+                visible,
+            }
+        }
     }
 }

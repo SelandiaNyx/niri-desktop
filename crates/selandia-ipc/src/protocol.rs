@@ -388,6 +388,15 @@ impl StudioTab {
     }
 }
 
+/// Validate a Studio deep-jump card identifier against `^[a-z0-9_-]{1,64}$`.
+pub fn is_valid_studio_card_id(card_id: &str) -> bool {
+    let len = card_id.len();
+    (1..=64).contains(&len)
+        && card_id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
 /// 4-stage hardware performance profile orchestrated across PPD, Niri VRR, PipeWire quantum, and DND.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -755,6 +764,11 @@ pub enum DaemonRequest {
         sync_with_system: bool,
         #[serde(default)]
         timezone: Option<String>,
+    },
+    /// Open or focus `selandia-studio`, switch to `tab`, reveal any owning subtab, and highlight `card_id`.
+    OpenStudioCard {
+        tab: StudioTab,
+        card_id: String,
     },
 }
 

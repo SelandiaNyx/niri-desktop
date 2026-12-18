@@ -1451,4 +1451,74 @@ mod tests {
         srv.abort();
         let _ = std::fs::remove_dir_all(&unique);
     }
+
+    #[tokio::test]
+    async fn studio_card_cli_parsing_validation_and_ipc_routing() {
+        assert_eq!(
+            parse_cli_request(["studio", "performance-gaming", "--card", "perf-scx-silicon"])
+                .unwrap(),
+            DaemonRequest::OpenStudioCard {
+                tab: StudioTab::PerformanceGaming,
+                card_id: "perf-scx-silicon".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_cli_request([
+                "studio",
+                "--tab=network-remote",
+                "--card=net-vpn"
+            ])
+            .unwrap(),
+            DaemonRequest::OpenStudioCard {
+                tab: StudioTab::NetworkRemote,
+                card_id: "net-vpn".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_cli_request(["appearance", "--card", "appearance-fonts-themes"]).unwrap(),
+            DaemonRequest::OpenStudioCard {
+                tab: StudioTab::Appearance,
+                card_id: "appearance-fonts-themes".to_string(),
+            }
+        );
+
+        // Invalid card_id (uppercase / slashes / empty / >64 chars) and missing tab rejected cleanly
+        assert!(parse_cli_request(["studio", "home", "--card", "BadUpper"]).is_err());
+        assert!(parse_cli_request(["studio", "home", "--card", "bad/path"]).is_err());
+        assert!(parse_cli_request(["studio", "home", "--card="]).is_err());
+        assert!(parse_cli_request(["studio", "home", "--card", &"x".repeat(65)]).is_err());
+        assert!(parse_cli_request(["studio", "--card", "perf-scx-silicon"]).is_err());
+        assert!(parse_cli_request(["studio", "home", "--card", "home-overview", "close"]).is_err());
+
+        let harness = MockShellHarness::spawn(false, FaultInjection::default()).await;
+        let mut client = IpcClient::connect(&harness.socket_path).await.unwrap();
+        let resp = client
+            .call(DaemonRequest::OpenStudioCard {
+                tab: StudioTab::StorageServices,
+                card_id: "boot-kernels".to_string(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            resp,
+            DaemonResponse::SurfaceState {
+                surface: "selandia-studio".to_string(),
+                visible: true,
+            }
+        );
+        let bad = client
+            .call(DaemonRequest::OpenStudioCard {
+                tab: StudioTab::Home,
+                card_id: "INVALID/ID".to_string(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            bad,
+            DaemonResponse::Error {
+                code: ErrorCode::InvalidArgument,
+                ..
+            }
+        ));
+    }
 }

@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, LayerShell};
-use selandia_ipc::{DaemonEvent, ShellSurface, SurfaceAction};
+use selandia_ipc::{DaemonEvent, ShellSurface, StudioTab, SurfaceAction};
 
 use super::theme_engine::schedule_deferred_theme_housekeeping;
 use super::{STUDIO_APP_ID, ShellCoordinator};
@@ -472,6 +472,39 @@ impl ShellCoordinator {
             };
             Some(("selandia-omniray", seq, win, delay))
         }
+    }
+
+    /// Open or focus Selandia Studio and deep-jump directly to `(tab, card_id)`.
+    pub fn open_studio_card(
+        rc_self: &Rc<RefCell<Self>>,
+        tab: StudioTab,
+        card_id: String,
+        spawn_studio_process: bool,
+    ) -> bool {
+        let mut this = rc_self.borrow_mut();
+        if spawn_studio_process {
+            this.backend.send(BackendCommand::OpenStudioCard { tab, card_id });
+        }
+        if !this.model.ephemeral
+            && this.model.niri.connected
+            && let Some(w) = this
+                .model
+                .niri
+                .windows
+                .values()
+                .find(|w| w.app_id.as_deref() == Some(STUDIO_APP_ID))
+        {
+            this.backend.send(BackendCommand::FocusWindow(w.id));
+        }
+
+        this.studio_logical_open = true;
+        this.open_interactive.insert("selandia-studio".to_string());
+        this.sync_snapshot_surfaces();
+        let _ = this.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
+            surface: "selandia-studio".to_string(),
+            visible: true,
+        });
+        true
     }
 
     /// Open, close, or toggle any interactive or OSD surface cleanly.

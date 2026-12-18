@@ -26,7 +26,7 @@ use gtk4::prelude::*;
 use selandia_design::{
     ColorMode, CornerProfile, EyeCareMode, all_presets, validate_single_language_copy,
 };
-use selandia_ipc::{StudioTab, UiLocale};
+use selandia_ipc::{StudioTab, UiLocale, is_valid_studio_card_id};
 
 use crate::i18n_helpers::audit_widget_tree_single_language;
 use crate::runtime::StudioRuntime;
@@ -170,12 +170,13 @@ pub const STUDIO_DOMAINS: [StudioDomainDescriptor; 11] = [
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StudioCliArgs {
     pub initial_tab: Option<StudioTab>,
+    pub initial_card: Option<String>,
     pub self_test: bool,
     pub render_screenshots: Option<PathBuf>,
     pub help: bool,
 }
 
-/// Parse `selandia-studio [tab-slug] [--self-test] [--render-screenshots <dir>]`.
+/// Parse `selandia-studio [tab-slug] [--tab <slug>] [--card <card_id>] [--self-test] [--render-screenshots <dir>]`.
 pub fn parse_studio_cli<I, S>(args: I) -> Result<StudioCliArgs, String>
 where
     I: IntoIterator<Item = S>,
@@ -208,6 +209,18 @@ where
                     .ok_or_else(|| "missing <tab-slug> after --tab".to_string())?;
                 out.initial_tab = Some(resolve_tab_slug(slug.as_ref())?);
             }
+            "--card" | "-c" => {
+                let card = iter
+                    .next()
+                    .ok_or_else(|| "missing <card-id> after --card".to_string())?;
+                let trimmed = card.as_ref().trim();
+                if !is_valid_studio_card_id(trimmed) {
+                    return Err(format!(
+                        "invalid card ID '{trimmed}' (expected ^[a-z0-9_-]{{1,64}}$)"
+                    ));
+                }
+                out.initial_card = Some(trimmed.to_string());
+            }
             other if other.starts_with("--render-screenshots=") => {
                 let dir = other.trim_start_matches("--render-screenshots=");
                 out.render_screenshots = Some(PathBuf::from(dir));
@@ -215,6 +228,15 @@ where
             other if other.starts_with("--tab=") => {
                 let slug = other.trim_start_matches("--tab=");
                 out.initial_tab = Some(resolve_tab_slug(slug)?);
+            }
+            other if other.starts_with("--card=") => {
+                let card = other.trim_start_matches("--card=").trim();
+                if !is_valid_studio_card_id(card) {
+                    return Err(format!(
+                        "invalid card ID '{card}' (expected ^[a-z0-9_-]{{1,64}}$)"
+                    ));
+                }
+                out.initial_card = Some(card.to_string());
             }
             other if other.starts_with('-') => {
                 return Err(format!("unknown flag '{other}'"));
@@ -226,6 +248,20 @@ where
     }
 
     Ok(out)
+}
+
+/// Resolve the owning [`StudioTab`] for a registered card anchor ID from the search jump catalog.
+pub fn resolve_card_tab(card_id: &str) -> Option<StudioTab> {
+    build_jump_catalog(&[])
+        .into_iter()
+        .find_map(|item| match item.action {
+            crate::search_jump::JumpAction::NavigateCard { tab, card_id: id }
+                if id == card_id =>
+            {
+                Some(tab)
+            }
+            _ => None,
+        })
 }
 
 pub fn resolve_tab_slug(slug: &str) -> Result<StudioTab, String> {
@@ -497,24 +533,33 @@ fn spawn_or_present_interactive_shell(
     adw_app: &libadwaita::Application,
     active_shell_slot: &Rc<RefCell<Option<StudioShell>>>,
     requested_tab: Option<StudioTab>,
+    requested_card: Option<&str>,
     fallback_tab: StudioTab,
 ) {
+    let resolved_tab = requested_tab.or_else(|| requested_card.and_then(resolve_card_tab));
     if let Some(existing_shell) = active_shell_slot.borrow().clone()
         && adw_app.active_window().is_some()
     {
-        if let Some(tab) = requested_tab {
+        if let Some(card_id) = requested_card {
+            let target_tab =
+                resolved_tab.unwrap_or_else(|| *existing_shell.coord.active_tab.borrow());
+            existing_shell.navigate_to_card(target_tab, card_id);
+        } else if let Some(tab) = resolved_tab {
             existing_shell.switch_tab(tab);
         }
         existing_shell.window.present();
         return;
     }
 
-    let target_tab = requested_tab.unwrap_or(fallback_tab);
+    let target_tab = resolved_tab.unwrap_or(fallback_tab);
 
     // Non-blocking `<10ms` baseline load -> immediate `<60ms` window presentation!
     let (runtime, fast_initial) = StudioRuntime::initialize_fast(false);
     let shell = build_studio_window(Some(adw_app), &runtime, &fast_initial, target_tab);
     shell.window.present();
+    if let Some(card_id) = requested_card {
+        shell.navigate_to_card(target_tab, card_id);
+    }
 
     {
         let slot_clear = Rc::clone(active_shell_slot);
@@ -537,7 +582,7 @@ fn spawn_or_present_interactive_shell(
 pub fn run_studio(args: StudioCliArgs) -> Result<(), String> {
     if args.help {
         println!(
-            "Usage: selandia-studio [tab-slug] [--self-test] [--render-screenshots <dir>]\n\
+            "Usage: selandia-studio [tab-slug] [--tab <slug>] [--card <card_id>] [--self-test] [--render-screenshots <dir>]\n\
              Pages: home (default) | appearance | wallpapers | display-input | audio-capture | network-remote | performance-gaming | storage-services | packages-security | notifications-keybinds | configs-audit"
         );
         return Ok(());
@@ -547,8 +592,11 @@ pub fn run_studio(args: StudioCliArgs) -> Result<(), String> {
         return run_self_test();
     }
 
-    // No slug -> land on the flagship `Home` overview so beginners never start inside a deep domain.
-    let default_tab = args.initial_tab.unwrap_or(StudioTab::Home);
+    // No slug -> land on the flagship `Home` overview (or infer owning tab when `--card` is passed).
+    let default_tab = args
+        .initial_tab
+        .or_else(|| args.initial_card.as_deref().and_then(resolve_card_tab))
+        .unwrap_or(StudioTab::Home);
 
     // Screenshot mode runs non-uniquely with pre-hydrated data for deterministic 12-frame capture.
     if let Some(out_dir) = args.render_screenshots {
@@ -571,7 +619,7 @@ pub fn run_studio(args: StudioCliArgs) -> Result<(), String> {
         return Ok(());
     }
 
-    // Interactive single-instance mode with remote `[tab-slug]` handoff (`HANDLES_COMMAND_LINE`)
+    // Interactive single-instance mode with remote `[tab-slug] [--card <id>]` handoff (`HANDLES_COMMAND_LINE`)
     let app = libadwaita::Application::builder()
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
@@ -594,6 +642,7 @@ pub fn run_studio(args: StudioCliArgs) -> Result<(), String> {
                         adw_app,
                         &slot_cmd,
                         parsed.initial_tab,
+                        parsed.initial_card.as_deref(),
                         default_tab,
                     );
                     glib::ExitCode::SUCCESS
@@ -608,8 +657,15 @@ pub fn run_studio(args: StudioCliArgs) -> Result<(), String> {
 
     {
         let slot_act = Rc::clone(&active_shell);
+        let card_act = args.initial_card.clone();
         app.connect_activate(move |adw_app| {
-            spawn_or_present_interactive_shell(adw_app, &slot_act, None, default_tab);
+            spawn_or_present_interactive_shell(
+                adw_app,
+                &slot_act,
+                None,
+                card_act.as_deref(),
+                default_tab,
+            );
         });
     }
 
@@ -690,6 +746,53 @@ mod tests {
             .unwrap();
         assert_eq!(a3.render_screenshots, Some(PathBuf::from("/tmp/nyx-shots")));
         assert_eq!(a3.initial_tab, Some(StudioTab::AudioCapture));
+
+        let a4 =
+            parse_studio_cli(["--tab", "performance-gaming", "--card", "perf-scx-silicon"])
+                .unwrap();
+        assert_eq!(a4.initial_tab, Some(StudioTab::PerformanceGaming));
+        assert_eq!(a4.initial_card.as_deref(), Some("perf-scx-silicon"));
+
+        let a5 = parse_studio_cli(["--card=net-vpn"]).unwrap();
+        assert_eq!(a5.initial_tab, None);
+        assert_eq!(a5.initial_card.as_deref(), Some("net-vpn"));
+        assert_eq!(resolve_card_tab("net-vpn"), Some(StudioTab::NetworkRemote));
+        assert_eq!(
+            resolve_card_tab("perf-scx-silicon"),
+            Some(StudioTab::PerformanceGaming)
+        );
+
+        assert!(parse_studio_cli(["--card", "BadUpper"]).is_err());
+        assert!(parse_studio_cli(["--card", "../escape"]).is_err());
+        assert!(parse_studio_cli(["--card="]).is_err());
+    }
+
+    #[test]
+    fn studio_shell_navigate_to_card_switches_tab_and_survives_hydration() {
+        if libadwaita::init().is_err() {
+            return;
+        }
+        let (runtime, fast_initial) = StudioRuntime::initialize_fast(true);
+        let shell = build_studio_window(None, &runtime, &fast_initial, StudioTab::Home);
+        shell.navigate_to_card(StudioTab::PerformanceGaming, "perf-scx-silicon");
+        assert_eq!(
+            *shell.coord.active_tab.borrow(),
+            StudioTab::PerformanceGaming
+        );
+        assert_eq!(
+            shell.stack.visible_child_name().as_deref(),
+            Some("performance-gaming")
+        );
+        assert!(shell.coord.has_card("perf-scx-silicon"));
+
+        let (_, hydrated) = StudioRuntime::initialize(true);
+        shell.apply_hydrated_data(hydrated);
+        assert_eq!(
+            *shell.coord.active_tab.borrow(),
+            StudioTab::PerformanceGaming
+        );
+        assert!(shell.coord.has_card("perf-scx-silicon"));
+        shell.window.close();
     }
 
     #[test]

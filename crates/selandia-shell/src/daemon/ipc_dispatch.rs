@@ -31,7 +31,7 @@ use std::time::Instant;
 use gtk4::prelude::*;
 use selandia_ipc::{
     DaemonEvent, DaemonRequest, DaemonResponse, ErrorCode, MonkeyAction, PROTOCOL_VERSION,
-    ShellSurface, SurfaceAction, UiLocale,
+    ShellSurface, SurfaceAction, UiLocale, is_valid_studio_card_id,
 };
 use selandia_sys::LanguageConfigFile;
 use tokio::sync::oneshot;
@@ -121,6 +121,22 @@ pub(super) fn handle_ipc_request(
         }
         DaemonRequest::Studio(tab) => {
             toggle_surface_ipc(rc_coord, ShellSurface::Studio(tab), "selandia-studio", true)
+        }
+        DaemonRequest::OpenStudioCard { tab, card_id } => {
+            if !is_valid_studio_card_id(&card_id) {
+                DaemonResponse::Error {
+                    code: ErrorCode::InvalidArgument,
+                    message: format!(
+                        "invalid Studio card_id '{card_id}' (expected ^[a-z0-9_-]{{1,64}}$)"
+                    ),
+                }
+            } else {
+                let visible = ShellCoordinator::open_studio_card(rc_coord, tab, card_id, true);
+                DaemonResponse::SurfaceState {
+                    surface: "selandia-studio".to_string(),
+                    visible,
+                }
+            }
         }
         DaemonRequest::Notifications => toggle_surface_ipc(
             rc_coord,

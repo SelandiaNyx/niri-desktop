@@ -210,6 +210,10 @@ pub enum UiEvent {
     BarToggle,
     SetDockEdge(DockEdge),
     SetLocale(UiLocale),
+    OpenStudioCard {
+        tab: StudioTab,
+        card_id: String,
+    },
 
     // Niri workspace & window commands
     FocusWorkspaceId(u64),
@@ -261,6 +265,7 @@ pub enum UiEvent {
     MediaControl(MediaCommand),
     ToggleScreenRecord,
     TriggerOcrCapture,
+    TriggerColorPick,
 
     // App launching & Clipboard actions
     LaunchDesktopApp {
@@ -419,6 +424,7 @@ pub enum UiEvent {
         error: Option<String>,
     },
     OcrCaptureFinished(Result<OcrOutcome, String>),
+    ColorPickFinished(Result<Option<(u8, u8, u8)>, String>),
     WallpaperBackdropUpdated {
         image_path: Option<PathBuf>,
         external_active: bool,
@@ -487,6 +493,10 @@ pub enum BackendCommand {
 
     WriteCrossAppTheme(Box<ResolvedTheme>),
     OpenStudio(Option<StudioTab>),
+    OpenStudioCard {
+        tab: StudioTab,
+        card_id: String,
+    },
     CloseStudio,
     ExecutePower(PowerActionKind),
     AuthenticatePolkit {
@@ -504,6 +514,10 @@ pub enum BackendCommand {
     ToggleScreenRecord,
     RunScreenOcr {
         preferred_lang: Option<String>,
+        delay_ms: u64,
+    },
+    RunColorPick {
+        delay_ms: u64,
     },
 
     TrayActivate {

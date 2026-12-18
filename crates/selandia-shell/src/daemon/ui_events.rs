@@ -276,6 +276,20 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                 });
             schedule_deferred_theme_housekeeping(rc_coord);
         }
+        UiEvent::OpenStudioCard { tab, card_id } => {
+            if !selandia_ipc::is_valid_studio_card_id(&card_id) {
+                return;
+            }
+            if rc_coord.borrow().is_omniray_open() {
+                let _ = ShellCoordinator::set_surface_visibility(
+                    rc_coord,
+                    &ShellSurface::Launcher,
+                    SurfaceAction::Close,
+                    false,
+                );
+            }
+            let _ = ShellCoordinator::open_studio_card(rc_coord, tab, card_id, true);
+        }
         UiEvent::FocusWorkspaceId(id) => {
             let mut guard = rc_coord.borrow_mut();
             guard.model.snapshot.active_workspace_id = Some(id);
@@ -574,12 +588,14 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             handle_wallpaper_ui_event(rc_coord, ev);
         }
 
-        // Media, hardware screen recording & OCR capture pipeline
+        // Media, hardware screen recording & OCR / ColorPick capture pipeline
         ev @ (UiEvent::MediaControl(_)
         | UiEvent::ToggleScreenRecord
         | UiEvent::TriggerOcrCapture
+        | UiEvent::TriggerColorPick
         | UiEvent::ScreenRecordingChanged { .. }
-        | UiEvent::OcrCaptureFinished(_)) => {
+        | UiEvent::OcrCaptureFinished(_)
+        | UiEvent::ColorPickFinished(_)) => {
             handle_media_or_capture_event(rc_coord, ev);
         }
 

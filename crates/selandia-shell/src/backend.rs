@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use selandia_design::{ThemeTargetPaths, write_cross_app_themes};
-use selandia_ipc::{PerfMode, StudioTab};
+use selandia_ipc::{PerfMode, StudioTab, is_valid_studio_card_id};
 use selandia_sys::{
     AiStreamEvent, AspectCategory, AudioController, AudioSnapshot, BluetoothSnapshot, BluezClient,
     BrightnessBackend, BrightnessController, HardwareMonitor, InhibitGuard, LogindManager,
@@ -1223,59 +1223,25 @@ async fn run_backend_worker(
                         }
                     }
                     BackendCommand::OpenStudio(tab_opt) => {
-                        if !ephemeral {
-                            let running_pid = active_studio_pid.load(Ordering::SeqCst);
-                            if running_pid == 0 {
-                                if let Some(mut ch) = spawn_studio_child(tab_opt) {
-                                    let pid = ch.id().unwrap_or(0);
-                                    active_studio_pid.store(pid, Ordering::SeqCst);
-                                    let (kill_tx, kill_rx) = oneshot::channel::<()>();
-                                    studio_kill_tx = Some(kill_tx);
-
-                                    let pid_slot = Arc::clone(&active_studio_pid);
-                                    let ui_tx_exit = ui_tx.clone();
-                                    tokio::spawn(async move {
-                                        tokio::select! {
-                                            _ = ch.wait() => {}
-                                            _ = kill_rx => {
-                                                if pid > 0 {
-                                                    // SAFETY: `pid` is our live child process and has not been reaped yet.
-                                                    unsafe {
-                                                        let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
-                                                    }
-                                                }
-                                                let exited = tokio::time::timeout(
-                                                    Duration::from_millis(800),
-                                                    ch.wait(),
-                                                )
-                                                .await;
-                                                if exited.is_err() {
-                                                    let _ = ch.kill().await;
-                                                    let _ = ch.wait().await;
-                                                }
-                                            }
-                                        }
-                                        let _ = pid_slot.compare_exchange(
-                                            pid,
-                                            0,
-                                            Ordering::SeqCst,
-                                            Ordering::SeqCst,
-                                        );
-                                        let _ = ui_tx_exit.send(UiEvent::StudioProcessExited {
-                                            pid: (pid > 0).then_some(pid),
-                                        });
-                                    });
-                                } else {
-                                    let _ = ui_tx.send(UiEvent::StudioProcessExited { pid: None });
-                                }
-                            } else {
-                                // Single-instance GApplication re-activation (switches tab & presents window)
-                                if let Some(mut fwd) = spawn_studio_child(tab_opt) {
-                                    tokio::spawn(async move {
-                                        let _ = fwd.wait().await;
-                                    });
-                                }
-                            }
+                        launch_or_activate_studio(
+                            ephemeral,
+                            tab_opt,
+                            None,
+                            &active_studio_pid,
+                            &mut studio_kill_tx,
+                            &ui_tx,
+                        );
+                    }
+                    BackendCommand::OpenStudioCard { tab, card_id } => {
+                        if is_valid_studio_card_id(&card_id) {
+                            launch_or_activate_studio(
+                                ephemeral,
+                                Some(tab),
+                                Some(&card_id),
+                                &active_studio_pid,
+                                &mut studio_kill_tx,
+                                &ui_tx,
+                            );
                         }
                     }
                     BackendCommand::CloseStudio => {
@@ -1497,14 +1463,35 @@ async fn run_backend_worker(
                             }
                         }
                     }
-                    BackendCommand::RunScreenOcr { preferred_lang } => {
+                    BackendCommand::RunScreenOcr {
+                        preferred_lang,
+                        delay_ms,
+                    } => {
                         if !ephemeral {
                             let ui_ocr = ui_tx.clone();
                             tokio::spawn(async move {
+                                if delay_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                }
                                 let res = run_screen_ocr(preferred_lang.as_deref(), true)
                                     .await
                                     .map_err(|e| e.to_string());
                                 let _ = ui_ocr.send(UiEvent::OcrCaptureFinished(res));
+                            });
+                        }
+                    }
+                    BackendCommand::RunColorPick { delay_ms } => {
+                        if !ephemeral {
+                            let ui_cp = ui_tx.clone();
+                            tokio::spawn(async move {
+                                if delay_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                }
+                                let res = match NiriClient::from_env() {
+                                    Ok(client) => client.pick_color().await.map_err(|e| e.to_string()),
+                                    Err(e) => Err(e.to_string()),
+                                };
+                                let _ = ui_cp.send(UiEvent::ColorPickFinished(res));
                             });
                         }
                     }
@@ -2286,11 +2273,72 @@ fn spawn_session_locker_detached(
     }
 }
 
-fn spawn_studio_child(tab: Option<StudioTab>) -> Option<Child> {
+fn launch_or_activate_studio(
+    ephemeral: bool,
+    tab_opt: Option<StudioTab>,
+    card_id: Option<&str>,
+    active_studio_pid: &Arc<AtomicU32>,
+    studio_kill_tx: &mut Option<oneshot::Sender<()>>,
+    ui_tx: &mpsc::UnboundedSender<UiEvent>,
+) {
+    if ephemeral {
+        return;
+    }
+    let running_pid = active_studio_pid.load(Ordering::SeqCst);
+    if running_pid == 0 {
+        if let Some(mut ch) = spawn_studio_child(tab_opt, card_id) {
+            let pid = ch.id().unwrap_or(0);
+            active_studio_pid.store(pid, Ordering::SeqCst);
+            let (kill_tx, kill_rx) = oneshot::channel::<()>();
+            *studio_kill_tx = Some(kill_tx);
+
+            let pid_slot = Arc::clone(active_studio_pid);
+            let ui_tx_exit = ui_tx.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = ch.wait() => {}
+                    _ = kill_rx => {
+                        if pid > 0 {
+                            // SAFETY: `pid` is our live child process and has not been reaped yet.
+                            unsafe {
+                                let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                            }
+                        }
+                        let exited = tokio::time::timeout(
+                            Duration::from_millis(800),
+                            ch.wait(),
+                        )
+                        .await;
+                        if exited.is_err() {
+                            let _ = ch.kill().await;
+                            let _ = ch.wait().await;
+                        }
+                    }
+                }
+                let _ = pid_slot.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+                let _ = ui_tx_exit.send(UiEvent::StudioProcessExited {
+                    pid: (pid > 0).then_some(pid),
+                });
+            });
+        } else {
+            let _ = ui_tx.send(UiEvent::StudioProcessExited { pid: None });
+        }
+    } else if let Some(mut fwd) = spawn_studio_child(tab_opt, card_id) {
+        // Single-instance GApplication re-activation (switches tab / deep-jumps card & presents window)
+        tokio::spawn(async move {
+            let _ = fwd.wait().await;
+        });
+    }
+}
+
+fn spawn_studio_child(tab: Option<StudioTab>, card_id: Option<&str>) -> Option<Child> {
     let bin = resolve_sibling_or_path_binary("selandia-studio")?;
     let mut cmd = Command::new(bin);
     if let Some(t) = tab {
-        cmd.arg(t.as_slug());
+        cmd.args(["--tab", t.as_slug()]);
+    }
+    if let Some(cid) = card_id.filter(|c| is_valid_studio_card_id(c)) {
+        cmd.args(["--card", cid]);
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
