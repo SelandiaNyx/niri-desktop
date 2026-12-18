@@ -1,0 +1,558 @@
+//! Unix socket IPC `DaemonRequest` -> `DaemonResponse` dispatcher and live GTK4 `MonkeyProbe`
+//! executor running deterministically on the GTK4 main thread.
+//!
+//! ## What This Module Owns
+//! - [`MainLoopIpcCall`]: correlated request + `oneshot` reply channel sent from Tokio IPC tasks
+//!   onto the GTK4 main loop.
+//! - `handle_ipc_request`: handles every [`DaemonRequest`] variant (`Ping`, surface toggles,
+//!   clipboard/notification clearing, `PerfCycle`/`PerfSet`, `ReloadTheme`, `SetDockEdge`,
+//!   `SetLocale`, `Wallpaper*`, `ScreenRecordToggle`, `OcrCapture`, `SetClockTimezone`,
+//!   `SubscribeEvents`, `GetStateSnapshot`, `LockSession`, `MonkeyProbe`), recording microsecond
+//!   dispatch latency into `model.last_dispatch_latency_us`.
+//! - `execute_monkey_probe`: handles every [`MonkeyAction`] stress/introspection operation against
+//!   live GTK4 windows, synthetic key/pointer input, notification flood, clipboard injection, and
+//!   theme hot-swaps.
+//!
+//! ## What This Module Does NOT Own
+//! - Unix domain socket bind/framing (`selandia-ipc`) or Tokio signal handling (`runtime`).
+//! - Internal `UiEvent` handling (`ui_events`, `domain_pipelines`) or CSS caching (`theme_engine`).
+//!
+//! ## Concurrency & Safety Invariants
+//! - Runs strictly on the GTK4 main thread under `std::panic::catch_unwind` in `runtime.rs`.
+//! - Never holds a `RefCell` borrow across `handle_ui_event`, `set_surface_visibility`, or
+//!   `schedule_deferred_theme_housekeeping`.
+//! - `SetClockTimezone` validates IANA timezone identifiers via `selandia_sys::is_valid_iana_timezone`
+//!   and persists to `language.json` only when `!model.ephemeral`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+
+use gtk4::prelude::*;
+use selandia_ipc::{
+    DaemonEvent, DaemonRequest, DaemonResponse, ErrorCode, MonkeyAction, PROTOCOL_VERSION,
+    ShellSurface, SurfaceAction, UiLocale,
+};
+use selandia_sys::LanguageConfigFile;
+use tokio::sync::oneshot;
+
+use super::ShellCoordinator;
+use super::surfaces_lifecycle::schedule_coalesced_ui_flush;
+use super::theme_engine::{ThemeUpdateParams, schedule_deferred_theme_housekeeping};
+use super::ui_events::handle_ui_event;
+use crate::notifications_dbus::IncomingDbusNotification;
+use crate::state::{PowerActionKind, UiEvent};
+
+/// Correlated IPC call bridged from Tokio onto the GTK4 main thread.
+pub(super) struct MainLoopIpcCall {
+    pub request: DaemonRequest,
+    pub reply_tx: oneshot::Sender<DaemonResponse>,
+}
+
+fn toggle_surface_ipc(
+    rc_coord: &Rc<RefCell<ShellCoordinator>>,
+    surface: ShellSurface,
+    ns: &'static str,
+    spawn_studio_process: bool,
+) -> DaemonResponse {
+    let visible =
+        ShellCoordinator::set_surface_visibility(rc_coord, &surface, SurfaceAction::Toggle, spawn_studio_process);
+    DaemonResponse::SurfaceState {
+        surface: ns.to_string(),
+        visible,
+    }
+}
+
+fn dispatch_perf_ipc(
+    rc_coord: &Rc<RefCell<ShellCoordinator>>,
+    ev: UiEvent,
+) -> DaemonResponse {
+    handle_ui_event(rc_coord, ev);
+    let guard = rc_coord.borrow();
+    DaemonResponse::PerfState {
+        mode: guard.model.snapshot.perf_mode,
+        auto_enabled: guard.model.snapshot.perf_auto,
+    }
+}
+
+/// Handle every `DaemonRequest` RPC variant deterministically on the GTK4 main loop.
+pub(super) fn handle_ipc_request(
+    rc_coord: &Rc<RefCell<ShellCoordinator>>,
+    req: DaemonRequest,
+) -> DaemonResponse {
+    let started = Instant::now();
+
+    let resp = match req {
+        DaemonRequest::Ping => {
+            let guard = rc_coord.borrow();
+            DaemonResponse::Pong {
+                pid: guard.model.snapshot.daemon_pid,
+                protocol_version: PROTOCOL_VERSION,
+                timestamp_ns: u64::try_from(guard.model.started_at.elapsed().as_nanos())
+                    .unwrap_or(0),
+            }
+        }
+        DaemonRequest::Surface { surface, action } => {
+            let ns = surface.namespace().to_string();
+            let visible =
+                ShellCoordinator::set_surface_visibility(rc_coord, &surface, action, true);
+            DaemonResponse::SurfaceState {
+                surface: ns,
+                visible,
+            }
+        }
+        DaemonRequest::Launcher => {
+            toggle_surface_ipc(rc_coord, ShellSurface::Launcher, "selandia-omniray", false)
+        }
+        DaemonRequest::Clipboard => {
+            toggle_surface_ipc(rc_coord, ShellSurface::Clipboard, "selandia-omniray", false)
+        }
+        DaemonRequest::ClipboardClear => {
+            handle_ui_event(rc_coord, UiEvent::ClearClipboardHistory);
+            DaemonResponse::Ack {
+                message: "clipboard cleared".to_string(),
+            }
+        }
+        DaemonRequest::QuickDeck => {
+            toggle_surface_ipc(rc_coord, ShellSurface::QuickDeck, "selandia-deck", false)
+        }
+        DaemonRequest::AiDrawer => {
+            toggle_surface_ipc(rc_coord, ShellSurface::AiDrawer, "selandia-ai", false)
+        }
+        DaemonRequest::Studio(tab) => {
+            toggle_surface_ipc(rc_coord, ShellSurface::Studio(tab), "selandia-studio", true)
+        }
+        DaemonRequest::Notifications => toggle_surface_ipc(
+            rc_coord,
+            ShellSurface::Notifications,
+            "selandia-notifications",
+            false,
+        ),
+        DaemonRequest::NotificationsClear => {
+            handle_ui_event(rc_coord, UiEvent::ClearAllNotifications);
+            DaemonResponse::Ack {
+                message: "notifications cleared".to_string(),
+            }
+        }
+        DaemonRequest::DoNotDisturbToggle => {
+            handle_ui_event(rc_coord, UiEvent::ToggleDnd);
+            let dnd = rc_coord.borrow().model.snapshot.dnd_enabled;
+            DaemonResponse::Ack {
+                message: format!("dnd={dnd}"),
+            }
+        }
+        DaemonRequest::PowerMenu => {
+            toggle_surface_ipc(rc_coord, ShellSurface::PowerMenu, "selandia-power", false)
+        }
+        DaemonRequest::Osd(payload) => {
+            let _ = ShellCoordinator::set_surface_visibility(
+                rc_coord,
+                &ShellSurface::Osd(payload),
+                SurfaceAction::Open,
+                false,
+            );
+            DaemonResponse::SurfaceState {
+                surface: "selandia-osd".to_string(),
+                visible: true,
+            }
+        }
+        DaemonRequest::BarToggle => {
+            handle_ui_event(rc_coord, UiEvent::BarToggle);
+            let visible = rc_coord.borrow().model.snapshot.rail_visible;
+            DaemonResponse::BarState { visible }
+        }
+        DaemonRequest::SetDockEdge { edge } => {
+            handle_ui_event(rc_coord, UiEvent::SetDockEdge(edge));
+            DaemonResponse::Ack {
+                message: format!("rail_edge={}", edge.as_slug()),
+            }
+        }
+        DaemonRequest::SetLocale { locale } => {
+            handle_ui_event(rc_coord, UiEvent::SetLocale(locale));
+            DaemonResponse::Ack {
+                message: format!("locale={}", locale.as_code()),
+            }
+        }
+        DaemonRequest::ScreenRecordToggle => {
+            handle_ui_event(rc_coord, UiEvent::ToggleScreenRecord);
+            DaemonResponse::Ack {
+                message: "screen_record_toggled".to_string(),
+            }
+        }
+        DaemonRequest::OcrCapture => {
+            handle_ui_event(rc_coord, UiEvent::TriggerOcrCapture);
+            DaemonResponse::Ack {
+                message: "ocr_dispatched".to_string(),
+            }
+        }
+        DaemonRequest::WallpaperCycle => {
+            handle_ui_event(rc_coord, UiEvent::CycleWallpaper);
+            DaemonResponse::Ack {
+                message: "wallpaper cycled".to_string(),
+            }
+        }
+        DaemonRequest::WallpaperSet { path } => {
+            handle_ui_event(rc_coord, UiEvent::SetWallpaper(path));
+            DaemonResponse::Ack {
+                message: "wallpaper updated".to_string(),
+            }
+        }
+        DaemonRequest::WallpaperReloadDisplay => {
+            handle_ui_event(rc_coord, UiEvent::WallpaperReloadDisplay);
+            DaemonResponse::Ack {
+                message: "wallpaper display updated".to_string(),
+            }
+        }
+        DaemonRequest::PerfCycle => dispatch_perf_ipc(rc_coord, UiEvent::CyclePerfMode),
+        DaemonRequest::PerfSet { mode } => dispatch_perf_ipc(rc_coord, UiEvent::SetPerfMode(mode)),
+        DaemonRequest::PerfToggleAuto => dispatch_perf_ipc(rc_coord, UiEvent::TogglePerfAuto),
+        DaemonRequest::PerfSetAuto { enabled } => {
+            dispatch_perf_ipc(rc_coord, UiEvent::SetPerfAuto(enabled))
+        }
+        DaemonRequest::IdleToggle => {
+            handle_ui_event(rc_coord, UiEvent::ToggleIdleInhibit);
+            let inhibited = rc_coord.borrow().model.snapshot.idle_inhibited;
+            DaemonResponse::IdleState { inhibited }
+        }
+        DaemonRequest::ReloadTheme {
+            preset,
+            dark,
+            eye_care,
+            corner_profile,
+            rail_edge,
+            locale,
+            opacity_override,
+            font_scale,
+        } => {
+            let res = rc_coord
+                .borrow_mut()
+                .apply_theme_and_settings_live(ThemeUpdateParams {
+                    preset,
+                    dark,
+                    eye_care,
+                    corner_profile,
+                    rail_edge,
+                    locale,
+                    opacity_override,
+                    font_scale,
+                });
+            schedule_deferred_theme_housekeeping(rc_coord);
+            match res {
+                Ok(()) => {
+                    let guard = rc_coord.borrow();
+                    DaemonResponse::Ack {
+                        message: format!(
+                            "theme={} dark={} edge={} locale={}",
+                            guard.model.snapshot.active_theme_preset,
+                            guard.model.snapshot.dark_mode,
+                            guard.model.snapshot.rail_edge.as_slug(),
+                            guard.model.snapshot.locale.as_code(),
+                        ),
+                    }
+                }
+                Err(message) => DaemonResponse::Error {
+                    code: ErrorCode::InvalidArgument,
+                    message,
+                },
+            }
+        }
+        DaemonRequest::VolumeStep { delta } => {
+            handle_ui_event(rc_coord, UiEvent::StepVolume(delta));
+            let pct = rc_coord.borrow().model.snapshot.audio_volume_percent;
+            DaemonResponse::Ack {
+                message: format!("volume={pct}%"),
+            }
+        }
+        DaemonRequest::VolumeMuteToggle => {
+            handle_ui_event(rc_coord, UiEvent::ToggleMute);
+            let muted = rc_coord.borrow().model.snapshot.audio_muted;
+            DaemonResponse::Ack {
+                message: format!("muted={muted}"),
+            }
+        }
+        DaemonRequest::MicMuteToggle => {
+            handle_ui_event(rc_coord, UiEvent::ToggleMicMute);
+            let muted = rc_coord.borrow().model.snapshot.mic_muted;
+            DaemonResponse::Ack {
+                message: format!("mic_muted={muted}"),
+            }
+        }
+        DaemonRequest::BrightnessStep { delta } => {
+            handle_ui_event(rc_coord, UiEvent::StepBrightness(delta));
+            let pct = rc_coord.borrow().model.snapshot.brightness_percent;
+            DaemonResponse::Ack {
+                message: format!("brightness={pct}%"),
+            }
+        }
+        DaemonRequest::MediaControl { command } => {
+            handle_ui_event(rc_coord, UiEvent::MediaControl(command));
+            DaemonResponse::Ack {
+                message: format!("media={command:?}"),
+            }
+        }
+        DaemonRequest::LockSession => {
+            for s in [
+                ShellSurface::Launcher,
+                ShellSurface::QuickDeck,
+                ShellSurface::AiDrawer,
+                ShellSurface::Notifications,
+                ShellSurface::PowerMenu,
+            ] {
+                let _ = ShellCoordinator::set_surface_visibility(
+                    rc_coord,
+                    &s,
+                    SurfaceAction::Close,
+                    false,
+                );
+            }
+            handle_ui_event(rc_coord, UiEvent::ExecutePowerAction(PowerActionKind::Lock));
+            DaemonResponse::Ack {
+                message: "session lock dispatched".to_string(),
+            }
+        }
+        DaemonRequest::SubscribeEvents => DaemonResponse::Subscribed,
+        DaemonRequest::GetStateSnapshot => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.sync_snapshot_surfaces();
+            DaemonResponse::StateSnapshot(Box::new(guard.model.snapshot.clone()))
+        }
+        DaemonRequest::MonkeyProbe(action) => execute_monkey_probe(rc_coord, action, started),
+        DaemonRequest::SetClockTimezone {
+            sync_with_system,
+            timezone,
+        } => {
+            let mut guard = rc_coord.borrow_mut();
+            let clean_tz = if sync_with_system {
+                None
+            } else {
+                let raw = timezone.as_deref().unwrap_or("").trim();
+                if raw.is_empty() || !selandia_sys::is_valid_iana_timezone(raw) {
+                    return DaemonResponse::Error {
+                        code: ErrorCode::InvalidArgument,
+                        message: format!("invalid IANA timezone: {raw}"),
+                    };
+                }
+                Some(raw.to_string())
+            };
+
+            crate::state::set_clock_timezone_override(clean_tz.clone());
+            guard.model.snapshot.clock_sync_system_tz = sync_with_system;
+            guard.model.snapshot.clock_timezone = clean_tz.clone();
+
+            if !guard.model.ephemeral {
+                let lang_path = LanguageConfigFile::default_path();
+                let mut lang_cfg = LanguageConfigFile::load_from(&lang_path);
+                lang_cfg.clock_sync_system_tz = sync_with_system;
+                if let Some(ref tz) = clean_tz {
+                    lang_cfg.clock_timezone = tz.clone();
+                }
+                let _ = lang_cfg.save_to(&lang_path);
+            }
+
+            guard.rail.refresh_clock();
+            guard.notif_drawer.sync_from_model(&guard.model);
+            let _ = guard
+                .event_tx
+                .send(DaemonEvent::StateUpdated(Box::new(guard.model.snapshot.clone())));
+
+            DaemonResponse::Ack {
+                message: format!(
+                    "clock_sync_system_tz={} clock_timezone={}",
+                    sync_with_system,
+                    clean_tz.as_deref().unwrap_or("system")
+                ),
+            }
+        }
+    };
+
+    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(0);
+    rc_coord.borrow_mut().model.last_dispatch_latency_us = elapsed_us;
+    resp
+}
+
+/// Execute all `MonkeyAction` introspection & stress actions against REAL GTK4 windows,
+/// `GtkCssProvider` hot-swaps, SQLite WAL stores, and `/proc/self` `ProcessHealth`.
+fn execute_monkey_probe(
+    rc_coord: &Rc<RefCell<ShellCoordinator>>,
+    action: MonkeyAction,
+    started: Instant,
+) -> DaemonResponse {
+    match action {
+        MonkeyAction::InspectTree => {
+            rc_coord.borrow_mut().flush_pending_ui_refreshes();
+        }
+        MonkeyAction::HealthMetrics => {
+            let mut guard = rc_coord.borrow_mut();
+            if guard.open_interactive.is_empty() {
+                for (key, win) in [
+                    ("selandia-deck", guard.quick_deck.window.clone()),
+                    ("selandia-omniray", guard.omniray.window.clone()),
+                    ("selandia-notifications", guard.notif_drawer.window.clone()),
+                    ("selandia-ai", guard.ai_drawer.window.clone()),
+                    ("selandia-power", guard.power.window.clone()),
+                    ("selandia-polkit", guard.polkit.window.clone()),
+                ] {
+                    if win.is_visible() {
+                        let next_seq = guard
+                            .surface_unmap_seq
+                            .get(key)
+                            .copied()
+                            .unwrap_or(0)
+                            .wrapping_add(1);
+                        guard.surface_unmap_seq.insert(key, next_seq);
+                        win.set_visible(false);
+                        win.set_opacity(1.0);
+                        win.set_can_target(true);
+                    }
+                }
+                if guard.has_pending_theme_housekeeping() {
+                    if let Some(timer) = guard.css_apply_timer.take() {
+                        timer.remove();
+                    }
+                    guard.flush_deferred_theme_housekeeping();
+                }
+            }
+        }
+        MonkeyAction::RapidSurfaceToggle {
+            surface,
+            iterations,
+        } => {
+            for _ in 0..iterations {
+                let _ = ShellCoordinator::set_surface_visibility(
+                    rc_coord,
+                    &surface,
+                    SurfaceAction::Toggle,
+                    false,
+                );
+            }
+        }
+        MonkeyAction::SyntheticKey {
+            surface,
+            keyval,
+            modifiers,
+        } => {
+            rc_coord.borrow_mut().flush_pending_ui_refreshes();
+            let mut should_close = keyval == 0xff1b;
+            {
+                let guard = rc_coord.borrow();
+                match surface {
+                    ShellSurface::Launcher | ShellSurface::Clipboard if guard.is_omniray_open() => {
+                        should_close =
+                            guard
+                                .omniray
+                                .handle_synthetic_key(keyval, modifiers, &guard.model);
+                    }
+                    ShellSurface::Notifications if guard.is_notif_drawer_open() => {
+                        should_close = guard.notif_drawer.handle_synthetic_key(keyval);
+                    }
+                    ShellSurface::QuickDeck if guard.is_quick_deck_open() => {
+                        should_close = guard.quick_deck.handle_synthetic_key(keyval);
+                    }
+                    ShellSurface::AiDrawer if guard.is_ai_drawer_open() => {
+                        should_close = guard.ai_drawer.handle_synthetic_key(keyval, &guard.model);
+                    }
+                    ShellSurface::PowerMenu if guard.is_power_open() => {
+                        should_close = guard.power.handle_synthetic_key(keyval);
+                    }
+                    _ => {}
+                }
+            }
+            if should_close {
+                let _ = ShellCoordinator::set_surface_visibility(
+                    rc_coord,
+                    &surface,
+                    SurfaceAction::Close,
+                    false,
+                );
+            }
+        }
+        MonkeyAction::SyntheticPointer {
+            surface,
+            x: _,
+            y: _,
+            button: _,
+            scroll_dy,
+        } => {
+            rc_coord.borrow_mut().flush_pending_ui_refreshes();
+            if let Some(dy) = scroll_dy {
+                let guard = rc_coord.borrow();
+                match surface {
+                    ShellSurface::Launcher | ShellSurface::Clipboard => {
+                        guard.omniray.handle_synthetic_scroll(dy);
+                    }
+                    ShellSurface::Notifications => {
+                        guard.notif_drawer.handle_synthetic_scroll(dy);
+                    }
+                    ShellSurface::AiDrawer => {
+                        guard.ai_drawer.handle_synthetic_scroll(dy);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        MonkeyAction::NotificationFlood { count, urgency } => {
+            let norm_urgency = if urgency <= 2 { urgency } else { 1 };
+            {
+                let mut guard = rc_coord.borrow_mut();
+                let loc = guard.model.locale();
+                let capped = count.min(200);
+                for i in 0..capped {
+                    let ext_id = guard.model.next_notif_external_id;
+                    guard.model.next_notif_external_id =
+                        guard.model.next_notif_external_id.wrapping_add(1).max(1);
+                    let show_toast_for_last = i + 1 == capped;
+                    let (summary, body) = match loc {
+                        UiLocale::ZhCn => (
+                            format!("压力验证通知 #{i}"),
+                            "非抢占焦点通知队列验证".to_string(),
+                        ),
+                        UiLocale::EnUs => (
+                            format!("Flood probe notification #{i}"),
+                            "Non-focus-stealing notification queue verification".to_string(),
+                        ),
+                    };
+                    guard.ingest_notification(
+                        IncomingDbusNotification {
+                            app_name: "Selandia".to_string(),
+                            replaces_id: 0,
+                            sync_tag: None,
+                            app_icon: "dialog-information-symbolic".to_string(),
+                            summary,
+                            body,
+                            category: "test".to_string(),
+                            desktop_entry: String::new(),
+                            urgency: norm_urgency,
+                            actions: Vec::new(),
+                            expire_timeout_ms: 2500,
+                        },
+                        ext_id,
+                        show_toast_for_last,
+                    );
+                }
+            }
+            schedule_coalesced_ui_flush(rc_coord);
+        }
+        MonkeyAction::ClipboardInject { mime_type, payload } => {
+            rc_coord
+                .borrow_mut()
+                .ingest_clipboard_bytes(mime_type, payload);
+            schedule_coalesced_ui_flush(rc_coord);
+        }
+        MonkeyAction::ThemeCycleStep { preset_id, dark } => {
+            if let Err(message) = rc_coord
+                .borrow_mut()
+                .apply_theme_live(Some(&preset_id), Some(dark))
+            {
+                return DaemonResponse::Error {
+                    code: ErrorCode::InvalidArgument,
+                    message,
+                };
+            }
+            schedule_deferred_theme_housekeeping(rc_coord);
+        }
+    }
+
+    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(0);
+    let report = rc_coord.borrow_mut().build_monkey_report(elapsed_us);
+    DaemonResponse::MonkeyReport(report)
+}

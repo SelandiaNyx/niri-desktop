@@ -1,0 +1,985 @@
+//! GTK4 main-loop `UiEvent` router dispatching surface toggles, hardware/compositor controls,
+//! SNI system tray forwarding, Polkit/Power actions, and incoming backend state updates.
+//!
+//! ## What This Module Owns
+//! - `handle_ui_event`: exhaustive GTK4 main-thread dispatcher for [`UiEvent`].
+//! - Surface navigation (`OpenOmni`, `SetOmniMode`, `OpenQuickDeck`, `BarToggle`, `SetDockEdge`,
+//!   `SetLocale`), Niri workspace/window forwarding, PipeWire audio/brightness/Night Light,
+//!   Wi-Fi/BlueZ/wireless battery refresh, `PerfMode`/DND/IdleInhibit, SNI tray forwarding,
+//!   Polkit/Power lifecycle, and backend snapshot application (`NiriUpdated`..`MonitorsChanged`).
+//! - Delegates wallpaper/capture/clipboard/notification/AI pipelines into [`super::domain_pipelines`].
+//!
+//! ## What This Module Does NOT Own
+//! - Layer-Shell unmap state machines (`surfaces_lifecycle`) or CSS cache internals (`theme_engine`).
+//! - Unix socket `DaemonRequest` / `MonkeyAction` RPC dispatch (`ipc_dispatch`).
+//! - Tokio background polling (`backend.rs`, `notifications_dbus.rs`).
+//!
+//! ## Concurrency & Safety Invariants
+//! - Every `RefCell` borrow of `rc_coord` MUST be dropped before calling
+//!   `set_surface_visibility`, `schedule_keyboard_mode_flush`, `schedule_deferred_unmap`,
+//!   `sync_deck_telemetry_timer`, `schedule_coalesced_ui_flush`, or `schedule_deferred_theme_housekeeping`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gtk4_layer_shell::KeyboardMode;
+use selandia_ipc::{DaemonEvent, OsdPayload, PerfMode, ShellSurface, SurfaceAction, UiLocale};
+
+use super::domain_pipelines::{
+    handle_ai_ui_event, handle_app_or_clipboard_event, handle_media_or_capture_event,
+    handle_notification_ui_event, handle_wallpaper_ui_event,
+};
+use super::surfaces_lifecycle::schedule_coalesced_ui_flush;
+use super::theme_engine::{ThemeUpdateParams, schedule_deferred_theme_housekeeping};
+use super::{STUDIO_APP_ID, ShellCoordinator};
+use crate::state::{
+    BackendCommand, OmniMode, QuickDeckSection, UiEvent, next_archetype_preset_id,
+};
+
+fn open_or_switch_omniray(
+    rc_coord: &Rc<RefCell<ShellCoordinator>>,
+    mode: OmniMode,
+    was_open: bool,
+) -> Vec<(&'static str, u64, gtk4::ApplicationWindow)> {
+    let mut guard = rc_coord.borrow_mut();
+    let unmaps = guard.close_sibling_overlays("selandia-omniray");
+    let win = guard.omniray.window.clone();
+    guard.open_interactive.insert("selandia-omniray".to_string());
+    guard.omniray.set_mode_and_reset_query(mode, !was_open);
+    guard.omniray.refresh_results(&guard.model);
+    guard.omniray_locale_dirty = false;
+    guard.present_layer_surface("selandia-omniray", &win, KeyboardMode::Exclusive);
+    guard.omniray.grab_initial_focus();
+    guard.sync_snapshot_surfaces();
+    guard.sync_compositor_blur_all();
+    if !was_open {
+        let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
+            surface: "selandia-omniray".to_string(),
+            visible: true,
+        });
+    }
+    unmaps
+}
+
+fn finish_omniray_sibling_unmaps(
+    rc_coord: &Rc<RefCell<ShellCoordinator>>,
+    sibling_unmaps: Vec<(&'static str, u64, gtk4::ApplicationWindow)>,
+) {
+    ShellCoordinator::schedule_keyboard_mode_flush(rc_coord);
+    for (sib_key, sib_seq, sib_win) in sibling_unmaps {
+        ShellCoordinator::schedule_deferred_unmap(rc_coord, sib_key, sib_seq, sib_win);
+    }
+}
+
+fn apply_perf_state_change(
+    guard: &mut ShellCoordinator,
+    next_mode: Option<PerfMode>,
+    next_auto: Option<bool>,
+) {
+    if let Some(m) = next_mode {
+        guard.model.snapshot.perf_mode = m;
+    }
+    if let Some(a) = next_auto {
+        guard.model.snapshot.perf_auto = a;
+    }
+    let mode = guard.model.snapshot.perf_mode;
+    let auto_enabled = guard.model.snapshot.perf_auto;
+    let osd_p = guard.model.format_osds_for_perf();
+    guard.rail.sync_from_model(&guard.model);
+    guard.quick_deck.sync_from_model(&guard.model);
+    guard.osd.show_payload(&osd_p);
+    let _ = guard
+        .event_tx
+        .send(DaemonEvent::PerfModeChanged { mode, auto_enabled });
+    guard
+        .backend
+        .send(BackendCommand::ApplyPerfMode { mode, auto_enabled });
+}
+
+fn retire_polkit_locked(guard: &mut ShellCoordinator) -> (u64, gtk4::ApplicationWindow) {
+    let _ = guard.polkit.clear_prompt_state();
+    guard.open_interactive.remove("selandia-polkit");
+    let win = guard.polkit.window.clone();
+    let seq = guard.prepare_retire_layer_surface("selandia-polkit", &win);
+    guard.sync_snapshot_surfaces();
+    guard.sync_compositor_blur_all();
+    (seq, win)
+}
+
+/// Handle a single `UiEvent` on the GTK4 main loop.
+pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
+    match ev {
+        UiEvent::Surface { surface, action } => {
+            let _ = ShellCoordinator::set_surface_visibility(rc_coord, &surface, action, true);
+        }
+        UiEvent::OpenOmni(mode) => {
+            let is_open = rc_coord.borrow().is_omniray_open();
+            let same_mode = rc_coord.borrow().omniray.current_mode() == mode;
+            if is_open && same_mode {
+                let _ = ShellCoordinator::set_surface_visibility(
+                    rc_coord,
+                    &ShellSurface::Launcher,
+                    SurfaceAction::Close,
+                    false,
+                );
+            } else {
+                let sibling_unmaps = open_or_switch_omniray(rc_coord, mode, is_open);
+                finish_omniray_sibling_unmaps(rc_coord, sibling_unmaps);
+            }
+        }
+        UiEvent::SetOmniMode(mode) => {
+            let (should_flush, sibling_unmaps) = {
+                let (was_open, same_mode) = {
+                    let guard = rc_coord.borrow();
+                    (
+                        guard.is_omniray_open(),
+                        guard.omniray.current_mode() == mode,
+                    )
+                };
+                if was_open && same_mode {
+                    rc_coord.borrow().omniray.grab_initial_focus();
+                    (false, Vec::new())
+                } else {
+                    (true, open_or_switch_omniray(rc_coord, mode, was_open))
+                }
+            };
+            if should_flush {
+                finish_omniray_sibling_unmaps(rc_coord, sibling_unmaps);
+            }
+        }
+        UiEvent::OpenQuickDeck(section) => {
+            let (already_open, same_section) = {
+                let guard = rc_coord.borrow();
+                (
+                    guard.is_quick_deck_open(),
+                    guard.quick_deck.expanded_section() == section,
+                )
+            };
+            if already_open && (section == QuickDeckSection::None || same_section) {
+                let _ = ShellCoordinator::set_surface_visibility(
+                    rc_coord,
+                    &ShellSurface::QuickDeck,
+                    SurfaceAction::Close,
+                    false,
+                );
+            } else if already_open {
+                let mut guard = rc_coord.borrow_mut();
+                match section {
+                    QuickDeckSection::Wifi => {
+                        guard.model.wifi_scanning = true;
+                        guard.quick_deck.sync_from_model(&guard.model);
+                        guard.backend.send(BackendCommand::RequestWifiScan);
+                    }
+                    QuickDeckSection::Bluetooth => {
+                        guard.backend.send(BackendCommand::RefreshBluetooth);
+                    }
+                    QuickDeckSection::Audio | QuickDeckSection::None => {}
+                }
+                guard.maybe_refresh_wireless_batteries(Duration::from_millis(500));
+                guard.quick_deck.expand_section(section);
+                guard.quick_deck.grab_initial_focus();
+            } else {
+                let (sibling_unmaps, need_deck_timer) = {
+                    let mut guard = rc_coord.borrow_mut();
+                    let unmaps = guard.close_sibling_overlays("selandia-deck");
+                    let win = guard.quick_deck.window.clone();
+                    let reduced = guard.model.theme.reduced_motion;
+                    guard.open_interactive.insert("selandia-deck".to_string());
+                    if guard.quick_deck_anchor_dirty {
+                        guard.quick_deck.update_anchor(&guard.model);
+                        guard.quick_deck_anchor_dirty = false;
+                    }
+                    guard.quick_deck.collapse_expanders();
+                    match section {
+                        QuickDeckSection::Wifi => {
+                            guard.model.wifi_scanning = true;
+                            guard.backend.send(BackendCommand::RequestWifiScan);
+                        }
+                        QuickDeckSection::Bluetooth => {
+                            guard.backend.send(BackendCommand::RefreshBluetooth);
+                        }
+                        QuickDeckSection::Audio | QuickDeckSection::None => {}
+                    }
+                    guard.quick_deck.sync_from_model(&guard.model);
+                    guard.quick_deck_dirty = false;
+                    if !guard.model.ephemeral
+                        && guard
+                            .last_deck_hw_sample
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                    {
+                        guard.last_deck_hw_sample = Some(Instant::now());
+                        guard.backend.send(BackendCommand::SampleHardwareOnce);
+                        guard.backend.send(BackendCommand::RefreshMpris);
+                    }
+                    guard.maybe_refresh_wireless_batteries(Duration::from_millis(500));
+                    guard.present_layer_surface("selandia-deck", &win, KeyboardMode::Exclusive);
+                    guard.quick_deck.animate_open(reduced);
+                    if section != QuickDeckSection::None {
+                        guard.quick_deck.expand_section(section);
+                    }
+                    guard.quick_deck.grab_initial_focus();
+                    guard.sync_snapshot_surfaces();
+                    guard.sync_compositor_blur_all();
+                    let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
+                        surface: "selandia-deck".to_string(),
+                        visible: true,
+                    });
+                    let need_timer = !guard.model.ephemeral
+                        && (guard.is_quick_deck_open() || guard.is_rail_open());
+                    (unmaps, need_timer)
+                };
+                finish_omniray_sibling_unmaps(rc_coord, sibling_unmaps);
+                ShellCoordinator::sync_deck_telemetry_timer(rc_coord, need_deck_timer);
+            }
+        }
+        UiEvent::SyncCompositorBlur => {
+            rc_coord.borrow_mut().sync_compositor_blur_all();
+        }
+        UiEvent::BarToggle => {
+            let mut guard = rc_coord.borrow_mut();
+            let next = !guard.model.snapshot.rail_visible;
+            guard.model.snapshot.rail_visible = next;
+            let win = guard.rail.window.clone();
+            let pending_seq = if next {
+                guard.present_layer_surface("selandia-rail", &win, KeyboardMode::None);
+                None
+            } else {
+                Some(guard.prepare_retire_layer_surface("selandia-rail", &win))
+            };
+            guard.sync_compositor_blur_all();
+            let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
+                surface: "selandia-rail".to_string(),
+                visible: next,
+            });
+            drop(guard);
+            ShellCoordinator::schedule_keyboard_mode_flush(rc_coord);
+            if let Some(seq) = pending_seq {
+                ShellCoordinator::schedule_deferred_unmap(rc_coord, "selandia-rail", seq, win);
+            }
+        }
+        UiEvent::SetDockEdge(edge) => {
+            let _ = rc_coord
+                .borrow_mut()
+                .apply_theme_and_settings_live(ThemeUpdateParams {
+                    rail_edge: Some(edge),
+                    ..ThemeUpdateParams::default()
+                });
+            schedule_deferred_theme_housekeeping(rc_coord);
+        }
+        UiEvent::SetLocale(locale) => {
+            let _ = rc_coord
+                .borrow_mut()
+                .apply_theme_and_settings_live(ThemeUpdateParams {
+                    locale: Some(locale),
+                    ..ThemeUpdateParams::default()
+                });
+            schedule_deferred_theme_housekeeping(rc_coord);
+        }
+        UiEvent::FocusWorkspaceId(id) => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.snapshot.active_workspace_id = Some(id);
+            guard.backend.send(BackendCommand::FocusWorkspaceId(id));
+        }
+        UiEvent::FocusWorkspaceIndex(idx) => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.snapshot.active_workspace_id = Some(u64::from(idx));
+            guard.rail.sync_from_model(&guard.model);
+            guard.backend.send(BackendCommand::FocusWorkspaceIndex(idx));
+        }
+        UiEvent::StepWorkspace(dir) => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::StepWorkspace(dir));
+        }
+        UiEvent::FocusWindow(win_id) => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::FocusWindow(win_id));
+        }
+        UiEvent::CloseWindow(win_id) => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::CloseWindow(win_id));
+        }
+        UiEvent::ToggleOverview => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::ToggleOverview);
+        }
+        UiEvent::SetVolumePercent(pct) => {
+            let mut guard = rc_coord.borrow_mut();
+            let max_v = if guard.model.audio.overamp_enabled {
+                150
+            } else {
+                100
+            };
+            let clamped = pct.min(max_v);
+            guard.model.snapshot.audio_volume_percent = clamped;
+            guard.rail.sync_from_model(&guard.model);
+            guard.quick_deck.sync_sliders_only(&guard.model);
+            guard.backend.send(BackendCommand::SetVolumePercent(clamped));
+        }
+        UiEvent::StepVolume(delta) => {
+            let mut guard = rc_coord.borrow_mut();
+            let max_v = if guard.model.audio.overamp_enabled {
+                150
+            } else {
+                100
+            };
+            let next = (i32::from(guard.model.snapshot.audio_volume_percent) + i32::from(delta))
+                .clamp(0, max_v) as u16;
+            guard.model.snapshot.audio_volume_percent = next;
+            let muted = guard.model.snapshot.audio_muted;
+            guard.rail.sync_from_model(&guard.model);
+            guard.quick_deck.sync_sliders_only(&guard.model);
+            guard.osd.show_payload(&OsdPayload::Volume {
+                percent: next,
+                muted,
+                device_label: None,
+            });
+            guard.backend.send(BackendCommand::StepVolume(delta));
+        }
+        UiEvent::ToggleMute => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.snapshot.audio_muted = !guard.model.snapshot.audio_muted;
+            let pct = guard.model.snapshot.audio_volume_percent;
+            let muted = guard.model.snapshot.audio_muted;
+            guard.rail.sync_from_model(&guard.model);
+            guard.quick_deck.sync_sliders_only(&guard.model);
+            guard.osd.show_payload(&OsdPayload::Volume {
+                percent: pct,
+                muted,
+                device_label: None,
+            });
+            guard.backend.send(BackendCommand::ToggleMute);
+        }
+        UiEvent::ToggleMicMute => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.snapshot.mic_muted = !guard.model.snapshot.mic_muted;
+            let muted = guard.model.snapshot.mic_muted;
+            guard.osd.show_payload(&OsdPayload::MicMute { muted });
+            guard.backend.send(BackendCommand::ToggleMicMute);
+        }
+        UiEvent::SetOveramp(enabled) => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.audio.overamp_enabled = enabled;
+            if !enabled && guard.model.snapshot.audio_volume_percent > 100 {
+                guard.model.snapshot.audio_volume_percent = 100;
+            }
+            guard.quick_deck.sync_sliders_only(&guard.model);
+            guard.backend.send(BackendCommand::SetOveramp(enabled));
+        }
+        UiEvent::SelectSink(name) => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::SelectSink(name));
+        }
+        UiEvent::SetBrightnessPercent(pct) => {
+            let mut guard = rc_coord.borrow_mut();
+            let clamped = guard.backend.brightness.set_percent(pct);
+            guard.model.snapshot.brightness_percent = clamped;
+            guard.quick_deck.sync_sliders_only(&guard.model);
+        }
+        UiEvent::StepBrightness(delta) => {
+            let mut guard = rc_coord.borrow_mut();
+            let next = guard.backend.brightness.step(delta);
+            guard.model.snapshot.brightness_percent = next;
+            let out_name = guard.backend.brightness.output_name().map(str::to_string);
+            guard.quick_deck.sync_sliders_only(&guard.model);
+            guard.osd.show_payload(&OsdPayload::Brightness {
+                percent: next,
+                output_name: out_name,
+            });
+        }
+        UiEvent::ToggleNightLight => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.night_light_enabled = !guard.model.night_light_enabled;
+            let en = guard.model.night_light_enabled;
+            let kelvin = guard.model.night_light_kelvin;
+            let loc = guard.model.locale();
+            guard.quick_deck.sync_from_model(&guard.model);
+            guard
+                .backend
+                .send(BackendCommand::SetNightLight { enabled: en, kelvin });
+            let label = match (en, loc) {
+                (true, UiLocale::ZhCn) => format!("{kelvin}K 护眼夜览已开启"),
+                (false, UiLocale::ZhCn) => "护眼夜览已关闭".to_string(),
+                (true, UiLocale::EnUs) => format!("{kelvin}K Night Light Enabled"),
+                (false, UiLocale::EnUs) => "Night Light Disabled".to_string(),
+            };
+            guard.osd.show_payload(&OsdPayload::Custom {
+                icon: "weather-clear-night-symbolic".to_string(),
+                label,
+                progress: None,
+            });
+        }
+        UiEvent::ToggleWifiRadio => {
+            let mut guard = rc_coord.borrow_mut();
+            let cur = guard
+                .model
+                .network_status
+                .as_ref()
+                .is_none_or(|s| s.wifi_enabled);
+            let next = !cur;
+            if let Some(ref mut st) = guard.model.network_status {
+                st.wifi_enabled = next;
+            }
+            guard.quick_deck.sync_from_model(&guard.model);
+            guard.backend.send(BackendCommand::SetWifiEnabled(next));
+        }
+        UiEvent::RefreshWifiScan => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.wifi_scanning = true;
+            if guard.is_quick_deck_open() {
+                guard.quick_deck.sync_from_model(&guard.model);
+            }
+            guard.backend.send(BackendCommand::RequestWifiScan);
+        }
+        UiEvent::ConnectWifiSsid(ssid) => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::ConnectWifi { ssid });
+        }
+        UiEvent::DisconnectWifi => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::DisconnectWifi);
+        }
+        UiEvent::ToggleBluetoothPower => {
+            let mut guard = rc_coord.borrow_mut();
+            let cur = guard
+                .model
+                .bluetooth
+                .adapter
+                .as_ref()
+                .is_some_and(|a| a.powered);
+            let next = !cur;
+            if let Some(ref mut ad) = guard.model.bluetooth.adapter {
+                ad.powered = next;
+            }
+            guard.quick_deck.sync_from_model(&guard.model);
+            guard
+                .backend
+                .send(BackendCommand::SetBluetoothPowered(next));
+        }
+        UiEvent::RefreshBluetooth => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::RefreshBluetooth);
+        }
+        UiEvent::ToggleBluetoothDevice {
+            object_path,
+            connect,
+        } => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::SetBluetoothDeviceConnected {
+                    object_path,
+                    connect,
+                });
+        }
+        UiEvent::RefreshWirelessBatteries => {
+            rc_coord
+                .borrow_mut()
+                .maybe_refresh_wireless_batteries(Duration::from_millis(150));
+        }
+        UiEvent::CyclePerfMode => {
+            let mut guard = rc_coord.borrow_mut();
+            let next = guard.model.snapshot.perf_mode.next();
+            apply_perf_state_change(&mut guard, Some(next), None);
+        }
+        UiEvent::SetPerfMode(mode) => {
+            let mut guard = rc_coord.borrow_mut();
+            apply_perf_state_change(&mut guard, Some(mode), None);
+        }
+        UiEvent::TogglePerfAuto => {
+            let mut guard = rc_coord.borrow_mut();
+            let next_auto = !guard.model.snapshot.perf_auto;
+            apply_perf_state_change(&mut guard, None, Some(next_auto));
+        }
+        UiEvent::SetPerfAuto(enabled) => {
+            let mut guard = rc_coord.borrow_mut();
+            apply_perf_state_change(&mut guard, None, Some(enabled));
+        }
+        UiEvent::ToggleDnd => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.snapshot.dnd_enabled = !guard.model.snapshot.dnd_enabled;
+            let dnd = guard.model.snapshot.dnd_enabled;
+            if dnd {
+                guard.toast.clear_all();
+            }
+            guard.rail.sync_notification_badge_only(&guard.model);
+            if guard.is_quick_deck_open() {
+                guard.quick_deck.sync_from_model(&guard.model);
+            }
+            if guard.is_surface_key_open("selandia-notifications") {
+                guard.notif_drawer.sync_header_only(&guard.model);
+            } else {
+                guard.notif_drawer_dirty = true;
+            }
+            guard.osd.show_payload(&OsdPayload::DoNotDisturb { enabled: dnd });
+        }
+        UiEvent::ToggleIdleInhibit => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.snapshot.idle_inhibited = !guard.model.snapshot.idle_inhibited;
+            let inh = guard.model.snapshot.idle_inhibited;
+            guard.rail.sync_from_model(&guard.model);
+            guard.quick_deck.sync_from_model(&guard.model);
+            guard.osd.show_payload(&OsdPayload::IdleInhibit { active: inh });
+            let _ = guard
+                .event_tx
+                .send(DaemonEvent::IdleInhibitChanged { inhibited: inh });
+            guard.backend.send(BackendCommand::SetIdleInhibited(inh));
+        }
+        UiEvent::CycleArchetypeTheme => {
+            {
+                let mut guard = rc_coord.borrow_mut();
+                let next_id = next_archetype_preset_id(guard.model.theme.corner_profile);
+                let _ = guard.apply_theme_live(Some(next_id), None);
+            }
+            schedule_deferred_theme_housekeeping(rc_coord);
+        }
+        UiEvent::ToggleDarkLight => {
+            {
+                let mut guard = rc_coord.borrow_mut();
+                let next_dark = !guard.model.snapshot.dark_mode;
+                let _ = guard.apply_theme_live(None, Some(next_dark));
+            }
+            schedule_deferred_theme_housekeeping(rc_coord);
+        }
+        UiEvent::ReloadTheme { preset, dark } => {
+            {
+                let mut guard = rc_coord.borrow_mut();
+                let _ = guard.apply_theme_live(preset.as_deref(), dark);
+            }
+            schedule_deferred_theme_housekeeping(rc_coord);
+        }
+
+        // Wallpaper subsystem pipeline
+        ev @ (UiEvent::CycleWallpaper
+        | UiEvent::SetWallpaper(_)
+        | UiEvent::WallpaperReloadDisplay
+        | UiEvent::WallpaperDisplayUpdated(_)
+        | UiEvent::WallpaperBackdropUpdated { .. }) => {
+            handle_wallpaper_ui_event(rc_coord, ev);
+        }
+
+        // Media, hardware screen recording & OCR capture pipeline
+        ev @ (UiEvent::MediaControl(_)
+        | UiEvent::ToggleScreenRecord
+        | UiEvent::TriggerOcrCapture
+        | UiEvent::ScreenRecordingChanged { .. }
+        | UiEvent::OcrCaptureFinished(_)) => {
+            handle_media_or_capture_event(rc_coord, ev);
+        }
+
+        // Desktop application launcher & SQLite clipboard pipeline
+        ev @ (UiEvent::LaunchDesktopApp { .. }
+        | UiEvent::ActivateClipboardRow { .. }
+        | UiEvent::LoadClipboardPreview(_)
+        | UiEvent::TogglePinClipboard { .. }
+        | UiEvent::DeleteClipboardRow(_)
+        | UiEvent::ClearClipboardHistory
+        | UiEvent::CopyTextAndClose { .. }
+        | UiEvent::CopyPlainText { .. }) => {
+            handle_app_or_clipboard_event(rc_coord, ev);
+        }
+
+        // Notifications & D-Bus ingestion pipeline
+        ev @ (UiEvent::DismissNotification { .. }
+        | UiEvent::InvokeNotificationAction { .. }
+        | UiEvent::MarkNotificationRead(_)
+        | UiEvent::MarkAllNotificationsRead
+        | UiEvent::ClearAllNotifications
+        | UiEvent::DbusNotificationArrived { .. }
+        | UiEvent::DbusNotificationCloseRequested(_)) => {
+            handle_notification_ui_event(rc_coord, ev);
+        }
+
+        // Native SNI System Tray & DBusMenu forwarding
+        UiEvent::TrayActivate {
+            registered_id,
+            x,
+            y,
+        } => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::TrayActivate {
+                    registered_id,
+                    x,
+                    y,
+                });
+        }
+        UiEvent::TraySecondaryActivate {
+            registered_id,
+            x,
+            y,
+        } => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::TraySecondaryActivate {
+                    registered_id,
+                    x,
+                    y,
+                });
+        }
+        UiEvent::TrayContextMenu {
+            registered_id,
+            x,
+            y,
+        } => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::TrayContextMenu {
+                    registered_id,
+                    x,
+                    y,
+                });
+        }
+        UiEvent::TrayScroll {
+            registered_id,
+            delta,
+            orientation,
+        } => {
+            rc_coord.borrow().backend.send(BackendCommand::TrayScroll {
+                registered_id,
+                delta,
+                orientation,
+            });
+        }
+        UiEvent::TrayFetchMenu {
+            registered_id,
+            menu_path,
+        } => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::TrayFetchMenu {
+                    registered_id,
+                    menu_path,
+                });
+        }
+        UiEvent::TrayMenuClick {
+            registered_id,
+            menu_path,
+            item_id,
+        } => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::TrayMenuClick {
+                    registered_id,
+                    menu_path,
+                    item_id,
+                });
+        }
+        UiEvent::TrayItemsUpdated(items) => {
+            {
+                let mut guard = rc_coord.borrow_mut();
+                guard.model.snapshot.tray_item_count =
+                    u32::try_from(items.len()).unwrap_or(u32::MAX);
+                guard.model.tray_items = items;
+                guard.rail_tray_dirty = true;
+            }
+            schedule_coalesced_ui_flush(rc_coord);
+        }
+        UiEvent::TrayMenuFetched {
+            registered_id,
+            menu_path,
+            root,
+        } => {
+            let guard = rc_coord.borrow();
+            guard.rail.present_tray_menu(
+                &registered_id,
+                &menu_path,
+                &root,
+                guard.model.locale(),
+            );
+        }
+
+        // Native AI Assistant Drawer pipeline
+        ev @ (UiEvent::AiNewConversation
+        | UiEvent::AiSelectConversation(_)
+        | UiEvent::AiDeleteConversation(_)
+        | UiEvent::AiCancelStream
+        | UiEvent::AiSaveWorkspaceConfig(_)
+        | UiEvent::AiSubmitPrompt { .. }
+        | UiEvent::AiStreamStarted { .. }
+        | UiEvent::AiStreamChunk { .. }
+        | UiEvent::AiStartStream { .. }) => {
+            handle_ai_ui_event(rc_coord, ev);
+        }
+
+        UiEvent::StudioProcessExited { pid: _ } => {
+            let mut guard = rc_coord.borrow_mut();
+            let still_on_niri = guard.model.niri.connected
+                && guard
+                    .model
+                    .niri
+                    .windows
+                    .values()
+                    .any(|w| w.app_id.as_deref() == Some(STUDIO_APP_ID));
+            if !still_on_niri {
+                let was_open = guard.open_interactive.remove("selandia-studio");
+                guard.studio_logical_open = false;
+                guard.studio_seen_on_niri = false;
+                guard.sync_snapshot_surfaces();
+                if was_open {
+                    let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
+                        surface: "selandia-studio".to_string(),
+                        visible: false,
+                    });
+                }
+            }
+        }
+        UiEvent::ExecutePowerAction(kind) => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::ExecutePower(kind));
+        }
+        UiEvent::SubmitPolkitAuth {
+            username,
+            cookie,
+            password,
+        } => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::AuthenticatePolkit {
+                    username,
+                    cookie,
+                    password,
+                });
+        }
+        UiEvent::CancelPolkitPrompt { cookie } => {
+            let (seq, win) = {
+                let mut guard = rc_coord.borrow_mut();
+                let active_cookie = guard.polkit.active_cookie();
+                let cancel_cookie = if !cookie.is_empty() {
+                    cookie
+                } else {
+                    active_cookie.unwrap_or_default()
+                };
+                if !cancel_cookie.is_empty() {
+                    guard
+                        .backend
+                        .send(BackendCommand::CancelPolkit { cookie: cancel_cookie });
+                }
+                retire_polkit_locked(&mut guard)
+            };
+            ShellCoordinator::schedule_keyboard_mode_flush(rc_coord);
+            ShellCoordinator::schedule_deferred_unmap(rc_coord, "selandia-polkit", seq, win);
+        }
+        UiEvent::NiriUpdated(niri_live) => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.snapshot.active_workspace_id = niri_live.focused_workspace().map(|w| w.id);
+            guard.model.snapshot.running_window_count =
+                u32::try_from(niri_live.windows.len()).unwrap_or(u32::MAX);
+            if let Some(win) = niri_live.focused_window() {
+                guard.model.snapshot.focused_app_id = win.app_id.clone();
+                guard.model.snapshot.focused_title = win.title.clone();
+            } else {
+                guard.model.snapshot.focused_app_id = None;
+                guard.model.snapshot.focused_title = None;
+            }
+
+            if !guard.model.ephemeral {
+                let has_studio = niri_live
+                    .windows
+                    .values()
+                    .any(|w| w.app_id.as_deref() == Some(STUDIO_APP_ID));
+                if has_studio {
+                    guard.studio_seen_on_niri = true;
+                    guard.studio_logical_open = true;
+                    guard.open_interactive.insert("selandia-studio".to_string());
+                } else if guard.studio_seen_on_niri {
+                    guard.studio_seen_on_niri = false;
+                    guard.studio_logical_open = false;
+                    guard.open_interactive.remove("selandia-studio");
+                }
+            }
+
+            guard.model.niri = niri_live;
+            guard.model.omni_data_gen = guard.model.omni_data_gen.wrapping_add(1);
+            guard.sync_snapshot_surfaces();
+            guard.rail.sync_from_model(&guard.model);
+            if guard.is_omniray_open() && guard.omniray.current_mode() == OmniMode::Windows {
+                guard.omniray.refresh_results(&guard.model);
+            }
+        }
+        UiEvent::AudioUpdated(audio_snap) => {
+            let mut guard = rc_coord.borrow_mut();
+            if let Some(sink) = audio_snap.active_sink() {
+                guard.model.snapshot.audio_volume_percent = sink.volume_percent;
+                guard.model.snapshot.audio_muted = sink.muted;
+            }
+            if let Some(src) = audio_snap.active_source() {
+                guard.model.snapshot.mic_muted = src.muted;
+            }
+            guard.model.audio = audio_snap;
+            guard.rail.sync_from_model(&guard.model);
+            if guard.is_quick_deck_open() {
+                guard.quick_deck.sync_from_model(&guard.model);
+            }
+        }
+        UiEvent::NetworkUpdated {
+            status,
+            access_points,
+        } => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.network_status = status;
+            guard.model.wifi_aps = access_points;
+            guard.model.wifi_scanning = false;
+            guard.rail.sync_from_model(&guard.model);
+            if guard.is_quick_deck_open() {
+                guard.quick_deck.sync_from_model(&guard.model);
+            }
+        }
+        UiEvent::BluetoothUpdated(bt_snap) => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.bluetooth = bt_snap;
+            if guard.is_quick_deck_open() {
+                guard.quick_deck.sync_from_model(&guard.model);
+            }
+            if !guard.model.ephemeral {
+                guard.last_wireless_refresh = Some(Instant::now());
+                guard.backend.send(BackendCommand::RefreshWirelessBatteries);
+            }
+        }
+        UiEvent::WirelessBatteriesUpdated(wb_snap) => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.wireless_batteries = wb_snap;
+            guard.rail.sync_from_model(&guard.model);
+            guard.quick_deck.sync_from_model(&guard.model);
+        }
+        UiEvent::MprisUpdated(track_opt) => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.mpris = track_opt;
+            guard.rail.sync_from_model(&guard.model);
+            if guard.is_quick_deck_open() {
+                guard.quick_deck.sync_from_model(&guard.model);
+            }
+        }
+        UiEvent::HardwareSampled(tele) => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.telemetry = Some(tele);
+            guard.rail.sync_telemetry(&guard.model);
+            if guard.is_quick_deck_open() {
+                guard.quick_deck.sync_from_model(&guard.model);
+            }
+        }
+        UiEvent::WaylandClipboardCaptured { mime_type, bytes } => {
+            rc_coord
+                .borrow_mut()
+                .ingest_clipboard_bytes(mime_type, bytes);
+            schedule_coalesced_ui_flush(rc_coord);
+        }
+        UiEvent::PolkitPromptRequested(prompt) => {
+            {
+                let mut guard = rc_coord.borrow_mut();
+                if let Some(prev_cookie) = guard.polkit.active_cookie()
+                    && prev_cookie != prompt.cookie
+                {
+                    guard
+                        .backend
+                        .send(BackendCommand::CancelPolkit { cookie: prev_cookie });
+                }
+                let win = guard.polkit.window.clone();
+                if guard.polkit_locale_dirty {
+                    let loc = guard.model.locale();
+                    guard.polkit.set_locale(loc);
+                    guard.polkit_locale_dirty = false;
+                }
+                guard.polkit.populate_prompt(prompt);
+                guard.open_interactive.insert("selandia-polkit".to_string());
+                guard.present_layer_surface("selandia-polkit", &win, KeyboardMode::Exclusive);
+                guard.polkit.grab_initial_focus();
+                guard.sync_snapshot_surfaces();
+                guard.sync_compositor_blur_all();
+            }
+            ShellCoordinator::schedule_keyboard_mode_flush(rc_coord);
+        }
+        UiEvent::PolkitPromptCancelled(cookie) => {
+            let pending = {
+                let mut guard = rc_coord.borrow_mut();
+                if guard.polkit.matches_cookie(&cookie) {
+                    Some(retire_polkit_locked(&mut guard))
+                } else {
+                    None
+                }
+            };
+            if let Some((seq, win)) = pending {
+                ShellCoordinator::schedule_keyboard_mode_flush(rc_coord);
+                ShellCoordinator::schedule_deferred_unmap(rc_coord, "selandia-polkit", seq, win);
+            }
+        }
+        UiEvent::PolkitAuthFinished {
+            cookie,
+            authorized,
+            error_message,
+        } => {
+            let pending = {
+                let mut guard = rc_coord.borrow_mut();
+                let should_close =
+                    guard
+                        .polkit
+                        .handle_auth_finished(&cookie, authorized, error_message.as_deref());
+                if should_close {
+                    Some(retire_polkit_locked(&mut guard))
+                } else {
+                    None
+                }
+            };
+            if let Some((seq, win)) = pending {
+                ShellCoordinator::schedule_keyboard_mode_flush(rc_coord);
+                ShellCoordinator::schedule_deferred_unmap(rc_coord, "selandia-polkit", seq, win);
+            }
+        }
+        UiEvent::PerfOutcomeApplied {
+            mode,
+            recommended_dnd,
+        } => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.snapshot.perf_mode = mode;
+            if let Some(dnd) = recommended_dnd {
+                guard.model.snapshot.dnd_enabled = dnd;
+            }
+            guard.rail.sync_from_model(&guard.model);
+            if guard.is_quick_deck_open() {
+                guard.quick_deck.sync_from_model(&guard.model);
+            }
+        }
+        UiEvent::DesktopAppsUpdated(apps) => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.desktop_apps = apps;
+            guard.model.desktop_apps_gen = guard.model.desktop_apps_gen.wrapping_add(1);
+            guard.model.omni_data_gen = guard.model.omni_data_gen.wrapping_add(1);
+            guard
+                .omniray
+                .sync_desktop_apps_icons(&guard.model.desktop_apps);
+            if guard.is_omniray_open()
+                && matches!(guard.omniray.current_mode(), OmniMode::Apps | OmniMode::Windows)
+            {
+                guard.omniray.refresh_results(&guard.model);
+            }
+            guard.rail.sync_from_model(&guard.model);
+        }
+        UiEvent::MonitorsChanged => {
+            rc_coord.borrow_mut().handle_monitors_changed();
+        }
+    }
+}
