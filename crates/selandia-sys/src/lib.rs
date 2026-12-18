@@ -10,6 +10,7 @@
 //! - `ai`: Native async AI assistant (`ai-workspace.json` migrator, SQLite WAL multi-turn session store, SSRF guard, and `curl` SSE/NDJSON token streamer with cancellation handle).
 //! - `capture`: Screenshot (`NiriAction` + `grim`/`slurp` + `satty`), Arc B580 VA-API hardware screen recorder (`gpu-screen-recorder`), offline Tesseract OCR (`chi_sim+eng` / `eng`), and 24-item color swatch ring buffer.
 //! - `system_ops`: Input/Desktop KDL configurator, `xdg-mime`, SwayNC-compatible `NotificationRuleEngine`, `/proc` task & GPU routing inspector, systemd/journalctl/UDisks2/pacman/container/security probes, categorized config editor with unified diff & undo, 7-Layer Health Audit, and transactional Factory Defaults.
+//! - `arch_maintenance`: Bounded Arch `.pacnew`/`.pacsave` scanner & Polkit transactional resolver, zero-subprocess `/proc/modules` inspector, isolated `modules-load.d` / `modprobe.d` blacklist governance, and local `config-backups` archive reader.
 //! - `apps_and_store`: Fast XDG `.desktop` scanner with SQLite frecency & fuzzy ranking, Omni-Ray calculator/unit/color evaluator, and user state loader.
 //! - `pam`: Direct FFI bindings to Linux-PAM 1.7.3 (`libpam.so`).
 //! - `db`: SQLite 3.54 WAL persistence (`clipboard_entries`, `notifications`, `app_frecency`, `ai_conversations`, `ai_messages`, `color_swatches`, `notification_rules`).
@@ -18,6 +19,7 @@
 pub mod ai;
 pub mod app_store_and_netsec;
 pub mod apps_and_store;
+pub mod arch_maintenance;
 pub mod audio;
 pub mod audio_guard;
 pub mod audio_profiles;
@@ -72,6 +74,22 @@ pub use apps_and_store::{
     ScoredDesktopApp, UserDesktopState, eval_omni_expression, launch_desktop_app,
     launch_desktop_app_with_affinity, load_and_migrate_legacy_state, load_user_desktop_state,
     rank_desktop_apps, scan_desktop_apps,
+};
+pub use arch_maintenance::{
+    CRITICAL_PROTECTED_MODULES, ETC_ROOT_PATH, KernelModuleState, KernelModulesSnapshot,
+    LoadedKernelModule, MODPROBE_BLACKLIST_STUDIO_PATH, MODULES_LOAD_STUDIO_PATH,
+    PACNEW_SCAN_MAX_DEPTH, PACNEW_SCAN_MAX_ENTRIES, PROC_MODULES_PATH, PacFileEntry, PacFileKind,
+    PacScanReport, StoredConfigBackupItem, apply_modprobe_blacklist_via_polkit,
+    apply_modules_load_via_polkit, apply_pacnew_via_polkit, build_apply_pacnew_polkit_args,
+    build_modprobe_blacklist_polkit_args, build_modules_load_polkit_args,
+    build_remove_pac_polkit_args, delete_stored_config_backup, delete_stored_config_backup_in,
+    is_critical_protected_module, list_all_config_backups, list_all_config_backups_in,
+    parse_modprobe_blacklist_conf, parse_modules_load_conf, parse_proc_modules,
+    prepare_pac_remove_in, prepare_pacnew_apply_in, probe_kernel_modules, probe_kernel_modules_in,
+    read_stored_config_backup, read_stored_config_backup_in, remove_pac_file_via_polkit,
+    render_modprobe_blacklist_conf, render_modules_load_conf, scan_pac_files, scan_pac_files_in,
+    scan_pac_files_in_with_limits, validate_blacklist_module_name, validate_etc_pac_path,
+    validate_kernel_module_name,
 };
 pub use audio::{
     AudioController, AudioError, AudioSnapshot, PipeWireClockSettings, SinkInfo, SinkInputInfo,

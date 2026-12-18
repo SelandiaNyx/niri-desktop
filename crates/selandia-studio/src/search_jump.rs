@@ -671,6 +671,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::ConfigsAudit,
+            card_id: "kernel-modules",
+            zh: "内核模块监控、开机自启与黑名单策略",
+            en: "Kernel Modules Inspector, Auto-Load & Blacklist",
+            sub_zh: "实时查看 /proc/modules 运行中模块，管理开机自动加载与安全模块黑名单独立规则",
+            sub_en: "Inspect live /proc/modules state and manage isolated boot auto-load and protected modprobe blacklist drop-ins",
+            kw: "kernel modules lsmod proc modules-load modprobe blacklist driver dropin 内核模块 模块 自启 黑名单 驱动",
+        },
+        StaticCardSpec {
+            tab: StudioTab::ConfigsAudit,
             card_id: "configs-editor",
             zh: "全系统配置文件编辑器、搜索、差异预览与撤销",
             en: "Full-OS Config Editor, Search, Diff Preview & Undo",
@@ -689,12 +698,30 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::ConfigsAudit,
+            card_id: "pacnew-resolver",
+            zh: "Arch pacnew 与 pacsave 更新残留合并",
+            en: "Arch .pacnew & .pacsave Diff Resolver",
+            sub_zh: "扫描 /etc 下的 pacnew 与 pacsave 文件，对比差异并经 Polkit 备份应用或清理",
+            sub_en: "Scan /etc for .pacnew and .pacsave files, inspect unified diffs, and resolve safely via Polkit backups",
+            kw: "pacnew pacsave pacdiff merge diff etc pacman update resolve 更新残留 配置合并 差异 清理",
+        },
+        StaticCardSpec {
+            tab: StudioTab::ConfigsAudit,
             card_id: "kdl-snapshots",
             zh: "配置快照管理与恢复出厂默认设置",
             en: "Config Snapshots & Transactional Factory Defaults",
             sub_zh: "创建与恢复时间点配置快照，或在保留显示器与硬件参数前提下恢复出厂默认",
             sub_en: "Create or restore config snapshots and run transactional factory reset preserving monitor guards",
             kw: "snapshot backup restore rollback factory reset default 快照 备份 恢复 回滚 出厂设置",
+        },
+        StaticCardSpec {
+            tab: StudioTab::ConfigsAudit,
+            card_id: "config-backups-history",
+            zh: "单文件配置历史备份归档浏览",
+            en: "Config Backup History Archive",
+            sub_zh: "查看编辑器、内核调优、模块策略与 pacnew 处理前自动留存的历史备份文件",
+            sub_en: "Inspect and manage local .bak backups archived before config edits, tuning, and .pacnew actions",
+            kw: "config backups history bak archive preview delete 配置备份 历史备份 归档 预览",
         },
     ];
 
@@ -956,6 +983,12 @@ mod tests {
             ("降噪 回声消除", "audio-echo-cancel"),
             ("echo cancel webrtc", "audio-echo-cancel"),
             ("ocr 取色", "capture-ocr-swatches"),
+            // Wave 1 Track D: Domain 10 Kernel Modules, Pacnew & Backup Archive
+            ("内核模块 黑名单", "kernel-modules"),
+            ("modprobe blacklist", "kernel-modules"),
+            ("pacnew pacsave", "pacnew-resolver"),
+            ("历史备份 归档", "config-backups-history"),
+            ("backup history archive", "config-backups-history"),
         ] {
             let hits = search_jump_catalog(&catalog, query, 5);
             assert!(

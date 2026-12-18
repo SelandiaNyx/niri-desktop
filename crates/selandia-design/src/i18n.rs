@@ -464,6 +464,9 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "systemd-oomd",
     "fstrim",
     "Snapper",
+    "pacnew",
+    "pacsave",
+    "modprobe",
     "ReBAR",
     "RPM",
     "TCP",
@@ -714,6 +717,9 @@ fn is_technical_filename_or_sysctl(token: &str) -> bool {
         ".traineddata",
         ".db",
         ".sqlite",
+        ".pacnew",
+        ".pacsave",
+        ".bak",
     ];
     for ext in ALLOWED_FILE_EXTS {
         if let Some(stem) = lower.strip_suffix(ext)
