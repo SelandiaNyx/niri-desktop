@@ -52,18 +52,23 @@
 
 ## 2. All-in-One Studio 运维、Polkit 提权与故障隔离
 
-`selandia-studio` 已将常见日常排障与系统级调优统一收束在 10 大控制域内（后端模块化拆分与完整隔离矩阵见 [FILE_MAP.md](FILE_MAP.md)）：
+`selandia-studio` 已将常见日常排障与系统级调优统一收束在 11 页（`Home` 总览 + 10 大模块化分段子标签控制域）内（后端模块化拆分与完整隔离矩阵见 [FILE_MAP.md](FILE_MAP.md)）：
 
-- **全系统配置文件与 `/etc` 事务编辑（Domain 10 `ConfigsAudit`）**：
-  - `ConfigFilesManager`（位于 `crates/selandia-sys/src/system_ops/config_manager.rs`）统一管理 **Niri 模块**（含独立隔离的 `conf/render-guard.kdl` 与 `conf/custom-binds.kdl`）、**桌面应用配置**（含 `MangoHud.conf`、WirePlumber/PipeWire 护盾 drop-in）与 **系统 `/etc` 配置**（`pacman.conf`、`makepkg.conf`、`mkinitcpio.conf`、`zram-generator.conf`、`99-selandia-thp-madvise.conf`、`99-selandia-studio.conf`、`greetd`、`hosts`、`environment` 及动态发现的 `sysctl.d`/`tmpfiles.d`/`modprobe.d`/`udev/rules.d`，`/etc/fstab` 始终只读保护）。
-  - 保存前必经统一 Diff 预览与语法校验（KDL 调用 `niri validate -c`）；系统文件经标准 `pkexec` Polkit 鉴权写回；每次写入自动备份至 `${XDG_STATE_HOME:-~/.local/state}/selandia-niri/config-backups/` 支持一键撤销。
-  - **7 层健康体检 (`health_audit.rs`)**：覆盖合成器与显示输出、通用多厂商 GPU 与传感器（`xe`/`i915`/`amdgpu`/`nvidia`）、音频与多媒体、D-Bus 与 XDG 门户、网络与安全、存储与内核参数、Niri 配置完整性；**恢复出厂默认 (`restore_factory_defaults_transactional`)** 会刻意保留 `conf/render-guard.kdl`、`conf/custom-binds.kdl`、`conf/local.kdl` 与 `monitor.kdl`。
-- **高采样率 USB 与游戏音频防爆音护盾（Domain 4 `AudioCapture`）**：
+- **全系统配置文件、`/etc` 事务编辑、`.pacnew` 与内核模块治理（Domain 10 `ConfigsAudit`）**：
+  - `ConfigFilesManager`（位于 `crates/selandia-sys/src/system_ops/config_manager.rs`）统一管理 **Niri 模块**（含独立隔离的 `conf/render-guard.kdl`、`conf/custom-binds.kdl` 与 `conf/custom-window-rules.kdl`）、**桌面应用配置**（含 `MangoHud.conf`、WirePlumber/PipeWire 护盾 drop-in）与 **系统 `/etc` 配置**（`pacman.conf`、`makepkg.conf`、`mkinitcpio.conf`、`zram-generator.conf`、`99-selandia-thp-madvise.conf`、`99-selandia-studio.conf`、`greetd`、`hosts`、`environment` 及动态发现的 `sysctl.d`/`tmpfiles.d`/`modprobe.d`/`udev/rules.d`，`/etc/fstab` 始终只读保护）。
+  - 保存前必经统一 Diff 预览与语法校验（KDL 调用 `niri validate -c`）；系统文件经标准 `pkexec` Polkit 鉴权写回；每次写入自动备份至 `${XDG_STATE_HOME:-~/.local/state}/selandia-niri/config-backups/` 支持在 Sub-tab 4 (`backup_reset.rs`) 浏览预览、清理与一键撤销。
+  - **Arch `.pacnew`/`.pacsave` 治理与模块黑名单 (`arch_maintenance.rs`)**：Home 注意力横幅与 Domain 10 Sub-tab 3 (`pacnew-resolver`) 提供深度受限 `/etc` 扫描与统一 Diff，经二次确认 + Polkit 备份后合并或移除（自动屏蔽 `shadow`/`passwd`/`sudoers`/`polkit-1`/`crypttab` 等关键认证文件）；Sub-tab 1 (`kernel_modules.rs`) 可只读浏览 `/proc/modules` 并隔离管理 `/etc/modules-load.d/99-selandia-studio.conf` 与 `/etc/modprobe.d/99-selandia-blacklist.conf`（禁止拉黑核心引导/存储/输入模块）。
+  - **7 层健康体检 (`health_audit.rs`)**：覆盖合成器与显示输出、通用多厂商 GPU 与传感器（`xe`/`i915`/`amdgpu`/`nvidia`）、音频与多媒体、D-Bus 与 XDG 门户、网络与安全、存储与内核参数、Niri 配置完整性；**恢复出厂默认 (`restore_factory_defaults_transactional`)** 会刻意保留 `conf/render-guard.kdl`、`conf/custom-binds.kdl`、`conf/custom-window-rules.kdl`、`conf/local.kdl` 与 `monitor.kdl`。
+- **高采样率 USB、游戏音频防爆音护盾与 PipeWire 回声消除（Domain 4 `AudioCapture`）**：
   - `crates/selandia-sys/src/audio_guard.rs` 动态探测 `>= 96 kHz` USB ALSA 播放节点，生成独立用户 drop-in `~/.config/wireplumber/wireplumber.conf.d/51-selandia-usb-audio-guard.conf` 等比放大 `api.alsa.headroom` / `period-size`（保持 `~10.67 ms` 余量而不触碰 `48 kHz` 设备），并在 `~/.config/pipewire/pipewire-pulse.conf.d/51-selandia-wine-audio.conf` 为 Wine/游戏设置 `512/48000` 安全缓冲地板。
-  - 若需临时排查，可在 Studio 一键关闭或直接移除这两个独立 drop-in，完全不影响 PipeWire 主进程与其他音频配置。
-- **Systemd 服务、启动耗时与任务管理器（Domain 6 & Domain 7）**：
-  - Domain 7 支持 User (`--user`) 与 System (`Polkit`) 服务启停/自启切换（内置 PID1/D-Bus/udev/Polkit/logind/NetworkManager 防误停护盾）、`systemctl cat` 定义 Popover、`systemd-analyze` 启动耗时定位、一键跳转 `journalctl` 与 Btrfs Snapper 只读快照查看。
-  - Domain 6 内置 2 秒实时刷新任务管理器（`/proc/<pid>` 详情、线程/cgroup、非特权/`pkexec` `nice` 调优、`SIGSTOP`/`SIGCONT` 挂起恢复）与 Waydroid LXC cgroup v2 `cpuset.cpus` 绑核。
+  - `crates/selandia-sys/src/audio_profiles.rs` 负责动态声卡配置文件/蓝牙编码切换与隔离 drop-in `~/.config/pipewire/pipewire.conf.d/52-selandia-echo-cancel.conf`（WebRTC 回声消除/降噪，内置 `flags = [ ifexists nofail ]`）。
+  - 若需临时排查，可在 Studio 一键关闭或直接移除对应独立 drop-in，完全不影响 PipeWire 主进程与其他音频配置。
+- **网络代理、`/etc/hosts` 隔离区块与个性化窗口规则（Domain 5 & Domain 9）**：
+  - `net_advanced.rs` 将会话代理隔离写入 `~/.config/environment.d/60-selandia-proxy.conf`（停用即移除），并将 `/etc/hosts` 自定义域名严格限定在 `# BEGIN SELANDIA HOSTS` .. `# END SELANDIA HOSTS` 区间内备份后经 Polkit 原子更新。
+  - `window_rules.rs` 将 Studio 定制的单应用窗口规则隔离写回 `niri/conf/custom-window-rules.kdl`（全树 `niri validate -c` 门禁，不影响 `windows.kdl` 与 `window-rules-games.kdl`）。
+- **Systemd 服务、定时器、SMART/fstab 与任务管理器（Domain 6 & Domain 7）**：
+  - Domain 7 支持 User (`--user`) 与 System (`Polkit`) 服务及 `.timer` 定时任务启停/立即触发（内置核心服务与核心定时器防误停护盾）、`systemctl cat` 定义 Popover、`systemd-analyze` 启动耗时定位、`smartctl`/NVMe 健康与只读 `/etc/fstab` 检验、一键跳转 `journalctl` 与 Btrfs Snapper 快照管理。
+  - Domain 6 内置 2 秒实时刷新任务管理器（`/proc/<pid>` 详情、线程/cgroup、非特权/`pkexec` `nice` 调优、`SIGSTOP`/`SIGCONT` 挂起恢复）与通用多厂商 GPU/APU 分流及 Waydroid LXC cgroup v2 `cpuset.cpus` 绑核。
 
 ---
 
