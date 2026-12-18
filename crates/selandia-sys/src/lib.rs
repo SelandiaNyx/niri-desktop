@@ -20,6 +20,7 @@ pub mod app_store_and_netsec;
 pub mod apps_and_store;
 pub mod audio;
 pub mod audio_guard;
+pub mod audio_profiles;
 pub mod autostart;
 pub mod brightness;
 pub mod capture;
@@ -84,6 +85,17 @@ pub use audio_guard::{
     parse_pw_top_xrun_errors, probe_audio_xrun_guard_status,
     render_pipewire_pulse_wine_guard_conf, render_wireplumber_usb_guard_conf,
     write_audio_xrun_guard_files_in,
+};
+pub use audio_profiles::{
+    AudioCardBus, AudioCardInfo, AudioCardProfileInfo, AudioCardsProbe, BluetoothCodecKind,
+    EasyEffectsStatus, EchoCancelApplyOutcome, EchoCancelOptions, EchoCancelStatus,
+    PIPEWIRE_ECHO_CANCEL_REL, SELANDIA_ECHO_CANCEL_SINK_NAME, SELANDIA_ECHO_CANCEL_SOURCE_NAME,
+    apply_echo_cancel_guard, build_set_card_profile_args, default_echo_cancel_conf_path,
+    detect_easyeffects_status, detect_easyeffects_status_in, detect_pipewire_echo_cancel_modules,
+    detect_pipewire_echo_cancel_modules_in, parse_echo_cancel_conf, parse_pactl_cards_json,
+    probe_audio_cards, probe_audio_cards_status, probe_echo_cancel_status,
+    probe_echo_cancel_status_in, render_echo_cancel_conf, set_card_profile, validate_card_name,
+    validate_profile_name, write_echo_cancel_conf_in,
 };
 pub use autostart::{
     ALLOWED_CONTAINER_RUNTIME_UNITS, AutostartEntry, HostFirewallBackend,
