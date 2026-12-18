@@ -1,0 +1,303 @@
+//! `Nyx Rail` Start Zone: Brand/Omni-Ray sigil trigger and Niri Workspaces strip.
+//!
+//! ## What This Module Owns
+//! - Brand trigger button (`brand_btn`: left-click Omni-Ray, right-click Studio Appearance,
+//!   middle-click rail visibility toggle) and start-zone divider (`start_divider`).
+//! - Niri Workspace pills (`workspaces_box` / `.nyx-rail-workspace`) with 2D `WorkspaceColumnPips`,
+//!   fallback 1..=4 indicator when Niri IPC is offline, and signature-hashed incremental rebuilds.
+//! - Tactile `EventControllerScroll` (`BOTH_AXES | DISCRETE`) on `workspaces_box` with a `110ms`
+//!   step gate emitting `UiEvent::StepWorkspace(±1)` cleanly across mouse wheels and touchpads.
+//!
+//! ## What This Module Does NOT Own
+//! - Running application dock icons (`running_apps`), 4-way `DockEdge` reflow (`layout_reflow`),
+//!   or compositor IPC execution (`daemon`/`backend`).
+
+use std::cell::Cell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gtk4::prelude::*;
+use selandia_design::tr;
+use selandia_ipc::{ShellSurface, StudioTab, SurfaceAction, UiLocale};
+use selandia_sys::NiriWorkspace;
+use tokio::sync::mpsc::UnboundedSender;
+
+use super::layout_reflow::RailCellDims;
+use super::set_accessible_tooltip;
+use crate::state::{OmniMode, ShellModel, UiEvent, resolve_brand_svg_path};
+use crate::surfaces::clear_box_children;
+
+/// Start-zone widgets and signature state for the Brand sigil and Niri Workspaces strip.
+pub(super) struct WorkspacesSection {
+    pub brand_btn: gtk4::Button,
+    pub start_divider: gtk4::Box,
+    pub workspaces_box: gtk4::Box,
+    workspaces_sig: Rc<Cell<u64>>,
+    ui_tx: UnboundedSender<UiEvent>,
+}
+
+/// Resolve a discrete workspace step direction (`+1` next / `-1` previous) from scroll deltas.
+/// Prioritizes vertical scroll (`dy`) and falls back to horizontal scroll (`dx`) for `Top`/`Bottom`
+/// rails, ignoring sub-`0.05` micro-jitter.
+pub(super) fn resolve_workspace_scroll_dir(dx: f64, dy: f64) -> Option<i8> {
+    let primary = if dy.abs() >= dx.abs() { dy } else { dx };
+    if primary.abs() < 0.05 {
+        None
+    } else if primary > 0.0 {
+        Some(1)
+    } else {
+        Some(-1)
+    }
+}
+
+/// Build the Brand sigil button, divider, and scrollable Niri Workspaces strip.
+pub(super) fn build(
+    ui_tx: &UnboundedSender<UiEvent>,
+    init_dims: RailCellDims,
+    item_gap: i32,
+) -> WorkspacesSection {
+    let brand_btn = gtk4::Button::new();
+    brand_btn.add_css_class("nyx-icon-btn");
+    brand_btn.set_cursor_from_name(Some("pointer"));
+    brand_btn.set_size_request(init_dims.cell_dim, init_dims.cell_dim);
+
+    if let Some(svg_path) = resolve_brand_svg_path() {
+        let pic = gtk4::Picture::for_filename(&svg_path);
+        pic.set_content_fit(gtk4::ContentFit::Contain);
+        pic.set_size_request(20, 20);
+        brand_btn.set_child(Some(&pic));
+    } else {
+        let lbl = gtk4::Label::new(Some("01"));
+        lbl.add_css_class("nyx-tabular");
+        brand_btn.set_child(Some(&lbl));
+    }
+
+    {
+        let tx = ui_tx.clone();
+        brand_btn.connect_clicked(move |_| {
+            let _ = tx.send(UiEvent::OpenOmni(OmniMode::Apps));
+        });
+    }
+    {
+        let tx = ui_tx.clone();
+        let right_click = gtk4::GestureClick::new();
+        right_click.set_button(3);
+        right_click.connect_released(move |_, _, _, _| {
+            let _ = tx.send(UiEvent::Surface {
+                surface: ShellSurface::Studio(Some(StudioTab::Appearance)),
+                action: SurfaceAction::Open,
+            });
+        });
+        brand_btn.add_controller(right_click);
+    }
+    {
+        let tx = ui_tx.clone();
+        let mid_click = gtk4::GestureClick::new();
+        mid_click.set_button(2);
+        mid_click.connect_released(move |_, _, _, _| {
+            let _ = tx.send(UiEvent::BarToggle);
+        });
+        brand_btn.add_controller(mid_click);
+    }
+
+    let start_divider = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    start_divider.add_css_class("nyx-rail-divider");
+    start_divider.set_halign(gtk4::Align::Center);
+    start_divider.set_valign(gtk4::Align::Center);
+
+    let workspaces_box = gtk4::Box::new(gtk4::Orientation::Vertical, item_gap);
+    workspaces_box.set_halign(gtk4::Align::Center);
+    workspaces_box.set_valign(gtk4::Align::Center);
+    {
+        let tx = ui_tx.clone();
+        let last_scroll = Rc::new(Cell::new(Instant::now() - Duration::from_secs(1)));
+        // `DISCRETE` converts both mouse wheel notches and smooth touchpad motion into clean
+        // unit wheel steps, while the 110ms gate prevents accidental multi-workspace skipping.
+        let scroll = gtk4::EventControllerScroll::new(
+            gtk4::EventControllerScrollFlags::BOTH_AXES
+                | gtk4::EventControllerScrollFlags::DISCRETE,
+        );
+        scroll.connect_scroll(move |_, dx, dy| {
+            let Some(dir) = resolve_workspace_scroll_dir(dx, dy) else {
+                return glib::Propagation::Proceed;
+            };
+            let now = Instant::now();
+            if now.duration_since(last_scroll.get()) >= Duration::from_millis(110) {
+                last_scroll.set(now);
+                let _ = tx.send(UiEvent::StepWorkspace(dir));
+            }
+            glib::Propagation::Stop
+        });
+        workspaces_box.add_controller(scroll);
+    }
+
+    WorkspacesSection {
+        brand_btn,
+        start_divider,
+        workspaces_box,
+        workspaces_sig: Rc::new(Cell::new(0)),
+        ui_tx: ui_tx.clone(),
+    }
+}
+
+impl WorkspacesSection {
+    /// Update localized tooltip and accessible label on the Brand/Omni-Ray trigger.
+    pub fn sync_brand_tooltip(&self, loc: UiLocale) {
+        let brand_tip = tr(
+            loc,
+            "打开 Omni-Ray (Mod+Space) · 右键打开 Studio · 中键切换显示",
+            "Open Omni-Ray (Mod+Space) · Right-click for Studio · Middle-click toggle bar",
+        );
+        set_accessible_tooltip(&self.brand_btn, brand_tip);
+    }
+
+    /// Rebuild Niri workspace pills & 2D column pips when the workspace snapshot or layout changes.
+    pub fn rebuild(&self, model: &ShellModel, horizontal: bool, rail_w: i32) {
+        let loc = model.locale();
+        let dims = RailCellDims::for_rail(rail_w);
+        let connected = model.niri.connected;
+
+        let mut hasher = DefaultHasher::new();
+        loc.as_code().hash(&mut hasher);
+        horizontal.hash(&mut hasher);
+        rail_w.hash(&mut hasher);
+        connected.hash(&mut hasher);
+        model.niri.workspaces.len().hash(&mut hasher);
+        if model.niri.workspaces.is_empty() {
+            model.snapshot.active_workspace_id.hash(&mut hasher);
+        } else {
+            for ws in &model.niri.workspaces {
+                ws.id.hash(&mut hasher);
+                ws.idx.hash(&mut hasher);
+                ws.name.hash(&mut hasher);
+                ws.is_urgent.hash(&mut hasher);
+                ws.is_active.hash(&mut hasher);
+                ws.is_focused.hash(&mut hasher);
+                ws.active_window_id.is_some().hash(&mut hasher);
+                if ws.is_focused || ws.is_active {
+                    let pips = model.niri.workspace_column_pips(ws.id);
+                    pips.total_columns.hash(&mut hasher);
+                    pips.focused_column.hash(&mut hasher);
+                }
+            }
+        }
+        let sig = hasher.finish();
+        if self.workspaces_sig.get() == sig {
+            return;
+        }
+        self.workspaces_sig.set(sig);
+
+        clear_box_children(&self.workspaces_box);
+
+        let fallback_workspaces: Vec<NiriWorkspace>;
+        let list: &[NiriWorkspace] = if model.niri.workspaces.is_empty() {
+            let active_id = model.snapshot.active_workspace_id.unwrap_or(1);
+            fallback_workspaces = (1..=4_u64)
+                .map(|i| NiriWorkspace {
+                    id: i,
+                    idx: i as u8,
+                    name: None,
+                    output: None,
+                    is_urgent: false,
+                    is_active: i == active_id,
+                    is_focused: i == active_id,
+                    active_window_id: None,
+                })
+                .collect();
+            &fallback_workspaces
+        } else {
+            &model.niri.workspaces
+        };
+
+        for ws in list {
+            let btn = gtk4::Button::new();
+            btn.add_css_class("nyx-rail-workspace");
+            if horizontal {
+                btn.set_size_request(-1, dims.cell_dim);
+            } else {
+                btn.set_size_request(dims.cell_dim, -1);
+            }
+            if !connected {
+                btn.add_css_class("disconnected");
+            }
+            btn.set_cursor_from_name(Some("pointer"));
+            if ws.is_focused || ws.is_active {
+                btn.add_css_class("active");
+            } else if ws.active_window_id.is_some() {
+                btn.add_css_class("occupied");
+            }
+            if ws.is_urgent {
+                btn.add_css_class("urgent");
+            }
+
+            let pill_box = gtk4::Box::new(
+                if horizontal {
+                    gtk4::Orientation::Horizontal
+                } else {
+                    gtk4::Orientation::Vertical
+                },
+                3,
+            );
+            pill_box.set_halign(gtk4::Align::Center);
+            pill_box.set_valign(gtk4::Align::Center);
+            if horizontal {
+                pill_box.set_margin_start(6);
+                pill_box.set_margin_end(6);
+            }
+
+            let num_lbl = gtk4::Label::new(Some(&format!("{:02}", ws.idx)));
+            num_lbl.add_css_class("nyx-workspace-index");
+            pill_box.append(&num_lbl);
+
+            if ws.is_focused || ws.is_active {
+                let pips = model.niri.workspace_column_pips(ws.id);
+                let total_cols = pips.total_columns.clamp(1, 5);
+                let focused_col = pips.focused_column.unwrap_or(1).clamp(1, total_cols);
+                let pips_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+                pips_row.set_halign(gtk4::Align::Center);
+                pips_row.set_valign(gtk4::Align::Center);
+                for col_i in 1..=total_cols {
+                    let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+                    dot.add_css_class("nyx-column-pip");
+                    if col_i == focused_col {
+                        dot.add_css_class("active");
+                    }
+                    pips_row.append(&dot);
+                }
+                pill_box.append(&pips_row);
+            }
+
+            btn.set_child(Some(&pill_box));
+            let ws_tip = match (
+                connected,
+                ws.name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (false, _) => match loc {
+                    UiLocale::ZhCn => format!("工作区 {:02}（未连接 Niri）", ws.idx),
+                    UiLocale::EnUs => format!("Workspace {:02} (Niri offline)", ws.idx),
+                },
+                (true, Some(name)) => format!("{:02} · {name}", ws.idx),
+                (true, None) => match loc {
+                    UiLocale::ZhCn => format!("工作区 {:02}", ws.idx),
+                    UiLocale::EnUs => format!("Workspace {:02}", ws.idx),
+                },
+            };
+            set_accessible_tooltip(&btn, &ws_tip);
+
+            let ws_id = ws.id;
+            let ws_idx = ws.idx;
+            let tx = self.ui_tx.clone();
+            btn.connect_clicked(move |_| {
+                if connected {
+                    let _ = tx.send(UiEvent::FocusWorkspaceId(ws_id));
+                } else {
+                    let _ = tx.send(UiEvent::FocusWorkspaceIndex(ws_idx));
+                }
+            });
+
+            self.workspaces_box.append(&btn);
+        }
+    }
+}
