@@ -384,12 +384,12 @@ pub fn build_studio_window(
     split_box.set_vexpand(true);
 
     // --- Left Architectural Navigation Rail (`240px`) ---
-    let left_rail = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    let left_rail = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     left_rail.add_css_class("nyx-studio-rail");
     left_rail.set_size_request(LEFT_RAIL_WIDTH, -1);
     left_rail.set_vexpand(true);
 
-    let brand_card = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    let brand_card = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
     brand_card.add_css_class("nyx-rail-brand-box");
     let brand_top = gtk4::Label::new(Some(tr(init_loc, "Selandia Nyx", "SELANDIA NYX")));
     brand_top.add_css_class("nyx-overline");
@@ -431,17 +431,21 @@ pub fn build_studio_window(
     let nav_scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .propagate_natural_height(false)
         .vexpand(true)
         .build();
+    nav_scroll.set_margin_bottom(2);
     let nav_list = gtk4::ListBox::new();
     nav_list.add_css_class("nyx-nav-list");
     nav_list.set_selection_mode(gtk4::SelectionMode::Browse);
-    nav_list.set_vexpand(true);
+    nav_list.set_valign(gtk4::Align::Start);
+    nav_list.set_margin_bottom(4);
+    nav_list.set_adjustment(Some(&nav_scroll.vadjustment()));
     nav_scroll.set_child(Some(&nav_list));
     left_rail.append(&nav_scroll);
 
     // Live Footer Card: Structural Archetype + Daemon Connection Status
-    let footer_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let footer_card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     footer_card.add_css_class("nyx-rail-footer-card");
 
     let (_, _, init_arch_short) = archetype_labels(init_cfg.resolved.corner_profile, init_loc);
@@ -730,7 +734,7 @@ pub fn build_studio_window(
                             icon.add_css_class("nyx-nav-icon");
                             icon.set_valign(gtk4::Align::Center);
 
-                            let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+                            let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
                             text_col.set_hexpand(true);
                             text_col.set_valign(gtk4::Align::Center);
 

@@ -398,34 +398,46 @@ fn execute_monkey_probe(
             rc_coord.borrow_mut().flush_pending_ui_refreshes();
         }
         MonkeyAction::HealthMetrics => {
-            let mut guard = rc_coord.borrow_mut();
-            if guard.open_interactive.is_empty() {
-                for (key, win) in [
-                    ("selandia-deck", guard.quick_deck.window.clone()),
-                    ("selandia-omniray", guard.omniray.window.clone()),
-                    ("selandia-notifications", guard.notif_drawer.window.clone()),
-                    ("selandia-ai", guard.ai_drawer.window.clone()),
-                    ("selandia-power", guard.power.window.clone()),
-                    ("selandia-polkit", guard.polkit.window.clone()),
-                ] {
-                    if win.is_visible() {
-                        let next_seq = guard
-                            .surface_unmap_seq
-                            .get(key)
-                            .copied()
-                            .unwrap_or(0)
-                            .wrapping_add(1);
-                        guard.surface_unmap_seq.insert(key, next_seq);
-                        win.set_visible(false);
-                        win.set_opacity(1.0);
-                        win.set_can_target(true);
+            let mut deferred_unmaps: Vec<(&'static str, u64, gtk4::ApplicationWindow)> = Vec::new();
+            {
+                let mut guard = rc_coord.borrow_mut();
+                if guard.open_interactive.is_empty() {
+                    let candidates: [(&'static str, gtk4::ApplicationWindow); 6] = [
+                        ("selandia-deck", guard.quick_deck.window.clone()),
+                        ("selandia-omniray", guard.omniray.window.clone()),
+                        ("selandia-notifications", guard.notif_drawer.window.clone()),
+                        ("selandia-ai", guard.ai_drawer.window.clone()),
+                        ("selandia-power", guard.power.window.clone()),
+                        ("selandia-polkit", guard.polkit.window.clone()),
+                    ];
+                    for (key, win) in candidates {
+                        // Never force `win.set_visible(false)` mid-frame (`GDK_FRAME_PREPARING` /
+                        // incomplete frame timings). If a deferred unmap is already scheduled for
+                        // this closed window, preserve it; otherwise retire through the shared
+                        // frame-clock-safe deferred unmap pipeline.
+                        if win.is_visible() && !guard.has_pending_unmap(key) {
+                            let seq = guard.prepare_retire_layer_surface(key, &win);
+                            deferred_unmaps.push((key, seq, win));
+                        }
+                    }
+                    if guard.has_pending_theme_housekeeping() {
+                        if let Some(timer) = guard.css_apply_timer.take() {
+                            timer.remove();
+                        }
+                        guard.flush_deferred_theme_housekeeping();
                     }
                 }
-                if guard.has_pending_theme_housekeeping() {
-                    if let Some(timer) = guard.css_apply_timer.take() {
-                        timer.remove();
-                    }
-                    guard.flush_deferred_theme_housekeeping();
+            }
+            if !deferred_unmaps.is_empty() {
+                ShellCoordinator::schedule_keyboard_mode_flush(rc_coord);
+                for (key, seq, win) in deferred_unmaps {
+                    ShellCoordinator::schedule_deferred_unmap_with_delay(
+                        rc_coord,
+                        key,
+                        seq,
+                        win,
+                        std::time::Duration::from_millis(16),
+                    );
                 }
             }
         }

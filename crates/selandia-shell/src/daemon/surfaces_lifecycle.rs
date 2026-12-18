@@ -37,7 +37,10 @@ use selandia_ipc::{DaemonEvent, ShellSurface, StudioTab, SurfaceAction};
 use super::theme_engine::schedule_deferred_theme_housekeeping;
 use super::{STUDIO_APP_ID, ShellCoordinator};
 use crate::state::{BackendCommand, OmniMode};
-use crate::surfaces::{resolve_primary_gdk_monitor, sync_window_monitor};
+use crate::surfaces::{
+    resolve_primary_gdk_monitor, surface_has_incomplete_frame, surface_is_frame_preparing,
+    sync_window_monitor,
+};
 use crate::wayland_bridge::apply_empty_input_region;
 
 impl ShellCoordinator {
@@ -101,6 +104,7 @@ impl ShellCoordinator {
             .unwrap_or(0)
             .wrapping_add(1);
         self.surface_unmap_seq.insert(key, next_seq);
+        self.pending_unmaps.remove(key);
         win.set_opacity(1.0);
         win.set_can_target(true);
         if self.input_region_cleared.remove(key)
@@ -235,6 +239,16 @@ impl ShellCoordinator {
         unmaps
     }
 
+    /// Return `true` when `key` is already retired and has an active deferred unmap pending for
+    /// its current `surface_unmap_seq` generation.
+    pub(super) fn has_pending_unmap(&self, key: &'static str) -> bool {
+        let Some(&scheduled_seq) = self.pending_unmaps.get(key) else {
+            return false;
+        };
+        !self.is_surface_key_open(key)
+            && self.surface_unmap_seq.get(key).copied() == Some(scheduled_seq)
+    }
+
     pub(super) fn schedule_deferred_unmap(
         rc_self: &Rc<RefCell<Self>>,
         key: &'static str,
@@ -250,13 +264,14 @@ impl ShellCoordinator {
         );
     }
 
-    fn schedule_deferred_unmap_with_delay(
+    pub(super) fn schedule_deferred_unmap_with_delay(
         rc_self: &Rc<RefCell<Self>>,
         key: &'static str,
         seq: u64,
         win: gtk4::ApplicationWindow,
         initial_delay: Duration,
     ) {
+        rc_self.borrow_mut().pending_unmaps.insert(key, seq);
         // Defer empty `wl_region` click-through mask to the next main-loop idle turn so tight
         // synchronous toggle bursts never flood `libwayland-client`'s outgoing buffer (`EAGAIN`).
         let weak_idle = Rc::downgrade(rc_self);
@@ -274,7 +289,7 @@ impl ShellCoordinator {
                 apply_empty_input_region(&win_idle);
             }
         });
-        Self::schedule_deferred_unmap_step(rc_self, key, seq, win, initial_delay, 0);
+        Self::schedule_deferred_unmap_step(rc_self, key, seq, win, initial_delay, 0, 0);
     }
 
     fn schedule_deferred_unmap_step(
@@ -283,6 +298,7 @@ impl ShellCoordinator {
         seq: u64,
         win: gtk4::ApplicationWindow,
         delay: Duration,
+        burst_retries: u8,
         frame_wait_retries: u8,
     ) {
         let weak = Rc::downgrade(rc_self);
@@ -301,31 +317,34 @@ impl ShellCoordinator {
                 (stale, active)
             };
             if !still_stale {
+                let mut guard = strong.borrow_mut();
+                if guard.pending_unmaps.get(key).copied() == Some(seq) {
+                    guard.pending_unmaps.remove(key);
+                }
                 return;
             }
-            if burst_active && frame_wait_retries < 40 {
+            if burst_active && burst_retries < 8 {
                 Self::schedule_deferred_unmap_step(
                     &strong,
                     key,
                     seq,
                     win,
                     Duration::from_millis(96),
-                    frame_wait_retries.saturating_add(1),
+                    burst_retries.saturating_add(1),
+                    frame_wait_retries,
                 );
                 return;
             }
-            if frame_wait_retries < 44
-                && win
-                    .frame_clock()
-                    .and_then(|clock| clock.current_timings())
-                    .is_some_and(|timings| !timings.is_complete())
-            {
+            let preparing = surface_is_frame_preparing(&win);
+            let incomplete = preparing || surface_has_incomplete_frame(&win);
+            if preparing || (frame_wait_retries < 44 && incomplete) {
                 Self::schedule_deferred_unmap_step(
                     &strong,
                     key,
                     seq,
                     win,
-                    Duration::from_millis(34),
+                    Duration::from_millis(24),
+                    burst_retries,
                     frame_wait_retries.saturating_add(1),
                 );
                 return;
@@ -336,7 +355,11 @@ impl ShellCoordinator {
             win.set_visible(false);
             win.set_opacity(1.0);
             win.set_can_target(true);
-            if strong.borrow_mut().input_region_cleared.remove(key)
+            let mut guard = strong.borrow_mut();
+            if guard.pending_unmaps.get(key).copied() == Some(seq) {
+                guard.pending_unmaps.remove(key);
+            }
+            if guard.input_region_cleared.remove(key)
                 && let Some(surf) = win.surface()
             {
                 surf.set_input_region(None);

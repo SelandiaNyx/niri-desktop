@@ -583,18 +583,30 @@ fn schedule_toast_unmap(
     let seq = unmap_seq.get().wrapping_add(1);
     unmap_seq.set(seq);
     if fade_ms == 0 {
-        win.set_visible(false);
-        win.set_opacity(1.0);
-        let _ = ui_tx.send(UiEvent::SyncCompositorBlur);
+        let win_done = win.clone();
+        crate::surfaces::unmap_window_when_frame_idle(
+            win,
+            move || items.borrow().is_empty() && unmap_seq.get() == seq,
+            move || {
+                win_done.set_opacity(1.0);
+                let _ = ui_tx.send(UiEvent::SyncCompositorBlur);
+            },
+        );
         return;
     }
     win.set_opacity(0.0);
     glib::timeout_add_local_once(Duration::from_millis(fade_ms), move || {
         if items.borrow().is_empty() && unmap_seq.get() == seq {
             hovered.set(false);
-            win.set_visible(false);
-            win.set_opacity(1.0);
-            let _ = ui_tx.send(UiEvent::SyncCompositorBlur);
+            let win_done = win.clone();
+            crate::surfaces::unmap_window_when_frame_idle(
+                win,
+                move || items.borrow().is_empty() && unmap_seq.get() == seq,
+                move || {
+                    win_done.set_opacity(1.0);
+                    let _ = ui_tx.send(UiEvent::SyncCompositorBlur);
+                },
+            );
         }
     });
 }

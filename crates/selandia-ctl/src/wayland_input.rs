@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use wayland_client::protocol::wl_keyboard::KeyState;
-use wayland_client::protocol::wl_pointer::{Axis, ButtonState};
+use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
@@ -525,7 +525,11 @@ impl WaylandVirtualInput {
         }
 
         if let Some(dy) = scroll_dy {
+            // Niri initializes its per-frame `AxisFrame` on the first timestamped `axis` request
+            // and ignores `axis_source` when no frame exists yet, so emit `axis` -> `axis_source`
+            // -> `frame` in order.
             ptr.axis(t.wrapping_add(3), Axis::VerticalScroll, dy);
+            ptr.axis_source(AxisSource::Wheel);
             ptr.frame();
         }
 

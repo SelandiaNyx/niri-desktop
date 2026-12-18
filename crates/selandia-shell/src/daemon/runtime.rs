@@ -53,6 +53,9 @@ use crate::APP_ID;
 use crate::backend::spawn_backend_hub;
 use crate::cli::ShellCliArgs;
 use crate::state::{BackendCommand, ShellModel, UiEvent};
+use crate::surfaces::{
+    surface_has_incomplete_frame, surface_is_frame_preparing, unmap_window_when_frame_idle,
+};
 
 struct ArmedSurfacePaint {
     fc: gdk4::FrameClock,
@@ -113,7 +116,7 @@ async fn await_armed_surface_paint(armed: Option<ArmedSurfacePaint>, timeout_ms:
 /// invisibly (`opacity = 0.01`, `KeyboardMode::None` while hidden) once at daemon startup.
 async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>) {
     let layer_supported = gtk4_layer_shell::is_supported();
-    let (notif_paint, toast_paint, omni_paint) = {
+    let armed_paints = {
         let mut guard = rc_coord.borrow_mut();
         if guard.ai_drawer_dirty {
             guard.ai_drawer.sync_from_model(&guard.model);
@@ -158,19 +161,24 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
             guard.omniray.invalidate_render_cache();
             guard.omniray.refresh_results(&guard.model);
         }
-        let notif_armed = arm_surface_after_paint(&guard.notif_drawer.window);
-        let toast_armed = arm_surface_after_paint(&guard.toast.window);
-        let omni_armed = arm_surface_after_paint(&guard.omniray.window);
-        (notif_armed, toast_armed, omni_armed)
+        vec![
+            (2000_u64, arm_surface_after_paint(&guard.notif_drawer.window)),
+            (500, arm_surface_after_paint(&guard.ai_drawer.window)),
+            (500, arm_surface_after_paint(&guard.quick_deck.window)),
+            (500, arm_surface_after_paint(&guard.toast.window)),
+            (500, arm_surface_after_paint(&guard.omniray.window)),
+            (300, arm_surface_after_paint(&guard.osd.window)),
+            (300, arm_surface_after_paint(&guard.power.window)),
+            (300, arm_surface_after_paint(&guard.polkit.window)),
+        ]
     };
 
-    // Wait for initial Wayland `configure` + first GL frame paint of `notif_drawer`, `toast`, and
-    // `omniray` prewarm samples (`rail` + `deck` + `omni` initial EGL/Pango setup takes ~740ms across
-    // simultaneous startup windows, so keep a 2000ms safety cap while returning immediately once
-    // `connect_after_paint` fires).
-    await_armed_surface_paint(notif_paint, 2000).await;
-    await_armed_surface_paint(toast_paint, 500).await;
-    await_armed_surface_paint(omni_paint, 500).await;
+    // Wait for initial Wayland `configure` + first GL frame paint across all prewarmed overlay
+    // surfaces (`rail` + `deck` + `omni` + `ai` initial EGL/Pango setup runs in parallel on the
+    // compositor, so awaiting each armed `after-paint` signal completes rapidly once rendered).
+    for (timeout_ms, armed) in armed_paints {
+        await_armed_surface_paint(armed, timeout_ms).await;
+    }
     glib::timeout_future(Duration::from_millis(24)).await;
     for (wait_ms, tick_opacity) in [
         (16_u64, 0.02_f64),
@@ -202,26 +210,6 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
     }
     {
         let guard = rc_coord.borrow();
-        for (win, active) in [
-            (&guard.quick_deck.window, guard.is_quick_deck_open()),
-            (&guard.omniray.window, guard.is_omniray_open()),
-            (&guard.notif_drawer.window, guard.is_notif_drawer_open()),
-            (&guard.ai_drawer.window, guard.is_ai_drawer_open()),
-            (&guard.power.window, guard.is_power_open()),
-            (&guard.osd.window, guard.osd.is_active()),
-            (&guard.toast.window, guard.toast.is_active()),
-            (&guard.polkit.window, guard.is_polkit_open()),
-        ] {
-            if active {
-                continue;
-            }
-            win.set_opacity(0.0);
-        }
-    }
-    glib::timeout_future(Duration::from_millis(48)).await;
-
-    {
-        let guard = rc_coord.borrow();
         if !guard.toast.is_active() {
             guard.toast.set_prewarm_glyph_sample(false);
             guard.toast.window.set_size_request(-1, -1);
@@ -245,12 +233,72 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
             if active {
                 continue;
             }
+            win.set_opacity(0.0);
             if layer_supported {
                 win.set_keyboard_mode(KeyboardMode::None);
             }
-            win.set_visible(false);
-            win.set_opacity(1.0);
         }
+    }
+    glib::timeout_future(Duration::from_millis(48)).await;
+
+    // Wait until every inactive prewarmed surface finishes its Wayland frame before hiding
+    // (`set_visible(false)`), preventing mid-frame `GDK_FRAME_PREPARING` / Mesa EGL deadlocks.
+    for step in 0..25_u8 {
+        let mut any_incomplete = false;
+        {
+            let guard = rc_coord.borrow();
+            let entries: [(&'static str, &gtk4::ApplicationWindow, bool); 8] = [
+                ("selandia-deck", &guard.quick_deck.window, guard.is_quick_deck_open()),
+                ("selandia-omniray", &guard.omniray.window, guard.is_omniray_open()),
+                (
+                    "selandia-notifications",
+                    &guard.notif_drawer.window,
+                    guard.is_notif_drawer_open(),
+                ),
+                ("selandia-ai", &guard.ai_drawer.window, guard.is_ai_drawer_open()),
+                ("selandia-power", &guard.power.window, guard.is_power_open()),
+                ("selandia-osd", &guard.osd.window, guard.osd.is_active()),
+                ("selandia-toast", &guard.toast.window, guard.toast.is_active()),
+                ("selandia-polkit", &guard.polkit.window, guard.is_polkit_open()),
+            ];
+            for (key, win, active) in entries {
+                if active || !win.is_visible() {
+                    continue;
+                }
+                if surface_is_frame_preparing(win) || surface_has_incomplete_frame(win) {
+                    if step == 24 {
+                        let weak = Rc::downgrade(rc_coord);
+                        let win_c = win.clone();
+                        let win_done = win.clone();
+                        unmap_window_when_frame_idle(
+                            win_c,
+                            move || {
+                                weak.upgrade().is_some_and(|s| {
+                                    let g = s.borrow();
+                                    match key {
+                                        "selandia-osd" => !g.osd.is_active(),
+                                        "selandia-toast" => !g.toast.is_active(),
+                                        _ => !g.is_surface_key_open(key),
+                                    }
+                                })
+                            },
+                            move || {
+                                win_done.set_opacity(1.0);
+                            },
+                        );
+                    } else {
+                        any_incomplete = true;
+                    }
+                    continue;
+                }
+                win.set_visible(false);
+                win.set_opacity(1.0);
+            }
+        }
+        if !any_incomplete {
+            break;
+        }
+        glib::timeout_future(Duration::from_millis(24)).await;
     }
 
     glib::timeout_future(Duration::from_millis(64)).await;

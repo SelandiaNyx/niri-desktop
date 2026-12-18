@@ -87,7 +87,7 @@ pub fn generate_studio_css(theme: &ResolvedTheme) -> String {
     let r = &theme.roles;
 
     let spine_w = g.accent_spine_px.max(2);
-    let nav_pad_v = match theme.corner_profile {
+    let nav_pad_v: u32 = match theme.corner_profile {
         CornerProfile::ArchitecturalCrisp => 4,
         CornerProfile::SoftTactile => 5,
         CornerProfile::TechnicalChamfer => 3,
@@ -178,7 +178,7 @@ window.nyx-studio-window {{
   background-color: var(--nyx-surface-low);
   border-right: 1px solid var(--nyx-hairline-strong);
   min-width: 240px;
-  padding: 10px 10px;
+  padding: 8px 10px;
 }}
 
 window.nyx-studio-window.archetype-soft .nyx-studio-rail {{
@@ -197,7 +197,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   border: 1px solid var(--nyx-hairline);
   border-left: {spine_w}px solid var(--nyx-accent);
   border-radius: {card_r}px;
-  padding: 9px 11px;
+  padding: 5px 10px;
 }}
 
 .nyx-jump-trigger {{
@@ -205,8 +205,8 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   color: var(--nyx-ink-secondary);
   border: 1px solid var(--nyx-hairline-strong);
   border-radius: {ctrl_r}px;
-  padding: 6px 10px;
-  min-height: 32px;
+  padding: 4px 10px;
+  min-height: 28px;
   {motion}
 }}
 
@@ -229,7 +229,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   background-color: transparent;
   border-radius: {nav_radius}px;
   padding: 0;
-  margin: 1px 0;
+  margin: 0;
 }}
 
 /* Grouped rail section headers: non-selectable rows with no hover/selection chrome */
@@ -237,7 +237,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 .nyx-nav-list > row.nyx-nav-group-row:hover,
 .nyx-nav-list > row.nyx-nav-group-row:selected {{
   background-color: transparent;
-  margin: 12px 0 3px 0;
+  margin: 5px 0 1px 0;
   padding: 0;
 }}
 
@@ -324,7 +324,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   background-color: var(--nyx-sunken);
   border: 1px solid var(--nyx-hairline-strong);
   border-radius: {card_r}px;
-  padding: 8px 10px;
+  padding: 6px 10px;
 }}
 
 /* Editorial Asymmetric Content Viewport */
@@ -896,7 +896,7 @@ button.nyx-subtab-btn {{
   border: 1px solid transparent;
   border-radius: {pill_r}px;
   box-shadow: none;
-  padding: 4px 14px;
+  padding: 4px 10px;
   min-height: 28px;
   font-weight: 600;
   {motion}
@@ -937,7 +937,7 @@ button.nyx-subtab-btn:focus-visible {{
         card_r = card_r,
         ctrl_r = ctrl_r,
         nav_radius = nav_radius,
-        nav_row_pad_v = nav_pad_v + 2,
+        nav_row_pad_v = nav_pad_v.saturating_sub(1),
         card_pad = card_pad,
         pill_r = pill_r,
         win_r = win_r,

@@ -23,10 +23,78 @@ pub mod wallpaper;
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use selandia_ipc::DockEdge;
+
+/// Return `true` when `window`'s Wayland `GdkFrameClock` currently has an in-flight frame
+/// (`GDK_FRAME_PREPARING` or `GDK_FRAME_OUTSTANDING`, i.e. `!timings.is_complete()`).
+///
+/// Unmapping a `gtk4-layer-shell` surface (`set_visible(false)`) while a frame is in flight
+/// destroys `zwlr_layer_surface_v1` / detaches `wl_buffer` mid-frame, triggering
+/// `GDK_FRAME_PREPARING` runtime checks and Mesa EGL `wl_buffer` deadlocks on subsequent maps.
+pub fn surface_has_incomplete_frame(window: &gtk4::ApplicationWindow) -> bool {
+    let Some(clock) = window.frame_clock() else {
+        return false;
+    };
+    let timings = clock
+        .current_timings()
+        .or_else(|| clock.timings(clock.frame_counter()));
+    timings.is_some_and(|t| !t.is_complete())
+}
+
+/// Return `true` when `window`'s `GdkFrameClock` is actively preparing a frame (`GDK_FRAME_PREPARING`).
+pub fn surface_is_frame_preparing(window: &gtk4::ApplicationWindow) -> bool {
+    let Some(clock) = window.frame_clock() else {
+        return false;
+    };
+    let timings = clock
+        .current_timings()
+        .or_else(|| clock.timings(clock.frame_counter()));
+    timings.is_some_and(|t| !t.is_complete() && t.result() == gdk4::FrameResult::Preparing)
+}
+
+/// Hide `win` cleanly only once no Wayland frame is in-flight (`!surface_has_incomplete_frame`),
+/// deferring up to ~1.5s (and always deferring while `GDK_FRAME_PREPARING`) if a frame is active.
+/// In headless unit tests without an active frame clock, hides synchronously.
+pub fn unmap_window_when_frame_idle<V, F>(
+    win: gtk4::ApplicationWindow,
+    still_valid: V,
+    on_unmapped: F,
+) where
+    V: Fn() -> bool + 'static,
+    F: FnOnce() + 'static,
+{
+    fn step<V, F>(
+        win: gtk4::ApplicationWindow,
+        still_valid: V,
+        on_unmapped: F,
+        retries: u8,
+    ) where
+        V: Fn() -> bool + 'static,
+        F: FnOnce() + 'static,
+    {
+        if !still_valid() {
+            return;
+        }
+        let preparing = surface_is_frame_preparing(&win);
+        let incomplete = preparing || surface_has_incomplete_frame(&win);
+        if win.is_visible() && (preparing || (retries < 44 && incomplete)) {
+            glib::timeout_add_local_once(Duration::from_millis(24), move || {
+                step(win, still_valid, on_unmapped, retries.saturating_add(1));
+            });
+            return;
+        }
+        if win.is_visible() {
+            win.set_visible(false);
+        }
+        on_unmapped();
+    }
+
+    step(win, still_valid, on_unmapped, 0);
+}
 
 /// Select the preferred primary monitor index from `(valid, is_primary_or_first)` flags.
 pub(crate) fn select_preferred_monitor_index(monitors: &[(bool, bool)]) -> Option<u32> {

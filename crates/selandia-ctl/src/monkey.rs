@@ -786,7 +786,7 @@ async fn run_stage_2_input_and_focus(
             if failures.len() == gate_before_failures {
                 wayland_keyboard_gate_verified = true;
                 invariants.push(
-                    "Real Wayland zwp_virtual_keyboard_v1 Keyboard Control Gate verified: Launcher (KEY_A/KEY_L/KEY_DOWN/KEY_TAB/KEY_ESC -> closed), Clipboard (KEY_DOWN/KEY_UP/KEY_ESC -> closed), Notifications (KEY_DOWN/KEY_D DND toggle & restore/KEY_RIGHT/KEY_ESC -> closed), and AiDrawer (KEY_ESC -> closed)".to_string(),
+                    "Real Wayland zwp_virtual_keyboard_v1 Keyboard Control Gate verified: Launcher (KEY_A/KEY_L/KEY_DOWN/KEY_TAB/1st KEY_ESC clears query -> stays open/2nd KEY_ESC -> closed), Clipboard (KEY_DOWN/KEY_UP/KEY_ESC -> closed), Notifications (KEY_DOWN/KEY_D DND toggle & restore/KEY_RIGHT/KEY_ESC -> closed), and AiDrawer (KEY_ESC -> closed)".to_string(),
                 );
             }
         }
@@ -1001,7 +1001,8 @@ async fn run_real_wayland_keyboard_control_gate(
     close_all_interactive_surfaces(client, &config.socket_path).await?;
     tokio::time::sleep(Duration::from_millis(30)).await;
 
-    // 1. Launcher (`Mod+Space`): KEY_A, KEY_L, KEY_DOWN, KEY_TAB, KEY_ESC -> closes `selandia-omniray`
+    // 1. Launcher (`Mod+Space`): KEY_A, KEY_L, KEY_DOWN, KEY_TAB, 1st KEY_ESC (clears "al",
+    //    keeps Omni-Ray open), 2nd KEY_ESC -> closes `selandia-omniray`
     let _ = timed_call(
         client,
         &config.socket_path,
@@ -1026,15 +1027,36 @@ async fn run_real_wayland_keyboard_control_gate(
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
+        // Progressive Esc #1: non-empty query `"al"` must be cleared while keeping Omni-Ray open.
         if let Err(err) = wl.inject_key_roundtrip(EVDEV_KEY_ESC, 0) {
-            failures.push(format!("Wayland Keyboard Gate (Launcher KEY_ESC): {err}"));
+            failures.push(format!("Wayland Keyboard Gate (Launcher 1st KEY_ESC): {err}"));
         }
-        let closed = wait_for_surface_closed(client, &config.socket_path, "selandia-omniray", latency).await?;
-        if !closed {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let after_first_esc = fetch_snapshot_timed(client, &config.socket_path, latency).await?;
+        if !after_first_esc
+            .open_surfaces
+            .iter()
+            .any(|s| s == "selandia-omniray")
+        {
             failures.push(
-                "Wayland Keyboard Gate (Launcher): real Wayland KEY_ESC failed to close selandia-omniray (surface did not hold KeyboardMode::Exclusive focus)".to_string(),
+                "Wayland Keyboard Gate (Launcher 1st KEY_ESC): expected progressive Esc to clear non-empty query and keep selandia-omniray open"
+                    .to_string(),
             );
-            close_all_interactive_surfaces(client, &config.socket_path).await?;
+        } else {
+            // Progressive Esc #2: now-empty query must close `selandia-omniray` cleanly.
+            if let Err(err) = wl.inject_key_roundtrip(EVDEV_KEY_ESC, 0) {
+                failures.push(format!("Wayland Keyboard Gate (Launcher 2nd KEY_ESC): {err}"));
+            }
+            let closed =
+                wait_for_surface_closed(client, &config.socket_path, "selandia-omniray", latency)
+                    .await?;
+            if !closed {
+                failures.push(
+                    "Wayland Keyboard Gate (Launcher): real Wayland 2nd KEY_ESC failed to close selandia-omniray (surface did not hold KeyboardMode::Exclusive focus)"
+                        .to_string(),
+                );
+                close_all_interactive_surfaces(client, &config.socket_path).await?;
+            }
         }
     }
 

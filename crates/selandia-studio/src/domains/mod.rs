@@ -1327,7 +1327,9 @@ pub struct SubtabPane {
     pub switch_to: SubtabSwitchFn,
 }
 
-/// Build a segmented pill-tab bar (`.nyx-subtab-bar` / `.nyx-subtab-btn`) driving `stack`.
+/// Build a segmented pill-tab bar (`.nyx-subtab-bar` / `.nyx-subtab-btn`) driving `stack`,
+/// wrapped in a non-width-propagating horizontal `GtkScrolledWindow` so long `en_US` 5-tab
+/// labels never force the `1120px` Studio window wider.
 ///
 /// Every `(slug, ..)` in `tabs` must already be a named child of `stack` (or be added by the
 /// caller before the switcher is invoked); missing children are skipped without warnings so a
@@ -1336,16 +1338,16 @@ pub fn build_subtab_bar(
     stack: &gtk4::Stack,
     tabs: &[(&'static str, &str, &str)],
 ) -> (gtk4::Box, SubtabSwitchFn) {
-    let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
     bar.add_css_class("nyx-subtab-bar");
     bar.set_halign(gtk4::Align::Start);
 
     let buttons: Rc<RefCell<Vec<(&'static str, gtk4::Button)>>> =
         Rc::new(RefCell::new(Vec::with_capacity(tabs.len())));
     for (slug, label, icon_name) in tabs {
-        let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
         let icon = safe_icon(Some(icon_name), "view-grid-symbolic");
-        icon.set_pixel_size(16);
+        icon.set_pixel_size(15);
         let lbl = gtk4::Label::new(Some(label));
         inner.append(&icon);
         inner.append(&lbl);
@@ -1382,7 +1384,19 @@ pub fn build_subtab_bar(
         btn.connect_clicked(move |_| sw(target));
     }
 
-    (bar, switch_to)
+    let scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Automatic)
+        .vscrollbar_policy(gtk4::PolicyType::Never)
+        .propagate_natural_width(false)
+        .propagate_natural_height(true)
+        .hexpand(true)
+        .child(&bar)
+        .build();
+    let wrapper = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    wrapper.set_hexpand(true);
+    wrapper.append(&scroller);
+
+    (wrapper, switch_to)
 }
 
 /// Build a complete segmented sub-tab workspace from `(slug, label, icon_name, widget)` tuples.

@@ -2331,20 +2331,101 @@ fn launch_or_activate_studio(
     }
 }
 
-fn spawn_studio_child(tab: Option<StudioTab>, card_id: Option<&str>) -> Option<Child> {
-    let bin = resolve_sibling_or_path_binary("selandia-studio")?;
-    let mut cmd = Command::new(bin);
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StudioLaunchSpec {
+    program: String,
+    args: Vec<String>,
+    use_systemd_scope: bool,
+}
+
+fn user_systemd_is_active() -> bool {
+    env::var_os("XDG_RUNTIME_DIR")
+        .filter(|s| !s.is_empty())
+        .is_some_and(|dir| Path::new(&dir).join("systemd/private").exists())
+}
+
+fn executable_in_path(bin: &str, search_path: Option<&str>) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(path_var) = search_path else {
+        return false;
+    };
+    env::split_paths(path_var).any(|dir| {
+        let candidate = dir.join(bin);
+        std::fs::metadata(&candidate)
+            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+    })
+}
+
+fn build_studio_launch_spec(
+    bin: &Path,
+    tab: Option<StudioTab>,
+    card_id: Option<&str>,
+    search_path: Option<&str>,
+    user_systemd_active: bool,
+) -> StudioLaunchSpec {
+    let bin_str = bin.to_string_lossy().into_owned();
+    let mut target_args = Vec::new();
     if let Some(t) = tab {
-        cmd.args(["--tab", t.as_slug()]);
+        target_args.push("--tab".to_string());
+        target_args.push(t.as_slug().to_string());
     }
     if let Some(cid) = card_id.filter(|c| is_valid_studio_card_id(c)) {
-        cmd.args(["--card", cid]);
+        target_args.push("--card".to_string());
+        target_args.push(cid.to_string());
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    cmd.spawn().ok()
+
+    if user_systemd_active && executable_in_path("systemd-run", search_path) {
+        // Isolate `selandia-studio` inside a transient `app.slice` user scope so Studio and any
+        // short-lived helpers never mix into `selandia-shell.service`'s cgroup on restart.
+        let mut s_args = vec![
+            "--user".to_string(),
+            "--scope".to_string(),
+            "--slice=app.slice".to_string(),
+            "--quiet".to_string(),
+            "--collect".to_string(),
+            "--".to_string(),
+            bin_str,
+        ];
+        s_args.extend(target_args);
+        StudioLaunchSpec {
+            program: "systemd-run".to_string(),
+            args: s_args,
+            use_systemd_scope: true,
+        }
+    } else {
+        StudioLaunchSpec {
+            program: bin_str,
+            args: target_args,
+            use_systemd_scope: false,
+        }
+    }
+}
+
+fn spawn_studio_child(tab: Option<StudioTab>, card_id: Option<&str>) -> Option<Child> {
+    let bin = resolve_sibling_or_path_binary("selandia-studio")?;
+    let env_path = env::var_os("PATH");
+    let path_str = env_path.as_ref().and_then(|p| p.to_str());
+    let spec = build_studio_launch_spec(&bin, tab, card_id, path_str, user_systemd_is_active());
+
+    let spawn_with = |program: &str, args: &[String]| -> Option<Child> {
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        cmd.spawn().ok()
+    };
+
+    if let Some(child) = spawn_with(&spec.program, &spec.args) {
+        return Some(child);
+    }
+    if spec.use_systemd_scope {
+        let fallback = build_studio_launch_spec(&bin, tab, card_id, path_str, false);
+        return spawn_with(&fallback.program, &fallback.args);
+    }
+    None
 }
 
 fn desktop_dir_mtimes() -> Vec<(PathBuf, Option<SystemTime>)> {
@@ -2493,5 +2574,78 @@ mod tests {
             }
             _ => panic!("expected UiEvent::WallpaperBackdropUpdated"),
         }
+    }
+
+    #[test]
+    fn studio_launch_spec_isolates_with_systemd_run_scope_and_falls_back_gracefully() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = env::temp_dir().join(format!("selandia-studio-scope-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let systemd_run = tmp.join("systemd-run");
+        std::fs::write(&systemd_run, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let bin = Path::new("/usr/local/bin/selandia-studio");
+        let path_str = tmp.to_string_lossy();
+
+        // Non-executable `systemd-run` falls back to direct binary invocation
+        std::fs::set_permissions(&systemd_run, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let direct = build_studio_launch_spec(
+            bin,
+            Some(StudioTab::AudioCapture),
+            Some("audio-mixer"),
+            Some(path_str.as_ref()),
+            true,
+        );
+        assert!(!direct.use_systemd_scope);
+        assert_eq!(direct.program, "/usr/local/bin/selandia-studio");
+        assert_eq!(
+            direct.args,
+            vec!["--tab", "audio-capture", "--card", "audio-mixer"]
+        );
+
+        // Executable `systemd-run` + active user systemd uses `--user --scope --slice=app.slice`
+        // and forwards both `--tab` and validated `--card` cleanly (rejecting invalid card IDs).
+        std::fs::set_permissions(&systemd_run, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let scoped = build_studio_launch_spec(
+            bin,
+            Some(StudioTab::AudioCapture),
+            Some("audio-mixer"),
+            Some(path_str.as_ref()),
+            true,
+        );
+        assert!(scoped.use_systemd_scope);
+        assert_eq!(scoped.program, "systemd-run");
+        assert_eq!(
+            scoped.args,
+            vec![
+                "--user",
+                "--scope",
+                "--slice=app.slice",
+                "--quiet",
+                "--collect",
+                "--",
+                "/usr/local/bin/selandia-studio",
+                "--tab",
+                "audio-capture",
+                "--card",
+                "audio-mixer",
+            ]
+        );
+
+        // Inactive user systemd falls back cleanly and rejects invalid card IDs
+        let inactive = build_studio_launch_spec(
+            bin,
+            None,
+            Some("INVALID/ID"),
+            Some(path_str.as_ref()),
+            false,
+        );
+        assert!(!inactive.use_systemd_scope);
+        assert_eq!(inactive.program, "/usr/local/bin/selandia-studio");
+        assert!(inactive.args.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

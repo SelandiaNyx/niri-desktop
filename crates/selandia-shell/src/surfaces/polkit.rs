@@ -551,7 +551,12 @@ impl PolkitDialogSurface {
         if gtk4_layer_shell::is_supported() {
             self.window.set_keyboard_mode(KeyboardMode::None);
         }
-        self.window.set_visible(false);
+        let active_ref = Rc::clone(&self.active_prompt);
+        crate::surfaces::unmap_window_when_frame_idle(
+            self.window.clone(),
+            move || active_ref.borrow().is_none(),
+            || {},
+        );
     }
 }
 

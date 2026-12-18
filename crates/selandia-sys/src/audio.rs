@@ -465,14 +465,30 @@ impl AudioController {
                     break;
                 }
 
-                let child_res = Command::new(&program_name)
-                    .arg("subscribe")
+                let mut cmd = Command::new(&program_name);
+                cmd.arg("subscribe")
                     .env("LC_MESSAGES", "C")
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
-                    .kill_on_drop(true)
-                    .spawn();
+                    .kill_on_drop(true);
+                let parent_pid = std::process::id() as libc::pid_t;
+                // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)`, `getppid()`, and `_exit(1)` are
+                // async-signal-safe syscalls. Re-checking `getppid() != parent_pid` closes the
+                // fork-vs-prctl race window so `pactl subscribe` can never outlive parent exit
+                // (`SIGTERM`/`SIGKILL`) or leak as an orphan into `selandia-shell.service`'s cgroup.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        if libc::getppid() != parent_pid {
+                            libc::_exit(1);
+                        }
+                        Ok(())
+                    });
+                }
+                let child_res = cmd.spawn();
 
                 let Ok(mut child) = child_res else {
                     tokio::select! {

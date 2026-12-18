@@ -1307,5 +1307,41 @@ fn four_way_dock_edge_reflow_studio_mod_i_and_notification_rules_are_exact() {
         ));
 
         coord.borrow_mut().model.ephemeral = true;
+
+        // 8. Verify `MonkeyAction::HealthMetrics` preserves active deferred unmaps without
+        //    force-bumping `surface_unmap_seq` or mid-frame unmapping closed surfaces.
+        assert!(ShellCoordinator::set_surface_visibility(
+            &coord,
+            &ShellSurface::AiDrawer,
+            SurfaceAction::Open,
+            false,
+        ));
+        assert!(!ShellCoordinator::set_surface_visibility(
+            &coord,
+            &ShellSurface::AiDrawer,
+            SurfaceAction::Close,
+            false,
+        ));
+        let seq_after_close = coord
+            .borrow()
+            .surface_unmap_seq
+            .get("selandia-ai")
+            .copied()
+            .unwrap();
+        assert!(coord.borrow().has_pending_unmap("selandia-ai"));
+        let health_resp = super::ipc_dispatch::handle_ipc_request(
+            &coord,
+            selandia_ipc::DaemonRequest::MonkeyProbe(selandia_ipc::MonkeyAction::HealthMetrics),
+        );
+        assert!(matches!(
+            health_resp,
+            selandia_ipc::DaemonResponse::MonkeyReport(ref rep) if rep.ok
+        ));
+        assert_eq!(
+            coord.borrow().surface_unmap_seq.get("selandia-ai").copied(),
+            Some(seq_after_close),
+            "HealthMetrics must not cancel/overwrite an active deferred unmap"
+        );
+        assert!(coord.borrow().has_pending_unmap("selandia-ai"));
     });
 }
