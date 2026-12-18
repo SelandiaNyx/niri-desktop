@@ -1,6 +1,7 @@
 //! System FFI, IPC, D-Bus, hardware telemetry, persistence, and desktop backend foundation for Selandia Nyx:
 //! - `niri`: Async Niri `26.04` `$NIRI_SOCKET` client, auto-reconnecting `EventStream`, and validated KDL config/keybind/snapshot manager.
 //! - `hardware`: Linux `/proc` + `/sys` + `statvfs` + Intel Arc B580 `xe` `DRM_IOCTL_XE_DEVICE_QUERY` & `fdinfo` engine telemetry.
+//! - `resource_io`: Zero-subprocess `/proc/net/dev`, `/proc/diskstats` + `/sys/block`, `/proc/<pid>/io`, bounded `/proc/<pid>/fd` categorization, and `/proc/net/{tcp,tcp6,udp,udp6}` socket inode resolver.
 //! - `device_tree`: Zero-subprocess PCIe/IOMMU & USB hardware device tree (`pci.ids`/`usb.ids`), sanitized Markdown diagnostic report generator, and unified per-app launch profiles (`app_launch_profiles.json`).
 //! - `audio`: PipeWire/PulseAudio (`libpulse` + event-driven `pactl subscribe` & JSON) sink/source/per-app stream mixer & quantum controller.
 //! - `brightness`: `/sys/class/backlight` + direct `libddcutil.so.5` (`VCP 0x10`) cached & coalesced brightness engine.
@@ -46,6 +47,7 @@ pub mod net_control;
 pub mod niri;
 pub mod pam;
 pub mod process_ctrl;
+pub mod resource_io;
 pub mod sni_tray;
 pub mod system_identity;
 pub mod system_ops;
@@ -311,6 +313,16 @@ pub use process_ctrl::{
     ProcStatusFields, ProcessDetailInfo, build_pkexec_renice_args, inspect_process_detail,
     parse_proc_cgroup_path, parse_proc_stat_nice, parse_proc_status_fields, set_process_nice,
     suspend_or_resume_process, verify_user_controllable_pid,
+};
+pub use resource_io::{
+    DiskIoRate, FdCategory, MAX_PROCESS_FD_INSPECT, NetInterfaceIoRate, NetInterfaceKind,
+    OpenFdBreakdown, OpenFdEntry, PhysicalDiskMeta, ProcNetSocketEntry, ProcessFdAccess,
+    ProcessIoAccess, ProcessIoCounters, ProcessResourceInspection, RawDiskStatCounters,
+    RawNetDevCounters, ResourceIoSampler, ResourceIoSnapshot, SocketProtocol, SocketState,
+    categorize_fd_target, classify_net_interface_in, compute_resource_io_snapshot,
+    decode_proc_net_endpoint, discover_physical_whole_disks_in, inspect_process_resources,
+    inspect_process_resources_in, load_proc_net_socket_table_in, parse_proc_diskstats,
+    parse_proc_net_dev, parse_proc_net_sockets_into, parse_proc_pid_io,
 };
 pub use sni_tray::{
     DBUSMENU_INTERFACE, DBUSMENU_LAYOUT_PROPERTIES, DbusMenuClient,

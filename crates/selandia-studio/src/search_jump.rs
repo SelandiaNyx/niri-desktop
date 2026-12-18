@@ -541,6 +541,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::PerformanceGaming,
+            card_id: "perf-net-disk-io",
+            zh: "网络吞吐与物理磁盘读写实时波形",
+            en: "Live Network & Physical Disk I/O Waveforms",
+            sub_zh: "实时采样活跃网卡收发速率、物理硬盘读写 MB/s 与 IOPS 波形及设备状态",
+            sub_en: "Stream real-time network RX/TX, physical disk read/write MB/s, and IOPS waveforms",
+            kw: "network disk io throughput waveform mb/s kb/s iops nvme nic rx tx packets 网络吞吐 磁盘读写 波形 网卡 硬盘 流量 速率",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PerformanceGaming,
             card_id: "perf-gpu-routing",
             zh: "应用级显卡路由、CPU 绑核与启动配方",
             en: "Per-App GPU Routing, CPU Affinity & Launch Recipes",
@@ -1189,6 +1198,9 @@ mod tests {
             ("iommu usb mbps diagnostic", "perf-device-tree"),
             ("应用启动配方 环境变量", "perf-app-profiles"),
             ("gamemode mangohud force wayland", "perf-app-profiles"),
+            // Wave 6 Track C: Resource Monitor Pro
+            ("网络吞吐 磁盘读写 iops", "perf-net-disk-io"),
+            ("network disk io iops", "perf-net-disk-io"),
         ] {
             let hits = search_jump_catalog(&catalog, query, 5);
             assert!(

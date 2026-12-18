@@ -11,6 +11,8 @@
 //!   2. Sub-tab `"sensors"` (`监控与传感器` / `Telemetry & Sensors`):
 //!      - `"perf-cockpit"`: Dual Cairo CPU/GPU sparklines + RAM/VRAM meters + GPU Silicon & PCIe
 //!        Acceleration Depth strip (`silicon_scx`).
+//!      - `"perf-net-disk-io"` (`io_monitor`): Dual-series live Network RX/TX & Physical Disk
+//!        Read/Write + IOPS Cairo waveforms with per-interface & per-drive live stat badges.
 //!      - `"perf-hwmon-matrix"` (`hwmon_usb_power`): Full-system `hwmon` thermal & fan RPM matrix.
 //!      - `"perf-device-tree"` (`device_tree_ui`): Searchable PCIe / IOMMU & USB topology inspector
 //!        with one-click sanitized diagnostic report export.
@@ -36,6 +38,7 @@
 pub mod device_tree_ui;
 pub mod gaming_affinity;
 pub mod hwmon_usb_power;
+pub mod io_monitor;
 pub mod silicon_scx;
 pub mod task_manager;
 pub mod wireless_battery;
@@ -233,7 +236,7 @@ pub fn build_performance_gaming_domain(
     sched_page.append(&scx_silicon_card);
 
     // ========================================================================
-    // Sub-tab 2 ("sensors"): "perf-cockpit" + "perf-hwmon-matrix" + "perf-device-tree"
+    // Sub-tab 2 ("sensors"): "perf-cockpit" + "perf-net-disk-io" + "perf-hwmon-matrix" + "perf-device-tree"
     // ========================================================================
     let cockpit_card =
         build_cockpit_card(runtime, initial, coord, &sensors_scroller, loc);
@@ -245,6 +248,17 @@ pub fn build_performance_gaming_domain(
         &cockpit_card,
     );
     sensors_page.append(&cockpit_card);
+
+    let net_disk_card =
+        io_monitor::build_net_disk_io_card(runtime, coord, &sensors_scroller, loc);
+    coord.register_card_in_subtab(
+        "perf-net-disk-io",
+        &pane.switch_to,
+        "sensors",
+        &sensors_scroller,
+        &net_disk_card,
+    );
+    sensors_page.append(&net_disk_card);
 
     let hwmon_card = hwmon_usb_power::build_hwmon_matrix_card(runtime, coord);
     coord.register_card_in_subtab(

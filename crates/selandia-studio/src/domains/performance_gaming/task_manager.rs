@@ -4,12 +4,17 @@
 //!   - Card `"perf-processes"` (sub-tab `"tasks"`): full searchable `/proc` process browser with
 //!     User / All / GPU-Only scope pills, CPU / Memory / Name sorting, 2-second live auto-refresh
 //!     (automatically paused while hidden, switched away from `"tasks"`, or inspecting a popover),
-//!     and per-process management popovers (`inspect_process_detail`, `set_process_nice`, live
-//!     `apply_cpu_affinity_to_pid`, `SIGSTOP`/`SIGCONT`, and UID-guarded `SIGTERM`/`SIGKILL`).
+//!     and per-process detail/management popovers (`inspect_process_detail`,
+//!     `inspect_process_resources` for Disk I/O, bounded `/proc/<pid>/fd` breakdown, and active
+//!     TCP/UDP sockets, plus `set_process_nice`, live `apply_cpu_affinity_to_pid`,
+//!     `SIGSTOP`/`SIGCONT`, and UID-guarded `SIGTERM`/`SIGKILL`).
 //! - **Explicitly does NOT touch**: Never terminates PID 1, root-owned processes, or self PID,
-//!   never enables live timers in `read_only_mode`, and never leaks timers past widget destroy.
+//!   never invokes `sudo`/`pkexec` for read-only `/proc/<pid>/io` or `/proc/<pid>/fd` inspection
+//!   (gracefully renders privilege boundary instead), never enables live timers in `read_only_mode`,
+//!   and never leaks timers past widget destroy.
 //! - **Fault-isolation & safety boundaries**: Uses `coord.spawn_scoped` and weak widget handles
-//!   on the 2s timer; dynamic binary names, cmdlines, and cgroup paths carry `"nyx-user-content"`.
+//!   on the 2s timer; dynamic binary names, cmdlines, `/dev/*` paths, socket endpoints, and cgroup
+//!   paths carry `"nyx-user-content"`.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -20,9 +25,10 @@ use gtk4::prelude::*;
 use selandia_design::tr;
 use selandia_ipc::{StudioTab, UiLocale};
 use selandia_sys::{
-    CpuTopologyInfo, ProcessDetailInfo, ProcessEntry, apply_cpu_affinity_to_pid,
-    detect_cpu_topology, inspect_process_detail, parse_linux_cpulist, set_process_nice,
-    suspend_or_resume_process, terminate_user_process,
+    CpuTopologyInfo, OpenFdBreakdown, ProcessDetailInfo, ProcessEntry, ProcessFdAccess,
+    ProcessIoAccess, ProcessResourceInspection, SocketState, apply_cpu_affinity_to_pid,
+    detect_cpu_topology, inspect_process_detail, inspect_process_resources, parse_linux_cpulist,
+    set_process_nice, suspend_or_resume_process, terminate_user_process,
 };
 
 use crate::domains::{
@@ -718,55 +724,66 @@ fn populate_process_rows(
 
         let is_user_controllable =
             proc.owned_by_current_user && proc.pid > 1 && proc.pid != self_pid;
-        if is_user_controllable {
-            let manage_btn = gtk4::MenuButton::builder()
-                .label(tr(locale, "控制", "Manage"))
-                .valign(gtk4::Align::Center)
-                .build();
-            manage_btn.add_css_class("nyx-cpu-menu");
-            if rt.read_only_mode {
-                manage_btn.set_sensitive(false);
-                manage_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
+        let inspect_btn = gtk4::MenuButton::builder()
+            .label(if is_user_controllable {
+                tr(locale, "控制", "Manage")
             } else {
-                set_pointer(&manage_btn);
-                manage_btn.set_tooltip_text(Some(tr(
+                tr(locale, "详情", "Inspect")
+            })
+            .valign(gtk4::Align::Center)
+            .build();
+        inspect_btn.add_css_class("nyx-cpu-menu");
+        if rt.read_only_mode {
+            inspect_btn.set_sensitive(false);
+            inspect_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
+        } else {
+            set_pointer(&inspect_btn);
+            inspect_btn.set_tooltip_text(Some(if is_user_controllable {
+                tr(
                     locale,
-                    "查看进程详情、调节优先级、绑定 CPU 核心或暂停/恢复",
-                    "Inspect process details, adjust priority, pin CPU cores, or pause/resume",
-                )));
-                let proc_owned = proc.clone();
-                let icon_owned = icon_spec.clone();
-                let title_owned = title_text.clone();
-                let topo_c = Rc::clone(cpu_topo);
-                let rt_c = rt.clone();
-                let st_c = status_lbl.clone();
-                let coord_c = coord.clone();
-                let ref_slot_c = Rc::clone(refresh_slot);
-                let ren_slot_c = Rc::clone(render_slot);
-                let pop_cnt_c = Rc::clone(active_popovers);
-                let pend_c = Rc::clone(pending_render);
+                    "查看进程读写、文件描述符与套接字详情，调节优先级、绑定核心或暂停/恢复",
+                    "Inspect process I/O, open FDs, and sockets, adjust priority, pin cores, or pause/resume",
+                )
+            } else {
+                tr(
+                    locale,
+                    "只读查看进程拓扑、磁盘读写、文件描述符与活跃网络连接",
+                    "Read-only inspection of process telemetry, disk I/O, open FDs, and sockets",
+                )
+            }));
+            let proc_owned = proc.clone();
+            let icon_owned = icon_spec.clone();
+            let title_owned = title_text.clone();
+            let topo_c = Rc::clone(cpu_topo);
+            let rt_c = rt.clone();
+            let st_c = status_lbl.clone();
+            let coord_c = coord.clone();
+            let ref_slot_c = Rc::clone(refresh_slot);
+            let ren_slot_c = Rc::clone(render_slot);
+            let pop_cnt_c = Rc::clone(active_popovers);
+            let pend_c = Rc::clone(pending_render);
 
-                manage_btn.set_create_popup_func(move |mb| {
-                    let pop = build_process_manage_popover(
-                        mb,
-                        &proc_owned,
-                        icon_owned.as_deref(),
-                        &title_owned,
-                        &topo_c,
-                        &rt_c,
-                        &st_c,
-                        &coord_c,
-                        &ref_slot_c,
-                        &ren_slot_c,
-                        &pop_cnt_c,
-                        &pend_c,
-                        locale,
-                    );
-                    mb.set_popover(Some(&pop));
-                });
-            }
-            row.append(&manage_btn);
+            inspect_btn.set_create_popup_func(move |mb| {
+                let pop = build_process_manage_popover(
+                    mb,
+                    &proc_owned,
+                    icon_owned.as_deref(),
+                    &title_owned,
+                    is_user_controllable,
+                    &topo_c,
+                    &rt_c,
+                    &st_c,
+                    &coord_c,
+                    &ref_slot_c,
+                    &ren_slot_c,
+                    &pop_cnt_c,
+                    &pend_c,
+                    locale,
+                );
+                mb.set_popover(Some(&pop));
+            });
         }
+        row.append(&inspect_btn);
 
         let can_kill = !rt.read_only_mode && is_user_controllable;
         let kill_btn = gtk4::Button::with_label(tr(locale, "结束进程", "Terminate"));
@@ -929,6 +946,51 @@ fn make_detail_kv_labels(
     (k, v)
 }
 
+fn format_socket_state_badge(state: SocketState, locale: UiLocale) -> (&'static str, BadgeKind) {
+    match state {
+        SocketState::Listen => (tr(locale, "监听中", "LISTEN"), BadgeKind::Accent),
+        SocketState::Bound => (tr(locale, "已绑定", "BOUND"), BadgeKind::Accent),
+        SocketState::Established => (tr(locale, "已连接", "ESTABLISHED"), BadgeKind::Ok),
+        SocketState::SynSent => (tr(locale, "请求中", "SYN_SENT"), BadgeKind::Warn),
+        SocketState::SynRecv => (tr(locale, "握手中", "SYN_RECV"), BadgeKind::Warn),
+        SocketState::TimeWait => (tr(locale, "等待释放", "TIME_WAIT"), BadgeKind::Neutral),
+        SocketState::CloseWait => (tr(locale, "等待关闭", "CLOSE_WAIT"), BadgeKind::Warn),
+        SocketState::FinWait1 | SocketState::FinWait2 | SocketState::Closing | SocketState::LastAck => {
+            (tr(locale, "关闭中", "CLOSING"), BadgeKind::Neutral)
+        }
+        SocketState::Close | SocketState::Unknown(_) => {
+            (tr(locale, "已关闭", "CLOSED"), BadgeKind::Neutral)
+        }
+    }
+}
+
+fn format_fd_breakdown_pills(b: &OpenFdBreakdown, locale: UiLocale) -> Vec<String> {
+    let mut pills = vec![
+        format!("{}: {}", tr(locale, "常规文件", "Files"), b.regular_files),
+        format!("{}: {}", tr(locale, "管道", "Pipes"), b.pipes),
+        format!("{}: {}", tr(locale, "套接字", "Sockets"), b.sockets),
+        if b.epoll_count > 0 || b.eventfd_count > 0 {
+            match locale {
+                UiLocale::ZhCn => format!(
+                    "匿名句柄: {}（轮询 {} / 事件 {}）",
+                    b.anon_inodes, b.epoll_count, b.eventfd_count
+                ),
+                UiLocale::EnUs => format!(
+                    "Anon: {} (epoll {} / eventfd {})",
+                    b.anon_inodes, b.epoll_count, b.eventfd_count
+                ),
+            }
+        } else {
+            format!("{}: {}", tr(locale, "匿名句柄", "Anon"), b.anon_inodes)
+        },
+        format!("{}: {}", tr(locale, "设备", "Devices"), b.devices),
+    ];
+    if b.other > 0 {
+        pills.push(format!("{}: {}", tr(locale, "其他", "Other"), b.other));
+    }
+    pills
+}
+
 type AffinityPresetButtons = Rc<RefCell<Vec<(String, Vec<u32>, gtk4::Button)>>>;
 
 #[allow(clippy::too_many_arguments)]
@@ -937,6 +999,7 @@ fn build_process_manage_popover(
     proc: &ProcessEntry,
     icon_spec: Option<&str>,
     display_title: &str,
+    is_user_controllable: bool,
     topo: &Rc<CpuTopologyInfo>,
     rt: &StudioRuntime,
     status_lbl: &gtk4::Label,
@@ -999,7 +1062,15 @@ fn build_process_manage_popover(
 
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     root.add_css_class("nyx-cpu-popover-body");
-    root.set_size_request(460, -1);
+    root.set_size_request(480, -1);
+
+    let pop_scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .max_content_height(640)
+        .propagate_natural_height(true)
+        .child(&root)
+        .build();
 
     let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let icon_w = app_icon_widget(icon_spec, "application-x-executable-symbolic", 24);
@@ -1013,7 +1084,7 @@ fn build_process_manage_popover(
     title_lbl.add_css_class("nyx-nav-title");
     title_lbl.add_css_class("nyx-user-content");
     title_lbl.set_halign(gtk4::Align::Start);
-    configure_ellipsize(&title_lbl, 30);
+    configure_ellipsize(&title_lbl, 28);
 
     let init_sub = if proc.cmdline.trim().is_empty() {
         proc.name.trim()
@@ -1024,10 +1095,14 @@ fn build_process_manage_popover(
     sub_lbl.add_css_class("nyx-caption");
     sub_lbl.add_css_class("nyx-user-content");
     sub_lbl.set_halign(gtk4::Align::Start);
-    configure_ellipsize(&sub_lbl, 42);
+    configure_ellipsize(&sub_lbl, 40);
     title_col.append(&title_lbl);
     title_col.append(&sub_lbl);
     head.append(&title_col);
+
+    let pop_refresh_btn = make_pill_button(tr(loc, "刷新", "Refresh"), false);
+    pop_refresh_btn.set_valign(gtk4::Align::Center);
+    head.append(&pop_refresh_btn);
 
     let pid_badge = gtk4::Label::new(Some(&format!("PID {}", proc.pid)));
     pid_badge.add_css_class("nyx-badge");
@@ -1100,6 +1175,106 @@ fn build_process_manage_popover(
 
     detail_card.append(&detail_grid);
     root.append(&detail_card);
+
+    // Per-Process Disk I/O & Open FD Breakdown card
+    let io_fd_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    io_fd_card.add_css_class("nyx-subcard");
+
+    let io_fd_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let io_fd_title = gtk4::Label::new(Some(tr(
+        loc,
+        "磁盘读写与文件描述符 FD",
+        "Disk I/O & Open FD Breakdown",
+    )));
+    io_fd_title.add_css_class("nyx-nav-title");
+    io_fd_title.set_halign(gtk4::Align::Start);
+    io_fd_title.set_hexpand(true);
+
+    let io_fd_badge = gtk4::Label::new(None);
+    set_badge_state(
+        &io_fd_badge,
+        BadgeKind::Neutral,
+        tr(loc, "读取中…", "Loading..."),
+    );
+    io_fd_badge.add_css_class("nyx-tabular");
+    io_fd_head.append(&io_fd_title);
+    io_fd_head.append(&io_fd_badge);
+    io_fd_card.append(&io_fd_head);
+
+    let io_grid = gtk4::Grid::builder()
+        .column_spacing(10)
+        .row_spacing(4)
+        .hexpand(true)
+        .build();
+    let (disk_io_k, disk_io_val) =
+        make_detail_kv_labels(tr(loc, "磁盘读 / 写", "Disk Read / Write"), true, false);
+    let (char_io_k, char_io_val) =
+        make_detail_kv_labels(tr(loc, "字符读 / 写", "Char Read / Write"), true, false);
+    io_grid.attach(&disk_io_k, 0, 0, 1, 1);
+    io_grid.attach(&disk_io_val, 1, 0, 1, 1);
+    io_grid.attach(&char_io_k, 2, 0, 1, 1);
+    io_grid.attach(&char_io_val, 3, 0, 1, 1);
+    io_fd_card.append(&io_grid);
+
+    let fd_flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .row_spacing(4)
+        .column_spacing(6)
+        .max_children_per_line(4)
+        .hexpand(true)
+        .build();
+    io_fd_card.append(&fd_flow);
+
+    let dev_paths_lbl = gtk4::Label::new(None);
+    dev_paths_lbl.add_css_class("nyx-caption");
+    dev_paths_lbl.add_css_class("nyx-user-content");
+    dev_paths_lbl.set_halign(gtk4::Align::Start);
+    dev_paths_lbl.set_xalign(0.0);
+    dev_paths_lbl.set_wrap(true);
+    dev_paths_lbl.set_visible(false);
+    io_fd_card.append(&dev_paths_lbl);
+
+    let io_fd_note_lbl = gtk4::Label::new(None);
+    io_fd_note_lbl.add_css_class("nyx-caption");
+    io_fd_note_lbl.set_halign(gtk4::Align::Start);
+    io_fd_note_lbl.set_xalign(0.0);
+    io_fd_note_lbl.set_wrap(true);
+    io_fd_note_lbl.set_visible(false);
+    io_fd_card.append(&io_fd_note_lbl);
+    root.append(&io_fd_card);
+
+    // Active TCP/UDP Sockets card
+    let sockets_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    sockets_card.add_css_class("nyx-subcard");
+
+    let sock_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let sock_title = gtk4::Label::new(Some(tr(
+        loc,
+        "活跃 TCP / UDP 套接字",
+        "Active TCP / UDP Sockets",
+    )));
+    sock_title.add_css_class("nyx-nav-title");
+    sock_title.set_halign(gtk4::Align::Start);
+    sock_title.set_hexpand(true);
+
+    let sock_count_badge = gtk4::Label::new(Some("0"));
+    sock_count_badge.add_css_class("nyx-badge");
+    sock_count_badge.add_css_class("nyx-tabular");
+    sock_head.append(&sock_title);
+    sock_head.append(&sock_count_badge);
+    sockets_card.append(&sock_head);
+
+    let sock_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    let sock_scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .max_content_height(150)
+        .propagate_natural_height(true)
+        .hexpand(true)
+        .child(&sock_list_box)
+        .build();
+    sockets_card.append(&sock_scroller);
+    root.append(&sockets_card);
 
     let prio_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     prio_card.add_css_class("nyx-subcard");
@@ -1187,6 +1362,22 @@ fn build_process_manage_popover(
     state_card.append(&ctrl_row);
     root.append(&state_card);
 
+    let readonly_note_lbl = gtk4::Label::new(Some(tr(
+        loc,
+        "当前进程非本用户所属或受会话保护，仅开放只读查看。",
+        "Process is privileged or protected; read-only inspection enabled.",
+    )));
+    readonly_note_lbl.add_css_class("nyx-caption");
+    readonly_note_lbl.set_halign(gtk4::Align::Start);
+    readonly_note_lbl.set_xalign(0.0);
+    readonly_note_lbl.set_wrap(true);
+    if !is_user_controllable {
+        prio_card.set_visible(false);
+        aff_card.set_visible(false);
+        state_card.set_visible(false);
+        root.append(&readonly_note_lbl);
+    }
+
     let pop_msg_lbl = gtk4::Label::new(None);
     pop_msg_lbl.add_css_class("nyx-caption");
     pop_msg_lbl.add_css_class("nyx-user-content");
@@ -1213,6 +1404,14 @@ fn build_process_manage_popover(
         let rss_w = rss_val;
         let cpus_w = cpus_val;
         let cg_w = cgroup_val;
+        let io_fd_badge_w = io_fd_badge.clone();
+        let disk_io_w = disk_io_val.clone();
+        let char_io_w = char_io_val.clone();
+        let fd_flow_w = fd_flow.clone();
+        let dev_paths_w = dev_paths_lbl.clone();
+        let io_fd_note_w = io_fd_note_lbl.clone();
+        let sock_cnt_w = sock_count_badge.clone();
+        let sock_list_w = sock_list_box.clone();
         let prio_b = Rc::clone(&prio_btns);
         let aff_b = Rc::clone(&aff_btns);
         let pause_w = pause_btn.clone();
@@ -1220,6 +1419,11 @@ fn build_process_manage_popover(
 
         Rc::new(move || {
             set_badge_state(&badge_w, BadgeKind::Neutral, tr(loc, "读取中…", "Loading..."));
+            set_badge_state(
+                &io_fd_badge_w,
+                BadgeKind::Neutral,
+                tr(loc, "读取中…", "Loading..."),
+            );
             let root_chk = root_w.clone();
             let badge_fin = badge_w.clone();
             let sub_fin = sub_w.clone();
@@ -1231,6 +1435,14 @@ fn build_process_manage_popover(
             let rss_fin = rss_w.clone();
             let cpus_fin = cpus_w.clone();
             let cg_fin = cg_w.clone();
+            let io_fd_badge_fin = io_fd_badge_w.clone();
+            let disk_io_fin = disk_io_w.clone();
+            let char_io_fin = char_io_w.clone();
+            let fd_flow_fin = fd_flow_w.clone();
+            let dev_paths_fin = dev_paths_w.clone();
+            let io_fd_note_fin = io_fd_note_w.clone();
+            let sock_cnt_fin = sock_cnt_w.clone();
+            let sock_list_fin = sock_list_w.clone();
             let prio_fin = Rc::clone(&prio_b);
             let aff_fin = Rc::clone(&aff_b);
             let pause_fin = pause_w.clone();
@@ -1240,15 +1452,30 @@ fn build_process_manage_popover(
                 &rt_c,
                 async move {
                     tokio::task::spawn_blocking(move || {
-                        inspect_process_detail(target_pid).map_err(|e| e.to_string())
+                        let detail =
+                            inspect_process_detail(target_pid).map_err(|e| e.to_string());
+                        let resources = inspect_process_resources(target_pid);
+                        (detail, resources)
                     })
                     .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())
                 },
-                move |res: Result<ProcessDetailInfo, String>| {
+                move |joined: Result<(Result<ProcessDetailInfo, String>, ProcessResourceInspection), String>| {
                     if root_chk.upgrade().is_none() {
                         return;
                     }
+                    let (res, resources) = match joined {
+                        Ok(pair) => pair,
+                        Err(err) => (
+                            Err(err),
+                            ProcessResourceInspection {
+                                pid: target_pid,
+                                io: ProcessIoAccess::NotFound,
+                                fds: ProcessFdAccess::NotFound,
+                            },
+                        ),
+                    };
+
                     match res {
                         Ok(info) => {
                             let is_stopped = info.state.trim_start().starts_with(['T', 't']);
@@ -1318,12 +1545,192 @@ fn build_process_manage_popover(
                             st_fin.set_text(&err);
                         }
                     }
+
+                    // Populate Per-Process Disk I/O, Open FD Breakdown & Active TCP/UDP Sockets
+                    match &resources.io {
+                        ProcessIoAccess::Available(io) => {
+                            disk_io_fin.set_text(&format!(
+                                "{} / {}",
+                                format_bytes_compact(io.read_bytes),
+                                format_bytes_compact(io.write_bytes)
+                            ));
+                            char_io_fin.set_text(&format!(
+                                "{} / {}",
+                                format_bytes_compact(io.rchar),
+                                format_bytes_compact(io.wchar)
+                            ));
+                        }
+                        ProcessIoAccess::PermissionDenied => {
+                            disk_io_fin.set_text(tr(loc, "权限受限", "Restricted"));
+                            char_io_fin.set_text(tr(loc, "权限受限", "Restricted"));
+                        }
+                        ProcessIoAccess::NotFound => {
+                            disk_io_fin.set_text("—");
+                            char_io_fin.set_text("—");
+                        }
+                    }
+
+                    while let Some(child) = fd_flow_fin.first_child() {
+                        fd_flow_fin.remove(&child);
+                    }
+                    clear_box_children(&sock_list_fin);
+
+                    match &resources.fds {
+                        ProcessFdAccess::Available(breakdown) => {
+                            let badge_txt = if breakdown.truncated {
+                                match loc {
+                                    UiLocale::ZhCn => format!("{}+ 项 FD", breakdown.scanned_total),
+                                    UiLocale::EnUs => format!("{}+ FDs", breakdown.scanned_total),
+                                }
+                            } else {
+                                match loc {
+                                    UiLocale::ZhCn => format!("{} 项 FD", breakdown.scanned_total),
+                                    UiLocale::EnUs => format!("{} FDs", breakdown.scanned_total),
+                                }
+                            };
+                            set_badge_state(&io_fd_badge_fin, BadgeKind::Ok, &badge_txt);
+
+                            for pill_txt in format_fd_breakdown_pills(breakdown, loc) {
+                                let p = gtk4::Label::new(Some(&pill_txt));
+                                p.add_css_class("nyx-badge");
+                                p.add_css_class("nyx-tabular");
+                                fd_flow_fin.insert(&p, -1);
+                            }
+
+                            if breakdown.device_paths.is_empty() {
+                                dev_paths_fin.set_visible(false);
+                            } else {
+                                let joined = breakdown
+                                    .device_paths
+                                    .iter()
+                                    .take(6)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                dev_paths_fin.set_text(&joined);
+                                dev_paths_fin.set_tooltip_text(Some(&breakdown.device_paths.join("\n")));
+                                dev_paths_fin.set_visible(true);
+                            }
+
+                            if matches!(resources.io, ProcessIoAccess::PermissionDenied) {
+                                io_fd_note_fin.set_text(tr(
+                                    loc,
+                                    "系统特权进程限制读取精确磁盘字节计数。",
+                                    "Privilege boundary restricts exact disk byte counters.",
+                                ));
+                                io_fd_note_fin.set_visible(true);
+                            } else {
+                                io_fd_note_fin.set_visible(false);
+                            }
+
+                            sock_cnt_fin.set_text(&breakdown.resolved_sockets.len().to_string());
+                            if breakdown.resolved_sockets.is_empty() {
+                                let empty_txt = if breakdown.sockets > 0 {
+                                    match loc {
+                                        UiLocale::ZhCn => format!(
+                                            "无活跃 TCP / UDP 套接字（含 {} 个本地进程间套接字）",
+                                            breakdown.sockets
+                                        ),
+                                        UiLocale::EnUs => format!(
+                                            "No active TCP / UDP sockets ({} local/Unix sockets)",
+                                            breakdown.sockets
+                                        ),
+                                    }
+                                } else {
+                                    tr(
+                                        loc,
+                                        "无活跃 TCP / UDP 套接字",
+                                        "No active TCP / UDP sockets",
+                                    )
+                                    .to_string()
+                                };
+                                let empty_lbl = gtk4::Label::new(Some(&empty_txt));
+                                empty_lbl.add_css_class("nyx-caption");
+                                empty_lbl.set_halign(gtk4::Align::Start);
+                                sock_list_fin.append(&empty_lbl);
+                            } else {
+                                for sock in &breakdown.resolved_sockets {
+                                    let srow = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+
+                                    let proto_b = gtk4::Label::new(Some(sock.protocol.as_badge()));
+                                    proto_b.add_css_class("nyx-badge");
+                                    proto_b.add_css_class("nyx-tabular");
+
+                                    let (st_txt, st_kind) = format_socket_state_badge(sock.state, loc);
+                                    let state_b = gtk4::Label::new(Some(st_txt));
+                                    set_badge_state(&state_b, st_kind, st_txt);
+
+                                    let endpoint_txt = if matches!(
+                                        sock.state,
+                                        SocketState::Listen | SocketState::Bound
+                                    ) {
+                                        sock.local_endpoint.clone()
+                                    } else {
+                                        format!("{} -> {}", sock.local_endpoint, sock.remote_endpoint)
+                                    };
+                                    let ep_lbl = gtk4::Label::new(Some(&endpoint_txt));
+                                    ep_lbl.add_css_class("nyx-caption");
+                                    ep_lbl.add_css_class("nyx-tabular");
+                                    ep_lbl.add_css_class("nyx-user-content");
+                                    ep_lbl.set_halign(gtk4::Align::Start);
+                                    ep_lbl.set_hexpand(true);
+                                    configure_ellipsize(&ep_lbl, 40);
+                                    ep_lbl.set_tooltip_text(Some(&endpoint_txt));
+
+                                    srow.append(&proto_b);
+                                    srow.append(&state_b);
+                                    srow.append(&ep_lbl);
+                                    sock_list_fin.append(&srow);
+                                }
+                            }
+                        }
+                        ProcessFdAccess::PermissionDenied => {
+                            set_badge_state(
+                                &io_fd_badge_fin,
+                                BadgeKind::Neutral,
+                                tr(loc, "权限边界", "Restricted"),
+                            );
+                            dev_paths_fin.set_visible(false);
+                            io_fd_note_fin.set_text(tr(
+                                loc,
+                                "系统特权进程（非当前用户所有）：内核限制未提权读取磁盘读写计数与 FD 句柄，已安全降级。",
+                                "Privileged process: kernel denies unprivileged access to /proc/<pid>/io and fd (graceful read-only boundary).",
+                            ));
+                            io_fd_note_fin.set_visible(true);
+
+                            sock_cnt_fin.set_text("—");
+                            let perm_lbl = gtk4::Label::new(Some(tr(
+                                loc,
+                                "需对应用户或管理员权限才可枚举该进程套接字句柄。",
+                                "Owner or elevated privileges required to enumerate sockets for this process.",
+                            )));
+                            perm_lbl.add_css_class("nyx-caption");
+                            perm_lbl.set_halign(gtk4::Align::Start);
+                            perm_lbl.set_xalign(0.0);
+                            perm_lbl.set_wrap(true);
+                            sock_list_fin.append(&perm_lbl);
+                        }
+                        ProcessFdAccess::NotFound => {
+                            set_badge_state(
+                                &io_fd_badge_fin,
+                                BadgeKind::Neutral,
+                                tr(loc, "不可用", "Unavailable"),
+                            );
+                            dev_paths_fin.set_visible(false);
+                            io_fd_note_fin.set_visible(false);
+                            sock_cnt_fin.set_text("0");
+                        }
+                    }
                 },
             );
         })
     };
 
     reload_detail();
+    {
+        let rel = Rc::clone(&reload_detail);
+        pop_refresh_btn.connect_clicked(move |_| rel());
+    }
 
     for (preset_nice, btn) in prio_btns.borrow().iter() {
         let target_nice = *preset_nice;
@@ -1648,7 +2055,7 @@ fn build_process_manage_popover(
         });
     }
 
-    popover.set_child(Some(&root));
+    popover.set_child(Some(&pop_scroller));
     popover
 }
 
@@ -1747,12 +2154,73 @@ mod tests {
                     "仅允许向当前登录用户所属进程发送控制与安全退出信号。",
                     "Only processes owned by the active user UID can be controlled or terminated.",
                 ),
+                tr(loc, "详情", "Inspect"),
+                tr(loc, "刷新", "Refresh"),
+                tr(loc, "磁盘读写与文件描述符 FD", "Disk I/O & Open FD Breakdown"),
+                tr(loc, "磁盘读 / 写", "Disk Read / Write"),
+                tr(loc, "字符读 / 写", "Char Read / Write"),
+                tr(loc, "活跃 TCP / UDP 套接字", "Active TCP / UDP Sockets"),
+                tr(loc, "权限受限", "Restricted"),
+                tr(loc, "权限边界", "Restricted"),
+                tr(loc, "无活跃 TCP / UDP 套接字", "No active TCP / UDP sockets"),
+                tr(
+                    loc,
+                    "当前进程非本用户所属或受会话保护，仅开放只读查看。",
+                    "Process is privileged or protected; read-only inspection enabled.",
+                ),
+                tr(
+                    loc,
+                    "系统特权进程（非当前用户所有）：内核限制未提权读取磁盘读写计数与 FD 句柄，已安全降级。",
+                    "Privileged process: kernel denies unprivileged access to /proc/<pid>/io and fd (graceful read-only boundary).",
+                ),
+                tr(
+                    loc,
+                    "需对应用户或管理员权限才可枚举该进程套接字句柄。",
+                    "Owner or elevated privileges required to enumerate sockets for this process.",
+                ),
             ];
             for copy in static_labels {
                 assert_eq!(
                     validate_single_language_copy(loc, copy),
                     Ok(()),
                     "invalid task manager copy ({loc:?}): {copy}"
+                );
+            }
+
+            let sample_breakdown = OpenFdBreakdown {
+                scanned_total: 12,
+                truncated: false,
+                regular_files: 4,
+                pipes: 2,
+                sockets: 3,
+                anon_inodes: 2,
+                epoll_count: 1,
+                eventfd_count: 1,
+                devices: 1,
+                other: 0,
+                device_paths: vec!["/dev/dri/renderD128".into()],
+                notable_files: Vec::new(),
+                resolved_sockets: Vec::new(),
+                entries: Vec::new(),
+            };
+            for pill in format_fd_breakdown_pills(&sample_breakdown, loc) {
+                assert_eq!(
+                    validate_single_language_copy(loc, &pill),
+                    Ok(()),
+                    "invalid FD pill ({loc:?}): {pill}"
+                );
+            }
+            for st in [
+                SocketState::Listen,
+                SocketState::Bound,
+                SocketState::Established,
+                SocketState::TimeWait,
+            ] {
+                let (lbl, _) = format_socket_state_badge(st, loc);
+                assert_eq!(
+                    validate_single_language_copy(loc, lbl),
+                    Ok(()),
+                    "invalid socket state ({loc:?}): {lbl}"
                 );
             }
         }

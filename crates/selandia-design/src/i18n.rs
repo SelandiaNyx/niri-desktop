@@ -494,7 +494,17 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "ReBAR",
     "RPM",
     "TCP",
+    "TCP6",
     "UDP",
+    "UDP6",
+    "IOPS",
+    "B/s",
+    "KB/s",
+    "MB/s",
+    "GB/s",
+    "KiB/s",
+    "MiB/s",
+    "GiB/s",
     "hwmon",
     "udev",
     "uaccess",
@@ -667,6 +677,9 @@ fn is_numeric_unit_or_version(token: &str) -> bool {
             | "KB/s"
             | "MB/s"
             | "GB/s"
+            | "KiB/s"
+            | "MiB/s"
+            | "GiB/s"
             | "M"
             | "G"
             | "bps"
@@ -1146,6 +1159,22 @@ mod tests {
                 validate_single_language_copy(UiLocale::EnUs, copy),
                 Ok(()),
                 "expected EnUs validator to accept Wave 2 technical copy: {copy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validator_accepts_resource_io_units_and_socket_nouns() {
+        let valid_zh = [
+            "网络吞吐与物理磁盘读写实时监控 (MB/s · KB/s · IOPS)",
+            "文件描述符 FD 与活跃 TCP / TCP6 / UDP / UDP6 套接字",
+            "实时速率 128.4 MB/s · 512.0 MiB/s · 4096 IOPS",
+        ];
+        for copy in valid_zh {
+            assert_eq!(
+                validate_single_language_copy(UiLocale::ZhCn, copy),
+                Ok(()),
+                "expected ZhCn validator to accept resource_io copy: {copy:?}"
             );
         }
     }
