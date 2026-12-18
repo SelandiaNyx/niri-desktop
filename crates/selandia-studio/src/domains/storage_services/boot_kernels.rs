@@ -1,29 +1,29 @@
-//! Domain 7 Submodule — Bootloader Detection, Installed Kernel Inventory & Default Kernel Switcher
-//! (`boot-kernels` inside `"boot-snap"` sub-tab):
+//! Domain 7 Submodule — Bootloader Detection, Installed Kernel Inventory, Default Kernel
+//! Switcher & Btrfs Snapper Snapshots (`"boot-snap"` sub-tab):
 //!
 //! - **Owns**:
-//!   1. Rendering detected bootloader (`GRUB` / `systemd-boot` / unsupported), currently running
-//!      kernel release, and current default boot kernel from
-//!      `selandia_sys::{probe_boot_and_kernels, BootloaderKind}`.
-//!   2. Listing every installed Arch kernel (`linux`, `linux-zen`, `linux-lts`, `linux-cachyos`,
-//!      etc.) with `当前运行` / `默认引导` badges and a Polkit-authenticated **"设为默认启动内核" /
-//!      "Set as Default"** control behind `confirm_destructive`.
-//!   3. Forwarding probed `BootKernelStatus` (including `snapper_available` / `snapper_configs`)
-//!      to the sibling `storage-snapper` card so `"boot-snap"` avoids duplicate probing.
-//! - **Does NOT own**: Snapper snapshot list/create UI (`storage-snapper`), boot speed profiler
-//!   (`services-boot-profile`), or bootloader config parsing/writing (delegated to `selandia-sys`).
+//!   1. `"boot-kernels"`: Rendering detected bootloader (`GRUB` / `systemd-boot` / unsupported),
+//!      currently running kernel release, current default boot kernel, and Polkit-authenticated
+//!      default kernel switching (`selandia_sys::{probe_boot_and_kernels, set_default_kernel_via_polkit}`).
+//!   2. `"storage-snapper"`: Btrfs Snapper snapshot timeline (`probe_snapper_snapshots`) and
+//!      1-click Polkit snapshot creation (`create_snapper_snapshot_via_polkit`), enabled via
+//!      the shared `on_boot_status` callback from `"boot-kernels"` so `"boot-snap"` avoids duplicate probing.
+//! - **Does NOT own**: disk mounts/SMART/fstab (`disks_mounts.rs`), ZRAM (`zram_maint.rs`), boot speed
+//!   profiler (`systemd_units.rs`), or bootloader/Snapper Polkit write logic (`selandia-sys`).
 //! - **Fault-isolation & safety boundaries**: Unsupported bootloaders (`BootloaderKind::Unknown`)
-//!   and already-default entries disable mutation cleanly; kernel switching requires both an
-//!   explicit `confirm_destructive` dialog and Polkit authorization; all raw kernel/bootloader
-//!   labels are tagged `.add_css_class("nyx-user-content")`.
+//!   and missing Snapper configs degrade cleanly without erroring; kernel switching and snapshot
+//!   creation enforce `confirm_destructive`/Polkit and respect `runtime.read_only_mode`; all raw
+//!   kernel/bootloader/snapshot labels carry `"nyx-user-content"`.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use selandia_design::tr;
 use selandia_ipc::UiLocale;
 use selandia_sys::{
-    BootKernelStatus, BootloaderKind, SystemOpsError, probe_boot_and_kernels,
+    BootKernelStatus, BootloaderKind, SnapperSnapshotEntry, SystemOpsError,
+    create_snapper_snapshot_via_polkit, probe_boot_and_kernels, probe_snapper_snapshots,
     set_default_kernel_via_polkit,
 };
 
@@ -34,6 +34,7 @@ use crate::domains::{
 use crate::runtime::StudioRuntime;
 
 type BootRefreshSlot = Rc<std::cell::RefCell<Option<Rc<dyn Fn()>>>>;
+pub(super) type BootStatusCallback = Rc<dyn Fn(&BootKernelStatus)>;
 
 fn bootloader_label(kind: BootloaderKind, locale: UiLocale) -> &'static str {
     match kind {
@@ -63,7 +64,7 @@ pub(super) fn build_boot_kernels_card(
     runtime: &StudioRuntime,
     coord: &DomainCoordinator,
     loc: UiLocale,
-    on_boot_status: Rc<dyn Fn(&BootKernelStatus)>,
+    on_boot_status: BootStatusCallback,
 ) -> (gtk4::Box, Rc<dyn Fn()>) {
     let (card, actions, body) = build_section_card(
         tr(loc, "内核与开机引导项", "Bootloader & Installed Kernels"),
@@ -409,6 +410,352 @@ pub(super) fn build_boot_kernels_card(
     (card, refresh_boot)
 }
 
+/// Build `"storage-snapper"` (Btrfs Snapper Snapshot Overview + 1-Click Polkit Create) and return
+/// `(card, on_boot_status_hook)` so `"boot-kernels"` enables/disables creation without re-probing.
+pub(super) fn build_snapper_card(
+    runtime: &StudioRuntime,
+    coord: &DomainCoordinator,
+    loc: UiLocale,
+) -> (gtk4::Box, BootStatusCallback) {
+    let (snap_card, snap_actions, snap_body) = build_section_card(
+        tr(loc, "Btrfs 系统快照与一键创建", "Btrfs Snapper Snapshots"),
+        Some(tr(
+            loc,
+            "检索最近的系统与主目录 Btrfs 快照记录，并在变更前一键创建带描述的新快照恢复点。",
+            "Browse recent Snapper Btrfs restore points across root and home subvolumes and create snapshots with one click.",
+        )),
+    );
+
+    let snap_badge = gtk4::Label::new(Some(tr(loc, "检测中…", "Probing...")));
+    snap_badge.add_css_class("nyx-badge");
+    snap_badge.add_css_class("nyx-tabular");
+    let btn_snap_refresh = gtk4::Button::with_label(tr(loc, "刷新快照", "Refresh"));
+    btn_snap_refresh.add_css_class("nyx-pill-btn");
+    set_pointer(&btn_snap_refresh);
+    snap_actions.append(&snap_badge);
+    snap_actions.append(&btn_snap_refresh);
+
+    let snap_create_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    snap_create_pane.add_css_class("nyx-subcard");
+    let snap_create_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    snap_create_row.set_hexpand(true);
+
+    let snap_cfg_dd = gtk4::DropDown::from_strings(&["root"]);
+    snap_cfg_dd.add_css_class("nyx-user-content");
+    snap_cfg_dd.set_visible(false);
+    set_pointer(&snap_cfg_dd);
+    snap_cfg_dd.set_tooltip_text(Some(tr(
+        loc,
+        "选择要创建快照的 Snapper 子卷配置",
+        "Select the Snapper subvolume configuration",
+    )));
+
+    let snap_desc_entry = gtk4::Entry::builder()
+        .placeholder_text(tr(
+            loc,
+            "输入本次快照说明（留空则使用默认说明）",
+            "Snapshot description (optional)",
+        ))
+        .hexpand(true)
+        .sensitive(false)
+        .build();
+
+    let btn_snap_create =
+        gtk4::Button::with_label(tr(loc, "立即创建系统快照", "Create Snapshot Now"));
+    btn_snap_create.add_css_class("nyx-action-primary");
+    btn_snap_create.set_sensitive(false);
+    set_pointer(&btn_snap_create);
+
+    let snap_create_status = gtk4::Label::new(Some(tr(
+        loc,
+        "正在检测 Snapper 配置可用性…",
+        "Checking Snapper configuration availability...",
+    )));
+    snap_create_status.add_css_class("nyx-caption");
+    snap_create_status.set_halign(gtk4::Align::Start);
+    snap_create_status.set_xalign(0.0);
+    snap_create_status.set_wrap(true);
+
+    snap_create_row.append(&snap_cfg_dd);
+    snap_create_row.append(&snap_desc_entry);
+    snap_create_row.append(&btn_snap_create);
+    snap_create_pane.append(&snap_create_row);
+    snap_create_pane.append(&snap_create_status);
+    snap_body.append(&snap_create_pane);
+
+    let snap_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let snap_init_lbl = gtk4::Label::new(Some(tr(
+        loc,
+        "正在后台读取 Btrfs 快照时间线…",
+        "Probing Btrfs snapshot timeline in the background...",
+    )));
+    snap_init_lbl.add_css_class("nyx-caption");
+    snap_init_lbl.set_halign(gtk4::Align::Start);
+    snap_list_box.append(&snap_init_lbl);
+    snap_body.append(&snap_list_box);
+
+    let snapper_configs_state: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let on_boot_status_for_snapper: Rc<dyn Fn(&BootKernelStatus)> = {
+        let cfgs_ref = Rc::clone(&snapper_configs_state);
+        let dd_w = snap_cfg_dd.clone();
+        let entry_w = snap_desc_entry.clone();
+        let btn_w = btn_snap_create.clone();
+        let st_w = snap_create_status.clone();
+        let ro = runtime.read_only_mode;
+
+        Rc::new(move |boot: &BootKernelStatus| {
+            *cfgs_ref.borrow_mut() = boot.snapper_configs.clone();
+            if boot.snapper_configs.is_empty() {
+                dd_w.set_visible(false);
+                entry_w.set_sensitive(false);
+                btn_w.set_sensitive(false);
+                let tip = tr(
+                    loc,
+                    "未检测到可用的 Snapper 配置，已安全禁用快照创建。",
+                    "Snapper is not configured on this system; snapshot creation is disabled.",
+                );
+                btn_w.set_tooltip_text(Some(tip));
+                st_w.set_text(tip);
+            } else {
+                let items: Vec<&str> = boot.snapper_configs.iter().map(String::as_str).collect();
+                let model = gtk4::StringList::new(&items);
+                dd_w.set_model(Some(&model));
+                dd_w.set_selected(0);
+                dd_w.set_visible(boot.snapper_configs.len() > 1);
+                if ro {
+                    entry_w.set_sensitive(false);
+                    btn_w.set_sensitive(false);
+                    btn_w.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+                    st_w.set_text(tr(loc, "只读预览模式", "Read-only preview"));
+                } else {
+                    entry_w.set_sensitive(true);
+                    btn_w.set_sensitive(true);
+                    btn_w.set_tooltip_text(Some(tr(
+                        loc,
+                        "通过 Polkit 鉴权立即创建一份新的 Snapper 系统快照",
+                        "Create a new Snapper snapshot via Polkit authentication",
+                    )));
+                    st_w.set_text(tr(
+                        loc,
+                        "创建快照将弹出 Polkit 管理员鉴权窗口，完成后自动刷新下方快照列表。",
+                        "Creating a snapshot requests Polkit authentication and refreshes the timeline below.",
+                    ));
+                }
+            }
+        })
+    };
+
+    let refresh_snapper: Rc<dyn Fn()> = {
+        let rt = runtime.clone();
+        let coord_c = coord.clone();
+        let list_w = snap_list_box;
+        let badge_w = snap_badge;
+        Rc::new(move || {
+            let list_done = list_w.clone();
+            let badge_done = badge_w.clone();
+            coord_c.spawn_scoped(&rt, probe_snapper_snapshots(12), move |snaps| {
+                populate_snapper_ui(&list_done, &badge_done, &snaps, loc);
+            });
+        })
+    };
+    refresh_snapper();
+    {
+        let ref_snap = Rc::clone(&refresh_snapper);
+        btn_snap_refresh.connect_clicked(move |_| ref_snap());
+    }
+    {
+        let btn_act = btn_snap_create.clone();
+        snap_desc_entry.connect_activate(move |_| {
+            if btn_act.is_sensitive() {
+                btn_act.emit_clicked();
+            }
+        });
+    }
+    {
+        let rt = runtime.clone();
+        let coord_c = coord.clone();
+        let cfgs_ref = Rc::clone(&snapper_configs_state);
+        let dd_w = snap_cfg_dd;
+        let entry_w = snap_desc_entry;
+        let st_w = snap_create_status;
+        let ref_snap = Rc::clone(&refresh_snapper);
+
+        btn_snap_create.connect_clicked(move |btn| {
+            if rt.read_only_mode {
+                return;
+            }
+            let cfg_name = {
+                let cfgs = cfgs_ref.borrow();
+                if cfgs.is_empty() {
+                    return;
+                }
+                let sel_idx = dd_w.selected() as usize;
+                cfgs.get(sel_idx)
+                    .or_else(|| cfgs.first())
+                    .cloned()
+                    .unwrap_or_else(|| "root".to_string())
+            };
+            let raw_desc = entry_w.text().trim().to_string();
+            let desc = if raw_desc.is_empty() {
+                "Selandia Studio Snapshot".to_string()
+            } else {
+                raw_desc
+            };
+
+            btn.set_sensitive(false);
+            entry_w.set_sensitive(false);
+            st_w.remove_css_class("error");
+            st_w.set_text(tr(
+                loc,
+                "正在请求 Polkit 鉴权并创建系统快照…",
+                "Requesting Polkit authentication to create snapshot...",
+            ));
+
+            let btn_done = btn.clone();
+            let entry_done = entry_w.clone();
+            let st_done = st_w.clone();
+            let rt_done = rt.clone();
+            let coord_done = coord_c.clone();
+            let ref_done = Rc::clone(&ref_snap);
+
+            coord_c.spawn_scoped(
+                &rt,
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        create_snapper_snapshot_via_polkit(&cfg_name, &desc).map_err(|e| {
+                            (
+                                matches!(e, SystemOpsError::PermissionDenied(_)),
+                                e.to_string(),
+                            )
+                        })
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err((false, e.to_string())))
+                },
+                move |res| {
+                    btn_done.set_sensitive(!rt_done.read_only_mode);
+                    entry_done.set_sensitive(!rt_done.read_only_mode);
+                    match res {
+                        Ok(num) => {
+                            st_done.remove_css_class("error");
+                            entry_done.set_text("");
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("已成功创建 Snapper 快照 #{num}"),
+                                UiLocale::EnUs => format!("Created Snapper snapshot #{num}"),
+                            };
+                            st_done.set_text(&msg);
+                            coord_done.toast(&msg);
+                            ref_done();
+                        }
+                        Err((true, _)) => {
+                            st_done.remove_css_class("error");
+                            let msg = tr(
+                                loc,
+                                "已取消管理员鉴权，未创建系统快照。",
+                                "Polkit authorization cancelled; no snapshot created.",
+                            );
+                            st_done.set_text(msg);
+                            coord_done.toast(msg);
+                        }
+                        Err((false, err)) => {
+                            st_done.add_css_class("error");
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("创建系统快照失败：{err}"),
+                                UiLocale::EnUs => format!("Failed creating snapshot: {err}"),
+                            };
+                            st_done.set_text(&msg);
+                            coord_done.toast(&msg);
+                        }
+                    }
+                },
+            );
+        });
+    }
+
+    (snap_card, on_boot_status_for_snapper)
+}
+
+fn localize_snapper_type(snap_type: &str, locale: UiLocale) -> &'static str {
+    match snap_type.trim() {
+        "pre" => tr(locale, "变更前", "Pre"),
+        "post" => tr(locale, "变更后", "Post"),
+        "single" => tr(locale, "独立快照", "Single"),
+        _ => tr(locale, "快照", "Snapshot"),
+    }
+}
+
+fn populate_snapper_ui(
+    container: &gtk4::Box,
+    badge: &gtk4::Label,
+    snapshots: &[SnapperSnapshotEntry],
+    locale: UiLocale,
+) {
+    clear_box_children(container);
+
+    if snapshots.is_empty() {
+        set_badge_state(badge, BadgeKind::Neutral, tr(locale, "未启用", "None"));
+        let empty = gtk4::Label::new(Some(tr(
+            locale,
+            "当前未检测到可读的系统快照（非 Btrfs 分区或权限受限时将自动跳过）。",
+            "No readable Snapper snapshots detected (skipped cleanly on ext4/non-Btrfs systems or restricted permissions).",
+        )));
+        empty.add_css_class("nyx-caption");
+        empty.set_halign(gtk4::Align::Start);
+        empty.set_xalign(0.0);
+        empty.set_wrap(true);
+        container.append(&empty);
+        return;
+    }
+
+    let badge_txt = match locale {
+        UiLocale::ZhCn => format!("{} 条快照", snapshots.len()),
+        UiLocale::EnUs => format!("{} Snapshots", snapshots.len()),
+    };
+    set_badge_state(badge, BadgeKind::Ok, &badge_txt);
+
+    for snap in snapshots {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        row.add_css_class("nyx-subcard");
+
+        let id_lbl = gtk4::Label::new(Some(&format!("#{}", snap.id)));
+        id_lbl.add_css_class("nyx-badge");
+        id_lbl.add_css_class("nyx-badge-accent");
+        id_lbl.add_css_class("nyx-tabular");
+        id_lbl.add_css_class("nyx-user-content");
+
+        let cfg_lbl = gtk4::Label::new(Some(&snap.config));
+        cfg_lbl.add_css_class("nyx-badge");
+        cfg_lbl.add_css_class("nyx-user-content");
+
+        let type_lbl = gtk4::Label::new(Some(localize_snapper_type(&snap.snap_type, locale)));
+        type_lbl.add_css_class("nyx-badge");
+
+        let desc_txt = if snap.description.is_empty() {
+            "-".to_string()
+        } else {
+            snap.description.clone()
+        };
+        let desc_lbl = gtk4::Label::new(Some(&desc_txt));
+        desc_lbl.add_css_class("nyx-nav-title");
+        desc_lbl.add_css_class("nyx-user-content");
+        desc_lbl.set_halign(gtk4::Align::Start);
+        desc_lbl.set_hexpand(true);
+        desc_lbl.set_tooltip_text(Some(&desc_txt));
+        configure_ellipsize(&desc_lbl, 44);
+
+        let date_lbl = gtk4::Label::new(Some(&snap.date));
+        date_lbl.add_css_class("nyx-metric-sm");
+        date_lbl.add_css_class("nyx-user-content");
+
+        row.append(&id_lbl);
+        row.append(&cfg_lbl);
+        row.append(&type_lbl);
+        row.append(&desc_lbl);
+        row.append(&date_lbl);
+        container.append(&row);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,7 +772,33 @@ mod tests {
                 let lbl = bootloader_label(kind, loc);
                 assert_eq!(validate_single_language_copy(loc, lbl), Ok(()));
             }
+            for st in ["pre", "post", "single", "other"] {
+                let s = localize_snapper_type(st, loc);
+                assert_eq!(validate_single_language_copy(loc, s), Ok(()));
+            }
             for s in [
+                tr(loc, "Btrfs 系统快照与一键创建", "Btrfs Snapper Snapshots"),
+                tr(
+                    loc,
+                    "检索最近的系统与主目录 Btrfs 快照记录，并在变更前一键创建带描述的新快照恢复点。",
+                    "Browse recent Snapper Btrfs restore points across root and home subvolumes and create snapshots with one click.",
+                ),
+                tr(loc, "立即创建系统快照", "Create Snapshot Now"),
+                tr(
+                    loc,
+                    "输入本次快照说明（留空则使用默认说明）",
+                    "Snapshot description (optional)",
+                ),
+                tr(
+                    loc,
+                    "未检测到可用的 Snapper 配置，已安全禁用快照创建。",
+                    "Snapper is not configured on this system; snapshot creation is disabled.",
+                ),
+                tr(
+                    loc,
+                    "当前未检测到可读的系统快照（非 Btrfs 分区或权限受限时将自动跳过）。",
+                    "No readable Snapper snapshots detected (skipped cleanly on ext4/non-Btrfs systems or restricted permissions).",
+                ),
                 tr(loc, "内核与开机引导项", "Bootloader & Installed Kernels"),
                 tr(
                     loc,

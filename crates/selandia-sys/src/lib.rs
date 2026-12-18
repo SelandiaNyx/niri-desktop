@@ -44,6 +44,7 @@ pub mod system_identity;
 pub mod system_ops;
 pub mod systemd_ctrl;
 pub mod telemetry;
+pub mod timers_smart;
 pub mod wallpaper_engine;
 pub mod wireless_battery;
 
@@ -304,6 +305,16 @@ pub use system_ops::{
 };
 pub use systemd_ctrl::*;
 pub use telemetry::{ProcessHealth, dbus_names, parse_well_known_bus_name};
+pub use timers_smart::{
+    BlockDeviceHealthInfo, BlockHealthReport, DriveMediaKind, FstabEntry, LsblkDiskMeta,
+    PROTECTED_CRITICAL_SYSTEM_TIMERS, SmartCtlParsed, SmartHealthStatus, SystemdTimerInfo,
+    TimerScope, build_toggle_timer_invocation, build_trigger_timer_now_invocation,
+    format_duration_usec, format_unix_usec_utc, is_physical_block_device_name,
+    is_protected_critical_system_timer, is_valid_timer_or_service_unit, is_valid_timer_unit,
+    list_systemd_timers, parse_fstab_with_live_mounts, parse_lsblk_disks_json, parse_smartctl_json,
+    parse_timers_json, parse_timers_text, probe_block_devices_health, probe_block_devices_sysfs_in,
+    probe_fstab_mounts, probe_fstab_mounts_from, toggle_timer_enabled, trigger_timer_now,
+};
 pub use wallpaper_engine::{
     AspectCategory, PlaylistInterval, PlaylistOrder, PlaylistTrigger,
     STEAM_WORKSHOP_WALLPAPER_ENGINE_APP_ID, ScenePropertyDef, ScenePropertyKind,
