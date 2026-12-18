@@ -25,11 +25,13 @@ use gtk4::prelude::*;
 use selandia_design::tr;
 
 pub use auto_fixes::{
-    HomeFix, PacnewAttentionSummary, WirelessHomeFix, classify_audit_fix, deep_link_for_layer,
-    fix_copy, format_pacnew_attention_copy, summarize_pacnew_report, wireless_fix_copy,
+    HomeFix, PacnewAttentionSummary, WirelessHomeFix, classify_audit_fix,
+    deep_link_destination_label, deep_link_for_audit_item, deep_link_for_layer, fix_copy,
+    format_pacnew_attention_copy, resolve_health_jump_targets, summarize_pacnew_report,
+    wireless_fix_copy,
 };
 pub use hero_overview::{
-    format_uptime, parse_cpuinfo_model, parse_meminfo_total_available,
+    OverviewStatKind, format_uptime, parse_cpuinfo_model, parse_meminfo_total_available,
     parse_os_release_pretty_name, parse_uptime_secs, pick_primary_gpu,
 };
 pub use quick_tiles::{
@@ -61,6 +63,7 @@ pub fn build_home_dashboard_domain(
         ),
         tr(loc, "体检中", "Checking"),
     );
+    let hero_badge_btn = auto_fixes::wrap_hero_health_badge(&hero, &hero_badge, loc);
     page.append(&hero);
 
     // Card 1: Machine Overview ("home-overview") + Auto-Fix / Pacnew / Wireless Strips ("home-autofix")
@@ -81,6 +84,7 @@ pub fn build_home_dashboard_domain(
         &scroller,
         &ov_body,
         &hero_badge,
+        &hero_badge_btn,
         quick.sync_health_tile,
         quick.sync_wireless_chip,
         loc,

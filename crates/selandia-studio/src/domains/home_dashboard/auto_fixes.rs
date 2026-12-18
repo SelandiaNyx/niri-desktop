@@ -2,9 +2,12 @@
 //! Attention Banner, and Wireless Battery Readiness Fixes.
 //!
 //! - **Owns**:
-//!   1. `HomeFix` classifier (`classify_audit_fix`), deep-link router (`deep_link_for_layer`),
-//!      localized confirmation copy (`fix_copy`), and the `"home-autofix"` strip executing
-//!      confirmed Polkit/PipeWire remediations (`THP=madvise`, `AudioXrunGuard`, `HostFirewall`).
+//!   1. `HomeFix` classifier (`classify_audit_fix`), finding-aware deep-link router
+//!      (`deep_link_for_audit_item`, `deep_link_destination_label`, `resolve_health_jump_targets`,
+//!      plus `deep_link_for_layer` compatibility fallback), localized confirmation copy
+//!      (`fix_copy`), clickable Hero Health Badge pill wrapper (`wrap_hero_health_badge`), and the
+//!      interactive `"home-autofix"` strip executing confirmed Polkit/PipeWire remediations
+//!      (`THP=madvise`, `AudioXrunGuard`, `HostFirewall`).
 //!   2. Bounded read-only `.pacnew`/`.pacsave` attention banner probing
 //!      `selandia_sys::arch_maintenance::scan_pac_files` off-thread via `spawn_blocking` +
 //!      `DomainCoordinator::spawn_scoped`. Remains hidden when `0` files are pending and renders
@@ -76,16 +79,237 @@ pub fn classify_audit_fix(item: &HealthAuditItem) -> Option<HomeFix> {
     }
 }
 
-/// Deep link (tab, card) that explains / owns a given audit layer, for non-fixable findings.
+/// Parse the numeric count from `"pending .pacnew/.pacsave: <N>"` emitted by `health_audit.rs`.
+fn parse_pending_pacnew_count(detail_en: &str) -> Option<usize> {
+    let marker = "pending .pacnew/.pacsave:";
+    let (_, tail) = detail_en.split_once(marker)?;
+    let token = tail
+        .trim_start()
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .filter(|s| !s.is_empty())?;
+    token.parse::<usize>().ok()
+}
+
+/// Detect whether `detail_en` reports one or more pending `.pacnew`/`.pacsave` residuals.
+///
+/// Explicitly distinguishes `pending .pacnew/.pacsave: 0` (clean) from counts `> 0`, while also
+/// supporting concise synthetic `.pacnew`/`.pacsave` findings in tests.
+fn detail_mentions_pending_pacnew(detail_en: &str) -> bool {
+    if let Some(count) = parse_pending_pacnew_count(detail_en) {
+        return count > 0;
+    }
+    let lower = detail_en.to_ascii_lowercase();
+    (lower.contains(".pacnew") || lower.contains(".pacsave"))
+        && !lower.contains("0 .pacnew")
+        && !lower.contains("0 pending")
+}
+
+/// Detect whether Layer 6 `detail_en` reports a missing/inactive ZRAM issue.
+///
+/// Note that healthy `health_audit.rs` output always includes `"ZRAM: active"` even when
+/// `THP: always` fails, so `"ZRAM: active"` must not hijack `THP` issues onto ZRAM maintenance.
+fn detail_mentions_zram_issue(detail_en: &str) -> bool {
+    let lower = detail_en.to_ascii_lowercase();
+    if lower.contains("zram: inactive") || lower.contains("no active zram") {
+        return true;
+    }
+    if lower.contains("zram: active") {
+        return false;
+    }
+    lower.contains("zram")
+}
+
+/// Finding-aware deep link `(tab, card_id)` for any 7-layer [`HealthAuditItem`].
+///
+/// Routes by BOTH `item.layer_index` AND stable machine-formatted English tokens emitted by
+/// `selandia_sys::run_seven_layer_health_audit`, so specific findings inside multi-topic layers
+/// (e.g. `.pacnew` vs `ZRAM` vs `THP` in Layer 6, or `custom-window-rules` / `60-selandia-proxy`
+/// / `Firewall` in Layer 7) land directly on the exact resolution card.
+pub fn deep_link_for_audit_item(item: &HealthAuditItem) -> (StudioTab, &'static str) {
+    let detail = item.detail_en.as_str();
+    let title = item.title_en.as_str();
+    match item.layer_index {
+        1 => (StudioTab::ConfigsAudit, "configs-editor"),
+        2 => (StudioTab::PerformanceGaming, "perf-cockpit"),
+        3 => {
+            let lower = detail.to_ascii_lowercase();
+            let title_lower = title.to_ascii_lowercase();
+            if lower.contains("headroom: low") {
+                (StudioTab::AudioCapture, "audio-input-quantum")
+            } else if lower.contains("pipewire: inactive")
+                || lower.contains("wireplumber: inactive")
+            {
+                (StudioTab::AudioCapture, "audio-master")
+            } else if lower.contains("headroom")
+                || lower.contains("usb")
+                || lower.contains("wine")
+                || title_lower.contains("usb")
+                || title_lower.contains("quantum")
+            {
+                (StudioTab::AudioCapture, "audio-input-quantum")
+            } else {
+                (StudioTab::AudioCapture, "audio-master")
+            }
+        }
+        4 => (StudioTab::NetworkRemote, "net-remote"),
+        5 => {
+            let lower = detail.to_ascii_lowercase();
+            if lower.contains("fcitx5: not installed") {
+                (StudioTab::DisplayInput, "input-fcitx5")
+            } else if lower.contains("font directories: missing") {
+                (StudioTab::Appearance, "appearance-fonts-themes")
+            } else if lower.contains("fcitx5") && !lower.contains("fcitx5: installed") {
+                (StudioTab::DisplayInput, "input-fcitx5")
+            } else {
+                (StudioTab::Appearance, "appearance-fonts-themes")
+            }
+        }
+        6 => {
+            if detail_mentions_pending_pacnew(detail) {
+                (StudioTab::ConfigsAudit, "pacnew-resolver")
+            } else if detail_mentions_zram_issue(detail) {
+                (StudioTab::StorageServices, "storage-zram-maint")
+            } else {
+                (StudioTab::ConfigsAudit, "kernel-tunables")
+            }
+        }
+        7 => {
+            let lower = detail.to_ascii_lowercase();
+            // `health_audit.rs` lists valid drop-ins inside `Session env: ok (...)`; only treat
+            // `60-selandia-proxy` / `61-selandia-user-env` as Layer 7 errors when `Session env:`
+            // is not `ok`/`not configured` (or in synthetic snippets without that prefix).
+            let session_env_has_issue = match lower.split("session env:").nth(1).map(str::trim) {
+                Some(rest) => !rest.starts_with("ok") && !rest.starts_with("not configured"),
+                None => true,
+            };
+            if lower.contains("custom-window-rules") {
+                (StudioTab::NotificationsKeybinds, "niri-window-rules")
+            } else if lower.contains("custom-binds") {
+                (StudioTab::NotificationsKeybinds, "keybinds-table")
+            } else if session_env_has_issue && lower.contains("60-selandia-proxy") {
+                (StudioTab::NetworkRemote, "net-proxy")
+            } else if session_env_has_issue && lower.contains("61-selandia-user-env") {
+                (StudioTab::ConfigsAudit, "configs-user-env")
+            } else {
+                (StudioTab::PackagesSecurity, "pkg-security")
+            }
+        }
+        _ => (StudioTab::ConfigsAudit, "system-audit"),
+    }
+}
+
+/// Deep link (tab, card) that explains / owns a given audit layer, retained as a fallback.
 pub const fn deep_link_for_layer(layer_index: u8) -> (StudioTab, &'static str) {
     match layer_index {
         1 => (StudioTab::ConfigsAudit, "configs-editor"),
-        2 => (StudioTab::PerformanceGaming, "perf-gpu-routing"),
+        2 => (StudioTab::PerformanceGaming, "perf-cockpit"),
         3 => (StudioTab::AudioCapture, "audio-master"),
+        4 => (StudioTab::NetworkRemote, "net-remote"),
+        5 => (StudioTab::Appearance, "appearance-fonts-themes"),
         6 => (StudioTab::ConfigsAudit, "kernel-tunables"),
         7 => (StudioTab::PackagesSecurity, "pkg-security"),
         _ => (StudioTab::ConfigsAudit, "system-audit"),
     }
+}
+
+/// Human-friendly destination tooltip for any `(StudioTab, card_id)` deep-link target.
+pub fn deep_link_destination_label(
+    tab: StudioTab,
+    card_id: &str,
+    loc: UiLocale,
+) -> &'static str {
+    match (tab, card_id, loc) {
+        (StudioTab::ConfigsAudit, "configs-editor", UiLocale::ZhCn) => "前往全系统配置编辑器",
+        (StudioTab::ConfigsAudit, "configs-editor", UiLocale::EnUs) => "Open Config Editor",
+        (StudioTab::ConfigsAudit, "pacnew-resolver", UiLocale::ZhCn) => "前往 Pacnew 治理",
+        (StudioTab::ConfigsAudit, "pacnew-resolver", UiLocale::EnUs) => "Open .pacnew Resolver",
+        (StudioTab::ConfigsAudit, "kernel-tunables", UiLocale::ZhCn) => "前往内核调优",
+        (StudioTab::ConfigsAudit, "kernel-tunables", UiLocale::EnUs) => "Open Kernel Tunables",
+        (StudioTab::ConfigsAudit, "configs-user-env", UiLocale::ZhCn) => "前往会话环境变量",
+        (StudioTab::ConfigsAudit, "configs-user-env", UiLocale::EnUs) => "Open Session Env",
+        (StudioTab::ConfigsAudit, "system-audit", UiLocale::ZhCn) => "前往七层健康诊断",
+        (StudioTab::ConfigsAudit, "system-audit", UiLocale::EnUs) => "Open 7-Layer Health Audit",
+        (StudioTab::PerformanceGaming, "perf-cockpit", UiLocale::ZhCn) => "前往处理器与显卡监控",
+        (StudioTab::PerformanceGaming, "perf-cockpit", UiLocale::EnUs) => "Open CPU & GPU Monitor",
+        (StudioTab::PerformanceGaming, "perf-scx-silicon", UiLocale::ZhCn) => "前往 CPU 调度与睿频",
+        (StudioTab::PerformanceGaming, "perf-scx-silicon", UiLocale::EnUs) => {
+            "Open CPU Scheduler & Boost"
+        }
+        (StudioTab::PerformanceGaming, "perf-gpu-routing", UiLocale::ZhCn) => "前往应用显卡路由",
+        (StudioTab::PerformanceGaming, "perf-gpu-routing", UiLocale::EnUs) => "Open App GPU Routing",
+        (StudioTab::AudioCapture, "audio-input-quantum", UiLocale::ZhCn) => {
+            "前往采样缓冲与防爆音护盾"
+        }
+        (StudioTab::AudioCapture, "audio-input-quantum", UiLocale::EnUs) => {
+            "Open Quantum & Anti-Crackle"
+        }
+        (StudioTab::AudioCapture, "audio-master", UiLocale::ZhCn) => "前往 PipeWire 音频设备",
+        (StudioTab::AudioCapture, "audio-master", UiLocale::EnUs) => "Open PipeWire Audio",
+        (StudioTab::NetworkRemote, "net-remote", UiLocale::ZhCn) => "前往远程服务与桌面门户",
+        (StudioTab::NetworkRemote, "net-remote", UiLocale::EnUs) => "Open Remote & Desktop Portal",
+        (StudioTab::NetworkRemote, "net-proxy", UiLocale::ZhCn) => "前往系统代理设置",
+        (StudioTab::NetworkRemote, "net-proxy", UiLocale::EnUs) => "Open System Proxy",
+        (StudioTab::DisplayInput, "input-fcitx5", UiLocale::ZhCn) => "前往 Fcitx5 输入法诊断",
+        (StudioTab::DisplayInput, "input-fcitx5", UiLocale::EnUs) => "Open Fcitx5 Diagnostics",
+        (StudioTab::DisplayInput, "display-canvas", UiLocale::ZhCn) => "前往多显示器画布",
+        (StudioTab::DisplayInput, "display-canvas", UiLocale::EnUs) => "Open Display Canvas",
+        (StudioTab::Appearance, "appearance-fonts-themes", UiLocale::ZhCn) => "前往系统字体与主题",
+        (StudioTab::Appearance, "appearance-fonts-themes", UiLocale::EnUs) => "Open Fonts & Themes",
+        (StudioTab::Appearance, "appearance-timezone", UiLocale::ZhCn) => "前往系统身份与时区",
+        (StudioTab::Appearance, "appearance-timezone", UiLocale::EnUs) => {
+            "Open System Identity & Timezone"
+        }
+        (StudioTab::StorageServices, "storage-zram-maint", UiLocale::ZhCn) => "前往 ZRAM 与系统维护",
+        (StudioTab::StorageServices, "storage-zram-maint", UiLocale::EnUs) => {
+            "Open ZRAM & Maintenance"
+        }
+        (StudioTab::StorageServices, "storage-mounts", UiLocale::ZhCn) => "前往磁盘与挂载监控",
+        (StudioTab::StorageServices, "storage-mounts", UiLocale::EnUs) => "Open Disks & Mounts",
+        (StudioTab::StorageServices, "boot-kernels", UiLocale::ZhCn) => "前往内核引导与启动项",
+        (StudioTab::StorageServices, "boot-kernels", UiLocale::EnUs) => "Open Bootloader & Kernels",
+        (StudioTab::StorageServices, "services-boot-profile", UiLocale::ZhCn) => "前往开机耗时分析",
+        (StudioTab::StorageServices, "services-boot-profile", UiLocale::EnUs) => {
+            "Open Boot Timing Profiler"
+        }
+        (StudioTab::NotificationsKeybinds, "niri-window-rules", UiLocale::ZhCn) => {
+            "前往 Niri 窗口规则"
+        }
+        (StudioTab::NotificationsKeybinds, "niri-window-rules", UiLocale::EnUs) => {
+            "Open Niri Window Rules"
+        }
+        (StudioTab::NotificationsKeybinds, "keybinds-table", UiLocale::ZhCn) => {
+            "前往全局快捷键管理"
+        }
+        (StudioTab::NotificationsKeybinds, "keybinds-table", UiLocale::EnUs) => {
+            "Open Keybinds Manager"
+        }
+        (StudioTab::PackagesSecurity, "pkg-security", UiLocale::ZhCn) => "前往防火墙与安全",
+        (StudioTab::PackagesSecurity, "pkg-security", UiLocale::EnUs) => "Open Firewall & Security",
+        (_, _, UiLocale::ZhCn) => "前往对应设置页",
+        (_, _, UiLocale::EnUs) => "Open Target Setting",
+    }
+}
+
+/// Resolve `(hero_and_banner_top_target, quick_tile_target)` from non-OK audit issues:
+/// - `0` issues -> both point to `(StudioTab::ConfigsAudit, "system-audit")`.
+/// - `1` issue -> both point directly to that exact finding's card.
+/// - `>1` issues -> hero/banner top target jumps to the first issue's exact card, while
+///   `QuickTile::HealthBackup` routes to `"system-audit"` so all issues can be reviewed together.
+pub fn resolve_health_jump_targets(
+    issues: &[&HealthAuditItem],
+) -> ((StudioTab, &'static str), (StudioTab, &'static str)) {
+    let audit_root = (StudioTab::ConfigsAudit, "system-audit");
+    let Some(first) = issues.first() else {
+        return (audit_root, audit_root);
+    };
+    let first_target = deep_link_for_audit_item(first);
+    let tile_target = if issues.len() == 1 {
+        first_target
+    } else {
+        audit_root
+    };
+    (first_target, tile_target)
 }
 
 /// Copy for each one-click fix: `(confirm heading, confirm body, accept label, success toast)`.
@@ -284,11 +508,41 @@ fn set_icon_safe(img: &gtk4::Image, preferred: &str, fallback: &str) {
 // Health strip ("home-autofix") — render, re-run, and one-click fixes
 // ============================================================================
 
-/// Callback updating Card 2's `QuickTile::HealthBackup` status without coupling widget structs.
-pub(super) type HealthTileSyncFn = Rc<dyn Fn(bool, BadgeKind, &str)>;
+/// Callback updating Card 2's `QuickTile::HealthBackup` status and smart destination target
+/// without coupling widget structs.
+pub(super) type HealthTileSyncFn = Rc<dyn Fn(bool, BadgeKind, &str, (StudioTab, &'static str))>;
 
 /// Callback forwarding live wireless snapshots to Card 2's quick header chip.
 pub(super) type WirelessChipSyncFn = Rc<dyn Fn(&WirelessBatterySnapshot)>;
+
+/// Upgrade the plain Hero Health Badge label created by `build_domain_hero` into an interactive
+/// pill button with pointer cursor and localized tooltip without touching `domains/mod.rs`.
+pub(super) fn wrap_hero_health_badge(
+    hero: &gtk4::Box,
+    hero_badge: &gtk4::Label,
+    loc: UiLocale,
+) -> gtk4::Button {
+    hero.remove(hero_badge);
+    let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    inner.append(hero_badge);
+    let arrow = safe_icon(Some("go-next-symbolic"), "pan-end-symbolic");
+    arrow.set_pixel_size(12);
+    arrow.add_css_class("nyx-quick-tile-arrow");
+    arrow.set_valign(gtk4::Align::Center);
+    inner.append(&arrow);
+
+    let btn = gtk4::Button::builder()
+        .child(&inner)
+        .valign(gtk4::Align::Center)
+        .build();
+    btn.add_css_class("nyx-pill-btn");
+    let tip = deep_link_destination_label(StudioTab::ConfigsAudit, "system-audit", loc);
+    btn.set_tooltip_text(Some(tip));
+    btn.update_property(&[gtk4::accessible::Property::Label(tip)]);
+    set_pointer(&btn);
+    hero.append(&btn);
+    btn
+}
 
 /// Everything the health strip needs to re-render itself after an async audit or fix.
 #[derive(Clone)]
@@ -297,11 +551,15 @@ struct HealthCtx {
     coord: DomainCoordinator,
     loc: UiLocale,
     banner: gtk4::Box,
+    summary_trigger: gtk4::Box,
     summary_icon: gtk4::Image,
     summary_lbl: gtk4::Label,
+    review_btn: gtk4::Button,
     issues_box: gtk4::Box,
     rerun_btn: gtk4::Button,
     hero_badge: gtk4::Label,
+    hero_badge_btn: gtk4::Button,
+    top_target: Rc<Cell<(StudioTab, &'static str)>>,
     sync_health_tile: HealthTileSyncFn,
     refresh_pacnew: Rc<dyn Fn()>,
     busy: Rc<Cell<bool>>,
@@ -317,6 +575,26 @@ fn health_counts(report: &SystemHealthAuditReport) -> (usize, usize) {
     (ok, total)
 }
 
+fn update_health_jump_affordances(
+    ctx: &HealthCtx,
+    top_target: (StudioTab, &'static str),
+    show_review_btn: bool,
+) {
+    let loc = ctx.loc;
+    ctx.top_target.set(top_target);
+    let tip = deep_link_destination_label(top_target.0, top_target.1, loc);
+    ctx.summary_trigger.set_tooltip_text(Some(tip));
+    ctx.hero_badge_btn.set_tooltip_text(Some(tip));
+    ctx.hero_badge_btn
+        .update_property(&[gtk4::accessible::Property::Label(tip)]);
+    ctx.review_btn.set_visible(show_review_btn);
+    if show_review_btn {
+        ctx.review_btn.set_tooltip_text(Some(tip));
+        ctx.review_btn
+            .update_property(&[gtk4::accessible::Property::Label(tip)]);
+    }
+}
+
 fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditReport>) {
     let loc = ctx.loc;
     clear_box_children(&ctx.issues_box);
@@ -325,6 +603,7 @@ fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditReport>) {
     }
 
     let Some(report) = report else {
+        let audit_root = (StudioTab::ConfigsAudit, "system-audit");
         ctx.banner.add_css_class("pending");
         set_icon_safe(
             &ctx.summary_icon,
@@ -341,7 +620,13 @@ fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditReport>) {
             BadgeKind::Neutral,
             tr(loc, "等待体检", "Check Pending"),
         );
-        (ctx.sync_health_tile)(false, BadgeKind::Neutral, tr(loc, "待体检", "Pending"));
+        update_health_jump_affordances(ctx, audit_root, false);
+        (ctx.sync_health_tile)(
+            false,
+            BadgeKind::Neutral,
+            tr(loc, "待体检", "Pending"),
+            audit_root,
+        );
         ctx.issues_box.set_visible(false);
         return;
     };
@@ -358,6 +643,7 @@ fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditReport>) {
     };
 
     if issues.is_empty() {
+        let audit_root = (StudioTab::ConfigsAudit, "system-audit");
         ctx.banner.add_css_class("ok");
         set_icon_safe(
             &ctx.summary_icon,
@@ -370,11 +656,13 @@ fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditReport>) {
         };
         ctx.summary_lbl.set_text(&msg);
         set_badge_state(&ctx.hero_badge, BadgeKind::Ok, &hero_txt);
-        (ctx.sync_health_tile)(false, BadgeKind::Ok, tr(loc, "状态良好", "Healthy"));
+        update_health_jump_affordances(ctx, audit_root, false);
+        (ctx.sync_health_tile)(false, BadgeKind::Ok, tr(loc, "状态良好", "Healthy"), audit_root);
         ctx.issues_box.set_visible(false);
         return;
     }
 
+    let (top_target, tile_target) = resolve_health_jump_targets(&issues);
     let firewall_backend_present = detect_installed_host_firewall().is_some();
     let fixable = issues
         .iter()
@@ -391,10 +679,10 @@ fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditReport>) {
         "emblem-important-symbolic",
     );
     let msg = match (loc, fixable) {
-        (UiLocale::ZhCn, 0) => format!("发现 {} 项可优化，点击查看详情即可前往处理", issues.len()),
+        (UiLocale::ZhCn, 0) => format!("发现 {} 项可优化，点击立即查看或前往处理", issues.len()),
         (UiLocale::ZhCn, f) => format!("发现 {} 项可优化，其中 {f} 项支持一键修复", issues.len()),
         (UiLocale::EnUs, 0) => format!(
-            "{} items could be improved. Open details to review them.",
+            "{} items could be improved. Click Review Now to inspect or fix.",
             issues.len()
         ),
         (UiLocale::EnUs, f) => format!(
@@ -404,11 +692,12 @@ fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditReport>) {
     };
     ctx.summary_lbl.set_text(&msg);
     set_badge_state(&ctx.hero_badge, BadgeKind::Warn, &hero_txt);
+    update_health_jump_affordances(ctx, top_target, true);
     let tile_txt = match loc {
         UiLocale::ZhCn => format!("{} 项待优化", issues.len()),
         UiLocale::EnUs => format!("{} To Review", issues.len()),
     };
-    (ctx.sync_health_tile)(true, BadgeKind::Warn, &tile_txt);
+    (ctx.sync_health_tile)(true, BadgeKind::Warn, &tile_txt, tile_target);
     ctx.issues_box.set_visible(true);
 
     for item in issues {
@@ -456,12 +745,23 @@ fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditReport>) {
         row.append(&sev);
         row.append(&col);
 
+        let (tab, card) = deep_link_for_audit_item(item);
+        let dest_tip = deep_link_destination_label(tab, card, loc);
+
         let fix = classify_audit_fix(item)
             .filter(|f| *f != HomeFix::HostFirewall || firewall_backend_present);
         if let Some(fix) = fix {
+            let actions_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            actions_box.set_valign(gtk4::Align::Center);
+
+            let inspect_btn = make_pill_button(tr(loc, "查看位置", "Inspect"), false);
+            inspect_btn.set_tooltip_text(Some(dest_tip));
+            inspect_btn.update_property(&[gtk4::accessible::Property::Label(dest_tip)]);
+            let coord_c = ctx.coord.clone();
+            inspect_btn.connect_clicked(move |_| coord_c.navigate_to(tab, card));
+
             let btn = gtk4::Button::with_label(tr(loc, "一键修复", "Fix It"));
             btn.add_css_class("nyx-action-primary");
-            btn.set_valign(gtk4::Align::Center);
             set_pointer(&btn);
             if ctx.runtime.read_only_mode {
                 btn.set_sensitive(false);
@@ -470,11 +770,15 @@ fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditReport>) {
                 let ctx_c = ctx.clone();
                 btn.connect_clicked(move |b| run_fix(&ctx_c, fix, b));
             }
-            row.append(&btn);
+
+            actions_box.append(&inspect_btn);
+            actions_box.append(&btn);
+            row.append(&actions_box);
         } else {
-            let (tab, card) = deep_link_for_layer(item.layer_index);
-            let btn = make_pill_button(tr(loc, "查看详情", "Details"), false);
+            let btn = make_pill_button(tr(loc, "前往处理", "Open"), false);
             btn.set_valign(gtk4::Align::Center);
+            btn.set_tooltip_text(Some(dest_tip));
+            btn.update_property(&[gtk4::accessible::Property::Label(dest_tip)]);
             let coord_c = ctx.coord.clone();
             btn.connect_clicked(move |_| coord_c.navigate_to(tab, card));
             row.append(&btn);
@@ -498,6 +802,7 @@ fn rerun_health_audit(ctx: &HealthCtx, toast_on_done: bool) {
     }
     let loc = ctx.loc;
     ctx.rerun_btn.set_sensitive(false);
+    ctx.review_btn.set_visible(false);
     ctx.summary_lbl
         .set_text(tr(loc, "正在进行整机体检…", "Running health check..."));
     (ctx.refresh_pacnew)();
@@ -587,6 +892,7 @@ pub(super) fn attach_autofix_strips(
     scroller: &gtk4::ScrolledWindow,
     ov_body: &gtk4::Box,
     hero_badge: &gtk4::Label,
+    hero_badge_btn: &gtk4::Button,
     sync_health_tile: HealthTileSyncFn,
     on_wireless_snapshot: WirelessChipSyncFn,
     loc: UiLocale,
@@ -595,6 +901,10 @@ pub(super) fn attach_autofix_strips(
     let banner = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     banner.add_css_class("nyx-autofix-banner");
     let banner_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    let summary_trigger = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    summary_trigger.set_hexpand(true);
+    set_pointer(&summary_trigger);
+
     let summary_icon = safe_icon(Some("emblem-ok-symbolic"), "emblem-default-symbolic");
     summary_icon.set_pixel_size(20);
     summary_icon.add_css_class("nyx-autofix-icon");
@@ -604,6 +914,13 @@ pub(super) fn attach_autofix_strips(
     summary_lbl.set_hexpand(true);
     summary_lbl.set_wrap(true);
     summary_lbl.set_xalign(0.0);
+    summary_trigger.append(&summary_icon);
+    summary_trigger.append(&summary_lbl);
+
+    let review_btn = make_pill_button(tr(loc, "立即查看", "Review Now"), true);
+    review_btn.set_valign(gtk4::Align::Center);
+    review_btn.set_visible(false);
+
     let rerun_btn = make_pill_button(tr(loc, "重新体检", "Re-check"), false);
     rerun_btn.set_valign(gtk4::Align::Center);
     rerun_btn.set_tooltip_text(Some(tr(
@@ -611,8 +928,8 @@ pub(super) fn attach_autofix_strips(
         "重新运行七层整机体检",
         "Run the 7-layer health check again",
     )));
-    banner_head.append(&summary_icon);
-    banner_head.append(&summary_lbl);
+    banner_head.append(&summary_trigger);
+    banner_head.append(&review_btn);
     banner_head.append(&rerun_btn);
     let issues_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     banner.append(&banner_head);
@@ -757,16 +1074,56 @@ pub(super) fn attach_autofix_strips(
     refresh_pacnew();
 
     // Wire the 7-layer health strip now that `refresh_pacnew` exists.
+    let top_target: Rc<Cell<(StudioTab, &'static str)>> =
+        Rc::new(Cell::new((StudioTab::ConfigsAudit, "system-audit")));
+    {
+        let target_c = Rc::clone(&top_target);
+        let coord_c = coord.clone();
+        hero_badge_btn.connect_clicked(move |_| {
+            let (tab, card) = target_c.get();
+            coord_c.navigate_to(tab, card);
+        });
+    }
+    {
+        let target_c = Rc::clone(&top_target);
+        let coord_c = coord.clone();
+        review_btn.connect_clicked(move |_| {
+            let (tab, card) = target_c.get();
+            coord_c.navigate_to(tab, card);
+        });
+    }
+    {
+        let click = gtk4::GestureClick::new();
+        let target_c = Rc::clone(&top_target);
+        let coord_c = coord.clone();
+        click.connect_released(move |gesture, _, x, y| {
+            if let Some(w) = gesture.widget()
+                && x >= 0.0
+                && y >= 0.0
+                && x <= f64::from(w.width())
+                && y <= f64::from(w.height())
+            {
+                let (tab, card) = target_c.get();
+                coord_c.navigate_to(tab, card);
+            }
+        });
+        summary_trigger.add_controller(click);
+    }
+
     let health_ctx = HealthCtx {
         runtime: runtime.clone(),
         coord: coord.clone(),
         loc,
         banner,
+        summary_trigger,
         summary_icon,
         summary_lbl,
+        review_btn,
         issues_box,
         rerun_btn: rerun_btn.clone(),
         hero_badge: hero_badge.clone(),
+        hero_badge_btn: hero_badge_btn.clone(),
+        top_target,
         sync_health_tile,
         refresh_pacnew,
         busy: Rc::new(Cell::new(false)),
@@ -1204,6 +1561,9 @@ mod tests {
                 tr(loc, "一键修复外设电量权限", "Fix Peripheral Battery Access").into(),
                 tr(loc, "一键开启蓝牙电量报告", "Enable Bluetooth Battery Reporting").into(),
                 tr(loc, "无线电量中心", "Battery Hub").into(),
+                tr(loc, "立即查看", "Review Now").into(),
+                tr(loc, "前往处理", "Open").into(),
+                tr(loc, "查看位置", "Inspect").into(),
             ]);
             for text in samples {
                 validate_single_language_copy(loc, &text)
@@ -1219,5 +1579,215 @@ mod tests {
         for layer in 1..=7 {
             assert_ne!(deep_link_for_layer(layer).0, StudioTab::Home);
         }
+    }
+
+    #[test]
+    fn finding_aware_deep_links_cover_all_fifteen_branches_and_edge_cases() {
+        let cases: &[(u8, AuditSeverity, &str, StudioTab, &str)] = &[
+            // 1. Layer 1 -> configs-editor
+            (
+                1,
+                AuditSeverity::Error,
+                "KDL validation failed: syntax error",
+                StudioTab::ConfigsAudit,
+                "configs-editor",
+            ),
+            // 2. Layer 2 -> perf-cockpit
+            (
+                2,
+                AuditSeverity::Warn,
+                "Intel Arc B580 (driver xe), VA-API iHD: missing, PSR guard: default",
+                StudioTab::PerformanceGaming,
+                "perf-cockpit",
+            ),
+            // 3. Layer 3 USB / headroom / Wine -> audio-input-quantum
+            (
+                3,
+                AuditSeverity::Warn,
+                "PipeWire: active, WirePlumber: active, libpulse 17.0, high-rate USB headroom: low",
+                StudioTab::AudioCapture,
+                "audio-input-quantum",
+            ),
+            (
+                3,
+                AuditSeverity::Warn,
+                "Wine audio crackling on USB DAC",
+                StudioTab::AudioCapture,
+                "audio-input-quantum",
+            ),
+            // 4. Layer 3 PipeWire/WirePlumber inactive (even if USB headroom is protected) -> audio-master
+            (
+                3,
+                AuditSeverity::Warn,
+                "PipeWire: inactive, WirePlumber: active, libpulse 17.0, high-rate USB headroom: protected",
+                StudioTab::AudioCapture,
+                "audio-master",
+            ),
+            (
+                3,
+                AuditSeverity::Warn,
+                "PipeWire: inactive, WirePlumber: inactive, libpulse unknown",
+                StudioTab::AudioCapture,
+                "audio-master",
+            ),
+            // 5. Layer 4 -> net-remote
+            (
+                4,
+                AuditSeverity::Warn,
+                "Session D-Bus: connected, XDG Portal: on-demand",
+                StudioTab::NetworkRemote,
+                "net-remote",
+            ),
+            // 6. Layer 5 Fcitx5 missing -> input-fcitx5
+            (
+                5,
+                AuditSeverity::Warn,
+                "Font directories: present, Fcitx5: not installed",
+                StudioTab::DisplayInput,
+                "input-fcitx5",
+            ),
+            (
+                5,
+                AuditSeverity::Warn,
+                "fcitx5 daemon inactive",
+                StudioTab::DisplayInput,
+                "input-fcitx5",
+            ),
+            // 7. Layer 5 Fonts missing (even when Fcitx5 is installed) -> appearance-fonts-themes
+            (
+                5,
+                AuditSeverity::Warn,
+                "Font directories: missing, Fcitx5: installed",
+                StudioTab::Appearance,
+                "appearance-fonts-themes",
+            ),
+            (
+                5,
+                AuditSeverity::Warn,
+                "Font directories missing",
+                StudioTab::Appearance,
+                "appearance-fonts-themes",
+            ),
+            // 8. Layer 6 non-zero pending .pacnew/.pacsave -> pacnew-resolver
+            (
+                6,
+                AuditSeverity::Warn,
+                "ZRAM: active, vm.swappiness=60, Btrfs async discard: enabled, THP: madvise, pending .pacnew/.pacsave: 1",
+                StudioTab::ConfigsAudit,
+                "pacnew-resolver",
+            ),
+            // 9. Layer 6 ZRAM inactive with pending .pacnew/.pacsave: 0 -> storage-zram-maint
+            (
+                6,
+                AuditSeverity::Warn,
+                "ZRAM: inactive, vm.swappiness=60, Btrfs async discard: enabled, THP: madvise, pending .pacnew/.pacsave: 0",
+                StudioTab::StorageServices,
+                "storage-zram-maint",
+            ),
+            // 10. Layer 6 THP: always with ZRAM: active and pending .pacnew/.pacsave: 0 -> kernel-tunables
+            (
+                6,
+                AuditSeverity::Warn,
+                "ZRAM: active, vm.swappiness=60, Btrfs async discard: enabled, THP: always, pending .pacnew/.pacsave: 0",
+                StudioTab::ConfigsAudit,
+                "kernel-tunables",
+            ),
+            // 11. Layer 7 custom-window-rules -> niri-window-rules
+            (
+                7,
+                AuditSeverity::Error,
+                "Polkit: active, Firewall: enabled, Secret Keyring: ready, Niri guards: invalid (custom-window-rules.kdl), Session env: not configured",
+                StudioTab::NotificationsKeybinds,
+                "niri-window-rules",
+            ),
+            // 12. Layer 7 custom-binds -> keybinds-table
+            (
+                7,
+                AuditSeverity::Warn,
+                "Polkit: active, Firewall: enabled, Secret Keyring: ready, Niri guards: missing (custom-binds.kdl), Session env: not configured",
+                StudioTab::NotificationsKeybinds,
+                "keybinds-table",
+            ),
+            // 13. Layer 7 60-selandia-proxy -> net-proxy
+            (
+                7,
+                AuditSeverity::Error,
+                "Polkit: active, Firewall: enabled, Secret Keyring: ready, Niri guards: ok, Session env: invalid (60-selandia-proxy.conf)",
+                StudioTab::NetworkRemote,
+                "net-proxy",
+            ),
+            // 14. Layer 7 61-selandia-user-env -> configs-user-env
+            (
+                7,
+                AuditSeverity::Error,
+                "Polkit: active, Firewall: enabled, Secret Keyring: ready, Niri guards: ok, Session env: invalid (61-selandia-user-env.conf)",
+                StudioTab::ConfigsAudit,
+                "configs-user-env",
+            ),
+            // 15. Layer 7 Firewall/Polkit/Keyring (must NOT falsely trigger on valid Session env: ok (...)) -> pkg-security
+            (
+                7,
+                AuditSeverity::Warn,
+                "Polkit: active, Firewall: disabled, Secret Keyring: ready, Niri guards: ok, Session env: ok (60-selandia-proxy.conf, 61-selandia-user-env.conf)",
+                StudioTab::PackagesSecurity,
+                "pkg-security",
+            ),
+            // Fallback unknown layer -> system-audit
+            (
+                99,
+                AuditSeverity::Warn,
+                "Unknown layer diagnostic",
+                StudioTab::ConfigsAudit,
+                "system-audit",
+            ),
+        ];
+
+        for &(layer, sev, detail, expected_tab, expected_card) in cases {
+            let item = audit_item(layer, sev, detail);
+            let actual = deep_link_for_audit_item(&item);
+            assert_eq!(
+                actual,
+                (expected_tab, expected_card),
+                "unexpected deep link for layer={layer} detail={detail:?}"
+            );
+            assert_ne!(actual.0, StudioTab::Home);
+            for loc in UiLocale::ALL {
+                let tip = deep_link_destination_label(actual.0, actual.1, loc);
+                validate_single_language_copy(loc, tip)
+                    .unwrap_or_else(|e| panic!("invalid tooltip {tip:?} ({loc}) -> {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn health_jump_targets_route_single_issue_directly_and_multi_to_audit() {
+        let pac = audit_item(
+            6,
+            AuditSeverity::Warn,
+            "ZRAM: active, THP: madvise, pending .pacnew/.pacsave: 1",
+        );
+        let fw = audit_item(7, AuditSeverity::Warn, "Firewall: disabled");
+
+        assert_eq!(
+            resolve_health_jump_targets(&[]),
+            (
+                (StudioTab::ConfigsAudit, "system-audit"),
+                (StudioTab::ConfigsAudit, "system-audit"),
+            )
+        );
+        assert_eq!(
+            resolve_health_jump_targets(&[&pac]),
+            (
+                (StudioTab::ConfigsAudit, "pacnew-resolver"),
+                (StudioTab::ConfigsAudit, "pacnew-resolver"),
+            )
+        );
+        assert_eq!(
+            resolve_health_jump_targets(&[&pac, &fw]),
+            (
+                (StudioTab::ConfigsAudit, "pacnew-resolver"),
+                (StudioTab::ConfigsAudit, "system-audit"),
+            )
+        );
     }
 }

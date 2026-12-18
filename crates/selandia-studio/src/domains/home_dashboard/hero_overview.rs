@@ -4,10 +4,12 @@
 //!   1. Pure, unit-tested system identity & procfs parsers (`parse_os_release_pretty_name`,
 //!      `parse_meminfo_total_available`, `parse_cpuinfo_model`, `parse_uptime_secs`,
 //!      `format_uptime`, `pick_primary_gpu`, `usage_caption`).
-//!   2. Card 1 (`"home-overview"`) 2×4 hardware & session overview grid: OS + hostname, kernel +
-//!      architecture, CPU model + dynamic P/E/thread topology, primary GPU + multi-GPU count
-//!      (with off-thread `discover_gpus()` fallback via `DomainCoordinator::spawn_scoped`), memory
-//!      usage meter, root `/` disk meter, Niri/daemon session status, and boot uptime.
+//!   2. Card 1 (`"home-overview"`) interactive 2×4 hardware & session overview grid: OS +
+//!      hostname, kernel + architecture, CPU model + dynamic P/E/thread topology, primary GPU +
+//!      multi-GPU count (with off-thread `discover_gpus()` fallback via
+//!      `DomainCoordinator::spawn_scoped`), memory usage meter, root `/` disk meter, Niri/daemon
+//!      session status, and boot uptime — each clickable with pointer cursor, trailing arrow, and
+//!      localized destination tooltip jumping straight to its owning Studio settings card.
 //! - **Does NOT own**: Health audit / `.pacnew` / wireless auto-fix strips (`auto_fixes.rs`),
 //!   quick-toggle tiles / deep cockpit strip / launchpad (`quick_tiles.rs`), or any config writes.
 //! - **Hardware universality & fault isolation (Rules 1 & 3.2)**: Never assumes a CPU layout,
@@ -19,12 +21,12 @@ use std::path::Path;
 
 use gtk4::prelude::*;
 use selandia_design::tr;
-use selandia_ipc::UiLocale;
+use selandia_ipc::{StudioTab, UiLocale};
 use selandia_sys::{GpuDeviceInfo, discover_gpus};
 
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_section_card, configure_ellipsize, safe_icon,
-    set_badge_state,
+    set_badge_state, set_pointer,
 };
 use crate::i18n_helpers::format_bytes_compact;
 use crate::runtime::{StudioInitialData, StudioRuntime};
@@ -144,28 +146,126 @@ fn read_trimmed(path: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// A key/value statistic tile inside the machine overview grid.
+/// Semantic identifier for each of the 8 Hardware Overview Stat Tiles (`"home-overview"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OverviewStatKind {
+    System,
+    Kernel,
+    Processor,
+    Graphics,
+    Memory,
+    SystemDisk,
+    DesktopSession,
+    Uptime,
+}
+
+impl OverviewStatKind {
+    pub const ALL: [Self; 8] = [
+        Self::System,
+        Self::Kernel,
+        Self::Processor,
+        Self::Graphics,
+        Self::Memory,
+        Self::SystemDisk,
+        Self::DesktopSession,
+        Self::Uptime,
+    ];
+
+    pub const fn key_label(self, loc: UiLocale) -> &'static str {
+        match (self, loc) {
+            (Self::System, UiLocale::ZhCn) => "操作系统",
+            (Self::Kernel, UiLocale::ZhCn) => "内核版本",
+            (Self::Processor, UiLocale::ZhCn) => "处理器",
+            (Self::Graphics, UiLocale::ZhCn) => "图形显卡",
+            (Self::Memory, UiLocale::ZhCn) => "内存",
+            (Self::SystemDisk, UiLocale::ZhCn) => "系统盘",
+            (Self::DesktopSession, UiLocale::ZhCn) => "桌面会话",
+            (Self::Uptime, UiLocale::ZhCn) => "运行时长",
+            (Self::System, UiLocale::EnUs) => "System",
+            (Self::Kernel, UiLocale::EnUs) => "Kernel",
+            (Self::Processor, UiLocale::EnUs) => "Processor",
+            (Self::Graphics, UiLocale::EnUs) => "Graphics",
+            (Self::Memory, UiLocale::EnUs) => "Memory",
+            (Self::SystemDisk, UiLocale::EnUs) => "System Disk",
+            (Self::DesktopSession, UiLocale::EnUs) => "Desktop Session",
+            (Self::Uptime, UiLocale::EnUs) => "Uptime",
+        }
+    }
+
+    pub const fn icon_name(self) -> &'static str {
+        match self {
+            Self::System => "computer-symbolic",
+            Self::Kernel => "system-run-symbolic",
+            Self::Processor => "speedometer-symbolic",
+            Self::Graphics => "video-display-symbolic",
+            Self::Memory => "drive-multidisk-symbolic",
+            Self::SystemDisk => "drive-harddisk-symbolic",
+            Self::DesktopSession => "preferences-desktop-display-symbolic",
+            Self::Uptime => "alarm-symbolic",
+        }
+    }
+
+    pub const fn has_meter(self) -> bool {
+        matches!(self, Self::Memory | Self::SystemDisk)
+    }
+
+    /// Exact Studio destination `(tab, card_id)` opened when the user clicks this stat tile.
+    pub const fn target(self) -> (StudioTab, &'static str) {
+        match self {
+            Self::System => (StudioTab::Appearance, "appearance-timezone"),
+            Self::Kernel => (StudioTab::StorageServices, "boot-kernels"),
+            Self::Processor => (StudioTab::PerformanceGaming, "perf-scx-silicon"),
+            Self::Graphics => (StudioTab::PerformanceGaming, "perf-cockpit"),
+            Self::Memory => (StudioTab::StorageServices, "storage-zram-maint"),
+            Self::SystemDisk => (StudioTab::StorageServices, "storage-mounts"),
+            Self::DesktopSession => (StudioTab::DisplayInput, "display-canvas"),
+            Self::Uptime => (StudioTab::StorageServices, "services-boot-profile"),
+        }
+    }
+
+    /// Pure single-language tooltip explaining where clicking this stat tile navigates.
+    pub const fn tooltip(self, loc: UiLocale) -> &'static str {
+        match (self, loc) {
+            (Self::System, UiLocale::ZhCn) => "点击前往系统身份、主机名与时区设置",
+            (Self::Kernel, UiLocale::ZhCn) => "点击前往引导器与已安装内核管理",
+            (Self::Processor, UiLocale::ZhCn) => "点击前往 CPU 调度器与睿频控制",
+            (Self::Graphics, UiLocale::ZhCn) => "点击前往显卡与处理器实时监控",
+            (Self::Memory, UiLocale::ZhCn) => "点击前往 ZRAM 内存压缩与防卡死维护",
+            (Self::SystemDisk, UiLocale::ZhCn) => "点击前往磁盘分区、挂载与存储监控",
+            (Self::DesktopSession, UiLocale::ZhCn) => "点击前往多显示器画布与桌面显示设置",
+            (Self::Uptime, UiLocale::ZhCn) => "点击前往开机启动耗时与服务影响分析",
+            (Self::System, UiLocale::EnUs) => "Open System Identity, Hostname & Timezone",
+            (Self::Kernel, UiLocale::EnUs) => "Open Bootloader & Installed Kernels",
+            (Self::Processor, UiLocale::EnUs) => "Open CPU Scheduler & Boost Control",
+            (Self::Graphics, UiLocale::EnUs) => "Open GPU & Processor Live Telemetry",
+            (Self::Memory, UiLocale::EnUs) => "Open ZRAM Compression & Maintenance",
+            (Self::SystemDisk, UiLocale::EnUs) => "Open Disk Partitions & Mounts",
+            (Self::DesktopSession, UiLocale::EnUs) => "Open Multi-Monitor Display Canvas",
+            (Self::Uptime, UiLocale::EnUs) => "Open Boot Timing & Startup Profiler",
+        }
+    }
+}
+
+/// A clickable key/value statistic tile inside the machine overview grid.
 struct StatTile {
-    root: gtk4::Box,
+    root: gtk4::Button,
     value: gtk4::Label,
     caption: gtk4::Label,
     meter: Option<gtk4::ProgressBar>,
 }
 
-fn build_stat_tile(icon_name: &str, key: &str, with_meter: bool) -> StatTile {
-    let root = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    root.add_css_class("nyx-subcard");
-    root.add_css_class("nyx-home-stat");
-    root.set_hexpand(true);
+fn build_stat_tile(kind: OverviewStatKind, coord: &DomainCoordinator, loc: UiLocale) -> StatTile {
+    let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    inner.set_hexpand(true);
 
-    let icon = safe_icon(Some(icon_name), "computer-symbolic");
+    let icon = safe_icon(Some(kind.icon_name()), "computer-symbolic");
     icon.set_pixel_size(20);
     icon.set_valign(gtk4::Align::Start);
     icon.add_css_class("nyx-home-stat-icon");
 
     let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     col.set_hexpand(true);
-    let key_lbl = gtk4::Label::new(Some(key));
+    let key_lbl = gtk4::Label::new(Some(kind.key_label(loc)));
     key_lbl.add_css_class("nyx-overline");
     key_lbl.set_halign(gtk4::Align::Start);
     let value = gtk4::Label::new(None);
@@ -179,7 +279,7 @@ fn build_stat_tile(icon_name: &str, key: &str, with_meter: bool) -> StatTile {
 
     col.append(&key_lbl);
     col.append(&value);
-    let meter = with_meter.then(|| {
+    let meter = kind.has_meter().then(|| {
         let pb = gtk4::ProgressBar::new();
         pb.add_css_class("nyx-meter");
         pb.set_hexpand(true);
@@ -188,8 +288,29 @@ fn build_stat_tile(icon_name: &str, key: &str, with_meter: bool) -> StatTile {
     });
     col.append(&caption);
 
-    root.append(&icon);
-    root.append(&col);
+    let arrow = safe_icon(Some("go-next-symbolic"), "pan-end-symbolic");
+    arrow.set_pixel_size(14);
+    arrow.set_valign(gtk4::Align::Center);
+    arrow.add_css_class("nyx-quick-tile-arrow");
+
+    inner.append(&icon);
+    inner.append(&col);
+    inner.append(&arrow);
+
+    let root = gtk4::Button::builder().child(&inner).build();
+    root.add_css_class("nyx-subcard");
+    root.add_css_class("nyx-home-stat");
+    root.add_css_class("nyx-home-stat-btn");
+    root.set_hexpand(true);
+    let tip = kind.tooltip(loc);
+    root.set_tooltip_text(Some(tip));
+    root.update_property(&[gtk4::accessible::Property::Label(kind.key_label(loc))]);
+    set_pointer(&root);
+
+    let (tab, card_id) = kind.target();
+    let coord_c = coord.clone();
+    root.connect_clicked(move |_| coord_c.navigate_to(tab, card_id));
+
     StatTile {
         root,
         value,
@@ -202,7 +323,13 @@ fn build_stat_tile(icon_name: &str, key: &str, with_meter: bool) -> StatTile {
 /// user content so the strict single-language audit never rewrites real hardware names.
 pub(super) fn set_raw_text(lbl: &gtk4::Label, text: &str) {
     lbl.set_text(text);
-    lbl.set_tooltip_text(Some(text));
+    // Only shadow the parent tile button's destination tooltip when hardware text is long enough
+    // to ellipsize; short values let the tile's navigation tooltip show cleanly.
+    if text.chars().count() > 28 {
+        lbl.set_tooltip_text(Some(text));
+    } else {
+        lbl.set_tooltip_text(None);
+    }
     lbl.add_css_class("nyx-user-content");
 }
 
@@ -302,30 +429,14 @@ pub(super) fn build_overview_card(
         .build();
     stats_grid.add_css_class("nyx-home-stats");
 
-    let t_os = build_stat_tile("computer-symbolic", tr(loc, "操作系统", "System"), false);
-    let t_kernel = build_stat_tile("system-run-symbolic", tr(loc, "内核版本", "Kernel"), false);
-    let t_cpu = build_stat_tile(
-        "speedometer-symbolic",
-        tr(loc, "处理器", "Processor"),
-        false,
-    );
-    let t_gpu = build_stat_tile(
-        "video-display-symbolic",
-        tr(loc, "图形显卡", "Graphics"),
-        false,
-    );
-    let t_mem = build_stat_tile("drive-multidisk-symbolic", tr(loc, "内存", "Memory"), true);
-    let t_disk = build_stat_tile(
-        "drive-harddisk-symbolic",
-        tr(loc, "系统盘", "System Disk"),
-        true,
-    );
-    let t_session = build_stat_tile(
-        "preferences-desktop-display-symbolic",
-        tr(loc, "桌面会话", "Desktop Session"),
-        false,
-    );
-    let t_uptime = build_stat_tile("alarm-symbolic", tr(loc, "运行时长", "Uptime"), false);
+    let t_os = build_stat_tile(OverviewStatKind::System, coord, loc);
+    let t_kernel = build_stat_tile(OverviewStatKind::Kernel, coord, loc);
+    let t_cpu = build_stat_tile(OverviewStatKind::Processor, coord, loc);
+    let t_gpu = build_stat_tile(OverviewStatKind::Graphics, coord, loc);
+    let t_mem = build_stat_tile(OverviewStatKind::Memory, coord, loc);
+    let t_disk = build_stat_tile(OverviewStatKind::SystemDisk, coord, loc);
+    let t_session = build_stat_tile(OverviewStatKind::DesktopSession, coord, loc);
+    let t_uptime = build_stat_tile(OverviewStatKind::Uptime, coord, loc);
 
     // OS identity: tiny `/etc` + procfs reads, never a subprocess on the UI thread.
     let os_name = read_trimmed("/etc/os-release")
@@ -566,6 +677,54 @@ mod tests {
                 validate_single_language_copy(loc, &format_uptime(secs, loc)).unwrap();
             }
             validate_single_language_copy(loc, &usage_caption(3 << 30, 16 << 30, loc)).unwrap();
+            for kind in OverviewStatKind::ALL {
+                validate_single_language_copy(loc, kind.key_label(loc))
+                    .unwrap_or_else(|e| panic!("key_label {kind:?} ({loc}) -> {e}"));
+                validate_single_language_copy(loc, kind.tooltip(loc))
+                    .unwrap_or_else(|e| panic!("tooltip {kind:?} ({loc}) -> {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn overview_stat_tiles_deep_link_to_exact_domain_cards() {
+        let expected = [
+            (
+                OverviewStatKind::System,
+                (StudioTab::Appearance, "appearance-timezone"),
+            ),
+            (
+                OverviewStatKind::Kernel,
+                (StudioTab::StorageServices, "boot-kernels"),
+            ),
+            (
+                OverviewStatKind::Processor,
+                (StudioTab::PerformanceGaming, "perf-scx-silicon"),
+            ),
+            (
+                OverviewStatKind::Graphics,
+                (StudioTab::PerformanceGaming, "perf-cockpit"),
+            ),
+            (
+                OverviewStatKind::Memory,
+                (StudioTab::StorageServices, "storage-zram-maint"),
+            ),
+            (
+                OverviewStatKind::SystemDisk,
+                (StudioTab::StorageServices, "storage-mounts"),
+            ),
+            (
+                OverviewStatKind::DesktopSession,
+                (StudioTab::DisplayInput, "display-canvas"),
+            ),
+            (
+                OverviewStatKind::Uptime,
+                (StudioTab::StorageServices, "services-boot-profile"),
+            ),
+        ];
+        for (kind, target) in expected {
+            assert_eq!(kind.target(), target);
+            assert_ne!(target.0, StudioTab::Home);
         }
     }
 }

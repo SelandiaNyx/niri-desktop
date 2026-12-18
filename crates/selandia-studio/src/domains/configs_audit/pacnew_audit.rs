@@ -3,7 +3,9 @@
 //!
 //! - **What this file owns**:
 //!   1. Card `"system-audit"`: 7-layer read-only diagnostic (`run_seven_layer_health_audit`) across
-//!      compositor KDL, GPU VA-API, PipeWire audio, XDG portals, fonts/IME, ZRAM/THP, and security.
+//!      compositor KDL, GPU VA-API, PipeWire audio, XDG portals, fonts/IME, ZRAM/THP, and security,
+//!      rendering a finding-aware `"前往处理"` / `"Open"` jump button on every non-OK row via
+//!      `deep_link_for_audit_item`.
 //!   2. Card `"pacnew-resolver"`: Bounded `/etc` recursive scanner (`scan_pac_files`) pairing
 //!      `*.pacnew` / `*.pacsave` files with their live configs, showing clean unified diffs (or
 //!      root-read / binary / auth-guard notices) in an expandable diff inspector panel, and running
@@ -25,19 +27,25 @@ use gtk4::prelude::*;
 use selandia_design::{
     UiLocale as DesignLocale, contains_cjk, tr, validate_single_language_copy,
 };
-use selandia_ipc::UiLocale;
+use selandia_ipc::{StudioTab, UiLocale};
 use selandia_sys::{
-    AuditSeverity, PacFileEntry, PacFileKind, PacScanReport, SystemHealthAuditReport,
-    SystemOpsError, apply_pacnew_via_polkit, remove_pac_file_via_polkit,
+    AuditSeverity, HealthAuditItem, PacFileEntry, PacFileKind, PacScanReport,
+    SystemHealthAuditReport, SystemOpsError, apply_pacnew_via_polkit, remove_pac_file_via_polkit,
     run_seven_layer_health_audit, scan_pac_files,
 };
 
 use super::{BoolTriggerSlot, ConfigsAuditHooks};
+use crate::domains::home_dashboard::{deep_link_destination_label, deep_link_for_audit_item};
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_section_card, clear_box_children, confirm_destructive,
     configure_ellipsize, make_pill_button, set_badge_state,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
+
+/// Resolve the exact `(StudioTab, card_id)` jump target for an audit row when non-OK (`Warn`/`Error`).
+pub(super) fn audit_row_jump_target(item: &HealthAuditItem) -> Option<(StudioTab, &'static str)> {
+    (item.severity != AuditSeverity::Ok).then(|| deep_link_for_audit_item(item))
+}
 
 pub(super) fn severity_badge_copy(sev: AuditSeverity, loc: UiLocale) -> (&'static str, BadgeKind) {
     match (sev, loc) {
@@ -165,6 +173,7 @@ pub(super) fn build_health_audit_card(
         let rows_w = audit_rows_box.clone();
         let sum_w = audit_summary_badge;
         let hero_w = hooks.hero_badge.clone();
+        let coord_r = coord.clone();
 
         Rc::new(move |rep: &SystemHealthAuditReport| {
             clear_box_children(&rows_w);
@@ -260,6 +269,16 @@ pub(super) fn build_health_audit_card(
                 row.append(&idx_pill);
                 row.append(&col);
                 row.append(&sev_badge);
+                if let Some((tab, card_id)) = audit_row_jump_target(item) {
+                    let dest_tip = deep_link_destination_label(tab, card_id, loc);
+                    let jump_btn = make_pill_button(tr(loc, "前往处理", "Open"), false);
+                    jump_btn.set_valign(gtk4::Align::Center);
+                    jump_btn.set_tooltip_text(Some(dest_tip));
+                    jump_btn.update_property(&[gtk4::accessible::Property::Label(dest_tip)]);
+                    let coord_j = coord_r.clone();
+                    jump_btn.connect_clicked(move |_| coord_j.navigate_to(tab, card_id));
+                    row.append(&jump_btn);
+                }
                 rows_w.append(&row);
             }
         })
@@ -904,4 +923,72 @@ pub(super) fn build_pacnew_resolver_card(
     trigger_scan(false);
 
     card
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_audit_item(layer_index: u8, severity: AuditSeverity, detail_en: &str) -> HealthAuditItem {
+        HealthAuditItem {
+            layer_index,
+            layer_zh: "系统诊断层".into(),
+            layer_en: "Diagnostic Layer".into(),
+            title_zh: "组件检查".into(),
+            title_en: "Component Check".into(),
+            severity,
+            detail_zh: "详情".into(),
+            detail_en: detail_en.into(),
+            hint_zh: String::new(),
+            hint_en: String::new(),
+        }
+    }
+
+    #[test]
+    fn non_ok_audit_rows_expose_finding_aware_jump_targets_and_pure_copy() {
+        let ok_item = mk_audit_item(
+            6,
+            AuditSeverity::Ok,
+            "ZRAM: active, THP: madvise, pending .pacnew/.pacsave: 0",
+        );
+        assert_eq!(audit_row_jump_target(&ok_item), None);
+
+        let cases = [
+            (
+                6,
+                AuditSeverity::Warn,
+                "ZRAM: active, THP: madvise, pending .pacnew/.pacsave: 1",
+                (StudioTab::ConfigsAudit, "pacnew-resolver"),
+            ),
+            (
+                6,
+                AuditSeverity::Warn,
+                "ZRAM: active, THP: always, pending .pacnew/.pacsave: 0",
+                (StudioTab::ConfigsAudit, "kernel-tunables"),
+            ),
+            (
+                6,
+                AuditSeverity::Warn,
+                "ZRAM: inactive, THP: madvise, pending .pacnew/.pacsave: 0",
+                (StudioTab::StorageServices, "storage-zram-maint"),
+            ),
+            (
+                7,
+                AuditSeverity::Error,
+                "Niri guards: invalid (custom-window-rules.kdl), Session env: not configured",
+                (StudioTab::NotificationsKeybinds, "niri-window-rules"),
+            ),
+        ];
+
+        for (layer, sev, detail, expected) in cases {
+            let item = mk_audit_item(layer, sev, detail);
+            let target = audit_row_jump_target(&item).expect("non-OK row must have jump button");
+            assert_eq!(target, expected);
+            for loc in UiLocale::ALL {
+                let tip = deep_link_destination_label(target.0, target.1, loc);
+                validate_single_language_copy(loc, tip).unwrap();
+                validate_single_language_copy(loc, tr(loc, "前往处理", "Open")).unwrap();
+            }
+        }
+    }
 }

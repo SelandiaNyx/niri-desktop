@@ -43,7 +43,7 @@ use selandia_sys::{
     probe_wireguard_interfaces, state_root_dir,
 };
 
-use super::auto_fixes::{HealthTileSyncFn, WirelessChipSyncFn};
+use super::auto_fixes::{HealthTileSyncFn, WirelessChipSyncFn, deep_link_destination_label};
 use crate::domains::performance_gaming::wireless_battery::{
     battery_percent_badge_kind, device_kind_fallback_name,
 };
@@ -702,6 +702,15 @@ fn apply_cockpit_tile_view(tile: &CockpitTileWidgets, view: &CockpitSignalView) 
     }
 }
 
+/// Pure single-language tooltip for `QuickTile::HealthBackup` showing its live smart target.
+pub(super) fn format_health_tile_tooltip(target: (StudioTab, &str), loc: UiLocale) -> String {
+    let dest = deep_link_destination_label(target.0, target.1, loc);
+    match loc {
+        UiLocale::ZhCn => format!("{}（{}）", QuickTile::HealthBackup.hint(loc), dest),
+        UiLocale::EnUs => format!("{} ({})", QuickTile::HealthBackup.hint(loc), dest),
+    }
+}
+
 /// Output handles from Card 2 (`"home-quick"`) allowing decoupled integration with `auto_fixes.rs`.
 pub(super) struct QuickControlsHandles {
     pub card: gtk4::Box,
@@ -1156,18 +1165,29 @@ pub(super) fn build_quick_controls_card(
         }
     }
 
-    // Tile 8: Health & Backup (status mirrors the health strip; jumps to the audit card).
+    // Tile 8: Health & Backup (status + exact destination mirror the live health strip).
     let audit_tile = tile_of(QuickTile::HealthBackup);
+    let health_tile_target: Rc<Cell<(StudioTab, &'static str)>> =
+        Rc::new(Cell::new((StudioTab::ConfigsAudit, "system-audit")));
     {
         let coord_c = coord.clone();
+        let target_c = Rc::clone(&health_tile_target);
         audit_tile.btn.connect_clicked(move |_| {
-            coord_c.navigate_to(StudioTab::ConfigsAudit, "system-audit");
+            let (tab, card_id) = target_c.get();
+            coord_c.navigate_to(tab, card_id);
         });
     }
     let sync_health_tile: HealthTileSyncFn = {
         let audit_w = audit_tile;
-        Rc::new(move |active, kind, text| {
+        let target_w = Rc::clone(&health_tile_target);
+        Rc::new(move |active, kind, text, target| {
+            target_w.set(target);
             set_tile_state(&audit_w, active, kind, text, false);
+            let tip = format_health_tile_tooltip(target, loc);
+            audit_w.btn.set_tooltip_text(Some(&tip));
+            audit_w
+                .btn
+                .update_property(&[gtk4::accessible::Property::Label(&tip)]);
         })
     };
 
@@ -1644,6 +1664,17 @@ mod tests {
                 tr(loc, "检测中", "Probing"),
             ] {
                 validate_single_language_copy(loc, txt).unwrap();
+            }
+            for target in [
+                (StudioTab::ConfigsAudit, "system-audit"),
+                (StudioTab::ConfigsAudit, "pacnew-resolver"),
+                (StudioTab::ConfigsAudit, "kernel-tunables"),
+                (StudioTab::StorageServices, "storage-zram-maint"),
+                (StudioTab::PackagesSecurity, "pkg-security"),
+            ] {
+                let tip = format_health_tile_tooltip(target, loc);
+                validate_single_language_copy(loc, &tip)
+                    .unwrap_or_else(|e| panic!("health tile tooltip {tip:?} ({loc}) -> {e}"));
             }
         }
     }
