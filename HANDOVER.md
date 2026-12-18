@@ -1,61 +1,89 @@
 # Selandia Nyx · 架构演进与工程交接文档 (Handover)
 
+> **工程治理与仓库地图**：改动代码或配置前请先阅读 [AGENTS.md](AGENTS.md)（三大最高工程准则）与 [docs/FILE_MAP.md](docs/FILE_MAP.md)（全仓 12-Crate、模块化子系统与分布式故障隔离地图）。
+
 ## 原生 Rust + GTK4 空间桌面架构全景
 
 ### 一、 架构概览
-Selandia Nyx 采用 **8 个纯 Rust 2024 Cargo 工作区 Crate** 与 **纯 Bash 会话/生命周期脚本**构建完整的 Wayland 原生桌面栈，运行于 **Arch Linux (`linux-zen`, Niri ≥ 26.04, GTK 4.24, `gtk4-layer-shell` 1.3, `libadwaita` 1.10)**：
+Selandia Nyx 采用 **12 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库 + 8 个原生可执行组件）** 与 **纯 Bash 会话/生命周期脚本** 构建面向 **所有 `x86_64` Arch Linux 系发行版及任意硬件拓扑** 的 Wayland 原生空间桌面栈，运行于 **Arch Linux (`Niri >= 26.04`, `GTK 4.24`, `gtk4-layer-shell 1.3`, `libadwaita 1.10`)**：
 
 | 架构维度 | 原生工程实现 |
 | :--- | :--- |
-| 常驻桌面守护进程 | 单一 `selandia-shell` 进程（GTK4 + Tokio 事件循环，隐藏态 0% 硬件遥测轮询） |
-| 快捷键 RPC 调度延迟 | **`< 0.5 ms`**（`niri/scripts/desktop` 直接 `exec` `selandia-ctl`，8 字节帧头 `Bincode` Unix Socket） |
-| 侧栏布局与停靠形态 | **`Nyx Rail`** 支持 `Left` / `Right` / `Top` / `Bottom` 四向即时重排，集成工作区列映射、运行中应用栏与原生 SNI 系统托盘 |
-| 系统设置工作台 | **10 大控制域 (`selandia-studio`)**，`<60ms` 非阻塞窗口呈现 + 异步系统状态水合 |
+| 常驻桌面守护进程 | 单一 `selandia-shell` 进程（GTK4 + Tokio 事件循环，隐藏态 0% 硬件遥测轮询；通过 `systemd-run --user --scope --slice=app.slice` 隔离 Studio 与桌面应用） |
+| 快捷键 RPC 调度延迟 | **`< 0.5 ms`**（`niri/scripts/desktop` 直接 `exec` `selandia-ctl`，8 字节帧头 `SNYX` `Bincode`/`Json` Unix Socket） |
+| 侧栏布局与停靠形态 | **`Nyx Rail`** 支持 `Left` / `Right` / `Top` / `Bottom` 四向即时重排，集成工作区列点与滚轮步进、运行中应用栏、4 格遥测胶囊、滚轮音量调节、无线电量胶囊与原生 SNI 系统托盘 |
+| 系统设置工作台 | **11 页 All-in-One Studio (`selandia-studio`)**：`Home` 系统总览（含一键修复与 `.pacnew` 横幅）+ 10 大分段子标签控制域，`<60ms` 非阻塞呈现 + `Ctrl+K` / `--card` 子标签感知深跳转 |
+| 命令面板与快捷联动 | **Omni-Ray `>` 命令与设置面板**（覆盖 **86/86 Studio 设置卡片** + **14 项即时 OS 动作**）与 **Quick Deck 一键深跳转**，统一经 `OpenStudioCard` IPC 直达指定标签与卡片 |
 | 界面语言体系 | `UiLocale::{ZhCn, EnUs}` 纯净单语实时切换（内建 `validate_single_language_copy` 编译/自检门禁） |
-| 运行时包依赖 | 全仓 `*.py = 0`，核心依赖全部来自 Arch 官方仓库（0 必需 AUR 包） |
+| 运行时包依赖 | 全仓 `*.py = 0`，核心依赖全部来自 Arch 官方仓库（0 必需 AUR 包，0 `bindgen`/`cmake` 构建依赖） |
 
 ---
 
-### 二、 8-Crate 原生工作区职责边界
+### 二、 12-Crate 原生工作区职责边界
 
-1. **`crates/selandia-ipc`**：
+#### 核心库 Crate（4 个）
+
+1. **`crates/selandia-ipc/`**：
    - 基于 `$XDG_RUNTIME_DIR/selandia-shell.sock`（`0600` 权限，陈旧套接字安全重绑）的 8 字节帧头双编码（`WireCodec::Bincode` 默认路径 + `WireCodec::Json` 调试兼容）RPC 与 `SubscribeEvents` 实时事件流。
-   - 定义 `UiLocale`、`DockEdge`、10 域 `StudioTab`（兼容 25+ 历史别名）、`ShellSurface::AiDrawer`、扩展 `DaemonRequest::ReloadTheme`、`SetDockEdge`、`SetLocale`、`ScreenRecordToggle`、`OcrCapture` 与 `ShellStateSnapshot` 完整状态快照协议。
-2. **`crates/selandia-design`**：
+   - 定义 `UiLocale`、`DockEdge`、11 页 `StudioTab`（`Home` + 10 域，兼容 25+ 历史别名）、`ShellSurface`、扩展 `DaemonRequest`（含 `OpenStudioCard { tab, card_id }` 与 `is_valid_studio_card_id` `^[a-z0-9_-]{1,64}$` 校验、`ReloadTheme`、`SetDockEdge`、`SetLocale`、`ScreenRecordToggle`、`OcrCapture`、`SetClockTimezone`）及 `ShellStateSnapshot` 完整状态快照协议。
+2. **`crates/selandia-design/`**：
    - 定义 `ArchitecturalCrisp` (`48px`)、`SoftTactile` (`52px`)、`TechnicalChamfer` (`44px`) 三大几何原型与 **18 套深/浅双模预设（36 种组合）**。
-   - 内置 IEC 61966-2-1 相对亮度与 WCAG AAA (`≥ 7.0:1`) 二分对比度求解器、单语文案合规校验器 (`i18n::validate_single_language_copy`)、在 `GTK 4.24.2` `CssProvider` 实测 **0 错误 0 警告** 的样式表生成器，以及防符号链接穿透的 **9 应用原子写出器**（Niri `theme.kdl`、GTK 3/4 `gtk.css`、Qt6/KDE `qt6ct` & `kdeglobals`、Alacritty `.toml`、Fcitx5 `selandia-nyx` 皮肤、`btop`、`cava`、`mpv`、`Fish`）。
-3. **`crates/selandia-sys`**：
-   - **Niri 26.04 原生 IPC 与 KDL 引擎**：直连 `$NIRI_SOCKET` 解析窗口/工作区/输出流、`InputSettingsKdl` & `DesktopSettingsKdl` 原子写回与 `niri validate -c` 门禁。
-   - **SNI 系统托盘与 DBusMenu (`sni_tray.rs`)**：托管 `org.kde/freedesktop.StatusNotifierWatcher` 与 `StatusNotifierHost`，解码网络序 `ARGB32` `IconPixmap`，解析递归 `com.canonical.dbusmenu` 菜单树，并通过 `NameOwnerChanged` 自动清理断连托盘项。
-   - **动态壁纸与创意工坊引擎 (`wallpaper_engine.rs`)**：无损读写 `wallpaper.json`，扫描 Steam Workshop `431960` 资源库，协同原生交叉渐变、`mpvpaper` 与 `linux-wallpaperengine`，提供全屏/最大化遮挡 `SIGSTOP`/`SIGCONT` 0% 负载自动暂停与 PipeWire/游戏自动静音。
-   - **AI 多轮会话与流式引擎 (`ai.rs` & `db.rs`)**：SQLite WAL `ai_conversations` / `ai_messages` 持久化、SSRF 防护与密钥脱敏的 SSE / Ollama NDJSON 流式请求及即时取消句柄。
-   - **截图、GPU 录屏与离线 OCR (`capture.rs`)**：`slurp` + `grim` + `satty` 管线、`gpu-screen-recorder` VA-API 录制控制器、`tesseract` (`chi_sim+eng` 自动回退 `eng`) 离线屏幕识字与 24 色取色环形历史。
-   - **硬件遥测与系统运维 (`hardware.rs` & `system_ops.rs`)**：Intel Core Ultra 7 270K Plus + Arc B580 (`xe` `DRM_IOCTL_XE_DEVICE_QUERY` 精确显存与 `fdinfo` 引擎利用率)、`/proc` 进程采样与单应用显卡分流、SwayNC 兼容通知规则引擎、`systemd`/`journalctl`/UDisks2/`pacman` 只读探测、三分类配置 Diff/备份/撤销管理器、7 层桌面健康体检与事务级恢复默认配置。
-4. **`crates/selandia-wayland`**：
-   - 纯 Rust Wayland 协议层（无需 `bindgen` / `cmake`）：`ext_data_control_manager_v1` / `zwlr_data_control_manager_v1` 剪贴板捕获与密码管理器隐私过滤、`zwp_virtual_keyboard_manager_v1` 终端感知自动粘贴、`zwlr_virtual_pointer_manager_v1`、`ext_idle_notifier_v1` v2、`zwp_idle_inhibit_manager_v1`、`zwlr_gamma_control_manager_v1` 色温 LUT 与 `ext_background_effect_manager_v1`。
-5. **`crates/selandia-lock`**：
-   - 原生 `ext-session-lock-v1` + `wp-fractional-scale-v1` + 双缓冲 `wl_shm` + Cairo/Pango + `libxkbcommon` + `libpam` 4K 会话锁，支持 `zh_CN` / `en_US` 纯净单语日期与提示、`prctl(PR_SET_DUMPABLE, 0)`、密码内存清零、`PAM_SERVICE_CANDIDATES` 三级回退以及 `--self-test` / `--render-preview`。
-6. **`crates/selandia-shell`**：
-   - 统一 `com.selandianyx.Shell` 空间守护进程，所有快捷键唤起的交互表面统一采用 `KeyboardMode::Exclusive` + `present()` + 焦点锁定，承载四向自适应 `Nyx Rail`（含运行中应用栏、SNI 托盘、录屏胶囊）、`AI Assistant Drawer` (`selandia-ai`)、`Quick Control Deck` (`selandia-deck`)、`Omni-Ray` (`selandia-omniray`)、全键盘导航 `Notification & Calendar Drawer` (`selandia-notifications`)、`Toast`、点击穿透 `Micro-OSD`、动态壁纸层、电源面板与 Polkit 鉴权窗口。
-7. **`crates/selandia-studio`**：
-   - `com.selandianyx.Studio` (`1120×760` `AdwApplicationWindow`)，覆盖全部 10 大控制域、18 套预设与 9 应用同步、四向侧栏与中英单语即时切换、`--self-test` 全组件树单语校验与 `--render-screenshots`。
-8. **`crates/selandia-ctl`**：
-   - `current_thread` Tokio + `Bincode` `<0.5ms` 命令行控制器，支持全部 10 大 `StudioTab` 与 25+ 兼容别名以及 `ai`、`ocr`、`record`、`dock-edge`、`locale`、增强版 `theme-reload`；内置锁屏直调兜底、无 TTY 终端包装启动器、Niri 取色管线与 5 阶段 `selandia-ctl monkey` 自动化混沌压测套件。
+   - 内置 IEC 61966-2-1 相对亮度与 WCAG AAA (`>= 7.0:1`) 二分对比度求解器、单语文案合规校验器 (`i18n::validate_single_language_copy`)、在 `GTK 4.24.2` `CssProvider` 实测 **0 错误 0 警告** 的样式表生成器，以及防符号链接穿透的 **模块化 5 子模块 `writers/`（31 文件事务级跨生态同步器）**（Niri `theme.kdl`、GTK 3/4 `settings.ini`、Qt6/KDE `qt6ct` & `kdeglobals`、Alacritty `.toml`、Fcitx5 `classicui`、Fish、Neovim `SIGUSR1`、Yazi、`btop`、`cava`、`mpv`）。
+3. **`crates/selandia-wayland/`**：
+   - 纯 Rust Wayland 协议层（0 `bindgen` / 0 `cmake`）：`ext_data_control_manager_v1` / `zwlr_data_control_manager_v1` 剪贴板捕获与密码管理器隐私过滤、`zwp_virtual_keyboard_manager_v1` 终端感知自动粘贴、`zwlr_virtual_pointer_manager_v1`、`ext_idle_notifier_v1` v2、`zwp_idle_inhibit_manager_v1`、`zwlr_gamma_control_manager_v1` 色温 LUT、`ext_background_effect_manager_v1` 模糊，以及 `zwlr_screencopy_manager_v1` + `zxdg_output_manager_v1` 零子进程帧缓冲捕获。
+4. **`crates/selandia-sys/`**：
+   - **Niri 26.04 原生 IPC 与 KDL 引擎 (`niri.rs`)**：直连 `$NIRI_SOCKET` 解析窗口/工作区/输出流、`NiriSnapshotManager` 与 `atomic_write_kdl_validated`。
+   - **模块化系统运维与配置中心 (`system_ops/` 6 子模块)**：`kdl_and_prefs`、`notification_rules`、`gaming_and_affinity`（动态 CPU 拓扑 + Waydroid LXC cgroup v2 绑核 + MangoHud 4 预设）、`storage_and_packages`、`config_manager`（含 `60-selandia-proxy.conf`、`61-selandia-user-env.conf`、`52-selandia-echo-cancel.conf`、`99-selandia-studio.conf`、`99-selandia-blacklist.conf` 在内的全 OS 三分类配置、符号链接逃逸防护与撤销）、`health_audit`（深化 Layer 6 `.pacnew`/`.pacsave` 与 Layer 7 Niri/会话隔离 drop-in 校验的 7 层体检 + 保留用户守卫的事务级出厂恢复）。
+   - **模块化应用启动器与速算器 (`apps_and_store/` 11 模块)**：`desktop_scanner`、`frecency_rank`、`launch_spec`（通用多厂商 GPU 路由 + `AppLaunchProfile` 配方 + `app.slice` 启动）、`omniray_colors`、`omniray_eval`、`state_store` 与 4 个测试模块。
+   - **模块化软件商店与网络防线 (`app_store_and_netsec/` 6 模块)**：`catalog_store`（32 款精选官方 GUI 应用）、`repo_upgrade`（实时仓/AUR 搜索 + 18 核心包护盾 + Snapper 预快照安全滚更）、`firewall_ports`（`ss -H -tulpn` + UFW/firewalld）、`account_greeter`（`chsh` + `greetd` 壁纸同步）与单元测试。
+   - **模块化壁纸与创意工坊引擎 (`wallpaper_engine/` 9 核心模块 + 4 测试模块)**：协同原生 `selandia-wallpaperd` NDJSON IPC (`wallpaperd_client`)、`mpvpaper` JSON IPC 自动回退 (`mpv_ipc` + `external_backends`) 与 `linux-wallpaperengine`，支持逐输出覆盖 (`outputs.<connector>`)、Niri `>= 92%` 遮挡暂停、智能静音与播完 `VideoEof` 切歌。
+   - **全系统底层子系统后端群**：
+     - `flatpak_containers.rs`（Flatseal 风格 `flatpak override --user` 沙箱治理、Live Docker/Podman 容器生命周期与 80 行日志、Waydroid Android 应用启动器）；
+     - `device_tree.rs`（零子进程 PCIe/IOMMU & USB 硬件拓扑、零 PII 脱敏诊断报告生成、`app_launch_profiles.json` 单应用启动配方）；
+     - `arch_mirrors_bundle.rs`（Arch mirrorlist 有界延迟测速重排、隔离 `61-selandia-user-env.conf` 会话环境、防 Tar-Slip 便携 `.tar.gz` 迁移包导出/预览/导入）；
+     - `resource_io.rs`（零子进程 `/proc/net/dev` & `/proc/diskstats` 吞吐/IOPS 采样与单进程 Disk I/O、有界 FD/Socket 检视）；
+     - `hardware.rs` & `hardware_control.rs` & `deep_kernel.rs` & `wireless_battery.rs`（通用多厂商 GPU/APU/CPU 动态枚举、实时 `sched_ext`/`scx`、PCIe/ReBAR/VA-API/Vulkan、`hwmon` 风扇温度矩阵、USB 防休眠、电池上限、`logind`、多源无线电量）；
+     - `arch_maintenance.rs` & `kernel_tunables.rs` & `systemd_ctrl.rs` & `timers_smart.rs` & `process_ctrl.rs`（`.pacnew` 扫描合并、`/proc/modules` 与 `modules-load.d`/`modprobe.d`、ZRAM/THP/sysctl、Systemd 服务与定时器、SMART/只读 `fstab`）；
+     - `audio.rs` & `audio_guard.rs` & `audio_profiles.rs` & `brightness.rs` & `desktop_appearance.rs` & `input_devices.rs` & `net_control.rs` & `net_advanced.rs` & `window_rules.rs` & `system_identity.rs` & `autostart.rs` & `dbus_services.rs` & `sni_tray.rs` & `ai.rs` & `capture.rs` & `db.rs` & `pam.rs` & `telemetry.rs`。
+
+#### 原生桌面与系统组件 Crate（8 个可执行组件）
+
+5. **`crates/selandia-shell/`**：
+   - 统一 `com.selandianyx.Shell` 空间守护进程，将调度核、后端桥与交互表面全面模块化：
+     - `src/backend/`（7 模块）：`mod`、`dbus_bridge`、`audio_brightness`、`telemetry_workers`、`wallpaper`、`launchers`（`systemd-run --user --scope --slice=app.slice` Studio 隔离与 `--tab`/`--card` 传递）与 `tests`。
+     - `src/daemon/`（8 模块）：`mod`、`surfaces_lifecycle`（帧时钟感知延迟 offscreen unmap `surface_is_frame_preparing`/`pending_unmaps` + next-idle `wl_region` 掩码 + `open_studio_card`）、`theme_engine`、`domain_pipelines`、`ui_events`、`ipc_dispatch`、`runtime` 与 `tests`。
+     - `src/surfaces/`：模块化 `rail/`（8 模块，含滚轮工作区/音量调节）、`quick_deck/`（6 模块，含一键深跳 Studio 卡片）、`omniray/`（4 模块，含 `>` 命令面板 86 Studio 卡片 + 14 OS 动作）、`ai_drawer/`（5 模块，含 `gio::spawn_blocking` 离主线程脱敏诊断芯片），以及 `notifications`、`osd`、`toast`、`power`、`polkit`、`wallpaper`。
+6. **`crates/selandia-studio/`**：
+   - `com.selandianyx.Studio` (`1120×760` `AdwApplicationWindow`)，涵盖 `Home` 总览 + 10 大全模块化控制域目录（`src/domains/*`）与页内分段子标签工作区（包裹非宽度传播横向 `GtkScrolledWindow` 杜绝 `en_US` 溢出），支持 `Ctrl+K` 子标签感知跳转与 `--tab` / `--card` 命令行及单实例深跳转直达。
+7. **`crates/selandia-ctl/`**：
+   - `current_thread` Tokio + `Bincode` `<0.5ms` 命令行控制器，支持全部 11 页 `StudioTab` 与 `studio <tab> --card <id>` 深跳转、25+ 兼容别名以及 `ai`、`ocr`、`record`、`dock-edge`、`locale`、`theme-reload`、`lock` 兜底与 5 阶段 `selandia-ctl monkey` 自动化混沌压测套件（含 Stage 2 逐级 `Esc` 门禁与 `AxisSource::Wheel` 规范滚轮帧序）。
+8. **`crates/selandia-lock/`**：
+   - 原生 `ext-session-lock-v1` + `wp-fractional-scale-v1` + 三缓冲 `wl_shm` + Cairo/Pango + `libxkbcommon` + `libpam` 4K 会话锁，支持 `zh_CN` / `en_US` 纯净单语日期与提示、`prctl(PR_SET_DUMPABLE, 0)`、密码内存清零、`PAM_SERVICE_CANDIDATES` 三级回退以及 `--self-test` / `--render-preview`。
+9. **`crates/selandia-wallpaperd/`**：
+   - 原生 `zwlr_layer_shell_v1` (`namespace="selandia-wallpaper"`) + 直连 `libmpv` FFI + `EGL 1.5` / `GLES 3.2` 300ms GPU 交叉淡入动态壁纸守护进程，经 `$XDG_RUNTIME_DIR/selandia-wallpaperd.sock` NDJSON IPC 控制并原生推送 `video_eof` 播完切换事件。
+10. **`crates/selandia-greeter/`**：
+    - 原生 Wayland `greetd` 登录管理器界面，复用 `selandia-lock` 磨砂玻璃与单语引擎，无常规账号时安全回退至纯输入用户名模式 (`DEFAULT_GREETER_USER = ""`)。
+11. **`crates/selandia-capture/`**：
+    - 原生 `zwlr_screencopy_manager_v1` 全屏冻结截图、12px Niri 窗口磁吸、8× 放大镜取色、10 种矢量标注/脱敏与离线 Tesseract OCR 套件。
+12. **`crates/selandia-rgb/`**：
+    - 零常驻纯 Rust Linux `hidraw` 主板 ARGB (`0cf2:7750` / `0416:5021`) 与 Razer DeathAdder V3 HyperSpeed (`1532:00c5`) 控制器（缺硬件时零错误安全跳过）。
 
 ---
 
 ### 三、 Niri 配置与生命周期脚本
 
 - **`niri/config.kdl` & `niri/preview.kdl`**：
-  - `niri/conf/layer-rules.kdl` 与 `niri/theme/theme.kdl` 统一覆盖 `selandia-rail`、`selandia-deck`、`selandia-ai`、`selandia-omniray`、`selandia-notifications`、`selandia-toast`、`selandia-osd`、`selandia-power`、`selandia-polkit`、`selandia-wallpaper` 图层规则，并对 `osd|toast|notifications|omniray|polkit|ai` 启用 `block-out-from "screencast"` 录屏隐私遮蔽。
-  - `niri/conf/binds/apps.kdl` 与 `niri/conf/binds/media-system.kdl` 绑定 `Mod+A` (`ai`)、`Mod+Shift+A` (`quick`)、`Mod+Shift+O` (`ocr`)、`Mod+Shift+R` (`record`)，全配置零快捷键冲突。
-- **`niri/scripts/`、`tools/`、`control.sh`、`check.sh`**：
-  - 全套纯 Bash 脚本，通过 `bash -n` 与 `shellcheck --severity=warning` 零警告门禁；`control.sh` 全程绝不自动执行 `sudo`，`pacman` 操作严守 Arch 防部分升级规范（严禁 `pacman -Sy`）。
+  - `niri/conf/layer-rules.kdl` 与 `niri/theme/theme.kdl` 统一覆盖 `selandia-rail`、`selandia-deck`、`selandia-ai`、`selandia-omniray`、`selandia-notifications`、`selandia-toast`、`selandia-osd`、`selandia-power`、`selandia-polkit`、`selandia-wallpaper`、`selandia-capture` 图层规则，并对敏感浮层启用 `block-out-from "screencast"` 录屏隐私遮蔽。
+  - `niri/conf/render-guard.kdl`、`niri/conf/custom-binds.kdl`、`niri/conf/custom-window-rules.kdl`、`niri/conf/local.kdl` 四向物理隔离 (`optional=true`)，确保任何边缘配置缺失或受损均零交叉爆炸半径。
+- **`niri/scripts/`、`tools/`、`bootstrap.sh`、`control.sh`、`check.sh`**：
+  - 全套纯 Bash/POSIX 脚本，通过 `bash -n` 与 `shellcheck --severity=warning` 零警告门禁；`bootstrap.sh` 实现从最小 Arch Linux 一键开箱即用；`control.sh` 日常命令绝不自动执行 `sudo`，`pacman` 操作严守 Arch 防部分升级规范（严禁 `pacman -Sy <pkg>` 与 `-Rns`）。
 
 ---
 
 ### 四、 持续维护铁律
-1. **无 `bindgen` / `cmake` 构建红线**：新增系统绑定保持纯 Rust `#[repr(C)]` FFI 或 `wayland-protocols*` crate。
-2. **GTK 4.24.2 CSS 零警告红线**：严禁引入浏览器专属 CSS 属性；样式变更必须通过 `cargo test -p selandia-design` 的 `gtk4::CssProvider` 36 态零警告测试。
-3. **纯净单语红线**：任何面向用户的文案均须通过 `selandia_design::tr(locale, zh, en)` 提供，并通过 `validate_single_language_copy` 的 `ZhCn` / `EnUs` 双模零违规测试。
-4. **Niri KDL 校验门禁**：任何 `niri/**/*.kdl` 修改提交前必须通过 `niri validate -c niri/config.kdl` 与 `niri validate -c niri/preview.kdl`。
+1. **硬件零写死与通用 Arch 适配红线**：严禁写死宿主 CPU 核心布局、GPU PCI BDF、显示器接口名（如 `DP-6`）或用户名路径（`AGENTS.md` 规则 1）。
+2. **无 `bindgen` / `cmake` 构建红线**：新增系统绑定保持纯 Rust `#[repr(C)]` FFI 或 `wayland-protocols*` crate。
+3. **GTK 4.24.2 CSS 零警告红线**：严禁引入浏览器专属 CSS 属性；样式变更必须通过 `cargo test -p selandia-design` 的 `gtk4::CssProvider` 36 态零警告测试。
+4. **纯净单语红线**：任何面向用户的文案均须通过 `selandia_design::tr(locale, zh, en)` 提供，并通过 `validate_single_language_copy` 的 `ZhCn` / `EnUs` 双模零违规测试。
+5. **Niri KDL 校验门禁**：任何 `niri/**/*.kdl` 修改提交前必须通过 `niri validate -c niri/config.kdl` 与 `niri validate -c niri/preview.kdl`。
+6. **高内聚模块化与分布式隔离红线**：严禁回流巨型上帝文件或跨文件耦合配置；新增系统能力必须拆分至专职模块并同步更新 [docs/FILE_MAP.md](docs/FILE_MAP.md) 与相关文档（`AGENTS.md` 规则 3）。

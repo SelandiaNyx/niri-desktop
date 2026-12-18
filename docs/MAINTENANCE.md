@@ -23,6 +23,12 @@
   selandia-ctl dock-edge top          # 即时切换侧栏至 left | right | top | bottom
   selandia-ctl locale toggle          # 即时在 zh_CN（纯中文）与 en_US（纯英文）间切换
   ```
+- **深跳直达 Studio 指定域与卡片（`OpenStudioCard`）**：
+  ```bash
+  selandia-ctl studio performance-gaming --card perf-scx-silicon   # 唤醒 Studio 并自动切换至对应子标签、滚动定位并高亮卡片
+  selandia-ctl studio configs-audit --card configs-portable-bundle # 直达 Domain 10 便携迁移包卡片
+  selandia-studio --tab packages-security --card pkg-flatpak-sandbox # 也可直接携带 --tab / --card 启动或激活单实例
+  ```
 - **AI 侧栏、原生截图/识字、渲染守护、硬件外设与录屏**：
   ```bash
   selandia-ctl ai                                       # 切换 AI 助手侧栏 (Super+A)
@@ -54,11 +60,11 @@
 
 `selandia-studio` 已将常见日常排障与系统级调优统一收束在 11 页（`Home` 总览 + 10 大模块化分段子标签控制域）内（后端模块化拆分与完整隔离矩阵见 [FILE_MAP.md](FILE_MAP.md)）：
 
-- **全系统配置文件、`/etc` 事务编辑、`.pacnew` 与内核模块治理（Domain 10 `ConfigsAudit`）**：
-  - `ConfigFilesManager`（位于 `crates/selandia-sys/src/system_ops/config_manager.rs`）统一管理 **Niri 模块**（含独立隔离的 `conf/render-guard.kdl`、`conf/custom-binds.kdl` 与 `conf/custom-window-rules.kdl`）、**桌面应用配置**（含 `MangoHud.conf`、WirePlumber/PipeWire 护盾 drop-in）与 **系统 `/etc` 配置**（`pacman.conf`、`makepkg.conf`、`mkinitcpio.conf`、`zram-generator.conf`、`99-selandia-thp-madvise.conf`、`99-selandia-studio.conf`、`greetd`、`hosts`、`environment` 及动态发现的 `sysctl.d`/`tmpfiles.d`/`modprobe.d`/`udev/rules.d`，`/etc/fstab` 始终只读保护）。
-  - 保存前必经统一 Diff 预览与语法校验（KDL 调用 `niri validate -c`）；系统文件经标准 `pkexec` Polkit 鉴权写回；每次写入自动备份至 `${XDG_STATE_HOME:-~/.local/state}/selandia-niri/config-backups/` 支持在 Sub-tab 4 (`backup_reset.rs`) 浏览预览、清理与一键撤销。
-  - **Arch `.pacnew`/`.pacsave` 治理与模块黑名单 (`arch_maintenance.rs`)**：Home 注意力横幅与 Domain 10 Sub-tab 3 (`pacnew-resolver`) 提供深度受限 `/etc` 扫描与统一 Diff，经二次确认 + Polkit 备份后合并或移除（自动屏蔽 `shadow`/`passwd`/`sudoers`/`polkit-1`/`crypttab` 等关键认证文件）；Sub-tab 1 (`kernel_modules.rs`) 可只读浏览 `/proc/modules` 并隔离管理 `/etc/modules-load.d/99-selandia-studio.conf` 与 `/etc/modprobe.d/99-selandia-blacklist.conf`（禁止拉黑核心引导/存储/输入模块）。
-  - **7 层健康体检 (`health_audit.rs`)**：覆盖合成器与显示输出、通用多厂商 GPU 与传感器（`xe`/`i915`/`amdgpu`/`nvidia`）、音频与多媒体、D-Bus 与 XDG 门户、网络与安全、存储与内核参数、Niri 配置完整性；**恢复出厂默认 (`restore_factory_defaults_transactional`)** 会刻意保留 `conf/render-guard.kdl`、`conf/custom-binds.kdl`、`conf/custom-window-rules.kdl`、`conf/local.kdl` 与 `monitor.kdl`。
+- **全系统配置文件、`/etc` 事务编辑、`.pacnew`、会话环境变量与便携迁移包（Domain 10 `ConfigsAudit`）**：
+  - `ConfigFilesManager`（位于 `crates/selandia-sys/src/system_ops/config_manager.rs`）统一管理 **Niri 模块**（含独立隔离的 `conf/render-guard.kdl`、`conf/custom-binds.kdl` 与 `conf/custom-window-rules.kdl`）、**桌面应用配置**（含 `MangoHud.conf`、WirePlumber/PipeWire 护盾 drop-in、`52-selandia-echo-cancel.conf`、`60-selandia-proxy.conf` 与 `61-selandia-user-env.conf`）与 **系统 `/etc` 配置**（`pacman.conf`、`makepkg.conf`、`mkinitcpio.conf`、`zram-generator.conf`、`99-selandia-thp-madvise.conf`、`99-selandia-studio.conf`、`99-selandia-blacklist.conf`、`greetd`、`hosts`、`environment` 及动态发现的 `sysctl.d`/`tmpfiles.d`/`modprobe.d`/`udev/rules.d`，`/etc/fstab` 始终只读保护）。
+  - 保存前必经统一 Diff 预览与语法校验（KDL 调用 `niri validate -c`，并校验 SPA-JSON / `modules-load` / `modprobe` / 环境变量 syntax）；系统文件经标准 `pkexec` Polkit 鉴权写回；每次写入自动备份至 `${XDG_STATE_HOME:-~/.local/state}/selandia-niri/config-backups/` 支持在 Sub-tab 4 (`backup_reset.rs`) 浏览预览、清理与一键撤销。
+  - **Arch `.pacnew`/`.pacsave` 治理与模块黑名单 (`arch_maintenance.rs`)**：Home 注意力横幅与 Domain 10 Sub-tab 3 (`pacnew-resolver`) 提供深度受限 `/etc` 扫描与统一 Diff，经二次确认 + Polkit 备份后合并或移除（自动屏蔽 `shadow`/`passwd`/`sudoers`/`polkit-1`/`crypttab` 等关键认证文件）；Sub-tab 1 (`kernel_modules.rs`) 可只读浏览 `/proc/modules`、隔离管理 `/etc/modules-load.d/99-selandia-studio.conf` 与 `/etc/modprobe.d/99-selandia-blacklist.conf`（禁止拉黑核心引导/存储/输入模块），并独立以 `0600` 原子管理 `~/.config/environment.d/61-selandia-user-env.conf`。
+  - **深化 7 层健康体检 (`health_audit.rs`) 与便携 `.tar.gz` 迁移包 (`arch_mirrors_bundle.rs`)**：Layer 6 纳入 `/etc/*.pacnew`/`.pacsave` 残余审计，Layer 7 纳入 `conf/{custom-window-rules,custom-binds,render-guard}.kdl` 结构校验及 `60`/`61` 会话环境 drop-in 校验；**恢复出厂默认 (`restore_factory_defaults_transactional`)** 保留全部硬件与自定义守卫文件；Sub-tab 4 的 `configs-portable-bundle` 支持按显式白名单导出可移植 `.tar.gz`（排除机器专属显示器/渲染守卫、`shell.db`/密钥与 `/etc`），导入前执行双阶段 `tar -tzf`/`-tzvf` 防 Tar-Slip/符号链接审查、`0700` 暂存、全树 `niri validate -c` 与 `config-backups/` 自动快照。
 - **高采样率 USB、游戏音频防爆音护盾与 PipeWire 回声消除（Domain 4 `AudioCapture`）**：
   - `crates/selandia-sys/src/audio_guard.rs` 动态探测 `>= 96 kHz` USB ALSA 播放节点，生成独立用户 drop-in `~/.config/wireplumber/wireplumber.conf.d/51-selandia-usb-audio-guard.conf` 等比放大 `api.alsa.headroom` / `period-size`（保持 `~10.67 ms` 余量而不触碰 `48 kHz` 设备），并在 `~/.config/pipewire/pipewire-pulse.conf.d/51-selandia-wine-audio.conf` 为 Wine/游戏设置 `512/48000` 安全缓冲地板。
   - `crates/selandia-sys/src/audio_profiles.rs` 负责动态声卡配置文件/蓝牙编码切换与隔离 drop-in `~/.config/pipewire/pipewire.conf.d/52-selandia-echo-cancel.conf`（WebRTC 回声消除/降噪，内置 `flags = [ ifexists nofail ]`）。
@@ -66,15 +72,18 @@
 - **网络代理、`/etc/hosts` 隔离区块与个性化窗口规则（Domain 5 & Domain 9）**：
   - `net_advanced.rs` 将会话代理隔离写入 `~/.config/environment.d/60-selandia-proxy.conf`（停用即移除），并将 `/etc/hosts` 自定义域名严格限定在 `# BEGIN SELANDIA HOSTS` .. `# END SELANDIA HOSTS` 区间内备份后经 Polkit 原子更新。
   - `window_rules.rs` 将 Studio 定制的单应用窗口规则隔离写回 `niri/conf/custom-window-rules.kdl`（全树 `niri validate -c` 门禁，不影响 `windows.kdl` 与 `window-rules-games.kdl`）。
-- **Systemd 服务、定时器、SMART/fstab 与任务管理器（Domain 6 & Domain 7）**：
+- **Systemd 服务、定时器、SMART/fstab、硬件拓扑与资源监控 Pro（Domain 6 & Domain 7）**：
   - Domain 7 支持 User (`--user`) 与 System (`Polkit`) 服务及 `.timer` 定时任务启停/立即触发（内置核心服务与核心定时器防误停护盾）、`systemctl cat` 定义 Popover、`systemd-analyze` 启动耗时定位、`smartctl`/NVMe 健康与只读 `/etc/fstab` 检验、一键跳转 `journalctl` 与 Btrfs Snapper 快照管理。
-  - Domain 6 内置 2 秒实时刷新任务管理器（`/proc/<pid>` 详情、线程/cgroup、非特权/`pkexec` `nice` 调优、`SIGSTOP`/`SIGCONT` 挂起恢复）与通用多厂商 GPU/APU 分流及 Waydroid LXC cgroup v2 `cpuset.cpus` 绑核。
+  - Domain 6 内置 **零子进程网络 RX/TX 与物理盘 Read/Write + IOPS 双波形 (`resource_io.rs`，仅本子标签可见时激活)**、**可检索 PCIe/IOMMU/USB 硬件设备树与一键复制零 PII 脱敏 Markdown 诊断报告 (`device_tree.rs`)**、2 秒实时刷新任务管理器（`/proc/<pid>` 详情、线程/cgroup、非特权/`pkexec` `nice` 调优、`SIGSTOP`/`SIGCONT` 挂起恢复，以及 **零特权单进程 Disk I/O、有界 `/proc/<pid>/fd` 与 TCP/UDP 套接字检视**），以及通用多厂商 GPU/APU 分流、Waydroid LXC cgroup v2 `cpuset.cpus` 绑核与 **统一单应用启动配方 (`app_launch_profiles.json`)**。
+- **Flatpak 沙箱、实时容器与 Arch 镜像源测速（Domain 8 `PackagesSecurity`）**：
+  - `flatpak_containers.rs` 通过非特权 `flatpak override --user` 管理单应用网络/IPC/Wayland/X11/音频/GPU/设备/文件系统权限，并支持一键重置至上游默认而不触发 `pkexec`；同时提供 Live Docker/Podman 容器 `Start`/`Stop`/`Restart` + 80 行脱敏日志及 Waydroid Android 应用启动。
+  - `arch_mirrors_bundle.rs` 对 `/etc/pacman.d/mirrorlist` 执行有界 `curl` 延迟测速（离线环境平滑标注不可达）并在保留注释头前提下经备份 + Polkit 安全优选排序写回。
 
 ---
 
 ## 3. 隔离嵌套预览与 5 阶段 Chaos Monkey 测试
 
-开发调试或执行压测时，**严禁直接对正式宿主会话注入虚拟键鼠或高频洪水通知**。请始终使用 `niri/preview.kdl`（该配置刻意不加载 `conf/01-startup.kdl` 与本机边缘硬件覆盖，不会污染宿主 `systemd --user` 或正式 D-Bus 环境）：
+开发调试或执行压测时，**严禁直接对正式宿主会话注入虚拟键鼠或高频洪水通知**。请始终使用 `niri/preview.kdl`（该配置刻意不加载 `conf/01-startup.kdl` 与本机边缘硬件覆盖，不会污染宿主 `systemd --user` 或正式 D-Bus 环境）；`monkey` Stage 2 已涵盖 Omni-Ray 逐级 `Esc` 校验（首按 `KEY_ESC` 清空非空查询保持打开，次按关闭）及 `AxisSource::Wheel` 规范指针滚轮帧序，且 `selandia-shell` 通过 `pending_unmaps` 帧时钟守卫防止快速翻转表面时触发 EGL mid-frame unmap 死锁：
 
 ```bash
 # 1. 启动独立嵌套 Niri 预览窗口（内部 Mod 键自动映射为 Alt，按 Ctrl+Alt+Escape 退出）
