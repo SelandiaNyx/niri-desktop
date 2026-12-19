@@ -60,6 +60,11 @@ pub(crate) struct DndScheduleController {
     quiet_timer: RefCell<Option<glib::SourceId>>,
     pub config: RefCell<DndScheduleConfig>,
     pub quiet_auto_engaged: Cell<bool>,
+    /// Set when the user manually turns DND off while inside the active quiet-hours window;
+    /// auto-clears only once local time leaves the quiet window (or when the user re-enables DND
+    /// or changes the quiet-hours schedule).
+    pub quiet_manual_override: Cell<bool>,
+    last_observed_dnd: Cell<Option<bool>>,
     ephemeral: bool,
 }
 
@@ -76,6 +81,8 @@ impl DndScheduleController {
             quiet_timer: RefCell::new(None),
             config: RefCell::new(cfg),
             quiet_auto_engaged: Cell::new(false),
+            quiet_manual_override: Cell::new(false),
+            last_observed_dnd: Cell::new(None),
             ephemeral,
         }
     }
@@ -104,10 +111,18 @@ impl DndScheduleController {
         self.cancel_snooze();
         let Some(secs) = preset.duration_secs() else {
             self.quiet_auto_engaged.set(false);
+            if self
+                .config
+                .borrow()
+                .is_quiet_at_minute(current_minute_of_day())
+            {
+                self.quiet_manual_override.set(true);
+            }
             ensure_dnd_state(last_dnd_enabled.get(), false, ui_tx);
             return;
         };
 
+        self.quiet_manual_override.set(false);
         self.active_preset.set(Some(preset));
         ensure_dnd_state(last_dnd_enabled.get(), true, ui_tx);
 
@@ -127,11 +142,23 @@ impl DndScheduleController {
         *self.snooze_timer.borrow_mut() = Some(src);
     }
 
-    /// Notify controller when external DND state changes so manual disabling cancels snooze.
+    /// Notify controller when external DND state changes so manual disabling cancels snooze
+    /// and latches quiet-hours override until the quiet window exits.
     pub(crate) fn observe_dnd_state(&self, dnd_enabled: bool) {
+        self.observe_dnd_state_at(dnd_enabled, current_minute_of_day());
+    }
+
+    /// Deterministic clock-injected variant of [`Self::observe_dnd_state`].
+    pub(crate) fn observe_dnd_state_at(&self, dnd_enabled: bool, minute_of_day: u16) {
+        let prev = self.last_observed_dnd.replace(Some(dnd_enabled));
         if !dnd_enabled {
             self.cancel_snooze();
-            self.quiet_auto_engaged.set(false);
+            let was_active = self.quiet_auto_engaged.replace(false) || prev == Some(true);
+            if was_active && self.config.borrow().is_quiet_at_minute(minute_of_day) {
+                self.quiet_manual_override.set(true);
+            }
+        } else {
+            self.quiet_manual_override.set(false);
         }
     }
 
@@ -146,6 +173,7 @@ impl DndScheduleController {
             cfg.quiet_hours_enabled = !cfg.quiet_hours_enabled;
             cfg.clone()
         };
+        self.quiet_manual_override.set(false);
         self.persist_config_async(next_cfg.clone());
         self.sync_quiet_timer(last_dnd_enabled, ui_tx);
         self.evaluate_quiet_hours_now(&next_cfg, last_dnd_enabled.get(), ui_tx);
@@ -165,6 +193,7 @@ impl DndScheduleController {
             cfg.quiet_hours_enabled = true;
             cfg.clone()
         };
+        self.quiet_manual_override.set(false);
         self.persist_config_async(next_cfg.clone());
         self.sync_quiet_timer(last_dnd_enabled, ui_tx);
         self.evaluate_quiet_hours_now(&next_cfg, last_dnd_enabled.get(), ui_tx);
@@ -210,12 +239,30 @@ impl DndScheduleController {
         current_dnd: bool,
         ui_tx: &UnboundedSender<UiEvent>,
     ) {
-        let in_quiet = cfg.is_quiet_at_minute(current_minute_of_day());
-        if in_quiet && !current_dnd {
+        self.evaluate_quiet_hours_at(cfg, current_minute_of_day(), current_dnd, ui_tx);
+    }
+
+    /// Deterministic clock-injected quiet-hours evaluator respecting manual-override latching.
+    pub(crate) fn evaluate_quiet_hours_at(
+        &self,
+        cfg: &DndScheduleConfig,
+        minute_of_day: u16,
+        current_dnd: bool,
+        ui_tx: &UnboundedSender<UiEvent>,
+    ) {
+        let in_quiet = cfg.is_quiet_at_minute(minute_of_day);
+        if !in_quiet {
+            // Leaving the quiet window always clears any manual override latch so the next
+            // evening's quiet window re-arms automatically.
+            self.quiet_manual_override.set(false);
+            if self.quiet_auto_engaged.replace(false) && self.active_preset.get().is_none() {
+                ensure_dnd_state(current_dnd, false, ui_tx);
+            }
+            return;
+        }
+        if !current_dnd && !self.quiet_manual_override.get() {
             self.quiet_auto_engaged.set(true);
             ensure_dnd_state(current_dnd, true, ui_tx);
-        } else if !in_quiet && self.quiet_auto_engaged.replace(false) && self.active_preset.get().is_none() {
-            ensure_dnd_state(current_dnd, false, ui_tx);
         }
     }
 

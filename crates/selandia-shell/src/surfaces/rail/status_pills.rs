@@ -16,6 +16,8 @@
 //! - Hardware telemetry cells (`telemetry`) or SNI tray icons (`sni_tray_ui`).
 
 use std::cell::Cell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
@@ -64,7 +66,15 @@ pub(super) struct CenterZoneSection {
     pub activity_capsule: gtk4::Box,
     pub mpris_btn: gtk4::Button,
     pub perf_mode_badge: gtk4::Image,
+    pub dnd_dot: gtk4::Image,
+    pub mic_muted_dot: gtk4::Image,
     pub awake_dot: gtk4::Image,
+    capsule_sig: Cell<u64>,
+    last_dnd_visible: Cell<bool>,
+    last_mic_muted_visible: Cell<bool>,
+    last_awake_visible: Cell<bool>,
+    last_perf_visible: Cell<bool>,
+    last_mpris_visible: Cell<bool>,
 }
 
 /// End-zone Quick Controls Pod and System Actions Pod widgets.
@@ -74,6 +84,7 @@ pub(super) struct ControlsAndActionsSection {
     pub vol_btn: gtk4::Button,
     pub vol_icon: gtk4::Image,
     pub volume_state: Rc<Cell<(u16, bool)>>,
+    pub brightness_state: Rc<Cell<(u8, bool)>>,
     pub net_btn: gtk4::Button,
     pub net_icon: gtk4::Image,
     pub bt_btn: gtk4::Button,
@@ -123,6 +134,62 @@ pub(super) fn resolve_volume_scroll_step(
     } else {
         Some((next, effective_delta))
     }
+}
+
+/// Resolve a clamped discrete brightness scroll step (`±5%` per wheel notch) within `[5..=100]`
+/// so accidental scroll gestures can never black out the monitor. Returns `None` when hardware
+/// backlight control is unavailable, `|dy| < 0.05`, or already clamped at the bound.
+pub(super) fn resolve_brightness_scroll_step(
+    dy: f64,
+    current_percent: u8,
+    available: bool,
+) -> Option<(u8, i16)> {
+    if !available || dy.abs() < 0.05 {
+        return None;
+    }
+    let steps = if dy.abs() >= 1.0 {
+        dy.round().clamp(-4.0, 4.0) as i16
+    } else if dy > 0.0 {
+        1
+    } else {
+        -1
+    };
+    let raw_delta = -steps * 5;
+    let cur = i32::from(current_percent).clamp(5, 100);
+    let next = (cur + i32::from(raw_delta)).clamp(5, 100) as u8;
+    let effective_delta = (i32::from(next) - i32::from(current_percent)) as i16;
+    if effective_delta == 0 {
+        None
+    } else {
+        Some((next, effective_delta))
+    }
+}
+
+/// Compute a deterministic hash covering every visible state input of the Center Activity Capsule
+/// so unchanged ticks perform zero GTK property/tooltip mutations or relayouts.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compute_activity_capsule_sig(
+    loc: UiLocale,
+    dnd_enabled: bool,
+    mic_muted: bool,
+    idle_inhibited: bool,
+    perf_mode: PerfMode,
+    mpris_visible: bool,
+    mpris_playing: bool,
+    mpris_title: &str,
+    mpris_artist: &str,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    loc.as_code().hash(&mut hasher);
+    dnd_enabled.hash(&mut hasher);
+    mic_muted.hash(&mut hasher);
+    idle_inhibited.hash(&mut hasher);
+    (perf_mode as u8).hash(&mut hasher);
+    mpris_visible.hash(&mut hasher);
+    mpris_playing.hash(&mut hasher);
+    mpris_title.hash(&mut hasher);
+    mpris_artist.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Build the Center Zone (`clock_btn`, `record_pill_btn`, `activity_capsule`).
@@ -205,12 +272,24 @@ pub(super) fn build_center_zone(
     perf_mode_badge.set_pixel_size(16);
     perf_mode_badge.set_visible(false);
 
+    let dnd_dot = gtk4::Image::from_icon_name("notifications-disabled-symbolic");
+    dnd_dot.add_css_class("nyx-badge-warn");
+    dnd_dot.set_pixel_size(12);
+    dnd_dot.set_visible(false);
+
+    let mic_muted_dot = gtk4::Image::from_icon_name("microphone-disabled-symbolic");
+    mic_muted_dot.add_css_class("error");
+    mic_muted_dot.set_pixel_size(12);
+    mic_muted_dot.set_visible(false);
+
     let awake_dot = gtk4::Image::from_icon_name("weather-clear-symbolic");
     awake_dot.set_pixel_size(12);
     awake_dot.set_visible(false);
 
     activity_capsule.append(&mpris_btn);
     activity_capsule.append(&perf_mode_badge);
+    activity_capsule.append(&dnd_dot);
+    activity_capsule.append(&mic_muted_dot);
     activity_capsule.append(&awake_dot);
     activity_capsule.set_visible(false);
 
@@ -226,7 +305,15 @@ pub(super) fn build_center_zone(
         activity_capsule,
         mpris_btn,
         perf_mode_badge,
+        dnd_dot,
+        mic_muted_dot,
         awake_dot,
+        capsule_sig: Cell::new(0),
+        last_dnd_visible: Cell::new(false),
+        last_mic_muted_visible: Cell::new(false),
+        last_awake_visible: Cell::new(false),
+        last_perf_visible: Cell::new(false),
+        last_mpris_visible: Cell::new(false),
     }
 }
 
@@ -243,6 +330,10 @@ pub(super) fn build_controls_and_actions(
     let volume_state = Rc::new(Cell::new((
         model.snapshot.audio_volume_percent,
         model.audio.overamp_enabled,
+    )));
+    let brightness_state = Rc::new(Cell::new((
+        model.snapshot.brightness_percent,
+        model.brightness_available,
     )));
 
     // Volume button
@@ -433,12 +524,34 @@ pub(super) fn build_controls_and_actions(
     );
     actions_pod.append(&ai_btn);
 
-    // Quick Control Deck trigger
+    // Quick Control Deck trigger (with discrete clamped `±5%` brightness scroll when available)
     let deck_btn = build_surface_toggle_btn(
         resolve_first_available_icon(&["view-grid-symbolic", "view-app-grid-symbolic"]),
         ShellSurface::QuickDeck,
         ui_tx,
     );
+    {
+        let tx = ui_tx.clone();
+        let bright_state = Rc::clone(&brightness_state);
+        let scroll = gtk4::EventControllerScroll::new(
+            gtk4::EventControllerScrollFlags::VERTICAL
+                | gtk4::EventControllerScrollFlags::DISCRETE,
+        );
+        scroll.connect_scroll(move |_, _dx, dy| {
+            let (cur_b, available) = bright_state.get();
+            if let Some((next_b, delta)) = resolve_brightness_scroll_step(dy, cur_b, available) {
+                bright_state.set((next_b, available));
+                let _ = tx.send(UiEvent::StepBrightness(delta));
+                return glib::Propagation::Stop;
+            }
+            if available && dy.abs() >= 0.05 {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        deck_btn.add_controller(scroll);
+    }
     actions_pod.append(&deck_btn);
 
     // Power overlay button
@@ -455,6 +568,7 @@ pub(super) fn build_controls_and_actions(
         vol_btn,
         vol_icon,
         volume_state,
+        brightness_state,
         net_btn,
         net_icon,
         bt_btn,
@@ -524,10 +638,33 @@ impl CenterZoneSection {
         );
     }
 
-    pub fn sync_activity_capsule(&self, model: &ShellModel, loc: UiLocale) {
-        let awake_tip = tr(loc, "常亮防休眠已开启", "Stay Awake Enabled");
-        self.awake_dot.set_tooltip_text(Some(awake_tip));
+    /// Fast `O(1)` update of just the DND micro-status indicator inside the Activity Capsule.
+    pub fn sync_dnd_indicator(&self, dnd_enabled: bool, loc: UiLocale) {
+        if self.last_dnd_visible.get() == dnd_enabled
+            && self.dnd_dot.tooltip_text().is_some()
+        {
+            return;
+        }
+        self.last_dnd_visible.set(dnd_enabled);
+        self.capsule_sig.set(0); // Force full capsule resync on next `sync_activity_capsule`
+        set_accessible_tooltip(
+            &self.dnd_dot,
+            tr(loc, "勿扰模式已开启", "Do Not Disturb Enabled"),
+        );
+        self.dnd_dot.set_visible(dnd_enabled);
+        self.update_capsule_visibility();
+    }
 
+    fn update_capsule_visibility(&self) {
+        let any = self.last_mpris_visible.get()
+            || self.last_perf_visible.get()
+            || self.last_dnd_visible.get()
+            || self.last_mic_muted_visible.get()
+            || self.last_awake_visible.get();
+        self.activity_capsule.set_visible(any);
+    }
+
+    pub fn sync_activity_capsule(&self, model: &ShellModel, loc: UiLocale) {
         let mpris_playing = model
             .mpris
             .as_ref()
@@ -538,6 +675,43 @@ impl CenterZoneSection {
                 MprisPlaybackStatus::Playing | MprisPlaybackStatus::Paused
             )
         });
+        let (mpris_title, mpris_artist) = model
+            .mpris
+            .as_ref()
+            .map_or(("", ""), |t| (t.title.as_str(), t.artist.as_str()));
+        let dnd_enabled = model.snapshot.dnd_enabled;
+        let mic_muted = model.snapshot.mic_muted;
+        let idle_inhibited = model.snapshot.idle_inhibited;
+
+        let sig = compute_activity_capsule_sig(
+            loc,
+            dnd_enabled,
+            mic_muted,
+            idle_inhibited,
+            model.snapshot.perf_mode,
+            mpris_visible,
+            mpris_playing,
+            mpris_title,
+            mpris_artist,
+        );
+        if self.capsule_sig.get() == sig {
+            return;
+        }
+        self.capsule_sig.set(sig);
+
+        set_accessible_tooltip(
+            &self.dnd_dot,
+            tr(loc, "勿扰模式已开启", "Do Not Disturb Enabled"),
+        );
+        set_accessible_tooltip(
+            &self.mic_muted_dot,
+            tr(loc, "麦克风已静音", "Microphone Muted"),
+        );
+        set_accessible_tooltip(
+            &self.awake_dot,
+            tr(loc, "常亮防休眠已开启", "Stay Awake Enabled"),
+        );
+
         self.mpris_btn.set_icon_name(if mpris_playing {
             "media-playback-pause-symbolic"
         } else {
@@ -565,9 +739,16 @@ impl CenterZoneSection {
         self.perf_mode_badge
             .set_tooltip_text(Some(model.snapshot.perf_mode.label(loc)));
         self.perf_mode_badge.set_visible(show_perf_badge);
-        self.awake_dot.set_visible(model.snapshot.idle_inhibited);
-        self.activity_capsule
-            .set_visible(mpris_visible || show_perf_badge || model.snapshot.idle_inhibited);
+        self.dnd_dot.set_visible(dnd_enabled);
+        self.mic_muted_dot.set_visible(mic_muted);
+        self.awake_dot.set_visible(idle_inhibited);
+
+        self.last_mpris_visible.set(mpris_visible);
+        self.last_perf_visible.set(show_perf_badge);
+        self.last_dnd_visible.set(dnd_enabled);
+        self.last_mic_muted_visible.set(mic_muted);
+        self.last_awake_visible.set(idle_inhibited);
+        self.update_capsule_visibility();
     }
 }
 
@@ -633,7 +814,11 @@ impl ControlsAndActionsSection {
     /// Synchronize Volume, Network, Bluetooth, Wireless Battery, Perf Mode, Notifications,
     /// and AI / Deck / Power action buttons from `model`.
     pub fn sync_from_model(&self, model: &ShellModel, loc: UiLocale) {
-        self.sync_action_tooltips(loc);
+        self.brightness_state.set((
+            model.snapshot.brightness_percent,
+            model.brightness_available,
+        ));
+        self.sync_action_tooltips(model, loc);
         self.sync_volume_pill(model, loc);
         self.sync_network_pill(model, loc);
         self.sync_bluetooth_pill(model, loc);
@@ -645,7 +830,7 @@ impl ControlsAndActionsSection {
         );
     }
 
-    fn sync_action_tooltips(&self, loc: UiLocale) {
+    fn sync_action_tooltips(&self, model: &ShellModel, loc: UiLocale) {
         set_accessible_tooltip(
             &self.notif_btn,
             tr(
@@ -655,7 +840,22 @@ impl ControlsAndActionsSection {
             ),
         );
         set_accessible_tooltip(&self.ai_btn, tr(loc, "AI 智能助手 (Mod+A)", "AI Assistant (Mod+A)"));
-        set_accessible_tooltip(&self.deck_btn, tr(loc, "快捷控制舱", "Quick Control Deck"));
+        let deck_tip = if model.brightness_available {
+            match loc {
+                UiLocale::ZhCn => {
+                    format!("快捷控制舱 · 亮度 {}% · 滚轮调节", model.snapshot.brightness_percent)
+                }
+                UiLocale::EnUs => {
+                    format!(
+                        "Quick Control Deck · Brightness {}% · Scroll to adjust",
+                        model.snapshot.brightness_percent
+                    )
+                }
+            }
+        } else {
+            tr(loc, "快捷控制舱", "Quick Control Deck").to_string()
+        };
+        set_accessible_tooltip(&self.deck_btn, &deck_tip);
         set_accessible_tooltip(
             &self.power_btn,
             tr(

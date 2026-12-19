@@ -362,9 +362,11 @@ impl NyxRailSurface {
         );
     }
 
-    /// Fast `O(1)` update of the notification unread counter & DND icon during high-rate D-Bus bursts.
+    /// Fast `O(1)` update of the notification unread counter, DND icon, and DND capsule indicator during high-rate D-Bus bursts.
     pub fn sync_notification_badge(&self, unread: u32, dnd_enabled: bool) {
         self.controls.sync_notification_badge(unread, dnd_enabled);
+        self.center
+            .sync_dnd_indicator(dnd_enabled, self.locale.get());
         self.host.sync_dynamic_offsets();
     }
 
