@@ -283,6 +283,7 @@ pub enum UiEvent {
     },
     TogglePerfAuto,
     SetPerfAuto(bool),
+    ApplyDesktopMode(String),
     ToggleDnd,
     ToggleIdleInhibit,
     CycleArchetypeTheme,

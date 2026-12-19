@@ -1,9 +1,10 @@
 //! Unified OS Command & All-in-One Studio Settings Catalog for Omni-Ray (`Super+Space`).
 //!
 //! ## What This Module Owns
-//! - Static definitions of **16 Instant OS Actions** ([`OS_ACTIONS`]) executable directly over the
-//!   existing `selandia-shell` [`UiEvent`] bus, with live runtime state badges (`DND`, `Night Light`,
-//!   `Dark/Light`, `Perf Mode`, `Audio Mute`, `Rail Style`, etc.).
+//! - Static definitions of **21 Instant OS Actions** ([`OS_ACTIONS`]) executable directly over the
+//!   existing `selandia-shell` [`UiEvent`] bus, including 5 direct Desktop Mode actions (`Focus`,
+//!   `Gaming`, `Presentation`, `Eco`, `Restore Previous Mode`) with live runtime state badges (`DND`,
+//!   `Night Light`, `Dark/Light`, `Perf Mode`, `Audio Mute`, `Rail Style`, active Desktop Mode).
 //! - Static definitions of **88 Deep Studio Settings Entries** ([`STUDIO_SETTINGS`]) covering `Home`
 //!   plus all 10 Studio control domains and Wave 1–6 subtab cards (`card_id` anchors verified 1:1
 //!   against `selandia-studio::search_jump`).
@@ -23,6 +24,7 @@
 
 use selandia_design::validate_single_language_copy;
 use selandia_ipc::{PerfMode, RailStyle, ShellSurface, StudioTab, SurfaceAction, UiLocale, is_valid_studio_card_id};
+use selandia_sys::desktop_modes::{DesktopModeProfile, load_desktop_mode_snapshot};
 
 use crate::state::{PowerActionKind, ShellModel, UiEvent};
 
@@ -33,6 +35,11 @@ pub(crate) enum OsActionKind {
     ReloadTheme,
     ToggleDarkLight,
     CyclePerfMode,
+    FocusMode,
+    GamingMode,
+    PresentationMode,
+    EcoMode,
+    UndoDesktopMode,
     ToggleDnd,
     ToggleNightLight,
     ToggleIdleInhibit,
@@ -93,6 +100,11 @@ impl OsActionEntry {
             },
             OsActionKind::ToggleDarkLight => UiEvent::ToggleDarkLight,
             OsActionKind::CyclePerfMode => UiEvent::CyclePerfMode,
+            OsActionKind::FocusMode => UiEvent::ApplyDesktopMode("focus".to_string()),
+            OsActionKind::GamingMode => UiEvent::ApplyDesktopMode("gaming".to_string()),
+            OsActionKind::PresentationMode => UiEvent::ApplyDesktopMode("presentation".to_string()),
+            OsActionKind::EcoMode => UiEvent::ApplyDesktopMode("eco".to_string()),
+            OsActionKind::UndoDesktopMode => UiEvent::ApplyDesktopMode("undo".to_string()),
             OsActionKind::ToggleDnd => UiEvent::ToggleDnd,
             OsActionKind::ToggleNightLight => UiEvent::ToggleNightLight,
             OsActionKind::ToggleIdleInhibit => UiEvent::ToggleIdleInhibit,
@@ -181,9 +193,60 @@ impl OsActionEntry {
                 RailStyle::FloatingIslands => "Islands",
                 RailStyle::UnifiedSpine => "Spine",
             }),
+            (
+                OsActionKind::FocusMode
+                | OsActionKind::GamingMode
+                | OsActionKind::PresentationMode
+                | OsActionKind::EcoMode
+                | OsActionKind::UndoDesktopMode,
+                _,
+            ) => {
+                // Keep ephemeral unit tests and Chaos Monkey runs free of host state-file I/O.
+                if model.ephemeral {
+                    return None;
+                }
+                let active = load_desktop_mode_snapshot().map(|s| s.active_mode);
+                desktop_mode_live_badge_for_active(self.kind, active, locale)
+            }
             _ => None,
         }
     }
+}
+
+/// Map a Desktop Mode OS action and persisted snapshot profile to a strict single-language live
+/// state badge without touching the filesystem directly (shared by live queries and unit tests).
+pub(crate) fn desktop_mode_live_badge_for_active(
+    kind: OsActionKind,
+    active: Option<DesktopModeProfile>,
+    locale: UiLocale,
+) -> Option<&'static str> {
+    let target_profile = match kind {
+        OsActionKind::FocusMode => Some(DesktopModeProfile::Focus),
+        OsActionKind::GamingMode => Some(DesktopModeProfile::Gaming),
+        OsActionKind::PresentationMode => Some(DesktopModeProfile::Presentation),
+        OsActionKind::EcoMode => Some(DesktopModeProfile::Eco),
+        _ => None,
+    };
+    if let Some(profile) = target_profile {
+        return (active == Some(profile)).then_some(match locale {
+            UiLocale::ZhCn => "当前启用",
+            UiLocale::EnUs => "Active",
+        });
+    }
+    if kind == OsActionKind::UndoDesktopMode {
+        let active = active?;
+        return Some(match (active, locale) {
+            (DesktopModeProfile::Focus, UiLocale::ZhCn) => "撤销专注",
+            (DesktopModeProfile::Gaming, UiLocale::ZhCn) => "撤销游戏",
+            (DesktopModeProfile::Presentation, UiLocale::ZhCn) => "撤销演示",
+            (DesktopModeProfile::Eco, UiLocale::ZhCn) => "撤销省电",
+            (DesktopModeProfile::Focus, UiLocale::EnUs) => "Undo Focus",
+            (DesktopModeProfile::Gaming, UiLocale::EnUs) => "Undo Gaming",
+            (DesktopModeProfile::Presentation, UiLocale::EnUs) => "Undo Present",
+            (DesktopModeProfile::Eco, UiLocale::EnUs) => "Undo Eco",
+        });
+    }
+    None
 }
 
 /// Static descriptor for a deep-jump All-in-One Studio setting card entry in Omni-Ray.
@@ -219,7 +282,7 @@ impl StudioSettingEntry {
     }
 }
 
-/// 16 Instant OS Actions executable directly from Omni-Ray (`>` or normal search).
+/// 21 Instant OS Actions executable directly from Omni-Ray (`>` or normal search).
 pub(crate) const OS_ACTIONS: &[OsActionEntry] = &[
     OsActionEntry {
         id: "action-lock-screen",
@@ -264,6 +327,61 @@ pub(crate) const OS_ACTIONS: &[OsActionEntry] = &[
         subtitle_zh: "依次切换节能、均衡、性能与游戏四档硬件调度策略",
         subtitle_en: "Cycle through Eco, Balanced, Performance, and Gaming profiles",
         keywords: "perf performance cycle eco balanced gaming mode 性能模式 切换性能 节能 游戏",
+    },
+    OsActionEntry {
+        id: "action-mode-focus",
+        kind: OsActionKind::FocusMode,
+        icon_name: "weather-clear-night-symbolic",
+        shortcut_hint: None,
+        title_zh: "专注模式",
+        title_en: "Focus Mode",
+        subtitle_zh: "开启勿扰与暖光护眼，收起侧栏遥测并保持均衡性能",
+        subtitle_en: "Enable DND and warm Night Light, hide rail telemetry, and use Balanced power",
+        keywords: "focus mode work study scene dnd 专注 专注模式 工作 学习 场景模式 勿扰",
+    },
+    OsActionEntry {
+        id: "action-mode-gaming",
+        kind: OsActionKind::GamingMode,
+        icon_name: "input-gaming-symbolic",
+        shortcut_hint: None,
+        title_zh: "游戏模式",
+        title_en: "Gaming Mode",
+        subtitle_zh: "切换游戏性能档位，开启勿扰与防休眠并自动隐藏侧栏",
+        subtitle_en: "Switch to Gaming power, enable DND and idle inhibit, and hide the rail",
+        keywords: "gaming mode game scene perf dnd 游戏 游戏模式 电竞 场景模式",
+    },
+    OsActionEntry {
+        id: "action-mode-presentation",
+        kind: OsActionKind::PresentationMode,
+        icon_name: "video-display-symbolic",
+        shortcut_hint: None,
+        title_zh: "演示模式",
+        title_en: "Presentation Mode",
+        subtitle_zh: "开启勿扰与保持唤醒，关闭暖光并隐藏遥测便于投屏分享",
+        subtitle_en: "Enable DND and idle inhibit, turn off Night Light, and hide telemetry for sharing",
+        keywords: "presentation mode present meeting screen share scene 演示 演示模式 投屏 会议 场景模式",
+    },
+    OsActionEntry {
+        id: "action-mode-eco",
+        kind: OsActionKind::EcoMode,
+        icon_name: "power-profile-power-saver-symbolic",
+        shortcut_hint: None,
+        title_zh: "节能模式",
+        title_en: "Eco Mode",
+        subtitle_zh: "切换节能性能档位，开启暖光护眼并允许自动休眠延长续航",
+        subtitle_en: "Switch to Eco power, enable warm Night Light, and allow auto-sleep for battery",
+        keywords: "eco mode saver battery power scene 节能 节能模式 省电 省电模式 续航 场景模式",
+    },
+    OsActionEntry {
+        id: "action-mode-undo",
+        kind: OsActionKind::UndoDesktopMode,
+        icon_name: "edit-undo-symbolic",
+        shortcut_hint: None,
+        title_zh: "恢复先前场景模式",
+        title_en: "Restore Previous Mode",
+        subtitle_zh: "回退当前桌面场景，恢复切换前的勿扰、夜览与性能状态",
+        subtitle_en: "Undo active scene mode and restore previous DND, Night Light, and power state",
+        keywords: "undo restore previous mode reset scene 恢复 恢复先前 撤销 撤销模式 场景模式 还原",
     },
     OsActionEntry {
         id: "action-toggle-dnd",
@@ -1441,6 +1559,215 @@ mod tests {
         for loc in UiLocale::ALL {
             assert_eq!(validate_single_language_copy(loc, entry.title(loc)), Ok(()));
             assert_eq!(validate_single_language_copy(loc, entry.subtitle(loc)), Ok(()));
+        }
+    }
+
+    #[test]
+    fn desktop_mode_os_actions_count_titles_and_ui_events_match_spec() {
+        assert_eq!(
+            OS_ACTIONS.len(),
+            21,
+            "expected 21 OS actions (16 existing + 5 Desktop Mode actions)"
+        );
+
+        let expected = [
+            (
+                OsActionKind::FocusMode,
+                "action-mode-focus",
+                "专注模式",
+                "Focus Mode",
+                "focus",
+            ),
+            (
+                OsActionKind::GamingMode,
+                "action-mode-gaming",
+                "游戏模式",
+                "Gaming Mode",
+                "gaming",
+            ),
+            (
+                OsActionKind::PresentationMode,
+                "action-mode-presentation",
+                "演示模式",
+                "Presentation Mode",
+                "presentation",
+            ),
+            (
+                OsActionKind::EcoMode,
+                "action-mode-eco",
+                "节能模式",
+                "Eco Mode",
+                "eco",
+            ),
+            (
+                OsActionKind::UndoDesktopMode,
+                "action-mode-undo",
+                "恢复先前场景模式",
+                "Restore Previous Mode",
+                "undo",
+            ),
+        ];
+
+        for (kind, id, title_zh, title_en, action_slug) in expected {
+            let entry = OS_ACTIONS
+                .iter()
+                .find(|a| a.kind == kind)
+                .unwrap_or_else(|| panic!("missing OS_ACTIONS entry for {kind:?}"));
+            assert_eq!(entry.id, id);
+            assert_eq!(entry.title(UiLocale::ZhCn), title_zh);
+            assert_eq!(entry.title(UiLocale::EnUs), title_en);
+            match entry.to_ui_event(UiLocale::ZhCn, RailStyle::FloatingIslands) {
+                UiEvent::ApplyDesktopMode(got) => assert_eq!(got, action_slug),
+                _ => panic!("expected UiEvent::ApplyDesktopMode({action_slug}) for {kind:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_mode_actions_are_found_by_bilingual_palette_queries() {
+        use crate::surfaces::omniray::query_engine::{OmniItem, query_command_palette_only};
+
+        let cases = [
+            ("focus", OsActionKind::FocusMode),
+            ("gaming", OsActionKind::GamingMode),
+            ("presentation", OsActionKind::PresentationMode),
+            ("eco", OsActionKind::EcoMode),
+            ("undo", OsActionKind::UndoDesktopMode),
+            ("专注", OsActionKind::FocusMode),
+            ("游戏", OsActionKind::GamingMode),
+            ("演示", OsActionKind::PresentationMode),
+            ("节能", OsActionKind::EcoMode),
+            ("恢复", OsActionKind::UndoDesktopMode),
+        ];
+
+        for (query, expected_kind) in cases {
+            let hits = query_command_palette_only(query);
+            assert!(
+                hits.iter().any(|item| matches!(
+                    item,
+                    OmniItem::OsAction(a, _) if a.kind == expected_kind
+                )),
+                "palette query '{query}' failed to surface {expected_kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_mode_actions_enforce_strict_single_language_copy_and_live_badges() {
+        let mode_kinds = [
+            OsActionKind::FocusMode,
+            OsActionKind::GamingMode,
+            OsActionKind::PresentationMode,
+            OsActionKind::EcoMode,
+            OsActionKind::UndoDesktopMode,
+        ];
+
+        for kind in mode_kinds {
+            let entry = OS_ACTIONS.iter().find(|a| a.kind == kind).unwrap();
+            for loc in UiLocale::ALL {
+                assert_eq!(validate_single_language_copy(loc, entry.title(loc)), Ok(()));
+                assert_eq!(validate_single_language_copy(loc, entry.subtitle(loc)), Ok(()));
+                assert_eq!(validate_single_language_copy(loc, entry.badge(loc)), Ok(()));
+            }
+        }
+
+        let active_states = [
+            None,
+            Some(DesktopModeProfile::Focus),
+            Some(DesktopModeProfile::Gaming),
+            Some(DesktopModeProfile::Presentation),
+            Some(DesktopModeProfile::Eco),
+        ];
+        for active in active_states {
+            for kind in mode_kinds {
+                for loc in UiLocale::ALL {
+                    if let Some(badge) = desktop_mode_live_badge_for_active(kind, active, loc) {
+                        assert_eq!(
+                            validate_single_language_copy(loc, badge),
+                            Ok(()),
+                            "live badge '{badge}' failed purity for {kind:?} active={active:?} loc={loc:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_mode_live_badge_highlights_active_mode_and_undo_label() {
+        assert_eq!(
+            desktop_mode_live_badge_for_active(OsActionKind::FocusMode, None, UiLocale::ZhCn),
+            None
+        );
+        assert_eq!(
+            desktop_mode_live_badge_for_active(
+                OsActionKind::UndoDesktopMode,
+                None,
+                UiLocale::EnUs
+            ),
+            None
+        );
+
+        assert_eq!(
+            desktop_mode_live_badge_for_active(
+                OsActionKind::GamingMode,
+                Some(DesktopModeProfile::Gaming),
+                UiLocale::ZhCn
+            ),
+            Some("当前启用")
+        );
+        assert_eq!(
+            desktop_mode_live_badge_for_active(
+                OsActionKind::GamingMode,
+                Some(DesktopModeProfile::Gaming),
+                UiLocale::EnUs
+            ),
+            Some("Active")
+        );
+        assert_eq!(
+            desktop_mode_live_badge_for_active(
+                OsActionKind::FocusMode,
+                Some(DesktopModeProfile::Gaming),
+                UiLocale::EnUs
+            ),
+            None
+        );
+        assert_eq!(
+            desktop_mode_live_badge_for_active(
+                OsActionKind::UndoDesktopMode,
+                Some(DesktopModeProfile::Presentation),
+                UiLocale::ZhCn
+            ),
+            Some("撤销演示")
+        );
+        assert_eq!(
+            desktop_mode_live_badge_for_active(
+                OsActionKind::UndoDesktopMode,
+                Some(DesktopModeProfile::Presentation),
+                UiLocale::EnUs
+            ),
+            Some("Undo Present")
+        );
+    }
+
+    #[test]
+    fn desktop_mode_live_state_badge_skips_host_disk_in_ephemeral_models() {
+        use selandia_sys::{StateStore, UserDesktopState};
+
+        let store = StateStore::open_in_memory().unwrap();
+        let model = ShellModel::new(true, store, UserDesktopState::default());
+        assert!(model.ephemeral);
+        for kind in [
+            OsActionKind::FocusMode,
+            OsActionKind::GamingMode,
+            OsActionKind::PresentationMode,
+            OsActionKind::EcoMode,
+            OsActionKind::UndoDesktopMode,
+        ] {
+            let entry = OS_ACTIONS.iter().find(|a| a.kind == kind).unwrap();
+            for loc in UiLocale::ALL {
+                assert_eq!(entry.live_state_badge(&model, loc), None);
+            }
         }
     }
 }
