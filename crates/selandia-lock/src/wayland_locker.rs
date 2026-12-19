@@ -35,7 +35,8 @@ use wayland_client::protocol::{
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
 
 use crate::renderer::{
-    AuthVisualState, BackdropCache, LockFrameParams, load_wallpaper_pixbuf, render_into_shm_buffer,
+    AuthVisualState, BackdropCache, LockFrameParams, load_wallpaper_pixbuf,
+    render_into_shm_buffer_with_detail, sanitize_pam_error_message,
 };
 use crate::security::{LockAuthError, SecretPasswordBuffer, authenticate_current_user};
 use crate::state_loader::{ClockSnapshot, load_visual_config};
@@ -95,8 +96,14 @@ impl ShmBufferSlot {
             .checked_mul(height as usize)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SHM size overflow"))?;
 
-        // SAFETY: `memfd_create` creates an anonymous RAM-backed file with `MFD_CLOEXEC`.
-        let raw_fd = unsafe { libc::memfd_create(c"selandia-lock-shm".as_ptr(), libc::MFD_CLOEXEC) };
+        // SAFETY: `memfd_create` creates an anonymous RAM-backed file with `MFD_CLOEXEC` and
+        // `MFD_ALLOW_SEALING` so we can lock down buffer resizing (`SIGBUS` defense).
+        let raw_fd = unsafe {
+            libc::memfd_create(
+                c"selandia-lock-shm".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
         if raw_fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -105,6 +112,19 @@ impl ShmBufferSlot {
 
         // SAFETY: Size the anonymous SHM file to exact `byte_len`.
         if unsafe { libc::ftruncate(fd.as_raw_fd(), byte_len as libc::off_t) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Seal against shrink/grow (never `F_SEAL_WRITE` because we re-render frames into this
+        // writable `MAP_SHARED` triple-buffer slot without reallocating on every redraw).
+        // SAFETY: `fd` was created with `MFD_ALLOW_SEALING` and is not resized after `ftruncate`.
+        if unsafe {
+            libc::fcntl(
+                fd.as_raw_fd(),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL,
+            )
+        } < 0
+        {
             return Err(io::Error::last_os_error());
         }
 
@@ -276,6 +296,7 @@ struct LockerState {
     verifying_char_count: usize,
     failed_attempts: u32,
     error_started: Option<Instant>,
+    last_error_message: Option<String>,
     start_instant: Instant,
     needs_redraw: bool,
 
@@ -530,7 +551,12 @@ impl LockerState {
             locale: self.locale,
         };
 
-        if let Err(err) = render_into_shm_buffer(slot.as_mut_slice(), backdrop, &params) {
+        if let Err(err) = render_into_shm_buffer_with_detail(
+            slot.as_mut_slice(),
+            backdrop,
+            &params,
+            self.last_error_message.as_deref(),
+        ) {
             tracing::error!(error = %err, "failed to paint lockscreen SHM buffer");
             return;
         }
@@ -556,6 +582,7 @@ impl LockerState {
         let char_count = self.password.char_count();
         let mut secret_guard = ZeroizeVecOnDrop(self.password.take_secret_bytes());
         self.error_started = None;
+        self.last_error_message = None;
         self.verifying = true;
         self.verifying_started = Some(Instant::now());
         self.verifying_char_count = char_count;
@@ -563,7 +590,7 @@ impl LockerState {
 
         let tx = self.pam_tx.clone();
         let wake_fd = Arc::clone(&self.pam_wakeup_write);
-        let _ = thread::Builder::new()
+        if let Err(err) = thread::Builder::new()
             .name("selandia-lock-pam".to_string())
             .spawn(move || {
                 let res = match authenticate_current_user(&mut secret_guard.0) {
@@ -577,7 +604,28 @@ impl LockerState {
                 unsafe {
                     let _ = libc::write(wake_fd.as_raw_fd(), one.as_ptr().cast::<libc::c_void>(), 1);
                 }
-            });
+            })
+        {
+            // Recover immediately so a thread-spawn failure (e.g., EAGAIN / RLIMIT_NPROC) NEVER
+            // leaves `self.verifying = true` forever (permanent lockscreen wedge). Note that
+            // `secret_guard` was moved into the closure or dropped on `Err`; if spawn failed it
+            // stays owned by this scope and is zeroized immediately on return.
+            tracing::error!(error = %err, "failed to spawn PAM verification worker thread");
+            self.recover_from_pam_spawn_failure(&err);
+        }
+    }
+
+    /// Reset verifying state and surface a sanitized, single-language error when the PAM worker
+    /// thread cannot be spawned so the user can retry unlocking without restarting the session.
+    fn recover_from_pam_spawn_failure(&mut self, err: &io::Error) {
+        self.verifying = false;
+        self.verifying_started = None;
+        self.verifying_char_count = 0;
+        self.xkb.reset_compose();
+        self.error_started = Some(Instant::now());
+        let raw = format!("failed to spawn selandia-lock-pam thread: {}", err.kind());
+        self.last_error_message = sanitize_pam_error_message(self.locale, &raw);
+        self.needs_redraw = true;
     }
 
     /// Apply a completed PAM worker result to `LockerState`, returning `true` when authenticated.
@@ -589,11 +637,14 @@ impl LockerState {
         match msg {
             PamResultMsg::Authenticated => {
                 self.password.clear();
+                self.last_error_message = None;
                 true
             }
-            PamResultMsg::Rejected(_err) => {
+            PamResultMsg::Rejected(err) => {
                 self.failed_attempts = self.failed_attempts.saturating_add(1);
                 self.error_started = Some(Instant::now());
+                self.last_error_message =
+                    sanitize_pam_error_message(self.locale, &err.to_string());
                 self.needs_redraw = true;
                 false
             }
@@ -660,6 +711,7 @@ pub fn run_wayland_session_locker_with_locale(
         verifying_char_count: 0,
         failed_attempts: 0,
         error_started: None,
+        last_error_message: None,
         start_instant: Instant::now(),
         needs_redraw: false,
         pam_tx,
@@ -1178,12 +1230,14 @@ impl LockerState {
         match self.xkb.translate_key_press(key) {
             KeyPressAction::Submit => {
                 self.error_started = None;
+                self.last_error_message = None;
                 self.held_backspace_key = None;
                 self.held_backspace_since = None;
                 self.submit_password();
             }
             KeyPressAction::Clear => {
                 self.error_started = None;
+                self.last_error_message = None;
                 self.held_backspace_key = None;
                 self.held_backspace_since = None;
                 self.xkb.reset_compose();
@@ -1192,6 +1246,7 @@ impl LockerState {
             }
             KeyPressAction::Backspace => {
                 self.error_started = None;
+                self.last_error_message = None;
                 self.held_backspace_key = Some(key);
                 self.held_backspace_since = Some(Instant::now());
                 self.last_backspace_repeat = None;
@@ -1200,6 +1255,7 @@ impl LockerState {
             }
             KeyPressAction::InsertText(mut text) => {
                 self.error_started = None;
+                self.last_error_message = None;
                 let changed = self.password.push_utf8(&text);
                 // Zeroize temporary decoded UTF-8 string immediately.
                 // SAFETY: Zeroing valid UTF-8 bytes yields valid NUL UTF-8 bytes.
@@ -1270,6 +1326,7 @@ mod tests {
             verifying_char_count: 0,
             failed_attempts: 0,
             error_started: None,
+            last_error_message: None,
             start_instant: Instant::now(),
             needs_redraw: false,
             pam_tx,
@@ -1464,5 +1521,40 @@ mod tests {
 
         // Fail-closed `Drop` clears any active outputs, session_lock (without unlocking), and password bytes.
         drop(state);
+    }
+
+    #[test]
+    fn pam_spawn_failure_recovers_verifying_flag_and_surfaces_safe_error_message() {
+        let mut xkb = XkbKeyboardState::new().unwrap();
+        assert!(xkb.load_default_rmlvo());
+        let (mut state, _pam_rx) = make_test_locker_state(xkb);
+        state.verifying = true;
+        state.verifying_started = Some(Instant::now());
+        state.verifying_char_count = 7;
+
+        let err = io::Error::new(io::ErrorKind::WouldBlock, "EAGAIN");
+        state.recover_from_pam_spawn_failure(&err);
+        assert!(!state.verifying);
+        assert!(state.verifying_started.is_none());
+        assert_eq!(state.verifying_char_count, 0);
+        assert!(state.error_started.is_some());
+        assert!(state.needs_redraw);
+        assert!(state.last_error_message.is_some());
+
+        // Actionable PAM rejection (faillock) surfaces safe message; generic rejection hides raw text.
+        assert!(!state.apply_pam_result(PamResultMsg::Rejected(LockAuthError::Rejected {
+            message: "Account locked due to pam_faillock".to_string(),
+        })));
+        assert!(
+            state
+                .last_error_message
+                .as_deref()
+                .is_some_and(|m| m.to_ascii_lowercase().contains("locked"))
+        );
+
+        assert!(!state.apply_pam_result(PamResultMsg::Rejected(LockAuthError::Rejected {
+            message: "opaque-internal-detail".to_string(),
+        })));
+        assert_eq!(state.last_error_message, None);
     }
 }

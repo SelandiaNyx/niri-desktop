@@ -32,9 +32,10 @@ pub use image_decode::{
 pub use ipc::{
     DEFAULT_SOCKET_FILENAME, DaemonStatus, IpcError, IpcRequest, IpcResponse, LoadRequest,
     OutputStatus, SetFitModeRequest, WallpaperEvent, WallpaperdClient, WallpaperdSubscriber,
-    default_socket_path, normalize_output_target,
+    default_socket_path, normalize_output_target, resolve_default_socket_path,
 };
 pub use mpv_player::{
-    MpvError, MpvEvent, MpvInitConfig, MpvPlayer, verify_headless_mpv_lifecycle,
+    MpvError, MpvEvent, MpvInitConfig, MpvPlayer, init_mpv_numeric_locale,
+    verify_headless_mpv_lifecycle,
 };
 pub use renderer::{EglState, OutputSurfaceRenderer, RenderError};

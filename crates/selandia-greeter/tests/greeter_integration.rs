@@ -39,7 +39,7 @@ fn mock_greetd_socket_full_login_and_wrong_password_retry() {
     let server = MockGreetdServer::spawn(
         sock,
         MockGreetdConfig {
-            expected_username: "SelandiaNyx".to_string(),
+            expected_username: "alice".to_string(),
             expected_password: "nyx-wayland-4k!".to_string(),
             info_banner: None,
             expected_otp: None,
@@ -56,7 +56,7 @@ fn mock_greetd_socket_full_login_and_wrong_password_retry() {
     let niri = DesktopSession::default_niri();
     let failed = drive_initial_login(
         server.socket_path(),
-        "SelandiaNyx",
+        "alice",
         &mut bad_bytes,
         niri.command.clone(),
         niri.session_env(),
@@ -81,7 +81,7 @@ fn mock_greetd_socket_full_login_and_wrong_password_retry() {
 
     let ok = drive_initial_login(
         server.socket_path(),
-        "SelandiaNyx",
+        "alice",
         &mut good_bytes,
         niri.command.clone(),
         niri.session_env(),
@@ -112,7 +112,7 @@ fn mock_greetd_socket_raw_protocol_and_mid_challenge_cancel() {
     let server = MockGreetdServer::spawn(
         sock,
         MockGreetdConfig {
-            expected_username: "SelandiaNyx".to_string(),
+            expected_username: "alice".to_string(),
             expected_password: "pw".to_string(),
             info_banner: Some("PAM notice".to_string()),
             expected_otp: Some("998877".to_string()),
@@ -123,7 +123,7 @@ fn mock_greetd_socket_raw_protocol_and_mid_challenge_cancel() {
     // Verify raw step-by-step client calls (`create_session` -> `info` -> `secret` -> `visible` -> `cancel_session`).
     let mut client = GreetdClient::connect(server.socket_path()).unwrap();
     assert_eq!(
-        client.create_session("SelandiaNyx").unwrap(),
+        client.create_session("alice").unwrap(),
         GreetdResponse::AuthMessage {
             auth_message_type: AuthMessageType::Info,
             auth_message: "PAM notice".to_string(),
@@ -154,7 +154,7 @@ fn mock_greetd_socket_raw_protocol_and_mid_challenge_cancel() {
     let mut pw2 = b"pw".to_vec();
     let step1 = drive_initial_login(
         server.socket_path(),
-        "SelandiaNyx",
+        "alice",
         &mut pw2,
         vec!["niri-session".to_string()],
         vec!["XDG_SESSION_TYPE=wayland".to_string()],
@@ -279,7 +279,7 @@ fn offscreen_4k_preview_png_and_safe_fallback_config_render_cleanly() {
 
     let params = GreeterFrameParams {
         theme: &theme,
-        username: "SelandiaNyx",
+        username: "alice",
         multiple_users: false,
         session_name: "Niri",
         session_kind: SessionKind::Wayland,

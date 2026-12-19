@@ -370,7 +370,8 @@ pub const fn mpv_scale_properties(mode: WallpaperFitMode) -> MpvScaleProperties 
 
 /// Build an ordered libmpv `hwdec` preference chain with graceful fallback to `auto`/`no`.
 ///
-/// Defaults to `"vaapi"` (optimal for Intel Arc B580 `xe` VA-API) falling back to `"auto"` and `"no"`.
+/// Defaults to `"vaapi"` (common for Intel/AMD Linux GPUs) with graceful fallback to `"auto"` and
+/// `"no"`; pass `"nvdec"` or `"nvdec-copy"` explicitly on proprietary NVIDIA systems.
 pub fn build_hwdec_fallback_chain(requested: &str) -> Vec<&'static str> {
     match requested.trim().to_ascii_lowercase().as_str() {
         "no" | "off" | "false" | "none" => vec!["no"],

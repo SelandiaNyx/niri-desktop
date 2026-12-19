@@ -121,13 +121,43 @@ pub enum GreetdIpcError {
     TooManyPamRounds,
 }
 
+/// Drop guard that volatile-zeroizes any `Option<String>` secret inside `GreetdRequest` on both
+/// normal return and panic unwind paths (prevents dangling cleartext passwords in heap memory).
+struct ZeroizeGreetdRequest(GreetdRequest);
+
+impl ZeroizeGreetdRequest {
+    fn as_request(&self) -> &GreetdRequest {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizeGreetdRequest {
+    fn drop(&mut self) {
+        if let GreetdRequest::PostAuthMessageResponse {
+            response: Some(ref mut s),
+        } = self.0
+        {
+            // SAFETY: Overwriting UTF-8 bytes with 0x00 yields valid NUL UTF-8 bytes before drop.
+            unsafe {
+                volatile_zeroize(s.as_bytes_mut());
+            }
+        }
+    }
+}
+
 /// Serialize `message` as JSON and write a 4-byte native-endian `u32` length prefix followed by
 /// the UTF-8 payload, volatile-zeroizing the temporary byte buffer before returning.
 pub fn write_wire_message<W: Write, T: Serialize>(
     writer: &mut W,
     message: &T,
 ) -> Result<(), GreetdIpcError> {
-    let mut payload = serde_json::to_vec(message)?;
+    // Pre-allocate to avoid `Vec` growth reallocations leaving an un-zeroized copy of a secret
+    // password on the heap during JSON serialization.
+    let mut payload = Vec::with_capacity(256);
+    if let Err(err) = serde_json::to_writer(&mut payload, message) {
+        volatile_zeroize(&mut payload);
+        return Err(GreetdIpcError::Json(err));
+    }
     if payload.is_empty() || payload.len() > MAX_FRAME_BYTES {
         let bad_len = payload.len();
         volatile_zeroize(&mut payload);
@@ -216,24 +246,14 @@ impl GreetdClient {
         &mut self,
         response: Option<&str>,
     ) -> Result<GreetdResponse, GreetdIpcError> {
-        let mut req = GreetdRequest::PostAuthMessageResponse {
+        let req = ZeroizeGreetdRequest(GreetdRequest::PostAuthMessageResponse {
             response: response.map(ToOwned::to_owned),
-        };
-        let res = self.roundtrip(&req);
-        if let GreetdRequest::PostAuthMessageResponse {
-            response: Some(ref mut s),
-        } = req
-        {
-            // SAFETY: Overwriting UTF-8 bytes with 0x00 yields valid NUL UTF-8 bytes before drop.
-            unsafe {
-                volatile_zeroize(s.as_bytes_mut());
-            }
-        }
-        res
+        });
+        self.roundtrip(req.as_request())
     }
 
     /// Send a secret byte buffer in `post_auth_message_response`, unconditionally volatile-zeroizing
-    /// both `secret` and the temporary UTF-8 string/wire payload before returning.
+    /// both `secret` and the temporary UTF-8 string/wire payload on every exit path (including unwind).
     pub fn post_secret_response(
         &mut self,
         secret: &mut [u8],
@@ -242,23 +262,14 @@ impl GreetdClient {
             volatile_zeroize(secret);
             return Err(GreetdIpcError::InvalidUtf8Secret);
         };
-        let owned = text.to_string();
+        let mut owned = String::with_capacity(text.len());
+        owned.push_str(text);
         volatile_zeroize(secret);
 
-        let mut req = GreetdRequest::PostAuthMessageResponse {
+        let req = ZeroizeGreetdRequest(GreetdRequest::PostAuthMessageResponse {
             response: Some(owned),
-        };
-        let res = self.roundtrip(&req);
-        if let GreetdRequest::PostAuthMessageResponse {
-            response: Some(ref mut s),
-        } = req
-        {
-            // SAFETY: Overwriting UTF-8 bytes with 0x00 yields valid NUL UTF-8 bytes before drop.
-            unsafe {
-                volatile_zeroize(s.as_bytes_mut());
-            }
-        }
-        res
+        });
+        self.roundtrip(req.as_request())
     }
 
     /// Request `greetd` to start the authenticated session with `cmd` and `env`.
@@ -591,59 +602,68 @@ fn handle_mock_connection(
                     }
                 }
             }
-            GreetdRequest::PostAuthMessageResponse { response } => match phase {
-                MockPhase::AwaitingInfoAck => {
-                    phase = MockPhase::AwaitingPassword;
-                    GreetdResponse::AuthMessage {
-                        auth_message_type: AuthMessageType::Secret,
-                        auth_message: "Password:".to_string(),
+            GreetdRequest::PostAuthMessageResponse { mut response } => {
+                let res = match phase {
+                    MockPhase::AwaitingInfoAck => {
+                        phase = MockPhase::AwaitingPassword;
+                        GreetdResponse::AuthMessage {
+                            auth_message_type: AuthMessageType::Secret,
+                            auth_message: "Password:".to_string(),
+                        }
                     }
-                }
-                MockPhase::AwaitingPassword => {
-                    let pw_ok = active_user == cfg.expected_username
-                        && response.as_deref() == Some(cfg.expected_password.as_str());
-                    if pw_ok {
-                        if cfg.expected_otp.is_some() {
-                            phase = MockPhase::AwaitingOtp;
-                            GreetdResponse::AuthMessage {
-                                auth_message_type: AuthMessageType::Visible,
-                                auth_message: "Verification code:".to_string(),
+                    MockPhase::AwaitingPassword => {
+                        let pw_ok = active_user == cfg.expected_username
+                            && response.as_deref() == Some(cfg.expected_password.as_str());
+                        if pw_ok {
+                            if cfg.expected_otp.is_some() {
+                                phase = MockPhase::AwaitingOtp;
+                                GreetdResponse::AuthMessage {
+                                    auth_message_type: AuthMessageType::Visible,
+                                    auth_message: "Verification code:".to_string(),
+                                }
+                            } else {
+                                phase = MockPhase::Authenticated;
+                                GreetdResponse::Success
                             }
                         } else {
+                            phase = MockPhase::FailedAwaitingCancel;
+                            if let Ok(mut guard) = transcript.lock() {
+                                guard.auth_errors_returned += 1;
+                            }
+                            GreetdResponse::Error {
+                                error_type: ErrorType::AuthError,
+                                description: "Authentication failure".to_string(),
+                            }
+                        }
+                    }
+                    MockPhase::AwaitingOtp => {
+                        if response.as_deref() == cfg.expected_otp.as_deref() {
                             phase = MockPhase::Authenticated;
                             GreetdResponse::Success
-                        }
-                    } else {
-                        phase = MockPhase::FailedAwaitingCancel;
-                        if let Ok(mut guard) = transcript.lock() {
-                            guard.auth_errors_returned += 1;
-                        }
-                        GreetdResponse::Error {
-                            error_type: ErrorType::AuthError,
-                            description: "Authentication failure".to_string(),
-                        }
-                    }
-                }
-                MockPhase::AwaitingOtp => {
-                    if response.as_deref() == cfg.expected_otp.as_deref() {
-                        phase = MockPhase::Authenticated;
-                        GreetdResponse::Success
-                    } else {
-                        phase = MockPhase::FailedAwaitingCancel;
-                        if let Ok(mut guard) = transcript.lock() {
-                            guard.auth_errors_returned += 1;
-                        }
-                        GreetdResponse::Error {
-                            error_type: ErrorType::AuthError,
-                            description: "Invalid verification code".to_string(),
+                        } else {
+                            phase = MockPhase::FailedAwaitingCancel;
+                            if let Ok(mut guard) = transcript.lock() {
+                                guard.auth_errors_returned += 1;
+                            }
+                            GreetdResponse::Error {
+                                error_type: ErrorType::AuthError,
+                                description: "Invalid verification code".to_string(),
+                            }
                         }
                     }
+                    _ => GreetdResponse::Error {
+                        error_type: ErrorType::Error,
+                        description: "unexpected post_auth_message_response".to_string(),
+                    },
+                };
+                if let Some(ref mut s) = response {
+                    // SAFETY: Overwriting UTF-8 bytes with 0x00 yields valid NUL UTF-8 bytes.
+                    unsafe {
+                        volatile_zeroize(s.as_bytes_mut());
+                    }
                 }
-                _ => GreetdResponse::Error {
-                    error_type: ErrorType::Error,
-                    description: "unexpected post_auth_message_response".to_string(),
-                },
-            },
+                res
+            }
             GreetdRequest::StartSession { cmd, env } => {
                 if phase != MockPhase::Authenticated {
                     GreetdResponse::Error {
@@ -701,7 +721,7 @@ mod tests {
     fn wire_codec_matches_official_greetd_native_endian_u32_and_json_schema() {
         let mut wire = Vec::new();
         let req = GreetdRequest::CreateSession {
-            username: "SelandiaNyx".to_string(),
+            username: "alice".to_string(),
         };
         write_wire_message(&mut wire, &req).unwrap();
 
@@ -709,7 +729,7 @@ mod tests {
         assert_eq!(len, wire.len() - 4);
         let json_str = std::str::from_utf8(&wire[4..]).unwrap();
         assert!(json_str.contains(r#""type":"create_session""#));
-        assert!(json_str.contains(r#""username":"SelandiaNyx""#));
+        assert!(json_str.contains(r#""username":"alice""#));
 
         let decoded: GreetdRequest = read_wire_message(&mut &wire[..]).unwrap();
         assert_eq!(decoded, req);
@@ -783,7 +803,7 @@ mod tests {
         let server = MockGreetdServer::spawn(
             sock.clone(),
             MockGreetdConfig {
-                expected_username: "SelandiaNyx".to_string(),
+                expected_username: "alice".to_string(),
                 expected_password: "correct-horse-battery".to_string(),
                 info_banner: None,
                 expected_otp: None,
@@ -795,7 +815,7 @@ mod tests {
         let mut wrong_pw = b"wrong-secret".to_vec();
         let outcome = drive_initial_login(
             server.socket_path(),
-            "SelandiaNyx",
+            "alice",
             &mut wrong_pw,
             vec!["niri-session".to_string()],
             vec!["XDG_SESSION_TYPE=wayland".to_string()],
@@ -825,7 +845,7 @@ mod tests {
         let mut right_pw = b"correct-horse-battery".to_vec();
         let ok_outcome = drive_initial_login(
             server.socket_path(),
-            "SelandiaNyx",
+            "alice",
             &mut right_pw,
             vec!["niri-session".to_string()],
             vec![
@@ -860,7 +880,7 @@ mod tests {
         let server = MockGreetdServer::spawn(
             sock.clone(),
             MockGreetdConfig {
-                expected_username: "SelandiaNyx".to_string(),
+                expected_username: "alice".to_string(),
                 expected_password: "nyx-pass".to_string(),
                 info_banner: Some("Welcome to Selandia Nyx".to_string()),
                 expected_otp: Some("424242".to_string()),
@@ -871,7 +891,7 @@ mod tests {
         let mut pw = b"nyx-pass".to_vec();
         let step1 = drive_initial_login(
             server.socket_path(),
-            "SelandiaNyx",
+            "alice",
             &mut pw,
             vec!["niri-session".to_string()],
             vec!["XDG_SESSION_TYPE=wayland".to_string()],

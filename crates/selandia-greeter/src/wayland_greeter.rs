@@ -183,9 +183,14 @@ impl ShmBufferSlot {
             .checked_mul(height as usize)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SHM size overflow"))?;
 
-        // SAFETY: `memfd_create` creates an anonymous RAM-backed file with `MFD_CLOEXEC`.
-        let raw_fd =
-            unsafe { libc::memfd_create(c"selandia-greeter-shm".as_ptr(), libc::MFD_CLOEXEC) };
+        // SAFETY: `memfd_create` creates an anonymous RAM-backed file with `MFD_CLOEXEC` and
+        // `MFD_ALLOW_SEALING` so buffer size is sealed against `SIGBUS`.
+        let raw_fd = unsafe {
+            libc::memfd_create(
+                c"selandia-greeter-shm".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
         if raw_fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -194,6 +199,19 @@ impl ShmBufferSlot {
 
         // SAFETY: Size anonymous SHM file to exact `byte_len`.
         if unsafe { libc::ftruncate(fd.as_raw_fd(), byte_len as libc::off_t) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Seal against shrink/grow (never `F_SEAL_WRITE` because we repaint into this writable
+        // `MAP_SHARED` triple-buffer slot without reallocating on every redraw).
+        // SAFETY: `fd` was created with `MFD_ALLOW_SEALING` and is not resized after `ftruncate`.
+        if unsafe {
+            libc::fcntl(
+                fd.as_raw_fd(),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL,
+            )
+        } < 0
+        {
             return Err(io::Error::last_os_error());
         }
 
@@ -1180,7 +1198,7 @@ fn spawn_greetd_worker(
     sock_override: Option<PathBuf>,
     event_tx: mpsc::Sender<WorkerEvent>,
     wakeup_write: Arc<OwnedFd>,
-) -> (mpsc::Sender<WorkerCmd>, JoinHandle<()>) {
+) -> io::Result<(mpsc::Sender<WorkerCmd>, JoinHandle<()>)> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
     let handle = thread::Builder::new()
         .name("selandia-greeter-ipc".to_string())
@@ -1298,10 +1316,9 @@ fn spawn_greetd_worker(
                     }
                 }
             }
-        })
-        .expect("failed to spawn greetd IPC worker thread");
+        })?;
 
-    (cmd_tx, handle)
+    Ok((cmd_tx, handle))
 }
 
 fn wake_pipe(fd: &OwnedFd) {
@@ -1319,7 +1336,14 @@ pub fn run_wayland_greeter(cfg: GreeterRunConfig) -> Result<(), WaylandGreeterEr
     let (wakeup_read, wakeup_write) = create_nonblocking_pipe()?;
     let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
     let (worker_tx, worker_handle) =
-        spawn_greetd_worker(cfg.greetd_sock_override, event_tx, Arc::new(wakeup_write));
+        spawn_greetd_worker(cfg.greetd_sock_override, event_tx, Arc::new(wakeup_write)).map_err(
+            |err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("failed to spawn greetd IPC worker thread: {err}"),
+                )
+            },
+        )?;
 
     let conn = Connection::connect_to_env()?;
     let mut event_queue: EventQueue<GreeterState> = conn.new_event_queue();
@@ -2145,7 +2169,7 @@ mod tests {
             locale: UiLocale::ZhCn,
             users: vec![
                 LoginUser {
-                    username: "SelandiaNyx".to_string(),
+                    username: "alice".to_string(),
                     display_name: None,
                     uid: Some(1000),
                 },
@@ -2156,7 +2180,7 @@ mod tests {
                 },
             ],
             active_user_idx: 0,
-            username_text: "SelandiaNyx".to_string(),
+            username_text: "alice".to_string(),
             sessions: vec![
                 DesktopSession::default_niri(),
                 DesktopSession {
@@ -2228,11 +2252,11 @@ mod tests {
         state.handle_key_event(EVDEV_KEY_F2, true);
         assert_eq!(state.active_session().name, "Niri");
 
-        // F3 cycles users SelandiaNyx -> guest -> SelandiaNyx
+        // F3 cycles users alice -> guest -> alice
         state.handle_key_event(EVDEV_KEY_F3, true);
         assert_eq!(state.username_text, "guest");
         state.handle_key_event(EVDEV_KEY_F3, true);
-        assert_eq!(state.username_text, "SelandiaNyx");
+        assert_eq!(state.username_text, "alice");
 
         // Tab enters username edit mode, Enter confirms back to password
         state.handle_key_event(EVDEV_KEY_TAB, true);
@@ -2263,7 +2287,7 @@ mod tests {
                 cmd,
                 ..
             } => {
-                assert_eq!(username, "SelandiaNyx");
+                assert_eq!(username, "alice");
                 assert_eq!(secret.0, b"a");
                 assert_eq!(cmd, vec!["niri-session"]);
             }

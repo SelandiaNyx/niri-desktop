@@ -335,26 +335,67 @@ impl HidTransport for HidrawDevice {
     }
 
     fn read_input_report(&mut self, buf: &mut [u8], timeout_ms: i32) -> Result<usize, RgbError> {
-        let mut pfd = libc::pollfd {
-            fd: self.file.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `pfd` is a valid single-element pollfd pointing to our live file descriptor.
-        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if ready < 0 {
-            return Err(RgbError::HidIo {
-                path: self.path.clone(),
-                source: std::io::Error::last_os_error(),
-            });
+        let deadline = (timeout_ms >= 0)
+            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64));
+
+        loop {
+            let remain_ms = match deadline {
+                Some(dl) => {
+                    let now = std::time::Instant::now();
+                    if now >= dl {
+                        return Err(RgbError::Timeout { timeout_ms });
+                    }
+                    dl.saturating_duration_since(now)
+                        .as_millis()
+                        .clamp(1, i32::MAX as u128) as i32
+                }
+                None => -1,
+            };
+
+            let mut pfd = libc::pollfd {
+                fd: self.file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid single-element pollfd pointing to our live file descriptor.
+            let ready = unsafe { libc::poll(&mut pfd, 1, remain_ms) };
+            if ready < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(RgbError::HidIo {
+                    path: self.path.clone(),
+                    source: err,
+                });
+            }
+            if ready == 0 {
+                return Err(RgbError::Timeout { timeout_ms });
+            }
+            // Hot-unplug or driver error without readable trailing bytes must fail cleanly
+            // instead of spinning or hanging inside `read()`.
+            if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                && (pfd.revents & libc::POLLIN) == 0
+            {
+                return Err(RgbError::HidIo {
+                    path: self.path.clone(),
+                    source: std::io::Error::new(
+                        ErrorKind::BrokenPipe,
+                        format!("hidraw poll error/hangup (revents={:#x})", pfd.revents),
+                    ),
+                });
+            }
+            match self.file.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(source) => {
+                    return Err(RgbError::HidIo {
+                        path: self.path.clone(),
+                        source,
+                    });
+                }
+            }
         }
-        if ready == 0 {
-            return Err(RgbError::Timeout { timeout_ms });
-        }
-        self.file.read(buf).map_err(|source| RgbError::HidIo {
-            path: self.path.clone(),
-            source,
-        })
     }
 
     fn send_feature_report(&mut self, report: &[u8]) -> Result<usize, RgbError> {
@@ -491,5 +532,50 @@ impl HidTransport for MockHidTransport {
         let n = reply.len().min(buf.len());
         buf[..n].copy_from_slice(&reply[..n]);
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::FromRawFd;
+
+    use super::*;
+
+    fn make_pipe_pair() -> (File, File) {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` points to 2 writable integers; `O_CLOEXEC` prevents FD leaks.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        // SAFETY: `pipe2` returned two fresh owned descriptors.
+        unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+    }
+
+    #[test]
+    fn hidraw_poll_handles_data_timeout_and_pollhup_cleanly() {
+        let (read_end, mut write_end) = make_pipe_pair();
+        let mut dev = HidrawDevice {
+            path: PathBuf::from("/dev/null"),
+            file: read_end,
+        };
+        let mut buf = [0_u8; 16];
+
+        // Timeout when no input arrives.
+        assert!(matches!(
+            dev.read_input_report(&mut buf, 20),
+            Err(RgbError::Timeout { timeout_ms: 20 })
+        ));
+
+        // Readable input arrives cleanly.
+        write_end.write_all(&[1, 2, 3, 4]).unwrap();
+        let n = dev.read_input_report(&mut buf, 200).unwrap();
+        assert_eq!(&buf[..n], &[1, 2, 3, 4]);
+
+        // Writer hangup (`POLLHUP` without `POLLIN`) fails cleanly with `BrokenPipe` instead of hanging.
+        drop(write_end);
+        match dev.read_input_report(&mut buf, 200) {
+            Err(RgbError::HidIo { source, .. }) => {
+                assert_eq!(source.kind(), ErrorKind::BrokenPipe);
+            }
+            other => panic!("expected BrokenPipe on POLLHUP, got {other:?}"),
+        }
     }
 }

@@ -1,7 +1,9 @@
 //! System power actions (`systemctl reboot` / `systemctl poweroff`) triggered from the greeter.
 
 use std::io;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use thiserror::Error;
 
@@ -32,17 +34,43 @@ pub enum PowerError {
     },
 }
 
-/// Spawn `systemctl reboot` or `systemctl poweroff` cleanly without a shell.
+/// Spawn `systemctl reboot` or `systemctl poweroff` cleanly without a shell, reaping the child
+/// process in a detached thread (or synchronously if spawning the reaper fails) so the greeter
+/// never leaks zombie processes.
 pub fn execute_power_action(action: PowerAction) -> Result<(), PowerError> {
     let (program, args) = action.command_argv();
-    Command::new(program)
+    let child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|source| PowerError::Spawn { program, source })
+        .map_err(|source| PowerError::Spawn { program, source })?;
+    reap_spawned_child(child);
+    Ok(())
+}
+
+/// Reap `child` on a tiny detached thread so the Wayland UI loop is never stalled waiting on
+/// systemd inhibitors, falling back to a direct `wait()` on the exact same `Child` if thread
+/// creation fails (guaranteed zero zombie leak even under `EAGAIN`).
+fn reap_spawned_child(child: Child) {
+    let slot = Arc::new(Mutex::new(Some(child)));
+    let worker_slot = Arc::clone(&slot);
+    if let Err(err) = thread::Builder::new()
+        .name("selandia-power-reap".to_string())
+        .spawn(move || {
+            let taken = worker_slot.lock().ok().and_then(|mut g| g.take());
+            if let Some(mut c) = taken {
+                let _ = c.wait();
+            }
+        })
+    {
+        tracing::warn!(error = %err, "failed to spawn power reaper thread; waiting synchronously");
+        let taken = slot.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut c) = taken {
+            let _ = c.wait();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -56,5 +84,40 @@ mod tests {
             PowerAction::PowerOff.command_argv(),
             ("systemctl", &["poweroff"][..])
         );
+    }
+
+    #[test]
+    fn reap_spawned_child_reaps_process_without_leaving_zombie() {
+        let child = Command::new("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn /usr/bin/true");
+        let pid = child.id();
+        reap_spawned_child(child);
+
+        // Give the tiny reaper thread a brief window to call `waitpid`.
+        let mut reaped = false;
+        for _ in 0..50 {
+            let proc_stat = format!("/proc/{pid}/stat");
+            match std::fs::read_to_string(proc_stat) {
+                Err(_) => {
+                    reaped = true;
+                    break;
+                }
+                Ok(text) => {
+                    // Zombie state is `'Z'` immediately after `(comm) `.
+                    if let Some((_, rest)) = text.rsplit_once(") ")
+                        && !rest.starts_with('Z')
+                    {
+                        thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+        assert!(reaped, "child pid {pid} should be reaped cleanly");
     }
 }

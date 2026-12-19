@@ -555,11 +555,14 @@ impl IdleWatcherHandle {
                 };
 
                 let mut drain_buf = [0_u8; 64];
+                let mut prepare_spin_streak = 0_u32;
                 loop {
                     loop {
                         match cmd_rx.try_recv() {
                             Ok(IdleCommand::UpdateSchedule(next_cfgs)) => {
-                                let _ = watcher.set_timeouts(&next_cfgs);
+                                if let Err(err) = watcher.set_timeouts(&next_cfgs) {
+                                    tracing::warn!(error = %err, "failed to update Wayland idle timeouts");
+                                }
                             }
                             Ok(IdleCommand::Shutdown) | Err(TryRecvError::Disconnected) => return,
                             Err(TryRecvError::Empty) => break,
@@ -582,8 +585,14 @@ impl IdleWatcherHandle {
 
                     let _ = watcher.conn.flush();
                     let Some(read_guard) = watcher.event_queue.prepare_read() else {
+                        // Back off briefly if `prepare_read()` repeatedly yields `None` to avoid CPU spin.
+                        prepare_spin_streak = prepare_spin_streak.saturating_add(1);
+                        if prepare_spin_streak >= 8 {
+                            thread::sleep(Duration::from_millis(1));
+                        }
                         continue;
                     };
+                    prepare_spin_streak = 0;
                     let mut pfds = [
                         libc::pollfd {
                             fd: watcher.as_fd().as_raw_fd(),
@@ -745,20 +754,17 @@ pub fn kelvin_to_srgb_multipliers(kelvin: u32) -> (f64, f64, f64) {
         (0.543_206_789_11 * x.ln() - 1.196_254_089_14).clamp(0.0, 1.0)
     };
 
-    // Normalize seamlessly so 6500K sits strictly at (1.0, 1.0, 1.0) with zero discontinuity.
+    // Normalize seamlessly so 6500K sits strictly at (1.0, 1.0, 1.0) and cool temperatures
+    // >6500K blend continuously without a step discontinuity at 6501K.
     let ref_t = 65.0_f64;
     let ref_g = (0.390_081_578_769 * ref_t.ln() - 0.631_841_443_788).clamp(0.001, 1.0);
     let ref_b = (0.543_206_789_11 * (ref_t - 10.0).ln() - 1.196_254_089_14).clamp(0.001, 1.0);
 
-    let g_norm = if clamped <= 6500.0 {
-        (green / ref_g).clamp(0.0, 1.0)
-    } else {
-        green
-    };
+    let g_norm = (green / ref_g).clamp(0.0, 1.0);
     let b_norm = if clamped <= 6500.0 {
         (blue / ref_b).clamp(0.0, 1.0)
     } else {
-        blue
+        1.0
     };
 
     (red, g_norm, b_norm)

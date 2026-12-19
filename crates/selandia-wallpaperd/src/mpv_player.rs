@@ -6,6 +6,7 @@ use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
 use std::os::fd::RawFd;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
 
 use thiserror::Error;
 
@@ -147,19 +148,34 @@ pub struct MpvPlayer {
     has_rendered_frame_for_current: bool,
 }
 
-impl MpvPlayer {
-    /// Ensure `LC_NUMERIC` is `"C"` as mandated by `libmpv` (`mpv/client.h`).
-    fn ensure_c_numeric_locale() {
-        // SAFETY: Setting `LC_NUMERIC` to `"C"` with a static C literal.
+static NUMERIC_LOCALE_INIT: Once = Once::new();
+static NUMERIC_LOCALE_SET: AtomicBool = AtomicBool::new(false);
+
+/// Set `LC_NUMERIC` to `"C"` as mandated by `libmpv` (`mpv/client.h`).
+///
+/// # Safety invariant
+/// MUST be invoked at process startup (top of `main()`) while the process is strictly
+/// single-threaded — calling POSIX `setlocale(3)` after Tokio/worker threads are spawned is
+/// undefined behavior in glibc.
+pub fn init_mpv_numeric_locale() {
+    NUMERIC_LOCALE_INIT.call_once(|| {
+        // SAFETY: Called from `main()` before spawning any runtime or background threads.
         unsafe {
             let _ = libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr());
         }
-    }
+        NUMERIC_LOCALE_SET.store(true, Ordering::Release);
+    });
+}
 
+impl MpvPlayer {
     /// Create and initialize an isolated `libmpv` instance configured with `vo=libmpv`
     /// and graceful `hwdec` fallback (`vaapi` -> `auto` -> `no`).
     pub fn new(config: &MpvInitConfig, wakeup_fd: Option<RawFd>) -> Result<Self, MpvError> {
-        Self::ensure_c_numeric_locale();
+        if !NUMERIC_LOCALE_SET.load(Ordering::Acquire) {
+            tracing::warn!(
+                "MpvPlayer::new called before init_mpv_numeric_locale(); call it at top of main() before spawning threads to avoid unsafe setlocale()"
+            );
+        }
 
         // SAFETY: `mpv_create` takes no arguments and returns NULL on failure.
         let handle = unsafe { mpv::mpv_create() };
@@ -217,7 +233,7 @@ impl MpvPlayer {
         if config.headless_audio_null {
             player.set_option_str("ao", "null")?;
         } else {
-            let _ = player.set_option_str("ao", "pulse,pipewire,auto,null");
+            let _ = player.set_option_str("ao", "pipewire,pulse,auto,null");
         }
         let _ = player.set_option_str("mute", if config.muted { "yes" } else { "no" });
         let _ = player.set_option_str("volume", &config.volume.min(100).to_string());

@@ -2,10 +2,10 @@
 //! fallback to `zwlr-data-control-v1`), completely replacing `wl-paste --watch`, `cliphist`,
 //! `wl-copy`, and `wl-clip-persist`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self as std_mpsc, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -42,10 +42,24 @@ const PIPE_WRITE_TIMEOUT: Duration = Duration::from_millis(2500);
 const MAX_CONCURRENT_PIPE_SENDERS: usize = 8;
 static ACTIVE_PIPE_SENDERS: AtomicUsize = AtomicUsize::new(0);
 
-/// Caps on incoming `DataOffer` MIME metadata so rogue Wayland clients cannot exhaust heap.
+/// Caps on incoming `DataOffer` MIME metadata and in-flight pipe reads so rogue Wayland clients
+/// cannot exhaust heap memory or file descriptors (`EMFILE`).
 const MAX_TRACKED_OFFERS: usize = 64;
 const MAX_MIMES_PER_OFFER: usize = 128;
 const MAX_MIME_TYPE_BYTES: usize = 256;
+const MAX_PENDING_RECEIVES: usize = 32;
+const MAX_PENDING_ECHO_TOKENS: usize = 16;
+
+/// Monotonic nonce generator for private self-echo sentinel MIME types (`x-selandia-self-*`).
+static ECHO_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_echo_token() -> String {
+    format!(
+        "x-selandia-self-{}-{}",
+        std::process::id(),
+        ECHO_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
 
 #[allow(clippy::mutable_key_type)] // Wayland `ObjectId` hashes by immutable wire ID; only liveness flag is atomic.
 fn record_offer_mime(
@@ -435,26 +449,84 @@ fn push_pending_receive(
     mime_type: String,
     read_fd: OwnedFd,
 ) {
+    let now = Instant::now();
+    // Prune already-expired receive pipes first, then evict oldest if still at cap so FD count
+    // stays strictly bounded under rapid clipboard churn.
+    state.pending_receives.retain(|item| item.deadline > now);
+    while state.pending_receives.len() >= MAX_PENDING_RECEIVES {
+        tracing::debug!(
+            cap = MAX_PENDING_RECEIVES,
+            "evicting oldest pending clipboard receive at cap"
+        );
+        state.pending_receives.remove(0);
+    }
     state.pending_receives.push(PendingReceive {
         kind,
         mime_type,
         read_fd,
         buf: Vec::with_capacity(4096),
-        deadline: Instant::now() + PIPE_READ_TIMEOUT,
+        deadline: now + PIPE_READ_TIMEOUT,
     });
 }
 
-fn mimes_match_published(offer_mimes: &[String], published_mimes: &[String]) -> bool {
-    if published_mimes.is_empty() {
+/// Match an incoming offer against our pending self-echo sentinel tokens.
+///
+/// Using an exact per-publish sentinel MIME (`x-selandia-self-<pid>-<seq>`) prevents a race where
+/// another application copies plain text (`text/plain`) right after `set_clipboard` and gets
+/// swallowed by a loose overlapping-MIME match.
+fn consume_own_echo_token(
+    offer_mimes: &[String],
+    pending_tokens: &mut VecDeque<String>,
+) -> bool {
+    if pending_tokens.is_empty() {
         return false;
     }
-    let pub_norm: Vec<String> = published_mimes
+    if let Some(pos) = pending_tokens
         .iter()
-        .map(|m| normalize_mime_for_match(m))
-        .collect();
-    offer_mimes
-        .iter()
-        .any(|m| pub_norm.contains(&normalize_mime_for_match(m)))
+        .position(|tok| offer_mimes.iter().any(|m| m == tok))
+    {
+        pending_tokens.remove(pos);
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::mutable_key_type)] // Wayland `ObjectId` hashes by immutable wire ID.
+fn register_data_offer(offer_mimes: &mut HashMap<ObjectId, Vec<String>>, offer_id: ObjectId) {
+    if !offer_mimes.contains_key(&offer_id) && offer_mimes.len() >= MAX_TRACKED_OFFERS {
+        tracing::debug!(
+            cap = MAX_TRACKED_OFFERS,
+            "ignoring excess Wayland data offer metadata at cap"
+        );
+        return;
+    }
+    offer_mimes.entry(offer_id).or_default();
+}
+
+fn handle_device_finished(state: &mut ClipboardWaylandState) {
+    tracing::warn!("Wayland data-control device finished; terminating clipboard watcher");
+    state.active_device = None;
+    state.active_source = None;
+    state.offer_mimes.clear();
+    state.pending_own_echo_tokens.clear();
+    state.device_finished = true;
+}
+
+fn should_skip_selection_common(
+    state: &mut ClipboardWaylandState,
+    mimes: &[String],
+) -> bool {
+    if state.suppress_self_selection_reads
+        && consume_own_echo_token(mimes, &mut state.pending_own_echo_tokens)
+    {
+        return true;
+    }
+    // If our active source was already cancelled/replaced, drop any stale tokens so future offers
+    // cannot match outdated state.
+    if state.active_source.is_none() {
+        state.pending_own_echo_tokens.clear();
+    }
+    false
 }
 
 struct ClipboardWaylandState {
@@ -469,7 +541,8 @@ struct ClipboardWaylandState {
     pending_receives: Vec<PendingReceive>,
     events: Vec<ClipboardEvent>,
     suppress_self_selection_reads: bool,
-    pending_own_echoes: u32,
+    pending_own_echo_tokens: VecDeque<String>,
+    device_finished: bool,
 }
 
 impl ClipboardWaylandState {
@@ -486,7 +559,8 @@ impl ClipboardWaylandState {
             pending_receives: Vec::new(),
             events: Vec::new(),
             suppress_self_selection_reads: true,
-            pending_own_echoes: 0,
+            pending_own_echo_tokens: VecDeque::new(),
+            device_finished: false,
         }
     }
 }
@@ -578,7 +652,11 @@ impl ClipboardEngine {
             mimes: mimes.clone(),
             bytes: std::sync::Arc::from(bytes),
         };
-        self.state.pending_own_echoes = self.state.pending_own_echoes.saturating_add(1);
+        let echo_token = next_echo_token();
+        while self.state.pending_own_echo_tokens.len() >= MAX_PENDING_ECHO_TOKENS {
+            self.state.pending_own_echo_tokens.pop_front();
+        }
+        self.state.pending_own_echo_tokens.push_back(echo_token.clone());
 
         match (&self.state.active_device, &self.state.ext_manager, &self.state.zwlr_manager) {
             (Some(ActiveDevice::Ext(dev)), Some(mgr), _) => {
@@ -586,6 +664,7 @@ impl ClipboardEngine {
                 for m in &mimes {
                     src.offer(m.clone());
                 }
+                src.offer(echo_token);
                 dev.set_selection(Some(&src));
                 self.state.active_source = Some((ActiveSource::Ext(src), published));
             }
@@ -594,6 +673,7 @@ impl ClipboardEngine {
                 for m in &mimes {
                     src.offer(m.clone());
                 }
+                src.offer(echo_token);
                 dev.set_selection(Some(&src));
                 self.state.active_source = Some((ActiveSource::Zwlr(src), published));
             }
@@ -606,6 +686,7 @@ impl ClipboardEngine {
 
     /// Clear the active seat clipboard selection (`set_selection(None)`).
     pub fn clear_clipboard(&mut self) -> Result<(), ClipboardError> {
+        self.state.pending_own_echo_tokens.clear();
         if let Some((old_src, _)) = self.state.active_source.take() {
             match old_src {
                 ActiveSource::Ext(s) => s.destroy(),
@@ -626,6 +707,9 @@ impl ClipboardEngine {
         &mut self,
         timeout: Option<Duration>,
     ) -> Result<Vec<ClipboardEvent>, ClipboardError> {
+        if self.state.device_finished {
+            return Err(ClipboardError::ChannelClosed);
+        }
         self.conn.flush()?;
 
         if let Some(guard) = self.event_queue.prepare_read() {
@@ -651,6 +735,9 @@ impl ClipboardEngine {
         }
 
         self.event_queue.dispatch_pending(&mut self.state)?;
+        if self.state.device_finished {
+            return Err(ClipboardError::ChannelClosed);
+        }
         self.drain_pending_pipes();
         Ok(std::mem::take(&mut self.state.events))
     }
@@ -812,6 +899,7 @@ impl ClipboardDaemonHandle {
                 };
 
                 let mut drain_buf = [0_u8; 64];
+                let mut prepare_spin_streak = 0_u32;
                 loop {
                     // Drain any queued commands before sleeping on poll.
                     loop {
@@ -836,6 +924,9 @@ impl ClipboardDaemonHandle {
                         tracing::warn!(error = %err, "Wayland clipboard dispatch error");
                         break;
                     }
+                    if engine.state.device_finished {
+                        break;
+                    }
                     engine.drain_ready_pipes_nonblocking();
                     for ev in std::mem::take(&mut engine.state.events) {
                         if evt_tx.send(ev).is_err() {
@@ -843,10 +934,19 @@ impl ClipboardDaemonHandle {
                         }
                     }
 
+                    if engine.state.device_finished {
+                        break;
+                    }
                     let _ = engine.conn.flush();
                     let Some(read_guard) = engine.event_queue.prepare_read() else {
+                        // Avoid hot CPU spin if `prepare_read()` repeatedly sees pending events.
+                        prepare_spin_streak = prepare_spin_streak.saturating_add(1);
+                        if prepare_spin_streak >= 8 {
+                            thread::sleep(Duration::from_millis(1));
+                        }
                         continue;
                     };
+                    prepare_spin_streak = 0;
                     let wl_fd = engine.as_fd().as_raw_fd();
                     let mut pfds = Vec::with_capacity(2 + engine.state.pending_receives.len());
                     pfds.push(libc::pollfd {
@@ -914,6 +1014,9 @@ impl ClipboardDaemonHandle {
 
                     if let Err(err) = engine.event_queue.dispatch_pending(&mut engine.state) {
                         tracing::warn!(error = %err, "Wayland clipboard dispatch error");
+                        break;
+                    }
+                    if engine.state.device_finished {
                         break;
                     }
                     engine.drain_ready_pipes_nonblocking();
@@ -1117,7 +1220,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for ClipboardWaylandState {
     ) {
         match event {
             ext_data_control_device_v1::Event::DataOffer { id } => {
-                state.offer_mimes.insert(id.id(), Vec::new());
+                register_data_offer(&mut state.offer_mimes, id.id());
             }
             ext_data_control_device_v1::Event::Selection { id } => {
                 if let Some(prev) = state.current_ext_offer.take() {
@@ -1125,7 +1228,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for ClipboardWaylandState {
                     prev.destroy();
                 }
                 let Some(offer) = id else {
-                    state.pending_own_echoes = 0;
+                    state.pending_own_echo_tokens.clear();
                     state.events.push(ClipboardEvent::Cleared);
                     return;
                 };
@@ -1135,14 +1238,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for ClipboardWaylandState {
                     .remove(&offer.id())
                     .unwrap_or_default();
 
-                if state.suppress_self_selection_reads
-                    && state.pending_own_echoes > 0
-                    && state
-                        .active_source
-                        .as_ref()
-                        .is_some_and(|(_, pub_sel)| mimes_match_published(&mimes, &pub_sel.mimes))
-                {
-                    state.pending_own_echoes -= 1;
+                if should_skip_selection_common(state, &mimes) {
                     state.current_ext_offer = Some(offer);
                     return;
                 }
@@ -1168,7 +1264,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for ClipboardWaylandState {
                 offer.destroy();
             }
             ext_data_control_device_v1::Event::Finished => {
-                state.active_device = None;
+                handle_device_finished(state);
             }
             _ => {}
         }
@@ -1217,6 +1313,7 @@ impl Dispatch<ExtDataControlSourceV1, ()> for ClipboardWaylandState {
                     && active.id() == source.id()
                 {
                     state.active_source = None;
+                    state.pending_own_echo_tokens.clear();
                 }
             }
             _ => {}
@@ -1235,7 +1332,7 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for ClipboardWaylandState {
     ) {
         match event {
             zwlr_data_control_device_v1::Event::DataOffer { id } => {
-                state.offer_mimes.insert(id.id(), Vec::new());
+                register_data_offer(&mut state.offer_mimes, id.id());
             }
             zwlr_data_control_device_v1::Event::Selection { id } => {
                 if let Some(prev) = state.current_zwlr_offer.take() {
@@ -1243,7 +1340,7 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for ClipboardWaylandState {
                     prev.destroy();
                 }
                 let Some(offer) = id else {
-                    state.pending_own_echoes = 0;
+                    state.pending_own_echo_tokens.clear();
                     state.events.push(ClipboardEvent::Cleared);
                     return;
                 };
@@ -1253,14 +1350,7 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for ClipboardWaylandState {
                     .remove(&offer.id())
                     .unwrap_or_default();
 
-                if state.suppress_self_selection_reads
-                    && state.pending_own_echoes > 0
-                    && state
-                        .active_source
-                        .as_ref()
-                        .is_some_and(|(_, pub_sel)| mimes_match_published(&mimes, &pub_sel.mimes))
-                {
-                    state.pending_own_echoes -= 1;
+                if should_skip_selection_common(state, &mimes) {
                     state.current_zwlr_offer = Some(offer);
                     return;
                 }
@@ -1286,7 +1376,7 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for ClipboardWaylandState {
                 offer.destroy();
             }
             zwlr_data_control_device_v1::Event::Finished => {
-                state.active_device = None;
+                handle_device_finished(state);
             }
             _ => {}
         }
@@ -1335,6 +1425,7 @@ impl Dispatch<ZwlrDataControlSourceV1, ()> for ClipboardWaylandState {
                     && active.id() == source.id()
                 {
                     state.active_source = None;
+                    state.pending_own_echo_tokens.clear();
                 }
             }
             _ => {}
@@ -1430,5 +1521,49 @@ mod tests {
         drop(empty_write);
         let empty = read_nonblocking_pipe_bounded(empty_read, 1024, Duration::from_millis(200)).unwrap();
         assert_eq!(empty, BoundedReadOutcome::Complete(Vec::new()));
+    }
+
+    #[test]
+    fn self_echo_token_and_pending_receive_cap_prevent_race_and_fd_exhaustion() {
+        let mut tokens = VecDeque::new();
+        let tok = next_echo_token();
+        tokens.push_back(tok.clone());
+
+        // Concurrent third-party copy with identical plain-text MIMEs (no token) is NOT swallowed.
+        let external = vec![
+            "text/plain;charset=utf-8".to_string(),
+            "text/plain".to_string(),
+        ];
+        assert!(!consume_own_echo_token(&external, &mut tokens));
+        assert_eq!(tokens.len(), 1);
+
+        // Our own echoed offer carrying the exact sentinel token IS suppressed and consumed once.
+        let echoed = vec!["text/plain;charset=utf-8".to_string(), tok];
+        assert!(consume_own_echo_token(&echoed, &mut tokens));
+        assert!(tokens.is_empty());
+
+        // Pushing beyond `MAX_PENDING_RECEIVES` strictly caps queue length (zero EMFILE risk).
+        let mut state = ClipboardWaylandState::new();
+        for i in 0..(MAX_PENDING_RECEIVES + 10) {
+            let (r, _w) = create_nonblocking_pipe().unwrap();
+            push_pending_receive(
+                &mut state,
+                ClipboardContentKind::Text,
+                format!("text/plain;{i}"),
+                r,
+            );
+        }
+        assert_eq!(state.pending_receives.len(), MAX_PENDING_RECEIVES);
+        assert_eq!(
+            state.pending_receives.first().unwrap().mime_type,
+            "text/plain;10"
+        );
+
+        // `Event::Finished` clears tracked state and flags daemon exit cleanly.
+        handle_device_finished(&mut state);
+        assert!(state.device_finished);
+        assert!(state.active_device.is_none());
+        assert!(state.offer_mimes.is_empty());
+        assert!(state.pending_own_echo_tokens.is_empty());
     }
 }

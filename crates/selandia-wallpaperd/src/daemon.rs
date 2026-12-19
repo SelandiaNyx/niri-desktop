@@ -1545,7 +1545,7 @@ pub struct HeadlessDaemonHarness {
 }
 
 impl HeadlessDaemonHarness {
-    /// Start a headless wallpaper daemon on `socket_path` with a virtual 4K @ 1.25x output `"DP-6"`.
+    /// Start a headless wallpaper daemon on `socket_path` with a virtual 4K @ 1.25x output `"HDMI-A-1"`.
     pub async fn start(socket_path: PathBuf) -> Result<Self, IpcError> {
         let listener = bind_private_socket(&socket_path).await?;
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<IncomingIpcCommand>();
@@ -1564,7 +1564,7 @@ impl HeadlessDaemonHarness {
         let loop_shutdown_tx = shutdown_tx.clone();
         let loop_task = tokio::spawn(async move {
             let mut output = OutputStatus {
-                name: "DP-6".to_string(),
+                name: "HDMI-A-1".to_string(),
                 logical_width: 3072,
                 logical_height: 1728,
                 physical_width: 3840,
@@ -1799,7 +1799,7 @@ mod tests {
         assert_eq!(
             paused_ev,
             WallpaperEvent::PausedChanged {
-                output: "DP-6".to_string(),
+                output: "HDMI-A-1".to_string(),
                 paused: true
             }
         );
@@ -1836,7 +1836,7 @@ mod tests {
         assert_eq!(st2.outputs[0].layer, WallpaperLayer::Bottom);
 
         // Verify exact `VideoEof { output, path }` delivery over Unix socket
-        harness.emit_video_eof("DP-6", "/wallpapers/miku-4k.mp4");
+        harness.emit_video_eof("HDMI-A-1", "/wallpapers/miku-4k.mp4");
         let eof_ev = tokio::time::timeout(Duration::from_secs(2), sub.next_event())
             .await
             .unwrap()
@@ -1845,7 +1845,7 @@ mod tests {
         assert_eq!(
             eof_ev,
             WallpaperEvent::VideoEof {
-                output: "DP-6".to_string(),
+                output: "HDMI-A-1".to_string(),
                 path: "/wallpapers/miku-4k.mp4".to_string(),
             }
         );
