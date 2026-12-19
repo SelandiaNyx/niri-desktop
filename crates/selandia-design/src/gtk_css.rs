@@ -1,12 +1,17 @@
-//! Pure GTK3 and GTK4.24 stylesheet generator driven by a contrast-verified `ResolvedTheme`.
+//! Pure GTK3 and GTK 4.12 static flattened stylesheet generator driven by a contrast-verified
+//! `ResolvedTheme`.
 //!
 //! Emits `generate_shell_gtk4_css` for `selandia-shell` layer-shell surfaces and `selandia-studio`
-//! (using `:root` `--nyx-*` custom properties and Pango `"tnum"` numerals), plus `GtkVersion`-scoped
-//! application CSS (`generate_app_gtk_css`, named dark/light themes, and user overrides).
-//! Does NOT own design tokens (`tokens.rs`), WCAG math (`contrast.rs`), or disk writes (`writers.rs`).
-//! Invariant: emits only valid GTK CSS with zero unsupported Web-only properties and zero I/O.
+//! (compiling all semantic color tokens and OKLab mixes at generation time into concrete GTK 4.12
+//! `#RRGGBB`/`rgba(...)` values with Pango `"tnum"` numerals), plus `GtkVersion`-scoped
+//! application CSS (`generate_app_gtk_css`, named dark/light themes, and user overrides using
+//! GTK 4.12 + Libadwaita 1.5 `@define-color` solid rules).
+//! Does NOT own design tokens (`tokens.rs`), WCAG math (`contrast.rs`), or disk writes (`writers/`).
+//! Invariant: emits zero Web-only properties and zero GTK 4.16+ syntax (`var(--*)`, `color-mix()`,
+//! `:root`, `@media`).
 
 use crate::contrast::Rgb;
+use crate::css_flatten::flatten_nyx_css;
 use crate::tokens::ResolvedTheme;
 
 /// Target GTK toolkit major version for cross-application `gtk.css` generation.
@@ -16,12 +21,121 @@ pub enum GtkVersion {
     Gtk4,
 }
 
-/// Generate valid, warning-free GTK 4.24 CSS for the native Selandia Shell & Studio surfaces
-/// (`Nyx Rail`, `Quick Control Deck`, `10-Domain Studio`, `Omni-Ray`, `AI Drawer`,
+/// Compute polarity-aware `(error_hover, accent_active)` fills guaranteed to preserve foreground
+/// readability across both Dark and Light presets.
+pub(crate) fn compute_interactive_polarity_colors(theme: &ResolvedTheme) -> (Rgb, Rgb) {
+    let r = &theme.roles;
+    let error_hover_pole = if r.on_error.relative_luminance() > r.error.relative_luminance() {
+        Rgb::BLACK
+    } else {
+        Rgb::WHITE
+    };
+    let error_hover = r.error.mix(error_hover_pole, 0.16).enforce_contrast(
+        error_hover_pole,
+        r.on_error,
+        crate::contrast::WCAG_AA_NORMAL.min(r.error.contrast_ratio(r.on_error)),
+    );
+    let accent_active_pole = if r.on_accent.relative_luminance() > r.accent.relative_luminance() {
+        Rgb::BLACK
+    } else {
+        Rgb::WHITE
+    };
+    let accent_active = r.accent.mix(accent_active_pole, 0.18).enforce_contrast(
+        accent_active_pole,
+        r.on_accent,
+        crate::contrast::WCAG_AAA_NORMAL.min(r.accent.contrast_ratio(r.on_accent)),
+    );
+    (error_hover, accent_active)
+}
+
+/// Build the complete semantic CSS token substitution table for `theme`, shared across
+/// `selandia-design`, `selandia-studio`, and `selandia-capture` during GTK 4.12 static flattening.
+pub fn nyx_css_tokens(theme: &ResolvedTheme) -> Vec<(&'static str, String)> {
+    let r = &theme.roles;
+    let e = &theme.elevation;
+    let island_bg = r.surface_card.to_rgba_css(e.rail_opacity);
+    let border_subtle = if theme.mode.is_dark() {
+        "rgba(255, 255, 255, 0.09)"
+    } else {
+        "rgba(15, 23, 32, 0.11)"
+    };
+    let border_strong = if theme.mode.is_dark() {
+        "rgba(255, 255, 255, 0.16)"
+    } else {
+        "rgba(15, 23, 32, 0.20)"
+    };
+    let specular_top = if theme.mode.is_dark() {
+        "rgba(255, 255, 255, 0.14)"
+    } else {
+        "rgba(255, 255, 255, 0.86)"
+    };
+    let specular_bottom = if theme.mode.is_dark() {
+        "rgba(0, 0, 0, 0.26)"
+    } else {
+        "rgba(15, 23, 32, 0.08)"
+    };
+    let glass_hover = if theme.mode.is_dark() {
+        "rgba(255, 255, 255, 0.09)"
+    } else {
+        "rgba(15, 23, 32, 0.06)"
+    };
+    let glass_press = if theme.mode.is_dark() {
+        "rgba(255, 255, 255, 0.14)"
+    } else {
+        "rgba(15, 23, 32, 0.11)"
+    };
+    let (error_hover, accent_active) = compute_interactive_polarity_colors(theme);
+
+    vec![
+        ("--nyx-sunken", r.surface_sunken.to_hex()),
+        ("--nyx-bg", r.background.to_hex()),
+        ("--nyx-surface-low", r.surface_low.to_hex()),
+        ("--nyx-surface-card", r.surface_card.to_hex()),
+        ("--nyx-surface-high", r.surface_high.to_hex()),
+        ("--nyx-surface-highest", r.surface_highest.to_hex()),
+        ("--nyx-ink", r.ink.to_hex()),
+        ("--nyx-ink-secondary", r.ink_secondary.to_hex()),
+        ("--nyx-ink-muted", r.ink_muted.to_hex()),
+        ("--nyx-accent", r.accent.to_hex()),
+        ("--nyx-accent-hover", r.accent_hover.to_hex()),
+        ("--nyx-accent-active", accent_active.to_hex()),
+        ("--nyx-on-accent", r.on_accent.to_hex()),
+        ("--nyx-accent-container", r.accent_container.to_hex()),
+        ("--nyx-on-accent-container", r.on_accent_container.to_hex()),
+        ("--nyx-secondary", r.secondary.to_hex()),
+        ("--nyx-on-secondary", r.on_secondary.to_hex()),
+        ("--nyx-secondary-container", r.secondary_container.to_hex()),
+        (
+            "--nyx-on-secondary-container",
+            r.on_secondary_container.to_hex(),
+        ),
+        ("--nyx-success", r.success.to_hex()),
+        ("--nyx-on-success", r.on_success.to_hex()),
+        ("--nyx-warning", r.warning.to_hex()),
+        ("--nyx-on-warning", r.on_warning.to_hex()),
+        ("--nyx-error", r.error.to_hex()),
+        ("--nyx-danger", r.error.to_hex()),
+        ("--nyx-error-hover", error_hover.to_hex()),
+        ("--nyx-on-error", r.on_error.to_hex()),
+        ("--nyx-hairline", r.hairline.to_hex()),
+        ("--nyx-hairline-strong", r.hairline_strong.to_hex()),
+        ("--nyx-border-subtle", border_subtle.to_string()),
+        ("--nyx-border-strong", border_strong.to_string()),
+        ("--nyx-specular-top", specular_top.to_string()),
+        ("--nyx-specular-bottom", specular_bottom.to_string()),
+        ("--nyx-glass-hover", glass_hover.to_string()),
+        ("--nyx-glass-press", glass_press.to_string()),
+        ("--nyx-island-bg", island_bg),
+    ]
+}
+
+/// Generate valid, warning-free GTK 4.12 static flattened CSS for the native Selandia Shell &
+/// Studio surfaces (`Nyx Rail`, `Quick Control Deck`, `10-Domain Studio`, `Omni-Ray`, `AI Drawer`,
 /// `Notification Center`, `OSD`, `Lock`, `Power`).
 ///
-/// Uses modern GTK 4.16+/4.24 `:root` CSS custom properties (`var(--nyx-*)`), Pango OpenType
-/// tabular numerals (`font-feature-settings: "tnum"`), and zero unsupported Web-only properties.
+/// Flattens all semantic tokens and premultiplied OKLab mixes into concrete `#RRGGBB`/`rgba(...)`
+/// values compatible with GTK `>= 4.12` (Ubuntu 24.04 / Debian 13 / Fedora / Arch), keeping Pango
+/// OpenType tabular numerals (`font-feature-settings: "tnum"`) and zero Web-only properties.
 pub fn generate_shell_gtk4_css(theme: &ResolvedTheme) -> String {
     let r = &theme.roles;
     let g = &theme.geometry;
@@ -46,42 +160,10 @@ pub fn generate_shell_gtk4_css(theme: &ResolvedTheme) -> String {
     };
     let warn_tint = if theme.mode.is_dark() { 16 } else { 10 };
 
-    // Alpha-aware optical borders & Liquid Glass sheen tokens: remain crisp across ALL 6 surface
-    // elevations (never vanishing on surface_high / surface_highest like pre-baked solid RGB).
-    let border_subtle = if theme.mode.is_dark() {
-        "rgba(255, 255, 255, 0.09)"
-    } else {
-        "rgba(15, 23, 32, 0.11)"
-    };
-    let border_strong = if theme.mode.is_dark() {
-        "rgba(255, 255, 255, 0.16)"
-    } else {
-        "rgba(15, 23, 32, 0.20)"
-    };
-    let specular_top = if theme.mode.is_dark() {
-        "rgba(255, 255, 255, 0.14)"
-    } else {
-        "rgba(255, 255, 255, 0.86)"
-    };
-    let specular_bottom = if theme.mode.is_dark() {
-        "rgba(0, 0, 0, 0.26)"
-    } else {
-        "rgba(15, 23, 32, 0.08)"
-    };
     let glass_sheen = if theme.mode.is_dark() {
         "linear-gradient(180deg, rgba(255, 255, 255, 0.075) 0%, rgba(255, 255, 255, 0.015) 38%, rgba(0, 0, 0, 0.05) 100%)"
     } else {
         "linear-gradient(180deg, rgba(255, 255, 255, 0.56) 0%, rgba(255, 255, 255, 0.14) 44%, rgba(15, 23, 32, 0.03) 100%)"
-    };
-    let glass_hover = if theme.mode.is_dark() {
-        "rgba(255, 255, 255, 0.09)"
-    } else {
-        "rgba(15, 23, 32, 0.06)"
-    };
-    let glass_press = if theme.mode.is_dark() {
-        "rgba(255, 255, 255, 0.14)"
-    } else {
-        "rgba(15, 23, 32, 0.11)"
     };
 
     let floating_rim = if theme.mode.is_dark() {
@@ -135,36 +217,6 @@ pub fn generate_shell_gtk4_css(theme: &ResolvedTheme) -> String {
         String::new()
     };
 
-    // Polarity-aware hover/active fills: always shift away from foreground `on_*` luminance so
-    // Light `destructive:hover` deepens instead of washing out and Dark `primary:active` lifts
-    // instead of darkening into unreadable contrast.
-    let error_hover_pole = if r.on_error.relative_luminance() > r.error.relative_luminance() {
-        Rgb::BLACK
-    } else {
-        Rgb::WHITE
-    };
-    let error_hover = r
-        .error
-        .mix(error_hover_pole, 0.16)
-        .enforce_contrast(
-            error_hover_pole,
-            r.on_error,
-            crate::contrast::WCAG_AA_NORMAL.min(r.error.contrast_ratio(r.on_error)),
-        );
-    let accent_active_pole = if r.on_accent.relative_luminance() > r.accent.relative_luminance() {
-        Rgb::BLACK
-    } else {
-        Rgb::WHITE
-    };
-    let accent_active = r
-        .accent
-        .mix(accent_active_pole, 0.18)
-        .enforce_contrast(
-            accent_active_pole,
-            r.on_accent,
-            crate::contrast::WCAG_AAA_NORMAL.min(r.accent.contrast_ratio(r.on_accent)),
-        );
-
     let tnum_rule = if theme.tabular_numerals {
         "font-feature-settings: \"tnum\" 1;"
     } else {
@@ -194,58 +246,8 @@ pub fn generate_shell_gtk4_css(theme: &ResolvedTheme) -> String {
     let telem_tag_px = (theme.base_size_px * 0.72).max(10.0).round();
     let telem_val_px = (theme.base_size_px * 0.74).max(10.0).round();
 
-    format!(
-        r#"/* Generated by selandia-design · {preset} ({mode}, {eye_care}) */
-:root {{
-  --nyx-sunken: {sunken};
-  --nyx-bg: {bg};
-  --nyx-surface-low: {low};
-  --nyx-surface-card: {card};
-  --nyx-surface-high: {high};
-  --nyx-surface-highest: {highest};
-  --nyx-ink: {ink};
-  --nyx-ink-secondary: {ink2};
-  --nyx-ink-muted: {muted};
-  --nyx-accent: {accent};
-  --nyx-accent-hover: {accent_hover};
-  --nyx-accent-active: {accent_active};
-  --nyx-on-accent: {on_accent};
-  --nyx-accent-container: {accent_container};
-  --nyx-on-accent-container: {on_accent_container};
-  --nyx-secondary: {secondary};
-  --nyx-on-secondary: {on_secondary};
-  --nyx-secondary-container: {secondary_container};
-  --nyx-on-secondary-container: {on_secondary_container};
-  --nyx-success: {success};
-  --nyx-on-success: {on_success};
-  --nyx-warning: {warning};
-  --nyx-on-warning: {on_warning};
-  --nyx-error: {error};
-  --nyx-error-hover: {error_hover};
-  --nyx-on-error: {on_error};
-  --nyx-hairline: {hairline};
-  --nyx-hairline-strong: {hairline_strong};
-  --nyx-border-subtle: {border_subtle};
-  --nyx-border-strong: {border_strong};
-  --nyx-specular-top: {specular_top};
-  --nyx-specular-bottom: {specular_bottom};
-  --nyx-glass-hover: {glass_hover};
-  --nyx-glass-press: {glass_press};
-  --nyx-island-bg: {island_bg};
-  --accent-bg-color: {accent};
-  --accent-fg-color: {on_accent};
-  --accent-color: {accent};
-  --window-bg-color: {bg};
-  --window-fg-color: {ink};
-  --view-bg-color: {sunken};
-  --view-fg-color: {ink};
-  --headerbar-bg-color: {low};
-  --headerbar-fg-color: {ink};
-  --card-bg-color: {card};
-  --card-fg-color: {ink};
-  --popover-bg-color: {highest};
-  --popover-fg-color: {ink};
-}}
+    let raw = format!(
+        r#"/* Generated by selandia-design (GTK 4.12 flattened) · {preset} ({mode}, {eye_care}) */
 
 window.nyx-layer-transparent {{
   background-color: transparent;
@@ -1532,43 +1534,11 @@ levelbar.nyx-osd-level block.empty {{
         preset = theme.preset_id,
         mode = theme.mode.as_str(),
         eye_care = theme.eye_care.as_str(),
-        sunken = r.surface_sunken,
-        bg = r.background,
-        low = r.surface_low,
-        card = r.surface_card,
-        high = r.surface_high,
-        highest = r.surface_highest,
-        ink = r.ink,
-        ink2 = r.ink_secondary,
-        muted = r.ink_muted,
-        accent = r.accent,
-        accent_hover = r.accent_hover,
-        accent_active = accent_active,
-        on_accent = r.on_accent,
-        accent_container = r.accent_container,
-        on_accent_container = r.on_accent_container,
-        secondary = r.secondary,
-        on_secondary = r.on_secondary,
-        secondary_container = r.secondary_container,
-        on_secondary_container = r.on_secondary_container,
-        success = r.success,
-        on_success = r.on_success,
-        warning = r.warning,
-        on_warning = r.on_warning,
-        error = r.error,
-        error_hover = error_hover,
-        on_error = r.on_error,
-        hairline = r.hairline,
-        hairline_strong = r.hairline_strong,
-        border_subtle = border_subtle,
-        border_strong = border_strong,
-        specular_top = specular_top,
-        specular_bottom = specular_bottom,
         glass_sheen = glass_sheen,
-        glass_hover = glass_hover,
-        glass_press = glass_press,
         floating_rim = floating_rim,
         island_rim = island_rim,
+        specular_card = specular_card,
+        specular_ctrl = specular_ctrl,
         popover_bg = popover_bg,
         popover_shadow = popover_shadow,
         tooltip_shadow = tooltip_shadow,
@@ -1616,54 +1586,52 @@ levelbar.nyx-osd-level block.empty {{
         osd_bg = osd_bg,
         win_r = g.window_radius_px,
         badge_r = g.badge_radius_px,
-    )
+    );
+    flatten_nyx_css(&raw, theme)
 }
 
 fn render_gtk4_app_rules_body(theme: &ResolvedTheme) -> String {
     let r = &theme.roles;
     format!(
-        r#":root {{
-  --accent-bg-color: {accent};
-  --accent-fg-color: {on_accent};
-  --accent-color: {accent};
-  --window-bg-color: {bg};
-  --window-fg-color: {ink};
-  --view-bg-color: {sunken};
-  --view-fg-color: {ink};
-  --headerbar-bg-color: {low};
-  --headerbar-fg-color: {ink};
-  --headerbar-border-color: {hairline};
-  --headerbar-backdrop-color: {bg};
-  --headerbar-shade-color: {hairline};
-  --sidebar-bg-color: {low};
-  --sidebar-fg-color: {ink};
-  --sidebar-backdrop-color: {low};
-  --sidebar-border-color: {hairline};
-  --sidebar-shade-color: {hairline};
-  --secondary-sidebar-bg-color: {low};
-  --secondary-sidebar-fg-color: {ink};
-  --card-bg-color: {card};
-  --card-fg-color: {ink};
-  --card-shade-color: {hairline};
-  --dialog-bg-color: {high};
-  --dialog-fg-color: {ink};
-  --popover-bg-color: {highest};
-  --popover-fg-color: {ink};
-  --popover-shade-color: {hairline_strong};
-  --destructive-bg-color: {error};
-  --destructive-fg-color: {on_error};
-  --destructive-color: {error};
-  --success-bg-color: {success};
-  --success-fg-color: {on_success};
-  --success-color: {success};
-  --warning-bg-color: {warning};
-  --warning-fg-color: {on_warning};
-  --warning-color: {warning};
-  --error-bg-color: {error};
-  --error-fg-color: {on_error};
-  --error-color: {error};
-  --border-color: {hairline_strong};
-}}
+        r#"@define-color accent_bg_color {accent};
+@define-color accent_fg_color {on_accent};
+@define-color accent_color {accent};
+@define-color window_bg_color {bg};
+@define-color window_fg_color {ink};
+@define-color view_bg_color {sunken};
+@define-color view_fg_color {ink};
+@define-color headerbar_bg_color {low};
+@define-color headerbar_fg_color {ink};
+@define-color headerbar_border_color {hairline};
+@define-color headerbar_backdrop_color {bg};
+@define-color headerbar_shade_color {hairline};
+@define-color sidebar_bg_color {low};
+@define-color sidebar_fg_color {ink};
+@define-color sidebar_backdrop_color {low};
+@define-color sidebar_border_color {hairline};
+@define-color sidebar_shade_color {hairline};
+@define-color secondary_sidebar_bg_color {low};
+@define-color secondary_sidebar_fg_color {ink};
+@define-color card_bg_color {card};
+@define-color card_fg_color {ink};
+@define-color card_shade_color {hairline};
+@define-color dialog_bg_color {high};
+@define-color dialog_fg_color {ink};
+@define-color popover_bg_color {highest};
+@define-color popover_fg_color {ink};
+@define-color popover_shade_color {hairline_strong};
+@define-color destructive_bg_color {error};
+@define-color destructive_fg_color {on_error};
+@define-color destructive_color {error};
+@define-color success_bg_color {success};
+@define-color success_fg_color {on_success};
+@define-color success_color {success};
+@define-color warning_bg_color {warning};
+@define-color warning_fg_color {on_warning};
+@define-color warning_color {warning};
+@define-color error_bg_color {error};
+@define-color error_fg_color {on_error};
+@define-color error_color {error};
 
 .navigation-sidebar > row:selected {{
   box-shadow: inset 2px 0 {accent};
@@ -1700,12 +1668,12 @@ tooltip.background {{
 }
 
 /// Generate cross-application `gtk-3.0/gtk.css` or `gtk-4.0/gtk.css` synchronizing third-party
-/// GTK3, GTK4, and Libadwaita 1.10 apps with the active Selandia theme.
+/// GTK3, GTK 4.12+, and Libadwaita 1.5+ apps with the active Selandia theme.
 pub fn generate_app_gtk_css(theme: &ResolvedTheme, version: GtkVersion) -> String {
     let r = &theme.roles;
     match version {
         GtkVersion::Gtk4 => format!(
-            "/* Generated by selandia-design for GTK 4.24 / Libadwaita 1.10 · {preset} ({mode}) */\n{body}\n",
+            "/* Generated by selandia-design for GTK 4.12+ / Libadwaita 1.5+ · {preset} ({mode}) */\n{body}\n",
             preset = theme.preset_id,
             mode = theme.mode.as_str(),
             body = render_gtk4_app_rules_body(theme),
@@ -1808,27 +1776,15 @@ pub fn generate_named_gtk4_theme_css(theme: &ResolvedTheme) -> String {
     format!("{base_import}\n{}", generate_app_gtk_css(theme, GtkVersion::Gtk4))
 }
 
-/// Generate an adaptive `~/.config/gtk-4.0/gtk.css` using GTK 4.24's native
-/// `@media (prefers-color-scheme: dark/light)` queries so running GTK4 and Libadwaita apps
-/// (e.g. Nautilus) switch Dark/Light palettes live in 1 frame without restarting.
+/// Generate `~/.config/gtk-4.0/gtk.css` in the unified GTK 4.12+ / Libadwaita 1.5+
+/// `@define-color` solid-color dialect (zero `@media` / `:root` syntax, compatible across
+/// Ubuntu 24.04 / Debian 13 / Fedora / Arch; live polarity switching is driven by `gsettings`
+/// + `write_cross_app_themes`).
 pub fn generate_adaptive_gtk4_user_css(
-    dark_theme: &ResolvedTheme,
-    light_theme: &ResolvedTheme,
+    active_theme: &ResolvedTheme,
+    _opposite_theme: &ResolvedTheme,
 ) -> String {
-    let dark_indented = render_gtk4_app_rules_body(dark_theme)
-        .lines()
-        .map(|l| if l.is_empty() { String::new() } else { format!("  {l}") })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let light_indented = render_gtk4_app_rules_body(light_theme)
-        .lines()
-        .map(|l| if l.is_empty() { String::new() } else { format!("  {l}") })
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!(
-        "/* Generated by selandia-design for GTK 4.24 / Libadwaita 1.10 · {preset} (adaptive live dark/light) */\n@media (prefers-color-scheme: dark) {{\n{dark_indented}\n}}\n\n@media (prefers-color-scheme: light) {{\n{light_indented}\n}}\n",
-        preset = dark_theme.preset_id,
-    )
+    generate_app_gtk_css(active_theme, GtkVersion::Gtk4)
 }
 
 /// Generate a non-pinning `~/.config/gtk-3.0/gtk.css` header so `PRIORITY_USER` never freezes

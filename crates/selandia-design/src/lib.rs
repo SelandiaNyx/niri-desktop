@@ -1,10 +1,11 @@
 //! Shared architectural design system, strict single-language i18n copy validator,
-//! 18 WCAG AAA (`>= 7.0:1`) contrast-verified presets, GTK 4.24 CSS generator,
+//! 18 WCAG AAA (`>= 7.0:1`) contrast-verified presets, GTK 4.12 static flattened CSS generator,
 //! and atomic 11-application cross-ecosystem theme writers (`theme.kdl`, `alacritty.toml`,
 //! `gtk-3.0/4.0`, `fcitx5`, `kdeglobals`/`qt6ct`, `btop`, `cava`, `mpv`, `fish`,
 //! `nvim/lua/selandia_palette.lua`, `yazi/theme.toml`).
 
 pub mod contrast;
+pub mod css_flatten;
 pub mod gtk_css;
 pub mod i18n;
 pub mod presets;
@@ -14,10 +15,14 @@ pub mod writers;
 pub use contrast::{
     AnsiPalette, ColorParseError, Rgb, WCAG_AA_NORMAL, WCAG_AAA_NORMAL, WCAG_UI_COMPONENT,
 };
+pub use css_flatten::{
+    CssFlattenError, FORBIDDEN_GTK416_CSS_TOKENS, find_gtk416_css_tokens, flatten_gtk4_css,
+    flatten_nyx_css, format_css_color, mix_oklab_premul, parse_css_color,
+};
 pub use gtk_css::{
     GtkVersion, generate_adaptive_gtk4_user_css, generate_app_gtk_css,
     generate_clean_gtk3_user_css, generate_named_gtk3_theme_css, generate_named_gtk4_theme_css,
-    generate_shell_gtk4_css,
+    generate_shell_gtk4_css, nyx_css_tokens,
 };
 pub use i18n::{
     CopyViolation, IntoUiLocale, UiLocale, contains_cjk, is_cjk_char, tr, tr_const, tr_str,
@@ -245,11 +250,24 @@ mod tests {
                     ("shell", generate_shell_gtk4_css(&theme)),
                     ("app-gtk4", generate_app_gtk_css(&theme, GtkVersion::Gtk4)),
                 ] {
-                    assert!(css.contains(":root"));
+                    assert!(
+                        find_gtk416_css_tokens(&css).is_empty(),
+                        "{kind} CSS for {} ({:?}) leaked GTK 4.16+ tokens: {:?}",
+                        preset.id,
+                        mode,
+                        find_gtk416_css_tokens(&css)
+                    );
+                    if kind == "app-gtk4" {
+                        assert!(
+                            css.contains("@define-color accent_bg_color"),
+                            "missing GTK 4.12 @define-color rules in app-gtk4 CSS for {}",
+                            preset.id
+                        );
+                    }
                     if kind == "shell" {
                         assert!(
-                            css.contains("--nyx-on-error:"),
-                            "missing '--nyx-on-error:' in shell CSS for {}",
+                            css.contains(&format!("color: {};", theme.roles.on_error)),
+                            "missing concrete on_error color in shell CSS for {}",
                             preset.id
                         );
                         if preset.corner_profile == CornerProfile::SoftTactile {
@@ -503,8 +521,9 @@ mod tests {
         let gtk3_user = std::fs::read_to_string(&targets.gtk3_css).unwrap();
         assert!(!gtk3_user.contains("@define-color theme_bg_color"));
         let gtk4_user = std::fs::read_to_string(&targets.gtk4_css).unwrap();
-        assert!(gtk4_user.contains("@media (prefers-color-scheme: dark)"));
-        assert!(gtk4_user.contains("@media (prefers-color-scheme: light)"));
+        assert!(gtk4_user.contains("@define-color accent_bg_color"));
+        assert!(gtk4_user.contains("@define-color window_bg_color"));
+        assert!(find_gtk416_css_tokens(&gtk4_user).is_empty());
 
         let kde = std::fs::read_to_string(&targets.kdeglobals).unwrap();
         assert!(kde.contains("[Colors:Selection]"));
@@ -692,18 +711,33 @@ mod tests {
                         .with_corner_profile(profile);
                     let css = generate_shell_gtk4_css(&theme);
 
-                    // Polarity-aware hover/active tokens must be present and meet AA vs foregrounds.
-                    let extract_hex = |var: &str| -> Rgb {
-                        let needle = format!("{var}: #");
-                        let pos = css.find(&needle).unwrap_or_else(|| panic!("missing {var}"));
-                        Rgb::from_hex(&css[pos + needle.len() - 1..pos + needle.len() + 6]).unwrap()
+                    // Polarity-aware hover/active fills must be flattened to concrete Hex and meet AA vs foregrounds.
+                    assert!(
+                        find_gtk416_css_tokens(&css).is_empty(),
+                        "{} {:?} {:?}: residual GTK 4.16+ syntax: {:?}",
+                        preset.id,
+                        mode,
+                        profile,
+                        find_gtk416_css_tokens(&css)
+                    );
+                    let extract_rule_bg = |selector: &str| -> Rgb {
+                        let start = css
+                            .find(selector)
+                            .unwrap_or_else(|| panic!("missing selector {selector}"));
+                        let block = &css[start..];
+                        let needle = "background-color: #";
+                        let pos = block
+                            .find(needle)
+                            .unwrap_or_else(|| panic!("missing background-color hex in {selector}"));
+                        Rgb::from_hex(&block[pos + needle.len() - 1..pos + needle.len() + 6])
+                            .unwrap()
                     };
-                    let err_hover = extract_hex("--nyx-error-hover");
-                    let acc_active = extract_hex("--nyx-accent-active");
+                    let err_hover = extract_rule_bg("button.nyx-action-btn.destructive:hover {");
+                    let acc_active = extract_rule_bg("button.nyx-action-btn.primary:active,");
                     assert!(
                         err_hover.contrast_ratio(theme.roles.on_error)
                             >= WCAG_AA_NORMAL.min(theme.roles.error.contrast_ratio(theme.roles.on_error)),
-                        "{} {:?} {:?}: --nyx-error-hover regressed contrast",
+                        "{} {:?} {:?}: destructive:hover regressed contrast",
                         preset.id,
                         mode,
                         profile
@@ -711,7 +745,7 @@ mod tests {
                     assert!(
                         acc_active.contrast_ratio(theme.roles.on_accent)
                             >= WCAG_AA_NORMAL.min(theme.roles.accent.contrast_ratio(theme.roles.on_accent)),
-                        "{} {:?} {:?}: --nyx-accent-active regressed contrast",
+                        "{} {:?} {:?}: primary:active regressed contrast",
                         preset.id,
                         mode,
                         profile
@@ -721,7 +755,7 @@ mod tests {
                     if profile == CornerProfile::SoftTactile {
                         assert_eq!(theme.geometry.accent_spine_px, 0);
                         assert!(
-                            !css.contains("border-bottom: 2px solid var(--nyx-accent);"),
+                            !css.contains(&format!("border-bottom: 2px solid {};", theme.roles.accent)),
                             "{} {:?}: SoftTactile leaked 2px bottom accent spine",
                             preset.id,
                             mode

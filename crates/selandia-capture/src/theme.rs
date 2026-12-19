@@ -200,13 +200,10 @@ impl CaptureTheme {
         };
         let meta_px = (self.theme.base_size_px * 0.78).clamp(10.0, 15.0).round();
 
-        format!(
-            r#"{base_css}
-
+        let _ = error_hex;
+        let capture_extra = format!(
+            r#"
 /* === selandia-capture Spatial Glass v2 overlay & annotation toolbar === */
-:root {{
-  --nyx-danger: {error_hex};
-}}
 
 window.nyx-capture-window {{
   background-color: transparent;
@@ -381,6 +378,10 @@ label.nyx-capture-meta {{
   font-weight: 600;
 }}
 "#
+        );
+        format!(
+            "{base_css}\n{}",
+            selandia_design::flatten_nyx_css(&capture_extra, &self.theme)
         )
     }
 }
@@ -456,8 +457,14 @@ mod tests {
                     };
                     let css = ct.build_gtk4_css();
 
-                    // Must expose Spatial Glass specular rims, danger hover wash, and zero forbidden Web props.
-                    assert!(css.contains("--nyx-danger:"));
+                    // Must expose Spatial Glass specular rims, flattened concrete danger color, and zero forbidden props.
+                    assert!(
+                        selandia_design::find_gtk416_css_tokens(&css).is_empty(),
+                        "GTK 4.16+ syntax leaked for {}: {:?}",
+                        preset.id,
+                        selandia_design::find_gtk416_css_tokens(&css)
+                    );
+                    assert!(css.contains(&format!("color: {};", ct.theme.roles.error)));
                     assert!(css.contains("button.nyx-capture-action.danger:hover"));
                     assert!(css.contains("inset 0 1px 0 rgba(255, 255, 255,"));
                     assert!(!css.contains("cursor:"), "GTK4 CSS must never emit Web-only `cursor:`");

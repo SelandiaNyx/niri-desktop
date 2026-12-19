@@ -979,7 +979,7 @@ pub fn build_studio_window(
             let loc = cfg.locale;
             coord_r.set_locale(loc);
             coord_r.set_reduced_motion(cfg.reduced_motion);
-            coord_r.toast_overlay.dismiss_all();
+            coord_r.dismiss_all_toasts();
             let data = data_r.borrow().clone();
             let preserved_tab = *coord_r.active_tab.borrow();
 

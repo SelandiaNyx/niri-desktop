@@ -30,7 +30,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::gtk_css::{
-    GtkVersion, generate_adaptive_gtk4_user_css, generate_clean_gtk3_user_css,
+    GtkVersion, generate_app_gtk_css, generate_clean_gtk3_user_css,
     generate_named_gtk3_theme_css, generate_named_gtk4_theme_css, generate_shell_gtk4_css,
 };
 use crate::presets::{default_preset, find_preset};
@@ -212,7 +212,7 @@ pub fn write_cross_app_themes(
         ),
         (
             targets.gtk4_css.clone(),
-            generate_adaptive_gtk4_user_css(&dark_theme, &light_theme),
+            generate_app_gtk_css(theme, GtkVersion::Gtk4),
         ),
         (
             targets.gtk3_dark_theme_css.clone(),

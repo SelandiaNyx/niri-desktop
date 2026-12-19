@@ -66,6 +66,7 @@ pub struct DomainCoordinator {
     pub navigate_card_hook: NavigateCardHook,
     pub active_tab: Rc<RefCell<StudioTab>>,
     pub toast_overlay: libadwaita::ToastOverlay,
+    active_toasts: Rc<RefCell<Vec<glib::WeakRef<libadwaita::Toast>>>>,
     pub overlay_host: gtk4::Overlay,
     pub editor_dirty: Rc<Cell<bool>>,
     pub active_revert_dialog: Rc<Cell<bool>>,
@@ -98,6 +99,7 @@ impl DomainCoordinator {
             navigate_card_hook: Rc::new(RefCell::new(None)),
             active_tab: Rc::new(RefCell::new(initial_tab)),
             toast_overlay,
+            active_toasts: Rc::new(RefCell::new(Vec::new())),
             overlay_host,
             editor_dirty: Rc::new(Cell::new(false)),
             active_revert_dialog: Rc::new(Cell::new(false)),
@@ -199,16 +201,38 @@ impl DomainCoordinator {
         });
     }
 
-    pub fn toast(&self, msg: &str) {
-        let toast = libadwaita::Toast::builder()
-            .title(msg)
-            .timeout(3)
-            .build();
+    pub fn present_toast(&self, toast: libadwaita::Toast) {
+        let mut active = self.active_toasts.borrow_mut();
+        active.retain(|w| w.upgrade().is_some());
+        active.push(toast.downgrade());
+        drop(active);
         self.toast_overlay.add_toast(toast);
         crate::i18n_helpers::localize_gtk_stock_chrome(
             self.toast_overlay.upcast_ref::<gtk4::Widget>(),
             self.locale.get(),
         );
+    }
+
+    pub fn toast(&self, msg: &str) {
+        let toast = libadwaita::Toast::builder()
+            .title(msg)
+            .timeout(3)
+            .build();
+        self.present_toast(toast);
+    }
+
+    /// Dismiss all active toasts using Libadwaita 1.0+ `Toast::dismiss()` (compatible with
+    /// Libadwaita 1.5 without requiring `adw_toast_overlay_dismiss_all` from 1.7+).
+    pub fn dismiss_all_toasts(&self) {
+        let toasts: Vec<libadwaita::Toast> = self
+            .active_toasts
+            .borrow_mut()
+            .drain(..)
+            .filter_map(|w| w.upgrade())
+            .collect();
+        for toast in toasts {
+            toast.dismiss();
+        }
     }
 
     pub fn clear_for_rebuild(&self) {

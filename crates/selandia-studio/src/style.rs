@@ -1,19 +1,21 @@
-//! GTK 4.24.2 zero-warning stylesheet generator for `selandia-studio` (`com.selandianyx.Studio`).
+//! GTK 4.12+ zero-warning static flattened stylesheet generator for `selandia-studio`
+//! (`com.selandianyx.Studio`).
 //!
-//! Enforces the GTK4 4.24.2 CSS blacklist (zero Web-only properties) and layers
-//! structural archetype geometry (`ArchitecturalCrisp` / `SoftTactile` / `TechnicalChamfer`)
-//! and tabular OpenType numerals (`"tnum" 1`) onto `selandia_design::generate_shell_gtk4_css`.
+//! Enforces the GTK 4.12 CSS blacklist (zero Web-only properties and zero GTK 4.16+ `var(--*)` /
+//! `color-mix()` / `:root` / `@media` syntax) and layers structural archetype geometry
+//! (`ArchitecturalCrisp` / `SoftTactile` / `TechnicalChamfer`) and tabular OpenType numerals
+//! (`"tnum" 1`) onto `selandia_design::generate_shell_gtk4_css`.
 //!
 //! Also styles the grouped navigation rail (`.nyx-nav-group-hdr`, `.nyx-nav-icon`), the Home
 //! overview (`.nyx-quick-tile`, `.nyx-launch-card`, `.nyx-autofix-banner`, `.nyx-home-stat`) and
 //! the reusable segmented sub-tab bar (`.nyx-subtab-bar` / `.nyx-subtab-btn`). Layout spacing is
 //! always done with widget `spacing`/`margin`/`padding`, never the forbidden Web `gap:` property.
 
-use selandia_design::{CornerProfile, ResolvedTheme, generate_shell_gtk4_css};
+use selandia_design::{CornerProfile, ResolvedTheme, flatten_nyx_css, generate_shell_gtk4_css};
 use selandia_ipc::UiLocale;
 
-/// Web-only CSS properties strictly forbidden in GTK 4.24.2 (`GtkCssProvider` parsing-error traps).
-pub const FORBIDDEN_GTK4_CSS_PROPERTIES: [&str; 15] = [
+/// Web-only & GTK 4.16+ CSS tokens strictly forbidden in GTK 4.12 (`GtkCssProvider` parsing-error traps).
+pub const FORBIDDEN_GTK4_CSS_PROPERTIES: [&str; 19] = [
     "max-width:",
     "max-height:",
     "z-index:",
@@ -29,6 +31,10 @@ pub const FORBIDDEN_GTK4_CSS_PROPERTIES: [&str; 15] = [
     "\n  width:",
     "\n  height:",
     "{ width:",
+    "var(--",
+    "color-mix(",
+    ":root",
+    "@media",
 ];
 
 /// Return the structural CSS class applied to `.nyx-studio-window` for a given `CornerProfile`.
@@ -1111,7 +1117,7 @@ button.nyx-subtab-btn:focus-visible {{
         accent = r.accent,
     );
 
-    css.push_str(&studio_extra);
+    css.push_str(&flatten_nyx_css(&studio_extra, theme));
     css
 }
 
@@ -1141,9 +1147,8 @@ mod tests {
             .unwrap()
             .resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
         let css = generate_studio_css(&soft);
-        assert!(css.contains("--nyx-on-error:"));
-        assert!(css.contains("color: var(--nyx-on-error);"));
-        assert!(!css.contains("var(--nyx-hairline"));
+        assert!(css.contains(&format!("color: {};", soft.roles.on_error)));
+        assert!(selandia_design::find_gtk416_css_tokens(&css).is_empty());
         let active_block = css
             .split(".nyx-rail-workspace.active")
             .nth(1)

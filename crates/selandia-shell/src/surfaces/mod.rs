@@ -46,14 +46,52 @@ pub fn surface_has_incomplete_frame(window: &gtk4::ApplicationWindow) -> bool {
 }
 
 /// Return `true` when `window`'s `GdkFrameClock` is actively preparing a frame (`GDK_FRAME_PREPARING`).
+///
+/// `gdk_frame_timings_get_result` was introduced in GTK 4.24; resolving it lazily via `dlsym`
+/// preserves GTK 4.12–4.22 dynamic-link ABI compatibility while keeping full `GDK_FRAME_PREPARING`
+/// detection on GTK >= 4.24 (older GTK gracefully falls back to `!t.is_complete()`).
 pub fn surface_is_frame_preparing(window: &gtk4::ApplicationWindow) -> bool {
+    use glib::translate::ToGlibPtr;
+    use std::ffi::{c_int, c_void};
+    use std::sync::OnceLock;
+
+    const GDK_FRAME_PREPARING: c_int = 0;
+    type GetResultFn = unsafe extern "C" fn(*mut gdk4::ffi::GdkFrameTimings) -> c_int;
+    static GET_RESULT: OnceLock<Option<GetResultFn>> = OnceLock::new();
+    let Some(get_result) = *GET_RESULT.get_or_init(|| {
+        // SAFETY: `RTLD_DEFAULT` and a static NUL-terminated symbol name are valid for `dlsym`.
+        let ptr = unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                c"gdk_frame_timings_get_result".as_ptr(),
+            )
+        };
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: Matches `GdkFrameResult gdk_frame_timings_get_result(GdkFrameTimings *)`
+            // in `<gdk/gdkframetimings.h>`.
+            Some(unsafe { std::mem::transmute::<*mut c_void, GetResultFn>(ptr) })
+        }
+    }) else {
+        return false;
+    };
+
     let Some(clock) = window.frame_clock() else {
         return false;
     };
     let timings = clock
         .current_timings()
         .or_else(|| clock.timings(clock.frame_counter()));
-    timings.is_some_and(|t| !t.is_complete() && t.result() == gdk4::FrameResult::Preparing)
+    timings.is_some_and(|t| {
+        !t.is_complete()
+            && {
+                // SAFETY: `t` is a valid live `GdkFrameTimings` boxed instance for the duration of the call.
+                let raw: *mut gdk4::ffi::GdkFrameTimings =
+                    ToGlibPtr::<*const gdk4::ffi::GdkFrameTimings>::to_glib_none(&t).0 as *mut _;
+                !raw.is_null() && unsafe { get_result(raw) == GDK_FRAME_PREPARING }
+            }
+    })
 }
 
 /// Upper bound on `24ms` retries while waiting for an incomplete frame (~1.06s).

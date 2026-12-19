@@ -257,7 +257,7 @@ impl MockDaemonState {
             ColorMode::Light
         };
 
-        // Exercise real `selandia-design` WCAG AAA resolution + GTK 4.24 CSS generation on every cycle!
+        // Exercise real `selandia-design` WCAG AAA resolution + GTK 4.12 flattened CSS generation on every cycle!
         let mut resolved =
             preset.resolve_with_overrides(mode, eye_mode, false, opacity_override, font_scale);
         if let Some(cp) = corner_override {
@@ -269,6 +269,7 @@ impl MockDaemonState {
             || !css.contains(".nyx-tray-pod")
             || !css.contains(".nyx-ai-drawer")
             || css.contains("backdrop-filter")
+            || !selandia_design::find_gtk416_css_tokens(&css).is_empty()
         {
             self.warnings
                 .push(format!("invalid generated GTK4 CSS for preset {}", preset.id));

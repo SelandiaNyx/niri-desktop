@@ -175,7 +175,7 @@ mod tests {
     fn capture_theme_generates_valid_selandia_design_css() {
         let ct = CaptureTheme::load_active();
         let css = ct.build_gtk4_css();
-        assert!(css.contains(":root"));
+        assert!(selandia_design::find_gtk416_css_tokens(&css).is_empty());
         assert!(css.contains(".nyx-capture-toolbar"));
         assert!(css.contains("button.nyx-capture-tool.active"));
     }

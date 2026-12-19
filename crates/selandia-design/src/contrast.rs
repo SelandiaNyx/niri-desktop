@@ -126,7 +126,8 @@ impl Rgb {
         Self::from_oklab(l1 + (l2 - l1) * w, a1 + (a2 - a1) * w, b1 + (b2 - b1) * w)
     }
 
-    fn to_oklab(self) -> (f64, f64, f64) {
+    /// Convert sRGB to perceptual OKLab `(L, a, b)` coordinates (`L` in `0.0..=1.0`).
+    pub fn to_oklab(self) -> (f64, f64, f64) {
         let r = channel_to_linear(self.r);
         let g = channel_to_linear(self.g);
         let b = channel_to_linear(self.b);
@@ -148,24 +149,75 @@ impl Rgb {
         )
     }
 
-    fn from_oklab(ok_l: f64, ok_a: f64, ok_b: f64) -> Self {
-        let l_ = ok_l + 0.3963377774 * ok_a + 0.2158037573 * ok_b;
-        let m_ = ok_l - 0.1055613458 * ok_a - 0.0638541728 * ok_b;
-        let s_ = ok_l - 0.0894841775 * ok_a - 1.2914855480 * ok_b;
-
-        let l = l_ * l_ * l_;
-        let m = m_ * m_ * m_;
-        let s = s_ * s_ * s_;
-
-        let r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
-        let g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
-        let b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
-
+    /// Convert perceptual OKLab `(L, a, b)` coordinates back to clamped sRGB.
+    pub fn from_oklab(ok_l: f64, ok_a: f64, ok_b: f64) -> Self {
+        let (r, g, b) = oklab_to_linear_srgb(ok_l, ok_a, ok_b);
         Self {
             r: linear_to_channel(r),
             g: linear_to_channel(g),
             b: linear_to_channel(b),
         }
+    }
+
+    /// Convert sRGB to cylindrical OKLCH `(L, C, H_deg)` where `H_deg` is in `[0.0, 360.0)`.
+    pub fn to_oklch(self) -> (f64, f64, f64) {
+        let (l, a, b) = self.to_oklab();
+        let c = a.hypot(b);
+        let h = if c < 1e-7 {
+            0.0
+        } else {
+            b.atan2(a).to_degrees().rem_euclid(360.0)
+        };
+        (l, c, h)
+    }
+
+    /// Convert cylindrical OKLCH `(L, C, H_deg)` to sRGB using constant-hue chroma reduction when
+    /// the requested point lies outside the sRGB gamut (prevents channel-clipping hue shifts).
+    pub fn from_oklch(l: f64, c: f64, h_deg: f64) -> Self {
+        let l_clamped = l.clamp(0.0, 1.0);
+        if l_clamped <= 1e-6 {
+            return Self::BLACK;
+        }
+        if l_clamped >= 1.0 - 1e-6 {
+            return Self::WHITE;
+        }
+        let h_rad = h_deg.rem_euclid(360.0).to_radians();
+        let (sin_h, cos_h) = h_rad.sin_cos();
+        let target_c = c.max(0.0);
+
+        let in_gamut = |chroma: f64| -> bool {
+            let (r, g, b) = oklab_to_linear_srgb(l_clamped, chroma * cos_h, chroma * sin_h);
+            (-1e-4..=1.0 + 1e-4).contains(&r)
+                && (-1e-4..=1.0 + 1e-4).contains(&g)
+                && (-1e-4..=1.0 + 1e-4).contains(&b)
+        };
+
+        let safe_c = if in_gamut(target_c) {
+            target_c
+        } else {
+            let mut lo = 0.0_f64;
+            let mut hi = target_c;
+            for _ in 0..18 {
+                let mid = (lo + hi) * 0.5;
+                if in_gamut(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        Self::from_oklab(l_clamped, safe_c * cos_h, safe_c * sin_h)
+    }
+
+    /// Euclidean perceptual color difference `ΔE_oklab` between two sRGB colors.
+    pub fn delta_e_oklab(self, other: Self) -> f64 {
+        let (l1, a1, b1) = self.to_oklab();
+        let (l2, a2, b2) = other.to_oklab();
+        let dl = l1 - l2;
+        let da = a1 - a2;
+        let db = b1 - b2;
+        (dl * dl + da * da + db * db).sqrt()
     }
 
     /// Alpha-composite `self` at `alpha` over opaque `backdrop` in OKLab perceptual space.
@@ -272,6 +324,21 @@ fn linear_to_channel(linear: f64) -> u8 {
         1.055 * c.powf(1.0 / 2.4) - 0.055
     };
     (srgb * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn oklab_to_linear_srgb(ok_l: f64, ok_a: f64, ok_b: f64) -> (f64, f64, f64) {
+    let l_ = ok_l + 0.3963377774 * ok_a + 0.2158037573 * ok_b;
+    let m_ = ok_l - 0.1055613458 * ok_a - 0.0638541728 * ok_b;
+    let s_ = ok_l - 0.0894841775 * ok_a - 1.2914855480 * ok_b;
+
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
+
+    let r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+    let g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+    let b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+    (r, g, b)
 }
 
 /// 16-color terminal ANSI palette with WCAG AAA >= 7:1 contrast on terminal `background`.

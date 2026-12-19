@@ -596,7 +596,7 @@ pub(super) fn build_playlist_schedule_card(
                                 }
                                 sh_undo.trigger_gallery_refresh();
                             });
-                            coord_r.toast_overlay.add_toast(toast);
+                            coord_r.present_toast(toast);
                         }
                     });
                 }

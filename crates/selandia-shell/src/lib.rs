@@ -263,7 +263,7 @@ mod tests {
     fn verifies_gtk4_and_layer_shell_linkage_specs_and_self_test() {
         let (gmaj, gmin, _gmic, lmaj, lmin, _lmic) = linked_toolkit_versions();
         assert_eq!(gmaj, 4);
-        assert!(gmin >= 16, "expected GTK >= 4.16, found 4.{gmin}");
+        assert!(gmin >= 12, "expected GTK >= 4.12, found 4.{gmin}");
         assert_eq!(lmaj, 1);
         assert_eq!(APP_ID, "com.selandianyx.Shell");
         let _ = lmin;
