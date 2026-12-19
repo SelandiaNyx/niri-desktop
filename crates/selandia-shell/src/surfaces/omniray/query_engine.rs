@@ -23,9 +23,10 @@ use selandia_sys::apps_and_store::{
     EmojiEntry, SnippetCommand, SnippetEntry, parse_snippet_command, search_emojis,
     search_snippets,
 };
+use selandia_sys::db::ClipboardCategory;
 use selandia_sys::{
-    ClipboardSummary, DesktopAppEntry, NiriWindow, OmniEvalResult, eval_omni_expression,
-    rank_desktop_apps,
+    ClipboardSummary, DesktopAppEntry, MAX_CLIPBOARD_ENTRIES, NiriWindow, OmniEvalResult,
+    eval_omni_expression, rank_desktop_apps,
 };
 
 use super::commands_catalog::{OS_ACTIONS, OsActionEntry, STUDIO_SETTINGS, StudioSettingEntry};
@@ -200,12 +201,74 @@ pub(crate) fn build_omni_items(
 }
 
 /// Extended builder supporting lazy snippets (`;`) and non-blocking file search results (`.`).
+#[cfg(test)]
 pub(crate) fn build_omni_items_with_extras(
     model: &ShellModel,
     active_mode: OmniMode,
     q_str: &str,
     snippets: &[SnippetEntry],
     file_results: &[FileSearchResult],
+) -> Vec<OmniItem> {
+    build_omni_items_with_clip_filter(
+        model,
+        active_mode,
+        q_str,
+        snippets,
+        file_results,
+        ClipboardCategory::All,
+        None,
+    )
+}
+
+/// Filter pre-fetched clipboard summaries in memory by category and case-insensitive substring
+/// query while strictly keeping pinned entries floated to the top (`pinned DESC, updated_at_ms DESC, id DESC`).
+pub(crate) fn filter_clipboard_summaries(
+    summaries: &[ClipboardSummary],
+    query: &str,
+    category: ClipboardCategory,
+    limit: usize,
+) -> Vec<ClipboardSummary> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let needle = query.trim().to_lowercase();
+    let has_needle = !needle.is_empty();
+
+    let mut matched: Vec<ClipboardSummary> = summaries
+        .iter()
+        .filter(|row| category.matches_summary(row))
+        .filter(|row| {
+            if !has_needle {
+                return true;
+            }
+            row.text_preview
+                .as_deref()
+                .is_some_and(|p| p.to_lowercase().contains(&needle))
+                || row.mime_type.to_lowercase().contains(&needle)
+        })
+        .cloned()
+        .collect();
+
+    matched.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    matched.truncate(limit);
+    matched
+}
+
+/// Extended builder supporting lazy snippets (`;`), async file results (`.`), and
+/// zero-DB-query in-memory Clipboard 2.0 category filtering.
+pub(crate) fn build_omni_items_with_clip_filter(
+    model: &ShellModel,
+    active_mode: OmniMode,
+    q_str: &str,
+    snippets: &[SnippetEntry],
+    file_results: &[FileSearchResult],
+    clip_category: ClipboardCategory,
+    cached_clip_summaries: Option<&[ClipboardSummary]>,
 ) -> Vec<OmniItem> {
     let locale = model.locale();
     match detect_power_prefix(active_mode, q_str) {
@@ -318,13 +381,23 @@ pub(crate) fn build_omni_items_with_extras(
             }
         }
         OmniMode::Clipboard => {
-            if let Ok(rows) = model
-                .store
-                .search_clipboard_summaries(q_str, MAX_DISPLAY_RESULTS)
-            {
-                for r in rows {
-                    next_items.push(OmniItem::Clipboard(r));
-                }
+            let owned_fallback: Vec<ClipboardSummary>;
+            let source_slice = if let Some(cached) = cached_clip_summaries {
+                cached
+            } else {
+                owned_fallback = model
+                    .store
+                    .recent_clipboard_summaries(MAX_CLIPBOARD_ENTRIES)
+                    .unwrap_or_default();
+                &owned_fallback
+            };
+            for r in filter_clipboard_summaries(
+                source_slice,
+                q_str,
+                clip_category,
+                MAX_DISPLAY_RESULTS,
+            ) {
+                next_items.push(OmniItem::Clipboard(r));
             }
         }
         OmniMode::Windows => {
@@ -719,5 +792,101 @@ mod tests {
 
         let snip_cmd_hits = build_omni_items(&model, OmniMode::Apps, ";+ hi = hello world");
         assert!(matches!(snip_cmd_hits.first(), Some(OmniItem::SnippetCmd(_))));
+    }
+
+    #[test]
+    fn clipboard_in_memory_filter_keeps_pinned_on_top_and_partitions_categories() {
+        let mk = |id: i64, mime: &str, preview: Option<&str>, pinned: bool, ts: i64| {
+            ClipboardSummary {
+                id,
+                mime_type: mime.to_string(),
+                content_hash: format!("{id:064x}"),
+                payload_len: preview.map_or(128, str::len),
+                text_preview: preview.map(str::to_string),
+                width: None,
+                height: None,
+                pinned,
+                updated_at_ms: ts,
+            }
+        };
+
+        let sample = vec![
+            mk(1, "text/plain", Some("old pinned note"), true, 100),
+            mk(2, "text/plain", Some("newer text note"), false, 500),
+            mk(3, "text/plain", Some("https://niri.example.org/docs"), false, 400),
+            mk(4, "image/png", None, false, 600),
+            mk(5, "text/plain", Some("javascript:alert(1)"), false, 300),
+            mk(6, "text/plain", Some("http://localhost:8080"), true, 50),
+        ];
+
+        let all = filter_clipboard_summaries(&sample, "", ClipboardCategory::All, 20);
+        let all_ids: Vec<i64> = all.iter().map(|r| r.id).collect();
+        // Pinned rows strictly lead (sorted newest-first among themselves), then unpinned newest-first
+        assert_eq!(all_ids, vec![1, 6, 4, 2, 3, 5]);
+
+        let pinned = filter_clipboard_summaries(&sample, "", ClipboardCategory::Pinned, 20);
+        assert_eq!(pinned.iter().map(|r| r.id).collect::<Vec<_>>(), vec![1, 6]);
+
+        let links = filter_clipboard_summaries(&sample, "", ClipboardCategory::Links, 20);
+        assert_eq!(links.iter().map(|r| r.id).collect::<Vec<_>>(), vec![6, 3]);
+
+        let images = filter_clipboard_summaries(&sample, "", ClipboardCategory::Images, 20);
+        assert_eq!(images.iter().map(|r| r.id).collect::<Vec<_>>(), vec![4]);
+
+        let text = filter_clipboard_summaries(&sample, "", ClipboardCategory::Text, 20);
+        assert_eq!(text.iter().map(|r| r.id).collect::<Vec<_>>(), vec![1, 2, 5]);
+
+        // Case-insensitive query combined with category filter
+        let q_links = filter_clipboard_summaries(&sample, "LOCALHOST", ClipboardCategory::Links, 20);
+        assert_eq!(q_links.iter().map(|r| r.id).collect::<Vec<_>>(), vec![6]);
+        let q_miss = filter_clipboard_summaries(&sample, "niri", ClipboardCategory::Text, 20);
+        assert!(q_miss.is_empty());
+
+        // Respects display limit
+        let capped = filter_clipboard_summaries(&sample, "", ClipboardCategory::All, 2);
+        assert_eq!(capped.iter().map(|r| r.id).collect::<Vec<_>>(), vec![1, 6]);
+    }
+
+    #[test]
+    fn filter_clipboard_summaries_handles_zero_limit_mime_search_and_cjk_queries() {
+        let sample = vec![
+            ClipboardSummary {
+                id: 1,
+                mime_type: "text/plain;charset=utf-8".to_string(),
+                content_hash: "1".repeat(64),
+                payload_len: 12,
+                text_preview: Some("你好世界".to_string()),
+                width: None,
+                height: None,
+                pinned: false,
+                updated_at_ms: 100,
+            },
+            ClipboardSummary {
+                id: 2,
+                mime_type: "image/png".to_string(),
+                content_hash: "2".repeat(64),
+                payload_len: 512,
+                text_preview: None,
+                width: Some(64),
+                height: Some(64),
+                pinned: false,
+                updated_at_ms: 200,
+            },
+        ];
+        assert!(filter_clipboard_summaries(&sample, "", ClipboardCategory::All, 0).is_empty());
+        assert_eq!(
+            filter_clipboard_summaries(&sample, "你好", ClipboardCategory::Text, 10)
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(
+            filter_clipboard_summaries(&sample, "IMAGE/PNG", ClipboardCategory::All, 10)
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
     }
 }
