@@ -25,6 +25,10 @@ const XKB_KEY_ESCAPE: u32 = 0xff1b;
 const XKB_KEY_KP_ENTER: u32 = 0xff8d;
 const XKB_KEY_UPPER_U: u32 = 0x0055;
 const XKB_KEY_LOWER_U: u32 = 0x0075;
+const XKB_KEY_XF86_AUDIO_PLAY: u32 = 0x1008_ff14;
+const XKB_KEY_XF86_AUDIO_PREV: u32 = 0x1008_ff16;
+const XKB_KEY_XF86_AUDIO_NEXT: u32 = 0x1008_ff17;
+const XKB_KEY_XF86_AUDIO_PAUSE: u32 = 0x1008_ff31;
 
 const XKB_COMPOSE_COMPILE_NO_FLAGS: c_uint = 0;
 const XKB_COMPOSE_FORMAT_TEXT_V1: c_uint = 1;
@@ -507,6 +511,23 @@ impl XkbKeyboardState {
         keysym == XKB_KEY_BACKSPACE
     }
 
+    /// Map hardware media transport keysyms (`XF86AudioPlay`/`Pause`/`Next`/`Prev`) cleanly
+    /// without altering password input or `KeyPressAction` semantics.
+    pub fn media_key_command(&self, evdev_key: u32) -> Option<selandia_ipc::MediaCommand> {
+        let st = self.state?;
+        let xkb_key = evdev_key.saturating_add(8);
+        // SAFETY: `st` is a valid `xkb_state`.
+        let keysym = unsafe { xkb_state_key_get_one_sym(st.as_ptr(), xkb_key) };
+        match keysym {
+            XKB_KEY_XF86_AUDIO_PLAY | XKB_KEY_XF86_AUDIO_PAUSE => {
+                Some(selandia_ipc::MediaCommand::PlayPause)
+            }
+            XKB_KEY_XF86_AUDIO_NEXT => Some(selandia_ipc::MediaCommand::Next),
+            XKB_KEY_XF86_AUDIO_PREV => Some(selandia_ipc::MediaCommand::Previous),
+            _ => None,
+        }
+    }
+
     fn feed_compose_keysym(&mut self, keysym: u32) -> Option<KeyPressAction> {
         let cs = self.compose_state?;
         // SAFETY: `cs` is a live `xkb_compose_state`.
@@ -805,5 +826,27 @@ mod tests {
             xkb.translate_key_press(30),
             KeyPressAction::InsertText("a".to_string())
         );
+    }
+
+    #[test]
+    fn xkb_maps_hardware_media_keys_without_emitting_text() {
+        let mut xkb = XkbKeyboardState::new().expect("xkbcommon context must initialize");
+        assert!(xkb.load_default_rmlvo());
+        // Linux evdev codes: KEY_NEXTSONG=163, KEY_PLAYPAUSE=164, KEY_PREVIOUSSONG=165
+        assert_eq!(
+            xkb.media_key_command(164),
+            Some(selandia_ipc::MediaCommand::PlayPause)
+        );
+        assert_eq!(
+            xkb.media_key_command(163),
+            Some(selandia_ipc::MediaCommand::Next)
+        );
+        assert_eq!(
+            xkb.media_key_command(165),
+            Some(selandia_ipc::MediaCommand::Previous)
+        );
+        assert_eq!(xkb.media_key_command(30), None);
+        // Hardware media keys must remain `NoOp` in password translation.
+        assert_eq!(xkb.translate_key_press(164), KeyPressAction::NoOp);
     }
 }

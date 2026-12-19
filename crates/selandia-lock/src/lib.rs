@@ -1,6 +1,7 @@
 //! Production native `ext-session-lock-v1` + Linux-PAM (`libpam.so`) + `libxkbcommon` +
 //! Cairo/Pango 4K fractional-scale-aware Wayland session locker (`selandia-lock`).
 
+pub mod media_status;
 pub mod renderer;
 pub mod security;
 pub mod state_loader;
@@ -11,9 +12,16 @@ use selandia_sys::pam_strerror;
 use selandia_wayland::Proxy;
 use selandia_wayland::official::ext_session_lock_v1::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
 
+pub use media_status::{
+    BatteryChargeState, BatterySnapshot, ENV_HIDE_MEDIA, HitRect, LockStatusSnapshot,
+    LockStatusWorker, MediaControlAction, MediaHitTargets, NowPlayingSnapshot,
+    is_media_hidden_from_env, probe_system_battery, probe_system_battery_in,
+    resolve_hide_media_setting, sanitize_and_truncate,
+};
 pub use renderer::{
-    AuthVisualState, BackdropCache, LockFrameParams, RenderError, collect_lockscreen_copy,
-    paint_lockscreen_frame, render_into_shm_buffer, render_offscreen_preview_png,
+    AuthVisualState, BackdropCache, LockFrameExtras, LockFrameParams, RenderError,
+    collect_lockscreen_copy, paint_lockscreen_frame, paint_lockscreen_frame_full,
+    render_into_shm_buffer, render_into_shm_buffer_full, render_offscreen_preview_png,
 };
 pub use security::{
     LockAuthError, MAX_PASSWORD_BYTES, PAM_SERVICE_CANDIDATES, SecretPasswordBuffer,

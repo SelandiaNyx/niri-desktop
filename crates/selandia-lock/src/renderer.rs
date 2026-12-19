@@ -21,6 +21,10 @@ use selandia_design::{ResolvedTheme, Rgb, WCAG_AA_NORMAL, tr};
 use selandia_ipc::UiLocale;
 use thiserror::Error;
 
+use crate::media_status::{
+    BatteryChargeState, BatterySnapshot, HitRect, MediaControlAction, MediaHitTargets,
+    NowPlayingSnapshot,
+};
 use crate::state_loader::ClockSnapshot;
 
 // Direct FFI to installed `/usr/lib/libpangocairo-1.0.so` (zero extra Rust crates needed).
@@ -65,6 +69,14 @@ pub enum AuthVisualState {
         failed_attempts: u32,
         shake_offset_px: f64,
     },
+}
+
+/// Optional live hardware battery & privacy-safe MPRIS media chrome for a lockscreen frame.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LockFrameExtras<'a> {
+    pub battery: Option<&'a BatterySnapshot>,
+    pub media: Option<&'a NowPlayingSnapshot>,
+    pub hovered_media_btn: Option<MediaControlAction>,
 }
 
 /// Complete immutable snapshot of parameters needed to paint a lockscreen frame.
@@ -245,6 +257,12 @@ pub fn collect_lockscreen_copy(
         capsule_error_label(locale).to_string(),
         error_feedback_message(locale, failed_attempts),
         footer_hint_label(locale, username),
+        tr(locale, "未知曲目", "Untitled Track").to_string(),
+        tr(locale, "正在播放", "Playing").to_string(),
+        tr(locale, "已暂停", "Paused").to_string(),
+        tr(locale, "正在充电", "Charging").to_string(),
+        tr(locale, "电池供电", "On Battery").to_string(),
+        tr(locale, "已充满", "Fully Charged").to_string(),
     ]
 }
 
@@ -1042,50 +1060,540 @@ fn draw_top_corner_captions(
     let _ = rh;
 }
 
-fn draw_layout_short_pill(
+fn draw_battery_badge(
     cr: &Context,
     w: f64,
     s: f64,
     theme: &ResolvedTheme,
     sans_stack: &str,
-    tag: &str,
+    battery: &BatterySnapshot,
 ) -> Result<(), RenderError> {
     let r = &theme.roles;
     let dark = theme.mode.is_dark();
     let fs = theme_font_scale(theme);
     let margin = (32.0 * s).round();
+    let label = battery.percent_label();
+
     let layout = create_pango_layout(cr);
     let mut desc = FontDescription::new();
     desc.set_family(sans_stack);
     desc.set_weight(Weight::Semibold);
-    desc.set_absolute_size((11.0 * s * fs).round() * f64::from(pango::SCALE));
+    desc.set_absolute_size((11.5 * s * fs).round() * f64::from(pango::SCALE));
     layout.set_font_description(Some(&desc));
-    layout.set_text(tag);
+    let attrs = AttrList::new();
+    attrs.insert(AttrFontFeatures::new("tnum=1, zero=1"));
+    layout.set_attributes(Some(&attrs));
+    layout.set_text(&label);
 
     let (tw, th) = layout.pixel_size();
-    let pad_x = (10.0 * s).round();
-    let pad_y = (3.5 * s).round();
-    let bw = f64::from(tw) + pad_x * 2.0;
-    let bh = f64::from(th) + pad_y * 2.0;
+    let icon_w = (20.0 * s).round();
+    let icon_h = (10.5 * s).round();
+    let nub_w = (2.0 * s).round().max(1.5);
+    let gap = (7.0 * s).round();
+    let pad_x = (10.5 * s).round();
+    let pad_y = (4.5 * s).round();
+
+    let bw = pad_x * 2.0 + icon_w + nub_w + gap + f64::from(tw);
+    let bh = f64::from(th).max(icon_h + 2.0 * s) + pad_y * 2.0;
     let bx = (w - margin - (12.0 * s).round() - bw).round();
-    let by = (margin + (30.0 * s * fs.clamp(0.95, 1.2)).round()).round();
+    let by = (margin + (32.0 * s * fs.clamp(0.95, 1.2)).round()).round();
+
+    let is_low = battery.state.is_low_warning(battery.percent);
+    let is_charging = matches!(
+        battery.state,
+        BatteryChargeState::Charging | BatteryChargeState::Full
+    );
+    let accent_rgb = if is_low {
+        r.warning
+    } else if is_charging {
+        r.success
+    } else {
+        r.ink_secondary
+    };
 
     let radius = pill_corner_radius(theme, bh, s);
     rounded_rect(cr, bx, by, bw, bh, radius);
-    set_rgb_alpha(cr, r.surface_card, glass_surface_alpha(theme, 0.88, false));
+    set_rgb_alpha(cr, r.surface_card, glass_surface_alpha(theme, 0.86, false));
     cr.fill()?;
     draw_liquid_glass_specular_rim(cr, bx, by, bw, bh, radius, s, dark)?;
 
     rounded_rect(cr, bx, by, bw, bh, radius);
     cr.set_line_width((f64::from(theme.geometry.border_width_px.max(1)) * s).max(1.0));
-    set_rgb_alpha(cr, r.hairline_strong, 0.65);
+    set_rgb_alpha(
+        cr,
+        if is_low { r.warning } else { r.hairline_strong },
+        if is_low { 0.78 } else { 0.62 },
+    );
     cr.stroke()?;
 
+    // Pure Cairo vector battery shell + proportional fill + optional charging bolt.
+    let ix = bx + pad_x;
+    let iy = (by + (bh - icon_h) * 0.5).round();
+    let shell_r = (2.2 * s).min(icon_h * 0.35);
+    rounded_rect(cr, ix, iy, icon_w, icon_h, shell_r);
+    cr.set_line_width((1.2 * s).max(1.0));
+    set_rgb_alpha(cr, accent_rgb, 0.88);
+    cr.stroke()?;
+
+    // Positive terminal nub on the right side of the shell.
+    let nub_h = (icon_h * 0.44).round().max(3.0 * s);
+    rounded_rect(
+        cr,
+        ix + icon_w + (0.8 * s),
+        iy + (icon_h - nub_h) * 0.5,
+        nub_w,
+        nub_h,
+        (0.8 * s).max(0.5),
+    );
+    set_rgb_alpha(cr, accent_rgb, 0.78);
+    cr.fill()?;
+
+    let inset = (1.8 * s).max(1.5);
+    let inner_w = (icon_w - inset * 2.0).max(2.0);
+    let fill_frac = f64::from(battery.percent.min(100)) / 100.0;
+    let fill_w = (inner_w * fill_frac).clamp(if battery.percent > 0 { 1.5 * s } else { 0.0 }, inner_w);
+    if fill_w > 0.1 {
+        rounded_rect(
+            cr,
+            ix + inset,
+            iy + inset,
+            fill_w,
+            (icon_h - inset * 2.0).max(2.0),
+            (1.1 * s).min(2.0),
+        );
+        set_rgb_alpha(cr, accent_rgb, 0.92);
+        cr.fill()?;
+    }
+
+    if battery.state.is_charging() {
+        let pole_fg = if dark { Rgb::BLACK } else { Rgb::WHITE };
+        let b_cx = ix + icon_w * 0.5;
+        let b_cy = iy + icon_h * 0.5;
+        cr.new_sub_path();
+        cr.move_to(b_cx + 0.8 * s, b_cy - 3.6 * s);
+        cr.line_to(b_cx - 2.2 * s, b_cy + 0.4 * s);
+        cr.line_to(b_cx + 0.1 * s, b_cy + 0.4 * s);
+        cr.line_to(b_cx - 0.8 * s, b_cy + 3.6 * s);
+        cr.line_to(b_cx + 2.2 * s, b_cy - 0.4 * s);
+        cr.line_to(b_cx - 0.1 * s, b_cy - 0.4 * s);
+        cr.close_path();
+        set_rgb_alpha(cr, pole_fg, 0.92);
+        cr.fill()?;
+    }
+
     let pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
-    let text_rgb = r.ink_secondary.enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL);
-    set_rgb_alpha(cr, text_rgb, 0.94);
-    cr.move_to(bx + pad_x, by + pad_y);
+    let text_rgb = if is_low {
+        r.warning.enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL)
+    } else {
+        r.ink_secondary
+            .enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL)
+    };
+    set_rgb_alpha(cr, text_rgb, 0.95);
+    cr.move_to(ix + icon_w + nub_w + gap, by + (bh - f64::from(th)) * 0.5);
     show_pango_layout(cr, &layout);
+    Ok(())
+}
+
+/// Draw the centered Caps-Lock warning and/or XKB layout micro-pill row directly above the
+/// password capsule so users always catch active Caps Lock or non-primary layouts before typing.
+#[allow(clippy::too_many_arguments)]
+fn draw_input_status_row(
+    cr: &Context,
+    center_x: f64,
+    top_y: f64,
+    s: f64,
+    theme: &ResolvedTheme,
+    locale: UiLocale,
+    sans_stack: &str,
+    caps_lock_active: bool,
+    layout_short_name: Option<&str>,
+) -> Result<(), RenderError> {
+    let layout_tag = layout_short_name.map(str::trim).filter(|t| !t.is_empty());
+    if !caps_lock_active && layout_tag.is_none() {
+        return Ok(());
+    }
+
+    let r = &theme.roles;
+    let dark = theme.mode.is_dark();
+    let fs = theme_font_scale(theme);
+    let pad_x = (13.0 * s).round();
+    let pad_y = (5.0 * s).round();
+    let gap = (8.0 * s).round();
+
+    let caps_layout = caps_lock_active.then(|| {
+        let l = create_pango_layout(cr);
+        let mut d = FontDescription::new();
+        d.set_family(sans_stack);
+        d.set_weight(Weight::Bold);
+        d.set_absolute_size((12.0 * s * fs).round() * f64::from(pango::SCALE));
+        l.set_font_description(Some(&d));
+        l.set_text(capslock_badge_label(locale));
+        let (tw, th) = l.pixel_size();
+        (l, f64::from(tw) + pad_x * 2.0, f64::from(th) + pad_y * 2.0)
+    });
+
+    let tag_layout = layout_tag.map(|tag| {
+        let l = create_pango_layout(cr);
+        let mut d = FontDescription::new();
+        d.set_family(sans_stack);
+        d.set_weight(Weight::Semibold);
+        d.set_absolute_size((11.5 * s * fs).round() * f64::from(pango::SCALE));
+        l.set_font_description(Some(&d));
+        let attrs = AttrList::new();
+        attrs.insert(AttrInt::new_letter_spacing(
+            (0.6 * s * f64::from(pango::SCALE)) as i32,
+        ));
+        l.set_attributes(Some(&attrs));
+        l.set_text(tag);
+        let (tw, th) = l.pixel_size();
+        let dot_space = (10.0 * s).round();
+        (
+            l,
+            f64::from(tw) + pad_x * 2.0 + dot_space,
+            f64::from(th) + pad_y * 2.0,
+        )
+    });
+
+    let total_w = match (&caps_layout, &tag_layout) {
+        (Some((_, cw, _)), Some((_, lw, _))) => cw + gap + lw,
+        (Some((_, cw, _)), None) => *cw,
+        (None, Some((_, lw, _))) => *lw,
+        (None, None) => return Ok(()),
+    };
+    let row_h = match (&caps_layout, &tag_layout) {
+        (Some((_, _, ch)), Some((_, _, lh))) => ch.max(*lh),
+        (Some((_, _, ch)), None) => *ch,
+        (None, Some((_, _, lh))) => *lh,
+        (None, None) => return Ok(()),
+    };
+
+    let mut cursor_x = (center_x - total_w * 0.5).round();
+    let pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
+
+    if let Some((l, bw, bh)) = caps_layout {
+        let by = top_y + (row_h - bh) * 0.5;
+        let radius = pill_corner_radius(theme, bh, s);
+        let tint_alpha = if dark { 0.24 } else { 0.12 };
+        let base_fill = r.surface_card.mix(r.warning, tint_alpha);
+        let text_color = r.warning.enforce_contrast(pole, base_fill, WCAG_AA_NORMAL);
+
+        rounded_rect(cr, cursor_x, by, bw, bh, radius);
+        set_rgb_alpha(cr, r.surface_card, glass_surface_alpha(theme, 0.96, true));
+        cr.fill_preserve()?;
+        set_rgb_alpha(cr, r.warning, tint_alpha);
+        cr.fill()?;
+        draw_liquid_glass_specular_rim(cr, cursor_x, by, bw, bh, radius, s, dark)?;
+
+        rounded_rect(cr, cursor_x, by, bw, bh, radius);
+        cr.set_line_width((1.25 * s).max(1.0));
+        set_rgb_alpha(cr, r.warning, if dark { 0.94 } else { 0.82 });
+        cr.stroke()?;
+
+        set_rgb_alpha(cr, text_color, 1.0);
+        cr.move_to(cursor_x + pad_x, by + pad_y);
+        show_pango_layout(cr, &l);
+        cursor_x += bw + gap;
+    }
+
+    if let Some((l, bw, bh)) = tag_layout {
+        let by = top_y + (row_h - bh) * 0.5;
+        let radius = pill_corner_radius(theme, bh, s);
+        rounded_rect(cr, cursor_x, by, bw, bh, radius);
+        set_rgb_alpha(cr, r.surface_card, glass_surface_alpha(theme, 0.90, true));
+        cr.fill()?;
+        draw_liquid_glass_specular_rim(cr, cursor_x, by, bw, bh, radius, s, dark)?;
+
+        rounded_rect(cr, cursor_x, by, bw, bh, radius);
+        cr.set_line_width((f64::from(theme.geometry.border_width_px.max(1)) * s).max(1.0));
+        set_rgb_alpha(cr, r.hairline_strong, 0.72);
+        cr.stroke()?;
+
+        let dot_r = (2.8 * s).max(2.0);
+        let dot_cx = cursor_x + pad_x + dot_r;
+        let dot_cy = by + bh * 0.5;
+        cr.arc(dot_cx, dot_cy, dot_r, 0.0, TAU);
+        set_rgb_alpha(cr, r.accent, 0.92);
+        cr.fill()?;
+
+        let text_rgb = r
+            .ink_secondary
+            .enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL);
+        set_rgb_alpha(cr, text_rgb, 0.95);
+        cr.move_to(dot_cx + dot_r + (6.0 * s).round(), by + pad_y);
+        show_pango_layout(cr, &l);
+    }
+
+    Ok(())
+}
+
+/// Paint the frosted Now-Playing MPRIS pill and return exact physical-pixel hit boxes for
+/// `Previous`, `PlayPause`, and `Next` controls.
+#[allow(clippy::too_many_arguments)]
+fn draw_now_playing_pill(
+    cr: &Context,
+    center_x: f64,
+    card_y: f64,
+    viewport_w: f64,
+    s: f64,
+    theme: &ResolvedTheme,
+    locale: UiLocale,
+    sans_stack: &str,
+    track: &NowPlayingSnapshot,
+    hovered_btn: Option<MediaControlAction>,
+) -> Result<MediaHitTargets, RenderError> {
+    let r = &theme.roles;
+    let dark = theme.mode.is_dark();
+    let fs = theme_font_scale(theme);
+    let pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
+
+    let margin = (32.0 * s).round();
+    let card_w = (392.0 * s).min((viewport_w - margin * 2.0).max(220.0 * s)).round();
+    let card_h = (60.0 * s * fs.clamp(0.95, 1.15)).round();
+    let card_x = (center_x - card_w * 0.5).round();
+    let radius = capsule_corner_radius(theme, card_h, s);
+
+    // Subtle elevation drop shadow matching the password capsule below.
+    let shadow_alpha = if dark {
+        (f64::from(theme.elevation.shadow_alpha) * 0.24).clamp(0.06, 0.13)
+    } else {
+        (f64::from(theme.elevation.shadow_alpha) * 0.11).clamp(0.02, 0.06)
+    };
+    rounded_rect(
+        cr,
+        card_x - 3.0 * s,
+        card_y + 4.0 * s,
+        card_w + 6.0 * s,
+        card_h + 4.0 * s,
+        radius + 3.0 * s,
+    );
+    set_rgb_alpha(cr, Rgb::BLACK, shadow_alpha);
+    cr.fill()?;
+
+    rounded_rect(cr, card_x, card_y, card_w, card_h, radius);
+    set_rgb_alpha(cr, r.surface_card, glass_surface_alpha(theme, 0.88, true));
+    cr.fill()?;
+    draw_liquid_glass_specular_rim(cr, card_x, card_y, card_w, card_h, radius, s, dark)?;
+
+    rounded_rect(cr, card_x, card_y, card_w, card_h, radius);
+    cr.set_line_width((f64::from(theme.geometry.border_width_px.max(1)) * s).max(1.0));
+    set_rgb_alpha(
+        cr,
+        if track.playing { r.accent } else { r.hairline_strong },
+        if track.playing { 0.48 } else { 0.62 },
+    );
+    cr.stroke()?;
+
+    // Left emblem box with crisp vector equalizer bars (zero missing font glyph risk).
+    let pad_l = (14.0 * s).round();
+    let pad_r = (12.0 * s).round();
+    let art_sz = (34.0 * s).round();
+    let art_x = card_x + pad_l;
+    let art_y = (card_y + (card_h - art_sz) * 0.5).round();
+    let art_r = control_corner_radius(theme, art_sz, s);
+    rounded_rect(cr, art_x, art_y, art_sz, art_sz, art_r);
+    set_rgb_alpha(
+        cr,
+        if track.playing {
+            r.accent_container
+        } else {
+            r.surface_low
+        },
+        0.92,
+    );
+    cr.fill()?;
+    rounded_rect(cr, art_x, art_y, art_sz, art_sz, art_r);
+    cr.set_line_width((1.0 * s).max(1.0));
+    set_rgb_alpha(
+        cr,
+        if track.playing { r.accent } else { r.hairline },
+        if track.playing { 0.50 } else { 0.55 },
+    );
+    cr.stroke()?;
+
+    let bar_fg = if track.playing {
+        r.on_accent_container
+            .enforce_contrast(pole, r.accent_container, WCAG_AA_NORMAL)
+    } else {
+        r.ink_muted
+            .enforce_contrast(pole, r.surface_low, WCAG_AA_NORMAL)
+    };
+    let bar_w = (2.6 * s).max(2.0);
+    let bar_gap = (3.0 * s).max(2.0);
+    let bars_total_w = bar_w * 3.0 + bar_gap * 2.0;
+    let bar_start_x = art_x + (art_sz - bars_total_w) * 0.5;
+    let bar_bottom = art_y + art_sz * 0.72;
+    let heights = if track.playing {
+        [0.34, 0.50, 0.28]
+    } else {
+        [0.20, 0.24, 0.18]
+    };
+    set_rgb_alpha(cr, bar_fg, if track.playing { 0.95 } else { 0.72 });
+    for (idx, h_frac) in heights.iter().enumerate() {
+        let bx = bar_start_x + (idx as f64) * (bar_w + bar_gap);
+        let bh = (art_sz * h_frac).max(4.0 * s);
+        rounded_rect(cr, bx, bar_bottom - bh, bar_w, bh, bar_w * 0.5);
+        cr.fill()?;
+    }
+
+    // Right transport button cluster (`Prev`, `PlayPause`, `Next`).
+    let btn_sz = (28.0 * s).round();
+    let btn_gap = (4.0 * s).round();
+    let cluster_w = btn_sz * 3.0 + btn_gap * 2.0;
+    let btn_y = (card_y + (card_h - btn_sz) * 0.5).round();
+    let prev_x = (card_x + card_w - pad_r - cluster_w).round();
+    let play_x = prev_x + btn_sz + btn_gap;
+    let next_x = play_x + btn_sz + btn_gap;
+
+    let targets = MediaHitTargets {
+        card: HitRect::new(card_x, card_y, card_w, card_h),
+        previous: HitRect::new(prev_x, btn_y, btn_sz, btn_sz),
+        play_pause: HitRect::new(play_x, btn_y, btn_sz, btn_sz),
+        next: HitRect::new(next_x, btn_y, btn_sz, btn_sz),
+    };
+
+    for (action, rect) in [
+        (MediaControlAction::Previous, targets.previous),
+        (MediaControlAction::PlayPause, targets.play_pause),
+        (MediaControlAction::Next, targets.next),
+    ] {
+        let is_hover = hovered_btn == Some(action);
+        let is_primary = action == MediaControlAction::PlayPause;
+        let br = control_corner_radius(theme, rect.h, s);
+        if is_hover || is_primary {
+            rounded_rect(cr, rect.x, rect.y, rect.w, rect.h, br);
+            let fill = if is_hover {
+                r.accent_container
+            } else {
+                r.surface_low
+            };
+            set_rgb_alpha(cr, fill, if is_hover { 0.94 } else { 0.72 });
+            cr.fill()?;
+            if is_hover {
+                rounded_rect(cr, rect.x, rect.y, rect.w, rect.h, br);
+                cr.set_line_width((1.0 * s).max(1.0));
+                set_rgb_alpha(cr, r.accent, 0.75);
+                cr.stroke()?;
+            }
+        }
+
+        let fg_base = if is_hover {
+            r.on_accent_container
+                .enforce_contrast(pole, r.accent_container, WCAG_AA_NORMAL)
+        } else if is_primary {
+            r.ink.enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL)
+        } else {
+            r.ink_secondary
+                .enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL)
+        };
+        draw_media_control_icon(cr, action, track.playing, rect, s, fg_base)?;
+    }
+
+    // Center title + artist/status stack with hard pixel clamping to avoid overlapping buttons.
+    let text_x = art_x + art_sz + (12.0 * s).round();
+    let text_w = (prev_x - (10.0 * s).round() - text_x).max(40.0 * s);
+
+    let title_str = track.display_title(locale);
+    let title_layout = create_pango_layout(cr);
+    let mut title_desc = FontDescription::new();
+    title_desc.set_family(sans_stack);
+    title_desc.set_weight(Weight::Semibold);
+    title_desc.set_absolute_size((13.0 * s * fs).round() * f64::from(pango::SCALE));
+    title_layout.set_font_description(Some(&title_desc));
+    title_layout.set_width((text_w * f64::from(pango::SCALE)).round() as i32);
+    title_layout.set_single_paragraph_mode(true);
+    title_layout.set_ellipsize(pango::EllipsizeMode::End);
+    title_layout.set_text(&title_str);
+
+    let subtitle_str = track.display_subtitle(locale);
+    let sub_layout = create_pango_layout(cr);
+    let mut sub_desc = FontDescription::new();
+    sub_desc.set_family(sans_stack);
+    sub_desc.set_weight(Weight::Medium);
+    sub_desc.set_absolute_size((11.0 * s * fs).round() * f64::from(pango::SCALE));
+    sub_layout.set_font_description(Some(&sub_desc));
+    sub_layout.set_width((text_w * f64::from(pango::SCALE)).round() as i32);
+    sub_layout.set_single_paragraph_mode(true);
+    sub_layout.set_ellipsize(pango::EllipsizeMode::End);
+    sub_layout.set_text(&subtitle_str);
+
+    let (_, th1) = title_layout.pixel_size();
+    let (_, th2) = sub_layout.pixel_size();
+    let line_gap = (2.0 * s).round();
+    let text_block_h = f64::from(th1) + line_gap + f64::from(th2);
+    let text_top = (card_y + (card_h - text_block_h) * 0.5).round();
+
+    let title_rgb = r.ink.enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL);
+    set_rgb_alpha(cr, title_rgb, 0.98);
+    cr.move_to(text_x, text_top);
+    show_pango_layout(cr, &title_layout);
+
+    let sub_rgb = r
+        .ink_secondary
+        .enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL);
+    set_rgb_alpha(cr, sub_rgb, 0.88);
+    cr.move_to(text_x, text_top + f64::from(th1) + line_gap);
+    show_pango_layout(cr, &sub_layout);
+
+    Ok(targets)
+}
+
+fn draw_media_control_icon(
+    cr: &Context,
+    action: MediaControlAction,
+    playing: bool,
+    rect: HitRect,
+    s: f64,
+    color: Rgb,
+) -> Result<(), RenderError> {
+    let cx = rect.x + rect.w * 0.5;
+    let cy = rect.y + rect.h * 0.5;
+    set_rgb_alpha(cr, color, 0.95);
+
+    match action {
+        MediaControlAction::Previous => {
+            let bar_w = (1.8 * s).max(1.5);
+            let h = (8.5 * s).round();
+            rounded_rect(cr, cx - 4.8 * s, cy - h * 0.5, bar_w, h, 0.8 * s);
+            cr.fill()?;
+            cr.new_sub_path();
+            cr.move_to(cx - 2.4 * s, cy);
+            cr.line_to(cx + 4.4 * s, cy - h * 0.5);
+            cr.line_to(cx + 4.4 * s, cy + h * 0.5);
+            cr.close_path();
+            cr.fill()?;
+        }
+        MediaControlAction::PlayPause => {
+            if playing {
+                let bw = (2.6 * s).max(2.0);
+                let bh = (9.5 * s).round();
+                let gap = (2.8 * s).max(2.0);
+                rounded_rect(cr, cx - gap * 0.5 - bw, cy - bh * 0.5, bw, bh, 0.9 * s);
+                cr.fill()?;
+                rounded_rect(cr, cx + gap * 0.5, cy - bh * 0.5, bw, bh, 0.9 * s);
+                cr.fill()?;
+            } else {
+                let h = (10.0 * s).round();
+                cr.new_sub_path();
+                cr.move_to(cx - 3.6 * s, cy - h * 0.5);
+                cr.line_to(cx + 5.0 * s, cy);
+                cr.line_to(cx - 3.6 * s, cy + h * 0.5);
+                cr.close_path();
+                cr.fill()?;
+            }
+        }
+        MediaControlAction::Next => {
+            let bar_w = (1.8 * s).max(1.5);
+            let h = (8.5 * s).round();
+            cr.new_sub_path();
+            cr.move_to(cx + 2.4 * s, cy);
+            cr.line_to(cx - 4.4 * s, cy - h * 0.5);
+            cr.line_to(cx - 4.4 * s, cy + h * 0.5);
+            cr.close_path();
+            cr.fill()?;
+            rounded_rect(cr, cx + 4.8 * s - bar_w, cy - h * 0.5, bar_w, h, 0.8 * s);
+            cr.fill()?;
+        }
+    }
     Ok(())
 }
 
@@ -1124,6 +1632,25 @@ pub fn paint_lockscreen_frame_with_detail(
     params: &LockFrameParams<'_>,
     error_detail: Option<&str>,
 ) -> Result<(), RenderError> {
+    let _ = paint_lockscreen_frame_full(
+        cr,
+        backdrop,
+        params,
+        error_detail,
+        LockFrameExtras::default(),
+    )?;
+    Ok(())
+}
+
+/// Paint a complete lockscreen frame including optional hardware battery badge and frosted
+/// Now-Playing MPRIS pill, returning physical-pixel hit boxes when the media pill is visible.
+pub fn paint_lockscreen_frame_full(
+    cr: &Context,
+    backdrop: &BackdropCache,
+    params: &LockFrameParams<'_>,
+    error_detail: Option<&str>,
+    extras: LockFrameExtras<'_>,
+) -> Result<Option<MediaHitTargets>, RenderError> {
     let (pw, ph) = backdrop.dimensions();
     let w = f64::from(pw);
     let h = f64::from(ph);
@@ -1152,10 +1679,8 @@ pub fn paint_lockscreen_frame_with_detail(
 
     let vs = lockscreen_optical_scale(h, s);
     draw_top_corner_captions(cr, w, s, vs, theme, locale, &sans_stack);
-    if let Some(layout_tag) = params.layout_short_name
-        && !layout_tag.trim().is_empty()
-    {
-        draw_layout_short_pill(cr, w, s, theme, &sans_stack, layout_tag.trim())?;
+    if let Some(battery) = extras.battery {
+        draw_battery_badge(cr, w, s, theme, &sans_stack, battery)?;
     }
 
     // Subtle soft readability halos behind the clock/date & password capsule over bright wallpapers.
@@ -1260,18 +1785,46 @@ pub fn paint_lockscreen_frame_with_detail(
     };
     let pill_x = (center_x - pill_w * 0.5 + shake_dx).round();
     let pill_y = (h * 0.68).round();
+    let status_row_y = pill_y - (46.0 * s).round();
+    let has_status_row = params.caps_lock_active
+        || params
+            .layout_short_name
+            .is_some_and(|t| !t.trim().is_empty());
 
-    if params.caps_lock_active {
-        draw_capslock_amber_badge(
-            cr,
-            center_x,
-            pill_y - (46.0 * s).round(),
-            s,
-            theme,
-            locale,
-            &sans_stack,
-        )?;
+    // 2b. Optional Frosted Now-Playing MPRIS Pill nestled between accent rule and password row.
+    // Guarded vertically so tiny preview windows never overlap the clock rule or Caps-Lock row.
+    let mut media_hit_targets = None;
+    if let Some(track) = extras.media {
+        let est_media_h = (60.0 * s * fs.clamp(0.95, 1.15)).round();
+        let media_y = (rule_y + (20.0 * s).round()).max((h * 0.495).round());
+        let lower_guard_y = if has_status_row { status_row_y } else { pill_y };
+        if media_y + est_media_h <= lower_guard_y - (10.0 * s).round() {
+            media_hit_targets = Some(draw_now_playing_pill(
+                cr,
+                center_x,
+                media_y,
+                w,
+                s,
+                theme,
+                locale,
+                &sans_stack,
+                track,
+                extras.hovered_media_btn,
+            )?);
+        }
     }
+
+    draw_input_status_row(
+        cr,
+        center_x,
+        status_row_y,
+        s,
+        theme,
+        locale,
+        &sans_stack,
+        params.caps_lock_active,
+        params.layout_short_name,
+    )?;
 
     draw_password_capsule(
         cr,
@@ -1320,9 +1873,8 @@ pub fn paint_lockscreen_frame_with_detail(
         &identity_text,
     )?;
 
-    Ok(())
+    Ok(media_hit_targets)
 }
-
 /// Pill/badge corner radius derived directly from `theme.geometry.pill_radius_px`.
 fn pill_corner_radius(theme: &ResolvedTheme, box_h: f64, s: f64) -> f64 {
     (f64::from(theme.geometry.pill_radius_px) * s)
@@ -1526,34 +2078,6 @@ fn draw_frosted_status_badge(
     cr.move_to(bx + pad_x, top_y + pad_y);
     show_pango_layout(cr, &layout);
     Ok(())
-}
-
-fn draw_capslock_amber_badge(
-    cr: &Context,
-    center_x: f64,
-    top_y: f64,
-    s: f64,
-    theme: &ResolvedTheme,
-    locale: UiLocale,
-    sans_stack: &str,
-) -> Result<(), RenderError> {
-    let dark = theme.mode.is_dark();
-    let fs = theme_font_scale(theme);
-    draw_frosted_status_badge(
-        cr,
-        center_x,
-        top_y,
-        s,
-        theme,
-        sans_stack,
-        capslock_badge_label(locale),
-        (12.0 * s * fs).round(),
-        Weight::Bold,
-        theme.roles.warning,
-        if dark { 0.24 } else { 0.12 },
-        1.25 * s,
-        if dark { 0.94 } else { 0.82 },
-    )
 }
 
 fn draw_error_feedback_pill(
@@ -1927,6 +2451,25 @@ pub fn render_into_shm_buffer_with_detail(
     params: &LockFrameParams<'_>,
     error_detail: Option<&str>,
 ) -> Result<(), RenderError> {
+    let _ = render_into_shm_buffer_full(
+        shm_slice,
+        backdrop,
+        params,
+        error_detail,
+        LockFrameExtras::default(),
+    )?;
+    Ok(())
+}
+
+/// Render a lockscreen frame including optional battery badge and Now-Playing MPRIS pill into an
+/// `ARGB8888` SHM buffer, returning physical-pixel media control hit boxes when rendered.
+pub fn render_into_shm_buffer_full(
+    shm_slice: &mut [u8],
+    backdrop: &BackdropCache,
+    params: &LockFrameParams<'_>,
+    error_detail: Option<&str>,
+    extras: LockFrameExtras<'_>,
+) -> Result<Option<MediaHitTargets>, RenderError> {
     let (pw, ph) = backdrop.dimensions();
     let stride = Format::ARgb32
         .stride_for_width(pw as u32)
@@ -1951,12 +2494,12 @@ pub fn render_into_shm_buffer_with_detail(
     };
     // SAFETY: `cairo_image_surface_create_for_data` always returns a valid surface pointer.
     let surf = unsafe { ImageSurface::from_raw_full(raw_surf) }?;
-    {
+    let targets = {
         let cr = Context::new(&surf)?;
-        paint_lockscreen_frame_with_detail(&cr, backdrop, params, error_detail)?;
-    }
+        paint_lockscreen_frame_full(&cr, backdrop, params, error_detail, extras)?
+    };
     surf.flush();
-    Ok(())
+    Ok(targets)
 }
 
 /// Render an offscreen PNG preview (`--render-preview <output.png>`) at exact `(phys_width, phys_height)`
@@ -2303,5 +2846,106 @@ mod tests {
             None
         );
         assert_eq!(sanitize_pam_error_message(UiLocale::ZhCn, "   \n\t  "), None);
+    }
+
+    #[test]
+    fn renders_battery_badge_media_card_and_caps_layout_micro_pill_with_hit_targets() {
+        let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let clock = ClockSnapshot::from_unix_timestamp_for_locale(1_733_659_200, UiLocale::ZhCn);
+        let battery = BatterySnapshot {
+            percent: 18,
+            state: BatteryChargeState::Discharging,
+            battery_count: 1,
+        };
+        let media = NowPlayingSnapshot {
+            bus_name: "org.mpris.MediaPlayer2.spotify".to_string(),
+            player_identity: "Spotify".to_string(),
+            title: "初音未来的消失".to_string(),
+            artist: "cosMo@暴走P".to_string(),
+            playing: true,
+        };
+
+        // 1920x1080 has plenty of vertical breathing room -> media card MUST render and expose hit boxes.
+        let backdrop_1080 = BackdropCache::build(1920, 1080, 1.0, &theme, None).unwrap();
+        let mut shm_1080 = vec![0_u8; 1920 * 1080 * 4];
+        let params = LockFrameParams {
+            theme: &theme,
+            username: "alice",
+            clock: &clock,
+            auth_state: AuthVisualState::Typing { char_count: 5 },
+            caps_lock_active: true,
+            layout_short_name: Some("ZH"),
+            scale_factor: 1.0,
+            locale: UiLocale::ZhCn,
+        };
+        let extras = LockFrameExtras {
+            battery: Some(&battery),
+            media: Some(&media),
+            hovered_media_btn: Some(MediaControlAction::PlayPause),
+        };
+        let targets = render_into_shm_buffer_full(
+            &mut shm_1080,
+            &backdrop_1080,
+            &params,
+            None,
+            extras,
+        )
+        .unwrap()
+        .expect("1080p lockscreen frame must emit media hit targets");
+        assert!(targets.card.w >= 300.0 && targets.card.h >= 50.0);
+        assert!(targets.previous.x < targets.play_pause.x);
+        assert!(targets.play_pause.x < targets.next.x);
+        assert_eq!(
+            targets.hit_test(
+                targets.play_pause.x + targets.play_pause.w * 0.5,
+                targets.play_pause.y + targets.play_pause.h * 0.5
+            ),
+            Some(MediaControlAction::PlayPause)
+        );
+        // Ensure every button lies cleanly inside the media pill card bounds.
+        for btn in [targets.previous, targets.play_pause, targets.next] {
+            assert!(targets.card.contains(btn.x, btn.y));
+            assert!(targets.card.contains(btn.x + btn.w, btn.y + btn.h));
+        }
+
+        // Tiny 640x360 viewport guards cleanly against overlap by omitting media card if tight.
+        let backdrop_tiny = BackdropCache::build(640, 360, 1.0, &theme, None).unwrap();
+        let mut shm_tiny = vec![0_u8; 640 * 360 * 4];
+        let tiny_targets = render_into_shm_buffer_full(
+            &mut shm_tiny,
+            &backdrop_tiny,
+            &params,
+            None,
+            extras,
+        )
+        .unwrap();
+        assert!(tiny_targets.is_none());
+    }
+
+    #[test]
+    fn desktop_no_battery_and_hidden_media_emit_no_media_hit_targets() {
+        let theme = default_preset().resolve(ColorMode::Light, EyeCareMode::Comfort, false);
+        let clock = ClockSnapshot::from_unix_timestamp_for_locale(1_733_659_200, UiLocale::EnUs);
+        let backdrop = BackdropCache::build(1280, 720, 1.0, &theme, None).unwrap();
+        let mut shm = vec![0_u8; 1280 * 720 * 4];
+        let params = LockFrameParams {
+            theme: &theme,
+            username: "desktop",
+            clock: &clock,
+            auth_state: AuthVisualState::Idle { breath_phase: 0.1 },
+            caps_lock_active: false,
+            layout_short_name: Some("EN"),
+            scale_factor: 1.0,
+            locale: UiLocale::EnUs,
+        };
+        let targets = render_into_shm_buffer_full(
+            &mut shm,
+            &backdrop,
+            &params,
+            None,
+            LockFrameExtras::default(),
+        )
+        .unwrap();
+        assert!(targets.is_none());
     }
 }
