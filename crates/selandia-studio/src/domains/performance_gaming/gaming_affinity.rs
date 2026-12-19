@@ -18,15 +18,16 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gtk4::prelude::*;
 use selandia_design::tr;
 use selandia_ipc::UiLocale;
 use selandia_sys::{
     AppLaunchProfile, CpuCoreClass, CpuTopologyInfo, DesktopAppEntry, GpuLaunchMode,
-    LogicalCpuInfo, MangoHudPosition, MangoHudPreset, WaydroidAffinityOutcome,
+    LogicalCpuInfo, MangoHudPosition, MangoHudPreset, SystemOpsError, WaydroidAffinityOutcome,
     apply_cpu_affinity_to_pids, apply_mangohud_preset, apply_privileged_pids_cpu_affinity,
     apply_waydroid_container_cpu_affinity, format_linux_cpulist, is_waydroid_container_desktop_id,
     launch_desktop_app_with_profile, load_app_launch_profiles, read_waydroid_effective_cpuset,
@@ -71,10 +72,20 @@ pub fn build_mangohud_card(
             BadgeKind::Warn,
             tr(loc, "未安装 MangoHud", "MangoHud Missing"),
         );
+        mh_install_badge.set_tooltip_text(Some(tr(
+            loc,
+            "可前往「软件包与安全 → 仓库搜索」安装 mangohud",
+            "Install mangohud from Packages & Security → Repo Search",
+        )));
     }
 
     let mh_status_badge = gtk4::Label::new(None);
-    set_badge_state(&mh_status_badge, BadgeKind::Neutral, "MangoHud.conf");
+    set_badge_state(
+        &mh_status_badge,
+        BadgeKind::Neutral,
+        tr(loc, "配置文件", "Config"),
+    );
+    mh_status_badge.set_tooltip_text(Some("MangoHud.conf"));
     mh_actions.append(&mh_install_badge);
     mh_actions.append(&mh_status_badge);
 
@@ -144,12 +155,21 @@ pub fn build_mangohud_card(
     }
     mh_body.append(&mh_grid);
 
-    let mh_footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let mh_footer = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let mh_pos_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let pos_lbl = gtk4::Label::new(Some(tr(loc, "浮层角落位置：", "HUD Corner:")));
     pos_lbl.add_css_class("nyx-caption");
     pos_lbl.set_halign(gtk4::Align::Start);
-    mh_footer.append(&pos_lbl);
+    pos_lbl.set_valign(gtk4::Align::Center);
+    mh_pos_row.append(&pos_lbl);
 
+    let mh_pos_flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .row_spacing(6)
+        .column_spacing(6)
+        .max_children_per_line(4)
+        .hexpand(true)
+        .build();
     let mh_pos_buttons: Rc<RefCell<Vec<(MangoHudPosition, gtk4::Button)>>> =
         Rc::new(RefCell::new(Vec::new()));
     for pos in MangoHudPosition::ALL {
@@ -161,13 +181,14 @@ pub fn build_mangohud_card(
             b.set_sensitive(false);
             b.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
         }
-        mh_footer.append(&b);
+        mh_pos_flow.insert(&b, -1);
+        if let Some(child) = mh_pos_flow.last_child() {
+            child.set_focusable(false);
+        }
         mh_pos_buttons.borrow_mut().push((pos, b));
     }
-
-    let mh_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    mh_spacer.set_hexpand(true);
-    mh_footer.append(&mh_spacer);
+    mh_pos_row.append(&mh_pos_flow);
+    mh_footer.append(&mh_pos_row);
 
     let pci_caption_txt = preferred_pci_bdf
         .as_deref()
@@ -177,25 +198,39 @@ pub fn build_mangohud_card(
     mh_pci_lbl.add_css_class("nyx-caption");
     mh_pci_lbl.add_css_class("nyx-tabular");
     mh_pci_lbl.add_css_class("nyx-user-content");
+    mh_pci_lbl.set_halign(gtk4::Align::End);
     mh_pci_lbl.set_visible(!pci_caption_txt.is_empty());
     mh_footer.append(&mh_pci_lbl);
     mh_body.append(&mh_footer);
 
-    let persist_mangohud: Rc<dyn Fn(MangoHudPreset, MangoHudPosition)> = {
+    let mh_req_seq = Rc::new(Cell::new(0_u64));
+    let persist_mangohud: Rc<dyn Fn(MangoHudPreset, MangoHudPosition, MangoHudPreset, MangoHudPosition)> = {
         let rt = runtime.clone();
         let badge = mh_status_badge;
         let pci_lbl = mh_pci_lbl;
         let coord_c = coord.clone();
         let pref_pci = preferred_pci_bdf;
-        Rc::new(move |preset, pos| {
+        let seq_r = Rc::clone(&mh_req_seq);
+        let cur_preset_r = Rc::clone(&active_mh_preset);
+        let cur_pos_r = Rc::clone(&active_mh_pos);
+        let all_mh_r = Rc::clone(&mh_buttons);
+        let all_pos_r = Rc::clone(&mh_pos_buttons);
+        Rc::new(move |preset, pos, prev_preset, prev_pos| {
             if rt.read_only_mode {
                 return;
             }
+            let seq = seq_r.get().wrapping_add(1);
+            seq_r.set(seq);
             let lock = Arc::clone(&rt.perf_write_lock);
             let badge_done = badge.clone();
             let pci_done = pci_lbl.clone();
             let coord_done = coord_c.clone();
             let pci_bg = pref_pci.clone();
+            let seq_done = Rc::clone(&seq_r);
+            let preset_done = Rc::clone(&cur_preset_r);
+            let pos_done = Rc::clone(&cur_pos_r);
+            let mh_btns_done = Rc::clone(&all_mh_r);
+            let pos_btns_done = Rc::clone(&all_pos_r);
             set_badge_state(
                 &badge,
                 BadgeKind::Neutral,
@@ -215,11 +250,14 @@ pub fn build_mangohud_card(
                 move |res| match res {
                     Ok(status) => {
                         let (title, _, _) = mangohud_preset_copy(status.active_preset, loc);
-                        set_badge_state(
-                            &badge_done,
-                            BadgeKind::Ok,
-                            tr(loc, "已应用", "Applied"),
-                        );
+                        if seq_done.get() == seq {
+                            set_badge_state(
+                                &badge_done,
+                                BadgeKind::Ok,
+                                tr(loc, "已应用", "Applied"),
+                            );
+                            badge_done.set_tooltip_text(Some("MangoHud.conf"));
+                        }
                         if let Some(bdf) = status.pci_dev {
                             pci_done.set_text(&format!("pci_dev={bdf}"));
                             pci_done.set_visible(true);
@@ -237,11 +275,27 @@ pub fn build_mangohud_card(
                         coord_done.toast(&msg);
                     }
                     Err(err) => {
-                        set_badge_state(
-                            &badge_done,
-                            BadgeKind::Err,
-                            tr(loc, "写入失败", "Save Failed"),
-                        );
+                        // Roll back the optimistic selection if no newer click superseded this save.
+                        if seq_done.get() == seq {
+                            preset_done.set(prev_preset);
+                            pos_done.set(prev_pos);
+                            for (p, b) in mh_btns_done.borrow().iter() {
+                                if *p == prev_preset {
+                                    b.add_css_class("selected");
+                                } else {
+                                    b.remove_css_class("selected");
+                                }
+                            }
+                            for (p, b) in pos_btns_done.borrow().iter() {
+                                set_pill_active(b, *p == prev_pos);
+                            }
+                            set_badge_state(
+                                &badge_done,
+                                BadgeKind::Err,
+                                tr(loc, "写入失败", "Save Failed"),
+                            );
+                            badge_done.set_tooltip_text(Some(&err));
+                        }
                         let msg = match loc {
                             UiLocale::ZhCn => format!("保存 MangoHud 配置失败：{err}"),
                             UiLocale::EnUs => format!("Failed saving MangoHud config: {err}"),
@@ -265,6 +319,8 @@ pub fn build_mangohud_card(
             if read_only {
                 return;
             }
+            let prev_preset = cur_preset.get();
+            let pos_now = cur_pos.get();
             cur_preset.set(target_preset);
             for (p, b) in all_mh.borrow().iter() {
                 if *p == target_preset {
@@ -273,7 +329,7 @@ pub fn build_mangohud_card(
                     b.remove_css_class("selected");
                 }
             }
-            save_mh(target_preset, cur_pos.get());
+            save_mh(target_preset, pos_now, prev_preset, pos_now);
         });
     }
 
@@ -289,11 +345,13 @@ pub fn build_mangohud_card(
             if read_only {
                 return;
             }
+            let preset_now = cur_preset.get();
+            let prev_pos = cur_pos.get();
             cur_pos.set(target_pos);
             for (p, b) in all_pos.borrow().iter() {
                 set_pill_active(b, *p == target_pos);
             }
-            save_mh(cur_preset.get(), target_pos);
+            save_mh(preset_now, target_pos, preset_now, prev_pos);
         });
     }
 
@@ -327,7 +385,8 @@ pub fn build_gpu_routing_card(
     let cpu_prefs_rc: Rc<RefCell<HashMap<String, Vec<u32>>>> =
         Rc::new(RefCell::new(initial.cpu_affinity_prefs.clone()));
     let launch_profiles_rc: Rc<RefCell<BTreeMap<String, AppLaunchProfile>>> =
-        Rc::new(RefCell::new(load_app_launch_profiles(&state_root_dir())));
+        Rc::new(RefCell::new(BTreeMap::new()));
+    let profiles_loaded_rc = Rc::new(Cell::new(false));
 
     let topo_badge_txt = format_cpu_topology_badge(cpu_topo_rc, loc);
     let topo_badge = gtk4::Label::new(Some(&topo_badge_txt));
@@ -336,8 +395,9 @@ pub fn build_gpu_routing_card(
     topo_badge.add_css_class("nyx-tabular");
     topo_badge.set_visible(!cpu_topo_rc.all_online_ids.is_empty());
 
-    let route_badge = gtk4::Label::new(Some("app_launch_profiles.json"));
+    let route_badge = gtk4::Label::new(Some(tr(loc, "启动配方", "Launch Recipes")));
     route_badge.add_css_class("nyx-badge");
+    route_badge.set_tooltip_text(Some("app_launch_profiles.json"));
     route_actions.append(&topo_badge);
     route_actions.append(&route_badge);
 
@@ -349,6 +409,11 @@ pub fn build_gpu_routing_card(
         ))
         .hexpand(true)
         .build();
+    route_search.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "搜索桌面应用",
+        "Filter desktop apps",
+    ))]);
     route_body.append(&route_search);
 
     let customized_only = Rc::new(Cell::new(false));
@@ -387,6 +452,7 @@ pub fn build_gpu_routing_card(
         let prefs_ref = Rc::clone(&gpu_prefs_rc);
         let cpu_prefs_ref = Rc::clone(&cpu_prefs_rc);
         let profiles_ref = Rc::clone(&launch_profiles_rc);
+        let prof_loaded_ref = Rc::clone(&profiles_loaded_rc);
         let cust_only_r = Rc::clone(&customized_only);
         let topo_ref = Rc::clone(cpu_topo_rc);
         let search_w = route_search.clone();
@@ -396,6 +462,7 @@ pub fn build_gpu_routing_card(
 
         Rc::new(move || {
             clear_box_children(&list_w);
+            let prof_ready = prof_loaded_ref.get();
             let q = search_w.text().trim().to_lowercase();
             let only_cust = cust_only_r.get();
 
@@ -519,6 +586,14 @@ pub fn build_gpu_routing_card(
                     .copied()
                     .unwrap_or(GpuLaunchMode::Auto);
 
+                let gpu_flow = gtk4::FlowBox::builder()
+                    .selection_mode(gtk4::SelectionMode::None)
+                    .row_spacing(4)
+                    .column_spacing(4)
+                    .max_children_per_line(4)
+                    .valign(gtk4::Align::Center)
+                    .build();
+
                 let mode_btns: Rc<RefCell<Vec<(GpuLaunchMode, gtk4::Button)>>> =
                     Rc::new(RefCell::new(Vec::new()));
                 for m in [GpuLaunchMode::Auto, GpuLaunchMode::Dgpu, GpuLaunchMode::Igpu] {
@@ -526,8 +601,30 @@ pub fn build_gpu_routing_card(
                     if rt.read_only_mode {
                         b.set_sensitive(false);
                         b.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+                    } else {
+                        let tip = match m {
+                            GpuLaunchMode::Auto => tr(
+                                loc,
+                                "沿用桌面默认显卡调度策略",
+                                "Use default system GPU selection",
+                            ),
+                            GpuLaunchMode::Dgpu => tr(
+                                loc,
+                                "启动时优先路由至独立显卡 (dGPU)",
+                                "Prefer discrete GPU (dGPU) on launch",
+                            ),
+                            GpuLaunchMode::Igpu => tr(
+                                loc,
+                                "启动时优先路由至核显以降低功耗 (iGPU)",
+                                "Prefer integrated GPU (iGPU) to save power",
+                            ),
+                        };
+                        b.set_tooltip_text(Some(tip));
                     }
-                    row.append(&b);
+                    gpu_flow.insert(&b, -1);
+                    if let Some(child) = gpu_flow.last_child() {
+                        child.set_focusable(false);
+                    }
                     mode_btns.borrow_mut().push((m, b));
                 }
 
@@ -544,11 +641,19 @@ pub fn build_gpu_routing_card(
                         if rt_c.read_only_mode {
                             return;
                         }
+                        let prev_mode = prefs_c
+                            .borrow()
+                            .get(&id_c)
+                            .copied()
+                            .unwrap_or(GpuLaunchMode::Auto);
                         for (mv, bv) in all_b.borrow().iter() {
                             set_pill_active(bv, *mv == target_m);
                         }
                         prefs_c.borrow_mut().insert(id_c.clone(), target_m);
                         let id_bg = id_c.clone();
+                        let id_rb = id_c.clone();
+                        let prefs_rb = Rc::clone(&prefs_c);
+                        let all_b_rb = Rc::clone(&all_b);
                         let badge_fin = badge_c.clone();
                         let coord_fin = coord_done.clone();
                         coord_done.spawn_scoped(
@@ -565,11 +670,23 @@ pub fn build_gpu_routing_card(
                             },
                             move |res| match res {
                                 Ok(id) => {
-                                    set_badge_state(&badge_fin, BadgeKind::Ok, &id);
-                                    badge_fin.add_css_class("nyx-user-content");
+                                    set_badge_state(
+                                        &badge_fin,
+                                        BadgeKind::Ok,
+                                        tr(loc, "已保存", "Saved"),
+                                    );
                                     badge_fin.set_tooltip_text(Some(&id));
                                 }
                                 Err(err) => {
+                                    // Roll back optimistic GPU pill state on write failure.
+                                    if prev_mode == GpuLaunchMode::Auto {
+                                        prefs_rb.borrow_mut().remove(&id_rb);
+                                    } else {
+                                        prefs_rb.borrow_mut().insert(id_rb, prev_mode);
+                                    }
+                                    for (mv, bv) in all_b_rb.borrow().iter() {
+                                        set_pill_active(bv, *mv == prev_mode);
+                                    }
                                     set_badge_state(
                                         &badge_fin,
                                         BadgeKind::Err,
@@ -585,6 +702,7 @@ pub fn build_gpu_routing_card(
                         );
                     });
                 }
+                row.append(&gpu_flow);
 
                 let cur_cpus = cpu_prefs_ref.borrow().get(&desktop_id).cloned();
                 let cpu_btn_label = format_cpu_binding_button_label(
@@ -650,7 +768,17 @@ pub fn build_gpu_routing_card(
                 let recipe_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
                 let recipe_lbl = gtk4::Label::new(Some(tr(loc, "启动配方：", "Recipe:")));
                 recipe_lbl.add_css_class("nyx-caption");
+                recipe_lbl.set_valign(gtk4::Align::Center);
                 recipe_row.append(&recipe_lbl);
+
+                let recipe_flow = gtk4::FlowBox::builder()
+                    .selection_mode(gtk4::SelectionMode::None)
+                    .row_spacing(4)
+                    .column_spacing(6)
+                    .max_children_per_line(4)
+                    .hexpand(true)
+                    .valign(gtk4::Align::Center)
+                    .build();
 
                 let gm_btn = make_pill_button("GameMode", cur_profile.gamemode);
                 gm_btn.set_tooltip_text(Some(if gamemode_installed {
@@ -716,7 +844,12 @@ pub fn build_gpu_routing_card(
                     "Launch this application immediately with its GPU, CPU affinity, and launch recipe",
                 )));
 
-                if rt.read_only_mode {
+                if rt.read_only_mode || !prof_ready {
+                    let reason = if rt.read_only_mode {
+                        tr(loc, "只读预览模式", "Read-only preview")
+                    } else {
+                        tr(loc, "正在加载已保存的启动配方…", "Loading saved launch recipes...")
+                    };
                     for w in [
                         gm_btn.upcast_ref::<gtk4::Widget>(),
                         mh_btn.upcast_ref::<gtk4::Widget>(),
@@ -725,7 +858,7 @@ pub fn build_gpu_routing_card(
                         launch_btn.upcast_ref::<gtk4::Widget>(),
                     ] {
                         w.set_sensitive(false);
-                        w.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+                        w.set_tooltip_text(Some(reason));
                     }
                 } else {
                     let wire_recipe_toggle =
@@ -741,18 +874,23 @@ pub fn build_gpu_routing_card(
                                 if rt_c.read_only_mode {
                                     return;
                                 }
-                                let updated = {
+                                let (prev_profile, prev_flag, updated) = {
                                     let mut map = prof_map.borrow_mut();
+                                    let prev_profile = map.get(&id_c).cloned();
                                     let entry = map.entry(id_c.clone()).or_default();
                                     let flag = field_selector(entry);
-                                    *flag = !*flag;
+                                    let prev_flag = *flag;
+                                    *flag = !prev_flag;
                                     set_pill_active(&btn_c, *flag);
                                     let snapshot = entry.clone();
                                     if snapshot.is_default() {
                                         map.remove(&id_c);
                                     }
-                                    snapshot
+                                    (prev_profile, prev_flag, snapshot)
                                 };
+                                let map_rb = Rc::clone(&prof_map);
+                                let id_rb = id_c.clone();
+                                let btn_rb = btn_c.clone();
                                 persist_launch_profile_async(
                                     &rt_c,
                                     &coord_done,
@@ -760,6 +898,18 @@ pub fn build_gpu_routing_card(
                                     &id_c,
                                     updated,
                                     loc,
+                                    move || {
+                                        let mut map = map_rb.borrow_mut();
+                                        match prev_profile {
+                                            Some(p) => {
+                                                map.insert(id_rb, p);
+                                            }
+                                            None => {
+                                                map.remove(&id_rb);
+                                            }
+                                        }
+                                        set_pill_active(&btn_rb, prev_flag);
+                                    },
                                 );
                             });
                         };
@@ -849,14 +999,19 @@ pub fn build_gpu_routing_card(
                     }
                 }
 
-                let recipe_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-                recipe_spacer.set_hexpand(true);
-
-                recipe_row.append(&gm_btn);
-                recipe_row.append(&mh_btn);
-                recipe_row.append(&wl_btn);
-                recipe_row.append(&env_menu_btn);
-                recipe_row.append(&recipe_spacer);
+                for w in [
+                    gm_btn.upcast_ref::<gtk4::Widget>(),
+                    mh_btn.upcast_ref::<gtk4::Widget>(),
+                    wl_btn.upcast_ref::<gtk4::Widget>(),
+                    env_menu_btn.upcast_ref::<gtk4::Widget>(),
+                ] {
+                    recipe_flow.insert(w, -1);
+                    if let Some(child) = recipe_flow.last_child() {
+                        child.set_focusable(false);
+                    }
+                }
+                launch_btn.set_valign(gtk4::Align::Center);
+                recipe_row.append(&recipe_flow);
                 recipe_row.append(&launch_btn);
                 card_row.append(&recipe_row);
 
@@ -865,9 +1020,63 @@ pub fn build_gpu_routing_card(
         })
     };
     rebuild_gpu_routing();
+    // Load `app_launch_profiles.json` off the GTK main thread, then re-render with live recipes.
     {
-        let reb = Rc::clone(&rebuild_gpu_routing);
-        route_search.connect_search_changed(move |_| reb());
+        let rt_load = runtime.clone();
+        let coord_load = coord.clone();
+        let prof_done = Rc::clone(&launch_profiles_rc);
+        let loaded_done = Rc::clone(&profiles_loaded_rc);
+        let reb_done = Rc::clone(&rebuild_gpu_routing);
+        coord.spawn_scoped(
+            &rt_load,
+            async move {
+                tokio::task::spawn_blocking(move || load_app_launch_profiles(&state_root_dir()))
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            move |res| {
+                match res {
+                    Ok(profiles) => {
+                        *prof_done.borrow_mut() = profiles;
+                    }
+                    Err(err) => {
+                        coord_load.toast(&match loc {
+                            UiLocale::ZhCn => format!("加载应用启动配方失败：{err}"),
+                            UiLocale::EnUs => format!("Failed loading app launch recipes: {err}"),
+                        });
+                    }
+                }
+                loaded_done.set(true);
+                reb_done();
+            },
+        );
+    }
+    let search_debounce: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    {
+        let reb_weak = Rc::downgrade(&rebuild_gpu_routing);
+        let timer_slot = Rc::clone(&search_debounce);
+        route_search.connect_search_changed(move |_| {
+            if let Some(id) = timer_slot.borrow_mut().take() {
+                id.remove();
+            }
+            let reb_cb = reb_weak.clone();
+            let slot_cb = Rc::clone(&timer_slot);
+            let source_id = glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                *slot_cb.borrow_mut() = None;
+                if let Some(reb) = reb_cb.upgrade() {
+                    reb();
+                }
+            });
+            *timer_slot.borrow_mut() = Some(source_id);
+        });
+    }
+    {
+        let timer_destroy = search_debounce;
+        route_card.connect_destroy(move |_| {
+            if let Some(id) = timer_destroy.borrow_mut().take() {
+                id.remove();
+            }
+        });
     }
     {
         let cust = Rc::clone(&customized_only);
@@ -908,14 +1117,17 @@ pub(crate) fn format_custom_env_button_label(count: usize, locale: UiLocale) -> 
     }
 }
 
-fn persist_launch_profile_async(
+fn persist_launch_profile_async<F>(
     rt: &StudioRuntime,
     coord: &DomainCoordinator,
     badge: &gtk4::Label,
     desktop_id: &str,
     profile: AppLaunchProfile,
     loc: UiLocale,
-) {
+    on_err: F,
+) where
+    F: FnOnce() + 'static,
+{
     let lock = Arc::clone(&rt.perf_write_lock);
     let id_bg = desktop_id.to_string();
     let badge_fin = badge.clone();
@@ -937,8 +1149,12 @@ fn persist_launch_profile_async(
             .map_err(|e| e.to_string())?
         },
         move |res| match res {
-            Ok(()) => set_badge_state(&badge_fin, BadgeKind::Ok, "app_launch_profiles.json"),
+            Ok(()) => {
+                set_badge_state(&badge_fin, BadgeKind::Ok, tr(loc, "已保存", "Saved"));
+                badge_fin.set_tooltip_text(Some("app_launch_profiles.json"));
+            }
             Err(err) => {
+                on_err();
                 set_badge_state(
                     &badge_fin,
                     BadgeKind::Err,
@@ -970,7 +1186,7 @@ fn build_custom_env_popover(
 
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     root.add_css_class("nyx-cpu-popover-body");
-    root.set_size_request(440, -1);
+    root.set_size_request(390, -1);
 
     let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let icon_w = app_icon_widget(app.icon.as_deref(), "application-x-executable-symbolic", 22);
@@ -1017,12 +1233,22 @@ fn build_custom_env_popover(
         .hexpand(true)
         .build();
     key_entry.add_css_class("nyx-user-content");
+    key_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "环境变量名",
+        "Environment variable name",
+    ))]);
 
     let val_entry = gtk4::Entry::builder()
         .placeholder_text(tr(loc, "变量值", "value"))
         .hexpand(true)
         .build();
     val_entry.add_css_class("nyx-user-content");
+    val_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "环境变量值",
+        "Environment variable value",
+    ))]);
 
     let add_btn = gtk4::Button::with_label(tr(loc, "添加", "Add"));
     add_btn.add_css_class("nyx-action-primary");
@@ -1056,7 +1282,9 @@ fn build_custom_env_popover(
     };
 
     type CallbackSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+    type CallbackWeakSlot = Weak<RefCell<Option<Rc<dyn Fn()>>>>;
     let render_env_rows: CallbackSlot = Rc::new(RefCell::new(None));
+    let render_env_weak: CallbackWeakSlot = Rc::downgrade(&render_env_rows);
     let render_fn: Rc<dyn Fn()> = {
         let lb = env_list_box;
         let mb = menu_btn.clone();
@@ -1065,7 +1293,7 @@ fn build_custom_env_popover(
         let rt_c = rt.clone();
         let coord_c = coord.clone();
         let badge_c = card_badge.clone();
-        let render_slot = Rc::clone(&render_env_rows);
+        let render_slot = render_env_weak.clone();
 
         Rc::new(move || {
             clear_box_children(&lb);
@@ -1097,7 +1325,7 @@ fn build_custom_env_popover(
                 kv_lbl.add_css_class("nyx-user-content");
                 kv_lbl.set_halign(gtk4::Align::Start);
                 kv_lbl.set_hexpand(true);
-                configure_ellipsize(&kv_lbl, 38);
+                configure_ellipsize(&kv_lbl, 34);
 
                 let rm_btn = make_pill_button(tr(loc, "移除", "Remove"), false);
                 let key_del = k;
@@ -1106,22 +1334,26 @@ fn build_custom_env_popover(
                 let rt_inner = rt_c.clone();
                 let coord_inner = coord_c.clone();
                 let badge_inner = badge_c.clone();
-                let slot_c = Rc::clone(&render_slot);
+                let slot_c = render_slot.clone();
 
                 rm_btn.connect_clicked(move |_| {
                     if rt_inner.read_only_mode {
                         return;
                     }
-                    let updated = {
+                    let (prev_profile, updated) = {
                         let mut m = map_c.borrow_mut();
+                        let prev = m.get(&id_c).cloned();
                         let entry = m.entry(id_c.clone()).or_default();
                         entry.custom_env.remove(&key_del);
                         let snap = entry.clone();
                         if snap.is_default() {
                             m.remove(&id_c);
                         }
-                        snap
+                        (prev, snap)
                     };
+                    let map_rb = Rc::clone(&map_c);
+                    let id_rb = id_c.clone();
+                    let slot_rb = slot_c.clone();
                     persist_launch_profile_async(
                         &rt_inner,
                         &coord_inner,
@@ -1129,8 +1361,27 @@ fn build_custom_env_popover(
                         &id_c,
                         updated,
                         loc,
+                        move || {
+                            let mut m = map_rb.borrow_mut();
+                            match prev_profile {
+                                Some(p) => {
+                                    m.insert(id_rb, p);
+                                }
+                                None => {
+                                    m.remove(&id_rb);
+                                }
+                            }
+                            drop(m);
+                            if let Some(rc) = slot_rb.upgrade()
+                                && let Some(ref f) = *rc.borrow()
+                            {
+                                f();
+                            }
+                        },
                     );
-                    if let Some(ref f) = *slot_c.borrow() {
+                    if let Some(rc) = slot_c.upgrade()
+                        && let Some(ref f) = *rc.borrow()
+                    {
                         f();
                     }
                 });
@@ -1143,26 +1394,34 @@ fn build_custom_env_popover(
     };
     *render_env_rows.borrow_mut() = Some(Rc::clone(&render_fn));
     render_fn();
-
     {
+        let slot_clear = Rc::clone(&render_env_rows);
+        popover.connect_destroy(move |_| {
+            *slot_clear.borrow_mut() = None;
+        });
+    }
+
+    let do_add: Rc<dyn Fn()> = {
         let did = app.desktop_id.clone();
         let map_c = Rc::clone(profiles_map);
         let rt_c = rt.clone();
         let coord_c = coord.clone();
         let badge_c = card_badge.clone();
-        let k_ent = key_entry;
-        let v_ent = val_entry;
+        let k_ent = key_entry.clone();
+        let v_ent = val_entry.clone();
         let e_lbl = err_lbl;
-        let slot_c = Rc::clone(&render_env_rows);
+        let slot_c = render_env_weak.clone();
 
-        add_btn.connect_clicked(move |_| {
+        Rc::new(move || {
             if rt_c.read_only_mode {
                 return;
             }
             let k_raw = k_ent.text();
             let key = k_raw.trim();
             let val = v_ent.text().to_string();
-            if let Err(err) = validate_env_var_name(key).and_then(|()| validate_env_var_value(&val)) {
+            if let Err(err) =
+                validate_env_var_name(key).and_then(|()| validate_env_var_value(&val))
+            {
                 let msg = match loc {
                     UiLocale::ZhCn => format!("变量校验失败：{err}"),
                     UiLocale::EnUs => format!("Validation error: {err}"),
@@ -1172,19 +1431,61 @@ fn build_custom_env_popover(
                 return;
             }
             e_lbl.set_visible(false);
-            let updated = {
+            let (prev_profile, updated) = {
                 let mut m = map_c.borrow_mut();
+                let prev = m.get(&did).cloned();
                 let entry = m.entry(did.clone()).or_default();
                 entry.custom_env.insert(key.to_string(), val);
-                entry.clone()
+                (prev, entry.clone())
             };
             k_ent.set_text("");
             v_ent.set_text("");
-            persist_launch_profile_async(&rt_c, &coord_c, &badge_c, &did, updated, loc);
-            if let Some(ref f) = *slot_c.borrow() {
+            let map_rb = Rc::clone(&map_c);
+            let id_rb = did.clone();
+            let slot_rb = slot_c.clone();
+            persist_launch_profile_async(
+                &rt_c,
+                &coord_c,
+                &badge_c,
+                &did,
+                updated,
+                loc,
+                move || {
+                    let mut m = map_rb.borrow_mut();
+                    match prev_profile {
+                        Some(p) => {
+                            m.insert(id_rb, p);
+                        }
+                        None => {
+                            m.remove(&id_rb);
+                        }
+                    }
+                    drop(m);
+                    if let Some(rc) = slot_rb.upgrade()
+                        && let Some(ref f) = *rc.borrow()
+                    {
+                        f();
+                    }
+                },
+            );
+            if let Some(rc) = slot_c.upgrade()
+                && let Some(ref f) = *rc.borrow()
+            {
                 f();
             }
-        });
+        })
+    };
+    {
+        let add_fn = Rc::clone(&do_add);
+        add_btn.connect_clicked(move |_| add_fn());
+    }
+    {
+        let add_fn = Rc::clone(&do_add);
+        key_entry.connect_activate(move |_| add_fn());
+    }
+    {
+        let add_fn = do_add;
+        val_entry.connect_activate(move |_| add_fn());
     }
 
     {
@@ -1193,24 +1494,54 @@ fn build_custom_env_popover(
         let rt_c = rt.clone();
         let coord_c = coord.clone();
         let badge_c = card_badge.clone();
-        let slot_c = Rc::clone(&render_env_rows);
+        let slot_c = render_env_weak;
 
         clear_btn.connect_clicked(move |_| {
             if rt_c.read_only_mode {
                 return;
             }
-            let updated = {
+            let (prev_profile, updated) = {
                 let mut m = map_c.borrow_mut();
+                let prev = m.get(&did).cloned();
                 let entry = m.entry(did.clone()).or_default();
                 entry.custom_env.clear();
                 let snap = entry.clone();
                 if snap.is_default() {
                     m.remove(&did);
                 }
-                snap
+                (prev, snap)
             };
-            persist_launch_profile_async(&rt_c, &coord_c, &badge_c, &did, updated, loc);
-            if let Some(ref f) = *slot_c.borrow() {
+            let map_rb = Rc::clone(&map_c);
+            let id_rb = did.clone();
+            let slot_rb = slot_c.clone();
+            persist_launch_profile_async(
+                &rt_c,
+                &coord_c,
+                &badge_c,
+                &did,
+                updated,
+                loc,
+                move || {
+                    let mut m = map_rb.borrow_mut();
+                    match prev_profile {
+                        Some(p) => {
+                            m.insert(id_rb, p);
+                        }
+                        None => {
+                            m.remove(&id_rb);
+                        }
+                    }
+                    drop(m);
+                    if let Some(rc) = slot_rb.upgrade()
+                        && let Some(ref f) = *rc.borrow()
+                    {
+                        f();
+                    }
+                },
+            );
+            if let Some(rc) = slot_c.upgrade()
+                && let Some(ref f) = *rc.borrow()
+            {
                 f();
             }
         });
@@ -1339,7 +1670,10 @@ pub(crate) fn format_cpu_binding_button_label(
         };
     }
     if topo.has_smt && !topo.p_core_ids.is_empty() && sorted == topo.p_cores_with_ht_ids() {
-        return format!("P+HT ({compact})");
+        return match locale {
+            UiLocale::ZhCn => format!("P 核 + 超线程 ({compact})"),
+            UiLocale::EnUs => format!("P+HT ({compact})"),
+        };
     }
     if topo.has_smt && sorted == topo.physical_core_ids() {
         return match locale {
@@ -1389,7 +1723,7 @@ fn build_cpu_affinity_popover(
 
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     root.add_css_class("nyx-cpu-popover-body");
-    root.set_size_request(470, -1);
+    root.set_size_request(410, -1);
 
     let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let icon_w = app_icon_widget(app.icon.as_deref(), "application-x-executable-symbolic", 24);
@@ -1425,29 +1759,48 @@ fn build_cpu_affinity_popover(
     let is_waydroid_container = is_waydroid_container_desktop_id(&app.desktop_id);
     let waydroid_subapp_pkg = waydroid_subapp_android_package(&app.desktop_id);
     if is_waydroid_container {
-        let live_eff = read_waydroid_effective_cpuset();
-        let note_txt = match (loc, live_eff.as_deref()) {
-            (UiLocale::ZhCn, Some(eff)) => format!(
-                "Waydroid 容器通过 Polkit 实时写入 cgroup cpuset（当前内核生效：{eff}）并持久化到 LXC 配置，覆盖容器内全部安卓进程。"
-            ),
-            (UiLocale::ZhCn, None) => {
-                "Waydroid 容器通过 Polkit 写入 LXC cpuset 配置，启动后对容器内全部安卓进程生效。"
-                    .to_string()
-            }
-            (UiLocale::EnUs, Some(eff)) => format!(
-                "Waydroid container updates live cgroup cpuset (currently {eff}) and LXC config via Polkit for all Android processes."
-            ),
-            (UiLocale::EnUs, None) => {
-                "Waydroid container persists LXC cpuset via Polkit for all Android processes on next start."
-                    .to_string()
-            }
-        };
-        let note_lbl = gtk4::Label::new(Some(&note_txt));
+        let note_lbl = gtk4::Label::new(Some(tr(
+            loc,
+            "正在读取当前 Waydroid 容器 cgroup cpuset 状态…",
+            "Checking live Waydroid container cgroup cpuset...",
+        )));
         note_lbl.add_css_class("nyx-caption");
         note_lbl.set_halign(gtk4::Align::Start);
         note_lbl.set_xalign(0.0);
         note_lbl.set_wrap(true);
         root.append(&note_lbl);
+        let note_w = note_lbl.downgrade();
+        coord.spawn_scoped(
+            rt,
+            async move {
+                tokio::task::spawn_blocking(read_waydroid_effective_cpuset)
+                    .await
+                    .ok()
+                    .flatten()
+            },
+            move |live_eff| {
+                let Some(lbl) = note_w.upgrade() else {
+                    return;
+                };
+                let note_txt = match (loc, live_eff.as_deref()) {
+                    (UiLocale::ZhCn, Some(eff)) => format!(
+                        "Waydroid 容器通过 Polkit 实时写入 cgroup cpuset（当前内核生效：{eff}）并持久化到 LXC 配置，覆盖容器内全部安卓进程。"
+                    ),
+                    (UiLocale::ZhCn, None) => {
+                        "Waydroid 容器通过 Polkit 写入 LXC cpuset 配置，启动后对容器内全部安卓进程生效。"
+                            .to_string()
+                    }
+                    (UiLocale::EnUs, Some(eff)) => format!(
+                        "Waydroid container updates live cgroup cpuset (currently {eff}) and LXC config via Polkit for all Android processes."
+                    ),
+                    (UiLocale::EnUs, None) => {
+                        "Waydroid container persists LXC cpuset via Polkit for all Android processes on next start."
+                            .to_string()
+                    }
+                };
+                lbl.set_text(&note_txt);
+            },
+        );
     } else if waydroid_subapp_pkg.is_some() {
         let note_lbl = gtk4::Label::new(Some(tr(
             loc,
@@ -1515,6 +1868,9 @@ fn build_cpu_affinity_popover(
         let apply_fn = Rc::clone(&apply_selection_set);
         b.connect_clicked(move |_| apply_fn(&ids));
         quick_flow.insert(&b, -1);
+        if let Some(child) = quick_flow.last_child() {
+            child.set_focusable(false);
+        }
     };
 
     add_quick_btn(
@@ -1736,43 +2092,47 @@ fn build_cpu_affinity_popover(
         if topo.is_hybrid {
             tr(loc, "P 核（性能核心）", "P-Cores (Performance)")
         } else {
-            tr(loc, "P 核 / 物理主核", "P-Cores / Primary Physical")
+            tr(loc, "物理主核", "Primary Physical Cores")
         },
         &p_badge,
         BadgeKind::Accent,
         &p_cpus,
         tr(loc, "未检测到在线性能核心。", "No online performance cores detected."),
     ));
-    sections_box.append(&build_core_group(
-        tr(loc, "E 核（能效核心）", "E-Cores (Efficiency)"),
-        &e_badge,
-        if e_cpus.is_empty() {
-            BadgeKind::Neutral
-        } else {
-            BadgeKind::Ok
-        },
-        &e_cpus,
-        tr(
-            loc,
-            "当前处理器无独立 E 核（非混合大小核架构）。",
-            "No separate E-Cores on this processor (homogeneous architecture).",
-        ),
-    ));
-    sections_box.append(&build_core_group(
-        tr(loc, "超线程（SMT 逻辑核）", "Hyper-Threading (SMT)"),
-        &ht_badge,
-        if ht_cpus.is_empty() {
-            BadgeKind::Neutral
-        } else {
-            BadgeKind::Warn
-        },
-        &ht_cpus,
-        tr(
-            loc,
-            "当前处理器未启用超线程（全部为独立物理核心）。",
-            "Hyper-Threading / SMT is not present or disabled on this processor.",
-        ),
-    ));
+    if topo.is_hybrid || !e_cpus.is_empty() {
+        sections_box.append(&build_core_group(
+            tr(loc, "E 核（能效核心）", "E-Cores (Efficiency)"),
+            &e_badge,
+            if e_cpus.is_empty() {
+                BadgeKind::Neutral
+            } else {
+                BadgeKind::Ok
+            },
+            &e_cpus,
+            tr(
+                loc,
+                "当前处理器无独立 E 核（非混合大小核架构）。",
+                "No separate E-Cores on this processor (homogeneous architecture).",
+            ),
+        ));
+    }
+    if topo.has_smt || !ht_cpus.is_empty() {
+        sections_box.append(&build_core_group(
+            tr(loc, "超线程（SMT 逻辑核）", "Hyper-Threading (SMT)"),
+            &ht_badge,
+            if ht_cpus.is_empty() {
+                BadgeKind::Neutral
+            } else {
+                BadgeKind::Warn
+            },
+            &ht_cpus,
+            tr(
+                loc,
+                "当前处理器未启用超线程（全部为独立物理核心）。",
+                "Hyper-Threading / SMT is not present or disabled on this processor.",
+            ),
+        ));
+    }
 
     update_sel_badge();
 
@@ -1816,6 +2176,11 @@ fn build_cpu_affinity_popover(
         },
     }
 
+    enum CpuCommitError {
+        Cancelled,
+        Failed(String),
+    }
+
     let commit_binding: Rc<dyn Fn(Option<Vec<u32>>)> = {
         let mb_w = menu_btn.clone();
         let pop_w = popover.clone();
@@ -1846,12 +2211,6 @@ fn build_cpu_affinity_popover(
             });
 
             pop_w.popdown();
-            set_badge_state(
-                &badge_c,
-                BadgeKind::Neutral,
-                tr(loc, "应用中…", "Applying..."),
-            );
-
             let id_bg = desktop_id.clone();
             let app_bg = app_name.clone();
             let idx_bg = (*idx_r).clone();
@@ -1866,246 +2225,341 @@ fn build_cpu_affinity_popover(
             let id_fin = desktop_id.clone();
             let badge_fin = badge_c.clone();
             let coord_fin = coord_c.clone();
+            let rt_exec = rt_c.clone();
+            let coord_exec = coord_c.clone();
             let lock = Arc::clone(&rt_c.perf_write_lock);
 
-            coord_c.spawn_scoped(
-                &rt_c,
-                async move {
-                    let _guard = lock.lock().await;
-                    tokio::task::spawn_blocking(move || -> Result<CpuCommitReport, String> {
-                        if is_waydroid_container {
-                            let outcome =
-                                apply_waydroid_container_cpu_affinity(save_opt.as_deref())
-                                    .map_err(|e| e.to_string())?;
-                            set_cpu_affinity_pref(&state_root_dir(), &id_bg, save_opt.as_deref())
-                                .map_err(|e| e.to_string())?;
-
-                            let mut sampler = selandia_sys::ProcessSampler::new();
-                            let running = sampler.sample_all_processes();
-                            let host_pids: Vec<i32> = running
-                                .iter()
-                                .filter(|p| {
-                                    p.owned_by_current_user
-                                        && idx_bg.resolve_desktop_id_for_process(p)
-                                            == Some(id_bg.as_str())
-                                })
-                                .map(|p| p.pid)
-                                .collect();
-                            let (host_procs_ok, _) =
-                                if !host_pids.is_empty() && !live_target_cpus.is_empty() {
-                                    apply_cpu_affinity_to_pids(&host_pids, &live_target_cpus)
-                                } else {
-                                    (0, 0)
-                                };
-                            return Ok(CpuCommitReport::WaydroidContainer {
-                                saved: save_opt,
-                                outcome,
-                                host_procs_ok,
-                            });
-                        }
-
-                        if let Some(ref android_pkg) = subapp_bg {
-                            let mut sampler = selandia_sys::ProcessSampler::new();
-                            let running = sampler.sample_all_processes();
-                            let pkg_lower = android_pkg.to_ascii_lowercase();
-                            let matched_pids: Vec<i32> = running
-                                .iter()
-                                .filter(|p| {
-                                    let first = p
-                                        .cmdline
-                                        .split_whitespace()
-                                        .next()
-                                        .unwrap_or("")
-                                        .to_ascii_lowercase();
-                                    first == pkg_lower
-                                        || first.starts_with(&format!("{pkg_lower}:"))
-                                        || idx_bg.resolve_desktop_id_for_process(p)
-                                            == Some(id_bg.as_str())
-                                })
-                                .map(|p| p.pid)
-                                .collect();
-                            let pinned_procs =
-                                if !matched_pids.is_empty() && !live_target_cpus.is_empty() {
-                                    apply_privileged_pids_cpu_affinity(
-                                        &matched_pids,
-                                        &live_target_cpus,
+            let needs_polkit = is_waydroid_container || subapp_bg.is_some();
+            let execute_commit = move || {
+                set_badge_state(
+                    &badge_fin,
+                    BadgeKind::Neutral,
+                    tr(loc, "应用中…", "Applying..."),
+                );
+                let badge_done = badge_fin.clone();
+                coord_exec.spawn_scoped(
+                    &rt_exec,
+                    async move {
+                        let _guard = lock.lock().await;
+                        tokio::task::spawn_blocking(
+                            move || -> Result<CpuCommitReport, CpuCommitError> {
+                                if is_waydroid_container {
+                                    let outcome = apply_waydroid_container_cpu_affinity(
+                                        save_opt.as_deref(),
                                     )
-                                    .map_err(|e| e.to_string())?
-                                } else {
-                                    0
-                                };
-                            set_cpu_affinity_pref(&state_root_dir(), &id_bg, save_opt.as_deref())
-                                .map_err(|e| e.to_string())?;
-                            return Ok(CpuCommitReport::WaydroidSubapp {
-                                saved: save_opt,
-                                pinned_procs,
-                            });
-                        }
+                                    .map_err(|e| match e {
+                                        SystemOpsError::PermissionDenied(_) => {
+                                            CpuCommitError::Cancelled
+                                        }
+                                        other => CpuCommitError::Failed(other.to_string()),
+                                    })?;
+                                    set_cpu_affinity_pref(
+                                        &state_root_dir(),
+                                        &id_bg,
+                                        save_opt.as_deref(),
+                                    )
+                                    .map_err(|e| CpuCommitError::Failed(e.to_string()))?;
 
-                        set_cpu_affinity_pref(&state_root_dir(), &id_bg, save_opt.as_deref())
-                            .map_err(|e| e.to_string())?;
+                                    let mut sampler = selandia_sys::ProcessSampler::new();
+                                    let running = sampler.sample_all_processes();
+                                    let host_pids: Vec<i32> = running
+                                        .iter()
+                                        .filter(|p| {
+                                            p.owned_by_current_user
+                                                && idx_bg.resolve_desktop_id_for_process(p)
+                                                    == Some(id_bg.as_str())
+                                        })
+                                        .map(|p| p.pid)
+                                        .collect();
+                                    let (host_procs_ok, _) =
+                                        if !host_pids.is_empty() && !live_target_cpus.is_empty() {
+                                            apply_cpu_affinity_to_pids(
+                                                &host_pids,
+                                                &live_target_cpus,
+                                            )
+                                        } else {
+                                            (0, 0)
+                                        };
+                                    return Ok(CpuCommitReport::WaydroidContainer {
+                                        saved: save_opt,
+                                        outcome,
+                                        host_procs_ok,
+                                    });
+                                }
 
-                        let mut sampler = selandia_sys::ProcessSampler::new();
-                        let running = sampler.sample_all_processes();
-                        let matched_pids: Vec<i32> = running
-                            .iter()
-                            .filter(|p| {
-                                p.owned_by_current_user
-                                    && idx_bg.resolve_desktop_id_for_process(p)
-                                        == Some(id_bg.as_str())
-                            })
-                            .map(|p| p.pid)
-                            .collect();
-                        let (procs_ok, threads_ok) =
-                            if !matched_pids.is_empty() && !live_target_cpus.is_empty() {
-                                apply_cpu_affinity_to_pids(&matched_pids, &live_target_cpus)
-                            } else {
-                                (0, 0)
+                                if let Some(ref android_pkg) = subapp_bg {
+                                    let mut sampler = selandia_sys::ProcessSampler::new();
+                                    let running = sampler.sample_all_processes();
+                                    let pkg_lower = android_pkg.to_ascii_lowercase();
+                                    let matched_pids: Vec<i32> = running
+                                        .iter()
+                                        .filter(|p| {
+                                            let first = p
+                                                .cmdline
+                                                .split_whitespace()
+                                                .next()
+                                                .unwrap_or("")
+                                                .to_ascii_lowercase();
+                                            first == pkg_lower
+                                                || first.starts_with(&format!("{pkg_lower}:"))
+                                                || idx_bg.resolve_desktop_id_for_process(p)
+                                                    == Some(id_bg.as_str())
+                                        })
+                                        .map(|p| p.pid)
+                                        .collect();
+                                    let pinned_procs =
+                                        if !matched_pids.is_empty() && !live_target_cpus.is_empty()
+                                        {
+                                            apply_privileged_pids_cpu_affinity(
+                                                &matched_pids,
+                                                &live_target_cpus,
+                                            )
+                                            .map_err(|e| match e {
+                                                SystemOpsError::PermissionDenied(_) => {
+                                                    CpuCommitError::Cancelled
+                                                }
+                                                other => CpuCommitError::Failed(other.to_string()),
+                                            })?
+                                        } else {
+                                            0
+                                        };
+                                    set_cpu_affinity_pref(
+                                        &state_root_dir(),
+                                        &id_bg,
+                                        save_opt.as_deref(),
+                                    )
+                                    .map_err(|e| CpuCommitError::Failed(e.to_string()))?;
+                                    return Ok(CpuCommitReport::WaydroidSubapp {
+                                        saved: save_opt,
+                                        pinned_procs,
+                                    });
+                                }
+
+                                set_cpu_affinity_pref(
+                                    &state_root_dir(),
+                                    &id_bg,
+                                    save_opt.as_deref(),
+                                )
+                                .map_err(|e| CpuCommitError::Failed(e.to_string()))?;
+
+                                let mut sampler = selandia_sys::ProcessSampler::new();
+                                let running = sampler.sample_all_processes();
+                                let matched_pids: Vec<i32> = running
+                                    .iter()
+                                    .filter(|p| {
+                                        p.owned_by_current_user
+                                            && idx_bg.resolve_desktop_id_for_process(p)
+                                                == Some(id_bg.as_str())
+                                    })
+                                    .map(|p| p.pid)
+                                    .collect();
+                                let (procs_ok, threads_ok) =
+                                    if !matched_pids.is_empty() && !live_target_cpus.is_empty() {
+                                        apply_cpu_affinity_to_pids(
+                                            &matched_pids,
+                                            &live_target_cpus,
+                                        )
+                                    } else {
+                                        (0, 0)
+                                    };
+                                Ok(CpuCommitReport::Native {
+                                    saved: save_opt,
+                                    procs_ok,
+                                    threads_ok,
+                                })
+                            },
+                        )
+                        .await
+                        .map_err(|e| CpuCommitError::Failed(e.to_string()))?
+                    },
+                    move |res| match res {
+                        Ok(report) => {
+                            let saved_ref = match &report {
+                                CpuCommitReport::Native { saved, .. }
+                                | CpuCommitReport::WaydroidContainer { saved, .. }
+                                | CpuCommitReport::WaydroidSubapp { saved, .. } => {
+                                    saved.as_deref()
+                                }
                             };
-                        Ok(CpuCommitReport::Native {
-                            saved: save_opt,
-                            procs_ok,
-                            threads_ok,
-                        })
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?
-                },
-                move |res| match res {
-                    Ok(report) => {
-                        let saved_ref = match &report {
-                            CpuCommitReport::Native { saved, .. }
-                            | CpuCommitReport::WaydroidContainer { saved, .. }
-                            | CpuCommitReport::WaydroidSubapp { saved, .. } => saved.as_deref(),
-                        };
-                        match saved_ref {
-                            Some(list) => {
-                                prefs_fin.borrow_mut().insert(id_fin.clone(), list.to_vec());
-                                mb_fin.add_css_class("active");
+                            match saved_ref {
+                                Some(list) => {
+                                    prefs_fin
+                                        .borrow_mut()
+                                        .insert(id_fin.clone(), list.to_vec());
+                                    mb_fin.add_css_class("active");
+                                }
+                                None => {
+                                    prefs_fin.borrow_mut().remove(&id_fin);
+                                    mb_fin.remove_css_class("active");
+                                }
                             }
-                            None => {
-                                prefs_fin.borrow_mut().remove(&id_fin);
-                                mb_fin.remove_css_class("active");
-                            }
+                            let new_lbl =
+                                format_cpu_binding_button_label(saved_ref, &topo_fin, loc);
+                            mb_fin.set_label(&new_lbl);
+
+                            set_badge_state(
+                                &badge_done,
+                                BadgeKind::Ok,
+                                tr(loc, "已保存", "Saved"),
+                            );
+                            badge_done.set_tooltip_text(Some("cpu_affinity_prefs.json"));
+
+                            let msg = match report {
+                                CpuCommitReport::WaydroidContainer {
+                                    saved,
+                                    outcome,
+                                    host_procs_ok,
+                                } => {
+                                    let eff = outcome.effective_cpuset.as_deref().unwrap_or("LXC");
+                                    let total_p = outcome.container_procs + host_procs_ok;
+                                    match (saved, loc) {
+                                        (Some(list), UiLocale::ZhCn) => format!(
+                                            "Waydroid 容器已切至核心 {}（cgroup 实效：{eff}，覆盖 {total_p} 个容器与会话进程并已持久化）",
+                                            format_linux_cpulist(&list)
+                                        ),
+                                        (None, UiLocale::ZhCn) => format!(
+                                            "Waydroid 容器已恢复自动调度（cgroup 实效：{eff}，共 {total_p} 个进程）"
+                                        ),
+                                        (Some(list), UiLocale::EnUs) => format!(
+                                            "Waydroid container pinned to CPUs {} (cgroup effective: {eff}, {total_p} processes persisted)",
+                                            format_linux_cpulist(&list)
+                                        ),
+                                        (None, UiLocale::EnUs) => format!(
+                                            "Waydroid container reset to automatic scheduling (cgroup effective: {eff})"
+                                        ),
+                                    }
+                                }
+                                CpuCommitReport::WaydroidSubapp {
+                                    saved,
+                                    pinned_procs,
+                                } => match (saved, pinned_procs, loc) {
+                                    (Some(list), n, UiLocale::ZhCn) if n > 0 => format!(
+                                        "已通过 Polkit 将运行中的 {app_bg}（{n} 个安卓进程）绑定到核心 {}",
+                                        format_linux_cpulist(&list)
+                                    ),
+                                    (Some(list), _, UiLocale::ZhCn) => format!(
+                                        "已保存 {app_bg} 核心 {}（当前未运行；建议为 Waydroid 容器统一绑核以覆盖所有安卓应用）",
+                                        format_linux_cpulist(&list)
+                                    ),
+                                    (None, _, UiLocale::ZhCn) => {
+                                        format!("已恢复 {app_bg} 为自动核心调度")
+                                    }
+                                    (Some(list), n, UiLocale::EnUs) if n > 0 => format!(
+                                        "Pinned live {app_bg} ({n} Android processes) to CPUs {} via Polkit",
+                                        format_linux_cpulist(&list)
+                                    ),
+                                    (Some(list), _, UiLocale::EnUs) => format!(
+                                        "Saved CPU binding {} for {app_bg} (not currently running; pin Waydroid container for persistent Android defaults)",
+                                        format_linux_cpulist(&list)
+                                    ),
+                                    (None, _, UiLocale::EnUs) => {
+                                        format!("Reset {app_bg} to automatic CPU scheduling")
+                                    }
+                                },
+                                CpuCommitReport::Native {
+                                    saved,
+                                    procs_ok,
+                                    threads_ok,
+                                } => match (saved, procs_ok, loc) {
+                                    (Some(list), n, UiLocale::ZhCn) if n > 0 => format!(
+                                        "已为 {app_bg} 绑定核心 {}（已实时作用于 {n} 个运行中进程 / {threads_ok} 线程）",
+                                        format_linux_cpulist(&list)
+                                    ),
+                                    (Some(list), _, UiLocale::ZhCn) => format!(
+                                        "已为 {app_bg} 绑定核心 {}（下次启动生效）",
+                                        format_linux_cpulist(&list)
+                                    ),
+                                    (None, n, UiLocale::ZhCn) if n > 0 => format!(
+                                        "已恢复 {app_bg} 为自动调度（已解除 {n} 个运行中进程的绑核）"
+                                    ),
+                                    (None, _, UiLocale::ZhCn) => {
+                                        format!("已恢复 {app_bg} 为自动调度全部 CPU 核心")
+                                    }
+                                    (Some(list), n, UiLocale::EnUs) if n > 0 => format!(
+                                        "Pinned {app_bg} to CPUs {} (applied live to {n} processes / {threads_ok} threads)",
+                                        format_linux_cpulist(&list)
+                                    ),
+                                    (Some(list), _, UiLocale::EnUs) => format!(
+                                        "Pinned {app_bg} to CPUs {} (applies on next launch)",
+                                        format_linux_cpulist(&list)
+                                    ),
+                                    (None, n, UiLocale::EnUs) if n > 0 => format!(
+                                        "Reset {app_bg} to automatic CPU scheduling ({n} live processes restored)"
+                                    ),
+                                    (None, _, UiLocale::EnUs) => {
+                                        format!("Reset {app_bg} to automatic CPU scheduling")
+                                    }
+                                },
+                            };
+                            coord_fin.toast(&msg);
                         }
-                        let new_lbl = format_cpu_binding_button_label(saved_ref, &topo_fin, loc);
-                        mb_fin.set_label(&new_lbl);
-
-                        set_badge_state(&badge_fin, BadgeKind::Ok, "cpu_affinity_prefs.json");
-
-                        let msg = match report {
-                            CpuCommitReport::WaydroidContainer {
-                                saved,
-                                outcome,
-                                host_procs_ok,
-                            } => {
-                                let eff = outcome.effective_cpuset.as_deref().unwrap_or("LXC");
-                                let total_p = outcome.container_procs + host_procs_ok;
-                                match (saved, loc) {
-                                    (Some(list), UiLocale::ZhCn) => format!(
-                                        "Waydroid 容器已切至核心 {}（cgroup 实效：{eff}，覆盖 {total_p} 个容器与会话进程并已持久化）",
-                                        format_linux_cpulist(&list)
-                                    ),
-                                    (None, UiLocale::ZhCn) => format!(
-                                        "Waydroid 容器已恢复自动调度（cgroup 实效：{eff}，共 {total_p} 个进程）"
-                                    ),
-                                    (Some(list), UiLocale::EnUs) => format!(
-                                        "Waydroid container pinned to CPUs {} (cgroup effective: {eff}, {total_p} processes persisted)",
-                                        format_linux_cpulist(&list)
-                                    ),
-                                    (None, UiLocale::EnUs) => format!(
-                                        "Waydroid container reset to automatic scheduling (cgroup effective: {eff})"
-                                    ),
-                                }
-                            }
-                            CpuCommitReport::WaydroidSubapp {
-                                saved,
-                                pinned_procs,
-                            } => match (saved, pinned_procs, loc) {
-                                (Some(list), n, UiLocale::ZhCn) if n > 0 => format!(
-                                    "已通过 Polkit 将运行中的 {app_bg}（{n} 个安卓进程）绑定到核心 {}",
-                                    format_linux_cpulist(&list)
-                                ),
-                                (Some(list), _, UiLocale::ZhCn) => format!(
-                                    "已保存 {app_bg} 核心 {}（当前未运行；建议为 Waydroid 容器统一绑核以覆盖所有安卓应用）",
-                                    format_linux_cpulist(&list)
-                                ),
-                                (None, _, UiLocale::ZhCn) => {
-                                    format!("已恢复 {app_bg} 为自动核心调度")
-                                }
-                                (Some(list), n, UiLocale::EnUs) if n > 0 => format!(
-                                    "Pinned live {app_bg} ({n} Android processes) to CPUs {} via Polkit",
-                                    format_linux_cpulist(&list)
-                                ),
-                                (Some(list), _, UiLocale::EnUs) => format!(
-                                    "Saved CPU binding {} for {app_bg} (not currently running; pin Waydroid container for persistent Android defaults)",
-                                    format_linux_cpulist(&list)
-                                ),
-                                (None, _, UiLocale::EnUs) => {
-                                    format!("Reset {app_bg} to automatic CPU scheduling")
-                                }
-                            },
-                            CpuCommitReport::Native {
-                                saved,
-                                procs_ok,
-                                threads_ok,
-                            } => match (saved, procs_ok, loc) {
-                                (Some(list), n, UiLocale::ZhCn) if n > 0 => format!(
-                                    "已为 {app_bg} 绑定核心 {}（已实时作用于 {n} 个运行中进程 / {threads_ok} 线程）",
-                                    format_linux_cpulist(&list)
-                                ),
-                                (Some(list), _, UiLocale::ZhCn) => format!(
-                                    "已为 {app_bg} 绑定核心 {}（下次启动生效）",
-                                    format_linux_cpulist(&list)
-                                ),
-                                (None, n, UiLocale::ZhCn) if n > 0 => format!(
-                                    "已恢复 {app_bg} 为自动调度（已解除 {n} 个运行中进程的绑核）"
-                                ),
-                                (None, _, UiLocale::ZhCn) => {
-                                    format!("已恢复 {app_bg} 为自动调度全部 CPU 核心")
-                                }
-                                (Some(list), n, UiLocale::EnUs) if n > 0 => format!(
-                                    "Pinned {app_bg} to CPUs {} (applied live to {n} processes / {threads_ok} threads)",
-                                    format_linux_cpulist(&list)
-                                ),
-                                (Some(list), _, UiLocale::EnUs) => format!(
-                                    "Pinned {app_bg} to CPUs {} (applies on next launch)",
-                                    format_linux_cpulist(&list)
-                                ),
-                                (None, n, UiLocale::EnUs) if n > 0 => format!(
-                                    "Reset {app_bg} to automatic CPU scheduling ({n} live processes restored)"
-                                ),
-                                (None, _, UiLocale::EnUs) => {
-                                    format!("Reset {app_bg} to automatic CPU scheduling")
-                                }
-                            },
-                        };
-                        coord_fin.toast(&msg);
-                    }
-                    Err(err) => {
-                        set_badge_state(
-                            &badge_fin,
-                            BadgeKind::Err,
-                            tr(loc, "未生效", "Not Applied"),
-                        );
-                        let is_cancel = err.contains("cancelled");
-                        let msg = if is_cancel {
-                            tr(
+                        Err(CpuCommitError::Cancelled) => {
+                            set_badge_state(
+                                &badge_done,
+                                BadgeKind::Neutral,
+                                tr(loc, "未变更", "Unchanged"),
+                            );
+                            coord_fin.toast(tr(
                                 loc,
                                 "已取消 Polkit 授权，容器核心绑定未变更。",
                                 "Polkit authentication cancelled; CPU binding unchanged.",
-                            )
-                            .to_string()
-                        } else {
-                            match loc {
+                            ));
+                        }
+                        Err(CpuCommitError::Failed(err)) => {
+                            set_badge_state(
+                                &badge_done,
+                                BadgeKind::Err,
+                                tr(loc, "未生效", "Not Applied"),
+                            );
+                            badge_done.set_tooltip_text(Some(&err));
+                            coord_fin.toast(&match loc {
                                 UiLocale::ZhCn => format!("保存 CPU 绑核配置失败：{err}"),
                                 UiLocale::EnUs => format!("Failed saving CPU affinity: {err}"),
-                            }
-                        };
-                        coord_fin.toast(&msg);
-                    }
-                },
-            );
+                            });
+                        }
+                    },
+                );
+            };
+
+            if needs_polkit {
+                let heading = if is_waydroid_container {
+                    tr(
+                        loc,
+                        "通过 Polkit 应用 Waydroid 容器 CPU 绑核？",
+                        "Apply Waydroid container CPU affinity via Polkit?",
+                    )
+                } else {
+                    tr(
+                        loc,
+                        "通过 Polkit 为安卓子应用绑核？",
+                        "Pin Android sub-app processes via Polkit?",
+                    )
+                };
+                let body = if is_waydroid_container {
+                    tr(
+                        loc,
+                        "将请求管理员授权以更新实时 cgroup cpuset 与持久化 LXC 配置，可随时恢复自动。",
+                        "Requests Polkit authorization to update live cgroup cpuset and persistent LXC config. Reset to Auto at any time.",
+                    )
+                } else {
+                    tr(
+                        loc,
+                        "将请求管理员授权以实时调整运行中的 Waydroid 安卓进程亲和性，可随时恢复自动。",
+                        "Requests Polkit authorization to pin live Waydroid Android processes. Reset to Auto at any time.",
+                    )
+                };
+                super::confirm_suggested(
+                    Some(&mb_w),
+                    heading,
+                    body,
+                    tr(loc, "授权并应用", "Authorize & Apply"),
+                    loc,
+                    execute_commit,
+                    || {},
+                );
+            } else {
+                execute_commit();
+            }
         })
     };
 

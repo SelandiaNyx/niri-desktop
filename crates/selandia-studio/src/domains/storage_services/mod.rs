@@ -33,9 +33,10 @@ mod timers_panel;
 mod zram_maint;
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use gtk4::prelude::*;
+use libadwaita::prelude::*;
 use selandia_design::tr;
 use selandia_ipc::UiLocale;
 
@@ -45,8 +46,87 @@ use crate::domains::{
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
+pub(super) type RefreshWeakSlot = Weak<RefCell<Option<Rc<dyn Fn()>>>>;
 pub(super) type RefreshSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 pub(super) type LogJumpFn = Rc<dyn Fn(&str, bool)>;
+
+/// Show a calm `Suggested`-appearance confirmation dialog for reversible privileged actions.
+pub(super) fn confirm_suggested<F, C>(
+    parent: Option<&impl IsA<gtk4::Widget>>,
+    heading: &str,
+    body: &str,
+    accept_label: &str,
+    locale: UiLocale,
+    on_confirm: F,
+    on_cancel: C,
+) where
+    F: FnOnce() + 'static,
+    C: FnOnce() + 'static,
+{
+    let dialog = libadwaita::AlertDialog::builder()
+        .heading(heading)
+        .body(body)
+        .build();
+    dialog.add_response("cancel", tr(locale, "取消", "Cancel"));
+    dialog.add_response("confirm", accept_label);
+    dialog.set_response_appearance("confirm", libadwaita::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+
+    let confirm_slot = Rc::new(RefCell::new(Some(on_confirm)));
+    let cancel_slot = Rc::new(RefCell::new(Some(on_cancel)));
+    let confirm_cb = Rc::clone(&confirm_slot);
+    let cancel_cb = Rc::clone(&cancel_slot);
+    dialog.connect_response(None, move |_dlg, response| {
+        if response == "confirm" {
+            if let Some(f) = confirm_cb.borrow_mut().take() {
+                f();
+            }
+        } else if let Some(c) = cancel_cb.borrow_mut().take() {
+            c();
+        }
+    });
+    dialog.present(parent);
+}
+
+/// Show a `Destructive`-appearance confirmation dialog with a cancel callback for `Switch` revert.
+pub(super) fn confirm_destructive_with_cancel<F, C>(
+    parent: Option<&impl IsA<gtk4::Widget>>,
+    heading: &str,
+    body: &str,
+    accept_label: &str,
+    locale: UiLocale,
+    on_confirm: F,
+    on_cancel: C,
+) where
+    F: FnOnce() + 'static,
+    C: FnOnce() + 'static,
+{
+    let dialog = libadwaita::AlertDialog::builder()
+        .heading(heading)
+        .body(body)
+        .build();
+    dialog.add_response("cancel", tr(locale, "取消", "Cancel"));
+    dialog.add_response("confirm", accept_label);
+    dialog.set_response_appearance("confirm", libadwaita::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+
+    let confirm_slot = Rc::new(RefCell::new(Some(on_confirm)));
+    let cancel_slot = Rc::new(RefCell::new(Some(on_cancel)));
+    let confirm_cb = Rc::clone(&confirm_slot);
+    let cancel_cb = Rc::clone(&cancel_slot);
+    dialog.connect_response(None, move |_dlg, response| {
+        if response == "confirm" {
+            if let Some(f) = confirm_cb.borrow_mut().take() {
+                f();
+            }
+        } else if let Some(c) = cancel_cb.borrow_mut().take() {
+            c();
+        }
+    });
+    dialog.present(parent);
+}
 
 pub fn build_storage_services_domain(
     runtime: &StudioRuntime,

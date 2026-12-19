@@ -17,7 +17,7 @@
 //!   paths carry `"nyx-user-content"`.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,9 +26,10 @@ use selandia_design::tr;
 use selandia_ipc::{StudioTab, UiLocale};
 use selandia_sys::{
     CpuTopologyInfo, OpenFdBreakdown, ProcessDetailInfo, ProcessEntry, ProcessFdAccess,
-    ProcessIoAccess, ProcessResourceInspection, SocketState, apply_cpu_affinity_to_pid,
-    detect_cpu_topology, inspect_process_detail, inspect_process_resources, parse_linux_cpulist,
-    set_process_nice, suspend_or_resume_process, terminate_user_process,
+    ProcessIoAccess, ProcessResourceInspection, SocketState, SystemOpsError,
+    apply_cpu_affinity_to_pid, detect_cpu_topology, inspect_process_detail,
+    inspect_process_resources, parse_linux_cpulist, set_process_nice, suspend_or_resume_process,
+    terminate_user_process,
 };
 
 use crate::domains::{
@@ -40,6 +41,7 @@ use crate::i18n_helpers::{format_bytes_compact, localize_process_label};
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
 type ProcRefreshSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+type ProcRefreshWeakSlot = Weak<RefCell<Option<Rc<dyn Fn()>>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProcSortMode {
@@ -128,6 +130,11 @@ pub fn build_task_manager_card(
         ))
         .hexpand(true)
         .build();
+    proc_search.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "搜索进程",
+        "Search processes",
+    ))]);
     let btn_scope_user = make_pill_button(tr(loc, "用户进程", "User"), true);
     let btn_scope_all = make_pill_button(tr(loc, "全部进程", "All"), false);
     let btn_scope_gpu = make_pill_button(tr(loc, "仅显卡", "GPU Only"), false);
@@ -173,6 +180,8 @@ pub fn build_task_manager_card(
 
     let refresh_procs_slot: ProcRefreshSlot = Rc::new(RefCell::new(None));
     let render_procs_slot: ProcRefreshSlot = Rc::new(RefCell::new(None));
+    let refresh_procs_weak: ProcRefreshWeakSlot = Rc::downgrade(&refresh_procs_slot);
+    let render_procs_weak: ProcRefreshWeakSlot = Rc::downgrade(&render_procs_slot);
     let active_popovers: Rc<Cell<u32>> = Rc::new(Cell::new(0));
     let pending_live_render: Rc<Cell<bool>> = Rc::new(Cell::new(false));
     let refresh_in_flight: Rc<Cell<bool>> = Rc::new(Cell::new(false));
@@ -191,9 +200,9 @@ pub fn build_task_manager_card(
         let list_w = proc_list_box;
         let count_w = proc_count_lbl;
         let expand_w = btn_proc_expand.clone();
-        let st_lbl = proc_status_lbl;
-        let slot_r = Rc::clone(&refresh_procs_slot);
-        let render_slot_r = Rc::clone(&render_procs_slot);
+        let st_lbl = proc_status_lbl.clone();
+        let slot_r = refresh_procs_weak.clone();
+        let render_slot_r = render_procs_weak.clone();
         let pop_cnt_r = Rc::clone(&active_popovers);
         let pend_r = Rc::clone(&pending_live_render);
 
@@ -237,42 +246,61 @@ pub fn build_task_manager_card(
         let in_flight = Rc::clone(&refresh_in_flight);
         let pop_cnt = Rc::clone(&active_popovers);
         let pend_render = Rc::clone(&pending_live_render);
+        let btn_w = btn_proc_refresh.clone();
+        let st_w = proc_status_lbl;
 
         Rc::new(move || {
             if in_flight.replace(true) {
                 return;
             }
+            btn_w.set_sensitive(false);
             let sampler = Arc::clone(&rt.process_sampler);
             let procs_done = Rc::clone(&procs_ref);
             let render_done = Rc::clone(&render_fn);
             let flight_done = Rc::clone(&in_flight);
             let pop_done = Rc::clone(&pop_cnt);
             let pend_done = Rc::clone(&pend_render);
+            let btn_fin = btn_w.clone();
+            let st_fin = st_w.clone();
+            let coord_fin = coord_c.clone();
 
             coord_c.spawn_scoped(
                 &rt,
                 async move {
                     tokio::task::spawn_blocking(move || {
-                        sampler
+                        let mut guard = sampler
                             .lock()
-                            .ok()
-                            .map(|mut s| {
-                                s.get_or_insert_with(selandia_sys::ProcessSampler::new)
-                                    .sample_all_processes()
-                            })
-                            .unwrap_or_default()
+                            .map_err(|_| "process sampler lock poisoned".to_string())?;
+                        Ok::<_, String>(
+                            guard
+                                .get_or_insert_with(selandia_sys::ProcessSampler::new)
+                                .sample_all_processes(),
+                        )
                     })
                     .await
-                    .unwrap_or_default()
+                    .map_err(|e| e.to_string())?
                 },
-                move |procs| {
+                move |res| {
                     flight_done.set(false);
-                    *procs_done.borrow_mut() = procs;
-                    if pop_done.get() == 0 {
-                        pend_done.set(false);
-                        render_done();
-                    } else {
-                        pend_done.set(true);
+                    btn_fin.set_sensitive(true);
+                    match res {
+                        Ok(procs) => {
+                            *procs_done.borrow_mut() = procs;
+                            if pop_done.get() == 0 {
+                                pend_done.set(false);
+                                render_done();
+                            } else {
+                                pend_done.set(true);
+                            }
+                        }
+                        Err(err) => {
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("刷新进程列表失败：{err}"),
+                                UiLocale::EnUs => format!("Failed refreshing process list: {err}"),
+                            };
+                            st_fin.set_text(&msg);
+                            coord_fin.toast(&msg);
+                        }
                     }
                 },
             );
@@ -280,9 +308,36 @@ pub fn build_task_manager_card(
     };
     *refresh_procs_slot.borrow_mut() = Some(Rc::clone(&refresh_procs));
 
+    let search_debounce: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
     {
-        let render_fn = Rc::clone(&render_procs);
-        proc_search.connect_search_changed(move |_| render_fn());
+        let render_weak = Rc::downgrade(&render_procs);
+        let timer_slot = Rc::clone(&search_debounce);
+        proc_search.connect_search_changed(move |_| {
+            if let Some(id) = timer_slot.borrow_mut().take() {
+                id.remove();
+            }
+            let ren_cb = render_weak.clone();
+            let slot_cb = Rc::clone(&timer_slot);
+            let source_id = glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                *slot_cb.borrow_mut() = None;
+                if let Some(render) = ren_cb.upgrade() {
+                    render();
+                }
+            });
+            *timer_slot.borrow_mut() = Some(source_id);
+        });
+    }
+    {
+        let refresh_clear = refresh_procs_slot;
+        let render_clear = render_procs_slot;
+        let search_timer_clear = search_debounce;
+        proc_card.connect_destroy(move |_| {
+            *refresh_clear.borrow_mut() = None;
+            *render_clear.borrow_mut() = None;
+            if let Some(id) = search_timer_clear.borrow_mut().take() {
+                id.remove();
+            }
+        });
     }
     {
         let sort_c = Rc::clone(&proc_sort);
@@ -397,67 +452,102 @@ pub fn build_task_manager_card(
         let in_flight = Rc::clone(&refresh_in_flight);
         let expected_gen = coord.generation();
 
-        btn_live_refresh.connect_toggled(move |btn| {
-            if let Some(id) = timer_slot.borrow_mut().take() {
-                id.remove();
-            }
-            if !btn.is_active() {
-                return;
-            }
-            if rt_t.read_only_mode {
-                btn.set_active(false);
-                return;
-            }
+        let sync_live_timer: Rc<dyn Fn(&gtk4::ToggleButton)> = {
+            let rt_s = rt_t;
+            let coord_s = coord_t;
+            let sc_s = scroller_w;
+            let tab_s = active_tab_ref;
+            let slot_s = Rc::clone(&timer_slot);
+            let ref_s = ref_fn;
+            let pop_s = pop_cnt;
+            let flight_s = in_flight;
 
-            if scroller_w
-                .upgrade()
-                .is_some_and(|sc| sc.is_mapped() && sc.is_visible())
-                && *active_tab_ref.borrow() == StudioTab::PerformanceGaming
-                && pop_cnt.get() == 0
-            {
-                ref_fn();
-            }
-
-            let sc_cb = scroller_w.clone();
-            let btn_cb = btn.downgrade();
-            let rt_cb = rt_t.clone();
-            let coord_cb = coord_t.clone();
-            let tab_cb = Rc::clone(&active_tab_ref);
-            let slot_cb = Rc::clone(&timer_slot);
-            let ref_cb = Rc::clone(&ref_fn);
-            let pop_cb = Rc::clone(&pop_cnt);
-            let flight_cb = Rc::clone(&in_flight);
-
-            let source_id = glib::timeout_add_local(Duration::from_secs(2), move || {
-                let Some(sc) = sc_cb.upgrade() else {
-                    *slot_cb.borrow_mut() = None;
-                    return glib::ControlFlow::Break;
-                };
-                let Some(toggle) = btn_cb.upgrade() else {
-                    *slot_cb.borrow_mut() = None;
-                    return glib::ControlFlow::Break;
-                };
-                if coord_cb.generation() != expected_gen || !toggle.is_active() {
-                    *slot_cb.borrow_mut() = None;
-                    return glib::ControlFlow::Break;
+            Rc::new(move |btn: &gtk4::ToggleButton| {
+                if let Some(id) = slot_s.borrow_mut().take() {
+                    id.remove();
                 }
-                if rt_cb.read_only_mode
-                    || !sc.is_mapped()
-                    || !sc.is_visible()
-                    || *tab_cb.borrow() != StudioTab::PerformanceGaming
-                    || pop_cb.get() > 0
-                    || flight_cb.get()
+                if !btn.is_active() || rt_s.read_only_mode {
+                    if rt_s.read_only_mode && btn.is_active() {
+                        btn.set_active(false);
+                    }
+                    return;
+                }
+                let Some(sc_now) = sc_s.upgrade() else {
+                    return;
+                };
+                if !sc_now.is_mapped() || !sc_now.is_visible() {
+                    return;
+                }
+                if *tab_s.borrow() == StudioTab::PerformanceGaming && pop_s.get() == 0 {
+                    ref_s();
+                }
+
+                let sc_cb = sc_s.clone();
+                let btn_cb = btn.downgrade();
+                let rt_cb = rt_s.clone();
+                let coord_cb = coord_s.clone();
+                let tab_cb = Rc::clone(&tab_s);
+                let slot_cb = Rc::clone(&slot_s);
+                let ref_cb = Rc::clone(&ref_s);
+                let pop_cb = Rc::clone(&pop_s);
+                let flight_cb = Rc::clone(&flight_s);
+
+                let source_id = glib::timeout_add_local(Duration::from_secs(2), move || {
+                    let Some(sc) = sc_cb.upgrade() else {
+                        *slot_cb.borrow_mut() = None;
+                        return glib::ControlFlow::Break;
+                    };
+                    let Some(toggle) = btn_cb.upgrade() else {
+                        *slot_cb.borrow_mut() = None;
+                        return glib::ControlFlow::Break;
+                    };
+                    if coord_cb.generation() != expected_gen || !toggle.is_active() {
+                        *slot_cb.borrow_mut() = None;
+                        return glib::ControlFlow::Break;
+                    }
+                    if rt_cb.read_only_mode || !sc.is_mapped() || !sc.is_visible() {
+                        *slot_cb.borrow_mut() = None;
+                        return glib::ControlFlow::Break;
+                    }
+                    if *tab_cb.borrow() != StudioTab::PerformanceGaming
+                        || pop_cb.get() > 0
+                        || flight_cb.get()
+                    {
+                        return glib::ControlFlow::Continue;
+                    }
+                    ref_cb();
+                    glib::ControlFlow::Continue
+                });
+                *slot_s.borrow_mut() = Some(source_id);
+            })
+        };
+
+        {
+            let sync_toggle = Rc::clone(&sync_live_timer);
+            btn_live_refresh.connect_toggled(move |btn| sync_toggle(btn));
+        }
+        {
+            let sync_map = sync_live_timer;
+            let btn_map = btn_live_refresh.downgrade();
+            sub_scroller.connect_map(move |_| {
+                if let Some(btn) = btn_map.upgrade()
+                    && btn.is_active()
                 {
-                    return glib::ControlFlow::Continue;
+                    sync_map(&btn);
                 }
-                ref_cb();
-                glib::ControlFlow::Continue
             });
-            *timer_slot.borrow_mut() = Some(source_id);
-        });
+        }
+        {
+            let timer_unmap = Rc::clone(&live_timer_source);
+            sub_scroller.connect_unmap(move |_| {
+                if let Some(id) = timer_unmap.borrow_mut().take() {
+                    id.remove();
+                }
+            });
+        }
     }
     {
-        let timer_destroy = Rc::clone(&live_timer_source);
+        let timer_destroy = live_timer_source;
         sub_scroller.connect_destroy(move |_| {
             if let Some(id) = timer_destroy.borrow_mut().take() {
                 id.remove();
@@ -480,8 +570,8 @@ fn populate_process_rows(
     rt: &StudioRuntime,
     status_lbl: &gtk4::Label,
     coord: &DomainCoordinator,
-    refresh_slot: &ProcRefreshSlot,
-    render_slot: &ProcRefreshSlot,
+    refresh_slot: &ProcRefreshWeakSlot,
+    render_slot: &ProcRefreshWeakSlot,
     active_popovers: &Rc<Cell<u32>>,
     pending_render: &Rc<Cell<bool>>,
     locale: UiLocale,
@@ -501,30 +591,37 @@ fn populate_process_rows(
         return;
     }
 
-    let mut filtered: Vec<(u32, &ProcessEntry, Option<String>, Option<String>)> = procs
-        .iter()
-        .filter(|p| match opts.scope {
+    let searching = !opts.query.trim().is_empty();
+    let mut filtered: Vec<(u32, &ProcessEntry, Option<String>, Option<String>)> = Vec::new();
+    let mut hidden_other_scope: usize = 0;
+
+    // Resolve each process's desktop icon/name once and count cross-scope search matches in the
+    // same pass so typing never performs duplicate index lookups.
+    for p in procs {
+        let in_scope = match opts.scope {
             ProcScopeFilter::User => p.owned_by_current_user,
             ProcScopeFilter::All => true,
             ProcScopeFilter::GpuOnly => p.uses_drm_gpu,
-        })
-        .filter_map(|p| {
-            let (icon_spec, friendly) = app_index.resolve_for_process(p, locale);
-            let pid_str = p.pid.to_string();
-            let score = score_search_match(
-                opts.query,
-                &[
-                    friendly.as_deref().unwrap_or(""),
-                    &p.name,
-                    &pid_str,
-                ],
-                &[&p.cmdline],
-            )?;
-            Some((score, p, icon_spec, friendly))
-        })
-        .collect();
+        };
+        if !in_scope && (!searching || opts.scope == ProcScopeFilter::All) {
+            continue;
+        }
+        let (icon_spec, friendly) = app_index.resolve_for_process(p, locale);
+        let pid_str = p.pid.to_string();
+        let Some(score) = score_search_match(
+            opts.query,
+            &[friendly.as_deref().unwrap_or(""), &p.name, &pid_str],
+            &[&p.cmdline],
+        ) else {
+            continue;
+        };
+        if in_scope {
+            filtered.push((score, p, icon_spec, friendly));
+        } else {
+            hidden_other_scope += 1;
+        }
+    }
 
-    let searching = !opts.query.trim().is_empty();
     match opts.sort {
         ProcSortMode::Cpu => {
             filtered.sort_unstable_by(|a, b| {
@@ -569,29 +666,6 @@ fn populate_process_rows(
             });
         }
     }
-
-    let hidden_other_scope = if searching && opts.scope != ProcScopeFilter::All {
-        procs
-            .iter()
-            .filter(|p| match opts.scope {
-                ProcScopeFilter::User => !p.owned_by_current_user,
-                ProcScopeFilter::GpuOnly => !p.uses_drm_gpu,
-                ProcScopeFilter::All => false,
-            })
-            .filter(|p| {
-                let (_, friendly) = app_index.resolve_for_process(p, locale);
-                let pid_str = p.pid.to_string();
-                score_search_match(
-                    opts.query,
-                    &[friendly.as_deref().unwrap_or(""), &p.name, &pid_str],
-                    &[&p.cmdline],
-                )
-                .is_some()
-            })
-            .count()
-    } else {
-        0
-    };
 
     let total_matched = filtered.len();
     let total_all = procs.len();
@@ -758,8 +832,8 @@ fn populate_process_rows(
             let rt_c = rt.clone();
             let st_c = status_lbl.clone();
             let coord_c = coord.clone();
-            let ref_slot_c = Rc::clone(refresh_slot);
-            let ren_slot_c = Rc::clone(render_slot);
+            let ref_slot_c = refresh_slot.clone();
+            let ren_slot_c = render_slot.clone();
             let pop_cnt_c = Rc::clone(active_popovers);
             let pend_c = Rc::clone(pending_render);
 
@@ -798,7 +872,7 @@ fn populate_process_rows(
             let rt_c = rt.clone();
             let st_c = status_lbl.clone();
             let coord_c = coord.clone();
-            let slot_c = Rc::clone(refresh_slot);
+            let slot_c = refresh_slot.clone();
             kill_btn.connect_clicked(move |btn| {
                 if rt_c.read_only_mode {
                     return;
@@ -817,13 +891,13 @@ fn populate_process_rows(
                 let rt_bg = rt_c.clone();
                 let st_done = st_c.clone();
                 let coord_done = coord_c.clone();
-                let slot_done = Rc::clone(&slot_c);
+                let slot_done = slot_c.clone();
                 confirm_destructive(Some(btn), &heading, body, accept, move || {
                     btn_confirm.set_sensitive(false);
                     let btn_fin = btn_confirm.clone();
                     let st_fin = st_done.clone();
                     let coord_fin = coord_done.clone();
-                    let slot_fin = Rc::clone(&slot_done);
+                    let slot_fin = slot_done.clone();
                     coord_done.spawn_scoped(
                         &rt_bg,
                         async move {
@@ -845,7 +919,9 @@ fn populate_process_rows(
                                 };
                                 st_fin.set_text(&msg);
                                 coord_fin.toast(&msg);
-                                if let Some(ref f) = *slot_fin.borrow() {
+                                if let Some(rc) = slot_fin.upgrade()
+                                    && let Some(ref f) = *rc.borrow()
+                                {
                                     f();
                                 }
                             }
@@ -1004,8 +1080,8 @@ fn build_process_manage_popover(
     rt: &StudioRuntime,
     status_lbl: &gtk4::Label,
     coord: &DomainCoordinator,
-    refresh_slot: &ProcRefreshSlot,
-    render_slot: &ProcRefreshSlot,
+    refresh_slot: &ProcRefreshWeakSlot,
+    render_slot: &ProcRefreshWeakSlot,
     active_popovers: &Rc<Cell<u32>>,
     pending_render: &Rc<Cell<bool>>,
     loc: UiLocale,
@@ -1030,8 +1106,8 @@ fn build_process_manage_popover(
         let cnt = Rc::clone(active_popovers);
         let c_flag = Rc::clone(&counted);
         let pend = Rc::clone(pending_render);
-        let ren_slot = Rc::clone(render_slot);
-        let ref_slot = Rc::clone(refresh_slot);
+        let ren_slot = render_slot.clone();
+        let ref_slot = refresh_slot.clone();
         let dirty = Rc::clone(&dirty_flag);
         popover.connect_closed(move |_| {
             if c_flag.replace(false) {
@@ -1039,11 +1115,14 @@ fn build_process_manage_popover(
             }
             if cnt.get() == 0 {
                 if dirty.replace(false) {
-                    if let Some(ref f) = *ref_slot.borrow() {
+                    if let Some(rc) = ref_slot.upgrade()
+                        && let Some(ref f) = *rc.borrow()
+                    {
                         f();
                     }
                 } else if pend.replace(false)
-                    && let Some(ref f) = *ren_slot.borrow()
+                    && let Some(rc) = ren_slot.upgrade()
+                    && let Some(ref f) = *rc.borrow()
                 {
                     f();
                 }
@@ -1062,7 +1141,7 @@ fn build_process_manage_popover(
 
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     root.add_css_class("nyx-cpu-popover-body");
-    root.set_size_request(480, -1);
+    root.set_size_request(420, -1);
 
     let pop_scroller = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -1305,6 +1384,9 @@ fn build_process_manage_popover(
     for (nice_val_preset, lbl) in process_priority_presets(loc) {
         let b = make_pill_button(lbl, false);
         prio_row.insert(&b, -1);
+        if let Some(child) = prio_row.last_child() {
+            child.set_focusable(false);
+        }
         prio_btns.borrow_mut().push((nice_val_preset, b));
     }
     prio_card.append(&prio_row);
@@ -1317,12 +1399,6 @@ fn build_process_manage_popover(
     aff_title.set_halign(gtk4::Align::Start);
     aff_card.append(&aff_title);
 
-    let effective_topo = if topo.all_online_ids.is_empty() {
-        detect_cpu_topology()
-    } else {
-        topo.as_ref().clone()
-    };
-    let aff_presets = build_process_affinity_presets(&effective_topo, loc);
     let aff_flow = gtk4::FlowBox::builder()
         .selection_mode(gtk4::SelectionMode::None)
         .row_spacing(6)
@@ -1331,10 +1407,15 @@ fn build_process_manage_popover(
         .hexpand(true)
         .build();
     let aff_btns: AffinityPresetButtons = Rc::new(RefCell::new(Vec::new()));
-    for (label, cpus) in aff_presets {
-        let b = make_pill_button(&label, false);
-        aff_flow.insert(&b, -1);
-        aff_btns.borrow_mut().push((label, cpus, b));
+    if !topo.all_online_ids.is_empty() {
+        for (label, cpus) in build_process_affinity_presets(topo, loc) {
+            let b = make_pill_button(&label, false);
+            aff_flow.insert(&b, -1);
+            if let Some(child) = aff_flow.last_child() {
+                child.set_focusable(false);
+            }
+            aff_btns.borrow_mut().push((label, cpus, b));
+        }
     }
     aff_card.append(&aff_flow);
     root.append(&aff_card);
@@ -1595,6 +1676,9 @@ fn build_process_manage_popover(
                                 p.add_css_class("nyx-badge");
                                 p.add_css_class("nyx-tabular");
                                 fd_flow_fin.insert(&p, -1);
+                                if let Some(child) = fd_flow_fin.last_child() {
+                                    child.set_focusable(false);
+                                }
                             }
 
                             if breakdown.device_paths.is_empty() {
@@ -1732,6 +1816,180 @@ fn build_process_manage_popover(
         pop_refresh_btn.connect_clicked(move |_| rel());
     }
 
+    // Gate all mutating popover controls while any async op is in flight to prevent duplicate
+    // Polkit dialogs or racing signal requests.
+    let op_busy = Rc::new(Cell::new(false));
+    let set_controls_sensitive: Rc<dyn Fn(bool)> = {
+        let prio_s = Rc::clone(&prio_btns);
+        let aff_s = Rc::clone(&aff_btns);
+        let pause_s = pause_btn.clone();
+        let resume_s = resume_btn.clone();
+        let kill_s = force_kill_btn.clone();
+        Rc::new(move |sens: bool| {
+            for (_, b) in prio_s.borrow().iter() {
+                b.set_sensitive(sens);
+            }
+            for (_, _, b) in aff_s.borrow().iter() {
+                b.set_sensitive(sens);
+            }
+            pause_s.set_sensitive(sens);
+            resume_s.set_sensitive(sens);
+            kill_s.set_sensitive(sens);
+        })
+    };
+
+    type WireAffBtnFn = Rc<dyn Fn(&str, Vec<u32>, &gtk4::Button)>;
+    let wire_aff_btn: WireAffBtnFn = {
+        let rt_c = rt.clone();
+        let coord_c = coord.clone();
+        let st_c = status_lbl.clone();
+        let pop_msg_c = pop_msg_lbl.clone();
+        let root_w = root.downgrade();
+        let dirty_c = Rc::clone(&dirty_flag);
+        let reload_c = Rc::clone(&reload_detail);
+        let busy_c = Rc::clone(&op_busy);
+        let sens_c = Rc::clone(&set_controls_sensitive);
+
+        Rc::new(move |label: &str, cpus: Vec<u32>, btn: &gtk4::Button| {
+            let lbl_c = label.to_string();
+            let cpus_c = cpus;
+            let rt_i = rt_c.clone();
+            let coord_i = coord_c.clone();
+            let st_i = st_c.clone();
+            let pop_msg_i = pop_msg_c.clone();
+            let root_i = root_w.clone();
+            let dirty_i = Rc::clone(&dirty_c);
+            let reload_i = Rc::clone(&reload_c);
+            let busy_i = Rc::clone(&busy_c);
+            let sens_i = Rc::clone(&sens_c);
+
+            btn.connect_clicked(move |_| {
+                if rt_i.read_only_mode || busy_i.replace(true) {
+                    return;
+                }
+                sens_i(false);
+                let cpus_bg = cpus_c.clone();
+                let lbl_fin = lbl_c.clone();
+                let coord_fin = coord_i.clone();
+                let st_fin = st_i.clone();
+                let msg_fin = pop_msg_i.clone();
+                let root_chk = root_i.clone();
+                let dirty_fin = Rc::clone(&dirty_i);
+                let reload_fin = Rc::clone(&reload_i);
+                let busy_fin = Rc::clone(&busy_i);
+                let sens_fin = Rc::clone(&sens_i);
+
+                coord_i.spawn_scoped(
+                    &rt_i,
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            apply_cpu_affinity_to_pid(target_pid, &cpus_bg)
+                                .map_err(|e| e.to_string())
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    },
+                    move |res| {
+                        busy_fin.set(false);
+                        sens_fin(true);
+                        match res {
+                            Ok(threads_ok) => {
+                                dirty_fin.set(true);
+                                let msg = match loc {
+                                    UiLocale::ZhCn => format!(
+                                        "已将进程 PID {target_pid} 绑定至 {lbl_fin}（作用于 {threads_ok} 个线程）。"
+                                    ),
+                                    UiLocale::EnUs => format!(
+                                        "Pinned PID {target_pid} to {lbl_fin} ({threads_ok} threads)."
+                                    ),
+                                };
+                                st_fin.set_text(&msg);
+                                coord_fin.toast(&msg);
+                                if root_chk.upgrade().is_some() {
+                                    msg_fin.set_text(&msg);
+                                    msg_fin.set_visible(true);
+                                    reload_fin();
+                                }
+                            }
+                            Err(err) => {
+                                let msg = match loc {
+                                    UiLocale::ZhCn => format!("即时 CPU 绑核失败：{err}"),
+                                    UiLocale::EnUs => format!("Failed pinning CPU cores: {err}"),
+                                };
+                                st_fin.set_text(&msg);
+                                coord_fin.toast(&msg);
+                                if root_chk.upgrade().is_some() {
+                                    msg_fin.set_text(&msg);
+                                    msg_fin.set_visible(true);
+                                }
+                            }
+                        }
+                    },
+                );
+            });
+        })
+    };
+
+    for (label, cpus, btn) in aff_btns.borrow().iter() {
+        wire_aff_btn(label, cpus.clone(), btn);
+    }
+
+    // If initial topology was empty, probe off the GTK main thread and populate affinity presets.
+    if is_user_controllable && topo.all_online_ids.is_empty() {
+        let placeholder = gtk4::Label::new(Some(tr(
+            loc,
+            "正在后台探测 CPU 拓扑…",
+            "Probing CPU topology in background...",
+        )));
+        placeholder.add_css_class("nyx-caption");
+        placeholder.set_halign(gtk4::Align::Start);
+        aff_flow.insert(&placeholder, -1);
+        if let Some(child) = aff_flow.last_child() {
+            child.set_focusable(false);
+        }
+
+        let flow_w = aff_flow.downgrade();
+        let aff_store = Rc::clone(&aff_btns);
+        let wire_cb = Rc::clone(&wire_aff_btn);
+        let busy_chk = Rc::clone(&op_busy);
+        coord.spawn_scoped(
+            rt,
+            async move {
+                tokio::task::spawn_blocking(detect_cpu_topology)
+                    .await
+                    .ok()
+            },
+            move |topo_opt| {
+                let Some(flow) = flow_w.upgrade() else {
+                    return;
+                };
+                while let Some(child) = flow.first_child() {
+                    flow.remove(&child);
+                }
+                let Some(detected) = topo_opt else {
+                    return;
+                };
+                for (label, cpus) in build_process_affinity_presets(&detected, loc) {
+                    let b = make_pill_button(&label, false);
+                    if busy_chk.get() {
+                        b.set_sensitive(false);
+                    }
+                    wire_cb(&label, cpus.clone(), &b);
+                    flow.insert(&b, -1);
+                    if let Some(child) = flow.last_child() {
+                        child.set_focusable(false);
+                    }
+                    aff_store.borrow_mut().push((label, cpus, b));
+                }
+            },
+        );
+    }
+
+    enum ReniceErr {
+        Cancelled,
+        Failed(String),
+    }
+
     for (preset_nice, btn) in prio_btns.borrow().iter() {
         let target_nice = *preset_nice;
         let mb_c = menu_btn.clone();
@@ -1742,13 +2000,16 @@ fn build_process_manage_popover(
         let root_w = root.downgrade();
         let dirty_c = Rc::clone(&dirty_flag);
         let reload_c = Rc::clone(&reload_detail);
-        let ref_slot_c = Rc::clone(refresh_slot);
+        let ref_slot_c = refresh_slot.clone();
         let name_c = disp_name.clone();
+        let busy_c = Rc::clone(&op_busy);
+        let sens_c = Rc::clone(&set_controls_sensitive);
 
         let run_renice = Rc::new(move || {
-            if rt_c.read_only_mode {
+            if rt_c.read_only_mode || busy_c.replace(true) {
                 return;
             }
+            sens_c(false);
             if root_w.upgrade().is_some() {
                 pop_msg_c.set_text(tr(loc, "正在设置进程优先级…", "Applying process priority..."));
                 pop_msg_c.set_visible(true);
@@ -1759,58 +2020,74 @@ fn build_process_manage_popover(
             let root_chk = root_w.clone();
             let dirty_fin = Rc::clone(&dirty_c);
             let reload_fin = Rc::clone(&reload_c);
-            let slot_fin = Rc::clone(&ref_slot_c);
+            let slot_fin = ref_slot_c.clone();
+            let busy_fin = Rc::clone(&busy_c);
+            let sens_fin = Rc::clone(&sens_c);
 
             coord_c.spawn_scoped(
                 &rt_c,
                 async move {
                     set_process_nice(target_pid, target_nice)
                         .await
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| match e {
+                            SystemOpsError::PermissionDenied(_) => ReniceErr::Cancelled,
+                            other => ReniceErr::Failed(other.to_string()),
+                        })
                 },
-                move |res| match res {
-                    Ok(()) => {
-                        dirty_fin.set(true);
-                        let nice_str = format_nice_value(target_nice);
-                        let msg = match loc {
-                            UiLocale::ZhCn => {
-                                format!("已将进程 PID {target_pid} 优先级设为 {nice_str}。")
+                move |res| {
+                    busy_fin.set(false);
+                    sens_fin(true);
+                    match res {
+                        Ok(()) => {
+                            dirty_fin.set(true);
+                            let nice_str = format_nice_value(target_nice);
+                            let msg = match loc {
+                                UiLocale::ZhCn => {
+                                    format!("已将进程 PID {target_pid} 优先级设为 {nice_str}。")
+                                }
+                                UiLocale::EnUs => {
+                                    format!("Set PID {target_pid} nice priority to {nice_str}.")
+                                }
+                            };
+                            st_fin.set_text(&msg);
+                            coord_fin.toast(&msg);
+                            if root_chk.upgrade().is_some() {
+                                msg_fin.set_text(&msg);
+                                msg_fin.set_visible(true);
+                                reload_fin();
+                            } else if let Some(rc) = slot_fin.upgrade()
+                                && let Some(ref f) = *rc.borrow()
+                            {
+                                f();
                             }
-                            UiLocale::EnUs => {
-                                format!("Set PID {target_pid} nice priority to {nice_str}.")
-                            }
-                        };
-                        st_fin.set_text(&msg);
-                        coord_fin.toast(&msg);
-                        if root_chk.upgrade().is_some() {
-                            msg_fin.set_text(&msg);
-                            msg_fin.set_visible(true);
-                            reload_fin();
-                        } else if let Some(ref f) = *slot_fin.borrow() {
-                            f();
                         }
-                    }
-                    Err(err) => {
-                        let msg = if err.contains("cancelled") {
-                            tr(
+                        Err(ReniceErr::Cancelled) => {
+                            let msg = tr(
                                 loc,
                                 "已取消 Polkit 授权，进程优先级未变更。",
                                 "Polkit authentication cancelled; priority unchanged.",
                             )
-                            .to_string()
-                        } else {
-                            match loc {
+                            .to_string();
+                            st_fin.set_text(&msg);
+                            coord_fin.toast(&msg);
+                            if root_chk.upgrade().is_some() {
+                                msg_fin.set_text(&msg);
+                                msg_fin.set_visible(true);
+                            }
+                        }
+                        Err(ReniceErr::Failed(err)) => {
+                            let msg = match loc {
                                 UiLocale::ZhCn => format!("调整进程优先级失败：{err}"),
                                 UiLocale::EnUs => {
                                     format!("Failed changing process priority: {err}")
                                 }
+                            };
+                            st_fin.set_text(&msg);
+                            coord_fin.toast(&msg);
+                            if root_chk.upgrade().is_some() {
+                                msg_fin.set_text(&msg);
+                                msg_fin.set_visible(true);
                             }
-                        };
-                        st_fin.set_text(&msg);
-                        coord_fin.toast(&msg);
-                        if root_chk.upgrade().is_some() {
-                            msg_fin.set_text(&msg);
-                            msg_fin.set_visible(true);
                         }
                     }
                 },
@@ -1845,76 +2122,9 @@ fn build_process_manage_popover(
         });
     }
 
-    for (label, cpus, btn) in aff_btns.borrow().iter() {
-        let lbl_c = label.clone();
-        let cpus_c = cpus.clone();
-        let rt_c = rt.clone();
-        let coord_c = coord.clone();
-        let st_c = status_lbl.clone();
-        let pop_msg_c = pop_msg_lbl.clone();
-        let root_w = root.downgrade();
-        let dirty_c = Rc::clone(&dirty_flag);
-        let reload_c = Rc::clone(&reload_detail);
-
-        btn.connect_clicked(move |_| {
-            if rt_c.read_only_mode {
-                return;
-            }
-            let cpus_bg = cpus_c.clone();
-            let lbl_fin = lbl_c.clone();
-            let coord_fin = coord_c.clone();
-            let st_fin = st_c.clone();
-            let msg_fin = pop_msg_c.clone();
-            let root_chk = root_w.clone();
-            let dirty_fin = Rc::clone(&dirty_c);
-            let reload_fin = Rc::clone(&reload_c);
-
-            coord_c.spawn_scoped(
-                &rt_c,
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        apply_cpu_affinity_to_pid(target_pid, &cpus_bg).map_err(|e| e.to_string())
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?
-                },
-                move |res| match res {
-                    Ok(threads_ok) => {
-                        dirty_fin.set(true);
-                        let msg = match loc {
-                            UiLocale::ZhCn => format!(
-                                "已将进程 PID {target_pid} 绑定至 {lbl_fin}（作用于 {threads_ok} 个线程）。"
-                            ),
-                            UiLocale::EnUs => format!(
-                                "Pinned PID {target_pid} to {lbl_fin} ({threads_ok} threads)."
-                            ),
-                        };
-                        st_fin.set_text(&msg);
-                        coord_fin.toast(&msg);
-                        if root_chk.upgrade().is_some() {
-                            msg_fin.set_text(&msg);
-                            msg_fin.set_visible(true);
-                            reload_fin();
-                        }
-                    }
-                    Err(err) => {
-                        let msg = match loc {
-                            UiLocale::ZhCn => format!("即时 CPU 绑核失败：{err}"),
-                            UiLocale::EnUs => format!("Failed pinning CPU cores: {err}"),
-                        };
-                        st_fin.set_text(&msg);
-                        coord_fin.toast(&msg);
-                        if root_chk.upgrade().is_some() {
-                            msg_fin.set_text(&msg);
-                            msg_fin.set_visible(true);
-                        }
-                    }
-                },
-            );
-        });
-    }
-
     for (btn_ref, suspend) in [(&pause_btn, true), (&resume_btn, false)] {
+        let mb_c = menu_btn.clone();
+        let name_c = disp_name.clone();
         let rt_c = rt.clone();
         let coord_c = coord.clone();
         let st_c = status_lbl.clone();
@@ -1922,17 +2132,22 @@ fn build_process_manage_popover(
         let root_w = root.downgrade();
         let dirty_c = Rc::clone(&dirty_flag);
         let reload_c = Rc::clone(&reload_detail);
+        let busy_c = Rc::clone(&op_busy);
+        let sens_c = Rc::clone(&set_controls_sensitive);
 
-        btn_ref.connect_clicked(move |_| {
-            if rt_c.read_only_mode {
+        let run_state_op = Rc::new(move || {
+            if rt_c.read_only_mode || busy_c.replace(true) {
                 return;
             }
+            sens_c(false);
             let coord_fin = coord_c.clone();
             let st_fin = st_c.clone();
             let msg_fin = pop_msg_c.clone();
             let root_chk = root_w.clone();
             let dirty_fin = Rc::clone(&dirty_c);
             let reload_fin = Rc::clone(&reload_c);
+            let busy_fin = Rc::clone(&busy_c);
+            let sens_fin = Rc::clone(&sens_c);
 
             coord_c.spawn_scoped(
                 &rt_c,
@@ -1943,41 +2158,69 @@ fn build_process_manage_popover(
                     .await
                     .map_err(|e| e.to_string())?
                 },
-                move |res| match res {
-                    Ok(()) => {
-                        dirty_fin.set(true);
-                        let msg = match (suspend, loc) {
-                            (true, UiLocale::ZhCn) => format!("已暂停进程 PID {target_pid}。"),
-                            (true, UiLocale::EnUs) => {
-                                format!("Suspended PID {target_pid} (SIGSTOP).")
+                move |res| {
+                    busy_fin.set(false);
+                    sens_fin(true);
+                    match res {
+                        Ok(()) => {
+                            dirty_fin.set(true);
+                            let msg = match (suspend, loc) {
+                                (true, UiLocale::ZhCn) => format!("已暂停进程 PID {target_pid}。"),
+                                (true, UiLocale::EnUs) => {
+                                    format!("Suspended PID {target_pid} (SIGSTOP).")
+                                }
+                                (false, UiLocale::ZhCn) => format!("已恢复进程 PID {target_pid}。"),
+                                (false, UiLocale::EnUs) => {
+                                    format!("Resumed PID {target_pid} (SIGCONT).")
+                                }
+                            };
+                            st_fin.set_text(&msg);
+                            coord_fin.toast(&msg);
+                            if root_chk.upgrade().is_some() {
+                                msg_fin.set_text(&msg);
+                                msg_fin.set_visible(true);
+                                reload_fin();
                             }
-                            (false, UiLocale::ZhCn) => format!("已恢复进程 PID {target_pid}。"),
-                            (false, UiLocale::EnUs) => {
-                                format!("Resumed PID {target_pid} (SIGCONT).")
-                            }
-                        };
-                        st_fin.set_text(&msg);
-                        coord_fin.toast(&msg);
-                        if root_chk.upgrade().is_some() {
-                            msg_fin.set_text(&msg);
-                            msg_fin.set_visible(true);
-                            reload_fin();
                         }
-                    }
-                    Err(err) => {
-                        let msg = match loc {
-                            UiLocale::ZhCn => format!("进程状态切换失败：{err}"),
-                            UiLocale::EnUs => format!("Failed updating process state: {err}"),
-                        };
-                        st_fin.set_text(&msg);
-                        coord_fin.toast(&msg);
-                        if root_chk.upgrade().is_some() {
-                            msg_fin.set_text(&msg);
-                            msg_fin.set_visible(true);
+                        Err(err) => {
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("进程状态切换失败：{err}"),
+                                UiLocale::EnUs => format!("Failed updating process state: {err}"),
+                            };
+                            st_fin.set_text(&msg);
+                            coord_fin.toast(&msg);
+                            if root_chk.upgrade().is_some() {
+                                msg_fin.set_text(&msg);
+                                msg_fin.set_visible(true);
+                            }
                         }
                     }
                 },
             );
+        });
+
+        btn_ref.connect_clicked(move |_| {
+            if suspend {
+                let heading = match loc {
+                    UiLocale::ZhCn => format!("暂停进程 {name_c} (PID {target_pid})？"),
+                    UiLocale::EnUs => format!("Pause {name_c} (PID {target_pid})?"),
+                };
+                let body = tr(
+                    loc,
+                    "将发送 SIGSTOP 冻结该进程；若涉及合成器、音频服务或窗口应用，界面可能失去响应，可随时点击恢复。",
+                    "Sends SIGSTOP to freeze this process. Pausing desktop, audio, or app processes may freeze UI until resumed.",
+                );
+                let exec_fn = Rc::clone(&run_state_op);
+                confirm_destructive(
+                    Some(&mb_c),
+                    &heading,
+                    body,
+                    tr(loc, "暂停进程", "Pause Process"),
+                    move || exec_fn(),
+                );
+            } else {
+                run_state_op();
+            }
         });
     }
 
@@ -1987,11 +2230,13 @@ fn build_process_manage_popover(
         let rt_c = rt.clone();
         let coord_c = coord.clone();
         let st_c = status_lbl.clone();
-        let slot_c = Rc::clone(refresh_slot);
+        let slot_c = refresh_slot.clone();
         let name_c = disp_name;
+        let busy_c = op_busy;
+        let sens_c = set_controls_sensitive;
 
         force_kill_btn.connect_clicked(move |_| {
-            if rt_c.read_only_mode {
+            if rt_c.read_only_mode || busy_c.get() {
                 return;
             }
             let heading = match loc {
@@ -2009,13 +2254,21 @@ fn build_process_manage_popover(
             let rt_bg = rt_c.clone();
             let coord_done = coord_c.clone();
             let st_done = st_c.clone();
-            let slot_done = Rc::clone(&slot_c);
+            let slot_done = slot_c.clone();
+            let busy_run = Rc::clone(&busy_c);
+            let sens_run = Rc::clone(&sens_c);
 
             confirm_destructive(Some(&mb_c), &heading, body, accept, move || {
+                if busy_run.replace(true) {
+                    return;
+                }
+                sens_run(false);
                 pop_done.popdown();
                 let coord_fin = coord_done.clone();
                 let st_fin = st_done.clone();
-                let slot_fin = Rc::clone(&slot_done);
+                let slot_fin = slot_done;
+                let busy_fin = busy_run;
+                let sens_fin = sens_run;
                 coord_done.spawn_scoped(
                     &rt_bg,
                     async move {
@@ -2025,29 +2278,37 @@ fn build_process_manage_popover(
                         .await
                         .map_err(|e| e.to_string())?
                     },
-                    move |res| match res {
-                        Ok(()) => {
-                            let msg = match loc {
-                                UiLocale::ZhCn => {
-                                    format!("已向进程 PID {target_pid} 发送强制终止信号。")
+                    move |res| {
+                        busy_fin.set(false);
+                        sens_fin(true);
+                        match res {
+                            Ok(()) => {
+                                let msg = match loc {
+                                    UiLocale::ZhCn => {
+                                        format!("已向进程 PID {target_pid} 发送强制终止信号。")
+                                    }
+                                    UiLocale::EnUs => {
+                                        format!("Force killed PID {target_pid} (SIGKILL).")
+                                    }
+                                };
+                                st_fin.set_text(&msg);
+                                coord_fin.toast(&msg);
+                                if let Some(rc) = slot_fin.upgrade()
+                                    && let Some(ref f) = *rc.borrow()
+                                {
+                                    f();
                                 }
-                                UiLocale::EnUs => {
-                                    format!("Force killed PID {target_pid} (SIGKILL).")
-                                }
-                            };
-                            st_fin.set_text(&msg);
-                            coord_fin.toast(&msg);
-                            if let Some(ref f) = *slot_fin.borrow() {
-                                f();
                             }
-                        }
-                        Err(err) => {
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("强制终止进程失败：{err}"),
-                                UiLocale::EnUs => format!("Failed force killing process: {err}"),
-                            };
-                            st_fin.set_text(&msg);
-                            coord_fin.toast(&msg);
+                            Err(err) => {
+                                let msg = match loc {
+                                    UiLocale::ZhCn => format!("强制终止进程失败：{err}"),
+                                    UiLocale::EnUs => {
+                                        format!("Failed force killing process: {err}")
+                                    }
+                                };
+                                st_fin.set_text(&msg);
+                                coord_fin.toast(&msg);
+                            }
                         }
                     },
                 );

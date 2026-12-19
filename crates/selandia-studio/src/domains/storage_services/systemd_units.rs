@@ -38,7 +38,7 @@ use crate::domains::{
 use crate::i18n_helpers::{localize_systemd_description, localize_systemd_unit_label};
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
-use super::{LogJumpFn, RefreshSlot};
+use super::{LogJumpFn, RefreshSlot, RefreshWeakSlot};
 
 /// Build `"services-systemd"` (User + System Polkit systemd service control center).
 pub(super) fn build_systemd_units_card(
@@ -87,6 +87,11 @@ pub(super) fn build_systemd_units_card(
         ))
         .hexpand(true)
         .build();
+    svc_search.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "搜索 systemd 服务单元",
+        "Filter systemd unit names",
+    ))]);
     svc_body.append(&svc_search);
 
     let svc_scroll = gtk4::ScrolledWindow::builder()
@@ -114,6 +119,7 @@ pub(super) fn build_systemd_units_card(
     let user_enablement_loaded = Rc::new(Cell::new(false));
     let sys_enablement_loaded = Rc::new(Cell::new(false));
     let svc_reload_slot: RefreshSlot = Rc::new(RefCell::new(None));
+    let svc_reload_weak: RefreshWeakSlot = Rc::downgrade(&svc_reload_slot);
 
     populate_systemd_rows(
         &svc_list_box,
@@ -122,7 +128,7 @@ pub(super) fn build_systemd_units_card(
         user_enablement_loaded.get(),
         runtime,
         coord,
-        &svc_reload_slot,
+        &svc_reload_weak,
         jump_to_unit_logs,
         loc,
     );
@@ -136,7 +142,8 @@ pub(super) fn build_systemd_units_card(
         let list_w = svc_list_box.clone();
         let count_lbl = svc_count_badge.clone();
         let seq_ref = Rc::clone(&svc_search_seq);
-        let slot_r = Rc::clone(&svc_reload_slot);
+        let slot_w = svc_reload_weak.clone();
+        let btn_rf = btn_svc_refresh.clone();
         let cached_r = Rc::clone(&cached_services);
         let u_en_r = Rc::clone(&user_enablement);
         let s_en_r = Rc::clone(&sys_enablement);
@@ -149,12 +156,14 @@ pub(super) fn build_systemd_units_card(
             let kw = search_w.text().to_string();
             let seq = seq_ref.get().wrapping_add(1);
             seq_ref.set(seq);
+            btn_rf.set_sensitive(false);
+            let btn_done = btn_rf.clone();
             let seq_check = Rc::clone(&seq_ref);
             let list_done = list_w.clone();
             let count_done = count_lbl.clone();
             let rt_done = rt.clone();
             let coord_done = coord_c.clone();
-            let slot_done = Rc::clone(&slot_r);
+            let slot_done = slot_w.clone();
             let cached_done = Rc::clone(&cached_r);
             let u_en_done = Rc::clone(&u_en_r);
             let s_en_done = Rc::clone(&s_en_r);
@@ -174,12 +183,39 @@ pub(super) fn build_systemd_units_card(
                         list_systemd_services(user_scope, filt),
                         list_systemd_unit_enablement(user_scope),
                     );
-                    (svcs_res.unwrap_or_default(), enable_map)
+                    (svcs_res.map_err(|e| e.to_string()), enable_map)
                 },
-                move |(units, enable_map)| {
+                move |(svcs_res, enable_map)| {
                     if seq_check.get() != seq {
                         return;
                     }
+                    btn_done.set_sensitive(true);
+                    let units = match svcs_res {
+                        Ok(u) => u,
+                        Err(err) => {
+                            set_badge_state(
+                                &count_done,
+                                BadgeKind::Err,
+                                tr(loc, "读取失败", "Load Failed"),
+                            );
+                            count_done.set_tooltip_text(Some(&err));
+                            clear_box_children(&list_done);
+                            let err_lbl = gtk4::Label::new(Some(&match loc {
+                                UiLocale::ZhCn => format!("读取 systemd 服务列表失败：{err}"),
+                                UiLocale::EnUs => format!("Failed listing systemd services: {err}"),
+                            }));
+                            err_lbl.add_css_class("nyx-caption");
+                            err_lbl.add_css_class("error");
+                            err_lbl.set_halign(gtk4::Align::Start);
+                            err_lbl.set_wrap(true);
+                            list_done.append(&err_lbl);
+                            coord_done.toast(&match loc {
+                                UiLocale::ZhCn => format!("读取服务列表失败：{err}"),
+                                UiLocale::EnUs => format!("Failed loading services: {err}"),
+                            });
+                            return;
+                        }
+                    };
                     *cached_done.borrow_mut() = units.clone();
                     if user_scope {
                         *u_en_done.borrow_mut() = enable_map;
@@ -188,7 +224,12 @@ pub(super) fn build_systemd_units_card(
                         *s_en_done.borrow_mut() = enable_map;
                         s_loaded_done.set(true);
                     }
-                    count_done.set_text(&format_unit_count_badge(units.len(), loc));
+                    set_badge_state(
+                        &count_done,
+                        BadgeKind::Neutral,
+                        &format_unit_count_badge(units.len(), loc),
+                    );
+                    count_done.set_tooltip_text(None);
                     let map_ref = if user_scope {
                         u_en_done.borrow()
                     } else {
@@ -210,6 +251,12 @@ pub(super) fn build_systemd_units_card(
         })
     };
     *svc_reload_slot.borrow_mut() = Some(Rc::clone(&reload_services));
+    {
+        let slot_clear = Rc::clone(&svc_reload_slot);
+        svc_card.connect_destroy(move |_| {
+            *slot_clear.borrow_mut() = None;
+        });
+    }
 
     // Non-blocking initial load for enablement states (and units if fast-init left them empty)
     {
@@ -221,30 +268,65 @@ pub(super) fn build_systemd_units_card(
         let cached_init = Rc::clone(&cached_services);
         let u_en_init = Rc::clone(&user_enablement);
         let u_loaded_init = Rc::clone(&user_enablement_loaded);
-        let slot_init = Rc::clone(&svc_reload_slot);
+        let slot_init = svc_reload_weak;
         let jump_init = Rc::clone(jump_to_unit_logs);
         let need_units = initial.systemd_services.is_empty();
 
         coord.spawn_scoped(
             runtime,
             async move {
-                let svcs_opt = if need_units {
-                    Some(list_systemd_services(true, None).await.unwrap_or_default())
+                let svcs_res = if need_units {
+                    Some(
+                        list_systemd_services(true, None)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    )
                 } else {
                     None
                 };
                 let enable_map = list_systemd_unit_enablement(true).await;
-                (svcs_opt, enable_map)
+                (svcs_res, enable_map)
             },
-            move |(svcs_opt, enable_map)| {
+            move |(svcs_res, enable_map)| {
                 *u_en_init.borrow_mut() = enable_map;
                 u_loaded_init.set(true);
-                if let Some(svcs) = svcs_opt {
-                    *cached_init.borrow_mut() = svcs;
+                if let Some(res) = svcs_res {
+                    match res {
+                        Ok(svcs) => {
+                            *cached_init.borrow_mut() = svcs;
+                        }
+                        Err(err) => {
+                            if scope_init.get() {
+                                set_badge_state(
+                                    &count_init,
+                                    BadgeKind::Err,
+                                    tr(loc, "读取失败", "Load Failed"),
+                                );
+                                count_init.set_tooltip_text(Some(&err));
+                                clear_box_children(&list_init);
+                                let err_lbl = gtk4::Label::new(Some(&match loc {
+                                    UiLocale::ZhCn => format!("读取用户会话服务失败：{err}"),
+                                    UiLocale::EnUs => {
+                                        format!("Failed loading user services: {err}")
+                                    }
+                                }));
+                                err_lbl.add_css_class("nyx-caption");
+                                err_lbl.add_css_class("error");
+                                err_lbl.set_halign(gtk4::Align::Start);
+                                err_lbl.set_wrap(true);
+                                list_init.append(&err_lbl);
+                            }
+                            return;
+                        }
+                    }
                 }
                 if scope_init.get() {
                     let units = cached_init.borrow();
-                    count_init.set_text(&format_unit_count_badge(units.len(), loc));
+                    set_badge_state(
+                        &count_init,
+                        BadgeKind::Neutral,
+                        &format_unit_count_badge(units.len(), loc),
+                    );
                     populate_systemd_rows(
                         &list_init,
                         &units,
@@ -290,15 +372,17 @@ pub(super) fn build_systemd_units_card(
         btn_svc_refresh.connect_clicked(move |_| rel());
     }
     {
-        let rel = Rc::clone(&reload_services);
+        let rel_weak = Rc::downgrade(&reload_services);
         let seq_ref = Rc::clone(&svc_search_seq);
         svc_search.connect_search_changed(move |_| {
             let seq = seq_ref.get().wrapping_add(1);
             seq_ref.set(seq);
             let seq_check = Rc::clone(&seq_ref);
-            let rel_c = Rc::clone(&rel);
+            let rel_w = rel_weak.clone();
             glib::timeout_add_local_once(Duration::from_millis(180), move || {
-                if seq_check.get() == seq {
+                if seq_check.get() == seq
+                    && let Some(rel_c) = rel_w.upgrade()
+                {
                     rel_c();
                 }
             });
@@ -350,14 +434,18 @@ pub(super) fn build_boot_profile_card(
         let coord_c = coord.clone();
         let box_w = boot_content_box;
         let badge_w = boot_total_badge;
+        let btn_rf = btn_boot_refresh.clone();
         let jump_w = Rc::clone(jump_to_unit_logs);
         Rc::new(move || {
+            btn_rf.set_sensitive(false);
+            let btn_done = btn_rf.clone();
             let rt_done = rt.clone();
             let coord_done = coord_c.clone();
             let box_done = box_w.clone();
             let badge_done = badge_w.clone();
             let jump_done = Rc::clone(&jump_w);
             coord_c.spawn_scoped(&rt, probe_boot_performance(64), move |report| {
+                btn_done.set_sensitive(true);
                 populate_boot_profile_ui(
                     &box_done,
                     &badge_done,
@@ -388,15 +476,22 @@ fn format_unit_count_badge(count: usize, locale: UiLocale) -> String {
 
 fn format_duration_compact(ms: u64, locale: UiLocale) -> String {
     if ms < 1_000 {
-        return format!("{ms}ms");
+        return match locale {
+            UiLocale::ZhCn => format!("{ms}毫秒"),
+            UiLocale::EnUs => format!("{ms}ms"),
+        };
     }
     if ms < 60_000 {
-        return format!("{:.2}s", ms as f64 / 1000.0);
+        let secs = ms as f64 / 1000.0;
+        return match locale {
+            UiLocale::ZhCn => format!("{secs:.2}秒"),
+            UiLocale::EnUs => format!("{secs:.2}s"),
+        };
     }
     let mins = ms / 60_000;
     let rem_s = (ms % 60_000) as f64 / 1000.0;
     match locale {
-        UiLocale::ZhCn => format!("{mins}m {rem_s:.1}s"),
+        UiLocale::ZhCn => format!("{mins}分 {rem_s:.1}秒"),
         UiLocale::EnUs => format!("{mins}m {rem_s:.1}s"),
     }
 }
@@ -447,6 +542,16 @@ pub(super) fn enablement_badge_spec(
                 locale,
                 "静态或动态生成单元由系统依赖按需拉起，无需手动设置开机自启。",
                 "Static or generated units are activated by dependencies and cannot be toggled.",
+            )),
+        ),
+        Some("unknown") => (
+            BadgeKind::Neutral,
+            tr(locale, "未知", "Unknown"),
+            false,
+            Some(tr(
+                locale,
+                "未能确认该单元的开机自启状态，暂不支持直接切换。",
+                "Boot enablement state could not be determined for this unit.",
             )),
         ),
         Some(_) => (
@@ -510,7 +615,7 @@ pub(super) fn build_unit_inspector_button(
     root.set_margin_bottom(10);
     root.set_margin_start(10);
     root.set_margin_end(10);
-    root.set_size_request(520, -1);
+    root.set_size_request(420, -1);
 
     let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let u_lbl = gtk4::Label::new(Some(unit));
@@ -534,7 +639,7 @@ pub(super) fn build_unit_inspector_button(
     let code_scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Automatic)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .min_content_width(500)
+        .min_content_width(400)
         .min_content_height(240)
         .max_content_height(380)
         .build();
@@ -564,10 +669,14 @@ pub(super) fn build_unit_inspector_button(
     let rt_c = rt.clone();
     let coord_c = coord.clone();
     let tv_c = tv;
+    let pop_seq = Rc::new(Cell::new(0_u64));
     popover.connect_visible_notify(move |pop| {
         if !pop.is_visible() {
             return;
         }
+        let seq = pop_seq.get().wrapping_add(1);
+        pop_seq.set(seq);
+        let seq_check = Rc::clone(&pop_seq);
         let buf = tv_c.buffer();
         buf.set_text(tr(
             locale,
@@ -583,17 +692,22 @@ pub(super) fn build_unit_inspector_button(
                     .await
                     .map_err(|e| e.to_string())
             },
-            move |res| match res {
-                Ok(content) if !content.trim().is_empty() => buf_done.set_text(&content),
-                Ok(_) => buf_done.set_text(tr(
-                    locale,
-                    "未找到该单元的配置文件内容。",
-                    "No unit definition content found.",
-                )),
-                Err(err) => buf_done.set_text(&match locale {
-                    UiLocale::ZhCn => format!("无法读取单元定义：{err}"),
-                    UiLocale::EnUs => format!("Failed reading unit definition: {err}"),
-                }),
+            move |res| {
+                if seq_check.get() != seq {
+                    return;
+                }
+                match res {
+                    Ok(content) if !content.trim().is_empty() => buf_done.set_text(&content),
+                    Ok(_) => buf_done.set_text(tr(
+                        locale,
+                        "未找到该单元的配置文件内容。",
+                        "No unit definition content found.",
+                    )),
+                    Err(err) => buf_done.set_text(&match locale {
+                        UiLocale::ZhCn => format!("无法读取单元定义：{err}"),
+                        UiLocale::EnUs => format!("Failed reading unit definition: {err}"),
+                    }),
+                }
             },
         );
     });
@@ -609,7 +723,7 @@ fn populate_systemd_rows(
     enablement_loaded: bool,
     rt: &StudioRuntime,
     coord: &DomainCoordinator,
-    reload_slot: &RefreshSlot,
+    reload_slot: &RefreshWeakSlot,
     jump_to_logs: &LogJumpFn,
     locale: UiLocale,
 ) {
@@ -626,7 +740,8 @@ fn populate_systemd_rows(
         return;
     }
 
-    for svc in services.iter().take(28) {
+    const MAX_VISIBLE_UNITS: usize = 28;
+    for svc in services.iter().take(MAX_VISIBLE_UNITS) {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         row.add_css_class("nyx-subcard");
 
@@ -771,6 +886,23 @@ fn populate_systemd_rows(
         row.append(&actions_strip);
         container.append(&row);
     }
+
+    if services.len() > MAX_VISIBLE_UNITS {
+        let extra = services.len() - MAX_VISIBLE_UNITS;
+        let more_lbl = gtk4::Label::new(Some(&match locale {
+            UiLocale::ZhCn => {
+                format!("已显示前 {MAX_VISIBLE_UNITS} 项服务，另有 {extra} 项未展开，请使用上方搜索缩小范围。")
+            }
+            UiLocale::EnUs => {
+                format!("Showing first {MAX_VISIBLE_UNITS} units (+{extra} more). Filter above to narrow results.")
+            }
+        }));
+        more_lbl.add_css_class("nyx-caption");
+        more_lbl.set_halign(gtk4::Align::Start);
+        more_lbl.set_xalign(0.0);
+        more_lbl.set_wrap(true);
+        container.append(&more_lbl);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -783,7 +915,7 @@ fn make_systemd_action_button(
     state_badge: &gtk4::Label,
     enable_badge: &gtk4::Label,
     coord: &DomainCoordinator,
-    reload_slot: &RefreshSlot,
+    reload_slot: &RefreshWeakSlot,
     locale: UiLocale,
 ) -> gtk4::Button {
     let label_txt = match action {
@@ -843,7 +975,7 @@ fn make_systemd_action_button(
     let state_b = state_badge.clone();
     let enable_b = enable_badge.clone();
     let coord_c = coord.clone();
-    let slot_c = Rc::clone(reload_slot);
+    let slot_c = reload_slot.clone();
 
     let run_unit_action: Rc<dyn Fn(gtk4::Button)> = {
         let u_label = unit_disp.clone();
@@ -855,8 +987,9 @@ fn make_systemd_action_button(
             let enable_done = enable_b.clone();
             let btn_done = btn_w.clone();
             let coord_done = coord_c.clone();
-            let slot_done = Rc::clone(&slot_c);
-            rt_c.spawn_on_main(
+            let slot_done = slot_c.clone();
+            coord_c.spawn_scoped(
+                &rt_c,
                 async move {
                     control_systemd_unit(&u, user_scope, action)
                         .await
@@ -891,17 +1024,27 @@ fn make_systemd_action_button(
                                 ),
                             }
                             coord_done.toast(&format_unit_action_toast(action, &ul, locale));
-                            if let Some(ref f) = *slot_done.borrow() {
+                            if let Some(slot) = slot_done.upgrade()
+                                && let Some(ref f) = *slot.borrow()
+                            {
                                 f();
                             }
                         }
                         Err(err) => {
-                            set_badge_state(
-                                &state_done,
-                                BadgeKind::Err,
-                                tr(locale, "失败", "Failed"),
-                            );
-                            state_done.set_tooltip_text(Some(&err));
+                            // Do NOT overwrite runtime `state_badge` when an enable/disable call fails.
+                            if matches!(
+                                action,
+                                SystemdUnitAction::Enable | SystemdUnitAction::Disable
+                            ) {
+                                enable_done.set_tooltip_text(Some(&err));
+                            } else {
+                                set_badge_state(
+                                    &state_done,
+                                    BadgeKind::Err,
+                                    tr(locale, "失败", "Failed"),
+                                );
+                                state_done.set_tooltip_text(Some(&err));
+                            }
                             coord_done.toast(&match locale {
                                 UiLocale::ZhCn => format!("服务控制失败 ({ul})：{err}"),
                                 UiLocale::EnUs => format!("Service control failed ({ul}): {err}"),
@@ -1099,10 +1242,13 @@ fn populate_boot_profile_ui(
         .collect();
 
     if !active_stages.is_empty() {
-        let phase_grid = gtk4::Grid::builder()
+        let phase_flow = gtk4::FlowBox::builder()
+            .selection_mode(gtk4::SelectionMode::None)
+            .min_children_per_line(2)
+            .max_children_per_line(5)
             .column_spacing(8)
             .row_spacing(8)
-            .column_homogeneous(true)
+            .homogeneous(true)
             .hexpand(true)
             .build();
         let denom_ms = report
@@ -1110,7 +1256,7 @@ fn populate_boot_profile_ui(
             .unwrap_or_else(|| active_stages.iter().map(|(_, m)| *m).sum::<u64>())
             .max(1);
 
-        for (idx, (stage_lbl, stage_ms)) in active_stages.iter().enumerate() {
+        for (stage_lbl, stage_ms) in &active_stages {
             let pane = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
             pane.add_css_class("nyx-subcard");
 
@@ -1129,13 +1275,17 @@ fn populate_boot_profile_ui(
             let pb = gtk4::ProgressBar::new();
             pb.add_css_class("nyx-meter");
             pb.add_css_class("secondary");
+            pb.update_property(&[gtk4::accessible::Property::Label(stage_lbl)]);
             pb.set_fraction((*stage_ms as f64 / denom_ms as f64).clamp(0.03, 1.0));
 
             pane.append(&hdr);
             pane.append(&pb);
-            phase_grid.attach(&pane, idx as i32, 0, 1, 1);
+            phase_flow.insert(&pane, -1);
+            if let Some(child) = phase_flow.last_child() {
+                child.set_focusable(false);
+            }
         }
-        container.append(&phase_grid);
+        container.append(&phase_flow);
     }
 
     let top_units = select_top_boot_blame_entries(&report.blame_entries, 10);
@@ -1215,6 +1365,7 @@ fn populate_boot_profile_ui(
 
         let pb = gtk4::ProgressBar::new();
         pb.add_css_class("nyx-meter");
+        pb.update_property(&[gtk4::accessible::Property::Label(&entry.unit)]);
         if entry.duration_ms >= 5_000 {
             pb.add_css_class("err");
         } else if entry.duration_ms >= 1_000 {

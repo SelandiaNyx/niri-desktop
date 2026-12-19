@@ -50,6 +50,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gtk4::prelude::*;
+use libadwaita::prelude::*;
 use selandia_design::{Rgb, contains_cjk, tr, validate_single_language_copy};
 use selandia_ipc::{DaemonRequest, IpcClient, PerfMode, StudioTab, UiLocale};
 use selandia_sys::{CpuTopologyInfo, SystemTelemetrySnapshot, state_root_dir};
@@ -61,6 +62,84 @@ use crate::domains::{
 };
 use crate::i18n_helpers::{format_bytes_compact, perf_mode_copy};
 use crate::runtime::{StudioInitialData, StudioRuntime, write_json_atomic};
+
+/// Show a calm `Suggested`-appearance confirmation dialog for reversible privileged actions.
+pub(super) fn confirm_suggested<F, C>(
+    parent: Option<&impl IsA<gtk4::Widget>>,
+    heading: &str,
+    body: &str,
+    accept_label: &str,
+    locale: UiLocale,
+    on_confirm: F,
+    on_cancel: C,
+) where
+    F: FnOnce() + 'static,
+    C: FnOnce() + 'static,
+{
+    let dialog = libadwaita::AlertDialog::builder()
+        .heading(heading)
+        .body(body)
+        .build();
+    dialog.add_response("cancel", tr(locale, "取消", "Cancel"));
+    dialog.add_response("confirm", accept_label);
+    dialog.set_response_appearance("confirm", libadwaita::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+
+    let confirm_slot = Rc::new(RefCell::new(Some(on_confirm)));
+    let cancel_slot = Rc::new(RefCell::new(Some(on_cancel)));
+    let confirm_cb = Rc::clone(&confirm_slot);
+    let cancel_cb = Rc::clone(&cancel_slot);
+    dialog.connect_response(None, move |_dlg, response| {
+        if response == "confirm" {
+            if let Some(f) = confirm_cb.borrow_mut().take() {
+                f();
+            }
+        } else if let Some(c) = cancel_cb.borrow_mut().take() {
+            c();
+        }
+    });
+    dialog.present(parent);
+}
+
+/// Show a `Destructive`-appearance confirmation dialog with a cancel callback for `Switch` revert.
+pub(super) fn confirm_destructive_with_cancel<F, C>(
+    parent: Option<&impl IsA<gtk4::Widget>>,
+    heading: &str,
+    body: &str,
+    accept_label: &str,
+    locale: UiLocale,
+    on_confirm: F,
+    on_cancel: C,
+) where
+    F: FnOnce() + 'static,
+    C: FnOnce() + 'static,
+{
+    let dialog = libadwaita::AlertDialog::builder()
+        .heading(heading)
+        .body(body)
+        .build();
+    dialog.add_response("cancel", tr(locale, "取消", "Cancel"));
+    dialog.add_response("confirm", accept_label);
+    dialog.set_response_appearance("confirm", libadwaita::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+
+    let confirm_slot = Rc::new(RefCell::new(Some(on_confirm)));
+    let cancel_slot = Rc::new(RefCell::new(Some(on_cancel)));
+    let confirm_cb = Rc::clone(&confirm_slot);
+    let cancel_cb = Rc::clone(&cancel_slot);
+    dialog.connect_response(None, move |_dlg, response| {
+        if response == "confirm" {
+            if let Some(f) = confirm_cb.borrow_mut().take() {
+                f();
+            }
+        } else if let Some(c) = cancel_cb.borrow_mut().take() {
+            c();
+        }
+    });
+    dialog.present(parent);
+}
 
 const SPARKLINE_LEN: usize = 48;
 
@@ -197,7 +276,7 @@ pub fn build_performance_gaming_domain(
     // ========================================================================
     // Sub-tab 1 ("sched"): "perf-modes" + "perf-scx-silicon"
     // ========================================================================
-    let perf_card = build_perf_modes_card(runtime, initial, &hero_badge, loc);
+    let perf_card = build_perf_modes_card(runtime, initial, coord, &hero_badge, loc);
     coord.register_card_in_subtab(
         "perf-modes",
         &pane.switch_to,
@@ -359,6 +438,7 @@ pub fn build_performance_gaming_domain(
 fn build_perf_modes_card(
     runtime: &StudioRuntime,
     initial: &StudioInitialData,
+    coord: &DomainCoordinator,
     hero_badge: &gtk4::Label,
     loc: UiLocale,
 ) -> gtk4::Box {
@@ -457,9 +537,17 @@ fn build_perf_modes_card(
         t_lbl.set_halign(gtk4::Align::Start);
         t_lbl.set_hexpand(true);
 
-        let q_tag = gtk4::Label::new(Some(&format!("{}", mode.pipewire_quantum())));
+        let q_tag = gtk4::Label::new(Some(&match loc {
+            UiLocale::ZhCn => format!("{} 帧", mode.pipewire_quantum()),
+            UiLocale::EnUs => format!("{} frames", mode.pipewire_quantum()),
+        }));
         q_tag.add_css_class("nyx-badge");
         q_tag.add_css_class("nyx-tabular");
+        q_tag.set_tooltip_text(Some(tr(
+            loc,
+            "PipeWire 音频缓冲采样帧数（数值越小延迟越低）",
+            "PipeWire audio buffer quantum in frames (lower = less latency)",
+        )));
         top.append(&t_lbl);
         top.append(&q_tag);
 
@@ -485,14 +573,44 @@ fn build_perf_modes_card(
     }
 
     let perf_state = Rc::new(RefCell::new(initial.user_state.performance.clone()));
-    let persist_perf: Rc<dyn Fn(Option<PerfMode>, Option<bool>)> = {
+    let active_mode_state = Rc::new(std::cell::Cell::new(init_mode));
+    let active_auto_state = Rc::new(std::cell::Cell::new(initial.shell_snapshot.perf_auto));
+    let sync_mode_ui: Rc<dyn Fn(PerfMode, bool)> = {
+        let all_m = Rc::clone(&mode_buttons);
+        let h_badge = hero_badge.clone();
+        let auto_sw = auto_switch.clone();
+        let mode_st = Rc::clone(&active_mode_state);
+        let auto_st = Rc::clone(&active_auto_state);
+        Rc::new(move |mode, auto_on| {
+            mode_st.set(mode);
+            auto_st.set(auto_on);
+            for (m, b) in all_m.borrow().iter() {
+                if *m == mode {
+                    b.add_css_class("selected");
+                } else {
+                    b.remove_css_class("selected");
+                }
+            }
+            if auto_sw.is_active() != auto_on {
+                auto_sw.set_active(auto_on);
+                auto_sw.set_state(auto_on);
+            }
+            let (m_title, _, _) = perf_mode_copy(mode, loc);
+            h_badge.set_text(&format_perf_hero_badge(m_title, auto_on, loc));
+        })
+    };
+
+    type PersistPerfFn = Rc<dyn Fn(Option<PerfMode>, Option<bool>, PerfMode, bool)>;
+    let persist_perf: PersistPerfFn = {
         let rt = runtime.clone();
+        let coord_c = coord.clone();
         let perf_ref = Rc::clone(&perf_state);
-        Rc::new(move |mode_opt, auto_opt| {
+        let rollback_ui = Rc::clone(&sync_mode_ui);
+        Rc::new(move |mode_opt, auto_opt, prev_mode, prev_auto| {
             if rt.read_only_mode {
                 return;
             }
-            let snap = {
+            {
                 let mut g = perf_ref.borrow_mut();
                 if let Some(m) = mode_opt {
                     g.mode = m.as_slug().to_string();
@@ -503,106 +621,140 @@ fn build_perf_modes_card(
                 if let Some(a) = auto_opt {
                     g.auto_dynamic = a;
                 }
-                g.clone()
-            };
+            }
             let lock = Arc::clone(&rt.perf_write_lock);
             let sock = rt.socket_path.clone();
             let orch = Arc::clone(&rt.perf_orchestrator);
-            rt.tokio_rt.spawn(async move {
-                let _guard = lock.lock().await;
-                // Read-modify-write from disk so Domain 2 wallpaper gaming flags are never clobbered.
-                let perf_path = state_root_dir().join("performance.json");
-                let mut disk_cfg = selandia_sys::load_user_desktop_state().performance;
-                let _ = &snap;
-                if let Some(m) = mode_opt {
-                    disk_cfg.mode = m.as_slug().to_string();
-                    if m != PerfMode::Gaming {
-                        disk_cfg.work_mode = m.as_slug().to_string();
-                    }
-                }
-                if let Some(a) = auto_opt {
-                    disk_cfg.auto_dynamic = a;
-                }
-                let _ = write_json_atomic(&perf_path, &disk_cfg);
+            let perf_revert = Rc::clone(&perf_ref);
+            let rb_ui = Rc::clone(&rollback_ui);
+            let coord_done = coord_c.clone();
 
-                if let Some(target_mode) = mode_opt {
-                    let ipc_ok = tokio::time::timeout(
-                        Duration::from_millis(500),
-                        IpcClient::send_oneshot(
-                            &sock,
-                            DaemonRequest::PerfSet {
-                                mode: target_mode,
-                                auto_enabled: auto_opt,
-                            },
-                        ),
-                    )
-                    .await
-                    .is_ok_and(|r| r.is_ok());
-                    if !ipc_ok {
-                        let mut og = orch.lock().await;
-                        if let Some(enabled) = auto_opt {
-                            og.set_auto_enabled(enabled);
+            coord_c.spawn_scoped(
+                &rt,
+                async move {
+                    let _guard = lock.lock().await;
+                    // Read-modify-write from disk so Domain 2 wallpaper gaming flags are never clobbered.
+                    let perf_path = state_root_dir().join("performance.json");
+                    let mut disk_cfg = selandia_sys::load_user_desktop_state().performance;
+                    if let Some(m) = mode_opt {
+                        disk_cfg.mode = m.as_slug().to_string();
+                        if m != PerfMode::Gaming {
+                            disk_cfg.work_mode = m.as_slug().to_string();
                         }
-                        let _ = og.apply_mode(target_mode, false).await;
                     }
-                } else if let Some(enabled) = auto_opt {
-                    let ipc_ok = tokio::time::timeout(
-                        Duration::from_millis(500),
-                        IpcClient::send_oneshot(&sock, DaemonRequest::PerfSetAuto { enabled }),
-                    )
-                    .await
-                    .is_ok_and(|r| r.is_ok());
-                    if !ipc_ok {
-                        orch.lock().await.set_auto_enabled(enabled);
+                    if let Some(a) = auto_opt {
+                        disk_cfg.auto_dynamic = a;
                     }
-                }
-            });
+                    let disk_err = write_json_atomic(&perf_path, &disk_cfg)
+                        .err()
+                        .map(|e| e.to_string());
+
+                    let daemon_fallback = if let Some(target_mode) = mode_opt {
+                        let ipc_ok = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            IpcClient::send_oneshot(
+                                &sock,
+                                DaemonRequest::PerfSet {
+                                    mode: target_mode,
+                                    auto_enabled: auto_opt,
+                                },
+                            ),
+                        )
+                        .await
+                        .is_ok_and(|r| r.is_ok());
+                        if !ipc_ok {
+                            let mut og = orch.lock().await;
+                            if let Some(enabled) = auto_opt {
+                                og.set_auto_enabled(enabled);
+                            }
+                            let _outcome = og.apply_mode(target_mode, false).await;
+                            true
+                        } else {
+                            false
+                        }
+                    } else if let Some(enabled) = auto_opt {
+                        let ipc_ok = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            IpcClient::send_oneshot(&sock, DaemonRequest::PerfSetAuto { enabled }),
+                        )
+                        .await
+                        .is_ok_and(|r| r.is_ok());
+                        if !ipc_ok {
+                            orch.lock().await.set_auto_enabled(enabled);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    (disk_err, daemon_fallback)
+                },
+                move |(disk_err, daemon_fallback)| {
+                    if let Some(err) = disk_err {
+                        {
+                            let mut g = perf_revert.borrow_mut();
+                            g.mode = prev_mode.as_slug().to_string();
+                            g.auto_dynamic = prev_auto;
+                        }
+                        rb_ui(prev_mode, prev_auto);
+                        coord_done.toast(&match loc {
+                            UiLocale::ZhCn => format!("应用性能模式失败（已回滚）：{err}"),
+                            UiLocale::EnUs => {
+                                format!("Failed applying performance profile (reverted): {err}")
+                            }
+                        });
+                    } else if daemon_fallback {
+                        coord_done.toast(tr(
+                            loc,
+                            "已保存配置，但守护进程未响应（已尝试本地回退应用）。",
+                            "Saved locally, but daemon did not respond (applied local fallback).",
+                        ));
+                    }
+                },
+            );
         })
     };
 
     for (mode, btn) in mode_buttons.borrow().iter() {
         let target_mode = *mode;
         let rt = runtime.clone();
-        let all_m = Rc::clone(&mode_buttons);
-        let h_badge = hero_badge.clone();
-        let auto_sw = auto_switch.clone();
+        let sync_ui = Rc::clone(&sync_mode_ui);
+        let mode_st = Rc::clone(&active_mode_state);
+        let auto_st = Rc::clone(&active_auto_state);
         let save_perf = Rc::clone(&persist_perf);
 
         btn.connect_clicked(move |_| {
-            for (m, b) in all_m.borrow().iter() {
-                if *m == target_mode {
-                    b.add_css_class("selected");
-                } else {
-                    b.remove_css_class("selected");
-                }
-            }
-            let (m_title, _, _) = perf_mode_copy(target_mode, loc);
-            h_badge.set_text(&format_perf_hero_badge(m_title, auto_sw.is_active(), loc));
-
             if rt.read_only_mode {
                 return;
             }
-            save_perf(Some(target_mode), None);
+            let prev_mode = mode_st.get();
+            let prev_auto = auto_st.get();
+            if prev_mode == target_mode {
+                return;
+            }
+            sync_ui(target_mode, prev_auto);
+            save_perf(Some(target_mode), None, prev_mode, prev_auto);
         });
     }
 
     {
         let rt = runtime.clone();
-        let h_badge = hero_badge.clone();
-        let all_m = Rc::clone(&mode_buttons);
+        let sync_ui = Rc::clone(&sync_mode_ui);
+        let mode_st = Rc::clone(&active_mode_state);
+        let auto_st = Rc::clone(&active_auto_state);
         let save_perf = Rc::clone(&persist_perf);
         auto_switch.connect_state_set(move |_, active| {
-            let cur_mode = all_m
-                .borrow()
-                .iter()
-                .find(|(_, b)| b.has_css_class("selected"))
-                .map_or(PerfMode::Balanced, |(m, _)| *m);
-            let (m_title, _, _) = perf_mode_copy(cur_mode, loc);
-            h_badge.set_text(&format_perf_hero_badge(m_title, active, loc));
-
-            if !rt.read_only_mode {
-                save_perf(None, Some(active));
+            if rt.read_only_mode {
+                return glib::Propagation::Stop;
             }
+            let prev_mode = mode_st.get();
+            let prev_auto = auto_st.get();
+            if prev_auto == active {
+                return glib::Propagation::Proceed;
+            }
+            sync_ui(prev_mode, active);
+            save_perf(None, Some(active), prev_mode, prev_auto);
             glib::Propagation::Proceed
         });
     }
@@ -675,7 +827,7 @@ fn build_cockpit_card(
     cpu_header.append(&cpu_big_lbl);
 
     let cpu_spark = gtk4::DrawingArea::builder()
-        .content_width(320)
+        .content_width(200)
         .content_height(88)
         .hexpand(true)
         .build();
@@ -717,6 +869,11 @@ fn build_cockpit_card(
     ram_hdr.append(&ram_val_lbl);
     let ram_bar = gtk4::ProgressBar::new();
     ram_bar.add_css_class("nyx-meter");
+    ram_bar.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "系统物理内存占用",
+        "System memory usage",
+    ))]);
 
     cpu_pane.append(&cpu_header);
     cpu_pane.append(&cpu_spark);
@@ -749,7 +906,7 @@ fn build_cockpit_card(
     gpu_header.append(&gpu_big_lbl);
 
     let gpu_spark = gtk4::DrawingArea::builder()
-        .content_width(320)
+        .content_width(200)
         .content_height(88)
         .hexpand(true)
         .build();
@@ -769,8 +926,17 @@ fn build_cockpit_card(
         });
     }
 
+    let init_has_dedicated_vram = initial
+        .telemetry
+        .as_ref()
+        .and_then(|t| t.primary_gpu())
+        .is_some_and(|g| g.vram_total_bytes > 0);
     let vram_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let vram_title = gtk4::Label::new(Some(tr(loc, "VRAM 独立显存：", "VRAM Usage:")));
+    let vram_title = gtk4::Label::new(Some(if init_has_dedicated_vram {
+        tr(loc, "独立显存占用：", "VRAM Usage:")
+    } else {
+        tr(loc, "显存 / 共享内存：", "GPU Memory:")
+    }));
     vram_title.add_css_class("nyx-caption");
     vram_title.set_halign(gtk4::Align::Start);
     vram_title.set_hexpand(true);
@@ -781,6 +947,11 @@ fn build_cockpit_card(
     let vram_bar = gtk4::ProgressBar::new();
     vram_bar.add_css_class("nyx-meter");
     vram_bar.add_css_class("secondary");
+    vram_bar.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "显卡显存占用",
+        "GPU memory usage",
+    ))]);
 
     let gpu_metrics_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let gpu_clock_badge = gtk4::Label::new(Some("—"));
@@ -789,8 +960,9 @@ fn build_cockpit_card(
     gpu_watts_badge.add_css_class("nyx-badge");
     let gpu_temps_badge = gtk4::Label::new(Some("—"));
     gpu_temps_badge.add_css_class("nyx-badge");
+    // Avoid faking `0 RPM` on iGPU / fanless hardware before first fan telemetry arrives.
     let gpu_fan_badge = gtk4::Label::new(Some(if has_init_gpu {
-        tr(loc, "0 转/分", "0 RPM")
+        "—"
     } else {
         tr(loc, "未检测到显卡", "No GPU")
     }));
@@ -843,6 +1015,7 @@ fn build_cockpit_card(
         let cpu_sp = cpu_spark;
         let gpu_name = gpu_name_lbl;
         let gpu_big = gpu_big_lbl;
+        let vram_lbl = vram_title;
         let vram_val = vram_val_lbl;
         let vram_b = vram_bar;
         let gpu_clk = gpu_clock_badge;
@@ -877,17 +1050,21 @@ fn build_cockpit_card(
                 }
                 push_sample(&mut gpu_hist.borrow_mut(), gpu.busy_percent);
                 gpu_big.set_text(&format!("{:04.1}%", gpu.busy_percent));
-                let frac = if gpu.vram_total_bytes > 0 {
-                    (gpu.vram_used_bytes as f64 / gpu.vram_total_bytes as f64).clamp(0.0, 1.0)
+                if gpu.vram_total_bytes > 0 {
+                    vram_lbl.set_text(tr(loc, "独立显存占用：", "VRAM Usage:"));
+                    let frac =
+                        (gpu.vram_used_bytes as f64 / gpu.vram_total_bytes as f64).clamp(0.0, 1.0);
+                    vram_val.set_text(&format!(
+                        "{} / {}",
+                        format_bytes_compact(gpu.vram_used_bytes),
+                        format_bytes_compact(gpu.vram_total_bytes)
+                    ));
+                    vram_b.set_fraction(frac);
                 } else {
-                    0.0
-                };
-                vram_val.set_text(&format!(
-                    "{} / {}",
-                    format_bytes_compact(gpu.vram_used_bytes),
-                    format_bytes_compact(gpu.vram_total_bytes)
-                ));
-                vram_b.set_fraction(frac);
+                    vram_lbl.set_text(tr(loc, "显存 / 共享内存：", "Shared GPU Memory:"));
+                    vram_val.set_text("—");
+                    vram_b.set_fraction(0.0);
+                }
                 gpu_clk.set_text(&format!("{}MHz", gpu.act_freq_mhz));
                 if let Some(w) = gpu.power_watts {
                     gpu_w.set_text(&format!("{w:.1}W"));
@@ -930,52 +1107,114 @@ fn build_cockpit_card(
     }
 
     if !runtime.read_only_mode {
+        // Store and explicitly remove the 1.5s SourceId on unmap/destroy so hidden tabs never
+        // leak timers or waste CPU wakeups, and update badge CSS via `set_badge_state`.
+        let timer_id: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
         let scroller_weak = sensors_scroller.downgrade();
         let active_tab_ref = Rc::clone(&coord.active_tab);
         let rt_timer = runtime.clone();
         let coord_timer = coord.clone();
         let expected_gen = coord.generation();
-        let badge_timer = sampler_badge;
+        let badge_timer = sampler_badge.downgrade();
         let apply_timer = Rc::clone(&apply_telemetry_ui);
 
-        glib::timeout_add_local(Duration::from_millis(1500), move || {
-            let Some(sc) = scroller_weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            if coord_timer.generation() != expected_gen {
-                return glib::ControlFlow::Break;
-            }
-            let domain_visible =
-                sc.is_mapped() && *active_tab_ref.borrow() == StudioTab::PerformanceGaming;
-            if !domain_visible {
-                badge_timer.set_text(tr(loc, "后台已休眠", "Paused"));
-                return glib::ControlFlow::Continue;
-            }
-            badge_timer.set_text(tr(loc, "实时监控中", "Live Telemetry"));
-            let hw = Arc::clone(&rt_timer.hw_monitor);
-            let apply_done = Rc::clone(&apply_timer);
-            coord_timer.spawn_scoped(
-                &rt_timer,
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        hw.lock().ok().and_then(|mut g| {
-                            g.get_or_insert_with(selandia_sys::HardwareMonitor::new)
-                                .sample()
-                                .ok()
-                        })
-                    })
-                    .await
-                    .ok()
-                    .flatten()
-                },
-                move |snap_opt| {
-                    if let Some(ref snap) = snap_opt {
-                        apply_done(snap);
+        let start_timer = {
+            let tid_slot = Rc::clone(&timer_id);
+            let sc_w = scroller_weak.clone();
+            let active_tab_ref = Rc::clone(&active_tab_ref);
+            let rt_timer = rt_timer.clone();
+            let coord_timer = coord_timer.clone();
+            let badge_timer = badge_timer.clone();
+            let apply_timer = Rc::clone(&apply_timer);
+            move || {
+                if tid_slot.borrow().is_some() {
+                    return;
+                }
+                let tid_inner = Rc::clone(&tid_slot);
+                let sc_w = sc_w.clone();
+                let active_tab_ref = Rc::clone(&active_tab_ref);
+                let rt_timer = rt_timer.clone();
+                let coord_timer = coord_timer.clone();
+                let badge_timer = badge_timer.clone();
+                let apply_timer = Rc::clone(&apply_timer);
+                let id = glib::timeout_add_local(Duration::from_millis(1500), move || {
+                    let Some(sc) = sc_w.upgrade() else {
+                        *tid_inner.borrow_mut() = None;
+                        return glib::ControlFlow::Break;
+                    };
+                    if coord_timer.generation() != expected_gen {
+                        *tid_inner.borrow_mut() = None;
+                        return glib::ControlFlow::Break;
                     }
-                },
-            );
-            glib::ControlFlow::Continue
+                    let domain_visible = sc.is_mapped()
+                        && sc.is_visible()
+                        && *active_tab_ref.borrow() == StudioTab::PerformanceGaming;
+                    if !domain_visible {
+                        if let Some(b) = badge_timer.upgrade() {
+                            set_badge_state(
+                                &b,
+                                BadgeKind::Neutral,
+                                tr(loc, "后台已休眠", "Paused"),
+                            );
+                        }
+                        return glib::ControlFlow::Continue;
+                    }
+                    if let Some(b) = badge_timer.upgrade() {
+                        set_badge_state(
+                            &b,
+                            BadgeKind::Ok,
+                            tr(loc, "实时监控中", "Live Telemetry"),
+                        );
+                    }
+                    let hw = Arc::clone(&rt_timer.hw_monitor);
+                    let apply_done = Rc::clone(&apply_timer);
+                    coord_timer.spawn_scoped(
+                        &rt_timer,
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                hw.lock().ok().and_then(|mut g| {
+                                    g.get_or_insert_with(selandia_sys::HardwareMonitor::new)
+                                        .sample()
+                                        .ok()
+                                })
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                        },
+                        move |snap_opt| {
+                            if let Some(ref snap) = snap_opt {
+                                apply_done(snap);
+                            }
+                        },
+                    );
+                    glib::ControlFlow::Continue
+                });
+                *tid_slot.borrow_mut() = Some(id);
+            }
+        };
+
+        let start_on_map = start_timer.clone();
+        cockpit_card.connect_map(move |_| start_on_map());
+        let tid_unmap = Rc::clone(&timer_id);
+        let badge_unmap = sampler_badge.downgrade();
+        cockpit_card.connect_unmap(move |_| {
+            if let Some(id) = tid_unmap.borrow_mut().take() {
+                id.remove();
+            }
+            if let Some(b) = badge_unmap.upgrade() {
+                set_badge_state(&b, BadgeKind::Neutral, tr(loc, "后台已休眠", "Paused"));
+            }
         });
+        let tid_destroy = Rc::clone(&timer_id);
+        cockpit_card.connect_destroy(move |_| {
+            if let Some(id) = tid_destroy.borrow_mut().take() {
+                id.remove();
+            }
+        });
+        if sensors_scroller.is_mapped() {
+            start_timer();
+        }
     }
 
     cockpit_card
@@ -997,8 +1236,9 @@ fn build_power_timers_card(
     );
 
     let power_state = Rc::new(RefCell::new(initial.user_state.power));
-    let pwr_badge = gtk4::Label::new(Some("power.json"));
+    let pwr_badge = gtk4::Label::new(Some(tr(loc, "空闲策略", "Idle Policy")));
     pwr_badge.add_css_class("nyx-badge");
+    pwr_badge.set_tooltip_text(Some("power.json"));
     pwr_actions.append(&pwr_badge);
 
     let persist_power: Rc<dyn Fn()> = {
@@ -1013,32 +1253,59 @@ fn build_power_timers_card(
             let snap = *p_ref.borrow();
             let lock = Arc::clone(&rt.perf_write_lock);
             let sock = rt.socket_path.clone();
-            badge.set_text(tr(loc, "保存中…", "Saving..."));
+            set_badge_state(&badge, BadgeKind::Neutral, tr(loc, "保存中…", "Saving..."));
             let badge_done = badge.clone();
+            let coord_done = coord_c.clone();
             coord_c.spawn_scoped(
                 &rt,
                 async move {
                     let _guard = lock.lock().await;
-                    let res = write_json_atomic(&state_root_dir().join("power.json"), &snap);
-                    if res.is_ok() {
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(400),
-                            IpcClient::send_oneshot(&sock, DaemonRequest::ReloadPowerTimers),
-                        )
-                        .await;
-                    }
-                    res.map_err(|e| e.to_string())
+                    write_json_atomic(&state_root_dir().join("power.json"), &snap)
+                        .map_err(|e| e.to_string())?;
+                    let reload_err = match tokio::time::timeout(
+                        Duration::from_millis(400),
+                        IpcClient::send_oneshot(&sock, DaemonRequest::ReloadPowerTimers),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => None,
+                        Ok(Err(e)) => Some(e.to_string()),
+                        Err(_) => Some("daemon reload timed out".to_string()),
+                    };
+                    Ok::<_, String>(reload_err)
                 },
                 move |res| match res {
-                    Ok(()) => {
-                        badge_done.set_text(tr(loc, "已保存", "Saved"));
-                        badge_done.remove_css_class("nyx-badge-err");
-                        badge_done.add_css_class("nyx-badge-ok");
+                    Ok(None) => {
+                        set_badge_state(&badge_done, BadgeKind::Ok, tr(loc, "已保存", "Saved"));
+                        badge_done.set_tooltip_text(Some("power.json"));
                     }
-                    Err(_) => {
-                        badge_done.set_text(tr(loc, "保存失败", "Save Failed"));
-                        badge_done.remove_css_class("nyx-badge-ok");
-                        badge_done.add_css_class("nyx-badge-err");
+                    Ok(Some(err)) => {
+                        set_badge_state(
+                            &badge_done,
+                            BadgeKind::Warn,
+                            tr(loc, "已保存（待重载）", "Saved (Reload Pending)"),
+                        );
+                        badge_done.set_tooltip_text(Some(&err));
+                        coord_done.toast(&match loc {
+                            UiLocale::ZhCn => {
+                                format!("电源策略已写入，但通知桌面守护重载失败：{err}")
+                            }
+                            UiLocale::EnUs => {
+                                format!("Saved power policy, but daemon timer reload failed: {err}")
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        set_badge_state(
+                            &badge_done,
+                            BadgeKind::Err,
+                            tr(loc, "保存失败", "Save Failed"),
+                        );
+                        badge_done.set_tooltip_text(Some(&err));
+                        coord_done.toast(&match loc {
+                            UiLocale::ZhCn => format!("保存空闲电源策略失败：{err}"),
+                            UiLocale::EnUs => format!("Failed saving idle power policy: {err}"),
+                        });
                     }
                 },
             );
@@ -1134,10 +1401,19 @@ fn build_timer_pill_row(
 ) -> gtk4::Box {
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let lbl = gtk4::Label::new(Some(label));
-    lbl.set_width_chars(14);
+    lbl.set_width_chars(19);
     lbl.set_xalign(0.0);
     row.append(&lbl);
 
+    let pills_flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .min_children_per_line(1)
+        .max_children_per_line(4)
+        .column_spacing(6)
+        .row_spacing(6)
+        .homogeneous(false)
+        .hexpand(true)
+        .build();
     let btns: Rc<RefCell<Vec<(u32, gtk4::Button)>>> = Rc::new(RefCell::new(Vec::new()));
     for &(mins, zh_t, en_t) in options {
         let b = make_pill_button(tr(locale, zh_t, en_t), mins == current_val);
@@ -1145,9 +1421,13 @@ fn build_timer_pill_row(
             b.set_sensitive(false);
             b.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
         }
-        row.append(&b);
+        pills_flow.insert(&b, -1);
+        if let Some(child) = pills_flow.last_child() {
+            child.set_focusable(false);
+        }
         btns.borrow_mut().push((mins, b));
     }
+    row.append(&pills_flow);
 
     let cb = Rc::new(on_select);
     for (mins, btn) in btns.borrow().iter() {
@@ -1272,7 +1552,7 @@ fn format_perf_hero_desc(gpu_model: Option<&str>, loc: UiLocale) -> String {
         UiLocale::ZhCn => {
             let gpu_label = trimmed
                 .filter(|name| validate_single_language_copy(UiLocale::ZhCn, name).is_ok())
-                .unwrap_or("独立显卡");
+                .unwrap_or("显卡设备");
             format!(
                 "统筹性能档位、sched_ext 调度与处理器调控，监控 {gpu_label}、全系统 hwmon 传感器、应用绑核、实时进程与 USB 电源策略。"
             )
@@ -1340,7 +1620,7 @@ mod tests {
                 );
             }
         }
-        assert!(format_perf_hero_desc(None, UiLocale::ZhCn).contains("独立显卡"));
+        assert!(format_perf_hero_desc(None, UiLocale::ZhCn).contains("显卡设备"));
         assert!(format_perf_hero_desc(None, UiLocale::EnUs).contains("GPU"));
         assert!(
             format_perf_hero_desc(Some("AMD Radeon RX 7900 XTX"), UiLocale::EnUs)

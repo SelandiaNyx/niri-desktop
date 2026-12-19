@@ -175,6 +175,11 @@ pub fn build_device_tree_card(
         ))
         .hexpand(true)
         .build();
+    search_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "筛选 PCIe 与 USB 设备",
+        "Filter PCIe and USB devices",
+    ))]);
     body.append(&search_entry);
 
     let active_filter = Rc::new(Cell::new(DeviceTreeFilter::All));
@@ -190,6 +195,10 @@ pub fn build_device_tree_card(
     for filt in DeviceTreeFilter::ALL {
         let btn = make_pill_button(filt.label(loc), filt == DeviceTreeFilter::All);
         filter_bar.insert(&btn, -1);
+        if let Some(child) = filter_bar.last_child() {
+            // Prevent FlowBoxChild double-Tab focus trap.
+            child.set_focusable(false);
+        }
         filter_btns.borrow_mut().push((filt, btn));
     }
     body.append(&filter_bar);
@@ -261,7 +270,7 @@ pub fn build_device_tree_card(
         let filt_r = Rc::clone(&active_filter);
         let search_w = search_entry.clone();
         let lb = list_box;
-        let cb = count_badge;
+        let cb = count_badge.clone();
         let pv = preview_lbl;
 
         Rc::new(move || {
@@ -506,11 +515,19 @@ pub fn build_device_tree_card(
                         no_drv.set_halign(gtk4::Align::Start);
                         bot.append(&no_drv);
                     } else {
-                        for drv in usb.interface_drivers.iter().take(4) {
+                        const MAX_USB_DRIVERS: usize = 4;
+                        for drv in usb.interface_drivers.iter().take(MAX_USB_DRIVERS) {
                             let drv_b = gtk4::Label::new(None);
                             set_badge_state(&drv_b, BadgeKind::Ok, drv);
                             drv_b.add_css_class("nyx-user-content");
                             bot.append(&drv_b);
+                        }
+                        if usb.interface_drivers.len() > MAX_USB_DRIVERS {
+                            let extra = usb.interface_drivers.len() - MAX_USB_DRIVERS;
+                            let more_b = gtk4::Label::new(Some(&format!("+{extra}")));
+                            more_b.add_css_class("nyx-badge");
+                            more_b.add_css_class("nyx-tabular");
+                            bot.append(&more_b);
                         }
                     }
 
@@ -557,7 +574,13 @@ pub fn build_device_tree_card(
         let coord_p = coord.clone();
         let snap_r = Rc::clone(&cached_snap);
         let render_fn = Rc::clone(&render_tree);
+        let btn_rf = refresh_btn.clone();
+        let badge_rf = count_badge;
         Rc::new(move || {
+            btn_rf.set_sensitive(false);
+            let btn_done = btn_rf.clone();
+            let badge_done = badge_rf.clone();
+            let coord_done = coord_p.clone();
             let snap_done = Rc::clone(&snap_r);
             let render_done = Rc::clone(&render_fn);
             coord_p.spawn_scoped(
@@ -565,11 +588,28 @@ pub fn build_device_tree_card(
                 async move {
                     tokio::task::spawn_blocking(collect_device_tree_snapshot)
                         .await
-                        .unwrap_or_default()
+                        .map_err(|e| e.to_string())
                 },
-                move |snap| {
-                    *snap_done.borrow_mut() = Some(snap);
-                    render_done();
+                move |res| {
+                    btn_done.set_sensitive(true);
+                    match res {
+                        Ok(snap) => {
+                            *snap_done.borrow_mut() = Some(snap);
+                            render_done();
+                        }
+                        Err(err) => {
+                            set_badge_state(
+                                &badge_done,
+                                BadgeKind::Warn,
+                                tr(loc, "探测失败", "Probe Failed"),
+                            );
+                            badge_done.set_tooltip_text(Some(&err));
+                            coord_done.toast(&match loc {
+                                UiLocale::ZhCn => format!("扫描硬件设备拓扑失败：{err}"),
+                                UiLocale::EnUs => format!("Failed scanning hardware device tree: {err}"),
+                            });
+                        }
+                    }
                 },
             );
         })
@@ -602,24 +642,43 @@ pub fn build_device_tree_card(
             let btn_fin = btn.clone();
             let coord_fin = coord_c.clone();
             let snap_fin = Rc::clone(&snap_r);
+            btn.set_sensitive(false);
             coord_c.spawn_scoped(
                 &rt_c,
                 async move {
                     tokio::task::spawn_blocking(generate_sanitized_diagnostic_report)
                         .await
-                        .unwrap_or_default()
+                        .map_err(|e| e.to_string())
                 },
-                move |report| {
-                    if !report.is_empty() {
-                        btn_fin.display().clipboard().set_text(&report);
-                        if let Some(ref mut s) = *snap_fin.borrow_mut() {
-                            s.sanitized_report = report;
+                move |res| {
+                    btn_fin.set_sensitive(true);
+                    match res {
+                        Ok(report) if !report.is_empty() => {
+                            btn_fin.display().clipboard().set_text(&report);
+                            if let Some(ref mut s) = *snap_fin.borrow_mut() {
+                                s.sanitized_report = report;
+                            }
+                            coord_fin.toast(tr(
+                                loc,
+                                "已复制脱敏诊断报告到剪贴板。",
+                                "Copied sanitized diagnostic report to clipboard.",
+                            ));
                         }
-                        coord_fin.toast(tr(
-                            loc,
-                            "已复制脱敏诊断报告到剪贴板。",
-                            "Copied sanitized diagnostic report to clipboard.",
-                        ));
+                        Ok(_) => {
+                            coord_fin.toast(tr(
+                                loc,
+                                "未能生成脱敏诊断报告（内容为空）。",
+                                "Diagnostic report generation returned empty content.",
+                            ));
+                        }
+                        Err(err) => {
+                            coord_fin.toast(&match loc {
+                                UiLocale::ZhCn => format!("生成脱敏诊断报告失败：{err}"),
+                                UiLocale::EnUs => {
+                                    format!("Failed generating diagnostic report: {err}")
+                                }
+                            });
+                        }
                     }
                 },
             );

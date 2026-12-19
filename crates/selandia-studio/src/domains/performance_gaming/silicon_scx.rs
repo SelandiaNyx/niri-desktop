@@ -309,6 +309,9 @@ pub fn build_scx_silicon_card(
             btn.set_tooltip_text(Some(choice.desc(loc.is_zh())));
         }
         scx_flow.insert(&btn, -1);
+        if let Some(child) = scx_flow.last_child() {
+            child.set_focusable(false);
+        }
         scx_buttons.borrow_mut().push((choice, btn));
     }
     scx_box.append(&scx_flow);
@@ -401,7 +404,7 @@ pub fn build_scx_silicon_card(
     let gov_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let gov_key = gtk4::Label::new(Some(tr(loc, "调频策略：", "Governor:")));
     gov_key.add_css_class("nyx-caption");
-    gov_key.set_width_chars(12);
+    gov_key.set_width_chars(14);
     gov_key.set_xalign(0.0);
     let gov_flow = gtk4::FlowBox::builder()
         .selection_mode(gtk4::SelectionMode::None)
@@ -417,7 +420,7 @@ pub fn build_scx_silicon_card(
     let epp_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let epp_key = gtk4::Label::new(Some(tr(loc, "EPP 能效：", "EPP Policy:")));
     epp_key.add_css_class("nyx-caption");
-    epp_key.set_width_chars(12);
+    epp_key.set_width_chars(14);
     epp_key.set_xalign(0.0);
     let epp_flow = gtk4::FlowBox::builder()
         .selection_mode(gtk4::SelectionMode::None)
@@ -448,7 +451,7 @@ pub fn build_scx_silicon_card(
     let turbo_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let turbo_key = gtk4::Label::new(Some(tr(loc, "睿频加速：", "Turbo Boost:")));
     turbo_key.add_css_class("nyx-caption");
-    turbo_key.set_width_chars(12);
+    turbo_key.set_width_chars(14);
     turbo_key.set_xalign(0.0);
 
     let turbo_state_lbl = gtk4::Label::new(Some(tr(
@@ -496,6 +499,7 @@ pub fn build_scx_silicon_card(
     let current_scx_choice = Rc::new(Cell::new(ScxSchedulerChoice::DefaultEevdf));
     let turbo_syncing = Rc::new(Cell::new(false));
     let refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
+    let refresh_slot_weak = Rc::downgrade(&refresh_slot);
     let init_cpu_model = initial.cpu_topology.model_name.trim().to_string();
 
     let apply_snapshot: Rc<dyn Fn(&SiliconSnapshot)> = {
@@ -525,7 +529,7 @@ pub fn build_scx_silicon_card(
         let t_sync = Rc::clone(&turbo_syncing);
         let fb_lbl = cpu_fallback_lbl;
         let busy_cp = Rc::clone(&busy_cpu);
-        let ref_slot = Rc::clone(&refresh_slot);
+        let ref_slot_w = refresh_slot_weak.clone();
 
         Rc::new(move |snap: &SiliconSnapshot| {
             // 1. Update `sched_ext` section
@@ -634,17 +638,12 @@ pub fn build_scx_silicon_card(
 
             // 2. Update CPU Silicon section
             let cpu = &snap.cpu;
+            // Do not conflate `cpu.turbo_backend` with the active cpufreq scaling driver.
             let driver_txt = snap
                 .scaling_driver
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    if cpu.turbo_backend != "none" {
-                        cpu.turbo_backend.as_str()
-                    } else {
-                        tr(loc, "通用内核", "generic")
-                    }
-                });
+                .unwrap_or_else(|| tr(loc, "通用内核", "generic"));
             drv_b.set_text(driver_txt);
 
             let model_disp = if init_cpu_model.is_empty() {
@@ -692,9 +691,9 @@ pub fn build_scx_silicon_card(
                         let rt_run = rt_c.clone();
                         let coord_run = coord_c.clone();
                         let busy_flag = Rc::clone(&busy_cp);
-                        let slot_c = Rc::clone(&ref_slot);
+                        let slot_w = ref_slot_w.clone();
                         let g_flow_lock = g_flow.clone();
-                        btn.connect_clicked(move |_| {
+                        btn.connect_clicked(move |clicked| {
                             if rt_run.read_only_mode || busy_flag.get() {
                                 return;
                             }
@@ -706,64 +705,97 @@ pub fn build_scx_silicon_card(
                                 ));
                                 return;
                             }
-                            busy_flag.set(true);
-                            let mut child = g_flow_lock.first_child();
-                            while let Some(c) = child {
-                                c.set_sensitive(false);
-                                child = c.next_sibling();
-                            }
+                            let disp_lbl =
+                                localized_governor_label_for(&gov_owned, has_epp, loc)
+                                    .unwrap_or(&gov_owned);
+                            let body = match loc {
+                                UiLocale::ZhCn => format!(
+                                    "将通过 Polkit 管理员授权把 CPU 调频策略切换为“{disp_lbl}”。是否继续？"
+                                ),
+                                UiLocale::EnUs => format!(
+                                    "Requests Polkit authorization to switch CPU scaling governor to \"{disp_lbl}\". Continue?"
+                                ),
+                            };
                             let gov_bg = gov_owned.clone();
                             let gov_msg = gov_owned.clone();
+                            let rt_inner = rt_run.clone();
                             let coord_fin = coord_run.clone();
                             let busy_fin = Rc::clone(&busy_flag);
-                            let slot_fin = Rc::clone(&slot_c);
-                            coord_run.spawn_scoped(
-                                &rt_run,
-                                async move {
-                                    tokio::task::spawn_blocking(move || {
-                                        set_cpu_governor_via_polkit(&gov_bg)
-                                    })
-                                    .await
-                                    .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
-                                },
-                                move |res| {
-                                    busy_fin.set(false);
-                                    match res {
-                                        Ok(()) => {
-                                            let disp = localized_governor_label_for(
-                                                &gov_msg, has_epp, loc,
-                                            )
-                                            .unwrap_or(&gov_msg);
-                                            let msg = match loc {
-                                                UiLocale::ZhCn => {
-                                                    format!("已应用 CPU 调频策略：{disp}")
-                                                }
-                                                UiLocale::EnUs => {
-                                                    format!("Applied CPU governor: {disp}")
-                                                }
-                                            };
-                                            coord_fin.toast(&msg);
-                                        }
-                                        Err(ref err) => {
-                                            let msg = format_polkit_outcome_err(
-                                                err,
-                                                "已取消 Polkit 授权，调频策略未变更。",
-                                                "Polkit authentication cancelled; governor unchanged.",
-                                                "设置 CPU 调频策略失败",
-                                                "Failed setting CPU governor",
-                                                loc,
-                                            );
-                                            coord_fin.toast(&msg);
-                                        }
+                            let slot_fin = slot_w.clone();
+                            let g_lock = g_flow_lock.clone();
+                            super::confirm_suggested(
+                                Some(clicked),
+                                tr(loc, "切换 CPU 调频策略？", "Switch CPU Governor?"),
+                                &body,
+                                tr(loc, "授权切换", "Authorize & Switch"),
+                                loc,
+                                move || {
+                                    busy_fin.set(true);
+                                    let mut child = g_lock.first_child();
+                                    while let Some(c) = child {
+                                        c.set_sensitive(false);
+                                        child = c.next_sibling();
                                     }
-                                    if let Some(ref f) = *slot_fin.borrow() {
-                                        f();
-                                    }
+                                    let busy_done = Rc::clone(&busy_fin);
+                                    let coord_done = coord_fin.clone();
+                                    let slot_done = slot_fin.clone();
+                                    coord_fin.spawn_scoped(
+                                        &rt_inner,
+                                        async move {
+                                            tokio::task::spawn_blocking(move || {
+                                                set_cpu_governor_via_polkit(&gov_bg)
+                                            })
+                                            .await
+                                            .map_err(|e| {
+                                                SystemOpsError::CommandFailed(e.to_string())
+                                            })?
+                                        },
+                                        move |res| {
+                                            busy_done.set(false);
+                                            match res {
+                                                Ok(()) => {
+                                                    let disp = localized_governor_label_for(
+                                                        &gov_msg, has_epp, loc,
+                                                    )
+                                                    .unwrap_or(&gov_msg);
+                                                    let msg = match loc {
+                                                        UiLocale::ZhCn => {
+                                                            format!("已应用 CPU 调频策略：{disp}")
+                                                        }
+                                                        UiLocale::EnUs => {
+                                                            format!("Applied CPU governor: {disp}")
+                                                        }
+                                                    };
+                                                    coord_done.toast(&msg);
+                                                }
+                                                Err(ref err) => {
+                                                    let msg = format_polkit_outcome_err(
+                                                        err,
+                                                        "已取消 Polkit 授权，调频策略未变更。",
+                                                        "Polkit authentication cancelled; governor unchanged.",
+                                                        "设置 CPU 调频策略失败",
+                                                        "Failed setting CPU governor",
+                                                        loc,
+                                                    );
+                                                    coord_done.toast(&msg);
+                                                }
+                                            }
+                                            if let Some(slot) = slot_done.upgrade()
+                                                && let Some(ref f) = *slot.borrow()
+                                            {
+                                                f();
+                                            }
+                                        },
+                                    );
                                 },
+                                || {},
                             );
                         });
                     }
                     g_flow.insert(&btn, -1);
+                    if let Some(child) = g_flow.last_child() {
+                        child.set_focusable(false);
+                    }
                 }
             }
 
@@ -799,9 +831,9 @@ pub fn build_scx_silicon_card(
                         let rt_run = rt_c.clone();
                         let coord_run = coord_c.clone();
                         let busy_flag = Rc::clone(&busy_cp);
-                        let slot_c = Rc::clone(&ref_slot);
+                        let slot_w = ref_slot_w.clone();
                         let e_flow_lock = e_flow.clone();
-                        btn.connect_clicked(move |_| {
+                        btn.connect_clicked(move |clicked| {
                             if rt_run.read_only_mode || busy_flag.get() {
                                 return;
                             }
@@ -813,68 +845,99 @@ pub fn build_scx_silicon_card(
                                 ));
                                 return;
                             }
-                            busy_flag.set(true);
-                            let mut child = e_flow_lock.first_child();
-                            while let Some(c) = child {
-                                c.set_sensitive(false);
-                                child = c.next_sibling();
-                            }
+                            let disp_lbl = localized_epp_label(&epp_owned, loc).unwrap_or(&epp_owned);
+                            let body = match loc {
+                                UiLocale::ZhCn => format!(
+                                    "将通过 Polkit 管理员授权把 CPU EPP 能效偏好切换为“{disp_lbl}”。是否继续？"
+                                ),
+                                UiLocale::EnUs => format!(
+                                    "Requests Polkit authorization to switch CPU EPP policy to \"{disp_lbl}\". Continue?"
+                                ),
+                            };
                             let epp_bg = epp_owned.clone();
                             let epp_msg = epp_owned.clone();
+                            let rt_inner = rt_run.clone();
                             let coord_fin = coord_run.clone();
                             let busy_fin = Rc::clone(&busy_flag);
-                            let slot_fin = Rc::clone(&slot_c);
-                            coord_run.spawn_scoped(
-                                &rt_run,
-                                async move {
-                                    tokio::task::spawn_blocking(move || {
-                                        set_cpu_epp_via_polkit(&epp_bg)
-                                    })
-                                    .await
-                                    .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
-                                },
-                                move |res| {
-                                    busy_fin.set(false);
-                                    match res {
-                                        Ok(()) => {
-                                            let disp = localized_epp_label(&epp_msg, loc)
-                                                .unwrap_or(&epp_msg);
-                                            let msg = match (loc, will_switch_gov) {
-                                                (UiLocale::ZhCn, true) => {
-                                                    format!("已切换 EPP 能效偏好：{disp}（已自动切换为动态调频）")
-                                                }
-                                                (UiLocale::ZhCn, false) => {
-                                                    format!("已切换 EPP 能效偏好：{disp}")
-                                                }
-                                                (UiLocale::EnUs, true) => {
-                                                    format!("Applied CPU EPP: {disp} (switched to dynamic scaling)")
-                                                }
-                                                (UiLocale::EnUs, false) => {
-                                                    format!("Applied CPU EPP: {disp}")
-                                                }
-                                            };
-                                            coord_fin.toast(&msg);
-                                        }
-                                        Err(ref err) => {
-                                            let msg = format_polkit_outcome_err(
-                                                err,
-                                                "已取消 Polkit 授权，EPP 能效偏好未变更。",
-                                                "Polkit authentication cancelled; EPP unchanged.",
-                                                "设置 EPP 能效偏好失败",
-                                                "Failed setting CPU EPP",
-                                                loc,
-                                            );
-                                            coord_fin.toast(&msg);
-                                        }
+                            let slot_fin = slot_w.clone();
+                            let e_lock = e_flow_lock.clone();
+                            super::confirm_suggested(
+                                Some(clicked),
+                                tr(loc, "切换 CPU EPP 能效策略？", "Switch CPU EPP Policy?"),
+                                &body,
+                                tr(loc, "授权切换", "Authorize & Switch"),
+                                loc,
+                                move || {
+                                    busy_fin.set(true);
+                                    let mut child = e_lock.first_child();
+                                    while let Some(c) = child {
+                                        c.set_sensitive(false);
+                                        child = c.next_sibling();
                                     }
-                                    if let Some(ref f) = *slot_fin.borrow() {
-                                        f();
-                                    }
+                                    let busy_done = Rc::clone(&busy_fin);
+                                    let coord_done = coord_fin.clone();
+                                    let slot_done = slot_fin.clone();
+                                    coord_fin.spawn_scoped(
+                                        &rt_inner,
+                                        async move {
+                                            tokio::task::spawn_blocking(move || {
+                                                set_cpu_epp_via_polkit(&epp_bg)
+                                            })
+                                            .await
+                                            .map_err(|e| {
+                                                SystemOpsError::CommandFailed(e.to_string())
+                                            })?
+                                        },
+                                        move |res| {
+                                            busy_done.set(false);
+                                            match res {
+                                                Ok(()) => {
+                                                    let disp = localized_epp_label(&epp_msg, loc)
+                                                        .unwrap_or(&epp_msg);
+                                                    let msg = match (loc, will_switch_gov) {
+                                                        (UiLocale::ZhCn, true) => {
+                                                            format!("已切换 EPP 能效偏好：{disp}（已自动切换为动态调频）")
+                                                        }
+                                                        (UiLocale::ZhCn, false) => {
+                                                            format!("已切换 EPP 能效偏好：{disp}")
+                                                        }
+                                                        (UiLocale::EnUs, true) => {
+                                                            format!("Applied CPU EPP: {disp} (switched to dynamic scaling)")
+                                                        }
+                                                        (UiLocale::EnUs, false) => {
+                                                            format!("Applied CPU EPP: {disp}")
+                                                        }
+                                                    };
+                                                    coord_done.toast(&msg);
+                                                }
+                                                Err(ref err) => {
+                                                    let msg = format_polkit_outcome_err(
+                                                        err,
+                                                        "已取消 Polkit 授权，EPP 能效偏好未变更。",
+                                                        "Polkit authentication cancelled; EPP unchanged.",
+                                                        "设置 EPP 能效偏好失败",
+                                                        "Failed setting CPU EPP",
+                                                        loc,
+                                                    );
+                                                    coord_done.toast(&msg);
+                                                }
+                                            }
+                                            if let Some(slot) = slot_done.upgrade()
+                                                && let Some(ref f) = *slot.borrow()
+                                            {
+                                                f();
+                                            }
+                                        },
+                                    );
                                 },
+                                || {},
                             );
                         });
                     }
                     e_flow.insert(&btn, -1);
+                    if let Some(child) = e_flow.last_child() {
+                        child.set_focusable(false);
+                    }
                 }
             }
 
@@ -925,36 +988,61 @@ pub fn build_scx_silicon_card(
         })
     };
 
-    // Wire asynchronous probe refresher
+    // Wire asynchronous probe refresher (disable button while in-flight & surface errors)
     let run_refresh: Rc<dyn Fn()> = {
         let rt_r = runtime.clone();
         let coord_r = coord.clone();
         let apply_fn = Rc::clone(&apply_snapshot);
+        let btn_rf = btn_refresh.clone();
+        let badge_rf = scx_badge.clone();
         Rc::new(move || {
+            btn_rf.set_sensitive(false);
+            let btn_done = btn_rf.clone();
+            let badge_done = badge_rf.clone();
             let apply_done = Rc::clone(&apply_fn);
+            let coord_done = coord_r.clone();
             coord_r.spawn_scoped(
                 &rt_r,
                 async move {
                     tokio::task::spawn_blocking(probe_silicon_snapshot)
                         .await
-                        .ok()
+                        .map_err(|e| e.to_string())
                 },
-                move |snap_opt| {
-                    if let Some(ref snap) = snap_opt {
-                        apply_done(snap);
+                move |res| {
+                    btn_done.set_sensitive(true);
+                    match res {
+                        Ok(ref snap) => apply_done(snap),
+                        Err(err) => {
+                            set_badge_state(
+                                &badge_done,
+                                BadgeKind::Warn,
+                                tr(loc, "探测失败", "Probe Failed"),
+                            );
+                            badge_done.set_tooltip_text(Some(&err));
+                            coord_done.toast(&match loc {
+                                UiLocale::ZhCn => format!("探测调度器与处理器参数失败：{err}"),
+                                UiLocale::EnUs => format!("Failed probing sched_ext/CPU parameters: {err}"),
+                            });
+                        }
                     }
                 },
             );
         })
     };
     *refresh_slot.borrow_mut() = Some(Rc::clone(&run_refresh));
+    {
+        let slot_clear = Rc::clone(&refresh_slot);
+        card.connect_destroy(move |_| {
+            *slot_clear.borrow_mut() = None;
+        });
+    }
 
     {
         let rf = Rc::clone(&run_refresh);
         btn_refresh.connect_clicked(move |_| rf());
     }
 
-    // Wire the 5 `sched_ext` segmented pill buttons
+    // Wire the 5 `sched_ext` segmented pill buttons with confirmation
     for (choice, btn) in scx_buttons.borrow().iter() {
         let target = *choice;
         let rt_run = runtime.clone();
@@ -963,9 +1051,9 @@ pub fn build_scx_silicon_card(
         let cur_scx = Rc::clone(&current_scx_choice);
         let btns_lock = Rc::clone(&scx_buttons);
         let badge_w = scx_badge.clone();
-        let slot_c = Rc::clone(&refresh_slot);
+        let slot_w = refresh_slot_weak.clone();
 
-        btn.connect_clicked(move |_| {
+        btn.connect_clicked(move |clicked| {
             if rt_run.read_only_mode || busy_s.get() {
                 return;
             }
@@ -977,70 +1065,102 @@ pub fn build_scx_silicon_card(
                 ));
                 return;
             }
-            busy_s.set(true);
-            for (_, sibling_btn) in btns_lock.borrow().iter() {
-                sibling_btn.set_sensitive(false);
-            }
-            set_badge_state(
-                &badge_w,
-                BadgeKind::Neutral,
-                tr(loc, "正在挂载调度器…", "Attaching scheduler..."),
-            );
-            let badge_fin = badge_w.clone();
-            let busy_fin = Rc::clone(&busy_s);
+            let target_lbl = scx_pill_label(target, loc);
+            let body = match loc {
+                UiLocale::ZhCn => format!(
+                    "将通过 Polkit 管理员授权挂载并切换内核调度器至“{target_lbl}”（可随时切回默认 EEVDF）。是否继续？"
+                ),
+                UiLocale::EnUs => format!(
+                    "Requests Polkit authorization to attach kernel scheduler \"{target_lbl}\" (reversible back to EEVDF anytime). Continue?"
+                ),
+            };
+            let rt_inner = rt_run.clone();
             let coord_fin = coord_run.clone();
-            let slot_fin = Rc::clone(&slot_c);
+            let busy_fin = Rc::clone(&busy_s);
+            let btns_inner = Rc::clone(&btns_lock);
+            let badge_fin = badge_w.clone();
+            let slot_fin = slot_w.clone();
 
-            coord_run.spawn_scoped(
-                &rt_run,
-                async move {
-                    tokio::task::spawn_blocking(move || switch_scx_scheduler_via_polkit(target))
-                        .await
-                        .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
-                },
-                move |res| {
-                    busy_fin.set(false);
-                    match res {
-                        Ok(()) => {
-                            let label = scx_pill_label(target, loc);
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("已切换内核调度器：{label}"),
-                                UiLocale::EnUs => format!("Switched kernel scheduler: {label}"),
-                            };
-                            coord_fin.toast(&msg);
-                        }
-                        Err(ref err) => {
-                            set_badge_state(
-                                &badge_fin,
-                                BadgeKind::Err,
-                                tr(loc, "切换失败", "Failed"),
-                            );
-                            let msg = format_polkit_outcome_err(
-                                err,
-                                "已取消 Polkit 授权，内核调度器未变更。",
-                                "Polkit authentication cancelled; scheduler unchanged.",
-                                "切换 sched_ext 调度器失败",
-                                "Failed switching sched_ext scheduler",
-                                loc,
-                            );
-                            coord_fin.toast(&msg);
-                        }
+            super::confirm_suggested(
+                Some(clicked),
+                tr(loc, "切换 sched_ext 内核调度器？", "Switch sched_ext Scheduler?"),
+                &body,
+                tr(loc, "授权切换", "Authorize & Switch"),
+                loc,
+                move || {
+                    busy_fin.set(true);
+                    for (_, sibling_btn) in btns_inner.borrow().iter() {
+                        sibling_btn.set_sensitive(false);
                     }
-                    if let Some(ref f) = *slot_fin.borrow() {
-                        f();
-                    }
+                    set_badge_state(
+                        &badge_fin,
+                        BadgeKind::Neutral,
+                        tr(loc, "正在挂载调度器…", "Attaching scheduler..."),
+                    );
+                    let badge_done = badge_fin.clone();
+                    let busy_done = Rc::clone(&busy_fin);
+                    let coord_done = coord_fin.clone();
+                    let slot_done = slot_fin.clone();
+
+                    coord_fin.spawn_scoped(
+                        &rt_inner,
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                switch_scx_scheduler_via_polkit(target)
+                            })
+                            .await
+                            .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
+                        },
+                        move |res| {
+                            busy_done.set(false);
+                            match res {
+                                Ok(()) => {
+                                    let label = scx_pill_label(target, loc);
+                                    let msg = match loc {
+                                        UiLocale::ZhCn => format!("已切换内核调度器：{label}"),
+                                        UiLocale::EnUs => {
+                                            format!("Switched kernel scheduler: {label}")
+                                        }
+                                    };
+                                    coord_done.toast(&msg);
+                                }
+                                Err(ref err) => {
+                                    set_badge_state(
+                                        &badge_done,
+                                        BadgeKind::Err,
+                                        tr(loc, "切换失败", "Failed"),
+                                    );
+                                    let msg = format_polkit_outcome_err(
+                                        err,
+                                        "已取消 Polkit 授权，内核调度器未变更。",
+                                        "Polkit authentication cancelled; scheduler unchanged.",
+                                        "切换 sched_ext 调度器失败",
+                                        "Failed switching sched_ext scheduler",
+                                        loc,
+                                    );
+                                    coord_done.toast(&msg);
+                                }
+                            }
+                            if let Some(slot) = slot_done.upgrade()
+                                && let Some(ref f) = *slot.borrow()
+                            {
+                                f();
+                            }
+                        },
+                    );
                 },
+                || {},
             );
         });
     }
 
-    // Wire Turbo Boost Polkit switch
+    // Wire Turbo Boost Polkit switch with confirmation & clean revert
     {
         let rt_run = runtime.clone();
         let coord_run = coord.clone();
         let busy_cp = Rc::clone(&busy_cpu);
         let t_sync = Rc::clone(&turbo_syncing);
-        let slot_c = Rc::clone(&refresh_slot);
+        let slot_w = refresh_slot_weak;
 
         turbo_switch.connect_state_set(move |sw, desired| {
             if t_sync.get() {
@@ -1049,56 +1169,99 @@ pub fn build_scx_silicon_card(
             if rt_run.read_only_mode || busy_cp.get() {
                 return glib::Propagation::Stop;
             }
-            busy_cp.set(true);
-            sw.set_sensitive(false);
-
-            let sw_fin = sw.clone();
+            let heading = if desired {
+                tr(loc, "开启处理器睿频加速？", "Enable CPU Turbo Boost?")
+            } else {
+                tr(loc, "关闭处理器睿频加速？", "Disable CPU Turbo Boost?")
+            };
+            let body = if desired {
+                tr(
+                    loc,
+                    "将通过 Polkit 授权启用处理器动态睿频加速（高负载功耗与温度可能上升）。是否继续？",
+                    "Requests Polkit authorization to enable dynamic CPU Turbo Boost. Continue?",
+                )
+            } else {
+                tr(
+                    loc,
+                    "将通过 Polkit 授权限制处理器在基准频率运行以控温静音。是否继续？",
+                    "Requests Polkit authorization to cap CPU at base clocks for cooler operation. Continue?",
+                )
+            };
+            let sw_run = sw.clone();
+            let sw_cancel = sw.clone();
+            let sync_cancel = Rc::clone(&t_sync);
             let sync_fin = Rc::clone(&t_sync);
             let busy_fin = Rc::clone(&busy_cp);
+            let rt_inner = rt_run.clone();
             let coord_fin = coord_run.clone();
-            let slot_fin = Rc::clone(&slot_c);
+            let slot_fin = slot_w.clone();
 
-            coord_run.spawn_scoped(
-                &rt_run,
-                async move {
-                    tokio::task::spawn_blocking(move || set_cpu_turbo_via_polkit(desired))
-                        .await
-                        .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
+            super::confirm_suggested(
+                Some(sw),
+                heading,
+                body,
+                tr(loc, "授权应用", "Authorize & Apply"),
+                loc,
+                move || {
+                    busy_fin.set(true);
+                    sw_run.set_sensitive(false);
+                    let sw_done = sw_run.clone();
+                    let sync_done = Rc::clone(&sync_fin);
+                    let busy_done = Rc::clone(&busy_fin);
+                    let coord_done = coord_fin.clone();
+                    let slot_done = slot_fin.clone();
+
+                    coord_fin.spawn_scoped(
+                        &rt_inner,
+                        async move {
+                            tokio::task::spawn_blocking(move || set_cpu_turbo_via_polkit(desired))
+                                .await
+                                .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
+                        },
+                        move |res| {
+                            busy_done.set(false);
+                            // Leave sensitivity controlled by the subsequent `apply_snapshot` refresh.
+                            match res {
+                                Ok(()) => {
+                                    sync_done.set(true);
+                                    sw_done.set_active(desired);
+                                    sw_done.set_state(desired);
+                                    sync_done.set(false);
+                                    coord_done.toast(if desired {
+                                        tr(loc, "已开启处理器睿频加速。", "Enabled CPU Turbo Boost.")
+                                    } else {
+                                        tr(loc, "已关闭处理器睿频加速。", "Disabled CPU Turbo Boost.")
+                                    });
+                                }
+                                Err(ref err) => {
+                                    sync_done.set(true);
+                                    sw_done.set_active(!desired);
+                                    sw_done.set_state(!desired);
+                                    sync_done.set(false);
+                                    let msg = format_polkit_outcome_err(
+                                        err,
+                                        "已取消 Polkit 授权，睿频状态未变更。",
+                                        "Polkit authentication cancelled; Turbo Boost unchanged.",
+                                        "切换睿频加速失败",
+                                        "Failed toggling Turbo Boost",
+                                        loc,
+                                    );
+                                    coord_done.toast(&msg);
+                                }
+                            }
+                            if let Some(slot) = slot_done.upgrade()
+                                && let Some(ref f) = *slot.borrow()
+                            {
+                                f();
+                            }
+                        },
+                    );
                 },
-                move |res| {
-                    busy_fin.set(false);
-                    sw_fin.set_sensitive(true);
-                    match res {
-                        Ok(()) => {
-                            sync_fin.set(true);
-                            sw_fin.set_active(desired);
-                            sw_fin.set_state(desired);
-                            sync_fin.set(false);
-                            coord_fin.toast(if desired {
-                                tr(loc, "已开启处理器睿频加速。", "Enabled CPU Turbo Boost.")
-                            } else {
-                                tr(loc, "已关闭处理器睿频加速。", "Disabled CPU Turbo Boost.")
-                            });
-                        }
-                        Err(ref err) => {
-                            sync_fin.set(true);
-                            sw_fin.set_active(!desired);
-                            sw_fin.set_state(!desired);
-                            sync_fin.set(false);
-                            let msg = format_polkit_outcome_err(
-                                err,
-                                "已取消 Polkit 授权，睿频状态未变更。",
-                                "Polkit authentication cancelled; Turbo Boost unchanged.",
-                                "切换睿频加速失败",
-                                "Failed toggling Turbo Boost",
-                                loc,
-                            );
-                            coord_fin.toast(&msg);
-                        }
-                    }
-                    if let Some(ref f) = *slot_fin.borrow() {
-                        f();
-                    }
+                move || {
+                    sync_cancel.set(true);
+                    sw_cancel.set_active(!desired);
+                    sw_cancel.set_state(!desired);
+                    sync_cancel.set(false);
                 },
             );
             glib::Propagation::Stop
@@ -1155,7 +1318,7 @@ pub fn build_gpu_depth_strip(
 
     let render_gpus: RenderGpusFn = {
         let lb = list_box;
-        let cb = count_badge;
+        let cb = count_badge.clone();
         Rc::new(move |gpus: &[GpuHardwareDepthInfo]| {
             clear_box_children(&lb);
             cb.set_text(&match loc {
@@ -1281,16 +1444,39 @@ pub fn build_gpu_depth_strip(
         let rt_p = runtime.clone();
         let coord_p = coord.clone();
         let render_fn = Rc::clone(&render_gpus);
+        let btn_rf = refresh_btn.clone();
+        let badge_rf = count_badge;
         Rc::new(move || {
+            btn_rf.set_sensitive(false);
+            let btn_done = btn_rf.clone();
+            let badge_done = badge_rf.clone();
             let render_done = Rc::clone(&render_fn);
+            let coord_done = coord_p.clone();
             coord_p.spawn_scoped(
                 &rt_p,
                 async move {
                     tokio::task::spawn_blocking(probe_gpu_hardware_depth)
                         .await
-                        .unwrap_or_default()
+                        .map_err(|e| e.to_string())
                 },
-                move |gpus| render_done(&gpus),
+                move |res| {
+                    btn_done.set_sensitive(true);
+                    match res {
+                        Ok(gpus) => render_done(&gpus),
+                        Err(err) => {
+                            set_badge_state(
+                                &badge_done,
+                                BadgeKind::Warn,
+                                tr(loc, "探测失败", "Probe Failed"),
+                            );
+                            badge_done.set_tooltip_text(Some(&err));
+                            coord_done.toast(&match loc {
+                                UiLocale::ZhCn => format!("探测显卡总线信息失败：{err}"),
+                                UiLocale::EnUs => format!("Failed probing GPU hardware depth: {err}"),
+                            });
+                        }
+                    }
+                },
             );
         })
     };

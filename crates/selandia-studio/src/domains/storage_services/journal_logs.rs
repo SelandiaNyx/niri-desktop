@@ -19,10 +19,11 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use selandia_design::tr;
 use selandia_ipc::UiLocale;
-use selandia_sys::{JournalLogEntry, JournalLogFilter, query_journalctl_logs};
+use selandia_sys::{JournalLogEntry, JournalLogFilter, SystemOpsError, query_journalctl_logs};
 
 use crate::domains::{
-    DomainCoordinator, build_section_card, make_pill_button, set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, build_section_card, make_pill_button, set_badge_state,
+    set_pill_active, set_pointer,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -61,14 +62,22 @@ pub(super) fn build_journal_logs_card(
     log_count_badge.add_css_class("nyx-tabular");
     log_actions.append(&log_count_badge);
 
-    let log_filter_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let log_filter_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let log_filter_row1 = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let log_filter_row2 = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let log_unit_entry = gtk4::Entry::builder()
         .placeholder_text(tr(
             loc,
             "指定单元（可选，如 pipewire.service）",
             "Unit filter (optional, e.g. pipewire.service)",
         ))
+        .hexpand(true)
         .build();
+    log_unit_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "指定服务单元名称",
+        "Unit filter",
+    ))]);
 
     let sev_labels = [
         tr(loc, "信息及以上", "Info & Above"),
@@ -98,16 +107,23 @@ pub(super) fn build_journal_logs_card(
         ))
         .hexpand(true)
         .build();
+    log_kw_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "日志关键词搜索",
+        "Log keyword filter",
+    ))]);
 
     let log_query_btn = gtk4::Button::with_label(tr(loc, "查询日志", "Query Logs"));
     log_query_btn.add_css_class("nyx-action-primary");
     set_pointer(&log_query_btn);
 
-    log_filter_row.append(&log_unit_entry);
-    log_filter_row.append(&log_sev_dd);
-    log_filter_row.append(&log_kw_entry);
-    log_filter_row.append(&log_query_btn);
-    log_body.append(&log_filter_row);
+    log_filter_row1.append(&log_unit_entry);
+    log_filter_row1.append(&log_sev_dd);
+    log_filter_row2.append(&log_kw_entry);
+    log_filter_row2.append(&log_query_btn);
+    log_filter_box.append(&log_filter_row1);
+    log_filter_box.append(&log_filter_row2);
+    log_body.append(&log_filter_box);
 
     let log_scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Automatic)
@@ -142,6 +158,7 @@ pub(super) fn build_journal_logs_card(
         let kw_w = log_kw_entry.clone();
         let buf = log_view.buffer();
         let badge = log_count_badge;
+        let query_btn_c = log_query_btn.clone();
 
         Rc::new(move || {
             let raw_unit = unit_w.text().trim().to_string();
@@ -162,17 +179,48 @@ pub(super) fn build_journal_logs_card(
                 keyword: kw_w.text().to_string(),
                 limit: 120,
             };
+            query_btn_c.set_sensitive(false);
+            let btn_done = query_btn_c.clone();
             let buf_done = buf.clone();
             let badge_done = badge.clone();
+            let coord_done = coord_c.clone();
             coord_c.spawn_scoped(
                 &rt,
-                async move { query_journalctl_logs(&filter).await.unwrap_or_default() },
-                move |entries| {
-                    badge_done.set_text(&match loc {
-                        UiLocale::ZhCn => format!("{} 条日志", entries.len()),
-                        UiLocale::EnUs => format!("{} Entries", entries.len()),
-                    });
-                    buf_done.set_text(&format_journal_entries(&entries, loc));
+                async move {
+                    query_journalctl_logs(&filter)
+                        .await
+                        .map_err(|e: SystemOpsError| e.to_string())
+                },
+                move |res| {
+                    btn_done.set_sensitive(true);
+                    match res {
+                        Ok(entries) => {
+                            set_badge_state(
+                                &badge_done,
+                                BadgeKind::Neutral,
+                                &match loc {
+                                    UiLocale::ZhCn => format!("{} 条日志", entries.len()),
+                                    UiLocale::EnUs => format!("{} Entries", entries.len()),
+                                },
+                            );
+                            badge_done.set_tooltip_text(None);
+                            buf_done.set_text(&format_journal_entries(&entries, loc));
+                        }
+                        Err(err) => {
+                            set_badge_state(
+                                &badge_done,
+                                BadgeKind::Err,
+                                tr(loc, "查询失败", "Query Failed"),
+                            );
+                            badge_done.set_tooltip_text(Some(&err));
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("读取 journalctl 日志失败：{err}"),
+                                UiLocale::EnUs => format!("Failed querying journalctl logs: {err}"),
+                            };
+                            buf_done.set_text(&msg);
+                            coord_done.toast(&msg);
+                        }
+                    }
                 },
             );
         })

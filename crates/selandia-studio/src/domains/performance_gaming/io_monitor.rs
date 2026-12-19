@@ -211,7 +211,7 @@ pub fn build_net_disk_io_card(
     );
 
     let net_wave = gtk4::DrawingArea::builder()
-        .content_width(320)
+        .content_width(200)
         .content_height(104)
         .hexpand(true)
         .build();
@@ -284,7 +284,7 @@ pub fn build_net_disk_io_card(
     );
 
     let disk_wave = gtk4::DrawingArea::builder()
-        .content_width(320)
+        .content_width(200)
         .content_height(104)
         .hexpand(true)
         .build();
@@ -348,12 +348,12 @@ pub fn build_net_disk_io_card(
     let apply_snapshot: Rc<dyn Fn(&ResourceIoSnapshot)> = {
         let net_hist = Rc::clone(&net_history);
         let disk_hist = Rc::clone(&disk_history);
-        let net_ro = net_readout;
-        let disk_ro = disk_readout;
-        let nw = net_wave;
-        let dw = disk_wave;
-        let n_list = net_list_box;
-        let d_list = disk_list_box;
+        let net_ro_w = net_readout.downgrade();
+        let disk_ro_w = disk_readout.downgrade();
+        let nw_w = net_wave.downgrade();
+        let dw_w = disk_wave.downgrade();
+        let n_list_w = net_list_box.downgrade();
+        let d_list_w = disk_list_box.downgrade();
 
         Rc::new(move |snap: &ResourceIoSnapshot| {
             push_pair_sample(
@@ -367,24 +367,36 @@ pub fn build_net_disk_io_card(
                 snap.total_disk_write_bytes_per_sec,
             );
 
-            net_ro.set_text(&format_net_summary(
-                snap.total_rx_bytes_per_sec,
-                snap.total_tx_bytes_per_sec,
-                loc,
-            ));
+            if let Some(net_ro) = net_ro_w.upgrade() {
+                net_ro.set_text(&format_net_summary(
+                    snap.total_rx_bytes_per_sec,
+                    snap.total_tx_bytes_per_sec,
+                    loc,
+                ));
+            }
             let total_iops = snap.total_disk_read_iops + snap.total_disk_write_iops;
-            disk_ro.set_text(&format_disk_summary(
-                snap.total_disk_read_bytes_per_sec,
-                snap.total_disk_write_bytes_per_sec,
-                total_iops,
-                loc,
-            ));
+            if let Some(disk_ro) = disk_ro_w.upgrade() {
+                disk_ro.set_text(&format_disk_summary(
+                    snap.total_disk_read_bytes_per_sec,
+                    snap.total_disk_write_bytes_per_sec,
+                    total_iops,
+                    loc,
+                ));
+            }
 
-            nw.queue_draw();
-            dw.queue_draw();
+            if let Some(nw) = nw_w.upgrade() {
+                nw.queue_draw();
+            }
+            if let Some(dw) = dw_w.upgrade() {
+                dw.queue_draw();
+            }
 
-            render_net_badges(&n_list, &snap.net_interfaces, loc);
-            render_disk_badges(&d_list, &snap.physical_disks, loc);
+            if let Some(n_list) = n_list_w.upgrade() {
+                render_net_badges(&n_list, &snap.net_interfaces, loc);
+            }
+            if let Some(d_list) = d_list_w.upgrade() {
+                render_disk_badges(&d_list, &snap.physical_disks, loc);
+            }
         })
     };
 
@@ -393,7 +405,8 @@ pub fn build_net_disk_io_card(
     let in_flight: Rc<Cell<bool>> = Rc::new(Cell::new(false));
     let timer_slot: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
 
-    // Shared `sample_once(reprime)` runner using `coord.spawn_scoped`
+    // Shared `sample_once(reprime)` runner using `coord.spawn_scoped` and weak widget refs so
+    // `card -> signal -> closure -> child -> parent` reference cycles cannot form.
     let trigger_sample: Rc<dyn Fn(bool)> = {
         let rt_s = runtime.clone();
         let coord_s = coord.clone();
@@ -401,6 +414,7 @@ pub fn build_net_disk_io_card(
         let flight_s = Rc::clone(&in_flight);
         let apply_s = Rc::clone(&apply_snapshot);
         let card_w = card.downgrade();
+        let badge_w = sampler_badge.downgrade();
 
         Rc::new(move |reprime_first: bool| {
             if flight_s.replace(true) {
@@ -410,6 +424,7 @@ pub fn build_net_disk_io_card(
             let flight_done = Rc::clone(&flight_s);
             let apply_done = Rc::clone(&apply_s);
             let card_chk = card_w.clone();
+            let badge_chk = badge_w.clone();
 
             coord_s.spawn_scoped(
                 &rt_s,
@@ -435,16 +450,26 @@ pub fn build_net_disk_io_card(
                         })
                     })
                     .await
-                    .ok()
-                    .flatten()
+                    .map_err(|e| e.to_string())
                 },
-                move |snap_opt| {
+                move |res| {
                     flight_done.set(false);
                     if card_chk.upgrade().is_none() {
                         return;
                     }
-                    if let Some(ref snap) = snap_opt {
-                        apply_done(snap);
+                    match res {
+                        Ok(Some(ref snap)) => apply_done(snap),
+                        Ok(None) => {}
+                        Err(err) => {
+                            if let Some(b) = badge_chk.upgrade() {
+                                set_badge_state(
+                                    &b,
+                                    BadgeKind::Warn,
+                                    tr(loc, "采样异常", "Sample Error"),
+                                );
+                                b.set_tooltip_text(Some(&err));
+                            }
+                        }
                     }
                 },
             );
@@ -465,20 +490,20 @@ pub fn build_net_disk_io_card(
         let coord_c = coord.clone();
         let sc_weak = sensors_scroller.downgrade();
         let card_weak = card.downgrade();
-        let badge_c = sampler_badge;
+        let badge_w = sampler_badge.downgrade();
         let slot_c = Rc::clone(&timer_slot);
         let reprime_flag = Rc::clone(&needs_reprime);
-        let trig_c = Rc::clone(&trigger_sample);
+        let trig_c = Rc::downgrade(&trigger_sample);
 
         let sync_visibility_timer: Rc<dyn Fn()> = {
             let tab_ref = Rc::clone(&active_tab_ref);
             let coord_chk = coord_c.clone();
             let sc_w = sc_weak.clone();
             let card_w = card_weak.clone();
-            let badge_w = badge_c.clone();
+            let badge_w = badge_w.clone();
             let slot_w = Rc::clone(&slot_c);
             let reprime_w = Rc::clone(&reprime_flag);
-            let trig_w = Rc::clone(&trig_c);
+            let trig_w = trig_c.clone();
 
             Rc::new(move || {
                 let is_visible_now = coord_chk.generation() == expected_gen
@@ -491,11 +516,15 @@ pub fn build_net_disk_io_card(
                         id.remove();
                     }
                     reprime_w.set(true);
-                    set_badge_state(&badge_w, BadgeKind::Neutral, tr(loc, "后台已休眠", "Paused"));
+                    if let Some(b) = badge_w.upgrade() {
+                        set_badge_state(&b, BadgeKind::Neutral, tr(loc, "后台已休眠", "Paused"));
+                    }
                     return;
                 }
 
-                set_badge_state(&badge_w, BadgeKind::Ok, tr(loc, "实时监控中", "Live Telemetry"));
+                if let Some(b) = badge_w.upgrade() {
+                    set_badge_state(&b, BadgeKind::Ok, tr(loc, "实时监控中", "Live Telemetry"));
+                }
 
                 if slot_w.borrow().is_some() {
                     return;
@@ -503,7 +532,9 @@ pub fn build_net_disk_io_card(
 
                 // Re-prime baseline when returning from hidden state so no stale multi-minute average leaks
                 let do_reprime = reprime_w.replace(false);
-                trig_w(do_reprime);
+                if let Some(trig) = trig_w.upgrade() {
+                    trig(do_reprime);
+                }
 
                 let tab_t = Rc::clone(&tab_ref);
                 let coord_t = coord_chk.clone();
@@ -512,7 +543,7 @@ pub fn build_net_disk_io_card(
                 let badge_t = badge_w.clone();
                 let slot_t = Rc::clone(&slot_w);
                 let reprime_t = Rc::clone(&reprime_w);
-                let trig_t = Rc::clone(&trig_w);
+                let trig_t = trig_w.clone();
 
                 let source_id = glib::timeout_add_local(
                     Duration::from_millis(SAMPLE_INTERVAL_MS),
@@ -525,15 +556,19 @@ pub fn build_net_disk_io_card(
                         if !visible_tick {
                             *slot_t.borrow_mut() = None;
                             reprime_t.set(true);
-                            set_badge_state(
-                                &badge_t,
-                                BadgeKind::Neutral,
-                                tr(loc, "后台已休眠", "Paused"),
-                            );
+                            if let Some(b) = badge_t.upgrade() {
+                                set_badge_state(
+                                    &b,
+                                    BadgeKind::Neutral,
+                                    tr(loc, "后台已休眠", "Paused"),
+                                );
+                            }
                             return glib::ControlFlow::Break;
                         }
 
-                        trig_t(false);
+                        if let Some(trig) = trig_t.upgrade() {
+                            trig(false);
+                        }
                         glib::ControlFlow::Continue
                     },
                 );
@@ -541,6 +576,7 @@ pub fn build_net_disk_io_card(
             })
         };
 
+        let keep_trig = Rc::new(RefCell::new(Some(trigger_sample)));
         for widget in [
             card.upcast_ref::<gtk4::Widget>(),
             sensors_scroller.upcast_ref::<gtk4::Widget>(),
@@ -560,6 +596,7 @@ pub fn build_net_disk_io_card(
                 if let Some(id) = slot_d.borrow_mut().take() {
                     id.remove();
                 }
+                *keep_trig.borrow_mut() = None;
             });
         }
     }
@@ -657,7 +694,8 @@ fn render_net_badges(
         return;
     }
 
-    for nic in interfaces.iter().take(6) {
+    const MAX_NICS: usize = 6;
+    for nic in interfaces.iter().take(MAX_NICS) {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let name_badge = gtk4::Label::new(Some(&nic.interface));
         name_badge.add_css_class("nyx-badge");
@@ -682,6 +720,16 @@ fn render_net_badges(
         row.append(&stat_lbl);
         container.append(&row);
     }
+    if interfaces.len() > MAX_NICS {
+        let extra = interfaces.len() - MAX_NICS;
+        let more = gtk4::Label::new(Some(&match loc {
+            UiLocale::ZhCn => format!("另有 {extra} 个网络接口未展开。"),
+            UiLocale::EnUs => format!("+{extra} more interface(s) not shown."),
+        }));
+        more.add_css_class("nyx-caption");
+        more.set_halign(gtk4::Align::Start);
+        container.append(&more);
+    }
 }
 
 fn render_disk_badges(container: &gtk4::Box, disks: &[DiskIoRate], loc: UiLocale) {
@@ -698,7 +746,8 @@ fn render_disk_badges(container: &gtk4::Box, disks: &[DiskIoRate], loc: UiLocale
         return;
     }
 
-    for disk in disks.iter().take(6) {
+    const MAX_DISKS: usize = 6;
+    for disk in disks.iter().take(MAX_DISKS) {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
 
         let dev_badge = gtk4::Label::new(Some(&disk.device));
@@ -733,6 +782,16 @@ fn render_disk_badges(container: &gtk4::Box, disks: &[DiskIoRate], loc: UiLocale
 
         row.append(&stat_lbl);
         container.append(&row);
+    }
+    if disks.len() > MAX_DISKS {
+        let extra = disks.len() - MAX_DISKS;
+        let more = gtk4::Label::new(Some(&match loc {
+            UiLocale::ZhCn => format!("另有 {extra} 块物理磁盘未展开。"),
+            UiLocale::EnUs => format!("+{extra} more drive(s) not shown."),
+        }));
+        more.add_css_class("nyx-caption");
+        more.set_halign(gtk4::Align::Start);
+        container.append(&more);
     }
 }
 
