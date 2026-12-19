@@ -437,6 +437,123 @@ impl ClipboardSummary {
     pub fn dimensions(&self) -> Option<(u32, u32)> {
         self.width.zip(self.height)
     }
+
+    /// Return `true` when this summary represents an `image/*` clipboard entry.
+    pub fn is_image(&self) -> bool {
+        self.mime_type.starts_with("image/")
+    }
+
+    /// Return `true` when this summary represents a single-line `http://` or `https://` URL.
+    pub fn is_link(&self) -> bool {
+        !self.is_image()
+            && self
+                .text_preview
+                .as_deref()
+                .is_some_and(is_safe_http_url)
+    }
+
+    /// Return `true` when this summary matches `category`.
+    pub fn matches_category(&self, category: ClipboardCategory) -> bool {
+        category.matches_summary(self)
+    }
+}
+
+/// Fast category filter for Omni-Ray Clipboard 2.0 history views.
+///
+/// Categorization uses metadata only (`mime_type`, `pinned`, `text_preview`) so filtering
+/// never hydrates binary `payload` BLOBs from SQLite or disk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ClipboardCategory {
+    #[default]
+    All,
+    Pinned,
+    Text,
+    Links,
+    Images,
+}
+
+impl ClipboardCategory {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Pinned,
+        Self::Text,
+        Self::Links,
+        Self::Images,
+    ];
+
+    /// Return `true` when `summary` belongs in this category filter.
+    pub fn matches_summary(self, summary: &ClipboardSummary) -> bool {
+        match self {
+            Self::All => true,
+            Self::Pinned => summary.pinned,
+            Self::Images => summary.is_image(),
+            Self::Links => summary.is_link(),
+            Self::Text => {
+                !summary.is_image()
+                    && !summary.is_link()
+                    && (summary.mime_type.starts_with("text/") || summary.text_preview.is_some())
+            }
+        }
+    }
+}
+
+/// Strict pure-Rust validator accepting ONLY single-line `http://` or `https://` URLs.
+///
+/// Rejects dangerous schemes (`file://`, `javascript:`, `data:`, `vbscript:`, `ftp://`,
+/// `mailto:`, etc.), embedded whitespace or control characters, backslashes right after
+/// the scheme, and empty hosts.
+pub fn extract_safe_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+
+    let bytes = trimmed.as_bytes();
+    let rest = if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        &trimmed[7..]
+    } else if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        &trimmed[8..]
+    } else {
+        return None;
+    };
+
+    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
+        return None;
+    }
+
+    let authority_end = rest
+        .find(['/', '?', '#'])
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('\\') {
+        return None;
+    }
+
+    // Strip optional `user:pass@` prefix only to verify a non-empty host remains.
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        // Bracketed IPv6 literal (`[::1]` or `[::1]:8080`)
+        let close = host_port.find(']')?;
+        &host_port[..=close]
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() || !host.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+
+    Some(trimmed.to_string())
+}
+
+/// Return `true` when `raw` is strictly a safe single-line `http://` or `https://` URL.
+pub fn is_safe_http_url(raw: &str) -> bool {
+    extract_safe_http_url(raw).is_some()
 }
 
 /// Input record for inserting a desktop notification into SQLite history.
@@ -1232,6 +1349,83 @@ impl StateStore {
         )?;
         let rows = stmt.query_map(params![pattern, limit as i64], Self::map_clipboard_summary)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+    }
+
+    /// Search lightweight clipboard summaries filtered by [`ClipboardCategory`] using the existing
+    /// `(pinned DESC, updated_at_ms DESC, id DESC)` index and zero BLOB hydration.
+    ///
+    /// Exact URL safety checks for `Links` / `Text` are applied in Rust on top of the indexed SQL
+    /// pre-filter so dangerous schemes (`javascript:`, `file://`, `data:`) or malformed URLs are
+    /// never misclassified as `Links`.
+    pub fn search_clipboard_summaries_filtered(
+        &self,
+        query: &str,
+        category: ClipboardCategory,
+        limit: usize,
+    ) -> Result<Vec<ClipboardSummary>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let trimmed = query.trim();
+        let has_query = !trimmed.is_empty();
+        if !has_query && category == ClipboardCategory::All {
+            return self.recent_clipboard_summaries(limit);
+        }
+        if category == ClipboardCategory::All {
+            return self.search_clipboard_summaries(trimmed, limit);
+        }
+
+        let category_sql = match category {
+            ClipboardCategory::All => "1=1",
+            ClipboardCategory::Pinned => "pinned = 1",
+            ClipboardCategory::Images => "mime_type LIKE 'image/%'",
+            ClipboardCategory::Links => {
+                "mime_type NOT LIKE 'image/%' AND text_preview IS NOT NULL AND (text_preview LIKE 'http://%' OR text_preview LIKE 'https://%')"
+            }
+            ClipboardCategory::Text => {
+                "mime_type NOT LIKE 'image/%' AND (mime_type LIKE 'text/%' OR text_preview IS NOT NULL)"
+            }
+        };
+
+        let sql_limit = if matches!(category, ClipboardCategory::Links | ClipboardCategory::Text) {
+            // Over-fetch slightly so Rust-side strict URL filtering still fills `limit`.
+            limit.saturating_mul(4).clamp(limit, MAX_CLIPBOARD_ENTRIES) as i64
+        } else {
+            limit as i64
+        };
+
+        let rows: Vec<ClipboardSummary> = if has_query {
+            let pattern = Self::clipboard_like_pattern(trimmed);
+            let sql = format!(
+                "SELECT id, mime_type, content_hash, COALESCE(payload_len, LENGTH(payload)), text_preview, width, height, pinned, updated_at_ms
+                 FROM clipboard_entries
+                 WHERE ({category_sql})
+                   AND ((text_preview IS NOT NULL AND text_preview LIKE ?1 ESCAPE '\\')
+                        OR mime_type LIKE ?1 ESCAPE '\\')
+                 ORDER BY pinned DESC, updated_at_ms DESC, id DESC
+                 LIMIT ?2"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mapped = stmt.query_map(params![pattern, sql_limit], Self::map_clipboard_summary)?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        } else {
+            let sql = format!(
+                "SELECT id, mime_type, content_hash, COALESCE(payload_len, LENGTH(payload)), text_preview, width, height, pinned, updated_at_ms
+                 FROM clipboard_entries
+                 WHERE {category_sql}
+                 ORDER BY pinned DESC, updated_at_ms DESC, id DESC
+                 LIMIT ?1"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mapped = stmt.query_map(params![sql_limit], Self::map_clipboard_summary)?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        Ok(rows
+            .into_iter()
+            .filter(|row| category.matches_summary(row))
+            .take(limit)
+            .collect())
     }
 
     /// Run a best-effort non-blocking passive WAL checkpoint and planner statistics update.
@@ -2149,5 +2343,188 @@ mod tests {
         drop(_reopened);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_category_filters_and_pin_sorting_survive_clear_unpinned() {
+        let store = StateStore::open_in_memory().unwrap();
+        let id_text = store
+            .record_clipboard("text/plain;charset=utf-8", b"hello world", 100)
+            .unwrap();
+        let id_html = store
+            .record_clipboard("text/html", b"<p>Rich text</p>", 150)
+            .unwrap();
+        let id_link = store
+            .record_clipboard("text/plain", b"https://archlinux.org/packages/", 200)
+            .unwrap();
+        let id_bad_link = store
+            .record_clipboard("text/plain", b"javascript:alert(1)", 220)
+            .unwrap();
+        let id_img = store
+            .record_clipboard("image/png", b"\x89PNG\r\n\x1a\nfake", 250)
+            .unwrap();
+        let id_bin = store
+            .record_clipboard("application/octet-stream", &[0xff, 0x00, 0xfe], 280)
+            .unwrap();
+
+        // Pin the oldest text entry and verify it floats cleanly to the top everywhere
+        assert!(store.set_clipboard_pinned(id_text, true).unwrap());
+        let all = store
+            .search_clipboard_summaries_filtered("", ClipboardCategory::All, 20)
+            .unwrap();
+        assert_eq!(all.len(), 6);
+        assert_eq!(all[0].id, id_text);
+        assert!(all[0].pinned);
+
+        let pinned = store
+            .search_clipboard_summaries_filtered("", ClipboardCategory::Pinned, 20)
+            .unwrap();
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].id, id_text);
+
+        let links = store
+            .search_clipboard_summaries_filtered("", ClipboardCategory::Links, 20)
+            .unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].id, id_link);
+
+        let images = store
+            .search_clipboard_summaries_filtered("", ClipboardCategory::Images, 20)
+            .unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].id, id_img);
+
+        let texts = store
+            .search_clipboard_summaries_filtered("", ClipboardCategory::Text, 20)
+            .unwrap();
+        let text_ids: Vec<i64> = texts.iter().map(|r| r.id).collect();
+        assert_eq!(text_ids, vec![id_text, id_bad_link, id_html]);
+        assert!(!text_ids.contains(&id_link));
+        assert!(!text_ids.contains(&id_img));
+        assert!(!text_ids.contains(&id_bin));
+
+        // Combined query + category predicate
+        let q_link = store
+            .search_clipboard_summaries_filtered("archlinux", ClipboardCategory::Links, 20)
+            .unwrap();
+        assert_eq!(q_link.len(), 1);
+        assert_eq!(q_link[0].id, id_link);
+        assert!(
+            store
+                .search_clipboard_summaries_filtered("archlinux", ClipboardCategory::Images, 20)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Clear unpinned preserves pinned items while full wipe removes everything
+        assert_eq!(store.clear_unpinned_clipboard().unwrap(), 5);
+        let after_clear_unpinned = store.recent_clipboard_summaries(20).unwrap();
+        assert_eq!(after_clear_unpinned.len(), 1);
+        assert_eq!(after_clear_unpinned[0].id, id_text);
+
+        assert_eq!(store.wipe_all_clipboard().unwrap(), 1);
+        assert!(store.recent_clipboard_summaries(20).unwrap().is_empty());
+    }
+
+    #[test]
+    fn safe_http_url_classifier_allows_only_strict_http_and_https() {
+        assert_eq!(
+            extract_safe_http_url("  https://wiki.archlinux.org/title/Niri  "),
+            Some("https://wiki.archlinux.org/title/Niri".to_string())
+        );
+        assert_eq!(
+            extract_safe_http_url("http://127.0.0.1:8080/status?ok=1#top"),
+            Some("http://127.0.0.1:8080/status?ok=1#top".to_string())
+        );
+        assert!(is_safe_http_url("HTTPS://example.com"));
+        assert!(is_safe_http_url("http://[::1]:3000/"));
+
+        for bad in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "ftp://example.com/file",
+            "mailto:test@example.com",
+            "https://",
+            "https:///missing-host",
+            "https://\\evil.com",
+            "https://example.com\nhttps://evil.com",
+            "https://example.com path",
+            "https://example.com\0",
+            "not a url",
+            "example.com",
+            "你好世界",
+            "日本語テスト",
+            "🚀🔥✨",
+        ] {
+            assert_eq!(extract_safe_http_url(bad), None, "expected reject for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn clipboard_category_metadata_predicates_classify_binary_empty_and_mixed_mime_entries() {
+        let mk = |mime: &str, preview: Option<&str>, pinned: bool| ClipboardSummary {
+            id: 1,
+            mime_type: mime.to_string(),
+            content_hash: "a".repeat(64),
+            payload_len: 16,
+            text_preview: preview.map(str::to_string),
+            width: None,
+            height: None,
+            pinned,
+            updated_at_ms: 1,
+        };
+        let webp = mk("image/webp", None, true);
+        assert!(webp.is_image());
+        assert!(!webp.is_link());
+        assert!(webp.matches_category(ClipboardCategory::All));
+        assert!(webp.matches_category(ClipboardCategory::Pinned));
+        assert!(webp.matches_category(ClipboardCategory::Images));
+        assert!(!webp.matches_category(ClipboardCategory::Text));
+        assert!(!webp.matches_category(ClipboardCategory::Links));
+
+        let url_pinned = mk("text/plain;charset=utf-8", Some("https://example.org"), true);
+        assert!(url_pinned.is_link());
+        assert!(url_pinned.matches_category(ClipboardCategory::Links));
+        assert!(url_pinned.matches_category(ClipboardCategory::Pinned));
+        assert!(!url_pinned.matches_category(ClipboardCategory::Text));
+
+        let bin = mk("application/octet-stream", None, false);
+        assert!(bin.matches_category(ClipboardCategory::All));
+        assert!(!bin.matches_category(ClipboardCategory::Text));
+        assert!(!bin.matches_category(ClipboardCategory::Links));
+        assert!(!bin.matches_category(ClipboardCategory::Images));
+        assert!(!bin.matches_category(ClipboardCategory::Pinned));
+    }
+
+    #[test]
+    fn search_clipboard_summaries_filtered_escapes_sql_wildcards() {
+        let store = StateStore::open_in_memory().unwrap();
+        let id_pct = store
+            .record_clipboard("text/plain", b"discount 50% off", 100)
+            .unwrap();
+        let _id_other = store
+            .record_clipboard("text/plain", b"discount 500 off", 200)
+            .unwrap();
+        let hits = store
+            .search_clipboard_summaries_filtered("50%", ClipboardCategory::Text, 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, id_pct);
+        assert!(
+            store
+                .search_clipboard_summaries_filtered("50%", ClipboardCategory::Links, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_clipboard_summaries_filtered("50%", ClipboardCategory::Text, 0)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

@@ -7,6 +7,7 @@
 //! - [`list_rendering`]: Left `296px` row list + Right `440px` Live Rich Preview Pane + OKLCH color swatches
 //! - This `mod.rs`: `OmniRaySurface` GTK4 Layer-Shell window, reliable focus grab, keyboard navigation, and item activation.
 
+mod clipboard_ops;
 mod commands_catalog;
 mod list_rendering;
 mod power_modes;
@@ -27,9 +28,16 @@ use selandia_sys::apps_and_store::{
     SnippetCommand, SnippetEntry, expand_snippet_now, load_snippets, remove_snippet_in,
     snippets_config_path, upsert_snippet_in,
 };
-use selandia_sys::{DesktopAppEntry, GpuLaunchMode};
+use selandia_sys::db::ClipboardCategory;
+use selandia_sys::{
+    ClipboardSummary, DesktopAppEntry, GpuLaunchMode, MAX_CLIPBOARD_ENTRIES, StateStore,
+    default_state_db_path,
+};
 use tokio::sync::mpsc::UnboundedSender;
 
+use clipboard_ops::{
+    INLINE_OCR_TIMEOUT, InlineOcrError, MAX_OCR_IMAGE_BYTES, run_inline_tesseract_ocr,
+};
 pub use commands_catalog::audit_command_catalog_copy;
 use list_rendering::{
     OmniPreviewCtx, populate_omni_listbox, rasterize_app_icon_texture, render_preview_pane,
@@ -39,7 +47,8 @@ use power_modes::{
 };
 use query_engine::{
     APP_ICON_CACHE_CAP, BoundedIconCache, MAX_DISPLAY_RESULTS, OmniItem, PowerPrefix,
-    TextureLruCache, build_omni_items_with_extras, detect_power_prefix, effective_omni_mode,
+    TextureLruCache, build_omni_items_with_clip_filter, detect_power_prefix, effective_omni_mode,
+    filter_clipboard_summaries,
 };
 
 use crate::state::{OmniMode, ShellModel, UiEvent, now_epoch_ms};
@@ -56,8 +65,36 @@ pub(crate) fn compute_omniray_top_margin(monitor_height_px: i32) -> i32 {
         .clamp(72.0, 180.0) as i32
 }
 
-type OmniRenderKey = (OmniMode, String, u64, UiLocale, u64, Option<i32>);
+type OmniRenderKey = (
+    OmniMode,
+    ClipboardCategory,
+    String,
+    u64,
+    UiLocale,
+    u64,
+    Option<i32>,
+    Option<i64>,
+);
+type UiChromeKey = (OmniMode, PowerPrefix, ClipboardCategory, UiLocale, i32);
+type ClipSummariesCache = Rc<RefCell<Option<(u64, Vec<ClipboardSummary>)>>>;
+type SelectedImageBytes = Rc<RefCell<Option<(i64, Vec<u8>)>>>;
 type ProcessSignalCallback = Rc<dyn Fn(i32, String, bool)>;
+type ImageOcrCallback = Rc<dyn Fn(i64)>;
+
+const fn clipboard_category_label(cat: ClipboardCategory, loc: UiLocale) -> &'static str {
+    match (cat, loc) {
+        (ClipboardCategory::All, UiLocale::ZhCn) => "全部",
+        (ClipboardCategory::Pinned, UiLocale::ZhCn) => "置顶",
+        (ClipboardCategory::Text, UiLocale::ZhCn) => "文本",
+        (ClipboardCategory::Links, UiLocale::ZhCn) => "链接",
+        (ClipboardCategory::Images, UiLocale::ZhCn) => "图像",
+        (ClipboardCategory::All, UiLocale::EnUs) => "All",
+        (ClipboardCategory::Pinned, UiLocale::EnUs) => "Pinned",
+        (ClipboardCategory::Text, UiLocale::EnUs) => "Text",
+        (ClipboardCategory::Links, UiLocale::EnUs) => "Links",
+        (ClipboardCategory::Images, UiLocale::EnUs) => "Images",
+    }
+}
 
 pub struct OmniRaySurface {
     pub window: gtk4::ApplicationWindow,
@@ -67,6 +104,13 @@ pub struct OmniRaySurface {
     split_row: gtk4::Box,
     mode: Rc<Cell<OmniMode>>,
     mode_buttons: [gtk4::Button; 4],
+    clip_category: Rc<Cell<ClipboardCategory>>,
+    clip_filter_bar: gtk4::Box,
+    clip_filter_buttons: [gtk4::Button; 5],
+    clip_summaries_cache: ClipSummariesCache,
+    selected_image_bytes: SelectedImageBytes,
+    ocr_busy_clip_id: Rc<Cell<Option<i64>>>,
+    ocr_gen: Rc<Cell<u64>>,
     clear_clip_btn: gtk4::Button,
     clear_clip_armed: Rc<Cell<bool>>,
     clear_clip_timer: Rc<RefCell<Option<glib::SourceId>>>,
@@ -92,8 +136,8 @@ pub struct OmniRaySurface {
     failed_app_icons: Rc<RefCell<HashSet<String>>>,
     known_app_icons: Rc<RefCell<HashSet<String>>>,
     preview_debounce_timer: Rc<RefCell<Option<glib::SourceId>>>,
-    last_render_key: RefCell<Option<OmniRenderKey>>,
-    last_ui_chrome_key: RefCell<Option<(OmniMode, PowerPrefix, UiLocale, i32)>>,
+    last_render_key: Rc<RefCell<Option<OmniRenderKey>>>,
+    last_ui_chrome_key: RefCell<Option<UiChromeKey>>,
     suppress_entry_signal: Rc<Cell<bool>>,
     pending_focus: Rc<Cell<bool>>,
     had_active_focus: Rc<Cell<bool>>,
@@ -149,6 +193,12 @@ impl OmniRaySurface {
         card.set_margin_end(0);
 
         let mode = Rc::new(Cell::new(OmniMode::Apps));
+        let clip_category = Rc::new(Cell::new(ClipboardCategory::All));
+        let clip_summaries_cache: ClipSummariesCache = Rc::new(RefCell::new(None));
+        let selected_image_bytes: SelectedImageBytes = Rc::new(RefCell::new(None));
+        let ocr_busy_clip_id: Rc<Cell<Option<i64>>> = Rc::new(Cell::new(None));
+        let ocr_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
+        let last_render_key: Rc<RefCell<Option<OmniRenderKey>>> = Rc::new(RefCell::new(None));
         let locale = Rc::new(Cell::new(loc));
         let current_rail_style = Rc::new(Cell::new(model.snapshot.rail_style));
         let snippets_cache: Rc<RefCell<Option<Vec<SnippetEntry>>>> = Rc::new(RefCell::new(None));
@@ -305,6 +355,25 @@ impl OmniRaySurface {
         card.append(&search_entry);
 
         // ---------------------------------------------------------------------
+        // 2b. Clipboard 2.0 Category Filter Pills (shown only in Clipboard mode)
+        // ---------------------------------------------------------------------
+        let clip_filter_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        clip_filter_bar.set_visible(false);
+        let clip_filter_buttons = ClipboardCategory::ALL.map(|cat| {
+            let btn = gtk4::Button::with_label(clipboard_category_label(cat, loc));
+            btn.add_css_class("nyx-chip");
+            if cat == ClipboardCategory::All {
+                btn.add_css_class("active");
+            }
+            btn.set_focus_on_click(false);
+            btn.set_cursor_from_name(Some("pointer"));
+            btn.set_tooltip_text(Some(clipboard_category_label(cat, loc)));
+            clip_filter_bar.append(&btn);
+            btn
+        });
+        card.append(&clip_filter_bar);
+
+        // ---------------------------------------------------------------------
         // 3. Split Body: Left List + Right Rich Preview Pane
         // ---------------------------------------------------------------------
         let split_row = gtk4::Box::new(gtk4::Orientation::Horizontal, gap);
@@ -457,6 +526,269 @@ impl OmniRaySurface {
             })
         };
 
+        let on_image_ocr: ImageOcrCallback = {
+            let ephemeral_mode = model.ephemeral;
+            let busy_ref = Rc::clone(&ocr_busy_clip_id);
+            let gen_ref = Rc::clone(&ocr_gen);
+            let img_bytes_ref = Rc::clone(&selected_image_bytes);
+            let loc_r = Rc::clone(&locale);
+            let lb_r = listbox.clone();
+            let items_r = Rc::clone(&items);
+            let prev_r = preview_box.clone();
+            let mode_r = Rc::clone(&mode);
+            let entry_r = search_entry.clone();
+            let tex_r = Rc::clone(&tex_cache);
+            let icon_r = Rc::clone(&app_icon_cache);
+            let rail_r = Rc::clone(&current_rail_style);
+            let armed_r = Rc::clone(&sigkill_armed_pid);
+            let on_sc = Rc::clone(&on_snippet_copy);
+            let on_scmd = Rc::clone(&on_snippet_cmd);
+            let tx_c = ui_tx.clone();
+            let self_ocr: Rc<RefCell<Option<ImageOcrCallback>>> = Rc::new(RefCell::new(None));
+            let self_ocr_weak = Rc::downgrade(&self_ocr);
+
+            let cb: ImageOcrCallback = Rc::new(move |clip_id: i64| {
+                if busy_ref.get().is_some() {
+                    return;
+                }
+                let l = loc_r.get();
+                let cached_bytes = img_bytes_ref
+                    .borrow()
+                    .as_ref()
+                    .filter(|(id, _)| *id == clip_id)
+                    .map(|(_, b)| b.clone());
+                let this_gen = gen_ref.get().wrapping_add(1);
+                gen_ref.set(this_gen);
+                busy_ref.set(Some(clip_id));
+
+                let rerender_selected = |busy_id: Option<i64>| {
+                    let Some(ocr_rc) = self_ocr_weak.upgrade().and_then(|c| c.borrow().clone())
+                    else {
+                        return;
+                    };
+                    let Some(row) = lb_r.selected_row() else {
+                        return;
+                    };
+                    let Ok(idx) = usize::try_from(row.index()) else {
+                        return;
+                    };
+                    let borrowed = items_r.borrow();
+                    let Some(item @ OmniItem::Clipboard(clip)) = borrowed.get(idx) else {
+                        return;
+                    };
+                    if clip.id != clip_id {
+                        return;
+                    }
+                    let ctx = OmniPreviewCtx {
+                        current_rail_style: rail_r.get(),
+                        sigkill_armed_pid: armed_r.get(),
+                        ocr_busy_clip_id: busy_id,
+                        on_snippet_copy: Rc::clone(&on_sc),
+                        on_snippet_cmd: Rc::clone(&on_scmd),
+                        on_process_signal: Rc::new(|_, _, _| {}),
+                        on_image_ocr: ocr_rc,
+                    };
+                    let raw_q = entry_r.text();
+                    let trimmed_q = raw_q.trim();
+                    let cached_slice = img_bytes_ref
+                        .borrow()
+                        .as_ref()
+                        .filter(|(id, _)| *id == clip_id)
+                        .map(|(_, b)| b.clone());
+                    render_preview_pane(
+                        &prev_r,
+                        Some(item),
+                        None,
+                        cached_slice.as_deref(),
+                        effective_omni_mode(mode_r.get(), trimmed_q),
+                        trimmed_q.is_empty(),
+                        loc_r.get(),
+                        &tex_r,
+                        &icon_r.borrow(),
+                        &tx_c,
+                        &ctx,
+                    );
+                };
+
+                rerender_selected(Some(clip_id));
+
+                let busy_done = Rc::clone(&busy_ref);
+                let gen_done = Rc::clone(&gen_ref);
+                let lb_done = lb_r.clone();
+                let items_done = Rc::clone(&items_r);
+                let prev_done = prev_r.clone();
+                let mode_done = Rc::clone(&mode_r);
+                let entry_done = entry_r.clone();
+                let loc_done = Rc::clone(&loc_r);
+                let tex_done = Rc::clone(&tex_r);
+                let icon_done = Rc::clone(&icon_r);
+                let rail_done = Rc::clone(&rail_r);
+                let armed_done = Rc::clone(&armed_r);
+                let img_done = Rc::clone(&img_bytes_ref);
+                let on_sc_done = Rc::clone(&on_sc);
+                let on_scmd_done = Rc::clone(&on_scmd);
+                let self_ocr_done = self_ocr_weak.clone();
+                let tx_done = tx_c.clone();
+                let pref_lang = if l.is_zh() { "chi_sim+eng" } else { "eng" };
+
+                glib::spawn_future_local(async move {
+                    let ocr_res = gio::spawn_blocking(move || {
+                        let bytes = match cached_bytes {
+                            Some(b) => b,
+                            None if !ephemeral_mode => StateStore::open_wal(default_state_db_path())
+                                .ok()
+                                .and_then(|s| s.get_clipboard_payload(clip_id).ok().flatten())
+                                .unwrap_or_default(),
+                            None => Vec::new(),
+                        };
+                        if bytes.len() > MAX_OCR_IMAGE_BYTES {
+                            return Err(InlineOcrError::PayloadTooLarge);
+                        }
+                        run_inline_tesseract_ocr(
+                            &bytes,
+                            Some(pref_lang),
+                            None,
+                            INLINE_OCR_TIMEOUT,
+                        )
+                    })
+                    .await;
+
+                    if gen_done.get() != this_gen {
+                        return;
+                    }
+                    busy_done.set(None);
+
+                    let cur_loc = loc_done.get();
+                    match ocr_res {
+                        Ok(Ok(outcome)) => {
+                            if outcome.text.trim().is_empty() {
+                                let _ = tx_done.send(UiEvent::ShowOsd(OsdPayload::Custom {
+                                    icon: "edit-find-symbolic".to_string(),
+                                    label: tr(
+                                        cur_loc,
+                                        "未在图像中识别到文字",
+                                        "No text detected in image",
+                                    )
+                                    .to_string(),
+                                    progress: None,
+                                }));
+                            } else {
+                                let char_cnt = outcome.text.chars().count();
+                                let toast_label = match (cur_loc, outcome.truncated) {
+                                    (UiLocale::ZhCn, false) => {
+                                        format!("已提取并复制 {char_cnt} 字")
+                                    }
+                                    (UiLocale::ZhCn, true) => {
+                                        format!("已提取并复制前 {char_cnt} 字")
+                                    }
+                                    (UiLocale::EnUs, false) => {
+                                        format!("Extracted & copied {char_cnt} chars")
+                                    }
+                                    (UiLocale::EnUs, true) => {
+                                        format!("Extracted first {char_cnt} chars")
+                                    }
+                                };
+                                let _ = tx_done.send(UiEvent::CopyPlainText {
+                                    text: outcome.text,
+                                    toast_label: Some(toast_label),
+                                });
+                            }
+                        }
+                        Ok(Err(InlineOcrError::MissingTool)) => {
+                            let _ = tx_done.send(UiEvent::ShowOsd(OsdPayload::Custom {
+                                icon: "dialog-warning-symbolic".to_string(),
+                                label: tr(
+                                    cur_loc,
+                                    "未检测到 tesseract，请安装后重试",
+                                    "tesseract not found — install it to enable OCR",
+                                )
+                                .to_string(),
+                                progress: None,
+                            }));
+                        }
+                        Ok(Err(InlineOcrError::Timeout)) => {
+                            let _ = tx_done.send(UiEvent::ShowOsd(OsdPayload::Custom {
+                                icon: "dialog-warning-symbolic".to_string(),
+                                label: tr(
+                                    cur_loc,
+                                    "文字识别超时，已中止",
+                                    "Text recognition timed out",
+                                )
+                                .to_string(),
+                                progress: None,
+                            }));
+                        }
+                        Ok(Err(InlineOcrError::PayloadTooLarge)) => {
+                            let _ = tx_done.send(UiEvent::ShowOsd(OsdPayload::Custom {
+                                icon: "dialog-warning-symbolic".to_string(),
+                                label: tr(
+                                    cur_loc,
+                                    "图像过大，已跳过文字识别",
+                                    "Image too large for inline OCR",
+                                )
+                                .to_string(),
+                                progress: None,
+                            }));
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            let _ = tx_done.send(UiEvent::ShowOsd(OsdPayload::Custom {
+                                icon: "dialog-warning-symbolic".to_string(),
+                                label: tr(
+                                    cur_loc,
+                                    "文字识别失败，请检查图像格式",
+                                    "Text recognition failed",
+                                )
+                                .to_string(),
+                                progress: None,
+                            }));
+                        }
+                    }
+
+                    if let Some(ocr_rc) = self_ocr_done.upgrade().and_then(|c| c.borrow().clone())
+                        && let Some(row) = lb_done.selected_row()
+                        && let Ok(idx) = usize::try_from(row.index())
+                    {
+                        let borrowed = items_done.borrow();
+                        if let Some(item @ OmniItem::Clipboard(clip)) = borrowed.get(idx)
+                            && clip.id == clip_id
+                        {
+                            let ctx = OmniPreviewCtx {
+                                current_rail_style: rail_done.get(),
+                                sigkill_armed_pid: armed_done.get(),
+                                ocr_busy_clip_id: None,
+                                on_snippet_copy: Rc::clone(&on_sc_done),
+                                on_snippet_cmd: Rc::clone(&on_scmd_done),
+                                on_process_signal: Rc::new(|_, _, _| {}),
+                                on_image_ocr: ocr_rc,
+                            };
+                            let raw_q = entry_done.text();
+                            let trimmed_q = raw_q.trim();
+                            let cached_slice = img_done
+                                .borrow()
+                                .as_ref()
+                                .filter(|(id, _)| *id == clip_id)
+                                .map(|(_, b)| b.clone());
+                            render_preview_pane(
+                                &prev_done,
+                                Some(item),
+                                None,
+                                cached_slice.as_deref(),
+                                effective_omni_mode(mode_done.get(), trimmed_q),
+                                trimmed_q.is_empty(),
+                                cur_loc,
+                                &tex_done,
+                                &icon_done.borrow(),
+                                &tx_done,
+                                &ctx,
+                            );
+                        }
+                    }
+                });
+            });
+            *self_ocr.borrow_mut() = Some(Rc::clone(&cb));
+            cb
+        };
+
         let on_process_signal: Rc<dyn Fn(i32, String, bool)> = {
             let armed_ref = Rc::clone(&sigkill_armed_pid);
             let timer_ref = Rc::clone(&sigkill_arm_timer);
@@ -469,6 +801,8 @@ impl OmniRaySurface {
             let tex_r = Rc::clone(&tex_cache);
             let icon_r = Rc::clone(&app_icon_cache);
             let rail_r = Rc::clone(&current_rail_style);
+            let busy_ocr_r = Rc::clone(&ocr_busy_clip_id);
+            let on_ocr_r = Rc::clone(&on_image_ocr);
             let on_sc = Rc::clone(&on_snippet_copy);
             let on_scmd = Rc::clone(&on_snippet_cmd);
             let tx_c = ui_tx.clone();
@@ -492,9 +826,11 @@ impl OmniRaySurface {
                         let ctx = OmniPreviewCtx {
                             current_rail_style: rail_r.get(),
                             sigkill_armed_pid: Some(pid),
+                            ocr_busy_clip_id: busy_ocr_r.get(),
                             on_snippet_copy: Rc::clone(&on_sc),
                             on_snippet_cmd: Rc::clone(&on_scmd),
                             on_process_signal: self_rc,
+                            on_image_ocr: Rc::clone(&on_ocr_r),
                         };
                         let borrowed = items_r.borrow();
                         let raw_q = entry_r.text();
@@ -580,10 +916,94 @@ impl OmniRaySurface {
         let preview_ctx_base = OmniPreviewCtx {
             current_rail_style: current_rail_style.get(),
             sigkill_armed_pid: None,
+            ocr_busy_clip_id: None,
             on_snippet_copy,
             on_snippet_cmd,
             on_process_signal,
+            on_image_ocr,
         };
+
+        // Wire Clipboard 2.0 category filter pills (0 DB queries; filters cached summaries in memory)
+        for (idx, cat) in ClipboardCategory::ALL.into_iter().enumerate() {
+            let cat_cell = Rc::clone(&clip_category);
+            let btns = clip_filter_buttons.clone();
+            let cache_rc = Rc::clone(&clip_summaries_cache);
+            let render_key_rc = Rc::clone(&last_render_key);
+            let lb_c = listbox.clone();
+            let prev_c = preview_box.clone();
+            let items_c = Rc::clone(&items);
+            let entry_c = search_entry.clone();
+            let loc_c = Rc::clone(&locale);
+            let tex_c = Rc::clone(&tex_cache);
+            let icons_c = Rc::clone(&app_icon_cache);
+            let rail_c = Rc::clone(&current_rail_style);
+            let armed_c = Rc::clone(&sigkill_armed_pid);
+            let ocr_busy_c = Rc::clone(&ocr_busy_clip_id);
+            let img_bytes_c = Rc::clone(&selected_image_bytes);
+            let ctx_c = preview_ctx_base.clone();
+            let tx_c = ui_tx.clone();
+            clip_filter_buttons[idx].connect_clicked(move |_| {
+                cat_cell.set(cat);
+                for (bi, m_cat) in ClipboardCategory::ALL.into_iter().enumerate() {
+                    if m_cat == cat {
+                        btns[bi].add_css_class("active");
+                    } else {
+                        btns[bi].remove_css_class("active");
+                    }
+                }
+                *render_key_rc.borrow_mut() = None;
+                let Some((_, ref cached_rows)) = *cache_rc.borrow() else {
+                    return;
+                };
+                let raw_q = entry_c.text();
+                let q_str = raw_q.trim();
+                let next_items: Vec<OmniItem> = filter_clipboard_summaries(
+                    cached_rows,
+                    q_str,
+                    cat,
+                    MAX_DISPLAY_RESULTS,
+                )
+                .into_iter()
+                .map(OmniItem::Clipboard)
+                .collect();
+                let l = loc_c.get();
+                let empty_apps: Vec<DesktopAppEntry> = Vec::new();
+                let app_icons = icons_c.borrow();
+                populate_omni_listbox(
+                    &lb_c,
+                    &next_items,
+                    &empty_apps,
+                    &app_icons,
+                    l,
+                    now_epoch_ms(),
+                    armed_c.get(),
+                    &tx_c,
+                );
+                *items_c.borrow_mut() = next_items;
+                *img_bytes_c.borrow_mut() = None;
+                let borrowed = items_c.borrow();
+                if let Some(first_row) = lb_c.row_at_index(0) {
+                    lb_c.select_row(Some(&first_row));
+                }
+                let mut ctx = ctx_c.clone();
+                ctx.current_rail_style = rail_c.get();
+                ctx.sigkill_armed_pid = armed_c.get();
+                ctx.ocr_busy_clip_id = ocr_busy_c.get();
+                render_preview_pane(
+                    &prev_c,
+                    borrowed.first(),
+                    None,
+                    None,
+                    OmniMode::Clipboard,
+                    q_str.is_empty(),
+                    l,
+                    &tex_c,
+                    &app_icons,
+                    &tx_c,
+                    &ctx,
+                );
+            });
+        }
 
         // Wire row selection -> immediate Live Preview for lightweight items (`>`, Studio settings,
         // apps, windows, calc) so clicking a preview footer button never lags behind selection, and
@@ -600,6 +1020,8 @@ impl OmniRaySurface {
             let timer_slot = Rc::clone(&preview_debounce_timer);
             let rail_ref = Rc::clone(&current_rail_style);
             let armed_ref = Rc::clone(&sigkill_armed_pid);
+            let ocr_busy_ref = Rc::clone(&ocr_busy_clip_id);
+            let img_bytes_ref = Rc::clone(&selected_image_bytes);
             let ctx_base = preview_ctx_base.clone();
             let tx = ui_tx.clone();
             listbox.connect_row_selected(move |_, row| {
@@ -607,11 +1029,24 @@ impl OmniRaySurface {
                     prev_src.remove();
                 }
                 let idx = row.and_then(|r| usize::try_from(r.index()).ok());
-                let debounce = {
+                let (debounce, selected_img_id) = {
                     let borrowed = items_ref.borrow();
                     let selected = idx.and_then(|i| borrowed.get(i));
-                    should_debounce_preview(selected)
+                    let img_id = match selected {
+                        Some(OmniItem::Clipboard(c)) if c.mime_type.starts_with("image/") => {
+                            Some(c.id)
+                        }
+                        _ => None,
+                    };
+                    (should_debounce_preview(selected), img_id)
                 };
+                if img_bytes_ref
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(id, _)| Some(*id) != selected_img_id)
+                {
+                    *img_bytes_ref.borrow_mut() = None;
+                }
                 if !debounce {
                     let borrowed = items_ref.borrow();
                     let selected = idx.and_then(|i| borrowed.get(i));
@@ -621,6 +1056,7 @@ impl OmniRaySurface {
                     let mut ctx = ctx_base.clone();
                     ctx.current_rail_style = rail_ref.get();
                     ctx.sigkill_armed_pid = armed_ref.get();
+                    ctx.ocr_busy_clip_id = ocr_busy_ref.get();
                     render_preview_pane(
                         &prev_ref,
                         selected,
@@ -647,6 +1083,8 @@ impl OmniRaySurface {
                 let timer_c = Rc::clone(&timer_slot);
                 let rail_c = Rc::clone(&rail_ref);
                 let armed_c = Rc::clone(&armed_ref);
+                let ocr_busy_c = Rc::clone(&ocr_busy_ref);
+                let img_bytes_c = Rc::clone(&img_bytes_ref);
                 let ctx_c = ctx_base.clone();
                 let tx_c = tx.clone();
                 let src = glib::timeout_add_local_once(Duration::from_millis(40), move || {
@@ -662,11 +1100,20 @@ impl OmniRaySurface {
                     let mut ctx = ctx_c.clone();
                     ctx.current_rail_style = rail_c.get();
                     ctx.sigkill_armed_pid = armed_c.get();
+                    ctx.ocr_busy_clip_id = ocr_busy_c.get();
+                    let cached_bytes = match selected {
+                        Some(OmniItem::Clipboard(c)) => img_bytes_c
+                            .borrow()
+                            .as_ref()
+                            .filter(|(id, _)| *id == c.id)
+                            .map(|(_, b)| b.clone()),
+                        _ => None,
+                    };
                     render_preview_pane(
                         &prev_c,
                         selected,
                         None,
-                        None,
+                        cached_bytes.as_deref(),
                         eff_mode,
                         trimmed_q.is_empty(),
                         loc_c.get(),
@@ -863,9 +1310,12 @@ impl OmniRaySurface {
                 }
 
                 if keyval == gdk4::Key::Up
-                    || (ctrl && (keyval == gdk4::Key::k || keyval == gdk4::Key::p))
+                    || (ctrl && (keyval == gdk4::Key::k || keyval == gdk4::Key::p || keyval == gdk4::Key::P))
                 {
-                    if ctrl && keyval == gdk4::Key::p && mode_ref.get() == OmniMode::Clipboard {
+                    if ctrl
+                        && (keyval == gdk4::Key::p || keyval == gdk4::Key::P)
+                        && mode_ref.get() == OmniMode::Clipboard
+                    {
                         if let Some(row) = listbox_ref.selected_row()
                             && let Ok(idx) = usize::try_from(row.index())
                             && let Some(OmniItem::Clipboard(clip)) = items_ref.borrow().get(idx)
@@ -1008,6 +1458,13 @@ impl OmniRaySurface {
             split_row,
             mode,
             mode_buttons,
+            clip_category,
+            clip_filter_bar,
+            clip_filter_buttons,
+            clip_summaries_cache,
+            selected_image_bytes,
+            ocr_busy_clip_id,
+            ocr_gen,
             clear_clip_btn,
             clear_clip_armed,
             clear_clip_timer,
@@ -1033,7 +1490,7 @@ impl OmniRaySurface {
             failed_app_icons: Rc::new(RefCell::new(HashSet::new())),
             known_app_icons,
             preview_debounce_timer,
-            last_render_key: RefCell::new(None),
+            last_render_key,
             last_ui_chrome_key: RefCell::new(None),
             suppress_entry_signal,
             pending_focus,
@@ -1065,6 +1522,9 @@ impl OmniRaySurface {
     pub fn animate_close(&self, reduced_motion: bool) {
         self.disarm_clear_clip();
         self.disarm_sigkill();
+        self.ocr_gen.set(self.ocr_gen.get().wrapping_add(1));
+        self.ocr_busy_clip_id.set(None);
+        *self.selected_image_bytes.borrow_mut() = None;
         self.file_search_gen.fetch_add(1, Ordering::Relaxed);
         *self.last_file_query.borrow_mut() = None;
         self.file_results.borrow_mut().clear();
@@ -1257,6 +1717,10 @@ impl OmniRaySurface {
 
     pub fn clear_transient_caches(&self) {
         self.disarm_sigkill();
+        self.ocr_gen.set(self.ocr_gen.get().wrapping_add(1));
+        self.ocr_busy_clip_id.set(None);
+        *self.selected_image_bytes.borrow_mut() = None;
+        *self.clip_summaries_cache.borrow_mut() = None;
         self.file_search_gen.fetch_add(1, Ordering::Relaxed);
         *self.last_file_query.borrow_mut() = None;
         self.file_results.borrow_mut().clear();
@@ -1284,6 +1748,18 @@ impl OmniRaySurface {
         }
         self.clear_clip_btn
             .set_visible(new_mode == OmniMode::Clipboard);
+        self.clip_filter_bar
+            .set_visible(new_mode == OmniMode::Clipboard);
+        if reset_query && new_mode == OmniMode::Clipboard {
+            self.clip_category.set(ClipboardCategory::All);
+            for (i, cat) in ClipboardCategory::ALL.into_iter().enumerate() {
+                if cat == ClipboardCategory::All {
+                    self.clip_filter_buttons[i].add_css_class("active");
+                } else {
+                    self.clip_filter_buttons[i].remove_css_class("active");
+                }
+            }
+        }
         if reset_query || new_mode != OmniMode::Clipboard {
             self.disarm_clear_clip();
         }
@@ -1393,6 +1869,7 @@ impl OmniRaySurface {
                             l,
                             now_epoch_ms(),
                             armed_rc.get(),
+                            &tx_c,
                         );
                         *items_rc.borrow_mut() = next_items;
                         if let Some(first_row) = lb_rc.row_at_index(0) {
@@ -1428,7 +1905,8 @@ impl OmniRaySurface {
             self.file_results.borrow_mut().clear();
         }
 
-        let chrome_key = (active_mode, prefix, loc, gap);
+        let clip_cat = self.clip_category.get();
+        let chrome_key = (active_mode, prefix, clip_cat, loc, gap);
         if *self.last_ui_chrome_key.borrow() != Some(chrome_key) {
             *self.last_ui_chrome_key.borrow_mut() = Some(chrome_key);
             self.card.set_spacing(gap);
@@ -1451,11 +1929,31 @@ impl OmniRaySurface {
                     self.mode_buttons[i].remove_css_class("active");
                 }
             }
-            self.hint_label.set_text(tr(
-                loc,
-                "Ctrl+1~4 模式 · > 命令 : 表情 ; 片段 . 文件 ! 进程 · Enter 执行 · Esc 清空或关闭",
-                "Ctrl+1–4 Mode · > Cmd : Emoji ; Snippet . File ! Proc · Enter Run · Esc Clear/Close",
-            ));
+            self.clip_filter_bar
+                .set_visible(active_mode == OmniMode::Clipboard);
+            for (i, cat) in ClipboardCategory::ALL.into_iter().enumerate() {
+                let lbl = clipboard_category_label(cat, loc);
+                self.clip_filter_buttons[i].set_label(lbl);
+                self.clip_filter_buttons[i].set_tooltip_text(Some(lbl));
+                if cat == clip_cat {
+                    self.clip_filter_buttons[i].add_css_class("active");
+                } else {
+                    self.clip_filter_buttons[i].remove_css_class("active");
+                }
+            }
+            self.hint_label.set_text(if active_mode == OmniMode::Clipboard {
+                tr(
+                    loc,
+                    "Ctrl+P 置顶 · Del 删除 · Enter 自动粘贴 · Shift+Enter 仅复制 · Esc 清空或关闭",
+                    "Ctrl+P Pin · Del Delete · Enter Auto-Paste · Shift+Enter Copy · Esc Clear/Close",
+                )
+            } else {
+                tr(
+                    loc,
+                    "Ctrl+1~4 模式 · > 命令 : 表情 ; 片段 . 文件 ! 进程 · Enter 执行 · Esc 清空或关闭",
+                    "Ctrl+1–4 Mode · > Cmd : Emoji ; Snippet . File ! Proc · Enter Run · Esc Clear/Close",
+                )
+            });
             let close_tip = tr(loc, "关闭 (Esc)", "Close (Esc)");
             self.close_btn.set_tooltip_text(Some(close_tip));
             self.close_btn
@@ -1474,22 +1972,33 @@ impl OmniRaySurface {
                 self.clear_clip_btn
                     .update_property(&[gtk4::accessible::Property::Label(clear_tip)]);
             }
-            self.search_entry.set_placeholder_text(Some(tr(
-                loc,
-                "搜索应用、设置与算式；前缀 > 命令  : 表情  ; 片段  . 文件  ! 进程",
-                "Search apps, settings, calc; prefixes: > cmds  : emoji  ; snippets  . files  ! proc",
-            )));
+            self.search_entry.set_placeholder_text(Some(if active_mode == OmniMode::Clipboard {
+                tr(
+                    loc,
+                    "按内容或类型筛选剪贴板历史；点击上方标签切换分类",
+                    "Filter clipboard history by text or MIME; click pills to switch category",
+                )
+            } else {
+                tr(
+                    loc,
+                    "搜索应用、设置与算式；前缀 > 命令  : 表情  ; 片段  . 文件  ! 进程",
+                    "Search apps, settings, calc; prefixes: > cmds  : emoji  ; snippets  . files  ! proc",
+                )
+            }));
         }
 
         let file_gen = self.file_search_gen.load(Ordering::Relaxed);
         let armed_pid = self.sigkill_armed_pid.get();
+        let ocr_busy = self.ocr_busy_clip_id.get();
         let next_key = (
             active_mode,
+            clip_cat,
             q_str.to_string(),
             model.omni_data_gen,
             loc,
             file_gen,
             armed_pid,
+            ocr_busy,
         );
         let prev_key = self.last_render_key.borrow().clone();
         if prev_key.as_ref() == Some(&next_key) {
@@ -1502,19 +2011,56 @@ impl OmniRaySurface {
         }
         let preserve_pos = prev_key
             .as_ref()
-            .is_some_and(|(m, q, _, _, _, _)| *m == active_mode && q == q_str);
+            .is_some_and(|(m, c, q, _, _, _, _, _)| *m == active_mode && *c == clip_cat && q == q_str);
         let prev_idx = self
             .listbox
             .selected_row()
             .and_then(|r| usize::try_from(r.index()).ok());
+        let prev_clip_id = if preserve_pos && active_mode == OmniMode::Clipboard {
+            prev_idx.and_then(|i| match self.items.borrow().get(i) {
+                Some(OmniItem::Clipboard(c)) => Some(c.id),
+                _ => None,
+            })
+        } else {
+            None
+        };
         let prev_scroll = self.list_scroller.vadjustment().value();
         *self.last_render_key.borrow_mut() = Some(next_key);
+
+        // Refresh the lightweight metadata cache ONLY when `model.omni_data_gen` changed so typing
+        // and pill clicks in Clipboard mode issue ZERO extra SQLite queries!
+        if active_mode == OmniMode::Clipboard {
+            let needs_reload = self
+                .clip_summaries_cache
+                .borrow()
+                .as_ref()
+                .is_none_or(|(data_gen, _)| *data_gen != model.omni_data_gen);
+            if needs_reload {
+                let rows = model
+                    .store
+                    .recent_clipboard_summaries(MAX_CLIPBOARD_ENTRIES)
+                    .unwrap_or_default();
+                *self.clip_summaries_cache.borrow_mut() = Some((model.omni_data_gen, rows));
+            }
+        }
 
         let snippets_borrow = self.snippets_cache.borrow();
         let snippets_slice = snippets_borrow.as_deref().unwrap_or(&[]);
         let file_borrow = self.file_results.borrow();
-        let next_items =
-            build_omni_items_with_extras(model, active_mode, q_str, snippets_slice, &file_borrow);
+        let clip_cache_borrow = self.clip_summaries_cache.borrow();
+        let cached_clip_slice = clip_cache_borrow
+            .as_ref()
+            .map(|(_, rows)| rows.as_slice());
+        let next_items = build_omni_items_with_clip_filter(
+            model,
+            active_mode,
+            q_str,
+            snippets_slice,
+            &file_borrow,
+            clip_cat,
+            cached_clip_slice,
+        );
+        drop(clip_cache_borrow);
         drop(file_borrow);
         drop(snippets_borrow);
         self.schedule_lazy_icons_for_items(&next_items);
@@ -1528,6 +2074,7 @@ impl OmniRaySurface {
             loc,
             now_ms,
             armed_pid,
+            &self.ui_tx,
         );
 
         *self.items.borrow_mut() = next_items;
@@ -1535,8 +2082,15 @@ impl OmniRaySurface {
         let mut ctx = self.preview_ctx_base.clone();
         ctx.current_rail_style = self.current_rail_style.get();
         ctx.sigkill_armed_pid = armed_pid;
+        ctx.ocr_busy_clip_id = ocr_busy;
 
-        let target_idx = if preserve_pos {
+        let target_idx = if let Some(cid) = prev_clip_id {
+            self.items
+                .borrow()
+                .iter()
+                .position(|it| matches!(it, OmniItem::Clipboard(c) if c.id == cid))
+                .unwrap_or_else(|| prev_idx.unwrap_or(0))
+        } else if preserve_pos {
             prev_idx.unwrap_or(0)
         } else {
             0
@@ -1547,7 +2101,7 @@ impl OmniRaySurface {
             if let Some(target_row) = self.listbox.row_at_index(clamped_idx as i32) {
                 self.listbox.select_row(Some(&target_row));
             }
-            if preserve_pos {
+            if preserve_pos && prev_clip_id.is_none() {
                 let sc = self.list_scroller.clone();
                 glib::idle_add_local_once(move || {
                     let adj = sc.vadjustment();
@@ -1559,11 +2113,20 @@ impl OmniRaySurface {
                 prev_src.remove();
             }
             let items_b = self.items.borrow();
+            let cached_img_bytes = match items_b.get(clamped_idx) {
+                Some(OmniItem::Clipboard(c)) => self
+                    .selected_image_bytes
+                    .borrow()
+                    .as_ref()
+                    .filter(|(id, _)| *id == c.id)
+                    .map(|(_, b)| b.clone()),
+                _ => None,
+            };
             render_preview_pane(
                 &self.preview_box,
                 items_b.get(clamped_idx),
                 None,
-                None,
+                cached_img_bytes.as_deref(),
                 active_mode,
                 q_str.is_empty(),
                 loc,
@@ -1573,6 +2136,7 @@ impl OmniRaySurface {
                 &ctx,
             );
         } else {
+            *self.selected_image_bytes.borrow_mut() = None;
             if let Some(prev_src) = self.preview_debounce_timer.borrow_mut().take() {
                 prev_src.remove();
             }
@@ -1605,11 +2169,15 @@ impl OmniRaySurface {
         if clip.id != row_id {
             return;
         }
+        if clip.mime_type.starts_with("image/") && payload.len() <= MAX_OCR_IMAGE_BYTES {
+            *self.selected_image_bytes.borrow_mut() = Some((row_id, payload.to_vec()));
+        }
         let q_empty = self.search_entry.text().trim().is_empty();
         let eff_mode = effective_omni_mode(self.mode.get(), self.search_entry.text().trim());
         let mut ctx = self.preview_ctx_base.clone();
         ctx.current_rail_style = self.current_rail_style.get();
         ctx.sigkill_armed_pid = self.sigkill_armed_pid.get();
+        ctx.ocr_busy_clip_id = self.ocr_busy_clip_id.get();
         render_preview_pane(
             &self.preview_box,
             Some(selected),
@@ -2186,5 +2754,152 @@ mod tests {
         assert!(cache.get("app-2").is_none());
         assert_eq!(cache.get(&format!("app-{half}")), Some(&half));
         assert_eq!(cache.get("new-arch-app"), Some(&42));
+    }
+
+    #[test]
+    fn clipboard_2_filter_pills_and_preview_transforms_respect_single_language_and_url_safety() {
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            for cat in ClipboardCategory::ALL {
+                let lbl = clipboard_category_label(cat, loc);
+                assert_eq!(
+                    validate_single_language_copy(loc, lbl),
+                    Ok(()),
+                    "category pill label {lbl:?} failed single-language purity for {loc:?}"
+                );
+            }
+        }
+
+        crate::run_on_gtk_test_thread(|| {
+            if gtk4::init().is_err() {
+                return;
+            }
+            let app = gtk4::Application::builder()
+                .application_id("com.selandianyx.Shell.Clip2Unit")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let store = StateStore::open_in_memory().unwrap();
+            let id_json = store
+                .record_clipboard("text/plain", br#"{"hello":"world"}"#, 100)
+                .unwrap();
+            let id_url = store
+                .record_clipboard("text/plain", b"https://archlinux.org", 200)
+                .unwrap();
+            let id_js = store
+                .record_clipboard("text/plain", b"javascript:alert(1)", 250)
+                .unwrap();
+            let id_img = store
+                .record_clipboard("image/png", b"\x89PNG\r\n\x1a\nfake", 300)
+                .unwrap();
+            store.set_clipboard_pinned(id_json, true).unwrap();
+
+            let model = ShellModel::new(true, store, UserDesktopState::default());
+            let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+            let omni = OmniRaySurface::new(&app, &model, ui_tx);
+
+            // Filter bar hidden in Apps mode, visible in Clipboard mode
+            omni.set_mode_and_reset_query(OmniMode::Apps, true);
+            omni.refresh_results(&model);
+            assert!(!omni.clip_filter_bar.property::<bool>("visible"));
+
+            omni.set_mode_and_reset_query(OmniMode::Clipboard, true);
+            omni.refresh_results(&model);
+            assert!(omni.clip_filter_bar.property::<bool>("visible"));
+
+            // Pinned JSON row floats to index 0
+            assert!(matches!(
+                omni.items.borrow().first(),
+                Some(OmniItem::Clipboard(c)) if c.id == id_json && c.pinned
+            ));
+
+            fn collect_button_labels(w: &gtk4::Widget, out: &mut Vec<String>) {
+                if let Ok(btn) = w.clone().downcast::<gtk4::Button>()
+                    && let Some(lbl) = btn.label()
+                {
+                    out.push(lbl.to_string());
+                }
+                let mut child = w.first_child();
+                while let Some(c) = child {
+                    collect_button_labels(&c, out);
+                    child = c.next_sibling();
+                }
+            }
+
+            // JSON clip shows Copy Plain + Format JSON, NOT Open Link
+            let mut btns_json = Vec::new();
+            collect_button_labels(omni.preview_box.upcast_ref(), &mut btns_json);
+            assert!(btns_json.iter().any(|b| b == "复制纯文本"));
+            assert!(btns_json.iter().any(|b| b == "格式化文本"));
+            assert!(!btns_json.iter().any(|b| b == "打开链接"));
+
+            // Click Links pill -> only id_url shown (javascript: excluded!)
+            omni.clip_filter_buttons[3].emit_clicked();
+            assert_eq!(omni.items.borrow().len(), 1);
+            assert!(matches!(
+                omni.items.borrow()[0],
+                OmniItem::Clipboard(ref c) if c.id == id_url
+            ));
+            let mut btns_link = Vec::new();
+            collect_button_labels(omni.preview_box.upcast_ref(), &mut btns_link);
+            assert!(btns_link.iter().any(|b| b == "打开链接"));
+            assert!(!btns_link.iter().any(|b| b == "格式化文本"));
+
+            // Click Text pill -> javascript: clip is in Text and MUST NOT show Open Link
+            omni.clip_filter_buttons[2].emit_clicked();
+            let js_idx = omni
+                .items
+                .borrow()
+                .iter()
+                .position(|it| matches!(it, OmniItem::Clipboard(c) if c.id == id_js))
+                .expect("javascript: entry stays in Text");
+            let js_item = omni.items.borrow()[js_idx].clone();
+            render_preview_pane(
+                &omni.preview_box,
+                Some(&js_item),
+                None,
+                None,
+                OmniMode::Clipboard,
+                true,
+                UiLocale::ZhCn,
+                &omni.tex_cache,
+                &omni.app_icon_cache.borrow(),
+                &omni.ui_tx,
+                &omni.preview_ctx_base,
+            );
+            let mut btns_js = Vec::new();
+            collect_button_labels(omni.preview_box.upcast_ref(), &mut btns_js);
+            assert!(btns_js.iter().any(|b| b == "复制纯文本"));
+            assert!(!btns_js.iter().any(|b| b == "打开链接"));
+
+            // Click Images pill -> only id_img shown with Extract Text button
+            omni.clip_filter_buttons[4].emit_clicked();
+            assert_eq!(omni.items.borrow().len(), 1);
+            assert!(matches!(
+                omni.items.borrow()[0],
+                OmniItem::Clipboard(ref c) if c.id == id_img
+            ));
+            let mut btns_img = Vec::new();
+            collect_button_labels(omni.preview_box.upcast_ref(), &mut btns_img);
+            assert!(btns_img.iter().any(|b| b == "提取文字"));
+        });
+    }
+
+    #[test]
+    fn clipboard_ctrl_p_handles_pin_sorting_and_clear_unpinned_preserves_pinned_rows() {
+        let store = StateStore::open_in_memory().unwrap();
+        let id_old = store
+            .record_clipboard("text/plain", b"keep-me", 100)
+            .unwrap();
+        let _id_new = store
+            .record_clipboard("text/plain", b"drop-me", 500)
+            .unwrap();
+        assert!(store.set_clipboard_pinned(id_old, true).unwrap());
+        let rows = store.recent_clipboard_summaries(10).unwrap();
+        assert_eq!(rows[0].id, id_old);
+        assert!(rows[0].pinned);
+        assert_eq!(store.clear_unpinned_clipboard().unwrap(), 1);
+        let remaining = store.recent_clipboard_summaries(10).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, id_old);
     }
 }

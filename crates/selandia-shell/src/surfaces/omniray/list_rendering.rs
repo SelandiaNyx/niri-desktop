@@ -29,6 +29,9 @@ use selandia_sys::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::clipboard_ops::{
+    extract_safe_http_url, format_json_pretty, open_http_url_detached, transform_to_plain_text,
+};
 use super::power_modes::{format_rss_human, open_path_detached};
 use super::query_engine::{
     BoundedIconCache, OmniItem, TextureLruCache, format_relative_time, resolve_window_icon,
@@ -42,15 +45,18 @@ use crate::surfaces::{clear_box_children, clear_listbox_rows};
 pub(crate) struct OmniPreviewCtx {
     pub current_rail_style: RailStyle,
     pub sigkill_armed_pid: Option<i32>,
+    pub ocr_busy_clip_id: Option<i64>,
     pub on_snippet_copy: Rc<dyn Fn(String, String)>,
     pub on_snippet_cmd: Rc<dyn Fn(SnippetCommand)>,
     pub on_process_signal: Rc<dyn Fn(i32, String, bool)>,
+    pub on_image_ocr: Rc<dyn Fn(i64)>,
 }
 
 const MAX_CODE_PREVIEW_CHARS: usize = 3072;
 const APP_ICON_CACHE_SIZE: i32 = 48;
 
 /// Populate `listbox` with row widgets matching `items` in strict single-language `locale`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn populate_omni_listbox(
     listbox: &gtk4::ListBox,
     items: &[OmniItem],
@@ -59,6 +65,7 @@ pub(crate) fn populate_omni_listbox(
     locale: UiLocale,
     now_ms: i64,
     sigkill_armed_pid: Option<i32>,
+    tx: &UnboundedSender<UiEvent>,
 ) {
     clear_listbox_rows(listbox);
     let locale_code = locale.as_code();
@@ -137,7 +144,7 @@ pub(crate) fn populate_omni_listbox(
                 } else {
                     format_relative_time(clip.updated_at_ms, now_ms, locale)
                 };
-                (icon, label, clip_tag, None, false)
+                (icon, label, clip_tag, None, clip.pinned)
             }
             OmniItem::Window(win) => {
                 user_content_title = true;
@@ -290,6 +297,32 @@ pub(crate) fn populate_omni_listbox(
         title_lbl.set_tooltip_text(Some(&primary));
 
         hbox.append(&title_lbl);
+        if let OmniItem::Clipboard(clip) = item {
+            let pin_toggle = gtk4::Button::from_icon_name("view-pin-symbolic");
+            pin_toggle.add_css_class("nyx-icon-btn");
+            if clip.pinned {
+                pin_toggle.add_css_class("active");
+            }
+            pin_toggle.set_focus_on_click(false);
+            pin_toggle.set_cursor_from_name(Some("pointer"));
+            let pin_tip = if clip.pinned {
+                tr(locale, "取消置顶", "Unpin")
+            } else {
+                tr(locale, "置顶", "Pin")
+            };
+            pin_toggle.set_tooltip_text(Some(pin_tip));
+            pin_toggle.update_property(&[gtk4::accessible::Property::Label(pin_tip)]);
+            let row_id = clip.id;
+            let next_pin = !clip.pinned;
+            let tx_pin = tx.clone();
+            pin_toggle.connect_clicked(move |_| {
+                let _ = tx_pin.send(UiEvent::TogglePinClipboard {
+                    row_id,
+                    pinned: next_pin,
+                });
+            });
+            hbox.append(&pin_toggle);
+        }
         if !badge.is_empty() {
             let badge_lbl = gtk4::Label::new(Some(&badge));
             badge_lbl.add_css_class("nyx-keycap");
@@ -535,6 +568,8 @@ pub(crate) fn render_preview_pane(
             meta_lbl.set_halign(gtk4::Align::Start);
             preview_box.append(&meta_lbl);
 
+            let mut transform_row: Option<gtk4::Box> = None;
+
             if clip.mime_type.starts_with("image/") {
                 let cached = tex_cache.borrow_mut().get(clip.id);
                 if let Some(tex) = cached {
@@ -577,6 +612,33 @@ pub(crate) fn render_preview_pane(
                         preview_box.append(&loading);
                     }
                 }
+
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                let busy = ctx.ocr_busy_clip_id == Some(clip.id);
+                let ocr_btn = gtk4::Button::with_label(if busy {
+                    tr(locale, "正在识别…", "Scanning…")
+                } else {
+                    tr(locale, "提取文字", "Extract Text")
+                });
+                ocr_btn.add_css_class("nyx-action-btn");
+                ocr_btn.set_hexpand(true);
+                ocr_btn.set_focus_on_click(false);
+                ocr_btn.set_sensitive(!busy);
+                ocr_btn.set_cursor_from_name(Some(if busy { "progress" } else { "pointer" }));
+                let ocr_tip = tr(
+                    locale,
+                    "使用本地离线 tesseract 提取图像文字并复制",
+                    "Extract text offline with local tesseract and copy",
+                );
+                ocr_btn.set_tooltip_text(Some(ocr_tip));
+                ocr_btn.update_property(&[gtk4::accessible::Property::Label(ocr_tip)]);
+                let clip_id = clip.id;
+                let on_ocr = Rc::clone(&ctx.on_image_ocr);
+                ocr_btn.connect_clicked(move |_| {
+                    on_ocr(clip_id);
+                });
+                row.append(&ocr_btn);
+                transform_row = Some(row);
             } else {
                 let fetched_owned: Option<Vec<u8>> =
                     if loaded_payload.is_some() || clip.payload_len > 32 * 1024 {
@@ -597,6 +659,12 @@ pub(crate) fn render_preview_pane(
                             std::borrow::Cow::Borrowed(clip.text_preview.as_deref().unwrap_or("")),
                             clip.payload_len,
                         )
+                    };
+                let full_text_for_transform: std::borrow::Cow<'_, str> =
+                    if let Some(raw_bytes) = bytes_opt {
+                        String::from_utf8_lossy(raw_bytes)
+                    } else {
+                        std::borrow::Cow::Borrowed(lossy.as_ref())
                     };
                 let sampled_lines = lossy.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
                 let line_suffix = if total_len > lossy.len() { "+" } else { "" };
@@ -641,6 +709,117 @@ pub(crate) fn render_preview_pane(
                 code_lbl.set_wrap_mode(pango::WrapMode::WordChar);
                 scroller.set_child(Some(&code_lbl));
                 preview_box.append(&scroller);
+
+                if !full_text_for_transform.trim().is_empty() {
+                    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+
+                    // Compute bounded JSON & URL predicates BEFORE moving `full_text_for_transform`.
+                    let maybe_pretty_json = format_json_pretty(&full_text_for_transform);
+                    let maybe_safe_url = extract_safe_http_url(&full_text_for_transform);
+
+                    // 1. Copy Plain (strip basic HTML tags, collapse whitespace lazily on click)
+                    let plain_btn = gtk4::Button::with_label(tr(
+                        locale,
+                        "复制纯文本",
+                        "Copy Plain",
+                    ));
+                    plain_btn.add_css_class("nyx-action-btn");
+                    plain_btn.set_hexpand(true);
+                    plain_btn.set_focus_on_click(false);
+                    plain_btn.set_cursor_from_name(Some("pointer"));
+                    let plain_tip = tr(
+                        locale,
+                        "移除网页标签与多余空白后复制",
+                        "Strip basic tags, collapse whitespace, and copy",
+                    );
+                    plain_btn.set_tooltip_text(Some(plain_tip));
+                    plain_btn.update_property(&[gtk4::accessible::Property::Label(plain_tip)]);
+                    let raw_for_plain = full_text_for_transform.into_owned();
+                    let plain_toast = tr(
+                        locale,
+                        "已复制纯文本",
+                        "Copied plain text",
+                    )
+                    .to_string();
+                    let tx_plain = tx.clone();
+                    plain_btn.connect_clicked(move |_| {
+                        let plain_out = transform_to_plain_text(&raw_for_plain);
+                        let _ = tx_plain.send(UiEvent::CopyPlainText {
+                            text: plain_out,
+                            toast_label: Some(plain_toast.clone()),
+                        });
+                    });
+                    row.append(&plain_btn);
+
+                    // 2. Format JSON (only when payload is valid JSON)
+                    if let Some(pretty_json) = maybe_pretty_json {
+                        let json_btn = gtk4::Button::with_label(tr(
+                            locale,
+                            "格式化文本",
+                            "Format JSON",
+                        ));
+                        json_btn.add_css_class("nyx-action-btn");
+                        json_btn.set_hexpand(true);
+                        json_btn.set_focus_on_click(false);
+                        json_btn.set_cursor_from_name(Some("pointer"));
+                        let json_tip = tr(
+                            locale,
+                            "美化缩进并复制结构化数据",
+                            "Pretty-print JSON and copy",
+                        );
+                        json_btn.set_tooltip_text(Some(json_tip));
+                        json_btn.update_property(&[gtk4::accessible::Property::Label(json_tip)]);
+                        let json_toast = tr(
+                            locale,
+                            "已复制格式化结果",
+                            "Copied formatted JSON",
+                        )
+                        .to_string();
+                        let tx_json = tx.clone();
+                        json_btn.connect_clicked(move |_| {
+                            let _ = tx_json.send(UiEvent::CopyPlainText {
+                                text: pretty_json.clone(),
+                                toast_label: Some(json_toast.clone()),
+                            });
+                        });
+                        row.append(&json_btn);
+                    }
+
+                    // 3. Open Link (strictly http:// or https:// ONLY)
+                    if let Some(safe_url) = maybe_safe_url {
+                        let open_btn = gtk4::Button::with_label(tr(
+                            locale,
+                            "打开链接",
+                            "Open Link",
+                        ));
+                        open_btn.add_css_class("nyx-action-btn");
+                        open_btn.set_hexpand(true);
+                        open_btn.set_focus_on_click(false);
+                        open_btn.set_cursor_from_name(Some("pointer"));
+                        let open_tip = tr(
+                            locale,
+                            "使用默认浏览器安全打开网页链接",
+                            "Open HTTP/HTTPS link safely in default browser",
+                        );
+                        open_btn.set_tooltip_text(Some(open_tip));
+                        open_btn.update_property(&[gtk4::accessible::Property::Label(open_tip)]);
+                        let tx_open = tx.clone();
+                        open_btn.connect_clicked(move |_| {
+                            let _ = tx_open.send(UiEvent::Surface {
+                                surface: ShellSurface::Launcher,
+                                action: SurfaceAction::Close,
+                            });
+                            open_http_url_detached(safe_url.clone());
+                        });
+                        row.append(&open_btn);
+                    }
+
+                    transform_row = Some(row);
+                }
+            }
+
+            if let Some(tr_row) = transform_row {
+                preview_box.append(&tr_row);
             }
 
             let paste_btn = gtk4::Button::with_label(tr(
