@@ -1,6 +1,10 @@
 #!/bin/sh
+# Selandia Nyx · Fast POSIX Dispatcher for `selandia-ctl`
+# Responsibility: Resolves and `exec`s `selandia-ctl` via SELANDIA_CTL_BIN, $XDG_BIN_HOME,
+#   workspace target/{release,debug}, or PATH (<0.2ms fast path, zero Bash startup overhead).
+# Boundary: Keybind launcher shim only; never modifies configs or spawns background daemons.
+# Safety: Uses `set -eu` and quoted expansions to handle spaces/apostrophes in repo paths safely.
 set -eu
-# Ultra-thin POSIX exec wrapper (<0.2ms fast path, zero bash startup overhead).
 bin_home="${XDG_BIN_HOME:-$HOME/.local/bin}"
 if [ -n "${SELANDIA_CTL_BIN:-}" ] && [ -x "${SELANDIA_CTL_BIN}" ]; then
     exec "${SELANDIA_CTL_BIN}" "$@"

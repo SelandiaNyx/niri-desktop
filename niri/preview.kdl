@@ -17,6 +17,10 @@ hotkey-overlay { skip-at-startup; }
 // Match 1.25x integer-aligned spatial grid inside nested winit window
 output "winit" { scale 1.25; }
 
+// Nested winit maps Mod -> Alt, which collides Mod+Tab (toggle-overview) with recent-windows Alt+Tab.
+// Disable recent-windows inside isolated nested previews so Alt+Tab deterministically toggles overview.
+recent-windows { off; }
+
 binds {
     Ctrl+Alt+Escape repeat=false hotkey-overlay-title="退出嵌套预览" { quit skip-confirmation=true; }
 }

@@ -1,0 +1,13 @@
+# Selandia Niri · Optional Intel `xe` VRR EBUSY Match Rules (Template)
+# Responsibility: Copy to `niri/conf/xe-vrr-matches.conf` (git-ignored) and uncomment/add
+#   Niri `match ...` lines for fullscreen apps that hit DRM page-flip EBUSY stalls under
+#   Intel `xe` VRR. `tools/niri-render-guard.sh` wraps these lines in a `window-rule` with
+#   `variable-refresh-rate false` inside `conf/render-guard.kdl` ONLY when the active primary
+#   display driver is `xe` and `SELANDIA_DISABLE_XE_VRR_QUIRK != 1`.
+# Does NOT touch: `conf/window-rules-games.kdl`, `conf/custom-window-rules.kdl`, or non-`xe` GPUs.
+# Fault-isolation boundary: Blank lines, `#` comments, and `//` comments are ignored; only lines
+#   beginning with `match ` are accepted so malformed entries cannot break KDL parsing.
+#
+# Examples:
+# match app-id=r#"^(cs2|gamescope)$"#
+# match app-id=r#"^steam$"# title=r#"^(Steam Big Picture Mode)$"#

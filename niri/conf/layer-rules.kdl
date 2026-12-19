@@ -19,8 +19,8 @@ layer-rule {
     }
 }
 
-// Embed native wallpaper daemon (`selandia-wallpaperd`) & GTK4 crossfade layers inside Niri Overview backdrop
+// Embed native wallpaper daemon (`selandia-wallpaperd`) layer inside Niri Overview backdrop
 layer-rule {
-    match namespace="^(selandia-wallpaper|selandia-wallpaper-crossfade)$"
+    match namespace="^selandia-wallpaper$"
     place-within-backdrop true
 }

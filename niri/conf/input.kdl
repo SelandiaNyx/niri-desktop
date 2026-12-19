@@ -22,7 +22,9 @@ input {
 }
 
 cursor {
-    xcursor-theme "Bibata-Modern-Classic"
+    // Use Adwaita (shipped via official `adwaita-cursors`, pulled in by `gtk4`) as universal default;
+    // override via Selandia Studio Domain 1 once custom cursor themes (e.g. Bibata) are installed.
+    xcursor-theme "Adwaita"
     xcursor-size 24
     // 注意：部分 Wine 原生 Wayland 游戏在启用 hide-when-typing 时可能出现视角跳变，可在控制中心桌面设置关闭。
     hide-when-typing

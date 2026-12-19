@@ -19,6 +19,18 @@ dry_run=false
 config_path="${XDG_CONFIG_HOME:-$HOME/.config}/niri/conf/render-guard.kdl"
 guard_tmp_file=""
 
+# Resolve shared GPU topology helper through symlinks (matches niri/scripts/gpu-run).
+SCRIPT_SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(dirname -- "${SCRIPT_SELF}")"
+# shellcheck source=lib-gpu-topology.sh
+if [[ -r "${SCRIPT_DIR}/lib-gpu-topology.sh" ]]; then
+    source "${SCRIPT_DIR}/lib-gpu-topology.sh"
+else
+    printf 'niri-render-guard warning: missing shared helper %s/lib-gpu-topology.sh\n' "${SCRIPT_DIR}" >&2
+    exit 0
+fi
+
+# shellcheck disable=SC2329 # invoked indirectly via trap EXIT INT TERM
 cleanup_guard_tmp() {
     if [[ -n "${guard_tmp_file}" && -e "${guard_tmp_file}" ]]; then
         rm -f -- "${guard_tmp_file}" 2>/dev/null || true
@@ -55,135 +67,86 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-read_first_line() {
-    local f="$1"
-    local v=""
-    if [[ -r "${f}" ]]; then
-        IFS= read -r v < "${f}" || true
-    fi
-    printf '%s' "${v}"
-}
-
-# Sets CLASSIFIED_GPU_IS_IGPU to 1 (integrated) or 0 (discrete) without waking runtime-suspended GPUs.
-CLASSIFIED_GPU_IS_IGPU=0
-classify_pci_gpu_kind() {
-    local slot="$1"
-    local sys_dev="$2"
-    local vendor_lower="$3"
-    local device_lower="$4"
-    local drv_name="$5"
-    local pci_root="$6"
-
-    CLASSIFIED_GPU_IS_IGPU=0
-
-    # NVIDIA GPUs (`nvidia` / `nouveau`) on x86_64 are always discrete.
-    if [[ "${vendor_lower}" == "0x10de" || "${drv_name}" == "nvidia" || "${drv_name}" == "nouveau" ]]; then
-        return 0
-    fi
-
-    local bdf_rest domain bus bus_lower dev_fn dev bdf_prefix slot_lower
-    bdf_rest="${slot#*:}"
-    domain="${slot%%:*}"
-    bus="${bdf_rest%%:*}"
-    bus_lower="${bus,,}"
-    dev_fn="${bdf_rest#*:}"
-    dev="${dev_fn%%.*}"
-    bdf_prefix="${domain}:${bus}:${dev}."
-    slot_lower="${slot,,}"
-
-    local real_dev parent_dir parent_name parent_class parent_vendor on_root_bus
-    real_dev="$(readlink -f -- "${sys_dev}" 2>/dev/null || printf '%s' "${sys_dev}")"
-    parent_dir="${real_dev%/*}"
-    parent_name="${parent_dir##*/}"
-    parent_class="$(read_first_line "${parent_dir}/class")"
-    parent_vendor="$(read_first_line "${parent_dir}/vendor")"
-    parent_vendor="${parent_vendor,,}"
-    on_root_bus=0
-    if [[ -z "${parent_class}" && "${parent_name}" == pci* ]]; then
-        on_root_bus=1
-    fi
-
-    local max_link_width max_link_speed cur_link_speed integrated_link
-    max_link_width="$(read_first_line "${real_dev}/max_link_width")"
-    max_link_speed="$(read_first_line "${real_dev}/max_link_speed")"
-    cur_link_speed="$(read_first_line "${real_dev}/current_link_speed")"
-    integrated_link=0
-    if [[ "${max_link_width}" == "0" || "${max_link_width}" == "255" ]]; then
-        integrated_link=1
-    elif [[ "${max_link_speed,,}" == "unknown" && "${cur_link_speed,,}" == "unknown" ]]; then
-        integrated_link=1
-    fi
-
-    # Intel (`0x8086`): integrated processor graphics (`i915` or `xe`) sit on bus `00` / root complex;
-    # discrete Intel Arc GPUs always sit behind PCIe bridges on non-`00` buses.
-    if [[ "${vendor_lower}" == "0x8086" ]]; then
-        if [[ "${bus_lower}" == "00" ]] || (( on_root_bus == 1 || integrated_link == 1 )); then
-            CLASSIFIED_GPU_IS_IGPU=1
-        fi
-        return 0
-    fi
-
-    # AMD (`0x1002` / `amdgpu` / `radeon`): handle Ryzen APUs on non-`00` buses with >2GiB UMA carveout.
-    if [[ "${vendor_lower}" == "0x1002" || "${drv_name}" == "amdgpu" || "${drv_name}" == "radeon" ]]; then
-        if [[ "${bus_lower}" == "00" ]] || (( on_root_bus == 1 )); then
-            CLASSIFIED_GPU_IS_IGPU=1
-            return 0
-        fi
-
-        # Modern Ryzen APUs share `<domain>:<bus>:<dev>.*` behind an internal NBIO bridge with `0x1022`
-        # SoC functions (PSP/CCP, USB xHCI, ACP, Azalia Audio), regardless of bus number or VRAM carveout.
-        local sib sib_base sib_vendor
-        for sib in "${parent_dir}/${bdf_prefix}"* "${pci_root}/${bdf_prefix}"*; do
-            [[ -d "${sib}" ]] || continue
-            sib_base="${sib##*/}"
-            [[ "${sib_base,,}" == "${slot_lower}" ]] && continue
-            sib_vendor="$(read_first_line "${sib}/vendor")"
-            if [[ "${sib_vendor,,}" == "0x1022" ]]; then
-                CLASSIFIED_GPU_IS_IGPU=1
-                return 0
-            fi
-        done
-
-        # Direct child of AMD internal NBIO bridge (`0000:00:07.*` / `0000:00:08.*`).
-        if [[ "${parent_vendor}" == "0x1022" && "${parent_name,,}" =~ ^[0-9a-f]{4,8}:00:0[78]\.[0-7]$ ]]; then
-            CLASSIFIED_GPU_IS_IGPU=1
-            return 0
-        fi
-
-        if (( integrated_link == 1 )); then
-            CLASSIFIED_GPU_IS_IGPU=1
-            return 0
-        fi
-
-        # Explicit discrete GPU hardware proof prevents misclassifying 2GiB dGPUs or high-RAM setups.
-        local vram_vendor
-        vram_vendor="$(read_first_line "${real_dev}/mem_info_vram_vendor")"
-        if [[ "${parent_vendor}" == "0x1002" ]] || [[ -n "${vram_vendor}" && "${vram_vendor,,}" != "unknown" ]] || [[ -e "${real_dev}/pcie_bw" || -e "${real_dev}/pp_dpm_pcie" ]]; then
-            return 0
-        fi
-
-        case "${device_lower}" in
-            0x15dd|0x15d8|0x1636|0x1638|0x164c|0x163f|0x1435|0x1681|0x1506|0x15bf|0x15c8|0x164e|0x13c0|0x150e|0x1114|0x1586)
-                CLASSIFIED_GPU_IS_IGPU=1
-                return 0
-                ;;
-        esac
-
-        local vram_raw gtt_raw
-        vram_raw="$(read_first_line "${real_dev}/mem_info_vram_total")"
-        gtt_raw="$(read_first_line "${real_dev}/mem_info_gtt_total")"
-        if [[ "${vram_raw}" =~ ^[0-9]+$ ]] && (( vram_raw > 0 )); then
-            if (( vram_raw <= 2147483648 )); then
-                CLASSIFIED_GPU_IS_IGPU=1
-            elif [[ "${gtt_raw}" =~ ^[0-9]+$ ]] && (( gtt_raw > 0 && vram_raw <= gtt_raw )) && [[ -z "${parent_vendor}" || "${parent_vendor}" == "0x1022" ]]; then
-                CLASSIFIED_GPU_IS_IGPU=1
-            fi
-        fi
-        return 0
-    fi
-
-    if [[ "${bus_lower}" == "00" ]]; then
-        CLASSIFIED_GPU_IS_IGPU=1
+# Read optional user/local `xe-vrr-matches.conf` match lines without hardcoding personal game titles.
+# Enforces quote/raw-string-aware lexical safety (only single-line `match ...` statements with
+# balanced quotes and zero `{`, `}`, `;`, `/*`, `*/`, or `//` outside quotes) so malformed entries
+# cannot break out of the surrounding `window-rule { ... }` block or markers.
+collect_xe_vrr_match_lines() {
+    local matches_file="$1"
+    [[ -f "${matches_file}" && -r "${matches_file}" ]] || return 0
+    if command -v awk >/dev/null 2>&1; then
+        LC_ALL=C awk '
+            {
+                s = $0
+                sub(/\r$/, "", s)
+                sub(/^[[:space:]]+/, "", s)
+                sub(/[[:space:]]+$/, "", s)
+                if (s == "" || s ~ /^#/ || s ~ /^\/\//) next
+                if (s !~ /^match[[:space:]]+/) {
+                    printf "niri-render-guard warning: ignoring non-match line %d in xe-vrr-matches.conf\n", NR > "/dev/stderr"
+                    next
+                }
+                n = length(s)
+                in_dq = 0
+                in_raw = 0
+                raw_hashes = 0
+                bad = 0
+                i = 1
+                while (i <= n) {
+                    c = substr(s, i, 1)
+                    c2 = (i < n) ? substr(s, i, 2) : ""
+                    if (in_raw) {
+                        if (c == "\"") {
+                            ok_end = 1
+                            if (i + raw_hashes <= n) {
+                                for (h = 1; h <= raw_hashes; h++) {
+                                    if (substr(s, i + h, 1) != "#") { ok_end = 0; break }
+                                }
+                            } else {
+                                ok_end = 0
+                            }
+                            if (ok_end) {
+                                in_raw = 0
+                                i += 1 + raw_hashes
+                                continue
+                            }
+                        }
+                        i++
+                        continue
+                    }
+                    if (in_dq) {
+                        if (c == "\\" && i < n) { i += 2; continue }
+                        if (c == "\"") { in_dq = 0 }
+                        i++
+                        continue
+                    }
+                    prev_c = (i > 1) ? substr(s, i - 1, 1) : ""
+                    if (prev_c !~ /[A-Za-z0-9_]/ && (c == "r" || c == "#")) {
+                        raw_pfx = (c == "r") ? 1 : 0
+                        k = i + raw_pfx
+                        h = 0
+                        while (k + h <= n && substr(s, k + h, 1) == "#") h++
+                        if (((raw_pfx == 1 && h >= 1) || (raw_pfx == 0 && h >= 1)) && k + h <= n && substr(s, k + h, 1) == "\"") {
+                            in_raw = 1
+                            raw_hashes = h
+                            i = k + h + 1
+                            continue
+                        }
+                    }
+                    if (c == "\"") { in_dq = 1; i++; continue }
+                    if (c == "{" || c == "}" || c == ";" || c2 == "/*" || c2 == "*/" || c2 == "//") {
+                        bad = 1
+                        break
+                    }
+                    i++
+                }
+                if (bad || in_dq || in_raw) {
+                    printf "niri-render-guard warning: ignoring malformed match line %d in xe-vrr-matches.conf\n", NR > "/dev/stderr"
+                    next
+                }
+                printf "    %s\n", s
+            }
+        ' "${matches_file}"
     fi
 }
 
@@ -287,12 +250,12 @@ guard_main() {
 
             sys_dev="${pci_sysfs_dir}/${slot}"
             [[ -d "${sys_dev}" ]] || continue
-            pci_class="$(read_first_line "${sys_dev}/class")"
+            pci_class="$(read_sysfs_line "${sys_dev}/class")"
             if [[ -n "${pci_class}" && "${pci_class}" != 0x03* ]]; then
                 continue
             fi
-            vendor="$(read_first_line "${sys_dev}/vendor")"
-            device="$(read_first_line "${sys_dev}/device")"
+            vendor="$(read_sysfs_line "${sys_dev}/vendor")"
+            device="$(read_sysfs_line "${sys_dev}/device")"
 
             drv_name=""
             if [[ -L "${sys_dev}/driver" ]]; then
@@ -303,7 +266,7 @@ guard_main() {
             connected=0
             for status_file in "${sys_dev}"/drm/card*/card*-*/status; do
                 [[ -r "${status_file}" ]] || continue
-                if [[ "$(read_first_line "${status_file}")" == "connected" ]]; then
+                if [[ "$(read_sysfs_line "${status_file}")" == "connected" ]]; then
                     connected=1
                     break
                 fi
@@ -412,20 +375,40 @@ guard_main() {
     fi
 
     # Optional driver-scoped Intel `xe` VRR workaround (DRM Page flip busy / EBUSY).
-    # Automatically omitted on AMD (`amdgpu`), NVIDIA (`nvidia`/`nouveau`), Intel `i915`, etc.
-    # Can be explicitly opted out once upstream fixes xe VRR via SELANDIA_DISABLE_XE_VRR_QUIRK=1.
+    # No personal game list is hardcoded here; hosts experiencing `xe` VRR EBUSY can populate
+    # optional `conf/xe-vrr-matches.conf` (see `xe-vrr-matches.conf.example`), or opt out anytime
+    # via SELANDIA_DISABLE_XE_VRR_QUIRK=1.
     local xe_quirk_block=""
+    local xe_matches_file xe_match_lines candidate_quirk quirk_valid
     if [[ "${display_driver}" == "xe" && "${SELANDIA_DISABLE_XE_VRR_QUIRK:-0}" != "1" ]]; then
-        xe_quirk_block=$'\n'"// 仅在检测到主显示显卡使用 Intel xe 驱动时注入：规避 DRM Page flip busy (EBUSY) 卡顿。
-window-rule {
-    match app-id=r#\"^(steam_app_0|steam_app_default)\$\"# title=\"^AzurPromilia\$\"
-    match app-id=r#\"^azurpromilia\\.exe\$\"#
-    match app-id=r#\"^NTEGame\\.exe\$\"#
-    match app-id=r#\"^(cs2|gamescope)\$\"#
-    match app-id=r#\"^skyrimse\\.exe\$\"# title=r#\"^Skyrim Special Edition\$\"#
-    match app-id=r#\"^steam\$\"# title=r#\"^(Steam Big Picture Mode|Steam 大屏幕模式)\$\"#
+        xe_matches_file="$(dirname -- "${real_path}")/xe-vrr-matches.conf"
+        xe_match_lines="$(collect_xe_vrr_match_lines "${xe_matches_file}")"
+        if [[ -n "${xe_match_lines}" ]]; then
+            candidate_quirk="window-rule {
+${xe_match_lines}
     variable-refresh-rate false
 }"
+            quirk_valid=1
+            if command -v niri >/dev/null 2>&1; then
+                guard_tmp_file="$(mktemp "${TMPDIR:-/tmp}/selandia-xe-quirk.XXXXXX.kdl")" || quirk_valid=0
+                if (( quirk_valid == 1 )); then
+                    if printf '%s\n' "${candidate_quirk}" > "${guard_tmp_file}"; then
+                        if ! timeout --kill-after=2s 5s niri validate -c "${guard_tmp_file}" >/dev/null 2>&1; then
+                            printf 'niri-render-guard warning: xe-vrr-matches.conf failed niri validate; omitting xe VRR quirk while preserving render-drm-device.\n' >&2
+                            quirk_valid=0
+                        fi
+                    else
+                        quirk_valid=0
+                    fi
+                    rm -f -- "${guard_tmp_file}" 2>/dev/null || true
+                    guard_tmp_file=""
+                fi
+            fi
+            if (( quirk_valid == 1 )); then
+                xe_quirk_block=$'\n'"// 仅在检测到主显示显卡使用 Intel xe 驱动且存在 xe-vrr-matches.conf 时注入：规避 DRM Page flip busy (EBUSY) 卡顿。
+${candidate_quirk}"
+            fi
+        fi
     fi
 
     local new_block

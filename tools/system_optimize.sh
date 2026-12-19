@@ -62,8 +62,10 @@ if ! command -v pacman >/dev/null 2>&1; then
     exit 0
 fi
 
-# Superseded by selandia-shell, selandia-studio, selandia-ctl, selandia-lock, and selandia-wayland
-# Note: grim/slurp are actively required for OCR & region capture; swaylock is tracked separately as an emergency fallback.
+# Superseded by selandia-shell, selandia-studio, selandia-ctl, selandia-lock, and selandia-wayland.
+# Note: `bluez-utils` (`bluetoothctl`) and `brightnessctl` (laptop backlight fallback) are actively used by
+# bootstrap/Studio and are NOT obsolete. `grim`/`slurp`/`satty` are optional legacy capture/annotation
+# fallbacks when native `selandia-capture` is absent; `swaylock` is tracked separately as an emergency lock fallback.
 OBSOLETE_CANDIDATES=(
     eww
     gtk-layer-shell
@@ -83,8 +85,6 @@ OBSOLETE_CANDIDATES=(
     pavucontrol
     pavucontrol-qt
     playerctl
-    bluez-utils
-    brightnessctl
     hyprpicker
     nwg-displays
 )
@@ -93,6 +93,7 @@ FALLBACK_CANDIDATES=(
     swaylock
 )
 
+# Optional official Arch enhancers (`satty`: legacy annotation fallback; `lsp-plugins-lv2`: optional PipeWire/EasyEffects EQ).
 BOOST_PACKAGES=(
     power-profiles-daemon
     scx-scheds

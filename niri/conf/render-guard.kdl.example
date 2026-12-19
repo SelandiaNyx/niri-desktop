@@ -1,0 +1,21 @@
+// Selandia Niri · Auto-Managed GPU Render Guard & Driver Quirk Isolation (Template)
+// Responsibility: Reference template for git-ignored `niri/conf/render-guard.kdl`, which is
+//   automatically generated and maintained by `tools/niri-render-guard.sh` (via systemd
+//   `ExecStartPre` on `niri.service`) before Niri reads `config.kdl`.
+// Does NOT touch: User manual overrides (`conf/local.kdl`), Studio custom keybinds
+//   (`conf/custom-binds.kdl`), or universal game rules (`conf/window-rules-games.kdl`).
+// Fault-isolation boundary: Safe to delete or omit on any x86_64 Arch host; when absent,
+//   Niri falls back to native automatic GPU render-node selection.
+//
+// Optional driver-scoped Intel `xe` VRR workaround:
+//   Create optional `niri/conf/xe-vrr-matches.conf` (see `xe-vrr-matches.conf.example`)
+//   with `match ...` lines; `niri-render-guard.sh` injects them only when the active primary
+//   display driver is `xe` and `SELANDIA_DISABLE_XE_VRR_QUIRK!=1`.
+
+// BEGIN SELANDIA-RENDER-GUARD
+// Single-GPU or fresh host default: let Niri auto-select the DRM render device.
+// On multi-GPU hosts, `niri-render-guard.sh` populates:
+// debug {
+//     render-drm-device "/dev/dri/by-path/pci-<DOMAIN>:<BUS>:<DEV>.<FN>-render"
+// }
+// END SELANDIA-RENDER-GUARD

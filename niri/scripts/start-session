@@ -89,11 +89,17 @@ timeout --kill-after=2s 5s systemctl --user stop "${legacy_units[@]}" >/dev/null
 timeout --kill-after=2s 5s systemctl --user reset-failed "${legacy_units[@]}" >/dev/null 2>&1 || true
 
 # Avoid Requisite/graphical-session.target boot race when spawn-sh-at-startup runs before READY=1 completes.
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+# Poll up to 5s (50 * 0.1s) for slower/encrypted boots or heavy ExecStartPre settling, warning if timed out.
+target_ready=0
+for _ in $(seq 1 50); do
     if timeout --kill-after=2s 2s systemctl --user is-active --quiet graphical-session.target; then
+        target_ready=1
         break
     fi
     sleep 0.1
 done
+if (( target_ready == 0 )); then
+    printf 'selandia start-session: warning: graphical-session.target still inactive after 5s; proceeding to start selandia-niri.target.\n' >&2
+fi
 
 exec systemctl --user start selandia-niri.target

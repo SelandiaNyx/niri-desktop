@@ -18,14 +18,16 @@ Usage: gpu-run <igpu|dgpu|auto|pci-0000:xx:xx.x> [--] <command> [args...]
 EOF
 }
 
-read_sysfs_line() {
-    local file="$1"
-    local val=""
-    if [[ -r "${file}" ]]; then
-        IFS= read -r val < "${file}" || true
-    fi
-    printf '%s' "${val}"
-}
+# Resolve shared GPU topology classifier through symlinks (e.g. ~/.config/niri/scripts/gpu-run).
+SCRIPT_SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(dirname -- "${SCRIPT_SELF}")"
+GPU_TOPOLOGY_LIB="${SCRIPT_DIR}/../../tools/lib-gpu-topology.sh"
+if [[ ! -r "${GPU_TOPOLOGY_LIB}" ]]; then
+    printf 'gpu-run: missing shared helper %s\n' "${GPU_TOPOLOGY_LIB}" >&2
+    exit 1
+fi
+# shellcheck source=../../tools/lib-gpu-topology.sh
+source "${GPU_TOPOLOGY_LIB}"
 
 # Populates parallel arrays: GPU_SLOTS, GPU_TAGS, GPU_DRIVERS, GPU_KINDS, GPU_VENDORS, GPU_DEVICES, GPU_BYPATHS
 GPU_SLOTS=()
@@ -35,121 +37,6 @@ GPU_KINDS=()
 GPU_VENDORS=()
 GPU_DEVICES=()
 GPU_BYPATHS=()
-
-# Sets CLASSIFIED_GPU_KIND to "igpu" or "dgpu" without waking runtime-suspended GPUs.
-CLASSIFIED_GPU_KIND="dgpu"
-classify_pci_gpu_kind() {
-    local slot="$1"
-    local sys_dev="$2"
-    local vendor_lower="$3"
-    local device_lower="$4"
-    local drv_name="$5"
-    local pci_root="$6"
-
-    CLASSIFIED_GPU_KIND="dgpu"
-
-    if [[ "${vendor_lower}" == "0x10de" || "${drv_name}" == "nvidia" || "${drv_name}" == "nouveau" ]]; then
-        return 0
-    fi
-
-    local bdf_rest domain bus bus_lower dev_fn dev bdf_prefix slot_lower
-    bdf_rest="${slot#*:}"
-    domain="${slot%%:*}"
-    bus="${bdf_rest%%:*}"
-    bus_lower="${bus,,}"
-    dev_fn="${bdf_rest#*:}"
-    dev="${dev_fn%%.*}"
-    bdf_prefix="${domain}:${bus}:${dev}."
-    slot_lower="${slot,,}"
-
-    local real_dev parent_dir parent_name parent_class parent_vendor on_root_bus
-    real_dev="$(readlink -f -- "${sys_dev}" 2>/dev/null || printf '%s' "${sys_dev}")"
-    parent_dir="${real_dev%/*}"
-    parent_name="${parent_dir##*/}"
-    parent_class="$(read_sysfs_line "${parent_dir}/class")"
-    parent_vendor="$(read_sysfs_line "${parent_dir}/vendor")"
-    parent_vendor="${parent_vendor,,}"
-    on_root_bus=0
-    if [[ -z "${parent_class}" && "${parent_name}" == pci* ]]; then
-        on_root_bus=1
-    fi
-
-    local max_link_width max_link_speed cur_link_speed integrated_link
-    max_link_width="$(read_sysfs_line "${real_dev}/max_link_width")"
-    max_link_speed="$(read_sysfs_line "${real_dev}/max_link_speed")"
-    cur_link_speed="$(read_sysfs_line "${real_dev}/current_link_speed")"
-    integrated_link=0
-    if [[ "${max_link_width}" == "0" || "${max_link_width}" == "255" ]]; then
-        integrated_link=1
-    elif [[ "${max_link_speed,,}" == "unknown" && "${cur_link_speed,,}" == "unknown" ]]; then
-        integrated_link=1
-    fi
-
-    if [[ "${vendor_lower}" == "0x8086" ]]; then
-        if [[ "${bus_lower}" == "00" ]] || (( on_root_bus == 1 || integrated_link == 1 )); then
-            CLASSIFIED_GPU_KIND="igpu"
-        fi
-        return 0
-    fi
-
-    if [[ "${vendor_lower}" == "0x1002" || "${drv_name}" == "amdgpu" || "${drv_name}" == "radeon" ]]; then
-        if [[ "${bus_lower}" == "00" ]] || (( on_root_bus == 1 )); then
-            CLASSIFIED_GPU_KIND="igpu"
-            return 0
-        fi
-
-        local sib sib_base sib_vendor
-        for sib in "${parent_dir}/${bdf_prefix}"* "${pci_root}/${bdf_prefix}"*; do
-            [[ -d "${sib}" ]] || continue
-            sib_base="${sib##*/}"
-            [[ "${sib_base,,}" == "${slot_lower}" ]] && continue
-            sib_vendor="$(read_sysfs_line "${sib}/vendor")"
-            if [[ "${sib_vendor,,}" == "0x1022" ]]; then
-                CLASSIFIED_GPU_KIND="igpu"
-                return 0
-            fi
-        done
-
-        if [[ "${parent_vendor}" == "0x1022" && "${parent_name,,}" =~ ^[0-9a-f]{4,8}:00:0[78]\.[0-7]$ ]]; then
-            CLASSIFIED_GPU_KIND="igpu"
-            return 0
-        fi
-
-        if (( integrated_link == 1 )); then
-            CLASSIFIED_GPU_KIND="igpu"
-            return 0
-        fi
-
-        local vram_vendor
-        vram_vendor="$(read_sysfs_line "${real_dev}/mem_info_vram_vendor")"
-        if [[ "${parent_vendor}" == "0x1002" ]] || [[ -n "${vram_vendor}" && "${vram_vendor,,}" != "unknown" ]] || [[ -e "${real_dev}/pcie_bw" || -e "${real_dev}/pp_dpm_pcie" ]]; then
-            return 0
-        fi
-
-        case "${device_lower}" in
-            0x15dd|0x15d8|0x1636|0x1638|0x164c|0x163f|0x1435|0x1681|0x1506|0x15bf|0x15c8|0x164e|0x13c0|0x150e|0x1114|0x1586)
-                CLASSIFIED_GPU_KIND="igpu"
-                return 0
-                ;;
-        esac
-
-        local vram_total gtt_total
-        vram_total="$(read_sysfs_line "${real_dev}/mem_info_vram_total")"
-        gtt_total="$(read_sysfs_line "${real_dev}/mem_info_gtt_total")"
-        if [[ "${vram_total}" =~ ^[0-9]+$ ]] && (( vram_total > 0 )); then
-            if (( vram_total <= 2147483648 )); then
-                CLASSIFIED_GPU_KIND="igpu"
-            elif [[ "${gtt_total}" =~ ^[0-9]+$ ]] && (( gtt_total > 0 && vram_total <= gtt_total )) && [[ -z "${parent_vendor}" || "${parent_vendor}" == "0x1022" ]]; then
-                CLASSIFIED_GPU_KIND="igpu"
-            fi
-        fi
-        return 0
-    fi
-
-    if [[ "${bus_lower}" == "00" ]]; then
-        CLASSIFIED_GPU_KIND="igpu"
-    fi
-}
 
 discover_gpus() {
     GPU_SLOTS=()
@@ -327,13 +214,17 @@ case "$1" in
             exit 0
         fi
         for idx in "${!GPU_SLOTS[@]}"; do
-            printf '%s\tslot=%s\tdriver=%s\tdevice=%s:%s\tDRI_PRIME=%s\tnode=%s\n' \
+            route_desc="DRI_PRIME=${GPU_TAGS[$idx]}"
+            if [[ "${GPU_DRIVERS[$idx]}" == "nvidia" ]]; then
+                route_desc="offload=nvidia"
+            fi
+            printf '%s\tslot=%s\tdriver=%s\tdevice=%s:%s\t%s\tnode=%s\n' \
                 "${GPU_KINDS[$idx]}" \
                 "${GPU_SLOTS[$idx]}" \
                 "${GPU_DRIVERS[$idx]}" \
                 "${GPU_VENDORS[$idx]#0x}" \
                 "${GPU_DEVICES[$idx]#0x}" \
-                "${GPU_TAGS[$idx]}" \
+                "${route_desc}" \
                 "${GPU_BYPATHS[$idx]}"
         done
         exit 0
@@ -347,7 +238,8 @@ case "$1" in
         if [[ -z "${SELECTED_TAG}" ]]; then
             exit 0
         elif [[ "${SELECTED_DRIVER}" == "nvidia" ]]; then
-            printf 'DRI_PRIME=%s\n__NV_PRIME_RENDER_OFFLOAD=1\n__GLX_VENDOR_LIBRARY_NAME=nvidia\n__VK_LAYER_NV_optimus=NVIDIA_only\n' "${SELECTED_TAG}"
+            # Upstream proprietary NVIDIA PRIME offload omits DRI_PRIME to avoid mixed Mesa/NV layer conflicts.
+            printf '__NV_PRIME_RENDER_OFFLOAD=1\n__GLX_VENDOR_LIBRARY_NAME=nvidia\n__VK_LAYER_NV_optimus=NVIDIA_only\n'
         elif [[ -n "${SELECTED_VK_DEV}" ]]; then
             printf 'DRI_PRIME=%s\nMESA_VK_DEVICE_SELECT=%s\n' "${SELECTED_TAG}" "${SELECTED_VK_DEV}"
         else
@@ -375,11 +267,11 @@ if [[ -z "${SELECTED_TAG}" ]]; then
 fi
 
 if [[ "${SELECTED_DRIVER}" == "nvidia" ]]; then
-    export DRI_PRIME="${SELECTED_TAG}"
+    # Upstream proprietary NVIDIA PRIME offload omits DRI_PRIME to avoid mixed Mesa/NV layer conflicts.
+    unset DRI_PRIME MESA_VK_DEVICE_SELECT
     export __NV_PRIME_RENDER_OFFLOAD=1
     export __GLX_VENDOR_LIBRARY_NAME=nvidia
     export __VK_LAYER_NV_optimus=NVIDIA_only
-    unset MESA_VK_DEVICE_SELECT
 else
     export DRI_PRIME="${SELECTED_TAG}"
     if [[ -n "${SELECTED_VK_DEV}" ]]; then

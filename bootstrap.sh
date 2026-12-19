@@ -19,7 +19,7 @@
 #   - `/etc/greetd/config.toml` & `/etc/greetd/niri-greeter.kdl` (0644, unless `--no-greeter`)
 #   - `/etc/udev/rules.d/65-selandia-rgb.rules` (0644) + `udevadm` reload
 #   - `/etc/tmpfiles.d/99-selandia-thp-madvise.conf` (0644) + `systemd-tmpfiles --create`
-#   - `/etc/systemd/zram-generator.conf` (0644, created ONLY if absent)
+#   - `/etc/systemd/zram-generator.conf.d/50-selandia.conf` (0644, created ONLY if absent and no legacy `/etc/systemd/zram-generator.conf` exists)
 #   - `/etc/sysctl.d/99-selandia-studio.conf` (0644, created ONLY if absent)
 #   - `/etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf` (0644, ONLY if `snapper` installed)
 #   - `${XDG_CONFIG_HOME:-~/.config}/pipewire/pipewire-pulse.conf.d/51-selandia-wine-audio.conf`
@@ -29,7 +29,7 @@
 #   - Never runs as raw root (`EUID == 0`) in live mode so Cargo artifacts & XDG dotfiles stay user-owned.
 #   - Never executes `sudo` or mutates files/services when `--dry-run` is passed.
 #   - Never performs Arch partial upgrades (`pacman -Sy <pkg>`).
-#   - Never overwrites user-customized `/etc/systemd/zram-generator.conf` or `/etc/sysctl.d/99-selandia-studio.conf`.
+#   - Never overwrites user-customized `/etc/systemd/zram-generator.conf(.d/50-selandia.conf)` or `/etc/sysctl.d/99-selandia-studio.conf`.
 #   - Never stops an active graphical display manager mid-session (`greetd` uses `enable` without `--now`).
 set -euo pipefail
 
@@ -418,7 +418,8 @@ detect_gpu_info() {
                 0x1002)
                     vendor_label="AMD"
                     matched_known=true
-                    append_unique_to_array HW_GPU_PACKAGES mesa vulkan-radeon libva-mesa-driver
+                    # `mesa` provides and replaces `libva-mesa-driver` on modern Arch Linux.
+                    append_unique_to_array HW_GPU_PACKAGES mesa vulkan-radeon
                     if "${EFFECTIVE_MULTILIB}"; then
                         append_unique_to_array HW_GPU_PACKAGES lib32-mesa lib32-vulkan-radeon
                     fi
@@ -939,10 +940,12 @@ print_bootstrap_plan() {
     printf '  [install 0644] /etc/udev/rules.d/65-selandia-rgb.rules <- systemd/udev/65-selandia-rgb.rules (+ udevadm reload)\n'
     printf '  [install 0644] /etc/tmpfiles.d/99-selandia-thp-madvise.conf <- systemd/tmpfiles/99-selandia-thp-madvise.conf (+ systemd-tmpfiles --create)\n'
 
-    if [[ -e /etc/systemd/zram-generator.conf || -L /etc/systemd/zram-generator.conf ]]; then
-        printf '  [keep]         /etc/systemd/zram-generator.conf already exists (will NOT overwrite)\n'
+    if [[ -e /etc/systemd/zram-generator.conf.d/50-selandia.conf || -L /etc/systemd/zram-generator.conf.d/50-selandia.conf ]]; then
+        printf '  [keep]         /etc/systemd/zram-generator.conf.d/50-selandia.conf already exists (will NOT overwrite)\n'
+    elif [[ -e /etc/systemd/zram-generator.conf || -L /etc/systemd/zram-generator.conf ]]; then
+        printf '  [keep]         legacy /etc/systemd/zram-generator.conf already exists (will NOT overwrite)\n'
     else
-        printf '  [create 0644]  /etc/systemd/zram-generator.conf (zstd, min(ram / 2, 16384))\n'
+        printf '  [create 0644]  /etc/systemd/zram-generator.conf.d/50-selandia.conf (zstd, min(ram / 2, 16384))\n'
     fi
     if [[ -e /etc/sysctl.d/99-selandia-studio.conf || -L /etc/sysctl.d/99-selandia-studio.conf ]]; then
         printf '  [keep]         /etc/sysctl.d/99-selandia-studio.conf already exists (will NOT overwrite)\n'
@@ -1212,10 +1215,14 @@ run_live_bootstrap() {
     fi
 
     local zram_tmp zram_created=false
-    zram_tmp="$(make_temp_file "selandia-zram")"
-    render_zram_conf > "${zram_tmp}"
-    if install_system_template "${zram_tmp}" /etc/systemd/zram-generator.conf 0644 true; then
-        zram_created=true
+    if [[ -e /etc/systemd/zram-generator.conf || -L /etc/systemd/zram-generator.conf ]] || sudo test -e /etc/systemd/zram-generator.conf || sudo test -L /etc/systemd/zram-generator.conf; then
+        printf '  [keep] legacy /etc/systemd/zram-generator.conf already exists; leaving untouched.\n'
+    else
+        zram_tmp="$(make_temp_file "selandia-zram")"
+        render_zram_conf > "${zram_tmp}"
+        if install_system_template "${zram_tmp}" /etc/systemd/zram-generator.conf.d/50-selandia.conf 0644 true; then
+            zram_created=true
+        fi
     fi
 
     local sysctl_tmp
@@ -1281,7 +1288,9 @@ run_live_bootstrap() {
     fi
 
     if "${HAS_BLUETOOTH}"; then
-        if [[ -f /etc/bluetooth/main.conf ]] && ! grep -Eq '^[[:space:]]*Experimental[[:space:]]*=[[:space:]]*true' /etc/bluetooth/main.conf; then
+        if [[ -L /etc/bluetooth/main.conf ]]; then
+            printf '  [keep] /etc/bluetooth/main.conf is a symlink; skipping Experimental patch to avoid replacing dotfile link.\n' >&2
+        elif [[ -f /etc/bluetooth/main.conf ]] && ! grep -Eq '^[[:space:]]*Experimental[[:space:]]*=[[:space:]]*true' /etc/bluetooth/main.conf; then
             local bt_tmp
             bt_tmp="$(make_temp_file "selandia-bt-main")"
             if grep -Eq '^[[:space:]]*#[[:space:]]*Experimental[[:space:]]*=' /etc/bluetooth/main.conf; then

@@ -102,6 +102,7 @@ ttf-jetbrains-mono-nerd
 # bootstrap core zram-generator | compressed ZRAM swap (/etc/systemd/zram-generator.conf)
 # bootstrap core ufw | host firewall (enabled only when neither ufw nor firewalld is active)
 # bootstrap core power-profiles-daemon | hardware CPU EPP & power profiles
+# bootstrap core upower | battery, wireless peripheral & UPower D-Bus telemetry
 # bootstrap core pacman-contrib | read-only `checkupdates` repository update checker
 # bootstrap core lm_sensors | motherboard CPU/fan thermal telemetry
 # bootstrap core tesseract-data-chi_sim | Simplified Chinese offline OCR language pack

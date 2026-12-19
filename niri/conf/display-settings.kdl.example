@@ -1,0 +1,16 @@
+// Selandia Niri · Studio Display Panel Machine-Local Outputs (Template)
+// Responsibility: Copy to `niri/conf/display-settings.kdl` (git-ignored) or let Selandia Studio
+//   Domain 3 (Display & Input) manage it automatically. Placed first in `config.kdl` because
+//   Niri adopts the first matching `output` rule (keep manual defaults in `niri/monitor.kdl`).
+// Does NOT touch: `conf/render-guard.kdl`, `conf/desktop-settings.kdl`, or `conf/local.kdl`.
+// Fault-isolation boundary: Machine-local display geometry only; safe to omit on fresh clones
+//   so any x86_64 Arch host boots with native auto-detected outputs.
+//
+// Example (replace connector name, mode, and scale to match `niri msg outputs`):
+// output "<CONNECTOR>" {
+//     mode "2560x1440@144"
+//     scale 1.0
+//     transform "normal"
+//     position x=0 y=0
+//     variable-refresh-rate on-demand=true
+// }

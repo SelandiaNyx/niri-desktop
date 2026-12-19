@@ -2,7 +2,10 @@
 # Selandia Nyx Spatial Architecture · Zero-Python Desktop Lifecycle Controller
 # Manages native Rust workspace builds, atomic ~/.local/bin symlinks, ~/.config/niri &
 # systemd user unit deployment, safe rollback backups, and read-only sudo cleanup guidance.
-set -euo pipefail
+# Allow `check.sh` to source rendering helpers directly without enabling `-e` or running CLI dispatch.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    set -euo pipefail
+fi
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
@@ -55,11 +58,11 @@ usage() {
     if [[ "${ui_lang}" == "zh_CN" ]]; then
         cat <<'HELP'
 Selandia Nyx · 原生 Rust 空间桌面控制脚本（零 Python）
-用法: ./control.sh [install|build|update|status|doctor|check|bootstrap|uninstall|print-sudo-cleanup|print-cutover] [选项]
+用法: ./control.sh [install|repair|build|update|status|doctor|check|bootstrap|uninstall|print-sudo-cleanup|print-cutover] [选项]
 无参数且在交互终端运行时显示菜单。
 
 操作命令:
-  install             构建 12-crate Rust release 工作区、原子链接全部 8 个原生组件并部署 Niri 与 systemd 用户单元
+  install / repair    构建 12-crate Rust release 工作区、原子链接全部 8 个原生组件并部署 Niri 与 systemd 用户单元
   build               仅构建 cargo build --workspace --release 并原子链接 ~/.local/bin/{selandia-shell,selandia-studio,selandia-ctl,selandia-lock,selandia-wallpaperd,selandia-greeter,selandia-capture,selandia-rgb}
   update              重新构建并同步本地配置，同时打印完整 Arch 包更新命令（绝不擅自自动执行 sudo）
   status / doctor     只读检查 Arch 依赖包、全部 8 个原生组件链接、配置文件、systemd 用户单元与可选系统级部署状态
@@ -79,11 +82,11 @@ HELP
     else
         cat <<'HELP'
 Selandia Nyx · Zero-Python Native Rust Spatial Desktop Controller
-Usage: ./control.sh [install|build|update|status|doctor|check|bootstrap|uninstall|print-sudo-cleanup|print-cutover] [OPTIONS]
+Usage: ./control.sh [install|repair|build|update|status|doctor|check|bootstrap|uninstall|print-sudo-cleanup|print-cutover] [OPTIONS]
 No arguments in an interactive terminal opens the action menu.
 
 COMMANDS:
-  install             Build 12-crate release workspace, atomically link all 8 binaries, and deploy Niri & systemd user units
+  install / repair    Build 12-crate release workspace, atomically link all 8 binaries, and deploy Niri & systemd user units
   build               Run cargo build --workspace --release and atomically link ~/.local/bin/{selandia-shell,selandia-studio,selandia-ctl,selandia-lock,selandia-wallpaperd,selandia-greeter,selandia-capture,selandia-rgb}
   update              Rebuild & redeploy local configuration and print full Arch upgrade command (never runs sudo unprompted)
   status / doctor     Read-only audit of Arch packages, all 8 native binaries, Niri symlinks, systemd user units & optional system cutover
@@ -137,6 +140,20 @@ choose_action_interactive() {
     done
 }
 
+# Literal substring replacement immune to Bash 5.2+/5.3 `patsub_replacement` (`&` expansion)
+# and sed/awk escape pitfalls. Handles spaces, `'`, `&`, `\`, `%`, and `$` verbatim.
+replace_literal() {
+    local haystack="$1"
+    local needle="$2"
+    local replacement="$3"
+    local out=""
+    while [[ "${haystack}" == *"${needle}"* ]]; do
+        out+="${haystack%%"${needle}"*}${replacement}"
+        haystack="${haystack#*"${needle}"}"
+    done
+    printf '%s' "${out}${haystack}"
+}
+
 systemd_escape_dq() {
     local s="$1"
     s="${s//\\/\\\\}"
@@ -151,17 +168,21 @@ render_shell_service() {
     tpl="$(<"${root}/systemd/selandia-shell.service.in")"
     exec_path="${bin_home}/selandia-shell"
     quoted_exec="$(systemd_escape_dq "${exec_path}")"
-    if [[ "${exec_path}" == *"'"* ]]; then
+    # systemd rejects special characters (e.g. `'`, `&`, `$`, `\`, `%`) directly in ExecStart argv[0];
+    # delegate via `/usr/bin/env --` whenever exec_path contains anything outside safe path chars.
+    if [[ "${exec_path}" =~ [^A-Za-z0-9._/@:+-] ]]; then
         quoted_exec="/usr/bin/env -- ${quoted_exec}"
     fi
-    printf '%s\n' "${tpl//@BIN_DIR@\/selandia-shell/${quoted_exec}}"
+    replace_literal "${tpl}" '@BIN_DIR@/selandia-shell' "${quoted_exec}"
+    printf '\n'
 }
 
 render_gpu_guard_dropin() {
     local tpl quoted_guard
     tpl="$(<"${root}/systemd/niri.service.d/10-gpu-render-guard.conf.in")"
     quoted_guard="$(systemd_escape_dq "${root}/tools/niri-render-guard.sh")"
-    printf '%s\n' "${tpl//@RENDERGUARD@/${quoted_guard}}"
+    replace_literal "${tpl}" '@RENDERGUARD@' "${quoted_guard}"
+    printf '\n'
 }
 
 atomic_symlink() {
@@ -368,6 +389,32 @@ print_system_cutover() {
     else
         printf '  %s\n' "$(msg_tr 'All optional system-level cutover files are deployed and up to date.' '所有可选系统级文件均已部署且与仓库一致。')"
     fi
+
+    # Additional bootstrap/Studio-managed system tunables (read-only status; never overwritten blindly).
+    printf '%s\n' "$(msg_tr '  [info] Additional Studio/bootstrap system drop-ins (read-only):' '  [信息] Studio / bootstrap 管理的扩展系统 drop-in（只读）：')"
+    if [[ -e /etc/systemd/zram-generator.conf.d/50-selandia.conf ]]; then
+        printf '  [ok] /etc/systemd/zram-generator.conf.d/50-selandia.conf (Studio isolated ZRAM drop-in present)\n'
+    elif [[ -e /etc/systemd/zram-generator.conf ]]; then
+        printf '  [legacy] /etc/systemd/zram-generator.conf present (consider migrating to /etc/systemd/zram-generator.conf.d/50-selandia.conf via Studio)\n'
+    else
+        printf '  [not configured] /etc/systemd/zram-generator.conf.d/50-selandia.conf (configure in Studio -> Storage & Services or ./bootstrap.sh)\n'
+    fi
+
+    if [[ -e /etc/sysctl.d/99-selandia-studio.conf ]]; then
+        printf '  [ok] /etc/sysctl.d/99-selandia-studio.conf (Studio VM/gaming sysctl drop-in present)\n'
+    else
+        printf '  [not configured] /etc/sysctl.d/99-selandia-studio.conf (configure in Studio -> Performance & Gaming or ./bootstrap.sh)\n'
+    fi
+
+    if [[ -r /etc/bluetooth/main.conf ]]; then
+        if grep -Eq '^[[:space:]]*Experimental[[:space:]]*=[[:space:]]*true' /etc/bluetooth/main.conf; then
+            printf '  [ok] /etc/bluetooth/main.conf (Experimental = true enabled for Bluetooth GATT battery reporting)\n'
+        else
+            printf '  [info] /etc/bluetooth/main.conf (Experimental = true not active; enable in Studio -> Network & Remote -> Bluetooth if desired)\n'
+        fi
+    else
+        printf '  [info] /etc/bluetooth/main.conf (not present or unreadable)\n'
+    fi
 }
 
 BINARIES=(selandia-shell selandia-studio selandia-ctl selandia-lock selandia-wallpaperd selandia-greeter selandia-capture selandia-rgb)
@@ -419,6 +466,9 @@ reload_user_systemd() {
 }
 
 deploy_configs() {
+    # Machine-local configs (`niri/monitor.kdl`, `niri/conf/display-settings.kdl`, `niri/conf/render-guard.kdl`)
+    # are git-ignored and intentionally preserved intact when present. `niri-render-guard.sh` safely
+    # initializes `conf/render-guard.kdl` if absent and only edits its own marker block.
     if [[ -x "${root}/tools/niri-render-guard.sh" ]]; then
         if "${dry_run}"; then
             run_with_timeout 10 "${root}/tools/niri-render-guard.sh" --dry-run --config "${root}/niri/conf/render-guard.kdl"
@@ -483,14 +533,14 @@ deploy_configs() {
         "systemd/user/selandia-shell.service"
         "systemd/user/niri.service.d/10-gpu-render-guard.conf"
     )
-    local text_Payloads=(
+    local text_payloads=(
         "${shell_unit_text}"
         "${guard_dropin_text}"
     )
 
     for i in "${!text_keys[@]}"; do
         rel="${text_keys[$i]}"
-        expected="${text_Payloads[$i]}"
+        expected="${text_payloads[$i]}"
         dest="${config_home}/${rel}"
         if [[ -f "${dest}" && -r "${dest}" && ! -L "${dest}" ]] && [[ "$(<"${dest}")" == "${expected}" ]]; then
             printf '  up-to-date: %s\n' "${dest}"
@@ -563,7 +613,7 @@ is_release_binary_stale() {
             done
             ;;
         selandia-studio)
-            for c in selandia-studio selandia-design selandia-ipc selandia-sys selandia-wallpaperd selandia-capture selandia-rgb; do
+            for c in selandia-studio selandia-design selandia-ipc selandia-sys selandia-wallpaperd selandia-wayland selandia-rgb; do
                 [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
             done
             ;;
@@ -619,7 +669,7 @@ check_rendered_unit_status() {
 }
 
 # Read-only bounded /etc scan (max depth 4, zero sudo) matching Studio Home & Domain 10.
-# `|| true` guards set -euo pipefail because unreadable root-only subdirs make `find` exit 1.
+# `|| true` guards `set -euo pipefail` because unreadable root-only subdirs make `find` exit 1.
 print_pac_residuals_status() {
     local pac_files=()
     local pac_entry=""
@@ -907,150 +957,156 @@ run_uninstall() {
     printf '%s\n' "$(msg_tr 'Uninstall complete. Packages and user data in ~/.local/state/selandia-niri were preserved.' '卸载完成。已保留系统软件包及 ~/.local/state/selandia-niri 中的用户数据。')"
 }
 
-action=""
-dry_run=false
-skip_packages=false
-offline_mode=false
-confirmed=false
-check_forward_args=()
-bootstrap_forward_args=()
+control_main() {
+    action=""
+    dry_run=false
+    skip_packages=false
+    offline_mode=false
+    confirmed=false
+    check_forward_args=()
+    bootstrap_forward_args=()
 
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        bootstrap)
-            [[ -z "${action}" ]] || fail "Specify only one action command."
-            action="bootstrap"
-            shift
-            if "${dry_run}"; then
-                bootstrap_forward_args+=(--dry-run)
-            fi
-            if "${skip_packages}"; then
-                bootstrap_forward_args+=(--no-packages)
-            fi
-            if "${offline_mode}"; then
-                bootstrap_forward_args+=(--offline)
-            fi
-            if "${confirmed}"; then
-                bootstrap_forward_args+=(--yes)
-            fi
-            bootstrap_forward_args+=("$@")
-            break
-            ;;
-        install|build|update|status|doctor|check|uninstall|print-sudo-cleanup|print-cutover|repair)
-            [[ -z "${action}" ]] || fail "Specify only one action command."
-            action="$1"
-            [[ "${action}" != "repair" ]] || action="install"
-            [[ "${action}" != "doctor" ]] || action="status"
-            shift
-            ;;
-        --dry-run)
-            dry_run=true
-            shift
-            ;;
-        --no-packages)
-            skip_packages=true
-            shift
-            ;;
-        --offline)
-            offline_mode=true
-            shift
-            ;;
-        --yes)
-            confirmed=true
-            shift
-            ;;
-        --config|--tests|all)
-            if [[ "${action}" == "check" ]]; then
-                check_forward_args+=("$1")
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            bootstrap)
+                [[ -z "${action}" ]] || fail "Specify only one action command."
+                action="bootstrap"
                 shift
-            else
-                fail "Option $1 is only valid with './control.sh check'."
-            fi
-            ;;
-        -h|--help)
+                if "${dry_run}"; then
+                    bootstrap_forward_args+=(--dry-run)
+                fi
+                if "${skip_packages}"; then
+                    bootstrap_forward_args+=(--no-packages)
+                fi
+                if "${offline_mode}"; then
+                    bootstrap_forward_args+=(--offline)
+                fi
+                if "${confirmed}"; then
+                    bootstrap_forward_args+=(--yes)
+                fi
+                bootstrap_forward_args+=("$@")
+                break
+                ;;
+            install|build|update|status|doctor|check|uninstall|print-sudo-cleanup|print-cutover|repair)
+                [[ -z "${action}" ]] || fail "Specify only one action command."
+                action="$1"
+                [[ "${action}" != "repair" ]] || action="install"
+                [[ "${action}" != "doctor" ]] || action="status"
+                shift
+                ;;
+            --dry-run)
+                dry_run=true
+                shift
+                ;;
+            --no-packages)
+                skip_packages=true
+                shift
+                ;;
+            --offline)
+                offline_mode=true
+                shift
+                ;;
+            --yes)
+                confirmed=true
+                shift
+                ;;
+            --config|--tests|all)
+                if [[ "${action}" == "check" ]]; then
+                    check_forward_args+=("$1")
+                    shift
+                else
+                    fail "Option $1 is only valid with './control.sh check'."
+                fi
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                fail "Unknown argument: $1"
+                ;;
+        esac
+    done
+
+    if [[ -z "${action}" ]]; then
+        if [[ -t 0 && -t 1 ]]; then
+            choose_action_interactive
+        else
             usage
             exit 0
-            ;;
-        *)
-            fail "Unknown argument: $1"
-            ;;
-    esac
-done
+        fi
+    fi
 
-if [[ -z "${action}" ]]; then
-    if [[ -t 0 && -t 1 ]]; then
-        choose_action_interactive
-    else
-        usage
+    [[ "${config_home}" == /* && "${state_home}" == /* && "${bin_home}" == /* ]] || fail "XDG paths must be absolute."
+
+    if [[ "${action}" == "check" ]]; then
+        exec "${root}/check.sh" "${check_forward_args[@]+"${check_forward_args[@]}"}"
+    fi
+
+    if [[ "${action}" == "bootstrap" ]]; then
+        [[ -x "${root}/bootstrap.sh" ]] || fail "Missing executable bootstrap script: ${root}/bootstrap.sh"
+        exec "${root}/bootstrap.sh" "${bootstrap_forward_args[@]+"${bootstrap_forward_args[@]}"}"
+    fi
+
+    if [[ "${action}" == "print-sudo-cleanup" ]]; then
+        print_sudo_cleanup
         exit 0
     fi
-fi
 
-[[ "${config_home}" == /* && "${state_home}" == /* && "${bin_home}" == /* ]] || fail "XDG paths must be absolute."
+    if [[ "${action}" == "print-cutover" ]]; then
+        print_system_cutover
+        exit 0
+    fi
 
-if [[ "${action}" == "check" ]]; then
-    exec "${root}/check.sh" "${check_forward_args[@]+"${check_forward_args[@]}"}"
-fi
+    if [[ "${action}" == "status" ]]; then
+        run_status
+        exit $?
+    fi
 
-if [[ "${action}" == "bootstrap" ]]; then
-    [[ -x "${root}/bootstrap.sh" ]] || fail "Missing executable bootstrap script: ${root}/bootstrap.sh"
-    exec "${root}/bootstrap.sh" "${bootstrap_forward_args[@]+"${bootstrap_forward_args[@]}"}"
-fi
+    if ! "${dry_run}"; then
+        [[ "${EUID}" -ne 0 ]] || fail "Run as your desktop user, never with sudo."
+        command -v flock >/dev/null 2>&1 || fail "flock (util-linux) is required."
+        [[ ! -L "${state_dir}" ]] || fail "State directory ${state_dir} must not be a symlink."
+        mkdir -p -- "${state_dir}"
+        [[ ! -L "${state_dir}/control.lock" ]] || fail "Lock file must not be a symlink."
+        (umask 077 && : >> "${state_dir}/control.lock")
+        exec 9>>"${state_dir}/control.lock"
+        flock -n 9 || fail "Another control.sh operation is currently running."
+    fi
 
-if [[ "${action}" == "print-sudo-cleanup" ]]; then
-    print_sudo_cleanup
-    exit 0
-fi
-
-if [[ "${action}" == "print-cutover" ]]; then
-    print_system_cutover
-    exit 0
-fi
-
-if [[ "${action}" == "status" ]]; then
-    run_status
-    exit $?
-fi
-
-if ! "${dry_run}"; then
-    [[ "${EUID}" -ne 0 ]] || fail "Run as your desktop user, never with sudo."
-    command -v flock >/dev/null 2>&1 || fail "flock (util-linux) is required."
-    [[ ! -L "${state_dir}" ]] || fail "State directory ${state_dir} must not be a symlink."
-    mkdir -p -- "${state_dir}"
-    [[ ! -L "${state_dir}/control.lock" ]] || fail "Lock file must not be a symlink."
-    (umask 077 && : >> "${state_dir}/control.lock")
-    exec 9>>"${state_dir}/control.lock"
-    flock -n 9 || fail "Another control.sh operation is currently running."
-fi
-
-case "${action}" in
-    build)
-        build_and_link_binaries
-        ;;
-    install|update)
-        if ! "${skip_packages}"; then
-            inspect_packages
-            if (( ${#MISSING_PACKAGES[@]} > 0 )); then
-                printf '%s\n' "$(msg_tr '==> Missing required official Arch packages (run manually in terminal before installing):' '==> 检测到缺少必需的 Arch 官方软件包（请先在终端手动执行以下命令安装）：')"
-                printf '  sudo pacman -Syu --needed -- %s\n' "${MISSING_PACKAGES[*]}"
-                if ! "${dry_run}"; then
-                    fail "Install missing official packages first, or pass --no-packages if already provided manually."
+    case "${action}" in
+        build)
+            build_and_link_binaries
+            ;;
+        install|update)
+            if ! "${skip_packages}"; then
+                inspect_packages
+                if (( ${#MISSING_PACKAGES[@]} > 0 )); then
+                    printf '%s\n' "$(msg_tr '==> Missing required official Arch packages (run manually in terminal before installing):' '==> 检测到缺少必需的 Arch 官方软件包（请先在终端手动执行以下命令安装）：')"
+                    printf '  sudo pacman -Syu --needed -- %s\n' "${MISSING_PACKAGES[*]}"
+                    if ! "${dry_run}"; then
+                        fail "Install missing official packages first, or pass --no-packages if already provided manually."
+                    fi
+                elif [[ "${action}" == "update" ]]; then
+                    printf '%s\n' "$(msg_tr '==> Optional full Arch package sync command (not executed automatically):' '==> 可选完整 Arch 软件包同步命令（不会擅自自动执行 sudo）：')"
+                    printf '  sudo pacman -Syu --needed -- %s\n' "${REQUIRED_PACKAGES[*]}"
                 fi
-            elif [[ "${action}" == "update" ]]; then
-                printf '%s\n' "$(msg_tr '==> Optional full Arch package sync command (not executed automatically):' '==> 可选完整 Arch 软件包同步命令（不会擅自自动执行 sudo）：')"
-                printf '  sudo pacman -Syu --needed -- %s\n' "${REQUIRED_PACKAGES[*]}"
             fi
-        fi
-        build_and_link_binaries
-        deploy_configs
-        reload_user_systemd
-        printf '\n'
-        print_sudo_cleanup
-        if ! "${dry_run}"; then
-            printf '\n%s\n' "$(msg_tr 'Done. Start or reload with "systemctl --user restart selandia-shell.service" (or press Super+Ctrl+R in Niri).' '部署完成。在 Niri 会话中可执行 "systemctl --user restart selandia-shell.service" 或按 Super+Ctrl+R 热重载。')"
-        fi
-        ;;
-    uninstall)
-        run_uninstall
-        ;;
-esac
+            build_and_link_binaries
+            deploy_configs
+            reload_user_systemd
+            printf '\n'
+            print_sudo_cleanup
+            if ! "${dry_run}"; then
+                printf '\n%s\n' "$(msg_tr 'Done. Start or reload with "systemctl --user restart selandia-shell.service" (or press Super+Ctrl+R in Niri).' '部署完成。在 Niri 会话中可执行 "systemctl --user restart selandia-shell.service" 或按 Super+Ctrl+R 热重载。')"
+            fi
+            ;;
+        uninstall)
+            run_uninstall
+            ;;
+    esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    control_main "$@"
+fi

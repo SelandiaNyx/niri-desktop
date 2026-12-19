@@ -5,7 +5,7 @@ include "layout.kdl"
 include "animations.kdl"
 include "layer-rules.kdl"
 
-// 原生背景模糊；xray 复用壁纸缓存，保持文字清晰并降低 Arc 显卡渲染开销。
+// 原生背景模糊；xray 复用壁纸缓存，保持文字清晰并降低集成/独立显卡渲染开销。
 blur {
     passes 3
     offset 3.5
