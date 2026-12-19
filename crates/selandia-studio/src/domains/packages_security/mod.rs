@@ -43,7 +43,7 @@ use self::repo_upgrade::{build_inventory_card, build_repo_search_card};
 use self::shared::{AppControlShared, DomainSyncHooks, format_hero_pkg_badge};
 use crate::domains::{
     DesktopAppIndex, DomainCoordinator, SubtabSpec, build_domain_hero, build_subtab_workspace,
-    create_domain_scroller,
+    create_subtab_scroller,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -65,6 +65,9 @@ pub fn build_packages_security_domain(
     let outer_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
     outer_box.set_hexpand(true);
     outer_box.set_vexpand(true);
+    outer_box.set_margin_top(16);
+    outer_box.set_margin_start(20);
+    outer_box.set_margin_end(20);
 
     let outer_clamp = libadwaita::Clamp::builder()
         .maximum_size(1180)
@@ -86,9 +89,6 @@ pub fn build_packages_security_domain(
         ),
         &hero_badge_txt,
     );
-    hero.set_margin_top(16);
-    hero.set_margin_start(20);
-    hero.set_margin_end(20);
     outer_box.append(&hero);
 
     let cpu_topo = if initial.cpu_topology.all_online_ids.is_empty() {
@@ -116,12 +116,12 @@ pub fn build_packages_security_domain(
     };
     let hooks = DomainSyncHooks::new(hero_badge);
 
-    // Build 5 independent ScrolledWindow sub-tab pages
-    let (store_scroller, store_page) = create_domain_scroller();
-    let (repo_scroller, repo_page) = create_domain_scroller();
-    let (installed_scroller, installed_page) = create_domain_scroller();
-    let (firewall_scroller, firewall_page) = create_domain_scroller();
-    let (containers_scroller, containers_page) = create_domain_scroller();
+    // Build 5 independent ScrolledWindow sub-tab pages (single outer Clamp — no double clamping!)
+    let (store_scroller, store_page) = create_subtab_scroller();
+    let (repo_scroller, repo_page) = create_subtab_scroller();
+    let (installed_scroller, installed_page) = create_subtab_scroller();
+    let (firewall_scroller, firewall_page) = create_subtab_scroller();
+    let (containers_scroller, containers_page) = create_subtab_scroller();
 
     let subtabs: [SubtabSpec<'_>; 5] = [
         (
@@ -157,10 +157,7 @@ pub fn build_packages_security_domain(
     ];
 
     let pane = build_subtab_workspace(&subtabs);
-    if let Some(bar) = pane.container.first_child() {
-        bar.set_margin_start(20);
-        bar.set_margin_end(20);
-    }
+    coord.bind_stack_motion(&pane.stack);
     outer_box.append(&pane.container);
 
     // Sub-tab 1: "store" -> "pkg-app-store"

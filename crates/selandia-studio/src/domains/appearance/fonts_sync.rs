@@ -715,6 +715,18 @@ pub(super) fn build_fonts_themes_card(
                     match res {
                         Ok(_) => {
                             badge_done.set_text(&format!("{fam_disp} {size_pt}"));
+                            {
+                                let mut cfg = rt_done.theme_state.borrow_mut();
+                                cfg.resolved = cfg.resolved.clone().with_font_overrides(
+                                    Some(&fam_disp),
+                                    None,
+                                    None,
+                                );
+                                coord_done.notify_theme_changed(&cfg);
+                            }
+                            rt_done.send_daemon_ipc(
+                                selandia_ipc::DaemonRequest::reload_theme_simple(None, None),
+                            );
                             let msg = match loc {
                                 UiLocale::ZhCn => format!(
                                     "已将界面字体更新为 {fam_disp} {size_pt}pt（已同步 GTK3/GTK4 settings.ini）。"
@@ -774,6 +786,18 @@ pub(super) fn build_fonts_themes_card(
                     match res {
                         Ok(_) => {
                             badge_done.set_text(&format!("{fam_disp} {size_pt}"));
+                            {
+                                let mut cfg = rt_done.theme_state.borrow_mut();
+                                cfg.resolved = cfg.resolved.clone().with_font_overrides(
+                                    None,
+                                    Some(&fam_disp),
+                                    Some(size_pt as f32),
+                                );
+                                coord_done.notify_theme_changed(&cfg);
+                            }
+                            rt_done.send_daemon_ipc(
+                                selandia_ipc::DaemonRequest::reload_theme_simple(None, None),
+                            );
                             let msg = match loc {
                                 UiLocale::ZhCn => format!(
                                     "已将等宽字体更新为 {fam_disp} {size_pt}pt。"
@@ -831,6 +855,14 @@ pub(super) fn build_fonts_themes_card(
                     match res {
                         Ok(_) => {
                             badge_done.set_text(&id_disp);
+                            {
+                                let mut cfg = rt_done.theme_state.borrow_mut();
+                                cfg.resolved =
+                                    cfg.resolved.clone().with_icon_theme(Some(id_disp.clone()));
+                            }
+                            rt_done.send_daemon_ipc(
+                                selandia_ipc::DaemonRequest::reload_theme_simple(None, None),
+                            );
                             let msg = match loc {
                                 UiLocale::ZhCn => format!(
                                     "已将图标主题切换为 {id_disp}（已同步 GTK3/GTK4 settings.ini 与 gsettings）。"

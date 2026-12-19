@@ -173,8 +173,18 @@ pub fn init_layer_window(
     }
 }
 
+/// Resolve primary monitor logical height in pixels for proportional overlay positioning
+/// (`Omni-Ray`, `Micro-OSD`), safely falling back to `1080` in headless/offscreen environments.
+pub fn resolve_monitor_height_px() -> i32 {
+    gdk4::Display::default()
+        .and_then(|d| resolve_primary_gdk_monitor(&d))
+        .map(|m| m.geometry().height())
+        .filter(|&h| h > 0)
+        .unwrap_or(1080)
+}
+
 /// Anchor a flyout drawer (`Quick Deck`, `Notification Drawer`, or `AI Drawer`) beside the docked `Nyx Rail`
-/// with `8px` edge gap across all 4 `DockEdge`s (`Left`, `Right`, `Top`, `Bottom`).
+/// with harmonized `10px`/`12px` Spatial Glass gaps across all 4 `DockEdge`s (`Left`, `Right`, `Top`, `Bottom`).
 pub fn anchor_flyout_for_kind(
     window: &impl IsA<gtk4::Window>,
     rail_edge: DockEdge,
@@ -197,7 +207,7 @@ pub fn anchor_flyout_for_kind(
         DockEdge::Left => {
             win.set_anchor(Edge::Left, true);
             win.set_anchor(Edge::Bottom, true);
-            win.set_margin(Edge::Left, 8);
+            win.set_margin(Edge::Left, 10);
             win.set_margin(Edge::Bottom, 12);
             if stretch_vertical {
                 win.set_anchor(Edge::Top, true);
@@ -207,7 +217,7 @@ pub fn anchor_flyout_for_kind(
         DockEdge::Right => {
             win.set_anchor(Edge::Right, true);
             win.set_anchor(Edge::Bottom, true);
-            win.set_margin(Edge::Right, 8);
+            win.set_margin(Edge::Right, 10);
             win.set_margin(Edge::Bottom, 12);
             if stretch_vertical {
                 win.set_anchor(Edge::Top, true);
@@ -216,7 +226,7 @@ pub fn anchor_flyout_for_kind(
         }
         DockEdge::Top => {
             win.set_anchor(Edge::Top, true);
-            win.set_margin(Edge::Top, 8);
+            win.set_margin(Edge::Top, 10);
             match kind {
                 FlyoutKind::AiDrawer => {
                     win.set_anchor(Edge::Left, true);
@@ -238,7 +248,7 @@ pub fn anchor_flyout_for_kind(
         }
         DockEdge::Bottom => {
             win.set_anchor(Edge::Bottom, true);
-            win.set_margin(Edge::Bottom, 8);
+            win.set_margin(Edge::Bottom, 10);
             match kind {
                 FlyoutKind::AiDrawer => {
                     win.set_anchor(Edge::Left, true);

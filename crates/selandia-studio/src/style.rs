@@ -48,7 +48,7 @@ pub const fn archetype_labels(
     match (profile, locale) {
         (CornerProfile::ArchitecturalCrisp, UiLocale::ZhCn) => (
             "建筑锐角",
-            "48px 齐边侧栏，6px 精密折角卡片与双色强调脊线",
+            "48px 悬浮岛栏，8px 精密折角卡片与双色强调脊线",
             "48px 建筑锐角",
         ),
         (CornerProfile::SoftTactile, UiLocale::ZhCn) => (
@@ -63,7 +63,7 @@ pub const fn archetype_labels(
         ),
         (CornerProfile::ArchitecturalCrisp, UiLocale::EnUs) => (
             "Architectural Crisp",
-            "48px docked rail, 6px crisp cards, and dual accent spine",
+            "48px crisp island rail, 8px architectural cards, and dual accent spine",
             "48px Crisp",
         ),
         (CornerProfile::SoftTactile, UiLocale::EnUs) => (
@@ -86,11 +86,13 @@ pub fn generate_studio_css(theme: &ResolvedTheme) -> String {
     let g = &theme.geometry;
     let r = &theme.roles;
 
-    let spine_w = g.accent_spine_px.max(2);
+    // Honor `g.accent_spine_px` faithfully: `0` in `SoftTactile` omits harsh vertical side stripes,
+    // while `ArchitecturalCrisp` / `TechnicalChamfer` render crisp `3px` architectural spines.
+    let spine_w = g.accent_spine_px;
     let nav_pad_v: u32 = match theme.corner_profile {
-        CornerProfile::ArchitecturalCrisp => 4,
-        CornerProfile::SoftTactile => 5,
-        CornerProfile::TechnicalChamfer => 3,
+        CornerProfile::ArchitecturalCrisp => 6,
+        CornerProfile::SoftTactile => 7,
+        CornerProfile::TechnicalChamfer => 5,
     };
     let card_pad = match theme.corner_profile {
         CornerProfile::ArchitecturalCrisp => 14,
@@ -103,30 +105,52 @@ pub fn generate_studio_css(theme: &ResolvedTheme) -> String {
         CornerProfile::TechnicalChamfer => 2,
     };
     let pill_r = g.pill_radius_px;
+    let subtab_inner_r = if pill_r >= 999 {
+        999
+    } else {
+        pill_r.saturating_sub(2).max(2)
+    };
     let card_r = g.card_radius_px;
     let ctrl_r = g.control_radius_px;
     let win_r = g.window_radius_px;
     let border_w = g.border_width_px;
 
+    let selected_spine_rule = if spine_w > 0 {
+        format!("border-left: {spine_w}px solid var(--nyx-accent);")
+    } else {
+        String::new()
+    };
+    let hero_spine_rule = if spine_w > 0 {
+        format!("border-left: {spine_w}px solid var(--nyx-accent);")
+    } else {
+        String::new()
+    };
+    let banner_spine_w = spine_w.max(3);
+
     let motion = if theme.reduced_motion {
         "transition: none;"
     } else {
-        "transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;"
+        "transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 140ms cubic-bezier(0.22, 1, 0.36, 1), transform 110ms cubic-bezier(0.22, 1, 0.36, 1);"
+    };
+    let press_scale = if theme.reduced_motion {
+        ""
+    } else {
+        "transform: scale(0.985);"
     };
     let hero_shadow = if theme.mode.is_dark() {
-        "inset 0 1px 0 rgba(255, 255, 255, 0.06)"
+        "0 2px 10px rgba(0, 0, 0, 0.22), inset 0 1px 0 var(--nyx-specular-top)"
     } else {
-        "0 2px 6px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.72)"
+        "0 2px 8px rgba(15, 23, 32, 0.06), inset 0 1px 0 var(--nyx-specular-top)"
     };
     let card_shadow = if theme.mode.is_dark() {
-        "inset 0 1px 0 rgba(255, 255, 255, 0.045)"
+        "0 1px 4px rgba(0, 0, 0, 0.16), inset 0 1px 0 var(--nyx-specular-top)"
     } else {
-        "0 1px 3px rgba(0, 0, 0, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.68)"
+        "0 1px 3px rgba(15, 23, 32, 0.05), inset 0 1px 0 var(--nyx-specular-top)"
     };
     let subcard_shadow = if theme.mode.is_dark() {
-        "inset 0 1px 0 rgba(255, 255, 255, 0.03)"
+        "inset 0 1px 0 rgba(255, 255, 255, 0.04)"
     } else {
-        "0 1px 2px rgba(0, 0, 0, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.56)"
+        "0 1px 2px rgba(15, 23, 32, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.62)"
     };
     let modal_scrim = if theme.mode.is_dark() {
         "rgba(4, 7, 11, 0.62)"
@@ -139,23 +163,24 @@ pub fn generate_studio_css(theme: &ResolvedTheme) -> String {
         "rgba(15, 23, 32, 0.38)"
     };
     let modal_shadow = if theme.mode.is_dark() {
-        "0 18px 46px 2px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.08)"
+        "0 18px 46px 2px rgba(0, 0, 0, 0.56), inset 0 1px 0 var(--nyx-specular-top)"
     } else {
-        "0 18px 42px 2px rgba(15, 23, 32, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.72)"
+        "0 18px 42px 2px rgba(15, 23, 32, 0.20), inset 0 1px 0 var(--nyx-specular-top)"
     };
     let revert_shadow = if theme.mode.is_dark() {
-        "0 20px 52px 4px rgba(0, 0, 0, 0.64), inset 0 1px 0 rgba(255, 255, 255, 0.08)"
+        "0 20px 52px 4px rgba(0, 0, 0, 0.64), inset 0 1px 0 var(--nyx-specular-top)"
     } else {
-        "0 20px 46px 4px rgba(15, 23, 32, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.72)"
+        "0 20px 46px 4px rgba(15, 23, 32, 0.20), inset 0 1px 0 var(--nyx-specular-top)"
     };
     let danger_tint = if theme.mode.is_dark() { 18 } else { 10 };
     let badge_tint = if theme.mode.is_dark() { 16 } else { 10 };
     let flash_wash_tint = if theme.mode.is_dark() { 14 } else { 9 };
 
-    let nav_index_px = ((theme.base_size_px * 0.75).max(9.5) * 10.0).round() / 10.0;
-    let nav_title_px = ((theme.base_size_px * 0.89).max(11.0) * 10.0).round() / 10.0;
-    let nav_sub_px = ((theme.base_size_px * 0.75).max(9.5) * 10.0).round() / 10.0;
-    let badge_px = ((theme.base_size_px * 0.75).max(9.5) * 10.0).round() / 10.0;
+    // `.nyx-nav-title` serves as both rail item title and sub-card heading across 170+ widgets:
+    // keep it at `1.0×` base size (`13.5px` default) so headings always outrank `12px` captions.
+    let nav_title_px = ((theme.base_size_px * 1.0).max(12.5) * 10.0).round() / 10.0;
+    let nav_sub_px = ((theme.base_size_px * 0.76).max(9.5) * 10.0).round() / 10.0;
+    let badge_px = ((theme.base_size_px * 0.76).max(9.5) * 10.0).round() / 10.0;
     let kbd_px = ((theme.base_size_px * 0.79).max(10.0) * 10.0).round() / 10.0;
     let metric_big_px = ((theme.base_size_px * 1.43).max(16.0) * 10.0).round() / 10.0;
     let metric_sm_px = ((theme.base_size_px * 0.86).max(10.5) * 10.0).round() / 10.0;
@@ -171,43 +196,45 @@ window.nyx-studio-window {{
 .nyx-studio-headerbar {{
   background-color: var(--nyx-surface-low);
   color: var(--nyx-ink);
-  border-bottom: 1px solid var(--nyx-hairline-strong);
+  border-bottom: 1px solid var(--nyx-border-subtle);
   min-height: 44px;
 }}
 
 .nyx-studio-rail {{
   background-color: var(--nyx-surface-low);
-  border-right: 1px solid var(--nyx-hairline-strong);
+  border-right: 1px solid var(--nyx-border-subtle);
   min-width: 240px;
-  padding: 8px 10px;
+  padding: 10px 10px;
 }}
 
 window.nyx-studio-window.archetype-soft .nyx-studio-rail {{
   background-color: var(--nyx-surface-card);
+  border-right: 1px solid var(--nyx-border-subtle);
   padding: 12px 12px;
+}}
+
+window.nyx-studio-window.archetype-soft .nyx-domain-card {{
+  border-color: var(--nyx-border-subtle);
 }}
 
 window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   background-color: var(--nyx-sunken);
-  border-right: 2px solid var(--nyx-hairline-strong);
+  border-right: 2px solid var(--nyx-border-strong);
   padding: 8px 8px;
 }}
 
-.nyx-rail-brand-box {{
-  background-color: var(--nyx-surface-card);
-  border: 1px solid var(--nyx-hairline);
-  border-left: {spine_w}px solid var(--nyx-accent);
-  border-radius: {card_r}px;
-  padding: 5px 10px;
+window.nyx-studio-window.archetype-chamfer .nyx-domain-card,
+window.nyx-studio-window.archetype-chamfer .nyx-domain-hero {{
+  border-color: var(--nyx-border-strong);
 }}
 
 .nyx-jump-trigger {{
   background-color: var(--nyx-sunken);
   color: var(--nyx-ink-secondary);
-  border: 1px solid var(--nyx-hairline-strong);
+  border: 1px solid var(--nyx-border-strong);
   border-radius: {ctrl_r}px;
-  padding: 4px 10px;
-  min-height: 28px;
+  padding: 5px 10px;
+  min-height: 30px;
   {motion}
 }}
 
@@ -215,6 +242,11 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   background-color: var(--nyx-surface-high);
   color: var(--nyx-ink);
   border-color: var(--nyx-accent);
+}}
+
+.nyx-jump-trigger:active {{
+  background-color: var(--nyx-sunken);
+  {press_scale}
 }}
 
 .nyx-jump-trigger:focus-visible {{
@@ -230,7 +262,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   background-color: transparent;
   border-radius: {nav_radius}px;
   padding: 0;
-  margin: 0;
+  margin: 1px 0;
 }}
 
 /* Grouped rail section headers: non-selectable rows with no hover/selection chrome */
@@ -238,7 +270,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 .nyx-nav-list > row.nyx-nav-group-row:hover,
 .nyx-nav-list > row.nyx-nav-group-row:selected {{
   background-color: transparent;
-  margin: 5px 0 1px 0;
+  margin: 8px 0 2px 0;
   padding: 0;
 }}
 
@@ -275,7 +307,12 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 .nyx-nav-list > row:hover .nyx-nav-row {{
   background-color: var(--nyx-surface-card);
   color: var(--nyx-ink);
-  border-color: var(--nyx-hairline);
+  border-color: var(--nyx-border-subtle);
+}}
+
+.nyx-nav-list > row:active .nyx-nav-row {{
+  background-color: var(--nyx-sunken);
+  {press_scale}
 }}
 
 .nyx-nav-list > row:focus-visible .nyx-nav-row {{
@@ -288,26 +325,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
   background-color: var(--nyx-accent-container);
   color: var(--nyx-on-accent-container);
   border-color: var(--nyx-accent);
-  border-left: {spine_w}px solid var(--nyx-accent);
-}}
-
-.nyx-nav-index {{
-  font-family: "{mono}", "{cjk}", monospace;
-  font-size: {nav_index_px}px;
-  font-weight: 700;
-  font-feature-settings: "tnum" 1, "zero" 1;
-  color: var(--nyx-ink-muted);
-  background-color: var(--nyx-sunken);
-  border: 1px solid var(--nyx-hairline);
-  border-radius: {ctrl_r}px;
-  padding: 2px 5px;
-  min-width: 22px;
-}}
-
-.nyx-nav-list > row:selected .nyx-nav-index {{
-  background-color: var(--nyx-accent);
-  color: var(--nyx-on-accent);
-  border-color: var(--nyx-accent);
+  {selected_spine_rule}
 }}
 
 .nyx-nav-title {{
@@ -323,9 +341,9 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 
 .nyx-rail-footer-card {{
   background-color: var(--nyx-sunken);
-  border: 1px solid var(--nyx-hairline-strong);
+  border: 1px solid var(--nyx-border-subtle);
   border-radius: {card_r}px;
-  padding: 6px 10px;
+  padding: 7px 10px;
 }}
 
 /* Editorial Asymmetric Content Viewport */
@@ -339,8 +357,8 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 
 .nyx-domain-hero {{
   background-color: var(--nyx-surface-card);
-  border: {border_w}px solid var(--nyx-hairline-strong);
-  border-left: {spine_w}px solid var(--nyx-accent);
+  border: {border_w}px solid var(--nyx-border-strong);
+  {hero_spine_rule}
   border-radius: {card_r}px;
   padding: 14px 18px;
   box-shadow: {hero_shadow};
@@ -349,7 +367,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 .nyx-domain-card {{
   background-color: var(--nyx-surface-card);
   color: var(--nyx-ink);
-  border: {border_w}px solid var(--nyx-hairline);
+  border: {border_w}px solid var(--nyx-border-subtle);
   border-radius: {card_r}px;
   padding: {card_pad}px;
   box-shadow: {card_shadow};
@@ -357,7 +375,7 @@ window.nyx-studio-window.archetype-chamfer .nyx-studio-rail {{
 }}
 
 .nyx-domain-card:hover {{
-  border-color: var(--nyx-hairline-strong);
+  border-color: var(--nyx-border-strong);
 }}
 
 .nyx-domain-card.jump-flash {{
@@ -373,16 +391,26 @@ button.nyx-subcard {{
   background-image: none;
   background-color: var(--nyx-surface-high);
   color: var(--nyx-ink);
-  border: 1px solid var(--nyx-hairline);
+  border: 1px solid var(--nyx-border-subtle);
   border-radius: {ctrl_r}px;
   box-shadow: {subcard_shadow};
-  padding: 9px 11px;
+  padding: 10px 12px;
   {motion}
 }}
 
 button.nyx-subcard:hover,
 .nyx-subcard:hover {{
+  border-color: var(--nyx-border-strong);
+}}
+
+button.nyx-subcard:hover {{
+  background-color: var(--nyx-surface-highest);
   border-color: var(--nyx-accent);
+}}
+
+button.nyx-subcard:active {{
+  background-color: var(--nyx-sunken);
+  {press_scale}
 }}
 
 button.nyx-subcard:focus-visible,
@@ -396,7 +424,7 @@ button.nyx-subcard.selected {{
   background-color: var(--nyx-accent-container);
   color: var(--nyx-on-accent-container);
   border-color: var(--nyx-accent);
-  border-left: {spine_w}px solid var(--nyx-accent);
+  {selected_spine_rule}
 }}
 
 .nyx-stream-row {{
@@ -523,7 +551,8 @@ button.nyx-subcard.selected {{
 .nyx-preset-card:active,
 .nyx-archetype-card:active,
 .nyx-wallpaper-tile:active {{
-  background-color: var(--nyx-surface-highest);
+  background-color: var(--nyx-sunken);
+  {press_scale}
 }}
 
 .nyx-action-primary:active,
@@ -531,11 +560,13 @@ button.nyx-subcard.selected {{
 .nyx-pill-btn:checked:active {{
   background-color: color-mix(in oklab, var(--nyx-accent) 82%, black);
   color: var(--nyx-on-accent);
+  {press_scale}
 }}
 
 .nyx-action-danger:active {{
   background-color: var(--nyx-error);
   color: var(--nyx-on-error);
+  {press_scale}
 }}
 
 .nyx-pill-btn:focus-visible,
@@ -544,7 +575,8 @@ button.nyx-subcard.selected {{
 .nyx-swatch-chip:focus-visible,
 .nyx-preset-card:focus-visible,
 .nyx-archetype-card:focus-visible,
-.nyx-wallpaper-tile:focus-visible {{
+.nyx-wallpaper-tile:focus-visible,
+menubutton.nyx-cpu-menu > button:focus-visible {{
   outline: 2px solid var(--nyx-accent);
   outline-offset: 1px;
 }}
@@ -559,7 +591,7 @@ button.nyx-subcard.selected {{
 menubutton.nyx-cpu-menu > button {{
   background-color: var(--nyx-surface-high);
   color: var(--nyx-ink);
-  border: 1px solid var(--nyx-hairline-strong);
+  border: 1px solid var(--nyx-border-strong);
   border-radius: {pill_r}px;
   padding: 4px 10px;
   min-height: 28px;
@@ -569,7 +601,13 @@ menubutton.nyx-cpu-menu > button {{
 
 menubutton.nyx-cpu-menu > button:hover {{
   border-color: var(--nyx-accent);
+  background-color: var(--nyx-surface-highest);
   color: var(--nyx-ink);
+}}
+
+menubutton.nyx-cpu-menu > button:active {{
+  background-color: var(--nyx-sunken);
+  {press_scale}
 }}
 
 menubutton.nyx-cpu-menu.active > button {{
@@ -630,6 +668,20 @@ menubutton.nyx-cpu-menu.active > button {{
   background-color: color-mix(in oklab, var(--nyx-error) {badge_tint}%, var(--nyx-sunken));
   color: var(--nyx-error);
   border-color: var(--nyx-error);
+}}
+
+/* Borderless inline badge variant used inside pill buttons to prevent pill-inside-pill chrome */
+.nyx-badge.nyx-badge-inline {{
+  background-color: transparent;
+  border-color: transparent;
+  padding: 0 2px;
+}}
+
+.nyx-empty-state {{
+  background-color: var(--nyx-sunken);
+  border: 1px dashed var(--nyx-border-strong);
+  border-radius: {card_r}px;
+  padding: 20px 18px;
 }}
 
 .nyx-kbd {{
@@ -749,7 +801,7 @@ textview.nyx-code-editor text {{
 .nyx-jump-list > row:selected {{
   background-color: var(--nyx-accent-container);
   color: var(--nyx-on-accent-container);
-  border-left: {spine_w}px solid var(--nyx-accent);
+  {selected_spine_rule}
 }}
 
 /* 10-Second Auto-Revert Display Safety Banner / Modal */
@@ -777,8 +829,8 @@ button.nyx-home-stat-btn {{
   background-image: none;
   background-color: var(--nyx-surface-high);
   color: var(--nyx-ink);
-  border: 1px solid var(--nyx-hairline);
-  border-radius: {ctrl_r}px;
+  border: 1px solid var(--nyx-border-subtle);
+  border-radius: {card_r}px;
   box-shadow: {subcard_shadow};
   padding: 10px 12px;
   {motion}
@@ -794,6 +846,7 @@ button.nyx-home-stat-btn:hover {{
 button.nyx-home-stat-btn:active {{
   background-color: var(--nyx-sunken);
   border-color: var(--nyx-accent);
+  {press_scale}
 }}
 
 .nyx-home-stat-btn:focus-visible,
@@ -847,23 +900,44 @@ button.nyx-nav-back-btn:disabled {{
 .nyx-autofix-banner {{
   background-color: var(--nyx-sunken);
   color: var(--nyx-ink);
-  border: 1px solid var(--nyx-hairline-strong);
-  border-left: {spine_w}px solid var(--nyx-hairline-strong);
+  border: 1px solid var(--nyx-border-strong);
+  border-left: {banner_spine_w}px solid var(--nyx-border-strong);
   border-radius: {card_r}px;
   padding: 12px 14px;
   {motion}
 }}
 
+.nyx-autofix-banner.pending {{
+  background-color: color-mix(in oklab, var(--nyx-accent) 8%, var(--nyx-surface-high));
+  border-color: var(--nyx-border-strong);
+  border-left: {banner_spine_w}px solid var(--nyx-accent);
+}}
+
 .nyx-autofix-banner.ok {{
   background-color: color-mix(in oklab, var(--nyx-success) {badge_tint}%, var(--nyx-surface-high));
   border-color: var(--nyx-success);
-  border-left: {spine_w}px solid var(--nyx-success);
+  border-left: {banner_spine_w}px solid var(--nyx-success);
 }}
 
 .nyx-autofix-banner.warn {{
   background-color: color-mix(in oklab, var(--nyx-warning) {badge_tint}%, var(--nyx-surface-high));
   border-color: var(--nyx-warning);
-  border-left: {spine_w}px solid var(--nyx-warning);
+  border-left: {banner_spine_w}px solid var(--nyx-warning);
+}}
+
+.nyx-autofix-trigger {{
+  border-radius: {ctrl_r}px;
+  padding: 2px 6px;
+  {motion}
+}}
+
+.nyx-autofix-trigger:hover {{
+  background-color: var(--nyx-glass-hover);
+}}
+
+.nyx-autofix-trigger:focus-visible {{
+  outline: 2px solid var(--nyx-accent);
+  outline-offset: 2px;
 }}
 
 .nyx-autofix-banner.jump-flash {{
@@ -899,7 +973,7 @@ button.nyx-launch-card {{
   background-image: none;
   background-color: var(--nyx-surface-high);
   color: var(--nyx-ink);
-  border: 1px solid var(--nyx-hairline);
+  border: 1px solid var(--nyx-border-subtle);
   border-radius: {card_r}px;
   box-shadow: {subcard_shadow};
   {motion}
@@ -924,13 +998,14 @@ button.nyx-launch-card:hover {{
 button.nyx-quick-tile:active,
 button.nyx-launch-card:active {{
   background-color: var(--nyx-sunken);
+  {press_scale}
 }}
 
 button.nyx-quick-tile.active {{
   background-color: var(--nyx-accent-container);
   color: var(--nyx-on-accent-container);
   border-color: var(--nyx-accent);
-  border-left: {spine_w}px solid var(--nyx-accent);
+  {selected_spine_rule}
 }}
 
 button.nyx-quick-tile:focus-visible,
@@ -953,10 +1028,10 @@ button.nyx-quick-tile.active .nyx-quick-tile-icon {{
   color: var(--nyx-accent);
 }}
 
-/* Reusable in-page segmented sub-tab bar (`build_subtab_bar`) */
+/* Reusable in-page segmented sub-tab bar (`build_subtab_bar`) with concentric inner radii */
 .nyx-subtab-bar {{
   background-color: var(--nyx-sunken);
-  border: 1px solid var(--nyx-hairline-strong);
+  border: 1px solid var(--nyx-border-strong);
   border-radius: {pill_r}px;
   padding: 3px;
 }}
@@ -966,9 +1041,9 @@ button.nyx-subtab-btn {{
   background-color: transparent;
   color: var(--nyx-ink-secondary);
   border: 1px solid transparent;
-  border-radius: {pill_r}px;
+  border-radius: {subtab_inner_r}px;
   box-shadow: none;
-  padding: 4px 10px;
+  padding: 4px 11px;
   min-height: 28px;
   font-weight: 600;
   {motion}
@@ -979,9 +1054,14 @@ button.nyx-subtab-btn:hover {{
   color: var(--nyx-ink);
 }}
 
+button.nyx-subtab-btn:active {{
+  background-color: var(--nyx-sunken);
+  {press_scale}
+}}
+
 button.nyx-subtab-btn.active {{
-  background-color: var(--nyx-accent);
-  color: var(--nyx-on-accent);
+  background-color: var(--nyx-accent-container);
+  color: var(--nyx-on-accent-container);
   border-color: var(--nyx-accent);
   font-weight: 700;
 }}
@@ -991,7 +1071,6 @@ button.nyx-subtab-btn:focus-visible {{
   outline-offset: 1px;
 }}
 "#,
-        nav_index_px = nav_index_px,
         nav_title_px = nav_title_px,
         nav_sub_px = nav_sub_px,
         badge_px = badge_px,
@@ -1006,13 +1085,17 @@ button.nyx-subtab-btn:focus-visible {{
         revert_scrim = revert_scrim,
         modal_shadow = modal_shadow,
         revert_shadow = revert_shadow,
-        spine_w = spine_w,
+        banner_spine_w = banner_spine_w,
+        selected_spine_rule = selected_spine_rule,
+        hero_spine_rule = hero_spine_rule,
+        press_scale = press_scale,
         card_r = card_r,
         ctrl_r = ctrl_r,
         nav_radius = nav_radius,
         nav_row_pad_v = nav_pad_v.saturating_sub(1),
         card_pad = card_pad,
         pill_r = pill_r,
+        subtab_inner_r = subtab_inner_r,
         win_r = win_r,
         border_w = border_w,
         motion = motion,

@@ -23,6 +23,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use gtk4::prelude::WidgetExt;
 use gtk4_layer_shell::KeyboardMode;
 use selandia_ipc::{DaemonEvent, OsdPayload, PerfMode, ShellSurface, SurfaceAction, UiLocale};
 
@@ -95,6 +96,20 @@ fn apply_perf_state_change(
     guard
         .backend
         .send(BackendCommand::ApplyPerfMode { mode, auto_enabled });
+}
+
+fn persist_night_light_json<T: serde::Serialize>(nl: &T) {
+    let path = selandia_sys::state_root_dir().join("night-light.json");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut json) = serde_json::to_string_pretty(nl) {
+        json.push('\n');
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
 }
 
 fn retire_polkit_locked(guard: &mut ShellCoordinator) -> (u64, gtk4::ApplicationWindow) {
@@ -190,6 +205,10 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                         guard.quick_deck.update_anchor(&guard.model);
                         guard.quick_deck_anchor_dirty = false;
                     }
+                    if guard.model.brightness_available {
+                        guard.model.snapshot.brightness_percent =
+                            guard.backend.brightness.get_percent();
+                    }
                     guard.quick_deck.collapse_expanders();
                     match section {
                         QuickDeckSection::Wifi => {
@@ -237,32 +256,67 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             rc_coord.borrow_mut().sync_compositor_blur_all();
         }
         UiEvent::BarToggle => {
-            let mut guard = rc_coord.borrow_mut();
-            let next = !guard.model.snapshot.rail_visible;
-            guard.model.snapshot.rail_visible = next;
-            let win = guard.rail.window.clone();
-            let pending_seq = if next {
-                guard.present_layer_surface("selandia-rail", &win, KeyboardMode::None);
-                None
-            } else {
-                Some(guard.prepare_retire_layer_surface("selandia-rail", &win))
+            let (next, need_deck_timer, pending_unmaps) = {
+                let mut guard = rc_coord.borrow_mut();
+                let next = !guard.model.snapshot.rail_visible;
+                guard.model.snapshot.rail_visible = next;
+                guard.rail.set_rail_visible_flag(next);
+                let keyed: Vec<(&'static str, gtk4::ApplicationWindow, bool)> = guard
+                    .rail
+                    .keyed_windows()
+                    .into_iter()
+                    .map(|(k, w)| (k, w.clone(), guard.rail.island_should_be_visible(k)))
+                    .collect();
+                let mut pending_unmaps: Vec<(&'static str, u64, gtk4::ApplicationWindow)> =
+                    Vec::new();
+                for (key, win, should_show) in keyed {
+                    if next && should_show {
+                        guard.present_layer_surface(key, &win, KeyboardMode::None);
+                    } else if win.is_visible() {
+                        let seq = guard.prepare_retire_layer_surface(key, &win);
+                        pending_unmaps.push((key, seq, win));
+                    }
+                }
+                if next {
+                    guard.rail.sync_dynamic_offsets();
+                    if !guard.model.ephemeral {
+                        guard.backend.send(BackendCommand::SampleHardwareOnce);
+                    }
+                }
+                guard.sync_compositor_blur_all();
+                let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
+                    surface: "selandia-rail".to_string(),
+                    visible: next,
+                });
+                let need_timer =
+                    !guard.model.ephemeral && (guard.is_quick_deck_open() || guard.is_rail_open());
+                (next, need_timer, pending_unmaps)
             };
-            guard.sync_compositor_blur_all();
-            let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
-                surface: "selandia-rail".to_string(),
-                visible: next,
-            });
-            drop(guard);
+            let _ = next;
             ShellCoordinator::schedule_keyboard_mode_flush(rc_coord);
-            if let Some(seq) = pending_seq {
-                ShellCoordinator::schedule_deferred_unmap(rc_coord, "selandia-rail", seq, win);
+            for (key, seq, win) in pending_unmaps {
+                ShellCoordinator::schedule_deferred_unmap(rc_coord, key, seq, win);
             }
+            ShellCoordinator::sync_deck_telemetry_timer(rc_coord, need_deck_timer);
         }
         UiEvent::SetDockEdge(edge) => {
             let _ = rc_coord
                 .borrow_mut()
                 .apply_theme_and_settings_live(ThemeUpdateParams {
                     rail_edge: Some(edge),
+                    ..ThemeUpdateParams::default()
+                });
+            schedule_deferred_theme_housekeeping(rc_coord);
+        }
+        UiEvent::SetRailStyle {
+            style,
+            show_telemetry,
+        } => {
+            let _ = rc_coord
+                .borrow_mut()
+                .apply_theme_and_settings_live(ThemeUpdateParams {
+                    rail_style: Some(style),
+                    rail_show_telemetry: show_telemetry,
                     ..ThemeUpdateParams::default()
                 });
             schedule_deferred_theme_housekeeping(rc_coord);
@@ -401,8 +455,15 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         UiEvent::SetOveramp(enabled) => {
             let mut guard = rc_coord.borrow_mut();
             guard.model.audio.overamp_enabled = enabled;
+            guard.model.user_state.appearance.audio_overamp = enabled;
             if !enabled && guard.model.snapshot.audio_volume_percent > 100 {
                 guard.model.snapshot.audio_volume_percent = 100;
+            }
+            if !guard.model.ephemeral {
+                let app_path = selandia_sys::AppearanceConfigFile::default_path();
+                let mut app_cfg = selandia_sys::AppearanceConfigFile::load_from(&app_path);
+                app_cfg.audio_overamp = enabled;
+                let _ = app_cfg.save_to(&app_path);
             }
             guard.quick_deck.sync_sliders_only(&guard.model);
             guard.backend.send(BackendCommand::SetOveramp(enabled));
@@ -430,12 +491,25 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                 output_name: out_name,
             });
         }
+        UiEvent::BrightnessUpdated(pct) => {
+            let mut guard = rc_coord.borrow_mut();
+            let clamped = pct.min(100);
+            guard.model.snapshot.brightness_percent = clamped;
+            if guard.is_quick_deck_open() {
+                guard.quick_deck.sync_sliders_only(&guard.model);
+            }
+        }
         UiEvent::ToggleNightLight => {
             let mut guard = rc_coord.borrow_mut();
             guard.model.night_light_enabled = !guard.model.night_light_enabled;
             let en = guard.model.night_light_enabled;
             let kelvin = guard.model.night_light_kelvin;
             let loc = guard.model.locale();
+            guard.model.user_state.night_light.enabled = en;
+            guard.model.user_state.night_light.kelvin = kelvin.clamp(2500, 6500) as u16;
+            if !guard.model.ephemeral {
+                persist_night_light_json(&guard.model.user_state.night_light);
+            }
             guard.quick_deck.sync_from_model(&guard.model);
             guard
                 .backend
@@ -448,6 +522,42 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             };
             guard.osd.show_payload(&OsdPayload::Custom {
                 icon: "weather-clear-night-symbolic".to_string(),
+                label,
+                progress: None,
+            });
+        }
+        UiEvent::SetNightLight { enabled, kelvin } => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.night_light_enabled = enabled;
+            if let Some(k) = kelvin {
+                guard.model.night_light_kelvin = k.clamp(2500, 6500);
+            }
+            let eff_kelvin = guard.model.night_light_kelvin;
+            guard.model.user_state.night_light.enabled = enabled;
+            guard.model.user_state.night_light.kelvin = eff_kelvin as u16;
+            if !guard.model.ephemeral {
+                persist_night_light_json(&guard.model.user_state.night_light);
+            }
+            if guard.is_quick_deck_open() {
+                guard.quick_deck.sync_from_model(&guard.model);
+            }
+            guard.backend.send(BackendCommand::SetNightLight {
+                enabled,
+                kelvin: eff_kelvin,
+            });
+        }
+        UiEvent::ShowOsd(payload) => {
+            rc_coord.borrow_mut().osd.show_payload(&payload);
+        }
+        UiEvent::WifiConnectNeedsAuth(ssid) => {
+            let guard = rc_coord.borrow();
+            let loc = guard.model.locale();
+            let label = match loc {
+                UiLocale::ZhCn => format!("连接 {ssid} 需要密码，请在 Studio 网络页输入"),
+                UiLocale::EnUs => format!("{ssid} requires a password — open Studio Network"),
+            };
+            guard.osd.show_payload(&OsdPayload::Custom {
+                icon: "network-wireless-encrypted-symbolic".to_string(),
                 label,
                 progress: None,
             });
@@ -534,6 +644,10 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         UiEvent::SetPerfMode(mode) => {
             let mut guard = rc_coord.borrow_mut();
             apply_perf_state_change(&mut guard, Some(mode), None);
+        }
+        UiEvent::SetPerfModeAndAuto { mode, auto_enabled } => {
+            let mut guard = rc_coord.borrow_mut();
+            apply_perf_state_change(&mut guard, Some(mode), auto_enabled);
         }
         UiEvent::TogglePerfAuto => {
             let mut guard = rc_coord.borrow_mut();
@@ -698,6 +812,8 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         UiEvent::TrayFetchMenu {
             registered_id,
             menu_path,
+            x,
+            y,
         } => {
             rc_coord
                 .borrow()
@@ -705,6 +821,8 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                 .send(BackendCommand::TrayFetchMenu {
                     registered_id,
                     menu_path,
+                    x,
+                    y,
                 });
         }
         UiEvent::TrayMenuClick {
@@ -887,6 +1005,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         UiEvent::BluetoothUpdated(bt_snap) => {
             let mut guard = rc_coord.borrow_mut();
             guard.model.bluetooth = bt_snap;
+            guard.rail.sync_from_model(&guard.model);
             if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
             }
@@ -992,6 +1111,14 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             guard.model.snapshot.perf_mode = mode;
             if let Some(dnd) = recommended_dnd {
                 guard.model.snapshot.dnd_enabled = dnd;
+                if dnd {
+                    guard.toast.clear_all();
+                }
+                if guard.is_surface_key_open("selandia-notifications") {
+                    guard.notif_drawer.sync_header_only(&guard.model);
+                } else {
+                    guard.notif_drawer_dirty = true;
+                }
             }
             guard.rail.sync_from_model(&guard.model);
             if guard.is_quick_deck_open() {

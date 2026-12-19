@@ -14,7 +14,7 @@ use thiserror::Error;
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CliParseError {
     #[error(
-        "missing subcommand (expected e.g. launcher, clipboard, quick, ai, studio, notifications, dnd, power, bar-toggle, dock-edge, locale, record, ocr, osd, volume, brightness, media, perf-cycle, perf-set, perf-status, wallpaper, theme-reload, lock, launch, color-pick, status, ping, events, monkey)"
+        "missing subcommand (expected e.g. launcher, clipboard, clipboard-clear, quick, ai, studio, notifications, notifications-clear, dnd, power, surface, bar-toggle, dock-edge, rail-style, locale, record, ocr, osd, volume, brightness, media, perf-cycle, perf-set, perf-toggle-auto, perf-restore-auto, perf-status, idle-toggle, wallpaper, reload, theme-reload, lock, launch, color-pick, status, ping, events, monkey)"
     )]
     MissingCommand,
 
@@ -346,15 +346,8 @@ where
         CliCommand::LocaleToggle => Ok(DaemonRequest::SetLocale {
             locale: UiLocale::from_env().toggle(),
         }),
-        CliCommand::VolumeSet { percent } => Ok(DaemonRequest::Osd(OsdPayload::Volume {
-            percent,
-            muted: percent == 0,
-            device_label: None,
-        })),
-        CliCommand::BrightnessSet { percent } => Ok(DaemonRequest::Osd(OsdPayload::Brightness {
-            percent,
-            output_name: None,
-        })),
+        CliCommand::VolumeSet { percent } => Ok(DaemonRequest::VolumeSet { percent }),
+        CliCommand::BrightnessSet { percent } => Ok(DaemonRequest::BrightnessSet { percent }),
         CliCommand::Events { .. } => Ok(DaemonRequest::SubscribeEvents),
         CliCommand::Launch { category, .. } => Err(CliParseError::InvalidArgument {
             command: "launch".to_string(),
@@ -924,6 +917,8 @@ fn parse_theme_reload(cmd: &str, rest: &[String]) -> Result<DaemonRequest, CliPa
     let mut locale: Option<UiLocale> = None;
     let mut opacity_override: Option<f32> = None;
     let mut font_scale: Option<f32> = None;
+    let mut reduced_motion: Option<bool> = None;
+    let mut clear_opacity_override = false;
     let mut positional_idx = 0usize;
     let mut i = 0usize;
 
@@ -1078,11 +1073,24 @@ fn parse_theme_reload(cmd: &str, rest: &[String]) -> Result<DaemonRequest, CliPa
                 )?);
                 i += 1;
             }
+            "--reduced-motion" => {
+                reduced_motion = Some(true);
+                i += 1;
+            }
+            "--no-reduced-motion" => {
+                reduced_motion = Some(false);
+                i += 1;
+            }
+            "--clear-opacity" => {
+                opacity_override = None;
+                clear_opacity_override = true;
+                i += 1;
+            }
             _ if tok.starts_with('-') => {
                 return Err(CliParseError::InvalidArgument {
                     command: cmd.to_string(),
                     reason: format!(
-                        "unknown flag '{tok}' (expected --preset, --dark, --light, --edge, --eye-care, --corner, --locale, --opacity, --font-scale)"
+                        "unknown flag '{tok}' (expected --preset, --dark, --light, --edge, --eye-care, --corner, --locale, --opacity, --clear-opacity, --font-scale, --reduced-motion, --no-reduced-motion)"
                     ),
                 });
             }
@@ -1128,6 +1136,8 @@ fn parse_theme_reload(cmd: &str, rest: &[String]) -> Result<DaemonRequest, CliPa
         locale,
         opacity_override,
         font_scale,
+        reduced_motion,
+        clear_opacity_override,
     })
 }
 
@@ -1377,6 +1387,39 @@ fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseEr
             let edge = parse_dock_edge_arg(cmd, cmd, raw)?;
             Ok(CliCommand::Rpc(DaemonRequest::SetDockEdge { edge }))
         }
+        "rail-style" | "bar-style" => {
+            let Some(raw) = rest.first() else {
+                return Err(CliParseError::InvalidArgument {
+                    command: cmd.to_string(),
+                    reason: "missing rail style (expected floating_islands|unified_spine)".to_string(),
+                });
+            };
+            let style = selandia_ipc::RailStyle::from_slug(raw).ok_or_else(|| {
+                CliParseError::InvalidArgument {
+                    command: cmd.to_string(),
+                    reason: format!(
+                        "unknown rail style '{raw}' (expected floating_islands|unified_spine)"
+                    ),
+                }
+            })?;
+            let mut show_telemetry = None;
+            for arg in rest.iter().skip(1) {
+                match arg.as_str() {
+                    "--telemetry" | "--show-telemetry" => show_telemetry = Some(true),
+                    "--no-telemetry" | "--hide-telemetry" => show_telemetry = Some(false),
+                    other => {
+                        return Err(CliParseError::InvalidArgument {
+                            command: cmd.to_string(),
+                            reason: format!("unexpected argument '{other}'"),
+                        });
+                    }
+                }
+            }
+            Ok(CliCommand::Rpc(DaemonRequest::SetRailStyle {
+                style,
+                show_telemetry,
+            }))
+        }
         "locale" => {
             let Some(raw) = rest.first() else {
                 return Err(CliParseError::InvalidArgument {
@@ -1584,19 +1627,28 @@ fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseEr
                 command: cmd.to_string(),
                 reason: format!("unknown perf mode '{raw}'"),
             })?;
-            if let Some(source) = rest.get(1)
-                && !matches!(source.as_str(), "manual" | "auto")
-            {
-                return Err(CliParseError::InvalidArgument {
-                    command: cmd.to_string(),
-                    reason: format!("unexpected perf source '{source}' (expected manual|auto)"),
-                });
-            }
-            Ok(CliCommand::Rpc(DaemonRequest::PerfSet { mode }))
+            let auto_enabled = match rest.get(1).map(String::as_str) {
+                None => None,
+                Some("manual") => Some(false),
+                Some("auto") => Some(true),
+                Some(source) => {
+                    return Err(CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: format!(
+                            "unexpected perf source '{source}' (expected manual|auto)"
+                        ),
+                    });
+                }
+            };
+            Ok(CliCommand::Rpc(DaemonRequest::PerfSet {
+                mode,
+                auto_enabled,
+            }))
         }
-        "perf-toggle-auto" | "perf-restore-auto" => {
-            Ok(CliCommand::Rpc(DaemonRequest::PerfToggleAuto))
-        }
+        "perf-toggle-auto" => Ok(CliCommand::Rpc(DaemonRequest::PerfToggleAuto)),
+        "perf-restore-auto" => Ok(CliCommand::Rpc(DaemonRequest::PerfSetAuto {
+            enabled: true,
+        })),
         "perf-status" => Ok(CliCommand::PerfStatus),
         "idle-toggle" => Ok(CliCommand::Rpc(DaemonRequest::IdleToggle)),
         "wallpaper" | "wallpaper-cycle" => match rest.first().map(String::as_str) {
@@ -1685,7 +1737,7 @@ fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseEr
                 other => Err(CliParseError::InvalidArgument {
                     command: cmd.to_string(),
                     reason: format!(
-                        "unknown launch target '{other}' (expected terminal|files|browser|editor)"
+                        "unknown launch target '{other}' (expected terminal|files|browser|editor|input|audio|network|bluetooth)"
                     ),
                 }),
             }
@@ -1785,8 +1837,11 @@ SURFACES & 10 STUDIO DOMAINS:
   notifications-clear                   Dismiss all notifications
   dnd                                   Toggle Do Not Disturb focus mode
   power                                 Open Tactile Power Overlay (Ctrl+Alt+Delete)
+  surface <name> [open|close|toggle]    Control any named shell surface directly
   bar-toggle                            Toggle Nyx Rail auto-hide (Mod+J)
   dock-edge <left|right|top|bottom>     Move Nyx Rail to left, right, top, or bottom edge
+  rail-style <floating_islands|unified_spine> [--telemetry|--no-telemetry]
+                                        Switch multi-island or classic unified Nyx Rail layout
   locale <zh_CN|en_US|toggle>           Switch desktop UI language live
   osd <kind> [value]                    Show non-focus-stealing Micro-OSD
 
@@ -1798,20 +1853,22 @@ CAPTURE, HARDWARE, MEDIA & THEMES:
   brightness <up|down|set> [step]       Step/set backlight or DDC/CI monitor brightness
   media <play-pause|next|previous|stop> Dispatch MPRIS playback command
   perf-cycle                            Cycle Eco -> Balanced -> Performance -> Gaming (Mod+Ctrl+P)
-  perf-set <eco|balanced|performance|gaming>
-  perf-toggle-auto                      Toggle automatic game/workload performance mode
+  perf-set <eco|balanced|performance|gaming> [manual|auto]
+  perf-toggle-auto | perf-restore-auto  Toggle or re-enable automatic game performance mode
   perf-status                           Print active performance mode & quantum state
   idle-toggle                           Toggle Wayland idle inhibitor (Mod+Ctrl+I)
-  wallpaper [cycle | set <path>]        Cycle playlist or crossfade to wallpaper (Mod+Ctrl+T)
-  theme-reload [--preset <id>] [--dark|--light] [--edge <left|right|top|bottom>]
-               [--eye-care <standard|comfort|night_warm>]
-               [--corner <architectural_crisp|soft_tactile|technical_chamfer>]
-               [--locale <zh_CN|en_US>] [--opacity <0.65..1.0>] [--font-scale <0.85..1.35>]
+  wallpaper [cycle|set <path>|reload-display]
+                                        Cycle playlist, set wallpaper, or reload display prefs (Mod+Ctrl+T)
+  reload | theme-reload [--preset <id>] [--dark|--light] [--edge <left|right|top|bottom>]
+                        [--eye-care <standard|comfort|night_warm>]
+                        [--corner <architectural_crisp|soft_tactile|technical_chamfer>]
+                        [--locale <zh_CN|en_US>] [--opacity <0.65..1.0>|--clear-opacity]
+                        [--font-scale <0.85..1.35>] [--reduced-motion|--no-reduced-motion]
 
 SESSION, APPS & INTROSPECTION:
   lock                                  Lock via daemon or fallback directly to selandia-lock (Mod+L)
-  launch <terminal|files|browser|editor|input>
-                                        Direct execvp of preferred installed application
+  launch <terminal|files|browser|editor|input|audio|network|bluetooth>
+                                        Direct execvp of preferred installed application or Studio tab
   status | ping | events [--count <n>]  Inspect daemon health or watch live IPC events
   monkey [--seed <u64>] [--rounds <u32>] [--wayland-input] [--report <path.json>]
                                         Execute 5-stage deterministic Chaos Monkey Test Suite
@@ -1831,25 +1888,32 @@ Selandia Nyx 原生桌面命令行控制器
   ai              切换 AI 助手侧栏 (Mod+A)
   quick           切换快捷控制面板 (Mod+Shift+A)
   studio          打开 Studio 系统设置工作台或直达指定设置卡片 (Mod+I)
-  notifications   切换通知与日历抽屉 (Mod+N)
-  dnd             切换勿扰模式
-  power           打开电源会话菜单 (Ctrl+Alt+Delete)
-  bar-toggle      切换 Nyx 侧栏显示或自动隐藏 (Mod+J)
-  dock-edge       切换侧栏停靠边缘（左侧、右侧、顶部、底部）
-  locale          即时切换界面语言（简体中文 / English）
+  notifications       切换通知与日历抽屉 (Mod+N)
+  notifications-clear 清空全部历史通知
+  dnd                 切换勿扰模式
+  power               打开电源会话菜单 (Ctrl+Alt+Delete)
+  surface             按名称直接打开、关闭或切换浮层界面
+  bar-toggle          切换 Nyx 侧栏显示或自动隐藏 (Mod+J)
+  dock-edge           切换侧栏停靠边缘（左侧、右侧、顶部、底部）
+  rail-style          切换多段悬浮岛或经典贯通式侧栏形态
+  locale              即时切换界面语言（简体中文 / English）
+  osd                 显示非抢占焦点微提示浮层
 
 录屏识字、硬件、媒体与主题：
-  ocr             选区离线屏幕识字并写入剪贴板 (Mod+Shift+O)
-  record          切换 GPU 硬件录屏或查看录制状态 (Mod+Shift+R)
-  color-pick      Niri 原生屏幕像素取色 (Mod+Shift+C)
-  volume          调节 PipeWire 音量或静音开关
-  brightness      调节屏幕背光或 DDC/CI 硬件亮度
-  media           发送 MPRIS 媒体播放控制指令
-  perf-cycle      循环切换四档性能模式 (Mod+Ctrl+P)
-  perf-status     查询当前性能档位与音频周期
-  idle-toggle     切换 Wayland 空闲常亮唤醒锁 (Mod+Ctrl+I)
-  wallpaper       切换壁纸或指定壁纸路径 (Mod+Ctrl+T)
-  theme-reload    热重载 18 套 WCAG AAA 主题预设、停靠边缘、语言、透明度与字号缩放
+  ocr                 选区离线屏幕识字并写入剪贴板 (Mod+Shift+O)
+  record              切换 GPU 硬件录屏或查看录制状态 (Mod+Shift+R)
+  color-pick          Niri 原生屏幕像素取色 (Mod+Shift+C)
+  volume              调节 PipeWire 音量或静音开关
+  brightness          调节屏幕背光或 DDC/CI 硬件亮度
+  media               发送 MPRIS 媒体播放控制指令
+  perf-cycle          循环切换四档性能模式 (Mod+Ctrl+P)
+  perf-set            指定性能档位及手动或自动切换模式
+  perf-toggle-auto    切换自动游戏性能识别开关 (Mod+Ctrl+Shift+P)
+  perf-status         查询当前性能档位与音频周期
+  idle-toggle         切换 Wayland 空闲常亮唤醒锁 (Mod+Ctrl+I)
+  wallpaper           切换壁纸、指定路径或重载壁纸显示参数 (Mod+Ctrl+T)
+  reload              热重载桌面组件、主题配置与合成器规则 (Mod+Ctrl+R)
+  theme-reload        热重载 18 套 WCAG AAA 主题预设、停靠边缘、语言、透明度与字号缩放
 
 会话、启动与诊断：
   lock            锁定会话或回退直调原生锁屏 (Mod+L)

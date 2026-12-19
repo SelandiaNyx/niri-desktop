@@ -32,7 +32,7 @@ pub(super) struct AudioBrightnessState {
     latest_audio_snap: AudioSnapshot,
     audio_internal_rx: mpsc::UnboundedReceiver<AudioSnapshot>,
     audio_sub_task: Option<JoinHandle<()>>,
-    brightness: BrightnessController,
+    _brightness: BrightnessController,
     night_light_tx: Option<std::sync::mpsc::Sender<(bool, u32)>>,
     ephemeral: bool,
     allow_compositor_connect: bool,
@@ -62,7 +62,7 @@ impl AudioBrightnessState {
         ui_tx: &mpsc::UnboundedSender<UiEvent>,
         bg_tasks: &mut Vec<JoinHandle<()>>,
     ) -> Self {
-        let audio = AudioController::new(false);
+        let audio = AudioController::new(user_state.appearance.audio_overamp);
         let (audio_internal_tx, audio_internal_rx) = mpsc::unbounded_channel::<AudioSnapshot>();
         let mut audio_sub_task = None;
         if !ephemeral {
@@ -76,6 +76,21 @@ impl AudioBrightnessState {
                     let _ = ui_tx_audio.send(UiEvent::AudioUpdated(snap));
                 }
             }));
+
+            // Relay real hardware brightness probe & updates into `ShellModel.snapshot.brightness_percent`
+            // so QuickDeck & `selandia-ctl status` never stay pinned to a stale `100%` boot default.
+            if !matches!(brightness.backend(), BrightnessBackend::Unavailable) {
+                let mut bright_rx = brightness.subscribe_percent();
+                let ui_tx_bright = ui_tx.clone();
+                let initial_pct = *bright_rx.borrow();
+                let _ = ui_tx_bright.send(UiEvent::BrightnessUpdated(initial_pct));
+                bg_tasks.push(tokio::spawn(async move {
+                    while bright_rx.changed().await.is_ok() {
+                        let pct = *bright_rx.borrow_and_update();
+                        let _ = ui_tx_bright.send(UiEvent::BrightnessUpdated(pct));
+                    }
+                }));
+            }
         }
 
         let night_light_tx = spawn_persistent_night_light_worker();
@@ -91,7 +106,7 @@ impl AudioBrightnessState {
             latest_audio_snap: AudioSnapshot::default(),
             audio_internal_rx,
             audio_sub_task,
-            brightness,
+            _brightness: brightness,
             night_light_tx,
             ephemeral,
             allow_compositor_connect,
@@ -158,10 +173,6 @@ impl AudioBrightnessState {
     async fn publish_cached_snapshot(&self) {
         let snap = self.audio.cached_snapshot().await;
         let _ = self.ui_tx.send(UiEvent::AudioUpdated(snap));
-    }
-
-    pub(super) fn set_brightness_percent(&self, pct: u8) {
-        self.brightness.set_percent(pct);
     }
 
     pub(super) fn set_night_light(&self, enabled: bool, kelvin: u32) {

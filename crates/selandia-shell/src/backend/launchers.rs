@@ -100,7 +100,12 @@ impl StudioSupervisor {
                 tokio::spawn(async move {
                     tokio::select! {
                         _ = ch.wait() => {}
-                        _ = kill_rx => {
+                        res = kill_rx => {
+                            if res.is_err() {
+                                // `detach()` dropped the sender during shell restart: leave Studio
+                                // running cleanly inside `app.slice` without sending SIGTERM.
+                                return;
+                            }
                             if pid > 0 {
                                 // SAFETY: `pid` is our live child process and has not been reaped yet.
                                 unsafe {
@@ -152,6 +157,16 @@ impl StudioSupervisor {
         if let Some(ktx) = self.kill_tx.take() {
             let _ = ktx.send(());
         }
+    }
+
+    /// Release supervisor handle without killing an isolated live `selandia-studio` window on
+    /// `selandia-shell` daemon restart (preserving `app.slice` cgroup isolation).
+    pub(super) fn detach(&mut self) {
+        self.pending_forward = None;
+        // Dropping `kill_tx` causes `kill_rx` to resolve with `Err(RecvError)` — check in select
+        // arm would treat `Err` as ready! Keep `kill_tx` intact only by clearing without sending,
+        // or handle `Ok(())` explicitly inside the wait task.
+        let _ = self.kill_tx.take();
     }
 }
 
@@ -219,6 +234,7 @@ impl SessionLockerHandle {
 pub(super) struct ScreenRecorderState {
     controller: ScreenRecorderController,
     ephemeral_started: Option<Instant>,
+    last_reported_active: bool,
     ephemeral: bool,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
 }
@@ -228,6 +244,7 @@ impl ScreenRecorderState {
         Self {
             controller: ScreenRecorderController::new(),
             ephemeral_started: None,
+            last_reported_active: false,
             ephemeral,
             ui_tx,
         }
@@ -236,6 +253,7 @@ impl ScreenRecorderState {
     pub(super) fn emit_status_tick(&mut self) {
         if self.ephemeral {
             if let Some(started) = self.ephemeral_started {
+                self.last_reported_active = true;
                 let _ = self.ui_tx.send(UiEvent::ScreenRecordingChanged {
                     active: true,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -246,9 +264,20 @@ impl ScreenRecorderState {
         } else {
             let st = self.controller.status();
             if st.active {
+                self.last_reported_active = true;
                 let _ = self.ui_tx.send(UiEvent::ScreenRecordingChanged {
                     active: true,
                     elapsed_ms: st.elapsed_ms,
+                    finished: None,
+                    error: None,
+                });
+            } else if self.last_reported_active {
+                // `gpu-screen-recorder` exited unexpectedly (crash / external signal): clear the
+                // Rail `● REC` pill immediately instead of leaving `recording_active` stuck true.
+                self.last_reported_active = false;
+                let _ = self.ui_tx.send(UiEvent::ScreenRecordingChanged {
+                    active: false,
+                    elapsed_ms: 0,
                     finished: None,
                     error: None,
                 });
@@ -259,6 +288,7 @@ impl ScreenRecorderState {
     pub(super) async fn toggle(&mut self) {
         if self.ephemeral {
             if let Some(started) = self.ephemeral_started.take() {
+                self.last_reported_active = false;
                 let dur = started.elapsed().as_millis() as u64;
                 let _ = self.ui_tx.send(UiEvent::ScreenRecordingChanged {
                     active: false,
@@ -272,6 +302,7 @@ impl ScreenRecorderState {
                 });
             } else {
                 self.ephemeral_started = Some(Instant::now());
+                self.last_reported_active = true;
                 let _ = self.ui_tx.send(UiEvent::ScreenRecordingChanged {
                     active: true,
                     elapsed_ms: 0,
@@ -280,6 +311,7 @@ impl ScreenRecorderState {
                 });
             }
         } else if self.controller.status().active {
+            self.last_reported_active = false;
             match self.controller.stop().await {
                 Ok(res) => {
                     let _ = self.ui_tx.send(UiEvent::ScreenRecordingChanged {
@@ -299,8 +331,10 @@ impl ScreenRecorderState {
                 }
             }
         } else {
-            match self.controller.start(&ScreenRecorderConfig::default()) {
+            let cfg = ScreenRecorderConfig::load_default();
+            match self.controller.start(&cfg) {
                 Ok(st) => {
+                    self.last_reported_active = st.active;
                     let _ = self.ui_tx.send(UiEvent::ScreenRecordingChanged {
                         active: st.active,
                         elapsed_ms: st.elapsed_ms,
@@ -309,6 +343,7 @@ impl ScreenRecorderState {
                     });
                 }
                 Err(err) => {
+                    self.last_reported_active = false;
                     let _ = self.ui_tx.send(UiEvent::ScreenRecordingChanged {
                         active: false,
                         elapsed_ms: 0,
@@ -404,8 +439,10 @@ pub(super) fn start_ai_stream(
     }
 }
 
-pub(super) fn spawn_persistent_theme_writer_worker() -> std::sync::mpsc::Sender<ResolvedTheme> {
-    let (tx, rx) = std::sync::mpsc::channel::<ResolvedTheme>();
+pub(super) fn spawn_persistent_theme_writer_worker(
+    theme_written_tx: mpsc::UnboundedSender<()>,
+) -> std::sync::mpsc::Sender<(ResolvedTheme, f64)> {
+    let (tx, rx) = std::sync::mpsc::channel::<(ResolvedTheme, f64)>();
     let _ = std::thread::Builder::new()
         .name("selandia-theme-sync".to_string())
         .spawn(move || {
@@ -416,8 +453,16 @@ pub(super) fn spawn_persistent_theme_writer_worker() -> std::sync::mpsc::Sender<
                 while let Ok(next) = rx.try_recv() {
                     latest = next;
                 }
-                if let Some(targets) = resolve_host_theme_targets() {
-                    let _ = write_cross_app_themes(&latest, &targets, 1.25);
+                let (theme, scale) = latest;
+                let safe_scale = if scale.is_finite() && (0.5..=4.0).contains(&scale) {
+                    scale
+                } else {
+                    1.0
+                };
+                if let Some(targets) = resolve_host_theme_targets()
+                    && write_cross_app_themes(&theme, &targets, safe_scale).is_ok()
+                {
+                    let _ = theme_written_tx.send(());
                 }
             }
         });

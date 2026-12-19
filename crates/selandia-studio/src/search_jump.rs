@@ -159,11 +159,11 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::Appearance,
             card_id: "appearance-shell-layout",
-            zh: "侧栏停靠、语言、模糊与动效",
-            en: "Rail Dock, Language, Blur & Motion",
-            sub_zh: "设置四向侧栏停靠、纯单语切换、几何圆角骨架、Niri 窗口动画与毛玻璃半透明背景",
-            sub_en: "Configure 4-way rail dock, single-language UI switch, corner profile, Niri animations, and frosted blur",
-            kw: "dock edge left right top bottom language locale reduced motion blur animations corner profile 侧栏 停靠 方向 语言 动效 动画 模糊 圆角",
+            zh: "侧栏形态、停靠、语言与动效",
+            en: "Rail Islands, Dock, Language & Motion",
+            sub_zh: "切换多段悬浮岛与经典连续侧栏、独立硬件遥测岛、四向停靠、单语切换、几何圆角、Niri 动画与毛玻璃模糊",
+            sub_en: "Switch floating multi-islands vs classic spine rail, telemetry island, 4-way dock, language, corners, Niri animations, and frosted blur",
+            kw: "rail style floating islands unified spine telemetry dock edge left right top bottom language locale reduced motion blur animations corner profile 侧栏 悬浮岛 多段 连续 遥测 停靠 方向 语言 动效 动画 模糊 圆角",
         },
         StaticCardSpec {
             tab: StudioTab::Appearance,

@@ -635,6 +635,21 @@ pub(super) fn build_snapshots_and_factory_card(
                                     *rt_done.theme_state.borrow_mut() = new_cfg.clone();
                                     coord_cb.notify_theme_changed(&new_cfg);
                                     rt_done.persist_and_broadcast_theme(&new_cfg);
+                                    rt_done.send_daemon_ipc(
+                                        selandia_ipc::DaemonRequest::ReloadPowerTimers,
+                                    );
+                                    rt_done.send_daemon_ipc(
+                                        selandia_ipc::DaemonRequest::ReloadPerformancePolicy,
+                                    );
+                                    rt_done.send_daemon_ipc(
+                                        selandia_ipc::DaemonRequest::ReloadNotificationRules,
+                                    );
+                                    rt_done.send_daemon_ipc(
+                                        selandia_ipc::DaemonRequest::SetNightLight {
+                                            enabled: disk_state.night_light.enabled,
+                                            kelvin: Some(u32::from(disk_state.night_light.kelvin)),
+                                        },
+                                    );
                                     if new_cfg.locale != prev_locale {
                                         coord_cb.request_locale_switch(new_cfg.locale);
                                     }
@@ -1551,6 +1566,21 @@ pub(super) fn build_portable_bundle_card(
                                     *rt_done.theme_state.borrow_mut() = new_cfg.clone();
                                     coord_done.notify_theme_changed(&new_cfg);
                                     rt_done.persist_and_broadcast_theme(&new_cfg);
+                                    rt_done.send_daemon_ipc(
+                                        selandia_ipc::DaemonRequest::ReloadPowerTimers,
+                                    );
+                                    rt_done.send_daemon_ipc(
+                                        selandia_ipc::DaemonRequest::ReloadPerformancePolicy,
+                                    );
+                                    rt_done.send_daemon_ipc(
+                                        selandia_ipc::DaemonRequest::ReloadNotificationRules,
+                                    );
+                                    rt_done.send_daemon_ipc(
+                                        selandia_ipc::DaemonRequest::SetNightLight {
+                                            enabled: disk_state.night_light.enabled,
+                                            kelvin: Some(u32::from(disk_state.night_light.kelvin)),
+                                        },
+                                    );
                                     if new_cfg.locale != prev_locale {
                                         coord_done.request_locale_switch(new_cfg.locale);
                                     }

@@ -518,6 +518,53 @@ pub(super) fn build_capture_record_card(
             coord_c.spawn_scoped(
                 &rt,
                 async move {
+                    // Always persist the selected recording config (`screen-recorder.json`) first
+                    // so `selandia-shell` (single authoritative recorder owner) and `Mod+Shift+R`
+                    // use the exact FPS/codec/target/audio settings chosen in Studio.
+                    let _ = snap_cfg.save_default();
+
+                    // Prefer delegating to `selandia-shell` when online so Studio, `Mod+Shift+R`,
+                    // and the Rail `● REC` pill share ONE `gpu-screen-recorder` process (zero
+                    // duplicate encoder contention or split-brain toggle inversion).
+                    let daemon_res = tokio::time::timeout(
+                        std::time::Duration::from_millis(800),
+                        selandia_ipc::IpcClient::send_oneshot(
+                            &rt_ipc.socket_path,
+                            DaemonRequest::ScreenRecordToggle,
+                        ),
+                    )
+                    .await;
+                    if let Ok(Ok(selandia_ipc::DaemonResponse::Ack { .. })) = daemon_res {
+                        // Brief settle so `ScreenRecorderState::toggle` updates `recording_active`.
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                        let now_active = match tokio::time::timeout(
+                            std::time::Duration::from_millis(500),
+                            selandia_ipc::IpcClient::send_oneshot(
+                                &rt_ipc.socket_path,
+                                DaemonRequest::GetStateSnapshot,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(Ok(selandia_ipc::DaemonResponse::StateSnapshot(snap))) => {
+                                snap.recording_active
+                            }
+                            _ => false,
+                        };
+                        if now_active {
+                            return Ok(Ok(selandia_sys::ScreenRecorderStatus {
+                                installed: true,
+                                active: true,
+                                pid: None,
+                                elapsed_ms: 0,
+                                fps: snap_cfg.fps.as_u32(),
+                                output_path: Some(snap_cfg.output_dir.clone()),
+                            }));
+                        }
+                        return Ok(Err(None));
+                    }
+
+                    // Fallback to local Studio-owned recorder ONLY when `selandia-shell` is offline.
                     let mut guard = rec_arc.lock().await;
                     if guard.status().active {
                         guard.stop().await.map(Err).map_err(|e| e.to_string())
@@ -543,7 +590,6 @@ pub(super) fn build_capture_record_card(
                                 UiLocale::EnUs => format!("Recording started · {} FPS", status.fps),
                             });
                             st_done.set_tooltip_text(None);
-                            rt_ipc.send_daemon_ipc(DaemonRequest::ScreenRecordToggle);
                         }
                         Ok(Err(Some(done))) => {
                             btn_done.remove_css_class("nyx-action-danger");
@@ -562,7 +608,6 @@ pub(super) fn build_capture_record_card(
                             st_done.set_text(&full_path);
                             st_done.set_tooltip_text(Some(&full_path));
                             coord_done.toast(tr(loc, "录屏文件已保存。", "Screen recording saved."));
-                            rt_ipc.send_daemon_ipc(DaemonRequest::ScreenRecordToggle);
                         }
                         Ok(Err(None)) => {
                             btn_done.remove_css_class("nyx-action-danger");
@@ -574,6 +619,11 @@ pub(super) fn build_capture_record_card(
                                 BadgeKind::Ok,
                                 tr(loc, "VA-API 录屏就绪", "VA-API Recorder Ready"),
                             );
+                            st_done.set_text(tr(
+                                loc,
+                                "录屏已停止并由桌面守护进程保存。",
+                                "Screen recording stopped and saved by shell daemon.",
+                            ));
                         }
                         Err(err) => {
                             btn_done.remove_css_class("nyx-action-danger");

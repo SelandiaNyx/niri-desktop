@@ -11,6 +11,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use selandia_design::{
     ColorMode, CornerProfile, EyeCareMode, ResolvedTheme, all_presets, default_preset, find_preset,
+    resolve_opacity_override,
 };
 use selandia_ipc::{
     DockEdge, MediaCommand, OsdPayload, PerfMode, ShellStateSnapshot, ShellSurface, StudioTab,
@@ -209,6 +210,10 @@ pub enum UiEvent {
     SyncCompositorBlur,
     BarToggle,
     SetDockEdge(DockEdge),
+    SetRailStyle {
+        style: selandia_ipc::RailStyle,
+        show_telemetry: Option<bool>,
+    },
     SetLocale(UiLocale),
     OpenStudioCard {
         tab: StudioTab,
@@ -232,7 +237,14 @@ pub enum UiEvent {
     SelectSink(String),
     SetBrightnessPercent(u8),
     StepBrightness(i16),
+    BrightnessUpdated(u8),
     ToggleNightLight,
+    SetNightLight {
+        enabled: bool,
+        kelvin: Option<u32>,
+    },
+    ShowOsd(OsdPayload),
+    WifiConnectNeedsAuth(String),
 
     // Connectivity
     ToggleWifiRadio,
@@ -250,6 +262,10 @@ pub enum UiEvent {
     // Performance, Focus, Idle, Theme, Wallpaper, Capture
     CyclePerfMode,
     SetPerfMode(PerfMode),
+    SetPerfModeAndAuto {
+        mode: PerfMode,
+        auto_enabled: Option<bool>,
+    },
     TogglePerfAuto,
     SetPerfAuto(bool),
     ToggleDnd,
@@ -332,6 +348,8 @@ pub enum UiEvent {
     TrayFetchMenu {
         registered_id: String,
         menu_path: String,
+        x: i32,
+        y: i32,
     },
     TrayMenuClick {
         registered_id: String,
@@ -453,7 +471,6 @@ pub enum BackendCommand {
     SetOveramp(bool),
     SelectSink(String),
 
-    SetBrightnessPercent(u8),
     SetNightLight {
         enabled: bool,
         kelvin: u32,
@@ -492,6 +509,10 @@ pub enum BackendCommand {
     ClearWaylandClipboard,
 
     WriteCrossAppTheme(Box<ResolvedTheme>),
+    ReloadNiriConfig,
+    ReloadPowerTimers,
+    ReloadPerformancePolicy,
+    RefreshDesktopApps,
     OpenStudio(Option<StudioTab>),
     OpenStudioCard {
         tab: StudioTab,
@@ -543,6 +564,8 @@ pub enum BackendCommand {
     TrayFetchMenu {
         registered_id: String,
         menu_path: String,
+        x: i32,
+        y: i32,
     },
     TrayMenuClick {
         registered_id: String,
@@ -896,20 +919,40 @@ pub fn resolve_initial_theme(user_state: &UserDesktopState) -> ResolvedTheme {
     };
     let eye_care = EyeCareMode::from_slug(&user_state.appearance.eye_care)
         .unwrap_or(EyeCareMode::Comfort);
-    let opacity_override = if (0.65..=1.0).contains(&(user_state.appearance.opacity as f32))
-        && (user_state.appearance.opacity - 0.95).abs() > 0.005
-    {
-        Some(user_state.appearance.opacity as f32)
-    } else {
-        None
-    };
-    preset.resolve_with_overrides(
+    let opacity_override = resolve_opacity_override(
+        user_state.appearance.opacity as f32,
+        user_state.appearance.custom_opacity.then_some(true),
+    );
+    let font_scale = user_state.appearance.font_scale;
+    let valid_scale = (font_scale.is_finite() && (0.85..=1.35).contains(&font_scale))
+        .then_some(font_scale);
+    let mut resolved = preset.resolve_with_overrides(
         mode,
         eye_care,
         user_state.appearance.reduced_motion,
         opacity_override,
-        None,
-    )
+        valid_scale,
+    );
+    if let Some(cp) = user_state
+        .appearance
+        .corner_profile
+        .as_deref()
+        .and_then(CornerProfile::from_slug)
+    {
+        resolved = resolved.with_corner_profile(cp);
+    }
+    resolved = resolved.with_icon_theme(user_state.appearance.icon_theme.clone());
+    // Apply custom UI/mono fonts only when explicitly customized away from factory defaults so
+    // each architectural preset retains its curated typography pairing unless overridden in Studio.
+    let ui_font_override = (!user_state.appearance.font.trim().is_empty()
+        && user_state.appearance.font != "Noto Sans CJK SC")
+        .then_some(user_state.appearance.font.as_str());
+    let mono_font_override = (!user_state.appearance.mono_font.trim().is_empty()
+        && user_state.appearance.mono_font != "JetBrainsMono Nerd Font")
+        .then_some(user_state.appearance.mono_font.as_str());
+    let mono_size_override = ((user_state.appearance.mono_size - 11.5).abs() > 0.05)
+        .then_some(user_state.appearance.mono_size as f32);
+    resolved.with_font_overrides(ui_font_override, mono_font_override, mono_size_override)
 }
 
 /// Core mutable state owned exclusively on the GTK4 main thread.
@@ -1025,6 +1068,13 @@ impl ShellModel {
             running_window_count: 0,
             clock_sync_system_tz,
             clock_timezone,
+            rail_style: user_state.appearance.rail_style,
+            rail_show_telemetry: user_state.appearance.rail_show_telemetry,
+        };
+
+        let initial_audio = AudioSnapshot {
+            overamp_enabled: user_state.appearance.audio_overamp,
+            ..AudioSnapshot::default()
         };
 
         Self {
@@ -1042,7 +1092,7 @@ impl ShellModel {
             desktop_apps: Vec::new(),
             desktop_apps_gen: 0,
             niri: NiriLiveState::default(),
-            audio: AudioSnapshot::default(),
+            audio: initial_audio,
             network_status: None,
             wifi_aps: Vec::new(),
             wifi_scanning: false,
@@ -1083,9 +1133,7 @@ impl ShellModel {
 
     pub fn reload_notification_rules(&mut self) {
         if self.ephemeral {
-            if let Ok(rows) = self.store.load_notification_rule_rows()
-                && !rows.is_empty()
-            {
+            if let Ok(rows) = self.store.load_notification_rule_rows() {
                 let parsed = rows
                     .into_iter()
                     .filter_map(|j| serde_json::from_str(&j).ok())
@@ -1154,5 +1202,49 @@ mod tests {
 
         let extracted = secret.into_vec();
         assert_eq!(extracted, b"hunter2-super-secret");
+    }
+
+    #[test]
+    fn resolve_initial_theme_preserves_corner_profile_font_scale_and_icon_theme() {
+        let mut user_state = UserDesktopState::default();
+        user_state.appearance.preset = "nyx_architectural".to_string();
+        user_state.appearance.color_mode = "dark".to_string();
+        user_state.appearance.eye_care = "standard".to_string();
+        user_state.appearance.corner_profile = Some("soft_tactile".to_string());
+        user_state.appearance.font_scale = 1.15;
+        user_state.appearance.reduced_motion = true;
+        user_state.appearance.icon_theme = Some("Tela-dark".to_string());
+        user_state.appearance.opacity = 0.95;
+        user_state.appearance.custom_opacity = false;
+
+        let resolved = resolve_initial_theme(&user_state);
+        assert_eq!(resolved.preset_id, "nyx_architectural");
+        assert_eq!(resolved.corner_profile, CornerProfile::SoftTactile);
+        assert!((resolved.font_scale - 1.15).abs() < 1e-4);
+        assert!(resolved.reduced_motion);
+        assert_eq!(resolved.opacity_override, None);
+        assert_eq!(resolved.effective_icon_theme(), "Tela-dark");
+    }
+
+    #[test]
+    fn resolve_initial_theme_ignores_legacy_opaque_default_without_flag() {
+        let mut user_state = UserDesktopState::default();
+        user_state.appearance.preset = "nyx_architectural".to_string();
+        user_state.appearance.opacity = 1.0;
+        user_state.appearance.custom_opacity = false;
+        assert_eq!(resolve_initial_theme(&user_state).opacity_override, None);
+
+        user_state.appearance.opacity = 0.84;
+        assert_eq!(
+            resolve_initial_theme(&user_state).opacity_override,
+            Some(0.84)
+        );
+
+        user_state.appearance.opacity = 1.0;
+        user_state.appearance.custom_opacity = true;
+        assert_eq!(
+            resolve_initial_theme(&user_state).opacity_override,
+            Some(1.0)
+        );
     }
 }

@@ -52,18 +52,20 @@ impl ShellCoordinator {
         let target_mon = gdk4::Display::default().and_then(|d| resolve_primary_gdk_monitor(&d));
         if target_mon.is_some() {
             sync_window_monitor(&self.wallpaper.window, target_mon.as_ref());
-            sync_window_monitor(&self.rail.window, target_mon.as_ref());
+            self.rail.sync_monitor(target_mon.as_ref());
             if !self.wallpaper_external_active {
                 if !self.wallpaper.window.is_visible() {
                     self.wallpaper.window.set_visible(true);
                 }
                 self.wallpaper.window.queue_draw();
             }
-            if self.model.snapshot.rail_visible && !self.rail.window.is_visible() {
-                self.rail.window.set_visible(true);
-            }
+            self.rail.set_rail_visible(self.model.snapshot.rail_visible);
             self.rail.apply_geometry_and_edge(&self.model, false);
+            self.rail.sync_from_model(&self.model);
+            self.rail.sync_dynamic_offsets();
         }
+        self.omniray.sync_monitor_placement();
+        self.osd.sync_monitor_placement();
         if self.is_quick_deck_open() {
             self.quick_deck.update_anchor(&self.model);
             self.quick_deck_anchor_dirty = false;
@@ -383,8 +385,14 @@ impl ShellCoordinator {
         let Some(ref mut mgr) = self.blur_mgr else {
             return;
         };
+        for win in self.rail.all_windows() {
+            if rail_vis && win.is_visible() {
+                mgr.sync_window_blur(win.upcast_ref(), blur_on);
+            } else {
+                mgr.release_window_blur(win.upcast_ref());
+            }
+        }
         for (win, vis) in [
-            (&self.rail.window, rail_vis),
             (&self.quick_deck.window, deck_vis),
             (&self.omniray.window, omni_vis),
             (&self.notif_drawer.window, notif_vis),
@@ -781,6 +789,10 @@ impl ShellCoordinator {
                     if this.quick_deck_anchor_dirty {
                         this.quick_deck.update_anchor(&this.model);
                         this.quick_deck_anchor_dirty = false;
+                    }
+                    if this.model.brightness_available {
+                        this.model.snapshot.brightness_percent =
+                            this.backend.brightness.get_percent();
                     }
                     this.quick_deck.collapse_expanders();
                     this.quick_deck.sync_from_model(&this.model);

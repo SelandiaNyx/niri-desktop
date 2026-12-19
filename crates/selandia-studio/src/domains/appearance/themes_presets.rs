@@ -490,6 +490,7 @@ pub(super) fn build_presets_card(
                 let mut guard = rt.theme_state.borrow_mut();
                 guard.preset_id = preset_id.to_string();
                 guard.corner_override = None;
+                guard.opacity_override = None;
             }
             hooks_c.sync_theme_change(&rt, &coord_c, false);
         });
@@ -619,7 +620,12 @@ pub(super) fn build_presets_card(
             set_pill_active(&eye_com_w, cfg.eye_care == EyeCareMode::Comfort);
             set_pill_active(&eye_warm_w, cfg.eye_care == EyeCareMode::NightWarm);
 
-            let op_pct = f64::from((cfg.opacity_override.unwrap_or(0.95) * 100.0).round());
+            let op_pct = f64::from(
+                (cfg.opacity_override
+                    .unwrap_or(cfg.resolved.elevation.studio_opacity)
+                    * 100.0)
+                    .round(),
+            );
             let fs_pct = f64::from((cfg.font_scale * 100.0).round());
             guard_w.set(true);
             if (op_sc_w.value() - op_pct).abs() >= 0.5 {

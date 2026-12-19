@@ -195,7 +195,6 @@ fn persist_notification_rules_with_feedback(
     let snapshot = rules.to_vec();
     let lock = Arc::clone(&runtime.notif_write_lock);
     let sock = runtime.socket_path.clone();
-    let reload_req = runtime.theme_state.borrow().build_reload_theme_request();
     let coord_c = coord.clone();
     let status_c = status_lbl.clone();
     coord.spawn_scoped(
@@ -211,7 +210,7 @@ fn persist_notification_rules_with_feedback(
             }
             let _ = tokio::time::timeout(
                 Duration::from_millis(500),
-                IpcClient::send_oneshot(&sock, reload_req),
+                IpcClient::send_oneshot(&sock, DaemonRequest::ReloadNotificationRules),
             )
             .await;
             Ok(())

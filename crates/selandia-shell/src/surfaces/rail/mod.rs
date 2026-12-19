@@ -1,22 +1,26 @@
-//! Surface 1: `Nyx Rail` (`namespace = "selandia-rail"`, `Layer::Top`, `auto_exclusive_zone_enable`).
+//! Surface 1: `Nyx Rail` (`namespace = "selandia-rail"`, `Layer::Top`, `RailStyle::FloatingIslands`
+//! default / `RailStyle::UnifiedSpine` classic).
 //!
-//! Architectural 4-way edge spine (`Left` / `Right` / `Top` / `Bottom`) aligned to the `1.25×`
-//! physical grid, decomposed into six cohesive submodules:
-//! - [`workspaces`]: Brand/Omni-Ray sigil trigger, Niri Workspaces & 2D column pips strip,
-//!   and tactile discrete scroll stepping (`UiEvent::StepWorkspace`).
-//! - [`running_apps`]: Live grouped Running Applications Bar (`.nyx-app-dock-btn`) & window popover.
-//! - [`telemetry`]: 4-cell live Telemetry Pod (`CPU` / `GPU` / `MEM` / `NET`) with click-to-toggle
-//!   alt modes and right-click Studio deep-jump.
-//! - [`sni_tray_ui`]: Native StatusNotifierItem (SNI) System Tray Pod & `com.canonical.dbusmenu` UI.
-//! - [`status_pills`]: Tabular clock, pulsing recording pill, activity capsule, Quick Controls Pod
-//!   (including clamped discrete volume scroll `[0..=100]` / `[0..=150]`), wireless battery pill,
-//!   notification bell/badge, and System Actions Pod.
-//! - [`layout_reflow`]: 4-way `DockEdge` Layer-Shell anchoring, `RailCellDims` sizing, and
-//!   orientation reflow controller.
+//! Spatial Glass v2 multi-island 4-way edge rail (`Left` / `Right` / `Top` / `Bottom`) aligned to
+//! arbitrary fractional DPI scales (`1.0×`..`2.0×`), decomposed into seven cohesive submodules:
+//! - [`islands`]: 5-island compositor-native Layer-Shell host (`selandia-rail`, `-apps`, `-center`,
+//!   `-telemetry`, `-end`), single-surface exclusive-zone ownership, reactive sibling offset sync,
+//!   monitor-aware app-dock overflow budgeting, and live `FloatingIslands <-> UnifiedSpine` reparenting.
+//! - [`workspaces`]: Brand/Omni-Ray sigil trigger, fluid morphing Niri Workspaces & 2D column pips
+//!   strip (compact micro-dots for empty spaces), and `110ms` gated discrete scroll stepping.
+//! - [`running_apps`]: Elastic live Running Applications Dock (`.nyx-app-dock-btn`, 0px when idle).
+//! - [`telemetry`]: 4-cell live Telemetry Pod (`CPU`/`GPU`/`MEM`/`NET`) with Cairo micro-meter bars,
+//!   click-to-toggle alt modes, and right-click Studio deep-jump.
+//! - [`sni_tray_ui`]: Native StatusNotifierItem (SNI) System Tray & `com.canonical.dbusmenu` UI.
+//! - [`status_pills`]: Editorial tabular clock, pulsing recording pill, Dynamic Island activity
+//!   capsule, Quick Controls (with clamped discrete volume scroll), wireless battery pill,
+//!   notification bell/badge, and System Actions.
+//! - [`layout_reflow`]: 4-way `DockEdge` & `RailStyle` reflow coordinator.
 //!
-//! This facade preserves 100% public API parity on [`NyxRailSurface`] so `daemon/*` and
-//! `surfaces/mod.rs` compile without modification.
+//! Preserves 100% public API parity on [`NyxRailSurface`] so `daemon/*` and `surfaces/mod.rs`
+//! integrate cleanly while unlocking true multi-island wallpaper visibility.
 
+mod islands;
 mod layout_reflow;
 mod running_apps;
 mod sni_tray_ui;
@@ -31,15 +35,15 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
-use gtk4_layer_shell::{KeyboardMode, Layer, LayerShell};
-use selandia_design::tr;
-use selandia_ipc::{DockEdge, UiLocale};
-use selandia_sys::TrayMenuNode;
+use gtk4_layer_shell::{KeyboardMode, LayerShell};
+use selandia_ipc::{DockEdge, RailStyle, UiLocale};
+use selandia_sys::{SniItemStatus, TrayMenuNode};
 use tokio::sync::mpsc::UnboundedSender;
 
 #[cfg(test)]
 pub(crate) use layout_reflow::RailCellDims;
 
+use islands::RailIslandHost;
 use layout_reflow::{LayoutReflowController, RailCellDims as CellDims, RailReflowTargets};
 use running_apps::RunningAppsSection;
 use sni_tray_ui::TraySection;
@@ -48,7 +52,7 @@ use telemetry::TelemetryPod;
 use workspaces::WorkspacesSection;
 
 use crate::state::{ShellModel, UiEvent};
-use crate::surfaces::init_layer_window;
+use crate::surfaces::{collect_widget_copy_strings, count_real_widgets};
 
 /// Apply both visual hover tooltip and screen-reader accessible label to a rail control widget.
 pub(super) fn set_accessible_tooltip(widget: &impl IsA<gtk4::Widget>, tip: &str) {
@@ -57,9 +61,18 @@ pub(super) fn set_accessible_tooltip(widget: &impl IsA<gtk4::Widget>, tip: &str)
     w.update_property(&[gtk4::accessible::Property::Label(tip)]);
 }
 
-/// Dismiss and unparent any active `Nyx Rail` popover before presenting a replacement.
-pub(super) fn retire_existing_popover(slot: &Rc<RefCell<Option<gtk4::Popover>>>) {
-    if let Some(old) = slot.borrow_mut().take() {
+/// Shared active popover slot storing both the live `Popover` and the owning island window so
+/// retiring a popover across islands never leaks `KeyboardMode::OnDemand` on the previous island.
+pub(super) type ActiveRailPopoverSlot =
+    Rc<RefCell<Option<(gtk4::Popover, gtk4::ApplicationWindow)>>>;
+
+/// Dismiss and unparent any active `Nyx Rail` popover before presenting a replacement, always
+/// restoring `KeyboardMode::None` on the previous owning island window.
+pub(super) fn retire_existing_popover(slot: &ActiveRailPopoverSlot) {
+    if let Some((old, old_win)) = slot.borrow_mut().take() {
+        if gtk4_layer_shell::is_supported() && old_win.keyboard_mode() != KeyboardMode::None {
+            old_win.set_keyboard_mode(KeyboardMode::None);
+        }
         old.popdown();
         old.unparent();
     }
@@ -71,7 +84,7 @@ pub(super) fn present_rail_popover(
     popover: &gtk4::Popover,
     anchor_widget: &impl IsA<gtk4::Widget>,
     rail_window: &gtk4::ApplicationWindow,
-    slot: &Rc<RefCell<Option<gtk4::Popover>>>,
+    slot: &ActiveRailPopoverSlot,
 ) {
     popover.set_parent(anchor_widget);
     let slot_cleanup = Rc::clone(slot);
@@ -80,7 +93,7 @@ pub(super) fn present_rail_popover(
         let matches_self = slot_cleanup
             .borrow()
             .as_ref()
-            .is_some_and(|cur| cur == pop);
+            .is_some_and(|(cur, _)| cur == pop);
         if matches_self {
             let _ = slot_cleanup.borrow_mut().take();
             if gtk4_layer_shell::is_supported()
@@ -91,7 +104,7 @@ pub(super) fn present_rail_popover(
         }
         pop.unparent();
     });
-    *slot.borrow_mut() = Some(popover.clone());
+    *slot.borrow_mut() = Some((popover.clone(), rail_window.clone()));
     if gtk4_layer_shell::is_supported() && rail_window.keyboard_mode() != KeyboardMode::OnDemand {
         rail_window.set_keyboard_mode(KeyboardMode::OnDemand);
     }
@@ -99,8 +112,9 @@ pub(super) fn present_rail_popover(
 }
 
 pub struct NyxRailSurface {
+    /// Primary navigation island window (`namespace = "selandia-rail"`).
     pub window: gtk4::ApplicationWindow,
-    root_center: gtk4::CenterBox,
+    host: RailIslandHost,
     workspaces: WorkspacesSection,
     running_apps: RunningAppsSection,
     center: CenterZoneSection,
@@ -108,7 +122,7 @@ pub struct NyxRailSurface {
     tray: TraySection,
     controls: ControlsAndActionsSection,
     layout: LayoutReflowController,
-    active_popover: Rc<RefCell<Option<gtk4::Popover>>>,
+    active_popover: ActiveRailPopoverSlot,
     locale: Rc<Cell<UiLocale>>,
 }
 
@@ -120,79 +134,41 @@ impl NyxRailSurface {
     ) -> Self {
         let loc = model.locale();
         let edge = model.snapshot.rail_edge;
+        let style = model.snapshot.rail_style;
         let rail_w_px = i32::from(model.theme.geometry.rail_width_px);
+        let zone_gap = i32::from(model.theme.geometry.layout_gap_px).max(4);
+        let item_gap = (zone_gap / 2).max(2);
+        let inset = i32::from(model.theme.geometry.island_margin_px);
+        let island_gap = i32::from(model.theme.geometry.island_gap_px);
+        let init_dims = CellDims::for_rail(rail_w_px);
 
-        let window = gtk4::ApplicationWindow::new(app);
-        window.set_title(Some(tr(loc, "Selandia Nyx 边栏", "Selandia Nyx Rail")));
-        init_layer_window(&window, "selandia-rail", Layer::Top, KeyboardMode::None);
-        if gtk4_layer_shell::is_supported() {
-            window.auto_exclusive_zone_enable();
-        }
+        let host = RailIslandHost::new(app, loc, edge, style, zone_gap, inset, island_gap);
+        host.rail_visible.set(model.snapshot.rail_visible);
+        let window = host.nav_window.clone();
 
         let current_edge = Rc::new(Cell::new(edge));
         let current_rail_w = Rc::new(Cell::new(rail_w_px));
         let locale = Rc::new(Cell::new(loc));
-        let active_popover: Rc<RefCell<Option<gtk4::Popover>>> = Rc::new(RefCell::new(None));
+        let active_popover: ActiveRailPopoverSlot = Rc::new(RefCell::new(None));
 
-        let zone_gap = i32::from(model.theme.geometry.layout_gap_px).max(4);
-        let item_gap = (zone_gap / 2).max(2);
-        let init_dims = CellDims::for_rail(rail_w_px);
-
-        let root_center = gtk4::CenterBox::new();
-        root_center.set_orientation(gtk4::Orientation::Vertical);
-        root_center.add_css_class("nyx-rail");
-
-        let start_box = gtk4::Box::new(gtk4::Orientation::Vertical, zone_gap);
-        start_box.set_halign(gtk4::Align::Center);
-        start_box.set_valign(gtk4::Align::Center);
-
-        let center_box = gtk4::Box::new(gtk4::Orientation::Vertical, zone_gap);
-        center_box.set_halign(gtk4::Align::Center);
-        center_box.set_valign(gtk4::Align::Center);
-
-        let end_box = gtk4::Box::new(gtk4::Orientation::Vertical, zone_gap);
-        end_box.set_halign(gtk4::Align::Center);
-        end_box.set_valign(gtk4::Align::Center);
-
-        // 1. Start Zone: Brand/Omni-Ray Trigger + Workspaces + Running Apps Bar
+        // 1. Navigation & Running Apps Sections
         let workspaces = workspaces::build(&ui_tx, init_dims, item_gap);
-        start_box.append(&workspaces.brand_btn);
-        start_box.append(&workspaces.start_divider);
-        start_box.append(&workspaces.workspaces_box);
-
         let running_apps = running_apps::build(item_gap, &ui_tx);
-        start_box.append(&running_apps.running_apps_box);
 
-        // 2. Center Zone: Stacked/Single-Line Clock + Record Pill + Activity Capsule
+        // 2. Center Dynamic Island: Editorial Clock + Record Pill + Activity Capsule
         let center = status_pills::build_center_zone(model, &ui_tx);
-        center_box.append(&center.clock_btn);
-        center_box.append(&center.record_pill_btn);
-        center_box.append(&center.activity_capsule);
 
-        // 3. End Zone: 4-Pod Architecture (Telemetry -> Tray -> Quick Controls -> Actions)
+        // 3. Telemetry + SNI Tray + Quick Controls + System Actions
         let telemetry = telemetry::build(model.telemetry.clone(), &current_edge, &locale, &ui_tx);
-        end_box.append(&telemetry.container);
-
         let tray = sni_tray_ui::build(&ui_tx);
-        end_box.append(&tray.tray_box);
-
         let controls = status_pills::build_controls_and_actions(model, &ui_tx);
-        end_box.append(&controls.controls_pod);
-        end_box.append(&controls.actions_pod);
-
-        root_center.set_start_widget(Some(&start_box));
-        root_center.set_center_widget(Some(&center_box));
-        root_center.set_end_widget(Some(&end_box));
-        window.set_child(Some(&root_center));
 
         let reflow_targets = RailReflowTargets {
-            window: window.clone(),
-            root_center: root_center.clone(),
-            start_box,
+            host: host.clone(),
             brand_btn: workspaces.brand_btn.clone(),
+            start_divider: workspaces.start_divider.clone(),
             workspaces_box: workspaces.workspaces_box.clone(),
             running_apps_box: running_apps.running_apps_box.clone(),
-            center_box,
             clock_btn: center.clock_btn.clone(),
             clock_box: center.clock_box.clone(),
             clock_hh_label: center.clock_hh_label.clone(),
@@ -223,13 +199,12 @@ impl NyxRailSurface {
             wireless_batt_btn: controls.wireless_batt_btn.clone(),
             wireless_batt_box: controls.wireless_batt_box.clone(),
             wireless_batt_icon: controls.wireless_batt_icon.clone(),
-            end_box,
         };
         let layout = LayoutReflowController::new(current_edge, current_rail_w, reflow_targets);
 
         let mut surface = Self {
             window,
-            root_center,
+            host,
             workspaces,
             running_apps,
             center,
@@ -247,9 +222,102 @@ impl NyxRailSurface {
         surface
     }
 
-    /// Re-apply `DockEdge` orientation, `auto_exclusive_zone_enable()`, sub-widget orientation flip,
-    /// and unmap/remap when `DockEdge` changes so Niri immediately re-allocates `3072×44` vs `48×1728`.
+    /// Borrow all 5 island windows (`nav`, `apps`, `center`, `telemetry`, `end`).
+    pub fn all_windows(&self) -> [&gtk4::ApplicationWindow; 5] {
+        self.host.all_windows()
+    }
+
+    /// Borrow all 5 island windows paired with their Layer-Shell namespace keys.
+    pub fn keyed_windows(&self) -> [(&'static str, &gtk4::ApplicationWindow); 5] {
+        [
+            ("selandia-rail", &self.host.nav_window),
+            ("selandia-rail-apps", &self.host.apps_window),
+            ("selandia-rail-center", &self.host.center_window),
+            ("selandia-rail-telemetry", &self.host.telemetry_window),
+            ("selandia-rail-end", &self.host.end_window),
+        ]
+    }
+
+    /// Whether the named island window should be mapped while the rail itself is visible.
+    pub fn island_should_be_visible(&self, key: &str) -> bool {
+        match self.host.active_style.get() {
+            RailStyle::UnifiedSpine => key == "selandia-rail",
+            RailStyle::FloatingIslands => match key {
+                "selandia-rail" | "selandia-rail-center" | "selandia-rail-end" => true,
+                "selandia-rail-apps" => self.host.has_running_apps.get(),
+                "selandia-rail-telemetry" => self.host.has_telemetry_or_tray.get(),
+                _ => false,
+            },
+        }
+    }
+
+    /// Active rail layout style (`FloatingIslands` vs `UnifiedSpine`).
+    pub fn rail_style(&self) -> RailStyle {
+        self.host.active_style.get()
+    }
+
+    /// Rebind all rail island windows onto `target` monitor during display hotplug.
+    pub fn sync_monitor(&self, target: Option<&gdk4::Monitor>) {
+        self.host.sync_monitor(target);
+    }
+
+    /// Update the internal visibility flag without directly mutating window visibility
+    /// (used by `BarToggle` so `ShellCoordinator` can run frame-clock-safe deferred unmap).
+    pub fn set_rail_visible_flag(&self, visible: bool) {
+        self.host.rail_visible.set(visible);
+    }
+
+    /// Recompute dynamic sibling margins (`apps_window` / `telemetry_window`) after mapping.
+    pub fn sync_dynamic_offsets(&self) {
+        self.host.sync_dynamic_offsets();
+    }
+
+    /// Set overall rail visibility (`BarToggle` / startup), cleanly mapping or hiding all islands.
+    pub fn set_rail_visible(&self, visible: bool) {
+        self.host.rail_visible.set(visible);
+        self.host.sync_visibility();
+    }
+
+    /// Queue a redraw across all visible rail island windows.
+    pub fn queue_draw_all(&self) {
+        for win in self.host.all_windows() {
+            if win.is_visible() {
+                win.queue_draw();
+            }
+        }
+    }
+
+    /// Count active GTK4 widgets across the primary navigation surface and all sibling islands.
+    pub fn widget_count(&self) -> u32 {
+        match self.host.active_style.get() {
+            RailStyle::FloatingIslands => self
+                .host
+                .all_windows()
+                .iter()
+                .map(|w| count_real_widgets(*w))
+                .fold(0u32, u32::saturating_add),
+            RailStyle::UnifiedSpine => count_real_widgets(&self.window),
+        }
+    }
+
+    /// Collect every user-facing copy string across all active rail islands for locale audits.
+    pub fn collect_copy_strings(&self) -> Vec<(String, String)> {
+        match self.host.active_style.get() {
+            RailStyle::FloatingIslands => {
+                let mut out = Vec::new();
+                for win in self.host.all_windows() {
+                    out.extend(collect_widget_copy_strings(win));
+                }
+                out
+            }
+            RailStyle::UnifiedSpine => collect_widget_copy_strings(&self.window),
+        }
+    }
+
+    /// Re-apply `DockEdge` / `RailStyle` orientation, Layer-Shell anchoring, exclusive-zone setup,
+    /// and unmap/remap when layout geometry changes so Niri immediately re-allocates bounds.
     pub fn apply_geometry_and_edge(&mut self, model: &ShellModel, debounce: bool) {
+        self.host.rail_visible.set(model.snapshot.rail_visible);
         let outcome = self.layout.apply(model, debounce);
         if outcome.applied_immediately {
             self.refresh_clock();
@@ -259,11 +327,16 @@ impl NyxRailSurface {
                 self.rebuild_running_apps(model);
                 self.rebuild_tray(model);
             }
+            self.sync_telemetry_island_state(model);
+            self.host.sync_dynamic_offsets();
         }
     }
 
     pub fn root_orientation(&self) -> gtk4::Orientation {
-        self.root_center.orientation()
+        match self.host.active_style.get() {
+            RailStyle::FloatingIslands => self.host.nav_island.orientation(),
+            RailStyle::UnifiedSpine => self.host.root_center.orientation(),
+        }
     }
 
     pub fn is_inline_clock_visible(&self) -> bool {
@@ -271,7 +344,8 @@ impl NyxRailSurface {
     }
 
     pub fn has_edge_class(&self, edge: DockEdge) -> bool {
-        self.root_center.has_css_class(edge.css_class())
+        self.host.root_center.has_css_class(edge.css_class())
+            && self.host.nav_island.has_css_class(edge.css_class())
     }
 
     /// Refresh tabular clock (`16\n12\n周二` vertical vs `16:12 · 周二` horizontal).
@@ -285,6 +359,7 @@ impl NyxRailSurface {
     /// Fast `O(1)` update of the notification unread counter & DND icon during high-rate D-Bus bursts.
     pub fn sync_notification_badge(&self, unread: u32, dnd_enabled: bool) {
         self.controls.sync_notification_badge(unread, dnd_enabled);
+        self.host.sync_dynamic_offsets();
     }
 
     /// Lightweight `O(1)` alias to refresh only the notification unread badge & DND icon.
@@ -298,14 +373,19 @@ impl NyxRailSurface {
     /// Lightweight incremental sync for SNI tray updates without rebuilding workspaces, apps, or telemetry.
     pub fn sync_tray_only(&self, model: &ShellModel) {
         self.rebuild_tray(model);
+        self.sync_telemetry_island_state(model);
     }
 
     /// Synchronize workspaces, running apps dock, SNI tray, recording pill, and localized tooltips from `model`.
     pub fn sync_from_model(&self, model: &ShellModel) {
         let loc = model.locale();
         self.locale.set(loc);
-        self.window
-            .set_title(Some(tr(loc, "Selandia Nyx 边栏", "Selandia Nyx Rail")));
+        self.host.set_titles(loc);
+        self.host.rail_visible.set(model.snapshot.rail_visible);
+
+        let r = &model.theme.roles;
+        self.telemetry
+            .sync_palette(r.accent, r.warning, r.error, r.surface_sunken);
 
         self.workspaces.sync_brand_tooltip(loc);
         self.refresh_clock();
@@ -316,11 +396,14 @@ impl NyxRailSurface {
         self.controls.sync_from_model(model, loc);
         self.center.sync_activity_capsule(model, loc);
         self.sync_telemetry(model);
+        self.sync_telemetry_island_state(model);
+        self.host.sync_dynamic_offsets();
     }
 
     /// Update the glanceable `Nyx Rail` wireless peripheral battery pill from `model`.
     pub fn sync_wireless_batteries(&self, model: &ShellModel) {
         self.controls.sync_wireless_batteries(model);
+        self.host.sync_dynamic_offsets();
     }
 
     /// Fast `O(1)` update of the 4 live telemetry monitor cells (CPU / GPU / MEM / NET).
@@ -341,6 +424,20 @@ impl NyxRailSurface {
         );
     }
 
+    fn sync_telemetry_island_state(&self, model: &ShellModel) {
+        let show_tele = model.snapshot.rail_show_telemetry;
+        let has_tray = model
+            .tray_items
+            .iter()
+            .any(|item| item.status != SniItemStatus::Passive);
+        self.telemetry.container.set_visible(show_tele);
+        self.host
+            .telemetry_tray_divider
+            .set_visible(show_tele && has_tray);
+        self.host.has_telemetry_or_tray.set(show_tele || has_tray);
+        self.host.sync_visibility();
+    }
+
     pub fn sync_recording_pill(&self, model: &ShellModel) {
         self.locale.set(model.locale());
         self.center.sync_recording_pill(
@@ -356,16 +453,23 @@ impl NyxRailSurface {
             self.layout.current_edge.get().is_horizontal(),
             self.layout.current_rail_w.get(),
         );
+        self.host.sync_dynamic_offsets();
     }
 
     fn rebuild_running_apps(&self, model: &ShellModel) {
-        self.running_apps.rebuild(
+        let horizontal = self.layout.current_edge.get().is_horizontal();
+        let rail_w = self.layout.current_rail_w.get();
+        let max_groups = self.host.max_visible_app_groups(horizontal, rail_w);
+        let has_apps = self.running_apps.rebuild(
             model,
-            self.layout.current_edge.get().is_horizontal(),
-            self.layout.current_rail_w.get(),
-            &self.window,
+            horizontal,
+            rail_w,
+            max_groups,
+            self.host.apps_popover_window(),
             &self.active_popover,
         );
+        self.host.has_running_apps.set(has_apps);
+        self.host.sync_visibility();
     }
 
     fn rebuild_tray(&self, model: &ShellModel) {
@@ -389,7 +493,7 @@ impl NyxRailSurface {
             menu_path,
             root,
             locale,
-            &self.window,
+            self.host.tray_popover_window(),
             &self.active_popover,
         );
     }

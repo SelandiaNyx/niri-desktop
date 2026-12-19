@@ -45,6 +45,7 @@ use selandia_sys::KernelTunablesSnapshot;
 
 use crate::domains::{
     DomainCoordinator, SubtabSpec, build_domain_hero, build_subtab_workspace,
+    create_subtab_scroller,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -100,25 +101,6 @@ impl ConfigsAuditHooks {
             f();
         }
     }
-}
-
-fn create_subtab_scroller() -> (gtk4::ScrolledWindow, gtk4::Box) {
-    let scroller = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    scroller.add_css_class("nyx-studio-viewport");
-
-    let page_box = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
-    page_box.set_hexpand(true);
-    page_box.set_margin_top(4);
-    page_box.set_margin_bottom(26);
-    page_box.set_margin_end(6);
-
-    scroller.set_child(Some(&page_box));
-    (scroller, page_box)
 }
 
 fn subtab_specs(loc: UiLocale) -> [(&'static str, &'static str, &'static str); 4] {
@@ -238,6 +220,7 @@ pub fn build_configs_audit_domain(
         ),
     ];
     let pane = build_subtab_workspace(&subtabs);
+    coord.bind_stack_motion(&pane.stack);
     outer_box.append(&pane.container);
 
     // Sub-tab 1 ("kernel"): Quick Kernel Tunables + Kernel Modules + Isolated Session Env

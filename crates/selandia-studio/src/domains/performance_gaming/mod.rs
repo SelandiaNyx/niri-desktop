@@ -56,32 +56,13 @@ use selandia_sys::{CpuTopologyInfo, SystemTelemetrySnapshot, state_root_dir};
 
 use crate::domains::{
     BadgeKind, DesktopAppIndex, DomainCoordinator, SubtabSpec, build_domain_hero,
-    build_section_card, build_subtab_workspace, configure_ellipsize, make_pill_button,
-    set_badge_state, set_pill_active, set_pointer,
+    build_section_card, build_subtab_workspace, configure_ellipsize, create_subtab_scroller,
+    make_pill_button, set_badge_state, set_pill_active, set_pointer,
 };
 use crate::i18n_helpers::{format_bytes_compact, perf_mode_copy};
 use crate::runtime::{StudioInitialData, StudioRuntime, write_json_atomic};
 
 const SPARKLINE_LEN: usize = 48;
-
-fn create_subtab_scroller() -> (gtk4::ScrolledWindow, gtk4::Box) {
-    let scroller = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    scroller.add_css_class("nyx-studio-viewport");
-
-    let page_box = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
-    page_box.set_hexpand(true);
-    page_box.set_margin_top(4);
-    page_box.set_margin_bottom(26);
-    page_box.set_margin_end(6);
-
-    scroller.set_child(Some(&page_box));
-    (scroller, page_box)
-}
 
 fn subtab_labels(loc: UiLocale) -> [(&'static str, &'static str, &'static str); 5] {
     [
@@ -206,6 +187,7 @@ pub fn build_performance_gaming_domain(
         ),
     ];
     let pane = build_subtab_workspace(&subtabs);
+    coord.bind_stack_motion(&pane.stack);
     outer_box.append(&pane.container);
 
     let app_index_rc: Rc<DesktopAppIndex> =
@@ -528,21 +510,42 @@ fn build_perf_modes_card(
             let orch = Arc::clone(&rt.perf_orchestrator);
             rt.tokio_rt.spawn(async move {
                 let _guard = lock.lock().await;
-                let _ = write_json_atomic(&state_root_dir().join("performance.json"), &snap);
+                // Read-modify-write from disk so Domain 2 wallpaper gaming flags are never clobbered.
+                let perf_path = state_root_dir().join("performance.json");
+                let mut disk_cfg = selandia_sys::load_user_desktop_state().performance;
+                let _ = &snap;
+                if let Some(m) = mode_opt {
+                    disk_cfg.mode = m.as_slug().to_string();
+                    if m != PerfMode::Gaming {
+                        disk_cfg.work_mode = m.as_slug().to_string();
+                    }
+                }
+                if let Some(a) = auto_opt {
+                    disk_cfg.auto_dynamic = a;
+                }
+                let _ = write_json_atomic(&perf_path, &disk_cfg);
 
                 if let Some(target_mode) = mode_opt {
                     let ipc_ok = tokio::time::timeout(
                         Duration::from_millis(500),
-                        IpcClient::send_oneshot(&sock, DaemonRequest::PerfSet { mode: target_mode }),
+                        IpcClient::send_oneshot(
+                            &sock,
+                            DaemonRequest::PerfSet {
+                                mode: target_mode,
+                                auto_enabled: auto_opt,
+                            },
+                        ),
                     )
                     .await
                     .is_ok_and(|r| r.is_ok());
                     if !ipc_ok {
                         let mut og = orch.lock().await;
+                        if let Some(enabled) = auto_opt {
+                            og.set_auto_enabled(enabled);
+                        }
                         let _ = og.apply_mode(target_mode, false).await;
                     }
-                }
-                if let Some(enabled) = auto_opt {
+                } else if let Some(enabled) = auto_opt {
                     let ipc_ok = tokio::time::timeout(
                         Duration::from_millis(500),
                         IpcClient::send_oneshot(&sock, DaemonRequest::PerfSetAuto { enabled }),
@@ -1010,7 +1013,6 @@ fn build_power_timers_card(
             let snap = *p_ref.borrow();
             let lock = Arc::clone(&rt.perf_write_lock);
             let sock = rt.socket_path.clone();
-            let reload_req = rt.theme_state.borrow().build_reload_theme_request();
             badge.set_text(tr(loc, "保存中…", "Saving..."));
             let badge_done = badge.clone();
             coord_c.spawn_scoped(
@@ -1021,7 +1023,7 @@ fn build_power_timers_card(
                     if res.is_ok() {
                         let _ = tokio::time::timeout(
                             Duration::from_millis(400),
-                            IpcClient::send_oneshot(&sock, reload_req),
+                            IpcClient::send_oneshot(&sock, DaemonRequest::ReloadPowerTimers),
                         )
                         .await;
                     }

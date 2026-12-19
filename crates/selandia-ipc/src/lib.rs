@@ -12,8 +12,8 @@ pub use framing::{
 pub use protocol::{
     DEFAULT_SOCKET_NAME, DaemonEvent, DaemonRequest, DaemonResponse, DockEdge, ErrorCode,
     MediaCommand, MonkeyAction, MonkeyProbeReport, OsdPayload, PROTOCOL_VERSION, PerfMode,
-    RpcRequestEnvelope, RpcResponseEnvelope, ShellStateSnapshot, ShellSurface, StudioTab,
-    SurfaceAction, UiLocale, default_socket_path, is_valid_studio_card_id,
+    RailStyle, RpcRequestEnvelope, RpcResponseEnvelope, ShellStateSnapshot, ShellSurface,
+    StudioTab, SurfaceAction, UiLocale, default_socket_path, is_valid_studio_card_id,
 };
 pub use transport::{
     IpcClient, IpcEventStream, IpcServerHandle, bind_unix_listener, spawn_ipc_server,
@@ -72,6 +72,10 @@ mod tests {
             DaemonRequest::SetDockEdge {
                 edge: DockEdge::Top,
             },
+            DaemonRequest::SetRailStyle {
+                style: RailStyle::FloatingIslands,
+                show_telemetry: Some(true),
+            },
             DaemonRequest::SetLocale {
                 locale: UiLocale::EnUs,
             },
@@ -85,6 +89,7 @@ mod tests {
             DaemonRequest::PerfCycle,
             DaemonRequest::PerfSet {
                 mode: PerfMode::Performance,
+                auto_enabled: None,
             },
             DaemonRequest::PerfToggleAuto,
             DaemonRequest::PerfSetAuto { enabled: false },
@@ -98,12 +103,29 @@ mod tests {
                 locale: Some(UiLocale::ZhCn),
                 opacity_override: Some(0.92),
                 font_scale: Some(1.10),
+                reduced_motion: Some(false),
+                clear_opacity_override: false,
             },
             DaemonRequest::reload_theme_simple(Some("nyx_architectural".to_string()), Some(false)),
             DaemonRequest::VolumeStep { delta: 5 },
+            DaemonRequest::VolumeSet { percent: 75 },
             DaemonRequest::VolumeMuteToggle,
             DaemonRequest::MicMuteToggle,
+            DaemonRequest::SetAudioOveramp { enabled: true },
             DaemonRequest::BrightnessStep { delta: -5 },
+            DaemonRequest::BrightnessSet { percent: 60 },
+            DaemonRequest::SetNightLight {
+                enabled: true,
+                kelvin: Some(4200),
+            },
+            DaemonRequest::ReloadNotificationRules,
+            DaemonRequest::ReloadPowerTimers,
+            DaemonRequest::ReloadPerformancePolicy,
+            DaemonRequest::RecordColorSwatch {
+                r: 0x1A,
+                g: 0xBC,
+                b: 0x9C,
+            },
             DaemonRequest::MediaControl {
                 command: MediaCommand::PlayPause,
             },

@@ -427,6 +427,7 @@ pub fn build_studio_window(
 
     let coord = DomainCoordinator::new(toast_overlay.clone(), overlay_host.clone(), initial_tab);
     coord.set_locale(init_loc);
+    coord.set_reduced_motion(init_cfg.reduced_motion);
     let data_state: Rc<RefCell<StudioInitialData>> = Rc::new(RefCell::new(initial.clone()));
 
     // Top HeaderBar inside AdwToolbarView
@@ -528,26 +529,13 @@ pub fn build_studio_window(
     split_box.set_vexpand(true);
 
     // --- Left Architectural Navigation Rail (`240px`) ---
+    // HeaderBar already carries `Selandia Studio / <Active Domain>`, so the rail opens cleanly
+    // with the `Ctrl+K` quick-jump bar followed by compact single-line navigation rows that fit
+    // all 14 entries comfortably inside `760px` without unnecessary scrolling.
     let left_rail = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     left_rail.add_css_class("nyx-studio-rail");
     left_rail.set_size_request(LEFT_RAIL_WIDTH, -1);
     left_rail.set_vexpand(true);
-
-    let brand_card = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
-    brand_card.add_css_class("nyx-rail-brand-box");
-    let brand_top = gtk4::Label::new(Some(tr(init_loc, "Selandia Nyx", "SELANDIA NYX")));
-    brand_top.add_css_class("nyx-overline");
-    brand_top.set_halign(gtk4::Align::Start);
-    let brand_sub = gtk4::Label::new(Some(tr(
-        init_loc,
-        "桌面与系统设置中心",
-        "Desktop & System Settings",
-    )));
-    brand_sub.add_css_class("nyx-caption");
-    brand_sub.set_halign(gtk4::Align::Start);
-    brand_card.append(&brand_top);
-    brand_card.append(&brand_sub);
-    left_rail.append(&brand_card);
 
     // Quick Search / Jump Trigger inside Left Rail
     let rail_jump_btn = gtk4::Button::new();
@@ -969,8 +957,6 @@ pub fn build_studio_window(
         let hdr_mode_lbl_w = hdr_mode_lbl.clone();
         let hdr_loc_w = hdr_loc_btn.clone();
         let hdr_loc_lbl_w = hdr_loc_lbl;
-        let brand_top_w = brand_top;
-        let brand_sub_w = brand_sub;
         let rj_lbl_w = rj_lbl;
         let footer_arch_key_w = footer_arch_key;
         let footer_arch_val_w = footer_arch_val.clone();
@@ -981,6 +967,7 @@ pub fn build_studio_window(
             let cfg = rt_r.theme_state.borrow().clone();
             let loc = cfg.locale;
             coord_r.set_locale(loc);
+            coord_r.set_reduced_motion(cfg.reduced_motion);
             coord_r.toast_overlay.dismiss_all();
             let data = data_r.borrow().clone();
             let preserved_tab = *coord_r.active_tab.borrow();
@@ -1002,12 +989,6 @@ pub fn build_studio_window(
             let loc_t = tr(loc, "切换界面语言", "Switch interface language");
             hdr_loc_w.set_tooltip_text(Some(loc_t));
             hdr_loc_w.update_property(&[gtk4::accessible::Property::Label(loc_t)]);
-            brand_top_w.set_text(tr(loc, "Selandia Nyx", "SELANDIA NYX"));
-            brand_sub_w.set_text(tr(
-                loc,
-                "桌面与系统设置中心",
-                "Desktop & System Settings",
-            ));
             rj_lbl_w.set_text(tr(loc, "搜索设置或快捷键…", "Search settings..."));
             footer_arch_key_w.set_text(tr(loc, "几何骨架", "Archetype"));
             let (_, _, arch_short) = archetype_labels(cfg.resolved.corner_profile, loc);
@@ -1057,13 +1038,17 @@ pub fn build_studio_window(
                             row.set_activatable(true);
                             let row_tip = match loc {
                                 UiLocale::ZhCn => format!(
-                                    "{}（快捷键 {}）",
+                                    "{} · {}（快捷键 {}）",
                                     desc.title(loc),
+                                    desc.subtitle(loc),
                                     tab_shortcut_label(tab)
                                 ),
-                                UiLocale::EnUs => {
-                                    format!("{} ({})", desc.title(loc), tab_shortcut_label(tab))
-                                }
+                                UiLocale::EnUs => format!(
+                                    "{} — {} ({})",
+                                    desc.title(loc),
+                                    desc.subtitle(loc),
+                                    tab_shortcut_label(tab)
+                                ),
                             };
                             row.set_tooltip_text(Some(&row_tip));
                             row.update_property(&[gtk4::accessible::Property::Label(
@@ -1083,25 +1068,15 @@ pub fn build_studio_window(
                             icon.add_css_class("nyx-nav-icon");
                             icon.set_valign(gtk4::Align::Center);
 
-                            let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-                            text_col.set_hexpand(true);
-                            text_col.set_valign(gtk4::Align::Center);
-
                             let title = gtk4::Label::new(Some(desc.title(loc)));
                             title.add_css_class("nyx-nav-title");
                             title.set_halign(gtk4::Align::Start);
+                            title.set_hexpand(true);
+                            title.set_valign(gtk4::Align::Center);
                             configure_ellipsize(&title, 18);
 
-                            let sub = gtk4::Label::new(Some(desc.subtitle(loc)));
-                            sub.add_css_class("nyx-nav-subtitle");
-                            sub.set_halign(gtk4::Align::Start);
-                            configure_ellipsize(&sub, 22);
-
-                            text_col.append(&title);
-                            text_col.append(&sub);
-
                             item_box.append(&icon);
-                            item_box.append(&text_col);
+                            item_box.append(&title);
                             row.set_child(Some(&item_box));
                             nl.append(&row);
                             row_tabs.insert(row.index(), tab);
@@ -1154,7 +1129,9 @@ pub fn build_studio_window(
                 let mode_icon_weak = hdr_mode_icon_w.downgrade();
                 let mode_lbl_weak = hdr_mode_lbl_w.downgrade();
 
+                let coord_theme = coord_r.clone();
                 coord_r.on_theme_changed(move |new_cfg| {
+                    coord_theme.set_reduced_motion(new_cfg.reduced_motion);
                     prov_c.load_from_string(&generate_studio_css(&new_cfg.resolved));
                     let (_, _, short_tag) =
                         archetype_labels(new_cfg.resolved.corner_profile, new_cfg.locale);
@@ -1568,6 +1545,7 @@ fn install_ctrl_k_jump_overlay(
         ))
         .hexpand(true)
         .build();
+    search_entry.add_css_class("nyx-omniray-entry");
 
     let results_scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -1585,17 +1563,32 @@ fn install_ctrl_k_jump_overlay(
     dialog.append(&header_row);
     dialog.append(&search_entry);
     dialog.append(&results_scroll);
-    scrim.append(&dialog);
+
+    let dialog_revealer = gtk4::Revealer::builder()
+        .transition_type(gtk4::RevealerTransitionType::Crossfade)
+        .transition_duration(if theme_state.borrow().reduced_motion {
+            0
+        } else {
+            110
+        })
+        .reveal_child(false)
+        .halign(gtk4::Align::Center)
+        .valign(gtk4::Align::Start)
+        .child(&dialog)
+        .build();
+    scrim.append(&dialog_revealer);
     overlay_host.add_overlay(&scrim);
 
     let prev_focus: Rc<RefCell<Option<gtk4::Widget>>> = Rc::new(RefCell::new(None));
     let close_jump: Rc<dyn Fn()> = {
         let scrim_c = scrim.clone();
+        let rev_c = dialog_revealer.clone();
         let prev_c = Rc::clone(&prev_focus);
         Rc::new(move || {
             if !scrim_c.is_visible() {
                 return;
             }
+            rev_c.set_reveal_child(false);
             scrim_c.set_visible(false);
             if let Some(w) = prev_c.borrow_mut().take()
                 && w.is_mapped()
@@ -1691,6 +1684,25 @@ fn install_ctrl_k_jump_overlay(
                 list_w.remove(&c);
             }
             let ranked = search_jump_catalog(&cat.borrow(), query, 14);
+            if ranked.is_empty() {
+                let empty_row = gtk4::ListBoxRow::new();
+                empty_row.set_selectable(false);
+                empty_row.set_activatable(false);
+                empty_row.set_focusable(false);
+                let empty_box = crate::domains::build_empty_state(
+                    "system-search-symbolic",
+                    tr(loc, "未找到匹配的设置或快捷键", "No Matching Settings Found"),
+                    tr(
+                        loc,
+                        "请尝试输入更短的关键词，例如：侧栏、悬浮岛、护眼、PipeWire 或快捷键名称。",
+                        "Try a shorter keyword such as rail, islands, audio, VRR, or a shortcut name.",
+                    ),
+                );
+                empty_row.set_child(Some(&empty_box));
+                list_w.append(&empty_row);
+                *hits_ref.borrow_mut() = ranked;
+                return;
+            }
             for scored in &ranked {
                 let row = gtk4::ListBoxRow::new();
                 set_pointer(&row);
@@ -1831,17 +1843,22 @@ fn install_ctrl_k_jump_overlay(
     let toggle_fn: ToggleJumpFn = {
         let win_f = window.clone();
         let scrim_t = scrim.clone();
+        let rev_t = dialog_revealer;
+        let theme_t = Rc::clone(theme_state);
         let entry_t = search_entry;
         let repop = Rc::clone(&repopulate_jump_list);
         let prev_f = Rc::clone(&prev_focus);
         let close_t = Rc::clone(&close_jump);
 
         Rc::new(move |seed_query: Option<&str>| {
+            let dur = if theme_t.borrow().reduced_motion { 0 } else { 110 };
+            rev_t.set_transition_duration(dur);
             if let Some(q) = seed_query {
                 if !scrim_t.is_visible() {
                     *prev_f.borrow_mut() = gtk4::prelude::GtkWindowExt::focus(&win_f);
                 }
                 scrim_t.set_visible(true);
+                rev_t.set_reveal_child(true);
                 entry_t.set_text(q);
                 repop(q);
                 let _ = entry_t.grab_focus();
@@ -1851,6 +1868,7 @@ fn install_ctrl_k_jump_overlay(
             if next_vis {
                 *prev_f.borrow_mut() = gtk4::prelude::GtkWindowExt::focus(&win_f);
                 scrim_t.set_visible(true);
+                rev_t.set_reveal_child(true);
                 entry_t.set_text("");
                 repop("");
                 let _ = entry_t.grab_focus();

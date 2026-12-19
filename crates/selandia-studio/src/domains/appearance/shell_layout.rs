@@ -20,7 +20,7 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use selandia_design::{CornerProfile, tr};
-use selandia_ipc::{DockEdge, UiLocale};
+use selandia_ipc::{DockEdge, RailStyle, UiLocale};
 use selandia_sys::{DesktopSettingsKdl, NiriAction};
 
 use super::AppearanceSyncHooks;
@@ -38,13 +38,15 @@ fn format_layout_summary(cfg: &ActiveThemeConfig) -> String {
         .round();
     match cfg.locale {
         UiLocale::ZhCn => format!(
-            "侧栏停靠：{} · 圆角：{} · 动画：{} · 不透明度：{op_pct:.0}%",
+            "侧栏形态：{} · 停靠：{} · 圆角：{} · 动画：{} · 不透明度：{op_pct:.0}%",
+            cfg.rail_style.label(cfg.locale),
             cfg.rail_edge.label(cfg.locale),
             cfg.resolved.corner_profile.label(cfg.locale),
             if cfg.reduced_motion { "减弱" } else { "标准" }
         ),
         UiLocale::EnUs => format!(
-            "Dock: {} · Corners: {} · Motion: {} · Opacity: {op_pct:.0}%",
+            "Rail: {} · Dock: {} · Corners: {} · Motion: {} · Opacity: {op_pct:.0}%",
+            cfg.rail_style.label(cfg.locale),
             cfg.rail_edge.label(cfg.locale),
             cfg.resolved.corner_profile.label(cfg.locale),
             if cfg.reduced_motion { "Reduced" } else { "Standard" }
@@ -72,7 +74,10 @@ pub(super) fn build_shell_layout_card(
         )),
     );
 
-    let init_frosted = init_cfg.opacity_override.unwrap_or(0.95) < 0.99;
+    let init_frosted = init_cfg
+        .opacity_override
+        .unwrap_or(init_cfg.resolved.elevation.studio_opacity)
+        < 0.99;
     let blur_probe_badge = gtk4::Label::new(Some(if init_frosted {
         tr(loc, "毛玻璃已开启", "Frosted Active")
     } else {
@@ -84,9 +89,35 @@ pub(super) fn build_shell_layout_card(
     }
     actions.append(&blur_probe_badge);
 
-    // 1. 4-Way Nyx Rail Dock + UI Language
+    // 1. Rail Style (Floating Multi-Islands vs Unified Spine), 4-Way Dock & UI Language
     let dock_lang_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     dock_lang_pane.add_css_class("nyx-subcard");
+
+    let style_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    style_row.set_hexpand(true);
+    let style_lbl = gtk4::Label::new(Some(tr(loc, "侧栏形态", "Rail Layout")));
+    style_lbl.add_css_class("nyx-caption");
+    style_row.append(&style_lbl);
+
+    let style_buttons: Rc<RefCell<Vec<(RailStyle, gtk4::Button)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    for style in RailStyle::ALL {
+        let btn = make_pill_button(style.label(loc), init_cfg.rail_style == style);
+        let tip = match (style, loc) {
+            (RailStyle::FloatingIslands, UiLocale::ZhCn) => {
+                "多段独立毛玻璃悬浮岛，岛间完全透出原始壁纸并支持穿透点击"
+            }
+            (RailStyle::UnifiedSpine, UiLocale::ZhCn) => "传统三段式连续通栏边条",
+            (RailStyle::FloatingIslands, UiLocale::EnUs) => {
+                "Independent floating glass islands exposing raw wallpaper between segments"
+            }
+            (RailStyle::UnifiedSpine, UiLocale::EnUs) => "Classic continuous full-edge spine bar",
+        };
+        btn.set_tooltip_text(Some(tip));
+        style_row.append(&btn);
+        style_buttons.borrow_mut().push((style, btn));
+    }
+    dock_lang_pane.append(&style_row);
 
     let flow_top = gtk4::FlowBox::builder()
         .min_children_per_line(1)
@@ -187,6 +218,22 @@ pub(super) fn build_shell_layout_card(
         (row, sw)
     };
 
+    let (tele_island_row, tele_island_switch) = make_toggle_row(
+        tr(loc, "显示侧栏硬件遥测岛", "Show Rail Hardware Telemetry"),
+        tr(
+            loc,
+            "在多段悬浮岛模式下独立展示 CPU、GPU、内存与网络实时微仪表；关闭后桌面更留白纯净。",
+            "Show the dedicated CPU, GPU, memory, and network micro-meter island; hide for maximum wallpaper clarity.",
+        ),
+        init_cfg.rail_show_telemetry,
+        tr(
+            loc,
+            "控制侧栏硬件遥测模块的显示或隐藏",
+            "Show or hide the hardware telemetry island on Nyx Rail",
+        ),
+    );
+    effects_pane.append(&tele_island_row);
+
     let (motion_row, motion_switch) = make_toggle_row(
         tr(loc, "减弱界面动态效果", "Reduced Motion"),
         tr(
@@ -226,7 +273,10 @@ pub(super) fn build_shell_layout_card(
     }
     effects_pane.append(&niri_anim_row);
 
-    let init_frosted = init_cfg.opacity_override.unwrap_or(0.95) < 0.99;
+    let init_frosted = init_cfg
+        .opacity_override
+        .unwrap_or(init_cfg.resolved.elevation.studio_opacity)
+        < 0.99;
     let (blur_row, frosted_switch) = make_toggle_row(
         tr(loc, "毛玻璃半透明背景与模糊", "Frosted Glass Translucency & Blur"),
         tr(
@@ -237,8 +287,8 @@ pub(super) fn build_shell_layout_card(
         init_frosted,
         tr(
             loc,
-            "在半透明毛玻璃 (92%) 与纯净不透明 (100%) 之间快速切换",
-            "Toggle between frosted translucency (92%) and solid opacity (100%)",
+            "在主题校准的毛玻璃半透明层级与 100% 纯净不透明之间切换",
+            "Toggle between calibrated frosted glass translucency and 100% solid opacity",
         ),
     );
     effects_pane.append(&blur_row);
@@ -250,6 +300,18 @@ pub(super) fn build_shell_layout_card(
     status_lbl.set_xalign(0.0);
     status_lbl.set_wrap(true);
     body.append(&status_lbl);
+
+    // Wire RailStyle (Floating Islands vs Unified Spine)
+    for (style, btn) in style_buttons.borrow().iter() {
+        let target_style = *style;
+        let rt = runtime.clone();
+        let coord_c = coord.clone();
+        let hooks_c = hooks.clone();
+        btn.connect_clicked(move |_| {
+            rt.theme_state.borrow_mut().rail_style = target_style;
+            hooks_c.sync_rail_style_change(&rt, &coord_c);
+        });
+    }
 
     // Wire 4-Way DockEdge
     for (edge, btn) in edge_buttons.borrow().iter() {
@@ -289,8 +351,21 @@ pub(super) fn build_shell_layout_card(
         });
     }
 
-    // Wire Reduced Motion switch + Frosted Blur switch (guarded against bidirectional feedback)
+    // Wire Telemetry Island, Reduced Motion & Frosted Blur switches (guarded against bidirectional feedback)
     let updating_switches = Rc::new(Cell::new(false));
+    {
+        let rt = runtime.clone();
+        let coord_c = coord.clone();
+        let hooks_c = hooks.clone();
+        let guard_ref = Rc::clone(&updating_switches);
+        tele_island_switch.connect_state_set(move |_, show| {
+            if !guard_ref.get() {
+                rt.theme_state.borrow_mut().rail_show_telemetry = show;
+                hooks_c.sync_rail_style_change(&rt, &coord_c);
+            }
+            glib::Propagation::Proceed
+        });
+    }
     {
         let rt = runtime.clone();
         let coord_c = coord.clone();
@@ -311,7 +386,7 @@ pub(super) fn build_shell_layout_card(
         let guard_ref = Rc::clone(&updating_switches);
         frosted_switch.connect_state_set(move |_, frosted| {
             if !guard_ref.get() {
-                rt.theme_state.borrow_mut().opacity_override = Some(if frosted { 0.92 } else { 1.0 });
+                rt.theme_state.borrow_mut().opacity_override = if frosted { None } else { Some(1.0) };
                 hooks_c.sync_theme_change(&rt, &coord_c, false);
             }
             glib::Propagation::Proceed
@@ -401,8 +476,10 @@ pub(super) fn build_shell_layout_card(
 
     // Register synchronized UI updater
     {
+        let style_ref = Rc::clone(&style_buttons);
         let edge_ref = Rc::clone(&edge_buttons);
         let corner_ref = Rc::clone(&corner_buttons);
+        let tele_w = tele_island_switch;
         let motion_w = motion_switch;
         let frosted_w = frosted_switch;
         let blur_badge_w = blur_probe_badge;
@@ -410,6 +487,9 @@ pub(super) fn build_shell_layout_card(
         let st_w = status_lbl;
 
         hooks.register_theme_updater(move |cfg| {
+            for (style, btn) in style_ref.borrow().iter() {
+                set_pill_active(btn, *style == cfg.rail_style);
+            }
             for (edge, btn) in edge_ref.borrow().iter() {
                 set_pill_active(btn, *edge == cfg.rail_edge);
             }
@@ -418,10 +498,16 @@ pub(super) fn build_shell_layout_card(
             }
 
             guard_w.set(true);
+            if tele_w.is_active() != cfg.rail_show_telemetry {
+                tele_w.set_active(cfg.rail_show_telemetry);
+            }
             if motion_w.is_active() != cfg.reduced_motion {
                 motion_w.set_active(cfg.reduced_motion);
             }
-            let frosted = cfg.opacity_override.unwrap_or(0.95) < 0.99;
+            let frosted = cfg
+                .opacity_override
+                .unwrap_or(cfg.resolved.elevation.studio_opacity)
+                < 0.99;
             if frosted_w.is_active() != frosted {
                 frosted_w.set_active(frosted);
             }

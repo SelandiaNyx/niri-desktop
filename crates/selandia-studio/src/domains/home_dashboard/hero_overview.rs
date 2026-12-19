@@ -270,10 +270,22 @@ fn build_stat_tile(kind: OverviewStatKind, coord: &DomainCoordinator, loc: UiLoc
     key_lbl.set_halign(gtk4::Align::Start);
     let value = gtk4::Label::new(None);
     value.add_css_class("nyx-nav-title");
+    if matches!(
+        kind,
+        OverviewStatKind::Memory
+            | OverviewStatKind::SystemDisk
+            | OverviewStatKind::Uptime
+            | OverviewStatKind::Kernel
+    ) {
+        value.add_css_class("nyx-tabular");
+    }
     value.set_halign(gtk4::Align::Start);
     configure_ellipsize(&value, 34);
     let caption = gtk4::Label::new(None);
     caption.add_css_class("nyx-caption");
+    if matches!(kind, OverviewStatKind::Memory | OverviewStatKind::SystemDisk) {
+        caption.add_css_class("nyx-tabular");
+    }
     caption.set_halign(gtk4::Align::Start);
     configure_ellipsize(&caption, 40);
 

@@ -315,7 +315,6 @@ impl PowerOverlaySurface {
 
             if keyval == gdk4::Key::Right
                 || keyval == gdk4::Key::Down
-                || keyval == gdk4::Key::l
                 || keyval == gdk4::Key::Tab
                 || keyval == gdk4::Key::ISO_Left_Tab
             {

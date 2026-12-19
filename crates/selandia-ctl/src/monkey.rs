@@ -2372,6 +2372,8 @@ async fn run_stage_5_theme_dock_locale_storm(
                 locale: None,
                 opacity_override: Some(0.95),
                 font_scale: Some(1.0),
+                reduced_motion: None,
+                clear_opacity_override: false,
             }
         };
 
@@ -2442,6 +2444,8 @@ async fn run_stage_5_theme_dock_locale_storm(
             locale: Some(initial_snapshot.locale),
             opacity_override: None,
             font_scale: None,
+            reduced_motion: None,
+            clear_opacity_override: true,
         },
         &mut latency,
     )

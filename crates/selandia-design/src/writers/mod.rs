@@ -168,28 +168,28 @@ pub fn write_cross_app_themes(
         sync_gtk_settings_ini(existing_gtk4_ini.as_deref(), theme, GtkVersion::Gtk4);
 
     let preset_ref = find_preset(&theme.preset_id).unwrap_or_else(default_preset);
+    let build_opposite_polarity = |target_mode: ColorMode| -> ResolvedTheme {
+        let mut alt = preset_ref.resolve_with_overrides(
+            target_mode,
+            theme.eye_care,
+            theme.reduced_motion,
+            theme.opacity_override,
+            Some(theme.font_scale),
+        );
+        alt = alt.with_corner_profile(theme.corner_profile);
+        alt = alt.with_icon_theme(theme.icon_theme_override.clone());
+        alt.ui_sans_family = theme.ui_sans_family.clone();
+        alt.cjk_fallback_family = theme.cjk_fallback_family.clone();
+        alt.display_family = theme.display_family.clone();
+        alt.mono_family = theme.mono_family.clone();
+        alt.base_size_px = theme.base_size_px;
+        alt.mono_size_pt = theme.mono_size_pt;
+        alt
+    };
     let (dark_theme, light_theme) = if theme.mode.is_dark() {
-        (
-            theme.clone(),
-            preset_ref.resolve_with_overrides(
-                ColorMode::Light,
-                theme.eye_care,
-                theme.reduced_motion,
-                None,
-                Some(theme.font_scale),
-            ),
-        )
+        (theme.clone(), build_opposite_polarity(ColorMode::Light))
     } else {
-        (
-            preset_ref.resolve_with_overrides(
-                ColorMode::Dark,
-                theme.eye_care,
-                theme.reduced_motion,
-                None,
-                Some(theme.font_scale),
-            ),
-            theme.clone(),
-        )
+        (build_opposite_polarity(ColorMode::Dark), theme.clone())
     };
 
     let mut pairs: Vec<(PathBuf, String)> = Vec::with_capacity(31);
@@ -267,6 +267,7 @@ pub fn write_cross_app_themes(
 
     if is_live_gtk4_settings_target(&targets.gtk4_settings_ini) {
         sync_gnome_desktop_portal_settings(theme);
+        signal_fcitx5_theme_reload();
     }
 
     if is_live_nvim_palette_target(&targets.nvim_palette_lua) {
@@ -274,6 +275,23 @@ pub fn write_cross_app_themes(
     }
 
     Ok(written)
+}
+
+/// Non-blocking best-effort Fcitx5 live theme reload (`fcitx5-remote -r`) so switching presets
+/// or Dark/Light updates candidate popup colors immediately without restarting the IME daemon.
+///
+/// Only runs when writing to live user config (`!cfg!(test)`) and degrades silently if `fcitx5`
+/// or `fcitx5-remote` is not installed/running on a minimal Arch setup.
+fn signal_fcitx5_theme_reload() {
+    if cfg!(test) {
+        return;
+    }
+    let _ = std::process::Command::new("fcitx5-remote")
+        .arg("-r")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 #[cfg(test)]
@@ -767,5 +785,25 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn custom_icon_theme_and_corner_profile_survive_cross_app_writes() {
+        let theme = default_preset()
+            .resolve_with_overrides(ColorMode::Dark, EyeCareMode::Comfort, false, Some(0.91), Some(1.1))
+            .with_corner_profile(crate::CornerProfile::SoftTactile)
+            .with_icon_theme(Some("Tela-dark".to_string()));
+
+        let portal = resolve_gnome_portal_settings(&theme);
+        assert_eq!(portal.icon_theme, "Tela-dark");
+        assert!(render_kdeglobals(&theme).contains("Theme=Tela-dark"));
+        assert!(
+            render_qt6ct_conf(&theme, Path::new("/tmp/selandia-nyx.conf"))
+                .contains("icon_theme=Tela-dark")
+        );
+        assert!(
+            sync_gtk_settings_ini(None, &theme, GtkVersion::Gtk4)
+                .contains("gtk-icon-theme-name=Tela-dark")
+        );
     }
 }

@@ -935,6 +935,7 @@ pub struct PerfOrchestrator {
     audio: AudioController,
     current_mode: PerfMode,
     auto_game_active: bool,
+    gaming_dnd_activated: bool,
     pre_gaming_vrr: HashMap<String, bool>,
     pub policy: PerfPolicyConfig,
 }
@@ -953,6 +954,7 @@ impl PerfOrchestrator {
             audio,
             current_mode: initial_mode,
             auto_game_active: false,
+            gaming_dnd_activated: false,
             pre_gaming_vrr: HashMap::new(),
             policy,
         }
@@ -1038,8 +1040,12 @@ impl PerfOrchestrator {
 
         let in_gaming = mode == PerfMode::Gaming;
         let recommended_dnd = if in_gaming && self.policy.gaming_auto_dnd {
+            self.gaming_dnd_activated = true;
             Some(true)
-        } else if auto_triggered && !in_gaming && self.policy.gaming_auto_dnd {
+        } else if !in_gaming
+            && (self.gaming_dnd_activated || (auto_triggered && self.policy.gaming_auto_dnd))
+        {
+            self.gaming_dnd_activated = false;
             Some(false)
         } else {
             None
@@ -1234,6 +1240,65 @@ impl MprisController {
         Ok(tracks
             .into_iter()
             .find(|t| t.status != MprisPlaybackStatus::Stopped || !t.title.is_empty()))
+    }
+
+    /// Subscribe to real-time MPRIS player `PropertiesChanged` and `NameOwnerChanged` signals on
+    /// the session bus, emitting coalesced `active_track()` updates with zero polling overhead.
+    pub async fn subscribe_active_track(
+        &self,
+    ) -> Result<(mpsc::Receiver<Option<MprisTrackInfo>>, tokio::task::JoinHandle<()>), DbusServiceError>
+    {
+        // Use a dedicated session connection for `AddMatch` signal streaming so MPRIS
+        // `PropertiesChanged` rules never compete with method calls on the shared client bus.
+        let sig_conn = Connection::session().await?;
+        if let Ok(dbus_proxy) = Proxy::new(
+            &sig_conn,
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+        )
+        .await
+        {
+            for rule in [
+                "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/mpris/MediaPlayer2'",
+                "type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'",
+            ] {
+                let _ = dbus_proxy.call::<_, _, ()>("AddMatch", &(rule,)).await;
+            }
+        }
+
+        let (tx, rx) = mpsc::channel(16);
+        let controller = self.clone();
+        let handle = tokio::spawn(async move {
+            let mut stream = zbus::MessageStream::from(&sig_conn);
+            while let Some(msg_res) = next_stream_item(&mut stream).await {
+                let Ok(msg) = msg_res else {
+                    continue;
+                };
+                if msg.message_type() != zbus::message::Type::Signal {
+                    continue;
+                }
+                let header = msg.header();
+                let iface = header.interface().map(|i| i.as_str()).unwrap_or("");
+                let member = header.member().map(|m| m.as_str()).unwrap_or("");
+                let relevant = (iface == "org.freedesktop.DBus.Properties"
+                    && member == "PropertiesChanged"
+                    && header
+                        .path()
+                        .is_some_and(|p| p.as_str() == "/org/mpris/MediaPlayer2"))
+                    || (iface == "org.freedesktop.DBus" && member == "NameOwnerChanged");
+                if !relevant {
+                    continue;
+                }
+                // Coalesce burst Metadata + PlaybackStatus updates from players switching tracks.
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let track = controller.active_track().await.ok().flatten();
+                if tx.send(track).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok((rx, handle))
     }
 
     /// Dispatch `PlayPause`, `Next`, `Previous`, or `Stop` to `target_bus` (or the active player).
@@ -2149,5 +2214,29 @@ mod tests {
         assert!(authenticate_polkit_cookie("alice", "cookie\0x", b"pw".to_vec()).await.is_err());
         assert!(authenticate_polkit_cookie("alice", "cookie", b"pw\r\n".to_vec()).await.is_err());
         assert!(authenticate_polkit_cookie("alice", "cookie", b"pw\0".to_vec()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn manual_gaming_mode_exit_restores_auto_enabled_dnd() {
+        let policy = PerfPolicyConfig {
+            work_mode: PerfMode::Balanced,
+            auto_dynamic: false,
+            gaming_vrr: false,
+            gaming_low_latency_audio: false,
+            gaming_auto_dnd: true,
+            gaming_mute_wallpaper: false,
+            gaming_pause_wallpaper: false,
+            custom_game_app_ids: Vec::new(),
+        };
+        let mut orch = PerfOrchestrator::new(None, None, AudioController::new(false), policy);
+        let entered = orch.apply_mode(PerfMode::Gaming, false).await;
+        assert_eq!(entered.recommended_dnd, Some(true));
+
+        let exited = orch.apply_mode(PerfMode::Balanced, false).await;
+        assert_eq!(
+            exited.recommended_dnd,
+            Some(false),
+            "manually leaving Gaming must restore DND back to false when Gaming enabled it"
+        );
     }
 }

@@ -865,8 +865,20 @@ pub(super) fn build_quick_controls_card(
                     *s
                 };
                 render(&tile_c, snap.enabled, snap.kelvin);
+                let sock = rt.socket_path.clone();
                 rt.tokio_rt.spawn(async move {
                     let _ = write_json_atomic(&state_root_dir().join("night-light.json"), &snap);
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        IpcClient::send_oneshot(
+                            &sock,
+                            DaemonRequest::SetNightLight {
+                                enabled: snap.enabled,
+                                kelvin: Some(u32::from(snap.kelvin)),
+                            },
+                        ),
+                    )
+                    .await;
                 });
                 coord_c.toast(if snap.enabled {
                     tr(loc, "护眼夜灯已开启。", "Night Light turned on.")
@@ -929,10 +941,24 @@ pub(super) fn build_quick_controls_card(
                 let orch = Arc::clone(&rt.perf_orchestrator);
                 rt.tokio_rt.spawn(async move {
                     let _guard = lock.lock().await;
-                    let _ = write_json_atomic(&state_root_dir().join("performance.json"), &snap);
+                    // Read-modify-write from disk so Domain 2 wallpaper gaming toggles are never clobbered.
+                    let perf_path = state_root_dir().join("performance.json");
+                    let mut disk_cfg = selandia_sys::load_user_desktop_state().performance;
+                    let _ = &snap;
+                    disk_cfg.mode = target.as_slug().to_string();
+                    if target != PerfMode::Gaming {
+                        disk_cfg.work_mode = target.as_slug().to_string();
+                    }
+                    let _ = write_json_atomic(&perf_path, &disk_cfg);
                     let ipc_ok = tokio::time::timeout(
                         Duration::from_millis(500),
-                        IpcClient::send_oneshot(&sock, DaemonRequest::PerfSet { mode: target }),
+                        IpcClient::send_oneshot(
+                            &sock,
+                            DaemonRequest::PerfSet {
+                                mode: target,
+                                auto_enabled: None,
+                            },
+                        ),
                     )
                     .await
                     .is_ok_and(|r| r.is_ok());
@@ -1214,6 +1240,7 @@ pub(super) fn build_quick_controls_card(
 
                 let pct_badge = gtk4::Label::new(None);
                 set_badge_state(&pct_badge, view.badge_kind, &format!("{}%", view.pct));
+                pct_badge.add_css_class("nyx-badge-inline");
                 pct_badge.add_css_class("nyx-tabular");
                 chip_box.append(&pct_badge);
 

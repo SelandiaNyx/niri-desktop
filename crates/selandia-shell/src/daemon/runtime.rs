@@ -204,7 +204,7 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
                 win.set_opacity(tick_opacity);
                 win.queue_draw();
             }
-            guard.rail.window.queue_draw();
+            guard.rail.queue_draw_all();
         }
         glib::timeout_future(Duration::from_millis(wait_ms)).await;
     }

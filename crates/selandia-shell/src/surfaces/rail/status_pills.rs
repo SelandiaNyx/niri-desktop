@@ -142,8 +142,10 @@ pub(super) fn build_center_zone(
 
     let clock_hh_label = gtk4::Label::new(Some("09"));
     clock_hh_label.add_css_class("nyx-clock");
+    clock_hh_label.add_css_class("nyx-clock-hour");
     let clock_mm_label = gtk4::Label::new(Some("42"));
     clock_mm_label.add_css_class("nyx-clock");
+    clock_mm_label.add_css_class("nyx-clock-minute");
     let clock_day_label = gtk4::Label::new(Some(weekday_short(1, loc)));
     clock_day_label.add_css_class("nyx-overline");
 
@@ -253,10 +255,7 @@ pub(super) fn build_controls_and_actions(
     {
         let tx = ui_tx.clone();
         vol_btn.connect_clicked(move |_| {
-            let _ = tx.send(UiEvent::Surface {
-                surface: ShellSurface::QuickDeck,
-                action: SurfaceAction::Toggle,
-            });
+            let _ = tx.send(UiEvent::OpenQuickDeck(QuickDeckSection::Audio));
         });
     }
     {
@@ -533,12 +532,18 @@ impl CenterZoneSection {
             .mpris
             .as_ref()
             .is_some_and(|t| t.status == MprisPlaybackStatus::Playing);
+        let mpris_visible = model.mpris.as_ref().is_some_and(|t| {
+            matches!(
+                t.status,
+                MprisPlaybackStatus::Playing | MprisPlaybackStatus::Paused
+            )
+        });
         self.mpris_btn.set_icon_name(if mpris_playing {
             "media-playback-pause-symbolic"
         } else {
             "media-playback-start-symbolic"
         });
-        self.mpris_btn.set_visible(mpris_playing);
+        self.mpris_btn.set_visible(mpris_visible);
         let mpris_tip = if let Some(ref track) = model.mpris {
             match loc {
                 UiLocale::ZhCn => format!("{} — {}（点击播放或暂停）", track.title, track.artist),

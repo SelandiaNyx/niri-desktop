@@ -256,6 +256,7 @@ async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm(
         DaemonRequest::PerfCycle,
         DaemonRequest::PerfSet {
             mode: PerfMode::Gaming,
+            auto_enabled: None,
         },
         DaemonRequest::PerfToggleAuto,
         DaemonRequest::IdleToggle,
@@ -460,6 +461,8 @@ async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm(
             locale: Some(UiLocale::EnUs),
             opacity_override: Some(0.95),
             font_scale: Some(1.0),
+            reduced_motion: None,
+            clear_opacity_override: false,
         })
         .await
         .unwrap();
@@ -486,6 +489,8 @@ async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm(
             locale: Some(UiLocale::ZhCn),
             opacity_override: Some(0.88),
             font_scale: Some(1.05),
+            reduced_motion: Some(true),
+            clear_opacity_override: false,
         })
         .await
         .unwrap();
@@ -501,6 +506,47 @@ async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm(
     assert!(snap_dark.dark_mode);
     assert_eq!(snap_dark.rail_edge, DockEdge::Left);
     assert_eq!(snap_dark.locale, UiLocale::ZhCn);
+
+    // Regression: bare empty `ReloadTheme` (`Super+Ctrl+R` / `selandia-ctl reload`) must NOT
+    // dead-code early-return; it must execute cleanly and succeed, plus newly added absolute
+    // volume/brightness, night light, overamp, swatch, and live policy reload RPCs must succeed.
+    for req in [
+        DaemonRequest::reload_theme_simple(None, None),
+        DaemonRequest::reload_theme_simple(None, Some(false)),
+        DaemonRequest::ReloadTheme {
+            preset: None,
+            dark: Some(true),
+            eye_care: None,
+            corner_profile: None,
+            rail_edge: None,
+            locale: None,
+            opacity_override: None,
+            font_scale: None,
+            reduced_motion: Some(false),
+            clear_opacity_override: true,
+        },
+        DaemonRequest::VolumeSet { percent: 65 },
+        DaemonRequest::BrightnessSet { percent: 70 },
+        DaemonRequest::SetAudioOveramp { enabled: true },
+        DaemonRequest::SetNightLight {
+            enabled: true,
+            kelvin: Some(4200),
+        },
+        DaemonRequest::ReloadNotificationRules,
+        DaemonRequest::ReloadPowerTimers,
+        DaemonRequest::ReloadPerformancePolicy,
+        DaemonRequest::RecordColorSwatch {
+            r: 0x39,
+            g: 0xC5,
+            b: 0xBB,
+        },
+    ] {
+        let resp = json_client.call(req).await.unwrap();
+        assert!(
+            matches!(resp, DaemonResponse::Ack { .. }),
+            "expected Ack for live hot-reload / sync RPC, got {resp:?}"
+        );
+    }
 
     // ScreenRecordToggle (`true` -> `false`)
     let _ = bincode_client

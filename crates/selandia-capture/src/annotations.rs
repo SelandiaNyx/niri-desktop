@@ -1,11 +1,17 @@
 //! Pure-Rust vector annotation engine, pixel-level privacy redaction (Pixelate Mosaic & Separable
-//! Box Blur), hit-testing/selection, and full Undo/Redo stack rendered onto Cairo `ImageSurface`.
+//! Box Blur), hit-testing/selection, PangoCairo text shaping, and full Undo/Redo stack rendered
+//! onto Cairo `ImageSurface`.
+//!
+//! Owns vector annotation geometry, curated swatch palettes (with strict single-language `zh_CN`
+//! / `en_US` labels), irreversible pixel redaction kernels, and safe `libpangocairo-1.0` FFI
+//! wrappers (including OpenType tabular numerals `"tnum" 1`). Does NOT own GTK4 windowing, layer
+//! shell lifecycle, or Wayland screencopy (`overlay.rs`, `output.rs`).
 
 use std::f64::consts::PI;
 
 use cairo::{Context, Format, ImageSurface, LineCap, LineJoin, Operator};
 use glib::translate::{FromGlibPtrFull, ToGlibPtr};
-use pango::{FontDescription, Weight};
+use pango::{AttrFontFeatures, AttrList, FontDescription, Weight};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CaptureError;
@@ -57,6 +63,10 @@ impl Rgba {
         Self::rgb(rgb.r, rgb.g, rgb.b)
     }
 
+    pub const fn to_design_rgb(self) -> selandia_design::Rgb {
+        selandia_design::Rgb::new(self.r, self.g, self.b)
+    }
+
     pub fn to_hex(self) -> String {
         format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
     }
@@ -88,6 +98,32 @@ pub const ANNOTATION_SWATCHES: [(&str, Rgba); 8] = [
     ("Violet", Rgba::rgb(168, 85, 247)),
     ("Snow", Rgba::rgb(248, 250, 252)),
 ];
+
+/// Pure Simplified Chinese tooltip labels aligned 1-to-1 with [`ANNOTATION_SWATCHES`] so `zh_CN`
+/// color swatch tooltips pass strict `validate_single_language_copy` without English leaks.
+pub const ANNOTATION_SWATCH_LABELS_ZH: [&str; 8] = [
+    "绯红",
+    "琥珀",
+    "明黄",
+    "翠绿",
+    "初音青",
+    "钴蓝",
+    "紫罗兰",
+    "雪白",
+];
+
+/// Return the pure single-language tooltip label for the swatch at `index` in [`ANNOTATION_SWATCHES`].
+pub fn localized_swatch_label(index: usize, en_fallback: &str, is_zh: bool) -> String {
+    if is_zh {
+        ANNOTATION_SWATCH_LABELS_ZH
+            .get(index)
+            .copied()
+            .unwrap_or("标注色")
+            .to_string()
+    } else {
+        en_fallback.to_string()
+    }
+}
 
 /// Curated stroke width presets in logical pixels.
 pub const STROKE_WIDTH_PRESETS: [f64; 4] = [2.0, 4.0, 7.0, 11.0];
@@ -1152,18 +1188,48 @@ fn paint_pango_text(
 }
 
 fn create_pango_layout(cr: &Context, text: &str, font_size_px: f64, bold: bool) -> pango::Layout {
+    create_pango_layout_styled(
+        cr,
+        text,
+        "Inter, Noto Sans CJK SC, Sans",
+        font_size_px,
+        if bold { Weight::Bold } else { Weight::Normal },
+        true,
+    )
+}
+
+/// Create a shaped PangoCairo [`pango::Layout`] using explicit `ResolvedTheme` font families,
+/// absolute pixel size, weight, and optional OpenType tabular numerals (`"tnum" 1`).
+///
+/// Why PangoCairo instead of Cairo's toy font API (`select_font_face` + `show_text`):
+/// Cairo's toy API bypasses Fontconfig multi-script fallback chains and renders CJK glyphs as tofu
+/// boxes whenever the primary Latin/UI family lacks Han ideographs. PangoCairo shapes CJK, Latin,
+/// and mathematical symbols cleanly across arbitrary Arch font stacks and supports OpenType `tnum`
+/// so live coordinate/dimension HUD readouts remain rock-steady during drags.
+pub(crate) fn create_pango_layout_styled(
+    cr: &Context,
+    text: &str,
+    font_families: &str,
+    font_size_px: f64,
+    weight: Weight,
+    tabular_numerals: bool,
+) -> pango::Layout {
     // SAFETY: `cr.to_raw_none()` is a valid `cairo_t*`; `pango_cairo_create_layout` returns a fresh
     // owned `PangoLayout*` wrapped safely via `from_glib_full`.
     let layout = unsafe {
         let raw = pango_cairo_create_layout(cr.to_raw_none());
         pango::Layout::from_glib_full(raw)
     };
-    let mut desc = FontDescription::from_string("Inter, Noto Sans CJK SC, Sans");
+    let mut desc = FontDescription::new();
+    desc.set_family(font_families);
+    desc.set_weight(weight);
     desc.set_absolute_size(font_size_px.clamp(8.0, 96.0) * f64::from(pango::SCALE));
-    if bold {
-        desc.set_weight(Weight::Bold);
-    }
     layout.set_font_description(Some(&desc));
+    if tabular_numerals {
+        let attrs = AttrList::new();
+        attrs.insert(AttrFontFeatures::new("\"tnum\" 1"));
+        layout.set_attributes(Some(&attrs));
+    }
     layout.set_text(text);
     // SAFETY: Both `cr` and `layout` are valid live pointers.
     unsafe {
@@ -1172,9 +1238,12 @@ fn create_pango_layout(cr: &Context, text: &str, font_size_px: f64, bold: bool) 
     layout
 }
 
-fn show_pango_layout(cr: &Context, layout: &pango::Layout) {
-    // SAFETY: Both `cr` and `layout` are valid live pointers.
+pub(crate) fn show_pango_layout(cr: &Context, layout: &pango::Layout) {
+    // SAFETY: Both `cr` and `layout` are valid live pointers. Calling `update_layout` right before
+    // `show_layout` keeps Pango metrics synchronized even if the caller transformed `cr` after
+    // layout creation.
     unsafe {
+        pango_cairo_update_layout(cr.to_raw_none(), layout.to_glib_none().0);
         pango_cairo_show_layout(cr.to_raw_none(), layout.to_glib_none().0);
     }
 }

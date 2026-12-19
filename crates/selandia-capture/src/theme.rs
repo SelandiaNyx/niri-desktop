@@ -1,13 +1,19 @@
-//! Active `selandia-design` theme & locale loader + GTK 4.24 CSS generator for the
-//! `selandia-capture` floating annotation toolbar and HUD controls.
+//! Active `selandia-design` theme & locale loader + Spatial Glass v2 GTK 4.24 CSS generator for
+//! the `selandia-capture` floating annotation toolbar, inline text popover, and toast controls.
+//!
+//! Reads `~/.local/state/selandia-niri/{language,appearance}.json` via XDG paths (falling back
+//! gracefully to `selandia_design::default_preset()` when absent) and layers warning-free GTK 4.24
+//! Spatial Glass v2 styles onto `generate_shell_gtk4_css` (zero Web-only properties like `cursor:`
+//! or `gap:`; pointer cursors are applied natively via `WidgetExt::set_cursor_from_name`).
+//! Does NOT own Cairo canvas painting or interactive event handling (`overlay.rs`).
 
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 
 use selandia_design::{
-    ColorMode, CornerProfile, EyeCareMode, ResolvedTheme, UiLocale, default_preset, find_preset,
-    generate_shell_gtk4_css,
+    ColorMode, CornerProfile, EyeCareMode, ResolvedTheme, Rgb, UiLocale, default_preset,
+    find_preset, generate_shell_gtk4_css,
 };
 use serde::Deserialize;
 
@@ -95,16 +101,38 @@ impl CaptureTheme {
         Self { theme, locale }
     }
 
-    /// Generate warning-free GTK 4.24 CSS combining `selandia-design` shell tokens with
-    /// dedicated `selandia-capture` floating toolbar, swatch, and popover styles.
+    /// Generate warning-free GTK 4.24 Spatial Glass v2 CSS combining `selandia-design` shell
+    /// tokens with dedicated `selandia-capture` floating toolbar, swatch, toast, and popover
+    /// styles.
+    ///
+    /// Optical invariants:
+    /// - Honors `theme.elevation` (`deck_opacity`, `osd_opacity`, `niri_blur_enabled`, `shadow_alpha`)
+    ///   and `theme.geometry` (`island_radius_px`, `card_radius_px`, `control_radius_px`,
+    ///   `border_width_px`, `accent_spine_px`).
+    /// - Applies polarity-aware Liquid Glass top specular rims (`inset 0 1px 0 ...`) matching
+    ///   `selandia-design::generate_shell_gtk4_css`.
+    /// - Emits zero Web-only CSS properties forbidden by GTK 4.24 (never `cursor:` or `gap:`).
     pub fn build_gtk4_css(&self) -> String {
         let base_css = generate_shell_gtk4_css(&self.theme);
         let r = &self.theme.roles;
         let g = &self.theme.geometry;
-        let toolbar_bg = r.surface_card.to_rgba_css(0.94);
-        let pill_bg = r.surface_highest.to_rgba_css(0.92);
-        let hover_bg = r.surface_high.to_rgba_css(0.96);
-        let border_col = r.hairline_strong.to_rgba_css(0.65);
+        let e = &self.theme.elevation;
+        let dark = self.theme.mode.is_dark();
+
+        // When compositor blur is disabled, lift glass surface floor slightly so floating controls
+        // stay effortlessly legible over busy desktop screenshots.
+        let blur_floor_lift = if e.niri_blur_enabled { 0.0 } else { 0.06 };
+        let toolbar_alpha = (e.deck_opacity + blur_floor_lift).clamp(0.76, 0.97);
+        let toast_alpha = (e.osd_opacity + blur_floor_lift).clamp(0.82, 0.98);
+        let pill_alpha = (e.osd_opacity - 0.04 + blur_floor_lift).clamp(0.74, 0.96);
+
+        let toolbar_bg = r.surface_card.to_rgba_css(toolbar_alpha);
+        let toast_bg = r.surface_highest.to_rgba_css(toast_alpha);
+        let pill_bg = r.surface_high.to_rgba_css(pill_alpha);
+        let border_w = g.border_width_px.max(1);
+        let toolbar_radius = g.island_radius_px.clamp(4, 20);
+        let card_radius = g.card_radius_px.clamp(4, 14);
+        let ctrl_radius = g.control_radius_px.clamp(2, 10);
         let accent_hex = r.accent.to_hex();
         let on_accent_hex = r.on_accent.to_hex();
         let ink_hex = r.ink.to_hex();
@@ -112,27 +140,80 @@ impl CaptureTheme {
         let success_hex = r.success.to_hex();
         let on_success_hex = r.on_success.to_hex();
         let error_hex = r.error.to_hex();
-        let radius = g.deck_radius_px.clamp(4, 16);
-        let ctrl_radius = g.control_radius_px.clamp(3, 10);
+        let on_error_hex = r.on_error.to_hex();
+
+        let glass_sheen = if dark {
+            "linear-gradient(180deg, rgba(255, 255, 255, 0.075) 0%, rgba(255, 255, 255, 0.015) 38%, rgba(0, 0, 0, 0.05) 100%)"
+        } else {
+            "linear-gradient(180deg, rgba(255, 255, 255, 0.56) 0%, rgba(255, 255, 255, 0.14) 44%, rgba(15, 23, 32, 0.03) 100%)"
+        };
+        let drop_alpha = if dark {
+            e.shadow_alpha.clamp(0.28, 0.52)
+        } else {
+            (e.shadow_alpha * 0.42).clamp(0.10, 0.20)
+        };
+        let drop_shadow = Rgb::BLACK.to_rgba_css(drop_alpha);
+        let toolbar_shadow = if dark {
+            format!(
+                "0 12px 32px {drop_shadow}, inset 0 1px 0 rgba(255, 255, 255, 0.14), inset 0 -1px 0 rgba(0, 0, 0, 0.28)"
+            )
+        } else {
+            format!(
+                "0 10px 28px {drop_shadow}, inset 0 1px 0 rgba(255, 255, 255, 0.84), inset 0 -1px 0 rgba(15, 23, 32, 0.08)"
+            )
+        };
+        let card_shadow = if dark {
+            format!(
+                "0 8px 24px {drop_shadow}, inset 0 1px 0 rgba(255, 255, 255, 0.14), inset 0 -1px 0 rgba(0, 0, 0, 0.26)"
+            )
+        } else {
+            format!(
+                "0 8px 22px {drop_shadow}, inset 0 1px 0 rgba(255, 255, 255, 0.82), inset 0 -1px 0 rgba(15, 23, 32, 0.07)"
+            )
+        };
+        let ctrl_rim = if dark {
+            "0 1px 2px rgba(0, 0, 0, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.08)"
+        } else {
+            "0 1px 2px rgba(15, 23, 32, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.72)"
+        };
+        // Matches `selandia-design`'s `guard_semantic` danger tint (18% dark / 10% light) so
+        // `--nyx-danger` foreground ink preserves >= 4.5:1 contrast over the red hover wash.
+        let danger_hover_pct = if dark { 20 } else { 12 };
+        let spine_rule = if g.accent_spine_px > 0 {
+            format!("border-left: {}px solid var(--nyx-accent);", g.accent_spine_px)
+        } else {
+            String::new()
+        };
+        let motion_fast = if self.theme.reduced_motion {
+            "transition: none;"
+        } else {
+            "transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 160ms cubic-bezier(0.22, 1, 0.36, 1);"
+        };
+        let meta_px = (self.theme.base_size_px * 0.78).clamp(10.0, 15.0).round();
 
         format!(
             r#"{base_css}
 
-/* === selandia-capture native overlay & annotation toolbar === */
+/* === selandia-capture Spatial Glass v2 overlay & annotation toolbar === */
+:root {{
+  --nyx-danger: {error_hex};
+}}
+
 window.nyx-capture-window {{
   background-color: transparent;
 }}
 
 .nyx-capture-toolbar {{
   background-color: {toolbar_bg};
-  border: 1px solid {border_col};
-  border-radius: {radius}px;
+  background-image: {glass_sheen};
+  border: {border_w}px solid var(--nyx-border-strong);
+  border-radius: {toolbar_radius}px;
   padding: 6px 10px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  box-shadow: {toolbar_shadow};
 }}
 
 .nyx-capture-sep {{
-  background-color: {border_col};
+  background-color: var(--nyx-border-strong);
   min-width: 1px;
   margin: 4px 4px;
 }}
@@ -142,35 +223,57 @@ button.nyx-capture-tool {{
   min-height: 32px;
   padding: 4px 8px;
   border-radius: {ctrl_radius}px;
-  border: 1px solid transparent;
+  border: {border_w}px solid transparent;
+  background-image: none;
   background-color: transparent;
   color: {ink_hex};
   font-weight: 600;
+  {motion_fast}
 }}
 
 button.nyx-capture-tool:hover {{
-  background-color: {hover_bg};
-  border-color: {border_col};
+  background-color: var(--nyx-glass-hover);
+  border-color: var(--nyx-border-strong);
+}}
+
+button.nyx-capture-tool:active {{
+  background-color: var(--nyx-glass-press);
 }}
 
 button.nyx-capture-tool.active {{
   background-color: {accent_hex};
   color: {on_accent_hex};
   border-color: {accent_hex};
+  box-shadow: {ctrl_rim};
+}}
+
+button.nyx-capture-tool:focus-visible,
+button.nyx-capture-action:focus-visible,
+button.nyx-capture-swatch:focus-visible {{
+  outline: 2px solid var(--nyx-accent);
+  outline-offset: -2px;
 }}
 
 button.nyx-capture-action {{
   min-height: 32px;
   padding: 4px 12px;
   border-radius: {ctrl_radius}px;
-  border: 1px solid {border_col};
+  border: {border_w}px solid var(--nyx-border-strong);
+  background-image: none;
   background-color: {pill_bg};
   color: {ink_hex};
+  box-shadow: {ctrl_rim};
   font-weight: 600;
+  {motion_fast}
 }}
 
 button.nyx-capture-action:hover {{
-  background-color: {hover_bg};
+  background-color: var(--nyx-glass-hover);
+  border-color: var(--nyx-hairline-strong);
+}}
+
+button.nyx-capture-action:active {{
+  background-color: var(--nyx-glass-press);
 }}
 
 button.nyx-capture-action.primary {{
@@ -179,14 +282,39 @@ button.nyx-capture-action.primary {{
   border-color: {accent_hex};
 }}
 
+button.nyx-capture-action.primary:hover {{
+  background-color: var(--nyx-accent-hover);
+  color: {on_accent_hex};
+  border-color: var(--nyx-accent-hover);
+}}
+
 button.nyx-capture-action.success {{
   background-color: {success_hex};
   color: {on_success_hex};
   border-color: {success_hex};
 }}
 
+button.nyx-capture-action.success:hover {{
+  background-color: color-mix(in oklab, var(--nyx-success) 86%, var(--nyx-on-success));
+  color: {on_success_hex};
+  border-color: {success_hex};
+}}
+
 button.nyx-capture-action.danger {{
-  color: {error_hex};
+  color: var(--nyx-danger);
+  border-color: color-mix(in oklab, var(--nyx-danger) 48%, var(--nyx-border-strong));
+}}
+
+button.nyx-capture-action.danger:hover {{
+  background-color: color-mix(in oklab, var(--nyx-danger) {danger_hover_pct}%, var(--nyx-surface-high));
+  color: var(--nyx-danger);
+  border-color: var(--nyx-danger);
+}}
+
+button.nyx-capture-action.danger:active {{
+  background-color: var(--nyx-danger);
+  color: {on_error_hex};
+  border-color: var(--nyx-danger);
 }}
 
 button.nyx-capture-swatch {{
@@ -194,7 +322,12 @@ button.nyx-capture-swatch {{
   min-height: 22px;
   padding: 0;
   border-radius: 999px;
-  border: 2px solid transparent;
+  border: 2px solid var(--nyx-border-subtle);
+  {motion_fast}
+}}
+
+button.nyx-capture-swatch:hover {{
+  border-color: var(--nyx-ink);
 }}
 
 button.nyx-capture-swatch.active {{
@@ -203,35 +336,39 @@ button.nyx-capture-swatch.active {{
 }}
 
 .nyx-capture-toast {{
-  background-color: {toolbar_bg};
-  border: 1px solid {accent_hex};
-  border-radius: {radius}px;
+  background-color: {toast_bg};
+  background-image: {glass_sheen};
+  border: {border_w}px solid var(--nyx-border-strong);
+  {spine_rule}
+  border-radius: {card_radius}px;
   padding: 8px 14px;
   color: {ink_hex};
   font-weight: 600;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+  box-shadow: {card_shadow};
 }}
 
 .nyx-capture-text-box {{
   background-color: {toolbar_bg};
-  border: 1px solid {accent_hex};
-  border-radius: {ctrl_radius}px;
+  background-image: {glass_sheen};
+  border: {border_w}px solid {accent_hex};
+  {spine_rule}
+  border-radius: {card_radius}px;
   padding: 6px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  box-shadow: {card_shadow};
 }}
 
 entry.nyx-capture-text-entry {{
   min-width: 220px;
   color: {ink_hex};
   background-color: {pill_bg};
-  border: 1px solid {border_col};
+  border: {border_w}px solid var(--nyx-border-strong);
   border-radius: {ctrl_radius}px;
   padding: 4px 8px;
 }}
 
 label.nyx-capture-meta {{
   color: {muted_hex};
-  font-size: 11px;
+  font-size: {meta_px}px;
   font-weight: 600;
 }}
 "#
@@ -278,5 +415,86 @@ fn resolve_locale(lang: &LanguageJson, app: &AppearanceJson) -> UiLocale {
         UiLocale::ZhCn
     } else {
         UiLocale::EnUs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Mutex;
+
+    use selandia_design::{all_presets, default_preset};
+
+    use super::*;
+
+    /// GTK4 CSS property tables initialize lazily and are not thread-safe across parallel tests.
+    static CAPTURE_CSS_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn capture_spatial_glass_css_parses_cleanly_in_gtk4_across_all_presets_modes_and_profiles() {
+        for preset in all_presets() {
+            for mode in ColorMode::ALL {
+                for profile in CornerProfile::ALL {
+                    let theme = preset
+                        .resolve(mode, EyeCareMode::Comfort, false)
+                        .with_corner_profile(profile);
+                    let ct = CaptureTheme {
+                        theme,
+                        locale: UiLocale::ZhCn,
+                    };
+                    let css = ct.build_gtk4_css();
+
+                    // Must expose Spatial Glass specular rims, danger hover wash, and zero forbidden Web props.
+                    assert!(css.contains("--nyx-danger:"));
+                    assert!(css.contains("button.nyx-capture-action.danger:hover"));
+                    assert!(css.contains("inset 0 1px 0 rgba(255, 255, 255,"));
+                    assert!(!css.contains("cursor:"), "GTK4 CSS must never emit Web-only `cursor:`");
+                    assert!(!css.contains("\n  gap:"), "GTK4 CSS must never emit Web-only `gap:`");
+
+                    let errors = {
+                        let _guard = CAPTURE_CSS_LOCK.lock().unwrap();
+                        let provider = gtk4::glib::Object::new::<gtk4::CssProvider>();
+                        let collected: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+                        let c_clone = Rc::clone(&collected);
+                        provider.connect_parsing_error(move |_prov, section, err| {
+                            c_clone.borrow_mut().push(format!(
+                                "line {}: {}",
+                                section.start_location().lines() + 1,
+                                err
+                            ));
+                        });
+                        provider.load_from_string(&css);
+                        collected.borrow().clone()
+                    };
+                    assert!(
+                        errors.is_empty(),
+                        "GTK4 CSS parsing errors for preset={} mode={:?} profile={:?}: {:?}",
+                        preset.id,
+                        mode,
+                        profile,
+                        errors
+                    );
+                }
+            }
+        }
+
+        // Verify CornerProfile geometry actually drives toolbar & control radii.
+        let soft = CaptureTheme {
+            theme: default_preset()
+                .resolve(ColorMode::Dark, EyeCareMode::Comfort, false)
+                .with_corner_profile(CornerProfile::SoftTactile),
+            locale: UiLocale::EnUs,
+        }
+        .build_gtk4_css();
+        let chamfer = CaptureTheme {
+            theme: default_preset()
+                .resolve(ColorMode::Dark, EyeCareMode::Comfort, false)
+                .with_corner_profile(CornerProfile::TechnicalChamfer),
+            locale: UiLocale::EnUs,
+        }
+        .build_gtk4_css();
+        assert!(soft.contains("border-radius: 20px;"));
+        assert!(chamfer.contains("border-radius: 6px;"));
     }
 }

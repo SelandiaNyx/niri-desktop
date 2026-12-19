@@ -3,7 +3,7 @@
 live_config_reload = true
 
 [window]
-opacity = 1.00
+opacity = 0.90
 padding = { x = 12, y = 6 }
 dynamic_padding = true
 
@@ -60,7 +60,7 @@ background = "#39c5bb"
 
 [colors.hints.end]
 foreground = "#edf8f8"
-background = "#27343d"
+background = "#2d3942"
 
 [colors.line_indicator]
 foreground = "#bdd7db"

@@ -645,18 +645,11 @@ pub(super) fn handle_app_or_clipboard_event(
             );
             let guard = rc_coord.borrow();
             if !guard.model.ephemeral {
-                let effective_gpu = if gpu_mode == selandia_sys::GpuLaunchMode::Auto {
-                    guard
-                        .model
-                        .user_state
-                        .gpu_app_prefs
-                        .get(&app.desktop_id)
-                        .copied()
-                        .unwrap_or(selandia_sys::GpuLaunchMode::Auto)
-                } else {
-                    gpu_mode
-                };
-                if launch_desktop_app(&app, effective_gpu).is_ok() {
+                // Pass `gpu_mode` directly (`GpuLaunchMode::Auto` unless user explicitly forced
+                // dGPU via Shift+Enter): `launch_desktop_app` freshly reads `gpu_app_prefs.json`,
+                // `cpu_affinity_prefs.json`, and `app_launch_profiles.json` from disk so Studio
+                // changes (including dGPU -> Auto downgrades) take effect immediately without restart.
+                if launch_desktop_app(&app, gpu_mode).is_ok() {
                     let _ = guard
                         .model
                         .store

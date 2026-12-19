@@ -28,9 +28,11 @@ pub fn generate_shell_gtk4_css(theme: &ResolvedTheme) -> String {
     let e = &theme.elevation;
 
     let rail_bg = r.surface_low.to_rgba_css(e.rail_opacity);
+    let island_bg = r.surface_card.to_rgba_css(e.rail_opacity);
     let deck_bg = r.surface_card.to_rgba_css(e.deck_opacity);
     let studio_bg = r.background.to_rgba_css(e.studio_opacity);
     let osd_bg = r.surface_highest.to_rgba_css(e.osd_opacity);
+    let popover_bg = r.surface_highest.to_rgba_css(e.osd_opacity.max(0.92));
     let shadow_alpha = if theme.mode.is_dark() {
         e.shadow_alpha
     } else {
@@ -44,21 +46,80 @@ pub fn generate_shell_gtk4_css(theme: &ResolvedTheme) -> String {
     };
     let warn_tint = if theme.mode.is_dark() { 16 } else { 10 };
 
-    let floating_rim = if theme.mode.is_dark() {
-        "inset 0 1px 0 rgba(255, 255, 255, 0.08)"
+    // Alpha-aware optical borders & Liquid Glass sheen tokens: remain crisp across ALL 6 surface
+    // elevations (never vanishing on surface_high / surface_highest like pre-baked solid RGB).
+    let border_subtle = if theme.mode.is_dark() {
+        "rgba(255, 255, 255, 0.09)"
     } else {
-        "inset 0 1px 0 rgba(255, 255, 255, 0.72)"
+        "rgba(15, 23, 32, 0.11)"
+    };
+    let border_strong = if theme.mode.is_dark() {
+        "rgba(255, 255, 255, 0.16)"
+    } else {
+        "rgba(15, 23, 32, 0.20)"
+    };
+    let specular_top = if theme.mode.is_dark() {
+        "rgba(255, 255, 255, 0.14)"
+    } else {
+        "rgba(255, 255, 255, 0.86)"
+    };
+    let specular_bottom = if theme.mode.is_dark() {
+        "rgba(0, 0, 0, 0.26)"
+    } else {
+        "rgba(15, 23, 32, 0.08)"
+    };
+    let glass_sheen = if theme.mode.is_dark() {
+        "linear-gradient(180deg, rgba(255, 255, 255, 0.075) 0%, rgba(255, 255, 255, 0.015) 38%, rgba(0, 0, 0, 0.05) 100%)"
+    } else {
+        "linear-gradient(180deg, rgba(255, 255, 255, 0.56) 0%, rgba(255, 255, 255, 0.14) 44%, rgba(15, 23, 32, 0.03) 100%)"
+    };
+    let glass_hover = if theme.mode.is_dark() {
+        "rgba(255, 255, 255, 0.09)"
+    } else {
+        "rgba(15, 23, 32, 0.06)"
+    };
+    let glass_press = if theme.mode.is_dark() {
+        "rgba(255, 255, 255, 0.14)"
+    } else {
+        "rgba(15, 23, 32, 0.11)"
+    };
+
+    let floating_rim = if theme.mode.is_dark() {
+        "inset 0 1px 0 rgba(255, 255, 255, 0.13), inset 0 -1px 0 rgba(0, 0, 0, 0.28)"
+    } else {
+        "inset 0 1px 0 rgba(255, 255, 255, 0.84), inset 0 -1px 0 rgba(15, 23, 32, 0.07)"
+    };
+    let island_rim = if theme.mode.is_dark() {
+        "inset 0 1px 0 rgba(255, 255, 255, 0.15), inset 0 -1px 0 rgba(0, 0, 0, 0.30)"
+    } else {
+        "inset 0 1px 0 rgba(255, 255, 255, 0.88), inset 0 -1px 0 rgba(15, 23, 32, 0.08)"
     };
     let specular_card = if theme.mode.is_dark() {
-        "inset 0 1px 0 rgba(255, 255, 255, 0.06)"
+        "0 2px 6px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.08)"
     } else {
-        "0 1px 2px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.72)"
+        "0 2px 6px rgba(15, 23, 32, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.78)"
     };
     let specular_ctrl = if theme.mode.is_dark() {
-        "inset 0 1px 0 rgba(255, 255, 255, 0.04)"
+        "0 1px 2px rgba(0, 0, 0, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.06)"
     } else {
-        "0 1px 2px rgba(0, 0, 0, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.65)"
+        "0 1px 2px rgba(15, 23, 32, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.72)"
     };
+    let popover_shadow = if theme.mode.is_dark() {
+        "0 12px 32px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.12)"
+    } else {
+        "0 10px 28px rgba(15, 23, 32, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.84)"
+    };
+    let tooltip_shadow = if theme.mode.is_dark() {
+        "0 6px 18px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.10)"
+    } else {
+        "0 6px 16px rgba(15, 23, 32, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.80)"
+    };
+
+    // Concentric corner-radius math: `R_inner = max(2, R_outer - padding)` so nested active pills
+    // and tooltips follow the exact curvature of their enclosing floating glass island.
+    let island_r = g.island_radius_px;
+    let island_inner_r = island_r.saturating_sub(4).max(g.control_radius_px.min(island_r)).max(3);
+    let tooltip_r = g.control_radius_px.max(6);
 
     let spine_rule = if g.accent_spine_px > 0 {
         format!("border-left: {}px solid var(--nyx-accent);", g.accent_spine_px)
@@ -75,11 +136,21 @@ pub fn generate_shell_gtk4_css(theme: &ResolvedTheme) -> String {
     let motion_fast = if theme.reduced_motion {
         "transition: none;"
     } else {
-        "transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;"
+        "transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 160ms cubic-bezier(0.22, 1, 0.36, 1), transform 130ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease;"
+    };
+    let record_pulse_anim = if theme.reduced_motion {
+        "animation: none;"
+    } else {
+        "animation: nyx-record-pulse 1800ms ease-in-out infinite;"
+    };
+    let press_transform = if theme.reduced_motion {
+        ""
+    } else {
+        "transform: scale(0.96);"
     };
 
-    let headline_px = (theme.base_size_px * 1.38).round();
-    let title_px = (theme.base_size_px * 1.12).round();
+    let headline_px = (theme.base_size_px * 1.52).round();
+    let title_px = (theme.base_size_px * 1.15).round();
     let caption_px = (theme.base_size_px * 0.86).max(11.0).round();
     let overline_px = (theme.base_size_px * 0.78).max(10.0).round();
     let telem_tag_px = (theme.base_size_px * 0.65).max(9.0).round();
@@ -114,6 +185,13 @@ pub fn generate_shell_gtk4_css(theme: &ResolvedTheme) -> String {
   --nyx-on-error: {on_error};
   --nyx-hairline: {hairline};
   --nyx-hairline-strong: {hairline_strong};
+  --nyx-border-subtle: {border_subtle};
+  --nyx-border-strong: {border_strong};
+  --nyx-specular-top: {specular_top};
+  --nyx-specular-bottom: {specular_bottom};
+  --nyx-glass-hover: {glass_hover};
+  --nyx-glass-press: {glass_press};
+  --nyx-island-bg: {island_bg};
   --accent-bg-color: {accent};
   --accent-fg-color: {on_accent};
   --accent-color: {accent};
@@ -145,18 +223,35 @@ window.nyx-layer-transparent {{
   {tnum_rule}
 }}
 
-/* Architectural Edge Spine ("Nyx Rail") & Live 4-Edge Orientation Classes */
+@keyframes nyx-record-pulse {{
+  0% {{
+    opacity: 1.0;
+    box-shadow: 0 0 0 0 color-mix(in oklab, var(--nyx-error) 46%, transparent);
+  }}
+  55% {{
+    opacity: 0.78;
+    box-shadow: 0 0 0 4px color-mix(in oklab, var(--nyx-error) 0%, transparent);
+  }}
+  100% {{
+    opacity: 1.0;
+    box-shadow: 0 0 0 0 color-mix(in oklab, var(--nyx-error) 0%, transparent);
+  }}
+}}
+
+/* Spatial Glass v2 Floating Multi-Island Rail (Default) & Classic Unified Edge Spine */
 .nyx-rail {{
   background-color: {rail_bg};
+  background-image: {glass_sheen};
   color: var(--nyx-ink);
-  border-right: {border_w}px solid var(--nyx-hairline-strong);
+  border-right: {border_w}px solid var(--nyx-border-strong);
   border-radius: {rail_r}px;
+  box-shadow: {island_rim};
   min-width: {rail_w}px;
   padding: 8px 4px;
 }}
 
 .nyx-rail.edge-left {{
-  border-right: {border_w}px solid var(--nyx-hairline-strong);
+  border-right: {border_w}px solid var(--nyx-border-strong);
   border-left: none;
   border-top: none;
   border-bottom: none;
@@ -166,7 +261,7 @@ window.nyx-layer-transparent {{
 }}
 
 .nyx-rail.edge-right {{
-  border-left: {border_w}px solid var(--nyx-hairline-strong);
+  border-left: {border_w}px solid var(--nyx-border-strong);
   border-right: none;
   border-top: none;
   border-bottom: none;
@@ -176,7 +271,7 @@ window.nyx-layer-transparent {{
 }}
 
 .nyx-rail.edge-top {{
-  border-bottom: {border_w}px solid var(--nyx-hairline-strong);
+  border-bottom: {border_w}px solid var(--nyx-border-strong);
   border-right: none;
   border-left: none;
   border-top: none;
@@ -186,7 +281,7 @@ window.nyx-layer-transparent {{
 }}
 
 .nyx-rail.edge-bottom {{
-  border-top: {border_w}px solid var(--nyx-hairline-strong);
+  border-top: {border_w}px solid var(--nyx-border-strong);
   border-right: none;
   border-left: none;
   border-bottom: none;
@@ -195,22 +290,126 @@ window.nyx-layer-transparent {{
   padding: 4px 10px;
 }}
 
+/* Independent Liquid-Glass Floating Islands (`selandia-rail`, `-apps`, `-center`, `-telemetry`, `-end`) */
+.nyx-rail-island {{
+  background-color: {island_bg};
+  background-image: {glass_sheen};
+  color: var(--nyx-ink);
+  border: {border_w}px solid var(--nyx-border-strong);
+  border-radius: {island_r}px;
+  box-shadow: {island_rim};
+  padding: 6px 4px;
+  {motion_fast}
+}}
+
+.nyx-rail-island.edge-left,
+.nyx-rail-island.edge-right {{
+  min-width: {rail_w}px;
+  min-height: 0px;
+  padding: 6px 4px;
+}}
+
+.nyx-rail-island.edge-top,
+.nyx-rail-island.edge-bottom {{
+  min-height: 44px;
+  min-width: 0px;
+  padding: 4px 8px;
+}}
+
+.nyx-rail-island-center {{
+  padding: 7px 4px;
+}}
+
+.nyx-rail-island-center.edge-top,
+.nyx-rail-island-center.edge-bottom {{
+  padding: 4px 11px;
+}}
+
+/* Zero Double-Boxing: inside independent floating islands, inner grouping pods stay frameless */
+.nyx-rail-island .nyx-telemetry-pod,
+.nyx-rail-island .nyx-tray-pod,
+.nyx-rail-island .nyx-controls-pod,
+.nyx-rail-island .nyx-actions-pod,
+.nyx-rail-island .nyx-rail-capsule {{
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+}}
+
+.nyx-rail-island .nyx-rail-workspace,
+.nyx-rail-island .nyx-app-dock-btn,
+.nyx-rail-island button.nyx-app-dock-btn,
+.nyx-rail-island button.nyx-icon-btn,
+.nyx-rail-island button.nyx-tray-btn,
+.nyx-rail-island button.nyx-telemetry-cell {{
+  border-radius: {island_inner_r}px;
+}}
+
+.nyx-rail-island .nyx-clock-hour {{
+  font-size: {title_px}px;
+  font-weight: 800;
+  color: var(--nyx-ink);
+}}
+
+.nyx-rail-island .nyx-clock-minute {{
+  font-size: {title_px}px;
+  font-weight: 700;
+  color: var(--nyx-accent);
+}}
+
 .nyx-rail-workspace {{
   background-color: transparent;
   color: var(--nyx-ink-muted);
   border: {border_w}px solid transparent;
   border-radius: {ctrl_r}px;
   min-width: 34px;
-  min-height: 30px;
-  padding: 4px 0;
+  min-height: 28px;
+  padding: 3px 0;
   font-weight: 600;
   {motion_fast}
 }}
 
+.nyx-rail-workspace.empty {{
+  min-height: 20px;
+  padding: 2px 0;
+  opacity: 0.62;
+}}
+
+.nyx-rail-workspace.empty:hover {{
+  opacity: 1.0;
+}}
+
+.nyx-rail-island.edge-top .nyx-rail-workspace.empty,
+.nyx-rail-island.edge-bottom .nyx-rail-workspace.empty,
+.nyx-rail.edge-top .nyx-rail-workspace.empty,
+.nyx-rail.edge-bottom .nyx-rail-workspace.empty {{
+  min-width: 22px;
+  min-height: 28px;
+  padding: 0 3px;
+}}
+
+.nyx-ws-dot {{
+  background-color: var(--nyx-ink-muted);
+  border-radius: 999px;
+  min-width: 6px;
+  min-height: 6px;
+  opacity: 0.72;
+  {motion_fast}
+}}
+
+.nyx-rail-workspace:hover .nyx-ws-dot {{
+  background-color: var(--nyx-accent);
+  min-width: 8px;
+  min-height: 8px;
+  opacity: 1.0;
+}}
+
 .nyx-rail-workspace:hover {{
-  background-color: var(--nyx-surface-high);
+  background-color: var(--nyx-glass-hover);
   color: var(--nyx-ink);
-  border-color: var(--nyx-hairline);
+  border-color: var(--nyx-border-subtle);
 }}
 
 .nyx-rail-workspace.active {{
@@ -218,11 +417,14 @@ window.nyx-layer-transparent {{
   color: var(--nyx-on-accent-container);
   border-color: var(--nyx-accent);
   {spine_rule}
+  box-shadow: {specular_ctrl};
   font-weight: 700;
 }}
 
 .nyx-rail.edge-top .nyx-rail-workspace.active,
-.nyx-rail.edge-bottom .nyx-rail-workspace.active {{
+.nyx-rail.edge-bottom .nyx-rail-workspace.active,
+.nyx-rail-island.edge-top .nyx-rail-workspace.active,
+.nyx-rail-island.edge-bottom .nyx-rail-workspace.active {{
   border-left: {border_w}px solid var(--nyx-accent);
   border-bottom: 2px solid var(--nyx-accent);
 }}
@@ -231,7 +433,7 @@ window.nyx-layer-transparent {{
 .nyx-tray-pod {{
   background-color: var(--nyx-surface-card);
   color: var(--nyx-ink);
-  border: {border_w}px solid var(--nyx-hairline);
+  border: {border_w}px solid var(--nyx-border-subtle);
   border-radius: {pill_r}px;
   box-shadow: {specular_ctrl};
   padding: 3px;
@@ -252,9 +454,9 @@ button.nyx-tray-btn {{
 
 .nyx-tray-btn:hover,
 button.nyx-tray-btn:hover {{
-  background-color: var(--nyx-surface-high);
+  background-color: var(--nyx-glass-hover);
   color: var(--nyx-ink);
-  border-color: var(--nyx-hairline-strong);
+  border-color: var(--nyx-border-strong);
 }}
 
 .nyx-tray-btn.attention,
@@ -278,9 +480,9 @@ button.nyx-app-dock-btn {{
 
 .nyx-app-dock-btn:hover,
 button.nyx-app-dock-btn:hover {{
-  background-color: var(--nyx-surface-high);
+  background-color: var(--nyx-glass-hover);
   color: var(--nyx-ink);
-  border-color: var(--nyx-hairline);
+  border-color: var(--nyx-border-subtle);
 }}
 
 .nyx-app-dock-btn.focused,
@@ -289,10 +491,13 @@ button.nyx-app-dock-btn.focused {{
   color: var(--nyx-on-accent-container);
   border-color: var(--nyx-accent);
   {spine_rule}
+  box-shadow: {specular_ctrl};
 }}
 
 .nyx-rail.edge-top .nyx-app-dock-btn.focused,
-.nyx-rail.edge-bottom .nyx-app-dock-btn.focused {{
+.nyx-rail.edge-bottom .nyx-app-dock-btn.focused,
+.nyx-rail-island.edge-top .nyx-app-dock-btn.focused,
+.nyx-rail-island.edge-bottom .nyx-app-dock-btn.focused {{
   border-left: {border_w}px solid var(--nyx-accent);
   border-bottom: 2px solid var(--nyx-accent);
 }}
@@ -319,6 +524,7 @@ button.nyx-record-pill.pulsing {{
   background-color: var(--nyx-error);
   color: var(--nyx-on-error);
   border-color: var(--nyx-error);
+  {record_pulse_anim}
 }}
 
 /* Edge-Anchored Quick Control Deck, AI Drawer & Flyouts */
@@ -327,8 +533,9 @@ button.nyx-record-pill.pulsing {{
 .nyx-omniray,
 .nyx-ai-drawer {{
   background-color: {deck_bg};
+  background-image: {glass_sheen};
   color: var(--nyx-ink);
-  border: {border_w}px solid var(--nyx-hairline-strong);
+  border: {border_w}px solid var(--nyx-border-strong);
   border-radius: {deck_r}px;
   box-shadow: {floating_rim};
   padding: {gap}px;
@@ -337,7 +544,7 @@ button.nyx-record-pill.pulsing {{
 .nyx-ai-bubble {{
   background-color: var(--nyx-surface-high);
   color: var(--nyx-ink);
-  border: {border_w}px solid var(--nyx-hairline);
+  border: {border_w}px solid var(--nyx-border-subtle);
   border-radius: {card_r}px;
   box-shadow: {specular_ctrl};
   padding: 10px 12px;
@@ -353,7 +560,7 @@ button.nyx-record-pill.pulsing {{
 .nyx-bento-card {{
   background-color: var(--nyx-surface-high);
   color: var(--nyx-ink);
-  border: {border_w}px solid var(--nyx-hairline);
+  border: {border_w}px solid var(--nyx-border-subtle);
   border-radius: {card_r}px;
   box-shadow: {specular_card};
   padding: 12px;
@@ -361,7 +568,7 @@ button.nyx-record-pill.pulsing {{
 }}
 
 .nyx-bento-card:hover {{
-  border-color: var(--nyx-hairline-strong);
+  border-color: var(--nyx-border-strong);
 }}
 
 /* 10-Domain Spatial Studio */
@@ -410,16 +617,16 @@ window.nyx-studio-window {{
 .nyx-tactile-slider trough,
 scale.nyx-tactile-slider trough {{
   background-color: var(--nyx-sunken);
-  border: {border_w}px solid var(--nyx-hairline-strong);
+  border: {border_w}px solid var(--nyx-border-strong);
   border-radius: {pill_r}px;
-  min-height: 10px;
+  min-height: 8px;
 }}
 
 .nyx-tactile-slider highlight,
 scale.nyx-tactile-slider highlight {{
   background-color: var(--nyx-accent);
   border-radius: {pill_r}px;
-  min-height: 10px;
+  min-height: 8px;
 }}
 
 .nyx-tactile-slider slider,
@@ -427,9 +634,24 @@ scale.nyx-tactile-slider slider {{
   background-color: var(--nyx-ink);
   border: 2px solid var(--nyx-accent);
   border-radius: {pill_r}px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
   min-width: 16px;
   min-height: 16px;
-  margin: -4px 0;
+  margin: -5px 0;
+  {motion_fast}
+}}
+
+.nyx-tactile-slider:hover slider,
+scale.nyx-tactile-slider:hover slider {{
+  background-color: var(--nyx-surface-highest);
+  border-color: var(--nyx-accent-hover);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--nyx-accent) 26%, transparent);
+}}
+
+.nyx-tactile-slider:active slider,
+scale.nyx-tactile-slider:active slider {{
+  background-color: var(--nyx-accent);
+  {press_transform}
 }}
 
 .nyx-perf-pill {{
@@ -504,25 +726,27 @@ button.nyx-perf-pill:hover {{
   {spine_rule}
 }}
 
-/* Non-Focus-Stealing Micro-OSD, Toast, Lock, Power & Opaque Tooltips */
+/* Non-Focus-Stealing Micro-OSD, Toast, Lock, Power & Optical Popovers / Tooltips */
 .nyx-osd-pill {{
   background-color: {osd_bg};
+  background-image: {glass_sheen};
   color: var(--nyx-ink);
-  border: {border_w}px solid var(--nyx-hairline-strong);
+  border: {border_w}px solid var(--nyx-border-strong);
   {spine_rule}
   border-radius: {card_r}px;
   box-shadow: {floating_rim};
-  padding: 8px 14px;
+  padding: 9px 15px;
 }}
 
 .nyx-toast {{
   background-color: {osd_bg};
+  background-image: {glass_sheen};
   color: var(--nyx-ink);
-  border: {border_w}px solid var(--nyx-hairline-strong);
+  border: {border_w}px solid var(--nyx-border-strong);
   {spine_rule}
   border-radius: {card_r}px;
   box-shadow: 0 8px 24px 0 {shadow_color}, {floating_rim};
-  padding: 8px 14px;
+  padding: 10px 14px;
 }}
 
 .nyx-toast-title {{
@@ -542,32 +766,194 @@ button.nyx-perf-pill:hover {{
 
 .nyx-lock-card,
 .nyx-power-overlay {{
-  background-color: var(--nyx-surface-highest);
+  background-color: {popover_bg};
+  background-image: {glass_sheen};
   color: var(--nyx-ink);
-  border: {border_w}px solid var(--nyx-hairline-strong);
+  border: {border_w}px solid var(--nyx-border-strong);
   border-radius: {win_r}px;
   box-shadow: 0 {sh_y}px {sh_blur}px {sh_spread}px {shadow_color}, {floating_rim};
   padding: 24px;
 }}
 
+/* Style ONLY `popover > contents` (never outer `popover` + `contents` together) to avoid double borders/padding */
 popover,
-popover.background,
+popover.background {{
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+}}
+
 popover > contents {{
-  background-color: var(--nyx-surface-highest);
+  background-color: {popover_bg};
+  background-image: {glass_sheen};
   color: var(--nyx-ink);
-  border: 1px solid var(--nyx-hairline-strong);
+  border: 1px solid var(--nyx-border-strong);
   border-radius: {card_r}px;
-  padding: 4px;
+  box-shadow: {popover_shadow};
+  padding: 6px;
+}}
+
+popover > arrow {{
+  background-color: {popover_bg};
+  border: 1px solid var(--nyx-border-strong);
 }}
 
 tooltip,
 tooltip.background {{
-  background-color: var(--nyx-surface-highest);
-  background-image: none;
+  background-color: {popover_bg};
+  background-image: {glass_sheen};
   color: var(--nyx-ink);
-  border: 1px solid var(--nyx-hairline-strong);
-  border-radius: {badge_r}px;
+  border: 1px solid var(--nyx-border-strong);
+  border-radius: {tooltip_r}px;
+  box-shadow: {tooltip_shadow};
+  padding: 5px 9px;
   opacity: 1;
+}}
+
+/* Cohesive Native GTK4 Stock Controls (Switches, Inputs, Dropdowns, Scrollbars, Separators, Toasts) */
+switch {{
+  background-color: var(--nyx-sunken);
+  border: 1px solid var(--nyx-border-strong);
+  border-radius: {pill_r}px;
+  min-width: 42px;
+  min-height: 22px;
+  padding: 2px;
+  {motion_fast}
+}}
+
+switch:hover {{
+  border-color: var(--nyx-accent);
+}}
+
+switch:checked {{
+  background-color: var(--nyx-accent);
+  border-color: var(--nyx-accent);
+}}
+
+switch > slider {{
+  background-color: var(--nyx-ink);
+  border-radius: {pill_r}px;
+  min-width: 16px;
+  min-height: 16px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+  {motion_fast}
+}}
+
+switch:checked > slider {{
+  background-color: var(--nyx-on-accent);
+}}
+
+switch:focus-visible {{
+  outline: 2px solid var(--nyx-accent);
+  outline-offset: 2px;
+}}
+
+entry,
+searchentry,
+spinbutton {{
+  background-color: var(--nyx-sunken);
+  color: var(--nyx-ink);
+  caret-color: var(--nyx-accent);
+  border: 1px solid var(--nyx-border-strong);
+  border-radius: {ctrl_r}px;
+  padding: 4px 10px;
+  min-height: 30px;
+  {motion_fast}
+}}
+
+entry:hover,
+searchentry:hover,
+spinbutton:hover {{
+  border-color: var(--nyx-hairline-strong);
+}}
+
+entry:focus-within,
+searchentry:focus-within,
+spinbutton:focus-within {{
+  border-color: var(--nyx-accent);
+  outline: 2px solid color-mix(in oklab, var(--nyx-accent) 55%, transparent);
+  outline-offset: -1px;
+}}
+
+dropdown > button {{
+  background-image: none;
+  background-color: var(--nyx-surface-high);
+  color: var(--nyx-ink);
+  border: 1px solid var(--nyx-border-strong);
+  border-radius: {ctrl_r}px;
+  box-shadow: {specular_ctrl};
+  padding: 4px 10px;
+  min-height: 30px;
+  {motion_fast}
+}}
+
+dropdown > button:hover {{
+  background-color: var(--nyx-surface-highest);
+  border-color: var(--nyx-accent);
+}}
+
+dropdown > button:focus-visible {{
+  outline: 2px solid var(--nyx-accent);
+  outline-offset: 1px;
+}}
+
+checkbutton > check {{
+  background-color: var(--nyx-sunken);
+  border: 1px solid var(--nyx-border-strong);
+  border-radius: {badge_r}px;
+  min-width: 16px;
+  min-height: 16px;
+  {motion_fast}
+}}
+
+checkbutton:checked > check {{
+  background-color: var(--nyx-accent);
+  color: var(--nyx-on-accent);
+  border-color: var(--nyx-accent);
+}}
+
+separator {{
+  background-color: var(--nyx-border-subtle);
+  min-height: 1px;
+  min-width: 1px;
+}}
+
+scrollbar {{
+  background-color: transparent;
+  border: none;
+}}
+
+scrollbar > range > trough {{
+  background-color: transparent;
+  margin: 2px;
+}}
+
+scrollbar > range > trough > slider {{
+  background-color: var(--nyx-border-strong);
+  border-radius: {pill_r}px;
+  min-width: 5px;
+  min-height: 28px;
+  {motion_fast}
+}}
+
+scrollbar.horizontal > range > trough > slider {{
+  min-width: 28px;
+  min-height: 5px;
+}}
+
+scrollbar > range > trough > slider:hover {{
+  background-color: var(--nyx-accent);
+}}
+
+toast {{
+  background-color: {osd_bg};
+  background-image: {glass_sheen};
+  color: var(--nyx-ink);
+  border: 1px solid var(--nyx-border-strong);
+  border-radius: {card_r}px;
+  box-shadow: {popover_shadow};
 }}
 
 /* Extended Spatial Shell Widget Classes (GTK 4.24.2 Zero-Warning Verified) */
@@ -629,7 +1015,7 @@ button.nyx-action-btn,
 button.nyx-chip {{
   background-color: var(--nyx-surface-card);
   color: var(--nyx-ink);
-  border-color: var(--nyx-hairline);
+  border-color: var(--nyx-border-subtle);
   box-shadow: {specular_ctrl};
   padding: 6px 10px;
 }}
@@ -637,9 +1023,9 @@ button.nyx-chip {{
 button.nyx-icon-btn:hover,
 button.nyx-action-btn:hover,
 button.nyx-chip:hover {{
-  background-color: var(--nyx-surface-high);
+  background-color: var(--nyx-glass-hover);
   color: var(--nyx-ink);
-  border-color: var(--nyx-hairline-strong);
+  border-color: var(--nyx-border-strong);
 }}
 
 button.nyx-icon-btn.active,
@@ -651,6 +1037,14 @@ button.nyx-chip.active,
   border-color: var(--nyx-accent);
 }}
 
+button.nyx-icon-btn.active:hover,
+button.nyx-action-btn.active:hover,
+button.nyx-chip.active:hover {{
+  background-color: color-mix(in oklab, var(--nyx-accent-container) 86%, var(--nyx-accent));
+  color: var(--nyx-on-accent-container);
+  border-color: var(--nyx-accent-hover);
+}}
+
 button.nyx-action-btn.primary {{
   background-color: var(--nyx-accent);
   color: var(--nyx-on-accent);
@@ -658,11 +1052,23 @@ button.nyx-action-btn.primary {{
   font-weight: 700;
 }}
 
+button.nyx-action-btn.primary:hover {{
+  background-color: var(--nyx-accent-hover);
+  color: var(--nyx-on-accent);
+  border-color: var(--nyx-accent-hover);
+}}
+
 button.nyx-action-btn.destructive {{
   background-color: var(--nyx-error);
   color: var(--nyx-on-error);
   border-color: var(--nyx-error);
   font-weight: 700;
+}}
+
+button.nyx-action-btn.destructive:hover {{
+  background-color: color-mix(in oklab, var(--nyx-error) 86%, white);
+  color: var(--nyx-on-error);
+  border-color: var(--nyx-error);
 }}
 
 button.nyx-icon-btn.destructive {{
@@ -705,7 +1111,8 @@ button.nyx-rail-workspace:active,
 button.nyx-app-dock-btn:active,
 button.nyx-tray-btn:active,
 button.nyx-menu-row:active {{
-  background-color: var(--nyx-surface-highest);
+  background-color: var(--nyx-glass-press);
+  {press_transform}
 }}
 
 button.nyx-action-btn.primary:active,
@@ -769,15 +1176,17 @@ scale.nyx-tactile-slider:disabled {{
 
 /* Redesigned Nyx Rail Architectural Dividers & Grouped Pods */
 .nyx-rail-divider {{
-  background-color: var(--nyx-hairline-strong);
-  min-width: 22px;
+  background-color: var(--nyx-border-strong);
+  min-width: 20px;
   min-height: 1px;
   margin: 2px 0;
   opacity: 0.72;
 }}
 
 .nyx-rail.edge-top .nyx-rail-divider,
-.nyx-rail.edge-bottom .nyx-rail-divider {{
+.nyx-rail.edge-bottom .nyx-rail-divider,
+.nyx-rail-island.edge-top .nyx-rail-divider,
+.nyx-rail-island.edge-bottom .nyx-rail-divider {{
   min-width: 1px;
   min-height: 18px;
   margin: 0 2px;
@@ -786,7 +1195,7 @@ scale.nyx-tactile-slider:disabled {{
 .nyx-telemetry-pod {{
   background-color: var(--nyx-surface-card);
   color: var(--nyx-ink);
-  border: {border_w}px solid var(--nyx-hairline);
+  border: {border_w}px solid var(--nyx-border-subtle);
   border-radius: {pill_r}px;
   box-shadow: {specular_ctrl};
   padding: 3px 2px;
@@ -804,21 +1213,23 @@ button.nyx-telemetry-cell {{
   border: {border_w}px solid transparent;
   border-radius: {ctrl_r}px;
   min-width: 34px;
-  min-height: 26px;
+  min-height: 28px;
   padding: 3px 2px;
   {motion_fast}
 }}
 
 .nyx-rail.edge-top button.nyx-telemetry-cell,
-.nyx-rail.edge-bottom button.nyx-telemetry-cell {{
+.nyx-rail.edge-bottom button.nyx-telemetry-cell,
+.nyx-rail-island.edge-top button.nyx-telemetry-cell,
+.nyx-rail-island.edge-bottom button.nyx-telemetry-cell {{
   min-width: 0px;
   min-height: 26px;
   padding: 2px 7px;
 }}
 
 button.nyx-telemetry-cell:hover {{
-  background-color: var(--nyx-surface-high);
-  border-color: var(--nyx-hairline-strong);
+  background-color: var(--nyx-glass-hover);
+  border-color: var(--nyx-border-strong);
 }}
 
 button.nyx-telemetry-cell.alt-mode {{
@@ -866,7 +1277,7 @@ button.nyx-telemetry-cell.alt-mode .nyx-telemetry-tag {{
 .nyx-actions-pod {{
   background-color: var(--nyx-surface-card);
   color: var(--nyx-ink);
-  border: {border_w}px solid var(--nyx-hairline);
+  border: {border_w}px solid var(--nyx-border-subtle);
   border-radius: {pill_r}px;
   padding: 3px 2px;
 }}
@@ -1107,7 +1518,24 @@ levelbar.nyx-osd-level block.empty {{
         on_error = r.on_error,
         hairline = r.hairline,
         hairline_strong = r.hairline_strong,
+        border_subtle = border_subtle,
+        border_strong = border_strong,
+        specular_top = specular_top,
+        specular_bottom = specular_bottom,
+        glass_sheen = glass_sheen,
+        glass_hover = glass_hover,
+        glass_press = glass_press,
         floating_rim = floating_rim,
+        island_rim = island_rim,
+        popover_bg = popover_bg,
+        popover_shadow = popover_shadow,
+        tooltip_shadow = tooltip_shadow,
+        tooltip_r = tooltip_r,
+        island_bg = island_bg,
+        island_r = island_r,
+        island_inner_r = island_inner_r,
+        record_pulse_anim = record_pulse_anim,
+        press_transform = press_transform,
         scrim_bg = scrim_bg,
         warn_tint = warn_tint,
         sans = theme.ui_sans_family,

@@ -523,6 +523,7 @@ pub(super) fn wrap_hero_health_badge(
     loc: UiLocale,
 ) -> gtk4::Button {
     hero.remove(hero_badge);
+    hero_badge.add_css_class("nyx-badge-inline");
     let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     inner.append(hero_badge);
     let arrow = safe_icon(Some("go-next-symbolic"), "pan-end-symbolic");
@@ -902,7 +903,9 @@ pub(super) fn attach_autofix_strips(
     banner.add_css_class("nyx-autofix-banner");
     let banner_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     let summary_trigger = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    summary_trigger.add_css_class("nyx-autofix-trigger");
     summary_trigger.set_hexpand(true);
+    summary_trigger.set_focusable(true);
     set_pointer(&summary_trigger);
 
     let summary_icon = safe_icon(Some("emblem-ok-symbolic"), "emblem-default-symbolic");
@@ -1108,6 +1111,21 @@ pub(super) fn attach_autofix_strips(
             }
         });
         summary_trigger.add_controller(click);
+        let key_ctrl = gtk4::EventControllerKey::new();
+        let target_k = Rc::clone(&top_target);
+        let coord_k = coord.clone();
+        key_ctrl.connect_key_pressed(move |_, keyval, _, _| {
+            if matches!(
+                keyval,
+                gdk4::Key::Return | gdk4::Key::KP_Enter | gdk4::Key::space
+            ) {
+                let (tab, card) = target_k.get();
+                coord_k.navigate_to(tab, card);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        summary_trigger.add_controller(key_ctrl);
     }
 
     let health_ctx = HealthCtx {

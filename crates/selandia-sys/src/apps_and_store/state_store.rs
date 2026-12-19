@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use selandia_ipc::{DockEdge, PerfMode};
+use selandia_ipc::{DockEdge, PerfMode, RailStyle};
 use serde::{Deserialize, Serialize};
 
 use crate::db::{NewNotification, StateStore, state_root_dir};
@@ -57,27 +57,49 @@ pub struct MigratedAppearanceState {
     #[serde(default = "default_comfort")]
     pub eye_care: String,
     #[serde(default)]
+    pub corner_profile: Option<String>,
+    #[serde(default)]
     pub reduced_motion: bool,
     #[serde(default = "default_ui_font")]
     pub font: String,
     #[serde(default = "default_font_size")]
     pub font_size: f64,
+    #[serde(default = "default_font_scale_f32")]
+    pub font_scale: f32,
     #[serde(default = "default_mono_font")]
     pub mono_font: String,
     #[serde(default = "default_mono_size")]
     pub mono_size: f64,
+    #[serde(default)]
+    pub icon_theme: Option<String>,
+    #[serde(default)]
+    pub audio_overamp: bool,
     #[serde(default = "default_opacity")]
     pub opacity: f64,
-    #[serde(default)]
+    #[serde(default = "default_true_flag")]
     pub wallpaper_colors: bool,
     #[serde(default)]
     pub wallpaper_seed: Option<String>,
     #[serde(default)]
     pub rail_edge: DockEdge,
+    #[serde(default)]
+    pub rail_style: RailStyle,
+    #[serde(default = "default_true_flag")]
+    pub rail_show_telemetry: bool,
+    #[serde(default)]
+    pub custom_opacity: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+fn default_font_scale_f32() -> f32 {
+    1.0
 }
 
 fn default_preset() -> String {
-    "miku_blueprint".into()
+    "nyx_architectural".into()
 }
 fn default_dark() -> String {
     "dark".into()
@@ -107,15 +129,22 @@ impl Default for MigratedAppearanceState {
             preset: default_preset(),
             color_mode: default_dark(),
             eye_care: default_comfort(),
+            corner_profile: None,
             reduced_motion: false,
             font: default_ui_font(),
             font_size: default_font_size(),
+            font_scale: default_font_scale_f32(),
             mono_font: default_mono_font(),
             mono_size: default_mono_size(),
+            icon_theme: None,
+            audio_overamp: false,
             opacity: default_opacity(),
             wallpaper_colors: true,
             wallpaper_seed: None,
             rail_edge: DockEdge::Left,
+            rail_style: RailStyle::FloatingIslands,
+            rail_show_telemetry: true,
+            custom_opacity: false,
         }
     }
 }
@@ -231,6 +260,8 @@ pub struct MigratedPerformanceState {
     pub gaming_mute_wallpaper: bool,
     #[serde(default = "default_true")]
     pub gaming_pause_wallpaper: bool,
+    #[serde(default)]
+    pub custom_game_app_ids: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -248,6 +279,7 @@ impl Default for MigratedPerformanceState {
             gaming_auto_dnd: true,
             gaming_mute_wallpaper: true,
             gaming_pause_wallpaper: true,
+            custom_game_app_ids: Vec::new(),
         }
     }
 }

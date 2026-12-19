@@ -130,7 +130,6 @@ impl PolkitDialogSurface {
         let peek_btn = gtk4::Button::from_icon_name("view-reveal-symbolic");
         peek_btn.add_css_class("nyx-icon-btn");
         peek_btn.set_cursor_from_name(Some("pointer"));
-        peek_btn.set_cursor_from_name(Some("pointer"));
         let peek_tip = tr(loc, "显示密码明文", "Show password");
         peek_btn.set_tooltip_text(Some(peek_tip));
         peek_btn.update_property(&[gtk4::accessible::Property::Label(peek_tip)]);

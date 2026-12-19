@@ -41,30 +41,12 @@ use selandia_ipc::UiLocale;
 
 use crate::domains::{
     DomainCoordinator, SubtabSpec, build_domain_hero, build_subtab_workspace,
+    create_subtab_scroller,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
 pub(super) type RefreshSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 pub(super) type LogJumpFn = Rc<dyn Fn(&str, bool)>;
-
-fn create_subtab_scroller() -> (gtk4::ScrolledWindow, gtk4::Box) {
-    let scroller = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    scroller.add_css_class("nyx-studio-viewport");
-
-    let page_box = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
-    page_box.set_hexpand(true);
-    page_box.set_margin_top(4);
-    page_box.set_margin_bottom(26);
-    page_box.set_margin_start(4);
-    page_box.set_margin_end(4);
-    scroller.set_child(Some(&page_box));
-    (scroller, page_box)
-}
 
 pub fn build_storage_services_domain(
     runtime: &StudioRuntime,
@@ -85,8 +67,8 @@ pub fn build_storage_services_domain(
     outer_page.set_hexpand(true);
     outer_page.set_vexpand(true);
     outer_page.set_margin_top(16);
-    outer_page.set_margin_start(16);
-    outer_page.set_margin_end(16);
+    outer_page.set_margin_start(20);
+    outer_page.set_margin_end(20);
 
     let outer_clamp = libadwaita::Clamp::builder()
         .maximum_size(1180)
@@ -185,6 +167,7 @@ pub fn build_storage_services_domain(
         ),
     ];
     let pane = build_subtab_workspace(&subtabs);
+    coord.bind_stack_motion(&pane.stack);
     outer_page.append(&pane.container);
 
     coord.register_card_in_subtab(

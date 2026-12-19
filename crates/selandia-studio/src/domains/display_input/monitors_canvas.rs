@@ -145,6 +145,41 @@ fn fallback_preview_output() -> NiriOutput {
     }
 }
 
+/// Parse per-output `variable-refresh-rate on-demand=...` hints from `conf/display-settings.kdl`
+/// so opening the Multi-Monitor Canvas preserves Always-On VRR instead of silently overwriting it
+/// back to On-Demand VRR.
+fn parse_display_kdl_vrr_on_demand(kdl: &str) -> std::collections::HashMap<String, bool> {
+    let mut map = std::collections::HashMap::new();
+    let mut current_output: Option<String> = None;
+    let mut brace_depth: i32 = 0;
+
+    for raw in kdl.lines() {
+        let line = raw.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if brace_depth == 0
+            && let Some(rest) = line.strip_prefix("output ")
+            && let Some(first_q) = rest.find('"')
+            && let Some(rel_end) = rest[first_q + 1..].find('"')
+        {
+            current_output = Some(rest[first_q + 1..first_q + 1 + rel_end].to_string());
+        } else if let Some(ref out_name) = current_output
+            && line.starts_with("variable-refresh-rate")
+        {
+            let on_demand = line.contains("on-demand=true");
+            map.insert(out_name.clone(), on_demand);
+        }
+        brace_depth += line.matches('{').count() as i32;
+        brace_depth -= line.matches('}').count() as i32;
+        if brace_depth <= 0 {
+            brace_depth = 0;
+            current_output = None;
+        }
+    }
+    map
+}
+
 /// Build the initial `EditableMonitor` snapshot and format the Domain 3 hero readout badge.
 pub(super) fn initial_monitors_and_hero_summary(
     initial: &StudioInitialData,
@@ -154,9 +189,24 @@ pub(super) fn initial_monitors_and_hero_summary(
     } else {
         initial.niri_outputs.clone()
     };
+    let kdl_path = initial
+        .niri_root_config
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("conf/display-settings.kdl");
+    let vrr_modes = std::fs::read_to_string(&kdl_path)
+        .ok()
+        .map(|raw| parse_display_kdl_vrr_on_demand(&raw))
+        .unwrap_or_default();
     let list: Vec<EditableMonitor> = raw_outputs
         .into_iter()
-        .map(EditableMonitor::from_niri)
+        .map(|out| {
+            let mut mon = EditableMonitor::from_niri(out);
+            if let Some(&on_demand) = vrr_modes.get(&mon.raw.name) {
+                mon.vrr_on_demand = on_demand;
+            }
+            mon
+        })
         .collect();
     let m = &list[0];
     let (lw, lh) = m.logical_size();
@@ -899,7 +949,7 @@ fn show_10s_auto_revert_dialog(
             }
             overlay_c.remove_overlay(&scrim_c);
             active_c.set(false);
-            apply_c.set_sensitive(true);
+            apply_c.set_sensitive(false);
 
             let typed_cfgs: Vec<DisplayOutputConfig> =
                 prop_c.iter().map(EditableMonitor::to_display_config).collect();

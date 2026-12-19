@@ -685,6 +685,47 @@ impl Default for ScreenRecorderConfig {
     }
 }
 
+impl ScreenRecorderConfig {
+    /// Default persistent state path (`~/.local/state/selandia-niri/screen-recorder.json`)
+    /// shared between `selandia-studio` (settings UI) and `selandia-shell` (authoritative
+    /// `gpu-screen-recorder` process owner).
+    pub fn default_path() -> PathBuf {
+        crate::state_root_dir().join("screen-recorder.json")
+    }
+
+    /// Load saved screen recorder configuration from `path`, falling back cleanly to defaults.
+    pub fn load_from(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Load saved screen recorder configuration from [`Self::default_path`].
+    pub fn load_default() -> Self {
+        Self::load_from(&Self::default_path())
+    }
+
+    /// Atomically persist screen recorder configuration to `path`.
+    pub fn save_to(&self, path: &Path) -> Result<(), CaptureError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut json = serde_json::to_string_pretty(self)
+            .map_err(|e| CaptureError::Io(std::io::Error::other(e.to_string())))?;
+        json.push('\n');
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Atomically persist screen recorder configuration to [`Self::default_path`].
+    pub fn save_default(&self) -> Result<(), CaptureError> {
+        self.save_to(&Self::default_path())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenRecorderStatus {
     pub installed: bool,

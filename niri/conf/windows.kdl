@@ -8,7 +8,8 @@ window-rule {
     draw-border-with-background false
 }
 
-// 10-Domain Spatial Studio (selandia-studio) — floating toplevel so native GTK4 file/font dialogs stack cleanly; radius & shadow owned by theme/theme.kdl
+// 10-Domain Spatial Studio (selandia-studio) — floating toplevel so native GTK4 file/font dialogs stack cleanly;
+// radius, shadow & background-effect blur are owned by generated theme/theme.kdl so opaque presets stay solid.
 window-rule {
     match app-id=r#"^(com\.selandianyx\.Studio|org\.selandia\.Studio)$"#
     open-floating true
@@ -16,23 +17,6 @@ window-rule {
     default-window-height { fixed 760; }
     border { off; }
     focus-ring { off; }
-    background-effect {
-        blur true
-        xray true
-        saturation 1.16
-        noise 0.018
-    }
-}
-
-// Terminal emulators & maintenance consoles with lightweight xray frosted glass (writers.rs uses 0.93-0.98 opacity across translucent/eye-care modes)
-window-rule {
-    match app-id=r#"^(Alacritty|alacritty|selandia-terminal|selandia-settings|selandia-monitor)$"#
-    background-effect {
-        blur true
-        xray true
-        saturation 1.16
-        noise 0.018
-    }
 }
 
 // Floating XDG Portal file choosers

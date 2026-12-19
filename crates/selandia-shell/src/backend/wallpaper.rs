@@ -108,7 +108,12 @@ impl WallpaperWorker {
     /// Apply persisted wallpaper selection once the initial background library scan completes.
     pub(super) async fn on_boot_scan_ready(&mut self, env: &WallpaperEnv<'_>) {
         self.boot_done = true;
-        let Some(sel) = self.controller.state().selection.clone() else {
+        let Some(sel) = self
+            .controller
+            .state()
+            .effective_selection_for_output(env.primary_output.as_deref())
+            .cloned()
+        else {
             self.boot_retry_left = 0;
             return;
         };
@@ -128,7 +133,10 @@ impl WallpaperWorker {
             let eff_disp = self
                 .controller
                 .state()
-                .effective_display_for(Some(&item.canonical_key));
+                .effective_display_for_output(
+                    Some(&item.canonical_key),
+                    env.primary_output.as_deref(),
+                );
             let _ = self.ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
             if sel.mode == "live" || item.kind != WallpaperKind::Image {
                 if let Ok(act) = self
@@ -182,7 +190,11 @@ impl WallpaperWorker {
         // Retry late-mounted volumes (e.g. `/mnt/games`) right after reboot if live selection failed initial scan.
         if self.boot_done && self.boot_retry_left > 0 && !self.controller.has_external_renderer() {
             self.boot_retry_left = self.boot_retry_left.saturating_sub(1);
-            if let Some(sel) = self.controller.state().selection.clone()
+            if let Some(sel) = self
+                .controller
+                .state()
+                .effective_selection_for_output(env.primary_output.as_deref())
+                .cloned()
                 && sel.mode == "live"
                 && !sel.path.is_empty()
             {
@@ -201,10 +213,10 @@ impl WallpaperWorker {
                     )
                 };
                 if let Some(item) = item_opt {
-                    let eff_disp = self
-                        .controller
-                        .state()
-                        .effective_display_for(Some(&item.canonical_key));
+                    let eff_disp = self.controller.state().effective_display_for_output(
+                        Some(&item.canonical_key),
+                        env.primary_output.as_deref(),
+                    );
                     let _ = self.ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
                     if let Ok(act) = self
                         .controller
@@ -342,13 +354,12 @@ impl WallpaperWorker {
         let sel_key = self
             .controller
             .state()
-            .selection
-            .as_ref()
+            .effective_selection_for_output(env.primary_output.as_deref())
             .map(|s| s.path.clone());
         let eff_disp = self
             .controller
             .state()
-            .effective_display_for(sel_key.as_deref());
+            .effective_display_for_output(sel_key.as_deref(), env.primary_output.as_deref());
         let _ = self.ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
         let _ = self.controller.apply_display_live(env.primary_dims).await;
         let _ = self
@@ -489,10 +500,10 @@ impl WallpaperWorker {
         if record_playlist_step {
             self.controller.note_playlist_step(current_unix_ms());
         }
-        let eff_disp = self
-            .controller
-            .state()
-            .effective_display_for(Some(&item.canonical_key));
+        let eff_disp = self.controller.state().effective_display_for_output(
+            Some(&item.canonical_key),
+            env.primary_output.as_deref(),
+        );
         let _ = self.ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
         if let Ok(act) = self
             .controller
@@ -550,6 +561,7 @@ async fn sync_wp_controller_prefs_from_disk_if_changed(
     };
     let st = ctrl.state_mut();
     st.roots = fresh.roots;
+    st.assets = fresh.assets;
     st.display = fresh.display;
     st.engine = fresh.engine;
     st.audio = fresh.audio;
@@ -557,6 +569,7 @@ async fn sync_wp_controller_prefs_from_disk_if_changed(
     st.favorites = fresh.favorites;
     st.rating_filter = fresh.rating_filter;
     st.manual_paused = fresh.manual_paused;
+    st.outputs = fresh.outputs;
     if let Some(wp_props) = fresh.extra.get("wallpaper_properties") {
         st.extra
             .insert("wallpaper_properties".to_string(), wp_props.clone());

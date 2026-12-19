@@ -66,6 +66,7 @@ pub struct DomainCoordinator {
     pub editor_dirty: Rc<Cell<bool>>,
     pub active_revert_dialog: Rc<Cell<bool>>,
     pub locale: Rc<Cell<UiLocale>>,
+    pub reduced_motion: Rc<Cell<bool>>,
     generation: Rc<Cell<u64>>,
     scroll_gen: Rc<Cell<u64>>,
 }
@@ -91,6 +92,7 @@ impl DomainCoordinator {
             editor_dirty: Rc::new(Cell::new(false)),
             active_revert_dialog: Rc::new(Cell::new(false)),
             locale: Rc::new(Cell::new(UiLocale::default())),
+            reduced_motion: Rc::new(Cell::new(false)),
             generation: Rc::new(Cell::new(0)),
             scroll_gen: Rc::new(Cell::new(0)),
         }
@@ -98,6 +100,30 @@ impl DomainCoordinator {
 
     pub fn set_locale(&self, locale: UiLocale) {
         self.locale.set(locale);
+    }
+
+    pub fn set_reduced_motion(&self, reduced: bool) {
+        self.reduced_motion.set(reduced);
+    }
+
+    /// Synchronize an in-page sub-tab `gtk4::Stack`'s transition mode with `reduced_motion`
+    /// both immediately and whenever the live theme changes.
+    pub fn bind_stack_motion(&self, stack: &gtk4::Stack) {
+        let apply = |st: &gtk4::Stack, reduced: bool| {
+            st.set_transition_type(if reduced {
+                gtk4::StackTransitionType::None
+            } else {
+                gtk4::StackTransitionType::Crossfade
+            });
+            st.set_transition_duration(if reduced { 0 } else { 110 });
+        };
+        apply(stack, self.reduced_motion.get());
+        let st_weak = stack.downgrade();
+        self.on_theme_changed(move |cfg| {
+            if let Some(st) = st_weak.upgrade() {
+                apply(&st, cfg.reduced_motion);
+            }
+        });
     }
 
     pub fn toast(&self, msg: &str) {
@@ -1359,6 +1385,60 @@ pub fn create_domain_scroller() -> (gtk4::ScrolledWindow, gtk4::Box) {
         .build();
     scroller.set_child(Some(&clamp));
     (scroller, page_box)
+}
+
+/// Canonical scrollable viewport for every in-page segmented sub-tab across all Studio domains.
+/// Keeps left/right edges pixel-flush with the fixed Hero banner and sub-tab bar above it
+/// without double-clamping or asymmetric `4px`/`6px` drift.
+pub fn create_subtab_scroller() -> (gtk4::ScrolledWindow, gtk4::Box) {
+    let scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    scroller.add_css_class("nyx-studio-viewport");
+
+    let page_box = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+    page_box.set_hexpand(true);
+    page_box.set_margin_top(4);
+    page_box.set_margin_bottom(26);
+    scroller.set_child(Some(&page_box));
+    (scroller, page_box)
+}
+
+/// Reusable full-width empty-state placeholder card with icon, heading, and calm guidance copy.
+pub fn build_empty_state(icon_name: &str, title: &str, subtitle: &str) -> gtk4::Box {
+    let box_root = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    box_root.add_css_class("nyx-empty-state");
+    box_root.set_hexpand(true);
+    box_root.set_halign(gtk4::Align::Fill);
+
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    row.set_halign(gtk4::Align::Center);
+    row.set_valign(gtk4::Align::Center);
+
+    let icon = safe_icon(Some(icon_name), "dialog-information-symbolic");
+    icon.set_pixel_size(22);
+    icon.add_css_class("nyx-nav-icon");
+
+    let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    let t_lbl = gtk4::Label::new(Some(title));
+    t_lbl.add_css_class("nyx-nav-title");
+    t_lbl.set_halign(gtk4::Align::Start);
+
+    let s_lbl = gtk4::Label::new(Some(subtitle));
+    s_lbl.add_css_class("nyx-caption");
+    s_lbl.set_halign(gtk4::Align::Start);
+    s_lbl.set_xalign(0.0);
+    s_lbl.set_wrap(true);
+
+    col.append(&t_lbl);
+    col.append(&s_lbl);
+    row.append(&icon);
+    row.append(&col);
+    box_root.append(&row);
+    box_root
 }
 
 /// Build the pure single-language editorial hero banner at the top of a domain.

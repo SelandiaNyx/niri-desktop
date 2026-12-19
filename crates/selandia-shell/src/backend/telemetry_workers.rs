@@ -172,7 +172,7 @@ impl TelemetryState {
             gaming_auto_dnd: user_state.performance.gaming_auto_dnd,
             gaming_mute_wallpaper,
             gaming_pause_wallpaper,
-            custom_game_app_ids: Vec::new(),
+            custom_game_app_ids: user_state.performance.custom_game_app_ids.clone(),
         };
         let perf_orchestrator = PerfOrchestrator::new(
             ppd_client,
@@ -377,6 +377,77 @@ impl TelemetryState {
                 mode: outcome.mode,
                 recommended_dnd: outcome.recommended_dnd,
             });
+        }
+    }
+
+    /// Return the active primary Niri output logical scale (dynamic, zero hardware hardcoding).
+    pub(super) fn primary_output_scale(&self) -> f64 {
+        let primary_name = primary_output_name(&self.latest_niri_state, &self.niri_outputs);
+        primary_name
+            .as_deref()
+            .and_then(|n| self.niri_outputs.get(n))
+            .or_else(|| self.niri_outputs.values().next())
+            .and_then(|out| out.logical.as_ref())
+            .map(|l| l.scale)
+            .filter(|s| s.is_finite() && (0.5..=4.0).contains(s))
+            .unwrap_or(1.0)
+    }
+
+    /// Ask Niri compositor to reload its active KDL configuration file (`LoadConfigFile`).
+    pub(super) async fn reload_niri_config(&self) {
+        if let Some(ref niri) = self.niri_client
+            && let Err(err) = niri.action(NiriAction::LoadConfigFile { path: None }).await
+        {
+            tracing::warn!(?err, "Niri LoadConfigFile failed during desktop reload");
+            let _ = self.ui_tx.send(UiEvent::ShowOsd(selandia_ipc::OsdPayload::Custom {
+                icon: "dialog-warning-symbolic".to_string(),
+                label: format!("Niri config reload failed: {err}"),
+                progress: None,
+            }));
+        }
+    }
+
+    /// Force-reload `performance.json` (including wallpaper gaming flags & custom game app IDs).
+    pub(super) async fn reload_performance_policy(&mut self) {
+        self.last_perf_mtime = None;
+        sync_perf_policy_from_disk_if_changed(
+            &mut self.perf_orchestrator,
+            &mut self.gaming_mute_wallpaper,
+            &mut self.gaming_pause_wallpaper,
+            &mut self.last_perf_mtime,
+        )
+        .await;
+    }
+
+    /// Rebuild `IdleWatcherHandle` live from freshly loaded `power.json` timers so Studio idle
+    /// Auto-Lock / Screen-Off / Suspend changes take effect without restarting `selandia-shell`.
+    pub(super) fn reload_power_timers(
+        &mut self,
+        logind_mgr: Option<LogindManager>,
+        locker: &SessionLockerHandle,
+        bg_tasks: &mut Vec<JoinHandle<()>>,
+    ) {
+        if self.ephemeral {
+            return;
+        }
+        let fresh_state = load_user_desktop_state();
+        drop(self.idle_watcher.take());
+        self.idle_watcher = start_idle_watcher(
+            self.ephemeral,
+            &fresh_state,
+            self.niri_client.clone(),
+            logind_mgr,
+            locker.clone(),
+            self.inh_tx.subscribe(),
+            bg_tasks,
+        );
+    }
+
+    /// Force an immediate `.desktop` application rescan (triggered on `Super+Ctrl+R`).
+    pub(super) async fn refresh_desktop_apps_now(&mut self) {
+        self.last_desktop_dir_mtimes = desktop_dir_mtimes();
+        if let Ok(apps) = tokio::task::spawn_blocking(scan_desktop_apps).await {
+            let _ = self.ui_tx.send(UiEvent::DesktopAppsUpdated(apps));
         }
     }
 
@@ -658,6 +729,7 @@ async fn sync_perf_policy_from_disk_if_changed(
     orch.policy.gaming_auto_dnd = perf.gaming_auto_dnd;
     orch.policy.gaming_mute_wallpaper = perf.gaming_mute_wallpaper;
     orch.policy.gaming_pause_wallpaper = perf.gaming_pause_wallpaper;
+    orch.policy.custom_game_app_ids = perf.custom_game_app_ids;
     *gaming_mute_wallpaper = perf.gaming_mute_wallpaper;
     *gaming_pause_wallpaper = perf.gaming_pause_wallpaper;
 }

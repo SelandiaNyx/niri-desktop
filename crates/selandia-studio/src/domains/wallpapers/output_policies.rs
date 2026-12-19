@@ -788,6 +788,11 @@ pub(super) fn build_smart_policies_card(
                 }
                 let _ = tokio::time::timeout(
                     Duration::from_millis(800),
+                    IpcClient::send_oneshot(&sock, DaemonRequest::ReloadPerformancePolicy),
+                )
+                .await;
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(800),
                     IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
                 )
                 .await;
@@ -837,6 +842,11 @@ pub(super) fn build_smart_policies_card(
                     og.policy.gaming_pause_wallpaper = g_pause;
                     og.policy.gaming_mute_wallpaper = g_mute;
                 }
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(800),
+                    IpcClient::send_oneshot(&sock, DaemonRequest::ReloadPerformancePolicy),
+                )
+                .await;
                 let _ = tokio::time::timeout(
                     Duration::from_millis(800),
                     IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),

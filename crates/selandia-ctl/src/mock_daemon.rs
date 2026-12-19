@@ -828,6 +828,24 @@ async fn handle_mock_request(
                 message: format!("rail_edge={}", edge.as_slug()),
             }
         }
+        DaemonRequest::SetRailStyle {
+            style,
+            show_telemetry,
+        } => {
+            guard.snapshot.rail_style = style;
+            if let Some(show) = show_telemetry {
+                guard.snapshot.rail_show_telemetry = show;
+            }
+            guard.sync_snapshot_surfaces();
+            let _ = events.send(DaemonEvent::StateUpdated(Box::new(guard.snapshot.clone())));
+            DaemonResponse::Ack {
+                message: format!(
+                    "rail_style={} telemetry={}",
+                    style.as_slug(),
+                    guard.snapshot.rail_show_telemetry
+                ),
+            }
+        }
         DaemonRequest::SetLocale { locale } => {
             guard.snapshot.locale = locale;
             guard.sync_snapshot_surfaces();
@@ -878,8 +896,11 @@ async fn handle_mock_request(
             let _ = events.send(DaemonEvent::PerfModeChanged { mode, auto_enabled });
             DaemonResponse::PerfState { mode, auto_enabled }
         }
-        DaemonRequest::PerfSet { mode } => {
+        DaemonRequest::PerfSet { mode, auto_enabled } => {
             guard.snapshot.perf_mode = mode;
+            if let Some(a) = auto_enabled {
+                guard.snapshot.perf_auto = a;
+            }
             let auto_enabled = guard.snapshot.perf_auto;
             let _ = events.send(DaemonEvent::PerfModeChanged { mode, auto_enabled });
             DaemonResponse::PerfState { mode, auto_enabled }
@@ -913,6 +934,8 @@ async fn handle_mock_request(
             locale,
             opacity_override,
             font_scale,
+            reduced_motion: _,
+            clear_opacity_override: _,
         } => match guard.apply_theme_v2(
             preset.as_deref(),
             dark,
@@ -951,6 +974,13 @@ async fn handle_mock_request(
                 message: format!("volume={next}%"),
             }
         }
+        DaemonRequest::VolumeSet { percent } => {
+            let next = percent.min(150);
+            guard.snapshot.audio_volume_percent = next;
+            DaemonResponse::Ack {
+                message: format!("volume={next}%"),
+            }
+        }
         DaemonRequest::VolumeMuteToggle => {
             guard.snapshot.audio_muted = !guard.snapshot.audio_muted;
             DaemonResponse::Ack {
@@ -963,6 +993,9 @@ async fn handle_mock_request(
                 message: format!("mic_muted={}", guard.snapshot.mic_muted),
             }
         }
+        DaemonRequest::SetAudioOveramp { enabled } => DaemonResponse::Ack {
+            message: format!("audio_overamp={enabled}"),
+        },
         DaemonRequest::BrightnessStep { delta } => {
             let next = (i32::from(guard.snapshot.brightness_percent) + i32::from(delta))
                 .clamp(1, 100) as u8;
@@ -971,6 +1004,28 @@ async fn handle_mock_request(
                 message: format!("brightness={next}%"),
             }
         }
+        DaemonRequest::BrightnessSet { percent } => {
+            let next = percent.min(100);
+            guard.snapshot.brightness_percent = next;
+            DaemonResponse::Ack {
+                message: format!("brightness={next}%"),
+            }
+        }
+        DaemonRequest::SetNightLight { enabled, kelvin } => DaemonResponse::Ack {
+            message: format!("night_light={enabled} kelvin={}", kelvin.unwrap_or(4200)),
+        },
+        DaemonRequest::ReloadNotificationRules => DaemonResponse::Ack {
+            message: "notification rules reloaded".to_string(),
+        },
+        DaemonRequest::ReloadPowerTimers => DaemonResponse::Ack {
+            message: "power timers reloaded".to_string(),
+        },
+        DaemonRequest::ReloadPerformancePolicy => DaemonResponse::Ack {
+            message: "performance policy reloaded".to_string(),
+        },
+        DaemonRequest::RecordColorSwatch { r, g, b } => DaemonResponse::Ack {
+            message: format!("color_swatch=#{r:02X}{g:02X}{b:02X}"),
+        },
         DaemonRequest::MediaControl { command } => DaemonResponse::Ack {
             message: format!("media={command:?}"),
         },

@@ -279,26 +279,24 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
             handle_daemon_response(&resp, format, next_locale, started.elapsed())
         }
         CliCommand::VolumeSet { percent } => {
-            execute_stepped_set(
-                &sock,
-                format,
-                locale,
-                percent,
-                |snap| snap.audio_volume_percent,
-                |delta| DaemonRequest::VolumeStep { delta },
-            )
-            .await
+            let started = Instant::now();
+            let resp = IpcClient::send_oneshot(&sock, DaemonRequest::VolumeSet { percent })
+                .await
+                .map_err(|source| CtlError::Ipc {
+                    socket: sock.clone(),
+                    source,
+                })?;
+            handle_daemon_response(&resp, format, locale, started.elapsed())
         }
         CliCommand::BrightnessSet { percent } => {
-            execute_stepped_set(
-                &sock,
-                format,
-                locale,
-                u16::from(percent),
-                |snap| u16::from(snap.brightness_percent),
-                |delta| DaemonRequest::BrightnessStep { delta },
-            )
-            .await
+            let started = Instant::now();
+            let resp = IpcClient::send_oneshot(&sock, DaemonRequest::BrightnessSet { percent })
+                .await
+                .map_err(|source| CtlError::Ipc {
+                    socket: sock.clone(),
+                    source,
+                })?;
+            handle_daemon_response(&resp, format, locale, started.elapsed())
         }
         CliCommand::PerfStatus => {
             let resp = IpcClient::send_oneshot(&sock, DaemonRequest::GetStateSnapshot)
@@ -444,61 +442,6 @@ fn handle_daemon_response(
     Ok(())
 }
 
-async fn execute_stepped_set(
-    sock: &Path,
-    format: OutputFormat,
-    fallback_locale: UiLocale,
-    target_percent: u16,
-    read_current: fn(&ShellStateSnapshot) -> u16,
-    build_req: fn(i16) -> DaemonRequest,
-) -> Result<(), CtlError> {
-    let started = Instant::now();
-    let mut client = IpcClient::connect(sock)
-        .await
-        .map_err(|source| CtlError::Ipc {
-            socket: sock.to_path_buf(),
-            source,
-        })?;
-    let snap_resp = client
-        .call(DaemonRequest::GetStateSnapshot)
-        .await
-        .map_err(|source| CtlError::Ipc {
-            socket: sock.to_path_buf(),
-            source,
-        })?;
-    let (current, active_loc) = match snap_resp {
-        DaemonResponse::StateSnapshot(ref snap) => (read_current(snap), snap.locale),
-        DaemonResponse::Error { code, message } => {
-            let err_resp = DaemonResponse::Error { code, message };
-            return handle_daemon_response(
-                &err_resp,
-                format,
-                fallback_locale,
-                started.elapsed(),
-            );
-        }
-        other => {
-            return Err(CtlError::Ipc {
-                socket: sock.to_path_buf(),
-                source: selandia_ipc::IpcError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("expected StateSnapshot before stepped set, got {other:?}"),
-                )),
-            });
-        }
-    };
-    let delta = (i32::from(target_percent) - i32::from(current))
-        .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-    let resp = client
-        .call(build_req(delta))
-        .await
-        .map_err(|source| CtlError::Ipc {
-            socket: sock.to_path_buf(),
-            source,
-        })?;
-    handle_daemon_response(&resp, format, active_loc, started.elapsed())
-}
-
 /// Attempt `DaemonRequest::LockSession` over `sock` with a bounded 400ms timeout;
 /// if the socket is missing, unresponsive, or returns `DaemonResponse::Error`,
 /// resolve `selandia-lock` (or emergency `swaylock`) for direct `execvp`.
@@ -624,19 +567,37 @@ fn candidate_apps_for_category(category: LaunchCategory, honor_env_and_state: bo
                 if let Some(pref) = read_state_component_pref("terminal") {
                     push_unique(&mut list, pref);
                 }
+                if let Some(xdg_bin) =
+                    resolve_xdg_default_app_binary(&["x-scheme-handler/terminal"])
+                {
+                    push_unique(&mut list, xdg_bin);
+                }
             }
             LaunchCategory::Files => {
                 push_env_candidate(&mut list, "SELANDIA_FILES");
                 push_env_candidate(&mut list, "FILE_MANAGER");
+                if let Some(xdg_bin) = resolve_xdg_default_app_binary(&["inode/directory"]) {
+                    push_unique(&mut list, xdg_bin);
+                }
             }
             LaunchCategory::Browser => {
                 push_env_candidate(&mut list, "SELANDIA_BROWSER");
                 push_env_candidate(&mut list, "BROWSER");
+                if let Some(xdg_bin) = resolve_xdg_default_app_binary(&[
+                    "x-scheme-handler/https",
+                    "x-scheme-handler/http",
+                    "text/html",
+                ]) {
+                    push_unique(&mut list, xdg_bin);
+                }
             }
             LaunchCategory::Editor => {
                 push_env_candidate(&mut list, "SELANDIA_EDITOR");
                 push_env_candidate(&mut list, "VISUAL");
                 push_env_candidate(&mut list, "EDITOR");
+                if let Some(xdg_bin) = resolve_xdg_default_app_binary(&["text/plain"]) {
+                    push_unique(&mut list, xdg_bin);
+                }
             }
             LaunchCategory::Input => {}
         }
@@ -687,6 +648,116 @@ fn read_state_component_pref(key: &str) -> Option<String> {
     let raw = fs::read_to_string(&path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
     val.get(key)?.as_str().map(str::to_string)
+}
+
+/// Resolve the user's `xdg-mime` / `mimeapps.list` default `.desktop` handler into its launchable
+/// executable name (<0.1ms pure file read, zero subprocess overhead) so Studio's Default Apps
+/// card directly governs `Mod+Return` / `Mod+E` / `Mod+W` / `Mod+C`.
+fn resolve_xdg_default_app_binary(mime_types: &[&str]) -> Option<String> {
+    let mut mimeapps_paths = Vec::new();
+    if let Some(cfg) = env::var_os("XDG_CONFIG_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    {
+        mimeapps_paths.push(cfg.join("mimeapps.list"));
+    }
+    if let Some(data) = env::var_os("XDG_DATA_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+    {
+        mimeapps_paths.push(data.join("applications/mimeapps.list"));
+    }
+    let desktop_id = mimeapps_paths
+        .iter()
+        .find_map(|p| parse_mimeapps_default(p, mime_types))?;
+    resolve_desktop_entry_exec_bin(&desktop_id)
+}
+
+fn parse_mimeapps_default(path: &Path, mime_types: &[&str]) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let mut in_defaults = false;
+    let mut matches: Vec<(&str, String)> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_defaults = trimmed == "[Default Applications]";
+            continue;
+        }
+        if !in_defaults {
+            continue;
+        }
+        if let Some((mime, rhs)) = trimmed.split_once('=') {
+            let mime_k = mime.trim();
+            if mime_types.contains(&mime_k)
+                && let Some(first_id) = rhs
+                    .split(';')
+                    .map(str::trim)
+                    .find(|s| s.ends_with(".desktop") && !s.contains('/'))
+            {
+                matches.push((mime_k, first_id.to_string()));
+            }
+        }
+    }
+    for &wanted in mime_types {
+        if let Some((_, id)) = matches.iter().find(|(k, _)| *k == wanted) {
+            return Some(id.clone());
+        }
+    }
+    None
+}
+
+fn resolve_desktop_entry_exec_bin(desktop_id: &str) -> Option<String> {
+    if desktop_id.contains('/') || !desktop_id.ends_with(".desktop") {
+        return None;
+    }
+    let mut app_dirs = Vec::new();
+    if let Some(data) = env::var_os("XDG_DATA_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+    {
+        app_dirs.push(data.join("applications"));
+        app_dirs.push(data.join("flatpak/exports/share/applications"));
+    }
+    app_dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+    app_dirs.push(PathBuf::from("/usr/local/share/applications"));
+    app_dirs.push(PathBuf::from("/usr/share/applications"));
+
+    let entry_path = app_dirs
+        .into_iter()
+        .map(|d| d.join(desktop_id))
+        .find(|p| p.is_file())?;
+    let raw = fs::read_to_string(entry_path).ok()?;
+    let mut in_entry = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_entry = trimmed == "[Desktop Entry]";
+            continue;
+        }
+        if in_entry && let Some(exec_val) = trimmed.strip_prefix("Exec=") {
+            return extract_desktop_exec_binary(exec_val);
+        }
+    }
+    None
+}
+
+fn extract_desktop_exec_binary(exec_val: &str) -> Option<String> {
+    for raw in exec_val.split_whitespace() {
+        let clean = raw.trim_matches('"').trim_matches('\'');
+        if clean.is_empty() || clean == "env" || clean.contains('=') {
+            continue;
+        }
+        if !clean.contains('\0') {
+            return Some(clean.to_string());
+        }
+    }
+    None
 }
 
 fn default_alacritty_theme_config() -> Option<PathBuf> {
@@ -937,6 +1008,16 @@ pub async fn dispatch_picked_color_to_shell(
         .await
         .is_ok();
 
+    // Persist into Studio's 24-Color Swatch History (`StateStore` + `color_swatches.json`)
+    // so `Mod+Shift+C` colors appear immediately in Studio's Capture / OCR & Swatches panel.
+    let _ = client
+        .call(DaemonRequest::RecordColorSwatch {
+            r: color.r,
+            g: color.g,
+            b: color.b,
+        })
+        .await;
+
     let swatch_label = format_picked_color_osd_label(color, daemon_locale);
     let osd_ok = client
         .call(DaemonRequest::Osd(OsdPayload::Custom {
@@ -1051,8 +1132,15 @@ fn localize_ack_message(raw: &str, locale: UiLocale) -> String {
                 "notifications cleared" => return "已清空全部通知".to_string(),
                 "wallpaper cycled" => return "已切换下一张壁纸".to_string(),
                 "wallpaper updated" => return "已应用新壁纸".to_string(),
-                "session locked" => return "会话已锁定".to_string(),
-                "ocr captured" => return "已完成屏幕识字并写入剪贴板".to_string(),
+                "wallpaper display updated" => return "已重载壁纸显示参数".to_string(),
+                "session locked" | "session lock dispatched" => return "会话已锁定".to_string(),
+                "ocr captured" | "ocr_dispatched" => {
+                    return "已启动选区屏幕识字".to_string();
+                }
+                "screen_record_toggled" => return "已切换硬件屏幕录制状态".to_string(),
+                "notification rules reloaded" => return "已重载通知过滤规则".to_string(),
+                "power timers reloaded" => return "已重载空闲电源计时器".to_string(),
+                "performance policy reloaded" => return "已重载性能与游戏策略".to_string(),
                 _ => {}
             }
             if let Some(val) = trimmed.strip_prefix("dnd=") {
@@ -1065,16 +1153,26 @@ fn localize_ack_message(raw: &str, locale: UiLocale) -> String {
                     .unwrap_or("左侧");
                 return format!("侧栏停靠位置：{label}");
             }
+            if let Some(rest) = trimmed.strip_prefix("rail_style=") {
+                let slug = rest.split_whitespace().next().unwrap_or("");
+                let label = selandia_ipc::RailStyle::from_slug(slug)
+                    .map(|s| s.label(UiLocale::ZhCn))
+                    .unwrap_or("多段悬浮岛");
+                return format!("侧栏形态：{label}");
+            }
             if let Some(val) = trimmed.strip_prefix("locale=") {
-                let label = match UiLocale::from_code(val) {
-                    UiLocale::ZhCn => "简体中文",
-                    UiLocale::EnUs => "简体中文切换完成",
+                return match UiLocale::from_code(val) {
+                    UiLocale::ZhCn => "界面语言：简体中文".to_string(),
+                    UiLocale::EnUs => "已切换为英文界面".to_string(),
                 };
-                return if UiLocale::from_code(val).is_zh() {
-                    format!("界面语言：{label}")
-                } else {
-                    "已切换界面语言".to_string()
-                };
+            }
+            if let Some(val) = trimmed.strip_prefix("audio_overamp=") {
+                let on = val == "true";
+                return format!("音量超幅上限：{}", if on { "150%" } else { "100%" });
+            }
+            if let Some(rest) = trimmed.strip_prefix("night_light=") {
+                let on = rest.starts_with("true");
+                return format!("护眼夜览：{}", if on { "已开启" } else { "已关闭" });
             }
             if let Some(val) = trimmed.strip_prefix("recording_active=") {
                 let on = val == "true";

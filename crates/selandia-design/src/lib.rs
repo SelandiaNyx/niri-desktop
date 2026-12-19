@@ -27,7 +27,7 @@ pub use presets::{PRESETS, all_presets, default_preset, find_preset};
 pub use tokens::{
     ColorMode, CornerGeometry, CornerProfile, DesignPreset, ElevationTokens, EyeCareMode,
     MAX_FONT_SCALE, MAX_OPACITY_OVERRIDE, MIN_FONT_SCALE, MIN_OPACITY_OVERRIDE, RawPalette,
-    ResolvedTheme, SemanticRoles, TypographyPairing, spacing,
+    ResolvedTheme, SemanticRoles, TypographyPairing, resolve_opacity_override, spacing,
 };
 pub use writers::{
     DesignWriteError, Fcitx5ThemeBundle, GnomePortalSettings, ThemeTargetPaths,

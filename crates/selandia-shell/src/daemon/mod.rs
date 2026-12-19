@@ -136,6 +136,9 @@ impl ShellCoordinator {
     ) -> Rc<RefCell<Self>> {
         model.brightness_available =
             !matches!(backend.brightness.backend(), BrightnessBackend::Unavailable);
+        if model.brightness_available {
+            model.snapshot.brightness_percent = backend.brightness.get_percent();
+        }
         let css_errors: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let mut css_cache: HashMap<CssCacheKey, gtk4::CssProvider> =
             HashMap::with_capacity(all_presets().len() * 2);
@@ -224,7 +227,7 @@ impl ShellCoordinator {
         }
 
         wallpaper.window.set_visible(true);
-        rail.window.set_visible(model.snapshot.rail_visible);
+        rail.set_rail_visible(model.snapshot.rail_visible);
 
         let applied_display_css_provider = css_provider.clone();
         let mut coord = ShellCoordinator {
@@ -378,7 +381,11 @@ impl ShellCoordinator {
 
     pub(super) fn is_surface_key_open(&self, key: &str) -> bool {
         match key {
-            "selandia-rail" => self.is_rail_open(),
+            "selandia-rail"
+            | "selandia-rail-apps"
+            | "selandia-rail-center"
+            | "selandia-rail-telemetry"
+            | "selandia-rail-end" => self.is_rail_open() && self.rail.island_should_be_visible(key),
             "selandia-deck" => self.is_quick_deck_open(),
             "selandia-omniray" => self.is_omniray_open(),
             "selandia-notifications" => self.is_notif_drawer_open(),
@@ -425,7 +432,7 @@ impl ShellCoordinator {
     pub fn mapped_widget_count(&self) -> u32 {
         let mut total = 0u32;
         if self.is_rail_open() {
-            total = total.saturating_add(count_real_widgets(&self.rail.window));
+            total = total.saturating_add(self.rail.widget_count());
         }
         if self.is_quick_deck_open() {
             total = total.saturating_add(count_real_widgets(&self.quick_deck.window));

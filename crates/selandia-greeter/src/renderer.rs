@@ -1,6 +1,12 @@
-//! Native 4K (`3840x2160` @ `1.25x` fractional-scale aware) triangular-dithered frosted-glass
-//! Cairo + Pango greeter renderer sharing `selandia-lock`'s Swiss/Editorial visual language and
-//! `selandia-design`'s 18 WCAG AAA presets.
+//! Native 4K (`3840x2160` @ `1.25x` fractional-scale aware) Spatial Glass v2 triangular-dithered
+//! frosted-glass Cairo + Pango greeter renderer sharing `selandia-lock`'s Swiss/Editorial visual
+//! language and `selandia-design`'s 18 WCAG AAA presets.
+//!
+//! Owns offscreen/SHM greeter frame painting, physical-pixel pointer hit maps (`GreeterHitMap`),
+//! `theme.geometry`-aligned radii, `theme.font_scale` typographic scaling, `theme.elevation`
+//! opacity/blur responsiveness, Liquid Glass 1px top specular rims (`0.14` dark / `0.55` light),
+//! polarity-aware text halos, and WCAG contrast enforcement (`Rgb::enforce_contrast`). Does NOT
+//! own Wayland layer-shell/event loop (`wayland_greeter.rs`) or `greetd` IPC (`ipc.rs`).
 
 use std::f64::consts::{PI, TAU};
 use std::fs::File;
@@ -11,7 +17,7 @@ use cairo::{Context, Format, ImageSurface, LinearGradient, Operator, RadialGradi
 use glib::translate::{FromGlibPtrFull, ToGlibPtr};
 use gtk4::gdk_pixbuf::{Colorspace, InterpType, Pixbuf};
 use pango::{Alignment, AttrFontFeatures, AttrInt, AttrList, EllipsizeMode, FontDescription, Weight};
-use selandia_design::{CornerProfile, ResolvedTheme, Rgb, tr};
+use selandia_design::{ResolvedTheme, Rgb, WCAG_AA_NORMAL, tr};
 use selandia_ipc::UiLocale;
 use selandia_lock::renderer::{
     RenderError, error_shake_offset_px, load_wallpaper_pixbuf, verifying_pulse_factor,
@@ -202,17 +208,31 @@ impl GreeterBackdropCache {
         let r = &theme.roles;
         let dark = theme.mode.is_dark();
 
-        let loaded_wallpaper = source_pixbuf
-            .and_then(|pb| soften_wallpaper_pixbuf_to_surface(pb, phys_width, phys_height).ok());
+        let loaded_wallpaper = source_pixbuf.and_then(|pb| {
+            soften_wallpaper_pixbuf_to_surface(
+                pb,
+                phys_width,
+                phys_height,
+                theme.elevation.niri_blur_enabled,
+            )
+            .ok()
+        });
 
         if let Some(wp_surf) = loaded_wallpaper {
             cr.set_source_surface(&wp_surf, 0.0, 0.0)?;
             cr.paint()?;
 
-            let (veil_rgb, veil_alpha) = if dark {
-                (r.surface_sunken, 0.56)
+            // When wallpaper blur is disabled via `theme.elevation.niri_blur_enabled = false`,
+            // deepen the readability veil slightly so typography over crisp photos stays legible.
+            let unblurred_lift: f64 = if theme.elevation.niri_blur_enabled {
+                0.0
             } else {
-                (r.surface_card, 0.46)
+                0.10
+            };
+            let (veil_rgb, veil_alpha) = if dark {
+                (r.surface_sunken, (0.56 + unblurred_lift).min(0.76))
+            } else {
+                (r.surface_card, (0.46 + unblurred_lift).min(0.66))
             };
             set_rgb_alpha(&cr, veil_rgb, veil_alpha);
             cr.rectangle(0.0, 0.0, w, h);
@@ -524,6 +544,7 @@ fn soften_wallpaper_pixbuf_to_surface(
     src: &Pixbuf,
     target_w: i32,
     target_h: i32,
+    blur_enabled: bool,
 ) -> Result<ImageSurface, String> {
     let sw = src.width().max(1);
     let sh = src.height().max(1);
@@ -535,6 +556,13 @@ fn soften_wallpaper_pixbuf_to_surface(
     let crop_y = ((sh - crop_h) / 2).max(0);
 
     let cropped = src.new_subpixbuf(crop_x, crop_y, crop_w, crop_h);
+
+    if !blur_enabled {
+        let scaled = cropped
+            .scale_simple(target_w, target_h, InterpType::Bilinear)
+            .ok_or_else(|| "Pixbuf crisp scale failed".to_string())?;
+        return pixbuf_to_cairo_rgb24(&scaled);
+    }
 
     let blur_w = (target_w / 4).clamp(160, 1280);
     let blur_h = (target_h / 4).clamp(90, 720);
@@ -736,19 +764,120 @@ fn rounded_rect(cr: &Context, x: f64, y: f64, w: f64, h: f64, radius: f64) {
     cr.close_path();
 }
 
-const fn pill_corner_radius(theme: &ResolvedTheme, box_h: f64, s: f64) -> f64 {
-    match theme.corner_profile {
-        CornerProfile::SoftTactile => box_h * 0.5,
-        CornerProfile::ArchitecturalCrisp => (6.0 * s).round(),
-        CornerProfile::TechnicalChamfer => (2.0 * s).round(),
+#[inline]
+fn theme_font_scale(theme: &ResolvedTheme) -> f64 {
+    let raw = f64::from(theme.font_scale);
+    if raw.is_finite() {
+        raw.clamp(0.85, 1.35)
+    } else {
+        1.0
     }
 }
 
-const fn card_corner_radius(theme: &ResolvedTheme, box_h: f64, s: f64) -> f64 {
-    match theme.corner_profile {
-        CornerProfile::SoftTactile => box_h * 0.5,
-        CornerProfile::ArchitecturalCrisp => (12.0 * s).round(),
-        CornerProfile::TechnicalChamfer => (4.0 * s).round(),
+#[inline]
+fn hero_font_scale(theme: &ResolvedTheme) -> f64 {
+    theme_font_scale(theme).clamp(0.88, 1.18)
+}
+
+/// Resolve Spatial Glass v2 translucent surface alpha honoring `theme.elevation` opacity and
+/// `niri_blur_enabled`, sharing exact optical DNA with `selandia-lock`.
+#[inline]
+fn glass_surface_alpha(theme: &ResolvedTheme, tier_scale: f64, use_osd: bool) -> f64 {
+    let base = if use_osd {
+        f64::from(theme.elevation.osd_opacity)
+    } else {
+        f64::from(theme.elevation.deck_opacity)
+    }
+    .clamp(0.65, 1.0);
+    let blur_lift = if theme.elevation.niri_blur_enabled {
+        0.0
+    } else {
+        0.08
+    };
+    let polarity_lift = if theme.mode.is_dark() { 0.0 } else { 0.06 };
+    (base * tier_scale + blur_lift + polarity_lift).clamp(0.42, 0.97)
+}
+
+/// Pill/selector/power-action corner radius derived directly from `theme.geometry.pill_radius_px`.
+fn pill_corner_radius(theme: &ResolvedTheme, box_h: f64, s: f64) -> f64 {
+    (f64::from(theme.geometry.pill_radius_px) * s)
+        .round()
+        .min(box_h * 0.5)
+}
+
+/// Password capsule corner radius honoring `theme.geometry` (`pill_radius_px` for `SoftTactile`
+/// full capsules, `card_radius_px` for `ArchitecturalCrisp` and `TechnicalChamfer`).
+fn capsule_corner_radius(theme: &ResolvedTheme, box_h: f64, s: f64) -> f64 {
+    let base_px = if theme.geometry.pill_radius_px >= 999 {
+        f64::from(theme.geometry.pill_radius_px)
+    } else {
+        f64::from(theme.geometry.card_radius_px)
+    };
+    (base_px * s).round().min(box_h * 0.5)
+}
+
+/// Interactive keycap/control corner radius derived directly from `theme.geometry.control_radius_px`.
+fn control_corner_radius(theme: &ResolvedTheme, box_h: f64, s: f64) -> f64 {
+    (f64::from(theme.geometry.control_radius_px) * s)
+        .round()
+        .min(box_h * 0.5)
+}
+
+/// Draw a Liquid Glass v2 1px inset top specular highlight arc inside a rounded surface
+/// (`alpha 0.14` in Dark mode / `0.55` in Light mode), matching `selandia-lock` & Shell glass.
+#[allow(clippy::too_many_arguments)]
+fn draw_liquid_glass_specular_rim(
+    cr: &Context,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+    s: f64,
+    dark: bool,
+) -> Result<(), RenderError> {
+    cr.save()?;
+    rounded_rect(cr, x, y, w, h, radius);
+    cr.clip();
+    let spec_grad = LinearGradient::new(0.0, y, 0.0, y + h);
+    spec_grad.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, if dark { 0.14 } else { 0.55 });
+    spec_grad.add_color_stop_rgba(0.36, 1.0, 1.0, 1.0, if dark { 0.02 } else { 0.12 });
+    spec_grad.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0);
+    let inset = 0.5 * s;
+    rounded_rect(
+        cr,
+        x + inset,
+        y + inset,
+        (w - inset * 2.0).max(1.0),
+        (h - inset * 2.0).max(1.0),
+        (radius - inset).max(0.0),
+    );
+    cr.set_line_width((1.0 * s).max(1.0));
+    cr.set_source(&spec_grad)?;
+    cr.stroke()?;
+    cr.restore()?;
+    Ok(())
+}
+
+/// Compute polarity-aware text separation shadow `(color, alpha, dy_px)`: grounded black drop
+/// shadow in Dark mode vs soft luminous white halo in Light mode (never dark ghosting under dark ink).
+#[inline]
+fn text_shadow_style(dark: bool, shadow_alpha: f64, px_size: f64) -> Option<(Rgb, f64, f64)> {
+    if shadow_alpha <= 0.001 {
+        return None;
+    }
+    if dark {
+        Some((
+            Rgb::BLACK,
+            shadow_alpha.clamp(0.0, 0.70),
+            (px_size * 0.045).clamp(1.0, 5.0),
+        ))
+    } else {
+        Some((
+            Rgb::WHITE,
+            (shadow_alpha * 1.15).clamp(0.12, 0.42),
+            (px_size * 0.022).clamp(1.0, 2.5),
+        ))
     }
 }
 
@@ -792,6 +921,7 @@ fn draw_centered_text_inner(
     color: Rgb,
     alpha: f64,
     shadow_alpha: f64,
+    dark: bool,
 ) -> (f64, f64) {
     let layout = create_pango_layout(cr);
     let mut desc = FontDescription::new();
@@ -833,9 +963,9 @@ fn draw_centered_text_inner(
         None => top_y.round(),
     };
 
-    if shadow_alpha > 0.001 {
-        set_rgb_alpha(cr, Rgb::BLACK, shadow_alpha);
-        cr.move_to(x, y + (px_size * 0.045).clamp(1.0, 5.0));
+    if let Some((shadow_rgb, eff_alpha, dy)) = text_shadow_style(dark, shadow_alpha, px_size) {
+        set_rgb_alpha(cr, shadow_rgb, eff_alpha);
+        cr.move_to(x, y + dy);
         show_pango_layout(cr, &layout);
     }
 
@@ -860,6 +990,7 @@ fn draw_vertically_centered_text(
     letter_spacing_px: f64,
     color: Rgb,
     alpha: f64,
+    dark: bool,
 ) -> (f64, f64) {
     draw_centered_text_inner(
         cr,
@@ -877,6 +1008,7 @@ fn draw_vertically_centered_text(
         color,
         alpha,
         0.0,
+        dark,
     )
 }
 
@@ -919,8 +1051,9 @@ fn draw_top_corner_captions(
 ) {
     let r = &theme.roles;
     let dark = theme.mode.is_dark();
+    let fs = theme_font_scale(theme);
     let margin = (32.0 * s).round();
-    let header_px = (12.5 * vs).round();
+    let header_px = (12.5 * vs * fs).round();
     let shadow_rgb = if dark { Rgb::BLACK } else { Rgb::WHITE };
     let shadow_alpha = if dark { 0.38 } else { 0.40 };
     let shadow_dy = (1.0 * s).round().max(1.0);
@@ -969,12 +1102,14 @@ fn draw_layout_short_pill(
     tag: &str,
 ) -> Result<(), RenderError> {
     let r = &theme.roles;
+    let dark = theme.mode.is_dark();
+    let fs = theme_font_scale(theme);
     let margin = (32.0 * s).round();
     let layout = create_pango_layout(cr);
     let mut desc = FontDescription::new();
     desc.set_family(sans_stack);
     desc.set_weight(Weight::Semibold);
-    desc.set_absolute_size((11.0 * s).round() * f64::from(pango::SCALE));
+    desc.set_absolute_size((11.0 * s * fs).round() * f64::from(pango::SCALE));
     layout.set_font_description(Some(&desc));
     layout.set_text(tag);
 
@@ -984,16 +1119,22 @@ fn draw_layout_short_pill(
     let bw = f64::from(tw) + pad_x * 2.0;
     let bh = f64::from(th) + pad_y * 2.0;
     let bx = (w - margin - (12.0 * s).round() - bw).round();
-    let by = (margin + (30.0 * s).round()).round();
+    let by = (margin + (30.0 * s * fs.clamp(0.95, 1.2)).round()).round();
+    let radius = pill_corner_radius(theme, bh, s);
 
-    rounded_rect(cr, bx, by, bw, bh, pill_corner_radius(theme, bh, s));
-    set_rgb_alpha(cr, r.surface_card, 0.78);
-    cr.fill_preserve()?;
-    cr.set_line_width((1.0 * s).max(1.0));
+    rounded_rect(cr, bx, by, bw, bh, radius);
+    set_rgb_alpha(cr, r.surface_card, glass_surface_alpha(theme, 0.88, false));
+    cr.fill()?;
+    draw_liquid_glass_specular_rim(cr, bx, by, bw, bh, radius, s, dark)?;
+
+    rounded_rect(cr, bx, by, bw, bh, radius);
+    cr.set_line_width((f64::from(theme.geometry.border_width_px.max(1)) * s).max(1.0));
     set_rgb_alpha(cr, r.hairline_strong, 0.65);
     cr.stroke()?;
 
-    set_rgb_alpha(cr, r.ink_secondary, 0.92);
+    let pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
+    let text_rgb = r.ink_secondary.enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL);
+    set_rgb_alpha(cr, text_rgb, 0.94);
     cr.move_to(bx + pad_x, by + pad_y);
     show_pango_layout(cr, &layout);
     Ok(())
@@ -1030,6 +1171,8 @@ fn draw_status_overline_badge(
     sans_stack: &str,
 ) {
     let r = &theme.roles;
+    let dark = theme.mode.is_dark();
+    let fs = theme_font_scale(theme);
     let dot_color = match auth_state {
         GreeterAuthVisualState::Verifying { .. }
         | GreeterAuthVisualState::StartingSession { .. } => r.success,
@@ -1045,7 +1188,7 @@ fn draw_status_overline_badge(
     let mut desc = FontDescription::new();
     desc.set_family(sans_stack);
     desc.set_weight(Weight::Semibold);
-    desc.set_absolute_size((12.0 * s).round() * f64::from(pango::SCALE));
+    desc.set_absolute_size((12.0 * s * fs).round() * f64::from(pango::SCALE));
     layout.set_font_description(Some(&desc));
     let attrs = AttrList::new();
     attrs.insert(AttrInt::new_letter_spacing(
@@ -1062,12 +1205,16 @@ fn draw_status_overline_badge(
     let box_w = dot_r * 2.0 + gap + f64::from(tw) + pad_x * 2.0;
     let box_h = f64::from(th) + pad_y * 2.0;
     let bx = (center_x - box_w * 0.5).round();
+    let radius = pill_corner_radius(theme, box_h, s);
 
-    rounded_rect(cr, bx, top_y, box_w, box_h, pill_corner_radius(theme, box_h, s));
-    set_rgb_alpha(cr, r.surface_card, 0.72);
-    let _ = cr.fill_preserve();
-    cr.set_line_width((1.0 * s).max(1.0));
-    set_rgb_alpha(cr, r.hairline_strong, 0.55);
+    rounded_rect(cr, bx, top_y, box_w, box_h, radius);
+    set_rgb_alpha(cr, r.surface_card, glass_surface_alpha(theme, 0.82, false));
+    let _ = cr.fill();
+    let _ = draw_liquid_glass_specular_rim(cr, bx, top_y, box_w, box_h, radius, s, dark);
+
+    rounded_rect(cr, bx, top_y, box_w, box_h, radius);
+    cr.set_line_width((f64::from(theme.geometry.border_width_px.max(1)) * s).max(1.0));
+    set_rgb_alpha(cr, r.hairline_strong, 0.58);
     let _ = cr.stroke();
 
     let dot_cx = bx + pad_x + dot_r;
@@ -1076,7 +1223,9 @@ fn draw_status_overline_badge(
     set_rgb_alpha(cr, dot_color, 0.95);
     let _ = cr.fill();
 
-    set_rgb_alpha(cr, r.ink_secondary, 0.90);
+    let pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
+    let text_rgb = r.ink_secondary.enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL);
+    set_rgb_alpha(cr, text_rgb, 0.94);
     cr.move_to(dot_cx + dot_r + gap, top_y + pad_y);
     show_pango_layout(cr, &layout);
 }
@@ -1098,6 +1247,7 @@ fn draw_frosted_status_badge(
     border_alpha: f64,
 ) -> Result<f64, RenderError> {
     let r = &theme.roles;
+    let dark = theme.mode.is_dark();
     let layout = create_pango_layout(cr);
     let mut desc = FontDescription::new();
     desc.set_family(sans_stack);
@@ -1114,23 +1264,20 @@ fn draw_frosted_status_badge(
     let bw = f64::from(tw) + pad_x * 2.0;
     let bh = f64::from(th) + pad_y * 2.0;
     let bx = (center_x - bw * 0.5).round();
+    let radius = pill_corner_radius(theme, bh, s);
 
-    let dark = theme.mode.is_dark();
     let base_fill = r.surface_card.mix(tint_rgb, tint_alpha);
-    let mut text_color = tint_rgb;
     let target_pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
-    for _ in 0..16 {
-        if text_color.contrast_ratio(base_fill) >= 4.5 {
-            break;
-        }
-        text_color = text_color.mix(target_pole, 0.10);
-    }
+    let text_color = tint_rgb.enforce_contrast(target_pole, base_fill, WCAG_AA_NORMAL);
 
-    rounded_rect(cr, bx, top_y, bw, bh, pill_corner_radius(theme, bh, s));
-    set_rgb_alpha(cr, r.surface_card, if dark { 0.86 } else { 0.94 });
+    rounded_rect(cr, bx, top_y, bw, bh, radius);
+    set_rgb_alpha(cr, r.surface_card, glass_surface_alpha(theme, 0.96, true));
     cr.fill_preserve()?;
     set_rgb_alpha(cr, tint_rgb, tint_alpha);
-    cr.fill_preserve()?;
+    cr.fill()?;
+    draw_liquid_glass_specular_rim(cr, bx, top_y, bw, bh, radius, s, dark)?;
+
+    rounded_rect(cr, bx, top_y, bw, bh, radius);
     cr.set_line_width(border_width_px.max(1.0));
     set_rgb_alpha(cr, tint_rgb, border_alpha);
     cr.stroke()?;
@@ -1157,9 +1304,16 @@ fn draw_selector_pill(
 ) -> Result<(), RenderError> {
     let r = &theme.roles;
     let dark = theme.mode.is_dark();
+    let fs = theme_font_scale(theme);
+    let pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
     let radius = pill_corner_radius(theme, rect.h, s);
 
-    // Subtle elevation shadow
+    // Subtle elevation shadow calibrated to `theme.elevation.shadow_alpha`.
+    let shadow_a = if dark {
+        (f64::from(theme.elevation.shadow_alpha) * 0.40).clamp(0.10, 0.22)
+    } else {
+        (f64::from(theme.elevation.shadow_alpha) * 0.16).clamp(0.04, 0.10)
+    };
     rounded_rect(
         cr,
         rect.x - 1.5 * s,
@@ -1168,28 +1322,24 @@ fn draw_selector_pill(
         rect.h + 2.0 * s,
         radius + 1.5 * s,
     );
-    set_rgb_alpha(cr, Rgb::BLACK, if dark { 0.18 } else { 0.06 });
+    set_rgb_alpha(cr, Rgb::BLACK, shadow_a);
     cr.fill()?;
 
-    // Frosted card surface
+    // Spatial Glass frosted card surface + 1px Liquid Glass specular top rim.
     rounded_rect(cr, rect.x, rect.y, rect.w, rect.h, radius);
-    let fill_alpha = if is_focused || is_hovered {
-        if dark { 0.88 } else { 0.95 }
-    } else if dark {
-        0.74
-    } else {
-        0.86
-    };
-    set_rgb_alpha(cr, r.surface_card, fill_alpha);
-    cr.fill_preserve()?;
+    let tier = if is_focused || is_hovered { 0.96 } else { 0.84 };
+    set_rgb_alpha(cr, r.surface_card, glass_surface_alpha(theme, tier, true));
+    cr.fill()?;
+    draw_liquid_glass_specular_rim(cr, rect.x, rect.y, rect.w, rect.h, radius, s, dark)?;
 
     let (border_rgb, border_alpha, border_w) = if is_focused {
         (r.accent, 0.96, 1.8 * s)
     } else if is_hovered {
         (r.accent.mix(r.hairline_strong, 0.35), 0.88, 1.4 * s)
     } else {
-        (r.hairline_strong, 0.58, 1.0 * s)
+        (r.hairline_strong, 0.58, f64::from(theme.geometry.border_width_px.max(1)) * s)
     };
+    rounded_rect(cr, rect.x, rect.y, rect.w, rect.h, radius);
     cr.set_line_width(border_w.max(1.0));
     set_rgb_alpha(cr, border_rgb, border_alpha);
     cr.stroke()?;
@@ -1198,30 +1348,37 @@ fn draw_selector_pill(
     let icon_cx = rect.x + (20.0 * s).round();
     let icon_cy = rect.y + rect.h * 0.5;
     let icon_rgb = if is_focused || is_hovered {
-        r.accent
+        r.accent.enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL)
     } else {
-        r.ink_secondary
+        r.ink_secondary.enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL)
     };
     if is_user_icon {
-        draw_vector_user_icon(cr, icon_cx, icon_cy, s, icon_rgb, 0.92)?;
+        draw_vector_user_icon(cr, icon_cx, icon_cy, s, icon_rgb, 0.94)?;
     } else {
-        draw_vector_desktop_icon(cr, icon_cx, icon_cy, s, icon_rgb, 0.92)?;
+        draw_vector_desktop_icon(cr, icon_cx, icon_cy, s, icon_rgb, 0.94)?;
     }
 
-    // Optional right-side miniature keycap (`F2` / `Tab`)
+    // Optional right-side miniature keycap (`F2` / `Tab` / `F3`) aligned to `control_radius_px`.
     let mut right_reserve = (14.0 * s).round();
     if let Some(kc) = keycap {
-        let kc_w = (26.0 * s).round();
-        let kc_h = (20.0 * s).round();
+        let kc_w = (26.0 * s * fs.clamp(0.95, 1.15)).round();
+        let kc_h = (20.0 * s * fs.clamp(0.95, 1.15)).round();
         let kc_x = rect.x + rect.w - kc_w - (10.0 * s).round();
         let kc_y = (icon_cy - kc_h * 0.5).round();
-        rounded_rect(cr, kc_x, kc_y, kc_w, kc_h, (4.0 * s).round());
-        set_rgb_alpha(cr, r.surface_high, 0.82);
-        cr.fill_preserve()?;
+        let kc_r = control_corner_radius(theme, kc_h, s);
+        rounded_rect(cr, kc_x, kc_y, kc_w, kc_h, kc_r);
+        set_rgb_alpha(cr, r.surface_high, 0.84);
+        cr.fill()?;
+        draw_liquid_glass_specular_rim(cr, kc_x, kc_y, kc_w, kc_h, kc_r, s, dark)?;
+
+        rounded_rect(cr, kc_x, kc_y, kc_w, kc_h, kc_r);
         cr.set_line_width((0.9 * s).max(1.0));
         set_rgb_alpha(cr, r.hairline_strong, 0.55);
         cr.stroke()?;
 
+        let kc_fg = r
+            .ink_secondary
+            .enforce_contrast(pole, r.surface_high, WCAG_AA_NORMAL);
         draw_vertically_centered_text(
             cr,
             kc_x + kc_w * 0.5,
@@ -1229,12 +1386,13 @@ fn draw_selector_pill(
             kc_h,
             kc,
             mono_stack,
-            (10.0 * s).round(),
+            (10.0 * s * fs.clamp(0.90, 1.15)).round(),
             Weight::Bold,
             true,
             0.0,
-            r.ink_secondary,
-            0.90,
+            kc_fg,
+            0.92,
+            dark,
         );
         right_reserve = kc_w + (18.0 * s).round();
     }
@@ -1250,7 +1408,7 @@ fn draw_selector_pill(
     } else {
         Weight::Medium
     });
-    desc.set_absolute_size((13.0 * s).round() * f64::from(pango::SCALE));
+    desc.set_absolute_size((13.0 * s * fs).round() * f64::from(pango::SCALE));
     layout.set_font_description(Some(&desc));
     layout.set_width((max_text_w * f64::from(pango::SCALE)).round() as i32);
     layout.set_ellipsize(EllipsizeMode::End);
@@ -1258,13 +1416,14 @@ fn draw_selector_pill(
 
     let (tw, th) = layout.pixel_size();
     let ty = (rect.y + (rect.h - f64::from(th)) * 0.5).round();
-    set_rgb_alpha(cr, r.ink, if is_focused { 1.0 } else { 0.92 });
+    let label_rgb = r.ink.enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL);
+    set_rgb_alpha(cr, label_rgb, if is_focused { 1.0 } else { 0.94 });
     cr.move_to(text_x, ty);
     show_pango_layout(cr, &layout);
 
     if is_focused {
         let caret_x = (text_x + f64::from(tw) + 2.0 * s).min(rect.x + rect.w - right_reserve);
-        let caret_h = (15.0 * s).round();
+        let caret_h = (15.0 * s * fs.clamp(0.95, 1.15)).round();
         let caret_y = (icon_cy - caret_h * 0.5).round();
         set_rgb_alpha(cr, r.accent, 0.95);
         cr.rectangle(caret_x, caret_y, (1.8 * s).max(1.5), caret_h);
@@ -1289,12 +1448,19 @@ fn draw_password_capsule(
 ) -> Result<HitRect, RenderError> {
     let r = &theme.roles;
     let dark = theme.mode.is_dark();
+    let fs = theme_font_scale(theme);
+    let pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
     let x = rect.x;
     let y = rect.y;
     let w = rect.w;
     let h = rect.h;
-    let radius = card_corner_radius(theme, h, s);
+    let radius = capsule_corner_radius(theme, h, s);
 
+    let shadow_layer_alpha = if dark {
+        (f64::from(theme.elevation.shadow_alpha) * 0.30).clamp(0.08, 0.16)
+    } else {
+        (f64::from(theme.elevation.shadow_alpha) * 0.14).clamp(0.03, 0.08)
+    };
     for i in 0..3 {
         let spread = f64::from(i + 1) * 3.5 * s;
         let dy = (6.0 + f64::from(i) * 3.0) * s;
@@ -1306,35 +1472,21 @@ fn draw_password_capsule(
             h + spread * 1.4,
             radius + spread,
         );
-        set_rgb_alpha(cr, Rgb::BLACK, if dark { 0.13 } else { 0.05 });
+        set_rgb_alpha(cr, Rgb::BLACK, shadow_layer_alpha);
         cr.fill()?;
     }
 
     rounded_rect(cr, x, y, w, h, radius);
-    set_rgb_alpha(cr, r.surface_card, if dark { 0.88 } else { 0.94 });
+    set_rgb_alpha(cr, r.surface_card, glass_surface_alpha(theme, 0.96, true));
     cr.fill()?;
 
-    // Specular inner rim + optional corner-profile accent spine.
-    cr.save()?;
-    rounded_rect(cr, x, y, w, h, radius);
-    cr.clip();
-    let spec_grad = LinearGradient::new(0.0, y, 0.0, y + h);
-    spec_grad.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, if dark { 0.22 } else { 0.65 });
-    spec_grad.add_color_stop_rgba(0.35, 1.0, 1.0, 1.0, if dark { 0.04 } else { 0.14 });
-    spec_grad.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0);
-    rounded_rect(
-        cr,
-        x + 0.5 * s,
-        y + 0.5 * s,
-        w - s,
-        h - s,
-        (radius - 0.5 * s).max(0.0),
-    );
-    cr.set_line_width((1.0 * s).max(1.0));
-    let _ = cr.set_source(&spec_grad);
-    cr.stroke()?;
+    // Liquid Glass inset 1px top specular highlight arc (`0.14` dark / `0.55` light).
+    draw_liquid_glass_specular_rim(cr, x, y, w, h, radius, s, dark)?;
 
     if theme.geometry.accent_spine_px > 0 {
+        cr.save()?;
+        rounded_rect(cr, x, y, w, h, radius);
+        cr.clip();
         let spine_color = match auth_state {
             GreeterAuthVisualState::Verifying { .. }
             | GreeterAuthVisualState::StartingSession { .. } => r.success,
@@ -1342,17 +1494,18 @@ fn draw_password_capsule(
             _ => r.accent,
         };
         set_rgb_alpha(cr, spine_color, 0.92);
+        let spine_w = (f64::from(theme.geometry.accent_spine_px) * s).clamp(2.0 * s, 3.5 * s);
         rounded_rect(
             cr,
             x + (5.0 * s),
             y + (13.0 * s),
-            2.5 * s,
+            spine_w,
             (h - (26.0 * s)).max(2.0 * s),
-            1.25 * s,
+            spine_w * 0.5,
         );
         cr.fill()?;
+        cr.restore()?;
     }
-    cr.restore()?;
 
     let capsule_hovered = matches!(
         hovered,
@@ -1442,6 +1595,7 @@ fn draw_password_capsule(
 
     match auth_state {
         GreeterAuthVisualState::Idle { .. } => {
+            let fg = r.ink_muted.enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL);
             draw_vertically_centered_text(
                 cr,
                 x + w * 0.5 + (6.0 * s),
@@ -1449,15 +1603,17 @@ fn draw_password_capsule(
                 h,
                 capsule_idle_placeholder(locale, focus),
                 sans_stack,
-                (14.0 * s).round(),
+                (14.0 * s * fs).round(),
                 Weight::Medium,
                 false,
                 0.2 * s,
-                r.ink_muted,
-                0.86,
+                fg,
+                0.90,
+                dark,
             );
         }
         GreeterAuthVisualState::Verifying { .. } => {
+            let fg = r.success.enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL);
             draw_vertically_centered_text(
                 cr,
                 x + w * 0.5 + (8.0 * s),
@@ -1465,15 +1621,17 @@ fn draw_password_capsule(
                 h,
                 capsule_verifying_label(locale),
                 sans_stack,
-                (14.0 * s).round(),
+                (14.0 * s * fs).round(),
                 Weight::Semibold,
                 false,
                 0.2 * s,
-                r.success,
+                fg,
                 0.96,
+                dark,
             );
         }
         GreeterAuthVisualState::StartingSession { .. } => {
+            let fg = r.success.enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL);
             draw_vertically_centered_text(
                 cr,
                 x + w * 0.5 + (8.0 * s),
@@ -1481,15 +1639,17 @@ fn draw_password_capsule(
                 h,
                 capsule_starting_label(locale),
                 sans_stack,
-                (14.0 * s).round(),
+                (14.0 * s * fs).round(),
                 Weight::Semibold,
                 false,
                 0.2 * s,
-                r.success,
+                fg,
                 0.96,
+                dark,
             );
         }
         GreeterAuthVisualState::Error { .. } => {
+            let fg = r.error.enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL);
             draw_vertically_centered_text(
                 cr,
                 x + w * 0.5 + (6.0 * s),
@@ -1497,12 +1657,13 @@ fn draw_password_capsule(
                 h,
                 capsule_error_label(locale),
                 sans_stack,
-                (14.0 * s).round(),
+                (14.0 * s * fs).round(),
                 Weight::Semibold,
                 false,
                 0.2 * s,
-                r.error,
+                fg,
                 0.96,
+                dark,
             );
         }
         GreeterAuthVisualState::TypingVisible { prompt, text } => {
@@ -1527,7 +1688,7 @@ fn draw_password_capsule(
                 mono_stack
             });
             desc.set_weight(Weight::Medium);
-            desc.set_absolute_size((14.5 * s).round() * f64::from(pango::SCALE));
+            desc.set_absolute_size((14.5 * s * fs).round() * f64::from(pango::SCALE));
             layout.set_font_description(Some(&desc));
             layout.set_width((usable_w * f64::from(pango::SCALE)).round() as i32);
             layout.set_ellipsize(EllipsizeMode::Start);
@@ -1535,17 +1696,18 @@ fn draw_password_capsule(
 
             let (tw, th) = layout.pixel_size();
             let ty = (y + (h - f64::from(th)) * 0.5).round();
-            set_rgb_alpha(
-                cr,
-                if is_placeholder { r.ink_muted } else { r.ink },
-                if is_placeholder { 0.84 } else { 0.96 },
-            );
+            let text_rgb = if is_placeholder {
+                r.ink_muted.enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL)
+            } else {
+                r.ink.enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL)
+            };
+            set_rgb_alpha(cr, text_rgb, if is_placeholder { 0.88 } else { 0.98 });
             cr.move_to(usable_left, ty);
             show_pango_layout(cr, &layout);
 
             if !is_placeholder {
                 let caret_x = (usable_left + f64::from(tw) + 2.0 * s).min(usable_left + usable_w);
-                let caret_h = (18.0 * s).round();
+                let caret_h = (18.0 * s * fs.clamp(0.95, 1.15)).round();
                 set_rgb_alpha(cr, r.accent, 0.95);
                 cr.rectangle(caret_x, (icon_cy - caret_h * 0.5).round(), (2.0 * s).max(1.5), caret_h);
                 cr.fill()?;
@@ -1598,6 +1760,9 @@ fn draw_password_capsule(
 
             if *char_count > 14 {
                 let extra = format!("+{}", char_count - 14);
+                let extra_fg = r
+                    .ink_secondary
+                    .enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL);
                 draw_vertically_centered_text(
                     cr,
                     x + w - (64.0 * s),
@@ -1605,12 +1770,13 @@ fn draw_password_capsule(
                     h,
                     &extra,
                     mono_stack,
-                    (11.5 * s).round(),
+                    (11.5 * s * fs).round(),
                     Weight::Bold,
                     true,
                     0.0,
-                    r.ink_secondary,
-                    0.88,
+                    extra_fg,
+                    0.92,
+                    dark,
                 );
             }
 
@@ -1642,25 +1808,35 @@ fn draw_submit_keycap(
     is_hovered: bool,
 ) -> Result<HitRect, RenderError> {
     let r = &theme.roles;
-    let kc_w = (28.0 * s).round();
-    let kc_h = (26.0 * s).round();
+    let dark = theme.mode.is_dark();
+    let fs = theme_font_scale(theme);
+    let pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
+    let kc_w = (28.0 * s * fs.clamp(0.95, 1.15)).round();
+    let kc_h = (26.0 * s * fs.clamp(0.95, 1.15)).round();
     let kc_x = capsule_x + capsule_w - kc_w - (15.0 * s).round();
     let kc_y = (icon_cy - kc_h * 0.5).round();
-    rounded_rect(cr, kc_x, kc_y, kc_w, kc_h, (5.0 * s).round());
-    set_rgb_alpha(
-        cr,
-        if is_hovered {
-            r.accent
-        } else {
-            r.accent_container
-        },
-        0.92,
-    );
-    cr.fill_preserve()?;
+    let kc_r = control_corner_radius(theme, kc_h, s);
+    let bg_rgb = if is_hovered {
+        r.accent
+    } else {
+        r.accent_container
+    };
+    rounded_rect(cr, kc_x, kc_y, kc_w, kc_h, kc_r);
+    set_rgb_alpha(cr, bg_rgb, 0.94);
+    cr.fill()?;
+    draw_liquid_glass_specular_rim(cr, kc_x, kc_y, kc_w, kc_h, kc_r, s, dark)?;
+
+    rounded_rect(cr, kc_x, kc_y, kc_w, kc_h, kc_r);
     cr.set_line_width((1.0 * s).max(1.0));
     set_rgb_alpha(cr, r.accent, if is_hovered { 0.95 } else { 0.55 });
     cr.stroke()?;
 
+    let fg_seed = if is_hovered {
+        r.on_accent
+    } else {
+        r.on_accent_container
+    };
+    let fg_rgb = fg_seed.enforce_contrast(pole, bg_rgb, WCAG_AA_NORMAL);
     draw_vertically_centered_text(
         cr,
         kc_x + kc_w * 0.5,
@@ -1668,16 +1844,13 @@ fn draw_submit_keycap(
         kc_h,
         "↵",
         mono_stack,
-        (15.0 * s).round(),
+        (15.0 * s * fs.clamp(0.92, 1.15)).round(),
         Weight::Bold,
         false,
         0.0,
-        if is_hovered {
-            r.on_accent
-        } else {
-            r.on_accent_container
-        },
+        fg_rgb,
         0.96,
+        dark,
     );
 
     Ok(HitRect {
@@ -1701,11 +1874,12 @@ fn draw_footer_hint_pill(
 ) -> Result<f64, RenderError> {
     let r = &theme.roles;
     let dark = theme.mode.is_dark();
+    let fs = theme_font_scale(theme);
     let layout = create_pango_layout(cr);
     let mut desc = FontDescription::new();
     desc.set_family(sans_stack);
     desc.set_weight(Weight::Medium);
-    desc.set_absolute_size((13.0 * vs).round() * f64::from(pango::SCALE));
+    desc.set_absolute_size((13.0 * vs * fs).round() * f64::from(pango::SCALE));
     layout.set_font_description(Some(&desc));
     let attrs = AttrList::new();
     attrs.insert(AttrFontFeatures::new("tnum=1, zero=1"));
@@ -1721,15 +1895,21 @@ fn draw_footer_hint_pill(
     let box_w = f64::from(tw) + pad_x * 2.0;
     let box_h = f64::from(th) + pad_y * 2.0;
     let bx = (center_x - box_w * 0.5).round();
+    let radius = pill_corner_radius(theme, box_h, s);
 
-    rounded_rect(cr, bx, top_y, box_w, box_h, pill_corner_radius(theme, box_h, s));
-    set_rgb_alpha(cr, r.surface_card, if dark { 0.45 } else { 0.55 });
-    cr.fill_preserve()?;
-    cr.set_line_width((1.0 * s).max(1.0));
+    rounded_rect(cr, bx, top_y, box_w, box_h, radius);
+    set_rgb_alpha(cr, r.surface_card, glass_surface_alpha(theme, 0.58, false));
+    cr.fill()?;
+    draw_liquid_glass_specular_rim(cr, bx, top_y, box_w, box_h, radius, s, dark)?;
+
+    rounded_rect(cr, bx, top_y, box_w, box_h, radius);
+    cr.set_line_width((f64::from(theme.geometry.border_width_px.max(1)) * s).max(1.0));
     set_rgb_alpha(cr, r.hairline, if dark { 0.55 } else { 0.65 });
     cr.stroke()?;
 
-    set_rgb_alpha(cr, r.ink_secondary, 0.88);
+    let pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
+    let text_rgb = r.ink_secondary.enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL);
+    set_rgb_alpha(cr, text_rgb, 0.92);
     cr.move_to(bx + pad_x, top_y + pad_y);
     show_pango_layout(cr, &layout);
     Ok(box_h)
@@ -1751,6 +1931,8 @@ fn draw_power_action_pill(
 ) -> Result<HitRect, RenderError> {
     let r = &theme.roles;
     let dark = theme.mode.is_dark();
+    let fs = theme_font_scale(theme);
+    let pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
 
     let layout = create_pango_layout(cr);
     let mut desc = FontDescription::new();
@@ -1760,7 +1942,7 @@ fn draw_power_action_pill(
     } else {
         Weight::Medium
     });
-    desc.set_absolute_size((12.5 * s).round() * f64::from(pango::SCALE));
+    desc.set_absolute_size((12.5 * s * fs).round() * f64::from(pango::SCALE));
     layout.set_font_description(Some(&desc));
     layout.set_text(label);
 
@@ -1777,25 +1959,28 @@ fn draw_power_action_pill(
     };
 
     let radius = pill_corner_radius(theme, box_h, s);
+    let base_tier = if is_armed || is_hovered { 0.96 } else { 0.68 };
+    let armed_tint_alpha = if dark { 0.22 } else { 0.14 };
     rounded_rect(cr, bx, top_y, bw, box_h, radius);
-    set_rgb_alpha(
-        cr,
-        r.surface_card,
-        if is_armed || is_hovered {
-            if dark { 0.88 } else { 0.94 }
-        } else if dark {
-            0.55
-        } else {
-            0.66
-        },
-    );
+    set_rgb_alpha(cr, r.surface_card, glass_surface_alpha(theme, base_tier, true));
     cr.fill_preserve()?;
     if is_armed {
-        set_rgb_alpha(cr, tint, 0.22);
-        cr.fill_preserve()?;
+        set_rgb_alpha(cr, tint, armed_tint_alpha);
+        cr.fill()?;
+    } else {
+        cr.new_path();
     }
+    draw_liquid_glass_specular_rim(cr, bx, top_y, bw, box_h, radius, s, dark)?;
 
-    cr.set_line_width(if is_armed { 1.5 * s } else { 1.0 * s }.max(1.0));
+    rounded_rect(cr, bx, top_y, bw, box_h, radius);
+    cr.set_line_width(
+        if is_armed {
+            1.5 * s
+        } else {
+            f64::from(theme.geometry.border_width_px.max(1)) * s
+        }
+        .max(1.0),
+    );
     if is_armed {
         set_rgb_alpha(cr, tint, 0.95);
     } else if is_hovered {
@@ -1805,24 +1990,29 @@ fn draw_power_action_pill(
     }
     cr.stroke()?;
 
+    let surface_ref = if is_armed {
+        r.surface_card.mix(tint, armed_tint_alpha)
+    } else {
+        r.surface_card
+    };
     let icon_cx = bx + pad_x + icon_w * 0.5;
     let icon_cy = top_y + box_h * 0.5;
     let fg = if is_armed || is_hovered {
-        tint
+        tint.enforce_contrast(pole, surface_ref, WCAG_AA_NORMAL)
     } else {
-        r.ink_secondary
+        r.ink_secondary.enforce_contrast(pole, surface_ref, WCAG_AA_NORMAL)
     };
     match action {
-        PowerAction::Reboot => draw_vector_reboot_icon(cr, icon_cx, icon_cy, s, fg, 0.92)?,
-        PowerAction::PowerOff => draw_vector_power_icon(cr, icon_cx, icon_cy, s, fg, 0.92)?,
+        PowerAction::Reboot => draw_vector_reboot_icon(cr, icon_cx, icon_cy, s, fg, 0.94)?,
+        PowerAction::PowerOff => draw_vector_power_icon(cr, icon_cx, icon_cy, s, fg, 0.94)?,
     }
 
     let text_color = if is_armed || is_hovered {
-        r.ink
+        r.ink.enforce_contrast(pole, surface_ref, WCAG_AA_NORMAL)
     } else {
-        r.ink_secondary
+        r.ink_secondary.enforce_contrast(pole, surface_ref, WCAG_AA_NORMAL)
     };
-    set_rgb_alpha(cr, text_color, 0.92);
+    set_rgb_alpha(cr, text_color, 0.95);
     cr.move_to(
         bx + pad_x + icon_w + gap,
         (top_y + (box_h - f64::from(th)) * 0.5).round(),
@@ -2045,6 +2235,8 @@ pub fn paint_greeter_frame(
     )?;
 
     // 2. Upper-Center Hero Clock & Strict Single-Language Date Block.
+    let fs = theme_font_scale(theme);
+    let fs_hero = hero_font_scale(theme);
     let overline_y = (h * 0.145).round();
     draw_status_overline_badge(
         cr,
@@ -2058,8 +2250,8 @@ pub fn paint_greeter_frame(
         &sans_stack,
     );
 
-    let clock_px = (124.0 * vs).round();
-    let clock_y = overline_y + (36.0 * s).round();
+    let clock_px = (124.0 * vs * fs_hero).round();
+    let clock_y = overline_y + (36.0 * s * fs.clamp(0.95, 1.2)).round();
     let (_, clock_h) = draw_centered_text_inner(
         cr,
         center_x,
@@ -2075,7 +2267,8 @@ pub fn paint_greeter_frame(
         hero_clock_colon_rise_ratio(theme),
         r.ink,
         1.0,
-        if dark { 0.42 } else { 0.14 },
+        if dark { 0.42 } else { 0.24 },
+        dark,
     );
 
     let date_y = clock_y + clock_h + (8.0 * s).round();
@@ -2086,7 +2279,7 @@ pub fn paint_greeter_frame(
         None,
         &params.clock.date_subtitle,
         &sans_stack,
-        (19.0 * vs).round(),
+        (19.0 * vs * fs).round(),
         Weight::Medium,
         true,
         true,
@@ -2094,7 +2287,8 @@ pub fn paint_greeter_frame(
         0.0,
         r.ink_secondary,
         0.94,
-        if dark { 0.30 } else { 0.08 },
+        if dark { 0.30 } else { 0.20 },
+        dark,
     );
 
     let rule_w = (56.0 * s).round();
@@ -2113,7 +2307,7 @@ pub fn paint_greeter_frame(
 
     // 3. Lower-Center Identity / Session Selector Row + Input Capsule.
     let capsule_w = (456.0 * s).round().min(w - (64.0 * s).round());
-    let capsule_h = (58.0 * s).round();
+    let capsule_h = (58.0 * s * fs.clamp(0.95, 1.18)).round();
     let shake_dx = match params.auth_state {
         GreeterAuthVisualState::Error {
             shake_offset_px, ..
@@ -2131,9 +2325,10 @@ pub fn paint_greeter_frame(
 
     // Place selector row cleanly above the banner/capsule zone.
     let selector_gap = (12.0 * s).round();
-    let selector_h = (42.0 * s).round();
+    let selector_h = (42.0 * s * fs.clamp(0.95, 1.18)).round();
     let half_w = ((capsule_w - selector_gap) * 0.5).floor();
-    let base_selector_y = (capsule_y - selector_h - (54.0 * s).round()).max(rule_y + (16.0 * s).round());
+    let base_selector_y =
+        (capsule_y - selector_h - (54.0 * s).round()).max(rule_y + (16.0 * s).round());
     let selector_left = (center_x - capsule_w * 0.5).round();
 
     let user_rect = HitRect {
@@ -2198,7 +2393,7 @@ pub fn paint_greeter_frame(
     // Optional banner directly above the input capsule (PAM challenge/info/error or CapsLock).
     let mut banner_bottom = capsule_y - (10.0 * s).round();
     if params.caps_lock_active {
-        let est_h = (30.0 * s).round();
+        let est_h = (30.0 * s * fs.clamp(0.95, 1.18)).round();
         let bh = draw_frosted_status_badge(
             cr,
             center_x,
@@ -2207,7 +2402,7 @@ pub fn paint_greeter_frame(
             theme,
             &sans_stack,
             capslock_badge_label(locale),
-            (12.0 * s).round(),
+            (12.0 * s * fs).round(),
             Weight::Bold,
             r.warning,
             if dark { 0.24 } else { 0.12 },
@@ -2225,7 +2420,7 @@ pub fn paint_greeter_frame(
             AuthMessageType::Info => r.accent,
             AuthMessageType::Visible | AuthMessageType::Secret => r.secondary,
         };
-        let est_h = (30.0 * s).round();
+        let est_h = (30.0 * s * fs.clamp(0.95, 1.18)).round();
         let top_y = (banner_bottom - est_h).max(base_selector_y + selector_h + (6.0 * s).round());
         draw_frosted_status_badge(
             cr,
@@ -2235,7 +2430,7 @@ pub fn paint_greeter_frame(
             theme,
             &sans_stack,
             banner.message.trim(),
-            (12.5 * s).round(),
+            (12.5 * s * fs).round(),
             Weight::Semibold,
             tint,
             if dark { 0.18 } else { 0.12 },
@@ -2272,7 +2467,7 @@ pub fn paint_greeter_frame(
             theme,
             &sans_stack,
             power_confirm_banner_label(locale, action),
-            (12.5 * s).round(),
+            (12.5 * s * fs).round(),
             Weight::Semibold,
             tint,
             if dark { 0.20 } else { 0.12 },
@@ -2294,7 +2489,7 @@ pub fn paint_greeter_frame(
             theme,
             &sans_stack,
             &err_msg,
-            (13.0 * s).round(),
+            (13.0 * s * fs).round(),
             Weight::Semibold,
             r.error,
             0.12,
@@ -2620,5 +2815,80 @@ mod tests {
         let empty_hit =
             render_greeter_into_shm_buffer(&mut shm, &backdrop, &empty_user_params).unwrap();
         assert!(empty_hit.user_pill.w > 40.0);
+    }
+
+    #[test]
+    fn spatial_glass_geometry_font_scale_elevation_and_light_shadow_polarity_match_lockscreen() {
+        use selandia_design::CornerProfile;
+
+        for profile in CornerProfile::ALL {
+            let theme = default_preset()
+                .resolve_with_overrides(
+                    ColorMode::Light,
+                    EyeCareMode::Comfort,
+                    false,
+                    Some(0.76),
+                    Some(1.25),
+                )
+                .with_corner_profile(profile);
+
+            let pill_r = pill_corner_radius(&theme, 42.0, 1.0);
+            let cap_r = capsule_corner_radius(&theme, 58.0, 1.0);
+            let ctrl_r = control_corner_radius(&theme, 26.0, 1.0);
+            assert!(
+                (ctrl_r - f64::from(theme.geometry.control_radius_px)).abs() < 1e-6,
+                "greeter keycap radius must follow theme.geometry.control_radius_px for {profile:?}"
+            );
+            if profile == CornerProfile::SoftTactile {
+                assert!((pill_r - 21.0).abs() < 1e-6);
+                assert!((cap_r - 29.0).abs() < 1e-6);
+            } else {
+                assert!((pill_r - f64::from(theme.geometry.pill_radius_px)).abs() < 1e-6);
+                assert!((cap_r - f64::from(theme.geometry.card_radius_px)).abs() < 1e-6);
+            }
+
+            // Verify Light-mode rendering with unblurred wallpaper + armed power action + hover.
+            let mut unblurred = theme;
+            unblurred.elevation.niri_blur_enabled = false;
+            let wp = Pixbuf::new(Colorspace::Rgb, false, 8, 64, 64).unwrap();
+            wp.fill(0xEEF2_F7FF);
+            let backdrop =
+                GreeterBackdropCache::build_with_pixbuf(960, 540, 1.0, &unblurred, Some(&wp))
+                    .unwrap();
+            let clock =
+                ClockSnapshot::from_unix_timestamp_for_locale(1_733_659_200, UiLocale::ZhCn);
+            let mut shm = vec![0_u8; 960 * 540 * 4];
+            let params = GreeterFrameParams {
+                theme: &unblurred,
+                username: "SelandiaNyx",
+                multiple_users: true,
+                session_name: "Niri",
+                session_kind: SessionKind::Wayland,
+                multiple_sessions: true,
+                clock: &clock,
+                focus: GreeterFocus::Password,
+                auth_state: GreeterAuthVisualState::TypingSecret { char_count: 16 },
+                pam_banner: Some(PamBanner {
+                    kind: AuthMessageType::Info,
+                    message: "Selandia Nyx",
+                }),
+                pending_power_confirm: Some(PowerAction::PowerOff),
+                hovered: Some(HoveredTarget::SubmitButton),
+                caps_lock_active: true,
+                layout_short_name: Some("US"),
+                scale_factor: 1.0,
+                locale: UiLocale::ZhCn,
+            };
+            let hit = render_greeter_into_shm_buffer(&mut shm, &backdrop, &params).unwrap();
+            assert_eq!(shm[3], 0xFF);
+            assert!(hit.user_pill.w > 40.0 && hit.submit_button.w > 20.0);
+        }
+
+        // Light mode shadow must cast a luminous white halo, never heavy black shadow.
+        let (dark_rgb, _, _) = text_shadow_style(true, 0.42, 124.0).unwrap();
+        let (light_rgb, light_alpha, _) = text_shadow_style(false, 0.24, 124.0).unwrap();
+        assert_eq!(dark_rgb, Rgb::BLACK);
+        assert_eq!(light_rgb, Rgb::WHITE);
+        assert!(light_alpha <= 0.42);
     }
 }

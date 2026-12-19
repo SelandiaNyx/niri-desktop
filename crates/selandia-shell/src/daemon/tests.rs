@@ -20,7 +20,7 @@ use gtk4::prelude::*;
 use selandia_design::{tr, validate_single_language_copy};
 use selandia_ipc::{
     DaemonEvent, DaemonRequest, DaemonResponse, DockEdge, ErrorCode, OsdPayload, PerfMode,
-    ShellSurface, StudioTab, SurfaceAction, UiLocale,
+    RailStyle, ShellSurface, StudioTab, SurfaceAction, UiLocale,
 };
 use selandia_sys::{
     AiSessionManager, BluetoothAdapterInfo, BluetoothDeviceInfo, BrightnessBackend,
@@ -398,18 +398,27 @@ fn every_surface_widget_tree_obeys_strict_single_language_copy_in_zh_and_en() {
                 &mut violations,
             );
 
-            // Audit NyxRail in BOTH vertical (`Left`) and horizontal (`Top`) layouts!
-            for edge in [DockEdge::Left, DockEdge::Top] {
-                model.snapshot.rail_edge = edge;
-                rail.apply_geometry_and_edge(&model, false);
-                rail.sync_from_model(&model);
-                audited_strings += assert_surface_single_language(
-                    "NyxRail",
-                    locale,
-                    &rail.window,
-                    &mut violations,
-                );
+            // Audit NyxRail across ALL 5 islands in BOTH `FloatingIslands` and `UnifiedSpine`
+            // modes and BOTH vertical (`Left`) and horizontal (`Top`) layouts!
+            for style in [RailStyle::FloatingIslands, RailStyle::UnifiedSpine] {
+                model.snapshot.rail_style = style;
+                for edge in [DockEdge::Left, DockEdge::Top] {
+                    model.snapshot.rail_edge = edge;
+                    rail.apply_geometry_and_edge(&model, false);
+                    rail.sync_from_model(&model);
+                    let pairs = rail.collect_copy_strings();
+                    for (widget_ctx, text) in &pairs {
+                        if let Err(err) = validate_single_language_copy(locale, text) {
+                            violations.push(format!(
+                                "[NyxRail({style:?}/{edge:?}) @ {}] {widget_ctx}: {err}",
+                                locale.as_code()
+                            ));
+                        }
+                    }
+                    audited_strings += pairs.len();
+                }
             }
+            model.snapshot.rail_style = RailStyle::FloatingIslands;
 
             quick_deck.sync_from_model(&model);
             audited_strings += assert_surface_single_language(
@@ -722,6 +731,42 @@ fn four_way_dock_edge_reflow_studio_mod_i_and_notification_rules_are_exact() {
                 }
             );
             assert_eq!(guard.rail.is_inline_clock_visible(), expect_horiz);
+        }
+
+        // 1b. Verify live `SetRailStyle` switching between `FloatingIslands` and `UnifiedSpine`
+        //     plus independent telemetry island toggle without breaking widget integrity.
+        handle_ui_event(
+            &coord,
+            UiEvent::SetRailStyle {
+                style: RailStyle::UnifiedSpine,
+                show_telemetry: Some(false),
+            },
+        );
+        {
+            let guard = coord.borrow();
+            assert_eq!(guard.model.snapshot.rail_style, RailStyle::UnifiedSpine);
+            assert!(!guard.model.snapshot.rail_show_telemetry);
+            assert_eq!(guard.rail.rail_style(), RailStyle::UnifiedSpine);
+            assert!(guard.rail.island_should_be_visible("selandia-rail"));
+            assert!(!guard.rail.island_should_be_visible("selandia-rail-center"));
+            assert!(!guard.rail.island_should_be_visible("selandia-rail-telemetry"));
+        }
+        handle_ui_event(
+            &coord,
+            UiEvent::SetRailStyle {
+                style: RailStyle::FloatingIslands,
+                show_telemetry: Some(true),
+            },
+        );
+        {
+            let guard = coord.borrow();
+            assert_eq!(guard.model.snapshot.rail_style, RailStyle::FloatingIslands);
+            assert!(guard.model.snapshot.rail_show_telemetry);
+            assert_eq!(guard.rail.rail_style(), RailStyle::FloatingIslands);
+            assert!(guard.rail.island_should_be_visible("selandia-rail"));
+            assert!(guard.rail.island_should_be_visible("selandia-rail-center"));
+            assert!(guard.rail.island_should_be_visible("selandia-rail-telemetry"));
+            assert!(guard.rail.island_should_be_visible("selandia-rail-end"));
         }
 
         // 2. Verify non-ephemeral `Mod+I` Studio single-press open/focus/tab-switch/close + exit reaper!

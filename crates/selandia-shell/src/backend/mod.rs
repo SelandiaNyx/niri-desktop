@@ -180,7 +180,9 @@ async fn run_backend_worker(
     let mut wallpaper = WallpaperWorker::start(ephemeral, &ui_tx);
     let mut studio = StudioSupervisor::new(ephemeral, ui_tx.clone());
     let mut screen_recorder = ScreenRecorderState::new(ephemeral, ui_tx.clone());
-    let mut theme_writer_tx = (!ephemeral).then(spawn_persistent_theme_writer_worker);
+    let (theme_written_tx, mut theme_written_rx) = mpsc::unbounded_channel::<()>();
+    let mut theme_writer_tx =
+        (!ephemeral).then(|| spawn_persistent_theme_writer_worker(theme_written_tx));
 
     let mut record_ticker = tokio::time::interval(Duration::from_secs(1));
     record_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -255,6 +257,10 @@ async fn run_backend_worker(
                 let env = telemetry.wallpaper_env(audio_disp.audio(), audio_disp.latest_snap());
                 wallpaper.sync_on_audio_snap(&env).await;
             }
+            Some(()) = theme_written_rx.recv(), if !ephemeral => {
+                while theme_written_rx.try_recv().is_ok() {}
+                telemetry.reload_niri_config().await;
+            }
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
                     break;
@@ -298,9 +304,6 @@ async fn run_backend_worker(
                     }
                     BackendCommand::SelectSink(sink_name) => {
                         audio_disp.select_sink(&sink_name).await;
-                    }
-                    BackendCommand::SetBrightnessPercent(pct) => {
-                        audio_disp.set_brightness_percent(pct);
                     }
                     BackendCommand::SetNightLight { enabled, kelvin } => {
                         audio_disp.set_night_light(enabled, kelvin);
@@ -367,7 +370,35 @@ async fn run_backend_worker(
                     }
                     BackendCommand::WriteCrossAppTheme(theme) => {
                         if let Some(ref tx) = theme_writer_tx {
-                            let _ = tx.send(*theme);
+                            let scale = telemetry.primary_output_scale();
+                            let _ = tx.send((*theme, scale));
+                        }
+                    }
+                    BackendCommand::ReloadNiriConfig => {
+                        if !ephemeral {
+                            telemetry.reload_niri_config().await;
+                        }
+                    }
+                    BackendCommand::ReloadPowerTimers => {
+                        if !ephemeral {
+                            telemetry.reload_power_timers(
+                                dbus.logind_cloned(),
+                                &locker,
+                                &mut bg_tasks,
+                            );
+                        }
+                    }
+                    BackendCommand::ReloadPerformancePolicy => {
+                        if !ephemeral {
+                            telemetry.reload_performance_policy().await;
+                            let env =
+                                telemetry.wallpaper_env(audio_disp.audio(), audio_disp.latest_snap());
+                            wallpaper.sync_on_perf_applied(&env).await;
+                        }
+                    }
+                    BackendCommand::RefreshDesktopApps => {
+                        if !ephemeral {
+                            telemetry.refresh_desktop_apps_now().await;
                         }
                     }
                     BackendCommand::OpenStudio(tab_opt) => {
@@ -392,6 +423,7 @@ async fn run_backend_worker(
                     BackendCommand::WallpaperReloadDisplay => {
                         if !ephemeral {
                             telemetry.refresh_outputs_non_empty().await;
+                            telemetry.reload_performance_policy().await;
                             let env = telemetry.wallpaper_env(audio_disp.audio(), audio_disp.latest_snap());
                             wallpaper.reload_display(&env).await;
                         }
@@ -439,6 +471,7 @@ async fn run_backend_worker(
                     }
                     BackendCommand::Shutdown(ack_tx) => {
                         shutdown_backend_resources(
+                            ephemeral,
                             &mut studio,
                             &mut screen_recorder,
                             &mut wallpaper,
@@ -460,6 +493,7 @@ async fn run_backend_worker(
 
     if !clean_shutdown_done {
         shutdown_backend_resources(
+            ephemeral,
             &mut studio,
             &mut screen_recorder,
             &mut wallpaper,
@@ -475,6 +509,7 @@ async fn run_backend_worker(
 
 #[allow(clippy::too_many_arguments)]
 async fn shutdown_backend_resources(
+    ephemeral: bool,
     studio: &mut StudioSupervisor,
     screen_recorder: &mut ScreenRecorderState,
     wallpaper: &mut WallpaperWorker,
@@ -482,9 +517,16 @@ async fn shutdown_backend_resources(
     audio_disp: &mut AudioBrightnessState,
     telemetry: &mut TelemetryState,
     dbus: &mut DbusBridge,
-    theme_writer_tx: &mut Option<std::sync::mpsc::Sender<ResolvedTheme>>,
+    theme_writer_tx: &mut Option<std::sync::mpsc::Sender<(ResolvedTheme, f64)>>,
 ) {
-    studio.close();
+    // Only reap supervised Studio children in `--ephemeral` test sessions; live host Studio runs
+    // in its own isolated `app.slice` systemd scope specifically so restarting `selandia-shell`
+    // never kills an open `selandia-studio` window.
+    if ephemeral {
+        studio.close();
+    } else {
+        studio.detach();
+    }
     screen_recorder.shutdown().await;
     wallpaper.shutdown().await;
     // Abort background relay tasks first so `audio_disp.shutdown_reap()` observes closed

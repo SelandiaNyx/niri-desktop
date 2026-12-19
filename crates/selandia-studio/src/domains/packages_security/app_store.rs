@@ -27,8 +27,9 @@ use super::shared::{
     sync_after_package_mutation, toast_polkit_package_error,
 };
 use crate::domains::{
-    DomainCoordinator, build_section_card, confirm_destructive, configure_ellipsize,
-    make_pill_button, safe_icon, score_search_match, set_pill_active, set_pointer,
+    DomainCoordinator, build_empty_state, build_section_card, confirm_destructive,
+    configure_ellipsize, make_pill_button, safe_icon, score_search_match, set_pill_active,
+    set_pointer,
 };
 use crate::runtime::StudioRuntime;
 
@@ -173,6 +174,18 @@ pub(super) fn build_app_store_card(
         .build();
     store_body.append(&tiles_flow);
 
+    let empty_state = build_empty_state(
+        "system-search-symbolic",
+        tr(loc, "未找到匹配的精选软件", "No Matching Curated Apps"),
+        tr(
+            loc,
+            "请尝试切换分类或清空搜索关键词。",
+            "Try another category or clear your search term.",
+        ),
+    );
+    empty_state.set_visible(false);
+    store_body.append(&empty_state);
+
     let render_store: Rc<dyn Fn()> = {
         let rt_c = runtime.clone();
         let coord_c = coord.clone();
@@ -183,6 +196,7 @@ pub(super) fn build_app_store_card(
         let badge_w = installed_badge;
         let sum_w = summary_lbl;
         let flow_w = tiles_flow;
+        let empty_w = empty_state;
 
         Rc::new(move || {
             while let Some(child) = flow_w.first_child() {
@@ -204,22 +218,12 @@ pub(super) fn build_app_store_card(
             ));
 
             if filtered.is_empty() {
-                let empty_tile = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-                empty_tile.add_css_class("nyx-subcard");
-                let empty_lbl = gtk4::Label::new(Some(tr(
-                    loc,
-                    "未找到匹配的精选软件，请尝试切换分类或清空关键词。",
-                    "No curated apps match your filter; try another category or search term.",
-                )));
-                empty_lbl.add_css_class("nyx-caption");
-                empty_lbl.set_halign(gtk4::Align::Start);
-                empty_lbl.set_wrap(true);
-                empty_lbl.set_xalign(0.0);
-                empty_tile.append(&empty_lbl);
-                flow_w.insert(&empty_tile, -1);
-                set_flow_children_unfocusable(&flow_w);
+                flow_w.set_visible(false);
+                empty_w.set_visible(true);
                 return;
             }
+            empty_w.set_visible(false);
+            flow_w.set_visible(true);
 
             for entry in filtered {
                 let tile = build_curated_app_tile(

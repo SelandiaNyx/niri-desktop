@@ -1230,9 +1230,11 @@ pub async fn apply_ui_font(
     write_gtk_settings_ini_at(&gtk4_path, &updates)?;
     outcome.gtk4_updated = true;
 
+    let valid_pt = validate_font_size_pt(size_pt)?;
     let app_path = AppearanceConfigFile::default_path();
     let mut app_cfg = AppearanceConfigFile::load_from(&app_path);
     app_cfg.font = clean_family;
+    app_cfg.font_size = f64::from(valid_pt);
     let _ = app_cfg.save_to(&app_path);
 
     outcome.gsettings_updated = set_gnome_interface_gsetting("font-name", &font_spec).await;
@@ -1275,6 +1277,15 @@ pub async fn apply_icon_theme(
     outcome.gtk3_updated = true;
     write_gtk_settings_ini_at(&gtk4_path, &updates)?;
     outcome.gtk4_updated = true;
+
+    // Persist chosen icon theme in `appearance.json` so subsequent `write_cross_app_themes`
+    // theme/polarity syncs and `selandia-shell` boots preserve the user's icon theme instead of
+    // clobbering it back to hardcoded `Papirus-Dark`/`Papirus-Light`.
+    let app_path = AppearanceConfigFile::default_path();
+    let mut app_cfg = AppearanceConfigFile::load_from(&app_path);
+    app_cfg.icon_theme = Some(clean_id.clone());
+    let _ = app_cfg.save_to(&app_path);
+
     outcome.gsettings_updated = set_gnome_interface_gsetting("icon-theme", &clean_id).await;
     Ok(outcome)
 }

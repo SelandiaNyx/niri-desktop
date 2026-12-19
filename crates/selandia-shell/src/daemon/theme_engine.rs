@@ -25,12 +25,15 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use selandia_design::{ColorMode, CornerProfile, EyeCareMode, find_preset, generate_shell_gtk4_css};
-use selandia_ipc::{DaemonEvent, DockEdge, UiLocale};
-use selandia_sys::{AppearanceConfigFile, LanguageConfigFile};
+use selandia_design::{
+    ColorMode, CornerProfile, EyeCareMode, find_preset, generate_shell_gtk4_css,
+    resolve_opacity_override, tr,
+};
+use selandia_ipc::{DaemonEvent, DockEdge, OsdPayload, RailStyle, UiLocale};
+use selandia_sys::{AppearanceConfigFile, LanguageConfigFile, load_user_desktop_state};
 
 use super::ShellCoordinator;
-use crate::state::BackendCommand;
+use crate::state::{BackendCommand, set_clock_timezone_override};
 
 /// Full theme & desktop customization parameters accepted by `ReloadTheme` / `SetDockEdge` / `SetLocale`.
 #[derive(Debug, Clone, Default)]
@@ -40,9 +43,32 @@ pub struct ThemeUpdateParams {
     pub eye_care: Option<String>,
     pub corner_profile: Option<String>,
     pub rail_edge: Option<DockEdge>,
+    pub rail_style: Option<RailStyle>,
+    pub rail_show_telemetry: Option<bool>,
     pub locale: Option<UiLocale>,
     pub opacity_override: Option<f32>,
     pub font_scale: Option<f32>,
+    pub reduced_motion: Option<bool>,
+    pub clear_opacity_override: bool,
+}
+
+impl ThemeUpdateParams {
+    /// Return `true` when every explicit override field is unset (i.e. `Super+Ctrl+R` /
+    /// `selandia-ctl reload` / Omni-Ray full desktop hot-reload).
+    pub const fn is_explicit_empty_reload(&self) -> bool {
+        self.preset.is_none()
+            && self.dark.is_none()
+            && self.eye_care.is_none()
+            && self.corner_profile.is_none()
+            && self.rail_edge.is_none()
+            && self.rail_style.is_none()
+            && self.rail_show_telemetry.is_none()
+            && self.locale.is_none()
+            && self.opacity_override.is_none()
+            && self.font_scale.is_none()
+            && self.reduced_motion.is_none()
+            && !self.clear_opacity_override
+    }
 }
 
 /// Full cache key differentiating every CSS-affecting theme property so repeat theme,
@@ -113,13 +139,91 @@ impl ShellCoordinator {
         })
     }
 
-    /// Apply live theme, `CornerProfile`, `EyeCareMode`, `DockEdge`, `UiLocale`, `opacity_override`,
-    /// and `font_scale` updates atomically across GTK4 CSS, Layer-Shell anchors, and state files.
+    /// Apply live theme, `CornerProfile`, `EyeCareMode`, `DockEdge`, `RailStyle`, `UiLocale`,
+    /// `opacity_override`, `font_scale`, and `reduced_motion` updates atomically across GTK4 CSS,
+    /// Layer-Shell anchors, and state files.
+    ///
+    /// When `params.is_explicit_empty_reload()` is `true` (triggered by `Super+Ctrl+R` /
+    /// `selandia-ctl reload` / Omni-Ray "Reload Theme"), performs a **full desktop hot-reload**:
+    /// re-reads `appearance.json`, `language.json`, `night-light.json`, and notification rules
+    /// from disk, forces fresh GTK4 CSS provider recompilation + display cascade, refreshes all
+    /// surfaces & compositor blur, re-syncs cross-app themes + Niri config + wallpaper + idle
+    /// timers + performance policy + `.desktop` apps, and shows Micro-OSD confirmation.
     pub fn apply_theme_and_settings_live(
         &mut self,
         params: ThemeUpdateParams,
     ) -> Result<(), String> {
-        let target_id = params
+        let explicit_empty_reload = params.is_explicit_empty_reload();
+
+        // Full disk re-hydration on `Super+Ctrl+R` / `selandia-ctl reload` (`!ephemeral`).
+        let mut disk_icon_theme: Option<String> = self.model.theme.icon_theme_override.clone();
+        let mut disk_ui_font: Option<String> = None;
+        let mut disk_mono_font: Option<String> = None;
+        let mut disk_mono_size: Option<f32> = None;
+
+        let effective_params = if explicit_empty_reload && !self.model.ephemeral {
+            let app_cfg = AppearanceConfigFile::load_from(&AppearanceConfigFile::default_path());
+            let lang_cfg = LanguageConfigFile::load_from(&LanguageConfigFile::default_path());
+            let disk_state = load_user_desktop_state();
+
+            let eff_tz = lang_cfg.effective_clock_timezone().map(str::to_string);
+            let sync_tz = eff_tz.is_none();
+            set_clock_timezone_override(eff_tz.clone());
+            self.model.snapshot.clock_sync_system_tz = sync_tz;
+            self.model.snapshot.clock_timezone = eff_tz;
+
+            self.model.night_light_enabled = disk_state.night_light.enabled;
+            self.model.night_light_kelvin = u32::from(disk_state.night_light.kelvin.clamp(2500, 6500));
+            self.model.user_state.night_light = disk_state.night_light;
+            self.backend.send(BackendCommand::SetNightLight {
+                enabled: self.model.night_light_enabled,
+                kelvin: self.model.night_light_kelvin,
+            });
+
+            self.model.audio.overamp_enabled = app_cfg.audio_overamp;
+            self.model.user_state.appearance.audio_overamp = app_cfg.audio_overamp;
+            self.backend.send(BackendCommand::SetOveramp(app_cfg.audio_overamp));
+
+            disk_icon_theme = app_cfg.icon_theme.clone();
+            disk_ui_font = (!app_cfg.font.trim().is_empty() && app_cfg.font != "Noto Sans CJK SC")
+                .then(|| app_cfg.font.clone());
+            disk_mono_font = (!app_cfg.mono_font.trim().is_empty()
+                && app_cfg.mono_font != "JetBrainsMono Nerd Font")
+                .then(|| app_cfg.mono_font.clone());
+            disk_mono_size = ((app_cfg.mono_size - 11.5).abs() > 0.05).then_some(app_cfg.mono_size as f32);
+
+            let op_override = resolve_opacity_override(
+                app_cfg.opacity as f32,
+                app_cfg.custom_opacity.then_some(true),
+            );
+            let disk_locale = UiLocale::try_from_code(&lang_cfg.ui_language);
+
+            ThemeUpdateParams {
+                preset: find_preset(&app_cfg.preset).map(|p| p.id.to_string()),
+                dark: Some(!app_cfg.color_mode.eq_ignore_ascii_case("light")),
+                eye_care: EyeCareMode::from_slug(&app_cfg.eye_care)
+                    .map(|e| e.as_str().to_string()),
+                corner_profile: app_cfg
+                    .corner_profile
+                    .as_deref()
+                    .and_then(CornerProfile::from_slug)
+                    .map(|c| c.as_str().to_string()),
+                rail_edge: Some(app_cfg.rail_edge),
+                rail_style: Some(app_cfg.rail_style),
+                rail_show_telemetry: Some(app_cfg.rail_show_telemetry),
+                locale: disk_locale,
+                opacity_override: op_override,
+                font_scale: (app_cfg.font_scale.is_finite()
+                    && (0.85..=1.35).contains(&app_cfg.font_scale))
+                    .then_some(app_cfg.font_scale),
+                reduced_motion: Some(app_cfg.reduced_motion),
+                clear_opacity_override: op_override.is_none(),
+            }
+        } else {
+            params
+        };
+
+        let target_id = effective_params
             .preset
             .as_deref()
             .unwrap_or(&self.model.snapshot.active_theme_preset);
@@ -127,20 +231,22 @@ impl ShellCoordinator {
             return Err(format!("unknown theme preset '{target_id}'"));
         };
 
-        let dark = params.dark.unwrap_or(self.model.snapshot.dark_mode);
+        let dark = effective_params
+            .dark
+            .unwrap_or(self.model.snapshot.dark_mode);
         let mode = if dark {
             ColorMode::Dark
         } else {
             ColorMode::Light
         };
 
-        let target_eye_care = match params.eye_care.as_deref() {
+        let target_eye_care = match effective_params.eye_care.as_deref() {
             Some(s) if !s.trim().is_empty() => EyeCareMode::from_slug(s)
                 .ok_or_else(|| format!("unknown eye_care mode '{s}'"))?,
             _ => self.model.theme.eye_care,
         };
 
-        let explicit_corner = match params.corner_profile.as_deref() {
+        let explicit_corner = match effective_params.corner_profile.as_deref() {
             Some(s) if !s.trim().is_empty() => Some(
                 CornerProfile::from_slug(s)
                     .ok_or_else(|| format!("unknown corner_profile '{s}'"))?,
@@ -148,34 +254,92 @@ impl ShellCoordinator {
             _ => None,
         };
 
-        let target_opacity = params
-            .opacity_override
-            .or(self.model.theme.opacity_override);
-        let target_font_scale = params.font_scale.unwrap_or(self.model.theme.font_scale);
-        let target_edge = params.rail_edge.unwrap_or(self.model.snapshot.rail_edge);
-        let target_locale = params.locale.unwrap_or(self.model.snapshot.locale);
+        let target_reduced_motion = effective_params
+            .reduced_motion
+            .unwrap_or(self.model.theme.reduced_motion);
+
+        // Switching to a different preset clears a stale opacity override unless this request
+        // explicitly sets a new `opacity_override`, preserving each preset's calibrated glass tier.
+        let preset_switching = effective_params
+            .preset
+            .as_deref()
+            .is_some_and(|p| p != self.model.snapshot.active_theme_preset);
+        let target_opacity = if effective_params.clear_opacity_override {
+            None
+        } else if effective_params.opacity_override.is_some() {
+            effective_params.opacity_override
+        } else if preset_switching {
+            None
+        } else {
+            self.model.theme.opacity_override
+        };
+        let target_font_scale = effective_params
+            .font_scale
+            .unwrap_or(self.model.theme.font_scale);
+        let target_edge = effective_params
+            .rail_edge
+            .unwrap_or(self.model.snapshot.rail_edge);
+        let target_rail_style = effective_params
+            .rail_style
+            .unwrap_or(self.model.snapshot.rail_style);
+        let target_rail_telemetry = effective_params
+            .rail_show_telemetry
+            .unwrap_or(self.model.snapshot.rail_show_telemetry);
+        let target_locale = effective_params
+            .locale
+            .unwrap_or(self.model.snapshot.locale);
 
         let mut resolved = preset.resolve_with_overrides(
             mode,
             target_eye_care,
-            self.model.theme.reduced_motion,
+            target_reduced_motion,
             target_opacity,
             Some(target_font_scale),
         );
+        // Preserve custom `corner_profile` across unrelated updates (Dark/Light toggle, dock edge,
+        // rail style, locale, eye-care, opacity, font-scale); reset to preset default only when
+        // switching to a different preset without an explicit `corner_profile` or on disk reload
+        // where `appearance.json` has `corner_profile: null`.
         if let Some(cp) = explicit_corner {
             resolved = resolved.with_corner_profile(cp);
+        } else if !preset_switching && !explicit_empty_reload {
+            resolved = resolved.with_corner_profile(self.model.theme.corner_profile);
+        }
+        resolved = resolved.with_icon_theme(disk_icon_theme);
+        if explicit_empty_reload {
+            resolved = resolved.with_font_overrides(
+                disk_ui_font.as_deref(),
+                disk_mono_font.as_deref(),
+                disk_mono_size,
+            );
+        } else {
+            // Preserve any active user custom font families across non-reload theme tweaks.
+            if self.model.theme.ui_sans_family != preset.typography.ui_sans_family {
+                resolved.ui_sans_family = self.model.theme.ui_sans_family.clone();
+                resolved.cjk_fallback_family = self.model.theme.cjk_fallback_family.clone();
+            }
+            if self.model.theme.mono_family != preset.typography.mono_family {
+                resolved.mono_family = self.model.theme.mono_family.clone();
+            }
         }
 
         let theme_changed = resolved != self.model.theme;
         let edge_changed = target_edge != self.model.snapshot.rail_edge;
+        let rail_style_changed = target_rail_style != self.model.snapshot.rail_style
+            || target_rail_telemetry != self.model.snapshot.rail_show_telemetry;
         let locale_changed = target_locale != self.model.snapshot.locale;
 
-        // Also reload notification rules whenever Studio triggers a settings reload
+        // Also reload notification rules whenever Studio or hot-reload triggers a settings reload
         if !self.model.ephemeral {
             self.model.reload_notification_rules();
         }
 
-        if !theme_changed && !edge_changed && !locale_changed {
+        if !explicit_empty_reload
+            && !theme_changed
+            && !edge_changed
+            && !rail_style_changed
+            && !locale_changed
+        {
             let _ = self.event_tx.send(DaemonEvent::ThemeReloaded {
                 preset: self.model.snapshot.active_theme_preset.clone(),
                 dark,
@@ -183,11 +347,13 @@ impl ShellCoordinator {
             return Ok(());
         }
 
-        if theme_changed {
+        if theme_changed || explicit_empty_reload {
             let cache_key = CssCacheKey::from_theme(&resolved);
-            let rm = self.model.theme.reduced_motion;
+            let rm = resolved.reduced_motion;
             let mut reparsed_dynamic = false;
-            let next_provider = if let Some(cached) = self.css_cache.get(&cache_key) {
+            let next_provider = if !explicit_empty_reload
+                && let Some(cached) = self.css_cache.get(&cache_key)
+            {
                 cached.clone()
             } else {
                 reparsed_dynamic = true;
@@ -231,14 +397,30 @@ impl ShellCoordinator {
             self.model.user_state.appearance.preset = preset.id.to_string();
             self.model.user_state.appearance.color_mode = mode.as_str().to_string();
             self.model.user_state.appearance.eye_care = target_eye_care.as_str().to_string();
+            self.model.user_state.appearance.reduced_motion = resolved.reduced_motion;
+            self.model.user_state.appearance.font_scale = resolved.font_scale;
+            self.model.user_state.appearance.corner_profile =
+                (resolved.corner_profile != preset.corner_profile)
+                    .then(|| resolved.corner_profile.as_str().to_string());
+            self.model.user_state.appearance.icon_theme = resolved.icon_theme_override.clone();
             if let Some(op) = target_opacity {
                 self.model.user_state.appearance.opacity = f64::from(op);
+                self.model.user_state.appearance.custom_opacity = true;
+            } else if effective_params.clear_opacity_override || preset_switching {
+                self.model.user_state.appearance.opacity = 0.95;
+                self.model.user_state.appearance.custom_opacity = false;
             }
         }
 
         if edge_changed {
             self.model.snapshot.rail_edge = target_edge;
             self.model.user_state.appearance.rail_edge = target_edge;
+        }
+        if rail_style_changed {
+            self.model.snapshot.rail_style = target_rail_style;
+            self.model.snapshot.rail_show_telemetry = target_rail_telemetry;
+            self.model.user_state.appearance.rail_style = target_rail_style;
+            self.model.user_state.appearance.rail_show_telemetry = target_rail_telemetry;
         }
 
         if locale_changed {
@@ -248,21 +430,32 @@ impl ShellCoordinator {
         }
 
         // Defer display-wide `GtkCssProvider` cascade onto the `16ms` coalesced housekeeping
-        // timer when only theme/preset changed (edge/locale transitions apply immediately),
-        // keeping single-click updates within one VSync frame while preventing multi-preset storms
-        // from stalling synchronous RPCs for 35ms+ per swap.
-        let in_theme_burst = theme_changed && !edge_changed && !locale_changed;
-        if theme_changed && !in_theme_burst {
+        // timer when only theme/preset changed (explicit full reloads and edge/style/locale
+        // transitions apply immediately), keeping single-click updates within one VSync frame
+        // while preventing multi-preset storms from stalling synchronous RPCs.
+        let in_theme_burst = theme_changed
+            && !explicit_empty_reload
+            && !edge_changed
+            && !rail_style_changed
+            && !locale_changed;
+        if (theme_changed || explicit_empty_reload) && !in_theme_burst {
             self.flush_display_css_provider();
         }
-        if theme_changed {
+        if theme_changed || explicit_empty_reload {
             self.last_theme_css_swap = Some(Instant::now());
         }
 
-        if edge_changed || locale_changed || !in_theme_burst {
-            // Reflow Nyx Rail (`debounce = false` when `edge_changed` so Niri unmap/remap happens immediately!)
-            self.rail
-                .apply_geometry_and_edge(&self.model, !edge_changed);
+        if explicit_empty_reload
+            || edge_changed
+            || rail_style_changed
+            || locale_changed
+            || !in_theme_burst
+        {
+            // Reflow Nyx Rail (`debounce = false` when edge, rail style, or full reload runs!)
+            self.rail.apply_geometry_and_edge(
+                &self.model,
+                !(explicit_empty_reload || edge_changed || rail_style_changed),
+            );
             if self.is_quick_deck_open() {
                 self.quick_deck.update_anchor(&self.model);
                 self.quick_deck_anchor_dirty = false;
@@ -282,9 +475,13 @@ impl ShellCoordinator {
                 self.ai_anchor_dirty = true;
             }
 
-            if locale_changed {
+            if explicit_empty_reload {
+                self.refresh_all_surfaces();
+                self.rail.sync_dynamic_offsets();
+                self.rail.queue_draw_all();
+            } else if locale_changed {
                 self.sync_visible_on_locale_change();
-            } else if theme_changed || edge_changed {
+            } else if theme_changed || edge_changed || rail_style_changed {
                 self.rail.sync_from_model(&self.model);
                 if self.is_quick_deck_open() {
                     self.quick_deck.sync_theme_only(&self.model);
@@ -292,54 +489,84 @@ impl ShellCoordinator {
             }
         }
 
-        if theme_changed && self.wallpaper.is_using_procedural() {
+        if (theme_changed || explicit_empty_reload) && self.wallpaper.is_using_procedural() {
             self.procedural_wallpaper_dirty = true;
+            if explicit_empty_reload {
+                let theme_clone = self.model.theme.clone();
+                self.wallpaper.apply_wallpaper(None, &theme_clone, false);
+                self.procedural_wallpaper_dirty = false;
+            }
         }
         if !in_theme_burst {
             self.sync_compositor_blur_all();
         }
 
-        // Persist `appearance.json` and `language.json` in non-ephemeral sessions
+        // Persist `appearance.json` and `language.json` in non-ephemeral sessions (skip writing
+        // back on `explicit_empty_reload` since we just hydrated from disk).
         if !self.model.ephemeral {
-            if theme_changed || edge_changed {
+            if !explicit_empty_reload && (theme_changed || edge_changed || rail_style_changed) {
                 let app_path = AppearanceConfigFile::default_path();
                 let mut app_cfg = AppearanceConfigFile::load_from(&app_path);
                 app_cfg.preset = self.model.snapshot.active_theme_preset.clone();
                 app_cfg.color_mode = self.model.theme.mode.as_str().to_string();
                 app_cfg.eye_care = self.model.theme.eye_care.as_str().to_string();
-                if let Some(cp) = explicit_corner {
-                    app_cfg.corner_profile = Some(cp.as_str().to_string());
-                } else if params.preset.is_some() {
-                    app_cfg.corner_profile = None;
-                }
+                // Only pin `corner_profile` when it diverges from the active preset's native
+                // default so factory defaults & preset switches never stick as manual overrides.
+                app_cfg.corner_profile = (resolved.corner_profile != preset.corner_profile)
+                    .then(|| resolved.corner_profile.as_str().to_string());
+                app_cfg.reduced_motion = self.model.theme.reduced_motion;
                 if let Some(op) = target_opacity {
                     app_cfg.opacity = f64::from(op);
+                    app_cfg.custom_opacity = true;
+                } else if effective_params.clear_opacity_override || preset_switching {
+                    app_cfg.opacity = 0.95;
+                    app_cfg.custom_opacity = false;
                 }
                 app_cfg.font_scale = self.model.theme.font_scale;
                 app_cfg.rail_edge = self.model.snapshot.rail_edge;
+                app_cfg.rail_style = self.model.snapshot.rail_style;
+                app_cfg.rail_show_telemetry = self.model.snapshot.rail_show_telemetry;
                 let _ = app_cfg.save_to(&app_path);
             }
-            if locale_changed {
+            if !explicit_empty_reload && locale_changed {
                 let lang_path = LanguageConfigFile::default_path();
                 let mut lang_cfg = LanguageConfigFile::load_from(&lang_path);
                 lang_cfg.ui_language = target_locale.as_code().to_string();
                 let _ = lang_cfg.save_to(&lang_path);
             }
-            let explicit_empty_reload = params.preset.is_none()
-                && params.dark.is_none()
-                && params.eye_care.is_none()
-                && params.corner_profile.is_none()
-                && params.rail_edge.is_none()
-                && params.locale.is_none()
-                && params.opacity_override.is_none()
-                && params.font_scale.is_none();
             if theme_changed || explicit_empty_reload {
                 self.backend
                     .send(BackendCommand::WriteCrossAppTheme(Box::new(resolved)));
             }
+            if explicit_empty_reload {
+                // Full `Super+Ctrl+R` desktop hot-reload: refresh wallpaper display prefs, Niri
+                // KDL config, performance policy, idle power timers, and installed `.desktop` apps.
+                let st = selandia_sys::WallpaperStateFile::load_default();
+                let key = st
+                    .selection
+                    .as_ref()
+                    .map(|s| s.path.as_str())
+                    .or(self.model.snapshot.wallpaper_path.as_deref());
+                let eff_wp = st.effective_display_for(key);
+                self.model.wallpaper_display = eff_wp.clone();
+                self.wallpaper.apply_display_prefs(eff_wp);
+                self.backend.send(BackendCommand::WallpaperReloadDisplay);
+                self.backend.send(BackendCommand::ReloadPerformancePolicy);
+                self.backend.send(BackendCommand::ReloadPowerTimers);
+                self.backend.send(BackendCommand::RefreshDesktopApps);
+                self.backend.send(BackendCommand::ReloadNiriConfig);
+
+                let loc = self.model.locale();
+                self.osd.show_payload(&OsdPayload::Custom {
+                    icon: "view-refresh-symbolic".to_string(),
+                    label: tr(loc, "桌面组件与配置已重载", "Desktop Components Reloaded")
+                        .to_string(),
+                    progress: None,
+                });
+            }
         }
 
-        if theme_changed {
+        if theme_changed || explicit_empty_reload {
             let _ = self.event_tx.send(DaemonEvent::ThemeReloaded {
                 preset: self.model.snapshot.active_theme_preset.clone(),
                 dark,
@@ -439,5 +666,31 @@ mod tests {
         assert_ne!(k_base, CssCacheKey::from_theme(&alt_eye));
         assert_ne!(k_base, CssCacheKey::from_theme(&alt_scale));
         assert_ne!(k_base, CssCacheKey::from_theme(&alt_corner));
+    }
+
+    #[test]
+    fn explicit_empty_reload_predicate_tracks_all_fields() {
+        assert!(ThemeUpdateParams::default().is_explicit_empty_reload());
+        assert!(
+            !ThemeUpdateParams {
+                reduced_motion: Some(true),
+                ..ThemeUpdateParams::default()
+            }
+            .is_explicit_empty_reload()
+        );
+        assert!(
+            !ThemeUpdateParams {
+                clear_opacity_override: true,
+                ..ThemeUpdateParams::default()
+            }
+            .is_explicit_empty_reload()
+        );
+        assert!(
+            !ThemeUpdateParams {
+                corner_profile: Some("soft_tactile".to_string()),
+                ..ThemeUpdateParams::default()
+            }
+            .is_explicit_empty_reload()
+        );
     }
 }

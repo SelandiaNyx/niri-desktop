@@ -305,6 +305,23 @@ pub(super) fn build_devices_routing_card(
             }
             adj.set_upper(max_v);
             shared_c.notify_overamp(enabled);
+            let write_lock = std::sync::Arc::clone(&rt.theme_write_lock);
+            let sock = rt.socket_path.clone();
+            rt.tokio_rt.spawn(async move {
+                let _guard = write_lock.lock().await;
+                let app_path = selandia_sys::AppearanceConfigFile::default_path();
+                let mut app_cfg = selandia_sys::AppearanceConfigFile::load_from(&app_path);
+                app_cfg.audio_overamp = enabled;
+                let _ = app_cfg.save_to(&app_path);
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    selandia_ipc::IpcClient::send_oneshot(
+                        &sock,
+                        selandia_ipc::DaemonRequest::SetAudioOveramp { enabled },
+                    ),
+                )
+                .await;
+            });
             glib::Propagation::Proceed
         });
     }

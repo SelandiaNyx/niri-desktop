@@ -1070,6 +1070,10 @@ pub struct AppearanceConfigFile {
     pub mono_font: String,
     #[serde(default = "default_mono_font_size")]
     pub mono_size: f64,
+    #[serde(default)]
+    pub icon_theme: Option<String>,
+    #[serde(default)]
+    pub audio_overamp: bool,
     #[serde(default = "default_panel_opacity")]
     pub opacity: f64,
     #[serde(default = "default_true_val")]
@@ -1078,6 +1082,12 @@ pub struct AppearanceConfigFile {
     pub wallpaper_seed: Option<String>,
     #[serde(default)]
     pub rail_edge: DockEdge,
+    #[serde(default)]
+    pub rail_style: selandia_ipc::RailStyle,
+    #[serde(default = "default_true_val")]
+    pub rail_show_telemetry: bool,
+    #[serde(default)]
+    pub custom_opacity: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -1123,10 +1133,15 @@ impl Default for AppearanceConfigFile {
             font_scale: 1.0,
             mono_font: default_mono_font_name(),
             mono_size: default_mono_font_size(),
+            icon_theme: None,
+            audio_overamp: false,
             opacity: default_panel_opacity(),
             wallpaper_colors: true,
             wallpaper_seed: None,
             rail_edge: DockEdge::Left,
+            rail_style: selandia_ipc::RailStyle::FloatingIslands,
+            rail_show_telemetry: true,
+            custom_opacity: false,
             extra: Map::new(),
         }
     }

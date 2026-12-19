@@ -159,7 +159,7 @@ impl MediaTelemetrySection {
         let palette = Rc::new(Cell::new(WaveformPalette::from_model(model)));
 
         let cpu_wave = gtk4::DrawingArea::builder()
-            .content_height(24)
+            .content_height(28)
             .hexpand(true)
             .build();
         {
@@ -180,7 +180,7 @@ impl MediaTelemetrySection {
         }
 
         let gpu_wave = gtk4::DrawingArea::builder()
-            .content_height(24)
+            .content_height(28)
             .hexpand(true)
             .build();
         {
@@ -455,7 +455,7 @@ pub(super) fn draw_compact_waveform(
     }
 
     // Sunken rounded pill backdrop
-    let rad = 5.0_f64.min(w * 0.5).min(h * 0.5);
+    let rad = 6.0_f64.min(w * 0.5).min(h * 0.5);
     cr.new_sub_path();
     cr.arc(w - rad, rad, rad, -std::f64::consts::FRAC_PI_2, 0.0);
     cr.arc(w - rad, h - rad, rad, 0.0, std::f64::consts::FRAC_PI_2);
@@ -468,21 +468,26 @@ pub(super) fn draw_compact_waveform(
         f64::from(sunken_rgb.r) / 255.0,
         f64::from(sunken_rgb.g) / 255.0,
         f64::from(sunken_rgb.b) / 255.0,
-        0.92,
+        0.88,
     );
     let _ = cr.fill();
 
-    // Subtle mid-level reference guide line
+    // Subtle 25% / 50% / 75% oscilloscope reference guides
     cr.set_source_rgba(
         f64::from(grid_rgb.r) / 255.0,
         f64::from(grid_rgb.g) / 255.0,
         f64::from(grid_rgb.b) / 255.0,
-        0.28,
+        0.22,
     );
-    cr.set_line_width(1.0);
-    cr.move_to(0.0, h * 0.5);
-    cr.line_to(w, h * 0.5);
-    let _ = cr.stroke();
+    cr.set_line_width(0.8);
+    cr.set_dash(&[2.5, 3.5], 0.0);
+    for frac in [0.25, 0.5, 0.75] {
+        let gy = (h * frac).round() + 0.5;
+        cr.move_to(0.0, gy);
+        cr.line_to(w, gy);
+        let _ = cr.stroke();
+    }
+    cr.set_dash(&[], 0.0);
 
     if samples.is_empty() {
         let _ = cr.restore();
@@ -545,8 +550,9 @@ pub(super) fn draw_compact_waveform(
     };
 
     let grad = cairo::LinearGradient::new(0.0, 0.0, 0.0, h);
-    grad.add_color_stop_rgba(0.0, sr, sg, sb, 0.36);
-    grad.add_color_stop_rgba(1.0, sr, sg, sb, 0.03);
+    grad.add_color_stop_rgba(0.0, sr, sg, sb, 0.38);
+    grad.add_color_stop_rgba(0.75, sr, sg, sb, 0.10);
+    grad.add_color_stop_rgba(1.0, sr, sg, sb, 0.02);
 
     cr.new_path();
     trace_curve(cr);
@@ -558,15 +564,38 @@ pub(super) fn draw_compact_waveform(
 
     cr.new_path();
     trace_curve(cr);
-    cr.set_source_rgba(sr, sg, sb, 0.94);
-    cr.set_line_width(1.6);
+    cr.set_source_rgba(sr, sg, sb, 0.96);
+    cr.set_line_width(1.75);
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
     let _ = cr.stroke();
 
     if let Some(&(lx, ly)) = pts.last() {
+        let dot_x = (lx - 2.5).max(2.5);
+        // Translucent luminous halo behind live sample dot
+        cr.set_source_rgba(sr, sg, sb, 0.28);
+        cr.arc(dot_x, ly, 4.4, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
         cr.set_source_rgba(sr, sg, sb, 1.0);
-        cr.arc((lx - 2.0).max(2.0), ly, 2.2, 0.0, std::f64::consts::TAU);
+        cr.arc(dot_x, ly, 2.1, 0.0, std::f64::consts::TAU);
         let _ = cr.fill();
     }
+
+    // Subtle inset specular rim around the oscilloscope well
+    cr.new_sub_path();
+    cr.arc(w - rad, rad, (rad - 0.5).max(0.5), -std::f64::consts::FRAC_PI_2, 0.0);
+    cr.arc(w - rad, h - rad, (rad - 0.5).max(0.5), 0.0, std::f64::consts::FRAC_PI_2);
+    cr.arc(rad, h - rad, (rad - 0.5).max(0.5), std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+    cr.arc(rad, rad, (rad - 0.5).max(0.5), std::f64::consts::PI, 1.5 * std::f64::consts::PI);
+    cr.close_path();
+    cr.set_source_rgba(
+        f64::from(grid_rgb.r) / 255.0,
+        f64::from(grid_rgb.g) / 255.0,
+        f64::from(grid_rgb.b) / 255.0,
+        0.24,
+    );
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
 
     let _ = cr.restore();
 }

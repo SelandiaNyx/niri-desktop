@@ -183,6 +183,22 @@ pub(super) fn handle_ipc_request(
                 message: format!("rail_edge={}", edge.as_slug()),
             }
         }
+        DaemonRequest::SetRailStyle {
+            style,
+            show_telemetry,
+        } => {
+            handle_ui_event(
+                rc_coord,
+                UiEvent::SetRailStyle {
+                    style,
+                    show_telemetry,
+                },
+            );
+            let show = rc_coord.borrow().model.snapshot.rail_show_telemetry;
+            DaemonResponse::Ack {
+                message: format!("rail_style={} telemetry={show}", style.as_slug()),
+            }
+        }
         DaemonRequest::SetLocale { locale } => {
             handle_ui_event(rc_coord, UiEvent::SetLocale(locale));
             DaemonResponse::Ack {
@@ -220,7 +236,10 @@ pub(super) fn handle_ipc_request(
             }
         }
         DaemonRequest::PerfCycle => dispatch_perf_ipc(rc_coord, UiEvent::CyclePerfMode),
-        DaemonRequest::PerfSet { mode } => dispatch_perf_ipc(rc_coord, UiEvent::SetPerfMode(mode)),
+        DaemonRequest::PerfSet { mode, auto_enabled } => dispatch_perf_ipc(
+            rc_coord,
+            UiEvent::SetPerfModeAndAuto { mode, auto_enabled },
+        ),
         DaemonRequest::PerfToggleAuto => dispatch_perf_ipc(rc_coord, UiEvent::TogglePerfAuto),
         DaemonRequest::PerfSetAuto { enabled } => {
             dispatch_perf_ipc(rc_coord, UiEvent::SetPerfAuto(enabled))
@@ -239,6 +258,8 @@ pub(super) fn handle_ipc_request(
             locale,
             opacity_override,
             font_scale,
+            reduced_motion,
+            clear_opacity_override,
         } => {
             let res = rc_coord
                 .borrow_mut()
@@ -251,6 +272,9 @@ pub(super) fn handle_ipc_request(
                     locale,
                     opacity_override,
                     font_scale,
+                    reduced_motion,
+                    clear_opacity_override,
+                    ..ThemeUpdateParams::default()
                 });
             schedule_deferred_theme_housekeeping(rc_coord);
             match res {
@@ -279,6 +303,13 @@ pub(super) fn handle_ipc_request(
                 message: format!("volume={pct}%"),
             }
         }
+        DaemonRequest::VolumeSet { percent } => {
+            handle_ui_event(rc_coord, UiEvent::SetVolumePercent(percent));
+            let pct = rc_coord.borrow().model.snapshot.audio_volume_percent;
+            DaemonResponse::Ack {
+                message: format!("volume={pct}%"),
+            }
+        }
         DaemonRequest::VolumeMuteToggle => {
             handle_ui_event(rc_coord, UiEvent::ToggleMute);
             let muted = rc_coord.borrow().model.snapshot.audio_muted;
@@ -293,11 +324,79 @@ pub(super) fn handle_ipc_request(
                 message: format!("mic_muted={muted}"),
             }
         }
+        DaemonRequest::SetAudioOveramp { enabled } => {
+            handle_ui_event(rc_coord, UiEvent::SetOveramp(enabled));
+            DaemonResponse::Ack {
+                message: format!("audio_overamp={enabled}"),
+            }
+        }
         DaemonRequest::BrightnessStep { delta } => {
             handle_ui_event(rc_coord, UiEvent::StepBrightness(delta));
             let pct = rc_coord.borrow().model.snapshot.brightness_percent;
             DaemonResponse::Ack {
                 message: format!("brightness={pct}%"),
+            }
+        }
+        DaemonRequest::BrightnessSet { percent } => {
+            handle_ui_event(rc_coord, UiEvent::SetBrightnessPercent(percent));
+            let pct = rc_coord.borrow().model.snapshot.brightness_percent;
+            DaemonResponse::Ack {
+                message: format!("brightness={pct}%"),
+            }
+        }
+        DaemonRequest::SetNightLight { enabled, kelvin } => {
+            handle_ui_event(rc_coord, UiEvent::SetNightLight { enabled, kelvin });
+            let (en, k) = {
+                let g = rc_coord.borrow();
+                (g.model.night_light_enabled, g.model.night_light_kelvin)
+            };
+            DaemonResponse::Ack {
+                message: format!("night_light={en} kelvin={k}"),
+            }
+        }
+        DaemonRequest::ReloadNotificationRules => {
+            rc_coord.borrow_mut().model.reload_notification_rules();
+            DaemonResponse::Ack {
+                message: "notification rules reloaded".to_string(),
+            }
+        }
+        DaemonRequest::ReloadPowerTimers => {
+            let guard = rc_coord.borrow();
+            if !guard.model.ephemeral {
+                guard
+                    .backend
+                    .send(crate::state::BackendCommand::ReloadPowerTimers);
+            }
+            DaemonResponse::Ack {
+                message: "power timers reloaded".to_string(),
+            }
+        }
+        DaemonRequest::ReloadPerformancePolicy => {
+            let guard = rc_coord.borrow();
+            if !guard.model.ephemeral {
+                guard
+                    .backend
+                    .send(crate::state::BackendCommand::ReloadPerformancePolicy);
+            }
+            DaemonResponse::Ack {
+                message: "performance policy reloaded".to_string(),
+            }
+        }
+        DaemonRequest::RecordColorSwatch { r, g, b } => {
+            let guard = rc_coord.borrow();
+            if !guard.model.ephemeral {
+                let json_path = selandia_sys::default_color_swatches_json_path();
+                let _ = selandia_sys::record_picked_color_swatch(
+                    &guard.model.store,
+                    Some(&json_path),
+                    r,
+                    g,
+                    b,
+                    255,
+                );
+            }
+            DaemonResponse::Ack {
+                message: format!("color_swatch=#{r:02X}{g:02X}{b:02X}"),
             }
         }
         DaemonRequest::MediaControl { command } => {
@@ -329,6 +428,9 @@ pub(super) fn handle_ipc_request(
         DaemonRequest::SubscribeEvents => DaemonResponse::Subscribed,
         DaemonRequest::GetStateSnapshot => {
             let mut guard = rc_coord.borrow_mut();
+            if guard.model.brightness_available {
+                guard.model.snapshot.brightness_percent = guard.backend.brightness.get_percent();
+            }
             guard.sync_snapshot_surfaces();
             DaemonResponse::StateSnapshot(Box::new(guard.model.snapshot.clone()))
         }

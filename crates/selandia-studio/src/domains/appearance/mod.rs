@@ -40,6 +40,7 @@ use selandia_ipc::UiLocale;
 
 use crate::domains::{
     DomainCoordinator, SubtabSpec, build_domain_hero, build_subtab_workspace,
+    create_subtab_scroller,
 };
 use crate::runtime::{ActiveThemeConfig, StudioInitialData, StudioRuntime};
 
@@ -106,25 +107,23 @@ impl AppearanceSyncHooks {
             runtime.persist_and_broadcast_theme(&cfg);
         }
     }
-}
 
-fn create_subtab_scroller() -> (gtk4::ScrolledWindow, gtk4::Box) {
-    let scroller = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    scroller.add_css_class("nyx-studio-viewport");
-
-    let page_box = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
-    page_box.set_hexpand(true);
-    page_box.set_margin_top(4);
-    page_box.set_margin_bottom(26);
-    page_box.set_margin_end(6);
-
-    scroller.set_child(Some(&page_box));
-    (scroller, page_box)
+    pub(super) fn sync_rail_style_change(
+        &self,
+        runtime: &StudioRuntime,
+        coord: &DomainCoordinator,
+    ) {
+        let cfg = {
+            let mut guard = runtime.theme_state.borrow_mut();
+            guard.recompute();
+            guard.clone()
+        };
+        self.notifying.set(true);
+        self.apply_ui_updates(&cfg);
+        coord.notify_theme_changed(&cfg);
+        self.notifying.set(false);
+        runtime.persist_and_broadcast_rail_style(&cfg);
+    }
 }
 
 pub(super) fn subtab_labels(loc: UiLocale) -> [(&'static str, &'static str, &'static str); 4] {
@@ -237,6 +236,7 @@ pub fn build_appearance_domain(
         ),
     ];
     let pane = build_subtab_workspace(&subtabs);
+    coord.bind_stack_motion(&pane.stack);
     outer_box.append(&pane.container);
 
     let hooks = AppearanceSyncHooks::new(hero_badge);
@@ -325,6 +325,7 @@ pub fn build_appearance_domain(
                 let mut guard = rt.theme_state.borrow_mut();
                 guard.preset_id = preset_id.to_string();
                 guard.corner_override = None;
+                guard.opacity_override = None;
             }
             hooks_c.sync_theme_change(&rt, &coord_c, false);
         }));
@@ -373,8 +374,8 @@ mod tests {
             .resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
         let badge_zh = themes_presets::format_geometry_badge(&resolved, UiLocale::ZhCn);
         let badge_en = themes_presets::format_geometry_badge(&resolved, UiLocale::EnUs);
-        assert_eq!(badge_zh, "侧栏 48px · 窗口 12px · 卡片 6px");
-        assert_eq!(badge_en, "Rail 48px · Window 12px · Card 6px");
+        assert_eq!(badge_zh, "侧栏 48px · 窗口 12px · 卡片 8px");
+        assert_eq!(badge_en, "Rail 48px · Window 12px · Card 8px");
 
         let clk_zh = identity_account::format_live_clock_preview("Asia/Shanghai", UiLocale::ZhCn);
         let clk_en = identity_account::format_live_clock_preview("UTC", UiLocale::EnUs);

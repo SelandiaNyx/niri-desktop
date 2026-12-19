@@ -15,12 +15,38 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
-use selandia_design::tr;
+use selandia_design::{Rgb, tr};
 use selandia_ipc::{DockEdge, StudioTab, UiLocale};
 use selandia_sys::SystemTelemetrySnapshot;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::state::UiEvent;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MeterSeverity {
+    Normal,
+    Warn,
+    Hot,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MicroMeterPalette {
+    pub accent: Rgb,
+    pub warning: Rgb,
+    pub error: Rgb,
+    pub trough: Rgb,
+}
+
+impl Default for MicroMeterPalette {
+    fn default() -> Self {
+        Self {
+            accent: Rgb::hex("#39c5bb"),
+            warning: Rgb::hex("#ffd166"),
+            error: Rgb::hex("#ff6b8b"),
+            trough: Rgb::hex("#1e2a33"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MonitorKind {
@@ -54,6 +80,9 @@ pub(super) struct MonitorCell {
     pub btn: gtk4::Button,
     pub inner_box: gtk4::Box,
     pub val_label: gtk4::Label,
+    pub meter_bar: gtk4::DrawingArea,
+    pub load_fraction: Rc<Cell<f64>>,
+    pub severity: Rc<Cell<MeterSeverity>>,
     pub alt_mode: Rc<Cell<bool>>,
 }
 
@@ -62,6 +91,7 @@ pub(super) struct TelemetryPod {
     pub container: gtk4::Box,
     pub cells: [MonitorCell; 4],
     latest_telemetry: Rc<RefCell<Option<SystemTelemetrySnapshot>>>,
+    palette: Rc<Cell<MicroMeterPalette>>,
 }
 
 /// Build the 4-cell telemetry pod (`CPU` / `GPU` / `MEM` / `NET`) wired to `ui_tx`.
@@ -72,6 +102,7 @@ pub(super) fn build(
     ui_tx: &UnboundedSender<UiEvent>,
 ) -> TelemetryPod {
     let latest_telemetry = Rc::new(RefCell::new(initial_telemetry));
+    let palette = Rc::new(Cell::new(MicroMeterPalette::default()));
 
     let container = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     container.add_css_class("nyx-telemetry-pod");
@@ -81,6 +112,7 @@ pub(super) fn build(
     let cpu_cell = build_monitor_cell(
         MonitorKind::Cpu,
         &latest_telemetry,
+        &palette,
         current_edge,
         locale,
         ui_tx,
@@ -88,6 +120,7 @@ pub(super) fn build(
     let gpu_cell = build_monitor_cell(
         MonitorKind::Gpu,
         &latest_telemetry,
+        &palette,
         current_edge,
         locale,
         ui_tx,
@@ -95,6 +128,7 @@ pub(super) fn build(
     let mem_cell = build_monitor_cell(
         MonitorKind::Mem,
         &latest_telemetry,
+        &palette,
         current_edge,
         locale,
         ui_tx,
@@ -102,6 +136,7 @@ pub(super) fn build(
     let net_cell = build_monitor_cell(
         MonitorKind::Net,
         &latest_telemetry,
+        &palette,
         current_edge,
         locale,
         ui_tx,
@@ -116,10 +151,24 @@ pub(super) fn build(
         container,
         cells: [cpu_cell, gpu_cell, mem_cell, net_cell],
         latest_telemetry,
+        palette,
     }
 }
 
 impl TelemetryPod {
+    /// Update Cairo micro-meter palette from the active `ResolvedTheme` roles.
+    pub fn sync_palette(&self, accent: Rgb, warning: Rgb, error: Rgb, trough: Rgb) {
+        self.palette.set(MicroMeterPalette {
+            accent,
+            warning,
+            error,
+            trough,
+        });
+        for cell in &self.cells {
+            cell.meter_bar.queue_draw();
+        }
+    }
+
     /// Store the latest telemetry snapshot and re-render all 4 monitor cells.
     pub fn sync(
         &self,
@@ -143,6 +192,7 @@ impl TelemetryPod {
 fn build_monitor_cell(
     kind: MonitorKind,
     latest_telemetry: &Rc<RefCell<Option<SystemTelemetrySnapshot>>>,
+    palette: &Rc<Cell<MicroMeterPalette>>,
     current_edge: &Rc<Cell<DockEdge>>,
     locale: &Rc<Cell<UiLocale>>,
     ui_tx: &UnboundedSender<UiEvent>,
@@ -151,7 +201,7 @@ fn build_monitor_cell(
     btn.add_css_class("nyx-telemetry-cell");
     btn.set_cursor_from_name(Some("pointer"));
 
-    let inner_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    let inner_box = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
     inner_box.set_halign(gtk4::Align::Center);
     inner_box.set_valign(gtk4::Align::Center);
 
@@ -162,8 +212,57 @@ fn build_monitor_cell(
     val_label.add_css_class("nyx-telemetry-val");
     val_label.set_justify(gtk4::Justification::Center);
 
+    let load_fraction = Rc::new(Cell::new(0.0_f64));
+    let severity = Rc::new(Cell::new(MeterSeverity::Normal));
+    let meter_bar = gtk4::DrawingArea::new();
+    meter_bar.set_content_width(24);
+    meter_bar.set_content_height(3);
+    meter_bar.set_halign(gtk4::Align::Center);
+    meter_bar.set_valign(gtk4::Align::Center);
+    meter_bar.set_margin_top(1);
+    {
+        let frac_ref = Rc::clone(&load_fraction);
+        let sev_ref = Rc::clone(&severity);
+        let pal_ref = Rc::clone(palette);
+        meter_bar.set_draw_func(move |_, cr, w, h| {
+            let wf = f64::from(w).max(1.0);
+            let hf = f64::from(h).max(1.0);
+            let r = hf * 0.5;
+            let pal = pal_ref.get();
+            let frac = frac_ref.get().clamp(0.0, 1.0);
+
+            // Recessed pill trough
+            cr.set_source_rgba(
+                f64::from(pal.trough.r) / 255.0,
+                f64::from(pal.trough.g) / 255.0,
+                f64::from(pal.trough.b) / 255.0,
+                0.55,
+            );
+            draw_pill_bar(cr, 0.0, 0.0, wf, hf, r);
+            let _ = cr.fill();
+
+            if frac > 0.01 {
+                let fill_w = (wf * frac).max(hf);
+                let c = match sev_ref.get() {
+                    MeterSeverity::Normal => pal.accent,
+                    MeterSeverity::Warn => pal.warning,
+                    MeterSeverity::Hot => pal.error,
+                };
+                cr.set_source_rgba(
+                    f64::from(c.r) / 255.0,
+                    f64::from(c.g) / 255.0,
+                    f64::from(c.b) / 255.0,
+                    0.95,
+                );
+                draw_pill_bar(cr, 0.0, 0.0, fill_w, hf, r);
+                let _ = cr.fill();
+            }
+        });
+    }
+
     inner_box.append(&tag_label);
     inner_box.append(&val_label);
+    inner_box.append(&meter_bar);
     btn.set_child(Some(&inner_box));
 
     let alt_mode = Rc::new(Cell::new(false));
@@ -172,6 +271,9 @@ fn build_monitor_cell(
         btn: btn.clone(),
         inner_box,
         val_label,
+        meter_bar,
+        load_fraction,
+        severity,
         alt_mode: Rc::clone(&alt_mode),
     };
 
@@ -209,6 +311,28 @@ fn build_monitor_cell(
 
     // Intentionally attach NO scroll controller so scroll wheel has zero effect.
     cell
+}
+
+fn draw_pill_bar(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    let rad = r.min(w * 0.5).min(h * 0.5);
+    cr.new_sub_path();
+    cr.arc(x + w - rad, y + rad, rad, -std::f64::consts::FRAC_PI_2, 0.0);
+    cr.arc(x + w - rad, y + h - rad, rad, 0.0, std::f64::consts::FRAC_PI_2);
+    cr.arc(
+        x + rad,
+        y + h - rad,
+        rad,
+        std::f64::consts::FRAC_PI_2,
+        std::f64::consts::PI,
+    );
+    cr.arc(
+        x + rad,
+        y + rad,
+        rad,
+        std::f64::consts::PI,
+        std::f64::consts::PI * 1.5,
+    );
+    cr.close_path();
 }
 
 fn format_compact_rate(bytes_per_sec: u64) -> String {
@@ -262,12 +386,17 @@ fn render_monitor_cell(
     }
     cell.btn.remove_css_class("warn");
     cell.btn.remove_css_class("hot");
+    cell.meter_bar.set_visible(!horizontal);
+
+    let mut next_frac = 0.0_f64;
+    let mut next_sev = MeterSeverity::Normal;
 
     match cell.kind {
         MonitorKind::Cpu => {
             if let Some(tele) = telemetry {
                 let pct = tele.cpu.usage_percent.clamp(0.0, 100.0);
                 let temp = tele.cpu.package_temp_c;
+                next_frac = f64::from(pct) / 100.0;
                 let text = if alt {
                     temp.map(|t| format!("{t:.0}°C"))
                         .unwrap_or_else(|| "--°C".to_string())
@@ -278,8 +407,10 @@ fn render_monitor_cell(
 
                 if pct >= 90.0 || temp.is_some_and(|t| t >= 85.0) {
                     cell.btn.add_css_class("hot");
+                    next_sev = MeterSeverity::Hot;
                 } else if pct >= 75.0 || temp.is_some_and(|t| t >= 70.0) {
                     cell.btn.add_css_class("warn");
+                    next_sev = MeterSeverity::Warn;
                 }
 
                 let temp_str = temp
@@ -307,6 +438,7 @@ fn render_monitor_cell(
             if let Some(gpu) = telemetry.and_then(SystemTelemetrySnapshot::primary_gpu) {
                 let pct = gpu.busy_percent.clamp(0.0, 100.0);
                 let temp = gpu.pkg_temp_c;
+                next_frac = f64::from(pct) / 100.0;
                 let text = if alt {
                     temp.map(|t| format!("{t:.0}°C"))
                         .unwrap_or_else(|| "--°C".to_string())
@@ -317,8 +449,10 @@ fn render_monitor_cell(
 
                 if pct >= 90.0 || temp.is_some_and(|t| t >= 80.0) {
                     cell.btn.add_css_class("hot");
+                    next_sev = MeterSeverity::Hot;
                 } else if pct >= 75.0 || temp.is_some_and(|t| t >= 65.0) {
                     cell.btn.add_css_class("warn");
+                    next_sev = MeterSeverity::Warn;
                 }
 
                 let temp_str = temp
@@ -346,6 +480,7 @@ fn render_monitor_cell(
             if let Some(tele) = telemetry {
                 let pct = tele.memory.usage_percent.clamp(0.0, 100.0);
                 let temp = tele.memory_temp_c();
+                next_frac = f64::from(pct) / 100.0;
                 let used_gib = tele.memory.used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
                 let total_gib = tele.memory.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
                 let text = if alt {
@@ -358,8 +493,10 @@ fn render_monitor_cell(
 
                 if pct >= 90.0 || temp.is_some_and(|t| t >= 70.0) {
                     cell.btn.add_css_class("hot");
+                    next_sev = MeterSeverity::Hot;
                 } else if pct >= 80.0 || temp.is_some_and(|t| t >= 55.0) {
                     cell.btn.add_css_class("warn");
+                    next_sev = MeterSeverity::Warn;
                 }
 
                 let temp_str = temp
@@ -387,6 +524,13 @@ fn render_monitor_cell(
             if let Some(tele) = telemetry {
                 let rx = tele.network.rx_bytes_per_sec;
                 let tx = tele.network.tx_bytes_per_sec;
+                let peak = rx.max(tx);
+                // Log-scaled throughput meter: 1 KB/s -> ~0.18, 1 MB/s -> ~0.55, 100 MB/s -> ~0.92.
+                next_frac = if peak == 0 {
+                    0.0
+                } else {
+                    ((peak as f64).log10() / 8.5).clamp(0.08, 1.0)
+                };
                 let ip = tele.network.ipv4.as_deref();
                 let text = if alt {
                     match ip {
@@ -428,5 +572,11 @@ fn render_monitor_cell(
                 )));
             }
         }
+    }
+
+    if (cell.load_fraction.get() - next_frac).abs() > 0.005 || cell.severity.get() != next_sev {
+        cell.load_fraction.set(next_frac);
+        cell.severity.set(next_sev);
+        cell.meter_bar.queue_draw();
     }
 }

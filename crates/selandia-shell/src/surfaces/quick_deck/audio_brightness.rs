@@ -291,10 +291,11 @@ impl AudioBrightnessSection {
                 "Open Studio Master Volume & Device Control",
             ),
         );
-        set_accessible_tooltip(
-            &self.night_light_btn,
-            tr(loc, "切换 4200K 硬件护眼夜览", "Toggle 4200K Night Light"),
-        );
+        let nl_tip = match loc {
+            UiLocale::ZhCn => format!("切换 {}K 硬件护眼夜览", model.night_light_kelvin),
+            UiLocale::EnUs => format!("Toggle {}K Night Light", model.night_light_kelvin),
+        };
+        set_accessible_tooltip(&self.night_light_btn, &nl_tip);
         set_accessible_tooltip(
             &self.display_studio_btn,
             tr(

@@ -354,7 +354,15 @@ mod tests {
         assert_eq!(
             parse_cli_request(["perf-set", "gaming", "manual"]).unwrap(),
             DaemonRequest::PerfSet {
-                mode: PerfMode::Gaming
+                mode: PerfMode::Gaming,
+                auto_enabled: Some(false),
+            }
+        );
+        assert_eq!(
+            parse_cli_request(["perf-set", "balanced", "auto"]).unwrap(),
+            DaemonRequest::PerfSet {
+                mode: PerfMode::Balanced,
+                auto_enabled: Some(true),
             }
         );
         assert_eq!(
@@ -363,7 +371,7 @@ mod tests {
         );
         assert_eq!(
             parse_cli_request(["perf-restore-auto"]).unwrap(),
-            DaemonRequest::PerfToggleAuto
+            DaemonRequest::PerfSetAuto { enabled: true }
         );
         assert_eq!(
             parse_cli(["perf-status"]).unwrap().command,
@@ -425,6 +433,8 @@ mod tests {
                 locale: Some(UiLocale::EnUs),
                 opacity_override: Some(0.90),
                 font_scale: Some(1.10),
+                reduced_motion: None,
+                clear_opacity_override: false,
             }
         );
         assert_eq!(
@@ -1289,7 +1299,7 @@ mod tests {
             assert_eq!(snap.snapshot.brightness_percent, expected_bright);
         }
 
-        // 3. Protocol mismatch / daemon Error in `volume set` fails closed (never silently delta=0)
+        // 3. Daemon Error in `volume set` fails closed cleanly
         let unique = std::env::temp_dir().join(format!(
             "selandia-ctl-set-err-{}",
             std::process::id()
@@ -1300,16 +1310,17 @@ mod tests {
         let (ev_tx, _) = tokio::sync::broadcast::channel::<selandia_ipc::DaemonEvent>(4);
         let listener = selandia_ipc::bind_unix_listener(&bad_sock).await.unwrap();
         let bad_srv = selandia_ipc::spawn_ipc_server(listener, ev_tx, |_req| async {
-            selandia_ipc::DaemonResponse::Ack {
-                message: "wrong variant".into(),
+            selandia_ipc::DaemonResponse::Error {
+                code: selandia_ipc::ErrorCode::SubsystemUnavailable,
+                message: "audio unavailable".into(),
             }
         });
         let mut bad_inv = parse_cli(["--json", "volume", "set", "60"]).unwrap();
         bad_inv.socket_path = Some(bad_sock);
         let err = execute_invocation(bad_inv)
             .await
-            .expect_err("non-StateSnapshot response must fail closed");
-        assert!(matches!(err, CtlError::Ipc { .. }));
+            .expect_err("daemon Error response must fail closed");
+        assert!(matches!(err, CtlError::Daemon { .. }));
 
         bad_srv.abort();
         let _ = std::fs::remove_dir_all(&unique);
@@ -1520,5 +1531,60 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn absolute_volume_brightness_and_zh_ack_localization_match_daemon_strings() {
+        assert_eq!(
+            parse_cli_request(["volume", "set", "65"]).unwrap(),
+            DaemonRequest::VolumeSet { percent: 65 }
+        );
+        assert_eq!(
+            parse_cli_request(["brightness", "set", "40"]).unwrap(),
+            DaemonRequest::BrightnessSet { percent: 40 }
+        );
+        assert_eq!(
+            parse_cli_request(["reload"]).unwrap(),
+            DaemonRequest::reload_theme_simple(None, None)
+        );
+        assert_eq!(
+            parse_cli_request(["theme-reload", "--reduced-motion", "--clear-opacity"]).unwrap(),
+            DaemonRequest::ReloadTheme {
+                preset: None,
+                dark: None,
+                eye_care: None,
+                corner_profile: None,
+                rail_edge: None,
+                locale: None,
+                opacity_override: None,
+                font_scale: None,
+                reduced_motion: Some(true),
+                clear_opacity_override: true,
+            }
+        );
+
+        for (raw_ack, expected_not_generic) in [
+            ("session lock dispatched", "会话已锁定"),
+            ("ocr_dispatched", "已启动选区屏幕识字"),
+            ("screen_record_toggled", "已切换硬件屏幕录制状态"),
+            ("rail_style=floating_islands telemetry=true", "多段悬浮岛"),
+            ("wallpaper display updated", "壁纸显示参数"),
+        ] {
+            let rendered = format_response_human(
+                &DaemonResponse::Ack {
+                    message: raw_ack.to_string(),
+                },
+                UiLocale::ZhCn,
+                Duration::from_millis(1),
+            );
+            assert!(
+                rendered.contains(expected_not_generic),
+                "expected localized zh_CN ack containing '{expected_not_generic}' for '{raw_ack}', got '{rendered}'"
+            );
+            assert!(
+                validate_single_language_copy(UiLocale::ZhCn, &rendered).is_ok(),
+                "zh_CN ack failed single-language copy check: {rendered}"
+            );
+        }
     }
 }

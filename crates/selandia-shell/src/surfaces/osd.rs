@@ -17,8 +17,17 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::state::UiEvent;
 use crate::surfaces::{
-    init_layer_window, notification_bell_icon_name, perf_mode_icon_name, wallpaper_icon_name,
+    init_layer_window, notification_bell_icon_name, perf_mode_icon_name, resolve_monitor_height_px,
+    wallpaper_icon_name,
 };
+
+/// Compute bottom-center offset for `Micro-OSD` proportionally to active monitor height so the
+/// pill breathes cleanly above the bottom edge from `720p` through `4K`.
+pub(crate) fn compute_osd_bottom_margin(monitor_height_px: i32) -> i32 {
+    ((f64::from(monitor_height_px.max(600))) * 0.06)
+        .round()
+        .clamp(44.0, 72.0) as i32
+}
 use crate::wayland_bridge::{apply_empty_input_region, install_click_through_guard};
 
 const OSD_TIMEOUT_MS: u64 = 1400;
@@ -58,7 +67,10 @@ impl MicroOsdSurface {
         if gtk4_layer_shell::is_supported() {
             window.set_exclusive_zone(0);
             window.set_anchor(Edge::Bottom, true);
-            window.set_margin(Edge::Bottom, 64);
+            window.set_margin(
+                Edge::Bottom,
+                compute_osd_bottom_margin(resolve_monitor_height_px()),
+            );
         }
 
         let outer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -115,7 +127,7 @@ impl MicroOsdSurface {
         title_label.set_halign(gtk4::Align::Start);
         title_label.set_ellipsize(pango::EllipsizeMode::End);
         title_label.set_single_line_mode(true);
-        title_label.set_max_width_chars(24);
+        title_label.set_max_width_chars(28);
 
         let level_bar = gtk4::LevelBar::for_interval(0.0, 1.0);
         level_bar.add_css_class("nyx-osd-level");
@@ -164,6 +176,16 @@ impl MicroOsdSurface {
 
     pub fn set_reduced_motion(&self, reduced: bool) {
         self.reduced_motion.set(reduced);
+    }
+
+    /// Re-synchronize `Micro-OSD` bottom offset to the active monitor's logical height.
+    pub fn sync_monitor_placement(&self) {
+        if gtk4_layer_shell::is_supported() {
+            self.window.set_margin(
+                Edge::Bottom,
+                compute_osd_bottom_margin(resolve_monitor_height_px()),
+            );
+        }
     }
 
     fn unmap_fade_ms(&self) -> u64 {
@@ -367,11 +389,12 @@ impl MicroOsdSurface {
                 } else {
                     "media-playback-pause-symbolic"
                 }));
-                self.title_label.set_text(if artist.is_empty() {
-                    title
-                } else {
-                    artist
-                });
+                let display_title = match (title.trim(), artist.trim()) {
+                    ("", a) => a.to_string(),
+                    (t, "") => t.to_string(),
+                    (t, a) => format!("{t} · {a}"),
+                };
+                self.title_label.set_text(&display_title);
                 self.level_bar.set_visible(false);
                 self.value_label.set_width_chars(-1);
                 self.value_label.set_text(if *playing {

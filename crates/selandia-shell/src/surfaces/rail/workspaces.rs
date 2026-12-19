@@ -212,21 +212,27 @@ impl WorkspacesSection {
         };
 
         for ws in list {
+            let is_active = ws.is_focused || ws.is_active;
+            let is_occupied = ws.active_window_id.is_some();
+            let is_empty = !is_active && !is_occupied && !ws.is_urgent;
+
             let btn = gtk4::Button::new();
             btn.add_css_class("nyx-rail-workspace");
             if horizontal {
-                btn.set_size_request(-1, dims.cell_dim);
+                btn.set_size_request(if is_empty { 22 } else { -1 }, dims.cell_dim);
             } else {
-                btn.set_size_request(dims.cell_dim, -1);
+                btn.set_size_request(dims.cell_dim, if is_empty { 20 } else { -1 });
             }
             if !connected {
                 btn.add_css_class("disconnected");
             }
             btn.set_cursor_from_name(Some("pointer"));
-            if ws.is_focused || ws.is_active {
+            if is_active {
                 btn.add_css_class("active");
-            } else if ws.active_window_id.is_some() {
+            } else if is_occupied {
                 btn.add_css_class("occupied");
+            } else {
+                btn.add_css_class("empty");
             }
             if ws.is_urgent {
                 btn.add_css_class("urgent");
@@ -242,16 +248,26 @@ impl WorkspacesSection {
             );
             pill_box.set_halign(gtk4::Align::Center);
             pill_box.set_valign(gtk4::Align::Center);
-            if horizontal {
+            if horizontal && !is_empty {
                 pill_box.set_margin_start(6);
                 pill_box.set_margin_end(6);
             }
 
-            let num_lbl = gtk4::Label::new(Some(&format!("{:02}", ws.idx)));
-            num_lbl.add_css_class("nyx-workspace-index");
-            pill_box.append(&num_lbl);
+            if is_empty {
+                // Minimalist micro-dot for empty workspaces keeps the Navigation Island compact
+                // so more wallpaper breathes cleanly along the monitor edge.
+                let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+                dot.add_css_class("nyx-ws-dot");
+                dot.set_halign(gtk4::Align::Center);
+                dot.set_valign(gtk4::Align::Center);
+                pill_box.append(&dot);
+            } else {
+                let num_lbl = gtk4::Label::new(Some(&format!("{:02}", ws.idx)));
+                num_lbl.add_css_class("nyx-workspace-index");
+                pill_box.append(&num_lbl);
+            }
 
-            if ws.is_focused || ws.is_active {
+            if is_active {
                 let pips = model.niri.workspace_column_pips(ws.id);
                 let total_cols = pips.total_columns.clamp(1, 5);
                 let focused_col = pips.focused_column.unwrap_or(1).clamp(1, total_cols);

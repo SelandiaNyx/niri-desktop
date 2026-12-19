@@ -28,7 +28,7 @@ use selandia_sys::{
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::layout_reflow::RailCellDims;
-use super::{present_rail_popover, retire_existing_popover};
+use super::{ActiveRailPopoverSlot, present_rail_popover, retire_existing_popover};
 use crate::state::{ShellModel, UiEvent};
 use crate::surfaces::{clear_box_children, resolve_first_available_icon};
 
@@ -72,7 +72,7 @@ impl TraySection {
         &self,
         model: &ShellModel,
         rail_w: i32,
-        active_popover: &Rc<RefCell<Option<gtk4::Popover>>>,
+        active_popover: &ActiveRailPopoverSlot,
     ) {
         if active_popover.borrow().is_some() {
             return;
@@ -108,7 +108,11 @@ impl TraySection {
         clear_box_children(&self.tray_box);
         self.tray_buttons.borrow_mut().clear();
 
-        if model.tray_items.is_empty() {
+        let has_visible_items = model
+            .tray_items
+            .iter()
+            .any(|item| item.status != SniItemStatus::Passive);
+        if !has_visible_items {
             self.tray_box.set_visible(false);
             return;
         }
@@ -156,6 +160,8 @@ impl TraySection {
                             let _ = tx.send(UiEvent::TrayFetchMenu {
                                 registered_id: rid.clone(),
                                 menu_path: path.clone(),
+                                x,
+                                y,
                             });
                         } else {
                             let _ = tx.send(UiEvent::TrayContextMenu {
@@ -201,13 +207,15 @@ impl TraySection {
                 let right = gtk4::GestureClick::new();
                 right.set_button(3);
                 right.connect_released(move |_, _, lx, ly| {
+                    let (x, y) = tray_anchor_coords(&btn_ref, Some((lx, ly)));
                     if let Some(ref path) = mp {
                         let _ = tx.send(UiEvent::TrayFetchMenu {
                             registered_id: rid.clone(),
                             menu_path: path.clone(),
+                            x,
+                            y,
                         });
                     } else {
-                        let (x, y) = tray_anchor_coords(&btn_ref, Some((lx, ly)));
                         let _ = tx.send(UiEvent::TrayContextMenu {
                             registered_id: rid.clone(),
                             x,
@@ -261,7 +269,7 @@ impl TraySection {
         root: &TrayMenuNode,
         locale: UiLocale,
         rail_window: &gtk4::ApplicationWindow,
-        active_popover: &Rc<RefCell<Option<gtk4::Popover>>>,
+        active_popover: &ActiveRailPopoverSlot,
     ) {
         let Some(anchor_btn) = self.tray_buttons.borrow().get(registered_id).cloned() else {
             return;

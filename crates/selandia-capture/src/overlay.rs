@@ -1,6 +1,13 @@
 //! Frozen-frame fullscreen GTK4 + `gtk4-layer-shell` interactive capture & annotation overlay
 //! (`namespace = "selandia-capture"`, `Layer::Overlay`, `KeyboardMode::Exclusive`) plus standalone
 //! image editor (`selandia-capture edit <FILE>`).
+//!
+//! Owns interactive pointer/keyboard gestures, Spatial Glass v2 Cairo/PangoCairo HUD rendering
+//! (CJK-safe Pango layouts with `"tnum" 1` tabular readouts, `CornerProfile`-aware resize handles,
+//! polarity-aware dimmed scrims, and Liquid Glass specular top rims), floating toolbar controls
+//! with native pointer cursors, and strict single-language (`zh_CN` / `en_US`) UI copy.
+//! Does NOT own screencopy transport (`selandia-wayland`), CSS generation (`theme.rs`), or vector
+//! redaction kernels (`annotations.rs`).
 
 use std::cell::RefCell;
 use std::f64::consts::PI;
@@ -8,15 +15,18 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use cairo::{Context, ImageSurface, Operator};
+use cairo::{Context, ImageSurface, LinearGradient, Operator};
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use pango::Weight;
+use selandia_design::{CornerProfile, ResolvedTheme, Rgb, UiLocale, WCAG_AA_NORMAL};
 use selandia_wayland::{CaptureRegion, CapturedFrame};
 
 use crate::annotations::{
     ANNOTATION_SWATCHES, AnnotationDocument, AnnotationShape, Point, RedactionMode, Rgba,
-    STROKE_WIDTH_PRESETS, ToolKind, build_redacted_base_surface, paint_annotation_shape,
-    paint_selection_highlight, render_annotated_surface, rounded_rect_path,
+    STROKE_WIDTH_PRESETS, ToolKind, build_redacted_base_surface, create_pango_layout_styled,
+    localized_swatch_label, paint_annotation_shape, paint_selection_highlight,
+    render_annotated_surface, rounded_rect_path, show_pango_layout,
 };
 use crate::cli::{CaptureResult, DimensionsJson, GeometryJson, RegionArgs, SaveTarget};
 use crate::error::CaptureError;
@@ -308,12 +318,9 @@ pub fn run_edit_window(
     let accent_rgba = Rgba::from_design_rgb(capture_theme.theme.roles.accent);
 
     let win = gtk4::Window::new();
-    let title = format!(
-        "Selandia Capture — {}",
-        file_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("Edit")
+    let title = edit_window_title(
+        capture_theme.locale,
+        file_path.file_name().and_then(|n| n.to_str()),
     );
     win.set_title(Some(&title));
     win.set_default_size((img_w + 80).clamp(920, 1800), (img_h + 140).clamp(620, 1100));
@@ -388,6 +395,231 @@ fn resolve_gdk_monitor(display: &gdk4::Display, connector: Option<&str>) -> Opti
 }
 
 // ============================================================================
+// Strict Single-Language UI Copy Helpers (`ZhCn` / `EnUs`)
+// ============================================================================
+
+fn edit_window_title(locale: UiLocale, file_name: Option<&str>) -> String {
+    match (locale, file_name.filter(|s| !s.trim().is_empty())) {
+        (UiLocale::ZhCn, Some(name)) => format!("Selandia 截图编辑 — {name}"),
+        (UiLocale::ZhCn, None) => "Selandia 截图编辑".to_string(),
+        (UiLocale::EnUs, Some(name)) => format!("Selandia Capture — {name}"),
+        (UiLocale::EnUs, None) => "Selandia Capture — Edit".to_string(),
+    }
+}
+
+fn tool_button_tooltip(tool: ToolKind, locale: UiLocale) -> String {
+    match locale {
+        UiLocale::ZhCn => match tool {
+            ToolKind::Select => "选择与移动标注",
+            ToolKind::Rectangle => "矩形框选标注",
+            ToolKind::Ellipse => "椭圆标注",
+            ToolKind::Arrow => "箭头标注",
+            ToolKind::Pen => "自由画笔",
+            ToolKind::Highlighter => "荧光笔高亮",
+            ToolKind::Pixelate => "马赛克隐私打码",
+            ToolKind::Blur => "模糊隐私打码",
+            ToolKind::Callout => "编号气泡标注",
+            ToolKind::Text => "文字标注",
+        }
+        .to_string(),
+        UiLocale::EnUs => format!("{} ({})", tool.label(false), tool.shortcut_key()),
+    }
+}
+
+fn format_ocr_language_label(lang_spec: &str, locale: UiLocale) -> String {
+    match (locale, lang_spec.trim()) {
+        (UiLocale::ZhCn, "chi_sim+eng") => "中英双语".to_string(),
+        (UiLocale::ZhCn, "chi_sim") => "简体中文".to_string(),
+        (UiLocale::ZhCn, "chi_tra") => "繁体中文".to_string(),
+        (UiLocale::ZhCn, "eng") => "英文".to_string(),
+        (UiLocale::ZhCn, "jpn") => "日文".to_string(),
+        (UiLocale::ZhCn, _) => "自动语言".to_string(),
+        (UiLocale::EnUs, "chi_sim+eng") => "Chinese + English".to_string(),
+        (UiLocale::EnUs, "chi_sim") => "Simplified Chinese".to_string(),
+        (UiLocale::EnUs, "chi_tra") => "Traditional Chinese".to_string(),
+        (UiLocale::EnUs, "eng") => "English".to_string(),
+        (UiLocale::EnUs, "jpn") => "Japanese".to_string(),
+        (UiLocale::EnUs, other) if !other.is_empty() => other.to_string(),
+        (UiLocale::EnUs, _) => "Auto".to_string(),
+    }
+}
+
+fn format_ocr_result_toast(
+    locale: UiLocale,
+    char_count: usize,
+    lang_spec: &str,
+    copied_to_clipboard: bool,
+) -> String {
+    let lang = format_ocr_language_label(lang_spec, locale);
+    match locale {
+        UiLocale::ZhCn => {
+            if char_count == 0 {
+                format!("未识别到文字（{lang}）")
+            } else if copied_to_clipboard {
+                format!("OCR 已复制 {char_count} 字（{lang}）")
+            } else {
+                format!("OCR 已识别 {char_count} 字，剪贴板不可用")
+            }
+        }
+        UiLocale::EnUs => {
+            if char_count == 0 {
+                format!("No text recognized ({lang})")
+            } else if copied_to_clipboard {
+                format!("OCR copied {char_count} chars ({lang})")
+            } else {
+                format!("OCR recognized {char_count} chars (clipboard unavailable)")
+            }
+        }
+    }
+}
+
+fn format_ocr_render_error_toast(locale: UiLocale) -> &'static str {
+    match locale {
+        UiLocale::ZhCn => "OCR 图像渲染失败，请重试",
+        UiLocale::EnUs => "OCR image render failed",
+    }
+}
+
+fn format_ocr_error_toast(locale: UiLocale, err: &CaptureError) -> String {
+    match locale {
+        UiLocale::ZhCn => match err {
+            CaptureError::MissingTool(tool) => match tool.as_str() {
+                "tesseract" | "wl-copy" => format!("未检测到 {tool}，请先安装后重试"),
+                _ => "缺少必需系统工具，请安装后重试".to_string(),
+            },
+            CaptureError::CommandFailed(_) => "OCR 识别进程执行失败，请检查语言包".to_string(),
+            CaptureError::Io(_) => "OCR 读写异常，请稍后重试".to_string(),
+            CaptureError::Image(_)
+            | CaptureError::Cairo(_)
+            | CaptureError::CairoBorrow(_)
+            | CaptureError::CairoIo(_) => "OCR 图像渲染失败，请重试".to_string(),
+            _ => "OCR 文字识别失败，请重试".to_string(),
+        },
+        UiLocale::EnUs => match err {
+            CaptureError::MissingTool(tool) => format!("Missing required tool: {tool}"),
+            CaptureError::CommandFailed(_) => {
+                "OCR recognition failed; check Tesseract language packs".to_string()
+            }
+            CaptureError::Io(_) => "OCR I/O error; please retry".to_string(),
+            CaptureError::Image(_)
+            | CaptureError::Cairo(_)
+            | CaptureError::CairoBorrow(_)
+            | CaptureError::CairoIo(_) => "OCR image render failed".to_string(),
+            _ => format!("OCR error: {err}"),
+        },
+    }
+}
+
+fn selecting_mode_badge(locale: UiLocale, annotate: bool, ocr: bool) -> &'static str {
+    if annotate {
+        match locale {
+            UiLocale::ZhCn => {
+                "标注模式 · 点击吸附窗口或拖拽选区 · Ctrl+A 切换 · Alt 自由选区 · Esc 取消"
+            }
+            UiLocale::EnUs => {
+                "Annotate · Click: Snap Window · Drag: Region · A: Toggle · Alt: Free · Esc"
+            }
+        }
+    } else if ocr {
+        match locale {
+            UiLocale::ZhCn => "OCR 识别模式 · 点击窗口或拖拽文字区域 · Esc 取消",
+            UiLocale::EnUs => "OCR Mode · Click Window or Drag Text Region · Esc: Cancel",
+        }
+    } else {
+        match locale {
+            UiLocale::ZhCn => {
+                "点击吸附窗口或拖拽选区 · Ctrl+A 标注 · Ctrl+O 识别文字 · Alt 自由选区 · Esc 取消"
+            }
+            UiLocale::EnUs => {
+                "Click: Snap Window · Drag: Region · A: Annotate · O: OCR · Alt: Free · Esc"
+            }
+        }
+    }
+}
+
+fn format_selection_hud_text(
+    hovered_label: Option<&str>,
+    logical_w: u32,
+    logical_h: u32,
+    phys_w: u32,
+    phys_h: u32,
+) -> String {
+    if let Some(label) = hovered_label {
+        let title_short: String = label.chars().take(28).collect();
+        format!("{title_short} · {phys_w}×{phys_h}px")
+    } else {
+        format!("{logical_w}×{logical_h} ({phys_w}×{phys_h}px)")
+    }
+}
+
+/// Enumerate every user-facing UI string emitted by `selandia-capture`'s overlay and toolbar so
+/// automated tests can verify strict single-language purity in both `ZhCn` and `EnUs`.
+pub fn collect_capture_ui_copy(locale: UiLocale) -> Vec<String> {
+    let is_zh = matches!(locale, UiLocale::ZhCn);
+    let mut strings = vec![
+        edit_window_title(locale, None),
+        if is_zh {
+            "输入标注文字，Enter 确认"
+        } else {
+            "Type annotation, press Enter"
+        }
+        .to_string(),
+        if is_zh { "主题强调色" } else { "Theme Accent" }.to_string(),
+        if is_zh { "切换线条粗细" } else { "Cycle stroke width" }.to_string(),
+        if is_zh { "撤销 (Ctrl+Z)" } else { "Undo (Ctrl+Z)" }.to_string(),
+        if is_zh { "重做 (Ctrl+Y)" } else { "Redo (Ctrl+Y)" }.to_string(),
+        "OCR".to_string(),
+        if is_zh {
+            "离线文字识别并复制到剪贴板 (Ctrl+O)"
+        } else {
+            "Offline OCR to clipboard (Ctrl+O)"
+        }
+        .to_string(),
+        if is_zh { "复制" } else { "Copy" }.to_string(),
+        if is_zh {
+            "复制 PNG 到剪贴板 (Ctrl+C / Enter)"
+        } else {
+            "Copy PNG to clipboard (Ctrl+C / Enter)"
+        }
+        .to_string(),
+        if is_zh { "保存" } else { "Save" }.to_string(),
+        if is_zh {
+            "原子保存 PNG (Ctrl+S)"
+        } else {
+            "Save PNG atomically (Ctrl+S)"
+        }
+        .to_string(),
+        if is_zh { "取消 (Esc)" } else { "Cancel (Esc)" }.to_string(),
+        if is_zh { "已开启标注模式" } else { "Annotate mode ON" }.to_string(),
+        if is_zh { "已切换即时截图" } else { "Instant capture mode" }.to_string(),
+        if is_zh { "已开启 OCR 文字识别" } else { "OCR mode ON" }.to_string(),
+        if is_zh { "已关闭 OCR 模式" } else { "OCR mode OFF" }.to_string(),
+        selecting_mode_badge(locale, false, false).to_string(),
+        selecting_mode_badge(locale, true, false).to_string(),
+        selecting_mode_badge(locale, false, true).to_string(),
+        format_selection_hud_text(None, 1280, 720, 1600, 900),
+        format_ocr_render_error_toast(locale).to_string(),
+        format_ocr_result_toast(locale, 0, "chi_sim+eng", false),
+        format_ocr_result_toast(locale, 42, "chi_sim+eng", true),
+        format_ocr_result_toast(locale, 42, "eng", false),
+        format_ocr_error_toast(locale, &CaptureError::MissingTool("tesseract".into())),
+        format_ocr_error_toast(locale, &CaptureError::MissingTool("wl-copy".into())),
+        format_ocr_error_toast(locale, &CaptureError::CommandFailed("exit 1".into())),
+        format_ocr_error_toast(locale, &CaptureError::Image("decode".into())),
+    ];
+
+    for tool in ToolKind::ALL {
+        strings.push(tool.label(is_zh).to_string());
+        strings.push(tool_button_tooltip(tool, locale));
+    }
+    for (idx, (en_name, _)) in ANNOTATION_SWATCHES.iter().enumerate() {
+        strings.push(localized_swatch_label(idx, en_name, is_zh));
+    }
+
+    strings
+}
+
+// ============================================================================
 // Unified GTK4 Overlay Canvas, Toolbar, Swatches, Input Controllers & Actions
 // ============================================================================
 
@@ -396,6 +628,7 @@ fn run_overlay_ui(
     state: Rc<RefCell<CaptureSessionState>>,
     capture_theme: CaptureTheme,
 ) -> Result<CaptureResult, CaptureError> {
+    let locale = capture_theme.locale;
     let is_zh = capture_theme.is_zh();
     let main_loop = glib::MainLoop::new(None, false);
 
@@ -404,6 +637,9 @@ fn run_overlay_ui(
     canvas.set_hexpand(true);
     canvas.set_vexpand(true);
     canvas.set_can_focus(true);
+    if state.borrow().phase == OverlayPhase::Selecting {
+        canvas.set_cursor_from_name(Some("crosshair"));
+    }
     root_overlay.set_child(Some(&canvas));
 
     // Toast notification pill (top-center).
@@ -458,11 +694,8 @@ fn run_overlay_ui(
     for tool in ToolKind::ALL {
         let btn = gtk4::Button::with_label(tool.icon_glyph());
         btn.add_css_class("nyx-capture-tool");
-        btn.set_tooltip_text(Some(&format!(
-            "{} ({})",
-            tool.label(is_zh),
-            tool.shortcut_key()
-        )));
+        btn.set_cursor_from_name(Some("pointer"));
+        btn.set_tooltip_text(Some(&tool_button_tooltip(tool, locale)));
         if state.borrow().tool == tool {
             btn.add_css_class("active");
         }
@@ -486,21 +719,22 @@ fn run_overlay_ui(
 
     append_toolbar_sep(&toolbar);
 
-    // Populate color swatch buttons (active theme accent + curated palette).
+    // Populate color swatch buttons (active theme accent + curated localized palette).
     let swatch_buttons: Rc<RefCell<Vec<(Rgba, gtk4::Button)>>> = Rc::new(RefCell::new(Vec::new()));
     let mut palette: Vec<(String, Rgba)> = vec![(
         if is_zh { "主题强调色" } else { "Theme Accent" }.to_string(),
         Rgba::from_design_rgb(capture_theme.theme.roles.accent),
     )];
-    for (name, c) in ANNOTATION_SWATCHES {
+    for (idx, (en_name, c)) in ANNOTATION_SWATCHES.iter().copied().enumerate() {
         if !palette.iter().any(|(_, existing)| *existing == c) {
-            palette.push((name.to_string(), c));
+            palette.push((localized_swatch_label(idx, en_name, is_zh), c));
         }
     }
 
     for (idx, (name, swatch_rgba)) in palette.into_iter().take(7).enumerate() {
         let btn = gtk4::Button::new();
         btn.add_css_class("nyx-capture-swatch");
+        btn.set_cursor_from_name(Some("pointer"));
         btn.set_tooltip_text(Some(&name));
         let swatch_css = gtk4::CssProvider::new();
         swatch_css.load_from_string(&format!(
@@ -534,6 +768,7 @@ fn run_overlay_ui(
     // Stroke thickness cycle button (S / M / L / XL).
     let stroke_btn = gtk4::Button::with_label("4px");
     stroke_btn.add_css_class("nyx-capture-tool");
+    stroke_btn.set_cursor_from_name(Some("pointer"));
     stroke_btn.set_tooltip_text(Some(if is_zh {
         "切换线条粗细"
     } else {
@@ -559,6 +794,7 @@ fn run_overlay_ui(
     // Undo / Redo buttons.
     let undo_btn = gtk4::Button::with_label("↶");
     undo_btn.add_css_class("nyx-capture-tool");
+    undo_btn.set_cursor_from_name(Some("pointer"));
     undo_btn.set_tooltip_text(Some(if is_zh { "撤销 (Ctrl+Z)" } else { "Undo (Ctrl+Z)" }));
     {
         let st_c = Rc::clone(&state);
@@ -575,6 +811,7 @@ fn run_overlay_ui(
 
     let redo_btn = gtk4::Button::with_label("↷");
     redo_btn.add_css_class("nyx-capture-tool");
+    redo_btn.set_cursor_from_name(Some("pointer"));
     redo_btn.set_tooltip_text(Some(if is_zh { "重做 (Ctrl+Y)" } else { "Redo (Ctrl+Y)" }));
     {
         let st_c = Rc::clone(&state);
@@ -600,8 +837,8 @@ fn run_overlay_ui(
                 let st = st_c.borrow();
                 match st.render_final_png() {
                     Ok((b, _, _)) => (b, st.ocr_lang.clone()),
-                    Err(e) => {
-                        toast_c(&format!("OCR render failed: {e}"));
+                    Err(_e) => {
+                        toast_c(format_ocr_render_error_toast(locale));
                         return;
                     }
                 }
@@ -609,27 +846,16 @@ fn run_overlay_ui(
             match run_ocr_on_png_bytes(&png_bytes, lang_pref.as_deref(), true) {
                 Ok(ocr) => {
                     let count = ocr.text.chars().count();
-                    let msg = if count == 0 {
-                        if is_zh {
-                            format!("未识别到文字 ({})", ocr.language_used)
-                        } else {
-                            format!("No text recognized ({})", ocr.language_used)
-                        }
-                    } else if is_zh {
-                        format!(
-                            "OCR 已复制 {} 字 ({})",
-                            count, ocr.language_used
-                        )
-                    } else {
-                        format!(
-                            "OCR copied {} chars ({})",
-                            count, ocr.language_used
-                        )
-                    };
+                    let msg = format_ocr_result_toast(
+                        locale,
+                        count,
+                        &ocr.language_used,
+                        ocr.copied_to_clipboard,
+                    );
                     toast_c(&msg);
                 }
                 Err(err) => {
-                    toast_c(&format!("OCR error: {err}"));
+                    toast_c(&format_ocr_error_toast(locale, &err));
                 }
             }
         })
@@ -730,6 +956,7 @@ fn run_overlay_ui(
     // Action buttons: OCR, Copy, Save, Cancel.
     let ocr_btn = gtk4::Button::with_label("OCR");
     ocr_btn.add_css_class("nyx-capture-action");
+    ocr_btn.set_cursor_from_name(Some("pointer"));
     ocr_btn.set_tooltip_text(Some(if is_zh {
         "离线文字识别并复制到剪贴板 (Ctrl+O)"
     } else {
@@ -744,6 +971,7 @@ fn run_overlay_ui(
     let copy_btn = gtk4::Button::with_label(if is_zh { "复制" } else { "Copy" });
     copy_btn.add_css_class("nyx-capture-action");
     copy_btn.add_css_class("primary");
+    copy_btn.set_cursor_from_name(Some("pointer"));
     copy_btn.set_tooltip_text(Some(if is_zh {
         "复制 PNG 到剪贴板 (Ctrl+C / Enter)"
     } else {
@@ -758,6 +986,7 @@ fn run_overlay_ui(
     let save_btn = gtk4::Button::with_label(if is_zh { "保存" } else { "Save" });
     save_btn.add_css_class("nyx-capture-action");
     save_btn.add_css_class("success");
+    save_btn.set_cursor_from_name(Some("pointer"));
     save_btn.set_tooltip_text(Some(if is_zh {
         "原子保存 PNG (Ctrl+S)"
     } else {
@@ -772,6 +1001,7 @@ fn run_overlay_ui(
     let cancel_btn = gtk4::Button::with_label("✕");
     cancel_btn.add_css_class("nyx-capture-action");
     cancel_btn.add_css_class("danger");
+    cancel_btn.set_cursor_from_name(Some("pointer"));
     cancel_btn.set_tooltip_text(Some(if is_zh { "取消 (Esc)" } else { "Cancel (Esc)" }));
     {
         let cancel_c = Rc::clone(&finish_cancel);
@@ -1067,6 +1297,7 @@ fn run_overlay_ui(
 
                     if st.enter_annotate_after_select {
                         st.phase = OverlayPhase::Annotating;
+                        canvas_c.set_cursor_from_name(Some("default"));
                         toolbar_c.set_visible(true);
                         canvas_c.queue_draw();
                         return;
@@ -1440,8 +1671,90 @@ fn append_toolbar_sep(toolbar: &gtk4::Box) {
 }
 
 // ============================================================================
-// High-DPI Cairo Overlay Frame Renderer (Scrim, Snap Lasers, HUD, 8x Loupe)
+// High-DPI Cairo + PangoCairo Overlay Frame Renderer (Spatial Glass v2 HUD)
 // ============================================================================
+
+/// Compute polarity-aware dimmed backdrop scrim `(r, g, b, a)` outside the active selection.
+///
+/// Why polarity-aware: a pitch-black veil clashes harshly over Light-mode surfaces and crushes
+/// tonal hierarchy, while a cool architectural frost scrim derived from `surface_sunken` mixed
+/// softly with `ink` preserves crisp cutout separation in Light mode without darkening the desktop.
+fn backdrop_scrim_rgba(theme: &ResolvedTheme, annotating: bool) -> (f64, f64, f64, f64) {
+    let r = &theme.roles;
+    if theme.mode.is_dark() {
+        let veil = r.surface_sunken.mix(Rgb::BLACK, 0.45);
+        let alpha = if annotating { 0.62 } else { 0.48 };
+        (
+            f64::from(veil.r) / 255.0,
+            f64::from(veil.g) / 255.0,
+            f64::from(veil.b) / 255.0,
+            alpha,
+        )
+    } else {
+        let frost = r.surface_sunken.mix(r.ink, 0.22);
+        let alpha = if annotating { 0.46 } else { 0.34 };
+        (
+            f64::from(frost.r) / 255.0,
+            f64::from(frost.g) / 255.0,
+            f64::from(frost.b) / 255.0,
+            alpha,
+        )
+    }
+}
+
+fn capture_ui_font_stack(capture_theme: &CaptureTheme) -> String {
+    let t = &capture_theme.theme;
+    match capture_theme.locale {
+        UiLocale::ZhCn => format!("{}, {}, sans-serif", t.cjk_fallback_family, t.ui_sans_family),
+        UiLocale::EnUs => format!("{}, {}, sans-serif", t.ui_sans_family, t.cjk_fallback_family),
+    }
+}
+
+fn capture_mono_font_stack(capture_theme: &CaptureTheme) -> String {
+    let t = &capture_theme.theme;
+    format!("{}, {}, monospace", t.mono_family, t.cjk_fallback_family)
+}
+
+fn hud_glass_fill_alpha(theme: &ResolvedTheme) -> f64 {
+    let base = f64::from(theme.elevation.osd_opacity).clamp(0.65, 1.0);
+    let blur_lift = if theme.elevation.niri_blur_enabled {
+        0.0
+    } else {
+        0.06
+    };
+    let polarity_lift = if theme.mode.is_dark() { 0.0 } else { 0.04 };
+    (base + blur_lift + polarity_lift).clamp(0.76, 0.96)
+}
+
+fn hud_pill_radius(theme: &ResolvedTheme, box_h: f64) -> f64 {
+    f64::from(theme.geometry.pill_radius_px).min(box_h * 0.5)
+}
+
+/// Draw a Liquid Glass 1px inset top specular highlight arc inside a rounded surface
+/// (`alpha 0.14` in Dark mode, `0.55` in Light mode), matching `selandia-lock` / `selandia-greeter`.
+fn draw_liquid_glass_specular_rim(
+    cr: &Context,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+    dark: bool,
+) -> Result<(), CaptureError> {
+    cr.save()?;
+    rounded_rect_path(cr, x, y, w, h, radius);
+    cr.clip();
+    let grad = LinearGradient::new(0.0, y, 0.0, y + h);
+    grad.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, if dark { 0.14 } else { 0.55 });
+    grad.add_color_stop_rgba(0.36, 1.0, 1.0, 1.0, if dark { 0.02 } else { 0.12 });
+    grad.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0);
+    rounded_rect_path(cr, x + 0.5, y + 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0), (radius - 0.5).max(0.0));
+    cr.set_line_width(1.0);
+    cr.set_source(&grad)?;
+    cr.stroke()?;
+    cr.restore()?;
+    Ok(())
+}
 
 fn draw_overlay_frame(
     cr: &Context,
@@ -1450,13 +1763,12 @@ fn draw_overlay_frame(
     widget_w: f64,
     widget_h: f64,
 ) -> Result<(), CaptureError> {
-    let accent = Rgba::from_design_rgb(capture_theme.theme.roles.accent);
-    let surface_bg = Rgba::from_design_rgb(capture_theme.theme.roles.surface_card);
-    let ink = Rgba::from_design_rgb(capture_theme.theme.roles.ink);
+    let theme = &capture_theme.theme;
+    let accent = Rgba::from_design_rgb(theme.roles.accent);
 
     if st.is_standalone_edit {
         // Editor backdrop using active selandia-design sunken surface color.
-        let bg = capture_theme.theme.roles.surface_sunken;
+        let bg = theme.roles.surface_sunken;
         cr.set_source_rgb(
             f64::from(bg.r) / 255.0,
             f64::from(bg.g) / 255.0,
@@ -1482,14 +1794,15 @@ fn draw_overlay_frame(
         OverlayPhase::Selecting => {
             let active_rect = compute_live_selection_rect(st);
 
-            // Dim scrim outside the active selection / hovered snapped window.
+            // Polarity-aware dim scrim outside the active selection / hovered snapped window.
+            let (sr, sg, sb, sa) = backdrop_scrim_rgba(theme, false);
             cr.save()?;
             cr.rectangle(0.0, 0.0, widget_w, widget_h);
             if let Some(sel) = active_rect {
                 cr.rectangle(sel.x + sel.width, sel.y, -sel.width, sel.height);
             }
             cr.set_fill_rule(cairo::FillRule::EvenOdd);
-            cr.set_source_rgba(0.03, 0.05, 0.08, 0.46);
+            cr.set_source_rgba(sr, sg, sb, sa);
             cr.fill()?;
             cr.restore()?;
 
@@ -1512,7 +1825,7 @@ fn draw_overlay_frame(
                 cr.restore()?;
             }
 
-            // Highlighted selection / snapped window border + live pixel-size HUD pill.
+            // Highlighted selection / snapped window border + CornerProfile resize handles + HUD pill.
             if let Some(sel) = active_rect {
                 let (ar, ag, ab, _) = accent.to_cairo();
                 cr.save()?;
@@ -1521,84 +1834,54 @@ fn draw_overlay_frame(
                 cr.set_line_width(2.0);
                 cr.stroke()?;
 
-                // Corner ticks for architectural precision.
-                draw_corner_handles(cr, sel, accent)?;
+                draw_corner_handles(cr, sel, accent, theme.corner_profile, theme.mode.is_dark())?;
                 cr.restore()?;
 
                 let scale = st.full_frame.as_ref().map_or(1.0, |f| f.scale);
                 let phys_w = (sel.width * scale).round() as u32;
                 let phys_h = (sel.height * scale).round() as u32;
-                let hud_text = if matches!(st.draft, DraftGesture::None)
-                    && let Some(ref target) = st.hovered_target
-                {
-                    let title_short: String = target.label.chars().take(28).collect();
-                    format!("{} · {}×{} px", title_short, phys_w, phys_h)
+                let hovered_label = if matches!(st.draft, DraftGesture::None) {
+                    st.hovered_target.as_ref().map(|t| t.label.as_str())
                 } else {
-                    format!(
-                        "{}×{} ({}×{} px)",
-                        sel.width.round() as u32,
-                        sel.height.round() as u32,
-                        phys_w,
-                        phys_h
-                    )
+                    None
                 };
-                draw_hud_pill(
-                    cr,
-                    sel.x.clamp(12.0, (widget_w - 280.0).max(12.0)),
-                    if sel.y > 38.0 {
-                        sel.y - 34.0
-                    } else {
-                        (sel.y + 10.0).min(widget_h - 40.0)
-                    },
-                    &hud_text,
-                    surface_bg,
-                    ink,
-                    accent,
-                )?;
+                let hud_text = format_selection_hud_text(
+                    hovered_label,
+                    sel.width.round() as u32,
+                    sel.height.round() as u32,
+                    phys_w,
+                    phys_h,
+                );
+                let hud_y = if sel.y > 40.0 {
+                    sel.y - 36.0
+                } else {
+                    (sel.y + 10.0).min((widget_h - 42.0).max(12.0))
+                };
+                draw_hud_pill(cr, sel.x, hud_y, widget_w, &hud_text, capture_theme)?;
             }
 
-            // Top-center concise shortcut hint pill.
-            let mode_badge = if st.enter_annotate_after_select {
-                if capture_theme.is_zh() {
-                    "标注模式 · 点击吸附窗口 / 拖拽选区 · A 切换 · Alt 取消吸附 · Esc 取消"
-                } else {
-                    "Annotate · Click: Snap Window · Drag: Region · A: Toggle · Alt: Free · Esc"
-                }
-            } else if st.ocr_on_select {
-                if capture_theme.is_zh() {
-                    "OCR 识别模式 · 点击窗口或拖拽文字区域 · Esc 取消"
-                } else {
-                    "OCR Mode · Click Window or Drag Text Region · Esc: Cancel"
-                }
-            } else if capture_theme.is_zh() {
-                "点击吸附窗口 / 拖拽选区 · A 标注 · O 文字识别 · Alt 自由选区 · Esc 取消"
-            } else {
-                "Click: Snap Window · Drag: Region · A: Annotate · O: OCR · Alt: Free · Esc"
-            };
-            draw_centered_top_pill(cr, widget_w, mode_badge, surface_bg, ink, accent)?;
+            // Top-center concise shortcut hint pill shaped via PangoCairo (zero CJK tofu).
+            let mode_badge = selecting_mode_badge(
+                capture_theme.locale,
+                st.enter_annotate_after_select,
+                st.ocr_on_select,
+            );
+            draw_centered_top_pill(cr, widget_w, mode_badge, capture_theme)?;
 
-            // 8x Pixel Magnifier Loupe with crosshair & hex RGB readout.
+            // 8x Pixel Magnifier Loupe with crosshair & tabular mono hex RGB readout.
             if let (Some(cursor), Some(frame)) = (st.cursor, st.full_frame.as_ref()) {
-                draw_magnifier_loupe(
-                    cr,
-                    frame,
-                    cursor,
-                    widget_w,
-                    widget_h,
-                    surface_bg,
-                    ink,
-                    accent,
-                )?;
+                draw_magnifier_loupe(cr, frame, cursor, widget_w, widget_h, capture_theme)?;
             }
         }
         OverlayPhase::Annotating => {
-            // Dim outside the committed selection region so focus locks cleanly onto the edited cutout.
+            // Polarity-aware dim outside the committed selection region so focus locks cleanly onto the cutout.
             let sel = st.selection_local;
+            let (sr, sg, sb, sa) = backdrop_scrim_rgba(theme, true);
             cr.save()?;
             cr.rectangle(0.0, 0.0, widget_w, widget_h);
             cr.rectangle(sel.x + sel.width, sel.y, -sel.width, sel.height);
             cr.set_fill_rule(cairo::FillRule::EvenOdd);
-            cr.set_source_rgba(0.02, 0.04, 0.07, 0.62);
+            cr.set_source_rgba(sr, sg, sb, sa);
             cr.fill()?;
             cr.restore()?;
 
@@ -1780,74 +2063,191 @@ fn draw_annotating_canvas(
     Ok(())
 }
 
-fn draw_corner_handles(cr: &Context, rect: RectF, accent: Rgba) -> Result<(), CaptureError> {
+/// Render selection resize handles honoring the active [`CornerProfile`]:
+/// - `SoftTactile`: smooth circular tactile handles with contrasting halo ring.
+/// - `ArchitecturalCrisp`: crisp architectural corner L-brackets + sharp `6x6` square anchors.
+/// - `TechnicalChamfer`: precision CAD right-angle brackets + compact `5x5` square vertices.
+fn draw_corner_handles(
+    cr: &Context,
+    rect: RectF,
+    accent: Rgba,
+    corner_profile: CornerProfile,
+    is_dark: bool,
+) -> Result<(), CaptureError> {
     let (ar, ag, ab, _) = accent.to_cairo();
+    let (hr, hg, hb, ha) = if is_dark {
+        (1.0, 1.0, 1.0, 0.94)
+    } else {
+        (0.08, 0.11, 0.15, 0.82)
+    };
     let corners = [
-        (rect.x, rect.y),
-        (rect.right(), rect.y),
-        (rect.x, rect.bottom()),
-        (rect.right(), rect.bottom()),
+        (rect.x, rect.y, 1.0_f64, 1.0_f64),
+        (rect.right(), rect.y, -1.0_f64, 1.0_f64),
+        (rect.x, rect.bottom(), 1.0_f64, -1.0_f64),
+        (rect.right(), rect.bottom(), -1.0_f64, -1.0_f64),
     ];
-    for (cx, cy) in corners {
-        cr.arc(cx, cy, 4.0, 0.0, 2.0 * PI);
-        cr.set_source_rgba(ar, ag, ab, 1.0);
-        cr.fill_preserve()?;
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
-        cr.set_line_width(1.4);
-        cr.stroke()?;
+
+    match corner_profile {
+        CornerProfile::SoftTactile => {
+            for (cx, cy, _, _) in corners {
+                cr.arc(cx, cy, 4.5, 0.0, 2.0 * PI);
+                cr.set_source_rgba(ar, ag, ab, 1.0);
+                cr.fill_preserve()?;
+                cr.set_source_rgba(hr, hg, hb, ha);
+                cr.set_line_width(1.5);
+                cr.stroke()?;
+            }
+        }
+        CornerProfile::ArchitecturalCrisp => {
+            let arm = 10.0_f64.min((rect.width * 0.25).min(rect.height * 0.25)).max(4.0);
+            let sq = 6.0;
+            let half = sq * 0.5;
+            cr.set_line_cap(cairo::LineCap::Square);
+            cr.set_line_join(cairo::LineJoin::Miter);
+            for (cx, cy, dx, dy) in corners {
+                // Crisp outer L-bracket extending along both edges of the selection corner.
+                cr.move_to(cx, cy + dy * arm);
+                cr.line_to(cx, cy);
+                cr.line_to(cx + dx * arm, cy);
+                cr.set_source_rgba(hr, hg, hb, ha);
+                cr.set_line_width(3.2);
+                cr.stroke_preserve()?;
+                cr.set_source_rgba(ar, ag, ab, 1.0);
+                cr.set_line_width(1.8);
+                cr.stroke()?;
+
+                // Sharp square precision anchor vertex.
+                cr.rectangle(cx - half, cy - half, sq, sq);
+                cr.set_source_rgba(ar, ag, ab, 1.0);
+                cr.fill_preserve()?;
+                cr.set_source_rgba(hr, hg, hb, ha);
+                cr.set_line_width(1.2);
+                cr.stroke()?;
+            }
+        }
+        CornerProfile::TechnicalChamfer => {
+            let arm = 12.0_f64.min((rect.width * 0.28).min(rect.height * 0.28)).max(5.0);
+            let sq = 5.0;
+            let half = sq * 0.5;
+            cr.set_line_cap(cairo::LineCap::Butt);
+            cr.set_line_join(cairo::LineJoin::Bevel);
+            for (cx, cy, dx, dy) in corners {
+                // Sharp telemetry bracket offset 1px outward for zero-blur CAD alignment.
+                let ox = cx - dx * 1.0;
+                let oy = cy - dy * 1.0;
+                cr.move_to(ox, oy + dy * arm);
+                cr.line_to(ox, oy);
+                cr.line_to(ox + dx * arm, oy);
+                cr.set_source_rgba(hr, hg, hb, ha);
+                cr.set_line_width(3.4);
+                cr.stroke_preserve()?;
+                cr.set_source_rgba(ar, ag, ab, 1.0);
+                cr.set_line_width(2.0);
+                cr.stroke()?;
+
+                // Compact registration square at the exact selection vertex.
+                cr.rectangle(cx - half, cy - half, sq, sq);
+                cr.set_source_rgba(ar, ag, ab, 1.0);
+                cr.fill_preserve()?;
+                cr.set_source_rgba(hr, hg, hb, ha);
+                cr.set_line_width(1.0);
+                cr.stroke()?;
+            }
+        }
     }
     Ok(())
 }
 
 fn draw_hud_pill(
     cr: &Context,
-    x: f64,
+    preferred_x: f64,
     y: f64,
+    widget_w: f64,
     text: &str,
-    bg: Rgba,
-    fg: Rgba,
-    border: Rgba,
+    capture_theme: &CaptureTheme,
 ) -> Result<(), CaptureError> {
-    cr.save()?;
-    cr.select_font_face("sans-serif", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
-    cr.set_font_size(12.5);
-    let ext = cr.text_extents(text)?;
-    let pad_x = 10.0;
-    let w = ext.width() + pad_x * 2.0;
-    let h = 26.0;
+    let theme = &capture_theme.theme;
+    let ui_stack = capture_ui_font_stack(capture_theme);
+    let font_px = (12.5 * f64::from(theme.font_scale).clamp(0.85, 1.35)).clamp(10.5, 18.0);
+    let layout = create_pango_layout_styled(cr, text, &ui_stack, font_px, Weight::Semibold, true);
+    let (pw, ph) = layout.pixel_size();
+    let pad_x = 11.0;
+    let pad_y = 5.0;
+    let w = f64::from(pw) + pad_x * 2.0;
+    let h = (f64::from(ph) + pad_y * 2.0).max(26.0);
+    let x = preferred_x.clamp(12.0, (widget_w - w - 12.0).max(12.0));
 
-    rounded_rect_path(cr, x, y, w, h, 7.0);
-    let (br, bg_c, bb, _) = bg.to_cairo();
-    cr.set_source_rgba(br, bg_c, bb, 0.92);
-    cr.fill_preserve()?;
-    let (er, eg, eb, _) = border.to_cairo();
-    cr.set_source_rgba(er, eg, eb, 0.85);
-    cr.set_line_width(1.2);
-    cr.stroke()?;
-
-    let (fr, fg_c, fb, _) = fg.to_cairo();
-    cr.set_source_rgba(fr, fg_c, fb, 0.98);
-    cr.move_to(x + pad_x, y + 17.5);
-    cr.show_text(text)?;
-    cr.restore()?;
-    Ok(())
+    draw_glass_pill_with_layout(cr, x, y, w, h, &layout, pad_x, theme)
 }
 
 fn draw_centered_top_pill(
     cr: &Context,
     widget_w: f64,
     text: &str,
-    bg: Rgba,
-    fg: Rgba,
-    border: Rgba,
+    capture_theme: &CaptureTheme,
 ) -> Result<(), CaptureError> {
+    let theme = &capture_theme.theme;
+    let ui_stack = capture_ui_font_stack(capture_theme);
+    let font_px = (12.0 * f64::from(theme.font_scale).clamp(0.85, 1.35)).clamp(10.0, 17.5);
+    let layout = create_pango_layout_styled(cr, text, &ui_stack, font_px, Weight::Semibold, true);
+    let (pw, ph) = layout.pixel_size();
+    let pad_x = 13.0;
+    let pad_y = 5.5;
+    let w = f64::from(pw) + pad_x * 2.0;
+    let h = (f64::from(ph) + pad_y * 2.0).max(28.0);
+    let x = ((widget_w - w) * 0.5).max(12.0);
+
+    draw_glass_pill_with_layout(cr, x, 16.0, w, h, &layout, pad_x, theme)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_glass_pill_with_layout(
+    cr: &Context,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    layout: &pango::Layout,
+    pad_x: f64,
+    theme: &ResolvedTheme,
+) -> Result<(), CaptureError> {
+    let r = &theme.roles;
+    let dark = theme.mode.is_dark();
+    let radius = hud_pill_radius(theme, h);
+    let fill_alpha = hud_glass_fill_alpha(theme);
+    let (_, ph) = layout.pixel_size();
+
     cr.save()?;
-    cr.select_font_face("sans-serif", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
-    cr.set_font_size(12.0);
-    let ext = cr.text_extents(text)?;
-    let pill_w = ext.width() + 24.0;
-    let x = ((widget_w - pill_w) * 0.5).max(12.0);
-    draw_hud_pill(cr, x, 16.0, text, bg, fg, border)?;
+    // Subtle polarity-aware ambient elevation shadow.
+    rounded_rect_path(cr, x - 1.0, y + 2.5, w + 2.0, h + 1.5, radius + 1.0);
+    cr.set_source_rgba(0.0, 0.0, 0.0, if dark { 0.24 } else { 0.09 });
+    cr.fill()?;
+
+    // Spatial Glass translucent body.
+    rounded_rect_path(cr, x, y, w, h, radius);
+    let bg = Rgba::from_design_rgb(r.surface_card);
+    let (br, bg_c, bb, _) = bg.to_cairo();
+    cr.set_source_rgba(br, bg_c, bb, fill_alpha);
+    cr.fill()?;
+
+    // Liquid Glass inset 1px top specular highlight arc.
+    draw_liquid_glass_specular_rim(cr, x, y, w, h, radius, dark)?;
+
+    // Crisp outer hairline accent/border.
+    rounded_rect_path(cr, x, y, w, h, radius);
+    let border = Rgba::from_design_rgb(r.accent.mix(r.hairline_strong, 0.35));
+    let (er, eg, eb, _) = border.to_cairo();
+    cr.set_source_rgba(er, eg, eb, if dark { 0.82 } else { 0.72 });
+    cr.set_line_width(f64::from(theme.geometry.border_width_px.max(1)));
+    cr.stroke()?;
+
+    // Contrast-enforced ink via PangoCairo (zero CJK tofu).
+    let pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
+    let ink_rgb = r.ink.enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL);
+    let (fr, fg_c, fb, _) = Rgba::from_design_rgb(ink_rgb).to_cairo();
+    cr.set_source_rgba(fr, fg_c, fb, 0.98);
+    cr.move_to(x + pad_x, (y + (h - f64::from(ph)) * 0.5).round());
+    show_pango_layout(cr, layout);
     cr.restore()?;
     Ok(())
 }
@@ -1859,16 +2259,49 @@ fn draw_magnifier_loupe(
     cursor: Point,
     widget_w: f64,
     widget_h: f64,
-    bg: Rgba,
-    fg: Rgba,
-    accent: Rgba,
+    capture_theme: &CaptureTheme,
 ) -> Result<(), CaptureError> {
     const GRID_RADIUS: i32 = 8; // 17x17 pixels
     const GRID_CELLS: i32 = GRID_RADIUS * 2 + 1;
     const CELL_PX: f64 = 7.0;
+
+    let theme = &capture_theme.theme;
+    let r = &theme.roles;
+    let dark = theme.mode.is_dark();
+
+    let phys_x = ((cursor.x / widget_w.max(1.0)) * f64::from(frame.width))
+        .floor()
+        .clamp(0.0, f64::from(frame.width.saturating_sub(1))) as i32;
+    let phys_y = ((cursor.y / widget_h.max(1.0)) * f64::from(frame.height))
+        .floor()
+        .clamp(0.0, f64::from(frame.height.saturating_sub(1))) as i32;
+
+    let fw = frame.width as i32;
+    let fh = frame.height as i32;
+    let center_idx =
+        ((phys_y.clamp(0, fh - 1) as usize) * (frame.width as usize) + (phys_x.clamp(0, fw - 1) as usize)) * 4;
+    let center_rgb = (
+        frame.rgba[center_idx],
+        frame.rgba[center_idx + 1],
+        frame.rgba[center_idx + 2],
+    );
+
+    // Shape footer pixel-coordinate + hex readout via PangoCairo with tabular numerals (`"tnum" 1`)
+    // before sizing the loupe so scaled fonts (`font_scale` up to 1.35) never clip horizontally.
+    let info = format!(
+        "{},{} #{:02x}{:02x}{:02x}",
+        phys_x, phys_y, center_rgb.0, center_rgb.1, center_rgb.2
+    );
+    let mono_stack = capture_mono_font_stack(capture_theme);
+    let mono_px = (10.5 * f64::from(theme.font_scale).clamp(0.85, 1.35)).clamp(9.5, 14.5);
+    let info_layout =
+        create_pango_layout_styled(cr, &info, &mono_stack, mono_px, Weight::Semibold, true);
+    let (info_pw, info_ph) = info_layout.pixel_size();
+
     let grid_size = f64::from(GRID_CELLS) * CELL_PX;
-    let footer_h = 26.0;
-    let loupe_w = grid_size + 8.0;
+    let footer_h = (f64::from(info_ph) + 12.0).max(26.0);
+    let content_w = grid_size.max(f64::from(info_pw) + 22.0);
+    let loupe_w = content_w + 8.0;
     let loupe_h = grid_size + footer_h + 8.0;
 
     let offset = 22.0;
@@ -1883,46 +2316,44 @@ fn draw_magnifier_loupe(
         cursor.y + offset
     };
 
-    let phys_x = ((cursor.x / widget_w.max(1.0)) * f64::from(frame.width))
-        .floor()
-        .clamp(0.0, f64::from(frame.width.saturating_sub(1))) as i32;
-    let phys_y = ((cursor.y / widget_h.max(1.0)) * f64::from(frame.height))
-        .floor()
-        .clamp(0.0, f64::from(frame.height.saturating_sub(1))) as i32;
+    let card_radius = f64::from(theme.geometry.card_radius_px).clamp(4.0, 14.0);
+    let fill_alpha = hud_glass_fill_alpha(theme);
 
     cr.save()?;
-    // Card background
-    rounded_rect_path(cr, lx, ly, loupe_w, loupe_h, 9.0);
-    let (br, bg_c, bb, _) = bg.to_cairo();
-    cr.set_source_rgba(br, bg_c, bb, 0.94);
-    cr.fill_preserve()?;
-    let (ar, ag, ab, _) = accent.to_cairo();
+    // Subtle polarity-aware ambient elevation shadow.
+    rounded_rect_path(cr, lx - 1.5, ly + 3.0, loupe_w + 3.0, loupe_h + 2.0, card_radius + 1.5);
+    cr.set_source_rgba(0.0, 0.0, 0.0, if dark { 0.28 } else { 0.11 });
+    cr.fill()?;
+
+    // Spatial Glass loupe card background + inset specular top rim + crisp accent border.
+    rounded_rect_path(cr, lx, ly, loupe_w, loupe_h, card_radius);
+    let (br, bg_c, bb, _) = Rgba::from_design_rgb(r.surface_card).to_cairo();
+    cr.set_source_rgba(br, bg_c, bb, fill_alpha);
+    cr.fill()?;
+    draw_liquid_glass_specular_rim(cr, lx, ly, loupe_w, loupe_h, card_radius, dark)?;
+
+    rounded_rect_path(cr, lx, ly, loupe_w, loupe_h, card_radius);
+    let (ar, ag, ab, _) = Rgba::from_design_rgb(r.accent).to_cairo();
     cr.set_source_rgba(ar, ag, ab, 0.90);
     cr.set_line_width(1.5);
     cr.stroke()?;
 
-    // Magnified pixel grid
-    let gx = lx + 4.0;
+    // Magnified pixel grid centered horizontally inside the card.
+    let gx = lx + (loupe_w - grid_size) * 0.5;
     let gy = ly + 4.0;
-    let fw = frame.width as i32;
-    let fh = frame.height as i32;
-    let mut center_rgb = (0_u8, 0_u8, 0_u8);
 
     for dy in -GRID_RADIUS..=GRID_RADIUS {
         let sy = (phys_y + dy).clamp(0, fh - 1) as usize;
         for dx in -GRID_RADIUS..=GRID_RADIUS {
             let sx = (phys_x + dx).clamp(0, fw - 1) as usize;
             let idx = (sy * frame.width as usize + sx) * 4;
-            let r = frame.rgba[idx];
-            let g = frame.rgba[idx + 1];
-            let b = frame.rgba[idx + 2];
-            if dx == 0 && dy == 0 {
-                center_rgb = (r, g, b);
-            }
+            let pr = frame.rgba[idx];
+            let pg = frame.rgba[idx + 1];
+            let pb = frame.rgba[idx + 2];
             cr.set_source_rgb(
-                f64::from(r) / 255.0,
-                f64::from(g) / 255.0,
-                f64::from(b) / 255.0,
+                f64::from(pr) / 255.0,
+                f64::from(pg) / 255.0,
+                f64::from(pb) / 255.0,
             );
             cr.rectangle(
                 gx + f64::from(dx + GRID_RADIUS) * CELL_PX,
@@ -1942,27 +2373,137 @@ fn draw_magnifier_loupe(
     cr.set_line_width(1.6);
     cr.stroke()?;
 
-    // Footer with color swatch + exact physical pixel coords & hex color
-    let fy = gy + grid_size + 6.0;
+    // Footer with color swatch + exact physical pixel coords & hex color shaped via PangoCairo.
+    let footer_top = gy + grid_size + 4.0;
+    let swatch_size = 12.0;
+    let swatch_x = lx + 6.0;
+    let swatch_y = (footer_top + (footer_h - swatch_size) * 0.5).round();
+    rounded_rect_path(cr, swatch_x, swatch_y, swatch_size, swatch_size, 2.5);
     cr.set_source_rgb(
         f64::from(center_rgb.0) / 255.0,
         f64::from(center_rgb.1) / 255.0,
         f64::from(center_rgb.2) / 255.0,
     );
-    cr.rectangle(gx + 2.0, fy + 2.0, 12.0, 12.0);
-    cr.fill()?;
-
-    let info = format!(
-        "{},{} #{:02x}{:02x}{:02x}",
-        phys_x, phys_y, center_rgb.0, center_rgb.1, center_rgb.2
+    cr.fill_preserve()?;
+    cr.set_source_rgba(
+        if dark { 1.0 } else { 0.08 },
+        if dark { 1.0 } else { 0.11 },
+        if dark { 1.0 } else { 0.15 },
+        if dark { 0.35 } else { 0.25 },
     );
-    cr.select_font_face("monospace", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
-    cr.set_font_size(10.5);
-    let (fr, fg_c, fb, _) = fg.to_cairo();
+    cr.set_line_width(1.0);
+    cr.stroke()?;
+
+    let pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
+    let ink_rgb = r.ink.enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL);
+    let (fr, fg_c, fb, _) = Rgba::from_design_rgb(ink_rgb).to_cairo();
     cr.set_source_rgba(fr, fg_c, fb, 0.96);
-    cr.move_to(gx + 18.0, fy + 12.0);
-    cr.show_text(&info)?;
+    cr.move_to(
+        swatch_x + swatch_size + 6.0,
+        (footer_top + (footer_h - f64::from(info_ph)) * 0.5).round(),
+    );
+    show_pango_layout(cr, &info_layout);
 
     cr.restore()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use cairo::{Format, ImageSurface};
+    use selandia_design::{
+        ColorMode, EyeCareMode, default_preset, validate_single_language_copy,
+    };
+    use selandia_wayland::{OutputTransform, ShmPixelFormat};
+
+    use super::*;
+
+    #[test]
+    fn every_capture_ui_string_passes_strict_single_language_copy_validator() {
+        for locale in UiLocale::ALL {
+            for copy in collect_capture_ui_copy(locale) {
+                assert_eq!(
+                    validate_single_language_copy(locale, &copy),
+                    Ok(()),
+                    "capture UI string {copy:?} violated strict {locale:?} single-language policy"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pango_hud_pills_loupe_scrim_and_corner_handles_render_cleanly_across_modes_and_profiles() {
+        let frame = CapturedFrame {
+            width: 320,
+            height: 200,
+            rgba: vec![96_u8; 320 * 200 * 4],
+            logical_x: 0,
+            logical_y: 0,
+            logical_width: 320,
+            logical_height: 200,
+            scale: 1.0,
+            output_name: Some("DP-1".into()),
+            source_format: ShmPixelFormat::Xrgb8888,
+            y_inverted: false,
+            transform: OutputTransform::Normal,
+        };
+
+        let dark_theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let light_theme = default_preset().resolve(ColorMode::Light, EyeCareMode::Comfort, false);
+        let (dr, dg, db, da) = backdrop_scrim_rgba(&dark_theme, false);
+        let (lr, lg, lb, la) = backdrop_scrim_rgba(&light_theme, false);
+        assert!(
+            (lr + lg + lb) > (dr + dg + db) && la < da,
+            "Light-mode scrim must be lighter and softer than Dark-mode veil"
+        );
+
+        for mode in ColorMode::ALL {
+            for profile in CornerProfile::ALL {
+                for locale in UiLocale::ALL {
+                    let theme = default_preset()
+                        .resolve_with_overrides(mode, EyeCareMode::Comfort, false, Some(0.86), Some(1.15))
+                        .with_corner_profile(profile);
+                    let ct = CaptureTheme { theme, locale };
+                    let surface = ImageSurface::create(Format::ARgb32, 640, 360).unwrap();
+                    let cr = Context::new(&surface).unwrap();
+
+                    draw_corner_handles(
+                        &cr,
+                        RectF::new(80.0, 60.0, 240.0, 160.0),
+                        Rgba::from_design_rgb(ct.theme.roles.accent),
+                        profile,
+                        mode.is_dark(),
+                    )
+                    .unwrap();
+                    draw_centered_top_pill(
+                        &cr,
+                        640.0,
+                        selecting_mode_badge(locale, true, false),
+                        &ct,
+                    )
+                    .unwrap();
+                    draw_hud_pill(
+                        &cr,
+                        80.0,
+                        24.0,
+                        640.0,
+                        &format_selection_hud_text(Some("代码编辑器"), 240, 160, 300, 200),
+                        &ct,
+                    )
+                    .unwrap();
+                    draw_magnifier_loupe(
+                        &cr,
+                        &frame,
+                        Point::new(160.0, 100.0),
+                        640.0,
+                        360.0,
+                        &ct,
+                    )
+                    .unwrap();
+                    drop(cr);
+                    surface.flush();
+                }
+            }
+        }
+    }
 }

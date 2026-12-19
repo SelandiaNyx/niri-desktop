@@ -60,8 +60,8 @@ pub struct NotificationDrawerSurface {
     search_entry: gtk4::SearchEntry,
     filter_query: Rc<RefCell<String>>,
     all_rows: Rc<RefCell<Vec<NotificationRow>>>,
-    last_dnd_enabled: Cell<bool>,
-    last_unread_count: Cell<u32>,
+    last_dnd_enabled: Rc<Cell<bool>>,
+    last_unread_count: Rc<Cell<u32>>,
     scroller: gtk4::ScrolledWindow,
     cards_box: gtk4::Box,
     notif_rows: Rc<RefCell<Vec<NotificationRow>>>,
@@ -516,8 +516,8 @@ impl NotificationDrawerSurface {
             search_entry,
             filter_query,
             all_rows,
-            last_dnd_enabled: Cell::new(model.snapshot.dnd_enabled),
-            last_unread_count: Cell::new(model.snapshot.unread_notifications),
+            last_dnd_enabled: Rc::new(Cell::new(model.snapshot.dnd_enabled)),
+            last_unread_count: Rc::new(Cell::new(model.snapshot.unread_notifications)),
             scroller,
             cards_box,
             notif_rows,
@@ -546,8 +546,8 @@ impl NotificationDrawerSurface {
             let csig = Rc::clone(&surface.cards_sig);
             let pactive = Rc::clone(&surface.prewarm_active);
             let unread_lbl = surface.unread_label.clone();
-            let last_dnd = surface.last_dnd_enabled.clone();
-            let last_unread = surface.last_unread_count.clone();
+            let last_dnd = Rc::clone(&surface.last_dnd_enabled);
+            let last_unread = Rc::clone(&surface.last_unread_count);
             let tx_c = surface.ui_tx.clone();
             surface.search_entry.connect_search_changed(move |entry| {
                 let q = entry.text().trim().to_string();

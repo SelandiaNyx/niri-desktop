@@ -166,6 +166,17 @@ impl DbusBridge {
                     let _ = ui_c.send(UiEvent::MprisUpdated(track));
                 }
             });
+            if !ephemeral
+                && let Ok((mut mpris_rx, mpris_sig_task)) = mp.subscribe_active_track().await
+            {
+                bg_tasks.push(mpris_sig_task);
+                let ui_mpris = ui_tx.clone();
+                bg_tasks.push(tokio::spawn(async move {
+                    while let Some(track) = mpris_rx.recv().await {
+                        let _ = ui_mpris.send(UiEvent::MprisUpdated(track));
+                    }
+                }));
+            }
         }
 
         DbusStartupOutputs {
@@ -199,6 +210,11 @@ impl DbusBridge {
         if let Some(ref nm) = self.nm_client {
             let _ = nm.set_wifi_enabled(enabled).await;
             publish_network_snapshot(nm, &self.ui_tx).await;
+        } else {
+            let _ = self.ui_tx.send(UiEvent::NetworkUpdated {
+                status: None,
+                access_points: Vec::new(),
+            });
         }
     }
 
@@ -206,12 +222,23 @@ impl DbusBridge {
         if let Some(ref nm) = self.nm_client {
             let _ = nm.request_wifi_scan().await;
             publish_network_snapshot(nm, &self.ui_tx).await;
+        } else {
+            // Clear `wifi_scanning` cleanly when NetworkManager is absent (`iwd`/`systemd-networkd`).
+            let _ = self.ui_tx.send(UiEvent::NetworkUpdated {
+                status: None,
+                access_points: Vec::new(),
+            });
         }
     }
 
     pub(super) async fn connect_wifi(&self, ssid: &str) {
         if let Some(ref nm) = self.nm_client {
-            let _ = nm.connect_wifi(ssid, None).await;
+            if let Err(err) = nm.connect_wifi(ssid, None).await {
+                tracing::debug!(?err, ssid, "QuickDeck open/saved Wi-Fi connect failed");
+                let _ = self
+                    .ui_tx
+                    .send(UiEvent::WifiConnectNeedsAuth(ssid.to_string()));
+            }
             publish_network_snapshot(nm, &self.ui_tx).await;
         }
     }
@@ -233,6 +260,10 @@ impl DbusBridge {
         if let Some(ref bz) = self.bluez_client {
             let _ = bz.set_powered(powered).await;
             self.refresh_and_publish_bluetooth(bz).await;
+        } else {
+            let _ = self
+                .ui_tx
+                .send(UiEvent::BluetoothUpdated(BluetoothSnapshot::default()));
         }
     }
 
@@ -275,8 +306,27 @@ impl DbusBridge {
 
     pub(super) async fn media_control(&self, command: selandia_ipc::MediaCommand) {
         if let Some(ref mp) = self.mpris_client {
-            let _ = mp.dispatch(command, None).await;
+            let ok = mp.dispatch(command, None).await.is_ok();
+            // Brief settle for MPRIS player to flip PlaybackStatus / Metadata before OSD snapshot.
+            if ok {
+                tokio::time::sleep(Duration::from_millis(55)).await;
+            }
             if let Ok(track) = mp.active_track().await {
+                if ok
+                    && let Some(ref info) = track
+                {
+                    let _ = self.ui_tx.send(UiEvent::ShowOsd(
+                        selandia_ipc::OsdPayload::MediaPlayback {
+                            title: if info.title.is_empty() {
+                                info.player_identity.clone()
+                            } else {
+                                info.title.clone()
+                            },
+                            artist: info.artist.clone(),
+                            playing: info.status == selandia_sys::MprisPlaybackStatus::Playing,
+                        },
+                    ));
+                }
                 let _ = self.ui_tx.send(UiEvent::MprisUpdated(track));
             }
         }
@@ -336,18 +386,29 @@ impl DbusBridge {
             BackendCommand::TrayFetchMenu {
                 registered_id,
                 menu_path,
+                x,
+                y,
             } => {
                 let ui_m = self.ui_tx.clone();
                 tokio::spawn(async move {
-                    if let Ok(client) = SniItemClient::from_registered_id(c, &registered_id)
-                        && let Ok(menu_client) = client.menu_client(&menu_path)
-                        && let Ok((_rev, root)) = menu_client.fetch_full_menu().await
-                    {
-                        let _ = ui_m.send(UiEvent::TrayMenuFetched {
-                            registered_id,
-                            menu_path,
-                            root,
-                        });
+                    if let Ok(client) = SniItemClient::from_registered_id(c, &registered_id) {
+                        let fetched = match client.menu_client(&menu_path) {
+                            Ok(menu_client) => menu_client.fetch_full_menu().await.ok(),
+                            Err(_) => None,
+                        };
+                        if let Some((_rev, root)) = fetched
+                            && !root.children.is_empty()
+                        {
+                            let _ = ui_m.send(UiEvent::TrayMenuFetched {
+                                registered_id,
+                                menu_path,
+                                root,
+                            });
+                        } else {
+                            // Fallback to native SNI `ContextMenu(x, y)` for Qt/Electron/Wine apps
+                            // whose DBusMenu endpoint errors or returns an empty root.
+                            let _ = client.context_menu(x, y).await;
+                        }
                     }
                 });
             }

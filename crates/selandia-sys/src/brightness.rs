@@ -715,6 +715,7 @@ pub struct BrightnessController {
     initialized: Arc<AtomicBool>,
     pending_delta: Arc<AtomicI16>,
     write_tx: watch::Sender<Option<u8>>,
+    percent_tx: watch::Sender<u8>,
     _shutdown_guard: Arc<BrightnessShutdownGuard>,
 }
 
@@ -724,12 +725,14 @@ impl BrightnessController {
         let backend_arc = Arc::new(BrightnessBackend::Unavailable);
         let stopped = Arc::new(AtomicBool::new(true));
         let (write_tx, _write_rx) = watch::channel::<Option<u8>>(None);
+        let (percent_tx, _percent_rx) = watch::channel::<u8>(100);
         Self {
             backend: Arc::clone(&backend_arc),
             cached_percent: Arc::new(AtomicU8::new(100)),
             initialized: Arc::new(AtomicBool::new(true)),
             pending_delta: Arc::new(AtomicI16::new(0)),
             write_tx,
+            percent_tx,
             _shutdown_guard: Arc::new(BrightnessShutdownGuard {
                 backend: backend_arc,
                 stopped,
@@ -752,6 +755,7 @@ impl BrightnessController {
         let pending_delta = Arc::new(AtomicI16::new(0));
         let stopped = Arc::new(AtomicBool::new(false));
         let (write_tx, mut write_rx) = watch::channel::<Option<u8>>(None);
+        let (percent_tx, _percent_rx) = watch::channel::<u8>(100);
 
         // Background initial read (never blocks caller or UI thread!)
         {
@@ -761,6 +765,7 @@ impl BrightnessController {
             let pending = Arc::clone(&pending_delta);
             let stopped_probe = Arc::clone(&stopped);
             let tx = write_tx.clone();
+            let pct_tx = percent_tx.clone();
             tokio::spawn(async move {
                 if stopped_probe.load(Ordering::Acquire) || DDC_SHUTTING_DOWN.load(Ordering::Acquire) {
                     return;
@@ -780,6 +785,7 @@ impl BrightnessController {
                     let queued_delta = pending.swap(0, Ordering::AcqRel);
                     let resolved = (i16::from(base_pct) + queued_delta).clamp(0, 100) as u8;
                     cache.store(resolved, Ordering::Release);
+                    let _ = pct_tx.send(resolved);
                     if queued_delta != 0 {
                         let _ = tx.send(Some(resolved));
                     }
@@ -829,11 +835,18 @@ impl BrightnessController {
             initialized,
             pending_delta,
             write_tx,
+            percent_tx,
             _shutdown_guard: Arc::new(BrightnessShutdownGuard {
                 backend: backend_arc,
                 stopped,
             }),
         }
+    }
+
+    /// Subscribe to real-time cached brightness percentage updates (fires as soon as initial
+    /// background sysfs/DDC hardware probing resolves and on every subsequent set/step/refresh).
+    pub fn subscribe_percent(&self) -> watch::Receiver<u8> {
+        self.percent_tx.subscribe()
     }
 
     pub fn backend(&self) -> &BrightnessBackend {
@@ -855,6 +868,7 @@ impl BrightnessController {
         self.pending_delta.store(0, Ordering::Release);
         self.initialized.store(true, Ordering::Release);
         self.cached_percent.store(clamped, Ordering::Release);
+        let _ = self.percent_tx.send(clamped);
         let _ = self.write_tx.send(Some(clamped));
         clamped
     }
@@ -908,6 +922,7 @@ impl BrightnessController {
             }
         };
         self.pending_delta.store(0, Ordering::Release);
+        let _ = self.percent_tx.send(next);
         let _ = self.write_tx.send(Some(next));
         next
     }
@@ -921,6 +936,7 @@ impl BrightnessController {
         self.pending_delta.store(0, Ordering::Release);
         self.initialized.store(true, Ordering::Release);
         self.cached_percent.store(pct, Ordering::Release);
+        let _ = self.percent_tx.send(pct);
         Ok(pct)
     }
 }

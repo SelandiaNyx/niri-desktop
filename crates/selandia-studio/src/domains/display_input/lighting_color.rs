@@ -133,6 +133,9 @@ pub(super) fn build_lighting_color_card(
             glib::timeout_add_local_once(Duration::from_millis(150), move || {
                 if seq_check.get() == seq {
                     rt_c.brightness.set_percent(pct);
+                    rt_c.send_daemon_ipc(selandia_ipc::DaemonRequest::BrightnessSet {
+                        percent: pct,
+                    });
                 }
             });
         });
@@ -224,8 +227,20 @@ pub(super) fn build_lighting_color_card(
                 let nl_c = Rc::clone(&nl_ref);
                 move || {
                     let snap = *nl_c.borrow();
+                    let sock = rt_c.socket_path.clone();
                     rt_c.tokio_rt.spawn(async move {
                         let _ = write_json_atomic(&state_root_dir().join("night-light.json"), &snap);
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            selandia_ipc::IpcClient::send_oneshot(
+                                &sock,
+                                selandia_ipc::DaemonRequest::SetNightLight {
+                                    enabled: snap.enabled,
+                                    kelvin: Some(u32::from(snap.kelvin)),
+                                },
+                            ),
+                        )
+                        .await;
                     });
                 }
             };

@@ -34,8 +34,16 @@ use query_engine::{
 use crate::state::{OmniMode, ShellModel, UiEvent, now_epoch_ms};
 use crate::surfaces::{
     animate_revealer_close, animate_revealer_open, clear_box_children, init_layer_window,
-    install_reliable_focus_grab, trigger_reliable_focus_grab,
+    install_reliable_focus_grab, resolve_monitor_height_px, trigger_reliable_focus_grab,
 };
+
+/// Compute upper-third top margin for `Omni-Ray` proportionally to active monitor height so
+/// `760×480` stays centered comfortably on `720p` laptops as well as `1440p`/`4K` displays.
+pub(crate) fn compute_omniray_top_margin(monitor_height_px: i32) -> i32 {
+    ((f64::from(monitor_height_px.max(600))) * 0.14)
+        .round()
+        .clamp(72.0, 180.0) as i32
+}
 
 pub struct OmniRaySurface {
     pub window: gtk4::ApplicationWindow,
@@ -87,7 +95,10 @@ impl OmniRaySurface {
         if gtk4_layer_shell::is_supported() {
             window.set_exclusive_zone(0);
             window.set_anchor(Edge::Top, true);
-            window.set_margin(Edge::Top, 176);
+            window.set_margin(
+                Edge::Top,
+                compute_omniray_top_margin(resolve_monitor_height_px()),
+            );
         }
 
         let gap = i32::from(model.theme.geometry.layout_gap_px).clamp(6, 12);
@@ -519,7 +530,7 @@ impl OmniRaySurface {
                 }
 
                 if let Some(target_mode) = mode_for_ctrl_shortcut(ctrl, keyval) {
-                    let _ = tx.send(UiEvent::OpenOmni(target_mode));
+                    let _ = tx.send(UiEvent::SetOmniMode(target_mode));
                     return glib::Propagation::Stop;
                 }
 
@@ -529,7 +540,7 @@ impl OmniRaySurface {
                     } else {
                         mode_ref.get().next()
                     };
-                    let _ = tx.send(UiEvent::OpenOmni(next_m));
+                    let _ = tx.send(UiEvent::SetOmniMode(next_m));
                     return glib::Propagation::Stop;
                 }
 
@@ -695,7 +706,18 @@ impl OmniRaySurface {
         trigger_reliable_focus_grab(&self.search_entry, &self.pending_focus);
     }
 
+    /// Re-synchronize `Omni-Ray`'s top margin to the active monitor's logical height.
+    pub fn sync_monitor_placement(&self) {
+        if gtk4_layer_shell::is_supported() {
+            self.window.set_margin(
+                Edge::Top,
+                compute_omniray_top_margin(resolve_monitor_height_px()),
+            );
+        }
+    }
+
     pub fn animate_open(&self, reduced_motion: bool) {
+        self.sync_monitor_placement();
         animate_revealer_open(&self.revealer, 120, reduced_motion, &self.anim_gen);
     }
 

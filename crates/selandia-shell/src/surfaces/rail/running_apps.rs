@@ -12,7 +12,7 @@
 //! - Shared `gtk4::Popover` retirement and `KeyboardMode` restoration (`super::present_rail_popover`).
 //! - Niri workspace strip (`workspaces`) or SNI system tray icons (`sni_tray_ui`).
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -25,7 +25,9 @@ use selandia_sys::{DesktopAppEntry, NiriWindow};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::layout_reflow::RailCellDims;
-use super::{present_rail_popover, retire_existing_popover, set_accessible_tooltip};
+use super::{
+    ActiveRailPopoverSlot, present_rail_popover, retire_existing_popover, set_accessible_tooltip,
+};
 use crate::state::{ShellModel, UiEvent};
 use crate::surfaces::clear_box_children;
 
@@ -52,17 +54,21 @@ pub(super) fn build(item_gap: i32, ui_tx: &UnboundedSender<UiEvent>) -> RunningA
 impl RunningAppsSection {
     /// Rebuild grouped `.nyx-app-dock-btn` dock buttons when live windows, desktop apps, or rail
     /// geometry change (skipped while a right-click popover is open so its anchor stays alive).
+    /// Returns `true` when at least one running window is present.
     pub fn rebuild(
         &self,
         model: &ShellModel,
         horizontal: bool,
         rail_w: i32,
+        max_groups: usize,
         rail_window: &gtk4::ApplicationWindow,
-        active_popover: &Rc<RefCell<Option<gtk4::Popover>>>,
-    ) {
+        active_popover: &ActiveRailPopoverSlot,
+    ) -> bool {
+        let has_windows = !model.niri.windows.is_empty();
         if active_popover.borrow().is_some() {
-            return;
+            return has_windows;
         }
+        let max_visible = max_groups.clamp(1, 12);
         let loc = model.locale();
         let dims = RailCellDims::for_rail(rail_w);
         let mut sorted_wins: Vec<&NiriWindow> = model.niri.windows.values().collect();
@@ -76,6 +82,8 @@ impl RunningAppsSection {
         loc.as_code().hash(&mut hasher);
         horizontal.hash(&mut hasher);
         rail_w.hash(&mut hasher);
+        max_visible.hash(&mut hasher);
+        model.snapshot.rail_style.hash(&mut hasher);
         model.desktop_apps.len().hash(&mut hasher);
         model.desktop_apps_gen.hash(&mut hasher);
         sorted_wins.len().hash(&mut hasher);
@@ -88,14 +96,14 @@ impl RunningAppsSection {
         }
         let sig = hasher.finish();
         if self.apps_sig.get() == sig {
-            return;
+            return has_windows;
         }
         self.apps_sig.set(sig);
 
         clear_box_children(&self.running_apps_box);
         if sorted_wins.is_empty() {
             self.running_apps_box.set_visible(false);
-            return;
+            return false;
         }
         self.running_apps_box.set_visible(true);
 
@@ -115,7 +123,7 @@ impl RunningAppsSection {
         }
 
         let total_groups = groups.len();
-        for (_key, wins) in groups.into_iter().take(12) {
+        for (_key, wins) in groups.into_iter().take(max_visible) {
             let any_focused = wins.iter().any(|w| w.is_focused);
             let primary_win = wins.iter().find(|w| w.is_focused).unwrap_or(&wins[0]);
             let app_entry = primary_win
@@ -228,8 +236,8 @@ impl RunningAppsSection {
             self.running_apps_box.append(&btn);
         }
 
-        if total_groups > 12 {
-            let overflow = total_groups - 12;
+        if total_groups > max_visible {
+            let overflow = total_groups - max_visible;
             let more_btn = gtk4::Button::with_label(&format!("+{overflow}"));
             more_btn.add_css_class("nyx-app-dock-btn");
             more_btn.add_css_class("nyx-tabular");
@@ -250,6 +258,7 @@ impl RunningAppsSection {
             });
             self.running_apps_box.append(&more_btn);
         }
+        true
     }
 }
 
@@ -259,7 +268,7 @@ fn show_app_dock_context_popover(
     wins: &[NiriWindow],
     target_close_id: u64,
     locale: UiLocale,
-    slot: &Rc<RefCell<Option<gtk4::Popover>>>,
+    slot: &ActiveRailPopoverSlot,
     tx: &UnboundedSender<UiEvent>,
 ) {
     retire_existing_popover(slot);

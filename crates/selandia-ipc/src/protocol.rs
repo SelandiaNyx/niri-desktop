@@ -201,6 +201,54 @@ impl DockEdge {
     }
 }
 
+/// Visual layout architecture of `Nyx Rail`.
+/// - `FloatingIslands` (default): independent, elastic, compositor-blurred Liquid Glass islands
+///   with pure click-through wallpaper gaps between functional segments.
+/// - `UnifiedSpine`: classic continuous edge-to-edge architectural bar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RailStyle {
+    #[default]
+    #[serde(alias = "islands", alias = "floating", alias = "segmented")]
+    FloatingIslands,
+    #[serde(alias = "unified", alias = "classic", alias = "spine", alias = "solid")]
+    UnifiedSpine,
+}
+
+impl RailStyle {
+    pub const ALL: [Self; 2] = [Self::FloatingIslands, Self::UnifiedSpine];
+
+    pub const fn as_slug(self) -> &'static str {
+        match self {
+            Self::FloatingIslands => "floating_islands",
+            Self::UnifiedSpine => "unified_spine",
+        }
+    }
+
+    pub const fn is_floating(self) -> bool {
+        matches!(self, Self::FloatingIslands)
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug.trim().to_ascii_lowercase().as_str() {
+            "floating_islands" | "floating-islands" | "islands" | "floating" | "segmented"
+            | "split" => Some(Self::FloatingIslands),
+            "unified_spine" | "unified-spine" | "unified" | "classic" | "spine" | "solid"
+            | "continuous" => Some(Self::UnifiedSpine),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self, locale: UiLocale) -> &'static str {
+        match (self, locale) {
+            (Self::FloatingIslands, UiLocale::ZhCn) => "多段悬浮岛",
+            (Self::UnifiedSpine, UiLocale::ZhCn) => "经典连续侧栏",
+            (Self::FloatingIslands, UiLocale::EnUs) => "Floating Islands",
+            (Self::UnifiedSpine, UiLocale::EnUs) => "Unified Spine",
+        }
+    }
+}
+
 /// The 11 pages of `selandia-studio` (`Mod+I`): the `Home` overview dashboard (default landing
 /// page) followed by the 10 comprehensive control domains.
 ///
@@ -644,6 +692,10 @@ pub struct ShellStateSnapshot {
     pub clock_sync_system_tz: bool,
     #[serde(default)]
     pub clock_timezone: Option<String>,
+    #[serde(default)]
+    pub rail_style: RailStyle,
+    #[serde(default = "default_clock_sync_true")]
+    pub rail_show_telemetry: bool,
 }
 
 const fn default_clock_sync_true() -> bool {
@@ -679,6 +731,8 @@ impl Default for ShellStateSnapshot {
             running_window_count: 0,
             clock_sync_system_tz: true,
             clock_timezone: None,
+            rail_style: RailStyle::FloatingIslands,
+            rail_show_telemetry: true,
         }
     }
 }
@@ -706,6 +760,11 @@ pub enum DaemonRequest {
     SetDockEdge {
         edge: DockEdge,
     },
+    SetRailStyle {
+        style: RailStyle,
+        #[serde(default)]
+        show_telemetry: Option<bool>,
+    },
     SetLocale {
         locale: UiLocale,
     },
@@ -719,6 +778,8 @@ pub enum DaemonRequest {
     PerfCycle,
     PerfSet {
         mode: PerfMode,
+        #[serde(default)]
+        auto_enabled: Option<bool>,
     },
     PerfToggleAuto,
     PerfSetAuto {
@@ -742,14 +803,40 @@ pub enum DaemonRequest {
         opacity_override: Option<f32>,
         #[serde(default)]
         font_scale: Option<f32>,
+        #[serde(default)]
+        reduced_motion: Option<bool>,
+        #[serde(default)]
+        clear_opacity_override: bool,
     },
     VolumeStep {
         delta: i16,
     },
+    VolumeSet {
+        percent: u16,
+    },
     VolumeMuteToggle,
     MicMuteToggle,
+    SetAudioOveramp {
+        enabled: bool,
+    },
     BrightnessStep {
         delta: i16,
+    },
+    BrightnessSet {
+        percent: u8,
+    },
+    SetNightLight {
+        enabled: bool,
+        #[serde(default)]
+        kelvin: Option<u32>,
+    },
+    ReloadNotificationRules,
+    ReloadPowerTimers,
+    ReloadPerformancePolicy,
+    RecordColorSwatch {
+        r: u8,
+        g: u8,
+        b: u8,
     },
     MediaControl {
         command: MediaCommand,
@@ -784,6 +871,8 @@ impl DaemonRequest {
             locale: None,
             opacity_override: None,
             font_scale: None,
+            reduced_motion: None,
+            clear_opacity_override: false,
         }
     }
 }

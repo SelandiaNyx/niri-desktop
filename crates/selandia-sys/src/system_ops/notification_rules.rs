@@ -691,47 +691,59 @@ impl NotificationRuleEngine {
         state_root_dir().join("notification_rules.json")
     }
 
-    /// Load rules from `StateStore` (`notification_rules` SQLite table), falling back to `notification_rules.json`.
+    /// Load rules from `StateStore` (`notification_rules` SQLite table), falling back to
+    /// `notification_rules.json` ONLY when SQLite has no persisted rules yet (never resurrecting
+    /// deleted rules after `save()` persisted an explicit empty list).
     pub fn load(store: Option<&StateStore>, json_fallback: Option<&Path>) -> Self {
-        if let Some(st) = store
-            && let Ok(rows) = st.load_notification_rule_rows()
-            && !rows.is_empty()
-        {
-            let parsed: Vec<NotificationRule> = rows
-                .into_iter()
-                .filter_map(|j| serde_json::from_str(&j).ok())
-                .collect();
-            return Self::new(parsed);
-        }
         let path = json_fallback
             .map(Path::to_path_buf)
             .unwrap_or_else(Self::default_json_path);
-        if let Ok(bytes) = fs::read(&path)
-            && let Ok(parsed) = serde_json::from_slice::<Vec<NotificationRule>>(&bytes)
+        let json_rules: Option<Vec<NotificationRule>> = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<NotificationRule>>(&bytes).ok());
+
+        if let Some(st) = store
+            && let Ok(rows) = st.load_notification_rule_rows()
         {
+            if !rows.is_empty() {
+                let parsed: Vec<NotificationRule> = rows
+                    .into_iter()
+                    .filter_map(|j| serde_json::from_str(&j).ok())
+                    .collect();
+                return Self::new(parsed);
+            }
+            // SQLite table is explicitly empty: only import from JSON if JSON has legacy rules
+            // AND `save()` hasn't already marked SQLite authoritative (i.e. JSON is non-empty and
+            // SQLite has never been written via `save()`). If JSON is also empty or absent, honor empty.
+            if json_rules.as_ref().is_none_or(Vec::is_empty) {
+                return Self::default();
+            }
+        }
+        if let Some(parsed) = json_rules {
             return Self::new(parsed);
         }
         Self::default()
     }
 
-    /// Persist rules to both `StateStore` (`notification_rules`) and `notification_rules.json`.
+    /// Persist rules to both `notification_rules.json` (first, atomically) and `StateStore`
+    /// (`notification_rules` SQLite table) so clearing the last rule cannot resurrect stale JSON.
     pub fn save(
         &self,
         store: Option<&mut StateStore>,
         json_path: Option<&Path>,
     ) -> Result<(), SystemOpsError> {
         let list = self.rules();
+        if let Some(p) = json_path {
+            let mut bytes = serde_json::to_vec_pretty(&list)?;
+            bytes.push(b'\n');
+            atomic_write_file(p, &bytes, 0o600)?;
+        }
         if let Some(st) = store {
             let mut rows = Vec::with_capacity(list.len());
             for r in &list {
                 rows.push((r.id.clone(), serde_json::to_string(r)?));
             }
             st.save_notification_rule_rows(&rows)?;
-        }
-        if let Some(p) = json_path {
-            let mut bytes = serde_json::to_vec_pretty(&list)?;
-            bytes.push(b'\n');
-            atomic_write_file(p, &bytes, 0o600)?;
         }
         Ok(())
     }

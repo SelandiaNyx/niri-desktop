@@ -17,10 +17,10 @@ static JSON_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 use selandia_design::{
     ColorMode, CornerProfile, EyeCareMode, MAX_FONT_SCALE, MAX_OPACITY_OVERRIDE, MIN_FONT_SCALE,
     MIN_OPACITY_OVERRIDE, ResolvedTheme, ThemeTargetPaths, default_preset, find_preset,
-    write_cross_app_themes,
+    resolve_opacity_override, write_cross_app_themes,
 };
 use selandia_ipc::{
-    DaemonRequest, DaemonResponse, DockEdge, IpcClient, ShellStateSnapshot, UiLocale,
+    DaemonRequest, DaemonResponse, DockEdge, IpcClient, RailStyle, ShellStateSnapshot, UiLocale,
     default_socket_path,
 };
 use selandia_sys::{
@@ -55,6 +55,8 @@ pub struct ActiveThemeConfig {
     pub corner_override: Option<CornerProfile>,
     pub reduced_motion: bool,
     pub rail_edge: DockEdge,
+    pub rail_style: RailStyle,
+    pub rail_show_telemetry: bool,
     pub locale: UiLocale,
     pub opacity_override: Option<f32>,
     pub font_scale: f32,
@@ -84,7 +86,12 @@ impl ActiveThemeConfig {
             .as_deref()
             .and_then(CornerProfile::from_slug);
         let reduced_motion = app_file.reduced_motion;
-        let opacity = (app_file.opacity as f32).clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE);
+        // Honor explicit `custom_opacity` AND genuine non-default legacy `opacity` values while
+        // ignoring historical `0.95` / `1.0` defaults so frosted presets stay translucent.
+        let opacity_override = resolve_opacity_override(
+            app_file.opacity as f32,
+            app_file.custom_opacity.then_some(true),
+        );
         let font_scale = app_file
             .font_scale
             .clamp(MIN_FONT_SCALE, MAX_FONT_SCALE);
@@ -96,12 +103,21 @@ impl ActiveThemeConfig {
             mode,
             eye_care,
             reduced_motion,
-            Some(opacity),
+            opacity_override,
             Some(font_scale),
         );
         if let Some(p) = corner_override {
             resolved = resolved.with_corner_profile(p);
         }
+        resolved = resolved.with_icon_theme(app_file.icon_theme.clone());
+        let ui_font_ov = (!app_file.font.trim().is_empty() && app_file.font != "Noto Sans CJK SC")
+            .then_some(app_file.font.as_str());
+        let mono_font_ov = (!app_file.mono_font.trim().is_empty()
+            && app_file.mono_font != "JetBrainsMono Nerd Font")
+            .then_some(app_file.mono_font.as_str());
+        let mono_sz_ov =
+            ((app_file.mono_size - 11.5).abs() > 0.05).then_some(app_file.mono_size as f32);
+        resolved = resolved.with_font_overrides(ui_font_ov, mono_font_ov, mono_sz_ov);
 
         Self {
             preset_id: preset.id.to_string(),
@@ -110,8 +126,10 @@ impl ActiveThemeConfig {
             corner_override,
             reduced_motion,
             rail_edge: app_file.rail_edge,
+            rail_style: app_file.rail_style,
+            rail_show_telemetry: app_file.rail_show_telemetry,
             locale,
-            opacity_override: Some(opacity),
+            opacity_override,
             font_scale,
             output_scale: if scale.is_finite() && (0.5..=4.0).contains(&scale) {
                 scale
@@ -131,6 +149,7 @@ impl ActiveThemeConfig {
         self.opacity_override = clamped_opacity;
         self.font_scale = clamped_scale;
 
+        let prev_icon = self.resolved.icon_theme_override.clone();
         let mut resolved = preset.resolve_with_overrides(
             self.mode,
             self.eye_care,
@@ -141,6 +160,7 @@ impl ActiveThemeConfig {
         if let Some(override_profile) = self.corner_override {
             resolved = resolved.with_corner_profile(override_profile);
         }
+        resolved = resolved.with_icon_theme(prev_icon);
         self.preset_id = preset.id.to_string();
         self.resolved = resolved;
     }
@@ -155,6 +175,8 @@ impl ActiveThemeConfig {
             locale: Some(self.locale),
             opacity_override: self.opacity_override,
             font_scale: Some(self.font_scale),
+            reduced_motion: Some(self.reduced_motion),
+            clear_opacity_override: self.opacity_override.is_none(),
         }
     }
 }
@@ -337,7 +359,7 @@ impl StudioRuntime {
 
         let socket_path = default_socket_path();
         let niri = NiriClient::from_env().ok();
-        let audio = AudioController::new(false);
+        let audio = AudioController::new(app_file.audio_overamp);
 
         let brightness = {
             let _guard = tokio_rt.enter();
@@ -433,6 +455,8 @@ impl StudioRuntime {
             perf_mode: user_state.performance.resolved_perf_mode(),
             perf_auto: user_state.performance.auto_dynamic,
             rail_edge: theme_cfg.rail_edge,
+            rail_style: theme_cfg.rail_style,
+            rail_show_telemetry: theme_cfg.rail_show_telemetry,
             active_theme_preset: theme_cfg.preset_id.clone(),
             dark_mode: theme_cfg.mode.is_dark(),
             locale: theme_cfg.locale,
@@ -661,6 +685,9 @@ impl StudioRuntime {
         let corner_profile = cfg.corner_override.map(|p| p.as_str().to_string());
         let reduced_motion = cfg.reduced_motion;
         let rail_edge = cfg.rail_edge;
+        let rail_style = cfg.rail_style;
+        let rail_show_telemetry = cfg.rail_show_telemetry;
+        let custom_opacity = cfg.opacity_override.is_some();
         let opacity = cfg.opacity_override.unwrap_or(0.95);
         let font_scale = cfg.font_scale;
         let scale = cfg.output_scale;
@@ -684,7 +711,10 @@ impl StudioRuntime {
             app_cfg.corner_profile = corner_profile;
             app_cfg.reduced_motion = reduced_motion;
             app_cfg.rail_edge = rail_edge;
+            app_cfg.rail_style = rail_style;
+            app_cfg.rail_show_telemetry = rail_show_telemetry;
             app_cfg.opacity = f64::from(opacity);
+            app_cfg.custom_opacity = custom_opacity;
             app_cfg.font_scale = font_scale;
             let _ = app_cfg.save_to(&app_path);
 
@@ -693,6 +723,11 @@ impl StudioRuntime {
                 IpcClient::send_oneshot(&sock, reload_req),
             )
             .await;
+            if let Ok(niri) = NiriClient::from_env() {
+                let _ = niri
+                    .action(selandia_sys::NiriAction::LoadConfigFile { path: None })
+                    .await;
+            }
         });
     }
 
@@ -732,6 +767,9 @@ impl StudioRuntime {
         let corner_profile = cfg.corner_override.map(|p| p.as_str().to_string());
         let reduced_motion = cfg.reduced_motion;
         let rail_edge = cfg.rail_edge;
+        let rail_style = cfg.rail_style;
+        let rail_show_telemetry = cfg.rail_show_telemetry;
+        let custom_opacity = cfg.opacity_override.is_some();
         let opacity = cfg.opacity_override.unwrap_or(0.95);
         let font_scale = cfg.font_scale;
         let scale = cfg.output_scale;
@@ -758,7 +796,10 @@ impl StudioRuntime {
                     app_cfg.corner_profile = corner_profile;
                     app_cfg.reduced_motion = reduced_motion;
                     app_cfg.rail_edge = rail_edge;
+                    app_cfg.rail_style = rail_style;
+                    app_cfg.rail_show_telemetry = rail_show_telemetry;
                     app_cfg.opacity = f64::from(opacity);
+                    app_cfg.custom_opacity = custom_opacity;
                     app_cfg.font_scale = font_scale;
                     let _ = app_cfg.save_to(&app_path);
 
@@ -772,6 +813,11 @@ impl StudioRuntime {
                     IpcClient::send_oneshot(&sock, reload_req),
                 )
                 .await;
+                if let Ok(niri) = NiriClient::from_env() {
+                    let _ = niri
+                        .action(selandia_sys::NiriAction::LoadConfigFile { path: None })
+                        .await;
+                }
 
                 results
             },
@@ -779,18 +825,64 @@ impl StudioRuntime {
         );
     }
 
-    /// Persist 4-way `DockEdge`, send `DaemonRequest::SetDockEdge`, AND send full `DaemonRequest::ReloadTheme`.
+    /// Persist 4-way `DockEdge` to `appearance.json` and dispatch `DaemonRequest::SetDockEdge`
+    /// sequentially under `theme_write_lock` (avoiding concurrent dual-write races).
     pub fn persist_and_broadcast_dock_edge(&self, cfg: &ActiveThemeConfig) {
         if self.read_only_mode {
             return;
         }
-        self.send_daemon_ipc(DaemonRequest::SetDockEdge {
-            edge: cfg.rail_edge,
+        let edge = cfg.rail_edge;
+        let sock = self.socket_path.clone();
+        let write_lock = Arc::clone(&self.theme_write_lock);
+        self.tokio_rt.spawn(async move {
+            let _guard = write_lock.lock().await;
+            let app_path = AppearanceConfigFile::default_path();
+            let mut app_cfg = AppearanceConfigFile::load_from(&app_path);
+            app_cfg.rail_edge = edge;
+            let _ = app_cfg.save_to(&app_path);
+
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                IpcClient::send_oneshot(&sock, DaemonRequest::SetDockEdge { edge }),
+            )
+            .await;
         });
-        self.persist_and_broadcast_theme(cfg);
     }
 
-    /// Persist `UiLocale` to `language.json`, send `DaemonRequest::SetLocale`, AND send full `DaemonRequest::ReloadTheme`.
+    /// Persist `RailStyle` + independent telemetry island toggle to `appearance.json` and immediately
+    /// dispatch `DaemonRequest::SetRailStyle` to `selandia-shell` for live 5-island reflow.
+    pub fn persist_and_broadcast_rail_style(&self, cfg: &ActiveThemeConfig) {
+        if self.read_only_mode {
+            return;
+        }
+        let style = cfg.rail_style;
+        let show_telemetry = cfg.rail_show_telemetry;
+        let sock = self.socket_path.clone();
+        let write_lock = Arc::clone(&self.theme_write_lock);
+        self.tokio_rt.spawn(async move {
+            let _guard = write_lock.lock().await;
+            let app_path = AppearanceConfigFile::default_path();
+            let mut app_cfg = AppearanceConfigFile::load_from(&app_path);
+            app_cfg.rail_style = style;
+            app_cfg.rail_show_telemetry = show_telemetry;
+            let _ = app_cfg.save_to(&app_path);
+
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                IpcClient::send_oneshot(
+                    &sock,
+                    DaemonRequest::SetRailStyle {
+                        style,
+                        show_telemetry: Some(show_telemetry),
+                    },
+                ),
+            )
+            .await;
+        });
+    }
+
+    /// Persist `UiLocale` to `language.json` and send `DaemonRequest::SetLocale` serialized under
+    /// `theme_write_lock` (avoiding concurrent dual-spawn writes against `appearance.json`).
     pub fn persist_and_broadcast_locale(&self, cfg: &ActiveThemeConfig) {
         if self.read_only_mode {
             return;
@@ -811,7 +903,6 @@ impl StudioRuntime {
             )
             .await;
         });
-        self.persist_and_broadcast_theme(cfg);
     }
 
     /// Persist status-bar/calendar/lockscreen clock timezone settings to `language.json` and
@@ -1457,6 +1548,7 @@ mod tests {
             corner_profile: Some(CornerProfile::ArchitecturalCrisp.as_str().into()),
             reduced_motion: true,
             opacity: 9.9,
+            custom_opacity: true,
             font_scale: 0.1,
             rail_edge: DockEdge::Right,
             ..AppearanceConfigFile::default()
@@ -1493,6 +1585,8 @@ mod tests {
                 locale,
                 opacity_override,
                 font_scale,
+                reduced_motion,
+                clear_opacity_override,
             } => {
                 assert_eq!(preset.as_deref(), Some(default_preset().id));
                 assert_eq!(dark, Some(false));
@@ -1505,8 +1599,49 @@ mod tests {
                 assert_eq!(locale, Some(UiLocale::EnUs));
                 assert_eq!(opacity_override, Some(MIN_OPACITY_OVERRIDE));
                 assert_eq!(font_scale, Some(MAX_FONT_SCALE));
+                assert_eq!(reduced_motion, Some(true));
+                assert!(!clear_opacity_override);
             }
             other => panic!("unexpected daemon request: {other:?}"),
         }
+    }
+
+    #[test]
+    fn active_theme_config_ignores_legacy_opaque_default_without_flag() {
+        let user_state = UserDesktopState::default();
+        let lang_file = LanguageConfigFile::default();
+
+        let legacy_opaque = AppearanceConfigFile {
+            opacity: 1.0,
+            custom_opacity: false,
+            ..AppearanceConfigFile::default()
+        };
+        assert_eq!(
+            ActiveThemeConfig::from_files(&user_state, &legacy_opaque, &lang_file, 1.0)
+                .opacity_override,
+            None
+        );
+
+        let legacy_custom = AppearanceConfigFile {
+            opacity: 0.82,
+            custom_opacity: false,
+            ..AppearanceConfigFile::default()
+        };
+        assert_eq!(
+            ActiveThemeConfig::from_files(&user_state, &legacy_custom, &lang_file, 1.0)
+                .opacity_override,
+            Some(0.82)
+        );
+
+        let explicit_opaque = AppearanceConfigFile {
+            opacity: 1.0,
+            custom_opacity: true,
+            ..AppearanceConfigFile::default()
+        };
+        assert_eq!(
+            ActiveThemeConfig::from_files(&user_state, &explicit_opaque, &lang_file, 1.0)
+                .opacity_override,
+            Some(1.0)
+        );
     }
 }

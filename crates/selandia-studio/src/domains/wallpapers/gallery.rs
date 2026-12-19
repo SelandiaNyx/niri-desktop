@@ -1529,10 +1529,20 @@ pub(super) fn build_gallery_card(
             sync_playlist_button(btn, &pl_lbl_c, now_in, loc);
             if !rt.read_only_mode {
                 let ctrl = Arc::clone(&rt.wallpaper_ctrl);
+                let sock = rt.socket_path.clone();
                 rt.tokio_rt.spawn(async move {
                     let mut guard = ctrl.lock().await;
                     guard.state_mut().playlist.items = items_snap;
                     let _ = guard.save_state();
+                    drop(guard);
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        selandia_ipc::IpcClient::send_oneshot(
+                            &sock,
+                            selandia_ipc::DaemonRequest::WallpaperReloadDisplay,
+                        ),
+                    )
+                    .await;
                 });
             }
             sh.notify_playlist_changed();

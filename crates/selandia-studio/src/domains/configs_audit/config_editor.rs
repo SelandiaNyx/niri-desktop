@@ -864,6 +864,15 @@ pub(super) fn build_config_editor_card(
                 );
                 let mgr_bg = Arc::clone(&mgr);
                 let niri_client = rt_exec.niri.clone();
+                let sock_bg = rt_exec.socket_path.clone();
+                let is_fcitx = spec_id.contains("fcitx");
+                let is_shell_state = spec_id.starts_with("state.")
+                    || spec_id.contains("appearance")
+                    || spec_id.contains("language")
+                    || spec_id.contains("night_light")
+                    || spec_id.contains("power")
+                    || spec_id.contains("performance");
+                let live_reloaded = is_niri || is_fcitx || is_shell_state;
 
                 btn_save_self.set_sensitive(false);
                 btn_save_self.set_label(tr(loc, "保存中…", "Saving…"));
@@ -913,11 +922,30 @@ pub(super) fn build_config_editor_card(
                                 };
                                 (kind, e.to_string())
                             });
-                        if res.is_ok()
-                            && is_niri
-                            && let Some(client) = niri_client
-                        {
-                            let _ = client.action(NiriAction::LoadConfigFile { path: None }).await;
+                        if res.is_ok() {
+                            if is_niri
+                                && let Some(client) = niri_client
+                            {
+                                let _ = client.action(NiriAction::LoadConfigFile { path: None }).await;
+                            } else if is_fcitx {
+                                let _ = std::process::Command::new("fcitx5-remote")
+                                    .arg("-r")
+                                    .stdin(std::process::Stdio::null())
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::null())
+                                    .spawn();
+                            } else if is_shell_state {
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_millis(500),
+                                    selandia_ipc::IpcClient::send_oneshot(
+                                        &sock_bg,
+                                        selandia_ipc::DaemonRequest::reload_theme_simple(
+                                            None, None,
+                                        ),
+                                    ),
+                                )
+                                .await;
+                            }
                         }
                         let tunables_snap = if res.is_ok() && needs_tunable_sync {
                             tokio::task::spawn_blocking(probe_kernel_tunables).await.ok()
@@ -954,11 +982,17 @@ pub(super) fn build_config_editor_card(
                                         "已保存本地备份并通过管理员鉴权写入系统配置。",
                                         "Saved local backup and committed system configuration via Polkit.",
                                     )
-                                } else {
+                                } else if live_reloaded {
                                     tr(
                                         loc,
                                         "已创建备份并原子保存配置，实时重载已生效。",
                                         "Saved configuration with atomic backup and reloaded active session.",
+                                    )
+                                } else {
+                                    tr(
+                                        loc,
+                                        "已创建备份并原子保存配置（对应应用重新打开或手动重载后生效）。",
+                                        "Saved configuration with atomic backup (takes effect on next app reload).",
                                     )
                                 };
                                 status_done.set_text(msg);
@@ -1074,6 +1108,15 @@ pub(super) fn build_config_editor_card(
                 );
                 let mgr_bg = Arc::clone(&mgr);
                 let niri_client = rt_exec.niri.clone();
+                let sock_bg = rt_exec.socket_path.clone();
+                let is_fcitx = spec_id.contains("fcitx");
+                let is_shell_state = spec_id.starts_with("state.")
+                    || spec_id.contains("appearance")
+                    || spec_id.contains("language")
+                    || spec_id.contains("night_light")
+                    || spec_id.contains("power")
+                    || spec_id.contains("performance");
+                let live_reloaded = is_niri || is_fcitx || is_shell_state;
 
                 undo_btn_self.set_sensitive(false);
                 undo_btn_self.set_label(tr(loc, "撤销中…", "Undoing…"));
@@ -1098,11 +1141,30 @@ pub(super) fn build_config_editor_card(
                         let res = mgr_bg.undo_last_change(&spec_id).await.map_err(|e| {
                             matches!(e, SystemOpsError::PermissionDenied(_))
                         });
-                        if res.is_ok()
-                            && is_niri
-                            && let Some(client) = niri_client
-                        {
-                            let _ = client.action(NiriAction::LoadConfigFile { path: None }).await;
+                        if res.is_ok() {
+                            if is_niri
+                                && let Some(client) = niri_client
+                            {
+                                let _ = client.action(NiriAction::LoadConfigFile { path: None }).await;
+                            } else if is_fcitx {
+                                let _ = std::process::Command::new("fcitx5-remote")
+                                    .arg("-r")
+                                    .stdin(std::process::Stdio::null())
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::null())
+                                    .spawn();
+                            } else if is_shell_state {
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_millis(500),
+                                    selandia_ipc::IpcClient::send_oneshot(
+                                        &sock_bg,
+                                        selandia_ipc::DaemonRequest::reload_theme_simple(
+                                            None, None,
+                                        ),
+                                    ),
+                                )
+                                .await;
+                            }
                         }
                         let restored_txt = mgr_bg.read_config_text(&spec_id).unwrap_or_default();
                         let tunables_snap = if res.is_ok() && needs_tunable_sync {
@@ -1142,11 +1204,19 @@ pub(super) fn build_config_editor_card(
                                     },
                                     &bak_txt,
                                 );
-                                let msg = tr(
-                                    loc,
-                                    "已恢复最近一次备份并重新应用配置。",
-                                    "Restored most recent backup and reloaded configuration.",
-                                );
+                                let msg = if live_reloaded {
+                                    tr(
+                                        loc,
+                                        "已恢复最近一次备份并重新应用配置。",
+                                        "Restored most recent backup and reloaded configuration.",
+                                    )
+                                } else {
+                                    tr(
+                                        loc,
+                                        "已恢复最近一次备份（对应应用重新打开后生效）。",
+                                        "Restored most recent backup (takes effect on next app reload).",
+                                    )
+                                };
                                 status_done.set_text(msg);
                                 coord_done.toast(msg);
                             }

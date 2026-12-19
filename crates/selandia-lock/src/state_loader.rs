@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use selandia_design::{
     ColorMode, CornerProfile, EyeCareMode, ResolvedTheme, default_preset, find_preset,
+    resolve_opacity_override,
 };
 use selandia_ipc::UiLocale;
 use serde::Deserialize;
@@ -26,6 +27,7 @@ struct AppearanceJson {
     corner_profile: Option<String>,
     reduced_motion: Option<bool>,
     opacity: Option<f32>,
+    custom_opacity: Option<bool>,
     font_scale: Option<f32>,
     font_size: Option<f32>,
     locale: Option<String>,
@@ -217,8 +219,16 @@ pub fn load_visual_config_from_dir_with_corner_profile(
     let font_scale = app_json
         .font_scale
         .or_else(|| app_json.font_size.map(|px| px / 14.0));
-    let mut theme =
-        preset.resolve_with_overrides(mode, eye_care, reduced_motion, app_json.opacity, font_scale);
+    let opacity_override = app_json
+        .opacity
+        .and_then(|op| resolve_opacity_override(op, app_json.custom_opacity));
+    let mut theme = preset.resolve_with_overrides(
+        mode,
+        eye_care,
+        reduced_motion,
+        opacity_override,
+        font_scale,
+    );
     if let Some(profile) = corner_profile_override.or_else(|| {
         if preset_override.is_none() {
             app_json
@@ -463,6 +473,61 @@ mod tests {
             forced_cfg.theme.corner_profile,
             CornerProfile::TechnicalChamfer
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn default_opacity_without_custom_opacity_flag_does_not_clobber_preset_glass() {
+        let tmp = std::env::temp_dir().join(format!(
+            "selandia-lock-opacity-flag-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            tmp.join("appearance.json"),
+            r#"{"preset":"nyx_architectural","color_mode":"dark","opacity":0.95,"custom_opacity":false}"#,
+        )
+        .unwrap();
+
+        let cfg = load_visual_config_from_dir(&tmp, None, None, None, None);
+        assert_eq!(cfg.theme.opacity_override, None);
+
+        fs::write(
+            tmp.join("appearance.json"),
+            r#"{"preset":"nyx_architectural","color_mode":"dark","opacity":0.95,"custom_opacity":true}"#,
+        )
+        .unwrap();
+        let cfg_custom = load_visual_config_from_dir(&tmp, None, None, None, None);
+        assert_eq!(cfg_custom.theme.opacity_override, Some(0.95));
+
+        fs::write(
+            tmp.join("appearance.json"),
+            r#"{"preset":"nyx_architectural","color_mode":"dark","opacity":1.0}"#,
+        )
+        .unwrap();
+        let cfg_legacy_opaque = load_visual_config_from_dir(&tmp, None, None, None, None);
+        assert_eq!(cfg_legacy_opaque.theme.opacity_override, None);
+
+        fs::write(
+            tmp.join("appearance.json"),
+            r#"{"preset":"nyx_architectural","color_mode":"dark","opacity":0.82}"#,
+        )
+        .unwrap();
+        let cfg_legacy_custom = load_visual_config_from_dir(&tmp, None, None, None, None);
+        assert_eq!(cfg_legacy_custom.theme.opacity_override, Some(0.82));
+
+        fs::write(
+            tmp.join("appearance.json"),
+            r#"{"preset":"nyx_architectural","color_mode":"dark","opacity":1.0,"custom_opacity":true}"#,
+        )
+        .unwrap();
+        let cfg_explicit_opaque = load_visual_config_from_dir(&tmp, None, None, None, None);
+        assert_eq!(cfg_explicit_opaque.theme.opacity_override, Some(1.0));
 
         let _ = fs::remove_dir_all(&tmp);
     }
