@@ -15,8 +15,14 @@
 //!   detached process spawner.
 //! - `omniray_colors`: CSS color literal/function parser (`#RGB`/`#RRGGBB`/`#RRGGBBAA`, `rgb()`,
 //!   `rgba()`, `hsl()`, `hsla()`) and pure-Rust sRGB <-> HSL / OKLab -> OKLCH perceptual converter.
-//! - `omniray_eval`: Omni-Ray calculator entry point, base (`hex`/`bin`/`oct`/`dec`) and physical
-//!   unit/temperature/frame-rate conversions, and depth-guarded recursive-descent `MathParser`.
+//! - `omniray_emoji`: Compact `&'static` `.rodata` bilingual (`zh_CN` + `en_US`) emoji, arrow,
+//!   math/UI glyph, and kaomoji picker table.
+//! - `omniray_eval`: Omni-Ray calculator entry point, base (`hex`/`bin`/`oct`/`dec`), zero-network
+//!   timestamp/world-clock, and physical unit/temperature/frame-rate conversions, plus depth-guarded
+//!   recursive-descent `MathParser`.
+//! - `omniray_snippets`: Fault-isolated `$XDG_CONFIG_HOME/selandia-niri/snippets.json` store with
+//!   `0o600` atomic writes, dynamic `{{date}}`/`{{time}}`/`{{datetime}}`/`{{clipboard}}` expansion,
+//!   and inline `;+ key = text` / `;- key` command parsing.
 //! - `state_store`: Read-only `$XDG_STATE_HOME/selandia-niri/*.json` state hydration and
 //!   idempotent one-shot SQLite `notification_history.json` migrator.
 //!
@@ -28,7 +34,9 @@ pub mod desktop_scanner;
 pub mod frecency_rank;
 pub mod launch_spec;
 pub mod omniray_colors;
+pub mod omniray_emoji;
 pub mod omniray_eval;
+pub mod omniray_snippets;
 pub mod state_store;
 
 #[cfg(test)]
@@ -53,7 +61,14 @@ pub use launch_spec::{
     launch_desktop_app_with_profile,
 };
 pub use omniray_colors::ColorSwatchInfo;
+pub use omniray_emoji::{EMOJI_TABLE, EmojiCategory, EmojiEntry, search_emojis};
 pub use omniray_eval::{OmniEvalResult, eval_omni_expression};
+pub use omniray_snippets::{
+    SnippetCommand, SnippetEntry, default_snippets, expand_snippet_now, expand_snippet_template,
+    is_valid_snippet_key, load_snippets, load_snippets_from, local_tz_offset_secs,
+    parse_snippet_command, remove_snippet_in, save_snippets_to, search_snippets,
+    snippets_config_path, upsert_snippet_in,
+};
 pub use state_store::{
     MigratedAppearanceState, MigratedLanguageState, MigratedNightLightState,
     MigratedPerformanceState, MigratedPowerState, MigratedWallpaperState, UserDesktopState,

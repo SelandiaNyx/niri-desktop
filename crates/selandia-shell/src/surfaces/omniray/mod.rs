@@ -1,34 +1,45 @@
 //! Surface 3: `Omni-Ray` (`Mod+Space` / `Mod+V`, `namespace = "selandia-omniray"`, `Layer::Overlay`, `KeyboardMode::Exclusive`).
 //!
 //! `760 × 480` upper-third floating command palette, Studio deep-jump launcher & clipboard deck:
-//! - [`commands_catalog`]: 14 Instant OS Actions + 86 Deep Studio Settings Entries (`zh_CN` & `en_US`)
-//! - [`query_engine`]: `>` Command & Settings Palette + unified `.desktop` / command / calc / window / clipboard ranking & bounded caches
+//! - [`commands_catalog`]: 16 Instant OS Actions (with live state badges) + 87 Deep Studio Settings Entries (`zh_CN` & `en_US`)
+//! - [`power_modes`]: Bounded async `$HOME` file quick-jump (`.`), UID-filtered `/proc` process manager (`!`), and fuzzy/acronym window scorer
+//! - [`query_engine`]: `>` / `:` / `;` / `.` / `!` prefix routing + unified `.desktop` / command / calc / window / clipboard ranking & bounded caches
 //! - [`list_rendering`]: Left `296px` row list + Right `440px` Live Rich Preview Pane + OKLCH color swatches
 //! - This `mod.rs`: `OmniRaySurface` GTK4 Layer-Shell window, reliable focus grab, keyboard navigation, and item activation.
 
 mod commands_catalog;
 mod list_rendering;
+mod power_modes;
 mod query_engine;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use selandia_design::tr;
-use selandia_ipc::{ShellSurface, SurfaceAction, UiLocale};
+use selandia_ipc::{OsdPayload, RailStyle, ShellSurface, SurfaceAction, UiLocale};
+use selandia_sys::apps_and_store::{
+    SnippetCommand, SnippetEntry, expand_snippet_now, load_snippets, remove_snippet_in,
+    snippets_config_path, upsert_snippet_in,
+};
 use selandia_sys::{DesktopAppEntry, GpuLaunchMode};
 use tokio::sync::mpsc::UnboundedSender;
 
 pub use commands_catalog::audit_command_catalog_copy;
 use list_rendering::{
-    populate_omni_listbox, rasterize_app_icon_texture, render_preview_pane,
+    OmniPreviewCtx, populate_omni_listbox, rasterize_app_icon_texture, render_preview_pane,
+};
+use power_modes::{
+    FileSearchResult, open_path_detached, resolve_safe_home_dir, search_home_files_bounded,
 };
 use query_engine::{
-    APP_ICON_CACHE_CAP, BoundedIconCache, OmniItem, TextureLruCache, build_omni_items,
-    effective_omni_mode, is_command_palette_query,
+    APP_ICON_CACHE_CAP, BoundedIconCache, MAX_DISPLAY_RESULTS, OmniItem, PowerPrefix,
+    TextureLruCache, build_omni_items_with_extras, detect_power_prefix, effective_omni_mode,
 };
 
 use crate::state::{OmniMode, ShellModel, UiEvent, now_epoch_ms};
@@ -44,6 +55,9 @@ pub(crate) fn compute_omniray_top_margin(monitor_height_px: i32) -> i32 {
         .round()
         .clamp(72.0, 180.0) as i32
 }
+
+type OmniRenderKey = (OmniMode, String, u64, UiLocale, u64, Option<i32>);
+type ProcessSignalCallback = Rc<dyn Fn(i32, String, bool)>;
 
 pub struct OmniRaySurface {
     pub window: gtk4::ApplicationWindow,
@@ -64,13 +78,22 @@ pub struct OmniRaySurface {
     preview_box: gtk4::Box,
     items: Rc<RefCell<Vec<OmniItem>>>,
     locale: Rc<Cell<UiLocale>>,
+    current_rail_style: Rc<Cell<RailStyle>>,
+    snippets_cache: Rc<RefCell<Option<Vec<SnippetEntry>>>>,
+    latest_clipboard_text: Rc<RefCell<Option<String>>>,
+    file_search_gen: Arc<AtomicU64>,
+    file_results: Rc<RefCell<Vec<FileSearchResult>>>,
+    last_file_query: Rc<RefCell<Option<String>>>,
+    sigkill_armed_pid: Rc<Cell<Option<i32>>>,
+    sigkill_arm_timer: Rc<RefCell<Option<glib::SourceId>>>,
+    preview_ctx_base: OmniPreviewCtx,
     tex_cache: Rc<RefCell<TextureLruCache>>,
     app_icon_cache: Rc<RefCell<BoundedIconCache<gdk4::Texture>>>,
     failed_app_icons: Rc<RefCell<HashSet<String>>>,
     known_app_icons: Rc<RefCell<HashSet<String>>>,
     preview_debounce_timer: Rc<RefCell<Option<glib::SourceId>>>,
-    last_render_key: RefCell<Option<(OmniMode, String, u64, UiLocale)>>,
-    last_ui_chrome_key: RefCell<Option<(OmniMode, bool, UiLocale, i32)>>,
+    last_render_key: RefCell<Option<OmniRenderKey>>,
+    last_ui_chrome_key: RefCell<Option<(OmniMode, PowerPrefix, UiLocale, i32)>>,
     suppress_entry_signal: Rc<Cell<bool>>,
     pending_focus: Rc<Cell<bool>>,
     had_active_focus: Rc<Cell<bool>>,
@@ -127,6 +150,14 @@ impl OmniRaySurface {
 
         let mode = Rc::new(Cell::new(OmniMode::Apps));
         let locale = Rc::new(Cell::new(loc));
+        let current_rail_style = Rc::new(Cell::new(model.snapshot.rail_style));
+        let snippets_cache: Rc<RefCell<Option<Vec<SnippetEntry>>>> = Rc::new(RefCell::new(None));
+        let latest_clipboard_text: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let file_search_gen = Arc::new(AtomicU64::new(0));
+        let file_results: Rc<RefCell<Vec<FileSearchResult>>> = Rc::new(RefCell::new(Vec::new()));
+        let last_file_query: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let sigkill_armed_pid: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
+        let sigkill_arm_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
         let items: Rc<RefCell<Vec<OmniItem>>> = Rc::new(RefCell::new(Vec::new()));
         let tex_cache = Rc::new(RefCell::new(TextureLruCache::default()));
         let app_icon_cache: Rc<RefCell<BoundedIconCache<gdk4::Texture>>> =
@@ -265,11 +296,11 @@ impl OmniRaySurface {
         // ---------------------------------------------------------------------
         let search_entry = gtk4::Entry::new();
         search_entry.add_css_class("nyx-omniray-entry");
-        search_entry.set_primary_icon_name(Some(icon_for_mode(OmniMode::Apps, false)));
+        search_entry.set_primary_icon_name(Some(icon_for_mode(OmniMode::Apps, PowerPrefix::None)));
         search_entry.set_placeholder_text(Some(tr(
             loc,
-            "搜索应用、系统设置与动作，输入 > 打开命令面板，或算式如 3840/1.25、#39C5BB…",
-            "Search apps, settings & actions (> command palette), or 3840/1.25, #39C5BB…",
+            "搜索应用、设置与算式；前缀 > 命令  : 表情  ; 片段  . 文件  ! 进程",
+            "Search apps, settings, calc; prefixes: > cmds  : emoji  ; snippets  . files  ! proc",
         )));
         card.append(&search_entry);
 
@@ -302,8 +333,8 @@ impl OmniRaySurface {
         let footer_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let hint_label = gtk4::Label::new(Some(tr(
             loc,
-            "Ctrl+1~4 切换模式 · > 命令面板 · Tab 轮换 · Enter 执行 · Shift+Enter 独显或仅复制 · Esc 关闭",
-            "Ctrl+1–4 Mode · > Commands · Tab Cycle · Enter Run · Shift+Enter dGPU/Copy · Esc Close",
+            "Ctrl+1~4 模式 · > 命令 : 表情 ; 片段 . 文件 ! 进程 · Enter 执行 · Esc 清空或关闭",
+            "Ctrl+1–4 Mode · > Cmd : Emoji ; Snippet . File ! Proc · Enter Run · Esc Clear/Close",
         )));
         hint_label.add_css_class("nyx-caption");
         hint_label.set_halign(gtk4::Align::Start);
@@ -349,6 +380,211 @@ impl OmniRaySurface {
             });
         }
 
+        // Shared main-loop callbacks for local power-mode actions (snippets & process signaling)
+        let on_snippet_copy: Rc<dyn Fn(String, String)> = {
+            let clip_ref = Rc::clone(&latest_clipboard_text);
+            let loc_r = Rc::clone(&locale);
+            let tx_c = ui_tx.clone();
+            Rc::new(move |key: String, template: String| {
+                let expanded = expand_snippet_now(&template, clip_ref.borrow().as_deref());
+                let label = match loc_r.get() {
+                    UiLocale::ZhCn => format!("已展开并复制片段 ;{key}"),
+                    UiLocale::EnUs => format!("Copied snippet ;{key}"),
+                };
+                let _ = tx_c.send(UiEvent::CopyTextAndClose {
+                    text: expanded,
+                    label,
+                });
+            })
+        };
+
+        let on_snippet_cmd: Rc<dyn Fn(SnippetCommand)> = {
+            let cache_ref = Rc::clone(&snippets_cache);
+            let loc_r = Rc::clone(&locale);
+            let entry_r = search_entry.clone();
+            let tx_c = ui_tx.clone();
+            Rc::new(move |cmd: SnippetCommand| {
+                let path = snippets_config_path();
+                let l = loc_r.get();
+                match cmd {
+                    SnippetCommand::Add { key, text } => match upsert_snippet_in(&path, &key, &text) {
+                        Ok(updated) => {
+                            *cache_ref.borrow_mut() = Some(updated);
+                            entry_r.set_text(";");
+                            let _ = tx_c.send(UiEvent::ShowOsd(OsdPayload::Custom {
+                                icon: "emblem-ok-symbolic".to_string(),
+                                label: match l {
+                                    UiLocale::ZhCn => format!("已保存片段 ;{key}"),
+                                    UiLocale::EnUs => format!("Saved snippet ;{key}"),
+                                },
+                                progress: None,
+                            }));
+                        }
+                        Err(_) => {
+                            let _ = tx_c.send(UiEvent::ShowOsd(OsdPayload::Custom {
+                                icon: "dialog-warning-symbolic".to_string(),
+                                label: tr(l, "保存片段失败", "Failed to save snippet").to_string(),
+                                progress: None,
+                            }));
+                        }
+                    },
+                    SnippetCommand::Remove { key } => match remove_snippet_in(&path, &key) {
+                        Ok((updated, removed)) => {
+                            *cache_ref.borrow_mut() = Some(updated);
+                            entry_r.set_text(";");
+                            let label = match (removed, l) {
+                                (true, UiLocale::ZhCn) => format!("已删除片段 ;{key}"),
+                                (false, UiLocale::ZhCn) => format!("未找到片段 ;{key}"),
+                                (true, UiLocale::EnUs) => format!("Removed snippet ;{key}"),
+                                (false, UiLocale::EnUs) => format!("Snippet not found: ;{key}"),
+                            };
+                            let _ = tx_c.send(UiEvent::ShowOsd(OsdPayload::Custom {
+                                icon: "user-trash-symbolic".to_string(),
+                                label,
+                                progress: None,
+                            }));
+                        }
+                        Err(_) => {
+                            let _ = tx_c.send(UiEvent::ShowOsd(OsdPayload::Custom {
+                                icon: "dialog-warning-symbolic".to_string(),
+                                label: tr(l, "删除片段失败", "Failed to remove snippet")
+                                    .to_string(),
+                                progress: None,
+                            }));
+                        }
+                    },
+                }
+            })
+        };
+
+        let on_process_signal: Rc<dyn Fn(i32, String, bool)> = {
+            let armed_ref = Rc::clone(&sigkill_armed_pid);
+            let timer_ref = Rc::clone(&sigkill_arm_timer);
+            let loc_r = Rc::clone(&locale);
+            let lb_r = listbox.clone();
+            let items_r = Rc::clone(&items);
+            let prev_r = preview_box.clone();
+            let mode_r = Rc::clone(&mode);
+            let entry_r = search_entry.clone();
+            let tex_r = Rc::clone(&tex_cache);
+            let icon_r = Rc::clone(&app_icon_cache);
+            let rail_r = Rc::clone(&current_rail_style);
+            let on_sc = Rc::clone(&on_snippet_copy);
+            let on_scmd = Rc::clone(&on_snippet_cmd);
+            let tx_c = ui_tx.clone();
+            // Self-referencing cell so disarm timer can re-render the row cleanly.
+            let self_cb: Rc<RefCell<Option<ProcessSignalCallback>>> =
+                Rc::new(RefCell::new(None));
+            let self_cb_weak = Rc::downgrade(&self_cb);
+
+            let cb: ProcessSignalCallback = Rc::new(move |pid, name, force_sigkill| {
+                let l = loc_r.get();
+                if force_sigkill && armed_ref.get() != Some(pid) {
+                    if let Some(src) = timer_ref.borrow_mut().take() {
+                        src.remove();
+                    }
+                    armed_ref.set(Some(pid));
+                    // Re-render current preview button immediately to show armed confirmation.
+                    if let Some(self_rc) = self_cb_weak.upgrade().and_then(|c| c.borrow().clone())
+                        && let Some(row) = lb_r.selected_row()
+                        && let Ok(idx) = usize::try_from(row.index())
+                    {
+                        let ctx = OmniPreviewCtx {
+                            current_rail_style: rail_r.get(),
+                            sigkill_armed_pid: Some(pid),
+                            on_snippet_copy: Rc::clone(&on_sc),
+                            on_snippet_cmd: Rc::clone(&on_scmd),
+                            on_process_signal: self_rc,
+                        };
+                        let borrowed = items_r.borrow();
+                        let raw_q = entry_r.text();
+                        let trimmed_q = raw_q.trim();
+                        render_preview_pane(
+                            &prev_r,
+                            borrowed.get(idx),
+                            None,
+                            None,
+                            effective_omni_mode(mode_r.get(), trimmed_q),
+                            trimmed_q.is_empty(),
+                            l,
+                            &tex_r,
+                            &icon_r.borrow(),
+                            &tx_c,
+                            &ctx,
+                        );
+                    }
+                    let armed_c = Rc::clone(&armed_ref);
+                    let timer_c = Rc::clone(&timer_ref);
+                    let src = glib::timeout_add_local_once(Duration::from_secs(3), move || {
+                        *timer_c.borrow_mut() = None;
+                        if armed_c.get() == Some(pid) {
+                            armed_c.set(None);
+                        }
+                    });
+                    *timer_ref.borrow_mut() = Some(src);
+                    return;
+                }
+
+                if let Some(src) = timer_ref.borrow_mut().take() {
+                    src.remove();
+                }
+                armed_ref.set(None);
+
+                let _ = tx_c.send(UiEvent::Surface {
+                    surface: ShellSurface::Launcher,
+                    action: SurfaceAction::Close,
+                });
+                let tx_done = tx_c.clone();
+                let name_c = name.clone();
+                glib::spawn_future_local(async move {
+                    let res = gio::spawn_blocking(move || {
+                        selandia_sys::system_ops::terminate_user_process(pid, force_sigkill)
+                    })
+                    .await;
+                    let ok = matches!(res, Ok(Ok(())));
+                    let label = match (ok, force_sigkill, l) {
+                        (true, false, UiLocale::ZhCn) => {
+                            format!("已发送终止信号至 {name_c} ({pid})")
+                        }
+                        (true, true, UiLocale::ZhCn) => {
+                            format!("已强制终止 {name_c} ({pid})")
+                        }
+                        (false, _, UiLocale::ZhCn) => {
+                            format!("无法终止受保护或无权限进程 ({pid})")
+                        }
+                        (true, false, UiLocale::EnUs) => {
+                            format!("Sent SIGTERM to {name_c} ({pid})")
+                        }
+                        (true, true, UiLocale::EnUs) => {
+                            format!("Sent SIGKILL to {name_c} ({pid})")
+                        }
+                        (false, _, UiLocale::EnUs) => {
+                            format!("Refused or failed to signal PID {pid}")
+                        }
+                    };
+                    let _ = tx_done.send(UiEvent::ShowOsd(OsdPayload::Custom {
+                        icon: if ok {
+                            "utilities-system-monitor-symbolic".to_string()
+                        } else {
+                            "dialog-warning-symbolic".to_string()
+                        },
+                        label,
+                        progress: None,
+                    }));
+                });
+            });
+            *self_cb.borrow_mut() = Some(Rc::clone(&cb));
+            cb
+        };
+
+        let preview_ctx_base = OmniPreviewCtx {
+            current_rail_style: current_rail_style.get(),
+            sigkill_armed_pid: None,
+            on_snippet_copy,
+            on_snippet_cmd,
+            on_process_signal,
+        };
+
         // Wire row selection -> immediate Live Preview for lightweight items (`>`, Studio settings,
         // apps, windows, calc) so clicking a preview footer button never lags behind selection, and
         // 40ms debounce only for clipboard history payloads/textures.
@@ -362,6 +598,9 @@ impl OmniRaySurface {
             let cache_ref = Rc::clone(&tex_cache);
             let icon_cache_ref = Rc::clone(&app_icon_cache);
             let timer_slot = Rc::clone(&preview_debounce_timer);
+            let rail_ref = Rc::clone(&current_rail_style);
+            let armed_ref = Rc::clone(&sigkill_armed_pid);
+            let ctx_base = preview_ctx_base.clone();
             let tx = ui_tx.clone();
             listbox.connect_row_selected(move |_, row| {
                 if let Some(prev_src) = timer_slot.borrow_mut().take() {
@@ -379,6 +618,9 @@ impl OmniRaySurface {
                     let raw_q = entry_ref.text();
                     let trimmed_q = raw_q.trim();
                     let eff_mode = effective_omni_mode(mode_ref.get(), trimmed_q);
+                    let mut ctx = ctx_base.clone();
+                    ctx.current_rail_style = rail_ref.get();
+                    ctx.sigkill_armed_pid = armed_ref.get();
                     render_preview_pane(
                         &prev_ref,
                         selected,
@@ -390,6 +632,7 @@ impl OmniRaySurface {
                         &cache_ref,
                         &icon_cache_ref.borrow(),
                         &tx,
+                        &ctx,
                     );
                     return;
                 }
@@ -402,6 +645,9 @@ impl OmniRaySurface {
                 let cache_c = Rc::clone(&cache_ref);
                 let icons_c = Rc::clone(&icon_cache_ref);
                 let timer_c = Rc::clone(&timer_slot);
+                let rail_c = Rc::clone(&rail_ref);
+                let armed_c = Rc::clone(&armed_ref);
+                let ctx_c = ctx_base.clone();
                 let tx_c = tx.clone();
                 let src = glib::timeout_add_local_once(Duration::from_millis(40), move || {
                     *timer_c.borrow_mut() = None;
@@ -413,6 +659,9 @@ impl OmniRaySurface {
                     let raw_q = entry_c.text();
                     let trimmed_q = raw_q.trim();
                     let eff_mode = effective_omni_mode(mode_c.get(), trimmed_q);
+                    let mut ctx = ctx_c.clone();
+                    ctx.current_rail_style = rail_c.get();
+                    ctx.sigkill_armed_pid = armed_c.get();
                     render_preview_pane(
                         &prev_c,
                         selected,
@@ -424,6 +673,7 @@ impl OmniRaySurface {
                         &cache_c,
                         &icons_c.borrow(),
                         &tx_c,
+                        &ctx,
                     );
                 });
                 *timer_slot.borrow_mut() = Some(src);
@@ -435,13 +685,17 @@ impl OmniRaySurface {
             let listbox_ref = listbox.clone();
             let items_ref = Rc::clone(&items);
             let loc_ref = Rc::clone(&locale);
+            let rail_ref = Rc::clone(&current_rail_style);
+            let ctx_base = preview_ctx_base.clone();
             let tx = ui_tx.clone();
             search_entry.connect_activate(move |_| {
                 if let Some(row) = listbox_ref.selected_row()
                     && let Ok(idx) = usize::try_from(row.index())
                     && let Some(item) = items_ref.borrow().get(idx)
                 {
-                    activate_omni_item(item, false, loc_ref.get(), &tx);
+                    let mut ctx = ctx_base.clone();
+                    ctx.current_rail_style = rail_ref.get();
+                    activate_omni_item(item, false, loc_ref.get(), &tx, &ctx);
                 }
             });
         }
@@ -453,6 +707,8 @@ impl OmniRaySurface {
             let lb_click = listbox.clone();
             let items_click = Rc::clone(&items);
             let loc_click = Rc::clone(&locale);
+            let rail_click = Rc::clone(&current_rail_style);
+            let ctx_click = preview_ctx_base.clone();
             let tx_click = ui_tx.clone();
             let recent_c = Rc::clone(&recent_single_click);
             let click = gtk4::GestureClick::new();
@@ -471,7 +727,9 @@ impl OmniRaySurface {
                 {
                     lb_click.select_row(Some(&row));
                     recent_c.set(Some((idx, Instant::now())));
-                    activate_omni_item(&item, false, loc_click.get(), &tx_click);
+                    let mut ctx = ctx_click.clone();
+                    ctx.current_rail_style = rail_click.get();
+                    activate_omni_item(&item, false, loc_click.get(), &tx_click, &ctx);
                 }
             });
             listbox.add_controller(click);
@@ -481,6 +739,8 @@ impl OmniRaySurface {
         {
             let items_ref = Rc::clone(&items);
             let loc_ref = Rc::clone(&locale);
+            let rail_ref = Rc::clone(&current_rail_style);
+            let ctx_act = preview_ctx_base.clone();
             let tx = ui_tx.clone();
             let recent_act = Rc::clone(&recent_single_click);
             listbox.connect_row_activated(move |_, row| {
@@ -494,7 +754,9 @@ impl OmniRaySurface {
                         recent_act.set(None);
                         return;
                     }
-                    activate_omni_item(item, false, loc_ref.get(), &tx);
+                    let mut ctx = ctx_act.clone();
+                    ctx.current_rail_style = rail_ref.get();
+                    activate_omni_item(item, false, loc_ref.get(), &tx, &ctx);
                 }
             });
         }
@@ -517,6 +779,10 @@ impl OmniRaySurface {
             let items_ref = Rc::clone(&items);
             let mode_ref = Rc::clone(&mode);
             let loc_ref = Rc::clone(&locale);
+            let rail_ref = Rc::clone(&current_rail_style);
+            let armed_ref = Rc::clone(&sigkill_armed_pid);
+            let file_gen_ref = Arc::clone(&file_search_gen);
+            let ctx_key = preview_ctx_base.clone();
             let tx = ui_tx.clone();
             let key_ctrl = gtk4::EventControllerKey::new();
             key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -526,6 +792,8 @@ impl OmniRaySurface {
                 let alt = state.contains(gdk4::ModifierType::ALT_MASK);
 
                 if keyval == gdk4::Key::Escape {
+                    armed_ref.set(None);
+                    file_gen_ref.fetch_add(1, Ordering::Relaxed);
                     if !entry_ref.text().is_empty() {
                         entry_ref.set_text("");
                         let _ = entry_ref.grab_focus();
@@ -651,6 +919,27 @@ impl OmniRaySurface {
                     return glib::Propagation::Stop;
                 }
 
+                // Windows mode (`Ctrl+3`): `Ctrl+W` or `Delete` (at end / Shift) closes selected window
+                // non-blockingly via `UiEvent::CloseWindow` (dispatched off main thread by backend).
+                if mode_ref.get() == OmniMode::Windows
+                    && ((ctrl && (keyval == gdk4::Key::w || keyval == gdk4::Key::W))
+                        || keyval == gdk4::Key::Delete)
+                {
+                    let is_ctrl_w = ctrl && (keyval == gdk4::Key::w || keyval == gdk4::Key::W);
+                    let at_end =
+                        entry_ref.position() as usize >= entry_ref.text().chars().count();
+                    if is_ctrl_w || shift || at_end {
+                        if let Some(row) = listbox_ref.selected_row()
+                            && let Ok(idx) = usize::try_from(row.index())
+                            && let Some(OmniItem::Window(win)) = items_ref.borrow().get(idx)
+                        {
+                            let _ = tx.send(UiEvent::CloseWindow(win.id));
+                        }
+                        return glib::Propagation::Stop;
+                    }
+                    return glib::Propagation::Proceed;
+                }
+
                 if keyval == gdk4::Key::Delete && mode_ref.get() == OmniMode::Clipboard {
                     let at_end =
                         entry_ref.position() as usize >= entry_ref.text().chars().count();
@@ -676,7 +965,9 @@ impl OmniRaySurface {
                         && let Some(OmniItem::Calc(res)) = items_ref.borrow().get(idx)
                     {
                         let item = OmniItem::Calc(res.clone());
-                        activate_omni_item(&item, false, loc_ref.get(), &tx);
+                        let mut ctx = ctx_key.clone();
+                        ctx.current_rail_style = rail_ref.get();
+                        activate_omni_item(&item, false, loc_ref.get(), &tx, &ctx);
                         return glib::Propagation::Stop;
                     }
                     return glib::Propagation::Proceed;
@@ -697,7 +988,9 @@ impl OmniRaySurface {
                         && let Ok(idx) = usize::try_from(row.index())
                         && let Some(item) = items_ref.borrow().get(idx)
                     {
-                        activate_omni_item(item, force_secondary, loc_ref.get(), &tx);
+                        let mut ctx = ctx_key.clone();
+                        ctx.current_rail_style = rail_ref.get();
+                        activate_omni_item(item, force_secondary, loc_ref.get(), &tx, &ctx);
                     }
                     return glib::Propagation::Stop;
                 }
@@ -726,6 +1019,15 @@ impl OmniRaySurface {
             preview_box,
             items,
             locale,
+            current_rail_style,
+            snippets_cache,
+            latest_clipboard_text,
+            file_search_gen,
+            file_results,
+            last_file_query,
+            sigkill_armed_pid,
+            sigkill_arm_timer,
+            preview_ctx_base,
             tex_cache,
             app_icon_cache,
             failed_app_icons: Rc::new(RefCell::new(HashSet::new())),
@@ -762,7 +1064,18 @@ impl OmniRaySurface {
 
     pub fn animate_close(&self, reduced_motion: bool) {
         self.disarm_clear_clip();
+        self.disarm_sigkill();
+        self.file_search_gen.fetch_add(1, Ordering::Relaxed);
+        *self.last_file_query.borrow_mut() = None;
+        self.file_results.borrow_mut().clear();
         animate_revealer_close(&self.revealer, 120, reduced_motion, &self.anim_gen);
+    }
+
+    fn disarm_sigkill(&self) {
+        if let Some(src) = self.sigkill_arm_timer.borrow_mut().take() {
+            src.remove();
+        }
+        self.sigkill_armed_pid.set(None);
     }
 
     fn disarm_clear_clip(&self) {
@@ -943,6 +1256,12 @@ impl OmniRaySurface {
     }
 
     pub fn clear_transient_caches(&self) {
+        self.disarm_sigkill();
+        self.file_search_gen.fetch_add(1, Ordering::Relaxed);
+        *self.last_file_query.borrow_mut() = None;
+        self.file_results.borrow_mut().clear();
+        *self.snippets_cache.borrow_mut() = None;
+        *self.latest_clipboard_text.borrow_mut() = None;
         self.tex_cache.borrow_mut().entries.clear();
         clear_box_children(&self.preview_box);
         *self.last_render_key.borrow_mut() = None;
@@ -955,7 +1274,7 @@ impl OmniRaySurface {
     pub fn set_mode_and_reset_query(&self, new_mode: OmniMode, reset_query: bool) {
         self.mode.set(new_mode);
         self.search_entry
-            .set_primary_icon_name(Some(icon_for_mode(new_mode, false)));
+            .set_primary_icon_name(Some(icon_for_mode(new_mode, PowerPrefix::None)));
         for (i, m) in OmniMode::ALL.into_iter().enumerate() {
             if m == new_mode {
                 self.mode_buttons[i].add_css_class("active");
@@ -987,15 +1306,129 @@ impl OmniRaySurface {
     pub fn refresh_results(&self, model: &ShellModel) {
         let loc = model.locale();
         self.locale.set(loc);
+        self.current_rail_style.set(model.snapshot.rail_style);
 
         let gap = i32::from(model.theme.geometry.layout_gap_px).clamp(6, 12);
 
         let query = self.search_entry.text();
         let q_str = query.as_str().trim();
         let active_mode = effective_omni_mode(self.mode.get(), q_str);
-        let cmd_palette = is_command_palette_query(active_mode, q_str);
+        let prefix = detect_power_prefix(active_mode, q_str);
 
-        let chrome_key = (active_mode, cmd_palette, loc, gap);
+        if prefix != PowerPrefix::Process {
+            self.disarm_sigkill();
+        }
+        if prefix == PowerPrefix::Snippet {
+            if self.snippets_cache.borrow().is_none() {
+                *self.snippets_cache.borrow_mut() = Some(load_snippets());
+            }
+            let clip_text = model
+                .store
+                .search_clipboard_summaries("", 1)
+                .ok()
+                .and_then(|rows| rows.into_iter().next())
+                .and_then(|row| {
+                    if row.mime_type.starts_with("text/") {
+                        model
+                            .store
+                            .get_clipboard_payload(row.id)
+                            .ok()
+                            .flatten()
+                            .map(|b| String::from_utf8_lossy(&b).into_owned())
+                            .or(row.text_preview)
+                    } else {
+                        None
+                    }
+                });
+            *self.latest_clipboard_text.borrow_mut() = clip_text;
+        }
+        if prefix == PowerPrefix::File {
+            let file_q = q_str.trim_start_matches('.').trim().to_string();
+            let needs_scan = self.last_file_query.borrow().as_deref() != Some(file_q.as_str());
+            if needs_scan {
+                *self.last_file_query.borrow_mut() = Some(file_q.clone());
+                let this_gen = self.file_search_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(home) = resolve_safe_home_dir() {
+                    let gen_arc = Arc::clone(&self.file_search_gen);
+                    let results_rc = Rc::clone(&self.file_results);
+                    let lb_rc = self.listbox.clone();
+                    let items_rc = Rc::clone(&self.items);
+                    let prev_rc = self.preview_box.clone();
+                    let loc_rc = Rc::clone(&self.locale);
+                    let tex_rc = Rc::clone(&self.tex_cache);
+                    let icons_rc = Rc::clone(&self.app_icon_cache);
+                    let entry_rc = self.search_entry.clone();
+                    let mode_rc = Rc::clone(&self.mode);
+                    let rail_rc = Rc::clone(&self.current_rail_style);
+                    let armed_rc = Rc::clone(&self.sigkill_armed_pid);
+                    let ctx_base = self.preview_ctx_base.clone();
+                    let tx_c = self.ui_tx.clone();
+                    let apps_empty: Vec<DesktopAppEntry> = Vec::new();
+                    glib::spawn_future_local(async move {
+                        let gen_bg = Arc::clone(&gen_arc);
+                        let hits = gio::spawn_blocking(move || {
+                            search_home_files_bounded(
+                                &home,
+                                &file_q,
+                                &gen_bg,
+                                this_gen,
+                                MAX_DISPLAY_RESULTS,
+                            )
+                        })
+                        .await
+                        .unwrap_or_default();
+                        if gen_arc.load(Ordering::Relaxed) != this_gen {
+                            return;
+                        }
+                        *results_rc.borrow_mut() = hits.clone();
+                        let next_items: Vec<OmniItem> =
+                            hits.into_iter().map(OmniItem::File).collect();
+                        let l = loc_rc.get();
+                        let app_icons = icons_rc.borrow();
+                        populate_omni_listbox(
+                            &lb_rc,
+                            &next_items,
+                            &apps_empty,
+                            &app_icons,
+                            l,
+                            now_epoch_ms(),
+                            armed_rc.get(),
+                        );
+                        *items_rc.borrow_mut() = next_items;
+                        if let Some(first_row) = lb_rc.row_at_index(0) {
+                            lb_rc.select_row(Some(&first_row));
+                        }
+                        let mut ctx = ctx_base;
+                        ctx.current_rail_style = rail_rc.get();
+                        ctx.sigkill_armed_pid = armed_rc.get();
+                        let borrowed = items_rc.borrow();
+                        let raw_q = entry_rc.text();
+                        let trimmed_q = raw_q.trim();
+                        render_preview_pane(
+                            &prev_rc,
+                            borrowed.first(),
+                            None,
+                            None,
+                            effective_omni_mode(mode_rc.get(), trimmed_q),
+                            trimmed_q.is_empty(),
+                            l,
+                            &tex_rc,
+                            &app_icons,
+                            &tx_c,
+                            &ctx,
+                        );
+                    });
+                } else {
+                    self.file_results.borrow_mut().clear();
+                }
+            }
+        } else if self.last_file_query.borrow().is_some() {
+            self.file_search_gen.fetch_add(1, Ordering::Relaxed);
+            *self.last_file_query.borrow_mut() = None;
+            self.file_results.borrow_mut().clear();
+        }
+
+        let chrome_key = (active_mode, prefix, loc, gap);
         if *self.last_ui_chrome_key.borrow() != Some(chrome_key) {
             *self.last_ui_chrome_key.borrow_mut() = Some(chrome_key);
             self.card.set_spacing(gap);
@@ -1007,7 +1440,7 @@ impl OmniRaySurface {
 
             self.window.set_title(Some("Selandia Omni-Ray"));
             self.search_entry
-                .set_primary_icon_name(Some(icon_for_mode(active_mode, cmd_palette)));
+                .set_primary_icon_name(Some(icon_for_mode(active_mode, prefix)));
             for (i, m) in OmniMode::ALL.into_iter().enumerate() {
                 self.mode_buttons[i].set_label(m.label(loc));
                 let mode_tip = format!("{} (Ctrl+{})", m.label(loc), i + 1);
@@ -1020,8 +1453,8 @@ impl OmniRaySurface {
             }
             self.hint_label.set_text(tr(
                 loc,
-                "Ctrl+1~4 切换模式 · > 命令面板 · Tab 轮换 · Enter 执行 · Shift+Enter 独显或仅复制 · Esc 关闭",
-                "Ctrl+1–4 Mode · > Commands · Tab Cycle · Enter Run · Shift+Enter dGPU/Copy · Esc Close",
+                "Ctrl+1~4 模式 · > 命令 : 表情 ; 片段 . 文件 ! 进程 · Enter 执行 · Esc 清空或关闭",
+                "Ctrl+1–4 Mode · > Cmd : Emoji ; Snippet . File ! Proc · Enter Run · Esc Clear/Close",
             ));
             let close_tip = tr(loc, "关闭 (Esc)", "Close (Esc)");
             self.close_btn.set_tooltip_text(Some(close_tip));
@@ -1043,12 +1476,21 @@ impl OmniRaySurface {
             }
             self.search_entry.set_placeholder_text(Some(tr(
                 loc,
-                "搜索应用、系统设置与动作，输入 > 打开命令面板，或算式如 3840/1.25、#39C5BB…",
-                "Search apps, settings & actions (> command palette), or 3840/1.25, #39C5BB…",
+                "搜索应用、设置与算式；前缀 > 命令  : 表情  ; 片段  . 文件  ! 进程",
+                "Search apps, settings, calc; prefixes: > cmds  : emoji  ; snippets  . files  ! proc",
             )));
         }
 
-        let next_key = (active_mode, q_str.to_string(), model.omni_data_gen, loc);
+        let file_gen = self.file_search_gen.load(Ordering::Relaxed);
+        let armed_pid = self.sigkill_armed_pid.get();
+        let next_key = (
+            active_mode,
+            q_str.to_string(),
+            model.omni_data_gen,
+            loc,
+            file_gen,
+            armed_pid,
+        );
         let prev_key = self.last_render_key.borrow().clone();
         if prev_key.as_ref() == Some(&next_key) {
             if self.listbox.selected_row().is_none()
@@ -1060,7 +1502,7 @@ impl OmniRaySurface {
         }
         let preserve_pos = prev_key
             .as_ref()
-            .is_some_and(|(m, q, _, _)| *m == active_mode && q == q_str);
+            .is_some_and(|(m, q, _, _, _, _)| *m == active_mode && q == q_str);
         let prev_idx = self
             .listbox
             .selected_row()
@@ -1068,7 +1510,13 @@ impl OmniRaySurface {
         let prev_scroll = self.list_scroller.vadjustment().value();
         *self.last_render_key.borrow_mut() = Some(next_key);
 
-        let next_items = build_omni_items(model, active_mode, q_str);
+        let snippets_borrow = self.snippets_cache.borrow();
+        let snippets_slice = snippets_borrow.as_deref().unwrap_or(&[]);
+        let file_borrow = self.file_results.borrow();
+        let next_items =
+            build_omni_items_with_extras(model, active_mode, q_str, snippets_slice, &file_borrow);
+        drop(file_borrow);
+        drop(snippets_borrow);
         self.schedule_lazy_icons_for_items(&next_items);
         let now_ms = now_epoch_ms();
         let app_icons = self.app_icon_cache.borrow();
@@ -1079,9 +1527,14 @@ impl OmniRaySurface {
             &app_icons,
             loc,
             now_ms,
+            armed_pid,
         );
 
         *self.items.borrow_mut() = next_items;
+
+        let mut ctx = self.preview_ctx_base.clone();
+        ctx.current_rail_style = self.current_rail_style.get();
+        ctx.sigkill_armed_pid = armed_pid;
 
         let target_idx = if preserve_pos {
             prev_idx.unwrap_or(0)
@@ -1117,6 +1570,7 @@ impl OmniRaySurface {
                 &self.tex_cache,
                 &app_icons,
                 &self.ui_tx,
+                &ctx,
             );
         } else {
             if let Some(prev_src) = self.preview_debounce_timer.borrow_mut().take() {
@@ -1133,6 +1587,7 @@ impl OmniRaySurface {
                 &self.tex_cache,
                 &app_icons,
                 &self.ui_tx,
+                &ctx,
             );
         }
     }
@@ -1152,6 +1607,9 @@ impl OmniRaySurface {
         }
         let q_empty = self.search_entry.text().trim().is_empty();
         let eff_mode = effective_omni_mode(self.mode.get(), self.search_entry.text().trim());
+        let mut ctx = self.preview_ctx_base.clone();
+        ctx.current_rail_style = self.current_rail_style.get();
+        ctx.sigkill_armed_pid = self.sigkill_armed_pid.get();
         render_preview_pane(
             &self.preview_box,
             Some(selected),
@@ -1163,6 +1621,7 @@ impl OmniRaySurface {
             &self.tex_cache,
             &self.app_icon_cache.borrow(),
             &self.ui_tx,
+            &ctx,
         );
     }
 
@@ -1241,9 +1700,9 @@ impl OmniRaySurface {
     }
 }
 
-const fn icon_for_mode(mode: OmniMode, cmd_palette: bool) -> &'static str {
-    if cmd_palette {
-        return "preferences-system-symbolic";
+const fn icon_for_mode(mode: OmniMode, prefix: PowerPrefix) -> &'static str {
+    if let Some(ic) = prefix.icon_name() {
+        return ic;
     }
     match mode {
         OmniMode::Apps => "system-search-symbolic",
@@ -1325,7 +1784,10 @@ fn step_listbox_selection(
 }
 
 fn should_activate_row_on_single_click(item: &OmniItem) -> bool {
-    matches!(item, OmniItem::OsAction(_) | OmniItem::StudioSetting(_))
+    matches!(
+        item,
+        OmniItem::OsAction(_, _) | OmniItem::StudioSetting(_) | OmniItem::Emoji(_)
+    )
 }
 
 fn should_debounce_preview(item: Option<&OmniItem>) -> bool {
@@ -1337,6 +1799,7 @@ fn activate_omni_item(
     secondary_modifier: bool,
     locale: UiLocale,
     tx: &UnboundedSender<UiEvent>,
+    ctx: &OmniPreviewCtx,
 ) {
     match item {
         OmniItem::App(app) => {
@@ -1379,12 +1842,12 @@ fn activate_omni_item(
                 label,
             });
         }
-        OmniItem::OsAction(action) => {
+        OmniItem::OsAction(action, _) => {
             let _ = tx.send(UiEvent::Surface {
                 surface: ShellSurface::Launcher,
                 action: SurfaceAction::Close,
             });
-            let _ = tx.send(action.to_ui_event(locale));
+            let _ = tx.send(action.to_ui_event(locale, ctx.current_rail_style));
         }
         OmniItem::StudioSetting(setting) => {
             let _ = tx.send(UiEvent::Surface {
@@ -1395,6 +1858,42 @@ fn activate_omni_item(
                 tab: setting.tab,
                 card_id: setting.card_id.to_string(),
             });
+        }
+        OmniItem::Emoji(entry) => {
+            let glyph = entry.glyph.to_string();
+            let label = match locale {
+                UiLocale::ZhCn => format!("已复制 {glyph}"),
+                UiLocale::EnUs => format!("Copied {glyph}"),
+            };
+            let _ = tx.send(UiEvent::CopyTextAndClose { text: glyph, label });
+        }
+        OmniItem::Snippet(snip) => {
+            (ctx.on_snippet_copy)(snip.key.clone(), snip.text.clone());
+        }
+        OmniItem::SnippetCmd(cmd) => {
+            (ctx.on_snippet_cmd)(cmd.clone());
+        }
+        OmniItem::File(file) => {
+            if secondary_modifier {
+                let path_str = file.path.to_string_lossy().into_owned();
+                let label = match locale {
+                    UiLocale::ZhCn => format!("已复制路径 {}", file.name),
+                    UiLocale::EnUs => format!("Copied path {}", file.name),
+                };
+                let _ = tx.send(UiEvent::CopyTextAndClose {
+                    text: path_str,
+                    label,
+                });
+            } else {
+                let _ = tx.send(UiEvent::Surface {
+                    surface: ShellSurface::Launcher,
+                    action: SurfaceAction::Close,
+                });
+                open_path_detached(file.path.clone());
+            }
+        }
+        OmniItem::Process(proc) => {
+            (ctx.on_process_signal)(proc.pid, proc.name.clone(), secondary_modifier);
         }
     }
 }
@@ -1488,7 +1987,7 @@ mod tests {
                 selected,
                 OmniItem::StudioSetting(s) if s.card_id == "net-vpn"
             ));
-            activate_omni_item(&selected, false, UiLocale::ZhCn, &omni.ui_tx);
+            activate_omni_item(&selected, false, UiLocale::ZhCn, &omni.ui_tx, &omni.preview_ctx_base);
             assert!(matches!(
                 ui_rx.try_recv(),
                 Ok(UiEvent::Surface {
@@ -1506,7 +2005,7 @@ mod tests {
 
             omni.set_query(">lock", &model);
             let act_item = omni.items.borrow()[0].clone();
-            activate_omni_item(&act_item, false, UiLocale::EnUs, &omni.ui_tx);
+            activate_omni_item(&act_item, false, UiLocale::EnUs, &omni.ui_tx, &omni.preview_ctx_base);
             assert!(matches!(
                 ui_rx.try_recv(),
                 Ok(UiEvent::Surface {

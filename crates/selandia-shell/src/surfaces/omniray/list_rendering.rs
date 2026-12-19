@@ -21,18 +21,31 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use selandia_design::{tr, validate_single_language_copy};
-use selandia_ipc::{ShellSurface, SurfaceAction, UiLocale};
+use selandia_ipc::{RailStyle, ShellSurface, SurfaceAction, UiLocale};
+use selandia_sys::apps_and_store::SnippetCommand;
 use selandia_sys::{
     ColorSwatchInfo, DesktopAppEntry, GpuLaunchMode, OmniEvalResult, StateStore,
     eval_omni_expression,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::power_modes::{format_rss_human, open_path_detached};
 use super::query_engine::{
     BoundedIconCache, OmniItem, TextureLruCache, format_relative_time, resolve_window_icon,
 };
 use crate::state::{OmniMode, UiEvent, format_bytes_human};
 use crate::surfaces::{clear_box_children, clear_listbox_rows};
+
+/// Lightweight main-loop action callbacks passed into preview footer buttons for local
+/// power-mode actions that do not require new `UiEvent` variants in `state.rs`.
+#[derive(Clone)]
+pub(crate) struct OmniPreviewCtx {
+    pub current_rail_style: RailStyle,
+    pub sigkill_armed_pid: Option<i32>,
+    pub on_snippet_copy: Rc<dyn Fn(String, String)>,
+    pub on_snippet_cmd: Rc<dyn Fn(SnippetCommand)>,
+    pub on_process_signal: Rc<dyn Fn(i32, String, bool)>,
+}
 
 const MAX_CODE_PREVIEW_CHARS: usize = 3072;
 const APP_ICON_CACHE_SIZE: i32 = 48;
@@ -45,6 +58,7 @@ pub(crate) fn populate_omni_listbox(
     app_icons: &BoundedIconCache<gdk4::Texture>,
     locale: UiLocale,
     now_ms: i64,
+    sigkill_armed_pid: Option<i32>,
 ) {
     clear_listbox_rows(listbox);
     let locale_code = locale.as_code();
@@ -55,7 +69,8 @@ pub(crate) fn populate_omni_listbox(
         row.set_cursor_from_name(Some("pointer"));
         let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
 
-        let (icon_name, primary, badge) = match item {
+        let mut user_content_title = false;
+        let (icon_name, primary, badge, glyph_override, accent_badge) = match item {
             OmniItem::App(app) => (
                 app.icon
                     .as_deref()
@@ -66,8 +81,11 @@ pub(crate) fn populate_omni_listbox(
                 } else {
                     String::new()
                 },
+                None,
+                false,
             ),
             OmniItem::Clipboard(clip) => {
+                user_content_title = true;
                 let label = if clip.mime_type.starts_with("image/") {
                     match (clip.dimensions(), locale) {
                         (Some((w, h)), UiLocale::ZhCn) => {
@@ -119,9 +137,10 @@ pub(crate) fn populate_omni_listbox(
                 } else {
                     format_relative_time(clip.updated_at_ms, now_ms, locale)
                 };
-                (icon, label, clip_tag)
+                (icon, label, clip_tag, None, false)
             }
             OmniItem::Window(win) => {
+                user_content_title = true;
                 let title = win
                     .title
                     .as_deref()
@@ -140,38 +159,143 @@ pub(crate) fn populate_omni_listbox(
                     .as_deref()
                     .and_then(|aid| resolve_window_icon(aid, desktop_apps))
                     .unwrap_or("preferences-system-windows-symbolic");
-                (resolved_icon, title.to_string(), ws_tag)
+                (resolved_icon, title.to_string(), ws_tag, None, false)
             }
             OmniItem::Calc(res) => (
                 "accessories-calculator-symbolic",
                 format!("= {}", res.primary_output),
                 tr(locale, "速算", "Calc").to_string(),
+                None,
+                false,
             ),
-            OmniItem::OsAction(action) => (
-                action.icon_name,
-                action.title(locale).to_string(),
-                action.badge(locale).to_string(),
-            ),
+            OmniItem::OsAction(action, live_badge) => {
+                let badge = live_badge
+                    .map(str::to_string)
+                    .unwrap_or_else(|| action.badge(locale).to_string());
+                (
+                    action.icon_name,
+                    action.title(locale).to_string(),
+                    badge,
+                    None,
+                    live_badge.is_some(),
+                )
+            }
             OmniItem::StudioSetting(setting) => (
                 setting.icon_name,
                 setting.title(locale).to_string(),
                 setting.badge(locale).to_string(),
+                None,
+                false,
             ),
+            OmniItem::Emoji(entry) => {
+                let name = match locale {
+                    UiLocale::ZhCn => entry.name_zh,
+                    UiLocale::EnUs => entry.name_en,
+                };
+                let cat = match locale {
+                    UiLocale::ZhCn => entry.category.label_zh(),
+                    UiLocale::EnUs => entry.category.label_en(),
+                };
+                (
+                    "face-smile-symbolic",
+                    name.to_string(),
+                    cat.to_string(),
+                    Some(entry.glyph),
+                    false,
+                )
+            }
+            OmniItem::Snippet(snip) => {
+                user_content_title = true;
+                (
+                    "document-edit-symbolic",
+                    format!(";{}", snip.key),
+                    tr(locale, "片段", "Snippet").to_string(),
+                    None,
+                    false,
+                )
+            }
+            OmniItem::SnippetCmd(cmd) => match cmd {
+                SnippetCommand::Add { key, .. } => (
+                    "list-add-symbolic",
+                    match locale {
+                        UiLocale::ZhCn => format!("保存片段：{key}"),
+                        UiLocale::EnUs => format!("Save snippet: {key}"),
+                    },
+                    tr(locale, "新增", "Add").to_string(),
+                    None,
+                    true,
+                ),
+                SnippetCommand::Remove { key } => (
+                    "user-trash-symbolic",
+                    match locale {
+                        UiLocale::ZhCn => format!("删除片段：{key}"),
+                        UiLocale::EnUs => format!("Remove snippet: {key}"),
+                    },
+                    tr(locale, "删除", "Remove").to_string(),
+                    None,
+                    true,
+                ),
+            },
+            OmniItem::File(file) => {
+                user_content_title = true;
+                let icon = if file.is_dir {
+                    "folder-symbolic"
+                } else {
+                    "text-x-generic-symbolic"
+                };
+                let tag = if file.is_dir {
+                    tr(locale, "目录", "Dir").to_string()
+                } else {
+                    format_bytes_human(file.size_bytes as usize)
+                };
+                (icon, file.name.clone(), tag, None, false)
+            }
+            OmniItem::Process(proc) => {
+                user_content_title = true;
+                let armed = sigkill_armed_pid == Some(proc.pid);
+                let tag = if armed {
+                    tr(locale, "确认强杀", "SIGKILL?").to_string()
+                } else {
+                    format_rss_human(proc.rss_kib)
+                };
+                (
+                    "utilities-system-monitor-symbolic",
+                    format!("{} ({})", proc.name, proc.pid),
+                    tag,
+                    None,
+                    armed,
+                )
+            }
         };
 
-        let img = make_omni_icon_image(icon_name, 24, app_icons);
+        if let Some(glyph) = glyph_override {
+            let g_lbl = gtk4::Label::new(Some(glyph));
+            g_lbl.set_width_chars(3);
+            g_lbl.set_halign(gtk4::Align::Center);
+            g_lbl.add_css_class("nyx-user-content");
+            hbox.append(&g_lbl);
+        } else {
+            let img = make_omni_icon_image(icon_name, 24, app_icons);
+            hbox.append(&img);
+        }
+
         let title_lbl = gtk4::Label::new(Some(&primary));
+        if user_content_title {
+            title_lbl.add_css_class("nyx-user-content");
+        }
         title_lbl.set_hexpand(true);
         title_lbl.set_halign(gtk4::Align::Start);
         title_lbl.set_ellipsize(pango::EllipsizeMode::End);
         title_lbl.set_single_line_mode(true);
         title_lbl.set_tooltip_text(Some(&primary));
 
-        hbox.append(&img);
         hbox.append(&title_lbl);
         if !badge.is_empty() {
             let badge_lbl = gtk4::Label::new(Some(&badge));
             badge_lbl.add_css_class("nyx-keycap");
+            if accent_badge {
+                badge_lbl.add_css_class("active");
+            }
             hbox.append(&badge_lbl);
         }
         row.set_child(Some(&hbox));
@@ -279,6 +403,7 @@ pub(crate) fn render_preview_pane(
     tex_cache: &Rc<RefCell<TextureLruCache>>,
     app_icons: &BoundedIconCache<gdk4::Texture>,
     tx: &UnboundedSender<UiEvent>,
+    ctx: &OmniPreviewCtx,
 ) {
     clear_box_children(preview_box);
 
@@ -617,7 +742,18 @@ pub(crate) fn render_preview_pane(
                 });
                 let _ = tx_c.send(UiEvent::FocusWindow(wid));
             });
-            preview_box.append(&action_footer(&focus_btn, None));
+
+            let close_win_btn = gtk4::Button::with_label(tr(
+                locale,
+                "关闭窗口 (Ctrl+W)",
+                "Close Window (Ctrl+W)",
+            ));
+            close_win_btn.add_css_class("destructive");
+            let tx_cw = tx.clone();
+            close_win_btn.connect_clicked(move |_| {
+                let _ = tx_cw.send(UiEvent::CloseWindow(wid));
+            });
+            preview_box.append(&action_footer(&focus_btn, Some(&close_win_btn)));
         }
         OmniItem::Calc(res) => {
             let big = gtk4::Label::new(Some(&res.primary_output));
@@ -664,7 +800,7 @@ pub(crate) fn render_preview_pane(
             });
             preview_box.append(&action_footer(&copy_btn, None));
         }
-        OmniItem::OsAction(action) => {
+        OmniItem::OsAction(action, live_badge) => {
             let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
             let icon = make_omni_icon_image(action.icon_name, 36, app_icons);
             let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
@@ -672,7 +808,11 @@ pub(crate) fn render_preview_pane(
             title.add_css_class("nyx-headline");
             title.set_halign(gtk4::Align::Start);
             title.set_ellipsize(pango::EllipsizeMode::End);
-            let sub = gtk4::Label::new(Some(action.badge(locale)));
+            let sub_text = match live_badge {
+                Some(state_txt) => format!("{} · {state_txt}", action.badge(locale)),
+                None => action.badge(locale).to_string(),
+            };
+            let sub = gtk4::Label::new(Some(&sub_text));
             sub.add_css_class("nyx-overline");
             sub.set_halign(gtk4::Align::Start);
             col.append(&title);
@@ -687,15 +827,27 @@ pub(crate) fn render_preview_pane(
             desc.set_halign(gtk4::Align::Start);
             preview_box.append(&desc);
 
-            let meta_txt = match (action.shortcut_hint, locale) {
-                (Some(chord), UiLocale::ZhCn) => {
+            let meta_txt = match (action.shortcut_hint, live_badge, locale) {
+                (Some(chord), Some(st), UiLocale::ZhCn) => {
+                    format!("当前状态：{st}\n全局快捷键：{chord}\n执行路径：即时桌面指令总线")
+                }
+                (None, Some(st), UiLocale::ZhCn) => {
+                    format!("当前状态：{st}\n执行路径：即时桌面指令总线")
+                }
+                (Some(chord), None, UiLocale::ZhCn) => {
                     format!("全局快捷键：{chord}\n执行路径：即时桌面指令总线")
                 }
-                (None, UiLocale::ZhCn) => "执行路径：即时桌面指令总线".to_string(),
-                (Some(chord), UiLocale::EnUs) => {
+                (None, None, UiLocale::ZhCn) => "执行路径：即时桌面指令总线".to_string(),
+                (Some(chord), Some(st), UiLocale::EnUs) => {
+                    format!("Live State: {st}\nShortcut: {chord}\nExecution: Instant Shell Command Bus")
+                }
+                (None, Some(st), UiLocale::EnUs) => {
+                    format!("Live State: {st}\nExecution: Instant Shell Command Bus")
+                }
+                (Some(chord), None, UiLocale::EnUs) => {
                     format!("Shortcut: {chord}\nExecution: Instant Shell Command Bus")
                 }
-                (None, UiLocale::EnUs) => "Execution: Instant Shell Command Bus".to_string(),
+                (None, None, UiLocale::EnUs) => "Execution: Instant Shell Command Bus".to_string(),
             };
             let meta = gtk4::Label::new(Some(&meta_txt));
             meta.add_css_class("nyx-code-preview");
@@ -714,7 +866,7 @@ pub(crate) fn render_preview_pane(
                 "点击或按 Enter 立即执行此快捷动作",
                 "Click or press Enter to run this command action",
             )));
-            let ev = action.to_ui_event(locale);
+            let ev = action.to_ui_event(locale, ctx.current_rail_style);
             let tx_c = tx.clone();
             run_btn.connect_clicked(move |_| {
                 let _ = tx_c.send(UiEvent::Surface {
@@ -794,6 +946,289 @@ pub(crate) fn render_preview_pane(
                 });
             });
             preview_box.append(&action_footer(&open_btn, None));
+        }
+        OmniItem::Emoji(entry) => {
+            let big = gtk4::Label::new(Some(entry.glyph));
+            big.add_css_class("nyx-headline");
+            big.add_css_class("nyx-user-content");
+            big.set_halign(gtk4::Align::Start);
+            big.set_margin_top(6);
+            preview_box.append(&big);
+
+            let name = match locale {
+                UiLocale::ZhCn => entry.name_zh,
+                UiLocale::EnUs => entry.name_en,
+            };
+            let cat = match locale {
+                UiLocale::ZhCn => entry.category.label_zh(),
+                UiLocale::EnUs => entry.category.label_en(),
+            };
+            let title = gtk4::Label::new(Some(name));
+            title.add_css_class("nyx-headline");
+            title.set_halign(gtk4::Align::Start);
+            preview_box.append(&title);
+
+            let meta = gtk4::Label::new(Some(&match locale {
+                UiLocale::ZhCn => format!("分类：{cat}\n提示：按回车立即复制到剪贴板"),
+                UiLocale::EnUs => format!("Category: {cat}\nKeywords: {}", entry.keywords),
+            }));
+            meta.add_css_class("nyx-code-preview");
+            meta.set_xalign(0.0);
+            meta.set_wrap(true);
+            preview_box.append(&meta);
+
+            let spacer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            spacer.set_vexpand(true);
+            preview_box.append(&spacer);
+
+            let copy_btn =
+                gtk4::Button::with_label(tr(locale, "复制符号 (Enter)", "Copy Glyph (Enter)"));
+            let glyph = entry.glyph.to_string();
+            let toast_lbl = match locale {
+                UiLocale::ZhCn => format!("已复制 {glyph}"),
+                UiLocale::EnUs => format!("Copied {glyph}"),
+            };
+            let tx_c = tx.clone();
+            copy_btn.connect_clicked(move |_| {
+                let _ = tx_c.send(UiEvent::CopyTextAndClose {
+                    text: glyph.clone(),
+                    label: toast_lbl.clone(),
+                });
+            });
+            preview_box.append(&action_footer(&copy_btn, None));
+        }
+        OmniItem::Snippet(snip) => {
+            let hdr = gtk4::Label::new(Some(&format!(";{}", snip.key)));
+            hdr.add_css_class("nyx-headline");
+            hdr.add_css_class("nyx-user-content");
+            hdr.set_halign(gtk4::Align::Start);
+            preview_box.append(&hdr);
+
+            let body = gtk4::Label::new(Some(&snip.text));
+            body.add_css_class("nyx-code-preview");
+            body.add_css_class("nyx-user-content");
+            body.set_xalign(0.0);
+            body.set_wrap(true);
+            body.set_vexpand(true);
+            preview_box.append(&body);
+
+            let hint = gtk4::Label::new(Some(tr(
+                locale,
+                "支持动态占位符：日期、时间、日期时间与剪贴板。新增请用 ;+ 键 = 内容，删除请用 ;- 键",
+                "Placeholders: {{date}}, {{time}}, {{datetime}}, {{clipboard}}. Add: ;+ key = text · Remove: ;- key",
+            )));
+            hint.add_css_class("nyx-caption");
+            hint.set_wrap(true);
+            hint.set_halign(gtk4::Align::Start);
+            preview_box.append(&hint);
+
+            let copy_btn = gtk4::Button::with_label(tr(
+                locale,
+                "展开并复制 (Enter)",
+                "Expand & Copy (Enter)",
+            ));
+            let key_c = snip.key.clone();
+            let text_c = snip.text.clone();
+            let on_copy = Rc::clone(&ctx.on_snippet_copy);
+            copy_btn.connect_clicked(move |_| {
+                on_copy(key_c.clone(), text_c.clone());
+            });
+            preview_box.append(&action_footer(&copy_btn, None));
+        }
+        OmniItem::SnippetCmd(cmd) => {
+            let (title_str, detail_str, btn_lbl) = match (cmd, locale) {
+                (SnippetCommand::Add { key, text }, UiLocale::ZhCn) => (
+                    format!("新增或更新片段：{key}"),
+                    text.clone(),
+                    "立即保存 (Enter)",
+                ),
+                (SnippetCommand::Add { key, text }, UiLocale::EnUs) => (
+                    format!("Save Snippet: {key}"),
+                    text.clone(),
+                    "Save Snippet (Enter)",
+                ),
+                (SnippetCommand::Remove { key }, UiLocale::ZhCn) => (
+                    format!("删除片段：{key}"),
+                    "将从本地配置原子移除此片段条目".to_string(),
+                    "确认删除 (Enter)",
+                ),
+                (SnippetCommand::Remove { key }, UiLocale::EnUs) => (
+                    format!("Remove Snippet: {key}"),
+                    "Atomically remove this entry from snippets.json".to_string(),
+                    "Remove (Enter)",
+                ),
+            };
+            let title = gtk4::Label::new(Some(&title_str));
+            title.add_css_class("nyx-headline");
+            title.add_css_class("nyx-user-content");
+            title.set_halign(gtk4::Align::Start);
+            preview_box.append(&title);
+
+            let detail = gtk4::Label::new(Some(&detail_str));
+            detail.add_css_class("nyx-code-preview");
+            detail.add_css_class("nyx-user-content");
+            detail.set_xalign(0.0);
+            detail.set_wrap(true);
+            preview_box.append(&detail);
+
+            let spacer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            spacer.set_vexpand(true);
+            preview_box.append(&spacer);
+
+            let run_btn = gtk4::Button::with_label(btn_lbl);
+            if matches!(cmd, SnippetCommand::Remove { .. }) {
+                run_btn.add_css_class("destructive");
+            }
+            let cmd_c = cmd.clone();
+            let on_cmd = Rc::clone(&ctx.on_snippet_cmd);
+            run_btn.connect_clicked(move |_| {
+                on_cmd(cmd_c.clone());
+            });
+            preview_box.append(&action_footer(&run_btn, None));
+        }
+        OmniItem::File(file) => {
+            let title = gtk4::Label::new(Some(&file.name));
+            title.add_css_class("nyx-headline");
+            title.add_css_class("nyx-user-content");
+            title.set_halign(gtk4::Align::Start);
+            title.set_ellipsize(pango::EllipsizeMode::End);
+            preview_box.append(&title);
+
+            let info_txt = match locale {
+                UiLocale::ZhCn => {
+                    if file.is_dir {
+                        format!("类型：目录\n相对路径：{}", file.rel_display)
+                    } else {
+                        format!(
+                            "类型：文件\n大小：{}\n相对路径：{}",
+                            format_bytes_human(file.size_bytes as usize),
+                            file.rel_display
+                        )
+                    }
+                }
+                UiLocale::EnUs => {
+                    if file.is_dir {
+                        format!("Type: Directory\nPath: ~/{}", file.rel_display)
+                    } else {
+                        format!(
+                            "Type: File\nSize: {}\nPath: ~/{}",
+                            format_bytes_human(file.size_bytes as usize),
+                            file.rel_display
+                        )
+                    }
+                }
+            };
+            let info = gtk4::Label::new(Some(&info_txt));
+            info.add_css_class("nyx-code-preview");
+            info.add_css_class("nyx-user-content");
+            info.set_xalign(0.0);
+            info.set_wrap(true);
+            preview_box.append(&info);
+
+            let spacer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            spacer.set_vexpand(true);
+            preview_box.append(&spacer);
+
+            let open_btn =
+                gtk4::Button::with_label(tr(locale, "打开 (Enter)", "Open (Enter)"));
+            let path_open = file.path.clone();
+            let tx_open = tx.clone();
+            open_btn.connect_clicked(move |_| {
+                let _ = tx_open.send(UiEvent::Surface {
+                    surface: ShellSurface::Launcher,
+                    action: SurfaceAction::Close,
+                });
+                open_path_detached(path_open.clone());
+            });
+
+            let copy_btn = gtk4::Button::with_label(tr(
+                locale,
+                "复制路径 (Shift+Enter)",
+                "Copy Path (Shift+Enter)",
+            ));
+            let path_str = file.path.to_string_lossy().into_owned();
+            let toast_lbl = match locale {
+                UiLocale::ZhCn => format!("已复制路径 {}", file.name),
+                UiLocale::EnUs => format!("Copied path {}", file.name),
+            };
+            let tx_cp = tx.clone();
+            copy_btn.connect_clicked(move |_| {
+                let _ = tx_cp.send(UiEvent::CopyTextAndClose {
+                    text: path_str.clone(),
+                    label: toast_lbl.clone(),
+                });
+            });
+            preview_box.append(&action_footer(&open_btn, Some(&copy_btn)));
+        }
+        OmniItem::Process(proc) => {
+            let armed = ctx.sigkill_armed_pid == Some(proc.pid);
+            let title = gtk4::Label::new(Some(&proc.name));
+            title.add_css_class("nyx-headline");
+            title.add_css_class("nyx-user-content");
+            title.set_halign(gtk4::Align::Start);
+            title.set_ellipsize(pango::EllipsizeMode::End);
+            preview_box.append(&title);
+
+            let rss_str = format_rss_human(proc.rss_kib);
+            let info_txt = match locale {
+                UiLocale::ZhCn => format!(
+                    "进程号：{}\n常驻内存：{rss_str}\n运行状态：{}\n命令行：{}",
+                    proc.pid,
+                    proc.state,
+                    if proc.cmdline.is_empty() {
+                        "-"
+                    } else {
+                        &proc.cmdline
+                    }
+                ),
+                UiLocale::EnUs => format!(
+                    "PID: {}\nRSS: {rss_str}\nState: {}\nCommand: {}",
+                    proc.pid,
+                    proc.state,
+                    if proc.cmdline.is_empty() {
+                        "-"
+                    } else {
+                        &proc.cmdline
+                    }
+                ),
+            };
+            let info = gtk4::Label::new(Some(&info_txt));
+            info.add_css_class("nyx-code-preview");
+            info.add_css_class("nyx-user-content");
+            info.set_xalign(0.0);
+            info.set_wrap(true);
+            info.set_wrap_mode(pango::WrapMode::WordChar);
+            preview_box.append(&info);
+
+            let spacer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            spacer.set_vexpand(true);
+            preview_box.append(&spacer);
+
+            let term_btn = gtk4::Button::with_label(tr(
+                locale,
+                "礼貌结束 (Enter)",
+                "Terminate (Enter)",
+            ));
+            let pid_t = proc.pid;
+            let name_t = proc.name.clone();
+            let on_term = Rc::clone(&ctx.on_process_signal);
+            term_btn.connect_clicked(move |_| {
+                on_term(pid_t, name_t.clone(), false);
+            });
+
+            let kill_btn = gtk4::Button::with_label(if armed {
+                tr(locale, "再次确认强制终止", "Confirm Force Kill")
+            } else {
+                tr(locale, "强制终止 (Shift+Enter)", "Force Kill (Shift+Enter)")
+            });
+            kill_btn.add_css_class("destructive");
+            let pid_k = proc.pid;
+            let name_k = proc.name.clone();
+            let on_kill = Rc::clone(&ctx.on_process_signal);
+            kill_btn.connect_clicked(move |_| {
+                on_kill(pid_k, name_k.clone(), true);
+            });
+            preview_box.append(&action_footer(&term_btn, Some(&kill_btn)));
         }
     }
 }
