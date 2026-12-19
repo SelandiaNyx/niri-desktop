@@ -732,7 +732,8 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         | UiEvent::SetWallpaper(_)
         | UiEvent::WallpaperReloadDisplay
         | UiEvent::WallpaperDisplayUpdated(_)
-        | UiEvent::WallpaperBackdropUpdated { .. }) => {
+        | UiEvent::WallpaperBackdropUpdated { .. }
+        | UiEvent::WallpaperColorFieldReady { .. }) => {
             handle_wallpaper_ui_event(rc_coord, ev);
         }
 

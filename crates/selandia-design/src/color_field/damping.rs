@@ -1,0 +1,240 @@
+//! Temporal OKLCH geodesic color-field damping, scene-cut detection (Bhattacharyya distance +
+//! `ΔE_oklab`), deadzone hysteresis, and low-chroma hue locking.
+//!
+//! ## What This Module Owns
+//! - [`ColorFieldDampingConfig`], [`ColorFieldDamper`], and [`DampedColorOutput`] preventing
+//!   micro-flicker and hue jitter across consecutive keyframes or wallpaper updates.
+//! - [`bhattacharyya_distance`] comparing 16-bin luminance histograms.
+//!
+//! ## What This Module Does NOT Own
+//! - Pixel quantization (`quantize.rs`), SHA-256 disk caching (`cache.rs`), or theme solving (`mod.rs`).
+
+use crate::contrast::Rgb;
+
+use super::quantize::ColorFieldFrame;
+
+/// Tuning parameters for temporal OKLCH geodesic smoothing and scene-cut detection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorFieldDampingConfig {
+    /// Histogram Bhattacharyya distance threshold triggering immediate scene-cut mode.
+    pub scene_cut_bhattacharyya: f64,
+    /// `ΔE_oklab` jump threshold triggering immediate scene-cut mode.
+    pub scene_cut_delta_e: f64,
+    /// Perceptual deadzone below which tiny frame-to-frame drift is suppressed (`changed = false`).
+    pub deadzone_delta_e: f64,
+    /// First-order exponential damping time constant (`seconds`) during continuous motion.
+    pub tau_secs: f64,
+    /// Fast damping time constant (`seconds`) immediately after a scene cut.
+    pub scene_cut_tau_secs: f64,
+    /// Chroma below which previous hue angle is locked to prevent neutral hue jitter.
+    pub low_chroma_lock: f64,
+}
+
+impl Default for ColorFieldDampingConfig {
+    fn default() -> Self {
+        Self {
+            scene_cut_bhattacharyya: 0.38,
+            scene_cut_delta_e: 0.22,
+            deadzone_delta_e: 0.025,
+            tau_secs: 1.6,
+            scene_cut_tau_secs: 0.35,
+            low_chroma_lock: 0.03,
+        }
+    }
+}
+
+/// Output produced by one step of [`ColorFieldDamper`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DampedColorOutput {
+    pub seed: Rgb,
+    pub changed: bool,
+    pub scene_cut: bool,
+    pub delta_e: f64,
+    pub bhattacharyya: f64,
+}
+
+/// Stateful temporal smoother in cylindrical OKLCH space.
+#[derive(Debug, Clone)]
+pub struct ColorFieldDamper {
+    cfg: ColorFieldDampingConfig,
+    current_oklch: Option<(f64, f64, f64)>,
+    last_emitted: Option<Rgb>,
+    last_valid_hue_deg: f64,
+    last_hist: Option<[f32; 16]>,
+}
+
+impl ColorFieldDamper {
+    pub fn new(cfg: ColorFieldDampingConfig) -> Self {
+        Self {
+            cfg,
+            current_oklch: None,
+            last_emitted: None,
+            last_valid_hue_deg: 205.0,
+            last_hist: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.current_oklch = None;
+        self.last_emitted = None;
+        self.last_hist = None;
+    }
+
+    /// Feed a newly sampled [`ColorFieldFrame`] with elapsed seconds `dt_secs`.
+    pub fn step(&mut self, frame: &ColorFieldFrame, dt_secs: f64) -> DampedColorOutput {
+        let target_rgb = frame.primary_seed();
+        let (tl, tc, raw_th) = target_rgb.to_oklch();
+
+        // Low-chroma hue lock prevents gray/white scenes from spinning the hue wheel randomly.
+        let th = if tc < self.cfg.low_chroma_lock {
+            self.last_valid_hue_deg
+        } else {
+            self.last_valid_hue_deg = raw_th;
+            raw_th
+        };
+
+        let bhat = self
+            .last_hist
+            .map_or(0.0, |prev| bhattacharyya_distance(&prev, &frame.luma_hist));
+        self.last_hist = Some(frame.luma_hist);
+
+        let Some((cl, cc, ch)) = self.current_oklch else {
+            self.current_oklch = Some((tl, tc, th));
+            let emitted = Rgb::from_oklch(tl, tc, th);
+            self.last_emitted = Some(emitted);
+            return DampedColorOutput {
+                seed: emitted,
+                changed: true,
+                scene_cut: true,
+                delta_e: 1.0,
+                bhattacharyya: bhat,
+            };
+        };
+
+        let cur_rgb = Rgb::from_oklch(cl, cc, ch);
+        let jump_de = cur_rgb.delta_e_oklab(target_rgb);
+        let scene_cut = bhat > self.cfg.scene_cut_bhattacharyya
+            || jump_de > self.cfg.scene_cut_delta_e;
+
+        let dt = if dt_secs.is_finite() {
+            dt_secs.max(0.0)
+        } else {
+            0.0
+        };
+        let tau = if scene_cut {
+            self.cfg.scene_cut_tau_secs.max(1e-3)
+        } else {
+            self.cfg.tau_secs.max(1e-3)
+        };
+        let alpha = if dt <= 0.0 {
+            if scene_cut { 1.0 } else { 0.0 }
+        } else {
+            (1.0 - (-dt / tau).exp()).clamp(0.0, 1.0)
+        };
+
+        // Shortest-arc OKLCH hue interpolation avoids crossing muddy gray in the middle.
+        let nl = cl + (tl - cl) * alpha;
+        let nc = cc + (tc - cc) * alpha;
+        let nh = lerp_hue_shortest_deg(ch, th, alpha);
+        self.current_oklch = Some((nl, nc, nh));
+
+        let next_rgb = Rgb::from_oklch(nl, nc, nh);
+        let emitted_de = self
+            .last_emitted
+            .map_or(1.0, |prev| prev.delta_e_oklab(next_rgb));
+
+        let changed = scene_cut || emitted_de >= self.cfg.deadzone_delta_e;
+        let seed = if changed {
+            self.last_emitted = Some(next_rgb);
+            next_rgb
+        } else {
+            self.last_emitted.unwrap_or(next_rgb)
+        };
+
+        DampedColorOutput {
+            seed,
+            changed,
+            scene_cut,
+            delta_e: emitted_de,
+            bhattacharyya: bhat,
+        }
+    }
+}
+
+/// Bhattacharyya distance `-ln(sum(sqrt(p_i * q_i)))` between two normalized 16-bin histograms.
+pub fn bhattacharyya_distance(p: &[f32; 16], q: &[f32; 16]) -> f64 {
+    let sp: f64 = p.iter().map(|&v| f64::from(v.max(0.0))).sum();
+    let sq: f64 = q.iter().map(|&v| f64::from(v.max(0.0))).sum();
+    if sp <= 1e-9 || sq <= 1e-9 {
+        return 0.0;
+    }
+    let mut bc = 0.0_f64;
+    for i in 0..16 {
+        let pi = f64::from(p[i].max(0.0)) / sp;
+        let qi = f64::from(q[i].max(0.0)) / sq;
+        bc += (pi * qi).sqrt();
+    }
+    let clamped = bc.clamp(1e-9, 1.0);
+    (-clamped.ln()).max(0.0)
+}
+
+/// Shortest-arc angular interpolation between two degree angles (`0.0..360.0`).
+pub fn lerp_hue_shortest_deg(from_deg: f64, to_deg: f64, t: f64) -> f64 {
+    let mut delta = (to_deg - from_deg).rem_euclid(360.0);
+    if delta > 180.0 {
+        delta -= 360.0;
+    }
+    (from_deg + delta * t.clamp(0.0, 1.0)).rem_euclid(360.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame_with(seed: Rgb, hist: [f32; 16]) -> ColorFieldFrame {
+        ColorFieldFrame {
+            seeds: vec![seed],
+            edge_luma_p95: [0.2; 4],
+            mean_luma: 0.2,
+            luma_hist: hist,
+        }
+    }
+
+    #[test]
+    fn damper_suppresses_deadzone_and_detects_scene_cut() {
+        let mut dark_hist = [0.0_f32; 16];
+        dark_hist[1] = 1.0;
+        let mut bright_hist = [0.0_f32; 16];
+        bright_hist[14] = 1.0;
+
+        let mut damper = ColorFieldDamper::new(ColorFieldDampingConfig::default());
+        let first = damper.step(&frame_with(Rgb::hex("#39c5bb"), dark_hist), 0.0);
+        assert!(first.changed && first.scene_cut);
+
+        // Micro drift within deadzone must be suppressed (`changed == false`).
+        let tiny = damper.step(&frame_with(Rgb::hex("#3ac6bc"), dark_hist), 0.25);
+        assert!(!tiny.changed, "micro drift should stay inside deadzone");
+        assert!(!tiny.scene_cut);
+
+        // Abrupt scene cut triggers `scene_cut == true` via Bhattacharyya + ΔE.
+        let cut = damper.step(&frame_with(Rgb::hex("#e05a47"), bright_hist), 0.5);
+        assert!(cut.scene_cut);
+        assert!(cut.changed);
+        assert!(cut.bhattacharyya > 0.38);
+    }
+
+    #[test]
+    fn low_chroma_hue_lock_and_shortest_arc_wrap_work() {
+        assert!((lerp_hue_shortest_deg(350.0, 10.0, 0.5) - 0.0).abs() < 1e-6);
+        assert!((lerp_hue_shortest_deg(10.0, 350.0, 0.5) - 0.0).abs() < 1e-6);
+
+        let hist = [1.0 / 16.0; 16];
+        let mut damper = ColorFieldDamper::new(ColorFieldDampingConfig::default());
+        damper.step(&frame_with(Rgb::hex("#39c5bb"), hist), 0.0);
+        let saved_hue = damper.last_valid_hue_deg;
+
+        // Neutral gray frame (C < 0.03) must preserve `last_valid_hue_deg`.
+        damper.step(&frame_with(Rgb::hex("#7d7f80"), hist), 0.5);
+        assert!((damper.last_valid_hue_deg - saved_hue).abs() < 1e-6);
+    }
+}

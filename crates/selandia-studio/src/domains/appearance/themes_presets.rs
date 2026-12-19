@@ -500,6 +500,7 @@ pub(super) fn build_presets_card(
             {
                 let mut guard = rt.theme_state.borrow_mut();
                 guard.preset_id = preset_id.to_string();
+                guard.dynamic_palette_active = false;
                 guard.corner_override = None;
                 guard.opacity_override = None;
             }
@@ -660,7 +661,7 @@ pub(super) fn build_presets_card(
             let palette_dirty = last_pal.get() != palette_key;
             last_pal.set(palette_key);
             for (pid, btn, swatch, cached) in btns_ref.borrow().iter() {
-                if *pid == cfg.preset_id {
+                if !cfg.dynamic_palette_active && *pid == cfg.preset_id {
                     btn.add_css_class("selected");
                 } else {
                     btn.remove_css_class("selected");

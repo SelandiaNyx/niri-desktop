@@ -149,6 +149,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::Appearance,
+            card_id: "appearance-dynamic-remix",
+            zh: "壁纸动态取色与光学霜环",
+            en: "Dynamic Wallpaper Remix & Frost Ring",
+            sub_zh: "自动提取壁纸五组候选种子色、切换八种 OKLCH 情绪变体并开关光学中性霜环",
+            sub_en: "Extract five wallpaper seed swatches, switch 8 OKLCH mood variants, and toggle Optical Neutral Frost Ring",
+            kw: "dynamic wallpaper color seed variant mood oklch apca frost ring focus 动态 取色 壁纸 种子 变体 霜环 光学",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Appearance,
             card_id: "appearance-presets",
             zh: "十八款主题预设、护眼与实时排版预览",
             en: "18 WCAG AAA Presets, Eye Comfort & Live Typography Preview",

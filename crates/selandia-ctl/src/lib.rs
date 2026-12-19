@@ -435,6 +435,10 @@ mod tests {
                 font_scale: Some(1.10),
                 reduced_motion: None,
                 clear_opacity_override: false,
+                dynamic_palette: None,
+                wallpaper_seed: None,
+                dynamic_variant: None,
+                optical_frost_ring: None,
             }
         );
         assert_eq!(
@@ -1580,6 +1584,10 @@ mod tests {
                 font_scale: None,
                 reduced_motion: Some(true),
                 clear_opacity_override: true,
+                dynamic_palette: None,
+                wallpaper_seed: None,
+                dynamic_variant: None,
+                optical_frost_ring: None,
             }
         );
 

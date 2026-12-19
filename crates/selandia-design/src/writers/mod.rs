@@ -134,11 +134,21 @@ impl ThemeTargetPaths {
 /// 9. mpv (`mpv/mpv.conf`, `mpv/script-opts/osc.conf` preserving user options) & Fish (`fish/conf.d/selandia_theme.fish`)
 /// 10. Neovim (`nvim/lua/selandia_palette.lua` + non-blocking `SIGUSR1` live hot-reload when targeting live user config)
 /// 11. Yazi v26.9.1 (`yazi/theme.toml`, omitting `[icon]` to retain built-in Nerd Font icons)
-pub fn write_cross_app_themes(
-    theme: &ResolvedTheme,
+///
+/// Uses explicit Dark and Light [`ResolvedTheme`] instances so dynamic wallpaper themes and custom
+/// palettes never fall back to `default_preset()` when generating opposite-polarity GTK themes.
+pub fn write_cross_app_themes_pair(
+    dark_theme: &ResolvedTheme,
+    light_theme: &ResolvedTheme,
+    active_is_dark: bool,
     targets: &ThemeTargetPaths,
     output_scale: f64,
 ) -> Result<Vec<PathBuf>, DesignWriteError> {
+    let theme = if active_is_dark {
+        dark_theme
+    } else {
+        light_theme
+    };
     // Pre-flight validation & rendering so invalid scale/symlink never causes partial writes.
     let fcitx = render_fcitx5_theme(theme, output_scale)?;
     if let Ok(meta) = fs::symlink_metadata(&targets.fcitx5_theme_dir)
@@ -173,31 +183,6 @@ pub fn write_cross_app_themes(
     let qt6ct_conf_merged =
         sync_qt6ct_conf(existing_qt6ct_conf.as_deref(), theme, &targets.qt6ct_colors_conf);
 
-    let preset_ref = find_preset(&theme.preset_id).unwrap_or_else(default_preset);
-    let build_opposite_polarity = |target_mode: ColorMode| -> ResolvedTheme {
-        let mut alt = preset_ref.resolve_with_overrides(
-            target_mode,
-            theme.eye_care,
-            theme.reduced_motion,
-            theme.opacity_override,
-            Some(theme.font_scale),
-        );
-        alt = alt.with_corner_profile(theme.corner_profile);
-        alt = alt.with_icon_theme(theme.icon_theme_override.clone());
-        alt.ui_sans_family = theme.ui_sans_family.clone();
-        alt.cjk_fallback_family = theme.cjk_fallback_family.clone();
-        alt.display_family = theme.display_family.clone();
-        alt.mono_family = theme.mono_family.clone();
-        alt.base_size_px = theme.base_size_px;
-        alt.mono_size_pt = theme.mono_size_pt;
-        alt
-    };
-    let (dark_theme, light_theme) = if theme.mode.is_dark() {
-        (theme.clone(), build_opposite_polarity(ColorMode::Light))
-    } else {
-        (build_opposite_polarity(ColorMode::Dark), theme.clone())
-    };
-
     let mut pairs: Vec<(PathBuf, String)> = Vec::with_capacity(31);
     pairs.extend([
         (
@@ -216,19 +201,19 @@ pub fn write_cross_app_themes(
         ),
         (
             targets.gtk3_dark_theme_css.clone(),
-            generate_named_gtk3_theme_css(&dark_theme),
+            generate_named_gtk3_theme_css(dark_theme),
         ),
         (
             targets.gtk3_light_theme_css.clone(),
-            generate_named_gtk3_theme_css(&light_theme),
+            generate_named_gtk3_theme_css(light_theme),
         ),
         (
             targets.gtk4_dark_theme_css.clone(),
-            generate_named_gtk4_theme_css(&dark_theme),
+            generate_named_gtk4_theme_css(dark_theme),
         ),
         (
             targets.gtk4_light_theme_css.clone(),
-            generate_named_gtk4_theme_css(&light_theme),
+            generate_named_gtk4_theme_css(light_theme),
         ),
         (targets.gtk3_settings_ini.clone(), gtk3_ini_merged),
         (targets.gtk4_settings_ini.clone(), gtk4_ini_merged),
@@ -306,6 +291,66 @@ pub fn write_cross_app_themes(
     }
 
     Ok(written)
+}
+
+/// Backward-compatible single-theme wrapper around [`write_cross_app_themes_pair`].
+///
+/// Automatically resolves the opposite polarity for both static presets and `dynamic:<variant>:<hex>`
+/// themes without silently falling back to `default_preset()`.
+pub fn write_cross_app_themes(
+    theme: &ResolvedTheme,
+    targets: &ThemeTargetPaths,
+    output_scale: f64,
+) -> Result<Vec<PathBuf>, DesignWriteError> {
+    let build_opposite_polarity = |target_mode: ColorMode| -> ResolvedTheme {
+        let mut alt = if let Some((variant, seed)) =
+            crate::color_field::parse_dynamic_preset_id(&theme.preset_id)
+        {
+            crate::color_field::resolve_dynamic_theme(&crate::color_field::DynamicThemeRequest {
+                seed,
+                variant,
+                mode: target_mode,
+                eye_care: theme.eye_care,
+                corner_profile: theme.corner_profile,
+                reduced_motion: theme.reduced_motion,
+                opacity_override: theme.opacity_override,
+                font_scale: Some(theme.font_scale),
+                optical_frost_ring: theme.optical_frost_ring,
+            })
+        } else {
+            let preset_ref = find_preset(&theme.preset_id).unwrap_or_else(default_preset);
+            preset_ref
+                .resolve_with_overrides(
+                    target_mode,
+                    theme.eye_care,
+                    theme.reduced_motion,
+                    theme.opacity_override,
+                    Some(theme.font_scale),
+                )
+                .with_corner_profile(theme.corner_profile)
+                .with_optical_frost_ring(theme.optical_frost_ring)
+        };
+        alt = alt.with_icon_theme(theme.icon_theme_override.clone());
+        alt.ui_sans_family = theme.ui_sans_family.clone();
+        alt.cjk_fallback_family = theme.cjk_fallback_family.clone();
+        alt.display_family = theme.display_family.clone();
+        alt.mono_family = theme.mono_family.clone();
+        alt.base_size_px = theme.base_size_px;
+        alt.mono_size_pt = theme.mono_size_pt;
+        alt
+    };
+    let (dark_theme, light_theme) = if theme.mode.is_dark() {
+        (theme.clone(), build_opposite_polarity(ColorMode::Light))
+    } else {
+        (build_opposite_polarity(ColorMode::Dark), theme.clone())
+    };
+    write_cross_app_themes_pair(
+        &dark_theme,
+        &light_theme,
+        theme.mode.is_dark(),
+        targets,
+        output_scale,
+    )
 }
 
 /// Non-blocking best-effort Fcitx5 live theme reload (`fcitx5-remote -r`) so switching presets
@@ -844,5 +889,60 @@ mod tests {
             sync_gtk_settings_ini(None, &theme, GtkVersion::Gtk4)
                 .contains("gtk-icon-theme-name=Tela-dark")
         );
+    }
+
+    #[test]
+    fn optical_frost_ring_and_dynamic_pair_write_all_31_files_without_static_fallback() {
+        let req = crate::color_field::DynamicThemeRequest {
+            seed: Rgb::hex("#ff2a85"),
+            variant: crate::color_field::DynamicVariant::AnimePop,
+            mode: ColorMode::Dark,
+            eye_care: EyeCareMode::Standard,
+            corner_profile: crate::CornerProfile::SoftTactile,
+            reduced_motion: false,
+            opacity_override: None,
+            font_scale: Some(1.0),
+            optical_frost_ring: true,
+        };
+        let (dark_theme, light_theme) = crate::color_field::resolve_dynamic_theme_pair(&req);
+        let dark_kdl = render_niri_kdl(&dark_theme);
+        let light_kdl = render_niri_kdl(&light_theme);
+        assert!(dark_kdl.contains(r##"active-color "#ffffff94""##));
+        assert!(light_kdl.contains(r##"active-color "#101e247a""##));
+        let focus_block = dark_kdl
+            .split("focus-ring {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .unwrap();
+        assert!(!focus_block.contains("active-gradient"));
+
+        let sandbox =
+            std::env::temp_dir().join(format!("selandia-dynamic-pair-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sandbox);
+        let targets = ThemeTargetPaths::under_roots(sandbox.join("cfg"), sandbox.join("data"));
+        let written = write_cross_app_themes_pair(&dark_theme, &light_theme, true, &targets, 1.25)
+            .expect("dynamic pair write succeeds");
+        assert_eq!(written.len(), 31);
+
+        let dark_gtk4 = fs::read_to_string(&targets.gtk4_dark_theme_css).unwrap();
+        let light_gtk4 = fs::read_to_string(&targets.gtk4_light_theme_css).unwrap();
+        assert!(dark_gtk4.contains(&dark_theme.roles.accent.to_hex()));
+        assert!(light_gtk4.contains(&light_theme.roles.accent.to_hex()));
+        assert!(!light_gtk4.contains("nyx_architectural"));
+
+        if Command::new("niri").arg("--version").output().is_ok() {
+            let chk = Command::new("niri")
+                .args(["validate", "-c"])
+                .arg(&targets.niri_theme_kdl)
+                .output()
+                .expect("run niri validate");
+            assert!(
+                chk.status.success(),
+                "niri validate failed for optical frost ring KDL: {}",
+                String::from_utf8_lossy(&chk.stderr)
+            );
+        }
+
+        let _ = fs::remove_dir_all(&sandbox);
     }
 }

@@ -260,6 +260,10 @@ pub(super) fn handle_ipc_request(
             font_scale,
             reduced_motion,
             clear_opacity_override,
+            dynamic_palette,
+            wallpaper_seed,
+            dynamic_variant,
+            optical_frost_ring,
         } => {
             let res = rc_coord
                 .borrow_mut()
@@ -274,6 +278,10 @@ pub(super) fn handle_ipc_request(
                     font_scale,
                     reduced_motion,
                     clear_opacity_override,
+                    dynamic_palette,
+                    wallpaper_seed,
+                    dynamic_variant,
+                    optical_frost_ring,
                     ..ThemeUpdateParams::default()
                 });
             schedule_deferred_theme_housekeeping(rc_coord);

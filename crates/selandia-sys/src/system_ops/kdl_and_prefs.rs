@@ -1080,6 +1080,17 @@ pub struct AppearanceConfigFile {
     pub wallpaper_colors: bool,
     #[serde(default)]
     pub wallpaper_seed: Option<String>,
+    /// Explicit opt-in gate for Phase 1B Dynamic Wallpaper Color Extraction (defaults to `false`
+    /// so legacy configs containing dormant `wallpaper_colors: true` never overwrite curated presets).
+    #[serde(default)]
+    pub dynamic_palette_active: bool,
+    #[serde(default)]
+    pub dynamic_variant: Option<String>,
+    #[serde(default)]
+    pub dynamic_seeds: Vec<String>,
+    /// `None` = automatic (`true` in dynamic mode, `false` for static presets); `Some(b)` = explicit user preference.
+    #[serde(default)]
+    pub optical_frost_ring: Option<bool>,
     #[serde(default)]
     pub rail_edge: DockEdge,
     #[serde(default)]
@@ -1138,6 +1149,10 @@ impl Default for AppearanceConfigFile {
             opacity: default_panel_opacity(),
             wallpaper_colors: true,
             wallpaper_seed: None,
+            dynamic_palette_active: false,
+            dynamic_variant: None,
+            dynamic_seeds: Vec::new(),
+            optical_frost_ring: None,
             rail_edge: DockEdge::Left,
             rail_style: selandia_ipc::RailStyle::FloatingIslands,
             rail_show_telemetry: true,

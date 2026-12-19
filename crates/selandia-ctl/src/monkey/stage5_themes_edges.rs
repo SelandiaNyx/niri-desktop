@@ -277,6 +277,10 @@ pub(super) async fn run_stage_5_theme_dock_locale_storm(
                 font_scale: Some(1.0),
                 reduced_motion: None,
                 clear_opacity_override: false,
+                dynamic_palette: None,
+                wallpaper_seed: None,
+                dynamic_variant: None,
+                optical_frost_ring: None,
             }
         };
 
@@ -366,6 +370,10 @@ pub(super) async fn run_stage_5_theme_dock_locale_storm(
             font_scale: None,
             reduced_motion: None,
             clear_opacity_override: true,
+            dynamic_palette: None,
+            wallpaper_seed: None,
+            dynamic_variant: None,
+            optical_frost_ring: None,
         },
         &mut latency,
     )

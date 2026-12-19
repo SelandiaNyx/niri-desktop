@@ -170,6 +170,17 @@ impl WallpaperBackendController {
         self.wallpaperd.eof_notifier()
     }
 
+    /// Return a shared [`Notify`] woken immediately whenever `selandia-wallpaperd` emits
+    /// `WallpaperdEvent::ColorFieldUpdated` (static load or video first rendered frame).
+    pub fn wallpaperd_color_field_notifier(&self) -> Arc<Notify> {
+        self.wallpaperd.color_field_notifier()
+    }
+
+    /// Take the latest `WallpaperdEvent::ColorFieldUpdated` pushed by `selandia-wallpaperd`.
+    pub fn take_latest_color_field(&self) -> Option<WallpaperdEvent> {
+        self.wallpaperd.take_latest_color_field()
+    }
+
     /// Drain buffered events pushed by `selandia-wallpaperd` (`VideoEof`, `MediaLoaded`, `PausedChanged`, etc.).
     pub fn drain_wallpaperd_events(&mut self) -> Vec<WallpaperdEvent> {
         self.wallpaperd.drain_events()

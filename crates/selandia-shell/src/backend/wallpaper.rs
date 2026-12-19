@@ -49,6 +49,7 @@ pub(super) struct WallpaperWorker {
     controller: WallpaperBackendController,
     library: Arc<RwLock<WallpaperLibrarySnapshot>>,
     pub(super) eof_notify: Arc<Notify>,
+    pub(super) color_field_notify: Arc<Notify>,
     pub(super) boot_rx: oneshot::Receiver<()>,
     pub(super) boot_done: bool,
     boot_retry_left: u8,
@@ -69,6 +70,7 @@ impl WallpaperWorker {
             WallpaperBackendController::from_default_state()
         };
         let eof_notify = controller.wallpaperd_eof_notifier();
+        let color_field_notify = controller.wallpaperd_color_field_notifier();
         let library = Arc::new(RwLock::new(WallpaperLibrarySnapshot::default()));
         let (boot_tx, boot_rx) = oneshot::channel::<()>();
 
@@ -92,6 +94,7 @@ impl WallpaperWorker {
             controller,
             library,
             eof_notify,
+            color_field_notify,
             boot_rx,
             boot_done: ephemeral,
             boot_retry_left: if ephemeral { 0 } else { 2 },
@@ -169,6 +172,21 @@ impl WallpaperWorker {
                     fallback_notice: None,
                 });
             }
+        }
+    }
+
+    /// Forward `selandia-wallpaperd` first-frame / static `ColorFieldUpdated` event to the GTK loop.
+    pub(super) fn on_color_field_notified(&self) {
+        if let Some(selandia_sys::WallpaperdEvent::ColorFieldUpdated {
+            path, seeds_hex, ..
+        }) = self.controller.take_latest_color_field()
+            && !seeds_hex.is_empty()
+        {
+            let _ = self.ui_tx.send(UiEvent::WallpaperColorFieldReady {
+                generation: None,
+                path,
+                seeds_hex,
+            });
         }
     }
 

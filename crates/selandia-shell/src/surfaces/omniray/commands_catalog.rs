@@ -355,6 +355,16 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
     },
     StudioSettingEntry {
         tab: StudioTab::Appearance,
+        card_id: "appearance-dynamic-remix",
+        icon_name: "applications-graphics-symbolic",
+        title_zh: "壁纸动态取色与光学霜环",
+        title_en: "Dynamic Wallpaper Remix & Frost Ring",
+        subtitle_zh: "从壁纸自动提取种子色、切换八种情绪变体并启用光学中性霜环",
+        subtitle_en: "Extract wallpaper seeds, switch 8 OKLCH mood variants, and toggle Optical Neutral Frost Ring",
+        keywords: "dynamic wallpaper color seed variant mood oklch apca frost ring focus 动态 取色 壁纸 种子 变体 霜环 光学",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::Appearance,
         card_id: "appearance-presets",
         icon_name: "applications-graphics-symbolic",
         title_zh: "十八款主题预设与实时排版预览",
@@ -1302,8 +1312,8 @@ mod tests {
 
         assert_eq!(
             STUDIO_SETTINGS.len(),
-            86,
-            "expected full 100% parity (86 unique Studio cards) in STUDIO_SETTINGS"
+            87,
+            "expected full 100% parity (87 unique Studio cards) in STUDIO_SETTINGS"
         );
     }
 }

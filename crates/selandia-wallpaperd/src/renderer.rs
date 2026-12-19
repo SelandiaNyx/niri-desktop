@@ -974,6 +974,58 @@ impl OutputSurfaceRenderer {
         Ok(rendered)
     }
 
+    /// One-shot hardware-downsampled RGBA8 readback (`dst_w × dst_h`, e.g. `64×36 = 9.2 KiB`) from
+    /// `curr_target` via `glBlitFramebuffer` + `glReadPixels`, immediately destroying the tiny
+    /// scratch FBO so steady-state VRAM footprint remains `0 B`.
+    pub fn sample_curr_target_rgba(
+        &mut self,
+        egl: &mut EglState,
+        dst_w: i32,
+        dst_h: i32,
+    ) -> Option<Vec<u8>> {
+        if !self.has_curr_frame || dst_w <= 0 || dst_h <= 0 {
+            return None;
+        }
+        let curr_fbo = self.curr_target.as_ref()?.fbo;
+        // SAFETY: `self.egl_surface` is a valid live EGLSurface owned by `self`.
+        unsafe { egl.make_current(self.egl_surface) }.ok()?;
+
+        // SAFETY: EGL context is current; allocate tiny temporary FBO, blit `curr_target` with
+        // vertical flip to match top-left image origin, read RGBA8, then destroy temporary FBO.
+        unsafe {
+            let mut scratch = RenderTarget::create(dst_w, dst_h).ok()?;
+            gles::glBindFramebuffer(gles::GL_READ_FRAMEBUFFER, curr_fbo);
+            gles::glBindFramebuffer(gles::GL_DRAW_FRAMEBUFFER, scratch.fbo);
+            gles::glBlitFramebuffer(
+                0,
+                self.height,
+                self.width,
+                0,
+                0,
+                0,
+                dst_w,
+                dst_h,
+                gles::GL_COLOR_BUFFER_BIT,
+                gles::GL_LINEAR as gles::GLenum,
+            );
+            gles::glBindFramebuffer(gles::GL_READ_FRAMEBUFFER, scratch.fbo);
+            gles::glPixelStorei(gles::GL_PACK_ALIGNMENT, 1);
+            let mut buf = vec![0_u8; (dst_w as usize) * (dst_h as usize) * 4];
+            gles::glReadPixels(
+                0,
+                0,
+                dst_w,
+                dst_h,
+                gles::GL_RGBA,
+                gles::GL_UNSIGNED_BYTE,
+                buf.as_mut_ptr().cast::<c_void>(),
+            );
+            gles::glBindFramebuffer(gles::GL_FRAMEBUFFER, 0);
+            scratch.destroy();
+            Some(buf)
+        }
+    }
+
     /// Composite `prev_target` and `curr_target` with cubic ease-out `mix` (`0.0..=1.0`) onto the
     /// default Wayland EGL framebuffer and present via `eglSwapBuffers`.
     pub fn present(

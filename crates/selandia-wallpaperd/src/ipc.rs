@@ -371,6 +371,16 @@ pub enum WallpaperEvent {
     OutputRemoved {
         output: String,
     },
+    /// Emitted once per static image load or video first rendered frame with extracted OKLCH seeds
+    /// and 4-edge `p95` luminance permille (`0..=1000`, `[top, bottom, left, right]`).
+    ColorFieldUpdated {
+        output: String,
+        path: String,
+        seeds_hex: Vec<String>,
+        edge_luma_p95_permille: [u16; 4],
+        mean_luma_permille: u16,
+        scene_cut: bool,
+    },
     ShuttingDown,
 }
 

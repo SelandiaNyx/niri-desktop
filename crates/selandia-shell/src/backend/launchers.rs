@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use selandia_design::{ResolvedTheme, ThemeTargetPaths, write_cross_app_themes};
+use selandia_design::{ResolvedTheme, ThemeTargetPaths, write_cross_app_themes_pair};
 use selandia_ipc::{StudioTab, is_valid_studio_card_id};
 use selandia_sys::{
     AiChatMessage, AiConnectionSettings, AiStreamEvent, NiriClient, ScreenRecorderConfig,
@@ -467,10 +467,12 @@ pub(super) fn start_ai_stream(
     }
 }
 
+pub(super) type ThemePairJob = (ResolvedTheme, ResolvedTheme, bool, f64);
+
 pub(super) fn spawn_persistent_theme_writer_worker(
     theme_written_tx: mpsc::UnboundedSender<()>,
-) -> std::sync::mpsc::Sender<(ResolvedTheme, f64)> {
-    let (tx, rx) = std::sync::mpsc::channel::<(ResolvedTheme, f64)>();
+) -> std::sync::mpsc::Sender<ThemePairJob> {
+    let (tx, rx) = std::sync::mpsc::channel::<ThemePairJob>();
     let _ = std::thread::Builder::new()
         .name("selandia-theme-sync".to_string())
         .spawn(move || {
@@ -481,14 +483,21 @@ pub(super) fn spawn_persistent_theme_writer_worker(
                 while let Ok(next) = rx.try_recv() {
                     latest = next;
                 }
-                let (theme, scale) = latest;
+                let (dark_theme, light_theme, active_is_dark, scale) = latest;
                 let safe_scale = if scale.is_finite() && (0.5..=4.0).contains(&scale) {
                     scale
                 } else {
                     1.0
                 };
                 if let Some(targets) = resolve_host_theme_targets()
-                    && write_cross_app_themes(&theme, &targets, safe_scale).is_ok()
+                    && write_cross_app_themes_pair(
+                        &dark_theme,
+                        &light_theme,
+                        active_is_dark,
+                        &targets,
+                        safe_scale,
+                    )
+                    .is_ok()
                 {
                     let _ = theme_written_tx.send(());
                 }

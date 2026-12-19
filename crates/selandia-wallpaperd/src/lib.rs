@@ -4,6 +4,7 @@
 //! Public modules & re-exports are designed for direct embedding by `selandia-sys` and
 //! `selandia-shell` via [`WallpaperdClient`] and [`WallpaperdSubscriber`].
 
+pub mod color_sample;
 pub mod crossfade;
 pub mod daemon;
 pub mod ffi;

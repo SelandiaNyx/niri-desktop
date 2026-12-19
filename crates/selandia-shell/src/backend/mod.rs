@@ -38,7 +38,6 @@ use std::env;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use selandia_design::ResolvedTheme;
 use selandia_ipc::is_valid_studio_card_id;
 use selandia_sys::{BrightnessController, UserDesktopState};
 use tokio::sync::mpsc;
@@ -206,6 +205,7 @@ async fn run_backend_worker(
     wp_health_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let wp_eof_notify = wallpaper.eof_notify.clone();
+    let wp_color_notify = wallpaper.color_field_notify.clone();
     let mut clean_shutdown_done = false;
 
     loop {
@@ -213,6 +213,9 @@ async fn run_backend_worker(
             _ = wp_eof_notify.notified(), if !ephemeral => {
                 let env = telemetry.wallpaper_env(audio_disp.audio(), audio_disp.latest_snap());
                 wallpaper.on_eof_notified(&env).await;
+            }
+            _ = wp_color_notify.notified(), if !ephemeral => {
+                wallpaper.on_color_field_notified();
             }
             Some(locked) = locker_state_rx.recv(), if !ephemeral => {
                 wallpaper.on_screen_locked_changed(locked).await;
@@ -368,10 +371,14 @@ async fn run_backend_worker(
                     BackendCommand::ClearWaylandClipboard => {
                         telemetry.clear_clipboard();
                     }
-                    BackendCommand::WriteCrossAppTheme(theme) => {
+                    BackendCommand::WriteCrossAppThemePair {
+                        dark,
+                        light,
+                        active_is_dark,
+                    } => {
                         if let Some(ref tx) = theme_writer_tx {
                             let scale = telemetry.primary_output_scale();
-                            let _ = tx.send((*theme, scale));
+                            let _ = tx.send((*dark, *light, active_is_dark, scale));
                         }
                     }
                     BackendCommand::ReloadNiriConfig => {
@@ -517,7 +524,7 @@ async fn shutdown_backend_resources(
     audio_disp: &mut AudioBrightnessState,
     telemetry: &mut TelemetryState,
     dbus: &mut DbusBridge,
-    theme_writer_tx: &mut Option<std::sync::mpsc::Sender<(ResolvedTheme, f64)>>,
+    theme_writer_tx: &mut Option<std::sync::mpsc::Sender<launchers::ThemePairJob>>,
 ) {
     // Only reap supervised Studio children in `--ephemeral` test sessions; live host Studio runs
     // in its own isolated `app.slice` systemd scope specifically so restarting `selandia-shell`

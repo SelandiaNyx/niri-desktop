@@ -82,6 +82,8 @@ pub(crate) struct WallpaperdSession {
     pub(crate) active: Option<ActiveWallpaperdState>,
     pending_eof: Arc<Mutex<Option<String>>>,
     eof_notify: Arc<Notify>,
+    latest_color_field: Arc<Mutex<Option<WallpaperdEvent>>>,
+    color_field_notify: Arc<Notify>,
     recent_events: Arc<Mutex<VecDeque<WallpaperdEvent>>>,
     sub_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -96,6 +98,8 @@ impl WallpaperdSession {
             active: None,
             pending_eof: Arc::new(Mutex::new(None)),
             eof_notify: Arc::new(Notify::new()),
+            latest_color_field: Arc::new(Mutex::new(None)),
+            color_field_notify: Arc::new(Notify::new()),
             recent_events: Arc::new(Mutex::new(VecDeque::with_capacity(
                 MAX_WALLPAPERD_RECENT_EVENTS,
             ))),
@@ -117,6 +121,17 @@ impl WallpaperdSession {
 
     pub(crate) fn eof_notifier(&self) -> Arc<Notify> {
         Arc::clone(&self.eof_notify)
+    }
+
+    pub(crate) fn color_field_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.color_field_notify)
+    }
+
+    pub(crate) fn take_latest_color_field(&self) -> Option<WallpaperdEvent> {
+        self.latest_color_field
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
     }
 
     pub(crate) fn drain_events(&mut self) -> Vec<WallpaperdEvent> {
@@ -314,6 +329,8 @@ impl WallpaperdSession {
 
         let pending_eof = Arc::clone(&self.pending_eof);
         let eof_notify = Arc::clone(&self.eof_notify);
+        let latest_color_field = Arc::clone(&self.latest_color_field);
+        let color_field_notify = Arc::clone(&self.color_field_notify);
         let recent_events = Arc::clone(&self.recent_events);
 
         self.sub_task = Some(tokio::spawn(async move {
@@ -324,6 +341,11 @@ impl WallpaperdSession {
                         *slot = Some(path.clone());
                     }
                     eof_notify.notify_one();
+                } else if matches!(event, WallpaperdEvent::ColorFieldUpdated { .. }) {
+                    if let Ok(mut slot) = latest_color_field.lock() {
+                        *slot = Some(event.clone());
+                    }
+                    color_field_notify.notify_one();
                 }
                 if let Ok(mut q) = recent_events.lock() {
                     if q.len() >= MAX_WALLPAPERD_RECENT_EVENTS {

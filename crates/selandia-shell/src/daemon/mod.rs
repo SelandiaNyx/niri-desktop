@@ -82,6 +82,7 @@ pub struct ShellCoordinator {
     pub css_apply_timer: Option<glib::SourceId>,
     pub blur_mgr: Option<WaylandBlurManager>,
     pub backend: BackendHandle,
+    pub ui_tx: mpsc::UnboundedSender<UiEvent>,
     pub event_tx: broadcast::Sender<DaemonEvent>,
     pub open_interactive: BTreeSet<String>,
     pub studio_logical_open: bool,
@@ -109,6 +110,11 @@ pub struct ShellCoordinator {
     pub ai_anchor_dirty: bool,
     pub procedural_wallpaper_dirty: bool,
     pub wallpaper_external_active: bool,
+    /// Monotonic generation guard for background static wallpaper color extraction (prevents stale
+    /// worker results from overwriting newer wallpaper selections during rapid switching).
+    pub wallpaper_color_gen: u64,
+    /// Exact wallpaper file path expected by `wallpaper_color_gen`.
+    pub expected_wallpaper_color_path: Option<String>,
     pub idle_theme_trim_scheduled: bool,
     pub ui_flush_scheduled: bool,
     pub next_ai_request_id: u64,
@@ -191,7 +197,7 @@ impl ShellCoordinator {
         toast.set_reduced_motion(model.theme.reduced_motion);
         osd.set_reduced_motion(model.theme.reduced_motion);
         let power = PowerOverlaySurface::new(app, &model, ui_tx.clone());
-        let polkit = PolkitDialogSurface::new(app, &model, ui_tx);
+        let polkit = PolkitDialogSurface::new(app, &model, ui_tx.clone());
 
         wallpaper.window.set_visible(true);
         rail.set_rail_visible(model.snapshot.rail_visible);
@@ -208,6 +214,7 @@ impl ShellCoordinator {
             css_apply_timer: None,
             blur_mgr,
             backend,
+            ui_tx: ui_tx.clone(),
             event_tx,
             open_interactive: BTreeSet::new(),
             studio_logical_open: false,
@@ -235,6 +242,8 @@ impl ShellCoordinator {
             ai_anchor_dirty: false,
             procedural_wallpaper_dirty: false,
             wallpaper_external_active: false,
+            wallpaper_color_gen: 0,
+            expected_wallpaper_color_path: None,
             idle_theme_trim_scheduled: false,
             ui_flush_scheduled: false,
             next_ai_request_id: 1,
@@ -278,10 +287,17 @@ impl ShellCoordinator {
 
         if !rc.borrow().model.ephemeral {
             // Sync GTK/Portal/Browser/Neovim/Yazi themes with persisted `appearance.json` on boot.
-            let boot_theme = rc.borrow().model.theme.clone();
-            rc.borrow()
-                .backend
-                .send(BackendCommand::WriteCrossAppTheme(Box::new(boot_theme)));
+            let (boot_dark, boot_light) =
+                crate::state::resolve_theme_pair_from_appearance(&rc.borrow().model.user_state.appearance);
+            let boot_is_dark = rc.borrow().model.theme.mode.is_dark();
+            rc.borrow().backend.send(BackendCommand::WriteCrossAppThemePair {
+                dark: Box::new(boot_dark),
+                light: Box::new(boot_light),
+                active_is_dark: boot_is_dark,
+            });
+            if let Some(init_wp) = rc.borrow().model.snapshot.wallpaper_path.clone() {
+                rc.borrow_mut().schedule_static_wallpaper_color_extraction(&init_wp);
+            }
             if rc.borrow().is_rail_open() && rc.borrow().model.snapshot.rail_show_telemetry {
                 rc.borrow().backend.send(BackendCommand::SampleHardwareOnce);
                 Self::sync_deck_telemetry_timer(&rc, true);

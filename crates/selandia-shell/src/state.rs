@@ -10,7 +10,8 @@ use std::sync::{OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use selandia_design::{
-    ColorMode, CornerProfile, EyeCareMode, ResolvedTheme, all_presets, default_preset, find_preset,
+    ColorMode, CornerProfile, DynamicThemeRequest, DynamicVariant, EyeCareMode, ResolvedTheme, Rgb,
+    all_presets, default_preset, find_preset, parse_dynamic_preset_id, resolve_dynamic_theme_pair,
     resolve_opacity_override,
 };
 use selandia_ipc::{
@@ -448,6 +449,11 @@ pub enum UiEvent {
         external_active: bool,
         fallback_notice: Option<(String, String)>,
     },
+    WallpaperColorFieldReady {
+        generation: Option<u64>,
+        path: String,
+        seeds_hex: Vec<String>,
+    },
     WallpaperReloadDisplay,
     WallpaperDisplayUpdated(WallpaperDisplayPrefs),
     DesktopAppsUpdated(Vec<DesktopAppEntry>),
@@ -508,7 +514,11 @@ pub enum BackendCommand {
     },
     ClearWaylandClipboard,
 
-    WriteCrossAppTheme(Box<ResolvedTheme>),
+    WriteCrossAppThemePair {
+        dark: Box<ResolvedTheme>,
+        light: Box<ResolvedTheme>,
+        active_is_dark: bool,
+    },
     ReloadNiriConfig,
     ReloadPowerTimers,
     ReloadPerformancePolicy,
@@ -909,50 +919,112 @@ pub fn next_archetype_preset_id(current_profile: CornerProfile) -> &'static str 
         .map_or(default_preset().id, |p| p.id)
 }
 
-/// Resolve initial `ResolvedTheme` from migrated `UserDesktopState`.
-pub fn resolve_initial_theme(user_state: &UserDesktopState) -> ResolvedTheme {
-    let preset = find_preset(&user_state.appearance.preset).unwrap_or_else(|| default_preset());
-    let mode = if user_state.appearance.is_dark() {
-        ColorMode::Dark
-    } else {
-        ColorMode::Light
-    };
-    let eye_care = EyeCareMode::from_slug(&user_state.appearance.eye_care)
-        .unwrap_or(EyeCareMode::Comfort);
-    let opacity_override = resolve_opacity_override(
-        user_state.appearance.opacity as f32,
-        user_state.appearance.custom_opacity,
-    );
-    let font_scale = user_state.appearance.font_scale;
-    let valid_scale = (font_scale.is_finite() && (0.85..=1.35).contains(&font_scale))
-        .then_some(font_scale);
-    let mut resolved = preset.resolve_with_overrides(
-        mode,
-        eye_care,
-        user_state.appearance.reduced_motion,
-        opacity_override,
-        valid_scale,
-    );
-    if let Some(cp) = user_state
-        .appearance
+/// Resolve both `(dark, light)` [`ResolvedTheme`] instances from `MigratedAppearanceState`
+/// supporting both static presets and Phase 1B Dynamic Wallpaper palettes.
+pub fn resolve_theme_pair_from_appearance(
+    appearance: &selandia_sys::apps_and_store::state_store::MigratedAppearanceState,
+) -> (ResolvedTheme, ResolvedTheme) {
+    let eye_care = EyeCareMode::from_slug(&appearance.eye_care).unwrap_or(EyeCareMode::Comfort);
+    let opacity_override =
+        resolve_opacity_override(appearance.opacity as f32, appearance.custom_opacity);
+    let font_scale = appearance.font_scale;
+    let valid_scale =
+        (font_scale.is_finite() && (0.85..=1.35).contains(&font_scale)).then_some(font_scale);
+    let corner_override = appearance
         .corner_profile
         .as_deref()
-        .and_then(CornerProfile::from_slug)
+        .and_then(CornerProfile::from_slug);
+
+    let (mut dark_theme, mut light_theme) = if appearance.dynamic_palette_active
+        || parse_dynamic_preset_id(&appearance.preset).is_some()
     {
-        resolved = resolved.with_corner_profile(cp);
+        let parsed = parse_dynamic_preset_id(&appearance.preset);
+        let variant = appearance
+            .dynamic_variant
+            .as_deref()
+            .and_then(DynamicVariant::from_slug)
+            .or_else(|| parsed.map(|(v, _)| v))
+            .unwrap_or(DynamicVariant::TonalSpot);
+        let seed = appearance
+            .wallpaper_seed
+            .as_deref()
+            .and_then(|s| Rgb::from_hex(s).ok())
+            .or_else(|| parsed.map(|(_, s)| s))
+            .or_else(|| {
+                appearance
+                    .dynamic_seeds
+                    .first()
+                    .and_then(|s| Rgb::from_hex(s).ok())
+            })
+            .unwrap_or_else(|| Rgb::hex("#39c5bb"));
+        let base_preset = find_preset(&appearance.preset).unwrap_or_else(default_preset);
+        let optical_frost_ring = appearance.optical_frost_ring.unwrap_or(true);
+        let req = DynamicThemeRequest {
+            seed,
+            variant,
+            mode: ColorMode::Dark,
+            eye_care,
+            corner_profile: corner_override.unwrap_or(base_preset.corner_profile),
+            reduced_motion: appearance.reduced_motion,
+            opacity_override,
+            font_scale: valid_scale,
+            optical_frost_ring,
+        };
+        resolve_dynamic_theme_pair(&req)
+    } else {
+        let preset = find_preset(&appearance.preset).unwrap_or_else(default_preset);
+        let optical_frost_ring = appearance.optical_frost_ring.unwrap_or(false);
+        let mut dt = preset
+            .resolve_with_overrides(
+                ColorMode::Dark,
+                eye_care,
+                appearance.reduced_motion,
+                opacity_override,
+                valid_scale,
+            )
+            .with_optical_frost_ring(optical_frost_ring);
+        let mut lt = preset
+            .resolve_with_overrides(
+                ColorMode::Light,
+                eye_care,
+                appearance.reduced_motion,
+                opacity_override,
+                valid_scale,
+            )
+            .with_optical_frost_ring(optical_frost_ring);
+        if let Some(cp) = corner_override {
+            dt = dt.with_corner_profile(cp);
+            lt = lt.with_corner_profile(cp);
+        }
+        (dt, lt)
+    };
+
+    let ui_font_override = (!appearance.font.trim().is_empty()
+        && appearance.font != "Noto Sans CJK SC")
+        .then_some(appearance.font.as_str());
+    let mono_font_override = (!appearance.mono_font.trim().is_empty()
+        && appearance.mono_font != "JetBrainsMono Nerd Font")
+        .then_some(appearance.mono_font.as_str());
+    let mono_size_override =
+        ((appearance.mono_size - 11.5).abs() > 0.05).then_some(appearance.mono_size as f32);
+
+    dark_theme = dark_theme
+        .with_icon_theme(appearance.icon_theme.clone())
+        .with_font_overrides(ui_font_override, mono_font_override, mono_size_override);
+    light_theme = light_theme
+        .with_icon_theme(appearance.icon_theme.clone())
+        .with_font_overrides(ui_font_override, mono_font_override, mono_size_override);
+    (dark_theme, light_theme)
+}
+
+/// Resolve initial `ResolvedTheme` from migrated `UserDesktopState`.
+pub fn resolve_initial_theme(user_state: &UserDesktopState) -> ResolvedTheme {
+    let (dark_theme, light_theme) = resolve_theme_pair_from_appearance(&user_state.appearance);
+    if user_state.appearance.is_dark() {
+        dark_theme
+    } else {
+        light_theme
     }
-    resolved = resolved.with_icon_theme(user_state.appearance.icon_theme.clone());
-    // Apply custom UI/mono fonts only when explicitly customized away from factory defaults so
-    // each architectural preset retains its curated typography pairing unless overridden in Studio.
-    let ui_font_override = (!user_state.appearance.font.trim().is_empty()
-        && user_state.appearance.font != "Noto Sans CJK SC")
-        .then_some(user_state.appearance.font.as_str());
-    let mono_font_override = (!user_state.appearance.mono_font.trim().is_empty()
-        && user_state.appearance.mono_font != "JetBrainsMono Nerd Font")
-        .then_some(user_state.appearance.mono_font.as_str());
-    let mono_size_override = ((user_state.appearance.mono_size - 11.5).abs() > 0.05)
-        .then_some(user_state.appearance.mono_size as f32);
-    resolved.with_font_overrides(ui_font_override, mono_font_override, mono_size_override)
 }
 
 /// Core mutable state owned exclusively on the GTK4 main thread.

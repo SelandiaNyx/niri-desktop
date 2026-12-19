@@ -374,6 +374,10 @@ pub struct ResolvedTheme {
     pub opacity_override: Option<f32>,
     #[serde(default)]
     pub icon_theme_override: Option<String>,
+    /// When `true`, Niri `focus-ring` renders an optical neutral frost border (`#ffffff94` Dark /
+    /// `#101e247a` Light) instead of an accent/secondary gradient so dynamic wallpapers never clash.
+    #[serde(default)]
+    pub optical_frost_ring: bool,
     pub tabular_numerals: bool,
     pub headline_weight: u16,
     pub body_weight: u16,
@@ -412,6 +416,12 @@ impl ResolvedTheme {
         } else {
             "Papirus-Light"
         }
+    }
+
+    /// Enable or disable Optical Neutral Frost Ring emission in Niri `theme.kdl`.
+    pub const fn with_optical_frost_ring(mut self, enabled: bool) -> Self {
+        self.optical_frost_ring = enabled;
+        self
     }
 
     /// Apply an optional user-configured XDG icon theme override (preserving `None` when empty).
@@ -760,6 +770,7 @@ impl DesignPreset {
             font_scale: sanitized_scale,
             opacity_override: sanitized_opacity,
             icon_theme_override: None,
+            optical_frost_ring: false,
             tabular_numerals: self.typography.tabular_numerals,
             headline_weight: self.typography.headline_weight,
             body_weight: self.typography.body_weight,

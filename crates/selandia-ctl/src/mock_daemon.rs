@@ -953,6 +953,10 @@ async fn handle_mock_request(
             font_scale,
             reduced_motion: _,
             clear_opacity_override: _,
+            dynamic_palette: _,
+            wallpaper_seed: _,
+            dynamic_variant: _,
+            optical_frost_ring: _,
         } => match guard.apply_theme_v2(
             preset.as_deref(),
             dark,

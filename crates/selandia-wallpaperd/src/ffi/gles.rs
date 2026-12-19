@@ -107,6 +107,15 @@ unsafe extern "C" {
         mask: GLbitfield,
         filter: GLenum,
     );
+    pub fn glReadPixels(
+        x: GLint,
+        y: GLint,
+        width: GLsizei,
+        height: GLsizei,
+        format: GLenum,
+        r#type: GLenum,
+        pixels: *mut c_void,
+    );
 
     pub fn glCreateShader(r#type: GLenum) -> GLuint;
     pub fn glDeleteShader(shader: GLuint);

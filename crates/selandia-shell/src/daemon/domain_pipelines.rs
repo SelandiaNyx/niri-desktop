@@ -39,7 +39,7 @@ use selandia_sys::{
 use selandia_wayland::{MAX_CLIPBOARD_BYTES, is_secret_selection};
 
 use super::surfaces_lifecycle::schedule_coalesced_ui_flush;
-use super::theme_engine::schedule_deferred_theme_housekeeping;
+use super::theme_engine::{ThemeUpdateParams, schedule_deferred_theme_housekeeping};
 use super::{MAX_ARCHIVED_NOTIFICATIONS, ShellCoordinator};
 use crate::notifications_dbus::{IncomingDbusNotification, OutboundNotificationSignal};
 use crate::state::{BackendCommand, OmniMode, ShellModel, UiEvent, now_epoch_ms};
@@ -229,6 +229,114 @@ fn bump_wallpaper_seq(guard: &mut ShellCoordinator) -> u64 {
     next_seq
 }
 
+/// Pure race-guard predicate: returns `true` when an async wallpaper color-extraction result
+/// belongs to an outdated wallpaper switch (generation mismatch OR path mismatch).
+pub(crate) fn is_stale_wallpaper_color_result(
+    active_gen: u64,
+    expected_path: Option<&str>,
+    current_wallpaper_path: Option<&str>,
+    incoming_gen: Option<u64>,
+    incoming_path: &str,
+) -> bool {
+    if let Some(generation_id) = incoming_gen
+        && generation_id != active_gen
+    {
+        return true;
+    }
+    if let Some(exp) = expected_path
+        && exp != incoming_path
+    {
+        return true;
+    }
+    if expected_path.is_none()
+        && let Some(cur) = current_wallpaper_path
+        && !cur.is_empty()
+        && cur != incoming_path
+    {
+        return true;
+    }
+    false
+}
+
+/// Lightweight scaled RGBA8 decoder invoked ONLY on SHA-256 cache miss inside the shared
+/// `selandia_design::extract_or_load_cached_color_field` helper.
+fn decode_scaled_rgba_pixbuf(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
+    let pb = gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 128, 72, true).ok()?;
+    let w = pb.width().max(1) as usize;
+    let h = pb.height().max(1) as usize;
+    let channels = pb.n_channels().max(3) as usize;
+    let rowstride = pb.rowstride().max(0) as usize;
+    // SAFETY: Reading immutable pixel slice owned by `pb` while `pb` stays alive.
+    let raw = unsafe { pb.pixels() };
+    if raw.len() < rowstride.saturating_mul(h.saturating_sub(1)).saturating_add(w * channels) {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        let row = &raw[y * rowstride..];
+        for x in 0..w {
+            let off = x * channels;
+            let r = row[off];
+            let g = row[off + 1];
+            let b = row[off + 2];
+            let a = if channels >= 4 { row[off + 3] } else { 255 };
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    Some((rgba, w as u32, h as u32))
+}
+
+fn is_static_raster_wallpaper_path(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .is_some_and(|e| {
+                matches!(
+                    e.as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "bmp" | "svg" | "gif"
+                )
+            })
+}
+
+impl ShellCoordinator {
+    /// Schedule non-blocking static wallpaper color extraction on GLib's thread pool using the
+    /// shared `selandia_design::extract_or_load_cached_color_field` SHA-256 disk cache, protected
+    /// by monotonic `wallpaper_color_gen` + exact path race guards.
+    pub(crate) fn schedule_static_wallpaper_color_extraction(&mut self, path: &str) {
+        self.wallpaper_color_gen = self.wallpaper_color_gen.wrapping_add(1);
+        self.expected_wallpaper_color_path = Some(path.to_string());
+        if self.model.ephemeral {
+            return;
+        }
+        let p = Path::new(path);
+        if !is_static_raster_wallpaper_path(p) {
+            return;
+        }
+        let generation_id = self.wallpaper_color_gen;
+        let path_owned = path.to_string();
+        let ui_tx = self.ui_tx.clone();
+        gio::spawn_blocking(move || {
+            let cache_dir = selandia_design::default_color_cache_dir();
+            if let Some(frame) = selandia_design::extract_or_load_cached_color_field(
+                cache_dir.as_deref(),
+                Path::new(&path_owned),
+                decode_scaled_rgba_pixbuf,
+            ) {
+                let seeds_hex: Vec<String> = frame.seeds.iter().map(|c| c.to_hex()).collect();
+                if !seeds_hex.is_empty() {
+                    let _ = ui_tx.send(UiEvent::WallpaperColorFieldReady {
+                        generation: Some(generation_id),
+                        path: path_owned,
+                        seeds_hex,
+                    });
+                }
+            }
+        });
+    }
+}
+
 /// Handle wallpaper selection, display preference sync, and static<->external backdrop handoffs.
 pub(super) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
     match ev {
@@ -251,6 +359,7 @@ pub(super) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>
                 guard
                     .wallpaper
                     .apply_wallpaper(Some(&next_path), &theme_clone, true);
+                guard.schedule_static_wallpaper_color_extraction(&next_path);
                 guard.osd.show_payload(&OsdPayload::WallpaperChanged {
                     path: next_path.clone(),
                 });
@@ -292,6 +401,12 @@ pub(super) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>
                 guard
                     .wallpaper
                     .apply_wallpaper(Some(&path), &theme_clone, true);
+                guard.schedule_static_wallpaper_color_extraction(&path);
+            } else {
+                // External/video wallpaper incoming: bump generation so any in-flight static worker
+                // is invalidated and only `selandia-wallpaperd` first-frame results for `path` apply.
+                guard.wallpaper_color_gen = guard.wallpaper_color_gen.wrapping_add(1);
+                guard.expected_wallpaper_color_path = Some(path.clone());
             }
             if !guard.model.ephemeral {
                 guard.backend.send(BackendCommand::WallpaperApplyPath(path));
@@ -339,9 +454,12 @@ pub(super) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>
 
                 if external_active {
                     let theme_clone = guard.model.theme.clone();
+                    // Invalidate any in-flight static wallpaper extraction for a previous image.
+                    guard.wallpaper_color_gen = guard.wallpaper_color_gen.wrapping_add(1);
                     if let Some(ref p) = image_path {
                         let p_str = p.display().to_string();
                         guard.model.snapshot.wallpaper_path = Some(p_str.clone());
+                        guard.expected_wallpaper_color_path = None;
                         // Only load the static handoff preview if our Layer::Background window is
                         // currently visible (`Static -> External`); during `External -> External`
                         // (`mpvpaper` <-> `linux-wallpaperengine`), keep `WallpaperSurface`
@@ -377,6 +495,7 @@ pub(super) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>
                         let p_str = p.display().to_string();
                         guard.model.snapshot.wallpaper_path = Some(p_str.clone());
                         guard.wallpaper.apply_wallpaper(Some(&p_str), &theme_clone, true);
+                        guard.schedule_static_wallpaper_color_extraction(&p_str);
                     } else if was_hidden || !guard.wallpaper.has_active_paintable() {
                         guard
                             .wallpaper
@@ -407,6 +526,50 @@ pub(super) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>
                         strong.borrow_mut().wallpaper.suspend_for_external();
                     }
                 });
+            }
+        }
+        UiEvent::WallpaperColorFieldReady {
+            generation,
+            path,
+            seeds_hex,
+        } => {
+            if seeds_hex.is_empty() {
+                return;
+            }
+            let should_apply_dynamic = {
+                let mut guard = rc_coord.borrow_mut();
+                if is_stale_wallpaper_color_result(
+                    guard.wallpaper_color_gen,
+                    guard.expected_wallpaper_color_path.as_deref(),
+                    guard.model.snapshot.wallpaper_path.as_deref(),
+                    generation,
+                    &path,
+                ) {
+                    return;
+                }
+                guard.model.user_state.appearance.dynamic_seeds = seeds_hex.clone();
+                if !guard.model.ephemeral {
+                    let app_path = selandia_sys::AppearanceConfigFile::default_path();
+                    let mut app_cfg = selandia_sys::AppearanceConfigFile::load_from(&app_path);
+                    app_cfg.dynamic_seeds = seeds_hex.clone();
+                    let _ = app_cfg.save_to(&app_path);
+                }
+                guard
+                    .model
+                    .user_state
+                    .appearance
+                    .dynamic_palette_active
+                    .then(|| seeds_hex[0].clone())
+            };
+            if let Some(primary_seed) = should_apply_dynamic {
+                let _ = rc_coord
+                    .borrow_mut()
+                    .apply_theme_and_settings_live(ThemeUpdateParams {
+                        dynamic_palette: Some(true),
+                        wallpaper_seed: Some(primary_seed),
+                        ..ThemeUpdateParams::default()
+                    });
+                schedule_deferred_theme_housekeeping(rc_coord);
             }
         }
         _ => {
@@ -756,6 +919,50 @@ pub(super) fn handle_app_or_clipboard_event(
                     label,
                     progress: None,
                 });
+            }
+        }
+        UiEvent::WallpaperColorFieldReady {
+            generation,
+            path,
+            seeds_hex,
+        } => {
+            if seeds_hex.is_empty() {
+                return;
+            }
+            let should_apply_dynamic = {
+                let mut guard = rc_coord.borrow_mut();
+                if is_stale_wallpaper_color_result(
+                    guard.wallpaper_color_gen,
+                    guard.expected_wallpaper_color_path.as_deref(),
+                    guard.model.snapshot.wallpaper_path.as_deref(),
+                    generation,
+                    &path,
+                ) {
+                    return;
+                }
+                guard.model.user_state.appearance.dynamic_seeds = seeds_hex.clone();
+                if !guard.model.ephemeral {
+                    let app_path = selandia_sys::AppearanceConfigFile::default_path();
+                    let mut app_cfg = selandia_sys::AppearanceConfigFile::load_from(&app_path);
+                    app_cfg.dynamic_seeds = seeds_hex.clone();
+                    let _ = app_cfg.save_to(&app_path);
+                }
+                guard
+                    .model
+                    .user_state
+                    .appearance
+                    .dynamic_palette_active
+                    .then(|| seeds_hex[0].clone())
+            };
+            if let Some(primary_seed) = should_apply_dynamic {
+                let _ = rc_coord
+                    .borrow_mut()
+                    .apply_theme_and_settings_live(ThemeUpdateParams {
+                        dynamic_palette: Some(true),
+                        wallpaper_seed: Some(primary_seed),
+                        ..ThemeUpdateParams::default()
+                    });
+                schedule_deferred_theme_housekeeping(rc_coord);
             }
         }
         _ => {

@@ -81,6 +81,14 @@ pub struct MigratedAppearanceState {
     #[serde(default)]
     pub wallpaper_seed: Option<String>,
     #[serde(default)]
+    pub dynamic_palette_active: bool,
+    #[serde(default)]
+    pub dynamic_variant: Option<String>,
+    #[serde(default)]
+    pub dynamic_seeds: Vec<String>,
+    #[serde(default)]
+    pub optical_frost_ring: Option<bool>,
+    #[serde(default)]
     pub rail_edge: DockEdge,
     #[serde(default)]
     pub rail_style: RailStyle,
@@ -141,6 +149,10 @@ impl Default for MigratedAppearanceState {
             opacity: default_opacity(),
             wallpaper_colors: true,
             wallpaper_seed: None,
+            dynamic_palette_active: false,
+            dynamic_variant: None,
+            dynamic_seeds: Vec::new(),
+            optical_frost_ring: None,
             rail_edge: DockEdge::Left,
             rail_style: RailStyle::FloatingIslands,
             rail_show_telemetry: true,

@@ -15,9 +15,10 @@ use std::time::Duration;
 static JSON_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use selandia_design::{
-    ColorMode, CornerProfile, EyeCareMode, MAX_FONT_SCALE, MAX_OPACITY_OVERRIDE, MIN_FONT_SCALE,
-    MIN_OPACITY_OVERRIDE, ResolvedTheme, ThemeTargetPaths, default_preset, find_preset,
-    resolve_opacity_override, write_cross_app_themes,
+    ColorMode, CornerProfile, DynamicThemeRequest, DynamicVariant, EyeCareMode, MAX_FONT_SCALE,
+    MAX_OPACITY_OVERRIDE, MIN_FONT_SCALE, MIN_OPACITY_OVERRIDE, ResolvedTheme, Rgb,
+    ThemeTargetPaths, default_preset, find_preset, parse_dynamic_preset_id,
+    resolve_dynamic_theme_pair, resolve_opacity_override, write_cross_app_themes_pair,
 };
 use selandia_ipc::{
     DaemonRequest, DaemonResponse, DockEdge, IpcClient, RailStyle, ShellStateSnapshot, UiLocale,
@@ -64,6 +65,11 @@ pub struct ActiveThemeConfig {
     pub ui_font_override: Option<String>,
     pub mono_font_override: Option<String>,
     pub mono_size_override: Option<f32>,
+    pub dynamic_palette_active: bool,
+    pub wallpaper_seed: Option<String>,
+    pub dynamic_variant: DynamicVariant,
+    pub dynamic_seeds: Vec<String>,
+    pub optical_frost_ring: Option<bool>,
     pub resolved: ResolvedTheme,
 }
 
@@ -100,17 +106,27 @@ impl ActiveThemeConfig {
             .or_else(|| UiLocale::try_from_code(&state.language.ui_language))
             .unwrap_or_else(UiLocale::from_env);
 
-        let mut resolved = preset.resolve_with_overrides(
-            mode,
-            eye_care,
-            reduced_motion,
-            opacity_override,
-            Some(font_scale),
-        );
-        if let Some(p) = corner_override {
-            resolved = resolved.with_corner_profile(p);
-        }
-        resolved = resolved.with_icon_theme(app_file.icon_theme.clone());
+        let parsed_dyn = parse_dynamic_preset_id(&app_file.preset);
+        let dynamic_palette_active = app_file.dynamic_palette_active || parsed_dyn.is_some();
+        let dynamic_variant = app_file
+            .dynamic_variant
+            .as_deref()
+            .and_then(DynamicVariant::from_slug)
+            .or_else(|| parsed_dyn.map(|(v, _)| v))
+            .unwrap_or(DynamicVariant::TonalSpot);
+        let wallpaper_seed = app_file
+            .wallpaper_seed
+            .as_deref()
+            .and_then(|s| Rgb::from_hex(s).ok())
+            .or_else(|| parsed_dyn.map(|(_, c)| c))
+            .map(|c| c.to_hex());
+        let dynamic_seeds = if !app_file.dynamic_seeds.is_empty() {
+            app_file.dynamic_seeds.clone()
+        } else {
+            state.appearance.dynamic_seeds.clone()
+        };
+        let optical_frost_ring = app_file.optical_frost_ring;
+
         let ui_font_ov = (!app_file.font.trim().is_empty() && app_file.font != "Noto Sans CJK SC")
             .then(|| app_file.font.trim().to_string());
         let mono_font_ov = (!app_file.mono_font.trim().is_empty()
@@ -120,13 +136,8 @@ impl ActiveThemeConfig {
             && app_file.mono_size.is_finite()
             && (6.0..=48.0).contains(&app_file.mono_size))
         .then_some(app_file.mono_size as f32);
-        resolved = resolved.with_font_overrides(
-            ui_font_ov.as_deref(),
-            mono_font_ov.as_deref(),
-            mono_sz_ov,
-        );
 
-        Self {
+        let mut cfg = Self {
             preset_id: preset.id.to_string(),
             mode,
             eye_care,
@@ -146,8 +157,17 @@ impl ActiveThemeConfig {
             ui_font_override: ui_font_ov,
             mono_font_override: mono_font_ov,
             mono_size_override: mono_sz_ov,
-            resolved,
-        }
+            dynamic_palette_active,
+            wallpaper_seed,
+            dynamic_variant,
+            dynamic_seeds,
+            optical_frost_ring,
+            resolved: preset
+                .resolve(mode, eye_care, reduced_motion)
+                .with_icon_theme(app_file.icon_theme.clone()),
+        };
+        cfg.recompute();
+        cfg
     }
 
     /// Update stored UI font override and recompute `self.resolved` (so clearing to `None`
@@ -173,34 +193,102 @@ impl ActiveThemeConfig {
         self.recompute();
     }
 
-    pub fn recompute(&mut self) {
+    /// Return whether Optical Neutral Frost Ring is effectively active (defaults ON in dynamic
+    /// mode, OFF in static preset mode unless explicitly toggled by the user).
+    pub fn effective_optical_frost_ring(&self) -> bool {
+        self.optical_frost_ring
+            .unwrap_or(self.dynamic_palette_active)
+    }
+
+    /// Return the active dynamic seed color (`wallpaper_seed` -> first extracted seed -> default).
+    pub fn effective_seed_rgb(&self) -> Rgb {
+        self.wallpaper_seed
+            .as_deref()
+            .and_then(|s| Rgb::from_hex(s).ok())
+            .or_else(|| {
+                self.dynamic_seeds
+                    .first()
+                    .and_then(|s| Rgb::from_hex(s).ok())
+            })
+            .unwrap_or_else(|| Rgb::hex("#39c5bb"))
+    }
+
+    /// Compute both `(dark_theme, light_theme)` so cross-app writes never fall back to a default preset.
+    pub fn resolve_theme_pair(&self) -> (ResolvedTheme, ResolvedTheme) {
         let preset = find_preset(&self.preset_id).unwrap_or_else(default_preset);
         let clamped_opacity = self
             .opacity_override
             .map(|v| v.clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE));
         let clamped_scale = self.font_scale.clamp(MIN_FONT_SCALE, MAX_FONT_SCALE);
-        self.opacity_override = clamped_opacity;
-        self.font_scale = clamped_scale;
-
+        let eff_frost = self.effective_optical_frost_ring();
         let prev_icon = self.resolved.icon_theme_override.clone();
-        let mut resolved = preset.resolve_with_overrides(
-            self.mode,
-            self.eye_care,
-            self.reduced_motion,
-            clamped_opacity,
-            Some(clamped_scale),
-        );
-        if let Some(override_profile) = self.corner_override {
-            resolved = resolved.with_corner_profile(override_profile);
-        }
-        resolved = resolved.with_icon_theme(prev_icon);
-        resolved = resolved.with_font_overrides(
+
+        let (mut dark_theme, mut light_theme) = if self.dynamic_palette_active {
+            resolve_dynamic_theme_pair(&DynamicThemeRequest {
+                seed: self.effective_seed_rgb(),
+                variant: self.dynamic_variant,
+                mode: self.mode,
+                eye_care: self.eye_care,
+                corner_profile: self.corner_override.unwrap_or(preset.corner_profile),
+                reduced_motion: self.reduced_motion,
+                opacity_override: clamped_opacity,
+                font_scale: Some(clamped_scale),
+                optical_frost_ring: eff_frost,
+            })
+        } else {
+            let mut dt = preset
+                .resolve_with_overrides(
+                    ColorMode::Dark,
+                    self.eye_care,
+                    self.reduced_motion,
+                    clamped_opacity,
+                    Some(clamped_scale),
+                )
+                .with_optical_frost_ring(eff_frost);
+            let mut lt = preset
+                .resolve_with_overrides(
+                    ColorMode::Light,
+                    self.eye_care,
+                    self.reduced_motion,
+                    clamped_opacity,
+                    Some(clamped_scale),
+                )
+                .with_optical_frost_ring(eff_frost);
+            if let Some(override_profile) = self.corner_override {
+                dt = dt.with_corner_profile(override_profile);
+                lt = lt.with_corner_profile(override_profile);
+            }
+            (dt, lt)
+        };
+
+        dark_theme = dark_theme
+            .with_icon_theme(prev_icon.clone())
+            .with_font_overrides(
+                self.ui_font_override.as_deref(),
+                self.mono_font_override.as_deref(),
+                self.mono_size_override,
+            );
+        light_theme = light_theme.with_icon_theme(prev_icon).with_font_overrides(
             self.ui_font_override.as_deref(),
             self.mono_font_override.as_deref(),
             self.mono_size_override,
         );
+        (dark_theme, light_theme)
+    }
+
+    pub fn recompute(&mut self) {
+        let preset = find_preset(&self.preset_id).unwrap_or_else(default_preset);
+        self.opacity_override = self
+            .opacity_override
+            .map(|v| v.clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE));
+        self.font_scale = self.font_scale.clamp(MIN_FONT_SCALE, MAX_FONT_SCALE);
         self.preset_id = preset.id.to_string();
-        self.resolved = resolved;
+        let (dark_theme, light_theme) = self.resolve_theme_pair();
+        self.resolved = if self.mode.is_dark() {
+            dark_theme
+        } else {
+            light_theme
+        };
     }
 
     pub fn build_reload_theme_request(&self) -> DaemonRequest {
@@ -215,6 +303,10 @@ impl ActiveThemeConfig {
             font_scale: Some(self.font_scale),
             reduced_motion: Some(self.reduced_motion),
             clear_opacity_override: self.opacity_override.is_none(),
+            dynamic_palette: Some(self.dynamic_palette_active),
+            wallpaper_seed: self.dynamic_palette_active.then(|| self.effective_seed_rgb().to_hex()),
+            dynamic_variant: Some(self.dynamic_variant.as_str().to_string()),
+            optical_frost_ring: self.optical_frost_ring,
         }
     }
 }
@@ -713,7 +805,7 @@ impl StudioRuntime {
         if self.read_only_mode {
             return;
         }
-        let resolved = cfg.resolved.clone();
+        let (dark_theme, light_theme) = cfg.resolve_theme_pair();
         let preset_id = cfg.preset_id.clone();
         let dark = cfg.mode.is_dark();
         let eye_care = cfg.eye_care.as_str().to_string();
@@ -727,6 +819,11 @@ impl StudioRuntime {
             .opacity_override
             .unwrap_or(cfg.resolved.elevation.studio_opacity);
         let font_scale = cfg.font_scale;
+        let dynamic_palette_active = cfg.dynamic_palette_active;
+        let wallpaper_seed = cfg.wallpaper_seed.clone();
+        let dynamic_variant = Some(cfg.dynamic_variant.as_str().to_string());
+        let dynamic_seeds = cfg.dynamic_seeds.clone();
+        let optical_frost_ring = cfg.optical_frost_ring;
         let scale = cfg.output_scale;
         let reload_req = cfg.build_reload_theme_request();
         let sock = self.socket_path.clone();
@@ -735,7 +832,8 @@ impl StudioRuntime {
         self.tokio_rt.spawn(async move {
             let _guard = write_lock.lock().await;
             if let Some(targets) = resolve_xdg_theme_targets()
-                && let Err(err) = write_cross_app_themes(&resolved, &targets, scale)
+                && let Err(err) =
+                    write_cross_app_themes_pair(&dark_theme, &light_theme, dark, &targets, scale)
             {
                 tracing::warn!(?err, "failed writing 9-app cross-ecosystem themes");
             }
@@ -753,6 +851,14 @@ impl StudioRuntime {
             app_cfg.opacity = f64::from(opacity);
             app_cfg.custom_opacity = Some(custom_opacity);
             app_cfg.font_scale = font_scale;
+            app_cfg.dynamic_palette_active = dynamic_palette_active;
+            app_cfg.wallpaper_colors = dynamic_palette_active;
+            app_cfg.wallpaper_seed = wallpaper_seed;
+            app_cfg.dynamic_variant = dynamic_variant;
+            if !dynamic_seeds.is_empty() {
+                app_cfg.dynamic_seeds = dynamic_seeds;
+            }
+            app_cfg.optical_frost_ring = optical_frost_ring;
             if let Err(err) = app_cfg.save_to(&app_path) {
                 tracing::warn!(?err, path = %app_path.display(), "failed saving appearance.json");
             }
@@ -806,7 +912,7 @@ impl StudioRuntime {
             self.probe_eco_target_statuses(on_done);
             return;
         }
-        let resolved = cfg.resolved.clone();
+        let (dark_theme, light_theme) = cfg.resolve_theme_pair();
         let preset_id = cfg.preset_id.clone();
         let dark = cfg.mode.is_dark();
         let eye_care = cfg.eye_care.as_str().to_string();
@@ -820,6 +926,11 @@ impl StudioRuntime {
             .opacity_override
             .unwrap_or(cfg.resolved.elevation.studio_opacity);
         let font_scale = cfg.font_scale;
+        let dynamic_palette_active = cfg.dynamic_palette_active;
+        let wallpaper_seed = cfg.wallpaper_seed.clone();
+        let dynamic_variant = Some(cfg.dynamic_variant.as_str().to_string());
+        let dynamic_seeds = cfg.dynamic_seeds.clone();
+        let optical_frost_ring = cfg.optical_frost_ring;
         let scale = cfg.output_scale;
         let reload_req = cfg.build_reload_theme_request();
         let sock = self.socket_path.clone();
@@ -832,9 +943,15 @@ impl StudioRuntime {
                     let Some(targets) = resolve_xdg_theme_targets() else {
                         return Vec::new();
                     };
-                    let write_err = write_cross_app_themes(&resolved, &targets, scale)
-                        .err()
-                        .map(|e| e.to_string());
+                    let write_err = write_cross_app_themes_pair(
+                        &dark_theme,
+                        &light_theme,
+                        dark,
+                        &targets,
+                        scale,
+                    )
+                    .err()
+                    .map(|e| e.to_string());
 
                     let app_path = AppearanceConfigFile::default_path();
                     let mut app_cfg = AppearanceConfigFile::load_from(&app_path);
@@ -849,6 +966,14 @@ impl StudioRuntime {
                     app_cfg.opacity = f64::from(opacity);
                     app_cfg.custom_opacity = Some(custom_opacity);
                     app_cfg.font_scale = font_scale;
+                    app_cfg.dynamic_palette_active = dynamic_palette_active;
+                    app_cfg.wallpaper_colors = dynamic_palette_active;
+                    app_cfg.wallpaper_seed = wallpaper_seed;
+                    app_cfg.dynamic_variant = dynamic_variant;
+                    if !dynamic_seeds.is_empty() {
+                        app_cfg.dynamic_seeds = dynamic_seeds;
+                    }
+                    app_cfg.optical_frost_ring = optical_frost_ring;
                     if let Err(err) = app_cfg.save_to(&app_path) {
                         tracing::warn!(?err, path = %app_path.display(), "failed saving appearance.json");
                     }
@@ -1685,6 +1810,10 @@ mod tests {
                 font_scale,
                 reduced_motion,
                 clear_opacity_override,
+                dynamic_palette,
+                wallpaper_seed,
+                dynamic_variant,
+                optical_frost_ring,
             } => {
                 assert_eq!(preset.as_deref(), Some(default_preset().id));
                 assert_eq!(dark, Some(false));
@@ -1699,6 +1828,10 @@ mod tests {
                 assert_eq!(font_scale, Some(MAX_FONT_SCALE));
                 assert_eq!(reduced_motion, Some(true));
                 assert!(!clear_opacity_override);
+                assert_eq!(dynamic_palette, Some(false));
+                assert_eq!(wallpaper_seed, None);
+                assert_eq!(dynamic_variant.as_deref(), Some("tonal_spot"));
+                assert_eq!(optical_frost_ring, None);
             }
             other => panic!("unexpected daemon request: {other:?}"),
         }

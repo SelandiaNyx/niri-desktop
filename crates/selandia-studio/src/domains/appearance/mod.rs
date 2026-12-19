@@ -26,6 +26,7 @@
 //!   `ScrolledWindow`. [`AppearanceSyncHooks`] coordinates theme mutations across sub-tabs and
 //!   top-bar mode toggles using a re-entrancy guard so sibling widgets never panic or loop.
 
+pub mod dynamic_remix;
 pub mod fonts_sync;
 pub mod identity_account;
 pub mod shell_layout;
@@ -269,7 +270,7 @@ pub fn build_appearance_domain(
 
     let hooks = AppearanceSyncHooks::new(hero_badge);
 
-    // Sub-tab 1 ("themes"): "appearance-archetypes" + "appearance-presets"
+    // Sub-tab 1 ("themes"): "appearance-archetypes" + "appearance-dynamic-remix" + "appearance-presets"
     let arch_card = themes_presets::build_archetypes_card(runtime, coord, &hooks, loc);
     coord.register_card_in_subtab(
         "appearance-archetypes",
@@ -279,6 +280,16 @@ pub fn build_appearance_domain(
         &arch_card,
     );
     themes_page.append(&arch_card);
+
+    let remix_card = dynamic_remix::build_dynamic_remix_card(runtime, coord, &hooks, loc);
+    coord.register_card_in_subtab(
+        "appearance-dynamic-remix",
+        &pane.switch_to,
+        "themes",
+        &themes_scroller,
+        &remix_card,
+    );
+    themes_page.append(&remix_card);
 
     let preset_card = themes_presets::build_presets_card(runtime, coord, &hooks, loc);
     coord.register_card_in_subtab(
@@ -352,6 +363,7 @@ pub fn build_appearance_domain(
             {
                 let mut guard = rt.theme_state.borrow_mut();
                 guard.preset_id = preset_id.to_string();
+                guard.dynamic_palette_active = false;
                 guard.corner_override = None;
                 guard.opacity_override = None;
             }

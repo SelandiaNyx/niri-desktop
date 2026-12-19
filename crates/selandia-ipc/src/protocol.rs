@@ -807,6 +807,14 @@ pub enum DaemonRequest {
         reduced_motion: Option<bool>,
         #[serde(default)]
         clear_opacity_override: bool,
+        #[serde(default)]
+        dynamic_palette: Option<bool>,
+        #[serde(default)]
+        wallpaper_seed: Option<String>,
+        #[serde(default)]
+        dynamic_variant: Option<String>,
+        #[serde(default)]
+        optical_frost_ring: Option<bool>,
     },
     VolumeStep {
         delta: i16,
@@ -873,6 +881,10 @@ impl DaemonRequest {
             font_scale: None,
             reduced_motion: None,
             clear_opacity_override: false,
+            dynamic_palette: None,
+            wallpaper_seed: None,
+            dynamic_variant: None,
+            optical_frost_ring: None,
         }
     }
 }

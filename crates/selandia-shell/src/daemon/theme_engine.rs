@@ -26,8 +26,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use selandia_design::{
-    ColorMode, CornerProfile, EyeCareMode, find_preset, generate_shell_gtk4_css,
-    resolve_opacity_override, tr,
+    ColorMode, CornerProfile, DynamicThemeRequest, DynamicVariant, EyeCareMode, Rgb,
+    default_preset, find_preset, generate_shell_gtk4_css, parse_dynamic_preset_id,
+    resolve_dynamic_theme_pair, resolve_opacity_override, tr,
 };
 use selandia_ipc::{DaemonEvent, DockEdge, OsdPayload, RailStyle, UiLocale};
 use selandia_sys::{AppearanceConfigFile, LanguageConfigFile, load_user_desktop_state};
@@ -50,6 +51,10 @@ pub struct ThemeUpdateParams {
     pub font_scale: Option<f32>,
     pub reduced_motion: Option<bool>,
     pub clear_opacity_override: bool,
+    pub dynamic_palette: Option<bool>,
+    pub wallpaper_seed: Option<String>,
+    pub dynamic_variant: Option<String>,
+    pub optical_frost_ring: Option<bool>,
 }
 
 impl ThemeUpdateParams {
@@ -68,6 +73,10 @@ impl ThemeUpdateParams {
             && self.font_scale.is_none()
             && self.reduced_motion.is_none()
             && !self.clear_opacity_override
+            && self.dynamic_palette.is_none()
+            && self.wallpaper_seed.is_none()
+            && self.dynamic_variant.is_none()
+            && self.optical_frost_ring.is_none()
     }
 }
 
@@ -82,6 +91,7 @@ pub struct CssCacheKey {
     pub reduced_motion: bool,
     pub opacity_bits: u32,
     pub font_scale_bits: u32,
+    pub optical_frost_ring: bool,
 }
 
 impl CssCacheKey {
@@ -94,6 +104,7 @@ impl CssCacheKey {
             reduced_motion: theme.reduced_motion,
             opacity_bits: theme.opacity_override.map_or(0, f32::to_bits),
             font_scale_bits: (theme.font_scale * 1000.0).round() as u32,
+            optical_frost_ring: theme.optical_frost_ring,
         }
     }
 }
@@ -224,6 +235,9 @@ impl ShellCoordinator {
                 resolve_opacity_override(app_cfg.opacity as f32, app_cfg.custom_opacity);
             let disk_locale = UiLocale::try_from_code(&lang_cfg.ui_language);
 
+            self.model.user_state.appearance.dynamic_seeds = app_cfg.dynamic_seeds.clone();
+            self.model.user_state.appearance.optical_frost_ring = app_cfg.optical_frost_ring;
+
             ThemeUpdateParams {
                 preset: find_preset(&app_cfg.preset).map(|p| p.id.to_string()),
                 dark: Some(!app_cfg.color_mode.eq_ignore_ascii_case("light")),
@@ -244,18 +258,95 @@ impl ShellCoordinator {
                     .then_some(app_cfg.font_scale),
                 reduced_motion: Some(app_cfg.reduced_motion),
                 clear_opacity_override: op_override.is_none(),
+                dynamic_palette: Some(app_cfg.dynamic_palette_active),
+                wallpaper_seed: app_cfg.wallpaper_seed.clone(),
+                dynamic_variant: app_cfg.dynamic_variant.clone(),
+                optical_frost_ring: app_cfg.optical_frost_ring,
             }
         } else {
             params
         };
 
-        let target_id = effective_params
+        let parsed_dynamic_preset = effective_params
             .preset
             .as_deref()
-            .unwrap_or(&self.model.snapshot.active_theme_preset);
-        let Some(preset) = find_preset(target_id) else {
-            return Err(format!("unknown theme preset '{target_id}'"));
+            .and_then(parse_dynamic_preset_id);
+        let target_dynamic = if parsed_dynamic_preset.is_some() {
+            true
+        } else if let Some(explicit_dyn) = effective_params.dynamic_palette {
+            explicit_dyn
+        } else if effective_params.preset.is_some() {
+            false
+        } else {
+            self.model.user_state.appearance.dynamic_palette_active
         };
+
+        let static_fallback_id = if !target_dynamic {
+            effective_params
+                .preset
+                .as_deref()
+                .unwrap_or_else(|| {
+                    if find_preset(&self.model.user_state.appearance.preset).is_some() {
+                        &self.model.user_state.appearance.preset
+                    } else if find_preset(&self.model.snapshot.active_theme_preset).is_some() {
+                        &self.model.snapshot.active_theme_preset
+                    } else {
+                        default_preset().id
+                    }
+                })
+        } else if find_preset(&self.model.user_state.appearance.preset).is_some() {
+            &self.model.user_state.appearance.preset
+        } else {
+            default_preset().id
+        };
+        let Some(preset) = find_preset(static_fallback_id) else {
+            return Err(format!("unknown theme preset '{static_fallback_id}'"));
+        };
+
+        let target_variant = match effective_params.dynamic_variant.as_deref() {
+            Some(s) if !s.trim().is_empty() => DynamicVariant::from_slug(s)
+                .ok_or_else(|| format!("unknown dynamic_variant '{s}'"))?,
+            _ => parsed_dynamic_preset
+                .map(|(v, _)| v)
+                .or_else(|| {
+                    self.model
+                        .user_state
+                        .appearance
+                        .dynamic_variant
+                        .as_deref()
+                        .and_then(DynamicVariant::from_slug)
+                })
+                .unwrap_or(DynamicVariant::TonalSpot),
+        };
+        let target_seed = match effective_params.wallpaper_seed.as_deref() {
+            Some(s) if !s.trim().is_empty() => Rgb::from_hex(s)
+                .map_err(|_| format!("invalid wallpaper_seed hex '{s}'"))?,
+            _ => parsed_dynamic_preset
+                .map(|(_, c)| c)
+                .or_else(|| {
+                    self.model
+                        .user_state
+                        .appearance
+                        .wallpaper_seed
+                        .as_deref()
+                        .and_then(|s| Rgb::from_hex(s).ok())
+                })
+                .or_else(|| {
+                    self.model
+                        .user_state
+                        .appearance
+                        .dynamic_seeds
+                        .first()
+                        .and_then(|s| Rgb::from_hex(s).ok())
+                })
+                .unwrap_or_else(|| Rgb::hex("#39c5bb")),
+        };
+        let stored_optical_frost = if effective_params.optical_frost_ring.is_some() {
+            effective_params.optical_frost_ring
+        } else {
+            self.model.user_state.appearance.optical_frost_ring
+        };
+        let effective_optical_frost = stored_optical_frost.unwrap_or(target_dynamic);
 
         let dark = effective_params
             .dark
@@ -286,10 +377,11 @@ impl ShellCoordinator {
 
         // Switching to a different preset clears a stale opacity override unless this request
         // explicitly sets a new `opacity_override`, preserving each preset's calibrated glass tier.
-        let preset_switching = effective_params
-            .preset
-            .as_deref()
-            .is_some_and(|p| p != self.model.snapshot.active_theme_preset);
+        let preset_switching = !target_dynamic
+            && effective_params
+                .preset
+                .as_deref()
+                .is_some_and(|p| p != self.model.snapshot.active_theme_preset);
         let target_opacity = if effective_params.clear_opacity_override {
             None
         } else if effective_params.opacity_override.is_some() {
@@ -315,37 +407,73 @@ impl ShellCoordinator {
             .locale
             .unwrap_or(self.model.snapshot.locale);
 
-        let mut resolved = preset.resolve_with_overrides(
-            mode,
-            target_eye_care,
-            target_reduced_motion,
-            target_opacity,
-            Some(target_font_scale),
-        );
-        // Preserve custom `corner_profile` across unrelated updates (Dark/Light toggle, dock edge,
-        // rail style, locale, eye-care, opacity, font-scale); reset to preset default only when
-        // switching to a different preset without an explicit `corner_profile` or on disk reload
-        // where `appearance.json` has `corner_profile: null`.
-        if let Some(cp) = explicit_corner {
-            resolved = resolved.with_corner_profile(cp);
+        let target_corner = if let Some(cp) = explicit_corner {
+            cp
         } else if !preset_switching && !explicit_empty_reload {
-            resolved = resolved.with_corner_profile(self.model.theme.corner_profile);
-        }
-        resolved = resolved.with_icon_theme(disk_icon_theme);
+            self.model.theme.corner_profile
+        } else {
+            preset.corner_profile
+        };
+
+        let (mut dark_theme, mut light_theme) = if target_dynamic {
+            resolve_dynamic_theme_pair(&DynamicThemeRequest {
+                seed: target_seed,
+                variant: target_variant,
+                mode,
+                eye_care: target_eye_care,
+                corner_profile: target_corner,
+                reduced_motion: target_reduced_motion,
+                opacity_override: target_opacity,
+                font_scale: Some(target_font_scale),
+                optical_frost_ring: effective_optical_frost,
+            })
+        } else {
+            let dt = preset
+                .resolve_with_overrides(
+                    ColorMode::Dark,
+                    target_eye_care,
+                    target_reduced_motion,
+                    target_opacity,
+                    Some(target_font_scale),
+                )
+                .with_corner_profile(target_corner)
+                .with_optical_frost_ring(effective_optical_frost);
+            let lt = preset
+                .resolve_with_overrides(
+                    ColorMode::Light,
+                    target_eye_care,
+                    target_reduced_motion,
+                    target_opacity,
+                    Some(target_font_scale),
+                )
+                .with_corner_profile(target_corner)
+                .with_optical_frost_ring(effective_optical_frost);
+            (dt, lt)
+        };
+        dark_theme = dark_theme.with_icon_theme(disk_icon_theme.clone());
+        light_theme = light_theme.with_icon_theme(disk_icon_theme);
         if explicit_empty_reload {
-            resolved = resolved.with_font_overrides(
+            dark_theme = dark_theme.with_font_overrides(
+                disk_ui_font.as_deref(),
+                disk_mono_font.as_deref(),
+                disk_mono_size,
+            );
+            light_theme = light_theme.with_font_overrides(
                 disk_ui_font.as_deref(),
                 disk_mono_font.as_deref(),
                 disk_mono_size,
             );
         } else {
-            // Preserve ONLY explicit user font overrides stored in `appearance.json` rather than
-            // diffing against the *target* preset's defaults (which locked preset switches onto
-            // the previous preset's fonts whenever two presets differed!).
             let (ui_override, mono_override, mono_size_override) =
                 resolve_font_overrides_from_appearance(&self.model.user_state.appearance);
-            resolved = resolved.with_font_overrides(ui_override, mono_override, mono_size_override);
+            dark_theme = dark_theme.with_font_overrides(ui_override, mono_override, mono_size_override);
+            light_theme = light_theme.with_font_overrides(ui_override, mono_override, mono_size_override);
         }
+        let resolved = if dark {
+            dark_theme.clone()
+        } else {
+            light_theme.clone()
+        };
 
         let theme_changed = resolved != self.model.theme;
         let edge_changed = target_edge != self.model.snapshot.rail_edge;
@@ -401,7 +529,7 @@ impl ShellCoordinator {
                 }
                 let prov = gtk4::CssProvider::new();
                 let errs_clone = Rc::clone(&self.css_errors);
-                let pid = preset.id.to_string();
+                let pid = resolved.preset_id.clone();
                 prov.connect_parsing_error(move |_, section, err| {
                     errs_clone.borrow_mut().push(format!(
                         "CSS parse error in {pid} (dark={dark}, eye={target_eye_care:?}, reduced={rm}) lines {}..{}: {}",
@@ -428,9 +556,14 @@ impl ShellCoordinator {
             self.model.theme = resolved.clone();
             self.toast.set_reduced_motion(resolved.reduced_motion);
             self.osd.set_reduced_motion(resolved.reduced_motion);
-            self.model.snapshot.active_theme_preset = preset.id.to_string();
+            self.model.snapshot.active_theme_preset = resolved.preset_id.clone();
             self.model.snapshot.dark_mode = dark;
             self.model.user_state.appearance.preset = preset.id.to_string();
+            self.model.user_state.appearance.dynamic_palette_active = target_dynamic;
+            self.model.user_state.appearance.wallpaper_colors = target_dynamic;
+            self.model.user_state.appearance.wallpaper_seed = Some(target_seed.to_hex());
+            self.model.user_state.appearance.dynamic_variant = Some(target_variant.as_str().to_string());
+            self.model.user_state.appearance.optical_frost_ring = stored_optical_frost;
             self.model.user_state.appearance.color_mode = mode.as_str().to_string();
             self.model.user_state.appearance.eye_care = target_eye_care.as_str().to_string();
             self.model.user_state.appearance.reduced_motion = resolved.reduced_motion;
@@ -543,7 +676,12 @@ impl ShellCoordinator {
             if !explicit_empty_reload && (theme_changed || edge_changed || rail_style_changed) {
                 let app_path = AppearanceConfigFile::default_path();
                 let mut app_cfg = AppearanceConfigFile::load_from(&app_path);
-                app_cfg.preset = self.model.snapshot.active_theme_preset.clone();
+                app_cfg.preset = preset.id.to_string();
+                app_cfg.dynamic_palette_active = target_dynamic;
+                app_cfg.wallpaper_colors = target_dynamic;
+                app_cfg.wallpaper_seed = Some(target_seed.to_hex());
+                app_cfg.dynamic_variant = Some(target_variant.as_str().to_string());
+                app_cfg.optical_frost_ring = stored_optical_frost;
                 app_cfg.color_mode = self.model.theme.mode.as_str().to_string();
                 app_cfg.eye_care = self.model.theme.eye_care.as_str().to_string();
                 // Only pin `corner_profile` when it diverges from the active preset's native
@@ -571,8 +709,11 @@ impl ShellCoordinator {
                 let _ = lang_cfg.save_to(&lang_path);
             }
             if theme_changed || explicit_empty_reload {
-                self.backend
-                    .send(BackendCommand::WriteCrossAppTheme(Box::new(resolved)));
+                self.backend.send(BackendCommand::WriteCrossAppThemePair {
+                    dark: Box::new(dark_theme),
+                    light: Box::new(light_theme),
+                    active_is_dark: dark,
+                });
             }
             if explicit_empty_reload {
                 // Full `Super+Ctrl+R` desktop hot-reload: refresh wallpaper display prefs, Niri

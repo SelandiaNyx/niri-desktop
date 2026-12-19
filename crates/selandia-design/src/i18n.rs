@@ -395,6 +395,9 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "Mesa",
     // Color Science, Formats & AI
     "OKLCH",
+    "OKLab",
+    "APCA",
+    "Lc",
     "sRGB",
     "RGB",
     "RGBA",

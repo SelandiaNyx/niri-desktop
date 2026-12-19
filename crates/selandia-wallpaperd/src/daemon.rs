@@ -151,6 +151,7 @@ struct WaylandOutputState {
     frame_ready: bool,
     needs_redraw: bool,
     pending_initial_load: bool,
+    color_sampled_for_current: bool,
 }
 
 impl WaylandOutputState {
@@ -366,6 +367,7 @@ impl DaemonApp {
                 frame_ready: true,
                 needs_redraw: false,
                 pending_initial_load: has_default,
+                color_sampled_for_current: false,
             },
         );
     }
@@ -582,6 +584,7 @@ impl DaemonApp {
         out.media_kind = Some(kind);
         out.at_eof = false;
         out.pending_initial_load = false;
+        out.color_sampled_for_current = false;
 
         match kind {
             MediaKind::Image => {
@@ -623,6 +626,17 @@ impl DaemonApp {
                     width: img.width,
                     height: img.height,
                 });
+                let frame = crate::color_sample::sample_static_image_color_field(
+                    Path::new(&load.path),
+                    img,
+                );
+                out.color_sampled_for_current = true;
+                let _ = self.event_tx.send(crate::color_sample::frame_to_color_field_event(
+                    out.output_name.clone(),
+                    load.path.clone(),
+                    &frame,
+                    true,
+                ));
                 Ok(())
             }
             MediaKind::Video => {
@@ -1013,6 +1027,27 @@ impl DaemonApp {
                     mpv_swapped = true;
                     if mpv.has_rendered_frame_for_current() {
                         out.crossfade.notify_first_frame_ready(now);
+                        if !out.color_sampled_for_current {
+                            out.color_sampled_for_current = true;
+                            if let Some(rgba) = rend.sample_curr_target_rgba(
+                                &mut self.egl,
+                                selandia_design::SAMPLE_WIDTH as i32,
+                                selandia_design::SAMPLE_HEIGHT as i32,
+                            ) {
+                                let frame =
+                                    crate::color_sample::sample_video_first_frame_color_field(
+                                        &rgba,
+                                    );
+                                let _ = self.event_tx.send(
+                                    crate::color_sample::frame_to_color_field_event(
+                                        out.output_name.clone(),
+                                        out.active_path.clone().unwrap_or_default(),
+                                        &frame,
+                                        true,
+                                    ),
+                                );
+                            }
+                        }
                     }
                 }
             }

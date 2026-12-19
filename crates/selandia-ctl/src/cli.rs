@@ -1138,6 +1138,10 @@ fn parse_theme_reload(cmd: &str, rest: &[String]) -> Result<DaemonRequest, CliPa
         font_scale,
         reduced_motion,
         clear_opacity_override,
+        dynamic_palette: None,
+        wallpaper_seed: None,
+        dynamic_variant: None,
+        optical_frost_ring: None,
     })
 }
 

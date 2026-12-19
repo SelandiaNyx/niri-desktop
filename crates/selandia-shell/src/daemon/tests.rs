@@ -1446,3 +1446,48 @@ fn four_way_dock_edge_reflow_studio_mod_i_and_notification_rules_are_exact() {
         assert!(coord.borrow().has_pending_unmap("selandia-ai"));
     });
 }
+
+#[test]
+fn wallpaper_color_extraction_race_guard_discards_stale_gen_and_path() {
+    use super::domain_pipelines::is_stale_wallpaper_color_result;
+
+    // Matching generation and path is accepted.
+    assert!(!is_stale_wallpaper_color_result(
+        5,
+        Some("/walls/new.png"),
+        Some("/walls/new.png"),
+        Some(5),
+        "/walls/new.png",
+    ));
+    // Older generation from a slower background worker is rejected even if path somehow repeats.
+    assert!(is_stale_wallpaper_color_result(
+        5,
+        Some("/walls/new.png"),
+        Some("/walls/new.png"),
+        Some(4),
+        "/walls/new.png",
+    ));
+    // Mismatched path is rejected for both static workers and wallpaperd first-frame events.
+    assert!(is_stale_wallpaper_color_result(
+        5,
+        Some("/walls/new.png"),
+        Some("/walls/new.png"),
+        Some(5),
+        "/walls/old.png",
+    ));
+    assert!(is_stale_wallpaper_color_result(
+        5,
+        Some("/walls/video_b.mp4"),
+        Some("/walls/video_b.mp4"),
+        None,
+        "/walls/video_a.mp4",
+    ));
+    // Video event with `generation: None` and matching path is accepted.
+    assert!(!is_stale_wallpaper_color_result(
+        5,
+        Some("/walls/video_b.mp4"),
+        Some("/walls/video_b.mp4"),
+        None,
+        "/walls/video_b.mp4",
+    ));
+}

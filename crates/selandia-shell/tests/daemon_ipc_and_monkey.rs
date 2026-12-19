@@ -463,6 +463,10 @@ async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm(
             font_scale: Some(1.0),
             reduced_motion: None,
             clear_opacity_override: false,
+            dynamic_palette: None,
+            wallpaper_seed: None,
+            dynamic_variant: None,
+            optical_frost_ring: None,
         })
         .await
         .unwrap();
@@ -491,6 +495,10 @@ async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm(
             font_scale: Some(1.05),
             reduced_motion: Some(true),
             clear_opacity_override: false,
+            dynamic_palette: None,
+            wallpaper_seed: None,
+            dynamic_variant: None,
+            optical_frost_ring: None,
         })
         .await
         .unwrap();
@@ -524,6 +532,10 @@ async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm(
             font_scale: None,
             reduced_motion: Some(false),
             clear_opacity_override: true,
+            dynamic_palette: None,
+            wallpaper_seed: None,
+            dynamic_variant: None,
+            optical_frost_ring: None,
         },
         DaemonRequest::VolumeSet { percent: 65 },
         DaemonRequest::BrightnessSet { percent: 70 },
