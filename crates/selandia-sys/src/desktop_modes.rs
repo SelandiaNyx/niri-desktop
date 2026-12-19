@@ -12,24 +12,31 @@
 //!     [`crate::fs_safe::atomic_write_bytes_strict`] (`0o600`, `O_NOFOLLOW`, symlink rejection) to
 //!     `$XDG_STATE_HOME/selandia-niri/desktop-mode-snapshot.json`.
 //!   - User-space async coordinators [`apply_desktop_mode`] and [`restore_previous_desktop_mode`]
-//!     synchronizing `selandia-shell.sock` IPC, `night-light.json`, `performance.json`, and
-//!     best-effort `PowerProfilesClient` D-Bus fallback when the shell daemon is offline.
+//!     synchronizing `selandia-shell.sock` IPC, `night-light.json`, `performance.json`, best-effort
+//!     `PowerProfilesClient` D-Bus fallback when the shell daemon is offline, and optional
+//!     best-effort `selandia-rgb` hardware lighting sync (silently skipped when absent).
 //! - **Explicitly does NOT own**:
 //!   - GTK/Libadwaita UI rendering (see `selandia-studio/src/domains/home_dashboard/modes_card.rs`).
 //!   - Privileged `/etc` writes, `sudo`, or kernel/driver tuning (100% unprivileged user-space).
 //!   - `selandia-shell` daemon handlers or IPC wire schema (`crates/selandia-ipc/src/protocol.rs`).
+//!   - Direct `hidraw` USB protocol encoding (delegated out-of-process to `selandia-rgb`).
 //! - **Fault-isolation & safety boundaries**:
 //!   - Missing, oversized (`> 64 KiB`), corrupt, wrong-version, or symlinked snapshot files safely
 //!     degrade to `None` (no active mode) with zero cross-blast radius.
 //!   - Chained mode switches (`Focus` -> `Gaming`) preserve the *original* pre-mode baseline so
 //!     1-click Undo always restores the user's true starting desktop state.
 //!   - Hardware/daemon differences (`power-profiles-daemon` absent, shell offline, missing
-//!     `night-light.json`) record non-fatal warnings and never fail or panic.
+//!     `night-light.json`, absent `selandia-rgb` binary or HID hardware) record non-fatal notes and
+//!     never fail or panic.
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use selandia_ipc::{DaemonRequest, IpcClient, PerfMode, RailStyle, ShellStateSnapshot, UiLocale};
 use serde::{Deserialize, Serialize};
@@ -53,6 +60,177 @@ pub const DEFAULT_MODE_WARM_KELVIN: u16 = 4200;
 
 /// Per-request IPC timeout so an unresponsive daemon never stalls Studio UI feedback.
 const IPC_CALL_TIMEOUT: Duration = Duration::from_millis(600);
+
+/// Hard timeout for optional out-of-process `selandia-rgb` hardware lighting sync.
+const RGB_SYNC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Map a desktop mode action slug to the corresponding `selandia-rgb` CLI arguments.
+///
+/// `"undo"` / `"restore"` dispatches `rgb sync-theme` so hardware LEDs revert back to the active
+/// desktop accent color when leaving a mode.
+pub fn rgb_args_for_desktop_mode(action: &str) -> Option<&'static [&'static str]> {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "focus" => Some(&["rgb", "mode", "focus"]),
+        "gaming" => Some(&["rgb", "mode", "gaming"]),
+        "presentation" => Some(&["rgb", "mode", "presentation"]),
+        "eco" => Some(&["rgb", "mode", "eco"]),
+        "undo" | "restore" => Some(&["rgb", "sync-theme"]),
+        _ => None,
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+}
+
+/// Locate the optional `selandia-rgb` binary safely without hardcoded usernames.
+///
+/// Search order:
+/// 1. Sibling of the currently running binary (`exe_dir/selandia-rgb`)
+/// 2. User local bin (`$HOME/.local/bin/selandia-rgb`)
+/// 3. Absolute directories in `PATH`
+pub fn find_rgb_binary_in(
+    exe_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    path_env: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join("selandia-rgb");
+        if dir.is_absolute() && is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+
+    if let Some(home) = home_dir {
+        let candidate = home.join(".local/bin/selandia-rgb");
+        if home.is_absolute() && is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+
+    if let Some(raw_path) = path_env {
+        for dir in std::env::split_paths(raw_path) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            let candidate = dir.join("selandia-rgb");
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+fn kill_rgb_process_group_and_reap(child: &mut Child) {
+    let pid = child.id() as libc::pid_t;
+    if pid > 0 {
+        // SAFETY: Child was spawned with `.process_group(0)`, so `-pid` targets only the isolated
+        // subprocess group (the child plus any descendants).
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Run `bin` with a scrubbed environment (`env_clear()` + minimal `HOME`/`XDG_*`), isolated process
+/// group, and strict bounded timeout.
+fn run_rgb_cli_bounded(bin: &Path, args: &[&str], timeout: Duration) -> Result<(), String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+
+    for key in [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_RUNTIME_DIR",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("spawn {} failed: {err}", bin.display()))?;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(format!("{} exited with {status}", bin.display()));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_rgb_process_group_and_reap(&mut child);
+                    return Err(format!(
+                        "{} timed out after {}ms",
+                        bin.display(),
+                        timeout.as_millis()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                kill_rgb_process_group_and_reap(&mut child);
+                return Err(format!("wait {} failed: {err}", bin.display()));
+            }
+        }
+    }
+}
+
+fn sync_rgb_for_desktop_mode_in(
+    exe_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    path_env: Option<&OsStr>,
+    action: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let Some(args) = rgb_args_for_desktop_mode(action) else {
+        tracing::debug!(action, "ignoring unknown desktop mode action for selandia-rgb sync");
+        return Ok(());
+    };
+    let Some(bin) = find_rgb_binary_in(exe_dir, home_dir, path_env) else {
+        tracing::debug!(action, "selandia-rgb not found; skipping optional RGB mode sync");
+        return Ok(());
+    };
+    if let Err(err) = run_rgb_cli_bounded(&bin, args, timeout) {
+        tracing::debug!(action, %err, "optional selandia-rgb sync skipped (non-fatal)");
+    }
+    Ok(())
+}
+
+/// Optional, fault-isolated best-effort hardware RGB sync for desktop mode transitions.
+///
+/// Silently skips and returns `Ok(())` when `selandia-rgb` is not installed, `action` is not a
+/// mapped mode, no supported HID hardware is present, or the subprocess exceeds the 2s bound.
+pub fn sync_rgb_for_desktop_mode_best_effort(action: &str) -> Result<(), String> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    let path_env = std::env::var_os("PATH");
+    sync_rgb_for_desktop_mode_in(
+        exe_dir.as_deref(),
+        home_dir.as_deref(),
+        path_env.as_deref(),
+        action,
+        RGB_SYNC_TIMEOUT,
+    )
+}
 
 /// Curated 1-click desktop scene profiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -652,6 +830,8 @@ pub async fn apply_desktop_mode(
         let sync_warn = tokio::task::spawn_blocking(move || {
             let mut w = Vec::new();
             sync_state_files_for_target(&dir_c, &target, &mut w);
+            #[cfg(not(test))]
+            let _ = sync_rgb_for_desktop_mode_best_effort(mode.as_slug());
             w
         })
         .await
@@ -733,6 +913,8 @@ pub async fn restore_previous_desktop_mode(socket_path: &Path) -> Result<Desktop
         if let Err(err) = clear_desktop_mode_snapshot_at(&p_clear) {
             w.push(format!("failed clearing desktop-mode-snapshot.json: {err}"));
         }
+        #[cfg(not(test))]
+        let _ = sync_rgb_for_desktop_mode_best_effort("undo");
         w
     })
     .await
@@ -1136,6 +1318,250 @@ mod tests {
         assert_eq!(perf2.mode, "gaming");
         assert_eq!(perf2.work_mode, "eco");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rgb_args_map_all_desktop_modes_and_undo_to_valid_cli_args() {
+        assert_eq!(
+            rgb_args_for_desktop_mode("focus"),
+            Some(["rgb", "mode", "focus"].as_slice())
+        );
+        assert_eq!(
+            rgb_args_for_desktop_mode("GAMING"),
+            Some(["rgb", "mode", "gaming"].as_slice())
+        );
+        assert_eq!(
+            rgb_args_for_desktop_mode(" presentation "),
+            Some(["rgb", "mode", "presentation"].as_slice())
+        );
+        assert_eq!(
+            rgb_args_for_desktop_mode("Eco"),
+            Some(["rgb", "mode", "eco"].as_slice())
+        );
+        assert_eq!(
+            rgb_args_for_desktop_mode("undo"),
+            Some(["rgb", "sync-theme"].as_slice())
+        );
+        assert_eq!(
+            rgb_args_for_desktop_mode("restore"),
+            Some(["rgb", "sync-theme"].as_slice())
+        );
+        assert_eq!(rgb_args_for_desktop_mode("unknown"), None);
+        assert_eq!(rgb_args_for_desktop_mode(""), None);
+    }
+
+    #[test]
+    fn find_rgb_binary_prefers_exe_sibling_then_local_bin_then_path_and_skips_non_exec() {
+        let dir = private_runtime_or_temp_dir("desktop-modes-rgb-find").unwrap();
+        let exe_dir = dir.join("exe");
+        let home_dir = dir.join("home");
+        let local_bin = home_dir.join(".local/bin");
+        let path_dir = dir.join("bin");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&local_bin).unwrap();
+        fs::create_dir_all(&path_dir).unwrap();
+
+        let mk_file = |p: &Path, mode: u32| {
+            fs::write(p, b"#!/bin/sh\nexit 0\n").unwrap();
+            let mut perms = fs::metadata(p).unwrap().permissions();
+            perms.set_mode(mode);
+            fs::set_permissions(p, perms).unwrap();
+        };
+
+        // Non-executable candidate in exe_dir must be ignored.
+        let exe_bin = exe_dir.join("selandia-rgb");
+        mk_file(&exe_bin, 0o644);
+        assert_eq!(
+            find_rgb_binary_in(
+                Some(&exe_dir),
+                Some(&home_dir),
+                Some(OsStr::new("/nonexistent")),
+            ),
+            None
+        );
+
+        // PATH candidate is discovered when exe sibling and ~/.local/bin are absent/non-exec.
+        let path_bin = path_dir.join("selandia-rgb");
+        mk_file(&path_bin, 0o755);
+        assert_eq!(
+            find_rgb_binary_in(
+                Some(&exe_dir),
+                Some(&home_dir),
+                Some(path_dir.as_os_str()),
+            ),
+            Some(path_bin.clone())
+        );
+
+        // ~/.local/bin takes precedence over PATH.
+        let local_rgb = local_bin.join("selandia-rgb");
+        mk_file(&local_rgb, 0o755);
+        assert_eq!(
+            find_rgb_binary_in(
+                Some(&exe_dir),
+                Some(&home_dir),
+                Some(path_dir.as_os_str()),
+            ),
+            Some(local_rgb)
+        );
+
+        // Executable sibling of current exe takes highest precedence.
+        mk_file(&exe_bin, 0o755);
+        assert_eq!(
+            find_rgb_binary_in(
+                Some(&exe_dir),
+                Some(&home_dir),
+                Some(path_dir.as_os_str()),
+            ),
+            Some(exe_bin)
+        );
+
+        // Relative PATH entries are rejected for safety.
+        assert_eq!(
+            find_rgb_binary_in(None, None, Some(OsStr::new("relative/bin:/nonexistent"))),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rgb_sync_silently_skips_when_binary_missing_or_path_nonexistent() {
+        assert_eq!(
+            sync_rgb_for_desktop_mode_in(
+                None,
+                None,
+                Some(OsStr::new("/nonexistent")),
+                "gaming",
+                RGB_SYNC_TIMEOUT,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            sync_rgb_for_desktop_mode_in(
+                None,
+                None,
+                Some(OsStr::new("/nonexistent")),
+                "undo",
+                RGB_SYNC_TIMEOUT,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            sync_rgb_for_desktop_mode_in(
+                None,
+                None,
+                Some(OsStr::new("/nonexistent")),
+                "not-a-mode",
+                RGB_SYNC_TIMEOUT,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn rgb_cli_runner_enforces_env_clear_and_kills_hanging_process_group() {
+        let dir = private_runtime_or_temp_dir("desktop-modes-rgb-run").unwrap();
+        let ok_bin = dir.join("selandia-rgb-ok");
+        let fail_bin = dir.join("selandia-rgb-fail");
+        let slow_bin = dir.join("selandia-rgb-slow");
+        let leak_check_bin = dir.join("selandia-rgb-env");
+        let env_dump = dir.join("captured_env.txt");
+
+        let mk_script = |p: &Path, body: &str| {
+            fs::write(p, body).unwrap();
+            let mut perms = fs::metadata(p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(p, perms).unwrap();
+        };
+
+        mk_script(&ok_bin, "#!/bin/sh\nexit 0\n");
+        mk_script(&fail_bin, "#!/bin/sh\nexit 2\n");
+        mk_script(&slow_bin, "#!/bin/sh\nsleep 5\n");
+        // Inspect raw `/proc/self/environ` because bash-as-`/bin/sh` synthesizes an internal
+        // default `$PATH` even when `execve` passes an empty `PATH`.
+        mk_script(
+            &leak_check_bin,
+            &format!(
+                "#!/bin/sh\n/usr/bin/tr '\\0' '\\n' < /proc/self/environ > '{}'\n",
+                env_dump.display()
+            ),
+        );
+
+        assert!(run_rgb_cli_bounded(&ok_bin, &["rgb", "mode", "focus"], Duration::from_secs(1)).is_ok());
+        assert!(run_rgb_cli_bounded(&fail_bin, &["rgb", "mode", "focus"], Duration::from_secs(1)).is_err());
+        assert!(
+            run_rgb_cli_bounded(&leak_check_bin, &["rgb", "sync-theme"], Duration::from_secs(1)).is_ok(),
+            "env dump helper should succeed"
+        );
+        let captured_env = fs::read_to_string(&env_dump).unwrap();
+        assert!(
+            !captured_env
+                .lines()
+                .any(|line| line.starts_with("PATH=") || line.starts_with("LD_PRELOAD=")),
+            "env_clear() must strip PATH and LD_PRELOAD from execve envp, got: {captured_env:?}"
+        );
+
+        let started = Instant::now();
+        let timed_out = run_rgb_cli_bounded(&slow_bin, &["rgb", "mode", "gaming"], Duration::from_millis(120));
+        assert!(timed_out.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout must terminate hanging process group promptly"
+        );
+
+        // Even when the target exits non-zero or hangs, the fault-isolated wrapper still returns Ok(()).
+        let wrapper_dir = dir.join("wrap");
+        fs::create_dir_all(&wrapper_dir).unwrap();
+        mk_script(&wrapper_dir.join("selandia-rgb"), "#!/bin/sh\nexit 3\n");
+        assert_eq!(
+            sync_rgb_for_desktop_mode_in(
+                Some(&wrapper_dir),
+                None,
+                Some(OsStr::new("/nonexistent")),
+                "eco",
+                Duration::from_secs(1),
+            ),
+            Ok(())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rgb_args_match_zero_sudo_selandia_rgb_cli_contract() {
+        for action in ["focus", "gaming", "presentation", "eco", "undo", "restore"] {
+            let args = rgb_args_for_desktop_mode(action).expect("mapped action");
+            assert_eq!(args[0], "rgb");
+            assert!(!args.contains(&"sudo"));
+            assert!(!args.contains(&"sh"));
+            assert!(!args.contains(&"-c"));
+            if matches!(action, "undo" | "restore") {
+                assert_eq!(args.len(), 2);
+                assert_eq!(args[1], "sync-theme");
+            } else {
+                assert_eq!(args.len(), 3);
+                assert_eq!(args[1], "mode");
+                assert_eq!(args[2], action);
+            }
+        }
+    }
+
+    #[test]
+    fn find_rgb_binary_skips_directories_named_selandia_rgb() {
+        let dir = private_runtime_or_temp_dir("desktop-modes-rgb-dir").unwrap();
+        let fake_exe_dir = dir.join("exe");
+        let fake_dir_bin = fake_exe_dir.join("selandia-rgb");
+        fs::create_dir_all(&fake_dir_bin).unwrap();
+        // Directories carry mode 0o755 (executable/searchable bit) but must NOT be treated as binaries.
+        assert_eq!(
+            find_rgb_binary_in(
+                Some(&fake_exe_dir),
+                None,
+                Some(OsStr::new("/nonexistent")),
+            ),
+            None
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
