@@ -1100,8 +1100,8 @@ pub(super) fn build_ports_rules_card(
                             tr(loc, "安装官方 ufw 防火墙？", "Install official ufw package?"),
                             tr(
                                 loc,
-                                "将通过 Polkit 请求管理员权限从 Arch 官方仓库安装 ufw（不会执行部分升级）。",
-                                "Requests Polkit authorization to install ufw from the official Arch repositories.",
+                                "将通过 Polkit 执行完整系统同步并安装官方 ufw 软件包（pacman -Syu --needed --noconfirm -- ufw，严格避免部分升级；待更新的系统软件包也可能一并升级）。",
+                                "Requests Polkit authorization to run a full system sync and install ufw (pacman -Syu --needed --noconfirm -- ufw; pending system updates may upgrade alongside ufw to avoid partial upgrades).",
                             ),
                             tr(loc, "授权安装", "Install ufw"),
                             move || {

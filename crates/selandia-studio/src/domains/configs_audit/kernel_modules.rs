@@ -2087,7 +2087,7 @@ pub(super) fn build_user_env_card(
     let key_entry = gtk4::Entry::builder()
         .placeholder_text(tr(
             loc,
-            "输入大写变量名（如 EDITOR）",
+            "输入大写环境变量名",
             "Variable KEY (e.g. EDITOR)",
         ))
         .width_chars(18)
