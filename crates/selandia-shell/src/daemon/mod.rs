@@ -295,7 +295,11 @@ impl ShellCoordinator {
                 light: Box::new(boot_light),
                 active_is_dark: boot_is_dark,
             });
-            if let Some(init_wp) = rc.borrow().model.snapshot.wallpaper_path.clone() {
+            // Extract `init_wp` in its own statement so the temporary `RefCell` borrow
+            // drops before `rc.borrow_mut()` (in Rust, temporaries in `if let` scrutinees
+            // live across the entire `if let` block).
+            let init_wp = rc.borrow().model.snapshot.wallpaper_path.clone();
+            if let Some(init_wp) = init_wp {
                 rc.borrow_mut().schedule_static_wallpaper_color_extraction(&init_wp);
             }
             if rc.borrow().is_rail_open() && rc.borrow().model.snapshot.rail_show_telemetry {
