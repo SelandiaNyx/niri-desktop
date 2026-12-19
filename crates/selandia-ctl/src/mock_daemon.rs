@@ -16,8 +16,8 @@ use selandia_design::{
 };
 use selandia_ipc::{
     DaemonEvent, DaemonRequest, DaemonResponse, DockEdge, ErrorCode, MonkeyAction,
-    MonkeyProbeReport, PROTOCOL_VERSION, ShellStateSnapshot, ShellSurface, SurfaceAction, UiLocale,
-    bind_unix_listener, spawn_ipc_server,
+    MonkeyProbeReport, PROTOCOL_VERSION, RailStyle, ShellStateSnapshot, ShellSurface,
+    SurfaceAction, UiLocale, bind_unix_listener, spawn_ipc_server,
 };
 use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle;
@@ -76,7 +76,7 @@ impl MockDaemonState {
     fn new(faults: FaultInjection) -> Self {
         let snapshot = ShellStateSnapshot {
             focused_app_id: Some("Alacritty".to_string()),
-            focused_title: Some("SelandiaNyx@arch:~".to_string()),
+            focused_title: Some("user@arch:~".to_string()),
             ..ShellStateSnapshot::default()
         };
         Self {
@@ -106,9 +106,21 @@ impl MockDaemonState {
     }
 
     fn mapped_surfaces(&self) -> Vec<String> {
-        let mut out = Vec::with_capacity(self.open_interactive.len() + 3);
+        let mut out = Vec::with_capacity(self.open_interactive.len() + 7);
         if self.snapshot.rail_visible {
+            // Mirror `selandia-shell`'s Spatial Glass v2 island visibility contract so offline
+            // Stage 5 assertions verify real `FloatingIslands` vs `UnifiedSpine` topology.
             out.push("selandia-rail".to_string());
+            if self.snapshot.rail_style == RailStyle::FloatingIslands {
+                if self.snapshot.running_window_count > 0 {
+                    out.push("selandia-rail-apps".to_string());
+                }
+                out.push("selandia-rail-center".to_string());
+                if self.snapshot.rail_show_telemetry || self.snapshot.tray_item_count > 0 {
+                    out.push("selandia-rail-telemetry".to_string());
+                }
+                out.push("selandia-rail-end".to_string());
+            }
         }
         out.extend(self.open_interactive.iter().cloned());
         if self.transient_osd_active {
@@ -122,7 +134,11 @@ impl MockDaemonState {
 
     fn widget_count(&self) -> u32 {
         let base = if self.snapshot.rail_visible {
-            38 + self.snapshot.tray_item_count * 2
+            let style_bonus = match self.snapshot.rail_style {
+                RailStyle::FloatingIslands => 8,
+                RailStyle::UnifiedSpine => 0,
+            };
+            38 + style_bonus + self.snapshot.tray_item_count * 2
         } else {
             0
         };
@@ -340,7 +356,7 @@ impl MockNotificationsDbus {
     async fn get_server_information(&self) -> (String, String, String, String) {
         (
             "selandia-shell-mock".to_string(),
-            "SelandiaNyx".to_string(),
+            "selandia-mock".to_string(),
             "0.2.0".to_string(),
             "1.2".to_string(),
         )

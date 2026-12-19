@@ -1064,6 +1064,21 @@ mod tests {
             "all 4 DockEdges (left, right, top, bottom) must be exercised"
         );
         assert_eq!(
+            report.rail_styles_exercised.len(),
+            2,
+            "both RailStyles (floating_islands, unified_spine) must be exercised"
+        );
+        assert!(
+            report.malformed_ipc_probes_passed >= 20,
+            "expected >= 20 malformed IPC framing probes passed, got {}",
+            report.malformed_ipc_probes_passed
+        );
+        assert!(
+            report.studio_card_probes_passed >= 20,
+            "expected >= 20 OpenStudioCard validation probes passed, got {}",
+            report.studio_card_probes_passed
+        );
+        assert_eq!(
             report.locales_exercised.len(),
             2,
             "both en_US and zh_CN locales must be exercised"
@@ -1404,9 +1419,12 @@ mod tests {
             sni_tray_items_tested: 0,
             wayland_keyboard_gate_verified: false,
             dock_edges_exercised: Vec::new(),
+            rail_styles_exercised: Vec::new(),
             locales_exercised: Vec::new(),
             presets_exercised: Vec::new(),
             corner_profiles_exercised: Vec::new(),
+            malformed_ipc_probes_passed: 0,
+            studio_card_probes_passed: 0,
             gtk_warnings: Vec::new(),
             thresholds: monkey::MonkeyThresholds::default(),
             stages: Vec::new(),

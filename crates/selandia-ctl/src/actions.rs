@@ -1088,6 +1088,10 @@ fn localize_surface_name(surface: &str, locale: UiLocale) -> &'static str {
         ("selandia-osd", UiLocale::ZhCn) => "OSD",
         ("selandia-toast", UiLocale::ZhCn) => "通知横幅",
         ("selandia-rail", UiLocale::ZhCn) => "Nyx 侧栏",
+        ("selandia-rail-apps", UiLocale::ZhCn) => "应用坞悬浮岛",
+        ("selandia-rail-center", UiLocale::ZhCn) => "时钟灵动岛",
+        ("selandia-rail-telemetry", UiLocale::ZhCn) => "遥测与托盘岛",
+        ("selandia-rail-end", UiLocale::ZhCn) => "快捷操作岛",
         ("selandia-polkit", UiLocale::ZhCn) => "Polkit 鉴权窗口",
         ("selandia-wallpaper", UiLocale::ZhCn) => "桌面壁纸层",
         (_, UiLocale::ZhCn) => "桌面浮层",
@@ -1100,6 +1104,10 @@ fn localize_surface_name(surface: &str, locale: UiLocale) -> &'static str {
         ("selandia-osd", UiLocale::EnUs) => "OSD",
         ("selandia-toast", UiLocale::EnUs) => "Notification Toast",
         ("selandia-rail", UiLocale::EnUs) => "Nyx Rail",
+        ("selandia-rail-apps", UiLocale::EnUs) => "Rail Apps Island",
+        ("selandia-rail-center", UiLocale::EnUs) => "Rail Center Island",
+        ("selandia-rail-telemetry", UiLocale::EnUs) => "Rail Telemetry Island",
+        ("selandia-rail-end", UiLocale::EnUs) => "Rail Actions Island",
         ("selandia-polkit", UiLocale::EnUs) => "Polkit Prompt",
         ("selandia-wallpaper", UiLocale::EnUs) => "Wallpaper Layer",
         (_, UiLocale::EnUs) => "Shell Surface",
@@ -1154,10 +1162,15 @@ fn localize_ack_message(raw: &str, locale: UiLocale) -> String {
                 return format!("侧栏停靠位置：{label}");
             }
             if let Some(rest) = trimmed.strip_prefix("rail_style=") {
-                let slug = rest.split_whitespace().next().unwrap_or("");
+                let mut parts = rest.split_whitespace();
+                let slug = parts.next().unwrap_or("");
                 let label = selandia_ipc::RailStyle::from_slug(slug)
                     .map(|s| s.label(UiLocale::ZhCn))
                     .unwrap_or("多段悬浮岛");
+                if let Some(telem) = parts.find_map(|tok| tok.strip_prefix("telemetry=")) {
+                    let state = if telem == "true" { "开启" } else { "关闭" };
+                    return format!("侧栏形态：{label}（遥测：{state}）");
+                }
                 return format!("侧栏形态：{label}");
             }
             if let Some(val) = trimmed.strip_prefix("locale=") {
