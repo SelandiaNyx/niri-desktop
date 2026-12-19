@@ -9,6 +9,7 @@ fi
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
 state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
 bin_home="${XDG_BIN_HOME:-$HOME/.local/bin}"
 state_dir="${state_home}/selandia-niri"
@@ -421,6 +422,31 @@ print_system_cutover() {
 
 BINARIES=(selandia-shell selandia-studio selandia-ctl selandia-lock selandia-wallpaperd selandia-greeter selandia-capture selandia-rgb)
 
+install_shell_completions() {
+    local ctl_bin="$1"
+    if [[ ! -x "${ctl_bin}" ]]; then
+        printf '  [skip] shell completions (binary missing or not executable: %s)\n' "${ctl_bin}"
+        return 0
+    fi
+
+    local spec shell_name dst tmp_comp
+    for spec in \
+        "bash:${data_home}/bash-completion/completions/selandia-ctl" \
+        "fish:${config_home}/fish/completions/selandia-ctl.fish" \
+        "zsh:${data_home}/zsh/site-functions/_selandia-ctl"; do
+        shell_name="${spec%%:*}"
+        dst="${spec#*:}"
+        tmp_comp="$(mktemp)"
+        if "${ctl_bin}" completions "${shell_name}" > "${tmp_comp}" && [[ -s "${tmp_comp}" ]]; then
+            install -Dm0644 -- "${tmp_comp}" "${dst}"
+            printf '  installed %s completion -> %s\n' "${shell_name}" "${dst}"
+        else
+            printf '  [skip] failed generating %s completion via %s\n' "${shell_name}" "${ctl_bin}" >&2
+        fi
+        rm -f -- "${tmp_comp}"
+    done
+}
+
 build_and_link_binaries() {
     local cargo_args=(build --workspace --release)
     if "${offline_mode}"; then
@@ -433,6 +459,9 @@ build_and_link_binaries() {
         for b in "${BINARIES[@]}"; do
             printf '[dry-run] link %s/%s -> %s/target/release/%s\n' "${bin_home}" "${b}" "${root}" "${b}"
         done
+        printf '[dry-run] install bash completion -> %s/bash-completion/completions/selandia-ctl\n' "${data_home}"
+        printf '[dry-run] install fish completion -> %s/fish/completions/selandia-ctl.fish\n' "${config_home}"
+        printf '[dry-run] install zsh completion -> %s/zsh/site-functions/_selandia-ctl\n' "${data_home}"
         return 0
     fi
 
@@ -451,6 +480,8 @@ build_and_link_binaries() {
         atomic_symlink "${src_bin}" "${dst_bin}"
         printf '  linked %s -> %s\n' "${dst_bin}" "${src_bin}"
     done
+
+    install_shell_completions "${root}/target/release/selandia-ctl"
 }
 
 reload_user_systemd() {

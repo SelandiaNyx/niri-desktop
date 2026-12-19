@@ -21,8 +21,8 @@ pub mod razer;
 pub mod theme_sync;
 
 pub use cli::{
-    CliCommand, MouseWriteOutput, SelfTestCheck, SelfTestReport, ThemeSyncOutput, execute_cli,
-    parse_cli, run_self_test,
+    CliCommand, DesktopModeOutput, MouseWriteOutput, SelfTestCheck, SelfTestReport,
+    ThemeSyncOutput, execute_cli, parse_cli, run_self_test,
 };
 pub use descriptor::{
     HidCollection, HidReportKind, HidReportSummary, ParsedReportDescriptor,
@@ -58,8 +58,9 @@ pub use razer::{
     parse_idle_time, parse_low_battery_threshold, parse_polling_rate,
 };
 pub use theme_sync::{
-    ThemeRgbColors, default_appearance_state_path, load_active_theme_colors,
-    load_theme_colors_from_path, resolve_theme_colors,
+    DesktopLightingMode, DesktopModeLightingPreset, ThemeRgbColors,
+    default_appearance_state_path, load_active_theme_colors, load_theme_colors_from_path,
+    resolve_dynamic_theme_colors, resolve_theme_colors,
 };
 
 #[cfg(test)]
@@ -438,5 +439,314 @@ mod tests {
         assert!(mwrite.dry_run);
         assert_eq!(mwrite.report.command_class, 0x04);
         assert_eq!(mwrite.report.command_id, 0x05);
+    }
+
+    #[test]
+    fn theme_sync_resolves_track_1b_dynamic_palette_with_hue_and_chroma_tuning() {
+        let dir = make_temp_dir("dyn-theme");
+        let path = dir.join("appearance.json");
+        fs::write(
+            &path,
+            r##"{
+                "preset": "nyx_architectural",
+                "color_mode": "dark",
+                "eye_care": "comfort",
+                "dynamic_palette_active": true,
+                "wallpaper_seed": "#39c5bb",
+                "dynamic_variant": "vibrant",
+                "hue_nudge_deg": 18.0,
+                "chroma_scale": 1.25
+            }"##,
+        )
+        .unwrap();
+
+        let loaded = load_theme_colors_from_path(&path);
+        let expected = resolve_dynamic_theme_colors(
+            selandia_design::Rgb::from_hex("#39c5bb").unwrap(),
+            selandia_design::color_field::DynamicVariant::Vibrant,
+            ColorMode::Dark,
+            18.0,
+            1.25,
+            true,
+            Some(path.clone()),
+        );
+        assert_eq!(loaded, expected);
+        assert!(loaded.dynamic_active);
+        assert_eq!(loaded.wallpaper_seed.as_deref(), Some("#39c5bb"));
+        assert_eq!(loaded.dynamic_variant.as_deref(), Some("vibrant"));
+
+        // Confirm tuning meaningfully shifts accent compared to untuned seed.
+        let untuned = resolve_dynamic_theme_colors(
+            selandia_design::Rgb::from_hex("#39c5bb").unwrap(),
+            selandia_design::color_field::DynamicVariant::Vibrant,
+            ColorMode::Dark,
+            0.0,
+            1.0,
+            true,
+            Some(path.clone()),
+        );
+        assert_ne!(loaded.accent, untuned.accent);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_sync_dynamic_tuning_clamps_out_of_range_and_non_finite_values() {
+        let seed = selandia_design::Rgb::from_hex("#e06c75").unwrap();
+        let clamped_hi = resolve_dynamic_theme_colors(
+            seed,
+            selandia_design::color_field::DynamicVariant::TonalSpot,
+            ColorMode::Dark,
+            180.0,
+            9.0,
+            true,
+            None,
+        );
+        let exact_hi = resolve_dynamic_theme_colors(
+            seed,
+            selandia_design::color_field::DynamicVariant::TonalSpot,
+            ColorMode::Dark,
+            selandia_design::color_field::MAX_HUE_NUDGE_DEG,
+            selandia_design::color_field::MAX_CHROMA_SCALE,
+            true,
+            None,
+        );
+        assert_eq!(clamped_hi, exact_hi);
+
+        let nan_safe = resolve_dynamic_theme_colors(
+            seed,
+            selandia_design::color_field::DynamicVariant::TonalSpot,
+            ColorMode::Dark,
+            f64::NAN,
+            f64::INFINITY,
+            true,
+            None,
+        );
+        let neutral = resolve_dynamic_theme_colors(
+            seed,
+            selandia_design::color_field::DynamicVariant::TonalSpot,
+            ColorMode::Dark,
+            0.0,
+            1.0,
+            true,
+            None,
+        );
+        assert_eq!(nan_safe, neutral);
+    }
+
+    #[test]
+    fn theme_sync_falls_back_to_static_when_dynamic_inactive() {
+        let dir = make_temp_dir("dyn-inactive");
+        let path = dir.join("appearance.json");
+        fs::write(
+            &path,
+            r##"{
+                "preset": "miku_blueprint",
+                "color_mode": "light",
+                "eye_care": "comfort",
+                "dynamic_palette_active": false,
+                "wallpaper_seed": "#ff5500",
+                "dynamic_variant": "expressive",
+                "hue_nudge_deg": 25.0,
+                "chroma_scale": 1.3
+            }"##,
+        )
+        .unwrap();
+
+        let loaded = load_theme_colors_from_path(&path);
+        assert!(!loaded.dynamic_active);
+        assert_eq!(loaded.preset_id, "miku_blueprint");
+        assert_eq!(loaded.color_mode, ColorMode::Light);
+        assert_eq!(loaded.wallpaper_seed, None);
+        assert_eq!(loaded.dynamic_variant, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_sync_falls_back_to_static_when_dynamic_seed_invalid_or_missing() {
+        let dir = make_temp_dir("dyn-bad-seed");
+        let bad_hex = dir.join("bad_hex.json");
+        fs::write(
+            &bad_hex,
+            r#"{"preset":"sakura","color_mode":"dark","dynamic_palette_active":true,"wallpaper_seed":"not-a-hex"}"#,
+        )
+        .unwrap();
+        let loaded_bad = load_theme_colors_from_path(&bad_hex);
+        assert!(!loaded_bad.dynamic_active);
+        assert_eq!(loaded_bad.preset_id, "sakura");
+
+        let missing_seed = dir.join("missing_seed.json");
+        fs::write(
+            &missing_seed,
+            r#"{"preset":"sora","color_mode":"dark","dynamic_palette_active":true}"#,
+        )
+        .unwrap();
+        let loaded_missing = load_theme_colors_from_path(&missing_seed);
+        assert!(!loaded_missing.dynamic_active);
+        assert_eq!(loaded_missing.preset_id, "sora");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_sync_handles_corrupt_and_missing_json_without_panic() {
+        let dir = make_temp_dir("corrupt-json");
+        let corrupt = dir.join("appearance.json");
+        fs::write(&corrupt, b"{not valid json!!!").unwrap();
+
+        let loaded_corrupt = load_theme_colors_from_path(&corrupt);
+        let default_expected = resolve_theme_colors(
+            None,
+            ColorMode::Dark,
+            EyeCareMode::Standard,
+            Some(corrupt.clone()),
+        );
+        assert_eq!(loaded_corrupt, default_expected);
+        assert!(!loaded_corrupt.dynamic_active);
+
+        let missing = dir.join("does-not-exist.json");
+        let loaded_missing = load_theme_colors_from_path(&missing);
+        assert_eq!(loaded_missing.preset_id, default_preset_id());
+        assert_eq!(loaded_missing.source_path, None);
+
+        let wrong_type = dir.join("wrong_type.json");
+        fs::write(
+            &wrong_type,
+            r#"{"dynamic_palette_active":"definitely-not-a-bool","hue_nudge_deg":"oops"}"#,
+        )
+        .unwrap();
+        let loaded_wrong = load_theme_colors_from_path(&wrong_type);
+        assert!(!loaded_wrong.dynamic_active);
+        assert_eq!(loaded_wrong.preset_id, default_preset_id());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn default_preset_id() -> String {
+        selandia_design::default_preset().id.to_string()
+    }
+
+    #[test]
+    fn rgb_mode_cli_parses_all_five_modes_and_rejects_invalid() {
+        for mode in ["focus", "gaming", "presentation", "eco", "off"] {
+            let cmd = parse_cli(&["rgb".into(), "mode".into(), mode.into()]).unwrap();
+            assert!(matches!(cmd, CliCommand::RgbModePreset { .. }));
+        }
+        assert!(parse_cli(&["rgb".into(), "mode".into()]).is_err());
+        assert!(parse_cli(&["rgb".into(), "mode".into(), "turbo-disco".into()]).is_err());
+        assert!(
+            parse_cli(&[
+                "rgb".into(),
+                "mode".into(),
+                "focus".into(),
+                "gaming".into(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_cli(&[
+                "rgb".into(),
+                "mode".into(),
+                "focus".into(),
+                "--leds".into(),
+                "0".into(),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rgb_mode_dry_run_json_maps_wave4_presets_accurately() {
+        let mut seen = Vec::new();
+        for slug in ["focus", "gaming", "presentation", "eco", "off"] {
+            let out = execute_cli(
+                parse_cli(&[
+                    "rgb".into(),
+                    "mode".into(),
+                    slug.into(),
+                    "--preset".into(),
+                    "miku_blueprint".into(),
+                    "--dry-run".into(),
+                    "--json".into(),
+                ])
+                .unwrap(),
+            )
+            .unwrap();
+            let payload: DesktopModeOutput = serde_json::from_str(&out).unwrap();
+            assert_eq!(payload.desktop_mode.as_str(), slug);
+            assert!(!payload.applied);
+            assert_eq!(payload.skipped_reason.as_deref(), Some("dry-run"));
+            assert!(payload.plan.dry_run);
+            assert_eq!(payload.plan.packets.len(), 3);
+            seen.push((
+                payload.lighting.rgb_mode,
+                payload.lighting.brightness,
+                payload.plan.effective_color,
+            ));
+        }
+
+        // Verify brightness/mode ordering: gaming vivid > focus calm > presentation dim > eco ultra-low > off dark.
+        assert_eq!(seen[0].0, RgbMode::Static); // focus
+        assert_eq!(seen[1].0, RgbMode::Static); // gaming
+        assert_eq!(seen[2].0, RgbMode::Static); // presentation
+        assert_eq!(seen[3].0, RgbMode::Static); // eco
+        assert_eq!(seen[4].0, RgbMode::Off); // off
+        assert!(seen[1].1 > seen[0].1);
+        assert!(seen[0].1 > seen[2].1);
+        assert!(seen[2].1 > seen[3].1);
+        assert_eq!(seen[4].1, 0);
+        assert_eq!(seen[4].2, RgbColor::OFF);
+    }
+
+    #[test]
+    fn rgb_mode_human_output_includes_status_and_packet_preview() {
+        let text = execute_cli(
+            parse_cli(&[
+                "rgb".into(),
+                "mode".into(),
+                "presentation".into(),
+                "--preset".into(),
+                "nyx_architectural".into(),
+                "--dry-run".into(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(text.contains("Desktop Mode Lighting: presentation"));
+        assert!(text.contains("[skipped (dry-run)]"));
+        assert!(text.contains("[DRY-RUN] ENE MS-ARGB"));
+    }
+
+    #[test]
+    fn rgb_mode_missing_hardware_variant_falls_back_to_zero_byte_dry_run_plan() {
+        // Test dynamic variant fallback inside load_theme_colors_from_path when variant is unknown.
+        let dir = make_temp_dir("dyn-unknown-var");
+        let path = dir.join("appearance.json");
+        fs::write(
+            &path,
+            r##"{
+                "color_mode": "dark",
+                "dynamic_palette_active": true,
+                "wallpaper_seed": "#39c5bb",
+                "dynamic_variant": "unknown_future_variant"
+            }"##,
+        )
+        .unwrap();
+        let loaded = load_theme_colors_from_path(&path);
+        assert!(loaded.dynamic_active);
+        assert_eq!(loaded.dynamic_variant.as_deref(), Some("tonal_spot"));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Exercise DesktopLightingMode::lighting_preset across all variants.
+        for mode in DesktopLightingMode::ALL {
+            let preset = mode.lighting_preset(&loaded);
+            assert!(preset.brightness <= 100);
+            assert_eq!(preset.desktop_mode, mode);
+            if mode == DesktopLightingMode::Off {
+                assert_eq!(preset.rgb_mode, RgbMode::Off);
+                assert_eq!(preset.color, RgbColor::OFF);
+            }
+        }
     }
 }

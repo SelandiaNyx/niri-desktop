@@ -89,6 +89,21 @@ package() {
     install -Dm0755 "target/release/${bin}" "${pkgdir}/usr/bin/${bin}"
   done
 
+  # Native shell completions for selandia-ctl (bash, fish, zsh)
+  local tmp_comp shell_spec shell_name rel_dst
+  for shell_spec in \
+    "bash:share/bash-completion/completions/selandia-ctl" \
+    "fish:share/fish/vendor_completions.d/selandia-ctl.fish" \
+    "zsh:share/zsh/site-functions/_selandia-ctl"; do
+    shell_name="${shell_spec%%:*}"
+    rel_dst="${shell_spec#*:}"
+    tmp_comp="$(mktemp)"
+    if "target/release/selandia-ctl" completions "${shell_name}" > "${tmp_comp}" && [[ -s "${tmp_comp}" ]]; then
+      install -Dm0644 -- "${tmp_comp}" "${pkgdir}/usr/${rel_dst}"
+    fi
+    rm -f -- "${tmp_comp}"
+  done
+
   # Render systemd user units pointing at /usr/bin and /usr/share/selandia-nyx
   install -dm0755 "${pkgdir}/usr/lib/systemd/user/niri.service.d"
   sed 's|@BIN_DIR@|/usr/bin|g' systemd/selandia-shell.service.in \

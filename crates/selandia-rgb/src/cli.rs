@@ -28,7 +28,10 @@ use crate::razer::{
     parse_battery_level, parse_charging_status, parse_dpi, parse_dpi_stages, parse_idle_time,
     parse_low_battery_threshold, parse_polling_rate,
 };
-use crate::theme_sync::{ThemeRgbColors, load_active_theme_colors, resolve_theme_colors};
+use crate::theme_sync::{
+    DesktopLightingMode, DesktopModeLightingPreset, ThemeRgbColors, load_active_theme_colors,
+    resolve_theme_colors,
+};
 
 /// Parsed CLI command invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +58,14 @@ pub enum CliCommand {
         brightness: u8,
         preset: Option<String>,
         include_secondary: bool,
+        dry_run: bool,
+        json: bool,
+    },
+    RgbModePreset {
+        desktop_mode: DesktopLightingMode,
+        channel: u8,
+        led_count: u8,
+        preset: Option<String>,
         dry_run: bool,
         json: bool,
     },
@@ -95,6 +106,18 @@ pub struct ThemeSyncOutput {
     pub plans: Vec<EneArgbPlan>,
 }
 
+/// JSON payload returned by `rgb mode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopModeOutput {
+    pub desktop_mode: DesktopLightingMode,
+    pub lighting: DesktopModeLightingPreset,
+    pub theme: ThemeRgbColors,
+    pub applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
+    pub plan: EneArgbPlan,
+}
+
 /// JSON payload returned by Razer write commands (`dpi`, `stages`, `polling`, `sleep`, `low-power`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MouseWriteOutput {
@@ -128,6 +151,7 @@ USAGE:
   selandia-rgb probe [--json]
   selandia-rgb rgb set <HEX> [--mode static|breath|off] [--brightness 0..100] [--channel 0..7] [--leds 1..16] [--dry-run] [--json]
   selandia-rgb rgb sync-theme [--mode static|breath] [--brightness 0..100] [--preset <ID>] [--secondary] [--dry-run] [--json]
+  selandia-rgb rgb mode <focus|gaming|presentation|eco|off> [--channel 0..7] [--leds 1..16] [--preset <ID>] [--dry-run] [--json]
   selandia-rgb mouse status [--json]
   selandia-rgb mouse dpi <X> [Y] [--dry-run] [--json]
   selandia-rgb mouse stages <ACTIVE> <DPI1> [DPI2 ...] [--dry-run] [--json]
@@ -184,7 +208,7 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, RgbError> {
 fn parse_rgb_cli(args: &[String]) -> Result<CliCommand, RgbError> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(RgbError::Cli(
-            "missing 'rgb' subcommand (expected 'set' or 'sync-theme')".into(),
+            "missing 'rgb' subcommand (expected 'set', 'sync-theme', or 'mode')".into(),
         ));
     };
     let rest = &args[1..];
@@ -337,8 +361,80 @@ fn parse_rgb_cli(args: &[String]) -> Result<CliCommand, RgbError> {
                 json,
             })
         }
+        "mode" => {
+            let mut mode_arg: Option<DesktopLightingMode> = None;
+            let mut channel: u8 = 0;
+            let mut led_count: u8 = 1;
+            let mut preset: Option<String> = None;
+            let mut dry_run = false;
+            let mut json = false;
+
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--channel" => {
+                        let val = next_value(rest, &mut i, "--channel")?;
+                        channel = val.parse::<u8>().map_err(|_| {
+                            RgbError::Cli(format!("invalid --channel '{val}' (expected 0..7)"))
+                        })?;
+                    }
+                    "--leds" => {
+                        let val = next_value(rest, &mut i, "--leds")?;
+                        led_count = val.parse::<u8>().map_err(|_| {
+                            RgbError::Cli(format!("invalid --leds '{val}' (expected 1..16)"))
+                        })?;
+                        if led_count == 0 || led_count > 16 {
+                            return Err(RgbError::OutOfRange {
+                                name: "leds",
+                                value: u64::from(led_count),
+                                min: 1,
+                                max: 16,
+                            });
+                        }
+                    }
+                    "--preset" => {
+                        preset = Some(next_value(rest, &mut i, "--preset")?.to_string());
+                    }
+                    "--dry-run" => dry_run = true,
+                    "--json" => json = true,
+                    flag if flag.starts_with('-') => {
+                        return Err(RgbError::Cli(format!("unknown flag '{flag}' for rgb mode")));
+                    }
+                    positional => {
+                        if mode_arg.is_some() {
+                            return Err(RgbError::Cli(format!(
+                                "unexpected extra argument '{positional}' for rgb mode"
+                            )));
+                        }
+                        let parsed = DesktopLightingMode::from_slug(positional).ok_or_else(|| {
+                            RgbError::Cli(format!(
+                                "invalid desktop mode '{positional}' (expected focus, gaming, presentation, eco, or off)"
+                            ))
+                        })?;
+                        mode_arg = Some(parsed);
+                    }
+                }
+                i += 1;
+            }
+
+            let desktop_mode = mode_arg.ok_or_else(|| {
+                RgbError::Cli(
+                    "missing <MODE> argument for 'rgb mode' (expected focus, gaming, presentation, eco, or off)"
+                        .into(),
+                )
+            })?;
+
+            Ok(CliCommand::RgbModePreset {
+                desktop_mode,
+                channel,
+                led_count,
+                preset,
+                dry_run,
+                json,
+            })
+        }
         other => Err(RgbError::Cli(format!(
-            "unknown rgb subcommand '{other}' (expected 'set' or 'sync-theme')"
+            "unknown rgb subcommand '{other}' (expected 'set', 'sync-theme', or 'mode')"
         ))),
     }
 }
@@ -681,6 +777,75 @@ pub fn execute_cli(cmd: CliCommand) -> Result<String, RgbError> {
                 Ok(format_theme_sync_human(&output))
             }
         }
+        CliCommand::RgbModePreset {
+            desktop_mode,
+            channel,
+            led_count,
+            preset,
+            dry_run,
+            json,
+        } => {
+            let theme = match preset.as_deref() {
+                Some(id) => {
+                    resolve_theme_colors(Some(id), ColorMode::Dark, EyeCareMode::Standard, None)
+                }
+                None => load_active_theme_colors(),
+            };
+            let lighting = desktop_mode.lighting_preset(&theme);
+            let (applied, skipped_reason, plan) = if dry_run {
+                let detected_path = find_ene_ms_argb_device().ok().map(|d| d.dev_path);
+                let plan = plan_set_mode_dry_run(
+                    channel,
+                    lighting.rgb_mode,
+                    lighting.color,
+                    lighting.brightness,
+                    led_count,
+                    detected_path,
+                )?;
+                (false, Some("dry-run".to_string()), plan)
+            } else {
+                match find_ene_ms_argb_device() {
+                    Ok(dev_info) => {
+                        let handle = HidrawDevice::open_read_write(&dev_info.dev_path)?;
+                        let mut ctrl = EneArgbController::new(handle);
+                        let plan = ctrl.apply_mode(
+                            channel,
+                            lighting.rgb_mode,
+                            lighting.color,
+                            lighting.brightness,
+                            led_count,
+                        )?;
+                        (true, None, plan)
+                    }
+                    // Graceful degradation (AGENTS.md Rule 1): missing ARGB hardware writes 0 bytes.
+                    Err(RgbError::DeviceNotFound(msg)) => {
+                        let plan = plan_set_mode_dry_run(
+                            channel,
+                            lighting.rgb_mode,
+                            lighting.color,
+                            lighting.brightness,
+                            led_count,
+                            None,
+                        )?;
+                        (false, Some(format!("hardware unavailable: {msg}")), plan)
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            let output = DesktopModeOutput {
+                desktop_mode,
+                lighting,
+                theme,
+                applied,
+                skipped_reason,
+                plan,
+            };
+            if json {
+                Ok(serde_json::to_string_pretty(&output)?)
+            } else {
+                Ok(format_desktop_mode_human(&output))
+            }
+        }
         CliCommand::MouseStatus { json } => {
             let dev_info = find_razer_control_device()?;
             let handle = HidrawDevice::open_read_write(&dev_info.dev_path)?;
@@ -948,6 +1113,26 @@ fn format_theme_sync_human(out: &ThemeSyncOutput) -> String {
     text
 }
 
+fn format_desktop_mode_human(out: &DesktopModeOutput) -> String {
+    let status = if out.applied {
+        "applied".to_string()
+    } else if let Some(ref reason) = out.skipped_reason {
+        format!("skipped ({reason})")
+    } else {
+        "skipped".to_string()
+    };
+    format!(
+        "Desktop Mode Lighting: {} ({}) [{}]\n  Preset: {} (accent={}, secondary={})\n{}",
+        out.desktop_mode.as_str(),
+        out.lighting.description,
+        status,
+        out.theme.preset_id,
+        out.theme.accent_hex,
+        out.theme.secondary_hex,
+        format_ene_plan_human(&out.plan),
+    )
+}
+
 fn format_self_test_human(report: &SelfTestReport) -> String {
     let mut lines = Vec::with_capacity(report.checks.len() + 1);
     for c in &report.checks {
@@ -1193,6 +1378,14 @@ pub fn run_self_test() -> SelfTestReport {
         ])
         .is_ok()
         && parse_cli(&["rgb".into(), "sync-theme".into(), "--dry-run".into()]).is_ok()
+        && parse_cli(&[
+            "rgb".into(),
+            "mode".into(),
+            "focus".into(),
+            "--dry-run".into(),
+            "--json".into(),
+        ])
+        .is_ok()
         && parse_cli(&["mouse".into(), "status".into(), "--json".into()]).is_ok()
         && parse_cli(&[
             "mouse".into(),
@@ -1219,7 +1412,7 @@ pub fn run_self_test() -> SelfTestReport {
     checks.push(SelfTestCheck {
         name: "cli_parser_coverage".into(),
         passed: cli_ok,
-        detail: "probe, rgb set/sync-theme, mouse status/dpi/stages/polling/sleep/low-power + --dry-run/--json".into(),
+        detail: "probe, rgb set/sync-theme/mode, mouse status/dpi/stages/polling/sleep/low-power + --dry-run/--json".into(),
     });
 
     // 7. Read-only live sysfs probe smoke check (never writes to any hidraw node).
