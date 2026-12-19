@@ -29,7 +29,9 @@ use crate::cli::parse_cli_request;
 use crate::mock_daemon::{FaultInjection, MockShellHarness};
 
 use super::helpers::{connect_client, wait_for_reclaim_settled, write_report_atomic};
-use super::malformed_ipc::{run_malformed_ipc_fuzz, run_studio_card_validation_fuzz};
+use super::malformed_ipc::{
+    run_desktop_mode_validation_fuzz, run_malformed_ipc_fuzz, run_studio_card_validation_fuzz,
+};
 use super::stage4_clipboard::build_clipboard_fuzz_corpus;
 use super::stage5_themes_edges::run_stage_5_theme_dock_locale_storm;
 use super::types::{
@@ -478,4 +480,25 @@ fn write_report_atomic_enforces_0600_rejects_symlinks_and_supports_legacy_json()
     );
 
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn desktop_mode_validation_fuzz_rejects_invalid_actions_and_keeps_ping_healthy() {
+    let harness = MockShellHarness::spawn(false, FaultInjection::default()).await;
+    let cfg = test_config(&harness.socket_path);
+    let mut client = connect_client(&cfg.socket_path, WireCodec::Bincode)
+        .await
+        .expect("connect mock client");
+    let mut latency = LatencyTracker::default();
+
+    let out = run_desktop_mode_validation_fuzz(&cfg, &mut client, &mut latency)
+        .await
+        .expect("desktop mode fuzz executes");
+    assert!(
+        out.failures.is_empty(),
+        "DesktopMode validation fuzz failures: {:?}",
+        out.failures
+    );
+    assert_eq!(out.probes_executed, out.probes_passed);
+    assert!(out.probes_passed >= 8);
 }

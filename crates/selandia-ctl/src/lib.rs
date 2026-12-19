@@ -3,6 +3,7 @@
 
 pub mod actions;
 pub mod cli;
+pub mod completions;
 pub mod monkey;
 pub mod wayland_input;
 
@@ -21,6 +22,7 @@ pub use cli::{
     LaunchCategory, MonkeyCliArgs, OutputFormat, help_text_for_locale, parse_cli,
     parse_cli_request, resolve_studio_tab_alias,
 };
+pub use completions::{CompletionShell, generate_completion};
 pub use monkey::{
     LatencySummary, LatencyTracker, MonkeyConfig, MonkeyHarnessError, MonkeyRng, MonkeySuiteReport,
     MonkeyThresholds, StageReport, build_clipboard_fuzz_corpus, run_monkey_suite,
@@ -1684,5 +1686,27 @@ mod tests {
             );
             assert!(validate_single_language_copy(UiLocale::ZhCn, &rendered).is_ok());
         }
+    }
+
+    #[test]
+    fn completions_subcommand_parses_strictly_and_help_stays_pure() {
+        assert_eq!(
+            parse_cli(["completions", "bash"]).unwrap().command,
+            CliCommand::Completions(CompletionShell::Bash)
+        );
+        assert_eq!(
+            parse_cli(["completions", "fish"]).unwrap().command,
+            CliCommand::Completions(CompletionShell::Fish)
+        );
+        assert_eq!(
+            parse_cli(["completions", "zsh"]).unwrap().command,
+            CliCommand::Completions(CompletionShell::Zsh)
+        );
+        assert!(parse_cli(["completions"]).is_err());
+        assert!(parse_cli(["completions", "pwsh"]).is_err());
+        assert!(parse_cli(["completions", "bash", "extra"]).is_err());
+        assert!(parse_cli_request(["completions", "bash"]).is_err());
+        assert!(HELP_TEXT.contains("completions"));
+        assert!(HELP_TEXT_ZH.contains("completions"));
     }
 }

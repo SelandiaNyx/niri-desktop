@@ -462,3 +462,81 @@ pub(super) async fn run_studio_card_validation_fuzz(
     }
     Ok(out)
 }
+
+/// Exercise hostile/invalid `DesktopMode` actions across the live/mock IPC socket and confirm
+/// every unknown or malformed action returns `Error(InvalidArgument)` without crashing the daemon.
+pub(super) async fn run_desktop_mode_validation_fuzz(
+    config: &MonkeyConfig,
+    client: &mut IpcClient,
+    latency: &mut LatencyTracker,
+) -> Result<FuzzOutcome, MonkeyHarnessError> {
+    let mut out = FuzzOutcome::default();
+    let long_action = "x".repeat(128);
+    let invalid_actions: Vec<&str> = vec![
+        "",
+        "   ",
+        "invalid",
+        "turbo_mode",
+        "../etc/passwd",
+        "focus;rm -rf /",
+        "focus\0nul",
+        "focus\nundo",
+        "夜序模式",
+        long_action.as_str(),
+    ];
+
+    let ping_budget_us = config.thresholds.max_p99_latency_us.min(16_000);
+    for action in invalid_actions {
+        out.probes_executed += 1;
+        let resp = timed_call(
+            client,
+            &config.socket_path,
+            DaemonRequest::DesktopMode {
+                action: action.to_string(),
+            },
+            latency,
+        )
+        .await?;
+        match resp {
+            DaemonResponse::Error {
+                code: ErrorCode::InvalidArgument,
+                ..
+            } => {
+                // Verify the daemon stayed responsive immediately after rejecting the bad mode.
+                let ping_started = Instant::now();
+                let ping_resp =
+                    timed_call(client, &config.socket_path, DaemonRequest::Ping, latency).await?;
+                let ping_us =
+                    u64::try_from(ping_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                match ping_resp {
+                    DaemonResponse::Pong { .. } if ping_us < ping_budget_us => {
+                        out.probes_passed += 1;
+                    }
+                    DaemonResponse::Pong { .. } => {
+                        out.failures.push(format!(
+                            "Invalid DesktopMode {action:?} degraded post-probe Ping latency: {ping_us} us >= {ping_budget_us} us"
+                        ));
+                    }
+                    other => {
+                        out.failures.push(format!(
+                            "Invalid DesktopMode {action:?} corrupted post-probe Ping response: {other:?}"
+                        ));
+                    }
+                }
+            }
+            other => {
+                out.failures.push(format!(
+                    "Invalid DesktopMode action {action:?} was NOT rejected as InvalidArgument (got {other:?})"
+                ));
+            }
+        }
+    }
+
+    if out.failures.is_empty() {
+        out.invariants.push(format!(
+            "Rejected all {} invalid/fuzz DesktopMode actions with Error(InvalidArgument) and post-probe Ping < {} us",
+            out.probes_passed, ping_budget_us
+        ));
+    }
+    Ok(out)
+}

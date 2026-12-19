@@ -322,6 +322,190 @@ pub(super) async fn run_stage_5_theme_dock_locale_storm(
         }
     }
 
+    // 5D. Wave 4-5 direct toggle, DesktopMode (`focus`/`eco`/`undo`), and extreme hue/chroma
+    //     clamping probes (with full restoration back to `initial_snapshot`).
+    let pre_toggle_snap = fetch_snapshot_timed(client, &config.socket_path, &mut latency).await?;
+    let first_theme_resp =
+        timed_call(client, &config.socket_path, DaemonRequest::ThemeToggle, &mut latency).await?;
+    if let DaemonResponse::Error { code, message } = first_theme_resp {
+        failures.push(format!("ThemeToggle #1 failed {code:?}: {message}"));
+    } else {
+        let mid_snap = fetch_snapshot_timed(client, &config.socket_path, &mut latency).await?;
+        if mid_snap.dark_mode == pre_toggle_snap.dark_mode {
+            failures.push(format!(
+                "ThemeToggle #1 did not flip dark_mode (stayed {})",
+                mid_snap.dark_mode
+            ));
+        }
+    }
+    let second_theme_resp =
+        timed_call(client, &config.socket_path, DaemonRequest::ThemeToggle, &mut latency).await?;
+    if let DaemonResponse::Error { code, message } = second_theme_resp {
+        failures.push(format!("ThemeToggle #2 (restore) failed {code:?}: {message}"));
+    } else {
+        let restored_snap = fetch_snapshot_timed(client, &config.socket_path, &mut latency).await?;
+        if restored_snap.dark_mode != pre_toggle_snap.dark_mode {
+            failures.push(format!(
+                "ThemeToggle #2 did not restore dark_mode to {} (got {})",
+                pre_toggle_snap.dark_mode, restored_snap.dark_mode
+            ));
+        }
+    }
+
+    let nl_first = timed_call(
+        client,
+        &config.socket_path,
+        DaemonRequest::NightLightToggle,
+        &mut latency,
+    )
+    .await?;
+    let nl_first_state = match nl_first {
+        DaemonResponse::Ack { ref message } if message.starts_with("night_light=") => {
+            Some(message.starts_with("night_light=true"))
+        }
+        other => {
+            failures.push(format!(
+                "NightLightToggle #1 returned unexpected response: {other:?}"
+            ));
+            None
+        }
+    };
+    let nl_second = timed_call(
+        client,
+        &config.socket_path,
+        DaemonRequest::NightLightToggle,
+        &mut latency,
+    )
+    .await?;
+    match (nl_first_state, nl_second) {
+        (Some(first_on), DaemonResponse::Ack { ref message })
+            if message.starts_with("night_light=") =>
+        {
+            let second_on = message.starts_with("night_light=true");
+            if second_on == first_on {
+                failures.push(format!(
+                    "NightLightToggle #2 did not flip/restore night_light (both {first_on})"
+                ));
+            }
+        }
+        (_, other) => {
+            failures.push(format!(
+                "NightLightToggle #2 (restore) returned unexpected response: {other:?}"
+            ));
+        }
+    }
+
+    let initial_nl_enabled = nl_first_state.map(|first_on| !first_on);
+    for mode_slug in ["focus", "eco", "undo"] {
+        let resp = timed_call(
+            client,
+            &config.socket_path,
+            DaemonRequest::DesktopMode {
+                action: mode_slug.to_string(),
+            },
+            &mut latency,
+        )
+        .await?;
+        match resp {
+            DaemonResponse::Ack { .. } => {}
+            other => failures.push(format!(
+                "Valid DesktopMode('{mode_slug}') expected Ack, got {other:?}"
+            )),
+        }
+    }
+
+    // Restore night light, DND, perf, and idle state cleanly in case the daemon is ephemeral
+    // (where DesktopMode undo is intentionally a disk-free no-op).
+    if let Some(was_nl_on) = initial_nl_enabled {
+        let _ = timed_call(
+            client,
+            &config.socket_path,
+            DaemonRequest::SetNightLight {
+                enabled: was_nl_on,
+                kelvin: None,
+            },
+            &mut latency,
+        )
+        .await?;
+    }
+    let post_mode_snap = fetch_snapshot_timed(client, &config.socket_path, &mut latency).await?;
+    if post_mode_snap.dnd_enabled != initial_snapshot.dnd_enabled {
+        let _ = timed_call(
+            client,
+            &config.socket_path,
+            DaemonRequest::DoNotDisturbToggle,
+            &mut latency,
+        )
+        .await?;
+    }
+    if post_mode_snap.idle_inhibited != initial_snapshot.idle_inhibited {
+        let _ = timed_call(
+            client,
+            &config.socket_path,
+            DaemonRequest::IdleToggle,
+            &mut latency,
+        )
+        .await?;
+    }
+    if post_mode_snap.perf_mode != initial_snapshot.perf_mode
+        || post_mode_snap.perf_auto != initial_snapshot.perf_auto
+    {
+        let _ = timed_call(
+            client,
+            &config.socket_path,
+            DaemonRequest::PerfSet {
+                mode: initial_snapshot.perf_mode,
+                auto_enabled: Some(initial_snapshot.perf_auto),
+            },
+            &mut latency,
+        )
+        .await?;
+    }
+
+    // Extreme finite (NaN-free) OKLCH hue/chroma clamping probe: must succeed with 0 GTK warnings.
+    for (hue_nudge, chroma_scale) in [(-999.0_f32, -5.0_f32), (999.0_f32, 99.0_f32)] {
+        let resp = timed_call(
+            client,
+            &config.socket_path,
+            DaemonRequest::ReloadTheme {
+                preset: Some(initial_snapshot.active_theme_preset.clone()),
+                dark: Some(initial_snapshot.dark_mode),
+                eye_care: Some("comfort".to_string()),
+                corner_profile: None,
+                rail_edge: None,
+                locale: None,
+                opacity_override: None,
+                font_scale: None,
+                reduced_motion: None,
+                clear_opacity_override: false,
+                dynamic_palette: None,
+                wallpaper_seed: None,
+                dynamic_variant: None,
+                optical_frost_ring: None,
+                hue_nudge_deg: Some(hue_nudge),
+                chroma_scale: Some(chroma_scale),
+            },
+            &mut latency,
+        )
+        .await?;
+        if let DaemonResponse::Error { code, message } = resp {
+            failures.push(format!(
+                "Extreme ReloadTheme(hue={hue_nudge}, chroma={chroma_scale}) failed {code:?}: {message}"
+            ));
+        }
+        let health = fetch_health(client, &config.socket_path).await?;
+        if !health.ok || !health.warnings.is_empty() {
+            failures.push(format!(
+                "Extreme ReloadTheme(hue={hue_nudge}, chroma={chroma_scale}) emitted GTK/CSS warnings: {:?}",
+                health.warnings
+            ));
+        }
+    }
+    invariants.push(
+        "Verified ThemeToggle & NightLightToggle round-trip restoration, DesktopMode(focus|eco|undo), and extreme hue_nudge_deg (-999/999) + chroma_scale (-5/99) ReloadTheme clamping with 0 GTK CSS warnings"
+            .to_string(),
+    );
+
     // Restore original rail style, visibility, dock edge, locale, theme preset, and polarity cleanly.
     let _ = timed_call(
         client,

@@ -557,96 +557,186 @@ pub(super) fn handle_ipc_request(
             }
         }
         DaemonRequest::DesktopMode { action } => {
-            let norm = action.trim().to_ascii_lowercase();
-            let (ephemeral, shell_snap, nl_enabled, nl_kelvin) = {
-                let g = rc_coord.borrow();
-                (
-                    g.model.ephemeral,
-                    g.model.snapshot.clone(),
-                    g.model.night_light_enabled,
-                    g.model.night_light_kelvin.clamp(2500, 6500) as u16,
-                )
-            };
+            let ephemeral = rc_coord.borrow().model.ephemeral;
             let snap_path = selandia_sys::desktop_modes::default_desktop_mode_snapshot_path();
-            if norm == "undo" || norm == "restore" {
-                let saved = if ephemeral {
-                    None
-                } else {
-                    selandia_sys::desktop_modes::load_desktop_mode_snapshot_from(&snap_path)
-                };
-                if let Some(prev) = saved {
-                    let target = prev.to_restore_target();
-                    let sub_reqs = selandia_sys::desktop_modes::plan_desktop_mode_requests(
-                        &shell_snap,
-                        Some(nl_enabled),
-                        &target,
-                    );
-                    let applied = sub_reqs.len();
-                    for sub in sub_reqs {
-                        let _ = handle_ipc_request(rc_coord, sub);
-                    }
-                    if !ephemeral {
-                        let _ =
-                            selandia_sys::desktop_modes::clear_desktop_mode_snapshot_at(&snap_path);
-                    }
-                    DaemonResponse::Ack {
-                        message: format!("mode=undo applied={applied}"),
-                    }
-                } else {
-                    DaemonResponse::Ack {
-                        message: "mode=none".to_string(),
-                    }
-                }
-            } else if let Some(profile) =
-                selandia_sys::desktop_modes::DesktopModeProfile::from_slug(&norm)
-            {
-                if !ephemeral {
-                    let existing =
-                        selandia_sys::desktop_modes::load_desktop_mode_snapshot_from(&snap_path);
-                    let nl_state = selandia_sys::apps_and_store::MigratedNightLightState {
-                        enabled: nl_enabled,
-                        kelvin: nl_kelvin,
-                        ..selandia_sys::apps_and_store::MigratedNightLightState::default()
-                    };
-                    let next_snap = selandia_sys::desktop_modes::DesktopModeSnapshot::next_for_mode(
-                        existing,
-                        profile,
-                        &shell_snap,
-                        &nl_state,
-                        None,
-                    );
-                    let _ = selandia_sys::desktop_modes::save_desktop_mode_snapshot_to(
-                        &snap_path,
-                        &next_snap,
-                    );
-                }
-                let target = profile.target_state();
-                let sub_reqs = selandia_sys::desktop_modes::plan_desktop_mode_requests(
-                    &shell_snap,
-                    Some(nl_enabled),
-                    &target,
-                );
-                let applied = sub_reqs.len();
-                for sub in sub_reqs {
-                    let _ = handle_ipc_request(rc_coord, sub);
-                }
-                DaemonResponse::Ack {
-                    message: format!("mode={} applied={applied}", profile.as_slug()),
-                }
-            } else {
-                DaemonResponse::Error {
-                    code: ErrorCode::InvalidArgument,
-                    message: format!(
-                        "unknown desktop mode '{action}' (expected focus|gaming|presentation|eco|undo)"
-                    ),
-                }
-            }
+            handle_desktop_mode_with_dispatch(
+                rc_coord,
+                &action,
+                &snap_path,
+                !ephemeral,
+                handle_ipc_request,
+            )
         }
     };
 
+    elapsed_us_and_record(rc_coord, started);
+    resp
+}
+
+fn elapsed_us_and_record(rc_coord: &Rc<RefCell<ShellCoordinator>>, started: Instant) {
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(0);
     rc_coord.borrow_mut().model.last_dispatch_latency_us = elapsed_us;
-    resp
+}
+
+/// Dispatch all planned `DesktopMode` sub-requests while counting successes and recording every
+/// `DaemonResponse::Error` instead of discarding failures.
+fn dispatch_desktop_mode_sub_requests<F>(
+    rc_coord: &Rc<RefCell<ShellCoordinator>>,
+    sub_reqs: Vec<DaemonRequest>,
+    mut dispatch_sub: F,
+) -> (usize, Vec<String>)
+where
+    F: FnMut(&Rc<RefCell<ShellCoordinator>>, DaemonRequest) -> DaemonResponse,
+{
+    let mut applied = 0usize;
+    let mut errors = Vec::new();
+    for sub in sub_reqs {
+        match dispatch_sub(rc_coord, sub) {
+            DaemonResponse::Error { code, message } => {
+                errors.push(format!("{code:?}: {message}"));
+            }
+            _ => {
+                applied += 1;
+            }
+        }
+    }
+    (applied, errors)
+}
+
+/// Execute `DaemonRequest::DesktopMode` against an explicit snapshot path and sub-request
+/// dispatcher so unit tests can verify partial-failure undo retention and night-light field
+/// preservation deterministically without touching host `~/.local/state`.
+pub(super) fn handle_desktop_mode_with_dispatch<F>(
+    rc_coord: &Rc<RefCell<ShellCoordinator>>,
+    action: &str,
+    snap_path: &std::path::Path,
+    persist_snapshot: bool,
+    dispatch_sub: F,
+) -> DaemonResponse
+where
+    F: FnMut(&Rc<RefCell<ShellCoordinator>>, DaemonRequest) -> DaemonResponse,
+{
+    let norm = action.trim().to_ascii_lowercase();
+    // Sync live enabled/kelvin while preserving schedule/start_hour/end_hour from `user_state`.
+    let (shell_snap, nl_state) = {
+        let g = rc_coord.borrow();
+        let mut nl = g.model.user_state.night_light;
+        nl.enabled = g.model.night_light_enabled;
+        nl.kelvin = g.model.night_light_kelvin.clamp(2500, 6500) as u16;
+        (g.model.snapshot.clone(), nl)
+    };
+
+    if norm == "undo" || norm == "restore" {
+        let saved = if persist_snapshot {
+            selandia_sys::desktop_modes::load_desktop_mode_snapshot_from(snap_path)
+        } else {
+            None
+        };
+        if let Some(prev) = saved {
+            let target = prev.to_restore_target();
+            let sub_reqs = selandia_sys::desktop_modes::plan_desktop_mode_requests(
+                &shell_snap,
+                Some(nl_state.enabled),
+                &target,
+            );
+            let (applied, errors) =
+                dispatch_desktop_mode_sub_requests(rc_coord, sub_reqs, dispatch_sub);
+            if !errors.is_empty() {
+                // Retain the undo snapshot on partial failure so the user does not lose their
+                // restore point and can retry once the failing subsystem recovers.
+                return DaemonResponse::Error {
+                    code: ErrorCode::InternalError,
+                    message: format!(
+                        "mode=undo partial_failure applied={applied} failed={}: {}",
+                        errors.len(),
+                        errors.join("; ")
+                    ),
+                };
+            }
+            // `plan_desktop_mode_requests` omits `kelvin` when restoring `night_light_enabled =
+            // false`, so restore the saved kelvin explicitly while keeping schedule metadata.
+            {
+                let restored_kelvin = prev.night_light_kelvin.clamp(2500, 6500);
+                let mut g = rc_coord.borrow_mut();
+                g.model.night_light_kelvin = u32::from(restored_kelvin);
+                g.model.user_state.night_light.kelvin = restored_kelvin;
+            }
+            if persist_snapshot
+                && let Err(err) =
+                    selandia_sys::desktop_modes::clear_desktop_mode_snapshot_at(snap_path)
+            {
+                return DaemonResponse::Error {
+                    code: ErrorCode::InternalError,
+                    message: format!(
+                        "mode=undo applied={applied} snapshot_clear_failed: {err}"
+                    ),
+                };
+            }
+            DaemonResponse::Ack {
+                message: format!("mode=undo applied={applied}"),
+            }
+        } else {
+            DaemonResponse::Ack {
+                message: "mode=none".to_string(),
+            }
+        }
+    } else if let Some(profile) =
+        selandia_sys::desktop_modes::DesktopModeProfile::from_slug(&norm)
+    {
+        if persist_snapshot {
+            let existing = selandia_sys::desktop_modes::load_desktop_mode_snapshot_from(snap_path);
+            let next_snap = selandia_sys::desktop_modes::DesktopModeSnapshot::next_for_mode(
+                existing,
+                profile,
+                &shell_snap,
+                &nl_state,
+                None,
+            );
+            if let Err(err) =
+                selandia_sys::desktop_modes::save_desktop_mode_snapshot_to(snap_path, &next_snap)
+            {
+                return DaemonResponse::Error {
+                    code: ErrorCode::InternalError,
+                    message: format!(
+                        "mode={} snapshot_save_failed: {err}",
+                        profile.as_slug()
+                    ),
+                };
+            }
+        }
+        // Keep `model.user_state.night_light` metadata intact while ensuring live values match.
+        rc_coord.borrow_mut().model.user_state.night_light = nl_state;
+
+        let target = profile.target_state();
+        let sub_reqs = selandia_sys::desktop_modes::plan_desktop_mode_requests(
+            &shell_snap,
+            Some(nl_state.enabled),
+            &target,
+        );
+        let (applied, errors) =
+            dispatch_desktop_mode_sub_requests(rc_coord, sub_reqs, dispatch_sub);
+        if !errors.is_empty() {
+            return DaemonResponse::Error {
+                code: ErrorCode::InternalError,
+                message: format!(
+                    "mode={} partial_failure applied={applied} failed={}: {}",
+                    profile.as_slug(),
+                    errors.len(),
+                    errors.join("; ")
+                ),
+            };
+        }
+        DaemonResponse::Ack {
+            message: format!("mode={} applied={applied}", profile.as_slug()),
+        }
+    } else {
+        DaemonResponse::Error {
+            code: ErrorCode::InvalidArgument,
+            message: format!(
+                "unknown desktop mode '{action}' (expected focus|gaming|presentation|eco|undo)"
+            ),
+        }
+    }
 }
 
 /// Execute all `MonkeyAction` introspection & stress actions against REAL GTK4 windows,

@@ -10,11 +10,13 @@ use selandia_ipc::{
 };
 use thiserror::Error;
 
+use crate::completions::CompletionShell;
+
 /// CLI argument parsing errors.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CliParseError {
     #[error(
-        "missing subcommand (expected e.g. launcher, windows, commands, clipboard, clipboard-clear, quick, ai, studio, notifications, notifications-clear, dnd, theme-toggle, night-light-toggle, mode, power, surface, bar-toggle, dock-edge, rail-style, locale, record, ocr, osd, volume, brightness, media, perf-cycle, perf-set, perf-toggle-auto, perf-restore-auto, perf-status, idle-toggle, wallpaper, reload, theme-reload, lock, launch, color-pick, status, ping, events, monkey)"
+        "missing subcommand (expected e.g. launcher, windows, commands, clipboard, clipboard-clear, quick, ai, studio, notifications, notifications-clear, dnd, theme-toggle, night-light-toggle, mode, power, surface, bar-toggle, dock-edge, rail-style, locale, record, ocr, osd, volume, brightness, media, perf-cycle, perf-set, perf-toggle-auto, perf-restore-auto, perf-status, idle-toggle, wallpaper, reload, theme-reload, lock, launch, color-pick, status, ping, events, monkey, completions)"
     )]
     MissingCommand,
 
@@ -129,6 +131,8 @@ pub enum CliCommand {
     ColorPick { format: Option<ColorFormat> },
     /// Live `DaemonEvent` stream watcher (`SubscribeEvents`).
     Events { limit: Option<usize> },
+    /// Generate native shell completion script for `bash`, `fish`, or `zsh`.
+    Completions(CompletionShell),
     /// 5-stage deterministic Chaos Monkey stress & leak verification suite.
     Monkey(MonkeyCliArgs),
 }
@@ -359,6 +363,10 @@ where
         CliCommand::ColorPick { .. } => Err(CliParseError::InvalidArgument {
             command: "color-pick".to_string(),
             reason: "color-pick orchestrates niri pick-color + clipboard + OSD".to_string(),
+        }),
+        CliCommand::Completions(_) => Err(CliParseError::InvalidArgument {
+            command: "completions".to_string(),
+            reason: "completions generates a local shell script without daemon RPC".to_string(),
         }),
         CliCommand::Monkey(_) => Err(CliParseError::InvalidArgument {
             command: "monkey".to_string(),
@@ -1823,6 +1831,29 @@ fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseEr
             Ok(CliCommand::ColorPick { format: fmt })
         }
 
+        // Shell completions (`bash` | `fish` | `zsh`)
+        "completions" | "completion" => {
+            let Some(raw) = rest.first() else {
+                return Err(CliParseError::InvalidArgument {
+                    command: cmd.to_string(),
+                    reason: "missing target shell (expected bash|fish|zsh)".to_string(),
+                });
+            };
+            if let Some(extra) = rest.get(1) {
+                return Err(CliParseError::InvalidArgument {
+                    command: cmd.to_string(),
+                    reason: format!("unexpected trailing argument '{extra}'"),
+                });
+            }
+            let shell = CompletionShell::from_slug(raw).ok_or_else(|| {
+                CliParseError::InvalidArgument {
+                    command: cmd.to_string(),
+                    reason: format!("unknown shell '{raw}' (expected bash|fish|zsh)"),
+                }
+            })?;
+            Ok(CliCommand::Completions(shell))
+        }
+
         // Monkey harness & quick probes
         "monkey" => Ok(CliCommand::Monkey(parse_monkey_args(cmd, rest)?)),
         "monkey-health" => Ok(CliCommand::Rpc(DaemonRequest::MonkeyProbe(
@@ -1924,6 +1955,7 @@ SESSION, APPS & INTROSPECTION:
   status | ping | events [--count <n>]  Inspect daemon health or watch live IPC events
   monkey [--seed <u64>] [--rounds <u32>] [--wayland-input] [--report <path.json>]
                                         Execute 5-stage deterministic Chaos Monkey Test Suite
+  completions <bash|fish|zsh>           Generate native shell completion script
 ";
 
 /// Pure-Chinese usage help text (`UiLocale::ZhCn`).
@@ -1978,6 +2010,7 @@ Selandia Nyx 原生桌面命令行控制器
   status | ping   查询守护进程实时状态快照与通信延迟
   events          订阅实时 IPC 事件流
   monkey          运行 5 阶段自动化混沌压力测试套件
+  completions     生成指定终端环境的自动补全脚本（bash / fish / zsh）
 ";
 
 /// Return single-language usage text matching `locale`.

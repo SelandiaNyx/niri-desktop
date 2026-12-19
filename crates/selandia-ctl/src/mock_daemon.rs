@@ -70,6 +70,8 @@ pub struct MockDaemonState {
     pub sni_items: Vec<RegisteredMockSniItem>,
     pub warnings: Vec<String>,
     pub faults: FaultInjection,
+    pub night_light_enabled: bool,
+    pub night_light_kelvin: u16,
 }
 
 impl MockDaemonState {
@@ -95,6 +97,8 @@ impl MockDaemonState {
             sni_items: Vec::new(),
             warnings: Vec::new(),
             faults,
+            night_light_enabled: false,
+            night_light_kelvin: 4200,
         }
     }
 
@@ -1034,9 +1038,18 @@ async fn handle_mock_request(
                 message: format!("brightness={next}%"),
             }
         }
-        DaemonRequest::SetNightLight { enabled, kelvin } => DaemonResponse::Ack {
-            message: format!("night_light={enabled} kelvin={}", kelvin.unwrap_or(4200)),
-        },
+        DaemonRequest::SetNightLight { enabled, kelvin } => {
+            guard.night_light_enabled = enabled;
+            if let Some(k) = kelvin {
+                guard.night_light_kelvin = k.clamp(2500, 6500) as u16;
+            }
+            DaemonResponse::Ack {
+                message: format!(
+                    "night_light={} kelvin={}",
+                    guard.night_light_enabled, guard.night_light_kelvin
+                ),
+            }
+        }
         DaemonRequest::ReloadNotificationRules => DaemonResponse::Ack {
             message: "notification rules reloaded".to_string(),
         },
@@ -1181,9 +1194,15 @@ async fn handle_mock_request(
                 message: format!("dark={}", guard.snapshot.dark_mode),
             }
         }
-        DaemonRequest::NightLightToggle => DaemonResponse::Ack {
-            message: "night_light=true kelvin=4200".to_string(),
-        },
+        DaemonRequest::NightLightToggle => {
+            guard.night_light_enabled = !guard.night_light_enabled;
+            DaemonResponse::Ack {
+                message: format!(
+                    "night_light={} kelvin={}",
+                    guard.night_light_enabled, guard.night_light_kelvin
+                ),
+            }
+        }
         DaemonRequest::DesktopMode { action } => match action.as_str() {
             "focus" | "gaming" | "presentation" | "eco" | "undo" => DaemonResponse::Ack {
                 message: format!("mode={action} applied=0"),

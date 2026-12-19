@@ -93,6 +93,42 @@ pub(super) async fn run_stage_1_surface_thrash(
         "Executed {total_target} rapid surface Open/Close/Toggle/10-Domain-Tab/AiDrawer/OSD operations including {burst_clients}-client concurrent Bincode+JSON burst with zero protocol errors"
     ));
 
+    // Deterministic Wave 2-5 Omni-Ray mode probes: `LauncherWindows` and `LauncherCommands`
+    // each open `selandia-omniray`, followed immediately by a clean `SurfaceAction::Close`.
+    for (label, req) in [
+        ("LauncherWindows", DaemonRequest::LauncherWindows),
+        ("LauncherCommands", DaemonRequest::LauncherCommands),
+    ] {
+        match timed_call(client, &config.socket_path, req, &mut latency).await? {
+            DaemonResponse::SurfaceState { surface, visible }
+                if surface == "selandia-omniray" && visible => {}
+            other => failures.push(format!(
+                "Stage 1 {label} probe expected visible selandia-omniray, got {other:?}"
+            )),
+        }
+        match timed_call(
+            client,
+            &config.socket_path,
+            DaemonRequest::Surface {
+                surface: ShellSurface::Launcher,
+                action: SurfaceAction::Close,
+            },
+            &mut latency,
+        )
+        .await?
+        {
+            DaemonResponse::SurfaceState { surface, visible }
+                if surface == "selandia-omniray" && !visible => {}
+            other => failures.push(format!(
+                "Stage 1 {label} close expected hidden selandia-omniray, got {other:?}"
+            )),
+        }
+    }
+    invariants.push(
+        "Exercised LauncherWindows and LauncherCommands Omni-Ray entrypoints with clean SurfaceAction::Close convergence"
+            .to_string(),
+    );
+
     // Verify clean idempotent convergence when all interactive overlays are closed.
     close_all_interactive_surfaces(client, &config.socket_path).await?;
     let snap = fetch_snapshot(client, &config.socket_path).await?;

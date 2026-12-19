@@ -21,6 +21,7 @@ use thiserror::Error;
 use crate::cli::{
     CliCommand, CliInvocation, ColorFormat, LaunchCategory, OutputFormat, help_text_for_locale,
 };
+use crate::completions::generate_completion;
 use crate::monkey::{MonkeyConfig, MonkeySuiteReport, run_monkey_suite};
 
 /// Execution errors returned by `selandia-ctl`.
@@ -402,6 +403,10 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
             execute_color_pick(&sock, fmt_opt, format).await
         }
         CliCommand::Events { limit } => watch_events(&sock, limit, format, locale).await,
+        CliCommand::Completions(shell) => {
+            print!("{}", generate_completion(shell));
+            Ok(())
+        }
         CliCommand::Monkey(cli_args) => {
             let cfg = MonkeyConfig::from_cli_args(&sock, cli_args);
             let report = run_monkey_suite(cfg)
