@@ -1,14 +1,21 @@
-//! Context attachment toggle chips and off-thread sanitized hardware diagnostic loader for
-//! `AiDrawerSurface`.
+//! Context attachment toggle chips, 1-click context prompt chips, and off-thread sanitized
+//! hardware diagnostic loader for `AiDrawerSurface`.
 //!
 //! ## What This Module Owns
-//! - [`AiContextChips`]: quick context attachment chip bar (`附带剪贴板` / `Attach Clipboard`,
-//!   `系统状态诊断` / `System Diagnostics`, and `硬件诊断` / `Diagnostics`).
+//! - [`AiContextChips`]:
+//!   - 4 compact **1-click context prompt chips** (`解释剪贴板` / `Explain Clipboard`,
+//!     `诊断系统状态` / `Audit System`, `排查报错` / `Explain Error`, `精简润色` /
+//!     `Rewrite Concise`) that asynchronously read the GDK clipboard (capped at `<= 8 KiB`)
+//!     without stalling GTK and pre-fill the composer cleanly.
+//!   - 3 quick context attachment toggle chips (`附带剪贴板` / `Attach Clipboard`,
+//!     `系统状态诊断` / `System Diagnostics`, and `硬件诊断` / `Diagnostics`).
 //! - Off-thread invocation of [`selandia_sys::device_tree::generate_sanitized_diagnostic_report`]
 //!   via `gio::spawn_blocking` + `glib::MainContext::default().spawn_local` so sysfs/PCIe/USB
 //!   discovery never blocks the GTK4 main loop or requires a Tokio runtime during offscreen tests.
 //! - Prompt enrichment & marker splitting helpers ([`HW_DIAGNOSTICS_MARKER`],
-//!   [`compose_prompt_with_hw_diagnostics`], [`split_user_hw_diagnostics_context`]).
+//!   [`compose_prompt_with_hw_diagnostics`], [`split_user_hw_diagnostics_context`],
+//!   [`MAX_PROMPT_CHIP_CLIPBOARD_BYTES`], [`truncate_clipboard_for_prompt`],
+//!   [`build_quick_prompt_text`]).
 //!
 //! ## What This Module Does NOT Own
 //! - Conversation session list or streaming message rendering (`chat_view.rs`).
@@ -33,6 +40,69 @@ pub(crate) const HW_DIAGNOSTICS_MARKER: &str = "[Sanitized Hardware Diagnostics]
 /// exhaust smaller local LLM context windows.
 const MAX_HW_DIAGNOSTICS_BYTES: usize = 16_384;
 
+/// Maximum UTF-8 byte length read from the GDK clipboard by 1-click context prompt chips (`8 KiB`).
+pub(crate) const MAX_PROMPT_CHIP_CLIPBOARD_BYTES: usize = 8_192;
+
+/// High-utility 1-click prompt chips rendered above the AI composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuickPromptKind {
+    ExplainClipboard,
+    AuditSystem,
+    ExplainError,
+    RewriteConcise,
+}
+
+impl QuickPromptKind {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::ExplainClipboard,
+        Self::AuditSystem,
+        Self::ExplainError,
+        Self::RewriteConcise,
+    ];
+
+    pub(crate) const fn label(self, locale: UiLocale) -> &'static str {
+        match (self, locale) {
+            (Self::ExplainClipboard, UiLocale::ZhCn) => "解释剪贴板",
+            (Self::ExplainClipboard, UiLocale::EnUs) => "Explain Clipboard",
+            (Self::AuditSystem, UiLocale::ZhCn) => "诊断系统状态",
+            (Self::AuditSystem, UiLocale::EnUs) => "Audit System",
+            (Self::ExplainError, UiLocale::ZhCn) => "排查报错",
+            (Self::ExplainError, UiLocale::EnUs) => "Explain Error",
+            (Self::RewriteConcise, UiLocale::ZhCn) => "精简润色",
+            (Self::RewriteConcise, UiLocale::EnUs) => "Rewrite Concise",
+        }
+    }
+
+    pub(crate) const fn tooltip(self, locale: UiLocale) -> &'static str {
+        match (self, locale) {
+            (Self::ExplainClipboard, UiLocale::ZhCn) => "异步读取剪贴板文本并预填解释提示",
+            (Self::ExplainClipboard, UiLocale::EnUs) => {
+                "Read clipboard text asynchronously and prefill an explanation prompt"
+            }
+            (Self::AuditSystem, UiLocale::ZhCn) => "预填系统诊断提示并勾选实时状态快照",
+            (Self::AuditSystem, UiLocale::EnUs) => {
+                "Prefill a system audit prompt and arm live system diagnostics"
+            }
+            (Self::ExplainError, UiLocale::ZhCn) => "异步附带剪贴板报错日志并预填排查提示",
+            (Self::ExplainError, UiLocale::EnUs) => {
+                "Attach clipboard error output asynchronously and prefill a debug prompt"
+            }
+            (Self::RewriteConcise, UiLocale::ZhCn) => "异步读取剪贴板文本并预填精简润色提示",
+            (Self::RewriteConcise, UiLocale::EnUs) => {
+                "Read clipboard text asynchronously and prefill a concise rewrite prompt"
+            }
+        }
+    }
+
+    pub(crate) const fn reads_clipboard(self) -> bool {
+        !matches!(self, Self::AuditSystem)
+    }
+
+    pub(crate) const fn arms_system_diagnostics(self) -> bool {
+        matches!(self, Self::AuditSystem)
+    }
+}
+
 /// Tracks the last submitted `(prompt_text, attach_clipboard, attach_sys_diag, attach_hw_diag)`
 /// tuple for `Up`-arrow input recall and error Retry actions.
 pub(crate) type LastUserPrompt = Rc<RefCell<Option<(String, bool, bool, bool)>>>;
@@ -44,13 +114,15 @@ struct PendingHwDiagSubmit {
     attach_diagnostics: bool,
 }
 
-/// Quick context attachment chips (`附带剪贴板`, `系统状态诊断`, `硬件诊断`) for `AiDrawerSurface`.
+/// Quick context attachment chips + 1-click prompt chips for `AiDrawerSurface`.
 #[derive(Clone)]
 pub(crate) struct AiContextChips {
-    chips_flow: gtk4::FlowBox,
+    container: gtk4::Box,
+    prompt_chips: [(QuickPromptKind, gtk4::Button); 4],
     attach_clip_btn: gtk4::Button,
     diag_chip_btn: gtk4::Button,
     hw_diag_chip_btn: gtk4::Button,
+    clip_read_gen: Rc<Cell<u64>>,
     hw_diag_gen: Rc<Cell<u64>>,
     hw_diag_in_flight: Rc<Cell<bool>>,
     hw_diag_report: Rc<RefCell<Option<String>>>,
@@ -60,8 +132,37 @@ pub(crate) struct AiContextChips {
 }
 
 impl AiContextChips {
-    pub(crate) fn new(locale: &Rc<Cell<UiLocale>>, ui_tx: &UnboundedSender<UiEvent>) -> Self {
+    pub(crate) fn new(
+        locale: &Rc<Cell<UiLocale>>,
+        prompt_view: &gtk4::TextView,
+        ui_tx: &UnboundedSender<UiEvent>,
+    ) -> Self {
         let loc = locale.get();
+        let container = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+
+        let prompt_flow = gtk4::FlowBox::new();
+        prompt_flow.set_selection_mode(gtk4::SelectionMode::None);
+        prompt_flow.set_column_spacing(6);
+        prompt_flow.set_row_spacing(6);
+        prompt_flow.set_max_children_per_line(4);
+        prompt_flow.set_homogeneous(false);
+
+        let prompt_chips: [(QuickPromptKind, gtk4::Button); 4] =
+            QuickPromptKind::ALL.map(|kind| {
+                let btn = gtk4::Button::with_label(kind.label(loc));
+                btn.add_css_class("nyx-chip");
+                btn.set_cursor_from_name(Some("pointer"));
+                btn.set_focus_on_click(false);
+                let tip = kind.tooltip(loc);
+                btn.set_tooltip_text(Some(tip));
+                btn.update_property(&[gtk4::accessible::Property::Label(kind.label(loc))]);
+                prompt_flow.insert(&btn, -1);
+                if let Some(child) = btn.parent() {
+                    child.set_focusable(false);
+                }
+                (kind, btn)
+            });
+
         let chips_flow = gtk4::FlowBox::new();
         chips_flow.set_selection_mode(gtk4::SelectionMode::None);
         chips_flow.set_column_spacing(6);
@@ -122,11 +223,16 @@ impl AiContextChips {
             }
         }
 
+        container.append(&prompt_flow);
+        container.append(&chips_flow);
+
         let this = Self {
-            chips_flow,
+            container,
+            prompt_chips,
             attach_clip_btn,
             diag_chip_btn,
             hw_diag_chip_btn,
+            clip_read_gen: Rc::new(Cell::new(0)),
             hw_diag_gen: Rc::new(Cell::new(0)),
             hw_diag_in_flight: Rc::new(Cell::new(false)),
             hw_diag_report: Rc::new(RefCell::new(None)),
@@ -134,6 +240,56 @@ impl AiContextChips {
             locale: Rc::clone(locale),
             ui_tx: ui_tx.clone(),
         };
+
+        for (kind, btn) in &this.prompt_chips {
+            let kind = *kind;
+            let pv = prompt_view.clone();
+            let diag_btn = this.diag_chip_btn.clone();
+            let loc_ref = Rc::clone(&this.locale);
+            let gen_ref = Rc::clone(&this.clip_read_gen);
+            btn.connect_clicked(move |_| {
+                let cur_gen = gen_ref.get().wrapping_add(1);
+                gen_ref.set(cur_gen);
+
+                if kind.arms_system_diagnostics() {
+                    diag_btn.add_css_class("active");
+                }
+                if !kind.reads_clipboard() {
+                    let text = build_quick_prompt_text(kind, None, loc_ref.get());
+                    apply_prompt_to_view(&pv, &text);
+                    return;
+                }
+
+                // Read GDK clipboard asynchronously so large Wayland clipboard transfers never
+                // stall the GTK4 frame loop; fall back cleanly in headless environments.
+                let Some(display) = gdk4::Display::default() else {
+                    let text = build_quick_prompt_text(kind, None, loc_ref.get());
+                    apply_prompt_to_view(&pv, &text);
+                    return;
+                };
+                let clipboard = display.clipboard();
+                let pv_weak = pv.downgrade();
+                let loc_async = Rc::clone(&loc_ref);
+                let gen_async = Rc::clone(&gen_ref);
+                glib::MainContext::default().spawn_local(async move {
+                    let clip_text = clipboard
+                        .read_text_future()
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|s| s.to_string());
+                    if gen_async.get() != cur_gen {
+                        return;
+                    }
+                    let Some(pv_live) = pv_weak.upgrade() else {
+                        return;
+                    };
+                    let text =
+                        build_quick_prompt_text(kind, clip_text.as_deref(), loc_async.get());
+                    apply_prompt_to_view(&pv_live, &text);
+                });
+            });
+        }
 
         {
             let chips = this.clone();
@@ -149,8 +305,8 @@ impl AiContextChips {
         this
     }
 
-    pub(crate) fn widget(&self) -> &gtk4::FlowBox {
-        &self.chips_flow
+    pub(crate) fn widget(&self) -> &gtk4::Box {
+        &self.container
     }
 
     pub(crate) fn selection_flags(&self) -> (bool, bool, bool) {
@@ -179,6 +335,11 @@ impl AiContextChips {
     }
 
     pub(crate) fn sync_locale(&self, loc: UiLocale) {
+        for (kind, btn) in &self.prompt_chips {
+            btn.set_label(kind.label(loc));
+            btn.set_tooltip_text(Some(kind.tooltip(loc)));
+            btn.update_property(&[gtk4::accessible::Property::Label(kind.label(loc))]);
+        }
         self.attach_clip_btn
             .set_label(tr(loc, "附带剪贴板", "Attach Clipboard"));
         self.attach_clip_btn.set_tooltip_text(Some(tr(
@@ -413,6 +574,76 @@ pub(crate) fn split_user_hw_diagnostics_context(content: &str) -> (&str, Option<
         return ("", (!trimmed.is_empty()).then_some(trimmed));
     }
     (content, None)
+}
+
+fn apply_prompt_to_view(pv: &gtk4::TextView, text: &str) {
+    let buf = pv.buffer();
+    buf.set_text(text);
+    let end = buf.end_iter();
+    buf.place_cursor(&end);
+    let _ = pv.grab_focus();
+}
+
+/// Safely truncate clipboard text to at most `max_bytes` on a valid UTF-8 character boundary.
+pub(crate) fn truncate_clipboard_for_prompt(raw: &str, max_bytes: usize) -> &str {
+    truncate_utf8_bytes(raw.trim(), max_bytes)
+}
+
+/// Build the composer pre-fill prompt text for a 1-click [`QuickPromptKind`] chip, capping any
+/// attached clipboard text to [`MAX_PROMPT_CHIP_CLIPBOARD_BYTES`] (`8 KiB`).
+pub(crate) fn build_quick_prompt_text(
+    kind: QuickPromptKind,
+    clipboard_text: Option<&str>,
+    locale: UiLocale,
+) -> String {
+    let clipped = clipboard_text
+        .map(|s| truncate_clipboard_for_prompt(s, MAX_PROMPT_CHIP_CLIPBOARD_BYTES))
+        .filter(|s| !s.is_empty());
+
+    match (kind, clipped, locale) {
+        (QuickPromptKind::ExplainClipboard, Some(text), UiLocale::ZhCn) => {
+            format!("请清晰解释以下剪贴板内容的核心含义与关键细节：\n\n{text}")
+        }
+        (QuickPromptKind::ExplainClipboard, Some(text), UiLocale::EnUs) => {
+            format!("Please explain the following clipboard content clearly and concisely:\n\n{text}")
+        }
+        (QuickPromptKind::ExplainClipboard, None, UiLocale::ZhCn) => {
+            "请解释我即将粘贴的文本或代码内容：".to_string()
+        }
+        (QuickPromptKind::ExplainClipboard, None, UiLocale::EnUs) => {
+            "Please explain the text or code snippet I am about to paste:".to_string()
+        }
+        (QuickPromptKind::AuditSystem, _, UiLocale::ZhCn) => {
+            "请诊断当前系统与桌面运行状态，指出潜在瓶颈、异常风险及可执行优化建议。".to_string()
+        }
+        (QuickPromptKind::AuditSystem, _, UiLocale::EnUs) => {
+            "Audit the current system and desktop status, highlighting bottlenecks, risks, and actionable fixes.".to_string()
+        }
+        (QuickPromptKind::ExplainError, Some(text), UiLocale::ZhCn) => {
+            format!("请排查以下报错信息的根因，并给出直接可执行的修复步骤：\n\n```\n{text}\n```")
+        }
+        (QuickPromptKind::ExplainError, Some(text), UiLocale::EnUs) => {
+            format!("Diagnose the root cause of this error and give concise actionable fix steps:\n\n```\n{text}\n```")
+        }
+        (QuickPromptKind::ExplainError, None, UiLocale::ZhCn) => {
+            "请排查以下报错日志的根因并给出修复步骤：".to_string()
+        }
+        (QuickPromptKind::ExplainError, None, UiLocale::EnUs) => {
+            "Diagnose the root cause of this error log and provide fix steps:".to_string()
+        }
+        (QuickPromptKind::RewriteConcise, Some(text), UiLocale::ZhCn) => {
+            format!("请保留原意并精简润色以下内容，使表达更清晰凝练：\n\n{text}")
+        }
+        (QuickPromptKind::RewriteConcise, Some(text), UiLocale::EnUs) => {
+            format!("Rewrite the following text more concisely while preserving its exact meaning:\n\n{text}")
+        }
+        (QuickPromptKind::RewriteConcise, None, UiLocale::ZhCn) => {
+            "请保留原意并精简润色我即将粘贴的内容：".to_string()
+        }
+        (QuickPromptKind::RewriteConcise, None, UiLocale::EnUs) => {
+            "Rewrite the text I am about to paste more concisely while preserving meaning:".to_string()
+        }
+    }
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {

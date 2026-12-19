@@ -17,9 +17,14 @@ use selandia_ipc::UiLocale;
 use selandia_sys::{StateStore, UserDesktopState};
 use tokio::sync::mpsc;
 
-use super::chat_view::{ContentSegment, localize_default_conv_title, split_content_segments};
+use super::chat_view::{
+    ContentSegment, extract_first_code_block, format_reply_telemetry, localize_default_conv_title,
+    split_content_segments,
+};
 use super::context_chips::{
-    HW_DIAGNOSTICS_MARKER, compose_prompt_with_hw_diagnostics, split_user_hw_diagnostics_context,
+    HW_DIAGNOSTICS_MARKER, MAX_PROMPT_CHIP_CLIPBOARD_BYTES, QuickPromptKind,
+    build_quick_prompt_text, compose_prompt_with_hw_diagnostics, split_user_hw_diagnostics_context,
+    truncate_clipboard_for_prompt,
 };
 use super::*;
 use crate::state::{ShellModel, UiEvent};
@@ -183,5 +188,239 @@ fn hw_diagnostics_chip_runs_off_thread_and_obeys_single_language_copy() {
         }
         assert!(drawer.cancel_active_stream(&model));
         assert!(!drawer.is_streaming());
+    });
+}
+
+#[test]
+fn extract_first_code_block_language_tagged_and_plain() {
+    let md_rust = "Here is a fix:\n```rust\nfn answer() -> u32 {\n    42\n}\n```\nDone.";
+    assert_eq!(
+        extract_first_code_block(md_rust).as_deref(),
+        Some("fn answer() -> u32 {\n    42\n}")
+    );
+
+    let md_plain = "Intro\n```\necho ok\n```\nLater\n```sh\necho second\n```";
+    assert_eq!(extract_first_code_block(md_plain).as_deref(), Some("echo ok"));
+}
+
+#[test]
+fn extract_first_code_block_skips_empty_fences_and_returns_none_without_code() {
+    assert_eq!(extract_first_code_block(""), None);
+    assert_eq!(extract_first_code_block("Plain text with `inline` code only."), None);
+    assert_eq!(extract_first_code_block("```rust\n   \n\t\n```"), None);
+    let skipped = "```json\n   \n```\n```toml\nkey = \"val\"\n```";
+    assert_eq!(extract_first_code_block(skipped).as_deref(), Some("key = \"val\""));
+}
+
+#[test]
+fn extract_first_code_block_handles_nested_backtick_fences() {
+    let nested = "Example:\n````markdown\n# Title\n```rust\nfn main() {}\n```\nEnd\n````\nOutside";
+    assert_eq!(
+        extract_first_code_block(nested).as_deref(),
+        Some("# Title\n```rust\nfn main() {}\n```\nEnd")
+    );
+    assert_eq!(
+        split_content_segments(nested),
+        vec![
+            ContentSegment::Text("Example:".to_string()),
+            ContentSegment::Code("# Title\n```rust\nfn main() {}\n```\nEnd".to_string()),
+            ContentSegment::Text("Outside".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn extract_first_code_block_handles_unclosed_fence_at_eof() {
+    let unclosed = "Partial stream:\n```python\ndef greet():\n    return 'hi'";
+    assert_eq!(
+        extract_first_code_block(unclosed).as_deref(),
+        Some("def greet():\n    return 'hi'")
+    );
+
+    let nested_unclosed = "````md\n```sh\nls -la\n```";
+    assert_eq!(
+        extract_first_code_block(nested_unclosed).as_deref(),
+        Some("```sh\nls -la\n```")
+    );
+}
+
+#[test]
+fn extract_first_code_block_preserves_indented_lines_and_closing_whitespace() {
+    let indented = "  ```yaml  \n  key:\n    nested: true\n  ```   \nAfter";
+    assert_eq!(
+        extract_first_code_block(indented).as_deref(),
+        Some("  key:\n    nested: true")
+    );
+}
+
+#[test]
+fn truncate_clipboard_for_prompt_caps_at_8kib_on_utf8_boundary() {
+    let ascii_big = "a".repeat(MAX_PROMPT_CHIP_CLIPBOARD_BYTES + 2_048);
+    let ascii_cut = truncate_clipboard_for_prompt(&ascii_big, MAX_PROMPT_CHIP_CLIPBOARD_BYTES);
+    assert_eq!(ascii_cut.len(), MAX_PROMPT_CHIP_CLIPBOARD_BYTES);
+
+    // 3-byte UTF-8 CJK characters: ensure truncation never splits inside a multi-byte char.
+    let cjk_big = "喵".repeat(MAX_PROMPT_CHIP_CLIPBOARD_BYTES);
+    let cjk_cut = truncate_clipboard_for_prompt(&cjk_big, MAX_PROMPT_CHIP_CLIPBOARD_BYTES);
+    assert!(cjk_cut.len() <= MAX_PROMPT_CHIP_CLIPBOARD_BYTES);
+    assert!(cjk_cut.len() > MAX_PROMPT_CHIP_CLIPBOARD_BYTES - 3);
+    assert!(cjk_cut.chars().all(|c| c == '喵'));
+
+    assert_eq!(truncate_clipboard_for_prompt("   trimmed   ", 64), "trimmed");
+    assert_eq!(truncate_clipboard_for_prompt("   ", 64), "");
+}
+
+#[test]
+fn build_quick_prompt_text_covers_all_kinds_with_and_without_clipboard() {
+    let huge = "x".repeat(MAX_PROMPT_CHIP_CLIPBOARD_BYTES + 500);
+    for locale in UiLocale::ALL {
+        for kind in QuickPromptKind::ALL {
+            let empty_prompt = build_quick_prompt_text(kind, None, locale);
+            assert!(!empty_prompt.trim().is_empty());
+            assert_eq!(
+                validate_single_language_copy(locale, &empty_prompt),
+                Ok(()),
+                "empty quick prompt copy violation ({locale}, {kind:?}): {empty_prompt:?}"
+            );
+
+            let ws_prompt = build_quick_prompt_text(kind, Some("   \n\t  "), locale);
+            assert_eq!(ws_prompt, empty_prompt);
+
+            let clipped_prompt = build_quick_prompt_text(kind, Some(&huge), locale);
+            if kind.reads_clipboard() {
+                assert!(clipped_prompt.contains(&"x".repeat(MAX_PROMPT_CHIP_CLIPBOARD_BYTES)));
+                assert!(!clipped_prompt.contains(&"x".repeat(MAX_PROMPT_CHIP_CLIPBOARD_BYTES + 1)));
+            } else {
+                assert!(!clipped_prompt.contains(&"x".repeat(16)));
+            }
+        }
+    }
+    assert!(QuickPromptKind::AuditSystem.arms_system_diagnostics());
+    assert!(!QuickPromptKind::ExplainClipboard.arms_system_diagnostics());
+    assert!(!QuickPromptKind::ExplainError.arms_system_diagnostics());
+    assert!(!QuickPromptKind::RewriteConcise.arms_system_diagnostics());
+}
+
+#[test]
+fn quick_prompt_chip_labels_and_tooltips_pass_strict_single_language_copy() {
+    for locale in UiLocale::ALL {
+        for kind in QuickPromptKind::ALL {
+            assert_eq!(
+                validate_single_language_copy(locale, kind.label(locale)),
+                Ok(()),
+                "label violation ({locale}, {kind:?})"
+            );
+            assert_eq!(
+                validate_single_language_copy(locale, kind.tooltip(locale)),
+                Ok(()),
+                "tooltip violation ({locale}, {kind:?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn format_reply_telemetry_passes_strict_single_language_copy_across_ranges() {
+    for locale in UiLocale::ALL {
+        for (chars, dur) in [
+            (0, None),
+            (128, None),
+            (42, Some(0)),
+            (42, Some(380)),
+            (256, Some(1_000)),
+            (1_024, Some(4_320)),
+        ] {
+            let formatted = format_reply_telemetry(chars, dur, locale);
+            assert_eq!(
+                validate_single_language_copy(locale, &formatted),
+                Ok(()),
+                "telemetry violation ({locale}): {formatted:?}"
+            );
+            assert!(formatted.contains(&chars.to_string()));
+        }
+    }
+    assert_eq!(format_reply_telemetry(120, Some(45), UiLocale::ZhCn), "120 字 · 45 毫秒");
+    assert_eq!(format_reply_telemetry(120, Some(1_420), UiLocale::ZhCn), "120 字 · 1.4 秒");
+    assert_eq!(format_reply_telemetry(120, Some(45), UiLocale::EnUs), "120 chars · 45ms");
+    assert_eq!(format_reply_telemetry(120, Some(1_420), UiLocale::EnUs), "120 chars · 1.4s");
+    assert_eq!(format_reply_telemetry(120, None, UiLocale::ZhCn), "120 字");
+    assert_eq!(format_reply_telemetry(120, None, UiLocale::EnUs), "120 chars");
+}
+
+#[test]
+fn assistant_bubble_shows_copy_code_pill_only_when_code_exists_and_telemetry_badge() {
+    crate::run_on_gtk_test_thread(|| {
+        if gtk4::init().is_err() {
+            return;
+        }
+        let app = gtk4::Application::builder()
+            .application_id("com.selandianyx.Shell.AiDrawerParityUnit")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+
+        let store = StateStore::open_in_memory().unwrap();
+        let mut model = ShellModel::new(true, store, UserDesktopState::default());
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        let drawer = AiDrawerSurface::new(&app, &model, ui_tx);
+
+        let mgr = AiSessionManager::new(&model.store);
+        let profile = model.ai_workspace.active_profile_entry().cloned().unwrap();
+
+        for locale in UiLocale::ALL {
+            let conv = mgr.create_conversation(&profile, "新对话").unwrap();
+            let _ = mgr.record_user_prompt(&conv.id, tr(locale, "展示代码示例", "Show code"));
+            let _ = mgr.record_assistant_reply(
+                &conv.id,
+                tr(locale, "这是一条纯文本回复。", "Plain text reply only."),
+            );
+            drawer.set_active_conversation_id(Some(conv.id.clone()));
+            model.snapshot.locale = locale;
+            drawer.sync_from_model(&model);
+            let texts: Vec<String> = collect_widget_copy_strings(&drawer.window)
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect();
+            assert!(
+                texts.iter().any(|t| t == tr(locale, "复制回复", "Copy Reply")),
+                "missing Copy Reply pill in {locale}"
+            );
+            assert!(
+                !texts.iter().any(|t| t == tr(locale, "复制代码", "Copy Code")),
+                "unexpected Copy Code pill without fenced code block in {locale}"
+            );
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t == tr(locale, "解释剪贴板", "Explain Clipboard")),
+                "missing Explain Clipboard chip in {locale}"
+            );
+
+            // Record a reply containing a fenced code block and ensure Copy Code pill appears + passes copy audit.
+            let _ = mgr.record_assistant_reply(
+                &conv.id,
+                tr(
+                    locale,
+                    "可查看配置文件：\n```\n/etc/os-release\n```",
+                    "Inspect config:\n```\n/etc/os-release\n```",
+                ),
+            );
+            drawer.sync_from_model(&model);
+            let pairs = collect_widget_copy_strings(&drawer.window);
+            assert!(
+                pairs
+                    .iter()
+                    .any(|(_, t)| t == tr(locale, "复制代码", "Copy Code")),
+                "missing Copy Code pill with fenced code block in {locale}"
+            );
+            for (ctx, text) in pairs {
+                assert_eq!(
+                    validate_single_language_copy(locale, &text),
+                    Ok(()),
+                    "AiDrawer 2.0 copy violation ({locale}) at {ctx}: {text:?}"
+                );
+            }
+            let _ = mgr.delete_conversation(&conv.id);
+        }
     });
 }
