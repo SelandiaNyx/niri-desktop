@@ -38,6 +38,8 @@ use selandia_sys::{DesktopAppEntry, ProcessEntry};
 use crate::runtime::{ActiveThemeConfig, StudioRuntime};
 
 type ThemeListener = Box<dyn Fn(&ActiveThemeConfig)>;
+type ScopedThemeListeners = Rc<RefCell<Vec<(Option<StudioTab>, ThemeListener)>>>;
+type ScopedHydratedCallbacks = Rc<RefCell<Vec<(Option<StudioTab>, Box<dyn FnOnce()>)>>>;
 pub type StrHook = Rc<RefCell<Option<Box<dyn Fn(&str)>>>>;
 pub type LocaleHook = Rc<RefCell<Option<Box<dyn Fn(UiLocale)>>>>;
 pub type NavigateCardHook = Rc<RefCell<Option<Box<dyn Fn(StudioTab, &'static str)>>>>;
@@ -49,13 +51,15 @@ pub type SubtabSwitchFn = Rc<dyn Fn(&str)>;
 #[derive(Clone)]
 pub struct DomainCoordinator {
     cards: Rc<RefCell<HashMap<&'static str, (gtk4::ScrolledWindow, gtk4::Widget)>>>,
+    card_owners: Rc<RefCell<HashMap<&'static str, StudioTab>>>,
     /// `card_id -> (sub-tab switcher, sub-tab slug)` for cards that live inside an in-page
     /// segmented sub-tab `gtk4::Stack`. Consulted by `scroll_and_flash_card` so a jump ALWAYS
     /// reveals the owning sub-tab BEFORE computing scroll bounds (a hidden stack child has no
     /// valid allocation, so scrolling first would silently target `y = 0`).
     subtab_routes: Rc<RefCell<HashMap<&'static str, (SubtabSwitchFn, &'static str)>>>,
     flash_seq: Rc<RefCell<HashMap<String, u64>>>,
-    theme_listeners: Rc<RefCell<Vec<ThemeListener>>>,
+    theme_listeners: ScopedThemeListeners,
+    building_tab: Rc<Cell<Option<StudioTab>>>,
     pub apply_preset_hook: StrHook,
     pub inspect_keybind_hook: StrHook,
     pub locale_switch_hook: LocaleHook,
@@ -69,6 +73,10 @@ pub struct DomainCoordinator {
     pub reduced_motion: Rc<Cell<bool>>,
     generation: Rc<Cell<u64>>,
     scroll_gen: Rc<Cell<u64>>,
+    /// Tracks whether async cold-start hydration has completed (so Home doesn't double-fire
+    /// secondary probes once during the initial fast frame and again on hydration rebuild).
+    hydrated: Rc<Cell<bool>>,
+    hydrated_callbacks: ScopedHydratedCallbacks,
 }
 
 impl DomainCoordinator {
@@ -79,9 +87,11 @@ impl DomainCoordinator {
     ) -> Self {
         Self {
             cards: Rc::new(RefCell::new(HashMap::new())),
+            card_owners: Rc::new(RefCell::new(HashMap::new())),
             subtab_routes: Rc::new(RefCell::new(HashMap::new())),
             flash_seq: Rc::new(RefCell::new(HashMap::new())),
             theme_listeners: Rc::new(RefCell::new(Vec::new())),
+            building_tab: Rc::new(Cell::new(None)),
             apply_preset_hook: Rc::new(RefCell::new(None)),
             inspect_keybind_hook: Rc::new(RefCell::new(None)),
             locale_switch_hook: Rc::new(RefCell::new(None)),
@@ -95,7 +105,70 @@ impl DomainCoordinator {
             reduced_motion: Rc::new(Cell::new(false)),
             generation: Rc::new(Cell::new(0)),
             scroll_gen: Rc::new(Cell::new(0)),
+            hydrated: Rc::new(Cell::new(false)),
+            hydrated_callbacks: Rc::new(RefCell::new(Vec::new())),
         }
+    }
+
+    pub fn set_hydrated(&self, hydrated: bool) {
+        self.hydrated.set(hydrated);
+    }
+
+    pub fn is_hydrated(&self) -> bool {
+        self.hydrated.get()
+    }
+
+    /// Run `cb` immediately if hydration has already completed; otherwise enqueue it so
+    /// `preserve_active` hydration on the same tab (e.g. Home while Ctrl+K is open) still
+    /// launches its deferred probes without tearing down focused widgets.
+    pub fn on_hydrated_once(&self, cb: impl FnOnce() + 'static) {
+        if self.hydrated.get() {
+            cb();
+        } else {
+            self.hydrated_callbacks
+                .borrow_mut()
+                .push((self.building_tab.get(), Box::new(cb)));
+        }
+    }
+
+    /// Drain and run all queued post-hydration callbacks (invoked on `preserve_active` hydration).
+    pub fn fire_hydrated_callbacks(&self) {
+        let pending: Vec<_> = std::mem::take(&mut *self.hydrated_callbacks.borrow_mut());
+        for (_, cb) in pending {
+            cb();
+        }
+    }
+
+    /// Tag subsequent card registrations and theme listeners with their owning `StudioTab`
+    /// so `preserve_active` hydration can prune detached inactive tabs without leaking closures.
+    pub fn set_building_tab(&self, tab: Option<StudioTab>) {
+        self.building_tab.set(tab);
+    }
+
+    /// Drop card anchors, sub-tab routes, and theme listeners registered while building `tab`.
+    pub fn prune_tab(&self, tab: StudioTab) {
+        let removed_cards: Vec<&'static str> = self
+            .card_owners
+            .borrow()
+            .iter()
+            .filter_map(|(id, owner)| (*owner == tab).then_some(*id))
+            .collect();
+        if !removed_cards.is_empty() {
+            let mut owners = self.card_owners.borrow_mut();
+            let mut cards = self.cards.borrow_mut();
+            let mut routes = self.subtab_routes.borrow_mut();
+            for id in removed_cards {
+                owners.remove(id);
+                cards.remove(id);
+                routes.remove(id);
+            }
+        }
+        self.theme_listeners
+            .borrow_mut()
+            .retain(|(owner, _)| *owner != Some(tab));
+        self.hydrated_callbacks
+            .borrow_mut()
+            .retain(|(owner, _)| *owner != Some(tab));
     }
 
     pub fn set_locale(&self, locale: UiLocale) {
@@ -142,9 +215,12 @@ impl DomainCoordinator {
         self.generation.set(self.generation.get().wrapping_add(1));
         self.scroll_gen.set(self.scroll_gen.get().wrapping_add(1));
         self.cards.borrow_mut().clear();
+        self.card_owners.borrow_mut().clear();
         self.subtab_routes.borrow_mut().clear();
         self.flash_seq.borrow_mut().clear();
         self.theme_listeners.borrow_mut().clear();
+        self.hydrated_callbacks.borrow_mut().clear();
+        self.building_tab.set(None);
         *self.apply_preset_hook.borrow_mut() = None;
         *self.inspect_keybind_hook.borrow_mut() = None;
         self.editor_dirty.set(false);
@@ -182,6 +258,9 @@ impl DomainCoordinator {
             card_id,
             (scroller.clone(), card.upcast_ref::<gtk4::Widget>().clone()),
         );
+        if let Some(tab) = self.building_tab.get() {
+            self.card_owners.borrow_mut().insert(card_id, tab);
+        }
     }
 
     /// Register `card` (scrolled by `scroller`) that lives inside the sub-tab `subtab_slug` of an
@@ -262,11 +341,13 @@ impl DomainCoordinator {
     }
 
     pub fn on_theme_changed(&self, listener: impl Fn(&ActiveThemeConfig) + 'static) {
-        self.theme_listeners.borrow_mut().push(Box::new(listener));
+        self.theme_listeners
+            .borrow_mut()
+            .push((self.building_tab.get(), Box::new(listener)));
     }
 
     pub fn notify_theme_changed(&self, cfg: &ActiveThemeConfig) {
-        for cb in self.theme_listeners.borrow().iter() {
+        for (_, cb) in self.theme_listeners.borrow().iter() {
             cb(cfg);
         }
     }
@@ -508,12 +589,50 @@ pub fn set_badge_state(lbl: &gtk4::Label, kind: BadgeKind, text: &str) {
     lbl.set_text(text);
 }
 
+/// Present a positive/non-destructive confirmation dialog (`ResponseAppearance::Suggested`)
+/// using `libadwaita::AlertDialog` — reserved for safe optimizations and hardware rule installs,
+/// keeping red destructive buttons strictly for deletions or risky resets.
+pub fn confirm_action(
+    parent: Option<&impl IsA<gtk4::Widget>>,
+    heading: &str,
+    body: &str,
+    accept_label: &str,
+    on_confirm: impl FnOnce() + 'static,
+) {
+    present_confirm_dialog(
+        parent,
+        heading,
+        body,
+        accept_label,
+        libadwaita::ResponseAppearance::Suggested,
+        on_confirm,
+    );
+}
+
 /// Present a destructive confirmation dialog using `libadwaita::AlertDialog`.
 pub fn confirm_destructive(
     parent: Option<&impl IsA<gtk4::Widget>>,
     heading: &str,
     body: &str,
     accept_label: &str,
+    on_confirm: impl FnOnce() + 'static,
+) {
+    present_confirm_dialog(
+        parent,
+        heading,
+        body,
+        accept_label,
+        libadwaita::ResponseAppearance::Destructive,
+        on_confirm,
+    );
+}
+
+fn present_confirm_dialog(
+    parent: Option<&impl IsA<gtk4::Widget>>,
+    heading: &str,
+    body: &str,
+    accept_label: &str,
+    appearance: libadwaita::ResponseAppearance,
     on_confirm: impl FnOnce() + 'static,
 ) {
     let cancel_label = if selandia_design::contains_cjk(accept_label)
@@ -529,7 +648,7 @@ pub fn confirm_destructive(
         .build();
     dialog.add_response("cancel", cancel_label);
     dialog.add_response("confirm", accept_label);
-    dialog.set_response_appearance("confirm", libadwaita::ResponseAppearance::Destructive);
+    dialog.set_response_appearance("confirm", appearance);
     dialog.set_default_response(Some("cancel"));
     dialog.set_close_response("cancel");
 
@@ -1557,6 +1676,9 @@ pub fn labeled_field(label: &str, widget: &impl IsA<gtk4::Widget>) -> gtk4::Box 
     let lbl = gtk4::Label::new(Some(label));
     lbl.add_css_class("nyx-caption");
     lbl.set_halign(gtk4::Align::Start);
+    widget.upcast_ref::<gtk4::Widget>().update_relation(&[
+        gtk4::accessible::Relation::LabelledBy(&[lbl.upcast_ref::<gtk4::Accessible>()]),
+    ]);
     col.append(&lbl);
     col.append(widget);
     col

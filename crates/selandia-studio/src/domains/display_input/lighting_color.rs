@@ -229,8 +229,12 @@ pub(super) fn build_lighting_color_card(
                     let snap = *nl_c.borrow();
                     let sock = rt_c.socket_path.clone();
                     rt_c.tokio_rt.spawn(async move {
-                        let _ = write_json_atomic(&state_root_dir().join("night-light.json"), &snap);
-                        let _ = tokio::time::timeout(
+                        if let Err(err) =
+                            write_json_atomic(&state_root_dir().join("night-light.json"), &snap)
+                        {
+                            tracing::warn!(%err, "failed saving night-light.json");
+                        }
+                        if let Err(err) = tokio::time::timeout(
                             Duration::from_millis(500),
                             selandia_ipc::IpcClient::send_oneshot(
                                 &sock,
@@ -240,7 +244,12 @@ pub(super) fn build_lighting_color_card(
                                 },
                             ),
                         )
-                        .await;
+                        .await
+                        .map_err(|_| "timeout".to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()))
+                        {
+                            tracing::debug!(%err, "SetNightLight IPC failed");
+                        }
                     });
                 }
             };

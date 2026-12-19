@@ -279,6 +279,7 @@ pub(super) fn build_playlist_schedule_card(
         let finish_hint = finish_hint_lbl.clone();
         let shuf_sw = shuffle_switch.clone();
         let clr_btn = pl_clear_btn.clone();
+        let coord_o = coord.clone();
 
         Rc::new(move || {
             let pl_snap = sh.wp_state.borrow().playlist.clone();
@@ -303,22 +304,43 @@ pub(super) fn build_playlist_schedule_card(
             }
             let ctrl = Arc::clone(&rt.wallpaper_ctrl);
             let sock = rt.socket_path.clone();
-            rt.tokio_rt.spawn(async move {
-                {
-                    let mut guard = ctrl.lock().await;
-                    guard.state_mut().playlist = pl_snap;
-                    let _ = guard.save_state();
-                }
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(800),
-                    IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
-                )
-                .await;
-            });
+            let coord_p = coord_o.clone();
+            coord_o.spawn_scoped(
+                &rt,
+                async move {
+                    let save_res = {
+                        let mut guard = ctrl.lock().await;
+                        guard.state_mut().playlist = pl_snap;
+                        guard.save_state().map_err(|e| e.to_string())
+                    };
+                    save_res?;
+                    if let Err(err) = tokio::time::timeout(
+                        Duration::from_millis(800),
+                        IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
+                    )
+                    .await
+                    .map_err(|_| "timeout".to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()))
+                    {
+                        tracing::debug!(%err, "WallpaperReloadDisplay IPC after playlist save failed");
+                    }
+                    Ok::<_, String>(())
+                },
+                move |res| {
+                    if let Err(err) = res {
+                        let msg = match loc {
+                            UiLocale::ZhCn => format!("保存播放列表失败：{err}"),
+                            UiLocale::EnUs => format!("Failed saving playlist: {err}"),
+                        };
+                        coord_p.toast(&msg);
+                    }
+                },
+            );
         })
     };
 
-    // Queue list builder (uses self-reference slot so move-up/down/remove buttons rebuild cleanly)
+    // Queue list builder uses a Weak self-reference slot so move/remove buttons rebuild cleanly
+    // without forming a strong `rebuild_slot -> rebuild_queue_list -> rebuild_slot` Rc cycle.
     use std::cell::RefCell;
     type QueueBuilderSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
     let rebuild_slot: QueueBuilderSlot = Rc::new(RefCell::new(None));
@@ -326,12 +348,12 @@ pub(super) fn build_playlist_schedule_card(
         let rt = runtime.clone();
         let sh = shared.clone();
         let coord_c = coord.clone();
-        let list_box = queue_list_box;
+        let list_box = queue_list_box.clone();
         let q_badge = pl_queue_badge;
         let s_badge = pl_status_badge;
         let clr_btn = pl_clear_btn.clone();
         let persist_fn = Rc::clone(&persist_playlist_state);
-        let slot_ref = Rc::clone(&rebuild_slot);
+        let slot_ref = Rc::downgrade(&rebuild_slot);
 
         Rc::new(move || {
             clear_box_children(&list_box);
@@ -435,7 +457,7 @@ pub(super) fn build_playlist_schedule_card(
                 {
                     let sh_u = sh.clone();
                     let persist_u = Rc::clone(&persist_fn);
-                    let slot_u = Rc::clone(&slot_ref);
+                    let slot_u = slot_ref.clone();
                     up_btn.connect_clicked(move |_| {
                         if idx == 0 {
                             return;
@@ -443,7 +465,9 @@ pub(super) fn build_playlist_schedule_card(
                         let moved = sh_u.wp_state.borrow_mut().move_playlist_item(idx, idx - 1);
                         if moved {
                             persist_u();
-                            if let Some(ref f) = *slot_u.borrow() {
+                            if let Some(slot) = slot_u.upgrade()
+                                && let Some(ref f) = *slot.borrow()
+                            {
                                 f();
                             }
                         }
@@ -454,12 +478,14 @@ pub(super) fn build_playlist_schedule_card(
                 {
                     let sh_d = sh.clone();
                     let persist_d = Rc::clone(&persist_fn);
-                    let slot_d = Rc::clone(&slot_ref);
+                    let slot_d = slot_ref.clone();
                     down_btn.connect_clicked(move |_| {
                         let moved = sh_d.wp_state.borrow_mut().move_playlist_item(idx, idx + 1);
                         if moved {
                             persist_d();
-                            if let Some(ref f) = *slot_d.borrow() {
+                            if let Some(slot) = slot_d.upgrade()
+                                && let Some(ref f) = *slot.borrow()
+                            {
                                 f();
                             }
                         }
@@ -523,19 +549,54 @@ pub(super) fn build_playlist_schedule_card(
                     });
                 }
 
-                // Wire Remove from Queue
+                // Wire Remove from Queue (with Undo toast!)
                 {
                     let sh_r = sh.clone();
+                    let coord_r = coord_c.clone();
                     let persist_r = Rc::clone(&persist_fn);
-                    let slot_r = Rc::clone(&slot_ref);
+                    let slot_r = slot_ref.clone();
+                    let removed_entry = entry.clone();
                     remove_btn.connect_clicked(move |_| {
                         let removed = sh_r.wp_state.borrow_mut().remove_playlist_item_at(idx);
                         if removed {
                             persist_r();
-                            if let Some(ref f) = *slot_r.borrow() {
+                            if let Some(slot) = slot_r.upgrade()
+                                && let Some(ref f) = *slot.borrow()
+                            {
                                 f();
                             }
                             sh_r.trigger_gallery_refresh();
+
+                            let toast = libadwaita::Toast::builder()
+                                .title(tr(
+                                    loc,
+                                    "已将该壁纸移出播放队列。",
+                                    "Removed wallpaper from playlist queue.",
+                                ))
+                                .button_label(tr(loc, "撤销", "Undo"))
+                                .timeout(5)
+                                .build();
+                            let sh_undo = sh_r.clone();
+                            let persist_undo = Rc::clone(&persist_r);
+                            let slot_undo = slot_r.clone();
+                            let entry_undo = removed_entry.clone();
+                            toast.connect_button_clicked(move |_| {
+                                {
+                                    let mut st = sh_undo.wp_state.borrow_mut();
+                                    let pos = idx.min(st.playlist.items.len());
+                                    if !st.playlist.items.iter().any(|x| x.path == entry_undo.path) {
+                                        st.playlist.items.insert(pos, entry_undo.clone());
+                                    }
+                                }
+                                persist_undo();
+                                if let Some(slot) = slot_undo.upgrade()
+                                    && let Some(ref f) = *slot.borrow()
+                                {
+                                    f();
+                                }
+                                sh_undo.trigger_gallery_refresh();
+                            });
+                            coord_r.toast_overlay.add_toast(toast);
                         }
                     });
                 }
@@ -552,6 +613,12 @@ pub(super) fn build_playlist_schedule_card(
         })
     };
     *rebuild_slot.borrow_mut() = Some(Rc::clone(&rebuild_queue_list));
+    {
+        let slot_clear = Rc::clone(&rebuild_slot);
+        queue_list_box.connect_destroy(move |_| {
+            *slot_clear.borrow_mut() = None;
+        });
+    }
     rebuild_queue_list();
 
     // Sync queue list when Gallery toggles playlist membership or rescans library
@@ -664,13 +731,20 @@ pub(super) fn build_playlist_schedule_card(
                     {
                         let mut guard = ctrl.lock().await;
                         guard.state_mut().audio = audio_snap;
-                        let _ = guard.save_state();
+                        if let Err(err) = guard.save_state() {
+                            tracing::warn!(%err, "failed saving playlist audio state");
+                        }
                     }
-                    let _ = tokio::time::timeout(
+                    if let Err(err) = tokio::time::timeout(
                         Duration::from_millis(800),
                         IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
                     )
-                    .await;
+                    .await
+                    .map_err(|_| "timeout".to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()))
+                    {
+                        tracing::debug!(%err, "WallpaperReloadDisplay IPC after audio save failed");
+                    }
                 });
             });
         })

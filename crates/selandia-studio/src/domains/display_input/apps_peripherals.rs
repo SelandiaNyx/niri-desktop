@@ -38,7 +38,7 @@ use selandia_sys::{
 };
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, make_pill_button, safe_icon,
+    BadgeKind, DomainCoordinator, build_section_card, confirm_action, make_pill_button, safe_icon,
     set_badge_state, set_pill_active, set_pointer,
 };
 use crate::i18n_helpers::{default_app_role_copy, format_desktop_app_label};
@@ -710,10 +710,10 @@ fn format_ene_status_badge(
             .to_string();
             let tip = match locale {
                 UiLocale::ZhCn => format!(
-                    "已检测到主板 ARGB 控制器 ({path})，请安装 /etc/udev/rules.d/65-selandia-rgb.rules 以授予写入权限。"
+                    "已检测到主板 ARGB 控制器 ({path})，请点击右上角「安装权限规则」一键授予访问权限。"
                 ),
                 UiLocale::EnUs => format!(
-                    "ENE MS-ARGB (0cf2:7750) detected at {path}; install /etc/udev/rules.d/65-selandia-rgb.rules for write access."
+                    "ENE MS-ARGB (0cf2:7750) detected at {path}; click Install udev Rule above for write access."
                 ),
             };
             (BadgeKind::Warn, text, tip)
@@ -760,10 +760,10 @@ fn format_razer_status_badge(
             .to_string();
             let tip = match locale {
                 UiLocale::ZhCn => format!(
-                    "已检测到 Razer 鼠标 ({path})，当前节点受限，请安装 /etc/udev/rules.d/65-selandia-rgb.rules 后重载规则。"
+                    "已检测到 Razer 鼠标 ({path})，当前节点受限，请点击右上角「安装权限规则」一键授权。"
                 ),
                 UiLocale::EnUs => format!(
-                    "Razer mouse detected at {path} (root-only); install /etc/udev/rules.d/65-selandia-rgb.rules for user access."
+                    "Razer mouse detected at {path} (root-only); click Install udev Rule above for user access."
                 ),
             };
             (BadgeKind::Warn, text, tip)
@@ -778,10 +778,10 @@ fn format_razer_status_badge(
             .to_string();
             let tip = match locale {
                 UiLocale::ZhCn => format!(
-                    "当前对 {path} 仅有只读权限，请安装 /etc/udev/rules.d/65-selandia-rgb.rules 以启用配置写入。"
+                    "当前对 {path} 仅有只读权限，请点击右上角「安装权限规则」一键启用写入。"
                 ),
                 UiLocale::EnUs => format!(
-                    "Read-only access on {path}; install /etc/udev/rules.d/65-selandia-rgb.rules for write access."
+                    "Read-only access on {path}; click Install udev Rule above for write access."
                 ),
             };
             (BadgeKind::Warn, text, tip)
@@ -839,8 +839,8 @@ fn format_razer_battery_badge(
 fn razer_udev_permission_hint(locale: UiLocale) -> &'static str {
     tr(
         locale,
-        "设备节点当前仅限管理员访问，安装 /etc/udev/rules.d/65-selandia-rgb.rules 并重新加载规则后即可查看实时电量并应用 DPI、回报率与休眠设置。",
-        "Device node is root-only (0600). Install /etc/udev/rules.d/65-selandia-rgb.rules and reload udev to read live battery and apply DPI, polling rate, and sleep settings.",
+        "设备节点当前写入权限受限，点击上方「安装权限规则」即可通过系统授权一键写入 65-selandia-rgb.rules 并重载 udev。",
+        "Write access to this device node is restricted. Click Install udev Rule above to authorize and apply 65-selandia-rgb.rules automatically.",
     )
 }
 
@@ -1007,6 +1007,40 @@ pub(super) fn build_hardware_rgb_card(
     set_badge_state(&summary_badge, sum_kind, &sum_txt);
     rgb_actions.append(&summary_badge);
 
+    let init_ene = initial
+        .hidraw_devices
+        .as_deref()
+        .and_then(select_ene_argb_device);
+    let init_razer = initial
+        .hidraw_devices
+        .as_deref()
+        .and_then(select_razer_control_device);
+
+    let needs_udev_rule = |ene: Option<AccessStatus>, rz: Option<AccessStatus>| {
+        matches!(
+            ene,
+            Some(AccessStatus::RootOnlyNeedsUdev | AccessStatus::ReadOnly)
+        ) || matches!(
+            rz,
+            Some(AccessStatus::RootOnlyNeedsUdev | AccessStatus::ReadOnly)
+        )
+    };
+    let install_udev_btn =
+        gtk4::Button::with_label(tr(loc, "安装权限规则", "Install udev Rule"));
+    install_udev_btn.add_css_class("nyx-action-primary");
+    install_udev_btn.set_tooltip_text(Some(tr(
+        loc,
+        "通过 Polkit 一键安装 /etc/udev/rules.d/65-selandia-rgb.rules 并重新加载 udev",
+        "Install /etc/udev/rules.d/65-selandia-rgb.rules and reload udev via Polkit",
+    )));
+    install_udev_btn.set_visible(needs_udev_rule(
+        init_ene.map(|d| d.permissions.status),
+        init_razer.map(|d| d.permissions.status),
+    ));
+    install_udev_btn.set_sensitive(!runtime.read_only_mode);
+    set_pointer(&install_udev_btn);
+    rgb_actions.append(&install_udev_btn);
+
     let rescan_btn = gtk4::Button::with_label(tr(loc, "重新扫描", "Rescan"));
     rescan_btn.add_css_class("nyx-pill-btn");
     rescan_btn.set_tooltip_text(Some(tr(
@@ -1017,17 +1051,10 @@ pub(super) fn build_hardware_rgb_card(
     set_pointer(&rescan_btn);
     rgb_actions.append(&rescan_btn);
 
-    let init_ene = initial
-        .hidraw_devices
-        .as_deref()
-        .and_then(select_ene_argb_device);
-    let init_razer = initial
-        .hidraw_devices
-        .as_deref()
-        .and_then(select_razer_control_device);
-
     let ene_dev_path: Rc<RefCell<Option<PathBuf>>> =
         Rc::new(RefCell::new(init_ene.map(|d| d.dev_path.clone())));
+    let ene_access: Rc<Cell<Option<AccessStatus>>> =
+        Rc::new(Cell::new(init_ene.map(|d| d.permissions.status)));
     let razer_dev_path: Rc<RefCell<Option<PathBuf>>> =
         Rc::new(RefCell::new(init_razer.map(|d| d.dev_path.clone())));
     let razer_access: Rc<Cell<Option<AccessStatus>>> =
@@ -1225,11 +1252,16 @@ pub(super) fn build_hardware_rgb_card(
     apply_ene_btn.add_css_class("nyx-action-primary");
     set_pointer(&apply_ene_btn);
 
+    let ene_writable = !runtime.read_only_mode && ene_access.get() == Some(AccessStatus::ReadWrite);
+    sync_theme_btn.set_sensitive(ene_writable);
+    apply_ene_btn.set_sensitive(ene_writable);
     if runtime.read_only_mode {
-        sync_theme_btn.set_sensitive(false);
         sync_theme_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
-        apply_ene_btn.set_sensitive(false);
         apply_ene_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+    } else if ene_access.get() != Some(AccessStatus::ReadWrite) {
+        let udev_tip = razer_udev_permission_hint(loc);
+        sync_theme_btn.set_tooltip_text(Some(udev_tip));
+        apply_ene_btn.set_tooltip_text(Some(udev_tip));
     } else {
         sync_theme_btn.set_tooltip_text(Some(tr(
             loc,
@@ -1338,9 +1370,10 @@ pub(super) fn build_hardware_rgb_card(
         let br_scale = ene_bright_scale.clone();
         let fb_lbl = ene_feedback.clone();
         let apply_b = apply_ene_btn.clone();
+        let ene_acc_c = Rc::clone(&ene_access);
 
         sync_theme_btn.connect_clicked(move |btn| {
-            if rt.read_only_mode {
+            if rt.read_only_mode || ene_acc_c.get() != Some(AccessStatus::ReadWrite) {
                 return;
             }
             let req_mode = m_state.get();
@@ -1372,6 +1405,8 @@ pub(super) fn build_hardware_rgb_card(
             let swatch_done = swatch.clone();
             let hex_done = hex_lbl.clone();
             let br_scale_done = br_scale.clone();
+            let ene_acc_done = Rc::clone(&ene_acc_c);
+            let ro_done = rt.read_only_mode;
 
             coord_c.spawn_scoped(
                 &rt,
@@ -1383,8 +1418,9 @@ pub(super) fn build_hardware_rgb_card(
                     .unwrap_or_else(|e| Err(RgbError::Cli(e.to_string())))
                 },
                 move |res| {
-                    btn_done.set_sensitive(true);
-                    apply_done.set_sensitive(true);
+                    let writable = !ro_done && ene_acc_done.get() == Some(AccessStatus::ReadWrite);
+                    btn_done.set_sensitive(writable);
+                    apply_done.set_sensitive(writable);
                     match res {
                         Ok((theme_colors, plan)) => {
                             c_done.set(theme_colors.accent);
@@ -1435,10 +1471,11 @@ pub(super) fn build_hardware_rgb_card(
         let br_state = Rc::clone(&argb_brightness);
         let c_state = Rc::clone(&argb_color);
         let fb_lbl = ene_feedback;
-        let sync_b = sync_theme_btn;
+        let sync_b = sync_theme_btn.clone();
+        let ene_acc_c = Rc::clone(&ene_access);
 
         apply_ene_btn.connect_clicked(move |btn| {
-            if rt.read_only_mode {
+            if rt.read_only_mode || ene_acc_c.get() != Some(AccessStatus::ReadWrite) {
                 return;
             }
             let mode = m_state.get();
@@ -1458,6 +1495,8 @@ pub(super) fn build_hardware_rgb_card(
             let sync_done = sync_b.clone();
             let fb_done = fb_lbl.clone();
             let coord_done = coord_c.clone();
+            let ene_acc_done = Rc::clone(&ene_acc_c);
+            let ro_done = rt.read_only_mode;
 
             coord_c.spawn_scoped(
                 &rt,
@@ -1469,8 +1508,9 @@ pub(super) fn build_hardware_rgb_card(
                     .unwrap_or_else(|e| Err(RgbError::Cli(e.to_string())))
                 },
                 move |res| {
-                    btn_done.set_sensitive(true);
-                    sync_done.set_sensitive(true);
+                    let writable = !ro_done && ene_acc_done.get() == Some(AccessStatus::ReadWrite);
+                    btn_done.set_sensitive(writable);
+                    sync_done.set_sensitive(writable);
                     match res {
                         Ok(plan) => {
                             let msg = match (plan.mode, loc) {
@@ -1689,11 +1729,16 @@ pub(super) fn build_hardware_rgb_card(
     apply_razer_btn.add_css_class("nyx-action-primary");
     set_pointer(&apply_razer_btn);
 
+    let razer_writable = !runtime.read_only_mode && razer_access.get() == Some(AccessStatus::ReadWrite);
+    read_razer_btn.set_sensitive(razer_writable);
+    apply_razer_btn.set_sensitive(razer_writable);
     if runtime.read_only_mode {
-        read_razer_btn.set_sensitive(false);
         read_razer_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
-        apply_razer_btn.set_sensitive(false);
         apply_razer_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+    } else if razer_access.get() != Some(AccessStatus::ReadWrite) {
+        let udev_tip = razer_udev_permission_hint(loc);
+        read_razer_btn.set_tooltip_text(Some(udev_tip));
+        apply_razer_btn.set_tooltip_text(Some(udev_tip));
     } else {
         read_razer_btn.set_tooltip_text(Some(tr(
             loc,
@@ -1818,6 +1863,7 @@ pub(super) fn build_hardware_rgb_card(
         let read_b = read_razer_btn.clone();
         let apply_b = apply_razer_btn.clone();
         let fb_lbl = razer_feedback.clone();
+        let rz_acc_t = Rc::clone(&razer_access);
         Rc::new(move |show_toast: bool| {
             if rt.read_only_mode {
                 return;
@@ -1831,6 +1877,8 @@ pub(super) fn build_hardware_rgb_card(
             let fb_done = fb_lbl.clone();
             let coord_done = coord_c.clone();
             let apply_ui_done = Rc::clone(&apply_ui);
+            let rz_acc_done = Rc::clone(&rz_acc_t);
+            let ro_done = rt.read_only_mode;
 
             coord_c.spawn_scoped(
                 &rt,
@@ -1840,8 +1888,9 @@ pub(super) fn build_hardware_rgb_card(
                         .unwrap_or_else(|e| Err(RgbError::Cli(e.to_string())))
                 },
                 move |res| {
-                    read_done.set_sensitive(true);
-                    apply_done.set_sensitive(true);
+                    let writable = !ro_done && rz_acc_done.get() == Some(AccessStatus::ReadWrite);
+                    read_done.set_sensitive(writable);
+                    apply_done.set_sensitive(writable);
                     match res {
                         Ok(status) => {
                             apply_ui_done(&status);
@@ -1888,14 +1937,19 @@ pub(super) fn build_hardware_rgb_card(
         let p_state = Rc::clone(&razer_polling);
         let s_state = Rc::clone(&razer_sleep);
         let batt_b = razer_batt_badge.clone();
-        let read_b = read_razer_btn;
+        let read_b = read_razer_btn.clone();
         let fb_lbl = razer_feedback;
+        let spin_apply = dpi_spin;
+        let rz_acc_c = Rc::clone(&razer_access);
 
         apply_razer_btn.connect_clicked(move |btn| {
-            if rt.read_only_mode {
+            if rt.read_only_mode || rz_acc_c.get() != Some(AccessStatus::ReadWrite) {
                 return;
             }
-            let dpi_val = d_state.get().clamp(RAZER_MIN_DPI, RAZER_MAX_DPI);
+            spin_apply.update();
+            let dpi_val = (spin_apply.value_as_int().clamp(i32::from(RAZER_MIN_DPI), i32::from(RAZER_MAX_DPI)) as u16)
+                .clamp(RAZER_MIN_DPI, RAZER_MAX_DPI);
+            d_state.set(dpi_val);
             let poll_val = p_state.get();
             let sleep_val = s_state.get().clamp(RAZER_MIN_IDLE_SECS, RAZER_MAX_IDLE_SECS);
             let cached_path = path_ref.borrow().clone();
@@ -1913,6 +1967,8 @@ pub(super) fn build_hardware_rgb_card(
             let batt_done = batt_b.clone();
             let fb_done = fb_lbl.clone();
             let coord_done = coord_c.clone();
+            let rz_acc_done = Rc::clone(&rz_acc_c);
+            let ro_done = rt.read_only_mode;
 
             coord_c.spawn_scoped(
                 &rt,
@@ -1924,8 +1980,9 @@ pub(super) fn build_hardware_rgb_card(
                     .unwrap_or_else(|e| Err(RgbError::Cli(e.to_string())))
                 },
                 move |res| {
-                    btn_done.set_sensitive(true);
-                    read_done.set_sensitive(true);
+                    let writable = !ro_done && rz_acc_done.get() == Some(AccessStatus::ReadWrite);
+                    btn_done.set_sensitive(writable);
+                    read_done.set_sensitive(writable);
                     match res {
                         Ok(summary) => {
                             if let Some(batt) = summary.battery {
@@ -1976,8 +2033,14 @@ pub(super) fn build_hardware_rgb_card(
         let rz_section = razer_box;
         let empty_section = empty_hw_box;
         let ene_p = Rc::clone(&ene_dev_path);
+        let ene_acc_u = Rc::clone(&ene_access);
         let rz_p = Rc::clone(&razer_dev_path);
         let rz_acc = Rc::clone(&razer_access);
+        let sync_ene_w = sync_theme_btn;
+        let apply_ene_w = apply_ene_btn;
+        let read_rz_w = read_razer_btn;
+        let apply_rz_w = apply_razer_btn;
+        let udev_btn_w = install_udev_btn.clone();
         let read_fn = Rc::clone(&trigger_razer_read);
         let ro_mode = runtime.read_only_mode;
         Rc::new(move |devices: &[HidrawDeviceInfo], auto_read_battery: bool| {
@@ -1986,6 +2049,11 @@ pub(super) fn build_hardware_rgb_card(
 
             let ene = select_ene_argb_device(devices);
             *ene_p.borrow_mut() = ene.map(|d| d.dev_path.clone());
+            let e_acc = ene.map(|d| d.permissions.status);
+            ene_acc_u.set(e_acc);
+            let ene_writable = !ro_mode && e_acc == Some(AccessStatus::ReadWrite);
+            sync_ene_w.set_sensitive(ene_writable);
+            apply_ene_w.set_sensitive(ene_writable);
             let (ek, et, etip) = format_ene_status_badge(ene, loc);
             set_badge_state(&ene_b, ek, &et);
             ene_b.set_tooltip_text(Some(&etip));
@@ -1995,12 +2063,17 @@ pub(super) fn build_hardware_rgb_card(
             *rz_p.borrow_mut() = razer.map(|d| d.dev_path.clone());
             let acc = razer.map(|d| d.permissions.status);
             rz_acc.set(acc);
+            let rz_writable = !ro_mode && acc == Some(AccessStatus::ReadWrite);
+            read_rz_w.set_sensitive(rz_writable);
+            apply_rz_w.set_sensitive(rz_writable);
             let (rk, rt_txt, rtip) = format_razer_status_badge(razer, loc);
             set_badge_state(&rz_b, rk, &rt_txt);
             rz_b.set_tooltip_text(Some(&rtip));
             rz_section.set_visible(razer.is_some());
             empty_section.set_visible(ene.is_none() && razer.is_none());
 
+            udev_btn_w.set_visible(needs_udev_rule(e_acc, acc));
+            udev_btn_w.set_sensitive(!ro_mode);
             udev_h.set_visible(matches!(
                 acc,
                 Some(AccessStatus::RootOnlyNeedsUdev | AccessStatus::ReadOnly)
@@ -2009,11 +2082,82 @@ pub(super) fn build_hardware_rgb_card(
             set_badge_state(&batt_b, bk, &bt);
             batt_b.set_visible(razer.is_some());
 
-            if auto_read_battery && !ro_mode && acc == Some(AccessStatus::ReadWrite) {
+            if auto_read_battery && rz_writable {
                 read_fn(false);
             }
         })
     };
+
+    {
+        let rt = runtime.clone();
+        let coord_c = coord.clone();
+        let apply_probe = Rc::clone(&apply_probe_to_ui);
+        install_udev_btn.connect_clicked(move |btn| {
+            if rt.read_only_mode {
+                return;
+            }
+            let heading = tr(loc, "安装外设 udev 权限规则", "Install Peripheral udev Rule");
+            let body = tr(
+                loc,
+                "通过 Polkit 写入 /etc/udev/rules.d/65-selandia-rgb.rules 并重新加载 udev，使当前登录用户可直接控制主板 ARGB 与 Razer 鼠标。",
+                "Authorize via Polkit to write /etc/udev/rules.d/65-selandia-rgb.rules and reload udev so your user can control ARGB lighting and Razer mouse settings directly.",
+            );
+            let accept = tr(loc, "授权并安装", "Authorize & Install");
+            let btn_c = btn.clone();
+            let rt_c = rt.clone();
+            let coord_cf = coord_c.clone();
+            let apply_cf = Rc::clone(&apply_probe);
+            confirm_action(Some(btn), heading, body, accept, move || {
+                btn_c.set_sensitive(false);
+                let btn_done = btn_c.clone();
+                let rt_done = rt_c.clone();
+                let coord_done = coord_cf.clone();
+                let apply_done = Rc::clone(&apply_cf);
+                coord_cf.spawn_scoped(
+                    &rt_c,
+                    async move {
+                        let res = tokio::task::spawn_blocking(
+                            selandia_sys::hardware_control::install_rgb_udev_rule,
+                        )
+                        .await
+                        .map_err(|e| selandia_sys::SystemOpsError::CommandFailed(e.to_string()))?;
+                        res?;
+                        let devices = tokio::task::spawn_blocking(probe_hidraw_devices)
+                            .await
+                            .unwrap_or_else(|e| Err(RgbError::Cli(e.to_string())))
+                            .map_err(|e| selandia_sys::SystemOpsError::CommandFailed(e.to_string()))?;
+                        Ok::<_, selandia_sys::SystemOpsError>(devices)
+                    },
+                    move |res| {
+                        btn_done.set_sensitive(!rt_done.read_only_mode);
+                        match res {
+                            Ok(devices) => {
+                                apply_done(&devices, true);
+                                coord_done.toast(tr(
+                                    loc,
+                                    "已安装 65-selandia-rgb.rules 并重载 udev，外设控制已解锁。",
+                                    "Installed 65-selandia-rgb.rules and reloaded udev; peripheral controls unlocked.",
+                                ));
+                            }
+                            Err(selandia_sys::SystemOpsError::PermissionDenied(_)) => {
+                                coord_done.toast(tr(
+                                    loc,
+                                    "已取消系统授权，权限规则未更改。",
+                                    "Authorization cancelled; udev rules unchanged.",
+                                ));
+                            }
+                            Err(err) => {
+                                coord_done.toast(&match loc {
+                                    UiLocale::ZhCn => format!("安装 udev 权限规则失败：{err}"),
+                                    UiLocale::EnUs => format!("Failed installing udev rule: {err}"),
+                                });
+                            }
+                        }
+                    },
+                );
+            });
+        });
+    }
 
     {
         let rt = runtime.clone();
@@ -2053,15 +2197,17 @@ pub(super) fn build_hardware_rgb_card(
 
     if initial.hidraw_devices.is_none() {
         let apply_done = Rc::clone(&apply_probe_to_ui);
+        let coord_probe = coord.clone();
         coord.spawn_scoped(
             runtime,
             async move {
-                tokio::task::spawn_blocking(|| probe_hidraw_devices().unwrap_or_default())
+                tokio::task::spawn_blocking(probe_hidraw_devices)
                     .await
-                    .unwrap_or_default()
+                    .unwrap_or_else(|e| Err(RgbError::Cli(e.to_string())))
             },
-            move |devices| {
-                apply_done(&devices, true);
+            move |res| match res {
+                Ok(devices) => apply_done(&devices, true),
+                Err(err) => coord_probe.toast(&format_rgb_error_copy(&err, loc)),
             },
         );
     } else if !runtime.read_only_mode && razer_access.get() == Some(AccessStatus::ReadWrite) {

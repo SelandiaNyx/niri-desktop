@@ -25,14 +25,27 @@ use crate::domains::{
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
+pub(super) enum PickColorErr {
+    Cancelled,
+    Failed(String),
+}
+
+pub(super) fn format_pick_color_error(err: &PickColorErr, loc: UiLocale) -> String {
+    match (err, loc) {
+        (PickColorErr::Cancelled, UiLocale::ZhCn) => "已取消屏幕取色。".to_string(),
+        (PickColorErr::Cancelled, UiLocale::EnUs) => "Color pick cancelled.".to_string(),
+        (PickColorErr::Failed(msg), UiLocale::ZhCn) => format!("屏幕取色失败：{msg}"),
+        (PickColorErr::Failed(msg), UiLocale::EnUs) => format!("Color pick failed: {msg}"),
+    }
+}
+
 pub(super) fn build_ocr_colors_card(
     runtime: &StudioRuntime,
     initial: &StudioInitialData,
     coord: &DomainCoordinator,
     loc: UiLocale,
 ) -> gtk4::Box {
-    let native_capture_available =
-        initial.wallpaper_library.backends.selandia_capture || is_selandia_capture_available();
+    let native_capture_available = initial.wallpaper_library.backends.selandia_capture;
     let has_tesseract = !initial.tesseract_langs.is_empty();
     let has_chi_sim = initial.tesseract_langs.iter().any(|l| l == "chi_sim");
     let ocr_ready = native_capture_available || has_tesseract;
@@ -113,22 +126,56 @@ pub(super) fn build_ocr_colors_card(
     }
     set_pointer(&run_ocr_btn);
 
-    ocr_hdr.append(&ocr_title);
-    if !ocr_ready {
-        let ocr_install_btn = make_pill_button(tr(loc, "前往仓库安装", "Install OCR"), false);
-        ocr_install_btn.set_tooltip_text(Some(tr(
-            loc,
-            "跳转到仓库搜索安装 tesseract 与离线语言包",
-            "Open Repo Search to install tesseract and language packs",
-        )));
+    let ocr_install_btn = make_pill_button(tr(loc, "前往仓库安装", "Install OCR"), false);
+    ocr_install_btn.set_visible(!ocr_ready);
+    ocr_install_btn.set_tooltip_text(Some(tr(
+        loc,
+        "跳转到仓库搜索安装 tesseract 与离线语言包",
+        "Open Repo Search to install tesseract and language packs",
+    )));
+    {
         let coord_ocr = coord.clone();
         ocr_install_btn.connect_clicked(move |_| {
             coord_ocr.navigate_to(selandia_ipc::StudioTab::PackagesSecurity, "pkg-repo-search");
         });
-        ocr_hdr.append(&ocr_install_btn);
     }
+    ocr_hdr.append(&ocr_title);
+    ocr_hdr.append(&ocr_install_btn);
     ocr_hdr.append(&copy_ocr_btn);
     ocr_hdr.append(&run_ocr_btn);
+
+    if !native_capture_available {
+        let badge_p = ocr_lang_badge;
+        let title_p = ocr_title;
+        let run_p = run_ocr_btn.clone();
+        let inst_p = ocr_install_btn;
+        let ro_p = runtime.read_only_mode;
+        coord.spawn_scoped(
+            runtime,
+            async move {
+                tokio::task::spawn_blocking(is_selandia_capture_available)
+                    .await
+                    .unwrap_or(false)
+            },
+            move |cap_ok| {
+                if !cap_ok {
+                    return;
+                }
+                let (bk, bt) = format_ocr_engine_badge(true, has_tesseract, has_chi_sim, loc);
+                set_badge_state(&badge_p, bk, bt);
+                title_p.set_text(tr(
+                    loc,
+                    "离线屏幕识字 OCR (selandia-capture)",
+                    "Offline Screen OCR (selandia-capture)",
+                ));
+                inst_p.set_visible(false);
+                if !ro_p {
+                    run_p.set_sensitive(true);
+                    run_p.set_tooltip_text(None);
+                }
+            },
+        );
+    }
 
     let ocr_scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -301,20 +348,23 @@ pub(super) fn build_ocr_colors_card(
             coord_c.spawn_scoped(
                 &rt,
                 async move {
-                    let (r, g, b) = client
+                    let picked_rgb = client
                         .pick_color()
                         .await
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| "color pick cancelled".to_string())?;
-                    let json_path = default_color_swatches_json_path();
-                    let picked = {
+                        .map_err(|e| PickColorErr::Failed(e.to_string()))?;
+                    let (r, g, b) = picked_rgb.ok_or(PickColorErr::Cancelled)?;
+                    tokio::task::spawn_blocking(move || {
+                        let json_path = default_color_swatches_json_path();
                         let store = StateStore::open_wal(default_state_db_path())
-                            .map_err(|e| e.to_string())?;
-                        record_picked_color_swatch(&store, Some(&json_path), r, g, b, 255)
-                            .map_err(|e| e.to_string())?
-                    };
-                    let list = load_swatches_json(&json_path);
-                    Ok::<_, String>((picked, list))
+                            .map_err(|e| PickColorErr::Failed(e.to_string()))?;
+                        let picked =
+                            record_picked_color_swatch(&store, Some(&json_path), r, g, b, 255)
+                                .map_err(|e| PickColorErr::Failed(e.to_string()))?;
+                        let list = load_swatches_json(&json_path);
+                        Ok::<_, PickColorErr>((picked, list))
+                    })
+                    .await
+                    .map_err(|e| PickColorErr::Failed(e.to_string()))?
                 },
                 move |res| {
                     btn_done.set_sensitive(true);
@@ -333,10 +383,7 @@ pub(super) fn build_ocr_colors_card(
                             });
                         }
                         Err(err) => {
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("屏幕取色失败：{err}"),
-                                UiLocale::EnUs => format!("Color pick failed: {err}"),
-                            };
+                            let msg = format_pick_color_error(&err, loc);
                             st_done.set_text(&msg);
                             coord_done.toast(&msg);
                         }
@@ -497,6 +544,11 @@ mod tests {
                     Ok(())
                 );
             }
+            let cancelled = format_pick_color_error(&PickColorErr::Cancelled, loc);
+            assert_eq!(
+                selandia_design::validate_single_language_copy(d_loc, &cancelled),
+                Ok(())
+            );
         }
     }
 }

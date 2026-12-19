@@ -212,8 +212,8 @@ pub(super) fn build_display_fit_card(
         let seq_ref = Rc::clone(&display_sync_seq);
 
         Rc::new(move |debounce_ms: u64| {
-            sh.notify_selection_changed();
             if rt.read_only_mode {
+                sh.notify_display_fit_changed();
                 return;
             }
             let seq = seq_ref.get().wrapping_add(1);
@@ -221,7 +221,9 @@ pub(super) fn build_display_fit_card(
             let dispatch = {
                 let rt_c = rt.clone();
                 let st_c = Rc::clone(&sh.wp_state);
+                let sh_c = sh.clone();
                 move || {
+                    sh_c.notify_display_fit_changed();
                     let (disp, wp_props) = {
                         let g = st_c.borrow();
                         (
@@ -241,13 +243,20 @@ pub(super) fn build_display_fit_card(
                                     .extra
                                     .insert("wallpaper_properties".to_string(), props);
                             }
-                            let _ = guard.save_state();
+                            if let Err(err) = guard.save_state() {
+                                tracing::warn!(%err, "failed saving wallpaper display fit state");
+                            }
                         }
-                        let _ = tokio::time::timeout(
+                        if let Err(err) = tokio::time::timeout(
                             Duration::from_millis(800),
                             IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
                         )
-                        .await;
+                        .await
+                        .map_err(|_| "timeout".to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()))
+                        {
+                            tracing::debug!(%err, "WallpaperReloadDisplay IPC after fit change failed");
+                        }
                     });
                 }
             };
@@ -661,7 +670,9 @@ pub(super) fn build_scene_engine_card(
                             } else {
                                 guard.state_mut().extra.remove("scene_properties");
                             }
-                            let _ = guard.save_state();
+                            if let Err(err) = guard.save_state() {
+                                tracing::warn!(%err, "failed saving scene engine properties");
+                            }
                         }
                         let _ = tokio::time::timeout(
                             Duration::from_millis(900),
@@ -785,7 +796,9 @@ pub(super) fn build_scene_engine_card(
                     {
                         let mut guard = ctrl.lock().await;
                         guard.state_mut().audio = audio_snap;
-                        let _ = guard.save_state();
+                        if let Err(err) = guard.save_state() {
+                            tracing::warn!(%err, "failed saving scene audio properties");
+                        }
                     }
                     let _ = tokio::time::timeout(
                         Duration::from_millis(800),
@@ -849,13 +862,17 @@ pub(super) fn build_scene_engine_card(
 
     // Track last rendered scene key so display/fit slider drags do not recreate scene widgets.
     let rendered_scene_key: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let props_load_seq = Rc::new(Cell::new(0_u64));
     type ScenePropsRebuilder = Rc<dyn Fn(Option<(&WallpaperItem, &str)>, bool)>;
     let rebuild_scene_props: ScenePropsRebuilder = {
+        let rt_p = runtime.clone();
+        let coord_p = coord.clone();
         let st_ref = Rc::clone(&shared.wp_state);
         let box_w = scene_props_box;
         let item_badge = scene_props_item_badge;
         let reset_btn = reset_scene_props_btn.clone();
         let cache_key = Rc::clone(&rendered_scene_key);
+        let seq_ref = Rc::clone(&props_load_seq);
         let sync_fn = Rc::clone(&persist_scene_and_sync);
 
         Rc::new(move |selected: Option<(&WallpaperItem, &str)>, force: bool| {
@@ -864,6 +881,8 @@ pub(super) fn build_scene_engine_card(
                 return;
             }
             *cache_key.borrow_mut() = next_key;
+            let seq = seq_ref.get().wrapping_add(1);
+            seq_ref.set(seq);
 
             while let Some(child) = box_w.first_child() {
                 box_w.remove(&child);
@@ -906,33 +925,54 @@ pub(super) fn build_scene_engine_card(
             let proj_dir = item
                 .project_dir
                 .as_deref()
-                .unwrap_or(item.media_path.as_path());
-            let defs = parse_scene_properties(proj_dir);
-            if defs.is_empty() {
-                reset_btn.set_visible(false);
-                let hint = gtk4::Label::new(Some(tr(
-                    loc,
-                    "此动态场景未声明额外自定义属性（仍支持上方的底部交互层、鼠标、视差与粒子开关）。",
-                    "This scene declares no extra custom properties (layer, mouse, parallax, and particle toggles above still apply).",
-                )));
-                hint.add_css_class("nyx-caption");
-                hint.set_halign(gtk4::Align::Start);
-                hint.set_wrap(true);
-                hint.set_xalign(0.0);
-                box_w.append(&hint);
-                return;
-            }
-
-            reset_btn.set_visible(true);
+                .unwrap_or(item.media_path.as_path())
+                .to_path_buf();
             let canonical_key = item.canonical_key.clone();
-            let grid = gtk4::Grid::builder()
-                .column_spacing(10)
-                .row_spacing(8)
-                .column_homogeneous(true)
-                .hexpand(true)
-                .build();
-            let mut row_idx: i32 = 0;
-            let mut col_idx: i32 = 0;
+            let seq_chk = Rc::clone(&seq_ref);
+            let box_w = box_w.clone();
+            let reset_btn = reset_btn.clone();
+            let st_ref = Rc::clone(&st_ref);
+            let sync_fn = Rc::clone(&sync_fn);
+
+            // Parse `project.json` off the GTK main thread; discard stale results via `seq_chk`.
+            coord_p.spawn_scoped(
+                &rt_p,
+                async move {
+                    tokio::task::spawn_blocking(move || parse_scene_properties(&proj_dir))
+                        .await
+                        .unwrap_or_default()
+                },
+                move |defs| {
+                    if seq_chk.get() != seq {
+                        return;
+                    }
+                    while let Some(child) = box_w.first_child() {
+                        box_w.remove(&child);
+                    }
+                    if defs.is_empty() {
+                        reset_btn.set_visible(false);
+                        let hint = gtk4::Label::new(Some(tr(
+                            loc,
+                            "此动态场景未声明额外自定义属性（仍支持上方的底部交互层、鼠标、视差与粒子开关）。",
+                            "This scene declares no extra custom properties (layer, mouse, parallax, and particle toggles above still apply).",
+                        )));
+                        hint.add_css_class("nyx-caption");
+                        hint.set_halign(gtk4::Align::Start);
+                        hint.set_wrap(true);
+                        hint.set_xalign(0.0);
+                        box_w.append(&hint);
+                        return;
+                    }
+
+                    reset_btn.set_visible(true);
+                    let grid = gtk4::Grid::builder()
+                        .column_spacing(10)
+                        .row_spacing(8)
+                        .column_homogeneous(true)
+                        .hexpand(true)
+                        .build();
+                    let mut row_idx: i32 = 0;
+                    let mut col_idx: i32 = 0;
 
             for def in defs {
                 let saved_val = st_ref.borrow().scene_property_value(&canonical_key, &def.key);
@@ -1248,6 +1288,8 @@ pub(super) fn build_scene_engine_card(
                 }
             }
             box_w.append(&grid);
+                },
+            );
         })
     };
 

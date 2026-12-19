@@ -71,6 +71,7 @@ pub(super) fn build_quantum_guard_card(
         .unwrap_or(1024);
     let clock_badge = gtk4::Label::new(Some(&format!("{init_q} · {init_rate}Hz")));
     clock_badge.add_css_class("nyx-badge");
+    clock_badge.add_css_class("nyx-tabular");
     in_actions.append(&clock_badge);
 
     let quantum_row = gtk4::FlowBox::builder()
@@ -542,6 +543,7 @@ fn sync_stream_mixer_in_place(
         );
         let app_lbl = gtk4::Label::new(Some(&app_txt));
         app_lbl.add_css_class("nyx-nav-title");
+        app_lbl.add_css_class("nyx-user-content");
         app_lbl.set_halign(gtk4::Align::Start);
         app_lbl.set_hexpand(true);
         configure_ellipsize(&app_lbl, 44);
@@ -645,7 +647,9 @@ fn sync_stream_mixer_in_place(
                 }
                 let audio_c = rt_c.audio.clone();
                 rt_c.tokio_rt.spawn(async move {
-                    let _ = audio_c.set_sink_input_mute(stream_idx, muted).await;
+                    if let Err(err) = audio_c.set_sink_input_mute(stream_idx, muted).await {
+                        tracing::warn!(%err, stream_idx, "failed setting stream mute");
+                    }
                 });
             });
         }
@@ -656,6 +660,7 @@ fn sync_stream_mixer_in_place(
 
         let route_dd_opt = if !sink_refs.is_empty() {
             let route_dd = gtk4::DropDown::from_strings(&sink_refs);
+            route_dd.add_css_class("nyx-user-content");
             route_dd.update_property(&[gtk4::accessible::Property::Label(tr(
                 locale,
                 "输出声卡路由",
@@ -681,7 +686,9 @@ fn sync_stream_mixer_in_place(
                 if let Some(target_sink) = sinks_owned.get(pos).cloned() {
                     let audio_c = rt_c.audio.clone();
                     rt_c.tokio_rt.spawn(async move {
-                        let _ = audio_c.move_sink_input_to_sink(stream_idx, &target_sink).await;
+                        if let Err(err) = audio_c.move_sink_input_to_sink(stream_idx, &target_sink).await {
+                            tracing::warn!(%err, stream_idx, sink = %target_sink, "failed routing audio stream");
+                        }
                     });
                 }
             });

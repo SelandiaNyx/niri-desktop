@@ -814,13 +814,10 @@ pub(super) fn build_quick_controls_card(
             rt.persist_and_broadcast_theme(&snap);
         });
         let weak_btn = tile.btn.downgrade();
-        let badge = tile.badge.clone();
+        let weak_badge = tile.badge.downgrade();
         coord.on_theme_changed(move |cfg| {
-            if let Some(btn) = weak_btn.upgrade() {
-                let t = QuickTileWidgets {
-                    btn,
-                    badge: badge.clone(),
-                };
+            if let (Some(btn), Some(badge)) = (weak_btn.upgrade(), weak_badge.upgrade()) {
+                let t = QuickTileWidgets { btn, badge };
                 render(&t, cfg.mode, cfg.locale);
             }
         });
@@ -858,33 +855,64 @@ pub(super) fn build_quick_controls_card(
             let rt = runtime.clone();
             let tile_c = tile.clone();
             let coord_c = coord.clone();
+            let nl_c = Rc::clone(&nl_state);
             tile.btn.connect_clicked(move |_| {
+                let prev = *nl_c.borrow();
                 let snap = {
-                    let mut s = nl_state.borrow_mut();
+                    let mut s = nl_c.borrow_mut();
                     s.enabled = !s.enabled;
                     *s
                 };
                 render(&tile_c, snap.enabled, snap.kelvin);
                 let sock = rt.socket_path.clone();
-                rt.tokio_rt.spawn(async move {
-                    let _ = write_json_atomic(&state_root_dir().join("night-light.json"), &snap);
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(500),
-                        IpcClient::send_oneshot(
-                            &sock,
-                            DaemonRequest::SetNightLight {
-                                enabled: snap.enabled,
-                                kelvin: Some(u32::from(snap.kelvin)),
-                            },
-                        ),
-                    )
-                    .await;
-                });
-                coord_c.toast(if snap.enabled {
-                    tr(loc, "护眼夜灯已开启。", "Night Light turned on.")
-                } else {
-                    tr(loc, "护眼夜灯已关闭。", "Night Light turned off.")
-                });
+                let coord_done = coord_c.clone();
+                let tile_done = tile_c.clone();
+                let nl_done = Rc::clone(&nl_c);
+                coord_c.spawn_scoped(
+                    &rt,
+                    async move {
+                        let save_res = tokio::task::spawn_blocking(move || {
+                            write_json_atomic(&state_root_dir().join("night-light.json"), &snap)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()));
+                        save_res?;
+                        if let Err(err) = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            IpcClient::send_oneshot(
+                                &sock,
+                                DaemonRequest::SetNightLight {
+                                    enabled: snap.enabled,
+                                    kelvin: Some(u32::from(snap.kelvin)),
+                                },
+                            ),
+                        )
+                        .await
+                        .map_err(|_| "timeout".to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()))
+                        {
+                            tracing::debug!(%err, "SetNightLight IPC failed after save");
+                        }
+                        Ok::<_, String>(snap.enabled)
+                    },
+                    move |res| match res {
+                        Ok(enabled) => coord_done.toast(if enabled {
+                            tr(loc, "护眼夜灯已开启。", "Night Light turned on.")
+                        } else {
+                            tr(loc, "护眼夜灯已关闭。", "Night Light turned off.")
+                        }),
+                        Err(err) => {
+                            *nl_done.borrow_mut() = prev;
+                            render(&tile_done, prev.enabled, prev.kelvin);
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("保存夜灯设置失败：{err}"),
+                                UiLocale::EnUs => format!("Failed saving Night Light: {err}"),
+                            };
+                            coord_done.toast(&msg);
+                        }
+                    },
+                );
             });
         }
     }
@@ -919,59 +947,77 @@ pub(super) fn build_quick_controls_card(
             let rt = runtime.clone();
             let tile_c = tile.clone();
             let coord_c = coord.clone();
-            let perf_state = Rc::new(RefCell::new(initial.user_state.performance.clone()));
+            let mode_done_cell = Rc::clone(&mode_cell);
             tile.btn.connect_clicked(move |_| {
-                let target = if mode_cell.get() == PerfMode::Gaming {
+                let prev = mode_done_cell.get();
+                let target = if prev == PerfMode::Gaming {
                     PerfMode::Balanced
                 } else {
                     PerfMode::Gaming
                 };
-                mode_cell.set(target);
+                mode_done_cell.set(target);
                 render(&tile_c, target);
-                let snap = {
-                    let mut g = perf_state.borrow_mut();
-                    g.mode = target.as_slug().to_string();
-                    if target != PerfMode::Gaming {
-                        g.work_mode = target.as_slug().to_string();
-                    }
-                    g.clone()
-                };
                 let lock = Arc::clone(&rt.perf_write_lock);
                 let sock = rt.socket_path.clone();
                 let orch = Arc::clone(&rt.perf_orchestrator);
-                rt.tokio_rt.spawn(async move {
-                    let _guard = lock.lock().await;
-                    // Read-modify-write from disk so Domain 2 wallpaper gaming toggles are never clobbered.
-                    let perf_path = state_root_dir().join("performance.json");
-                    let mut disk_cfg = selandia_sys::load_user_desktop_state().performance;
-                    let _ = &snap;
-                    disk_cfg.mode = target.as_slug().to_string();
-                    if target != PerfMode::Gaming {
-                        disk_cfg.work_mode = target.as_slug().to_string();
-                    }
-                    let _ = write_json_atomic(&perf_path, &disk_cfg);
-                    let ipc_ok = tokio::time::timeout(
-                        Duration::from_millis(500),
-                        IpcClient::send_oneshot(
-                            &sock,
-                            DaemonRequest::PerfSet {
-                                mode: target,
-                                auto_enabled: None,
-                            },
-                        ),
-                    )
-                    .await
-                    .is_ok_and(|r| r.is_ok());
-                    if !ipc_ok {
-                        let _ = orch.lock().await.apply_mode(target, false).await;
-                    }
-                });
-                let (title, _, _) = perf_mode_copy(target, loc);
-                let msg = match loc {
-                    UiLocale::ZhCn => format!("已切换为{title}模式。"),
-                    UiLocale::EnUs => format!("Switched to {title} mode."),
-                };
-                coord_c.toast(&msg);
+                let coord_done = coord_c.clone();
+                let tile_done = tile_c.clone();
+                let mode_rb = Rc::clone(&mode_done_cell);
+                coord_c.spawn_scoped(
+                    &rt,
+                    async move {
+                        let _guard = lock.lock().await;
+                        // Read-modify-write from disk so Domain 2 wallpaper gaming toggles are never clobbered.
+                        let save_res = tokio::task::spawn_blocking(move || {
+                            let perf_path = state_root_dir().join("performance.json");
+                            let mut disk_cfg = selandia_sys::load_user_desktop_state().performance;
+                            disk_cfg.mode = target.as_slug().to_string();
+                            if target != PerfMode::Gaming {
+                                disk_cfg.work_mode = target.as_slug().to_string();
+                            }
+                            write_json_atomic(&perf_path, &disk_cfg)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()));
+                        save_res?;
+                        let ipc_ok = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            IpcClient::send_oneshot(
+                                &sock,
+                                DaemonRequest::PerfSet {
+                                    mode: target,
+                                    auto_enabled: None,
+                                },
+                            ),
+                        )
+                        .await
+                        .is_ok_and(|r| r.is_ok());
+                        if !ipc_ok {
+                            let _outcome = orch.lock().await.apply_mode(target, false).await;
+                        }
+                        Ok::<_, String>(target)
+                    },
+                    move |res| match res {
+                        Ok(applied) => {
+                            let (title, _, _) = perf_mode_copy(applied, loc);
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("已切换为{title}模式。"),
+                                UiLocale::EnUs => format!("Switched to {title} mode."),
+                            };
+                            coord_done.toast(&msg);
+                        }
+                        Err(err) => {
+                            mode_rb.set(prev);
+                            render(&tile_done, prev);
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("切换性能模式失败：{err}"),
+                                UiLocale::EnUs => format!("Failed switching performance mode: {err}"),
+                            };
+                            coord_done.toast(&msg);
+                        }
+                    },
+                );
             });
         }
     }
@@ -1178,15 +1224,42 @@ pub(super) fn build_quick_controls_card(
             let tile_c = tile.clone();
             let coord_c = coord.clone();
             tile.btn.connect_clicked(move |_| {
-                let next = !dnd.get();
+                let prev = dnd.get();
+                let next = !prev;
                 dnd.set(next);
                 render(&tile_c, next);
-                rt.send_daemon_ipc(DaemonRequest::DoNotDisturbToggle);
-                coord_c.toast(if next {
-                    tr(loc, "勿扰模式已开启。", "Do Not Disturb turned on.")
-                } else {
-                    tr(loc, "勿扰模式已关闭。", "Do Not Disturb turned off.")
-                });
+                let sock = rt.socket_path.clone();
+                let coord_done = coord_c.clone();
+                let tile_done = tile_c.clone();
+                let dnd_done = Rc::clone(&dnd);
+                coord_c.spawn_scoped(
+                    &rt,
+                    async move {
+                        tokio::time::timeout(
+                            Duration::from_millis(600),
+                            IpcClient::send_oneshot(&sock, DaemonRequest::DoNotDisturbToggle),
+                        )
+                        .await
+                        .map_err(|_| tr(loc, "桌面守护响应超时", "Shell daemon timed out").to_string())?
+                        .map_err(|e| e.to_string())
+                    },
+                    move |res| match res {
+                        Ok(_) => coord_done.toast(if next {
+                            tr(loc, "勿扰模式已开启。", "Do Not Disturb turned on.")
+                        } else {
+                            tr(loc, "勿扰模式已关闭。", "Do Not Disturb turned off.")
+                        }),
+                        Err(err) => {
+                            dnd_done.set(prev);
+                            render(&tile_done, prev);
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("切换勿扰模式失败：{err}"),
+                                UiLocale::EnUs => format!("Failed toggling Do Not Disturb: {err}"),
+                            };
+                            coord_done.toast(&msg);
+                        }
+                    },
+                );
             });
         }
     }
@@ -1301,93 +1374,106 @@ pub(super) fn build_quick_controls_card(
             .unwrap_or_else(|| build_cockpit_tile(sig, loc))
     };
 
-    // 1. VPN / WireGuard (`selandia_sys::net_advanced`)
+    // Defer secondary subsystem probes until hydration finishes so cold start never fires
+    // all 8 probes twice within ~500ms; `on_hydrated_once` still fires them if `preserve_active`
+    // keeps Home mounted across hydration (e.g. Ctrl+K open during startup).
     {
-        let tile_w = cockpit_of(CockpitSignal::VpnTunnels);
-        coord.spawn_scoped(
-            runtime,
-            async move {
-                tokio::time::timeout(Duration::from_secs(4), async {
-                    tokio::join!(probe_wireguard_interfaces(), probe_nm_saved_connections())
-                })
-                .await
-                .unwrap_or_default()
-            },
-            move |(wg_ifaces, nm_conns)| {
-                let view = classify_vpn_signal(&wg_ifaces, &nm_conns, loc);
-                apply_cockpit_tile_view(&tile_w, &view);
-            },
-        );
-    }
+        let rt_c = runtime.clone();
+        let coord_c = coord.clone();
+        let vpn_w = cockpit_of(CockpitSignal::VpnTunnels);
+        let proxy_w = cockpit_of(CockpitSignal::SystemProxy);
+        let ec_w = cockpit_of(CockpitSignal::EchoCancel);
+        let timers_w = cockpit_of(CockpitSignal::ActiveTimers);
+        coord.on_hydrated_once(move || {
+            // 1. VPN / WireGuard (`selandia_sys::net_advanced`)
+            {
+                let tile_w = vpn_w;
+                coord_c.spawn_scoped(
+                    &rt_c,
+                    async move {
+                        tokio::time::timeout(Duration::from_secs(4), async {
+                            tokio::join!(probe_wireguard_interfaces(), probe_nm_saved_connections())
+                        })
+                        .await
+                        .unwrap_or_default()
+                    },
+                    move |(wg_ifaces, nm_conns)| {
+                        let view = classify_vpn_signal(&wg_ifaces, &nm_conns, loc);
+                        apply_cockpit_tile_view(&tile_w, &view);
+                    },
+                );
+            }
 
-    // 2. Isolated System Proxy (`selandia_sys::net_advanced`)
-    {
-        let tile_w = cockpit_of(CockpitSignal::SystemProxy);
-        coord.spawn_scoped(
-            runtime,
-            async move {
-                tokio::time::timeout(
-                    Duration::from_secs(2),
-                    tokio::task::spawn_blocking(probe_system_proxy_config),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default()
-            },
-            move |cfg| {
-                let view = classify_proxy_signal(&cfg, loc);
-                apply_cockpit_tile_view(&tile_w, &view);
-            },
-        );
-    }
+            // 2. Isolated System Proxy (`selandia_sys::net_advanced`)
+            {
+                let tile_w = proxy_w;
+                coord_c.spawn_scoped(
+                    &rt_c,
+                    async move {
+                        tokio::time::timeout(
+                            Duration::from_secs(2),
+                            tokio::task::spawn_blocking(probe_system_proxy_config),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default()
+                    },
+                    move |cfg| {
+                        let view = classify_proxy_signal(&cfg, loc);
+                        apply_cockpit_tile_view(&tile_w, &view);
+                    },
+                );
+            }
 
-    // 3. PipeWire WebRTC Echo-Cancel (`selandia_sys::audio_profiles`)
-    {
-        let tile_w = cockpit_of(CockpitSignal::EchoCancel);
-        coord.spawn_scoped(
-            runtime,
-            async move {
-                tokio::time::timeout(Duration::from_secs(4), probe_echo_cancel_status())
-                    .await
-                    .ok()
-            },
-            move |status_opt| {
-                let st = status_opt.unwrap_or(EchoCancelStatus {
-                    conf_installed: false,
-                    conf_path: Default::default(),
-                    module_available: false,
-                    webrtc_aec_available: false,
-                    runtime_node_active: false,
-                    options: Default::default(),
-                    easyeffects: Default::default(),
-                });
-                let view = classify_echo_cancel_signal(&st, loc);
-                apply_cockpit_tile_view(&tile_w, &view);
-            },
-        );
-    }
+            // 3. PipeWire WebRTC Echo-Cancel (`selandia_sys::audio_profiles`)
+            {
+                let tile_w = ec_w;
+                coord_c.spawn_scoped(
+                    &rt_c,
+                    async move {
+                        tokio::time::timeout(Duration::from_secs(4), probe_echo_cancel_status())
+                            .await
+                            .ok()
+                    },
+                    move |status_opt| {
+                        let st = status_opt.unwrap_or(EchoCancelStatus {
+                            conf_installed: false,
+                            conf_path: Default::default(),
+                            module_available: false,
+                            webrtc_aec_available: false,
+                            runtime_node_active: false,
+                            options: Default::default(),
+                            easyeffects: Default::default(),
+                        });
+                        let view = classify_echo_cancel_signal(&st, loc);
+                        apply_cockpit_tile_view(&tile_w, &view);
+                    },
+                );
+            }
 
-    // 4. Active System & User Systemd Timers (`selandia_sys::timers_smart`)
-    {
-        let tile_w = cockpit_of(CockpitSignal::ActiveTimers);
-        coord.spawn_scoped(
-            runtime,
-            async move {
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    tokio::join!(
-                        list_systemd_timers(TimerScope::System),
-                        list_systemd_timers(TimerScope::User)
-                    )
-                })
-                .await
-                .unwrap_or_default()
-            },
-            move |(sys_timers, user_timers)| {
-                let view = classify_timers_signal(&sys_timers, &user_timers, loc);
-                apply_cockpit_tile_view(&tile_w, &view);
-            },
-        );
+            // 4. Active System & User Systemd Timers (`selandia_sys::timers_smart`)
+            {
+                let tile_w = timers_w;
+                coord_c.spawn_scoped(
+                    &rt_c,
+                    async move {
+                        tokio::time::timeout(Duration::from_secs(5), async {
+                            tokio::join!(
+                                list_systemd_timers(TimerScope::System),
+                                list_systemd_timers(TimerScope::User)
+                            )
+                        })
+                        .await
+                        .unwrap_or_default()
+                    },
+                    move |(sys_timers, user_timers)| {
+                        let view = classify_timers_signal(&sys_timers, &user_timers, loc);
+                        apply_cockpit_tile_view(&tile_w, &view);
+                    },
+                );
+            }
+        });
     }
 
     QuickControlsHandles {

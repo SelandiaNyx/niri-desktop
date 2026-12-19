@@ -101,11 +101,11 @@ pub(super) fn build_niri_layout_card(
     tile_body.append(&prop_row);
 
     let gaps_ring_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-    let init_gaps = desktop_cfg.borrow().gaps.clamp(4, 32);
+    let init_gaps = desktop_cfg.borrow().gaps.clamp(0, 32);
     let gaps_lbl = gtk4::Label::new(Some(tr(loc, "窗口间距：", "Window Gaps:")));
     gaps_lbl.set_width_chars(12);
     gaps_lbl.set_xalign(0.0);
-    let gaps_adj = gtk4::Adjustment::new(f64::from(init_gaps), 4.0, 32.0, 4.0, 4.0, 0.0);
+    let gaps_adj = gtk4::Adjustment::new(f64::from(init_gaps), 0.0, 32.0, 1.0, 4.0, 0.0);
     let gaps_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&gaps_adj));
     gaps_scale.add_css_class("nyx-tactile-slider");
     gaps_scale.set_draw_value(false);
@@ -115,8 +115,8 @@ pub(super) fn build_niri_layout_card(
     ])]);
     gaps_scale.set_tooltip_text(Some(tr(
         loc,
-        "调整平铺窗口之间的像素间距 (4px–32px)",
-        "Adjust tiling window gaps in pixels (4px-32px)",
+        "调整平铺窗口之间的像素间距 (0px–32px)",
+        "Adjust tiling window gaps in pixels (0px-32px)",
     )));
     set_pointer(&gaps_scale);
     let gaps_ro = gtk4::Label::new(Some(&format!("{init_gaps}px")));
@@ -126,7 +126,7 @@ pub(super) fn build_niri_layout_card(
         let cfg_ref = Rc::clone(&desktop_cfg);
         let ro = gaps_ro.clone();
         gaps_scale.connect_value_changed(move |sc| {
-            let snapped = ((sc.value() / 4.0).round() as u32 * 4).clamp(4, 32);
+            let snapped = (sc.value().round() as u32).clamp(0, 32);
             cfg_ref.borrow_mut().gaps = snapped;
             ro.set_text(&format!("{snapped}px"));
         });
@@ -274,18 +274,23 @@ pub(super) fn build_niri_layout_card(
             rt.spawn_on_main(
                 async move {
                     let res = snap.save_validated(&root, &target).await;
-                    if res.is_ok()
+                    let reload_err = if res.is_ok()
                         && let Some(c) = niri_c
                     {
-                        let _ = c.action(NiriAction::LoadConfigFile { path: None }).await;
-                    }
-                    res.map_err(|e| e.to_string())
+                        c.action(NiriAction::LoadConfigFile { path: None })
+                            .await
+                            .err()
+                            .map(|e| e.to_string())
+                    } else {
+                        None
+                    };
+                    res.map(|()| reload_err).map_err(|e| e.to_string())
                 },
                 move |res| {
                     btn_done.set_label(tr(loc, "保存布局设置", "Save Layout Settings"));
                     btn_done.set_sensitive(true);
                     match res {
-                        Ok(()) => {
+                        Ok(None) => {
                             let msg = tr(loc, "已保存并校验", "Saved & Validated");
                             set_badge_state(&badge_done, BadgeKind::Ok, msg);
                             badge_done.set_tooltip_text(Some("conf/desktop-settings.kdl"));
@@ -294,6 +299,19 @@ pub(super) fn build_niri_layout_card(
                                 "Niri 布局配置已保存并通过校验。",
                                 "Niri layout settings saved and validated.",
                             ));
+                        }
+                        Ok(Some(reload_err)) => {
+                            let msg = tr(loc, "已保存 · 重载失败", "Saved · Reload Failed");
+                            set_badge_state(&badge_done, BadgeKind::Warn, msg);
+                            badge_done.set_tooltip_text(Some(&reload_err));
+                            coord_done.toast(&match loc {
+                                UiLocale::ZhCn => {
+                                    format!("已保存 desktop-settings.kdl，但实时重载失败：{reload_err}")
+                                }
+                                UiLocale::EnUs => format!(
+                                    "Saved desktop-settings.kdl, but live reload failed: {reload_err}"
+                                ),
+                            });
                         }
                         Err(err) => {
                             let msg = tr(loc, "校验未通过已回滚", "Validation Rolled Back");

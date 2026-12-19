@@ -61,6 +61,9 @@ pub struct ActiveThemeConfig {
     pub opacity_override: Option<f32>,
     pub font_scale: f32,
     pub output_scale: f64,
+    pub ui_font_override: Option<String>,
+    pub mono_font_override: Option<String>,
+    pub mono_size_override: Option<f32>,
     pub resolved: ResolvedTheme,
 }
 
@@ -109,13 +112,19 @@ impl ActiveThemeConfig {
         }
         resolved = resolved.with_icon_theme(app_file.icon_theme.clone());
         let ui_font_ov = (!app_file.font.trim().is_empty() && app_file.font != "Noto Sans CJK SC")
-            .then_some(app_file.font.as_str());
+            .then(|| app_file.font.trim().to_string());
         let mono_font_ov = (!app_file.mono_font.trim().is_empty()
             && app_file.mono_font != "JetBrainsMono Nerd Font")
-            .then_some(app_file.mono_font.as_str());
-        let mono_sz_ov =
-            ((app_file.mono_size - 11.5).abs() > 0.05).then_some(app_file.mono_size as f32);
-        resolved = resolved.with_font_overrides(ui_font_ov, mono_font_ov, mono_sz_ov);
+            .then(|| app_file.mono_font.trim().to_string());
+        let mono_sz_ov = ((app_file.mono_size - 11.5).abs() > 0.05
+            && app_file.mono_size.is_finite()
+            && (6.0..=48.0).contains(&app_file.mono_size))
+        .then_some(app_file.mono_size as f32);
+        resolved = resolved.with_font_overrides(
+            ui_font_ov.as_deref(),
+            mono_font_ov.as_deref(),
+            mono_sz_ov,
+        );
 
         Self {
             preset_id: preset.id.to_string(),
@@ -134,8 +143,34 @@ impl ActiveThemeConfig {
             } else {
                 1.25
             },
+            ui_font_override: ui_font_ov,
+            mono_font_override: mono_font_ov,
+            mono_size_override: mono_sz_ov,
             resolved,
         }
+    }
+
+    /// Update stored UI font override and recompute `self.resolved` (so clearing to `None`
+    /// or the default family restores the active preset's font defaults immediately).
+    pub fn set_ui_font_override(&mut self, family: Option<String>) {
+        self.ui_font_override = family.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty() && trimmed != "Noto Sans CJK SC").then(|| trimmed.to_string())
+        });
+        self.recompute();
+    }
+
+    /// Update stored monospace font/size override and recompute `self.resolved` (so clearing
+    /// to `None` or preset defaults restores the active preset's mono family/size immediately).
+    pub fn set_mono_font_override(&mut self, family: Option<String>, size_pt: Option<f32>) {
+        self.mono_font_override = family.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty() && trimmed != "JetBrainsMono Nerd Font")
+                .then(|| trimmed.to_string())
+        });
+        self.mono_size_override = size_pt
+            .filter(|v| v.is_finite() && (6.0..=48.0).contains(v) && (*v - 11.5).abs() > 0.05);
+        self.recompute();
     }
 
     pub fn recompute(&mut self) {
@@ -159,6 +194,11 @@ impl ActiveThemeConfig {
             resolved = resolved.with_corner_profile(override_profile);
         }
         resolved = resolved.with_icon_theme(prev_icon);
+        resolved = resolved.with_font_overrides(
+            self.ui_font_override.as_deref(),
+            self.mono_font_override.as_deref(),
+            self.mono_size_override,
+        );
         self.preset_id = preset.id.to_string();
         self.resolved = resolved;
     }
@@ -434,16 +474,13 @@ impl StudioRuntime {
         let clock_sync_system_tz = lang_file.clock_sync_system_tz;
         let clock_timezone = if !lang_file.clock_timezone.trim().is_empty() {
             lang_file.clock_timezone.trim().to_string()
+        } else if !system_timezone.trim().is_empty() {
+            system_timezone.trim().to_string()
         } else {
-            "Asia/Shanghai".to_string()
+            "UTC".to_string()
         };
         let mut available_timezones = Vec::with_capacity(4);
-        for tz in [
-            system_timezone.as_str(),
-            clock_timezone.as_str(),
-            "Asia/Shanghai",
-            "UTC",
-        ] {
+        for tz in [system_timezone.as_str(), clock_timezone.as_str(), "UTC"] {
             if !tz.is_empty() && !available_timezones.iter().any(|existing| existing == tz) {
                 available_timezones.push(tz.to_string());
             }
@@ -536,7 +573,7 @@ impl StudioRuntime {
                 orphan_packages: Vec::new(),
                 pacman_cache_bytes: 0,
                 pending_repo_updates: Vec::new(),
-                aur_helper: Some("paru".into()),
+                aur_helper: None,
                 optional_tools,
                 installed_packages: Vec::new(),
             },
@@ -686,7 +723,9 @@ impl StudioRuntime {
         let rail_style = cfg.rail_style;
         let rail_show_telemetry = cfg.rail_show_telemetry;
         let custom_opacity = cfg.opacity_override.is_some();
-        let opacity = cfg.opacity_override.unwrap_or(0.95);
+        let opacity = cfg
+            .opacity_override
+            .unwrap_or(cfg.resolved.elevation.studio_opacity);
         let font_scale = cfg.font_scale;
         let scale = cfg.output_scale;
         let reload_req = cfg.build_reload_theme_request();
@@ -714,19 +753,39 @@ impl StudioRuntime {
             app_cfg.opacity = f64::from(opacity);
             app_cfg.custom_opacity = Some(custom_opacity);
             app_cfg.font_scale = font_scale;
-            let _ = app_cfg.save_to(&app_path);
+            if let Err(err) = app_cfg.save_to(&app_path) {
+                tracing::warn!(?err, path = %app_path.display(), "failed saving appearance.json");
+            }
 
-            let _ = tokio::time::timeout(
+            match tokio::time::timeout(
                 Duration::from_millis(600),
                 IpcClient::send_oneshot(&sock, reload_req),
             )
-            .await;
-            if let Ok(niri) = NiriClient::from_env() {
-                let _ = niri
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => tracing::debug!(?err, "ReloadTheme IPC failed"),
+                Err(_) => tracing::debug!("ReloadTheme IPC timed out"),
+            }
+            if let Ok(niri) = NiriClient::from_env()
+                && let Err(err) = niri
                     .action(selandia_sys::NiriAction::LoadConfigFile { path: None })
-                    .await;
+                    .await
+            {
+                tracing::debug!(?err, "niri LoadConfigFile after theme sync failed");
             }
         });
+    }
+
+    /// Probe existing 9-ecosystem target status asynchronously without mutating files.
+    pub(crate) async fn probe_eco_targets_async() -> Vec<(&'static str, EcoSyncState)> {
+        tokio::task::spawn_blocking(|| {
+            resolve_xdg_theme_targets()
+                .map(|t| evaluate_eco_targets(&t, None))
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// Probe existing 9-ecosystem target status asynchronously without mutating files.
@@ -734,18 +793,7 @@ impl StudioRuntime {
     where
         F: FnOnce(Vec<(&'static str, EcoSyncState)>) + 'static,
     {
-        self.spawn_on_main(
-            async move {
-                tokio::task::spawn_blocking(|| {
-                    resolve_xdg_theme_targets()
-                        .map(|t| evaluate_eco_targets(&t, None))
-                        .unwrap_or_default()
-                })
-                .await
-                .unwrap_or_default()
-            },
-            on_done,
-        );
+        self.spawn_on_main(Self::probe_eco_targets_async(), on_done);
     }
 
     /// Explicitly write all 9-ecosystem theme targets, save `appearance.json`, notify shell,
@@ -768,7 +816,9 @@ impl StudioRuntime {
         let rail_style = cfg.rail_style;
         let rail_show_telemetry = cfg.rail_show_telemetry;
         let custom_opacity = cfg.opacity_override.is_some();
-        let opacity = cfg.opacity_override.unwrap_or(0.95);
+        let opacity = cfg
+            .opacity_override
+            .unwrap_or(cfg.resolved.elevation.studio_opacity);
         let font_scale = cfg.font_scale;
         let scale = cfg.output_scale;
         let reload_req = cfg.build_reload_theme_request();
@@ -799,7 +849,9 @@ impl StudioRuntime {
                     app_cfg.opacity = f64::from(opacity);
                     app_cfg.custom_opacity = Some(custom_opacity);
                     app_cfg.font_scale = font_scale;
-                    let _ = app_cfg.save_to(&app_path);
+                    if let Err(err) = app_cfg.save_to(&app_path) {
+                        tracing::warn!(?err, path = %app_path.display(), "failed saving appearance.json");
+                    }
 
                     evaluate_eco_targets(&targets, write_err.as_deref())
                 })
@@ -837,13 +889,20 @@ impl StudioRuntime {
             let app_path = AppearanceConfigFile::default_path();
             let mut app_cfg = AppearanceConfigFile::load_from(&app_path);
             app_cfg.rail_edge = edge;
-            let _ = app_cfg.save_to(&app_path);
+            if let Err(err) = app_cfg.save_to(&app_path) {
+                tracing::warn!(?err, path = %app_path.display(), "failed saving rail_edge");
+            }
 
-            let _ = tokio::time::timeout(
+            if let Err(err) = tokio::time::timeout(
                 Duration::from_millis(500),
                 IpcClient::send_oneshot(&sock, DaemonRequest::SetDockEdge { edge }),
             )
-            .await;
+            .await
+            .map_err(|_| "timeout".to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()))
+            {
+                tracing::debug!(%err, "SetDockEdge IPC failed");
+            }
         });
     }
 
@@ -863,9 +922,11 @@ impl StudioRuntime {
             let mut app_cfg = AppearanceConfigFile::load_from(&app_path);
             app_cfg.rail_style = style;
             app_cfg.rail_show_telemetry = show_telemetry;
-            let _ = app_cfg.save_to(&app_path);
+            if let Err(err) = app_cfg.save_to(&app_path) {
+                tracing::warn!(?err, path = %app_path.display(), "failed saving rail_style");
+            }
 
-            let _ = tokio::time::timeout(
+            if let Err(err) = tokio::time::timeout(
                 Duration::from_millis(500),
                 IpcClient::send_oneshot(
                     &sock,
@@ -875,7 +936,12 @@ impl StudioRuntime {
                     },
                 ),
             )
-            .await;
+            .await
+            .map_err(|_| "timeout".to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()))
+            {
+                tracing::debug!(%err, "SetRailStyle IPC failed");
+            }
         });
     }
 
@@ -893,13 +959,20 @@ impl StudioRuntime {
             let lang_path = LanguageConfigFile::default_path();
             let mut lang_cfg = LanguageConfigFile::load_from(&lang_path);
             lang_cfg.ui_language = locale.as_code().to_string();
-            let _ = lang_cfg.save_to(&lang_path);
+            if let Err(err) = lang_cfg.save_to(&lang_path) {
+                tracing::warn!(?err, path = %lang_path.display(), "failed saving ui_language");
+            }
 
-            let _ = tokio::time::timeout(
+            if let Err(err) = tokio::time::timeout(
                 Duration::from_millis(500),
                 IpcClient::send_oneshot(&sock, DaemonRequest::SetLocale { locale }),
             )
-            .await;
+            .await
+            .map_err(|_| "timeout".to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()))
+            {
+                tracing::debug!(%err, "SetLocale IPC failed");
+            }
         });
     }
 
@@ -925,9 +998,11 @@ impl StudioRuntime {
             {
                 lang_cfg.clock_timezone = tz.trim().to_string();
             }
-            let _ = lang_cfg.save_to(&lang_path);
+            if let Err(err) = lang_cfg.save_to(&lang_path) {
+                tracing::warn!(?err, path = %lang_path.display(), "failed saving clock timezone");
+            }
 
-            let _ = tokio::time::timeout(
+            if let Err(err) = tokio::time::timeout(
                 Duration::from_millis(500),
                 IpcClient::send_oneshot(
                     &sock,
@@ -937,7 +1012,12 @@ impl StudioRuntime {
                     },
                 ),
             )
-            .await;
+            .await
+            .map_err(|_| "timeout".to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()))
+            {
+                tracing::debug!(%err, "SetClockTimezone IPC failed");
+            }
         });
     }
 
@@ -987,10 +1067,21 @@ impl StudioRuntime {
 }
 
 pub fn write_json_atomic<T: serde::Serialize>(path: &Path, val: &T) -> std::io::Result<()> {
+    use std::io::Write;
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")
     })?;
     fs::create_dir_all(parent)?;
+    // Refuse replacing a symlink target directly in state directories so redirects can't
+    // trick atomic writes into overwriting unrelated files.
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing to write JSON over symlink: {}", path.display()),
+        ));
+    }
     let seq = JSON_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let fname = path
         .file_name()
@@ -998,7 +1089,16 @@ pub fn write_json_atomic<T: serde::Serialize>(path: &Path, val: &T) -> std::io::
         .unwrap_or("state.json");
     let tmp = parent.join(format!(".{fname}.tmp-{}-{seq}", std::process::id()));
     let bytes = serde_json::to_vec_pretty(val).map_err(std::io::Error::other)?;
-    if let Err(err) = fs::write(&tmp, bytes) {
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
@@ -1653,5 +1753,61 @@ mod tests {
                 .opacity_override,
             Some(1.0)
         );
+    }
+
+    #[test]
+    fn active_theme_config_recompute_preserves_font_overrides() {
+        let user_state = UserDesktopState::default();
+        let lang_file = LanguageConfigFile::default();
+        let app_file = AppearanceConfigFile {
+            font: "Inter".into(),
+            mono_font: "Iosevka Term".into(),
+            mono_size: 13.0,
+            font_scale: 1.1,
+            icon_theme: Some("Tela-dark".into()),
+            ..AppearanceConfigFile::default()
+        };
+
+        let mut cfg = ActiveThemeConfig::from_files(&user_state, &app_file, &lang_file, 1.0);
+        assert_eq!(cfg.resolved.ui_sans_family, "Inter");
+        assert_eq!(cfg.resolved.mono_family, "Iosevka Term");
+        assert!((cfg.resolved.mono_size_pt - 14.3).abs() < 0.1);
+        assert_eq!(cfg.resolved.icon_theme_override.as_deref(), Some("Tela-dark"));
+
+        // Toggling mode, eye care, corner profile, or preset must keep all user font overrides.
+        cfg.mode = ColorMode::Light;
+        cfg.eye_care = EyeCareMode::NightWarm;
+        cfg.corner_override = Some(CornerProfile::TechnicalChamfer);
+        cfg.font_scale = 1.0;
+        cfg.recompute();
+
+        assert_eq!(cfg.resolved.ui_sans_family, "Inter");
+        assert_eq!(cfg.resolved.cjk_fallback_family, "Inter");
+        assert_eq!(cfg.resolved.mono_family, "Iosevka Term");
+        assert!((cfg.resolved.mono_size_pt - 13.0).abs() < 0.1);
+        assert_eq!(cfg.resolved.icon_theme_override.as_deref(), Some("Tela-dark"));
+
+        cfg.set_ui_font_override(Some("Cantarell".into()));
+        cfg.recompute();
+        assert_eq!(cfg.resolved.ui_sans_family, "Cantarell");
+        assert_eq!(cfg.resolved.mono_family, "Iosevka Term");
+
+        // Clearing overrides back to `None` must immediately restore preset defaults.
+        let preset_defaults = default_preset().resolve_with_overrides(
+            cfg.mode,
+            cfg.eye_care,
+            cfg.reduced_motion,
+            cfg.opacity_override,
+            Some(cfg.font_scale),
+        );
+        cfg.set_ui_font_override(None);
+        cfg.set_mono_font_override(None, None);
+        assert_eq!(cfg.resolved.ui_sans_family, preset_defaults.ui_sans_family);
+        assert_eq!(
+            cfg.resolved.cjk_fallback_family,
+            preset_defaults.cjk_fallback_family
+        );
+        assert_eq!(cfg.resolved.mono_family, preset_defaults.mono_family);
+        assert!((cfg.resolved.mono_size_pt - preset_defaults.mono_size_pt).abs() < 0.01);
     }
 }

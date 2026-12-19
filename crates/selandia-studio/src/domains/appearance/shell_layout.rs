@@ -6,13 +6,12 @@
 //!   2. Live single-language UI switcher (`简体中文` / `English`) via `coord.request_locale_switch`.
 //!   3. Structural Corner Profile quick switcher (`CornerProfile::ALL`), synchronized with Sub-tab 1.
 //!   4. Interface `Reduced Motion` switch, Niri compositor window/workspace animations switch
-//!      (validated `conf/desktop-settings.kdl`), and frosted surface translucency / Wayland
-//!      `ext-background-effect-v1` blur probe badge.
+//!      (validated `conf/desktop-settings.kdl`), and frosted surface translucency status badge
+//!      (reflecting whether `studio_opacity < 0.99`).
 //! - **Does NOT own**: Theme presets/archetypes (`themes_presets.rs`), system fonts/icons/cursors
 //!   (`fonts_sync.rs`), or identity/account (`identity_account.rs`).
 //! - **Fault-isolation & safety boundaries**: Niri KDL writes are gated via `niri validate -c`;
-//!   Wayland blur capability probe runs asynchronously off the UI thread and degrades cleanly when
-//!   run headless or outside Niri.
+//!   surface translucency badges read resolved theme state locally and degrade cleanly headless.
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -38,15 +37,17 @@ fn format_layout_summary(cfg: &ActiveThemeConfig) -> String {
         .round();
     match cfg.locale {
         UiLocale::ZhCn => format!(
-            "侧栏形态：{} · 停靠：{} · 圆角：{} · 动画：{} · 不透明度：{op_pct:.0}%",
+            "侧栏形态：{} · 遥测岛：{} · 停靠：{} · 圆角：{} · 动画：{} · 不透明度：{op_pct:.0}%",
             cfg.rail_style.label(cfg.locale),
+            if cfg.rail_show_telemetry { "显示" } else { "隐藏" },
             cfg.rail_edge.label(cfg.locale),
             cfg.resolved.corner_profile.label(cfg.locale),
             if cfg.reduced_motion { "减弱" } else { "标准" }
         ),
         UiLocale::EnUs => format!(
-            "Rail: {} · Dock: {} · Corners: {} · Motion: {} · Opacity: {op_pct:.0}%",
+            "Rail: {} · Telemetry: {} · Dock: {} · Corners: {} · Motion: {} · Opacity: {op_pct:.0}%",
             cfg.rail_style.label(cfg.locale),
+            if cfg.rail_show_telemetry { "Shown" } else { "Hidden" },
             cfg.rail_edge.label(cfg.locale),
             cfg.resolved.corner_profile.label(cfg.locale),
             if cfg.reduced_motion { "Reduced" } else { "Standard" }
@@ -426,8 +427,10 @@ pub(super) fn build_shell_layout_card(
                     let mut cfg = DesktopSettingsKdl::load_from(&target)?;
                     cfg.animations_enabled = want;
                     cfg.save_validated(&root, &target).await?;
-                    if let Some(client) = niri_c {
-                        let _ = client.action(NiriAction::LoadConfigFile { path: None }).await;
+                    if let Some(client) = niri_c
+                        && let Err(err) = client.action(NiriAction::LoadConfigFile { path: None }).await
+                    {
+                        tracing::warn!(%err, "niri LoadConfigFile after animations toggle failed");
                     }
                     Ok::<bool, selandia_sys::SystemOpsError>(want)
                 },

@@ -40,7 +40,7 @@ use selandia_sys::{
 };
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, clear_box_children, configure_ellipsize, confirm_destructive,
+    BadgeKind, DomainCoordinator, clear_box_children, configure_ellipsize, confirm_action,
     make_pill_button, safe_icon, set_badge_state, set_pointer,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
@@ -552,7 +552,7 @@ struct HealthCtx {
     coord: DomainCoordinator,
     loc: UiLocale,
     banner: gtk4::Box,
-    summary_trigger: gtk4::Box,
+    summary_trigger: gtk4::Button,
     summary_icon: gtk4::Image,
     summary_lbl: gtk4::Label,
     review_btn: gtk4::Button,
@@ -563,6 +563,8 @@ struct HealthCtx {
     top_target: Rc<Cell<(StudioTab, &'static str)>>,
     sync_health_tile: HealthTileSyncFn,
     refresh_pacnew: Rc<dyn Fn()>,
+    firewall_backend_present: Rc<Cell<Option<bool>>>,
+    last_report: Rc<RefCell<Option<SystemHealthAuditReport>>>,
     busy: Rc<Cell<bool>>,
 }
 
@@ -664,7 +666,33 @@ fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditReport>) {
     }
 
     let (top_target, tile_target) = resolve_health_jump_targets(&issues);
-    let firewall_backend_present = detect_installed_host_firewall().is_some();
+    let has_fw_issue = issues
+        .iter()
+        .any(|i| classify_audit_fix(i) == Some(HomeFix::HostFirewall));
+    // Never invoke synchronous `detect_installed_host_firewall()` (`systemctl is-active`) on the
+    // GTK main thread; reuse cached async probe state or schedule a single off-thread lookup.
+    let firewall_backend_present = match ctx.firewall_backend_present.get() {
+        Some(present) => present,
+        None => {
+            if has_fw_issue {
+                let ctx_fw = ctx.clone();
+                ctx.coord.spawn_scoped(
+                    &ctx.runtime,
+                    async move {
+                        tokio::task::spawn_blocking(|| detect_installed_host_firewall().is_some())
+                            .await
+                            .unwrap_or(false)
+                    },
+                    move |present| {
+                        ctx_fw.firewall_backend_present.set(Some(present));
+                        let rep = ctx_fw.last_report.borrow().clone();
+                        render_health(&ctx_fw, rep.as_ref());
+                    },
+                );
+            }
+            false
+        }
+    };
     let fixable = issues
         .iter()
         .filter(|i| match classify_audit_fix(i) {
@@ -812,13 +840,17 @@ fn rerun_health_audit(ctx: &HealthCtx, toast_on_done: bool) {
     ctx.coord.spawn_scoped(
         &ctx.runtime,
         async move {
-            tokio::time::timeout(Duration::from_secs(8), run_seven_layer_health_audit(&dir))
-                .await
-                .ok()
+            let audit_f =
+                tokio::time::timeout(Duration::from_secs(8), run_seven_layer_health_audit(&dir));
+            let fw_f = tokio::task::spawn_blocking(|| detect_installed_host_firewall().is_some());
+            let (audit_res, fw_res) = tokio::join!(audit_f, fw_f);
+            (audit_res.ok(), fw_res.unwrap_or(false))
         },
-        move |report| {
+        move |(report, fw_present)| {
             ctx_done.busy.set(false);
             ctx_done.rerun_btn.set_sensitive(true);
+            ctx_done.firewall_backend_present.set(Some(fw_present));
+            *ctx_done.last_report.borrow_mut() = report.clone();
             render_health(&ctx_done, report.as_ref());
             if toast_on_done {
                 ctx_done
@@ -835,7 +867,7 @@ fn run_fix(ctx: &HealthCtx, fix: HomeFix, btn: &gtk4::Button) {
     let (heading, body, accept, success) = fix_copy(fix, loc);
     let ctx_c = ctx.clone();
     let btn_c = btn.clone();
-    confirm_destructive(Some(btn), heading, body, accept, move || {
+    confirm_action(Some(btn), heading, body, accept, move || {
         btn_c.set_sensitive(false);
         let ctx_done = ctx_c.clone();
         let btn_done = btn_c.clone();
@@ -852,7 +884,7 @@ fn run_fix(ctx: &HealthCtx, fix: HomeFix, btn: &gtk4::Button) {
                             .and_then(|r| r.map(|_| ()))
                     }
                 };
-                res.map_err(|e| matches!(e, SystemOpsError::PermissionDenied(_)))
+                res
             },
             move |res| {
                 btn_done.set_sensitive(true);
@@ -861,16 +893,18 @@ fn run_fix(ctx: &HealthCtx, fix: HomeFix, btn: &gtk4::Button) {
                         ctx_done.coord.toast(success);
                         rerun_health_audit(&ctx_done, false);
                     }
-                    Err(true) => ctx_done.coord.toast(tr(
+                    Err(SystemOpsError::PermissionDenied(_)) => ctx_done.coord.toast(tr(
                         loc,
                         "已取消系统授权，设置保持不变。",
                         "Authorization cancelled; nothing was changed.",
                     )),
-                    Err(false) => ctx_done.coord.toast(tr(
-                        loc,
-                        "修复未能完成，可前往详情页查看原因。",
-                        "The fix did not complete. Open details to see why.",
-                    )),
+                    Err(err) => {
+                        let msg = match loc {
+                            UiLocale::ZhCn => format!("修复未能完成：{err}"),
+                            UiLocale::EnUs => format!("The fix did not complete: {err}"),
+                        };
+                        ctx_done.coord.toast(&msg);
+                    }
                 }
             },
         );
@@ -902,12 +936,7 @@ pub(super) fn attach_autofix_strips(
     let banner = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     banner.add_css_class("nyx-autofix-banner");
     let banner_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    let summary_trigger = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    summary_trigger.add_css_class("nyx-autofix-trigger");
-    summary_trigger.set_hexpand(true);
-    summary_trigger.set_focusable(true);
-    set_pointer(&summary_trigger);
-
+    let summary_inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     let summary_icon = safe_icon(Some("emblem-ok-symbolic"), "emblem-default-symbolic");
     summary_icon.set_pixel_size(20);
     summary_icon.add_css_class("nyx-autofix-icon");
@@ -917,8 +946,12 @@ pub(super) fn attach_autofix_strips(
     summary_lbl.set_hexpand(true);
     summary_lbl.set_wrap(true);
     summary_lbl.set_xalign(0.0);
-    summary_trigger.append(&summary_icon);
-    summary_trigger.append(&summary_lbl);
+    summary_inner.append(&summary_icon);
+    summary_inner.append(&summary_lbl);
+    let summary_trigger = gtk4::Button::builder().child(&summary_inner).build();
+    summary_trigger.add_css_class("nyx-autofix-trigger");
+    summary_trigger.set_hexpand(true);
+    set_pointer(&summary_trigger);
 
     let review_btn = make_pill_button(tr(loc, "立即查看", "Review Now"), true);
     review_btn.set_valign(gtk4::Align::Center);
@@ -1074,7 +1107,10 @@ pub(super) fn attach_autofix_strips(
             );
         })
     };
-    refresh_pacnew();
+    {
+        let rp = Rc::clone(&refresh_pacnew);
+        coord.on_hydrated_once(move || rp());
+    }
 
     // Wire the 7-layer health strip now that `refresh_pacnew` exists.
     let top_target: Rc<Cell<(StudioTab, &'static str)>> =
@@ -1096,36 +1132,12 @@ pub(super) fn attach_autofix_strips(
         });
     }
     {
-        let click = gtk4::GestureClick::new();
         let target_c = Rc::clone(&top_target);
         let coord_c = coord.clone();
-        click.connect_released(move |gesture, _, x, y| {
-            if let Some(w) = gesture.widget()
-                && x >= 0.0
-                && y >= 0.0
-                && x <= f64::from(w.width())
-                && y <= f64::from(w.height())
-            {
-                let (tab, card) = target_c.get();
-                coord_c.navigate_to(tab, card);
-            }
+        summary_trigger.connect_clicked(move |_| {
+            let (tab, card) = target_c.get();
+            coord_c.navigate_to(tab, card);
         });
-        summary_trigger.add_controller(click);
-        let key_ctrl = gtk4::EventControllerKey::new();
-        let target_k = Rc::clone(&top_target);
-        let coord_k = coord.clone();
-        key_ctrl.connect_key_pressed(move |_, keyval, _, _| {
-            if matches!(
-                keyval,
-                gdk4::Key::Return | gdk4::Key::KP_Enter | gdk4::Key::space
-            ) {
-                let (tab, card) = target_k.get();
-                coord_k.navigate_to(tab, card);
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        });
-        summary_trigger.add_controller(key_ctrl);
     }
 
     let health_ctx = HealthCtx {
@@ -1144,6 +1156,8 @@ pub(super) fn attach_autofix_strips(
         top_target,
         sync_health_tile,
         refresh_pacnew,
+        firewall_backend_present: Rc::new(Cell::new(None)),
+        last_report: Rc::new(RefCell::new(initial.health_audit.clone())),
         busy: Rc::new(Cell::new(false)),
     };
     render_health(&health_ctx, initial.health_audit.as_ref());
@@ -1212,7 +1226,7 @@ pub(super) fn attach_autofix_strips(
             let slot_bg = Rc::clone(&slot_f);
             let btn_bg = btn.clone();
 
-            confirm_destructive(Some(&btn), heading, body, accept, move || {
+            confirm_action(Some(&btn), heading, body, accept, move || {
                 busy_bg.set(true);
                 btn_bg.set_sensitive(false);
 
@@ -1250,11 +1264,13 @@ pub(super) fn attach_autofix_strips(
                                 "已取消系统授权，设置保持不变。",
                                 "Authorization cancelled; nothing was changed.",
                             )),
-                            Err(_) => coord_done.toast(tr(
-                                loc,
-                                "修复未能完成，可前往无线外设电量中心查看详情。",
-                                "The fix did not complete. Open Wireless Device Batteries to inspect details.",
-                            )),
+                            Err(err) => {
+                                let msg = match loc {
+                                    UiLocale::ZhCn => format!("修复未能完成：{err}"),
+                                    UiLocale::EnUs => format!("The fix did not complete: {err}"),
+                                };
+                                coord_done.toast(&msg);
+                            }
                         }
                     },
                 );
@@ -1433,7 +1449,10 @@ pub(super) fn attach_autofix_strips(
         })
     };
     *wireless_refresh_slot.borrow_mut() = Some(Rc::clone(&refresh_wireless));
-    refresh_wireless();
+    {
+        let rw = Rc::clone(&refresh_wireless);
+        coord.on_hydrated_once(move || rw());
+    }
 }
 
 #[cfg(test)]

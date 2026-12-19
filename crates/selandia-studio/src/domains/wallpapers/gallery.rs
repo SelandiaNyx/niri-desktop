@@ -955,7 +955,9 @@ pub(super) fn build_gallery_card(
             rt.tokio_rt.spawn(async move {
                 let mut g = ctrl.lock().await;
                 g.state_mut().rating_filter = rf;
-                let _ = g.save_state();
+                if let Err(err) = g.save_state() {
+                    tracing::warn!(%err, "failed saving wallpaper rating filter");
+                }
             });
         })
     };
@@ -1183,6 +1185,8 @@ pub(super) fn build_gallery_card(
     // Wire `Open Folder`
     {
         let ro = runtime.read_only_mode;
+        let rt_dir = runtime.clone();
+        let coord_dir = coord.clone();
         let status_lbl = insp_status.clone();
         open_dir_btn.connect_clicked(move |_| {
             let dir = default_local_wallpapers_dir();
@@ -1194,27 +1198,51 @@ pub(super) fn build_gallery_card(
                 ));
                 return;
             }
-            let _ = std::fs::create_dir_all(&dir);
-            match std::process::Command::new("xdg-open")
-                .arg(&dir)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                Ok(mut child) => {
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
-                }
-                Err(_) => {
-                    status_lbl.set_text(tr(
-                        loc,
-                        "无法启动文件管理器打开本地壁纸目录。",
-                        "Could not launch file manager for local wallpaper folder.",
-                    ));
-                }
-            }
+            let st_done = status_lbl.clone();
+            coord_dir.spawn_scoped(
+                &rt_dir,
+                async move {
+                    let dir_mk = dir.clone();
+                    tokio::task::spawn_blocking(move || std::fs::create_dir_all(&dir_mk))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()))?;
+                    Ok::<std::path::PathBuf, String>(dir)
+                },
+                move |res| match res {
+                    Ok(dir_ok) => {
+                        let Ok(uri) = glib::filename_to_uri(&dir_ok, None) else {
+                            st_done.set_text(tr(
+                                loc,
+                                "无法构建本地壁纸目录 URI。",
+                                "Could not build local wallpaper folder URI.",
+                            ));
+                            return;
+                        };
+                        if let Err(err) = gio::AppInfo::launch_default_for_uri(
+                            &uri,
+                            None::<&gio::AppLaunchContext>,
+                        ) {
+                            tracing::warn!(%err, "launch_default_for_uri failed for wallpapers dir");
+                            st_done.set_text(tr(
+                                loc,
+                                "无法启动文件管理器打开本地壁纸目录。",
+                                "Could not launch file manager for local wallpaper folder.",
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "failed creating local wallpapers directory");
+                        let msg = match loc {
+                            UiLocale::ZhCn => format!("无法创建本地壁纸目录：{err}"),
+                            UiLocale::EnUs => {
+                                format!("Could not create local wallpaper folder: {err}")
+                            }
+                        };
+                        st_done.set_text(&msg);
+                    }
+                },
+            );
         });
     }
 
@@ -1351,7 +1379,7 @@ pub(super) fn build_gallery_card(
         let rf_e = rf_everyone_btn;
         let rf_q = rf_question_btn;
         let rf_m = rf_mature_btn;
-        let reb = Rc::clone(&rebuild_gallery);
+        let save_rf = Rc::clone(&persist_rating_filter);
         clear_filters_btn.connect_clicked(move |_| {
             chip_ref.set(FilterChip::All);
             limit_ref.set(72);
@@ -1368,7 +1396,7 @@ pub(super) fn build_gallery_card(
             set_pill_active(&rf_q, true);
             set_pill_active(&rf_m, true);
             search_w.set_text("");
-            reb();
+            save_rf();
         });
     }
 
@@ -1621,28 +1649,31 @@ pub(super) fn build_gallery_card(
                     .await
                     .ok()
                     .and_then(Result::ok);
+                    let sel_entry = selandia_sys::WallpaperSelectionEntry {
+                        path: ipc_path.clone(),
+                        mode: if kind == WallpaperKind::Image {
+                            "preview".to_string()
+                        } else {
+                            "live".to_string()
+                        },
+                        fallback: preview_fallback,
+                    };
                     if resp.is_none() {
                         let mut guard = ctrl.lock().await;
-                        guard.state_mut().selection =
-                            Some(selandia_sys::WallpaperSelectionEntry {
-                                path: ipc_path,
-                                mode: if kind == WallpaperKind::Image {
-                                    "preview".to_string()
-                                } else {
-                                    "live".to_string()
-                                },
-                                fallback: preview_fallback,
-                            });
-                        let _ = guard.save_state();
+                        guard.state_mut().selection = Some(sel_entry.clone());
+                        if let Err(err) = guard.save_state() {
+                            tracing::warn!(%err, "failed saving fallback wallpaper selection");
+                        }
                     }
-                    resp
+                    (resp, sel_entry)
                 },
-                move |resp| {
+                move |(resp, sel_entry)| {
                     busy_done.set(false);
                     btn_done.set_sensitive(true);
                     let is_err = matches!(resp, Some(DaemonResponse::Error { .. }));
                     if !is_err {
                         *sh_done.active_applied_key.borrow_mut() = Some(applied_key_done.clone());
+                        sh_done.wp_state.borrow_mut().selection = Some(sel_entry);
                         for (k, (tile_b, _, badge_lbl)) in tw_done.borrow().iter() {
                             let is_cur = k == &applied_key_done;
                             badge_lbl.set_visible(is_cur);

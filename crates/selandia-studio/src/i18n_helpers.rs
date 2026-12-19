@@ -256,44 +256,24 @@ pub fn localize_wallpaper_tags(tags: &[String], locale: UiLocale) -> String {
     }
 }
 
-/// Localize a PipeWire sink/source/stream description strictly per active `UiLocale`.
+/// Return the real PipeWire sink/source description verbatim (falling back to a localized generic
+/// label only when `raw_desc` is empty). Callers displaying this label must tag the widget with
+/// `.nyx-user-content` so strict single-language UI copy auditing preserves real hardware names.
 pub fn localize_audio_device_name(raw_desc: &str, is_input: bool, idx: usize, locale: UiLocale) -> String {
     let trimmed = raw_desc.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
     match locale {
         UiLocale::ZhCn => {
-            if !trimmed.is_empty()
-                && validate_single_language_copy(DesignLocale::ZhCn, trimmed).is_ok()
-            {
-                return trimmed.to_string();
-            }
-            let lower = trimmed.to_ascii_lowercase();
-            if lower.contains("hdmi") || lower.contains("displayport") {
-                format!("HDMI/DP 数字音频 #{}", idx + 1)
-            } else if lower.contains("usb") {
-                if is_input {
-                    format!("USB 麦克风 #{}", idx + 1)
-                } else {
-                    format!("USB 音频输出 #{}", idx + 1)
-                }
-            } else if lower.contains("bluez") || lower.contains("bluetooth") {
-                if is_input {
-                    format!("Bluetooth 无线麦克风 #{}", idx + 1)
-                } else {
-                    format!("Bluetooth 无线耳机 #{}", idx + 1)
-                }
-            } else if is_input {
-                format!("内置高保真麦克风 #{}", idx + 1)
+            if is_input {
+                format!("音频输入 #{}", idx + 1)
             } else {
-                format!("内置高保真扬声器 #{}", idx + 1)
+                format!("音频输出 #{}", idx + 1)
             }
         }
         UiLocale::EnUs => {
-            if !trimmed.is_empty()
-                && !contains_cjk(trimmed)
-                && validate_single_language_copy(DesignLocale::EnUs, trimmed).is_ok()
-            {
-                trimmed.to_string()
-            } else if is_input {
+            if is_input {
                 format!("Audio Input #{}", idx + 1)
             } else {
                 format!("Audio Output #{}", idx + 1)
@@ -302,65 +282,34 @@ pub fn localize_audio_device_name(raw_desc: &str, is_input: bool, idx: usize, lo
     }
 }
 
-/// Localize a PipeWire client stream title strictly per active `UiLocale`.
+/// Return the real PipeWire client stream title verbatim (falling back to a localized PID label
+/// only when `app_name` is empty). Callers displaying this label must tag the widget with
+/// `.nyx-user-content` so strict single-language UI copy auditing preserves real application names.
 pub fn localize_audio_stream_name(app_name: &str, media_name: Option<&str>, pid: Option<u32>, locale: UiLocale) -> String {
+    let app = app_name.trim();
+    if !app.is_empty() {
+        if let Some(m) = media_name.map(str::trim).filter(|s| !s.is_empty()) {
+            return format!("{app} — {m}");
+        }
+        return app.to_string();
+    }
     match locale {
-        UiLocale::ZhCn => {
-            if !app_name.trim().is_empty()
-                && validate_single_language_copy(DesignLocale::ZhCn, app_name.trim()).is_ok()
-            {
-                if let Some(m) = media_name
-                    && !m.trim().is_empty()
-                    && validate_single_language_copy(DesignLocale::ZhCn, m.trim()).is_ok()
-                {
-                    return format!("{} — {}", app_name.trim(), m.trim());
-                }
-                return app_name.trim().to_string();
-            }
-            format!("音频应用流 (PID {})", pid.unwrap_or(0))
-        }
-        UiLocale::EnUs => {
-            if !app_name.trim().is_empty()
-                && !contains_cjk(app_name)
-                && validate_single_language_copy(DesignLocale::EnUs, app_name.trim()).is_ok()
-            {
-                if let Some(m) = media_name
-                    && !m.trim().is_empty()
-                    && !contains_cjk(m)
-                    && validate_single_language_copy(DesignLocale::EnUs, m.trim()).is_ok()
-                {
-                    return format!("{} — {}", app_name.trim(), m.trim());
-                }
-                return app_name.trim().to_string();
-            }
-            format!("Audio Stream (PID {})", pid.unwrap_or(0))
-        }
+        UiLocale::ZhCn => format!("音频应用流 (PID {})", pid.unwrap_or(0)),
+        UiLocale::EnUs => format!("Audio Stream (PID {})", pid.unwrap_or(0)),
     }
 }
 
-/// Localize Wi-Fi SSID or Bluetooth peripheral display name strictly per active `UiLocale`.
+/// Return the real Wi-Fi SSID or Bluetooth peripheral display name verbatim (falling back to a
+/// localized placeholder only when `raw` is empty). Callers displaying this label must tag the
+/// widget with `.nyx-user-content` so strict single-language UI copy auditing preserves real names.
 pub fn sanitize_external_device_label(raw: &str, fallback_zh: &str, fallback_en: &str, idx: usize, locale: UiLocale) -> String {
     let trimmed = raw.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
     match locale {
-        UiLocale::ZhCn => {
-            if !trimmed.is_empty()
-                && validate_single_language_copy(DesignLocale::ZhCn, trimmed).is_ok()
-            {
-                trimmed.to_string()
-            } else {
-                format!("{fallback_zh} #{}", idx + 1)
-            }
-        }
-        UiLocale::EnUs => {
-            if !trimmed.is_empty()
-                && !contains_cjk(trimmed)
-                && validate_single_language_copy(DesignLocale::EnUs, trimmed).is_ok()
-            {
-                trimmed.to_string()
-            } else {
-                format!("{fallback_en} #{}", idx + 1)
-            }
-        }
+        UiLocale::ZhCn => format!("{fallback_zh} #{}", idx + 1),
+        UiLocale::EnUs => format!("{fallback_en} #{}", idx + 1),
     }
 }
 
@@ -975,24 +924,34 @@ mod tests {
         assert_eq!(validate_single_language_copy(DesignLocale::EnUs, &en_tags), Ok(()));
 
         let zh_dev = localize_audio_device_name("USB Audio Device Sink", false, 0, UiLocale::ZhCn);
-        assert_eq!(zh_dev, "USB 音频输出 #1");
-        assert_eq!(validate_single_language_copy(DesignLocale::ZhCn, &zh_dev), Ok(()));
+        assert_eq!(zh_dev, "USB Audio Device Sink");
+        let empty_zh_dev = localize_audio_device_name("  ", false, 0, UiLocale::ZhCn);
+        assert_eq!(empty_zh_dev, "音频输出 #1");
+        assert_eq!(validate_single_language_copy(DesignLocale::ZhCn, &empty_zh_dev), Ok(()));
 
         let en_dev = localize_audio_device_name("未知中文设备", true, 1, UiLocale::EnUs);
-        assert_eq!(en_dev, "Audio Input #2");
-        assert_eq!(validate_single_language_copy(DesignLocale::EnUs, &en_dev), Ok(()));
+        assert_eq!(en_dev, "未知中文设备");
+        let empty_en_dev = localize_audio_device_name("", true, 1, UiLocale::EnUs);
+        assert_eq!(empty_en_dev, "Audio Input #2");
+        assert_eq!(validate_single_language_copy(DesignLocale::EnUs, &empty_en_dev), Ok(()));
 
         let zh_stream = localize_audio_stream_name("Some Random Player", Some("Track"), Some(42), UiLocale::ZhCn);
-        assert_eq!(zh_stream, "音频应用流 (PID 42)");
-        assert_eq!(validate_single_language_copy(DesignLocale::ZhCn, &zh_stream), Ok(()));
+        assert_eq!(zh_stream, "Some Random Player — Track");
+        let empty_zh_stream = localize_audio_stream_name("", None, Some(42), UiLocale::ZhCn);
+        assert_eq!(empty_zh_stream, "音频应用流 (PID 42)");
+        assert_eq!(validate_single_language_copy(DesignLocale::ZhCn, &empty_zh_stream), Ok(()));
 
         let en_stream = localize_audio_stream_name("本地音乐", None, Some(7), UiLocale::EnUs);
-        assert_eq!(en_stream, "Audio Stream (PID 7)");
-        assert_eq!(validate_single_language_copy(DesignLocale::EnUs, &en_stream), Ok(()));
+        assert_eq!(en_stream, "本地音乐");
+        let empty_en_stream = localize_audio_stream_name("  ", None, Some(7), UiLocale::EnUs);
+        assert_eq!(empty_en_stream, "Audio Stream (PID 7)");
+        assert_eq!(validate_single_language_copy(DesignLocale::EnUs, &empty_en_stream), Ok(()));
 
         let zh_ssid = sanitize_external_device_label("MyHomeNetwork", "无线网络", "Wi-Fi", 2, UiLocale::ZhCn);
-        assert_eq!(zh_ssid, "无线网络 #3");
-        assert_eq!(validate_single_language_copy(DesignLocale::ZhCn, &zh_ssid), Ok(()));
+        assert_eq!(zh_ssid, "MyHomeNetwork");
+        let empty_zh_ssid = sanitize_external_device_label("", "无线网络", "Wi-Fi", 2, UiLocale::ZhCn);
+        assert_eq!(empty_zh_ssid, "无线网络 #3");
+        assert_eq!(validate_single_language_copy(DesignLocale::ZhCn, &empty_zh_ssid), Ok(()));
 
         assert_eq!(localize_keychord_badge("XF86AudioMute", UiLocale::ZhCn), "静音键");
         assert_eq!(localize_keybind_category("workspaces", UiLocale::ZhCn), "工作区导航");
