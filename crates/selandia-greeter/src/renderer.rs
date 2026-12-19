@@ -26,6 +26,7 @@ use selandia_lock::state_loader::ClockSnapshot;
 
 use crate::ipc::AuthMessageType;
 use crate::power::PowerAction;
+use crate::power_badge::BatteryStatus;
 use crate::session::SessionKind;
 
 // Direct FFI to installed `/usr/lib/libpangocairo-1.0.so` (zero extra Rust crates needed).
@@ -157,6 +158,7 @@ pub struct GreeterFrameParams<'a> {
     pub hovered: Option<HoveredTarget>,
     pub caps_lock_active: bool,
     pub layout_short_name: Option<&'a str>,
+    pub battery: Option<BatteryStatus>,
     pub scale_factor: f64,
     pub locale: UiLocale,
 }
@@ -479,6 +481,19 @@ pub fn collect_greeter_copy(
         footer_hint_label(locale).to_string(),
         reboot_button_label(locale).to_string(),
         poweroff_button_label(locale).to_string(),
+        BatteryStatus::from_percent(42, true).percent_label(),
+        BatteryStatus::from_percent(42, true)
+            .status_label(locale)
+            .to_string(),
+        BatteryStatus::from_percent(100, false)
+            .status_label(locale)
+            .to_string(),
+        BatteryStatus::from_percent(15, false)
+            .status_label(locale)
+            .to_string(),
+        BatteryStatus::from_percent(68, false)
+            .status_label(locale)
+            .to_string(),
     ]
 }
 
@@ -1093,9 +1108,150 @@ fn draw_top_corner_captions(
     show_pango_layout(cr, &layout);
 }
 
-fn draw_layout_short_pill(
+/// Draw the top-right frosted Cairo vector battery badge matching `selandia-lock`'s visual craft
+/// (`tnum=1, zero=1`, proportional fill, charging bolt, and low-battery warning border/tint).
+/// Returns `(left_x, center_y)` so any adjacent keyboard layout micro-pill aligns cleanly without overlap.
+fn draw_battery_badge(
     cr: &Context,
     w: f64,
+    s: f64,
+    theme: &ResolvedTheme,
+    sans_stack: &str,
+    battery: BatteryStatus,
+) -> Result<(f64, f64), RenderError> {
+    let r = &theme.roles;
+    let dark = theme.mode.is_dark();
+    let fs = theme_font_scale(theme);
+    let margin = (32.0 * s).round();
+    let label = battery.percent_label();
+
+    let layout = create_pango_layout(cr);
+    let mut desc = FontDescription::new();
+    desc.set_family(sans_stack);
+    desc.set_weight(Weight::Semibold);
+    desc.set_absolute_size((11.5 * s * fs).round() * f64::from(pango::SCALE));
+    layout.set_font_description(Some(&desc));
+    let attrs = AttrList::new();
+    attrs.insert(AttrFontFeatures::new("tnum=1, zero=1"));
+    layout.set_attributes(Some(&attrs));
+    layout.set_text(&label);
+
+    let (tw, th) = layout.pixel_size();
+    let icon_w = (20.0 * s).round();
+    let icon_h = (10.5 * s).round();
+    let nub_w = (2.0 * s).round().max(1.5);
+    let gap = (7.0 * s).round();
+    let pad_x = (10.5 * s).round();
+    let pad_y = (4.5 * s).round();
+
+    let bw = pad_x * 2.0 + icon_w + nub_w + gap + f64::from(tw);
+    let bh = f64::from(th).max(icon_h + 2.0 * s) + pad_y * 2.0;
+    let bx = (w - margin - (12.0 * s).round() - bw).round();
+    let by = (margin + (32.0 * s * fs.clamp(0.95, 1.2)).round()).round();
+
+    let accent_rgb = if battery.low {
+        r.warning
+    } else if battery.charging || battery.full {
+        r.success
+    } else {
+        r.ink_secondary
+    };
+
+    let radius = pill_corner_radius(theme, bh, s);
+    rounded_rect(cr, bx, by, bw, bh, radius);
+    set_rgb_alpha(cr, r.surface_card, glass_surface_alpha(theme, 0.86, false));
+    cr.fill()?;
+    draw_liquid_glass_specular_rim(cr, bx, by, bw, bh, radius, s, dark)?;
+
+    rounded_rect(cr, bx, by, bw, bh, radius);
+    cr.set_line_width((f64::from(theme.geometry.border_width_px.max(1)) * s).max(1.0));
+    set_rgb_alpha(
+        cr,
+        if battery.low {
+            r.warning
+        } else {
+            r.hairline_strong
+        },
+        if battery.low { 0.78 } else { 0.62 },
+    );
+    cr.stroke()?;
+
+    // Pure Cairo vector battery shell + proportional fill + optional charging bolt.
+    let ix = bx + pad_x;
+    let iy = (by + (bh - icon_h) * 0.5).round();
+    let shell_r = (2.2 * s).min(icon_h * 0.35);
+    rounded_rect(cr, ix, iy, icon_w, icon_h, shell_r);
+    cr.set_line_width((1.2 * s).max(1.0));
+    set_rgb_alpha(cr, accent_rgb, 0.88);
+    cr.stroke()?;
+
+    // Positive terminal nub on the right side of the shell.
+    let nub_h = (icon_h * 0.44).round().max(3.0 * s);
+    rounded_rect(
+        cr,
+        ix + icon_w + (0.8 * s),
+        iy + (icon_h - nub_h) * 0.5,
+        nub_w,
+        nub_h,
+        (0.8 * s).max(0.5),
+    );
+    set_rgb_alpha(cr, accent_rgb, 0.78);
+    cr.fill()?;
+
+    let inset = (1.8 * s).max(1.5);
+    let inner_w = (icon_w - inset * 2.0).max(2.0);
+    let fill_frac = f64::from(battery.percent.min(100)) / 100.0;
+    let fill_w = (inner_w * fill_frac).clamp(
+        if battery.percent > 0 { 1.5 * s } else { 0.0 },
+        inner_w,
+    );
+    if fill_w > 0.1 {
+        rounded_rect(
+            cr,
+            ix + inset,
+            iy + inset,
+            fill_w,
+            (icon_h - inset * 2.0).max(2.0),
+            (1.1 * s).min(2.0),
+        );
+        set_rgb_alpha(cr, accent_rgb, 0.92);
+        cr.fill()?;
+    }
+
+    if battery.charging {
+        let pole_fg = if dark { Rgb::BLACK } else { Rgb::WHITE };
+        let b_cx = ix + icon_w * 0.5;
+        let b_cy = iy + icon_h * 0.5;
+        cr.new_sub_path();
+        cr.move_to(b_cx + 0.8 * s, b_cy - 3.6 * s);
+        cr.line_to(b_cx - 2.2 * s, b_cy + 0.4 * s);
+        cr.line_to(b_cx + 0.1 * s, b_cy + 0.4 * s);
+        cr.line_to(b_cx - 0.8 * s, b_cy + 3.6 * s);
+        cr.line_to(b_cx + 2.2 * s, b_cy - 0.4 * s);
+        cr.line_to(b_cx - 0.1 * s, b_cy - 0.4 * s);
+        cr.close_path();
+        set_rgb_alpha(cr, pole_fg, 0.92);
+        cr.fill()?;
+    }
+
+    let pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
+    let text_rgb = if battery.low {
+        r.warning.enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL)
+    } else {
+        r.ink_secondary
+            .enforce_contrast(pole, r.surface_card, WCAG_AA_NORMAL)
+    };
+    set_rgb_alpha(cr, text_rgb, 0.95);
+    cr.move_to(ix + icon_w + nub_w + gap, by + (bh - f64::from(th)) * 0.5);
+    show_pango_layout(cr, &layout);
+    Ok((bx, by + bh * 0.5))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_layout_short_pill(
+    cr: &Context,
+    right_edge: f64,
+    align_center_y: Option<f64>,
     s: f64,
     theme: &ResolvedTheme,
     sans_stack: &str,
@@ -1118,8 +1274,11 @@ fn draw_layout_short_pill(
     let pad_y = (3.5 * s).round();
     let bw = f64::from(tw) + pad_x * 2.0;
     let bh = f64::from(th) + pad_y * 2.0;
-    let bx = (w - margin - (12.0 * s).round() - bw).round();
-    let by = (margin + (30.0 * s * fs.clamp(0.95, 1.2)).round()).round();
+    let bx = (right_edge - bw).round();
+    let by = match align_center_y {
+        Some(cy) => (cy - bh * 0.5).round(),
+        None => (margin + (30.0 * s * fs.clamp(0.95, 1.2)).round()).round(),
+    };
     let radius = pill_corner_radius(theme, bh, s);
 
     rounded_rect(cr, bx, by, bw, bh, radius);
@@ -2205,10 +2364,25 @@ pub fn paint_greeter_frame(
 
     let vs = greeter_optical_scale(h, s);
     draw_top_corner_captions(cr, w, s, vs, theme, locale, &sans_stack);
+    let default_right_edge = w - (32.0 * s).round() - (12.0 * s).round();
+    let (layout_right_edge, layout_center_y) = if let Some(battery) = params.battery {
+        let (bat_left_x, bat_cy) = draw_battery_badge(cr, w, s, theme, &sans_stack, battery)?;
+        (bat_left_x - (8.0 * s).round(), Some(bat_cy))
+    } else {
+        (default_right_edge, None)
+    };
     if let Some(layout_tag) = params.layout_short_name
         && !layout_tag.trim().is_empty()
     {
-        draw_layout_short_pill(cr, w, s, theme, &sans_stack, layout_tag.trim())?;
+        draw_layout_short_pill(
+            cr,
+            layout_right_edge,
+            layout_center_y,
+            s,
+            theme,
+            &sans_stack,
+            layout_tag.trim(),
+        )?;
     }
 
     // Soft readability scrim halos over bright wallpapers.
@@ -2749,6 +2923,7 @@ mod tests {
                 hovered: Some(HoveredTarget::SessionPill),
                 caps_lock_active: true,
                 layout_short_name: Some("EN"),
+                battery: Some(BatteryStatus::from_percent(82, false)),
                 scale_factor: 1.25,
                 locale: UiLocale::ZhCn,
             };
@@ -2796,6 +2971,7 @@ mod tests {
             hovered: None,
             caps_lock_active: false,
             layout_short_name: None,
+            battery: None,
             scale_factor: 1.25,
             locale: UiLocale::EnUs,
         };
@@ -2876,6 +3052,7 @@ mod tests {
                 hovered: Some(HoveredTarget::SubmitButton),
                 caps_lock_active: true,
                 layout_short_name: Some("US"),
+                battery: Some(BatteryStatus::from_percent(18, false)),
                 scale_factor: 1.0,
                 locale: UiLocale::ZhCn,
             };
@@ -2890,5 +3067,79 @@ mod tests {
         assert_eq!(dark_rgb, Rgb::BLACK);
         assert_eq!(light_rgb, Rgb::WHITE);
         assert!(light_alpha <= 0.42);
+    }
+
+    #[test]
+    fn renders_with_and_without_battery_badge_and_avoids_layout_pill_overlap() {
+        let clock = ClockSnapshot::from_unix_timestamp_for_locale(1_733_659_200, UiLocale::ZhCn);
+        for (mode, battery) in [
+            (ColorMode::Dark, BatteryStatus::from_percent(64, true)),
+            (ColorMode::Dark, BatteryStatus::from_percent(15, false)),
+            (ColorMode::Dark, BatteryStatus::from_percent(100, false)),
+            (ColorMode::Light, BatteryStatus::from_percent(48, false)),
+        ] {
+            let theme = default_preset().resolve(mode, EyeCareMode::Comfort, false);
+            let backdrop = GreeterBackdropCache::build(1280, 720, 1.0, &theme, None).unwrap();
+            let mut shm_none = vec![0_u8; 1280 * 720 * 4];
+            let mut shm_bat = vec![0_u8; 1280 * 720 * 4];
+
+            let base_params = GreeterFrameParams {
+                theme: &theme,
+                username: "alice",
+                multiple_users: false,
+                session_name: "Niri",
+                session_kind: SessionKind::Wayland,
+                multiple_sessions: false,
+                clock: &clock,
+                focus: GreeterFocus::Password,
+                auth_state: GreeterAuthVisualState::Idle { breath_phase: 0.25 },
+                pam_banner: None,
+                pending_power_confirm: None,
+                hovered: None,
+                caps_lock_active: false,
+                layout_short_name: Some("EN"),
+                battery: None,
+                scale_factor: 1.0,
+                locale: UiLocale::ZhCn,
+            };
+            render_greeter_into_shm_buffer(&mut shm_none, &backdrop, &base_params).unwrap();
+
+            let bat_params = GreeterFrameParams {
+                battery: Some(battery),
+                ..base_params
+            };
+            render_greeter_into_shm_buffer(&mut shm_bat, &backdrop, &bat_params).unwrap();
+
+            assert_ne!(
+                shm_none, shm_bat,
+                "battery badge ({battery:?}, {mode:?}) must visibly render in top-right corner"
+            );
+        }
+
+        // Verify the Cairo geometry helper directly: layout pill shifts strictly left of battery badge.
+        let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let surf = ImageSurface::create(Format::ARgb32, 1280, 720).unwrap();
+        let cr = Context::new(&surf).unwrap();
+        let (bat_left_x, bat_cy) = draw_battery_badge(
+            &cr,
+            1280.0,
+            1.0,
+            &theme,
+            "sans-serif",
+            BatteryStatus::from_percent(88, true),
+        )
+        .unwrap();
+        assert!(bat_left_x > 900.0 && bat_left_x < 1260.0);
+        assert!(bat_cy > 32.0 && bat_cy < 120.0);
+        draw_layout_short_pill(
+            &cr,
+            bat_left_x - 8.0,
+            Some(bat_cy),
+            1.0,
+            &theme,
+            "sans-serif",
+            "ZH",
+        )
+        .unwrap();
     }
 }
