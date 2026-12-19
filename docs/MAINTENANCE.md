@@ -10,7 +10,7 @@
 
 ```bash
 ./check.sh --config         # <2s 完成 config.kdl（含无本地文件全新克隆）+ preview.kdl（禁用 recent-windows）+ custom-{window-rules,binds}.kdl + local.kdl + niri-greeter.kdl 校验、FileChooser=gtk;、5/5 悬浮岛规则对等、packages.txt ↔ bootstrap.sh 一致、块注释感知键位去重 (147)、0 Python、10 脚本 shellcheck、hostile-path systemd-analyze 及无损脚本自检矩阵
-./check.sh --tests          # clippy -D warnings + 12-crate 全工作区 590 项测试 + 全部 7 个原生组件 --self-test（lock / shell / wallpaperd / greeter / capture / rgb / studio）
+./check.sh --tests          # clippy -D warnings + 12-crate 全工作区 592 项测试 + 全部 7 个原生组件 --self-test（lock / shell / wallpaperd / greeter / capture / rgb / studio）
 ./control.sh repair         # install 的等价修复别名（重建链接与用户单元并刷新渲染守护）
 ./control.sh status         # 检查全部 8 个 ~/.local/bin 软链接与源码过期状态、systemd 单元模板漂移、可选工具及系统级 cutover 状态
 ./control.sh print-cutover  # 仅只读核查可选系统级文件（greeter、udev 规则、greetd、snapper drop-in、THP tmpfiles）与扩展 drop-in（ZRAM 50-selandia.conf、99-selandia-studio.conf、BT Experimental）并打印手动 sudo 指引

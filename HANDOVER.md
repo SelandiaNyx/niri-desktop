@@ -80,8 +80,8 @@ Selandia Nyx 采用 **12 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库
 - **`portals/niri-portals.conf`**：显式固定 `org.freedesktop.impl.portal.FileChooser=gtk;`，确保无 Nautilus 的 `minimal` 安装同样拥有可用文件选择器。
 - **`niri/scripts/`、`tools/`、`bootstrap.sh`、`control.sh`、`check.sh`**：
   - 全套 **10 个**纯 Bash/POSIX 脚本（含共享 GPU 拓扑分类库 **`tools/lib-gpu-topology.sh`**，被 `tools/niri-render-guard.sh` 与 `niri/scripts/gpu-run` 共同 `source`；`gpu-run` 对专有 NVIDIA PRIME offload 省略 `DRI_PRIME`），通过 `bash -n` 与 `shellcheck --severity=warning` 零警告门禁；`control.sh` 修复了 Bash 5.3 `patsub_replacement` 单元渲染问题并支持 `repair` 别名与扩展版 `print-cutover`（含 `zram-generator.conf.d/50-selandia.conf`、`99-selandia-studio.conf`、Bluetooth `Experimental = true`）。
-- **Wave 3A/3B 加固与当前验证基线 (`d995301`)**：
-  - 全工作区 **`590` passed / `0` failed**（`capture 14, ctl 27, design 36, greeter 20, ipc 13, lock 26, rgb 9, shell 56, studio 117, sys 240, wallpaperd 15, wayland 17`）；`check.sh --config`、`clippy -D warnings` 与 7 端 `--self-test` 全绿。
+- **Wave 3A/3B 加固与当前验证基线 (`f2f01e9`)**：
+  - 全工作区 **`592` passed / `0` failed**（`capture 14, ctl 27, design 36, greeter 20, ipc 13, lock 26, rgb 9, shell 58 [56 lib + 2 integration], studio 117, sys 240, wallpaperd 15, wayland 17`）；`check.sh --config`、`clippy -D warnings` 与 7 端 `--self-test` 全绿（3 轮隔离 Chaos Monkey 基准测于 `d995301`）。
   - 真实 Wi-Fi SSID、蓝牙设备名与音频设备名在 Studio 中统一标记 `.nyx-user-content` 原样保留，兼顾真实可读性与单语审计门禁。
   - 隔离 3 轮 Chaos Monkey 实测：`3821 ops / 3619 ms`、`p50=90 us`、`p99=2806 us` (`2.81 ms`)、`max=12004 us` (`12.00 ms`)、`RSS delta=+6868 KiB`、`FD delta=-4`、`24/24` 畸形 IPC 探测与 `22/22` `OpenStudioCard` 探测通过、`0` GTK/Niri 警告。
 
