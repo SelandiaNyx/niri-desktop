@@ -6,45 +6,48 @@
 //!   exists — auto-hidden on legacy BIOS systems per `AGENTS.md` Rule 1).
 //! - Displays a live tabular (`/proc/uptime`) uptime micro-badge refreshed only on open (0% CPU
 //!   when closed).
-//! - Probes active `shutdown` / `sleep` blockers via read-only `systemd-inhibit` off-thread
-//!   (`gio::spawn_blocking`) with `env_clear()`, `<= 1.5s` timeout + process-group `SIGKILL` reap,
-//!   and `<= 32 KiB` output cap; displays a subtle amber banner with `.nyx-user-content` on dynamic
-//!   app/reason text, and hides gracefully when absent or idle.
+//! - Coordinates off-thread `systemd-inhibit` probing (`gio::spawn_blocking`) via [`inhibitors`],
+//!   rendering a subtle amber banner with `.nyx-user-content` on dynamic app/reason text and
+//!   hiding gracefully when absent or idle.
 //! - Provides a cancelable `3s -> 2s -> 1s` visual countdown confirmation with progress bar and
 //!   explicit Cancel button (`Esc` or click aborts cleanly and tears down the timer; 0 timers when
 //!   closed or idle).
 //!
 //! Explicit non-responsibilities / isolation:
+//! - Pure `/proc/uptime`, EFI probe, inhibitor parser, `resolve_system_bin`, bounded command
+//!   runner, and countdown state machine live in [`inhibitors`].
 //! - Does NOT modify `state.rs`, `dbus_bridge.rs`, CSS sheets, or system configuration files.
 //! - Executes `systemctl reboot --firmware-setup` only after confirmation (zero `sudo`), and
 //!   skips it completely in `ephemeral` mode.
 //! - Reuses existing GTK 4.12 `.nyx-*` design classes and preserves strict single-language
 //!   `ZhCn` / `EnUs` UI copy.
 
+mod inhibitors;
+#[cfg(test)]
+mod tests;
+
 use std::cell::{Cell, RefCell};
-use std::io::Read;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use selandia_design::tr;
 use selandia_ipc::{ShellSurface, SurfaceAction, UiLocale};
-use serde::Deserialize;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::state::{PowerActionKind, ShellModel, UiEvent};
 use crate::surfaces::{init_layer_window, install_reliable_focus_grab, trigger_reliable_focus_grab};
 
+use inhibitors::{
+    CountdownState, CountdownTick, EFI_FIRMWARE_PATH, PROC_UPTIME_PATH, PowerInhibitor,
+    fetch_inhibitors_bounded, format_inhibitor_banner, format_uptime_localized,
+    has_efi_firmware_at, parse_proc_uptime_secs, trigger_uefi_firmware_reboot,
+};
+
 const MAX_CARDS: usize = 6;
 const UEFI_CARD_IDX: usize = 5;
-const PROC_UPTIME_PATH: &str = "/proc/uptime";
-const EFI_FIRMWARE_PATH: &str = "/sys/firmware/efi";
-const INHIBITOR_TIMEOUT: Duration = Duration::from_millis(1_500);
-const INHIBITOR_MAX_BYTES: usize = 32 * 1024;
-const UEFI_REBOOT_TIMEOUT: Duration = Duration::from_millis(4_000);
 const LOGOUT_DISARM_SECS: u64 = 5;
 pub(crate) const DESTRUCTIVE_COUNTDOWN_SECS: u8 = 3;
 
@@ -109,75 +112,6 @@ impl PowerEntry {
 
     pub(crate) fn index(self) -> usize {
         Self::ALL.iter().position(|e| *e == self).unwrap_or(0)
-    }
-}
-
-/// Active `block` / `block-weak` systemd inhibitor affecting `shutdown` or `sleep`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PowerInhibitor {
-    pub who: String,
-    pub comm: String,
-    pub what: String,
-    pub why: String,
-    pub mode: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct JsonInhibitorRow {
-    #[serde(default)]
-    who: String,
-    #[serde(default)]
-    comm: String,
-    #[serde(default)]
-    what: String,
-    #[serde(default)]
-    why: String,
-    #[serde(default)]
-    mode: String,
-}
-
-/// Result of advancing a destructive countdown by 1 second.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum CountdownTick {
-    Running { remaining_secs: u8, fraction: f64 },
-    Complete,
-}
-
-/// Pure, GLib-free countdown state machine (`3 -> 2 -> 1 -> Complete`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CountdownState {
-    total_secs: u8,
-    remaining_secs: u8,
-}
-
-impl CountdownState {
-    pub(crate) const fn new(total_secs: u8) -> Self {
-        let clamped = if total_secs == 0 { 1 } else { total_secs };
-        Self {
-            total_secs: clamped,
-            remaining_secs: clamped,
-        }
-    }
-
-    pub(crate) const fn remaining_secs(self) -> u8 {
-        self.remaining_secs
-    }
-
-    pub(crate) fn fraction(self) -> f64 {
-        (f64::from(self.remaining_secs) / f64::from(self.total_secs)).clamp(0.0, 1.0)
-    }
-
-    pub(crate) fn tick(&mut self) -> CountdownTick {
-        if self.remaining_secs <= 1 {
-            self.remaining_secs = 0;
-            CountdownTick::Complete
-        } else {
-            self.remaining_secs -= 1;
-            CountdownTick::Running {
-                remaining_secs: self.remaining_secs,
-                fraction: self.fraction(),
-            }
-        }
     }
 }
 
@@ -263,9 +197,10 @@ impl PowerShared {
         let count = self.visible_count();
         let sel = self.selected_idx.get().min(count.saturating_sub(1));
         self.selected_idx.set(sel);
-        let confirming = self.confirming_entry.get().filter(|e| {
-            uefi || !matches!(e, PowerEntry::UefiFirmware)
-        });
+        let confirming = self
+            .confirming_entry
+            .get()
+            .filter(|e| uefi || !matches!(e, PowerEntry::UefiFirmware));
         let countdown = self.countdown_state.get();
 
         for (i, card) in self.cards.iter().enumerate() {
@@ -289,17 +224,15 @@ impl PowerShared {
         if let Some(entry) = confirming {
             let num = entry.index() + 1;
             if entry.uses_countdown() {
-                let state = countdown.unwrap_or_else(|| CountdownState::new(DESTRUCTIVE_COUNTDOWN_SECS));
+                let state =
+                    countdown.unwrap_or_else(|| CountdownState::new(DESTRUCTIVE_COUNTDOWN_SECS));
                 self.confirm_label
                     .set_text(&format_countdown_prompt(entry, state.remaining_secs(), loc));
                 self.confirm_progress.set_value(state.fraction());
                 self.confirm_progress.set_visible(true);
             } else {
                 let txt = match loc {
-                    UiLocale::ZhCn => format!(
-                        "请再次按 {num} 或 Enter 确认{}",
-                        entry.title(loc)
-                    ),
+                    UiLocale::ZhCn => format!("请再次按 {num} 或 Enter 确认{}", entry.title(loc)),
                     UiLocale::EnUs => format!(
                         "Press {num} / [{}] or Enter again to confirm {}",
                         entry.key_badge(),
@@ -337,7 +270,8 @@ impl PowerShared {
         self.cancel_timer();
         self.confirming_entry.set(None);
         // Bump generation so any in-flight inhibitor probe finishes silently after close.
-        self.inhibitor_gen.set(self.inhibitor_gen.get().wrapping_add(1));
+        self.inhibitor_gen
+            .set(self.inhibitor_gen.get().wrapping_add(1));
         let _ = self.ui_tx.send(UiEvent::Surface {
             surface: ShellSurface::PowerMenu,
             action: SurfaceAction::Close,
@@ -904,208 +838,6 @@ impl PowerOverlaySurface {
     }
 }
 
-/// Returns `true` when the kernel exposes a UEFI firmware directory at `path`.
-/// Uses pure filesystem inspection so legacy BIOS machines gracefully hide the UEFI entry.
-pub(crate) fn has_efi_firmware_at(path: &Path) -> bool {
-    path.is_dir()
-}
-
-/// Parses integer uptime seconds from Linux `/proc/uptime` content (e.g. `"172860.87 3937100.81"`).
-/// Avoids floating-point rounding by validating and parsing integer digits directly.
-pub(crate) fn parse_proc_uptime_secs(raw: &str) -> Option<u64> {
-    let first = raw.split_whitespace().next()?;
-    if first.is_empty() {
-        return None;
-    }
-    let (int_part, frac_part) = match first.split_once('.') {
-        Some((i, f)) => (i, Some(f)),
-        None => (first, None),
-    };
-    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    if let Some(frac) = frac_part
-        && (frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return None;
-    }
-    int_part.parse::<u64>().ok()
-}
-
-/// Formats uptime seconds into strict single-language copy with compact tabular layout.
-pub(crate) fn format_uptime_localized(secs: u64, locale: UiLocale) -> String {
-    let days = secs / 86_400;
-    let hours = (secs % 86_400) / 3_600;
-    let mins = (secs % 3_600) / 60;
-    match locale {
-        UiLocale::ZhCn => {
-            if days > 0 {
-                format!("已运行 {days}天 {hours:02}时 {mins:02}分")
-            } else if hours > 0 {
-                format!("已运行 {hours}时 {mins:02}分")
-            } else if mins > 0 {
-                format!("已运行 {mins}分")
-            } else {
-                "已运行 不足 1 分".to_string()
-            }
-        }
-        UiLocale::EnUs => {
-            if days > 0 {
-                format!("Up {days}d {hours:02}h {mins:02}m")
-            } else if hours > 0 {
-                format!("Up {hours}h {mins:02}m")
-            } else if mins > 0 {
-                format!("Up {mins}m")
-            } else {
-                "Up <1m".to_string()
-            }
-        }
-    }
-}
-
-fn is_blocking_mode(mode: &str) -> bool {
-    matches!(mode, "block" | "block-weak")
-}
-
-fn is_known_inhibit_what(what: &str) -> bool {
-    !what.is_empty()
-        && what.split(':').all(|tok| {
-            matches!(
-                tok,
-                "shutdown"
-                    | "sleep"
-                    | "idle"
-                    | "handle-power-key"
-                    | "handle-suspend-key"
-                    | "handle-hibernate-key"
-                    | "handle-lid-switch"
-                    | "handle-reboot-key"
-            )
-        })
-}
-
-fn blocks_shutdown_or_sleep(what: &str) -> bool {
-    what.split(':')
-        .any(|tok| matches!(tok, "shutdown" | "sleep"))
-}
-
-/// Parses `systemd-inhibit --list --no-legend --no-pager` output in either JSON (`--json=short`,
-/// systemd >= 255) or plain columnar text format (older systemd fallback).
-///
-/// Only active `block` / `block-weak` locks affecting `shutdown` or `sleep` are returned; routine
-/// `delay` locks (e.g. NetworkManager / UPower / Chrome) and `handle-power-key` hooks are ignored.
-pub(crate) fn parse_inhibitors_output(raw: &str) -> Vec<PowerInhibitor> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-
-    if trimmed.starts_with('[') {
-        let Ok(rows) = serde_json::from_str::<Vec<JsonInhibitorRow>>(trimmed) else {
-            return Vec::new();
-        };
-        return rows
-            .into_iter()
-            .filter(|r| is_blocking_mode(&r.mode) && blocks_shutdown_or_sleep(&r.what))
-            .map(|r| PowerInhibitor {
-                who: r.who.trim().to_string(),
-                comm: r.comm.trim().to_string(),
-                what: r.what.trim().to_string(),
-                why: r.why.trim().to_string(),
-                mode: r.mode.trim().to_string(),
-            })
-            .collect();
-    }
-
-    let mut out = Vec::new();
-    for line in trimmed.lines() {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        // Minimum: WHO UID USER PID COMM WHAT WHY MODE (8 tokens).
-        if tokens.len() < 8 {
-            continue;
-        }
-        let mode_idx = tokens.len() - 1;
-        let mode = tokens[mode_idx];
-        if !is_blocking_mode(mode) {
-            continue;
-        }
-        // Anchor on `(UID, USER, PID, COMM, WHAT)` so multi-word `WHO` and `WHY` parse cleanly.
-        let mut matched = None;
-        for uid_idx in 1..mode_idx.saturating_sub(4) {
-            let what_idx = uid_idx + 4;
-            if what_idx >= mode_idx {
-                break;
-            }
-            let uid_ok = tokens[uid_idx].parse::<u32>().is_ok();
-            let pid_ok = tokens[uid_idx + 2].parse::<u32>().is_ok();
-            if uid_ok && pid_ok && is_known_inhibit_what(tokens[what_idx]) {
-                matched = Some(uid_idx);
-                break;
-            }
-        }
-        let Some(uid_idx) = matched else {
-            continue;
-        };
-        let what = tokens[uid_idx + 4];
-        if !blocks_shutdown_or_sleep(what) {
-            continue;
-        }
-        let who = tokens[..uid_idx].join(" ");
-        let comm = tokens[uid_idx + 3].to_string();
-        let why = tokens[uid_idx + 5..mode_idx].join(" ");
-        out.push(PowerInhibitor {
-            who,
-            comm,
-            what: what.to_string(),
-            why,
-            mode: mode.to_string(),
-        });
-    }
-    out
-}
-
-/// Splits inhibitor banner copy into a strict single-language prefix and a dynamic detail string
-/// (tagged `.nyx-user-content` in the widget tree).
-pub(crate) fn format_inhibitor_banner(
-    inhibitors: &[PowerInhibitor],
-    locale: UiLocale,
-) -> (String, String) {
-    let count = inhibitors.len();
-    let prefix = match (count, locale) {
-        (1, UiLocale::ZhCn) => "检测到活跃阻塞：".to_string(),
-        (n, UiLocale::ZhCn) => format!("检测到 {n} 项活跃阻塞："),
-        (1, UiLocale::EnUs) => "Active blocker:".to_string(),
-        (n, UiLocale::EnUs) => format!("{n} active blockers:"),
-    };
-    let detail = if count == 1 {
-        let item = &inhibitors[0];
-        let name = if item.who.is_empty() {
-            item.comm.as_str()
-        } else {
-            item.who.as_str()
-        };
-        if item.why.is_empty() {
-            name.to_string()
-        } else {
-            format!("{name} ({})", item.why)
-        }
-    } else {
-        inhibitors
-            .iter()
-            .take(3)
-            .map(|item| {
-                if item.who.is_empty() {
-                    item.comm.as_str()
-                } else {
-                    item.who.as_str()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    (prefix, detail)
-}
-
 fn format_countdown_prompt(entry: PowerEntry, remaining_secs: u8, locale: UiLocale) -> String {
     match locale {
         UiLocale::ZhCn => format!(
@@ -1116,135 +848,6 @@ fn format_countdown_prompt(entry: PowerEntry, remaining_secs: u8, locale: UiLoca
             "{} in {remaining_secs}s · press again to run now",
             entry.title(locale)
         ),
-    }
-}
-
-fn read_stream_bounded<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(max_bytes.min(4096));
-    let mut scratch = [0u8; 4096];
-    loop {
-        match reader.read(&mut scratch) {
-            Ok(0) => break,
-            Ok(n) => {
-                if buf.len() < max_bytes {
-                    let take = (max_bytes - buf.len()).min(n);
-                    buf.extend_from_slice(&scratch[..take]);
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    buf
-}
-
-fn kill_process_group_and_reap(child: &mut Child) {
-    if let Ok(pid) = i32::try_from(child.id())
-        && pid > 1
-    {
-        // SAFETY: Child was spawned in its own process group via `process_group(0)` and `pid > 1`.
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
-    } else {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
-}
-
-/// Runs a subprocess with `env_clear()`, its own process group, bounded wall-clock timeout,
-/// process-group `SIGKILL` + `wait()` on timeout, and a hard stdout memory cap.
-fn run_bounded_command(
-    exe: &Path,
-    args: &[&str],
-    timeout: Duration,
-    max_output_bytes: usize,
-) -> Result<(bool, Vec<u8>), String> {
-    use std::os::unix::process::CommandExt;
-
-    let mut cmd = Command::new(exe);
-    cmd.env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("LC_ALL", "C.UTF-8")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
-
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let stdout_handle = child
-        .stdout
-        .take()
-        .map(|s| std::thread::spawn(move || read_stream_bounded(s, max_output_bytes)));
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Ok(st),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    kill_process_group_and_reap(&mut child);
-                    break Err("command timed out".to_string());
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(err) => {
-                kill_process_group_and_reap(&mut child);
-                break Err(err.to_string());
-            }
-        }
-    };
-
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let st = status?;
-    Ok((st.success(), stdout))
-}
-
-fn fetch_inhibitors_bounded() -> Vec<PowerInhibitor> {
-    let deadline = Instant::now() + INHIBITOR_TIMEOUT;
-    let exe = Path::new("systemd-inhibit");
-
-    // Prefer untruncated JSON output (systemd >= 255), falling back to plain columns on older builds.
-    if let Ok((true, bytes)) = run_bounded_command(
-        exe,
-        &["--list", "--no-legend", "--no-pager", "--json=short"],
-        INHIBITOR_TIMEOUT,
-        INHIBITOR_MAX_BYTES,
-    ) {
-        return parse_inhibitors_output(&String::from_utf8_lossy(&bytes));
-    }
-
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining < Duration::from_millis(50) {
-        return Vec::new();
-    }
-
-    if let Ok((true, bytes)) = run_bounded_command(
-        exe,
-        &["--list", "--no-legend", "--no-pager"],
-        remaining,
-        INHIBITOR_MAX_BYTES,
-    ) {
-        return parse_inhibitors_output(&String::from_utf8_lossy(&bytes));
-    }
-
-    Vec::new()
-}
-
-fn trigger_uefi_firmware_reboot() -> Result<(), String> {
-    let (ok, _) = run_bounded_command(
-        Path::new("systemctl"),
-        &["reboot", "--firmware-setup"],
-        UEFI_REBOOT_TIMEOUT,
-        INHIBITOR_MAX_BYTES,
-    )?;
-    if ok {
-        Ok(())
-    } else {
-        Err("systemctl reboot --firmware-setup exited non-zero".to_string())
     }
 }
 
@@ -1292,316 +895,5 @@ pub(crate) fn power_action_for_key(keyval: gdk4::Key) -> Option<(usize, PowerAct
     match power_entry_for_key(keyval, false) {
         Some((idx, PowerEntry::Standard(kind))) => Some((idx, kind)),
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use selandia_design::validate_single_language_copy;
-
-    #[test]
-    fn power_menu_numeric_hotkeys_1_to_5_map_cleanly_with_destructive_safety() {
-        let cases = [
-            (gdk4::Key::_1, gdk4::Key::KP_1, 0, PowerActionKind::Lock, false),
-            (gdk4::Key::_2, gdk4::Key::KP_2, 1, PowerActionKind::Suspend, false),
-            (gdk4::Key::_3, gdk4::Key::KP_3, 2, PowerActionKind::Logout, true),
-            (gdk4::Key::_4, gdk4::Key::KP_4, 3, PowerActionKind::Reboot, true),
-            (gdk4::Key::_5, gdk4::Key::KP_5, 4, PowerActionKind::PowerOff, true),
-        ];
-        for (k, kp, idx, kind, destructive) in cases {
-            assert_eq!(power_action_for_key(k), Some((idx, kind)));
-            assert_eq!(power_action_for_key(kp), Some((idx, kind)));
-            assert_eq!(kind.requires_confirmation(), destructive);
-            assert_eq!(
-                power_card_badge(idx, kind, UiLocale::ZhCn),
-                format!("{}", idx + 1)
-            );
-        }
-        assert_eq!(power_action_for_key(gdk4::Key::a), None);
-    }
-
-    #[test]
-    fn parse_proc_uptime_handles_valid_edge_and_malformed_inputs() {
-        assert_eq!(parse_proc_uptime_secs("172860.87 3937100.81\n"), Some(172_860));
-        assert_eq!(parse_proc_uptime_secs("0.50 1.25"), Some(0));
-        assert_eq!(parse_proc_uptime_secs("42"), Some(42));
-        assert_eq!(parse_proc_uptime_secs(""), None);
-        assert_eq!(parse_proc_uptime_secs("   \n"), None);
-        assert_eq!(parse_proc_uptime_secs("-12.0 1.0"), None);
-        assert_eq!(parse_proc_uptime_secs("abc 1.0"), None);
-        assert_eq!(parse_proc_uptime_secs("12.3x 1.0"), None);
-        assert_eq!(parse_proc_uptime_secs("12. 1.0"), None);
-        assert_eq!(parse_proc_uptime_secs("99999999999999999999999999"), None);
-    }
-
-    #[test]
-    fn format_uptime_localized_renders_zh_and_en_cleanly() {
-        assert_eq!(format_uptime_localized(18, UiLocale::ZhCn), "已运行 不足 1 分");
-        assert_eq!(format_uptime_localized(18, UiLocale::EnUs), "Up <1m");
-        assert_eq!(format_uptime_localized(7 * 60, UiLocale::ZhCn), "已运行 7分");
-        assert_eq!(format_uptime_localized(7 * 60, UiLocale::EnUs), "Up 7m");
-        assert_eq!(
-            format_uptime_localized(3 * 3_600 + 5 * 60, UiLocale::ZhCn),
-            "已运行 3时 05分"
-        );
-        assert_eq!(
-            format_uptime_localized(3 * 3_600 + 5 * 60, UiLocale::EnUs),
-            "Up 3h 05m"
-        );
-        assert_eq!(
-            format_uptime_localized(172_860, UiLocale::ZhCn),
-            "已运行 2天 00时 01分"
-        );
-        assert_eq!(
-            format_uptime_localized(172_860, UiLocale::EnUs),
-            "Up 2d 00h 01m"
-        );
-        for secs in [0, 59, 60, 3_600, 172_860] {
-            validate_single_language_copy(
-                UiLocale::ZhCn,
-                &format_uptime_localized(secs, UiLocale::ZhCn),
-            )
-            .expect("ZhCn uptime copy must stay strictly single-language");
-            validate_single_language_copy(
-                UiLocale::EnUs,
-                &format_uptime_localized(secs, UiLocale::EnUs),
-            )
-            .expect("EnUs uptime copy must stay strictly single-language");
-        }
-    }
-
-    #[test]
-    fn parse_inhibitors_plain_filters_active_blockers_and_handles_multiword_who() {
-        let sample = "\
-NetworkManager 0    root        975  NetworkManager sleep            Network pause   delay
-Google Chrome  1000 selandia    6856 chrome         shutdown         Saving state    delay
-niri           1000 selandia    1728 niri           handle-power-key Power key       block
-System Update  0    root        4242 pacman         shutdown         Upgrading pkgs  block
-Backup Runner  1000 selandia    5500 rsync          sleep:idle       Nightly sync    block-weak
-";
-        let got = parse_inhibitors_output(sample);
-        assert_eq!(got.len(), 2);
-        assert_eq!(got[0].who, "System Update");
-        assert_eq!(got[0].comm, "pacman");
-        assert_eq!(got[0].what, "shutdown");
-        assert_eq!(got[0].why, "Upgrading pkgs");
-        assert_eq!(got[0].mode, "block");
-        assert_eq!(got[1].who, "Backup Runner");
-        assert_eq!(got[1].what, "sleep:idle");
-        assert_eq!(got[1].mode, "block-weak");
-    }
-
-    #[test]
-    fn parse_inhibitors_json_handles_active_blockers_and_compound_what() {
-        let json = r#"[
-            {"who":"NetworkManager","uid":0,"user":"root","pid":975,"comm":"NetworkManager","what":"sleep","why":"Pause net","mode":"delay"},
-            {"who":"niri","uid":1000,"user":"user","pid":1728,"comm":"niri","what":"handle-power-key","why":"Power key","mode":"block"},
-            {"who":"pacman","uid":0,"user":"root","pid":8888,"comm":"pacman","what":"shutdown:sleep","why":"Installing linux-zen","mode":"block"}
-        ]"#;
-        let got = parse_inhibitors_output(json);
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].who, "pacman");
-        assert_eq!(got[0].why, "Installing linux-zen");
-    }
-
-    #[test]
-    fn parse_inhibitors_empty_malformed_and_delay_only_return_empty() {
-        assert!(parse_inhibitors_output("").is_empty());
-        assert!(parse_inhibitors_output("   \n\t\n").is_empty());
-        assert!(parse_inhibitors_output("not valid output at all\nfoo bar").is_empty());
-        assert!(parse_inhibitors_output("[{broken json").is_empty());
-        let delay_only = "UPower 0 root 984 upowerd sleep Pause polling delay\n";
-        assert!(parse_inhibitors_output(delay_only).is_empty());
-    }
-
-    #[test]
-    fn parse_inhibitors_ignores_non_shutdown_sleep_blockers() {
-        let sample = "\
-niri   1000 user 1728 niri handle-power-key:handle-lid-switch Power keys block
-mpv    1000 user 3333 mpv  idle                               Playing    block
-";
-        assert!(parse_inhibitors_output(sample).is_empty());
-    }
-
-    #[test]
-    fn has_efi_firmware_at_detects_directory_presence_and_absence() {
-        let unique = format!(
-            "selandia-power-efi-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        );
-        let dir = std::env::temp_dir().join(unique);
-        assert!(!has_efi_firmware_at(&dir));
-        std::fs::create_dir_all(&dir).expect("create temp efi dir");
-        assert!(has_efi_firmware_at(&dir));
-        let file_path = dir.join("not-a-dir");
-        std::fs::write(&file_path, b"x").expect("create temp file");
-        assert!(!has_efi_firmware_at(&file_path));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn countdown_state_ticks_down_and_completes_exactly() {
-        let mut st = CountdownState::new(3);
-        assert_eq!(st.remaining_secs(), 3);
-        assert!((st.fraction() - 1.0).abs() < f64::EPSILON);
-
-        match st.tick() {
-            CountdownTick::Running {
-                remaining_secs,
-                fraction,
-            } => {
-                assert_eq!(remaining_secs, 2);
-                assert!((fraction - (2.0 / 3.0)).abs() < 1e-6);
-            }
-            CountdownTick::Complete => panic!("expected Running at 2s"),
-        }
-        match st.tick() {
-            CountdownTick::Running {
-                remaining_secs,
-                fraction,
-            } => {
-                assert_eq!(remaining_secs, 1);
-                assert!((fraction - (1.0 / 3.0)).abs() < 1e-6);
-            }
-            CountdownTick::Complete => panic!("expected Running at 1s"),
-        }
-        assert_eq!(st.tick(), CountdownTick::Complete);
-        assert_eq!(st.remaining_secs(), 0);
-        // Repeated ticks after completion remain safely Complete.
-        assert_eq!(st.tick(), CountdownTick::Complete);
-    }
-
-    #[test]
-    fn countdown_state_clamps_zero_duration_to_one_second() {
-        let mut st = CountdownState::new(0);
-        assert_eq!(st.remaining_secs(), 1);
-        assert!((st.fraction() - 1.0).abs() < f64::EPSILON);
-        assert_eq!(st.tick(), CountdownTick::Complete);
-    }
-
-    #[test]
-    fn power_entry_key_mapping_respects_uefi_availability() {
-        assert_eq!(power_entry_for_key(gdk4::Key::u, false), None);
-        assert_eq!(power_entry_for_key(gdk4::Key::_6, false), None);
-        assert_eq!(power_entry_for_key(gdk4::Key::KP_6, false), None);
-        assert_eq!(
-            power_entry_for_key(gdk4::Key::u, true),
-            Some((UEFI_CARD_IDX, PowerEntry::UefiFirmware))
-        );
-        assert_eq!(
-            power_entry_for_key(gdk4::Key::_6, true),
-            Some((UEFI_CARD_IDX, PowerEntry::UefiFirmware))
-        );
-        assert_eq!(
-            power_entry_for_key(gdk4::Key::KP_6, true),
-            Some((UEFI_CARD_IDX, PowerEntry::UefiFirmware))
-        );
-        assert!(PowerEntry::UefiFirmware.requires_confirmation());
-        assert!(PowerEntry::UefiFirmware.uses_countdown());
-        assert!(PowerEntry::Standard(PowerActionKind::Reboot).uses_countdown());
-        assert!(PowerEntry::Standard(PowerActionKind::PowerOff).uses_countdown());
-        assert!(!PowerEntry::Standard(PowerActionKind::Logout).uses_countdown());
-    }
-
-    #[test]
-    fn power_entry_badges_and_copy_obey_single_language_in_zh_and_en() {
-        for locale in [UiLocale::ZhCn, UiLocale::EnUs] {
-            for (idx, entry) in PowerEntry::ALL.into_iter().enumerate() {
-                validate_single_language_copy(locale, entry.title(locale))
-                    .expect("card title must obey single-language policy");
-                validate_single_language_copy(locale, &power_entry_badge(idx, entry, locale))
-                    .expect("card badge must obey single-language policy");
-                if entry.uses_countdown() {
-                    validate_single_language_copy(
-                        locale,
-                        &format_countdown_prompt(entry, 3, locale),
-                    )
-                    .expect("countdown prompt must obey single-language policy");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn inhibitor_banner_summary_formats_single_and_multiple_blockers() {
-        let one = vec![PowerInhibitor {
-            who: "pacman".to_string(),
-            comm: "pacman".to_string(),
-            what: "shutdown".to_string(),
-            why: "System upgrade".to_string(),
-            mode: "block".to_string(),
-        }];
-        let (p_zh, d_zh) = format_inhibitor_banner(&one, UiLocale::ZhCn);
-        assert_eq!(p_zh, "检测到活跃阻塞：");
-        assert_eq!(d_zh, "pacman (System upgrade)");
-        validate_single_language_copy(UiLocale::ZhCn, &p_zh).expect("zh prefix valid");
-
-        let (p_en, d_en) = format_inhibitor_banner(&one, UiLocale::EnUs);
-        assert_eq!(p_en, "Active blocker:");
-        assert_eq!(d_en, "pacman (System upgrade)");
-        validate_single_language_copy(UiLocale::EnUs, &p_en).expect("en prefix valid");
-
-        let two = vec![
-            one[0].clone(),
-            PowerInhibitor {
-                who: "rsync".to_string(),
-                comm: "rsync".to_string(),
-                what: "sleep".to_string(),
-                why: "Backup".to_string(),
-                mode: "block".to_string(),
-            },
-        ];
-        let (p2_zh, d2_zh) = format_inhibitor_banner(&two, UiLocale::ZhCn);
-        assert_eq!(p2_zh, "检测到 2 项活跃阻塞：");
-        assert_eq!(d2_zh, "pacman, rsync");
-        validate_single_language_copy(UiLocale::ZhCn, &p2_zh).expect("zh multi prefix valid");
-    }
-
-    #[test]
-    fn bounded_command_enforces_timeout_output_cap_and_env_clear() {
-        // 1. Timeout reaps subprocess cleanly.
-        let started = Instant::now();
-        let res = run_bounded_command(
-            Path::new("/bin/sh"),
-            &["-c", "sleep 5"],
-            Duration::from_millis(120),
-            1024,
-        );
-        assert!(res.is_err());
-        assert!(started.elapsed() < Duration::from_secs(2));
-
-        // 2. Output cap trims stdout memory strictly to max_output_bytes.
-        let (ok, out) = run_bounded_command(
-            Path::new("/bin/sh"),
-            &["-c", "head -c 20000 /dev/zero | tr '\\0' 'A'"],
-            Duration::from_secs(2),
-            1024,
-        )
-        .expect("bounded stdout command succeeds");
-        assert!(ok);
-        assert_eq!(out.len(), 1024);
-
-        // 3. env_clear() strips ambient environment variables, keeping only PATH and LC_ALL.
-        let (ok, env_out) = run_bounded_command(
-            Path::new("/bin/sh"),
-            &["-c", "env"],
-            Duration::from_secs(2),
-            4096,
-        )
-        .expect("env command succeeds");
-        assert!(ok);
-        let env_text = String::from_utf8_lossy(&env_out);
-        for line in env_text.lines() {
-            if let Some((k, _)) = line.split_once('=') {
-                assert!(
-                    matches!(k, "PATH" | "LC_ALL" | "PWD" | "SHLVL" | "_"),
-                    "unexpected leaked env var: {k}"
-                );
-            }
-        }
     }
 }
