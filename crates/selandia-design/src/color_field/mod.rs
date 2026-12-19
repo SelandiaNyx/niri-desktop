@@ -415,12 +415,168 @@ fn apply_eye_care_rgb(rgb: Rgb, mode: ColorMode, eye_care: EyeCareMode) -> Rgb {
     }
 }
 
+/// Minimum permitted dynamic accent hue nudge in degrees.
+pub const MIN_HUE_NUDGE_DEG: f64 = -30.0;
+/// Maximum permitted dynamic accent hue nudge in degrees.
+pub const MAX_HUE_NUDGE_DEG: f64 = 30.0;
+/// Minimum permitted dynamic chroma multiplier.
+pub const MIN_CHROMA_SCALE: f64 = 0.50;
+/// Maximum permitted dynamic chroma multiplier.
+pub const MAX_CHROMA_SCALE: f64 = 1.35;
+
+/// Per-surface legibility readout combining authoritative WCAG 2.1 ratio and APCA `0.0.98G-4g` `|Lc|`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContrastTierMetric {
+    pub surface_name: &'static str,
+    pub wcag_ratio: f64,
+    pub apca_abs_lc: f64,
+    pub passes_aaa: bool,
+    pub passes_aa: bool,
+}
+
+impl ContrastTierMetric {
+    fn evaluate(surface_name: &'static str, ink: Rgb, surface: Rgb) -> Self {
+        let wcag_ratio = ink.contrast_ratio(surface);
+        let apca_abs_lc = apca_abs_lc(ink, surface);
+        Self {
+            surface_name,
+            wcag_ratio,
+            apca_abs_lc,
+            passes_aaa: wcag_ratio >= WCAG_AAA_NORMAL,
+            passes_aa: wcag_ratio >= WCAG_AA_NORMAL,
+        }
+    }
+}
+
+/// Live Contrast Shield telemetry across the three primary reading surfaces (`background`,
+/// `surface_card`, `surface_high`) of any [`ResolvedTheme`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContrastShieldReport {
+    pub background: ContrastTierMetric,
+    pub surface_card: ContrastTierMetric,
+    pub surface_high: ContrastTierMetric,
+    pub min_wcag_ratio: f64,
+    pub min_apca_abs_lc: f64,
+    pub all_pass_aaa: bool,
+    pub all_pass_aa: bool,
+}
+
+impl ContrastShieldReport {
+    /// Compute exact WCAG 2.1 and APCA `0.0.98G-4g` legibility metrics for `theme`.
+    pub fn from_theme(theme: &ResolvedTheme) -> Self {
+        let ink = theme.roles.ink;
+        let background = ContrastTierMetric::evaluate("background", ink, theme.roles.background);
+        let surface_card =
+            ContrastTierMetric::evaluate("surface_card", ink, theme.roles.surface_card);
+        let surface_high =
+            ContrastTierMetric::evaluate("surface_high", ink, theme.roles.surface_high);
+        let min_wcag_ratio = background
+            .wcag_ratio
+            .min(surface_card.wcag_ratio)
+            .min(surface_high.wcag_ratio);
+        let min_apca_abs_lc = background
+            .apca_abs_lc
+            .min(surface_card.apca_abs_lc)
+            .min(surface_high.apca_abs_lc);
+        let all_pass_aaa =
+            background.passes_aaa && surface_card.passes_aaa && surface_high.passes_aaa;
+        let all_pass_aa = background.passes_aa && surface_card.passes_aa && surface_high.passes_aa;
+        Self {
+            background,
+            surface_card,
+            surface_high,
+            min_wcag_ratio,
+            min_apca_abs_lc,
+            all_pass_aaa,
+            all_pass_aa,
+        }
+    }
+
+    /// Return the three audited tiers in ascending elevation order.
+    pub const fn tiers(&self) -> [&ContrastTierMetric; 3] {
+        [&self.background, &self.surface_card, &self.surface_high]
+    }
+}
+
+/// Compute a [`ContrastShieldReport`] for `theme`.
+pub fn compute_contrast_shield(theme: &ResolvedTheme) -> ContrastShieldReport {
+    ContrastShieldReport::from_theme(theme)
+}
+
+/// Sanitize and clamp hue nudge (`-30°..=+30°`) and chroma scale (`0.50..=1.35`), then apply them
+/// to `seed` in perceptual OKLCH space with constant-hue gamut mapping.
+///
+/// Non-finite inputs (`NaN` / `±Inf`) safely fall back to neutral defaults (`0.0°`, `1.0`).
+pub fn nudge_and_scale_seed(seed: Rgb, hue_nudge_deg: f64, chroma_scale: f64) -> Rgb {
+    let nudge = if hue_nudge_deg.is_finite() {
+        hue_nudge_deg.clamp(MIN_HUE_NUDGE_DEG, MAX_HUE_NUDGE_DEG)
+    } else {
+        0.0
+    };
+    let scale = if chroma_scale.is_finite() {
+        chroma_scale.clamp(MIN_CHROMA_SCALE, MAX_CHROMA_SCALE)
+    } else {
+        1.0
+    };
+    if nudge.abs() < 1e-6 && (scale - 1.0).abs() < 1e-6 {
+        return seed;
+    }
+    let (l, c, h) = seed.to_oklch();
+    // Preserve true neutrals when scaling/nudging near-achromatic seeds.
+    if c < 0.005 {
+        return seed;
+    }
+    let next_h = (h + nudge).rem_euclid(360.0);
+    let next_c = (c * scale).clamp(0.0, 0.37);
+    Rgb::from_oklch(l, next_c, next_h)
+}
+
 /// Synthesize a complete, contrast-verified dynamic [`ResolvedTheme`] from a wallpaper seed color.
 pub fn resolve_dynamic_theme(req: &DynamicThemeRequest) -> ResolvedTheme {
+    resolve_dynamic_theme_inner(req, 1.0)
+}
+
+/// Solve a dynamic theme with fine OKLCH hue nudge (`-30.0..=30.0`) and chroma multiplier
+/// (`0.50..=1.35`) while strictly preserving the WCAG 2.1 AAA `>= 7.0:1` primary ink invariant.
+pub fn solve_dynamic_theme_tuned(
+    seed: Rgb,
+    variant: DynamicVariant,
+    mode: ColorMode,
+    corner: CornerProfile,
+    hue_nudge_deg: f64,
+    chroma_scale: f64,
+    optical_frost_ring: bool,
+) -> ResolvedTheme {
+    let safe_scale = if chroma_scale.is_finite() {
+        chroma_scale.clamp(MIN_CHROMA_SCALE, MAX_CHROMA_SCALE)
+    } else {
+        1.0
+    };
+    let tuned_seed = nudge_and_scale_seed(seed, hue_nudge_deg, safe_scale);
+    let req = DynamicThemeRequest {
+        seed: tuned_seed,
+        variant,
+        mode,
+        eye_care: EyeCareMode::Comfort,
+        corner_profile: corner,
+        reduced_motion: false,
+        opacity_override: None,
+        font_scale: None,
+        optical_frost_ring,
+    };
+    resolve_dynamic_theme_inner(&req, safe_scale)
+}
+
+fn resolve_dynamic_theme_inner(req: &DynamicThemeRequest, chroma_scale: f64) -> ResolvedTheme {
     let base_preset = default_preset();
     let prof = variant_profile(req.variant);
     let dark = req.mode.is_dark();
     let ink_pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
+    let safe_scale = if chroma_scale.is_finite() {
+        chroma_scale.clamp(MIN_CHROMA_SCALE, MAX_CHROMA_SCALE)
+    } else {
+        1.0
+    };
 
     let (_sl, sc, sh) = req.seed.to_oklch();
     let base_hue = if prof.monochrome || sc < 0.015 {
@@ -429,9 +585,9 @@ pub fn resolve_dynamic_theme(req: &DynamicThemeRequest) -> ResolvedTheme {
         sh
     };
     let surf_c = if dark {
-        prof.surface_chroma_dark
+        prof.surface_chroma_dark * safe_scale
     } else {
-        prof.surface_chroma_light
+        prof.surface_chroma_light * safe_scale
     };
 
     // 6-tier perceptually monotonic elevation ladder (`sunken < bg < low < card < high < highest`).
@@ -551,7 +707,7 @@ pub fn resolve_dynamic_theme(req: &DynamicThemeRequest) -> ResolvedTheme {
     let accent_c = if prof.monochrome {
         0.0
     } else {
-        sc.clamp(prof.accent_chroma_min, prof.accent_chroma_max)
+        (sc.clamp(prof.accent_chroma_min, prof.accent_chroma_max) * safe_scale).clamp(0.0, 0.30)
     };
     let accent_l = if dark { 0.76 } else { 0.44 };
     let accent = solve_oklch_contrast(
@@ -852,5 +1008,61 @@ mod tests {
 
         // Static 18 presets remain untouched.
         assert_eq!(all_presets().len(), 18);
+    }
+
+    #[test]
+    fn tuned_solver_and_contrast_shield_preserve_aaa_across_extremes() {
+        let seed = Rgb::hex("#39c5bb");
+        let base = resolve_dynamic_theme(&DynamicThemeRequest {
+            seed,
+            variant: DynamicVariant::TonalSpot,
+            mode: ColorMode::Dark,
+            eye_care: EyeCareMode::Comfort,
+            corner_profile: CornerProfile::SoftTactile,
+            reduced_motion: false,
+            opacity_override: None,
+            font_scale: None,
+            optical_frost_ring: true,
+        });
+        let neutral_tuned = solve_dynamic_theme_tuned(
+            seed,
+            DynamicVariant::TonalSpot,
+            ColorMode::Dark,
+            CornerProfile::SoftTactile,
+            0.0,
+            1.0,
+            true,
+        );
+        assert_eq!(base.roles.accent, neutral_tuned.roles.accent);
+        assert_eq!(base.roles.background, neutral_tuned.roles.background);
+
+        // NaN/Inf inputs gracefully sanitize to neutral defaults.
+        assert_eq!(nudge_and_scale_seed(seed, f64::NAN, f64::INFINITY), seed);
+
+        for variant in DynamicVariant::ALL {
+            for mode in ColorMode::ALL {
+                for (nudge, scale) in [(-30.0, 0.50), (0.0, 1.0), (30.0, 1.35)] {
+                    let theme = solve_dynamic_theme_tuned(
+                        seed,
+                        variant,
+                        mode,
+                        CornerProfile::ArchitecturalCrisp,
+                        nudge,
+                        scale,
+                        true,
+                    );
+                    let shield = compute_contrast_shield(&theme);
+                    assert!(
+                        shield.all_pass_aaa,
+                        "Contrast Shield AAA breached for {variant:?} {mode:?} nudge={nudge} scale={scale}: min={:.2}",
+                        shield.min_wcag_ratio
+                    );
+                    assert!(shield.min_apca_abs_lc >= 60.0);
+                    assert!(shield.background.wcag_ratio >= WCAG_AAA_NORMAL);
+                    assert!(shield.surface_card.wcag_ratio >= WCAG_AAA_NORMAL);
+                    assert!(shield.surface_high.wcag_ratio >= WCAG_AAA_NORMAL);
+                }
+            }
+        }
     }
 }
