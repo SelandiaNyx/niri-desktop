@@ -377,6 +377,78 @@ label.nyx-capture-meta {{
   font-size: {meta_px}px;
   font-weight: 600;
 }}
+
+/* === Pin-to-Screen floating sticker window (GTK 4.12 flattened) === */
+
+window.nyx-capture-pin-window {{
+  background-color: transparent;
+}}
+
+.nyx-capture-pin-frame {{
+  border: {border_w}px solid var(--nyx-border-strong);
+  border-radius: {ctrl_radius}px;
+  box-shadow: {card_shadow};
+  background-color: transparent;
+}}
+
+.nyx-capture-pin-hud {{
+  background-color: {toolbar_bg};
+  background-image: {glass_sheen};
+  border: {border_w}px solid var(--nyx-border-strong);
+  border-radius: {card_radius}px;
+  padding: 4px 6px;
+  box-shadow: {card_shadow};
+}}
+
+button.nyx-capture-pin-btn {{
+  min-width: 28px;
+  min-height: 26px;
+  padding: 2px 8px;
+  border-radius: {ctrl_radius}px;
+  border: {border_w}px solid transparent;
+  background-image: none;
+  background-color: transparent;
+  color: {ink_hex};
+  font-size: {meta_px}px;
+  font-weight: 600;
+  {motion_fast}
+}}
+
+button.nyx-capture-pin-btn:hover {{
+  background-color: var(--nyx-glass-hover);
+  border-color: var(--nyx-border-strong);
+}}
+
+button.nyx-capture-pin-btn:active {{
+  background-color: var(--nyx-glass-press);
+}}
+
+button.nyx-capture-pin-btn:focus-visible {{
+  outline: 2px solid var(--nyx-accent);
+  outline-offset: -2px;
+}}
+
+button.nyx-capture-pin-btn.danger {{
+  color: var(--nyx-danger);
+}}
+
+button.nyx-capture-pin-btn.danger:hover {{
+  background-color: color-mix(in oklab, var(--nyx-danger) {danger_hover_pct}%, var(--nyx-surface-high));
+  color: var(--nyx-danger);
+  border-color: var(--nyx-danger);
+}}
+
+label.nyx-capture-pin-badge {{
+  background-color: {toast_bg};
+  background-image: {glass_sheen};
+  border: {border_w}px solid var(--nyx-border-strong);
+  border-radius: {card_radius}px;
+  padding: 4px 10px;
+  color: {ink_hex};
+  font-size: {meta_px}px;
+  font-weight: 700;
+  box-shadow: {ctrl_rim};
+}}
 "#
         );
         format!(
@@ -466,6 +538,8 @@ mod tests {
                     );
                     assert!(css.contains(&format!("color: {};", ct.theme.roles.error)));
                     assert!(css.contains("button.nyx-capture-action.danger:hover"));
+                    assert!(css.contains(".nyx-capture-pin-hud"));
+                    assert!(css.contains("button.nyx-capture-pin-btn"));
                     assert!(css.contains("inset 0 1px 0 rgba(255, 255, 255,"));
                     assert!(!css.contains("cursor:"), "GTK4 CSS must never emit Web-only `cursor:`");
                     assert!(!css.contains("\n  gap:"), "GTK4 CSS must never emit Web-only `gap:`");

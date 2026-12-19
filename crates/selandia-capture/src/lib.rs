@@ -7,6 +7,8 @@ pub mod error;
 pub mod niri_snap;
 pub mod output;
 pub mod overlay;
+pub mod pin_window;
+pub mod qr_scan;
 pub mod self_test;
 pub mod theme;
 
@@ -20,8 +22,8 @@ pub use annotations::{
     render_annotated_surface,
 };
 pub use cli::{
-    CLI_HELP_TEXT, CaptureResult, CliCommand, DimensionsJson, EditArgs, GeometryJson, RegionArgs,
-    SaveTarget, ScreenArgs, WindowArgs, parse_cli_args,
+    CLI_HELP_TEXT, CaptureResult, CliCommand, DimensionsJson, EditArgs, GeometryJson, PinArgs,
+    RegionArgs, SaveTarget, ScreenArgs, WindowArgs, parse_cli_args,
 };
 pub use error::CaptureError;
 pub use niri_snap::{
@@ -30,11 +32,21 @@ pub use niri_snap::{
 };
 pub use output::{
     OcrResult, captured_frame_to_surface, copy_png_to_clipboard, copy_text_to_clipboard,
-    default_screenshots_dir, list_installed_tesseract_langs, load_image_file_to_surface,
-    parse_tesseract_list_langs, png_bytes_to_surface, resolve_ocr_language_spec, resolve_save_path,
-    run_ocr_on_png_bytes, surface_to_png_bytes, unique_screenshot_path, write_bytes_atomic,
+    default_screenshots_dir, find_command_in_path, list_installed_tesseract_langs,
+    load_image_file_to_surface, parse_tesseract_list_langs, png_bytes_to_surface,
+    resolve_ocr_language_spec, resolve_save_path, run_ocr_on_png_bytes, surface_to_png_bytes,
+    unique_screenshot_path, write_bytes_atomic,
 };
 pub use overlay::{LAYER_SHELL_NAMESPACE, run_edit_window, run_region_overlay};
+pub use pin_window::{
+    PIN_OPACITY_MAX, PIN_OPACITY_MIN, PIN_SCALE_MAX, PIN_SCALE_MIN, PinViewState,
+    clamp_pin_opacity, clamp_pin_scale, collect_pin_ui_copy, run_pin_file, run_pin_window,
+};
+pub use qr_scan::{
+    MAX_QR_STDOUT_BYTES, QR_SCAN_TIMEOUT, QrPayload, QrScanResult, WifiPayload,
+    collect_qr_ui_copy, is_inert_http_url, parse_wifi_payload, parse_zbarimg_stdout,
+    scan_png_bytes_for_qr,
+};
 pub use self_test::{SelfTestCheck, SelfTestReport, run_self_test};
 pub use theme::CaptureTheme;
 
@@ -57,6 +69,26 @@ pub fn execute_screen_capture(args: &ScreenArgs) -> Result<CaptureResult, Captur
         copied_image = true;
     }
 
+    let mut qr_text = None;
+    let mut qr_kind = None;
+    let mut qr_summary = None;
+    let mut copied_qr_text = false;
+    if args.qr {
+        let qr = scan_png_bytes_for_qr(&png_bytes, true)?;
+        if let Some(primary) = qr.primary() {
+            qr_text = Some(primary.preferred_copy_text().to_string());
+            qr_kind = Some(primary.kind_slug().to_string());
+            qr_summary = Some(primary.summary(CaptureTheme::load_active().locale));
+            copied_qr_text = qr.copied_to_clipboard;
+        }
+    }
+
+    let mut pinned = false;
+    if args.pin {
+        let pin_res = run_pin_window(surf, frame.output_name.as_deref(), PinViewState::default())?;
+        pinned = pin_res.pinned;
+    }
+
     Ok(CaptureResult {
         mode: "screen".into(),
         geometry: Some(GeometryJson {
@@ -74,6 +106,11 @@ pub fn execute_screen_capture(args: &ScreenArgs) -> Result<CaptureResult, Captur
         ocr_text: None,
         ocr_language: None,
         copied_ocr_text: false,
+        qr_text,
+        qr_kind,
+        qr_summary,
+        copied_qr_text,
+        pinned,
         annotations_count: 0,
         cancelled: false,
     })
@@ -110,6 +147,26 @@ pub fn execute_window_capture(args: &WindowArgs) -> Result<CaptureResult, Captur
         copied_image = true;
     }
 
+    let mut qr_text = None;
+    let mut qr_kind = None;
+    let mut qr_summary = None;
+    let mut copied_qr_text = false;
+    if args.qr {
+        let qr = scan_png_bytes_for_qr(&png_bytes, true)?;
+        if let Some(primary) = qr.primary() {
+            qr_text = Some(primary.preferred_copy_text().to_string());
+            qr_kind = Some(primary.kind_slug().to_string());
+            qr_summary = Some(primary.summary(CaptureTheme::load_active().locale));
+            copied_qr_text = qr.copied_to_clipboard;
+        }
+    }
+
+    let mut pinned = false;
+    if args.pin {
+        let pin_res = run_pin_window(surf, focused.output_name.as_deref(), PinViewState::default())?;
+        pinned = pin_res.pinned;
+    }
+
     Ok(CaptureResult {
         mode: "window".into(),
         geometry: Some(GeometryJson {
@@ -127,6 +184,11 @@ pub fn execute_window_capture(args: &WindowArgs) -> Result<CaptureResult, Captur
         ocr_text: None,
         ocr_language: None,
         copied_ocr_text: false,
+        qr_text,
+        qr_kind,
+        qr_summary,
+        copied_qr_text,
+        pinned,
         annotations_count: 0,
         cancelled: false,
     })
@@ -154,7 +216,53 @@ pub fn execute_region_capture(args: &RegionArgs) -> Result<CaptureResult, Captur
 
 /// Execute `selandia-capture edit <FILE>`.
 pub fn execute_edit(args: &EditArgs) -> Result<CaptureResult, CaptureError> {
-    run_edit_window(&args.file, args.output.as_deref(), args.copy)
+    if args.qr && !args.pin {
+        let surf = load_image_file_to_surface(&args.file)?;
+        let png_bytes = surface_to_png_bytes(&surf)?;
+        let qr = scan_png_bytes_for_qr(&png_bytes, true)?;
+        let locale = CaptureTheme::load_active().locale;
+        let primary = qr.primary();
+        return Ok(CaptureResult {
+            mode: "edit".into(),
+            geometry: None,
+            physical_size: Some(DimensionsJson {
+                width: surf.width().max(0) as u32,
+                height: surf.height().max(0) as u32,
+            }),
+            saved_path: None,
+            copied_image: false,
+            ocr_text: None,
+            ocr_language: None,
+            copied_ocr_text: false,
+            qr_text: primary.map(|p| p.preferred_copy_text().to_string()),
+            qr_kind: primary.map(|p| p.kind_slug().to_string()),
+            qr_summary: primary.map(|p| p.summary(locale)),
+            copied_qr_text: qr.copied_to_clipboard,
+            pinned: false,
+            annotations_count: 0,
+            cancelled: false,
+        });
+    }
+    if args.pin && !args.copy && args.output.is_none() && !args.qr {
+        return run_pin_file(&args.file, PinViewState::default());
+    }
+    let mut res = run_edit_window(&args.file, args.output.as_deref(), args.copy)?;
+    if args.pin && !res.pinned {
+        let surf = load_image_file_to_surface(res.saved_path.as_deref().unwrap_or(&args.file))?;
+        let pin_res = run_pin_window(
+            surf,
+            args.file.file_name().and_then(|n| n.to_str()),
+            PinViewState::default(),
+        )?;
+        res.pinned = pin_res.pinned;
+    }
+    Ok(res)
+}
+
+/// Execute `selandia-capture pin <FILE>`.
+pub fn execute_pin(args: &PinArgs) -> Result<CaptureResult, CaptureError> {
+    let initial = PinViewState::from_args(args);
+    run_pin_file(&args.file, initial)
 }
 
 #[cfg(test)]
@@ -165,7 +273,7 @@ mod tests {
     fn headless_self_test_report_passes_all_checks() {
         let report = run_self_test().expect("headless self-test must pass");
         assert!(report.passed);
-        assert_eq!(report.checks.len(), 5);
+        assert_eq!(report.checks.len(), 7);
         for check in &report.checks {
             assert!(check.passed, "check {} failed: {}", check.name, check.detail);
         }

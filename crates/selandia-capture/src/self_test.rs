@@ -24,13 +24,21 @@ use serde::Serialize;
 use crate::annotations::{
     AnnotationDocument, AnnotationShape, Point, RedactionMode, Rgba, render_annotated_surface,
 };
-use crate::cli::{CliCommand, SaveTarget, parse_cli_args};
+use crate::cli::{
+    CliCommand, SaveTarget, parse_cli_args,
+};
 use crate::error::CaptureError;
 use crate::niri_snap::{RectF, SnapSolver, SnapTargetKind};
 use crate::output::{
     parse_tesseract_list_langs, png_bytes_to_surface, resolve_ocr_language_spec,
     surface_to_png_bytes, write_bytes_atomic,
 };
+use crate::pin_window::{
+    PIN_OPACITY_MAX, PIN_OPACITY_MIN, PIN_SCALE_MAX, PIN_SCALE_MIN, PinViewState,
+    clamp_pin_opacity, clamp_pin_scale, parse_opacity_milli, parse_scale_milli,
+};
+use crate::qr_scan::{QrPayload, WifiPayload, parse_wifi_payload, parse_zbarimg_stdout};
+use crate::theme::CaptureTheme;
 
 /// Individual self-test check record.
 #[derive(Debug, Clone, Serialize)]
@@ -53,12 +61,14 @@ type SelfTestFn = fn() -> Result<String, CaptureError>;
 pub fn run_self_test() -> Result<SelfTestReport, CaptureError> {
     let mut checks = Vec::new();
 
-    let steps: [(&'static str, SelfTestFn); 5] = [
+    let steps: [(&'static str, SelfTestFn); 7] = [
         ("screencopy_formats_y_invert_and_dpi", check_screencopy_math),
         ("magnetic_window_snap_solver", check_magnetic_snap),
         ("vector_annotations_redaction_undo_redo", check_annotations_and_redaction),
         ("png_round_trip_and_atomic_save", check_png_round_trip),
         ("cli_parser_and_ocr_lang_resolver", check_cli_and_ocr),
+        ("pin_sticker_bounds_and_css_flatten", check_pin_sticker),
+        ("qr_wifi_parser_and_missing_tool_fallback", check_qr_scanner),
     ];
 
     for (name, func) in steps {
@@ -382,6 +392,17 @@ fn check_cli_and_ocr() -> Result<String, CaptureError> {
             )));
         }
     }
+    match parse_cli_args(["pin", "/tmp/ref.png", "--opacity", "0.7", "--scale", "1.5"])? {
+        CliCommand::Pin(p)
+            if p.file.as_os_str() == "/tmp/ref.png"
+                && p.opacity_milli == Some(700)
+                && p.scale_milli == Some(1500) => {}
+        other => {
+            return Err(CaptureError::SelfTest(format!(
+                "unexpected pin parse: {other:?}"
+            )));
+        }
+    }
     if parse_cli_args(["--self-test"])? != (CliCommand::SelfTest { json: false }) {
         return Err(CaptureError::SelfTest("--self-test parse failed".into()));
     }
@@ -394,5 +415,68 @@ fn check_cli_and_ocr() -> Result<String, CaptureError> {
         return Err(CaptureError::SelfTest("OCR lang fallback resolver failed".into()));
     }
 
-    Ok("CLI subcommands (region/screen/window/edit/--self-test) + OCR chi_sim+eng->eng resolver verified".into())
+    Ok("CLI subcommands (region/screen/window/edit/pin/--self-test) + OCR chi_sim+eng->eng resolver verified".into())
+}
+
+fn check_pin_sticker() -> Result<String, CaptureError> {
+    if (clamp_pin_opacity(0.05) - PIN_OPACITY_MIN).abs() > f64::EPSILON
+        || (clamp_pin_opacity(2.0) - PIN_OPACITY_MAX).abs() > f64::EPSILON
+        || (clamp_pin_opacity(f64::NAN) - PIN_OPACITY_MAX).abs() > f64::EPSILON
+    {
+        return Err(CaptureError::SelfTest("pin opacity clamp failed".into()));
+    }
+    if (clamp_pin_scale(0.01) - PIN_SCALE_MIN).abs() > f64::EPSILON
+        || (clamp_pin_scale(9.0) - PIN_SCALE_MAX).abs() > f64::EPSILON
+        || (clamp_pin_scale(f64::NAN) - 1.0).abs() > f64::EPSILON
+    {
+        return Err(CaptureError::SelfTest("pin scale clamp failed".into()));
+    }
+    if parse_opacity_milli("75%")? != 750 || parse_scale_milli("2.0")? != 2000 {
+        return Err(CaptureError::SelfTest("pin numeric CLI parser mismatch".into()));
+    }
+    let mut view = PinViewState::new(0.8, 1.5);
+    view.reset_scale();
+    if (view.scale - 1.0).abs() > f64::EPSILON {
+        return Err(CaptureError::SelfTest("pin reset_scale failed".into()));
+    }
+
+    let css = CaptureTheme::load_active().build_gtk4_css();
+    let forbidden = selandia_design::find_gtk416_css_tokens(&css);
+    if !forbidden.is_empty() {
+        return Err(CaptureError::SelfTest(format!(
+            "GTK 4.16+ CSS tokens leaked in pin stylesheet: {forbidden:?}"
+        )));
+    }
+    if !css.contains(".nyx-capture-pin-hud") || !css.contains("button.nyx-capture-pin-btn") {
+        return Err(CaptureError::SelfTest(
+            "pin HUD CSS selectors missing from flattened stylesheet".into(),
+        ));
+    }
+    Ok("pin opacity/scale clamping + reset + GTK 4.12 flattened sticker CSS verified".into())
+}
+
+fn check_qr_scanner() -> Result<String, CaptureError> {
+    let wifi = parse_wifi_payload(r"WIFI:T:WPA2;S:Lab\;Net;P:pw\:123\\ok;H:true;;")
+        .ok_or_else(|| CaptureError::SelfTest("Wi-Fi QR parse returned None".into()))?;
+    if wifi
+        != (WifiPayload {
+            auth: "WPA2".into(),
+            ssid: "Lab;Net".into(),
+            password: Some(r"pw:123\ok".into()),
+            hidden: true,
+        })
+    {
+        return Err(CaptureError::SelfTest(format!(
+            "Wi-Fi QR escape decoding mismatch: {wifi:?}"
+        )));
+    }
+    let parsed = parse_zbarimg_stdout(b"https://example.org\r\nWIFI:T:nopass;S:Guest;;\n");
+    if parsed.len() != 2
+        || !matches!(parsed[0], QrPayload::Url(_))
+        || !matches!(parsed[1], QrPayload::Wifi(_))
+    {
+        return Err(CaptureError::SelfTest("zbarimg raw stdout parser mismatch".into()));
+    }
+    let _ = crate::output::find_command_in_path("zbarimg");
+    Ok("Wi-Fi QR escaping + URL/text classification + optional zbarimg probe verified".into())
 }

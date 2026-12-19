@@ -4,8 +4,9 @@ use std::env;
 use std::process::ExitCode;
 
 use selandia_capture::{
-    CLI_HELP_TEXT, CaptureError, CaptureResult, CliCommand, execute_edit, execute_region_capture,
-    execute_screen_capture, execute_window_capture, parse_cli_args, run_self_test,
+    CLI_HELP_TEXT, CaptureError, CaptureResult, CliCommand, execute_edit, execute_pin,
+    execute_region_capture, execute_screen_capture, execute_window_capture, parse_cli_args,
+    run_self_test,
 };
 
 fn main() -> ExitCode {
@@ -49,6 +50,7 @@ fn main() -> ExitCode {
         CliCommand::Screen(args) => handle_capture_result("screen", args.json, execute_screen_capture(&args)),
         CliCommand::Window(args) => handle_capture_result("window", args.json, execute_window_capture(&args)),
         CliCommand::Edit(args) => handle_capture_result("edit", args.json, execute_edit(&args)),
+        CliCommand::Pin(args) => handle_capture_result("pin", args.json, execute_pin(&args)),
     }
 }
 
@@ -71,6 +73,11 @@ fn handle_capture_result(
                     && !ocr_text.is_empty()
                 {
                     println!("{ocr_text}");
+                }
+                if let Some(ref qr_text) = outcome.qr_text
+                    && !qr_text.is_empty()
+                {
+                    println!("{qr_text}");
                 }
             }
             ExitCode::SUCCESS
