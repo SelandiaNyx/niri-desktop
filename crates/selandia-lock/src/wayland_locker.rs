@@ -29,14 +29,17 @@ use selandia_wayland::official::wp_viewporter::{
 };
 use thiserror::Error;
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-    wl_surface,
+    wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
+    wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
 
+use crate::media_status::{
+    LockStatusSnapshot, LockStatusWorker, MediaControlAction, MediaHitTargets,
+};
 use crate::renderer::{
-    AuthVisualState, BackdropCache, LockFrameParams, load_wallpaper_pixbuf,
-    render_into_shm_buffer_with_detail, sanitize_pam_error_message,
+    AuthVisualState, BackdropCache, LockFrameExtras, LockFrameParams, load_wallpaper_pixbuf,
+    render_into_shm_buffer_full, sanitize_pam_error_message,
 };
 use crate::security::{LockAuthError, SecretPasswordBuffer, authenticate_current_user};
 use crate::state_loader::{ClockSnapshot, load_visual_config};
@@ -44,6 +47,7 @@ use crate::xkb::{KeyPressAction, XkbKeyboardState};
 
 const SHAKE_DURATION: Duration = Duration::from_millis(380);
 const ERROR_BANNER_DURATION: Duration = Duration::from_millis(3200);
+const LINUX_BTN_LEFT: u32 = 0x110;
 
 #[derive(Debug, Error)]
 pub enum SessionLockError {
@@ -201,6 +205,7 @@ struct LockedOutputSurface {
     deferred_redraw: bool,
     slots: [Option<ShmBufferSlot>; 3],
     backdrop: Option<BackdropCache>,
+    media_hit_targets: Option<MediaHitTargets>,
     proxies_destroyed: bool,
 }
 
@@ -220,6 +225,13 @@ impl LockedOutputSurface {
 
         let s = self.buffer_scale_int.clamp(1, 4);
         ((lw as i32) * s, (lh as i32) * s, f64::from(s))
+    }
+
+    fn logical_to_physical_point(&self, lx: f64, ly: f64) -> (f64, f64) {
+        let (pw, ph, _) = self.physical_dimensions();
+        let lw = f64::from(self.logical_width.max(1));
+        let lh = f64::from(self.logical_height.max(1));
+        (lx * (f64::from(pw) / lw), ly * (f64::from(ph) / lh))
     }
 
     fn destroy_proxies(&mut self) {
@@ -270,6 +282,10 @@ struct LockerState {
     seat: Option<wl_seat::WlSeat>,
     seat_global_name: Option<u32>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+    pointer_output: Option<u32>,
+    pointer_logical_pos: (f64, f64),
+    hovered_media_btn: Option<MediaControlAction>,
     lock_manager: Option<ExtSessionLockManagerV1>,
     fractional_manager: Option<WpFractionalScaleManagerV1>,
     viewporter: Option<WpViewporter>,
@@ -300,6 +316,9 @@ struct LockerState {
     start_instant: Instant,
     needs_redraw: bool,
 
+    hide_media: bool,
+    status_snapshot: LockStatusSnapshot,
+    status_worker: Option<LockStatusWorker>,
     pam_tx: mpsc::Sender<PamResultMsg>,
     pam_wakeup_write: Arc<OwnedFd>,
 }
@@ -321,6 +340,13 @@ impl Drop for LockerState {
         {
             kbd.release();
         }
+        if let Some(ptr) = self.pointer.take()
+            && wayland_client::Proxy::version(&ptr) >= 3
+        {
+            ptr.release();
+        }
+        // Drop status worker before tearing down wakeup pipe refcounts.
+        self.status_worker = None;
         if let Some(lock) = self.session_lock.take() {
             // Security invariant: NEVER call `unlock_and_destroy` on Drop/abort when PAM did not
             // authenticate; `destroy()` keeps the compositor session locked until re-locked/reaped.
@@ -381,6 +407,7 @@ impl LockerState {
                 deferred_redraw: false,
                 slots: [None, None, None],
                 backdrop: None,
+                media_hit_targets: None,
                 proxies_destroyed: false,
             },
         );
@@ -550,16 +577,35 @@ impl LockerState {
             scale_factor,
             locale: self.locale,
         };
+        let active_media = if self.hide_media {
+            None
+        } else {
+            self.status_snapshot.media.as_ref()
+        };
+        let extras = LockFrameExtras {
+            battery: self.status_snapshot.battery.as_ref(),
+            media: active_media,
+            hovered_media_btn: if self.pointer_output == Some(output_name) {
+                self.hovered_media_btn
+            } else {
+                None
+            },
+        };
 
-        if let Err(err) = render_into_shm_buffer_with_detail(
+        let targets = match render_into_shm_buffer_full(
             slot.as_mut_slice(),
             backdrop,
             &params,
             self.last_error_message.as_deref(),
+            extras,
         ) {
-            tracing::error!(error = %err, "failed to paint lockscreen SHM buffer");
-            return;
-        }
+            Ok(t) => t,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to paint lockscreen SHM buffer");
+                return;
+            }
+        };
+        out.media_hit_targets = targets;
 
         if let Some(vp) = &out.viewport {
             vp.set_destination(out.logical_width as i32, out.logical_height as i32);
@@ -672,6 +718,13 @@ pub fn run_wayland_session_locker_with_locale(
     let xkb = XkbKeyboardState::new().ok_or(SessionLockError::XkbInitFailed)?;
     let (pam_wakeup_read, pam_wakeup_write) = create_nonblocking_pipe()?;
     let (pam_tx, pam_rx) = mpsc::channel::<PamResultMsg>();
+    let wakeup_arc = Arc::new(pam_wakeup_write);
+    let hide_media = load_visual_config(None, None, None).hide_media;
+    let status_worker = LockStatusWorker::spawn(hide_media, Arc::clone(&wakeup_arc));
+    let initial_status = status_worker
+        .as_ref()
+        .map(LockStatusWorker::snapshot)
+        .unwrap_or_default();
 
     let conn = Connection::connect_to_env()?;
     let mut event_queue: EventQueue<LockerState> = conn.new_event_queue();
@@ -688,6 +741,10 @@ pub fn run_wayland_session_locker_with_locale(
         seat: None,
         seat_global_name: None,
         keyboard: None,
+        pointer: None,
+        pointer_output: None,
+        pointer_logical_pos: (0.0, 0.0),
+        hovered_media_btn: None,
         lock_manager: None,
         fractional_manager: None,
         viewporter: None,
@@ -714,8 +771,11 @@ pub fn run_wayland_session_locker_with_locale(
         last_error_message: None,
         start_instant: Instant::now(),
         needs_redraw: false,
+        hide_media,
+        status_snapshot: initial_status,
+        status_worker,
         pam_tx,
-        pam_wakeup_write: Arc::new(pam_wakeup_write),
+        pam_wakeup_write: wakeup_arc,
     };
 
     let _registry = conn.display().get_registry(&qh, ());
@@ -767,6 +827,9 @@ pub fn run_wayland_session_locker_with_locale(
             }
         }
 
+        // 1b. Pull latest off-thread battery & MPRIS status snapshot (non-blocking).
+        state.sync_status_snapshot();
+
         // Per `ext_session_lock_v1` spec: `unlock_and_destroy` MUST ONLY be called after `locked` event!
         if pam_authenticated_pending_unlock && state.is_locked {
             if let Some(lock) = state.session_lock.take() {
@@ -783,6 +846,12 @@ pub fn run_wayland_session_locker_with_locale(
             {
                 kbd.release();
             }
+            if let Some(ptr) = state.pointer.take()
+                && wayland_client::Proxy::version(&ptr) >= 3
+            {
+                ptr.release();
+            }
+            state.status_worker = None;
             let _ = conn.flush();
             return Ok(());
         }
@@ -1123,6 +1192,74 @@ impl Dispatch<wl_seat::WlSeat, ()> for LockerState {
             {
                 kbd.release();
             }
+
+            let has_ptr = caps.contains(wl_seat::Capability::Pointer);
+            if has_ptr && state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            } else if !has_ptr {
+                state.pointer_output = None;
+                if state.hovered_media_btn.take().is_some() {
+                    state.needs_redraw = true;
+                }
+                if let Some(ptr) = state.pointer.take()
+                    && wayland_client::Proxy::version(&ptr) >= 3
+                {
+                    ptr.release();
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for LockerState {
+    fn event(
+        state: &mut Self,
+        _ptr: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                let target_out = state
+                    .outputs
+                    .iter()
+                    .find(|(_, out)| out.wl_surface == surface)
+                    .map(|(&name, _)| name);
+                state.pointer_output = target_out;
+                state.pointer_logical_pos = (surface_x, surface_y);
+                state.update_pointer_hover();
+            }
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer_output = None;
+                if state.hovered_media_btn.take().is_some() {
+                    state.needs_redraw = true;
+                }
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer_logical_pos = (surface_x, surface_y);
+                state.update_pointer_hover();
+            }
+            wl_pointer::Event::Button {
+                button,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } if button == LINUX_BTN_LEFT => {
+                if let Some(action) = state.hit_test_pointer_media_button() {
+                    state.dispatch_media_action(action);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1195,8 +1332,60 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for LockerState {
 }
 
 impl LockerState {
+    fn sync_status_snapshot(&mut self) {
+        let Some(worker) = self.status_worker.as_ref() else {
+            return;
+        };
+        let next = worker.snapshot();
+        if next != self.status_snapshot {
+            self.status_snapshot = next;
+            if self.status_snapshot.media.is_none() && self.hovered_media_btn.is_some() {
+                self.hovered_media_btn = None;
+            }
+            self.needs_redraw = true;
+        }
+    }
+
+    fn hit_test_pointer_media_button(&self) -> Option<MediaControlAction> {
+        if self.hide_media || self.status_snapshot.media.is_none() {
+            return None;
+        }
+        let out_name = self.pointer_output?;
+        let out = self.outputs.get(&out_name)?;
+        let targets = out.media_hit_targets?;
+        let (lx, ly) = self.pointer_logical_pos;
+        let (px, py) = out.logical_to_physical_point(lx, ly);
+        targets.hit_test(px, py)
+    }
+
+    fn update_pointer_hover(&mut self) {
+        let next = self.hit_test_pointer_media_button();
+        if next != self.hovered_media_btn {
+            self.hovered_media_btn = next;
+            self.needs_redraw = true;
+        }
+    }
+
+    fn dispatch_media_action(&mut self, action: MediaControlAction) {
+        if self.hide_media || self.verifying {
+            return;
+        }
+        let target_bus = self
+            .status_snapshot
+            .media
+            .as_ref()
+            .map(|m| m.bus_name.clone());
+        if let Some(worker) = self.status_worker.as_ref() {
+            worker.send_media_command(action.to_media_command(), target_bus);
+        }
+    }
+
     fn handle_global_remove(&mut self, name: u32) {
         self.pending_outputs.retain(|(n, _)| *n != name);
+        if self.pointer_output == Some(name) {
+            self.pointer_output = None;
+            self.hovered_media_btn = None;
+        }
         if let Some(removed) = self.outputs.remove(&name) {
             removed.destroy_all();
         }
@@ -1206,10 +1395,17 @@ impl LockerState {
             self.held_backspace_key = None;
             self.held_backspace_since = None;
             self.last_backspace_repeat = None;
+            self.pointer_output = None;
+            self.hovered_media_btn = None;
             if let Some(kbd) = self.keyboard.take()
                 && wayland_client::Proxy::version(&kbd) >= 3
             {
                 kbd.release();
+            }
+            if let Some(ptr) = self.pointer.take()
+                && wayland_client::Proxy::version(&ptr) >= 3
+            {
+                ptr.release();
             }
         }
     }
@@ -1224,6 +1420,22 @@ impl LockerState {
             return;
         }
         if self.verifying {
+            return;
+        }
+
+        // Hardware media keys (`XF86AudioPlay`/`Pause`/`Next`/`Prev`) never mutate the password
+        // buffer or clear error banners.
+        if let Some(media_cmd) = self.xkb.media_key_command(key) {
+            if !self.hide_media
+                && let Some(worker) = self.status_worker.as_ref()
+            {
+                let target_bus = self
+                    .status_snapshot
+                    .media
+                    .as_ref()
+                    .map(|m| m.bus_name.clone());
+                worker.send_media_command(media_cmd, target_bus);
+            }
             return;
         }
 
@@ -1303,6 +1515,10 @@ mod tests {
             seat: None,
             seat_global_name: None,
             keyboard: None,
+            pointer: None,
+            pointer_output: None,
+            pointer_logical_pos: (0.0, 0.0),
+            hovered_media_btn: None,
             lock_manager: None,
             fractional_manager: None,
             viewporter: None,
@@ -1329,6 +1545,9 @@ mod tests {
             last_error_message: None,
             start_instant: Instant::now(),
             needs_redraw: false,
+            hide_media: false,
+            status_snapshot: LockStatusSnapshot::default(),
+            status_worker: None,
             pam_tx,
             pam_wakeup_write: Arc::new(w),
         };
@@ -1556,5 +1775,60 @@ mod tests {
             message: "opaque-internal-detail".to_string(),
         })));
         assert_eq!(state.last_error_message, None);
+    }
+
+    #[test]
+    fn pointer_media_hit_testing_scales_fractional_coords_and_respects_hide_media() {
+        use crate::media_status::{HitRect, NowPlayingSnapshot};
+
+        let (sock_client, _sock_server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(sock_client).unwrap();
+        let eq: EventQueue<LockerState> = conn.new_event_queue();
+        let qh = eq.handle();
+        let registry = conn.display().get_registry(&qh, ());
+
+        let xkb = XkbKeyboardState::new().unwrap();
+        let (mut state, _pam_rx) = make_test_locker_state(xkb);
+        state.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(1, 6, &qh, ()));
+        let mgr = registry.bind::<ExtSessionLockManagerV1, _, _>(2, 1, &qh, ());
+        state.session_lock = Some(mgr.lock(&qh, ()));
+        state.viewporter = Some(registry.bind::<WpViewporter, _, _>(3, 1, &qh, ()));
+
+        let out_1 = registry.bind::<wl_output::WlOutput, _, _>(11, 4, &qh, 11);
+        state.bind_lock_surface_for_output(11, out_1, &qh);
+        {
+            let s1 = state.outputs.get_mut(&11).unwrap();
+            s1.logical_width = 1920;
+            s1.logical_height = 1080;
+            s1.preferred_scale_120 = Some(150); // 1.25x fractional -> 2400x1350 physical
+            s1.configured = true;
+            assert_eq!(s1.physical_dimensions(), (2400, 1350, 1.25));
+            s1.media_hit_targets = Some(MediaHitTargets {
+                card: HitRect::new(1000.0, 500.0, 500.0, 80.0),
+                previous: HitRect::new(1350.0, 520.0, 36.0, 36.0),
+                play_pause: HitRect::new(1400.0, 520.0, 36.0, 36.0),
+                next: HitRect::new(1450.0, 520.0, 36.0, 36.0),
+            });
+        }
+
+        state.status_snapshot.media = Some(NowPlayingSnapshot {
+            bus_name: "org.mpris.MediaPlayer2.mpv".into(),
+            player_identity: "mpv".into(),
+            title: "Track".into(),
+            artist: "Artist".into(),
+            playing: true,
+        });
+        state.pointer_output = Some(11);
+        // Logical (1134.4, 538.0 / 1.25 = 430.4) -> physical (1418.0, 538.0) inside `play_pause`!
+        state.pointer_logical_pos = (1418.0 / 1.25, 538.0 / 1.25);
+        state.update_pointer_hover();
+        assert_eq!(state.hovered_media_btn, Some(MediaControlAction::PlayPause));
+        assert!(state.needs_redraw);
+
+        // Privacy toggle hides media hit-testing immediately.
+        state.hide_media = true;
+        assert_eq!(state.hit_test_pointer_media_button(), None);
+
+        drop(state);
     }
 }

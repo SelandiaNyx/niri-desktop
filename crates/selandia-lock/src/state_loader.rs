@@ -1,4 +1,5 @@
-//! User theme, language & wallpaper state reader (`~/.local/state/selandia-niri/{language,appearance,wallpaper}.json`)
+//! User theme, language, privacy & wallpaper state reader
+//! (`~/.local/state/selandia-niri/{language,appearance,wallpaper,lock}.json`)
 //! and zero-dependency POSIX wall-clock / strict single-language date formatter.
 
 use std::env;
@@ -32,6 +33,13 @@ struct AppearanceJson {
     font_size: Option<f32>,
     locale: Option<String>,
     ui_language: Option<String>,
+    hide_lock_media: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LockJson {
+    hide_media: Option<bool>,
+    show_media: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -51,6 +59,7 @@ pub struct LockVisualConfig {
     pub theme: ResolvedTheme,
     pub wallpaper_path: Option<PathBuf>,
     pub locale: UiLocale,
+    pub hide_media: bool,
 }
 
 /// Resolve the user's private state directory strictly from `$XDG_STATE_HOME`, `$HOME`, or
@@ -163,6 +172,7 @@ pub fn load_visual_config_with_overrides(
                 .filter(|p| is_supported_image_file(p))
                 .map(Path::to_path_buf),
             locale: locale_override.unwrap_or_else(UiLocale::from_env),
+            hide_media: crate::media_status::is_media_hidden_from_env(false),
         };
     };
     load_visual_config_from_dir_with_corner_profile(
@@ -267,10 +277,26 @@ pub fn load_visual_config_from_dir_with_corner_profile(
         .map(Path::to_path_buf)
         .or_else(|| resolve_active_wallpaper(dir, mode));
 
+    let lock_json: LockJson = fs::read_to_string(dir.join("lock.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+
+    let cfg_hide_media = lock_json
+        .hide_media
+        .or_else(|| lock_json.show_media.map(|show| !show))
+        .or(app_json.hide_lock_media);
+    let env_hide_media = env::var(crate::media_status::ENV_HIDE_MEDIA).ok();
+    let hide_media = crate::media_status::resolve_hide_media_setting(
+        cfg_hide_media,
+        env_hide_media.as_deref(),
+    );
+
     LockVisualConfig {
         theme,
         wallpaper_path,
         locale,
+        hide_media,
     }
 }
 
@@ -571,5 +597,50 @@ mod tests {
         if let Some(dir) = state_dir() {
             assert_ne!(dir, Path::new("/tmp/selandia-niri"));
         }
+    }
+
+    #[test]
+    fn lock_media_privacy_toggle_loads_from_lock_and_appearance_json() {
+        let tmp = std::env::temp_dir().join(format!(
+            "selandia-lock-privacy-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Default when neither file sets it: visible (`hide_media = false`) unless env overrides.
+        let cfg_default = load_visual_config_from_dir(&tmp, None, None, None, None);
+        if env::var_os(crate::media_status::ENV_HIDE_MEDIA).is_none() {
+            assert!(!cfg_default.hide_media);
+        }
+
+        // `appearance.json` fallback toggle
+        fs::write(
+            tmp.join("appearance.json"),
+            r#"{"hide_lock_media":true}"#,
+        )
+        .unwrap();
+        let cfg_app = load_visual_config_from_dir(&tmp, None, None, None, None);
+        if env::var_os(crate::media_status::ENV_HIDE_MEDIA).is_none() {
+            assert!(cfg_app.hide_media);
+        }
+
+        // Dedicated `lock.json` (`show_media` / `hide_media`) takes precedence over `appearance.json`.
+        fs::write(tmp.join("lock.json"), r#"{"show_media":true}"#).unwrap();
+        let cfg_lock_show = load_visual_config_from_dir(&tmp, None, None, None, None);
+        if env::var_os(crate::media_status::ENV_HIDE_MEDIA).is_none() {
+            assert!(!cfg_lock_show.hide_media);
+        }
+
+        fs::write(tmp.join("lock.json"), r#"{"hide_media":true}"#).unwrap();
+        let cfg_lock_hide = load_visual_config_from_dir(&tmp, None, None, None, None);
+        if env::var_os(crate::media_status::ENV_HIDE_MEDIA).is_none() {
+            assert!(cfg_lock_hide.hide_media);
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
