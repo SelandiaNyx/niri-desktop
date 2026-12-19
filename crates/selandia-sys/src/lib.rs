@@ -4,7 +4,7 @@
 //! - `resource_io`: Zero-subprocess `/proc/net/dev`, `/proc/diskstats` + `/sys/block`, `/proc/<pid>/io`, bounded `/proc/<pid>/fd` categorization, and `/proc/net/{tcp,tcp6,udp,udp6}` socket inode resolver.
 //! - `device_tree`: Zero-subprocess PCIe/IOMMU & USB hardware device tree (`pci.ids`/`usb.ids`), sanitized Markdown diagnostic report generator, and unified per-app launch profiles (`app_launch_profiles.json`).
 //! - `audio`: PipeWire/PulseAudio (`libpulse` + event-driven `pactl subscribe` & JSON) sink/source/per-app stream mixer & quantum controller.
-//! - `brightness`: `/sys/class/backlight` + direct `libddcutil.so.5` (`VCP 0x10`) cached & coalesced brightness engine.
+//! - `brightness`: `/sys/class/backlight` + on-demand `ddcutil` CLI (`VCP 0x10`) cached & coalesced brightness engine (zero `libddcutil.so.*` SONAME coupling).
 //! - `dbus_services`: Pure `zbus 6.6` async clients & agents for `NetworkManager`, `BlueZ`, `PowerProfiles`/`PerfOrchestrator`, `MPRIS`, `Logind`, and `PolkitAgent`.
 //! - `sni_tray`: Native `StatusNotifierWatcher` (`org.kde.*` & `org.freedesktop.*`), `StatusNotifierHost`, `SniItemClient` (`ARGB32` -> `RGBA8`/`BGRA8`), and recursive `com.canonical.dbusmenu` engine.
 //! - `wallpaper_engine`: Lossless `wallpaper.json` state, Steam Workshop `431960` (`Wallpaper Engine`) + local scanner, `mpvpaper`/`linux-wallpaperengine` controller, fullscreen/gaming `SIGSTOP`/`SIGCONT` auto-pauser, PipeWire smart muter, and playlist scheduler.
@@ -158,7 +158,7 @@ pub use autostart::{
     set_app_autostart_in, toggle_host_firewall_via_polkit, validate_desktop_id,
 };
 pub use brightness::{
-    BrightnessBackend, BrightnessController, BrightnessError, ddcutil_library_version,
+    BrightnessBackend, BrightnessController, BrightnessError, ddcutil_cli_available,
     detect_brightness_backend,
 };
 pub use capture::{

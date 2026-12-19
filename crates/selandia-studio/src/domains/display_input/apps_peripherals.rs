@@ -136,7 +136,7 @@ pub(super) fn build_core_default_apps_card(
             empty_dd.set_sensitive(false);
             empty_dd.set_tooltip_text(Some(tr(
                 loc,
-                "系统中未检测到匹配此角色的桌面应用 (.desktop)",
+                "系统中未检测到匹配此角色的桌面应用",
                 "No desktop application candidates detected for this role",
             )));
             row_box.append(&icon);

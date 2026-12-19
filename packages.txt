@@ -23,7 +23,6 @@ libxkbcommon
 sqlite
 pam
 libpulse
-ddcutil
 polkit
 mpv
 
@@ -66,6 +65,7 @@ noto-fonts-emoji
 ttf-jetbrains-mono-nerd
 
 # Optional official Arch `extra` enhancers & modern companions (excluded from required transactions; 0 AUR required):
+# optional repo ddcutil | on-demand DDC/CI external monitor brightness CLI (zero libddcutil SONAME coupling)
 # optional repo greetd | native Wayland display manager hosting `selandia-greeter`
 # optional repo nautilus | GTK4 graphical file manager (`Mod+E` primary)
 # optional repo yazi | fast terminal file manager with live Selandia theme sync (`y`)

@@ -1350,7 +1350,6 @@ run_runtime_and_session_checks() {
         wl-paste
         notify-send
         tesseract
-        ddcutil
         wpctl
         pw-metadata
         pactl
@@ -1375,6 +1374,12 @@ run_runtime_and_session_checks() {
             step_fail "required runtime binary missing: ${cmd}"
         fi
     done
+
+    if command -v ddcutil >/dev/null 2>&1; then
+        step_ok "optional binary available: ddcutil (external monitor DDC/CI brightness)"
+    else
+        printf '  [INFO] Optional ddcutil CLI not installed (external DDC/CI brightness degrades gracefully; laptop sysfs backlight unaffected).\n'
+    fi
 
     local capture_bin=""
     if [[ -x "${XDG_BIN_HOME:-$HOME/.local/bin}/selandia-capture" ]]; then

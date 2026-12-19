@@ -3,7 +3,7 @@
 //!
 //! - **What this file owns**:
 //!   1. Hardware screen brightness slider driven through `runtime.brightness`
-//!      (`BrightnessController`: `libddcutil.so.5` `VCP 0x10` or laptop `/sys/class/backlight`),
+//!      (`BrightnessController`: on-demand `ddcutil` CLI `VCP 0x10` or laptop `/sys/class/backlight`),
 //!      with 150ms coalesced debouncing and clean unavailable degradation.
 //!   2. Hardware gamma night-light filter toggle & `2500K..=6500K` slider with quick Kelvin
 //!      presets (`3200K`, `4200K`, `5200K`, `6500K`) persisted atomically to
