@@ -55,6 +55,30 @@ pub(super) struct AppearanceSyncHooks {
     notifying: Rc<Cell<bool>>,
 }
 
+/// Compute WCAG contrast compliance tier label (`AAA` >= 7.0, `AA` >= 4.5, otherwise low).
+pub(super) fn format_wcag_contrast_badge(ratio: f64, locale: UiLocale) -> String {
+    match locale {
+        UiLocale::ZhCn => {
+            if ratio >= 7.0 {
+                format!("WCAG AAA {ratio:.1}:1")
+            } else if ratio >= 4.5 {
+                format!("WCAG AA {ratio:.1}:1")
+            } else {
+                format!("对比度偏低 {ratio:.1}:1")
+            }
+        }
+        UiLocale::EnUs => {
+            if ratio >= 7.0 {
+                format!("WCAG AAA {ratio:.1}:1")
+            } else if ratio >= 4.5 {
+                format!("WCAG AA {ratio:.1}:1")
+            } else {
+                format!("Low Contrast {ratio:.1}:1")
+            }
+        }
+    }
+}
+
 impl AppearanceSyncHooks {
     fn new(hero_badge: gtk4::Label) -> Self {
         Self {
@@ -75,9 +99,9 @@ impl AppearanceSyncHooks {
             .ink
             .contrast_ratio(cfg.resolved.roles.surface_card);
         self.hero_badge.set_text(&format!(
-            "{} · WCAG AAA {:.1}:1",
+            "{} · {}",
             cfg.resolved.label(cfg.locale),
-            ratio
+            format_wcag_contrast_badge(ratio, cfg.locale)
         ));
         let callbacks: Vec<ThemeUpdater> = self.updaters.borrow().iter().cloned().collect();
         for cb in callbacks {
@@ -189,7 +213,11 @@ pub fn build_appearance_domain(
         .roles
         .ink
         .contrast_ratio(init_cfg.resolved.roles.surface_card);
-    let init_hero_badge = format!("{} · WCAG AAA {:.1}:1", init_cfg.resolved.label(loc), init_contrast);
+    let init_hero_badge = format!(
+        "{} · {}",
+        init_cfg.resolved.label(loc),
+        format_wcag_contrast_badge(init_contrast, loc)
+    );
 
     let (hero, hero_badge) = build_domain_hero(
         tr(loc, "桌面个性化", "PERSONALIZATION"),

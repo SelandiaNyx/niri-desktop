@@ -430,14 +430,14 @@ button.nyx-subcard.selected {{
 .nyx-stream-row {{
   background-color: var(--nyx-surface-high);
   color: var(--nyx-ink);
-  border: 1px solid var(--nyx-hairline);
+  border: 1px solid var(--nyx-border-subtle);
   border-radius: {ctrl_r}px;
   padding: 8px 11px;
   {motion}
 }}
 
 .nyx-stream-row:hover {{
-  border-color: var(--nyx-hairline-strong);
+  border-color: var(--nyx-border-strong);
 }}
 
 /* Archetype, Preset & Wallpaper Studio Cards */
@@ -445,7 +445,7 @@ button.nyx-subcard.selected {{
 .nyx-preset-card {{
   background-color: var(--nyx-surface-high);
   color: var(--nyx-ink);
-  border: 1px solid var(--nyx-hairline-strong);
+  border: 1px solid var(--nyx-border-strong);
   border-radius: {card_r}px;
   padding: 9px 11px;
   {motion}
@@ -468,7 +468,7 @@ button.nyx-subcard.selected {{
 
 .nyx-wallpaper-tile {{
   background-color: var(--nyx-sunken);
-  border: 1px solid var(--nyx-hairline-strong);
+  border: 1px solid var(--nyx-border-strong);
   border-radius: {ctrl_r}px;
   padding: 5px;
   {motion}
@@ -494,7 +494,7 @@ button.nyx-subcard.selected {{
 .nyx-pill-btn {{
   background-color: var(--nyx-surface-high);
   color: var(--nyx-ink);
-  border: 1px solid var(--nyx-hairline-strong);
+  border: 1px solid var(--nyx-border-strong);
   border-radius: {pill_r}px;
   padding: 4px 10px;
   min-height: 28px;
@@ -623,7 +623,7 @@ menubutton.nyx-cpu-menu.active > button {{
 
 .nyx-swatch-chip {{
   background-color: var(--nyx-sunken);
-  border: 1px solid var(--nyx-hairline-strong);
+  border: 1px solid var(--nyx-border-strong);
   border-radius: {ctrl_r}px;
   padding: 4px 6px;
   min-width: 78px;
@@ -641,7 +641,7 @@ menubutton.nyx-cpu-menu.active > button {{
   font-feature-settings: "tnum" 1, "zero" 1;
   background-color: var(--nyx-sunken);
   color: var(--nyx-ink-secondary);
-  border: 1px solid var(--nyx-hairline-strong);
+  border: 1px solid var(--nyx-border-strong);
   border-radius: {pill_r}px;
   padding: 2px 7px;
 }}
@@ -691,9 +691,9 @@ menubutton.nyx-cpu-menu.active > button {{
   font-feature-settings: "tnum" 1, "zero" 1;
   background-color: var(--nyx-sunken);
   color: var(--nyx-ink);
-  border: 1px solid var(--nyx-hairline-strong);
+  border: 1px solid var(--nyx-border-strong);
   border-radius: {ctrl_r}px;
-  box-shadow: 0 2px 0 0 var(--nyx-hairline-strong);
+  box-shadow: 0 2px 0 0 var(--nyx-border-strong);
   padding: 2px 7px;
   min-width: 22px;
 }}
@@ -719,7 +719,7 @@ menubutton.nyx-cpu-menu.active > button {{
 
 progressbar.nyx-meter trough {{
   background-color: var(--nyx-sunken);
-  border: 1px solid var(--nyx-hairline-strong);
+  border: 1px solid var(--nyx-border-strong);
   border-radius: {pill_r}px;
   min-height: 8px;
 }}
@@ -745,7 +745,7 @@ progressbar.nyx-meter.err progress {{
 /* Canvas & Monospace Code / Log Inspector */
 .nyx-canvas-frame {{
   background-color: var(--nyx-sunken);
-  border: 1px solid var(--nyx-hairline-strong);
+  border: 1px solid var(--nyx-border-strong);
   border-radius: {card_r}px;
   padding: 4px;
 }}
@@ -762,7 +762,7 @@ textview.nyx-code-editor text {{
 
 .nyx-code-scroll {{
   background-color: var(--nyx-sunken);
-  border: 1px solid var(--nyx-hairline-strong);
+  border: 1px solid var(--nyx-border-strong);
   border-radius: {ctrl_r}px;
 }}
 
@@ -859,7 +859,7 @@ button.nyx-nav-back-btn {{
   background-image: none;
   background-color: var(--nyx-surface-high);
   color: var(--nyx-ink);
-  border: 1px solid var(--nyx-hairline-strong);
+  border: 1px solid var(--nyx-border-strong);
   border-radius: {pill_r}px;
   padding: 4px 8px;
   min-width: 28px;
@@ -886,7 +886,7 @@ button.nyx-nav-back-btn:focus-visible {{
 
 button.nyx-nav-back-btn:disabled {{
   background-color: transparent;
-  border-color: var(--nyx-hairline);
+  border-color: var(--nyx-border-subtle);
   color: var(--nyx-ink-muted);
   opacity: 0.42;
 }}
@@ -925,7 +925,12 @@ button.nyx-nav-back-btn:disabled {{
   border-left: {banner_spine_w}px solid var(--nyx-warning);
 }}
 
+button.nyx-autofix-trigger,
 .nyx-autofix-trigger {{
+  background-image: none;
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
   border-radius: {ctrl_r}px;
   padding: 2px 6px;
   {motion}
@@ -962,7 +967,7 @@ button.nyx-nav-back-btn:disabled {{
 
 .nyx-autofix-row {{
   background-color: var(--nyx-surface-card);
-  border: 1px solid var(--nyx-hairline);
+  border: 1px solid var(--nyx-border-subtle);
   border-radius: {ctrl_r}px;
   padding: 8px 10px;
 }}
@@ -1138,6 +1143,7 @@ mod tests {
         let css = generate_studio_css(&soft);
         assert!(css.contains("--nyx-on-error:"));
         assert!(css.contains("color: var(--nyx-on-error);"));
+        assert!(!css.contains("var(--nyx-hairline"));
         let active_block = css
             .split(".nyx-rail-workspace.active")
             .nth(1)

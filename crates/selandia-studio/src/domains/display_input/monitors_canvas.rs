@@ -57,7 +57,7 @@ impl EditableMonitor {
             .min(out.modes.len().saturating_sub(1));
         let (scale, transform, pos_x, pos_y) = match out.logical {
             Some(ref l) => (l.scale, l.transform.to_ascii_lowercase(), l.x, l.y),
-            None => (1.25, "normal".into(), 0, 0),
+            None => (1.0, "normal".into(), 0, 0),
         };
         Self {
             selected_mode_idx,
@@ -164,10 +164,13 @@ fn parse_display_kdl_vrr_on_demand(kdl: &str) -> std::collections::HashMap<Strin
             && let Some(rel_end) = rest[first_q + 1..].find('"')
         {
             current_output = Some(rest[first_q + 1..first_q + 1 + rel_end].to_string());
-        } else if let Some(ref out_name) = current_output
-            && line.starts_with("variable-refresh-rate")
+        }
+        if let Some(ref out_name) = current_output
+            && line.contains("variable-refresh-rate")
         {
-            let on_demand = line.contains("on-demand=true");
+            // Handle whitespace around `=` (`on-demand = true`) and inline single-line blocks.
+            let compact: String = line.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            let on_demand = compact.contains("on-demand=true");
             map.insert(out_name.clone(), on_demand);
         }
         brace_depth += line.matches('{').count() as i32;
@@ -189,24 +192,9 @@ pub(super) fn initial_monitors_and_hero_summary(
     } else {
         initial.niri_outputs.clone()
     };
-    let kdl_path = initial
-        .niri_root_config
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join("conf/display-settings.kdl");
-    let vrr_modes = std::fs::read_to_string(&kdl_path)
-        .ok()
-        .map(|raw| parse_display_kdl_vrr_on_demand(&raw))
-        .unwrap_or_default();
     let list: Vec<EditableMonitor> = raw_outputs
         .into_iter()
-        .map(|out| {
-            let mut mon = EditableMonitor::from_niri(out);
-            if let Some(&on_demand) = vrr_modes.get(&mon.raw.name) {
-                mon.vrr_on_demand = on_demand;
-            }
-            mon
-        })
+        .map(EditableMonitor::from_niri)
         .collect();
     let m = &list[0];
     let (lw, lh) = m.logical_size();
@@ -364,8 +352,11 @@ pub(super) fn build_monitors_canvas_card(
     let vrr_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let vrr_lbl = gtk4::Label::new(Some(tr(loc, "VRR 可变刷新率：", "VRR:")));
     vrr_lbl.add_css_class("nyx-caption");
+    let init_vrr_supported = monitors.borrow()[0].raw.vrr_supported;
+    let init_vrr_enabled = init_vrr_supported && monitors.borrow()[0].vrr_enabled;
     let vrr_switch = gtk4::Switch::builder()
-        .active(monitors.borrow()[0].vrr_enabled)
+        .active(init_vrr_enabled)
+        .sensitive(!runtime.read_only_mode && init_vrr_supported)
         .valign(gtk4::Align::Center)
         .build();
     set_pointer(&vrr_switch);
@@ -373,6 +364,7 @@ pub(super) fn build_monitors_canvas_card(
     let vrr_ondemand_btn = gtk4::ToggleButton::with_label(tr(loc, "按需开启", "On-Demand"));
     vrr_ondemand_btn.add_css_class("nyx-pill-btn");
     vrr_ondemand_btn.set_active(monitors.borrow()[0].vrr_on_demand);
+    vrr_ondemand_btn.set_sensitive(!runtime.read_only_mode && init_vrr_supported && init_vrr_enabled);
     set_pointer(&vrr_ondemand_btn);
 
     vrr_box.append(&vrr_lbl);
@@ -395,11 +387,19 @@ pub(super) fn build_monitors_canvas_card(
     set_pointer(&apply_display_btn);
 
     vrr_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[vrr_lbl.upcast_ref()])]);
-    vrr_switch.set_tooltip_text(Some(tr(
-        loc,
-        "启用或关闭显示器可变刷新率 (VRR)",
-        "Enable or disable Variable Refresh Rate (VRR)",
-    )));
+    vrr_switch.set_tooltip_text(Some(if init_vrr_supported {
+        tr(
+            loc,
+            "启用或关闭显示器可变刷新率 (VRR)",
+            "Enable or disable Variable Refresh Rate (VRR)",
+        )
+    } else {
+        tr(
+            loc,
+            "当前显示器未报告支持可变刷新率 (VRR)",
+            "This display does not report Variable Refresh Rate (VRR) support",
+        )
+    }));
 
     let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
@@ -542,6 +542,7 @@ pub(super) fn build_monitors_canvas_card(
         let vrr_sw_c = vrr_switch.clone();
         let vrr_od_c = vrr_ondemand_btn.clone();
         let refresh_c = Rc::clone(&refresh_canvas_readouts);
+        let ro_mode = runtime.read_only_mode;
 
         Rc::new(move || {
             let mon_opt = mons.borrow().get(sel.get()).cloned();
@@ -556,8 +557,23 @@ pub(super) fn build_monitors_canvas_card(
             populate_mode_string_list(&mode_model_c, &m);
             mode_dd_c.set_selected(m.selected_mode_idx as u32);
             tf_dd_c.set_selected(tf_idx as u32);
-            vrr_sw_c.set_active(m.vrr_enabled);
+            vrr_sw_c.set_sensitive(!ro_mode && m.raw.vrr_supported);
+            vrr_sw_c.set_active(m.raw.vrr_supported && m.vrr_enabled);
+            vrr_sw_c.set_tooltip_text(Some(if m.raw.vrr_supported {
+                tr(
+                    loc,
+                    "启用或关闭显示器可变刷新率 (VRR)",
+                    "Enable or disable Variable Refresh Rate (VRR)",
+                )
+            } else {
+                tr(
+                    loc,
+                    "当前显示器未报告支持可变刷新率 (VRR)",
+                    "This display does not report Variable Refresh Rate (VRR) support",
+                )
+            }));
             vrr_od_c.set_active(m.vrr_on_demand);
+            vrr_od_c.set_sensitive(!ro_mode && m.raw.vrr_supported && m.vrr_enabled);
             sup.set(false);
             refresh_c();
         })
@@ -627,13 +643,23 @@ pub(super) fn build_monitors_canvas_card(
         let sel = Rc::clone(&selected_idx);
         let sup = Rc::clone(&suppress_monitor_ui);
         let refresh = Rc::clone(&refresh_canvas_readouts);
+        let od_btn = vrr_ondemand_btn.clone();
+        let ro_mode = runtime.read_only_mode;
         vrr_switch.connect_state_set(move |_, active| {
             if sup.get() {
                 return glib::Propagation::Proceed;
             }
+            let supported = mons
+                .borrow()
+                .get(sel.get())
+                .is_some_and(|m| m.raw.vrr_supported);
+            if !supported {
+                return glib::Propagation::Stop;
+            }
             if let Some(m) = mons.borrow_mut().get_mut(sel.get()) {
                 m.vrr_enabled = active;
             }
+            od_btn.set_sensitive(!ro_mode && active);
             refresh();
             glib::Propagation::Proceed
         });
@@ -652,6 +678,52 @@ pub(super) fn build_monitors_canvas_card(
             }
             refresh();
         });
+    }
+
+    {
+        // Load `variable-refresh-rate on-demand=...` hints off the GTK main thread so cold
+        // rendering never blocks on filesystem I/O.
+        let kdl_path = runtime
+            .niri_root_config
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("conf/display-settings.kdl");
+        let mons_kdl = Rc::clone(&monitors);
+        let base_kdl = Rc::clone(&baseline_monitors);
+        let sync_kdl = Rc::clone(&sync_controls_from_selected);
+        coord.spawn_scoped(
+            runtime,
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    std::fs::read_to_string(&kdl_path)
+                        .ok()
+                        .map(|raw| parse_display_kdl_vrr_on_demand(&raw))
+                        .unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default()
+            },
+            move |vrr_modes| {
+                if vrr_modes.is_empty() {
+                    return;
+                }
+                let is_dirty = monitors_differ(&base_kdl.borrow(), &mons_kdl.borrow());
+                if is_dirty {
+                    return;
+                }
+                for m in base_kdl.borrow_mut().iter_mut() {
+                    if let Some(&on_demand) = vrr_modes.get(&m.raw.name) {
+                        m.vrr_on_demand = on_demand;
+                    }
+                }
+                for m in mons_kdl.borrow_mut().iter_mut() {
+                    if let Some(&on_demand) = vrr_modes.get(&m.raw.name) {
+                        m.vrr_on_demand = on_demand;
+                    }
+                }
+                sync_kdl();
+            },
+        );
     }
 
     {
@@ -916,7 +988,9 @@ fn show_10s_auto_revert_dialog(
             let niri_bg = rt_c.niri.clone();
             let prev_bg = prev_c.clone();
             rt_c.tokio_rt.spawn(async move {
-                let _ = dispatch_niri_output_configs(ro_bg, niri_bg, prev_bg).await;
+                if let Err(err) = dispatch_niri_output_configs(ro_bg, niri_bg, prev_bg).await {
+                    tracing::warn!(%err, "failed dispatching reverted niri output configs");
+                }
             });
             sync_c();
             status_c.set_text(tr(
@@ -1375,5 +1449,23 @@ mod tests {
         assert!((cfg.scale - 1.5).abs() < 1e-6);
         assert_eq!(cfg.transform, "90");
         assert!(cfg.vrr_enabled && cfg.vrr_on_demand);
+    }
+
+    #[test]
+    fn parse_display_kdl_vrr_on_demand_handles_inline_and_spaced_attributes() {
+        let kdl = r#"
+output "DP-1" {
+    mode "2560x1440@144"
+    variable-refresh-rate on-demand = true
+}
+output "HDMI-A-1" {
+    variable-refresh-rate on-demand=false
+}
+output "eDP-1" { variable-refresh-rate on-demand=true }
+"#;
+        let parsed = parse_display_kdl_vrr_on_demand(kdl);
+        assert_eq!(parsed.get("DP-1"), Some(&true));
+        assert_eq!(parsed.get("HDMI-A-1"), Some(&false));
+        assert_eq!(parsed.get("eDP-1"), Some(&true));
     }
 }

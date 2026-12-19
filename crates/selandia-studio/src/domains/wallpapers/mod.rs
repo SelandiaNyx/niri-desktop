@@ -128,6 +128,7 @@ pub(super) struct WallpaperDomainShared {
     pub switch_subtab: SubtabSwitchFn,
     pub suppress_audio_feedback: Rc<Cell<bool>>,
     selection_listeners: Rc<RefCell<Vec<VoidListener>>>,
+    display_fit_listeners: Rc<RefCell<Vec<VoidListener>>>,
     playlist_listeners: Rc<RefCell<Vec<VoidListener>>>,
     audio_listeners: Rc<RefCell<Vec<AudioListener>>>,
     gallery_refresh_hook: VoidHookSlot,
@@ -177,6 +178,7 @@ impl WallpaperDomainShared {
             switch_subtab,
             suppress_audio_feedback: Rc::new(Cell::new(false)),
             selection_listeners: Rc::new(RefCell::new(Vec::new())),
+            display_fit_listeners: Rc::new(RefCell::new(Vec::new())),
             playlist_listeners: Rc::new(RefCell::new(Vec::new())),
             audio_listeners: Rc::new(RefCell::new(Vec::new())),
             gallery_refresh_hook: Rc::new(RefCell::new(None)),
@@ -190,6 +192,17 @@ impl WallpaperDomainShared {
 
     pub fn notify_selection_changed(&self) {
         let list: Vec<VoidListener> = self.selection_listeners.borrow().clone();
+        for cb in list {
+            cb();
+        }
+    }
+
+    pub fn on_display_fit_changed(&self, cb: VoidListener) {
+        self.display_fit_listeners.borrow_mut().push(cb);
+    }
+
+    pub fn notify_display_fit_changed(&self) {
+        let list: Vec<VoidListener> = self.display_fit_listeners.borrow().clone();
         for cb in list {
             cb();
         }
@@ -616,10 +629,20 @@ pub(super) fn load_thumbnail_async(
         return;
     }
 
+    // Bound concurrent thumbnail decodes so loading 72+ tiles never floods Tokio's blocking pool.
+    static THUMB_DECODE_SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let sem = std::sync::Arc::clone(
+        THUMB_DECODE_SEM.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4))),
+    );
+
     let pic_weak = pic.downgrade();
     let cache_weak = thumb_cache.map(Rc::downgrade);
     runtime.spawn_on_main(
         async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return None;
+            };
             tokio::task::spawn_blocking(move || {
                 if let Ok(mut pb) =
                     gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(&path, max_w, max_h, true)

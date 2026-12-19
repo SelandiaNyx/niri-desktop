@@ -37,6 +37,52 @@ use crate::runtime::{StudioInitialData, StudioRuntime};
 
 const XKB_CODES: [&str; 5] = ["us", "us(intl)", "gb", "de", "jp"];
 
+/// Build XKB layout dropdown options while preserving any active layout/variant outside the
+/// built-in 5-item list (preventing silent overwrites to `"us"` for `fr`, `ru`, `dvorak`, `us,cn`).
+pub(super) fn build_xkb_options(
+    layout: &str,
+    variant: &str,
+    loc: UiLocale,
+) -> (Vec<String>, Vec<String>, usize) {
+    let base_labels = [
+        tr(loc, "美式标准键盘", "US Standard"),
+        tr(loc, "美式国际键盘", "US International"),
+        tr(loc, "英式标准键盘", "UK Standard"),
+        tr(loc, "德语标准键盘", "German"),
+        tr(loc, "日语标准键盘", "Japanese"),
+    ];
+    let mut codes: Vec<String> = XKB_CODES.iter().map(|s| (*s).to_string()).collect();
+    let mut labels: Vec<String> = base_labels.iter().map(|s| (*s).to_string()).collect();
+
+    let clean_layout = layout.trim();
+    let clean_variant = variant.trim();
+    let active_code = if clean_layout.is_empty() {
+        "us".to_string()
+    } else if clean_variant.is_empty() {
+        clean_layout.to_string()
+    } else {
+        format!("{clean_layout}({clean_variant})")
+    };
+
+    if let Some(idx) = codes.iter().position(|c| c == &active_code) {
+        (codes, labels, idx)
+    } else {
+        codes.insert(0, active_code.clone());
+        labels.insert(0, active_code);
+        (codes, labels, 0)
+    }
+}
+
+/// Split an encoded XKB option (`"us(intl)"`, `"fr"`, `"us,cn"`) back into `(layout, variant)`.
+pub(super) fn parse_xkb_option(code: &str) -> (String, String) {
+    if let Some((lay, rest)) = code.split_once('(')
+        && let Some(var) = rest.strip_suffix(')')
+    {
+        return (lay.trim().to_string(), var.trim().to_string());
+    }
+    (code.trim().to_string(), String::new())
+}
+
 type RefreshHook = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
 /// Pure single-language label and symbolic icon name for an inferred [`InputDeviceCategory`].
@@ -157,12 +203,24 @@ pub(super) fn build_input_settings_card(
             if rt.read_only_mode {
                 return;
             }
-            if let Err(err) = open_fcitx5_config() {
-                coord_c.toast(&match loc {
-                    UiLocale::ZhCn => format!("无法启动 fcitx5-configtool：{err}"),
-                    UiLocale::EnUs => format!("Failed to launch fcitx5-configtool: {err}"),
-                });
-            }
+            let coord_done = coord_c.clone();
+            coord_c.spawn_scoped(
+                &rt,
+                async move {
+                    tokio::task::spawn_blocking(open_fcitx5_config)
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()))
+                },
+                move |res| {
+                    if let Err(err) = res {
+                        coord_done.toast(&match loc {
+                            UiLocale::ZhCn => format!("无法启动 fcitx5-configtool：{err}"),
+                            UiLocale::EnUs => format!("Failed to launch fcitx5-configtool: {err}"),
+                        });
+                    }
+                },
+            );
         });
     }
     in_actions.append(&fcitx_btn);
@@ -179,27 +237,16 @@ pub(super) fn build_input_settings_card(
 
     // Keyboard row: XKB Layout + Repeat Delay + Repeat Rate + NumLock
     let kb_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    let xkb_labels = [
-        tr(loc, "美式标准键盘", "US Standard"),
-        tr(loc, "美式国际键盘", "US International"),
-        tr(loc, "英式标准键盘", "UK Standard"),
-        tr(loc, "德语标准键盘", "German"),
-        tr(loc, "日语标准键盘", "Japanese"),
-    ];
-    let xkb_dd = gtk4::DropDown::from_strings(&xkb_labels);
-    let init_xkb_idx = {
+    let (xkb_codes_vec, xkb_labels_vec, init_xkb_idx) = {
         let cfg = input_cfg.borrow();
-        let active_code = if cfg.xkb_layout == "us" && cfg.xkb_variant == "intl" {
-            "us(intl)"
-        } else {
-            cfg.xkb_layout.as_str()
-        };
-        XKB_CODES
-            .iter()
-            .position(|c| *c == active_code)
-            .unwrap_or(0)
+        build_xkb_options(&cfg.xkb_layout, &cfg.xkb_variant, loc)
     };
+    let xkb_label_refs: Vec<&str> = xkb_labels_vec.iter().map(String::as_str).collect();
+    let xkb_dd = gtk4::DropDown::from_strings(&xkb_label_refs);
+    // Custom non-listed XKB codes (e.g. `fr`, `us(dvorak)`, `us,cn`) are displayed verbatim.
+    xkb_dd.add_css_class("nyx-user-content");
     xkb_dd.set_selected(init_xkb_idx as u32);
+    let xkb_codes = Rc::new(xkb_codes_vec);
     xkb_dd.set_tooltip_text(Some(tr(
         loc,
         "选择全局 XKB 键盘布局映射",
@@ -491,15 +538,14 @@ pub(super) fn build_input_settings_card(
     // Wire InputSettingsKdl widgets
     {
         let cfg = Rc::clone(&input_cfg);
+        let codes_ref = Rc::clone(&xkb_codes);
         xkb_dd.connect_selected_notify(move |dd| {
-            let i = (dd.selected() as usize).min(XKB_CODES.len() - 1);
-            let code = XKB_CODES[i];
-            if code == "us(intl)" {
-                cfg.borrow_mut().xkb_layout = "us".into();
-                cfg.borrow_mut().xkb_variant = "intl".into();
-            } else {
-                cfg.borrow_mut().xkb_layout = code.into();
-                cfg.borrow_mut().xkb_variant.clear();
+            let idx = dd.selected() as usize;
+            if let Some(code) = codes_ref.get(idx) {
+                let (layout, variant) = parse_xkb_option(code);
+                let mut g = cfg.borrow_mut();
+                g.xkb_layout = layout;
+                g.xkb_variant = variant;
             }
         });
     }
@@ -651,18 +697,23 @@ pub(super) fn build_input_settings_card(
             rt.spawn_on_main(
                 async move {
                     let res = snap.save_validated(&root, &target).await;
-                    if res.is_ok()
+                    let reload_err = if res.is_ok()
                         && let Some(c) = niri_c
                     {
-                        let _ = c.action(NiriAction::LoadConfigFile { path: None }).await;
-                    }
-                    res.map_err(|e| e.to_string())
+                        c.action(NiriAction::LoadConfigFile { path: None })
+                            .await
+                            .err()
+                            .map(|e| e.to_string())
+                    } else {
+                        None
+                    };
+                    res.map(|()| reload_err).map_err(|e| e.to_string())
                 },
                 move |res| {
                     btn_done.set_label(tr(loc, "保存输入设置", "Save Input Settings"));
                     btn_done.set_sensitive(true);
                     match res {
-                        Ok(()) => {
+                        Ok(None) => {
                             let msg = tr(loc, "已保存并校验", "Saved & Validated");
                             set_badge_state(&badge_done, BadgeKind::Ok, msg);
                             badge_done.set_tooltip_text(Some("conf/input.kdl"));
@@ -671,6 +722,19 @@ pub(super) fn build_input_settings_card(
                                 "输入设备配置已保存并通过校验。",
                                 "Input device settings saved and validated.",
                             ));
+                        }
+                        Ok(Some(reload_err)) => {
+                            let msg = tr(loc, "已保存 · 重载失败", "Saved · Reload Failed");
+                            set_badge_state(&badge_done, BadgeKind::Warn, msg);
+                            badge_done.set_tooltip_text(Some(&reload_err));
+                            coord_done.toast(&match loc {
+                                UiLocale::ZhCn => {
+                                    format!("已保存 input.kdl，但实时重载失败：{reload_err}")
+                                }
+                                UiLocale::EnUs => {
+                                    format!("Saved input.kdl, but live reload failed: {reload_err}")
+                                }
+                            });
                         }
                         Err(err) => {
                             let msg = tr(loc, "校验未通过已回滚", "Validation Rolled Back");
@@ -1344,5 +1408,30 @@ input {
                 assert_eq!(validate_single_language_copy(loc, &txt), Ok(()));
             }
         }
+    }
+
+    #[test]
+    fn xkb_options_preserve_arbitrary_non_listed_layouts_and_variants() {
+        let (codes, labels, sel) = build_xkb_options("fr", "", UiLocale::ZhCn);
+        assert_eq!(sel, 0);
+        assert_eq!(codes[0], "fr");
+        assert_eq!(labels[0], "fr");
+        assert_eq!(parse_xkb_option(&codes[0]), ("fr".into(), String::new()));
+
+        let (codes_v, _labels_v, sel_v) = build_xkb_options("us", "dvorak", UiLocale::EnUs);
+        assert_eq!(sel_v, 0);
+        assert_eq!(codes_v[0], "us(dvorak)");
+        assert_eq!(
+            parse_xkb_option(&codes_v[0]),
+            ("us".into(), "dvorak".into())
+        );
+
+        let (codes_multi, _, sel_m) = build_xkb_options("us,cn", "", UiLocale::EnUs);
+        assert_eq!(sel_m, 0);
+        assert_eq!(codes_multi[0], "us,cn");
+
+        let (codes_std, _, sel_std) = build_xkb_options("us", "intl", UiLocale::EnUs);
+        assert_eq!(codes_std.len(), XKB_CODES.len());
+        assert_eq!(codes_std[sel_std], "us(intl)");
     }
 }

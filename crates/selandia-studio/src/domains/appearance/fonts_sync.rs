@@ -717,11 +717,7 @@ pub(super) fn build_fonts_themes_card(
                             badge_done.set_text(&format!("{fam_disp} {size_pt}"));
                             {
                                 let mut cfg = rt_done.theme_state.borrow_mut();
-                                cfg.resolved = cfg.resolved.clone().with_font_overrides(
-                                    Some(&fam_disp),
-                                    None,
-                                    None,
-                                );
+                                cfg.set_ui_font_override(Some(fam_disp.clone()));
                                 coord_done.notify_theme_changed(&cfg);
                             }
                             rt_done.send_daemon_ipc(
@@ -788,9 +784,8 @@ pub(super) fn build_fonts_themes_card(
                             badge_done.set_text(&format!("{fam_disp} {size_pt}"));
                             {
                                 let mut cfg = rt_done.theme_state.borrow_mut();
-                                cfg.resolved = cfg.resolved.clone().with_font_overrides(
-                                    None,
-                                    Some(&fam_disp),
+                                cfg.set_mono_font_override(
+                                    Some(fam_disp.clone()),
                                     Some(size_pt as f32),
                                 );
                                 coord_done.notify_theme_changed(&cfg);
@@ -859,6 +854,7 @@ pub(super) fn build_fonts_themes_card(
                                 let mut cfg = rt_done.theme_state.borrow_mut();
                                 cfg.resolved =
                                     cfg.resolved.clone().with_icon_theme(Some(id_disp.clone()));
+                                coord_done.notify_theme_changed(&cfg);
                             }
                             rt_done.send_daemon_ipc(
                                 selandia_ipc::DaemonRequest::reload_theme_simple(None, None),
@@ -928,6 +924,9 @@ pub(super) fn build_fonts_themes_card(
                     match res {
                         Ok(outcome) => {
                             badge_done.set_text(&format!("{id_disp} · {size}px"));
+                            rt_done.send_daemon_ipc(
+                                selandia_ipc::DaemonRequest::reload_theme_simple(None, None),
+                            );
                             let msg = match loc {
                                 UiLocale::ZhCn => {
                                     if outcome.niri_input_kdl_updated {
@@ -1093,9 +1092,13 @@ pub(super) fn build_ecosystem_sync_card(
 
     {
         let apply_fn = Rc::clone(&apply_eco_statuses);
-        runtime.probe_eco_target_statuses(move |statuses| {
-            apply_fn(statuses, loc);
-        });
+        coord.spawn_scoped(
+            runtime,
+            StudioRuntime::probe_eco_targets_async(),
+            move |statuses| {
+                apply_fn(statuses, loc);
+            },
+        );
     }
 
     {

@@ -497,6 +497,7 @@ fn rebuild_sink_cards(
         let disp_name = localize_audio_device_name(&sink.description, false, idx, locale);
         let title = gtk4::Label::new(Some(&disp_name));
         title.add_css_class("nyx-nav-title");
+        title.add_css_class("nyx-user-content");
         title.set_halign(gtk4::Align::Start);
         title.set_hexpand(true);
         configure_ellipsize(&title, 48);
@@ -529,7 +530,9 @@ fn rebuild_sink_cards(
             let audio_c = rt_c.audio.clone();
             let target = sink_name.clone();
             rt_c.tokio_rt.spawn(async move {
-                let _ = audio_c.set_default_sink(&target).await;
+                if let Err(err) = audio_c.set_default_sink(&target).await {
+                    tracing::warn!(%err, sink = %target, "failed setting default audio sink");
+                }
             });
         });
 
@@ -576,6 +579,7 @@ fn rebuild_source_cards(
         let disp_name = localize_audio_device_name(&src.description, true, idx, locale);
         let title = gtk4::Label::new(Some(&disp_name));
         title.add_css_class("nyx-nav-title");
+        title.add_css_class("nyx-user-content");
         title.set_halign(gtk4::Align::Start);
         title.set_hexpand(true);
         configure_ellipsize(&title, 48);
@@ -604,7 +608,9 @@ fn rebuild_source_cards(
             let audio_c = rt_c.audio.clone();
             let target = src_name.clone();
             rt_c.tokio_rt.spawn(async move {
-                let _ = audio_c.set_default_source(&target).await;
+                if let Err(err) = audio_c.set_default_source(&target).await {
+                    tracing::warn!(%err, source = %target, "failed setting default audio source");
+                }
             });
         });
 
@@ -1335,6 +1341,7 @@ pub(super) fn build_echo_cancel_card(
         default_echo_cancel_conf_path().display()
     )));
     conf_path_lbl.add_css_class("nyx-caption");
+    conf_path_lbl.add_css_class("nyx-user-content");
     conf_path_lbl.set_halign(gtk4::Align::Start);
     conf_path_lbl.set_wrap(true);
     conf_path_lbl.set_xalign(0.0);
@@ -1380,6 +1387,7 @@ pub(super) fn build_echo_cancel_card(
         let mon_w = chk_monitor.clone();
         let agc_w = chk_agc.clone();
         let hv_w = chk_hpf_vad.clone();
+        let grid_w = checks_grid;
         let app_btn = apply_btn.clone();
         let eb = ee_badge.clone();
         let ed = ee_desc;
@@ -1395,9 +1403,26 @@ pub(super) fn build_echo_cancel_card(
             hv_w.set_active(st.options.high_pass_filter || st.options.voice_detection);
             sup.set(false);
 
+            let supported = st.is_supported();
+            let controls_ok = !ro_mode && supported;
+            sw.set_sensitive(controls_ok);
+            grid_w.set_sensitive(controls_ok);
+            if !supported {
+                let miss_tip = tr(
+                    loc,
+                    "当前系统未检测到 PipeWire echo-cancel / WebRTC 模块，相关开关已禁用。",
+                    "PipeWire echo-cancel / WebRTC module was not detected; controls are disabled.",
+                );
+                sw.set_tooltip_text(Some(miss_tip));
+                grid_w.set_tooltip_text(Some(miss_tip));
+            } else {
+                sw.set_tooltip_text(None);
+                grid_w.set_tooltip_text(None);
+            }
+
             let (kind, b_txt) = format_echo_cancel_badge(st, loc);
             set_badge_state(&sb, kind, b_txt);
-            app_btn.set_sensitive(!ro_mode && st.conf_installed);
+            app_btn.set_sensitive(controls_ok && st.conf_installed);
             path_w.set_text(&format!(
                 "{} {}",
                 tr(loc, "独立配置文件：", "Drop-in path:"),
@@ -1477,6 +1502,7 @@ pub(super) fn build_echo_cancel_card(
             let sh = shared_c.clone();
             let audio_c = rt.audio.clone();
             let sup_done = Rc::clone(&sup);
+            let ro_done = rt.read_only_mode;
 
             coord_c.spawn_scoped(
                 &rt,
@@ -1489,7 +1515,6 @@ pub(super) fn build_echo_cancel_card(
                     (res, st, snap)
                 },
                 move |(res, st, snap_opt)| {
-                    sw_done.set_sensitive(true);
                     render_done(&st);
                     if let Some(ref s) = snap_opt {
                         sh.apply_snapshot(s);
@@ -1529,7 +1554,9 @@ pub(super) fn build_echo_cancel_card(
                             sup_done.set(true);
                             sw_done.set_active(!enable);
                             sup_done.set(false);
-                            app_done.set_sensitive(sw_done.is_active());
+                            app_done.set_sensitive(
+                                !ro_done && st.is_supported() && sw_done.is_active(),
+                            );
                             cd.toast(&match loc {
                                 UiLocale::ZhCn => format!("更新降噪配置失败：{err}"),
                                 UiLocale::EnUs => format!("Failed updating echo-cancel config: {err}"),
@@ -1545,12 +1572,26 @@ pub(super) fn build_echo_cancel_card(
         let sup = Rc::clone(&suppress_sw);
         let rt = runtime.clone();
         let apply_fn = Rc::clone(&run_apply);
-        main_switch.connect_state_set(move |_, active| {
+        main_switch.connect_state_set(move |sw, active| {
             if sup.get() || rt.read_only_mode {
                 return glib::Propagation::Proceed;
             }
-            apply_fn(active);
-            glib::Propagation::Proceed
+            let heading = if active {
+                tr(loc, "启用降噪并重载 PipeWire", "Enable Echo-Cancel & Reload PipeWire")
+            } else {
+                tr(loc, "关闭降噪并重载 PipeWire", "Disable Echo-Cancel & Reload PipeWire")
+            };
+            let body = tr(
+                loc,
+                "应用 PipeWire 独立降噪配置将重启 pipewire.service，当前音频播放与通话会短暂中断 1–2 秒。",
+                "Applying the PipeWire echo-cancel drop-in restarts pipewire.service and briefly interrupts active audio for 1-2 seconds.",
+            );
+            let accept = tr(loc, "应用并重载", "Apply & Reload");
+            let apply_cf = Rc::clone(&apply_fn);
+            crate::domains::confirm_action(Some(sw), heading, body, accept, move || {
+                apply_cf(active);
+            });
+            glib::Propagation::Stop
         });
     }
 

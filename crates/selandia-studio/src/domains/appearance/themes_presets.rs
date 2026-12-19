@@ -201,9 +201,16 @@ pub(super) fn build_presets_card(
         )),
     );
 
-    let wcag_badge = gtk4::Label::new(Some(&format!("WCAG AAA {:.1}:1", init_contrast)));
+    let wcag_badge = gtk4::Label::new(Some(&super::format_wcag_contrast_badge(
+        init_contrast,
+        loc,
+    )));
     wcag_badge.add_css_class("nyx-badge");
-    wcag_badge.add_css_class("nyx-badge-ok");
+    wcag_badge.add_css_class(if init_contrast >= 4.5 {
+        "nyx-badge-ok"
+    } else {
+        "nyx-badge-warn"
+    });
     preset_actions.append(&wcag_badge);
 
     // Row A: Dark/Light Polarity + Eye-Care
@@ -264,7 +271,11 @@ pub(super) fn build_presets_card(
         .hexpand(true)
         .build();
 
-    let init_op_pct = (init_cfg.opacity_override.unwrap_or(0.95) * 100.0).round();
+    let init_op_pct = (init_cfg
+        .opacity_override
+        .unwrap_or(init_cfg.resolved.elevation.studio_opacity)
+        * 100.0)
+        .round();
     let op_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let op_lbl = gtk4::Label::new(Some(tr(loc, "面板不透明度：", "Surface Opacity:")));
     op_lbl.add_css_class("nyx-caption");
@@ -611,7 +622,14 @@ pub(super) fn build_presets_card(
                 .roles
                 .ink
                 .contrast_ratio(cfg.resolved.roles.surface_card);
-            wcag_w.set_text(&format!("WCAG AAA {:.1}:1", ratio));
+            wcag_w.set_text(&super::format_wcag_contrast_badge(ratio, cfg.locale));
+            if ratio >= 4.5 {
+                wcag_w.add_css_class("nyx-badge-ok");
+                wcag_w.remove_css_class("nyx-badge-warn");
+            } else {
+                wcag_w.remove_css_class("nyx-badge-ok");
+                wcag_w.add_css_class("nyx-badge-warn");
+            }
             meta_w.set_text(&format_preview_meta(cfg));
 
             set_pill_active(&dark_w, cfg.mode == ColorMode::Dark);
@@ -873,4 +891,30 @@ fn chamfer_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, cut: f64) {
     cr.line_to(x, y + h - c);
     cr.line_to(x, y + c);
     cr.close_path();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::format_wcag_contrast_badge;
+    use selandia_ipc::UiLocale;
+
+    #[test]
+    fn wcag_tier_badge_reports_aaa_aa_and_low_contrast() {
+        assert_eq!(
+            format_wcag_contrast_badge(12.4, UiLocale::EnUs),
+            "WCAG AAA 12.4:1"
+        );
+        assert_eq!(
+            format_wcag_contrast_badge(5.2, UiLocale::EnUs),
+            "WCAG AA 5.2:1"
+        );
+        assert_eq!(
+            format_wcag_contrast_badge(3.1, UiLocale::EnUs),
+            "Low Contrast 3.1:1"
+        );
+        assert_eq!(
+            format_wcag_contrast_badge(3.1, UiLocale::ZhCn),
+            "对比度偏低 3.1:1"
+        );
+    }
 }

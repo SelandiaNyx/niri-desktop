@@ -106,6 +106,7 @@ pub(super) fn build_output_assignment_card(
         let rt = runtime.clone();
         let sh = shared.clone();
         let prim_ref = Rc::clone(&primary_name);
+        let coord_o = coord.clone();
         Rc::new(
             move |output_name: String, pinned_sel: Option<WallpaperSelectionEntry>, reload_all: bool| {
                 if rt.read_only_mode {
@@ -122,76 +123,105 @@ pub(super) fn build_output_assignment_card(
                 let ctrl = Arc::clone(&rt.wallpaper_ctrl);
                 let sock = rt.socket_path.clone();
                 let lib_items = sh.library_items.borrow().clone();
-                rt.tokio_rt.spawn(async move {
-                    let wd_sock = {
-                        let mut guard = ctrl.lock().await;
-                        guard.state_mut().outputs = outputs_snap;
-                        let _ = guard.save_state();
-                        guard.wallpaperd_socket_path().to_path_buf()
-                    };
+                let coord_p = coord_o.clone();
+                coord_o.spawn_scoped(
+                    &rt,
+                    async move {
+                        let (wd_sock, save_err) = {
+                            let mut guard = ctrl.lock().await;
+                            guard.state_mut().outputs = outputs_snap;
+                            let err = guard.save_state().err().map(|e| e.to_string());
+                            (guard.wallpaperd_socket_path().to_path_buf(), err)
+                        };
+                        if let Some(err) = save_err {
+                            return Err(err);
+                        }
 
-                    // Push live per-output update to `selandia-wallpaperd` if running.
-                    let client = WallpaperdClient::new(&wd_sock).with_timeout(Duration::from_millis(600));
-                    if client.ping().await.is_ok() {
-                        if let Some(sel) = pinned_sel {
-                            let target_path = resolve_playable_path_for_selection(&sel, &lib_items);
-                            if let Some(path_str) = target_path {
-                                let eff = full_state_snap
-                                    .effective_display_for_output(Some(&sel.path), Some(&output_name));
-                                let mut req = WallpaperdLoadRequest::new(path_str);
-                                req.output = Some(output_name.clone());
-                                req.fit_mode = Some(to_wd_fit(eff.fit_mode()));
-                                req.align_x = Some(eff.clamped_align_x());
-                                req.align_y = Some(eff.clamped_align_y());
-                                req.zoom = Some(eff.clamped_zoom());
-                                req.bg_color = Some(eff.sanitized_bg_hex());
-                                req.blur_backdrop = Some(eff.blur_backdrop);
-                                req.finite_playback = Some(full_state_snap.playlist.is_finite_playback());
-                                req.volume = Some(full_state_snap.audio.volume.min(100));
-                                req.muted = Some(full_state_snap.audio.muted);
-                                let _ = client.load(req).await;
-                            }
-                        } else {
-                            let eff_sel = full_state_snap.effective_selection_for_output(Some(&output_name));
-                            let eff = full_state_snap.effective_display_for_output(
-                                eff_sel.map(|s| s.path.as_str()),
-                                Some(&output_name),
-                            );
-                            let _ = client
-                                .set_fit_mode(WallpaperdSetFitModeRequest {
-                                    fit_mode: to_wd_fit(eff.fit_mode()),
-                                    align_x: Some(eff.clamped_align_x()),
-                                    align_y: Some(eff.clamped_align_y()),
-                                    zoom: Some(eff.clamped_zoom()),
-                                    bg_color: Some(eff.sanitized_bg_hex()),
-                                    blur_backdrop: Some(eff.blur_backdrop),
-                                    finite_playback: Some(
-                                        full_state_snap.playlist.is_finite_playback(),
-                                    ),
-                                    output: Some(output_name.clone()),
-                                })
-                                .await;
-                            if reload_all
-                                && let Some(global_sel) = full_state_snap.selection.as_ref()
-                                && let Some(path_str) =
-                                    resolve_playable_path_for_selection(global_sel, &lib_items)
-                            {
-                                let mut req = WallpaperdLoadRequest::new(path_str);
-                                req.output = Some(output_name.clone());
-                                req.fit_mode = Some(to_wd_fit(eff.fit_mode()));
-                                let _ = client.load(req).await;
+                        // Push live per-output update to `selandia-wallpaperd` if running.
+                        let client =
+                            WallpaperdClient::new(&wd_sock).with_timeout(Duration::from_millis(600));
+                        if client.ping().await.is_ok() {
+                            if let Some(sel) = pinned_sel {
+                                let target_path = resolve_playable_path_for_selection(&sel, &lib_items);
+                                if let Some(path_str) = target_path {
+                                    let eff = full_state_snap.effective_display_for_output(
+                                        Some(&sel.path),
+                                        Some(&output_name),
+                                    );
+                                    let mut req = WallpaperdLoadRequest::new(path_str);
+                                    req.output = Some(output_name.clone());
+                                    req.fit_mode = Some(to_wd_fit(eff.fit_mode()));
+                                    req.align_x = Some(eff.clamped_align_x());
+                                    req.align_y = Some(eff.clamped_align_y());
+                                    req.zoom = Some(eff.clamped_zoom());
+                                    req.bg_color = Some(eff.sanitized_bg_hex());
+                                    req.blur_backdrop = Some(eff.blur_backdrop);
+                                    req.finite_playback =
+                                        Some(full_state_snap.playlist.is_finite_playback());
+                                    req.volume = Some(full_state_snap.audio.volume.min(100));
+                                    req.muted = Some(full_state_snap.audio.muted);
+                                    if let Err(err) = client.load(req).await {
+                                        tracing::warn!(%err, output = %output_name, "wallpaperd load failed");
+                                    }
+                                }
+                            } else {
+                                let eff_sel =
+                                    full_state_snap.effective_selection_for_output(Some(&output_name));
+                                let eff = full_state_snap.effective_display_for_output(
+                                    eff_sel.map(|s| s.path.as_str()),
+                                    Some(&output_name),
+                                );
+                                if let Err(err) = client
+                                    .set_fit_mode(WallpaperdSetFitModeRequest {
+                                        fit_mode: to_wd_fit(eff.fit_mode()),
+                                        align_x: Some(eff.clamped_align_x()),
+                                        align_y: Some(eff.clamped_align_y()),
+                                        zoom: Some(eff.clamped_zoom()),
+                                        bg_color: Some(eff.sanitized_bg_hex()),
+                                        blur_backdrop: Some(eff.blur_backdrop),
+                                        finite_playback: Some(
+                                            full_state_snap.playlist.is_finite_playback(),
+                                        ),
+                                        output: Some(output_name.clone()),
+                                    })
+                                    .await
+                                {
+                                    tracing::warn!(%err, output = %output_name, "wallpaperd set_fit_mode failed");
+                                }
+                                if reload_all
+                                    && let Some(global_sel) = full_state_snap.selection.as_ref()
+                                    && let Some(path_str) =
+                                        resolve_playable_path_for_selection(global_sel, &lib_items)
+                                {
+                                    let mut req = WallpaperdLoadRequest::new(path_str);
+                                    req.output = Some(output_name.clone());
+                                    req.fit_mode = Some(to_wd_fit(eff.fit_mode()));
+                                    if let Err(err) = client.load(req).await {
+                                        tracing::warn!(%err, output = %output_name, "wallpaperd reload load failed");
+                                    }
+                                }
                             }
                         }
-                    }
 
-                    if is_primary || reload_all {
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(800),
-                            IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
-                        )
-                        .await;
-                    }
-                });
+                        if is_primary || reload_all {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(800),
+                                IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
+                            )
+                            .await;
+                        }
+                        Ok(())
+                    },
+                    move |res| {
+                        if let Err(err) = res {
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("保存显示器壁纸配置失败：{err}"),
+                                UiLocale::EnUs => format!("Failed saving display wallpaper state: {err}"),
+                            };
+                            coord_p.toast(&msg);
+                        }
+                    },
+                );
             },
         )
     };
@@ -208,9 +238,9 @@ pub(super) fn build_output_assignment_card(
         let c_badge = count_badge;
         let b_box = banner_box;
         let b_lbl = banner_lbl;
-        let list_box = outputs_list_box;
+        let list_box = outputs_list_box.clone();
         let persist_fn = Rc::clone(&persist_outputs);
-        let slot_ref = Rc::clone(&rebuild_slot);
+        let slot_ref = Rc::downgrade(&rebuild_slot);
 
         Rc::new(move || {
             clear_box_children(&list_box);
@@ -404,7 +434,7 @@ pub(super) fn build_output_assignment_card(
                     let out_name_dd = out.name.clone();
                     let choices_dd = catalog_choices.clone();
                     let persist_dd = Rc::clone(&persist_fn);
-                    let slot_dd = Rc::clone(&slot_ref);
+                    let slot_dd = slot_ref.clone();
                     dropdown.connect_selected_notify(move |dd| {
                         let sel_idx = dd.selected() as usize;
                         let Some((key_opt, _, entry_opt)) = choices_dd.get(sel_idx) else {
@@ -428,7 +458,9 @@ pub(super) fn build_output_assignment_card(
                                 tr(loc, "已恢复该显示器跟随全局壁纸。", "Display now follows global wallpaper.")
                             });
                         }
-                        if let Some(ref f) = *slot_dd.borrow() {
+                        if let Some(slot) = slot_dd.upgrade()
+                            && let Some(ref f) = *slot.borrow()
+                        {
                             f();
                         }
                     });
@@ -441,7 +473,7 @@ pub(super) fn build_output_assignment_card(
                     let coord_s = coord_c.clone();
                     let out_name_s = out.name.clone();
                     let persist_s = Rc::clone(&persist_fn);
-                    let slot_s = Rc::clone(&slot_ref);
+                    let slot_s = slot_ref.clone();
                     use_sel_btn.connect_clicked(move |_| {
                         let Some(key) = sh_s.selected_key.borrow().clone() else {
                             return;
@@ -484,7 +516,9 @@ pub(super) fn build_output_assignment_card(
                                 "Assigned selected wallpaper to display.",
                             ));
                         }
-                        if let Some(ref f) = *slot_s.borrow() {
+                        if let Some(slot) = slot_s.upgrade()
+                            && let Some(ref f) = *slot.borrow()
+                        {
                             f();
                         }
                     });
@@ -497,7 +531,7 @@ pub(super) fn build_output_assignment_card(
                     let coord_r = coord_c.clone();
                     let out_name_r = out.name.clone();
                     let persist_r = Rc::clone(&persist_fn);
-                    let slot_r = Rc::clone(&slot_ref);
+                    let slot_r = slot_ref.clone();
                     reset_out_btn.connect_clicked(move |_| {
                         sh_r.wp_state.borrow_mut().clear_output_override(&out_name_r);
                         if !rt_r.read_only_mode {
@@ -508,7 +542,9 @@ pub(super) fn build_output_assignment_card(
                             "已重置该显示器为全局壁纸与全局适配。",
                             "Display reset to follow global wallpaper and fit.",
                         ));
-                        if let Some(ref f) = *slot_r.borrow() {
+                        if let Some(slot) = slot_r.upgrade()
+                            && let Some(ref f) = *slot.borrow()
+                        {
                             f();
                         }
                     });
@@ -553,9 +589,15 @@ pub(super) fn build_output_assignment_card(
         })
     };
     *rebuild_slot.borrow_mut() = Some(Rc::clone(&rebuild_outputs));
+    {
+        let slot_clear = Rc::clone(&rebuild_slot);
+        outputs_list_box.connect_destroy(move |_| {
+            *slot_clear.borrow_mut() = None;
+        });
+    }
     rebuild_outputs();
 
-    // Refresh outputs list when gallery rescans / selection changes
+    // Refresh outputs list when gallery rescans, selection changes, or debounced fit settles.
     {
         let reb = Rc::clone(&rebuild_outputs);
         shared.set_outputs_refresh_hook(Rc::new(move || {
@@ -565,6 +607,12 @@ pub(super) fn build_output_assignment_card(
     {
         let reb = Rc::clone(&rebuild_outputs);
         shared.on_selection_changed(Rc::new(move || {
+            reb();
+        }));
+    }
+    {
+        let reb = Rc::clone(&rebuild_outputs);
+        shared.on_display_fit_changed(Rc::new(move || {
             reb();
         }));
     }
@@ -778,7 +826,9 @@ pub(super) fn build_smart_policies_card(
                     guard.state_mut().manual_paused = manual_p;
                     guard.state_mut().engine.pause_fullscreen = pause_fs;
                     guard.state_mut().engine.auto_mute = auto_m;
-                    let _ = guard.save_state();
+                    if let Err(err) = guard.save_state() {
+                        tracing::warn!(%err, "failed saving smart wallpaper policy state");
+                    }
                     guard.wallpaperd_socket_path().to_path_buf()
                 };
                 let client =
@@ -835,7 +885,9 @@ pub(super) fn build_smart_policies_card(
                         .unwrap_or(fb);
                     cfg.gaming_pause_wallpaper = g_pause;
                     cfg.gaming_mute_wallpaper = g_mute;
-                    let _ = write_json_atomic(&perf_path, &cfg);
+                    if let Err(err) = write_json_atomic(&perf_path, &cfg) {
+                        tracing::warn!(%err, "failed saving gaming wallpaper policies");
+                    }
                 }
                 {
                     let mut og = orch.lock().await;

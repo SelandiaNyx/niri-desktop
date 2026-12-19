@@ -23,8 +23,8 @@ use gtk4::prelude::*;
 use selandia_design::tr;
 use selandia_ipc::UiLocale;
 use selandia_sys::{
-    LanguageConfigFile, SystemOpsError, UserAccountInfo, WallpaperItem, WallpaperStateFile,
-    probe_system_identity, probe_user_account_info, read_system_timezone, set_ntp_sync,
+    SystemOpsError, UserAccountInfo, WallpaperItem, WallpaperStateFile,
+    probe_system_identity, probe_user_account_info, set_ntp_sync,
     set_system_hostname, set_user_login_shell_via_polkit, sync_wallpaper_to_greeter_via_polkit,
     validate_rfc1123_hostname,
 };
@@ -101,12 +101,13 @@ pub(super) fn build_timezone_card(
 
     let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
 
-    let live_lang = LanguageConfigFile::load_from(&LanguageConfigFile::default_path());
-    let init_sys_tz = read_system_timezone();
-    let init_sync = live_lang.clock_sync_system_tz;
-    let init_clock_tz = if !live_lang.clock_timezone.trim().is_empty() {
-        live_lang.clock_timezone.trim().to_string()
-    } else if !initial.clock_timezone.trim().is_empty() {
+    let init_sys_tz = if !initial.system_timezone.trim().is_empty() {
+        initial.system_timezone.trim().to_string()
+    } else {
+        "UTC".to_string()
+    };
+    let init_sync = initial.clock_sync_system_tz;
+    let init_clock_tz = if !initial.clock_timezone.trim().is_empty() {
         initial.clock_timezone.trim().to_string()
     } else {
         init_sys_tz.clone()
@@ -1389,6 +1390,8 @@ pub(super) fn build_user_account_card(
         let sh_btn = apply_shell_btn.clone();
         let gd_badge = greetd_badge;
         let bg_badge = greeter_bg_badge;
+        let sw_btn = sync_wp_btn.clone();
+        let pw_btn = pick_wp_btn.clone();
         let uname_ref = Rc::clone(&account_username);
         let shells_ref = Rc::clone(&available_shell_paths);
         let ro = runtime.read_only_mode;
@@ -1479,12 +1482,35 @@ pub(super) fn build_user_account_card(
                     BadgeKind::Ok,
                     tr(loc, "greetd 已配置", "greetd Configured"),
                 );
+                sw_btn.set_sensitive(!ro);
+                pw_btn.set_sensitive(!ro);
+                if !ro {
+                    sw_btn.set_tooltip_text(Some(tr(
+                        loc,
+                        "将当前活动壁纸复制为 greetd 登录背景",
+                        "Copy the active wallpaper to greetd login background",
+                    )));
+                    pw_btn.set_tooltip_text(Some(tr(
+                        loc,
+                        "手动选择 PNG / JPG / WEBP 图片作为登录壁纸",
+                        "Pick a PNG / JPG / WEBP image as the login wallpaper",
+                    )));
+                }
             } else {
                 set_badge_state(
                     &gd_badge,
                     BadgeKind::Neutral,
                     tr(loc, "未检测到 greetd", "greetd Not Found"),
                 );
+                sw_btn.set_sensitive(false);
+                pw_btn.set_sensitive(false);
+                let missing_tip = tr(
+                    loc,
+                    "当前系统未检测到 greetd 显示管理器，已禁用登录壁纸同步。",
+                    "greetd display manager was not detected on this system; login wallpaper sync is disabled.",
+                );
+                sw_btn.set_tooltip_text(Some(missing_tip));
+                pw_btn.set_tooltip_text(Some(missing_tip));
             }
 
             if info.greeter_bg_synced {
@@ -1547,69 +1573,93 @@ pub(super) fn build_user_account_card(
                 return;
             }
 
-            btn.set_sensitive(false);
-            st_lbl.remove_css_class("error");
-            st_lbl.set_text(tr(
-                loc,
-                "正在请求 Polkit 鉴权并更改默认登录终端…",
-                "Requesting Polkit authentication to update login shell...",
-            ));
+            let heading = tr(loc, "确认更改默认登录终端", "Confirm Login Shell Change");
+            let body = match loc {
+                UiLocale::ZhCn => format!(
+                    "将账户 {username} 的默认登录 Shell 更改为 {target_shell}？错误配置可能影响下次登录。"
+                ),
+                UiLocale::EnUs => format!(
+                    "Change the default login shell for {username} to {target_shell}? A misconfigured shell may affect your next login."
+                ),
+            };
+            let accept = tr(loc, "更改 Shell", "Change Shell");
+            let btn_c = btn.clone();
+            let rt_c = rt.clone();
+            let coord_cf = coord_c.clone();
+            let st_cf = st_lbl.clone();
+            let applier_cf = Rc::clone(&applier);
+            let username_cf = username.clone();
+            let target_cf = target_shell.clone();
+            confirm_destructive(Some(btn), heading, &body, accept, move || {
+                btn_c.set_sensitive(false);
+                st_cf.remove_css_class("error");
+                st_cf.set_text(tr(
+                    loc,
+                    "正在请求 Polkit 鉴权并更改默认登录终端…",
+                    "Requesting Polkit authentication to update login shell...",
+                ));
 
-            let btn_done = btn.clone();
-            let rt_done = rt.clone();
-            let coord_done = coord_c.clone();
-            let st_done = st_lbl.clone();
-            let applier_done = Rc::clone(&applier);
-            let shell_disp = target_shell.clone();
+                let btn_done = btn_c.clone();
+                let rt_done = rt_c.clone();
+                let coord_done = coord_cf.clone();
+                let st_done = st_cf.clone();
+                let applier_done = Rc::clone(&applier_cf);
+                let shell_disp = target_cf.clone();
 
-            coord_c.spawn_scoped(
-                &rt,
-                async move {
-                    let res = set_user_login_shell_via_polkit(&username, &target_shell)
-                        .await
-                        .map_err(|e| (matches!(e, SystemOpsError::PermissionDenied(_)), e.to_string()));
-                    let info = probe_user_account_info().await;
-                    (res, info)
-                },
-                move |(res, info)| {
-                    btn_done.set_sensitive(!rt_done.read_only_mode);
-                    applier_done(&info);
-                    match res {
-                        Ok(()) => {
-                            st_done.remove_css_class("error");
-                            let msg = match loc {
-                                UiLocale::ZhCn => {
-                                    format!("已将登录终端更改为 {shell_disp}，下次登录生效。")
-                                }
-                                UiLocale::EnUs => {
-                                    format!("Login shell changed to {shell_disp}; takes effect on next login.")
-                                }
-                            };
-                            st_done.set_text(&msg);
-                            coord_done.toast(&msg);
+                coord_cf.spawn_scoped(
+                    &rt_c,
+                    async move {
+                        let res = set_user_login_shell_via_polkit(&username_cf, &target_cf)
+                            .await
+                            .map_err(|e| {
+                                (
+                                    matches!(e, SystemOpsError::PermissionDenied(_)),
+                                    e.to_string(),
+                                )
+                            });
+                        let info = probe_user_account_info().await;
+                        (res, info)
+                    },
+                    move |(res, info)| {
+                        btn_done.set_sensitive(!rt_done.read_only_mode);
+                        applier_done(&info);
+                        match res {
+                            Ok(()) => {
+                                st_done.remove_css_class("error");
+                                let msg = match loc {
+                                    UiLocale::ZhCn => {
+                                        format!("已将登录终端更改为 {shell_disp}，下次登录生效。")
+                                    }
+                                    UiLocale::EnUs => {
+                                        format!("Login shell changed to {shell_disp}; takes effect on next login.")
+                                    }
+                                };
+                                st_done.set_text(&msg);
+                                coord_done.toast(&msg);
+                            }
+                            Err((true, _)) => {
+                                st_done.remove_css_class("error");
+                                let msg = tr(
+                                    loc,
+                                    "已取消管理员鉴权，登录终端保持不变。",
+                                    "Polkit authorization cancelled; login shell unchanged.",
+                                );
+                                st_done.set_text(msg);
+                                coord_done.toast(msg);
+                            }
+                            Err((false, err)) => {
+                                st_done.add_css_class("error");
+                                let msg = match loc {
+                                    UiLocale::ZhCn => format!("更改登录终端失败：{err}"),
+                                    UiLocale::EnUs => format!("Failed updating login shell: {err}"),
+                                };
+                                st_done.set_text(&msg);
+                                coord_done.toast(&msg);
+                            }
                         }
-                        Err((true, _)) => {
-                            st_done.remove_css_class("error");
-                            let msg = tr(
-                                loc,
-                                "已取消管理员鉴权，登录终端保持不变。",
-                                "Polkit authorization cancelled; login shell unchanged.",
-                            );
-                            st_done.set_text(msg);
-                            coord_done.toast(msg);
-                        }
-                        Err((false, err)) => {
-                            st_done.add_css_class("error");
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("更改登录终端失败：{err}"),
-                                UiLocale::EnUs => format!("Failed updating login shell: {err}"),
-                            };
-                            st_done.set_text(&msg);
-                            coord_done.toast(&msg);
-                        }
-                    }
-                },
-            );
+                    },
+                );
+            });
         });
     }
 
@@ -1691,6 +1741,7 @@ pub(super) fn build_user_account_card(
 
     {
         let lib_items = initial.wallpaper_library.items.clone();
+        let rt = runtime.clone();
         let coord_c = coord.clone();
         let st_lbl = status_lbl;
         let sync_fn = Rc::clone(&dispatch_greeter_sync);
@@ -1700,19 +1751,37 @@ pub(super) fn build_user_account_card(
             if ro {
                 return;
             }
-            let live_wp_state = WallpaperStateFile::load_default();
-            if let Some(img_path) = resolve_active_greeter_wallpaper_image(&live_wp_state, &lib_items) {
-                sync_fn(img_path, btn.clone());
-            } else {
-                st_lbl.remove_css_class("error");
-                let msg = tr(
-                    loc,
-                    "当前壁纸没有可用的 PNG / JPG / WEBP 静态图片或预览图，请点击右侧“选择图片作为登录壁纸”。",
-                    "Active wallpaper has no static PNG / JPG / WEBP image or preview; please choose an image manually.",
-                );
-                st_lbl.set_text(msg);
-                coord_c.toast(msg);
-            }
+            let items = lib_items.clone();
+            let btn_c = btn.clone();
+            let st_done = st_lbl.clone();
+            let coord_done = coord_c.clone();
+            let sync_done = Rc::clone(&sync_fn);
+            coord_c.spawn_scoped(
+                &rt,
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let live_wp_state = WallpaperStateFile::load_default();
+                        resolve_active_greeter_wallpaper_image(&live_wp_state, &items)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                },
+                move |img_opt| {
+                    if let Some(img_path) = img_opt {
+                        sync_done(img_path, btn_c);
+                    } else {
+                        st_done.remove_css_class("error");
+                        let msg = tr(
+                            loc,
+                            "当前壁纸没有可用的 PNG / JPG / WEBP 静态图片或预览图，请点击右侧“选择图片作为登录壁纸”。",
+                            "Active wallpaper has no static PNG / JPG / WEBP image or preview; please choose an image manually.",
+                        );
+                        st_done.set_text(msg);
+                        coord_done.toast(msg);
+                    }
+                },
+            );
         });
     }
 

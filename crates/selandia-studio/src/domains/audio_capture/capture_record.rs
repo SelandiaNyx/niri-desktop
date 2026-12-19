@@ -39,8 +39,7 @@ pub(super) fn build_capture_record_card(
     coord: &DomainCoordinator,
     loc: UiLocale,
 ) -> gtk4::Box {
-    let native_capture_available =
-        initial.wallpaper_library.backends.selandia_capture || is_selandia_capture_available();
+    let native_capture_available = initial.wallpaper_library.backends.selandia_capture;
     let cap_subtitle = if native_capture_available {
         tr(
             loc,
@@ -71,22 +70,12 @@ pub(super) fn build_capture_record_card(
     cap_engine_badge.set_tooltip_text(Some(cap_eng_tip));
     cap_actions.append(&cap_engine_badge);
 
-    let rec_installed = ScreenRecorderController::is_installed();
     let rec_badge = gtk4::Label::new(None);
-    if rec_installed {
-        set_badge_state(
-            &rec_badge,
-            BadgeKind::Ok,
-            tr(loc, "VA-API 录屏就绪", "VA-API Recorder Ready"),
-        );
-    } else {
-        set_badge_state(&rec_badge, BadgeKind::Warn, tr(loc, "未安装", "Not installed"));
-        rec_badge.set_tooltip_text(Some(tr(
-            loc,
-            "未安装 gpu-screen-recorder",
-            "gpu-screen-recorder is not installed",
-        )));
-    }
+    set_badge_state(
+        &rec_badge,
+        BadgeKind::Neutral,
+        tr(loc, "检测中…", "Checking..."),
+    );
     cap_actions.append(&rec_badge);
 
     // Subsection A: Screenshot + Native Annotation
@@ -173,32 +162,26 @@ pub(super) fn build_capture_record_card(
     let rec_toggle_btn =
         gtk4::Button::with_label(tr(loc, "开始硬件录屏", "Start Recording"));
     rec_toggle_btn.add_css_class("nyx-action-primary");
-    if !rec_installed {
-        rec_toggle_btn.set_sensitive(false);
-        rec_toggle_btn.set_tooltip_text(Some(tr(
-            loc,
-            "未安装 gpu-screen-recorder，请在软件与安全页面安装",
-            "gpu-screen-recorder not installed; install it in Packages & Security",
-        )));
-    } else if runtime.read_only_mode {
-        rec_toggle_btn.set_sensitive(false);
+    rec_toggle_btn.set_sensitive(false);
+    if runtime.read_only_mode {
         rec_toggle_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
     }
     set_pointer(&rec_toggle_btn);
-    rec_top.append(&rec_title);
-    if !rec_installed {
-        let rec_install_btn = make_pill_button(tr(loc, "前往商店安装", "Install in Store"), false);
-        rec_install_btn.set_tooltip_text(Some(tr(
-            loc,
-            "跳转到软件精选商店一键安装 gpu-screen-recorder 录屏组件",
-            "Open App Store to install gpu-screen-recorder with 1 click",
-        )));
+    let rec_install_btn = make_pill_button(tr(loc, "前往商店安装", "Install in Store"), false);
+    rec_install_btn.set_visible(false);
+    rec_install_btn.set_tooltip_text(Some(tr(
+        loc,
+        "跳转到软件精选商店一键安装 gpu-screen-recorder 录屏组件",
+        "Open App Store to install gpu-screen-recorder with 1 click",
+    )));
+    {
         let coord_jump = coord.clone();
         rec_install_btn.connect_clicked(move |_| {
             coord_jump.navigate_to(selandia_ipc::StudioTab::PackagesSecurity, "pkg-app-store");
         });
-        rec_top.append(&rec_install_btn);
     }
+    rec_top.append(&rec_title);
+    rec_top.append(&rec_install_btn);
     rec_top.append(&rec_toggle_btn);
 
     let rec_opts = gtk4::FlowBox::builder()
@@ -287,15 +270,78 @@ pub(super) fn build_capture_record_card(
     rec_opts.insert(&rec_mic_box, -1);
     configure_flow_unfocusable(&rec_opts);
 
-    if rec_installed {
+    {
+        // Probe PATH availability and authoritative shell `recording_active` state off the GTK main thread.
         let rec_arc = Arc::clone(&runtime.screen_recorder);
+        let sock_init = runtime.socket_path.clone();
+        let ro_init = runtime.read_only_mode;
         let btn_init = rec_toggle_btn.clone();
+        let inst_init = rec_install_btn;
         let badge_init = rec_badge.clone();
+        let cap_badge_init = cap_engine_badge;
         let opts_init = rec_opts.clone();
         coord.spawn_scoped(
             runtime,
-            async move { rec_arc.lock().await.status().active },
-            move |active| {
+            async move {
+                let (rec_ok, cap_ok) = tokio::task::spawn_blocking(move || {
+                    let rec_ok = ScreenRecorderController::is_installed();
+                    let cap_ok = native_capture_available || is_selandia_capture_available();
+                    (rec_ok, cap_ok)
+                })
+                .await
+                .unwrap_or((false, native_capture_available));
+                let active = if rec_ok {
+                    // Prefer `selandia-shell`'s authoritative `recording_active` state so recordings
+                    // started via hotkey or Rail pill show accurately inside Studio immediately.
+                    let daemon_active = match tokio::time::timeout(
+                        std::time::Duration::from_millis(450),
+                        selandia_ipc::IpcClient::send_oneshot(
+                            &sock_init,
+                            DaemonRequest::GetStateSnapshot,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(selandia_ipc::DaemonResponse::StateSnapshot(snap))) => {
+                            Some(snap.recording_active)
+                        }
+                        _ => None,
+                    };
+                    match daemon_active {
+                        Some(active) => active,
+                        None => rec_arc.lock().await.status().active,
+                    }
+                } else {
+                    false
+                };
+                (rec_ok, cap_ok, active)
+            },
+            move |(rec_ok, cap_ok, active)| {
+                let (ek, et, etip) = format_capture_engine_badge(cap_ok, loc);
+                set_badge_state(&cap_badge_init, ek, et);
+                cap_badge_init.set_tooltip_text(Some(etip));
+                if !rec_ok {
+                    inst_init.set_visible(true);
+                    btn_init.set_sensitive(false);
+                    btn_init.set_tooltip_text(Some(tr(
+                        loc,
+                        "未安装 gpu-screen-recorder，请在软件与安全页面安装",
+                        "gpu-screen-recorder not installed; install it in Packages & Security",
+                    )));
+                    set_badge_state(
+                        &badge_init,
+                        BadgeKind::Warn,
+                        tr(loc, "未安装", "Not installed"),
+                    );
+                    badge_init.set_tooltip_text(Some(tr(
+                        loc,
+                        "未安装 gpu-screen-recorder",
+                        "gpu-screen-recorder is not installed",
+                    )));
+                    return;
+                }
+                inst_init.set_visible(false);
+                btn_init.set_sensitive(!ro_init);
                 if active {
                     btn_init.remove_css_class("nyx-action-primary");
                     btn_init.add_css_class("nyx-action-danger");
@@ -306,6 +352,13 @@ pub(super) fn build_capture_record_card(
                         tr(loc, "● 录制中", "● REC"),
                     );
                     opts_init.set_sensitive(false);
+                } else {
+                    set_badge_state(
+                        &badge_init,
+                        BadgeKind::Ok,
+                        tr(loc, "VA-API 录屏就绪", "VA-API Recorder Ready"),
+                    );
+                    badge_init.set_tooltip_text(None);
                 }
             },
         );
@@ -521,7 +574,14 @@ pub(super) fn build_capture_record_card(
                     // Always persist the selected recording config (`screen-recorder.json`) first
                     // so `selandia-shell` (single authoritative recorder owner) and `Mod+Shift+R`
                     // use the exact FPS/codec/target/audio settings chosen in Studio.
-                    let _ = snap_cfg.save_default();
+                    let save_cfg = snap_cfg.clone();
+                    if let Err(err) = tokio::task::spawn_blocking(move || save_cfg.save_default())
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()))
+                    {
+                        tracing::warn!(%err, "failed saving screen-recorder.json");
+                    }
 
                     // Prefer delegating to `selandia-shell` when online so Studio, `Mod+Shift+R`,
                     // and the Rail `● REC` pill share ONE `gpu-screen-recorder` process (zero
@@ -549,7 +609,21 @@ pub(super) fn build_capture_record_card(
                             Ok(Ok(selandia_ipc::DaemonResponse::StateSnapshot(snap))) => {
                                 snap.recording_active
                             }
-                            _ => false,
+                            Ok(Ok(other)) => {
+                                return Err(format!(
+                                    "{}: {other:?}",
+                                    tr(loc, "未收到录屏状态确认", "unexpected daemon reply")
+                                ));
+                            }
+                            Ok(Err(err)) => return Err(err.to_string()),
+                            Err(_) => {
+                                return Err(tr(
+                                    loc,
+                                    "无法确认桌面守护录屏状态（超时）",
+                                    "Timed out verifying shell recorder state",
+                                )
+                                .to_string());
+                            }
                         };
                         if now_active {
                             return Ok(Ok(selandia_sys::ScreenRecorderStatus {
@@ -628,6 +702,7 @@ pub(super) fn build_capture_record_card(
                         Err(err) => {
                             btn_done.remove_css_class("nyx-action-danger");
                             btn_done.add_css_class("nyx-action-primary");
+                            btn_done.set_label(tr(loc, "开始硬件录屏", "Start Recording"));
                             opts_done.set_sensitive(true);
                             let msg = match loc {
                                 UiLocale::ZhCn => format!("录屏操作失败：{err}"),
