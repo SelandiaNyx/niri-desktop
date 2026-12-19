@@ -66,6 +66,7 @@ zbus = { version = "6.6.0", default-features = false, features = [
 # Minimum ABI floor: GTK 4.12 + Layer Shell 1.0 + Libadwaita 1.5 (runtime dynamically leverages newer features)
 gtk4 = { version = "0.11.5", features = ["v4_12"] }
 gdk4 = { version = "0.11", features = ["v4_12"] }
+gdk-pixbuf = "0.22"
 glib = "0.22"
 gio = "0.22"
 pango = "0.22"

@@ -378,7 +378,7 @@ impl Drop for GreeterOutputSurface {
 struct GreeterState {
     theme: ResolvedTheme,
     wallpaper_path: Option<PathBuf>,
-    decoded_wallpaper: Option<Option<gtk4::gdk_pixbuf::Pixbuf>>,
+    decoded_wallpaper: Option<Option<gdk_pixbuf::Pixbuf>>,
     locale: UiLocale,
 
     users: Vec<LoginUser>,

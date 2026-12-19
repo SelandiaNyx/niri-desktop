@@ -15,7 +15,7 @@ use std::path::Path;
 
 use cairo::{Context, Format, ImageSurface, LinearGradient, Operator, RadialGradient};
 use glib::translate::{FromGlibPtrFull, ToGlibPtr};
-use gtk4::gdk_pixbuf::{Colorspace, InterpType, Pixbuf};
+use gdk_pixbuf::{Colorspace, InterpType, Pixbuf};
 use pango::{Alignment, AttrFontFeatures, AttrInt, AttrList, FontDescription, Weight};
 use selandia_design::{ResolvedTheme, Rgb, WCAG_AA_NORMAL, tr};
 use selandia_ipc::UiLocale;
@@ -2626,8 +2626,8 @@ mod tests {
         assert_eq!(&rgb4[0..3], &[0x11, 0x22, 0x33]);
 
         // Construct a true 1-channel PGM in memory and load via PixbufLoader.
-        use gtk4::gdk_pixbuf::PixbufLoader;
-        use gtk4::gdk_pixbuf::prelude::PixbufLoaderExt;
+        use gdk_pixbuf::PixbufLoader;
+        use gdk_pixbuf::prelude::PixbufLoaderExt;
         let loader = PixbufLoader::new();
         loader.write(b"P5\n2 2\n255\n\x10\x80\xc0\xff").unwrap();
         loader.close().unwrap();

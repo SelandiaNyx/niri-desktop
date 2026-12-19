@@ -41,7 +41,7 @@ pub use xkb::{KeyPressAction, XkbKeyboardState};
 /// Verified toolkit & protocol re-exports for workspace integration.
 pub mod deps {
     pub use {
-        cairo, gdk4, glib, gtk4, pango, selandia_design, selandia_ipc, tokio, wayland_client,
+        cairo, gdk_pixbuf, glib, pango, selandia_design, selandia_ipc, tokio, wayland_client,
         wayland_protocols,
     };
 }

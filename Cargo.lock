@@ -885,9 +885,8 @@ name = "selandia-greeter"
 version = "0.1.0"
 dependencies = [
  "cairo-rs",
- "gdk4",
+ "gdk-pixbuf",
  "glib",
- "gtk4",
  "libc",
  "pango",
  "selandia-design",
@@ -922,9 +921,8 @@ name = "selandia-lock"
 version = "0.1.0"
 dependencies = [
  "cairo-rs",
- "gdk4",
+ "gdk-pixbuf",
  "glib",
- "gtk4",
  "libc",
  "pango",
  "selandia-design",
