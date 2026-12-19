@@ -10,6 +10,6 @@ SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0cf2", ATTR{idPro
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0416", ATTRS{idProduct}=="5021", MODE="0660", TAG+="uaccess"
 SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0416", ATTR{idProduct}=="5021", MODE="0660", TAG+="uaccess"
 
-# Razer USA, Ltd. (1532:*) wired & wireless mice / HyperSpeed / HyperPolling dongles (battery + onboard DPI/polling)
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1532", MODE="0660", TAG+="uaccess"
-SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1532", MODE="0660", TAG+="uaccess"
+# Razer USA, Ltd. (1532:*) mouse HID interface only (bInterfaceClass 03 / SubClass 01 / Protocol 02)
+# Avoids exposing Razer keyboard/macro HID interfaces (Protocol 01) or raw usbfs to unprivileged apps.
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1532", ATTRS{bInterfaceClass}=="03", ATTRS{bInterfaceSubClass}=="01", ATTRS{bInterfaceProtocol}=="02", MODE="0660", TAG+="uaccess"

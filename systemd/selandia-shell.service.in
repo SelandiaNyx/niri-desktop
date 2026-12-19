@@ -1,3 +1,8 @@
+# Selandia Nyx · Native Spatial Shell Daemon User Unit Template
+# Responsibility: Runs selandia-shell inside session.slice after Niri and PipeWire audio initialize.
+# Boundary: Rendered by control.sh using literal substitution (no patsub_replacement) and systemd
+#   double-quote escaping; @BIN_DIR@/selandia-shell is replaced before writing to ~/.config/systemd/user/.
+# Safety: ConditionEnvironment prevents launch outside Niri; StartLimit caps crash loops cleanly.
 [Unit]
 Description=Selandia Nyx Spatial Shell Daemon (GTK4 + Layer-Shell + Wayland Protocols)
 Requisite=niri.service

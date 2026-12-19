@@ -13,7 +13,8 @@
 // }
 
 environment {
-    XCURSOR_THEME "Bibata-Modern-Classic"
+    // Adwaita ships in official `adwaita-cursors` (pulled in by `gtk4`) on every Arch host.
+    XCURSOR_THEME "Adwaita"
     XCURSOR_SIZE "24"
     QT_QPA_PLATFORM "wayland"
 }
@@ -36,7 +37,7 @@ input {
 }
 
 cursor {
-    xcursor-theme "Bibata-Modern-Classic"
+    xcursor-theme "Adwaita"
     xcursor-size 24
 }
 
@@ -65,8 +66,9 @@ window-rule {
     geometry-corner-radius 0
 }
 
-// Launch the native Wayland greeter and cleanly exit Niri as soon as it completes or closes.
-spawn-sh-at-startup "/usr/local/bin/selandia-greeter; niri msg action quit --skip-confirmation"
+// Launch the native Wayland greeter and cleanly exit Niri when it completes.
+// Guard against missing binary or immediate crash so greetd cannot rapid-restart-loop on VT1.
+spawn-sh-at-startup "if [ -x /usr/local/bin/selandia-greeter ]; then /usr/local/bin/selandia-greeter || { printf 'selandia-greeter exited non-zero; backing off 2s\\n' >&2; sleep 2; }; else printf 'selandia-greeter missing at /usr/local/bin/selandia-greeter; backing off 2s\\n' >&2; sleep 2; fi; niri msg action quit --skip-confirmation"
 
 // Lock down keybindings inside the unauthenticated greeter session.
 binds {

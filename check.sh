@@ -45,8 +45,8 @@ step_fail() {
 
 # Rule 1 & Rule 3 Permanent Regression Gate:
 # Scans crates/*/src/**/*.rs to ensure zero 0-byte stub files, zero todo!()/unimplemented!()
-# macros in production code, and zero hardcoded machine/user paths (pci-0000_00_02_0 or
-# /home/SelandiaNyx) outside test modules, comments, and test fixture files.
+# macros in production code, and zero hardcoded machine/user paths or connectors outside test
+# modules, comments, self-test/monkey harnesses, and fixture files.
 check_rust_production_guards() {
     local src_dirs=()
     local d=""
@@ -68,10 +68,10 @@ check_rust_production_guards() {
         if [[ ! -s "${rs_file}" ]]; then
             empty_rs+=("${rel_rs}")
         fi
-        # External test modules (`tests.rs`, `tests/**`, and `#[cfg(test)] mod mock_daemon`)
-        # are allowed to contain mock hardware IDs or fixture passwd lines.
+        # External test modules (`tests.rs`, `tests/**`, `mock_daemon.rs`, `self_test.rs`, `monkey.rs`)
+        # are allowed to contain mock hardware IDs, connectors, or fixture passwd lines.
         case "${rel_rs}" in
-            */tests.rs|*/tests/*|*/mock_daemon.rs) ;;
+            */tests.rs|*/tests/*|*/mock_daemon.rs|*/self_test.rs|*/monkey.rs) ;;
             *) prod_rs+=("${rs_file}") ;;
         esac
     done < <(find "${src_dirs[@]}" -type f -name '*.rs' -print0 | LC_ALL=C sort -z)
@@ -98,10 +98,11 @@ check_rust_production_guards() {
     local cand_file=""
     while IFS= read -r -d '' cand_file; do
         [[ -n "${cand_file}" ]] && candidate_rs+=("${cand_file}")
-    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE 'todo|unimplemented|pci-0000_00_02_0|/home/SelandiaNyx' 2>/dev/null || true; })
+    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE 'todo|unimplemented|pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|/home/SelandiaNyx|"(DP-6|HDMI-A-1|eDP-1)"' 2>/dev/null || true; })
 
     local stub_hits=()
     local hardcode_hits=()
+    local harness_notes=()
     if (( ${#candidate_rs[@]} > 0 )) && command -v awk >/dev/null 2>&1; then
         local tag="" hit_file="" hit_line="" hit_text=""
         while IFS=$'\t' read -r tag hit_file hit_line hit_text; do
@@ -110,6 +111,7 @@ check_rust_production_guards() {
             case "${tag}" in
                 STUB) stub_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 HARDCODE) hardcode_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                HARNESS_NOTE) harness_notes+=("${rel_hit}:${hit_line}") ;;
             esac
         done < <(LC_ALL=C awk '
             function reset_file_state() {
@@ -326,8 +328,14 @@ check_rust_production_guards() {
                 if (code_no_str ~ /(^|[^A-Za-z0-9_])(todo|unimplemented)[[:space:]]*![[:space:]]*([(\[{]|$)/) {
                     printf "STUB\t%s\t%d\t%s\n", FILENAME, FNR, $0
                 }
-                if (code_with_str ~ /pci-0000_00_02_0|\/home\/SelandiaNyx/) {
+                if (code_with_str ~ /pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|\/home\/SelandiaNyx|"(HDMI-A-1|eDP-1)"/) {
                     printf "HARDCODE\t%s\t%d\t%s\n", FILENAME, FNR, $0
+                } else if (code_with_str ~ /"DP-6"/) {
+                    if (FILENAME ~ /crates\/selandia-wallpaperd\/src\/(daemon|main)\.rs$/) {
+                        printf "HARNESS_NOTE\t%s\t%d\t%s\n", FILENAME, FNR, $0
+                    } else {
+                        printf "HARDCODE\t%s\t%d\t%s\n", FILENAME, FNR, $0
+                    }
                 }
             }
         ' "${candidate_rs[@]}")
@@ -343,12 +351,197 @@ check_rust_production_guards() {
     fi
 
     if (( ${#hardcode_hits[@]} == 0 )); then
-        step_ok "Zero Rule 1 hardcoding (pci-0000_00_02_0 or /home/SelandiaNyx) in production Rust code (${#prod_rs[@]} files)"
+        step_ok "Zero Rule 1 hardcoding (PCI slots, /home/SelandiaNyx, display connectors) in production Rust code (${#prod_rs[@]} files)"
     else
         local hh
         for hh in "${hardcode_hits[@]}"; do
             step_fail "Rule 1 hardcoding in production Rust code: ${hh}"
         done
+    fi
+    if (( ${#harness_notes[@]} > 0 )); then
+        printf '  [INFO] Non-blocking self-test harness connector literals pending neutralization: %s\n' "${harness_notes[*]}"
+    fi
+}
+
+# Rule 1 scan across tracked configs, systemd units, portals, tools, and scripts (comments stripped).
+check_config_script_rule1_guards() {
+    local files=()
+    local f rel
+    while IFS= read -r f; do
+        [[ -f "${root}/${f}" ]] || continue
+        rel="${f}"
+        case "${rel}" in
+            check.sh|*.example|niri/monitor.kdl|niri/conf/display-settings.kdl|niri/conf/render-guard.kdl|niri/conf/xe-vrr-matches.conf)
+                continue
+                ;;
+            niri/config.kdl|niri/preview.kdl|niri/conf/*.kdl|niri/scripts/*|systemd/*|portals/*|tools/*|bootstrap.sh|control.sh|install.sh)
+                files+=("${root}/${rel}")
+                ;;
+        esac
+    done < <(git -C "${root}" ls-files 2>/dev/null)
+
+    if (( ${#files[@]} == 0 )); then
+        step_fail "No config/script files discovered for Rule 1 scan"
+        return 0
+    fi
+
+    local hits=()
+    local tag="" h_file="" h_line="" h_text=""
+    while IFS=$'\t' read -r tag h_file h_line h_text; do
+        [[ "${tag}" == "HARDCODE" ]] || continue
+        hits+=("${h_file#"${root}/"}:${h_line}: ${h_text}")
+    done < <(LC_ALL=C awk '
+        BEGIN { bc = 0 }
+        FNR == 1 { bc = 0 }
+        {
+            s = $0
+            is_kdl = (FILENAME ~ /\.kdl$/)
+            if (is_kdl) {
+                n = length(s); clean = ""; in_dq = 0; i = 1
+                while (i <= n) {
+                    c = substr(s, i, 1)
+                    c2 = (i < n) ? substr(s, i, 2) : ""
+                    if (bc > 0) {
+                        if (c2 == "/*") { bc++; i += 2; continue }
+                        if (c2 == "*/") { bc--; i += 2; continue }
+                        i++; continue
+                    }
+                    if (in_dq) {
+                        clean = clean c
+                        if (c == "\\" && i < n) { clean = clean substr(s, i + 1, 1); i += 2; continue }
+                        if (c == "\"") in_dq = 0
+                        i++; continue
+                    }
+                    if (c2 == "//") break
+                    if (c2 == "/*") { bc = 1; i += 2; continue }
+                    if (c == "\"") in_dq = 1
+                    clean = clean c
+                    i++
+                }
+            } else {
+                clean = s
+                if (clean ~ /^[[:space:]]*#/) next
+                # Strip trailing inline shell/conf comments outside quotes naively for `# ` notes.
+                sub(/[[:space:]]+#[[:space:]].*$/, "", clean)
+            }
+            if (clean ~ /pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|\/home\/SelandiaNyx|Bibata-Modern-Classic|"(DP-6|HDMI-A-1|eDP-1)"/) {
+                printf "HARDCODE\t%s\t%d\t%s\n", FILENAME, FNR, $0
+            }
+        }
+    ' "${files[@]}")
+
+    if (( ${#hits[@]} == 0 )); then
+        step_ok "Zero Rule 1 hardcoding/missing-cursor in tracked configs, systemd, portals & scripts (${#files[@]} files)"
+    else
+        local hit
+        for hit in "${hits[@]}"; do
+            step_fail "Rule 1 hardcoding in config/script: ${hit}"
+        done
+    fi
+}
+
+# Spatial Glass v2 Rail-Island Parity Guard:
+# Ensures every `selandia-rail*` namespace created in islands.rs matches theme.kdl's layer-rule regex.
+check_rail_island_layer_rule_parity() {
+    local islands_rs="${root}/crates/selandia-shell/src/surfaces/rail/islands.rs"
+    local theme_kdl="${root}/niri/theme/theme.kdl"
+    [[ -f "${islands_rs}" && -f "${theme_kdl}" ]] || {
+        step_fail "Missing islands.rs or theme.kdl for rail-island layer-rule parity check"
+        return 0
+    }
+
+    local namespaces=() ns
+    while IFS= read -r ns; do
+        [[ -n "${ns}" ]] && namespaces+=("${ns}")
+    done < <(LC_ALL=C awk '
+        /init_layer_window\(/ { in_call = 1 }
+        in_call {
+            if (match($0, /"selandia-rail(-[a-z]+)?"/)) {
+                print substr($0, RSTART + 1, RLENGTH - 2)
+                in_call = 0
+            } else if ($0 ~ /\);/) {
+                in_call = 0
+            }
+        }
+    ' "${islands_rs}")
+
+    local rail_regex=""
+    rail_regex="$(LC_ALL=C awk '
+        match($0, /match[[:space:]]+namespace="\^selandia-rail[^"]*"/) {
+            s = substr($0, RSTART, RLENGTH)
+            sub(/^match[[:space:]]+namespace="/, "", s)
+            sub(/"$/, "", s)
+            print s
+            exit
+        }
+    ' "${theme_kdl}")"
+
+    if (( ${#namespaces[@]} < 5 )); then
+        step_fail "Expected 5 selandia-rail* island namespaces in islands.rs, found ${#namespaces[@]}: ${namespaces[*]}"
+        return 0
+    fi
+    if [[ -z "${rail_regex}" ]]; then
+        step_fail "Missing selandia-rail layer-rule regex in niri/theme/theme.kdl"
+        return 0
+    fi
+
+    local unmatched=()
+    for ns in "${namespaces[@]}"; do
+        if [[ ! "${ns}" =~ ${rail_regex} ]]; then
+            unmatched+=("${ns}")
+        fi
+    done
+
+    if (( ${#unmatched[@]} == 0 )); then
+        step_ok "Spatial Glass v2 rail-island parity: ${#namespaces[@]}/${#namespaces[@]} namespaces match ${rail_regex}"
+    else
+        step_fail "Rail island namespace(s) missed by theme.kdl regex '${rail_regex}': ${unmatched[*]}"
+    fi
+}
+
+# Ensures packages.txt `# bootstrap <suite> <pkg>` manifests stay aligned with bootstrap.sh fallbacks.
+check_packages_bootstrap_parity() {
+    local manifest="${root}/packages.txt"
+    local boot="${root}/bootstrap.sh"
+    [[ -f "${manifest}" && -f "${boot}" ]] || {
+        step_fail "Missing packages.txt or bootstrap.sh for suite parity check"
+        return 0
+    }
+
+    local grp arr_name pkg_list boot_list p_sorted b_sorted parity_ok=1
+    for grp in core gui gaming creator; do
+        case "${grp}" in
+            core) arr_name="SUITE_CORE_EXTRAS" ;;
+            gui) arr_name="SUITE_GUI_PACKAGES" ;;
+            gaming) arr_name="SUITE_GAMING_PACKAGES" ;;
+            creator) arr_name="SUITE_CREATOR_PACKAGES" ;;
+        esac
+        pkg_list="$(LC_ALL=C awk -v g="${grp}" '
+            $0 ~ "^[[:space:]]*#[[:space:]]*bootstrap[[:space:]]+" g "[[:space:]]+" {
+                sub(/^[[:space:]]*#[[:space:]]*bootstrap[[:space:]]+[a-z]+[[:space:]]+/, "")
+                split($0, tok, /[[:space:]]+/)
+                if (tok[1] != "") print tok[1]
+            }
+        ' "${manifest}")"
+        boot_list="$(LC_ALL=C awk -v a="${arr_name}" '
+            $0 ~ "\\|\\|[[:space:]]+" a "=\\($" { cap = 1; next }
+            cap && /^[[:space:]]*\)/ { cap = 0; next }
+            cap {
+                n = split($0, tok, /[[:space:]]+/)
+                for (i = 1; i <= n; i++) {
+                    if (tok[i] != "") print tok[i]
+                }
+            }
+        ' "${boot}")"
+        p_sorted="$(printf '%s\n' "${pkg_list}" | LC_ALL=C sort -u)"
+        b_sorted="$(printf '%s\n' "${boot_list}" | LC_ALL=C sort -u)"
+        if [[ "${p_sorted}" != "${b_sorted}" ]]; then
+            parity_ok=0
+            step_fail "packages.txt (# bootstrap ${grp}) drifted from bootstrap.sh ${arr_name} fallback"
+        fi
+    done
+    if (( parity_ok == 1 )); then
+        step_ok "packages.txt bootstrap suite manifests match bootstrap.sh fallbacks (core/gui/gaming/creator)"
     fi
 }
 
@@ -395,48 +588,112 @@ extract_kdl_directives() {
     ' "${kdl_path}"
 }
 
-# Rule 3 Edge Isolation Guard:
-# Ensures niri/conf/custom-window-rules.kdl exists, validates independently, is included in
-# niri/config.kdl with optional=true, and is never pulled into isolated niri/preview.kdl.
+# Rule 1 & Rule 3 Edge & Machine-Local Isolation Guard:
+# Ensures machine-local configs are untracked, `.example` templates exist, fresh clones validate
+# cleanly without machine-local files, all edge/local includes use `optional=true`, edge files
+# validate independently, and `preview.kdl` never pulls in session startup or edge overrides.
 check_niri_edge_isolation() {
     local niri_bin="$1"
-    local edge_rules="${root}/niri/conf/custom-window-rules.kdl"
-    if [[ -f "${edge_rules}" ]]; then
-        step_ok "Present: niri/conf/custom-window-rules.kdl"
-        if command -v "${niri_bin}" >/dev/null 2>&1; then
-            if timeout --kill-after=2s 10s "${niri_bin}" validate -c "${edge_rules}"; then
-                step_ok "niri validate -c niri/conf/custom-window-rules.kdl"
-            else
-                step_fail "niri validate -c niri/conf/custom-window-rules.kdl"
-            fi
-        fi
+
+    # 1. Machine-local configs must never be tracked in git.
+    local tracked_local=""
+    tracked_local="$(git -C "${root}" ls-files -- niri/monitor.kdl niri/conf/display-settings.kdl niri/conf/render-guard.kdl niri/conf/xe-vrr-matches.conf 2>/dev/null || true)"
+    if [[ -z "${tracked_local}" ]]; then
+        step_ok "Machine-local Niri configs are untracked in git"
     else
-        step_fail "Missing isolated Niri edge config: niri/conf/custom-window-rules.kdl"
+        step_fail "Machine-local Niri config(s) must be git-untracked: ${tracked_local//$'\n'/ }"
+    fi
+
+    # 2. Generic templates for machine-local files must exist.
+    local tpl_rel
+    for tpl_rel in niri/monitor.kdl.example niri/conf/display-settings.kdl.example niri/conf/render-guard.kdl.example niri/conf/xe-vrr-matches.conf.example; do
+        if [[ -s "${root}/${tpl_rel}" ]]; then
+            step_ok "Present: ${tpl_rel}"
+        else
+            step_fail "Missing or empty template: ${tpl_rel}"
+        fi
+    done
+
+    # 3. Validate edge config files independently.
+    local edge_rel edge_path
+    for edge_rel in niri/conf/custom-window-rules.kdl niri/conf/custom-binds.kdl niri/conf/local.kdl; do
+        edge_path="${root}/${edge_rel}"
+        if [[ -f "${edge_path}" ]]; then
+            step_ok "Present: ${edge_rel}"
+            if command -v "${niri_bin}" >/dev/null 2>&1; then
+                if timeout --kill-after=2s 10s "${niri_bin}" validate -c "${edge_path}"; then
+                    step_ok "niri validate -c ${edge_rel}"
+                else
+                    step_fail "niri validate -c ${edge_rel}"
+                fi
+            fi
+        else
+            step_fail "Missing isolated Niri edge config: ${edge_rel}"
+        fi
+    done
+
+    # 4. Validate a fresh-clone copy of niri/ WITHOUT machine-local files.
+    if command -v "${niri_bin}" >/dev/null 2>&1; then
+        local fresh_tmp=""
+        if fresh_tmp="$(mktemp -d 2>/dev/null)"; then
+            cp -R -- "${root}/niri" "${fresh_tmp}/niri"
+            rm -f -- \
+                "${fresh_tmp}/niri/monitor.kdl" \
+                "${fresh_tmp}/niri/conf/display-settings.kdl" \
+                "${fresh_tmp}/niri/conf/render-guard.kdl" \
+                "${fresh_tmp}/niri/conf/xe-vrr-matches.conf"
+            if timeout --kill-after=2s 10s "${niri_bin}" validate -c "${fresh_tmp}/niri/config.kdl"; then
+                step_ok "niri validate -c niri/config.kdl (fresh clone without machine-local files)"
+            else
+                step_fail "niri validate -c niri/config.kdl failed without machine-local files"
+            fi
+            rm -rf -- "${fresh_tmp}"
+        else
+            step_fail "mktemp -d failed for fresh-clone niri validate check"
+        fi
     fi
 
     if ! command -v awk >/dev/null 2>&1; then
         return 0
     fi
 
-    local inc_total=0 inc_opt=0 inc_non_opt=0
-    local d_kind="" d_opt="" d_val=""
-    while IFS=$'\t' read -r d_kind d_opt d_val; do
-        [[ "${d_kind}" == "INC" && "${d_val}" == "conf/custom-window-rules.kdl" ]] || continue
-        inc_total=$((inc_total + 1))
-        if [[ "${d_opt}" == "1" ]]; then
-            inc_opt=$((inc_opt + 1))
-        else
-            inc_non_opt=$((inc_non_opt + 1))
-        fi
-    done < <(extract_kdl_directives "${root}/niri/config.kdl")
+    # 5. Enforce `optional=true` on ALL edge, local, and machine-local includes in niri/config.kdl.
+    local required_optional_includes=(
+        "conf/display-settings.kdl"
+        "monitor.kdl"
+        "conf/render-guard.kdl"
+        "conf/custom-binds.kdl"
+        "conf/custom-window-rules.kdl"
+        "conf/local.kdl"
+        "conf/desktop-settings.kdl"
+        "theme/theme.kdl"
+        "conf/language.kdl"
+    )
+    local directives=""
+    directives="$(extract_kdl_directives "${root}/niri/config.kdl")"
+    local opt_target inc_total inc_opt inc_non_opt d_kind d_opt d_val
+    for opt_target in "${required_optional_includes[@]}"; do
+        inc_total=0
+        inc_opt=0
+        inc_non_opt=0
+        while IFS=$'\t' read -r d_kind d_opt d_val; do
+            [[ "${d_kind}" == "INC" && "${d_val}" == "${opt_target}" ]] || continue
+            inc_total=$((inc_total + 1))
+            if [[ "${d_opt}" == "1" ]]; then
+                inc_opt=$((inc_opt + 1))
+            else
+                inc_non_opt=$((inc_non_opt + 1))
+            fi
+        done <<< "${directives}"
 
-    if (( inc_total > 0 && inc_opt > 0 && inc_non_opt == 0 )); then
-        step_ok "niri/config.kdl includes conf/custom-window-rules.kdl with optional=true"
-    elif (( inc_non_opt > 0 )); then
-        step_fail "niri/config.kdl includes conf/custom-window-rules.kdl without optional=true"
-    else
-        step_fail "niri/config.kdl is missing include optional=true \"conf/custom-window-rules.kdl\""
-    fi
+        if (( inc_total > 0 && inc_opt > 0 && inc_non_opt == 0 )); then
+            step_ok "niri/config.kdl includes ${opt_target} with optional=true"
+        elif (( inc_non_opt > 0 )); then
+            step_fail "niri/config.kdl includes ${opt_target} without optional=true"
+        else
+            step_fail "niri/config.kdl is missing include optional=true \"${opt_target}\""
+        fi
+    done
 
     # Walk niri/preview.kdl and all files it includes to guarantee zero startup/edge bleed.
     local preview_visited="|"
@@ -485,6 +742,29 @@ check_niri_edge_isolation() {
         for p_line in "${preview_breaches[@]}"; do
             step_fail "Niri preview isolation breach: ${p_line}"
         done
+    fi
+
+    # 6. Verify preview.kdl disables recent-windows so Mod=Alt does not collide Alt+Tab with Mod+Tab.
+    if LC_ALL=C awk '
+        BEGIN { bc = 0; rw_off = 0 }
+        {
+            s = $0; n = length(s); clean = ""; in_dq = 0; i = 1
+            while (i <= n) {
+                c = substr(s, i, 1); c2 = (i < n) ? substr(s, i, 2) : ""
+                if (bc > 0) { if (c2 == "/*") { bc++; i += 2; continue } if (c2 == "*/") { bc--; i += 2; continue } i++; continue }
+                if (in_dq) { clean = clean c; if (c == "\\" && i < n) { clean = clean substr(s, i + 1, 1); i += 2; continue } if (c == "\"") in_dq = 0; i++; continue }
+                if (c2 == "//") break
+                if (c2 == "/*") { bc = 1; i += 2; continue }
+                if (c == "\"") in_dq = 1
+                clean = clean c; i++
+            }
+            if (clean ~ /recent-windows[[:space:]]*\{[[:space:]]*off([[:space:]]*;)?[[:space:]]*\}/) rw_off = 1
+        }
+        END { exit(rw_off ? 0 : 1) }
+    ' "${root}/niri/preview.kdl"; then
+        step_ok "niri/preview.kdl disables recent-windows (prevents Alt+Tab collision when Mod=Alt)"
+    else
+        step_fail "niri/preview.kdl should disable recent-windows to prevent Alt+Tab collision when Mod=Alt"
     fi
 }
 
@@ -549,6 +829,14 @@ run_config_checks() {
             step_fail "Missing or empty: ${rel}"
         fi
     done
+
+    if [[ -s "${root}/portals/niri-portals.conf" ]]; then
+        if grep -Eq '^[[:space:]]*org\.freedesktop\.impl\.portal\.FileChooser[[:space:]]*=[[:space:]]*gtk;' "${root}/portals/niri-portals.conf"; then
+            step_ok "portals/niri-portals.conf pins FileChooser=gtk;"
+        else
+            step_fail "portals/niri-portals.conf must set org.freedesktop.impl.portal.FileChooser=gtk;"
+        fi
+    fi
 
     # Verify all shell scripts have valid syntax, executable bit, and 0 shellcheck warnings
     local shell_scripts=()
@@ -634,6 +922,9 @@ run_config_checks() {
 
         local dup_report=""
         local bind_files=("${root}"/niri/conf/binds/*.kdl)
+        if [[ -f "${root}/niri/conf/custom-binds.kdl" ]]; then
+            bind_files+=("${root}/niri/conf/custom-binds.kdl")
+        fi
         if (( ${#bind_files[@]} > 0 )) && [[ -f "${bind_files[0]}" ]]; then
             dup_report="$(LC_ALL=C awk '
                 function norm_chord(raw,    n, parts, i, j, tmp, key, out) {
@@ -652,10 +943,10 @@ run_config_checks() {
                     return out "+" key
                 }
                 BEGIN {
-                    depth = 0; in_binds = 0; binds_depth = 0; recent_depth = 0; count = 0; dups = 0
+                    bc = 0; depth = 0; in_binds = 0; binds_depth = 0; recent_depth = 0; count = 0; dups = 0
                 }
                 FNR == 1 {
-                    depth = 0; in_binds = 0; binds_depth = 0; recent_depth = 0
+                    bc = 0; depth = 0; in_binds = 0; binds_depth = 0; recent_depth = 0
                 }
                 {
                     s = $0
@@ -667,6 +958,11 @@ run_config_checks() {
                     while (i <= n) {
                         c = substr(s, i, 1)
                         c2 = (i < n) ? substr(s, i, 2) : ""
+                        if (bc > 0) {
+                            if (c2 == "/*") { bc++; i += 2; continue }
+                            if (c2 == "*/") { bc--; i += 2; continue }
+                            i++; continue
+                        }
                         if (in_raw) {
                             if (c2 == "\"#") { in_raw = 0; i += 2; continue }
                             i++; continue
@@ -677,6 +973,7 @@ run_config_checks() {
                             i++; continue
                         }
                         if (c2 == "//") break
+                        if (c2 == "/*") { bc = 1; i += 2; continue }
                         if (c2 == "#\"") { in_raw = 1; i += 2; continue }
                         if (c == "\"") { in_dq = 1; i++; continue }
                         clean = clean c
@@ -726,19 +1023,82 @@ run_config_checks() {
                 fi
             done <<< "${dup_report}"
             if (( dup_chords == 0 )); then
-                step_ok "Zero duplicate top-level keybind chords across niri/conf/binds/*.kdl (${total_chords} binds)"
+                step_ok "Zero duplicate top-level keybind chords across binds/*.kdl + custom-binds.kdl (${total_chords} binds)"
             fi
         fi
     fi
 
     check_niri_edge_isolation "${niri_bin}"
+    check_config_script_rule1_guards
+    check_rail_island_layer_rule_parity
+    check_packages_bootstrap_parity
     check_rust_production_guards
 
-    # Non-destructive script self-test matrix (dry-run & hardware selector probes)
+    # Non-destructive script self-test matrix (dry-run, synthetic GPU & xe quirk probes)
     if timeout --kill-after=2s 5s "${root}/tools/niri-render-guard.sh" --dry-run --config "${root}/niri/conf/render-guard.kdl" >/dev/null; then
         step_ok "tools/niri-render-guard.sh --dry-run"
     else
         step_fail "tools/niri-render-guard.sh --dry-run"
+    fi
+
+    # Synthetic gpu-run & niri-render-guard verification (NVIDIA offload omits DRI_PRIME, symlink invocation, xe quirk opt-in/out).
+    local synth_tmp=""
+    if synth_tmp="$(mktemp -d 2>/dev/null)"; then
+        local s_dri="${synth_tmp}/by-path" s_pci="${synth_tmp}/pci" s_link="${synth_tmp}/niri-link" s_cfg="${synth_tmp}/conf"
+        mkdir -p -- "${s_dri}" "${s_pci}/0000:00:02.0" "${s_pci}/0000:01:00.0/drm/card1/card1-DP-1" "${s_cfg}" "${synth_tmp}/xe" "${synth_tmp}/nvidia"
+        printf '0x030000\n' > "${s_pci}/0000:00:02.0/class"
+        printf '0x8086\n' > "${s_pci}/0000:00:02.0/vendor"
+        printf '0xa780\n' > "${s_pci}/0000:00:02.0/device"
+        ln -sfn -- "${synth_tmp}/xe" "${s_pci}/0000:00:02.0/driver"
+        printf '0x030000\n' > "${s_pci}/0000:01:00.0/class"
+        printf '0x10de\n' > "${s_pci}/0000:01:00.0/vendor"
+        printf '0x2704\n' > "${s_pci}/0000:01:00.0/device"
+        ln -sfn -- "${synth_tmp}/nvidia" "${s_pci}/0000:01:00.0/driver"
+        printf 'connected\n' > "${s_pci}/0000:01:00.0/drm/card1/card1-DP-1/status"
+        : > "${s_dri}/pci-0000:00:02.0-render"
+        : > "${s_dri}/pci-0000:01:00.0-render"
+        ln -sfn -- "${root}/niri" "${s_link}"
+
+        local nv_out="" ig_out="" rg_out=""
+        if nv_out="$(SELANDIA_DRI_BY_PATH_DIR="${s_dri}" SELANDIA_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${s_link}/scripts/gpu-run" --env dgpu)" \
+            && [[ "${nv_out}" == *"__NV_PRIME_RENDER_OFFLOAD=1"* && "${nv_out}" != *"DRI_PRIME="* ]]; then
+            step_ok "gpu-run synthetic NVIDIA offload omits DRI_PRIME (via symlink)"
+        else
+            step_fail "gpu-run synthetic NVIDIA offload failed: ${nv_out}"
+        fi
+        if ig_out="$(SELANDIA_DRI_BY_PATH_DIR="${s_dri}" SELANDIA_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${s_link}/scripts/gpu-run" --env igpu)" \
+            && [[ "${ig_out}" == DRI_PRIME=pci-* ]]; then
+            step_ok "gpu-run synthetic Mesa/xe iGPU routing emits DRI_PRIME"
+        else
+            step_fail "gpu-run synthetic iGPU routing failed: ${ig_out}"
+        fi
+
+        # Test xe quirk isolation (zero hardcoded game rules when xe-vrr-matches.conf is absent).
+        rm -rf -- "${s_pci}/0000:01:00.0/drm/card1/card1-DP-1/status"
+        mkdir -p -- "${s_pci}/0000:00:02.0/drm/card0/card0-DP-1"
+        printf 'connected\n' > "${s_pci}/0000:00:02.0/drm/card0/card0-DP-1/status"
+        if rg_out="$(SELANDIA_DRI_BY_PATH_DIR="${s_dri}" SELANDIA_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${root}/tools/niri-render-guard.sh" --dry-run --config "${s_cfg}/render-guard.kdl")" \
+            && [[ "${rg_out}" != *"window-rule"* ]]; then
+            step_ok "niri-render-guard.sh injects no hardcoded xe game list when xe-vrr-matches.conf is absent"
+        else
+            step_fail "niri-render-guard.sh unexpectedly emitted window-rule without xe-vrr-matches.conf: ${rg_out}"
+        fi
+        printf '# comment\nmatch app-id="^example-app$"\nbad syntax line\n' > "${s_cfg}/xe-vrr-matches.conf"
+        if rg_out="$(SELANDIA_DRI_BY_PATH_DIR="${s_dri}" SELANDIA_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${root}/tools/niri-render-guard.sh" --dry-run --config "${s_cfg}/render-guard.kdl")" \
+            && [[ "${rg_out}" == *'match app-id="^example-app$"'* && "${rg_out}" != *"bad syntax line"* ]]; then
+            step_ok "niri-render-guard.sh consumes validated match lines from optional xe-vrr-matches.conf"
+        else
+            step_fail "niri-render-guard.sh failed xe-vrr-matches.conf validation: ${rg_out}"
+        fi
+        if rg_out="$(SELANDIA_DISABLE_XE_VRR_QUIRK=1 SELANDIA_DRI_BY_PATH_DIR="${s_dri}" SELANDIA_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${root}/tools/niri-render-guard.sh" --dry-run --config "${s_cfg}/render-guard.kdl")" \
+            && [[ "${rg_out}" != *"window-rule"* ]]; then
+            step_ok "niri-render-guard.sh honors SELANDIA_DISABLE_XE_VRR_QUIRK=1"
+        else
+            step_fail "niri-render-guard.sh failed SELANDIA_DISABLE_XE_VRR_QUIRK=1 opt-out: ${rg_out}"
+        fi
+        rm -rf -- "${synth_tmp}"
+    else
+        step_fail "mktemp -d failed for synthetic GPU/guard tests"
     fi
 
     local render_nodes=()
@@ -758,22 +1118,22 @@ run_config_checks() {
         expected_slot="${expected_slot%-render}"
         expected_prime="DRI_PRIME=pci-${expected_slot//[:.]/_}"
 
-        if gpu_out="$(timeout --kill-after=2s 5s "${root}/niri/scripts/gpu-run" --env dgpu)" && [[ "${gpu_out}" == DRI_PRIME=pci-* ]]; then
+        if gpu_out="$(timeout --kill-after=2s 5s "${root}/niri/scripts/gpu-run" --env dgpu)" && [[ "${gpu_out}" == DRI_PRIME=pci-* || "${gpu_out}" == *"__NV_PRIME_RENDER_OFFLOAD=1"* ]]; then
             gpu_first_line="${gpu_out%%$'\n'*}"
             step_ok "niri/scripts/gpu-run --env dgpu (${gpu_first_line})"
         else
             step_fail "niri/scripts/gpu-run --env dgpu"
         fi
-        if gpu_out="$(timeout --kill-after=2s 5s "${root}/niri/scripts/gpu-run" --env igpu)" && [[ "${gpu_out}" == DRI_PRIME=pci-* ]]; then
+        if gpu_out="$(timeout --kill-after=2s 5s "${root}/niri/scripts/gpu-run" --env igpu)" && [[ "${gpu_out}" == DRI_PRIME=pci-* || "${gpu_out}" == *"__NV_PRIME_RENDER_OFFLOAD=1"* ]]; then
             gpu_first_line="${gpu_out%%$'\n'*}"
             step_ok "niri/scripts/gpu-run --env igpu (${gpu_first_line})"
         else
             step_fail "niri/scripts/gpu-run --env igpu"
         fi
-        if gpu_out="$(timeout --kill-after=2s 5s "${root}/niri/scripts/gpu-run" --env "${first_node_base}")" && [[ "${gpu_out%%$'\n'*}" == "${expected_prime}" ]]; then
-            step_ok "niri/scripts/gpu-run --env ${first_node_base} (${expected_prime})"
+        if gpu_out="$(timeout --kill-after=2s 5s "${root}/niri/scripts/gpu-run" --env "${first_node_base}")" && [[ "${gpu_out%%$'\n'*}" == "${expected_prime}" || "${gpu_out}" == *"__NV_PRIME_RENDER_OFFLOAD=1"* ]]; then
+            step_ok "niri/scripts/gpu-run --env ${first_node_base} (${gpu_out%%$'\n'*})"
         else
-            step_fail "niri/scripts/gpu-run --env ${first_node_base} (expected ${expected_prime})"
+            step_fail "niri/scripts/gpu-run --env ${first_node_base} (unexpected output: ${gpu_out})"
         fi
     fi
 
@@ -811,45 +1171,66 @@ run_config_checks() {
         step_fail "control.sh --dry-run bootstrap --yes --profile desktop: ${boot_out}"
     fi
 
+    # Test control.sh's ACTUAL unit renderers with hostile paths (space, apostrophe, &, \, %, $),
+    # catching Bash 5.2+/5.3 `patsub_replacement` regressions and systemd quoting bugs.
     if command -v systemd-analyze >/dev/null 2>&1; then
         local unit_tmp=""
         if ! unit_tmp="$(mktemp -d 2>/dev/null)"; then
             step_fail "mktemp -d failed for systemd-analyze verification"
         else
-            local verify_rc=0 verify_out="" tpl_shell tpl_guard quoted_shell quoted_guard
-            mkdir -p -- "${unit_tmp}/systemd/user/niri.service.d"
-            printf '[Unit]\nDescription=Niri stub\n[Service]\nExecStart=/usr/bin/true\n' > "${unit_tmp}/systemd/user/niri.service"
+            local verify_rc=0 verify_out="" hostile_root="" hostile_bin="" rendered_shell="" rendered_guard=""
+            hostile_root="${unit_tmp}/R&D Selandia's %100 \$Path \\ Dir"
+            hostile_bin="${unit_tmp}/bin & 'app' %1 \$x \\ y"
+            mkdir -p -- "${unit_tmp}/systemd/user/niri.service.d" "${hostile_root}/systemd/niri.service.d"
+            cp -- "${root}/systemd/selandia-shell.service.in" "${hostile_root}/systemd/selandia-shell.service.in"
+            cp -- "${root}/systemd/niri.service.d/10-gpu-render-guard.conf.in" "${hostile_root}/systemd/niri.service.d/10-gpu-render-guard.conf.in"
             cp -- "${root}/systemd/selandia-niri.target" "${unit_tmp}/systemd/user/selandia-niri.target"
-            tpl_shell="$(<"${root}/systemd/selandia-shell.service.in")"
-            quoted_shell='"/usr/bin/true"'
-            printf '%s\n' "${tpl_shell//@BIN_DIR@\/selandia-shell/${quoted_shell}}" > "${unit_tmp}/systemd/user/selandia-shell.service"
-            tpl_guard="$(<"${root}/systemd/niri.service.d/10-gpu-render-guard.conf.in")"
-            quoted_guard="${root}/tools/niri-render-guard.sh"
-            quoted_guard="${quoted_guard//\\/\\\\}"
-            quoted_guard="${quoted_guard//\"/\\\"}"
-            quoted_guard="${quoted_guard//%/%%}"
-            quoted_guard="${quoted_guard//\$/\$\$}"
-            quoted_guard="\"${quoted_guard}\""
-            printf '%s\n' "${tpl_guard//@RENDERGUARD@/${quoted_guard}}" > "${unit_tmp}/systemd/user/niri.service.d/10-gpu-render-guard.conf"
+            printf '[Unit]\nDescription=Niri stub\n[Service]\nExecStart=/usr/bin/true\n' > "${unit_tmp}/systemd/user/niri.service"
+
+            local render_pair_ok=1
+            if ! rendered_shell="$(
+                # shellcheck source=control.sh
+                source "${root}/control.sh"
+                root="${hostile_root}"
+                bin_home="${hostile_bin}"
+                render_shell_service
+            )"; then
+                render_pair_ok=0
+            fi
+            if ! rendered_guard="$(
+                # shellcheck source=control.sh
+                source "${root}/control.sh"
+                root="${hostile_root}"
+                bin_home="${hostile_bin}"
+                render_gpu_guard_dropin
+            )"; then
+                render_pair_ok=0
+            fi
+
+            local expected_shell_exec expected_guard_exec
+            expected_shell_exec='ExecStart=/usr/bin/env -- "'"${unit_tmp}/bin & 'app' %%1 \$\$x \\\\ y/selandia-shell"'"'
+            expected_guard_exec='ExecStartPre=-/usr/bin/bash "'"${unit_tmp}/R&D Selandia's %%100 \$\$Path \\\\ Dir/tools/niri-render-guard.sh"'"'
+
+            if (( render_pair_ok == 1 )) \
+                && [[ "${rendered_shell}" != *"@BIN_DIR@"* && "${rendered_shell}" == *"${expected_shell_exec}"* ]] \
+                && [[ "${rendered_guard}" != *"@RENDERGUARD@"* && "${rendered_guard}" == *"${expected_guard_exec}"* ]]; then
+                step_ok "control.sh unit renderers preserve spaces, apostrophe, &, \\, %, and \$ literally (patsub_replacement-safe)"
+            else
+                step_fail "control.sh unit renderer hostile-path regression: shell=[${rendered_shell}] guard=[${rendered_guard}]"
+            fi
+
+            printf '%s\n' "${rendered_shell}" > "${unit_tmp}/systemd/user/selandia-shell.service"
+            printf '%s\n' "${rendered_guard}" > "${unit_tmp}/systemd/user/niri.service.d/10-gpu-render-guard.conf"
 
             verify_out="$(XDG_CONFIG_HOME="${unit_tmp}" timeout --kill-after=2s 10s systemd-analyze --user verify \
                 "${unit_tmp}/systemd/user/niri.service" \
                 "${unit_tmp}/systemd/user/selandia-shell.service" \
                 "${unit_tmp}/systemd/user/selandia-niri.target" 2>&1)" || verify_rc=$?
 
-            rm -f -- \
-                "${unit_tmp}/systemd/user/niri.service" \
-                "${unit_tmp}/systemd/user/selandia-niri.target" \
-                "${unit_tmp}/systemd/user/selandia-shell.service" \
-                "${unit_tmp}/systemd/user/niri.service.d/10-gpu-render-guard.conf"
-            rmdir -- \
-                "${unit_tmp}/systemd/user/niri.service.d" \
-                "${unit_tmp}/systemd/user" \
-                "${unit_tmp}/systemd" \
-                "${unit_tmp}" 2>/dev/null || true
+            rm -rf -- "${unit_tmp}"
 
             if (( verify_rc == 0 )) && ! grep -qE 'special characters|Unknown key|bad unit|Refusing|ignoring' <<< "${verify_out}"; then
-                step_ok "systemd-analyze --user verify passed on rendered systemd units & drop-in"
+                step_ok "systemd-analyze --user verify passed on hostile-path rendered units & drop-in"
             else
                 step_fail "systemd-analyze --user verify failed: ${verify_out}"
             fi

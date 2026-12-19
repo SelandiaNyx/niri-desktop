@@ -1,0 +1,16 @@
+// Selandia Niri · Machine-Local Manual Fallback Monitor Defaults (Template)
+// Responsibility: Copy to `niri/monitor.kdl` (git-ignored) to define hand-authored fallback
+//   `output` rules when `conf/display-settings.kdl` has no override for a connected monitor
+//   (Niri adopts the first matching `output` rule).
+// Does NOT touch: `conf/display-settings.kdl`, `conf/render-guard.kdl`, or core binds.
+// Fault-isolation boundary: Machine-local only; preserved across Studio factory resets and
+//   safe to omit entirely so Niri auto-negotiates resolution, refresh rate, and scale.
+//
+// Example (replace connector name, mode, and scale to match `niri msg outputs`):
+// output "<CONNECTOR>" {
+//     mode "2560x1440@144"
+//     scale 1.0
+//     transform "normal"
+//     position x=0 y=0
+//     variable-refresh-rate on-demand=true
+// }

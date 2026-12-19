@@ -41,7 +41,7 @@ window-rule {
     default-window-height { fixed 660; }
 }
 
-// Video players & OBS Studio: disable VRR to avoid 160Hz LFC flicker on 24/60fps media, and avoid clipping subtitles/OSC edges
+// Video players & OBS Studio: disable VRR to avoid high-refresh VRR LFC flicker on 24/60fps media, and avoid clipping subtitles/OSC edges
 window-rule {
     match app-id=r#"^(mpv|vlc|io\.github\.celluloid_player\.Celluloid|org\.kde\.haruna)$"#
     geometry-corner-radius 0
