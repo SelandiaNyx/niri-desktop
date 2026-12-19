@@ -1,19 +1,37 @@
-//! Surface 4A: `Notification & Calendar Drawer` (`Mod+N`, `namespace = "selandia-notifications"`, `Layer::Overlay`, `KeyboardMode::Exclusive`).
+//! Surface 4A: `Notification & Calendar Drawer` (`Mod+N`, `namespace = "selandia-notifications"`,
+//! `Layer::Overlay`, `KeyboardMode::Exclusive`).
 //!
-//! `400px` wide edge-anchored drawer featuring full keyboard control:
-//! - `Up`/`Down` or `j`/`k`: select notification card (`.selected` highlight + auto-scroll)
-//! - `Return`/`Space`: trigger default action or mark read
-//! - `Delete`/`BackSpace`/`x`: delete selected notification
-//! - `c`/`C`: clear all notifications
+//! Modular architecture (`AGENTS.md` Rule 3.1):
+//! - `mod.rs`: drawer surface shell, calendar grid, keyboard dispatcher, card/stack rendering, and
+//!   reusable 1-click OTP copy pill ([`build_otp_copy_button`]).
+//! - `grouping.rs`: app-grouped collapsible stack data model & flatten/prune helpers.
+//! - `otp_extract.rs`: pure-Rust zero-dependency bilingual 2FA/OTP verification code scanner.
+//! - `dnd_schedule.rs`: timed DND snooze presets (`30m`/`1h`/`2h`/`Off`) & quiet-hours scheduler.
+//! - `tests.rs`: unit tests covering OTP extraction, grouping, DND schedules, filtering, and GTK.
+//!
+//! Keyboard controls:
+//! - `Up`/`Down` or `j`/`k`: select notification card or stack header
+//! - `Return`/`Space`: trigger default action / mark read (or expand/collapse selected stack)
+//! - `1`/`2`/`3`: invoke action chip #1/#2/#3 on the selected card (or latest card in a stack)
+//! - `Delete`/`BackSpace`/`x`: dismiss selected notification (or clear selected stack)
+//! - `c`/`C`: armed two-step Clear All
 //! - `d`/`D`: toggle Do Not Disturb
-//! - `Left`/`Right` or `h`/`l`: move calendar selected day
+//! - `Left`/`Right` or `h`/`l`: step calendar day
 //! - `[`/`]` or `PageUp`/`PageDown`: previous/next month
 //! - `t`/`T`: jump to Today
-//! - `Escape`: close drawer.
+//! - `Ctrl+F`: focus filter entry
+//! - `Escape`: clear filter if active, otherwise close drawer.
+
+pub(crate) mod dnd_schedule;
+pub(crate) mod grouping;
+pub(crate) mod otp_extract;
+
+#[cfg(test)]
+mod tests;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::Duration;
@@ -21,8 +39,9 @@ use std::time::Duration;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, Layer};
 use selandia_design::tr;
-use selandia_ipc::{ShellSurface, SurfaceAction, UiLocale};
+use selandia_ipc::{DaemonRequest, IpcClient, ShellSurface, SurfaceAction, UiLocale};
 use selandia_sys::NotificationRow;
+use selandia_sys::system_ops::notification_rules::silence_app_default;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::notifications_dbus::NotificationCloseReason;
@@ -36,7 +55,56 @@ use crate::surfaces::{
     notification_bell_icon_name, trigger_reliable_focus_grab,
 };
 
+use self::dnd_schedule::{DndScheduleController, DndSnoozePreset, format_quiet_window};
+use self::grouping::{
+    DisplayEntry, NotificationGroup, flatten_grouped_entries, group_notifications_by_app,
+    prune_expanded_groups, toggle_group_expanded,
+};
+pub(crate) use self::otp_extract::extract_otp_code;
+
 const MAX_DRAWER_CARDS: usize = 24;
+
+#[derive(Debug, Clone)]
+enum SelectableItem {
+    Notification(NotificationRow),
+    GroupHeader {
+        key: String,
+        items: Vec<NotificationRow>,
+    },
+}
+
+#[derive(Clone)]
+struct DrawerRenderCtx {
+    cards_box: gtk4::Box,
+    card_widgets: Rc<RefCell<Vec<gtk4::Box>>>,
+    rendered_cards: Rc<RefCell<HashMap<String, (u64, gtk4::Box)>>>,
+    selectable_items: Rc<RefCell<Vec<SelectableItem>>>,
+    selected_card_idx: Rc<Cell<usize>>,
+    expanded_groups: Rc<RefCell<HashSet<String>>>,
+    all_rows: Rc<RefCell<Vec<NotificationRow>>>,
+    filter_query: Rc<RefCell<String>>,
+    cards_sig: Rc<Cell<u64>>,
+    locale: Rc<Cell<UiLocale>>,
+    last_dnd_enabled: Rc<Cell<bool>>,
+    ephemeral: bool,
+    ui_tx: UnboundedSender<UiEvent>,
+}
+
+impl DrawerRenderCtx {
+    fn resync_current(&self) {
+        let all = self.all_rows.borrow().clone();
+        let query = self.filter_query.borrow().clone();
+        let filtered = filter_notifications_by_query(&all, &query);
+        sync_drawer_card_widgets(
+            self,
+            &filtered,
+            all.is_empty(),
+            &query,
+            self.locale.get(),
+            self.last_dnd_enabled.get(),
+        );
+    }
+}
 
 pub struct NotificationDrawerSurface {
     pub window: gtk4::ApplicationWindow,
@@ -52,27 +120,24 @@ pub struct NotificationDrawerSurface {
     view_month: Rc<Cell<i32>>,
     selected_day: Rc<Cell<u8>>,
     dnd_btn: gtk4::Button,
+    snooze_label: gtk4::Label,
+    snooze_buttons: Vec<(DndSnoozePreset, gtk4::Button)>,
+    quiet_label: gtk4::Label,
+    quiet_toggle_btn: gtk4::Button,
+    quiet_window_btn: gtk4::Button,
+    dnd_schedule: Rc<DndScheduleController>,
     read_btn: gtk4::Button,
     clear_btn: gtk4::Button,
     clear_armed: Rc<Cell<bool>>,
     clear_arm_timer: Rc<RefCell<Option<glib::SourceId>>>,
     unread_label: gtk4::Label,
     search_entry: gtk4::SearchEntry,
-    filter_query: Rc<RefCell<String>>,
-    all_rows: Rc<RefCell<Vec<NotificationRow>>>,
-    last_dnd_enabled: Rc<Cell<bool>>,
     last_unread_count: Rc<Cell<u32>>,
     scroller: gtk4::ScrolledWindow,
-    cards_box: gtk4::Box,
-    notif_rows: Rc<RefCell<Vec<NotificationRow>>>,
-    card_widgets: Rc<RefCell<Vec<gtk4::Box>>>,
-    rendered_cards: Rc<RefCell<HashMap<i64, (u64, gtk4::Box)>>>,
-    selected_card_idx: Rc<Cell<usize>>,
-    locale: Rc<Cell<UiLocale>>,
+    render_ctx: DrawerRenderCtx,
     cal_sig: Rc<Cell<u64>>,
     header_loc_dnd: Cell<Option<(UiLocale, bool)>>,
     last_unread: Cell<Option<u32>>,
-    cards_sig: Rc<Cell<u64>>,
     prewarm_active: Rc<Cell<bool>>,
     pending_focus: Rc<Cell<bool>>,
     had_active_focus: Rc<Cell<bool>>,
@@ -86,6 +151,7 @@ impl NotificationDrawerSurface {
         ui_tx: UnboundedSender<UiEvent>,
     ) -> Self {
         let loc = model.locale();
+        let ephemeral = model.ephemeral;
         let window = gtk4::ApplicationWindow::new(app);
         window.set_title(Some(tr(
             loc,
@@ -108,9 +174,9 @@ impl NotificationDrawerSurface {
         let cal_sig = Rc::new(Cell::new(0_u64));
         let pending_focus = Rc::new(Cell::new(false));
         let had_active_focus = Rc::new(Cell::new(false));
-        let notif_rows: Rc<RefCell<Vec<NotificationRow>>> = Rc::new(RefCell::new(Vec::new()));
-        let card_widgets: Rc<RefCell<Vec<gtk4::Box>>> = Rc::new(RefCell::new(Vec::new()));
-        let selected_card_idx = Rc::new(Cell::new(0usize));
+        let last_dnd_enabled = Rc::new(Cell::new(model.snapshot.dnd_enabled));
+        let last_unread_count = Rc::new(Cell::new(model.snapshot.unread_notifications));
+        let dnd_schedule = Rc::new(DndScheduleController::new(ephemeral));
 
         let outer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         let drawer_revealer = gtk4::Revealer::new();
@@ -267,6 +333,90 @@ impl NotificationDrawerSurface {
         ctrl_row.append(&clear_btn);
         drawer.append(&ctrl_row);
 
+        // ---------------------------------------------------------------------
+        // 2B. Timed DND Snooze Pills (`30m` / `1h` / `2h` / `Off`) & Quiet Hours
+        // ---------------------------------------------------------------------
+        let snooze_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let snooze_label = gtk4::Label::new(Some(tr(loc, "定时勿扰", "Snooze")));
+        snooze_label.add_css_class("nyx-overline");
+        snooze_label.set_hexpand(true);
+        snooze_label.set_halign(gtk4::Align::Start);
+        snooze_row.append(&snooze_label);
+
+        let mut snooze_buttons = Vec::with_capacity(DndSnoozePreset::ALL.len());
+        let snooze_btn_group: Rc<RefCell<Vec<(DndSnoozePreset, gtk4::Button)>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        for preset in DndSnoozePreset::ALL {
+            let b = gtk4::Button::with_label(preset.label(loc));
+            b.add_css_class("nyx-chip");
+            b.set_cursor_from_name(Some("pointer"));
+            snooze_row.append(&b);
+            snooze_buttons.push((preset, b.clone()));
+            snooze_btn_group.borrow_mut().push((preset, b));
+        }
+        for (preset, btn) in &snooze_buttons {
+            let sched = Rc::clone(&dnd_schedule);
+            let dnd_flag = Rc::clone(&last_dnd_enabled);
+            let tx = ui_tx.clone();
+            let grp = Rc::clone(&snooze_btn_group);
+            let p = *preset;
+            btn.connect_clicked(move |_| {
+                sched.apply_snooze(p, &dnd_flag, &tx);
+                refresh_snooze_button_classes(&grp.borrow(), sched.active_preset.get());
+            });
+        }
+        drawer.append(&snooze_row);
+
+        let quiet_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let quiet_label = gtk4::Label::new(Some(tr(loc, "免打扰时段", "Quiet Hours")));
+        quiet_label.add_css_class("nyx-overline");
+        quiet_label.set_hexpand(true);
+        quiet_label.set_halign(gtk4::Align::Start);
+
+        let quiet_toggle_btn = gtk4::Button::with_label(tr(loc, "未启用", "Off"));
+        quiet_toggle_btn.add_css_class("nyx-chip");
+        quiet_toggle_btn.set_cursor_from_name(Some("pointer"));
+
+        let quiet_window_btn =
+            gtk4::Button::with_label(&format_quiet_window(&dnd_schedule.config.borrow()));
+        quiet_window_btn.add_css_class("nyx-chip");
+        quiet_window_btn.add_css_class("nyx-tabular");
+        quiet_window_btn.set_cursor_from_name(Some("pointer"));
+
+        {
+            let sched = Rc::clone(&dnd_schedule);
+            let dnd_flag = Rc::clone(&last_dnd_enabled);
+            let tx = ui_tx.clone();
+            let loc_r = Rc::clone(&locale);
+            let win_btn = quiet_window_btn.clone();
+            quiet_toggle_btn.connect_clicked(move |btn| {
+                sched.toggle_quiet_hours(&dnd_flag, &tx);
+                sync_quiet_buttons(btn, &win_btn, &sched.config.borrow(), loc_r.get());
+            });
+        }
+        {
+            let sched = Rc::clone(&dnd_schedule);
+            let dnd_flag = Rc::clone(&last_dnd_enabled);
+            let tx = ui_tx.clone();
+            let loc_r = Rc::clone(&locale);
+            let tog_btn = quiet_toggle_btn.clone();
+            quiet_window_btn.connect_clicked(move |btn| {
+                sched.cycle_quiet_window(&dnd_flag, &tx);
+                sync_quiet_buttons(&tog_btn, btn, &sched.config.borrow(), loc_r.get());
+            });
+        }
+
+        quiet_row.append(&quiet_label);
+        quiet_row.append(&quiet_toggle_btn);
+        quiet_row.append(&quiet_window_btn);
+        drawer.append(&quiet_row);
+
+        // Arm the 60s quiet-hours ticker ONLY if the persisted schedule has it enabled.
+        dnd_schedule.sync_quiet_timer(&last_dnd_enabled, &ui_tx);
+
+        // ---------------------------------------------------------------------
+        // 3. Search Filter & Scrollable Grouped Notification Cards List
+        // ---------------------------------------------------------------------
         let filter_query = Rc::new(RefCell::new(String::new()));
         let all_rows: Rc<RefCell<Vec<NotificationRow>>> = Rc::new(RefCell::new(Vec::new()));
         let search_entry = gtk4::SearchEntry::new();
@@ -282,9 +432,6 @@ impl NotificationDrawerSurface {
         search_entry.update_property(&[gtk4::accessible::Property::Label(search_tip)]);
         drawer.append(&search_entry);
 
-        // ---------------------------------------------------------------------
-        // 3. Scrollable Notification Cards List
-        // ---------------------------------------------------------------------
         let scroller = gtk4::ScrolledWindow::new();
         scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
         scroller.set_vexpand(true);
@@ -394,6 +541,22 @@ impl NotificationDrawerSurface {
             });
         }
 
+        let render_ctx = DrawerRenderCtx {
+            cards_box,
+            card_widgets: Rc::new(RefCell::new(Vec::new())),
+            rendered_cards: Rc::new(RefCell::new(HashMap::new())),
+            selectable_items: Rc::new(RefCell::new(Vec::new())),
+            selected_card_idx: Rc::new(Cell::new(0)),
+            expanded_groups: Rc::new(RefCell::new(HashSet::new())),
+            all_rows,
+            filter_query,
+            cards_sig: Rc::new(Cell::new(0)),
+            locale: Rc::clone(&locale),
+            last_dnd_enabled: Rc::clone(&last_dnd_enabled),
+            ephemeral,
+            ui_tx: ui_tx.clone(),
+        };
+
         // Full Capture-phase keyboard navigation (`Mod+N`)
         {
             let vy = Rc::clone(&view_year);
@@ -404,18 +567,13 @@ impl NotificationDrawerSurface {
             let grid = cal_grid.clone();
             let title = cal_title_label.clone();
             let sub = cal_selected_label.clone();
-            let rows_ref = Rc::clone(&notif_rows);
-            let cards_ref = Rc::clone(&card_widgets);
-            let sel_ref = Rc::clone(&selected_card_idx);
+            let rctx = render_ctx.clone();
             let scroller_ref = scroller.clone();
-            let cards_box_ref = cards_box.clone();
-            let tx = ui_tx.clone();
-
             let win_ref = window.clone();
             let search_ref = search_entry.clone();
             let dnd_focus_ref = dnd_btn.clone();
             let clear_btn_ref = clear_btn.clone();
-            let fq_ref = Rc::clone(&filter_query);
+
             let key_ctrl = gtk4::EventControllerKey::new();
             key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
             key_ctrl.connect_key_pressed(move |_, keyval, _, state| {
@@ -433,18 +591,18 @@ impl NotificationDrawerSurface {
                 });
                 if in_entry {
                     if keyval == gdk4::Key::Escape {
-                        if !fq_ref.borrow().is_empty() || !search_ref.text().is_empty() {
+                        if !rctx.filter_query.borrow().is_empty() || !search_ref.text().is_empty() {
                             search_ref.set_text("");
                             let _ = dnd_focus_ref.grab_focus();
                             return glib::Propagation::Stop;
                         }
                     } else if !matches!(keyval, gdk4::Key::Up | gdk4::Key::Down) {
-                        // Do not intercept Return/KP_Enter inside the filter entry so IME
-                        // candidate confirmation (e.g. Fcitx5 Pinyin) never triggers a card action.
+                        // Do not intercept Return/KP_Enter/1/2/3 inside the filter entry so IME
+                        // candidate confirmation never triggers a card action.
                         return glib::Propagation::Proceed;
                     }
                 } else if keyval == gdk4::Key::Escape
-                    && (!fq_ref.borrow().is_empty() || !search_ref.text().is_empty())
+                    && (!rctx.filter_query.borrow().is_empty() || !search_ref.text().is_empty())
                 {
                     search_ref.set_text("");
                     return glib::Propagation::Stop;
@@ -468,13 +626,9 @@ impl NotificationDrawerSurface {
                     &grid,
                     &title,
                     &sub,
-                    &rows_ref,
-                    &cards_ref,
-                    &sel_ref,
+                    &rctx,
                     &scroller_ref,
-                    &cards_box_ref,
                     &clear_btn_ref,
-                    &tx,
                 ) {
                     glib::Propagation::Stop
                 } else {
@@ -509,57 +663,44 @@ impl NotificationDrawerSurface {
             view_month,
             selected_day,
             dnd_btn,
+            snooze_label,
+            snooze_buttons,
+            quiet_label,
+            quiet_toggle_btn,
+            quiet_window_btn,
+            dnd_schedule,
             read_btn,
             clear_btn,
             clear_armed,
             clear_arm_timer,
             unread_label,
             search_entry,
-            filter_query,
-            all_rows,
-            last_dnd_enabled: Rc::new(Cell::new(model.snapshot.dnd_enabled)),
-            last_unread_count: Rc::new(Cell::new(model.snapshot.unread_notifications)),
+            last_unread_count,
             scroller,
-            cards_box,
-            notif_rows,
-            card_widgets,
-            rendered_cards: Rc::new(RefCell::new(HashMap::new())),
-            selected_card_idx,
-            locale,
+            render_ctx,
             cal_sig,
             header_loc_dnd: Cell::new(None),
             last_unread: Cell::new(None),
-            cards_sig: Rc::new(Cell::new(0)),
             prewarm_active: Rc::new(Cell::new(false)),
             pending_focus,
             had_active_focus,
             ui_tx,
         };
         {
-            let fq = Rc::clone(&surface.filter_query);
-            let all = Rc::clone(&surface.all_rows);
-            let loc_r = Rc::clone(&surface.locale);
-            let cbox = surface.cards_box.clone();
-            let cwid = Rc::clone(&surface.card_widgets);
-            let rcards = Rc::clone(&surface.rendered_cards);
-            let nrows = Rc::clone(&surface.notif_rows);
-            let sel = Rc::clone(&surface.selected_card_idx);
-            let csig = Rc::clone(&surface.cards_sig);
+            let rctx = surface.render_ctx.clone();
             let pactive = Rc::clone(&surface.prewarm_active);
             let unread_lbl = surface.unread_label.clone();
-            let last_dnd = Rc::clone(&surface.last_dnd_enabled);
             let last_unread = Rc::clone(&surface.last_unread_count);
-            let tx_c = surface.ui_tx.clone();
             surface.search_entry.connect_search_changed(move |entry| {
                 let q = entry.text().trim().to_string();
-                *fq.borrow_mut() = q.clone();
-                let total_rows = all.borrow();
+                *rctx.filter_query.borrow_mut() = q.clone();
+                let total_rows = rctx.all_rows.borrow().clone();
                 if pactive.get() && total_rows.is_empty() {
                     return;
                 }
                 pactive.set(false);
                 let filtered = filter_notifications_by_query(&total_rows, &q);
-                let loc = loc_r.get();
+                let loc = rctx.locale.get();
                 unread_lbl.set_text(&format_drawer_unread_label(
                     loc,
                     last_unread.get(),
@@ -568,18 +709,12 @@ impl NotificationDrawerSurface {
                     total_rows.len(),
                 ));
                 sync_drawer_card_widgets(
-                    &cbox,
+                    &rctx,
                     &filtered,
                     total_rows.is_empty(),
                     &q,
                     loc,
-                    last_dnd.get(),
-                    &cwid,
-                    &rcards,
-                    &nrows,
-                    &sel,
-                    &csig,
-                    &tx_c,
+                    rctx.last_dnd_enabled.get(),
                 );
             });
         }
@@ -609,18 +744,18 @@ impl NotificationDrawerSurface {
     }
 
     pub fn animate_close(&self, reduced_motion: bool) {
-        self.disarm_clear_confirm(self.locale.get());
+        self.disarm_clear_confirm(self.render_ctx.locale.get());
         animate_revealer_close(&self.drawer_revealer, 140, reduced_motion, &self.anim_gen);
     }
 
     pub(crate) fn set_prewarm_card_sample(&self, active: bool) {
-        if !self.all_rows.borrow().is_empty() {
+        if !self.render_ctx.all_rows.borrow().is_empty() {
             self.prewarm_active.set(false);
             return;
         }
         if active {
             self.prewarm_active.set(true);
-            clear_box_children(&self.cards_box);
+            clear_box_children(&self.render_ctx.cards_box);
             for i in 0..20_i64 {
                 let sample = NotificationRow {
                     id: -1 - i,
@@ -640,14 +775,13 @@ impl NotificationDrawerSurface {
                 };
                 let card = build_notification_card_widget(
                     &sample,
-                    self.locale.get(),
-                    &self.selected_card_idx,
-                    &self.card_widgets,
-                    &self.ui_tx,
+                    self.render_ctx.locale.get(),
+                    false,
+                    &self.render_ctx,
                 );
-                self.cards_box.append(&card);
+                self.render_ctx.cards_box.append(&card);
             }
-            self.cards_sig.set(0);
+            self.render_ctx.cards_sig.set(0);
         } else {
             self.prewarm_active.set(false);
             self.clear_cached_cards();
@@ -655,12 +789,13 @@ impl NotificationDrawerSurface {
     }
 
     pub fn clear_cached_cards(&self) {
-        clear_box_children(&self.cards_box);
-        self.card_widgets.borrow_mut().clear();
-        self.rendered_cards.borrow_mut().clear();
-        self.notif_rows.borrow_mut().clear();
-        self.all_rows.borrow_mut().clear();
-        self.cards_sig.set(0);
+        clear_box_children(&self.render_ctx.cards_box);
+        self.render_ctx.card_widgets.borrow_mut().clear();
+        self.render_ctx.rendered_cards.borrow_mut().clear();
+        self.render_ctx.selectable_items.borrow_mut().clear();
+        self.render_ctx.expanded_groups.borrow_mut().clear();
+        self.render_ctx.all_rows.borrow_mut().clear();
+        self.render_ctx.cards_sig.set(0);
     }
 
     fn disarm_clear_confirm(&self, loc: UiLocale) {
@@ -682,11 +817,14 @@ impl NotificationDrawerSurface {
         let loc = model.locale();
         let dnd = model.snapshot.dnd_enabled;
         let unread = model.snapshot.unread_notifications;
-        let locale_changed = self.locale.replace(loc) != loc;
+        let locale_changed = self.render_ctx.locale.replace(loc) != loc;
         let chrome_changed = self.header_loc_dnd.replace(Some((loc, dnd))) != Some((loc, dnd));
 
-        self.last_dnd_enabled.set(dnd);
+        self.render_ctx.last_dnd_enabled.set(dnd);
         self.last_unread_count.set(unread);
+        self.dnd_schedule.observe_dnd_state(dnd);
+        refresh_snooze_button_classes(&self.snooze_buttons, self.dnd_schedule.active_preset.get());
+
         if chrome_changed {
             self.window.set_title(Some(tr(
                 loc,
@@ -744,6 +882,37 @@ impl NotificationDrawerSurface {
             self.dnd_btn
                 .update_property(&[gtk4::accessible::Property::Label(dnd_tip)]);
 
+            self.snooze_label
+                .set_text(tr(loc, "定时勿扰", "Snooze"));
+            for (preset, btn) in &self.snooze_buttons {
+                btn.set_label(preset.label(loc));
+                let tip = match preset {
+                    DndSnoozePreset::Minutes30 => {
+                        tr(loc, "开启 30 分钟勿扰", "Snooze notifications for 30 minutes")
+                    }
+                    DndSnoozePreset::Hours1 => {
+                        tr(loc, "开启 1 小时勿扰", "Snooze notifications for 1 hour")
+                    }
+                    DndSnoozePreset::Hours2 => {
+                        tr(loc, "开启 2 小时勿扰", "Snooze notifications for 2 hours")
+                    }
+                    DndSnoozePreset::Off => {
+                        tr(loc, "关闭勿扰与定时", "Disable DND and cancel snooze")
+                    }
+                };
+                btn.set_tooltip_text(Some(tip));
+                btn.update_property(&[gtk4::accessible::Property::Label(tip)]);
+            }
+
+            self.quiet_label
+                .set_text(tr(loc, "免打扰时段", "Quiet Hours"));
+            sync_quiet_buttons(
+                &self.quiet_toggle_btn,
+                &self.quiet_window_btn,
+                &self.dnd_schedule.config.borrow(),
+                loc,
+            );
+
             let search_tip = tr(
                 loc,
                 "按应用名称、标题或正文筛选通知 (Ctrl+F)…",
@@ -767,8 +936,8 @@ impl NotificationDrawerSurface {
         }
 
         if chrome_changed || self.last_unread.replace(Some(unread)) != Some(unread) {
-            let q = self.filter_query.borrow();
-            let all = self.all_rows.borrow();
+            let q = self.render_ctx.filter_query.borrow();
+            let all = self.render_ctx.all_rows.borrow();
             let matched = if q.is_empty() {
                 all.len()
             } else {
@@ -802,7 +971,7 @@ impl NotificationDrawerSurface {
                 &self.view_year,
                 &self.view_month,
                 &self.selected_day,
-                &self.locale,
+                &self.render_ctx.locale,
                 &self.cal_sig,
             );
         }
@@ -810,7 +979,7 @@ impl NotificationDrawerSurface {
 
     pub fn sync_from_model(&self, model: &ShellModel) {
         let loc = model.locale();
-        self.locale.set(loc);
+        self.render_ctx.locale.set(loc);
         self.drawer_revealer
             .set_transition_duration(if model.theme.reduced_motion { 0 } else { 140 });
         self.sync_header_only(model);
@@ -821,7 +990,7 @@ impl NotificationDrawerSurface {
             &self.view_year,
             &self.view_month,
             &self.selected_day,
-            &self.locale,
+            &self.render_ctx.locale,
             &self.cal_sig,
         );
 
@@ -848,9 +1017,9 @@ impl NotificationDrawerSurface {
             return;
         }
         self.prewarm_active.set(false);
-        *self.all_rows.borrow_mut() = rows;
-        let query = self.filter_query.borrow().clone();
-        let filtered = filter_notifications_by_query(&self.all_rows.borrow(), &query);
+        *self.render_ctx.all_rows.borrow_mut() = rows;
+        let query = self.render_ctx.filter_query.borrow().clone();
+        let filtered = filter_notifications_by_query(&self.render_ctx.all_rows.borrow(), &query);
         self.unread_label.set_text(&format_drawer_unread_label(
             loc,
             model.snapshot.unread_notifications,
@@ -860,18 +1029,12 @@ impl NotificationDrawerSurface {
         ));
 
         sync_drawer_card_widgets(
-            &self.cards_box,
+            &self.render_ctx,
             &filtered,
             total_len == 0,
             &query,
             loc,
             model.snapshot.dnd_enabled,
-            &self.card_widgets,
-            &self.rendered_cards,
-            &self.notif_rows,
-            &self.selected_card_idx,
-            &self.cards_sig,
-            &self.ui_tx,
         );
     }
 
@@ -890,6 +1053,9 @@ impl NotificationDrawerSurface {
             0xff55 => Some(gdk4::Key::Page_Up),
             0xff56 => Some(gdk4::Key::Page_Down),
             0x0020 => Some(gdk4::Key::space),
+            0x0031 => Some(gdk4::Key::_1),
+            0x0032 => Some(gdk4::Key::_2),
+            0x0033 => Some(gdk4::Key::_3),
             0x006a | 0x004a => Some(gdk4::Key::j),
             0x006b | 0x004b => Some(gdk4::Key::k),
             0x0068 | 0x0048 => Some(gdk4::Key::h),
@@ -908,18 +1074,14 @@ impl NotificationDrawerSurface {
                 &self.view_year,
                 &self.view_month,
                 &self.selected_day,
-                &self.locale,
+                &self.render_ctx.locale,
                 &self.cal_sig,
                 &self.cal_grid,
                 &self.cal_title_label,
                 &self.cal_selected_label,
-                &self.notif_rows,
-                &self.card_widgets,
-                &self.selected_card_idx,
+                &self.render_ctx,
                 &self.scroller,
-                &self.cards_box,
                 &self.clear_btn,
-                &self.ui_tx,
             );
         }
         false
@@ -933,6 +1095,168 @@ impl NotificationDrawerSurface {
         let max_v = (adj.upper() - adj.page_size()).max(adj.lower());
         adj.set_value((adj.value() - dy).clamp(adj.lower(), max_v));
     }
+
+    /// Expose a reference to the notification `ui_tx` for completeness without breaking callers.
+    #[allow(dead_code)]
+    pub(crate) fn ui_sender(&self) -> &UnboundedSender<UiEvent> {
+        &self.ui_tx
+    }
+}
+
+/// Build a reusable 1-click OTP / 2FA code copy pill for both floating Toasts and Drawer cards.
+///
+/// The static action verb (`"复制"` / `"Copy"`) remains subject to single-language copy auditing
+/// while the extracted `code` span is tagged `.nyx-user-content` so alphanumeric codes never trip
+/// locale audits. **Never logs the secret code.**
+pub(crate) fn build_otp_copy_button(code: &str, loc: UiLocale, focusable: bool) -> gtk4::Button {
+    let btn = gtk4::Button::new();
+    btn.add_css_class("nyx-chip");
+    btn.set_focusable(focusable);
+    btn.set_cursor_from_name(Some("pointer"));
+
+    let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    let icon = gtk4::Image::from_icon_name("edit-copy-symbolic");
+    icon.set_pixel_size(12);
+    let verb_lbl = gtk4::Label::new(Some(tr(loc, "复制", "Copy")));
+    let code_lbl = gtk4::Label::new(Some(code));
+    code_lbl.add_css_class("nyx-tabular");
+    code_lbl.add_css_class("nyx-user-content");
+
+    inner.append(&icon);
+    inner.append(&verb_lbl);
+    inner.append(&code_lbl);
+    btn.set_child(Some(&inner));
+
+    let tip = tr(loc, "复制验证码到剪贴板", "Copy verification code to clipboard");
+    btn.set_tooltip_text(Some(tip));
+    btn.update_property(&[gtk4::accessible::Property::Label(tip)]);
+
+    let secret = code.to_string();
+    let verb_weak = verb_lbl.downgrade();
+    let btn_weak = btn.downgrade();
+    btn.connect_clicked(move |_| {
+        if let Some(display) = gdk4::Display::default() {
+            display.clipboard().set_text(&secret);
+        }
+        if let Some(b) = btn_weak.upgrade() {
+            b.add_css_class("active");
+        }
+        if let Some(v) = verb_weak.upgrade() {
+            v.set_text(tr(loc, "已复制", "Copied"));
+        }
+        let bw = btn_weak.clone();
+        let vw = verb_weak.clone();
+        glib::timeout_add_local_once(Duration::from_millis(1800), move || {
+            if let Some(b) = bw.upgrade() {
+                b.remove_css_class("active");
+            }
+            if let Some(v) = vw.upgrade() {
+                v.set_text(tr(loc, "复制", "Copy"));
+            }
+        });
+    });
+
+    btn
+}
+
+fn refresh_snooze_button_classes(
+    buttons: &[(DndSnoozePreset, gtk4::Button)],
+    active: Option<DndSnoozePreset>,
+) {
+    for (preset, btn) in buttons {
+        if Some(*preset) == active && *preset != DndSnoozePreset::Off {
+            btn.add_css_class("active");
+        } else {
+            btn.remove_css_class("active");
+        }
+    }
+}
+
+fn sync_quiet_buttons(
+    toggle_btn: &gtk4::Button,
+    window_btn: &gtk4::Button,
+    cfg: &selandia_sys::system_ops::notification_rules::DndScheduleConfig,
+    loc: UiLocale,
+) {
+    if cfg.quiet_hours_enabled {
+        toggle_btn.add_css_class("active");
+        toggle_btn.set_label(tr(loc, "已启用", "On"));
+    } else {
+        toggle_btn.remove_css_class("active");
+        toggle_btn.set_label(tr(loc, "未启用", "Off"));
+    }
+    let tog_tip = tr(
+        loc,
+        "开关每日定时免打扰时段",
+        "Toggle scheduled daily quiet hours",
+    );
+    toggle_btn.set_tooltip_text(Some(tog_tip));
+    toggle_btn.update_property(&[gtk4::accessible::Property::Label(tog_tip)]);
+
+    window_btn.set_label(&format_quiet_window(cfg));
+    let win_tip = tr(
+        loc,
+        "点击切换免打扰时段预设",
+        "Click to cycle quiet hours window preset",
+    );
+    window_btn.set_tooltip_text(Some(win_tip));
+    window_btn.update_property(&[gtk4::accessible::Property::Label(win_tip)]);
+}
+
+fn trigger_silence_app(
+    app_name: String,
+    ephemeral: bool,
+    loc: UiLocale,
+    btn: &gtk4::Button,
+) {
+    if app_name.trim().is_empty() {
+        return;
+    }
+    btn.set_sensitive(false);
+    if ephemeral {
+        btn.add_css_class("active");
+        let tip = tr(loc, "已静默此应用弹窗", "Silenced popups for this app");
+        btn.set_tooltip_text(Some(tip));
+        btn.update_property(&[gtk4::accessible::Property::Label(tip)]);
+        return;
+    }
+    let btn_weak = btn.downgrade();
+    glib::MainContext::default().spawn_local(async move {
+        let res = gio::spawn_blocking(move || {
+            silence_app_default(&app_name).map_err(|e| e.to_string())?;
+            // Ask running shell daemon to reload rules immediately (best-effort, bounded timeout).
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                let sock = selandia_ipc::default_socket_path();
+                let _ = rt.block_on(IpcClient::send_oneshot_with_timeout(
+                    &sock,
+                    DaemonRequest::ReloadNotificationRules,
+                    Duration::from_millis(500),
+                ));
+            }
+            Ok::<(), String>(())
+        })
+        .await;
+        let Some(b) = btn_weak.upgrade() else {
+            return;
+        };
+        match res {
+            Ok(Ok(())) => {
+                b.add_css_class("active");
+                let tip = tr(loc, "已静默此应用弹窗", "Silenced popups for this app");
+                b.set_tooltip_text(Some(tip));
+                b.update_property(&[gtk4::accessible::Property::Label(tip)]);
+            }
+            _ => {
+                b.set_sensitive(true);
+                let tip = tr(loc, "静默规则保存失败", "Failed to save silence rule");
+                b.set_tooltip_text(Some(tip));
+                b.update_property(&[gtk4::accessible::Property::Label(tip)]);
+            }
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -946,14 +1270,11 @@ fn dispatch_notification_key(
     grid: &gtk4::Grid,
     title: &gtk4::Label,
     sub: &gtk4::Label,
-    rows_ref: &Rc<RefCell<Vec<NotificationRow>>>,
-    cards_ref: &Rc<RefCell<Vec<gtk4::Box>>>,
-    sel_ref: &Rc<Cell<usize>>,
+    rctx: &DrawerRenderCtx,
     scroller: &gtk4::ScrolledWindow,
-    cards_box: &gtk4::Box,
     clear_btn: &gtk4::Button,
-    tx: &UnboundedSender<UiEvent>,
 ) -> bool {
+    let tx = &rctx.ui_tx;
     if keyval == gdk4::Key::Escape {
         let _ = tx.send(UiEvent::Surface {
             surface: ShellSurface::Notifications,
@@ -962,75 +1283,126 @@ fn dispatch_notification_key(
         return true;
     }
 
-    // `Up`/`Down` or `k`/`j`: select notification card + auto-scroll
+    // `Up`/`Down` or `k`/`j`: select notification card or stack header + auto-scroll
     if keyval == gdk4::Key::Down || keyval == gdk4::Key::j {
-        let len = rows_ref.borrow().len();
-        if let Some(next) = step_notification_selection(sel_ref.get(), len, 1) {
-            sel_ref.set(next);
-            let cards = cards_ref.borrow();
+        let len = rctx.selectable_items.borrow().len();
+        if let Some(next) = step_notification_selection(rctx.selected_card_idx.get(), len, 1) {
+            rctx.selected_card_idx.set(next);
+            let cards = rctx.card_widgets.borrow();
             update_selected_card_highlight(&cards, next);
-            scroll_selected_card_into_view(scroller, cards_box, cards.get(next), next, len);
+            scroll_selected_card_into_view(scroller, &rctx.cards_box, cards.get(next), next, len);
         }
         return true;
     }
     if keyval == gdk4::Key::Up || keyval == gdk4::Key::k {
-        let len = rows_ref.borrow().len();
-        if let Some(next) = step_notification_selection(sel_ref.get(), len, -1) {
-            sel_ref.set(next);
-            let cards = cards_ref.borrow();
+        let len = rctx.selectable_items.borrow().len();
+        if let Some(next) = step_notification_selection(rctx.selected_card_idx.get(), len, -1) {
+            rctx.selected_card_idx.set(next);
+            let cards = rctx.card_widgets.borrow();
             update_selected_card_highlight(&cards, next);
-            scroll_selected_card_into_view(scroller, cards_box, cards.get(next), next, len);
+            scroll_selected_card_into_view(scroller, &rctx.cards_box, cards.get(next), next, len);
         }
         return true;
     }
 
-    // `Return`/`Space`: trigger default action or mark read
-    if keyval == gdk4::Key::Return
-        || keyval == gdk4::Key::KP_Enter
-        || keyval == gdk4::Key::space
-    {
-        let rows = rows_ref.borrow();
-        if let Some(notif) = rows.get(sel_ref.get()) {
-            let default_act = notif
-                .actions
-                .iter()
-                .find(|(k, _)| k == "default")
-                .or_else(|| notif.actions.first())
-                .map(|(k, _)| k.clone());
-            if let Some(action_key) = default_act {
-                let _ = tx.send(UiEvent::InvokeNotificationAction {
-                    db_id: notif.id,
-                    external_id: notif.external_id,
-                    action_key,
-                });
-            } else {
-                let _ = tx.send(UiEvent::MarkNotificationRead(notif.id));
-            }
-        }
-        return true;
-    }
-
-    // `Delete`/`BackSpace`/`x`: delete selected notification
-    if keyval == gdk4::Key::Delete
-        || keyval == gdk4::Key::BackSpace
-        || keyval == gdk4::Key::x
-        || keyval == gdk4::Key::X
-    {
-        let rows = rows_ref.borrow();
-        if let Some(notif) = rows.get(sel_ref.get()) {
-            let _ = tx.send(UiEvent::DismissNotification {
+    // `1`/`2`/`3`: invoke inline D-Bus action #1/#2/#3 on selected notification (or stack latest)
+    if let Some(action_idx) = match keyval {
+        gdk4::Key::_1 | gdk4::Key::KP_1 => Some(0_usize),
+        gdk4::Key::_2 | gdk4::Key::KP_2 => Some(1_usize),
+        gdk4::Key::_3 | gdk4::Key::KP_3 => Some(2_usize),
+        _ => None,
+    } {
+        let items = rctx.selectable_items.borrow();
+        let target = match items.get(rctx.selected_card_idx.get()) {
+            Some(SelectableItem::Notification(n)) => Some(n),
+            Some(SelectableItem::GroupHeader { items, .. }) => items.first(),
+            None => None,
+        };
+        if let Some(notif) = target
+            && let Some((action_key, _)) = notif.actions.get(action_idx)
+        {
+            let _ = tx.send(UiEvent::InvokeNotificationAction {
                 db_id: notif.id,
                 external_id: notif.external_id,
-                reason: NotificationCloseReason::DismissedByUser,
+                action_key: action_key.clone(),
             });
         }
         return true;
     }
 
+    // `Return`/`Space`: toggle stack if header selected; else trigger default action or mark read
+    if keyval == gdk4::Key::Return
+        || keyval == gdk4::Key::KP_Enter
+        || keyval == gdk4::Key::space
+    {
+        let item = rctx
+            .selectable_items
+            .borrow()
+            .get(rctx.selected_card_idx.get())
+            .cloned();
+        match item {
+            Some(SelectableItem::GroupHeader { key, .. }) => {
+                toggle_group_expanded(&mut rctx.expanded_groups.borrow_mut(), &key);
+                rctx.resync_current();
+            }
+            Some(SelectableItem::Notification(notif)) => {
+                let default_act = notif
+                    .actions
+                    .iter()
+                    .find(|(k, _)| k == "default")
+                    .or_else(|| notif.actions.first())
+                    .map(|(k, _)| k.clone());
+                if let Some(action_key) = default_act {
+                    let _ = tx.send(UiEvent::InvokeNotificationAction {
+                        db_id: notif.id,
+                        external_id: notif.external_id,
+                        action_key,
+                    });
+                } else {
+                    let _ = tx.send(UiEvent::MarkNotificationRead(notif.id));
+                }
+            }
+            None => {}
+        }
+        return true;
+    }
+
+    // `Delete`/`BackSpace`/`x`: delete selected notification or entire selected stack
+    if keyval == gdk4::Key::Delete
+        || keyval == gdk4::Key::BackSpace
+        || keyval == gdk4::Key::x
+        || keyval == gdk4::Key::X
+    {
+        let item = rctx
+            .selectable_items
+            .borrow()
+            .get(rctx.selected_card_idx.get())
+            .cloned();
+        match item {
+            Some(SelectableItem::Notification(notif)) => {
+                let _ = tx.send(UiEvent::DismissNotification {
+                    db_id: notif.id,
+                    external_id: notif.external_id,
+                    reason: NotificationCloseReason::DismissedByUser,
+                });
+            }
+            Some(SelectableItem::GroupHeader { items, .. }) => {
+                for notif in items {
+                    let _ = tx.send(UiEvent::DismissNotification {
+                        db_id: notif.id,
+                        external_id: notif.external_id,
+                        reason: NotificationCloseReason::DismissedByUser,
+                    });
+                }
+            }
+            None => {}
+        }
+        return true;
+    }
+
     // `c`/`C`: route through the exact same 2-step armed confirmation button as clicking Clear
-    // so accidental keypresses never wipe all notification history immediately.
     if keyval == gdk4::Key::c || keyval == gdk4::Key::C {
-        if !rows_ref.borrow().is_empty() {
+        if !rctx.all_rows.borrow().is_empty() {
             clear_btn.emit_clicked();
         }
         return true;
@@ -1223,21 +1595,19 @@ fn populate_calendar_grid(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sync_drawer_card_widgets(
-    cards_box: &gtk4::Box,
+    rctx: &DrawerRenderCtx,
     rows: &[NotificationRow],
     no_history: bool,
     query: &str,
     loc: UiLocale,
     dnd_enabled: bool,
-    card_widgets: &Rc<RefCell<Vec<gtk4::Box>>>,
-    rendered_cards: &Rc<RefCell<HashMap<i64, (u64, gtk4::Box)>>>,
-    notif_rows: &Rc<RefCell<Vec<NotificationRow>>>,
-    selected_card_idx: &Rc<Cell<usize>>,
-    cards_sig: &Cell<u64>,
-    ui_tx: &UnboundedSender<UiEvent>,
 ) {
+    let groups = group_notifications_by_app(rows);
+    prune_expanded_groups(&mut rctx.expanded_groups.borrow_mut(), &groups);
+    let expanded_snapshot = rctx.expanded_groups.borrow().clone();
+    let entries = flatten_grouped_entries(&groups, &expanded_snapshot);
+
     let mut h = DefaultHasher::new();
     loc.as_code().hash(&mut h);
     no_history.hash(&mut h);
@@ -1257,29 +1627,32 @@ fn sync_drawer_card_widgets(
             r.read.hash(&mut h);
             r.actions.hash(&mut h);
         }
+        let mut exp_keys: Vec<&String> = expanded_snapshot.iter().collect();
+        exp_keys.sort();
+        exp_keys.hash(&mut h);
     }
     let next_cards_sig = h.finish().max(1);
-    if cards_sig.get() == next_cards_sig {
-        if !rows.is_empty() {
-            let clamped_sel = selected_card_idx.get().min(rows.len() - 1);
-            selected_card_idx.set(clamped_sel);
-            update_selected_card_highlight(&card_widgets.borrow(), clamped_sel);
+    if rctx.cards_sig.get() == next_cards_sig {
+        let len = rctx.selectable_items.borrow().len();
+        if len > 0 {
+            let clamped_sel = rctx.selected_card_idx.get().min(len - 1);
+            rctx.selected_card_idx.set(clamped_sel);
+            update_selected_card_highlight(&rctx.card_widgets.borrow(), clamped_sel);
         }
         return;
     }
-    cards_sig.set(next_cards_sig);
+    rctx.cards_sig.set(next_cards_sig);
 
-    if rows.is_empty() {
-        clear_box_children(cards_box);
-        card_widgets.borrow_mut().clear();
-        rendered_cards.borrow_mut().clear();
-        notif_rows.borrow_mut().clear();
-        selected_card_idx.set(0);
+    if entries.is_empty() {
+        clear_box_children(&rctx.cards_box);
+        rctx.card_widgets.borrow_mut().clear();
+        rctx.rendered_cards.borrow_mut().clear();
+        rctx.selectable_items.borrow_mut().clear();
+        rctx.selected_card_idx.set(0);
         let empty_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         empty_card.add_css_class("nyx-preview-pane");
         empty_card.set_margin_top(24);
-        let empty_icon =
-            gtk4::Image::from_icon_name(notification_bell_icon_name(dnd_enabled));
+        let empty_icon = gtk4::Image::from_icon_name(notification_bell_icon_name(dnd_enabled));
         empty_icon.set_pixel_size(24);
         let (title_txt, sub_txt) = if !no_history && !query.is_empty() {
             (
@@ -1309,63 +1682,66 @@ fn sync_drawer_card_widgets(
         empty_card.append(&empty_icon);
         empty_card.append(&empty_title);
         empty_card.append(&empty_sub);
-        cards_box.append(&empty_card);
+        rctx.cards_box.append(&empty_card);
         return;
     }
 
-    let clamped_sel = selected_card_idx.get().min(rows.len() - 1);
-    selected_card_idx.set(clamped_sel);
+    let clamped_sel = rctx.selected_card_idx.get().min(entries.len() - 1);
+    rctx.selected_card_idx.set(clamped_sel);
 
-    let desired: Vec<(i64, u64)> = rows
+    let desired: Vec<(String, u64)> = entries
         .iter()
-        .map(|n| (n.id, drawer_card_sig(n, loc)))
+        .map(|entry| (display_entry_key(entry), display_entry_sig(entry, loc)))
         .collect();
 
-    let mut cache = rendered_cards.borrow_mut();
+    let mut cache = rctx.rendered_cards.borrow_mut();
     if cache.is_empty() {
-        clear_box_children(cards_box);
+        clear_box_children(&rctx.cards_box);
     } else {
-        let mut valid_ptrs: HashMap<i64, gtk4::Box> = HashMap::with_capacity(desired.len());
-        for &(id, sig) in &desired {
-            if let Some((old_sig, card)) = cache.get(&id)
-                && *old_sig == sig
+        let mut valid_ptrs: HashMap<&str, gtk4::Box> = HashMap::with_capacity(desired.len());
+        for (key, sig) in &desired {
+            if let Some((old_sig, card)) = cache.get(key)
+                && old_sig == sig
             {
-                valid_ptrs.insert(id, card.clone());
+                valid_ptrs.insert(key.as_str(), card.clone());
             }
         }
-        let keep_set: std::collections::HashSet<usize> = valid_ptrs
-            .values()
-            .map(|w| w.as_ptr() as usize)
-            .collect();
-        let mut child = cards_box.first_child();
+        let keep_set: HashSet<usize> = valid_ptrs.values().map(|w| w.as_ptr() as usize).collect();
+        let mut child = rctx.cards_box.first_child();
         while let Some(cur) = child {
             child = cur.next_sibling();
             if !keep_set.contains(&(cur.as_ptr() as usize)) {
-                cards_box.remove(&cur);
+                rctx.cards_box.remove(&cur);
             }
         }
-        cache.retain(|id, (old_sig, _)| {
+        cache.retain(|k, (old_sig, _)| {
             desired
                 .iter()
-                .any(|(d_id, d_sig)| d_id == id && d_sig == old_sig)
+                .any(|(dk, ds)| dk == k && ds == old_sig)
         });
     }
 
-    let mut widgets = Vec::with_capacity(rows.len());
+    let mut widgets = Vec::with_capacity(entries.len());
+    let mut selectables = Vec::with_capacity(entries.len());
     let mut prev_card: Option<gtk4::Box> = None;
-    for (idx, (notif, &(_, sig))) in rows.iter().zip(desired.iter()).enumerate() {
-        let card = if let Some((_, existing)) = cache.get(&notif.id) {
+
+    for (idx, (entry, (key, sig))) in entries.iter().zip(desired).enumerate() {
+        let card = if let Some((_, existing)) = cache.get(&key) {
             existing.clone()
         } else {
-            let built = build_notification_card_widget(
-                notif,
-                loc,
-                selected_card_idx,
-                card_widgets,
-                ui_tx,
-            );
-            cards_box.append(&built);
-            cache.insert(notif.id, (sig, built.clone()));
+            let built = match entry {
+                DisplayEntry::Single(notif) => {
+                    build_notification_card_widget(notif, loc, false, rctx)
+                }
+                DisplayEntry::GroupMember { row, .. } => {
+                    build_notification_card_widget(row, loc, true, rctx)
+                }
+                DisplayEntry::GroupHeader { group, expanded } => {
+                    build_group_header_widget(group, *expanded, loc, rctx)
+                }
+            };
+            rctx.cards_box.append(&built);
+            cache.insert(key, (sig, built.clone()));
             built
         };
         if idx == clamped_sel {
@@ -1373,29 +1749,200 @@ fn sync_drawer_card_widgets(
         } else {
             card.remove_css_class("selected");
         }
-        cards_box.reorder_child_after(
+        rctx.cards_box.reorder_child_after(
             &card,
             prev_card.as_ref().map(|c| c.upcast_ref::<gtk4::Widget>()),
         );
         prev_card = Some(card.clone());
         widgets.push(card);
+        selectables.push(match entry {
+            DisplayEntry::Single(n) | DisplayEntry::GroupMember { row: n, .. } => {
+                SelectableItem::Notification(n.clone())
+            }
+            DisplayEntry::GroupHeader { group, .. } => SelectableItem::GroupHeader {
+                key: group.key.clone(),
+                items: group.items.clone(),
+            },
+        });
     }
 
-    *notif_rows.borrow_mut() = rows.to_vec();
-    *card_widgets.borrow_mut() = widgets;
+    *rctx.selectable_items.borrow_mut() = selectables;
+    *rctx.card_widgets.borrow_mut() = widgets;
+}
+
+fn build_group_header_widget(
+    group: &NotificationGroup,
+    expanded: bool,
+    loc: UiLocale,
+    rctx: &DrawerRenderCtx,
+) -> gtk4::Box {
+    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    card.add_css_class("nyx-notif-card");
+    if group.max_urgency >= 2 {
+        card.add_css_class("critical");
+    }
+
+    let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+
+    let chevron_icon = if expanded {
+        "pan-down-symbolic"
+    } else {
+        "pan-end-symbolic"
+    };
+    let toggle_btn = gtk4::Button::from_icon_name(chevron_icon);
+    toggle_btn.add_css_class("nyx-icon-btn");
+    toggle_btn.set_cursor_from_name(Some("pointer"));
+    let toggle_tip = if expanded {
+        tr(loc, "折叠此应用通知组", "Collapse notification group")
+    } else {
+        tr(loc, "展开此应用通知组", "Expand notification group")
+    };
+    toggle_btn.set_tooltip_text(Some(toggle_tip));
+    toggle_btn.update_property(&[gtk4::accessible::Property::Label(toggle_tip)]);
+    {
+        let rctx_c = rctx.clone();
+        let key = group.key.clone();
+        toggle_btn.connect_clicked(move |_| {
+            toggle_group_expanded(&mut rctx_c.expanded_groups.borrow_mut(), &key);
+            rctx_c.resync_current();
+        });
+    }
+
+    let app_lbl = gtk4::Label::new(Some(if group.display_app_name.is_empty() {
+        tr(loc, "系统通知", "System")
+    } else {
+        &group.display_app_name
+    }));
+    app_lbl.add_css_class("nyx-overline");
+    if !group.display_app_name.is_empty() {
+        app_lbl.add_css_class("nyx-user-content");
+    }
+    app_lbl.set_hexpand(true);
+    app_lbl.set_halign(gtk4::Align::Start);
+    app_lbl.set_ellipsize(pango::EllipsizeMode::End);
+
+    let badge_text = format_group_badge(loc, group.unread_count, group.items.len());
+    let badge_lbl = gtk4::Label::new(Some(&badge_text));
+    badge_lbl.add_css_class("nyx-caption");
+    badge_lbl.add_css_class("nyx-tabular");
+
+    let time_str = if group.latest_timestamp_ms() > 0
+        && let Some(hhmm) = format_unix_hhmm(group.latest_timestamp_ms() / 1000)
+    {
+        hhmm
+    } else {
+        tr(loc, "刚刚", "Now").to_string()
+    };
+    let time_lbl = gtk4::Label::new(Some(&time_str));
+    time_lbl.add_css_class("nyx-caption");
+    time_lbl.add_css_class("nyx-tabular");
+
+    top.append(&toggle_btn);
+    top.append(&app_lbl);
+    top.append(&badge_lbl);
+    top.append(&time_lbl);
+
+    if !group.display_app_name.is_empty() {
+        let mute_btn = gtk4::Button::from_icon_name("audio-volume-muted-symbolic");
+        mute_btn.add_css_class("nyx-icon-btn");
+        mute_btn.set_cursor_from_name(Some("pointer"));
+        let mute_tip = tr(loc, "静默此应用弹窗", "Silence popups from this app");
+        mute_btn.set_tooltip_text(Some(mute_tip));
+        mute_btn.update_property(&[gtk4::accessible::Property::Label(mute_tip)]);
+        let app_name = group.display_app_name.clone();
+        let eph = rctx.ephemeral;
+        mute_btn.connect_clicked(move |btn| {
+            trigger_silence_app(app_name.clone(), eph, loc, btn);
+        });
+        top.append(&mute_btn);
+    }
+
+    let clear_grp_btn = gtk4::Button::from_icon_name("edit-clear-all-symbolic");
+    clear_grp_btn.add_css_class("nyx-icon-btn");
+    clear_grp_btn.set_cursor_from_name(Some("pointer"));
+    let clear_tip = tr(loc, "清空此组通知", "Clear notification group");
+    clear_grp_btn.set_tooltip_text(Some(clear_tip));
+    clear_grp_btn.update_property(&[gtk4::accessible::Property::Label(clear_tip)]);
+    {
+        let items = group.items.clone();
+        let tx = rctx.ui_tx.clone();
+        clear_grp_btn.connect_clicked(move |_| {
+            for notif in &items {
+                let _ = tx.send(UiEvent::DismissNotification {
+                    db_id: notif.id,
+                    external_id: notif.external_id,
+                    reason: NotificationCloseReason::DismissedByUser,
+                });
+            }
+        });
+    }
+    top.append(&clear_grp_btn);
+    card.append(&top);
+
+    if !expanded {
+        let preview = group.latest_summary();
+        if !preview.is_empty() {
+            let truncated: String = preview.chars().take(120).collect();
+            let prev_lbl = gtk4::Label::new(Some(&truncated));
+            prev_lbl.set_use_markup(false);
+            prev_lbl.add_css_class("nyx-caption");
+            prev_lbl.add_css_class("nyx-user-content");
+            prev_lbl.set_wrap(true);
+            prev_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+            prev_lbl.set_lines(1);
+            prev_lbl.set_ellipsize(pango::EllipsizeMode::End);
+            prev_lbl.set_xalign(0.0);
+            card.append(&prev_lbl);
+        }
+    }
+
+    // Clicking the header body selects it and toggles expand/collapse.
+    {
+        let sel_ref = Rc::clone(&rctx.selected_card_idx);
+        let cards_ref = Rc::clone(&rctx.card_widgets);
+        let rctx_c = rctx.clone();
+        let key = group.key.clone();
+        let card_ref = card.clone();
+        let click = gtk4::GestureClick::new();
+        click.set_button(1);
+        click.connect_pressed(move |_, _, x, y| {
+            let hit_button = card_ref
+                .pick(x, y, gtk4::PickFlags::DEFAULT)
+                .is_some_and(|w| {
+                    w.is::<gtk4::Button>() || w.ancestor(gtk4::Button::static_type()).is_some()
+                });
+            if hit_button {
+                return;
+            }
+            let pos = {
+                let cards = cards_ref.borrow();
+                cards.iter().position(|c| c == &card_ref)
+            };
+            if let Some(p) = pos {
+                sel_ref.set(p);
+            }
+            toggle_group_expanded(&mut rctx_c.expanded_groups.borrow_mut(), &key);
+            rctx_c.resync_current();
+        });
+        card.add_controller(click);
+    }
+
+    card
 }
 
 fn build_notification_card_widget(
     notif: &NotificationRow,
     loc: UiLocale,
-    selected_card_idx: &Rc<Cell<usize>>,
-    card_widgets: &Rc<RefCell<Vec<gtk4::Box>>>,
-    ui_tx: &UnboundedSender<UiEvent>,
+    indented: bool,
+    rctx: &DrawerRenderCtx,
 ) -> gtk4::Box {
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     card.add_css_class("nyx-notif-card");
     if notif.urgency >= 2 {
         card.add_css_class("critical");
+    }
+    if indented {
+        card.set_margin_start(14);
     }
 
     let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -1405,6 +1952,9 @@ fn build_notification_card_widget(
         &notif.app_name
     }));
     app_lbl.add_css_class("nyx-overline");
+    if !notif.app_name.is_empty() {
+        app_lbl.add_css_class("nyx-user-content");
+    }
     app_lbl.set_hexpand(true);
     app_lbl.set_halign(gtk4::Align::Start);
     app_lbl.set_ellipsize(pango::EllipsizeMode::End);
@@ -1420,6 +1970,24 @@ fn build_notification_card_widget(
     time_lbl.add_css_class("nyx-caption");
     time_lbl.add_css_class("nyx-tabular");
 
+    top.append(&app_lbl);
+    top.append(&time_lbl);
+
+    if !indented && !notif.app_name.trim().is_empty() {
+        let mute_btn = gtk4::Button::from_icon_name("audio-volume-muted-symbolic");
+        mute_btn.add_css_class("nyx-icon-btn");
+        mute_btn.set_cursor_from_name(Some("pointer"));
+        let mute_tip = tr(loc, "静默此应用弹窗", "Silence popups from this app");
+        mute_btn.set_tooltip_text(Some(mute_tip));
+        mute_btn.update_property(&[gtk4::accessible::Property::Label(mute_tip)]);
+        let app_name = notif.app_name.clone();
+        let eph = rctx.ephemeral;
+        mute_btn.connect_clicked(move |btn| {
+            trigger_silence_app(app_name.clone(), eph, loc, btn);
+        });
+        top.append(&mute_btn);
+    }
+
     let close_btn = gtk4::Button::from_icon_name("window-close-symbolic");
     close_btn.add_css_class("nyx-icon-btn");
     close_btn.set_cursor_from_name(Some("pointer"));
@@ -1429,7 +1997,7 @@ fn build_notification_card_widget(
     {
         let db_id = notif.id;
         let ext_id = notif.external_id;
-        let tx = ui_tx.clone();
+        let tx = rctx.ui_tx.clone();
         close_btn.connect_clicked(move |_| {
             let _ = tx.send(UiEvent::DismissNotification {
                 db_id,
@@ -1438,9 +2006,6 @@ fn build_notification_card_widget(
             });
         });
     }
-
-    top.append(&app_lbl);
-    top.append(&time_lbl);
     top.append(&close_btn);
     card.append(&top);
 
@@ -1448,6 +2013,7 @@ fn build_notification_card_widget(
         let preview_sum: String = notif.summary.chars().take(120).collect();
         let sum_lbl = gtk4::Label::new(Some(&preview_sum));
         sum_lbl.set_use_markup(false);
+        sum_lbl.add_css_class("nyx-user-content");
         sum_lbl.set_wrap(true);
         sum_lbl.set_wrap_mode(pango::WrapMode::WordChar);
         sum_lbl.set_lines(2);
@@ -1461,6 +2027,7 @@ fn build_notification_card_widget(
         let body_lbl = gtk4::Label::new(Some(&preview_body));
         body_lbl.set_use_markup(false);
         body_lbl.add_css_class("nyx-caption");
+        body_lbl.add_css_class("nyx-user-content");
         body_lbl.set_wrap(true);
         body_lbl.set_wrap_mode(pango::WrapMode::WordChar);
         body_lbl.set_lines(3);
@@ -1469,16 +2036,22 @@ fn build_notification_card_widget(
         card.append(&body_lbl);
     }
 
-    if !notif.actions.is_empty() {
+    let otp_code = extract_otp_code(&notif.summary, &notif.body);
+    if otp_code.is_some() || !notif.actions.is_empty() {
         let act_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        if let Some(code) = otp_code {
+            let otp_btn = build_otp_copy_button(&code, loc, true);
+            act_row.append(&otp_btn);
+        }
         for (act_key, act_label) in notif.actions.iter().take(4) {
             let abtn = gtk4::Button::with_label(act_label);
             abtn.add_css_class("nyx-action-btn");
+            abtn.add_css_class("nyx-user-content");
             abtn.set_cursor_from_name(Some("pointer"));
             let db_id = notif.id;
             let ext_id = notif.external_id;
             let key_str = act_key.clone();
-            let tx = ui_tx.clone();
+            let tx = rctx.ui_tx.clone();
             abtn.connect_clicked(move |_| {
                 let _ = tx.send(UiEvent::InvokeNotificationAction {
                     db_id,
@@ -1493,8 +2066,8 @@ fn build_notification_card_widget(
 
     // Clicking a card resolves its live index dynamically so reused cards keep accurate selection.
     {
-        let sel_ref = Rc::clone(selected_card_idx);
-        let cards_ref = Rc::clone(card_widgets);
+        let sel_ref = Rc::clone(&rctx.selected_card_idx);
+        let cards_ref = Rc::clone(&rctx.card_widgets);
         let card_ref = card.clone();
         let click = gtk4::GestureClick::new();
         click.set_button(1);
@@ -1529,7 +2102,7 @@ pub(crate) fn filter_notifications_by_query(
         .collect()
 }
 
-fn format_drawer_unread_label(
+pub(crate) fn format_drawer_unread_label(
     loc: UiLocale,
     unread: u32,
     query: &str,
@@ -1549,18 +2122,69 @@ fn format_drawer_unread_label(
     }
 }
 
-fn drawer_card_sig(notif: &NotificationRow, loc: UiLocale) -> u64 {
+pub(crate) fn format_group_badge(loc: UiLocale, unread: usize, total: usize) -> String {
+    if unread > 0 {
+        match loc {
+            UiLocale::ZhCn => format!("{unread} 未读 · {total} 条"),
+            UiLocale::EnUs => format!("{unread} unread · {total}"),
+        }
+    } else {
+        match loc {
+            UiLocale::ZhCn => format!("{total} 条"),
+            UiLocale::EnUs => format!("{total}"),
+        }
+    }
+}
+
+fn display_entry_key(entry: &DisplayEntry) -> String {
+    match entry {
+        DisplayEntry::Single(n) => format!("n:{}", n.id),
+        DisplayEntry::GroupMember { row, .. } => format!("m:{}", row.id),
+        DisplayEntry::GroupHeader { group, .. } => format!("g:{}", group.key),
+    }
+}
+
+fn display_entry_sig(entry: &DisplayEntry, loc: UiLocale) -> u64 {
     let mut h = DefaultHasher::new();
     loc.as_code().hash(&mut h);
-    notif.id.hash(&mut h);
-    notif.external_id.hash(&mut h);
-    notif.timestamp_ms.hash(&mut h);
-    notif.urgency.hash(&mut h);
-    notif.app_name.hash(&mut h);
-    notif.summary.hash(&mut h);
-    notif.body.hash(&mut h);
-    notif.actions.hash(&mut h);
+    match entry {
+        DisplayEntry::Single(notif) => {
+            0_u8.hash(&mut h);
+            hash_notification_row(notif, &mut h);
+        }
+        DisplayEntry::GroupMember { group_key, row } => {
+            1_u8.hash(&mut h);
+            group_key.hash(&mut h);
+            hash_notification_row(row, &mut h);
+        }
+        DisplayEntry::GroupHeader { group, expanded } => {
+            2_u8.hash(&mut h);
+            group.key.hash(&mut h);
+            group.display_app_name.hash(&mut h);
+            group.items.len().hash(&mut h);
+            group.unread_count.hash(&mut h);
+            group.max_urgency.hash(&mut h);
+            group.latest_timestamp_ms().hash(&mut h);
+            group.latest_summary().hash(&mut h);
+            expanded.hash(&mut h);
+            for item in &group.items {
+                item.id.hash(&mut h);
+                item.external_id.hash(&mut h);
+            }
+        }
+    }
     h.finish()
+}
+
+fn hash_notification_row(notif: &NotificationRow, h: &mut DefaultHasher) {
+    notif.id.hash(h);
+    notif.external_id.hash(h);
+    notif.timestamp_ms.hash(h);
+    notif.urgency.hash(h);
+    notif.app_name.hash(h);
+    notif.summary.hash(h);
+    notif.body.hash(h);
+    notif.actions.hash(h);
 }
 
 pub(crate) fn step_notification_selection(cur: usize, len: usize, delta: isize) -> Option<usize> {
@@ -1569,131 +2193,4 @@ pub(crate) fn step_notification_selection(cur: usize, len: usize, delta: isize) 
     }
     let clamped = cur.min(len - 1) as isize;
     Some((clamped + delta).rem_euclid(len as isize) as usize)
-}
-
-#[cfg(test)]
-mod tests {
-    use selandia_sys::{NewNotification, StateStore, UserDesktopState};
-    use tokio::sync::mpsc;
-
-    use super::*;
-
-    #[test]
-    fn notification_selection_stepping_wraps_and_handles_empty() {
-        assert_eq!(step_notification_selection(0, 0, 1), None);
-        assert_eq!(step_notification_selection(0, 4, 1), Some(1));
-        assert_eq!(step_notification_selection(3, 4, 1), Some(0));
-        assert_eq!(step_notification_selection(0, 4, -1), Some(3));
-        assert_eq!(step_notification_selection(9, 4, -1), Some(2));
-    }
-
-    #[test]
-    fn drawer_reuses_unchanged_cards_and_skips_redundant_calendar_rebuild() {
-        crate::run_on_gtk_test_thread(|| {
-            if gtk4::init().is_err() {
-                return;
-            }
-            let app = gtk4::Application::builder()
-                .application_id("com.selandianyx.Shell.NotifDrawerUnit")
-                .flags(gio::ApplicationFlags::NON_UNIQUE)
-                .build();
-            app.register(None::<&gio::Cancellable>).unwrap();
-
-            let store = StateStore::open_in_memory().unwrap();
-            let id1 = store
-                .insert_notification(&NewNotification {
-                    external_id: Some(1),
-                    app_name: "Test".to_string(),
-                    app_icon: "dialog-information-symbolic".to_string(),
-                    summary: "First".to_string(),
-                    body: "Body 1".to_string(),
-                    category: "test".to_string(),
-                    urgency: 1,
-                    actions: Vec::new(),
-                    timestamp_ms: 1000,
-                    read: false,
-                })
-                .unwrap();
-            let model = ShellModel::new(true, store, UserDesktopState::default());
-            let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
-            let drawer = NotificationDrawerSurface::new(&app, &model, ui_tx);
-
-            let cal_before = drawer.cal_grid.first_child().unwrap();
-            let card1_before = drawer.rendered_cards.borrow().get(&id1).unwrap().1.clone();
-
-            let id2 = model
-                .store
-                .insert_notification(&NewNotification {
-                    external_id: Some(2),
-                    app_name: "Test".to_string(),
-                    app_icon: "dialog-information-symbolic".to_string(),
-                    summary: "Second".to_string(),
-                    body: "Body 2".to_string(),
-                    category: "test".to_string(),
-                    urgency: 1,
-                    actions: Vec::new(),
-                    timestamp_ms: 2000,
-                    read: false,
-                })
-                .unwrap();
-            drawer.sync_from_model(&model);
-
-            let cal_after = drawer.cal_grid.first_child().unwrap();
-            let card1_after = drawer.rendered_cards.borrow().get(&id1).unwrap().1.clone();
-            assert_eq!(cal_before, cal_after);
-            assert_eq!(card1_before, card1_after);
-            assert!(drawer.rendered_cards.borrow().contains_key(&id2));
-        });
-    }
-
-    #[test]
-    fn notification_filter_matches_app_summary_and_body_case_insensitively() {
-        let rows = vec![
-            NotificationRow {
-                id: 1,
-                external_id: Some(10),
-                app_name: "Firefox".to_string(),
-                app_icon: String::new(),
-                summary: "Download Complete".to_string(),
-                body: "archlinux.iso saved".to_string(),
-                category: String::new(),
-                urgency: 1,
-                actions: Vec::new(),
-                timestamp_ms: 1000,
-                read: false,
-            },
-            NotificationRow {
-                id: 2,
-                external_id: Some(11),
-                app_name: "Cargo".to_string(),
-                app_icon: String::new(),
-                summary: "Build succeeded".to_string(),
-                body: "selandia-shell finished".to_string(),
-                category: String::new(),
-                urgency: 0,
-                actions: Vec::new(),
-                timestamp_ms: 2000,
-                read: true,
-            },
-        ];
-        assert_eq!(filter_notifications_by_query(&rows, "").len(), 2);
-        assert_eq!(filter_notifications_by_query(&rows, "FIREFOX")[0].id, 1);
-        assert_eq!(filter_notifications_by_query(&rows, "succeeded")[0].id, 2);
-        assert_eq!(filter_notifications_by_query(&rows, "archlinux")[0].id, 1);
-        assert!(filter_notifications_by_query(&rows, "nonexistent").is_empty());
-        assert_eq!(filter_notifications_by_query(&rows, "   ").len(), 2);
-        assert_eq!(filter_notifications_by_query(&rows, "  SELANDIA-SHELL ").len(), 1);
-        assert_eq!(
-            format_drawer_unread_label(UiLocale::ZhCn, 2, "", 2, 2),
-            "通知中心 · 2 未读"
-        );
-        assert_eq!(
-            format_drawer_unread_label(UiLocale::EnUs, 0, "cargo", 1, 4),
-            "1/4 Shown · 0 Unread"
-        );
-        assert_eq!(
-            format_drawer_unread_label(UiLocale::ZhCn, 0, "cargo", 1, 4),
-            "匹配 1/4 · 0 未读"
-        );
-    }
 }

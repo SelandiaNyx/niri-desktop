@@ -494,6 +494,9 @@ fn build_toast_card(
         &item.app_name
     }));
     app_lbl.add_css_class("nyx-overline");
+    if !item.app_name.is_empty() {
+        app_lbl.add_css_class("nyx-user-content");
+    }
     app_lbl.set_hexpand(true);
     app_lbl.set_halign(gtk4::Align::Start);
     app_lbl.set_ellipsize(pango::EllipsizeMode::End);
@@ -524,6 +527,7 @@ fn build_toast_card(
     if !item.summary.is_empty() {
         let sum = gtk4::Label::new(Some(&item.summary));
         sum.add_css_class("nyx-toast-title");
+        sum.add_css_class("nyx-user-content");
         sum.set_use_markup(false);
         sum.set_wrap(true);
         sum.set_wrap_mode(pango::WrapMode::WordChar);
@@ -536,18 +540,25 @@ fn build_toast_card(
         let body = gtk4::Label::new(Some(&snippet));
         body.set_use_markup(false);
         body.add_css_class("nyx-caption");
+        body.add_css_class("nyx-user-content");
         body.set_wrap(true);
         body.set_wrap_mode(pango::WrapMode::WordChar);
         body.set_xalign(0.0);
         card.append(&body);
     }
 
-    if !item.actions.is_empty() {
+    let otp_code = crate::surfaces::notifications::extract_otp_code(&item.summary, &item.body);
+    if otp_code.is_some() || !item.actions.is_empty() {
         let act_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         act_row.set_margin_top(4);
+        if let Some(code) = otp_code {
+            let otp_btn = crate::surfaces::notifications::build_otp_copy_button(&code, loc, false);
+            act_row.append(&otp_btn);
+        }
         for (k, lbl) in item.actions.iter().take(3) {
             let b = gtk4::Button::with_label(lbl);
             b.add_css_class("nyx-action-btn");
+            b.add_css_class("nyx-user-content");
             b.set_focusable(false);
             b.set_cursor_from_name(Some("pointer"));
             b.set_tooltip_text(Some(lbl));
@@ -746,6 +757,57 @@ mod tests {
             assert!(toast.rebuild_source.borrow().is_none());
             assert!(toast.items.borrow().is_empty());
             toast.window.set_visible(false);
+        });
+    }
+
+    #[test]
+    fn toast_card_shows_otp_copy_pill_only_when_code_present() {
+        crate::run_on_gtk_test_thread(|| {
+            if gtk4::init().is_err() {
+                return;
+            }
+            let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+            let otp_item = ToastItem {
+                db_id: 1,
+                external_id: 100,
+                app_name: "Auth".to_string(),
+                summary: "登录验证码".to_string(),
+                body: "您的验证码是 482913，5分钟内有效".to_string(),
+                urgency: 1,
+                actions: Vec::new(),
+                remaining_ms: 4000,
+                sticky_critical: false,
+            };
+            let otp_card = build_toast_card(&otp_item, UiLocale::ZhCn, &ui_tx);
+            // top + summary + body + action_row(otp pill) = 4 children
+            let mut count_otp = 0usize;
+            let mut child = otp_card.first_child();
+            while let Some(c) = child {
+                count_otp += 1;
+                child = c.next_sibling();
+            }
+            assert_eq!(count_otp, 4);
+
+            let plain_item = ToastItem {
+                db_id: 2,
+                external_id: 101,
+                app_name: "News".to_string(),
+                summary: "Annual report 2026".to_string(),
+                body: "Read more online".to_string(),
+                urgency: 1,
+                actions: Vec::new(),
+                remaining_ms: 4000,
+                sticky_critical: false,
+            };
+            let plain_card = build_toast_card(&plain_item, UiLocale::EnUs, &ui_tx);
+            // top + summary + body = 3 children (no action row)
+            let mut count_plain = 0usize;
+            let mut child = plain_card.first_child();
+            while let Some(c) = child {
+                count_plain += 1;
+                child = c.next_sibling();
+            }
+            assert_eq!(count_plain, 3);
         });
     }
 }
