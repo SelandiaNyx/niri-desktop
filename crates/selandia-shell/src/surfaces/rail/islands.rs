@@ -500,11 +500,36 @@ impl RailIslandHost {
 
     fn defer_hide_island(&self, idx: usize, win: &gtk4::ApplicationWindow) {
         if !win.is_visible() {
+            if win.is_realized() && !win.is_mapped() && !self.island_should_be_visible(idx) {
+                WidgetExt::unrealize(win);
+            }
             return;
         }
         let hide_id = self.bump_hide_gen(idx);
         let gen_ref = Rc::clone(self.island_hide_gen(idx));
-        unmap_window_when_frame_idle(win.clone(), move || gen_ref.get() == hide_id, || {});
+        let gen_reclaim = Rc::clone(&gen_ref);
+        let win_reclaim = win.clone();
+        let host_reclaim = self.clone();
+        unmap_window_when_frame_idle(
+            win.clone(),
+            move || gen_ref.get() == hide_id,
+            move || {
+                // Reclaim hidden satellite island Mesa EGL swapchain / DMA-BUF buffers after a
+                // brief idle beat so `UnifiedSpine` mode (and rapid style transitions) never pin
+                // stale multi-buffered GPU surfaces indefinitely.
+                glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || {
+                    if gen_reclaim.get() == hide_id
+                        && !host_reclaim.island_should_be_visible(idx)
+                        && !win_reclaim.is_visible()
+                        && !win_reclaim.is_mapped()
+                        && win_reclaim.is_realized()
+                    {
+                        WidgetExt::unrealize(&win_reclaim);
+                        crate::daemon::trim_allocator_memory();
+                    }
+                });
+            },
+        );
     }
 }
 

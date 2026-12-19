@@ -392,6 +392,17 @@ impl NyxRailSurface {
         );
     }
 
+    /// Lightweight zero-rebuild theme palette sync for pure color/CSS hot-swaps.
+    ///
+    /// Updates Cairo telemetry ring colors and queues a repaint without tearing down or rebuilding
+    /// workspace buttons, running-app groups, SNI tray entries, or control pods.
+    pub fn sync_theme_only(&self, model: &ShellModel) {
+        let r = &model.theme.roles;
+        self.telemetry
+            .sync_palette(r.accent, r.warning, r.error, r.surface_sunken);
+        self.queue_draw_all();
+    }
+
     /// Lightweight incremental sync for SNI tray updates without rebuilding workspaces, apps, or telemetry.
     pub fn sync_tray_only(&self, model: &ShellModel) {
         self.rebuild_tray(model);

@@ -32,6 +32,8 @@ pub(crate) fn compute_osd_bottom_margin(monitor_height_px: i32) -> i32 {
 
 const OSD_TIMEOUT_MS: u64 = 1400;
 const OSD_EPHEMERAL_TIMEOUT_MS: u64 = 180;
+const OSD_RECLAIM_DELAY_MS: u64 = 350;
+const OSD_EPHEMERAL_RECLAIM_DELAY_MS: u64 = 150;
 
 pub struct MicroOsdSurface {
     pub window: gtk4::ApplicationWindow,
@@ -196,6 +198,14 @@ impl MicroOsdSurface {
         }
     }
 
+    const fn reclaim_delay_ms(&self) -> u64 {
+        if self.ephemeral {
+            OSD_EPHEMERAL_RECLAIM_DELAY_MS
+        } else {
+            OSD_RECLAIM_DELAY_MS
+        }
+    }
+
     pub fn set_locale(&self, loc: UiLocale) {
         self.locale.set(loc);
         self.window
@@ -241,6 +251,7 @@ impl MicroOsdSurface {
             Rc::clone(&self.unmap_seq),
             self.ui_tx.clone(),
             self.unmap_fade_ms(),
+            self.reclaim_delay_ms(),
         );
     }
 
@@ -482,6 +493,7 @@ impl MicroOsdSurface {
         let tx_ref = self.ui_tx.clone();
         let timeout_ms = self.timeout_ms;
         let fade_ms = self.unmap_fade_ms();
+        let reclaim_ms = self.reclaim_delay_ms();
         let src = glib::timeout_add_local(Duration::from_millis(timeout_ms), move || {
             schedule_osd_unmap(
                 win_ref.clone(),
@@ -489,6 +501,7 @@ impl MicroOsdSurface {
                 Rc::clone(&seq_ref),
                 tx_ref.clone(),
                 fade_ms,
+                reclaim_ms,
             );
             *slot_ref.borrow_mut() = None;
             glib::ControlFlow::Break
@@ -611,8 +624,9 @@ fn schedule_osd_reclaim(
     active: Rc<Cell<bool>>,
     unmap_seq: Rc<Cell<u64>>,
     seq: u64,
+    reclaim_delay_ms: u64,
 ) {
-    glib::timeout_add_local_once(Duration::from_millis(350), move || {
+    glib::timeout_add_local_once(Duration::from_millis(reclaim_delay_ms), move || {
         if !active.get()
             && unmap_seq.get() == seq
             && !win.is_visible()
@@ -631,6 +645,7 @@ fn schedule_osd_unmap(
     unmap_seq: Rc<Cell<u64>>,
     ui_tx: UnboundedSender<UiEvent>,
     fade_ms: u64,
+    reclaim_delay_ms: u64,
 ) {
     active.set(false);
     let seq = unmap_seq.get().wrapping_add(1);
@@ -645,7 +660,7 @@ fn schedule_osd_unmap(
             move || {
                 win_done.set_opacity(1.0);
                 let _ = ui_tx.send(UiEvent::SyncCompositorBlur);
-                schedule_osd_reclaim(win_done, active_done, seq_done, seq);
+                schedule_osd_reclaim(win_done, active_done, seq_done, seq, reclaim_delay_ms);
             },
         );
         return;
@@ -662,7 +677,7 @@ fn schedule_osd_unmap(
                 move || {
                     win_done.set_opacity(1.0);
                     let _ = ui_tx.send(UiEvent::SyncCompositorBlur);
-                    schedule_osd_reclaim(win_done, active_done, seq_done, seq);
+                    schedule_osd_reclaim(win_done, active_done, seq_done, seq, reclaim_delay_ms);
                 },
             );
         }
