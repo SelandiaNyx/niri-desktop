@@ -11,10 +11,10 @@ use crate::tokens::{
 };
 
 const ELEV_ARCHITECTURAL: ElevationTokens = ElevationTokens {
-    rail_opacity: 0.78,
-    deck_opacity: 0.84,
-    studio_opacity: 0.93,
-    osd_opacity: 0.86,
+    rail_opacity: 0.82,
+    deck_opacity: 0.87,
+    studio_opacity: 0.94,
+    osd_opacity: 0.88,
     terminal_opacity: 0.90,
     shadow_blur_px: 28,
     shadow_spread_px: 1,
@@ -45,11 +45,11 @@ const ELEV_EDITORIAL_OPAQUE: ElevationTokens = ElevationTokens {
 };
 
 const ELEV_SOFT_FROST: ElevationTokens = ElevationTokens {
-    rail_opacity: 0.74,
-    deck_opacity: 0.80,
-    studio_opacity: 0.91,
-    osd_opacity: 0.84,
-    terminal_opacity: 0.88,
+    rail_opacity: 0.82,
+    deck_opacity: 0.86,
+    studio_opacity: 0.93,
+    osd_opacity: 0.88,
+    terminal_opacity: 0.90,
     shadow_blur_px: 34,
     shadow_spread_px: 2,
     shadow_offset_y_px: 12,
@@ -79,11 +79,11 @@ const ELEV_TECHNICAL_HUD: ElevationTokens = ElevationTokens {
 };
 
 const ELEV_CYBER_BLUR: ElevationTokens = ElevationTokens {
-    rail_opacity: 0.76,
-    deck_opacity: 0.82,
-    studio_opacity: 0.92,
-    osd_opacity: 0.85,
-    terminal_opacity: 0.89,
+    rail_opacity: 0.82,
+    deck_opacity: 0.86,
+    studio_opacity: 0.93,
+    osd_opacity: 0.88,
+    terminal_opacity: 0.90,
     shadow_blur_px: 30,
     shadow_spread_px: 1,
     shadow_offset_y_px: 10,

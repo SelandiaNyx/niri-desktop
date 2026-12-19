@@ -386,7 +386,8 @@ fn render_monitor_cell(
     }
     cell.btn.remove_css_class("warn");
     cell.btn.remove_css_class("hot");
-    cell.meter_bar.set_visible(!horizontal);
+    // Show the 2px Cairo micro-meter bar across all 4 rail edges (vertical AND horizontal).
+    cell.meter_bar.set_visible(true);
 
     let mut next_frac = 0.0_f64;
     let mut next_sev = MeterSeverity::Normal;

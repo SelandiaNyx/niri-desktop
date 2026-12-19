@@ -50,8 +50,9 @@ pub use im_media_monitors::{
 };
 pub use niri_gtk_qt::{
     GnomePortalSettings, map_accent_to_gnome_portal_name, render_kdeglobals, render_niri_kdl,
-    render_qt6ct_color_scheme, render_qt6ct_conf, resolve_gnome_portal_settings,
-    sync_gnome_desktop_portal_settings, sync_gtk_settings_ini,
+    render_niri_kdl_with_rail_style, render_qt6ct_color_scheme, render_qt6ct_conf,
+    resolve_gnome_portal_settings, sync_gnome_desktop_portal_settings, sync_gtk_settings_ini,
+    sync_kdeglobals, sync_qt6ct_conf,
 };
 pub use terminals_editors::{
     render_alacritty_toml, render_fish_theme, render_nvim_palette_lua, render_yazi_theme_toml,
@@ -154,6 +155,8 @@ pub fn write_cross_app_themes(
     let existing_osc_conf = read_existing_non_symlink(&targets.mpv_osc_conf)?;
     let existing_gtk3_ini = read_existing_non_symlink(&targets.gtk3_settings_ini)?;
     let existing_gtk4_ini = read_existing_non_symlink(&targets.gtk4_settings_ini)?;
+    let existing_kdeglobals = read_existing_non_symlink(&targets.kdeglobals)?;
+    let existing_qt6ct_conf = read_existing_non_symlink(&targets.qt6ct_conf)?;
 
     let btop_conf_merged = sync_btop_conf(existing_btop_conf.as_deref());
     let classicui_conf_merged =
@@ -166,6 +169,9 @@ pub fn write_cross_app_themes(
         sync_gtk_settings_ini(existing_gtk3_ini.as_deref(), theme, GtkVersion::Gtk3);
     let gtk4_ini_merged =
         sync_gtk_settings_ini(existing_gtk4_ini.as_deref(), theme, GtkVersion::Gtk4);
+    let kdeglobals_merged = sync_kdeglobals(existing_kdeglobals.as_deref(), theme);
+    let qt6ct_conf_merged =
+        sync_qt6ct_conf(existing_qt6ct_conf.as_deref(), theme, &targets.qt6ct_colors_conf);
 
     let preset_ref = find_preset(&theme.preset_id).unwrap_or_else(default_preset);
     let build_opposite_polarity = |target_mode: ColorMode| -> ResolvedTheme {
@@ -226,15 +232,12 @@ pub fn write_cross_app_themes(
         ),
         (targets.gtk3_settings_ini.clone(), gtk3_ini_merged),
         (targets.gtk4_settings_ini.clone(), gtk4_ini_merged),
-        (targets.kdeglobals.clone(), render_kdeglobals(theme)),
+        (targets.kdeglobals.clone(), kdeglobals_merged),
         (
             targets.qt6ct_colors_conf.clone(),
             render_qt6ct_color_scheme(theme),
         ),
-        (
-            targets.qt6ct_conf.clone(),
-            render_qt6ct_conf(theme, &targets.qt6ct_colors_conf),
-        ),
+        (targets.qt6ct_conf.clone(), qt6ct_conf_merged),
         (targets.btop_theme.clone(), render_btop_theme(theme)),
         (targets.btop_conf.clone(), btop_conf_merged),
         (targets.cava_theme.clone(), render_cava_theme(theme)),
@@ -259,9 +262,37 @@ pub fn write_cross_app_themes(
         reject_if_symlink_target(path)?;
     }
 
+    // Snapshot previous contents before mutating so a mid-batch write error rolls back all
+    // earlier targets instead of leaving a half-applied cross-ecosystem theme.
+    let mut rollback: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(pairs.len());
+    for (path, _) in &pairs {
+        let prev = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(DesignWriteError::SymlinkRejected(path.clone()));
+            }
+            Ok(meta) if meta.is_file() => fs::read(path).ok(),
+            _ => None,
+        };
+        rollback.push((path.clone(), prev));
+    }
+
     let mut written = Vec::with_capacity(pairs.len());
-    for (path, content) in pairs {
-        atomic_write_text(&path, &content)?;
+    for (idx, (path, content)) in pairs.into_iter().enumerate() {
+        if let Err(err) = atomic_write_text(&path, &content) {
+            for (prev_path, prev_bytes) in rollback.into_iter().take(idx).rev() {
+                match prev_bytes {
+                    Some(bytes) => {
+                        if let Ok(text) = String::from_utf8(bytes) {
+                            let _ = atomic_write_text(&prev_path, &text);
+                        }
+                    }
+                    None => {
+                        let _ = fs::remove_file(&prev_path);
+                    }
+                }
+            }
+            return Err(err);
+        }
         written.push(path);
     }
 
@@ -286,12 +317,20 @@ fn signal_fcitx5_theme_reload() {
     if cfg!(test) {
         return;
     }
-    let _ = std::process::Command::new("fcitx5-remote")
+    if let Ok(mut child) = std::process::Command::new("fcitx5-remote")
         .arg("-r")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        // Reap `fcitx5-remote` off the caller thread so long-lived `selandia-shell` never leaks zombies.
+        let _ = std::thread::Builder::new()
+            .name("selandia-fcitx5-reap".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
 }
 
 #[cfg(test)]

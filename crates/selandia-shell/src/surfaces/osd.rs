@@ -20,6 +20,7 @@ use crate::surfaces::{
     init_layer_window, notification_bell_icon_name, perf_mode_icon_name, resolve_monitor_height_px,
     wallpaper_icon_name,
 };
+use crate::wayland_bridge::{apply_empty_input_region, install_click_through_guard};
 
 /// Compute bottom-center offset for `Micro-OSD` proportionally to active monitor height so the
 /// pill breathes cleanly above the bottom edge from `720p` through `4K`.
@@ -28,7 +29,6 @@ pub(crate) fn compute_osd_bottom_margin(monitor_height_px: i32) -> i32 {
         .round()
         .clamp(44.0, 72.0) as i32
 }
-use crate::wayland_bridge::{apply_empty_input_region, install_click_through_guard};
 
 const OSD_TIMEOUT_MS: u64 = 1400;
 const OSD_EPHEMERAL_TIMEOUT_MS: u64 = 180;
@@ -249,6 +249,7 @@ impl MicroOsdSurface {
         let loc = self.locale.get();
         self.swatch_dot.set_visible(false);
         self.icon_image.set_visible(true);
+        self.title_label.remove_css_class("nyx-user-content");
         self.apply_volume_tone(VolumeOsdTone::Normal);
 
         match payload {
@@ -361,19 +362,19 @@ impl MicroOsdSurface {
             }
             OsdPayload::WallpaperChanged { path } => {
                 self.icon_image.set_icon_name(Some(wallpaper_icon_name()));
-                let disp = if loc.is_zh() {
-                    if path.starts_with('/') || path.starts_with("~/") {
-                        path.as_str()
-                    } else {
-                        "桌面壁纸"
-                    }
+                let disp_opt = Path::new(path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty());
+                if let Some(fname) = disp_opt {
+                    // Mark dynamic wallpaper filename as user content so `zh_CN` static copy
+                    // checks stay strict while still never leaking the full home directory path.
+                    self.title_label.add_css_class("nyx-user-content");
+                    self.title_label.set_text(fname);
                 } else {
-                    Path::new(path)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(path.as_str())
-                };
-                self.title_label.set_text(disp);
+                    self.title_label
+                        .set_text(tr(loc, "桌面壁纸", "Wallpaper"));
+                }
                 self.level_bar.set_visible(false);
                 self.value_label.set_width_chars(-1);
                 self.value_label

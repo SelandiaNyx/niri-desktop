@@ -87,6 +87,9 @@ impl PowerOverlaySurface {
             let btn = gtk4::Button::new();
             btn.add_css_class("nyx-power-card");
             btn.set_cursor_from_name(Some("pointer"));
+            let card_title = kind.title(loc);
+            btn.set_tooltip_text(Some(card_title));
+            btn.update_property(&[gtk4::accessible::Property::Label(card_title)]);
 
             let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
             vbox.set_halign(gtk4::Align::Center);
@@ -121,7 +124,14 @@ impl PowerOverlaySurface {
         let card_badges = built.clone().map(|(_, k, _)| k);
         let card_titles = built.map(|(_, _, t)| t);
 
-        deck.append(&cards_row);
+        let cards_scroller = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vscrollbar_policy(gtk4::PolicyType::Never)
+            .propagate_natural_width(true)
+            .propagate_natural_height(true)
+            .build();
+        cards_scroller.set_child(Some(&cards_row));
+        deck.append(&cards_scroller);
         deck.append(&status_hint);
         scrim.append(&deck);
         {
@@ -178,8 +188,11 @@ impl PowerOverlaySurface {
         self.title_label
             .set_text(tr(loc, "会话与电源控制", "Session & Power"));
         for (idx, kind) in PowerActionKind::ALL.into_iter().enumerate() {
+            let card_title = kind.title(loc);
             self.card_badges[idx].set_text(&power_card_badge(idx, kind, loc));
-            self.card_titles[idx].set_text(kind.title(loc));
+            self.card_titles[idx].set_text(card_title);
+            self.cards[idx].set_tooltip_text(Some(card_title));
+            self.cards[idx].update_property(&[gtk4::accessible::Property::Label(card_title)]);
         }
         self.sync_visuals();
     }
@@ -211,6 +224,9 @@ impl PowerOverlaySurface {
     pub fn handle_synthetic_key(&self, keyval: u32) -> bool {
         if keyval == 0xff1b {
             if self.confirming_action.get().is_some() {
+                if let Some(src) = self.confirm_timer.borrow_mut().take() {
+                    src.remove();
+                }
                 self.confirming_action.set(None);
                 self.sync_visuals();
                 return false;
@@ -219,6 +235,9 @@ impl PowerOverlaySurface {
         }
         match keyval {
             0xff51 => {
+                if let Some(src) = self.confirm_timer.borrow_mut().take() {
+                    src.remove();
+                }
                 let next = (self.selected_idx.get() + 4) % 5;
                 self.selected_idx.set(next);
                 self.confirming_action.set(None);

@@ -39,7 +39,8 @@ use selandia_design::tr;
 use selandia_ipc::{DockEdge, RailStyle, UiLocale};
 
 use crate::surfaces::{
-    init_layer_window, resolve_primary_gdk_monitor, surface_is_frame_preparing, sync_window_monitor,
+    init_layer_window, resolve_primary_gdk_monitor, sync_window_monitor,
+    unmap_window_when_frame_idle,
 };
 
 /// Detach `widget` cleanly from whichever `gtk4::Box` or `gtk4::Window` currently owns it.
@@ -112,6 +113,10 @@ pub(super) struct RailIslandHost {
     pub has_running_apps: Rc<Cell<bool>>,
     pub has_telemetry_or_tray: Rc<Cell<bool>>,
     pub rail_visible: Rc<Cell<bool>>,
+    /// Monotonic generation cancelling stale deferred edge/style remaps ONLY on layout changes.
+    remap_gen: Rc<Cell<u64>>,
+    /// Per-island monotonic generations cancelling stale deferred hides without aborting remaps.
+    hide_gens: [Rc<Cell<u64>>; 5],
 }
 
 impl RailIslandHost {
@@ -249,27 +254,18 @@ impl RailIslandHost {
             has_running_apps: Rc::new(Cell::new(false)),
             has_telemetry_or_tray: Rc::new(Cell::new(true)),
             rail_visible: Rc::new(Cell::new(true)),
+            remap_gen: Rc::new(Cell::new(0)),
+            hide_gens: std::array::from_fn(|_| Rc::new(Cell::new(0))),
         };
 
-        // Wire reactive `GdkSurface::connect_layout` on `nav_window` and `end_window` so whenever
-        // workspaces grow/shrink or wireless battery/unread badges resize `end_window`, the sibling
-        // `apps_window` and `telemetry_window` margins track pixel-for-pixel without drift.
-        {
-            let host_nav = host.clone();
-            host.nav_window.connect_realize(move |win| {
+        // Wire reactive `GdkSurface::connect_layout` on `nav_window`, `center_window`, and
+        // `end_window` so whenever workspaces, recording/activity pills, or wireless badges resize
+        // an island, sibling offsets and `max_visible_app_groups` track pixel-for-pixel.
+        for win_ref in [&host.nav_window, &host.center_window, &host.end_window] {
+            let host_cb = host.clone();
+            win_ref.connect_realize(move |win| {
                 if let Some(surf) = win.surface() {
-                    let h = host_nav.clone();
-                    surf.connect_layout(move |_, _, _| {
-                        h.sync_dynamic_offsets();
-                    });
-                }
-            });
-        }
-        {
-            let host_end = host.clone();
-            host.end_window.connect_realize(move |win| {
-                if let Some(surf) = win.surface() {
-                    let h = host_end.clone();
+                    let h = host_cb.clone();
                     surf.connect_layout(move |_, _, _| {
                         h.sync_dynamic_offsets();
                     });
@@ -394,10 +390,12 @@ impl RailIslandHost {
         };
         let (_, nat, _, _) = island.measure(orient, -1);
         let live = if horizontal { win.width() } else { win.height() };
-        if live > 16 {
-            live.max(nat)
+        if nat > 16 {
+            // Prefer GTK4's live natural measure so islands shrink immediately when items close
+            // rather than sticking at stale `live.max(nat)` heights.
+            nat
         } else {
-            nat.max(48)
+            live.max(48)
         }
     }
 
@@ -483,6 +481,51 @@ impl RailIslandHost {
         }
     }
 
+    fn bump_remap_gen(&self) -> u64 {
+        let next = self.remap_gen.get().wrapping_add(1);
+        self.remap_gen.set(next);
+        next
+    }
+
+    fn island_hide_gen(&self, idx: usize) -> &Rc<Cell<u64>> {
+        &self.hide_gens[idx]
+    }
+
+    fn bump_hide_gen(&self, idx: usize) -> u64 {
+        let slot = self.island_hide_gen(idx);
+        let next = slot.get().wrapping_add(1);
+        slot.set(next);
+        next
+    }
+
+    fn defer_hide_island(&self, idx: usize, win: &gtk4::ApplicationWindow) {
+        if !win.is_visible() {
+            return;
+        }
+        let hide_id = self.bump_hide_gen(idx);
+        let gen_ref = Rc::clone(self.island_hide_gen(idx));
+        unmap_window_when_frame_idle(win.clone(), move || gen_ref.get() == hide_id, || {});
+    }
+
+    fn defer_remap_island(&self, win: &gtk4::ApplicationWindow, remap_id: u64) {
+        if !win.is_visible() {
+            return;
+        }
+        let gen_ref = Rc::clone(&self.remap_gen);
+        let win_remap = win.clone();
+        let host_remap = self.clone();
+        unmap_window_when_frame_idle(
+            win.clone(),
+            move || gen_ref.get() == remap_id,
+            move || {
+                if host_remap.rail_visible.get() {
+                    win_remap.set_visible(true);
+                    host_remap.sync_dynamic_offsets();
+                }
+            },
+        );
+    }
+
     /// Update edge CSS classes, island orientations, Layer-Shell anchors, exclusive zones, and
     /// dynamic sibling margins for all 5 windows.
     pub fn apply_anchors_and_orientation(
@@ -494,6 +537,7 @@ impl RailIslandHost {
         island_gap: i32,
         remap_for_layout_change: bool,
     ) {
+        let remap_id = self.bump_remap_gen();
         self.active_style.set(style);
         self.active_edge.set(edge);
         self.active_inset.set(inset);
@@ -619,24 +663,21 @@ impl RailIslandHost {
                 if remap_for_layout_change {
                     for win in self.all_windows() {
                         if win.is_visible() {
-                            win.set_visible(false);
-                            win.set_visible(true);
+                            self.defer_remap_island(win, remap_id);
                         }
                     }
-                    self.sync_dynamic_offsets();
                 }
             }
             RailStyle::UnifiedSpine => {
-                // Hide the 4 secondary island windows; stretch `nav_window` (`selandia-rail`) along all 3 edges.
-                for secondary in [
-                    &self.apps_window,
-                    &self.center_window,
-                    &self.telemetry_window,
-                    &self.end_window,
+                // Frame-clock-safe hide for the 4 secondary island windows; stretch `nav_window`
+                // (`selandia-rail`) along all 3 edges.
+                for (idx, secondary) in [
+                    (1, &self.apps_window),
+                    (2, &self.center_window),
+                    (3, &self.telemetry_window),
+                    (4, &self.end_window),
                 ] {
-                    if secondary.is_visible() {
-                        secondary.set_visible(false);
-                    }
+                    self.defer_hide_island(idx, secondary);
                 }
                 self.nav_window.set_default_size(
                     if horizontal { 0 } else { rail_w },
@@ -686,8 +727,7 @@ impl RailIslandHost {
                 }
 
                 if remap_for_layout_change && self.nav_window.is_visible() {
-                    self.nav_window.set_visible(false);
-                    self.nav_window.set_visible(true);
+                    self.defer_remap_island(&self.nav_window, remap_id);
                 }
             }
         }
@@ -728,14 +768,10 @@ impl RailIslandHost {
     pub fn sync_visibility(&self) {
         let vis = self.rail_visible.get();
         if !vis {
-            for win in self.all_windows() {
-                // Skip synchronous `set_visible(false)` if the window is already retiring
-                // (opacity 0.0 via `BarToggle`'s frame-clock-safe deferred unmap) or mid-frame.
-                if win.is_visible()
-                    && win.opacity() > 0.01
-                    && !surface_is_frame_preparing(win)
-                {
-                    win.set_visible(false);
+            for (idx, win) in self.all_windows().into_iter().enumerate() {
+                // Skip if the window is already retiring (opacity 0.0 via `BarToggle`'s deferred unmap).
+                if win.is_visible() && win.opacity() > 0.01 {
+                    self.defer_hide_island(idx, win);
                 }
             }
             return;
@@ -743,6 +779,7 @@ impl RailIslandHost {
 
         match self.active_style.get() {
             RailStyle::FloatingIslands => {
+                self.bump_hide_gen(0);
                 self.nav_window.set_opacity(1.0);
                 self.nav_window.set_can_target(true);
                 if !self.nav_window.is_visible() {
@@ -751,13 +788,17 @@ impl RailIslandHost {
 
                 let show_apps = self.has_running_apps.get();
                 if show_apps {
+                    self.bump_hide_gen(1);
                     self.apps_window.set_opacity(1.0);
                     self.apps_window.set_can_target(true);
-                }
-                if self.apps_window.is_visible() != show_apps {
-                    self.apps_window.set_visible(show_apps);
+                    if !self.apps_window.is_visible() {
+                        self.apps_window.set_visible(true);
+                    }
+                } else {
+                    self.defer_hide_island(1, &self.apps_window);
                 }
 
+                self.bump_hide_gen(2);
                 self.center_window.set_opacity(1.0);
                 self.center_window.set_can_target(true);
                 if !self.center_window.is_visible() {
@@ -766,13 +807,17 @@ impl RailIslandHost {
 
                 let show_tele = self.has_telemetry_or_tray.get();
                 if show_tele {
+                    self.bump_hide_gen(3);
                     self.telemetry_window.set_opacity(1.0);
                     self.telemetry_window.set_can_target(true);
-                }
-                if self.telemetry_window.is_visible() != show_tele {
-                    self.telemetry_window.set_visible(show_tele);
+                    if !self.telemetry_window.is_visible() {
+                        self.telemetry_window.set_visible(true);
+                    }
+                } else {
+                    self.defer_hide_island(3, &self.telemetry_window);
                 }
 
+                self.bump_hide_gen(4);
                 self.end_window.set_opacity(1.0);
                 self.end_window.set_can_target(true);
                 if !self.end_window.is_visible() {
@@ -781,20 +826,19 @@ impl RailIslandHost {
                 self.sync_dynamic_offsets();
             }
             RailStyle::UnifiedSpine => {
+                self.bump_hide_gen(0);
                 self.nav_window.set_opacity(1.0);
                 self.nav_window.set_can_target(true);
                 if !self.nav_window.is_visible() {
                     self.nav_window.set_visible(true);
                 }
-                for secondary in [
-                    &self.apps_window,
-                    &self.center_window,
-                    &self.telemetry_window,
-                    &self.end_window,
+                for (idx, secondary) in [
+                    (1, &self.apps_window),
+                    (2, &self.center_window),
+                    (3, &self.telemetry_window),
+                    (4, &self.end_window),
                 ] {
-                    if secondary.is_visible() {
-                        secondary.set_visible(false);
-                    }
+                    self.defer_hide_island(idx, secondary);
                 }
             }
         }

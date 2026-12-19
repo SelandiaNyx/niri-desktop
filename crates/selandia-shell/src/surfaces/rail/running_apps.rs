@@ -65,7 +65,13 @@ impl RunningAppsSection {
         active_popover: &ActiveRailPopoverSlot,
     ) -> bool {
         let has_windows = !model.niri.windows.is_empty();
-        if active_popover.borrow().is_some() {
+        // Only defer rebuild when a popover is anchored to THIS island window (not e.g. SNI tray
+        // popovers living on `telemetry_window` in `FloatingIslands` mode).
+        if active_popover
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, owner_win)| owner_win == rail_window)
+        {
             return has_windows;
         }
         let max_visible = max_groups.clamp(1, 12);
@@ -397,7 +403,9 @@ fn build_app_dock_icon(app_entry: Option<&DesktopAppEntry>, app_id: Option<&str>
     if let Some(entry) = app_entry
         && let Some(ref ic) = entry.icon
     {
-        if Path::new(ic).is_file() {
+        // Fast path: treat explicit absolute/URI paths directly without calling blocking `is_file()`
+        // on the GTK main thread (which can stall on hung FUSE/NFS mounts).
+        if ic.starts_with('/') {
             return gtk4::Image::from_file(ic);
         }
         return gtk4::Image::from_icon_name(ic);

@@ -471,6 +471,7 @@ impl PolkitDialogSurface {
             &prompt.message
         });
         self.action_label.set_text(&prompt.action_id);
+        self.action_label.set_tooltip_text(Some(&prompt.action_id));
 
         let users: Vec<&str> = if prompt.candidate_users.is_empty() {
             vec![prompt.default_user.as_str()]

@@ -66,6 +66,7 @@ pub struct OmniRaySurface {
     locale: Rc<Cell<UiLocale>>,
     tex_cache: Rc<RefCell<TextureLruCache>>,
     app_icon_cache: Rc<RefCell<BoundedIconCache<gdk4::Texture>>>,
+    failed_app_icons: RefCell<HashSet<String>>,
     known_app_icons: Rc<RefCell<HashSet<String>>>,
     preview_debounce_timer: Rc<RefCell<Option<glib::SourceId>>>,
     last_render_key: RefCell<Option<(OmniMode, String, u64, UiLocale)>>,
@@ -111,7 +112,14 @@ impl OmniRaySurface {
 
         let card = gtk4::Box::new(gtk4::Orientation::Vertical, gap);
         card.add_css_class("nyx-omniray");
-        card.set_size_request(760, 480);
+        let mon_w = gdk4::Display::default()
+            .and_then(|d| crate::surfaces::resolve_primary_gdk_monitor(&d))
+            .map(|m| m.geometry().width())
+            .filter(|&w| w > 0)
+            .unwrap_or(1920);
+        let card_w = (mon_w - 32).clamp(320, 760);
+        let card_h = (resolve_monitor_height_px() - 96).clamp(340, 480);
+        card.set_size_request(card_w, card_h);
         card.set_margin_top(0);
         card.set_margin_bottom(0);
         card.set_margin_start(0);
@@ -283,7 +291,7 @@ impl OmniRaySurface {
 
         let preview_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         preview_box.add_css_class("nyx-preview-pane");
-        preview_box.set_size_request(412, -1);
+        preview_box.set_size_request(((card_w * 54) / 100).clamp(160, 412), -1);
         preview_box.set_hexpand(true);
         preview_box.set_vexpand(true);
 
@@ -505,6 +513,7 @@ impl OmniRaySurface {
             let listbox_ref = listbox.clone();
             let scroller_ref = list_scroller.clone();
             let entry_ref = search_entry.clone();
+            let preview_ref = preview_box.clone();
             let items_ref = Rc::clone(&items);
             let mode_ref = Rc::clone(&mode);
             let loc_ref = Rc::clone(&locale);
@@ -535,7 +544,36 @@ impl OmniRaySurface {
                 }
 
                 if keyval == gdk4::Key::Tab || keyval == gdk4::Key::ISO_Left_Tab {
-                    let next_m = if shift || keyval == gdk4::Key::ISO_Left_Tab {
+                    let backward = shift || keyval == gdk4::Key::ISO_Left_Tab;
+                    if !ctrl && !alt {
+                        let btns = collect_focusable_buttons(&preview_ref);
+                        if !btns.is_empty() {
+                            let focused_idx = GtkWindowExt::focus(&win_ref).and_then(|f| {
+                                btns.iter().position(|b| {
+                                    f == *b.upcast_ref::<gtk4::Widget>() || f.is_ancestor(b)
+                                })
+                            });
+                            if let Some(pos) = focused_idx {
+                                // Step cleanly across all preview buttons, wrapping back to search entry.
+                                if backward {
+                                    if pos > 0 {
+                                        let _ = btns[pos - 1].grab_focus();
+                                    } else {
+                                        let _ = entry_ref.grab_focus();
+                                    }
+                                } else if pos + 1 < btns.len() {
+                                    let _ = btns[pos + 1].grab_focus();
+                                } else {
+                                    let _ = entry_ref.grab_focus();
+                                }
+                                return glib::Propagation::Stop;
+                            } else if !backward {
+                                let _ = btns[0].grab_focus();
+                                return glib::Propagation::Stop;
+                            }
+                        }
+                    }
+                    let next_m = if backward {
                         mode_ref.get().prev()
                     } else {
                         mode_ref.get().next()
@@ -690,6 +728,7 @@ impl OmniRaySurface {
             locale,
             tex_cache,
             app_icon_cache,
+            failed_app_icons: RefCell::new(HashSet::new()),
             known_app_icons,
             preview_debounce_timer,
             last_render_key: RefCell::new(None),
@@ -777,6 +816,7 @@ impl OmniRaySurface {
         };
         let theme = gtk4::IconTheme::for_display(&display);
         let mut cache = self.app_icon_cache.borrow_mut();
+        let mut failed = self.failed_app_icons.borrow_mut();
         for app in apps {
             if cache.len() >= APP_ICON_CACHE_CAP {
                 break;
@@ -787,11 +827,14 @@ impl OmniRaySurface {
             if icon_name.is_empty()
                 || icon_name.ends_with("-symbolic")
                 || cache.contains_key(icon_name)
+                || failed.contains(icon_name)
             {
                 continue;
             }
             if let Some(tex) = rasterize_app_icon_texture(&theme, &renderer, icon_name) {
                 cache.insert(icon_name.to_string(), tex);
+            } else if failed.len() < 512 {
+                failed.insert(icon_name.to_string());
             }
         }
     }
@@ -828,16 +871,22 @@ impl OmniRaySurface {
 
         {
             let mut cache = self.app_icon_cache.borrow_mut();
+            let mut failed = self.failed_app_icons.borrow_mut();
             cache.retain_active(&active_set);
+            failed.retain(|k| active_set.contains(k.as_str()));
             if let Some(display) = gdk4::Display::default()
                 && let Some(renderer) = self.window.renderer()
             {
                 let theme = gtk4::IconTheme::for_display(&display);
                 for icon_name in newly_added.iter().take(APP_ICON_CACHE_CAP) {
-                    if !cache.contains_key(icon_name)
-                        && let Some(tex) = rasterize_app_icon_texture(&theme, &renderer, icon_name)
-                    {
-                        cache.insert(icon_name.clone(), tex);
+                    failed.remove(icon_name);
+                    if !cache.contains_key(icon_name) {
+                        if let Some(tex) = rasterize_app_icon_texture(&theme, &renderer, icon_name)
+                        {
+                            cache.insert(icon_name.clone(), tex);
+                        } else if failed.len() < 512 {
+                            failed.insert(icon_name.clone());
+                        }
                     }
                 }
                 for icon_name in active_ordered {
@@ -1025,7 +1074,7 @@ impl OmniRaySurface {
             render_preview_pane(
                 &self.preview_box,
                 items_b.get(clamped_idx),
-                Some(&model.store),
+                None,
                 None,
                 active_mode,
                 q_str.is_empty(),
@@ -1041,7 +1090,7 @@ impl OmniRaySurface {
             render_preview_pane(
                 &self.preview_box,
                 None,
-                Some(&model.store),
+                None,
                 None,
                 active_mode,
                 q_str.is_empty(),
@@ -1067,12 +1116,13 @@ impl OmniRaySurface {
             return;
         }
         let q_empty = self.search_entry.text().trim().is_empty();
+        let eff_mode = effective_omni_mode(self.mode.get(), self.search_entry.text().trim());
         render_preview_pane(
             &self.preview_box,
             Some(selected),
             None,
             Some(payload),
-            self.mode.get(),
+            eff_mode,
             q_empty,
             loc,
             &self.tex_cache,
@@ -1312,6 +1362,27 @@ fn activate_omni_item(
             });
         }
     }
+}
+
+fn collect_focusable_buttons(root: &impl IsA<gtk4::Widget>) -> Vec<gtk4::Button> {
+    fn walk(w: &gtk4::Widget, out: &mut Vec<gtk4::Button>) {
+        if let Ok(btn) = w.clone().downcast::<gtk4::Button>()
+            && btn.is_visible()
+            && btn.is_sensitive()
+            && btn.is_focusable()
+        {
+            out.push(btn);
+            return;
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            walk(&c, out);
+            child = c.next_sibling();
+        }
+    }
+    let mut out = Vec::new();
+    walk(root.as_ref(), &mut out);
+    out
 }
 
 #[cfg(test)]

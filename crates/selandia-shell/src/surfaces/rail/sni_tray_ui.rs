@@ -96,7 +96,7 @@ impl TraySection {
             if let Some(ref pix) = item.icon_pixmap {
                 pix.width.hash(&mut hasher);
                 pix.height.hash(&mut hasher);
-                pix.rgba8.len().hash(&mut hasher);
+                pix.rgba8.hash(&mut hasher);
             }
         }
         let sig = hasher.finish();
@@ -122,7 +122,8 @@ impl TraySection {
 
         for item in &model.tray_items {
             if item.status == SniItemStatus::Passive {
-                // Render Passive items subtly or normally so tray count matches visible controls
+                // Honor Freedesktop StatusNotifierItem spec: `Passive` items stay hidden on the bar.
+                continue;
             }
             let btn = gtk4::Button::new();
             btn.add_css_class("nyx-tray-btn");
@@ -401,43 +402,64 @@ fn append_dbusmenu_children(
 }
 
 fn find_icon_in_theme_path(theme_dir: &Path, icon_name: &str) -> Option<PathBuf> {
-    if !theme_dir.is_dir() || icon_name.is_empty() {
+    // Memoize theme-path lookups (including negative hits) so rebuilds never re-walk directories
+    // synchronously on the GTK main thread.
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static ICON_PATH_CACHE: RefCell<HashMap<(PathBuf, String), Option<PathBuf>>> =
+            RefCell::new(HashMap::new());
+    }
+    if icon_name.is_empty() {
         return None;
     }
+    let cache_key = (theme_dir.to_path_buf(), icon_name.to_string());
+    if let Some(hit) = ICON_PATH_CACHE.with(|c| c.borrow().get(&cache_key).cloned()) {
+        return hit;
+    }
+    if !theme_dir.is_dir() {
+        ICON_PATH_CACHE.with(|c| {
+            let mut m = c.borrow_mut();
+            if m.len() >= 512 {
+                m.clear();
+            }
+            m.insert(cache_key, None);
+        });
+        return None;
+    }
+    let mut found = None;
     for ext in ["svg", "png", "xpm"] {
         let direct = theme_dir.join(format!("{icon_name}.{ext}"));
         if direct.is_file() {
-            return Some(direct);
+            found = Some(direct);
+            break;
         }
     }
-    let Ok(entries) = std::fs::read_dir(theme_dir) else {
-        return None;
-    };
-    for entry in entries.flatten().take(16) {
-        let sub = entry.path();
-        if sub.is_dir() {
+    if found.is_none()
+        && let Ok(entries) = std::fs::read_dir(theme_dir)
+    {
+        'outer: for entry in entries.flatten().take(12) {
+            let sub = entry.path();
+            if !sub.is_dir() {
+                continue;
+            }
             for ext in ["svg", "png"] {
                 let candidate = sub.join(format!("{icon_name}.{ext}"));
                 if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-            if let Ok(sub2) = std::fs::read_dir(&sub) {
-                for e2 in sub2.flatten().take(16) {
-                    let p2 = e2.path();
-                    if p2.is_dir() {
-                        for ext in ["svg", "png"] {
-                            let candidate = p2.join(format!("{icon_name}.{ext}"));
-                            if candidate.is_file() {
-                                return Some(candidate);
-                            }
-                        }
-                    }
+                    found = Some(candidate);
+                    break 'outer;
                 }
             }
         }
     }
-    None
+    ICON_PATH_CACHE.with(|c| {
+        let mut m = c.borrow_mut();
+        if m.len() >= 512 {
+            m.clear();
+        }
+        m.insert(cache_key, found.clone());
+    });
+    found
 }
 
 fn build_sni_tray_widget(

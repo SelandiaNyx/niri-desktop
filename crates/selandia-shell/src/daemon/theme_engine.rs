@@ -313,14 +313,18 @@ impl ShellCoordinator {
                 disk_mono_size,
             );
         } else {
-            // Preserve any active user custom font families across non-reload theme tweaks.
-            if self.model.theme.ui_sans_family != preset.typography.ui_sans_family {
-                resolved.ui_sans_family = self.model.theme.ui_sans_family.clone();
-                resolved.cjk_fallback_family = self.model.theme.cjk_fallback_family.clone();
-            }
-            if self.model.theme.mono_family != preset.typography.mono_family {
-                resolved.mono_family = self.model.theme.mono_family.clone();
-            }
+            // Preserve ONLY explicit user font overrides stored in `appearance.json` rather than
+            // diffing against the *target* preset's defaults (which locked preset switches onto
+            // the previous preset's fonts whenever two presets differed!).
+            let saved_ui = self.model.user_state.appearance.font.trim();
+            let ui_override = (!saved_ui.is_empty() && saved_ui != "Noto Sans CJK SC")
+                .then_some(saved_ui);
+            let saved_mono = self.model.user_state.appearance.mono_font.trim();
+            let mono_override = (!saved_mono.is_empty() && saved_mono != "JetBrainsMono Nerd Font")
+                .then_some(saved_mono);
+            let mono_sz = self.model.user_state.appearance.mono_size;
+            let mono_size_override = ((mono_sz - 11.5).abs() > 0.05).then_some(mono_sz as f32);
+            resolved = resolved.with_font_overrides(ui_override, mono_override, mono_size_override);
         }
 
         let theme_changed = resolved != self.model.theme;

@@ -245,7 +245,8 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                         visible: true,
                     });
                     let need_timer = !guard.model.ephemeral
-                        && (guard.is_quick_deck_open() || guard.is_rail_open());
+                        && (guard.is_quick_deck_open()
+                            || (guard.is_rail_open() && guard.model.snapshot.rail_show_telemetry));
                     (unmaps, need_timer)
                 };
                 finish_omniray_sibling_unmaps(rc_coord, sibling_unmaps);
@@ -256,9 +257,14 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             rc_coord.borrow_mut().sync_compositor_blur_all();
         }
         UiEvent::BarToggle => {
-            let (next, need_deck_timer, pending_unmaps) = {
+            let (need_deck_timer, pending_unmaps) = {
                 let mut guard = rc_coord.borrow_mut();
                 let next = !guard.model.snapshot.rail_visible;
+                if !next {
+                    // Always dismiss open SNI/app popovers before hiding islands so
+                    // `KeyboardMode::OnDemand` cannot leak onto a hidden layer surface.
+                    guard.rail.retire_active_popover();
+                }
                 guard.model.snapshot.rail_visible = next;
                 guard.rail.set_rail_visible_flag(next);
                 let keyed: Vec<(&'static str, gtk4::ApplicationWindow, bool)> = guard
@@ -272,27 +278,36 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                 for (key, win, should_show) in keyed {
                     if next && should_show {
                         guard.present_layer_surface(key, &win, KeyboardMode::None);
+                        let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
+                            surface: key.to_string(),
+                            visible: true,
+                        });
                     } else if win.is_visible() {
                         let seq = guard.prepare_retire_layer_surface(key, &win);
                         pending_unmaps.push((key, seq, win));
+                        let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
+                            surface: key.to_string(),
+                            visible: false,
+                        });
+                    } else if !next {
+                        let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
+                            surface: key.to_string(),
+                            visible: false,
+                        });
                     }
                 }
                 if next {
                     guard.rail.sync_dynamic_offsets();
-                    if !guard.model.ephemeral {
+                    if !guard.model.ephemeral && guard.model.snapshot.rail_show_telemetry {
                         guard.backend.send(BackendCommand::SampleHardwareOnce);
                     }
                 }
                 guard.sync_compositor_blur_all();
-                let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
-                    surface: "selandia-rail".to_string(),
-                    visible: next,
-                });
-                let need_timer =
-                    !guard.model.ephemeral && (guard.is_quick_deck_open() || guard.is_rail_open());
-                (next, need_timer, pending_unmaps)
+                let need_timer = !guard.model.ephemeral
+                    && (guard.is_quick_deck_open()
+                        || (guard.is_rail_open() && guard.model.snapshot.rail_show_telemetry));
+                (need_timer, pending_unmaps)
             };
-            let _ = next;
             ShellCoordinator::schedule_keyboard_mode_flush(rc_coord);
             for (key, seq, win) in pending_unmaps {
                 ShellCoordinator::schedule_deferred_unmap(rc_coord, key, seq, win);
@@ -884,7 +899,11 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                     .niri
                     .windows
                     .values()
-                    .any(|w| w.app_id.as_deref() == Some(STUDIO_APP_ID));
+                    .any(|w| {
+                        w.app_id
+                            .as_deref()
+                            .is_some_and(|id| id.eq_ignore_ascii_case(STUDIO_APP_ID))
+                    });
             if !still_on_niri {
                 let was_open = guard.open_interactive.remove("selandia-studio");
                 guard.studio_logical_open = false;
@@ -954,7 +973,11 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                 let has_studio = niri_live
                     .windows
                     .values()
-                    .any(|w| w.app_id.as_deref() == Some(STUDIO_APP_ID));
+                    .any(|w| {
+                        w.app_id
+                            .as_deref()
+                            .is_some_and(|id| id.eq_ignore_ascii_case(STUDIO_APP_ID))
+                    });
                 if has_studio {
                     guard.studio_seen_on_niri = true;
                     guard.studio_logical_open = true;

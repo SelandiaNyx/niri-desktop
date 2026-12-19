@@ -317,15 +317,13 @@ impl ShellCoordinator {
             rc.borrow()
                 .backend
                 .send(BackendCommand::WriteCrossAppTheme(Box::new(boot_theme)));
-            if rc.borrow().is_rail_open() {
+            if rc.borrow().is_rail_open() && rc.borrow().model.snapshot.rail_show_telemetry {
                 rc.borrow().backend.send(BackendCommand::SampleHardwareOnce);
                 Self::sync_deck_telemetry_timer(&rc, true);
             }
         }
 
         if let Some(display) = gdk4::Display::default() {
-            let tx_mon = rc.borrow().backend.cmd_tx.clone();
-            let _ = tx_mon;
             let weak_mon = Rc::downgrade(&rc);
             display.monitors().connect_items_changed(move |_, _, _, _| {
                 if let Some(strong) = weak_mon.upgrade() {
@@ -412,11 +410,15 @@ impl ShellCoordinator {
         self.model.snapshot.open_surfaces = self.open_interactive.iter().cloned().collect();
     }
 
-    /// Return namespaces of all currently mapped/open spatial surfaces.
+    /// Return namespaces of all currently mapped/open spatial surfaces (including all 5 floating rail islands).
     pub fn mapped_surface_namespaces(&self) -> Vec<String> {
-        let mut out = Vec::with_capacity(self.open_interactive.len() + 3);
+        let mut out = Vec::with_capacity(self.open_interactive.len() + 7);
         if self.is_rail_open() {
-            out.push("selandia-rail".to_string());
+            for (key, _win) in self.rail.keyed_windows() {
+                if self.rail.island_should_be_visible(key) {
+                    out.push(key.to_string());
+                }
+            }
         }
         out.extend(self.open_interactive.iter().cloned());
         if self.osd.is_active() {

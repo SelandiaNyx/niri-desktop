@@ -1036,7 +1036,7 @@ pub(super) fn handle_ai_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: U
 
             let mgr = AiSessionManager::new(&guard.model.store);
             let conv_row = if let Some(cid) = guard.ai_drawer.active_conversation_id()
-                && let Ok(existing) = mgr.list_conversations(None, 40)
+                && let Ok(existing) = mgr.list_conversations(None, 500)
                 && let Some(found) = existing.into_iter().find(|c| c.id == cid)
             {
                 found

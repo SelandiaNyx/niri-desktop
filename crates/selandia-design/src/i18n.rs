@@ -524,7 +524,6 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "X-Ray",
     "X-ray",
     "XRay",
-    "FPS",
     "fps",
     "gpu-screen-recorder",
     "intel-media-driver",
@@ -700,13 +699,27 @@ fn is_numeric_unit_or_version(token: &str) -> bool {
 }
 
 fn is_keychord_token(token: &str) -> bool {
-    let Some((first, rest)) = token.split_once('+') else {
+    let parts: Vec<&str> = token.split('+').collect();
+    if parts.len() < 2 || parts.iter().any(|p| p.is_empty()) {
         return false;
-    };
-    !rest.is_empty()
-        && matches!(
-            first,
-            "Mod" | "Super" | "Ctrl" | "Alt" | "Shift" | "XF86"
+    }
+    let has_modifier = parts[..parts.len() - 1]
+        .iter()
+        .all(|m| matches!(*m, "Mod" | "Super" | "Ctrl" | "Alt" | "Shift" | "XF86"));
+    if !has_modifier {
+        return false;
+    }
+    let key = parts[parts.len() - 1];
+    // Final key segment must be a single ASCII alphanumeric/symbol key, F1..F24, known keycap,
+    // or XF86 media/hardware keysym (never arbitrary English prose like `Super+hello`).
+    (key.len() == 1 && key.bytes().all(|b| b.is_ascii_graphic()))
+        || is_numeric_unit_or_version(key)
+        || matches_allowed_proper_noun(key)
+        || parts.contains(&"XF86")
+        || matches!(
+            key,
+            "Left" | "Right" | "Up" | "Down" | "Wheel" | "Scroll" | "Click" | "Slash" | "Minus"
+                | "Equal" | "Comma" | "Period" | "BackSpace" | "Page_Up" | "Page_Down"
         )
 }
 
@@ -900,7 +913,7 @@ pub fn validate_single_language_copy(
             Ok(())
         }
         UiLocale::ZhCn => {
-            // Detect side-by-side `" · "` or `" / "` bilingual concatenation where one side has CJK
+            // Detect side-by-side `" · "` or `" | "` bilingual concatenation where one side has CJK
             // and another side is non-CJK English prose.
             for sep in ['·', '|'] {
                 if text.contains(sep) {

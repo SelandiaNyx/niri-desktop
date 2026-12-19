@@ -308,7 +308,7 @@ fn populate_model_fixtures_for_locale(model: &mut ShellModel, locale: UiLocale) 
                 sysfs_card_path: PathBuf::from("/sys/class/drm/card1"),
                 sysfs_device_path: PathBuf::from("/sys/class/drm/card1/device"),
                 render_node: Some(PathBuf::from("/dev/dri/renderD128")),
-                pci_bdf: "0000:03:00.0".to_string(),
+                pci_bdf: "0000:00:02.0".to_string(),
                 vendor_id: "0x8086".to_string(),
                 device_id: "0xe20b".to_string(),
                 driver: "xe".to_string(),
@@ -1102,8 +1102,8 @@ fn four_way_dock_edge_reflow_studio_mod_i_and_notification_rules_are_exact() {
                 message: "Authenticate".to_string(),
                 icon_name: String::new(),
                 details: HashMap::new(),
-                candidate_users: vec!["SelandiaNyx".to_string()],
-                default_user: "SelandiaNyx".to_string(),
+                candidate_users: vec!["testuser".to_string()],
+                default_user: "testuser".to_string(),
             }),
         );
         assert!(coord.borrow().is_polkit_open());

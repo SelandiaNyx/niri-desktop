@@ -170,7 +170,12 @@ pub(crate) fn read_existing_non_symlink(path: &Path) -> Result<Option<String>, D
     }
 }
 
-/// Reject writing if `path` itself or its parent directory is a symbolic link.
+/// Reject writing if `path` itself or its immediate parent directory is a symbolic link, OR if
+/// any higher ancestor directory is a symbolic link NOT owned by the current effective UID.
+///
+/// Allowing UID-owned higher ancestor symlinks preserves legitimate dotfiles/Stow/repo layouts
+/// (e.g. `~/.config/niri -> ~/.../niri`) while still blocking leaf/parent swaps and foreign-UID
+/// symlink traversal attacks.
 pub(crate) fn reject_if_symlink_target(path: &Path) -> Result<(), DesignWriteError> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
@@ -186,10 +191,26 @@ pub(crate) fn reject_if_symlink_target(path: &Path) -> Result<(), DesignWriteErr
     {
         return Err(DesignWriteError::SymlinkRejected(parent.to_path_buf()));
     }
+    use std::os::unix::fs::MetadataExt;
+    let current_uid = fs::metadata("/proc/self").ok().map(|m| m.uid());
+    let mut cursor = parent;
+    while let Some(next) = cursor.parent() {
+        if next == cursor || next.as_os_str().is_empty() {
+            break;
+        }
+        cursor = next;
+        if let Ok(ameta) = fs::symlink_metadata(cursor)
+            && ameta.file_type().is_symlink()
+            && current_uid.is_none_or(|uid| ameta.uid() != uid)
+        {
+            return Err(DesignWriteError::SymlinkRejected(cursor.to_path_buf()));
+        }
+    }
     Ok(())
 }
 
-/// Atomically write UTF-8 `content` to `path` via temp file + `fsync` + `rename`.
+/// Atomically write UTF-8 `content` to `path` via exclusive temp file (`O_CREAT|O_EXCL`) +
+/// file `fsync` + `rename` + best-effort parent directory `fsync`.
 pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), DesignWriteError> {
     reject_if_symlink_target(path)?;
     let parent = path.parent().ok_or_else(|| DesignWriteError::Io {
@@ -200,26 +221,52 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), Design
         path: parent.to_path_buf(),
         source,
     })?;
+    reject_if_symlink_target(path)?;
 
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.tmp-{}-{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("theme"),
-        std::process::id(),
-        seq
-    );
-    let tmp_path = parent.join(tmp_name);
-    let write_res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
+    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("theme");
+    let mut tmp_path = PathBuf::new();
+    let mut file_opt = None;
+    let mut last_err = None;
+    for _ in 0..32 {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{stem}.tmp-{}-{seq}", std::process::id()));
+        match OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o644)
-            .open(&tmp_path)?;
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = candidate;
+                file_opt = Some(f);
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(source) => {
+                return Err(DesignWriteError::Io {
+                    path: candidate,
+                    source,
+                });
+            }
+        }
+    }
+    let Some(mut file) = file_opt else {
+        return Err(DesignWriteError::Io {
+            path: parent.to_path_buf(),
+            source: last_err.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::AlreadyExists, "failed to allocate temp file")
+            }),
+        });
+    };
+
+    let write_res = (|| -> io::Result<()> {
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
         Ok(())
     })();
+    drop(file);
     if let Err(source) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(DesignWriteError::Io {
@@ -233,6 +280,9 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), Design
             path: path.to_path_buf(),
             source,
         });
+    }
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
     }
     Ok(())
 }
@@ -283,10 +333,22 @@ mod tests {
 
         let dir_link = sandbox.join("dir-link");
         std::os::unix::fs::symlink(sandbox.join("a"), &dir_link).unwrap();
+        // Immediate parent symlink is still rejected.
         assert!(matches!(
             atomic_write_text(&dir_link.join("child.conf"), "x"),
             Err(DesignWriteError::SymlinkRejected(_))
         ));
+        // Higher UID-owned ancestor symlink (e.g. `~/.config/niri -> <repo>/niri`) MUST succeed
+        // when the immediate parent dir (`b`) and target leaf (`theme.kdl`) are real entries.
+        let ancestor_target = dir_link.join("b/via-ancestor.conf");
+        atomic_write_text(&ancestor_target, "ok = true\n")
+            .expect("UID-owned ancestor symlink must be permitted for Stow/repo dotfiles");
+        assert_eq!(
+            read_existing_non_symlink(&ancestor_target)
+                .unwrap()
+                .as_deref(),
+            Some("ok = true\n")
+        );
 
         let _ = fs::remove_dir_all(&sandbox);
     }
