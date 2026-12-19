@@ -10,11 +10,11 @@
 | 路径 | 职责与边界 | 关键约束 / 安全红线 |
 | :--- | :--- | :--- |
 | `AGENTS.md` | 项目最高工程准则（规则 1：全 `x86_64` Arch 系与任意硬件通用适配；规则 2：All-in-One Studio 统一控制中枢；规则 3：高内聚模块化、分布式配置隔离与完备注释文档） | 所有改动提交前必查三项自检 |
-| `Cargo.toml` / `Cargo.lock` | 12-Crate Rust 2024 Workspace 定义与离线锁文件 | 禁止引入需要 `bindgen`/`cmake` 的重型构建依赖 |
+| `Cargo.toml` / `Cargo.lock` | 12-Crate Rust 2024 Workspace 定义与离线锁文件（含 `[profile.dev]` `line-tables-only`/`unpacked` 与 `[profile.release-fast]` 增量档位） | 禁止引入需要 `bindgen`/`cmake` 的重型构建依赖 |
 | `bootstrap.sh` | **从最小化 Arch Linux 一键直达完整桌面引导安装器**（支持交互 4 档套装选择及 `--profile minimal\|desktop\|gaming\|creator`、`--yes`、`--dry-run`、`--no-greeter`、`--no-reboot`、`--no-packages`、`--offline`）：动态探测 CPU 微码与 Intel/AMD/NVIDIA 显卡驱动、自动启用 `[multilib]`、完整 `pacman -Syu --needed` 安装桌面/中文输入法/常用 GUI 软件、编译安装全套 Rust 二进制与用户态配置、自动检测 `>= 96 kHz` USB 声卡生成防爆音护盾、并安全部署 `greetd`/udev/THP/ZRAM/`sysctl`/`UFW` 与系统服务 | 严禁 `pacman -Sy <pkg>`；完整保留宿主既有 ZRAM/UFW 配置；支持 `--dry-run` 零副作用预演 |
-| `control.sh` | 零 Python 生命周期管理器（`bootstrap`/`install`/`repair`/`build`/`update`/`status`/`doctor`/`check`/`uninstall`/`print-sudo-cleanup`/`print-cutover`；`print-cutover` 额外只读检查 `zram-generator.conf.d/50-selandia.conf`、`99-selandia-studio.conf` 与 Bluetooth `Experimental = true`；单元渲染器免疫 Bash 5.3 `patsub_replacement`） | 仅 `bootstrap` 经用户确认后执行特权安装；日常命令绝不自动执行 `sudo`，不破坏 `~/.local/state/selandia-niri/` |
+| `control.sh` | 零 Python 生命周期管理器（`bootstrap`/`install`/`repair`/`build`/`update`/`status`/`doctor`/`check`/`clean-cache`/`uninstall`/`print-sudo-cleanup`/`print-cutover`；`clean-cache` 优先调用 `cargo-sweep --time 14`，未装时安全清理 `target/debug` 并保留 `target/release`；`print-cutover` 额外只读检查 `zram-generator.conf.d/50-selandia.conf`、`99-selandia-studio.conf` 与 Bluetooth `Experimental = true`；单元渲染器免疫 Bash 5.3 `patsub_replacement`） | 仅 `bootstrap` 经用户确认后执行特权安装；日常命令绝不自动执行 `sudo`，不破坏 `~/.local/state/selandia-niri/` |
 | `install.sh` | 兼容旧习惯的极薄入口脚本，直接转发至 `control.sh` | 仅转发参数，不持有独立安装逻辑 |
-| `check.sh` | 零 Python 确定性验证门禁（`--config` / `--tests` / `all`）：Niri KDL 校验（含无本地文件全新克隆验证与 `preview.kdl` 禁用 `recent-windows`）、0 `.py` 扫描、**10 个**脚本 `shellcheck`、5/5 悬浮岛命名空间对等、`packages.txt` ↔ `bootstrap.sh` 套装一致、`FileChooser=gtk;`、Rule 1 扫描、hostile-path `systemd-analyze`、Clippy `-D warnings`、**592** 项单测、7 组件 `--self-test`、`niri-render-guard.sh` 越界防护与 `gpu-run` NVIDIA offload 检查 | 严禁写死特定宿主机 PCI 地址或显示器名称 |
+| `check.sh` | 零 Python 确定性验证门禁（`--config` / `--tests` / `all`）：Niri KDL 校验（含无本地文件全新克隆验证与 `preview.kdl` 禁用 `recent-windows`）、0 `.py` 扫描、**10 个**脚本 `shellcheck`、5/5 悬浮岛命名空间对等、`packages.txt` ↔ `bootstrap.sh` 套装一致、`FileChooser=gtk;`、Rule 1 扫描、hostile-path `systemd-analyze`、Clippy `-D warnings`（零 inline `RUSTFLAGS` 裂变）、**594** 项单测、7 组件 `--self-test`、`niri-render-guard.sh` 越界防护与 `gpu-run` NVIDIA offload 检查 | 严禁写死特定宿主机 PCI 地址或显示器名称 |
 | `packages.txt` | 纯 Arch 官方仓库核心依赖清单（**46** 个必需包 + **36** 条 `# bootstrap {core,gui,gaming,creator}` 套装注释含 `upower`，0 必需 AUR 包，0 Python/GTK3） | 与 `bootstrap.sh` / `control.sh` / `check.sh` 联动校验 |
 | `tools/lib-gpu-topology.sh` | **共享只读 PCI GPU 拓扑分类库**：提供单一真源 `read_sysfs_line` 与 `classify_pci_gpu_kind`，被 `tools/niri-render-guard.sh` 与 `niri/scripts/gpu-run` 共同 `source` | 仅只读 sysfs，绝不打开 `/dev/dri/*` 或唤醒 `D3cold` 休眠独显 |
 | `tools/niri-render-guard.sh` | `niri.service` `ExecStartPre` 主渲染卡拓扑守护脚本（复用 `tools/lib-gpu-topology.sh`）：动态扫描 `/dev/dri/by-path/pci-*-render`、`sysfs` APU/dGPU 拓扑与连接状态，维护 git-ignore 的 `niri/conf/render-guard.kdl`；无硬编码游戏名单，仅在主卡为 `xe`、未设 `SELANDIA_DISABLE_XE_VRR_QUIRK=1` 且存在可选 `conf/xe-vrr-matches.conf` 时过滤并经 `niri validate -c` 后注入规避 | 状态一致时 0 磁盘写入；单卡/无独显主机自动解除锁定；KDL 越界/畸形行自动丢弃 |
@@ -100,7 +100,7 @@
 | `apps_and_store/` (**11 个模块**：`mod.rs`、`desktop_scanner.rs`、`frecency_rank.rs`、`launch_spec.rs`、`omniray_colors.rs`、`omniray_eval.rs`、`state_store.rs` + `tests.rs` & `tests/{launch_and_gpu,omniray_and_colors,scanner_and_state}.rs`) | `mod.rs` 门面导出；`desktop_scanner.rs` XDG + Flatpak `.desktop` 有界扫描（深度 4 / `256 KiB` / 符号链接环防护）；`frecency_rank.rs` 中英双语模糊 + SQLite 常用度排序；`launch_spec.rs` 通用多厂商 GPU 分流 (`resolve_gpu_env_overrides`)、叠加 `AppLaunchProfile` 启动配方（`gamemoderun`/`mangohud`/Wayland/校验后 `custom_env`）与 `systemd-run --user --scope --slice=app.slice` 独立启动；`omniray_colors.rs` CSS 颜色与 sRGB/HSL/OKLCH 转换；`omniray_eval.rs` 递归深度保护（`MAX_MATH_DEPTH = 64`）表达式/进制/单位换算；`state_store.rs` 只读 `$XDG_STATE_HOME` 状态加载与一次性 SQLite 通知历史幂等迁移 | `/usr/share/applications`、`~/.local/share/applications`、`$XDG_STATE_HOME/selandia-niri/*.json` | 不修改系统 `.desktop` 文件；单卡/无匹配拓扑优雅退回默认直启；过滤非法 `custom_env` |
 | `ai.rs` | SQLite WAL 多轮 AI 会话、SSRF 安全校验证与 OpenAI/Gemini/DeepSeek/Ollama 流式请求及取消句柄 | `state.db` (`ai_*`)、`curl` | 严禁泄露密钥至日志 |
 | `capture.rs` | `selandia-capture` 编排、`gpu-screen-recorder` 硬件录屏、Tesseract 离线识字（`chi_sim+eng` 回退 `eng`）、24 色取色环形历史 | `$XDG_STATE_HOME/selandia-niri/color-swatches.json` | 像素级选区覆盖层由 `selandia-capture` 独立进程绘制 |
-| `db.rs` | SQLite 3.54 WAL 持久化引擎（剪贴板、通知、应用频率、AI 会话/消息、色板、通知规则） | `$XDG_STATE_HOME/selandia-niri/state.db` | 仅管理持久化层 |
+| `db.rs` | SQLite 3.55 WAL 持久化引擎（剪贴板、通知、应用频率、AI 会话/消息、色板、通知规则；`>=16 KiB` 剪贴板 BLOB 自动内容寻址外置为 `0600` `clipboard_blobs/` 文件并在迁移后 `VACUUM` 瘦身） | `$XDG_STATE_HOME/selandia-niri/shell.db` & `clipboard_blobs/` | 仅管理持久化层 |
 | `pam.rs` | Linux-PAM `libpam.so` 直接 FFI 与三级无特权回退链（`selandia-lock` -> `swaylock` -> `login`） | `/etc/pam.d/{selandia-lock,swaylock,login}` | 不持有密码明文超过认证生命周期 |
 | `telemetry.rs` | `/proc/self` RSS/FD 内存句柄审计与 D-Bus 名称校验辅助 | `/proc/self/statm`、`/proc/self/fd` | 仅用于混沌压测与健康监控 |
 
@@ -117,22 +117,22 @@
      - `backend/tests.rs`：异步后端几何、ephemeral 退出、壁纸动作与 Studio `app.slice` 隔离单测。
    - **`src/daemon/` 全部 8 个模块化子系统**（由原巨型总控拆分）：
      - `daemon/mod.rs`：`ShellCoordinator` 结构体、表面组装 (`build`)、状态谓词及向后兼容 `pub use` 重导出门面。
-     - `daemon/surfaces_lifecycle.rs`：Layer-Shell 表面呈现/退役、`KeyboardMode` 双缓冲合并、**帧时钟感知延迟 offscreen unmap**（`surface_is_frame_preparing` / `surface_has_incomplete_frame` / `pending_unmaps` 防止 Wayland 帧准备期销毁 swapchain 死锁）与 next-idle `wl_region` 点击穿透掩码、同级浮层互斥、Niri 感知 Studio `Mod+I` 及 `open_studio_card` 深跳转聚焦生命周期、显示器热插拔重绑与合成器模糊同步。
-     - `daemon/theme_engine.rs`：有界 LRU `GtkCssProvider` 缓存、实时主题/护眼/圆角/停靠边/语言热切换、`appearance.json`/`language.json` 持久化与 16ms 延迟展示层 CSS 级联清理。
+     - `daemon/surfaces_lifecycle.rs`：Layer-Shell 表面呈现/退役、`KeyboardMode` 双缓冲合并、**帧时钟感知延迟 offscreen unmap**（`surface_is_frame_preparing` / `surface_has_incomplete_frame` / `pending_unmaps` 防止 Wayland 帧准备期销毁 swapchain 死锁）、next-idle `wl_region` 点击穿透掩码与 **`350ms` 空闲浮层 `WidgetExt::unrealize` + `malloc_trim(0)` 显存/堆回收**、同级浮层互斥、Niri 感知 Studio `Mod+I` 及 `open_studio_card` 深跳转聚焦生命周期、显示器热插拔重绑与合成器模糊同步。
+     - `daemon/theme_engine.rs`：惰性有界 `LRU(2)` `GtkCssProvider` 缓存（取消启动期 36 份预解析）、实时主题/护眼/圆角/停靠边/语言热切换、`appearance.json`/`language.json` 持久化与 16ms 延迟展示层 CSS 级联清理。
      - `daemon/domain_pipelines.rs`：剪贴板 SQLite WAL 写入与启动、SwayNC 规则评估与 D-Bus 通知同步、混合壁纸 `650ms` 交接、录屏/OCR 反馈及 AI 多轮流式管道。
      - `daemon/ui_events.rs`：GTK4 主线程 `UiEvent` 总分发器（面板切换、PipeWire/亮度/夜览、Wi-Fi/蓝牙/无线电量、SNI 托盘、Polkit/电源动作、`OpenStudioCard` 深跳转及后台快照同步）。
      - `daemon/ipc_dispatch.rs`：Unix Socket `DaemonRequest` -> `DaemonResponse` 调度器（含 `DaemonRequest::OpenStudioCard` 校验与分发）与实时 GTK4 `MonkeyProbe` 压测执行器。
-     - `daemon/runtime.rs`：启动期 EGL/GSK 着色器预热、`--self-test`、`--render-showcase` 与生产态 Tokio + GTK4 守护主循环（`SIGTERM`/`SIGINT` 优雅退出与 WAL checkpoint）。
+     - `daemon/runtime.rs`：按需预热（默认关闭启动 8 浮层预热，仅 `SELANDIA_PREWARM_OVERLAYS=1` 启用）、`--self-test`、`--render-showcase` 与生产态 Tokio + GTK4 守护主循环（`SIGTERM`/`SIGINT` 优雅退出与 WAL checkpoint）。
      - `daemon/tests.rs`：集成 GTK4 + `ShellCoordinator` 验证套件（10 空间表面纯单语文案、四向 `DockEdge` 重排、`Mod+I` 与 `OpenStudioCard` 深跳转、`pending_unmaps` 保护与无线电量同步）。
    - **`src/surfaces/` 全部模块化图层子系统**：
      - `mod.rs`：图层生命周期、帧时钟状态探测辅助 (`surface_is_frame_preparing` / `surface_has_incomplete_frame`) 与通用锚定/过渡协调。
      - `rail/` (**9 子模块**：`mod.rs`、`islands.rs`、`workspaces.rs`、`running_apps.rs`、`telemetry.rs`、`sni_tray_ui.rs`、`status_pills.rs`、`layout_reflow.rs`、`tests.rs`)：Spatial Glass v2 多段悬浮岛四向自适应 `Nyx Rail`（`islands.rs` 托管 5 个独立合成器原生 Layer-Shell 窗口 `selandia-rail` / `-apps` / `-center` / `-telemetry` / `-end`，由 `center` 单表面持有唯一 `auto_exclusive_zone_enable()`、其余兄弟表面 `exclusive_zone = -1` 避免多倍保留，支持岛间 100% 原始壁纸透出与穿透点击、显示器跨度预算防重叠、`GdkSurface::connect_layout` 响应式偏移跟踪，以及 `FloatingIslands <-> UnifiedSpine` 零重建热切换；工作区支持空工作区自动折叠为微点 `.nyx-ws-dot` 与 `110ms` 离散滚轮步进；4 格硬件遥测内嵌 `3px` Cairo 实时微仪表条（`telemetry.rs` `set_content_height(3)`，规范/注释目标 `2px`）并支持右键深跳 Studio）。
      - `quick_deck/` (**6 子模块**：`mod.rs`、`audio_brightness.rs`、`connectivity.rs`、`power_theme.rs`、`media_telemetry.rs`、`tests.rs`)：快捷控制面板（音量/声卡、亮度/夜览、Wi-Fi/蓝牙、无线外设电量卡片、4 档性能模式、原型/深浅切换、MPRIS、按需 CPU/GPU Cairo 波形，以及一键关闭面板并跳转 Studio 目标卡片的 `UiEvent::OpenStudioCard` 按钮）。
      - `ai_drawer/` (**5 子模块**：`mod.rs`、`settings_panel.rs`、`chat_view.rs`、`context_chips.rs`、`tests.rs`)：原生 AI 助手侧栏抽屉（5 预设与 SSRF 校验配置面板、33ms 流式气泡与 Markdown 代码块拆分、`gio::spawn_blocking` 离主线程零 PII 硬件诊断上下文芯片 `generate_sanitized_diagnostic_report` 限额 `16 KiB`）。
-     - `omniray/` (**4 子模块**：`mod.rs`、`commands_catalog.rs`、`query_engine.rs`、`list_rendering.rs`)：Omni-Ray 应用启动器、窗口直达、数学/单位/OKLCH 速算、视觉剪贴板，以及 **`>` 命令与设置面板**（覆盖 **86/86 Studio 卡片** `1:1` 锚点 + **14 项即时 OS 动作**、`BoundedIconCache` 256 上限、`TextureLruCache` 4 上限与 `440px` 实时预览窗格）。
+     - `omniray/` (**4 子模块**：`mod.rs`、`commands_catalog.rs`、`query_engine.rs`、`list_rendering.rs`)：Omni-Ray 应用启动器、窗口直达、数学/单位/OKLCH 速算、视觉剪贴板，以及 **`>` 命令与设置面板**（覆盖 **86/86 Studio 卡片** `1:1` 锚点 + **14 项即时 OS 动作**、惰性 CPU `GdkPixbuf -> MemoryTexture` 图标栅格化 [每次 idle 2 个，避免 `GskRenderer::render_texture` 滞留 DMA-BUF]、`BoundedIconCache` 256 上限、`TextureLruCache` 4 上限与 `440px` 实时预览窗格）。
      - `notifications.rs`：全键盘导航通知中心与月历抽屉（`Ctrl+F` 检索、规则联动）。
-     - `osd.rs`：零点击穿透 `0×0` 输入区域 `Micro-OSD`（含取色对比环）。
-     - `toast.rs`：瞬时桌面通知气泡与操作按钮。
+     - `osd.rs`：零点击穿透 `0×0` 输入区域 `Micro-OSD`（含取色对比环与 `350ms` 退隐 `unrealize` + `malloc_trim(0)` 回收）。
+     - `toast.rs`：瞬时桌面通知气泡、操作按钮与 `350ms` 退隐 `unrealize` + `malloc_trim(0)` 回收。
      - `power.rs`：5 键触感电源面板（锁屏/挂起/注销/重启/关机）。
      - `polkit.rs`：原生 Wayland Polkit 鉴权提示表面。
      - `wallpaper.rs`：GTK4 壁纸交叉淡入与后端桥接层。
@@ -155,7 +155,7 @@
    - **`src/monkey/`（10 个子模块）**：
      - `mod.rs`（5 阶段编排入口）、`types.rs`（配置/阈值/`Xoshiro256**` PRNG/报告 Schema）、`helpers.rs`（连接/延迟采样/原子 JSON 报告写回）、`malformed_ipc.rs`（Stage 1B：`24` 项畸形 IPC 帧头/尾随字节探测 + `22` 项 `OpenStudioCard` ID 校验探测）、`stage1_surfaces.rs`（Stage 1A 高频表面翻转与 8 客户端并发突发）、`stage2_input.rs`（`InspectTree`、真实 Wayland 虚拟键鼠逐级 `Esc` 门禁与 OSD/Toast 零抢焦点）、`stage3_dbus_sni.rs`（`120 × rounds` 通知洪峰与 4 项 SNI/DBusMenu 注册断连回收）、`stage4_clipboard.rs`（`56 × rounds` 剪贴板二进制/损坏图像/2MiB 模糊语料，含内置 PNG 编码器）、`stage5_themes_edges.rs`（Stage 5A：`FloatingIslands <-> UnifiedSpine` × 4 `DockEdge` × `show_telemetry` + 双语 + 36 态主题热切换）、`tests.rs`（单元测试与模拟守护进程负向验证）。
 4. **`crates/selandia-lock/`** — 原生 `ext-session-lock-v1` + `libpam` + `PR_SET_DUMPABLE=0` 会话锁（`main.rs`、`lib.rs`、`renderer.rs`、`security.rs`、`state_loader.rs`、`wayland_locker.rs`、`xkb.rs`、`build.rs`）。
-5. **`crates/selandia-wallpaperd/`** — 原生 `zwlr_layer_shell_v1` + `libmpv` FFI + `EGL/GLES 3.2` 动态壁纸引擎（`main.rs`、`lib.rs`、`daemon.rs`、`ipc.rs`、`mpv_player.rs`、`renderer.rs`、`crossfade.rs`、`fit.rs`、`image_decode.rs`、`ffi/{mod,egl,gles,mpv,pixbuf}.rs`、`build.rs`）。
+5. **`crates/selandia-wallpaperd/`** — 原生 `zwlr_layer_shell_v1` + `libmpv` FFI + `EGL/GLES 3.2` 动态壁纸引擎（`main.rs`、`lib.rs`、`daemon.rs`、`ipc.rs`、`mpv_player.rs`、`renderer.rs` [交叉淡入按需分配 `prev_target` 并在完成后立即释放 4K FBO]、`crossfade.rs`、`fit.rs`、`image_decode.rs`、`ffi/{mod,egl,gles,mpv,pixbuf}.rs`、`build.rs`）。
 6. **`crates/selandia-greeter/`** — 原生 Wayland `greetd` 登录管理器界面（`main.rs`、`lib.rs`、`config.rs`、`ipc.rs`、`power.rs`、`renderer.rs`、`session.rs`、`wayland_greeter.rs`、`build.rs`、`tests/greeter_integration.rs`，无常规登录账户时自动退回纯输入提示 `DEFAULT_GREETER_USER = ""`）。
 7. **`crates/selandia-capture/`** — 原生 `zwlr_screencopy_manager_v1` 截图、窗口 12px 磁吸、8× 放大镜取色、10 工具矢量标注、隐私脱敏与离线 OCR（`main.rs`、`lib.rs`、`cli.rs`、`overlay.rs`、`annotations.rs`、`niri_snap.rs`、`output.rs`、`theme.rs`、`error.rs`、`self_test.rs`）。
 8. **`crates/selandia-rgb/`** — 零常驻纯 Rust Linux `hidraw` 主板 ARGB (`0cf2:7750` / `0416:5021`) 与 Razer DeathAdder V3 HyperSpeed (`1532:00c5` 无线 / `1532:00c4` 有线) 控制器（`main.rs`、`lib.rs`、`cli.rs`、`probe.rs`、`hidraw.rs`、`descriptor.rs`、`ene_argb.rs`、`razer.rs`、`theme_sync.rs`、`error.rs`）。
@@ -199,7 +199,7 @@
 | 模板 / 运行时路径 | 安装目标 | 作用与安全边界 |
 | :--- | :--- | :--- |
 | `systemd/selandia-niri.target` | `~/.config/systemd/user/selandia-niri.target` | 绑定 Niri 会话目标，拉起 `selandia-shell.service` |
-| `systemd/selandia-shell.service.in` | `~/.config/systemd/user/selandia-shell.service` | `Slice=session.slice`、`KillMode=process`、`OOMPolicy=continue`（防止重启守护进程误杀 `app.slice` 应用） |
+| `systemd/selandia-shell.service.in` | `~/.config/systemd/user/selandia-shell.service` | `Slice=session.slice`、`Environment=MALLOC_ARENA_MAX=2`、`KillMode=process`、`OOMPolicy=continue`（防止重启守护进程误杀 `app.slice` 应用） |
 | `systemd/niri.service.d/10-gpu-render-guard.conf.in` | `~/.config/systemd/user/niri.service.d/10-gpu-render-guard.conf` | `ExecStartPre` 调用 `tools/niri-render-guard.sh` 校验 `render-guard.kdl` |
 | `portals/niri-portals.conf` & `xdg-desktop-portal-wlr.conf` | `~/.config/xdg-desktop-portal*/` | 优先路由 `gnome` 门户并显式固定 **`FileChooser=gtk;`**（保障无 Nautilus 的 `minimal` 安装可用），保留 `wlr`/`gtk` 回退 |
 | `systemd/greetd/{config.toml,niri-greeter.kdl}` | `/etc/greetd/`（可选手动 cutover） | 通用 Wayland 登录合成器（不写死输出名；默认 `Adwaita` 光标；内置缺失/崩溃 `2s` 退避防 VT1 重启风暴） |

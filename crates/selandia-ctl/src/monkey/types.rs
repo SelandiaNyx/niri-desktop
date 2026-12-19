@@ -43,6 +43,12 @@ impl Default for MonkeyThresholds {
     }
 }
 
+/// Default wait window (ms) after closing interactive overlays before sampling settled RSS/FDs.
+///
+/// Covers `selandia-shell`'s `240ms` surface-burst defer + `48..165ms` frame-clock-safe deferred
+/// unmap + `350ms` post-unmap `WidgetExt::unrealize` & `malloc_trim(0)` reclamation timer.
+pub const DEFAULT_RECLAIM_SETTLE_MS: u64 = 850;
+
 /// Full configuration for [`super::run_monkey_suite`].
 #[derive(Debug, Clone)]
 pub struct MonkeyConfig {
@@ -51,6 +57,7 @@ pub struct MonkeyConfig {
     pub rounds: u32,
     pub warmup_ops: u32,
     pub jitter_max_ms: u64,
+    pub reclaim_settle_ms: u64,
     pub dbus_address: Option<String>,
     pub wayland_input: bool,
     pub report_path: Option<PathBuf>,
@@ -65,6 +72,7 @@ impl MonkeyConfig {
             rounds: args.rounds.max(1),
             warmup_ops: args.warmup_ops,
             jitter_max_ms: args.jitter_max_ms,
+            reclaim_settle_ms: DEFAULT_RECLAIM_SETTLE_MS,
             dbus_address: args.dbus_address,
             wayland_input: args.wayland_input,
             report_path: args.report_path,

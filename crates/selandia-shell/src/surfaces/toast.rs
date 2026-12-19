@@ -571,6 +571,25 @@ fn build_toast_card(
     card
 }
 
+fn schedule_toast_reclaim(
+    win: gtk4::ApplicationWindow,
+    items: Rc<RefCell<VecDeque<ToastItem>>>,
+    unmap_seq: Rc<Cell<u64>>,
+    seq: u64,
+) {
+    glib::timeout_add_local_once(Duration::from_millis(350), move || {
+        if items.borrow().is_empty()
+            && unmap_seq.get() == seq
+            && !win.is_visible()
+            && !win.is_mapped()
+            && win.is_realized()
+        {
+            WidgetExt::unrealize(&win);
+            crate::daemon::trim_allocator_memory();
+        }
+    });
+}
+
 fn schedule_toast_unmap(
     win: gtk4::ApplicationWindow,
     items: Rc<RefCell<VecDeque<ToastItem>>>,
@@ -584,12 +603,15 @@ fn schedule_toast_unmap(
     unmap_seq.set(seq);
     if fade_ms == 0 {
         let win_done = win.clone();
+        let items_done = Rc::clone(&items);
+        let seq_done = Rc::clone(&unmap_seq);
         crate::surfaces::unmap_window_when_frame_idle(
             win,
             move || items.borrow().is_empty() && unmap_seq.get() == seq,
             move || {
                 win_done.set_opacity(1.0);
                 let _ = ui_tx.send(UiEvent::SyncCompositorBlur);
+                schedule_toast_reclaim(win_done, items_done, seq_done, seq);
             },
         );
         return;
@@ -599,12 +621,15 @@ fn schedule_toast_unmap(
         if items.borrow().is_empty() && unmap_seq.get() == seq {
             hovered.set(false);
             let win_done = win.clone();
+            let items_done = Rc::clone(&items);
+            let seq_done = Rc::clone(&unmap_seq);
             crate::surfaces::unmap_window_when_frame_idle(
                 win,
                 move || items.borrow().is_empty() && unmap_seq.get() == seq,
                 move || {
                     win_done.set_opacity(1.0);
                     let _ = ui_tx.send(UiEvent::SyncCompositorBlur);
+                    schedule_toast_reclaim(win_done, items_done, seq_done, seq);
                 },
             );
         }

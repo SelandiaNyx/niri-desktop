@@ -88,8 +88,20 @@ rusqlite = { version = "0.43.0", default-features = false, features = [
     "blob",
 ] }
 
+[profile.dev]
+# Keep stack traces intact while slashing target/debug disk footprint by ~60-75%.
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
 opt-level = 3
+
+[profile.release-fast]
+# Fast local iteration release profile without thin-LTO link stalls.
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 16

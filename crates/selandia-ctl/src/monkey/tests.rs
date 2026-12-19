@@ -28,7 +28,7 @@ use crate::actions::format_response_human;
 use crate::cli::parse_cli_request;
 use crate::mock_daemon::{FaultInjection, MockShellHarness};
 
-use super::helpers::{connect_client, write_report_atomic};
+use super::helpers::{connect_client, wait_for_reclaim_settled, write_report_atomic};
 use super::malformed_ipc::{run_malformed_ipc_fuzz, run_studio_card_validation_fuzz};
 use super::stage4_clipboard::build_clipboard_fuzz_corpus;
 use super::stage5_themes_edges::run_stage_5_theme_dock_locale_storm;
@@ -43,6 +43,7 @@ fn test_config(socket_path: &Path) -> MonkeyConfig {
         rounds: 1,
         warmup_ops: 0,
         jitter_max_ms: 0,
+        reclaim_settle_ms: 0,
         dbus_address: None,
         wayland_input: false,
         report_path: None,
@@ -246,6 +247,46 @@ async fn stage5_spatial_glass_v2_matrix_recovers_hidden_rail_and_restores_state(
         initial_snapshot.rail_show_telemetry
     );
     assert_eq!(final_snap.rail_edge, initial_snapshot.rail_edge);
+}
+
+#[tokio::test]
+async fn wait_for_reclaim_settled_waits_for_delayed_fd_reclamation() {
+    let harness = MockShellHarness::spawn(
+        false,
+        FaultInjection {
+            steal_focus_on_osd: false,
+            emit_css_warning: false,
+            synthetic_rss_leak_kib: 8 * 1024,
+            synthetic_fd_leak: 6,
+        },
+    )
+    .await;
+    let state_ref = std::sync::Arc::clone(&harness.state);
+    let reclaimer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let mut guard = state_ref.lock().await;
+        guard.faults.synthetic_rss_leak_kib = 0;
+        guard.faults.synthetic_fd_leak = 0;
+    });
+
+    let mut client = connect_client(&harness.socket_path, WireCodec::Bincode)
+        .await
+        .unwrap();
+    let settled = wait_for_reclaim_settled(&mut client, &harness.socket_path, 20)
+        .await
+        .expect("reclaim settle succeeds");
+    let _ = reclaimer.await;
+
+    let baseline = {
+        let mut c2 = connect_client(&harness.socket_path, WireCodec::Bincode)
+            .await
+            .unwrap();
+        wait_for_reclaim_settled(&mut c2, &harness.socket_path, 0)
+            .await
+            .unwrap()
+    };
+    assert_eq!(settled.open_fds, baseline.open_fds);
+    assert_eq!(settled.rss_kib, baseline.rss_kib);
 }
 
 #[tokio::test]

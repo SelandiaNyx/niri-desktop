@@ -1111,8 +1111,9 @@ fn four_way_dock_edge_reflow_studio_mod_i_and_notification_rules_are_exact() {
         assert!(coord.borrow().is_omniray_open());
         assert!(coord.borrow().is_polkit_open());
 
-        // `css_cache` differentiates `(preset, dark, EyeCareMode, reduced_motion)`
+        // `css_cache` starts lazy (1 active provider), grows on theme change, and caps at LRU(2)
         let cache_before = coord.borrow().css_cache.len();
+        assert_eq!(cache_before, 1);
         coord
             .borrow_mut()
             .apply_theme_and_settings_live(ThemeUpdateParams {
@@ -1121,6 +1122,18 @@ fn four_way_dock_edge_reflow_studio_mod_i_and_notification_rules_are_exact() {
             })
             .unwrap();
         assert!(coord.borrow().css_cache.len() > cache_before);
+        assert_eq!(coord.borrow().css_cache.len(), 2);
+        coord
+            .borrow_mut()
+            .apply_theme_and_settings_live(ThemeUpdateParams {
+                dark: Some(false),
+                ..ThemeUpdateParams::default()
+            })
+            .unwrap();
+        assert!(
+            coord.borrow().css_cache.len() <= 2,
+            "lazy CSS provider cache must stay bounded at LRU(2)"
+        );
 
         // 5. Verify Wave 3B-2: Toast expiry (`Expired`) + Drawer dismissal (`DismissedByUser`)
         //    emits D-Bus `NotificationClosed` exactly ONCE!

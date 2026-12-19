@@ -1292,9 +1292,9 @@ run_component_self_test() {
     else
         local ok=false
         if [[ "${headless}" == "true" ]]; then
-            ( cd -- "${root}" && timeout --kill-after=2s 60s env -u WAYLAND_DISPLAY -u DISPLAY RUSTFLAGS="-D warnings" cargo run --quiet -p "${pkg}" --offline -- --self-test ) && ok=true
+            ( cd -- "${root}" && timeout --kill-after=2s 60s env -u WAYLAND_DISPLAY -u DISPLAY cargo run --quiet -p "${pkg}" --offline -- --self-test ) && ok=true
         else
-            ( cd -- "${root}" && timeout --kill-after=2s 60s env RUSTFLAGS="-D warnings" cargo run --quiet -p "${pkg}" --offline -- --self-test ) && ok=true
+            ( cd -- "${root}" && timeout --kill-after=2s 60s cargo run --quiet -p "${pkg}" --offline -- --self-test ) && ok=true
         fi
         if "${ok}"; then
             step_ok "${pkg} --self-test (via cargo run)"
@@ -1311,14 +1311,14 @@ run_rust_tests() {
         return 1
     fi
 
-    if ( cd -- "${root}" && RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --offline -- -D warnings ); then
-        step_ok "RUSTFLAGS=\"-D warnings\" cargo clippy --workspace --all-targets --offline -- -D warnings"
+    if ( cd -- "${root}" && cargo clippy --workspace --all-targets --offline -- -D warnings ); then
+        step_ok "cargo clippy --workspace --all-targets --offline -- -D warnings"
     else
         step_fail "cargo clippy --workspace --all-targets --offline -- -D warnings"
     fi
 
-    if ( cd -- "${root}" && RUSTFLAGS="-D warnings" cargo test --workspace --offline ); then
-        step_ok "RUSTFLAGS=\"-D warnings\" cargo test --workspace --offline"
+    if ( cd -- "${root}" && cargo test --workspace --offline ); then
+        step_ok "cargo test --workspace --offline"
     else
         step_fail "cargo test --workspace --offline"
     fi

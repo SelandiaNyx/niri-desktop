@@ -26,13 +26,15 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use selandia_ipc::{DaemonRequest, MonkeyAction, StudioTab, WireCodec};
+use selandia_ipc::{
+    DaemonRequest, MonkeyAction, OsdPayload, ShellSurface, StudioTab, SurfaceAction, WireCodec,
+};
 
 pub(crate) use self::helpers::write_report_atomic;
 use self::helpers::{
-    close_all_interactive_surfaces, connect_client, fetch_health, fetch_snapshot,
+    close_all_interactive_surfaces, connect_client, fetch_snapshot, wait_for_reclaim_settled,
 };
 use self::malformed_ipc::{run_malformed_ipc_fuzz, run_studio_card_validation_fuzz};
 use self::stage1_surfaces::run_stage_1_surface_thrash;
@@ -59,13 +61,20 @@ pub async fn run_monkey_suite(
     // -------------------------------------------------------------------------
     // 0. Post-Warmup Baseline Capture (`warmup_ops` operations)
     // -------------------------------------------------------------------------
+    // Exercise every lazy interactive surface family once during warmup so one-time process-level
+    // library/GPU atlas initialization (`gvfs`, `glycin`, GSK glyph atlas) settles before capturing
+    // `baseline_health`, while keeping Stages 1-5 strictly gated on steady-state leaks.
     for step in 0..config.warmup_ops {
-        let req = match step % 6 {
+        let req = match step % 10 {
             0 => DaemonRequest::Ping,
-            1 => DaemonRequest::QuickDeck,
-            2 => DaemonRequest::AiDrawer,
-            3 => DaemonRequest::Studio(Some(StudioTab::Appearance)),
-            4 => DaemonRequest::GetStateSnapshot,
+            1 => DaemonRequest::Launcher,
+            2 => DaemonRequest::Clipboard,
+            3 => DaemonRequest::QuickDeck,
+            4 => DaemonRequest::AiDrawer,
+            5 => DaemonRequest::Notifications,
+            6 => DaemonRequest::PowerMenu,
+            7 => DaemonRequest::Studio(Some(StudioTab::Appearance)),
+            8 => DaemonRequest::GetStateSnapshot,
             _ => DaemonRequest::MonkeyProbe(MonkeyAction::HealthMetrics),
         };
         let _ = client
@@ -75,11 +84,45 @@ pub async fn run_monkey_suite(
                 socket: config.socket_path.clone(),
                 source,
             })?;
+        // Give lazy Omni-Ray icon rasterization & GSK atlas allocation one brief idle turn on a
+        // real daemon before closing warmup surfaces (skipped in fast `reclaim_settle_ms == 0` mocks).
+        if step == 1 && config.reclaim_settle_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    }
+    if config.warmup_ops > 0 && config.reclaim_settle_ms > 0 {
+        let warmup_osd = OsdPayload::Volume {
+            percent: 50,
+            muted: false,
+            device_label: None,
+        };
+        let _ = client
+            .call(DaemonRequest::Surface {
+                surface: ShellSurface::Osd(warmup_osd.clone()),
+                action: SurfaceAction::Open,
+            })
+            .await
+            .map_err(|source| MonkeyHarnessError::Ipc {
+                socket: config.socket_path.clone(),
+                source,
+            })?;
+        let _ = client
+            .call(DaemonRequest::Surface {
+                surface: ShellSurface::Osd(warmup_osd),
+                action: SurfaceAction::Close,
+            })
+            .await
+            .map_err(|source| MonkeyHarnessError::Ipc {
+                socket: config.socket_path.clone(),
+                source,
+            })?;
     }
     close_all_interactive_surfaces(&mut client, &config.socket_path).await?;
 
     let initial_snapshot = fetch_snapshot(&mut client, &config.socket_path).await?;
-    let baseline_health = fetch_health(&mut client, &config.socket_path).await?;
+    let baseline_health =
+        wait_for_reclaim_settled(&mut client, &config.socket_path, config.reclaim_settle_ms)
+            .await?;
 
     let mut suite_failures: Vec<String> = Vec::new();
     let mut stages: Vec<StageReport> = Vec::with_capacity(5);
@@ -159,7 +202,9 @@ pub async fn run_monkey_suite(
     // -------------------------------------------------------------------------
     close_all_interactive_surfaces(&mut client, &config.socket_path).await?;
     let final_snapshot = fetch_snapshot(&mut client, &config.socket_path).await?;
-    let final_health = fetch_health(&mut client, &config.socket_path).await?;
+    let final_health =
+        wait_for_reclaim_settled(&mut client, &config.socket_path, config.reclaim_settle_ms)
+            .await?;
 
     let rss_delta_kib = (final_health.rss_kib as i64) - (baseline_health.rss_kib as i64);
     let fd_delta = i64::from(final_health.open_fds) - i64::from(baseline_health.open_fds);

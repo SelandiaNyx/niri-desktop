@@ -30,7 +30,7 @@ use crate::state::{OmniMode, ShellModel, now_epoch_ms};
 pub(crate) const MAX_DISPLAY_RESULTS: usize = 48;
 pub(crate) const MAX_COMMAND_PALETTE_RESULTS: usize = 128;
 pub(crate) const TEXTURE_CACHE_CAP: usize = 4;
-pub(crate) const APP_ICON_CACHE_CAP: usize = 256;
+pub(crate) const APP_ICON_CACHE_CAP: usize = 64;
 
 /// Minimum relevance score required for commands/settings to surface alongside `.desktop` apps
 /// during normal (non-`>`) search queries so 1-char app typing stays clean and signal-dense.

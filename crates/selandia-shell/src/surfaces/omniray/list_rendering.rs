@@ -179,34 +179,37 @@ pub(crate) fn populate_omni_listbox(
     }
 }
 
+fn load_pixbuf_as_memory_texture(path: &Path) -> Option<gdk4::Texture> {
+    let pb = gdk4::gdk_pixbuf::Pixbuf::from_file_at_scale(
+        path,
+        APP_ICON_CACHE_SIZE,
+        APP_ICON_CACHE_SIZE,
+        true,
+    )
+    .ok()?;
+    let fmt = if pb.has_alpha() {
+        gdk4::MemoryFormat::R8g8b8a8
+    } else {
+        gdk4::MemoryFormat::R8g8b8
+    };
+    Some(
+        gdk4::MemoryTexture::new(
+            pb.width(),
+            pb.height(),
+            fmt,
+            &pb.read_pixel_bytes(),
+            pb.rowstride() as usize,
+        )
+        .upcast::<gdk4::Texture>(),
+    )
+}
+
 pub(crate) fn rasterize_app_icon_texture(
     theme: &gtk4::IconTheme,
-    renderer: &gtk4::gsk::Renderer,
     icon_name: &str,
 ) -> Option<gdk4::Texture> {
     if Path::new(icon_name).is_absolute() {
-        let pb = gdk4::gdk_pixbuf::Pixbuf::from_file_at_scale(
-            icon_name,
-            APP_ICON_CACHE_SIZE,
-            APP_ICON_CACHE_SIZE,
-            true,
-        )
-        .ok()?;
-        let fmt = if pb.has_alpha() {
-            gdk4::MemoryFormat::R8g8b8a8
-        } else {
-            gdk4::MemoryFormat::R8g8b8
-        };
-        return Some(
-            gdk4::MemoryTexture::new(
-                pb.width(),
-                pb.height(),
-                fmt,
-                &pb.read_pixel_bytes(),
-                pb.rowstride() as usize,
-            )
-            .upcast::<gdk4::Texture>(),
-        );
+        return load_pixbuf_as_memory_texture(Path::new(icon_name));
     }
     let paintable = theme.lookup_icon(
         icon_name,
@@ -216,43 +219,17 @@ pub(crate) fn rasterize_app_icon_texture(
         gtk4::TextDirection::None,
         gtk4::IconLookupFlags::empty(),
     );
-    let resolved_symbolic = paintable
-        .file()
-        .and_then(|f| f.basename())
-        .is_some_and(|b| {
-            let s = b.to_string_lossy();
-            s.contains("-symbolic.") || s.ends_with("-symbolic")
-        });
-    if resolved_symbolic {
-        return None;
+    let file = paintable.file()?;
+    if let Some(base) = file.basename() {
+        let s = base.to_string_lossy();
+        if s.contains("-symbolic.") || s.ends_with("-symbolic") {
+            return None;
+        }
     }
-    let snap = gtk4::Snapshot::new();
-    paintable.snapshot(
-        &snap,
-        f64::from(APP_ICON_CACHE_SIZE),
-        f64::from(APP_ICON_CACHE_SIZE),
-    );
-    let node = snap.to_node()?;
-    let bounds = gtk4::graphene::Rect::new(
-        0.0,
-        0.0,
-        APP_ICON_CACHE_SIZE as f32,
-        APP_ICON_CACHE_SIZE as f32,
-    );
-    let gpu_tex = renderer.render_texture(&node, Some(&bounds));
-    let mut downloader = gdk4::TextureDownloader::new(&gpu_tex);
-    downloader.set_format(gdk4::MemoryFormat::B8g8r8a8Premultiplied);
-    let (bytes, stride) = downloader.download_bytes();
-    Some(
-        gdk4::MemoryTexture::new(
-            gpu_tex.width(),
-            gpu_tex.height(),
-            gdk4::MemoryFormat::B8g8r8a8Premultiplied,
-            &bytes,
-            stride,
-        )
-        .upcast::<gdk4::Texture>(),
-    )
+    // Rasterize strictly on CPU via GdkPixbuf -> MemoryTexture instead of calling
+    // `GskRenderer::render_texture`, which retains a kernel `/dmabuf:` FD per icon in Mesa/GSK.
+    let path = file.path()?;
+    load_pixbuf_as_memory_texture(&path)
 }
 
 pub(crate) fn make_omni_icon_image(

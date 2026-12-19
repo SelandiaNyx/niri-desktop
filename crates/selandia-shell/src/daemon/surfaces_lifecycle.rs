@@ -36,7 +36,7 @@ use gtk4::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, LayerShell};
 use selandia_ipc::{DaemonEvent, ShellSurface, StudioTab, SurfaceAction};
 
-use super::theme_engine::schedule_deferred_theme_housekeeping;
+use super::theme_engine::{schedule_deferred_theme_housekeeping, trim_allocator_memory};
 use super::{STUDIO_APP_ID, ShellCoordinator};
 use crate::state::{BackendCommand, OmniMode};
 use crate::surfaces::{
@@ -395,6 +395,33 @@ impl ShellCoordinator {
             {
                 surf.set_input_region(None);
             }
+            drop(guard);
+
+            // Reclaim hidden overlay Mesa EGL swapchain / DMA-BUF buffers after a short idle
+            // window so closed drawers never pin tens of MiB of GPU memory indefinitely.
+            let weak_reclaim = Rc::downgrade(&strong);
+            let win_reclaim = win.clone();
+            glib::timeout_add_local_once(Duration::from_millis(350), move || {
+                let Some(s) = weak_reclaim.upgrade() else {
+                    return;
+                };
+                let should_unrealize = {
+                    let mut g = s.borrow_mut();
+                    let ok = !g.is_surface_key_open(key)
+                        && g.surface_unmap_seq.get(key).copied() == Some(seq)
+                        && !win_reclaim.is_visible()
+                        && !win_reclaim.is_mapped()
+                        && win_reclaim.is_realized();
+                    if ok && let Some(ref mut mgr) = g.blur_mgr {
+                        mgr.release_window_blur(win_reclaim.upcast_ref());
+                    }
+                    ok
+                };
+                if should_unrealize {
+                    WidgetExt::unrealize(&win_reclaim);
+                    trim_allocator_memory();
+                }
+            });
         });
     }
 

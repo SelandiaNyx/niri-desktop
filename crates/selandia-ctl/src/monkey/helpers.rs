@@ -11,7 +11,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use selandia_ipc::{
     DaemonRequest, DaemonResponse, IpcClient, MonkeyAction, MonkeyProbeReport, ShellStateSnapshot,
@@ -131,6 +131,82 @@ pub(super) async fn fetch_tree(
             ))),
         }),
     }
+}
+
+const INTERACTIVE_OVERLAY_NAMESPACES: [&str; 6] = [
+    "selandia-omniray",
+    "selandia-deck",
+    "selandia-notifications",
+    "selandia-ai",
+    "selandia-power",
+    "selandia-polkit",
+];
+
+async fn fetch_tree_untimed(
+    client: &mut IpcClient,
+    sock: &Path,
+) -> Result<MonkeyProbeReport, MonkeyHarnessError> {
+    match client
+        .call(DaemonRequest::MonkeyProbe(MonkeyAction::InspectTree))
+        .await
+        .map_err(|source| MonkeyHarnessError::Ipc {
+            socket: sock.to_path_buf(),
+            source,
+        })? {
+        DaemonResponse::MonkeyReport(rep) => Ok(rep),
+        other => Err(MonkeyHarnessError::Ipc {
+            socket: sock.to_path_buf(),
+            source: selandia_ipc::IpcError::Io(std::io::Error::other(format!(
+                "expected MonkeyReport(InspectTree), got {other:?}"
+            ))),
+        }),
+    }
+}
+
+/// Wait for retired interactive overlays to finish their frame-clock-safe deferred unmap and
+/// `350ms` post-unmap `WidgetExt::unrealize` + `malloc_trim(0)` reclamation before returning
+/// settled `/proc/self` RSS and open-FD metrics.
+///
+/// Does NOT record latency samples into stage trackers. When `settle_ms == 0` (mock unit tests),
+/// returns `fetch_health` immediately once `InspectTree` reports no open overlays.
+pub(super) async fn wait_for_reclaim_settled(
+    client: &mut IpcClient,
+    sock: &Path,
+    settle_ms: u64,
+) -> Result<MonkeyProbeReport, MonkeyHarnessError> {
+    for _ in 0..20 {
+        let tree = fetch_tree_untimed(client, sock).await?;
+        let any_open = tree
+            .mapped_surfaces
+            .iter()
+            .any(|ns| INTERACTIVE_OVERLAY_NAMESPACES.contains(&ns.as_str()));
+        if !any_open {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    if settle_ms == 0 {
+        return fetch_health(client, sock).await;
+    }
+
+    tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+    let mut prev = fetch_health(client, sock).await?;
+    // Allow up to 3 extra 150ms stabilization probes ONLY while FDs or RSS are actively dropping
+    // (e.g., if `GDK_FRAME_PREPARING` slightly delayed unmap on a loaded nested compositor).
+    // A genuine leak stays flat/high and exits immediately so the gate fails closed.
+    let probe_step = Duration::from_millis(settle_ms.clamp(15, 150));
+    for _ in 0..3 {
+        tokio::time::sleep(probe_step).await;
+        let next = fetch_health(client, sock).await?;
+        let still_reclaiming =
+            next.open_fds < prev.open_fds || next.rss_kib.saturating_add(512) < prev.rss_kib;
+        prev = next;
+        if !still_reclaiming {
+            break;
+        }
+    }
+    Ok(prev)
 }
 
 pub(super) async fn close_all_interactive_surfaces(

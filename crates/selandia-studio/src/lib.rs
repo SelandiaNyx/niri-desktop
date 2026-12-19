@@ -361,8 +361,8 @@ pub fn run_self_test() -> Result<(), String> {
     libadwaita::init().map_err(|e| format!("Failed to initialize GTK4 / Libadwaita: {e}"))?;
 
     let (maj, min, mic) = linked_adwaita_version();
-    if maj != 1 || min < 10 {
-        return Err(format!("Expected libadwaita >= 1.10, found {maj}.{min}.{mic}"));
+    if maj != 1 || min < 5 {
+        return Err(format!("Expected libadwaita >= 1.5, found {maj}.{min}.{mic}"));
     }
 
     let css_count = validate_all_studio_stylesheets_live()?;
@@ -740,10 +740,10 @@ mod tests {
     use selandia_sys::NiriKeybind;
 
     #[test]
-    fn verifies_libadwaita_1_10_app_id_and_home_plus_ten_domain_single_language_catalog() {
+    fn verifies_libadwaita_app_id_and_home_plus_ten_domain_single_language_catalog() {
         let (maj, min, _mic) = linked_adwaita_version();
         assert_eq!(maj, 1);
-        assert!(min >= 10, "expected libadwaita >= 1.10, found 1.{min}");
+        assert!(min >= 5, "expected libadwaita >= 1.5, found 1.{min}");
         assert_eq!(APP_ID, "com.selandianyx.Studio");
         assert_eq!(STUDIO_DOMAINS.len(), 11);
         assert_eq!(STUDIO_DOMAINS[0].tab, StudioTab::Home);

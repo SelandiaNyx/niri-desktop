@@ -58,7 +58,7 @@ usage() {
     if [[ "${ui_lang}" == "zh_CN" ]]; then
         cat <<'HELP'
 Selandia Nyx · 原生 Rust 空间桌面控制脚本（零 Python）
-用法: ./control.sh [install|repair|build|update|status|doctor|check|bootstrap|uninstall|print-sudo-cleanup|print-cutover] [选项]
+用法: ./control.sh [install|repair|build|update|status|doctor|check|clean-cache|bootstrap|uninstall|print-sudo-cleanup|print-cutover] [选项]
 无参数且在交互终端运行时显示菜单。
 
 操作命令:
@@ -67,6 +67,7 @@ Selandia Nyx · 原生 Rust 空间桌面控制脚本（零 Python）
   update              重新构建并同步本地配置，同时打印完整 Arch 包更新命令（绝不擅自自动执行 sudo）
   status / doctor     只读检查 Arch 依赖包、全部 8 个原生组件链接、配置文件、systemd 用户单元与可选系统级部署状态
   check               调用 ./check.sh 运行完整配置、Clippy、测试与全部原生组件自检
+  clean-cache         清理过期 Cargo 调试构建缓存（优先 cargo-sweep，未装则安全清理 target/debug 并严格保留 target/release）
   bootstrap           调用 ./bootstrap.sh 执行从零到完整桌面的全自动引导安装（硬件驱动、软件套件、构建与系统服务）
   uninstall           停止用户服务、移除托管链接并安全恢复安装前备份（保留软件包与用户数据）
   print-sudo-cleanup  检查已被原生 Rust 替代的旧包逆向依赖，输出精确的 sudo pacman -Rn 清理命令
@@ -82,7 +83,7 @@ HELP
     else
         cat <<'HELP'
 Selandia Nyx · Zero-Python Native Rust Spatial Desktop Controller
-Usage: ./control.sh [install|repair|build|update|status|doctor|check|bootstrap|uninstall|print-sudo-cleanup|print-cutover] [OPTIONS]
+Usage: ./control.sh [install|repair|build|update|status|doctor|check|clean-cache|bootstrap|uninstall|print-sudo-cleanup|print-cutover] [OPTIONS]
 No arguments in an interactive terminal opens the action menu.
 
 COMMANDS:
@@ -91,6 +92,7 @@ COMMANDS:
   update              Rebuild & redeploy local configuration and print full Arch upgrade command (never runs sudo unprompted)
   status / doctor     Read-only audit of Arch packages, all 8 native binaries, Niri symlinks, systemd user units & optional system cutover
   check               Delegate to ./check.sh ([--config|--tests|all])
+  clean-cache         Prune stale Cargo debug cache (uses cargo-sweep if installed, otherwise safely clears target/debug while preserving target/release)
   bootstrap           Delegate to ./bootstrap.sh for zero-to-desktop Arch setup (auto hardware drivers, suites, build & system cutover)
   uninstall           Stop user units, remove managed links, and restore pre-install backups (retains packages & user state)
   print-sudo-cleanup  Inspect reverse dependencies of obsolete packages and print exact sudo pacman -Rn command
@@ -987,7 +989,7 @@ control_main() {
                 bootstrap_forward_args+=("$@")
                 break
                 ;;
-            install|build|update|status|doctor|check|uninstall|print-sudo-cleanup|print-cutover|repair)
+            install|build|update|status|doctor|check|clean-cache|uninstall|print-sudo-cleanup|print-cutover|repair)
                 [[ -z "${action}" ]] || fail "Specify only one action command."
                 action="$1"
                 [[ "${action}" != "repair" ]] || action="install"
@@ -1104,7 +1106,50 @@ control_main() {
         uninstall)
             run_uninstall
             ;;
+        clean-cache)
+            run_clean_cache
+            ;;
     esac
+}
+
+run_clean_cache() {
+    local target_dir="${root}/target"
+    local debug_dir="${target_dir}/debug"
+    local before_sz="0"
+    if [[ -d "${target_dir}" ]]; then
+        before_sz="$(du -sh "${target_dir}" 2>/dev/null | awk '{print $1}')"
+    fi
+
+    if command -v cargo-sweep >/dev/null 2>&1; then
+        printf '%s\n' "$(msg_tr "==> Pruning Cargo build artifacts older than 14 days via cargo-sweep (target before: ${before_sz})" "==> 使用 cargo-sweep 清理超过 14 天的 Cargo 构建缓存（清理前 target: ${before_sz}）")"
+        if "${dry_run}"; then
+            printf '  [dry-run] (cd "%s" && cargo sweep --time 14)\n' "${root}"
+            return 0
+        fi
+        ( cd -- "${root}" && cargo sweep --time 14 )
+    else
+        printf '%s\n' "$(msg_tr "==> cargo-sweep not installed; safely removing target/debug while preserving target/release (target before: ${before_sz})" "==> 未安装 cargo-sweep；将安全清理 target/debug 并严格保留 target/release（清理前 target: ${before_sz}）")"
+        if [[ -L "${debug_dir}" ]]; then
+            fail "Refusing to remove symlinked debug directory: ${debug_dir}"
+        fi
+        if [[ ! -d "${debug_dir}" ]]; then
+            printf '  %s\n' "$(msg_tr 'target/debug is already absent; nothing to clean.' 'target/debug 不存在，无需清理。')"
+            return 0
+        fi
+        if "${dry_run}"; then
+            local dbg_sz
+            dbg_sz="$(du -sh "${debug_dir}" 2>/dev/null | awk '{print $1}')"
+            printf '  [dry-run] rm -rf -- "%s" (%s; preserves "%s/release")\n' "${debug_dir}" "${dbg_sz}" "${target_dir}"
+            return 0
+        fi
+        rm -rf -- "${debug_dir}"
+    fi
+
+    local after_sz="0"
+    if [[ -d "${target_dir}" ]]; then
+        after_sz="$(du -sh "${target_dir}" 2>/dev/null | awk '{print $1}')"
+    fi
+    printf '%s\n' "$(msg_tr "Done. Cargo target size: ${before_sz} -> ${after_sz}" "清理完成。Cargo target 体积：${before_sz} -> ${after_sz}")"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

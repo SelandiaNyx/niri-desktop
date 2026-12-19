@@ -1033,10 +1033,13 @@ impl DaemonApp {
             }
 
             let swap_mpv = if mpv_swapped { out.mpv.as_ref() } else { None };
-            if let Some(ref mut rend) = out.renderer
-                && let Err(err) = rend.present(&mut self.egl, mix, bg_rgb, swap_mpv)
-            {
-                tracing::warn!("present failed on output {}: {err}", out.output_name);
+            if let Some(ref mut rend) = out.renderer {
+                if let Err(err) = rend.present(&mut self.egl, mix, bg_rgb, swap_mpv) {
+                    tracing::warn!("present failed on output {}: {err}", out.output_name);
+                }
+                if !out.crossfade.uses_previous_snapshot() && rend.has_prev_target() {
+                    rend.release_previous_target(&mut self.egl);
+                }
             }
             out.needs_redraw = false;
         }

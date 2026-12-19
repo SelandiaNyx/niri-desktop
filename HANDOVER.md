@@ -5,11 +5,11 @@
 ## 原生 Rust + GTK4 空间桌面架构全景
 
 ### 一、 架构概览
-Selandia Nyx 采用 **12 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库 + 8 个原生可执行组件）** 与 **纯 Bash 会话/生命周期脚本** 构建面向 **所有 `x86_64` Arch Linux 系发行版及任意硬件拓扑** 的 Wayland 原生空间桌面栈，运行于 **Arch Linux (`Niri >= 26.04`, `GTK 4.24`, `gtk4-layer-shell 1.3`, `libadwaita 1.10`)**：
+Selandia Nyx 采用 **12 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库 + 8 个原生可执行组件）** 与 **纯 Bash 会话/生命周期脚本** 构建面向 **所有 `x86_64` Arch Linux 系发行版及任意硬件拓扑** 的 Wayland 原生空间桌面栈，运行于 **Arch Linux (`Niri >= 26.04`, `GTK >= 4.16` [参考校准机 `4.24`], `gtk4-layer-shell >= 1.0`, `libadwaita >= 1.5` [仅 Studio])**：
 
 | 架构维度 | 原生工程实现 |
 | :--- | :--- |
-| 常驻桌面守护进程 | 单一 `selandia-shell` 进程（GTK4 + Tokio 事件循环，隐藏态 0% 硬件遥测轮询；通过 `systemd-run --user --scope --slice=app.slice` 隔离 Studio 与桌面应用） |
+| 常驻桌面守护进程 | 单一 `selandia-shell` 进程（GTK4 + Tokio 事件循环，已移除冗余 `libadwaita` 链接、设 `MALLOC_ARENA_MAX=2`、惰性 `LRU(2)` CSS、无启动预热、隐藏浮层 `350ms` `unrealize`/`malloc_trim(0)` 回收，隐藏态 0% 硬件遥测轮询；通过 `systemd-run --user --scope --slice=app.slice` 隔离 Studio 与桌面应用） |
 | 快捷键 RPC 调度延迟 | **`< 0.5 ms`**（`niri/scripts/desktop` 直接 `exec` `selandia-ctl`，8 字节帧头 `b"SN"` + 版本 + 编码 + 小端长度，`Bincode`/`Json` Unix Socket） |
 | 侧栏布局与停靠形态 | **Spatial Glass v2 多段悬浮岛 `Nyx Rail`**（默认 5 岛独立 Layer-Shell 表面，岛间 100% 透出原始壁纸并支持穿透点击，可一键经 `SetRailStyle` / `selandia-ctl rail-style` 热切换至经典连续侧栏 `UnifiedSpine`），支持四向即时重排、空工作区微点折叠、滚轮工作区/音量直控、`3px` Cairo 微仪表负荷条（`telemetry.rs` `set_content_height(3)`，规范/注释目标 `2px`）、无线电量与原生 SNI 系统托盘 |
 | 系统设置工作台 | **11 页 All-in-One Studio (`selandia-studio`)**：`Home` 系统总览（含一键修复与 `.pacnew` 横幅）+ 10 大分段子标签控制域，`<60ms` 非阻塞呈现 + `Ctrl+K` / `--card` 子标签感知深跳转 |
@@ -80,10 +80,11 @@ Selandia Nyx 采用 **12 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库
 - **`portals/niri-portals.conf`**：显式固定 `org.freedesktop.impl.portal.FileChooser=gtk;`，确保无 Nautilus 的 `minimal` 安装同样拥有可用文件选择器。
 - **`niri/scripts/`、`tools/`、`bootstrap.sh`、`control.sh`、`check.sh`**：
   - 全套 **10 个**纯 Bash/POSIX 脚本（含共享 GPU 拓扑分类库 **`tools/lib-gpu-topology.sh`**，被 `tools/niri-render-guard.sh` 与 `niri/scripts/gpu-run` 共同 `source`；`gpu-run` 对专有 NVIDIA PRIME offload 省略 `DRI_PRIME`），通过 `bash -n` 与 `shellcheck --severity=warning` 零警告门禁；`control.sh` 修复了 Bash 5.3 `patsub_replacement` 单元渲染问题并支持 `repair` 别名与扩展版 `print-cutover`（含 `zram-generator.conf.d/50-selandia.conf`、`99-selandia-studio.conf`、Bluetooth `Experimental = true`）。
-- **Wave 3A/3B 加固与当前验证基线 (`f2f01e9`)**：
-  - 全工作区 **`592` passed / `0` failed**（`capture 14, ctl 27, design 36, greeter 20, ipc 13, lock 26, rgb 9, shell 58 [56 lib + 2 integration], studio 117, sys 240, wallpaperd 15, wayland 17`）；`check.sh --config`、`clippy -D warnings` 与 7 端 `--self-test` 全绿（3 轮隔离 Chaos Monkey 基准测于 `d995301`）。
+- **Phase 0 止血瘦身与当前验证基线**：
+  - 全工作区 **`594` passed / `0` failed**（`capture 14, ctl 28, design 36, greeter 20, ipc 13, lock 26, rgb 9, shell 58 [56 lib + 2 integration], studio 117, sys 241, wallpaperd 15, wayland 17`）；`check.sh --config`、`clippy -D warnings`（已移除 `check.sh` 4 处 inline `RUSTFLAGS="-D warnings"` 杜绝双编译图谱，新增 `Cargo.toml` `dev`/`release-fast` Profile 与 `./control.sh clean-cache`）与 7 端 `--self-test` 全绿。
+  - **Phase 0 内存/显存与磁盘止血落地**：移除 `selandia-shell` 未用 `libadwaita` 依赖、惰性 `LRU(2)` CSS、取消启动期 8 浮层预热（`SELANDIA_PREWARM_OVERLAYS=1` 按需开启）、浮层/OSD/Toast 退隐 `350ms` 后 `unrealize` + `malloc_trim(0)` 回收、Omni-Ray 图标改离主线程惰性 CPU `GdkPixbuf -> MemoryTexture`（避免每图标持留 DMA-BUF）、`shell.db` `>=16 KiB` 剪贴板 BLOB 外置至 `0600` `clipboard_blobs/`、`selandia-wallpaperd` 惰性分配并在淡入后立即释放 `prev_target`、`MALLOC_ARENA_MAX=2`。
   - 真实 Wi-Fi SSID、蓝牙设备名与音频设备名在 Studio 中统一标记 `.nyx-user-content` 原样保留，兼顾真实可读性与单语审计门禁。
-  - 隔离 3 轮 Chaos Monkey 实测：`3821 ops / 3619 ms`、`p50=90 us`、`p99=2806 us` (`2.81 ms`)、`max=12004 us` (`12.00 ms`)、`RSS delta=+6868 KiB`、`FD delta=-4`、`24/24` 畸形 IPC 探测与 `22/22` `OpenStudioCard` 探测通过、`0` GTK/Niri 警告。
+  - 隔离 3 轮冷启 Chaos Monkey 实测（含全浮层族 `warmup_ops` 与 `wait_for_reclaim_settled` 回收稳态门禁）：`3822 ops / 6936 ms`、`p50=86 us`、`p95=1.34 ms`、`p99=2.32 ms`、`max=16.94 ms`、`RSS delta=+16,060 KiB`、`FD delta=+3`、`24/24` 畸形 IPC 探测与 `22/22` `OpenStudioCard` 探测通过、`0` GTK/Niri 警告、`0 B` stderr。
 
 ---
 

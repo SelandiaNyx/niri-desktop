@@ -23,7 +23,7 @@ use selandia_ipc::{
 
 use super::helpers::{
     close_all_interactive_surfaces, ensure_rail_visible, fetch_health, fetch_snapshot_timed,
-    fetch_tree, timed_call,
+    fetch_tree, timed_call, wait_for_reclaim_settled,
 };
 use super::types::{LatencyTracker, MonkeyConfig, MonkeyHarnessError, MonkeyRng, StageReport};
 
@@ -372,7 +372,8 @@ pub(super) async fn run_stage_5_theme_dock_locale_storm(
     .await?;
 
     close_all_interactive_surfaces(client, &config.socket_path).await?;
-    let post_health = fetch_health(client, &config.socket_path).await?;
+    let post_health =
+        wait_for_reclaim_settled(client, &config.socket_path, config.reclaim_settle_ms).await?;
     let rss_delta_kib = (post_health.rss_kib as i64) - (baseline_health.rss_kib as i64);
     let fd_delta = i64::from(post_health.open_fds) - i64::from(baseline_health.open_fds);
 

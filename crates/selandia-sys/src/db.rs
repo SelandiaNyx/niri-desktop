@@ -24,6 +24,11 @@ pub const MAX_NOTIFICATION_ENTRIES: usize = 500;
 /// Default maximum number of picked color swatches retained in the ring buffer.
 pub const MAX_COLOR_SWATCHES: usize = 24;
 
+/// Clipboard payloads strictly larger than this threshold (or any `image/*` payload) are stored
+/// as `0600` content-addressed files under the sibling `clipboard_blobs/` directory on file-backed
+/// WAL stores, keeping `shell.db` compact while preserving `payload BLOB NOT NULL`.
+pub const EXTERNAL_CLIPBOARD_BLOB_THRESHOLD_BYTES: usize = 16 * 1024;
+
 /// Maximum number of characters stored in `text_preview` for fast SQLite `LIKE` search.
 const MAX_TEXT_PREVIEW_CHARS: usize = 512;
 
@@ -340,6 +345,49 @@ fn extract_text_preview(mime_type: &str, payload: &[u8]) -> Option<String> {
 pub struct StateStore {
     conn: Connection,
     max_clipboard_entries: usize,
+    db_path: Option<PathBuf>,
+    blob_dir: Option<PathBuf>,
+}
+
+fn clipboard_blob_dir_for_db(db_path: &Path) -> PathBuf {
+    let parent = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = db_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("shell.db");
+    if file_name == "shell.db" {
+        parent.join("clipboard_blobs")
+    } else {
+        parent.join(format!("{file_name}.blobs"))
+    }
+}
+
+fn is_valid_blob_filename(name: &str) -> bool {
+    let Some(hex) = name.strip_suffix(".blob") else {
+        return false;
+    };
+    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn blob_filename_for_payload(content_hash: &str, payload: &[u8]) -> String {
+    if content_hash.len() == 64
+        && content_hash
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        format!("{content_hash}.blob")
+    } else {
+        format!("{}.blob", sha256_hex(payload))
+    }
+}
+
+fn should_externalize_clipboard(mime_type: &str, payload: &[u8]) -> bool {
+    !payload.is_empty()
+        && (payload.len() > EXTERNAL_CLIPBOARD_BLOB_THRESHOLD_BYTES
+            || mime_type.starts_with("image/"))
 }
 
 impl Drop for StateStore {
@@ -501,6 +549,8 @@ impl StateStore {
         let store = Self {
             conn,
             max_clipboard_entries: MAX_CLIPBOARD_ENTRIES,
+            db_path: Some(path.to_path_buf()),
+            blob_dir: Some(clipboard_blob_dir_for_db(path)),
         };
         store.configure_and_migrate()?;
         Ok(store)
@@ -512,14 +562,207 @@ impl StateStore {
         let store = Self {
             conn,
             max_clipboard_entries: MAX_CLIPBOARD_ENTRIES,
+            db_path: None,
+            blob_dir: None,
         };
         store.configure_and_migrate()?;
         Ok(store)
     }
 
+    /// Return the external clipboard BLOB directory for file-backed WAL stores (`None` in-memory).
+    pub fn clipboard_blob_dir(&self) -> Option<&Path> {
+        self.blob_dir.as_deref()
+    }
+
     /// Override the ring-prune capacity (default `500`), primarily for deterministic ring tests.
     pub fn set_max_clipboard_entries(&mut self, max_entries: usize) {
         self.max_clipboard_entries = max_entries.max(1);
+    }
+
+    fn write_external_blob(&self, file_name: &str, payload: &[u8]) -> Result<(), StoreError> {
+        let Some(dir) = self.blob_dir.as_deref() else {
+            return Ok(());
+        };
+        if !is_valid_blob_filename(file_name) {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid clipboard blob filename",
+            )));
+        }
+        crate::fs_safe::ensure_owned_private_dir(dir)?;
+        let target = dir.join(file_name);
+        if let Ok(meta) = std::fs::symlink_metadata(&target)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && meta.len() == payload.len() as u64
+        {
+            return Ok(());
+        }
+        crate::fs_safe::atomic_write_bytes_strict(&target, payload, 0o600, true)?;
+        Ok(())
+    }
+
+    fn read_external_blob(&self, file_name: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let Some(dir) = self.blob_dir.as_deref() else {
+            return Ok(None);
+        };
+        if !is_valid_blob_filename(file_name) {
+            return Ok(None);
+        }
+        let target = dir.join(file_name);
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                Ok(Some(std::fs::read(&target)?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn remove_unreferenced_blobs(&self, candidates: &[String]) {
+        let Some(dir) = self.blob_dir.as_deref() else {
+            return;
+        };
+        for file_name in candidates {
+            if !is_valid_blob_filename(file_name) {
+                continue;
+            }
+            let still_used: bool = self
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM clipboard_entries WHERE blob_file = ?1)",
+                    params![file_name],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)
+                .unwrap_or(true);
+            if still_used {
+                continue;
+            }
+            let target = dir.join(file_name);
+            if let Ok(meta) = std::fs::symlink_metadata(&target)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
+                let _ = std::fs::remove_file(&target);
+            }
+        }
+    }
+
+    fn gc_orphan_blobs(&self) {
+        let Some(dir) = self.blob_dir.as_deref() else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut live: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT blob_file FROM clipboard_entries WHERE blob_file IS NOT NULL")
+            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+        {
+            for name in rows.flatten() {
+                live.insert(name);
+            }
+        } else {
+            return;
+        }
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !is_valid_blob_filename(name) || live.contains(name) {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    fn backup_db_before_blob_migration(&self) -> Result<(), StoreError> {
+        let Some(db_path) = self.db_path.as_deref() else {
+            return Ok(());
+        };
+        let bak_path = PathBuf::from(format!("{}.pre-phase0.bak", db_path.display()));
+        if std::fs::symlink_metadata(&bak_path).is_ok() {
+            return Ok(());
+        }
+        // Flush any pending WAL frames into the main DB file before snapshotting.
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        if let Ok(meta) = std::fs::symlink_metadata(db_path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            let bytes = std::fs::read(db_path)?;
+            crate::fs_safe::atomic_write_bytes_strict(&bak_path, &bytes, 0o600, true)?;
+        }
+        Ok(())
+    }
+
+    fn migrate_inline_clipboard_blobs(&self) -> Result<(), StoreError> {
+        if self.blob_dir.is_none() {
+            return Ok(());
+        }
+        let threshold = EXTERNAL_CLIPBOARD_BLOB_THRESHOLD_BYTES as i64;
+        let pending_ids: Vec<i64> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM clipboard_entries
+                 WHERE blob_file IS NULL
+                   AND LENGTH(payload) > 0
+                   AND (LENGTH(payload) > ?1 OR mime_type LIKE 'image/%')",
+            )?;
+            let rows = stmt.query_map(params![threshold], |r| r.get::<_, i64>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if pending_ids.is_empty() {
+            return Ok(());
+        }
+
+        self.backup_db_before_blob_migration()?;
+
+        let mut migrated = 0usize;
+        for id in pending_ids {
+            let row_data: Option<(String, Vec<u8>)> = self
+                .conn
+                .query_row(
+                    "SELECT content_hash, payload FROM clipboard_entries
+                     WHERE id = ?1 AND blob_file IS NULL",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((content_hash, payload)) = row_data else {
+                continue;
+            };
+            if payload.is_empty() {
+                continue;
+            }
+            let file_name = blob_filename_for_payload(&content_hash, &payload);
+            self.write_external_blob(&file_name, &payload)?;
+            let tx = self.begin_immediate()?;
+            // Preserve `payload BLOB NOT NULL` by storing an empty BLOB `X''` alongside `payload_len`
+            // and `blob_file` rather than `NULL`.
+            self.conn.execute(
+                "UPDATE clipboard_entries
+                 SET payload = X'', payload_len = ?1, blob_file = ?2
+                 WHERE id = ?3 AND blob_file IS NULL",
+                params![payload.len() as i64, &file_name, id],
+            )?;
+            tx.commit()?;
+            migrated += 1;
+        }
+
+        if migrated > 0 {
+            let _ = self
+                .conn
+                .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+        Ok(())
     }
 
     fn configure_and_migrate(&self) -> Result<(), StoreError> {
@@ -528,7 +771,7 @@ impl StateStore {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
-             PRAGMA cache_size = -4096;
+             PRAGMA cache_size = -1024;
              PRAGMA wal_autocheckpoint = 1000;
              PRAGMA temp_store = MEMORY;
 
@@ -542,6 +785,8 @@ impl StateStore {
                  mime_type TEXT NOT NULL,
                  content_hash TEXT NOT NULL UNIQUE,
                  payload BLOB NOT NULL,
+                 payload_len INTEGER,
+                 blob_file TEXT,
                  text_preview TEXT,
                  width INTEGER,
                  height INTEGER,
@@ -631,11 +876,16 @@ impl StateStore {
                  ON notification_rules(position ASC);",
         )?;
 
-        // Idempotent schema upgrade if `clipboard_entries` existed from an earlier schema without dimension columns.
+        // Idempotent schema upgrade if `clipboard_entries` existed from an earlier schema without dimension/blob columns.
+        self.ensure_column("clipboard_entries", "payload_len", "INTEGER")?;
+        self.ensure_column("clipboard_entries", "blob_file", "TEXT")?;
         self.ensure_column("clipboard_entries", "text_preview", "TEXT")?;
         self.ensure_column("clipboard_entries", "width", "INTEGER")?;
         self.ensure_column("clipboard_entries", "height", "INTEGER")?;
         self.ensure_column("color_swatches", "seq", "INTEGER NOT NULL DEFAULT 0")?;
+
+        self.migrate_inline_clipboard_blobs()?;
+        self.gc_orphan_blobs();
 
         Ok(())
     }
@@ -716,15 +966,37 @@ impl StateStore {
         let dims = sniff_image_dimensions(mime_type, payload);
         let width = dims.map(|(w, _)| i64::from(w));
         let height = dims.map(|(_, h)| i64::from(h));
+        let payload_len = payload.len() as i64;
+
+        let (inline_payload, blob_file): (&[u8], Option<String>) =
+            if self.blob_dir.is_some() && should_externalize_clipboard(mime_type, payload) {
+                let file_name = blob_filename_for_payload(content_hash, payload);
+                self.write_external_blob(&file_name, payload)?;
+                (&[][..], Some(file_name))
+            } else {
+                (payload, None)
+            };
 
         let tx = self.begin_immediate()?;
+        let prev_blob: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT blob_file FROM clipboard_entries WHERE content_hash = ?1",
+                params![content_hash],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+
         self.conn.execute(
             "INSERT INTO clipboard_entries
-                 (mime_type, content_hash, payload, text_preview, width, height, pinned, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
+                 (mime_type, content_hash, payload, payload_len, blob_file, text_preview, width, height, pinned, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)
              ON CONFLICT(content_hash) DO UPDATE SET
                  mime_type = excluded.mime_type,
                  payload = excluded.payload,
+                 payload_len = excluded.payload_len,
+                 blob_file = excluded.blob_file,
                  text_preview = excluded.text_preview,
                  width = excluded.width,
                  height = excluded.height,
@@ -732,7 +1004,9 @@ impl StateStore {
             params![
                 mime_type,
                 content_hash,
-                payload,
+                inline_payload,
+                payload_len,
+                blob_file.as_deref(),
                 preview,
                 width,
                 height,
@@ -740,7 +1014,7 @@ impl StateStore {
             ],
         )?;
 
-        self.prune_clipboard_ring(self.max_clipboard_entries)?;
+        let (_, pruned_blobs) = self.prune_clipboard_ring_in_tx(self.max_clipboard_entries)?;
 
         let id = self.conn.query_row(
             "SELECT id FROM clipboard_entries WHERE content_hash = ?1",
@@ -748,29 +1022,61 @@ impl StateStore {
             |r| r.get(0),
         )?;
         tx.commit()?;
+
+        let mut cleanup = pruned_blobs;
+        if let Some(old_blob) = prev_blob
+            && blob_file.as_deref() != Some(old_blob.as_str())
+        {
+            cleanup.push(old_blob);
+        }
+        self.remove_unreferenced_blobs(&cleanup);
         Ok(id)
     }
 
-    /// Prune oldest unpinned clipboard entries so total row count stays `<= max_entries`
-    /// (unless more than `max_entries` rows are explicitly pinned).
-    pub fn prune_clipboard_ring(&self, max_entries: usize) -> Result<usize, StoreError> {
+    fn prune_clipboard_ring_in_tx(
+        &self,
+        max_entries: usize,
+    ) -> Result<(usize, Vec<String>), StoreError> {
         let total: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM clipboard_entries", [], |r| r.get(0))?;
         let excess = total - (max_entries as i64);
         if excess <= 0 {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         }
-        let deleted = self.conn.execute(
-            "DELETE FROM clipboard_entries
-             WHERE id IN (
-                 SELECT id FROM clipboard_entries
+        let victims: Vec<(i64, Option<String>)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, blob_file FROM clipboard_entries
                  WHERE pinned = 0
                  ORDER BY updated_at_ms ASC, id ASC
-                 LIMIT ?1
-             )",
-            params![excess],
-        )?;
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![excess], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if victims.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        let mut deleted = 0usize;
+        let mut blobs = Vec::new();
+        for (id, blob) in victims {
+            deleted += self
+                .conn
+                .execute("DELETE FROM clipboard_entries WHERE id = ?1", params![id])?;
+            if let Some(b) = blob {
+                blobs.push(b);
+            }
+        }
+        Ok((deleted, blobs))
+    }
+
+    /// Prune oldest unpinned clipboard entries so total row count stays `<= max_entries`
+    /// (unless more than `max_entries` rows are explicitly pinned).
+    pub fn prune_clipboard_ring(&self, max_entries: usize) -> Result<usize, StoreError> {
+        let tx = self.begin_immediate()?;
+        let (deleted, blobs) = self.prune_clipboard_ring_in_tx(max_entries)?;
+        tx.commit()?;
+        self.remove_unreferenced_blobs(&blobs);
         Ok(deleted)
     }
 
@@ -785,34 +1091,73 @@ impl StateStore {
 
     /// Delete a single clipboard entry by `id`.
     pub fn delete_clipboard_entry(&self, id: i64) -> Result<bool, StoreError> {
+        let tx = self.begin_immediate()?;
+        let blob: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT blob_file FROM clipboard_entries WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
         let changed = self
             .conn
             .execute("DELETE FROM clipboard_entries WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        if let Some(b) = blob {
+            self.remove_unreferenced_blobs(&[b]);
+        }
         Ok(changed > 0)
     }
 
     /// Clear all unpinned clipboard items (preserving pinned entries).
     pub fn clear_unpinned_clipboard(&self) -> Result<usize, StoreError> {
-        Ok(self
+        let tx = self.begin_immediate()?;
+        let blobs: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT blob_file FROM clipboard_entries WHERE pinned = 0 AND blob_file IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let deleted = self
             .conn
-            .execute("DELETE FROM clipboard_entries WHERE pinned = 0", [])?)
+            .execute("DELETE FROM clipboard_entries WHERE pinned = 0", [])?;
+        tx.commit()?;
+        self.remove_unreferenced_blobs(&blobs);
+        Ok(deleted)
     }
 
     /// Wipe all clipboard entries (including pinned) when lock-wipe privacy policy requires full purge.
     pub fn wipe_all_clipboard(&self) -> Result<usize, StoreError> {
-        Ok(self.conn.execute("DELETE FROM clipboard_entries", [])?)
+        let tx = self.begin_immediate()?;
+        let blobs: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT blob_file FROM clipboard_entries WHERE blob_file IS NOT NULL")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let deleted = self.conn.execute("DELETE FROM clipboard_entries", [])?;
+        tx.commit()?;
+        self.remove_unreferenced_blobs(&blobs);
+        Ok(deleted)
     }
 
     /// Fetch most recent clipboard items (pinned first, then newest).
     pub fn recent_clipboard(&self, limit: usize) -> Result<Vec<ClipboardRow>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT id, mime_type, content_hash, payload, text_preview, width, height, pinned, updated_at_ms
-             FROM clipboard_entries
-             ORDER BY pinned DESC, updated_at_ms DESC, id DESC
-             LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit as i64], Self::map_clipboard_row)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+        let raw_rows: Vec<(ClipboardRow, Option<String>)> = {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, mime_type, content_hash, payload, text_preview, width, height, pinned, updated_at_ms, blob_file
+                 FROM clipboard_entries
+                 ORDER BY pinned DESC, updated_at_ms DESC, id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit as i64], Self::map_clipboard_row_with_blob)?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        self.hydrate_clipboard_rows(raw_rows)
     }
 
     fn clipboard_like_pattern(trimmed_query: &str) -> String {
@@ -833,25 +1178,31 @@ impl StateStore {
             return self.recent_clipboard(limit);
         }
         let pattern = Self::clipboard_like_pattern(trimmed);
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT id, mime_type, content_hash, payload, text_preview, width, height, pinned, updated_at_ms
-             FROM clipboard_entries
-             WHERE (text_preview IS NOT NULL AND text_preview LIKE ?1 ESCAPE '\\')
-                OR mime_type LIKE ?1 ESCAPE '\\'
-             ORDER BY pinned DESC, updated_at_ms DESC, id DESC
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![pattern, limit as i64], Self::map_clipboard_row)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+        let raw_rows: Vec<(ClipboardRow, Option<String>)> = {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, mime_type, content_hash, payload, text_preview, width, height, pinned, updated_at_ms, blob_file
+                 FROM clipboard_entries
+                 WHERE (text_preview IS NOT NULL AND text_preview LIKE ?1 ESCAPE '\\')
+                    OR mime_type LIKE ?1 ESCAPE '\\'
+                 ORDER BY pinned DESC, updated_at_ms DESC, id DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(
+                params![pattern, limit as i64],
+                Self::map_clipboard_row_with_blob,
+            )?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        self.hydrate_clipboard_rows(raw_rows)
     }
 
-    /// Fetch lightweight clipboard summaries (metadata + `LENGTH(payload)`) without loading BLOBs.
+    /// Fetch lightweight clipboard summaries (metadata + byte length) without loading BLOBs.
     pub fn recent_clipboard_summaries(
         &self,
         limit: usize,
     ) -> Result<Vec<ClipboardSummary>, StoreError> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, mime_type, content_hash, LENGTH(payload), text_preview, width, height, pinned, updated_at_ms
+            "SELECT id, mime_type, content_hash, COALESCE(payload_len, LENGTH(payload)), text_preview, width, height, pinned, updated_at_ms
              FROM clipboard_entries
              ORDER BY pinned DESC, updated_at_ms DESC, id DESC
              LIMIT ?1",
@@ -872,7 +1223,7 @@ impl StateStore {
         }
         let pattern = Self::clipboard_like_pattern(trimmed);
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, mime_type, content_hash, LENGTH(payload), text_preview, width, height, pinned, updated_at_ms
+            "SELECT id, mime_type, content_hash, COALESCE(payload_len, LENGTH(payload)), text_preview, width, height, pinned, updated_at_ms
              FROM clipboard_entries
              WHERE (text_preview IS NOT NULL AND text_preview LIKE ?1 ESCAPE '\\')
                 OR mime_type LIKE ?1 ESCAPE '\\'
@@ -892,15 +1243,34 @@ impl StateStore {
 
     /// Lazy-load the raw binary `payload` BLOB for a specific clipboard row ID.
     pub fn get_clipboard_payload(&self, id: i64) -> Result<Option<Vec<u8>>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT payload FROM clipboard_entries WHERE id = ?1")?;
-        let mut rows = stmt.query(params![id])?;
-        if let Some(row) = rows.next()? {
-            Ok(Some(row.get(0)?))
-        } else {
-            Ok(None)
+        let row_opt: Option<(Vec<u8>, Option<String>)> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT payload, blob_file FROM clipboard_entries WHERE id = ?1")?;
+            stmt.query_row(params![id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?
+        };
+        match row_opt {
+            Some((_inline, Some(blob_file))) => self.read_external_blob(&blob_file),
+            Some((inline, None)) => Ok(Some(inline)),
+            None => Ok(None),
         }
+    }
+
+    fn hydrate_clipboard_rows(
+        &self,
+        raw_rows: Vec<(ClipboardRow, Option<String>)>,
+    ) -> Result<Vec<ClipboardRow>, StoreError> {
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (mut row, blob_file) in raw_rows {
+            if let Some(fname) = blob_file
+                && let Some(bytes) = self.read_external_blob(&fname)?
+            {
+                row.payload = bytes;
+            }
+            out.push(row);
+        }
+        Ok(out)
     }
 
     fn map_clipboard_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardSummary> {
@@ -921,18 +1291,23 @@ impl StateStore {
         })
     }
 
-    fn map_clipboard_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardRow> {
-        Ok(ClipboardRow {
-            id: row.get(0)?,
-            mime_type: row.get(1)?,
-            content_hash: row.get(2)?,
-            payload: row.get(3)?,
-            text_preview: row.get(4)?,
-            width: row.get::<_, Option<i64>>(5)?.and_then(|v| u32::try_from(v).ok()),
-            height: row.get::<_, Option<i64>>(6)?.and_then(|v| u32::try_from(v).ok()),
-            pinned: row.get::<_, i64>(7)? != 0,
-            updated_at_ms: row.get(8)?,
-        })
+    fn map_clipboard_row_with_blob(
+        row: &rusqlite::Row<'_>,
+    ) -> rusqlite::Result<(ClipboardRow, Option<String>)> {
+        Ok((
+            ClipboardRow {
+                id: row.get(0)?,
+                mime_type: row.get(1)?,
+                content_hash: row.get(2)?,
+                payload: row.get(3)?,
+                text_preview: row.get(4)?,
+                width: row.get::<_, Option<i64>>(5)?.and_then(|v| u32::try_from(v).ok()),
+                height: row.get::<_, Option<i64>>(6)?.and_then(|v| u32::try_from(v).ok()),
+                pinned: row.get::<_, i64>(7)? != 0,
+                updated_at_ms: row.get(8)?,
+            },
+            row.get(9)?,
+        ))
     }
 
     /// Persist a notification in the `notifications` archive and return its SQLite row ID.
@@ -1555,9 +1930,11 @@ mod tests {
         drop(store_b);
 
         drop(store);
+        let _ = std::fs::remove_dir_all(clipboard_blob_dir_for_db(&path));
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+        let _ = std::fs::remove_file(format!("{}.pre-phase0.bak", path.display()));
     }
 
     #[test]
@@ -1595,7 +1972,7 @@ mod tests {
 
         // Hot queries use covering indexes with zero TEMP B-TREE ORDER BY sorts
         for sql in [
-            "EXPLAIN QUERY PLAN SELECT id, mime_type, content_hash, LENGTH(payload), text_preview, width, height, pinned, updated_at_ms FROM clipboard_entries ORDER BY pinned DESC, updated_at_ms DESC, id DESC LIMIT 10",
+            "EXPLAIN QUERY PLAN SELECT id, mime_type, content_hash, COALESCE(payload_len, LENGTH(payload)), text_preview, width, height, pinned, updated_at_ms FROM clipboard_entries ORDER BY pinned DESC, updated_at_ms DESC, id DESC LIMIT 10",
             "EXPLAIN QUERY PLAN SELECT id, external_id, app_name, app_icon, summary, body, category, urgency, actions_json, timestamp_ms, is_read FROM notifications ORDER BY timestamp_ms DESC, id DESC LIMIT 10",
             "EXPLAIN QUERY PLAN SELECT id, external_id, app_name, app_icon, summary, body, category, urgency, actions_json, timestamp_ms, is_read FROM notifications WHERE is_read = 0 ORDER BY timestamp_ms DESC, id DESC LIMIT 10",
             "EXPLAIN QUERY PLAN SELECT id, conversation_id, role, content, created_at_ms FROM ai_messages WHERE conversation_id = 'c1' ORDER BY id ASC",
@@ -1626,7 +2003,7 @@ mod tests {
             .conn
             .query_row("PRAGMA cache_size;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(cache_size, -4096);
+        assert_eq!(cache_size, -1024);
         let wal_auto: i64 = store
             .conn
             .query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))
@@ -1656,5 +2033,121 @@ mod tests {
         assert_eq!(total, MAX_NOTIFICATION_ENTRIES as i64);
         let latest = store.list_notifications(1, false).unwrap();
         assert_eq!(latest[0].summary, "s-519");
+    }
+
+    #[test]
+    fn wal_clipboard_blob_migration_creates_backup_preserves_not_null_and_cleans_blobs() {
+        let dir = std::env::temp_dir().join(format!(
+            "selandia-blob-mig-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("shell.db");
+
+        // 1. Seed a legacy pre-Phase-0 SQLite database with inline large image & text blobs.
+        let mut legacy_img = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        legacy_img.extend_from_slice(&13_u32.to_be_bytes());
+        legacy_img.extend_from_slice(b"IHDR");
+        legacy_img.extend_from_slice(&1920_u32.to_be_bytes());
+        legacy_img.extend_from_slice(&1080_u32.to_be_bytes());
+        legacy_img.resize(128 * 1024, 0x5A);
+        let legacy_hash = sha256_hex(&legacy_img);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE clipboard_entries (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     mime_type TEXT NOT NULL,
+                     content_hash TEXT NOT NULL UNIQUE,
+                     payload BLOB NOT NULL,
+                     text_preview TEXT,
+                     width INTEGER,
+                     height INTEGER,
+                     pinned INTEGER NOT NULL DEFAULT 0,
+                     updated_at_ms INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO clipboard_entries
+                     (mime_type, content_hash, payload, text_preview, width, height, pinned, updated_at_ms)
+                 VALUES ('image/png', ?1, ?2, NULL, 1920, 1080, 0, 1000)",
+                params![&legacy_hash, &legacy_img],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO clipboard_entries
+                     (mime_type, content_hash, payload, text_preview, width, height, pinned, updated_at_ms)
+                 VALUES ('text/plain', ?1, ?2, 'hello', NULL, NULL, 1, 900)",
+                params![sha256_hex(b"hello"), &b"hello"[..]],
+            )
+            .unwrap();
+        }
+        let legacy_size = std::fs::metadata(&db_path).unwrap().len();
+
+        // 2. Opening with StateStore::open_wal must back up, externalize, preserve NOT NULL, and VACUUM.
+        let store = StateStore::open_wal(&db_path).expect("open & migrate WAL db");
+        let bak_path = PathBuf::from(format!("{}.pre-phase0.bak", db_path.display()));
+        assert!(bak_path.is_file(), "pre-phase0 backup must be created");
+        let blob_dir = store.clipboard_blob_dir().unwrap().to_path_buf();
+        let expected_blob = blob_dir.join(format!("{legacy_hash}.blob"));
+        assert!(expected_blob.is_file(), "migrated image blob must exist on disk");
+
+        // Verify inline payload column is empty BLOB (NOT NULL) and file shrank markedly.
+        let (inline_len, stored_len, is_null): (i64, i64, i64) = store
+            .conn
+            .query_row(
+                "SELECT LENGTH(payload), payload_len, payload IS NULL FROM clipboard_entries WHERE content_hash = ?1",
+                params![&legacy_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(is_null, 0, "payload column must remain NOT NULL");
+        assert_eq!(inline_len, 0, "externalized row must clear inline payload bytes");
+        assert_eq!(stored_len, legacy_img.len() as i64);
+
+        let migrated_size = std::fs::metadata(&db_path).unwrap().len();
+        assert!(
+            migrated_size < legacy_size,
+            "VACUUM must shrink migrated db ({migrated_size} < {legacy_size})"
+        );
+
+        // API compatibility: summary payload_len and lazy payload read return original bytes.
+        let summaries = store.recent_clipboard_summaries(10).unwrap();
+        assert_eq!(summaries.len(), 2);
+        let img_summary = summaries
+            .iter()
+            .find(|s| s.content_hash == legacy_hash)
+            .unwrap();
+        assert_eq!(img_summary.payload_len, legacy_img.len());
+        assert_eq!(
+            store.get_clipboard_payload(img_summary.id).unwrap().as_deref(),
+            Some(legacy_img.as_slice())
+        );
+
+        // 3. Clearing unpinned must unlink the unpinned image blob while keeping pinned text.
+        assert_eq!(store.clear_unpinned_clipboard().unwrap(), 1);
+        assert!(
+            !expected_blob.exists(),
+            "cleared unpinned clipboard entry must unlink its external blob file"
+        );
+
+        // 4. Plant an orphan blob file and verify reopening triggers orphan GC cleanly.
+        let orphan_hash = sha256_hex(b"orphan-blob");
+        let orphan_path = blob_dir.join(format!("{orphan_hash}.blob"));
+        std::fs::write(&orphan_path, b"stale").unwrap();
+        assert!(orphan_path.is_file());
+        drop(store);
+
+        let _reopened = StateStore::open_wal(&db_path).unwrap();
+        assert!(!orphan_path.exists(), "orphan blob must be GC'd on reopen");
+        drop(_reopened);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -98,9 +98,9 @@ impl CssCacheKey {
     }
 }
 
-pub(super) const MAX_DYNAMIC_CSS_CACHE_ENTRIES: usize = 4;
+pub(super) const MAX_DYNAMIC_CSS_CACHE_ENTRIES: usize = 2;
 
-pub(super) fn trim_allocator_memory() {
+pub(crate) fn trim_allocator_memory() {
     // SAFETY: `malloc_trim(0)` is standard thread-safe glibc heap trimming on Arch Linux.
     unsafe {
         let _ = libc::malloc_trim(0);
@@ -376,17 +376,26 @@ impl ShellCoordinator {
             let rm = resolved.reduced_motion;
             let mut reparsed_dynamic = false;
             let next_provider = if !explicit_empty_reload
-                && let Some(cached) = self.css_cache.get(&cache_key)
+                && let Some(cached) = self.css_cache.get(&cache_key).cloned()
             {
-                cached.clone()
+                if let Some(pos) = self.dynamic_css_order.iter().position(|k| k == &cache_key) {
+                    self.dynamic_css_order.remove(pos);
+                }
+                self.dynamic_css_order.push_back(cache_key);
+                cached
             } else {
                 reparsed_dynamic = true;
-                while self.dynamic_css_order.len() >= MAX_DYNAMIC_CSS_CACHE_ENTRIES {
-                    let Some(oldest_k) = self.dynamic_css_order.pop_front() else {
+                let active_k = CssCacheKey::from_theme(&self.model.theme);
+                while self.css_cache.len() >= MAX_DYNAMIC_CSS_CACHE_ENTRIES {
+                    let evict_idx = self
+                        .dynamic_css_order
+                        .iter()
+                        .position(|k| *k != active_k && *k != cache_key)
+                        .or_else(|| self.dynamic_css_order.iter().position(|k| *k != cache_key));
+                    let Some(idx) = evict_idx else {
                         break;
                     };
-                    let active_k = CssCacheKey::from_theme(&self.model.theme);
-                    if oldest_k != active_k && oldest_k != cache_key {
+                    if let Some(oldest_k) = self.dynamic_css_order.remove(idx) {
                         self.css_cache.remove(&oldest_k);
                     }
                 }
@@ -403,6 +412,9 @@ impl ShellCoordinator {
                 });
                 prov.load_from_string(&generate_shell_gtk4_css(&resolved));
                 self.css_cache.insert(cache_key.clone(), prov.clone());
+                if let Some(pos) = self.dynamic_css_order.iter().position(|k| k == &cache_key) {
+                    self.dynamic_css_order.remove(pos);
+                }
                 self.dynamic_css_order.push_back(cache_key);
                 prov
             };

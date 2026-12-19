@@ -699,26 +699,17 @@ impl OutputSurfaceRenderer {
         // SAFETY: `egl_surface` was just created on `egl.display`.
         unsafe { egl.make_current(egl_surface)? };
 
-        // SAFETY: EGL context is now current.
-        let (prev_target, curr_target) = unsafe {
-            let prev = RenderTarget::create(w, h)?;
-            let curr = match RenderTarget::create(w, h) {
-                Ok(c) => c,
-                Err(err) => {
-                    let mut prev = prev;
-                    prev.destroy();
-                    return Err(err);
-                }
-            };
-            (Some(prev), Some(curr))
-        };
+        // SAFETY: EGL context is now current. Allocate only `curr_target` initially; `prev_target`
+        // is allocated lazily only during an active crossfade and released immediately afterwards
+        // (saving a full 4K 32 MiB offscreen FBO in steady state).
+        let curr_target = unsafe { Some(RenderTarget::create(w, h)?) };
 
         Ok(Self {
             wl_egl_window,
             egl_surface,
             width: w,
             height: h,
-            prev_target,
+            prev_target: None,
             curr_target,
             has_prev_frame: false,
             has_curr_frame: false,
@@ -740,6 +731,23 @@ impl OutputSurfaceRenderer {
 
     pub fn has_prev_frame(&self) -> bool {
         self.has_prev_frame
+    }
+
+    pub fn has_prev_target(&self) -> bool {
+        self.prev_target.is_some()
+    }
+
+    /// Release the offscreen `prev_target` FBO once crossfade completes so steady-state static
+    /// or video playback does not retain an unused full-resolution GPU framebuffer.
+    pub fn release_previous_target(&mut self, egl: &mut EglState) {
+        self.has_prev_frame = false;
+        if let Some(mut prev) = self.prev_target.take()
+            && self.egl_surface != egl::EGL_NO_SURFACE
+            && unsafe { egl.make_current(self.egl_surface) }.is_ok()
+        {
+            // SAFETY: Context is current; destroying owned offscreen FBO + texture.
+            unsafe { prev.destroy() };
+        }
     }
 
     /// Resize the Wayland EGL window and offscreen FBO targets when logical size or fractional scale changes.
@@ -777,17 +785,25 @@ impl OutputSurfaceRenderer {
         if !self.has_curr_frame {
             return Ok(false);
         }
-        std::mem::swap(&mut self.prev_target, &mut self.curr_target);
-        self.has_prev_frame = true;
-        self.has_curr_frame = false;
-
         // SAFETY: `self.egl_surface` is a valid EGLSurface owned by `self`.
         unsafe { egl.make_current(self.egl_surface)? };
-        if let Some(ref mut curr) = self.curr_target {
-            // SAFETY: EGL context is current.
-            unsafe { curr.ensure_size(self.width, self.height)? };
-        }
-        Ok(true)
+
+        let recycled_curr = match self.prev_target.take() {
+            Some(mut prev) => {
+                // SAFETY: EGL context is current.
+                unsafe { prev.ensure_size(self.width, self.height)? };
+                prev
+            }
+            None => {
+                // SAFETY: EGL context is current.
+                unsafe { RenderTarget::create(self.width, self.height)? }
+            }
+        };
+        let old_curr = self.curr_target.replace(recycled_curr);
+        self.prev_target = old_curr;
+        self.has_prev_frame = self.prev_target.is_some();
+        self.has_curr_frame = false;
+        Ok(self.has_prev_frame)
     }
 
     /// Restore `prev_target` back to `curr_target` if an incoming media transition fails.

@@ -66,7 +66,7 @@ pub struct OmniRaySurface {
     locale: Rc<Cell<UiLocale>>,
     tex_cache: Rc<RefCell<TextureLruCache>>,
     app_icon_cache: Rc<RefCell<BoundedIconCache<gdk4::Texture>>>,
-    failed_app_icons: RefCell<HashSet<String>>,
+    failed_app_icons: Rc<RefCell<HashSet<String>>>,
     known_app_icons: Rc<RefCell<HashSet<String>>>,
     preview_debounce_timer: Rc<RefCell<Option<glib::SourceId>>>,
     last_render_key: RefCell<Option<(OmniMode, String, u64, UiLocale)>>,
@@ -728,7 +728,7 @@ impl OmniRaySurface {
             locale,
             tex_cache,
             app_icon_cache,
-            failed_app_icons: RefCell::new(HashSet::new()),
+            failed_app_icons: Rc::new(RefCell::new(HashSet::new())),
             known_app_icons,
             preview_debounce_timer,
             last_render_key: RefCell::new(None),
@@ -811,9 +811,6 @@ impl OmniRaySurface {
         let Some(display) = gdk4::Display::default() else {
             return;
         };
-        let Some(renderer) = self.window.renderer() else {
-            return;
-        };
         let theme = gtk4::IconTheme::for_display(&display);
         let mut cache = self.app_icon_cache.borrow_mut();
         let mut failed = self.failed_app_icons.borrow_mut();
@@ -831,7 +828,7 @@ impl OmniRaySurface {
             {
                 continue;
             }
-            if let Some(tex) = rasterize_app_icon_texture(&theme, &renderer, icon_name) {
+            if let Some(tex) = rasterize_app_icon_texture(&theme, icon_name) {
                 cache.insert(icon_name.to_string(), tex);
             } else if failed.len() < 512 {
                 failed.insert(icon_name.to_string());
@@ -839,9 +836,78 @@ impl OmniRaySurface {
         }
     }
 
+    /// Lazily rasterize at most a tiny slice of icons per GLib idle tick so first-open
+    /// `refresh_results` never stalls the GTK4 main loop decoding dozens of SVGs synchronously.
+    fn schedule_lazy_icons_for_items(&self, items: &[OmniItem]) {
+        let mut missing: Vec<String> = Vec::new();
+        {
+            let cache = self.app_icon_cache.borrow();
+            if cache.len() >= APP_ICON_CACHE_CAP {
+                return;
+            }
+            let failed = self.failed_app_icons.borrow();
+            let mut seen: HashSet<&str> = HashSet::new();
+            for item in items {
+                let OmniItem::App(app) = item else {
+                    continue;
+                };
+                let Some(icon_name) = app.icon.as_deref() else {
+                    continue;
+                };
+                if icon_name.is_empty()
+                    || icon_name.ends_with("-symbolic")
+                    || cache.contains_key(icon_name)
+                    || failed.contains(icon_name)
+                    || !seen.insert(icon_name)
+                {
+                    continue;
+                }
+                missing.push(icon_name.to_string());
+                if cache.len() + missing.len() >= APP_ICON_CACHE_CAP {
+                    break;
+                }
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        let mut queue = std::collections::VecDeque::from(missing);
+        let cache_rc = Rc::clone(&self.app_icon_cache);
+        let failed_rc = Rc::clone(&self.failed_app_icons);
+        glib::idle_add_local(move || {
+            let Some(display) = gdk4::Display::default() else {
+                return glib::ControlFlow::Break;
+            };
+            let theme = gtk4::IconTheme::for_display(&display);
+            let mut cache = cache_rc.borrow_mut();
+            let mut failed = failed_rc.borrow_mut();
+            for _ in 0..2 {
+                if cache.len() >= APP_ICON_CACHE_CAP {
+                    return glib::ControlFlow::Break;
+                }
+                let Some(icon_name) = queue.pop_front() else {
+                    return glib::ControlFlow::Break;
+                };
+                if cache.contains_key(&icon_name) || failed.contains(&icon_name) {
+                    continue;
+                }
+                if let Some(tex) = rasterize_app_icon_texture(&theme, &icon_name) {
+                    cache.insert(icon_name, tex);
+                } else if failed.len() < 512 {
+                    failed.insert(icon_name);
+                }
+            }
+            if queue.is_empty() || cache.len() >= APP_ICON_CACHE_CAP {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
     /// Synchronize cached desktop app icons when `DesktopAppsUpdated` arrives dynamically
-    /// (e.g. after `pacman -S` / Flatpak install/removal), pruning uninstalled icons and
-    /// prewarming newly added apps while remaining strictly bounded at `APP_ICON_CACHE_CAP`.
+    /// (e.g. after `pacman -S` / Flatpak install/removal), pruning uninstalled icons without
+    /// eagerly rasterizing icons offscreen before Omni-Ray is opened.
     pub(crate) fn sync_desktop_apps_icons(&self, apps: &[DesktopAppEntry]) {
         let mut active_set: HashSet<&str> = HashSet::new();
         let mut active_ordered: Vec<&str> = Vec::new();
@@ -855,51 +921,19 @@ impl OmniRaySurface {
             }
         }
 
-        let newly_added: Vec<String> = {
+        {
             let mut known = self.known_app_icons.borrow_mut();
-            let added: Vec<String> = active_ordered
-                .iter()
-                .filter(|k| !known.contains(**k))
-                .map(|k| (*k).to_string())
-                .collect();
             known.clear();
             for k in &active_ordered {
                 known.insert((*k).to_string());
             }
-            added
-        };
+        }
 
         {
             let mut cache = self.app_icon_cache.borrow_mut();
             let mut failed = self.failed_app_icons.borrow_mut();
             cache.retain_active(&active_set);
             failed.retain(|k| active_set.contains(k.as_str()));
-            if let Some(display) = gdk4::Display::default()
-                && let Some(renderer) = self.window.renderer()
-            {
-                let theme = gtk4::IconTheme::for_display(&display);
-                for icon_name in newly_added.iter().take(APP_ICON_CACHE_CAP) {
-                    failed.remove(icon_name);
-                    if !cache.contains_key(icon_name) {
-                        if let Some(tex) = rasterize_app_icon_texture(&theme, &renderer, icon_name)
-                        {
-                            cache.insert(icon_name.clone(), tex);
-                        } else if failed.len() < 512 {
-                            failed.insert(icon_name.clone());
-                        }
-                    }
-                }
-                for icon_name in active_ordered {
-                    if cache.len() >= APP_ICON_CACHE_CAP {
-                        break;
-                    }
-                    if !cache.contains_key(icon_name)
-                        && let Some(tex) = rasterize_app_icon_texture(&theme, &renderer, icon_name)
-                    {
-                        cache.insert(icon_name.to_string(), tex);
-                    }
-                }
-            }
         }
         self.invalidate_render_cache();
     }
@@ -1035,6 +1069,7 @@ impl OmniRaySurface {
         *self.last_render_key.borrow_mut() = Some(next_key);
 
         let next_items = build_omni_items(model, active_mode, q_str);
+        self.schedule_lazy_icons_for_items(&next_items);
         let now_ms = now_epoch_ms();
         let app_icons = self.app_icon_cache.borrow();
         populate_omni_listbox(
@@ -1641,15 +1676,16 @@ mod tests {
         assert_eq!(cache.get("app-0"), Some(&999));
         assert_eq!(cache.get("app-1"), None);
 
-        let active_refs: Vec<String> = (128..APP_ICON_CACHE_CAP)
+        let half = APP_ICON_CACHE_CAP / 2;
+        let active_refs: Vec<String> = (half..APP_ICON_CACHE_CAP)
             .map(|i| format!("app-{i}"))
             .chain(std::iter::once("new-arch-app".to_string()))
             .collect();
         let active_set: HashSet<&str> = active_refs.iter().map(String::as_str).collect();
         cache.retain_active(&active_set);
-        assert_eq!(cache.len(), 129);
+        assert_eq!(cache.len(), (APP_ICON_CACHE_CAP - half) + 1);
         assert!(cache.get("app-2").is_none());
-        assert_eq!(cache.get("app-128"), Some(&128));
+        assert_eq!(cache.get(&format!("app-{half}")), Some(&half));
         assert_eq!(cache.get("new-arch-app"), Some(&42));
     }
 }

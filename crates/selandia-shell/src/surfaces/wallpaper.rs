@@ -24,7 +24,7 @@ use crate::state::ShellModel;
 use crate::surfaces::init_layer_window;
 use crate::wayland_bridge::install_click_through_guard;
 
-const MAX_WALLPAPER_CACHE: usize = 2;
+const MAX_WALLPAPER_CACHE: usize = 1;
 
 mod imp {
     use super::*;

@@ -32,6 +32,8 @@ mod surfaces_lifecycle;
 mod theme_engine;
 mod ui_events;
 
+pub(crate) use theme_engine::trim_allocator_memory;
+
 #[cfg(test)]
 mod tests;
 
@@ -42,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use gtk4_layer_shell::KeyboardMode;
-use selandia_design::{ColorMode, all_presets, generate_shell_gtk4_css};
+use selandia_design::generate_shell_gtk4_css;
 use selandia_ipc::{DaemonEvent, MonkeyProbeReport};
 use selandia_sys::{BrightnessBackend, ProcessHealth};
 use tokio::sync::{broadcast, mpsc};
@@ -141,52 +143,31 @@ impl ShellCoordinator {
         }
         let css_errors: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let mut css_cache: HashMap<CssCacheKey, gtk4::CssProvider> =
-            HashMap::with_capacity(all_presets().len() * 2);
-
-        for preset in all_presets() {
-            for dark in [true, false] {
-                let mode = if dark {
-                    ColorMode::Dark
-                } else {
-                    ColorMode::Light
-                };
-                let resolved =
-                    preset.resolve(mode, model.theme.eye_care, model.theme.reduced_motion);
-                let sheet = generate_shell_gtk4_css(&resolved);
-                let prov = gtk4::CssProvider::new();
-                let errs_clone = Rc::clone(&css_errors);
-                let pid = preset.id.to_string();
-                let eye = model.theme.eye_care;
-                let rm = model.theme.reduced_motion;
-                prov.connect_parsing_error(move |_, section, err| {
-                    errs_clone.borrow_mut().push(format!(
-                        "CSS parse error in {pid} (dark={dark}, eye={eye:?}, reduced={rm}) lines {}..{}: {}",
-                        section.start_location().lines() + 1,
-                        section.end_location().lines() + 1,
-                        err
-                    ));
-                });
-                prov.load_from_string(&sheet);
-                css_cache.insert(CssCacheKey::from_theme(&resolved), prov);
-            }
-        }
+            HashMap::with_capacity(theme_engine::MAX_DYNAMIC_CSS_CACHE_ENTRIES + 1);
+        let mut dynamic_css_order: VecDeque<CssCacheKey> =
+            VecDeque::with_capacity(theme_engine::MAX_DYNAMIC_CSS_CACHE_ENTRIES + 1);
 
         let active_key = CssCacheKey::from_theme(&model.theme);
-        let css_provider = css_cache.get(&active_key).cloned().unwrap_or_else(|| {
+        let css_provider = {
             let prov = gtk4::CssProvider::new();
             let errs_clone = Rc::clone(&css_errors);
+            let pid = model.theme.preset_id.clone();
+            let dark = model.theme.mode.is_dark();
+            let eye = model.theme.eye_care;
+            let rm = model.theme.reduced_motion;
             prov.connect_parsing_error(move |_, section, err| {
                 errs_clone.borrow_mut().push(format!(
-                    "CSS parse error lines {}..{}: {}",
+                    "CSS parse error in {pid} (dark={dark}, eye={eye:?}, reduced={rm}) lines {}..{}: {}",
                     section.start_location().lines() + 1,
                     section.end_location().lines() + 1,
                     err
                 ));
             });
             prov.load_from_string(&generate_shell_gtk4_css(&model.theme));
-            css_cache.insert(active_key, prov.clone());
+            css_cache.insert(active_key.clone(), prov.clone());
+            dynamic_css_order.push_back(active_key);
             prov
-        });
+        };
 
         if let Some(display) = gdk4::Display::default() {
             gtk4::style_context_add_provider_for_display(
@@ -212,20 +193,6 @@ impl ShellCoordinator {
         let power = PowerOverlaySurface::new(app, &model, ui_tx.clone());
         let polkit = PolkitDialogSurface::new(app, &model, ui_tx);
 
-        omniray.refresh_results(&model);
-        for win in [
-            &quick_deck.window,
-            &omniray.window,
-            &notif_drawer.window,
-            &ai_drawer.window,
-            &toast.window,
-            &osd.window,
-            &power.window,
-            &polkit.window,
-        ] {
-            WidgetExt::realize(win);
-        }
-
         wallpaper.window.set_visible(true);
         rail.set_rail_visible(model.snapshot.rail_visible);
 
@@ -235,9 +202,7 @@ impl ShellCoordinator {
             css_provider,
             applied_display_css_provider,
             css_cache,
-            dynamic_css_order: VecDeque::with_capacity(
-                theme_engine::MAX_DYNAMIC_CSS_CACHE_ENTRIES + 1,
-            ),
+            dynamic_css_order,
             css_errors,
             last_theme_css_swap: None,
             css_apply_timer: None,

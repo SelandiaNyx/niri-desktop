@@ -24,7 +24,7 @@
 ### 1.2 原生 Wayland 与系统能力矩阵
 | 桌面子系统 | 原生 Rust 实现模块 | 核心技术规格 |
 | :--- | :--- | :--- |
-| 空间侧栏、快捷面板、OSD、电源、Polkit | `selandia-shell` | `gtk4-layer-shell` 1.3、`Crossfade` 零重分配表面预热、帧时钟安全延迟退隐 (`pending_unmaps`)、`KeyboardMode::Exclusive`、**Quick Deck 一键深跳 Studio 卡片**与 `0×0` 点击穿透 OSD |
+| 空间侧栏、快捷面板、OSD、电源、Polkit | `selandia-shell` | `gtk4-layer-shell`（无冗余 `libadwaita`）、惰性 `LRU(2)` CSS 缓存、无启动预热按需构建、帧时钟安全延迟退隐 (`pending_unmaps`) + `350ms` `unrealize`/`malloc_trim(0)` 显存回收、`KeyboardMode::Exclusive`、**Quick Deck 一键深跳 Studio 卡片**与 `0×0` 点击穿透 OSD |
 | 启动器、窗口直达、速算、`>` 命令面板与剪贴板 | `selandia-shell` (**Omni-Ray**) | `760×480` 双栏虚拟化列表、20 秒 `.desktop` 热刷新、`BoundedIconCache` (256 上限)、数学/单位换算、OKLCH 色卡、自动粘贴，以及 **`>` 命令与设置面板（86/86 Studio 卡片 + 14 项即时 OS 动作）** |
 | AI 助手侧栏 (`Super+A`) | `selandia-shell` & `selandia-sys::ai` | `420px` 贴边图层抽屉、SQLite WAL 多轮会话、SSRF 防护、OpenAI/Gemini/DeepSeek/Ollama 流式输出，以及 **离主线程零 PII 脱敏硬件诊断上下文芯片** |
 | D-Bus 通知中心、规则引擎与月历抽屉 | `selandia-shell` & `selandia-sys` | `org.freedesktop.Notifications`、SwayNC 兼容正则/紧急度过滤、`Ctrl+F` 实时检索与全键盘导航 (`j/k/d/c/Esc`) |
@@ -97,7 +97,7 @@ Selandia's Niri/
 ├── tools/                 # lib-gpu-topology.sh (共享 PCI GPU 拓扑分类库)、niri-render-guard.sh (通用 PCI 拓扑守护) 与 system_optimize.sh (包清理审计)
 ├── packages.txt           # 纯 Arch 官方仓库依赖清单（46 个核心必需包 + 36 条 # bootstrap 套装注释，0 必需 AUR 包）
 ├── bootstrap.sh           # 一键从零部署引导器（最小 Arch -> 自动探测驱动 + /etc/systemd/zram-generator.conf.d/50-selandia.conf + 完整桌面 + Studio）
-├── control.sh             # 桌面生命周期管理脚本 (bootstrap/install/repair/build/update/status/doctor/check/uninstall/print-sudo-cleanup/print-cutover)
+├── control.sh             # 桌面生命周期管理脚本 (bootstrap/install/repair/build/update/status/doctor/check/clean-cache/uninstall/print-sudo-cleanup/print-cutover)
 ├── install.sh             # 兼容安装入口（转发至 control.sh）
 └── check.sh               # 全量校验门禁 (--config / --tests / all；覆盖 10 个 shell 脚本与 hostile-path systemd 渲染校验)
 ```
@@ -122,7 +122,8 @@ Selandia's Niri/
 ./control.sh repair               # install 的等价修复别名（重建链接与用户单元并刷新渲染守护）
 ./control.sh build                # 仅编译 cargo build --workspace --release 并更新 ~/.local/bin 软链接
 ./control.sh status               # 只读审计 Arch 依赖包、全部 8 个原生二进制、配置软链接、systemd 与系统级 cutover 状态
-./control.sh check                # 运行完整自检 (niri validate + 键位去重 + 10 脚本 shellcheck + hostile-path systemd-analyze + clippy + 592 tests + 7 端 self-test)
+./control.sh check                # 运行完整自检 (niri validate + 键位去重 + 10 脚本 shellcheck + hostile-path systemd-analyze + clippy + 594 tests + 7 端 self-test)
+./control.sh clean-cache          # 清理过期 Cargo 调试构建缓存（优先 cargo-sweep --time 14，未装则安全清理 target/debug 并严格保留 target/release）
 ./control.sh print-cutover        # 只读核查可选系统级文件（greetd / udev RGB / THP tmpfiles / snapper drop-in + ZRAM 50-selandia.conf / sysctl / BT Experimental）并输出手动 sudo 指引
 ./control.sh print-sudo-cleanup   # 检查逆向依赖并输出精确的 sudo pacman -Rn 清理命令（绝不自动执行 sudo）
 ./control.sh uninstall --dry-run  # 预览卸载与备份恢复计划
@@ -185,8 +186,8 @@ Selandia's Niri/
 
 ```bash
 ./check.sh --config   # 校验 niri/config.kdl（含无本地文件全新克隆）& preview.kdl & niri-greeter.kdl、FileChooser=gtk;、5/5 悬浮岛规则对等、键位去重、0 Python、10 脚本 shellcheck 零警告、hostile-path systemd-analyze 及无损脚本自检矩阵
-./check.sh --tests    # RUSTFLAGS="-D warnings" cargo clippy + 12-crate 全工作区 592 项测试 + 全部 7 个原生组件 --self-test
+./check.sh --tests    # cargo clippy -D warnings + 12-crate 全工作区 594 项测试 + 全部 7 个原生组件 --self-test
 ./check.sh            # 全量配置 + 编译测试 + 27 项核心运行 CLI 工具与 12 个官方运行包 + 当前活跃 Niri 会话健康检查
 ```
 
-在隔离嵌套 `niri --config niri/preview.kdl` 与私有 `dbus-daemon --session` 沙箱中，模块化 10 子模块 `selandia-ctl monkey`（`crates/selandia-ctl/src/monkey/`）执行确定性 `Xoshiro256**` 5 阶段混沌压测：覆盖高频图层翻转、8 客户端并发 RPC 与 **Stage 1B（`24` 项畸形 IPC 帧头/尾随字节模糊探测 + `22` 项 `OpenStudioCard` 参数校验探测）**、真实 Wayland `zwp_virtual_keyboard_v1` 硬件键码门禁（含 Stage 2 Omni-Ray 逐级 `Esc` 校验与 `AxisSource::Wheel` 滚轮注入）及 OSD/Toast 零抢焦点校验、`120 × rounds` 条畸形 D-Bus 通知洪峰与 4 项 `SNI`+`DBusMenu` 系统托盘注册/断连自动回收、`56 × rounds` 组二进制/损坏图像/2MiB 剪贴板模糊注入，以及 **Stage 5A（`FloatingIslands <-> UnifiedSpine` × 4 `DockEdge` × `show_telemetry`）**、中英双语和 18 套预设 × 深浅（`36` 态）热切换与 RSS/FD 泄漏门禁。基准 `d995301` 3 轮实测：`3821 ops / 3619 ms`、`p50=90 us`、`p99=2.81 ms`、`max=12.00 ms`、`RSS delta=+6,868 KiB`、`FD delta=-4`、`0` GTK/Niri 警告。详见 [docs/MAINTENANCE.md](docs/MAINTENANCE.md) 与 [VALIDATION.md](VALIDATION.md)。
+在隔离嵌套 `niri --config niri/preview.kdl` 与私有 `dbus-daemon --session` 沙箱中，模块化 10 子模块 `selandia-ctl monkey`（`crates/selandia-ctl/src/monkey/`）执行确定性 `Xoshiro256**` 5 阶段混沌压测：覆盖高频图层翻转、8 客户端并发 RPC 与 **Stage 1B（`24` 项畸形 IPC 帧头/尾随字节模糊探测 + `22` 项 `OpenStudioCard` 参数校验探测）**、真实 Wayland `zwp_virtual_keyboard_v1` 硬件键码门禁（含 Stage 2 Omni-Ray 逐级 `Esc` 校验与 `AxisSource::Wheel` 滚轮注入）及 OSD/Toast 零抢焦点校验、`120 × rounds` 条畸形 D-Bus 通知洪峰与 4 项 `SNI`+`DBusMenu` 系统托盘注册/断连自动回收、`56 × rounds` 组二进制/损坏图像/2MiB 剪贴板模糊注入，以及 **Stage 5A（`FloatingIslands <-> UnifiedSpine` × 4 `DockEdge` × `show_telemetry`）**、中英双语和 18 套预设 × 深浅（`36` 态）热切换与 `wait_for_reclaim_settled` 回收稳态 RSS/FD 泄漏门禁。Phase 0 3 轮隔离冷启实测：`3822 ops / 6936 ms`、`p50=86 us`、`p95=1.34 ms`、`p99=2.32 ms`、`max=16.94 ms`、`RSS delta=+16,060 KiB`、`FD delta=+3`、`0` GTK/Niri 警告。详见 [docs/MAINTENANCE.md](docs/MAINTENANCE.md) 与 [VALIDATION.md](VALIDATION.md)。

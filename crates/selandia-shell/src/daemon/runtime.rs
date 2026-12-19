@@ -596,7 +596,11 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
             if let Some(mut rx_ipc) = ipc_rx_c.borrow_mut().take() {
                 let coord_ipc = Rc::clone(&coord);
                 glib::MainContext::default().spawn_local(async move {
-                    prewarm_overlay_surfaces_async(&coord_ipc).await;
+                    if std::env::var_os("SELANDIA_PREWARM_OVERLAYS")
+                        .is_some_and(|v| v == "1")
+                    {
+                        prewarm_overlay_surfaces_async(&coord_ipc).await;
+                    }
                     let mut batch = 0u8;
                     while let Some(call) = rx_ipc.recv().await {
                         let resp = match std::panic::catch_unwind(

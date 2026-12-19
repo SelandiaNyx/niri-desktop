@@ -18,7 +18,6 @@ gio = { workspace = true }
 glib = { workspace = true }
 gtk4 = { workspace = true }
 gtk4-layer-shell = { workspace = true }
-libadwaita = { workspace = true }
 libc = { workspace = true }
 pango = { workspace = true }
 selandia-design = { workspace = true }

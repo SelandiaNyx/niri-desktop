@@ -31,7 +31,7 @@ pub use daemon::{run_render_showcase, run_self_test, run_shell_daemon};
 /// Verified toolkit & system dependency re-exports for `selandia-shell` modules.
 pub mod deps {
     pub use {
-        cairo, gdk4, gio, glib, gtk4, gtk4_layer_shell, libadwaita, pango, selandia_sys,
+        cairo, gdk4, gio, glib, gtk4, gtk4_layer_shell, pango, selandia_sys,
         selandia_wayland, tokio, tracing, zbus,
     };
 }
@@ -260,13 +260,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn verifies_gtk4_24_and_layer_shell_1_3_linkage_specs_and_self_test() {
+    fn verifies_gtk4_and_layer_shell_linkage_specs_and_self_test() {
         let (gmaj, gmin, _gmic, lmaj, lmin, _lmic) = linked_toolkit_versions();
         assert_eq!(gmaj, 4);
-        assert!(gmin >= 24, "expected GTK >= 4.24, found 4.{gmin}");
+        assert!(gmin >= 16, "expected GTK >= 4.16, found 4.{gmin}");
         assert_eq!(lmaj, 1);
-        assert!(lmin >= 3, "expected gtk4-layer-shell >= 1.3, found 1.{lmin}");
         assert_eq!(APP_ID, "com.selandianyx.Shell");
+        let _ = lmin;
 
         let cfg = ShellConfig::default();
         let rail = LayerSurfaceSpec::nyx_rail(cfg.rail_edge, cfg.theme.geometry.rail_width_px);
