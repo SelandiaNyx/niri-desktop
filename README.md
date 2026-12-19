@@ -19,23 +19,23 @@
   1. **`ArchitecturalCrisp`（建筑锐角）**：`48px` 贴边侧栏、`12/8/6/4px` 几何圆角、`1px` 细边框与 `2px` 强调脊线。
   2. **`SoftTactile`（温润触感）**：`52px` 悬浮内缩侧栏、`14/10/999px` 胶囊圆角与柔和环境投影。
   3. **`TechnicalChamfer`（工程切角）**：`44px` 紧凑仪表栏、`4/2/0px` 工业切角与 `3px` 遥测脊线。
-  - 内置 **18 套精选深/浅双模预设（36 种组合）** 与 **壁纸动态取色引擎（`Wu + OKLab WSMeans` 显著性五候选种子 + 共享 SHA-256 磁盘缓存 + 8 种 OKLCH 情绪变体 + 光学中性霜环模式）**，全部通过 IEC 61966-2-1 **WCAG AAA (`≥ 7.0:1`)** 对比度与 `APCA 0.0.98G-4g` 感知参考校验，全仓统一输出 **GTK 4.12 静态展平实色 CSS 方言**（0 `var(--*)` / 0 `color-mix()` / 0 `:root` / 0 `@media`），支持自定义面板透明度（`65%–100%`）与字号缩放（`85%–135%`），并通过模块化 `writers/` 双极性事务写入 (`write_cross_app_themes_pair`) 原子同步 **Niri、GTK 3/4、Qt6/KDE (`qt6ct`/`kdeglobals`)、Alacritty、Fcitx5、btop、cava、mpv、Fish、Neovim (`SIGUSR1`)、Yazi** 等 31 个目标文件。
+  - 内置 **18 套精选深/浅双模预设（36 种组合）** 与 **动态色彩生态 2.0（`Wu + OKLab WSMeans` 五候选种子、共享 SHA-256 缓存、8 种 OKLCH 情绪变体、光学中性霜环、`.nyxtheme` 可移植主题包 `theme_pack.rs`、`ColorFieldDamper` 与自适应 `edge_luma_p95` 暗化遮罩、持久化 `hue_nudge_deg`/`chroma_scale`、零网络本地时钟与 NOAA 太阳升落昼夜极性调度 `day_night_schedule.rs` [在 `selandia-shell` 实时执行且含手动覆盖锁存]）**，全部通过 3 级 IEC 61966-2-1 **WCAG AAA (`≥ 7.0:1`)** + `APCA 0.0.98G-4g` `|Lc|` 对比度护盾，全仓统一输出 **GTK 4.12 静态展平实色 CSS 方言**（0 `var(--*)` / 0 `color-mix()` / 0 `:root` / 0 `@media`），支持自定义面板透明度（`65%–100%`）与字号缩放（`85%–135%`），并通过模块化 `writers/` 双极性事务写入 (`write_cross_app_themes_pair`) 原子同步 **Niri、GTK 3/4、Qt6/KDE (`qt6ct`/`kdeglobals`)、Alacritty、Fcitx5、btop、cava、mpv、Fish、Neovim (`SIGUSR1`)、Yazi** 等 31 个目标文件。
 
 ### 1.2 原生 Wayland 与系统能力矩阵
 | 桌面子系统 | 原生 Rust 实现模块 | 核心技术规格 |
 | :--- | :--- | :--- |
-| 空间侧栏、快捷面板、OSD、电源、Polkit | `selandia-shell` | `gtk4-layer-shell`（无冗余 `libadwaita`）、惰性 `LRU(2)` CSS 缓存、无启动预热按需构建、帧时钟安全延迟退隐 (`pending_unmaps`) + `350ms` `unrealize`/`malloc_trim(0)` 显存回收、`KeyboardMode::Exclusive`、**Quick Deck 一键深跳 Studio 卡片**与 `0×0` 点击穿透 OSD |
-| 启动器、窗口直达、速算、`>` 命令面板与剪贴板 | `selandia-shell` (**Omni-Ray**) | `760×480` 双栏虚拟化列表、20 秒 `.desktop` 热刷新、`BoundedIconCache` (256 上限)、数学/单位换算、OKLCH 色卡、自动粘贴，以及 **`>` 命令与设置面板（87/87 Studio 卡片 + 14 项即时 OS 动作）** |
-| AI 助手侧栏 (`Super+A`) | `selandia-shell` & `selandia-sys::ai` | `420px` 贴边图层抽屉、SQLite WAL 多轮会话、SSRF 防护、OpenAI/Gemini/DeepSeek/Ollama 流式输出，以及 **离主线程零 PII 脱敏硬件诊断上下文芯片** |
-| D-Bus 通知中心、规则引擎与月历抽屉 | `selandia-shell` & `selandia-sys` | `org.freedesktop.Notifications`、SwayNC 兼容正则/紧急度过滤、`Ctrl+F` 实时检索与全键盘导航 (`j/k/d/c/Esc`) |
+| 空间侧栏、快捷面板、OSD、电源、Polkit | `selandia-shell` | `gtk4-layer-shell`（无冗余 `libadwaita`）、惰性 `LRU(2)` CSS、无启动预热按需构建、`pending_unmaps` 帧时钟安全退隐 + `350ms` `unrealize`/`malloc_trim(0)` 回收、Quick Deck 2.0（可折叠 PipeWire 单应用混音 `per_app_mixer.rs`、麦克风静音胶囊、MPRIS 2.0 进度条/多播放器/CPU `MemoryTexture` `LRU(4)` 专辑封面、`Instant` 零空转番茄钟/20-20-20 护眼计时 `focus_timer.rs` 同步至 Rail 胶囊）、模块化电源菜单 `surfaces/power/{mod,inhibitors,tests}.rs`（`/proc/uptime`、`systemd-inhibit` 阻止横幅、UEFI 重启与 3s 可取消倒计时） |
+| 启动器、窗口直达、速算、`>` 命令面板与剪贴板 2.0 | `selandia-shell` (**Omni-Ray**) | `760×480` 双栏虚拟化列表、20 秒 `.desktop` 热刷新、`BoundedIconCache` (256 上限)、前缀路由（`:` 350+ 双语表情/颜文字 `omniray_emoji.rs`、`;` 故障隔离片段 `omniray_snippets.rs`、`.` 有界异步 `$HOME` 文件快跳 `power_modes.rs`、`!` UID 过滤 `/proc` 进程管理、Unix 时间戳/时区换算、模糊窗口切换 `Ctrl+W` 关闭）、剪贴板 2.0（`Ctrl+P` 固定、`All/Pinned/Text/Links/Images` 分类过滤、异步内联 `tesseract` 图片 OCR 与安全本地粘贴转换 `clipboard_ops.rs`），以及 **`>` 命令面板（21 项即时 OS 动作含 5 项桌面模式直切 + 88 项 Studio 设置项）** |
+| AI 助手侧栏 2.0 (`Super+A`) | `selandia-shell` & `selandia-sys::ai` | `420px` 贴边图层抽屉、SQLite WAL 多轮会话、SSRF 防护、OpenAI/Gemini/DeepSeek/Ollama 流式输出、提示词芯片、代码块一键复制胶囊与 **离主线程零 PII 脱敏硬件诊断上下文芯片** |
+| 智能 D-Bus 通知中心 2.0、规则引擎与月历抽屉 | `selandia-shell` & `selandia-sys` | 模块化 `surfaces/notifications/{mod,grouping,otp_extract,dnd_schedule,tests}.rs`：`org.freedesktop.Notifications`、应用分组可折叠栈、Toast 与抽屉双语 2FA/OTP 一键复制胶囊（限宽/限行消除 120ms Toast 绘制阻塞至 `7.54ms`；UTF-8 `\u{3000}` 全角空白安全边界）、定时 DND 贪睡与静默时段手动覆盖锁存、一键静音应用、SwayNC 正则过滤、`Ctrl+F` 检索与全键盘导航 (`j/k/d/c/Esc`) |
 | 原生系统托盘 (`SNI` + `DBusMenu`) | `selandia-sys::sni_tray` & `selandia-shell` | `org.kde/freedesktop.StatusNotifierWatcher`、`ARGB32` 像素转换、递归 `DBusMenu`、`NameOwnerChanged` 自动回收 |
-| 原生 GPU 动态壁纸与创意工坊引擎 | `selandia-wallpaperd` & `selandia-sys::wallpaper_engine` | `zwlr_layer_shell_v1` + `libmpv` FFI + `EGL/GLES 3.2` 300ms GPU 交叉淡入、逐屏壁纸与填充覆盖、全屏遮挡暂停、智能静音与“播完切换” |
-| 原生截图、磁吸标注、OCR 与硬件录屏 | `selandia-capture` & `selandia-sys::capture` | `zwlr_screencopy_manager_v1` 零子进程冻结选区、12px 窗口磁吸、8× 放大镜、10 工具矢量标注与脱敏、Tesseract 离线识字、`gpu-screen-recorder` 录制 |
+| 原生 GPU 动态壁纸与创意工坊引擎 2.0 | `selandia-wallpaperd` & `selandia-sys::wallpaper_engine` | `zwlr_layer_shell_v1` + `libmpv` FFI + `EGL/GLES 3.2` 300ms GPU 交叉淡入、防重复洗牌 `ShuffleDeck` (`shuffle_bag.rs`)、多屏同步/逐屏覆盖、全屏遮挡暂停、智能静音与“播完切换” |
+| 原生截图、贴图、二维码/OCR 与硬件录屏 | `selandia-capture` & `selandia-sys::capture` | `zwlr_screencopy_manager_v1` 冻结选区、12px 窗口磁吸、8× 放大镜、10 工具矢量标注与脱敏、**Pin-to-Screen 悬浮贴图 (`pin_window.rs`)**、异步离线二维码/OCR (`qr_scan.rs`，无硬链接 `zbarimg`)、`gpu-screen-recorder` 录制 |
 | 空闲调度、唤醒抑制与硬件色温夜览 | `selandia-wayland` | `ext-idle-notify-v1` v2、`zwp-idle-inhibit-v1`、`zwlr-gamma-control-v1` (`2500K–6500K`) |
-| 原生会话锁与 `greetd` 登录界面 | `selandia-lock` & `selandia-greeter` | `ext-session-lock-v1`、`wp-fractional-scale-v1`、三缓冲 SHM、三角抖动磨砂玻璃、`libpam` 与 `PR_SET_DUMPABLE=0` |
-| 主板 ARGB 与 Razer 无线鼠标外设控制 | `selandia-rgb` | 零常驻纯 Rust Linux `hidraw`（主板 ARGB 主题同步 + Razer HyperSpeed 电量/DPI/回报率/休眠；无对应硬件安全隐藏降级） |
-| All-in-One 全系统控制中枢 (`Super+I`) | `selandia-studio` | `libadwaita >= 1.5`、`opt-level = "s"` 体积优化、`<60ms` 瞬时呈现、图标分组侧栏、`Home` 总览与一键修复、10 大控制域分段子标签（含动态壁纸取色与光学霜环工作台）、精选/Flatpak/容器管理、`scx`/CPU/GPU/PCIe/USB/网络磁盘 I/O/ZRAM/GRUB/防火墙/Polkit 全栈控制、`Ctrl+K` 及 `selandia-ctl studio <tab> --card <id>` 深跳转 |
-| `<0.5ms` IPC 控制器与 5 阶段混沌压测 | `selandia-ctl` | 8 字节帧头（`b"SN"` + 版本/编码 + 小端长度）`Bincode`/`Json` Unix Socket RPC、`rail-style` 形态切换、`studio <tab> --card <id>` 深跳转、模块化 `src/monkey/`（10 子模块，含 Stage 1B 畸形帧/卡片 ID 模糊探测与 Stage 5A 悬浮岛矩阵）及 Wayland 虚拟键鼠门禁 |
+| 原生会话锁与 `greetd` 登录界面 | `selandia-lock` & `selandia-greeter` | `ext-session-lock-v1`、`wp-fractional-scale-v1`、三缓冲 SHM、三角抖动磨砂玻璃、`libpam` 与 `PR_SET_DUMPABLE=0`；**双端已移除未用 `gtk4`/`gdk4` 依赖改用 `gdk-pixbuf`（0 `libgtk`/`libgdk-4` 链接）**；锁屏内置 MPRIS 正在播放/多电池/Caps-Lock-XKB (`media_status.rs`)，登录器内置动态多电池徽章 (`power_badge.rs`) |
+| 主板 ARGB 与 Razer 无线鼠标外设控制 | `selandia-rgb` | 零常驻纯 Rust Linux `hidraw`（Track 1B 动态主题同步与 `rgb mode` 桌面模式灯效 + Razer HyperSpeed 电量/DPI/回报率/休眠；无对应硬件安全隐藏降级） |
+| All-in-One 全系统控制中枢 (`Super+I`) | `selandia-studio` | `libadwaita >= 1.5`、`opt-level = "s"` 体积优化、`<60ms` 瞬时呈现、图标分组侧栏、`Home` 总览与 **一键桌面场景模式 (`modes_card.rs`: 专注/游戏/演示/节能 + 一键撤销)**、10 大控制域分段子标签（含 `.nyxtheme` 主题包、3 级 WCAG AAA + APCA `|Lc|` 对比度护盾、NOAA 本地日出日落昼夜调度与 4 条验证通过的窗口规则启动模板）、`Ctrl+K` 及 `selandia-ctl studio <tab> --card <id>` 深跳转（`90` 跳转卡片） |
+| `<0.5ms` IPC 控制器、补全与 5 阶段混沌压测 | `selandia-ctl` | 8 字节帧头 `Bincode`/`Json` Unix Socket RPC、直达子命令（`windows`/`commands`/`theme-toggle`/`night-light-toggle`/`mode`）、原生 **`bash`/`fish`/`zsh` 补全生成 (`completions.rs`，由 `control.sh` 与 Arch/AUR PKGBUILD 自动安装)**、模块化 `src/monkey/`（10 子模块，含 Wave 2–5 探针）及 Wayland 虚拟键鼠门禁 |
 
 ---
 
@@ -124,7 +124,7 @@ Selandia's Niri/
 ./control.sh repair               # install 的等价修复别名（重建链接与用户单元并刷新渲染守护）
 ./control.sh build                # 仅编译 cargo build --workspace --release 并更新 ~/.local/bin 软链接
 ./control.sh status               # 只读审计 Arch 依赖包、全部 8 个原生二进制、配置软链接、systemd 与系统级 cutover 状态
-./control.sh check                # 运行完整自检 (niri validate + 键位去重 + 10 脚本 shellcheck + hostile-path systemd-analyze + clippy + 615 tests + 7 端 self-test)
+./control.sh check                # 运行完整自检 (niri validate + 154 条键位去重 + 10 脚本 shellcheck + hostile-path systemd-analyze + clippy + 850+ tests + 7 端 self-test)
 ./control.sh clean-cache          # 清理过期 Cargo 调试构建缓存（优先 cargo-sweep --time 14，未装则安全清理 target/debug 并严格保留 target/release）
 ./control.sh print-cutover        # 只读核查可选系统级文件（greetd / udev RGB / THP tmpfiles / snapper drop-in + ZRAM 50-selandia.conf / sysctl / BT Experimental）并输出手动 sudo 指引
 ./control.sh print-sudo-cleanup   # 检查逆向依赖并输出精确的 sudo pacman -Rn 清理命令（绝不自动执行 sudo）
@@ -141,8 +141,8 @@ Selandia's Niri/
 
 | 快捷键 | 功能说明 | 底层路由 (`selandia-ctl`) |
 | :--- | :--- | :--- |
-| **`Super+Space`** | **Omni-Ray** 应用/窗口/速算与 `>` 命令设置面板（87 Studio 卡片 + 14 OS 动作） | `selandia-ctl launcher` |
-| **`Super+V`** / `Super+Shift+V` | **Omni-Ray** 视觉剪贴板（回车自动粘贴） / 清空未固定记录 | `selandia-ctl clipboard` / `clipboard-clear` |
+| **`Super+Space`** | **Omni-Ray** 应用/窗口/速算、前缀模式（`:` `;` `.` `!`）与 `>` 命令面板（**21 项 OS 动作 + 88 项 Studio 设置项**） | `selandia-ctl launcher` / `windows` / `commands` |
+| **`Super+V`** / `Super+Shift+V` | **Omni-Ray** 剪贴板 2.0（`Ctrl+P` 固定、分类过滤、异步图片 OCR 与安全粘贴转换） / 清空未固定记录 | `selandia-ctl clipboard` / `clipboard-clear` |
 | **`Super+A`** | **AI 助手侧栏 (`AI Assistant Drawer`)**（支持一键附带脱敏硬件诊断上下文） | `selandia-ctl ai` |
 | **`Super+Shift+A`** | **快捷控制面板 (`Quick Control Deck`)**（支持一键深跳对应 Studio 设置卡片） | `selandia-ctl quick` |
 | **`Super+I`** | **All-in-One Studio (`selandia-studio`)**（支持 `Ctrl+K` 与 `studio <tab> --card <id>` 直达） | `selandia-ctl studio` / `studio <tab> --card <id>` |
@@ -187,9 +187,9 @@ Selandia's Niri/
 ## 6. 验证与 5 阶段 Chaos Monkey 自动化压测
 
 ```bash
-./check.sh --config   # 校验 niri/config.kdl（含无本地文件全新克隆）& preview.kdl & niri-greeter.kdl、FileChooser=gtk;、5/5 悬浮岛规则对等、键位去重、0 Python、10 脚本 shellcheck 零警告、hostile-path systemd-analyze 及无损脚本自检矩阵
-./check.sh --tests    # cargo clippy -D warnings + 12-crate 全工作区 615 项测试 + 全部 7 个原生组件 --self-test
+./check.sh --config   # 校验 niri/config.kdl（含无本地文件全新克隆）& preview.kdl & niri-greeter.kdl、FileChooser=gtk;、5/5 悬浮岛规则对等、154 条键位去重、316 个 .rs / 0 Python、10 脚本 shellcheck 零警告、hostile-path systemd-analyze 及无损脚本自检矩阵
+./check.sh --tests    # cargo clippy -D warnings + 12-crate 全工作区 850+ 项测试 + 全部 7 个原生组件 --self-test
 ./check.sh            # 全量配置 + 编译测试 + 27 项核心运行 CLI 工具与 12 个官方运行包 + 当前活跃 Niri 会话健康检查
 ```
 
-在隔离嵌套 `niri --config niri/preview.kdl` 与私有 `dbus-daemon --session` 沙箱中，模块化 10 子模块 `selandia-ctl monkey`（`crates/selandia-ctl/src/monkey/`）执行确定性 `Xoshiro256**` 5 阶段混沌压测：覆盖高频图层翻转、8 客户端并发 RPC 与 **Stage 1B（`24` 项畸形 IPC 帧头/尾随字节模糊探测 + `22` 项 `OpenStudioCard` 参数校验探测）**、真实 Wayland `zwp_virtual_keyboard_v1` 硬件键码门禁（含 Stage 2 Omni-Ray 逐级 `Esc` 校验与 `AxisSource::Wheel` 滚轮注入）及 OSD/Toast 零抢焦点校验、`120 × rounds` 条畸形 D-Bus 通知洪峰与 4 项 `SNI`+`DBusMenu` 系统托盘注册/断连自动回收、`56 × rounds` 组二进制/损坏图像/2MiB 剪贴板模糊注入，以及 **Stage 5A（`FloatingIslands <-> UnifiedSpine` × 4 `DockEdge` × `show_telemetry`）**、中英双语和 18 套预设 × 深浅（`36` 态）热切换与 `wait_for_reclaim_settled` 回收稳态 RSS/FD 泄漏门禁。Phase 0 3 轮隔离冷启实测：`3822 ops / 6936 ms`、`p50=86 us`、`p95=1.34 ms`、`p99=2.32 ms`、`max=16.94 ms`、`RSS delta=+16,060 KiB`、`FD delta=+3`、`0` GTK/Niri 警告。详见 [docs/MAINTENANCE.md](docs/MAINTENANCE.md) 与 [VALIDATION.md](VALIDATION.md)。
+在隔离嵌套 `niri --config niri/preview.kdl` 与私有 `dbus-daemon --session` 沙箱中，模块化 10 子模块 `selandia-ctl monkey`（`crates/selandia-ctl/src/monkey/`）执行确定性 `Xoshiro256**` 5 阶段混沌压测（含 Wave 2–5 探针）：覆盖高频图层翻转、8 客户端并发 RPC 与 **Stage 1B（`24` 项畸形 IPC 帧头/尾随字节模糊探测 + `22` 项 `OpenStudioCard` 参数校验探测）**、真实 Wayland `zwp_virtual_keyboard_v1` 硬件键码门禁（含 Stage 2 Omni-Ray 逐级 `Esc` 校验与 `AxisSource::Wheel` 滚轮注入）及 OSD/Toast 零抢焦点校验、`120 × rounds` 条畸形 D-Bus 通知洪峰（含限宽/限行 Toast 绘制守卫与有界 UTF-8 OTP 扫描）与 4 项 `SNI`+`DBusMenu` 系统托盘注册/断连自动回收、`56 × rounds` 组二进制/损坏图像/2MiB 剪贴板模糊注入，以及 **Stage 5A（`FloatingIslands <-> UnifiedSpine` × 4 `DockEdge` × `show_telemetry`）**、中英双语和 18 套预设 × 深浅（`36` 态）热切换与 `wait_for_reclaim_settled` 回收稳态 RSS/FD 泄漏门禁。Wave 9 后 3 轮隔离冷启实测（`passed=true`）：`3852 ops / 7350 ms`、`p50=103 us`、`p95=1.91 ms`、`p99=4.05 ms`、**`Stage 3 max=7.54 ms`**、**全局 `max=24.94 ms`**、`RSS delta=+15,184 KiB`、`FD delta=+3`、`0` GTK/Niri 警告、`0 B` stderr。详见 [docs/MAINTENANCE.md](docs/MAINTENANCE.md) 与 [VALIDATION.md](VALIDATION.md)。

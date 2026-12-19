@@ -9,8 +9,8 @@
 `~/.config/niri` 以符号链接指向本仓库的 `niri/` 目录。Niri 26.04 会在 KDL 文件保存后自动热加载合成器配置，但为防止语法错误影响运行会话，任何手动编辑后均应运行：
 
 ```bash
-./check.sh --config         # <2s 完成 config.kdl（含无本地文件全新克隆）+ preview.kdl（禁用 recent-windows）+ custom-{window-rules,binds}.kdl + local.kdl + niri-greeter.kdl 校验、FileChooser=gtk;、5/5 悬浮岛规则对等、packages.txt ↔ bootstrap.sh 一致、块注释感知键位去重 (147)、0 Python、10 脚本 shellcheck、hostile-path systemd-analyze 及无损脚本自检矩阵
-./check.sh --tests          # clippy -D warnings + 12-crate 全工作区 615 项测试 + 全部 7 个原生组件 --self-test（lock / shell / wallpaperd / greeter / capture / rgb / studio）
+./check.sh --config         # <2s 完成 config.kdl + preview.kdl + custom-{window-rules,binds}.kdl + local.kdl + niri-greeter.kdl 校验、FileChooser=gtk;、5/5 悬浮岛规则对等、154 条键位去重、316 个 .rs / 0 Python、10 脚本 shellcheck、hostile-path systemd-analyze 及无损脚本自检矩阵
+./check.sh --tests          # clippy -D warnings + 12-crate 全工作区 850+ 项测试 + 全部 7 个原生组件 --self-test（lock / shell / wallpaperd / greeter / capture / rgb / studio）
 ./control.sh clean-cache    # 清理过期 Cargo 调试构建缓存（优先 cargo-sweep --time 14，否则安全清理 target/debug 并保留 target/release）
 ./control.sh repair         # install 的等价修复别名（重建链接与用户单元并刷新渲染守护）
 ./control.sh status         # 检查全部 8 个 ~/.local/bin 软链接与源码过期状态、systemd 单元模板漂移、可选工具及系统级 cutover 状态
@@ -27,6 +27,12 @@
   selandia-ctl rail-style floating_islands --telemetry   # 热切换 floating_islands | unified_spine 及可选 --telemetry / --no-telemetry
   selandia-ctl dock-edge top          # 即时切换侧栏至 left | right | top | bottom
   selandia-ctl locale toggle          # 即时在 zh_CN（纯中文）与 en_US（纯英文）间切换
+  selandia-ctl theme-toggle           # 直切深浅配色
+  selandia-ctl night-light-toggle     # 直切夜览色温
+  selandia-ctl mode focus             # 一键桌面场景模式（focus | gaming | presentation | eco | undo）
+  selandia-ctl windows                # 直开 Omni-Ray 模糊窗口切换（Ctrl+W 关闭）
+  selandia-ctl commands               # 直开 Omni-Ray 命令面板（21 OS 动作 + 88 Studio 设置项）
+  selandia-ctl completions fish       # 生成原生 shell 补全（bash | fish | zsh；control.sh 与 PKGBUILD 自动安装）
   ```
 - **深跳直达 Studio 指定域与卡片（`OpenStudioCard`）**：
   ```bash
@@ -43,6 +49,7 @@
   ./tools/niri-render-guard.sh --dry-run --config niri/conf/render-guard.kdl  # 只读预演多卡渲染节点守护
   selandia-rgb probe --json                             # 只读枚举主板 ARGB 与 Razer HyperSpeed hidraw 设备
   selandia-rgb rgb sync-theme --dry-run                 # 预览将当前 Selandia 主题色同步至主板 ARGB
+  selandia-rgb rgb mode focus --dry-run                 # 预览按桌面场景模式同步灯效（Track 1B）
   selandia-ctl record toggle                            # 启停 GPU 硬件屏幕录制 (Super+Shift+R)
   selandia-ctl record status                            # 查询当前屏幕录制状态
   ```

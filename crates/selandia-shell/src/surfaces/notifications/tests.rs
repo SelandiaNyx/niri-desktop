@@ -230,6 +230,36 @@ fn otp_prefers_code_nearest_to_cue_and_skips_durations() {
     );
 }
 
+#[test]
+fn otp_handles_multibyte_fullwidth_whitespace_without_panicking() {
+    // `\u{3000}` is 3 UTF-8 bytes; slicing at `rfind_pos + 1` previously panicked on char boundary.
+    assert_eq!(
+        extract_otp_code("短信通知", "您的验证码是\u{3000}482913\u{3000}请勿泄露。"),
+        Some("482913".to_string())
+    );
+    assert_eq!(
+        extract_otp_code("安全验证", "\u{3000}动态码\u{3000}918273\u{3000}5分钟内有效"),
+        Some("918273".to_string())
+    );
+    // Neighbor rejections separated by full-width whitespace must stay rejected and panic-free.
+    assert_eq!(
+        extract_otp_code("链接", "验证码详情\u{3000}https://example.com/auth/482913\u{3000}请查看"),
+        None
+    );
+    assert_eq!(
+        extract_otp_code("账单", "验证码核验\u{3000}¥2990\u{3000}元成功"),
+        None
+    );
+    assert_eq!(
+        extract_otp_code("快递", "验证码通知前订单号\u{3000}8839201\u{3000}已发货"),
+        None
+    );
+    assert_eq!(
+        extract_otp_code("支持", "Verify\u{3000}call\u{3000}+86\u{3000}138\u{3000}0013\u{3000}8000"),
+        None
+    );
+}
+
 // -----------------------------------------------------------------------------
 // App grouping & collapse/expand state tests
 // -----------------------------------------------------------------------------
