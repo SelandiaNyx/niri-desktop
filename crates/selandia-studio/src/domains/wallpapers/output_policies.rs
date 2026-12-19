@@ -29,6 +29,9 @@ use selandia_design::tr;
 use selandia_ipc::{DaemonRequest, IpcClient, UiLocale};
 use selandia_sys::apps_and_store::MigratedPerformanceState;
 use selandia_sys::db::state_root_dir;
+use selandia_sys::wallpaper_engine::{
+    assign_distinct_shuffle_per_output, sync_active_wallpaper_to_all_outputs,
+};
 use selandia_sys::{
     NiriOutput, WallpaperFitMode, WallpaperItem, WallpaperKind, WallpaperOutputOverride,
     WallpaperSelectionEntry, WallpaperdClient, WallpaperdFitMode, WallpaperdLoadRequest,
@@ -70,6 +73,13 @@ pub(super) fn build_output_assignment_card(
 
     let count_badge = gtk4::Label::new(None);
     out_actions.append(&count_badge);
+
+    let sync_all_btn = make_pill_button(tr(loc, "同步到全部屏幕", "Sync All Displays"), false);
+    out_actions.append(&sync_all_btn);
+
+    let indep_shuffle_btn =
+        make_pill_button(tr(loc, "多屏独立随机", "Independent Shuffle"), false);
+    out_actions.append(&indep_shuffle_btn);
 
     let refresh_btn = make_pill_button(tr(loc, "刷新显示器", "Refresh Displays"), false);
     refresh_btn.set_tooltip_text(Some(tr(
@@ -239,6 +249,8 @@ pub(super) fn build_output_assignment_card(
         let b_box = banner_box;
         let b_lbl = banner_lbl;
         let list_box = outputs_list_box.clone();
+        let sync_btn_ref = sync_all_btn.clone();
+        let shuf_btn_ref = indep_shuffle_btn.clone();
         let persist_fn = Rc::clone(&persist_outputs);
         let slot_ref = Rc::downgrade(&rebuild_slot);
 
@@ -259,6 +271,16 @@ pub(super) fn build_output_assignment_card(
                     gal_sel,
                 )
             };
+
+            let has_multi_displays = outs.len() >= 2;
+            sync_btn_ref.set_sensitive(has_multi_displays);
+            sync_btn_ref.set_tooltip_text(Some(multi_monitor_sync_tooltip(outs.len(), loc)));
+            shuf_btn_ref.set_sensitive(has_multi_displays && !lib_items.is_empty());
+            shuf_btn_ref.set_tooltip_text(Some(multi_monitor_shuffle_tooltip(
+                outs.len(),
+                lib_items.len(),
+                loc,
+            )));
 
             let (badge_kind, badge_txt) = format_outputs_count_badge(outs.len(), loc);
             set_badge_state(&c_badge, badge_kind, &badge_txt);
@@ -615,6 +637,222 @@ pub(super) fn build_output_assignment_card(
         shared.on_display_fit_changed(Rc::new(move || {
             reb();
         }));
+    }
+
+    // Wire `Sync All Displays` quick action
+    {
+        let rt = runtime.clone();
+        let sh = shared.clone();
+        let coord_s = coord.clone();
+        let outs_ref = Rc::clone(&live_outputs);
+        let reb = Rc::clone(&rebuild_outputs);
+        sync_all_btn.connect_clicked(move |btn| {
+            let out_names: Vec<String> = outs_ref.borrow().iter().map(|o| o.name.clone()).collect();
+            if out_names.len() < 2 {
+                return;
+            }
+            let cleared = {
+                let mut g = sh.wp_state.borrow_mut();
+                sync_active_wallpaper_to_all_outputs(&mut g, &out_names)
+            };
+            reb();
+            if rt.read_only_mode {
+                coord_s.toast(tr(
+                    loc,
+                    "预览模式：已验证同步当前壁纸到全部屏幕。",
+                    "Preview mode: synced active wallpaper across all displays.",
+                ));
+                return;
+            }
+            let (outputs_snap, full_state_snap) = {
+                let g = sh.wp_state.borrow();
+                (g.outputs.clone(), g.clone())
+            };
+            let lib_items = sh.library_items.borrow().clone();
+            let ctrl = Arc::clone(&rt.wallpaper_ctrl);
+            let sock = rt.socket_path.clone();
+            let btn_done = btn.clone();
+            let outs_done = Rc::clone(&outs_ref);
+            let coord_done = coord_s.clone();
+            btn.set_sensitive(false);
+            coord_s.spawn_scoped(
+                &rt,
+                async move {
+                    let (wd_sock, save_err) = {
+                        let mut guard = ctrl.lock().await;
+                        guard.state_mut().outputs = outputs_snap;
+                        let err = guard.save_state().err().map(|e| e.to_string());
+                        (guard.wallpaperd_socket_path().to_path_buf(), err)
+                    };
+                    if let Some(err) = save_err {
+                        return Err(err);
+                    }
+                    if let Some(global_sel) = full_state_snap.selection.as_ref()
+                        && let Some(path_str) =
+                            resolve_playable_path_for_selection(global_sel, &lib_items)
+                    {
+                        let client =
+                            WallpaperdClient::new(&wd_sock).with_timeout(Duration::from_millis(600));
+                        if client.ping().await.is_ok() {
+                            for out_name in &out_names {
+                                let eff = full_state_snap.effective_display_for_output(
+                                    Some(&global_sel.path),
+                                    Some(out_name),
+                                );
+                                let mut req = WallpaperdLoadRequest::new(path_str.clone());
+                                req.output = Some(out_name.clone());
+                                req.fit_mode = Some(to_wd_fit(eff.fit_mode()));
+                                req.align_x = Some(eff.clamped_align_x());
+                                req.align_y = Some(eff.clamped_align_y());
+                                req.zoom = Some(eff.clamped_zoom());
+                                req.bg_color = Some(eff.sanitized_bg_hex());
+                                req.blur_backdrop = Some(eff.blur_backdrop);
+                                if let Err(err) = client.load(req).await {
+                                    tracing::warn!(%err, output = %out_name, "wallpaperd sync load failed");
+                                }
+                            }
+                        }
+                    }
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(800),
+                        IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
+                    )
+                    .await;
+                    Ok::<usize, String>(cleared)
+                },
+                move |res| {
+                    btn_done.set_sensitive(outs_done.borrow().len() >= 2);
+                    match res {
+                        Ok(_) => coord_done.toast(tr(
+                            loc,
+                            "已将当前全局壁纸同步到全部屏幕。",
+                            "Synced active global wallpaper to all displays.",
+                        )),
+                        Err(err) => {
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("同步多屏壁纸失败：{err}"),
+                                UiLocale::EnUs => format!("Failed syncing displays: {err}"),
+                            };
+                            coord_done.toast(&msg);
+                        }
+                    }
+                },
+            );
+        });
+    }
+
+    // Wire `Independent Shuffle` quick action
+    {
+        let rt = runtime.clone();
+        let sh = shared.clone();
+        let coord_i = coord.clone();
+        let outs_ref = Rc::clone(&live_outputs);
+        let reb = Rc::clone(&rebuild_outputs);
+        indep_shuffle_btn.connect_clicked(move |btn| {
+            let out_names: Vec<String> = outs_ref.borrow().iter().map(|o| o.name.clone()).collect();
+            let lib_items = sh.library_items.borrow().clone();
+            if out_names.len() < 2 || lib_items.is_empty() {
+                return;
+            }
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64)
+                | 1;
+            let assigned = {
+                let mut g = sh.wp_state.borrow_mut();
+                assign_distinct_shuffle_per_output(&mut g, &out_names, &lib_items, seed)
+            };
+            if assigned.is_empty() {
+                return;
+            }
+            reb();
+            if rt.read_only_mode {
+                coord_i.toast(tr(
+                    loc,
+                    "预览模式：已验证为每台屏幕分配不同随机壁纸。",
+                    "Preview mode: verified distinct random wallpaper per display.",
+                ));
+                return;
+            }
+            let (outputs_snap, full_state_snap) = {
+                let g = sh.wp_state.borrow();
+                (g.outputs.clone(), g.clone())
+            };
+            let ctrl = Arc::clone(&rt.wallpaper_ctrl);
+            let sock = rt.socket_path.clone();
+            let btn_done = btn.clone();
+            let outs_done = Rc::clone(&outs_ref);
+            let sh_done = sh.clone();
+            let coord_done = coord_i.clone();
+            btn.set_sensitive(false);
+            coord_i.spawn_scoped(
+                &rt,
+                async move {
+                    let (wd_sock, save_err) = {
+                        let mut guard = ctrl.lock().await;
+                        guard.state_mut().outputs = outputs_snap;
+                        let err = guard.save_state().err().map(|e| e.to_string());
+                        (guard.wallpaperd_socket_path().to_path_buf(), err)
+                    };
+                    if let Some(err) = save_err {
+                        return Err(err);
+                    }
+                    let client =
+                        WallpaperdClient::new(&wd_sock).with_timeout(Duration::from_millis(600));
+                    if client.ping().await.is_ok() {
+                        for (out_name, _) in &assigned {
+                            if let Some(sel) = full_state_snap
+                                .output_override(out_name)
+                                .and_then(|o| o.selection.as_ref())
+                                && let Some(path_str) =
+                                    resolve_playable_path_for_selection(sel, &lib_items)
+                            {
+                                let eff = full_state_snap.effective_display_for_output(
+                                    Some(&sel.path),
+                                    Some(out_name),
+                                );
+                                let mut req = WallpaperdLoadRequest::new(path_str);
+                                req.output = Some(out_name.clone());
+                                req.fit_mode = Some(to_wd_fit(eff.fit_mode()));
+                                req.align_x = Some(eff.clamped_align_x());
+                                req.align_y = Some(eff.clamped_align_y());
+                                req.zoom = Some(eff.clamped_zoom());
+                                req.bg_color = Some(eff.sanitized_bg_hex());
+                                req.blur_backdrop = Some(eff.blur_backdrop);
+                                if let Err(err) = client.load(req).await {
+                                    tracing::warn!(%err, output = %out_name, "wallpaperd independent shuffle load failed");
+                                }
+                            }
+                        }
+                    }
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(800),
+                        IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
+                    )
+                    .await;
+                    Ok::<(), String>(())
+                },
+                move |res| {
+                    btn_done.set_sensitive(
+                        outs_done.borrow().len() >= 2 && !sh_done.library_items.borrow().is_empty(),
+                    );
+                    match res {
+                        Ok(()) => coord_done.toast(tr(
+                            loc,
+                            "已为每台显示器独立随机分配壁纸。",
+                            "Assigned distinct random wallpapers to each display.",
+                        )),
+                        Err(err) => {
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("多屏随机分配失败：{err}"),
+                                UiLocale::EnUs => format!("Failed shuffling displays: {err}"),
+                            };
+                            coord_done.toast(&msg);
+                        }
+                    }
+                },
+            );
+        });
     }
 
     // Wire `Refresh Displays` button (live Niri IPC query)
@@ -1063,6 +1301,48 @@ fn format_topology_notice(count: usize, locale: UiLocale) -> (bool, &'static str
     }
 }
 
+fn multi_monitor_sync_tooltip(output_count: usize, locale: UiLocale) -> &'static str {
+    if output_count < 2 {
+        tr(
+            locale,
+            "当前为单屏或无显示器模式，接入多台显示器后可一键同步全部屏幕",
+            "Available when two or more displays are connected to sync the global wallpaper across all screens",
+        )
+    } else {
+        tr(
+            locale,
+            "清除各显示器独立锁定，将全局壁纸同步到全部屏幕（保留每屏适配参数）",
+            "Clear per-display wallpaper pins so every monitor follows the global wallpaper while preserving fit overrides",
+        )
+    }
+}
+
+fn multi_monitor_shuffle_tooltip(
+    output_count: usize,
+    library_count: usize,
+    locale: UiLocale,
+) -> &'static str {
+    if output_count < 2 {
+        tr(
+            locale,
+            "当前为单屏或无显示器模式，接入多台显示器后可为每屏独立随机分配壁纸",
+            "Available when two or more displays are connected to assign distinct shuffled wallpapers per screen",
+        )
+    } else if library_count == 0 {
+        tr(
+            locale,
+            "当前壁纸库为空，请先导入或扫描壁纸",
+            "Add or scan wallpapers in the Gallery before shuffling displays",
+        )
+    } else {
+        tr(
+            locale,
+            "使用防重洗牌袋为每台显示器独立随机分配不同壁纸",
+            "Use the anti-repeat shuffle deck to assign distinct wallpapers independently to each display",
+        )
+    }
+}
+
 type DropdownChoice = (Option<String>, String, Option<WallpaperSelectionEntry>);
 
 fn build_dropdown_wallpaper_choices(
@@ -1235,5 +1515,54 @@ mod tests {
             sorted.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(),
             vec!["eDP-1", "DP-2", "HDMI-A-1"]
         );
+    }
+
+    #[test]
+    fn multi_monitor_action_copy_and_tooltips_are_strictly_single_language() {
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let d_loc = match loc {
+                UiLocale::ZhCn => selandia_design::UiLocale::ZhCn,
+                UiLocale::EnUs => selandia_design::UiLocale::EnUs,
+            };
+            for count in [0, 1, 2] {
+                assert_eq!(
+                    selandia_design::validate_single_language_copy(
+                        d_loc,
+                        multi_monitor_sync_tooltip(count, loc),
+                    ),
+                    Ok(())
+                );
+                for lib_n in [0, 5] {
+                    assert_eq!(
+                        selandia_design::validate_single_language_copy(
+                            d_loc,
+                            multi_monitor_shuffle_tooltip(count, lib_n, loc),
+                        ),
+                        Ok(())
+                    );
+                }
+            }
+        }
+        for (zh, en) in [
+            ("同步到全部屏幕", "Sync All Displays"),
+            ("多屏独立随机", "Independent Shuffle"),
+            (
+                "已将当前全局壁纸同步到全部屏幕。",
+                "Synced active global wallpaper to all displays.",
+            ),
+            (
+                "已为每台显示器独立随机分配壁纸。",
+                "Assigned distinct random wallpapers to each display.",
+            ),
+        ] {
+            assert_eq!(
+                selandia_design::validate_single_language_copy(selandia_design::UiLocale::ZhCn, zh),
+                Ok(())
+            );
+            assert_eq!(
+                selandia_design::validate_single_language_copy(selandia_design::UiLocale::EnUs, en),
+                Ok(())
+            );
+        }
     }
 }

@@ -3,9 +3,10 @@
 //! (`wallpapers-playlist`).
 //!
 //! - **What this file owns**:
-//!   - Queue count badge, rotation status badge, and 2-step `confirm_destructive` Clear Playlist action.
+//!   - Queue count badge, rotation status badge, async `Next Now` quick trigger, and 2-step
+//!     `confirm_destructive` Clear Playlist action.
 //!   - Rotation mode pills (`Off`, `On Finish` / EOF playback end, `5m`, `15m`, `30m`, `1h`),
-//!     `Shuffle Order` switch, and non-video EOF fallback hint.
+//!     `Shuffle Order` switch, `Anti-Repeat Shuffle` deck switch, and non-video EOF fallback hint.
 //!   - Curated `playlist.items` queue list with live reorder (`Move Up` / `Move Down`), `Apply Now`,
 //!     and `Remove` buttons synchronized back to the Gallery sub-tab.
 //!   - Synchronized Wallpaper Audio Volume & Mute quick strip kept bidirectionally consistent with
@@ -25,7 +26,8 @@ use std::time::Duration;
 use gtk4::prelude::*;
 use selandia_design::tr;
 use selandia_ipc::{DaemonRequest, IpcClient, UiLocale};
-use selandia_sys::{PlaylistInterval, PlaylistOrder, PlaylistTrigger};
+use selandia_sys::wallpaper_engine::pick_next_anti_repeat;
+use selandia_sys::{PlaylistInterval, PlaylistOrder, PlaylistTrigger, WallpaperLibraryFilter};
 
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_section_card, clear_box_children, confirm_destructive,
@@ -81,6 +83,14 @@ pub(super) fn build_playlist_schedule_card(
         &init_pl.order,
         loc,
     );
+
+    let next_now_btn = make_pill_button(tr(loc, "立即换下一张", "Next Now"), false);
+    next_now_btn.set_tooltip_text(Some(tr(
+        loc,
+        "按当前顺序或智能防重随机策略立即切换下一张壁纸",
+        "Advance immediately to the next wallpaper using the active rotation or anti-repeat shuffle policy",
+    )));
+    play_actions.append(&next_now_btn);
 
     let pl_clear_btn = make_pill_button(tr(loc, "清空播放列表", "Clear Playlist"), false);
     pl_clear_btn.add_css_class("nyx-action-danger");
@@ -161,11 +171,12 @@ pub(super) fn build_playlist_schedule_card(
     }
     set_flow_children_unfocusable(&timer_pills_flow);
 
-    let shuffle_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let init_shuffle_on = PlaylistOrder::from_legacy(&init_pl.order) == PlaylistOrder::Shuffle;
+    let shuffle_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     let shuffle_lbl = gtk4::Label::new(Some(tr(loc, "随机轮播顺序", "Shuffle Order")));
     shuffle_lbl.add_css_class("nyx-caption");
     let shuffle_switch = gtk4::Switch::builder()
-        .active(PlaylistOrder::from_legacy(&init_pl.order) == PlaylistOrder::Shuffle)
+        .active(init_shuffle_on)
         .sensitive(init_pl.enabled)
         .valign(gtk4::Align::Center)
         .build();
@@ -178,8 +189,28 @@ pub(super) fn build_playlist_schedule_card(
         "Randomize wallpaper playlist rotation order",
     )));
     set_pointer(&shuffle_switch);
+
+    let anti_repeat_lbl = gtk4::Label::new(Some(tr(loc, "智能防重随机", "Anti-Repeat Shuffle")));
+    anti_repeat_lbl.add_css_class("nyx-caption");
+    let anti_repeat_switch = gtk4::Switch::builder()
+        .active(init_pl.anti_repeat)
+        .sensitive(init_pl.enabled && init_shuffle_on)
+        .valign(gtk4::Align::Center)
+        .build();
+    anti_repeat_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        anti_repeat_lbl.upcast_ref(),
+    ])]);
+    anti_repeat_switch.set_tooltip_text(Some(tr(
+        loc,
+        "使用洗牌袋算法在全部轮播候选播放一遍后再重洗，避免连续重复",
+        "Use a Fisher-Yates shuffle deck so every candidate plays once before reshuffling with zero back-to-back repeats",
+    )));
+    set_pointer(&anti_repeat_switch);
+
     shuffle_box.append(&shuffle_lbl);
     shuffle_box.append(&shuffle_switch);
+    shuffle_box.append(&anti_repeat_lbl);
+    shuffle_box.append(&anti_repeat_switch);
 
     timer_row.insert(&timer_pills_flow, -1);
     timer_row.insert(&shuffle_box, -1);
@@ -278,13 +309,16 @@ pub(super) fn build_playlist_schedule_card(
         let s_badge = pl_status_badge.clone();
         let finish_hint = finish_hint_lbl.clone();
         let shuf_sw = shuffle_switch.clone();
+        let anti_sw = anti_repeat_switch.clone();
         let clr_btn = pl_clear_btn.clone();
         let coord_o = coord.clone();
 
         Rc::new(move || {
             let pl_snap = sh.wp_state.borrow().playlist.clone();
             let queue_len = pl_snap.items.len();
+            let is_shuf = PlaylistOrder::from_legacy(&pl_snap.order) == PlaylistOrder::Shuffle;
             shuf_sw.set_sensitive(pl_snap.enabled);
+            anti_sw.set_sensitive(pl_snap.enabled && is_shuf);
             clr_btn.set_visible(queue_len > 0);
             clr_btn.set_sensitive(!rt.read_only_mode && queue_len > 0);
             sync_playlist_badges(
@@ -629,6 +663,154 @@ pub(super) fn build_playlist_schedule_card(
         }));
     }
 
+    // Wire async `Next Now` quick trigger (never blocks GTK main thread)
+    {
+        let rt = runtime.clone();
+        let sh = shared.clone();
+        let coord_n = coord.clone();
+        next_now_btn.connect_clicked(move |btn| {
+            let (lib_items, cur_key, pl_snap, rating_filter) = {
+                let items = sh.library_items.borrow().clone();
+                let st = sh.wp_state.borrow();
+                let cur = sh
+                    .active_applied_key
+                    .borrow()
+                    .clone()
+                    .or_else(|| st.selection.as_ref().map(|s| s.path.clone()));
+                (items, cur, st.playlist.clone(), st.rating_filter.clone())
+            };
+
+            let use_anti_repeat = pl_snap.anti_repeat
+                && PlaylistOrder::from_legacy(&pl_snap.order) == PlaylistOrder::Shuffle;
+            let picked_key = if use_anti_repeat {
+                let candidates = collect_rotation_candidate_keys(&lib_items, &pl_snap.items, &rating_filter);
+                let seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64)
+                    | 1;
+                pick_next_anti_repeat(
+                    &candidates,
+                    cur_key.as_deref(),
+                    &pl_snap.recent_history,
+                    seed,
+                )
+            } else {
+                None
+            };
+
+            if rt.read_only_mode {
+                let candidate_preview = picked_key.or_else(|| {
+                    let candidates =
+                        collect_rotation_candidate_keys(&lib_items, &pl_snap.items, &rating_filter);
+                    let seed = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(1, |d| d.as_nanos() as u64)
+                        | 1;
+                    pick_next_anti_repeat(
+                        &candidates,
+                        cur_key.as_deref(),
+                        &pl_snap.recent_history,
+                        seed,
+                    )
+                });
+                if let Some(next_path) = candidate_preview {
+                    sh.wp_state
+                        .borrow_mut()
+                        .playlist
+                        .push_recent_history(&next_path, 32);
+                    *sh.active_applied_key.borrow_mut() = Some(next_path);
+                    sh.trigger_gallery_refresh();
+                    coord_n.toast(tr(
+                        loc,
+                        "预览模式：已验证智能防重切换下一张壁纸。",
+                        "Preview mode: next wallpaper anti-repeat switch verified.",
+                    ));
+                } else {
+                    coord_n.toast(tr(
+                        loc,
+                        "当前没有可切换的候选壁纸。",
+                        "No candidate wallpapers available to switch.",
+                    ));
+                }
+                return;
+            }
+
+            btn.set_sensitive(false);
+            let btn_done = btn.clone();
+            let ctrl = Arc::clone(&rt.wallpaper_ctrl);
+            let sock = rt.socket_path.clone();
+            let sh_done = sh.clone();
+            let coord_done = coord_n.clone();
+            let lib_async = lib_items;
+            coord_n.spawn_scoped(
+                &rt,
+                async move {
+                    let next_path = {
+                        let mut guard = ctrl.lock().await;
+                        let chosen = match picked_key {
+                            Some(k) => Some(k),
+                            None => guard
+                                .select_next_wallpaper(&lib_async, &WallpaperLibraryFilter::default())
+                                .map(|it| it.canonical_key.clone()),
+                        };
+                        if let Some(ref p) = chosen {
+                            guard.state_mut().playlist.push_recent_history(p, 32);
+                            let _ = guard.save_state();
+                        }
+                        chosen
+                    };
+                    let Some(path) = next_path else {
+                        return Ok::<Option<String>, String>(None);
+                    };
+                    tokio::time::timeout(
+                        Duration::from_millis(1200),
+                        IpcClient::send_oneshot(
+                            &sock,
+                            DaemonRequest::WallpaperSet { path: path.clone() },
+                        ),
+                    )
+                    .await
+                    .map_err(|_| "timeout".to_string())?
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(path))
+                },
+                move |res| {
+                    btn_done.set_sensitive(true);
+                    match res {
+                        Ok(Some(path)) => {
+                            {
+                                let mut st = sh_done.wp_state.borrow_mut();
+                                st.playlist.push_recent_history(&path, 32);
+                            }
+                            *sh_done.active_applied_key.borrow_mut() = Some(path);
+                            sh_done.trigger_gallery_refresh();
+                            sh_done.trigger_outputs_refresh();
+                            coord_done.toast(tr(
+                                loc,
+                                "已切换到下一张壁纸。",
+                                "Switched to the next wallpaper.",
+                            ));
+                        }
+                        Ok(None) => {
+                            coord_done.toast(tr(
+                                loc,
+                                "当前没有可切换的候选壁纸。",
+                                "No candidate wallpapers available to switch.",
+                            ));
+                        }
+                        Err(_) => {
+                            coord_done.toast(tr(
+                                loc,
+                                "桌面守护进程未响应，未能切换壁纸。",
+                                "Shell daemon unreachable; could not switch wallpaper.",
+                            ));
+                        }
+                    }
+                },
+            );
+        });
+    }
+
     // Wire 2-step confirmed Clear Playlist button
     {
         let rt = runtime.clone();
@@ -702,6 +884,15 @@ pub(super) fn build_playlist_schedule_card(
                 PlaylistOrder::Sequential
             };
             st_ref.borrow_mut().playlist.order = order.as_legacy_str().to_string();
+            save();
+            glib::Propagation::Proceed
+        });
+    }
+    {
+        let st_ref = Rc::clone(&shared.wp_state);
+        let save = Rc::clone(&persist_playlist_state);
+        anti_repeat_switch.connect_state_set(move |_, active| {
+            st_ref.borrow_mut().playlist.anti_repeat = active;
             save();
             glib::Propagation::Proceed
         });
@@ -801,6 +992,32 @@ pub(super) fn build_playlist_schedule_card(
     }
 
     play_card
+}
+
+fn collect_rotation_candidate_keys(
+    library: &[selandia_sys::WallpaperItem],
+    queued: &[selandia_sys::WallpaperPlaylistEntry],
+    rating_filter: &selandia_sys::WallpaperRatingFilter,
+) -> Vec<String> {
+    let filtered = selandia_sys::filter_wallpaper_items(
+        library,
+        &WallpaperLibraryFilter::default(),
+        rating_filter,
+    );
+    if !queued.is_empty() {
+        let mut curated = Vec::with_capacity(queued.len());
+        for entry in queued {
+            if let Some(it) = filtered.iter().find(|c| {
+                c.canonical_key == entry.path || c.media_path.to_string_lossy() == entry.path
+            }) {
+                curated.push(it.canonical_key.clone());
+            }
+        }
+        if !curated.is_empty() {
+            return curated;
+        }
+    }
+    filtered.into_iter().map(|i| i.canonical_key.clone()).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -972,6 +1189,43 @@ mod tests {
             assert_eq!(
                 selandia_design::validate_single_language_copy(d_loc, accept),
                 Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn anti_repeat_and_next_now_copy_is_strictly_single_language() {
+        let pairs = [
+            ("立即换下一张", "Next Now"),
+            (
+                "按当前顺序或智能防重随机策略立即切换下一张壁纸",
+                "Advance immediately to the next wallpaper using the active rotation or anti-repeat shuffle policy",
+            ),
+            ("智能防重随机", "Anti-Repeat Shuffle"),
+            (
+                "使用洗牌袋算法在全部轮播候选播放一遍后再重洗，避免连续重复",
+                "Use a Fisher-Yates shuffle deck so every candidate plays once before reshuffling with zero back-to-back repeats",
+            ),
+            ("已切换到下一张壁纸。", "Switched to the next wallpaper."),
+            (
+                "当前没有可切换的候选壁纸。",
+                "No candidate wallpapers available to switch.",
+            ),
+            (
+                "桌面守护进程未响应，未能切换壁纸。",
+                "Shell daemon unreachable; could not switch wallpaper.",
+            ),
+        ];
+        for (zh, en) in pairs {
+            assert_eq!(
+                selandia_design::validate_single_language_copy(selandia_design::UiLocale::ZhCn, zh),
+                Ok(()),
+                "zh copy rejected: {zh}"
+            );
+            assert_eq!(
+                selandia_design::validate_single_language_copy(selandia_design::UiLocale::EnUs, en),
+                Ok(()),
+                "en copy rejected: {en}"
             );
         }
     }

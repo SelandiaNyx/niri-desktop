@@ -80,6 +80,13 @@ pub struct WallpaperPlaylistConfig {
     pub minutes: u32,
     #[serde(default = "default_order_sequential")]
     pub order: String,
+    /// When `true` (default), shuffle rotation uses a Fisher-Yates anti-repeat shuffle deck that
+    /// visits every candidate once before reshuffling and never repeats back-to-back.
+    #[serde(default = "default_bool_true")]
+    pub anti_repeat: bool,
+    /// Bounded recent wallpaper keys persisted for cross-restart anti-repeat picking.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_history: Vec<String>,
     #[serde(default)]
     pub items: Vec<WallpaperPlaylistEntry>,
 }
@@ -101,6 +108,8 @@ impl Default for WallpaperPlaylistConfig {
             trigger: default_timer_trigger(),
             minutes: 15,
             order: default_order_sequential(),
+            anti_repeat: true,
+            recent_history: Vec::new(),
             items: Vec::new(),
         }
     }
@@ -114,6 +123,21 @@ impl WallpaperPlaylistConfig {
     /// Return `true` when automatic rotation is enabled in "switch after playback finishes" mode.
     pub fn is_finite_playback(&self) -> bool {
         self.enabled && self.trigger_mode() == PlaylistTrigger::Finished
+    }
+
+    /// Record `canonical_key` in the bounded `recent_history` ring (deduplicating consecutive hits).
+    pub fn push_recent_history(&mut self, canonical_key: &str, max_entries: usize) {
+        let trimmed = canonical_key.trim();
+        if trimmed.is_empty() || max_entries == 0 {
+            return;
+        }
+        if self.recent_history.last().map(String::as_str) != Some(trimmed) {
+            self.recent_history.push(trimmed.to_string());
+        }
+        if self.recent_history.len() > max_entries {
+            let drain = self.recent_history.len() - max_entries;
+            self.recent_history.drain(0..drain);
+        }
     }
 }
 

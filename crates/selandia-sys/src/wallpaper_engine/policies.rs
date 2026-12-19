@@ -25,6 +25,7 @@ use crate::audio::SinkInputInfo;
 use crate::niri::{NiriLiveState, NiriOutput};
 
 use super::scanner::{WallpaperItem, WallpaperSource};
+use super::shuffle_bag::ShuffleDeck;
 use super::state::{WallpaperRatingFilter, WallpaperStateFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,6 +320,7 @@ pub(crate) struct PlaylistScheduler {
     pub(crate) last_step_ms: u64,
     pub(crate) rng_state: u64,
     pub(crate) recent_history: VecDeque<String>,
+    pub(crate) shuffle_deck: ShuffleDeck,
 }
 
 impl PlaylistScheduler {
@@ -332,6 +334,7 @@ impl PlaylistScheduler {
             last_step_ms: 0,
             rng_state: seed,
             recent_history: VecDeque::with_capacity(8),
+            shuffle_deck: ShuffleDeck::new(seed ^ 0xA5A5_5A5A_C3C3_3C3C),
         }
     }
 
@@ -395,29 +398,31 @@ impl PlaylistScheduler {
                 }
             }
             PlaylistOrder::Shuffle => {
-                let cur_pos = candidates.iter().position(|c| {
-                    c.canonical_key == current_path
-                        || c.media_path.to_string_lossy() == current_path
-                });
-                let history_window = (candidates.len() / 2).min(8);
-                let recent_slice_start = self.recent_history.len().saturating_sub(history_window);
-                let is_recent = |key: &str| {
-                    self.recent_history
+                if state.playlist.anti_repeat {
+                    let candidate_keys: Vec<String> = candidates
                         .iter()
-                        .skip(recent_slice_start)
-                        .any(|prev| prev == key)
-                };
-                let mut pool: Vec<usize> = (0..candidates.len())
-                    .filter(|&i| Some(i) != cur_pos && !is_recent(&candidates[i].canonical_key))
-                    .collect();
-                if pool.is_empty() {
-                    pool = (0..candidates.len())
+                        .map(|c| c.canonical_key.clone())
+                        .collect();
+                    let cur_key = (!current_path.is_empty()).then_some(current_path);
+                    if let Some(picked) = self.shuffle_deck.sync_and_draw(&candidate_keys, cur_key)
+                        && let Some(pos) =
+                            candidates.iter().position(|c| c.canonical_key == picked)
+                    {
+                        pos
+                    } else {
+                        0
+                    }
+                } else {
+                    let cur_pos = candidates.iter().position(|c| {
+                        c.canonical_key == current_path
+                            || c.media_path.to_string_lossy() == current_path
+                    });
+                    let mut pool: Vec<usize> = (0..candidates.len())
                         .filter(|&i| Some(i) != cur_pos)
                         .collect();
-                }
-                if pool.is_empty() {
-                    0
-                } else {
+                    if pool.is_empty() {
+                        pool = (0..candidates.len()).collect();
+                    }
                     let slot = (self.next_u64() as usize) % pool.len();
                     pool[slot]
                 }
