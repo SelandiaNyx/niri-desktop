@@ -384,7 +384,24 @@ impl AudioController {
         stream_index: u32,
         sink_name: &str,
     ) -> Result<(), AudioError> {
-        run_pactl_cmd(&["move-sink-input", &stream_index.to_string(), sink_name]).await
+        run_pactl_cmd(&["--", "move-sink-input", &stream_index.to_string(), sink_name]).await
+    }
+
+    /// Return the next available output sink for cycling an application stream across devices.
+    /// Returns `None` when fewer than 2 distinct sinks exist.
+    pub fn next_sink_for_input(
+        sinks: &[SinkInfo],
+        current_sink_index: u32,
+    ) -> Option<&SinkInfo> {
+        if sinks.len() < 2 {
+            return None;
+        }
+        let pos = sinks
+            .iter()
+            .position(|s| s.index == current_sink_index)
+            .unwrap_or(0);
+        let next = (pos + 1) % sinks.len();
+        sinks.get(next).filter(|s| s.index != current_sink_index)
     }
 
     /// Override PipeWire hardware clock quantum (`None` or `Some(0)` restores dynamic auto quantum).
@@ -1163,5 +1180,39 @@ mod tests {
         );
         assert_eq!(pw.quantum, Some(1024));
         assert_eq!(pw.rate, Some(48000));
+    }
+
+    #[test]
+    fn next_sink_for_input_cycles_across_multiple_sinks() {
+        let mk = |index: u32, name: &str| SinkInfo {
+            index,
+            name: name.to_string(),
+            description: name.to_string(),
+            volume_percent: 60,
+            muted: false,
+            is_default: index == 1,
+            icon_name: None,
+            active_port: None,
+            state: "RUNNING".to_string(),
+        };
+        assert_eq!(AudioController::next_sink_for_input(&[], 1), None);
+        assert_eq!(
+            AudioController::next_sink_for_input(&[mk(1, "speakers")], 1),
+            None
+        );
+
+        let two = [mk(10, "speakers"), mk(20, "headphones")];
+        assert_eq!(
+            AudioController::next_sink_for_input(&two, 10).map(|s| s.name.as_str()),
+            Some("headphones")
+        );
+        assert_eq!(
+            AudioController::next_sink_for_input(&two, 20).map(|s| s.name.as_str()),
+            Some("speakers")
+        );
+        assert_eq!(
+            AudioController::next_sink_for_input(&two, 99).map(|s| s.name.as_str()),
+            Some("headphones")
+        );
     }
 }

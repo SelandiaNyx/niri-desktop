@@ -308,6 +308,24 @@ async fn run_backend_worker(
                     BackendCommand::SelectSink(sink_name) => {
                         audio_disp.select_sink(&sink_name).await;
                     }
+                    BackendCommand::SetSinkInputVolume {
+                        stream_index,
+                        percent,
+                    } => {
+                        audio_disp.set_sink_input_volume(stream_index, percent).await;
+                    }
+                    BackendCommand::SetSinkInputMute {
+                        stream_index,
+                        muted,
+                    } => {
+                        audio_disp.set_sink_input_mute(stream_index, muted).await;
+                    }
+                    BackendCommand::MoveSinkInput {
+                        stream_index,
+                        sink_name,
+                    } => {
+                        audio_disp.move_sink_input_to_sink(stream_index, &sink_name).await;
+                    }
                     BackendCommand::SetNightLight { enabled, kelvin } => {
                         audio_disp.set_night_light(enabled, kelvin);
                     }
@@ -357,6 +375,21 @@ async fn run_backend_worker(
                     }
                     BackendCommand::RefreshMpris => {
                         dbus.refresh_mpris().await;
+                    }
+                    BackendCommand::RefreshMprisPlayers => {
+                        audio_disp.refresh_mpris_players().await;
+                    }
+                    BackendCommand::SelectMprisPlayer(bus_name) => {
+                        audio_disp.select_mpris_player(bus_name).await;
+                    }
+                    BackendCommand::MprisSeek {
+                        bus_name,
+                        position_us,
+                    } => {
+                        audio_disp.seek_mpris_position(bus_name, position_us).await;
+                    }
+                    BackendCommand::MprisPlayerControl { bus_name, command } => {
+                        audio_disp.dispatch_mpris_command(bus_name, command).await;
                     }
                     BackendCommand::SampleHardwareOnce => {
                         telemetry.sample_hardware_once();
