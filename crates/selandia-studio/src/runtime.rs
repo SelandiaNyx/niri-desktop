@@ -150,20 +150,18 @@ impl ActiveThemeConfig {
         }
     }
 
-    /// Update stored UI font override and apply immediately to `self.resolved`.
+    /// Update stored UI font override and recompute `self.resolved` (so clearing to `None`
+    /// or the default family restores the active preset's font defaults immediately).
     pub fn set_ui_font_override(&mut self, family: Option<String>) {
         self.ui_font_override = family.and_then(|s| {
             let trimmed = s.trim();
             (!trimmed.is_empty() && trimmed != "Noto Sans CJK SC").then(|| trimmed.to_string())
         });
-        self.resolved = self.resolved.clone().with_font_overrides(
-            self.ui_font_override.as_deref(),
-            None,
-            None,
-        );
+        self.recompute();
     }
 
-    /// Update stored monospace font/size override and apply immediately to `self.resolved`.
+    /// Update stored monospace font/size override and recompute `self.resolved` (so clearing
+    /// to `None` or preset defaults restores the active preset's mono family/size immediately).
     pub fn set_mono_font_override(&mut self, family: Option<String>, size_pt: Option<f32>) {
         self.mono_font_override = family.and_then(|s| {
             let trimmed = s.trim();
@@ -172,11 +170,7 @@ impl ActiveThemeConfig {
         });
         self.mono_size_override = size_pt
             .filter(|v| v.is_finite() && (6.0..=48.0).contains(v) && (*v - 11.5).abs() > 0.05);
-        self.resolved = self.resolved.clone().with_font_overrides(
-            None,
-            self.mono_font_override.as_deref(),
-            self.mono_size_override,
-        );
+        self.recompute();
     }
 
     pub fn recompute(&mut self) {
@@ -1797,5 +1791,23 @@ mod tests {
         cfg.recompute();
         assert_eq!(cfg.resolved.ui_sans_family, "Cantarell");
         assert_eq!(cfg.resolved.mono_family, "Iosevka Term");
+
+        // Clearing overrides back to `None` must immediately restore preset defaults.
+        let preset_defaults = default_preset().resolve_with_overrides(
+            cfg.mode,
+            cfg.eye_care,
+            cfg.reduced_motion,
+            cfg.opacity_override,
+            Some(cfg.font_scale),
+        );
+        cfg.set_ui_font_override(None);
+        cfg.set_mono_font_override(None, None);
+        assert_eq!(cfg.resolved.ui_sans_family, preset_defaults.ui_sans_family);
+        assert_eq!(
+            cfg.resolved.cjk_fallback_family,
+            preset_defaults.cjk_fallback_family
+        );
+        assert_eq!(cfg.resolved.mono_family, preset_defaults.mono_family);
+        assert!((cfg.resolved.mono_size_pt - preset_defaults.mono_size_pt).abs() < 0.01);
     }
 }

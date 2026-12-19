@@ -1375,96 +1375,105 @@ pub(super) fn build_quick_controls_card(
     };
 
     // Defer secondary subsystem probes until hydration finishes so cold start never fires
-    // all 8 probes twice within ~500ms (once in fast frame, once after `apply_hydrated_fn`).
-    if coord.is_hydrated() {
-        // 1. VPN / WireGuard (`selandia_sys::net_advanced`)
-        {
-            let tile_w = cockpit_of(CockpitSignal::VpnTunnels);
-            coord.spawn_scoped(
-                runtime,
-                async move {
-                    tokio::time::timeout(Duration::from_secs(4), async {
-                        tokio::join!(probe_wireguard_interfaces(), probe_nm_saved_connections())
-                    })
-                    .await
-                    .unwrap_or_default()
-                },
-                move |(wg_ifaces, nm_conns)| {
-                    let view = classify_vpn_signal(&wg_ifaces, &nm_conns, loc);
-                    apply_cockpit_tile_view(&tile_w, &view);
-                },
-            );
-        }
+    // all 8 probes twice within ~500ms; `on_hydrated_once` still fires them if `preserve_active`
+    // keeps Home mounted across hydration (e.g. Ctrl+K open during startup).
+    {
+        let rt_c = runtime.clone();
+        let coord_c = coord.clone();
+        let vpn_w = cockpit_of(CockpitSignal::VpnTunnels);
+        let proxy_w = cockpit_of(CockpitSignal::SystemProxy);
+        let ec_w = cockpit_of(CockpitSignal::EchoCancel);
+        let timers_w = cockpit_of(CockpitSignal::ActiveTimers);
+        coord.on_hydrated_once(move || {
+            // 1. VPN / WireGuard (`selandia_sys::net_advanced`)
+            {
+                let tile_w = vpn_w;
+                coord_c.spawn_scoped(
+                    &rt_c,
+                    async move {
+                        tokio::time::timeout(Duration::from_secs(4), async {
+                            tokio::join!(probe_wireguard_interfaces(), probe_nm_saved_connections())
+                        })
+                        .await
+                        .unwrap_or_default()
+                    },
+                    move |(wg_ifaces, nm_conns)| {
+                        let view = classify_vpn_signal(&wg_ifaces, &nm_conns, loc);
+                        apply_cockpit_tile_view(&tile_w, &view);
+                    },
+                );
+            }
 
-        // 2. Isolated System Proxy (`selandia_sys::net_advanced`)
-        {
-            let tile_w = cockpit_of(CockpitSignal::SystemProxy);
-            coord.spawn_scoped(
-                runtime,
-                async move {
-                    tokio::time::timeout(
-                        Duration::from_secs(2),
-                        tokio::task::spawn_blocking(probe_system_proxy_config),
-                    )
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or_default()
-                },
-                move |cfg| {
-                    let view = classify_proxy_signal(&cfg, loc);
-                    apply_cockpit_tile_view(&tile_w, &view);
-                },
-            );
-        }
-
-        // 3. PipeWire WebRTC Echo-Cancel (`selandia_sys::audio_profiles`)
-        {
-            let tile_w = cockpit_of(CockpitSignal::EchoCancel);
-            coord.spawn_scoped(
-                runtime,
-                async move {
-                    tokio::time::timeout(Duration::from_secs(4), probe_echo_cancel_status())
+            // 2. Isolated System Proxy (`selandia_sys::net_advanced`)
+            {
+                let tile_w = proxy_w;
+                coord_c.spawn_scoped(
+                    &rt_c,
+                    async move {
+                        tokio::time::timeout(
+                            Duration::from_secs(2),
+                            tokio::task::spawn_blocking(probe_system_proxy_config),
+                        )
                         .await
                         .ok()
-                },
-                move |status_opt| {
-                    let st = status_opt.unwrap_or(EchoCancelStatus {
-                        conf_installed: false,
-                        conf_path: Default::default(),
-                        module_available: false,
-                        webrtc_aec_available: false,
-                        runtime_node_active: false,
-                        options: Default::default(),
-                        easyeffects: Default::default(),
-                    });
-                    let view = classify_echo_cancel_signal(&st, loc);
-                    apply_cockpit_tile_view(&tile_w, &view);
-                },
-            );
-        }
+                        .and_then(Result::ok)
+                        .unwrap_or_default()
+                    },
+                    move |cfg| {
+                        let view = classify_proxy_signal(&cfg, loc);
+                        apply_cockpit_tile_view(&tile_w, &view);
+                    },
+                );
+            }
 
-        // 4. Active System & User Systemd Timers (`selandia_sys::timers_smart`)
-        {
-            let tile_w = cockpit_of(CockpitSignal::ActiveTimers);
-            coord.spawn_scoped(
-                runtime,
-                async move {
-                    tokio::time::timeout(Duration::from_secs(5), async {
-                        tokio::join!(
-                            list_systemd_timers(TimerScope::System),
-                            list_systemd_timers(TimerScope::User)
-                        )
-                    })
-                    .await
-                    .unwrap_or_default()
-                },
-                move |(sys_timers, user_timers)| {
-                    let view = classify_timers_signal(&sys_timers, &user_timers, loc);
-                    apply_cockpit_tile_view(&tile_w, &view);
-                },
-            );
-        }
+            // 3. PipeWire WebRTC Echo-Cancel (`selandia_sys::audio_profiles`)
+            {
+                let tile_w = ec_w;
+                coord_c.spawn_scoped(
+                    &rt_c,
+                    async move {
+                        tokio::time::timeout(Duration::from_secs(4), probe_echo_cancel_status())
+                            .await
+                            .ok()
+                    },
+                    move |status_opt| {
+                        let st = status_opt.unwrap_or(EchoCancelStatus {
+                            conf_installed: false,
+                            conf_path: Default::default(),
+                            module_available: false,
+                            webrtc_aec_available: false,
+                            runtime_node_active: false,
+                            options: Default::default(),
+                            easyeffects: Default::default(),
+                        });
+                        let view = classify_echo_cancel_signal(&st, loc);
+                        apply_cockpit_tile_view(&tile_w, &view);
+                    },
+                );
+            }
+
+            // 4. Active System & User Systemd Timers (`selandia_sys::timers_smart`)
+            {
+                let tile_w = timers_w;
+                coord_c.spawn_scoped(
+                    &rt_c,
+                    async move {
+                        tokio::time::timeout(Duration::from_secs(5), async {
+                            tokio::join!(
+                                list_systemd_timers(TimerScope::System),
+                                list_systemd_timers(TimerScope::User)
+                            )
+                        })
+                        .await
+                        .unwrap_or_default()
+                    },
+                    move |(sys_timers, user_timers)| {
+                        let view = classify_timers_signal(&sys_timers, &user_timers, loc);
+                        apply_cockpit_tile_view(&tile_w, &view);
+                    },
+                );
+            }
+        });
     }
 
     QuickControlsHandles {

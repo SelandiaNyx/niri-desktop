@@ -1369,6 +1369,9 @@ pub fn build_studio_window(
             }
 
             // Preserve the user's active tab/input/dialog while hydrating all other domains cleanly.
+            // If Home stayed mounted (e.g. Ctrl+K open during cold start), fire its deferred
+            // secondary probes in place without tearing down focused widgets.
+            coord_h.fire_hydrated_callbacks();
             let data_snap = data_h.borrow().clone();
             let loc = rt_h.theme_state.borrow().locale;
             if let Some(nb) = niri_badge_h.upgrade() {

@@ -1107,8 +1107,9 @@ pub(super) fn attach_autofix_strips(
             );
         })
     };
-    if coord.is_hydrated() {
-        refresh_pacnew();
+    {
+        let rp = Rc::clone(&refresh_pacnew);
+        coord.on_hydrated_once(move || rp());
     }
 
     // Wire the 7-layer health strip now that `refresh_pacnew` exists.
@@ -1448,8 +1449,9 @@ pub(super) fn attach_autofix_strips(
         })
     };
     *wireless_refresh_slot.borrow_mut() = Some(Rc::clone(&refresh_wireless));
-    if coord.is_hydrated() {
-        refresh_wireless();
+    {
+        let rw = Rc::clone(&refresh_wireless);
+        coord.on_hydrated_once(move || rw());
     }
 }
 

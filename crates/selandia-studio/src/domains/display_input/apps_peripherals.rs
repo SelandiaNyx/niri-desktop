@@ -839,8 +839,8 @@ fn format_razer_battery_badge(
 fn razer_udev_permission_hint(locale: UiLocale) -> &'static str {
     tr(
         locale,
-        "设备节点当前仅限管理员访问，点击上方「安装权限规则」即可通过系统授权一键写入 65-selandia-rgb.rules 并重载 udev。",
-        "Device node is root-only (0600). Click Install udev Rule above to authorize and apply 65-selandia-rgb.rules automatically.",
+        "设备节点当前写入权限受限，点击上方「安装权限规则」即可通过系统授权一键写入 65-selandia-rgb.rules 并重载 udev。",
+        "Write access to this device node is restricted. Click Install udev Rule above to authorize and apply 65-selandia-rgb.rules automatically.",
     )
 }
 

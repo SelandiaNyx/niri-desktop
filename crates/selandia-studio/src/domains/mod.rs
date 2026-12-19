@@ -39,6 +39,7 @@ use crate::runtime::{ActiveThemeConfig, StudioRuntime};
 
 type ThemeListener = Box<dyn Fn(&ActiveThemeConfig)>;
 type ScopedThemeListeners = Rc<RefCell<Vec<(Option<StudioTab>, ThemeListener)>>>;
+type ScopedHydratedCallbacks = Rc<RefCell<Vec<(Option<StudioTab>, Box<dyn FnOnce()>)>>>;
 pub type StrHook = Rc<RefCell<Option<Box<dyn Fn(&str)>>>>;
 pub type LocaleHook = Rc<RefCell<Option<Box<dyn Fn(UiLocale)>>>>;
 pub type NavigateCardHook = Rc<RefCell<Option<Box<dyn Fn(StudioTab, &'static str)>>>>;
@@ -75,6 +76,7 @@ pub struct DomainCoordinator {
     /// Tracks whether async cold-start hydration has completed (so Home doesn't double-fire
     /// secondary probes once during the initial fast frame and again on hydration rebuild).
     hydrated: Rc<Cell<bool>>,
+    hydrated_callbacks: ScopedHydratedCallbacks,
 }
 
 impl DomainCoordinator {
@@ -104,6 +106,7 @@ impl DomainCoordinator {
             generation: Rc::new(Cell::new(0)),
             scroll_gen: Rc::new(Cell::new(0)),
             hydrated: Rc::new(Cell::new(false)),
+            hydrated_callbacks: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
@@ -113,6 +116,27 @@ impl DomainCoordinator {
 
     pub fn is_hydrated(&self) -> bool {
         self.hydrated.get()
+    }
+
+    /// Run `cb` immediately if hydration has already completed; otherwise enqueue it so
+    /// `preserve_active` hydration on the same tab (e.g. Home while Ctrl+K is open) still
+    /// launches its deferred probes without tearing down focused widgets.
+    pub fn on_hydrated_once(&self, cb: impl FnOnce() + 'static) {
+        if self.hydrated.get() {
+            cb();
+        } else {
+            self.hydrated_callbacks
+                .borrow_mut()
+                .push((self.building_tab.get(), Box::new(cb)));
+        }
+    }
+
+    /// Drain and run all queued post-hydration callbacks (invoked on `preserve_active` hydration).
+    pub fn fire_hydrated_callbacks(&self) {
+        let pending: Vec<_> = std::mem::take(&mut *self.hydrated_callbacks.borrow_mut());
+        for (_, cb) in pending {
+            cb();
+        }
     }
 
     /// Tag subsequent card registrations and theme listeners with their owning `StudioTab`
@@ -140,6 +164,9 @@ impl DomainCoordinator {
             }
         }
         self.theme_listeners
+            .borrow_mut()
+            .retain(|(owner, _)| *owner != Some(tab));
+        self.hydrated_callbacks
             .borrow_mut()
             .retain(|(owner, _)| *owner != Some(tab));
     }
@@ -192,6 +219,7 @@ impl DomainCoordinator {
         self.subtab_routes.borrow_mut().clear();
         self.flash_seq.borrow_mut().clear();
         self.theme_listeners.borrow_mut().clear();
+        self.hydrated_callbacks.borrow_mut().clear();
         self.building_tab.set(None);
         *self.apply_preset_hook.borrow_mut() = None;
         *self.inspect_keybind_hook.borrow_mut() = None;

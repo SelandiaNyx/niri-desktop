@@ -1486,7 +1486,6 @@ pub(super) fn build_echo_cancel_card(
         let sw_w = main_switch.clone();
         let app_w = apply_btn.clone();
         let opts_fn = Rc::clone(&collect_opts);
-        let sup = Rc::clone(&suppress_sw);
 
         Rc::new(move |enable: bool| {
             if rt.read_only_mode {
@@ -1495,14 +1494,10 @@ pub(super) fn build_echo_cancel_card(
             sw_w.set_sensitive(false);
             app_w.set_sensitive(false);
             let opts = opts_fn();
-            let sw_done = sw_w.clone();
-            let app_done = app_w.clone();
             let render_done = Rc::clone(&render_fn);
             let cd = coord_c.clone();
             let sh = shared_c.clone();
             let audio_c = rt.audio.clone();
-            let sup_done = Rc::clone(&sup);
-            let ro_done = rt.read_only_mode;
 
             coord_c.spawn_scoped(
                 &rt,
@@ -1551,12 +1546,8 @@ pub(super) fn build_echo_cancel_card(
                             cd.toast(msg);
                         }
                         Err(err) => {
-                            sup_done.set(true);
-                            sw_done.set_active(!enable);
-                            sup_done.set(false);
-                            app_done.set_sensitive(
-                                !ro_done && st.is_supported() && sw_done.is_active(),
-                            );
+                            // Keep `render_done(&st)` authoritative so switch/apply states reflect
+                            // actual disk state even on partial failures.
                             cd.toast(&match loc {
                                 UiLocale::ZhCn => format!("更新降噪配置失败：{err}"),
                                 UiLocale::EnUs => format!("Failed updating echo-cancel config: {err}"),
