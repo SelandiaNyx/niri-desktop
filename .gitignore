@@ -7,6 +7,9 @@ dist/
 .worktrees/
 *.log
 
+# Local agent workspace rules/hooks/skills
+.agents/
+
 # Machine-local Niri hardware & display configs (initialized from *.example or auto-generated)
 /niri/monitor.kdl
 /niri/conf/display-settings.kdl
