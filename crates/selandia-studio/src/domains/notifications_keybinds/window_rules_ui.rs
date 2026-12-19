@@ -31,11 +31,51 @@ use selandia_sys::{
     validate_window_rule_regex,
 };
 
+use super::set_flow_children_unfocusable;
 use crate::domains::{
     DomainCoordinator, build_section_card, clear_box_children, configure_ellipsize,
-    make_pill_button, set_pointer,
+    confirm_destructive, make_pill_button, set_pointer,
 };
 use crate::runtime::StudioRuntime;
+
+fn format_workspace_badge(ws: &str, loc: UiLocale) -> String {
+    if loc.is_zh() {
+        format!("指定工作区：{ws}")
+    } else {
+        format!("Workspace: {ws}")
+    }
+}
+
+/// Resolve the display name for a saved window rule without falling back to `len() + 1`
+/// when editing an existing rule.
+fn resolve_window_rule_name(
+    raw_name: &str,
+    existing_name: Option<&str>,
+    app_pat: &str,
+    next_idx: usize,
+    loc: UiLocale,
+) -> String {
+    let trimmed = raw_name.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    if let Some(prev) = existing_name {
+        let prev_trimmed = prev.trim();
+        if !prev_trimmed.is_empty() {
+            return prev_trimmed.to_string();
+        }
+        return app_pat.to_string();
+    }
+    if loc.is_zh() {
+        format!("窗口规则 #{next_idx:02}")
+    } else {
+        format!("Window Rule #{next_idx:02}")
+    }
+}
+
+fn round_rule_ratio(raw: f64, min: f32, max: f32) -> f32 {
+    ((raw * 100.0).round() / 100.0).clamp(f64::from(min), f64::from(max)) as f32
+}
 
 fn format_rules_badge(rules: &[CustomWindowRule], loc: UiLocale) -> String {
     let enabled_count = rules.iter().filter(|r| r.enabled).count();
@@ -115,12 +155,13 @@ pub(super) fn build_window_rules_card(
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
-    let rules_state: Rc<RefCell<Vec<CustomWindowRule>>> =
-        Rc::new(RefCell::new(load_custom_window_rules(&niri_dir)));
+    // Loaded asynchronously off the GTK main thread.
+    let rules_state: Rc<RefCell<Vec<CustomWindowRule>>> = Rc::new(RefCell::new(Vec::new()));
+    let rules_loading = Rc::new(Cell::new(true));
     let editing_rule_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let save_busy = Rc::new(Cell::new(false));
 
-    let count_badge = gtk4::Label::new(Some(&format_rules_badge(&rules_state.borrow(), loc)));
+    let count_badge = gtk4::Label::new(Some(tr(loc, "读取中…", "Loading…")));
     count_badge.add_css_class("nyx-badge");
     count_badge.add_css_class("nyx-badge-accent");
     count_badge.add_css_class("nyx-tabular");
@@ -137,11 +178,19 @@ pub(super) fn build_window_rules_card(
     )));
     builder_title.add_css_class("nyx-nav-title");
     builder_title.set_halign(gtk4::Align::Start);
+    builder_title.set_wrap(true);
     builder_box.append(&builder_title);
 
-    // Row 1: Matchers & Workspace
-    let match_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    match_row.set_hexpand(true);
+    // Row 1: Matchers & Workspace (wrapping FlowBox prevents clipping at 880px in `en_US`)
+    let match_row = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .homogeneous(false)
+        .min_children_per_line(1)
+        .max_children_per_line(2)
+        .column_spacing(8)
+        .row_spacing(6)
+        .hexpand(true)
+        .build();
 
     let name_entry = gtk4::Entry::builder()
         .placeholder_text(tr(loc, "规则名称（可选）", "Rule name (optional)"))
@@ -202,15 +251,23 @@ pub(super) fn build_window_rules_card(
         }
     }
 
-    match_row.append(&name_entry);
-    match_row.append(&app_id_entry);
-    match_row.append(&title_entry);
-    match_row.append(&workspace_entry);
+    match_row.insert(&name_entry, -1);
+    match_row.insert(&app_id_entry, -1);
+    match_row.insert(&title_entry, -1);
+    match_row.insert(&workspace_entry, -1);
+    set_flow_children_unfocusable(&match_row);
     builder_box.append(&match_row);
 
-    // Row 2: Behavior & Privacy Switches
-    let switches_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
-    switches_row.set_hexpand(true);
+    // Row 2: Behavior & Privacy Switches (wrapping FlowBox prevents clipping at 880px)
+    let switches_row = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .homogeneous(false)
+        .min_children_per_line(1)
+        .max_children_per_line(4)
+        .column_spacing(14)
+        .row_spacing(6)
+        .hexpand(true)
+        .build();
 
     let (float_box, floating_sw) = make_labeled_switch(
         tr(loc, "默认悬浮", "Open Floating"),
@@ -253,27 +310,38 @@ pub(super) fn build_window_rules_card(
         ro_tip,
     );
 
-    switches_row.append(&float_box);
-    switches_row.append(&max_box);
-    switches_row.append(&full_box);
-    switches_row.append(&priv_box);
+    switches_row.insert(&float_box, -1);
+    switches_row.insert(&max_box, -1);
+    switches_row.insert(&full_box, -1);
+    switches_row.insert(&priv_box, -1);
+    set_flow_children_unfocusable(&switches_row);
     builder_box.append(&switches_row);
 
-    // Row 3: Opacity & Column Width Proportion Sliders
-    let sliders_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
-    sliders_row.set_hexpand(true);
+    // Row 3: Opacity & Column Width Proportion Sliders (0.01 precision preserves exact values like 0.87)
+    let sliders_row = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .homogeneous(false)
+        .min_children_per_line(1)
+        .max_children_per_line(2)
+        .column_spacing(14)
+        .row_spacing(8)
+        .hexpand(true)
+        .build();
 
+    let opacity_group = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    opacity_group.set_hexpand(true);
     let (op_toggle_box, opacity_sw) = make_labeled_switch(
         tr(loc, "自定义透明度", "Custom Opacity"),
         tr(loc, "启用窗口透明度覆盖", "Override window opacity"),
         runtime.read_only_mode,
         ro_tip,
     );
-    let opacity_adj = gtk4::Adjustment::new(0.90, 0.20, 1.00, 0.05, 0.10, 0.0);
+    let opacity_adj = gtk4::Adjustment::new(0.90, 0.20, 1.00, 0.01, 0.05, 0.0);
     let opacity_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&opacity_adj));
     opacity_scale.add_css_class("nyx-tactile-slider");
     opacity_scale.set_draw_value(false);
     opacity_scale.set_hexpand(true);
+    opacity_scale.set_size_request(120, -1);
     opacity_scale.set_sensitive(false);
     opacity_scale.update_property(&[gtk4::accessible::Property::Label(tr(
         loc,
@@ -296,11 +364,16 @@ pub(super) fn build_window_rules_card(
     {
         let lbl = opacity_ro.clone();
         opacity_scale.connect_value_changed(move |sc| {
-            let v = ((sc.value() * 20.0).round() / 20.0).clamp(0.20, 1.00);
+            let v = round_rule_ratio(sc.value(), MIN_WINDOW_RULE_OPACITY, MAX_WINDOW_RULE_OPACITY);
             lbl.set_text(&format!("{v:.2}"));
         });
     }
+    opacity_group.append(&op_toggle_box);
+    opacity_group.append(&opacity_scale);
+    opacity_group.append(&opacity_ro);
 
+    let width_group = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    width_group.set_hexpand(true);
     let (width_toggle_box, width_sw) = make_labeled_switch(
         tr(loc, "默认列宽比例", "Column Width"),
         tr(
@@ -311,11 +384,12 @@ pub(super) fn build_window_rules_card(
         runtime.read_only_mode,
         ro_tip,
     );
-    let width_adj = gtk4::Adjustment::new(0.50, 0.20, 1.00, 0.05, 0.10, 0.0);
+    let width_adj = gtk4::Adjustment::new(0.50, 0.20, 1.00, 0.01, 0.05, 0.0);
     let width_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&width_adj));
     width_scale.add_css_class("nyx-tactile-slider");
     width_scale.set_draw_value(false);
     width_scale.set_hexpand(true);
+    width_scale.set_size_request(120, -1);
     width_scale.set_sensitive(false);
     width_scale.update_property(&[gtk4::accessible::Property::Label(tr(
         loc,
@@ -338,17 +412,21 @@ pub(super) fn build_window_rules_card(
     {
         let lbl = width_ro.clone();
         width_scale.connect_value_changed(move |sc| {
-            let v = ((sc.value() * 20.0).round() / 20.0).clamp(0.20, 1.00);
+            let v = round_rule_ratio(
+                sc.value(),
+                MIN_WINDOW_RULE_COLUMN_PROPORTION,
+                MAX_WINDOW_RULE_COLUMN_PROPORTION,
+            );
             lbl.set_text(&format!("{v:.2}"));
         });
     }
+    width_group.append(&width_toggle_box);
+    width_group.append(&width_scale);
+    width_group.append(&width_ro);
 
-    sliders_row.append(&op_toggle_box);
-    sliders_row.append(&opacity_scale);
-    sliders_row.append(&opacity_ro);
-    sliders_row.append(&width_toggle_box);
-    sliders_row.append(&width_scale);
-    sliders_row.append(&width_ro);
+    sliders_row.insert(&opacity_group, -1);
+    sliders_row.insert(&width_group, -1);
+    set_flow_children_unfocusable(&sliders_row);
     builder_box.append(&sliders_row);
 
     // Row 4: Status & Submit/Cancel
@@ -441,95 +519,128 @@ pub(super) fn build_window_rules_card(
     }
 
     // Live regex feedback on app_id_entry and title_entry
-    {
-        let ae_v = app_id_entry.clone();
-        let te_v = title_entry.clone();
-        let st_v = status_lbl.clone();
-        let btn_v = btn_save_rule.clone();
+    let validate_live: Rc<dyn Fn()> = {
+        let ae_v = app_id_entry.downgrade();
+        let te_v = title_entry.downgrade();
+        let st_v = status_lbl.downgrade();
+        let btn_v = btn_save_rule.downgrade();
         let ro_v = runtime.read_only_mode;
         let busy_v = Rc::clone(&save_busy);
+        let loading_v = Rc::clone(&rules_loading);
 
-        let validate_live: Rc<dyn Fn()> = Rc::new(move || {
-            let app_pat = ae_v.text().trim().to_string();
-            let title_pat = te_v.text().trim().to_string();
+        Rc::new(move || {
+            let (Some(ae), Some(te), Some(st), Some(btn)) = (
+                ae_v.upgrade(),
+                te_v.upgrade(),
+                st_v.upgrade(),
+                btn_v.upgrade(),
+            ) else {
+                return;
+            };
+            let app_pat = ae.text().trim().to_string();
+            let title_pat = te.text().trim().to_string();
             let app_ok = app_pat.is_empty() || validate_window_rule_regex(&app_pat).is_ok();
             let title_ok = title_pat.is_empty() || validate_window_rule_regex(&title_pat).is_ok();
 
             if app_ok {
-                ae_v.remove_css_class("error");
+                ae.remove_css_class("error");
             } else {
-                ae_v.add_css_class("error");
+                ae.add_css_class("error");
             }
             if title_ok {
-                te_v.remove_css_class("error");
+                te.remove_css_class("error");
             } else {
-                te_v.add_css_class("error");
+                te.add_css_class("error");
             }
 
             if !app_ok || !title_ok {
-                st_v.add_css_class("error");
-                st_v.set_text(tr(
+                st.add_css_class("error");
+                st.set_text(tr(
                     loc,
                     "窗口正则语法无效，请检查括号、方括号或重复限定符。",
                     "Invalid regex syntax; check brackets, parentheses, or quantifiers.",
                 ));
-                btn_v.set_sensitive(false);
+                btn.set_sensitive(false);
             } else {
-                st_v.remove_css_class("error");
+                st.remove_css_class("error");
                 if !busy_v.get() {
-                    st_v.set_text(default_hint);
+                    st.set_text(default_hint);
                 }
-                btn_v.set_sensitive(!ro_v && !busy_v.get() && !app_pat.is_empty());
+                btn.set_sensitive(
+                    !ro_v && !loading_v.get() && !busy_v.get() && !app_pat.is_empty(),
+                );
             }
-        });
-        validate_live();
-        {
-            let v = Rc::clone(&validate_live);
-            app_id_entry.connect_changed(move |_| v());
-        }
-        {
-            let v = Rc::clone(&validate_live);
-            title_entry.connect_changed(move |_| v());
-        }
+        })
+    };
+    validate_live();
+    {
+        let v = Rc::clone(&validate_live);
+        app_id_entry.connect_changed(move |_| v());
+    }
+    {
+        let v = Rc::clone(&validate_live);
+        title_entry.connect_changed(move |_| v());
     }
 
     type RebuildFn = Rc<dyn Fn()>;
     let rebuild_slot: Rc<RefCell<Option<RebuildFn>>> = Rc::new(RefCell::new(None));
+    let rebuild_slot_weak = Rc::downgrade(&rebuild_slot);
 
     let rebuild_rules_fn: RebuildFn = {
-        let list_w = rules_list_box;
+        let list_weak = rules_list_box.downgrade();
         let state_ref = Rc::clone(&rules_state);
-        let badge_w = count_badge;
+        let loading_ref = Rc::clone(&rules_loading);
+        let badge_weak = count_badge.downgrade();
         let rt_base = runtime.clone();
         let coord_base = coord.clone();
-        let status_base = status_lbl.clone();
+        let status_weak = status_lbl.downgrade();
         let busy_base = Rc::clone(&save_busy);
-        let save_btn_base = btn_save_rule.clone();
-        let slot_base = Rc::clone(&rebuild_slot);
+        let save_btn_weak = btn_save_rule.downgrade();
+        let slot_weak = rebuild_slot_weak.clone();
         let dir_base = niri_dir.clone();
 
         let edit_id_ref = Rc::clone(&editing_rule_id);
-        let ne_edit = name_entry.clone();
-        let ae_edit = app_id_entry.clone();
-        let te_edit = title_entry.clone();
-        let wse_edit = workspace_entry.clone();
-        let fl_edit = floating_sw.clone();
-        let mx_edit = maximized_sw.clone();
-        let fs_edit = fullscreen_sw.clone();
-        let pr_edit = privacy_sw.clone();
-        let op_sw_edit = opacity_sw.clone();
-        let op_sc_edit = opacity_scale.clone();
-        let op_ro_edit = opacity_ro.clone();
-        let wd_sw_edit = width_sw.clone();
-        let wd_sc_edit = width_scale.clone();
-        let wd_ro_edit = width_ro.clone();
-        let b_cancel_edit = btn_cancel_edit;
+        let ne_edit = name_entry.downgrade();
+        let ae_edit = app_id_entry.downgrade();
+        let te_edit = title_entry.downgrade();
+        let wse_edit = workspace_entry.downgrade();
+        let fl_edit = floating_sw.downgrade();
+        let mx_edit = maximized_sw.downgrade();
+        let fs_edit = fullscreen_sw.downgrade();
+        let pr_edit = privacy_sw.downgrade();
+        let op_sw_edit = opacity_sw.downgrade();
+        let op_sc_edit = opacity_scale.downgrade();
+        let op_ro_edit = opacity_ro.downgrade();
+        let wd_sw_edit = width_sw.downgrade();
+        let wd_sc_edit = width_scale.downgrade();
+        let wd_ro_edit = width_ro.downgrade();
+        let b_cancel_edit = btn_cancel_edit.downgrade();
         let rst_edit = Rc::clone(&reset_form_fn);
+        let val_edit = Rc::downgrade(&validate_live);
 
         Rc::new(move || {
+            let Some(list_w) = list_weak.upgrade() else {
+                return;
+            };
             clear_box_children(&list_w);
+            if loading_ref.get() {
+                if let Some(bw) = badge_weak.upgrade() {
+                    bw.set_text(tr(loc, "读取中…", "Loading…"));
+                }
+                let loading_lbl = gtk4::Label::new(Some(tr(
+                    loc,
+                    "正在读取自定义窗口规则配置…",
+                    "Loading custom window rules…",
+                )));
+                loading_lbl.add_css_class("nyx-caption");
+                loading_lbl.set_halign(gtk4::Align::Start);
+                list_w.append(&loading_lbl);
+                return;
+            }
             let snapshot = state_ref.borrow().clone();
-            badge_w.set_text(&format_rules_badge(&snapshot, loc));
+            if let Some(bw) = badge_weak.upgrade() {
+                bw.set_text(&format_rules_badge(&snapshot, loc));
+            }
 
             if snapshot.is_empty() {
                 let empty = gtk4::Label::new(Some(tr(
@@ -539,6 +650,7 @@ pub(super) fn build_window_rules_card(
                 )));
                 empty.add_css_class("nyx-caption");
                 empty.set_halign(gtk4::Align::Start);
+                empty.set_wrap(true);
                 list_w.append(&empty);
                 return;
             }
@@ -551,14 +663,21 @@ pub(super) fn build_window_rules_card(
                 row.add_css_class("nyx-stream-row");
                 row.set_hexpand(true);
 
+                let title_str = if rule.name.trim().is_empty() {
+                    rule.app_id_regex.clone()
+                } else {
+                    rule.name.trim().to_string()
+                };
+
                 let sw = gtk4::Switch::new();
                 sw.set_active(rule.enabled);
                 sw.set_valign(gtk4::Align::Center);
-                sw.update_property(&[gtk4::accessible::Property::Label(tr(
-                    loc,
-                    "启用窗口规则",
-                    "Enable window rule",
-                ))]);
+                let sw_a11y = if loc.is_zh() {
+                    format!("启用窗口规则 {title_str}")
+                } else {
+                    format!("Enable window rule {title_str}")
+                };
+                sw.update_property(&[gtk4::accessible::Property::Label(&sw_a11y)]);
                 set_pointer(&sw);
                 if ro || is_busy {
                     sw.set_sensitive(false);
@@ -570,11 +689,6 @@ pub(super) fn build_window_rules_card(
                 let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
                 text_col.set_hexpand(true);
 
-                let title_str = if rule.name.trim().is_empty() {
-                    rule.app_id_regex.clone()
-                } else {
-                    rule.name.trim().to_string()
-                };
                 let t_lbl = gtk4::Label::new(Some(&title_str));
                 t_lbl.add_css_class("nyx-nav-title");
                 t_lbl.add_css_class("nyx-user-content");
@@ -594,8 +708,14 @@ pub(super) fn build_window_rules_card(
                 configure_ellipsize(&p_lbl, 56);
                 text_col.append(&p_lbl);
 
-                // Feature badges row
-                let badges_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                // Feature badges row (wrapping FlowBox so multi-badge rules never clip)
+                let badges_row = gtk4::FlowBox::builder()
+                    .selection_mode(gtk4::SelectionMode::None)
+                    .homogeneous(false)
+                    .max_children_per_line(8)
+                    .column_spacing(6)
+                    .row_spacing(4)
+                    .build();
                 let add_badge = |txt: &str, extra_cls: Option<&str>, user_content: bool| {
                     let b = gtk4::Label::new(Some(txt));
                     b.add_css_class("nyx-badge");
@@ -605,7 +725,7 @@ pub(super) fn build_window_rules_card(
                     if user_content {
                         b.add_css_class("nyx-user-content");
                     }
-                    badges_row.append(&b);
+                    badges_row.insert(&b, -1);
                 };
                 if rule.open_floating {
                     add_badge(tr(loc, "悬浮", "Floating"), Some("nyx-badge-accent"), false);
@@ -632,10 +752,10 @@ pub(super) fn build_window_rules_card(
                 if let Some(ref ws) = rule.open_on_workspace
                     && !ws.trim().is_empty()
                 {
-                    add_badge(tr(loc, "指定工作区：", "Workspace:"), None, false);
-                    add_badge(ws.trim(), None, true);
+                    add_badge(&format_workspace_badge(ws.trim(), loc), None, true);
                 }
                 if badges_row.first_child().is_some() {
+                    set_flow_children_unfocusable(&badges_row);
                     text_col.append(&badges_row);
                 }
 
@@ -644,6 +764,12 @@ pub(super) fn build_window_rules_card(
 
                 let edit_btn = make_pill_button(tr(loc, "编辑", "Edit"), false);
                 edit_btn.set_valign(gtk4::Align::Center);
+                let edit_a11y = if loc.is_zh() {
+                    format!("编辑窗口规则 {title_str}")
+                } else {
+                    format!("Edit window rule {title_str}")
+                };
+                edit_btn.update_property(&[gtk4::accessible::Property::Label(&edit_a11y)]);
                 if ro || is_busy {
                     edit_btn.set_sensitive(false);
                     if ro {
@@ -654,6 +780,12 @@ pub(super) fn build_window_rules_card(
                 let del_btn = gtk4::Button::with_label(tr(loc, "删除", "Delete"));
                 del_btn.add_css_class("nyx-action-danger");
                 del_btn.set_valign(gtk4::Align::Center);
+                let del_a11y = if loc.is_zh() {
+                    format!("删除窗口规则 {title_str}")
+                } else {
+                    format!("Delete window rule {title_str}")
+                };
+                del_btn.update_property(&[gtk4::accessible::Property::Label(&del_a11y)]);
                 set_pointer(&del_btn);
                 if ro || is_busy {
                     del_btn.set_sensitive(false);
@@ -680,9 +812,9 @@ pub(super) fn build_window_rules_card(
                     let wd_s = wd_sw_edit.clone();
                     let wd_sc = wd_sc_edit.clone();
                     let wd_r = wd_ro_edit.clone();
-                    let b_save = save_btn_base.clone();
+                    let b_save = save_btn_weak.clone();
                     let b_cancel = b_cancel_edit.clone();
-                    let st_lbl = status_base.clone();
+                    let st_lbl = status_weak.clone();
                     let ro_e = ro;
 
                     edit_btn.connect_clicked(move |_| {
@@ -690,60 +822,102 @@ pub(super) fn build_window_rules_card(
                             return;
                         }
                         *eid.borrow_mut() = Some(rule_c.id.clone());
-                        ne.set_text(&rule_c.name);
-                        ae.set_text(&rule_c.app_id_regex);
-                        te.set_text(rule_c.title_regex.as_deref().unwrap_or(""));
-                        wse.set_text(rule_c.open_on_workspace.as_deref().unwrap_or(""));
-                        fl.set_active(rule_c.open_floating);
-                        mx.set_active(rule_c.open_maximized);
-                        fs_w.set_active(rule_c.open_fullscreen);
-                        pr.set_active(rule_c.block_out_from_screencast);
+                        if let Some(w) = ne.upgrade() {
+                            w.set_text(&rule_c.name);
+                        }
+                        if let Some(w) = ae.upgrade() {
+                            w.set_text(&rule_c.app_id_regex);
+                            let _ = w.grab_focus();
+                        }
+                        if let Some(w) = te.upgrade() {
+                            w.set_text(rule_c.title_regex.as_deref().unwrap_or(""));
+                        }
+                        if let Some(w) = wse.upgrade() {
+                            w.set_text(rule_c.open_on_workspace.as_deref().unwrap_or(""));
+                        }
+                        if let Some(w) = fl.upgrade() {
+                            w.set_active(rule_c.open_floating);
+                        }
+                        if let Some(w) = mx.upgrade() {
+                            w.set_active(rule_c.open_maximized);
+                        }
+                        if let Some(w) = fs_w.upgrade() {
+                            w.set_active(rule_c.open_fullscreen);
+                        }
+                        if let Some(w) = pr.upgrade() {
+                            w.set_active(rule_c.block_out_from_screencast);
+                        }
 
                         if let Some(op) = rule_c.opacity {
-                            op_s.set_active(true);
-                            op_sc.set_sensitive(true);
-                            op_sc.set_value(f64::from(op));
-                            op_r.set_text(&format!("{op:.2}"));
+                            if let Some(w) = op_s.upgrade() {
+                                w.set_active(true);
+                            }
+                            if let Some(w) = op_sc.upgrade() {
+                                w.set_sensitive(true);
+                                w.set_value(f64::from(op));
+                            }
+                            if let Some(w) = op_r.upgrade() {
+                                w.set_text(&format!("{op:.2}"));
+                            }
                         } else {
-                            op_s.set_active(false);
-                            op_sc.set_sensitive(false);
+                            if let Some(w) = op_s.upgrade() {
+                                w.set_active(false);
+                            }
+                            if let Some(w) = op_sc.upgrade() {
+                                w.set_sensitive(false);
+                            }
                         }
                         if let Some(wp) = rule_c.default_column_width_proportion {
-                            wd_s.set_active(true);
-                            wd_sc.set_sensitive(true);
-                            wd_sc.set_value(f64::from(wp));
-                            wd_r.set_text(&format!("{wp:.2}"));
+                            if let Some(w) = wd_s.upgrade() {
+                                w.set_active(true);
+                            }
+                            if let Some(w) = wd_sc.upgrade() {
+                                w.set_sensitive(true);
+                                w.set_value(f64::from(wp));
+                            }
+                            if let Some(w) = wd_r.upgrade() {
+                                w.set_text(&format!("{wp:.2}"));
+                            }
                         } else {
-                            wd_s.set_active(false);
-                            wd_sc.set_sensitive(false);
+                            if let Some(w) = wd_s.upgrade() {
+                                w.set_active(false);
+                            }
+                            if let Some(w) = wd_sc.upgrade() {
+                                w.set_sensitive(false);
+                            }
                         }
 
-                        b_save.set_label(tr(loc, "校验并保存修改", "Validate & Save Changes"));
-                        b_save.set_sensitive(true);
-                        b_cancel.set_visible(true);
-                        st_lbl.remove_css_class("error");
-                        st_lbl.set_text(tr(
-                            loc,
-                            "正在编辑已选窗口规则，完成后点击校验并保存修改。",
-                            "Editing selected window rule; click Validate & Save Changes when ready.",
-                        ));
-                        let _ = ae.grab_focus();
+                        if let Some(w) = b_save.upgrade() {
+                            w.set_label(tr(loc, "校验并保存修改", "Validate & Save Changes"));
+                            w.set_sensitive(true);
+                        }
+                        if let Some(w) = b_cancel.upgrade() {
+                            w.set_visible(true);
+                        }
+                        if let Some(w) = st_lbl.upgrade() {
+                            w.remove_css_class("error");
+                            w.set_text(tr(
+                                loc,
+                                "正在编辑已选窗口规则，完成后点击校验并保存修改。",
+                                "Editing selected window rule; click Validate & Save Changes when ready.",
+                            ));
+                        }
                     });
                 }
 
-                // Toggle enabled handler
+                // Toggle enabled handler (never destroy Switch inside its own `state-set` handler)
                 {
                     let rule_id = rule.id.clone();
                     let st_tg = Rc::clone(&state_ref);
                     let rt_tg = rt_base.clone();
                     let coord_tg = coord_base.clone();
-                    let status_tg = status_base.clone();
+                    let status_tg = status_weak.clone();
                     let busy_tg = Rc::clone(&busy_base);
-                    let save_tg = save_btn_base.clone();
-                    let slot_tg = Rc::clone(&slot_base);
+                    let val_tg = val_edit.clone();
+                    let slot_tg = slot_weak.clone();
                     let dir_tg = dir_base.clone();
 
-                    sw.connect_state_set(move |_, enabled| {
+                    sw.connect_state_set(move |sw_ref, enabled| {
                         if rt_tg.read_only_mode || busy_tg.get() {
                             return glib::Propagation::Stop;
                         }
@@ -752,9 +926,9 @@ pub(super) fn build_window_rules_card(
                             target.enabled = enabled;
                         }
                         busy_tg.set(true);
-                        save_tg.set_sensitive(false);
-                        if let Some(ref cb) = *slot_tg.borrow() {
-                            cb();
+                        sw_ref.set_sensitive(false);
+                        if let Some(v) = val_tg.upgrade() {
+                            v();
                         }
 
                         let next_bg = next_rules.clone();
@@ -762,11 +936,10 @@ pub(super) fn build_window_rules_card(
                         let niri_client = rt_tg.niri.clone();
                         let st_done = Rc::clone(&st_tg);
                         let busy_done = Rc::clone(&busy_tg);
-                        let save_done = save_tg.clone();
+                        let val_done = val_tg.clone();
                         let status_done = status_tg.clone();
                         let coord_done = coord_tg.clone();
-                        let slot_done = Rc::clone(&slot_tg);
-                        let rt_done = rt_tg.clone();
+                        let slot_done = slot_tg.clone();
 
                         coord_tg.spawn_scoped(
                             &rt_tg,
@@ -774,48 +947,77 @@ pub(super) fn build_window_rules_card(
                                 save_custom_window_rules_validated(&dir_bg, &next_bg)
                                     .await
                                     .map_err(|e| e.to_string())?;
-                                if let Some(client) = niri_client {
-                                    let _ = client
+                                let reload_err = if let Some(client) = niri_client {
+                                    client
                                         .action(NiriAction::LoadConfigFile { path: None })
-                                        .await;
-                                }
-                                Ok::<Vec<CustomWindowRule>, String>(next_bg)
+                                        .await
+                                        .err()
+                                        .map(|e| e.to_string())
+                                } else {
+                                    None
+                                };
+                                Ok::<(Vec<CustomWindowRule>, Option<String>), String>((
+                                    next_bg, reload_err,
+                                ))
                             },
                             move |res| {
                                 busy_done.set(false);
-                                save_done.set_sensitive(!rt_done.read_only_mode);
+                                if let Some(v) = val_done.upgrade() {
+                                    v();
+                                }
                                 match res {
-                                    Ok(saved) => {
+                                    Ok((saved, reload_err)) => {
                                         *st_done.borrow_mut() = saved;
-                                        status_done.remove_css_class("error");
-                                        let msg = if enabled {
-                                            tr(
+                                        if let Some(re) = reload_err {
+                                            let base = tr(
                                                 loc,
-                                                "已启用应用窗口规则并刷新 Niri 配置。",
-                                                "Enabled window rule and reloaded Niri config.",
-                                            )
+                                                "窗口规则已保存，但 Niri 热重载失败",
+                                                "Window rule saved, but Niri reload failed",
+                                            );
+                                            let msg = format!("{base} ({re})");
+                                            if let Some(sl) = status_done.upgrade() {
+                                                sl.add_css_class("error");
+                                                sl.set_text(&msg);
+                                            }
+                                            coord_done.toast(&msg);
                                         } else {
-                                            tr(
-                                                loc,
-                                                "已停用应用窗口规则并刷新 Niri 配置。",
-                                                "Disabled window rule and reloaded Niri config.",
-                                            )
-                                        };
-                                        status_done.set_text(msg);
-                                        coord_done.toast(msg);
+                                            let msg = if enabled {
+                                                tr(
+                                                    loc,
+                                                    "已启用应用窗口规则并刷新 Niri 配置。",
+                                                    "Enabled window rule and reloaded Niri config.",
+                                                )
+                                            } else {
+                                                tr(
+                                                    loc,
+                                                    "已停用应用窗口规则并刷新 Niri 配置。",
+                                                    "Disabled window rule and reloaded Niri config.",
+                                                )
+                                            };
+                                            if let Some(sl) = status_done.upgrade() {
+                                                sl.remove_css_class("error");
+                                                sl.set_text(msg);
+                                            }
+                                            coord_done.toast(msg);
+                                        }
                                     }
-                                    Err(_) => {
-                                        status_done.add_css_class("error");
-                                        let msg = tr(
+                                    Err(err) => {
+                                        let base = tr(
                                             loc,
                                             "更新窗口规则失败，已保留原有 custom-window-rules.kdl。",
                                             "Failed updating window rule; custom-window-rules.kdl unchanged.",
                                         );
-                                        status_done.set_text(msg);
-                                        coord_done.toast(msg);
+                                        let msg = format!("{base} ({err})");
+                                        if let Some(sl) = status_done.upgrade() {
+                                            sl.add_css_class("error");
+                                            sl.set_text(&msg);
+                                        }
+                                        coord_done.toast(&msg);
                                     }
                                 }
-                                if let Some(ref cb) = *slot_done.borrow() {
+                                if let Some(slot) = slot_done.upgrade()
+                                    && let Some(ref cb) = *slot.borrow()
+                                {
                                     cb();
                                 }
                             },
@@ -824,97 +1026,166 @@ pub(super) fn build_window_rules_card(
                     });
                 }
 
-                // Delete handler
+                // Delete handler (confirm before removing)
                 {
                     let rule_id = rule.id.clone();
+                    let rule_title_del = title_str.clone();
                     let eid_del = Rc::clone(&edit_id_ref);
                     let rst_del = Rc::clone(&rst_edit);
                     let st_del = Rc::clone(&state_ref);
                     let rt_del = rt_base.clone();
                     let coord_del = coord_base.clone();
-                    let status_del = status_base.clone();
+                    let status_del = status_weak.clone();
                     let busy_del = Rc::clone(&busy_base);
-                    let save_del = save_btn_base.clone();
-                    let slot_del = Rc::clone(&slot_base);
+                    let val_del = val_edit.clone();
+                    let slot_del = slot_weak.clone();
                     let dir_del = dir_base.clone();
 
-                    del_btn.connect_clicked(move |_| {
+                    del_btn.connect_clicked(move |btn| {
                         if rt_del.read_only_mode || busy_del.get() {
                             return;
                         }
-                        let mut next_rules = st_del.borrow().clone();
-                        next_rules.retain(|r| r.id != rule_id);
-                        if eid_del.borrow().as_deref() == Some(rule_id.as_str()) {
-                            rst_del();
-                        }
+                        let heading = tr(loc, "确认删除该窗口规则？", "Delete window rule?");
+                        let body = if loc.is_zh() {
+                            format!(
+                                "即将从 custom-window-rules.kdl 删除“{rule_title_del}”并校验热重载 Niri 配置。"
+                            )
+                        } else {
+                            format!(
+                                "Remove \"{rule_title_del}\" from custom-window-rules.kdl and validate/reload Niri config?"
+                            )
+                        };
+                        let accept = tr(loc, "删除规则", "Delete Rule");
 
-                        busy_del.set(true);
-                        save_del.set_sensitive(false);
-                        if let Some(ref cb) = *slot_del.borrow() {
-                            cb();
-                        }
-                        status_del.remove_css_class("error");
-                        status_del.set_text(tr(
-                            loc,
-                            "正在校验并更新 custom-window-rules.kdl…",
-                            "Validating and updating custom-window-rules.kdl…",
-                        ));
+                        let rule_id_ok = rule_id.clone();
+                        let eid_ok = Rc::clone(&eid_del);
+                        let rst_ok = Rc::clone(&rst_del);
+                        let st_ok = Rc::clone(&st_del);
+                        let rt_ok = rt_del.clone();
+                        let coord_ok = coord_del.clone();
+                        let status_ok = status_del.clone();
+                        let busy_ok = Rc::clone(&busy_del);
+                        let val_ok = val_del.clone();
+                        let slot_ok = slot_del.clone();
+                        let dir_ok = dir_del.clone();
 
-                        let next_bg = next_rules.clone();
-                        let dir_bg = dir_del.clone();
-                        let niri_client = rt_del.niri.clone();
-                        let st_done = Rc::clone(&st_del);
-                        let busy_done = Rc::clone(&busy_del);
-                        let save_done = save_del.clone();
-                        let status_done = status_del.clone();
-                        let coord_done = coord_del.clone();
-                        let slot_done = Rc::clone(&slot_del);
-                        let rt_done = rt_del.clone();
+                        confirm_destructive(Some(btn), heading, &body, accept, move || {
+                            if rt_ok.read_only_mode || busy_ok.get() {
+                                return;
+                            }
+                            let mut next_rules = st_ok.borrow().clone();
+                            next_rules.retain(|r| r.id != rule_id_ok);
 
-                        coord_del.spawn_scoped(
-                            &rt_del,
-                            async move {
-                                save_custom_window_rules_validated(&dir_bg, &next_bg)
-                                    .await
-                                    .map_err(|e| e.to_string())?;
-                                if let Some(client) = niri_client {
-                                    let _ = client
-                                        .action(NiriAction::LoadConfigFile { path: None })
-                                        .await;
-                                }
-                                Ok::<Vec<CustomWindowRule>, String>(next_bg)
-                            },
-                            move |res| {
-                                busy_done.set(false);
-                                save_done.set_sensitive(!rt_done.read_only_mode);
-                                match res {
-                                    Ok(saved) => {
-                                        *st_done.borrow_mut() = saved;
-                                        status_done.remove_css_class("error");
-                                        let msg = tr(
-                                            loc,
-                                            "已删除窗口规则并热重载 Niri 配置。",
-                                            "Deleted window rule and reloaded Niri config.",
-                                        );
-                                        status_done.set_text(msg);
-                                        coord_done.toast(msg);
+                            busy_ok.set(true);
+                            if let Some(v) = val_ok.upgrade() {
+                                v();
+                            }
+                            if let Some(slot) = slot_ok.upgrade()
+                                && let Some(ref cb) = *slot.borrow()
+                            {
+                                cb();
+                            }
+                            if let Some(sl) = status_ok.upgrade() {
+                                sl.remove_css_class("error");
+                                sl.set_text(tr(
+                                    loc,
+                                    "正在校验并更新 custom-window-rules.kdl…",
+                                    "Validating and updating custom-window-rules.kdl…",
+                                ));
+                            }
+
+                            let next_bg = next_rules.clone();
+                            let dir_bg = dir_ok.clone();
+                            let niri_client = rt_ok.niri.clone();
+                            let st_done = Rc::clone(&st_ok);
+                            let busy_done = Rc::clone(&busy_ok);
+                            let val_done = val_ok.clone();
+                            let status_done = status_ok.clone();
+                            let coord_done = coord_ok.clone();
+                            let slot_done = slot_ok.clone();
+                            let eid_done = eid_ok;
+                            let rst_done = rst_ok;
+                            let deleted_id = rule_id_ok;
+
+                            coord_ok.spawn_scoped(
+                                &rt_ok,
+                                async move {
+                                    save_custom_window_rules_validated(&dir_bg, &next_bg)
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                    let reload_err = if let Some(client) = niri_client {
+                                        client
+                                            .action(NiriAction::LoadConfigFile { path: None })
+                                            .await
+                                            .err()
+                                            .map(|e| e.to_string())
+                                    } else {
+                                        None
+                                    };
+                                    Ok::<(Vec<CustomWindowRule>, Option<String>), String>((
+                                        next_bg, reload_err,
+                                    ))
+                                },
+                                move |res| {
+                                    busy_done.set(false);
+                                    if let Some(v) = val_done.upgrade() {
+                                        v();
                                     }
-                                    Err(_) => {
-                                        status_done.add_css_class("error");
-                                        let msg = tr(
-                                            loc,
-                                            "删除窗口规则失败，已保留原有 custom-window-rules.kdl。",
-                                            "Failed removing window rule; custom-window-rules.kdl unchanged.",
-                                        );
-                                        status_done.set_text(msg);
-                                        coord_done.toast(msg);
+                                    match res {
+                                        Ok((saved, reload_err)) => {
+                                            *st_done.borrow_mut() = saved;
+                                            if eid_done.borrow().as_deref()
+                                                == Some(deleted_id.as_str())
+                                            {
+                                                rst_done();
+                                            }
+                                            if let Some(re) = reload_err {
+                                                let base = tr(
+                                                    loc,
+                                                    "已删除窗口规则，但 Niri 热重载失败",
+                                                    "Deleted window rule, but Niri reload failed",
+                                                );
+                                                let msg = format!("{base} ({re})");
+                                                if let Some(sl) = status_done.upgrade() {
+                                                    sl.add_css_class("error");
+                                                    sl.set_text(&msg);
+                                                }
+                                                coord_done.toast(&msg);
+                                            } else {
+                                                let msg = tr(
+                                                    loc,
+                                                    "已删除窗口规则并热重载 Niri 配置。",
+                                                    "Deleted window rule and reloaded Niri config.",
+                                                );
+                                                if let Some(sl) = status_done.upgrade() {
+                                                    sl.remove_css_class("error");
+                                                    sl.set_text(msg);
+                                                }
+                                                coord_done.toast(msg);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let base = tr(
+                                                loc,
+                                                "删除窗口规则失败，已保留原有 custom-window-rules.kdl。",
+                                                "Failed removing window rule; custom-window-rules.kdl unchanged.",
+                                            );
+                                            let msg = format!("{base} ({err})");
+                                            if let Some(sl) = status_done.upgrade() {
+                                                sl.add_css_class("error");
+                                                sl.set_text(&msg);
+                                            }
+                                            coord_done.toast(&msg);
+                                        }
                                     }
-                                }
-                                if let Some(ref cb) = *slot_done.borrow() {
-                                    cb();
-                                }
-                            },
-                        );
+                                    if let Some(slot) = slot_done.upgrade()
+                                        && let Some(ref cb) = *slot.borrow()
+                                    {
+                                        cb();
+                                    }
+                                },
+                            );
+                        });
                     });
                 }
 
@@ -925,7 +1196,40 @@ pub(super) fn build_window_rules_card(
         })
     };
     *rebuild_slot.borrow_mut() = Some(Rc::clone(&rebuild_rules_fn));
+    {
+        let slot_destroy = Rc::clone(&rebuild_slot);
+        card.connect_destroy(move |_| {
+            *slot_destroy.borrow_mut() = None;
+        });
+    }
     rebuild_rules_fn();
+
+    // Load custom window rules asynchronously off the GTK main thread.
+    {
+        let dir_init = niri_dir.clone();
+        let st_init = Rc::clone(&rules_state);
+        let loading_init = Rc::clone(&rules_loading);
+        let slot_init = rebuild_slot_weak.clone();
+        let val_init = Rc::clone(&validate_live);
+        coord.spawn_scoped(
+            runtime,
+            async move {
+                tokio::task::spawn_blocking(move || load_custom_window_rules(&dir_init))
+                    .await
+                    .unwrap_or_default()
+            },
+            move |loaded| {
+                loading_init.set(false);
+                *st_init.borrow_mut() = loaded;
+                val_init();
+                if let Some(slot) = slot_init.upgrade()
+                    && let Some(ref cb) = *slot.borrow()
+                {
+                    cb();
+                }
+            },
+        );
+    }
 
     for entry in [&name_entry, &app_id_entry, &title_entry, &workspace_entry] {
         let b = btn_save_rule.clone();
@@ -941,6 +1245,7 @@ pub(super) fn build_window_rules_card(
         let rt_s = runtime.clone();
         let coord_s = coord.clone();
         let state_s = Rc::clone(&rules_state);
+        let loading_s = Rc::clone(&rules_loading);
         let edit_id_s = Rc::clone(&editing_rule_id);
         let busy_s = Rc::clone(&save_busy);
         let ne = name_entry;
@@ -958,11 +1263,12 @@ pub(super) fn build_window_rules_card(
         let st_lbl = status_lbl;
         let btn_s = btn_save_rule;
         let rst_s = reset_form_fn;
-        let rows_s = rebuild_rules_fn;
+        let rows_s = rebuild_slot_weak;
+        let val_s = validate_live;
         let dir_s = niri_dir;
 
         btn_s.clone().connect_clicked(move |_| {
-            if rt_s.read_only_mode || busy_s.get() {
+            if rt_s.read_only_mode || loading_s.get() || busy_s.get() {
                 return;
             }
             ae.remove_css_class("error");
@@ -1002,44 +1308,38 @@ pub(super) fn build_window_rules_card(
             let id = editing_existing_id
                 .clone()
                 .unwrap_or_else(|| format!("winrule-{ts}"));
-            let existing_enabled = editing_existing_id
-                .as_deref()
-                .and_then(|eid| {
-                    state_s
-                        .borrow()
-                        .iter()
-                        .find(|r| r.id == eid)
-                        .map(|r| r.enabled)
-                })
-                .unwrap_or(true);
+            let (existing_enabled, existing_name) = {
+                let guard = state_s.borrow();
+                editing_existing_id
+                    .as_deref()
+                    .and_then(|eid| guard.iter().find(|r| r.id == eid))
+                    .map_or((true, None), |r| (r.enabled, Some(r.name.clone())))
+            };
 
-            let raw_name = ne.text().trim().to_string();
+            let raw_name = ne.text();
             let next_idx = state_s.borrow().len() + 1;
-            let rule_name = if !raw_name.is_empty() {
-                raw_name
-            } else if loc.is_zh() {
-                format!("窗口规则 #{next_idx:02}")
-            } else {
-                format!("Window Rule #{next_idx:02}")
-            };
+            let rule_name = resolve_window_rule_name(
+                &raw_name,
+                existing_name.as_deref(),
+                &app_pat,
+                next_idx,
+                loc,
+            );
 
-            let opacity = if op_sw.is_active() {
-                let v = ((op_sc.value() * 20.0).round() / 20.0)
-                    .clamp(f64::from(MIN_WINDOW_RULE_OPACITY), f64::from(MAX_WINDOW_RULE_OPACITY))
-                    as f32;
-                Some(v)
-            } else {
-                None
-            };
-            let width_prop = if wd_sw.is_active() {
-                let v = ((wd_sc.value() * 20.0).round() / 20.0).clamp(
-                    f64::from(MIN_WINDOW_RULE_COLUMN_PROPORTION),
-                    f64::from(MAX_WINDOW_RULE_COLUMN_PROPORTION),
-                ) as f32;
-                Some(v)
-            } else {
-                None
-            };
+            let opacity = op_sw.is_active().then(|| {
+                round_rule_ratio(
+                    op_sc.value(),
+                    MIN_WINDOW_RULE_OPACITY,
+                    MAX_WINDOW_RULE_OPACITY,
+                )
+            });
+            let width_prop = wd_sw.is_active().then(|| {
+                round_rule_ratio(
+                    wd_sc.value(),
+                    MIN_WINDOW_RULE_COLUMN_PROPORTION,
+                    MAX_WINDOW_RULE_COLUMN_PROPORTION,
+                )
+            });
             let ws_raw = wse.text().trim().to_string();
 
             let candidate = CustomWindowRule {
@@ -1080,8 +1380,12 @@ pub(super) fn build_window_rules_card(
             }
 
             busy_s.set(true);
-            btn_s.set_sensitive(false);
-            rows_s();
+            val_s();
+            if let Some(slot) = rows_s.upgrade()
+                && let Some(ref cb) = *slot.borrow()
+            {
+                cb();
+            }
             st_lbl.remove_css_class("error");
             st_lbl.set_text(tr(
                 loc,
@@ -1094,12 +1398,11 @@ pub(super) fn build_window_rules_card(
             let niri_client = rt_s.niri.clone();
             let state_done = Rc::clone(&state_s);
             let busy_done = Rc::clone(&busy_s);
-            let btn_done = btn_s.clone();
+            let val_done = Rc::clone(&val_s);
             let st_done = st_lbl.clone();
             let coord_done = coord_s.clone();
             let rst_done = Rc::clone(&rst_s);
-            let rows_done = Rc::clone(&rows_s);
-            let rt_done = rt_s.clone();
+            let rows_done = rows_s.clone();
             let was_edit = editing_existing_id.is_some();
 
             coord_s.spawn_scoped(
@@ -1108,51 +1411,74 @@ pub(super) fn build_window_rules_card(
                     save_custom_window_rules_validated(&dir_bg, &next_bg)
                         .await
                         .map_err(|e| e.to_string())?;
-                    if let Some(client) = niri_client {
-                        let _ = client
+                    let reload_err = if let Some(client) = niri_client {
+                        client
                             .action(NiriAction::LoadConfigFile { path: None })
-                            .await;
-                    }
-                    Ok::<Vec<CustomWindowRule>, String>(next_bg)
+                            .await
+                            .err()
+                            .map(|e| e.to_string())
+                    } else {
+                        None
+                    };
+                    Ok::<(Vec<CustomWindowRule>, Option<String>), String>((next_bg, reload_err))
                 },
                 move |res| {
                     busy_done.set(false);
-                    btn_done.set_sensitive(!rt_done.read_only_mode);
                     match res {
-                        Ok(saved) => {
+                        Ok((saved, reload_err)) => {
                             *state_done.borrow_mut() = saved;
                             rst_done();
-                            st_done.remove_css_class("error");
-                            let msg = if was_edit {
-                                tr(
+                            val_done();
+                            if let Some(re) = reload_err {
+                                st_done.add_css_class("error");
+                                let base = tr(
                                     loc,
-                                    "窗口规则修改已通过校验并保存至 custom-window-rules.kdl。",
-                                    "Window rule updated, validated, and saved to custom-window-rules.kdl.",
-                                )
+                                    "窗口规则已保存至 custom-window-rules.kdl，但 Niri 热重载失败",
+                                    "Window rule saved to custom-window-rules.kdl, but Niri reload failed",
+                                );
+                                let msg = format!("{base} ({re})");
+                                st_done.set_text(&msg);
+                                coord_done.toast(&msg);
                             } else {
-                                tr(
-                                    loc,
-                                    "新窗口规则已通过校验并保存至 custom-window-rules.kdl。",
-                                    "Custom window rule validated and saved to custom-window-rules.kdl.",
-                                )
-                            };
-                            st_done.set_text(msg);
-                            coord_done.toast(msg);
-                            rows_done();
+                                st_done.remove_css_class("error");
+                                let msg = if was_edit {
+                                    tr(
+                                        loc,
+                                        "窗口规则修改已通过校验并保存至 custom-window-rules.kdl。",
+                                        "Window rule updated, validated, and saved to custom-window-rules.kdl.",
+                                    )
+                                } else {
+                                    tr(
+                                        loc,
+                                        "新窗口规则已通过校验并保存至 custom-window-rules.kdl。",
+                                        "Custom window rule validated and saved to custom-window-rules.kdl.",
+                                    )
+                                };
+                                st_done.set_text(msg);
+                                coord_done.toast(msg);
+                            }
+                            if let Some(slot) = rows_done.upgrade()
+                                && let Some(ref cb) = *slot.borrow()
+                            {
+                                cb();
+                            }
                         }
                         Err(err) => {
+                            val_done();
                             st_done.add_css_class("error");
-                            let err_msg = tr(
+                            let base = tr(
                                 loc,
                                 "Niri 配置校验失败，已拦截写入并保留原有 custom-window-rules.kdl。",
                                 "Niri config validation failed; custom-window-rules.kdl left unchanged.",
                             );
-                            st_done.set_text(err_msg);
-                            coord_done.toast(&match loc {
-                                UiLocale::ZhCn => err_msg.to_string(),
-                                UiLocale::EnUs => format!("{err_msg} ({err})"),
-                            });
-                            rows_done();
+                            let msg = format!("{base} ({err})");
+                            st_done.set_text(&msg);
+                            coord_done.toast(&msg);
+                            if let Some(slot) = rows_done.upgrade()
+                                && let Some(ref cb) = *slot.borrow()
+                            {
+                                cb();
+                            }
                         }
                     }
                 },
@@ -1167,6 +1493,33 @@ pub(super) fn build_window_rules_card(
 mod tests {
     use super::*;
     use selandia_design::validate_single_language_copy;
+
+    #[test]
+    fn ratio_rounding_and_fallback_name_preserve_existing_values() {
+        // 0.87 MUST stay 0.87 (never snap down to 0.85!).
+        let rounded = round_rule_ratio(0.87, MIN_WINDOW_RULE_OPACITY, MAX_WINDOW_RULE_OPACITY);
+        assert!((rounded - 0.87).abs() < 0.0001);
+
+        // Editing an existing rule with empty input keeps its existing name instead of `len() + 1`.
+        assert_eq!(
+            resolve_window_rule_name("", Some("Keep Me"), "^firefox$", 5, UiLocale::EnUs),
+            "Keep Me"
+        );
+        // Editing an existing rule whose previous name was empty falls back to app_pat.
+        assert_eq!(
+            resolve_window_rule_name("   ", Some(""), "^firefox$", 5, UiLocale::EnUs),
+            "^firefox$"
+        );
+        // Creating a new rule with empty name uses 1-based index.
+        assert_eq!(
+            resolve_window_rule_name("", None, "^firefox$", 3, UiLocale::EnUs),
+            "Window Rule #03"
+        );
+        assert_eq!(
+            resolve_window_rule_name("", None, "^firefox$", 3, UiLocale::ZhCn),
+            "窗口规则 #03"
+        );
+    }
 
     #[test]
     fn window_rules_ui_copy_and_badges_stay_strictly_single_language() {

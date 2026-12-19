@@ -2,7 +2,9 @@
 //! Workspace (`StudioTab::PackagesSecurity`):
 //! - Sub-tab `"store"` (`app_store.rs`): Curated Everyday GUI App Store (`"pkg-app-store"`)
 //! - Sub-tab `"repo"` (`repo_upgrade.rs`): One-Click Snapper + `pacman -Syu` Upgrade & Live
-//!   Arch/AUR Search (`"pkg-repo-search"`) + Package Summary & Maintenance (`"pkg-inventory"`)
+//!   Arch/AUR Search (`"pkg-repo-search"`), Package Summary & Maintenance (`"pkg-inventory"`),
+//!   and Arch Mirrorlist Speed Benchmarker (`"pkg-mirrorlist"`, registered via
+//!   `register_card_alongside` `"pkg-repo-search"`).
 //! - Sub-tab `"installed"` (`installed_autostart.rs` + `flatpak_sandbox.rs`): Unified Desktop
 //!   Apps, XDG Autostart, Per-App GPU/CPU Controls & All Installed Arch Packages (`"pkg-browser"`)
 //!   + Flatseal-Style Flatpak Apps & Visual Sandbox Permissions (`"pkg-flatpak-sandbox"`)
@@ -13,9 +15,11 @@
 //!   (`"pkg-live-containers"`)
 //!
 //! - **Does NOT own**: `domains/mod.rs`, `search_jump.rs`, `window.rs`, or `selandia-sys`.
-//! - **Fault isolation**: Each sub-tab owns its own `gtk4::ScrolledWindow` created via
-//!   `create_domain_scroller()` and registers every card through `coord.register_card_in_subtab`,
-//!   while cross-card sync hooks never block or panic if an adjacent sub-tab hasn't mounted.
+//! - **Fault isolation & safety**: Each sub-tab owns its own `gtk4::ScrolledWindow` created via
+//!   `create_subtab_scroller()` and registers every card through `coord.register_card_in_subtab`
+//!   (or `register_card_alongside` for `"pkg-mirrorlist"`). Initial heavy probes (`pacman`,
+//!   autostart, CPU fallback, firewall detection) run off the GTK main thread, and cross-card
+//!   sync hooks clear themselves on `connect_destroy` so detached tabs never leak.
 
 mod app_store;
 mod containers;
@@ -91,12 +95,7 @@ pub fn build_packages_security_domain(
     );
     outer_box.append(&hero);
 
-    let cpu_topo = if initial.cpu_topology.all_online_ids.is_empty() {
-        detect_cpu_topology()
-    } else {
-        initial.cpu_topology.clone()
-    };
-
+    let need_cpu_probe = initial.cpu_topology.all_online_ids.is_empty();
     let shared = AppControlShared {
         desktop_apps: Rc::new(RefCell::new(initial.desktop_apps.clone())),
         app_index: Rc::new(RefCell::new(DesktopAppIndex::from_apps(&initial.desktop_apps))),
@@ -104,13 +103,12 @@ pub fn build_packages_security_domain(
             initial.arch_packages.installed_packages.clone(),
         )),
         orphan_pkgs: Rc::new(RefCell::new(initial.arch_packages.orphan_packages.clone())),
-        autostart_entries: Rc::new(RefCell::new(scan_autostart_entries_for_locale(
-            loc.as_code(),
-        ))),
+        autostart_entries: Rc::new(RefCell::new(Vec::new())),
         gpu_prefs: Rc::new(RefCell::new(initial.gpu_app_prefs.clone())),
         cpu_prefs: Rc::new(RefCell::new(initial.cpu_affinity_prefs.clone())),
-        cpu_topo: Rc::new(cpu_topo),
-        curated_entries: Rc::new(RefCell::new(probe_curated_app_store())),
+        cpu_topo: Rc::new(RefCell::new(initial.cpu_topology.clone())),
+        curated_entries: Rc::new(RefCell::new(Vec::new())),
+        curated_loaded: Rc::new(Cell::new(false)),
         pkg_op_busy: Rc::new(Cell::new(false)),
         aur_helper: Rc::new(RefCell::new(initial.arch_packages.aur_helper.clone())),
     };
@@ -224,7 +222,7 @@ pub fn build_packages_security_domain(
     );
     firewall_page.append(&sec_card);
 
-    let ports_card = build_ports_rules_card(runtime, coord, &hooks, loc);
+    let ports_card = build_ports_rules_card(runtime, coord, &shared, &hooks, loc);
     coord.register_card_in_subtab(
         "pkg-ports-rules",
         &pane.switch_to,
@@ -255,6 +253,47 @@ pub fn build_packages_security_domain(
     );
     containers_page.append(&live_virt_card);
 
+    // Hydrate pacman curated store, XDG autostart entries, and fallback CPU topology off the GTK
+    // main thread so switching into Domain 8 never stalls UI rendering.
+    {
+        let shared_init = shared;
+        let hooks_init = hooks;
+        let loc_code = loc.as_code().to_string();
+        coord.spawn_scoped(
+            runtime,
+            async move {
+                let (curated_res, auto_res, cpu_res) = tokio::join!(
+                    tokio::task::spawn_blocking(probe_curated_app_store),
+                    tokio::task::spawn_blocking(move || {
+                        scan_autostart_entries_for_locale(&loc_code)
+                    }),
+                    async move {
+                        if need_cpu_probe {
+                            tokio::task::spawn_blocking(detect_cpu_topology).await.ok()
+                        } else {
+                            None
+                        }
+                    },
+                );
+                (curated_res.ok(), auto_res.ok(), cpu_res)
+            },
+            move |(curated_opt, auto_opt, cpu_opt)| {
+                if let Some(curated) = curated_opt {
+                    *shared_init.curated_entries.borrow_mut() = curated;
+                }
+                shared_init.curated_loaded.set(true);
+                if let Some(entries) = auto_opt {
+                    *shared_init.autostart_entries.borrow_mut() = entries;
+                }
+                if let Some(topo) = cpu_opt {
+                    *shared_init.cpu_topo.borrow_mut() = topo;
+                }
+                hooks_init.trigger_store();
+                hooks_init.trigger_browser();
+            },
+        );
+    }
+
     outer_scroller
 }
 
@@ -281,17 +320,18 @@ mod tests {
         format_waydroid_count_badge, short_container_id,
     };
     use super::firewall_ports::{
-        FirewallPortInputError, firewall_backend_badge_text, format_listening_endpoint,
-        format_ports_exposure_badges, format_process_owner, parse_firewall_port_input,
-        sort_listening_ports,
+        FirewallPortInputError, FirewallRuleDeleteKind, classify_firewall_rule_delete,
+        firewall_backend_badge_text, format_listening_endpoint, format_ports_exposure_badges,
+        format_process_owner, parse_firewall_port_input, sort_listening_ports,
     };
     use super::flatpak_sandbox::{
         filter_flatpak_apps, flatpak_permission_meta, format_flatpak_count_badge,
         format_flatpak_scope_label,
     };
     use super::installed_autostart::{
-        CpuPresetKind, autostart_status_caption, cpu_preset_label, format_autostart_summary,
-        format_browser_summary, format_compact_cpu_pin_badge,
+        CpuPresetKind, autostart_status_caption, build_cpu_presets_for_topology, cpu_preset_label,
+        format_autostart_summary, format_browser_summary, format_compact_cpu_pin_badge,
+        matching_cpu_preset,
     };
     use super::repo_upgrade::{format_repo_search_summary, format_upgrade_result_banner};
     use super::shared::{format_aur_badge_text, format_hero_pkg_badge};
@@ -921,5 +961,82 @@ mod tests {
                 .unwrap();
             validate_single_language_copy(loc, &format_waydroid_count_badge(12, loc)).unwrap();
         }
+    }
+
+    #[test]
+    fn non_hybrid_smt_cpu_presets_dedup_and_core_pkg_and_firewalld_delete_guards() {
+        // Non-hybrid SMT CPU (e.g. Ryzen 4C/8T) sets p_core_ids == physical_core_ids().
+        let smt_cpu = CpuTopologyInfo {
+            model_name: "Test SMT CPU".into(),
+            cpus: Vec::new(),
+            p_core_ids: vec![0, 1, 2, 3],
+            e_core_ids: Vec::new(),
+            ht_thread_ids: vec![4, 5, 6, 7],
+            all_online_ids: vec![0, 1, 2, 3, 4, 5, 6, 7],
+            is_hybrid: false,
+            has_smt: true,
+        };
+        let presets = build_cpu_presets_for_topology(&smt_cpu);
+        let kinds: Vec<CpuPresetKind> = presets.iter().map(|(k, _)| *k).collect();
+        assert_eq!(kinds, vec![CpuPresetKind::Auto, CpuPresetKind::Physical]);
+        assert_eq!(
+            matching_cpu_preset(Some(&[0, 1, 2, 3]), &smt_cpu),
+            Some(CpuPresetKind::Physical)
+        );
+        assert_eq!(
+            format_compact_cpu_pin_badge(&[0, 1, 2, 3], &smt_cpu, UiLocale::EnUs),
+            "Physical"
+        );
+
+        // Protected core packages must be refused by Package Browser uninstall guard.
+        for core in ["linux", "systemd", "pacman", "glibc", "niri"] {
+            assert!(
+                selandia_sys::is_protected_core_package(core),
+                "{core} must be protected"
+            );
+        }
+        assert!(!selandia_sys::is_protected_core_package("firefox"));
+
+        // Firewall delete classifier handles UFW numbered rules and firewalld ports/services/ranges.
+        let ufw_rule = selandia_sys::FirewallPortRule {
+            rule_num: Some(3),
+            target: "22/tcp".into(),
+            action: "ALLOW IN".into(),
+            from: "Anywhere".into(),
+        };
+        assert_eq!(
+            classify_firewall_rule_delete(FirewallBackendKind::Ufw, &ufw_rule),
+            FirewallRuleDeleteKind::Ufw(3)
+        );
+        let fwd_port = selandia_sys::FirewallPortRule {
+            rule_num: None,
+            target: "8080/tcp".into(),
+            action: "ALLOW".into(),
+            from: "Anywhere".into(),
+        };
+        assert_eq!(
+            classify_firewall_rule_delete(FirewallBackendKind::Firewalld, &fwd_port),
+            FirewallRuleDeleteKind::Firewalld("8080/tcp".into())
+        );
+        let fwd_svc = selandia_sys::FirewallPortRule {
+            rule_num: None,
+            target: "service:ssh".into(),
+            action: "ALLOW".into(),
+            from: "default-zone".into(),
+        };
+        assert_eq!(
+            classify_firewall_rule_delete(FirewallBackendKind::Firewalld, &fwd_svc),
+            FirewallRuleDeleteKind::Firewalld("service:ssh".into())
+        );
+        let fwd_range = selandia_sys::FirewallPortRule {
+            rule_num: None,
+            target: "8000-8010/tcp".into(),
+            action: "ALLOW".into(),
+            from: "Anywhere".into(),
+        };
+        assert_eq!(
+            classify_firewall_rule_delete(FirewallBackendKind::Firewalld, &fwd_range),
+            FirewallRuleDeleteKind::FirewalldUnsupported
+        );
     }
 }

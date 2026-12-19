@@ -33,8 +33,9 @@ use selandia_sys::{
 };
 
 use super::shared::{
-    AppControlShared, DomainSyncHooks, format_aur_badge_text, format_hero_pkg_badge,
-    spawn_terminal_command, sync_after_package_mutation, toast_polkit_package_error,
+    AppControlShared, DomainSyncHooks, confirm_suggested_action, format_aur_badge_text,
+    format_hero_pkg_badge, spawn_terminal_command_with_refresh, sync_after_package_mutation,
+    toast_polkit_package_error,
 };
 use crate::domains::{
     BadgeKind, DesktopAppIndex, DomainCoordinator, app_icon_widget, build_section_card,
@@ -223,30 +224,32 @@ pub(super) fn build_repo_search_card(
                 )
             };
 
-            let btn_run = btn.clone();
+            let btn_run = btn.downgrade();
+            let sw_run = sw_w.downgrade();
             let rt_run = rt_c.clone();
             let coord_run = coord_c.clone();
             let shared_run = shared_c.clone();
             let hooks_run = hooks_c.clone();
-            let out_run = out_box.clone();
+            let out_run = out_box.downgrade();
 
-            confirm_destructive(
-                Some(btn),
-                heading,
-                body,
-                tr(loc, "授权更新", "Upgrade System"),
-                move || {
-                    if shared_run.pkg_op_busy.replace(true) {
-                        coord_run.toast(tr(
-                            loc,
-                            "当前已有软件包维护任务正在执行，请稍候完成。",
-                            "Another package operation is already running; please wait.",
-                        ));
-                        return;
-                    }
-                    btn_run.set_sensitive(false);
-                    btn_run.set_label(tr(loc, "更新中…", "Upgrading…"));
-                    clear_box_children(&out_run);
+            let go = move || {
+                if shared_run.pkg_op_busy.replace(true) {
+                    coord_run.toast(tr(
+                        loc,
+                        "当前已有软件包维护任务正在执行，请稍候完成。",
+                        "Another package operation is already running; please wait.",
+                    ));
+                    return;
+                }
+                if let Some(b) = btn_run.upgrade() {
+                    b.set_sensitive(false);
+                    b.set_label(tr(loc, "更新中…", "Upgrading…"));
+                }
+                if let Some(sw) = sw_run.upgrade() {
+                    sw.set_sensitive(false);
+                }
+                if let Some(out) = out_run.upgrade() {
+                    clear_box_children(&out);
                     let prog_lbl = gtk4::Label::new(Some(tr(
                         loc,
                         "正在执行系统快照与 pacman 全量同步更新，请稍候…",
@@ -254,93 +257,121 @@ pub(super) fn build_repo_search_card(
                     )));
                     prog_lbl.add_css_class("nyx-caption");
                     prog_lbl.set_halign(gtk4::Align::Start);
-                    out_run.append(&prog_lbl);
-                    out_run.set_visible(true);
+                    out.append(&prog_lbl);
+                    out.set_visible(true);
+                }
 
-                    let btn_done = btn_run.clone();
-                    let rt_done = rt_run.clone();
-                    let coord_done = coord_run.clone();
-                    let shared_done = shared_run.clone();
-                    let hooks_done = hooks_run.clone();
-                    let out_done = out_run.clone();
+                let btn_done = btn_run.clone();
+                let sw_done = sw_run.clone();
+                let rt_done = rt_run.clone();
+                let coord_done = coord_run.clone();
+                let shared_done = shared_run.clone();
+                let hooks_done = hooks_run.clone();
+                let out_done = out_run.clone();
 
-                    coord_run.spawn_scoped(
-                        &rt_run,
-                        async move { run_safe_system_upgrade_via_polkit(want_snap).await },
-                        move |res| {
-                            shared_done.pkg_op_busy.set(false);
-                            btn_done.set_sensitive(true);
-                            btn_done.set_label(tr(loc, "安全全系统更新", "Safe System Upgrade"));
-                            clear_box_children(&out_done);
+                coord_run.spawn_scoped(
+                    &rt_run,
+                    async move { run_safe_system_upgrade_via_polkit(want_snap).await },
+                    move |res| {
+                        shared_done.pkg_op_busy.set(false);
+                        if let Some(b) = btn_done.upgrade() {
+                            b.set_sensitive(!rt_done.read_only_mode);
+                            b.set_label(tr(loc, "安全全系统更新", "Safe System Upgrade"));
+                        }
+                        if let Some(sw) = sw_done.upgrade() {
+                            sw.set_sensitive(!rt_done.read_only_mode);
+                        }
+                        let Some(out_done) = out_done.upgrade() else {
+                            return;
+                        };
+                        clear_box_children(&out_done);
 
-                            match res {
-                                Ok(outcome) => {
-                                    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                                    if let Some(ref snap_id) = outcome.snapshot_created {
-                                        let snap_badge_txt = format!("Snapper #{snap_id}");
-                                        let snap_badge = gtk4::Label::new(Some(&snap_badge_txt));
-                                        snap_badge.add_css_class("nyx-badge");
-                                        snap_badge.add_css_class("nyx-badge-ok");
-                                        snap_badge.add_css_class("nyx-user-content");
-                                        row.append(&snap_badge);
-                                    }
-                                    let banner = format_upgrade_result_banner(&outcome, loc);
-                                    let banner_lbl = gtk4::Label::new(Some(&banner));
-                                    banner_lbl.add_css_class("nyx-caption");
-                                    banner_lbl.set_halign(gtk4::Align::Start);
-                                    banner_lbl.set_wrap(true);
-                                    banner_lbl.set_xalign(0.0);
-                                    row.append(&banner_lbl);
-                                    out_done.append(&row);
-
-                                    if !outcome.output_tail.trim().is_empty() {
-                                        let exp = gtk4::Expander::builder()
-                                            .label(tr(loc, "查看更新输出日志", "View Upgrade Output"))
-                                            .expanded(!outcome.success)
-                                            .build();
-                                        let tail_lbl =
-                                            gtk4::Label::new(Some(&outcome.output_tail));
-                                        tail_lbl.add_css_class("nyx-caption");
-                                        tail_lbl.add_css_class("nyx-tabular");
-                                        tail_lbl.add_css_class("nyx-user-content");
-                                        tail_lbl.set_halign(gtk4::Align::Start);
-                                        tail_lbl.set_xalign(0.0);
-                                        tail_lbl.set_selectable(true);
-                                        let sc = gtk4::ScrolledWindow::builder()
-                                            .hscrollbar_policy(gtk4::PolicyType::Never)
-                                            .vscrollbar_policy(gtk4::PolicyType::Automatic)
-                                            .max_content_height(150)
-                                            .hexpand(true)
-                                            .child(&tail_lbl)
-                                            .build();
-                                        exp.set_child(Some(&sc));
-                                        out_done.append(&exp);
-                                    }
-                                    out_done.set_visible(true);
-                                    coord_done.toast(&banner);
-                                    sync_after_package_mutation(
-                                        &rt_done,
-                                        &coord_done,
-                                        &shared_done,
-                                        &hooks_done,
-                                        loc,
-                                    );
+                        match res {
+                            Ok(outcome) => {
+                                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                                if let Some(ref snap_id) = outcome.snapshot_created {
+                                    let snap_badge_txt = format!("Snapper #{snap_id}");
+                                    let snap_badge = gtk4::Label::new(Some(&snap_badge_txt));
+                                    snap_badge.add_css_class("nyx-badge");
+                                    snap_badge.add_css_class("nyx-badge-ok");
+                                    snap_badge.add_css_class("nyx-user-content");
+                                    row.append(&snap_badge);
                                 }
-                                Err(err) => {
-                                    out_done.set_visible(false);
-                                    toast_polkit_package_error(
-                                        &coord_done,
-                                        &err,
-                                        "系统更新",
-                                        "upgrade system",
-                                        loc,
-                                    );
+                                let banner = format_upgrade_result_banner(&outcome, loc);
+                                let banner_lbl = gtk4::Label::new(Some(&banner));
+                                banner_lbl.add_css_class("nyx-caption");
+                                banner_lbl.set_halign(gtk4::Align::Start);
+                                banner_lbl.set_wrap(true);
+                                banner_lbl.set_xalign(0.0);
+                                row.append(&banner_lbl);
+                                out_done.append(&row);
+
+                                if !outcome.output_tail.trim().is_empty() {
+                                    let exp = gtk4::Expander::builder()
+                                        .label(tr(loc, "查看更新输出日志", "View Upgrade Output"))
+                                        .expanded(!outcome.success)
+                                        .build();
+                                    let tail_lbl =
+                                        gtk4::Label::new(Some(&outcome.output_tail));
+                                    tail_lbl.add_css_class("nyx-caption");
+                                    tail_lbl.add_css_class("nyx-tabular");
+                                    tail_lbl.add_css_class("nyx-user-content");
+                                    tail_lbl.set_halign(gtk4::Align::Start);
+                                    tail_lbl.set_xalign(0.0);
+                                    tail_lbl.set_selectable(true);
+                                    let sc = gtk4::ScrolledWindow::builder()
+                                        .hscrollbar_policy(gtk4::PolicyType::Never)
+                                        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+                                        .max_content_height(150)
+                                        .hexpand(true)
+                                        .child(&tail_lbl)
+                                        .build();
+                                    exp.set_child(Some(&sc));
+                                    out_done.append(&exp);
                                 }
+                                out_done.set_visible(true);
+                                coord_done.toast(&banner);
+                                sync_after_package_mutation(
+                                    &rt_done,
+                                    &coord_done,
+                                    &shared_done,
+                                    &hooks_done,
+                                    loc,
+                                    outcome.success,
+                                );
                             }
-                        },
-                    );
-                },
-            );
+                            Err(err) => {
+                                out_done.set_visible(false);
+                                toast_polkit_package_error(
+                                    &coord_done,
+                                    &err,
+                                    "系统更新",
+                                    "upgrade system",
+                                    loc,
+                                );
+                            }
+                        }
+                    },
+                );
+            };
+
+            if want_snap {
+                confirm_suggested_action(
+                    Some(btn),
+                    heading,
+                    body,
+                    tr(loc, "授权更新", "Upgrade System"),
+                    go,
+                );
+            } else {
+                confirm_destructive(
+                    Some(btn),
+                    heading,
+                    body,
+                    tr(loc, "授权更新", "Upgrade System"),
+                    go,
+                );
+            }
         });
     }
 
@@ -372,7 +403,7 @@ pub(super) fn build_repo_search_card(
         .build();
 
     let aur_toggle = gtk4::CheckButton::with_label(tr(loc, "包含 AUR", "Include AUR"));
-    aur_toggle.set_active(true);
+    aur_toggle.set_active(shared.aur_helper.borrow().is_some());
     aur_toggle.set_valign(gtk4::Align::Center);
     set_pointer(&aur_toggle);
     if shared.aur_helper.borrow().is_none() {
@@ -415,7 +446,9 @@ pub(super) fn build_repo_search_card(
     let last_results: Rc<RefCell<Vec<RepoSearchResult>>> = Rc::new(RefCell::new(Vec::new()));
 
     let render_results: Rc<dyn Fn()> = {
-        let list_w = results_list_box;
+        let list_w = results_list_box.downgrade();
+        let aur_b_w = aur_badge.downgrade();
+        let aur_t_w = aur_toggle.downgrade();
         let res_ref = Rc::clone(&last_results);
         let rt_c = runtime.clone();
         let coord_c = coord.clone();
@@ -423,6 +456,28 @@ pub(super) fn build_repo_search_card(
         let hooks_c = hooks.clone();
 
         Rc::new(move || {
+            let helper_opt = shared_c.aur_helper.borrow().clone();
+            if let Some(ab) = aur_b_w.upgrade() {
+                ab.set_text(&format_aur_badge_text(helper_opt.as_deref(), loc));
+            }
+            if let Some(at) = aur_t_w.upgrade() {
+                if helper_opt.is_none() {
+                    at.set_tooltip_text(Some(tr(
+                        loc,
+                        "未检测到 paru 或 yay，检索时将自动回退至官方仓库。",
+                        "No paru or yay helper detected; search falls back cleanly to official repos.",
+                    )));
+                } else {
+                    at.set_tooltip_text(Some(tr(
+                        loc,
+                        "同时检索官方仓库与 AUR 社区软件包",
+                        "Search official repos and AUR community packages",
+                    )));
+                }
+            }
+            let Some(list_w) = list_w.upgrade() else {
+                return;
+            };
             clear_box_children(&list_w);
             let mut results = res_ref.borrow().clone();
             if results.is_empty() {
@@ -442,7 +497,7 @@ pub(super) fn build_repo_search_card(
             }
 
             let idx = shared_c.app_index.borrow().clone();
-            let has_aur_helper = shared_c.aur_helper.borrow().is_some();
+            let has_aur_helper = helper_opt.is_some();
 
             for item in results {
                 let row = build_repo_result_row(
@@ -462,6 +517,12 @@ pub(super) fn build_repo_search_card(
     };
 
     *hooks.refresh_repo_ui.borrow_mut() = Some(Rc::clone(&render_results));
+    {
+        let hook_slot = Rc::clone(&hooks.refresh_repo_ui);
+        repo_card.connect_destroy(move |_| {
+            hook_slot.borrow_mut().take();
+        });
+    }
 
     let trigger_search: Rc<dyn Fn()> = {
         let rt_c = runtime.clone();
@@ -722,6 +783,7 @@ fn build_repo_result_row(
                                             &shared_done,
                                             &hooks_done,
                                             loc,
+                                            false,
                                         );
                                     }
                                     Ok(outcome) => {
@@ -815,6 +877,7 @@ fn build_repo_result_row(
                                     &shared_done,
                                     &hooks_done,
                                     loc,
+                                    false,
                                 );
                             }
                             Ok(outcome) => {
@@ -863,9 +926,12 @@ fn build_repo_result_row(
                 "Open interactive terminal to build and install this AUR package with paru / yay",
             )));
             let pkg_owned = item.name.clone();
+            let rt_c = runtime.clone();
             let coord_c = coord.clone();
+            let shared_c = shared.clone();
+            let hooks_c = hooks.clone();
             aur_btn.connect_clicked(move |_| {
-                spawn_terminal_command(
+                spawn_terminal_command_with_refresh(
                     build_terminal_install_command(&[pkg_owned.as_str()], true),
                     tr(
                         loc,
@@ -879,7 +945,10 @@ fn build_repo_result_row(
                         "No supported terminal emulator found or invalid package name.",
                     ),
                     None,
+                    &rt_c,
                     &coord_c,
+                    &shared_c,
+                    &hooks_c,
                     loc,
                 );
             });
@@ -986,6 +1055,8 @@ pub(super) fn build_inventory_card(
             runtime,
             &pkg_cmd_lbl,
             coord,
+            shared,
+            hooks,
             loc,
         );
     }
@@ -998,28 +1069,58 @@ pub(super) fn build_inventory_card(
         let rt_c = runtime.clone();
         let coord_c = coord.clone();
         let shared_c = shared.clone();
-        let sum_grid = pkg_summary_grid.clone();
-        let t_box = tools_box.clone();
-        let cmd_c = pkg_cmd_lbl.clone();
-        let orphans_btn = btn_clean_orphans.clone();
-        let aur_b = aur_badge;
-        let exp_w = upd_expander.clone();
+        let hooks_c = hooks.clone();
+        let sum_grid = pkg_summary_grid.downgrade();
+        let t_box = tools_box.downgrade();
+        let cmd_c = pkg_cmd_lbl.downgrade();
+        let orphans_btn = btn_clean_orphans.downgrade();
+        let aur_b = aur_badge.downgrade();
+        let exp_w = upd_expander.downgrade();
 
-        *hooks.refresh_inventory_ui.borrow_mut() = Some(Rc::new(move |rep: ArchPackageReport| {
-            aur_b.set_text(&format_aur_badge_text(rep.aur_helper.as_deref(), loc));
-            populate_pkg_summary_grid(&sum_grid, &rep, loc);
-            if !rep.pending_repo_updates.is_empty() {
-                populate_pending_updates_expander(&exp_w, &rep.pending_repo_updates, loc);
-            }
-            orphans_btn.set_visible(!rep.orphan_packages.is_empty());
-            let idx = shared_c.app_index.borrow();
-            populate_optional_tools(&t_box, &rep, &idx, &rt_c, &cmd_c, &coord_c, loc);
-        }));
+        *hooks.refresh_inventory_ui.borrow_mut() =
+            Some(Rc::new(move |rep: ArchPackageReport, clear_pending: bool| {
+                if let Some(ab) = aur_b.upgrade() {
+                    ab.set_text(&format_aur_badge_text(rep.aur_helper.as_deref(), loc));
+                }
+                if let Some(sg) = sum_grid.upgrade() {
+                    populate_pkg_summary_grid(&sg, &rep, loc);
+                }
+                if let Some(exp) = exp_w.upgrade()
+                    && (clear_pending || !rep.pending_repo_updates.is_empty())
+                {
+                    populate_pending_updates_expander(&exp, &rep.pending_repo_updates, loc);
+                }
+                if let Some(ob) = orphans_btn.upgrade() {
+                    ob.set_visible(!rep.orphan_packages.is_empty());
+                }
+                if let (Some(tb), Some(cmd)) = (t_box.upgrade(), cmd_c.upgrade()) {
+                    let idx = shared_c.app_index.borrow();
+                    populate_optional_tools(
+                        &tb,
+                        &rep,
+                        &idx,
+                        &rt_c,
+                        &cmd,
+                        &coord_c,
+                        &shared_c,
+                        &hooks_c,
+                        loc,
+                    );
+                }
+            }));
+    }
+    {
+        let hook_slot = Rc::clone(&hooks.refresh_inventory_ui);
+        pkg_card.connect_destroy(move |_| {
+            hook_slot.borrow_mut().take();
+        });
     }
 
     // Wire orphan cleanup
     {
         let rt_c = runtime.clone();
+        let shared_c = shared.clone();
+        let hooks_c = hooks.clone();
         let orphans_ref = Rc::clone(&shared.orphan_pkgs);
         let cmd_c = pkg_cmd_lbl.clone();
         let coord_c = coord.clone();
@@ -1047,12 +1148,15 @@ pub(super) fn build_inventory_card(
             };
             let body = match loc {
                 UiLocale::ZhCn => format!(
-                    "将打开外部终端安全卸载以下不再被依赖的孤立软件包（不会自动级联删除其他软件）：\n{preview}"
+                    "将打开外部终端运行 sudo pacman -Rn -- 安全卸载以下不再被依赖的孤立软件包（不会自动级联删除其他软件）：\n{preview}"
                 ),
                 UiLocale::EnUs => format!(
                     "Opens an interactive terminal running sudo pacman -Rn -- to remove these unrequired orphan packages:\n{preview}"
                 ),
             };
+            let rt_run = rt_c.clone();
+            let shared_run = shared_c.clone();
+            let hooks_run = hooks_c.clone();
             let cmd_run = cmd_c.clone();
             let coord_run = coord_c.clone();
             confirm_destructive(
@@ -1061,7 +1165,7 @@ pub(super) fn build_inventory_card(
                 &body,
                 tr(loc, "打开终端清理", "Open Terminal"),
                 move || {
-                    spawn_terminal_command(
+                    spawn_terminal_command_with_refresh(
                         build_terminal_orphan_cleanup_command(&orphans),
                         tr(
                             loc,
@@ -1075,7 +1179,10 @@ pub(super) fn build_inventory_card(
                             "No supported terminal emulator found or invalid package identifier.",
                         ),
                         Some(&cmd_run),
+                        &rt_run,
                         &coord_run,
+                        &shared_run,
+                        &hooks_run,
                         loc,
                     );
                 },
@@ -1086,6 +1193,8 @@ pub(super) fn build_inventory_card(
     // Wire cache cleanup
     {
         let rt_c = runtime.clone();
+        let shared_c = shared.clone();
+        let hooks_c = hooks.clone();
         let cmd_c = pkg_cmd_lbl.clone();
         let coord_c = coord.clone();
         btn_clean_cache.connect_clicked(move |btn| {
@@ -1095,9 +1204,12 @@ pub(super) fn build_inventory_card(
             let heading = tr(loc, "在终端清理软件包缓存？", "Clean package cache in terminal?");
             let body = tr(
                 loc,
-                "将打开外部终端安全清理冗余 pacman 缓存文件（优先保留最近两个版本以便回滚），请在终端内确认。",
+                "将打开外部终端安全清理冗余 pacman 缓存文件（优先执行 paccache -rk2 保留最近两个版本，未安装时回退 pacman -Sc），请在终端内确认。",
                 "Opens an interactive terminal to safely prune old cached package tarballs (runs paccache -rk2 when installed, else pacman -Sc).",
             );
+            let rt_run = rt_c.clone();
+            let shared_run = shared_c.clone();
+            let hooks_run = hooks_c.clone();
             let cmd_run = cmd_c.clone();
             let coord_run = coord_c.clone();
             confirm_destructive(
@@ -1106,7 +1218,7 @@ pub(super) fn build_inventory_card(
                 body,
                 tr(loc, "打开终端清理", "Open Terminal"),
                 move || {
-                    spawn_terminal_command(
+                    spawn_terminal_command_with_refresh(
                         build_terminal_cache_clean_command(),
                         tr(
                             loc,
@@ -1120,7 +1232,10 @@ pub(super) fn build_inventory_card(
                             "No supported terminal emulator found to clean cache.",
                         ),
                         Some(&cmd_run),
+                        &rt_run,
                         &coord_run,
+                        &shared_run,
+                        &hooks_run,
                         loc,
                     );
                 },
@@ -1128,7 +1243,7 @@ pub(super) fn build_inventory_card(
         });
     }
 
-    // Wire Check Updates button (syncs inventory + shared installed/orphans + browser!)
+    // Wire Check Updates button (syncs inventory + shared installed/orphans/aur_helper + store/repo/browser!)
     {
         let rt = runtime.clone();
         let sum_grid = pkg_summary_grid;
@@ -1136,6 +1251,7 @@ pub(super) fn build_inventory_card(
         let t_box = tools_box;
         let cmd_lbl = pkg_cmd_lbl;
         let clean_orphans_w = btn_clean_orphans;
+        let aur_b = aur_badge;
         let shared_c = shared.clone();
         let hooks_c = hooks.clone();
         let coord_c = coord.clone();
@@ -1147,18 +1263,23 @@ pub(super) fn build_inventory_card(
                 "正在通过 checkupdates 只读查询仓库更新…",
                 "Querying checkupdates...",
             ));
-            let btn_done = btn.clone();
+            let btn_done = btn.downgrade();
             let grid_done = sum_grid.clone();
             let exp_done = exp_upd.clone();
             let t_done = t_box.clone();
             let cmd_done = cmd_lbl.clone();
             let orphans_btn_done = clean_orphans_w.clone();
+            let aur_done = aur_b.clone();
             let shared_done = shared_c.clone();
             let hooks_done = hooks_c.clone();
             let rt_done = rt.clone();
             let coord_done = coord_c.clone();
             coord_c.spawn_scoped(&rt, probe_arch_packages(true), move |rep| {
-                btn_done.set_sensitive(true);
+                if let Some(b) = btn_done.upgrade() {
+                    b.set_sensitive(true);
+                }
+                *shared_done.aur_helper.borrow_mut() = rep.aur_helper.clone();
+                aur_done.set_text(&format_aur_badge_text(rep.aur_helper.as_deref(), loc));
                 hooks_done
                     .hero_badge
                     .set_text(&format_hero_pkg_badge(rep.installed_count, loc));
@@ -1175,10 +1296,14 @@ pub(super) fn build_inventory_card(
                         &rt_done,
                         &cmd_done,
                         &coord_done,
+                        &shared_done,
+                        &hooks_done,
                         loc,
                     );
                 }
                 *shared_done.installed_pkgs.borrow_mut() = rep.installed_packages;
+                hooks_done.trigger_store();
+                hooks_done.trigger_repo();
                 hooks_done.trigger_browser();
 
                 let msg = match loc {
@@ -1350,15 +1475,19 @@ fn build_mirrorlist_card(
     let render_slot: RenderMirrorsSlot = Rc::new(RefCell::new(None));
 
     let render_fn: Rc<dyn Fn()> = {
-        let lb = list_box;
+        let lb = list_box.downgrade();
         let doc_r = Rc::clone(&doc_state);
         let ent_r = Rc::clone(&entries_state);
         let probed_r = Rc::clone(&probed_once);
-        let badge_w = enabled_badge;
-        let r_slot = Rc::clone(&render_slot);
+        let busy_r = Rc::clone(&busy_flag);
+        let badge_w = enabled_badge.downgrade();
+        let r_slot = Rc::downgrade(&render_slot);
         let ro = runtime.read_only_mode;
 
         Rc::new(move || {
+            let (Some(lb), Some(badge_w)) = (lb.upgrade(), badge_w.upgrade()) else {
+                return;
+            };
             clear_box_children(&lb);
             if !probed_r.get() {
                 return;
@@ -1380,6 +1509,7 @@ fn build_mirrorlist_card(
                 return;
             }
 
+            let is_busy = busy_r.get();
             let total_rows = entries.len();
             for (idx, entry) in entries.iter().enumerate() {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -1390,24 +1520,37 @@ fn build_mirrorlist_card(
                     .active(entry.enabled)
                     .valign(gtk4::Align::Center)
                     .build();
-                toggle.update_property(&[gtk4::accessible::Property::Label(tr(
-                    loc,
-                    "启用或停用此软件源镜像",
-                    "Toggle mirror entry",
-                ))]);
+                let sw_label = match loc {
+                    UiLocale::ZhCn => format!("切换镜像 #{} ({})", idx + 1, entry.url),
+                    UiLocale::EnUs => format!("Toggle mirror #{} ({})", idx + 1, entry.url),
+                };
+                toggle.update_property(&[gtk4::accessible::Property::Label(&sw_label)]);
                 set_pointer(&toggle);
-                if ro {
+                if ro || is_busy {
                     toggle.set_sensitive(false);
-                    toggle.set_tooltip_text(Some(ro_tip));
+                    if ro {
+                        toggle.set_tooltip_text(Some(ro_tip));
+                    }
                 } else {
                     let ent_t = Rc::clone(&ent_r);
-                    let slot_t = Rc::clone(&r_slot);
+                    let busy_t = Rc::clone(&busy_r);
+                    let badge_t = badge_w.downgrade();
+                    // Update state & header badge in place: NEVER destroy a Switch inside its own `state-set` handler!
                     toggle.connect_state_set(move |_, active| {
-                        if let Some(item) = ent_t.borrow_mut().get_mut(idx) {
-                            item.enabled = active;
+                        if busy_t.get() {
+                            return glib::Propagation::Stop;
                         }
-                        if let Some(ref f) = *slot_t.borrow() {
-                            f();
+                        let (enabled_now, total_now) = {
+                            let mut list = ent_t.borrow_mut();
+                            if let Some(item) = list.get_mut(idx) {
+                                item.enabled = active;
+                            }
+                            (list.iter().filter(|e| e.enabled).count(), list.len())
+                        };
+                        if let Some(bw) = badge_t.upgrade() {
+                            let (txt, kind) =
+                                format_mirror_enabled_badge(enabled_now, total_now, loc);
+                            set_badge_state(&bw, kind, &txt);
                         }
                         glib::Propagation::Proceed
                     });
@@ -1451,13 +1594,24 @@ fn build_mirrorlist_card(
 
                 let up_btn = make_pill_button("↑", false);
                 up_btn.set_tooltip_text(Some(tr(loc, "上移优先度", "Move up")));
-                up_btn.set_sensitive(!ro && idx > 0);
-                if !ro && idx > 0 {
+                let up_lbl = match loc {
+                    UiLocale::ZhCn => format!("上移镜像 #{} ({})", idx + 1, entry.url),
+                    UiLocale::EnUs => format!("Move mirror #{} up ({})", idx + 1, entry.url),
+                };
+                up_btn.update_property(&[gtk4::accessible::Property::Label(&up_lbl)]);
+                up_btn.set_sensitive(!ro && !is_busy && idx > 0);
+                if !ro && !is_busy && idx > 0 {
                     let ent_u = Rc::clone(&ent_r);
-                    let slot_u = Rc::clone(&r_slot);
+                    let busy_u = Rc::clone(&busy_r);
+                    let slot_u = r_slot.clone();
                     up_btn.connect_clicked(move |_| {
+                        if busy_u.get() {
+                            return;
+                        }
                         ent_u.borrow_mut().swap(idx, idx - 1);
-                        if let Some(ref f) = *slot_u.borrow() {
+                        if let Some(slot_rc) = slot_u.upgrade()
+                            && let Some(ref f) = *slot_rc.borrow()
+                        {
                             f();
                         }
                     });
@@ -1465,13 +1619,24 @@ fn build_mirrorlist_card(
 
                 let dn_btn = make_pill_button("↓", false);
                 dn_btn.set_tooltip_text(Some(tr(loc, "下移优先度", "Move down")));
-                dn_btn.set_sensitive(!ro && idx + 1 < total_rows);
-                if !ro && idx + 1 < total_rows {
+                let dn_lbl = match loc {
+                    UiLocale::ZhCn => format!("下移镜像 #{} ({})", idx + 1, entry.url),
+                    UiLocale::EnUs => format!("Move mirror #{} down ({})", idx + 1, entry.url),
+                };
+                dn_btn.update_property(&[gtk4::accessible::Property::Label(&dn_lbl)]);
+                dn_btn.set_sensitive(!ro && !is_busy && idx + 1 < total_rows);
+                if !ro && !is_busy && idx + 1 < total_rows {
                     let ent_d = Rc::clone(&ent_r);
-                    let slot_d = Rc::clone(&r_slot);
+                    let busy_d = Rc::clone(&busy_r);
+                    let slot_d = r_slot.clone();
                     dn_btn.connect_clicked(move |_| {
+                        if busy_d.get() {
+                            return;
+                        }
                         ent_d.borrow_mut().swap(idx, idx + 1);
-                        if let Some(ref f) = *slot_d.borrow() {
+                        if let Some(slot_rc) = slot_d.upgrade()
+                            && let Some(ref f) = *slot_rc.borrow()
+                        {
                             f();
                         }
                     });
@@ -1485,6 +1650,12 @@ fn build_mirrorlist_card(
     };
 
     *render_slot.borrow_mut() = Some(Rc::clone(&render_fn));
+    {
+        let rs_clear = Rc::clone(&render_slot);
+        card.connect_destroy(move |_| {
+            rs_clear.borrow_mut().take();
+        });
+    }
 
     let trigger_load: Rc<dyn Fn(bool)> = {
         let rt = runtime.clone();
@@ -1492,12 +1663,18 @@ fn build_mirrorlist_card(
         let doc_r = Rc::clone(&doc_state);
         let ent_r = Rc::clone(&entries_state);
         let probed_r = Rc::clone(&probed_once);
+        let busy_r = Rc::clone(&busy_flag);
         let r_fn = Rc::clone(&render_fn);
-        let st_lbl = status_lbl.clone();
-        let rel_w = reload_btn.clone();
+        let st_lbl = status_lbl.downgrade();
+        let rel_w = reload_btn.downgrade();
 
         Rc::new(move |notify_toast: bool| {
-            rel_w.set_sensitive(false);
+            if busy_r.get() {
+                return;
+            }
+            if let Some(rel) = rel_w.upgrade() {
+                rel.set_sensitive(false);
+            }
             let doc_done = Rc::clone(&doc_r);
             let ent_done = Rc::clone(&ent_r);
             let probed_done = Rc::clone(&probed_r);
@@ -1510,17 +1687,33 @@ fn build_mirrorlist_card(
                 async move {
                     tokio::task::spawn_blocking(probe_pacman_mirrorlist)
                         .await
-                        .unwrap_or_default()
+                        .map_err(|e| e.to_string())
                 },
-                move |doc| {
-                    rel_done.set_sensitive(true);
+                move |res| {
+                    if let Some(rel) = rel_done.upgrade() {
+                        rel.set_sensitive(true);
+                    }
+                    let doc = match res {
+                        Ok(d) => d,
+                        Err(err) => {
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("读取 mirrorlist 失败：{err}"),
+                                UiLocale::EnUs => format!("Failed reading mirrorlist: {err}"),
+                            };
+                            if let Some(st) = st_done.upgrade() {
+                                st.add_css_class("error");
+                                st.set_text(&msg);
+                            }
+                            coord_done.toast(&msg);
+                            return;
+                        }
+                    };
                     probed_done.set(true);
                     let count = doc.entries.len();
                     let enabled = doc.entries.iter().filter(|e| e.enabled).count();
                     *ent_done.borrow_mut() = doc.entries.clone();
                     *doc_done.borrow_mut() = doc;
                     r_done();
-                    st_done.remove_css_class("error");
                     let msg = if count == 0 {
                         tr(
                             loc,
@@ -1533,7 +1726,10 @@ fn build_mirrorlist_card(
                     } else {
                         format!("Loaded {count} mirrors from /etc/pacman.d/mirrorlist ({enabled} enabled).")
                     };
-                    st_done.set_text(&msg);
+                    if let Some(st) = st_done.upgrade() {
+                        st.remove_css_class("error");
+                        st.set_text(&msg);
+                    }
                     if notify_toast {
                         coord_done.toast(&msg);
                     }
@@ -1554,11 +1750,11 @@ fn build_mirrorlist_card(
         let ent_r = Rc::clone(&entries_state);
         let busy_r = Rc::clone(&busy_flag);
         let r_fn = Rc::clone(&render_fn);
-        let st_lbl = status_lbl.clone();
+        let st_lbl = status_lbl.downgrade();
         let ben_w = bench_btn.clone();
         let srt_w = sort_btn.clone();
         let sav_w = save_btn.clone();
-        let rel_w = reload_btn;
+        let rel_w = reload_btn.clone();
 
         ben_w.connect_clicked(move |btn| {
             if busy_r.get() {
@@ -1578,21 +1774,24 @@ fn build_mirrorlist_card(
             srt_w.set_sensitive(false);
             sav_w.set_sensitive(false);
             rel_w.set_sensitive(false);
-            st_lbl.remove_css_class("error");
-            st_lbl.set_text(tr(
-                loc,
-                "正在并发测速所有镜像站 RTT 延迟（每站上限 3s）…",
-                "Benchmarking live mirror RTT latencies (3s max per mirror)...",
-            ));
+            r_fn();
+            if let Some(st) = st_lbl.upgrade() {
+                st.remove_css_class("error");
+                st.set_text(tr(
+                    loc,
+                    "正在并发测速所有镜像站 RTT 延迟（每站上限 3s）…",
+                    "Benchmarking live mirror RTT latencies (3s max per mirror)...",
+                ));
+            }
 
             let ent_done = Rc::clone(&ent_r);
             let busy_done = Rc::clone(&busy_r);
             let r_done = Rc::clone(&r_fn);
             let st_done = st_lbl.clone();
-            let ben_done = btn.clone();
-            let srt_done = srt_w.clone();
-            let sav_done = sav_w.clone();
-            let rel_done = rel_w.clone();
+            let ben_done = btn.downgrade();
+            let srt_done = srt_w.downgrade();
+            let sav_done = sav_w.downgrade();
+            let rel_done = rel_w.downgrade();
             let coord_done = coord_b.clone();
             let ro = rt.read_only_mode;
 
@@ -1601,40 +1800,53 @@ fn build_mirrorlist_card(
                 async move { benchmark_mirrors(&snapshot).await },
                 move |benchmarked| {
                     busy_done.set(false);
-                    ben_done.set_sensitive(true);
-                    rel_done.set_sensitive(true);
-                    srt_done.set_sensitive(!ro);
-                    sav_done.set_sensitive(!ro);
-
-                    // Preserve any user enable/disable toggles made while benchmark ran
-                    let current_enabled: std::collections::HashMap<usize, bool> = ent_done
-                        .borrow()
-                        .iter()
-                        .map(|e| (e.id, e.enabled))
-                        .collect();
-                    let mut merged = benchmarked;
-                    for e in &mut merged {
-                        if let Some(&en) = current_enabled.get(&e.id) {
-                            e.enabled = en;
-                        }
+                    if let Some(b) = ben_done.upgrade() {
+                        b.set_sensitive(true);
+                    }
+                    if let Some(r) = rel_done.upgrade() {
+                        r.set_sensitive(true);
+                    }
+                    if let Some(s) = srt_done.upgrade() {
+                        s.set_sensitive(!ro);
+                    }
+                    if let Some(sv) = sav_done.upgrade() {
+                        sv.set_sensitive(!ro);
                     }
 
-                    let reachable = merged
-                        .iter()
-                        .filter(|e| e.probe_status == MirrorProbeStatus::Reachable)
-                        .count();
-                    let fastest_ms = merged
-                        .iter()
-                        .filter(|e| e.probe_status == MirrorProbeStatus::Reachable)
-                        .filter_map(|e| e.rtt_ms)
-                        .min();
-                    let total = merged.len();
-
-                    *ent_done.borrow_mut() = merged;
+                    // Merge measured RTT/status into current user order & enable flags (never clobber reorder!).
+                    let probed_map: std::collections::HashMap<
+                        usize,
+                        (Option<u64>, MirrorProbeStatus, Option<String>),
+                    > = benchmarked
+                        .into_iter()
+                        .map(|e| (e.id, (e.rtt_ms, e.probe_status, e.probe_detail)))
+                        .collect();
+                    let (reachable, fastest_ms, total) = {
+                        let mut current = ent_done.borrow_mut();
+                        for e in current.iter_mut() {
+                            if let Some((rtt, st, det)) = probed_map.get(&e.id) {
+                                e.rtt_ms = *rtt;
+                                e.probe_status = *st;
+                                e.probe_detail = det.clone();
+                            }
+                        }
+                        let reach = current
+                            .iter()
+                            .filter(|e| e.probe_status == MirrorProbeStatus::Reachable)
+                            .count();
+                        let fast = current
+                            .iter()
+                            .filter(|e| e.probe_status == MirrorProbeStatus::Reachable)
+                            .filter_map(|e| e.rtt_ms)
+                            .min();
+                        (reach, fast, current.len())
+                    };
                     r_done();
 
                     let msg = format_mirror_benchmark_summary(reachable, total, fastest_ms, loc);
-                    st_done.set_text(&msg);
+                    if let Some(st) = st_done.upgrade() {
+                        st.set_text(&msg);
+                    }
                     coord_done.toast(&msg);
                 },
             );
@@ -1645,11 +1857,12 @@ fn build_mirrorlist_card(
     {
         let rt_ro = runtime.read_only_mode;
         let ent_r = Rc::clone(&entries_state);
+        let busy_r = Rc::clone(&busy_flag);
         let r_fn = Rc::clone(&render_fn);
         let st_lbl = status_lbl.clone();
         let coord_s = coord.clone();
         sort_btn.connect_clicked(move |_| {
-            if rt_ro {
+            if rt_ro || busy_r.get() {
                 return;
             }
             {
@@ -1675,6 +1888,9 @@ fn build_mirrorlist_card(
         let doc_r = Rc::clone(&doc_state);
         let ent_r = Rc::clone(&entries_state);
         let busy_r = Rc::clone(&busy_flag);
+        let ben_w = bench_btn;
+        let srt_w = sort_btn;
+        let rel_w = reload_btn;
         let st_lbl = status_lbl;
         let r_fn = render_fn;
 
@@ -1707,11 +1923,14 @@ fn build_mirrorlist_card(
                 )
             };
 
-            let btn_run = btn.clone();
+            let btn_run = btn.downgrade();
+            let ben_run = ben_w.downgrade();
+            let srt_run = srt_w.downgrade();
+            let rel_run = rel_w.downgrade();
             let rt_run = rt.clone();
             let coord_run = coord_sv.clone();
             let busy_run = Rc::clone(&busy_r);
-            let st_run = st_lbl.clone();
+            let st_run = st_lbl.downgrade();
             let doc_out = Rc::clone(&doc_r);
             let ent_out = Rc::clone(&ent_r);
             let r_out = Rc::clone(&r_fn);
@@ -1722,16 +1941,35 @@ fn build_mirrorlist_card(
                 &body,
                 tr(loc, "鉴权并保存", "Authorize & Save"),
                 move || {
-                    busy_run.set(true);
-                    btn_run.set_sensitive(false);
-                    st_run.remove_css_class("error");
-                    st_run.set_text(tr(
-                        loc,
-                        "正在备份并请求 Polkit 鉴权保存 /etc/pacman.d/mirrorlist…",
-                        "Backing up and requesting Polkit authorization to save /etc/pacman.d/mirrorlist...",
-                    ));
+                    if busy_run.replace(true) {
+                        return;
+                    }
+                    if let Some(b) = btn_run.upgrade() {
+                        b.set_sensitive(false);
+                    }
+                    if let Some(b) = ben_run.upgrade() {
+                        b.set_sensitive(false);
+                    }
+                    if let Some(b) = srt_run.upgrade() {
+                        b.set_sensitive(false);
+                    }
+                    if let Some(b) = rel_run.upgrade() {
+                        b.set_sensitive(false);
+                    }
+                    r_out();
+                    if let Some(st) = st_run.upgrade() {
+                        st.remove_css_class("error");
+                        st.set_text(tr(
+                            loc,
+                            "正在备份并请求 Polkit 鉴权保存 /etc/pacman.d/mirrorlist…",
+                            "Backing up and requesting Polkit authorization to save /etc/pacman.d/mirrorlist...",
+                        ));
+                    }
 
                     let btn_done = btn_run.clone();
+                    let ben_done = ben_run.clone();
+                    let srt_done = srt_run.clone();
+                    let rel_done = rel_run.clone();
                     let busy_done = Rc::clone(&busy_run);
                     let st_done = st_run.clone();
                     let coord_done = coord_run.clone();
@@ -1748,7 +1986,7 @@ fn build_mirrorlist_card(
                                 Some(
                                     tokio::task::spawn_blocking(probe_pacman_mirrorlist)
                                         .await
-                                        .unwrap_or_default(),
+                                        .ok(),
                                 )
                             } else {
                                 None
@@ -1757,10 +1995,21 @@ fn build_mirrorlist_card(
                         },
                         move |(res, reloaded)| {
                             busy_done.set(false);
-                            btn_done.set_sensitive(!rt_run.read_only_mode);
+                            if let Some(b) = btn_done.upgrade() {
+                                b.set_sensitive(!rt_run.read_only_mode);
+                            }
+                            if let Some(b) = ben_done.upgrade() {
+                                b.set_sensitive(true);
+                            }
+                            if let Some(b) = srt_done.upgrade() {
+                                b.set_sensitive(!rt_run.read_only_mode);
+                            }
+                            if let Some(b) = rel_done.upgrade() {
+                                b.set_sensitive(true);
+                            }
                             match res {
                                 Ok(_) => {
-                                    if let Some(new_doc) = reloaded {
+                                    if let Some(Some(new_doc)) = reloaded {
                                         // Preserve measured RTT badges across matching URLs
                                         let rtt_map: std::collections::HashMap<
                                             String,
@@ -1779,33 +2028,41 @@ fn build_mirrorlist_card(
                                         }
                                         *ent_done.borrow_mut() = updated_entries;
                                         *doc_done.borrow_mut() = new_doc;
-                                        r_done();
                                     }
-                                    st_done.remove_css_class("error");
+                                    r_done();
                                     let msg = tr(
                                         loc,
                                         "已备份并成功更新 /etc/pacman.d/mirrorlist。",
                                         "Backed up and saved /etc/pacman.d/mirrorlist.",
                                     );
-                                    st_done.set_text(msg);
+                                    if let Some(st) = st_done.upgrade() {
+                                        st.remove_css_class("error");
+                                        st.set_text(msg);
+                                    }
                                     coord_done.toast(msg);
                                 }
                                 Err(SystemOpsError::PermissionDenied(_)) => {
+                                    r_done();
                                     let msg = tr(
                                         loc,
                                         "已取消管理员鉴权，Mirrorlist 配置保持不变。",
                                         "Polkit authentication cancelled; mirrorlist unchanged.",
                                     );
-                                    st_done.set_text(msg);
+                                    if let Some(st) = st_done.upgrade() {
+                                        st.set_text(msg);
+                                    }
                                     coord_done.toast(msg);
                                 }
                                 Err(err) => {
-                                    st_done.add_css_class("error");
+                                    r_done();
                                     let msg = match loc {
                                         UiLocale::ZhCn => format!("保存 Mirrorlist 失败：{err}"),
                                         UiLocale::EnUs => format!("Failed saving mirrorlist: {err}"),
                                     };
-                                    st_done.set_text(&msg);
+                                    if let Some(st) = st_done.upgrade() {
+                                        st.add_css_class("error");
+                                        st.set_text(&msg);
+                                    }
                                     coord_done.toast(&msg);
                                 }
                             }
@@ -1931,6 +2188,7 @@ fn populate_pending_updates_expander(
     exp.set_visible(true);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn populate_optional_tools(
     container: &gtk4::Box,
     rep: &ArchPackageReport,
@@ -1938,9 +2196,12 @@ fn populate_optional_tools(
     rt: &StudioRuntime,
     cmd_lbl: &gtk4::Label,
     coord: &DomainCoordinator,
+    shared: &AppControlShared,
+    hooks: &DomainSyncHooks,
     locale: UiLocale,
 ) {
     clear_box_children(container);
+    let has_aur_helper = shared.aur_helper.borrow().is_some();
 
     for tool in &rep.optional_tools {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
@@ -1957,12 +2218,7 @@ fn populate_optional_tools(
         title.add_css_class("nyx-nav-title");
         title.set_halign(gtk4::Align::Start);
 
-        let pkg_disp = if locale.is_zh() && tool.package_name == "tesseract-data-chi_sim" {
-            "chi_sim.traineddata"
-        } else {
-            tool.package_name.as_str()
-        };
-        let sub = gtk4::Label::new(Some(pkg_disp));
+        let sub = gtk4::Label::new(Some(&tool.package_name));
         sub.add_css_class("nyx-caption");
         sub.add_css_class("nyx-user-content");
         sub.set_halign(gtk4::Align::Start);
@@ -1985,12 +2241,27 @@ fn populate_optional_tools(
         row.append(&state_badge);
 
         if !tool.installed {
-            let install_btn =
-                gtk4::Button::with_label(tr(locale, "终端安装", "Install in Terminal"));
-            install_btn.add_css_class("nyx-action-primary");
+            let needs_helper = tool.is_aur && !has_aur_helper;
+            let install_btn = gtk4::Button::with_label(if needs_helper {
+                tr(locale, "需 AUR 助手", "Needs AUR Helper")
+            } else {
+                tr(locale, "终端安装", "Install in Terminal")
+            });
+            install_btn.add_css_class(if needs_helper {
+                "nyx-pill-btn"
+            } else {
+                "nyx-action-primary"
+            });
             if rt.read_only_mode {
                 install_btn.set_sensitive(false);
                 install_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
+            } else if needs_helper {
+                install_btn.set_sensitive(false);
+                install_btn.set_tooltip_text(Some(tr(
+                    locale,
+                    "未检测到 paru 或 yay，请先安装 AUR 助手后再安装此组件。",
+                    "No paru or yay helper detected; install an AUR helper first.",
+                )));
             } else {
                 install_btn.set_tooltip_text(Some(tr(
                     locale,
@@ -2000,34 +2271,41 @@ fn populate_optional_tools(
             }
             set_pointer(&install_btn);
 
-            let pkg_owned = tool.package_name.clone();
-            let is_aur = tool.is_aur;
-            let rt_c = rt.clone();
-            let cmd_c = cmd_lbl.clone();
-            let coord_c = coord.clone();
+            if !needs_helper {
+                let pkg_owned = tool.package_name.clone();
+                let is_aur = tool.is_aur;
+                let rt_c = rt.clone();
+                let cmd_c = cmd_lbl.clone();
+                let coord_c = coord.clone();
+                let shared_c = shared.clone();
+                let hooks_c = hooks.clone();
 
-            install_btn.connect_clicked(move |_| {
-                if rt_c.read_only_mode {
-                    return;
-                }
-                spawn_terminal_command(
-                    build_terminal_install_command(&[pkg_owned.as_str()], is_aur),
-                    tr(
+                install_btn.connect_clicked(move |_| {
+                    if rt_c.read_only_mode {
+                        return;
+                    }
+                    spawn_terminal_command_with_refresh(
+                        build_terminal_install_command(&[pkg_owned.as_str()], is_aur),
+                        tr(
+                            locale,
+                            "已启动终端安装会话，请在终端中确认安装。",
+                            "Launched interactive terminal installation session.",
+                        ),
+                        tr(locale, "启动终端安装失败", "Failed launching terminal installer"),
+                        tr(
+                            locale,
+                            "未检测到可用终端模拟器来执行安装命令。",
+                            "No supported terminal emulator found to launch installer.",
+                        ),
+                        Some(&cmd_c),
+                        &rt_c,
+                        &coord_c,
+                        &shared_c,
+                        &hooks_c,
                         locale,
-                        "已启动终端安装会话，请在终端中确认安装。",
-                        "Launched interactive terminal installation session.",
-                    ),
-                    tr(locale, "启动终端安装失败", "Failed launching terminal installer"),
-                    tr(
-                        locale,
-                        "未检测到可用终端模拟器来执行安装命令。",
-                        "No supported terminal emulator found to launch installer.",
-                    ),
-                    Some(&cmd_c),
-                    &coord_c,
-                    locale,
-                );
-            });
+                    );
+                });
+            }
             row.append(&install_btn);
         }
 

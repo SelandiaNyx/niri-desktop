@@ -3,21 +3,30 @@
 //! - **What this file owns**:
 //!   - Categorized selector across `NiriModules`, `DesktopApps`, and `ReadOnlySystemEtc`
 //!     (`ConfigFilesManager`), cross-category fuzzy search, file copy-path helper, monospace
-//!     `TextView` editor, collapsible unified diff & syntax validator output pane, atomic
-//!     backup save (with Polkit confirmation for `/etc`), one-click undo, and `Ctrl+S` /
-//!     `Ctrl+R` / `F5` / `Esc` shortcuts.
+//!     `TextView` editor, collapsible unified diff & syntax validator output pane, async disk
+//!     read/diff/backup listing, atomic backup save (with Polkit confirmation for `/etc`),
+//!     one-click undo, zombie-free live reloads (`fcitx5-remote -r` via `.output()`), and
+//!     `Ctrl+S` / `Ctrl+R` / `F5` / `Esc` shortcuts.
 //!   - Synchronizes `coord.editor_dirty`, triggers `hooks.trigger_sync_tunables` when editing
 //!     `etc.pacman` / `etc.thp_madvise` / `etc.sysctl_studio`, and registers
 //!     `hooks.reload_active_editor` + `hooks.refresh_editor_catalog`.
 //! - **Explicitly does NOT touch**: Never renders kernel module UI (`kernel_modules.rs`),
 //!   `.pacnew` scanner UI (`pacnew_audit.rs`), or snapshot/factory reset (`backup_reset.rs`), and
 //!   never bypasses `ConfigFilesManager` syntax validation or read-only guards.
-//! - **Fault-isolation & safety boundaries**: Uses `confirm_discard_unsaved` before abandoning
-//!   unsaved edits on category/file switches or reloads, and keeps `/etc/fstab` strictly read-only.
+//! - **Fault-isolation & safety boundaries**:
+//!   - Never masks `read_config_text` errors as empty content: read errors lock editing and
+//!     disable Save/Diff/Validate/Undo until a readable file loads cleanly.
+//!   - Tracks a monotonic `file_gen` generation counter, active `target_spec_id`, and
+//!     `mutation_busy` lock across Save/Undo/Validate/Diff/Load so async completions can never
+//!     overwrite a newly opened buffer or enable Save on read-only `/etc/fstab`.
+//!   - Uses `confirm_discard_unsaved` before abandoning unsaved edits on switches or reloads.
 
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gtk4::prelude::*;
 use libadwaita::prelude::*;
@@ -27,10 +36,10 @@ use selandia_sys::{
     ConfigCatalogEntry, ConfigCategory, NiriAction, SystemOpsError, probe_kernel_tunables,
 };
 
-use super::ConfigsAuditHooks;
+use super::{ConfigsAuditHooks, set_flow_children_unfocusable};
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, confirm_destructive, score_search_match,
-    set_badge_state, set_pill_active, set_pointer, make_pill_button,
+    BadgeKind, DomainCoordinator, build_section_card, confirm_destructive, make_pill_button,
+    score_search_match, set_badge_state, set_pill_active, set_pointer,
 };
 use crate::runtime::StudioRuntime;
 
@@ -50,6 +59,283 @@ pub(super) fn format_count_badge(count: usize, loc: UiLocale) -> String {
         format!("{count} 项")
     } else {
         format!("{count} Items")
+    }
+}
+
+fn format_backup_count_badge(count: usize, loc: UiLocale) -> String {
+    if loc.is_zh() {
+        format!("{count} 份备份")
+    } else {
+        format!("{count} Backups")
+    }
+}
+
+/// Gate async editor callbacks so stale responses from an earlier file or reload generation can
+/// never overwrite the active buffer or re-enable buttons on a different (e.g. read-only) file.
+pub(super) fn should_apply_async_editor_result(
+    current_gen: u64,
+    target_gen: u64,
+    current_spec_id: Option<&str>,
+    target_spec_id: &str,
+) -> bool {
+    current_gen == target_gen && current_spec_id == Some(target_spec_id)
+}
+
+pub(super) fn can_edit_editor_buffer(
+    entry_read_only: bool,
+    global_read_only: bool,
+    load_failed: bool,
+    mutation_busy: bool,
+) -> bool {
+    !entry_read_only && !global_read_only && !load_failed && !mutation_busy
+}
+
+pub(super) fn can_save_editor_buffer(
+    entry_read_only: bool,
+    global_read_only: bool,
+    load_failed: bool,
+    mutation_busy: bool,
+) -> bool {
+    !entry_read_only && !global_read_only && !load_failed && !mutation_busy
+}
+
+pub(super) fn can_validate_editor_buffer(
+    entry_read_only: bool,
+    load_failed: bool,
+    mutation_busy: bool,
+) -> bool {
+    !entry_read_only && !load_failed && !mutation_busy
+}
+
+pub(super) fn can_undo_editor_buffer(
+    entry_read_only: bool,
+    global_read_only: bool,
+    load_failed: bool,
+    mutation_busy: bool,
+    backup_count: usize,
+) -> bool {
+    !entry_read_only && !global_read_only && !load_failed && !mutation_busy && backup_count > 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UndoErrorKind {
+    CancelledOrDenied,
+    NoBackup,
+    Other,
+}
+
+pub(super) fn classify_undo_error(err: &SystemOpsError) -> UndoErrorKind {
+    match err {
+        SystemOpsError::PermissionDenied(_) => UndoErrorKind::CancelledOrDenied,
+        SystemOpsError::Validation(msg) if msg.contains("no saved backup") => {
+            UndoErrorKind::NoBackup
+        }
+        _ => UndoErrorKind::Other,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum LiveReloadOutcome {
+    NotApplicable,
+    Succeeded,
+    MissingTool(&'static str),
+    Failed(String),
+}
+
+fn find_command_in_path(bin: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if let Ok(meta) = std::fs::metadata(&candidate)
+            && meta.is_file()
+            && meta.permissions().mode() & 0o111 != 0
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+async fn try_live_reload(
+    is_niri: bool,
+    is_fcitx: bool,
+    is_shell_state: bool,
+    niri_client: Option<selandia_sys::NiriClient>,
+    sock_bg: PathBuf,
+) -> LiveReloadOutcome {
+    if is_niri {
+        let Some(client) = niri_client else {
+            return LiveReloadOutcome::Failed("niri IPC client unavailable".into());
+        };
+        return match client
+            .action(NiriAction::LoadConfigFile { path: None })
+            .await
+        {
+            Ok(()) => LiveReloadOutcome::Succeeded,
+            Err(err) => LiveReloadOutcome::Failed(err.to_string()),
+        };
+    }
+
+    if is_fcitx {
+        let join_res = tokio::task::spawn_blocking(|| {
+            let Some(bin) = find_command_in_path("fcitx5-remote") else {
+                return LiveReloadOutcome::MissingTool("fcitx5-remote");
+            };
+            // `.output()` always waits and reaps the child process (zero zombies).
+            match std::process::Command::new(bin)
+                .arg("-r")
+                .stdin(Stdio::null())
+                .output()
+            {
+                Ok(out) if out.status.success() => LiveReloadOutcome::Succeeded,
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let detail = if stderr.is_empty() {
+                        format!("fcitx5-remote exited with {}", out.status)
+                    } else {
+                        stderr
+                    };
+                    LiveReloadOutcome::Failed(detail)
+                }
+                Err(err) => LiveReloadOutcome::Failed(err.to_string()),
+            }
+        })
+        .await;
+        return match join_res {
+            Ok(outcome) => outcome,
+            Err(err) => LiveReloadOutcome::Failed(err.to_string()),
+        };
+    }
+
+    if is_shell_state {
+        let ipc_res = selandia_ipc::IpcClient::send_oneshot_with_timeout(
+            &sock_bg,
+            selandia_ipc::DaemonRequest::reload_theme_simple(None, None),
+            Duration::from_millis(500),
+        )
+        .await;
+        return match ipc_res {
+            Ok(_) => LiveReloadOutcome::Succeeded,
+            Err(err) => LiveReloadOutcome::Failed(err.to_string()),
+        };
+    }
+
+    LiveReloadOutcome::NotApplicable
+}
+
+fn format_save_success_message(
+    is_polkit: bool,
+    reload: &LiveReloadOutcome,
+    loc: UiLocale,
+) -> (bool, String) {
+    if is_polkit {
+        return match reload {
+            LiveReloadOutcome::Failed(err) => (
+                true,
+                match loc {
+                    UiLocale::ZhCn => {
+                        format!("已通过管理员鉴权写入系统配置，但实时重载失败：{err}")
+                    }
+                    UiLocale::EnUs => {
+                        format!("Committed system config via Polkit, but live reload failed: {err}")
+                    }
+                },
+            ),
+            _ => (
+                false,
+                tr(
+                    loc,
+                    "已保存本地备份并通过管理员鉴权写入系统配置。",
+                    "Saved local backup and committed system configuration via Polkit.",
+                )
+                .to_string(),
+            ),
+        };
+    }
+
+    match reload {
+        LiveReloadOutcome::Succeeded => (
+            false,
+            tr(
+                loc,
+                "已创建备份并原子保存配置，实时重载已生效。",
+                "Saved configuration with atomic backup and reloaded active session.",
+            )
+            .to_string(),
+        ),
+        LiveReloadOutcome::MissingTool(tool) => (
+            false,
+            match loc {
+                UiLocale::ZhCn => {
+                    format!("已创建备份并保存配置；未检测到 {tool}，请手动重载或重启输入法。")
+                }
+                UiLocale::EnUs => {
+                    format!("Saved configuration with backup; {tool} not found, reload manually.")
+                }
+            },
+        ),
+        LiveReloadOutcome::Failed(err) => (
+            true,
+            match loc {
+                UiLocale::ZhCn => format!("已创建备份并保存配置，但实时重载失败：{err}"),
+                UiLocale::EnUs => {
+                    format!("Saved configuration with backup, but live reload failed: {err}")
+                }
+            },
+        ),
+        LiveReloadOutcome::NotApplicable => (
+            false,
+            tr(
+                loc,
+                "已创建备份并原子保存配置（对应应用重新打开或手动重载后生效）。",
+                "Saved configuration with atomic backup (takes effect on next app reload).",
+            )
+            .to_string(),
+        ),
+    }
+}
+
+fn format_undo_success_message(reload: &LiveReloadOutcome, loc: UiLocale) -> (bool, String) {
+    match reload {
+        LiveReloadOutcome::Succeeded => (
+            false,
+            tr(
+                loc,
+                "已恢复最近一次备份并重新应用配置。",
+                "Restored most recent backup and reloaded configuration.",
+            )
+            .to_string(),
+        ),
+        LiveReloadOutcome::MissingTool(tool) => (
+            false,
+            match loc {
+                UiLocale::ZhCn => {
+                    format!("已恢复最近一次备份；未检测到 {tool}，请手动重载或重启输入法。")
+                }
+                UiLocale::EnUs => {
+                    format!("Restored most recent backup; {tool} not found, reload manually.")
+                }
+            },
+        ),
+        LiveReloadOutcome::Failed(err) => (
+            true,
+            match loc {
+                UiLocale::ZhCn => format!("已恢复最近一次备份，但实时重载失败：{err}"),
+                UiLocale::EnUs => {
+                    format!("Restored most recent backup, but live reload failed: {err}")
+                }
+            },
+        ),
+        LiveReloadOutcome::NotApplicable => (
+            false,
+            tr(
+                loc,
+                "已恢复最近一次备份（对应应用重新打开后生效）。",
+                "Restored most recent backup (takes effect on next app reload).",
+            )
+            .to_string(),
+        ),
     }
 }
 
@@ -96,6 +382,11 @@ pub(super) fn build_config_editor_card(
     loc: UiLocale,
 ) -> gtk4::Box {
     let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
+    let no_selection_msg = tr(
+        loc,
+        "当前筛选条件下未选中有效配置文件，请先清空搜索或重新选择。",
+        "No active configuration selected under the current filter; clear search or select a file first.",
+    );
 
     let (ed_card, ed_hdr, ed_body) = build_section_card(
         tr(loc, "全系统配置文件编辑器", "Full-OS Configuration Editor"),
@@ -134,8 +425,14 @@ pub(super) fn build_config_editor_card(
     search_row.append(&match_count_badge);
     ed_body.append(&search_row);
 
-    // Category selector pills
-    let cat_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    // Category selector pills (FlowBox wraps cleanly at 880px in `en_US`)
+    let cat_flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .row_spacing(6)
+        .column_spacing(8)
+        .max_children_per_line(6)
+        .hexpand(true)
+        .build();
     let categories = [
         ConfigCategory::NiriModules,
         ConfigCategory::DesktopApps,
@@ -145,12 +442,13 @@ pub(super) fn build_config_editor_card(
     let mut cat_btns: Vec<(ConfigCategory, gtk4::Button)> = Vec::new();
     for (idx, &cat) in categories.iter().enumerate() {
         let b = make_pill_button(category_label(cat, loc), idx == 0);
-        cat_row.append(&b);
+        cat_flow.insert(&b, -1);
         cat_btns.push((cat, b));
     }
-    ed_body.append(&cat_row);
+    set_flow_children_unfocusable(&cat_flow);
+    ed_body.append(&cat_flow);
 
-    // File selector DropDown + path/description caption
+    // File selector DropDown + backup count badge
     let file_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     file_row.set_hexpand(true);
 
@@ -164,7 +462,7 @@ pub(super) fn build_config_editor_card(
     ))]);
     set_pointer(&file_dd);
 
-    let backup_count_badge = gtk4::Label::new(Some(tr(loc, "0 份备份", "0 Backups")));
+    let backup_count_badge = gtk4::Label::new(Some(&format_backup_count_badge(0, loc)));
     backup_count_badge.add_css_class("nyx-badge");
     backup_count_badge.add_css_class("nyx-tabular");
 
@@ -238,29 +536,36 @@ pub(super) fn build_config_editor_card(
     editor_scroll.add_css_class("nyx-code-scroll");
     ed_body.append(&editor_scroll);
 
-    // Action toolbar
-    let action_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    // Wrapping action toolbar so `en_US` never overflows at 880px.
+    let action_flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .row_spacing(6)
+        .column_spacing(8)
+        .max_children_per_line(6)
+        .hexpand(true)
+        .build();
     let btn_diff = make_pill_button(tr(loc, "预览差异", "Preview Diff"), false);
     let btn_validate = make_pill_button(tr(loc, "语法校验", "Validate Syntax"), false);
     let btn_save = make_pill_button(tr(loc, "原子备份保存", "Save with Backup"), true);
     let btn_undo = make_pill_button(tr(loc, "一键撤销修改", "Undo Last Change"), false);
 
-    action_row.append(&btn_diff);
-    action_row.append(&btn_validate);
-    action_row.append(&btn_save);
-    action_row.append(&btn_undo);
-    let hint_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    hint_spacer.set_hexpand(true);
+    for b in [&btn_diff, &btn_validate, &btn_save, &btn_undo] {
+        action_flow.insert(b, -1);
+    }
+    set_flow_children_unfocusable(&action_flow);
+    ed_body.append(&action_flow);
+
     let shortcut_hint = gtk4::Label::new(Some(tr(
         loc,
-        "Ctrl+S 保存 · Ctrl+R 刷新 · Esc 退出焦点",
-        "Ctrl+S Save · Ctrl+R Reload · Esc Unfocus",
+        "Ctrl+S 保存 · Ctrl+R / F5 刷新 · Esc 退出焦点",
+        "Ctrl+S Save · Ctrl+R / F5 Reload · Esc Unfocus",
     )));
     shortcut_hint.add_css_class("nyx-caption");
     shortcut_hint.add_css_class("dim");
-    action_row.append(&hint_spacer);
-    action_row.append(&shortcut_hint);
-    ed_body.append(&action_row);
+    shortcut_hint.set_halign(gtk4::Align::Start);
+    shortcut_hint.set_wrap(true);
+    shortcut_hint.set_xalign(0.0);
+    ed_body.append(&shortcut_hint);
 
     let editor_status_lbl = gtk4::Label::new(Some(tr(
         loc,
@@ -307,14 +612,32 @@ pub(super) fn build_config_editor_card(
     let suppress_dirty = Rc::new(Cell::new(false));
     let current_file_idx = Rc::new(Cell::new(0_u32));
     let current_spec_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let file_gen = Rc::new(Cell::new(0_u64));
+    let load_failed = Rc::new(Cell::new(false));
+    let mutation_busy = Rc::new(Cell::new(false));
+    let cat_btns_rc = Rc::new(cat_btns);
+
+    let set_nav_controls_sensitive: Rc<dyn Fn(bool)> = {
+        let dd_n = file_dd.clone();
+        let search_n = config_search.clone();
+        let cats_n = Rc::clone(&cat_btns_rc);
+        Rc::new(move |sens: bool| {
+            dd_n.set_sensitive(sens);
+            search_n.set_sensitive(sens);
+            for (_, b) in cats_n.iter() {
+                b.set_sensitive(sens);
+            }
+        })
+    };
 
     {
         let buf_c = editor_buffer.clone();
         let loaded_c = Rc::clone(&loaded_text);
         let sup_d = Rc::clone(&suppress_dirty);
         let dirty_flag = Rc::clone(&coord.editor_dirty);
+        let failed_c = Rc::clone(&load_failed);
         editor_buffer.connect_changed(move |_| {
-            if sup_d.get() {
+            if sup_d.get() || failed_c.get() {
                 return;
             }
             let cur = buf_c
@@ -327,6 +650,8 @@ pub(super) fn build_config_editor_card(
     let load_selected_entry: Rc<dyn Fn(usize)> = {
         let entries_ref = Rc::clone(&visible_entries);
         let mgr = Arc::clone(&runtime.config_mgr);
+        let rt = runtime.clone();
+        let coord_l = coord.clone();
         let buf = editor_buffer.clone();
         let view = editor_view.clone();
         let desc_w = file_desc_lbl;
@@ -338,6 +663,7 @@ pub(super) fn build_config_editor_card(
         let btn_save_w = btn_save.clone();
         let btn_val_w = btn_validate.clone();
         let btn_undo_w = btn_undo.clone();
+        let df_buf = diff_buffer.clone();
         let diff_sc = diff_scroll.clone();
         let status_w = editor_status_lbl.clone();
         let loaded_c = Rc::clone(&loaded_text);
@@ -345,13 +671,27 @@ pub(super) fn build_config_editor_card(
         let dirty_flag = Rc::clone(&coord.editor_dirty);
         let cur_idx_ref = Rc::clone(&current_file_idx);
         let cur_spec_ref = Rc::clone(&current_spec_id);
+        let gen_ref = Rc::clone(&file_gen);
+        let failed_ref = Rc::clone(&load_failed);
+        let busy_ref = Rc::clone(&mutation_busy);
         let global_ro = runtime.read_only_mode;
 
         Rc::new(move |idx: usize| {
-            let entry_opt = entries_ref.borrow().get(idx).cloned();
+            if busy_ref.get() {
+                return;
+            }
+            let entry_opt = if idx == gtk4::INVALID_LIST_POSITION as usize {
+                None
+            } else {
+                entries_ref.borrow().get(idx).cloned()
+            };
+            let target_gen = gen_ref.get().wrapping_add(1);
+            gen_ref.set(target_gen);
+
             let Some(entry) = entry_opt else {
-                cur_idx_ref.set(0);
+                cur_idx_ref.set(gtk4::INVALID_LIST_POSITION);
                 *cur_spec_ref.borrow_mut() = None;
+                failed_ref.set(false);
                 diff_sc.set_visible(false);
                 sup_d.set(true);
                 buf.set_text("");
@@ -364,7 +704,7 @@ pub(super) fn build_config_editor_card(
                 path_w.set_tooltip_text(None);
                 copy_path_w.set_sensitive(false);
                 set_badge_state(&ro_w, BadgeKind::Neutral, tr(loc, "无配置文件", "No Configs"));
-                set_badge_state(&bak_w, BadgeKind::Neutral, tr(loc, "0 份备份", "0 Backups"));
+                set_badge_state(&bak_w, BadgeKind::Neutral, &format_backup_count_badge(0, loc));
                 btn_diff_w.set_sensitive(false);
                 btn_save_w.set_sensitive(false);
                 btn_val_w.set_sensitive(false);
@@ -377,24 +717,30 @@ pub(super) fn build_config_editor_card(
                 ));
                 return;
             };
+
             cur_idx_ref.set(idx as u32);
-            *cur_spec_ref.borrow_mut() = Some(entry.id.clone());
+            let target_spec_id = entry.id.clone();
+            *cur_spec_ref.borrow_mut() = Some(target_spec_id.clone());
+            failed_ref.set(false);
             diff_sc.set_visible(false);
 
-            let content = mgr.read_config_text(&entry.id).unwrap_or_default();
+            // Lock editor and actions while reading asynchronously so stale edits cannot occur.
             sup_d.set(true);
-            buf.set_text(&content);
-            *loaded_c.borrow_mut() = content;
+            buf.set_text("");
+            *loaded_c.borrow_mut() = String::new();
             sup_d.set(false);
             dirty_flag.set(false);
-            view.set_editable(!entry.read_only && !global_ro);
-            btn_diff_w.set_sensitive(true);
+            view.set_editable(false);
+            btn_diff_w.set_sensitive(false);
+            btn_save_w.set_sensitive(false);
+            btn_val_w.set_sensitive(false);
+            btn_undo_w.set_sensitive(false);
 
             let abs_path = if entry.path.is_absolute() {
                 entry.path.clone()
             } else {
                 std::env::current_dir()
-                    .unwrap_or_else(|_| std::path::PathBuf::from("/"))
+                    .unwrap_or_else(|_| PathBuf::from("/"))
                     .join(&entry.path)
             };
             let path_str = abs_path.display().to_string();
@@ -402,135 +748,266 @@ pub(super) fn build_config_editor_card(
             path_w.set_text(&path_str);
             path_w.set_tooltip_text(Some(&path_str));
             copy_path_w.set_sensitive(true);
+            set_badge_state(&ro_w, BadgeKind::Neutral, tr(loc, "读取中…", "Loading…"));
+            set_badge_state(&bak_w, BadgeKind::Neutral, tr(loc, "统计中…", "Checking…"));
             status_w.remove_css_class("error");
+            status_w.set_text(tr(
+                loc,
+                "正在后台读取配置文件与备份记录…",
+                "Loading configuration file and backup metadata...",
+            ));
 
-            if entry.read_only {
-                set_badge_state(&ro_w, BadgeKind::Warn, tr(loc, "系统只读", "Read-Only"));
-                btn_save_w.set_sensitive(false);
-                btn_val_w.set_sensitive(false);
-                btn_undo_w.set_sensitive(false);
-                btn_save_w.set_tooltip_text(Some(tr(
-                    loc,
-                    "系统级只读配置不可保存修改",
-                    "Read-only system file cannot be modified",
-                )));
-                btn_undo_w.set_tooltip_text(None);
-                set_badge_state(&bak_w, BadgeKind::Neutral, tr(loc, "只读文件", "Read-Only"));
-                status_w.set_text(tr(
-                    loc,
-                    "当前为关键系统只读保护文件，禁止直接改写以防系统无法启动。",
-                    "Protected critical system configuration; read-only view only.",
-                ));
-            } else if global_ro {
-                set_badge_state(&ro_w, BadgeKind::Warn, tr(loc, "只读预览", "Preview Mode"));
-                btn_save_w.set_sensitive(false);
-                btn_val_w.set_sensitive(true);
-                btn_undo_w.set_sensitive(false);
-                btn_save_w.set_tooltip_text(Some(ro_tip));
-                btn_undo_w.set_tooltip_text(Some(ro_tip));
-                let backups = mgr.list_backups(&entry.id);
-                let bak_txt = if loc.is_zh() {
-                    format!("{} 份备份", backups.len())
-                } else {
-                    format!("{} Backups", backups.len())
-                };
-                set_badge_state(&bak_w, BadgeKind::Neutral, &bak_txt);
-                status_w.set_text(tr(
-                    loc,
-                    "当前处于只读预览模式，仅允许只读检视、对比差异与校验语法。",
-                    "Read-only preview mode active; inspection, diff, and syntax validation remain enabled.",
-                ));
-            } else if entry.requires_polkit {
-                set_badge_state(&ro_w, BadgeKind::Warn, tr(loc, "管理员鉴权", "Polkit Admin"));
-                btn_save_w.set_sensitive(true);
-                btn_val_w.set_sensitive(true);
-                btn_save_w.set_tooltip_text(Some(tr(
-                    loc,
-                    "校验语法并请求管理员鉴权保存到 /etc（Ctrl+S）",
-                    "Validate syntax, backup locally, and save to /etc via Polkit (Ctrl+S)",
-                )));
-                let backups = mgr.list_backups(&entry.id);
-                btn_undo_w.set_sensitive(!backups.is_empty());
-                btn_undo_w.set_tooltip_text(Some(tr(
-                    loc,
-                    "请求管理员鉴权并恢复最近一次备份",
-                    "Restore most recent backup via Polkit",
-                )));
-                let bak_txt = if loc.is_zh() {
-                    format!("{} 份备份", backups.len())
-                } else {
-                    format!("{} Backups", backups.len())
-                };
-                set_badge_state(
-                    &bak_w,
-                    if backups.is_empty() {
-                        BadgeKind::Neutral
-                    } else {
-                        BadgeKind::Ok
-                    },
-                    &bak_txt,
-                );
-                status_w.set_text(if entry.exists {
-                    tr(
-                        loc,
-                        "系统底层配置文件：保存或撤销前将自动备份并请求管理员鉴权。",
-                        "Editable /etc system file: creates local backup and requests Polkit authorization on save or undo.",
-                    )
-                } else {
-                    tr(
-                        loc,
-                        "该 /etc 配置文件尚未创建，鉴权保存后将按规范权限自动新建。",
-                        "Target /etc file does not exist yet; saving via Polkit will create it with 0644 permissions.",
-                    )
-                });
-            } else {
-                set_badge_state(&ro_w, BadgeKind::Accent, tr(loc, "可编辑配置", "Editable"));
-                btn_save_w.set_sensitive(true);
-                btn_val_w.set_sensitive(true);
-                btn_save_w.set_tooltip_text(Some(tr(
-                    loc,
-                    "校验语法并保存配置（Ctrl+S）",
-                    "Validate syntax and save configuration (Ctrl+S)",
-                )));
-                let backups = mgr.list_backups(&entry.id);
-                btn_undo_w.set_sensitive(!backups.is_empty());
-                btn_undo_w.set_tooltip_text(None);
-                let bak_txt = if loc.is_zh() {
-                    format!("{} 份备份", backups.len())
-                } else {
-                    format!("{} Backups", backups.len())
-                };
-                set_badge_state(
-                    &bak_w,
-                    if backups.is_empty() {
-                        BadgeKind::Neutral
-                    } else {
-                        BadgeKind::Ok
-                    },
-                    &bak_txt,
-                );
-                status_w.set_text(if entry.exists {
-                    tr(
-                        loc,
-                        "已加载配置文件内容，可预览差异或执行语法校验。",
-                        "Configuration loaded. Ready to preview diff or validate syntax.",
-                    )
-                } else {
-                    tr(
-                        loc,
-                        "该配置文件尚未存在于磁盘，填写内容并保存后将自动新建。",
-                        "Configuration file does not exist on disk yet; saving will create it.",
-                    )
-                });
-            }
+            let mgr_bg = Arc::clone(&mgr);
+            let spec_bg = target_spec_id.clone();
+            let entry_ro = entry.read_only;
+            let entry_polkit = entry.requires_polkit;
+            let entry_exists = entry.exists;
+
+            let gen_done = Rc::clone(&gen_ref);
+            let cur_spec_done = Rc::clone(&cur_spec_ref);
+            let failed_done = Rc::clone(&failed_ref);
+            let busy_done = Rc::clone(&busy_ref);
+            let buf_done = buf.clone();
+            let view_done = view.clone();
+            let ro_done = ro_w.clone();
+            let bak_done = bak_w.clone();
+            let diff_done = btn_diff_w.clone();
+            let save_done = btn_save_w.clone();
+            let val_done = btn_val_w.clone();
+            let undo_done = btn_undo_w.clone();
+            let df_buf_done = df_buf.clone();
+            let df_sc_done = diff_sc.clone();
+            let status_done = status_w.clone();
+            let loaded_done = Rc::clone(&loaded_c);
+            let sup_done = Rc::clone(&sup_d);
+            let dirty_done = Rc::clone(&dirty_flag);
+
+            coord_l.spawn_scoped(
+                &rt,
+                async move {
+                    let read_res = tokio::task::spawn_blocking(move || {
+                        let content = mgr_bg
+                            .read_config_text(&spec_bg)
+                            .map_err(|e| e.to_string());
+                        let backups = mgr_bg.list_backups(&spec_bg);
+                        (content, backups.len())
+                    })
+                    .await;
+                    match read_res {
+                        Ok(pair) => pair,
+                        Err(join_err) => (Err(join_err.to_string()), 0),
+                    }
+                },
+                move |(content_res, backup_count)| {
+                    if !should_apply_async_editor_result(
+                        gen_done.get(),
+                        target_gen,
+                        cur_spec_done.borrow().as_deref(),
+                        &target_spec_id,
+                    ) {
+                        return;
+                    }
+
+                    let busy = busy_done.get();
+                    match content_res {
+                        Err(err_msg) => {
+                            failed_done.set(true);
+                            sup_done.set(true);
+                            buf_done.set_text("");
+                            *loaded_done.borrow_mut() = String::new();
+                            sup_done.set(false);
+                            dirty_done.set(false);
+                            view_done.set_editable(false);
+                            diff_done.set_sensitive(false);
+                            save_done.set_sensitive(false);
+                            val_done.set_sensitive(false);
+                            undo_done.set_sensitive(false);
+                            save_done.set_tooltip_text(Some(tr(
+                                loc,
+                                "文件读取失败，已锁定保存以防空内容覆盖原文件",
+                                "File read failed; saving is locked to prevent overwriting with empty content",
+                            )));
+                            set_badge_state(&ro_done, BadgeKind::Err, tr(loc, "读取失败", "Read Error"));
+                            set_badge_state(
+                                &bak_done,
+                                if backup_count > 0 {
+                                    BadgeKind::Ok
+                                } else {
+                                    BadgeKind::Neutral
+                                },
+                                &format_backup_count_badge(backup_count, loc),
+                            );
+                            df_buf_done.set_text(&err_msg);
+                            df_sc_done.set_visible(true);
+                            status_done.add_css_class("error");
+                            status_done.set_text(&match loc {
+                                UiLocale::ZhCn => format!(
+                                    "读取配置文件失败，已锁定编辑与保存以防空内容覆盖原文件：{err_msg}"
+                                ),
+                                UiLocale::EnUs => format!(
+                                    "Failed reading configuration file; editing and saving are locked to prevent overwriting with empty content: {err_msg}"
+                                ),
+                            });
+                        }
+                        Ok(content) => {
+                            failed_done.set(false);
+                            df_sc_done.set_visible(false);
+                            sup_done.set(true);
+                            buf_done.set_text(&content);
+                            *loaded_done.borrow_mut() = content;
+                            sup_done.set(false);
+                            dirty_done.set(false);
+                            view_done.set_editable(can_edit_editor_buffer(
+                                entry_ro, global_ro, false, busy,
+                            ));
+                            diff_done.set_sensitive(!busy);
+                            save_done.set_sensitive(can_save_editor_buffer(
+                                entry_ro, global_ro, false, busy,
+                            ));
+                            val_done.set_sensitive(can_validate_editor_buffer(
+                                entry_ro, false, busy,
+                            ));
+                            undo_done.set_sensitive(can_undo_editor_buffer(
+                                entry_ro,
+                                global_ro,
+                                false,
+                                busy,
+                                backup_count,
+                            ));
+                            status_done.remove_css_class("error");
+
+                            if entry_ro {
+                                set_badge_state(
+                                    &ro_done,
+                                    BadgeKind::Warn,
+                                    tr(loc, "系统只读", "Read-Only"),
+                                );
+                                save_done.set_tooltip_text(Some(tr(
+                                    loc,
+                                    "系统级只读配置不可保存修改",
+                                    "Read-only system file cannot be modified",
+                                )));
+                                undo_done.set_tooltip_text(None);
+                                set_badge_state(
+                                    &bak_done,
+                                    BadgeKind::Neutral,
+                                    tr(loc, "只读文件", "Read-Only"),
+                                );
+                                status_done.set_text(tr(
+                                    loc,
+                                    "当前为关键系统只读保护文件，禁止直接改写以防系统无法启动。",
+                                    "Protected critical system configuration; read-only view only.",
+                                ));
+                            } else if global_ro {
+                                set_badge_state(
+                                    &ro_done,
+                                    BadgeKind::Warn,
+                                    tr(loc, "只读预览", "Preview Mode"),
+                                );
+                                save_done.set_tooltip_text(Some(ro_tip));
+                                undo_done.set_tooltip_text(Some(ro_tip));
+                                set_badge_state(
+                                    &bak_done,
+                                    BadgeKind::Neutral,
+                                    &format_backup_count_badge(backup_count, loc),
+                                );
+                                status_done.set_text(tr(
+                                    loc,
+                                    "当前处于只读预览模式，仅允许只读检视、对比差异与校验语法。",
+                                    "Read-only preview mode active; inspection, diff, and syntax validation remain enabled.",
+                                ));
+                            } else if entry_polkit {
+                                set_badge_state(
+                                    &ro_done,
+                                    BadgeKind::Warn,
+                                    tr(loc, "管理员鉴权", "Polkit Admin"),
+                                );
+                                save_done.set_tooltip_text(Some(tr(
+                                    loc,
+                                    "校验语法并请求管理员鉴权保存到 /etc（Ctrl+S）",
+                                    "Validate syntax, backup locally, and save to /etc via Polkit (Ctrl+S)",
+                                )));
+                                undo_done.set_tooltip_text(Some(tr(
+                                    loc,
+                                    "请求管理员鉴权并恢复最近一次备份",
+                                    "Restore most recent backup via Polkit",
+                                )));
+                                set_badge_state(
+                                    &bak_done,
+                                    if backup_count == 0 {
+                                        BadgeKind::Neutral
+                                    } else {
+                                        BadgeKind::Ok
+                                    },
+                                    &format_backup_count_badge(backup_count, loc),
+                                );
+                                status_done.set_text(if entry_exists {
+                                    tr(
+                                        loc,
+                                        "系统底层配置文件：保存或撤销前将自动备份并请求管理员鉴权。",
+                                        "Editable /etc system file: creates local backup and requests Polkit authorization on save or undo.",
+                                    )
+                                } else {
+                                    tr(
+                                        loc,
+                                        "该 /etc 配置文件尚未创建，鉴权保存后将按规范权限自动新建。",
+                                        "Target /etc file does not exist yet; saving via Polkit will create it with 0644 permissions.",
+                                    )
+                                });
+                            } else {
+                                set_badge_state(
+                                    &ro_done,
+                                    BadgeKind::Accent,
+                                    tr(loc, "可编辑配置", "Editable"),
+                                );
+                                save_done.set_tooltip_text(Some(tr(
+                                    loc,
+                                    "校验语法并保存配置（Ctrl+S）",
+                                    "Validate syntax and save configuration (Ctrl+S)",
+                                )));
+                                undo_done.set_tooltip_text(None);
+                                set_badge_state(
+                                    &bak_done,
+                                    if backup_count == 0 {
+                                        BadgeKind::Neutral
+                                    } else {
+                                        BadgeKind::Ok
+                                    },
+                                    &format_backup_count_badge(backup_count, loc),
+                                );
+                                status_done.set_text(if entry_exists {
+                                    tr(
+                                        loc,
+                                        "已加载配置文件内容，可预览差异或执行语法校验。",
+                                        "Configuration loaded. Ready to preview diff or validate syntax.",
+                                    )
+                                } else {
+                                    tr(
+                                        loc,
+                                        "该配置文件尚未存在于磁盘，填写内容并保存后将自动新建。",
+                                        "Configuration file does not exist on disk yet; saving will create it.",
+                                    )
+                                });
+                            }
+                        }
+                    }
+                },
+            );
         })
     };
 
     {
         let reload_fn = Rc::clone(&load_selected_entry);
         let idx_ref = Rc::clone(&current_file_idx);
+        let busy_hook = Rc::clone(&mutation_busy);
         *hooks.reload_active_editor.borrow_mut() = Some(Rc::new(move || {
-            reload_fn(idx_ref.get() as usize);
+            if busy_hook.get() {
+                return;
+            }
+            let idx = idx_ref.get();
+            if idx != gtk4::INVALID_LIST_POSITION {
+                reload_fn(idx as usize);
+            }
         }));
     }
 
@@ -596,6 +1073,7 @@ pub(super) fn build_config_editor_card(
                 dd_w.set_selected(pos as u32);
                 sup.set(false);
             } else if dirty_ref.get() {
+                cur_idx_ref.set(gtk4::INVALID_LIST_POSITION);
                 dd_w.set_selected(gtk4::INVALID_LIST_POSITION);
                 sup.set(false);
             } else {
@@ -613,10 +1091,15 @@ pub(super) fn build_config_editor_card(
         let reload_hook = Rc::clone(&load_selected_entry);
         let idx_hook = Rc::clone(&current_file_idx);
         let dirty_hook = Rc::clone(&coord.editor_dirty);
+        let busy_hook = Rc::clone(&mutation_busy);
         *hooks.refresh_editor_catalog.borrow_mut() = Some(Rc::new(move || {
+            if busy_hook.get() {
+                return;
+            }
             pop_hook(cat_hook.get(), &search_hook.text());
-            if !dirty_hook.get() {
-                reload_hook(idx_hook.get() as usize);
+            let idx = idx_hook.get();
+            if !dirty_hook.get() && idx != gtk4::INVALID_LIST_POSITION {
+                reload_hook(idx as usize);
             }
         }));
     }
@@ -626,7 +1109,11 @@ pub(super) fn build_config_editor_card(
     {
         let pop_s = Rc::clone(&populate_entries_fn);
         let active_c = Rc::clone(&active_cat);
+        let busy_s = Rc::clone(&mutation_busy);
         config_search.connect_search_changed(move |se| {
+            if busy_s.get() {
+                return;
+            }
             pop_s(active_c.get(), &se.text());
         });
     }
@@ -636,13 +1123,24 @@ pub(super) fn build_config_editor_card(
         let load_fn = Rc::clone(&load_selected_entry);
         let dirty_flag = Rc::clone(&coord.editor_dirty);
         let cur_idx_ref = Rc::clone(&current_file_idx);
+        let busy_dd = Rc::clone(&mutation_busy);
         file_dd.connect_selected_notify(move |dd| {
             if sup.get() {
                 return;
             }
-            let next_idx = dd.selected() as usize;
+            if busy_dd.get() {
+                sup.set(true);
+                dd.set_selected(cur_idx_ref.get());
+                sup.set(false);
+                return;
+            }
+            let raw_next = dd.selected();
+            if raw_next == gtk4::INVALID_LIST_POSITION {
+                return;
+            }
+            let next_idx = raw_next as usize;
             let prev_idx = cur_idx_ref.get();
-            if next_idx as u32 == prev_idx {
+            if raw_next == prev_idx {
                 return;
             }
             if !dirty_flag.get() {
@@ -665,7 +1163,6 @@ pub(super) fn build_config_editor_card(
         });
     }
 
-    let cat_btns_rc = Rc::new(cat_btns);
     for (cat_val, btn) in cat_btns_rc.iter() {
         let target_cat = *cat_val;
         let active_c = Rc::clone(&active_cat);
@@ -673,7 +1170,11 @@ pub(super) fn build_config_editor_card(
         let pop_c = Rc::clone(&populate_entries_fn);
         let search_c = config_search.clone();
         let dirty_flag = Rc::clone(&coord.editor_dirty);
+        let busy_c = Rc::clone(&mutation_busy);
         btn.connect_clicked(move |b| {
+            if busy_c.get() {
+                return;
+            }
             let had_search = !search_c.text().trim().is_empty();
             if active_c.get() == target_cat && !had_search {
                 return;
@@ -683,7 +1184,11 @@ pub(super) fn build_config_editor_card(
                 let all_b2 = Rc::clone(&all_b);
                 let pop_c2 = Rc::clone(&pop_c);
                 let search_c2 = search_c.clone();
+                let busy_c2 = Rc::clone(&busy_c);
                 move || {
+                    if busy_c2.get() {
+                        return;
+                    }
                     active_c2.set(target_cat);
                     for (c, btn_item) in all_b2.iter() {
                         set_pill_active(btn_item, *c == target_cat);
@@ -708,54 +1213,123 @@ pub(super) fn build_config_editor_card(
         });
     }
 
-    // Preview Diff button
+    // Preview Diff button (async via `spawn_blocking`, generation-guarded)
     {
         let entries_ref = Rc::clone(&visible_entries);
         let dd_w = file_dd.clone();
         let mgr = Arc::clone(&runtime.config_mgr);
+        let rt = runtime.clone();
         let ed_buf = editor_buffer.clone();
         let df_buf = diff_buffer.clone();
         let df_sc = diff_scroll.clone();
         let status_w = editor_status_lbl.clone();
+        let gen_ref = Rc::clone(&file_gen);
+        let cur_spec_ref = Rc::clone(&current_spec_id);
+        let failed_ref = Rc::clone(&load_failed);
+        let busy_ref = Rc::clone(&mutation_busy);
+        let coord_d = coord.clone();
+        let btn_diff_self = btn_diff.clone();
 
         btn_diff.connect_clicked(move |_| {
-            let entry_opt = entries_ref.borrow().get(dd_w.selected() as usize).cloned();
+            if busy_ref.get() {
+                return;
+            }
+            if failed_ref.get() {
+                coord_d.toast(tr(
+                    loc,
+                    "当前配置文件读取失败，无法对比差异。",
+                    "Active config failed to load; diff preview is unavailable.",
+                ));
+                return;
+            }
+            let sel = dd_w.selected();
+            let entry_opt = (sel != gtk4::INVALID_LIST_POSITION)
+                .then(|| entries_ref.borrow().get(sel as usize).cloned())
+                .flatten();
             let Some(entry) = entry_opt else {
+                coord_d.toast(no_selection_msg);
                 return;
             };
+            let target_gen = gen_ref.get();
+            let target_spec_id = entry.id;
             let text = ed_buf
                 .text(&ed_buf.start_iter(), &ed_buf.end_iter(), false)
                 .to_string();
-            match mgr.preview_diff(&entry.id, &text) {
-                Ok(diff) if diff.trim().is_empty() => {
-                    df_sc.set_visible(false);
-                    status_w.set_text(tr(
-                        loc,
-                        "编辑器内容与磁盘文件完全一致，无差异。",
-                        "Editor buffer matches disk file; no differences found.",
-                    ));
-                }
-                Ok(diff) => {
-                    df_buf.set_text(&diff);
-                    df_sc.set_visible(true);
-                    status_w.set_text(tr(
-                        loc,
-                        "已生成统一差异对比预览。",
-                        "Generated unified diff preview below.",
-                    ));
-                }
-                Err(_) => {
-                    status_w.set_text(tr(
-                        loc,
-                        "读取磁盘原文件进行差异对比时失败。",
-                        "Failed reading disk file for unified diff preview.",
-                    ));
-                }
-            }
+            let mgr_bg = Arc::clone(&mgr);
+            let spec_bg = target_spec_id.clone();
+
+            btn_diff_self.set_sensitive(false);
+            let gen_done = Rc::clone(&gen_ref);
+            let cur_spec_done = Rc::clone(&cur_spec_ref);
+            let failed_done = Rc::clone(&failed_ref);
+            let busy_done = Rc::clone(&busy_ref);
+            let df_buf_done = df_buf.clone();
+            let df_sc_done = df_sc.clone();
+            let status_done = status_w.clone();
+            let btn_done = btn_diff_self.clone();
+
+            coord_d.spawn_scoped(
+                &rt,
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        mgr_bg
+                            .preview_diff(&spec_bg, &text)
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r)
+                },
+                move |res| {
+                    if !should_apply_async_editor_result(
+                        gen_done.get(),
+                        target_gen,
+                        cur_spec_done.borrow().as_deref(),
+                        &target_spec_id,
+                    ) {
+                        return;
+                    }
+                    btn_done.set_sensitive(!failed_done.get() && !busy_done.get());
+                    match res {
+                        Ok(diff) if diff.trim().is_empty() => {
+                            df_sc_done.set_visible(false);
+                            status_done.remove_css_class("error");
+                            status_done.set_text(tr(
+                                loc,
+                                "编辑器内容与磁盘文件完全一致，无差异。",
+                                "Editor buffer matches disk file; no differences found.",
+                            ));
+                        }
+                        Ok(diff) => {
+                            df_buf_done.set_text(&diff);
+                            df_sc_done.set_visible(true);
+                            status_done.remove_css_class("error");
+                            status_done.set_text(tr(
+                                loc,
+                                "已生成统一差异对比预览。",
+                                "Generated unified diff preview below.",
+                            ));
+                        }
+                        Err(err) => {
+                            df_buf_done.set_text(&err);
+                            df_sc_done.set_visible(true);
+                            status_done.add_css_class("error");
+                            status_done.set_text(&match loc {
+                                UiLocale::ZhCn => {
+                                    format!("读取磁盘原文件进行差异对比时失败：{err}")
+                                }
+                                UiLocale::EnUs => {
+                                    format!("Failed reading disk file for unified diff preview: {err}")
+                                }
+                            });
+                        }
+                    }
+                },
+            );
         });
     }
 
-    // Validate Syntax button
+    // Validate Syntax button (generation-guarded)
     {
         let entries_ref = Rc::clone(&visible_entries);
         let dd_w = file_dd.clone();
@@ -767,26 +1341,56 @@ pub(super) fn build_config_editor_card(
         let status_w = editor_status_lbl.clone();
         let btn_val_self = btn_validate.clone();
         let coord_v = coord.clone();
+        let gen_ref = Rc::clone(&file_gen);
+        let cur_spec_ref = Rc::clone(&current_spec_id);
+        let failed_ref = Rc::clone(&load_failed);
+        let busy_ref = Rc::clone(&mutation_busy);
 
         btn_validate.connect_clicked(move |_| {
-            let entry_opt = entries_ref.borrow().get(dd_w.selected() as usize).cloned();
+            if busy_ref.get() {
+                return;
+            }
+            if failed_ref.get() {
+                coord_v.toast(tr(
+                    loc,
+                    "当前配置文件读取失败，无法执行语法校验。",
+                    "Active config failed to load; syntax validation is unavailable.",
+                ));
+                return;
+            }
+            let sel = dd_w.selected();
+            let entry_opt = (sel != gtk4::INVALID_LIST_POSITION)
+                .then(|| entries_ref.borrow().get(sel as usize).cloned())
+                .flatten();
             let Some(entry) = entry_opt else {
+                coord_v.toast(no_selection_msg);
                 return;
             };
+            if entry.read_only {
+                return;
+            }
+            let target_gen = gen_ref.get();
+            let target_spec_id = entry.id.clone();
+            let entry_ro = entry.read_only;
             let proposed = ed_buf
                 .text(&ed_buf.start_iter(), &ed_buf.end_iter(), false)
                 .to_string();
-            let spec_id = entry.id.clone();
+            let spec_id = entry.id;
             let mgr_bg = Arc::clone(&mgr);
             btn_val_self.set_sensitive(false);
             btn_val_self.set_label(tr(loc, "校验中…", "Validating…"));
             status_w.remove_css_class("error");
             status_w.set_text(tr(loc, "正在执行语法校验…", "Validating configuration syntax..."));
+
             let status_done = status_w.clone();
             let btn_done = btn_val_self.clone();
             let df_buf_done = df_buf.clone();
             let df_sc_done = df_sc.clone();
             let coord_done = coord_v.clone();
+            let gen_done = Rc::clone(&gen_ref);
+            let cur_spec_done = Rc::clone(&cur_spec_ref);
+            let failed_done = Rc::clone(&failed_ref);
+            let busy_done = Rc::clone(&busy_ref);
 
             coord_v.spawn_scoped(
                 &rt,
@@ -798,7 +1402,19 @@ pub(super) fn build_config_editor_card(
                 },
                 move |res| {
                     btn_done.set_label(tr(loc, "语法校验", "Validate Syntax"));
-                    btn_done.set_sensitive(true);
+                    if !should_apply_async_editor_result(
+                        gen_done.get(),
+                        target_gen,
+                        cur_spec_done.borrow().as_deref(),
+                        &target_spec_id,
+                    ) {
+                        return;
+                    }
+                    btn_done.set_sensitive(can_validate_editor_buffer(
+                        entry_ro,
+                        failed_done.get(),
+                        busy_done.get(),
+                    ));
                     match res {
                         Ok(()) => {
                             df_sc_done.set_visible(false);
@@ -838,10 +1454,12 @@ pub(super) fn build_config_editor_card(
         let mgr = Arc::clone(&runtime.config_mgr);
         let rt = runtime.clone();
         let ed_buf = editor_buffer.clone();
+        let ed_view = editor_view.clone();
         let df_buf = diff_buffer.clone();
         let status_w = editor_status_lbl.clone();
         let bak_w = backup_count_badge.clone();
         let btn_save_self = btn_save.clone();
+        let btn_diff_w = btn_diff.clone();
         let btn_val_w = btn_validate.clone();
         let btn_undo_w = btn_undo.clone();
         let df_sc = diff_scroll.clone();
@@ -849,14 +1467,26 @@ pub(super) fn build_config_editor_card(
         let dirty_ref = Rc::clone(&coord.editor_dirty);
         let coord_s = coord.clone();
         let hooks_s = hooks.clone();
+        let gen_ref = Rc::clone(&file_gen);
+        let cur_spec_ref = Rc::clone(&current_spec_id);
+        let failed_ref = Rc::clone(&load_failed);
+        let busy_ref = Rc::clone(&mutation_busy);
+        let set_nav_s = Rc::clone(&set_nav_controls_sensitive);
+        let global_ro = runtime.read_only_mode;
 
         let rt_exec = rt.clone();
         let execute_save: Rc<dyn Fn(ConfigCatalogEntry)> =
             Rc::new(move |entry: ConfigCatalogEntry| {
+                if busy_ref.get() || failed_ref.get() || entry.read_only || global_ro {
+                    return;
+                }
+                let target_gen = gen_ref.get();
+                let target_spec_id = entry.id.clone();
                 let proposed = ed_buf
                     .text(&ed_buf.start_iter(), &ed_buf.end_iter(), false)
                     .to_string();
                 let spec_id = entry.id.clone();
+                let entry_ro = entry.read_only;
                 let is_niri = entry.category == ConfigCategory::NiriModules;
                 let needs_tunable_sync = matches!(
                     entry.id.as_str(),
@@ -872,11 +1502,15 @@ pub(super) fn build_config_editor_card(
                     || spec_id.contains("night_light")
                     || spec_id.contains("power")
                     || spec_id.contains("performance");
-                let live_reloaded = is_niri || is_fcitx || is_shell_state;
 
+                busy_ref.set(true);
+                set_nav_s(false);
+                ed_view.set_editable(false);
+                btn_diff_w.set_sensitive(false);
                 btn_save_self.set_sensitive(false);
                 btn_save_self.set_label(tr(loc, "保存中…", "Saving…"));
                 btn_val_w.set_sensitive(false);
+                btn_undo_w.set_sensitive(false);
                 status_w.remove_css_class("error");
                 status_w.set_text(if entry.requires_polkit {
                     tr(
@@ -894,19 +1528,24 @@ pub(super) fn build_config_editor_card(
 
                 let status_done = status_w.clone();
                 let bak_done = bak_w.clone();
+                let view_done = ed_view.clone();
+                let diff_done = btn_diff_w.clone();
                 let save_done = btn_save_self.clone();
                 let val_done = btn_val_w.clone();
                 let undo_done = btn_undo_w.clone();
                 let df_buf_done = df_buf.clone();
                 let df_done = df_sc.clone();
-                let mgr_after = Arc::clone(&mgr);
-                let spec_after = entry.id;
                 let loaded_done = Rc::clone(&loaded_ref);
                 let dirty_done = Rc::clone(&dirty_ref);
                 let saved_text = proposed.clone();
                 let coord_done = coord_s.clone();
                 let hooks_done = hooks_s.clone();
                 let is_polkit = entry.requires_polkit;
+                let gen_done = Rc::clone(&gen_ref);
+                let cur_spec_done = Rc::clone(&cur_spec_ref);
+                let failed_done = Rc::clone(&failed_ref);
+                let busy_done = Rc::clone(&busy_ref);
+                let set_nav_done = Rc::clone(&set_nav_s);
 
                 coord_s.spawn_scoped(
                     &rt_exec,
@@ -922,97 +1561,102 @@ pub(super) fn build_config_editor_card(
                                 };
                                 (kind, e.to_string())
                             });
-                        if res.is_ok() {
-                            if is_niri
-                                && let Some(client) = niri_client
-                            {
-                                let _ = client.action(NiriAction::LoadConfigFile { path: None }).await;
-                            } else if is_fcitx {
-                                let _ = std::process::Command::new("fcitx5-remote")
-                                    .arg("-r")
-                                    .stdin(std::process::Stdio::null())
-                                    .stdout(std::process::Stdio::null())
-                                    .stderr(std::process::Stdio::null())
-                                    .spawn();
-                            } else if is_shell_state {
-                                let _ = tokio::time::timeout(
-                                    std::time::Duration::from_millis(500),
-                                    selandia_ipc::IpcClient::send_oneshot(
-                                        &sock_bg,
-                                        selandia_ipc::DaemonRequest::reload_theme_simple(
-                                            None, None,
-                                        ),
-                                    ),
-                                )
-                                .await;
-                            }
-                        }
+                        let reload = if res.is_ok() {
+                            try_live_reload(is_niri, is_fcitx, is_shell_state, niri_client, sock_bg)
+                                .await
+                        } else {
+                            LiveReloadOutcome::NotApplicable
+                        };
+                        let mgr_cnt = Arc::clone(&mgr_bg);
+                        let spec_cnt = spec_id.clone();
+                        let backup_count = tokio::task::spawn_blocking(move || {
+                            mgr_cnt.list_backups(&spec_cnt).len()
+                        })
+                        .await
+                        .unwrap_or(0);
                         let tunables_snap = if res.is_ok() && needs_tunable_sync {
                             tokio::task::spawn_blocking(probe_kernel_tunables).await.ok()
                         } else {
                             None
                         };
-                        (res, tunables_snap)
+                        (res, reload, backup_count, tunables_snap)
                     },
-                    move |(res, tunables_snap)| {
+                    move |(res, reload, backup_count, tunables_snap)| {
+                        busy_done.set(false);
+                        set_nav_done(true);
                         save_done.set_label(tr(loc, "原子备份保存", "Save with Backup"));
-                        save_done.set_sensitive(true);
-                        val_done.set_sensitive(true);
                         if let Some(ref snap) = tunables_snap {
                             hooks_done.trigger_sync_tunables(snap);
                         }
+                        if res.is_ok() {
+                            hooks_done.trigger_refresh_backup_archive();
+                        }
+                        if !should_apply_async_editor_result(
+                            gen_done.get(),
+                            target_gen,
+                            cur_spec_done.borrow().as_deref(),
+                            &target_spec_id,
+                        ) {
+                            return;
+                        }
+
+                        let failed = failed_done.get();
+                        view_done.set_editable(can_edit_editor_buffer(
+                            entry_ro, global_ro, failed, false,
+                        ));
+                        diff_done.set_sensitive(!failed);
+                        save_done.set_sensitive(can_save_editor_buffer(
+                            entry_ro, global_ro, failed, false,
+                        ));
+                        val_done.set_sensitive(can_validate_editor_buffer(entry_ro, failed, false));
+                        undo_done.set_sensitive(can_undo_editor_buffer(
+                            entry_ro,
+                            global_ro,
+                            failed,
+                            false,
+                            backup_count,
+                        ));
+
                         match res {
                             Ok(_) => {
                                 *loaded_done.borrow_mut() = saved_text;
                                 dirty_done.set(false);
                                 df_done.set_visible(false);
-                                status_done.remove_css_class("error");
-                                hooks_done.trigger_refresh_backup_archive();
-                                let count = mgr_after.list_backups(&spec_after).len();
-                                undo_done.set_sensitive(count > 0);
-                                let bak_txt = if loc.is_zh() {
-                                    format!("{count} 份备份")
+                                set_badge_state(
+                                    &bak_done,
+                                    if backup_count > 0 {
+                                        BadgeKind::Ok
+                                    } else {
+                                        BadgeKind::Neutral
+                                    },
+                                    &format_backup_count_badge(backup_count, loc),
+                                );
+                                let (reload_warn, msg) =
+                                    format_save_success_message(is_polkit, &reload, loc);
+                                if reload_warn {
+                                    status_done.add_css_class("error");
                                 } else {
-                                    format!("{count} Backups")
-                                };
-                                set_badge_state(&bak_done, BadgeKind::Ok, &bak_txt);
-                                let msg = if is_polkit {
-                                    tr(
-                                        loc,
-                                        "已保存本地备份并通过管理员鉴权写入系统配置。",
-                                        "Saved local backup and committed system configuration via Polkit.",
-                                    )
-                                } else if live_reloaded {
-                                    tr(
-                                        loc,
-                                        "已创建备份并原子保存配置，实时重载已生效。",
-                                        "Saved configuration with atomic backup and reloaded active session.",
-                                    )
-                                } else {
-                                    tr(
-                                        loc,
-                                        "已创建备份并原子保存配置（对应应用重新打开或手动重载后生效）。",
-                                        "Saved configuration with atomic backup (takes effect on next app reload).",
-                                    )
-                                };
-                                status_done.set_text(msg);
-                                coord_done.toast(msg);
+                                    status_done.remove_css_class("error");
+                                }
+                                status_done.set_text(&msg);
+                                coord_done.toast(&msg);
                             }
                             Err((err_kind, err_detail)) => {
                                 if !err_detail.trim().is_empty() && err_kind != 1 {
                                     df_buf_done.set_text(&err_detail);
                                     df_done.set_visible(true);
                                 }
-                                let count = mgr_after.list_backups(&spec_after).len();
-                                undo_done.set_sensitive(count > 0);
                                 let msg = match err_kind {
                                     1 => {
                                         status_done.remove_css_class("error");
-                                        tr(
-                                            loc,
-                                            "已取消管理员鉴权，系统配置文件未改动。",
-                                            "Polkit authorization cancelled; system file untouched.",
-                                        )
+                                        match loc {
+                                            UiLocale::ZhCn => format!(
+                                                "已取消管理员鉴权或受安全策略限制，系统文件未改动：{err_detail}"
+                                            ),
+                                            UiLocale::EnUs => format!(
+                                                "Polkit cancelled or blocked by policy; system file untouched: {err_detail}"
+                                            ),
+                                        }
                                     }
                                     2 => {
                                         status_done.add_css_class("error");
@@ -1021,6 +1665,7 @@ pub(super) fn build_config_editor_card(
                                             "写入配置文件失败，原文件未改动（详见下方输出）。",
                                             "Write failed; original file untouched (details below).",
                                         )
+                                        .to_string()
                                     }
                                     _ => {
                                         status_done.add_css_class("error");
@@ -1029,22 +1674,38 @@ pub(super) fn build_config_editor_card(
                                             "保存已拦截：语法校验未通过，原文件未改动（详见下方输出）。",
                                             "Save blocked: validation failed; original file untouched (details below).",
                                         )
+                                        .to_string()
                                     }
                                 };
-                                status_done.set_text(msg);
-                                coord_done.toast(msg);
+                                status_done.set_text(&msg);
+                                coord_done.toast(&msg);
                             }
                         }
                     },
                 );
             });
 
+        let failed_click = Rc::clone(&load_failed);
+        let busy_click = Rc::clone(&mutation_busy);
+        let coord_click = coord.clone();
         btn_save.connect_clicked(move |btn_clicked| {
-            if rt.read_only_mode {
+            if rt.read_only_mode || busy_click.get() {
                 return;
             }
-            let entry_opt = entries_ref.borrow().get(dd_w.selected() as usize).cloned();
+            if failed_click.get() {
+                coord_click.toast(tr(
+                    loc,
+                    "当前配置文件读取失败，已锁定保存以防空内容覆盖。",
+                    "Active config failed to load; saving is locked to prevent data loss.",
+                ));
+                return;
+            }
+            let sel = dd_w.selected();
+            let entry_opt = (sel != gtk4::INVALID_LIST_POSITION)
+                .then(|| entries_ref.borrow().get(sel as usize).cloned())
+                .flatten();
             let Some(entry) = entry_opt else {
+                coord_click.toast(no_selection_msg);
                 return;
             };
             if entry.read_only {
@@ -1087,8 +1748,13 @@ pub(super) fn build_config_editor_card(
         let mgr = Arc::clone(&runtime.config_mgr);
         let rt = runtime.clone();
         let ed_buf = editor_buffer;
+        let ed_view = editor_view.clone();
+        let df_buf = diff_buffer;
         let status_w = editor_status_lbl;
         let bak_w = backup_count_badge;
+        let btn_diff_w = btn_diff;
+        let btn_save_w = btn_save.clone();
+        let btn_val_w = btn_validate;
         let undo_btn_self = btn_undo.clone();
         let df_sc = diff_scroll;
         let loaded_ref = Rc::clone(&loaded_text);
@@ -1096,11 +1762,24 @@ pub(super) fn build_config_editor_card(
         let dirty_ref = Rc::clone(&coord.editor_dirty);
         let coord_u = coord.clone();
         let hooks_u = hooks.clone();
+        let gen_ref = Rc::clone(&file_gen);
+        let cur_spec_ref = Rc::clone(&current_spec_id);
+        let failed_ref = Rc::clone(&load_failed);
+        let busy_ref = Rc::clone(&mutation_busy);
+        let set_nav_u = set_nav_controls_sensitive;
+        let global_ro = runtime.read_only_mode;
 
         let rt_exec = rt.clone();
         let execute_undo: Rc<dyn Fn(ConfigCatalogEntry)> =
             Rc::new(move |entry: ConfigCatalogEntry| {
+                if busy_ref.get() || failed_ref.get() || entry.read_only || global_ro {
+                    return;
+                }
+                let target_gen = gen_ref.get();
+                let target_spec_id = entry.id.clone();
                 let spec_id = entry.id.clone();
+                let entry_ro = entry.read_only;
+                let is_polkit = entry.requires_polkit;
                 let is_niri = entry.category == ConfigCategory::NiriModules;
                 let needs_tunable_sync = matches!(
                     entry.id.as_str(),
@@ -1116,142 +1795,285 @@ pub(super) fn build_config_editor_card(
                     || spec_id.contains("night_light")
                     || spec_id.contains("power")
                     || spec_id.contains("performance");
-                let live_reloaded = is_niri || is_fcitx || is_shell_state;
 
+                busy_ref.set(true);
+                set_nav_u(false);
+                ed_view.set_editable(false);
+                btn_diff_w.set_sensitive(false);
+                btn_save_w.set_sensitive(false);
+                btn_val_w.set_sensitive(false);
                 undo_btn_self.set_sensitive(false);
                 undo_btn_self.set_label(tr(loc, "撤销中…", "Undoing…"));
                 status_w.remove_css_class("error");
 
                 let status_done = status_w.clone();
                 let buf_done = ed_buf.clone();
+                let view_done = ed_view.clone();
+                let df_buf_done = df_buf.clone();
                 let bak_done = bak_w.clone();
+                let diff_done = btn_diff_w.clone();
+                let save_done = btn_save_w.clone();
+                let val_done = btn_val_w.clone();
                 let undo_done = undo_btn_self.clone();
                 let df_done = df_sc.clone();
-                let mgr_after = Arc::clone(&mgr);
-                let spec_after = entry.id;
                 let loaded_done = Rc::clone(&loaded_ref);
                 let sup_done = Rc::clone(&sup_d);
                 let dirty_done = Rc::clone(&dirty_ref);
                 let coord_done = coord_u.clone();
                 let hooks_done = hooks_u.clone();
+                let gen_done = Rc::clone(&gen_ref);
+                let cur_spec_done = Rc::clone(&cur_spec_ref);
+                let failed_done = Rc::clone(&failed_ref);
+                let busy_done = Rc::clone(&busy_ref);
+                let set_nav_done = Rc::clone(&set_nav_u);
 
                 coord_u.spawn_scoped(
                     &rt_exec,
                     async move {
-                        let res = mgr_bg.undo_last_change(&spec_id).await.map_err(|e| {
-                            matches!(e, SystemOpsError::PermissionDenied(_))
-                        });
-                        if res.is_ok() {
-                            if is_niri
-                                && let Some(client) = niri_client
-                            {
-                                let _ = client.action(NiriAction::LoadConfigFile { path: None }).await;
-                            } else if is_fcitx {
-                                let _ = std::process::Command::new("fcitx5-remote")
-                                    .arg("-r")
-                                    .stdin(std::process::Stdio::null())
-                                    .stdout(std::process::Stdio::null())
-                                    .stderr(std::process::Stdio::null())
-                                    .spawn();
-                            } else if is_shell_state {
-                                let _ = tokio::time::timeout(
-                                    std::time::Duration::from_millis(500),
-                                    selandia_ipc::IpcClient::send_oneshot(
-                                        &sock_bg,
-                                        selandia_ipc::DaemonRequest::reload_theme_simple(
-                                            None, None,
-                                        ),
-                                    ),
-                                )
-                                .await;
-                            }
-                        }
-                        let restored_txt = mgr_bg.read_config_text(&spec_id).unwrap_or_default();
+                        let res = mgr_bg
+                            .undo_last_change(&spec_id)
+                            .await
+                            .map_err(|e| (classify_undo_error(&e), e.to_string()));
+                        let (reload, restored_opt) = if res.is_ok() {
+                            let reload = try_live_reload(
+                                is_niri,
+                                is_fcitx,
+                                is_shell_state,
+                                niri_client,
+                                sock_bg,
+                            )
+                            .await;
+                            let mgr_rd = Arc::clone(&mgr_bg);
+                            let spec_rd = spec_id.clone();
+                            let read_res = tokio::task::spawn_blocking(move || {
+                                mgr_rd
+                                    .read_config_text(&spec_rd)
+                                    .map_err(|e| e.to_string())
+                            })
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r);
+                            (reload, Some(read_res))
+                        } else {
+                            (LiveReloadOutcome::NotApplicable, None)
+                        };
+                        let mgr_cnt = Arc::clone(&mgr_bg);
+                        let spec_cnt = spec_id.clone();
+                        let backup_count = tokio::task::spawn_blocking(move || {
+                            mgr_cnt.list_backups(&spec_cnt).len()
+                        })
+                        .await
+                        .unwrap_or(0);
                         let tunables_snap = if res.is_ok() && needs_tunable_sync {
                             tokio::task::spawn_blocking(probe_kernel_tunables).await.ok()
                         } else {
                             None
                         };
-                        (res, restored_txt, tunables_snap)
+                        (res, reload, restored_opt, backup_count, tunables_snap)
                     },
-                    move |(res, restored_txt, tunables_snap)| {
+                    move |(res, reload, restored_opt, backup_count, tunables_snap)| {
+                        busy_done.set(false);
+                        set_nav_done(true);
                         undo_done.set_label(tr(loc, "一键撤销修改", "Undo Last Change"));
                         if let Some(ref snap) = tunables_snap {
                             hooks_done.trigger_sync_tunables(snap);
                         }
+                        if !should_apply_async_editor_result(
+                            gen_done.get(),
+                            target_gen,
+                            cur_spec_done.borrow().as_deref(),
+                            &target_spec_id,
+                        ) {
+                            return;
+                        }
+
                         match res {
                             Ok(_) => {
-                                sup_done.set(true);
-                                buf_done.set_text(&restored_txt);
-                                *loaded_done.borrow_mut() = restored_txt;
-                                sup_done.set(false);
-                                dirty_done.set(false);
-                                df_done.set_visible(false);
-                                status_done.remove_css_class("error");
-                                let count = mgr_after.list_backups(&spec_after).len();
-                                undo_done.set_sensitive(count > 0);
-                                let bak_txt = if loc.is_zh() {
-                                    format!("{count} 份备份")
-                                } else {
-                                    format!("{count} Backups")
-                                };
+                                match restored_opt {
+                                    Some(Ok(restored_txt)) => {
+                                        failed_done.set(false);
+                                        sup_done.set(true);
+                                        buf_done.set_text(&restored_txt);
+                                        *loaded_done.borrow_mut() = restored_txt;
+                                        sup_done.set(false);
+                                        dirty_done.set(false);
+                                        df_done.set_visible(false);
+                                        view_done.set_editable(can_edit_editor_buffer(
+                                            entry_ro, global_ro, false, false,
+                                        ));
+                                        diff_done.set_sensitive(true);
+                                        save_done.set_sensitive(can_save_editor_buffer(
+                                            entry_ro, global_ro, false, false,
+                                        ));
+                                        val_done.set_sensitive(can_validate_editor_buffer(
+                                            entry_ro, false, false,
+                                        ));
+                                        undo_done.set_sensitive(can_undo_editor_buffer(
+                                            entry_ro,
+                                            global_ro,
+                                            false,
+                                            false,
+                                            backup_count,
+                                        ));
+                                        set_badge_state(
+                                            &bak_done,
+                                            if backup_count > 0 {
+                                                BadgeKind::Ok
+                                            } else {
+                                                BadgeKind::Neutral
+                                            },
+                                            &format_backup_count_badge(backup_count, loc),
+                                        );
+                                        let (reload_warn, msg) =
+                                            format_undo_success_message(&reload, loc);
+                                        if reload_warn {
+                                            status_done.add_css_class("error");
+                                        } else {
+                                            status_done.remove_css_class("error");
+                                        }
+                                        status_done.set_text(&msg);
+                                        coord_done.toast(&msg);
+                                    }
+                                    Some(Err(_)) | None => {
+                                        let detail = restored_opt
+                                            .and_then(Result::err)
+                                            .unwrap_or_else(|| "unknown read error".into());
+                                        failed_done.set(true);
+                                        sup_done.set(true);
+                                        buf_done.set_text("");
+                                        *loaded_done.borrow_mut() = String::new();
+                                        sup_done.set(false);
+                                        dirty_done.set(false);
+                                        view_done.set_editable(false);
+                                        diff_done.set_sensitive(false);
+                                        save_done.set_sensitive(false);
+                                        val_done.set_sensitive(false);
+                                        undo_done.set_sensitive(false);
+                                        df_buf_done.set_text(&detail);
+                                        df_done.set_visible(true);
+                                        status_done.add_css_class("error");
+                                        let msg = match loc {
+                                            UiLocale::ZhCn => format!(
+                                                "已恢复备份，但重新读取文件失败，已锁定编辑：{detail}"
+                                            ),
+                                            UiLocale::EnUs => format!(
+                                                "Backup restored, but re-reading file failed; editor locked: {detail}"
+                                            ),
+                                        };
+                                        status_done.set_text(&msg);
+                                        coord_done.toast(&msg);
+                                    }
+                                }
+                            }
+                            Err((kind, err_detail)) => {
+                                let failed = failed_done.get();
+                                view_done.set_editable(can_edit_editor_buffer(
+                                    entry_ro, global_ro, failed, false,
+                                ));
+                                diff_done.set_sensitive(!failed);
+                                save_done.set_sensitive(can_save_editor_buffer(
+                                    entry_ro, global_ro, failed, false,
+                                ));
+                                val_done.set_sensitive(can_validate_editor_buffer(
+                                    entry_ro, failed, false,
+                                ));
+                                undo_done.set_sensitive(can_undo_editor_buffer(
+                                    entry_ro,
+                                    global_ro,
+                                    failed,
+                                    false,
+                                    backup_count,
+                                ));
                                 set_badge_state(
                                     &bak_done,
-                                    if count > 0 {
+                                    if backup_count > 0 {
                                         BadgeKind::Ok
                                     } else {
                                         BadgeKind::Neutral
                                     },
-                                    &bak_txt,
+                                    &format_backup_count_badge(backup_count, loc),
                                 );
-                                let msg = if live_reloaded {
-                                    tr(
-                                        loc,
-                                        "已恢复最近一次备份并重新应用配置。",
-                                        "Restored most recent backup and reloaded configuration.",
-                                    )
-                                } else {
-                                    tr(
-                                        loc,
-                                        "已恢复最近一次备份（对应应用重新打开后生效）。",
-                                        "Restored most recent backup (takes effect on next app reload).",
-                                    )
+
+                                let msg = match kind {
+                                    UndoErrorKind::CancelledOrDenied => {
+                                        if is_polkit {
+                                            status_done.remove_css_class("error");
+                                            match loc {
+                                                UiLocale::ZhCn => format!(
+                                                    "已取消管理员鉴权或受安全限制，未能恢复历史备份：{err_detail}"
+                                                ),
+                                                UiLocale::EnUs => format!(
+                                                    "Polkit cancelled or blocked by safety policy; backup not restored: {err_detail}"
+                                                ),
+                                            }
+                                        } else {
+                                            status_done.add_css_class("error");
+                                            df_buf_done.set_text(&err_detail);
+                                            df_done.set_visible(true);
+                                            match loc {
+                                                UiLocale::ZhCn => {
+                                                    format!("恢复历史备份被拒绝：{err_detail}")
+                                                }
+                                                UiLocale::EnUs => {
+                                                    format!("Backup restore denied: {err_detail}")
+                                                }
+                                            }
+                                        }
+                                    }
+                                    UndoErrorKind::NoBackup => {
+                                        status_done.add_css_class("error");
+                                        tr(
+                                            loc,
+                                            "当前文件没有可撤销的历史备份记录。",
+                                            "No previous backup found to undo for this file.",
+                                        )
+                                        .to_string()
+                                    }
+                                    UndoErrorKind::Other => {
+                                        status_done.add_css_class("error");
+                                        if !err_detail.trim().is_empty() {
+                                            df_buf_done.set_text(&err_detail);
+                                            df_done.set_visible(true);
+                                        }
+                                        match loc {
+                                            UiLocale::ZhCn => {
+                                                format!("撤销恢复历史备份失败：{err_detail}")
+                                            }
+                                            UiLocale::EnUs => {
+                                                format!("Failed restoring backup: {err_detail}")
+                                            }
+                                        }
+                                    }
                                 };
-                                status_done.set_text(msg);
-                                coord_done.toast(msg);
-                            }
-                            Err(cancelled) => {
-                                let count = mgr_after.list_backups(&spec_after).len();
-                                undo_done.set_sensitive(count > 0);
-                                let msg = if cancelled {
-                                    status_done.remove_css_class("error");
-                                    tr(
-                                        loc,
-                                        "已取消管理员鉴权，未能恢复历史备份。",
-                                        "Polkit authorization cancelled; backup was not restored.",
-                                    )
-                                } else {
-                                    status_done.add_css_class("error");
-                                    tr(
-                                        loc,
-                                        "当前文件没有可撤销的历史备份记录。",
-                                        "No previous backup found to undo for this file.",
-                                    )
-                                };
-                                status_done.set_text(msg);
-                                coord_done.toast(msg);
+                                status_done.set_text(&msg);
+                                coord_done.toast(&msg);
                             }
                         }
                     },
                 );
             });
 
+        let failed_u = Rc::clone(&load_failed);
+        let busy_u = Rc::clone(&mutation_busy);
+        let coord_u_click = coord.clone();
         btn_undo.connect_clicked(move |btn_clicked| {
-            if rt.read_only_mode {
+            if rt.read_only_mode || busy_u.get() {
                 return;
             }
-            let entry_opt = entries_ref.borrow().get(dd_w.selected() as usize).cloned();
+            if failed_u.get() {
+                coord_u_click.toast(tr(
+                    loc,
+                    "当前配置文件读取失败，请先切换到可读文件或刷新重试。",
+                    "Active config failed to load; switch files or reload before undoing.",
+                ));
+                return;
+            }
+            let sel = dd_w.selected();
+            let entry_opt = (sel != gtk4::INVALID_LIST_POSITION)
+                .then(|| entries_ref.borrow().get(sel as usize).cloned())
+                .flatten();
             let Some(entry) = entry_opt else {
+                coord_u_click.toast(no_selection_msg);
                 return;
             };
             if entry.read_only {
@@ -1291,10 +2113,24 @@ pub(super) fn build_config_editor_card(
 
         let btn_save_sc = btn_save;
         let coord_save = coord.clone();
+        let failed_sc = Rc::clone(&load_failed);
+        let busy_sc = Rc::clone(&mutation_busy);
         save_sc.add_shortcut(gtk4::Shortcut::new(
             gtk4::ShortcutTrigger::parse_string("<Control>s"),
             Some(gtk4::CallbackAction::new(move |_, _| {
-                if btn_save_sc.is_sensitive() {
+                if busy_sc.get() {
+                    coord_save.toast(tr(
+                        loc,
+                        "正在保存或撤销，请稍候。",
+                        "Save or undo already in progress.",
+                    ));
+                } else if failed_sc.get() {
+                    coord_save.toast(tr(
+                        loc,
+                        "当前配置文件读取失败，已锁定保存。",
+                        "Active config failed to load; saving is locked.",
+                    ));
+                } else if btn_save_sc.is_sensitive() {
                     btn_save_sc.emit_clicked();
                 } else {
                     coord_save.toast(tr(
@@ -1311,12 +2147,26 @@ pub(super) fn build_config_editor_card(
             let dd_r = dd_sc.clone();
             let load_r = Rc::clone(&load_selected_entry);
             let dirty_r = Rc::clone(&coord.editor_dirty);
+            let busy_r = Rc::clone(&mutation_busy);
             let status_r = status_sc_key.clone();
             let coord_r = coord.clone();
             save_sc.add_shortcut(gtk4::Shortcut::new(
                 gtk4::ShortcutTrigger::parse_string(trigger_str),
                 Some(gtk4::CallbackAction::new(move |w, _| {
-                    let cur_idx = dd_r.selected() as usize;
+                    if busy_r.get() {
+                        coord_r.toast(tr(
+                            loc,
+                            "正在保存或撤销，暂不可刷新。",
+                            "Save or undo in progress; cannot reload right now.",
+                        ));
+                        return glib::Propagation::Stop;
+                    }
+                    let sel = dd_r.selected();
+                    if sel == gtk4::INVALID_LIST_POSITION {
+                        coord_r.toast(no_selection_msg);
+                        return glib::Propagation::Stop;
+                    }
+                    let cur_idx = sel as usize;
                     let load_ok = Rc::clone(&load_r);
                     let st_ok = status_r.clone();
                     let cd_ok = coord_r.clone();
@@ -1324,8 +2174,8 @@ pub(super) fn build_config_editor_card(
                         load_ok(cur_idx);
                         let msg = tr(
                             loc,
-                            "已从磁盘重新加载当前配置文件。",
-                            "Reloaded active configuration from disk.",
+                            "已发起从磁盘重新加载当前配置文件。",
+                            "Reloading active configuration from disk.",
                         );
                         st_ok.set_text(msg);
                         cd_ok.toast(msg);
@@ -1364,4 +2214,97 @@ pub(super) fn build_config_editor_card(
     }
 
     ed_card
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use selandia_design::validate_single_language_copy;
+
+    #[test]
+    fn async_editor_gating_and_read_error_locks_behave_safely() {
+        assert!(should_apply_async_editor_result(
+            4,
+            4,
+            Some("niri.layout"),
+            "niri.layout"
+        ));
+        assert!(!should_apply_async_editor_result(
+            5,
+            4,
+            Some("niri.layout"),
+            "niri.layout"
+        ));
+        assert!(!should_apply_async_editor_result(
+            4,
+            4,
+            Some("etc.fstab"),
+            "niri.layout"
+        ));
+        assert!(!should_apply_async_editor_result(4, 4, None, "niri.layout"));
+
+        // Read failure or read-only or busy must lock editing, saving, validating, and undoing.
+        assert!(can_edit_editor_buffer(false, false, false, false));
+        assert!(!can_edit_editor_buffer(true, false, false, false));
+        assert!(!can_edit_editor_buffer(false, true, false, false));
+        assert!(!can_edit_editor_buffer(false, false, true, false));
+        assert!(!can_edit_editor_buffer(false, false, false, true));
+
+        assert!(can_save_editor_buffer(false, false, false, false));
+        assert!(!can_save_editor_buffer(true, false, false, false));
+        assert!(!can_save_editor_buffer(false, false, true, false));
+        assert!(!can_save_editor_buffer(false, false, false, true));
+
+        assert!(can_validate_editor_buffer(false, false, false));
+        assert!(!can_validate_editor_buffer(true, false, false));
+        assert!(!can_validate_editor_buffer(false, true, false));
+        assert!(!can_validate_editor_buffer(false, false, true));
+
+        assert!(can_undo_editor_buffer(false, false, false, false, 2));
+        assert!(!can_undo_editor_buffer(false, false, false, false, 0));
+        assert!(!can_undo_editor_buffer(false, false, true, false, 2));
+        assert!(!can_undo_editor_buffer(false, false, false, true, 2));
+    }
+
+    #[test]
+    fn undo_error_classification_and_reload_copy_preserve_truth() {
+        assert_eq!(
+            classify_undo_error(&SystemOpsError::PermissionDenied("cancelled".into())),
+            UndoErrorKind::CancelledOrDenied
+        );
+        assert_eq!(
+            classify_undo_error(&SystemOpsError::Validation(
+                "no saved backup found for niri.layout".into()
+            )),
+            UndoErrorKind::NoBackup
+        );
+        assert_eq!(
+            classify_undo_error(&SystemOpsError::Validation("invalid syntax".into())),
+            UndoErrorKind::Other
+        );
+        assert_eq!(
+            classify_undo_error(&SystemOpsError::CommandFailed("helper crashed".into())),
+            UndoErrorKind::Other
+        );
+
+        for loc in UiLocale::ALL {
+            let (warn_ok, ok_msg) =
+                format_save_success_message(false, &LiveReloadOutcome::Succeeded, loc);
+            assert!(!warn_ok);
+            validate_single_language_copy(loc, &ok_msg).unwrap();
+
+            let (warn_fail, fail_msg) = format_save_success_message(
+                false,
+                &LiveReloadOutcome::Failed("ipc down".into()),
+                loc,
+            );
+            assert!(warn_fail);
+            assert!(fail_msg.contains("ipc down"));
+
+            let (undo_warn, undo_msg) =
+                format_undo_success_message(&LiveReloadOutcome::MissingTool("fcitx5-remote"), loc);
+            assert!(!undo_warn);
+            assert!(undo_msg.contains("fcitx5-remote"));
+        }
+    }
 }

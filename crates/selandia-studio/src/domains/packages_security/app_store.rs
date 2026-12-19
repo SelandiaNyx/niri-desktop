@@ -23,8 +23,8 @@ use selandia_sys::{
 };
 
 use super::shared::{
-    AppControlShared, DomainSyncHooks, set_flow_children_unfocusable, spawn_terminal_command,
-    sync_after_package_mutation, toast_polkit_package_error,
+    AppControlShared, DomainSyncHooks, connect_debounced_search, set_flow_children_unfocusable,
+    spawn_terminal_command_with_refresh, sync_after_package_mutation, toast_polkit_package_error,
 };
 use crate::domains::{
     DomainCoordinator, build_empty_state, build_section_card, confirm_destructive,
@@ -154,6 +154,11 @@ pub(super) fn build_app_store_card(
         ))
         .hexpand(true)
         .build();
+    search_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "搜索精选软件",
+        "Search curated apps",
+    ))]);
     store_body.append(&search_entry);
 
     let summary_lbl = gtk4::Label::new(None);
@@ -192,15 +197,36 @@ pub(super) fn build_app_store_card(
         let shared_c = shared.clone();
         let hooks_c = hooks.clone();
         let cat_c = Rc::clone(&active_cat);
-        let search_w = search_entry.clone();
-        let badge_w = installed_badge;
-        let sum_w = summary_lbl;
-        let flow_w = tiles_flow;
-        let empty_w = empty_state;
+        let search_w = search_entry.downgrade();
+        let badge_w = installed_badge.downgrade();
+        let sum_w = summary_lbl.downgrade();
+        let flow_w = tiles_flow.downgrade();
+        let empty_w = empty_state.downgrade();
 
         Rc::new(move || {
+            let (Some(search_w), Some(badge_w), Some(sum_w), Some(flow_w), Some(empty_w)) = (
+                search_w.upgrade(),
+                badge_w.upgrade(),
+                sum_w.upgrade(),
+                flow_w.upgrade(),
+                empty_w.upgrade(),
+            ) else {
+                return;
+            };
             while let Some(child) = flow_w.first_child() {
                 flow_w.remove(&child);
+            }
+
+            if !shared_c.curated_loaded.get() {
+                badge_w.set_text(tr(loc, "扫描中…", "Scanning…"));
+                sum_w.set_text(tr(
+                    loc,
+                    "正在后台扫描本地 pacman 数据库以核对精选软件安装状态…",
+                    "Scanning local pacman database in the background...",
+                ));
+                flow_w.set_visible(false);
+                empty_w.set_visible(false);
+                return;
             }
 
             let entries = shared_c.curated_entries.borrow();
@@ -241,6 +267,12 @@ pub(super) fn build_app_store_card(
     };
 
     *hooks.refresh_store_ui.borrow_mut() = Some(Rc::clone(&render_store));
+    {
+        let hook_slot = Rc::clone(&hooks.refresh_store_ui);
+        store_card.connect_destroy(move |_| {
+            hook_slot.borrow_mut().take();
+        });
+    }
     render_store();
 
     for (cat_opt, btn) in cat_btns.borrow().iter() {
@@ -259,7 +291,7 @@ pub(super) fn build_app_store_card(
 
     {
         let render_fn = Rc::clone(&render_store);
-        search_entry.connect_search_changed(move |_| {
+        connect_debounced_search(&search_entry, 150, move || {
             render_fn();
         });
     }
@@ -280,17 +312,29 @@ pub(super) fn build_app_store_card(
                 async move {
                     tokio::task::spawn_blocking(probe_curated_app_store)
                         .await
-                        .unwrap_or_default()
+                        .map_err(|e| e.to_string())
                 },
-                move |entries| {
+                move |res| {
                     btn_done.set_sensitive(true);
-                    *shared_done.curated_entries.borrow_mut() = entries;
-                    render_done();
-                    coord_done.toast(tr(
-                        loc,
-                        "已刷新精选软件安装状态。",
-                        "Refreshed curated app store status.",
-                    ));
+                    match res {
+                        Ok(entries) => {
+                            *shared_done.curated_entries.borrow_mut() = entries;
+                            shared_done.curated_loaded.set(true);
+                            render_done();
+                            coord_done.toast(tr(
+                                loc,
+                                "已刷新精选软件安装状态。",
+                                "Refreshed curated app store status.",
+                            ));
+                        }
+                        Err(err) => {
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("刷新精选软件商店失败：{err}"),
+                                UiLocale::EnUs => format!("Failed refreshing curated store: {err}"),
+                            };
+                            coord_done.toast(&msg);
+                        }
+                    }
                 },
             );
         });
@@ -477,6 +521,7 @@ fn build_curated_app_tile(
                                             &shared_done,
                                             &hooks_done,
                                             loc,
+                                            false,
                                         );
                                     }
                                     Ok(outcome) => {
@@ -525,9 +570,12 @@ fn build_curated_app_tile(
             )));
         } else {
             let pkg_owned = entry.package_name.clone();
+            let rt_c = runtime.clone();
             let coord_c = coord.clone();
+            let shared_c = shared.clone();
+            let hooks_c = hooks.clone();
             install_btn.connect_clicked(move |_| {
-                spawn_terminal_command(
+                spawn_terminal_command_with_refresh(
                     build_terminal_install_command(&[pkg_owned.as_str()], true),
                     tr(
                         loc,
@@ -541,7 +589,10 @@ fn build_curated_app_tile(
                         "No supported terminal emulator found or invalid package name.",
                     ),
                     None,
+                    &rt_c,
                     &coord_c,
+                    &shared_c,
+                    &hooks_c,
                     loc,
                 );
             });
@@ -612,6 +663,7 @@ fn build_curated_app_tile(
                                     &shared_done,
                                     &hooks_done,
                                     loc,
+                                    false,
                                 );
                             }
                             Ok(outcome) => {

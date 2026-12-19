@@ -41,7 +41,7 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use selandia_design::tr;
 use selandia_ipc::UiLocale;
-use selandia_sys::KernelTunablesSnapshot;
+use selandia_sys::{KernelTunablesSnapshot, SystemOpsError};
 
 use crate::domains::{
     DomainCoordinator, SubtabSpec, build_domain_hero, build_subtab_workspace,
@@ -52,6 +52,39 @@ use crate::runtime::{StudioInitialData, StudioRuntime};
 pub(super) type TunablesSyncHook = Rc<RefCell<Option<Rc<dyn Fn(&KernelTunablesSnapshot)>>>>;
 pub(super) type VoidSyncHook = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 pub(super) type BoolTriggerSlot = Rc<RefCell<Option<Rc<dyn Fn(bool)>>>>;
+
+/// Preserves error diagnostics for Polkit-elevated operations instead of collapsing non-permission
+/// failures into a bare boolean.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PolkitOpError {
+    CancelledOrDenied(String),
+    Failed(String),
+}
+
+pub(super) fn classify_polkit_error(err: SystemOpsError) -> PolkitOpError {
+    match err {
+        SystemOpsError::PermissionDenied(msg) => PolkitOpError::CancelledOrDenied(msg),
+        other => PolkitOpError::Failed(other.to_string()),
+    }
+}
+
+/// Prevent double Tab stops on `gtk4::FlowBox` wrappers containing interactive child widgets.
+pub(super) fn set_flow_children_unfocusable(flow: &gtk4::FlowBox) {
+    let mut idx = 0;
+    while let Some(child) = flow.child_at_index(idx) {
+        child.set_focusable(false);
+        idx += 1;
+    }
+}
+
+/// Shared Hero badge formatter so initial render and rerun audits keep the exact same format.
+pub(super) fn format_hero_audit_badge(ok_count: usize, total: usize, loc: UiLocale) -> String {
+    if loc.is_zh() {
+        format!("体检通过 {ok_count}/{total}")
+    } else {
+        format!("Audit OK {ok_count}/{total}")
+    }
+}
 
 /// Weakly coupled cross-card sync handles shared across the 4 sub-tabs of Domain 10.
 #[derive(Clone)]
@@ -162,11 +195,7 @@ pub fn build_configs_audit_domain(
 
     let catalog_all = runtime.config_mgr.catalog();
     let hero_badge_init = if let Some(ref rep) = initial.health_audit {
-        if loc.is_zh() {
-            format!("体检通过 {}/{}", rep.ok_count, rep.items.len())
-        } else {
-            format!("Audit OK {}/{}", rep.ok_count, rep.items.len())
-        }
+        format_hero_audit_badge(rep.ok_count, rep.items.len(), loc)
     } else if loc.is_zh() {
         format!("{} 份受管配置", catalog_all.len())
     } else {
@@ -318,6 +347,17 @@ pub fn build_configs_audit_domain(
     );
     backup_page.append(&bundle_card);
 
+    // Release cross-card hook closures cleanly when the domain viewport is destroyed.
+    {
+        let hooks_destroy = hooks;
+        outer_scroller.connect_destroy(move |_| {
+            *hooks_destroy.sync_tunables.borrow_mut() = None;
+            *hooks_destroy.reload_active_editor.borrow_mut() = None;
+            *hooks_destroy.refresh_editor_catalog.borrow_mut() = None;
+            *hooks_destroy.refresh_backup_archive.borrow_mut() = None;
+        });
+    }
+
     outer_scroller
 }
 
@@ -333,7 +373,7 @@ mod tests {
         format_pac_count_badge, format_pac_kind_badge, format_pac_status_badge,
         sanitize_audit_text, severity_badge_copy,
     };
-    use super::subtab_specs;
+    use super::{PolkitOpError, classify_polkit_error, format_hero_audit_badge, subtab_specs};
     use crate::domains::BadgeKind;
     use selandia_design::{UiLocale as DesignLocale, validate_single_language_copy};
     use selandia_ipc::UiLocale;
@@ -503,6 +543,18 @@ mod tests {
             UiLocale::ZhCn,
         );
         assert_eq!(sanitized, "检测到系统链路异常，请展开查看详情");
+
+        for loc in UiLocale::ALL {
+            validate_single_language_copy(loc, &format_hero_audit_badge(6, 7, loc)).unwrap();
+        }
+        assert_eq!(
+            classify_polkit_error(selandia_sys::SystemOpsError::PermissionDenied("cancelled".into())),
+            PolkitOpError::CancelledOrDenied("cancelled".into())
+        );
+        assert_eq!(
+            classify_polkit_error(selandia_sys::SystemOpsError::CommandFailed("exit 1".into())),
+            PolkitOpError::Failed("command failed: exit 1".into())
+        );
 
         let meta = ConfigSnapshotMeta {
             id: "manual-123".into(),

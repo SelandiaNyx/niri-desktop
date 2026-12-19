@@ -16,6 +16,8 @@
 //! - **Explicitly does NOT touch**: Never deletes snapshot or backup directories outside
 //!   `state_root_dir()`, never modifies monitor/hardware guard KDL files during factory reset or
 //!   bundle import, and never executes blocking I/O on the GTK main thread.
+//!   *(Note: snapshot deletion uses the local symlink-safe `validate_and_delete_snapshot_dir`
+//!   helper inside this module until `selandia-sys` exposes `NiriSnapshotManager::delete_snapshot`.)*
 //! - **Fault-isolation & safety boundaries**: Restores and imports update `hooks.reload_active_editor`
 //!   and `hooks.refresh_backup_archive` and broadcast theme/locale updates cleanly; all raw backup
 //!   spec IDs, bundle file paths, and filenames carry `.nyx-user-content` to keep single-language UI
@@ -46,6 +48,55 @@ use crate::domains::{
 };
 use crate::i18n_helpers::format_bytes_compact;
 use crate::runtime::{ActiveThemeConfig, StudioInitialData, StudioRuntime};
+
+const INITIAL_SNAPSHOT_CAP: usize = 12;
+const INITIAL_BACKUP_CAP: usize = 40;
+const MAX_FETCH_BACKUPS: usize = 1000;
+
+/// Strict local snapshot deletion guard (kept inside `configs_audit` until `selandia-sys`
+/// exposes `NiriSnapshotManager::delete_snapshot`). Rejects symlinks, traversal, wrong parent
+/// directories, and mismatched folder names before calling `remove_dir_all`.
+fn validate_and_delete_snapshot_dir(
+    state_root: &Path,
+    snapshot_id: &str,
+    snapshot_dir: &Path,
+) -> Result<(), String> {
+    if snapshot_id.is_empty()
+        || snapshot_id == "."
+        || snapshot_id == ".."
+        || snapshot_id.contains('/')
+        || snapshot_id.contains('\\')
+        || snapshot_id.contains('\0')
+        || snapshot_id.contains("..")
+    {
+        return Err("invalid snapshot identifier".to_string());
+    }
+    let meta = std::fs::symlink_metadata(snapshot_dir)
+        .map_err(|e| format!("snapshot path inaccessible: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("refusing to delete symlink or non-directory snapshot".to_string());
+    }
+    let canon_state = std::fs::canonicalize(state_root)
+        .map_err(|e| format!("state root unavailable: {e}"))?;
+    let expected_parent = std::fs::canonicalize(canon_state.join("recovery-snapshots"))
+        .map_err(|e| format!("recovery-snapshots dir unavailable: {e}"))?;
+    let canon_dir = std::fs::canonicalize(snapshot_dir)
+        .map_err(|e| format!("snapshot dir canonicalization failed: {e}"))?;
+    if canon_dir.parent() != Some(expected_parent.as_path())
+        || canon_dir.file_name().and_then(|s| s.to_str()) != Some(snapshot_id)
+    {
+        return Err("snapshot directory escapes recovery-snapshots root".to_string());
+    }
+    std::fs::remove_dir_all(&canon_dir).map_err(|e| e.to_string())
+}
+
+fn format_reload_warning_suffix(reload_err: Option<&str>, loc: UiLocale) -> String {
+    match (reload_err, loc) {
+        (Some(err), UiLocale::ZhCn) => format!("（但 Niri 重载失败：{err}）"),
+        (Some(err), UiLocale::EnUs) => format!(" (but Niri reload failed: {err})"),
+        (None, _) => String::new(),
+    }
+}
 
 pub(super) fn localize_snapshot_title(
     snap: &ConfigSnapshotMeta,
@@ -147,21 +198,45 @@ pub(super) fn build_snapshots_and_factory_card(
 
     let snaps_state: Rc<RefCell<Vec<ConfigSnapshotMeta>>> =
         Rc::new(RefCell::new(initial.snapshots.clone()));
+    let show_all_snaps = Rc::new(Cell::new(false));
+    let op_busy = Rc::new(Cell::new(false));
     type RebuildSnapsFn = Rc<dyn Fn()>;
     let rebuild_snaps_slot: Rc<RefCell<Option<RebuildSnapsFn>>> = Rc::new(RefCell::new(None));
+    let weak_rebuild_slot = Rc::downgrade(&rebuild_snaps_slot);
+
+    let btn_factory = make_pill_button(
+        tr(loc, "恢复出厂默认设置", "Restore Factory Defaults"),
+        false,
+    );
+    btn_factory.add_css_class("nyx-action-danger");
+    if runtime.read_only_mode {
+        btn_factory.set_sensitive(false);
+        btn_factory.set_tooltip_text(Some(ro_tip));
+    }
 
     let rebuild_snaps_fn: RebuildSnapsFn = {
         let list_w = snaps_list_box;
         let state_ref = Rc::clone(&snaps_state);
+        let show_all_r = Rc::clone(&show_all_snaps);
+        let busy_r = Rc::clone(&op_busy);
+        let entry_w = snap_entry.clone();
+        let btn_create_w = btn_create_snap.clone();
+        let btn_factory_w = btn_factory.clone();
         let badge_w = snap_count_badge;
         let status_w = snap_status_lbl.clone();
         let rt_base = runtime.clone();
         let hooks_base = hooks.clone();
         let coord_base = coord.clone();
-        let slot_base = Rc::clone(&rebuild_snaps_slot);
+        let slot_weak = weak_rebuild_slot.clone();
 
         Rc::new(move || {
             clear_box_children(&list_w);
+            let ro = rt_base.read_only_mode;
+            let is_busy = busy_r.get();
+            entry_w.set_sensitive(!ro && !is_busy);
+            btn_create_w.set_sensitive(!ro && !is_busy);
+            btn_factory_w.set_sensitive(!ro && !is_busy);
+
             let list = state_ref.borrow().clone();
             if loc.is_zh() {
                 badge_w.set_text(&format!("{} 份快照", list.len()));
@@ -181,8 +256,15 @@ pub(super) fn build_snapshots_and_factory_card(
                 return;
             }
 
-            let ro = rt_base.read_only_mode;
-            for (idx, snap) in list.iter().take(12).enumerate() {
+            let expanded = show_all_r.get();
+            let display_cap = if expanded {
+                list.len()
+            } else {
+                INITIAL_SNAPSHOT_CAP
+            };
+            let busy_tip = tr(loc, "正在执行另一项快照操作，请稍候", "Another snapshot operation is in progress");
+
+            for (idx, snap) in list.iter().take(display_cap).enumerate() {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
                 row.add_css_class("nyx-stream-row");
                 row.set_hexpand(true);
@@ -219,129 +301,181 @@ pub(super) fn build_snapshots_and_factory_card(
 
                 let btn_restore =
                     make_pill_button(tr(loc, "校验并恢复", "Validate & Restore"), false);
+                let restore_a11y = if loc.is_zh() {
+                    format!("校验并恢复快照 {disp_title}")
+                } else {
+                    format!("Validate and restore snapshot {disp_title}")
+                };
+                btn_restore.update_property(&[gtk4::accessible::Property::Label(&restore_a11y)]);
                 if ro {
                     btn_restore.set_sensitive(false);
                     btn_restore.set_tooltip_text(Some(ro_tip));
+                } else if is_busy {
+                    btn_restore.set_sensitive(false);
+                    btn_restore.set_tooltip_text(Some(busy_tip));
+                } else {
+                    let snap_id = snap.id.clone();
+                    let rt_r = rt_base.clone();
+                    let status_r = status_w.clone();
+                    let hooks_r = hooks_base.clone();
+                    let coord_r = coord_base.clone();
+                    let busy_act = Rc::clone(&busy_r);
+                    let slot_act = slot_weak.clone();
+                    let snap_title_confirm = disp_title.clone();
+                    btn_restore.connect_clicked(move |btn_clicked| {
+                        if rt_r.read_only_mode || busy_act.get() {
+                            return;
+                        }
+                        let rt_c = rt_r.clone();
+                        let id_bg = snap_id.clone();
+                        let st_done = status_r.clone();
+                        let hooks_done = hooks_r.clone();
+                        let coord_done = coord_r.clone();
+                        let busy_run = Rc::clone(&busy_act);
+                        let slot_run = slot_act.clone();
+
+                        let confirm_body = if loc.is_zh() {
+                            format!(
+                                "确定将整套配置回滚到快照“{snap_title_confirm}”吗？恢复前会自动校验语法。"
+                            )
+                        } else {
+                            format!(
+                                "Restore all Niri configuration modules to snapshot \"{snap_title_confirm}\"? Syntax will be validated before overwriting."
+                            )
+                        };
+                        confirm_destructive(
+                            Some(btn_clicked),
+                            tr(loc, "恢复配置快照", "Restore Snapshot"),
+                            &confirm_body,
+                            tr(loc, "校验并恢复", "Validate & Restore"),
+                            move || {
+                                if busy_run.get() {
+                                    return;
+                                }
+                                busy_run.set(true);
+                                if let Some(rc) = slot_run.upgrade()
+                                    && let Some(ref f) = *rc.borrow()
+                                {
+                                    f();
+                                }
+                                st_done.remove_css_class("error");
+                                st_done.set_text(tr(
+                                    loc,
+                                    "正在校验语法并恢复所选快照…",
+                                    "Validating syntax and restoring selected snapshot...",
+                                ));
+                                let mgr = rt_c.snapshot_mgr.clone();
+                                let niri_c = rt_c.niri.clone();
+                                let st_cb = st_done.clone();
+                                let coord_cb = coord_done.clone();
+                                let hooks_cb = hooks_done.clone();
+                                let busy_cb = Rc::clone(&busy_run);
+                                let slot_cb = slot_run.clone();
+                                coord_done.spawn_scoped(
+                                    &rt_c,
+                                    async move {
+                                        let res = mgr
+                                            .restore_snapshot(&id_bg)
+                                            .await
+                                            .map_err(|e| e.to_string());
+                                        let reload_err = if res.is_ok()
+                                            && let Some(client) = niri_c
+                                        {
+                                            client
+                                                .action(NiriAction::LoadConfigFile { path: None })
+                                                .await
+                                                .err()
+                                                .map(|e| e.to_string())
+                                        } else {
+                                            None
+                                        };
+                                        (res, reload_err)
+                                    },
+                                    move |(res, reload_err)| {
+                                        busy_cb.set(false);
+                                        if let Some(rc) = slot_cb.upgrade()
+                                            && let Some(ref f) = *rc.borrow()
+                                        {
+                                            f();
+                                        }
+                                        match res {
+                                            Ok(count) => {
+                                                hooks_cb.trigger_reload_active_editor();
+                                                let suffix = format_reload_warning_suffix(
+                                                    reload_err.as_deref(),
+                                                    loc,
+                                                );
+                                                if reload_err.is_some() {
+                                                    st_cb.add_css_class("error");
+                                                } else {
+                                                    st_cb.remove_css_class("error");
+                                                }
+                                                let msg = if loc.is_zh() {
+                                                    format!(
+                                                        "已通过校验并成功恢复 {count} 个 .kdl 模块文件{suffix}。"
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "Validated and restored {count} .kdl module files{suffix}."
+                                                    )
+                                                };
+                                                st_cb.set_text(&msg);
+                                                coord_cb.toast(&msg);
+                                            }
+                                            Err(err) => {
+                                                st_cb.add_css_class("error");
+                                                let msg = match loc {
+                                                    UiLocale::ZhCn => {
+                                                        format!("快照恢复失败：{err}")
+                                                    }
+                                                    UiLocale::EnUs => {
+                                                        format!("Snapshot restore failed: {err}")
+                                                    }
+                                                };
+                                                st_cb.set_text(&msg);
+                                                coord_cb.toast(&msg);
+                                            }
+                                        }
+                                    },
+                                );
+                            },
+                        );
+                    });
                 }
-
-                let snap_id = snap.id.clone();
-                let rt_r = rt_base.clone();
-                let status_r = status_w.clone();
-                let hooks_r = hooks_base.clone();
-                let coord_r = coord_base.clone();
-                let snap_title_confirm = disp_title.clone();
-                btn_restore.connect_clicked(move |btn_clicked| {
-                    if rt_r.read_only_mode {
-                        return;
-                    }
-                    let btn_action = btn_clicked.clone();
-                    let rt_c = rt_r.clone();
-                    let id_bg = snap_id.clone();
-                    let st_done = status_r.clone();
-                    let hooks_done = hooks_r.clone();
-                    let coord_done = coord_r.clone();
-
-                    let confirm_body = if loc.is_zh() {
-                        format!(
-                            "确定将整套配置回滚到快照“{snap_title_confirm}”吗？恢复前会自动校验语法。"
-                        )
-                    } else {
-                        format!(
-                            "Restore all Niri configuration modules to snapshot \"{snap_title_confirm}\"? Syntax will be validated before overwriting."
-                        )
-                    };
-                    confirm_destructive(
-                        Some(btn_clicked),
-                        tr(loc, "恢复配置快照", "Restore Snapshot"),
-                        &confirm_body,
-                        tr(loc, "校验并恢复", "Validate & Restore"),
-                        move || {
-                            btn_action.set_sensitive(false);
-                            btn_action.set_label(tr(loc, "恢复中…", "Restoring…"));
-                            st_done.remove_css_class("error");
-                            let mgr = rt_c.snapshot_mgr.clone();
-                            let niri_c = rt_c.niri.clone();
-                            let btn_done = btn_action.clone();
-                            let st_cb = st_done.clone();
-                            let coord_cb = coord_done.clone();
-                            let hooks_cb = hooks_done.clone();
-                            coord_done.spawn_scoped(
-                                &rt_c,
-                                async move {
-                                    let res = mgr.restore_snapshot(&id_bg).await;
-                                    if res.is_ok()
-                                        && let Some(client) = niri_c
-                                    {
-                                        let _ = client
-                                            .action(NiriAction::LoadConfigFile { path: None })
-                                            .await;
-                                    }
-                                    res
-                                },
-                                move |res| {
-                                    btn_done.set_label(tr(
-                                        loc,
-                                        "校验并恢复",
-                                        "Validate & Restore",
-                                    ));
-                                    btn_done.set_sensitive(!rt_c.read_only_mode);
-                                    match res {
-                                        Ok(count) => {
-                                            hooks_cb.trigger_reload_active_editor();
-                                            st_cb.remove_css_class("error");
-                                            let msg = if loc.is_zh() {
-                                                format!(
-                                                    "已通过校验并成功恢复 {count} 个 .kdl 模块文件。"
-                                                )
-                                            } else {
-                                                format!(
-                                                    "Validated and restored {count} .kdl module files."
-                                                )
-                                            };
-                                            st_cb.set_text(&msg);
-                                            coord_cb.toast(&msg);
-                                        }
-                                        Err(_) => {
-                                            st_cb.add_css_class("error");
-                                            let msg = tr(
-                                                loc,
-                                                "快照恢复失败：语法校验未通过或快照目录缺失。",
-                                                "Snapshot restore failed validation or snapshot files were missing.",
-                                            );
-                                            st_cb.set_text(msg);
-                                            coord_cb.toast(msg);
-                                        }
-                                    }
-                                },
-                            );
-                        },
-                    );
-                });
 
                 let btn_del_snap = make_pill_button(tr(loc, "删除", "Delete"), false);
                 btn_del_snap.add_css_class("nyx-action-danger");
+                let del_a11y = if loc.is_zh() {
+                    format!("删除配置快照 {disp_title}")
+                } else {
+                    format!("Delete snapshot {disp_title}")
+                };
+                btn_del_snap.update_property(&[gtk4::accessible::Property::Label(&del_a11y)]);
                 if ro {
                     btn_del_snap.set_sensitive(false);
                     btn_del_snap.set_tooltip_text(Some(ro_tip));
-                }
-                {
+                } else if is_busy {
+                    btn_del_snap.set_sensitive(false);
+                    btn_del_snap.set_tooltip_text(Some(busy_tip));
+                } else {
                     let del_id = snap.id.clone();
                     let del_dir = snap.snapshot_dir.clone();
                     let del_title = disp_title.clone();
                     let rt_d = rt_base.clone();
                     let st_d = status_w.clone();
                     let list_d = Rc::clone(&state_ref);
-                    let slot_d = Rc::clone(&slot_base);
+                    let slot_d = slot_weak.clone();
+                    let busy_d = Rc::clone(&busy_r);
                     let coord_d = coord_base.clone();
                     btn_del_snap.connect_clicked(move |btn_clicked| {
-                        if rt_d.read_only_mode {
+                        if rt_d.read_only_mode || busy_d.get() {
                             return;
                         }
-                        let btn_action = btn_clicked.clone();
                         let rt_c = rt_d.clone();
                         let st_done = st_d.clone();
                         let list_done = Rc::clone(&list_d);
-                        let slot_done = Rc::clone(&slot_d);
+                        let slot_done = slot_d.clone();
+                        let busy_run = Rc::clone(&busy_d);
                         let coord_done = coord_d.clone();
                         let id_bg = del_id.clone();
                         let dir_bg = del_dir.clone();
@@ -358,40 +492,43 @@ pub(super) fn build_snapshots_and_factory_card(
                             &confirm_body,
                             tr(loc, "确认删除", "Delete Snapshot"),
                             move || {
-                                btn_action.set_sensitive(false);
+                                if busy_run.get() {
+                                    return;
+                                }
+                                busy_run.set(true);
+                                if let Some(rc) = slot_done.upgrade()
+                                    && let Some(ref f) = *rc.borrow()
+                                {
+                                    f();
+                                }
                                 let mgr = rt_c.snapshot_mgr.clone();
-                                let btn_fin = btn_action.clone();
                                 let st_cb = st_done.clone();
                                 let list_cb = Rc::clone(&list_done);
-                                let slot_cb = Rc::clone(&slot_done);
+                                let slot_cb = slot_done.clone();
+                                let busy_cb = Rc::clone(&busy_run);
                                 let coord_cb = coord_done.clone();
                                 coord_done.spawn_scoped(
                                     &rt_c,
                                     async move {
                                         tokio::task::spawn_blocking(move || {
-                                            let valid = !id_bg.is_empty()
-                                                && !id_bg.contains('/')
-                                                && !id_bg.contains("..")
-                                                && dir_bg.file_name().and_then(|s| s.to_str())
-                                                    == Some(id_bg.as_str())
-                                                && dir_bg.starts_with(state_root_dir())
-                                                && dir_bg.is_dir();
-                                            if !valid {
-                                                return Err("invalid snapshot directory".to_string());
-                                            }
-                                            std::fs::remove_dir_all(&dir_bg)
-                                                .map_err(|e| e.to_string())?;
+                                            validate_and_delete_snapshot_dir(
+                                                &state_root_dir(),
+                                                &id_bg,
+                                                &dir_bg,
+                                            )?;
                                             mgr.list_snapshots().map_err(|e| e.to_string())
                                         })
                                         .await
                                         .map_err(|e| e.to_string())?
                                     },
                                     move |res| {
-                                        btn_fin.set_sensitive(!rt_c.read_only_mode);
+                                        busy_cb.set(false);
                                         match res {
                                             Ok(updated) => {
                                                 *list_cb.borrow_mut() = updated;
-                                                if let Some(ref f) = *slot_cb.borrow() {
+                                                if let Some(rc) = slot_cb.upgrade()
+                                                    && let Some(ref f) = *rc.borrow()
+                                                {
                                                     f();
                                                 }
                                                 st_cb.remove_css_class("error");
@@ -403,15 +540,23 @@ pub(super) fn build_snapshots_and_factory_card(
                                                 st_cb.set_text(msg);
                                                 coord_cb.toast(msg);
                                             }
-                                            Err(_) => {
+                                            Err(err) => {
+                                                if let Some(rc) = slot_cb.upgrade()
+                                                    && let Some(ref f) = *rc.borrow()
+                                                {
+                                                    f();
+                                                }
                                                 st_cb.add_css_class("error");
-                                                let msg = tr(
-                                                    loc,
-                                                    "删除配置快照失败，请检查文件权限。",
-                                                    "Failed deleting configuration snapshot.",
-                                                );
-                                                st_cb.set_text(msg);
-                                                coord_cb.toast(msg);
+                                                let msg = match loc {
+                                                    UiLocale::ZhCn => {
+                                                        format!("删除配置快照失败：{err}")
+                                                    }
+                                                    UiLocale::EnUs => {
+                                                        format!("Failed deleting configuration snapshot: {err}")
+                                                    }
+                                                };
+                                                st_cb.set_text(&msg);
+                                                coord_cb.toast(&msg);
                                             }
                                         }
                                     },
@@ -426,10 +571,61 @@ pub(super) fn build_snapshots_and_factory_card(
                 row.append(&btn_del_snap);
                 list_w.append(&row);
             }
+
+            if list.len() > INITIAL_SNAPSHOT_CAP {
+                let foot = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                let note = gtk4::Label::new(Some(&if expanded {
+                    if loc.is_zh() {
+                        format!("已展开全部 {} 份配置快照。", list.len())
+                    } else {
+                        format!("Showing all {} snapshots.", list.len())
+                    }
+                } else if loc.is_zh() {
+                    format!(
+                        "仅展示最新 {INITIAL_SNAPSHOT_CAP} 份（共 {} 份）。",
+                        list.len()
+                    )
+                } else {
+                    format!(
+                        "Showing latest {INITIAL_SNAPSHOT_CAP} of {} snapshots.",
+                        list.len()
+                    )
+                }));
+                note.add_css_class("nyx-caption");
+                note.set_hexpand(true);
+                note.set_halign(gtk4::Align::Start);
+                let toggle_btn = make_pill_button(
+                    if expanded {
+                        tr(loc, "收起列表", "Show Less")
+                    } else {
+                        tr(loc, "显示全部", "Show All")
+                    },
+                    false,
+                );
+                let sa = Rc::clone(&show_all_r);
+                let sl = slot_weak.clone();
+                toggle_btn.connect_clicked(move |_| {
+                    sa.set(!sa.get());
+                    if let Some(rc) = sl.upgrade()
+                        && let Some(ref f) = *rc.borrow()
+                    {
+                        f();
+                    }
+                });
+                foot.append(&note);
+                foot.append(&toggle_btn);
+                list_w.append(&foot);
+            }
         })
     };
 
     *rebuild_snaps_slot.borrow_mut() = Some(Rc::clone(&rebuild_snaps_fn));
+    {
+        let slot_clear = Rc::clone(&rebuild_snaps_slot);
+        snap_card.connect_destroy(move |_| {
+            *slot_clear.borrow_mut() = None;
+        });
+    }
     rebuild_snaps_fn();
 
     {
@@ -446,12 +642,13 @@ pub(super) fn build_snapshots_and_factory_card(
         let entry_w = snap_entry;
         let state_ref = Rc::clone(&snaps_state);
         let rebuild_c = Rc::clone(&rebuild_snaps_fn);
+        let busy_cs = Rc::clone(&op_busy);
         let status_w = snap_status_lbl.clone();
         let btn_cs = btn_create_snap;
         let coord_cs = coord.clone();
 
         btn_cs.connect_clicked(move |btn_clicked| {
-            if rt.read_only_mode {
+            if rt.read_only_mode || busy_cs.get() {
                 return;
             }
             let raw_lbl = entry_w.text().trim().to_string();
@@ -462,7 +659,8 @@ pub(super) fn build_snapshots_and_factory_card(
             } else {
                 "Manual Snapshot".to_string()
             };
-            btn_clicked.set_sensitive(false);
+            busy_cs.set(true);
+            rebuild_c();
             btn_clicked.set_label(tr(loc, "创建中…", "Creating…"));
             status_w.remove_css_class("error");
 
@@ -470,45 +668,51 @@ pub(super) fn build_snapshots_and_factory_card(
             let entry_done = entry_w.clone();
             let st_done = Rc::clone(&state_ref);
             let rb_done = Rc::clone(&rebuild_c);
+            let busy_done = Rc::clone(&busy_cs);
             let msg_done = status_w.clone();
             let btn_done = btn_clicked.clone();
             let coord_done = coord_cs.clone();
-            let ro_after = rt.read_only_mode;
 
             coord_cs.spawn_scoped(
                 &rt,
                 async move {
                     tokio::task::spawn_blocking(move || {
-                        let created = mgr.create_snapshot(&label)?;
-                        let list = mgr.list_snapshots()?;
-                        Ok::<_, selandia_sys::NiriError>((created, list))
+                        let created = mgr.create_snapshot(&label).map_err(|e| e.to_string())?;
+                        let list = mgr.list_snapshots().map_err(|e| e.to_string())?;
+                        Ok::<_, String>((created, list))
                     })
                     .await
+                    .map_err(|e| e.to_string())?
                 },
-                move |join_res| {
+                move |res| {
+                    busy_done.set(false);
                     btn_done.set_label(tr(loc, "创建配置快照", "Create Snapshot"));
-                    btn_done.set_sensitive(!ro_after);
-                    if let Ok(Ok((_, updated_list))) = join_res {
-                        entry_done.set_text("");
-                        *st_done.borrow_mut() = updated_list;
-                        rb_done();
-                        msg_done.remove_css_class("error");
-                        let msg = tr(
-                            loc,
-                            "已创建新的配置恢复快照。",
-                            "Created new configuration recovery snapshot.",
-                        );
-                        msg_done.set_text(msg);
-                        coord_done.toast(msg);
-                    } else {
-                        msg_done.add_css_class("error");
-                        let msg = tr(
-                            loc,
-                            "创建配置快照时发生读写错误。",
-                            "Failed creating configuration snapshot.",
-                        );
-                        msg_done.set_text(msg);
-                        coord_done.toast(msg);
+                    match res {
+                        Ok((_, updated_list)) => {
+                            entry_done.set_text("");
+                            *st_done.borrow_mut() = updated_list;
+                            rb_done();
+                            msg_done.remove_css_class("error");
+                            let msg = tr(
+                                loc,
+                                "已创建新的配置恢复快照。",
+                                "Created new configuration recovery snapshot.",
+                            );
+                            msg_done.set_text(msg);
+                            coord_done.toast(msg);
+                        }
+                        Err(err) => {
+                            rb_done();
+                            msg_done.add_css_class("error");
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("创建配置快照失败：{err}"),
+                                UiLocale::EnUs => {
+                                    format!("Failed creating configuration snapshot: {err}")
+                                }
+                            };
+                            msg_done.set_text(&msg);
+                            coord_done.toast(&msg);
+                        }
                     }
                 },
             );
@@ -533,26 +737,17 @@ pub(super) fn build_snapshots_and_factory_card(
     factory_desc.set_wrap(true);
     factory_desc.set_xalign(0.0);
 
-    let btn_factory = make_pill_button(
-        tr(loc, "恢复出厂默认设置", "Restore Factory Defaults"),
-        false,
-    );
-    btn_factory.add_css_class("nyx-action-danger");
-    if runtime.read_only_mode {
-        btn_factory.set_sensitive(false);
-        btn_factory.set_tooltip_text(Some(ro_tip));
-    }
-
     {
         let rt = runtime.clone();
         let status_w = snap_status_lbl;
         let state_ref = Rc::clone(&snaps_state);
         let rebuild_c = Rc::clone(&rebuild_snaps_fn);
+        let busy_f = Rc::clone(&op_busy);
         let hooks_f = hooks.clone();
         let coord_c = coord.clone();
 
         btn_factory.connect_clicked(move |btn_clicked| {
-            if rt.read_only_mode {
+            if rt.read_only_mode || busy_f.get() {
                 return;
             }
             let btn_action = btn_clicked.clone();
@@ -560,6 +755,7 @@ pub(super) fn build_snapshots_and_factory_card(
             let st_done = status_w.clone();
             let list_done = Rc::clone(&state_ref);
             let rb_done = Rc::clone(&rebuild_c);
+            let busy_run = Rc::clone(&busy_f);
             let hooks_done = hooks_f.clone();
             let coord_done = coord_c.clone();
 
@@ -573,7 +769,11 @@ pub(super) fn build_snapshots_and_factory_card(
                 ),
                 tr(loc, "确认恢复出厂默认", "Confirm Factory Reset"),
                 move || {
-                    btn_action.set_sensitive(false);
+                    if busy_run.get() {
+                        return;
+                    }
+                    busy_run.set(true);
+                    rb_done();
                     btn_action.set_label(tr(loc, "重置中…", "Resetting…"));
                     st_done.remove_css_class("error");
                     let niri_dir = rt_c
@@ -587,39 +787,67 @@ pub(super) fn build_snapshots_and_factory_card(
                     let rt_done = rt_c.clone();
                     let btn_done = btn_action.clone();
                     let st_cb = st_done.clone();
+                    let busy_cb = Rc::clone(&busy_run);
                     let coord_cb = coord_done.clone();
                     let hooks_cb = hooks_done.clone();
 
                     coord_done.spawn_scoped(
                         &rt_c,
                         async move {
-                            let res =
-                                restore_factory_defaults_transactional(&niri_dir, &state_dir).await;
-                            if res.is_ok()
+                            let res = restore_factory_defaults_transactional(&niri_dir, &state_dir)
+                                .await
+                                .map_err(|e| e.to_string());
+                            let reload_err = if res.is_ok()
                                 && let Some(client) = niri_c
                             {
-                                let _ = client
+                                client
                                     .action(NiriAction::LoadConfigFile { path: None })
-                                    .await;
-                            }
-                            let snaps = mgr.list_snapshots().unwrap_or_default();
-                            let disk_state = load_user_desktop_state();
-                            let app_file =
-                                AppearanceConfigFile::load_from(&AppearanceConfigFile::default_path());
-                            let lang_file =
-                                LanguageConfigFile::load_from(&LanguageConfigFile::default_path());
-                            (res, snaps, disk_state, app_file, lang_file)
+                                    .await
+                                    .err()
+                                    .map(|e| e.to_string())
+                            } else {
+                                None
+                            };
+                            let (snaps_opt, disk_state, app_file, lang_file) =
+                                tokio::task::spawn_blocking(move || {
+                                    let snaps = mgr.list_snapshots().ok();
+                                    let disk_state = load_user_desktop_state();
+                                    let app_file = AppearanceConfigFile::load_from(
+                                        &AppearanceConfigFile::default_path(),
+                                    );
+                                    let lang_file = LanguageConfigFile::load_from(
+                                        &LanguageConfigFile::default_path(),
+                                    );
+                                    (snaps, disk_state, app_file, lang_file)
+                                })
+                                .await
+                                .map_err(|_| ())
+                                .unwrap_or_else(|()| {
+                                    (
+                                        None,
+                                        load_user_desktop_state(),
+                                        AppearanceConfigFile::load_from(
+                                            &AppearanceConfigFile::default_path(),
+                                        ),
+                                        LanguageConfigFile::load_from(
+                                            &LanguageConfigFile::default_path(),
+                                        ),
+                                    )
+                                });
+                            (res, reload_err, snaps_opt, disk_state, app_file, lang_file)
                         },
-                        move |(res, snaps, disk_state, app_file, lang_file)| {
+                        move |(res, reload_err, snaps_opt, disk_state, app_file, lang_file)| {
+                            busy_cb.set(false);
                             btn_done.set_label(tr(
                                 loc,
                                 "恢复出厂默认设置",
                                 "Restore Factory Defaults",
                             ));
-                            btn_done.set_sensitive(!rt_done.read_only_mode);
                             match res {
                                 Ok(outcome) => {
-                                    *list_done.borrow_mut() = snaps;
+                                    if let Some(snaps) = snaps_opt {
+                                        *list_done.borrow_mut() = snaps;
+                                    }
                                     rb_done();
                                     hooks_cb.trigger_reload_active_editor();
                                     hooks_cb.trigger_refresh_backup_archive();
@@ -654,16 +882,22 @@ pub(super) fn build_snapshots_and_factory_card(
                                         coord_cb.request_locale_switch(new_cfg.locale);
                                     }
 
-                                    st_cb.remove_css_class("error");
+                                    let suffix =
+                                        format_reload_warning_suffix(reload_err.as_deref(), loc);
+                                    if reload_err.is_some() {
+                                        st_cb.add_css_class("error");
+                                    } else {
+                                        st_cb.remove_css_class("error");
+                                    }
                                     let msg = if loc.is_zh() {
                                         format!(
-                                            "已事务级恢复 {} 份默认配置，并完好保留 {} 份显示器与硬件防护文件。",
+                                            "已事务级恢复 {} 份默认配置，并完好保留 {} 份显示器与硬件防护文件{suffix}。",
                                             outcome.reset_files.len(),
                                             outcome.preserved_guards.len()
                                         )
                                     } else {
                                         format!(
-                                            "Reset {} managed files to factory defaults while preserving {} hardware guard files.",
+                                            "Reset {} managed files to factory defaults while preserving {} hardware guard files{suffix}.",
                                             outcome.reset_files.len(),
                                             outcome.preserved_guards.len()
                                         )
@@ -671,15 +905,19 @@ pub(super) fn build_snapshots_and_factory_card(
                                     st_cb.set_text(&msg);
                                     coord_cb.toast(&msg);
                                 }
-                                Err(_) => {
+                                Err(err) => {
+                                    rb_done();
                                     st_cb.add_css_class("error");
-                                    let msg = tr(
-                                        loc,
-                                        "恢复出厂默认失败，所有配置文件已自动原子回滚。",
-                                        "Factory reset failed validation; all touched files were atomically rolled back.",
-                                    );
-                                    st_cb.set_text(msg);
-                                    coord_cb.toast(msg);
+                                    let msg = match loc {
+                                        UiLocale::ZhCn => {
+                                            format!("恢复出厂默认失败（已尝试原子回滚）：{err}")
+                                        }
+                                        UiLocale::EnUs => {
+                                            format!("Factory reset failed (rolled back): {err}")
+                                        }
+                                    };
+                                    st_cb.set_text(&msg);
+                                    coord_cb.toast(&msg);
                                 }
                             }
                         },
@@ -788,11 +1026,18 @@ pub(super) fn build_config_backups_card(
     }
 
     let items_state: Rc<RefCell<Vec<StoredConfigBackupItem>>> = Rc::new(RefCell::new(Vec::new()));
+    let load_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let show_all_backups = Rc::new(Cell::new(false));
     let probed_once = Rc::new(Cell::new(false));
     let trigger_slot: BoolTriggerSlot = Rc::new(RefCell::new(None));
+    let weak_trigger_slot = Rc::downgrade(&trigger_slot);
+    type WeakRenderSlot = Rc<RefCell<Option<std::rc::Weak<dyn Fn()>>>>;
+    let self_render_slot: WeakRenderSlot = Rc::new(RefCell::new(None));
 
     let render_fn: Rc<dyn Fn()> = {
         let items_ref = Rc::clone(&items_state);
+        let err_ref = Rc::clone(&load_error);
+        let show_all_r = Rc::clone(&show_all_backups);
         let probed_r = Rc::clone(&probed_once);
         let lb = list_box;
         let cnt_b = count_badge;
@@ -801,18 +1046,39 @@ pub(super) fn build_config_backups_card(
         let pp_buf = prev_buf;
         let rt = runtime.clone();
         let coord_r = coord.clone();
-        let trig_r = Rc::clone(&trigger_slot);
+        let trig_weak = weak_trigger_slot.clone();
+        let self_r = Rc::clone(&self_render_slot);
 
-        Rc::new(move || {
+        let render_rc: Rc<dyn Fn()> = Rc::new(move || {
             clear_box_children(&lb);
             if !probed_r.get() {
                 return;
             }
+            if let Some(ref err_msg) = *err_ref.borrow() {
+                pp.set_visible(false);
+                set_badge_state(&cnt_b, BadgeKind::Err, tr(loc, "读取失败", "Load Failed"));
+                let msg = match loc {
+                    UiLocale::ZhCn => format!("读取本地配置备份目录失败：{err_msg}"),
+                    UiLocale::EnUs => format!("Failed loading config backup archive: {err_msg}"),
+                };
+                let err_lbl = gtk4::Label::new(Some(&msg));
+                err_lbl.add_css_class("nyx-caption");
+                err_lbl.add_css_class("nyx-user-content");
+                err_lbl.add_css_class("error");
+                err_lbl.set_halign(gtk4::Align::Start);
+                err_lbl.set_wrap(true);
+                err_lbl.set_xalign(0.0);
+                lb.append(&err_lbl);
+                return;
+            }
+
             let list = items_ref.borrow().clone();
-            cnt_b.set_text(&if loc.is_zh() {
-                format!("{} 份备份", list.len())
-            } else {
-                format!("{} Backups", list.len())
+            let capped_at_fetch = list.len() >= MAX_FETCH_BACKUPS;
+            cnt_b.set_text(&match (loc.is_zh(), capped_at_fetch) {
+                (true, true) => format!("{} 份备份以上", list.len()),
+                (true, false) => format!("{} 份备份", list.len()),
+                (false, true) => format!("{}+ Backups", list.len()),
+                (false, false) => format!("{} Backups", list.len()),
             });
 
             if list.is_empty() {
@@ -828,7 +1094,14 @@ pub(super) fn build_config_backups_card(
                 return;
             }
 
-            for item in &list {
+            let expanded = show_all_r.get();
+            let display_cap = if expanded {
+                list.len()
+            } else {
+                INITIAL_BACKUP_CAP
+            };
+
+            for item in list.iter().take(display_cap) {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
                 row.add_css_class("nyx-stream-row");
                 row.set_hexpand(true);
@@ -867,10 +1140,17 @@ pub(super) fn build_config_backups_card(
                 meta_lbl.set_halign(gtk4::Align::Start);
                 col.append(&meta_lbl);
 
+                let full_label = format!("{}/{}", item.spec_id, item.backup_id);
                 let btn_prev = make_pill_button(tr(loc, "预览内容", "Preview"), false);
+                let prev_a11y = if loc.is_zh() {
+                    format!("预览备份内容 {full_label}")
+                } else {
+                    format!("Preview backup {full_label}")
+                };
+                btn_prev.update_property(&[gtk4::accessible::Property::Label(&prev_a11y)]);
                 {
                     let p_bg = item.backup_path.clone();
-                    let label_txt = format!("{}/{}", item.spec_id, item.backup_id);
+                    let label_txt = full_label.clone();
                     let rt_p = rt.clone();
                     let coord_p = coord_r.clone();
                     let pp_c = pp.clone();
@@ -887,23 +1167,27 @@ pub(super) fn build_config_backups_card(
                             &rt_p,
                             async move {
                                 tokio::task::spawn_blocking(move || {
-                                    read_stored_config_backup(&path_c)
+                                    read_stored_config_backup(&path_c).map_err(|e| e.to_string())
                                 })
                                 .await
-                                .map_err(|e| e.to_string())
+                                .map_err(|e| e.to_string())?
                             },
                             move |res| match res {
-                                Ok(Ok(content)) => {
+                                Ok(content) => {
                                     ppl_d.set_text(&lbl_c);
                                     ppb_d.set_text(&content);
                                     pp_d.set_visible(true);
                                 }
-                                _ => {
-                                    coord_d.toast(tr(
-                                        loc,
-                                        "无法读取该备份文件内容（可能为二进制或权限受限）。",
-                                        "Unable to preview backup file (binary or unreadable).",
-                                    ));
+                                Err(err) => {
+                                    let msg = match loc {
+                                        UiLocale::ZhCn => {
+                                            format!("无法读取该备份文件内容：{err}")
+                                        }
+                                        UiLocale::EnUs => {
+                                            format!("Unable to preview backup file: {err}")
+                                        }
+                                    };
+                                    coord_d.toast(&msg);
                                 }
                             },
                         );
@@ -912,6 +1196,12 @@ pub(super) fn build_config_backups_card(
 
                 let btn_del = make_pill_button(tr(loc, "删除", "Delete"), false);
                 btn_del.add_css_class("nyx-action-danger");
+                let del_a11y = if loc.is_zh() {
+                    format!("删除备份 {full_label}")
+                } else {
+                    format!("Delete backup {full_label}")
+                };
+                btn_del.update_property(&[gtk4::accessible::Property::Label(&del_a11y)]);
                 if rt.read_only_mode {
                     btn_del.set_sensitive(false);
                     btn_del.set_tooltip_text(Some(ro_tip));
@@ -921,7 +1211,7 @@ pub(super) fn build_config_backups_card(
                     let bak_n = item.backup_id.clone();
                     let rt_d = rt.clone();
                     let coord_d = coord_r.clone();
-                    let trig_d = Rc::clone(&trig_r);
+                    let trig_d = trig_weak.clone();
                     btn_del.connect_clicked(move |b| {
                         if rt_d.read_only_mode {
                             return;
@@ -934,7 +1224,7 @@ pub(super) fn build_config_backups_card(
                         let path_run = p_bg.clone();
                         let rt_run = rt_d.clone();
                         let coord_run = coord_d.clone();
-                        let trig_run = Rc::clone(&trig_d);
+                        let trig_run = trig_d.clone();
                         confirm_destructive(
                             Some(b),
                             tr(loc, "删除本地配置备份", "Delete Config Backup"),
@@ -942,19 +1232,22 @@ pub(super) fn build_config_backups_card(
                             tr(loc, "确认删除", "Delete"),
                             move || {
                                 let coord_done = coord_run.clone();
-                                let trig_done = Rc::clone(&trig_run);
+                                let trig_done = trig_run.clone();
                                 coord_run.spawn_scoped(
                                     &rt_run,
                                     async move {
                                         tokio::task::spawn_blocking(move || {
                                             delete_stored_config_backup(&path_run)
+                                                .map_err(|e| e.to_string())
                                         })
                                         .await
-                                        .map_err(|e| e.to_string())
+                                        .map_err(|e| e.to_string())?
                                     },
                                     move |res| match res {
-                                        Ok(Ok(())) => {
-                                            if let Some(ref f) = *trig_done.borrow() {
+                                        Ok(()) => {
+                                            if let Some(trig_rc) = trig_done.upgrade()
+                                                && let Some(ref f) = *trig_rc.borrow()
+                                            {
                                                 f(false);
                                             }
                                             coord_done.toast(tr(
@@ -963,12 +1256,16 @@ pub(super) fn build_config_backups_card(
                                                 "Deleted selected config backup.",
                                             ));
                                         }
-                                        _ => {
-                                            coord_done.toast(tr(
-                                                loc,
-                                                "删除配置备份失败。",
-                                                "Failed deleting config backup.",
-                                            ));
+                                        Err(err) => {
+                                            let msg = match loc {
+                                                UiLocale::ZhCn => {
+                                                    format!("删除配置备份失败：{err}")
+                                                }
+                                                UiLocale::EnUs => {
+                                                    format!("Failed deleting config backup: {err}")
+                                                }
+                                            };
+                                            coord_done.toast(&msg);
                                         }
                                     },
                                 );
@@ -982,13 +1279,80 @@ pub(super) fn build_config_backups_card(
                 row.append(&btn_del);
                 lb.append(&row);
             }
-        })
+
+            if list.len() > INITIAL_BACKUP_CAP || capped_at_fetch {
+                let foot = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                let note_txt = if expanded {
+                    if loc.is_zh() {
+                        if capped_at_fetch {
+                            format!("已展开最新 {} 份（达到单次加载上限）。", list.len())
+                        } else {
+                            format!("已展开全部 {} 份历史备份。", list.len())
+                        }
+                    } else if capped_at_fetch {
+                        format!("Showing newest {} backups (fetch cap reached).", list.len())
+                    } else {
+                        format!("Showing all {} backups.", list.len())
+                    }
+                } else if loc.is_zh() {
+                    if capped_at_fetch {
+                        format!(
+                            "仅展示最新 {INITIAL_BACKUP_CAP} 份（至少 {} 份）。",
+                            list.len()
+                        )
+                    } else {
+                        format!(
+                            "仅展示最新 {INITIAL_BACKUP_CAP} 份（共 {} 份）。",
+                            list.len()
+                        )
+                    }
+                } else if capped_at_fetch {
+                    format!(
+                        "Showing latest {INITIAL_BACKUP_CAP} of {}+ backups.",
+                        list.len()
+                    )
+                } else {
+                    format!(
+                        "Showing latest {INITIAL_BACKUP_CAP} of {} backups.",
+                        list.len()
+                    )
+                };
+                let note = gtk4::Label::new(Some(&note_txt));
+                note.add_css_class("nyx-caption");
+                note.set_hexpand(true);
+                note.set_halign(gtk4::Align::Start);
+                foot.append(&note);
+                if list.len() > INITIAL_BACKUP_CAP {
+                    let toggle_btn = make_pill_button(
+                        if expanded {
+                            tr(loc, "收起列表", "Show Less")
+                        } else {
+                            tr(loc, "显示全部", "Show All")
+                        },
+                        false,
+                    );
+                    let sa = Rc::clone(&show_all_r);
+                    let sr = Rc::clone(&self_r);
+                    toggle_btn.connect_clicked(move |_| {
+                        sa.set(!sa.get());
+                        if let Some(f) = sr.borrow().as_ref().and_then(|w| w.upgrade()) {
+                            f();
+                        }
+                    });
+                    foot.append(&toggle_btn);
+                }
+                lb.append(&foot);
+            }
+        });
+        *self_render_slot.borrow_mut() = Some(Rc::downgrade(&render_rc));
+        render_rc
     };
 
     let trigger_load: Rc<dyn Fn(bool)> = {
         let rt = runtime.clone();
         let coord_l = coord.clone();
         let items_r = Rc::clone(&items_state);
+        let err_r = Rc::clone(&load_error);
         let probed_r = Rc::clone(&probed_once);
         let r_fn = Rc::clone(&render_fn);
         let btn_l = refresh_btn.clone();
@@ -996,6 +1360,7 @@ pub(super) fn build_config_backups_card(
         Rc::new(move |notify_toast: bool| {
             btn_l.set_sensitive(false);
             let items_done = Rc::clone(&items_r);
+            let err_done = Rc::clone(&err_r);
             let probed_done = Rc::clone(&probed_r);
             let r_done = Rc::clone(&r_fn);
             let btn_done = btn_l.clone();
@@ -1003,27 +1368,47 @@ pub(super) fn build_config_backups_card(
             coord_l.spawn_scoped(
                 &rt,
                 async move {
-                    tokio::task::spawn_blocking(|| list_all_config_backups(40))
+                    tokio::task::spawn_blocking(|| list_all_config_backups(MAX_FETCH_BACKUPS))
                         .await
-                        .unwrap_or_default()
+                        .map_err(|e| e.to_string())
                 },
-                move |items| {
+                move |res| {
                     btn_done.set_sensitive(true);
                     probed_done.set(true);
-                    *items_done.borrow_mut() = items;
-                    r_done();
-                    if notify_toast {
-                        coord_done.toast(tr(
-                            loc,
-                            "已刷新本地配置备份历史列表。",
-                            "Refreshed config backup archive.",
-                        ));
+                    match res {
+                        Ok(items) => {
+                            *err_done.borrow_mut() = None;
+                            *items_done.borrow_mut() = items;
+                            r_done();
+                            if notify_toast {
+                                coord_done.toast(tr(
+                                    loc,
+                                    "已刷新本地配置备份历史列表。",
+                                    "Refreshed config backup archive.",
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            *err_done.borrow_mut() = Some(err.clone());
+                            r_done();
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("刷新本地配置备份失败：{err}"),
+                                UiLocale::EnUs => format!("Failed refreshing backup archive: {err}"),
+                            };
+                            coord_done.toast(&msg);
+                        }
                     }
                 },
             );
         })
     };
     *trigger_slot.borrow_mut() = Some(Rc::clone(&trigger_load));
+    {
+        let slot_clear = Rc::clone(&trigger_slot);
+        card.connect_destroy(move |_| {
+            *slot_clear.borrow_mut() = None;
+        });
+    }
     {
         let tl_hook = Rc::clone(&trigger_load);
         *hooks.refresh_backup_archive.borrow_mut() = Some(Rc::new(move || tl_hook(false)));
@@ -1035,7 +1420,6 @@ pub(super) fn build_config_backups_card(
     }
     trigger_load(false);
 
-    let _ = &trigger_load;
     card
 }
 
@@ -1172,12 +1556,27 @@ pub(super) fn build_portable_bundle_card(
 
     let loaded_preview: Rc<RefCell<Option<PortableBundlePreview>>> = Rc::new(RefCell::new(None));
     let busy_flag = Rc::new(Cell::new(false));
+    let sync_bundle_buttons: Rc<dyn Fn()> = {
+        let exp_w = btn_export.clone();
+        let prv_w = btn_preview.clone();
+        let imp_w = btn_import.clone();
+        let busy_r = Rc::clone(&busy_flag);
+        let prev_r = Rc::clone(&loaded_preview);
+        let ro = runtime.read_only_mode;
+        Rc::new(move || {
+            let busy = busy_r.get();
+            exp_w.set_sensitive(!ro && !busy);
+            prv_w.set_sensitive(!busy);
+            imp_w.set_sensitive(!ro && !busy && prev_r.borrow().is_some());
+        })
+    };
 
     // Wire Export `.tar.gz` button via GTK FileDialog::save (defaulting to ~/Documents)
     {
         let rt = runtime.clone();
         let coord_e = coord.clone();
         let busy_r = Rc::clone(&busy_flag);
+        let sync_e = Rc::clone(&sync_bundle_buttons);
         let st_lbl = status_lbl.clone();
 
         btn_export.connect_clicked(move |btn| {
@@ -1200,13 +1599,16 @@ pub(super) fn build_portable_bundle_card(
                 dialog.set_initial_name(Some(fname));
             }
             let parent_win = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
-            let btn_w = btn.clone();
             let rt_c = rt.clone();
             let coord_c = coord_e.clone();
             let busy_c = Rc::clone(&busy_r);
+            let sync_c = Rc::clone(&sync_e);
             let st_c = st_lbl.clone();
 
             dialog.save(parent_win.as_ref(), gtk4::gio::Cancellable::NONE, move |res| {
+                if busy_c.get() {
+                    return;
+                }
                 let Ok(file) = res else {
                     return;
                 };
@@ -1222,7 +1624,7 @@ pub(super) fn build_portable_bundle_card(
                 }
 
                 busy_c.set(true);
-                btn_w.set_sensitive(false);
+                sync_c();
                 st_c.remove_css_class("error");
                 st_c.set_text(tr(
                     loc,
@@ -1230,25 +1632,25 @@ pub(super) fn build_portable_bundle_card(
                     "Collecting portable configs and building .tar.gz archive...",
                 ));
 
-                let btn_done = btn_w.clone();
                 let busy_done = Rc::clone(&busy_c);
+                let sync_done = Rc::clone(&sync_c);
                 let st_done = st_c.clone();
                 let coord_done = coord_c.clone();
-                let ro = rt_c.read_only_mode;
 
                 coord_c.spawn_scoped(
                     &rt_c,
                     async move { export_portable_bundle(&dest_path).await },
                     move |exp_res| {
                         busy_done.set(false);
-                        btn_done.set_sensitive(!ro);
+                        sync_done();
                         match exp_res {
                             Ok(outcome) => {
                                 let size_txt = format_bytes_compact(outcome.archive_bytes);
                                 let fcnt = outcome.manifest.files.len();
                                 let msg = if loc.is_zh() {
                                     format!(
-                                        "导出成功：已打包 {fcnt} 份可移植配置（归档体积 {size_txt}）。"
+                                        "导出成功：已打包 {fcnt} 份可移植配置（归档体积 {size_txt}），保存至 {}。",
+                                        outcome.archive_path.display()
                                     )
                                 } else {
                                     format!(
@@ -1281,13 +1683,13 @@ pub(super) fn build_portable_bundle_card(
         let rt = runtime.clone();
         let coord_p = coord.clone();
         let busy_r = Rc::clone(&busy_flag);
+        let sync_p = Rc::clone(&sync_bundle_buttons);
         let prev_r = Rc::clone(&loaded_preview);
         let st_lbl = status_lbl.clone();
         let pp = preview_panel;
         let ppl = prev_path_lbl;
         let pcb = prev_count_badge;
         let plb = prev_list_box;
-        let imp_w = btn_import.clone();
 
         btn_preview.connect_clicked(move |btn| {
             if busy_r.get() {
@@ -1318,19 +1720,21 @@ pub(super) fn build_portable_bundle_card(
                 dialog.set_initial_folder(Some(&gtk4::gio::File::for_path(def_dir)));
             }
             let parent_win = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
-            let btn_w = btn.clone();
             let rt_c = rt.clone();
             let coord_c = coord_p.clone();
             let busy_c = Rc::clone(&busy_r);
+            let sync_c = Rc::clone(&sync_p);
             let prev_c = Rc::clone(&prev_r);
             let st_c = st_lbl.clone();
             let pp_c = pp.clone();
             let ppl_c = ppl.clone();
             let pcb_c = pcb.clone();
             let plb_c = plb.clone();
-            let imp_c = imp_w.clone();
 
             dialog.open(parent_win.as_ref(), gtk4::gio::Cancellable::NONE, move |res| {
+                if busy_c.get() {
+                    return;
+                }
                 let Ok(file) = res else {
                     return;
                 };
@@ -1338,8 +1742,7 @@ pub(super) fn build_portable_bundle_card(
                     return;
                 };
                 busy_c.set(true);
-                btn_w.set_sensitive(false);
-                imp_c.set_sensitive(false);
+                sync_c();
                 st_c.remove_css_class("error");
                 st_c.set_text(tr(
                     loc,
@@ -1347,24 +1750,21 @@ pub(super) fn build_portable_bundle_card(
                     "Running tar-slip safety audit and inspecting bundle manifest...",
                 ));
 
-                let btn_done = btn_w.clone();
                 let busy_done = Rc::clone(&busy_c);
+                let sync_done = Rc::clone(&sync_c);
                 let prev_done = Rc::clone(&prev_c);
                 let st_done = st_c.clone();
                 let pp_done = pp_c.clone();
                 let ppl_done = ppl_c.clone();
                 let pcb_done = pcb_c.clone();
                 let plb_done = plb_c.clone();
-                let imp_done = imp_c.clone();
                 let coord_done = coord_c.clone();
-                let ro = rt_c.read_only_mode;
 
                 coord_c.spawn_scoped(
                     &rt_c,
                     async move { preview_portable_bundle(&archive_path).await },
                     move |res| {
                         busy_done.set(false);
-                        btn_done.set_sensitive(true);
                         clear_box_children(&plb_done);
 
                         match res {
@@ -1425,7 +1825,7 @@ pub(super) fn build_portable_bundle_card(
 
                                 *prev_done.borrow_mut() = Some(preview);
                                 pp_done.set_visible(true);
-                                imp_done.set_sensitive(!ro);
+                                sync_done();
                                 st_done.remove_css_class("error");
                                 st_done.set_text(&summary);
                                 coord_done.toast(&summary);
@@ -1433,7 +1833,7 @@ pub(super) fn build_portable_bundle_card(
                             Err(err) => {
                                 *prev_done.borrow_mut() = None;
                                 pp_done.set_visible(false);
-                                imp_done.set_sensitive(false);
+                                sync_done();
                                 st_done.add_css_class("error");
                                 let msg = match loc {
                                     UiLocale::ZhCn => {
@@ -1459,10 +1859,9 @@ pub(super) fn build_portable_bundle_card(
         let coord_i = coord.clone();
         let hooks_i = hooks.clone();
         let busy_r = Rc::clone(&busy_flag);
+        let sync_i = sync_bundle_buttons;
         let prev_r = Rc::clone(&loaded_preview);
         let st_lbl = status_lbl;
-        let btn_exp = btn_export;
-        let btn_prv = btn_preview;
 
         btn_import.connect_clicked(move |btn| {
             if rt.read_only_mode || busy_r.get() {
@@ -1488,14 +1887,12 @@ pub(super) fn build_portable_bundle_card(
                 )
             };
 
-            let btn_w = btn.clone();
             let rt_run = rt.clone();
             let coord_run = coord_i.clone();
             let hooks_run = hooks_i.clone();
             let busy_run = Rc::clone(&busy_r);
+            let sync_run = Rc::clone(&sync_i);
             let st_run = st_lbl.clone();
-            let exp_run = btn_exp.clone();
-            let prv_run = btn_prv.clone();
             let archive_path = preview.archive_path.clone();
 
             confirm_destructive(
@@ -1504,10 +1901,11 @@ pub(super) fn build_portable_bundle_card(
                 &body,
                 tr(loc, "校验并导入", "Validate & Import"),
                 move || {
+                    if busy_run.get() {
+                        return;
+                    }
                     busy_run.set(true);
-                    btn_w.set_sensitive(false);
-                    exp_run.set_sensitive(false);
-                    prv_run.set_sensitive(false);
+                    sync_run();
                     st_run.remove_css_class("error");
                     st_run.set_text(tr(
                         loc,
@@ -1515,10 +1913,8 @@ pub(super) fn build_portable_bundle_card(
                         "Validating KDL in 0700 stage, backing up local configs, and importing atomically...",
                     ));
 
-                    let btn_done = btn_w.clone();
-                    let exp_done = exp_run.clone();
-                    let prv_done = prv_run.clone();
                     let busy_done = Rc::clone(&busy_run);
+                    let sync_done = Rc::clone(&sync_run);
                     let st_done = st_run.clone();
                     let coord_done = coord_run.clone();
                     let hooks_done = hooks_run.clone();
@@ -1529,25 +1925,27 @@ pub(super) fn build_portable_bundle_card(
                         &rt_run,
                         async move {
                             let res = import_portable_bundle_transactional(&archive_path).await;
-                            if res.is_ok()
+                            let reload_err = if res.is_ok()
                                 && let Some(client) = niri_c
                             {
-                                let _ = client
+                                client
                                     .action(NiriAction::LoadConfigFile { path: None })
-                                    .await;
-                            }
+                                    .await
+                                    .err()
+                                    .map(|e| e.to_string())
+                            } else {
+                                None
+                            };
                             let disk_state = load_user_desktop_state();
                             let app_file =
                                 AppearanceConfigFile::load_from(&AppearanceConfigFile::default_path());
                             let lang_file =
                                 LanguageConfigFile::load_from(&LanguageConfigFile::default_path());
-                            (res, disk_state, app_file, lang_file)
+                            (res, reload_err, disk_state, app_file, lang_file)
                         },
-                        move |(res, disk_state, app_file, lang_file)| {
+                        move |(res, reload_err, disk_state, app_file, lang_file)| {
                             busy_done.set(false);
-                            btn_done.set_sensitive(!rt_done.read_only_mode);
-                            exp_done.set_sensitive(!rt_done.read_only_mode);
-                            prv_done.set_sensitive(true);
+                            sync_done();
 
                             match res {
                                 Ok(outcome) => {
@@ -1587,16 +1985,22 @@ pub(super) fn build_portable_bundle_card(
 
                                     let cnt = outcome.imported_files.len();
                                     let baks = outcome.backup_count;
+                                    let suffix =
+                                        format_reload_warning_suffix(reload_err.as_deref(), loc);
                                     let msg = if loc.is_zh() {
                                         format!(
-                                            "事务性导入成功：已恢复 {cnt} 份可移植配置，并自动备份了 {baks} 份原有文件。"
+                                            "事务性导入成功：已恢复 {cnt} 份可移植配置，并自动备份了 {baks} 份原有文件{suffix}。"
                                         )
                                     } else {
                                         format!(
-                                            "Transactional import complete: restored {cnt} portable files and backed up {baks} existing files."
+                                            "Transactional import complete: restored {cnt} portable files and backed up {baks} existing files{suffix}."
                                         )
                                     };
-                                    st_done.remove_css_class("error");
+                                    if reload_err.is_some() {
+                                        st_done.add_css_class("error");
+                                    } else {
+                                        st_done.remove_css_class("error");
+                                    }
                                     st_done.set_text(&msg);
                                     coord_done.toast(&msg);
                                 }
@@ -1659,5 +2063,45 @@ mod tests {
                 validate_single_language_copy(loc, static_copy).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn snapshot_delete_guard_rejects_traversal_symlinks_and_escapes() {
+        let base = std::env::temp_dir().join(format!(
+            "selandia-snap-guard-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let state_root = base.join("state");
+        let snaps_root = state_root.join("recovery-snapshots");
+        let valid_snap = snaps_root.join("manual-01");
+        let outside_dir = base.join("outside-dir");
+        std::fs::create_dir_all(&valid_snap).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        // Reject traversal / invalid IDs
+        assert!(validate_and_delete_snapshot_dir(&state_root, "../outside-dir", &outside_dir).is_err());
+        assert!(validate_and_delete_snapshot_dir(&state_root, "a/b", &valid_snap).is_err());
+        assert!(validate_and_delete_snapshot_dir(&state_root, "", &valid_snap).is_err());
+        // Reject mismatched directory name
+        assert!(validate_and_delete_snapshot_dir(&state_root, "other-id", &valid_snap).is_err());
+        // Reject directory outside `recovery-snapshots`
+        assert!(validate_and_delete_snapshot_dir(&state_root, "outside-dir", &outside_dir).is_err());
+
+        // Reject symlink pointing outside `recovery-snapshots`
+        #[cfg(unix)]
+        {
+            let link_snap = snaps_root.join("link-01");
+            std::os::unix::fs::symlink(&outside_dir, &link_snap).unwrap();
+            assert!(validate_and_delete_snapshot_dir(&state_root, "link-01", &link_snap).is_err());
+            assert!(outside_dir.is_dir());
+            let _ = std::fs::remove_file(&link_snap);
+        }
+
+        // Accept legitimate child directory under `<state_root>/recovery-snapshots/<id>`
+        assert!(validate_and_delete_snapshot_dir(&state_root, "manual-01", &valid_snap).is_ok());
+        assert!(!valid_snap.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

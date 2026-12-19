@@ -42,6 +42,16 @@ use crate::runtime::{StudioInitialData, StudioRuntime};
 
 pub(super) type RefreshHistoryHook = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
+/// Disable focus on internal `GtkFlowBoxChild` wrappers so Tab moves directly to controls
+/// inside each child (no double Tab stop per item).
+pub(super) fn set_flow_children_unfocusable(flow: &gtk4::FlowBox) {
+    let mut child = flow.first_child();
+    while let Some(w) = child {
+        w.set_focusable(false);
+        child = w.next_sibling();
+    }
+}
+
 fn subtab_labels(loc: UiLocale) -> [(&'static str, &'static str, &'static str); 3] {
     [
         (
