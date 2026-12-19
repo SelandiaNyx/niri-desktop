@@ -10,6 +10,8 @@
 //!   Peripheral Batteries card, and Studio network/peripheral deep-jumps.
 //! - [`power_theme`]: Header (`Selandia Nyx`, uptime, wallpaper, Studio, Lock, Power), DND,
 //!   Stay Awake, Performance summary/`Auto`, 4-stage `PerfMode` pills, and live Archetype/Polarity.
+//! - [`focus_timer`]: Compact collapsible Pomodoro / Deep Work / 20-20-20 Eye-Break capsule
+//!   using pure `Instant`-based state surviving `unrealize` with zero timers when stopped/paused.
 //! - [`media_telemetry`]: MPRIS media player controls, live CPU/GPU/RAM metrics, on-demand Cairo
 //!   CPU/GPU waveforms, and Studio telemetry deep-jump.
 //! - `tests`: Offscreen GTK4 + Cairo unit tests verifying API parity, deep-jumps, and copy purity.
@@ -19,6 +21,7 @@
 
 mod audio_brightness;
 mod connectivity;
+mod focus_timer;
 mod media_telemetry;
 mod per_app_mixer;
 mod power_theme;
@@ -37,6 +40,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use audio_brightness::AudioBrightnessSection;
 use connectivity::ConnectivitySection;
+use focus_timer::FocusTimerSection;
 use media_telemetry::MediaTelemetrySection;
 use power_theme::{DeckHeader, PowerThemeSection};
 
@@ -57,6 +61,7 @@ pub struct QuickDeckSurface {
     audio_brightness: AudioBrightnessSection,
     connectivity: ConnectivitySection,
     power_theme: PowerThemeSection,
+    focus_timer: FocusTimerSection,
     media_telemetry: MediaTelemetrySection,
     pending_focus: Rc<Cell<bool>>,
 }
@@ -121,6 +126,9 @@ impl QuickDeckSurface {
         let power_theme =
             PowerThemeSection::build(model, &bento_grid, sub_gap, jump_icon, &ui_tx);
 
+        let focus_timer = FocusTimerSection::build(model, &ui_tx);
+        let media_telemetry = MediaTelemetrySection::build(model, gap, jump_icon, &ui_tx);
+
         // Accordion wiring: opening one inline drawer collapses the others and refreshes on demand
         wire_accordion_button(
             &audio_brightness.sink_expand_btn,
@@ -129,6 +137,7 @@ impl QuickDeckSurface {
                 (&audio_brightness.per_app_mixer.revealer, &audio_brightness.per_app_mixer.expand_btn),
                 (&connectivity.wifi_revealer, &connectivity.wifi_expand_btn),
                 (&connectivity.bt_revealer, &connectivity.bt_expand_btn),
+                (&focus_timer.controls_revealer, &focus_timer.expand_btn),
             ],
             None,
             false,
@@ -140,6 +149,7 @@ impl QuickDeckSurface {
                 (&audio_brightness.sink_revealer, &audio_brightness.sink_expand_btn),
                 (&connectivity.wifi_revealer, &connectivity.wifi_expand_btn),
                 (&connectivity.bt_revealer, &connectivity.bt_expand_btn),
+                (&focus_timer.controls_revealer, &focus_timer.expand_btn),
             ],
             None,
             true,
@@ -151,6 +161,7 @@ impl QuickDeckSurface {
                 (&audio_brightness.sink_revealer, &audio_brightness.sink_expand_btn),
                 (&audio_brightness.per_app_mixer.revealer, &audio_brightness.per_app_mixer.expand_btn),
                 (&connectivity.bt_revealer, &connectivity.bt_expand_btn),
+                (&focus_timer.controls_revealer, &focus_timer.expand_btn),
             ],
             Some((ui_tx.clone(), UiEvent::RefreshWifiScan)),
             false,
@@ -162,8 +173,21 @@ impl QuickDeckSurface {
                 (&audio_brightness.sink_revealer, &audio_brightness.sink_expand_btn),
                 (&audio_brightness.per_app_mixer.revealer, &audio_brightness.per_app_mixer.expand_btn),
                 (&connectivity.wifi_revealer, &connectivity.wifi_expand_btn),
+                (&focus_timer.controls_revealer, &focus_timer.expand_btn),
             ],
             Some((ui_tx.clone(), UiEvent::RefreshBluetooth)),
+            false,
+        );
+        wire_accordion_button(
+            &focus_timer.expand_btn,
+            &focus_timer.controls_revealer,
+            [
+                (&audio_brightness.sink_revealer, &audio_brightness.sink_expand_btn),
+                (&audio_brightness.per_app_mixer.revealer, &audio_brightness.per_app_mixer.expand_btn),
+                (&connectivity.wifi_revealer, &connectivity.wifi_expand_btn),
+                (&connectivity.bt_revealer, &connectivity.bt_expand_btn),
+            ],
+            None,
             false,
         );
 
@@ -173,10 +197,11 @@ impl QuickDeckSurface {
         card.append(&connectivity.wireless_card);
         card.append(&power_theme.perf_strip);
 
-        let media_telemetry = MediaTelemetrySection::build(model, gap, jump_icon, &ui_tx);
         card.append(&media_telemetry.mpris_card);
+        card.append(&focus_timer.card);
         card.append(&media_telemetry.tele_card);
 
+        focus_timer.bind_window_lifecycle(&window);
         media_telemetry.bind_window_lifecycle(&window, &ui_tx);
 
         let outer_scroll = gtk4::ScrolledWindow::builder()
@@ -244,12 +269,25 @@ impl QuickDeckSurface {
                 media_telemetry.mpris_next_btn.clone().upcast(),
                 media_telemetry.mpris_player_btn.clone().upcast(),
             ],
+            vec![
+                focus_timer.preset_cycle_btn.clone().upcast(),
+                focus_timer.play_pause_btn.clone().upcast(),
+                focus_timer.expand_btn.clone().upcast(),
+            ],
+            vec![
+                focus_timer.preset_btns[0].clone().upcast(),
+                focus_timer.preset_btns[1].clone().upcast(),
+                focus_timer.preset_btns[2].clone().upcast(),
+                focus_timer.skip_btn.clone().upcast(),
+                focus_timer.reset_btn.clone().upcast(),
+            ],
         ];
         install_deck_keyboard_controller(
             &window,
             &card,
             &audio_brightness,
             &connectivity,
+            &focus_timer,
             horizontal_rows,
             ui_tx,
         );
@@ -264,6 +302,7 @@ impl QuickDeckSurface {
             audio_brightness,
             connectivity,
             power_theme,
+            focus_timer,
             media_telemetry,
             pending_focus,
         };
@@ -329,6 +368,8 @@ impl QuickDeckSurface {
             .set_reduced_motion(model.theme.reduced_motion);
         self.connectivity
             .set_reduced_motion(model.theme.reduced_motion);
+        self.focus_timer
+            .set_reduced_motion(model.theme.reduced_motion);
         anchor_flyout_for_kind(&self.window, model.snapshot.rail_edge, FlyoutKind::QuickDeck);
     }
 
@@ -359,6 +400,7 @@ impl QuickDeckSurface {
         self.audio_brightness.sync_from_model(model);
         self.connectivity.sync_from_model(model);
         self.power_theme.sync_from_model(model);
+        self.focus_timer.sync_from_model(model);
         self.media_telemetry.sync_from_model(model);
     }
 
@@ -367,6 +409,7 @@ impl QuickDeckSurface {
         self.audio_brightness.set_apps_expanded(false);
         self.connectivity.set_wifi_expanded(false);
         self.connectivity.set_bt_expanded(false);
+        self.focus_timer.set_expanded(false);
     }
 
     pub fn handle_synthetic_key(&self, keyval: u32) -> bool {
@@ -464,7 +507,7 @@ pub(super) fn build_studio_jump_button(
 fn wire_accordion_button(
     btn: &gtk4::Button,
     own_rev: &gtk4::Revealer,
-    others: [(&gtk4::Revealer, &gtk4::Button); 3],
+    others: [(&gtk4::Revealer, &gtk4::Button); 4],
     on_open_event: Option<(UnboundedSender<UiEvent>, UiEvent)>,
     own_is_text_chip: bool,
 ) {
@@ -476,6 +519,8 @@ fn wire_accordion_button(
     let o1_btn = others[1].1.clone();
     let o2_rev = others[2].0.clone();
     let o2_btn = others[2].1.clone();
+    let o3_rev = others[3].0.clone();
+    let o3_btn = others[3].1.clone();
     btn.connect_clicked(move |_| {
         let next = !own_ref.reveals_child();
         if own_is_text_chip {
@@ -486,7 +531,12 @@ fn wire_accordion_button(
             apply_expander_pair(&own_ref, &btn_ref, next);
         }
         if next {
-            for (r, b) in [(&o0_rev, &o0_btn), (&o1_rev, &o1_btn), (&o2_rev, &o2_btn)] {
+            for (r, b) in [
+                (&o0_rev, &o0_btn),
+                (&o1_rev, &o1_btn),
+                (&o2_rev, &o2_btn),
+                (&o3_rev, &o3_btn),
+            ] {
                 if b.has_css_class("nyx-chip") {
                     r.set_reveal_child(false);
                     b.update_state(&[gtk4::accessible::State::Expanded(Some(false))]);
@@ -507,6 +557,7 @@ fn install_deck_keyboard_controller(
     card: &gtk4::Box,
     audio_brightness: &AudioBrightnessSection,
     connectivity: &ConnectivitySection,
+    focus_timer: &FocusTimerSection,
     horizontal_rows: Vec<Vec<gtk4::Widget>>,
     ui_tx: UnboundedSender<UiEvent>,
 ) {
@@ -522,6 +573,8 @@ fn install_deck_keyboard_controller(
     let wifi_btn = connectivity.wifi_expand_btn.clone();
     let bt_rev = connectivity.bt_revealer.clone();
     let bt_btn = connectivity.bt_expand_btn.clone();
+    let focus_rev = focus_timer.controls_revealer.clone();
+    let focus_btn = focus_timer.expand_btn.clone();
 
     let key_ctrl = gtk4::EventControllerKey::new();
     key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -543,6 +596,9 @@ fn install_deck_keyboard_controller(
             } else if bt_rev.reveals_child() {
                 apply_expander_pair(&bt_rev, &bt_btn, false);
                 Some(bt_btn.clone())
+            } else if focus_rev.reveals_child() {
+                apply_expander_pair(&focus_rev, &focus_btn, false);
+                Some(focus_btn.clone())
             } else {
                 None
             };
