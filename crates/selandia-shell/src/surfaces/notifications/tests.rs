@@ -615,3 +615,59 @@ fn drawer_reuses_unchanged_cards_groups_stacks_and_handles_number_shortcuts() {
         }
     });
 }
+
+#[test]
+fn adversarial_120x_16kib_otp_and_grouping_completes_under_5ms() {
+    use std::time::Instant;
+
+    let toxic_chunk =
+        "<b>unclosed<&<span foreground='bad'>夜序猫娘通知洪泛测试🧪👨‍👩‍👧‍👦\u{202e}<script>x</script></i> ";
+    let mut big_16kib_body = String::with_capacity(16_800);
+    while big_16kib_body.len() < 16_384 {
+        big_16kib_body.push_str(toxic_chunk);
+    }
+
+    // Verify bounded head+tail OTP scanning still extracts codes at both ends of >16 KiB bodies.
+    let head_otp = format!("您的验证码是 482913。{big_16kib_body}");
+    let tail_otp = format!("{big_16kib_body} Your 2FA code is 918273.");
+    assert_eq!(extract_otp_code("安全验证", &head_otp).as_deref(), Some("482913"));
+    assert_eq!(extract_otp_code("Auth Alert", &tail_otp).as_deref(), Some("918273"));
+
+    // Verify a 16 KiB unbroken non-whitespace payload never triggers O(N^2) scanning.
+    let unbroken = "x".repeat(16_384);
+    assert_eq!(extract_otp_code("notice", &unbroken), None);
+
+    let rows: Vec<NotificationRow> = (0..120_i64)
+        .map(|i| NotificationRow {
+            id: i + 1,
+            external_id: Some((i + 1) as u32),
+            app_name: format!("selandia-monkey-{}", i % 6),
+            app_icon: "dialog-information-symbolic".to_string(),
+            summary: format!("<b>未闭合标签<& #{i} 🧪🔥🐱 👩‍🔬🏳️‍🌈"),
+            body: big_16kib_body.clone(),
+            category: "test".to_string(),
+            urgency: (i % 3) as u8,
+            actions: vec![("default".to_string(), "打开".to_string())],
+            timestamp_ms: 1_700_000_000_000 + i,
+            read: false,
+        })
+        .collect();
+
+    let started = Instant::now();
+    let mut extracted = 0usize;
+    for row in &rows {
+        if extract_otp_code(&row.summary, &row.body).is_some() {
+            extracted += 1;
+        }
+    }
+    let groups = group_notifications_by_app(&rows);
+    let elapsed = started.elapsed();
+
+    assert_eq!(extracted, 0);
+    assert_eq!(groups.len(), 6);
+    assert!(
+        elapsed.as_millis() < 5,
+        "120x 16 KiB adversarial OTP + grouping took {} us (expected < 5000 us)",
+        elapsed.as_micros()
+    );
+}

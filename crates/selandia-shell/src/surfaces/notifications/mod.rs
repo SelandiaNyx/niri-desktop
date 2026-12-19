@@ -1819,6 +1819,8 @@ fn build_group_header_widget(
     }
     app_lbl.set_hexpand(true);
     app_lbl.set_halign(gtk4::Align::Start);
+    app_lbl.set_width_chars(1);
+    app_lbl.set_max_width_chars(24);
     app_lbl.set_ellipsize(pango::EllipsizeMode::End);
 
     let badge_text = format_group_badge(loc, group.unread_count, group.items.len());
@@ -1957,6 +1959,8 @@ fn build_notification_card_widget(
     }
     app_lbl.set_hexpand(true);
     app_lbl.set_halign(gtk4::Align::Start);
+    app_lbl.set_width_chars(1);
+    app_lbl.set_max_width_chars(24);
     app_lbl.set_ellipsize(pango::EllipsizeMode::End);
 
     let time_str = if notif.timestamp_ms > 0

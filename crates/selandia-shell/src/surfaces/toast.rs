@@ -74,6 +74,7 @@ impl ToastOverlaySurface {
         }
 
         let stack_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        stack_box.set_size_request(360, -1);
         stack_box.set_margin_top(8);
         stack_box.set_margin_bottom(8);
         stack_box.set_margin_start(8);
@@ -97,10 +98,11 @@ impl ToastOverlaySurface {
             window.add_controller(motion);
         }
 
+        let items = Rc::new(RefCell::new(VecDeque::with_capacity(MAX_VISIBLE_TOASTS)));
         Self {
             window,
             stack_box,
-            items: Rc::new(RefCell::new(VecDeque::with_capacity(MAX_VISIBLE_TOASTS))),
+            items,
             rendered_cards: Rc::new(RefCell::new(HashMap::new())),
             locale: Rc::new(Cell::new(loc)),
             ephemeral,
@@ -150,7 +152,7 @@ impl ToastOverlaySurface {
                 db_id: -1,
                 external_id: 0,
                 app_name: "Selandia".to_string(),
-                summary: "预热 🧪👨‍👩‍👧‍👦 🏳️‍🌈".to_string(),
+                summary: "预热 🧪🔥🐱👨‍👩‍👧‍👦 👩‍🔬🏳️‍🌈".to_string(),
                 body: "Warmup CJK & Emoji ZWJ layout".to_string(),
                 urgency: 1,
                 actions: vec![("default".to_string(), "Open".to_string())],
@@ -486,6 +488,8 @@ fn build_toast_card(
         card.add_css_class("critical");
     }
     card.set_size_request(360, -1);
+    card.set_hexpand(false);
+    card.set_halign(gtk4::Align::End);
 
     let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let app_lbl = gtk4::Label::new(Some(if item.app_name.is_empty() {
@@ -499,6 +503,8 @@ fn build_toast_card(
     }
     app_lbl.set_hexpand(true);
     app_lbl.set_halign(gtk4::Align::Start);
+    app_lbl.set_width_chars(1);
+    app_lbl.set_max_width_chars(24);
     app_lbl.set_ellipsize(pango::EllipsizeMode::End);
 
     let close_btn = gtk4::Button::from_icon_name("window-close-symbolic");
@@ -525,12 +531,17 @@ fn build_toast_card(
     card.append(&top);
 
     if !item.summary.is_empty() {
-        let sum = gtk4::Label::new(Some(&item.summary));
+        let sum_snip: String = item.summary.chars().take(120).collect();
+        let sum = gtk4::Label::new(Some(&sum_snip));
         sum.add_css_class("nyx-toast-title");
         sum.add_css_class("nyx-user-content");
         sum.set_use_markup(false);
         sum.set_wrap(true);
         sum.set_wrap_mode(pango::WrapMode::WordChar);
+        sum.set_width_chars(1);
+        sum.set_max_width_chars(34);
+        sum.set_lines(2);
+        sum.set_ellipsize(pango::EllipsizeMode::End);
         sum.set_xalign(0.0);
         card.append(&sum);
     }
@@ -543,6 +554,10 @@ fn build_toast_card(
         body.add_css_class("nyx-user-content");
         body.set_wrap(true);
         body.set_wrap_mode(pango::WrapMode::WordChar);
+        body.set_width_chars(1);
+        body.set_max_width_chars(42);
+        body.set_lines(3);
+        body.set_ellipsize(pango::EllipsizeMode::End);
         body.set_xalign(0.0);
         card.append(&body);
     }
@@ -556,13 +571,14 @@ fn build_toast_card(
             act_row.append(&otp_btn);
         }
         for (k, lbl) in item.actions.iter().take(3) {
-            let b = gtk4::Button::with_label(lbl);
+            let act_snip: String = lbl.chars().take(32).collect();
+            let b = gtk4::Button::with_label(&act_snip);
             b.add_css_class("nyx-action-btn");
             b.add_css_class("nyx-user-content");
             b.set_focusable(false);
             b.set_cursor_from_name(Some("pointer"));
-            b.set_tooltip_text(Some(lbl));
-            b.update_property(&[gtk4::accessible::Property::Label(lbl)]);
+            b.set_tooltip_text(Some(&act_snip));
+            b.update_property(&[gtk4::accessible::Property::Label(&act_snip)]);
             let db_id = item.db_id;
             let ext_id = item.external_id;
             let key_str = k.clone();
