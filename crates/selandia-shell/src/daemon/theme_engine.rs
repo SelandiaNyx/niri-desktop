@@ -21,14 +21,17 @@
 //!   `edge_changed` / `locale_changed` updates flush immediately.
 //! - When `model.ephemeral` is `true`, host `~/.config/selandia-niri/` files are never touched.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::cell::{Cell, RefCell};
+use std::fs;
+use std::path::Path;
+use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use selandia_design::{
-    ColorMode, CornerProfile, DynamicThemeRequest, DynamicVariant, EyeCareMode, Rgb,
-    default_preset, find_preset, generate_shell_gtk4_css, parse_dynamic_preset_id,
-    resolve_dynamic_theme_pair, resolve_opacity_override, tr,
+    ColorMode, CornerProfile, DayNightSchedule, DynamicThemeRequest, DynamicVariant, EyeCareMode,
+    Rgb, default_preset, default_schedule_path, evaluate_schedule, find_preset,
+    generate_shell_gtk4_css, load_day_night_schedule, parse_dynamic_preset_id,
+    resolve_dynamic_theme_pair, resolve_opacity_override, tr, utc_minute_and_doy_from_unix,
 };
 use selandia_ipc::{DaemonEvent, DockEdge, OsdPayload, RailStyle, UiLocale};
 use selandia_sys::{AppearanceConfigFile, LanguageConfigFile, load_user_desktop_state};
@@ -116,6 +119,299 @@ pub(crate) fn trim_allocator_memory() {
     unsafe {
         let _ = libc::malloc_trim(0);
     }
+}
+
+/// Fault-isolated state machine evaluating [`DayNightSchedule`] on local clock ticks with a
+/// manual-override latch that suppresses fighting the user until the next sunrise/sunset or
+/// clock boundary flips the scheduled polarity.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DayNightSchedulerState {
+    schedule: DayNightSchedule,
+    last_auto_target: Option<ColorMode>,
+    /// When `Some(window_mode)`, the user manually overrode polarity while inside a scheduled
+    /// window whose target was `window_mode`. Auto-clears as soon as `evaluate_schedule` reports
+    /// a different target mode (crossing the next sunrise/sunset or fixed-clock boundary).
+    override_latched_window: Option<ColorMode>,
+    last_file_mtime: Option<SystemTime>,
+    file_seen: bool,
+}
+
+impl DayNightSchedulerState {
+    /// Whether an active (non-`Off`) schedule requires a periodic local-clock timer.
+    pub(crate) const fn is_active(&self) -> bool {
+        !matches!(self.schedule, DayNightSchedule::Off)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn schedule(&self) -> DayNightSchedule {
+        self.schedule
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn override_latched_window(&self) -> Option<ColorMode> {
+        self.override_latched_window
+    }
+
+    /// Replace the active schedule. Any change clears the previous manual-override latch so the
+    /// newly saved schedule takes effect deterministically.
+    pub(crate) fn set_schedule(&mut self, next: DayNightSchedule) {
+        if next != self.schedule {
+            self.schedule = next;
+            self.last_auto_target = None;
+            self.override_latched_window = None;
+        }
+    }
+
+    /// Check `path` metadata and reload only when the file's mtime changes (or when the file
+    /// appears/disappears). Missing, symlinked, oversized, or corrupt files safely degrade to `Off`.
+    pub(crate) fn sync_from_disk(&mut self, path: &Path) -> bool {
+        let meta = fs::symlink_metadata(path).ok();
+        let Some(m) = meta else {
+            let changed = self.file_seen || self.is_active();
+            self.file_seen = false;
+            self.last_file_mtime = None;
+            self.set_schedule(DayNightSchedule::Off);
+            return changed;
+        };
+        if !m.file_type().is_file() {
+            let changed = self.is_active();
+            self.last_file_mtime = None;
+            self.set_schedule(DayNightSchedule::Off);
+            return changed;
+        }
+        let mtime = m.modified().ok();
+        if self.file_seen && mtime.is_some() && mtime == self.last_file_mtime {
+            return false;
+        }
+        self.file_seen = true;
+        self.last_file_mtime = mtime;
+        let next = load_day_night_schedule(path);
+        let changed = next != self.schedule;
+        self.set_schedule(next);
+        changed
+    }
+
+    /// Evaluate the schedule at `(minute_of_day, day_of_year)` against `current_dark`.
+    /// Returns `Some(target_dark)` only when an automatic polarity transition should be applied.
+    pub(crate) fn evaluate(
+        &mut self,
+        minute_of_day: u16,
+        day_of_year: u16,
+        current_dark: bool,
+    ) -> Option<bool> {
+        let ev = evaluate_schedule(&self.schedule, minute_of_day, day_of_year);
+        let Some(target) = ev.target_mode else {
+            self.last_auto_target = None;
+            self.override_latched_window = None;
+            return None;
+        };
+
+        if let Some(latched_window) = self.override_latched_window {
+            if target == latched_window {
+                // Still inside the window the user manually overrode — never fight them.
+                return None;
+            }
+            // Boundary crossed (sunrise/sunset or fixed clock edge): auto-clear the latch.
+            self.override_latched_window = None;
+        }
+
+        self.last_auto_target = Some(target);
+        let target_dark = target.is_dark();
+        (target_dark != current_dark).then_some(target_dark)
+    }
+
+    /// Record a user-initiated Dark/Light switch so the scheduler latches the current scheduled
+    /// window when the user diverges from it, or clears the latch if they switch back in line.
+    pub(crate) fn record_manual_polarity_change(
+        &mut self,
+        minute_of_day: u16,
+        day_of_year: u16,
+        new_dark: bool,
+    ) {
+        let Some(target) = evaluate_schedule(&self.schedule, minute_of_day, day_of_year).target_mode
+        else {
+            self.override_latched_window = None;
+            return;
+        };
+        if target.is_dark() != new_dark {
+            self.override_latched_window = Some(target);
+        } else {
+            self.override_latched_window = None;
+        }
+    }
+}
+
+/// Zero-subprocess local `(minute_of_day, day_of_year)` via GLib with pure-Rust UTC fallback.
+pub(crate) fn current_local_minute_and_doy() -> (u16, u16) {
+    if let Ok(dt) = glib::DateTime::now_local() {
+        let minute = (dt.hour().clamp(0, 23) as u16) * 60 + (dt.minute().clamp(0, 59) as u16);
+        let doy = (dt.day_of_year().clamp(1, 366)) as u16;
+        return (minute, doy);
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    utc_minute_and_doy_from_unix(secs)
+}
+
+struct SolarSchedulerSlot {
+    state: DayNightSchedulerState,
+    timer: Option<glib::SourceId>,
+    coord: Weak<RefCell<ShellCoordinator>>,
+    ephemeral: bool,
+}
+
+thread_local! {
+    static SOLAR_SCHEDULER: RefCell<Option<SolarSchedulerSlot>> = const { RefCell::new(None) };
+    static APPLYING_SOLAR_TICK: Cell<bool> = const { Cell::new(false) };
+}
+
+fn arm_or_cancel_solar_timer_locked(slot: &mut SolarSchedulerSlot) {
+    if slot.ephemeral || !slot.state.is_active() {
+        if let Some(src) = slot.timer.take() {
+            src.remove();
+        }
+        return;
+    }
+    if slot.timer.is_some() {
+        return;
+    }
+    let src = glib::timeout_add_local(Duration::from_secs(60), move || {
+        run_day_night_scheduler_tick()
+    });
+    slot.timer = Some(src);
+}
+
+fn apply_solar_target_dark(weak_coord: &Weak<RefCell<ShellCoordinator>>, target_dark: bool) {
+    let Some(strong) = weak_coord.upgrade() else {
+        return;
+    };
+    APPLYING_SOLAR_TICK.with(|flag| flag.set(true));
+    let _ = strong.borrow_mut().apply_theme_live(None, Some(target_dark));
+    APPLYING_SOLAR_TICK.with(|flag| flag.set(false));
+}
+
+fn run_day_night_scheduler_tick() -> glib::ControlFlow {
+    let (weak_coord, target_dark, keep_running) = SOLAR_SCHEDULER.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        let Some(slot) = opt.as_mut() else {
+            return (None, None, false);
+        };
+        if slot.ephemeral || slot.coord.strong_count() == 0 {
+            if let Some(src) = slot.timer.take() {
+                src.remove();
+            }
+            return (None, None, false);
+        }
+        if let Some(path) = default_schedule_path() {
+            slot.state.sync_from_disk(&path);
+        }
+        if !slot.state.is_active() {
+            // Immediately drop the 60s timer when schedule flips to `Off` (zero idle CPU).
+            slot.timer = None;
+            return (None, None, false);
+        }
+        let current_dark = slot
+            .coord
+            .upgrade()
+            .is_some_and(|c| c.borrow().model.snapshot.dark_mode);
+        let (now_min, now_doy) = current_local_minute_and_doy();
+        let next = slot.state.evaluate(now_min, now_doy, current_dark);
+        (Some(slot.coord.clone()), next, true)
+    });
+
+    if let (Some(weak), Some(dark)) = (weak_coord, target_dark) {
+        apply_solar_target_dark(&weak, dark);
+    }
+    if keep_running {
+        glib::ControlFlow::Continue
+    } else {
+        glib::ControlFlow::Break
+    }
+}
+
+/// Install the live local Day/Night polarity scheduler for `rc_coord`.
+/// Skipped completely when `ephemeral` is `true` or when `day-night-schedule.json` is `Off`
+/// (zero background timers when disabled).
+pub(crate) fn install_day_night_scheduler(rc_coord: &Rc<RefCell<ShellCoordinator>>) {
+    let ephemeral = rc_coord.borrow().model.ephemeral;
+    if ephemeral {
+        return;
+    }
+    let current_dark = rc_coord.borrow().model.snapshot.dark_mode;
+    let initial_target = SOLAR_SCHEDULER.with(|cell| {
+        let mut slot = SolarSchedulerSlot {
+            state: DayNightSchedulerState::default(),
+            timer: None,
+            coord: Rc::downgrade(rc_coord),
+            ephemeral,
+        };
+        if let Some(path) = default_schedule_path() {
+            slot.state.sync_from_disk(&path);
+        }
+        let target = if slot.state.is_active() {
+            let (now_min, now_doy) = current_local_minute_and_doy();
+            slot.state.evaluate(now_min, now_doy, current_dark)
+        } else {
+            None
+        };
+        arm_or_cancel_solar_timer_locked(&mut slot);
+        if let Some(mut prev) = cell.borrow_mut().replace(slot)
+            && let Some(src) = prev.timer.take()
+        {
+            src.remove();
+        }
+        target
+    });
+    if let Some(dark) = initial_target {
+        apply_solar_target_dark(&Rc::downgrade(rc_coord), dark);
+    }
+}
+
+fn sync_day_night_scheduler_from_disk_deferred(current_dark: bool) {
+    let (weak_opt, pending_dark) = SOLAR_SCHEDULER.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        let Some(slot) = opt.as_mut() else {
+            return (None, None);
+        };
+        if slot.ephemeral {
+            return (None, None);
+        }
+        if let Some(path) = default_schedule_path() {
+            slot.state.sync_from_disk(&path);
+        }
+        arm_or_cancel_solar_timer_locked(slot);
+        let next = if slot.state.is_active() {
+            let (now_min, now_doy) = current_local_minute_and_doy();
+            slot.state.evaluate(now_min, now_doy, current_dark)
+        } else {
+            None
+        };
+        (Some(slot.coord.clone()), next)
+    });
+
+    if let (Some(weak), Some(dark)) = (weak_opt, pending_dark) {
+        // Defer applying because we may currently be inside `apply_theme_and_settings_live`.
+        glib::idle_add_local_once(move || {
+            apply_solar_target_dark(&weak, dark);
+        });
+    }
+}
+
+fn notify_manual_polarity_change(new_dark: bool) {
+    if APPLYING_SOLAR_TICK.with(Cell::get) {
+        return;
+    }
+    SOLAR_SCHEDULER.with(|cell| {
+        if let Some(slot) = cell.borrow_mut().as_mut()
+            && !slot.ephemeral
+            && slot.state.is_active()
+        {
+            let (now_min, now_doy) = current_local_minute_and_doy();
+            slot.state
+                .record_manual_polarity_change(now_min, now_doy, new_dark);
+        }
+    });
 }
 
 /// Sync persisted font families, mono size, and icon theme from disk `appearance.json` into the
@@ -348,9 +644,10 @@ impl ShellCoordinator {
         };
         let effective_optical_frost = stored_optical_frost.unwrap_or(target_dynamic);
 
+        let prev_dark = self.model.snapshot.dark_mode;
         let dark = effective_params
             .dark
-            .unwrap_or(self.model.snapshot.dark_mode);
+            .unwrap_or(prev_dark);
         let mode = if dark {
             ColorMode::Dark
         } else {
@@ -484,6 +781,9 @@ impl ShellCoordinator {
         // Also reload notification rules whenever Studio or hot-reload triggers a settings reload
         if !self.model.ephemeral {
             self.model.reload_notification_rules();
+            if explicit_empty_reload {
+                sync_day_night_scheduler_from_disk_deferred(dark);
+            }
         }
 
         if !explicit_empty_reload
@@ -558,6 +858,9 @@ impl ShellCoordinator {
             self.osd.set_reduced_motion(resolved.reduced_motion);
             self.model.snapshot.active_theme_preset = resolved.preset_id.clone();
             self.model.snapshot.dark_mode = dark;
+            if !self.model.ephemeral && !explicit_empty_reload && prev_dark != dark {
+                notify_manual_polarity_change(dark);
+            }
             self.model.user_state.appearance.preset = preset.id.to_string();
             self.model.user_state.appearance.dynamic_palette_active = target_dynamic;
             self.model.user_state.appearance.wallpaper_colors = target_dynamic;
@@ -898,5 +1201,124 @@ mod tests {
         assert_eq!(mono_ov2, None);
         assert_eq!(mono_sz_ov2, None);
         assert_eq!(appearance.icon_theme, None);
+    }
+
+    #[test]
+    fn day_night_scheduler_off_mode_never_triggers_and_stays_inactive() {
+        let mut sched = DayNightSchedulerState::default();
+        assert!(!sched.is_active());
+        assert_eq!(sched.evaluate(12 * 60, 100, true), None);
+        assert_eq!(sched.evaluate(23 * 60, 100, false), None);
+        sched.record_manual_polarity_change(12 * 60, 100, true);
+        assert_eq!(sched.override_latched_window(), None);
+    }
+
+    #[test]
+    fn day_night_scheduler_fixed_clock_transitions_and_manual_override_latch() {
+        let mut sched = DayNightSchedulerState::default();
+        sched.set_schedule(DayNightSchedule::FixedClock {
+            day_start_min: 7 * 60,
+            night_start_min: 19 * 60,
+        });
+        assert!(sched.is_active());
+
+        // Inside day window while dark -> switch to light (`Some(false)`).
+        assert_eq!(sched.evaluate(10 * 60, 150, true), Some(false));
+        assert_eq!(sched.evaluate(10 * 60 + 1, 150, false), None);
+
+        // User manually toggles dark at 11:00 inside day window -> latch Day (`ColorMode::Light`).
+        sched.record_manual_polarity_change(11 * 60, 150, true);
+        assert_eq!(sched.override_latched_window(), Some(ColorMode::Light));
+
+        // Repeated ticks inside the same Day window do NOT fight the user.
+        assert_eq!(sched.evaluate(11 * 60 + 1, 150, true), None);
+        assert_eq!(sched.evaluate(18 * 60 + 59, 150, true), None);
+
+        // Crossing sunset (19:00) auto-clears the latch and follows Night (`ColorMode::Dark`).
+        assert_eq!(sched.evaluate(19 * 60, 150, true), None);
+        assert_eq!(sched.override_latched_window(), None);
+        assert_eq!(sched.evaluate(19 * 60 + 1, 150, false), Some(true));
+
+        // User manually switches back to match Night clears a Night override latch.
+        sched.record_manual_polarity_change(21 * 60, 150, false);
+        assert_eq!(sched.override_latched_window(), Some(ColorMode::Dark));
+        assert_eq!(sched.evaluate(22 * 60, 150, false), None);
+        sched.record_manual_polarity_change(22 * 60 + 5, 150, true);
+        assert_eq!(sched.override_latched_window(), None);
+
+        // Changing schedule clears any stale latch immediately.
+        sched.record_manual_polarity_change(23 * 60, 150, false);
+        assert_eq!(sched.override_latched_window(), Some(ColorMode::Dark));
+        sched.set_schedule(DayNightSchedule::FixedClock {
+            day_start_min: 6 * 60,
+            night_start_min: 20 * 60,
+        });
+        assert_eq!(sched.override_latched_window(), None);
+    }
+
+    #[test]
+    fn day_night_scheduler_handles_midnight_wrap_and_solar_polar_extremes() {
+        // Midnight wrap: Light from 22:00..06:00.
+        let mut wrap = DayNightSchedulerState::default();
+        wrap.set_schedule(DayNightSchedule::FixedClock {
+            day_start_min: 22 * 60,
+            night_start_min: 6 * 60,
+        });
+        assert_eq!(wrap.evaluate(23 * 60, 200, true), Some(false));
+        wrap.record_manual_polarity_change(23 * 60 + 30, 200, true);
+        assert_eq!(wrap.evaluate(60, 201, true), None);
+        // Boundary at 06:00 flips window to Dark and clears latch.
+        assert_eq!(wrap.evaluate(6 * 60, 201, false), Some(true));
+        assert_eq!(wrap.override_latched_window(), None);
+
+        // Polar Day (Arctic summer solstice): constant Light, manual latch respected.
+        let mut polar = DayNightSchedulerState::default();
+        polar.set_schedule(DayNightSchedule::SolarLatitude { latitude_deg: 78.0 });
+        assert_eq!(polar.evaluate(12 * 60, 172, true), Some(false));
+        polar.record_manual_polarity_change(12 * 60 + 5, 172, true);
+        assert_eq!(polar.evaluate(23 * 60, 172, true), None);
+        // Polar Night (Arctic winter solstice) crosses into Dark window and clears latch.
+        assert_eq!(polar.evaluate(12 * 60, 355, false), Some(true));
+        assert_eq!(polar.override_latched_window(), None);
+    }
+
+    #[test]
+    fn day_night_scheduler_sync_from_disk_handles_missing_corrupt_symlink_and_mtime() {
+        let dir = std::env::temp_dir().join(format!(
+            "selandia-solar-sched-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("day-night-schedule.json");
+        let mut sched = DayNightSchedulerState::default();
+        assert!(!sched.sync_from_disk(&path));
+        assert!(!sched.is_active());
+
+        let fixed = DayNightSchedule::FixedClock {
+            day_start_min: 7 * 60,
+            night_start_min: 19 * 60,
+        };
+        selandia_design::save_day_night_schedule(&path, &fixed).unwrap();
+        assert!(sched.sync_from_disk(&path));
+        assert_eq!(sched.schedule(), fixed);
+        // Unchanged mtime skips reload.
+        assert!(!sched.sync_from_disk(&path));
+
+        // Corrupt file degrades safely to Off.
+        fs::write(&path, "{broken").unwrap();
+        sched.file_seen = false;
+        assert!(sched.sync_from_disk(&path));
+        assert!(!sched.is_active());
+
+        // Symlink rejected -> degrades safely to Off.
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(!sched.sync_from_disk(&link));
+        assert!(!sched.is_active());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

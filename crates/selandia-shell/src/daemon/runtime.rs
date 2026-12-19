@@ -47,7 +47,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use super::ShellCoordinator;
 use super::ipc_dispatch::{MainLoopIpcCall, handle_ipc_request};
-use super::theme_engine::trim_allocator_memory;
+use super::theme_engine::{install_day_night_scheduler, trim_allocator_memory};
 use super::ui_events::handle_ui_event;
 use crate::APP_ID;
 use crate::backend::spawn_backend_hub;
@@ -635,6 +635,7 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
             }
 
             if !coord.borrow().model.ephemeral {
+                install_day_night_scheduler(&coord);
                 let coord_wal = Rc::downgrade(&coord);
                 glib::timeout_add_local(Duration::from_secs(300), move || {
                     let Some(strong) = coord_wal.upgrade() else {

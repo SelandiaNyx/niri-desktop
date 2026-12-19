@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use gio::prelude::*;
 use gtk4::prelude::*;
 use selandia_design::validate_single_language_copy;
-use selandia_ipc::{DockEdge, RailStyle, UiLocale};
+use selandia_ipc::{DockEdge, PerfMode, RailStyle, UiLocale};
 use selandia_sys::{
     CpuTelemetry, GpuDeviceInfo, GpuEngineUtilization, GpuTelemetry, MemoryTelemetry,
     NetworkTelemetry, NiriWindow, NiriWindowLayout, NiriWorkspace, StateStore,
@@ -25,9 +25,10 @@ use tokio::sync::mpsc;
 
 use super::islands::compute_max_visible_app_groups;
 use super::status_pills::{
-    WirelessPillSeverity, resolve_volume_scroll_step, summarize_rail_wireless_battery,
+    WirelessPillSeverity, compute_activity_capsule_sig, resolve_brightness_scroll_step,
+    resolve_volume_scroll_step, summarize_rail_wireless_battery,
 };
-use super::workspaces::resolve_workspace_scroll_dir;
+use super::workspaces::{count_workspace_windows, resolve_workspace_scroll_dir};
 use super::{NyxRailSurface, RailCellDims};
 use crate::state::{ShellModel, UiEvent};
 
@@ -625,5 +626,236 @@ fn multi_island_live_reparenting_empty_ws_dots_and_telemetry_micro_meters() {
         assert!(rail.telemetry.cells[0].btn.has_css_class("hot"));
         assert!(rail.telemetry.cells[1].btn.has_css_class("warn"));
         assert!(rail.telemetry.cells[2].btn.has_css_class("warn"));
+    });
+}
+
+#[test]
+fn brightness_scroll_clamps_to_5_and_100_and_respects_availability() {
+    assert_eq!(resolve_brightness_scroll_step(-1.0, 50, false), None);
+    assert_eq!(resolve_brightness_scroll_step(0.01, 50, true), None);
+    assert_eq!(resolve_brightness_scroll_step(-1.0, 50, true), Some((55, 5)));
+    assert_eq!(resolve_brightness_scroll_step(1.0, 50, true), Some((45, -5)));
+    assert_eq!(resolve_brightness_scroll_step(-2.0, 96, true), Some((100, 4)));
+    assert_eq!(resolve_brightness_scroll_step(-1.0, 100, true), None);
+    // Floor at 5% prevents accidental blackout via scroll wheel.
+    assert_eq!(resolve_brightness_scroll_step(2.0, 8, true), Some((5, -3)));
+    assert_eq!(resolve_brightness_scroll_step(1.0, 5, true), None);
+}
+
+#[test]
+fn activity_capsule_sig_changes_only_on_visible_state_deltas() {
+    let base = compute_activity_capsule_sig(
+        UiLocale::ZhCn,
+        false,
+        false,
+        false,
+        PerfMode::Balanced,
+        false,
+        false,
+        "",
+        "",
+    );
+    assert_eq!(
+        base,
+        compute_activity_capsule_sig(
+            UiLocale::ZhCn,
+            false,
+            false,
+            false,
+            PerfMode::Balanced,
+            false,
+            false,
+            "",
+            "",
+        )
+    );
+    assert_ne!(
+        base,
+        compute_activity_capsule_sig(
+            UiLocale::ZhCn,
+            true,
+            false,
+            false,
+            PerfMode::Balanced,
+            false,
+            false,
+            "",
+            "",
+        )
+    );
+    assert_ne!(
+        base,
+        compute_activity_capsule_sig(
+            UiLocale::ZhCn,
+            false,
+            true,
+            false,
+            PerfMode::Balanced,
+            false,
+            false,
+            "",
+            "",
+        )
+    );
+    assert_ne!(
+        base,
+        compute_activity_capsule_sig(
+            UiLocale::EnUs,
+            false,
+            false,
+            false,
+            PerfMode::Balanced,
+            false,
+            false,
+            "",
+            "",
+        )
+    );
+}
+
+#[test]
+fn rail_micro_status_pills_workspace_counts_and_brightness_scroll_work_cleanly() {
+    crate::run_on_gtk_test_thread(|| {
+        if gtk4::init().is_err() {
+            return;
+        }
+        let app = gtk4::Application::builder()
+            .application_id("com.selandianyx.Shell.RailMicroStatusUnit")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let store = StateStore::open_in_memory().unwrap();
+        let mut model = ShellModel::new(true, store, UserDesktopState::default());
+        model.niri.connected = true;
+        model.brightness_available = true;
+        model.snapshot.brightness_percent = 10;
+        model.niri.workspaces = vec![
+            NiriWorkspace {
+                id: 1,
+                idx: 1,
+                name: None,
+                output: Some("DP-1".into()),
+                is_urgent: false,
+                is_active: true,
+                is_focused: true,
+                active_window_id: Some(10),
+            },
+            NiriWorkspace {
+                id: 2,
+                idx: 2,
+                name: None,
+                output: Some("DP-1".into()),
+                is_urgent: false,
+                is_active: false,
+                is_focused: false,
+                active_window_id: None,
+            },
+        ];
+        for wid in [10_u64, 11, 12] {
+            model.niri.windows.insert(
+                wid,
+                NiriWindow {
+                    id: wid,
+                    title: Some(format!("App {wid}")),
+                    app_id: Some("Alacritty".into()),
+                    pid: Some(wid as i32),
+                    workspace_id: Some(if wid == 12 { 2 } else { 1 }),
+                    is_focused: wid == 10,
+                    is_floating: false,
+                    is_urgent: false,
+                    layout: NiriWindowLayout::default(),
+                    focus_timestamp: None,
+                },
+            );
+        }
+        assert_eq!(count_workspace_windows(&model, 1), 2);
+        assert_eq!(count_workspace_windows(&model, 2), 1);
+
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let rail = NyxRailSurface::new(&app, &model, ui_tx);
+
+        // Capsule starts hidden when DND, Mic Mute, Idle Inhibit, MPRIS, and Perf badge are off.
+        assert!(!rail.center.activity_capsule.property::<bool>("visible"));
+
+        // Fast `sync_notification_badge` flips DND dot + capsule visibility immediately.
+        rail.sync_notification_badge(0, true);
+        assert!(rail.center.dnd_dot.property::<bool>("visible"));
+        assert!(rail.center.activity_capsule.property::<bool>("visible"));
+        assert_eq!(
+            validate_single_language_copy(
+                model.locale(),
+                rail.center.dnd_dot.tooltip_text().unwrap().as_str()
+            ),
+            Ok(())
+        );
+
+        // Mic muted + Idle Inhibit show cleanly in English too with strict single-language copy.
+        model.snapshot.locale = UiLocale::EnUs;
+        model.snapshot.dnd_enabled = true;
+        model.snapshot.mic_muted = true;
+        model.snapshot.idle_inhibited = true;
+        rail.sync_from_model(&model);
+        assert!(rail.center.dnd_dot.property::<bool>("visible"));
+        assert!(rail.center.mic_muted_dot.property::<bool>("visible"));
+        assert!(rail.center.awake_dot.property::<bool>("visible"));
+        for w in [
+            &rail.center.dnd_dot,
+            &rail.center.mic_muted_dot,
+            &rail.center.awake_dot,
+        ] {
+            assert_eq!(
+                validate_single_language_copy(
+                    UiLocale::EnUs,
+                    w.tooltip_text().unwrap().as_str()
+                ),
+                Ok(())
+            );
+        }
+
+        // Workspace 1 (2 windows) renders tabular count label `"2"`; Workspace 2 (1 window, even
+        // with `active_window_id: None`) is still marked occupied rather than empty.
+        let ws1 = rail
+            .workspaces
+            .workspaces_box
+            .first_child()
+            .unwrap()
+            .downcast::<gtk4::Button>()
+            .unwrap();
+        let ws2 = ws1
+            .next_sibling()
+            .unwrap()
+            .downcast::<gtk4::Button>()
+            .unwrap();
+        assert!(ws1.tooltip_text().unwrap().contains("2 windows"));
+        assert!(ws2.has_css_class("occupied"));
+        assert!(!ws2.has_css_class("empty"));
+        assert!(ws2.tooltip_text().unwrap().contains("1 window"));
+        let ws1_box = ws1.child().unwrap().downcast::<gtk4::Box>().unwrap();
+        let mut found_count_label = false;
+        let mut child_opt = ws1_box.first_child();
+        while let Some(c) = child_opt {
+            if let Ok(lbl) = c.clone().downcast::<gtk4::Label>()
+                && lbl.has_css_class("nyx-ws-count")
+                && lbl.text().as_str() == "2"
+            {
+                found_count_label = true;
+            }
+            child_opt = c.next_sibling();
+        }
+        assert!(found_count_label, "expected .nyx-ws-count '2' on ws1");
+
+        // Deck button carries discrete vertical brightness scroll controller clamped to `[5..=100]`.
+        let bright_scroll = find_scroll_controller(
+            &rail.controls.deck_btn,
+            gtk4::EventControllerScrollFlags::VERTICAL
+                | gtk4::EventControllerScrollFlags::DISCRETE,
+        )
+        .expect("deck_btn must attach EventControllerScroll(VERTICAL | DISCRETE)");
+        assert!(bright_scroll.emit_by_name::<bool>("scroll", &[&0.0_f64, &1.0_f64]));
+        assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::StepBrightness(-5))));
+        assert_eq!(rail.controls.brightness_state.get(), (5, true));
+        // Further scroll down at 5% consumes without blacking out.
+        assert!(bright_scroll.emit_by_name::<bool>("scroll", &[&0.0_f64, &1.0_f64]));
+        assert!(ui_rx.try_recv().is_err());
     });
 }

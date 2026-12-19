@@ -4,7 +4,8 @@
 //! - Brand trigger button (`brand_btn`: left-click Omni-Ray, right-click Studio Appearance,
 //!   middle-click rail visibility toggle) and start-zone divider (`start_divider`).
 //! - Niri Workspace pills (`workspaces_box` / `.nyx-rail-workspace`) with 2D `WorkspaceColumnPips`,
-//!   fallback 1..=4 indicator when Niri IPC is offline, and signature-hashed incremental rebuilds.
+//!   subtle tabular (`tnum`) window-count clarity on multi-window workspaces, fallback 1..=4
+//!   indicator when Niri IPC is offline, and signature-hashed incremental rebuilds.
 //! - Tactile `EventControllerScroll` (`BOTH_AXES | DISCRETE`) on `workspaces_box` with a `110ms`
 //!   step gate emitting `UiEvent::StepWorkspace(±1)` cleanly across mouse wheels and touchpads.
 //!
@@ -36,6 +37,16 @@ pub(super) struct WorkspacesSection {
     pub workspaces_box: gtk4::Box,
     workspaces_sig: Rc<Cell<u64>>,
     ui_tx: UnboundedSender<UiEvent>,
+}
+
+/// Count live Niri windows assigned to `workspace_id`.
+pub(super) fn count_workspace_windows(model: &ShellModel, workspace_id: u64) -> usize {
+    model
+        .niri
+        .windows
+        .values()
+        .filter(|w| w.workspace_id == Some(workspace_id))
+        .count()
 }
 
 /// Resolve a discrete workspace step direction (`+1` next / `-1` previous) from scroll deltas.
@@ -177,6 +188,7 @@ impl WorkspacesSection {
                 ws.is_active.hash(&mut hasher);
                 ws.is_focused.hash(&mut hasher);
                 ws.active_window_id.is_some().hash(&mut hasher);
+                count_workspace_windows(model, ws.id).hash(&mut hasher);
                 if ws.is_focused || ws.is_active {
                     let pips = model.niri.workspace_column_pips(ws.id);
                     pips.total_columns.hash(&mut hasher);
@@ -213,8 +225,13 @@ impl WorkspacesSection {
         };
 
         for ws in list {
+            let win_count = if connected {
+                count_workspace_windows(model, ws.id)
+            } else {
+                0
+            };
             let is_active = ws.is_focused || ws.is_active;
-            let is_occupied = ws.active_window_id.is_some();
+            let is_occupied = ws.active_window_id.is_some() || win_count > 0;
             let is_empty = !is_active && !is_occupied && !ws.is_urgent;
 
             let btn = gtk4::Button::new();
@@ -266,6 +283,15 @@ impl WorkspacesSection {
                 let num_lbl = gtk4::Label::new(Some(&format!("{:02}", ws.idx)));
                 num_lbl.add_css_class("nyx-workspace-index");
                 pill_box.append(&num_lbl);
+                // Show crisp tabular (`tnum`) window count when multiple windows share a space.
+                if win_count >= 2 {
+                    let count_lbl = gtk4::Label::new(Some(&win_count.to_string()));
+                    count_lbl.add_css_class("nyx-tabular");
+                    count_lbl.add_css_class("nyx-overline");
+                    count_lbl.add_css_class("nyx-ws-count");
+                    count_lbl.set_opacity(if is_active { 0.9 } else { 0.72 });
+                    pill_box.append(&count_lbl);
+                }
             }
 
             if is_active {
@@ -287,7 +313,7 @@ impl WorkspacesSection {
             }
 
             btn.set_child(Some(&pill_box));
-            let ws_tip = match (
+            let base_tip = match (
                 connected,
                 ws.name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
             ) {
@@ -300,6 +326,15 @@ impl WorkspacesSection {
                     UiLocale::ZhCn => format!("工作区 {:02}", ws.idx),
                     UiLocale::EnUs => format!("Workspace {:02}", ws.idx),
                 },
+            };
+            let ws_tip = if connected && win_count > 0 {
+                match loc {
+                    UiLocale::ZhCn => format!("{base_tip} · {win_count} 个窗口"),
+                    UiLocale::EnUs if win_count == 1 => format!("{base_tip} · 1 window"),
+                    UiLocale::EnUs => format!("{base_tip} · {win_count} windows"),
+                }
+            } else {
+                base_tip
             };
             set_accessible_tooltip(&btn, &ws_tip);
 

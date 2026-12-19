@@ -372,6 +372,54 @@ fn dnd_quiet_window_formatting_and_preset_cycling() {
 }
 
 #[test]
+fn dnd_quiet_hours_respects_manual_override_until_window_exit() {
+    let sched = DndScheduleController::new(true);
+    let cfg = DndScheduleConfig {
+        quiet_hours_enabled: true,
+        start_minute: 23 * 60,
+        end_minute: 8 * 60,
+    };
+    *sched.config.borrow_mut() = cfg.clone();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    // Entering quiet hours with DND initially off (no true->false transition) auto-enables DND.
+    sched.observe_dnd_state_at(false, 23 * 60);
+    assert!(!sched.quiet_manual_override.get());
+    sched.evaluate_quiet_hours_at(&cfg, 23 * 60, false, &tx);
+    assert!(matches!(rx.try_recv(), Ok(UiEvent::ToggleDnd)));
+    assert!(sched.quiet_auto_engaged.get());
+
+    // Simulate DND turning on, then user manually disabling DND inside quiet hours (23:15).
+    sched.observe_dnd_state_at(true, 23 * 60 + 1);
+    assert!(!sched.quiet_manual_override.get());
+    sched.observe_dnd_state_at(false, 23 * 60 + 15);
+    assert!(sched.quiet_manual_override.get());
+    assert!(!sched.quiet_auto_engaged.get());
+
+    // Repeated ticks across the rest of the quiet window must NOT re-enable DND.
+    for min in [23 * 60 + 16, 0, 2 * 60, 7 * 60 + 59] {
+        sched.evaluate_quiet_hours_at(&cfg, min, false, &tx);
+        assert!(rx.try_recv().is_err(), "must not re-enable DND at minute {min}");
+    }
+
+    // Exiting quiet hours (08:00) clears the latch cleanly without a spurious toggle.
+    sched.evaluate_quiet_hours_at(&cfg, 8 * 60, false, &tx);
+    assert!(!sched.quiet_manual_override.get());
+    assert!(rx.try_recv().is_err());
+
+    // Re-entering quiet hours next evening auto-enables DND again.
+    sched.evaluate_quiet_hours_at(&cfg, 23 * 60, false, &tx);
+    assert!(matches!(rx.try_recv(), Ok(UiEvent::ToggleDnd)));
+    assert!(sched.quiet_auto_engaged.get());
+
+    // Re-enabling DND manually inside quiet hours clears any override latch too.
+    sched.observe_dnd_state_at(false, 23 * 60 + 30);
+    assert!(sched.quiet_manual_override.get());
+    sched.observe_dnd_state_at(true, 23 * 60 + 35);
+    assert!(!sched.quiet_manual_override.get());
+}
+
+#[test]
 fn dnd_snooze_labels_are_strictly_localized() {
     for p in DndSnoozePreset::ALL {
         let zh = p.label(UiLocale::ZhCn);
