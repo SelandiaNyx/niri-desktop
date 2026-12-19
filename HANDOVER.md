@@ -12,8 +12,8 @@ Selandia Nyx 采用 **12 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库
 | 常驻桌面守护进程 | 单一 `selandia-shell` 进程（GTK4 + Tokio 事件循环，已移除冗余 `libadwaita` 链接、设 `MALLOC_ARENA_MAX=2`、惰性 `LRU(2)` CSS、无启动预热、隐藏浮层 `350ms` `unrealize`/`malloc_trim(0)` 回收，隐藏态 0% 硬件遥测轮询；通过 `systemd-run --user --scope --slice=app.slice` 隔离 Studio 与桌面应用） |
 | 快捷键 RPC 调度延迟 | **`< 0.5 ms`**（`niri/scripts/desktop` 直接 `exec` `selandia-ctl`，8 字节帧头 `b"SN"` + 版本 + 编码 + 小端长度，`Bincode`/`Json` Unix Socket） |
 | 侧栏布局与停靠形态 | **Spatial Glass v2 多段悬浮岛 `Nyx Rail`**（默认 5 岛独立 Layer-Shell 表面，岛间 100% 透出原始壁纸并支持穿透点击，可一键经 `SetRailStyle` / `selandia-ctl rail-style` 热切换至经典连续侧栏 `UnifiedSpine`），支持四向即时重排、空工作区微点折叠、滚轮工作区/音量直控、`3px` Cairo 微仪表负荷条（`telemetry.rs` `set_content_height(3)`，规范/注释目标 `2px`）、无线电量与原生 SNI 系统托盘 |
-| 系统设置工作台 | **11 页 All-in-One Studio (`selandia-studio`)**：`Home` 系统总览（含一键修复与 `.pacnew` 横幅）+ 10 大分段子标签控制域，`<60ms` 非阻塞呈现 + `Ctrl+K` / `--card` 子标签感知深跳转 |
-| 命令面板与快捷联动 | **Omni-Ray `>` 命令与设置面板**（覆盖 **87/87 Studio 设置卡片** + **14 项即时 OS 动作**）与 **Quick Deck 一键深跳转**，统一经 `OpenStudioCard` IPC 直达指定标签与卡片 |
+| 系统设置工作台 | **11 页 All-in-One Studio (`selandia-studio`)**：`Home` 系统总览（含一键修复、`.pacnew` 横幅与 **一键桌面场景模式 `modes_card.rs`**）+ 10 大分段子标签控制域，`<60ms` 非阻塞呈现 + `Ctrl+K` / `--card` 子标签感知深跳转（`jump_cards_audited = 90`） |
+| 命令面板与快捷联动 | **Omni-Ray `>` 命令与设置面板**（覆盖 **21 项即时 OS 动作** [含 5 项桌面模式直切] + **88 项 Studio 设置项**）、前缀模式（`:` 表情 / `;` 片段 / `.` 文件快跳 / `!` 进程 / 模糊窗口 `Ctrl+W` / 剪贴板 2.0）与 **Quick Deck 2.0 一键深跳转**，统一经 `OpenStudioCard` IPC 直达指定标签与卡片 |
 | 界面语言体系 | `UiLocale::{ZhCn, EnUs}` 纯净单语实时切换（内建 `validate_single_language_copy` 编译/自检门禁） |
 | 运行时包依赖 | 全仓 `*.py = 0`，核心依赖全部来自 Arch 官方仓库（0 必需 AUR 包，0 `bindgen`/`cmake` 构建依赖） |
 
@@ -80,16 +80,15 @@ Selandia Nyx 采用 **12 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库
 - **`portals/niri-portals.conf`**：显式固定 `org.freedesktop.impl.portal.FileChooser=gtk;`，确保无 Nautilus 的 `minimal` 安装同样拥有可用文件选择器。
 - **`niri/scripts/`、`tools/`、`bootstrap.sh`、`control.sh`、`check.sh`**：
   - 全套 **10 个**纯 Bash/POSIX 脚本（含共享 GPU 拓扑分类库 **`tools/lib-gpu-topology.sh`**，被 `tools/niri-render-guard.sh` 与 `niri/scripts/gpu-run` 共同 `source`；`gpu-run` 对专有 NVIDIA PRIME offload 省略 `DRI_PRIME`），通过 `bash -n` 与 `shellcheck --severity=warning` 零警告门禁；`control.sh` 修复了 Bash 5.3 `patsub_replacement` 单元渲染问题并支持 `repair` 别名与扩展版 `print-cutover`（含 `zram-generator.conf.d/50-selandia.conf`、`99-selandia-studio.conf`、Bluetooth `Experimental = true`）。
-- **Phase 0 + Phase 1 演进与当前验证基线**：
-  - 全工作区 **`615` passed / `0` failed**（`capture 14, ctl 28, design 52, greeter 20, ipc 13, lock 26, rgb 9, shell 59 [57 lib + 2 integration], studio 117, sys 244, wallpaperd 16, wayland 17`）；`check.sh --config`、`clippy -D warnings` 与 7 端 `--self-test` 全绿。
-  - **Phase 1 去脆化与视觉跃迁落地（Track 1A / 1C / 1B / 1D）**：
-    - **1A**：`Cargo.toml` 降至 `gtk4/gdk4 = v4_12`、`gtk4-layer-shell = 0.9.0` (1.0)、`libadwaita = v1_5`；`gdk_wayland_surface_force_next_commit` (4.18) 与 `gdk_frame_timings_get_result` (4.24) 改为 `OnceLock + dlsym` 动态解析，Studio `dismiss_all` 改纯 Adw 1.0 弱引用回收；全仓 CSS 经预乘 OKLab 展平为统一 GTK 4.12 `@define-color` 实色方言（0 `var(--*)`/0 `color-mix()`/0 `:root`/0 `@media`）。
-    - **1C**：彻底移除 `selandia-sys/build.rs` `-lddcutil` 硬链接，改按需进程组超时可控的 `ddcutil` CLI 回退与动态 `/dev/i2c-*` 扫描（全 8 二进制 0 `libddcutil` 引用，`PATH=/nonexistent` 零报错优雅降级）。
-    - **1B**：落地 `selandia-design::{apca,color_field}`（`Wu + OKLab WSMeans` 五种子提取、OKLCH 测地阻尼、共享 SHA-256 磁盘缓存、8 情绪变体恒定色相 AAA 求解、ANSI ±12° 色相走廊、`write_cross_app_themes_pair` 31 文件双极性同步、光学中性霜环）、`selandia-wallpaperd` 视频首帧一次性 `64×36` FBO 采样事件、`selandia-shell` 静态壁纸后台抽色（代际 + 路径防竞态守卫）及 Studio Domain 1 `appearance-dynamic-remix` 卡片（同步入 Omni-Ray `>` 87/87 卡片）。
-    - **1D**：`Cargo.toml` 新增 `[profile.release.package.selandia-studio]`（`opt-level = "s"` + `strip = "symbols"`），实测将 `selandia-studio` 成品二进制从 `18.36 MiB` 压至 `15.73 MiB`（`-2.64 MiB` / `-14.4%`）；同步补充 `packaging/{arch/selandia-nyx,aur/selandia-nyx-bin}` 与 `.github/workflows/{ci,release,abi-canary}.yml`（可选 GPG/Pages，本地 `makepkg --printsrcinfo`/`bash -n`/`shellcheck`/YAML 校验全绿）。
-  - **Phase 0 内存/显存与磁盘止血落地**：移除 `selandia-shell` 未用 `libadwaita` 依赖、惰性 `LRU(2)` CSS、取消启动期 8 浮层预热（`SELANDIA_PREWARM_OVERLAYS=1` 按需开启）、浮层/OSD/Toast 退隐 `350ms` 后 `unrealize` + `malloc_trim(0)` 回收、Omni-Ray 图标改离主线程惰性 CPU `GdkPixbuf -> MemoryTexture`（避免每图标持留 DMA-BUF）、`shell.db` `>=16 KiB` 剪贴板 BLOB 外置至 `0600` `clipboard_blobs/`、`selandia-wallpaperd` 惰性分配并在淡入后立即释放 `prev_target`、`MALLOC_ARENA_MAX=2`。
-  - 真实 Wi-Fi SSID、蓝牙设备名与音频设备名在 Studio 中统一标记 `.nyx-user-content` 原样保留，兼顾真实可读性与单语审计门禁。
-  - 隔离 3 轮冷启 Chaos Monkey 实测（含全浮层族 `warmup_ops` 与 `wait_for_reclaim_settled` 回收稳态门禁）：`3822 ops / 6936 ms`、`p50=86 us`、`p95=1.34 ms`、`p99=2.32 ms`、`max=16.94 ms`、`RSS delta=+16,060 KiB`、`FD delta=+3`、`24/24` 畸形 IPC 探测与 `22/22` `OpenStudioCard` 探测通过、`0` GTK/Niri 警告、`0 B` stderr。
+- **Phase 0 + Phase 1 + Waves 2–9 演进与当前验证基线**：
+  - 全仓 **`316` 个 tracked `.rs` 文件**（`310` 非空、`291` 生产文件、**`154` 条唯一键位**、**`0` `.py`**、**`0` `libddcutil`**）、GTK `>= 4.12` / Adw `>= 1.5` ABI 底线、全工作区 **`850+` 项测试**（Wave 8 实测 `842/0`，Wave 9–10 增补 Omni-Ray/Stage-3/UTF-8 OTP 回归测试；以 `release-verifier` 汇总为准）；`check.sh --config`、`clippy -D warnings` 与 7 端 `--self-test` 全绿。
+  - **Waves 2–9 核心新增模块与体验闭环**：
+    - **Quick Deck 2.0**：可折叠 PipeWire 单应用混音 (`per_app_mixer.rs`)、麦克风静音胶囊、MPRIS 2.0 进度条/多播放器/有界 CPU `MemoryTexture` (`LRU(4)`) 封面、`Instant` 零空转番茄钟/20-20-20 护眼计时 (`focus_timer.rs`) 同步至 Rail 环境胶囊。
+    - **Smart Notifications 2.0**：模块化 `surfaces/notifications/{mod,grouping,otp_extract,dnd_schedule,tests}.rs`、应用折叠堆叠、双语 2FA/OTP 一键复制胶囊（UTF-8 `\u{3000}` 全角空白安全边界）、定时 DND 贪睡 + 静默时段手动覆盖锁存、一键静音应用；限宽/限行 Toast 绘制与有界 OTP 扫描将 Stage 3 `120–135 ms` 绘制阻塞降至 **`7.54 ms`**。
+    - **Omni-Ray Power Modes 2.0 & 剪贴板 2.0**：`:` 350+ 双语表情/颜文字 (`omniray_emoji.rs`)、`;` 故障隔离片段 (`omniray_snippets.rs`)、`.` 有界异步 `$HOME` 文件快跳 (`power_modes.rs`)、`!` UID 过滤 `/proc` 进程管理、Unix 时间戳/时区求值、模糊窗口模式 (`Ctrl+W` 关闭)、剪贴板 2.0（`Ctrl+P` 固定、`All/Pinned/Text/Links/Images` 分类过滤、异步内联 `tesseract` 图片 OCR 与安全本地粘贴转换 `clipboard_ops.rs`），以及 `>` 命令面板（**21 项 OS 动作含 5 项桌面模式直切 + 88 项 Studio 设置项**）。
+    - **动态色彩生态 2.0 & 桌面场景模式**：`.nyxtheme` 可移植主题包 (`theme_pack.rs`)、3 级 WCAG AAA + APCA `|Lc|` 对比度护盾、持久化 `hue_nudge_deg`/`chroma_scale`、`ColorFieldDamper` + 自适应 `edge_luma_p95` 遮罩、零网络本地时钟/NOAA 太阳昼夜调度 (`day_night_schedule.rs`，含手动覆盖锁存)、一键桌面模式（`desktop_modes.rs` + Home `modes_card.rs` + OSD + `selandia-rgb` 最佳努力联动）、壁纸防重复洗牌 `ShuffleDeck` (`shuffle_bag.rs`) 与 4 条验证通过的窗口规则启动模板 (`window_rules_ui.rs`)。
+    - **Capture / Power / Lock / Greeter / RGB / CTL**：`selandia-capture` 悬浮贴图 (`pin_window.rs`) + 异步离线二维码/OCR (`qr_scan.rs`)；模块化 `surfaces/power/{mod,inhibitors,tests}.rs`（`/proc/uptime`、`systemd-inhibit` 横幅、UEFI 重启、3s 可取消倒计时）；`selandia-lock` (`media_status.rs`) 与 `selandia-greeter` (`power_badge.rs`) **双端移除未用 `gtk4`/`gdk4` 依赖改用 `gdk-pixbuf`（`0` `libgtk`/`libgdk-4` 链接）**；`selandia-rgb` Track 1B 动态同步与 `rgb mode`；`selandia-ctl` 直达子命令（`windows`/`commands`/`theme-toggle`/`night-light-toggle`/`mode`）、原生 `bash`/`fish`/`zsh` 补全 (`completions.rs`，由 `control.sh` 与 PKGBUILD 自动安装) 及 Wave 2–5 Monkey 探针。
+  - **Wave 9 后 3 轮冷启隔离 Chaos Monkey 实测（`passed=true`）**：`3852 ops / 7350 ms`、`p50=103 us`、`p95=1.91 ms`、`p99=4.05 ms`、**`Stage 3 max=7.54 ms`**、**全局 `max=24.94 ms`**、`RSS delta=+15,184 KiB`、`FD delta=+3`、`24/24` 畸形 IPC 与 `22/22` `OpenStudioCard` 探测通过、`0` GTK/Niri 警告、`0 B` stderr。
 
 ---
 

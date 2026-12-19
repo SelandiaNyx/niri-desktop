@@ -488,8 +488,9 @@ fn is_rejected_by_neighbors(
     let line_left_bound = floor_char_boundary(before, start.saturating_sub(128));
     let line_right_bound = ceil_char_boundary(text, end.saturating_add(128));
     let token_line_start = before[line_left_bound..]
-        .rfind(char::is_whitespace)
-        .map_or(line_left_bound, |p| line_left_bound + p + 1);
+        .match_indices(char::is_whitespace)
+        .next_back()
+        .map_or(line_left_bound, |(p, ws)| line_left_bound + p + ws.len());
     let token_line_end = text[end..line_right_bound]
         .find(char::is_whitespace)
         .map_or(line_right_bound, |p| end + p);
