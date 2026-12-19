@@ -65,6 +65,18 @@ const MAX_USER_ENV_VARS: usize = 128;
 const MAX_USER_ENV_VALUE_BYTES: usize = 2048;
 
 const TAR_OP_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_TAR_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Ensure a filesystem path handed to `tar` cannot be misinterpreted as an option (`-flag`).
+fn safe_tar_path_arg(path: &Path) -> Result<String, SystemOpsError> {
+    let s = path.to_string_lossy();
+    if s.is_empty() || s.starts_with('-') || s.contains('\0') {
+        return Err(SystemOpsError::Validation(format!(
+            "unsafe archive path rejected for tar: {s}"
+        )));
+    }
+    Ok(s.into_owned())
+}
 const MAX_BUNDLE_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_BUNDLE_SINGLE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_BUNDLE_TOTAL_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
@@ -1352,16 +1364,18 @@ pub async fn export_portable_bundle_from(
 
             let parent = dest_owned.parent().unwrap_or_else(|| Path::new("."));
             fs::create_dir_all(parent)?;
+            let canon_parent = fs::canonicalize(parent)?;
             static BUNDLE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
             let seq = BUNDLE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let base_name = dest_owned
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("bundle.tar.gz");
-            let tmp_dest = parent.join(format!(
+            let tmp_dest = canon_parent.join(format!(
                 ".{base_name}.selandia-tmp-{}-{seq}",
                 std::process::id()
             ));
+            let _ = safe_tar_path_arg(&tmp_dest)?;
 
             Ok((stage, manifest, archive_rel_args, tmp_dest))
         },
@@ -1369,33 +1383,40 @@ pub async fn export_portable_bundle_from(
     .await
     .map_err(|e| SystemOpsError::Io(std::io::Error::other(e.to_string())))??;
 
+    let tmp_dest_arg = safe_tar_path_arg(&tmp_dest)?;
+    let stage_dir_arg = safe_tar_path_arg(&stage_guard.0)?;
     let mut cmd = Command::new("tar");
     cmd.arg("--numeric-owner")
         .arg("-czf")
-        .arg(&tmp_dest)
+        .arg(&tmp_dest_arg)
         .arg("-C")
-        .arg(&stage_guard.0);
+        .arg(&stage_dir_arg)
+        .arg("--");
     for rel in &archive_rel_args {
+        if rel.starts_with('-') {
+            let _ = fs::remove_file(&tmp_dest);
+            return Err(SystemOpsError::Validation(format!(
+                "unsafe relative archive member rejected for tar: {rel}"
+            )));
+        }
         cmd.arg(rel);
     }
-    cmd.env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+    cmd.env("LC_ALL", "C");
 
-    let tar_res = tokio::time::timeout(TAR_OP_TIMEOUT, cmd.output()).await;
+    let tar_res = crate::polkit::run_command_output_bounded_async(
+        cmd,
+        TAR_OP_TIMEOUT,
+        MAX_TAR_OUTPUT_BYTES,
+        "creating portable bundle archive",
+    )
+    .await;
     drop(stage_guard);
 
     let out = match tar_res {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => {
+        Ok(o) => o,
+        Err(err) => {
             let _ = fs::remove_file(&tmp_dest);
-            return Err(SystemOpsError::Io(e));
-        }
-        Err(_) => {
-            let _ = fs::remove_file(&tmp_dest);
-            return Err(SystemOpsError::CommandFailed(
-                "timed out creating portable bundle archive".into(),
-            ));
+            return Err(SystemOpsError::CommandFailed(err.to_string()));
         }
     };
 
@@ -1581,14 +1602,16 @@ pub fn validate_tar_entry_specs(
 
 async fn run_tar_checked(args: &[&str]) -> Result<String, SystemOpsError> {
     let mut cmd = Command::new("tar");
-    cmd.args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+    cmd.args(args).env("LC_ALL", "C");
 
-    let out = tokio::time::timeout(TAR_OP_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| SystemOpsError::CommandFailed("timed out running tar".into()))??;
+    let out = crate::polkit::run_command_output_bounded_async(
+        cmd,
+        TAR_OP_TIMEOUT,
+        MAX_TAR_OUTPUT_BYTES,
+        "tar archive command",
+    )
+    .await
+    .map_err(|err| SystemOpsError::CommandFailed(err.to_string()))?;
 
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();

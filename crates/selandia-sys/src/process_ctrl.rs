@@ -9,11 +9,9 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 
 use crate::system_ops::{SystemOpsError, ensure_command_available};
 
@@ -343,40 +341,22 @@ pub async fn set_process_nice(pid: i32, nice: i32) -> Result<(), SystemOpsError>
         ));
     }
 
-    let mut cmd = Command::new("pkexec");
-    cmd.args(&args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-
-    let out = tokio::time::timeout(PKEXEC_RENICE_TIMEOUT, cmd.output())
+    let label = format!("pkexec renice -n {nice} -p {pid}");
+    crate::polkit::run_pkexec_strict_async(&args, PKEXEC_RENICE_TIMEOUT, &label)
         .await
-        .map_err(|_| {
-            SystemOpsError::CommandFailed(format!(
-                "timed out running pkexec renice -n {nice} -p {pid}"
-            ))
-        })??;
-
-    if !out.status.success() {
-        let code = out.status.code().unwrap_or(-1);
-        if matches!(code, 126 | 127) {
-            return Err(SystemOpsError::PermissionDenied(
+        .map(|_| ())
+        .map_err(|err| match err {
+            crate::polkit::PkexecError::NotFound => SystemOpsError::CommandFailed(
+                "pkexec is unavailable in PATH for privileged priority adjustment".into(),
+            ),
+            crate::polkit::PkexecError::Dismissed => SystemOpsError::PermissionDenied(
                 "Polkit authentication cancelled or dismissed".into(),
-            ));
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("pkexec renice exited with status {code}")
-        };
-        return Err(SystemOpsError::CommandFailed(detail));
-    }
-
-    Ok(())
+            ),
+            crate::polkit::PkexecError::AuthOrExecFailed(msg) => {
+                SystemOpsError::PermissionDenied(msg)
+            }
+            other => SystemOpsError::CommandFailed(other.to_string()),
+        })
 }
 
 /// Safely suspend (`SIGSTOP`) or resume (`SIGCONT`) a user-owned non-protected process.
@@ -406,6 +386,8 @@ pub fn suspend_or_resume_process(pid: i32, suspend: bool) -> Result<(), SystemOp
 
 #[cfg(test)]
 mod tests {
+    use std::process::Stdio;
+
     use super::*;
 
     #[test]

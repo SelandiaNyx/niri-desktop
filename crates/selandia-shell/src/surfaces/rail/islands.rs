@@ -506,9 +506,43 @@ impl RailIslandHost {
         let gen_ref = Rc::clone(self.island_hide_gen(idx));
         unmap_window_when_frame_idle(win.clone(), move || gen_ref.get() == hide_id, || {});
     }
+}
 
-    fn defer_remap_island(&self, win: &gtk4::ApplicationWindow, remap_id: u64) {
-        if !win.is_visible() {
+/// Pure visibility predicate for island index `0..=4` (`nav`, `apps`, `center`, `telemetry`, `end`).
+pub(crate) fn compute_island_should_be_visible(
+    rail_visible: bool,
+    style: RailStyle,
+    has_running_apps: bool,
+    has_telemetry_or_tray: bool,
+    idx: usize,
+) -> bool {
+    if !rail_visible {
+        return false;
+    }
+    match style {
+        RailStyle::UnifiedSpine => idx == 0,
+        RailStyle::FloatingIslands => match idx {
+            0 | 2 | 4 => true,
+            1 => has_running_apps,
+            3 => has_telemetry_or_tray,
+            _ => false,
+        },
+    }
+}
+
+impl RailIslandHost {
+    pub(super) fn island_should_be_visible(&self, idx: usize) -> bool {
+        compute_island_should_be_visible(
+            self.rail_visible.get(),
+            self.active_style.get(),
+            self.has_running_apps.get(),
+            self.has_telemetry_or_tray.get(),
+            idx,
+        )
+    }
+
+    fn defer_remap_island(&self, idx: usize, win: &gtk4::ApplicationWindow, remap_id: u64) {
+        if !win.is_visible() || !self.island_should_be_visible(idx) {
             return;
         }
         let gen_ref = Rc::clone(&self.remap_gen);
@@ -518,7 +552,9 @@ impl RailIslandHost {
             win.clone(),
             move || gen_ref.get() == remap_id,
             move || {
-                if host_remap.rail_visible.get() {
+                // Re-check current visibility flags so an empty elastic island (`apps` / `telemetry`)
+                // hidden during the frame-idle window is never resurrected by a stale remap callback.
+                if host_remap.island_should_be_visible(idx) {
                     win_remap.set_visible(true);
                     host_remap.sync_dynamic_offsets();
                 }
@@ -661,9 +697,9 @@ impl RailIslandHost {
                 self.sync_visibility();
 
                 if remap_for_layout_change {
-                    for win in self.all_windows() {
-                        if win.is_visible() {
-                            self.defer_remap_island(win, remap_id);
+                    for (idx, win) in self.all_windows().into_iter().enumerate() {
+                        if win.is_visible() && self.island_should_be_visible(idx) {
+                            self.defer_remap_island(idx, win, remap_id);
                         }
                     }
                 }
@@ -727,7 +763,7 @@ impl RailIslandHost {
                 }
 
                 if remap_for_layout_change && self.nav_window.is_visible() {
-                    self.defer_remap_island(&self.nav_window, remap_id);
+                    self.defer_remap_island(0, &self.nav_window, remap_id);
                 }
             }
         }
@@ -842,5 +878,76 @@ impl RailIslandHost {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_island_should_be_visible_guards_elastic_and_spine_modes() {
+        for idx in 0..5 {
+            assert!(!compute_island_should_be_visible(
+                false,
+                RailStyle::FloatingIslands,
+                true,
+                true,
+                idx
+            ));
+            assert_eq!(
+                compute_island_should_be_visible(true, RailStyle::UnifiedSpine, true, true, idx),
+                idx == 0
+            );
+        }
+        assert!(compute_island_should_be_visible(
+            true,
+            RailStyle::FloatingIslands,
+            false,
+            false,
+            0
+        ));
+        assert!(!compute_island_should_be_visible(
+            true,
+            RailStyle::FloatingIslands,
+            false,
+            false,
+            1
+        ));
+        assert!(compute_island_should_be_visible(
+            true,
+            RailStyle::FloatingIslands,
+            true,
+            false,
+            1
+        ));
+        assert!(compute_island_should_be_visible(
+            true,
+            RailStyle::FloatingIslands,
+            false,
+            false,
+            2
+        ));
+        assert!(!compute_island_should_be_visible(
+            true,
+            RailStyle::FloatingIslands,
+            false,
+            false,
+            3
+        ));
+        assert!(compute_island_should_be_visible(
+            true,
+            RailStyle::FloatingIslands,
+            false,
+            true,
+            3
+        ));
+        assert!(compute_island_should_be_visible(
+            true,
+            RailStyle::FloatingIslands,
+            false,
+            false,
+            4
+        ));
     }
 }

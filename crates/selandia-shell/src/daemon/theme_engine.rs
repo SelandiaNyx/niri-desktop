@@ -107,6 +107,33 @@ pub(super) fn trim_allocator_memory() {
     }
 }
 
+/// Sync persisted font families, mono size, and icon theme from disk `appearance.json` into the
+/// in-memory `user_state.appearance` snapshot so subsequent incremental theme/edge toggles never
+/// revert fonts hydrated by `Super+Ctrl+R`.
+fn sync_appearance_fonts_from_disk(
+    appearance: &mut selandia_sys::apps_and_store::state_store::MigratedAppearanceState,
+    app_cfg: &AppearanceConfigFile,
+) {
+    appearance.font = app_cfg.font.clone();
+    appearance.mono_font = app_cfg.mono_font.clone();
+    appearance.mono_size = app_cfg.mono_size;
+    appearance.icon_theme = app_cfg.icon_theme.clone();
+}
+
+/// Extract explicit non-default font overrides from `user_state.appearance`.
+fn resolve_font_overrides_from_appearance(
+    appearance: &selandia_sys::apps_and_store::state_store::MigratedAppearanceState,
+) -> (Option<&str>, Option<&str>, Option<f32>) {
+    let saved_ui = appearance.font.trim();
+    let ui_override = (!saved_ui.is_empty() && saved_ui != "Noto Sans CJK SC").then_some(saved_ui);
+    let saved_mono = appearance.mono_font.trim();
+    let mono_override = (!saved_mono.is_empty() && saved_mono != "JetBrainsMono Nerd Font")
+        .then_some(saved_mono);
+    let mono_sz = appearance.mono_size;
+    let mono_size_override = ((mono_sz - 11.5).abs() > 0.05).then_some(mono_sz as f32);
+    (ui_override, mono_override, mono_size_override)
+}
+
 impl ShellCoordinator {
     fn flush_display_css_provider(&mut self) {
         if self.applied_display_css_provider != self.css_provider
@@ -184,6 +211,7 @@ impl ShellCoordinator {
             self.model.user_state.appearance.audio_overamp = app_cfg.audio_overamp;
             self.backend.send(BackendCommand::SetOveramp(app_cfg.audio_overamp));
 
+            sync_appearance_fonts_from_disk(&mut self.model.user_state.appearance, &app_cfg);
             disk_icon_theme = app_cfg.icon_theme.clone();
             disk_ui_font = (!app_cfg.font.trim().is_empty() && app_cfg.font != "Noto Sans CJK SC")
                 .then(|| app_cfg.font.clone());
@@ -314,14 +342,8 @@ impl ShellCoordinator {
             // Preserve ONLY explicit user font overrides stored in `appearance.json` rather than
             // diffing against the *target* preset's defaults (which locked preset switches onto
             // the previous preset's fonts whenever two presets differed!).
-            let saved_ui = self.model.user_state.appearance.font.trim();
-            let ui_override = (!saved_ui.is_empty() && saved_ui != "Noto Sans CJK SC")
-                .then_some(saved_ui);
-            let saved_mono = self.model.user_state.appearance.mono_font.trim();
-            let mono_override = (!saved_mono.is_empty() && saved_mono != "JetBrainsMono Nerd Font")
-                .then_some(saved_mono);
-            let mono_sz = self.model.user_state.appearance.mono_size;
-            let mono_size_override = ((mono_sz - 11.5).abs() > 0.05).then_some(mono_sz as f32);
+            let (ui_override, mono_override, mono_size_override) =
+                resolve_font_overrides_from_appearance(&self.model.user_state.appearance);
             resolved = resolved.with_font_overrides(ui_override, mono_override, mono_size_override);
         }
 
@@ -694,5 +716,34 @@ mod tests {
             }
             .is_explicit_empty_reload()
         );
+    }
+
+    #[test]
+    fn disk_reload_font_sync_persists_across_subsequent_incremental_toggle() {
+        let mut appearance =
+            selandia_sys::apps_and_store::state_store::MigratedAppearanceState::default();
+        let disk_cfg = AppearanceConfigFile {
+            font: "IBM Plex Sans".to_string(),
+            mono_font: "FiraCode Nerd Font".to_string(),
+            mono_size: 13.0,
+            icon_theme: Some("Tela-dark".to_string()),
+            ..AppearanceConfigFile::default()
+        };
+
+        sync_appearance_fonts_from_disk(&mut appearance, &disk_cfg);
+        let (ui_ov, mono_ov, mono_sz_ov) = resolve_font_overrides_from_appearance(&appearance);
+        assert_eq!(ui_ov, Some("IBM Plex Sans"));
+        assert_eq!(mono_ov, Some("FiraCode Nerd Font"));
+        assert_eq!(mono_sz_ov, Some(13.0));
+        assert_eq!(appearance.icon_theme.as_deref(), Some("Tela-dark"));
+
+        // Resetting on disk back to defaults clears overrides on the next incremental toggle too.
+        let reset_cfg = AppearanceConfigFile::default();
+        sync_appearance_fonts_from_disk(&mut appearance, &reset_cfg);
+        let (ui_ov2, mono_ov2, mono_sz_ov2) = resolve_font_overrides_from_appearance(&appearance);
+        assert_eq!(ui_ov2, None);
+        assert_eq!(mono_ov2, None);
+        assert_eq!(mono_sz_ov2, None);
+        assert_eq!(appearance.icon_theme, None);
     }
 }
