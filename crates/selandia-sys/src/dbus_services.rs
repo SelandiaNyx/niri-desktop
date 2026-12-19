@@ -18,7 +18,7 @@ use std::time::Duration;
 use selandia_ipc::{MediaCommand, PerfMode};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -1972,6 +1972,9 @@ async fn run_polkit_spawn_helper(
 ) -> Result<PolkitHelperOutcome, DbusServiceError> {
     let mut child = Command::new("/usr/lib/polkit-1/polkit-agent-helper-1")
         .arg(username)
+        .env_clear()
+        .env("PATH", crate::polkit::SANITIZED_PKEXEC_PATH)
+        .env("LC_ALL", "C")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -2005,19 +2008,35 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
+    const MAX_POLKIT_LINE_BYTES: usize = 4096;
+    if password.iter().any(|&b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err(DbusServiceError::Rejected(
+            "password must not contain control newline or NUL bytes".into(),
+        ));
+    }
+
     let mut info_messages = Vec::new();
     let mut error_messages = Vec::new();
     let mut authorized = false;
-    let mut line = String::new();
+    let mut raw_line = Vec::with_capacity(256);
 
     loop {
-        line.clear();
-        let n = tokio::time::timeout(Duration::from_secs(15), reader.read_line(&mut line))
-            .await
-            .map_err(|_| DbusServiceError::Rejected("polkit-agent-helper-1 timed out".into()))??;
+        raw_line.clear();
+        let n = tokio::time::timeout(Duration::from_secs(15), async {
+            let mut limited = (&mut reader).take((MAX_POLKIT_LINE_BYTES + 1) as u64);
+            limited.read_until(b'\n', &mut raw_line).await
+        })
+        .await
+        .map_err(|_| DbusServiceError::Rejected("polkit-agent-helper-1 timed out".into()))??;
         if n == 0 {
             break;
         }
+        if n > MAX_POLKIT_LINE_BYTES {
+            return Err(DbusServiceError::Rejected(
+                "polkit-agent-helper-1 line exceeded 4 KiB limit".into(),
+            ));
+        }
+        let line = String::from_utf8_lossy(&raw_line);
         let trimmed = line.trim();
         if trimmed == "SUCCESS" {
             authorized = true;
@@ -2156,7 +2175,7 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let (r, mut w) = server_sock.into_split();
             let mut br = BufReader::new(r);
-            w.write_all(b"PAM_TEXT_INFO Authenticating SelandiaNyx\nPAM_PROMPT_ECHO_OFF Password: \n")
+            w.write_all(b"PAM_TEXT_INFO Authenticating sample-user\nPAM_PROMPT_ECHO_OFF Password: \n")
                 .await
                 .unwrap();
             w.flush().await.unwrap();
@@ -2179,7 +2198,7 @@ mod tests {
                 .unwrap();
         server_task.await.unwrap();
         assert!(outcome.authorized);
-        assert_eq!(outcome.info_messages, vec!["Authenticating SelandiaNyx"]);
+        assert_eq!(outcome.info_messages, vec!["Authenticating sample-user"]);
     }
 
     #[tokio::test]

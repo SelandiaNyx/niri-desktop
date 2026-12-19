@@ -7,7 +7,6 @@
 //! Safety invariants: bounds `text_preview` to 512 chars and streams SHA-256 over fixed stack buffers.
 
 use std::collections::HashMap;
-use std::env;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -45,15 +44,15 @@ pub fn default_state_db_path() -> PathBuf {
     state_root_dir().join("shell.db")
 }
 
-/// Resolve `~/.local/state/selandia-niri` (honoring `$XDG_STATE_HOME`).
+/// Resolve `~/.local/state/selandia-niri` (honoring `$XDG_STATE_HOME`, `$HOME`, `getpwuid_r`,
+/// or a UID-private `0700` fallback directory — never shared `/tmp/selandia-niri-state`).
 pub fn state_root_dir() -> PathBuf {
-    if let Some(dir) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir).join("selandia-niri");
-    }
-    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join(".local/state/selandia-niri");
-    }
-    PathBuf::from("/tmp/selandia-niri-state")
+    crate::fs_safe::resolve_xdg_dir_private_fallback(
+        "XDG_STATE_HOME",
+        ".local/state",
+        "state",
+    )
+    .join("selandia-niri")
 }
 
 /// Streaming FIPS 180-4 SHA-256 hasher so large files can be fingerprinted with a fixed stack buffer.

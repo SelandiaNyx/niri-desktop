@@ -366,12 +366,19 @@ pub fn validate_greeter_wallpaper_source(image_path: &Path) -> Result<PathBuf, S
         )));
     }
 
-    let meta = fs::metadata(image_path).map_err(|e| {
+    // Use `symlink_metadata` so symlinks are rejected instead of followed to arbitrary files.
+    let meta = fs::symlink_metadata(image_path).map_err(|e| {
         SystemOpsError::Validation(format!(
             "greeter wallpaper '{}' is not accessible: {e}",
             image_path.display()
         ))
     })?;
+    if meta.file_type().is_symlink() {
+        return Err(SystemOpsError::PermissionDenied(format!(
+            "refusing symlink greeter wallpaper '{}'",
+            image_path.display()
+        )));
+    }
     if !meta.is_file() {
         return Err(SystemOpsError::Validation(format!(
             "greeter wallpaper '{}' is not a regular file",
@@ -399,14 +406,13 @@ pub fn validate_greeter_wallpaper_source(image_path: &Path) -> Result<PathBuf, S
             image_path.display()
         ))
     })?;
-    if n == 0 {
+    if n == 0 || !crate::fs_safe::has_valid_image_magic(&probe[..n]) {
         return Err(SystemOpsError::Validation(
-            "greeter wallpaper file is empty".into(),
+            "greeter wallpaper file does not match PNG/JPEG/WebP magic bytes".into(),
         ));
     }
 
-    let canonical = fs::canonicalize(image_path).unwrap_or_else(|_| image_path.to_path_buf());
-    Ok(canonical)
+    Ok(image_path.to_path_buf())
 }
 
 /// Build the `pkexec` `install -Dm0644` argument list targeting [`GREETER_BG_TARGET_PATH`].
@@ -421,6 +427,9 @@ pub fn build_greeter_wallpaper_install_args(validated_src: &Path) -> Vec<String>
 
 /// Sync a user wallpaper image (`png`/`jpg`/`jpeg`/`webp`) to the world-readable system greeter
 /// backdrop [`GREETER_BG_TARGET_PATH`] via `pkexec install -Dm0644`.
+///
+/// Copies validated bytes into a private `0o600` staged file inside a `0o700` dir BEFORE invoking
+/// `pkexec` so a TOCTOU symlink swap on the user path cannot make root install an arbitrary file.
 pub async fn sync_wallpaper_to_greeter_via_polkit(
     image_path: &Path,
 ) -> Result<PathBuf, SystemOpsError> {
@@ -430,7 +439,38 @@ pub async fn sync_wallpaper_to_greeter_via_polkit(
             "install binary is not available in PATH".into(),
         ));
     }
-    let args = build_greeter_wallpaper_install_args(&validated_src);
+    let staged_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, SystemOpsError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&validated_src)
+            .map_err(|e| {
+                SystemOpsError::PermissionDenied(format!(
+                    "refusing non-regular or symlink wallpaper '{}': {e}",
+                    validated_src.display()
+                ))
+            })?;
+        let mut bytes = Vec::new();
+        file.take(MAX_GREETER_WALLPAPER_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.is_empty() || bytes.len() as u64 > MAX_GREETER_WALLPAPER_BYTES {
+            return Err(SystemOpsError::Validation(
+                "greeter wallpaper file size out of bounds".into(),
+            ));
+        }
+        if !crate::fs_safe::has_valid_image_magic(&bytes) {
+            return Err(SystemOpsError::Validation(
+                "greeter wallpaper content failed PNG/JPEG/WebP magic validation".into(),
+            ));
+        }
+        Ok(bytes)
+    })
+    .await
+    .map_err(|e| SystemOpsError::Io(std::io::Error::other(e.to_string())))??;
+
+    let staged = crate::system_ops::write_staged_polkit_file(&staged_bytes)?;
+    let args = build_greeter_wallpaper_install_args(&staged.file_path);
     run_pkexec_strict(&args, POLKIT_SHORT_TIMEOUT, "sync greeter wallpaper").await?;
     Ok(PathBuf::from(GREETER_BG_TARGET_PATH))
 }

@@ -24,10 +24,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -68,10 +67,25 @@ const CPU_EPP_PKEXEC_SCRIPT: &str =
 const CPU_POWERSAVE_THEN_EPP_PKEXEC_SCRIPT: &str =
     "for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do if [ -w \"$f\" ]; then printf \"powersave\" > \"$f\"; fi; done; for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do if [ -w \"$f\" ]; then printf \"%s\" \"$1\" > \"$f\"; fi; done";
 const CPU_TURBO_PKEXEC_SCRIPT: &str = "printf \"%s\" \"$1\" > \"$2\"";
-const SCX_SWITCH_PKEXEC_SCRIPT: &str =
-    "install -Dm0644 \"$1\" /etc/default/scx && systemctl enable \"$2\" && systemctl restart \"$2\"";
-const GRUB_DEFAULT_PKEXEC_SCRIPT: &str =
-    "install -Dm0644 \"$1\" /etc/default/grub && grub-mkconfig -o /boot/grub/grub.cfg";
+// Back up and roll back `/etc/default/scx` if `systemctl enable`/`restart` fails.
+const SCX_SWITCH_PKEXEC_SCRIPT: &str = "\
+orig=\"\"; if [ -f /etc/default/scx ]; then orig=$(mktemp); cp -p /etc/default/scx \"$orig\"; fi; \
+cleanup() { rm -f \"$orig\"; }; trap cleanup EXIT; \
+install -Dm0644 \"$1\" /etc/default/scx; \
+if ! (systemctl enable \"$2\" && systemctl restart \"$2\"); then \
+  if [ -n \"$orig\" ]; then install -Dm0644 \"$orig\" /etc/default/scx; else rm -f /etc/default/scx; fi; \
+  exit 1; \
+fi";
+// Stage GRUB output to `grub.cfg.selandia-new`, validate non-empty, and roll back `/etc/default/grub` on failure.
+const GRUB_DEFAULT_PKEXEC_SCRIPT: &str = "\
+orig=\"\"; if [ -f /etc/default/grub ]; then orig=$(mktemp); cp -p /etc/default/grub \"$orig\"; fi; \
+newcfg=\"/boot/grub/grub.cfg.selandia-new\"; \
+cleanup() { rm -f \"$orig\" \"$newcfg\"; }; trap cleanup EXIT; \
+install -Dm0644 \"$1\" /etc/default/grub; \
+if ! (grub-mkconfig -o \"$newcfg\" && [ -s \"$newcfg\" ] && mv -f \"$newcfg\" /boot/grub/grub.cfg); then \
+  if [ -n \"$orig\" ]; then install -Dm0644 \"$orig\" /etc/default/grub; fi; \
+  exit 1; \
+fi";
 
 // ---------------------------------------------------------------------------
 // Shared bounded subprocess & sysfs helpers
@@ -100,86 +114,36 @@ pub(crate) fn run_command_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Result<Output, SystemOpsError> {
-    let mut child = Command::new(program)
-        .args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = out_handle.join();
-            let _ = err_handle.join();
-            return Err(SystemOpsError::CommandFailed(format!(
-                "{program} timed out after {}s",
-                timeout.as_secs()
-            )));
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    };
-
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
+    let mut cmd = Command::new(program);
+    cmd.args(args).env("LC_ALL", "C");
+    crate::polkit::run_command_output_bounded_sync(
+        cmd,
+        timeout,
+        crate::polkit::DEFAULT_MAX_OUTPUT_BYTES,
+        program,
+    )
+    .map_err(|err| SystemOpsError::CommandFailed(err.to_string()))
 }
 
 pub(crate) fn run_pkexec_sync(args: &[String]) -> Result<String, SystemOpsError> {
-    if !ensure_command_available("pkexec") {
-        return Err(SystemOpsError::CommandFailed(
+    let out = crate::polkit::run_pkexec_strict_sync(
+        args,
+        Duration::from_secs(90),
+        "privileged kernel/system operation",
+    )
+    .map_err(|err| match err {
+        crate::polkit::PkexecError::NotFound => SystemOpsError::CommandFailed(
             "pkexec is not installed for privileged kernel/system operations".into(),
-        ));
-    }
-    let output = Command::new("pkexec")
-        .args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .output()?;
-
-    if !output.status.success() {
-        let code = output.status.code().unwrap_or(-1);
-        if code == 126 || code == 127 {
-            return Err(SystemOpsError::PermissionDenied(
-                "Polkit authentication cancelled".into(),
-            ));
+        ),
+        crate::polkit::PkexecError::Dismissed => {
+            SystemOpsError::PermissionDenied("Polkit authentication cancelled".into())
         }
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(SystemOpsError::CommandFailed(if stderr.is_empty() {
-            format!("pkexec exited with status {code}")
-        } else {
-            stderr
-        }));
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        crate::polkit::PkexecError::AuthOrExecFailed(msg) => {
+            SystemOpsError::PermissionDenied(msg)
+        }
+        other => SystemOpsError::CommandFailed(other.to_string()),
+    })?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 pub(crate) fn backup_etc_file_if_readable(
@@ -2097,7 +2061,7 @@ SCX_FLAGS='-s 700 -S'
     fn gpu_pcie_rebar_vulkan_and_vaapi_depth_inspector() {
         let tmp = unique_tmp_dir("gpu");
         let pci_root = tmp.join("pci");
-        let dgpu_dir = pci_root.join("0000:03:00.0");
+        let dgpu_dir = pci_root.join("0000:0a:00.0");
         let igpu_dir = pci_root.join("0000:00:02.0");
         fs::create_dir_all(&dgpu_dir).unwrap();
         fs::create_dir_all(&igpu_dir).unwrap();
@@ -2147,7 +2111,7 @@ SCX_FLAGS='-s 700 -S'
                 sysfs_card_path: tmp.join("drm/card0"),
                 sysfs_device_path: dgpu_dir.clone(),
                 render_node: None,
-                pci_bdf: "0000:03:00.0".into(),
+                pci_bdf: "0000:0a:00.0".into(),
                 vendor_id: "8086".into(),
                 device_id: "e20b".into(),
                 driver: "xe".into(),

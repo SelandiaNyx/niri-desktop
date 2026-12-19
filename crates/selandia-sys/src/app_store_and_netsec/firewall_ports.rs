@@ -452,11 +452,11 @@ pub async fn probe_firewall_rules() -> FirewallRulesSnapshot {
             active: false,
             rules: Vec::new(),
         },
+        // Read active firewalld ports & services cleanly; fall back to offline query when daemon is stopped.
         FirewallBackendKind::Firewalld => {
             let mut rules = Vec::new();
-            if firewalld_svc
-                && command_in_path("firewall-cmd")
-                && let Ok(Ok(out)) = tokio::time::timeout(
+            if firewalld_svc && command_in_path("firewall-cmd") {
+                if let Ok(Ok(out)) = tokio::time::timeout(
                     SHORT_PROBE_TIMEOUT,
                     Command::new("firewall-cmd")
                         .arg("--list-ports")
@@ -466,9 +466,50 @@ pub async fn probe_firewall_rules() -> FirewallRulesSnapshot {
                         .output(),
                 )
                 .await
+                    && out.status.success()
+                {
+                    rules.extend(parse_firewalld_list_ports(&String::from_utf8_lossy(
+                        &out.stdout,
+                    )));
+                }
+                if let Ok(Ok(out)) = tokio::time::timeout(
+                    SHORT_PROBE_TIMEOUT,
+                    Command::new("firewall-cmd")
+                        .arg("--list-services")
+                        .env("LC_ALL", "C")
+                        .stdin(Stdio::null())
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await
+                    && out.status.success()
+                {
+                    for svc in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                        rules.push(FirewallPortRule {
+                            rule_num: None,
+                            target: format!("service:{svc}"),
+                            action: "ALLOW".into(),
+                            from: "default-zone".into(),
+                        });
+                    }
+                }
+            } else if !firewalld_svc
+                && command_in_path("firewall-offline-cmd")
+                && let Ok(Ok(out)) = tokio::time::timeout(
+                    SHORT_PROBE_TIMEOUT,
+                    Command::new("firewall-offline-cmd")
+                        .arg("--list-ports")
+                        .env("LC_ALL", "C")
+                        .stdin(Stdio::null())
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await
                 && out.status.success()
             {
-                rules = parse_firewalld_list_ports(&String::from_utf8_lossy(&out.stdout));
+                rules.extend(parse_firewalld_list_ports(&String::from_utf8_lossy(
+                    &out.stdout,
+                )));
             }
             FirewallRulesSnapshot {
                 backend: FirewallBackendKind::Firewalld,
@@ -572,6 +613,64 @@ pub fn build_delete_ufw_rule_args(rule_num: u32) -> Result<Vec<String>, SystemOp
         "delete".to_string(),
         rule_num.to_string(),
     ])
+}
+
+/// Build validated `pkexec` arguments for removing a permanent `firewalld` port or service rule.
+/// Accepts `"<port>/<tcp|udp>"` (e.g. `"8080/tcp"`) or `"service:<name>"` (e.g. `"service:ssh"`).
+pub fn build_delete_firewalld_port_rule_args(target: &str) -> Result<Vec<String>, SystemOpsError> {
+    let clean = target.trim();
+    if let Some(svc) = clean.strip_prefix("service:") {
+        if svc.is_empty()
+            || svc.len() > 64
+            || !svc
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(SystemOpsError::Validation(format!(
+                "invalid firewalld service name '{svc}'"
+            )));
+        }
+        return Ok(vec![
+            "/usr/bin/sh".to_string(),
+            "-ec".to_string(),
+            "firewall-cmd --permanent --remove-service=\"$1\" && firewall-cmd --reload".to_string(),
+            "selandia-firewalld-rm-svc".to_string(),
+            svc.to_string(),
+        ]);
+    }
+    let Some((port_s, proto)) = clean.split_once('/') else {
+        return Err(SystemOpsError::Validation(format!(
+            "invalid firewalld target '{clean}' (expected '<port>/<tcp|udp>' or 'service:<name>')"
+        )));
+    };
+    let port: u16 = port_s.parse().map_err(|_| {
+        SystemOpsError::Validation(format!("invalid firewalld port '{port_s}'"))
+    })?;
+    if port == 0 || !matches!(proto, "tcp" | "udp") {
+        return Err(SystemOpsError::Validation(format!(
+            "invalid firewalld rule '{clean}' (expected port 1..=65535 and tcp|udp)"
+        )));
+    }
+    let flag = format!("--remove-port={port}/{proto}");
+    Ok(vec![
+        "/usr/bin/sh".to_string(),
+        "-ec".to_string(),
+        "firewall-cmd --permanent \"$1\" && firewall-cmd --reload".to_string(),
+        "selandia-firewalld-rm".to_string(),
+        flag,
+    ])
+}
+
+/// Remove a permanent `firewalld` port or service rule (`pkexec firewall-cmd --permanent ... && --reload`).
+pub async fn delete_firewalld_port_rule_via_polkit(target: &str) -> Result<(), SystemOpsError> {
+    let args = build_delete_firewalld_port_rule_args(target)?;
+    if !command_in_path("firewall-cmd") {
+        return Err(SystemOpsError::CommandFailed(
+            "firewall-cmd is not installed on this system".into(),
+        ));
+    }
+    run_pkexec_strict(&args, POLKIT_SHORT_TIMEOUT, "firewalld remove rule").await?;
+    Ok(())
 }
 
 /// Apply or deny a host firewall port rule (`port >= 1`, `proto` in `["tcp", "udp"]`) via Polkit,

@@ -689,15 +689,9 @@ pub fn parse_fcitx5_profile(raw: &str) -> Fcitx5ProfileSummary {
     }
 }
 
-/// Resolve `$XDG_CONFIG_HOME` or `$HOME/.config`.
+/// Resolve `$XDG_CONFIG_HOME`, `$HOME/.config`, trusted `getpwuid_r`, or UID-private `0700` dir.
 fn resolve_xdg_config_root() -> PathBuf {
-    if let Some(cfg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(cfg);
-    }
-    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join(".config");
-    }
-    PathBuf::from("/tmp/.config")
+    crate::fs_safe::resolve_xdg_dir_private_fallback("XDG_CONFIG_HOME", ".config", "config")
 }
 
 /// Resolve `~/.config/fcitx5/profile` respecting `$XDG_CONFIG_HOME`.

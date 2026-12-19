@@ -347,7 +347,10 @@ async fn run_timed_identity_command(
     }
 
     let mut cmd = Command::new(program);
-    cmd.args(args).env("LC_ALL", "C").stdin(Stdio::null());
+    cmd.args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
 
     let out = tokio::time::timeout(IDENTITY_MUTATE_TIMEOUT, cmd.output())
         .await
@@ -1338,7 +1341,7 @@ ID=arch
 
 // BEGIN SELANDIA-RENDER-GUARD
 debug {
-    render-drm-device "/dev/dri/by-path/pci-0000:03:00.0-render"
+    render-drm-device "/dev/dri/by-path/pci-0000:0a:00.0-render"
 }
 // END SELANDIA-RENDER-GUARD
 
@@ -1404,7 +1407,7 @@ window-rule {
 
         let initial_guard = r#"// BEGIN SELANDIA-RENDER-GUARD
 debug {
-    render-drm-device "/dev/dri/by-path/pci-0000:03:00.0-render"
+    render-drm-device "/dev/dri/by-path/pci-0000:0a:00.0-render"
 }
 // END SELANDIA-RENDER-GUARD
 "#;
@@ -1498,7 +1501,7 @@ window-rule {
 
 // BEGIN SELANDIA-RENDER-GUARD
 debug {
-    render-drm-device "/dev/dri/by-path/pci-0000:03:00.0-render"
+    render-drm-device "/dev/dri/by-path/pci-0000:0a:00.0-render"
 }
 // END SELANDIA-RENDER-GUARD
 

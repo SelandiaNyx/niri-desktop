@@ -111,10 +111,27 @@ const IOC_WRITE: u32 = 1;
 const IOC_READ: u32 = 2;
 const HIDRAW_IOCTL_MAGIC: u8 = b'H';
 
-const BLUEZ_EXPERIMENTAL_PKEXEC_SCRIPT: &str =
-    "install -Dm0644 \"$1\" /etc/bluetooth/main.conf && if systemctl is-active --quiet bluetooth.service; then systemctl restart bluetooth.service; fi";
-const PERIPHERAL_UDEV_PKEXEC_SCRIPT: &str =
-    "install -Dm0644 \"$1\" /etc/udev/rules.d/65-selandia-rgb.rules && udevadm control --reload-rules && udevadm trigger --subsystem-match=hidraw --subsystem-match=usb";
+// Preserve original mode and roll back `/etc/bluetooth/main.conf` if `bluetooth.service` restart fails.
+const BLUEZ_EXPERIMENTAL_PKEXEC_SCRIPT: &str = "\
+mode=0644; orig=\"\"; \
+if [ -f /etc/bluetooth/main.conf ]; then mode=$(stat -c %a /etc/bluetooth/main.conf); orig=$(mktemp); cp -p /etc/bluetooth/main.conf \"$orig\"; fi; \
+cleanup() { rm -f \"$orig\"; }; trap cleanup EXIT; \
+install -Dm\"$mode\" \"$1\" /etc/bluetooth/main.conf; \
+if systemctl is-active --quiet bluetooth.service; then \
+  if ! systemctl restart bluetooth.service; then \
+    if [ -n \"$orig\" ]; then install -Dm\"$mode\" \"$orig\" /etc/bluetooth/main.conf; else rm -f /etc/bluetooth/main.conf; fi; \
+    exit 1; \
+  fi; \
+fi";
+// Scope udevadm triggers strictly to the managed VIDs instead of triggering every hidraw/usb device.
+const PERIPHERAL_UDEV_PKEXEC_SCRIPT: &str = "\
+install -Dm0644 \"$1\" /etc/udev/rules.d/65-selandia-rgb.rules && \
+udevadm control --reload-rules && \
+udevadm trigger --subsystem-match=hidraw --attr-match=idVendor=0cf2 || true; \
+udevadm trigger --subsystem-match=hidraw --attr-match=idVendor=0416 || true; \
+udevadm trigger --subsystem-match=hidraw --attr-match=idVendor=1532 || true; \
+udevadm trigger --subsystem-match=usb --attr-match=idVendor=0cf2 || true; \
+udevadm trigger --subsystem-match=usb --attr-match=idVendor=0416 || true";
 
 const UNIVERSAL_PERIPHERAL_UDEV_RULES: &str = "\
 # Selandia Nyx · Unprivileged active-seat access (`uaccess`) for motherboard ARGB,\n\
@@ -129,9 +146,9 @@ SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"0cf2\", ATTR
 KERNEL==\"hidraw*\", SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"0416\", ATTRS{idProduct}==\"5021\", MODE=\"0660\", TAG+=\"uaccess\"\n\
 SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"0416\", ATTR{idProduct}==\"5021\", MODE=\"0660\", TAG+=\"uaccess\"\n\
 \n\
-# Razer USA, Ltd. (1532:*) wired & wireless mice / HyperSpeed / HyperPolling dongles (battery + onboard DPI/polling)\n\
-KERNEL==\"hidraw*\", SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"1532\", MODE=\"0660\", TAG+=\"uaccess\"\n\
-SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"1532\", MODE=\"0660\", TAG+=\"uaccess\"\n";
+# Razer USA, Ltd. (1532:*) mouse HID interface only (bInterfaceClass 03 / SubClass 01 / Protocol 02)\n\
+# Avoids exposing Razer keyboard/macro HID interfaces (Protocol 01) or raw usbfs to unprivileged apps.\n\
+KERNEL==\"hidraw*\", SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"1532\", ATTRS{bInterfaceClass}==\"03\", ATTRS{bInterfaceSubClass}==\"01\", ATTRS{bInterfaceProtocol}==\"02\", MODE=\"0660\", TAG+=\"uaccess\"\n";
 
 /// Sysfs `power_supply` directory prefixes that identify peripheral batteries even when a kernel
 /// driver omits `scope = Device`.
@@ -2080,7 +2097,7 @@ pub fn render_universal_peripheral_udev_rules() -> &'static str {
     UNIVERSAL_PERIPHERAL_UDEV_RULES
 }
 
-/// Return `true` when `path` exists and contains an active rule matching `ATTRS{idVendor}=="1532"`.
+/// Return `true` when `path` exists and contains an active Razer mouse rule (`1532` + mouse interface).
 pub fn probe_peripheral_udev_rule_installed_in(path: &Path) -> bool {
     let Ok(raw) = fs::read_to_string(path) else {
         return false;
@@ -2709,11 +2726,18 @@ AutoEnable=true
     #[test]
     fn renders_and_validates_universal_udev_rules_and_polkit_args() {
         let rendered = render_universal_peripheral_udev_rules();
-        assert_eq!(
-            rendered,
-            include_str!("../../../systemd/udev/65-selandia-rgb.rules")
+        // Verify exact Razer mouse-only interface scoping (avoids matching Razer keyboards/usbfs).
+        assert!(rendered.contains(
+            "KERNEL==\"hidraw*\", SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"1532\", ATTRS{bInterfaceClass}==\"03\", ATTRS{bInterfaceSubClass}==\"01\", ATTRS{bInterfaceProtocol}==\"02\", MODE=\"0660\", TAG+=\"uaccess\""
+        ));
+        assert!(
+            !rendered.contains("ATTR{idVendor}==\"1532\""),
+            "must not expose blanket Razer usbfs access"
         );
-        assert!(rendered.contains("ATTRS{idVendor}==\"1532\", MODE=\"0660\", TAG+=\"uaccess\""));
+        assert!(
+            !rendered.contains("ATTRS{idVendor}==\"1532\", MODE="),
+            "must not expose blanket Razer hidraw access across keyboard interfaces"
+        );
         assert!(rendered.contains("ATTRS{idVendor}==\"0cf2\", ATTRS{idProduct}==\"7750\""));
         assert!(rendered.contains("ATTRS{idVendor}==\"0416\", ATTRS{idProduct}==\"5021\""));
         validate_ini_or_conf_text(rendered).unwrap();

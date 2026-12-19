@@ -19,10 +19,24 @@ pub const PACMAN_CONF_PATH: &str = "/etc/pacman.conf";
 const THP_SYSFS_DIR: &str = "/sys/kernel/mm/transparent_hugepage";
 const PROC_SYS_VM_DIR: &str = "/proc/sys/vm";
 
-const THP_APPLY_PKEXEC_SCRIPT: &str =
-    "install -Dm0644 \"$1\" \"$2\" && systemd-tmpfiles --create \"$2\"";
-const SYSCTL_APPLY_PKEXEC_SCRIPT: &str =
-    "install -Dm0644 \"$1\" \"$2\" && sysctl --load=\"$2\"";
+// Roll back to prior file content (or remove newly created file) if live apply fails so broken
+// sysctl / tmpfiles configs never persist across reboot.
+const THP_APPLY_PKEXEC_SCRIPT: &str = "\
+orig=\"\"; if [ -f \"$2\" ]; then orig=$(mktemp); cp -p \"$2\" \"$orig\"; fi; \
+cleanup() { rm -f \"$orig\"; }; trap cleanup EXIT; \
+install -Dm0644 \"$1\" \"$2\"; \
+if ! systemd-tmpfiles --create \"$2\"; then \
+  if [ -n \"$orig\" ]; then install -Dm0644 \"$orig\" \"$2\"; else rm -f \"$2\"; fi; \
+  exit 1; \
+fi";
+const SYSCTL_APPLY_PKEXEC_SCRIPT: &str = "\
+orig=\"\"; if [ -f \"$2\" ]; then orig=$(mktemp); cp -p \"$2\" \"$orig\"; fi; \
+cleanup() { rm -f \"$orig\"; }; trap cleanup EXIT; \
+install -Dm0644 \"$1\" \"$2\"; \
+if ! sysctl --load=\"$2\"; then \
+  if [ -n \"$orig\" ]; then install -Dm0644 \"$orig\" \"$2\"; else rm -f \"$2\"; fi; \
+  exit 1; \
+fi";
 
 /// Snapshot of live kernel memory / THP settings and `/etc/pacman.conf` options.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,15 +187,16 @@ pub fn render_thp_tmpfiles_conf(mode: &str) -> Result<String, SystemOpsError> {
     ))
 }
 
-/// Validate safe ranges for `vm.swappiness`, `vm.max_map_count`, and `vm.vfs_cache_pressure`.
+/// Validate safe ranges for `vm.swappiness` (`0..=200`, matching Linux kernel & ZRAM `150..=180`),
+/// `vm.max_map_count`, and `vm.vfs_cache_pressure`.
 pub fn validate_vm_tunables(
     swappiness: u32,
     max_map_count: u64,
     vfs_cache_pressure: u32,
 ) -> Result<(), SystemOpsError> {
-    if !(1..=100).contains(&swappiness) {
+    if swappiness > 200 {
         return Err(SystemOpsError::Validation(format!(
-            "vm.swappiness {swappiness} out of safe range (expected 1..=100)"
+            "vm.swappiness {swappiness} out of safe range (expected 0..=200)"
         )));
     }
     if !(65_530..=2_147_483_642).contains(&max_map_count) {
@@ -533,9 +548,11 @@ mod tests {
         assert!(never_conf.contains("w- /sys/kernel/mm/transparent_hugepage/enabled - - - - never"));
         assert!(render_thp_tmpfiles_conf("bogus").is_err());
 
+        assert!(validate_vm_tunables(0, 1_048_576, 50).is_ok());
         assert!(validate_vm_tunables(60, 1_048_576, 50).is_ok());
-        assert!(validate_vm_tunables(0, 1_048_576, 50).is_err());
-        assert!(validate_vm_tunables(101, 1_048_576, 50).is_err());
+        assert!(validate_vm_tunables(180, 1_048_576, 50).is_ok());
+        assert!(validate_vm_tunables(200, 1_048_576, 50).is_ok());
+        assert!(validate_vm_tunables(201, 1_048_576, 50).is_err());
         assert!(validate_vm_tunables(60, 1000, 50).is_err());
         assert!(validate_vm_tunables(60, 2_147_483_643, 50).is_err());
         assert!(validate_vm_tunables(60, 1_048_576, 9).is_err());

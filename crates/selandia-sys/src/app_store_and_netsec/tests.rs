@@ -353,6 +353,13 @@ Status: active
         build_delete_ufw_rule_args(3).unwrap(),
         vec!["ufw", "--force", "delete", "3"]
     );
+    assert!(build_delete_firewalld_port_rule_args("0/tcp").is_err());
+    assert!(build_delete_firewalld_port_rule_args("80/icmp").is_err());
+    assert!(build_delete_firewalld_port_rule_args("service:bad;id").is_err());
+    let rm_port = build_delete_firewalld_port_rule_args("8080/tcp").unwrap();
+    assert_eq!(rm_port.last().map(String::as_str), Some("--remove-port=8080/tcp"));
+    let rm_svc = build_delete_firewalld_port_rule_args("service:ssh").unwrap();
+    assert_eq!(rm_svc.last().map(String::as_str), Some("ssh"));
 }
 
 #[test]
@@ -372,26 +379,26 @@ invalid-relative
 
     let passwd_raw = "\
 root:x:0:0::/root:/usr/bin/bash
-SelandiaNyx:x:1000:1000:Selandia Nyx,Room 42:/home/SelandiaNyx:/usr/bin/fish
+sample-user:x:1000:1000:Sample User,Room 42:/home/sample-user:/usr/bin/fish
 ";
     let parsed_pw = parse_etc_passwd_for_uid(passwd_raw, 1000).unwrap();
-    assert_eq!(parsed_pw.0, "SelandiaNyx");
-    assert_eq!(parsed_pw.1, "Selandia Nyx");
+    assert_eq!(parsed_pw.0, "sample-user");
+    assert_eq!(parsed_pw.1, "Sample User");
     assert_eq!(parsed_pw.2, "/usr/bin/fish");
     assert!(parse_etc_passwd_for_uid(passwd_raw, 9999).is_none());
 
-    assert!(validate_posix_username("SelandiaNyx").is_ok());
+    assert!(validate_posix_username("sample-user").is_ok());
     assert!(validate_posix_username("-evil").is_err());
     assert!(validate_posix_username("bad user").is_err());
     assert!(validate_posix_username("..").is_err());
 
     // Reject shell not in /etc/shells or invalid syntax without invoking pkexec.
     assert!(
-        build_chsh_args_with_shells("SelandiaNyx", "/usr/bin/zsh", &shells, false).is_err()
+        build_chsh_args_with_shells("sample-user", "/usr/bin/zsh", &shells, false).is_err()
     );
     assert_eq!(
-        build_chsh_args_with_shells("SelandiaNyx", "/usr/bin/fish", &shells, false).unwrap(),
-        vec!["chsh", "-s", "/usr/bin/fish", "SelandiaNyx"]
+        build_chsh_args_with_shells("sample-user", "/usr/bin/fish", &shells, false).unwrap(),
+        vec!["chsh", "-s", "/usr/bin/fish", "sample-user"]
     );
 
     let tmp = TempDirGuard::new("greeter-wp");
@@ -403,10 +410,20 @@ SelandiaNyx:x:1000:1000:Selandia Nyx,Room 42:/home/SelandiaNyx:/usr/bin/fish
     fs::write(&empty_png, b"").unwrap();
     assert!(validate_greeter_wallpaper_source(&empty_png).is_err());
 
+    let spoofed_png = tmp.0.join("spoofed.png");
+    fs::write(&spoofed_png, b"#!/bin/sh\necho not-a-png\n").unwrap();
+    assert!(validate_greeter_wallpaper_source(&spoofed_png).is_err());
+
     assert!(validate_greeter_wallpaper_source(&tmp.0).is_err());
 
     let good_webp = tmp.0.join("backdrop.WEBP");
     fs::write(&good_webp, b"RIFF\x00\x00\x00\x00WEBP").unwrap();
+    let link_webp = tmp.0.join("link.webp");
+    std::os::unix::fs::symlink(&good_webp, &link_webp).unwrap();
+    assert!(matches!(
+        validate_greeter_wallpaper_source(&link_webp),
+        Err(SystemOpsError::PermissionDenied(_))
+    ));
     let validated = validate_greeter_wallpaper_source(&good_webp).unwrap();
     assert_eq!(
         build_greeter_wallpaper_install_args(&validated),

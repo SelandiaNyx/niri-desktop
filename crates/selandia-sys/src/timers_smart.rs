@@ -723,8 +723,29 @@ async fn run_systemctl_invocation(
         POLKIT_CONTROL_TIMEOUT
     };
 
+    if !user_scope {
+        return crate::polkit::run_pkexec_strict_async(&args, timeout, desc)
+            .await
+            .map(|_| ())
+            .map_err(|err| match err {
+                crate::polkit::PkexecError::NotFound => SystemOpsError::CommandFailed(
+                    "pkexec is not available in PATH for privileged system timer control".into(),
+                ),
+                crate::polkit::PkexecError::Dismissed => SystemOpsError::PermissionDenied(
+                    "Polkit authentication cancelled or dismissed".into(),
+                ),
+                crate::polkit::PkexecError::AuthOrExecFailed(msg) => {
+                    SystemOpsError::PermissionDenied(msg)
+                }
+                other => SystemOpsError::CommandFailed(other.to_string()),
+            });
+    }
+
     let mut cmd = Command::new(program);
-    cmd.args(&args).env("LC_ALL", "C").stdin(Stdio::null());
+    cmd.args(&args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
 
     let out = tokio::time::timeout(timeout, cmd.output())
         .await
@@ -732,11 +753,6 @@ async fn run_systemctl_invocation(
 
     if !out.status.success() {
         let code = out.status.code().unwrap_or(-1);
-        if !user_scope && matches!(code, 126 | 127) {
-            return Err(SystemOpsError::PermissionDenied(
-                "Polkit authentication cancelled or dismissed".into(),
-            ));
-        }
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let detail = if !stderr.is_empty() {

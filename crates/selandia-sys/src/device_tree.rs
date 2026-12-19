@@ -1585,7 +1585,7 @@ mod tests {
         fs::create_dir_all(&pci_root).unwrap();
 
         // Device 1: Discrete GPU with link speed/width, driver symlink, iommu_group symlink
-        let gpu_dir = pci_root.join("0000:03:00.0");
+        let gpu_dir = pci_root.join("0000:01:00.0");
         fs::create_dir_all(gpu_dir.join("power")).unwrap();
         fs::write(gpu_dir.join("vendor"), "0x8086\n").unwrap();
         fs::write(gpu_dir.join("device"), "0xe20b\n").unwrap();
@@ -1626,7 +1626,7 @@ C 03  Display controller
         assert_eq!(found.len(), 2);
 
         let gpu = &found[0];
-        assert_eq!(gpu.bdf, "0000:03:00.0");
+        assert_eq!(gpu.bdf, "0000:01:00.0");
         assert_eq!(gpu.vendor_id, "8086");
         assert_eq!(gpu.device_id, "e20b");
         assert_eq!(gpu.vendor_name, "Intel Corporation");
@@ -1731,7 +1731,7 @@ SerialNumber=XYZ123456
 MAC: 6C:2F:80:90:A3:7A and AA-BB-CC-DD-EE-FF
 IPv4: 192.168.50.12/24 and 10.0.0.7
 IPv6: fe80::1ff:fe23:4567:890a%wlan0 and 2001:db8:85a3::8a2e:370:7334/64
-PCI: 0000:03:00.0 (8086:e20b) driver xe IOMMU group 14
+PCI: 0000:0a:00.0 (8086:e20b) driver xe IOMMU group 14
 Kernel: 6.18.3-zen1-1-zen
 USB: 3-10.4 (1532:00c5) 480 Mbps
 ";
@@ -1753,7 +1753,7 @@ USB: 3-10.4 (1532:00c5) 480 Mbps
         assert!(clean.contains("<redacted-mac>"));
         assert!(clean.contains("<redacted-ipv4>"));
         assert!(clean.contains("<redacted-ipv6>"));
-        assert!(clean.contains("0000:03:00.0"));
+        assert!(clean.contains("0000:0a:00.0"));
         assert!(clean.contains("8086:e20b"));
         assert!(clean.contains("6.18.3-zen1-1-zen"));
         assert!(clean.contains("1532:00c5"));

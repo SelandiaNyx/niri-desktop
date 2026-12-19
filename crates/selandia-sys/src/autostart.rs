@@ -14,7 +14,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use selandia_ipc::UiLocale;
 use serde::{Deserialize, Serialize};
@@ -687,31 +687,26 @@ pub fn build_host_firewall_toggle_command(
     }
 }
 
-fn run_pkexec_command(program: &str, args: &[&str]) -> Result<(), SystemOpsError> {
-    if !command_in_path("pkexec") {
-        return Err(SystemOpsError::CommandFailed(
+fn run_pkexec_command(_program: &str, args: &[&str]) -> Result<(), SystemOpsError> {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    crate::polkit::run_pkexec_strict_sync(
+        &owned,
+        Duration::from_secs(60),
+        "privileged system operation",
+    )
+    .map(|_| ())
+    .map_err(|err| match err {
+        crate::polkit::PkexecError::NotFound => SystemOpsError::CommandFailed(
             "pkexec is not installed for privileged system operations".into(),
-        ));
-    }
-    let output = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()?;
-    if !output.status.success() {
-        let code = output.status.code().unwrap_or(-1);
-        if code == 126 || code == 127 {
-            return Err(SystemOpsError::PermissionDenied(
-                "Polkit authentication cancelled".into(),
-            ));
+        ),
+        crate::polkit::PkexecError::Dismissed => {
+            SystemOpsError::PermissionDenied("Polkit authentication cancelled".into())
         }
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(SystemOpsError::CommandFailed(if stderr.is_empty() {
-            format!("pkexec exited with status {code}")
-        } else {
-            stderr
-        }));
-    }
-    Ok(())
+        crate::polkit::PkexecError::AuthOrExecFailed(msg) => {
+            SystemOpsError::PermissionDenied(msg)
+        }
+        other => SystemOpsError::CommandFailed(other.to_string()),
+    })
 }
 
 /// Enable or disable the host firewall via Polkit (`ufw` or `firewalld`), dynamically choosing

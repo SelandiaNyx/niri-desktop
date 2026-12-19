@@ -24,12 +24,11 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::process::Command;
 
 use crate::arch_maintenance::{validate_blacklist_module_name, validate_kernel_module_name};
 use crate::arch_mirrors_bundle::{
@@ -322,39 +321,35 @@ pub(crate) fn create_config_backup_bytes(
 }
 
 pub(crate) async fn run_pkexec_args(args: &[String]) -> Result<(), SystemOpsError> {
-    if !command_in_path("pkexec") {
-        return Err(SystemOpsError::CommandFailed(
+    crate::polkit::run_pkexec_strict_async(
+        args,
+        Duration::from_secs(90),
+        "privileged system configuration update",
+    )
+    .await
+    .map(|_| ())
+    .map_err(|err| match err {
+        crate::polkit::PkexecError::NotFound => SystemOpsError::CommandFailed(
             "pkexec is not installed for privileged system configuration update".into(),
-        ));
-    }
-    let output = Command::new("pkexec")
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .await?;
-    if !output.status.success() {
-        let code = output.status.code().unwrap_or(-1);
-        if code == 126 || code == 127 {
-            return Err(SystemOpsError::PermissionDenied(
-                "Polkit authentication cancelled".into(),
-            ));
+        ),
+        crate::polkit::PkexecError::Dismissed => {
+            SystemOpsError::PermissionDenied("Polkit authentication cancelled".into())
         }
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(SystemOpsError::CommandFailed(if stderr.is_empty() {
-            format!("pkexec exited with status {code}")
-        } else {
-            stderr
-        }));
-    }
-    Ok(())
+        crate::polkit::PkexecError::AuthOrExecFailed(msg) => {
+            SystemOpsError::PermissionDenied(msg)
+        }
+        other => SystemOpsError::CommandFailed(other.to_string()),
+    })
 }
 
 pub(crate) fn is_sensitive_etc_path(path: &Path) -> bool {
+    let sensitive_dirs = ["sudoers.d", "polkit-1", "pam.d", "security", "sshd_config.d"];
     let sensitive_names = [
         "shadow",
         "shadow-",
         "gshadow",
         "gshadow-",
+        "opasswd",
         "passwd",
         "passwd-",
         "group",
@@ -364,22 +359,48 @@ pub(crate) fn is_sensitive_etc_path(path: &Path) -> bool {
         "crypttab",
         "subuid",
         "subgid",
+        "sshd_config",
+        "fstab",
+        "nsswitch.conf",
+        "shells",
+        "locale.gen",
+        "machine-id",
     ];
-    for comp in path.components() {
-        let s = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
-        if s == "sudoers.d" || s == "polkit-1" || sensitive_names.contains(&s.as_str()) {
+    let components: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    for (idx, s) in components.iter().enumerate() {
+        if sensitive_dirs.contains(&s.as_str()) || sensitive_names.contains(&s.as_str()) {
+            return true;
+        }
+        // Block `/etc/systemd/system` units/drop-ins from generic automated `.pacnew` overwrites.
+        if s == "systemd"
+            && components
+                .get(idx + 1)
+                .is_some_and(|next| next == "system")
+        {
             return true;
         }
     }
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         let lower = name.to_ascii_lowercase();
-        if sensitive_names.contains(&lower.as_str())
-            || lower.starts_with("ssh_host_")
-            || lower.starts_with("id_rsa")
-            || lower.starts_with("id_ed25519")
-            || lower.ends_with(".key")
-            || lower.ends_with(".pem")
-            || lower.contains("wpa_supplicant")
+        let base_no_pac = lower
+            .strip_suffix(".pacnew")
+            .or_else(|| lower.strip_suffix(".pacsave"))
+            .unwrap_or(&lower);
+        if sensitive_names.contains(&base_no_pac)
+            || base_no_pac.starts_with("ssh_host_")
+            || base_no_pac.starts_with("id_rsa")
+            || base_no_pac.starts_with("id_ed25519")
+            || base_no_pac.starts_with("id_ecdsa")
+            || base_no_pac.starts_with("id_dsa")
+            || base_no_pac.ends_with(".key")
+            || base_no_pac.ends_with(".pem")
+            || base_no_pac.ends_with(".p12")
+            || base_no_pac.ends_with(".pfx")
+            || base_no_pac.ends_with(".jks")
+            || base_no_pac.contains("wpa_supplicant")
         {
             return true;
         }
@@ -1833,6 +1854,12 @@ impl ConfigFilesManager {
                 "no saved backup found for {spec_id}"
             )));
         };
+        let latest_meta = fs::symlink_metadata(&latest.backup_path)?;
+        if latest_meta.file_type().is_symlink() || !latest_meta.is_file() {
+            return Err(SystemOpsError::PermissionDenied(
+                "refusing to restore backup from symlink or non-regular file".into(),
+            ));
+        }
         let text = fs::read_to_string(&latest.backup_path)?;
         self.validate_proposed_content(spec_id, &text).await?;
         if entry.requires_polkit {
@@ -2395,6 +2422,37 @@ mod tests {
             mgr.undo_last_change("etc.fstab").await,
             Err(SystemOpsError::PermissionDenied(_))
         ));
+
+        // Verify expanded `is_sensitive_etc_path` coverage for auth, boot, and key material.
+        for sensitive in [
+            "/etc/pam.d/system-auth",
+            "/etc/pam.d/system-auth.pacnew",
+            "/etc/security/faillock.conf",
+            "/etc/ssh/sshd_config",
+            "/etc/ssh/sshd_config.d/10-custom.conf",
+            "/etc/systemd/system/sshd.service",
+            "/etc/opasswd",
+            "/etc/fstab",
+            "/etc/fstab.pacnew",
+            "/etc/nsswitch.conf",
+            "/etc/shells",
+            "/etc/locale.gen",
+            "/etc/machine-id",
+            "/etc/ssl/private/host.p12",
+            "/etc/ssl/private/host.pfx",
+            "/etc/ssl/private/store.jks",
+            "/etc/ssh/id_ecdsa",
+            "/etc/ssh/id_dsa",
+        ] {
+            assert!(
+                is_sensitive_etc_path(Path::new(sensitive)),
+                "expected {sensitive} to be classified as sensitive"
+            );
+        }
+        assert!(!is_sensitive_etc_path(Path::new("/etc/pacman.conf")));
+        assert!(!is_sensitive_etc_path(Path::new(
+            "/etc/sysctl.d/99-selandia-studio.conf"
+        )));
 
         // 8. Polkit staged payload + argv builder (strictly direct `install -Dm0644`, no shell, blocks sensitive paths)
         let staged = write_staged_polkit_file(b"vm.swappiness = 60\n").unwrap();

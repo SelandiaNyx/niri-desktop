@@ -360,7 +360,15 @@ pub(crate) fn parse_curl_time_total_ms(stdout: &str, elapsed: Duration) -> u64 {
 async fn run_curl_head_probe(url: &str) -> (CurlProbeResult, Option<String>) {
     let start = Instant::now();
     let mut cmd = Command::new("curl");
+    // `-q` MUST be the very first argument so `~/.curlrc` cannot inject proxy/trace/insecure options.
+    // Restrict both initial requests and `-L` redirects strictly to HTTP/HTTPS (blocks `file://`, etc.).
     cmd.args([
+        "-q",
+        "--disable",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
         "-fsSLI",
         "--max-time",
         &MIRROR_PROBE_TIMEOUT_SECS.to_string(),
@@ -368,6 +376,7 @@ async fn run_curl_head_probe(url: &str) -> (CurlProbeResult, Option<String>) {
         "/dev/null",
         "-w",
         "%{time_total}",
+        "--",
         url,
     ])
     .env("LC_ALL", "C")
@@ -778,15 +787,9 @@ pub fn curated_user_env_presets() -> &'static [UserEnvPreset] {
     USER_ENV_PRESETS
 }
 
-/// Resolve `$XDG_CONFIG_HOME` (honoring `$HOME/.config`).
+/// Resolve `$XDG_CONFIG_HOME` (honoring `$HOME/.config`, trusted `getpwuid_r`, or UID-private `0700` dir).
 pub fn default_xdg_config_dir() -> PathBuf {
-    if let Some(cfg_home) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(cfg_home);
-    }
-    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join(".config");
-    }
-    PathBuf::from("/tmp/selandia-config")
+    crate::fs_safe::resolve_xdg_dir_private_fallback("XDG_CONFIG_HOME", ".config", "config")
 }
 
 /// Resolve `$XDG_CONFIG_HOME/environment.d/61-selandia-user-env.conf`.
@@ -1212,18 +1215,15 @@ pub fn default_bundle_export_path() -> PathBuf {
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
         .or_else(|| {
-            env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join("Documents"))
+            crate::fs_safe::resolve_home_dir_trusted()
+                .ok()
+                .map(|h| h.join("Documents"))
                 .filter(|p| p.is_dir())
         })
-        .or_else(|| {
-            env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .filter(|p| p.is_dir())
-        })
-        .unwrap_or_else(env::temp_dir);
+        .or_else(|| crate::fs_safe::resolve_home_dir_trusted().ok().filter(|p| p.is_dir()))
+        .unwrap_or_else(|| {
+            crate::fs_safe::resolve_xdg_dir_private_fallback("XDG_STATE_HOME", ".local/state", "bundles")
+        });
 
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1637,9 +1637,17 @@ async fn inspect_and_extract_bundle_staged(
     }
     verify_archive_file_metadata(archive_path)?;
 
-    let archive_str = archive_path.to_string_lossy().into_owned();
-    let tzf_out = run_tar_checked(&["-tzf", &archive_str]).await?;
-    let tzvf_out = run_tar_checked(&["-tzvf", &archive_str]).await?;
+    // Guard against GNU `tar` flag injection by canonicalizing archive paths and rejecting
+    // leading `-` paths (plus `--` after options).
+    let canon_archive = fs::canonicalize(archive_path).map_err(SystemOpsError::Io)?;
+    let archive_str = canon_archive.to_string_lossy().into_owned();
+    if archive_str.starts_with('-') || archive_str.contains('\0') {
+        return Err(SystemOpsError::PermissionDenied(
+            "refusing unsafe archive path".into(),
+        ));
+    }
+    let tzf_out = run_tar_checked(&["-tzf", &archive_str, "--"]).await?;
+    let tzvf_out = run_tar_checked(&["-tzvf", &archive_str, "--"]).await?;
     let regular_entries = validate_tar_entry_specs(&tzf_out, &tzvf_out)?;
 
     let stage = tokio::task::spawn_blocking(|| create_unique_stage_dir("selandia-bundle-stage"))
@@ -1654,6 +1662,7 @@ async fn inspect_and_extract_bundle_staged(
         &archive_str,
         "-C",
         &stage_str,
+        "--",
     ])
     .await?;
 
@@ -1680,12 +1689,24 @@ async fn inspect_and_extract_bundle_staged(
             .map(|f| (f.archive_path.as_str(), f.sha256.as_str()))
             .collect();
 
+        // Fail closed: EVERY non-manifest file extracted from the archive MUST appear in
+        // `manifest.files` with a matching SHA-256 digest, and no orphan manifest entry may remain.
+        let mut seen_manifest_paths = std::collections::HashSet::with_capacity(entries_clone.len());
         for (rel, _) in &entries_clone {
+            if rel.starts_with('/') || rel.contains("..") || rel.starts_with('-') {
+                return Err(SystemOpsError::PermissionDenied(format!(
+                    "unsafe archive member path '{rel}'"
+                )));
+            }
             let extracted_file = stage_root.join(rel);
             let bytes = fs::read(&extracted_file)?;
-            if let Some(&expected_sha) = digest_map.get(rel.as_str())
-                && sha256_hex(&bytes) != expected_sha
-            {
+            let Some(&expected_sha) = digest_map.get(rel.as_str()) else {
+                return Err(SystemOpsError::Validation(format!(
+                    "archive member '{rel}' is missing from manifest.files"
+                )));
+            };
+            seen_manifest_paths.insert(rel.as_str());
+            if sha256_hex(&bytes) != expected_sha {
                 return Err(SystemOpsError::Validation(format!(
                     "SHA-256 checksum mismatch for '{rel}' in portable bundle"
                 )));
@@ -1710,6 +1731,15 @@ async fn inspect_and_extract_bundle_staged(
                     validate_posix_env_key(k)?;
                     validate_env_value(&unquote_systemd_env_value(v))?;
                 }
+            }
+        }
+
+        for f in &manifest.files {
+            if !seen_manifest_paths.contains(f.archive_path.as_str()) {
+                return Err(SystemOpsError::Validation(format!(
+                    "manifest entry '{}' missing from archive payload",
+                    f.archive_path
+                )));
             }
         }
 

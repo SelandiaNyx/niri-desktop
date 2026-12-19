@@ -571,30 +571,40 @@ pub struct UserCacheInspection {
     pub trash_files: usize,
 }
 
-fn user_thumbnails_dir() -> PathBuf {
-    if let Some(cache) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(cache).join("thumbnails");
-    }
-    env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join(".cache/thumbnails"))
-        .unwrap_or_else(|| PathBuf::from("/tmp/selandia-thumbnails"))
+fn user_thumbnails_dir() -> Result<PathBuf, SystemOpsError> {
+    crate::fs_safe::resolve_xdg_dir_strict("XDG_CACHE_HOME", ".cache")
+        .map(|p| p.join("thumbnails"))
+        .map_err(|e| {
+            SystemOpsError::PermissionDenied(format!(
+                "refusing cache access without trusted HOME/XDG_CACHE_HOME: {e}"
+            ))
+        })
 }
 
-fn user_trash_dir() -> PathBuf {
-    if let Some(data) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(data).join("Trash");
-    }
-    env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join(".local/share/Trash"))
-        .unwrap_or_else(|| PathBuf::from("/tmp/selandia-trash"))
+fn user_trash_dir() -> Result<PathBuf, SystemOpsError> {
+    crate::fs_safe::resolve_xdg_dir_strict("XDG_DATA_HOME", ".local/share")
+        .map(|p| p.join("Trash"))
+        .map_err(|e| {
+            SystemOpsError::PermissionDenied(format!(
+                "refusing trash access without trusted HOME/XDG_DATA_HOME: {e}"
+            ))
+        })
 }
 
 /// Measure byte size and file count of `~/.cache/thumbnails` and `~/.local/share/Trash` (never following symlinks).
 pub fn inspect_user_caches() -> UserCacheInspection {
-    let thumb_dir = user_thumbnails_dir();
-    let trash_dir = user_trash_dir();
-    let (thumbnails_bytes, thumbnails_files) = measure_dir_non_symlink(&thumb_dir);
-    let (trash_bytes, trash_files) = measure_dir_non_symlink(&trash_dir);
+    let thumb_dir = user_thumbnails_dir().unwrap_or_default();
+    let trash_dir = user_trash_dir().unwrap_or_default();
+    let (thumbnails_bytes, thumbnails_files) = if thumb_dir.as_os_str().is_empty() {
+        (0, 0)
+    } else {
+        measure_dir_non_symlink(&thumb_dir)
+    };
+    let (trash_bytes, trash_files) = if trash_dir.as_os_str().is_empty() {
+        (0, 0)
+    } else {
+        measure_dir_non_symlink(&trash_dir)
+    };
     UserCacheInspection {
         thumbnails_path: thumb_dir,
         thumbnails_bytes,
@@ -640,8 +650,8 @@ fn measure_dir_non_symlink(dir: &Path) -> (u64, usize) {
 /// Safely empty `~/.cache/thumbnails` or `~/.local/share/Trash` (`files` + `info`), strictly refusing symlinks.
 pub fn clean_user_cache(target: SafeCacheTarget) -> Result<u64, SystemOpsError> {
     let root = match target {
-        SafeCacheTarget::Thumbnails => user_thumbnails_dir(),
-        SafeCacheTarget::Trash => user_trash_dir(),
+        SafeCacheTarget::Thumbnails => user_thumbnails_dir()?,
+        SafeCacheTarget::Trash => user_trash_dir()?,
     };
     clean_specific_cache_dir(&root)
 }

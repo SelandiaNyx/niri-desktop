@@ -523,6 +523,7 @@ pub async fn probe_boot_performance(limit: usize) -> BootPerformanceReport {
             .arg("time")
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     );
 
@@ -532,6 +533,7 @@ pub async fn probe_boot_performance(limit: usize) -> BootPerformanceReport {
             .arg("blame")
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     );
 
@@ -680,6 +682,7 @@ pub async fn probe_snapper_snapshots(limit: usize) -> Vec<SnapperSnapshotEntry> 
             .args(["--jsonout", "list-configs"])
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -713,6 +716,7 @@ pub async fn probe_snapper_snapshots(limit: usize) -> Vec<SnapperSnapshotEntry> 
                 .args(["--jsonout", "list"])
                 .env("LC_ALL", "C")
                 .stdin(Stdio::null())
+                .kill_on_drop(true)
                 .output(),
         )
         .await
@@ -728,6 +732,7 @@ pub async fn probe_snapper_snapshots(limit: usize) -> Vec<SnapperSnapshotEntry> 
                     .args(["--jsonout", "-c", &cfg, "list"])
                     .env("LC_ALL", "C")
                     .stdin(Stdio::null())
+                    .kill_on_drop(true)
                     .output(),
             )
             .await

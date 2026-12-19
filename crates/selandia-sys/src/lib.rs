@@ -38,6 +38,7 @@ pub mod deep_kernel;
 pub mod desktop_appearance;
 pub mod device_tree;
 pub mod flatpak_containers;
+pub mod fs_safe;
 pub mod hardware;
 pub mod hardware_control;
 pub mod input_devices;
@@ -46,6 +47,7 @@ pub mod net_advanced;
 pub mod net_control;
 pub mod niri;
 pub mod pam;
+pub mod polkit;
 pub mod process_ctrl;
 pub mod resource_io;
 pub mod sni_tray;
@@ -69,10 +71,11 @@ pub use app_store_and_netsec::{
     FirewallRulesSnapshot, GREETD_CONFIG_PATH, GREETER_BG_TARGET_PATH, ListeningPortInfo,
     PROTECTED_CORE_PACKAGES, PackageOpOutcome, RepoSearchResult, UserAccountInfo,
     apply_firewall_port_rule_via_polkit, build_apply_firewall_port_rule_args,
-    build_chsh_args_with_shells, build_delete_ufw_rule_args,
+    build_chsh_args_with_shells, build_delete_firewalld_port_rule_args, build_delete_ufw_rule_args,
     build_greeter_wallpaper_install_args, build_polkit_install_packages_args,
     build_polkit_snapper_pre_upgrade_args, build_polkit_system_upgrade_args,
-    build_polkit_uninstall_packages_args, curated_app_store_catalog, delete_ufw_rule_via_polkit,
+    build_polkit_uninstall_packages_args, curated_app_store_catalog,
+    delete_firewalld_port_rule_via_polkit, delete_ufw_rule_via_polkit,
     install_official_packages_via_polkit, is_protected_core_package, parse_etc_passwd_for_uid,
     parse_etc_shells, parse_firewalld_list_ports, parse_pacman_ss_output, parse_ss_tulpn_output,
     parse_ufw_status_numbered, parse_ufw_user_rules, probe_curated_app_store,
@@ -242,10 +245,11 @@ pub use hardware_control::{
     ALLOWED_MAINTENANCE_UNITS, BATTERY_THRESHOLD_TMPFILES_PATH, HwmonSensorReading,
     LOGIND_POWER_DROPIN_PATH, PowerHardwareStatus, PowerKeyAction, PowerProbePaths,
     SensorCategory, USB_NO_AUTOSUSPEND_RULES_PATH, UsbPeripheralInfo, ZRAM_GENERATOR_CONF_PATH,
-    apply_logind_power_policy_via_polkit, apply_zram_config_via_polkit,
+    ZRAM_GENERATOR_DROPIN_PATH, apply_logind_power_policy_via_polkit, apply_zram_config_via_polkit,
     build_battery_threshold_polkit_args, build_logind_power_polkit_args,
     build_maintenance_unit_polkit_args, build_usb_autosuspend_polkit_args, build_zram_polkit_args,
-    classify_hwmon_chip, parse_usb_no_autosuspend_rules, probe_all_hwmon_sensors,
+    classify_hwmon_chip, install_rgb_udev_rule, parse_usb_no_autosuspend_rules,
+    probe_all_hwmon_sensors,
     probe_all_hwmon_sensors_in, probe_power_hardware_status, probe_power_hardware_status_in,
     probe_usb_peripherals, probe_usb_peripherals_in, render_battery_threshold_tmpfiles_conf,
     render_logind_power_dropin, render_usb_no_autosuspend_rules, render_zram_generator_conf,
@@ -371,7 +375,8 @@ pub use system_ops::{
     render_mangohud_config, restore_factory_defaults_transactional, run_seven_layer_health_audit,
     set_cpu_affinity_pref, set_default_app, set_gpu_app_routing_pref, set_system_timezone,
     systemctl_is_active, terminate_user_process, udisks2_mount_removable,
-    udisks2_unmount_removable, update_waydroid_lxc_cpuset_text, waydroid_subapp_android_package,
+    udisks2_unmount_removable, update_waydroid_lxc_cpuset_text, validate_notification_regex,
+    waydroid_subapp_android_package,
 };
 pub use systemd_ctrl::*;
 pub use telemetry::{ProcessHealth, dbus_names, parse_well_known_bus_name};

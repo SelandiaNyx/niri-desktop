@@ -77,9 +77,11 @@ pub enum IpcError {
 }
 
 fn bincode_config() -> impl Options {
+    // Reject trailing garbage bytes inside a wire frame so fuzz/corrupt payloads fail closed
+    // instead of silently ignoring extra unparsed data after the valid message.
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
-        .allow_trailing_bytes()
+        .reject_trailing_bytes()
         .with_limit(MAX_FRAME_BYTES as u64)
 }
 
@@ -210,4 +212,34 @@ where
 
     let value = decode_payload(codec, &payload)?;
     Ok(Some((value, codec)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bincode_decode_rejects_trailing_garbage_bytes() {
+        let mut payload = encode_payload(WireCodec::Bincode, &42_u32).expect("encode");
+        assert_eq!(
+            decode_payload::<u32>(WireCodec::Bincode, &payload).expect("exact payload decodes"),
+            42
+        );
+        payload.push(0xAA);
+        assert!(
+            decode_payload::<u32>(WireCodec::Bincode, &payload).is_err(),
+            "trailing garbage bytes after bincode payload must be rejected"
+        );
+
+        let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.push(PROTOCOL_VERSION);
+        frame.push(WireCodec::Bincode as u8);
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&payload);
+        assert!(
+            decode_frame_from_slice::<u32>(&frame).is_err(),
+            "frame carrying trailing garbage inside length-prefixed bincode payload must fail"
+        );
+    }
 }

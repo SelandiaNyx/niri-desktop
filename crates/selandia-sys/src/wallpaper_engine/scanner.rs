@@ -156,10 +156,12 @@ pub struct WallpaperLibrarySnapshot {
 
 /// Discover Steam root & secondary SteamLibrary folders from `libraryfolders.vdf`.
 pub fn discover_steam_libraries(home_dir: Option<&Path>) -> Vec<PathBuf> {
-    let home = home_dir
+    let Some(home) = home_dir
         .map(Path::to_path_buf)
-        .or_else(|| env::var_os("HOME").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+        .or_else(|| crate::fs_safe::resolve_home_dir_trusted().ok())
+    else {
+        return Vec::new();
+    };
 
     let defaults = [home.join(".local/share/Steam"), home.join(".steam/steam")];
     let mut libs = Vec::new();

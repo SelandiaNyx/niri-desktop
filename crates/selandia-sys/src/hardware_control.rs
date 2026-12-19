@@ -44,6 +44,9 @@ pub const USB_NO_AUTOSUSPEND_RULES_PATH: &str =
 pub const LOGIND_POWER_DROPIN_PATH: &str = "/etc/systemd/logind.conf.d/50-selandia-power.conf";
 pub const BATTERY_THRESHOLD_TMPFILES_PATH: &str =
     "/etc/tmpfiles.d/98-selandia-battery-threshold.conf";
+/// Isolated `zram-generator` drop-in path (preferred over mutating monolithic `/etc/systemd/zram-generator.conf`).
+pub const ZRAM_GENERATOR_DROPIN_PATH: &str = "/etc/systemd/zram-generator.conf.d/50-selandia.conf";
+/// Legacy monolithic `zram-generator` path retained for read-only fallback detection.
 pub const ZRAM_GENERATOR_CONF_PATH: &str = "/etc/systemd/zram-generator.conf";
 
 /// Strictly allowlisted system maintenance units controllable via Polkit.
@@ -61,16 +64,38 @@ const ZRAM0_SYSFS_DIR: &str = "/sys/block/zram0";
 const SUBPROCESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const ALLOWED_ZRAM_ALGOS: &[&str] = &["zstd", "lz4", "lzo-rle"];
 
-const LOGIND_APPLY_PKEXEC_SCRIPT: &str =
-    "install -Dm0644 \"$1\" \"$2\" && (systemctl reload systemd-logind.service || true)";
-const BATTERY_THRESHOLD_PKEXEC_SCRIPT: &str =
-    "install -Dm0644 \"$1\" \"$2\" && systemd-tmpfiles --create \"$2\"";
-const ZRAM_APPLY_PKEXEC_SCRIPT: &str =
-    "install -Dm0644 \"$1\" \"$2\" && systemctl daemon-reload && (systemctl restart systemd-zram-setup@zram0.service || true)";
+// Reload failures must propagate rather than being silenced via `|| true` so Studio surfaces errors truthfully.
+const LOGIND_APPLY_PKEXEC_SCRIPT: &str = "\
+orig=\"\"; if [ -f \"$2\" ]; then orig=$(mktemp); cp -p \"$2\" \"$orig\"; fi; \
+cleanup() { rm -f \"$orig\"; }; trap cleanup EXIT; \
+install -Dm0644 \"$1\" \"$2\"; \
+if systemctl is-active --quiet systemd-logind.service; then \
+  if ! systemctl reload systemd-logind.service; then \
+    if [ -n \"$orig\" ]; then install -Dm0644 \"$orig\" \"$2\"; else rm -f \"$2\"; fi; \
+    exit 1; \
+  fi; \
+fi";
+const BATTERY_THRESHOLD_PKEXEC_SCRIPT: &str = "\
+orig=\"\"; if [ -f \"$2\" ]; then orig=$(mktemp); cp -p \"$2\" \"$orig\"; fi; \
+cleanup() { rm -f \"$orig\"; }; trap cleanup EXIT; \
+install -Dm0644 \"$1\" \"$2\"; \
+if ! systemd-tmpfiles --create \"$2\"; then \
+  if [ -n \"$orig\" ]; then install -Dm0644 \"$orig\" \"$2\"; else rm -f \"$2\"; fi; \
+  exit 1; \
+fi";
+const ZRAM_APPLY_PKEXEC_SCRIPT: &str = "\
+orig=\"\"; if [ -f \"$2\" ]; then orig=$(mktemp); cp -p \"$2\" \"$orig\"; fi; \
+cleanup() { rm -f \"$orig\"; }; trap cleanup EXIT; \
+install -Dm0644 \"$1\" \"$2\"; \
+if ! (systemctl daemon-reload && systemctl restart systemd-zram-setup@zram0.service); then \
+  if [ -n \"$orig\" ]; then install -Dm0644 \"$orig\" \"$2\"; else rm -f \"$2\"; fi; \
+  systemctl daemon-reload || true; \
+  exit 1; \
+fi";
 const USB_LOCK_ON_PKEXEC_SCRIPT: &str =
     "install -Dm0644 \"$1\" \"$2\" && udevadm control --reload-rules && udevadm trigger --subsystem-match=usb --attr-match=idVendor=\"$3\" --attr-match=idProduct=\"$4\"";
 const USB_LOCK_OFF_PKEXEC_SCRIPT: &str =
-    "install -Dm0644 \"$1\" \"$2\" && udevadm control --reload-rules && for d in /sys/bus/usb/devices/*; do if [ -f \"$d/idVendor\" ] && [ -f \"$d/idProduct\" ] && [ -w \"$d/power/control\" ]; then IFS= read -r v < \"$d/idVendor\" || true; IFS= read -r p < \"$d/idProduct\" || true; if [ \"$v\" = \"$3\" ] && [ \"$p\" = \"$4\" ]; then printf \"auto\" > \"$d/power/control\"; fi; fi; done && udevadm trigger --subsystem-match=usb --attr-match=idVendor=\"$3\" --attr-match=idProduct=\"$4\"";
+    "install -Dm0644 \"$1\" \"$2\" && udevadm control --reload-rules && for d in /sys/bus/usb/devices/*; do if [ -f \"$d/idVendor\" ] && [ -f \"$d/idProduct\" ] && [ -w \"$d/power/control\" ] && [ ! -L \"$d/power/control\" ]; then IFS= read -r v < \"$d/idVendor\" || true; IFS= read -r p < \"$d/idProduct\" || true; if [ \"$v\" = \"$3\" ] && [ \"$p\" = \"$4\" ]; then printf \"auto\" > \"$d/power/control\"; fi; fi; done && udevadm trigger --subsystem-match=usb --attr-match=idVendor=\"$3\" --attr-match=idProduct=\"$4\"";
 
 // ---------------------------------------------------------------------------
 // Shared sysfs helper
@@ -868,11 +893,18 @@ pub fn probe_power_hardware_status_in(
 pub fn probe_power_hardware_status() -> PowerHardwareStatus {
     let oomd_active = probe_system_unit_active("systemd-oomd.service");
     let fstrim_timer_active = probe_system_unit_active("fstrim.timer");
+    let zram_dropin = Path::new(ZRAM_GENERATOR_DROPIN_PATH);
+    let zram_legacy = Path::new(ZRAM_GENERATOR_CONF_PATH);
+    let effective_zram_path = if zram_dropin.is_file() {
+        zram_dropin
+    } else {
+        zram_legacy
+    };
     let paths = PowerProbePaths {
         power_supply_root: Path::new(POWER_SUPPLY_ROOT),
         logind_conf_path: Path::new(LOGIND_CONF_PATH),
         logind_dropin_dir: Path::new(LOGIND_CONF_D_DIR),
-        zram_conf_path: Path::new(ZRAM_GENERATOR_CONF_PATH),
+        zram_conf_path: effective_zram_path,
         proc_swaps_path: Path::new(PROC_SWAPS_PATH),
         zram0_sysfs_dir: Path::new(ZRAM0_SYSFS_DIR),
     };
@@ -1103,7 +1135,8 @@ pub fn render_zram_generator_conf(size_expr: &str, algo: &str) -> Result<String,
     ))
 }
 
-/// Build validated `pkexec` argv for installing `/etc/systemd/zram-generator.conf` and reloading.
+/// Build validated `pkexec` argv for installing `/etc/systemd/zram-generator.conf.d/50-selandia.conf`
+/// and reloading `systemd` generators + `systemd-zram-setup@zram0.service`.
 pub fn build_zram_polkit_args(staged_path: &Path) -> Result<Vec<String>, SystemOpsError> {
     validate_staged_polkit_file(staged_path)?;
     Ok(vec![
@@ -1112,12 +1145,13 @@ pub fn build_zram_polkit_args(staged_path: &Path) -> Result<Vec<String>, SystemO
         ZRAM_APPLY_PKEXEC_SCRIPT.to_string(),
         "selandia-zram-apply".to_string(),
         staged_path.to_string_lossy().into_owned(),
-        ZRAM_GENERATOR_CONF_PATH.to_string(),
+        ZRAM_GENERATOR_DROPIN_PATH.to_string(),
     ])
 }
 
-/// Install `/etc/systemd/zram-generator.conf`, reload systemd generators, and attempt live
-/// `systemd-zram-setup@zram0.service` refresh via Polkit.
+/// Install the isolated drop-in `/etc/systemd/zram-generator.conf.d/50-selandia.conf`, reload
+/// systemd generators, and restart `systemd-zram-setup@zram0.service` via Polkit (propagating
+/// reload errors and rolling back on failure).
 pub fn apply_zram_config_via_polkit(size_expr: &str, algo: &str) -> Result<(), SystemOpsError> {
     if !ensure_command_available("install") || !ensure_command_available("systemctl") {
         return Err(SystemOpsError::CommandFailed(
@@ -1126,11 +1160,18 @@ pub fn apply_zram_config_via_polkit(size_expr: &str, algo: &str) -> Result<(), S
     }
     let rendered = render_zram_generator_conf(size_expr, algo)?;
     validate_ini_or_conf_text(&rendered)?;
-    backup_etc_file_if_readable(Path::new(ZRAM_GENERATOR_CONF_PATH), "etc.zram_generator")?;
+    backup_etc_file_if_readable(Path::new(ZRAM_GENERATOR_DROPIN_PATH), "etc.zram_generator")?;
     let staged = write_staged_polkit_file(rendered.as_bytes())?;
     let args = build_zram_polkit_args(&staged.file_path)?;
     let _ = run_pkexec_sync(&args)?;
     Ok(())
+}
+
+/// Convenience Polkit helper for Studio to install `/etc/udev/rules.d/65-selandia-rgb.rules`
+/// directly (scoped to ENE MS-ARGB, Maxsun USB_HID, and Razer mouse-only HID interfaces) without
+/// pushing users back to a manual terminal command.
+pub fn install_rgb_udev_rule() -> Result<(), SystemOpsError> {
+    crate::wireless_battery::install_peripheral_udev_rules_via_polkit()
 }
 
 /// Build validated `pkexec` argv for enabling/disabling an allowlisted maintenance systemd unit.
@@ -1426,7 +1467,12 @@ mod tests {
 
         let staged_zram = write_staged_polkit_file(zram_rendered.as_bytes()).unwrap();
         let zram_args = build_zram_polkit_args(&staged_zram.file_path).unwrap();
-        assert_eq!(zram_args.last().map(String::as_str), Some(ZRAM_GENERATOR_CONF_PATH));
+        assert_eq!(zram_args.last().map(String::as_str), Some(ZRAM_GENERATOR_DROPIN_PATH));
+        assert!(
+            zram_args[2].contains("systemctl restart systemd-zram-setup@zram0.service")
+                && !zram_args[2].contains("restart systemd-zram-setup@zram0.service || true"),
+            "zram reload errors must propagate with rollback"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

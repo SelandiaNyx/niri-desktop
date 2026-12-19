@@ -663,13 +663,7 @@ pub struct EchoCancelApplyOutcome {
 }
 
 fn xdg_config_home() -> PathBuf {
-    if let Some(dir) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(dir)
-    } else if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(home).join(".config")
-    } else {
-        PathBuf::from("/tmp/.config")
-    }
+    crate::fs_safe::resolve_xdg_dir_private_fallback("XDG_CONFIG_HOME", ".config", "config")
 }
 
 /// Return the default user drop-in path (`$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/52-selandia-echo-cancel.conf`).
@@ -865,13 +859,7 @@ pub fn parse_echo_cancel_conf(raw: &str) -> Option<EchoCancelOptions> {
 }
 
 fn atomic_write_conf(path: &Path, content: &str) -> Result<(), AudioError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("conf.tmp.{}", std::process::id()));
-    fs::write(&tmp, content.as_bytes())?;
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
-    fs::rename(&tmp, path)?;
+    crate::fs_safe::atomic_write_bytes_strict(path, content.as_bytes(), 0o644, true)?;
     Ok(())
 }
 
@@ -930,6 +918,7 @@ async fn check_runtime_echo_cancel_source_active() -> bool {
             .args(["list", "short", "sources"])
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -941,9 +930,10 @@ async fn check_runtime_echo_cancel_source_active() -> bool {
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     stdout.lines().any(|line| {
-        line.contains(SELANDIA_ECHO_CANCEL_SOURCE_NAME)
-            || line.contains("Echo-Cancel")
-            || line.contains("echo-cancel")
+        // Match our exact managed virtual source name (avoid false positives on EasyEffects/other AEC modules).
+        line.split('\t')
+            .nth(1)
+            .is_some_and(|name| name.trim() == SELANDIA_ECHO_CANCEL_SOURCE_NAME)
     })
 }
 
@@ -993,6 +983,7 @@ pub async fn apply_echo_cancel_guard(
             .args(["--user", "try-restart", "pipewire.service"])
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
