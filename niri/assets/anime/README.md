@@ -1,11 +1,25 @@
-# Gemini Cat-Girl & Anime Assets (Sakura Nyan OS 2.0)
+# Selandia Nyx · Mascot & Anime SVG Assets (`niri/assets/anime/`)
 
-Mascot artwork based on the Gemini Cat-Girl multi-form character set provided by the user:
-- `mascot-full.png` / `mascot-gemini.png`: Canonical Gemini Starlight cat-girl full-body sprite (default Control Center sidebar).
-- `mascot-antigravity.png`: Antigravity Balloon Gemini form.
-- `mascot-engineer.png`: Cyber Engineer Gemini form (System Ops / Containers).
-- `mascot-obsidian.png`: Obsidian Prism Gemini form (Accounts & Security).
-- `mascot-avatar.png` / `mascot-avatar-64.png` / `mascot-avatar-{gemini,antigravity,engineer,obsidian}.png`: Circular bust portraits for Eww bar launcher, Control Center header, and contextual Nyx/Gemini guide bubbles.
-- `mascot-peek.png`, `mascot-thinking.png`, `mascot-sleepy.png`: Pose variants anchored to the canonical Gemini cat-girl (header peek, AI sidebar thinking, power menu & lockscreen sleepy).
-- `lock-bg.png` / `lock-bg-light.png`: Zero-banding eye-care dark & light Swaylock wallpapers.
-- `*.svg` & `*-symbolic.svg`: Anime sticker and symbolic icon accents (`paw`, `sakura`, `star-sparkle`, `heart`, `cat-ears`, `ribbon`, `cloud`).
+Optional mascot artwork and symbolic SVG stickers shipped for **Selandia Nyx** (`selandia-shell`, `selandia-studio`, and `selandia-lock`). All files listed below exist directly in this directory; legacy `lock-bg*.png` wallpapers from older prototypes are no longer used (backgrounds are managed by `selandia-wallpaperd` and `selandia-lock`).
+
+## Raster Mascot Sprites & Avatars (`.png`)
+- Full-body & form variants:
+  - `mascot-full.png`, `mascot-gemini.png`
+  - `mascot-antigravity.png`
+  - `mascot-engineer.png`
+  - `mascot-obsidian.png`
+- Circular avatars:
+  - `mascot-avatar.png`, `mascot-avatar-64.png`
+  - `mascot-avatar-gemini.png`, `mascot-avatar-antigravity.png`, `mascot-avatar-engineer.png`, `mascot-avatar-obsidian.png`
+- Expression / pose variants:
+  - `mascot-peek.png`, `mascot-thinking.png`, `mascot-sleepy.png`
+
+## Vector Accents & Symbolic Icons (`.svg`)
+Paired color and GTK/symbolic monochrome SVGs:
+- `cat-ears.svg` / `cat-ears-symbolic.svg`
+- `cloud.svg` / `cloud-symbolic.svg`
+- `heart.svg` / `heart-symbolic.svg`
+- `paw.svg` / `paw-symbolic.svg`
+- `ribbon.svg` / `ribbon-symbolic.svg`
+- `sakura.svg` / `sakura-symbolic.svg`
+- `star-sparkle.svg` / `star-sparkle-symbolic.svg`
