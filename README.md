@@ -1,6 +1,6 @@
 # Selandia Nyx · 通用 x86_64 Arch Linux 原生 Rust + GTK4 空间桌面环境 (Niri 26.04+)
 
-**Selandia Nyx** 是面向 **所有 `x86_64` Arch Linux 系发行版（Arch Linux、EndeavourOS、CachyOS、Garuda、Manjaro 等）与任意 CPU / GPU / 显示器硬件** 构建的纯原生 **Rust 2024 + GTK 4.24 + `gtk4-layer-shell` 1.3 + `libadwaita` 1.10** 空间桌面环境（全仓无 Python 运行时依赖，0 必需 AUR 包，无需额外第三方状态栏、通知、锁屏、截图或剪贴板后台服务）。
+**Selandia Nyx** 是面向 **所有 `x86_64` Arch Linux 系发行版（Arch Linux、EndeavourOS、CachyOS、Garuda、Manjaro 等）与任意 CPU / GPU / 显示器硬件** 构建的纯原生 **Rust 2024 + GTK `>= 4.12`（参考校准机 `4.24`）+ `gtk4-layer-shell` `>= 1.0` + `libadwaita` `>= 1.5`（仅 Studio）** 空间桌面环境（全仓无 Python 运行时依赖，0 必需 AUR 包，0 `libddcutil` 硬链接依赖，无需额外第三方状态栏、通知、锁屏、截图或剪贴板后台服务）。
 
 整套桌面由 **12 个原生 Rust Crate** 与 **一键从零部署引导器 `bootstrap.sh`** 协同构成：常驻空间守护进程 `selandia-shell`、**All-in-One 全系统控制中枢 `selandia-studio`**（`Home` 系统总览 + 10 大控制域 + 页内分段子标签，深入 Linux 内核与硬件底层又像现代控制台般简单直观）、`<0.5ms` CLI 控制器 `selandia-ctl`、原生 `ext-session-lock-v1` + `libpam` 会话锁 `selandia-lock`、GPU 交叉淡入动态壁纸守护进程 `selandia-wallpaperd`、原生 `greetd` 登录界面 `selandia-greeter`、纯 Rust 截图标注与 OCR 套件 `selandia-capture`，以及零常驻 `hidraw` 硬件灯效/外设控制器 `selandia-rgb`。
 
@@ -19,13 +19,13 @@
   1. **`ArchitecturalCrisp`（建筑锐角）**：`48px` 贴边侧栏、`12/8/6/4px` 几何圆角、`1px` 细边框与 `2px` 强调脊线。
   2. **`SoftTactile`（温润触感）**：`52px` 悬浮内缩侧栏、`14/10/999px` 胶囊圆角与柔和环境投影。
   3. **`TechnicalChamfer`（工程切角）**：`44px` 紧凑仪表栏、`4/2/0px` 工业切角与 `3px` 遥测脊线。
-  - 内置 **18 套精选深/浅双模预设（36 种组合）**，全部通过 IEC 61966-2-1 **WCAG AAA (`≥ 7.0:1`)** 对比度校验，支持自定义面板透明度（`65%–100%`）与字号缩放（`85%–135%`），并通过模块化 `writers/` 事务原子同步 **Niri、GTK 3/4、Qt6/KDE (`qt6ct`/`kdeglobals`)、Alacritty、Fcitx5、btop、cava、mpv、Fish、Neovim (`SIGUSR1`)、Yazi** 等 31 个目标文件。
+  - 内置 **18 套精选深/浅双模预设（36 种组合）** 与 **壁纸动态取色引擎（`Wu + OKLab WSMeans` 显著性五候选种子 + 共享 SHA-256 磁盘缓存 + 8 种 OKLCH 情绪变体 + 光学中性霜环模式）**，全部通过 IEC 61966-2-1 **WCAG AAA (`≥ 7.0:1`)** 对比度与 `APCA 0.0.98G-4g` 感知参考校验，全仓统一输出 **GTK 4.12 静态展平实色 CSS 方言**（0 `var(--*)` / 0 `color-mix()` / 0 `:root` / 0 `@media`），支持自定义面板透明度（`65%–100%`）与字号缩放（`85%–135%`），并通过模块化 `writers/` 双极性事务写入 (`write_cross_app_themes_pair`) 原子同步 **Niri、GTK 3/4、Qt6/KDE (`qt6ct`/`kdeglobals`)、Alacritty、Fcitx5、btop、cava、mpv、Fish、Neovim (`SIGUSR1`)、Yazi** 等 31 个目标文件。
 
 ### 1.2 原生 Wayland 与系统能力矩阵
 | 桌面子系统 | 原生 Rust 实现模块 | 核心技术规格 |
 | :--- | :--- | :--- |
 | 空间侧栏、快捷面板、OSD、电源、Polkit | `selandia-shell` | `gtk4-layer-shell`（无冗余 `libadwaita`）、惰性 `LRU(2)` CSS 缓存、无启动预热按需构建、帧时钟安全延迟退隐 (`pending_unmaps`) + `350ms` `unrealize`/`malloc_trim(0)` 显存回收、`KeyboardMode::Exclusive`、**Quick Deck 一键深跳 Studio 卡片**与 `0×0` 点击穿透 OSD |
-| 启动器、窗口直达、速算、`>` 命令面板与剪贴板 | `selandia-shell` (**Omni-Ray**) | `760×480` 双栏虚拟化列表、20 秒 `.desktop` 热刷新、`BoundedIconCache` (256 上限)、数学/单位换算、OKLCH 色卡、自动粘贴，以及 **`>` 命令与设置面板（86/86 Studio 卡片 + 14 项即时 OS 动作）** |
+| 启动器、窗口直达、速算、`>` 命令面板与剪贴板 | `selandia-shell` (**Omni-Ray**) | `760×480` 双栏虚拟化列表、20 秒 `.desktop` 热刷新、`BoundedIconCache` (256 上限)、数学/单位换算、OKLCH 色卡、自动粘贴，以及 **`>` 命令与设置面板（87/87 Studio 卡片 + 14 项即时 OS 动作）** |
 | AI 助手侧栏 (`Super+A`) | `selandia-shell` & `selandia-sys::ai` | `420px` 贴边图层抽屉、SQLite WAL 多轮会话、SSRF 防护、OpenAI/Gemini/DeepSeek/Ollama 流式输出，以及 **离主线程零 PII 脱敏硬件诊断上下文芯片** |
 | D-Bus 通知中心、规则引擎与月历抽屉 | `selandia-shell` & `selandia-sys` | `org.freedesktop.Notifications`、SwayNC 兼容正则/紧急度过滤、`Ctrl+F` 实时检索与全键盘导航 (`j/k/d/c/Esc`) |
 | 原生系统托盘 (`SNI` + `DBusMenu`) | `selandia-sys::sni_tray` & `selandia-shell` | `org.kde/freedesktop.StatusNotifierWatcher`、`ARGB32` 像素转换、递归 `DBusMenu`、`NameOwnerChanged` 自动回收 |
@@ -34,7 +34,7 @@
 | 空闲调度、唤醒抑制与硬件色温夜览 | `selandia-wayland` | `ext-idle-notify-v1` v2、`zwp-idle-inhibit-v1`、`zwlr-gamma-control-v1` (`2500K–6500K`) |
 | 原生会话锁与 `greetd` 登录界面 | `selandia-lock` & `selandia-greeter` | `ext-session-lock-v1`、`wp-fractional-scale-v1`、三缓冲 SHM、三角抖动磨砂玻璃、`libpam` 与 `PR_SET_DUMPABLE=0` |
 | 主板 ARGB 与 Razer 无线鼠标外设控制 | `selandia-rgb` | 零常驻纯 Rust Linux `hidraw`（主板 ARGB 主题同步 + Razer HyperSpeed 电量/DPI/回报率/休眠；无对应硬件安全隐藏降级） |
-| All-in-One 全系统控制中枢 (`Super+I`) | `selandia-studio` | `libadwaita` 1.10、`<60ms` 瞬时呈现、图标分组侧栏、`Home` 总览与一键修复、10 大控制域分段子标签、精选/Flatpak/容器管理、`scx`/CPU/GPU/PCIe/USB/网络磁盘 I/O/ZRAM/GRUB/防火墙/Polkit 全栈控制、`Ctrl+K` 及 `selandia-ctl studio <tab> --card <id>` 深跳转 |
+| All-in-One 全系统控制中枢 (`Super+I`) | `selandia-studio` | `libadwaita >= 1.5`、`opt-level = "s"` 体积优化、`<60ms` 瞬时呈现、图标分组侧栏、`Home` 总览与一键修复、10 大控制域分段子标签（含动态壁纸取色与光学霜环工作台）、精选/Flatpak/容器管理、`scx`/CPU/GPU/PCIe/USB/网络磁盘 I/O/ZRAM/GRUB/防火墙/Polkit 全栈控制、`Ctrl+K` 及 `selandia-ctl studio <tab> --card <id>` 深跳转 |
 | `<0.5ms` IPC 控制器与 5 阶段混沌压测 | `selandia-ctl` | 8 字节帧头（`b"SN"` + 版本/编码 + 小端长度）`Bincode`/`Json` Unix Socket RPC、`rail-style` 形态切换、`studio <tab> --card <id>` 深跳转、模块化 `src/monkey/`（10 子模块，含 Stage 1B 畸形帧/卡片 ID 模糊探测与 Stage 5A 悬浮岛矩阵）及 Wayland 虚拟键鼠门禁 |
 
 ---
@@ -46,7 +46,7 @@ Selandia's Niri/
 ├── AGENTS.md              # 最高工程准则（规则 1 通用适配 / 规则 2 All-in-One Studio / 规则 3 模块化与隔离文档）
 ├── crates/                # 12 个纯 Rust 2024 Crate（完整文件职责见 docs/FILE_MAP.md）
 │   ├── selandia-ipc/      # 8-byte (b"SN" + ver + codec + LE len) framed Bincode/Json Unix socket RPC、SetRailStyle、11 页 StudioTab、UiLocale 与事件流
-│   ├── selandia-design/   # 3 种几何原型 × 18 套 WCAG AAA 深浅预设（108 态 × 2 矩阵 + 极端毛玻璃校验）、单语文案校验器、GTK4 CSS 与 writers/ 5 子模块 31 文件同步器
+│   ├── selandia-design/   # 3 种几何原型 × 18 套 WCAG AAA 深浅预设、OKLab 展平 GTK 4.12 CSS、APCA 辅助、Wu+WSMeans 壁纸动态色场与共享 SHA-256 缓存、光学中性霜环、单语文案校验与 writers/ 31 文件双极性同步器
 │   ├── selandia-wayland/  # 纯 Rust data-control 剪贴板、虚拟键鼠、idle-notify、gamma LUT、screencopy 帧缓冲捕获
 │   ├── selandia-sys/      # 全系统后端中枢：
 │   │   └── src/
@@ -95,7 +95,9 @@ Selandia's Niri/
 ├── systemd/               # 用户单元与可选系统模板（greetd / 仅鼠标 HID 的 65-selandia-rgb.rules / tmpfiles THP madvise / snapper 重试 / zram 50-selandia.conf 引导）
 ├── portals/               # xdg-desktop-portal-gnome 优先并显式固定 FileChooser=gtk;、回退 wlr + gtk 的门户路由配置
 ├── tools/                 # lib-gpu-topology.sh (共享 PCI GPU 拓扑分类库)、niri-render-guard.sh (通用 PCI 拓扑守护) 与 system_optimize.sh (包清理审计)
-├── packages.txt           # 纯 Arch 官方仓库依赖清单（46 个核心必需包 + 36 条 # bootstrap 套装注释，0 必需 AUR 包）
+├── packages.txt           # 纯 Arch 官方仓库依赖清单（45 个核心必需包，ddcutil 已改为按需 CLI 可选增强 + 36 条 # bootstrap 套装注释，0 必需 AUR 包）
+├── packaging/             # Arch Linux x86-64 基准打包（packaging/arch/selandia-nyx/PKGBUILD 与 packaging/aur/selandia-nyx-bin/{PKGBUILD,.SRCINFO}）
+├── .github/workflows/     # Arch CI、x86-64 可复现构建/可选 GPG 发布流水线与每周 Arch Rolling ABI 金丝雀探针
 ├── bootstrap.sh           # 一键从零部署引导器（最小 Arch -> 自动探测驱动 + /etc/systemd/zram-generator.conf.d/50-selandia.conf + 完整桌面 + Studio）
 ├── control.sh             # 桌面生命周期管理脚本 (bootstrap/install/repair/build/update/status/doctor/check/clean-cache/uninstall/print-sudo-cleanup/print-cutover)
 ├── install.sh             # 兼容安装入口（转发至 control.sh）
@@ -122,7 +124,7 @@ Selandia's Niri/
 ./control.sh repair               # install 的等价修复别名（重建链接与用户单元并刷新渲染守护）
 ./control.sh build                # 仅编译 cargo build --workspace --release 并更新 ~/.local/bin 软链接
 ./control.sh status               # 只读审计 Arch 依赖包、全部 8 个原生二进制、配置软链接、systemd 与系统级 cutover 状态
-./control.sh check                # 运行完整自检 (niri validate + 键位去重 + 10 脚本 shellcheck + hostile-path systemd-analyze + clippy + 594 tests + 7 端 self-test)
+./control.sh check                # 运行完整自检 (niri validate + 键位去重 + 10 脚本 shellcheck + hostile-path systemd-analyze + clippy + 615 tests + 7 端 self-test)
 ./control.sh clean-cache          # 清理过期 Cargo 调试构建缓存（优先 cargo-sweep --time 14，未装则安全清理 target/debug 并严格保留 target/release）
 ./control.sh print-cutover        # 只读核查可选系统级文件（greetd / udev RGB / THP tmpfiles / snapper drop-in + ZRAM 50-selandia.conf / sysctl / BT Experimental）并输出手动 sudo 指引
 ./control.sh print-sudo-cleanup   # 检查逆向依赖并输出精确的 sudo pacman -Rn 清理命令（绝不自动执行 sudo）
@@ -139,7 +141,7 @@ Selandia's Niri/
 
 | 快捷键 | 功能说明 | 底层路由 (`selandia-ctl`) |
 | :--- | :--- | :--- |
-| **`Super+Space`** | **Omni-Ray** 应用/窗口/速算与 `>` 命令设置面板（86 Studio 卡片 + 14 OS 动作） | `selandia-ctl launcher` |
+| **`Super+Space`** | **Omni-Ray** 应用/窗口/速算与 `>` 命令设置面板（87 Studio 卡片 + 14 OS 动作） | `selandia-ctl launcher` |
 | **`Super+V`** / `Super+Shift+V` | **Omni-Ray** 视觉剪贴板（回车自动粘贴） / 清空未固定记录 | `selandia-ctl clipboard` / `clipboard-clear` |
 | **`Super+A`** | **AI 助手侧栏 (`AI Assistant Drawer`)**（支持一键附带脱敏硬件诊断上下文） | `selandia-ctl ai` |
 | **`Super+Shift+A`** | **快捷控制面板 (`Quick Control Deck`)**（支持一键深跳对应 Studio 设置卡片） | `selandia-ctl quick` |
@@ -186,7 +188,7 @@ Selandia's Niri/
 
 ```bash
 ./check.sh --config   # 校验 niri/config.kdl（含无本地文件全新克隆）& preview.kdl & niri-greeter.kdl、FileChooser=gtk;、5/5 悬浮岛规则对等、键位去重、0 Python、10 脚本 shellcheck 零警告、hostile-path systemd-analyze 及无损脚本自检矩阵
-./check.sh --tests    # cargo clippy -D warnings + 12-crate 全工作区 594 项测试 + 全部 7 个原生组件 --self-test
+./check.sh --tests    # cargo clippy -D warnings + 12-crate 全工作区 615 项测试 + 全部 7 个原生组件 --self-test
 ./check.sh            # 全量配置 + 编译测试 + 27 项核心运行 CLI 工具与 12 个官方运行包 + 当前活跃 Niri 会话健康检查
 ```
 

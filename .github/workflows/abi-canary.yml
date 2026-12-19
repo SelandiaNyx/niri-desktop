@@ -1,0 +1,63 @@
+name: Weekly Arch Rolling ABI Canary
+
+on:
+  schedule:
+    # Run every Monday at 03:17 UTC to catch Arch rolling SONAME / GTK / libmpv ABI shifts early.
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+jobs:
+  abi-canary:
+    name: Probe Arch Rolling SONAMEs, GTK Floor & Headless Self-Tests
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Sync latest Arch rolling libraries
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git rust niri \
+            gtk4 gtk4-layer-shell libadwaita pango cairo librsvg libxkbcommon \
+            sqlite pam libpulse polkit mpv
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build release workspace & audit dynamic ELF linkage
+        run: |
+          cargo build --workspace --release --locked
+          for bin in selandia-shell selandia-studio selandia-ctl selandia-lock selandia-wallpaperd selandia-greeter selandia-capture selandia-rgb; do
+            path="./target/release/$bin"
+            echo "=== Auditing $bin ==="
+            if ldd "$path" | grep -i "not found"; then
+              echo "FAIL: unresolved shared library in $bin" >&2
+              exit 1
+            fi
+            if readelf -d "$path" | grep -qi libddcutil; then
+              echo "FAIL: unexpected libddcutil NEEDED entry in $bin" >&2
+              exit 1
+            fi
+          done
+
+      - name: Verify minimum GTK 4.12 / Libadwaita 1.5 ABI symbols
+        run: |
+          if nm -D ./target/release/selandia-shell | grep -E "gdk_wayland_surface_force_next_commit|gdk_frame_timings_get_result"; then
+            echo "FAIL: static GTK >=4.18/4.24 symbol leaked into selandia-shell" >&2
+            exit 1
+          fi
+          if nm -D ./target/release/selandia-studio | grep -E "adw_toast_overlay_dismiss_all"; then
+            echo "FAIL: static Libadwaita >=1.7 symbol leaked into selandia-studio" >&2
+            exit 1
+          fi
+
+      - name: Run headless component self-tests on latest Arch rolling
+        run: |
+          ./target/release/selandia-lock --self-test
+          ./target/release/selandia-wallpaperd --self-test
+          ./target/release/selandia-greeter --self-test
+          ./target/release/selandia-capture --self-test
+          ./target/release/selandia-rgb --self-test
+          ./check.sh --config

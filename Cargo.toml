@@ -99,6 +99,13 @@ codegen-units = 1
 strip = "symbols"
 opt-level = 3
 
+[profile.release.package.selandia-studio]
+# Optimize the 88k-LoC All-in-One Studio crate for code size (`-Os`) to trim `.text` footprint
+# without touching peak speed of `selandia-shell`, `selandia-wallpaperd`, or `selandia-ctl`.
+# Must explicitly keep `strip = "symbols"` so Cargo's package override does not leave `.symtab`/`.strtab`.
+opt-level = "s"
+strip = "symbols"
+
 [profile.release-fast]
 # Fast local iteration release profile without thin-LTO link stalls.
 inherits = "release"

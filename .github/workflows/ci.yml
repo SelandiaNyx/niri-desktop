@@ -1,0 +1,74 @@
+name: CI (Arch Linux x86_64)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Config, Clippy, Workspace Tests & Headless Self-Tests
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Install Arch Linux build & runtime toolchain (no ddcutil required)
+        run: |
+          pacman -Syu --noconfirm --needed \
+            git rust niri shellcheck \
+            gtk4 gtk4-layer-shell libadwaita pango cairo librsvg libxkbcommon \
+            sqlite pam libpulse polkit mpv \
+            wl-clipboard libnotify tesseract tesseract-data-eng \
+            qt6ct papirus-icon-theme noto-fonts noto-fonts-cjk ttf-jetbrains-mono-nerd \
+            pipewire wireplumber alacritty fish lua
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Niri KDL, Rule 1/3 guards & shell scripts
+        run: ./check.sh --config
+
+      - name: Validate Arch & AUR PKGBUILDs syntax
+        run: |
+          bash -n packaging/arch/selandia-nyx/PKGBUILD
+          bash -n packaging/arch/selandia-nyx/selandia-nyx.install
+          bash -n packaging/aur/selandia-nyx-bin/PKGBUILD
+
+      - name: Clippy (-D warnings across all workspace targets)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Workspace unit & integration tests (all 12 crates)
+        run: cargo test --workspace --locked
+
+      - name: Build release workspace & enforce zero libddcutil SONAME linkage
+        run: |
+          cargo build --workspace --release --locked
+          for bin in selandia-shell selandia-studio selandia-ctl selandia-lock selandia-wallpaperd selandia-greeter selandia-capture selandia-rgb; do
+            path="./target/release/$bin"
+            test -x "$path"
+            if readelf -d "$path" | grep -qi libddcutil; then
+              echo "FAIL: $bin links libddcutil" >&2
+              exit 1
+            fi
+            if ldd "$path" | grep -qi libddcutil; then
+              echo "FAIL: $bin dynamically resolves libddcutil" >&2
+              exit 1
+            fi
+          done
+
+      - name: Headless native component self-tests
+        run: |
+          ./target/release/selandia-lock --self-test
+          ./target/release/selandia-wallpaperd --self-test
+          ./target/release/selandia-greeter --self-test
+          ./target/release/selandia-capture --self-test
+          ./target/release/selandia-rgb --self-test

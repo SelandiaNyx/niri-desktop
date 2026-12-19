@@ -1,0 +1,186 @@
+name: Release (Arch x86_64 Tarball, Pacman Repo & AUR)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional release version without leading v (defaults to Cargo workspace version)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  build-release:
+    name: Build x86-64 Baseline Binaries & Arch Package
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C target-cpu=x86-64"
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Install Arch Linux build & packaging dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            git rust niri zstd gnupg pacman-contrib \
+            gtk4 gtk4-layer-shell libadwaita pango cairo librsvg libxkbcommon \
+            sqlite pam libpulse polkit mpv
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release metadata & SOURCE_DATE_EPOCH
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+            tag="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            ver="${{ inputs.version }}"
+            tag="v${ver}"
+          else
+            ver="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
+            tag="v${ver}-dev.${GITHUB_RUN_NUMBER}"
+          fi
+          epoch="$(git log -1 --format=%ct)"
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "SOURCE_DATE_EPOCH=${epoch}" >> "$GITHUB_ENV"
+
+      - name: Build x86-64 baseline release binaries
+        run: |
+          cargo build --workspace --release --locked
+          stat -c '%n %s' target/release/selandia-{shell,studio,ctl,lock,wallpaperd,greeter,capture,rgb}
+
+      - name: Verify zero libddcutil linkage & headless self-tests
+        run: |
+          for bin in selandia-shell selandia-studio selandia-ctl selandia-lock selandia-wallpaperd selandia-greeter selandia-capture selandia-rgb; do
+            path="./target/release/$bin"
+            ! readelf -d "$path" | grep -qi libddcutil
+            ! ldd "$path" | grep -qi libddcutil
+          done
+          ./target/release/selandia-lock --self-test
+          ./target/release/selandia-wallpaperd --self-test
+          ./target/release/selandia-greeter --self-test
+          ./target/release/selandia-capture --self-test
+          ./target/release/selandia-rgb --self-test
+
+      - name: Package portable x86_64 tarball (.tar.zst) & SHA256SUMS
+        run: |
+          ver="${{ steps.meta.outputs.version }}"
+          stage="dist/selandia-nyx-${ver}-x86_64"
+          mkdir -p "$stage/bin" "$stage/share/selandia-nyx" "$stage/lib/systemd/user/niri.service.d" \
+                   "$stage/lib/udev/rules.d" "$stage/lib/tmpfiles.d"
+          for bin in selandia-shell selandia-studio selandia-ctl selandia-lock selandia-wallpaperd selandia-greeter selandia-capture selandia-rgb; do
+            install -Dm0755 "target/release/$bin" "$stage/bin/$bin"
+          done
+          sed 's|@BIN_DIR@|/usr/bin|g' systemd/selandia-shell.service.in \
+            > "$stage/lib/systemd/user/selandia-shell.service"
+          install -Dm0644 systemd/selandia-niri.target "$stage/lib/systemd/user/selandia-niri.target"
+          sed 's|@RENDERGUARD@|/usr/share/selandia-nyx/tools/niri-render-guard.sh|g' \
+            systemd/niri.service.d/10-gpu-render-guard.conf.in \
+            > "$stage/lib/systemd/user/niri.service.d/10-gpu-render-guard.conf"
+          install -Dm0644 systemd/udev/65-selandia-rgb.rules "$stage/lib/udev/rules.d/65-selandia-rgb.rules"
+          install -Dm0644 systemd/tmpfiles/99-selandia-thp-madvise.conf "$stage/lib/tmpfiles.d/99-selandia-thp-madvise.conf"
+          cp -a niri portals tools packages.txt "$stage/share/selandia-nyx/"
+          cp -a systemd/greetd systemd/system "$stage/share/selandia-nyx/"
+          mkdir -p release-artifacts
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            -C dist -cf - "selandia-nyx-${ver}-x86_64" \
+            | zstd -19 -T0 -o "release-artifacts/selandia-nyx-${ver}-x86_64.tar.zst"
+          (cd release-artifacts && sha256sum "selandia-nyx-${ver}-x86_64.tar.zst" > SHA256SUMS)
+
+      - name: Build Arch .pkg.tar.zst & pacman repository database
+        run: |
+          ver="${{ steps.meta.outputs.version }}"
+          useradd -m builder || true
+          work=/tmp/selandia-pkgbuild
+          rm -rf "$work"
+          mkdir -p "$work"
+          cp packaging/aur/selandia-nyx-bin/PKGBUILD "$work/PKGBUILD"
+          cp packaging/arch/selandia-nyx/selandia-nyx.install "$work/selandia-nyx.install"
+          cp "release-artifacts/selandia-nyx-${ver}-x86_64.tar.zst" "$work/"
+          sha="$(awk '{print $1}' release-artifacts/SHA256SUMS)"
+          sed -i "s|^pkgver=.*|pkgver=${ver//-/_}|" "$work/PKGBUILD"
+          sed -i "s|^source=.*|source=(\"selandia-nyx-${ver}-x86_64.tar.zst\")|" "$work/PKGBUILD"
+          sed -i "s|^sha256sums=.*|sha256sums=('${sha}')|" "$work/PKGBUILD"
+          chown -R builder:builder "$work"
+          su builder -c "cd '$work' && makepkg -f --noconfirm"
+          mkdir -p pacman-repo/x86_64
+          cp "$work"/*.pkg.tar.zst release-artifacts/
+          cp "$work"/*.pkg.tar.zst pacman-repo/x86_64/
+          repo-add pacman-repo/x86_64/selandia-nyx.db.tar.zst pacman-repo/x86_64/*.pkg.tar.zst
+          (cd release-artifacts && sha256sum *.tar.zst > SHA256SUMS)
+
+      - name: Optional GPG signing (runs only when GPG_PRIVATE_KEY secret is configured)
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          if [[ -z "${GPG_PRIVATE_KEY}" ]]; then
+            echo "[INFO] GPG_PRIVATE_KEY secret not configured; skipping detached GPG signatures."
+            exit 0
+          fi
+          export GNUPGHOME=/tmp/selandia-gnupg
+          mkdir -p "$GNUPGHOME" && chmod 700 "$GNUPGHOME"
+          printf '%s\n' "${GPG_PRIVATE_KEY}" | gpg --batch --import
+          for f in release-artifacts/*.tar.zst release-artifacts/SHA256SUMS pacman-repo/x86_64/*.pkg.tar.zst pacman-repo/x86_64/selandia-nyx.db.tar.zst; do
+            [[ -f "$f" ]] || continue
+            if [[ -n "${GPG_PASSPHRASE}" ]]; then
+              printf '%s' "${GPG_PASSPHRASE}" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --detach-sign --armor "$f"
+            else
+              gpg --batch --yes --detach-sign --armor "$f"
+            fi
+          done
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: selandia-nyx-release-${{ steps.meta.outputs.version }}
+          path: |
+            release-artifacts/*
+            pacman-repo/**
+
+      - name: Publish GitHub Release on tag push
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-artifacts/*
+
+  publish-pacman-pages:
+    name: Publish Arch Pacman Repo to GitHub Pages (optional)
+    needs: build-release
+    if: github.ref_type == 'tag' && vars.ENABLE_PACMAN_PAGES == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: selandia-nyx-release-${{ needs.build-release.outputs.version }}
+          path: pages-stage
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: pages-stage/pacman-repo
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

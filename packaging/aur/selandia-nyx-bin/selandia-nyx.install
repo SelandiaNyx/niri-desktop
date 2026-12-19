@@ -1,0 +1,21 @@
+# shellcheck shell=bash
+post_install() {
+  cat <<'EOF'
+==> Selandia Nyx installed to /usr/bin and /usr/share/selandia-nyx.
+==> User configs (~/.config/niri) and /etc/greetd are NEVER overwritten automatically.
+==> Quick user setup:
+    1. Copy or link default Niri config:
+       cp -rn /usr/share/selandia-nyx/niri "${XDG_CONFIG_HOME:-$HOME/.config}/niri"
+    2. Enable user session target inside Niri:
+       systemctl --user daemon-reload
+       systemctl --user add-wants niri.service selandia-niri.target
+    3. Optional: install 'ddcutil' for external monitor DDC/CI brightness control.
+EOF
+}
+
+post_upgrade() {
+  cat <<'EOF'
+==> Selandia Nyx upgraded. Reload systemd user units & restart shell when ready:
+    systemctl --user daemon-reload && systemctl --user restart selandia-shell.service
+EOF
+}

@@ -5,7 +5,7 @@
 ## 原生 Rust + GTK4 空间桌面架构全景
 
 ### 一、 架构概览
-Selandia Nyx 采用 **12 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库 + 8 个原生可执行组件）** 与 **纯 Bash 会话/生命周期脚本** 构建面向 **所有 `x86_64` Arch Linux 系发行版及任意硬件拓扑** 的 Wayland 原生空间桌面栈，运行于 **Arch Linux (`Niri >= 26.04`, `GTK >= 4.16` [参考校准机 `4.24`], `gtk4-layer-shell >= 1.0`, `libadwaita >= 1.5` [仅 Studio])**：
+Selandia Nyx 采用 **12 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库 + 8 个原生可执行组件）** 与 **纯 Bash 会话/生命周期脚本** 构建面向 **所有 `x86_64` Arch Linux 系发行版及任意硬件拓扑** 的 Wayland 原生空间桌面栈，运行于 **Arch Linux (`Niri >= 26.04`, `GTK >= 4.12` [参考校准机 `4.24`], `gtk4-layer-shell >= 1.0`, `libadwaita >= 1.5` [仅 Studio])**：
 
 | 架构维度 | 原生工程实现 |
 | :--- | :--- |
@@ -13,7 +13,7 @@ Selandia Nyx 采用 **12 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库
 | 快捷键 RPC 调度延迟 | **`< 0.5 ms`**（`niri/scripts/desktop` 直接 `exec` `selandia-ctl`，8 字节帧头 `b"SN"` + 版本 + 编码 + 小端长度，`Bincode`/`Json` Unix Socket） |
 | 侧栏布局与停靠形态 | **Spatial Glass v2 多段悬浮岛 `Nyx Rail`**（默认 5 岛独立 Layer-Shell 表面，岛间 100% 透出原始壁纸并支持穿透点击，可一键经 `SetRailStyle` / `selandia-ctl rail-style` 热切换至经典连续侧栏 `UnifiedSpine`），支持四向即时重排、空工作区微点折叠、滚轮工作区/音量直控、`3px` Cairo 微仪表负荷条（`telemetry.rs` `set_content_height(3)`，规范/注释目标 `2px`）、无线电量与原生 SNI 系统托盘 |
 | 系统设置工作台 | **11 页 All-in-One Studio (`selandia-studio`)**：`Home` 系统总览（含一键修复与 `.pacnew` 横幅）+ 10 大分段子标签控制域，`<60ms` 非阻塞呈现 + `Ctrl+K` / `--card` 子标签感知深跳转 |
-| 命令面板与快捷联动 | **Omni-Ray `>` 命令与设置面板**（覆盖 **86/86 Studio 设置卡片** + **14 项即时 OS 动作**）与 **Quick Deck 一键深跳转**，统一经 `OpenStudioCard` IPC 直达指定标签与卡片 |
+| 命令面板与快捷联动 | **Omni-Ray `>` 命令与设置面板**（覆盖 **87/87 Studio 设置卡片** + **14 项即时 OS 动作**）与 **Quick Deck 一键深跳转**，统一经 `OpenStudioCard` IPC 直达指定标签与卡片 |
 | 界面语言体系 | `UiLocale::{ZhCn, EnUs}` 纯净单语实时切换（内建 `validate_single_language_copy` 编译/自检门禁） |
 | 运行时包依赖 | 全仓 `*.py = 0`，核心依赖全部来自 Arch 官方仓库（0 必需 AUR 包，0 `bindgen`/`cmake` 构建依赖） |
 
@@ -28,7 +28,7 @@ Selandia Nyx 采用 **12 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库
    - 定义 `UiLocale`、`DockEdge`、`RailStyle`（`FloatingIslands` 默认 / `UnifiedSpine`）、11 页 `StudioTab`（`Home` + 10 域，兼容 25+ 历史别名）、`ShellSurface`、扩展 `DaemonRequest`（含 `SetRailStyle { style, show_telemetry }`、`OpenStudioCard { tab, card_id }` 与 `is_valid_studio_card_id` `^[a-z0-9_-]{1,64}$` 校验、`ReloadTheme`、`SetDockEdge`、`SetLocale`、`ScreenRecordToggle`、`OcrCapture`、`SetClockTimezone`）及 `ShellStateSnapshot` 完整状态快照协议。
 2. **`crates/selandia-design/`**：
    - 定义 `ArchitecturalCrisp` (`48px`)、`SoftTactile` (`52px`)、`TechnicalChamfer` (`44px`) 三大几何原型与 **18 套深/浅双模预设（36 种组合）**。
-   - 内置 IEC 61966-2-1 相对亮度与 WCAG AAA (`>= 7.0:1`) 二分对比度求解器、单语文案合规校验器 (`i18n::validate_single_language_copy`)、在 `GTK 4.24.2` `CssProvider` 实测通过 **108 态 × 2 矩阵**（`18 × 2 × 3` 护眼 + `18 × 2 × 3` 几何原型）与 **18 套极端毛玻璃对比度矩阵** **0 错误 0 警告** 的样式表生成器，以及防祖先/目标符号链接穿透的 **模块化 5 子模块 `writers/`（31 文件事务级跨生态同步器）**（Niri `theme.kdl`、GTK 3/4 `settings.ini`、Qt6/KDE `qt6ct` & `kdeglobals`、Alacritty `.toml`、Fcitx5 `classicui`、Fish、Neovim `SIGUSR1`、Yazi、`btop`、`cava`、`mpv`）。
+   - 内置 IEC 61966-2-1 相对亮度与 WCAG AAA (`>= 7.0:1`) 二分对比度求解器、`apca.rs` (`0.0.98G-4g` 内部感知辅助)、`css_flatten.rs`（预乘 Alpha OKLab 静态展平为 **GTK 4.12 纯实色 CSS 方言**，0 `var(--*)`/0 `color-mix()`/0 `:root`/0 `@media`）、`color_field/`（`Wu + OKLab WSMeans` 五候选种子提取、OKLCH 测地阻尼与切镜检测、供 `selandia-shell` 与 `selandia-wallpaperd` 共用的 SHA-256 磁盘缓存与 8 情绪变体求解器）、光学中性霜环模式 (`#ffffff94` / `#101e247a`)、单语文案合规校验器 (`i18n::validate_single_language_copy`)、在 `GtkCssProvider` 实测通过 **108 态 × 2 矩阵** 与 **18 套极端毛玻璃对比度矩阵** **0 错误 0 警告** 的样式表生成器，以及防祖先/目标符号链接穿透的 **模块化 5 子模块 `writers/`（31 文件双极性事务级跨生态同步器 `write_cross_app_themes_pair`）**。
 3. **`crates/selandia-wayland/`**：
    - 纯 Rust Wayland 协议层（0 `bindgen` / 0 `cmake`）：`ext_data_control_manager_v1` / `zwlr_data_control_manager_v1` 剪贴板捕获与密码管理器隐私过滤、`zwp_virtual_keyboard_manager_v1` 终端感知自动粘贴、`zwlr_virtual_pointer_manager_v1`、`ext_idle_notifier_v1` v2、`zwp_idle_inhibit_manager_v1`、`zwlr_gamma_control_manager_v1` 色温 LUT、`ext_background_effect_manager_v1` 模糊，以及 `zwlr_screencopy_manager_v1` + `zxdg_output_manager_v1` 零子进程帧缓冲捕获。
 4. **`crates/selandia-sys/`**：
@@ -53,7 +53,7 @@ Selandia Nyx 采用 **12 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库
    - 统一 `com.selandianyx.Shell` 空间守护进程，将调度核、后端桥与交互表面全面模块化：
      - `src/backend/`（7 模块）：`mod`、`dbus_bridge`、`audio_brightness`、`telemetry_workers`、`wallpaper`、`launchers`（`systemd-run --user --scope --slice=app.slice` Studio 隔离与 `--tab`/`--card` 传递）与 `tests`。
      - `src/daemon/`（8 模块）：`mod`、`surfaces_lifecycle`（帧时钟感知延迟 offscreen unmap `surface_is_frame_preparing`/`pending_unmaps` + next-idle `wl_region` 掩码 + `open_studio_card`）、`theme_engine`、`domain_pipelines`、`ui_events`、`ipc_dispatch`、`runtime` 与 `tests`。
-     - `src/surfaces/`：模块化 `rail/`（9 模块，含 `islands.rs` 5 岛原生悬浮侧栏与热切换）、`quick_deck/`（6 模块，含升级示波器级 Cairo 波形与一键深跳 Studio 卡片）、`omniray/`（4 模块，含按屏幕高度自适应定位与 `>` 命令面板 86 Studio 卡片 + 14 OS 动作）、`ai_drawer/`（5 模块，含 `gio::spawn_blocking` 离主线程脱敏诊断芯片），以及 `notifications`、`osd`、`toast`、`power`、`polkit`、`wallpaper`。
+     - `src/surfaces/`：模块化 `rail/`（9 模块，含 `islands.rs` 5 岛原生悬浮侧栏与热切换）、`quick_deck/`（6 模块，含升级示波器级 Cairo 波形与一键深跳 Studio 卡片）、`omniray/`（4 模块，含按屏幕高度自适应定位与 `>` 命令面板 87 Studio 卡片 + 14 OS 动作）、`ai_drawer/`（5 模块，含 `gio::spawn_blocking` 离主线程脱敏诊断芯片），以及 `notifications`、`osd`、`toast`、`power`、`polkit`、`wallpaper`。
 6. **`crates/selandia-studio/`**：
    - `com.selandianyx.Studio` (`1120×760` `AdwApplicationWindow`)，涵盖 `Home` 总览 + 10 大全模块化控制域目录（`src/domains/*`）与页内分段子标签工作区（包裹非宽度传播横向 `GtkScrolledWindow` 杜绝 `en_US` 溢出），支持 `Ctrl+K` 子标签感知跳转与 `--tab` / `--card` 命令行及单实例深跳转直达。
 7. **`crates/selandia-ctl/`**：
@@ -80,8 +80,13 @@ Selandia Nyx 采用 **12 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库
 - **`portals/niri-portals.conf`**：显式固定 `org.freedesktop.impl.portal.FileChooser=gtk;`，确保无 Nautilus 的 `minimal` 安装同样拥有可用文件选择器。
 - **`niri/scripts/`、`tools/`、`bootstrap.sh`、`control.sh`、`check.sh`**：
   - 全套 **10 个**纯 Bash/POSIX 脚本（含共享 GPU 拓扑分类库 **`tools/lib-gpu-topology.sh`**，被 `tools/niri-render-guard.sh` 与 `niri/scripts/gpu-run` 共同 `source`；`gpu-run` 对专有 NVIDIA PRIME offload 省略 `DRI_PRIME`），通过 `bash -n` 与 `shellcheck --severity=warning` 零警告门禁；`control.sh` 修复了 Bash 5.3 `patsub_replacement` 单元渲染问题并支持 `repair` 别名与扩展版 `print-cutover`（含 `zram-generator.conf.d/50-selandia.conf`、`99-selandia-studio.conf`、Bluetooth `Experimental = true`）。
-- **Phase 0 止血瘦身与当前验证基线**：
-  - 全工作区 **`594` passed / `0` failed**（`capture 14, ctl 28, design 36, greeter 20, ipc 13, lock 26, rgb 9, shell 58 [56 lib + 2 integration], studio 117, sys 241, wallpaperd 15, wayland 17`）；`check.sh --config`、`clippy -D warnings`（已移除 `check.sh` 4 处 inline `RUSTFLAGS="-D warnings"` 杜绝双编译图谱，新增 `Cargo.toml` `dev`/`release-fast` Profile 与 `./control.sh clean-cache`）与 7 端 `--self-test` 全绿。
+- **Phase 0 + Phase 1 演进与当前验证基线**：
+  - 全工作区 **`615` passed / `0` failed**（`capture 14, ctl 28, design 52, greeter 20, ipc 13, lock 26, rgb 9, shell 59 [57 lib + 2 integration], studio 117, sys 244, wallpaperd 16, wayland 17`）；`check.sh --config`、`clippy -D warnings` 与 7 端 `--self-test` 全绿。
+  - **Phase 1 去脆化与视觉跃迁落地（Track 1A / 1C / 1B / 1D）**：
+    - **1A**：`Cargo.toml` 降至 `gtk4/gdk4 = v4_12`、`gtk4-layer-shell = 0.9.0` (1.0)、`libadwaita = v1_5`；`gdk_wayland_surface_force_next_commit` (4.18) 与 `gdk_frame_timings_get_result` (4.24) 改为 `OnceLock + dlsym` 动态解析，Studio `dismiss_all` 改纯 Adw 1.0 弱引用回收；全仓 CSS 经预乘 OKLab 展平为统一 GTK 4.12 `@define-color` 实色方言（0 `var(--*)`/0 `color-mix()`/0 `:root`/0 `@media`）。
+    - **1C**：彻底移除 `selandia-sys/build.rs` `-lddcutil` 硬链接，改按需进程组超时可控的 `ddcutil` CLI 回退与动态 `/dev/i2c-*` 扫描（全 8 二进制 0 `libddcutil` 引用，`PATH=/nonexistent` 零报错优雅降级）。
+    - **1B**：落地 `selandia-design::{apca,color_field}`（`Wu + OKLab WSMeans` 五种子提取、OKLCH 测地阻尼、共享 SHA-256 磁盘缓存、8 情绪变体恒定色相 AAA 求解、ANSI ±12° 色相走廊、`write_cross_app_themes_pair` 31 文件双极性同步、光学中性霜环）、`selandia-wallpaperd` 视频首帧一次性 `64×36` FBO 采样事件、`selandia-shell` 静态壁纸后台抽色（代际 + 路径防竞态守卫）及 Studio Domain 1 `appearance-dynamic-remix` 卡片（同步入 Omni-Ray `>` 87/87 卡片）。
+    - **1D**：`Cargo.toml` 新增 `[profile.release.package.selandia-studio]`（`opt-level = "s"` + `strip = "symbols"`），实测将 `selandia-studio` 成品二进制从 `18.36 MiB` 压至 `15.73 MiB`（`-2.64 MiB` / `-14.4%`）；同步补充 `packaging/{arch/selandia-nyx,aur/selandia-nyx-bin}` 与 `.github/workflows/{ci,release,abi-canary}.yml`（可选 GPG/Pages，本地 `makepkg --printsrcinfo`/`bash -n`/`shellcheck`/YAML 校验全绿）。
   - **Phase 0 内存/显存与磁盘止血落地**：移除 `selandia-shell` 未用 `libadwaita` 依赖、惰性 `LRU(2)` CSS、取消启动期 8 浮层预热（`SELANDIA_PREWARM_OVERLAYS=1` 按需开启）、浮层/OSD/Toast 退隐 `350ms` 后 `unrealize` + `malloc_trim(0)` 回收、Omni-Ray 图标改离主线程惰性 CPU `GdkPixbuf -> MemoryTexture`（避免每图标持留 DMA-BUF）、`shell.db` `>=16 KiB` 剪贴板 BLOB 外置至 `0600` `clipboard_blobs/`、`selandia-wallpaperd` 惰性分配并在淡入后立即释放 `prev_target`、`MALLOC_ARENA_MAX=2`。
   - 真实 Wi-Fi SSID、蓝牙设备名与音频设备名在 Studio 中统一标记 `.nyx-user-content` 原样保留，兼顾真实可读性与单语审计门禁。
   - 隔离 3 轮冷启 Chaos Monkey 实测（含全浮层族 `warmup_ops` 与 `wait_for_reclaim_settled` 回收稳态门禁）：`3822 ops / 6936 ms`、`p50=86 us`、`p95=1.34 ms`、`p99=2.32 ms`、`max=16.94 ms`、`RSS delta=+16,060 KiB`、`FD delta=+3`、`24/24` 畸形 IPC 探测与 `22/22` `OpenStudioCard` 探测通过、`0` GTK/Niri 警告、`0 B` stderr。
@@ -91,7 +96,7 @@ Selandia Nyx 采用 **12 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库
 ### 四、 持续维护铁律
 1. **硬件零写死与通用 Arch 适配红线**：严禁写死宿主 CPU 核心布局、GPU PCI BDF、显示器接口名（如 `DP-6`）或用户名路径（`AGENTS.md` 规则 1）。
 2. **无 `bindgen` / `cmake` 构建红线**：新增系统绑定保持纯 Rust `#[repr(C)]` FFI 或 `wayland-protocols*` crate。
-3. **GTK 4.24.2 CSS 零警告红线**：严禁引入浏览器专属 CSS 属性；样式变更必须通过 `cargo test -p selandia-design` 的 `gtk4::CssProvider` **108 态 × 2 矩阵**零警告测试与 18 预设极端毛玻璃对比度校验。
+3. **GTK 4.12 展平 CSS 零警告红线**：严禁引入浏览器专属 CSS 属性以及 GTK 4.16+ `var(--*)`/`color-mix()`/`:root`/`@media`；样式变更必须通过 `cargo test -p selandia-design` 的 `gtk4::CssProvider` **108 态 × 2 矩阵**零警告测试与 18 预设/8 动态变体 WCAG 对比度校验。
 4. **纯净单语红线**：任何面向用户的文案均须通过 `selandia_design::tr(locale, zh, en)` 提供，并通过 `validate_single_language_copy` 的 `ZhCn` / `EnUs` 双模零违规测试。
 5. **Niri KDL 校验门禁**：任何 `niri/**/*.kdl` 修改提交前必须通过 `niri validate -c niri/config.kdl` 与 `niri validate -c niri/preview.kdl`。
 6. **高内聚模块化与分布式隔离红线**：严禁回流巨型上帝文件或跨文件耦合配置；新增系统能力必须拆分至专职模块并同步更新 [docs/FILE_MAP.md](docs/FILE_MAP.md) 与相关文档（`AGENTS.md` 规则 3）。
