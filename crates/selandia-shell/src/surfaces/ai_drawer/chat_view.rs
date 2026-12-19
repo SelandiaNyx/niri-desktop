@@ -4,9 +4,10 @@
 //! ## What This Module Owns
 //! - [`AiChatView`]: `GtkScrolledWindow` message list, empty-state welcome + starter chips,
 //!   live streaming delta coalescing (`33ms`), collapsible reasoning & hardware diagnostics blocks,
-//!   fenced Markdown code block extraction ([`split_content_segments`]), Copy Code / Copy Reply
-//!   dispatch, and error Retry banner.
-//! - [`localize_default_conv_title`] for pure single-language session titles.
+//!   variable-length/nested fenced Markdown code block extraction ([`split_content_segments`],
+//!   [`extract_first_code_block`]), inline Copy Reply / Copy Code pills with `"Copied"` feedback,
+//!   zero-timer `tnum` response length/duration telemetry micro-badges, and error Retry banner.
+//! - [`localize_default_conv_title`] and [`format_reply_telemetry`] for pure single-language copy.
 //!
 //! ## What This Module Does NOT Own
 //! - Endpoint/model settings panel (`settings_panel.rs`).
@@ -14,8 +15,9 @@
 //! - Layer-Shell window setup, prompt `TextView`, or `AiDrawerSurface` public API (`mod.rs`).
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use selandia_design::tr;
@@ -40,6 +42,10 @@ pub(crate) struct StreamingStateRefs {
     pub streaming_reasoning: Rc<RefCell<String>>,
     pub streaming_content: Rc<RefCell<String>>,
     pub streaming_error: Rc<RefCell<Option<String>>>,
+    pub stream_started_at: Rc<Cell<Option<Instant>>>,
+    /// Maps completed assistant `AiMessageRow.id` -> elapsed wall-clock milliseconds for zero-timer
+    /// `tnum` telemetry badges across conversation switches within the current session.
+    pub reply_durations_ms: Rc<RefCell<HashMap<i64, u64>>>,
 }
 
 /// Callback parameters supplied when rendering message history / empty / error cards.
@@ -204,8 +210,18 @@ impl AiChatView {
                 continue;
             }
             let is_user = msg.role == "user";
-            let (bubble, _, _, _) =
-                build_message_bubble(is_user, &msg.content, None, false, loc, params.ui_tx);
+            let duration_ms = (!is_user)
+                .then(|| params.streaming.reply_durations_ms.borrow().get(&msg.id).copied())
+                .flatten();
+            let (bubble, _, _, _) = build_message_bubble(
+                is_user,
+                &msg.content,
+                None,
+                false,
+                duration_ms,
+                loc,
+                params.ui_tx,
+            );
             self.messages_box.append(&bubble);
         }
 
@@ -222,6 +238,7 @@ impl AiChatView {
                 &live_text,
                 Some(reasoning.as_str()),
                 true,
+                None,
                 loc,
                 params.ui_tx,
             );
@@ -408,35 +425,55 @@ fn is_near_bottom(scroller: &gtk4::ScrolledWindow) -> bool {
     adj.value() >= adj.upper() - adj.page_size() - 24.0
 }
 
+/// Count leading backticks on a trimmed fence line, returning `Some(fence_len)` when the line
+/// opens a fenced code block (3+ backticks, optional info/language tag).
+fn parse_backtick_fence_opener(line: &str) -> Option<usize> {
+    let trimmed = line.trim_start();
+    let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+    (ticks >= 3).then_some(ticks)
+}
+
+/// Return `true` when `line` closes an open backtick fence of length `open_len` (at least
+/// `open_len` backticks followed solely by optional whitespace).
+fn is_backtick_fence_closer(line: &str, open_len: usize) -> bool {
+    let trimmed = line.trim_start();
+    let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+    ticks >= open_len && trimmed[ticks..].trim().is_empty()
+}
+
+/// Split Markdown text into plain prose and fenced code block segments.
+/// Supports variable-length backtick fences (` ``` `, ` ```` `, etc.) so nested triple-backtick
+/// blocks inside a 4-backtick outer fence remain intact, and gracefully yields unclosed fences
+/// at EOF (e.g. truncated or streamed responses).
 pub(crate) fn split_content_segments(text: &str) -> Vec<ContentSegment> {
     let mut out = Vec::new();
-    let mut in_fence = false;
+    let mut open_fence_len: Option<usize> = None;
     let mut cur_text = String::new();
     let mut cur_code = String::new();
     for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            if in_fence {
+        if let Some(fence_len) = open_fence_len {
+            if is_backtick_fence_closer(line, fence_len) {
                 if !cur_code.trim().is_empty() {
                     out.push(ContentSegment::Code(cur_code.trim_end().to_string()));
                 }
                 cur_code.clear();
-                in_fence = false;
+                open_fence_len = None;
             } else {
-                if !cur_text.trim().is_empty() {
-                    out.push(ContentSegment::Text(cur_text.trim_end().to_string()));
-                }
-                cur_text.clear();
-                in_fence = true;
+                cur_code.push_str(line);
+                cur_code.push('\n');
             }
-        } else if in_fence {
-            cur_code.push_str(line);
-            cur_code.push('\n');
+        } else if let Some(fence_len) = parse_backtick_fence_opener(line) {
+            if !cur_text.trim().is_empty() {
+                out.push(ContentSegment::Text(cur_text.trim_end().to_string()));
+            }
+            cur_text.clear();
+            open_fence_len = Some(fence_len);
         } else {
             cur_text.push_str(line);
             cur_text.push('\n');
         }
     }
-    if in_fence && !cur_code.trim().is_empty() {
+    if open_fence_len.is_some() && !cur_code.trim().is_empty() {
         out.push(ContentSegment::Code(cur_code.trim_end().to_string()));
     } else if !cur_text.trim().is_empty() {
         out.push(ContentSegment::Text(cur_text.trim_end().to_string()));
@@ -444,11 +481,106 @@ pub(crate) fn split_content_segments(text: &str) -> Vec<ContentSegment> {
     out
 }
 
+/// Extract the first non-empty fenced code block from a Markdown reply, skipping language tags
+/// and empty/whitespace-only fences. Returns `None` when no code block is present.
+pub(crate) fn extract_first_code_block(markdown: &str) -> Option<String> {
+    split_content_segments(markdown)
+        .into_iter()
+        .find_map(|seg| match seg {
+            ContentSegment::Code(code) => Some(code),
+            ContentSegment::Text(_) => None,
+        })
+}
+
+/// Format compact, strictly single-language `tnum` response length and optional duration telemetry.
+/// Uses pure Chinese units in `zh_CN` so `validate_single_language_copy` rejects zero ASCII leaks.
+pub(crate) fn format_reply_telemetry(
+    char_count: usize,
+    duration_ms: Option<u64>,
+    locale: UiLocale,
+) -> String {
+    match (duration_ms, locale) {
+        (Some(ms), UiLocale::ZhCn) if ms < 1_000 => {
+            format!("{char_count} 字 · {ms} 毫秒")
+        }
+        (Some(ms), UiLocale::ZhCn) => {
+            let secs = (ms as f64) / 1_000.0;
+            format!("{char_count} 字 · {secs:.1} 秒")
+        }
+        (Some(ms), UiLocale::EnUs) if ms < 1_000 => {
+            format!("{char_count} chars · {ms}ms")
+        }
+        (Some(ms), UiLocale::EnUs) => {
+            let secs = (ms as f64) / 1_000.0;
+            format!("{char_count} chars · {secs:.1}s")
+        }
+        (None, UiLocale::ZhCn) => format!("{char_count} 字"),
+        (None, UiLocale::EnUs) => format!("{char_count} chars"),
+    }
+}
+
+/// Apply OpenType tabular numerals (`tnum=1`) via Pango attributes without introducing custom CSS.
+fn apply_tabular_numerals(label: &gtk4::Label) {
+    let attrs = pango::AttrList::new();
+    attrs.insert(pango::AttrFontFeatures::new("tnum=1"));
+    label.set_attributes(Some(&attrs));
+}
+
+/// Build a compact inline copy pill that copies via the GDK clipboard (plus the shell clipboard
+/// event bus for history & toast sync) and shows brief `"Copied"` / `"已复制"` feedback using a
+/// single click-triggered one-shot timer guarded by a weak button reference.
+fn build_inline_copy_pill(
+    label_text: &'static str,
+    copied_label: &'static str,
+    toast_msg: String,
+    payload: String,
+    tx: &UnboundedSender<UiEvent>,
+) -> gtk4::Button {
+    let btn = gtk4::Button::with_label(label_text);
+    btn.add_css_class("nyx-chip");
+    btn.set_cursor_from_name(Some("pointer"));
+    btn.set_focus_on_click(false);
+    btn.set_tooltip_text(Some(label_text));
+    btn.update_property(&[gtk4::accessible::Property::Label(label_text)]);
+
+    let feedback_gen = Rc::new(Cell::new(0u64));
+    let tx_c = tx.clone();
+    btn.connect_clicked(move |b| {
+        if let Some(display) = gdk4::Display::default() {
+            display.clipboard().set_text(&payload);
+        }
+        let _ = tx_c.send(UiEvent::CopyPlainText {
+            text: payload.clone(),
+            toast_label: Some(toast_msg.clone()),
+        });
+
+        let cur_gen = feedback_gen.get().wrapping_add(1);
+        feedback_gen.set(cur_gen);
+        b.set_label(copied_label);
+        b.add_css_class("active");
+
+        let weak_btn = b.downgrade();
+        let gen_ref = Rc::clone(&feedback_gen);
+        glib::timeout_add_local_once(Duration::from_millis(1400), move || {
+            if gen_ref.get() != cur_gen {
+                return;
+            }
+            if let Some(btn_live) = weak_btn.upgrade() {
+                btn_live.set_label(label_text);
+                btn_live.remove_css_class("active");
+            }
+        });
+    });
+
+    btn
+}
+
 fn build_message_bubble(
     is_user: bool,
     content: &str,
     reasoning: Option<&str>,
     is_live: bool,
+    duration_ms: Option<u64>,
     locale: UiLocale,
     tx: &UnboundedSender<UiEvent>,
 ) -> (
@@ -481,23 +613,14 @@ fn build_message_bubble(
         spinner.start();
         hdr_row.append(&spinner);
     } else if !is_user {
-        let copy_reply_btn = gtk4::Button::from_icon_name("edit-copy-symbolic");
-        copy_reply_btn.add_css_class("nyx-icon-btn");
-        copy_reply_btn.set_cursor_from_name(Some("pointer"));
-        copy_reply_btn.set_focus_on_click(false);
-        let tip = tr(locale, "复制回复", "Copy Reply");
-        copy_reply_btn.set_tooltip_text(Some(tip));
-        copy_reply_btn.update_property(&[gtk4::accessible::Property::Label(tip)]);
-        let full = content.to_string();
-        let toast_msg = tr(locale, "已复制 AI 回复", "Copied AI reply").to_string();
-        let tx_c = tx.clone();
-        copy_reply_btn.connect_clicked(move |_| {
-            let _ = tx_c.send(UiEvent::CopyPlainText {
-                text: full.clone(),
-                toast_label: Some(toast_msg.clone()),
-            });
-        });
-        hdr_row.append(&copy_reply_btn);
+        let telemetry_text =
+            format_reply_telemetry(content.chars().count(), duration_ms, locale);
+        let telemetry_lbl = gtk4::Label::new(Some(&telemetry_text));
+        telemetry_lbl.add_css_class("nyx-caption");
+        telemetry_lbl.set_halign(gtk4::Align::End);
+        telemetry_lbl.set_valign(gtk4::Align::Center);
+        apply_tabular_numerals(&telemetry_lbl);
+        hdr_row.append(&telemetry_lbl);
     }
     card.append(&hdr_row);
 
@@ -637,6 +760,31 @@ fn build_message_bubble(
             }
         }
     }
+
+    let actions_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    actions_row.set_halign(gtk4::Align::Start);
+    actions_row.set_margin_top(2);
+
+    let copy_reply_pill = build_inline_copy_pill(
+        tr(locale, "复制回复", "Copy Reply"),
+        tr(locale, "已复制", "Copied"),
+        tr(locale, "已复制 AI 回复", "Copied AI reply").to_string(),
+        content.to_string(),
+        tx,
+    );
+    actions_row.append(&copy_reply_pill);
+
+    if let Some(first_code) = extract_first_code_block(content) {
+        let copy_code_pill = build_inline_copy_pill(
+            tr(locale, "复制代码", "Copy Code"),
+            tr(locale, "已复制", "Copied"),
+            tr(locale, "已复制代码片段", "Copied code block").to_string(),
+            first_code,
+            tx,
+        );
+        actions_row.append(&copy_code_pill);
+    }
+    card.append(&actions_row);
 
     (card, None, think_lbl_out, think_exp_out)
 }

@@ -4,7 +4,7 @@
 //! - Static definitions of **16 Instant OS Actions** ([`OS_ACTIONS`]) executable directly over the
 //!   existing `selandia-shell` [`UiEvent`] bus, with live runtime state badges (`DND`, `Night Light`,
 //!   `Dark/Light`, `Perf Mode`, `Audio Mute`, `Rail Style`, etc.).
-//! - Static definitions of **87 Deep Studio Settings Entries** ([`STUDIO_SETTINGS`]) covering `Home`
+//! - Static definitions of **88 Deep Studio Settings Entries** ([`STUDIO_SETTINGS`]) covering `Home`
 //!   plus all 10 Studio control domains and Wave 1–6 subtab cards (`card_id` anchors verified 1:1
 //!   against `selandia-studio::search_jump`).
 //! - Strict single-language copy accessors (`zh_CN` pure Chinese vs `en_US` pure English) and
@@ -399,10 +399,10 @@ pub(crate) const OS_ACTIONS: &[OsActionEntry] = &[
     },
 ];
 
-/// 86 Deep Studio Settings Entries covering Home + all 10 domains & Wave 1–6 subtab cards.
+/// 88 Deep Studio Settings Entries covering Home + all 10 domains & Wave 1–6 subtab cards.
 /// Every `card_id` matches a real registered anchor in `selandia-studio::search_jump`.
 pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
-    // Home Overview (4 cards)
+    // Home Overview (5 cards)
     StudioSettingEntry {
         tab: StudioTab::Home,
         card_id: "home-overview",
@@ -432,6 +432,16 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         subtitle_zh: "深色外观、护眼夜灯、游戏模式、无线网络、蓝牙与勿扰开关",
         subtitle_en: "Quick toggles for dark mode, night light, gaming, Wi-Fi, and DND",
         keywords: "home quick controls toggles switches 快捷开关 总览开关",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::Home,
+        card_id: "home-modes",
+        icon_name: "starred-symbolic",
+        title_zh: "一键场景模式",
+        title_en: "Quick Scene Modes",
+        subtitle_zh: "一键切换专注、游戏、演示与省电桌面场景并支持恢复先前状态",
+        subtitle_en: "Switch Focus, Gaming, Presentation, and Eco desktop scenes with instant undo",
+        keywords: "home-modes desktop modes scene profile focus gaming presentation eco undo 场景模式 一键场景 专注 游戏 演示 省电 恢复",
     },
     StudioSettingEntry {
         tab: StudioTab::Home,
@@ -1386,6 +1396,7 @@ mod tests {
         }
 
         let expected_wave5_6 = [
+            ("home-modes", StudioTab::Home),
             ("pkg-flatpak-sandbox", StudioTab::PackagesSecurity),
             ("pkg-live-containers", StudioTab::PackagesSecurity),
             ("pkg-mirrorlist", StudioTab::PackagesSecurity),
@@ -1413,8 +1424,23 @@ mod tests {
 
         assert_eq!(
             STUDIO_SETTINGS.len(),
-            87,
-            "expected full 100% parity (87 unique Studio cards) in STUDIO_SETTINGS"
+            88,
+            "expected full 100% parity (88 unique Studio cards) in STUDIO_SETTINGS"
         );
+    }
+
+    #[test]
+    fn omniray_catalog_registers_home_modes_parity_entry() {
+        let entry = STUDIO_SETTINGS
+            .iter()
+            .find(|s| s.card_id == "home-modes")
+            .expect("expected home-modes in Omni-Ray STUDIO_SETTINGS");
+        assert_eq!(entry.tab, StudioTab::Home);
+        assert_eq!(entry.title(UiLocale::ZhCn), "一键场景模式");
+        assert_eq!(entry.title(UiLocale::EnUs), "Quick Scene Modes");
+        for loc in UiLocale::ALL {
+            assert_eq!(validate_single_language_copy(loc, entry.title(loc)), Ok(()));
+            assert_eq!(validate_single_language_copy(loc, entry.subtitle(loc)), Ok(()));
+        }
     }
 }

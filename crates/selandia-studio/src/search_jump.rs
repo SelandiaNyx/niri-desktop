@@ -112,6 +112,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::Home,
+            card_id: "home-modes",
+            zh: "一键场景模式",
+            en: "Quick Scene Modes",
+            sub_zh: "一键联动勿扰、护眼暖光、防休眠、性能档位与侧栏，并支持恢复先前状态",
+            sub_en: "Switch DND, Night Light, idle inhibit, power profile, and rail together in one click with instant undo",
+            kw: "home-modes desktop modes scene profile focus gaming presentation eco restore undo 场景模式 一键场景 专注 游戏 演示 省电 恢复",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Home,
             card_id: "home-quick",
             zh: "快捷开关",
             en: "Quick Controls",
@@ -1126,6 +1135,10 @@ mod tests {
             ("进程 优先级 暂停", "perf-processes"),
             ("自定义快捷键", "keybinds-table"),
             ("系统总览", "home-overview"),
+            ("一键场景模式", "home-modes"),
+            ("场景模式", "home-modes"),
+            ("desktop modes", "home-modes"),
+            ("quick scene modes", "home-modes"),
             ("一键修复", "home-autofix"),
             ("快捷开关", "home-quick"),
             ("整机状态", "home-overview"),
@@ -1220,6 +1233,26 @@ mod tests {
                 "expected '{expected_card}' for query '{query}'"
             );
         }
+    }
+
+    #[test]
+    fn jump_catalog_registers_home_modes_in_home_tab() {
+        let catalog = build_jump_catalog(&[]);
+        let entry = catalog
+            .iter()
+            .find(|item| {
+                matches!(
+                    item.action,
+                    JumpAction::NavigateCard {
+                        tab: StudioTab::Home,
+                        card_id: "home-modes"
+                    }
+                )
+            })
+            .expect("expected home-modes registered under StudioTab::Home");
+        assert_eq!(entry.tab, StudioTab::Home);
+        assert_eq!(entry.title(UiLocale::ZhCn), "一键场景模式");
+        assert_eq!(entry.title(UiLocale::EnUs), "Quick Scene Modes");
     }
 
     #[test]

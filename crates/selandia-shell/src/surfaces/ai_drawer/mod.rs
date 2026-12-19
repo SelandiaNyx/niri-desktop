@@ -22,8 +22,9 @@ mod settings_panel;
 mod tests;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, Layer};
@@ -108,6 +109,8 @@ impl AiDrawerSurface {
             streaming_reasoning: Rc::new(RefCell::new(String::new())),
             streaming_content: Rc::new(RefCell::new(String::new())),
             streaming_error: Rc::new(RefCell::new(None)),
+            stream_started_at: Rc::new(Cell::new(None)),
+            reply_durations_ms: Rc::new(RefCell::new(HashMap::new())),
         };
 
         let gap = i32::from(model.theme.geometry.layout_gap_px).clamp(6, 12);
@@ -303,8 +306,8 @@ impl AiDrawerSurface {
         let chat = AiChatView::new();
         drawer.append(chat.widget());
 
-        // 4. Quick Context Chips (`附带剪贴板`, `系统状态诊断`, `硬件诊断`)
-        let chips = AiContextChips::new(&locale, &ui_tx);
+        // 4. 1-Click Context Prompt Chips & Attachment Toggle Chips
+        let chips = AiContextChips::new(&locale, &prompt_view, &ui_tx);
         drawer.append(chips.widget());
 
         // 5. Prompt Entry + Send/Stop Button + Shortcut Hints
@@ -623,6 +626,7 @@ impl AiDrawerSurface {
         self.streaming.streaming_reasoning.borrow_mut().clear();
         self.streaming.streaming_content.borrow_mut().clear();
         *self.streaming.streaming_error.borrow_mut() = None;
+        self.streaming.stream_started_at.set(Some(Instant::now()));
         *self.streaming.active_conversation_id.borrow_mut() = Some(conversation_id);
         self.sync_from_model(model);
         self.chat.scroll_to_bottom();
@@ -639,12 +643,27 @@ impl AiDrawerSurface {
 
     pub fn finish_stream_ui(&self, error: Option<String>, model: &ShellModel) {
         let stick = self.chat.is_near_bottom();
+        let elapsed_ms = self
+            .streaming
+            .stream_started_at
+            .take()
+            .map(|t| t.elapsed().as_millis() as u64);
         self.connecting.set(false);
         *self.active_cancel.borrow_mut() = None;
         self.chat.clear_live_widgets();
         self.streaming.streaming_reasoning.borrow_mut().clear();
         self.streaming.streaming_content.borrow_mut().clear();
         if error.is_none() {
+            if let Some(ms) = elapsed_ms
+                && let Some(cid) = self.streaming.streaming_conv_id.borrow().clone()
+                && let Ok(rows) = AiSessionManager::new(&model.store).load_messages(&cid)
+                && let Some(last_assistant) = rows.iter().rev().find(|r| r.role == "assistant")
+            {
+                self.streaming
+                    .reply_durations_ms
+                    .borrow_mut()
+                    .insert(last_assistant.id, ms);
+            }
             *self.streaming.streaming_conv_id.borrow_mut() = None;
         }
         *self.streaming.streaming_error.borrow_mut() = error;
@@ -672,6 +691,7 @@ impl AiDrawerSurface {
 
     fn reset_streaming_buffers_and_sync(&self, model: &ShellModel) {
         self.chat.clear_live_widgets();
+        self.streaming.stream_started_at.set(None);
         self.streaming.streaming_reasoning.borrow_mut().clear();
         self.streaming.streaming_content.borrow_mut().clear();
         *self.streaming.streaming_conv_id.borrow_mut() = None;
