@@ -14,7 +14,7 @@ use thiserror::Error;
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CliParseError {
     #[error(
-        "missing subcommand (expected e.g. launcher, clipboard, clipboard-clear, quick, ai, studio, notifications, notifications-clear, dnd, power, surface, bar-toggle, dock-edge, rail-style, locale, record, ocr, osd, volume, brightness, media, perf-cycle, perf-set, perf-toggle-auto, perf-restore-auto, perf-status, idle-toggle, wallpaper, reload, theme-reload, lock, launch, color-pick, status, ping, events, monkey)"
+        "missing subcommand (expected e.g. launcher, windows, commands, clipboard, clipboard-clear, quick, ai, studio, notifications, notifications-clear, dnd, theme-toggle, night-light-toggle, mode, power, surface, bar-toggle, dock-edge, rail-style, locale, record, ocr, osd, volume, brightness, media, perf-cycle, perf-set, perf-toggle-auto, perf-restore-auto, perf-status, idle-toggle, wallpaper, reload, theme-reload, lock, launch, color-pick, status, ping, events, monkey)"
     )]
     MissingCommand,
 
@@ -1142,6 +1142,8 @@ fn parse_theme_reload(cmd: &str, rest: &[String]) -> Result<DaemonRequest, CliPa
         wallpaper_seed: None,
         dynamic_variant: None,
         optical_frost_ring: None,
+        hue_nudge_deg: None,
+        chroma_scale: None,
     })
 }
 
@@ -1340,6 +1342,46 @@ fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseEr
             ShellSurface::Launcher,
             DaemonRequest::Launcher,
         ),
+        "windows" | "window-switcher" => Ok(CliCommand::Rpc(DaemonRequest::LauncherWindows)),
+        "commands" | "command-palette" | "palette" => {
+            Ok(CliCommand::Rpc(DaemonRequest::LauncherCommands))
+        }
+        "theme-toggle" | "dark-toggle" => Ok(CliCommand::Rpc(DaemonRequest::ThemeToggle)),
+        "night-light-toggle" => Ok(CliCommand::Rpc(DaemonRequest::NightLightToggle)),
+        "mode" => {
+            let Some(raw) = rest.first() else {
+                return Err(CliParseError::InvalidArgument {
+                    command: cmd.to_string(),
+                    reason: "missing mode (expected focus|gaming|presentation|eco|undo)"
+                        .to_string(),
+                });
+            };
+            if rest.len() > 1 {
+                return Err(CliParseError::InvalidArgument {
+                    command: cmd.to_string(),
+                    reason: format!("unexpected trailing argument '{}'", rest[1]),
+                });
+            }
+            let normalized = raw.trim().to_ascii_lowercase();
+            let canonical = match normalized.as_str() {
+                "focus" | "work" | "study" => "focus",
+                "gaming" | "game" => "gaming",
+                "presentation" | "present" | "meeting" => "presentation",
+                "eco" | "saver" | "battery" => "eco",
+                "undo" | "restore" => "undo",
+                _ => {
+                    return Err(CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: format!(
+                            "unknown mode '{raw}' (expected focus|gaming|presentation|eco|undo)"
+                        ),
+                    });
+                }
+            };
+            Ok(CliCommand::Rpc(DaemonRequest::DesktopMode {
+                action: canonical.to_string(),
+            }))
+        }
         "clipboard" => wrap_surface_or_default(
             cmd,
             rest,
@@ -1829,6 +1871,8 @@ USAGE:
 
 SURFACES & 10 STUDIO DOMAINS:
   launcher [open|close|toggle]          Toggle Omni-Ray application launcher (Mod+Space)
+  windows                               Open Omni-Ray directly in Windows switcher (Mod+Ctrl+Space)
+  commands                              Open Omni-Ray Command Palette with > prefix (Mod+P)
   clipboard [open|close|toggle]         Toggle Omni-Ray visual clipboard (Mod+V)
   clipboard-clear                       Clear unpinned clipboard history (Mod+Shift+V)
   ai [open|close|toggle]                Toggle AI Assistant Drawer (Mod+A)
@@ -1840,6 +1884,10 @@ SURFACES & 10 STUDIO DOMAINS:
   notifications | notification-toggle   Toggle Notification & Calendar Drawer (Mod+N)
   notifications-clear                   Dismiss all notifications
   dnd                                   Toggle Do Not Disturb focus mode
+  theme-toggle                          Flip Dark/Light theme polarity live (Mod+Alt+D)
+  night-light-toggle                    Toggle Night Light warm filter live (Mod+Alt+N)
+  mode <focus|gaming|presentation|eco|undo>
+                                        Apply a 1-click desktop scene mode or restore baseline
   power                                 Open Tactile Power Overlay (Ctrl+Alt+Delete)
   surface <name> [open|close|toggle]    Control any named shell surface directly
   bar-toggle                            Toggle Nyx Rail auto-hide (Mod+J)
@@ -1887,6 +1935,8 @@ Selandia Nyx 原生桌面命令行控制器
 
 桌面浮层与 10 大系统设置域：
   launcher        切换 Omni-Ray 应用启动器 (Mod+Space)
+  windows         直开 Omni-Ray 窗口切换视图 (Mod+Ctrl+Space)
+  commands        直开 Omni-Ray 命令面板 (Mod+P)
   clipboard       切换剪贴板历史面板 (Mod+V)
   clipboard-clear 清空未固定剪贴板记录 (Mod+Shift+V)
   ai              切换 AI 助手侧栏 (Mod+A)
@@ -1895,6 +1945,9 @@ Selandia Nyx 原生桌面命令行控制器
   notifications       切换通知与日历抽屉 (Mod+N)
   notifications-clear 清空全部历史通知
   dnd                 切换勿扰模式
+  theme-toggle        即时切换深浅色主题 (Mod+Alt+D)
+  night-light-toggle  即时切换护眼夜览滤镜 (Mod+Alt+N)
+  mode                一键切换桌面场景模式或恢复先前状态
   power               打开电源会话菜单 (Ctrl+Alt+Delete)
   surface             按名称直接打开、关闭或切换浮层界面
   bar-toggle          切换 Nyx 侧栏显示或自动隐藏 (Mod+J)

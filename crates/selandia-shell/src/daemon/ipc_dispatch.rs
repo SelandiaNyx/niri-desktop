@@ -264,6 +264,8 @@ pub(super) fn handle_ipc_request(
             wallpaper_seed,
             dynamic_variant,
             optical_frost_ring,
+            hue_nudge_deg,
+            chroma_scale,
         } => {
             let res = rc_coord
                 .borrow_mut()
@@ -282,6 +284,8 @@ pub(super) fn handle_ipc_request(
                     wallpaper_seed,
                     dynamic_variant,
                     optical_frost_ring,
+                    hue_nudge_deg,
+                    chroma_scale,
                     ..ThemeUpdateParams::default()
                 });
             schedule_deferred_theme_housekeeping(rc_coord);
@@ -487,6 +491,155 @@ pub(super) fn handle_ipc_request(
                     sync_with_system,
                     clean_tz.as_deref().unwrap_or("system")
                 ),
+            }
+        }
+        DaemonRequest::LauncherWindows => {
+            let visible = ShellCoordinator::set_surface_visibility(
+                rc_coord,
+                &ShellSurface::Launcher,
+                SurfaceAction::Open,
+                false,
+            );
+            if visible {
+                let guard = rc_coord.borrow();
+                guard.omniray.open_windows_mode(&guard.model);
+            }
+            DaemonResponse::SurfaceState {
+                surface: "selandia-omniray".to_string(),
+                visible,
+            }
+        }
+        DaemonRequest::LauncherCommands => {
+            let visible = ShellCoordinator::set_surface_visibility(
+                rc_coord,
+                &ShellSurface::Launcher,
+                SurfaceAction::Open,
+                false,
+            );
+            if visible {
+                let guard = rc_coord.borrow();
+                guard.omniray.open_command_palette_mode(&guard.model);
+            }
+            DaemonResponse::SurfaceState {
+                surface: "selandia-omniray".to_string(),
+                visible,
+            }
+        }
+        DaemonRequest::ThemeToggle => {
+            let next_dark = !rc_coord.borrow().model.snapshot.dark_mode;
+            let res = rc_coord.borrow_mut().apply_theme_live(None, Some(next_dark));
+            schedule_deferred_theme_housekeeping(rc_coord);
+            match res {
+                Ok(()) => DaemonResponse::Ack {
+                    message: format!("dark={next_dark}"),
+                },
+                Err(message) => DaemonResponse::Error {
+                    code: ErrorCode::InvalidArgument,
+                    message,
+                },
+            }
+        }
+        DaemonRequest::NightLightToggle => {
+            let next_enabled = !rc_coord.borrow().model.night_light_enabled;
+            handle_ui_event(
+                rc_coord,
+                UiEvent::SetNightLight {
+                    enabled: next_enabled,
+                    kelvin: None,
+                },
+            );
+            let (en, k) = {
+                let g = rc_coord.borrow();
+                (g.model.night_light_enabled, g.model.night_light_kelvin)
+            };
+            DaemonResponse::Ack {
+                message: format!("night_light={en} kelvin={k}"),
+            }
+        }
+        DaemonRequest::DesktopMode { action } => {
+            let norm = action.trim().to_ascii_lowercase();
+            let (ephemeral, shell_snap, nl_enabled, nl_kelvin) = {
+                let g = rc_coord.borrow();
+                (
+                    g.model.ephemeral,
+                    g.model.snapshot.clone(),
+                    g.model.night_light_enabled,
+                    g.model.night_light_kelvin.clamp(2500, 6500) as u16,
+                )
+            };
+            let snap_path = selandia_sys::desktop_modes::default_desktop_mode_snapshot_path();
+            if norm == "undo" || norm == "restore" {
+                let saved = if ephemeral {
+                    None
+                } else {
+                    selandia_sys::desktop_modes::load_desktop_mode_snapshot_from(&snap_path)
+                };
+                if let Some(prev) = saved {
+                    let target = prev.to_restore_target();
+                    let sub_reqs = selandia_sys::desktop_modes::plan_desktop_mode_requests(
+                        &shell_snap,
+                        Some(nl_enabled),
+                        &target,
+                    );
+                    let applied = sub_reqs.len();
+                    for sub in sub_reqs {
+                        let _ = handle_ipc_request(rc_coord, sub);
+                    }
+                    if !ephemeral {
+                        let _ =
+                            selandia_sys::desktop_modes::clear_desktop_mode_snapshot_at(&snap_path);
+                    }
+                    DaemonResponse::Ack {
+                        message: format!("mode=undo applied={applied}"),
+                    }
+                } else {
+                    DaemonResponse::Ack {
+                        message: "mode=none".to_string(),
+                    }
+                }
+            } else if let Some(profile) =
+                selandia_sys::desktop_modes::DesktopModeProfile::from_slug(&norm)
+            {
+                if !ephemeral {
+                    let existing =
+                        selandia_sys::desktop_modes::load_desktop_mode_snapshot_from(&snap_path);
+                    let nl_state = selandia_sys::apps_and_store::MigratedNightLightState {
+                        enabled: nl_enabled,
+                        kelvin: nl_kelvin,
+                        ..selandia_sys::apps_and_store::MigratedNightLightState::default()
+                    };
+                    let next_snap = selandia_sys::desktop_modes::DesktopModeSnapshot::next_for_mode(
+                        existing,
+                        profile,
+                        &shell_snap,
+                        &nl_state,
+                        None,
+                    );
+                    let _ = selandia_sys::desktop_modes::save_desktop_mode_snapshot_to(
+                        &snap_path,
+                        &next_snap,
+                    );
+                }
+                let target = profile.target_state();
+                let sub_reqs = selandia_sys::desktop_modes::plan_desktop_mode_requests(
+                    &shell_snap,
+                    Some(nl_enabled),
+                    &target,
+                );
+                let applied = sub_reqs.len();
+                for sub in sub_reqs {
+                    let _ = handle_ipc_request(rc_coord, sub);
+                }
+                DaemonResponse::Ack {
+                    message: format!("mode={} applied={applied}", profile.as_slug()),
+                }
+            } else {
+                DaemonResponse::Error {
+                    code: ErrorCode::InvalidArgument,
+                    message: format!(
+                        "unknown desktop mode '{action}' (expected focus|gaming|presentation|eco|undo)"
+                    ),
+                }
             }
         }
     };

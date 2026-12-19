@@ -1778,6 +1778,21 @@ impl OmniRaySurface {
         self.refresh_results(model);
     }
 
+    /// Switch Omni-Ray straight into the live Windows switcher view and refresh results.
+    pub fn open_windows_mode(&self, model: &ShellModel) {
+        self.set_mode_and_reset_query(OmniMode::Windows, true);
+        self.refresh_results(model);
+        self.grab_initial_focus();
+    }
+
+    /// Switch Omni-Ray straight into the `>` Command Palette prefix with cursor at end.
+    pub fn open_command_palette_mode(&self, model: &ShellModel) {
+        self.set_mode_and_reset_query(OmniMode::Apps, false);
+        self.set_query("> ", model);
+        self.search_entry.set_position(-1);
+        self.grab_initial_focus();
+    }
+
     /// Refresh results & preview pane from `ShellModel` according to current `mode`, `locale`, and `search_entry` text.
     pub fn refresh_results(&self, model: &ShellModel) {
         let loc = model.locale();

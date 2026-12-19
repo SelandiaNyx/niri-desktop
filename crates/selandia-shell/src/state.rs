@@ -10,9 +10,11 @@ use std::sync::{OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use selandia_design::{
-    ColorMode, CornerProfile, DynamicThemeRequest, DynamicVariant, EyeCareMode, ResolvedTheme, Rgb,
-    all_presets, default_preset, find_preset, parse_dynamic_preset_id, resolve_dynamic_theme_pair,
-    resolve_opacity_override,
+    ColorMode, CornerProfile, DynamicThemeRequest, DynamicVariant, EyeCareMode, MAX_CHROMA_SCALE,
+    MAX_FONT_SCALE, MAX_HUE_NUDGE_DEG, MAX_OPACITY_OVERRIDE, MIN_CHROMA_SCALE, MIN_FONT_SCALE,
+    MIN_HUE_NUDGE_DEG, MIN_OPACITY_OVERRIDE, ResolvedTheme, Rgb, all_presets, default_preset,
+    find_preset, parse_dynamic_preset_id, resolve_dynamic_theme_pair, resolve_opacity_override,
+    solve_dynamic_theme_tuned,
 };
 use selandia_ipc::{
     DockEdge, MediaCommand, OsdPayload, PerfMode, ShellStateSnapshot, ShellSurface, StudioTab,
@@ -970,6 +972,84 @@ pub fn next_archetype_preset_id(current_profile: CornerProfile) -> &'static str 
         .map_or(default_preset().id, |p| p.id)
 }
 
+/// Clamp optional OKLCH hue nudge degrees to `MIN_HUE_NUDGE_DEG..=MAX_HUE_NUDGE_DEG` (`0.0` on non-finite/`None`).
+pub fn clamp_hue_nudge_deg(raw: Option<f32>) -> f64 {
+    raw.map_or(0.0, |v| {
+        let f = f64::from(v);
+        if f.is_finite() {
+            f.clamp(MIN_HUE_NUDGE_DEG, MAX_HUE_NUDGE_DEG)
+        } else {
+            0.0
+        }
+    })
+}
+
+/// Clamp optional OKLCH chroma multiplier to `MIN_CHROMA_SCALE..=MAX_CHROMA_SCALE` (`1.0` on non-finite/`None`).
+pub fn clamp_chroma_scale(raw: Option<f32>) -> f64 {
+    raw.map_or(1.0, |v| {
+        let f = f64::from(v);
+        if f.is_finite() {
+            f.clamp(MIN_CHROMA_SCALE, MAX_CHROMA_SCALE)
+        } else {
+            1.0
+        }
+    })
+}
+
+/// Resolve a `(dark, light)` dynamic theme pair applying optional hue nudge and chroma scale via
+/// [`solve_dynamic_theme_tuned`] while preserving `eye_care`, `reduced_motion`, `opacity_override`,
+/// and `font_scale`.
+pub fn resolve_dynamic_theme_pair_with_tuning(
+    req: &DynamicThemeRequest,
+    hue_nudge_deg: Option<f32>,
+    chroma_scale: Option<f32>,
+) -> (ResolvedTheme, ResolvedTheme) {
+    let nudge = clamp_hue_nudge_deg(hue_nudge_deg);
+    let scale = clamp_chroma_scale(chroma_scale);
+    if nudge.abs() < 1e-6 && (scale - 1.0).abs() < 1e-6 {
+        return resolve_dynamic_theme_pair(req);
+    }
+    let apply_meta = |mut t: ResolvedTheme| -> ResolvedTheme {
+        t.eye_care = req.eye_care;
+        t.reduced_motion = req.reduced_motion;
+        t.opacity_override = req
+            .opacity_override
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE));
+        let sanitized_scale = req
+            .font_scale
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(MIN_FONT_SCALE, MAX_FONT_SCALE))
+            .unwrap_or(1.0);
+        t.font_scale = sanitized_scale;
+        let base_preset = default_preset();
+        t.base_size_px =
+            ((base_preset.typography.base_size_px * sanitized_scale) * 10.0).round() / 10.0;
+        t.mono_size_pt =
+            ((base_preset.typography.mono_size_pt * sanitized_scale) * 10.0).round() / 10.0;
+        t
+    };
+    let dt = apply_meta(solve_dynamic_theme_tuned(
+        req.seed,
+        req.variant,
+        ColorMode::Dark,
+        req.corner_profile,
+        nudge,
+        scale,
+        req.optical_frost_ring,
+    ));
+    let lt = apply_meta(solve_dynamic_theme_tuned(
+        req.seed,
+        req.variant,
+        ColorMode::Light,
+        req.corner_profile,
+        nudge,
+        scale,
+        req.optical_frost_ring,
+    ));
+    (dt, lt)
+}
+
 /// Resolve both `(dark, light)` [`ResolvedTheme`] instances from `MigratedAppearanceState`
 /// supporting both static presets and Phase 1B Dynamic Wallpaper palettes.
 pub fn resolve_theme_pair_from_appearance(
@@ -1021,7 +1101,11 @@ pub fn resolve_theme_pair_from_appearance(
             font_scale: valid_scale,
             optical_frost_ring,
         };
-        resolve_dynamic_theme_pair(&req)
+        resolve_dynamic_theme_pair_with_tuning(
+            &req,
+            appearance.hue_nudge_deg,
+            appearance.chroma_scale,
+        )
     } else {
         let preset = find_preset(&appearance.preset).unwrap_or_else(default_preset);
         let optical_frost_ring = appearance.optical_frost_ring.unwrap_or(false);
@@ -1374,6 +1458,56 @@ mod tests {
         assert_eq!(
             resolve_initial_theme(&user_state).opacity_override,
             Some(1.0)
+        );
+    }
+
+    #[test]
+    fn dynamic_tuning_clamps_bounds_changes_palette_and_preserves_metadata() {
+        assert_eq!(clamp_hue_nudge_deg(None), 0.0);
+        assert_eq!(clamp_hue_nudge_deg(Some(f32::NAN)), 0.0);
+        assert_eq!(clamp_hue_nudge_deg(Some(90.0)), MAX_HUE_NUDGE_DEG);
+        assert_eq!(clamp_hue_nudge_deg(Some(-90.0)), MIN_HUE_NUDGE_DEG);
+        assert_eq!(clamp_chroma_scale(None), 1.0);
+        assert_eq!(clamp_chroma_scale(Some(f32::INFINITY)), 1.0);
+        assert_eq!(clamp_chroma_scale(Some(3.0)), MAX_CHROMA_SCALE);
+        assert_eq!(clamp_chroma_scale(Some(0.1)), MIN_CHROMA_SCALE);
+
+        let mut base = UserDesktopState::default();
+        base.appearance.dynamic_palette_active = true;
+        base.appearance.wallpaper_seed = Some("#39c5bb".to_string());
+        base.appearance.dynamic_variant = Some("tonal_spot".to_string());
+        base.appearance.eye_care = "night_warm".to_string();
+        base.appearance.reduced_motion = true;
+        base.appearance.opacity = 0.88;
+        base.appearance.custom_opacity = Some(true);
+        base.appearance.font_scale = 1.15;
+
+        let untuned = resolve_initial_theme(&base);
+
+        let mut tuned = base.clone();
+        tuned.appearance.hue_nudge_deg = Some(24.0);
+        tuned.appearance.chroma_scale = Some(1.25);
+        let resolved_tuned = resolve_initial_theme(&tuned);
+
+        assert_ne!(
+            resolved_tuned.roles.accent, untuned.roles.accent,
+            "hue_nudge_deg + chroma_scale must change solved accent color"
+        );
+        assert_eq!(resolved_tuned.eye_care, EyeCareMode::NightWarm);
+        assert!(resolved_tuned.reduced_motion);
+        assert_eq!(resolved_tuned.opacity_override, Some(0.88));
+        assert!((resolved_tuned.font_scale - 1.15).abs() < 1e-4);
+
+        // Extreme out-of-range values clamp identically to MAX bounds.
+        let mut max_tuned = base.clone();
+        max_tuned.appearance.hue_nudge_deg = Some(MAX_HUE_NUDGE_DEG as f32);
+        max_tuned.appearance.chroma_scale = Some(MAX_CHROMA_SCALE as f32);
+        let mut over_tuned = base;
+        over_tuned.appearance.hue_nudge_deg = Some(999.0);
+        over_tuned.appearance.chroma_scale = Some(9.0);
+        assert_eq!(
+            resolve_initial_theme(&over_tuned).roles.accent,
+            resolve_initial_theme(&max_tuned).roles.accent
         );
     }
 }

@@ -346,8 +346,16 @@ pub(super) fn build_dynamic_remix_card(
     body.append(&shield_strip);
 
     // Row 6: Fine Hue Nudge (-30°..+30°) & Chroma Scale (50%..135%) Controls + Apply/Reset
+    let init_hue = init_cfg
+        .hue_nudge_deg
+        .filter(|v| v.is_finite())
+        .map_or(0.0, |v| f64::from(v).clamp(MIN_HUE_NUDGE_DEG, MAX_HUE_NUDGE_DEG));
+    let init_chroma = init_cfg
+        .chroma_scale
+        .filter(|v| v.is_finite())
+        .map_or(1.0, |v| f64::from(v).clamp(MIN_CHROMA_SCALE, MAX_CHROMA_SCALE));
     let tune_base_seed = Rc::new(Cell::new(init_cfg.effective_seed_rgb()));
-    let tune_state = Rc::new(Cell::new((0.0_f64, 1.0_f64)));
+    let tune_state = Rc::new(Cell::new((init_hue, init_chroma)));
 
     let tune_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
     tune_row.set_margin_top(6);
@@ -356,13 +364,13 @@ pub(super) fn build_dynamic_remix_card(
     hue_box.set_hexpand(true);
     let hue_lbl = gtk4::Label::new(Some(tr(loc, "色相微调", "Hue")));
     hue_lbl.add_css_class("nyx-caption");
-    let hue_adj = gtk4::Adjustment::new(0.0, MIN_HUE_NUDGE_DEG, MAX_HUE_NUDGE_DEG, 1.0, 5.0, 0.0);
+    let hue_adj = gtk4::Adjustment::new(init_hue, MIN_HUE_NUDGE_DEG, MAX_HUE_NUDGE_DEG, 1.0, 5.0, 0.0);
     let hue_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&hue_adj));
     hue_scale.add_css_class("nyx-tactile-slider");
     hue_scale.set_draw_value(false);
     hue_scale.set_hexpand(true);
     set_pointer(&hue_scale);
-    let hue_val_lbl = gtk4::Label::new(Some("+0°"));
+    let hue_val_lbl = gtk4::Label::new(Some(&format!("{init_hue:+.0}°")));
     hue_val_lbl.add_css_class("nyx-metric-sm");
     hue_val_lbl.add_css_class("nyx-tabular");
     hue_val_lbl.set_width_chars(5);
@@ -375,7 +383,7 @@ pub(super) fn build_dynamic_remix_card(
     let chroma_lbl = gtk4::Label::new(Some(tr(loc, "饱和倍率", "Chroma")));
     chroma_lbl.add_css_class("nyx-caption");
     let chroma_adj = gtk4::Adjustment::new(
-        100.0,
+        init_chroma * 100.0,
         MIN_CHROMA_SCALE * 100.0,
         MAX_CHROMA_SCALE * 100.0,
         5.0,
@@ -387,7 +395,7 @@ pub(super) fn build_dynamic_remix_card(
     chroma_scale.set_draw_value(false);
     chroma_scale.set_hexpand(true);
     set_pointer(&chroma_scale);
-    let chroma_val_lbl = gtk4::Label::new(Some("100%"));
+    let chroma_val_lbl = gtk4::Label::new(Some(&format!("{:.0}%", init_chroma * 100.0)));
     chroma_val_lbl.add_css_class("nyx-metric-sm");
     chroma_val_lbl.add_css_class("nyx-tabular");
     chroma_val_lbl.set_width_chars(5);
@@ -635,41 +643,57 @@ pub(super) fn build_dynamic_remix_card(
         chroma_adj.connect_value_changed(move |_| u2());
     }
 
-    // Wire Apply Tuned Seed button
+    // Wire Apply Tuned Seed button (persist base seed + hue_nudge_deg + chroma_scale end-to-end
+    // instead of baking into seed and discarding secondary chroma scaling).
     {
         let rt = runtime.clone();
         let coord_c = coord.clone();
         let hooks_c = hooks.clone();
         let base_c = Rc::clone(&tune_base_seed);
         let state_c = Rc::clone(&tune_state);
-        let hue_adj_c = hue_adj.clone();
-        let chroma_adj_c = chroma_adj.clone();
-        let guard_u = Rc::clone(&updating_ui);
         apply_tune_btn.connect_clicked(move |_| {
             let (hn, cs) = state_c.get();
-            let tuned_seed = nudge_and_scale_seed(base_c.get(), hn, cs);
-            base_c.set(tuned_seed);
+            let clean_hn = if hn.is_finite() {
+                hn.clamp(MIN_HUE_NUDGE_DEG, MAX_HUE_NUDGE_DEG) as f32
+            } else {
+                0.0
+            };
+            let clean_cs = if cs.is_finite() {
+                cs.clamp(MIN_CHROMA_SCALE, MAX_CHROMA_SCALE) as f32
+            } else {
+                1.0
+            };
             {
                 let mut st = rt.theme_state.borrow_mut();
                 st.dynamic_palette_active = true;
-                st.wallpaper_seed = Some(tuned_seed.to_hex());
+                st.wallpaper_seed = Some(base_c.get().to_hex());
+                st.hue_nudge_deg = (clean_hn.abs() > 1e-4).then_some(clean_hn);
+                st.chroma_scale = ((clean_cs - 1.0).abs() > 1e-4).then_some(clean_cs);
             }
-            guard_u.set(true);
-            hue_adj_c.set_value(0.0);
-            chroma_adj_c.set_value(100.0);
-            state_c.set((0.0, 1.0));
-            guard_u.set(false);
             hooks_c.sync_theme_change(&rt, &coord_c, false);
         });
     }
 
-    // Wire Reset Tune button
+    // Wire Reset Tune button (persists cleared tuning immediately if tuning was active)
     {
+        let rt = runtime.clone();
+        let coord_c = coord.clone();
+        let hooks_c = hooks.clone();
         let hue_adj_c = hue_adj.clone();
         let chroma_adj_c = chroma_adj.clone();
         reset_tune_btn.connect_clicked(move |_| {
             hue_adj_c.set_value(0.0);
             chroma_adj_c.set_value(100.0);
+            let had_saved = {
+                let mut st = rt.theme_state.borrow_mut();
+                let had = st.hue_nudge_deg.is_some() || st.chroma_scale.is_some();
+                st.hue_nudge_deg = None;
+                st.chroma_scale = None;
+                had
+            };
+            if had_saved {
+                hooks_c.sync_theme_change(&rt, &coord_c, false);
+            }
         });
     }
 
@@ -683,6 +707,11 @@ pub(super) fn build_dynamic_remix_card(
         let card_lbl_w = tier_card_lbl;
         let high_lbl_w = tier_high_lbl;
         let base_seed_w = tune_base_seed;
+        let tune_state_w = tune_state;
+        let hue_adj_w = hue_adj;
+        let chroma_adj_w = chroma_adj;
+        let hue_lbl_w = hue_val_lbl;
+        let chroma_lbl_w = chroma_val_lbl;
         let tune_swatch_w = tune_swatch;
         let guard_w = updating_ui;
         let seeds_w = seeds_state;
@@ -725,6 +754,23 @@ pub(super) fn build_dynamic_remix_card(
                 tr(cfg.locale, "霜环：随主色同步", "Ring: Synced Accent")
             });
             base_seed_w.set(cfg.effective_seed_rgb());
+            let hn = cfg
+                .hue_nudge_deg
+                .filter(|v| v.is_finite())
+                .map_or(0.0, |v| f64::from(v).clamp(MIN_HUE_NUDGE_DEG, MAX_HUE_NUDGE_DEG));
+            let cs = cfg
+                .chroma_scale
+                .filter(|v| v.is_finite())
+                .map_or(1.0, |v| f64::from(v).clamp(MIN_CHROMA_SCALE, MAX_CHROMA_SCALE));
+            if (hue_adj_w.value() - hn).abs() > 0.05 {
+                hue_adj_w.set_value(hn);
+            }
+            if (chroma_adj_w.value() - cs * 100.0).abs() > 0.05 {
+                chroma_adj_w.set_value(cs * 100.0);
+            }
+            tune_state_w.set((hn, cs));
+            hue_lbl_w.set_text(&format!("{hn:+.0}°"));
+            chroma_lbl_w.set_text(&format!("{:.0}%", cs * 100.0));
             tune_swatch_w.queue_draw();
             guard_w.set(false);
 

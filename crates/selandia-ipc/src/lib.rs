@@ -109,6 +109,8 @@ mod tests {
                 wallpaper_seed: None,
                 dynamic_variant: None,
                 optical_frost_ring: None,
+                hue_nudge_deg: Some(12.5),
+                chroma_scale: Some(1.15),
             },
             DaemonRequest::reload_theme_simple(Some("nyx_architectural".to_string()), Some(false)),
             DaemonRequest::VolumeStep { delta: 5 },
@@ -156,6 +158,13 @@ mod tests {
             DaemonRequest::OpenStudioCard {
                 tab: StudioTab::PerformanceGaming,
                 card_id: "perf-scx-silicon".to_string(),
+            },
+            DaemonRequest::LauncherWindows,
+            DaemonRequest::LauncherCommands,
+            DaemonRequest::ThemeToggle,
+            DaemonRequest::NightLightToggle,
+            DaemonRequest::DesktopMode {
+                action: "focus".to_string(),
             },
         ];
 

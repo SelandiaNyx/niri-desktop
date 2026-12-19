@@ -990,29 +990,61 @@ Display 1
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    fn write_executable_script(path: &Path, contents: &str) {
+        use std::io::Write;
+        let mut file = fs::File::create(path).expect("create fake ddcutil script");
+        file.write_all(contents.as_bytes())
+            .expect("write fake ddcutil script");
+        file.sync_all().expect("sync fake ddcutil script");
+        drop(file);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake ddcutil script");
+    }
+
+    fn run_ddcutil_cli_retry_etxtbsy(
+        bin: &Path,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<CliRunOutput, BrightnessError> {
+        const MAX_TRIES: usize = 5;
+        for attempt in 0..MAX_TRIES {
+            match run_ddcutil_cli(bin, args, timeout) {
+                Err(BrightnessError::Ddc { status, .. })
+                    if status == libc::ETXTBSY && attempt + 1 < MAX_TRIES =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                other => return other,
+            }
+        }
+        unreachable!("loop returns on final attempt")
+    }
+
     #[test]
     fn ddcutil_cli_runner_handles_happy_path_timeout_reap_missing_binary_and_cooldown() {
         let tmp = make_temp_dir("selandia-ddc-cli");
         let ok_script = tmp.join("fake-ddcutil-ok.sh");
-        fs::write(&ok_script, "#!/bin/sh\necho 'VCP 10 C 64 100'\n").unwrap();
-        fs::set_permissions(&ok_script, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable_script(&ok_script, "#!/bin/sh\necho 'VCP 10 C 64 100'\n");
 
-        let res = run_ddcutil_cli(&ok_script, &["--terse", "getvcp", "10"], Duration::from_secs(2))
-            .expect("fake ddcutil ok");
+        let res = run_ddcutil_cli_retry_etxtbsy(
+            &ok_script,
+            &["--terse", "getvcp", "10"],
+            Duration::from_secs(2),
+        )
+        .expect("fake ddcutil ok");
         assert_eq!(res.status_code, 0);
         assert_eq!(parse_ddcutil_vcp10_terse(&res.stdout), Some((64, 100)));
 
         let slow_script = tmp.join("fake-ddcutil-hang.sh");
-        fs::write(&slow_script, "#!/bin/sh\nsleep 10\n").unwrap();
-        fs::set_permissions(&slow_script, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable_script(&slow_script, "#!/bin/sh\nsleep 10\n");
         let t0 = Instant::now();
-        let err = run_ddcutil_cli(&slow_script, &[], Duration::from_millis(80))
+        let err = run_ddcutil_cli_retry_etxtbsy(&slow_script, &[], Duration::from_millis(80))
             .err()
             .expect("hanging script must time out");
         assert!(matches!(err, BrightnessError::Ddc { status: -110, .. }));
         assert!(t0.elapsed() < Duration::from_secs(2));
 
-        let missing_err = run_ddcutil_cli(
+        let missing_err = run_ddcutil_cli_retry_etxtbsy(
             &tmp.join("does-not-exist"),
             &[],
             Duration::from_millis(100),

@@ -957,6 +957,8 @@ async fn handle_mock_request(
             wallpaper_seed: _,
             dynamic_variant: _,
             optical_frost_ring: _,
+            hue_nudge_deg: _,
+            chroma_scale: _,
         } => match guard.apply_theme_v2(
             preset.as_deref(),
             dark,
@@ -1166,5 +1168,30 @@ async fn handle_mock_request(
                 visible,
             }
         }
+        DaemonRequest::LauncherWindows | DaemonRequest::LauncherCommands => {
+            let visible = guard.set_surface_visibility(&ShellSurface::Launcher, SurfaceAction::Open);
+            DaemonResponse::SurfaceState {
+                surface: "selandia-omniray".to_string(),
+                visible,
+            }
+        }
+        DaemonRequest::ThemeToggle => {
+            guard.snapshot.dark_mode = !guard.snapshot.dark_mode;
+            DaemonResponse::Ack {
+                message: format!("dark={}", guard.snapshot.dark_mode),
+            }
+        }
+        DaemonRequest::NightLightToggle => DaemonResponse::Ack {
+            message: "night_light=true kelvin=4200".to_string(),
+        },
+        DaemonRequest::DesktopMode { action } => match action.as_str() {
+            "focus" | "gaming" | "presentation" | "eco" | "undo" => DaemonResponse::Ack {
+                message: format!("mode={action} applied=0"),
+            },
+            _ => DaemonResponse::Error {
+                code: ErrorCode::InvalidArgument,
+                message: format!("unknown desktop mode '{action}'"),
+            },
+        },
     }
 }

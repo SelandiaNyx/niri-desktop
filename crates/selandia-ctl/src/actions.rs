@@ -1187,6 +1187,22 @@ fn localize_ack_message(raw: &str, locale: UiLocale) -> String {
                 let on = rest.starts_with("true");
                 return format!("护眼夜览：{}", if on { "已开启" } else { "已关闭" });
             }
+            if let Some(val) = trimmed.strip_prefix("dark=") {
+                let is_dark = val == "true";
+                return format!("主题明暗：{}", if is_dark { "深色" } else { "浅色" });
+            }
+            if let Some(rest) = trimmed.strip_prefix("mode=") {
+                let slug = rest.split_whitespace().next().unwrap_or("");
+                return match slug {
+                    "focus" => "已切换至专注模式".to_string(),
+                    "gaming" => "已切换至游戏模式".to_string(),
+                    "presentation" => "已切换至演示模式".to_string(),
+                    "eco" => "已切换至省电模式".to_string(),
+                    "undo" => "已恢复先前桌面状态".to_string(),
+                    "none" => "当前没有可恢复的场景快照".to_string(),
+                    _ => "桌面场景模式已更新".to_string(),
+                };
+            }
             if let Some(val) = trimmed.strip_prefix("recording_active=") {
                 let on = val == "true";
                 return format!("屏幕录制：{}", if on { "进行中" } else { "已停止" });

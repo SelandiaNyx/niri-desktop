@@ -28,8 +28,7 @@ use selandia_design::{
     ColorMode, DayNightSchedule, PolarState, THEME_PACK_SCHEMA_VERSION, ThemePack,
     current_local_minute_and_doy, default_schedule_path, default_theme_packs_dir,
     evaluate_schedule, export_theme_pack, format_hhmm, import_theme_pack, load_day_night_schedule,
-    nudge_and_scale_seed, save_day_night_schedule, snapshot_before_apply, theme_pack_slug, tr,
-    Rgb,
+    save_day_night_schedule, snapshot_before_apply, theme_pack_slug, tr,
 };
 use selandia_ipc::UiLocale;
 
@@ -52,8 +51,14 @@ fn pack_from_active_cfg(cfg: &ActiveThemeConfig) -> ThemePack {
             .unwrap_or(cfg.resolved.elevation.rail_opacity)
             .clamp(0.65, 1.0),
         font_scale: cfg.font_scale.clamp(0.85, 1.35),
-        hue_nudge_deg: None,
-        chroma_scale: None,
+        hue_nudge_deg: cfg
+            .hue_nudge_deg
+            .filter(|v| v.is_finite())
+            .map(f64::from),
+        chroma_scale: cfg
+            .chroma_scale
+            .filter(|v| v.is_finite())
+            .map(f64::from),
     }
 }
 
@@ -535,21 +540,29 @@ pub(super) fn build_theme_packs_and_schedule_card(
                                     let prev = pack_from_active_cfg(&rt_res.theme_state.borrow());
                                     let _ = snapshot_before_apply(&dir, &prev);
                                 }
-                                let tuned_seed = Rgb::from_hex(&pack.seed_hex)
-                                    .map(|s| {
-                                        nudge_and_scale_seed(
-                                            s,
-                                            pack.hue_nudge_deg.unwrap_or(0.0),
-                                            pack.chroma_scale.unwrap_or(1.0),
-                                        )
-                                        .to_hex()
-                                    })
-                                    .unwrap_or_else(|_| pack.seed_hex.clone());
                                 {
                                     let mut st = rt_res.theme_state.borrow_mut();
                                     st.mode = pack.mode;
                                     st.dynamic_variant = pack.dynamic_variant;
-                                    st.wallpaper_seed = Some(tuned_seed);
+                                    st.wallpaper_seed = Some(pack.seed_hex.clone());
+                                    st.hue_nudge_deg = pack
+                                        .hue_nudge_deg
+                                        .filter(|v| v.is_finite())
+                                        .map(|v| {
+                                            (v as f32).clamp(
+                                                selandia_design::MIN_HUE_NUDGE_DEG as f32,
+                                                selandia_design::MAX_HUE_NUDGE_DEG as f32,
+                                            )
+                                        });
+                                    st.chroma_scale = pack
+                                        .chroma_scale
+                                        .filter(|v| v.is_finite())
+                                        .map(|v| {
+                                            (v as f32).clamp(
+                                                selandia_design::MIN_CHROMA_SCALE as f32,
+                                                selandia_design::MAX_CHROMA_SCALE as f32,
+                                            )
+                                        });
                                     st.dynamic_palette_active = true;
                                     st.optical_frost_ring = Some(pack.optical_frost_ring);
                                     st.corner_override = Some(pack.corner_profile);

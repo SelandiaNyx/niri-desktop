@@ -281,6 +281,8 @@ pub(super) async fn run_stage_5_theme_dock_locale_storm(
                 wallpaper_seed: None,
                 dynamic_variant: None,
                 optical_frost_ring: None,
+                hue_nudge_deg: None,
+                chroma_scale: None,
             }
         };
 
@@ -374,6 +376,8 @@ pub(super) async fn run_stage_5_theme_dock_locale_storm(
             wallpaper_seed: None,
             dynamic_variant: None,
             optical_frost_ring: None,
+            hue_nudge_deg: None,
+            chroma_scale: None,
         },
         &mut latency,
     )

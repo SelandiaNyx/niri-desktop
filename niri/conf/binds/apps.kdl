@@ -10,6 +10,10 @@ binds {
     Mod+W hotkey-overlay-title="浏览器" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" launch browser"; }
     Mod+C hotkey-overlay-title="代码编辑器" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" launch editor"; }
     Mod+Space hotkey-overlay-title="Omni-Ray 应用启动器" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" launcher"; }
+    Mod+Ctrl+Space hotkey-overlay-title="Omni-Ray 窗口切换" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" windows"; }
+    Mod+P hotkey-overlay-title="Omni-Ray 命令面板" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" commands"; }
+    Mod+Alt+D hotkey-overlay-title="切换深浅色主题" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" theme-toggle"; }
+    Mod+Alt+N hotkey-overlay-title="切换护眼夜览" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" night-light-toggle"; }
     Mod+I hotkey-overlay-title="Studio 系统设置" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" studio"; }
     Mod+A hotkey-overlay-title="AI 侧栏" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" ai"; }
     Mod+Shift+A hotkey-overlay-title="快捷控制面板" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" quick"; }
