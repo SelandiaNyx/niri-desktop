@@ -81,8 +81,46 @@ pub(crate) fn extract_otp_code(summary: &str, body: &str) -> Option<String> {
     None
 }
 
+/// Bounded scan budget so multi-KiB adversarial notification bodies stay strictly `O(1)` per call
+/// while still catching OTP codes located near either the beginning or the end of a long message.
+const MAX_OTP_SCAN_BYTES: usize = 2048;
+const OTP_HEAD_WINDOW_BYTES: usize = 1536;
+const OTP_TAIL_WINDOW_BYTES: usize = 512;
+
+fn has_at_least_two_ascii_digits(bytes: &[u8]) -> bool {
+    let mut digits = 0u8;
+    for &b in bytes {
+        if b.is_ascii_digit() {
+            digits += 1;
+            if digits >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn scan_single_text(text: &str) -> Option<String> {
-    let lower = text.to_lowercase();
+    if text.len() > MAX_OTP_SCAN_BYTES {
+        let head_end = floor_char_boundary(text, OTP_HEAD_WINDOW_BYTES);
+        if let Some(code) = scan_bounded_window(&text[..head_end]) {
+            return Some(code);
+        }
+        let tail_start = ceil_char_boundary(text, text.len().saturating_sub(OTP_TAIL_WINDOW_BYTES));
+        return scan_bounded_window(&text[tail_start..]);
+    }
+    scan_bounded_window(text)
+}
+
+fn scan_bounded_window(text: &str) -> Option<String> {
+    // Every accepted OTP format contains at least 2 ASCII digits, so digit-free windows skip
+    // lowercasing and all cue scans with zero heap allocation.
+    if !has_at_least_two_ascii_digits(text.as_bytes()) {
+        return None;
+    }
+    // All English cues/markers are lowercase ASCII and Chinese cues are caseless, so ASCII folding
+    // avoids full Unicode case-mapping tables while preserving exact cue semantics.
+    let lower = text.to_ascii_lowercase();
     let has_strong_cue = has_any_strong_cue(&lower);
     let has_generic_code = has_valid_generic_code_cue(&lower);
 
@@ -445,9 +483,16 @@ fn is_rejected_by_neighbors(
         return true;
     }
 
-    // Reject URL host/path segments (`https://example.com/123456`).
-    let token_line_start = before.rfind(char::is_whitespace).map_or(0, |p| p + 1);
-    let token_line_end = after.find(char::is_whitespace).map_or(text.len(), |p| end + p);
+    // Reject URL host/path segments (`https://example.com/123456`). Bound the whitespace search to
+    // ±128 bytes so adversarial no-whitespace payloads remain strictly linear `O(N)`.
+    let line_left_bound = floor_char_boundary(before, start.saturating_sub(128));
+    let line_right_bound = ceil_char_boundary(text, end.saturating_add(128));
+    let token_line_start = before[line_left_bound..]
+        .rfind(char::is_whitespace)
+        .map_or(line_left_bound, |p| line_left_bound + p + 1);
+    let token_line_end = text[end..line_right_bound]
+        .find(char::is_whitespace)
+        .map_or(line_right_bound, |p| end + p);
     let surrounding_word = &lower[token_line_start..token_line_end];
     if surrounding_word.contains("://") || surrounding_word.contains("www.") {
         return true;
@@ -498,6 +543,14 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     idx = idx.min(s.len());
     while idx > 0 && !s.is_char_boundary(idx) {
         idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
     }
     idx
 }
