@@ -11,7 +11,7 @@ Selandia Nyx 采用 **12 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库
 | :--- | :--- |
 | 常驻桌面守护进程 | 单一 `selandia-shell` 进程（GTK4 + Tokio 事件循环，隐藏态 0% 硬件遥测轮询；通过 `systemd-run --user --scope --slice=app.slice` 隔离 Studio 与桌面应用） |
 | 快捷键 RPC 调度延迟 | **`< 0.5 ms`**（`niri/scripts/desktop` 直接 `exec` `selandia-ctl`，8 字节帧头 `SNYX` `Bincode`/`Json` Unix Socket） |
-| 侧栏布局与停靠形态 | **`Nyx Rail`** 支持 `Left` / `Right` / `Top` / `Bottom` 四向即时重排，集成工作区列点与滚轮步进、运行中应用栏、4 格遥测胶囊、滚轮音量调节、无线电量胶囊与原生 SNI 系统托盘 |
+| 侧栏布局与停靠形态 | **Spatial Glass v2 多段悬浮岛 `Nyx Rail`**（默认 5 岛独立 Layer-Shell 表面，岛间 100% 透出原始壁纸并支持穿透点击，可一键热切换至经典连续侧栏 `UnifiedSpine`），支持四向即时重排、空工作区微点折叠、滚轮工作区/音量直控、3px Cairo 微仪表遥测、无线电量与原生 SNI 系统托盘 |
 | 系统设置工作台 | **11 页 All-in-One Studio (`selandia-studio`)**：`Home` 系统总览（含一键修复与 `.pacnew` 横幅）+ 10 大分段子标签控制域，`<60ms` 非阻塞呈现 + `Ctrl+K` / `--card` 子标签感知深跳转 |
 | 命令面板与快捷联动 | **Omni-Ray `>` 命令与设置面板**（覆盖 **86/86 Studio 设置卡片** + **14 项即时 OS 动作**）与 **Quick Deck 一键深跳转**，统一经 `OpenStudioCard` IPC 直达指定标签与卡片 |
 | 界面语言体系 | `UiLocale::{ZhCn, EnUs}` 纯净单语实时切换（内建 `validate_single_language_copy` 编译/自检门禁） |
@@ -52,7 +52,7 @@ Selandia Nyx 采用 **12 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库
    - 统一 `com.selandianyx.Shell` 空间守护进程，将调度核、后端桥与交互表面全面模块化：
      - `src/backend/`（7 模块）：`mod`、`dbus_bridge`、`audio_brightness`、`telemetry_workers`、`wallpaper`、`launchers`（`systemd-run --user --scope --slice=app.slice` Studio 隔离与 `--tab`/`--card` 传递）与 `tests`。
      - `src/daemon/`（8 模块）：`mod`、`surfaces_lifecycle`（帧时钟感知延迟 offscreen unmap `surface_is_frame_preparing`/`pending_unmaps` + next-idle `wl_region` 掩码 + `open_studio_card`）、`theme_engine`、`domain_pipelines`、`ui_events`、`ipc_dispatch`、`runtime` 与 `tests`。
-     - `src/surfaces/`：模块化 `rail/`（8 模块，含滚轮工作区/音量调节）、`quick_deck/`（6 模块，含一键深跳 Studio 卡片）、`omniray/`（4 模块，含 `>` 命令面板 86 Studio 卡片 + 14 OS 动作）、`ai_drawer/`（5 模块，含 `gio::spawn_blocking` 离主线程脱敏诊断芯片），以及 `notifications`、`osd`、`toast`、`power`、`polkit`、`wallpaper`。
+     - `src/surfaces/`：模块化 `rail/`（9 模块，含 `islands.rs` 5 岛原生悬浮侧栏与热切换）、`quick_deck/`（6 模块，含升级示波器级 Cairo 波形与一键深跳 Studio 卡片）、`omniray/`（4 模块，含按屏幕高度自适应定位与 `>` 命令面板 86 Studio 卡片 + 14 OS 动作）、`ai_drawer/`（5 模块，含 `gio::spawn_blocking` 离主线程脱敏诊断芯片），以及 `notifications`、`osd`、`toast`、`power`、`polkit`、`wallpaper`。
 6. **`crates/selandia-studio/`**：
    - `com.selandianyx.Studio` (`1120×760` `AdwApplicationWindow`)，涵盖 `Home` 总览 + 10 大全模块化控制域目录（`src/domains/*`）与页内分段子标签工作区（包裹非宽度传播横向 `GtkScrolledWindow` 杜绝 `en_US` 溢出），支持 `Ctrl+K` 子标签感知跳转与 `--tab` / `--card` 命令行及单实例深跳转直达。
 7. **`crates/selandia-ctl/`**：
