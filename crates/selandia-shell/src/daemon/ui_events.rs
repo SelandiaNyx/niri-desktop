@@ -766,6 +766,15 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             let mut guard = rc_coord.borrow_mut();
             apply_perf_state_change(&mut guard, None, Some(enabled));
         }
+        UiEvent::ApplyDesktopMode(action) => {
+            // `handle_ui_event` holds no `RefCell` borrow on `rc_coord` here, so forwarding
+            // directly into `handle_ipc_request` reuses the single source of truth for Desktop
+            // Mode transitions, undo snapshot handling, and OSD feedback without double-borrow risk.
+            let _ = super::ipc_dispatch::handle_ipc_request(
+                rc_coord,
+                selandia_ipc::DaemonRequest::DesktopMode { action },
+            );
+        }
         UiEvent::ToggleDnd => {
             let mut guard = rc_coord.borrow_mut();
             guard.model.snapshot.dnd_enabled = !guard.model.snapshot.dnd_enabled;
@@ -1264,5 +1273,106 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         UiEvent::MonitorsChanged => {
             rc_coord.borrow_mut().handle_monitors_changed();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gio::prelude::*;
+    use selandia_ipc::DaemonEvent;
+    use selandia_sys::{BrightnessBackend, BrightnessController, StateStore, UserDesktopState};
+    use tokio::sync::{broadcast, mpsc};
+
+    use super::*;
+    use crate::backend::BackendHandle;
+    use crate::state::ShellModel;
+
+    #[test]
+    fn apply_desktop_mode_ui_event_routes_through_ipc_without_refcell_panic() {
+        crate::run_on_gtk_test_thread(|| {
+            if gtk4::init().is_err() {
+                return;
+            }
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _enter = rt.enter();
+
+            let app = gtk4::Application::builder()
+                .application_id("com.selandianyx.Shell.OmniRayApplyDesktopModeTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+
+            let store = StateStore::open_in_memory().unwrap();
+            let mut model = ShellModel::new(true, store, UserDesktopState::default());
+            model.snapshot.dnd_enabled = false;
+            model.snapshot.idle_inhibited = false;
+            model.snapshot.rail_visible = true;
+            model.snapshot.rail_show_telemetry = true;
+            model.night_light_enabled = false;
+
+            let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
+            let (notif_sig_tx, _notif_sig_rx) = mpsc::unbounded_channel();
+            let backend = BackendHandle {
+                cmd_tx,
+                notif_sig_tx,
+                brightness: BrightnessController::spawn_with_backend(
+                    BrightnessBackend::Unavailable,
+                    Duration::ZERO,
+                ),
+            };
+            let (ui_tx, _ui_rx) = mpsc::unbounded_channel::<UiEvent>();
+            let (event_tx, _) = broadcast::channel::<DaemonEvent>(16);
+
+            let coord = ShellCoordinator::build(&app, model, backend, ui_tx, event_tx);
+            coord.borrow().wallpaper.window.set_visible(false);
+
+            handle_ui_event(&coord, UiEvent::ApplyDesktopMode("focus".to_string()));
+            {
+                let g = coord.borrow();
+                assert!(g.model.snapshot.dnd_enabled);
+                assert!(g.model.night_light_enabled);
+                assert_eq!(g.model.snapshot.perf_mode, PerfMode::Balanced);
+                assert!(!g.model.snapshot.rail_show_telemetry);
+            }
+
+            handle_ui_event(&coord, UiEvent::ApplyDesktopMode("gaming".to_string()));
+            {
+                let g = coord.borrow();
+                assert!(g.model.snapshot.dnd_enabled);
+                assert!(!g.model.night_light_enabled);
+                assert!(g.model.snapshot.idle_inhibited);
+                assert_eq!(g.model.snapshot.perf_mode, PerfMode::Gaming);
+                assert!(!g.model.snapshot.rail_visible);
+            }
+
+            handle_ui_event(
+                &coord,
+                UiEvent::ApplyDesktopMode("presentation".to_string()),
+            );
+            {
+                let g = coord.borrow();
+                assert!(g.model.snapshot.dnd_enabled);
+                assert!(!g.model.night_light_enabled);
+                assert!(g.model.snapshot.idle_inhibited);
+                assert!(g.model.snapshot.rail_visible);
+                assert!(!g.model.snapshot.rail_show_telemetry);
+            }
+
+            handle_ui_event(&coord, UiEvent::ApplyDesktopMode("eco".to_string()));
+            {
+                let g = coord.borrow();
+                assert!(g.model.night_light_enabled);
+                assert!(!g.model.snapshot.idle_inhibited);
+                assert_eq!(g.model.snapshot.perf_mode, PerfMode::Eco);
+            }
+
+            // Ephemeral undo is a safe disk-free no-op that must never panic or double-borrow.
+            handle_ui_event(&coord, UiEvent::ApplyDesktopMode("undo".to_string()));
+            // Invalid action slug must degrade cleanly as IPC InvalidArgument without panicking.
+            handle_ui_event(&coord, UiEvent::ApplyDesktopMode("not-a-mode".to_string()));
+        });
     }
 }
