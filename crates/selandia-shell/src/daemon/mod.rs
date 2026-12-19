@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use gtk4_layer_shell::KeyboardMode;
-use selandia_design::generate_shell_gtk4_css;
+use selandia_design::{ColorFieldDamper, ColorFieldDampingConfig, generate_shell_gtk4_css};
 use selandia_ipc::{DaemonEvent, MonkeyProbeReport};
 use selandia_sys::{BrightnessBackend, ProcessHealth};
 use tokio::sync::{broadcast, mpsc};
@@ -75,6 +75,10 @@ pub struct ShellCoordinator {
     pub model: ShellModel,
     pub css_provider: gtk4::CssProvider,
     pub applied_display_css_provider: gtk4::CssProvider,
+    /// Ephemeral high-priority CSS overlay boosting glass scrim opacity over extreme wallpaper edges
+    /// without mutating `model.theme.opacity_override` or persisting into `appearance.json`.
+    pub adaptive_scrim_provider: gtk4::CssProvider,
+    pub last_applied_scrim_key: Option<(u32, bool, u32)>,
     pub css_cache: HashMap<CssCacheKey, gtk4::CssProvider>,
     pub dynamic_css_order: VecDeque<CssCacheKey>,
     pub css_errors: Rc<RefCell<Vec<String>>>,
@@ -115,6 +119,12 @@ pub struct ShellCoordinator {
     pub wallpaper_color_gen: u64,
     /// Exact wallpaper file path expected by `wallpaper_color_gen`.
     pub expected_wallpaper_color_path: Option<String>,
+    /// Temporal OKLCH geodesic damper suppressing micro-flicker & hue jitter across wallpaper frames.
+    pub color_damper: ColorFieldDamper,
+    /// Latest normalized 4-edge p95 relative luminance (`[top, bottom, left, right]`) from wallpaper.
+    pub last_edge_luma_p95: Option<[f32; 4]>,
+    /// Timestamp of the previous `ColorFieldDamper::step` call (used to compute clamped `dt_secs`).
+    pub last_damper_step: Option<Instant>,
     pub idle_theme_trim_scheduled: bool,
     pub ui_flush_scheduled: bool,
     pub next_ai_request_id: u64,
@@ -175,11 +185,30 @@ impl ShellCoordinator {
             prov
         };
 
+        let adaptive_scrim_provider = {
+            let prov = gtk4::CssProvider::new();
+            let errs_clone = Rc::clone(&css_errors);
+            prov.connect_parsing_error(move |_, section, err| {
+                errs_clone.borrow_mut().push(format!(
+                    "CSS parse error in adaptive_scrim lines {}..{}: {}",
+                    section.start_location().lines() + 1,
+                    section.end_location().lines() + 1,
+                    err
+                ));
+            });
+            prov
+        };
+
         if let Some(display) = gdk4::Display::default() {
             gtk4::style_context_add_provider_for_display(
                 &display,
                 &css_provider,
                 gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &adaptive_scrim_provider,
+                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
             );
         }
 
@@ -207,6 +236,8 @@ impl ShellCoordinator {
             model,
             css_provider,
             applied_display_css_provider,
+            adaptive_scrim_provider,
+            last_applied_scrim_key: None,
             css_cache,
             dynamic_css_order,
             css_errors,
@@ -244,6 +275,9 @@ impl ShellCoordinator {
             wallpaper_external_active: false,
             wallpaper_color_gen: 0,
             expected_wallpaper_color_path: None,
+            color_damper: ColorFieldDamper::new(ColorFieldDampingConfig::default()),
+            last_edge_luma_p95: None,
+            last_damper_step: None,
             idle_theme_trim_scheduled: false,
             ui_flush_scheduled: false,
             next_ai_request_id: 1,

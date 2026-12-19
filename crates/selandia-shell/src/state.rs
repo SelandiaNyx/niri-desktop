@@ -476,6 +476,12 @@ pub enum UiEvent {
         generation: Option<u64>,
         path: String,
         seeds_hex: Vec<String>,
+        /// Optional 4-edge 95th-percentile relative luminance (`[top, bottom, left, right]`) in `0..=1000`.
+        edge_luma_p95_permille: Option<[u16; 4]>,
+        /// Optional mean relative luminance in `0..=1000` (feeds histogram scene-cut detection).
+        mean_luma_permille: Option<u16>,
+        /// Explicit upstream scene-cut signal emitted by `selandia-wallpaperd` or first static load.
+        scene_cut: bool,
     },
     WallpaperReloadDisplay,
     WallpaperDisplayUpdated(WallpaperDisplayPrefs),

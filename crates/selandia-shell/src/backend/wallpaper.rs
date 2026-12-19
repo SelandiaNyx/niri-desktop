@@ -178,7 +178,12 @@ impl WallpaperWorker {
     /// Forward `selandia-wallpaperd` first-frame / static `ColorFieldUpdated` event to the GTK loop.
     pub(super) fn on_color_field_notified(&self) {
         if let Some(selandia_sys::WallpaperdEvent::ColorFieldUpdated {
-            path, seeds_hex, ..
+            path,
+            seeds_hex,
+            edge_luma_p95_permille,
+            mean_luma_permille,
+            scene_cut,
+            ..
         }) = self.controller.take_latest_color_field()
             && !seeds_hex.is_empty()
         {
@@ -186,6 +191,9 @@ impl WallpaperWorker {
                 generation: None,
                 path,
                 seeds_hex,
+                edge_luma_p95_permille: Some(edge_luma_p95_permille),
+                mean_luma_permille: Some(mean_luma_permille),
+                scene_cut,
             });
         }
     }

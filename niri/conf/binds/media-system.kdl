@@ -7,6 +7,7 @@ binds {
     Ctrl+Print repeat=false hotkey-overlay-title="全屏截图并保存" { screenshot-screen show-pointer=false; }
     Alt+Print repeat=false hotkey-overlay-title="当前窗口截图并保存" { screenshot-window; }
     Mod+Shift+S hotkey-overlay-title="交互截图（选区 / 窗口 / 屏幕）" repeat=false { screenshot; }
+    Mod+Ctrl+S hotkey-overlay-title="选区截图并置顶贴图" repeat=false { spawn-sh "if [ -x \"${XDG_BIN_HOME:-$HOME/.local/bin}/selandia-capture\" ]; then exec \"${XDG_BIN_HOME:-$HOME/.local/bin}/selandia-capture\" region --pin --copy; else exec selandia-capture region --pin --copy; fi"; }
     Mod+Shift+C hotkey-overlay-title="原生屏幕取色" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" color-pick"; }
     Mod+Shift+O hotkey-overlay-title="屏幕识字" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" ocr"; }
     Mod+Shift+R hotkey-overlay-title="屏幕录制" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" record"; }
@@ -20,6 +21,8 @@ binds {
     Mod+Ctrl+Shift+P hotkey-overlay-title="切换自动场景性能调度" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" perf-toggle-auto"; }
     Mod+Ctrl+R hotkey-overlay-title="重载桌面组件" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" reload"; }
     Mod+J repeat=false hotkey-overlay-title="显示 / 隐藏状态栏" { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" bar-toggle"; }
+    Mod+Ctrl+D hotkey-overlay-title="切换勿扰模式" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" dnd"; }
+    Mod+Ctrl+N hotkey-overlay-title="清空全部通知" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" notifications-clear"; }
     Mod+Ctrl+I hotkey-overlay-title="保持唤醒" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" idle-toggle"; }
     Mod+L hotkey-overlay-title="锁屏" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" lock"; }
     Ctrl+Alt+Delete hotkey-overlay-title="电源菜单" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" power"; }
