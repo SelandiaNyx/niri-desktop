@@ -686,7 +686,7 @@ mod tests {
             r#"{"Ok":{"Outputs":{"winit-1":{},"headless-0":{}}}}"#
         ));
         assert!(!verify_nested_niri_outputs_json(
-            r#"{"Ok":{"Outputs":{"DP-6":{}}}}"#
+            r#"{"Ok":{"Outputs":{"DP-1":{}}}}"#
         ));
         assert!(!verify_nested_niri_outputs_json(
             r#"{"Ok":{"Outputs":{"winit-1":{},"HDMI-A-1":{}}}}"#
@@ -707,7 +707,7 @@ mod tests {
         let srv = std::thread::spawn(move || {
             for reply in [
                 "{\"Ok\":{\"Outputs\":{\"headless-1\":{}}}}\n",
-                "{\"Ok\":{\"Outputs\":{\"DP-6\":{}}}}\n",
+                "{\"Ok\":{\"Outputs\":{\"DP-1\":{}}}}\n",
             ] {
                 if let Ok((stream, _)) = listener.accept() {
                     let mut reader = BufReader::new(&stream);

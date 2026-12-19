@@ -282,10 +282,10 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_cli_request(["osd", "brightness", "65", "--output", "DP-6"]).unwrap(),
+            parse_cli_request(["osd", "brightness", "65", "--output", "DP-1"]).unwrap(),
             DaemonRequest::Osd(OsdPayload::Brightness {
                 percent: 65,
-                output_name: Some("DP-6".to_string()),
+                output_name: Some("DP-1".to_string()),
             })
         );
         assert_eq!(
