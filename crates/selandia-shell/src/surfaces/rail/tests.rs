@@ -25,12 +25,13 @@ use tokio::sync::mpsc;
 
 use super::islands::compute_max_visible_app_groups;
 use super::status_pills::{
-    WirelessPillSeverity, compute_activity_capsule_sig, resolve_brightness_scroll_step,
-    resolve_volume_scroll_step, summarize_rail_wireless_battery,
+    WirelessPillSeverity, compute_activity_capsule_sig, format_focus_timer_rail_tooltip,
+    resolve_brightness_scroll_step, resolve_volume_scroll_step, summarize_rail_wireless_battery,
 };
 use super::workspaces::{count_workspace_windows, resolve_workspace_scroll_dir};
 use super::{NyxRailSurface, RailCellDims};
 use crate::state::{ShellModel, UiEvent};
+use crate::surfaces::quick_deck::focus_timer::{FocusTimerRailBadge, FocusTimerSection};
 
 fn find_scroll_controller(
     widget: &impl IsA<gtk4::Widget>,
@@ -857,5 +858,138 @@ fn rail_micro_status_pills_workspace_counts_and_brightness_scroll_work_cleanly()
         // Further scroll down at 5% consumes without blacking out.
         assert!(bright_scroll.emit_by_name::<bool>("scroll", &[&0.0_f64, &1.0_f64]));
         assert!(ui_rx.try_recv().is_err());
+    });
+}
+
+#[test]
+fn focus_timer_rail_pill_tooltip_copy_purity_work_and_break() {
+    let work = FocusTimerRailBadge {
+        remaining_mmss: "24:15".to_string(),
+        is_break: false,
+        running: true,
+    };
+    let rest = FocusTimerRailBadge {
+        remaining_mmss: "04:50".to_string(),
+        is_break: true,
+        running: true,
+    };
+    for badge in [&work, &rest] {
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let tip = format_focus_timer_rail_tooltip(badge, loc);
+            assert!(tip.contains(&badge.remaining_mmss));
+            assert_eq!(
+                validate_single_language_copy(loc, &tip),
+                Ok(()),
+                "invalid {loc:?} focus timer rail tooltip: {tip:?}"
+            );
+        }
+    }
+    assert!(format_focus_timer_rail_tooltip(&work, UiLocale::ZhCn).contains("专注计时"));
+    assert!(format_focus_timer_rail_tooltip(&rest, UiLocale::ZhCn).contains("休息计时"));
+    assert!(format_focus_timer_rail_tooltip(&work, UiLocale::EnUs).contains("Focus timer"));
+    assert!(format_focus_timer_rail_tooltip(&rest, UiLocale::EnUs).contains("Break timer"));
+}
+
+#[test]
+fn focus_timer_rail_pill_visibility_click_reflow_and_zero_timer_when_stopped() {
+    crate::run_on_gtk_test_thread(|| {
+        if gtk4::init().is_err() {
+            return;
+        }
+        let app = gtk4::Application::builder()
+            .application_id("com.selandianyx.Shell.RailFocusTimerUnit")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let store = StateStore::open_in_memory().unwrap();
+        let mut model = ShellModel::new(true, store, UserDesktopState::default());
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let mut rail = NyxRailSurface::new(&app, &model, ui_tx.clone());
+        let timer = FocusTimerSection::build(&model, &ui_tx);
+
+        // Stopped/idle: pill and empty capsule stay cleanly hidden with ZERO active timers.
+        assert!(!rail.center.focus_timer_btn.property::<bool>("visible"));
+        assert!(!rail.center.activity_capsule.property::<bool>("visible"));
+        assert!(!timer.has_ui_tick());
+        assert!(!timer.has_bg_oneshot());
+
+        // Start timer: ambient pill appears immediately with tabular countdown & work `.active` tone.
+        timer.play_pause_btn.emit_clicked();
+        assert!(rail.center.focus_timer_btn.property::<bool>("visible"));
+        assert!(rail.center.activity_capsule.property::<bool>("visible"));
+        assert!(rail.center.focus_timer_btn.has_css_class("active"));
+        assert!(!rail.center.focus_timer_btn.has_css_class("warn"));
+        assert!(rail.center.focus_timer_label.has_css_class("nyx-tabular"));
+        assert_eq!(rail.center.focus_timer_label.text().as_str(), "25:00");
+        assert!(timer.has_ui_tick());
+        assert!(!timer.has_bg_oneshot());
+
+        // Clicking the Rail pill toggles Quick Deck in 1 click.
+        rail.center.focus_timer_btn.emit_clicked();
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(UiEvent::Surface {
+                surface: selandia_ipc::ShellSurface::QuickDeck,
+                action: selandia_ipc::SurfaceAction::Toggle,
+            })
+        ));
+
+        // Skip into break phase flips pill to `.warn` amber tone and `05:00`.
+        timer.skip_btn.emit_clicked();
+        assert!(rail.center.focus_timer_btn.has_css_class("warn"));
+        assert!(!rail.center.focus_timer_btn.has_css_class("active"));
+        assert_eq!(rail.center.focus_timer_label.text().as_str(), "05:00");
+
+        // Reflowing to horizontal edge flips pill box orientation and keeps copy pure in EnUs.
+        model.snapshot.rail_edge = DockEdge::Top;
+        model.snapshot.locale = UiLocale::EnUs;
+        rail.apply_geometry_and_edge(&model, false);
+        rail.sync_from_model(&model);
+        assert_eq!(
+            rail.center.focus_timer_box.orientation(),
+            gtk4::Orientation::Horizontal
+        );
+        assert_eq!(
+            validate_single_language_copy(
+                UiLocale::EnUs,
+                rail.center.focus_timer_btn.tooltip_text().unwrap().as_str()
+            ),
+            Ok(())
+        );
+
+        // Pausing hides the pill, collapses the capsule, and leaves ZERO active timers.
+        timer.play_pause_btn.emit_clicked();
+        assert!(!rail.center.focus_timer_btn.property::<bool>("visible"));
+        assert!(!rail.center.activity_capsule.property::<bool>("visible"));
+        assert!(!timer.has_ui_tick());
+        assert!(!timer.has_bg_oneshot());
+    });
+}
+
+#[test]
+fn focus_timer_rail_pill_hides_when_running_flag_is_false() {
+    crate::run_on_gtk_test_thread(|| {
+        if gtk4::init().is_err() {
+            return;
+        }
+        let app = gtk4::Application::builder()
+            .application_id("com.selandianyx.Shell.RailFocusHiddenUnit")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let store = StateStore::open_in_memory().unwrap();
+        let model = ShellModel::new(true, store, UserDesktopState::default());
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        let rail = NyxRailSurface::new(&app, &model, ui_tx);
+
+        let stopped = FocusTimerRailBadge {
+            remaining_mmss: "12:34".to_string(),
+            is_break: false,
+            running: false,
+        };
+        rail.center
+            .sync_focus_timer_badge(Some(&stopped), false, 48, UiLocale::ZhCn);
+        assert!(!rail.center.focus_timer_btn.property::<bool>("visible"));
+        assert!(!rail.center.activity_capsule.property::<bool>("visible"));
     });
 }
