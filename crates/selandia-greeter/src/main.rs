@@ -15,13 +15,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use selandia_design::{ColorMode, CornerProfile};
 use selandia_greeter::{
-    AuthFlowOutcome, AuthMessageType, ClockSnapshot, ErrorType, GreeterAuthVisualState,
-    GreeterBackdropCache, GreeterConfigOptions, GreeterFocus, GreeterFrameParams, GreeterRunConfig,
-    KeyPressAction, MockGreetdConfig, MockGreetdServer, PamBanner, PowerAction,
-    SecretPasswordBuffer, XkbKeyboardState, discover_login_users, discover_sessions,
-    drive_initial_login, harden_locker_process, is_process_dumpable, load_greeter_config,
-    parse_desktop_exec, render_greeter_into_shm_buffer, render_greeter_preview_png,
-    resolve_sessions_with_override, run_wayland_greeter,
+    AuthFlowOutcome, AuthMessageType, BatteryStatus, ClockSnapshot, ErrorType,
+    GreeterAuthVisualState, GreeterBackdropCache, GreeterConfigOptions, GreeterFocus,
+    GreeterFrameParams, GreeterRunConfig, KeyPressAction, MockGreetdConfig, MockGreetdServer,
+    PamBanner, PowerAction, SecretPasswordBuffer, XkbKeyboardState, discover_login_users,
+    discover_sessions, drive_initial_login, harden_locker_process, is_process_dumpable,
+    load_greeter_config, parse_desktop_exec, probe_battery_status, render_greeter_into_shm_buffer,
+    render_greeter_preview_png, resolve_sessions_with_override, run_wayland_greeter,
 };
 use selandia_ipc::UiLocale;
 
@@ -45,6 +45,8 @@ struct CliOptions {
     demo_state: Option<String>,
     demo_prompt: Option<String>,
     caps_lock: bool,
+    demo_battery: Option<u8>,
+    demo_battery_charging: bool,
 }
 
 fn take_opt_value<I: Iterator<Item = String>>(
@@ -76,6 +78,17 @@ where
             "-V" | "--version" => opts.version = true,
             "--self-test" => opts.self_test = true,
             "--caps-lock" => opts.caps_lock = true,
+            "--battery-charging" => opts.demo_battery_charging = true,
+            "--battery" => {
+                let raw = take_opt_value(&mut args, "--battery", "<0..=100>")?;
+                let pct = raw
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid --battery '{raw}' (expected 0..=100)"))?;
+                if pct > 100 {
+                    return Err(format!("invalid --battery '{raw}' (expected 0..=100)"));
+                }
+                opts.demo_battery = Some(pct);
+            }
             "--dark" => opts.mode = Some(ColorMode::Dark),
             "--light" => opts.mode = Some(ColorMode::Light),
             "--user" => {
@@ -193,6 +206,7 @@ OPTIONS:
     --session <CMD>           Default session command or desktop name (default: Niri / niri-session)
     --config-dir <PATH>       Directory containing appearance.json / language.json / wallpaper.json
     --preview-png <PATH>      Render crisp offscreen 3840x2160 PNG preview without Wayland/greetd
+    --render-preview <PATH>   Alias for --preview-png (matches selandia-lock CLI)
     --self-test               Run security, XKB, mock greetd IPC, .desktop parser & Cairo self-test
     --width <PX>              Preview physical pixel width (default: 3840)
     --height <PX>             Preview physical pixel height (default: 2160)
@@ -205,6 +219,8 @@ OPTIONS:
     --state <STATE>           Preview state: idle|typing|verifying|starting|error|challenge|confirm-reboot|confirm-poweroff
     --prompt <TEXT>           Preview PAM challenge/info banner message
     --caps-lock               Show amber CapsLock warning badge in preview
+    --battery <0..=100>       Preview laptop battery badge percentage (default: live sysfs probe)
+    --battery-charging        Show charging lightning glyph with --battery in preview
     -h, --help                Print help information
     -V, --version             Print version information"
     );
@@ -350,7 +366,8 @@ fn run_self_test(opts: &CliOptions) -> Result<(), String> {
         pending_power_confirm: None,
         hovered: None,
         caps_lock_active: true,
-        layout_short_name: None,
+        layout_short_name: Some("EN"),
+        battery: Some(BatteryStatus::from_percent(78, true)),
         scale_factor: 1.25,
         locale: visual.locale,
     };
@@ -509,6 +526,11 @@ fn main() -> ExitCode {
             message: msg,
         });
 
+        let battery = opts
+            .demo_battery
+            .map(|pct| BatteryStatus::from_percent(pct, opts.demo_battery_charging))
+            .or_else(probe_battery_status);
+
         let params = GreeterFrameParams {
             theme: &visual.theme,
             username: active_user,
@@ -524,6 +546,7 @@ fn main() -> ExitCode {
             hovered: None,
             caps_lock_active: opts.caps_lock,
             layout_short_name: None,
+            battery,
             scale_factor: scale,
             locale: visual.locale,
         };
@@ -536,8 +559,11 @@ fn main() -> ExitCode {
             &params,
         ) {
             Ok(_) => {
+                let bat_summary = battery
+                    .map(|b| format!("{}%{}", b.percent, if b.charging { "+" } else { "" }))
+                    .unwrap_or_else(|| "none".to_string());
                 println!(
-                    "Rendered {}x{} (@{:.2}x, user={}, session={}, preset={}, locale={}) greeter preview -> {}",
+                    "Rendered {}x{} (@{:.2}x, user={}, session={}, preset={}, locale={}, battery={}) greeter preview -> {}",
                     width,
                     height,
                     scale,
@@ -545,6 +571,7 @@ fn main() -> ExitCode {
                     active_session.name,
                     visual.theme.preset_id,
                     visual.locale.as_code(),
+                    bat_summary,
                     out_png.display()
                 );
                 ExitCode::SUCCESS
@@ -593,6 +620,10 @@ mod tests {
             vec!["--scale", "NaN"],
             vec!["--locale", "fr_FR"],
             vec!["--state", "bogus"],
+            vec!["--battery"],
+            vec!["--battery", "101"],
+            vec!["--battery", "-1"],
+            vec!["--battery", "abc"],
             vec!["--unknown-flag"],
         ] {
             assert!(
@@ -627,6 +658,9 @@ mod tests {
             "--prompt",
             "Verification code:",
             "--caps-lock",
+            "--battery",
+            "64",
+            "--battery-charging",
             "--dark",
         ])
         .expect("valid CLI flags");
@@ -643,6 +677,15 @@ mod tests {
         assert_eq!(valid.demo_state.as_deref(), Some("challenge"));
         assert_eq!(valid.demo_prompt.as_deref(), Some("Verification code:"));
         assert!(valid.caps_lock);
+        assert_eq!(valid.demo_battery, Some(64));
+        assert!(valid.demo_battery_charging);
         assert_eq!(valid.mode, Some(ColorMode::Dark));
+
+        let alias = parse_args_from(["--render-preview", "/tmp/greeter-alias.png"])
+            .expect("--render-preview alias must work");
+        assert_eq!(
+            alias.preview_png,
+            Some(PathBuf::from("/tmp/greeter-alias.png"))
+        );
     }
 }

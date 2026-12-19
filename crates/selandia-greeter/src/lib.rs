@@ -6,6 +6,7 @@
 pub mod config;
 pub mod ipc;
 pub mod power;
+pub mod power_badge;
 pub mod renderer;
 pub mod session;
 pub mod wayland_greeter;
@@ -20,6 +21,9 @@ pub use ipc::{
     drive_initial_login, read_wire_message, write_wire_message,
 };
 pub use power::{PowerAction, PowerError, execute_power_action};
+pub use power_badge::{
+    BatteryStatus, LOW_BATTERY_THRESHOLD, probe_battery_status, probe_battery_status_in,
+};
 pub use renderer::{
     GreeterAuthVisualState, GreeterBackdropCache, GreeterFocus, GreeterFrameParams, GreeterHitMap,
     HitRect, HoveredTarget, PamBanner, collect_greeter_copy, compute_error_shake_px,

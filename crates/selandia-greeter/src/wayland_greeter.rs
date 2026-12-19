@@ -57,6 +57,7 @@ use crate::ipc::{
     drive_challenge_response, drive_initial_login,
 };
 use crate::power::{PowerAction, execute_power_action};
+use crate::power_badge::{BatteryStatus, probe_battery_status};
 use crate::renderer::{
     GreeterAuthVisualState, GreeterBackdropCache, GreeterFocus, GreeterFrameParams, GreeterHitMap,
     HoveredTarget, PamBanner, compute_error_shake_px, render_greeter_into_shm_buffer,
@@ -66,6 +67,9 @@ use crate::session::{DesktopSession, LoginUser};
 const SHAKE_DURATION: Duration = Duration::from_millis(380);
 const ERROR_BANNER_DURATION: Duration = Duration::from_millis(4200);
 const POWER_CONFIRM_TIMEOUT: Duration = Duration::from_secs(6);
+/// Refresh `/sys/class/power_supply` every 30s on idle ticks without spawning a daemon thread
+/// or touching the authentication / password hot path.
+const BATTERY_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 const EVDEV_KEY_TAB: u32 = 15;
 const EVDEV_KEY_F2: u32 = 60;
@@ -405,6 +409,8 @@ struct GreeterState {
     active_challenge: Option<ActivePamChallenge>,
     caps_lock_active: bool,
     active_layout_short: Option<String>,
+    battery_status: Option<BatteryStatus>,
+    last_battery_poll: Instant,
     repeat_rate_hz: i32,
     repeat_delay_ms: i32,
     held_backspace_key: Option<u32>,
@@ -600,6 +606,28 @@ impl GreeterState {
         }
     }
 
+    fn refresh_battery_with<F>(&mut self, now: Instant, probe: F) -> bool
+    where
+        F: FnOnce() -> Option<BatteryStatus>,
+    {
+        if now.saturating_duration_since(self.last_battery_poll) < BATTERY_POLL_INTERVAL {
+            return false;
+        }
+        self.last_battery_poll = now;
+        let next = probe();
+        if next != self.battery_status {
+            self.battery_status = next;
+            self.needs_redraw = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn refresh_battery_if_due(&mut self, now: Instant) -> bool {
+        self.refresh_battery_with(now, probe_battery_status)
+    }
+
     fn render_all_configured_outputs(&mut self, qh: &QueueHandle<Self>) {
         let Some(shm) = self.shm.clone() else {
             return;
@@ -742,6 +770,7 @@ impl GreeterState {
             hovered: self.hovered,
             caps_lock_active: self.caps_lock_active,
             layout_short_name: self.active_layout_short.as_deref(),
+            battery: self.battery_status,
             scale_factor,
             locale: self.locale,
         };
@@ -1403,6 +1432,8 @@ pub fn run_wayland_greeter(cfg: GreeterRunConfig) -> Result<(), WaylandGreeterEr
         active_challenge: None,
         caps_lock_active: false,
         active_layout_short: None,
+        battery_status: probe_battery_status(),
+        last_battery_poll: Instant::now(),
         repeat_rate_hz: 35,
         repeat_delay_ms: 250,
         held_backspace_key: None,
@@ -1501,6 +1532,7 @@ pub fn run_wayland_greeter(cfg: GreeterRunConfig) -> Result<(), WaylandGreeterEr
             last_rendered_minute = cur_clock.hh_mm.clone();
             state.needs_redraw = true;
         }
+        state.refresh_battery_if_due(now);
         if state.is_animating(now) {
             state.needs_redraw = true;
         }
@@ -2214,6 +2246,8 @@ mod tests {
             active_challenge: None,
             caps_lock_active: false,
             active_layout_short: None,
+            battery_status: None,
+            last_battery_poll: Instant::now(),
             repeat_rate_hz: 35,
             repeat_delay_ms: 250,
             held_backspace_key: None,
@@ -2301,5 +2335,32 @@ mod tests {
         assert!(!state.verifying);
         assert_eq!(state.failed_attempts, 1);
         assert!(state.error_started.is_some());
+    }
+
+    #[test]
+    fn battery_refresh_respects_30s_interval_and_marks_redraw_only_on_change() {
+        let (mut state, _worker_rx) = make_test_state();
+        let t0 = state.last_battery_poll;
+        state.needs_redraw = false;
+
+        // Before 30s elapsed: must NOT probe or schedule redraw.
+        let mut called = false;
+        assert!(!state.refresh_battery_with(t0 + Duration::from_secs(10), || {
+            called = true;
+            Some(BatteryStatus::from_percent(50, false))
+        }));
+        assert!(!called);
+        assert!(!state.needs_redraw);
+
+        // At 30s elapsed with a new battery value: updates state & requests redraw.
+        let b1 = Some(BatteryStatus::from_percent(85, true));
+        assert!(state.refresh_battery_with(t0 + BATTERY_POLL_INTERVAL, || b1));
+        assert_eq!(state.battery_status, b1);
+        assert!(state.needs_redraw);
+
+        // Another 30s later with identical reading: polls cleanly but skips redundant redraw.
+        state.needs_redraw = false;
+        assert!(!state.refresh_battery_with(t0 + BATTERY_POLL_INTERVAL * 2, || b1));
+        assert!(!state.needs_redraw);
     }
 }

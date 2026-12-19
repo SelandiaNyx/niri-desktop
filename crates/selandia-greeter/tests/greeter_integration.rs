@@ -295,6 +295,7 @@ fn offscreen_4k_preview_png_and_safe_fallback_config_render_cleanly() {
         hovered: Some(HoveredTarget::SubmitButton),
         caps_lock_active: true,
         layout_short_name: Some("EN"),
+        battery: Some(selandia_greeter::BatteryStatus::from_percent(82, true)),
         scale_factor: 1.25,
         locale: UiLocale::ZhCn,
     };
