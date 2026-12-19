@@ -19,12 +19,17 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use selandia_design::tr;
 use selandia_ipc::UiLocale;
+use selandia_sys::apps_and_store::{
+    EmojiEntry, SnippetCommand, SnippetEntry, parse_snippet_command, search_emojis,
+    search_snippets,
+};
 use selandia_sys::{
     ClipboardSummary, DesktopAppEntry, NiriWindow, OmniEvalResult, eval_omni_expression,
     rank_desktop_apps,
 };
 
 use super::commands_catalog::{OS_ACTIONS, OsActionEntry, STUDIO_SETTINGS, StudioSettingEntry};
+use super::power_modes::{FileSearchResult, UserProcessEntry, list_user_processes, score_window_fuzzy};
 use crate::state::{OmniMode, ShellModel, now_epoch_ms};
 
 pub(crate) const MAX_DISPLAY_RESULTS: usize = 48;
@@ -124,14 +129,57 @@ impl<T> BoundedIconCache<T> {
     }
 }
 
+/// Active Omni-Ray prefix power mode when the user starts a query with `>`, `:`, `;`, `.`, or `!`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PowerPrefix {
+    None,
+    Command,
+    Emoji,
+    Snippet,
+    File,
+    Process,
+}
+
+impl PowerPrefix {
+    pub(crate) const fn icon_name(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Command => Some("preferences-system-symbolic"),
+            Self::Emoji => Some("face-smile-symbolic"),
+            Self::Snippet => Some("document-edit-symbolic"),
+            Self::File => Some("folder-saved-search-symbolic"),
+            Self::Process => Some("utilities-system-monitor-symbolic"),
+        }
+    }
+}
+
+pub(crate) fn detect_power_prefix(active_mode: OmniMode, query_trimmed: &str) -> PowerPrefix {
+    if active_mode == OmniMode::Clipboard {
+        return PowerPrefix::None;
+    }
+    match query_trimmed.as_bytes().first() {
+        Some(b'>') => PowerPrefix::Command,
+        Some(b':') => PowerPrefix::Emoji,
+        Some(b';') => PowerPrefix::Snippet,
+        Some(b'.') => PowerPrefix::File,
+        Some(b'!') => PowerPrefix::Process,
+        _ => PowerPrefix::None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum OmniItem {
     App(Box<DesktopAppEntry>),
     Clipboard(ClipboardSummary),
     Window(NiriWindow),
     Calc(OmniEvalResult),
-    OsAction(&'static OsActionEntry),
+    OsAction(&'static OsActionEntry, Option<&'static str>),
     StudioSetting(&'static StudioSettingEntry),
+    Emoji(&'static EmojiEntry),
+    Snippet(SnippetEntry),
+    SnippetCmd(SnippetCommand),
+    File(FileSearchResult),
+    Process(UserProcessEntry),
 }
 
 pub(crate) fn effective_omni_mode(base_mode: OmniMode, query_trimmed: &str) -> OmniMode {
@@ -142,19 +190,69 @@ pub(crate) fn effective_omni_mode(base_mode: OmniMode, query_trimmed: &str) -> O
     }
 }
 
-pub(crate) fn is_command_palette_query(active_mode: OmniMode, query_trimmed: &str) -> bool {
-    active_mode != OmniMode::Clipboard && query_trimmed.starts_with('>')
-}
-
-/// Build the ordered list of [`OmniItem`] results for the active mode and trimmed query.
+#[cfg(test)]
 pub(crate) fn build_omni_items(
     model: &ShellModel,
     active_mode: OmniMode,
     q_str: &str,
 ) -> Vec<OmniItem> {
-    if is_command_palette_query(active_mode, q_str) {
-        let cmd_q = q_str.trim_start_matches('>').trim();
-        return query_command_palette_only(cmd_q);
+    build_omni_items_with_extras(model, active_mode, q_str, &[], &[])
+}
+
+/// Extended builder supporting lazy snippets (`;`) and non-blocking file search results (`.`).
+pub(crate) fn build_omni_items_with_extras(
+    model: &ShellModel,
+    active_mode: OmniMode,
+    q_str: &str,
+    snippets: &[SnippetEntry],
+    file_results: &[FileSearchResult],
+) -> Vec<OmniItem> {
+    let locale = model.locale();
+    match detect_power_prefix(active_mode, q_str) {
+        PowerPrefix::Command => {
+            let cmd_q = q_str.trim_start_matches('>').trim();
+            return query_command_palette_with_model(cmd_q, Some(model), locale);
+        }
+        PowerPrefix::Emoji => {
+            let emoji_q = q_str.trim_start_matches(':').trim();
+            return search_emojis(emoji_q, MAX_DISPLAY_RESULTS)
+                .into_iter()
+                .map(OmniItem::Emoji)
+                .collect();
+        }
+        PowerPrefix::Snippet => {
+            let after = q_str.trim_start_matches(';');
+            let mut out = Vec::with_capacity(MAX_DISPLAY_RESULTS);
+            if let Some(cmd) = parse_snippet_command(after) {
+                out.push(OmniItem::SnippetCmd(cmd));
+            }
+            let filter_q = if after.trim().starts_with('+') || after.trim().starts_with('-') {
+                ""
+            } else {
+                after.trim()
+            };
+            for s in search_snippets(snippets, filter_q, MAX_DISPLAY_RESULTS.saturating_sub(out.len()))
+            {
+                out.push(OmniItem::Snippet(s.clone()));
+            }
+            return out;
+        }
+        PowerPrefix::File => {
+            return file_results
+                .iter()
+                .take(MAX_DISPLAY_RESULTS)
+                .cloned()
+                .map(OmniItem::File)
+                .collect();
+        }
+        PowerPrefix::Process => {
+            let proc_q = q_str.trim_start_matches('!').trim();
+            return list_user_processes(proc_q, MAX_DISPLAY_RESULTS)
+                .into_iter()
+                .map(OmniItem::Process)
+                .collect();
+        }
+        PowerPrefix::None => {}
     }
 
     let mut next_items: Vec<OmniItem> = Vec::with_capacity(MAX_DISPLAY_RESULTS);
@@ -196,7 +294,8 @@ pub(crate) fn build_omni_items(
                     if let Some(score) = score_os_action(action, q_str, false)
                         && score >= NORMAL_SEARCH_COMMAND_THRESHOLD
                     {
-                        merged.push((score, 0, idx, OmniItem::OsAction(action)));
+                        let badge = action.live_state_badge(model, locale);
+                        merged.push((score, 0, idx, OmniItem::OsAction(action, badge)));
                     }
                 }
                 for (idx, setting) in STUDIO_SETTINGS.iter().enumerate() {
@@ -229,28 +328,20 @@ pub(crate) fn build_omni_items(
             }
         }
         OmniMode::Windows => {
-            let q_low = q_str.to_lowercase();
-            let mut wins: Vec<NiriWindow> = model
+            let mut scored_wins: Vec<(f64, NiriWindow)> = model
                 .niri
                 .windows
                 .values()
-                .filter(|w| {
-                    if q_low.is_empty() {
-                        return true;
-                    }
-                    let t = w.title.as_deref().unwrap_or("").to_lowercase();
-                    let a = w.app_id.as_deref().unwrap_or("").to_lowercase();
-                    t.contains(&q_low) || a.contains(&q_low)
-                })
-                .cloned()
+                .filter_map(|w| score_window_fuzzy(w, q_str).map(|s| (s, w.clone())))
                 .collect();
-            wins.sort_by(|a, b| {
-                b.is_focused
-                    .cmp(&a.is_focused)
-                    .then_with(|| a.workspace_id.cmp(&b.workspace_id))
-                    .then_with(|| a.id.cmp(&b.id))
+            scored_wins.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| b.1.is_focused.cmp(&a.1.is_focused))
+                    .then_with(|| a.1.workspace_id.cmp(&b.1.workspace_id))
+                    .then_with(|| a.1.id.cmp(&b.1.id))
             });
-            for w in wins.into_iter().take(MAX_DISPLAY_RESULTS) {
+            for (_, w) in scored_wins.into_iter().take(MAX_DISPLAY_RESULTS) {
                 next_items.push(OmniItem::Window(w));
             }
         }
@@ -261,14 +352,24 @@ pub(crate) fn build_omni_items(
 }
 
 /// Evaluate `>` Command & Settings Palette query against all [`OS_ACTIONS`] and [`STUDIO_SETTINGS`].
+#[cfg(test)]
 pub(crate) fn query_command_palette_only(cmd_query: &str) -> Vec<OmniItem> {
+    query_command_palette_with_model(cmd_query, None, UiLocale::ZhCn)
+}
+
+pub(crate) fn query_command_palette_with_model(
+    cmd_query: &str,
+    model: Option<&ShellModel>,
+    locale: UiLocale,
+) -> Vec<OmniItem> {
     let trimmed = cmd_query.trim();
     if trimmed.is_empty() {
         let mut all = Vec::with_capacity(
             (OS_ACTIONS.len() + STUDIO_SETTINGS.len()).min(MAX_COMMAND_PALETTE_RESULTS),
         );
         for action in OS_ACTIONS {
-            all.push(OmniItem::OsAction(action));
+            let badge = model.and_then(|m| action.live_state_badge(m, locale));
+            all.push(OmniItem::OsAction(action, badge));
         }
         for setting in STUDIO_SETTINGS {
             all.push(OmniItem::StudioSetting(setting));
@@ -280,7 +381,8 @@ pub(crate) fn query_command_palette_only(cmd_query: &str) -> Vec<OmniItem> {
     let mut scored: Vec<(f64, u8, usize, OmniItem)> = Vec::new();
     for (idx, action) in OS_ACTIONS.iter().enumerate() {
         if let Some(s) = score_os_action(action, trimmed, true) {
-            scored.push((s, 0, idx, OmniItem::OsAction(action)));
+            let badge = model.and_then(|m| action.live_state_badge(m, locale));
+            scored.push((s, 0, idx, OmniItem::OsAction(action, badge)));
         }
     }
     for (idx, setting) in STUDIO_SETTINGS.iter().enumerate() {
@@ -480,7 +582,7 @@ mod tests {
         // 1. Bare `>` returns all OS actions first, followed by Studio settings
         let all_cmds = query_command_palette_only("");
         assert!(all_cmds.len() >= 12 + 32);
-        assert!(matches!(all_cmds.first(), Some(OmniItem::OsAction(_))));
+        assert!(matches!(all_cmds.first(), Some(OmniItem::OsAction(_, _))));
         assert!(all_cmds.iter().any(|i| matches!(i, OmniItem::StudioSetting(_))));
 
         // 2. Bilingual query matching across OS actions & Studio cards
@@ -499,7 +601,7 @@ mod tests {
         let lock_hits = query_command_palette_only("lock");
         assert!(matches!(
             lock_hits.first(),
-            Some(OmniItem::OsAction(a)) if a.kind == OsActionKind::LockScreen
+            Some(OmniItem::OsAction(a, _)) if a.kind == OsActionKind::LockScreen
         ));
 
         // 3. Normal unified search merges `.desktop` apps with high-signal OS actions & settings
@@ -537,7 +639,7 @@ mod tests {
         let zh_lock = build_omni_items(&model, OmniMode::Apps, "锁屏");
         assert!(matches!(
             zh_lock.first(),
-            Some(OmniItem::OsAction(a)) if a.kind == OsActionKind::LockScreen
+            Some(OmniItem::OsAction(a, _)) if a.kind == OsActionKind::LockScreen
         ));
 
         // Typing `wireguard` surfaces net-vpn Studio setting cleanly
@@ -570,5 +672,52 @@ mod tests {
                 "expected '{expected_card}' for palette query '{query}'"
             );
         }
+    }
+
+    #[test]
+    fn power_prefixes_route_cleanly_and_os_action_live_badges_are_single_language() {
+        use selandia_design::validate_single_language_copy;
+
+        assert_eq!(detect_power_prefix(OmniMode::Apps, ">lock"), PowerPrefix::Command);
+        assert_eq!(detect_power_prefix(OmniMode::Apps, ":cat"), PowerPrefix::Emoji);
+        assert_eq!(detect_power_prefix(OmniMode::Apps, ";date"), PowerPrefix::Snippet);
+        assert_eq!(detect_power_prefix(OmniMode::Apps, ".notes"), PowerPrefix::File);
+        assert_eq!(detect_power_prefix(OmniMode::Apps, "!firefox"), PowerPrefix::Process);
+        assert_eq!(detect_power_prefix(OmniMode::Apps, "alacritty"), PowerPrefix::None);
+        // Prefixes never hijack Clipboard mode search
+        assert_eq!(detect_power_prefix(OmniMode::Clipboard, ":cat"), PowerPrefix::None);
+        assert_eq!(detect_power_prefix(OmniMode::Clipboard, "!proc"), PowerPrefix::None);
+
+        let store = StateStore::open_in_memory().unwrap();
+        let mut model = ShellModel::new(true, store, UserDesktopState::default());
+        model.snapshot.dnd_enabled = true;
+        model.night_light_enabled = true;
+        model.snapshot.audio_muted = true;
+
+        for action in OS_ACTIONS {
+            for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+                if let Some(badge) = action.live_state_badge(&model, loc) {
+                    assert_eq!(
+                        validate_single_language_copy(loc, badge),
+                        Ok(()),
+                        "live badge '{badge}' failed purity for {:?} in {:?}",
+                        action.kind,
+                        loc
+                    );
+                }
+            }
+        }
+        let dnd_action = OS_ACTIONS
+            .iter()
+            .find(|a| a.kind == OsActionKind::ToggleDnd)
+            .unwrap();
+        assert_eq!(dnd_action.live_state_badge(&model, UiLocale::ZhCn), Some("已开启"));
+        assert_eq!(dnd_action.live_state_badge(&model, UiLocale::EnUs), Some("ON"));
+
+        let emoji_hits = build_omni_items(&model, OmniMode::Apps, ":fire");
+        assert!(emoji_hits.iter().any(|i| matches!(i, OmniItem::Emoji(e) if e.glyph == "🔥")));
+
+        let snip_cmd_hits = build_omni_items(&model, OmniMode::Apps, ";+ hi = hello world");
+        assert!(matches!(snip_cmd_hits.first(), Some(OmniItem::SnippetCmd(_))));
     }
 }

@@ -150,3 +150,366 @@ fn fuzz_eval_omni_expression_never_panics_over_1200_inputs() {
         let _ = eval_omni_expression(&q);
     }
 }
+
+#[test]
+fn emoji_table_has_350_plus_entries_and_searches_bilingually() {
+    use super::super::omniray_emoji::{EMOJI_TABLE, EmojiCategory, search_emojis};
+
+    assert!(
+        EMOJI_TABLE.len() >= 350,
+        "expected >= 350 emoji/glyph/kaomoji entries, got {}",
+        EMOJI_TABLE.len()
+    );
+
+    // Empty query returns bounded slice
+    assert_eq!(search_emojis("", 12).len(), 12);
+    assert!(search_emojis("cat", 0).is_empty());
+
+    // Exact glyph match ranks first
+    let exact = search_emojis("🦀", 5);
+    assert_eq!(exact.first().map(|e| e.glyph), Some("🦀"));
+
+    // Bilingual search (English & Chinese)
+    let en_fire = search_emojis("fire", 10);
+    assert!(en_fire.iter().any(|e| e.glyph == "🔥"));
+    let zh_cat = search_emojis("猫娘", 10);
+    assert!(zh_cat.iter().any(|e| e.category == EmojiCategory::Kaomoji));
+    let arrows = search_emojis("arrow right", 10);
+    assert!(arrows.iter().any(|e| e.glyph == "→"));
+    let math = search_emojis("求和", 10);
+    assert!(math.iter().any(|e| e.glyph == "∑"));
+}
+
+#[test]
+fn snippets_load_fallback_on_missing_corrupt_oversized_and_symlink() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use super::TempTestDir;
+    use super::super::omniray_snippets::{
+        MAX_SNIPPETS_FILE_BYTES, default_snippets, load_snippets_from,
+    };
+
+    let tmp = TempTestDir::new("selandia-snippets-fallback");
+    let defaults = default_snippets();
+    assert!(!defaults.is_empty());
+
+    // Missing file -> built-in defaults
+    assert_eq!(load_snippets_from(&tmp.path().join("missing.json")), defaults);
+
+    // Corrupt JSON -> built-in defaults
+    let corrupt = tmp.path().join("corrupt.json");
+    fs::write(&corrupt, b"{not valid json").unwrap();
+    assert_eq!(load_snippets_from(&corrupt), defaults);
+
+    // Oversized file -> built-in defaults
+    let huge = tmp.path().join("huge.json");
+    fs::write(&huge, vec![b' '; MAX_SNIPPETS_FILE_BYTES + 128]).unwrap();
+    assert_eq!(load_snippets_from(&huge), defaults);
+
+    // Symlink target -> refused, falls back to built-in defaults
+    let real_target = tmp.path().join("real.json");
+    fs::write(&real_target, br#"[{"key":"x","text":"secret"}]"#).unwrap();
+    let link_path = tmp.path().join("link.json");
+    symlink(&real_target, &link_path).unwrap();
+    assert_eq!(load_snippets_from(&link_path), defaults);
+}
+
+#[test]
+fn snippets_atomic_0600_roundtrip_upsert_and_remove() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::TempTestDir;
+    use super::super::omniray_snippets::{
+        SnippetEntry, load_snippets_from, remove_snippet_in, save_snippets_to, search_snippets,
+        upsert_snippet_in,
+    };
+
+    let tmp = TempTestDir::new("selandia-snippets-rw");
+    let path = tmp.path().join("snippets.json");
+
+    let initial = vec![SnippetEntry {
+        key: "hi".to_string(),
+        text: "Hello {{clipboard}}".to_string(),
+    }];
+    save_snippets_to(&path, &initial).unwrap();
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "snippets.json must be written with mode 0600");
+
+    let after_add = upsert_snippet_in(&path, "sig", "Best regards, {{date}}").unwrap();
+    assert_eq!(after_add.len(), 2);
+    assert_eq!(load_snippets_from(&path), after_add);
+
+    let after_update = upsert_snippet_in(&path, "hi", "Updated").unwrap();
+    assert_eq!(after_update.len(), 2);
+    assert_eq!(after_update[0].text, "Updated");
+
+    let hits = search_snippets(&after_update, "si", 5);
+    assert_eq!(hits.first().map(|s| s.key.as_str()), Some("sig"));
+
+    let (after_rm, removed) = remove_snippet_in(&path, "sig").unwrap();
+    assert!(removed);
+    assert_eq!(after_rm.len(), 1);
+    let (_, removed_again) = remove_snippet_in(&path, "sig").unwrap();
+    assert!(!removed_again);
+}
+
+#[test]
+fn snippets_command_parser_and_template_expansion_work_deterministically() {
+    use super::super::omniray_snippets::{
+        SnippetCommand, expand_snippet_template, is_valid_snippet_key, parse_snippet_command,
+    };
+
+    assert_eq!(
+        parse_snippet_command("+ mail = user@example.org"),
+        Some(SnippetCommand::Add {
+            key: "mail".to_string(),
+            text: "user@example.org".to_string(),
+        })
+    );
+    assert_eq!(
+        parse_snippet_command("- mail"),
+        Some(SnippetCommand::Remove {
+            key: "mail".to_string(),
+        })
+    );
+    assert!(parse_snippet_command("+ bad key = value").is_none());
+    assert!(parse_snippet_command("+ empty =   ").is_none());
+    assert!(!is_valid_snippet_key(""));
+    assert!(!is_valid_snippet_key("a=b"));
+    assert!(!is_valid_snippet_key("a\nb"));
+
+    // 1735000000 = 2024-12-24 00:26:40 UTC -> UTC+8 = 2024-12-24 08:26:40
+    let expanded = expand_snippet_template(
+        "{{date}} | {{time}} | {{datetime}} | {{clipboard}}",
+        Some("clip-val"),
+        1_735_000_000,
+        8 * 3600,
+    );
+    assert_eq!(
+        expanded,
+        "2024-12-24 | 08:26:40 | 2024-12-24 08:26 | clip-val"
+    );
+
+    let no_clip = expand_snippet_template("hi {{clipboard}}!", None, 0, 0);
+    assert_eq!(no_clip, "hi !");
+}
+
+#[test]
+fn omni_eval_timestamp_iso_and_world_clock_conversions() {
+    // Seconds -> UTC date
+    let ts_utc = eval_omni_expression("1735000000 to date").expect("epoch to date");
+    assert_eq!(ts_utc.primary_output, "2024-12-24 00:26:40 UTC");
+
+    // Milliseconds auto-detection -> UTC date
+    let ts_ms = eval_omni_expression("1735000000000 to date").expect("epoch ms to date");
+    assert_eq!(ts_ms.primary_output, "2024-12-24 00:26:40 UTC");
+
+    // Epoch -> specific timezones (winter: NY=EST UTC-5, London=GMT UTC+0, Tokyo=JST UTC+9, Shanghai=CST UTC+8)
+    assert_eq!(
+        eval_omni_expression("1735000000 to tokyo").unwrap().primary_output,
+        "2024-12-24 09:26:40 JST"
+    );
+    assert_eq!(
+        eval_omni_expression("1735000000 to shanghai").unwrap().primary_output,
+        "2024-12-24 08:26:40 CST"
+    );
+    assert_eq!(
+        eval_omni_expression("1735000000 to ny").unwrap().primary_output,
+        "2024-12-23 19:26:40 EST"
+    );
+    assert_eq!(
+        eval_omni_expression("1735000000 to london").unwrap().primary_output,
+        "2024-12-24 00:26:40 GMT"
+    );
+
+    // Summer DST check: 2024-07-01 12:00:00 UTC = 1719835200 (NY=EDT UTC-4, London=BST UTC+1)
+    assert_eq!(
+        eval_omni_expression("1719835200 to ny").unwrap().primary_output,
+        "2024-07-01 08:00:00 EDT"
+    );
+    assert_eq!(
+        eval_omni_expression("1719835200 to london").unwrap().primary_output,
+        "2024-07-01 13:00:00 BST"
+    );
+
+    // ISO date -> Unix epoch (including leap day)
+    assert_eq!(
+        eval_omni_expression("2024-12-24 00:26:40 to epoch").unwrap().primary_output,
+        "1735000000"
+    );
+    assert_eq!(
+        eval_omni_expression("2024-02-29 to unix").unwrap().primary_output,
+        "1709164800"
+    );
+    assert!(eval_omni_expression("2023-02-29 to epoch").is_none());
+
+    // Live zero-network world clocks
+    for zone in ["utc", "tokyo", "ny", "london", "shanghai"] {
+        let res = eval_omni_expression(&format!("now in {zone}")).expect("now in zone");
+        assert!(!res.primary_output.is_empty());
+        assert!(res.subtitle.contains("Unix "));
+    }
+    assert!(eval_omni_expression("now to epoch").unwrap().primary_output.parse::<i64>().is_ok());
+}
+
+#[test]
+fn emoji_search_covers_all_categories_and_multi_token_queries() {
+    use super::super::omniray_emoji::{EMOJI_TABLE, EmojiCategory, search_emojis};
+
+    for cat in [
+        EmojiCategory::Smileys,
+        EmojiCategory::Hands,
+        EmojiCategory::Hearts,
+        EmojiCategory::Nature,
+        EmojiCategory::Objects,
+        EmojiCategory::Arrows,
+        EmojiCategory::Symbols,
+        EmojiCategory::MathUi,
+        EmojiCategory::Kaomoji,
+    ] {
+        assert!(
+            EMOJI_TABLE.iter().any(|e| e.category == cat),
+            "missing entries in category {cat:?}"
+        );
+        assert!(!cat.label_zh().is_empty());
+        assert!(!cat.label_en().is_empty());
+    }
+    let multi = search_emojis("green check", 10);
+    assert!(multi.iter().any(|e| e.glyph == "✅"));
+    let kaomoji = search_emojis("shrug", 5);
+    assert!(kaomoji.iter().any(|e| e.glyph.contains("ツ")));
+}
+
+#[test]
+fn emoji_table_entries_have_non_empty_bilingual_names() {
+    use super::super::omniray_emoji::EMOJI_TABLE;
+
+    for entry in EMOJI_TABLE {
+        assert!(!entry.glyph.trim().is_empty());
+        assert!(!entry.name_zh.trim().is_empty(), "empty zh for {}", entry.glyph);
+        assert!(!entry.name_en.trim().is_empty(), "empty en for {}", entry.glyph);
+    }
+}
+
+#[test]
+fn snippets_load_empty_json_array_stays_empty() {
+    use std::fs;
+
+    use super::TempTestDir;
+    use super::super::omniray_snippets::load_snippets_from;
+
+    let tmp = TempTestDir::new("selandia-snippets-empty");
+    let path = tmp.path().join("snippets.json");
+    fs::write(&path, b"[]").unwrap();
+    assert!(load_snippets_from(&path).is_empty());
+}
+
+#[test]
+fn snippets_reject_symlink_on_save_and_oversized_text() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use super::TempTestDir;
+    use super::super::omniray_snippets::{
+        MAX_SNIPPET_TEXT_CHARS, SnippetEntry, save_snippets_to, upsert_snippet_in,
+    };
+
+    let tmp = TempTestDir::new("selandia-snippets-sec");
+    let real = tmp.path().join("real.json");
+    fs::write(&real, b"[]").unwrap();
+    let link = tmp.path().join("link.json");
+    symlink(&real, &link).unwrap();
+
+    assert!(save_snippets_to(&link, &[]).is_err());
+
+    let normal = tmp.path().join("normal.json");
+    let huge_text = "x".repeat(MAX_SNIPPET_TEXT_CHARS + 1);
+    assert!(upsert_snippet_in(&normal, "too_big", &huge_text).is_err());
+    assert!(save_snippets_to(
+        &normal,
+        &[SnippetEntry {
+            key: "ok".to_string(),
+            text: "hi".to_string(),
+        }]
+    )
+    .is_ok());
+}
+
+#[test]
+fn snippets_deduplicate_keys_and_skip_invalid_entries_on_load() {
+    use std::fs;
+
+    use super::TempTestDir;
+    use super::super::omniray_snippets::load_snippets_from;
+
+    let tmp = TempTestDir::new("selandia-snippets-dedup");
+    let path = tmp.path().join("snippets.json");
+    fs::write(
+        &path,
+        br#"[
+            {"key":"dup","text":"first"},
+            {"key":"bad key","text":"ignored"},
+            {"key":"empty","text":"   "},
+            {"key":"dup","text":"second"}
+        ]"#,
+    )
+    .unwrap();
+    let loaded = load_snippets_from(&path);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].key, "dup");
+    assert_eq!(loaded[0].text, "second");
+}
+
+#[test]
+fn snippets_expand_multiple_occurrences_of_clipboard_and_date() {
+    use super::super::omniray_snippets::expand_snippet_template;
+
+    let out = expand_snippet_template(
+        "[{{date}}] {{clipboard}} -> {{clipboard}}",
+        Some("nyx"),
+        0,
+        0,
+    );
+    assert_eq!(out, "[1970-01-01] nyx -> nyx");
+}
+
+#[test]
+fn omni_eval_microsecond_epoch_and_negative_epoch_dates() {
+    let us = eval_omni_expression("1735000000000000 to date").expect("us epoch");
+    assert_eq!(us.primary_output, "2024-12-24 00:26:40 UTC");
+    assert!(us.subtitle.contains("src us"));
+
+    let zero = eval_omni_expression("0 to date").expect("epoch zero");
+    assert_eq!(zero.primary_output, "1970-01-01 00:00:00 UTC");
+
+    let iso_z = eval_omni_expression("2024-12-24T00:26:40Z to epoch").expect("iso z");
+    assert_eq!(iso_z.primary_output, "1735000000");
+
+    assert!(eval_omni_expression("2024-13-01 to epoch").is_none());
+    assert!(eval_omni_expression("2024-01-01 25:00:00 to epoch").is_none());
+}
+
+#[test]
+fn omni_eval_world_clock_bilingual_zone_aliases() {
+    for (q, expected_tag) in [
+        ("1735000000 to 东京", "JST"),
+        ("1735000000 to 上海", "CST"),
+        ("1735000000 to 北京", "CST"),
+        ("1735000000 to 纽约", "EST"),
+        ("1735000000 to 伦敦", "GMT"),
+    ] {
+        let res = eval_omni_expression(q).expect("bilingual zone");
+        assert!(res.primary_output.ends_with(expected_tag), "got {}", res.primary_output);
+    }
+}
+
+#[test]
+fn omni_eval_base_and_css_conversions_remain_exact() {
+    assert_eq!(eval_omni_expression("0xff to dec").unwrap().primary_output, "255");
+    assert_eq!(eval_omni_expression("42 to bin").unwrap().primary_output, "0b101010");
+    assert_eq!(eval_omni_expression("255 to oct").unwrap().primary_output, "0o377");
+    assert_eq!(eval_omni_expression("512 GiB to MiB").unwrap().primary_output, "524288 MiB");
+    assert_eq!(eval_omni_expression("16px to rem").unwrap().primary_output, "1 rem");
+}

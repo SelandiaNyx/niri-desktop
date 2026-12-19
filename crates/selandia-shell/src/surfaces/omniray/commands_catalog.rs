@@ -1,9 +1,10 @@
 //! Unified OS Command & All-in-One Studio Settings Catalog for Omni-Ray (`Super+Space`).
 //!
 //! ## What This Module Owns
-//! - Static definitions of **14 Instant OS Actions** ([`OS_ACTIONS`]) executable directly over the
-//!   existing `selandia-shell` [`UiEvent`] bus.
-//! - Static definitions of **86 Deep Studio Settings Entries** ([`STUDIO_SETTINGS`]) covering `Home`
+//! - Static definitions of **16 Instant OS Actions** ([`OS_ACTIONS`]) executable directly over the
+//!   existing `selandia-shell` [`UiEvent`] bus, with live runtime state badges (`DND`, `Night Light`,
+//!   `Dark/Light`, `Perf Mode`, `Audio Mute`, `Rail Style`, etc.).
+//! - Static definitions of **87 Deep Studio Settings Entries** ([`STUDIO_SETTINGS`]) covering `Home`
 //!   plus all 10 Studio control domains and Wave 1–6 subtab cards (`card_id` anchors verified 1:1
 //!   against `selandia-studio::search_jump`).
 //! - Strict single-language copy accessors (`zh_CN` pure Chinese vs `en_US` pure English) and
@@ -21,9 +22,9 @@
 //!   `selandia_design::validate_single_language_copy(UiLocale::EnUs, ...)`.
 
 use selandia_design::validate_single_language_copy;
-use selandia_ipc::{ShellSurface, StudioTab, SurfaceAction, UiLocale, is_valid_studio_card_id};
+use selandia_ipc::{PerfMode, RailStyle, ShellSurface, StudioTab, SurfaceAction, UiLocale, is_valid_studio_card_id};
 
-use crate::state::{PowerActionKind, UiEvent};
+use crate::state::{PowerActionKind, ShellModel, UiEvent};
 
 /// Instant OS-level desktop action executable directly from Omni-Ray without leaving the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,8 @@ pub(crate) enum OsActionKind {
     OpenStudioHome,
     CycleWallpaper,
     CycleArchetype,
+    ToggleAudioMute,
+    ToggleRailStyle,
 }
 
 /// Static descriptor for an Instant OS Action item in Omni-Ray.
@@ -81,7 +84,7 @@ impl OsActionEntry {
     }
 
     /// Build the concrete `UiEvent` executed when this OS Action is activated.
-    pub fn to_ui_event(self, locale: UiLocale) -> UiEvent {
+    pub fn to_ui_event(self, locale: UiLocale, current_rail_style: RailStyle) -> UiEvent {
         match self.kind {
             OsActionKind::LockScreen => UiEvent::ExecutePowerAction(PowerActionKind::Lock),
             OsActionKind::ReloadTheme => UiEvent::ReloadTheme {
@@ -103,6 +106,82 @@ impl OsActionEntry {
             },
             OsActionKind::CycleWallpaper => UiEvent::CycleWallpaper,
             OsActionKind::CycleArchetype => UiEvent::CycleArchetypeTheme,
+            OsActionKind::ToggleAudioMute => UiEvent::ToggleMute,
+            OsActionKind::ToggleRailStyle => {
+                let next = match current_rail_style {
+                    RailStyle::FloatingIslands => RailStyle::UnifiedSpine,
+                    RailStyle::UnifiedSpine => RailStyle::FloatingIslands,
+                };
+                UiEvent::SetRailStyle {
+                    style: next,
+                    show_telemetry: None,
+                }
+            }
+        }
+    }
+
+    /// Return a concise, pure single-language live state badge derived from `&ShellModel`.
+    pub fn live_state_badge(&self, model: &ShellModel, locale: UiLocale) -> Option<&'static str> {
+        match (self.kind, locale) {
+            (OsActionKind::ToggleDarkLight, UiLocale::ZhCn) => {
+                Some(if model.theme.mode.is_dark() { "当前深色" } else { "当前浅色" })
+            }
+            (OsActionKind::ToggleDarkLight, UiLocale::EnUs) => {
+                Some(if model.theme.mode.is_dark() { "Dark" } else { "Light" })
+            }
+            (OsActionKind::CyclePerfMode, UiLocale::ZhCn) => Some(match model.snapshot.perf_mode {
+                PerfMode::Eco => "节能",
+                PerfMode::Balanced => "均衡",
+                PerfMode::Performance => "性能",
+                PerfMode::Gaming => "游戏",
+            }),
+            (OsActionKind::CyclePerfMode, UiLocale::EnUs) => Some(match model.snapshot.perf_mode {
+                PerfMode::Eco => "Eco",
+                PerfMode::Balanced => "Balanced",
+                PerfMode::Performance => "Perf",
+                PerfMode::Gaming => "Gaming",
+            }),
+            (OsActionKind::ToggleDnd, UiLocale::ZhCn) => {
+                Some(if model.snapshot.dnd_enabled { "已开启" } else { "已关闭" })
+            }
+            (OsActionKind::ToggleDnd, UiLocale::EnUs) => {
+                Some(if model.snapshot.dnd_enabled { "ON" } else { "OFF" })
+            }
+            (OsActionKind::ToggleNightLight, UiLocale::ZhCn) => {
+                Some(if model.night_light_enabled { "已开启" } else { "已关闭" })
+            }
+            (OsActionKind::ToggleNightLight, UiLocale::EnUs) => {
+                Some(if model.night_light_enabled { "ON" } else { "OFF" })
+            }
+            (OsActionKind::ToggleIdleInhibit, UiLocale::ZhCn) => {
+                Some(if model.snapshot.idle_inhibited { "已唤醒" } else { "自动息屏" })
+            }
+            (OsActionKind::ToggleIdleInhibit, UiLocale::EnUs) => {
+                Some(if model.snapshot.idle_inhibited { "Awake" } else { "Auto" })
+            }
+            (OsActionKind::ToggleScreenRecord, UiLocale::ZhCn) => {
+                Some(if model.snapshot.recording_active { "录制中" } else { "待机" })
+            }
+            (OsActionKind::ToggleScreenRecord, UiLocale::EnUs) => {
+                Some(if model.snapshot.recording_active { "REC" } else { "Idle" })
+            }
+            (OsActionKind::ToggleLanguage, UiLocale::ZhCn) => Some("简体中文"),
+            (OsActionKind::ToggleLanguage, UiLocale::EnUs) => Some("English"),
+            (OsActionKind::ToggleAudioMute, UiLocale::ZhCn) => {
+                Some(if model.snapshot.audio_muted { "已静音" } else { "正常发声" })
+            }
+            (OsActionKind::ToggleAudioMute, UiLocale::EnUs) => {
+                Some(if model.snapshot.audio_muted { "Muted" } else { "Live" })
+            }
+            (OsActionKind::ToggleRailStyle, UiLocale::ZhCn) => Some(match model.snapshot.rail_style {
+                RailStyle::FloatingIslands => "浮岛",
+                RailStyle::UnifiedSpine => "脊柱",
+            }),
+            (OsActionKind::ToggleRailStyle, UiLocale::EnUs) => Some(match model.snapshot.rail_style {
+                RailStyle::FloatingIslands => "Islands",
+                RailStyle::UnifiedSpine => "Spine",
+            }),
+            _ => None,
         }
     }
 }
@@ -140,7 +219,7 @@ impl StudioSettingEntry {
     }
 }
 
-/// 14 Instant OS Actions executable directly from Omni-Ray (`>` or normal search).
+/// 16 Instant OS Actions executable directly from Omni-Ray (`>` or normal search).
 pub(crate) const OS_ACTIONS: &[OsActionEntry] = &[
     OsActionEntry {
         id: "action-lock-screen",
@@ -295,6 +374,28 @@ pub(crate) const OS_ACTIONS: &[OsActionEntry] = &[
         subtitle_zh: "在建筑锐角、温润触感与工程切角三种桌面骨架间切换",
         subtitle_en: "Cycle Architectural Crisp, Soft Tactile, and Technical Chamfer archetypes",
         keywords: "archetype geometry corner radius crisp tactile chamfer 结构原型 圆角",
+    },
+    OsActionEntry {
+        id: "action-toggle-audio-mute",
+        kind: OsActionKind::ToggleAudioMute,
+        icon_name: "audio-volume-muted-symbolic",
+        shortcut_hint: None,
+        title_zh: "切换系统主输出静音",
+        title_en: "Toggle Audio Mute",
+        subtitle_zh: "即时静音或恢复当前默认音频输出设备音量",
+        subtitle_en: "Mute or unmute the active default audio output sink",
+        keywords: "mute unmute audio volume sound speaker 静音 取消静音 声音 音量",
+    },
+    OsActionEntry {
+        id: "action-toggle-rail-style",
+        kind: OsActionKind::ToggleRailStyle,
+        icon_name: "view-list-symbolic",
+        shortcut_hint: None,
+        title_zh: "切换侧边栏浮岛与统一脊柱",
+        title_en: "Toggle Rail Style (Islands / Spine)",
+        subtitle_zh: "在悬浮岛屿与统一侧边脊柱两种导轨排版风格间即时切换",
+        subtitle_en: "Switch Rail layout live between Floating Islands and Unified Spine",
+        keywords: "rail bar style islands spine floating unified 侧边栏 导轨 浮岛 脊柱",
     },
 ];
 
