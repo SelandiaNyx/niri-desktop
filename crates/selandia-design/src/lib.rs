@@ -8,20 +8,37 @@ pub mod apca;
 pub mod color_field;
 pub mod contrast;
 pub mod css_flatten;
+pub mod day_night_schedule;
 pub mod gtk_css;
 pub mod i18n;
 pub mod presets;
+pub mod theme_pack;
 pub mod tokens;
 pub mod writers;
 
 pub use apca::{APCA_BODY_MIN_LC, APCA_STRONG_BODY_LC, APCA_SUBTLE_MIN_LC, apca_abs_lc, apca_lc};
 pub use color_field::{
     COLOR_CACHE_SCHEMA_VERSION, ColorFieldDamper, ColorFieldDampingConfig, ColorFieldFrame,
-    DampedColorOutput, DynamicThemeRequest, DynamicVariant, MAX_CANDIDATE_SEEDS,
-    MIN_SEED_HUE_SEPARATION_DEG, SAMPLE_HEIGHT, SAMPLE_WIDTH, bhattacharyya_distance,
-    default_color_cache_dir, extract_color_field_from_rgba, extract_or_load_cached_color_field,
-    format_dynamic_preset_id, hue_distance_deg, lerp_hue_shortest_deg, parse_dynamic_preset_id,
+    ContrastShieldReport, ContrastTierMetric, DampedColorOutput, DynamicThemeRequest,
+    DynamicVariant, MAX_CANDIDATE_SEEDS, MAX_CHROMA_SCALE, MAX_HUE_NUDGE_DEG, MIN_CHROMA_SCALE,
+    MIN_HUE_NUDGE_DEG, MIN_SEED_HUE_SEPARATION_DEG, SAMPLE_HEIGHT, SAMPLE_WIDTH,
+    bhattacharyya_distance, compute_contrast_shield, default_color_cache_dir,
+    extract_color_field_from_rgba, extract_or_load_cached_color_field, format_dynamic_preset_id,
+    hue_distance_deg, lerp_hue_shortest_deg, nudge_and_scale_seed, parse_dynamic_preset_id,
     resolve_dynamic_theme, resolve_dynamic_theme_pair, sha256_bytes, sha256_file,
+    solve_dynamic_theme_tuned,
+};
+pub use day_night_schedule::{
+    DayNightSchedule, DayNightScheduleError, PolarState, ScheduleEvaluation, SolarWindow,
+    compute_solar_window, current_local_minute_and_doy, default_schedule_path, evaluate_schedule,
+    format_hhmm, load_day_night_schedule, save_day_night_schedule, utc_minute_and_doy_from_unix,
+    validate_schedule,
+};
+pub use theme_pack::{
+    MAX_THEME_PACK_BYTES, THEME_PACK_SCHEMA_VERSION, ThemePack, ThemePackError,
+    decode_theme_pack_json, default_theme_packs_dir, encode_theme_pack_json, export_theme_pack,
+    import_theme_pack, resolve_theme_pack, snapshot_before_apply, theme_pack_slug,
+    validate_theme_pack,
 };
 
 pub use contrast::{

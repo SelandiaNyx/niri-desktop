@@ -30,6 +30,7 @@ pub mod dynamic_remix;
 pub mod fonts_sync;
 pub mod identity_account;
 pub mod shell_layout;
+pub mod theme_packs_schedule;
 pub mod themes_presets;
 
 use std::cell::{Cell, RefCell};
@@ -290,6 +291,10 @@ pub fn build_appearance_domain(
         &remix_card,
     );
     themes_page.append(&remix_card);
+
+    let packs_sched_card =
+        theme_packs_schedule::build_theme_packs_and_schedule_card(runtime, coord, &hooks, loc);
+    themes_page.append(&packs_sched_card);
 
     let preset_card = themes_presets::build_presets_card(runtime, coord, &hooks, loc);
     coord.register_card_in_subtab(
