@@ -6,15 +6,15 @@ Selandia Nyx 采用多层确定性验证门禁，所有检查均可在不干扰�
 
 | 验证命令 | 覆盖范围与门禁标准 |
 | :--- | :--- |
-| `./check.sh --config` | 1. `niri validate -c niri/config.kdl`、`niri/preview.kdl`、`niri/conf/custom-window-rules.kdl` 与 `systemd/greetd/niri-greeter.kdl` (`exit 0`)，必选 `include` 完整性、`custom-window-rules.kdl` `optional=true` 隔离性、`preview.kdl` 纯净隔离性与 `binds/*.kdl` 零重复键位校验（147 条绑定）<br/>2. 全仓 `*.py` 扫描（强制 **0 个 Python 文件**）与生产 Rust 源码永久门禁（**0 空模块 / 0 `todo!()` / 0 `unimplemented!()` / 0 Rule 1 硬编码路径或 PCI 地址**）<br/>3. 主题、systemd 单元模板、XDG Portal、`bootstrap.sh` 与 `packages.txt` 完整性检查，并在隔离临时 `XDG_CONFIG_HOME` 中运行 **`systemd-analyze --user verify`** 校验渲染后的 `selandia-shell.service`、`selandia-niri.target` 与 `10-gpu-render-guard.conf`（含单引号路径转义）<br/>4. 全量 **9 个** `.sh` 与 `niri/scripts/*` 可执行权限、`bash -n` 语法与 `shellcheck --severity=warning`（**0 警告**）<br/>5. 无损脚本自检矩阵：`niri-render-guard.sh --dry-run`、`gpu-run --env dgpu/igpu/pci-*`、`system_optimize.sh --dry-run/--porcelain-cleanup`、`bootstrap.sh --dry-run --yes --profile desktop/gaming` 与 `control.sh --dry-run install/update/repair/uninstall/print-sudo-cleanup/print-cutover/bootstrap/status` |
-| `./check.sh --tests` | 1. `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --offline -- -D warnings`（**0 错误，0 警告**）<br/>2. `RUSTFLAGS="-D warnings" cargo test --workspace --offline`（全 **12 个工作区 Crate** 单元、IPC 协议、`ZhCn`/`EnUs` 单语文案校验、GTK4 CSS 18 套预设 36 态解析与 5 阶段模拟守护进程集成测试，**520+ 用例 0 失败**）<br/>3. **全 7 端原生组件 `--self-test` 门禁**：`selandia-lock`、`selandia-shell`（含 Omni-Ray 14+86 命令面板纯单语审计）、`selandia-wallpaperd`、`selandia-greeter`、`selandia-capture`、`selandia-rgb` 与 `selandia-studio`（活跃显示环境下校验 `Home` + 10 大控制域全控件纯单语文案、144 态 CSS 与 `1120×760` 渲染基线） |
-| `./check.sh` (`all`) | 串联 `--config` + `--tests` + 28 项核心运行 CLI 工具与官方 Arch 运行时包完整性 (`pacman -Q`) + 活跃 Niri 会话实时健康探测（`niri msg outputs`、`selandia-niri.target`、`selandia-shell.service` 与 `<0.5ms` `selandia-ctl ping`） |
+| `./check.sh --config` | 1. `niri validate -c niri/config.kdl`（含无机器本地文件的全新克隆暂存验证）、`niri/preview.kdl`（禁用 `recent-windows` 规避 `Mod=Alt` 下 `Alt+Tab` 冲突）、`niri/conf/{custom-window-rules,custom-binds,local}.kdl` 与 `systemd/greetd/niri-greeter.kdl` (`exit 0`)；全部 9 项可选 `include optional=true` 隔离校验、4 份 `*.example` 模板存在与机器本地文件 git-untracked 校验、必选 `include` 完整性与块注释感知的 `binds/*.kdl` + `custom-binds.kdl` 零重复键位校验（**147** 条顶层绑定）<br/>2. 全仓 `*.py` 扫描（强制 **0 个 Python 文件**）、**41** 个受跟踪配置/systemd/portal/脚本 Rule 1 硬编码与无效光标扫描、**5/5** Spatial Glass v2 悬浮岛命名空间与 `^selandia-rail(-[a-z]+)?$` 对等校验、`packages.txt` ↔ `bootstrap.sh` 套装清单一致性校验，以及生产 Rust 源码永久门禁（**279** 非空文件 / **262** 生产文件：0 `todo!()` / 0 `unimplemented!()` / 0 Rule 1 硬编码）<br/>3. 主题、systemd 单元模板、`portals/niri-portals.conf` 显式固定 **`FileChooser=gtk;`**、`bootstrap.sh` 与 `packages.txt` 完整性检查；直接 `source` `control.sh` 渲染器在包含空格、`'`、`&`、`\`、`%`、`$` 的恶意路径下验证字面替换（免疫 Bash 5.3 `patsub_replacement`），并在隔离临时目录执行 **`systemd-analyze --user verify`**<br/>4. 全量 **10 个** `.sh` 与 `niri/scripts/*`（含共享分类库 **`tools/lib-gpu-topology.sh`**）可执行权限、`bash -n` 语法与 `shellcheck --severity=warning`（**0 警告**）<br/>5. 无损脚本自检矩阵：`niri-render-guard.sh`（`--dry-run`、无硬编码游戏清单、KDL 越界/畸形行拒绝、`niri validate` 防护与 `SELANDIA_DISABLE_XE_VRR_QUIRK=1`）、`gpu-run`（`--env dgpu/igpu/pci-*` 与合成 NVIDIA PRIME offload 省略 `DRI_PRIME`）、`system_optimize.sh --dry-run/--porcelain-cleanup`、`bootstrap.sh --dry-run --yes --profile desktop/gaming` 与 `control.sh --dry-run install/update/repair/uninstall/print-sudo-cleanup/print-cutover/bootstrap/status` |
+| `./check.sh --tests` | 1. `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --offline -- -D warnings`（**0 错误，0 警告**）<br/>2. `RUSTFLAGS="-D warnings" cargo test --workspace --offline`（全 **12 个工作区 Crate**：**`590` passed / `0` failed** — `capture 14, ctl 27, design 36, greeter 20, ipc 13, lock 26, rgb 9, shell 56, studio 117, sys 240, wallpaperd 15, wayland 17`；其中 `selandia-design` 校验 **108 态 × 2 矩阵** (`18 × 2 × 3` 护眼 / 几何原型) CSS 零警告与 **18 套极端毛玻璃 WCAG 对比度矩阵**）<br/>3. **全 7 端原生组件 `--self-test` 门禁**：`selandia-lock`、`selandia-shell`（含 Omni-Ray 14 OS 动作 + 86 Studio 卡片纯单语审计）、`selandia-wallpaperd`、`selandia-greeter`、`selandia-capture`、`selandia-rgb` 与 `selandia-studio`（活跃显示环境下校验 `Home` + 10 大控制域全控件纯 `zh_CN`/`en_US` 单语文案、**144 态** (`18 × 2 × 4`) CSS、`fast_init_ms ≈ 1–8 ms`（预算 `<60 ms`）与 `jump_cards_audited = 88`） |
+| `./check.sh` (`all`) | 串联 `--config` + `--tests` + **27 项核心运行 CLI 工具**（`cmds[]` 26 项 + `selandia-capture`）与 **12 个官方 Arch 运行时包** (`pacman -Q`) + 录屏门户检查 + 活跃 Niri 会话实时健康探测（`niri msg outputs`、`selandia-niri.target`、`selandia-shell.service` 与 `<0.5ms` `selandia-ctl ping`） |
 
 ---
 
 ## 2. 5 阶段确定性 Chaos Monkey 压测套件 (`selandia-ctl monkey`)
 
-为确保 `selandia-shell` 在高频交互、真实 Wayland 键盘输入、系统托盘热插拔、异常剪贴板负载与四向停靠/主题热切换下零崩溃、零焦点劫持、零内存与句柄泄漏，`selandia-ctl` 内置了基于 `Xoshiro256**` 伪随机数生成器的 5 阶段混沌压测引擎。
+为确保 `selandia-shell` 在高频交互、畸形 IPC 协议探测、真实 Wayland 键盘输入、系统托盘热插拔、异常剪贴板负载与 Spatial Glass v2 多段悬浮岛/四向停靠/主题热切换下零崩溃、零焦点劫持、零内存与句柄泄漏，`selandia-ctl` 在 **`crates/selandia-ctl/src/monkey/`（10 子模块）** 内置了基于 `Xoshiro256**` 伪随机数生成器的 5 阶段混沌压测引擎。
 
 ### 隔离执行方式（不触碰正式桌面会话）
 在独立嵌套 `niri --config niri/preview.kdl` 与私有 `dbus-daemon --session` 中启动 `selandia-shell --ephemeral --socket <temp.sock>`，随后运行：
@@ -29,8 +29,9 @@ selandia-ctl --socket "$MONKEY_SOCK" monkey \
 ```
 
 ### 5 大压测阶段与验收阈值
-1. **Stage 1 — 高频图层状态机与并发 RPC 洪峰 (`640 × rounds` 次操作)**：
-   - 随机化 `Open / Close / Toggle` 全部图层表面（`Launcher`, `Clipboard`, `QuickDeck`, `AiDrawer`, `Studio` 10 大控制域切换, `Notifications`, `PowerMenu`, `Osd`），叠加 8 客户端 `Bincode` + `Json` 并发突发请求，校验收敛关闭一致性与 **`p99 < 16 ms`** 响应延迟。
+1. **Stage 1 — 高频图层状态机、并发 RPC 洪峰与 Stage 1B 畸形帧/卡片模糊探测 (`640 × rounds + 46` 次操作)**：
+   - **Stage 1A (`stage1_surfaces.rs`)**：随机化 `Open / Close / Toggle` 全部图层表面（`Launcher`, `Clipboard`, `QuickDeck`, `AiDrawer`, `Studio` 10 大控制域切换, `Notifications`, `PowerMenu`, `Osd`），叠加 8 客户端 `Bincode` + `Json` 并发突发请求，校验收敛关闭一致性与 **`p99 < 16 ms`** 响应延迟。
+   - **Stage 1B (`malformed_ipc.rs`)**：向真实 Socket 注入 **`24` 项畸形 IPC 帧头/负载探测**（截断帧头、错误魔数/版本/编码、超限长度、中途 EOF 与 Bincode/JSON 尾随垃圾字节，探后 `Ping < 16 ms`）以及 **`22` 项 `OpenStudioCard` ID 校验探测**（放行合法 `1..=64` 字符 ID，拒绝空串、路径穿越、Shell 元字符、NUL、大写、Unicode 与 `>64` 字符 ID）。
 2. **Stage 2 — 真实 Wayland `zwp_virtual_keyboard_v1` 键盘控制门禁与 OSD/Toast 零抢焦点验证 (`320+ × rounds` 次操作)**：
    - **真实 Wayland 硬件键码门禁（嵌套 Niri 会话激活时）**：
      - 打开 `Launcher` (`Mod+Space`)，注入真实 `KEY_A`、`KEY_L`、`KEY_DOWN`、`KEY_TAB` 与渐进式双 `KEY_ESC`（首次 `Esc` 清空查询保持开启，二次 `Esc` 通过真实键盘关闭 `selandia-omniray`）；
@@ -43,21 +44,23 @@ selandia-ctl --socket "$MONKEY_SOCK" monkey \
    - **SNI 系统托盘混沌验证**：在隔离会话总线上启动 4 个独立连接，注册 4 项携带 `ARGB32` `IconPixmap` 像素数据的 `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` 对象至 `org.kde.StatusNotifierWatcher`，校验 `snapshot.tray_item_count >= 4`，随后主动断开连接并验证 `NameOwnerChanged` 将 `tray_item_count` 干净回收至基线。
 4. **Stage 4 — 二进制与超大剪贴板模糊语料注入 (`56 × rounds` 次写入)**：
    - 注入 `0 B` 空负载、含 `NUL` 字节文本、非法 UTF-8 序列、截断/损坏的 PNG/WebP/JPEG 头、合法 CRC32+zlib `1×1` 与 `2×2` RGBA PNG、`2 MiB` 大文本块、重复 SHA-256 去重、`x-kde-passwordManagerHint` 隐私过滤与高频清空。
-5. **Stage 5 — 四向 `DockEdge` 重排、双语切换与 18 套预设 × 深浅（`36` 态）热切换门禁**：
-   - 依次执行 `SetDockEdge` (`Left -> Right -> Top -> Bottom -> Left`) 并逐步校验 `snapshot.rail_edge` 与 0 GTK/CSS 警告；
+5. **Stage 5 — Spatial Glass v2 悬浮岛矩阵 (5A)、双语切换与 18 套预设 × 深浅（`36` 态）热切换门禁 (`stage5_themes_edges.rs`)**：
+   - **Stage 5A**：交错执行 `SetRailStyle(FloatingIslands <-> UnifiedSpine)` × 四向 `SetDockEdge(Left -> Right -> Top -> Bottom -> Left)` 与 `show_telemetry` 实时切换（校验 `snapshot.rail_style`、`snapshot.rail_edge`、`mapped_surface_namespaces` 与 `0` GTK/CSS 警告）；
    - 执行 `SetLocale` (`en_US -> zh_CN`) 实时语言切换校验；
-   - 遍历 `selandia-design` 全部 **18 套 WCAG AAA 预设 × 深/浅模式（36 次热切换）**，强制门禁：
-     - **崩溃/Panic 数 = `0`**，守护进程 PID 全程不变；
-     - **GTK 4.24.2 CSS 解析错误/警告数 = `0`**，`stderr = 0 bytes`；
-     - **全部 5 阶段操作最大响应延迟 `max < 50 ms`**（3 轮隔离实测 `p50 ≈ 66 us`、`p99 ≈ 2.44 ms`、全局 **`max = 9.95 ms < 10 ms`**）；
-     - **稳定态物理内存增量 `RSS delta <= +24,576 KiB`**（3 轮实测 **`+748 KiB` / `+0.7 MiB`**）；
-     - **文件描述符增量 `FD delta <= +4`**（3 轮实测 `-3`）。
+   - 遍历 `selandia-design` 全部 **18 套 WCAG AAA 预设 × 深/浅模式（`36 × rounds` 次热切换；3 轮共 `108` 次）**，强制门禁与 **`d995301` 3 轮隔离实测基线**（`seed = 6780816963563553024`、`3821 ops / 3619 ms`、`360` Notify / `120` CloseNotification、`168` 剪贴板负载、`150` OSD/Toast）：
+     - **崩溃/Panic 数 = `0`**，守护进程 PID 全程不变（`1130574`）；
+     - **GTK 4.24.2 CSS 解析错误/警告数 = `0`**，`Niri` 警告 = `0`，`shell_stderr_bytes = 0`；
+     - **全部 5 阶段操作最大响应延迟 `max < 50 ms`**（3 轮实测：`min = 11 us`、`mean = 327 us`、`p50 = 90 us`、`p95 = 1,488 us`、`p99 = 2,806 us` (`2.81 ms`)、全局 **`max = 12,004 us` (`12.00 ms`)**）；
+     - **稳定态物理内存增量 `RSS delta <= +24,576 KiB`**（3 轮实测 **`+6,868 KiB`**，`237,112 -> 243,980 KiB`）；
+     - **文件描述符增量 `FD delta <= +4`**（3 轮实测 **`-4`**，`175 -> 171`）。
 
 ---
 
-## 3. 硬件与系统基线实测记录 (`Linux 7.3.6-zen1-2-zen`, Niri `26.04`)
+## 3. 参考校准主机硬件实测记录 (`Linux 7.3.6-zen1-2-zen`, Niri `26.04`)
 
-- **显示器与缩放网格**：`DP-6` (`P275MV PLUS`, `3840×2160 @ 160.000Hz`, `1.25×` 逻辑视口 `3072×1728`, `/dev/i2c-29` `libddcutil` VCP `0x10` 硬件调光约 `50ms` 响应)；4K 全局毛玻璃核为 `passes 3; offset 3.5; noise 0.018; saturation 1.16`（搭配 `xray true` 缓存与视频播放器/OBS 防闪烁 VRR 规则）。
+> 说明：本节仅记录项目参考校准机的实测基线，仓库默认配置与源码中均**未**写死以下任何显示器接口、PCI 槽位或型号。
+
+- **显示器与缩放网格**：`DP-6` (`P275MV PLUS`, `3840×2160 @ 160.000Hz`, `1.25×` 逻辑视口 `3072×1728`, `/dev/i2c-29` `libddcutil` VCP `0x10` 硬件调光约 `50ms` 响应)；全局模糊默认值（`niri/conf/appearance.kdl`）为 `passes 3; offset 3.5; noise 0.018; saturation 1.16`，而 Spatial Glass v2 当前预设生成的 `niri/theme/theme.kdl` 在窗口/图层规则上覆写为 **`saturation 1.18; noise 0.016`**（搭配 `xray true` 缓存与视频播放器/OBS 防闪烁 VRR 规则）。
 - **双显卡拓扑**：
   - `card0` / `renderD129` (`0000:03:00.0`, `8086:e20b` **Intel Arc B580**, `xe` 驱动)：`DRM_IOCTL_XE_DEVICE_QUERY` 单次 ioctl 实测总显存 `12,809,404,416 B` (`11.93 GiB`)；`hwmon` 传感器扩展支持 `temp1..=20`（覆盖 `pkg`/`vram`/`vram_ch_0..11`），`niri-render-guard.sh` 自动守护主合成渲染节点 `/dev/dri/by-path/pci-0000:03:00.0-render`。
   - `card1` / `renderD128` (`0000:00:02.0`, `8086:7d67` **Intel Core Ultra 7 270K Plus iGPU**, `i915` 驱动)：`gpu-run --env igpu` 输出 `DRI_PRIME=pci-0000_00_02_0`；`niri msg -j {outputs,workspaces,windows}` 实测全部 Niri 26.04 JSON 负载无损反序列化。
