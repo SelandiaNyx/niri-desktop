@@ -9,6 +9,8 @@
 //!   - Floating, maximized, fullscreen, and screencast privacy block-out (`block-out-from`) toggles
 //!   - Window opacity (`0.20..=1.00`) and default column width proportion (`0.20..=1.00`) sliders
 //!   - Target workspace placement (`open_on_workspace`)
+//!   - 4 curated 1-click starter templates (Game Fullscreen, PiP Floating, Screencast Privacy,
+//!     Utility Dialog) that pre-fill the composer without bypassing `niri validate` gating
 //!   - Live regex validation, edit/toggle/delete lifecycle, staged `niri validate -c` gate, and
 //!     automatic `NiriAction::LoadConfigFile` hot reload.
 //! - **Explicitly does NOT touch**: `conf/windows.kdl`, `conf/window-rules-games.kdl`,
@@ -37,6 +39,143 @@ use crate::domains::{
     confirm_destructive, make_pill_button, set_pointer,
 };
 use crate::runtime::StudioRuntime;
+
+/// Curated 1-click starter template that pre-fills the custom window rule composer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WindowRuleTemplate {
+    id: &'static str,
+    label_zh: &'static str,
+    label_en: &'static str,
+    tooltip_zh: &'static str,
+    tooltip_en: &'static str,
+    app_id_regex: &'static str,
+    title_regex: Option<&'static str>,
+    open_floating: bool,
+    open_maximized: bool,
+    open_fullscreen: bool,
+    block_out_from_screencast: bool,
+    opacity: Option<f32>,
+    default_column_width_proportion: Option<f32>,
+    open_on_workspace: Option<&'static str>,
+}
+
+impl WindowRuleTemplate {
+    const fn label(self, loc: UiLocale) -> &'static str {
+        if loc.is_zh() {
+            self.label_zh
+        } else {
+            self.label_en
+        }
+    }
+
+    const fn tooltip(self, loc: UiLocale) -> &'static str {
+        if loc.is_zh() {
+            self.tooltip_zh
+        } else {
+            self.tooltip_en
+        }
+    }
+
+    /// Build a validated candidate [`CustomWindowRule`] from this starter template.
+    #[cfg(test)]
+    fn to_rule(self, loc: UiLocale) -> CustomWindowRule {
+        CustomWindowRule {
+            id: format!("tpl-{}", self.id),
+            name: self.label(loc).to_string(),
+            app_id_regex: self.app_id_regex.to_string(),
+            title_regex: self.title_regex.map(str::to_string),
+            open_floating: self.open_floating,
+            open_maximized: self.open_maximized,
+            open_fullscreen: self.open_fullscreen,
+            opacity: self.opacity,
+            block_out_from_screencast: self.block_out_from_screencast,
+            default_column_width_proportion: self.default_column_width_proportion,
+            open_on_workspace: self.open_on_workspace.map(str::to_string),
+            enabled: true,
+        }
+    }
+}
+
+/// 4 validated 1-click starter templates covering common desktop, gaming, and privacy rules.
+const WINDOW_RULE_TEMPLATES: [WindowRuleTemplate; 4] = [
+    WindowRuleTemplate {
+        id: "game-fullscreen",
+        label_zh: "游戏全屏直通",
+        label_en: "Game Fullscreen",
+        tooltip_zh: "匹配常见游戏启动器窗口并默认进入全屏直通，便于可变刷新率生效。",
+        tooltip_en: "Match Steam and Gamescope windows and open fullscreen for direct VRR pass-through.",
+        app_id_regex: r"^(steam_app_|gamescope)",
+        title_regex: None,
+        open_floating: false,
+        open_maximized: false,
+        open_fullscreen: true,
+        block_out_from_screencast: false,
+        opacity: None,
+        default_column_width_proportion: None,
+        open_on_workspace: None,
+    },
+    WindowRuleTemplate {
+        id: "pip-floating",
+        label_zh: "画中画悬浮",
+        label_en: "PiP Floating",
+        tooltip_zh: "匹配各浏览器与播放器中的画中画窗口并默认以悬浮模式打开。",
+        tooltip_en: "Match Picture-in-Picture windows across browsers and players and open floating.",
+        // `validate_window_rule_regex` requires a non-empty `app_id_regex`, so `.*` matches PiP
+        // regardless of browser/player app-id.
+        app_id_regex: ".*",
+        title_regex: Some(r"^(Picture-in-Picture|画中画)$"),
+        open_floating: true,
+        open_maximized: false,
+        open_fullscreen: false,
+        block_out_from_screencast: false,
+        opacity: None,
+        default_column_width_proportion: None,
+        open_on_workspace: None,
+    },
+    WindowRuleTemplate {
+        id: "screencast-privacy",
+        label_zh: "录屏隐私遮蔽",
+        label_en: "Screencast Privacy",
+        tooltip_zh: "匹配密码管理器窗口并在录屏、投屏与全局截图中自动遮蔽内容。",
+        tooltip_en: "Match KeePassXC and Bitwarden windows and block them from screencasts and captures.",
+        app_id_regex: r"^(org\.keepassxc\.KeePassXC|Bitwarden)$",
+        title_regex: None,
+        open_floating: false,
+        open_maximized: false,
+        open_fullscreen: false,
+        block_out_from_screencast: true,
+        opacity: None,
+        default_column_width_proportion: None,
+        open_on_workspace: None,
+    },
+    WindowRuleTemplate {
+        id: "utility-dialog",
+        label_zh: "工具窗口浮动",
+        label_en: "Utility Dialog",
+        tooltip_zh: "匹配音频、网络与蓝牙控制面板并默认以悬浮窗口打开。",
+        tooltip_en: "Match audio, network, and Bluetooth utility dialogs and open them floating.",
+        app_id_regex: r"^(pavucontrol|nm-connection-editor|blueman-manager)$",
+        title_regex: None,
+        open_floating: true,
+        open_maximized: false,
+        open_fullscreen: false,
+        block_out_from_screencast: false,
+        opacity: None,
+        default_column_width_proportion: None,
+        open_on_workspace: None,
+    },
+];
+
+fn format_template_applied_status(tpl: WindowRuleTemplate, loc: UiLocale) -> String {
+    if loc.is_zh() {
+        format!("已预填“{}”模板，可微调后点击校验并添加规则。", tpl.label(loc))
+    } else {
+        format!(
+            "Pre-filled \"{}\" template; tweak if needed, then click Validate & Add Rule.",
+            tpl.label(loc)
+        )
+    }
+}
 
 fn format_workspace_badge(ws: &str, loc: UiLocale) -> String {
     if loc.is_zh() {
@@ -180,6 +319,38 @@ pub(super) fn build_window_rules_card(
     builder_title.set_halign(gtk4::Align::Start);
     builder_title.set_wrap(true);
     builder_box.append(&builder_title);
+
+    // Row 0: 4 compact 1-click starter template pills (wrapping FlowBox avoids clipping at 880px)
+    let templates_row = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .homogeneous(false)
+        .min_children_per_line(1)
+        .max_children_per_line(5)
+        .column_spacing(6)
+        .row_spacing(6)
+        .hexpand(true)
+        .build();
+    let templates_lbl = gtk4::Label::new(Some(tr(loc, "常用模板", "Templates")));
+    templates_lbl.add_css_class("nyx-caption");
+    templates_lbl.set_valign(gtk4::Align::Center);
+    templates_row.insert(&templates_lbl, -1);
+
+    let mut template_buttons: Vec<(WindowRuleTemplate, gtk4::Button)> =
+        Vec::with_capacity(WINDOW_RULE_TEMPLATES.len());
+    for tpl in WINDOW_RULE_TEMPLATES {
+        let btn = make_pill_button(tpl.label(loc), false);
+        btn.set_widget_name(&format!("winrule-tpl-{}", tpl.id));
+        btn.set_tooltip_text(Some(if runtime.read_only_mode {
+            ro_tip
+        } else {
+            tpl.tooltip(loc)
+        }));
+        btn.set_sensitive(!runtime.read_only_mode);
+        templates_row.insert(&btn, -1);
+        template_buttons.push((tpl, btn));
+    }
+    set_flow_children_unfocusable(&templates_row);
+    builder_box.append(&templates_row);
 
     // Row 1: Matchers & Workspace (wrapping FlowBox prevents clipping at 880px in `en_US`)
     let match_row = gtk4::FlowBox::builder()
@@ -580,6 +751,76 @@ pub(super) fn build_window_rules_card(
     {
         let v = Rc::clone(&validate_live);
         title_entry.connect_changed(move |_| v());
+    }
+
+    // Wire 1-click starter templates to pre-fill the composer cleanly (preserving niri validate gating).
+    for (tpl, tpl_btn) in template_buttons {
+        let edit_id = Rc::clone(&editing_rule_id);
+        let ne = name_entry.clone();
+        let ae = app_id_entry.clone();
+        let te = title_entry.clone();
+        let wse = workspace_entry.clone();
+        let fl = floating_sw.clone();
+        let mx = maximized_sw.clone();
+        let fs = fullscreen_sw.clone();
+        let pr = privacy_sw.clone();
+        let op_sw = opacity_sw.clone();
+        let op_sc = opacity_scale.clone();
+        let op_r = opacity_ro.clone();
+        let wd_sw = width_sw.clone();
+        let wd_sc = width_scale.clone();
+        let wd_r = width_ro.clone();
+        let b_save = btn_save_rule.clone();
+        let b_cancel = btn_cancel_edit.clone();
+        let st_lbl = status_lbl.clone();
+        let val_tpl = Rc::clone(&validate_live);
+        let ro = runtime.read_only_mode;
+        let busy = Rc::clone(&save_busy);
+
+        tpl_btn.connect_clicked(move |_| {
+            if ro || busy.get() {
+                return;
+            }
+            *edit_id.borrow_mut() = None;
+            ne.set_text(tpl.label(loc));
+            ae.set_text(tpl.app_id_regex);
+            te.set_text(tpl.title_regex.unwrap_or(""));
+            wse.set_text(tpl.open_on_workspace.unwrap_or(""));
+            fl.set_active(tpl.open_floating);
+            mx.set_active(tpl.open_maximized);
+            fs.set_active(tpl.open_fullscreen);
+            pr.set_active(tpl.block_out_from_screencast);
+
+            if let Some(op) = tpl.opacity {
+                op_sw.set_active(true);
+                op_sc.set_sensitive(!ro);
+                op_sc.set_value(f64::from(op));
+                op_r.set_text(&format!("{op:.2}"));
+            } else {
+                op_sw.set_active(false);
+                op_sc.set_value(0.90);
+                op_sc.set_sensitive(false);
+                op_r.set_text("0.90");
+            }
+            if let Some(wp) = tpl.default_column_width_proportion {
+                wd_sw.set_active(true);
+                wd_sc.set_sensitive(!ro);
+                wd_sc.set_value(f64::from(wp));
+                wd_r.set_text(&format!("{wp:.2}"));
+            } else {
+                wd_sw.set_active(false);
+                wd_sc.set_value(0.50);
+                wd_sc.set_sensitive(false);
+                wd_r.set_text("0.50");
+            }
+
+            b_save.set_label(tr(loc, "校验并添加规则", "Validate & Add Rule"));
+            b_cancel.set_visible(false);
+            val_tpl();
+            st_lbl.remove_css_class("error");
+            st_lbl.set_text(&format_template_applied_status(tpl, loc));
+            let _ = ae.grab_focus();
+        });
     }
 
     type RebuildFn = Rc<dyn Fn()>;
@@ -1590,6 +1831,124 @@ mod tests {
                     "copy violation ({loc}): {s:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn all_four_window_rule_templates_have_exact_expected_matchers_and_validate() {
+        assert_eq!(WINDOW_RULE_TEMPLATES.len(), 4);
+
+        let game = WINDOW_RULE_TEMPLATES[0].to_rule(UiLocale::EnUs);
+        assert_eq!(game.app_id_regex, r"^(steam_app_|gamescope)");
+        assert!(game.title_regex.is_none());
+        assert!(game.open_fullscreen);
+        assert!(!game.open_floating);
+
+        let pip = WINDOW_RULE_TEMPLATES[1].to_rule(UiLocale::EnUs);
+        assert_eq!(pip.app_id_regex, ".*");
+        assert_eq!(pip.title_regex.as_deref(), Some(r"^(Picture-in-Picture|画中画)$"));
+        assert!(pip.open_floating);
+        assert!(!pip.open_fullscreen);
+
+        let privacy = WINDOW_RULE_TEMPLATES[2].to_rule(UiLocale::EnUs);
+        assert_eq!(privacy.app_id_regex, r"^(org\.keepassxc\.KeePassXC|Bitwarden)$");
+        assert!(privacy.title_regex.is_none());
+        assert!(privacy.block_out_from_screencast);
+
+        let utility = WINDOW_RULE_TEMPLATES[3].to_rule(UiLocale::EnUs);
+        assert_eq!(
+            utility.app_id_regex,
+            r"^(pavucontrol|nm-connection-editor|blueman-manager)$"
+        );
+        assert!(utility.title_regex.is_none());
+        assert!(utility.open_floating);
+
+        for tpl in WINDOW_RULE_TEMPLATES {
+            for loc in UiLocale::ALL {
+                let candidate = tpl.to_rule(loc);
+                validate_window_rule_regex(&candidate.app_id_regex)
+                    .unwrap_or_else(|e| panic!("invalid app_id_regex for {}: {e}", tpl.id));
+                if let Some(ref title_pat) = candidate.title_regex {
+                    validate_window_rule_regex(title_pat)
+                        .unwrap_or_else(|e| panic!("invalid title_regex for {}: {e}", tpl.id));
+                }
+                let normalized = validate_custom_window_rule(&candidate)
+                    .unwrap_or_else(|e| panic!("template {} failed rule validation: {e}", tpl.id));
+                assert!(normalized.enabled);
+                assert_eq!(normalized.name, tpl.label(loc));
+            }
+        }
+    }
+
+    #[test]
+    fn window_rule_template_labels_tooltips_and_status_are_strictly_single_language() {
+        for loc in UiLocale::ALL {
+            assert_eq!(
+                validate_single_language_copy(loc, tr(loc, "常用模板", "Templates")),
+                Ok(())
+            );
+            for tpl in WINDOW_RULE_TEMPLATES {
+                assert_eq!(
+                    validate_single_language_copy(loc, tpl.label(loc)),
+                    Ok(()),
+                    "template label violation ({loc}, {})",
+                    tpl.id
+                );
+                assert_eq!(
+                    validate_single_language_copy(loc, tpl.tooltip(loc)),
+                    Ok(()),
+                    "template tooltip violation ({loc}, {})",
+                    tpl.id
+                );
+                assert_eq!(
+                    validate_single_language_copy(loc, &format_template_applied_status(tpl, loc)),
+                    Ok(()),
+                    "template status violation ({loc}, {})",
+                    tpl.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn window_rule_templates_render_valid_isolated_kdl_blocks() {
+        let rules: Vec<CustomWindowRule> = WINDOW_RULE_TEMPLATES
+            .iter()
+            .map(|tpl| tpl.to_rule(UiLocale::EnUs))
+            .collect();
+        let kdl = selandia_sys::window_rules::render_custom_window_rules_block(&rules)
+            .expect("templates must render valid KDL block");
+        assert!(kdl.contains(r#"match app-id="^(steam_app_|gamescope)""#));
+        assert!(kdl.contains("open-fullscreen true"));
+        assert!(kdl.contains(r#"match app-id=".*" title="^(Picture-in-Picture|画中画)$""#));
+        assert!(kdl.contains("open-floating true"));
+        assert!(kdl.contains(r#"match app-id="^(org\\.keepassxc\\.KeePassXC|Bitwarden)$""#));
+        assert!(kdl.contains(r#"block-out-from "screen-capture""#));
+        assert!(kdl.contains(r#"match app-id="^(pavucontrol|nm-connection-editor|blueman-manager)$""#));
+    }
+
+    #[test]
+    fn window_rule_templates_have_unique_ids_and_non_conflicting_defaults() {
+        let mut seen = std::collections::HashSet::new();
+        for tpl in WINDOW_RULE_TEMPLATES {
+            assert!(
+                seen.insert(tpl.id),
+                "duplicate window rule template id: {}",
+                tpl.id
+            );
+            assert!(
+                !(tpl.open_floating && tpl.open_fullscreen),
+                "template {} must not conflict floating + fullscreen",
+                tpl.id
+            );
+            assert!(
+                !(tpl.open_maximized && tpl.open_fullscreen),
+                "template {} must not conflict maximized + fullscreen",
+                tpl.id
+            );
+            assert!(tpl.opacity.is_none());
+            assert!(tpl.default_column_width_proportion.is_none());
+            assert!(tpl.open_on_workspace.is_none());
         }
     }
 }
