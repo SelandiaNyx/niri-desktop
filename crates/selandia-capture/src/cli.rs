@@ -1,10 +1,11 @@
 //! Zero-dependency CLI parser and structured JSON output contract for `selandia-capture`.
 //!
 //! Supported invocations:
-//! - `selandia-capture region [--annotate] [--ocr] [--copy] [--save [PATH]] [--json] [--output <NAME>] [--cursor]`
-//! - `selandia-capture screen [--copy] [--save [PATH]] [--json] [--output <NAME>] [--cursor]`
-//! - `selandia-capture window [--copy] [--save [PATH]] [--json] [--cursor]`
-//! - `selandia-capture edit <FILE> [--output <PATH>] [--copy] [--json]`
+//! - `selandia-capture region [--annotate] [--ocr] [--qr] [--pin] [--copy] [--save [PATH]] [--json] [--output <NAME>] [--cursor]`
+//! - `selandia-capture screen [--qr] [--pin] [--copy] [--save [PATH]] [--json] [--output <NAME>] [--cursor]`
+//! - `selandia-capture window [--qr] [--pin] [--copy] [--save [PATH]] [--json] [--cursor]`
+//! - `selandia-capture edit <FILE> [--output <PATH>] [--copy] [--qr] [--pin] [--json]`
+//! - `selandia-capture pin <FILE> [--opacity <0.25..=1.0>] [--scale <0.25..=4.0>] [--json]`
 //! - `selandia-capture --self-test [--json]`
 
 use std::path::PathBuf;
@@ -12,6 +13,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CaptureError;
+use crate::pin_window::{parse_opacity_milli, parse_scale_milli};
 
 /// Save destination requested by `--save [PATH]` or default policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +39,8 @@ impl SaveTarget {
 pub struct RegionArgs {
     pub annotate: bool,
     pub ocr: bool,
+    pub qr: bool,
+    pub pin: bool,
     pub copy: bool,
     pub save: SaveTarget,
     pub json: bool,
@@ -48,6 +52,8 @@ pub struct RegionArgs {
 /// Options for non-interactive `selandia-capture screen`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenArgs {
+    pub qr: bool,
+    pub pin: bool,
     pub copy: bool,
     pub save: SaveTarget,
     pub json: bool,
@@ -58,6 +64,8 @@ pub struct ScreenArgs {
 /// Options for focused-window `selandia-capture window`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowArgs {
+    pub qr: bool,
+    pub pin: bool,
     pub copy: bool,
     pub save: SaveTarget,
     pub json: bool,
@@ -70,6 +78,19 @@ pub struct EditArgs {
     pub file: PathBuf,
     pub output: Option<PathBuf>,
     pub copy: bool,
+    pub qr: bool,
+    pub pin: bool,
+    pub json: bool,
+}
+
+/// Options for borderless floating sticker `selandia-capture pin <FILE>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinArgs {
+    pub file: PathBuf,
+    /// Optional clamped initial opacity in permille (`250..=1000`).
+    pub opacity_milli: Option<u16>,
+    /// Optional clamped initial zoom scale in permille (`250..=4000`).
+    pub scale_milli: Option<u16>,
     pub json: bool,
 }
 
@@ -80,6 +101,7 @@ pub enum CliCommand {
     Screen(ScreenArgs),
     Window(WindowArgs),
     Edit(EditArgs),
+    Pin(PinArgs),
     SelfTest { json: bool },
     Help,
     Version,
@@ -112,6 +134,16 @@ pub struct CaptureResult {
     pub ocr_text: Option<String>,
     pub ocr_language: Option<String>,
     pub copied_ocr_text: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_summary: Option<String>,
+    #[serde(default)]
+    pub copied_qr_text: bool,
+    #[serde(default)]
+    pub pinned: bool,
     pub annotations_count: usize,
     pub cancelled: bool,
 }
@@ -127,6 +159,11 @@ impl CaptureResult {
             ocr_text: None,
             ocr_language: None,
             copied_ocr_text: false,
+            qr_text: None,
+            qr_kind: None,
+            qr_summary: None,
+            copied_qr_text: false,
+            pinned: false,
             annotations_count: 0,
             cancelled: true,
         }
@@ -135,18 +172,23 @@ impl CaptureResult {
 
 /// Usage banner shown for `--help` / `-h`.
 pub const CLI_HELP_TEXT: &str = "\
-selandia-capture — Pure-Rust Wayland screenshot, magnetic snap, annotation & OCR suite
+selandia-capture — Pure-Rust Wayland screenshot, magnetic snap, annotation, pin, OCR & QR suite
 
 USAGE:
-  selandia-capture region [--annotate] [--ocr] [--copy] [--save [PATH]] [--json] [--output <NAME>] [--cursor] [--lang <SPEC>]
-  selandia-capture screen [--copy] [--save [PATH]] [--json] [--output <NAME>] [--cursor]
-  selandia-capture window [--copy] [--save [PATH]] [--json] [--cursor]
-  selandia-capture edit <FILE> [--output <PATH>] [--copy] [--json]
+  selandia-capture region [--annotate] [--ocr] [--qr] [--pin] [--copy] [--save [PATH]] [--json] [--output <NAME>] [--cursor] [--lang <SPEC>]
+  selandia-capture screen [--qr] [--pin] [--copy] [--save [PATH]] [--json] [--output <NAME>] [--cursor]
+  selandia-capture window [--qr] [--pin] [--copy] [--save [PATH]] [--json] [--cursor]
+  selandia-capture edit <FILE> [--output <PATH>] [--copy] [--qr] [--pin] [--json]
+  selandia-capture pin <FILE> [--opacity <0.25..=1.0>] [--scale <0.25..=4.0>] [--json]
   selandia-capture --self-test [--json]
 
 FLAGS:
   --annotate        Open vector annotation & privacy redaction toolbar after selection
   --ocr             Run offline Tesseract OCR (chi_sim+eng -> eng fallback) and copy text
+  --qr              Run offline QR/barcode scan (optional zbarimg) and copy payload text
+  --pin             Pin the captured/edited image to a borderless floating sticker window
+  --opacity <VAL>   Initial floating sticker opacity for 'pin' (0.25..=1.0 or 25%..=100%)
+  --scale <VAL>     Initial floating sticker scale for 'pin' (0.25..=4.0 or 25%..=400%)
   --copy            Copy final PNG to Wayland clipboard via wl-copy
   --save [PATH]     Atomically save PNG (defaults to ~/Pictures/Screenshots/Screenshot_<ts>.png)
   --output <VAL>    Output monitor name (region/screen) or output file path (edit)
@@ -191,8 +233,9 @@ where
         "screen" => parse_screen_args(&tokens[1..]),
         "window" => parse_window_args(&tokens[1..]),
         "edit" => parse_edit_args(&tokens[1..]),
+        "pin" => parse_pin_args(&tokens[1..]),
         other => Err(CaptureError::Cli(format!(
-            "unknown subcommand '{other}' (expected region, screen, window, edit, or --self-test)"
+            "unknown subcommand '{other}' (expected region, screen, window, edit, pin, or --self-test)"
         ))),
     }
 }
@@ -218,6 +261,8 @@ fn take_required_value(tokens: &[String], idx: &mut usize, flag: &str) -> Result
 fn parse_region_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
     let mut annotate = false;
     let mut ocr = false;
+    let mut qr = false;
+    let mut pin = false;
     let mut copy_explicit = false;
     let mut save = SaveTarget::None;
     let mut json = false;
@@ -243,6 +288,8 @@ fn parse_region_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
                 "-h" | "--help" => return Ok(CliCommand::Help),
                 "--annotate" | "-a" => annotate = true,
                 "--ocr" => ocr = true,
+                "--qr" => qr = true,
+                "--pin" | "-p" => pin = true,
                 "--copy" | "-c" => copy_explicit = true,
                 "--save" | "-s" => save = take_optional_save_path(tokens, &mut i),
                 "--json" => json = true,
@@ -259,9 +306,9 @@ fn parse_region_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
         i += 1;
     }
 
-    // Default behavior when neither --copy, --save, nor --ocr was explicitly passed:
+    // Default behavior when no explicit output/action flag was passed:
     // save to default screenshots directory and copy image to clipboard.
-    let (copy, save) = if !copy_explicit && !save.is_enabled() && !ocr {
+    let (copy, save) = if !copy_explicit && !save.is_enabled() && !ocr && !qr && !pin {
         (true, SaveTarget::DefaultDir)
     } else {
         (copy_explicit, save)
@@ -270,6 +317,8 @@ fn parse_region_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
     Ok(CliCommand::Region(RegionArgs {
         annotate,
         ocr,
+        qr,
+        pin,
         copy,
         save,
         json,
@@ -280,6 +329,8 @@ fn parse_region_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
 }
 
 fn parse_screen_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
+    let mut qr = false;
+    let mut pin = false;
     let mut copy_explicit = false;
     let mut save = SaveTarget::None;
     let mut json = false;
@@ -300,6 +351,8 @@ fn parse_screen_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
         } else {
             match tok {
                 "-h" | "--help" => return Ok(CliCommand::Help),
+                "--qr" => qr = true,
+                "--pin" | "-p" => pin = true,
                 "--copy" | "-c" => copy_explicit = true,
                 "--save" | "-s" => save = take_optional_save_path(tokens, &mut i),
                 "--json" => json = true,
@@ -315,13 +368,15 @@ fn parse_screen_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
         i += 1;
     }
 
-    let (copy, save) = if !copy_explicit && !save.is_enabled() {
+    let (copy, save) = if !copy_explicit && !save.is_enabled() && !qr && !pin {
         (true, SaveTarget::DefaultDir)
     } else {
         (copy_explicit, save)
     };
 
     Ok(CliCommand::Screen(ScreenArgs {
+        qr,
+        pin,
         copy,
         save,
         json,
@@ -331,6 +386,8 @@ fn parse_screen_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
 }
 
 fn parse_window_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
+    let mut qr = false;
+    let mut pin = false;
     let mut copy_explicit = false;
     let mut save = SaveTarget::None;
     let mut json = false;
@@ -348,6 +405,8 @@ fn parse_window_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
         } else {
             match tok {
                 "-h" | "--help" => return Ok(CliCommand::Help),
+                "--qr" => qr = true,
+                "--pin" | "-p" => pin = true,
                 "--copy" | "-c" => copy_explicit = true,
                 "--save" | "-s" => save = take_optional_save_path(tokens, &mut i),
                 "--json" => json = true,
@@ -362,13 +421,15 @@ fn parse_window_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
         i += 1;
     }
 
-    let (copy, save) = if !copy_explicit && !save.is_enabled() {
+    let (copy, save) = if !copy_explicit && !save.is_enabled() && !qr && !pin {
         (true, SaveTarget::DefaultDir)
     } else {
         (copy_explicit, save)
     };
 
     Ok(CliCommand::Window(WindowArgs {
+        qr,
+        pin,
         copy,
         save,
         json,
@@ -380,6 +441,8 @@ fn parse_edit_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
     let mut file: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut copy = false;
+    let mut qr = false;
+    let mut pin = false;
     let mut json = false;
 
     let mut i = 0;
@@ -394,6 +457,8 @@ fn parse_edit_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
                     output = Some(PathBuf::from(take_required_value(tokens, &mut i, tok)?));
                 }
                 "--copy" | "-c" => copy = true,
+                "--qr" => qr = true,
+                "--pin" | "-p" => pin = true,
                 "--json" => json = true,
                 other if other.starts_with('-') => {
                     return Err(CaptureError::Cli(format!(
@@ -423,6 +488,65 @@ fn parse_edit_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
         file,
         output,
         copy,
+        qr,
+        pin,
+        json,
+    }))
+}
+
+fn parse_pin_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
+    let mut file: Option<PathBuf> = None;
+    let mut opacity_milli: Option<u16> = None;
+    let mut scale_milli: Option<u16> = None;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if let Some(val) = tok.strip_prefix("--opacity=") {
+            opacity_milli = Some(parse_opacity_milli(val)?);
+        } else if let Some(val) = tok.strip_prefix("--scale=") {
+            scale_milli = Some(parse_scale_milli(val)?);
+        } else {
+            match tok {
+                "-h" | "--help" => return Ok(CliCommand::Help),
+                "--opacity" => {
+                    let val = take_required_value(tokens, &mut i, tok)?;
+                    opacity_milli = Some(parse_opacity_milli(&val)?);
+                }
+                "--scale" => {
+                    let val = take_required_value(tokens, &mut i, tok)?;
+                    scale_milli = Some(parse_scale_milli(&val)?);
+                }
+                "--json" => json = true,
+                other if other.starts_with('-') => {
+                    return Err(CaptureError::Cli(format!(
+                        "unexpected flag '{other}' for 'pin'"
+                    )));
+                }
+                positional => {
+                    if file.is_some() {
+                        return Err(CaptureError::Cli(format!(
+                            "unexpected extra file argument '{positional}' for 'pin'"
+                        )));
+                    }
+                    file = Some(PathBuf::from(positional));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let Some(file) = file else {
+        return Err(CaptureError::Cli(
+            "'pin' requires an input image <FILE> path".into(),
+        ));
+    };
+
+    Ok(CliCommand::Pin(PinArgs {
+        file,
+        opacity_milli,
+        scale_milli,
         json,
     }))
 }
@@ -439,6 +563,8 @@ mod tests {
             CliCommand::Region(RegionArgs {
                 annotate: true,
                 ocr: false,
+                qr: false,
+                pin: false,
                 copy: true,
                 save: SaveTarget::DefaultDir,
                 json: true,
@@ -454,9 +580,28 @@ mod tests {
             CliCommand::Region(RegionArgs {
                 annotate: false,
                 ocr: true,
+                qr: false,
+                pin: false,
                 copy: false,
                 save: SaveTarget::None,
                 json: true,
+                output_name: None,
+                show_cursor: false,
+                ocr_lang: None,
+            })
+        );
+
+        let cmd = parse_cli_args(["region", "--pin", "--qr"]).unwrap();
+        assert_eq!(
+            cmd,
+            CliCommand::Region(RegionArgs {
+                annotate: false,
+                ocr: false,
+                qr: true,
+                pin: true,
+                copy: false,
+                save: SaveTarget::None,
+                json: false,
                 output_name: None,
                 show_cursor: false,
                 ocr_lang: None,
@@ -467,6 +612,8 @@ mod tests {
         assert_eq!(
             cmd,
             CliCommand::Screen(ScreenArgs {
+                qr: false,
+                pin: false,
                 copy: true,
                 save: SaveTarget::Path(PathBuf::from("/tmp/shot.png")),
                 json: false,
@@ -475,10 +622,39 @@ mod tests {
             })
         );
 
+        let cmd = parse_cli_args(["screen", "--pin"]).unwrap();
+        assert_eq!(
+            cmd,
+            CliCommand::Screen(ScreenArgs {
+                qr: false,
+                pin: true,
+                copy: false,
+                save: SaveTarget::None,
+                json: false,
+                output_name: None,
+                show_cursor: false,
+            })
+        );
+
+        let cmd = parse_cli_args(["window", "--qr", "--json"]).unwrap();
+        assert_eq!(
+            cmd,
+            CliCommand::Window(WindowArgs {
+                qr: true,
+                pin: false,
+                copy: false,
+                save: SaveTarget::None,
+                json: true,
+                show_cursor: false,
+            })
+        );
+
         let cmd = parse_cli_args(["window"]).unwrap();
         assert_eq!(
             cmd,
             CliCommand::Window(WindowArgs {
+                qr: false,
+                pin: false,
                 copy: true,
                 save: SaveTarget::DefaultDir,
                 json: false,
@@ -486,14 +662,36 @@ mod tests {
             })
         );
 
-        let cmd = parse_cli_args(["edit", "/tmp/in.png", "--output", "/tmp/out.png"]).unwrap();
+        let cmd = parse_cli_args([
+            "edit",
+            "/tmp/in.png",
+            "--output",
+            "/tmp/out.png",
+            "--pin",
+            "--qr",
+        ])
+        .unwrap();
         assert_eq!(
             cmd,
             CliCommand::Edit(EditArgs {
                 file: PathBuf::from("/tmp/in.png"),
                 output: Some(PathBuf::from("/tmp/out.png")),
                 copy: false,
+                qr: true,
+                pin: true,
                 json: false,
+            })
+        );
+
+        let cmd = parse_cli_args(["pin", "/tmp/ref.png", "--opacity", "0.75", "--scale=1.5", "--json"])
+            .unwrap();
+        assert_eq!(
+            cmd,
+            CliCommand::Pin(PinArgs {
+                file: PathBuf::from("/tmp/ref.png"),
+                opacity_milli: Some(750),
+                scale_milli: Some(1500),
+                json: true,
             })
         );
 
@@ -502,6 +700,7 @@ mod tests {
             CliCommand::SelfTest { json: false }
         );
         assert!(parse_cli_args(["edit"]).is_err());
+        assert!(parse_cli_args(["pin"]).is_err());
         assert!(parse_cli_args(["bogus"]).is_err());
     }
 }

@@ -19,7 +19,7 @@ use cairo::{Context, ImageSurface, LinearGradient, Operator};
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use pango::Weight;
-use selandia_design::{CornerProfile, ResolvedTheme, Rgb, UiLocale, WCAG_AA_NORMAL};
+use selandia_design::{CornerProfile, ResolvedTheme, Rgb, UiLocale, WCAG_AA_NORMAL, tr};
 use selandia_wayland::{CaptureRegion, CapturedFrame};
 
 use crate::annotations::{
@@ -35,6 +35,10 @@ use crate::output::{
     captured_frame_to_surface, copy_png_to_clipboard, load_image_file_to_surface,
     resolve_save_path, run_ocr_on_png_bytes, surface_to_png_bytes, unique_screenshot_path,
     default_screenshots_dir, write_bytes_atomic,
+};
+use crate::pin_window::{PinViewState, collect_pin_ui_copy, run_pin_window};
+use crate::qr_scan::{
+    collect_qr_ui_copy, format_qr_error_toast, format_qr_result_toast, scan_png_bytes_for_qr,
 };
 use crate::theme::CaptureTheme;
 
@@ -102,9 +106,15 @@ struct CaptureSessionState {
     // Requested behaviors & outputs
     enter_annotate_after_select: bool,
     ocr_on_select: bool,
+    qr_on_select: bool,
+    pin_on_finish: bool,
     copy_on_finish: bool,
     save_target: SaveTarget,
     ocr_lang: Option<String>,
+    source_name: Option<String>,
+
+    // Optional floating sticker handed off after the fullscreen overlay exits.
+    launch_pin_after_close: Option<(ImageSurface, Option<String>)>,
 
     // Result populated right before quitting GLib MainLoop
     outcome: Option<Result<CaptureResult, CaptureError>>,
@@ -195,13 +205,17 @@ impl CaptureSessionState {
         }
     }
 
-    fn render_final_png(&self) -> Result<(Vec<u8>, u32, u32), CaptureError> {
+    fn render_final_surface(&self) -> Result<ImageSurface, CaptureError> {
         let base = self
             .crop_base_surface
             .as_ref()
             .ok_or_else(|| CaptureError::Image("no image surface ready for export".into()))?;
         let (doc_w, doc_h) = self.logical_doc_size();
-        let rendered = render_annotated_surface(base, &self.doc, doc_w, doc_h)?;
+        render_annotated_surface(base, &self.doc, doc_w, doc_h)
+    }
+
+    fn render_final_png(&self) -> Result<(Vec<u8>, u32, u32), CaptureError> {
+        let rendered = self.render_final_surface()?;
         let w = rendered.width().max(0) as u32;
         let h = rendered.height().max(0) as u32;
         let bytes = surface_to_png_bytes(&rendered)?;
@@ -269,6 +283,7 @@ pub fn run_region_overlay(
         }
     }
 
+    let source_name = frame.output_name.clone();
     let state = Rc::new(RefCell::new(CaptureSessionState {
         phase: OverlayPhase::Selecting,
         is_standalone_edit: false,
@@ -292,9 +307,13 @@ pub fn run_region_overlay(
         pending_text_anchor: None,
         enter_annotate_after_select: args.annotate,
         ocr_on_select: args.ocr,
+        qr_on_select: args.qr,
+        pin_on_finish: args.pin,
         copy_on_finish: args.copy,
         save_target: args.save.clone(),
         ocr_lang: args.ocr_lang.clone(),
+        source_name,
+        launch_pin_after_close: None,
         outcome: None,
     }));
 
@@ -330,6 +349,10 @@ pub fn run_edit_window(
         None => SaveTarget::DefaultDir,
     };
 
+    let source_name = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string);
     let state = Rc::new(RefCell::new(CaptureSessionState {
         phase: OverlayPhase::Annotating,
         is_standalone_edit: true,
@@ -353,9 +376,13 @@ pub fn run_edit_window(
         pending_text_anchor: None,
         enter_annotate_after_select: true,
         ocr_on_select: false,
+        qr_on_select: false,
+        pin_on_finish: false,
         copy_on_finish: copy_on_save,
         save_target,
         ocr_lang: None,
+        source_name,
+        launch_pin_after_close: None,
         outcome: None,
     }));
 
@@ -575,6 +602,20 @@ pub fn collect_capture_ui_copy(locale: UiLocale) -> Vec<String> {
             "Offline OCR to clipboard (Ctrl+O)"
         }
         .to_string(),
+        tr(locale, "扫码", "QR").to_string(),
+        tr(
+            locale,
+            "离线扫描二维码或条码并复制 (Ctrl+Q)",
+            "Offline QR/barcode scan & copy (Ctrl+Q)",
+        )
+        .to_string(),
+        tr(locale, "贴图", "Pin").to_string(),
+        tr(
+            locale,
+            "将选区固定为桌面悬浮贴图 (Ctrl+P)",
+            "Pin selection as floating sticker (Ctrl+P)",
+        )
+        .to_string(),
         if is_zh { "复制" } else { "Copy" }.to_string(),
         if is_zh {
             "复制 PNG 到剪贴板 (Ctrl+C / Enter)"
@@ -615,6 +656,8 @@ pub fn collect_capture_ui_copy(locale: UiLocale) -> Vec<String> {
     for (idx, (en_name, _)) in ANNOTATION_SWATCHES.iter().enumerate() {
         strings.push(localized_swatch_label(idx, en_name, is_zh));
     }
+    strings.extend(collect_pin_ui_copy(locale));
+    strings.extend(collect_qr_ui_copy(locale));
 
     strings
 }
@@ -828,7 +871,73 @@ fn run_overlay_ui(
 
     append_toolbar_sep(&toolbar);
 
-    // Shared finish closures for 1-click OCR, Copy, Save, Cancel.
+    // Shared finish closures for 1-click OCR, QR, Pin, Copy, Save, Cancel.
+    let do_qr = {
+        let st_c = Rc::clone(&state);
+        let toast_c = Rc::clone(&show_toast);
+        Rc::new(move || {
+            let png_bytes = {
+                let st = st_c.borrow();
+                match st.render_final_png() {
+                    Ok((b, _, _)) => b,
+                    Err(_) => {
+                        toast_c(format_ocr_render_error_toast(locale));
+                        return;
+                    }
+                }
+            };
+            match scan_png_bytes_for_qr(&png_bytes, true) {
+                Ok(res) => toast_c(&format_qr_result_toast(locale, &res)),
+                Err(err) => toast_c(&format_qr_error_toast(locale, &err)),
+            }
+        })
+    };
+
+    let finish_pin = {
+        let st_c = Rc::clone(&state);
+        let win_c = win.clone();
+        let loop_c = main_loop.clone();
+        Rc::new(move || {
+            let res = {
+                let mut st = st_c.borrow_mut();
+                st.render_final_surface().map(|surf| {
+                    let pw = surf.width().max(0) as u32;
+                    let ph = surf.height().max(0) as u32;
+                    let src_name = st.source_name.clone();
+                    st.launch_pin_after_close = Some((surf, src_name));
+                    CaptureResult {
+                        mode: st.mode_name.clone(),
+                        geometry: st.selection_global.map(|g| GeometryJson {
+                            x: g.x,
+                            y: g.y,
+                            width: g.width,
+                            height: g.height,
+                        }),
+                        physical_size: Some(DimensionsJson {
+                            width: pw,
+                            height: ph,
+                        }),
+                        saved_path: None,
+                        copied_image: false,
+                        ocr_text: None,
+                        ocr_language: None,
+                        copied_ocr_text: false,
+                        qr_text: None,
+                        qr_kind: None,
+                        qr_summary: None,
+                        copied_qr_text: false,
+                        pinned: true,
+                        annotations_count: st.doc.len(),
+                        cancelled: false,
+                    }
+                })
+            };
+            st_c.borrow_mut().outcome = Some(res);
+            win_c.close();
+            loop_c.quit();
+        })
+    };
+
     let do_ocr = {
         let st_c = Rc::clone(&state);
         let toast_c = Rc::clone(&show_toast);
@@ -887,6 +996,11 @@ fn run_overlay_ui(
                         ocr_text: None,
                         ocr_language: None,
                         copied_ocr_text: false,
+                        qr_text: None,
+                        qr_kind: None,
+                        qr_summary: None,
+                        copied_qr_text: false,
+                        pinned: false,
                         annotations_count: st.doc.len(),
                         cancelled: false,
                     })
@@ -931,6 +1045,11 @@ fn run_overlay_ui(
                         ocr_text: None,
                         ocr_language: None,
                         copied_ocr_text: false,
+                        qr_text: None,
+                        qr_kind: None,
+                        qr_summary: None,
+                        copied_qr_text: false,
+                        pinned: false,
                         annotations_count: st.doc.len(),
                         cancelled: false,
                     })
@@ -953,7 +1072,7 @@ fn run_overlay_ui(
         })
     };
 
-    // Action buttons: OCR, Copy, Save, Cancel.
+    // Action buttons: OCR, QR, Pin, Copy, Save, Cancel.
     let ocr_btn = gtk4::Button::with_label("OCR");
     ocr_btn.add_css_class("nyx-capture-action");
     ocr_btn.set_cursor_from_name(Some("pointer"));
@@ -967,6 +1086,34 @@ fn run_overlay_ui(
         ocr_btn.connect_clicked(move |_| do_ocr_c());
     }
     toolbar.append(&ocr_btn);
+
+    let qr_btn = gtk4::Button::with_label(tr(locale, "扫码", "QR"));
+    qr_btn.add_css_class("nyx-capture-action");
+    qr_btn.set_cursor_from_name(Some("pointer"));
+    qr_btn.set_tooltip_text(Some(tr(
+        locale,
+        "离线扫描二维码或条码并复制 (Ctrl+Q)",
+        "Offline QR/barcode scan & copy (Ctrl+Q)",
+    )));
+    {
+        let do_qr_c = Rc::clone(&do_qr);
+        qr_btn.connect_clicked(move |_| do_qr_c());
+    }
+    toolbar.append(&qr_btn);
+
+    let pin_btn = gtk4::Button::with_label(tr(locale, "贴图", "Pin"));
+    pin_btn.add_css_class("nyx-capture-action");
+    pin_btn.set_cursor_from_name(Some("pointer"));
+    pin_btn.set_tooltip_text(Some(tr(
+        locale,
+        "将选区固定为桌面悬浮贴图 (Ctrl+P)",
+        "Pin selection as floating sticker (Ctrl+P)",
+    )));
+    {
+        let pin_c = Rc::clone(&finish_pin);
+        pin_btn.connect_clicked(move |_| pin_c());
+    }
+    toolbar.append(&pin_btn);
 
     let copy_btn = gtk4::Button::with_label(if is_zh { "复制" } else { "Copy" });
     copy_btn.add_css_class("nyx-capture-action");
@@ -1303,13 +1450,20 @@ fn run_overlay_ui(
                         return;
                     }
 
-                    // Non-annotated fast path: execute immediate OCR / Save / Copy and exit!
-                    let immediate_res = st.render_final_png().and_then(|(png_bytes, pw, ph)| {
+                    // Non-annotated fast path: execute immediate OCR / QR / Save / Copy / Pin and exit!
+                    let immediate_res = st.render_final_surface().and_then(|surf| {
+                        let pw = surf.width().max(0) as u32;
+                        let ph = surf.height().max(0) as u32;
+                        let png_bytes = surface_to_png_bytes(&surf)?;
                         let mut saved_path: Option<PathBuf> = None;
                         let mut copied_image = false;
                         let mut ocr_text = None;
                         let mut ocr_language = None;
                         let mut copied_ocr_text = false;
+                        let mut qr_text = None;
+                        let mut qr_kind = None;
+                        let mut qr_summary = None;
+                        let mut copied_qr_text = false;
 
                         if st.ocr_on_select {
                             let ocr =
@@ -1318,6 +1472,15 @@ fn run_overlay_ui(
                             ocr_language = Some(ocr.language_used);
                             ocr_text = Some(ocr.text);
                         }
+                        if st.qr_on_select {
+                            let qr = scan_png_bytes_for_qr(&png_bytes, true)?;
+                            if let Some(primary) = qr.primary() {
+                                qr_text = Some(primary.preferred_copy_text().to_string());
+                                qr_kind = Some(primary.kind_slug().to_string());
+                                qr_summary = Some(primary.summary(locale));
+                                copied_qr_text = qr.copied_to_clipboard;
+                            }
+                        }
                         if let Some(target_path) = resolve_save_path(&st.save_target) {
                             saved_path = Some(write_bytes_atomic(&target_path, &png_bytes)?);
                         }
@@ -1325,6 +1488,13 @@ fn run_overlay_ui(
                             copy_png_to_clipboard(&png_bytes)?;
                             copied_image = true;
                         }
+                        let pinned = if st.pin_on_finish {
+                            let src_name = st.source_name.clone();
+                            st.launch_pin_after_close = Some((surf, src_name));
+                            true
+                        } else {
+                            false
+                        };
 
                         Ok(CaptureResult {
                             mode: st.mode_name.clone(),
@@ -1343,6 +1513,11 @@ fn run_overlay_ui(
                             ocr_text,
                             ocr_language,
                             copied_ocr_text,
+                            qr_text,
+                            qr_kind,
+                            qr_summary,
+                            copied_qr_text,
+                            pinned,
                             annotations_count: 0,
                             cancelled: false,
                         })
@@ -1477,6 +1652,8 @@ fn run_overlay_ui(
         let entry_c = text_entry.clone();
         let btns_c = Rc::clone(&tool_buttons);
         let ocr_c = Rc::clone(&do_ocr);
+        let qr_c = Rc::clone(&do_qr);
+        let pin_c = Rc::clone(&finish_pin);
         let copy_c = Rc::clone(&finish_copy);
         let save_c = Rc::clone(&finish_save);
         let cancel_c = Rc::clone(&finish_cancel);
@@ -1580,6 +1757,14 @@ fn run_overlay_ui(
                         ocr_c();
                         return glib::Propagation::Stop;
                     }
+                    gdk4::Key::q | gdk4::Key::Q => {
+                        qr_c();
+                        return glib::Propagation::Stop;
+                    }
+                    gdk4::Key::p | gdk4::Key::P => {
+                        pin_c();
+                        return glib::Propagation::Stop;
+                    }
                     _ => {}
                 }
             }
@@ -1657,11 +1842,40 @@ fn run_overlay_ui(
     canvas.grab_focus();
     main_loop.run();
 
-    state
-        .borrow_mut()
-        .outcome
-        .take()
-        .unwrap_or(Err(CaptureError::Cancelled))
+    let (outcome, pending_pin) = {
+        let mut st = state.borrow_mut();
+        (
+            st.outcome.take().unwrap_or(Err(CaptureError::Cancelled)),
+            st.launch_pin_after_close.take(),
+        )
+    };
+    drop(win);
+
+    // Launch floating Pin sticker only after the fullscreen overlay has closed and released
+    // its exclusive keyboard grab so Niri / Wayland input routing stays completely clean.
+    match (outcome, pending_pin) {
+        (Ok(mut result), Some((surf, src_name))) => {
+            let pin_res = run_pin_window(surf, src_name.as_deref(), PinViewState::default())?;
+            result.pinned = true;
+            if result.saved_path.is_none() {
+                result.saved_path = pin_res.saved_path;
+            }
+            result.copied_image |= pin_res.copied_image;
+            if result.ocr_text.is_none() {
+                result.ocr_text = pin_res.ocr_text;
+                result.ocr_language = pin_res.ocr_language;
+            }
+            result.copied_ocr_text |= pin_res.copied_ocr_text;
+            if result.qr_text.is_none() {
+                result.qr_text = pin_res.qr_text;
+                result.qr_kind = pin_res.qr_kind;
+                result.qr_summary = pin_res.qr_summary;
+            }
+            result.copied_qr_text |= pin_res.copied_qr_text;
+            Ok(result)
+        }
+        (other, _) => other,
+    }
 }
 
 fn append_toolbar_sep(toolbar: &gtk4::Box) {

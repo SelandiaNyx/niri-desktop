@@ -35,15 +35,21 @@ pub struct OcrResult {
     pub copied_to_clipboard: bool,
 }
 
+/// Resolve the absolute path of an executable in `$PATH`, returning `None` if missing.
+pub fn find_command_in_path(bin: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    env::split_paths(&path_var).find_map(|dir| {
+        let p = dir.join(bin);
+        fs::metadata(&p)
+            .ok()
+            .filter(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .map(|_| p)
+    })
+}
+
 /// Check if an executable exists in `$PATH`.
 pub fn command_in_path(bin: &str) -> bool {
-    let Some(path_var) = env::var_os("PATH") else {
-        return false;
-    };
-    env::split_paths(&path_var).any(|dir| {
-        let p = dir.join(bin);
-        fs::metadata(&p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-    })
+    find_command_in_path(bin).is_some()
 }
 
 pub(crate) fn current_unix_home_dir() -> Option<PathBuf> {
