@@ -28,7 +28,9 @@ use selandia_sys::{
     probe_live_containers, probe_podman_socket_active, probe_waydroid_apps, read_container_logs,
 };
 
-use super::shared::{AppControlShared, DomainSyncHooks, set_flow_children_unfocusable};
+use super::shared::{
+    AppControlShared, DomainSyncHooks, confirm_suggested_action, set_flow_children_unfocusable,
+};
 use crate::domains::{
     BadgeKind, DesktopAppIndex, DomainCoordinator, app_icon_widget, build_section_card,
     clear_box_children, confirm_destructive, configure_ellipsize, make_pill_button,
@@ -39,6 +41,9 @@ use crate::runtime::{StudioInitialData, StudioRuntime};
 const CONTAINER_LOG_TAIL_LINES: usize = 80;
 
 type RefreshContainersSlot = Rc<RefCell<Option<Rc<dyn Fn(bool)>>>>;
+type WeakRefreshContainersSlot = std::rc::Weak<RefCell<Option<Rc<dyn Fn(bool)>>>>;
+type RenderContainersSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+type WeakRenderContainersSlot = std::rc::Weak<RefCell<Option<Rc<dyn Fn()>>>>;
 
 pub(super) fn short_container_id(id: &str) -> &str {
     if id.len() > 12 && id.is_char_boundary(12) {
@@ -139,16 +144,21 @@ pub(super) fn build_containers_card(
         .build();
     let containers_virt_rc = Rc::new(RefCell::new(initial.containers_virt.clone()));
     let podman_active_rc = Rc::new(Cell::new(false));
+    let virt_busy = Rc::new(Cell::new(false));
 
     let refresh_virt_grid: Rc<dyn Fn()> = {
-        let vg = virt_grid.clone();
+        let vg = virt_grid.downgrade();
         let cv_ref = Rc::clone(&containers_virt_rc);
         let pod_ref = Rc::clone(&podman_active_rc);
+        let busy_ref = Rc::clone(&virt_busy);
         let idx_ref = Rc::clone(&shared.app_index);
         let hooks_c = hooks.clone();
         let rt_c = runtime.clone();
         let coord_c = coord.clone();
         Rc::new(move || {
+            let Some(vg) = vg.upgrade() else {
+                return;
+            };
             let cv = cv_ref.borrow().clone();
             let pod_active = pod_ref.get();
             let idx = idx_ref.borrow().clone();
@@ -157,6 +167,7 @@ pub(super) fn build_containers_card(
                 &cv,
                 pod_active,
                 &idx,
+                &busy_ref,
                 &rt_c,
                 &coord_c,
                 &cv_ref,
@@ -226,6 +237,7 @@ fn populate_virt_grid(
     cv: &ContainerVirtReport,
     podman_active: bool,
     app_index: &DesktopAppIndex,
+    virt_busy: &Rc<Cell<bool>>,
     rt: &StudioRuntime,
     coord: &DomainCoordinator,
     cv_ref: &Rc<RefCell<ContainerVirtReport>>,
@@ -330,6 +342,8 @@ fn populate_virt_grid(
             if rt.read_only_mode {
                 action_btn.set_sensitive(false);
                 action_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+            } else if virt_busy.get() {
+                action_btn.set_sensitive(false);
             } else {
                 action_btn.set_tooltip_text(Some(if want_start {
                     tr(
@@ -346,15 +360,16 @@ fn populate_virt_grid(
                 }));
             }
 
-            let grid_c = grid.clone();
+            let grid_c = grid.downgrade();
             let idx_c = app_index.clone();
+            let busy_c = Rc::clone(virt_busy);
             let rt_c = rt.clone();
             let coord_c = coord.clone();
             let cv_c = Rc::clone(cv_ref);
             let pod_c = Rc::clone(pod_ref);
             let hooks_c = hooks.clone();
             action_btn.connect_clicked(move |btn| {
-                if rt_c.read_only_mode {
+                if rt_c.read_only_mode || busy_c.get() {
                     return;
                 }
                 let heading = match (want_start, loc) {
@@ -382,20 +397,27 @@ fn populate_virt_grid(
                 } else {
                     tr(loc, "授权停止", "Stop Service")
                 };
-                let btn_run = btn.clone();
+                let btn_run = btn.downgrade();
                 let grid_run = grid_c.clone();
                 let idx_run = idx_c.clone();
+                let busy_run = Rc::clone(&busy_c);
                 let rt_run = rt_c.clone();
                 let coord_run = coord_c.clone();
                 let cv_run = Rc::clone(&cv_c);
                 let pod_run = Rc::clone(&pod_c);
                 let hooks_run = hooks_c.clone();
 
-                confirm_destructive(Some(btn), &heading, &body, accept, move || {
-                    btn_run.set_sensitive(false);
+                let go = move || {
+                    if busy_run.replace(true) {
+                        return;
+                    }
+                    if let Some(b) = btn_run.upgrade() {
+                        b.set_sensitive(false);
+                    }
                     let btn_done = btn_run.clone();
                     let grid_done = grid_run.clone();
                     let idx_done = idx_run.clone();
+                    let busy_done = Rc::clone(&busy_run);
                     let rt_done = rt_run.clone();
                     let coord_done = coord_run.clone();
                     let cv_done = Rc::clone(&cv_run);
@@ -417,23 +439,29 @@ fn populate_virt_grid(
                             ))
                         },
                         move |res| {
-                            btn_done.set_sensitive(true);
+                            busy_done.set(false);
+                            if let Some(b) = btn_done.upgrade() {
+                                b.set_sensitive(true);
+                            }
                             match res {
                                 Ok((new_cv, new_pod)) => {
                                     *cv_done.borrow_mut() = new_cv.clone();
                                     pod_done.set(new_pod);
-                                    populate_virt_grid(
-                                        &grid_done,
-                                        &new_cv,
-                                        new_pod,
-                                        &idx_done,
-                                        &rt_done,
-                                        &coord_done,
-                                        &cv_done,
-                                        &pod_done,
-                                        &hooks_done,
-                                        loc,
-                                    );
+                                    if let Some(g) = grid_done.upgrade() {
+                                        populate_virt_grid(
+                                            &g,
+                                            &new_cv,
+                                            new_pod,
+                                            &idx_done,
+                                            &busy_done,
+                                            &rt_done,
+                                            &coord_done,
+                                            &cv_done,
+                                            &pod_done,
+                                            &hooks_done,
+                                            loc,
+                                        );
+                                    }
                                     hooks_done.trigger_live_containers();
                                     let msg = match (want_start, loc) {
                                         (true, UiLocale::ZhCn) => format!("已启动 {name}"),
@@ -462,7 +490,13 @@ fn populate_virt_grid(
                             }
                         },
                     );
-                });
+                };
+
+                if want_start {
+                    confirm_suggested_action(Some(btn), &heading, &body, accept, go);
+                } else {
+                    confirm_destructive(Some(btn), &heading, &body, accept, go);
+                }
             });
 
             footer.append(&unit_lbl);
@@ -533,6 +567,7 @@ pub(super) fn build_live_containers_card(
     let containers_state = Rc::new(RefCell::new(init_containers));
     let waydroid_state = Rc::new(RefCell::new(init_waydroid));
     let waydroid_query = Rc::new(RefCell::new(String::new()));
+    let probed_once = Rc::new(Cell::new(false));
     let busy_flag = Rc::new(Cell::new(false));
 
     // Runtime pills bar
@@ -543,29 +578,52 @@ pub(super) fn build_live_containers_card(
     runtime_bar.append(&podman_chip);
     body.append(&runtime_bar);
 
-    // Live Docker/Podman container rows
+    // Live Docker/Podman container rows (bounded height so many containers never push Waydroid offscreen)
     let containers_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    body.append(&containers_list_box);
+    let containers_scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .min_content_height(60)
+        .max_content_height(360)
+        .propagate_natural_height(true)
+        .hexpand(true)
+        .child(&containers_list_box)
+        .build();
+    body.append(&containers_scroller);
 
     // Waydroid launcher section
     let waydroid_section = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     body.append(&waydroid_section);
 
     let refresh_all_fn: RefreshContainersSlot = Rc::new(RefCell::new(None));
+    let render_containers_slot: RenderContainersSlot = Rc::new(RefCell::new(None));
+    let refresh_btn_weak = refresh_btn.downgrade();
 
     let render_containers_ui: Rc<dyn Fn()> = {
         let rt_c = runtime.clone();
         let coord_c = coord.clone();
         let state_ref = Rc::clone(&containers_state);
+        let probed_ref = Rc::clone(&probed_once);
         let busy_ref = Rc::clone(&busy_flag);
-        let badge_w = summary_badge.clone();
-        let d_chip = docker_chip;
-        let p_chip = podman_chip;
-        let list_w = containers_list_box;
-        let refresh_slot = Rc::clone(&refresh_all_fn);
+        let badge_w = summary_badge.downgrade();
+        let d_chip = docker_chip.downgrade();
+        let p_chip = podman_chip.downgrade();
+        let list_w = containers_list_box.downgrade();
+        let refresh_slot = Rc::downgrade(&refresh_all_fn);
+        let render_slot = Rc::downgrade(&render_containers_slot);
+        let ref_btn_w = refresh_btn_weak.clone();
 
         Rc::new(move || {
+            let (Some(badge_w), Some(d_chip), Some(p_chip), Some(list_w)) = (
+                badge_w.upgrade(),
+                d_chip.upgrade(),
+                p_chip.upgrade(),
+                list_w.upgrade(),
+            ) else {
+                return;
+            };
             let rep = state_ref.borrow().clone();
+            let probed = probed_ref.get();
             badge_w.set_text(&format_live_containers_badge(&rep.containers, loc));
             if rep
                 .containers
@@ -603,6 +661,12 @@ pub(super) fn build_live_containers_card(
                     BadgeKind::Neutral,
                     tr(loc, "Podman：未安装", "Podman: Not Installed"),
                 );
+            } else if !probed {
+                set_badge_state(
+                    &p_chip,
+                    BadgeKind::Neutral,
+                    tr(loc, "Podman：探测中…", "Podman: Probing…"),
+                );
             } else if rep.podman_reachable {
                 set_badge_state(
                     &p_chip,
@@ -622,7 +686,23 @@ pub(super) fn build_live_containers_card(
             if rep.containers.is_empty() {
                 let empty_box = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
                 empty_box.add_css_class("nyx-subcard");
-                let msg = if !rep.docker_installed && !rep.podman_installed {
+                let docker_perm_denied = rep.docker_error.as_deref().is_some_and(|e| {
+                    let lower = e.to_ascii_lowercase();
+                    lower.contains("permission denied") || lower.contains("docker.sock")
+                });
+                let msg = if !probed && !rt_c.read_only_mode {
+                    tr(
+                        loc,
+                        "正在后台探测 Docker / Podman 容器列表…",
+                        "Probing Docker/Podman containers in the background...",
+                    )
+                } else if docker_perm_denied {
+                    tr(
+                        loc,
+                        "当前用户无权访问 Docker 套接字 (/var/run/docker.sock)；可将用户加入 docker 组后重新登录，或改用免 root 的 Podman。",
+                        "Permission denied accessing /var/run/docker.sock; add your user to the docker group and re-login, or use rootless Podman.",
+                    )
+                } else if !rep.docker_installed && !rep.podman_installed {
                     tr(
                         loc,
                         "当前系统未安装 Docker 或 Podman 容器运行时。",
@@ -732,6 +812,8 @@ pub(super) fn build_live_containers_card(
                         &coord_c,
                         &busy_ref,
                         &refresh_slot,
+                        &render_slot,
+                        &ref_btn_w,
                         loc,
                     );
                     wire_container_action_button(
@@ -742,6 +824,8 @@ pub(super) fn build_live_containers_card(
                         &coord_c,
                         &busy_ref,
                         &refresh_slot,
+                        &render_slot,
+                        &ref_btn_w,
                         loc,
                     );
                     row.append(&restart_btn);
@@ -766,6 +850,8 @@ pub(super) fn build_live_containers_card(
                         &coord_c,
                         &busy_ref,
                         &refresh_slot,
+                        &render_slot,
+                        &ref_btn_w,
                         loc,
                     );
                     row.append(&start_btn);
@@ -791,6 +877,9 @@ pub(super) fn build_live_containers_card(
                         let pop = build_container_logs_popover(&cont_owned, &rt_log, &coord_log, loc);
                         mb.set_popover(Some(&pop));
                     });
+                    logs_btn.connect_destroy(|mb| {
+                        mb.set_popover(gtk4::Popover::NONE);
+                    });
                 }
                 row.append(&logs_btn);
 
@@ -798,21 +887,27 @@ pub(super) fn build_live_containers_card(
             }
         })
     };
+    *render_containers_slot.borrow_mut() = Some(Rc::clone(&render_containers_ui));
 
     let render_waydroid_ui: Rc<dyn Fn()> = {
         let rt_c = runtime.clone();
         let coord_c = coord.clone();
         let idx_ref = Rc::clone(&shared.app_index);
         let wd_ref = Rc::clone(&waydroid_state);
+        let probed_ref = Rc::clone(&probed_once);
         let q_ref = Rc::clone(&waydroid_query);
-        let host = waydroid_section;
+        let host = waydroid_section.downgrade();
 
         Rc::new(move || {
+            let Some(host) = host.upgrade() else {
+                return;
+            };
             clear_box_children(&host);
             let wd = wd_ref.borrow().clone();
             if !wd.waydroid_installed {
                 return;
             }
+            let probed = probed_ref.get();
 
             let waydroid_fallback_icon = idx_ref.borrow().resolve_icon_for_package("waydroid");
 
@@ -828,7 +923,13 @@ pub(super) fn build_live_containers_card(
             hdr_row.append(&title_lbl);
 
             let sess_badge = gtk4::Label::new(None);
-            if wd.session_status.session_running {
+            if !probed {
+                set_badge_state(
+                    &sess_badge,
+                    BadgeKind::Neutral,
+                    tr(loc, "探测中…", "Probing…"),
+                );
+            } else if wd.session_status.session_running {
                 set_badge_state(
                     &sess_badge,
                     BadgeKind::Ok,
@@ -851,6 +952,21 @@ pub(super) fn build_live_containers_card(
             app_count_badge.add_css_class("nyx-tabular");
             hdr_row.append(&app_count_badge);
             host.append(&hdr_row);
+
+            if !probed && !rt_c.read_only_mode {
+                let note = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+                note.add_css_class("nyx-subcard");
+                let lbl = gtk4::Label::new(Some(tr(
+                    loc,
+                    "正在后台探测 Waydroid 会话与已安装 Android 应用…",
+                    "Probing Waydroid session and Android apps in the background...",
+                )));
+                lbl.add_css_class("nyx-caption");
+                lbl.set_halign(gtk4::Align::Start);
+                note.append(&lbl);
+                host.append(&note);
+                return;
+            }
 
             if !wd.session_status.session_running {
                 let note = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
@@ -1064,18 +1180,24 @@ pub(super) fn build_live_containers_card(
         let coord_c = coord.clone();
         let cont_ref = Rc::clone(&containers_state);
         let wd_ref = Rc::clone(&waydroid_state);
+        let probed_ref = Rc::clone(&probed_once);
+        let busy_ref = Rc::clone(&busy_flag);
         let r_cont = Rc::clone(&render_containers_ui);
         let r_wd = Rc::clone(&render_waydroid_ui);
-        let ref_btn = refresh_btn.clone();
+        let ref_btn = refresh_btn.downgrade();
 
         Rc::new(move |show_toast: bool| {
-            if rt_c.read_only_mode {
+            // Read-only probes stay functional in `read_only_mode` (only mutating actions are blocked).
+            if busy_ref.get() {
                 return;
             }
-            ref_btn.set_sensitive(false);
+            if let Some(b) = ref_btn.upgrade() {
+                b.set_sensitive(false);
+            }
             let btn_done = ref_btn.clone();
             let cont_done = Rc::clone(&cont_ref);
             let wd_done = Rc::clone(&wd_ref);
+            let probed_done = Rc::clone(&probed_ref);
             let rc_done = Rc::clone(&r_cont);
             let rw_done = Rc::clone(&r_wd);
             let coord_done = coord_c.clone();
@@ -1084,9 +1206,12 @@ pub(super) fn build_live_containers_card(
                 &rt_c,
                 async move { tokio::join!(probe_live_containers(), probe_waydroid_apps()) },
                 move |(cont_rep, wd_rep)| {
-                    btn_done.set_sensitive(true);
+                    if let Some(b) = btn_done.upgrade() {
+                        b.set_sensitive(true);
+                    }
                     *cont_done.borrow_mut() = cont_rep;
                     *wd_done.borrow_mut() = wd_rep;
+                    probed_done.set(true);
                     rc_done();
                     rw_done();
                     if show_toast {
@@ -1107,6 +1232,16 @@ pub(super) fn build_live_containers_card(
         *hooks.refresh_live_containers_ui.borrow_mut() = Some(Rc::new(move || {
             ra(false);
         }));
+    }
+    {
+        let ra_clear = Rc::clone(&refresh_all_fn);
+        let rc_clear = Rc::clone(&render_containers_slot);
+        let hook_clear = Rc::clone(&hooks.refresh_live_containers_ui);
+        card.connect_destroy(move |_| {
+            ra_clear.borrow_mut().take();
+            rc_clear.borrow_mut().take();
+            hook_clear.borrow_mut().take();
+        });
     }
 
     render_containers_ui();
@@ -1134,13 +1269,17 @@ fn wire_container_action_button(
     rt: &StudioRuntime,
     coord: &DomainCoordinator,
     busy_flag: &Rc<Cell<bool>>,
-    refresh_slot: &RefreshContainersSlot,
+    refresh_slot: &WeakRefreshContainersSlot,
+    render_slot: &WeakRenderContainersSlot,
+    refresh_btn_weak: &glib::WeakRef<gtk4::Button>,
     loc: UiLocale,
 ) {
     let rt_c = rt.clone();
     let coord_c = coord.clone();
     let busy_c = Rc::clone(busy_flag);
-    let refresh_c = Rc::clone(refresh_slot);
+    let refresh_c = refresh_slot.clone();
+    let render_c = render_slot.clone();
+    let ref_btn_c = refresh_btn_weak.clone();
     let runtime_kind = cont.runtime;
     let id_or_name = cont.id.clone();
     let cont_name = cont.name.clone();
@@ -1153,24 +1292,42 @@ fn wire_container_action_button(
             let rt_go = rt_c.clone();
             let coord_go = coord_c.clone();
             let busy_go = Rc::clone(&busy_c);
-            let refresh_go = Rc::clone(&refresh_c);
+            let refresh_go = refresh_c.clone();
+            let render_go = render_c.clone();
+            let ref_btn_go = ref_btn_c.clone();
             let id_bg = id_or_name.clone();
             let name_toast = cont_name.clone();
-            let btn_w = clicked_btn.clone();
             move || {
-                busy_go.set(true);
-                btn_w.set_sensitive(false);
+                if busy_go.replace(true) {
+                    return;
+                }
+                if let Some(b) = ref_btn_go.upgrade() {
+                    b.set_sensitive(false);
+                }
+                if let Some(slot) = render_go.upgrade()
+                    && let Some(ref rf) = *slot.borrow()
+                {
+                    rf();
+                }
                 let busy_done = Rc::clone(&busy_go);
                 let coord_done = coord_go.clone();
-                let refresh_done = Rc::clone(&refresh_go);
-                let btn_done = btn_w.clone();
+                let refresh_done = refresh_go.clone();
+                let render_done = render_go.clone();
+                let ref_btn_done = ref_btn_go.clone();
                 let name_done = name_toast.clone();
                 coord_go.spawn_scoped(
                     &rt_go,
                     async move { control_container(runtime_kind, &id_bg, action).await },
                     move |res| {
                         busy_done.set(false);
-                        btn_done.set_sensitive(true);
+                        if let Some(b) = ref_btn_done.upgrade() {
+                            b.set_sensitive(true);
+                        }
+                        if let Some(slot) = render_done.upgrade()
+                            && let Some(ref rf) = *slot.borrow()
+                        {
+                            rf();
+                        }
                         match res {
                             Ok(()) => {
                                 let msg = match (action, loc) {
@@ -1194,7 +1351,9 @@ fn wire_container_action_button(
                                     }
                                 };
                                 coord_done.toast(&msg);
-                                if let Some(ref rf) = *refresh_done.borrow() {
+                                if let Some(slot) = refresh_done.upgrade()
+                                    && let Some(ref rf) = *slot.borrow()
+                                {
                                     rf(false);
                                 }
                             }
@@ -1272,7 +1431,7 @@ fn build_container_logs_popover(
 
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     root.add_css_class("nyx-cpu-popover-body");
-    root.set_size_request(540, -1);
+    root.set_size_request(420, -1);
 
     let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let title_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
@@ -1332,16 +1491,22 @@ fn build_container_logs_popover(
     scroll.set_child(Some(&tv));
     root.append(&scroll);
 
+    // Weak widget refs eliminate the per-popover `reload_btn -> closure -> reload_btn` cycle.
     let fetch_logs: Rc<dyn Fn()> = {
         let rt_c = rt.clone();
         let coord_c = coord.clone();
         let runtime_kind = cont.runtime;
         let cid = cont.id.clone();
-        let buf = tv.buffer();
-        let badge_w = status_badge.clone();
-        let btn_w = reload_btn.clone();
+        let buf = tv.buffer().downgrade();
+        let badge_w = status_badge.downgrade();
+        let btn_w = reload_btn.downgrade();
 
         Rc::new(move || {
+            let (Some(buf), Some(badge_w), Some(btn_w)) =
+                (buf.upgrade(), badge_w.upgrade(), btn_w.upgrade())
+            else {
+                return;
+            };
             if rt_c.read_only_mode {
                 set_badge_state(
                     &badge_w,
@@ -1363,16 +1528,23 @@ fn build_container_logs_popover(
                 tr(loc, "读取中…", "Loading..."),
             );
             let id_bg = cid.clone();
-            let buf_done = buf.clone();
-            let badge_done = badge_w.clone();
-            let btn_done = btn_w.clone();
+            let buf_done = buf.downgrade();
+            let badge_done = badge_w.downgrade();
+            let btn_done = btn_w.downgrade();
             coord_c.spawn_scoped(
                 &rt_c,
                 async move {
                     read_container_logs(runtime_kind, &id_bg, CONTAINER_LOG_TAIL_LINES).await
                 },
                 move |res| {
-                    btn_done.set_sensitive(true);
+                    if let Some(b) = btn_done.upgrade() {
+                        b.set_sensitive(true);
+                    }
+                    let (Some(buf_done), Some(badge_done)) =
+                        (buf_done.upgrade(), badge_done.upgrade())
+                    else {
+                        return;
+                    };
                     match res {
                         Ok(text) => {
                             let line_cnt = text.lines().count();

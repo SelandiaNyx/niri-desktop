@@ -7,6 +7,9 @@
 //!   and XDG autostart live toggles.
 //! - **Does NOT own**: Curated App Store (`app_store.rs`), Repo Search & Safe Upgrade
 //!   (`repo_upgrade.rs`), or Host Firewall / Listening Ports (`firewall_ports.rs`).
+//! - **Safety & degradation**: Blocks uninstalling `is_protected_core_package` system packages;
+//!   rolls back optimistic GPU/CPU toggles on disk/Polkit failure; breaks per-popover widget cycles
+//!   with weak refs; disables mutating controls cleanly in `runtime.read_only_mode`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -20,7 +23,7 @@ use selandia_sys::{
     AutostartEntry, CpuTopologyInfo, DesktopAppEntry, GpuLaunchMode, InstalledPackageInfo,
     ProcessSampler, SystemOpsError, WaydroidAffinityOutcome, apply_cpu_affinity_to_pids,
     apply_privileged_pids_cpu_affinity, apply_waydroid_container_cpu_affinity,
-    build_terminal_uninstall_command, is_waydroid_container_desktop_id,
+    build_terminal_uninstall_command, is_protected_core_package, is_waydroid_container_desktop_id,
     launch_desktop_app_with_affinity, probe_arch_packages, probe_curated_app_store,
     scan_autostart_entries_for_locale, scan_desktop_apps, set_app_autostart,
     set_cpu_affinity_pref, set_gpu_app_routing_pref, state_root_dir,
@@ -29,7 +32,8 @@ use selandia_sys::{
 
 use super::shared::{
     AppControlShared, BrowserRenderState, DomainSyncHooks, PKG_BROWSER_DEFAULT_LIMIT,
-    PkgBrowserTab, PkgSortMode, format_hero_pkg_badge, spawn_terminal_command,
+    PkgBrowserTab, PkgSortMode, connect_debounced_search, format_hero_pkg_badge,
+    spawn_terminal_command_with_refresh,
 };
 use crate::domains::{
     DesktopAppIndex, DomainCoordinator, app_icon_widget, build_section_card, clear_box_children,
@@ -136,18 +140,39 @@ pub(super) fn build_installed_browser_card(
         let rt = runtime.clone();
         let coord_c = coord.clone();
         let shared_c = shared.clone();
+        let hooks_c = hooks.clone();
         let tab_c = Rc::clone(&browser_tab);
         let sort_c = Rc::clone(&browser_sort);
         let show_all_c = Rc::clone(&browser_show_all);
-        let search_w = browser_search.clone();
-        let list_w = browser_list_box;
-        let badge_w = browser_count_badge;
-        let sum_w = browser_summary_lbl;
-        let expand_w = btn_browser_expand.clone();
-        let sort_n_w = btn_sort_name.clone();
-        let sort_s_w = btn_sort_size.clone();
+        let search_w = browser_search.downgrade();
+        let list_w = browser_list_box.downgrade();
+        let badge_w = browser_count_badge.downgrade();
+        let sum_w = browser_summary_lbl.downgrade();
+        let expand_w = btn_browser_expand.downgrade();
+        let sort_n_w = btn_sort_name.downgrade();
+        let sort_s_w = btn_sort_size.downgrade();
 
         Rc::new(move || {
+            let (
+                Some(search_w),
+                Some(list_w),
+                Some(badge_w),
+                Some(sum_w),
+                Some(expand_w),
+                Some(sort_n_w),
+                Some(sort_s_w),
+            ) = (
+                search_w.upgrade(),
+                list_w.upgrade(),
+                badge_w.upgrade(),
+                sum_w.upgrade(),
+                expand_w.upgrade(),
+                sort_n_w.upgrade(),
+                sort_s_w.upgrade(),
+            )
+            else {
+                return;
+            };
             let active_tab = tab_c.get();
             let is_pkg_tab =
                 !matches!(active_tab, PkgBrowserTab::DesktopApps | PkgBrowserTab::Autostart);
@@ -167,6 +192,7 @@ pub(super) fn build_installed_browser_card(
                 &sum_w,
                 &expand_w,
                 &shared_c,
+                &hooks_c,
                 &state,
                 &rt,
                 &coord_c,
@@ -176,12 +202,18 @@ pub(super) fn build_installed_browser_card(
     };
 
     *hooks.refresh_browser_ui.borrow_mut() = Some(Rc::clone(&render_browser));
+    {
+        let hook_slot = Rc::clone(&hooks.refresh_browser_ui);
+        browser_card.connect_destroy(move |_| {
+            hook_slot.borrow_mut().take();
+        });
+    }
     render_browser();
 
     {
         let render_fn = Rc::clone(&render_browser);
         let show_all_c = Rc::clone(&browser_show_all);
-        browser_search.connect_search_changed(move |_| {
+        connect_debounced_search(&browser_search, 150, move || {
             show_all_c.set(false);
             render_fn();
         });
@@ -295,7 +327,7 @@ pub(super) fn build_installed_browser_card(
                     hooks_done
                         .hero_badge
                         .set_text(&format_hero_pkg_badge(rep.installed_count, loc));
-                    hooks_done.trigger_inventory(rep);
+                    hooks_done.trigger_inventory(rep, false);
                     hooks_done.trigger_store();
                     hooks_done.trigger_repo();
                     render_done();
@@ -319,6 +351,7 @@ fn populate_software_browser(
     summary_lbl: &gtk4::Label,
     expand_btn: &gtk4::Button,
     shared: &AppControlShared,
+    hooks: &DomainSyncHooks,
     state: &BrowserRenderState<'_>,
     rt: &StudioRuntime,
     coord: &DomainCoordinator,
@@ -358,6 +391,7 @@ fn populate_software_browser(
             summary_lbl,
             expand_btn,
             shared,
+            hooks,
             state,
             rt,
             coord,
@@ -519,6 +553,7 @@ fn populate_desktop_apps_tab(
             .copied()
             .unwrap_or(GpuLaunchMode::Auto);
         let cur_cpus = cpu_prefs.get(&app.desktop_id).map(Vec::as_slice);
+        let topo_snap = shared.cpu_topo.borrow();
         refresh_desktop_row_status(
             &status_pills_box,
             &manage_btn,
@@ -526,9 +561,10 @@ fn populate_desktop_apps_tab(
             cur_autostart,
             cur_gpu,
             cur_cpus,
-            &shared.cpu_topo,
+            &topo_snap,
             locale,
         );
+        drop(topo_snap);
 
         if rt.read_only_mode {
             manage_btn.set_sensitive(false);
@@ -541,13 +577,13 @@ fn populate_desktop_apps_tab(
             )));
             let app_owned = app.clone();
             let shared_c = shared.clone();
-            let pills_c = status_pills_box.clone();
+            let pills_weak = status_pills_box.downgrade();
             let rt_c = rt.clone();
             let coord_c = coord.clone();
             manage_btn.set_create_popup_func(move |mb| {
                 let pop = build_app_manage_popover(
                     mb,
-                    &pills_c,
+                    &pills_weak,
                     &app_owned,
                     &shared_c,
                     &rt_c,
@@ -555,6 +591,9 @@ fn populate_desktop_apps_tab(
                     locale,
                 );
                 mb.set_popover(Some(&pop));
+            });
+            manage_btn.connect_destroy(|mb| {
+                mb.set_popover(gtk4::Popover::NONE);
             });
         }
 
@@ -691,9 +730,9 @@ pub(super) fn format_compact_cpu_pin_badge(
     let mut sorted = cpus.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    if !topo.p_core_ids.is_empty() && sorted == topo.p_core_ids {
+    if topo.is_hybrid && !topo.p_core_ids.is_empty() && sorted == topo.p_core_ids {
         tr(locale, "仅 P 核", "P-Cores").to_string()
-    } else if !topo.e_core_ids.is_empty() && sorted == topo.e_core_ids {
+    } else if topo.is_hybrid && !topo.e_core_ids.is_empty() && sorted == topo.e_core_ids {
         tr(locale, "仅 E 核", "E-Cores").to_string()
     } else if topo.has_smt && sorted == topo.physical_core_ids() {
         tr(locale, "物理核", "Physical").to_string()
@@ -705,7 +744,7 @@ pub(super) fn format_compact_cpu_pin_badge(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CpuPresetKind {
     Auto,
     PCores,
@@ -722,7 +761,31 @@ pub(super) fn cpu_preset_label(kind: CpuPresetKind, locale: UiLocale) -> &'stati
     }
 }
 
-fn matching_cpu_preset(cpus: Option<&[u32]>, topo: &CpuTopologyInfo) -> Option<CpuPresetKind> {
+/// Build non-duplicate CPU affinity presets for any `x86_64` CPU topology (hybrid P/E or uniform SMT).
+pub(super) fn build_cpu_presets_for_topology(
+    topo: &CpuTopologyInfo,
+) -> Vec<(CpuPresetKind, Option<Vec<u32>>)> {
+    let mut presets: Vec<(CpuPresetKind, Option<Vec<u32>>)> =
+        vec![(CpuPresetKind::Auto, None)];
+    if topo.is_hybrid && !topo.p_core_ids.is_empty() {
+        presets.push((CpuPresetKind::PCores, Some(topo.p_core_ids.clone())));
+    }
+    if topo.is_hybrid && !topo.e_core_ids.is_empty() {
+        presets.push((CpuPresetKind::ECores, Some(topo.e_core_ids.clone())));
+    }
+    if topo.has_smt {
+        let phys = topo.physical_core_ids();
+        if !phys.is_empty() && phys != topo.all_online_ids {
+            presets.push((CpuPresetKind::Physical, Some(phys)));
+        }
+    }
+    presets
+}
+
+pub(super) fn matching_cpu_preset(
+    cpus: Option<&[u32]>,
+    topo: &CpuTopologyInfo,
+) -> Option<CpuPresetKind> {
     let Some(list) = cpus.filter(|v| !v.is_empty()) else {
         return Some(CpuPresetKind::Auto);
     };
@@ -731,9 +794,9 @@ fn matching_cpu_preset(cpus: Option<&[u32]>, topo: &CpuTopologyInfo) -> Option<C
     sorted.dedup();
     if !topo.all_online_ids.is_empty() && sorted == topo.all_online_ids {
         Some(CpuPresetKind::Auto)
-    } else if !topo.p_core_ids.is_empty() && sorted == topo.p_core_ids {
+    } else if topo.is_hybrid && !topo.p_core_ids.is_empty() && sorted == topo.p_core_ids {
         Some(CpuPresetKind::PCores)
-    } else if !topo.e_core_ids.is_empty() && sorted == topo.e_core_ids {
+    } else if topo.is_hybrid && !topo.e_core_ids.is_empty() && sorted == topo.e_core_ids {
         Some(CpuPresetKind::ECores)
     } else if topo.has_smt && sorted == topo.physical_core_ids() {
         Some(CpuPresetKind::Physical)
@@ -745,7 +808,7 @@ fn matching_cpu_preset(cpus: Option<&[u32]>, topo: &CpuTopologyInfo) -> Option<C
 #[allow(clippy::too_many_arguments)]
 fn build_app_manage_popover(
     manage_btn: &gtk4::MenuButton,
-    status_box: &gtk4::Box,
+    status_box_weak: &glib::WeakRef<gtk4::Box>,
     app: &DesktopAppEntry,
     shared: &AppControlShared,
     rt: &StudioRuntime,
@@ -759,7 +822,7 @@ fn build_app_manage_popover(
 
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     root.add_css_class("nyx-cpu-popover-body");
-    root.set_size_request(360, -1);
+    root.set_size_request(320, -1);
 
     let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let icon_w = app_icon_widget(app.icon.as_deref(), "application-x-executable-symbolic", 24);
@@ -786,13 +849,17 @@ fn build_app_manage_popover(
     head.append(&title_col);
     root.append(&head);
 
+    // Weak widget refs eliminate the per-popover `manage_btn -> popover -> closure -> manage_btn` cycle.
     let sync_row_badges: Rc<dyn Fn()> = {
-        let sb_w = status_box.clone();
-        let mb_w = manage_btn.clone();
+        let sb_w = status_box_weak.clone();
+        let mb_w = manage_btn.downgrade();
         let did = app.desktop_id.clone();
         let prefers_dgpu = app.prefers_dgpu;
         let shared_c = shared.clone();
         Rc::new(move || {
+            let (Some(sb_w), Some(mb_w)) = (sb_w.upgrade(), mb_w.upgrade()) else {
+                return;
+            };
             let auto_on = shared_c
                 .autostart_entries
                 .borrow()
@@ -805,6 +872,7 @@ fn build_app_manage_popover(
                 .copied()
                 .unwrap_or(GpuLaunchMode::Auto);
             let cpus = shared_c.cpu_prefs.borrow().get(&did).cloned();
+            let topo = shared_c.cpu_topo.borrow();
             refresh_desktop_row_status(
                 &sb_w,
                 &mb_w,
@@ -812,7 +880,7 @@ fn build_app_manage_popover(
                 auto_on,
                 gpu_m,
                 cpus.as_deref(),
-                &shared_c.cpu_topo,
+                &topo,
                 loc,
             );
         })
@@ -847,6 +915,9 @@ fn build_app_manage_popover(
         .active(cur_auto_on)
         .valign(gtk4::Align::Center)
         .build();
+    auto_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        auto_title.upcast_ref(),
+    ])]);
     set_pointer(&auto_sw);
     if rt.read_only_mode {
         auto_sw.set_sensitive(false);
@@ -982,6 +1053,11 @@ fn build_app_manage_popover(
             if rt_c.read_only_mode {
                 return;
             }
+            let prev_gpu = prefs_c
+                .borrow()
+                .get(&did)
+                .copied()
+                .unwrap_or(GpuLaunchMode::Auto);
             for (mv, bv) in all_b.borrow().iter() {
                 set_pill_active(bv, *mv == target_m);
             }
@@ -993,8 +1069,12 @@ fn build_app_manage_popover(
             sync_fn();
 
             let did_bg = did.clone();
+            let did_rb = did.clone();
             let title_done = title_c.clone();
             let coord_done = coord_c.clone();
+            let all_rb = Rc::clone(&all_b);
+            let prefs_rb = Rc::clone(&prefs_c);
+            let sync_rb = Rc::clone(&sync_fn);
             let lock = Arc::clone(&rt_c.perf_write_lock);
             rt_c.spawn_on_main(
                 async move {
@@ -1024,6 +1104,16 @@ fn build_app_manage_popover(
                         coord_done.toast(&msg);
                     }
                     Err(err) => {
+                        // Roll back optimistic state, pills, and row badges on save error.
+                        if prev_gpu == GpuLaunchMode::Auto {
+                            prefs_rb.borrow_mut().remove(&did_rb);
+                        } else {
+                            prefs_rb.borrow_mut().insert(did_rb, prev_gpu);
+                        }
+                        for (mv, bv) in all_rb.borrow().iter() {
+                            set_pill_active(bv, *mv == prev_gpu);
+                        }
+                        sync_rb();
                         let msg = match loc {
                             UiLocale::ZhCn => format!("保存显卡分配失败：{err}"),
                             UiLocale::EnUs => format!("Failed saving GPU routing: {err}"),
@@ -1047,8 +1137,9 @@ fn build_app_manage_popover(
     cpu_title.set_hexpand(true);
 
     let cur_cpus = shared.cpu_prefs.borrow().get(&app.desktop_id).cloned();
+    let topo_snap = shared.cpu_topo.borrow();
     let cpu_state_badge = gtk4::Label::new(Some(&match cur_cpus.as_deref() {
-        Some(list) if !list.is_empty() => format_compact_cpu_pin_badge(list, &shared.cpu_topo, loc),
+        Some(list) if !list.is_empty() => format_compact_cpu_pin_badge(list, &topo_snap, loc),
         _ => tr(loc, "自动调度", "Auto").to_string(),
     }));
     cpu_state_badge.add_css_class("nyx-badge");
@@ -1060,22 +1151,18 @@ fn build_app_manage_popover(
     cpu_head.append(&cpu_state_badge);
     cpu_card.append(&cpu_head);
 
-    let topo = &shared.cpu_topo;
-    let mut presets: Vec<(CpuPresetKind, Option<Vec<u32>>)> =
-        vec![(CpuPresetKind::Auto, None)];
-    if !topo.p_core_ids.is_empty() && (topo.is_hybrid || topo.has_smt) {
-        presets.push((CpuPresetKind::PCores, Some(topo.p_core_ids.clone())));
-    }
-    if !topo.e_core_ids.is_empty() {
-        presets.push((CpuPresetKind::ECores, Some(topo.e_core_ids.clone())));
-    }
-    if topo.has_smt {
-        presets.push((CpuPresetKind::Physical, Some(topo.physical_core_ids())));
-    }
+    let presets = build_cpu_presets_for_topology(&topo_snap);
+    let cur_preset = matching_cpu_preset(cur_cpus.as_deref(), &topo_snap);
+    drop(topo_snap);
 
-    let cur_preset = matching_cpu_preset(cur_cpus.as_deref(), topo);
-    let cpu_flow = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    cpu_flow.set_homogeneous(true);
+    let cpu_flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .min_children_per_line(2)
+        .max_children_per_line(4)
+        .column_spacing(6)
+        .row_spacing(6)
+        .homogeneous(false)
+        .build();
     type CpuPresetButtons = Rc<RefCell<Vec<(CpuPresetKind, Option<Vec<u32>>, gtk4::Button)>>>;
     let cpu_btns: CpuPresetButtons = Rc::new(RefCell::new(Vec::new()));
     for (kind, target_ids) in presets {
@@ -1083,9 +1170,10 @@ fn build_app_manage_popover(
         if rt.read_only_mode {
             b.set_sensitive(false);
         }
-        cpu_flow.append(&b);
+        cpu_flow.insert(&b, -1);
         cpu_btns.borrow_mut().push((kind, target_ids, b));
     }
+    super::shared::set_flow_children_unfocusable(&cpu_flow);
 
     for (kind, target_ids, btn) in cpu_btns.borrow().iter() {
         let t_kind = *kind;
@@ -1103,21 +1191,29 @@ fn build_app_manage_popover(
             if rt_c.read_only_mode {
                 return;
             }
+            let prev_cpus = shared_c.cpu_prefs.borrow().get(&did).cloned();
+            let prev_kind = {
+                let topo = shared_c.cpu_topo.borrow();
+                matching_cpu_preset(prev_cpus.as_deref(), &topo)
+            };
             for (k, _, bv) in all_cb.borrow().iter() {
                 set_pill_active(bv, *k == t_kind);
+                bv.set_sensitive(false);
             }
-            let effective_opt = t_ids.clone().and_then(|mut list| {
-                list.sort_unstable();
-                list.dedup();
-                if list.is_empty()
-                    || (!shared_c.cpu_topo.all_online_ids.is_empty()
-                        && list == shared_c.cpu_topo.all_online_ids)
-                {
-                    None
-                } else {
-                    Some(list)
-                }
-            });
+            let effective_opt = {
+                let topo = shared_c.cpu_topo.borrow();
+                t_ids.clone().and_then(|mut list| {
+                    list.sort_unstable();
+                    list.dedup();
+                    if list.is_empty()
+                        || (!topo.all_online_ids.is_empty() && list == topo.all_online_ids)
+                    {
+                        None
+                    } else {
+                        Some(list)
+                    }
+                })
+            };
 
             let did_bg = did.clone();
             let did_done = did.clone();
@@ -1125,10 +1221,11 @@ fn build_app_manage_popover(
             let idx_bg = (*shared_c.app_index.borrow()).clone();
             let live_target_cpus = effective_opt
                 .clone()
-                .unwrap_or_else(|| shared_c.cpu_topo.all_online_ids.clone());
+                .unwrap_or_else(|| shared_c.cpu_topo.borrow().all_online_ids.clone());
             let save_opt = effective_opt;
             let cpu_prefs_done = Rc::clone(&shared_c.cpu_prefs);
             let topo_done = Rc::clone(&shared_c.cpu_topo);
+            let all_rb = Rc::clone(&all_cb);
             let badge_done = badge_w.clone();
             let sync_done = Rc::clone(&sync_fn);
             let coord_done = coord_c.clone();
@@ -1138,7 +1235,7 @@ fn build_app_manage_popover(
                 async move {
                     let _guard = lock.lock().await;
                     tokio::task::spawn_blocking(
-                        move || -> Result<(Option<Vec<u32>>, usize), SystemOpsError> {
+                        move || -> Result<(Option<Vec<u32>>, usize, usize), SystemOpsError> {
                             if is_waydroid_container_desktop_id(&did_bg) {
                                 let outcome: WaydroidAffinityOutcome =
                                     apply_waydroid_container_cpu_affinity(save_opt.as_deref())?;
@@ -1158,13 +1255,17 @@ fn build_app_manage_popover(
                                     })
                                     .map(|p| p.pid)
                                     .collect();
-                                let (host_ok, _) =
+                                let (host_ok, host_fail) =
                                     if !host_pids.is_empty() && !live_target_cpus.is_empty() {
                                         apply_cpu_affinity_to_pids(&host_pids, &live_target_cpus)
                                     } else {
                                         (0, 0)
                                     };
-                                return Ok((save_opt, outcome.container_procs + host_ok));
+                                return Ok((
+                                    save_opt,
+                                    outcome.container_procs + host_ok,
+                                    host_fail,
+                                ));
                             }
 
                             if let Some(android_pkg) = waydroid_subapp_android_package(&did_bg) {
@@ -1201,7 +1302,7 @@ fn build_app_manage_popover(
                                     &did_bg,
                                     save_opt.as_deref(),
                                 )?;
-                                return Ok((save_opt, pinned));
+                                return Ok((save_opt, pinned, 0));
                             }
 
                             set_cpu_affinity_pref(
@@ -1220,69 +1321,87 @@ fn build_app_manage_popover(
                                 })
                                 .map(|p| p.pid)
                                 .collect();
-                            let (procs_ok, _) =
+                            let (procs_ok, procs_fail) =
                                 if !matched_pids.is_empty() && !live_target_cpus.is_empty() {
                                     apply_cpu_affinity_to_pids(&matched_pids, &live_target_cpus)
                                 } else {
                                     (0, 0)
                                 };
-                            Ok((save_opt, procs_ok))
+                            Ok((save_opt, procs_ok, procs_fail))
                         },
                     )
                     .await
                     .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
                 },
-                move |res| match res {
-                    Ok((saved, live_procs)) => {
-                        match saved.as_deref() {
-                            Some(list) => {
-                                cpu_prefs_done
-                                    .borrow_mut()
-                                    .insert(did_done.clone(), list.to_vec());
-                                badge_done.set_text(&format_compact_cpu_pin_badge(
-                                    list,
-                                    &topo_done,
-                                    loc,
-                                ));
-                                badge_done.add_css_class("nyx-badge-accent");
+                move |res| {
+                    for (_, _, bv) in all_rb.borrow().iter() {
+                        bv.set_sensitive(true);
+                    }
+                    match res {
+                        Ok((saved, live_procs, live_failed)) => {
+                            let topo = topo_done.borrow();
+                            match saved.as_deref() {
+                                Some(list) => {
+                                    cpu_prefs_done
+                                        .borrow_mut()
+                                        .insert(did_done.clone(), list.to_vec());
+                                    badge_done.set_text(&format_compact_cpu_pin_badge(
+                                        list, &topo, loc,
+                                    ));
+                                    badge_done.add_css_class("nyx-badge-accent");
+                                }
+                                None => {
+                                    cpu_prefs_done.borrow_mut().remove(&did_done);
+                                    badge_done.set_text(tr(loc, "自动调度", "Auto"));
+                                    badge_done.remove_css_class("nyx-badge-accent");
+                                }
                             }
-                            None => {
-                                cpu_prefs_done.borrow_mut().remove(&did_done);
-                                badge_done.set_text(tr(loc, "自动调度", "Auto"));
-                                badge_done.remove_css_class("nyx-badge-accent");
-                            }
+                            drop(topo);
+                            sync_done();
+                            let preset_lbl = cpu_preset_label(t_kind, loc);
+                            let msg = match (live_procs, live_failed, loc) {
+                                (n, f, UiLocale::ZhCn) if f > 0 => format!(
+                                    "已保存 {title_done} 核心策略为{preset_lbl}（成功 {n} 个进程，{f} 个未能实时调整）"
+                                ),
+                                (n, _, UiLocale::ZhCn) if n > 0 => format!(
+                                    "已保存 {title_done} 核心策略为{preset_lbl}（已实时作用于 {n} 个进程）"
+                                ),
+                                (_, _, UiLocale::ZhCn) => {
+                                    format!("已保存 {title_done} 核心策略为{preset_lbl}")
+                                }
+                                (n, f, UiLocale::EnUs) if f > 0 => format!(
+                                    "Saved CPU affinity for {title_done}: {preset_lbl} ({n} applied, {f} could not be updated)"
+                                ),
+                                (n, _, UiLocale::EnUs) if n > 0 => format!(
+                                    "Saved CPU affinity for {title_done}: {preset_lbl} (applied to {n} live processes)"
+                                ),
+                                (_, _, UiLocale::EnUs) => {
+                                    format!("Saved CPU affinity for {title_done}: {preset_lbl}")
+                                }
+                            };
+                            coord_done.toast(&msg);
                         }
-                        sync_done();
-                        let preset_lbl = cpu_preset_label(t_kind, loc);
-                        let msg = match (live_procs, loc) {
-                            (n, UiLocale::ZhCn) if n > 0 => format!(
-                                "已保存 {title_done} 核心策略为{preset_lbl}（已实时作用于 {n} 个进程）"
-                            ),
-                            (_, UiLocale::ZhCn) => {
-                                format!("已保存 {title_done} 核心策略为{preset_lbl}")
+                        Err(err) => {
+                            // Roll back optimistic preset pill highlight on cancel or failure.
+                            for (k, _, bv) in all_rb.borrow().iter() {
+                                set_pill_active(bv, prev_kind == Some(*k));
                             }
-                            (n, UiLocale::EnUs) if n > 0 => format!(
-                                "Saved CPU affinity for {title_done}: {preset_lbl} (applied to {n} live processes)"
-                            ),
-                            (_, UiLocale::EnUs) => {
-                                format!("Saved CPU affinity for {title_done}: {preset_lbl}")
-                            }
-                        };
-                        coord_done.toast(&msg);
-                    }
-                    Err(SystemOpsError::PermissionDenied(_)) => {
-                        coord_done.toast(tr(
-                            loc,
-                            "已取消 Polkit 授权，CPU 核心绑定未变更。",
-                            "Polkit authentication cancelled; CPU affinity unchanged.",
-                        ));
-                    }
-                    Err(err) => {
-                        let msg = match loc {
-                            UiLocale::ZhCn => format!("保存 CPU 核心绑定失败：{err}"),
-                            UiLocale::EnUs => format!("Failed saving CPU affinity: {err}"),
-                        };
-                        coord_done.toast(&msg);
+                            let msg = match err {
+                                SystemOpsError::PermissionDenied(_) => tr(
+                                    loc,
+                                    "已取消 Polkit 授权，CPU 核心绑定未变更。",
+                                    "Polkit authentication cancelled; CPU affinity unchanged.",
+                                )
+                                .to_string(),
+                                other => match loc {
+                                    UiLocale::ZhCn => format!("保存 CPU 核心绑定失败：{other}"),
+                                    UiLocale::EnUs => {
+                                        format!("Failed saving CPU affinity: {other}")
+                                    }
+                                },
+                            };
+                            coord_done.toast(&msg);
+                        }
                     }
                 },
             );
@@ -1516,6 +1635,9 @@ fn populate_autostart_tab(
             .active(entry.enabled)
             .valign(gtk4::Align::Center)
             .build();
+        sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+            title_lbl.upcast_ref(),
+        ])]);
         set_pointer(&sw);
         if rt.read_only_mode {
             sw.set_sensitive(false);
@@ -1630,6 +1752,7 @@ fn populate_arch_packages_tab(
     summary_lbl: &gtk4::Label,
     expand_btn: &gtk4::Button,
     shared: &AppControlShared,
+    hooks: &DomainSyncHooks,
     state: &BrowserRenderState<'_>,
     rt: &StudioRuntime,
     coord: &DomainCoordinator,
@@ -1767,7 +1890,7 @@ fn populate_arch_packages_tab(
         row.append(&col);
 
         let origin_badge = if pkg.foreign {
-            let b = gtk4::Label::new(Some("AUR"));
+            let b = gtk4::Label::new(Some(tr(locale, "外部 / AUR", "Foreign / AUR")));
             b.add_css_class("nyx-badge");
             b.add_css_class("nyx-badge-accent");
             b
@@ -1796,10 +1919,18 @@ fn populate_arch_packages_tab(
             row.append(&sz_badge);
         }
 
+        let protected = is_protected_core_package(&pkg.name);
         let uninstall_btn = make_pill_button(tr(locale, "卸载", "Uninstall"), false);
         if rt.read_only_mode {
             uninstall_btn.set_sensitive(false);
             uninstall_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
+        } else if protected {
+            uninstall_btn.set_sensitive(false);
+            uninstall_btn.set_tooltip_text(Some(tr(
+                locale,
+                "核心系统软件包已受保护，不可在此卸载。",
+                "Protected core system package cannot be uninstalled here.",
+            )));
         } else {
             uninstall_btn.set_tooltip_text(Some(tr(
                 locale,
@@ -1811,8 +1942,18 @@ fn populate_arch_packages_tab(
         let pkg_owned = pkg.name.clone();
         let rt_c = rt.clone();
         let coord_c = coord.clone();
+        let shared_c = shared.clone();
+        let hooks_c = hooks.clone();
         uninstall_btn.connect_clicked(move |btn| {
             if rt_c.read_only_mode {
+                return;
+            }
+            if is_protected_core_package(&pkg_owned) {
+                coord_c.toast(tr(
+                    locale,
+                    "核心系统软件包已受保护，禁止在此卸载。",
+                    "Protected core system package cannot be uninstalled here.",
+                ));
                 return;
             }
             let heading = match locale {
@@ -1821,8 +1962,8 @@ fn populate_arch_packages_tab(
             };
             let body = match locale {
                 UiLocale::ZhCn => format!(
-                    "将打开外部终端安全卸载 {}（不会自动级联删除其他软件依赖），请在终端内核对后输入密码确认。",
-                    pkg_owned
+                    "将打开外部终端安全卸载 {}（运行 sudo pacman -Rn -- {}，不会自动级联删除其他软件依赖），请在终端内核对后输入密码确认。",
+                    pkg_owned, pkg_owned
                 ),
                 UiLocale::EnUs => format!(
                     "Opens an interactive terminal running sudo pacman -Rn -- {} so you can review and confirm removal safely.",
@@ -1830,14 +1971,17 @@ fn populate_arch_packages_tab(
                 ),
             };
             let pkg_run = pkg_owned.clone();
+            let rt_run = rt_c.clone();
             let coord_run = coord_c.clone();
+            let shared_run = shared_c.clone();
+            let hooks_run = hooks_c.clone();
             confirm_destructive(
                 Some(btn),
                 &heading,
                 &body,
                 tr(locale, "打开终端卸载", "Open Terminal"),
                 move || {
-                    spawn_terminal_command(
+                    spawn_terminal_command_with_refresh(
                         build_terminal_uninstall_command(&[pkg_run.as_str()]),
                         tr(
                             locale,
@@ -1855,7 +1999,10 @@ fn populate_arch_packages_tab(
                             "No supported terminal emulator found or invalid package name.",
                         ),
                         None,
+                        &rt_run,
                         &coord_run,
+                        &shared_run,
+                        &hooks_run,
                         locale,
                     );
                 },

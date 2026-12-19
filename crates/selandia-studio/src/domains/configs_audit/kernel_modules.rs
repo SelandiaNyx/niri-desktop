@@ -30,13 +30,16 @@ use selandia_sys::{
     KernelModuleState, KernelModulesSnapshot, KernelTunablesSnapshot, LoadedKernelModule,
     SystemOpsError, UserEnvEntry, apply_modprobe_blacklist_via_polkit,
     apply_modules_load_via_polkit, apply_pacman_options_via_polkit, apply_thp_mode_via_polkit,
-    apply_vm_tunables_via_polkit, curated_user_env_presets, is_critical_protected_module,
-    load_user_env_vars, probe_kernel_modules, probe_kernel_tunables, save_user_env_vars,
-    validate_blacklist_module_name, validate_env_value, validate_kernel_module_name,
-    validate_posix_env_key,
+    apply_vm_tunables_via_polkit, curated_user_env_presets, default_user_env_dropin_path,
+    is_critical_protected_module, load_user_env_vars, probe_kernel_modules, probe_kernel_tunables,
+    save_user_env_vars, validate_blacklist_module_name, validate_env_value,
+    validate_kernel_module_name, validate_posix_env_key,
 };
 
-use super::{ConfigsAuditHooks, VoidSyncHook};
+use super::{
+    ConfigsAuditHooks, PolkitOpError, VoidSyncHook, classify_polkit_error,
+    set_flow_children_unfocusable,
+};
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_section_card, clear_box_children, confirm_destructive,
     configure_ellipsize, make_pill_button, score_search_match, set_badge_state, set_pill_active,
@@ -47,7 +50,34 @@ use crate::runtime::StudioRuntime;
 
 const MAX_RENDERED_MODULES: usize = 120;
 
-type ApplyModuleListFn = Rc<dyn Fn(&gtk4::Widget, Vec<String>, String)>;
+type ApplyModuleListFn =
+    Rc<dyn Fn(&gtk4::Widget, Vec<String>, String, Option<glib::WeakRef<gtk4::Entry>>)>;
+
+fn thp_mode_label(mode: &str, loc: UiLocale) -> &'static str {
+    match mode {
+        "madvise" => tr(loc, "按需推荐", "madvise"),
+        "always" => tr(loc, "全局常开", "always"),
+        "never" => tr(loc, "已关闭", "never"),
+        _ => tr(loc, "未知", "unknown"),
+    }
+}
+
+/// Build the THP confirmation message naming the actual selected mode alongside `THP_TMPFILES_PATH`
+/// (which is the single fixed tmpfiles drop-in written by `selandia-sys` for all three modes).
+fn format_thp_confirm_body(mode: &str, loc: UiLocale) -> String {
+    let label = thp_mode_label(mode, loc);
+    if loc.is_zh() {
+        format!(
+            "将向 {} 写入透明大页“{label}”策略并立即刷新生效，系统会先自动备份原有配置。是否继续？",
+            selandia_sys::THP_TMPFILES_PATH
+        )
+    } else {
+        format!(
+            "Write THP mode \"{mode}\" to {} and apply Transparent Huge Pages policy immediately via Polkit? A backup will be saved first.",
+            selandia_sys::THP_TMPFILES_PATH
+        )
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModuleSortMode {
@@ -133,7 +163,6 @@ pub(super) fn build_kernel_tunables_card(
     loc: UiLocale,
 ) -> gtk4::Box {
     let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
-    let initial_tunables = probe_kernel_tunables();
 
     let (tune_card, tune_hdr, tune_body) = build_section_card(
         tr(loc, "内核与系统核心调优", "Kernel & System Tunables"),
@@ -144,24 +173,22 @@ pub(super) fn build_kernel_tunables_card(
         )),
     );
 
-    let (init_thp_txt, init_thp_kind) = thp_badge_copy(&initial_tunables.thp_enabled, loc);
-    let thp_header_badge = gtk4::Label::new(Some(init_thp_txt));
+    let thp_header_badge = gtk4::Label::new(Some(tr(loc, "扫描中…", "Scanning...")));
     thp_header_badge.add_css_class("nyx-badge");
-    set_badge_state(&thp_header_badge, init_thp_kind, init_thp_txt);
     tune_hdr.append(&thp_header_badge);
 
     let tunables_status_lbl = gtk4::Label::new(Some(tr(
         loc,
-        "已实时读取当前内核参数与 Pacman 配置，所有改动支持在配置编辑器随时撤销。",
-        "Live kernel parameters and /etc/pacman.conf loaded. All changes create local backups for undo.",
+        "正在后台读取当前内核参数与 Pacman 配置…",
+        "Reading live kernel parameters and /etc/pacman.conf in the background...",
     )));
     tunables_status_lbl.add_css_class("nyx-caption");
     tunables_status_lbl.set_halign(gtk4::Align::Start);
     tunables_status_lbl.set_wrap(true);
     tunables_status_lbl.set_xalign(0.0);
 
-    // Row 1: Transparent Huge Pages (THP)
-    let thp_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    // Row 1: Transparent Huge Pages (THP) — stacked cleanly with wrapping FlowBox for 880px `en_US`.
+    let thp_row = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     thp_row.add_css_class("nyx-stream-row");
     thp_row.set_hexpand(true);
 
@@ -182,33 +209,30 @@ pub(super) fn build_kernel_tunables_card(
     thp_col.append(&thp_title);
     thp_col.append(&thp_desc);
 
-    let thp_btn_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    thp_btn_box.set_valign(gtk4::Align::Center);
-    let btn_thp_madvise = make_pill_button(
-        tr(loc, "按需推荐", "On-Demand (madvise)"),
-        initial_tunables.thp_enabled == "madvise",
-    );
-    let btn_thp_always = make_pill_button(
-        tr(loc, "全局常开", "Always"),
-        initial_tunables.thp_enabled == "always",
-    );
-    let btn_thp_never = make_pill_button(
-        tr(loc, "已关闭", "Disabled"),
-        initial_tunables.thp_enabled == "never",
-    );
+    let thp_btn_flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .row_spacing(6)
+        .column_spacing(6)
+        .max_children_per_line(6)
+        .hexpand(true)
+        .build();
+    let btn_thp_madvise = make_pill_button(tr(loc, "按需推荐", "On-Demand (madvise)"), false);
+    let btn_thp_always = make_pill_button(tr(loc, "全局常开", "Always"), false);
+    let btn_thp_never = make_pill_button(tr(loc, "已关闭", "Disabled"), false);
     for b in [&btn_thp_madvise, &btn_thp_always, &btn_thp_never] {
+        b.set_sensitive(false);
         if runtime.read_only_mode {
-            b.set_sensitive(false);
             b.set_tooltip_text(Some(ro_tip));
         }
-        thp_btn_box.append(b);
+        thp_btn_flow.insert(b, -1);
     }
+    set_flow_children_unfocusable(&thp_btn_flow);
     thp_row.append(&thp_col);
-    thp_row.append(&thp_btn_box);
+    thp_row.append(&thp_btn_flow);
     tune_body.append(&thp_row);
 
     // Row 2: Memory & Game Mapping Presets (`vm.swappiness` & `vm.max_map_count`)
-    let vm_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    let vm_row = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     vm_row.add_css_class("nyx-stream-row");
     vm_row.set_hexpand(true);
 
@@ -221,7 +245,11 @@ pub(super) fn build_kernel_tunables_card(
     )));
     vm_title.add_css_class("nyx-nav-title");
     vm_title.set_halign(gtk4::Align::Start);
-    let vm_readout_lbl = gtk4::Label::new(Some(&format_vm_readout(&initial_tunables, loc)));
+    let vm_readout_lbl = gtk4::Label::new(Some(tr(
+        loc,
+        "正在读取当前内存映射参数…",
+        "Reading active VM mapping parameters...",
+    )));
     vm_readout_lbl.add_css_class("nyx-caption");
     vm_readout_lbl.add_css_class("nyx-tabular");
     vm_readout_lbl.set_halign(gtk4::Align::Start);
@@ -230,18 +258,15 @@ pub(super) fn build_kernel_tunables_card(
     vm_col.append(&vm_title);
     vm_col.append(&vm_readout_lbl);
 
-    let is_gaming_vm = initial_tunables.vm_max_map_count.is_some_and(|v| v >= 1_048_576)
-        && initial_tunables.vm_swappiness == Some(60)
-        && initial_tunables
-            .vm_vfs_cache_pressure
-            .is_some_and(|v| v <= 50);
-    let is_balanced_vm = initial_tunables.vm_swappiness == Some(60)
-        && initial_tunables.vm_max_map_count == Some(262_144);
-
-    let vm_btn_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    vm_btn_box.set_valign(gtk4::Align::Center);
-    let btn_vm_balanced = make_pill_button(tr(loc, "均衡默认", "Balanced Default"), is_balanced_vm);
-    let btn_vm_gaming = make_pill_button(tr(loc, "游戏高映射", "Gaming High-Map"), is_gaming_vm);
+    let vm_btn_flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .row_spacing(6)
+        .column_spacing(6)
+        .max_children_per_line(6)
+        .hexpand(true)
+        .build();
+    let btn_vm_balanced = make_pill_button(tr(loc, "均衡默认", "Balanced Default"), false);
+    let btn_vm_gaming = make_pill_button(tr(loc, "游戏高映射", "Gaming High-Map"), false);
     btn_vm_balanced.set_tooltip_text(Some(tr(
         loc,
         "vm.swappiness=60，vm.max_map_count=262144，vm.vfs_cache_pressure=100",
@@ -253,18 +278,19 @@ pub(super) fn build_kernel_tunables_card(
         "vm.swappiness=60, vm.max_map_count=1048576, vm.vfs_cache_pressure=50",
     )));
     for b in [&btn_vm_balanced, &btn_vm_gaming] {
+        b.set_sensitive(false);
         if runtime.read_only_mode {
-            b.set_sensitive(false);
             b.set_tooltip_text(Some(ro_tip));
         }
-        vm_btn_box.append(b);
+        vm_btn_flow.insert(b, -1);
     }
+    set_flow_children_unfocusable(&vm_btn_flow);
     vm_row.append(&vm_col);
-    vm_row.append(&vm_btn_box);
+    vm_row.append(&vm_btn_flow);
     tune_body.append(&vm_row);
 
     // Row 3: Pacman ParallelDownloads & Color
-    let pac_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    let pac_row = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     pac_row.add_css_class("nyx-stream-row");
     pac_row.set_hexpand(true);
 
@@ -289,17 +315,18 @@ pub(super) fn build_kernel_tunables_card(
     pac_col.append(&pac_title);
     pac_col.append(&pac_desc);
 
-    let pac_ctrl_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    pac_ctrl_box.set_valign(gtk4::Align::Center);
-    let init_pd = initial_tunables
-        .pacman_parallel_downloads
-        .unwrap_or(5)
-        .clamp(1, 32);
-    let btn_pd_5 = make_pill_button("5", init_pd == 5);
-    let btn_pd_8 = make_pill_button("8", init_pd == 8);
-    let btn_pd_10 = make_pill_button("10", init_pd == 10);
+    let pac_ctrl_flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .row_spacing(6)
+        .column_spacing(6)
+        .max_children_per_line(10)
+        .hexpand(true)
+        .build();
+    let btn_pd_5 = make_pill_button("5", false);
+    let btn_pd_8 = make_pill_button("8", false);
+    let btn_pd_10 = make_pill_button("10", false);
     let pd_spin = gtk4::SpinButton::with_range(1.0, 32.0, 1.0);
-    pd_spin.set_value(f64::from(init_pd));
+    pd_spin.set_value(5.0);
     pd_spin.set_digits(0);
     pd_spin.add_css_class("nyx-tabular");
     pd_spin.set_width_chars(3);
@@ -309,10 +336,11 @@ pub(super) fn build_kernel_tunables_card(
         "Pacman parallel downloads",
     ))]);
 
+    let color_wrap = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    color_wrap.set_valign(gtk4::Align::Center);
     let pac_color_lbl = gtk4::Label::new(Some(tr(loc, "彩色输出", "Color")));
     pac_color_lbl.add_css_class("nyx-caption");
     let pac_color_switch = gtk4::Switch::new();
-    pac_color_switch.set_active(initial_tunables.pacman_color_enabled);
     pac_color_switch.set_valign(gtk4::Align::Center);
     pac_color_switch.update_property(&[gtk4::accessible::Property::Label(tr(
         loc,
@@ -320,29 +348,60 @@ pub(super) fn build_kernel_tunables_card(
         "Enable Pacman color output",
     ))]);
     set_pointer(&pac_color_switch);
+    color_wrap.append(&pac_color_lbl);
+    color_wrap.append(&pac_color_switch);
 
     let btn_apply_pac = make_pill_button(tr(loc, "应用设置", "Apply"), true);
-    if runtime.read_only_mode {
-        for b in [&btn_pd_5, &btn_pd_8, &btn_pd_10, &btn_apply_pac] {
-            b.set_sensitive(false);
+    for b in [&btn_pd_5, &btn_pd_8, &btn_pd_10, &btn_apply_pac] {
+        b.set_sensitive(false);
+        if runtime.read_only_mode {
             b.set_tooltip_text(Some(ro_tip));
         }
-        pd_spin.set_sensitive(false);
-        pac_color_switch.set_sensitive(false);
     }
+    pd_spin.set_sensitive(false);
+    pac_color_switch.set_sensitive(false);
 
-    pac_ctrl_box.append(&btn_pd_5);
-    pac_ctrl_box.append(&btn_pd_8);
-    pac_ctrl_box.append(&btn_pd_10);
-    pac_ctrl_box.append(&pd_spin);
-    pac_ctrl_box.append(&pac_color_lbl);
-    pac_ctrl_box.append(&pac_color_switch);
-    pac_ctrl_box.append(&btn_apply_pac);
+    pac_ctrl_flow.insert(&btn_pd_5, -1);
+    pac_ctrl_flow.insert(&btn_pd_8, -1);
+    pac_ctrl_flow.insert(&btn_pd_10, -1);
+    pac_ctrl_flow.insert(&pd_spin, -1);
+    pac_ctrl_flow.insert(&color_wrap, -1);
+    pac_ctrl_flow.insert(&btn_apply_pac, -1);
+    set_flow_children_unfocusable(&pac_ctrl_flow);
 
     pac_row.append(&pac_col);
-    pac_row.append(&pac_ctrl_box);
+    pac_row.append(&pac_ctrl_flow);
     tune_body.append(&pac_row);
     tune_body.append(&tunables_status_lbl);
+
+    let op_busy = Rc::new(Cell::new(false));
+    let probed_once = Rc::new(Cell::new(false));
+    let sync_controls_sensitivity: Rc<dyn Fn()> = {
+        let ro = runtime.read_only_mode;
+        let busy_r = Rc::clone(&op_busy);
+        let probed_r = Rc::clone(&probed_once);
+        let controls_btns = vec![
+            btn_thp_madvise.clone(),
+            btn_thp_always.clone(),
+            btn_thp_never.clone(),
+            btn_vm_balanced.clone(),
+            btn_vm_gaming.clone(),
+            btn_pd_5.clone(),
+            btn_pd_8.clone(),
+            btn_pd_10.clone(),
+            btn_apply_pac.clone(),
+        ];
+        let sp = pd_spin.clone();
+        let sw = pac_color_switch.clone();
+        Rc::new(move || {
+            let enabled = !ro && probed_r.get() && !busy_r.get();
+            for b in &controls_btns {
+                b.set_sensitive(enabled);
+            }
+            sp.set_sensitive(enabled);
+            sw.set_sensitive(enabled);
+        })
+    };
 
     let sync_tunables_ui: Rc<dyn Fn(&KernelTunablesSnapshot)> = {
         let thp_b = thp_header_badge.clone();
@@ -368,7 +427,9 @@ pub(super) fn build_kernel_tunables_card(
             vm_lbl.set_text(&format_vm_readout(snap, loc));
             let is_g = snap.vm_max_map_count.is_some_and(|v| v >= 1_048_576)
                 && snap.vm_swappiness == Some(60)
-                && snap.vm_vfs_cache_pressure.is_some_and(|v| v <= 50);
+                && snap
+                    .vm_vfs_cache_pressure
+                    .is_some_and(|v| v <= 50);
             let is_b = snap.vm_swappiness == Some(60) && snap.vm_max_map_count == Some(262_144);
             set_pill_active(&b_bal, is_b);
             set_pill_active(&b_gam, is_g);
@@ -382,6 +443,47 @@ pub(super) fn build_kernel_tunables_card(
         })
     };
     *hooks.sync_tunables.borrow_mut() = Some(Rc::clone(&sync_tunables_ui));
+
+    // Perform initial `probe_kernel_tunables()` off the GTK main thread.
+    {
+        let sync_init = Rc::clone(&sync_tunables_ui);
+        let probed_init = Rc::clone(&probed_once);
+        let sens_init = Rc::clone(&sync_controls_sensitivity);
+        let st_init = tunables_status_lbl.clone();
+        let hdr_init = thp_header_badge.clone();
+        let vm_init = vm_readout_lbl;
+        coord.spawn_scoped(
+            runtime,
+            async move {
+                tokio::task::spawn_blocking(probe_kernel_tunables)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            move |res| match res {
+                Ok(snap) => {
+                    probed_init.set(true);
+                    sync_init(&snap);
+                    sens_init();
+                    st_init.remove_css_class("error");
+                    st_init.set_text(tr(
+                        loc,
+                        "已实时读取当前内核参数与 Pacman 配置，所有改动支持在配置编辑器随时撤销。",
+                        "Live kernel parameters and /etc/pacman.conf loaded. All changes create local backups for undo.",
+                    ));
+                }
+                Err(err) => {
+                    set_badge_state(&hdr_init, BadgeKind::Err, tr(loc, "读取失败", "Probe Failed"));
+                    st_init.add_css_class("error");
+                    let msg = match loc {
+                        UiLocale::ZhCn => format!("读取当前内核调优参数失败：{err}"),
+                        UiLocale::EnUs => format!("Failed probing kernel tunables: {err}"),
+                    };
+                    vm_init.set_text(&msg);
+                    st_init.set_text(&msg);
+                }
+            },
+        );
+    }
 
     for (target_pd, btn) in [(5_u32, &btn_pd_5), (8_u32, &btn_pd_8), (10_u32, &btn_pd_10)] {
         let sp = pd_spin.clone();
@@ -401,7 +503,7 @@ pub(super) fn build_kernel_tunables_card(
         });
     }
 
-    // Wire THP buttons
+    // Wire THP buttons with shared `op_busy` guard
     for (mode, btn) in [
         ("madvise", btn_thp_madvise),
         ("always", btn_thp_always),
@@ -410,43 +512,47 @@ pub(super) fn build_kernel_tunables_card(
         let rt = runtime.clone();
         let coord_t = coord.clone();
         let sync_fn = Rc::clone(&sync_tunables_ui);
+        let sens_t = Rc::clone(&sync_controls_sensitivity);
+        let busy_t = Rc::clone(&op_busy);
         let hooks_t = hooks.clone();
         let st_lbl = tunables_status_lbl.clone();
         let hdr_b = thp_header_badge.clone();
         btn.connect_clicked(move |b| {
-            if rt.read_only_mode {
+            if rt.read_only_mode || busy_t.get() {
                 return;
             }
             let mode_owned = mode.to_string();
             let rt_c = rt.clone();
             let coord_c = coord_t.clone();
             let sync_c = Rc::clone(&sync_fn);
+            let sens_c = Rc::clone(&sens_t);
+            let busy_c = Rc::clone(&busy_t);
             let hooks_c = hooks_t.clone();
             let st_c = st_lbl.clone();
             let hdr_c = hdr_b.clone();
-            let b_w = b.clone();
-            let body = tr(
-                loc,
-                "将写入 /etc/tmpfiles.d/99-selandia-thp-madvise.conf 并立即刷新内核透明大页模式，系统会先自动备份原有配置。是否继续？",
-                "Write /etc/tmpfiles.d/99-selandia-thp-madvise.conf and apply Transparent Huge Pages policy immediately via Polkit? A backup will be saved first.",
-            );
+            let body = format_thp_confirm_body(&mode_owned, loc);
             confirm_destructive(
                 Some(b),
                 tr(loc, "应用透明大页策略", "Apply THP Policy"),
-                body,
+                &body,
                 tr(loc, "鉴权并应用", "Authorize & Apply"),
                 move || {
-                    b_w.set_sensitive(false);
+                    if busy_c.get() {
+                        return;
+                    }
+                    busy_c.set(true);
+                    sens_c();
                     st_c.remove_css_class("error");
                     st_c.set_text(tr(
                         loc,
                         "正在请求管理员鉴权并更新透明大页配置…",
                         "Requesting Polkit authorization to apply THP policy...",
                     ));
-                    let b_done = b_w.clone();
                     let st_done = st_c.clone();
                     let coord_done = coord_c.clone();
                     let sync_done = Rc::clone(&sync_c);
+                    let sens_done = Rc::clone(&sens_c);
+                    let busy_done = Rc::clone(&busy_c);
                     let hooks_done = hooks_c.clone();
                     let hdr_done = hdr_c.clone();
                     coord_c.spawn_scoped(
@@ -454,17 +560,20 @@ pub(super) fn build_kernel_tunables_card(
                         async move {
                             let res = apply_thp_mode_via_polkit(&mode_owned)
                                 .await
-                                .map_err(|e| matches!(e, SystemOpsError::PermissionDenied(_)));
-                            let snap = tokio::task::spawn_blocking(probe_kernel_tunables)
+                                .map_err(classify_polkit_error);
+                            let snap_res = tokio::task::spawn_blocking(probe_kernel_tunables)
                                 .await
-                                .unwrap_or_default();
-                            (res, snap)
+                                .ok();
+                            (res, snap_res)
                         },
-                        move |(res, snap)| {
-                            b_done.set_sensitive(!rt_c.read_only_mode);
-                            sync_done(&snap);
-                            let (bt, bk) = thp_badge_copy(&snap.thp_enabled, loc);
-                            set_badge_state(&hdr_done, bk, bt);
+                        move |(res, snap_opt)| {
+                            busy_done.set(false);
+                            sens_done();
+                            if let Some(ref snap) = snap_opt {
+                                sync_done(snap);
+                                let (bt, bk) = thp_badge_copy(&snap.thp_enabled, loc);
+                                set_badge_state(&hdr_done, bk, bt);
+                            }
                             match res {
                                 Ok(()) => {
                                     hooks_done.trigger_refresh_editor_catalog();
@@ -478,24 +587,30 @@ pub(super) fn build_kernel_tunables_card(
                                     st_done.set_text(msg);
                                     coord_done.toast(msg);
                                 }
-                                Err(true) => {
-                                    let msg = tr(
-                                        loc,
-                                        "已取消管理员鉴权，透明大页配置保持不变。",
-                                        "Polkit authorization cancelled; THP configuration unchanged.",
-                                    );
-                                    st_done.set_text(msg);
-                                    coord_done.toast(msg);
+                                Err(PolkitOpError::CancelledOrDenied(detail)) => {
+                                    let msg = match loc {
+                                        UiLocale::ZhCn => format!(
+                                            "已取消管理员鉴权或受安全限制，透明大页配置保持不变：{detail}"
+                                        ),
+                                        UiLocale::EnUs => format!(
+                                            "Polkit cancelled or denied; THP configuration unchanged: {detail}"
+                                        ),
+                                    };
+                                    st_done.set_text(&msg);
+                                    coord_done.toast(&msg);
                                 }
-                                Err(false) => {
+                                Err(PolkitOpError::Failed(detail)) => {
                                     st_done.add_css_class("error");
-                                    let msg = tr(
-                                        loc,
-                                        "应用透明大页策略失败，请检查系统日志或鉴权状态。",
-                                        "Failed applying Transparent Huge Pages policy.",
-                                    );
-                                    st_done.set_text(msg);
-                                    coord_done.toast(msg);
+                                    let msg = match loc {
+                                        UiLocale::ZhCn => {
+                                            format!("应用透明大页策略失败：{detail}")
+                                        }
+                                        UiLocale::EnUs => {
+                                            format!("Failed applying THP policy: {detail}")
+                                        }
+                                    };
+                                    st_done.set_text(&msg);
+                                    coord_done.toast(&msg);
                                 }
                             }
                         },
@@ -505,7 +620,7 @@ pub(super) fn build_kernel_tunables_card(
         });
     }
 
-    // Wire VM presets
+    // Wire VM presets with shared `op_busy` guard
     let vm_presets = [
         (
             btn_vm_balanced,
@@ -534,35 +649,43 @@ pub(super) fn build_kernel_tunables_card(
         let rt = runtime.clone();
         let coord_v = coord.clone();
         let sync_fn = Rc::clone(&sync_tunables_ui);
+        let sens_v = Rc::clone(&sync_controls_sensitivity);
+        let busy_v = Rc::clone(&op_busy);
         let hooks_v = hooks.clone();
         let st_lbl = tunables_status_lbl.clone();
         btn.connect_clicked(move |b| {
-            if rt.read_only_mode {
+            if rt.read_only_mode || busy_v.get() {
                 return;
             }
             let rt_c = rt.clone();
             let coord_c = coord_v.clone();
             let sync_c = Rc::clone(&sync_fn);
+            let sens_c = Rc::clone(&sens_v);
+            let busy_c = Rc::clone(&busy_v);
             let hooks_c = hooks_v.clone();
             let st_c = st_lbl.clone();
-            let b_w = b.clone();
             confirm_destructive(
                 Some(b),
                 tr(loc, "应用虚拟内存预设", "Apply VM Preset"),
                 body,
                 tr(loc, "鉴权并应用", "Authorize & Apply"),
                 move || {
-                    b_w.set_sensitive(false);
+                    if busy_c.get() {
+                        return;
+                    }
+                    busy_c.set(true);
+                    sens_c();
                     st_c.remove_css_class("error");
                     st_c.set_text(tr(
                         loc,
                         "正在请求管理员鉴权并加载内核内存参数…",
                         "Requesting Polkit authorization to load kernel VM tunables...",
                     ));
-                    let b_done = b_w.clone();
                     let st_done = st_c.clone();
                     let coord_done = coord_c.clone();
                     let sync_done = Rc::clone(&sync_c);
+                    let sens_done = Rc::clone(&sens_c);
+                    let busy_done = Rc::clone(&busy_c);
                     let hooks_done = hooks_c.clone();
                     coord_c.spawn_scoped(
                         &rt_c,
@@ -573,15 +696,18 @@ pub(super) fn build_kernel_tunables_card(
                                 vfs_pressure,
                             )
                             .await
-                            .map_err(|e| matches!(e, SystemOpsError::PermissionDenied(_)));
-                            let snap = tokio::task::spawn_blocking(probe_kernel_tunables)
+                            .map_err(classify_polkit_error);
+                            let snap_opt = tokio::task::spawn_blocking(probe_kernel_tunables)
                                 .await
-                                .unwrap_or_default();
-                            (res, snap)
+                                .ok();
+                            (res, snap_opt)
                         },
-                        move |(res, snap)| {
-                            b_done.set_sensitive(!rt_c.read_only_mode);
-                            sync_done(&snap);
+                        move |(res, snap_opt)| {
+                            busy_done.set(false);
+                            sens_done();
+                            if let Some(ref snap) = snap_opt {
+                                sync_done(snap);
+                            }
                             match res {
                                 Ok(()) => {
                                     hooks_done.trigger_refresh_editor_catalog();
@@ -595,24 +721,30 @@ pub(super) fn build_kernel_tunables_card(
                                     st_done.set_text(msg);
                                     coord_done.toast(msg);
                                 }
-                                Err(true) => {
-                                    let msg = tr(
-                                        loc,
-                                        "已取消管理员鉴权，内核内存参数保持不变。",
-                                        "Polkit authorization cancelled; VM tunables unchanged.",
-                                    );
-                                    st_done.set_text(msg);
-                                    coord_done.toast(msg);
+                                Err(PolkitOpError::CancelledOrDenied(detail)) => {
+                                    let msg = match loc {
+                                        UiLocale::ZhCn => format!(
+                                            "已取消管理员鉴权或受安全限制，内核内存参数保持不变：{detail}"
+                                        ),
+                                        UiLocale::EnUs => format!(
+                                            "Polkit cancelled or denied; VM tunables unchanged: {detail}"
+                                        ),
+                                    };
+                                    st_done.set_text(&msg);
+                                    coord_done.toast(&msg);
                                 }
-                                Err(false) => {
+                                Err(PolkitOpError::Failed(detail)) => {
                                     st_done.add_css_class("error");
-                                    let msg = tr(
-                                        loc,
-                                        "应用虚拟内存预设失败，请检查鉴权或参数范围。",
-                                        "Failed applying VM preset.",
-                                    );
-                                    st_done.set_text(msg);
-                                    coord_done.toast(msg);
+                                    let msg = match loc {
+                                        UiLocale::ZhCn => {
+                                            format!("应用虚拟内存预设失败：{detail}")
+                                        }
+                                        UiLocale::EnUs => {
+                                            format!("Failed applying VM preset: {detail}")
+                                        }
+                                    };
+                                    st_done.set_text(&msg);
+                                    coord_done.toast(&msg);
                                 }
                             }
                         },
@@ -622,17 +754,19 @@ pub(super) fn build_kernel_tunables_card(
         });
     }
 
-    // Wire Pacman apply button
+    // Wire Pacman apply button with shared `op_busy` guard
     {
         let rt = runtime.clone();
         let coord_p = coord.clone();
         let sync_fn = Rc::clone(&sync_tunables_ui);
+        let sens_p = sync_controls_sensitivity;
+        let busy_p = op_busy;
         let hooks_p = hooks.clone();
         let st_lbl = tunables_status_lbl;
         let sp_ref = pd_spin;
         let sw_ref = pac_color_switch;
         btn_apply_pac.connect_clicked(move |b| {
-            if rt.read_only_mode {
+            if rt.read_only_mode || busy_p.get() {
                 return;
             }
             let pd = (sp_ref.value().round() as i64).clamp(1, 32) as u32;
@@ -640,9 +774,10 @@ pub(super) fn build_kernel_tunables_card(
             let rt_c = rt.clone();
             let coord_c = coord_p.clone();
             let sync_c = Rc::clone(&sync_fn);
+            let sens_c = Rc::clone(&sens_p);
+            let busy_c = Rc::clone(&busy_p);
             let hooks_c = hooks_p.clone();
             let st_c = st_lbl.clone();
-            let b_w = b.clone();
             let body = if loc.is_zh() {
                 format!(
                     "将修改 /etc/pacman.conf（并行下载设为 {pd}，彩色输出设为{}），原有文件会自动备份并保留全部软件源与注释。是否继续？",
@@ -660,32 +795,40 @@ pub(super) fn build_kernel_tunables_card(
                 &body,
                 tr(loc, "鉴权并保存", "Authorize & Save"),
                 move || {
-                    b_w.set_sensitive(false);
+                    if busy_c.get() {
+                        return;
+                    }
+                    busy_c.set(true);
+                    sens_c();
                     st_c.remove_css_class("error");
                     st_c.set_text(tr(
                         loc,
                         "正在备份 /etc/pacman.conf 并请求管理员鉴权写入…",
                         "Backing up /etc/pacman.conf and requesting Polkit authorization...",
                     ));
-                    let b_done = b_w.clone();
                     let st_done = st_c.clone();
                     let coord_done = coord_c.clone();
                     let sync_done = Rc::clone(&sync_c);
+                    let sens_done = Rc::clone(&sens_c);
+                    let busy_done = Rc::clone(&busy_c);
                     let hooks_done = hooks_c.clone();
                     coord_c.spawn_scoped(
                         &rt_c,
                         async move {
                             let res = apply_pacman_options_via_polkit(pd, color)
                                 .await
-                                .map_err(|e| matches!(e, SystemOpsError::PermissionDenied(_)));
-                            let snap = tokio::task::spawn_blocking(probe_kernel_tunables)
+                                .map_err(classify_polkit_error);
+                            let snap_opt = tokio::task::spawn_blocking(probe_kernel_tunables)
                                 .await
-                                .unwrap_or_default();
-                            (res, snap)
+                                .ok();
+                            (res, snap_opt)
                         },
-                        move |(res, snap)| {
-                            b_done.set_sensitive(!rt_c.read_only_mode);
-                            sync_done(&snap);
+                        move |(res, snap_opt)| {
+                            busy_done.set(false);
+                            sens_done();
+                            if let Some(ref snap) = snap_opt {
+                                sync_done(snap);
+                            }
                             match res {
                                 Ok(()) => {
                                     hooks_done.trigger_refresh_editor_catalog();
@@ -699,24 +842,30 @@ pub(super) fn build_kernel_tunables_card(
                                     st_done.set_text(msg);
                                     coord_done.toast(msg);
                                 }
-                                Err(true) => {
-                                    let msg = tr(
-                                        loc,
-                                        "已取消管理员鉴权，/etc/pacman.conf 未改动。",
-                                        "Polkit authorization cancelled; /etc/pacman.conf untouched.",
-                                    );
-                                    st_done.set_text(msg);
-                                    coord_done.toast(msg);
+                                Err(PolkitOpError::CancelledOrDenied(detail)) => {
+                                    let msg = match loc {
+                                        UiLocale::ZhCn => format!(
+                                            "已取消管理员鉴权或受安全限制，/etc/pacman.conf 未改动：{detail}"
+                                        ),
+                                        UiLocale::EnUs => format!(
+                                            "Polkit cancelled or denied; /etc/pacman.conf untouched: {detail}"
+                                        ),
+                                    };
+                                    st_done.set_text(&msg);
+                                    coord_done.toast(&msg);
                                 }
-                                Err(false) => {
+                                Err(PolkitOpError::Failed(detail)) => {
                                     st_done.add_css_class("error");
-                                    let msg = tr(
-                                        loc,
-                                        "更新 /etc/pacman.conf 失败，请检查文件权限或鉴权。",
-                                        "Failed updating /etc/pacman.conf.",
-                                    );
-                                    st_done.set_text(msg);
-                                    coord_done.toast(msg);
+                                    let msg = match loc {
+                                        UiLocale::ZhCn => {
+                                            format!("更新 /etc/pacman.conf 失败：{detail}")
+                                        }
+                                        UiLocale::EnUs => {
+                                            format!("Failed updating /etc/pacman.conf: {detail}")
+                                        }
+                                    };
+                                    st_done.set_text(&msg);
+                                    coord_done.toast(&msg);
                                 }
                             }
                         },
@@ -760,12 +909,9 @@ pub(super) fn build_kernel_modules_card(
     // ------------------------------------------------------------------------
     // Section 1: Isolated Drop-In Policies (Boot Auto-Load & Safety-Guarded Blacklist)
     // ------------------------------------------------------------------------
-    let policy_grid = gtk4::Grid::builder()
-        .column_spacing(10)
-        .row_spacing(10)
-        .column_homogeneous(true)
-        .hexpand(true)
-        .build();
+    // Vertical stack so Auto-Load and Blacklist subcards keep full width at 880px in `en_US`.
+    let policy_stack = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    policy_stack.set_hexpand(true);
 
     // Auto-Load subcard
     let autoload_card = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
@@ -890,9 +1036,9 @@ pub(super) fn build_kernel_modules_card(
     blacklist_add_row.append(&btn_add_blacklist);
     blacklist_card.append(&blacklist_add_row);
 
-    policy_grid.attach(&autoload_card, 0, 0, 1, 1);
-    policy_grid.attach(&blacklist_card, 1, 0, 1, 1);
-    body.append(&policy_grid);
+    policy_stack.append(&autoload_card);
+    policy_stack.append(&blacklist_card);
+    body.append(&policy_stack);
 
     let kmod_status_lbl = gtk4::Label::new(Some(tr(
         loc,
@@ -918,6 +1064,7 @@ pub(super) fn build_kernel_modules_card(
         ))
         .hexpand(true)
         .build();
+    mod_search.set_search_delay(150);
     mod_search.update_property(&[gtk4::accessible::Property::Label(tr(
         loc,
         "搜索已加载内核模块",
@@ -963,6 +1110,8 @@ pub(super) fn build_kernel_modules_card(
     let sort_mode = Rc::new(Cell::new(ModuleSortMode::Name));
     let op_busy = Rc::new(Cell::new(false));
     let render_slot: VoidSyncHook = Rc::new(RefCell::new(None));
+    // Weak reference breaks `render_slot -> render_fn -> chips/rows -> apply_* -> r_slot`.
+    let weak_render_slot = Rc::downgrade(&render_slot);
 
     // Shared Polkit executors for autoload & blacklist mutations
     let apply_autoload_list: ApplyModuleListFn = {
@@ -972,95 +1121,123 @@ pub(super) fn build_kernel_modules_card(
         let busy_ref = Rc::clone(&op_busy);
         let st_lbl = kmod_status_lbl.clone();
         let hooks_a = hooks.clone();
-        let r_slot = Rc::clone(&render_slot);
+        let r_weak = weak_render_slot.clone();
 
-        Rc::new(move |anchor: &gtk4::Widget, next_list: Vec<String>, summary: String| {
-            if rt.read_only_mode || busy_ref.get() {
-                return;
-            }
-            let rt_c = rt.clone();
-            let coord_c = coord_a.clone();
-            let snap_c = Rc::clone(&snap_ref);
-            let busy_c = Rc::clone(&busy_ref);
-            let st_c = st_lbl.clone();
-            let hooks_c = hooks_a.clone();
-            let r_c = Rc::clone(&r_slot);
+        Rc::new(
+            move |anchor: &gtk4::Widget,
+                  next_list: Vec<String>,
+                  summary: String,
+                  clear_on_success: Option<glib::WeakRef<gtk4::Entry>>| {
+                if rt.read_only_mode || busy_ref.get() {
+                    return;
+                }
+                let rt_c = rt.clone();
+                let coord_c = coord_a.clone();
+                let snap_c = Rc::clone(&snap_ref);
+                let busy_c = Rc::clone(&busy_ref);
+                let st_c = st_lbl.clone();
+                let hooks_c = hooks_a.clone();
+                let r_c = r_weak.clone();
 
-            confirm_destructive(
-                Some(anchor),
-                tr(loc, "更新开机自动加载模块", "Update Boot Auto-Load Modules"),
-                &summary,
-                tr(loc, "鉴权并保存", "Authorize & Save"),
-                move || {
-                    busy_c.set(true);
-                    st_c.remove_css_class("error");
-                    st_c.set_text(tr(
-                        loc,
-                        "正在备份并请求管理员鉴权写入 /etc/modules-load.d/99-selandia-studio.conf…",
-                        "Backing up and requesting Polkit authorization to write /etc/modules-load.d/99-selandia-studio.conf...",
-                    ));
-                    let busy_done = Rc::clone(&busy_c);
-                    let snap_done = Rc::clone(&snap_c);
-                    let st_done = st_c.clone();
-                    let coord_done = coord_c.clone();
-                    let hooks_done = hooks_c.clone();
-                    let r_done = Rc::clone(&r_c);
+                confirm_destructive(
+                    Some(anchor),
+                    tr(loc, "更新开机自动加载模块", "Update Boot Auto-Load Modules"),
+                    &summary,
+                    tr(loc, "鉴权并保存", "Authorize & Save"),
+                    move || {
+                        if busy_c.get() {
+                            return;
+                        }
+                        busy_c.set(true);
+                        if let Some(slot_rc) = r_c.upgrade()
+                            && let Some(ref f) = *slot_rc.borrow()
+                        {
+                            f();
+                        }
+                        st_c.remove_css_class("error");
+                        st_c.set_text(tr(
+                            loc,
+                            "正在备份并请求管理员鉴权写入 /etc/modules-load.d/99-selandia-studio.conf…",
+                            "Backing up and requesting Polkit authorization to write /etc/modules-load.d/99-selandia-studio.conf...",
+                        ));
+                        let busy_done = Rc::clone(&busy_c);
+                        let snap_done = Rc::clone(&snap_c);
+                        let st_done = st_c.clone();
+                        let coord_done = coord_c.clone();
+                        let hooks_done = hooks_c.clone();
+                        let r_done = r_c.clone();
 
-                    coord_c.spawn_scoped(
-                        &rt_c,
-                        async move {
-                            let res = apply_modules_load_via_polkit(&next_list)
-                                .await
-                                .map_err(|e| matches!(e, SystemOpsError::PermissionDenied(_)));
-                            let refreshed = tokio::task::spawn_blocking(probe_kernel_modules)
-                                .await
-                                .unwrap_or_default();
-                            (res, refreshed)
-                        },
-                        move |(res, refreshed)| {
-                            busy_done.set(false);
-                            *snap_done.borrow_mut() = refreshed;
-                            if let Some(ref f) = *r_done.borrow() {
-                                f();
-                            }
-                            match res {
-                                Ok(()) => {
-                                    hooks_done.trigger_refresh_editor_catalog();
-                                    hooks_done.trigger_refresh_backup_archive();
-                                    st_done.remove_css_class("error");
-                                    let msg = tr(
-                                        loc,
-                                        "已保存开机自动加载模块配置。",
-                                        "Saved boot auto-load kernel modules configuration.",
-                                    );
-                                    st_done.set_text(msg);
-                                    coord_done.toast(msg);
+                        coord_c.spawn_scoped(
+                            &rt_c,
+                            async move {
+                                let res = apply_modules_load_via_polkit(&next_list)
+                                    .await
+                                    .map_err(classify_polkit_error);
+                                let refreshed = tokio::task::spawn_blocking(probe_kernel_modules)
+                                    .await
+                                    .ok();
+                                (res, refreshed)
+                            },
+                            move |(res, refreshed)| {
+                                busy_done.set(false);
+                                if let Some(snap) = refreshed {
+                                    *snap_done.borrow_mut() = snap;
                                 }
-                                Err(true) => {
-                                    let msg = tr(
-                                        loc,
-                                        "已取消管理员鉴权，开机自动加载配置未改动。",
-                                        "Polkit authorization cancelled; boot auto-load unchanged.",
-                                    );
-                                    st_done.set_text(msg);
-                                    coord_done.toast(msg);
+                                if let Some(slot_rc) = r_done.upgrade()
+                                    && let Some(ref f) = *slot_rc.borrow()
+                                {
+                                    f();
                                 }
-                                Err(false) => {
-                                    st_done.add_css_class("error");
-                                    let msg = tr(
-                                        loc,
-                                        "保存开机自动加载模块配置失败。",
-                                        "Failed saving boot auto-load modules configuration.",
-                                    );
-                                    st_done.set_text(msg);
-                                    coord_done.toast(msg);
+                                match res {
+                                    Ok(()) => {
+                                        if let Some(entry) =
+                                            clear_on_success.as_ref().and_then(glib::WeakRef::upgrade)
+                                        {
+                                            entry.set_text("");
+                                        }
+                                        hooks_done.trigger_refresh_editor_catalog();
+                                        hooks_done.trigger_refresh_backup_archive();
+                                        st_done.remove_css_class("error");
+                                        let msg = tr(
+                                            loc,
+                                            "已保存开机自动加载模块配置。",
+                                            "Saved boot auto-load kernel modules configuration.",
+                                        );
+                                        st_done.set_text(msg);
+                                        coord_done.toast(msg);
+                                    }
+                                    Err(PolkitOpError::CancelledOrDenied(detail)) => {
+                                        let msg = match loc {
+                                            UiLocale::ZhCn => format!(
+                                                "已取消管理员鉴权或受安全限制，开机自动加载配置未改动：{detail}"
+                                            ),
+                                            UiLocale::EnUs => format!(
+                                                "Polkit cancelled or denied; boot auto-load unchanged: {detail}"
+                                            ),
+                                        };
+                                        st_done.set_text(&msg);
+                                        coord_done.toast(&msg);
+                                    }
+                                    Err(PolkitOpError::Failed(detail)) => {
+                                        st_done.add_css_class("error");
+                                        let msg = match loc {
+                                            UiLocale::ZhCn => {
+                                                format!("保存开机自动加载模块配置失败：{detail}")
+                                            }
+                                            UiLocale::EnUs => {
+                                                format!("Failed saving boot auto-load config: {detail}")
+                                            }
+                                        };
+                                        st_done.set_text(&msg);
+                                        coord_done.toast(&msg);
+                                    }
                                 }
-                            }
-                        },
-                    );
-                },
-            );
-        })
+                            },
+                        );
+                    },
+                );
+            },
+        )
     };
 
     let apply_blacklist_list: ApplyModuleListFn = {
@@ -1070,121 +1247,155 @@ pub(super) fn build_kernel_modules_card(
         let busy_ref = Rc::clone(&op_busy);
         let st_lbl = kmod_status_lbl.clone();
         let hooks_b = hooks.clone();
-        let r_slot = Rc::clone(&render_slot);
+        let r_weak = weak_render_slot.clone();
 
-        Rc::new(move |anchor: &gtk4::Widget, next_list: Vec<String>, summary: String| {
-            if rt.read_only_mode || busy_ref.get() {
-                return;
-            }
-            if let Err(err) = selandia_sys::render_modprobe_blacklist_conf(&next_list) {
-                st_lbl.add_css_class("error");
-                let msg = match err {
-                    SystemOpsError::PermissionDenied(_) => tr(
-                        loc,
-                        "已拦截：核心引导、存储或输入设备模块受安全锁保护，禁止加入黑名单。",
-                        "Blocked: critical boot, storage, or input module cannot be blacklisted.",
-                    ),
-                    _ => tr(
-                        loc,
-                        "模块名称格式无效，仅允许字母、数字、下划线与连字符。",
-                        "Invalid kernel module name (only letters, digits, '_' and '-' allowed).",
-                    ),
-                };
-                st_lbl.set_text(msg);
-                coord_b.toast(msg);
-                return;
-            }
+        Rc::new(
+            move |anchor: &gtk4::Widget,
+                  next_list: Vec<String>,
+                  summary: String,
+                  clear_on_success: Option<glib::WeakRef<gtk4::Entry>>| {
+                if rt.read_only_mode || busy_ref.get() {
+                    return;
+                }
+                if let Err(err) = selandia_sys::render_modprobe_blacklist_conf(&next_list) {
+                    st_lbl.add_css_class("error");
+                    let msg = match err {
+                        SystemOpsError::PermissionDenied(_) => tr(
+                            loc,
+                            "已拦截：核心引导、存储或输入设备模块受安全锁保护，禁止加入黑名单。",
+                            "Blocked: critical boot, storage, or input module cannot be blacklisted.",
+                        ),
+                        _ => tr(
+                            loc,
+                            "模块名称格式无效，仅允许字母、数字、下划线与连字符。",
+                            "Invalid kernel module name (only letters, digits, '_' and '-' allowed).",
+                        ),
+                    };
+                    st_lbl.set_text(msg);
+                    coord_b.toast(msg);
+                    return;
+                }
 
-            let rt_c = rt.clone();
-            let coord_c = coord_b.clone();
-            let snap_c = Rc::clone(&snap_ref);
-            let busy_c = Rc::clone(&busy_ref);
-            let st_c = st_lbl.clone();
-            let hooks_c = hooks_b.clone();
-            let r_c = Rc::clone(&r_slot);
+                let rt_c = rt.clone();
+                let coord_c = coord_b.clone();
+                let snap_c = Rc::clone(&snap_ref);
+                let busy_c = Rc::clone(&busy_ref);
+                let st_c = st_lbl.clone();
+                let hooks_c = hooks_b.clone();
+                let r_c = r_weak.clone();
 
-            confirm_destructive(
-                Some(anchor),
-                tr(loc, "更新内核模块黑名单", "Update Kernel Module Blacklist"),
-                &summary,
-                tr(loc, "鉴权并保存", "Authorize & Save"),
-                move || {
-                    busy_c.set(true);
-                    st_c.remove_css_class("error");
-                    st_c.set_text(tr(
-                        loc,
-                        "正在备份并请求管理员鉴权写入 /etc/modprobe.d/99-selandia-blacklist.conf…",
-                        "Backing up and requesting Polkit authorization to write /etc/modprobe.d/99-selandia-blacklist.conf...",
-                    ));
-                    let busy_done = Rc::clone(&busy_c);
-                    let snap_done = Rc::clone(&snap_c);
-                    let st_done = st_c.clone();
-                    let coord_done = coord_c.clone();
-                    let hooks_done = hooks_c.clone();
-                    let r_done = Rc::clone(&r_c);
+                confirm_destructive(
+                    Some(anchor),
+                    tr(loc, "更新内核模块黑名单", "Update Kernel Module Blacklist"),
+                    &summary,
+                    tr(loc, "鉴权并保存", "Authorize & Save"),
+                    move || {
+                        if busy_c.get() {
+                            return;
+                        }
+                        busy_c.set(true);
+                        if let Some(slot_rc) = r_c.upgrade()
+                            && let Some(ref f) = *slot_rc.borrow()
+                        {
+                            f();
+                        }
+                        st_c.remove_css_class("error");
+                        st_c.set_text(tr(
+                            loc,
+                            "正在备份并请求管理员鉴权写入 /etc/modprobe.d/99-selandia-blacklist.conf…",
+                            "Backing up and requesting Polkit authorization to write /etc/modprobe.d/99-selandia-blacklist.conf...",
+                        ));
+                        let busy_done = Rc::clone(&busy_c);
+                        let snap_done = Rc::clone(&snap_c);
+                        let st_done = st_c.clone();
+                        let coord_done = coord_c.clone();
+                        let hooks_done = hooks_c.clone();
+                        let r_done = r_c.clone();
 
-                    coord_c.spawn_scoped(
-                        &rt_c,
-                        async move {
-                            let res = apply_modprobe_blacklist_via_polkit(&next_list)
-                                .await
-                                .map_err(|e| matches!(e, SystemOpsError::PermissionDenied(_)));
-                            let refreshed = tokio::task::spawn_blocking(probe_kernel_modules)
-                                .await
-                                .unwrap_or_default();
-                            (res, refreshed)
-                        },
-                        move |(res, refreshed)| {
-                            busy_done.set(false);
-                            *snap_done.borrow_mut() = refreshed;
-                            if let Some(ref f) = *r_done.borrow() {
-                                f();
-                            }
-                            match res {
-                                Ok(()) => {
-                                    hooks_done.trigger_refresh_editor_catalog();
-                                    hooks_done.trigger_refresh_backup_archive();
-                                    st_done.remove_css_class("error");
-                                    let msg = tr(
-                                        loc,
-                                        "已保存安全受控模块黑名单配置。",
-                                        "Saved protected kernel module blacklist configuration.",
-                                    );
-                                    st_done.set_text(msg);
-                                    coord_done.toast(msg);
+                        coord_c.spawn_scoped(
+                            &rt_c,
+                            async move {
+                                let res = apply_modprobe_blacklist_via_polkit(&next_list)
+                                    .await
+                                    .map_err(classify_polkit_error);
+                                let refreshed = tokio::task::spawn_blocking(probe_kernel_modules)
+                                    .await
+                                    .ok();
+                                (res, refreshed)
+                            },
+                            move |(res, refreshed)| {
+                                busy_done.set(false);
+                                if let Some(snap) = refreshed {
+                                    *snap_done.borrow_mut() = snap;
                                 }
-                                Err(true) => {
-                                    let msg = tr(
-                                        loc,
-                                        "已取消管理员鉴权，模块黑名单配置未改动。",
-                                        "Polkit authorization cancelled; blacklist unchanged.",
-                                    );
-                                    st_done.set_text(msg);
-                                    coord_done.toast(msg);
+                                if let Some(slot_rc) = r_done.upgrade()
+                                    && let Some(ref f) = *slot_rc.borrow()
+                                {
+                                    f();
                                 }
-                                Err(false) => {
-                                    st_done.add_css_class("error");
-                                    let msg = tr(
-                                        loc,
-                                        "保存内核模块黑名单失败。",
-                                        "Failed saving kernel module blacklist.",
-                                    );
-                                    st_done.set_text(msg);
-                                    coord_done.toast(msg);
+                                match res {
+                                    Ok(()) => {
+                                        if let Some(entry) =
+                                            clear_on_success.as_ref().and_then(glib::WeakRef::upgrade)
+                                        {
+                                            entry.set_text("");
+                                        }
+                                        hooks_done.trigger_refresh_editor_catalog();
+                                        hooks_done.trigger_refresh_backup_archive();
+                                        st_done.remove_css_class("error");
+                                        let msg = tr(
+                                            loc,
+                                            "已保存安全受控模块黑名单配置。",
+                                            "Saved protected kernel module blacklist configuration.",
+                                        );
+                                        st_done.set_text(msg);
+                                        coord_done.toast(msg);
+                                    }
+                                    Err(PolkitOpError::CancelledOrDenied(detail)) => {
+                                        let msg = match loc {
+                                            UiLocale::ZhCn => format!(
+                                                "已取消管理员鉴权或受安全限制，模块黑名单配置未改动：{detail}"
+                                            ),
+                                            UiLocale::EnUs => format!(
+                                                "Polkit cancelled or denied; blacklist unchanged: {detail}"
+                                            ),
+                                        };
+                                        st_done.set_text(&msg);
+                                        coord_done.toast(&msg);
+                                    }
+                                    Err(PolkitOpError::Failed(detail)) => {
+                                        st_done.add_css_class("error");
+                                        let msg = match loc {
+                                            UiLocale::ZhCn => {
+                                                format!("保存内核模块黑名单失败：{detail}")
+                                            }
+                                            UiLocale::EnUs => {
+                                                format!("Failed saving kernel module blacklist: {detail}")
+                                            }
+                                        };
+                                        st_done.set_text(&msg);
+                                        coord_done.toast(&msg);
+                                    }
                                 }
-                            }
-                        },
-                    );
-                },
-            );
-        })
+                            },
+                        );
+                    },
+                );
+            },
+        )
     };
 
     let render_fn: Rc<dyn Fn()> = {
         let snap_ref = Rc::clone(&snapshot_rc);
         let probed_r = Rc::clone(&probed_once);
+        let busy_r = Rc::clone(&op_busy);
         let sort_r = Rc::clone(&sort_mode);
         let search_w = mod_search.clone();
+        let ref_btn_w = refresh_btn.clone();
+        let al_entry_w = autoload_entry.clone();
+        let bl_entry_w = blacklist_entry.clone();
+        let btn_add_al_w = btn_add_autoload.clone();
+        let btn_add_bl_w = btn_add_blacklist.clone();
         let lb = list_box;
         let ld_b = loaded_badge.clone();
         let vis_b = visible_badge;
@@ -1197,6 +1408,14 @@ pub(super) fn build_kernel_modules_card(
         let ro = runtime.read_only_mode;
 
         Rc::new(move || {
+            let is_busy = busy_r.get();
+            let busy_tip = tr(loc, "正在执行模块策略写入，请稍候", "Module policy update in progress");
+            ref_btn_w.set_sensitive(!is_busy);
+            al_entry_w.set_sensitive(!ro && !is_busy);
+            btn_add_al_w.set_sensitive(!ro && !is_busy);
+            bl_entry_w.set_sensitive(!ro && !is_busy);
+            btn_add_bl_w.set_sensitive(!ro && !is_busy);
+
             let snap = snap_ref.borrow().clone();
 
             // 1. Rebuild Auto-Load & Blacklist FlowBox chips
@@ -1224,9 +1443,18 @@ pub(super) fn build_kernel_modules_card(
                     lbl.add_css_class("nyx-badge");
                     lbl.add_css_class("nyx-user-content");
                     let rm_btn = make_pill_button(tr(loc, "移除", "Remove"), false);
+                    let rm_a11y = if loc.is_zh() {
+                        format!("移除开机自启模块 {mod_name}")
+                    } else {
+                        format!("Remove auto-load module {mod_name}")
+                    };
+                    rm_btn.update_property(&[gtk4::accessible::Property::Label(&rm_a11y)]);
                     if ro {
                         rm_btn.set_sensitive(false);
                         rm_btn.set_tooltip_text(Some(ro_tip));
+                    } else if is_busy {
+                        rm_btn.set_sensitive(false);
+                        rm_btn.set_tooltip_text(Some(busy_tip));
                     } else {
                         let m_owned = mod_name.clone();
                         let cur_list = snap.autoload_configured.clone();
@@ -1234,11 +1462,13 @@ pub(super) fn build_kernel_modules_card(
                         rm_btn.connect_clicked(move |btn| {
                             let next = toggle_module_in_list(&cur_list, &m_owned, false);
                             let body = if loc.is_zh() {
-                                "将从 /etc/modules-load.d/99-selandia-studio.conf 移除开机加载项并自动备份原配置。是否继续？".to_string()
+                                format!(
+                                    "将从 /etc/modules-load.d/99-selandia-studio.conf 移除开机加载项“{m_owned}”并自动备份原配置。是否继续？"
+                                )
                             } else {
                                 format!("Remove {m_owned} from /etc/modules-load.d/99-selandia-studio.conf via Polkit? A backup will be created first.")
                             };
-                            exec_al(btn.upcast_ref::<gtk4::Widget>(), next, body);
+                            exec_al(btn.upcast_ref::<gtk4::Widget>(), next, body, None);
                         });
                     }
                     chip.append(&lbl);
@@ -1246,6 +1476,7 @@ pub(super) fn build_kernel_modules_card(
                     al_flow.insert(&chip, -1);
                 }
             }
+            set_flow_children_unfocusable(&al_flow);
 
             while let Some(c) = bl_flow.first_child() {
                 bl_flow.remove(&c);
@@ -1272,9 +1503,18 @@ pub(super) fn build_kernel_modules_card(
                     lbl.add_css_class("nyx-badge-warn");
                     lbl.add_css_class("nyx-user-content");
                     let rm_btn = make_pill_button(tr(loc, "解除", "Unblock"), false);
+                    let rm_a11y = if loc.is_zh() {
+                        format!("解除模块 {mod_name} 黑名单")
+                    } else {
+                        format!("Unblock module {mod_name}")
+                    };
+                    rm_btn.update_property(&[gtk4::accessible::Property::Label(&rm_a11y)]);
                     if ro {
                         rm_btn.set_sensitive(false);
                         rm_btn.set_tooltip_text(Some(ro_tip));
+                    } else if is_busy {
+                        rm_btn.set_sensitive(false);
+                        rm_btn.set_tooltip_text(Some(busy_tip));
                     } else {
                         let m_owned = mod_name.clone();
                         let cur_list = snap.blacklisted_configured.clone();
@@ -1282,11 +1522,13 @@ pub(super) fn build_kernel_modules_card(
                         rm_btn.connect_clicked(move |btn| {
                             let next = toggle_module_in_list(&cur_list, &m_owned, false);
                             let body = if loc.is_zh() {
-                                "将从 /etc/modprobe.d/99-selandia-blacklist.conf 解除该模块的黑名单限制并自动备份原配置。是否继续？".to_string()
+                                format!(
+                                    "将从 /etc/modprobe.d/99-selandia-blacklist.conf 解除模块“{m_owned}”的黑名单限制并自动备份原配置。是否继续？"
+                                )
                             } else {
                                 format!("Remove {m_owned} from /etc/modprobe.d/99-selandia-blacklist.conf via Polkit? A backup will be saved first.")
                             };
-                            exec_bl(btn.upcast_ref::<gtk4::Widget>(), next, body);
+                            exec_bl(btn.upcast_ref::<gtk4::Widget>(), next, body, None);
                         });
                     }
                     chip.append(&lbl);
@@ -1294,6 +1536,7 @@ pub(super) fn build_kernel_modules_card(
                     bl_flow.insert(&chip, -1);
                 }
             }
+            set_flow_children_unfocusable(&bl_flow);
 
             // 2. Rebuild live `/proc/modules` list
             clear_box_children(&lb);
@@ -1339,8 +1582,11 @@ pub(super) fn build_kernel_modules_card(
             match sort_r.get() {
                 ModuleSortMode::Name => {
                     filtered.sort_by(|a, b| {
-                        b.0.cmp(&a.0)
-                            .then_with(|| a.1.name.to_ascii_lowercase().cmp(&b.1.name.to_ascii_lowercase()))
+                        b.0.cmp(&a.0).then_with(|| {
+                            a.1.name
+                                .to_ascii_lowercase()
+                                .cmp(&b.1.name.to_ascii_lowercase())
+                        })
                     });
                 }
                 ModuleSortMode::MemoryDesc => {
@@ -1448,6 +1694,14 @@ pub(super) fn build_kernel_modules_card(
                     },
                     in_autoload,
                 );
+                let al_a11y = match (loc.is_zh(), in_autoload) {
+                    (true, true) => format!("取消模块 {} 的开机自启", m.name),
+                    (true, false) => format!("将模块 {} 设为开机自启", m.name),
+                    (false, true) => format!("Remove {} from boot auto-load", m.name),
+                    (false, false) => format!("Add {} to boot auto-load", m.name),
+                };
+                btn_al.update_property(&[gtk4::accessible::Property::Label(&al_a11y)]);
+
                 let btn_bl = make_pill_button(
                     if in_blacklist {
                         tr(loc, "已拉黑", "Blacklisted")
@@ -1456,6 +1710,13 @@ pub(super) fn build_kernel_modules_card(
                     },
                     in_blacklist,
                 );
+                let bl_a11y = match (loc.is_zh(), in_blacklist) {
+                    (true, true) => format!("将模块 {} 移出黑名单", m.name),
+                    (true, false) => format!("将模块 {} 加入黑名单", m.name),
+                    (false, true) => format!("Remove {} from blacklist", m.name),
+                    (false, false) => format!("Blacklist module {}", m.name),
+                };
+                btn_bl.update_property(&[gtk4::accessible::Property::Label(&bl_a11y)]);
                 if !in_blacklist {
                     btn_bl.add_css_class("nyx-action-danger");
                 }
@@ -1465,6 +1726,11 @@ pub(super) fn build_kernel_modules_card(
                     btn_bl.set_sensitive(false);
                     btn_al.set_tooltip_text(Some(ro_tip));
                     btn_bl.set_tooltip_text(Some(ro_tip));
+                } else if is_busy {
+                    btn_al.set_sensitive(false);
+                    btn_bl.set_sensitive(false);
+                    btn_al.set_tooltip_text(Some(busy_tip));
+                    btn_bl.set_tooltip_text(Some(busy_tip));
                 } else {
                     {
                         let m_owned = m.name.clone();
@@ -1474,16 +1740,16 @@ pub(super) fn build_kernel_modules_card(
                             let next = toggle_module_in_list(&cur_al, &m_owned, !in_autoload);
                             let body = if loc.is_zh() {
                                 if in_autoload {
-                                    "将从 /etc/modules-load.d/99-selandia-studio.conf 移除该模块的开机自启项。是否继续？".to_string()
+                                    format!("将从 /etc/modules-load.d/99-selandia-studio.conf 移除模块“{m_owned}”的开机自启项。是否继续？")
                                 } else {
-                                    "将该模块写入 /etc/modules-load.d/99-selandia-studio.conf 以在开机时自动加载。是否继续？".to_string()
+                                    format!("将模块“{m_owned}”写入 /etc/modules-load.d/99-selandia-studio.conf 以在开机时自动加载。是否继续？")
                                 }
                             } else if in_autoload {
                                 format!("Remove {m_owned} from /etc/modules-load.d/99-selandia-studio.conf via Polkit?")
                             } else {
                                 format!("Add {m_owned} to /etc/modules-load.d/99-selandia-studio.conf via Polkit?")
                             };
-                            exec_al(b.upcast_ref::<gtk4::Widget>(), next, body);
+                            exec_al(b.upcast_ref::<gtk4::Widget>(), next, body, None);
                         });
                     }
 
@@ -1502,16 +1768,16 @@ pub(super) fn build_kernel_modules_card(
                             let next = toggle_module_in_list(&cur_bl, &m_owned, !in_blacklist);
                             let body = if loc.is_zh() {
                                 if in_blacklist {
-                                    "将从 /etc/modprobe.d/99-selandia-blacklist.conf 移除该模块黑名单限制。是否继续？".to_string()
+                                    format!("将从 /etc/modprobe.d/99-selandia-blacklist.conf 移除模块“{m_owned}”的黑名单限制。是否继续？")
                                 } else {
-                                    "将该模块写入 /etc/modprobe.d/99-selandia-blacklist.conf 以禁止开机加载（写入前自动备份）。是否继续？".to_string()
+                                    format!("将模块“{m_owned}”写入 /etc/modprobe.d/99-selandia-blacklist.conf 以禁止开机加载（写入前自动备份）。是否继续？")
                                 }
                             } else if in_blacklist {
                                 format!("Remove {m_owned} from /etc/modprobe.d/99-selandia-blacklist.conf via Polkit?")
                             } else {
                                 format!("Blacklist {m_owned} in /etc/modprobe.d/99-selandia-blacklist.conf via Polkit? A local backup will be saved first.")
                             };
-                            exec_bl(b.upcast_ref::<gtk4::Widget>(), next, body);
+                            exec_bl(b.upcast_ref::<gtk4::Widget>(), next, body, None);
                         });
                     }
                 }
@@ -1540,32 +1806,43 @@ pub(super) fn build_kernel_modules_card(
     };
 
     *render_slot.borrow_mut() = Some(Rc::clone(&render_fn));
+    {
+        let slot_clear = Rc::clone(&render_slot);
+        card.connect_destroy(move |_| {
+            *slot_clear.borrow_mut() = None;
+        });
+    }
     render_fn();
 
-    // Wire entry add buttons for auto-load & blacklist
+    // Wire entry add buttons for auto-load & blacklist (clear entry ONLY after save succeeds!)
     {
         let entry_al = autoload_entry.clone();
         let snap_r = Rc::clone(&snapshot_rc);
         let st_lbl = kmod_status_lbl.clone();
         let coord_a = coord.clone();
+        let busy_a = Rc::clone(&op_busy);
         let exec_al = Rc::clone(&apply_autoload_list);
         let rt_ro = runtime.read_only_mode;
         btn_add_autoload.connect_clicked(move |b| {
-            if rt_ro {
+            if rt_ro || busy_a.get() {
                 return;
             }
             let raw = entry_al.text();
             match validate_kernel_module_name(&raw) {
                 Ok(valid) => {
-                    entry_al.set_text("");
                     let cur = snap_r.borrow().autoload_configured.clone();
                     let next = toggle_module_in_list(&cur, &valid, true);
                     let body = if loc.is_zh() {
-                        "将把输入的内核模块添加到 /etc/modules-load.d/99-selandia-studio.conf 并备份原有文件。是否继续？".to_string()
+                        format!("将把内核模块“{valid}”添加到 /etc/modules-load.d/99-selandia-studio.conf 并备份原有文件。是否继续？")
                     } else {
                         format!("Add module {valid} to /etc/modules-load.d/99-selandia-studio.conf via Polkit?")
                     };
-                    exec_al(b.upcast_ref::<gtk4::Widget>(), next, body);
+                    exec_al(
+                        b.upcast_ref::<gtk4::Widget>(),
+                        next,
+                        body,
+                        Some(entry_al.downgrade()),
+                    );
                 }
                 Err(_) => {
                     st_lbl.add_css_class("error");
@@ -1593,24 +1870,29 @@ pub(super) fn build_kernel_modules_card(
         let snap_r = Rc::clone(&snapshot_rc);
         let st_lbl = kmod_status_lbl.clone();
         let coord_b = coord.clone();
+        let busy_b = Rc::clone(&op_busy);
         let exec_bl = Rc::clone(&apply_blacklist_list);
         let rt_ro = runtime.read_only_mode;
         btn_add_blacklist.connect_clicked(move |b| {
-            if rt_ro {
+            if rt_ro || busy_b.get() {
                 return;
             }
             let raw = entry_bl.text();
             match validate_blacklist_module_name(&raw) {
                 Ok(valid) => {
-                    entry_bl.set_text("");
                     let cur = snap_r.borrow().blacklisted_configured.clone();
                     let next = toggle_module_in_list(&cur, &valid, true);
                     let body = if loc.is_zh() {
-                        "将把该模块添加到 /etc/modprobe.d/99-selandia-blacklist.conf 禁止开机加载并备份原有文件。是否继续？".to_string()
+                        format!("将把模块“{valid}”添加到 /etc/modprobe.d/99-selandia-blacklist.conf 禁止开机加载并备份原有文件。是否继续？")
                     } else {
                         format!("Add module {valid} to /etc/modprobe.d/99-selandia-blacklist.conf via Polkit?")
                     };
-                    exec_bl(b.upcast_ref::<gtk4::Widget>(), next, body);
+                    exec_bl(
+                        b.upcast_ref::<gtk4::Widget>(),
+                        next,
+                        body,
+                        Some(entry_bl.downgrade()),
+                    );
                 }
                 Err(SystemOpsError::PermissionDenied(_)) => {
                     st_lbl.add_css_class("error");
@@ -1678,34 +1960,55 @@ pub(super) fn build_kernel_modules_card(
         let coord_p = coord.clone();
         let snap_r = Rc::clone(&snapshot_rc);
         let probed_r = Rc::clone(&probed_once);
+        let busy_r = Rc::clone(&op_busy);
         let r_fn = Rc::clone(&render_fn);
         let ref_btn = refresh_btn.clone();
+        let st_lbl = kmod_status_lbl;
 
         Rc::new(move |notify_toast: bool| {
+            if busy_r.get() {
+                return;
+            }
             ref_btn.set_sensitive(false);
             let snap_done = Rc::clone(&snap_r);
             let probed_done = Rc::clone(&probed_r);
+            let busy_done = Rc::clone(&busy_r);
             let r_done = Rc::clone(&r_fn);
             let btn_done = ref_btn.clone();
+            let st_done = st_lbl.clone();
             let coord_done = coord_p.clone();
             coord_p.spawn_scoped(
                 &rt,
                 async move {
                     tokio::task::spawn_blocking(probe_kernel_modules)
                         .await
-                        .unwrap_or_default()
+                        .map_err(|e| e.to_string())
                 },
-                move |snap| {
-                    btn_done.set_sensitive(true);
+                move |res| {
+                    btn_done.set_sensitive(!busy_done.get());
                     probed_done.set(true);
-                    *snap_done.borrow_mut() = snap;
-                    r_done();
-                    if notify_toast {
-                        coord_done.toast(tr(
-                            loc,
-                            "已刷新内核模块运行状态与规则列表。",
-                            "Refreshed loaded kernel modules and drop-in policies.",
-                        ));
+                    match res {
+                        Ok(snap) => {
+                            *snap_done.borrow_mut() = snap;
+                            r_done();
+                            if notify_toast {
+                                coord_done.toast(tr(
+                                    loc,
+                                    "已刷新内核模块运行状态与规则列表。",
+                                    "Refreshed loaded kernel modules and drop-in policies.",
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            r_done();
+                            st_done.add_css_class("error");
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("读取内核模块列表失败：{err}"),
+                                UiLocale::EnUs => format!("Failed probing kernel modules: {err}"),
+                            };
+                            st_done.set_text(&msg);
+                            coord_done.toast(&msg);
+                        }
                     }
                 },
             );
@@ -1741,10 +2044,17 @@ pub(super) fn build_user_env_card(
         tr(loc, "用户会话环境变量", "Session Environment Variables"),
         Some(tr(
             loc,
-            "通过 ~/.config/environment.d/61-selandia-user-env.conf 独立管理用户会话环境变量（与代理配置完全隔离），采用 0600 权限原子写入。",
-            "Manage session variables in isolated ~/.config/environment.d/61-selandia-user-env.conf with atomic 0600 writes (isolated from 60-selandia-proxy.conf).",
+            "通过 XDG 用户配置目录下的 61-selandia-user-env.conf 独立管理用户会话环境变量（与代理配置完全隔离），采用 0600 权限原子写入。",
+            "Manage session variables in isolated $XDG_CONFIG_HOME/environment.d/61-selandia-user-env.conf with atomic 0600 writes (isolated from 60-selandia-proxy.conf).",
         )),
     );
+
+    let dropin_path_lbl = gtk4::Label::new(Some(&default_user_env_dropin_path().display().to_string()));
+    dropin_path_lbl.add_css_class("nyx-caption");
+    dropin_path_lbl.add_css_class("nyx-user-content");
+    dropin_path_lbl.set_halign(gtk4::Align::Start);
+    configure_ellipsize(&dropin_path_lbl, 64);
+    body.append(&dropin_path_lbl);
 
     let count_badge = gtk4::Label::new(Some(&format_user_env_count_badge(0, loc)));
     count_badge.add_css_class("nyx-badge");
@@ -1777,10 +2087,10 @@ pub(super) fn build_user_env_card(
     let key_entry = gtk4::Entry::builder()
         .placeholder_text(tr(
             loc,
-            "输入大写变量名（仅限大写字母、数字与下划线）",
+            "输入大写变量名（如 EDITOR）",
             "Variable KEY (e.g. EDITOR)",
         ))
-        .width_chars(24)
+        .width_chars(18)
         .build();
     key_entry.update_property(&[gtk4::accessible::Property::Label(tr(
         loc,
@@ -1814,11 +2124,14 @@ pub(super) fn build_user_env_card(
     form_row.append(&btn_save_var);
     body.append(&form_row);
 
+    let mut preset_btns: Vec<gtk4::Button> = Vec::new();
     for preset in curated_user_env_presets() {
         let lbl = gtk4::Label::new(Some(preset.key));
         lbl.add_css_class("nyx-user-content");
         let p_btn = gtk4::Button::builder().child(&lbl).build();
         p_btn.add_css_class("nyx-pill-btn");
+        // Keep `ZhCn` preset tooltip wording strictly within `selandia-design`'s Latin allowlist
+        // because `selandia-sys`'s `desc_zh` names brands (Electron/SDL/Firefox/Mozilla) outside it.
         p_btn.set_tooltip_text(Some(if loc.is_zh() {
             match preset.key {
                 "EDITOR" => "终端与工具默认文本编辑器",
@@ -1846,12 +2159,15 @@ pub(super) fn build_user_env_card(
             });
         }
         preset_flow.insert(&p_btn, -1);
+        preset_btns.push(p_btn);
     }
+    set_flow_children_unfocusable(&preset_flow);
+    let preset_btns_rc = Rc::new(preset_btns);
 
     let status_lbl = gtk4::Label::new(Some(tr(
         loc,
-        "修改仅作用于 ~/.config/environment.d/61-selandia-user-env.conf，新启动应用与下次登录会话生效。",
-        "Changes write solely to ~/.config/environment.d/61-selandia-user-env.conf for new launches and logins.",
+        "修改仅作用于 61-selandia-user-env.conf，新启动应用与下次登录会话生效。",
+        "Changes write solely to $XDG_CONFIG_HOME/environment.d/61-selandia-user-env.conf for new launches and logins.",
     )));
     status_lbl.add_css_class("nyx-caption");
     status_lbl.set_halign(gtk4::Align::Start);
@@ -1875,8 +2191,11 @@ pub(super) fn build_user_env_card(
     let probed_once = Rc::new(Cell::new(false));
     let busy_flag = Rc::new(Cell::new(false));
     let render_slot: VoidSyncHook = Rc::new(RefCell::new(None));
+    // Weak reference breaks `render_slot -> render_fn -> lb -> row -> del_btn -> persist_r`.
+    let weak_render_slot = Rc::downgrade(&render_slot);
 
-    type PersistVarsFn = Rc<dyn Fn(Vec<UserEnvEntry>, &'static str)>;
+    type ClearEntriesPair = (glib::WeakRef<gtk4::Entry>, glib::WeakRef<gtk4::Entry>);
+    type PersistVarsFn = Rc<dyn Fn(Vec<UserEnvEntry>, &'static str, Option<ClearEntriesPair>)>;
     let persist_vars: PersistVarsFn = {
         let rt = runtime.clone();
         let coord_p = coord.clone();
@@ -1884,64 +2203,94 @@ pub(super) fn build_user_env_card(
         let busy_r = Rc::clone(&busy_flag);
         let st_lbl = status_lbl.clone();
         let hooks_p = hooks.clone();
-        let r_slot = Rc::clone(&render_slot);
+        let r_weak = weak_render_slot.clone();
 
-        Rc::new(move |next_vars: Vec<UserEnvEntry>, ok_toast: &'static str| {
-            if rt.read_only_mode || busy_r.get() {
-                return;
-            }
-            busy_r.set(true);
-            st_lbl.remove_css_class("error");
-            let vars_done = Rc::clone(&vars_r);
-            let busy_done = Rc::clone(&busy_r);
-            let st_done = st_lbl.clone();
-            let coord_done = coord_p.clone();
-            let hooks_done = hooks_p.clone();
-            let r_done = Rc::clone(&r_slot);
-            let vars_to_save = next_vars.clone();
+        Rc::new(
+            move |next_vars: Vec<UserEnvEntry>,
+                  ok_toast: &'static str,
+                  clear_on_success: Option<ClearEntriesPair>| {
+                if rt.read_only_mode || busy_r.get() {
+                    return;
+                }
+                busy_r.set(true);
+                if let Some(slot_rc) = r_weak.upgrade()
+                    && let Some(ref f) = *slot_rc.borrow()
+                {
+                    f();
+                }
+                st_lbl.remove_css_class("error");
+                let vars_done = Rc::clone(&vars_r);
+                let busy_done = Rc::clone(&busy_r);
+                let st_done = st_lbl.clone();
+                let coord_done = coord_p.clone();
+                let hooks_done = hooks_p.clone();
+                let r_done = r_weak.clone();
+                let vars_to_save = next_vars;
 
-            coord_p.spawn_scoped(
-                &rt,
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        save_user_env_vars(&vars_to_save)?;
-                        load_user_env_vars()
-                    })
-                    .await
-                    .map_err(|e| SystemOpsError::Io(std::io::Error::other(e.to_string())))?
-                },
-                move |res| {
-                    busy_done.set(false);
-                    match res {
-                        Ok(reloaded) => {
-                            *vars_done.borrow_mut() = reloaded;
-                            if let Some(ref f) = *r_done.borrow() {
-                                f();
+                coord_p.spawn_scoped(
+                    &rt,
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            save_user_env_vars(&vars_to_save)?;
+                            load_user_env_vars()
+                        })
+                        .await
+                        .map_err(|e| SystemOpsError::Io(std::io::Error::other(e.to_string())))?
+                    },
+                    move |res| {
+                        busy_done.set(false);
+                        match res {
+                            Ok(reloaded) => {
+                                *vars_done.borrow_mut() = reloaded;
+                                if let Some((k_weak, v_weak)) = clear_on_success {
+                                    if let Some(k) = k_weak.upgrade() {
+                                        k.set_text("");
+                                    }
+                                    if let Some(v) = v_weak.upgrade() {
+                                        v.set_text("");
+                                    }
+                                }
+                                if let Some(slot_rc) = r_done.upgrade()
+                                    && let Some(ref f) = *slot_rc.borrow()
+                                {
+                                    f();
+                                }
+                                hooks_done.trigger_refresh_editor_catalog();
+                                st_done.remove_css_class("error");
+                                st_done.set_text(ok_toast);
+                                coord_done.toast(ok_toast);
                             }
-                            hooks_done.trigger_refresh_editor_catalog();
-                            st_done.remove_css_class("error");
-                            st_done.set_text(ok_toast);
-                            coord_done.toast(ok_toast);
+                            Err(err) => {
+                                if let Some(slot_rc) = r_done.upgrade()
+                                    && let Some(ref f) = *slot_rc.borrow()
+                                {
+                                    f();
+                                }
+                                st_done.add_css_class("error");
+                                let msg = match loc {
+                                    UiLocale::ZhCn => format!("保存环境变量失败：{err}"),
+                                    UiLocale::EnUs => {
+                                        format!("Failed saving environment drop-in: {err}")
+                                    }
+                                };
+                                st_done.set_text(&msg);
+                                coord_done.toast(&msg);
+                            }
                         }
-                        Err(err) => {
-                            st_done.add_css_class("error");
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("保存环境变量失败：{err}"),
-                                UiLocale::EnUs => format!("Failed saving environment drop-in: {err}"),
-                            };
-                            st_done.set_text(&msg);
-                            coord_done.toast(&msg);
-                        }
-                    }
-                },
-            );
-        })
+                    },
+                );
+            },
+        )
     };
 
     let render_fn: Rc<dyn Fn()> = {
         let lb = list_box;
         let vars_r = Rc::clone(&vars_state);
         let probed_r = Rc::clone(&probed_once);
+        let busy_r = Rc::clone(&busy_flag);
+        let ref_btn_w = refresh_btn.clone();
+        let btn_save_w = btn_save_var.clone();
+        let presets_w = preset_btns_rc;
         let badge_w = count_badge;
         let k_w = key_entry.clone();
         let v_w = val_entry.clone();
@@ -1949,12 +2298,22 @@ pub(super) fn build_user_env_card(
         let ro = runtime.read_only_mode;
 
         Rc::new(move || {
+            let is_busy = busy_r.get();
+            let busy_tip = tr(loc, "正在保存会话环境变量，请稍候", "Saving session environment variables");
+            ref_btn_w.set_sensitive(!is_busy);
+            k_w.set_sensitive(!ro && !is_busy);
+            v_w.set_sensitive(!ro && !is_busy);
+            btn_save_w.set_sensitive(!ro && !is_busy);
+            for p_btn in presets_w.iter() {
+                p_btn.set_sensitive(!ro && !is_busy);
+            }
+
             clear_box_children(&lb);
             if !probed_r.get() {
                 let lbl = gtk4::Label::new(Some(tr(
                     loc,
-                    "正在读取 ~/.config/environment.d/61-selandia-user-env.conf…",
-                    "Reading ~/.config/environment.d/61-selandia-user-env.conf...",
+                    "正在读取 61-selandia-user-env.conf…",
+                    "Reading $XDG_CONFIG_HOME/environment.d/61-selandia-user-env.conf...",
                 )));
                 lbl.add_css_class("nyx-caption");
                 lbl.set_halign(gtk4::Align::Start);
@@ -1976,7 +2335,7 @@ pub(super) fn build_user_env_card(
                 return;
             }
 
-            for (idx, item) in list.iter().enumerate() {
+            for item in &list {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                 row.add_css_class("nyx-stream-row");
                 row.set_hexpand(true);
@@ -2002,14 +2361,32 @@ pub(super) fn build_user_env_card(
                 row.append(&val_lbl);
 
                 let edit_btn = make_pill_button(tr(loc, "编辑", "Edit"), false);
+                let edit_a11y = if loc.is_zh() {
+                    format!("编辑环境变量 {}", item.key)
+                } else {
+                    format!("Edit environment variable {}", item.key)
+                };
+                edit_btn.update_property(&[gtk4::accessible::Property::Label(&edit_a11y)]);
+
                 let del_btn = make_pill_button(tr(loc, "删除", "Delete"), false);
                 del_btn.add_css_class("nyx-action-danger");
+                let del_a11y = if loc.is_zh() {
+                    format!("删除环境变量 {}", item.key)
+                } else {
+                    format!("Delete environment variable {}", item.key)
+                };
+                del_btn.update_property(&[gtk4::accessible::Property::Label(&del_a11y)]);
 
                 if ro {
                     edit_btn.set_sensitive(false);
                     del_btn.set_sensitive(false);
                     edit_btn.set_tooltip_text(Some(ro_tip));
                     del_btn.set_tooltip_text(Some(ro_tip));
+                } else if is_busy {
+                    edit_btn.set_sensitive(false);
+                    del_btn.set_sensitive(false);
+                    edit_btn.set_tooltip_text(Some(busy_tip));
+                    del_btn.set_tooltip_text(Some(busy_tip));
                 } else {
                     {
                         let k_in = k_w.clone();
@@ -2022,20 +2399,52 @@ pub(super) fn build_user_env_card(
                         });
                     }
                     {
-                        let list_snap = list.clone();
+                        let key_del = item.key.clone();
+                        let vars_del = Rc::clone(&vars_r);
+                        let busy_del = Rc::clone(&busy_r);
                         let p_fn = Rc::clone(&persist_r);
-                        del_btn.connect_clicked(move |_| {
-                            let mut next = list_snap.clone();
-                            if idx < next.len() {
-                                next.remove(idx);
+                        del_btn.connect_clicked(move |btn| {
+                            if ro || busy_del.get() {
+                                return;
                             }
-                            p_fn(
-                                next,
-                                tr(
-                                    loc,
-                                    "已删除会话环境变量并更新 61-selandia-user-env.conf。",
-                                    "Removed environment variable and updated 61-selandia-user-env.conf.",
-                                ),
+                            let key_owned = key_del.clone();
+                            let vars_run = Rc::clone(&vars_del);
+                            let busy_run = Rc::clone(&busy_del);
+                            let p_run = Rc::clone(&p_fn);
+                            let body = if loc.is_zh() {
+                                format!(
+                                    "确定从 61-selandia-user-env.conf 删除会话环境变量“{key_owned}”吗？"
+                                )
+                            } else {
+                                format!(
+                                    "Delete session environment variable \"{key_owned}\" from 61-selandia-user-env.conf?"
+                                )
+                            };
+                            confirm_destructive(
+                                Some(btn),
+                                tr(loc, "删除会话环境变量", "Delete Environment Variable"),
+                                &body,
+                                tr(loc, "确认删除", "Delete"),
+                                move || {
+                                    if busy_run.get() {
+                                        return;
+                                    }
+                                    let next: Vec<UserEnvEntry> = vars_run
+                                        .borrow()
+                                        .iter()
+                                        .filter(|e| e.key != key_owned)
+                                        .cloned()
+                                        .collect();
+                                    p_run(
+                                        next,
+                                        tr(
+                                            loc,
+                                            "已删除会话环境变量并更新 61-selandia-user-env.conf。",
+                                            "Removed environment variable and updated 61-selandia-user-env.conf.",
+                                        ),
+                                        None,
+                                    );
+                                },
                             );
                         });
                     }
@@ -2049,21 +2458,28 @@ pub(super) fn build_user_env_card(
     };
 
     *render_slot.borrow_mut() = Some(Rc::clone(&render_fn));
+    {
+        let slot_clear = Rc::clone(&render_slot);
+        card.connect_destroy(move |_| {
+            *slot_clear.borrow_mut() = None;
+        });
+    }
     render_fn();
 
-    // Wire Add / Update button
+    // Wire Add / Update button (clear inputs ONLY after save succeeds!)
     {
         let rt_ro = runtime.read_only_mode;
-        let k_w = key_entry;
+        let k_w = key_entry.clone();
         let v_w = val_entry.clone();
         let vars_r = Rc::clone(&vars_state);
+        let busy_a = Rc::clone(&busy_flag);
         let st_lbl = status_lbl.clone();
         let coord_a = coord.clone();
         let persist_r = persist_vars;
         let btn_sv = btn_save_var.clone();
 
         btn_save_var.connect_clicked(move |_| {
-            if rt_ro {
+            if rt_ro || busy_a.get() {
                 return;
             }
             let raw_k = k_w.text();
@@ -2103,8 +2519,6 @@ pub(super) fn build_user_env_card(
             } else {
                 next.push(UserEnvEntry { key, value });
             }
-            k_w.set_text("");
-            v_w.set_text("");
             persist_r(
                 next,
                 tr(
@@ -2112,7 +2526,18 @@ pub(super) fn build_user_env_card(
                     "已保存会话环境变量至 61-selandia-user-env.conf。",
                     "Saved session environment variable to 61-selandia-user-env.conf.",
                 ),
+                Some((k_w.downgrade(), v_w.downgrade())),
             );
+        });
+
+        let v_focus = val_entry.clone();
+        let btn_sv_k = btn_sv.clone();
+        key_entry.connect_activate(move |_| {
+            if v_focus.text().trim().is_empty() {
+                let _ = v_focus.grab_focus();
+            } else if btn_sv_k.is_sensitive() {
+                btn_sv_k.emit_clicked();
+            }
         });
 
         val_entry.connect_activate(move |_| {
@@ -2127,14 +2552,19 @@ pub(super) fn build_user_env_card(
         let coord_l = coord.clone();
         let vars_r = Rc::clone(&vars_state);
         let probed_r = Rc::clone(&probed_once);
+        let busy_r = Rc::clone(&busy_flag);
         let r_fn = render_fn;
         let ref_w = refresh_btn.clone();
         let st_lbl = status_lbl;
 
         Rc::new(move |notify_toast: bool| {
+            if busy_r.get() {
+                return;
+            }
             ref_w.set_sensitive(false);
             let vars_done = Rc::clone(&vars_r);
             let probed_done = Rc::clone(&probed_r);
+            let busy_done = Rc::clone(&busy_r);
             let r_done = Rc::clone(&r_fn);
             let ref_done = ref_w.clone();
             let st_done = st_lbl.clone();
@@ -2147,7 +2577,7 @@ pub(super) fn build_user_env_card(
                         .map_err(|e| SystemOpsError::Io(std::io::Error::other(e.to_string())))?
                 },
                 move |res| {
-                    ref_done.set_sensitive(true);
+                    ref_done.set_sensitive(!busy_done.get());
                     probed_done.set(true);
                     match res {
                         Ok(loaded) => {
@@ -2202,8 +2632,8 @@ mod tests {
                 tr(loc, "用户会话环境变量", "Session Environment Variables"),
                 tr(
                     loc,
-                    "通过 ~/.config/environment.d/61-selandia-user-env.conf 独立管理用户会话环境变量（与代理配置完全隔离），采用 0600 权限原子写入。",
-                    "Manage session variables in isolated ~/.config/environment.d/61-selandia-user-env.conf with atomic 0600 writes (isolated from 60-selandia-proxy.conf).",
+                    "通过 XDG 用户配置目录下的 61-selandia-user-env.conf 独立管理用户会话环境变量（与代理配置完全隔离），采用 0600 权限原子写入。",
+                    "Manage session variables in isolated $XDG_CONFIG_HOME/environment.d/61-selandia-user-env.conf with atomic 0600 writes (isolated from 60-selandia-proxy.conf).",
                 ),
                 tr(
                     loc,
@@ -2217,6 +2647,16 @@ mod tests {
                 ),
             ] {
                 validate_single_language_copy(loc, s).unwrap();
+            }
+            for mode in ["madvise", "always", "never"] {
+                let body = format_thp_confirm_body(mode, loc);
+                validate_single_language_copy(loc, &body).unwrap();
+                assert!(body.contains(selandia_sys::THP_TMPFILES_PATH));
+                if loc.is_zh() {
+                    assert!(body.contains(thp_mode_label(mode, loc)));
+                } else {
+                    assert!(body.contains(mode));
+                }
             }
         }
     }

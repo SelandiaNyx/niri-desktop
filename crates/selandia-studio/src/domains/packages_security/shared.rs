@@ -2,19 +2,23 @@
 //! formatting helpers for Domain 8 (`StudioTab::PackagesSecurity`).
 //!
 //! - **Owns**: `AppControlShared`, `DomainSyncHooks`, `PkgBrowserTab`, `PkgSortMode`,
-//!   `BrowserRenderState`, `spawn_terminal_command`, `sync_after_package_mutation`, and
+//!   `BrowserRenderState`, `confirm_suggested_action`, `debounce_search`,
+//!   `spawn_terminal_command_with_refresh`, `sync_after_package_mutation`, and
 //!   shared Polkit package feedback helpers.
 //! - **Does NOT own**: UI card construction (`app_store`, `repo_upgrade`, `installed_autostart`,
 //!   `firewall_ports`, `containers`) or any `selandia-sys` implementation.
 //! - **Fault isolation**: every refresh hook is an optional `Rc<RefCell<Option<...>>>` invoked
-//!   only after generation-scoped async callbacks verify the window is still alive.
+//!   only after generation-scoped async callbacks verify the window is still alive, and each card
+//!   clears its registered hook slot on `connect_destroy` to avoid strong reference cycles.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gtk4::prelude::*;
+use libadwaita::prelude::{AlertDialogExt, AlertDialogExtManual};
 use selandia_design::tr;
 use selandia_ipc::UiLocale;
 use selandia_sys::{
@@ -62,15 +66,17 @@ pub(super) struct AppControlShared {
     pub autostart_entries: Rc<RefCell<Vec<AutostartEntry>>>,
     pub gpu_prefs: Rc<RefCell<HashMap<String, GpuLaunchMode>>>,
     pub cpu_prefs: Rc<RefCell<HashMap<String, Vec<u32>>>>,
-    pub cpu_topo: Rc<CpuTopologyInfo>,
+    pub cpu_topo: Rc<RefCell<CpuTopologyInfo>>,
     pub curated_entries: Rc<RefCell<Vec<CuratedAppEntry>>>,
+    /// Becomes `true` once the initial async `probe_curated_app_store` scan finishes.
+    pub curated_loaded: Rc<Cell<bool>>,
     /// Guards privileged `pacman` Polkit operations so only one DB transaction runs at a time.
     pub pkg_op_busy: Rc<Cell<bool>>,
     pub aur_helper: Rc<RefCell<Option<String>>>,
 }
 
 pub(super) type VoidHook = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
-pub(super) type ReportHook = Rc<RefCell<Option<Rc<dyn Fn(ArchPackageReport)>>>>;
+pub(super) type ReportHook = Rc<RefCell<Option<Rc<dyn Fn(ArchPackageReport, bool)>>>>;
 
 /// Weakly coupled cross-card refresh callbacks so a mutation in one sub-tab keeps sibling cards
 /// (Store, Repo Search, Summary, Installed Browser, Firewall/Ports, Live Containers) consistent without tight loops.
@@ -119,10 +125,10 @@ impl DomainSyncHooks {
         }
     }
 
-    pub fn trigger_inventory(&self, rep: ArchPackageReport) {
+    pub fn trigger_inventory(&self, rep: ArchPackageReport, refresh_updates: bool) {
         let cb = self.refresh_inventory_ui.borrow().clone();
         if let Some(f) = cb {
-            f(rep);
+            f(rep, refresh_updates);
         }
     }
 
@@ -147,6 +153,80 @@ pub(super) fn set_flow_children_unfocusable(flow: &gtk4::FlowBox) {
         child.set_focusable(false);
         idx += 1;
     }
+}
+
+/// Present a non-destructive `Suggested` confirmation dialog for safe/positive privileged actions.
+pub(super) fn confirm_suggested_action(
+    parent: Option<&impl IsA<gtk4::Widget>>,
+    heading: &str,
+    body: &str,
+    accept_label: &str,
+    on_confirm: impl FnOnce() + 'static,
+) {
+    let cancel_label = if selandia_design::contains_cjk(accept_label)
+        || selandia_design::contains_cjk(heading)
+    {
+        "取消"
+    } else {
+        "Cancel"
+    };
+    let dialog = libadwaita::AlertDialog::builder()
+        .heading(heading)
+        .body(body)
+        .build();
+    dialog.add_response("cancel", cancel_label);
+    dialog.add_response("confirm", accept_label);
+    dialog.set_response_appearance("confirm", libadwaita::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("confirm"));
+    dialog.set_close_response("cancel");
+
+    let confirm_cb = RefCell::new(Some(on_confirm));
+    let win_parent = parent.and_then(|w| w.root().and_then(|r| r.downcast::<gtk4::Window>().ok()));
+    dialog.choose(
+        win_parent.as_ref(),
+        gtk4::gio::Cancellable::NONE,
+        move |resp| {
+            if resp == "confirm"
+                && let Some(cb) = confirm_cb.borrow_mut().take()
+            {
+                cb();
+            }
+        },
+    );
+}
+
+/// Schedule a debounced UI callback for `SearchEntry` edits and clean up the timer on destroy.
+pub(super) fn connect_debounced_search(
+    entry: &gtk4::SearchEntry,
+    delay_ms: u64,
+    callback: impl Fn() + 'static,
+) {
+    let timer_slot: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let cb = Rc::new(callback);
+
+    {
+        let slot = Rc::clone(&timer_slot);
+        let cb_c = Rc::clone(&cb);
+        entry.connect_search_changed(move |_| {
+            if let Some(src) = slot.borrow_mut().take() {
+                src.remove();
+            }
+            let slot_done = Rc::clone(&slot);
+            let cb_done = Rc::clone(&cb_c);
+            let src = glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
+                slot_done.borrow_mut().take();
+                cb_done();
+            });
+            *slot.borrow_mut() = Some(src);
+        });
+    }
+
+    let slot_destroy = Rc::clone(&timer_slot);
+    entry.connect_destroy(move |_| {
+        if let Some(src) = slot_destroy.borrow_mut().take() {
+            src.remove();
+        }
+    });
 }
 
 pub(super) fn format_hero_pkg_badge(installed_count: usize, locale: UiLocale) -> String {
@@ -198,6 +278,7 @@ pub(super) fn sync_after_package_mutation(
     shared: &AppControlShared,
     hooks: &DomainSyncHooks,
     loc: UiLocale,
+    clear_pending_updates: bool,
 ) {
     let shared_done = shared.clone();
     let hooks_done = hooks.clone();
@@ -210,16 +291,21 @@ pub(super) fn sync_after_package_mutation(
                 probe_arch_packages(false),
             );
             (
-                curated_res.unwrap_or_default(),
-                apps_res.unwrap_or_default(),
+                curated_res.ok(),
+                apps_res.ok(),
                 pkg_rep,
             )
         },
-        move |(curated, apps, rep)| {
-            *shared_done.curated_entries.borrow_mut() = curated;
-            let new_idx = DesktopAppIndex::from_apps(&apps);
-            *shared_done.desktop_apps.borrow_mut() = apps;
-            *shared_done.app_index.borrow_mut() = new_idx;
+        move |(curated_opt, apps_opt, rep)| {
+            if let Some(curated) = curated_opt {
+                *shared_done.curated_entries.borrow_mut() = curated;
+                shared_done.curated_loaded.set(true);
+            }
+            if let Some(apps) = apps_opt {
+                let new_idx = DesktopAppIndex::from_apps(&apps);
+                *shared_done.desktop_apps.borrow_mut() = apps;
+                *shared_done.app_index.borrow_mut() = new_idx;
+            }
             *shared_done.installed_pkgs.borrow_mut() = rep.installed_packages.clone();
             *shared_done.orphan_pkgs.borrow_mut() = rep.orphan_packages.clone();
             *shared_done.aur_helper.borrow_mut() = rep.aur_helper.clone();
@@ -229,20 +315,23 @@ pub(super) fn sync_after_package_mutation(
                 .set_text(&format_hero_pkg_badge(rep.installed_count, loc));
             hooks_done.trigger_store();
             hooks_done.trigger_repo();
-            hooks_done.trigger_inventory(rep);
+            hooks_done.trigger_inventory(rep, clear_pending_updates);
             hooks_done.trigger_browser();
         },
     );
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_terminal_command(
+pub(super) fn spawn_terminal_command_with_refresh(
     argv_res: Result<Vec<String>, SystemOpsError>,
     ok_msg: &str,
     err_prefix: &str,
     invalid_msg: &str,
     cmd_lbl: Option<&gtk4::Label>,
+    runtime: &StudioRuntime,
     coord: &DomainCoordinator,
+    shared: &AppControlShared,
+    hooks: &DomainSyncHooks,
     locale: UiLocale,
 ) {
     let Ok(argv) = argv_res else {
@@ -255,31 +344,96 @@ pub(super) fn spawn_terminal_command(
     if argv.is_empty() {
         return;
     }
-    match std::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-            if let Some(lbl) = cmd_lbl {
-                lbl.set_text(ok_msg);
+
+    let ok_owned = ok_msg.to_string();
+    let err_owned = err_prefix.to_string();
+    let lbl_weak = cmd_lbl.map(|l| l.downgrade());
+    let rt_done = runtime.clone();
+    let coord_done = coord.clone();
+    let shared_done = shared.clone();
+    let hooks_done = hooks.clone();
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<i32>>();
+    let coord_spawn = coord.clone();
+    let ok_spawn = ok_owned.clone();
+    let err_spawn = err_owned.clone();
+    let lbl_spawn = lbl_weak.clone();
+
+    // Fork/exec the terminal emulator off the GTK main thread, then wait for exit to refresh
+    // Studio state and surface non-zero exit status honestly.
+    coord.spawn_scoped(
+        runtime,
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let mut child = std::process::Command::new(&argv[0])
+                    .args(&argv[1..])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+                std::thread::spawn(move || {
+                    let code = child.wait().ok().and_then(|s| s.code());
+                    let _ = tx.send(code);
+                });
+                Ok::<(), String>(())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        move |res| match res {
+            Ok(()) => {
+                if let Some(lbl) = lbl_spawn.as_ref().and_then(|w| w.upgrade()) {
+                    lbl.set_text(&ok_spawn);
+                }
+                coord_spawn.toast(&ok_spawn);
+
+                let coord_exit = coord_done.clone();
+                let rt_exit = rt_done.clone();
+                let shared_exit = shared_done.clone();
+                let hooks_exit = hooks_done.clone();
+                let lbl_exit = lbl_weak.clone();
+                coord_done.spawn_scoped(
+                    &rt_done,
+                    async move { rx.await.ok().flatten() },
+                    move |exit_code| {
+                        if let Some(code) = exit_code
+                            && code != 0
+                        {
+                            let warn = match locale {
+                                UiLocale::ZhCn => {
+                                    format!("外部终端命令已结束，返回退出码 {code}；正在重新同步状态。")
+                                }
+                                UiLocale::EnUs => {
+                                    format!("Terminal session exited with code {code}; refreshing package state.")
+                                }
+                            };
+                            if let Some(lbl) = lbl_exit.as_ref().and_then(|w| w.upgrade()) {
+                                lbl.set_text(&warn);
+                            }
+                            coord_exit.toast(&warn);
+                        }
+                        sync_after_package_mutation(
+                            &rt_exit,
+                            &coord_exit,
+                            &shared_exit,
+                            &hooks_exit,
+                            locale,
+                            false,
+                        );
+                    },
+                );
             }
-            coord.toast(ok_msg);
-        }
-        Err(err) => {
-            let msg = match locale {
-                UiLocale::ZhCn => format!("{err_prefix}：{err}"),
-                UiLocale::EnUs => format!("{err_prefix}: {err}"),
-            };
-            if let Some(lbl) = cmd_lbl {
-                lbl.set_text(&msg);
+            Err(err) => {
+                let msg = match locale {
+                    UiLocale::ZhCn => format!("{err_spawn}：{err}"),
+                    UiLocale::EnUs => format!("{err_spawn}: {err}"),
+                };
+                if let Some(lbl) = lbl_spawn.as_ref().and_then(|w| w.upgrade()) {
+                    lbl.set_text(&msg);
+                }
+                coord_spawn.toast(&msg);
             }
-            coord.toast(&msg);
-        }
-    }
+        },
+    );
 }

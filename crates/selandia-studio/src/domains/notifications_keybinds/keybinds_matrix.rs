@@ -28,17 +28,20 @@ use selandia_sys::{
     validate_custom_keybind_chord,
 };
 
+use super::set_flow_children_unfocusable;
 use crate::domains::{
     DomainCoordinator, build_section_card, clear_box_children, configure_ellipsize,
-    make_pill_button, set_pill_active, set_pointer,
+    confirm_destructive, make_pill_button, set_pill_active, set_pointer,
 };
 use crate::i18n_helpers::{
     localize_keybind_category, localize_keybind_title, localize_keychord_badge,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
-/// Normalize a keybind chord (`Shift+Mod+T` == `mod+shift+t`) for live conflict detection
-/// regardless of modifier order or case.
+const INITIAL_KEYBIND_CAP: usize = 240;
+
+/// Normalize a keybind chord (`Shift+Mod+T` == `mod+shift+t`) for live conflict detection,
+/// deduplicated upsert, and deletion regardless of modifier order or case.
 pub(super) fn normalize_chord_key(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -120,6 +123,48 @@ fn format_chord_conflict_hint(
     None
 }
 
+/// Upsert a custom keybind matched by normalized chord (`Shift+Mod+T` updates `Mod+Shift+T`).
+/// Returns `true` if an existing entry was replaced, `false` if appended.
+pub(super) fn upsert_custom_keybind_normalized(
+    entries: &mut Vec<CustomKeybindEntry>,
+    new_entry: CustomKeybindEntry,
+) -> bool {
+    let target = normalize_chord_key(&new_entry.chord);
+    if !target.is_empty()
+        && let Some(existing) = entries
+            .iter_mut()
+            .find(|e| normalize_chord_key(&e.chord) == target)
+    {
+        *existing = new_entry;
+        return true;
+    }
+    entries.push(new_entry);
+    false
+}
+
+/// Remove custom keybinds matching `chord` after normalization.
+/// Returns `true` if at least one entry was removed.
+pub(super) fn remove_custom_keybind_normalized(
+    entries: &mut Vec<CustomKeybindEntry>,
+    chord: &str,
+) -> bool {
+    let target = normalize_chord_key(chord);
+    if target.is_empty() {
+        return false;
+    }
+    let before = entries.len();
+    entries.retain(|item| normalize_chord_key(&item.chord) != target);
+    entries.len() < before
+}
+
+fn format_hero_shortcuts_badge(total: usize, loc: UiLocale) -> String {
+    if loc.is_zh() {
+        format!("{total} 项快捷键")
+    } else {
+        format!("{total} Shortcuts")
+    }
+}
+
 fn format_keybinds_badge(shown: usize, total: usize, loc: UiLocale) -> String {
     if loc.is_zh() {
         format!("{shown} / {total} 项快捷键")
@@ -152,15 +197,16 @@ pub(super) fn build_keybinds_matrix_card(
     kb_count_badge.add_css_class("nyx-tabular");
     kb_hdr.append(&kb_count_badge);
 
-    // Custom Keybind Manager (`conf/custom-binds.kdl`)
+    // Custom Keybind Manager (`conf/custom-binds.kdl`) — loaded asynchronously off the GTK main thread.
     let niri_root_cfg = runtime.niri_root_config.clone();
     let niri_dir = niri_root_cfg
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
-    let custom_binds_state: Rc<RefCell<Vec<CustomKeybindEntry>>> =
-        Rc::new(RefCell::new(load_custom_keybinds(&niri_dir)));
+    let custom_binds_state: Rc<RefCell<Vec<CustomKeybindEntry>>> = Rc::new(RefCell::new(Vec::new()));
+    let custom_loading = Rc::new(Cell::new(true));
     let custom_save_busy = Rc::new(Cell::new(false));
+    let show_all_keybinds = Rc::new(Cell::new(false));
 
     let custom_expander = gtk4::Expander::builder()
         .label(tr(loc, "管理自定义快捷键", "Manage Custom Keybinds"))
@@ -172,8 +218,16 @@ pub(super) fn build_keybinds_matrix_card(
     let custom_panel = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     custom_panel.add_css_class("nyx-subcard");
 
-    let custom_form_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    custom_form_row.set_hexpand(true);
+    // Responsive 2-row form prevents clipping at `tightening_threshold(880)` in `en_US`.
+    let custom_entries_flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .homogeneous(false)
+        .min_children_per_line(1)
+        .max_children_per_line(3)
+        .column_spacing(8)
+        .row_spacing(6)
+        .hexpand(true)
+        .build();
 
     let custom_chord_entry = gtk4::Entry::builder()
         .placeholder_text(tr(
@@ -182,6 +236,7 @@ pub(super) fn build_keybinds_matrix_card(
             "Chord (e.g. Mod+Shift+T)",
         ))
         .width_chars(18)
+        .hexpand(true)
         .build();
     custom_chord_entry.update_property(&[gtk4::accessible::Property::Label(tr(
         loc,
@@ -213,6 +268,16 @@ pub(super) fn build_keybinds_matrix_card(
         "Custom shortcut title",
     ))]);
 
+    let custom_actions_flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .homogeneous(false)
+        .min_children_per_line(1)
+        .max_children_per_line(2)
+        .column_spacing(12)
+        .row_spacing(6)
+        .hexpand(true)
+        .build();
+
     let custom_lock_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let custom_lock_lbl = gtk4::Label::new(Some(tr(loc, "锁屏可用", "Allow Locked")));
     custom_lock_lbl.add_css_class("nyx-caption");
@@ -233,12 +298,13 @@ pub(super) fn build_keybinds_matrix_card(
     custom_lock_box.append(&custom_lock_switch);
 
     let btn_save_custom = make_pill_button(tr(loc, "校验并保存", "Validate & Save"), true);
+    // Keep save disabled until async initial load finishes (and permanently in read-only mode).
+    btn_save_custom.set_sensitive(false);
     if runtime.read_only_mode {
         custom_chord_entry.set_sensitive(false);
         custom_cmd_entry.set_sensitive(false);
         custom_title_entry.set_sensitive(false);
         custom_lock_switch.set_sensitive(false);
-        btn_save_custom.set_sensitive(false);
         custom_chord_entry.set_tooltip_text(Some(ro_tip));
         custom_cmd_entry.set_tooltip_text(Some(ro_tip));
         custom_title_entry.set_tooltip_text(Some(ro_tip));
@@ -246,12 +312,17 @@ pub(super) fn build_keybinds_matrix_card(
         btn_save_custom.set_tooltip_text(Some(ro_tip));
     }
 
-    custom_form_row.append(&custom_chord_entry);
-    custom_form_row.append(&custom_cmd_entry);
-    custom_form_row.append(&custom_title_entry);
-    custom_form_row.append(&custom_lock_box);
-    custom_form_row.append(&btn_save_custom);
-    custom_panel.append(&custom_form_row);
+    custom_entries_flow.insert(&custom_chord_entry, -1);
+    custom_entries_flow.insert(&custom_cmd_entry, -1);
+    custom_entries_flow.insert(&custom_title_entry, -1);
+    set_flow_children_unfocusable(&custom_entries_flow);
+
+    custom_actions_flow.insert(&custom_lock_box, -1);
+    custom_actions_flow.insert(&btn_save_custom, -1);
+    set_flow_children_unfocusable(&custom_actions_flow);
+
+    custom_panel.append(&custom_entries_flow);
+    custom_panel.append(&custom_actions_flow);
 
     let conflict_hint_lbl = gtk4::Label::new(None);
     conflict_hint_lbl.add_css_class("nyx-badge");
@@ -353,15 +424,22 @@ pub(super) fn build_keybinds_matrix_card(
         custom_chord_entry.connect_changed(move |_| u_fn());
     }
 
+    type RefreshKeybindsSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+    let refresh_keybinds_slot: RefreshKeybindsSlot = Rc::new(RefCell::new(None));
+    let refresh_keybinds_weak = Rc::downgrade(&refresh_keybinds_slot);
     let refresh_keybinds_fn: Rc<dyn Fn()> = {
         let binds_ref = Rc::clone(&all_binds_state);
         let search_w = kb_search.clone();
         let cat_ref = Rc::clone(&selected_cat);
-        let rows_container = kb_rows_box;
-        let count_lbl = kb_count_badge;
-        let hero_lbl = hero_badge.clone();
+        let show_all_ref = Rc::clone(&show_all_keybinds);
+        let rows_weak = kb_rows_box.downgrade();
+        let count_weak = kb_count_badge.downgrade();
+        let self_slot_weak = refresh_keybinds_weak.clone();
 
         Rc::new(move || {
+            let Some(rows_container) = rows_weak.upgrade() else {
+                return;
+            };
             clear_box_children(&rows_container);
             let binds_guard = binds_ref.borrow();
             let q = search_w.text();
@@ -395,9 +473,11 @@ pub(super) fn build_keybinds_matrix_card(
                 })
                 .collect();
 
-            let badge_str = format_keybinds_badge(filtered.len(), binds_guard.len(), loc);
-            count_lbl.set_text(&badge_str);
-            hero_lbl.set_text(&badge_str);
+            let total_filtered = filtered.len();
+            let badge_str = format_keybinds_badge(total_filtered, binds_guard.len(), loc);
+            if let Some(count_lbl) = count_weak.upgrade() {
+                count_lbl.set_text(&badge_str);
+            }
 
             if filtered.is_empty() {
                 let empty = gtk4::Label::new(Some(tr(
@@ -411,7 +491,14 @@ pub(super) fn build_keybinds_matrix_card(
                 return;
             }
 
-            for kb in filtered.into_iter().take(240) {
+            let show_all = show_all_ref.get();
+            let visible_count = if show_all {
+                total_filtered
+            } else {
+                total_filtered.min(INITIAL_KEYBIND_CAP)
+            };
+
+            for kb in filtered.into_iter().take(visible_count) {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
                 row.add_css_class("nyx-stream-row");
                 row.set_hexpand(true);
@@ -461,8 +548,37 @@ pub(super) fn build_keybinds_matrix_card(
 
                 rows_container.append(&row);
             }
+
+            if total_filtered > visible_count {
+                let foot_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                foot_row.set_hexpand(true);
+                let note_txt = if loc.is_zh() {
+                    format!("仅显示前 {visible_count} / {total_filtered} 项快捷键")
+                } else {
+                    format!("Showing first {visible_count} / {total_filtered} shortcuts")
+                };
+                let note_lbl = gtk4::Label::new(Some(&note_txt));
+                note_lbl.add_css_class("nyx-caption");
+                note_lbl.set_hexpand(true);
+                note_lbl.set_halign(gtk4::Align::Start);
+                let btn_show_all = make_pill_button(tr(loc, "显示全部", "Show All"), false);
+                let show_all_c = Rc::clone(&show_all_ref);
+                let slot_c = self_slot_weak.clone();
+                btn_show_all.connect_clicked(move |_| {
+                    show_all_c.set(true);
+                    if let Some(slot) = slot_c.upgrade()
+                        && let Some(ref cb) = *slot.borrow()
+                    {
+                        cb();
+                    }
+                });
+                foot_row.append(&note_lbl);
+                foot_row.append(&btn_show_all);
+                rows_container.append(&foot_row);
+            }
         })
     };
+    *refresh_keybinds_slot.borrow_mut() = Some(Rc::clone(&refresh_keybinds_fn));
 
     let rebuild_cat_pills_fn: Rc<dyn Fn()> = {
         let binds_ref = Rc::clone(&all_binds_state);
@@ -507,11 +623,7 @@ pub(super) fn build_keybinds_matrix_card(
                 btns_ref.borrow_mut().push((Some(cat_lbl.clone()), b));
             }
 
-            let mut flow_child = flow_w.first_child();
-            while let Some(child) = flow_child {
-                child.set_focusable(false);
-                flow_child = child.next_sibling();
-            }
+            set_flow_children_unfocusable(&flow_w);
 
             let snapshot_btns = btns_ref.borrow().clone();
             for (cat_opt, btn) in snapshot_btns {
@@ -535,25 +647,42 @@ pub(super) fn build_keybinds_matrix_card(
 
     type RebuildCustomRowsFn = Rc<dyn Fn()>;
     let custom_rows_slot: Rc<RefCell<Option<RebuildCustomRowsFn>>> = Rc::new(RefCell::new(None));
+    let custom_rows_slot_weak = Rc::downgrade(&custom_rows_slot);
 
     let rebuild_custom_rows_fn: RebuildCustomRowsFn = {
-        let list_w = custom_list_box;
+        let list_weak = custom_list_box.downgrade();
         let custom_ref = Rc::clone(&custom_binds_state);
+        let loading_ref = Rc::clone(&custom_loading);
         let rt_base = runtime.clone();
         let coord_base = coord.clone();
-        let status_base = custom_status_lbl.clone();
+        let status_weak = custom_status_lbl.downgrade();
         let busy_base = Rc::clone(&custom_save_busy);
-        let save_btn_base = btn_save_custom.clone();
+        let save_btn_weak = btn_save_custom.downgrade();
         let all_binds_base = Rc::clone(&all_binds_state);
+        let hero_weak = hero_badge.downgrade();
         let pills_base = Rc::clone(&rebuild_cat_pills_fn);
         let refresh_base = Rc::clone(&refresh_keybinds_fn);
         let conflict_base = Rc::clone(&update_conflict_hint_fn);
-        let slot_base = Rc::clone(&custom_rows_slot);
+        let slot_weak = custom_rows_slot_weak.clone();
         let niri_dir_base = niri_dir.clone();
         let niri_root_base = niri_root_cfg.clone();
 
         Rc::new(move || {
+            let Some(list_w) = list_weak.upgrade() else {
+                return;
+            };
             clear_box_children(&list_w);
+            if loading_ref.get() {
+                let loading_lbl = gtk4::Label::new(Some(tr(
+                    loc,
+                    "正在读取自定义快捷键配置…",
+                    "Loading custom keybinds…",
+                )));
+                loading_lbl.add_css_class("nyx-caption");
+                loading_lbl.set_halign(gtk4::Align::Start);
+                list_w.append(&loading_lbl);
+                return;
+            }
             let snapshot = custom_ref.borrow().clone();
             if snapshot.is_empty() {
                 let empty_lbl = gtk4::Label::new(Some(tr(
@@ -563,6 +692,7 @@ pub(super) fn build_keybinds_matrix_card(
                 )));
                 empty_lbl.add_css_class("nyx-caption");
                 empty_lbl.set_halign(gtk4::Align::Start);
+                empty_lbl.set_wrap(true);
                 list_w.append(&empty_lbl);
                 return;
             }
@@ -615,11 +745,12 @@ pub(super) fn build_keybinds_matrix_card(
                 let del_btn = gtk4::Button::with_label(tr(loc, "删除", "Delete"));
                 del_btn.add_css_class("nyx-action-danger");
                 del_btn.set_valign(gtk4::Align::Center);
-                del_btn.update_property(&[gtk4::accessible::Property::Label(tr(
-                    loc,
-                    "删除自定义快捷键",
-                    "Delete custom keybind",
-                ))]);
+                let del_a11y = if loc.is_zh() {
+                    format!("删除自定义快捷键 {}", entry.chord)
+                } else {
+                    format!("Delete custom keybind {}", entry.chord)
+                };
+                del_btn.update_property(&[gtk4::accessible::Property::Label(&del_a11y)]);
                 set_pointer(&del_btn);
                 if ro || is_busy {
                     del_btn.set_sensitive(false);
@@ -632,116 +763,213 @@ pub(super) fn build_keybinds_matrix_card(
                 let rt_del = rt_base.clone();
                 let coord_del = coord_base.clone();
                 let custom_del = Rc::clone(&custom_ref);
+                let loading_del = Rc::clone(&loading_ref);
                 let busy_del = Rc::clone(&busy_base);
-                let save_del = save_btn_base.clone();
-                let status_del = status_base.clone();
+                let save_del = save_btn_weak.clone();
+                let status_del = status_weak.clone();
                 let all_binds_del = Rc::clone(&all_binds_base);
+                let hero_del = hero_weak.clone();
                 let pills_del = Rc::clone(&pills_base);
                 let refresh_del = Rc::clone(&refresh_base);
                 let conflict_del = Rc::clone(&conflict_base);
-                let slot_del = Rc::clone(&slot_base);
+                let slot_del = slot_weak.clone();
                 let dir_del = niri_dir_base.clone();
                 let root_del = niri_root_base.clone();
 
-                del_btn.connect_clicked(move |_| {
-                    if rt_del.read_only_mode || busy_del.get() {
+                del_btn.connect_clicked(move |btn| {
+                    if rt_del.read_only_mode || loading_del.get() || busy_del.get() {
                         return;
                     }
-                    let mut next_entries = custom_del.borrow().clone();
-                    next_entries.retain(|item| item.chord != chord_del);
-                    busy_del.set(true);
-                    save_del.set_sensitive(false);
-                    if let Some(ref cb) = *slot_del.borrow() {
-                        cb();
-                    }
-                    status_del.remove_css_class("error");
-                    status_del.set_text(tr(
-                        loc,
-                        "正在校验并更新 custom-binds.kdl…",
-                        "Validating and updating custom-binds.kdl…",
-                    ));
+                    let heading = tr(loc, "确认删除该自定义快捷键？", "Delete custom keybind?");
+                    let body = if loc.is_zh() {
+                        format!(
+                            "即将从 custom-binds.kdl 移除“{chord_del}”并校验重新加载 Niri 配置。"
+                        )
+                    } else {
+                        format!(
+                            "Remove \"{chord_del}\" from custom-binds.kdl and validate/reload Niri config?"
+                        )
+                    };
+                    let accept = tr(loc, "删除快捷键", "Delete Keybind");
 
-                    let next_bg = next_entries.clone();
-                    let dir_bg = dir_del.clone();
-                    let root_bg = root_del.clone();
-                    let niri_client = rt_del.niri.clone();
+                    let chord_ok = chord_del.clone();
+                    let rt_ok = rt_del.clone();
+                    let coord_ok = coord_del.clone();
+                    let custom_ok = Rc::clone(&custom_del);
+                    let loading_ok = Rc::clone(&loading_del);
+                    let busy_ok = Rc::clone(&busy_del);
+                    let save_ok = save_del.clone();
+                    let status_ok = status_del.clone();
+                    let all_binds_ok = Rc::clone(&all_binds_del);
+                    let hero_ok = hero_del.clone();
+                    let pills_ok = Rc::clone(&pills_del);
+                    let refresh_ok = Rc::clone(&refresh_del);
+                    let conflict_ok = Rc::clone(&conflict_del);
+                    let slot_ok = slot_del.clone();
+                    let dir_ok = dir_del.clone();
+                    let root_ok = root_del.clone();
 
-                    let coord_done = coord_del.clone();
-                    let custom_done = Rc::clone(&custom_del);
-                    let busy_done = Rc::clone(&busy_del);
-                    let save_done = save_del.clone();
-                    let status_done = status_del.clone();
-                    let all_binds_done = Rc::clone(&all_binds_del);
-                    let pills_done = Rc::clone(&pills_del);
-                    let refresh_done = Rc::clone(&refresh_del);
-                    let conflict_done = Rc::clone(&conflict_del);
-                    let slot_done = Rc::clone(&slot_del);
-                    let rt_done = rt_del.clone();
+                    confirm_destructive(Some(btn), heading, &body, accept, move || {
+                        if rt_ok.read_only_mode || loading_ok.get() || busy_ok.get() {
+                            return;
+                        }
+                        let mut next_entries = custom_ok.borrow().clone();
+                        remove_custom_keybind_normalized(&mut next_entries, &chord_ok);
+                        busy_ok.set(true);
+                        if let Some(sb) = save_ok.upgrade() {
+                            sb.set_sensitive(false);
+                        }
+                        if let Some(slot) = slot_ok.upgrade()
+                            && let Some(ref cb) = *slot.borrow()
+                        {
+                            cb();
+                        }
+                        if let Some(st_lbl) = status_ok.upgrade() {
+                            st_lbl.remove_css_class("error");
+                            st_lbl.set_text(tr(
+                                loc,
+                                "正在校验并更新 custom-binds.kdl…",
+                                "Validating and updating custom-binds.kdl…",
+                            ));
+                        }
 
-                    coord_del.spawn_scoped(
-                        &rt_del,
-                        async move {
-                            save_custom_keybinds_validated(&dir_bg, &next_bg)
+                        let next_bg = next_entries.clone();
+                        let dir_bg = dir_ok.clone();
+                        let root_bg = root_ok.clone();
+                        let niri_client = rt_ok.niri.clone();
+
+                        let coord_done = coord_ok.clone();
+                        let custom_done = Rc::clone(&custom_ok);
+                        let busy_done = Rc::clone(&busy_ok);
+                        let save_done = save_ok.clone();
+                        let status_done = status_ok.clone();
+                        let all_binds_done = Rc::clone(&all_binds_ok);
+                        let hero_done = hero_ok.clone();
+                        let pills_done = Rc::clone(&pills_ok);
+                        let refresh_done = Rc::clone(&refresh_ok);
+                        let conflict_done = Rc::clone(&conflict_ok);
+                        let slot_done = slot_ok.clone();
+                        let rt_done = rt_ok.clone();
+
+                        coord_ok.spawn_scoped(
+                            &rt_ok,
+                            async move {
+                                save_custom_keybinds_validated(&dir_bg, &next_bg)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                let parse_res = tokio::task::spawn_blocking(move || {
+                                    parse_niri_keybinds(&root_bg).map_err(|e| e.to_string())
+                                })
                                 .await
-                                .map_err(|e| e.to_string())?;
-                            let reloaded = tokio::task::spawn_blocking(move || {
-                                parse_niri_keybinds(&root_bg).ok()
-                            })
-                            .await
-                            .ok()
-                            .flatten();
-                            if let Some(client) = niri_client {
-                                let _ = client
-                                    .action(NiriAction::LoadConfigFile { path: None })
-                                    .await;
-                            }
-                            Ok::<(Vec<CustomKeybindEntry>, Option<Vec<NiriKeybind>>), String>((
-                                next_bg, reloaded,
-                            ))
-                        },
-                        move |res| {
-                            busy_done.set(false);
-                            save_done.set_sensitive(!rt_done.read_only_mode);
-                            match res {
-                                Ok((saved_entries, reloaded_opt)) => {
-                                    *custom_done.borrow_mut() = saved_entries;
-                                    if let Some(reloaded) = reloaded_opt {
-                                        *all_binds_done.borrow_mut() = reloaded;
-                                    }
-                                    status_done.remove_css_class("error");
-                                    let msg = tr(
-                                        loc,
-                                        "已删除自定义快捷键并更新 Niri 配置。",
-                                        "Deleted custom keybind and updated Niri config.",
-                                    );
-                                    status_done.set_text(msg);
-                                    coord_done.toast(msg);
-                                    if let Some(ref cb) = *slot_done.borrow() {
-                                        cb();
-                                    }
-                                    pills_done();
-                                    refresh_done();
-                                    conflict_done();
+                                .map_err(|e| format!("keybind parse task panicked: {e}"))
+                                .and_then(|r| r);
+                                let (reloaded_opt, parse_err) = match parse_res {
+                                    Ok(list) => (Some(list), None),
+                                    Err(err) => (None, Some(err)),
+                                };
+                                let reload_err = if let Some(client) = niri_client {
+                                    client
+                                        .action(NiriAction::LoadConfigFile { path: None })
+                                        .await
+                                        .err()
+                                        .map(|e| e.to_string())
+                                } else {
+                                    None
+                                };
+                                Ok::<
+                                    (
+                                        Vec<CustomKeybindEntry>,
+                                        Option<Vec<NiriKeybind>>,
+                                        Option<String>,
+                                        Option<String>,
+                                    ),
+                                    String,
+                                >((
+                                    next_bg,
+                                    reloaded_opt,
+                                    parse_err,
+                                    reload_err,
+                                ))
+                            },
+                            move |res| {
+                                busy_done.set(false);
+                                if let Some(sb) = save_done.upgrade() {
+                                    sb.set_sensitive(!rt_done.read_only_mode);
                                 }
-                                Err(err) => {
-                                    status_done.add_css_class("error");
-                                    let err_msg = tr(
-                                        loc,
-                                        "删除自定义快捷键失败，已保留原有 custom-binds.kdl。",
-                                        "Failed to remove custom keybind; custom-binds.kdl unchanged.",
-                                    );
-                                    status_done.set_text(err_msg);
-                                    coord_done.toast(&match loc {
-                                        UiLocale::ZhCn => err_msg.to_string(),
-                                        UiLocale::EnUs => format!("{err_msg} ({err})"),
-                                    });
-                                    if let Some(ref cb) = *slot_done.borrow() {
-                                        cb();
+                                match res {
+                                    Ok((saved_entries, reloaded_opt, parse_err, reload_err)) => {
+                                        *custom_done.borrow_mut() = saved_entries;
+                                        if let Some(reloaded) = reloaded_opt {
+                                            let total = reloaded.len();
+                                            *all_binds_done.borrow_mut() = reloaded;
+                                            if let Some(hb) = hero_done.upgrade() {
+                                                hb.set_text(&format_hero_shortcuts_badge(
+                                                    total, loc,
+                                                ));
+                                            }
+                                        }
+                                        let mut warns = Vec::new();
+                                        if let Some(e) = parse_err {
+                                            warns.push(format!("parse: {e}"));
+                                        }
+                                        if let Some(e) = reload_err {
+                                            warns.push(format!("reload: {e}"));
+                                        }
+                                        if warns.is_empty() {
+                                            let msg = tr(
+                                                loc,
+                                                "已删除自定义快捷键并更新 Niri 配置。",
+                                                "Deleted custom keybind and updated Niri config.",
+                                            );
+                                            if let Some(st_lbl) = status_done.upgrade() {
+                                                st_lbl.remove_css_class("error");
+                                                st_lbl.set_text(msg);
+                                            }
+                                            coord_done.toast(msg);
+                                        } else {
+                                            let base = tr(
+                                                loc,
+                                                "已更新 custom-binds.kdl，但重载或解析出现异常",
+                                                "Updated custom-binds.kdl, but reload or re-parse failed",
+                                            );
+                                            let msg = format!("{base} ({})", warns.join("; "));
+                                            if let Some(st_lbl) = status_done.upgrade() {
+                                                st_lbl.add_css_class("error");
+                                                st_lbl.set_text(&msg);
+                                            }
+                                            coord_done.toast(&msg);
+                                        }
+                                        if let Some(slot) = slot_done.upgrade()
+                                            && let Some(ref cb) = *slot.borrow()
+                                        {
+                                            cb();
+                                        }
+                                        pills_done();
+                                        refresh_done();
+                                        conflict_done();
+                                    }
+                                    Err(err) => {
+                                        let base = tr(
+                                            loc,
+                                            "删除自定义快捷键失败，已保留原有 custom-binds.kdl。",
+                                            "Failed to remove custom keybind; custom-binds.kdl unchanged.",
+                                        );
+                                        let msg = format!("{base} ({err})");
+                                        if let Some(st_lbl) = status_done.upgrade() {
+                                            st_lbl.add_css_class("error");
+                                            st_lbl.set_text(&msg);
+                                        }
+                                        coord_done.toast(&msg);
+                                        if let Some(slot) = slot_done.upgrade()
+                                            && let Some(ref cb) = *slot.borrow()
+                                        {
+                                            cb();
+                                        }
                                     }
                                 }
-                            }
-                        },
-                    );
+                            },
+                        );
+                    });
                 });
 
                 row.append(&del_btn);
@@ -750,7 +978,48 @@ pub(super) fn build_keybinds_matrix_card(
         })
     };
     *custom_rows_slot.borrow_mut() = Some(Rc::clone(&rebuild_custom_rows_fn));
+    {
+        let custom_slot_destroy = Rc::clone(&custom_rows_slot);
+        let refresh_slot_destroy = Rc::clone(&refresh_keybinds_slot);
+        kb_card.connect_destroy(move |_| {
+            *custom_slot_destroy.borrow_mut() = None;
+            *refresh_slot_destroy.borrow_mut() = None;
+        });
+    }
     rebuild_custom_rows_fn();
+
+    // Load custom keybinds asynchronously off the GTK main thread.
+    {
+        let dir_init = niri_dir.clone();
+        let custom_init = Rc::clone(&custom_binds_state);
+        let loading_init = Rc::clone(&custom_loading);
+        let busy_init = Rc::clone(&custom_save_busy);
+        let save_init = btn_save_custom.downgrade();
+        let slot_init = custom_rows_slot_weak.clone();
+        let conflict_init = Rc::clone(&update_conflict_hint_fn);
+        let ro_init = runtime.read_only_mode;
+        coord.spawn_scoped(
+            runtime,
+            async move {
+                tokio::task::spawn_blocking(move || load_custom_keybinds(&dir_init))
+                    .await
+                    .unwrap_or_default()
+            },
+            move |loaded| {
+                loading_init.set(false);
+                *custom_init.borrow_mut() = loaded;
+                if let Some(sb) = save_init.upgrade() {
+                    sb.set_sensitive(!ro_init && !busy_init.get());
+                }
+                if let Some(slot) = slot_init.upgrade()
+                    && let Some(ref cb) = *slot.borrow()
+                {
+                    cb();
+                }
+                conflict_init();
+            },
+        );
+    }
 
     for entry in [&custom_chord_entry, &custom_cmd_entry, &custom_title_entry] {
         let save_act = btn_save_custom.clone();
@@ -765,6 +1034,7 @@ pub(super) fn build_keybinds_matrix_card(
         let rt_save = runtime.clone();
         let coord_save = coord.clone();
         let custom_ref = Rc::clone(&custom_binds_state);
+        let loading_ref = Rc::clone(&custom_loading);
         let busy_ref = Rc::clone(&custom_save_busy);
         let ce = custom_chord_entry;
         let cmde = custom_cmd_entry;
@@ -773,15 +1043,16 @@ pub(super) fn build_keybinds_matrix_card(
         let status_s = custom_status_lbl;
         let btn_s = btn_save_custom;
         let all_binds_s = Rc::clone(&all_binds_state);
+        let hero_s = hero_badge.downgrade();
         let pills_s = Rc::clone(&rebuild_cat_pills_fn);
         let refresh_s = Rc::clone(&refresh_keybinds_fn);
         let conflict_s = Rc::clone(&update_conflict_hint_fn);
-        let rows_s = Rc::clone(&rebuild_custom_rows_fn);
+        let rows_s = custom_rows_slot_weak;
         let dir_s = niri_dir;
         let root_s = niri_root_cfg;
 
         btn_s.clone().connect_clicked(move |_| {
-            if rt_save.read_only_mode || busy_ref.get() {
+            if rt_save.read_only_mode || loading_ref.get() || busy_ref.get() {
                 return;
             }
             ce.remove_css_class("error");
@@ -831,15 +1102,15 @@ pub(super) fn build_keybinds_matrix_card(
             };
 
             let mut next_entries = custom_ref.borrow().clone();
-            if let Some(existing) = next_entries.iter_mut().find(|e| e.chord == chord) {
-                *existing = new_entry;
-            } else {
-                next_entries.push(new_entry);
-            }
+            upsert_custom_keybind_normalized(&mut next_entries, new_entry);
 
             busy_ref.set(true);
             btn_s.set_sensitive(false);
-            rows_s();
+            if let Some(slot) = rows_s.upgrade()
+                && let Some(ref cb) = *slot.borrow()
+            {
+                cb();
+            }
             status_s.remove_css_class("error");
             status_s.set_text(tr(
                 loc,
@@ -858,10 +1129,11 @@ pub(super) fn build_keybinds_matrix_card(
             let btn_done = btn_s.clone();
             let status_done = status_s.clone();
             let all_binds_done = Rc::clone(&all_binds_s);
+            let hero_done = hero_s.clone();
             let pills_done = Rc::clone(&pills_s);
             let refresh_done = Rc::clone(&refresh_s);
             let conflict_done = Rc::clone(&conflict_s);
-            let rows_done = Rc::clone(&rows_s);
+            let rows_done = rows_s.clone();
             let ce_done = ce.clone();
             let cmde_done = cmde.clone();
             let te_done = te.clone();
@@ -874,60 +1146,103 @@ pub(super) fn build_keybinds_matrix_card(
                     save_custom_keybinds_validated(&dir_bg, &next_bg)
                         .await
                         .map_err(|e| e.to_string())?;
-                    let reloaded = tokio::task::spawn_blocking(move || {
-                        parse_niri_keybinds(&root_bg).ok()
+                    let parse_res = tokio::task::spawn_blocking(move || {
+                        parse_niri_keybinds(&root_bg).map_err(|e| e.to_string())
                     })
                     .await
-                    .ok()
-                    .flatten();
-                    if let Some(client) = niri_client {
-                        let _ = client
+                    .map_err(|e| format!("keybind parse task panicked: {e}"))
+                    .and_then(|r| r);
+                    let (reloaded_opt, parse_err) = match parse_res {
+                        Ok(list) => (Some(list), None),
+                        Err(err) => (None, Some(err)),
+                    };
+                    let reload_err = if let Some(client) = niri_client {
+                        client
                             .action(NiriAction::LoadConfigFile { path: None })
-                            .await;
-                    }
-                    Ok::<(Vec<CustomKeybindEntry>, Option<Vec<NiriKeybind>>), String>((
-                        next_bg, reloaded,
-                    ))
+                            .await
+                            .err()
+                            .map(|e| e.to_string())
+                    } else {
+                        None
+                    };
+                    Ok::<
+                        (
+                            Vec<CustomKeybindEntry>,
+                            Option<Vec<NiriKeybind>>,
+                            Option<String>,
+                            Option<String>,
+                        ),
+                        String,
+                    >((next_bg, reloaded_opt, parse_err, reload_err))
                 },
                 move |res| {
                     busy_done.set(false);
                     btn_done.set_sensitive(!rt_done.read_only_mode);
                     match res {
-                        Ok((saved_entries, reloaded_opt)) => {
+                        Ok((saved_entries, reloaded_opt, parse_err, reload_err)) => {
                             *custom_done.borrow_mut() = saved_entries;
                             if let Some(reloaded) = reloaded_opt {
+                                let total = reloaded.len();
                                 *all_binds_done.borrow_mut() = reloaded;
+                                if let Some(hb) = hero_done.upgrade() {
+                                    hb.set_text(&format_hero_shortcuts_badge(total, loc));
+                                }
                             }
                             ce_done.set_text("");
                             cmde_done.set_text("");
                             te_done.set_text("");
                             lsw_done.set_active(false);
-                            status_done.remove_css_class("error");
-                            let msg = tr(
-                                loc,
-                                "自定义快捷键已通过 Niri 配置校验并保存至 custom-binds.kdl。",
-                                "Custom keybind validated and saved to custom-binds.kdl.",
-                            );
-                            status_done.set_text(msg);
-                            coord_done.toast(msg);
-                            rows_done();
+                            let mut warns = Vec::new();
+                            if let Some(e) = parse_err {
+                                warns.push(format!("parse: {e}"));
+                            }
+                            if let Some(e) = reload_err {
+                                warns.push(format!("reload: {e}"));
+                            }
+                            if warns.is_empty() {
+                                status_done.remove_css_class("error");
+                                let msg = tr(
+                                    loc,
+                                    "自定义快捷键已通过 Niri 配置校验并保存至 custom-binds.kdl。",
+                                    "Custom keybind validated and saved to custom-binds.kdl.",
+                                );
+                                status_done.set_text(msg);
+                                coord_done.toast(msg);
+                            } else {
+                                status_done.add_css_class("error");
+                                let base = tr(
+                                    loc,
+                                    "已保存 custom-binds.kdl，但重载或解析出现异常",
+                                    "Saved custom-binds.kdl, but reload or re-parse failed",
+                                );
+                                let msg = format!("{base} ({})", warns.join("; "));
+                                status_done.set_text(&msg);
+                                coord_done.toast(&msg);
+                            }
+                            if let Some(slot) = rows_done.upgrade()
+                                && let Some(ref cb) = *slot.borrow()
+                            {
+                                cb();
+                            }
                             pills_done();
                             refresh_done();
                             conflict_done();
                         }
                         Err(err) => {
                             status_done.add_css_class("error");
-                            let err_msg = tr(
+                            let base = tr(
                                 loc,
                                 "Niri 配置校验失败，已拦截写入并保留原有 custom-binds.kdl。",
                                 "Niri config validation failed; custom-binds.kdl left unchanged.",
                             );
-                            status_done.set_text(err_msg);
-                            coord_done.toast(&match loc {
-                                UiLocale::ZhCn => err_msg.to_string(),
-                                UiLocale::EnUs => format!("{err_msg} ({err})"),
-                            });
-                            rows_done();
+                            let msg = format!("{base} ({err})");
+                            status_done.set_text(&msg);
+                            coord_done.toast(&msg);
+                            if let Some(slot) = rows_done.upgrade()
+                                && let Some(ref cb) = *slot.borrow()
+                            {
+                                cb();
+                            }
                         }
                     }
                 },
@@ -1008,6 +1323,50 @@ mod tests {
             assert!(is_builtin);
             assert_eq!(validate_single_language_copy(loc, &msg), Ok(()));
         }
+    }
+
+    #[test]
+    fn normalized_chord_upsert_and_delete_deduplicate_entries() {
+        let mut entries = vec![CustomKeybindEntry {
+            chord: "Mod+Shift+T".into(),
+            command: vec!["alacritty".into()],
+            allow_when_locked: false,
+            title: "Term".into(),
+        }];
+
+        // Updating with reordered modifiers/case MUST update in-place instead of appending.
+        let replaced = upsert_custom_keybind_normalized(
+            &mut entries,
+            CustomKeybindEntry {
+                chord: "Shift+Mod+T".into(),
+                command: vec!["kitty".into()],
+                allow_when_locked: true,
+                title: "Kitty".into(),
+            },
+        );
+        assert!(replaced);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].command, vec!["kitty"]);
+        assert!(entries[0].allow_when_locked);
+
+        // Distinct chord appends.
+        let replaced_second = upsert_custom_keybind_normalized(
+            &mut entries,
+            CustomKeybindEntry {
+                chord: "Mod+Alt+K".into(),
+                command: vec!["foot".into()],
+                allow_when_locked: false,
+                title: String::new(),
+            },
+        );
+        assert!(!replaced_second);
+        assert_eq!(entries.len(), 2);
+
+        // Deleting with lowercase/reordered chord removes the normalized match.
+        assert!(remove_custom_keybind_normalized(&mut entries, "mod+shift+t"));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].chord, "Mod+Alt+K");
+        assert!(!remove_custom_keybind_normalized(&mut entries, "Mod+Unknown"));
     }
 
     #[test]

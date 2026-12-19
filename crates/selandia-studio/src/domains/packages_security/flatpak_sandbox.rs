@@ -29,7 +29,9 @@ use selandia_sys::{
     update_all_flatpaks,
 };
 
-use super::shared::{AppControlShared, DomainSyncHooks, VoidHook};
+use super::shared::{
+    AppControlShared, DomainSyncHooks, VoidHook, confirm_suggested_action,
+};
 use crate::domains::{
     BadgeKind, DesktopAppIndex, DomainCoordinator, app_icon_widget, build_section_card,
     clear_box_children, confirm_destructive, configure_ellipsize, make_pill_button, safe_icon,
@@ -236,6 +238,7 @@ pub(super) fn build_flatpak_sandbox_card(
 
     let report_state: Rc<RefCell<FlatpakAppsReport>> =
         Rc::new(RefCell::new(FlatpakAppsReport::default()));
+    let probed_once: Rc<Cell<bool>> = Rc::new(Cell::new(false));
     let selected_app: Rc<RefCell<Option<(String, FlatpakScope)>>> = Rc::new(RefCell::new(None));
     let selected_perms: Rc<RefCell<Option<FlatpakPermissions>>> = Rc::new(RefCell::new(None));
     let busy_flag: Rc<Cell<bool>> = Rc::new(Cell::new(false));
@@ -251,6 +254,9 @@ pub(super) fn build_flatpak_sandbox_card(
     let load_permissions_fn: LoadPermsSlot = Rc::new(RefCell::new(None));
     let render_all_fn: VoidHook = Rc::new(RefCell::new(None));
 
+    let refresh_btn_weak = refresh_btn.downgrade();
+    let update_all_weak = update_all_btn.downgrade();
+
     let render_inspector: Rc<dyn Fn()> = {
         let rt_c = runtime.clone();
         let coord_c = coord.clone();
@@ -261,8 +267,10 @@ pub(super) fn build_flatpak_sandbox_card(
         let perms_ref = Rc::clone(&selected_perms);
         let busy_ref = Rc::clone(&busy_flag);
         let insp_slot = Rc::clone(&inspector_host);
-        let load_perms_slot = Rc::clone(&load_permissions_fn);
-        let render_all_slot = Rc::clone(&render_all_fn);
+        let load_perms_weak = Rc::downgrade(&load_permissions_fn);
+        let render_all_weak = Rc::downgrade(&render_all_fn);
+        let ref_btn_w = refresh_btn_weak.clone();
+        let upd_btn_w = update_all_weak.clone();
 
         Rc::new(move || {
             let Some(insp_box) = insp_slot.borrow().clone() else {
@@ -452,7 +460,11 @@ pub(super) fn build_flatpak_sandbox_card(
                 let app_id = app_info.app_id.clone();
                 let app_name = app_info.name.clone();
                 let busy_r = Rc::clone(&busy_ref);
-                let load_slot = Rc::clone(&load_perms_slot);
+                let sel_r = Rc::clone(&sel_ref);
+                let load_slot = load_perms_weak.clone();
+                let render_slot = render_all_weak.clone();
+                let ref_w = ref_btn_w.clone();
+                let upd_w = upd_btn_w.clone();
                 reset_btn.connect_clicked(move |btn| {
                     if rt_r.read_only_mode || busy_r.get() {
                         return;
@@ -474,24 +486,55 @@ pub(super) fn build_flatpak_sandbox_card(
                     let id_go = app_id.clone();
                     let name_go = app_name.clone();
                     let busy_go = Rc::clone(&busy_r);
-                    let load_go = Rc::clone(&load_slot);
+                    let sel_go = Rc::clone(&sel_r);
+                    let load_go = load_slot.clone();
+                    let render_go = render_slot.clone();
+                    let ref_go = ref_w.clone();
+                    let upd_go = upd_w.clone();
                     confirm_destructive(
                         Some(btn),
                         &heading,
                         &body,
                         tr(loc, "重置权限", "Reset Overrides"),
                         move || {
-                            busy_go.set(true);
+                            if busy_go.replace(true) {
+                                return;
+                            }
+                            if let Some(b) = ref_go.upgrade() {
+                                b.set_sensitive(false);
+                            }
+                            if let Some(b) = upd_go.upgrade() {
+                                b.set_sensitive(false);
+                            }
+                            if let Some(slot) = render_go.upgrade()
+                                && let Some(ref rf) = *slot.borrow()
+                            {
+                                rf();
+                            }
                             let id_bg = id_go.clone();
                             let id_done = id_go.clone();
                             let busy_done = Rc::clone(&busy_go);
+                            let sel_done = Rc::clone(&sel_go);
                             let coord_done = coord_go.clone();
-                            let load_done = Rc::clone(&load_go);
+                            let load_done = load_go.clone();
+                            let render_done = render_go.clone();
+                            let ref_done = ref_go.clone();
+                            let upd_done = upd_go.clone();
                             coord_go.spawn_scoped(
                                 &rt_go,
                                 async move { reset_flatpak_overrides(&id_bg).await },
                                 move |res| {
                                     busy_done.set(false);
+                                    if let Some(b) = ref_done.upgrade() {
+                                        b.set_sensitive(true);
+                                    }
+                                    if let Some(b) = upd_done.upgrade() {
+                                        b.set_sensitive(!rt_go.read_only_mode);
+                                    }
+                                    let still_selected = sel_done
+                                        .borrow()
+                                        .as_ref()
+                                        .is_some_and(|(id, _)| id == &id_done);
                                     match res {
                                         Ok(()) => {
                                             let msg = match loc {
@@ -503,11 +546,24 @@ pub(super) fn build_flatpak_sandbox_card(
                                                 }
                                             };
                                             coord_done.toast(&msg);
-                                            if let Some(ref load_fn) = *load_done.borrow() {
+                                            if still_selected
+                                                && let Some(slot) = load_done.upgrade()
+                                                && let Some(ref load_fn) = *slot.borrow()
+                                            {
                                                 load_fn(id_done);
+                                            }
+                                            if let Some(slot) = render_done.upgrade()
+                                                && let Some(ref rf) = *slot.borrow()
+                                            {
+                                                rf();
                                             }
                                         }
                                         Err(err) => {
+                                            if let Some(slot) = render_done.upgrade()
+                                                && let Some(ref rf) = *slot.borrow()
+                                            {
+                                                rf();
+                                            }
                                             let msg = match loc {
                                                 UiLocale::ZhCn => format!("重置权限失败：{err}"),
                                                 UiLocale::EnUs => format!("Reset failed: {err}"),
@@ -534,7 +590,9 @@ pub(super) fn build_flatpak_sandbox_card(
                 let rep_u = Rc::clone(&rep_ref);
                 let sel_u = Rc::clone(&sel_ref);
                 let perms_u = Rc::clone(&perms_ref);
-                let render_slot = Rc::clone(&render_all_slot);
+                let render_slot = render_all_weak.clone();
+                let ref_w = ref_btn_w.clone();
+                let upd_w = upd_btn_w.clone();
                 uninstall_btn.connect_clicked(move |btn| {
                     if rt_u.read_only_mode || busy_u.get() {
                         return;
@@ -562,7 +620,9 @@ pub(super) fn build_flatpak_sandbox_card(
                     let rep_go = Rc::clone(&rep_u);
                     let sel_go = Rc::clone(&sel_u);
                     let perms_go = Rc::clone(&perms_u);
-                    let render_go = Rc::clone(&render_slot);
+                    let render_go = render_slot.clone();
+                    let ref_go = ref_w.clone();
+                    let upd_go = upd_w.clone();
 
                     confirm_destructive(
                         Some(btn),
@@ -570,7 +630,20 @@ pub(super) fn build_flatpak_sandbox_card(
                         &body,
                         tr(loc, "确认卸载", "Uninstall"),
                         move || {
-                            busy_go.set(true);
+                            if busy_go.replace(true) {
+                                return;
+                            }
+                            if let Some(b) = ref_go.upgrade() {
+                                b.set_sensitive(false);
+                            }
+                            if let Some(b) = upd_go.upgrade() {
+                                b.set_sensitive(false);
+                            }
+                            if let Some(slot) = render_go.upgrade()
+                                && let Some(ref rf) = *slot.borrow()
+                            {
+                                rf();
+                            }
                             let id_bg = id_go.clone();
                             let busy_done = Rc::clone(&busy_go);
                             let coord_done = coord_go.clone();
@@ -579,7 +652,8 @@ pub(super) fn build_flatpak_sandbox_card(
                             let rep_done = Rc::clone(&rep_go);
                             let sel_done = Rc::clone(&sel_go);
                             let perms_done = Rc::clone(&perms_go);
-                            let render_done = Rc::clone(&render_go);
+                            let render_done = render_go.clone();
+                            let ref_done = ref_go.clone();
 
                             coord_go.spawn_scoped(
                                 &rt_go,
@@ -596,6 +670,9 @@ pub(super) fn build_flatpak_sandbox_card(
                                 },
                                 move |res| {
                                     busy_done.set(false);
+                                    if let Some(b) = ref_done.upgrade() {
+                                        b.set_sensitive(true);
+                                    }
                                     match res {
                                         Ok((new_rep, desktop_apps)) => {
                                             let next_sel = new_rep
@@ -618,11 +695,18 @@ pub(super) fn build_flatpak_sandbox_card(
                                                 UiLocale::EnUs => format!("Uninstalled {name_go}"),
                                             };
                                             coord_done.toast(&msg);
-                                            if let Some(ref rf) = *render_done.borrow() {
+                                            if let Some(slot) = render_done.upgrade()
+                                                && let Some(ref rf) = *slot.borrow()
+                                            {
                                                 rf();
                                             }
                                         }
                                         Err(SystemOpsError::PermissionDenied(_)) => {
+                                            if let Some(slot) = render_done.upgrade()
+                                                && let Some(ref rf) = *slot.borrow()
+                                            {
+                                                rf();
+                                            }
                                             coord_done.toast(tr(
                                                 loc,
                                                 "已取消卸载授权，应用状态未变更。",
@@ -630,6 +714,11 @@ pub(super) fn build_flatpak_sandbox_card(
                                             ));
                                         }
                                         Err(err) => {
+                                            if let Some(slot) = render_done.upgrade()
+                                                && let Some(ref rf) = *slot.borrow()
+                                            {
+                                                rf();
+                                            }
                                             let msg = match loc {
                                                 UiLocale::ZhCn => format!("卸载失败：{err}"),
                                                 UiLocale::EnUs => format!("Uninstall failed: {err}"),
@@ -686,6 +775,9 @@ pub(super) fn build_flatpak_sandbox_card(
                     .hexpand(true)
                     .build();
 
+                let sw_group: Rc<RefCell<Vec<glib::WeakRef<gtk4::Switch>>>> =
+                    Rc::new(RefCell::new(Vec::new()));
+
                 for (idx, perm) in FlatpakPermission::ALL.into_iter().enumerate() {
                     let (icon_name, title, desc) = flatpak_permission_meta(perm, loc);
                     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -716,7 +808,11 @@ pub(super) fn build_flatpak_sandbox_card(
                         .state(active_val)
                         .valign(gtk4::Align::Center)
                         .build();
+                    sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+                        t_lbl.upcast_ref(),
+                    ])]);
                     set_pointer(&sw);
+                    sw_group.borrow_mut().push(sw.downgrade());
                     if rt_c.read_only_mode || busy_now {
                         sw.set_sensitive(false);
                         if rt_c.read_only_mode {
@@ -732,26 +828,53 @@ pub(super) fn build_flatpak_sandbox_card(
                     let rt_s = rt_c.clone();
                     let coord_s = coord_c.clone();
                     let app_id_s = app_info.app_id.clone();
+                    let sel_s = Rc::clone(&sel_ref);
                     let perms_s = Rc::clone(&perms_ref);
                     let busy_s = Rc::clone(&busy_ref);
-                    let ovr_badge_s = ovr_badge.clone();
-                    let reset_btn_s = reset_btn.clone();
-                    let raw_lbl_s = raw_lbl.clone();
+                    let sw_grp_s = Rc::clone(&sw_group);
+                    let ovr_badge_s = ovr_badge.downgrade();
+                    let reset_btn_s = reset_btn.downgrade();
+                    let uninstall_btn_s = uninstall_btn.downgrade();
+                    let ref_btn_s = ref_btn_w.clone();
+                    let upd_btn_s = upd_btn_w.clone();
+                    let raw_lbl_s = raw_lbl.downgrade();
                     sw.connect_state_set(move |widget, want| {
                         if sw_guard.get() {
                             return glib::Propagation::Proceed;
                         }
-                        if rt_s.read_only_mode {
+                        if rt_s.read_only_mode || busy_s.replace(true) {
                             return glib::Propagation::Stop;
                         }
-                        widget.set_sensitive(false);
+                        for w_ref in sw_grp_s.borrow().iter() {
+                            if let Some(s) = w_ref.upgrade() {
+                                s.set_sensitive(false);
+                            }
+                        }
+                        if let Some(b) = reset_btn_s.upgrade() {
+                            b.set_sensitive(false);
+                        }
+                        if let Some(b) = uninstall_btn_s.upgrade() {
+                            b.set_sensitive(false);
+                        }
+                        if let Some(b) = ref_btn_s.upgrade() {
+                            b.set_sensitive(false);
+                        }
+                        if let Some(b) = upd_btn_s.upgrade() {
+                            b.set_sensitive(false);
+                        }
                         let id_bg = app_id_s.clone();
-                        let sw_done = widget.clone();
+                        let id_check = app_id_s.clone();
+                        let sw_done = widget.downgrade();
                         let guard_done = Rc::clone(&sw_guard);
+                        let sel_done = Rc::clone(&sel_s);
                         let perms_done = Rc::clone(&perms_s);
                         let busy_done = Rc::clone(&busy_s);
+                        let sw_grp_done = Rc::clone(&sw_grp_s);
                         let ovr_done = ovr_badge_s.clone();
                         let reset_done = reset_btn_s.clone();
+                        let uninstall_done = uninstall_btn_s.clone();
+                        let ref_done = ref_btn_s.clone();
+                        let upd_done = upd_btn_s.clone();
                         let raw_done = raw_lbl_s.clone();
                         let coord_done = coord_s.clone();
                         let rt_done = rt_s.clone();
@@ -763,43 +886,71 @@ pub(super) fn build_flatpak_sandbox_card(
                                 probe_flatpak_permissions(&id_bg).await
                             },
                             move |res| {
-                                sw_done.set_sensitive(!rt_done.read_only_mode);
+                                busy_done.set(false);
+                                if let Some(b) = ref_done.upgrade() {
+                                    b.set_sensitive(true);
+                                }
+                                if let Some(b) = upd_done.upgrade() {
+                                    b.set_sensitive(!rt_done.read_only_mode);
+                                }
+                                let still_selected = sel_done
+                                    .borrow()
+                                    .as_ref()
+                                    .is_some_and(|(id, _)| id == &id_check);
+                                if !still_selected {
+                                    return;
+                                }
+                                let can_edit = !rt_done.read_only_mode && !busy_done.get();
+                                for w_ref in sw_grp_done.borrow().iter() {
+                                    if let Some(s) = w_ref.upgrade() {
+                                        s.set_sensitive(can_edit);
+                                    }
+                                }
+                                if let Some(b) = uninstall_done.upgrade() {
+                                    b.set_sensitive(can_edit);
+                                }
                                 match res {
                                     Ok(updated) => {
                                         let actual = permission_value(&updated, perm);
-                                        guard_done.set(true);
-                                        sw_done.set_active(actual);
-                                        sw_done.set_state(actual);
-                                        guard_done.set(false);
+                                        if let Some(sw_w) = sw_done.upgrade() {
+                                            guard_done.set(true);
+                                            sw_w.set_active(actual);
+                                            sw_w.set_state(actual);
+                                            guard_done.set(false);
+                                        }
 
-                                        if updated.has_user_overrides {
-                                            set_badge_state(
-                                                &ovr_done,
-                                                BadgeKind::Warn,
-                                                tr(loc, "已覆写", "Overridden"),
-                                            );
-                                        } else {
-                                            set_badge_state(
-                                                &ovr_done,
-                                                BadgeKind::Ok,
-                                                tr(loc, "默认权限", "Default"),
+                                        if let Some(ovr_w) = ovr_done.upgrade() {
+                                            if updated.has_user_overrides {
+                                                set_badge_state(
+                                                    &ovr_w,
+                                                    BadgeKind::Warn,
+                                                    tr(loc, "已覆写", "Overridden"),
+                                                );
+                                            } else {
+                                                set_badge_state(
+                                                    &ovr_w,
+                                                    BadgeKind::Ok,
+                                                    tr(loc, "默认权限", "Default"),
+                                                );
+                                            }
+                                        }
+                                        if let Some(reset_w) = reset_done.upgrade() {
+                                            reset_w.set_sensitive(
+                                                can_edit && updated.has_user_overrides,
                                             );
                                         }
-                                        reset_done.set_sensitive(
-                                            !rt_done.read_only_mode
-                                                && !busy_done.get()
-                                                && updated.has_user_overrides,
-                                        );
-                                        if updated.raw_overrides.is_empty() {
-                                            raw_done.remove_css_class("nyx-user-content");
-                                            raw_done.set_text(tr(
-                                                loc,
-                                                "当前无用户级覆写条目。",
-                                                "No user override entries.",
-                                            ));
-                                        } else {
-                                            raw_done.add_css_class("nyx-user-content");
-                                            raw_done.set_text(&updated.raw_overrides);
+                                        if let Some(raw_w) = raw_done.upgrade() {
+                                            if updated.raw_overrides.is_empty() {
+                                                raw_w.remove_css_class("nyx-user-content");
+                                                raw_w.set_text(tr(
+                                                    loc,
+                                                    "当前无用户级覆写条目。",
+                                                    "No user override entries.",
+                                                ));
+                                            } else {
+                                                raw_w.add_css_class("nyx-user-content");
+                                                raw_w.set_text(&updated.raw_overrides);
+                                            }
                                         }
                                         *perms_done.borrow_mut() = Some(updated);
 
@@ -812,10 +963,21 @@ pub(super) fn build_flatpak_sandbox_card(
                                         coord_done.toast(&msg);
                                     }
                                     Err(err) => {
-                                        guard_done.set(true);
-                                        sw_done.set_active(!want);
-                                        sw_done.set_state(!want);
-                                        guard_done.set(false);
+                                        if let Some(sw_w) = sw_done.upgrade() {
+                                            guard_done.set(true);
+                                            sw_w.set_active(!want);
+                                            sw_w.set_state(!want);
+                                            guard_done.set(false);
+                                        }
+                                        if let Some(reset_w) = reset_done.upgrade() {
+                                            reset_w.set_sensitive(
+                                                can_edit
+                                                    && perms_done
+                                                        .borrow()
+                                                        .as_ref()
+                                                        .is_some_and(|p| p.has_user_overrides),
+                                            );
+                                        }
                                         let msg = match loc {
                                             UiLocale::ZhCn => format!("修改沙盒权限失败：{err}"),
                                             UiLocale::EnUs => {
@@ -998,12 +1160,13 @@ pub(super) fn build_flatpak_sandbox_card(
         let rt_c = runtime.clone();
         let coord_c = coord.clone();
         let rep_ref = Rc::clone(&report_state);
+        let probed_ref = Rc::clone(&probed_once);
         let sel_ref = Rc::clone(&selected_app);
         let query_ref = Rc::clone(&filter_query);
         let busy_ref = Rc::clone(&busy_flag);
-        let badge_w = count_badge.clone();
-        let upd_w = update_all_btn.clone();
-        let host = content_host.clone();
+        let badge_w = count_badge.downgrade();
+        let upd_w = update_all_btn.downgrade();
+        let host = content_host.downgrade();
         let insp_slot = Rc::clone(&inspector_host);
         let list_slot = Rc::clone(&list_host);
         let list_render = Rc::clone(&render_list);
@@ -1011,7 +1174,55 @@ pub(super) fn build_flatpak_sandbox_card(
         let load_fn = Rc::clone(&load_permissions);
 
         Rc::new(move || {
+            let (Some(badge_w), Some(upd_w), Some(host)) =
+                (badge_w.upgrade(), upd_w.upgrade(), host.upgrade())
+            else {
+                return;
+            };
             let rep = rep_ref.borrow().clone();
+            let probed = probed_ref.get();
+            if !probed && rt_c.read_only_mode {
+                badge_w.set_text(tr(loc, "只读预览", "Read-only"));
+                badge_w.remove_css_class("nyx-badge-accent");
+                upd_w.set_sensitive(false);
+                upd_w.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+                clear_box_children(&host);
+                *insp_slot.borrow_mut() = None;
+                *list_slot.borrow_mut() = None;
+                let note = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+                note.add_css_class("nyx-subcard");
+                let lbl = gtk4::Label::new(Some(tr(
+                    loc,
+                    "只读预览模式：已跳过实时 Flatpak 扫描。",
+                    "Read-only preview: live Flatpak scan skipped.",
+                )));
+                lbl.add_css_class("nyx-caption");
+                lbl.set_halign(gtk4::Align::Start);
+                lbl.set_wrap(true);
+                note.append(&lbl);
+                host.append(&note);
+                return;
+            }
+            if !probed {
+                badge_w.set_text(tr(loc, "扫描中…", "Scanning…"));
+                badge_w.remove_css_class("nyx-badge-accent");
+                upd_w.set_sensitive(false);
+                clear_box_children(&host);
+                *insp_slot.borrow_mut() = None;
+                *list_slot.borrow_mut() = None;
+                let note = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+                note.add_css_class("nyx-subcard");
+                let lbl = gtk4::Label::new(Some(tr(
+                    loc,
+                    "正在后台扫描已安装的 Flatpak 应用…",
+                    "Scanning installed Flatpak applications in the background...",
+                )));
+                lbl.add_css_class("nyx-caption");
+                lbl.set_halign(gtk4::Align::Start);
+                note.append(&lbl);
+                host.append(&note);
+                return;
+            }
             badge_w.set_text(&format_flatpak_count_badge(&rep, loc));
             if rep.flatpak_installed && !rep.apps.is_empty() {
                 badge_w.add_css_class("nyx-badge-accent");
@@ -1122,7 +1333,7 @@ pub(super) fn build_flatpak_sandbox_card(
             split.set_hexpand(true);
 
             let left_col = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-            left_col.set_size_request(280, -1);
+            left_col.set_size_request(220, -1);
 
             let search_entry = gtk4::SearchEntry::builder()
                 .placeholder_text(tr(
@@ -1168,15 +1379,25 @@ pub(super) fn build_flatpak_sandbox_card(
         })
     };
     *render_all_fn.borrow_mut() = Some(Rc::clone(&render_all));
+    {
+        let lp_clear = Rc::clone(&load_permissions_fn);
+        let ra_clear = Rc::clone(&render_all_fn);
+        card.connect_destroy(move |_| {
+            lp_clear.borrow_mut().take();
+            ra_clear.borrow_mut().take();
+        });
+    }
 
     // Initial state (non-blocking)
     render_all();
 
     if !runtime.read_only_mode {
         let rep_ref = Rc::clone(&report_state);
+        let probed_ref = Rc::clone(&probed_once);
         let ra = Rc::clone(&render_all);
         coord.spawn_scoped(runtime, probe_flatpak_apps(), move |rep| {
             *rep_ref.borrow_mut() = rep;
+            probed_ref.set(true);
             ra();
         });
     }
@@ -1186,16 +1407,19 @@ pub(super) fn build_flatpak_sandbox_card(
         let rt_c = runtime.clone();
         let coord_c = coord.clone();
         let rep_ref = Rc::clone(&report_state);
+        let probed_ref = Rc::clone(&probed_once);
         let sel_ref = Rc::clone(&selected_app);
         let perms_ref = Rc::clone(&selected_perms);
+        let busy_ref = Rc::clone(&busy_flag);
         let ra = Rc::clone(&render_all);
         refresh_btn.connect_clicked(move |btn| {
-            if rt_c.read_only_mode {
+            if rt_c.read_only_mode || busy_ref.get() {
                 return;
             }
             btn.set_sensitive(false);
-            let btn_done = btn.clone();
+            let btn_done = btn.downgrade();
             let rep_done = Rc::clone(&rep_ref);
+            let probed_done = Rc::clone(&probed_ref);
             let sel_done = Rc::clone(&sel_ref);
             let perms_done = Rc::clone(&perms_ref);
             let ra_done = Rc::clone(&ra);
@@ -1216,7 +1440,9 @@ pub(super) fn build_flatpak_sandbox_card(
                     (rep, perms)
                 },
                 move |(rep, perms)| {
-                    btn_done.set_sensitive(true);
+                    if let Some(b) = btn_done.upgrade() {
+                        b.set_sensitive(true);
+                    }
                     let keep_sel = sel_done
                         .borrow()
                         .as_ref()
@@ -1226,6 +1452,7 @@ pub(super) fn build_flatpak_sandbox_card(
                     }
                     *rep_done.borrow_mut() = rep;
                     *perms_done.borrow_mut() = perms;
+                    probed_done.set(true);
                     ra_done();
                     coord_done.toast(tr(
                         loc,
@@ -1242,77 +1469,142 @@ pub(super) fn build_flatpak_sandbox_card(
         let rt_c = runtime.clone();
         let coord_c = coord.clone();
         let rep_ref = Rc::clone(&report_state);
+        let probed_ref = Rc::clone(&probed_once);
         let sel_ref = Rc::clone(&selected_app);
         let perms_ref = Rc::clone(&selected_perms);
         let busy_ref = Rc::clone(&busy_flag);
+        let ref_w = refresh_btn.downgrade();
         let ra = Rc::clone(&render_all);
         update_all_btn.connect_clicked(move |btn| {
             if rt_c.read_only_mode || busy_ref.get() {
                 return;
             }
-            busy_ref.set(true);
-            btn.set_sensitive(false);
-            let btn_done = btn.clone();
-            let busy_done = Rc::clone(&busy_ref);
-            let rep_done = Rc::clone(&rep_ref);
-            let sel_done = Rc::clone(&sel_ref);
-            let perms_done = Rc::clone(&perms_ref);
-            let ra_done = Rc::clone(&ra);
-            let coord_done = coord_c.clone();
-            let cur_sel_id = sel_ref.borrow().as_ref().map(|(id, _)| id.clone());
+            let btn_run = btn.downgrade();
+            let ref_run = ref_w.clone();
+            let rt_run = rt_c.clone();
+            let coord_run = coord_c.clone();
+            let rep_run = Rc::clone(&rep_ref);
+            let probed_run = Rc::clone(&probed_ref);
+            let sel_run = Rc::clone(&sel_ref);
+            let perms_run = Rc::clone(&perms_ref);
+            let busy_run = Rc::clone(&busy_ref);
+            let ra_run = Rc::clone(&ra);
 
-            coord_c.spawn_scoped(
-                &rt_c,
-                async move {
-                    let summary = update_all_flatpaks().await?;
-                    let rep = probe_flatpak_apps().await;
-                    let perms = if let Some(id) = cur_sel_id
-                        && rep.apps.iter().any(|a| a.app_id == id)
-                    {
-                        probe_flatpak_permissions(&id).await.ok()
-                    } else {
-                        None
-                    };
-                    Ok::<_, SystemOpsError>((summary, rep, perms))
-                },
-                move |res| {
-                    busy_done.set(false);
-                    btn_done.set_sensitive(true);
-                    match res {
-                        Ok((_summary, rep, perms)) => {
-                            let keep_sel = sel_done
-                                .borrow()
-                                .as_ref()
-                                .is_some_and(|(id, sc)| {
-                                    rep.apps.iter().any(|a| a.app_id == *id && a.scope == *sc)
-                                });
-                            if !keep_sel {
-                                *sel_done.borrow_mut() = None;
-                            }
-                            *rep_done.borrow_mut() = rep;
-                            *perms_done.borrow_mut() = perms;
-                            ra_done();
-                            coord_done.toast(tr(
-                                loc,
-                                "已完成全部 Flatpak 应用更新。",
-                                "Updated all Flatpak applications.",
-                            ));
-                        }
-                        Err(SystemOpsError::PermissionDenied(_)) => {
-                            coord_done.toast(tr(
-                                loc,
-                                "已取消 Flatpak 更新授权。",
-                                "Flatpak update authorization cancelled.",
-                            ));
-                        }
-                        Err(err) => {
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("Flatpak 更新失败：{err}"),
-                                UiLocale::EnUs => format!("Flatpak update failed: {err}"),
-                            };
-                            coord_done.toast(&msg);
-                        }
+            confirm_suggested_action(
+                Some(btn),
+                tr(loc, "更新全部 Flatpak 应用？", "Update all Flatpak apps?"),
+                tr(
+                    loc,
+                    "将执行 flatpak update -y --noninteractive 更新所有已安装的 Flatpak 应用与运行时。",
+                    "Runs flatpak update -y --noninteractive to update all installed Flatpak apps and runtimes.",
+                ),
+                tr(loc, "开始更新", "Update All"),
+                move || {
+                    if busy_run.replace(true) {
+                        return;
                     }
+                    if let Some(b) = btn_run.upgrade() {
+                        b.set_sensitive(false);
+                    }
+                    if let Some(r) = ref_run.upgrade() {
+                        r.set_sensitive(false);
+                    }
+                    ra_run();
+
+                    let btn_done = btn_run.clone();
+                    let ref_done = ref_run.clone();
+                    let busy_done = Rc::clone(&busy_run);
+                    let rep_done = Rc::clone(&rep_run);
+                    let probed_done = Rc::clone(&probed_run);
+                    let sel_done = Rc::clone(&sel_run);
+                    let perms_done = Rc::clone(&perms_run);
+                    let ra_done = Rc::clone(&ra_run);
+                    let coord_done = coord_run.clone();
+                    let cur_sel_id = sel_run.borrow().as_ref().map(|(id, _)| id.clone());
+
+                    coord_run.spawn_scoped(
+                        &rt_run,
+                        async move {
+                            let summary = update_all_flatpaks().await?;
+                            let rep = probe_flatpak_apps().await;
+                            let perms = if let Some(id) = cur_sel_id
+                                && rep.apps.iter().any(|a| a.app_id == id)
+                            {
+                                probe_flatpak_permissions(&id).await.ok()
+                            } else {
+                                None
+                            };
+                            Ok::<_, SystemOpsError>((summary, rep, perms))
+                        },
+                        move |res| {
+                            busy_done.set(false);
+                            if let Some(b) = btn_done.upgrade() {
+                                b.set_sensitive(!rt_run.read_only_mode);
+                            }
+                            if let Some(r) = ref_done.upgrade() {
+                                r.set_sensitive(true);
+                            }
+                            match res {
+                                Ok((summary, rep, perms)) => {
+                                    let keep_sel = sel_done
+                                        .borrow()
+                                        .as_ref()
+                                        .is_some_and(|(id, sc)| {
+                                            rep.apps.iter().any(|a| a.app_id == *id && a.scope == *sc)
+                                        });
+                                    if !keep_sel {
+                                        *sel_done.borrow_mut() = None;
+                                    }
+                                    *rep_done.borrow_mut() = rep;
+                                    *perms_done.borrow_mut() = perms;
+                                    probed_done.set(true);
+                                    ra_done();
+                                    let brief: String = summary
+                                        .lines()
+                                        .map(str::trim)
+                                        .rfind(|l| !l.is_empty())
+                                        .unwrap_or("")
+                                        .chars()
+                                        .take(120)
+                                        .collect();
+                                    let msg = if brief.is_empty() {
+                                        tr(
+                                            loc,
+                                            "已完成全部 Flatpak 应用更新。",
+                                            "Updated all Flatpak applications.",
+                                        )
+                                        .to_string()
+                                    } else {
+                                        match loc {
+                                            UiLocale::ZhCn => {
+                                                format!("已完成 Flatpak 更新：{brief}")
+                                            }
+                                            UiLocale::EnUs => {
+                                                format!("Flatpak update finished: {brief}")
+                                            }
+                                        }
+                                    };
+                                    coord_done.toast(&msg);
+                                }
+                                Err(SystemOpsError::PermissionDenied(_)) => {
+                                    ra_done();
+                                    coord_done.toast(tr(
+                                        loc,
+                                        "已取消 Flatpak 更新授权。",
+                                        "Flatpak update authorization cancelled.",
+                                    ));
+                                }
+                                Err(err) => {
+                                    ra_done();
+                                    let msg = match loc {
+                                        UiLocale::ZhCn => format!("Flatpak 更新失败：{err}"),
+                                        UiLocale::EnUs => format!("Flatpak update failed: {err}"),
+                                    };
+                                    coord_done.toast(&msg);
+                                }
+                            }
+                        },
+                    );
                 },
             );
         });

@@ -30,11 +30,14 @@ use selandia_design::{
 use selandia_ipc::{StudioTab, UiLocale};
 use selandia_sys::{
     AuditSeverity, HealthAuditItem, PacFileEntry, PacFileKind, PacScanReport,
-    SystemHealthAuditReport, SystemOpsError, apply_pacnew_via_polkit, remove_pac_file_via_polkit,
+    SystemHealthAuditReport, apply_pacnew_via_polkit, remove_pac_file_via_polkit,
     run_seven_layer_health_audit, scan_pac_files,
 };
 
-use super::{BoolTriggerSlot, ConfigsAuditHooks};
+use super::{
+    BoolTriggerSlot, ConfigsAuditHooks, PolkitOpError, classify_polkit_error,
+    format_hero_audit_badge,
+};
 use crate::domains::home_dashboard::{deep_link_destination_label, deep_link_for_audit_item};
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_section_card, clear_box_children, confirm_destructive,
@@ -196,7 +199,12 @@ pub(super) fn build_health_audit_card(
                 BadgeKind::Ok
             };
             set_badge_state(&sum_w, sum_kind, &sum_txt);
-            set_badge_state(&hero_w, sum_kind, &sum_txt);
+            // Keep the Hero badge format aligned with initial domain build (`mod.rs`).
+            set_badge_state(
+                &hero_w,
+                sum_kind,
+                &format_hero_audit_badge(rep.ok_count, rep.items.len(), loc),
+            );
 
             for item in &rep.items {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
@@ -440,17 +448,23 @@ pub(super) fn build_pacnew_resolver_card(
     body.append(&diff_panel);
 
     let report_state: Rc<RefCell<PacScanReport>> = Rc::new(RefCell::new(PacScanReport::default()));
+    let scan_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let probed_once = Rc::new(Cell::new(false));
     let op_busy = Rc::new(Cell::new(false));
     let trigger_scan_slot: BoolTriggerSlot = Rc::new(RefCell::new(None));
 
+    // Weak handle breaks `trigger_scan_slot -> trigger_scan -> render_pacnew -> btn -> scan_c`.
+    let weak_scan_slot = Rc::downgrade(&trigger_scan_slot);
+
     let render_pacnew: Rc<dyn Fn()> = {
         let rep_ref = Rc::clone(&report_state);
+        let err_ref = Rc::clone(&scan_error);
         let probed_r = Rc::clone(&probed_once);
         let busy_r = Rc::clone(&op_busy);
         let lb = list_box;
         let cnt_b = count_badge;
         let meta_w = scan_meta_lbl.clone();
+        let scan_btn_w = scan_btn.clone();
         let dp = diff_panel;
         let dt_lbl = diff_target_lbl;
         let dn_lbl = diff_note_lbl;
@@ -459,29 +473,70 @@ pub(super) fn build_pacnew_resolver_card(
         let rt = runtime.clone();
         let coord_p = coord.clone();
         let hooks_p = hooks.clone();
-        let scan_slot = Rc::clone(&trigger_scan_slot);
+        let scan_slot_weak = weak_scan_slot.clone();
+        type WeakRenderSlot = Rc<RefCell<Option<std::rc::Weak<dyn Fn()>>>>;
+        let self_render_slot: WeakRenderSlot = Rc::new(RefCell::new(None));
+        let self_render_inner = Rc::clone(&self_render_slot);
 
-        Rc::new(move || {
+        let render_rc: Rc<dyn Fn()> = Rc::new(move || {
             clear_box_children(&lb);
+            let is_busy = busy_r.get();
+            scan_btn_w.set_sensitive(!is_busy);
+
             if !probed_r.get() {
                 set_badge_state(&cnt_b, BadgeKind::Neutral, tr(loc, "扫描中…", "Scanning..."));
                 return;
             }
 
+            if let Some(ref err_msg) = *err_ref.borrow() {
+                dp.set_visible(false);
+                set_badge_state(&cnt_b, BadgeKind::Err, tr(loc, "扫描失败", "Scan Failed"));
+                meta_w.add_css_class("error");
+                let summary = match loc {
+                    UiLocale::ZhCn => format!("扫描 /etc 失败，无法确认是否存在残留配置：{err_msg}"),
+                    UiLocale::EnUs => format!("Failed scanning /etc for .pacnew/.pacsave files: {err_msg}"),
+                };
+                meta_w.set_text(&summary);
+
+                let err_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                err_row.add_css_class("nyx-subcard");
+                let err_badge = gtk4::Label::new(Some(tr(loc, "错误", "Error")));
+                err_badge.add_css_class("nyx-badge");
+                err_badge.add_css_class("nyx-badge-err");
+                let err_lbl = gtk4::Label::new(Some(&summary));
+                err_lbl.add_css_class("nyx-caption");
+                err_lbl.add_css_class("nyx-user-content");
+                err_lbl.set_halign(gtk4::Align::Start);
+                err_lbl.set_wrap(true);
+                err_lbl.set_xalign(0.0);
+                err_row.append(&err_badge);
+                err_row.append(&err_lbl);
+                lb.append(&err_row);
+                return;
+            }
+
+            meta_w.remove_css_class("error");
             let rep = rep_ref.borrow().clone();
             let (cnt_txt, cnt_kind) = format_pac_count_badge(rep.entries.len(), loc);
             set_badge_state(&cnt_b, cnt_kind, &cnt_txt);
 
-            let meta_txt = if loc.is_zh() {
-                format!(
-                    "已巡检 {} 项，安全跳过 {} 个仅限管理员读取的子目录（深度上限 4 层）。所有修复操作前均先备份至 ~/.local/state/selandia-niri/config-backups/。",
+            let meta_txt = match (loc.is_zh(), rep.truncated_by_limit) {
+                (true, false) => format!(
+                    "已巡检 {} 项，安全跳过 {} 个仅限管理员读取的子目录（深度上限 4 层）。所有修复操作前均先备份至 XDG 本地状态目录下的配置备份目录。",
                     rep.scanned_entries, rep.skipped_unreadable_dirs
-                )
-            } else {
-                format!(
+                ),
+                (true, true) => format!(
+                    "已巡检 {} 项（达到扫描上限，结果已截断），安全跳过 {} 个仅限管理员读取的子目录。所有修复操作前均先备份至 XDG 本地状态目录下的配置备份目录。",
+                    rep.scanned_entries, rep.skipped_unreadable_dirs
+                ),
+                (false, false) => format!(
                     "Scanned {} entries, silently skipped {} root-only subdirs (max depth 4). Backups are saved to $XDG_STATE_HOME/selandia-niri/config-backups/ before any change.",
                     rep.scanned_entries, rep.skipped_unreadable_dirs
-                )
+                ),
+                (false, true) => format!(
+                    "Scanned {} entries (limit reached; results truncated), silently skipped {} root-only subdirs. Backups are saved to $XDG_STATE_HOME/selandia-niri/config-backups/ before any change.",
+                    rep.scanned_entries, rep.skipped_unreadable_dirs
+                ),
             };
             meta_w.set_text(&meta_txt);
 
@@ -507,6 +562,7 @@ pub(super) fn build_pacnew_resolver_card(
                 return;
             }
 
+            let action_busy_tip = tr(loc, "正在执行另一项操作，请稍候", "Another operation is in progress");
             for entry in &rep.entries {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
                 row.add_css_class("nyx-stream-row");
@@ -525,7 +581,8 @@ pub(super) fn build_pacnew_resolver_card(
                 st_badge.add_css_class("nyx-badge");
                 set_badge_state(&st_badge, st_kind, st_txt);
 
-                let pac_lbl = gtk4::Label::new(Some(&entry.pac_path.display().to_string()));
+                let pac_disp = entry.pac_path.display().to_string();
+                let pac_lbl = gtk4::Label::new(Some(&pac_disp));
                 pac_lbl.add_css_class("nyx-nav-title");
                 pac_lbl.add_css_class("nyx-user-content");
                 pac_lbl.set_halign(gtk4::Align::Start);
@@ -556,6 +613,12 @@ pub(super) fn build_pacnew_resolver_card(
                 btn_box.set_valign(gtk4::Align::Center);
 
                 let btn_view = make_pill_button(tr(loc, "查看差异", "View Diff"), false);
+                let view_a11y = if loc.is_zh() {
+                    format!("查看差异 {pac_disp}")
+                } else {
+                    format!("View diff for {pac_disp}")
+                };
+                btn_view.update_property(&[gtk4::accessible::Property::Label(&view_a11y)]);
                 {
                     let entry_c = entry.clone();
                     let dp_c = dp.clone();
@@ -621,6 +684,12 @@ pub(super) fn build_pacnew_resolver_card(
                 if entry.kind == PacFileKind::Pacnew {
                     let btn_apply =
                         make_pill_button(tr(loc, "备份并应用 .pacnew", "Backup & Apply"), true);
+                    let apply_a11y = if loc.is_zh() {
+                        format!("备份并应用 {pac_disp}")
+                    } else {
+                        format!("Backup and apply {pac_disp}")
+                    };
+                    btn_apply.update_property(&[gtk4::accessible::Property::Label(&apply_a11y)]);
                     if rt.read_only_mode {
                         btn_apply.set_sensitive(false);
                         btn_apply.set_tooltip_text(Some(ro_tip));
@@ -638,6 +707,9 @@ pub(super) fn build_pacnew_resolver_card(
                             "需要管理员读取权限后方可安全备份并应用",
                             "Requires root read access before safe backup and apply",
                         )));
+                    } else if is_busy {
+                        btn_apply.set_sensitive(false);
+                        btn_apply.set_tooltip_text(Some(action_busy_tip));
                     } else {
                         let pac_p = entry.pac_path.clone();
                         let live_p = entry.live_path.clone();
@@ -646,7 +718,8 @@ pub(super) fn build_pacnew_resolver_card(
                         let busy_c = Rc::clone(&busy_r);
                         let meta_c = meta_w.clone();
                         let hooks_c = hooks_p.clone();
-                        let scan_c = Rc::clone(&scan_slot);
+                        let scan_c = scan_slot_weak.clone();
+                        let rerender_c = Rc::clone(&self_render_inner);
                         let dp_c = dp.clone();
                         btn_apply.connect_clicked(move |b| {
                             if rt_c.read_only_mode || busy_c.get() {
@@ -671,7 +744,8 @@ pub(super) fn build_pacnew_resolver_card(
                             let busy_run = Rc::clone(&busy_c);
                             let meta_run = meta_c.clone();
                             let hooks_run = hooks_c.clone();
-                            let scan_run = Rc::clone(&scan_c);
+                            let scan_run = scan_c.clone();
+                            let rerender_run = Rc::clone(&rerender_c);
                             let dp_run = dp_c.clone();
                             confirm_destructive(
                                 Some(b),
@@ -679,7 +753,13 @@ pub(super) fn build_pacnew_resolver_card(
                                 &body,
                                 tr(loc, "备份并鉴权应用", "Backup & Apply"),
                                 move || {
+                                    if busy_run.get() {
+                                        return;
+                                    }
                                     busy_run.set(true);
+                                    if let Some(rr) = rerender_run.borrow().as_ref().and_then(|w| w.upgrade()) {
+                                        rr();
+                                    }
                                     meta_run.remove_css_class("error");
                                     meta_run.set_text(tr(
                                         loc,
@@ -690,23 +770,29 @@ pub(super) fn build_pacnew_resolver_card(
                                     let meta_done = meta_run.clone();
                                     let coord_done = coord_run.clone();
                                     let hooks_done = hooks_run.clone();
-                                    let scan_done = Rc::clone(&scan_run);
+                                    let scan_done = scan_run.clone();
+                                    let rerender_done = Rc::clone(&rerender_run);
                                     let dp_done = dp_run.clone();
                                     coord_run.spawn_scoped(
                                         &rt_run,
                                         async move {
-                                            apply_pacnew_via_polkit(&pac_bg).await.map_err(|e| {
-                                                matches!(e, SystemOpsError::PermissionDenied(_))
-                                            })
+                                            apply_pacnew_via_polkit(&pac_bg)
+                                                .await
+                                                .map_err(classify_polkit_error)
                                         },
                                         move |res| {
                                             busy_done.set(false);
+                                            if let Some(rr) = rerender_done.borrow().as_ref().and_then(|w| w.upgrade()) {
+                                                rr();
+                                            }
                                             match res {
                                                 Ok(baks) => {
                                                     dp_done.set_visible(false);
                                                     hooks_done.trigger_refresh_editor_catalog();
                                                     hooks_done.trigger_refresh_backup_archive();
-                                                    if let Some(ref f) = *scan_done.borrow() {
+                                                    if let Some(scan_rc) = scan_done.upgrade()
+                                                        && let Some(ref f) = *scan_rc.borrow()
+                                                    {
                                                         f(false);
                                                     }
                                                     let msg = if loc.is_zh() {
@@ -720,27 +806,34 @@ pub(super) fn build_pacnew_resolver_card(
                                                             baks.len()
                                                         )
                                                     };
+                                                    meta_done.remove_css_class("error");
                                                     meta_done.set_text(&msg);
                                                     coord_done.toast(&msg);
                                                 }
-                                                Err(true) => {
-                                                    let msg = tr(
-                                                        loc,
-                                                        "已取消管理员鉴权或受安全策略保护，配置文件未改动。",
-                                                        "Polkit cancelled or blocked by safety policy; files unchanged.",
-                                                    );
-                                                    meta_done.set_text(msg);
-                                                    coord_done.toast(msg);
+                                                Err(PolkitOpError::CancelledOrDenied(detail)) => {
+                                                    let msg = match loc {
+                                                        UiLocale::ZhCn => format!(
+                                                            "已取消管理员鉴权或受安全策略保护，配置文件未改动：{detail}"
+                                                        ),
+                                                        UiLocale::EnUs => format!(
+                                                            "Polkit cancelled or blocked by safety policy; files unchanged: {detail}"
+                                                        ),
+                                                    };
+                                                    meta_done.set_text(&msg);
+                                                    coord_done.toast(&msg);
                                                 }
-                                                Err(false) => {
+                                                Err(PolkitOpError::Failed(detail)) => {
                                                     meta_done.add_css_class("error");
-                                                    let msg = tr(
-                                                        loc,
-                                                        "应用 .pacnew 配置失败，请检查文件权限。",
-                                                        "Failed applying .pacnew file.",
-                                                    );
-                                                    meta_done.set_text(msg);
-                                                    coord_done.toast(msg);
+                                                    let msg = match loc {
+                                                        UiLocale::ZhCn => format!(
+                                                            "应用 .pacnew 配置失败：{detail}"
+                                                        ),
+                                                        UiLocale::EnUs => format!(
+                                                            "Failed applying .pacnew file: {detail}"
+                                                        ),
+                                                    };
+                                                    meta_done.set_text(&msg);
+                                                    coord_done.toast(&msg);
                                                 }
                                             }
                                         },
@@ -754,6 +847,12 @@ pub(super) fn build_pacnew_resolver_card(
 
                 let btn_remove = make_pill_button(tr(loc, "备份并清理", "Backup & Remove"), false);
                 btn_remove.add_css_class("nyx-action-danger");
+                let rm_a11y = if loc.is_zh() {
+                    format!("备份并清理 {pac_disp}")
+                } else {
+                    format!("Backup and remove {pac_disp}")
+                };
+                btn_remove.update_property(&[gtk4::accessible::Property::Label(&rm_a11y)]);
                 if rt.read_only_mode {
                     btn_remove.set_sensitive(false);
                     btn_remove.set_tooltip_text(Some(ro_tip));
@@ -764,6 +863,9 @@ pub(super) fn build_pacnew_resolver_card(
                         "需要管理员读取权限后方可先备份再移除",
                         "Requires root read access before safe backup and removal",
                     )));
+                } else if is_busy {
+                    btn_remove.set_sensitive(false);
+                    btn_remove.set_tooltip_text(Some(action_busy_tip));
                 } else {
                     let pac_p = entry.pac_path.clone();
                     let rt_c = rt.clone();
@@ -771,7 +873,8 @@ pub(super) fn build_pacnew_resolver_card(
                     let busy_c = Rc::clone(&busy_r);
                     let meta_c = meta_w.clone();
                     let hooks_c = hooks_p.clone();
-                    let scan_c = Rc::clone(&scan_slot);
+                    let scan_c = scan_slot_weak.clone();
+                    let rerender_c = Rc::clone(&self_render_inner);
                     let dp_c = dp.clone();
                     btn_remove.connect_clicked(move |b| {
                         if rt_c.read_only_mode || busy_c.get() {
@@ -794,7 +897,8 @@ pub(super) fn build_pacnew_resolver_card(
                         let busy_run = Rc::clone(&busy_c);
                         let meta_run = meta_c.clone();
                         let hooks_run = hooks_c.clone();
-                        let scan_run = Rc::clone(&scan_c);
+                        let scan_run = scan_c.clone();
+                        let rerender_run = Rc::clone(&rerender_c);
                         let dp_run = dp_c.clone();
                         confirm_destructive(
                             Some(b),
@@ -802,7 +906,13 @@ pub(super) fn build_pacnew_resolver_card(
                             &body,
                             tr(loc, "备份并清理", "Backup & Remove"),
                             move || {
+                                if busy_run.get() {
+                                    return;
+                                }
                                 busy_run.set(true);
+                                if let Some(rr) = rerender_run.borrow().as_ref().and_then(|w| w.upgrade()) {
+                                    rr();
+                                }
                                 meta_run.remove_css_class("error");
                                 meta_run.set_text(tr(
                                     loc,
@@ -813,23 +923,29 @@ pub(super) fn build_pacnew_resolver_card(
                                 let meta_done = meta_run.clone();
                                 let coord_done = coord_run.clone();
                                 let hooks_done = hooks_run.clone();
-                                let scan_done = Rc::clone(&scan_run);
+                                let scan_done = scan_run.clone();
+                                let rerender_done = Rc::clone(&rerender_run);
                                 let dp_done = dp_run.clone();
                                 coord_run.spawn_scoped(
                                     &rt_run,
                                     async move {
-                                        remove_pac_file_via_polkit(&pac_bg).await.map_err(|e| {
-                                            matches!(e, SystemOpsError::PermissionDenied(_))
-                                        })
+                                        remove_pac_file_via_polkit(&pac_bg)
+                                            .await
+                                            .map_err(classify_polkit_error)
                                     },
                                     move |res| {
                                         busy_done.set(false);
+                                        if let Some(rr) = rerender_done.borrow().as_ref().and_then(|w| w.upgrade()) {
+                                            rr();
+                                        }
                                         match res {
                                             Ok(_) => {
                                                 dp_done.set_visible(false);
                                                 hooks_done.trigger_refresh_editor_catalog();
                                                 hooks_done.trigger_refresh_backup_archive();
-                                                if let Some(ref f) = *scan_done.borrow() {
+                                                if let Some(scan_rc) = scan_done.upgrade()
+                                                    && let Some(ref f) = *scan_rc.borrow()
+                                                {
                                                     f(false);
                                                 }
                                                 let msg = tr(
@@ -837,27 +953,34 @@ pub(super) fn build_pacnew_resolver_card(
                                                     "已完成本地备份并清理残留文件。",
                                                     "Backed up and removed residual file.",
                                                 );
+                                                meta_done.remove_css_class("error");
                                                 meta_done.set_text(msg);
                                                 coord_done.toast(msg);
                                             }
-                                            Err(true) => {
-                                                let msg = tr(
-                                                    loc,
-                                                    "已取消管理员鉴权或受安全限制，文件未删除。",
-                                                    "Polkit cancelled or permission denied; file untouched.",
-                                                );
-                                                meta_done.set_text(msg);
-                                                coord_done.toast(msg);
+                                            Err(PolkitOpError::CancelledOrDenied(detail)) => {
+                                                let msg = match loc {
+                                                    UiLocale::ZhCn => format!(
+                                                        "已取消管理员鉴权或受安全限制，文件未删除：{detail}"
+                                                    ),
+                                                    UiLocale::EnUs => format!(
+                                                        "Polkit cancelled or permission denied; file untouched: {detail}"
+                                                    ),
+                                                };
+                                                meta_done.set_text(&msg);
+                                                coord_done.toast(&msg);
                                             }
-                                            Err(false) => {
+                                            Err(PolkitOpError::Failed(detail)) => {
                                                 meta_done.add_css_class("error");
-                                                let msg = tr(
-                                                    loc,
-                                                    "清理残留文件失败，请检查权限状态。",
-                                                    "Failed removing residual file.",
-                                                );
-                                                meta_done.set_text(msg);
-                                                coord_done.toast(msg);
+                                                let msg = match loc {
+                                                    UiLocale::ZhCn => {
+                                                        format!("清理残留文件失败：{detail}")
+                                                    }
+                                                    UiLocale::EnUs => {
+                                                        format!("Failed removing residual file: {detail}")
+                                                    }
+                                                };
+                                                meta_done.set_text(&msg);
+                                                coord_done.toast(&msg);
                                             }
                                         }
                                     },
@@ -872,21 +995,30 @@ pub(super) fn build_pacnew_resolver_card(
                 row.append(&btn_box);
                 lb.append(&row);
             }
-        })
+        });
+        *self_render_slot.borrow_mut() = Some(Rc::downgrade(&render_rc));
+        render_rc
     };
 
     let trigger_scan: Rc<dyn Fn(bool)> = {
         let rt = runtime.clone();
         let coord_s = coord.clone();
         let rep_r = Rc::clone(&report_state);
+        let err_r = Rc::clone(&scan_error);
         let probed_r = Rc::clone(&probed_once);
+        let busy_r = Rc::clone(&op_busy);
         let r_fn = Rc::clone(&render_pacnew);
         let btn_s = scan_btn.clone();
 
         Rc::new(move |notify_toast: bool| {
+            if busy_r.get() {
+                return;
+            }
             btn_s.set_sensitive(false);
             let rep_done = Rc::clone(&rep_r);
+            let err_done = Rc::clone(&err_r);
             let probed_done = Rc::clone(&probed_r);
+            let busy_done = Rc::clone(&busy_r);
             let r_done = Rc::clone(&r_fn);
             let btn_done = btn_s.clone();
             let coord_done = coord_s.clone();
@@ -896,25 +1028,45 @@ pub(super) fn build_pacnew_resolver_card(
                 async move {
                     tokio::task::spawn_blocking(scan_pac_files)
                         .await
-                        .unwrap_or_default()
+                        .map_err(|e| e.to_string())
                 },
-                move |report| {
-                    btn_done.set_sensitive(true);
+                move |scan_res| {
+                    btn_done.set_sensitive(!busy_done.get());
                     probed_done.set(true);
-                    *rep_done.borrow_mut() = report;
-                    r_done();
-                    if notify_toast {
-                        coord_done.toast(tr(
-                            loc,
-                            "已完成 /etc pacnew 与 pacsave 扫描。",
-                            "Completed /etc .pacnew and .pacsave scan.",
-                        ));
+                    match scan_res {
+                        Ok(report) => {
+                            *err_done.borrow_mut() = None;
+                            *rep_done.borrow_mut() = report;
+                            r_done();
+                            if notify_toast {
+                                coord_done.toast(tr(
+                                    loc,
+                                    "已完成 /etc pacnew 与 pacsave 扫描。",
+                                    "Completed /etc .pacnew and .pacsave scan.",
+                                ));
+                            }
+                        }
+                        Err(join_err) => {
+                            *err_done.borrow_mut() = Some(join_err.clone());
+                            r_done();
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("扫描 /etc 失败：{join_err}"),
+                                UiLocale::EnUs => format!("Failed scanning /etc: {join_err}"),
+                            };
+                            coord_done.toast(&msg);
+                        }
                     }
                 },
             );
         })
     };
     *trigger_scan_slot.borrow_mut() = Some(Rc::clone(&trigger_scan));
+    {
+        let slot_clear = Rc::clone(&trigger_scan_slot);
+        card.connect_destroy(move |_| {
+            *slot_clear.borrow_mut() = None;
+        });
+    }
 
     {
         let ts = Rc::clone(&trigger_scan);
