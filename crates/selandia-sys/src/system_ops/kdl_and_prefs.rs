@@ -1091,6 +1091,12 @@ pub struct AppearanceConfigFile {
     /// `None` = automatic (`true` in dynamic mode, `false` for static presets); `Some(b)` = explicit user preference.
     #[serde(default)]
     pub optical_frost_ring: Option<bool>,
+    /// Optional OKLCH hue nudge in degrees (`-30.0..=30.0`) for dynamic wallpaper palettes.
+    #[serde(default)]
+    pub hue_nudge_deg: Option<f32>,
+    /// Optional OKLCH chroma multiplier (`0.50..=1.35`) for dynamic wallpaper palettes.
+    #[serde(default)]
+    pub chroma_scale: Option<f32>,
     #[serde(default)]
     pub rail_edge: DockEdge,
     #[serde(default)]
@@ -1153,6 +1159,8 @@ impl Default for AppearanceConfigFile {
             dynamic_variant: None,
             dynamic_seeds: Vec::new(),
             optical_frost_ring: None,
+            hue_nudge_deg: None,
+            chroma_scale: None,
             rail_edge: DockEdge::Left,
             rail_style: selandia_ipc::RailStyle::FloatingIslands,
             rail_show_telemetry: true,
@@ -1178,6 +1186,14 @@ impl AppearanceConfigFile {
         let mut clamped = self.clone();
         clamped.opacity = clamped.opacity.clamp(0.65, 1.0);
         clamped.font_scale = clamped.font_scale.clamp(0.85, 1.35);
+        clamped.hue_nudge_deg = clamped
+            .hue_nudge_deg
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-30.0, 30.0));
+        clamped.chroma_scale = clamped
+            .chroma_scale
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.50, 1.35));
         let mut bytes = serde_json::to_vec_pretty(&clamped)?;
         bytes.push(b'\n');
         atomic_write_file(path, &bytes, 0o644)?;
@@ -1575,5 +1591,56 @@ mod tests {
             let _ = InputSettingsKdl::parse_kdl(&kdl);
             let _ = DesktopSettingsKdl::parse_kdl(&kdl);
         }
+    }
+
+    #[test]
+    fn appearance_config_roundtrips_and_clamps_hue_nudge_and_chroma_scale() {
+        let tmp_dir = env::temp_dir().join(format!(
+            "selandia-app-tuning-{}-{}",
+            std::process::id(),
+            current_unix_ms()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let path = tmp_dir.join("appearance.json");
+
+        // Legacy JSON missing both fields deserializes cleanly as `None`.
+        fs::write(&path, r#"{"preset":"nyx_architectural"}"#).unwrap();
+        let legacy = AppearanceConfigFile::load_from(&path);
+        assert_eq!(legacy.hue_nudge_deg, None);
+        assert_eq!(legacy.chroma_scale, None);
+
+        // In-range values round-trip faithfully.
+        let cfg = AppearanceConfigFile {
+            hue_nudge_deg: Some(15.5),
+            chroma_scale: Some(1.2),
+            ..AppearanceConfigFile::default()
+        };
+        cfg.save_to(&path).unwrap();
+        let loaded = AppearanceConfigFile::load_from(&path);
+        assert_eq!(loaded.hue_nudge_deg, Some(15.5));
+        assert_eq!(loaded.chroma_scale, Some(1.2));
+
+        // Out-of-range values clamp safely, and non-finite becomes `None`.
+        let clamped_cfg = AppearanceConfigFile {
+            hue_nudge_deg: Some(99.0),
+            chroma_scale: Some(0.1),
+            ..AppearanceConfigFile::default()
+        };
+        clamped_cfg.save_to(&path).unwrap();
+        let loaded_clamped = AppearanceConfigFile::load_from(&path);
+        assert_eq!(loaded_clamped.hue_nudge_deg, Some(30.0));
+        assert_eq!(loaded_clamped.chroma_scale, Some(0.50));
+
+        let nan_cfg = AppearanceConfigFile {
+            hue_nudge_deg: Some(f32::NAN),
+            chroma_scale: Some(f32::INFINITY),
+            ..AppearanceConfigFile::default()
+        };
+        nan_cfg.save_to(&path).unwrap();
+        let loaded_nan = AppearanceConfigFile::load_from(&path);
+        assert_eq!(loaded_nan.hue_nudge_deg, None);
+        assert_eq!(loaded_nan.chroma_scale, None);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -439,6 +439,8 @@ mod tests {
                 wallpaper_seed: None,
                 dynamic_variant: None,
                 optical_frost_ring: None,
+                hue_nudge_deg: None,
+                chroma_scale: None,
             }
         );
         assert_eq!(
@@ -1588,6 +1590,8 @@ mod tests {
                 wallpaper_seed: None,
                 dynamic_variant: None,
                 optical_frost_ring: None,
+                hue_nudge_deg: None,
+                chroma_scale: None,
             }
         );
 
@@ -1613,6 +1617,72 @@ mod tests {
                 validate_single_language_copy(UiLocale::ZhCn, &rendered).is_ok(),
                 "zh_CN ack failed single-language copy check: {rendered}"
             );
+        }
+    }
+
+    #[test]
+    fn direct_triggers_and_desktop_mode_cli_commands_parse_and_localize() {
+        assert_eq!(
+            parse_cli_request(["windows"]).unwrap(),
+            DaemonRequest::LauncherWindows
+        );
+        assert_eq!(
+            parse_cli_request(["commands"]).unwrap(),
+            DaemonRequest::LauncherCommands
+        );
+        assert_eq!(
+            parse_cli_request(["command-palette"]).unwrap(),
+            DaemonRequest::LauncherCommands
+        );
+        assert_eq!(
+            parse_cli_request(["theme-toggle"]).unwrap(),
+            DaemonRequest::ThemeToggle
+        );
+        assert_eq!(
+            parse_cli_request(["night-light-toggle"]).unwrap(),
+            DaemonRequest::NightLightToggle
+        );
+        for (raw, expected) in [
+            ("focus", "focus"),
+            ("gaming", "gaming"),
+            ("presentation", "presentation"),
+            ("eco", "eco"),
+            ("undo", "undo"),
+            ("restore", "undo"),
+        ] {
+            assert_eq!(
+                parse_cli_request(["mode", raw]).unwrap(),
+                DaemonRequest::DesktopMode {
+                    action: expected.to_string()
+                }
+            );
+        }
+        assert!(parse_cli_request(["mode"]).is_err());
+        assert!(parse_cli_request(["mode", "bogus"]).is_err());
+        assert!(parse_cli_request(["mode", "focus", "extra"]).is_err());
+
+        for (raw_ack, expected) in [
+            ("dark=true", "深色"),
+            ("dark=false", "浅色"),
+            ("mode=focus applied=2", "专注模式"),
+            ("mode=gaming applied=3", "游戏模式"),
+            ("mode=presentation applied=2", "演示模式"),
+            ("mode=eco applied=1", "省电模式"),
+            ("mode=undo applied=2", "已恢复先前桌面状态"),
+            ("mode=none", "没有可恢复的场景快照"),
+        ] {
+            let rendered = format_response_human(
+                &DaemonResponse::Ack {
+                    message: raw_ack.to_string(),
+                },
+                UiLocale::ZhCn,
+                Duration::from_millis(1),
+            );
+            assert!(
+                rendered.contains(expected),
+                "expected '{expected}' in '{rendered}' for '{raw_ack}'"
+            );
+            assert!(validate_single_language_copy(UiLocale::ZhCn, &rendered).is_ok());
         }
     }
 }

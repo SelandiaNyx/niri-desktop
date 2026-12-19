@@ -15,10 +15,11 @@ use std::time::Duration;
 static JSON_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use selandia_design::{
-    ColorMode, CornerProfile, DynamicThemeRequest, DynamicVariant, EyeCareMode, MAX_FONT_SCALE,
-    MAX_OPACITY_OVERRIDE, MIN_FONT_SCALE, MIN_OPACITY_OVERRIDE, ResolvedTheme, Rgb,
-    ThemeTargetPaths, default_preset, find_preset, parse_dynamic_preset_id,
-    resolve_dynamic_theme_pair, resolve_opacity_override, write_cross_app_themes_pair,
+    ColorMode, CornerProfile, DynamicThemeRequest, DynamicVariant, EyeCareMode, MAX_CHROMA_SCALE,
+    MAX_FONT_SCALE, MAX_HUE_NUDGE_DEG, MAX_OPACITY_OVERRIDE, MIN_CHROMA_SCALE, MIN_FONT_SCALE,
+    MIN_HUE_NUDGE_DEG, MIN_OPACITY_OVERRIDE, ResolvedTheme, Rgb, ThemeTargetPaths, default_preset,
+    find_preset, parse_dynamic_preset_id, resolve_dynamic_theme_pair, resolve_opacity_override,
+    solve_dynamic_theme_tuned, write_cross_app_themes_pair,
 };
 use selandia_ipc::{
     DaemonRequest, DaemonResponse, DockEdge, IpcClient, RailStyle, ShellStateSnapshot, UiLocale,
@@ -70,6 +71,8 @@ pub struct ActiveThemeConfig {
     pub dynamic_variant: DynamicVariant,
     pub dynamic_seeds: Vec<String>,
     pub optical_frost_ring: Option<bool>,
+    pub hue_nudge_deg: Option<f32>,
+    pub chroma_scale: Option<f32>,
     pub resolved: ResolvedTheme,
 }
 
@@ -126,6 +129,16 @@ impl ActiveThemeConfig {
             state.appearance.dynamic_seeds.clone()
         };
         let optical_frost_ring = app_file.optical_frost_ring;
+        let hue_nudge_deg = app_file
+            .hue_nudge_deg
+            .or(state.appearance.hue_nudge_deg)
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(MIN_HUE_NUDGE_DEG as f32, MAX_HUE_NUDGE_DEG as f32));
+        let chroma_scale = app_file
+            .chroma_scale
+            .or(state.appearance.chroma_scale)
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(MIN_CHROMA_SCALE as f32, MAX_CHROMA_SCALE as f32));
 
         let ui_font_ov = (!app_file.font.trim().is_empty() && app_file.font != "Noto Sans CJK SC")
             .then(|| app_file.font.trim().to_string());
@@ -162,6 +175,8 @@ impl ActiveThemeConfig {
             dynamic_variant,
             dynamic_seeds,
             optical_frost_ring,
+            hue_nudge_deg,
+            chroma_scale,
             resolved: preset
                 .resolve(mode, eye_care, reduced_motion)
                 .with_icon_theme(app_file.icon_theme.clone()),
@@ -224,17 +239,60 @@ impl ActiveThemeConfig {
         let prev_icon = self.resolved.icon_theme_override.clone();
 
         let (mut dark_theme, mut light_theme) = if self.dynamic_palette_active {
-            resolve_dynamic_theme_pair(&DynamicThemeRequest {
-                seed: self.effective_seed_rgb(),
-                variant: self.dynamic_variant,
-                mode: self.mode,
-                eye_care: self.eye_care,
-                corner_profile: self.corner_override.unwrap_or(preset.corner_profile),
-                reduced_motion: self.reduced_motion,
-                opacity_override: clamped_opacity,
-                font_scale: Some(clamped_scale),
-                optical_frost_ring: eff_frost,
-            })
+            let nudge = self
+                .hue_nudge_deg
+                .filter(|v| v.is_finite())
+                .map_or(0.0, |v| f64::from(v).clamp(MIN_HUE_NUDGE_DEG, MAX_HUE_NUDGE_DEG));
+            let c_scale = self
+                .chroma_scale
+                .filter(|v| v.is_finite())
+                .map_or(1.0, |v| f64::from(v).clamp(MIN_CHROMA_SCALE, MAX_CHROMA_SCALE));
+            if nudge.abs() < 1e-6 && (c_scale - 1.0).abs() < 1e-6 {
+                resolve_dynamic_theme_pair(&DynamicThemeRequest {
+                    seed: self.effective_seed_rgb(),
+                    variant: self.dynamic_variant,
+                    mode: self.mode,
+                    eye_care: self.eye_care,
+                    corner_profile: self.corner_override.unwrap_or(preset.corner_profile),
+                    reduced_motion: self.reduced_motion,
+                    opacity_override: clamped_opacity,
+                    font_scale: Some(clamped_scale),
+                    optical_frost_ring: eff_frost,
+                })
+            } else {
+                let corner = self.corner_override.unwrap_or(preset.corner_profile);
+                let apply_meta = |mut t: ResolvedTheme| -> ResolvedTheme {
+                    t.eye_care = self.eye_care;
+                    t.reduced_motion = self.reduced_motion;
+                    t.opacity_override = clamped_opacity;
+                    t.font_scale = clamped_scale;
+                    t.base_size_px =
+                        ((preset.typography.base_size_px * clamped_scale) * 10.0).round() / 10.0;
+                    t.mono_size_pt =
+                        ((preset.typography.mono_size_pt * clamped_scale) * 10.0).round() / 10.0;
+                    t
+                };
+                (
+                    apply_meta(solve_dynamic_theme_tuned(
+                        self.effective_seed_rgb(),
+                        self.dynamic_variant,
+                        ColorMode::Dark,
+                        corner,
+                        nudge,
+                        c_scale,
+                        eff_frost,
+                    )),
+                    apply_meta(solve_dynamic_theme_tuned(
+                        self.effective_seed_rgb(),
+                        self.dynamic_variant,
+                        ColorMode::Light,
+                        corner,
+                        nudge,
+                        c_scale,
+                        eff_frost,
+                    )),
+                )
+            }
         } else {
             let mut dt = preset
                 .resolve_with_overrides(
@@ -307,6 +365,14 @@ impl ActiveThemeConfig {
             wallpaper_seed: self.dynamic_palette_active.then(|| self.effective_seed_rgb().to_hex()),
             dynamic_variant: Some(self.dynamic_variant.as_str().to_string()),
             optical_frost_ring: self.optical_frost_ring,
+            hue_nudge_deg: self
+                .hue_nudge_deg
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(MIN_HUE_NUDGE_DEG as f32, MAX_HUE_NUDGE_DEG as f32)),
+            chroma_scale: self
+                .chroma_scale
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(MIN_CHROMA_SCALE as f32, MAX_CHROMA_SCALE as f32)),
         }
     }
 }
@@ -824,6 +890,8 @@ impl StudioRuntime {
         let dynamic_variant = Some(cfg.dynamic_variant.as_str().to_string());
         let dynamic_seeds = cfg.dynamic_seeds.clone();
         let optical_frost_ring = cfg.optical_frost_ring;
+        let hue_nudge_deg = cfg.hue_nudge_deg;
+        let chroma_scale = cfg.chroma_scale;
         let scale = cfg.output_scale;
         let reload_req = cfg.build_reload_theme_request();
         let sock = self.socket_path.clone();
@@ -859,6 +927,8 @@ impl StudioRuntime {
                 app_cfg.dynamic_seeds = dynamic_seeds;
             }
             app_cfg.optical_frost_ring = optical_frost_ring;
+            app_cfg.hue_nudge_deg = hue_nudge_deg;
+            app_cfg.chroma_scale = chroma_scale;
             if let Err(err) = app_cfg.save_to(&app_path) {
                 tracing::warn!(?err, path = %app_path.display(), "failed saving appearance.json");
             }
@@ -931,6 +1001,8 @@ impl StudioRuntime {
         let dynamic_variant = Some(cfg.dynamic_variant.as_str().to_string());
         let dynamic_seeds = cfg.dynamic_seeds.clone();
         let optical_frost_ring = cfg.optical_frost_ring;
+        let hue_nudge_deg = cfg.hue_nudge_deg;
+        let chroma_scale = cfg.chroma_scale;
         let scale = cfg.output_scale;
         let reload_req = cfg.build_reload_theme_request();
         let sock = self.socket_path.clone();
@@ -974,6 +1046,8 @@ impl StudioRuntime {
                         app_cfg.dynamic_seeds = dynamic_seeds;
                     }
                     app_cfg.optical_frost_ring = optical_frost_ring;
+                    app_cfg.hue_nudge_deg = hue_nudge_deg;
+                    app_cfg.chroma_scale = chroma_scale;
                     if let Err(err) = app_cfg.save_to(&app_path) {
                         tracing::warn!(?err, path = %app_path.display(), "failed saving appearance.json");
                     }
@@ -1814,6 +1888,8 @@ mod tests {
                 wallpaper_seed,
                 dynamic_variant,
                 optical_frost_ring,
+                hue_nudge_deg,
+                chroma_scale,
             } => {
                 assert_eq!(preset.as_deref(), Some(default_preset().id));
                 assert_eq!(dark, Some(false));
@@ -1832,6 +1908,8 @@ mod tests {
                 assert_eq!(wallpaper_seed, None);
                 assert_eq!(dynamic_variant.as_deref(), Some("tonal_spot"));
                 assert_eq!(optical_frost_ring, None);
+                assert_eq!(hue_nudge_deg, None);
+                assert_eq!(chroma_scale, None);
             }
             other => panic!("unexpected daemon request: {other:?}"),
         }
@@ -1942,5 +2020,48 @@ mod tests {
         );
         assert_eq!(cfg.resolved.mono_family, preset_defaults.mono_family);
         assert!((cfg.resolved.mono_size_pt - preset_defaults.mono_size_pt).abs() < 0.01);
+    }
+
+    #[test]
+    fn active_theme_config_persists_clamped_hue_nudge_and_chroma_scale() {
+        let user_state = UserDesktopState::default();
+        let app_file = AppearanceConfigFile {
+            dynamic_palette_active: true,
+            wallpaper_seed: Some("#39c5bb".into()),
+            dynamic_variant: Some("tonal_spot".into()),
+            hue_nudge_deg: Some(18.0),
+            chroma_scale: Some(1.22),
+            ..AppearanceConfigFile::default()
+        };
+        let lang_file = LanguageConfigFile::default();
+        let cfg = ActiveThemeConfig::from_files(&user_state, &app_file, &lang_file, 1.0);
+        assert_eq!(cfg.hue_nudge_deg, Some(18.0));
+        assert_eq!(cfg.chroma_scale, Some(1.22));
+        match cfg.build_reload_theme_request() {
+            DaemonRequest::ReloadTheme {
+                hue_nudge_deg,
+                chroma_scale,
+                dynamic_palette,
+                ..
+            } => {
+                assert_eq!(dynamic_palette, Some(true));
+                assert_eq!(hue_nudge_deg, Some(18.0));
+                assert_eq!(chroma_scale, Some(1.22));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        let untuned_cfg = ActiveThemeConfig::from_files(
+            &user_state,
+            &AppearanceConfigFile {
+                dynamic_palette_active: true,
+                wallpaper_seed: Some("#39c5bb".into()),
+                dynamic_variant: Some("tonal_spot".into()),
+                ..AppearanceConfigFile::default()
+            },
+            &lang_file,
+            1.0,
+        );
+        assert_ne!(cfg.resolved.roles.accent, untuned_cfg.resolved.roles.accent);
     }
 }

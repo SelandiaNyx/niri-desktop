@@ -815,6 +815,10 @@ pub enum DaemonRequest {
         dynamic_variant: Option<String>,
         #[serde(default)]
         optical_frost_ring: Option<bool>,
+        #[serde(default)]
+        hue_nudge_deg: Option<f32>,
+        #[serde(default)]
+        chroma_scale: Option<f32>,
     },
     VolumeStep {
         delta: i16,
@@ -865,6 +869,18 @@ pub enum DaemonRequest {
         tab: StudioTab,
         card_id: String,
     },
+    /// Open Omni-Ray directly into the live Windows switcher mode.
+    LauncherWindows,
+    /// Open Omni-Ray directly with the `>` Command Palette prefix pre-filled.
+    LauncherCommands,
+    /// Flip Dark <-> Light polarity live without requiring a prior snapshot query.
+    ThemeToggle,
+    /// Toggle Night Light warm filter live without requiring a prior snapshot query.
+    NightLightToggle,
+    /// Apply a 1-click desktop mode (`focus|gaming|presentation|eco`) or restore baseline (`undo`).
+    DesktopMode {
+        action: String,
+    },
 }
 
 impl DaemonRequest {
@@ -885,6 +901,8 @@ impl DaemonRequest {
             wallpaper_seed: None,
             dynamic_variant: None,
             optical_frost_ring: None,
+            hue_nudge_deg: None,
+            chroma_scale: None,
         }
     }
 }

@@ -89,6 +89,10 @@ pub struct MigratedAppearanceState {
     #[serde(default)]
     pub optical_frost_ring: Option<bool>,
     #[serde(default)]
+    pub hue_nudge_deg: Option<f32>,
+    #[serde(default)]
+    pub chroma_scale: Option<f32>,
+    #[serde(default)]
     pub rail_edge: DockEdge,
     #[serde(default)]
     pub rail_style: RailStyle,
@@ -153,6 +157,8 @@ impl Default for MigratedAppearanceState {
             dynamic_variant: None,
             dynamic_seeds: Vec::new(),
             optical_frost_ring: None,
+            hue_nudge_deg: None,
+            chroma_scale: None,
             rail_edge: DockEdge::Left,
             rail_style: RailStyle::FloatingIslands,
             rail_show_telemetry: true,

@@ -31,7 +31,7 @@ use selandia_design::{
     ColorMode, CornerProfile, DayNightSchedule, DynamicThemeRequest, DynamicVariant, EyeCareMode,
     Rgb, default_preset, default_schedule_path, evaluate_schedule, find_preset,
     generate_shell_gtk4_css, load_day_night_schedule, parse_dynamic_preset_id,
-    resolve_dynamic_theme_pair, resolve_opacity_override, tr, utc_minute_and_doy_from_unix,
+    resolve_opacity_override, tr, utc_minute_and_doy_from_unix,
 };
 use selandia_ipc::{DaemonEvent, DockEdge, OsdPayload, RailStyle, UiLocale};
 use selandia_sys::{AppearanceConfigFile, LanguageConfigFile, load_user_desktop_state};
@@ -58,6 +58,8 @@ pub struct ThemeUpdateParams {
     pub wallpaper_seed: Option<String>,
     pub dynamic_variant: Option<String>,
     pub optical_frost_ring: Option<bool>,
+    pub hue_nudge_deg: Option<f32>,
+    pub chroma_scale: Option<f32>,
 }
 
 impl ThemeUpdateParams {
@@ -80,6 +82,8 @@ impl ThemeUpdateParams {
             && self.wallpaper_seed.is_none()
             && self.dynamic_variant.is_none()
             && self.optical_frost_ring.is_none()
+            && self.hue_nudge_deg.is_none()
+            && self.chroma_scale.is_none()
     }
 }
 
@@ -533,6 +537,8 @@ impl ShellCoordinator {
 
             self.model.user_state.appearance.dynamic_seeds = app_cfg.dynamic_seeds.clone();
             self.model.user_state.appearance.optical_frost_ring = app_cfg.optical_frost_ring;
+            self.model.user_state.appearance.hue_nudge_deg = app_cfg.hue_nudge_deg;
+            self.model.user_state.appearance.chroma_scale = app_cfg.chroma_scale;
 
             ThemeUpdateParams {
                 preset: find_preset(&app_cfg.preset).map(|p| p.id.to_string()),
@@ -558,6 +564,8 @@ impl ShellCoordinator {
                 wallpaper_seed: app_cfg.wallpaper_seed.clone(),
                 dynamic_variant: app_cfg.dynamic_variant.clone(),
                 optical_frost_ring: app_cfg.optical_frost_ring,
+                hue_nudge_deg: app_cfg.hue_nudge_deg,
+                chroma_scale: app_cfg.chroma_scale,
             }
         } else {
             params
@@ -643,6 +651,26 @@ impl ShellCoordinator {
             self.model.user_state.appearance.optical_frost_ring
         };
         let effective_optical_frost = stored_optical_frost.unwrap_or(target_dynamic);
+        let stored_hue_nudge = effective_params
+            .hue_nudge_deg
+            .or(self.model.user_state.appearance.hue_nudge_deg)
+            .filter(|v| v.is_finite())
+            .map(|v| {
+                v.clamp(
+                    selandia_design::MIN_HUE_NUDGE_DEG as f32,
+                    selandia_design::MAX_HUE_NUDGE_DEG as f32,
+                )
+            });
+        let stored_chroma_scale = effective_params
+            .chroma_scale
+            .or(self.model.user_state.appearance.chroma_scale)
+            .filter(|v| v.is_finite())
+            .map(|v| {
+                v.clamp(
+                    selandia_design::MIN_CHROMA_SCALE as f32,
+                    selandia_design::MAX_CHROMA_SCALE as f32,
+                )
+            });
 
         let prev_dark = self.model.snapshot.dark_mode;
         let dark = effective_params
@@ -713,17 +741,21 @@ impl ShellCoordinator {
         };
 
         let (mut dark_theme, mut light_theme) = if target_dynamic {
-            resolve_dynamic_theme_pair(&DynamicThemeRequest {
-                seed: target_seed,
-                variant: target_variant,
-                mode,
-                eye_care: target_eye_care,
-                corner_profile: target_corner,
-                reduced_motion: target_reduced_motion,
-                opacity_override: target_opacity,
-                font_scale: Some(target_font_scale),
-                optical_frost_ring: effective_optical_frost,
-            })
+            crate::state::resolve_dynamic_theme_pair_with_tuning(
+                &DynamicThemeRequest {
+                    seed: target_seed,
+                    variant: target_variant,
+                    mode,
+                    eye_care: target_eye_care,
+                    corner_profile: target_corner,
+                    reduced_motion: target_reduced_motion,
+                    opacity_override: target_opacity,
+                    font_scale: Some(target_font_scale),
+                    optical_frost_ring: effective_optical_frost,
+                },
+                stored_hue_nudge,
+                stored_chroma_scale,
+            )
         } else {
             let dt = preset
                 .resolve_with_overrides(
@@ -867,6 +899,8 @@ impl ShellCoordinator {
             self.model.user_state.appearance.wallpaper_seed = Some(target_seed.to_hex());
             self.model.user_state.appearance.dynamic_variant = Some(target_variant.as_str().to_string());
             self.model.user_state.appearance.optical_frost_ring = stored_optical_frost;
+            self.model.user_state.appearance.hue_nudge_deg = stored_hue_nudge;
+            self.model.user_state.appearance.chroma_scale = stored_chroma_scale;
             self.model.user_state.appearance.color_mode = mode.as_str().to_string();
             self.model.user_state.appearance.eye_care = target_eye_care.as_str().to_string();
             self.model.user_state.appearance.reduced_motion = resolved.reduced_motion;
@@ -985,6 +1019,8 @@ impl ShellCoordinator {
                 app_cfg.wallpaper_seed = Some(target_seed.to_hex());
                 app_cfg.dynamic_variant = Some(target_variant.as_str().to_string());
                 app_cfg.optical_frost_ring = stored_optical_frost;
+                app_cfg.hue_nudge_deg = stored_hue_nudge;
+                app_cfg.chroma_scale = stored_chroma_scale;
                 app_cfg.color_mode = self.model.theme.mode.as_str().to_string();
                 app_cfg.eye_care = self.model.theme.eye_care.as_str().to_string();
                 // Only pin `corner_profile` when it diverges from the active preset's native
