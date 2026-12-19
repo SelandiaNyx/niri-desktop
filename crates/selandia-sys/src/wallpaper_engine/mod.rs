@@ -11,6 +11,8 @@
 //!   interactive `bool`/`slider`/`combo`/`color`/`textinput` scene controls.
 //! - `policies`: Library filtering, Niri logical occlusion detector, PipeWire stream smart-mute
 //!   decisions, and `PlaylistInterval`/`PlaylistOrder`/`PlaylistTrigger` scheduling & shuffle.
+//! - `shuffle_bag`: Deterministic Fisher-Yates anti-repeat shuffle deck (`ShuffleDeck`), pure
+//!   `pick_next_anti_repeat` helper, and zero-hardcode multi-monitor sync/distinct-shuffle helpers.
 //! - `wallpaperd_client`: Native `selandia-wallpaperd` NDJSON IPC client, auto-spawn/reap lifecycle,
 //!   background event subscription, and instantaneous `VideoEof` notification.
 //! - `external_backends`: Legacy `mpvpaper` fallback (CLI builder, lifecycle) and
@@ -28,6 +30,7 @@ pub mod mpv_ipc;
 pub mod policies;
 pub mod scanner;
 pub mod scene_props;
+pub mod shuffle_bag;
 pub mod state;
 pub mod wallpaperd_client;
 
@@ -267,6 +270,10 @@ pub use scanner::{
 };
 pub use scene_props::{
     ScenePropertyDef, ScenePropertyKind, ScenePropertyOption, parse_scene_properties,
+};
+pub use shuffle_bag::{
+    ShuffleDeck, assign_distinct_shuffle_per_output, pick_next_anti_repeat,
+    selection_entry_for_item, sync_active_wallpaper_to_all_outputs,
 };
 pub use state::{
     WallpaperAudioConfig, WallpaperDisplayPrefs, WallpaperEnginePrefs, WallpaperFitMode,
